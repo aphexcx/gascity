@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "mail",
     srcs = [
+        "delivery.go",
         "fake.go",
         "mail.go",
         "resolve.go",
@@ -14,6 +15,7 @@ go_library(
 go_test(
     name = "mail_test",
     srcs = [
+        "delivery_test.go",
         "fake_conformance_test.go",
         "resolve_test.go",
         "testenv_import_test.go",

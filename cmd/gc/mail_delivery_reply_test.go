@@ -1,0 +1,204 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clientcontext"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/mail"
+)
+
+// A registered city's key delivers mail to a hardened listener and does
+// nothing else there. These tests pin how gc answers a mail a peer's key
+// delivered here: through the context the delivering key's id names, with
+// one write, the mail POST. gc's remote send and its remote reply to a mail
+// stored in the peer are pinned by TestCmdMailSendRemote_PostsAndRenders and
+// TestCmdMailReplyRemote_Posts.
+
+// testWriteGrant is the grant the recording client attaches to each write.
+var testWriteGrant = base64.RawURLEncoding.EncodeToString([]byte(`{"aud":"gc-city-write"}`)) + "." +
+	base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, ed25519.SignatureSize))
+
+// recordingPeer is another city's API in process: it records every request a
+// client sends it and answers each with a stored message.
+type recordingPeer struct {
+	mu       sync.Mutex
+	requests []string
+	grants   []string
+	bodies   []map[string]any
+}
+
+func (p *recordingPeer) RoundTrip(r *http.Request) (*http.Response, error) {
+	var body map[string]any
+	if r.Body != nil {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+	}
+	p.mu.Lock()
+	p.requests = append(p.requests, r.Method+" "+r.URL.RequestURI())
+	p.grants = append(p.grants, r.Header.Get("X-GC-City-Write"))
+	p.bodies = append(p.bodies, body)
+	p.mu.Unlock()
+	to, _ := body["to"].(string)
+	from, _ := body["from"].(string)
+	answer, _ := json.Marshal(mail.Message{ID: "peer-1", From: from, To: to, Subject: "Re: Question", Body: "An answer"})
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Content-Type", "application/json")
+	rec.WriteHeader(http.StatusCreated)
+	_, _ = rec.Write(answer)
+	return rec.Result(), nil
+}
+
+func (p *recordingPeer) seen() (requests, grants []string, bodies []map[string]any) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.requests...), append([]string(nil), p.grants...), append([]map[string]any(nil), p.bodies...)
+}
+
+// replyCity is a local city with no agents, rigs or sessions, so a qualified
+// sender is never a local one, and with a context for each named city.
+func replyCity(t *testing.T, contexts ...string) *charHarness {
+	t.Helper()
+	clearRemoteMailIdentityEnv(t)
+	t.Setenv("GC_MAIL", "")
+	t.Setenv("GC_NO_API", "")
+	city := newCharCity(t, charCityBasic, nil)
+	t.Setenv("GC_CITY", city.cityPath)
+	for _, name := range contexts {
+		var out, errOut bytes.Buffer
+		if rc := doContextAdd(clientcontext.Context{Name: name, City: name, URL: "https://" + name + ".invalid"}, &out, &errOut); rc != 0 {
+			t.Fatalf("context %s: %s", name, &errOut)
+		}
+	}
+	return city
+}
+
+// deliveredOriginal stores a mail the way a hardened listener stores one that
+// key kid delivered with the written sender: through the provider's delivery
+// capability.
+func deliveredOriginal(t *testing.T, city *charHarness, kid, written string) mail.Message {
+	t.Helper()
+	deliverer, ok := city.cs.MailProvider("").(mail.DeliveryProvider)
+	if !ok {
+		t.Fatalf("the city's mail provider %T stores no deliveries", city.cs.MailProvider(""))
+	}
+	msg, err := deliverer.Deliver(mail.Delivery{KeyID: kid, From: written, To: "human", Subject: "Question", Body: "Any news?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+// answer runs gc mail reply's remote path for original: the reply resolver
+// picks the context and the recipient, and the answer is sent through peer
+// with a client that carries a write grant. It returns the context the
+// resolver picked, or the resolver's refusal.
+func answer(t *testing.T, city *charHarness, original mail.Message, peer *recordingPeer) (string, error) {
+	t.Helper()
+	resolver := mailReplyResolver{cfg: city.cs.Config(), sessions: city.cs.SessionsBeadStore().Store}
+	target, recipient, err := resolver.target(original, false, io.Discard)
+	if err != nil {
+		return "", err
+	}
+	if target == nil {
+		t.Fatalf("sender %q resolved to a local reply", original.From)
+	}
+	client, err := api.NewRemoteCityScopedClient(target.BaseURL, target.CityName, api.RemoteOptions{
+		RESTTransport: peer,
+		Grant:         func(api.GrantBinding) (string, error) { return testWriteGrant, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if rc := sendRemoteReply(client, target, events.Discard, original.ID, recipient, charCityName+"/human", "Re: Question", "An answer", false, false, &out, &errOut); rc != 0 {
+		t.Fatalf("answer to %q: exit %d: %s", original.From, rc, &errOut)
+	}
+	return target.Ctx.Name, nil
+}
+
+// A19, and A4(b). A bare reply to a delivered mail goes to the city the
+// delivering key's file is named for, addressed to the rest of the sender,
+// never to a city the written name claims, and makes one write: the mail POST
+// with its write grant.
+func TestMailReplyToADeliveredMail(t *testing.T) {
+	for _, tc := range []struct {
+		name, kid, written string
+		contexts           []string
+		wantCity, wantTo   string // empty wantCity: the reply refuses and sends nothing
+	}{
+		{"gc-form", "alpha", "alpha/mayor", []string{"alpha"}, "alpha", "mayor"},
+		{"another-city-written", "alpha", "beta/mayor", []string{"alpha", "beta"}, "alpha", "beta/mayor"},
+		{"key-named-otherwise", "k1", "alpha/mayor", []string{"alpha"}, "", ""},
+		{"human", "alpha", "human", []string{"alpha"}, "alpha", "human"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := replyCity(t, tc.contexts...)
+			original := deliveredOriginal(t, city, tc.kid, tc.written)
+			peer := &recordingPeer{}
+			context, err := answer(t, city, original, peer)
+			requests, grants, bodies := peer.seen()
+			t.Logf("a19 %s: stored %q, context %q, refusal %v, requests %v", tc.name, original.From, context, err, requests)
+			if tc.wantCity == "" {
+				if err == nil || !strings.Contains(err.Error(), "no context for city") || len(requests) != 0 {
+					t.Fatalf("context %q, refusal %v, requests %v: want no context for city and nothing sent", context, err, requests)
+				}
+				// The command itself exits 1 with that message.
+				var out, errOut bytes.Buffer
+				if rc := cmdMailReplyJSON([]string{original.ID, "An answer"}, "", "", false, false, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), "no context for city") {
+					t.Fatalf("gc mail reply: exit %d, stderr %q; want exit 1 naming no context for city", rc, &errOut)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if context != tc.wantCity {
+				t.Errorf("answer went through context %q, want %q", context, tc.wantCity)
+			}
+			if len(requests) != 1 || requests[0] != "POST /v0/city/"+tc.wantCity+"/mail" || grants[0] != testWriteGrant {
+				t.Fatalf("requests %v, want exactly one POST /v0/city/%s/mail carrying the write grant", requests, tc.wantCity)
+			}
+			if bodies[0]["to"] != tc.wantTo {
+				t.Errorf("answer addressed to %v, want %s", bodies[0]["to"], tc.wantTo)
+			}
+		})
+	}
+}
+
+// A delivery that writes a listed peer's sender asks no turn: the recipient's
+// list is matched by the key that delivered, and the stored sender says which
+// key that was.
+func TestDeliveryNamingAListedPeerAsksNoTurn(t *testing.T) {
+	c := newPeerWakeCity(t, beads.NewMemStore(), []string{"alpha", "beta"},
+		config.Agent{Name: "reader", Provider: "claude", StartCommand: "echo", MailWakeFrom: []string{"city:beta"}},
+	)
+	reader := c.start("reader", "")
+	for _, from := range []string{"beta/mayor", "city:beta"} {
+		delivered := c.keyed("alpha", reader.ID, from)
+		c.assertDeclined("key alpha writing "+from, delivered, reader)
+		stored, err := c.state.cityMailProv.Get(delivered.id)
+		if err != nil || stored.From != "alpha/"+from {
+			t.Errorf("key alpha writing %q: stored %q (%v), want alpha/%s", from, stored.From, err, from)
+		}
+	}
+	listed := c.keyed("beta", reader.ID, "beta/mayor")
+	if listed.status != http.StatusCreated || !listed.notified {
+		t.Fatalf("the listed key beta: %+v", listed)
+	}
+	if stored, err := c.state.cityMailProv.Get(listed.id); err != nil || stored.From != "beta/mayor" {
+		t.Errorf("key beta writing beta/mayor: stored %q (%v)", stored.From, err)
+	}
+}

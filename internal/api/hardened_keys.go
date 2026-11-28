@@ -21,7 +21,10 @@ import (
 
 type hardenedAuthSnapshot struct {
 	write, read *citywriteauth.Verifier
-	handler     http.Handler
+	// scope tells the inline write keys from the directory's. It is published
+	// with the verifier, so no snapshot holds a directory key as wide.
+	scope   *hardenedWriteScope
+	handler http.Handler
 }
 
 // HardenedAuth serves an independently gated listener. Reload publishes a whole
@@ -40,9 +43,11 @@ type HardenedAuth struct {
 // directory files are reported and skipped at boot; directory and key-collision
 // errors refuse startup. The primary handler and its verifiers are unchanged.
 //
-// Directory keys verify write grants only. Reads are verified by the inline
-// read keys alone; a listener with a directory and no inline read key refuses
-// every per-city read and never takes the primary's read posture.
+// Directory keys verify write grants only, and only for mail delivery: an
+// inline write key may make every per-city mutation, a directory key only the
+// mail POST (see hardenedWriteScope). Reads are verified by the inline read
+// keys alone; a listener with a directory and no inline read key refuses every
+// per-city read and never takes the primary's read posture.
 func NewHardenedAuth(sm *SupervisorMux, cfg supervisor.Section, logf func(string, ...any)) (*HardenedAuth, error) {
 	if logf == nil {
 		logf = log.Printf
@@ -74,7 +79,8 @@ func NewHardenedAuth(sm *SupervisorMux, cfg supervisor.Section, logf func(string
 	if err != nil {
 		return nil, err
 	}
-	h.current.Store(&hardenedAuthSnapshot{write: write, read: read, handler: sm.hardenedHandlerWithAuth(write, read, restrictReads)})
+	scope := newHardenedWriteScope(h.inlineWrite, sm.humaMux, h.logf)
+	h.current.Store(&hardenedAuthSnapshot{write: write, read: read, scope: scope, handler: sm.hardenedHandlerWithAuth(write, read, restrictReads, scope)})
 	return h, nil
 }
 
@@ -143,7 +149,7 @@ func (h *HardenedAuth) Reload() error {
 	if err != nil {
 		return err
 	}
-	h.current.Store(&hardenedAuthSnapshot{write: write, read: previous.read, handler: h.mux.hardenedHandlerWithAuth(write, previous.read, true)})
+	h.current.Store(&hardenedAuthSnapshot{write: write, read: previous.read, scope: previous.scope, handler: h.mux.hardenedHandlerWithAuth(write, previous.read, true, previous.scope)})
 	return nil
 }
 

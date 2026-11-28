@@ -89,8 +89,12 @@ type Section struct {
 // unauthenticated read plane. The primary listener is never changed by these
 // fields.
 type HardenedListener struct {
-	Bind               string `toml:"bind,omitempty"`
-	Port               int    `toml:"port,omitempty"`
+	Bind string `toml:"bind,omitempty"`
+	Port int    `toml:"port,omitempty"`
+	// WriteAuthVerifyKey is a comma-separated kid:base64-ed25519-public-key
+	// list of operator keys. A grant signed by one may make every per-city
+	// mutation on this listener. A peer that only sends mail belongs in
+	// TrustedKeysDir.
 	WriteAuthVerifyKey string `toml:"write_auth_verify_key,omitempty"`
 	// ReadAuthVerifyKey is a comma-separated kid:base64-ed25519-public-key list.
 	// It is independent of the primary read key and GC_CITY_READ_PUBKEY. Its kids
@@ -103,14 +107,15 @@ type HardenedListener struct {
 	// hardened read key and trusted_keys_dir are empty. A configured key always gates reads.
 	ReadAuthRequired bool `toml:"read_auth_required,omitempty"`
 	// TrustedKeysDir supplies the hardened write verifier with one <kid>.pub
-	// file per registered city: a directory key verifies write grants only, never
-	// a read grant. Reads need ReadAuthVerifyKey; with a directory and no read key,
-	// every per-city read is refused. Each regular file contains one
-	// standard-base64 32-byte Ed25519 public key; a trailing newline and lines
-	// starting with # are allowed. World-writable directories/files and symlink
-	// files are refused. Inline write keys are merged; a directory kid that is
-	// also an inline or primary key's kid is an error. Empty disables directory
-	// loading.
+	// file per registered city. A directory key verifies a write grant for mail
+	// delivery only (POST /v0/city/{city}/mail): every other mutation it signs is
+	// refused, and it never verifies a read grant. Reads need ReadAuthVerifyKey;
+	// with a directory and no read key, every per-city read is refused. Each
+	// regular file contains one standard-base64 32-byte Ed25519 public key; a
+	// trailing newline and lines starting with # are allowed. World-writable
+	// directories/files and symlink files are refused. Inline write keys are
+	// merged; a directory kid that is also an inline or primary key's kid is an
+	// error. Empty disables directory loading.
 	// At boot malformed files are reported and valid files load; at least one
 	// write key is required. A failed reload retains the previous complete set.
 	// Add a file to register a city, remove it to revoke; run gc supervisor reload
