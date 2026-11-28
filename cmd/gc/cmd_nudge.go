@@ -2721,14 +2721,21 @@ func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(que
 		if err := pruneDeadQueuedNudges(cityPath, state, front, now, deadline); err != nil {
 			return err
 		}
+		claimed = nudgequeue.ClaimDueBatch(state, now, defaultQueuedNudgeClaimTTL, match)
 		if len(sessionName) > 0 && sessionName[0] != "" {
-			for i := range state.Pending {
-				if match(state.Pending[i]) {
-					state.Pending[i].SessionName = sessionName[0]
+			// Only a returned item changes hands. A label written onto an item
+			// left waiting would end its current holder's reservation.
+			returned := make(map[string]bool, len(claimed))
+			for i := range claimed {
+				claimed[i].SessionName = sessionName[0]
+				returned[claimed[i].ID] = true
+			}
+			for i := range state.InFlight {
+				if returned[state.InFlight[i].ID] {
+					state.InFlight[i].SessionName = sessionName[0]
 				}
 			}
 		}
-		claimed = nudgequeue.ClaimDueBatch(state, now, defaultQueuedNudgeClaimTTL, match)
 		return nil
 	})
 	return claimed, err

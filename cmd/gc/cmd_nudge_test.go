@@ -5157,6 +5157,132 @@ func TestDraftHoldKeepsItemRouting(t *testing.T) {
 	}
 }
 
+// unseenPasteFake models panes whose terminal accepts a paste and never shows
+// it. A pane keeps the mark of its paste and holds every retry of that paste
+// on its empty box until the mark is cleared.
+type unseenPasteFake struct {
+	*runtime.Fake
+	marks  map[string]string
+	pastes map[string]int
+}
+
+func (p *unseenPasteFake) ReleaseNudgeReservation(name, id string, invalidate bool) error { //nolint:unparam // Provider cleanup requires an error result.
+	if invalidate && p.marks[name] == id {
+		delete(p.marks, name)
+	}
+	return nil
+}
+
+func (p *unseenPasteFake) NudgeDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	id := runtime.NudgeIdentity(content)
+	if id != "" && p.marks[name] == id {
+		return runtime.NudgeDelivery{}, errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen)
+	}
+	p.pastes[name]++
+	p.marks[name] = id
+	return runtime.NudgeDelivery{Delivered: true, Bytes: len(runtime.FlattenText(content)), Submit: runtime.NudgeSubmitUnconfirmed}, nil
+}
+
+// Two live sessions match one selector. The first pasted an unfenced item that
+// its terminal accepted and never showed, and holds on the empty box. The
+// other session's claim pass runs while the item is still in its retry delay
+// and returns nothing: the item keeps its label, the hold stands, and the
+// first session's next attempt does not paste the item a second time.
+func TestQueuedNudgeClaimLabelsOnlyReturnedItems(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	prev := liveNudgeFenceSessionIDs
+	t.Cleanup(func() { liveNudgeFenceSessionIDs = prev })
+	liveNudgeFenceSessionIDs = func(string) map[string]struct{} {
+		return map[string]struct{}{"gc-1": {}, "gc-2": {}}
+	}
+	panes := &unseenPasteFake{Fake: runtime.NewFake(), marks: map[string]string{}, pastes: map[string]int{}}
+	var cleanups []nudgeReservationRelease
+	prevRelease := nudgeReleaseEndedReservations
+	t.Cleanup(func() { nudgeReleaseEndedReservations = prevRelease })
+	nudgeReleaseEndedReservations = func(_ string, ended []nudgeReservationRelease) ([]nudgeReservationRelease, error) {
+		cleanups = append(cleanups, ended...)
+		return releaseQueuedNudgeReservations(panes, ended)
+	}
+	item := newQueuedNudge("worker", "shared reminder", time.Now().Add(-time.Minute))
+	if item.SessionID != "" || item.ContinuationEpoch != "" {
+		t.Fatalf("fixture must be unfenced: %+v", item)
+	}
+	if err := enqueueQueuedNudge(dir, item); err != nil {
+		t.Fatal(err)
+	}
+	first := nudgeTarget{cityPath: dir, agent: config.Agent{Name: "worker"}, sessionID: "gc-1", continuationEpoch: "1", sessionName: "worker-1"}
+	second := nudgeTarget{cityPath: dir, agent: config.Agent{Name: "worker"}, sessionID: "gc-2", continuationEpoch: "1", sessionName: "worker-2"}
+	for _, target := range []nudgeTarget{first, second} {
+		if err := panes.Start(context.Background(), target.sessionName, runtime.Config{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliver := func(target nudgeTarget) (bool, error) {
+		return tryDeliverQueuedNudgesByPoller(target, nil, nil, panes, 0, worker.LiveObservation{Running: true})
+	}
+	retryDelayOver := func() {
+		t.Helper()
+		if err := withNudgeQueueState(dir, func(state *nudgeQueueState) error {
+			for i := range state.Pending {
+				state.Pending[i].DeliverAfter = time.Now().Add(-time.Second)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := func() (queuedNudge, nudgequeue.DraftHold) {
+		t.Helper()
+		state, err := nudgequeue.LoadState(dir)
+		if err != nil || len(state.Pending) != 1 || len(state.InFlight) != 0 || state.Pending[0].ID != item.ID {
+			t.Fatalf("the item must wait in the queue: %+v err=%v", state, err)
+		}
+		return state.Pending[0], state.DraftHolds["worker-1"]
+	}
+
+	if delivered, err := deliver(first); delivered || err != nil || panes.pastes["worker-1"] != 1 {
+		t.Fatalf("first session's paste: delivered=%t err=%v pastes=%v", delivered, err, panes.pastes)
+	}
+	retryDelayOver()
+	if delivered, err := deliver(first); delivered || !errors.Is(err, runtime.ErrNudgePasteUnseen) {
+		t.Fatalf("first session's retry must hold on its empty box: delivered=%t err=%v", delivered, err)
+	}
+	held, hold := saved()
+	if held.SessionName != "worker-1" || held.ReservationID == "" || !hold.PasteUnseen || hold.SessionID != "gc-1" ||
+		!held.DeliverAfter.After(time.Now()) || panes.marks["worker-1"] != held.ReservationID || panes.pastes["worker-1"] != 1 || len(cleanups) != 0 {
+		t.Fatalf("fixture: item=%+v hold=%+v marks=%v pastes=%v cleanups=%+v", held, hold, panes.marks, panes.pastes, cleanups)
+	}
+
+	if delivered, err := deliver(second); delivered || err != nil || panes.pastes["worker-2"] != 0 {
+		t.Fatalf("the other session's pass must take nothing inside the retry delay: delivered=%t err=%v pastes=%v", delivered, err, panes.pastes)
+	}
+	after, holdAfter := saved()
+	if after.SessionName != held.SessionName || after.ReservationID != held.ReservationID {
+		t.Errorf("a claim pass that returned nothing relabelled the held item: session %q reservation %q, want %q %q",
+			after.SessionName, after.ReservationID, held.SessionName, held.ReservationID)
+	}
+	invalidated, err := nudgequeue.ReservationInvalidated(dir, "worker-1", held.ReservationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if invalidated || len(cleanups) != 0 || panes.marks["worker-1"] != held.ReservationID ||
+		!holdAfter.PasteUnseen || !holdAfter.Since.Equal(hold.Since) {
+		t.Errorf("the first session's empty-box hold did not stand: invalidated=%t cleanups handed to the runtime=%+v marks=%v hold=%+v, want %+v",
+			invalidated, cleanups, panes.marks, holdAfter, hold)
+	}
+
+	retryDelayOver()
+	delivered, err := deliver(first)
+	if panes.pastes["worker-1"] != 1 || panes.pastes["worker-2"] != 0 {
+		t.Errorf("the held item was pasted again well before the unseen-paste limit (%s): pastes=%v delivered=%t err=%v",
+			tmux.DefaultConfig().NudgeUnseenPasteAge, panes.pastes, delivered, err)
+	}
+	if delivered || !errors.Is(err, runtime.ErrNudgePasteUnseen) {
+		t.Errorf("first session's next attempt must still hold on its empty box: delivered=%t err=%v", delivered, err)
+	}
+}
+
 // A superseded item keeps its own fence when the successor's composer refuses
 // it. The hold still lasts while the item waits and ends on its proven submit.
 func TestDraftHoldOutlivesItemsWithAnotherFence(t *testing.T) {
