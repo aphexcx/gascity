@@ -2665,9 +2665,10 @@ is printed on stderr, and the command exits 0. That covers the list, the
 budget, the recipient's settings, and every session state that rules a wake
 out. It exits 1 when the message is not the peer's, when the message, the
 city or the recipient cannot be read, or when a store read or write, a lookup
-or a delivery fails while asking; stdout then says if a turn was still
-requested in part. With --json the answer is one JSON object whose outcome is
-asked or declined, or a JSON error for an exit of 1.
+or a delivery fails while asking; the error then names the step and its
+cause, and says if a turn was still requested in part. With --json the
+answer is one JSON object whose outcome is asked or declined, or a JSON error
+for an exit of 1.
 
 ```
 gc mail notify --peer <city> <message-id> [flags]

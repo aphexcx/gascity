@@ -893,3 +893,48 @@ func TestAgentListensOnlyOnUnixSockets(t *testing.T) {
 		t.Fatalf("found %d listener calls, want the one Unix socket", calls)
 	}
 }
+
+// scriptedGC answers every gc command with one fixed output and error.
+type scriptedGC struct {
+	out []byte
+	err error
+}
+
+func (g scriptedGC) Run(context.Context, ...string) ([]byte, error) { return g.out, g.err }
+
+// gf-2axm: tell reads gc mail notify's typed answer: asked or declined with
+// the policy's reason; a failure keeps gc's own error message; an answer that
+// does not parse, or names another outcome, is a failure.
+func TestTellReadsTheTypedAnswer(t *testing.T) {
+	n := notice{recipient: "reader", peer: "hub", mailID: "gc-1"}
+	for _, tc := range []struct {
+		name            string
+		gc              scriptedGC
+		outcome, reason string
+		failure         string // what the error must say; empty for none
+	}{
+		{name: "asked", gc: scriptedGC{out: []byte(`{"ok":true,"outcome":"asked"}` + "\n")}, outcome: toldAsked},
+		{name: "asked with a note", gc: scriptedGC{out: []byte(`{"ok":true,"outcome":"asked","reason":"poke"}`)}, outcome: toldAsked, reason: "poke"},
+		{name: "declined", gc: scriptedGC{out: []byte(`{"ok":true,"outcome":"declined","reason":"drained"}`)}, outcome: toldDeclined, reason: "drained"},
+		{name: "failed", gc: scriptedGC{
+			out: []byte(`{"schema_version":"1","ok":false,"error":{"code":"mail_notify_failed","message":"gc mail notify: reader: asking for the turn failed: history-write: store write failed","exit_code":1}}`),
+			err: errors.New("exit status 1"),
+		}, failure: `error="gc mail notify: reader: asking for the turn failed: history-write: store write failed"`},
+		{name: "failed without an answer", gc: scriptedGC{err: errors.New("exit status 1")}, failure: `notify="exit status 1"`},
+		{name: "no answer", gc: scriptedGC{out: []byte("Requested a turn for reader\n")}, failure: "gc answered no result"},
+		{name: "another outcome", gc: scriptedGC{out: []byte(`{"ok":true,"outcome":"maybe"}`)}, failure: "maybe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome, reason, err := tell(context.Background(), tc.gc, n)
+			if tc.failure != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.failure) {
+					t.Fatalf("err=%v, want one that says %q", err, tc.failure)
+				}
+				return
+			}
+			if err != nil || outcome != tc.outcome || reason != tc.reason {
+				t.Fatalf("outcome=%q reason=%q err=%v, want %q %q", outcome, reason, err, tc.outcome, tc.reason)
+			}
+		})
+	}
+}

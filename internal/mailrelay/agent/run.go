@@ -487,7 +487,11 @@ func (r *receiver) tell(ctx context.Context, number int64, label envelope.Label,
 	case toldDeclined:
 		r.log.printf("declined number=%d mail=%s reason=%q", number, res.id, reason)
 	case toldAsked:
-		r.log.printf("told number=%d mail=%s via=wake-policy", number, res.id)
+		line := fmt.Sprintf("told number=%d mail=%s via=wake-policy", number, res.id)
+		if reason != "" {
+			line += fmt.Sprintf(" reason=%q", reason)
+		}
+		r.log.printf("%s", line)
 	default:
 		r.log.printf("told number=%d mail=%s via=%s", number, res.id, outcome)
 	}

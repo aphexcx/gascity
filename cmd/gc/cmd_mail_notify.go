@@ -61,9 +61,10 @@ is printed on stderr, and the command exits 0. That covers the list, the
 budget, the recipient's settings, and every session state that rules a wake
 out. It exits 1 when the message is not the peer's, when the message, the
 city or the recipient cannot be read, or when a store read or write, a lookup
-or a delivery fails while asking; stdout then says if a turn was still
-requested in part. With --json the answer is one JSON object whose outcome is
-asked or declined, or a JSON error for an exit of 1.`,
+or a delivery fails while asking; the error then names the step and its
+cause, and says if a turn was still requested in part. With --json the
+answer is one JSON object whose outcome is asked or declined, or a JSON error
+for an exit of 1.`,
 		Example: `  gc mail notify --peer hub gm-abc123
   gc mail notify --json --peer hub gm-abc123`,
 		Args: cobra.ExactArgs(1),
@@ -107,6 +108,9 @@ func cmdMailNotify(messageID, peer string, jsonOut bool, stdout, stderr io.Write
 	}
 	mp, code := openCityMailProvider(stderr, command)
 	if mp == nil {
+		if jsonOut {
+			return writeJSONError(stdout, stderr, mailNotifyFailedCode, command+": the city's mail provider could not be opened", code)
+		}
 		return code
 	}
 	message, err := mp.Get(messageID)
@@ -153,7 +157,8 @@ func cmdMailNotify(messageID, peer string, jsonOut bool, stdout, stderr io.Write
 // been requested in part; the answer's asked says so.
 func notifyPeerMail(p localMailWakePolicy, message mail.Message, kid string, now time.Time, host mailWakeHost, explicit nudgeFunc) (mailWakeResult, error) {
 	if !strings.HasPrefix(message.From, kid+"/") {
-		return mailWakeFailedAsk(false, ""), fmt.Errorf("message %s is filed from %q, not as mail from %s", message.ID, message.From, kid)
+		err := fmt.Errorf("message %s is filed from %q, not as mail from %s", message.ID, message.From, kid)
+		return mailWakeFailedAsk(false, "", err), err
 	}
 	if message.To == "human" {
 		return mailWakeDecline(""), nil
@@ -161,7 +166,8 @@ func notifyPeerMail(p localMailWakePolicy, message mail.Message, kid string, now
 	if p.cfg != nil && slices.ContainsFunc(p.cfg.Agents, func(a config.Agent) bool { return len(a.MailWakeFrom) > 0 }) {
 		_, list, err := p.recipientWakeList(message)
 		if err != nil {
-			return mailWakeFailedAsk(false, ""), fmt.Errorf("looking up the recipient's wake list: %w", err)
+			err = fmt.Errorf("looking up the recipient's wake list: %w", err)
+			return mailWakeFailedAsk(false, "", err), err
 		}
 		if len(list) > 0 {
 			peer := config.MailWakePeer(kid)
@@ -170,24 +176,28 @@ func notifyPeerMail(p localMailWakePolicy, message mail.Message, kid string, now
 			}
 			result := p.request(message, peer, mailWakeSender{peer, peer}, now, host)
 			if result.outcome == mailWakeFailed {
-				return result, mailWakeFailure(result.reason)
+				return result, mailWakeFailure(result)
 			}
 			return result, nil
 		}
 	}
 	if err := explicit(message.To, message.ID); err != nil {
-		return mailWakeFailedAsk(false, ""), err
+		return mailWakeFailedAsk(false, "", err), err
 	}
 	return mailWakeAskedTurn(""), nil
 }
 
 // mailWakeFailure is the error for a policy that failed to ask, naming the
-// step that failed when the policy named one.
-func mailWakeFailure(reason string) error {
-	if reason == "" {
-		return errors.New("asking for the turn failed")
+// step that failed and its cause when the policy gave them.
+func mailWakeFailure(result mailWakeResult) error {
+	msg := "asking for the turn failed"
+	if result.reason != "" {
+		msg += ": " + result.reason
 	}
-	return fmt.Errorf("asking for the turn failed: %s", reason)
+	if result.cause != nil {
+		return fmt.Errorf("%s: %w", msg, result.cause)
+	}
+	return errors.New(msg)
 }
 
 // recipientWakeList returns the mail_wake_from list of the agent a stored

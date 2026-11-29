@@ -54,6 +54,7 @@ type limitedWriter struct {
 	left int
 }
 
+// Write keeps what still fits and reports every byte written.
 func (l *limitedWriter) Write(p []byte) (int, error) {
 	if l.left > 0 {
 		keep := p[:min(len(p), l.left)]
@@ -89,11 +90,16 @@ const (
 	toldDeclined = "declined"
 )
 
-// notifyAnswer is the part of gc mail notify's JSON answer the agent reads.
+// notifyAnswer is the part of gc mail notify's JSON answer the agent reads:
+// the outcome and reason of a success, the error of a failure.
 type notifyAnswer struct {
 	OK      bool   `json:"ok"`
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason"`
+	Error   struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
 // tell asks gc for the recipient's turn by the receiving city's own wake
@@ -111,24 +117,30 @@ func tell(ctx context.Context, gc Runner, n notice) (outcome, reason string, err
 		return "", "", errNoMailID
 	}
 	out, err := gc.Run(ctx, "mail", "notify", "--json", "--peer="+n.peer, "--", n.mailID)
-	if err != nil {
-		return "", "", fmt.Errorf("notify=%q", truncate(err.Error(), maxTellText))
-	}
 	var answer notifyAnswer
-	if err := json.Unmarshal(bytes.TrimSpace(out), &answer); err != nil || !answer.OK {
+	parsed := json.Unmarshal(bytes.TrimSpace(out), &answer) == nil
+	if err != nil {
+		failure := fmt.Errorf("notify=%q", truncate(err.Error()))
+		if parsed && !answer.OK && answer.Error.Message != "" {
+			failure = fmt.Errorf("%w error=%q", failure, truncate(answer.Error.Message))
+		}
+		return "", "", failure
+	}
+	if !parsed || !answer.OK {
 		return "", "", errors.New(`notify="gc answered no result"`)
 	}
 	switch answer.Outcome {
 	case toldAsked, toldDeclined:
-		return answer.Outcome, truncate(answer.Reason, maxTellText), nil
+		return answer.Outcome, truncate(answer.Reason), nil
 	}
-	return "", "", fmt.Errorf("notify=%q", "gc answered the outcome "+truncate(answer.Outcome, maxTellText))
+	return "", "", fmt.Errorf("notify=%q", "gc answered the outcome "+truncate(answer.Outcome))
 }
 
-func truncate(s string, n int) string {
+// truncate bounds gc's text quoted in the agent's log to maxTellText runes.
+func truncate(s string) string {
 	r := []rune(s)
-	if len(r) <= n {
+	if len(r) <= maxTellText {
 		return s
 	}
-	return string(r[:n]) + "..."
+	return string(r[:maxTellText]) + "..."
 }

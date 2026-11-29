@@ -160,13 +160,13 @@ func (s *failingStore) Update(id string, opts beads.UpdateOpts) error {
 }
 
 // decision runs the relay's request and says how the policy answered it:
-// asked, declined, or failed, and the policy's reason.
-func (c *relayNotifyCity) decision(m mail.Message, peer string) (string, string) {
+// asked, declined, or failed, the policy's reason, and a failure's error.
+func (c *relayNotifyCity) decision(m mail.Message, peer string) (string, string, error) {
 	result, err := c.answer(m, peer)
 	if (result.outcome == mailWakeFailed) != (err != nil) {
 		c.t.Fatalf("outcome %s with error %v: a failed answer and only a failed answer carries an error", result.outcome, err)
 	}
-	return result.outcome.String(), result.reason
+	return result.outcome.String(), result.reason, err
 }
 
 // gf-2axm: ONE TABLE of the states a listed recipient can be in and how the
@@ -180,6 +180,7 @@ func TestRelayMailWakeStateTable(t *testing.T) {
 		setup  func(c *relayNotifyCity, info session.Info)
 		want   string // asked, declined or failed
 		reason string // the policy's reason, for a decline
+		cause  string // what a failure's error names
 	}
 	block := func(name, key, value, reason string) state {
 		return state{name: name, meta: map[string]string{key: value}, want: "declined", reason: reason}
@@ -224,10 +225,10 @@ func TestRelayMailWakeStateTable(t *testing.T) {
 		// A recipient free to take a turn is asked.
 		{name: "idle", want: "asked"},
 		// Failures to ask.
-		{name: "recipient unreadable after its list", want: "failed", setup: func(c *relayNotifyCity, info session.Info) {
+		{name: "recipient unreadable after its list", want: "failed", cause: "store read failed", setup: func(c *relayNotifyCity, info session.Info) {
 			c.store = &failingStore{Store: c.store, id: info.ID, readsOK: 2}
 		}},
-		{name: "start request not written", want: "failed", setup: func(c *relayNotifyCity, info session.Info) {
+		{name: "start request not written", want: "failed", cause: "store write failed", setup: func(c *relayNotifyCity, info session.Info) {
 			namedAsleep(c, info)
 			c.store = &failingStore{Store: c.store, id: info.ID, failUpdate: true}
 		}},
@@ -246,9 +247,12 @@ func TestRelayMailWakeStateTable(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(c, info)
 			}
-			got, reason := c.decision(m, "hub")
+			got, reason, err := c.decision(m, "hub")
 			if got != tc.want || (tc.want == "declined" && reason != tc.reason) {
 				t.Fatalf("answered %s (reason %q), want %s (reason %q)", got, reason, tc.want, tc.reason)
+			}
+			if tc.cause != "" && (err == nil || !strings.Contains(err.Error(), tc.cause)) {
+				t.Fatalf("failure %v does not name its cause %q", err, tc.cause)
 			}
 		})
 	}
