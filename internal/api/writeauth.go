@@ -170,6 +170,14 @@ func isSafeReadMethod(method string) bool {
 // reject must be turned away here first; otherwise a valid grant is spent on a
 // request that never mutates and the legitimate retry is misread as a replay.
 func writeAuthMiddleware(v *citywriteauth.Verifier, readOnly bool, next http.Handler) http.Handler {
+	return scopedWriteAuthMiddleware(v, readOnly, nil, next)
+}
+
+// scopedWriteAuthMiddleware is writeAuthMiddleware with the hardened
+// listener's scope. With a non-nil scope a verified grant is admitted by the
+// key that signed it, and every grant the gate decides is recorded (see
+// hardenedWriteScope). A nil scope is the plain gate.
+func scopedWriteAuthMiddleware(v *citywriteauth.Verifier, readOnly bool, scope *hardenedWriteScope, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// G11: /svc/* is excluded from the grant gate (a service call is not a
 		// gc-config object mutation and can't bind a grant), so on a
@@ -256,10 +264,18 @@ func writeAuthMiddleware(v *citywriteauth.Verifier, readOnly bool, next http.Han
 		if err != nil {
 			// Deliberately generic to the client (no verification oracle); the
 			// specific reason is for server-side audit, not the response.
+			if scope != nil {
+				scope.recordRejected(w, r, city, err)
+			}
 			problemWriteAuthRejected.writeTo(w)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verifiedWriteKidKey{}, grant.Kid)))
+		r = r.WithContext(context.WithValue(r.Context(), verifiedWriteKidKey{}, grant.Kid))
+		if scope != nil {
+			scope.serve(w, r, city, grant.Kid, next)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

@@ -123,7 +123,7 @@ allowed_hosts = ["city.example.ts.net"]
 [supervisor.hardened]
 bind = "127.0.0.1"                # default; reachable only through the TLS front on this host
 port = 8447
-write_auth_verify_key = "peer:<base64 ed25519 pubkey>"   # or use trusted_keys_dir below
+write_auth_verify_key = "peer:<base64 ed25519 pubkey>"   # an operator's key; a city that only mails you goes in trusted_keys_dir below
 read_auth_verify_key = "peer:<base64 ed25519 pubkey>"
 read_auth_required = true
 ```
@@ -155,8 +155,10 @@ floor and uses the audience `gc-city-read`.
 
 With `read_auth_verify_key` set, city reads on the hardened port need a grant
 signed by that key. With `trusted_keys_dir` and no `read_auth_verify_key`, city
-reads on the hardened port are refused; registered cities send with write grants
-and read nothing there. A public TLS front, such as a Funnel or a provider's
+reads on the hardened port are refused. A registered city's key does one thing
+on this port: it delivers mail (`POST /v0/city/{city}/mail`). No GET or HEAD is
+answered for it, and every other write it signs is refused with 403 before any
+handler runs. A public TLS front, such as a Funnel or a provider's
 public TLS port, can expose that port without putting peer cities on a private
 network. Keep the primary listener private. Without either setting, the listener inherits
 the primary's read posture and emits the G23 unauthenticated-read-plane warning,
@@ -165,10 +167,11 @@ network front; the primary read gate alone does not cover aggregate events or da
 
 ### Register or revoke trusted cities without restarting
 
-Use a directory to trust each city's public key for write grants, so a
-registered city can send mail and other mutations. A directory key never signs
-a read: reads on this port need the listener's own `read_auth_verify_key`, and
-without one every city read is refused:
+Use a directory to let each registered city deliver mail to this city. A
+directory key verifies a write grant for one operation,
+`POST /v0/city/{city}/mail`. Every other mutation it signs is refused, and it
+never signs a read: reads on this port need the listener's own
+`read_auth_verify_key`, and without one every city read is refused:
 
 ```toml
 [supervisor.hardened]
@@ -191,8 +194,11 @@ reload or wait. Removing the last key keeps both grant gates active and rejects
 all directory-signed writes. A reload never changes the read keys. The single-use
 grant record survives every reload.
 
-The inline `write_auth_verify_key` list is merged with the directory; the
-inline `read_auth_verify_key` list alone verifies reads. A directory kid that
+The inline `write_auth_verify_key` list is merged with the directory. An
+inline write key is an operator's key: a grant it signs may make every per-city
+mutation. A directory key may only deliver mail. A peer that only sends mail
+belongs in the directory, never in the inline list. The inline
+`read_auth_verify_key` list alone verifies reads. A directory kid that
 also appears in either inline list, or in the primary listener's write or read
 key list, is an error. Inline hardened read and write keys may share kids, but a
 kid cannot also appear in the primary listener's key list for the same audience.
@@ -213,6 +219,22 @@ the independent timer refreshes trust without waiting for a reconcile request.
 Read grants use `gc-write-mint --aud gc-city-read` with the GET/HEAD request
 binding described below. Context-driven read-grant minting is still a separate
 client feature; `gc --context` currently supplies write grants only.
+
+The supervisor's log holds one line for each write the hardened listener
+decides with a grant, naming the key that signed it. `key` is `inline`,
+`directory`, or `none` for a grant that did not verify: that line has `kid=""`
+and the reason it failed (`bad-signature`, `expired`, `replay`, and so on). A
+delivery and a refused write by city `a`'s key look like this
+(`TestHardenedWriteRecord` pins the form):
+
+```text
+gc supervisor: hardened write: decision=admitted kid="a" key=directory op="POST /v0/city/{cityName}/mail" city="b" status=201 reason=ok req_id=3f9c2a1b7d004e65
+gc supervisor: hardened write: decision=refused kid="a" key=directory op="POST /v0/city/{cityName}/sling" city="b" status=403 reason=scope req_id=8b1d0c4f2e6a9375
+```
+
+`req_id` matches the request log's line for the same request, which has the
+path. A record line never holds the grant, a key, the request path, query or
+body, a header, an error's text, or any field of a mail.
 
 ## 4. Configure the client context
 
@@ -297,19 +319,21 @@ cannot see your local rig config or create a local bead).
 ### 5a. Cross-city mail (city ↔ city, real sender identity)
 
 Two hardened cities can mail each other with `gc` alone — no ssh, no
-`--from human`. Each city holds its own private key and configures the *peer's*
-public key (kid = peer city name) as both hardened verify keys. On city B:
+`--from human`. Each city holds its own private key and registers the *peer's*
+public key in its trusted directory, as `<peer city name>.pub`. On city B,
+`/srv/gc/trusted-cities/a.pub` holds city A's public key:
 
 ```toml
 [supervisor.hardened]
 port = 8447
-write_auth_verify_key = "a:<city A public key>"
-read_auth_verify_key = "a:<city A public key>"
-read_auth_required = true
+trusted_keys_dir = "/srv/gc/trusted-cities" # a.pub: city A's public key
+read_auth_required = true                   # with no read_auth_verify_key, city reads are refused
 ```
 
-City A uses the same shape with city B's public key and kid `b`. Each context's
-write minter uses its own private key and pins the receiving city's name.
+City A uses the same shape with city B's public key in `b.pub`. Each city can
+then deliver mail to the other and nothing else. Each context's write minter
+uses its own private key, signs with its own city's name as the kid, and pins
+the receiving city's name.
 
 ```bash
 # on city A (context "b" points at city B's hardened port; grant signed with A's key, kid "a")
@@ -320,11 +344,28 @@ gc --context a mail send mayor -s "Re: hello from A" -m "…"
 ```
 
 The sender defaults to `<local city>/<identity>`. Use `--from` to override it.
+A recipient may trust exactly one thing about the sender of a mail delivered
+through a directory key: the text before the first slash is the id of the key
+that delivered it, verified by this listener; everything after it is the
+sending side's own word. The listener stores such a sender as
+`<key id>/<name>`: unchanged when the key file is named as the sending city
+names itself, prefixed with the key id otherwise. The mail is never bound to a
+session of this city, and its record carries `mail.delivered_key_id`. The
+promise that a key can only send as itself is the built-in mail provider's; on
+the `exec:` bridge to mcp_agent_mail
+(`contrib/mail-scripts/gc-mail-mcp-agent-mail`), which keeps each sender's name
+and token at the sender read as a file path, it rests on one check and on the
+naming rule below: the listener answers 400 to a delivered sender whose name
+after the key id has a `.` or `..` segment, an empty segment, a backslash or a
+control character, and no rig of this city is named as a key id.
 Broadcasts with `--all` are local only. On B, a bare `gc mail reply <id>`
 answers A through B's context whose `city` is `a`. With no such context, or
-with two, it exits 1 and names the `gc --context <city> mail send` form. The
-From alone picks the city, so the answer goes to the city the From names,
-which may not be the city the mail came from.
+with two, it exits 1 and names the `gc --context <city> mail send` form. For a
+mail delivered through a directory key the From begins with the delivering
+key's id, so a bare reply goes to the city that key file is named for; name
+each key file as its city names itself, or the bare reply exits 1 and names
+the explicit form. For a mail sent with an inline key the From is as the sender
+wrote it, and it alone picks the city.
 
 To request a recipient turn, run `gc mail send --context b worker "Update" --notify --json`.
 The receiving city stores the mail, then decides the request by the recipient's
@@ -365,8 +406,8 @@ without it and reports `notified: false`.
 
 A send without `--notify` makes exactly one request:
 `POST /v0/city/{peer}/mail`. It performs no city lookup, version request, session
-resolution, or follow-up read, so the existing `grant_command` works with both
-keys enabled. The context currently supplies write grants only. A plain remote
+resolution, or follow-up read, so the existing `grant_command` works against a
+peer that refuses reads. The context currently supplies write grants only. A plain remote
 `mail inbox` fails explicitly with `missing X-GC-City-Read grant` on a read-gated
 peer; it never reports an empty inbox. Read the local inbox on the receiving
 city, or use a freshly signed read request as above with the mail path and query
@@ -374,11 +415,13 @@ bound into its digest. Remote workflows that read or follow events likewise
 need read grants; the write-only one-liner in §5 requires the private-network
 configuration without the hardened read key.
 
-**Naming rule.** The peer stores an unknown sender literally, but if it has a
-*session* whose alias equals the qualified sender (a rig named after the sending
-city, so `citadel/mayor` is one of its own agents) its beadmail binds the
-message to that local session and a reply routes there. Do not name a rig after
-a city that mails you.
+**Naming rule.** A mail delivered through a directory key is never bound to a
+local session. If this city has a rig named as a directory key's id, a
+delivered sender can still *look* like one of that rig's agents
+(`<key id>/<agent>`), and a bare reply then refuses to choose or answers the
+local agent. Do not name a rig after a city that mails you. A mail sent with an
+inline key is stored as the sender wrote it, and a name that is a local
+session's is bound to that session.
 
 ## 6. Failure and resume recipes
 

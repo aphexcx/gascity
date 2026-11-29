@@ -38,6 +38,10 @@ const (
 	// even for older clients that query only mail.dedup_key.
 	filingKey      = "mail.filing_key"
 	filingBodyHash = "mail.filing_body_hash"
+	// deliveryFilingKey keeps a delivery's filing key, from
+	// mail.DeliveryFilingKey, in a field of its own, so an API filing and a
+	// delivery never share one whatever text a caller sends as its key.
+	deliveryFilingKey = "mail.delivery_filing_key"
 
 	cachedSessionBeadRefreshInterval = 30 * time.Second
 )
@@ -278,6 +282,49 @@ func (p *Provider) SendFiling(from, to, subject, body, key, bodyHash string) (ma
 		filingKey:      key,
 		filingBodyHash: bodyHash,
 	})
+}
+
+// Deliver implements the optional [mail.DeliveryProvider] capability. The
+// sender is stamped from the verified key id and never put to the city's
+// session directory, so a delivery is never bound to a local session. The key
+// id is kept under [mail.DeliveredKeyIDMetadataKey].
+func (p *Provider) Deliver(d mail.Delivery) (mail.Message, error) {
+	if d.To == "" || d.Subject == "" {
+		return mail.Message{}, fmt.Errorf("beadmail deliver: recipient and subject are required")
+	}
+	from, err := mail.DeliveredSender(d.KeyID, d.From)
+	if err != nil {
+		return mail.Message{}, fmt.Errorf("beadmail deliver: %w", err)
+	}
+	metadata := map[string]string{mail.DeliveredKeyIDMetadataKey: d.KeyID}
+	if d.FilingKey != "" || d.BodyHash != "" {
+		if d.BodyHash == "" || !strings.HasPrefix(d.FilingKey, d.KeyID+"/") {
+			return mail.Message{}, fmt.Errorf("beadmail deliver: a filing needs the delivering key's own filing key and a request hash")
+		}
+		metadata[deliveryFilingKey] = d.FilingKey
+		metadata[filingBodyHash] = d.BodyHash
+	}
+	b, err := p.createMessageBead(d.Subject, d.Body, from, d.To, []string{"thread:" + generateThreadID()}, metadata)
+	if err != nil {
+		return mail.Message{}, fmt.Errorf("beadmail deliver: %w", err)
+	}
+	return beadToMessage(b), nil
+}
+
+// LookupDelivery returns the delivery filed under filingKey, including after
+// archive. It reads delivery filings only, never an API filing.
+func (p *Provider) LookupDelivery(filingKey, bodyHash string) (mail.Message, bool, error) {
+	entries, err := p.messagesWithKey(deliveryFilingKey, filingKey, true)
+	if err != nil {
+		return mail.Message{}, false, fmt.Errorf("looking up mail delivery: %w", err)
+	}
+	if len(entries) == 0 {
+		return mail.Message{}, false, nil
+	}
+	if entries[0].Metadata[filingBodyHash] != bodyHash {
+		return mail.Message{}, false, mail.ErrFilingMismatch
+	}
+	return beadToMessage(entries[0]), true, nil
 }
 
 // SendHandoff creates a handoff message from a [mail.HandoffIntent]. It speaks
