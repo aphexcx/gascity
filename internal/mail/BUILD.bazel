@@ -15,6 +15,7 @@ go_library(
 go_test(
     name = "mail_test",
     srcs = [
+        "delivered_name_test.go",
         "delivery_test.go",
         "fake_conformance_test.go",
         "resolve_test.go",

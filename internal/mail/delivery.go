@@ -3,6 +3,7 @@ package mail //nolint:revive // internal package, always imported qualified
 import (
 	"errors"
 	"strings"
+	"unicode"
 )
 
 // A delivery is a mail a registered city's key delivered through a city's
@@ -24,12 +25,24 @@ const deliveredSenderDefaultName = "human"
 // sender: an empty one, or one that holds a slash.
 var ErrDeliveryKeyID = errors.New("mail delivery: key id is empty or holds a slash")
 
+// ErrDeliveredSenderName is returned for a written sender whose name, after
+// the key id, is not ordinary segments joined by slashes.
+var ErrDeliveredSenderName = errors.New("mail delivery: the sender's name holds a . or .. segment, an empty segment, a backslash or a control character")
+
 // DeliveredSender returns the sender a city stores for a mail delivered under
 // the verified key keyID, where written is the sender the delivery wrote. The
 // result is keyID/NAME. NAME is written with its surrounding white space
 // removed and then one leading "keyID/" removed; when nothing but white space
 // is left, NAME is "human". The text before the first slash of the result is
 // therefore always keyID, and the rest is never empty.
+//
+// NAME must be ordinary segments joined by slashes, as gc's own senders are
+// (an agent inside a rig writes RIG/AGENT). A NAME with a . or .. segment, an
+// empty segment (a leading, trailing or doubled slash), a backslash or a
+// control character returns [ErrDeliveredSenderName]: a provider that keeps
+// per-sender state at the sender read as a file path would read such a NAME
+// as another sender's path, and a view that prints the sender would print its
+// control characters.
 func DeliveredSender(keyID, written string) (string, error) {
 	if err := checkDeliveryKeyID(keyID); err != nil {
 		return "", err
@@ -38,7 +51,25 @@ func DeliveredSender(keyID, written string) (string, error) {
 	if strings.TrimSpace(name) == "" {
 		name = deliveredSenderDefaultName
 	}
+	if !ordinarySegments(name) {
+		return "", ErrDeliveredSenderName
+	}
 	return keyID + "/" + name, nil
+}
+
+// ordinarySegments reports whether name is ordinary segments joined by
+// slashes: no segment is empty, . or .., and no backslash or control
+// character appears.
+func ordinarySegments(name string) bool {
+	if strings.ContainsFunc(name, func(r rune) bool { return r == '\\' || unicode.IsControl(r) }) {
+		return false
+	}
+	for _, segment := range strings.Split(name, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // DeliveryFilingKey returns the key a delivery under keyID is filed under when
@@ -83,9 +114,10 @@ type Delivery struct {
 // registered city's key delivered.
 //
 // Deliver stores the message with the sender DeliveredSender(d.KeyID, d.From)
-// and records d.KeyID under [DeliveredKeyIDMetadataKey]. It never resolves the
-// sender against the city's sessions and never binds the message to a local
-// session. It requires a recipient and a subject.
+// and records d.KeyID under [DeliveredKeyIDMetadataKey]; when DeliveredSender
+// returns an error, Deliver stores nothing and returns it. It never resolves
+// the sender against the city's sessions and never binds the message to a
+// local session. It requires a recipient and a subject.
 //
 // LookupDelivery returns the delivery filed under filingKey, including after
 // archive, and [ErrFilingMismatch] when that filing was made with another

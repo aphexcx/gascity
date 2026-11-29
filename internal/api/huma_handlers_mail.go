@@ -381,8 +381,15 @@ func (s *Server) humaHandleMailGet(ctx context.Context, input *MailGetInput) (*I
 
 // humaHandleMailSend is the Huma-typed handler for POST /v0/mail.
 // Body validation (To and Subject required, minLength:"1") is enforced by
-// the framework from MailSendInput's struct tags.
+// the framework from MailSendInput's struct tags. A delivery whose sender the
+// stamp refuses is answered before the recipient is looked up, any provider
+// is asked or its Idempotency-Key is taken.
 func (s *Server) humaHandleMailSend(ctx context.Context, input *MailSendInput) (*IndexOutput[MailSendResult], error) {
+	if kid := deliveringKid(ctx); kid != "" {
+		if _, err := mail.DeliveredSender(kid, input.Body.From); err != nil {
+			return nil, deliveredSenderError(err)
+		}
+	}
 	resolved, resolveErr := s.resolveMailSendRecipientWithContext(ctx, input.Body.To)
 	if resolveErr != nil {
 		return nil, mailRecipientError(resolveErr)
@@ -453,6 +460,16 @@ func mailRecipientError(err error) error {
 	return apierr.StoreUnavailable.Msg(err.Error())
 }
 
+// deliveredSenderError answers a delivered sender the stamp refuses. A name
+// that is not ordinary segments joined by slashes is the request's fault and
+// answers 400; a key id the gate verified that cannot head a sender is not.
+func deliveredSenderError(err error) error {
+	if errors.Is(err, mail.ErrDeliveredSenderName) {
+		return apierr.InvalidRequest.Msg(err.Error())
+	}
+	return apierr.Internal.Msg(err.Error())
+}
+
 // mailDeliveryIdempotencyPath scopes the replay cache of deliveries. The
 // cache key is "POST:" + path + ":" + key, so a delivery's begins
 // "POST:/v0/mail#delivery:" and no other send, reply or endpoint can produce
@@ -500,7 +517,7 @@ func (s *Server) fileMail(ctx context.Context, mp mail.Provider, input *MailSend
 func (s *Server) fileDelivery(ctx context.Context, mp mail.Provider, kid string, input *MailSendInput) (mail.Message, error) {
 	from, err := mail.DeliveredSender(kid, input.Body.From)
 	if err != nil {
-		return mail.Message{}, apierr.Internal.Msg(err.Error())
+		return mail.Message{}, deliveredSenderError(err)
 	}
 	deliverer, capable := mp.(mail.DeliveryProvider)
 	deliver := func(filingKey, bodyHash string) (mail.Message, error) {

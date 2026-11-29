@@ -48,13 +48,14 @@ type senderListener struct {
 	keys        map[string]ed25519.PrivateKey
 	inlinePriv  ed25519.PrivateKey
 	primaryPriv ed25519.PrivateKey
+	log         *logCapture
 }
 
 func newSenderListener(t *testing.T, kids ...string) *senderListener {
 	t.Helper()
 	pinWriteAuthEnv(t)
 	dir := t.TempDir()
-	l := &senderListener{keys: make(map[string]ed25519.PrivateKey)}
+	l := &senderListener{keys: make(map[string]ed25519.PrivateKey), log: &logCapture{}}
 	for _, kid := range kids {
 		pub, priv := mustKeypair(t)
 		writeTrustedKey(t, dir, kid, pub)
@@ -73,7 +74,10 @@ func newSenderListener(t *testing.T, kids ...string) *senderListener {
 	h, err := NewHardenedAuth(newMux(), supervisor.Section{Hardened: supervisor.HardenedListener{
 		Port: 8447, TrustedKeysDir: dir, TrustedKeysReloadInterval: "0",
 		WriteAuthVerifyKey: inlineWriteKid + ":" + base64.StdEncoding.EncodeToString(inlinePub),
-	}}, t.Logf)
+	}}, func(format string, args ...any) {
+		l.log.logf(format, args...)
+		t.Logf(format, args...)
+	})
 	if err != nil {
 		t.Fatalf("NewHardenedAuth: %v", err)
 	}
@@ -106,6 +110,7 @@ type mailPostBody struct {
 	To      string `json:"to"`
 	Subject string `json:"subject"`
 	Body    string `json:"body,omitempty"`
+	Notify  bool   `json:"notify,omitempty"`
 }
 
 type mailPostAnswer struct {

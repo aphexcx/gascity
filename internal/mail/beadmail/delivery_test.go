@@ -6,6 +6,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mail/mailtest"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -63,6 +64,34 @@ func TestDeliverNeverAsksTheSessionDirectory(t *testing.T) {
 		if err != nil || read.From != "alpha/worker" || read.FromSessionID != "" {
 			t.Errorf("read back %q: %+v, %v", written, read, err)
 		}
+	}
+}
+
+// A delivery whose name, after the key id, is not ordinary segments joined by
+// slashes is refused and stores nothing. A rig agent's name keeps its slash.
+func TestDeliverRefusesANameThatIsAPath(t *testing.T) {
+	store := beads.NewMemStore()
+	p := NewWithSessionDirectory(store, unaskedDirectory{t})
+	for _, written := range mailtest.RefusedDeliveredNames("alpha") {
+		msg, err := p.Deliver(mail.Delivery{KeyID: "alpha", From: written, To: "human", Subject: "update", Body: "hello"})
+		if !errors.Is(err, mail.ErrDeliveredSenderName) {
+			t.Errorf("Deliver(%q) = stored %q, %v; want ErrDeliveredSenderName", written, msg.From, err)
+		}
+	}
+	stored, err := store.List(beads.ListQuery{Type: messageBeadType, TierMode: beads.TierBoth, IncludeClosed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 0 {
+		froms := make([]string, 0, len(stored))
+		for _, b := range stored {
+			froms = append(froms, b.From)
+		}
+		t.Errorf("refused deliveries stored %d messages from %q, want none", len(stored), froms)
+	}
+	msg, err := p.Deliver(mail.Delivery{KeyID: "alpha", From: mailtest.RigAgentName, To: "human", Subject: "update", Body: "hello"})
+	if err != nil || msg.From != "alpha/"+mailtest.RigAgentName {
+		t.Errorf("Deliver(%q) = %q, %v; want alpha/%s", mailtest.RigAgentName, msg.From, err, mailtest.RigAgentName)
 	}
 }
 
