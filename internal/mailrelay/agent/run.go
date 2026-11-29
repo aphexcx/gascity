@@ -423,6 +423,9 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		if err := r.in.remember(key, now); err != nil {
 			return false, err
 		}
+		if res.id == "" {
+			res = r.nameFiling(ctx, key, label.From, m, res)
+		}
 		r.log.printf("filed number=%d id=%q from=%s mail=%s", dl.Number, label.ID, label.From, res.id)
 		r.tell(ctx, dl.Number, label, m, res)
 		if ctx.Err() != nil {
@@ -470,13 +473,41 @@ func (r *receiver) tell(ctx context.Context, number int64, label envelope.Label,
 	if recipient == "" {
 		recipient = m.To
 	}
-	via, err := tell(ctx, r.d.GC, notice{recipient: recipient, sender: label.From + "/" + m.From, subject: m.Subject, mailID: res.id})
+	outcome, reason, err := tell(ctx, r.d.GC, notice{recipient: recipient, peer: label.From, mailID: res.id})
 	if err != nil {
-		r.log.printf("tell-failed number=%d mail=%s %s", number, res.id, err.Error())
-		r.status.fault(Fault{At: r.d.Now(), Kind: "tell", Number: number, From: label.From, ID: label.ID, Detail: "gc could not tell the recipient"})
+		r.log.printf("tell-failed number=%d id=%q from=%s mail=%s %s", number, label.ID, label.From, res.id, err.Error())
+		detail := "gc could not tell the recipient"
+		if errors.Is(err, errNoMailID) {
+			detail = errNoMailID.Error() + "; the recipient was not told"
+		}
+		r.status.fault(Fault{At: r.d.Now(), Kind: "tell", Number: number, From: label.From, ID: label.ID, Detail: detail})
 		return
 	}
-	r.log.printf("told number=%d mail=%s via=%s", number, res.id, via)
+	switch outcome {
+	case toldDeclined:
+		r.log.printf("declined number=%d mail=%s reason=%q", number, res.id, reason)
+	case toldAsked:
+		line := fmt.Sprintf("told number=%d mail=%s via=wake-policy", number, res.id)
+		if reason != "" {
+			line += fmt.Sprintf(" reason=%q", reason)
+		}
+		r.log.printf("%s", line)
+	default:
+		r.log.printf("told number=%d mail=%s via=%s", number, res.id, outcome)
+	}
+}
+
+// nameFiling asks the city once more, under the same filing key, for the id
+// of a mail it answered 201 for without a readable body. The city already
+// holds the mail and answers the replay with it. An answer without an id
+// leaves the filing as it was, and the tell that follows records a fault that
+// names the mail.
+func (r *receiver) nameFiling(ctx context.Context, key, senderCity string, m envelope.Mail, filed filingResult) filingResult {
+	again := r.city.file(ctx, key, senderCity, m)
+	if again.kind != filingFiled || again.id == "" {
+		return filed
+	}
+	return again
 }
 
 // readPins reads the peers folder before a batch, so a pin added, changed

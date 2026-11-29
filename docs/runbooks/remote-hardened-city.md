@@ -404,6 +404,16 @@ The response reports `notified: true` when the peer accepts the request and
 inbox. If an older peer rejects the `notify` field, the sender retries once
 without it and reports `notified: false`.
 
+Mail that arrives through the mail relay meets the same list. The relay agent
+files each mail it opened under a peer's pinned key, then runs
+`gc mail notify --peer <id> <message-id>`, where `<id>` is that peer's city id
+on the relay: the name of its `<id>.pub` file in the agent's peers folder. A
+recipient with a list is woken only when the list names `city:<id>`, within
+the same budget; one with no list gets the explicit request. A declined wake
+leaves the mail in the inbox. Give a peer's key file the same name in
+`trusted_keys_dir` and in the relay agent's peers folder, so one `city:` entry
+names one city whichever way its mail comes.
+
 A send without `--notify` makes exactly one request:
 `POST /v0/city/{peer}/mail`. It performs no city lookup, version request, session
 resolution, or follow-up read, so the existing `grant_command` works against a

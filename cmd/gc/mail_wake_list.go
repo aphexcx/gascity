@@ -84,6 +84,59 @@ func decideMailWake(agent config.Agent, sender mailWakeSender, facts mailWakeFac
 	return action, ""
 }
 
+// mailWakeOutcome is how the wake policy answered one request.
+type mailWakeOutcome int
+
+const (
+	// mailWakeDeclined: the policy's own rules give no turn. The sender is
+	// not listed, the budget is spent, a return hop would follow, or the
+	// recipient's settings or session state rule a wake out.
+	mailWakeDeclined mailWakeOutcome = iota
+	// mailWakeAsked: a turn was requested.
+	mailWakeAsked
+	// mailWakeFailed: a read or write of a store, a lookup or a delivery
+	// failed, so the policy could not finish deciding or asking.
+	mailWakeFailed
+)
+
+// String names the outcome as gc mail notify reports it.
+func (o mailWakeOutcome) String() string {
+	switch o {
+	case mailWakeAsked:
+		return "asked"
+	case mailWakeFailed:
+		return "failed"
+	}
+	return "declined"
+}
+
+// mailWakeResult is the policy's answer to one request. Each place the policy
+// answers sets its outcome; no caller reads the reason to learn it. asked
+// reports whether a turn was requested, in full or in part (a named session
+// created before a later step failed or declined); reason is the short word
+// a diagnostic prints, and may be empty. A request that created the
+// recipient's named session before a block or a spent budget stopped it is
+// asked, with that reason as a note: the session will start.
+type mailWakeResult struct {
+	outcome mailWakeOutcome
+	asked   bool
+	reason  string
+	// cause is the error behind a failed answer, when there was one.
+	cause error
+}
+
+func mailWakeDecline(reason string) mailWakeResult {
+	return mailWakeResult{outcome: mailWakeDeclined, reason: reason}
+}
+
+func mailWakeAskedTurn(reason string) mailWakeResult {
+	return mailWakeResult{outcome: mailWakeAsked, asked: true, reason: reason}
+}
+
+func mailWakeFailedAsk(asked bool, reason string, cause error) mailWakeResult {
+	return mailWakeResult{outcome: mailWakeFailed, asked: asked, reason: reason, cause: cause}
+}
+
 // mailWakeRecordAttempts bounds how often one request reads the wake history
 // again after a concurrent request for the same recipient recorded first.
 const mailWakeRecordAttempts = 5
@@ -139,11 +192,11 @@ func newLocalMailWake(cityPath string, cfg *config.City, store, sessions beads.S
 		if identity.key == "" || message.To == "human" {
 			return false
 		}
-		asked, reason := p.request(message, sender, identity, now().UTC(), mailWakeHost{})
-		if reason != "" {
-			fmt.Fprintf(stderr, "%s: %s: %s\n", command, message.To, reason) //nolint:errcheck // best-effort stderr
+		result := p.request(message, sender, identity, now().UTC(), mailWakeHost{})
+		if result.reason != "" {
+			fmt.Fprintf(stderr, "%s: %s: %s\n", command, message.To, result.reason) //nolint:errcheck // best-effort stderr
 		}
-		return asked
+		return result.asked
 	}
 }
 
@@ -199,7 +252,7 @@ func (p localMailWakePolicy) sender(address, resolved, stamped string) mailWakeS
 	return mailWakeSender{a.QualifiedName(), id}
 }
 
-func (p localMailWakePolicy) request(message mail.Message, address string, sender mailWakeSender, now time.Time, host mailWakeHost) (bool, string) {
+func (p localMailWakePolicy) request(message mail.Message, address string, sender mailWakeSender, now time.Time, host mailWakeHost) mailWakeResult {
 	sp := host.provider
 	city := loadedCityName(p.cfg, p.cityPath)
 	id := message.ToSessionID
@@ -213,38 +266,41 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 	if err == nil {
 		info, err = p.front.Get(id)
 		if err != nil {
-			return false, ""
+			return mailWakeFailedAsk(false, "", err)
 		}
 		var ok bool
 		a, ok = p.agent(info)
 		if !ok {
-			return false, ""
+			return mailWakeDecline("")
 		}
 		facts.recipientID = id
 		facts.named = configuredNamedSessionBeadHasSpecInfo(info, p.cfg, city)
 	} else {
 		if !errors.Is(err, session.ErrSessionNotFound) {
-			return false, ""
+			return mailWakeFailedAsk(false, "", err)
 		}
 		spec, ok, lookupErr := findNamedSessionSpecForTarget(p.cfg, city, message.To)
-		if lookupErr != nil || !ok || spec.Agent == nil {
-			return false, ""
+		if lookupErr != nil {
+			return mailWakeFailedAsk(false, "", lookupErr)
+		}
+		if !ok || spec.Agent == nil {
+			return mailWakeDecline("")
 		}
 		a = *spec.Agent
 		if !slices.Contains(a.MailWakeFrom, sender.agent) {
-			return false, ""
+			return mailWakeDecline("")
 		}
 		closed, lookupErr := session.HasClosedOrArchivedNamedSession(p.sessions, spec.Identity)
 		if lookupErr != nil {
-			return false, "lookup"
+			return mailWakeFailedAsk(false, "lookup", lookupErr)
 		}
 		if closed {
-			return false, "closed"
+			return mailWakeDecline("closed")
 		}
 		facts.named = true
 	}
 	if !slices.Contains(a.MailWakeFrom, sender.agent) {
-		return false, ""
+		return mailWakeDecline("")
 	}
 	// Generic rig templates share one configured sender-list identity. Bind
 	// the recipient copy to its concrete rig for the controller's predicate.
@@ -257,28 +313,28 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 		}
 	}
 	if isAgentEffectivelySuspendedWith(p.cfg, p.cityPath, &a, loadSuspensionStateBestEffort(p.cityPath)) {
-		return false, "suspended"
+		return mailWakeDecline("suspended")
 	}
 	var target nudgeTarget
 	if facts.recipientID != "" {
 		wait, waitErr := p.front.HasOpenMailWakeWait(id)
 		if waitErr != nil {
-			return false, "wait-lookup"
+			return mailWakeFailedAsk(false, "wait-lookup", waitErr)
 		}
 		if block := session.MailWakeBlock(info, wait, false); block != "" {
-			return false, block
+			return mailWakeDecline(block)
 		}
 		target = resolveNudgeTargetFromSessionInfo(p.cityPath, p.cfg, info)
 		if sp == nil {
 			ctx := sessionProviderContextForCity(p.cfg, p.cityPath, os.Getenv("GC_SESSION"))
 			sp, err = newSessionProviderFromContext(ctx, newSessionBeadSnapshotFromInfos([]session.Info{info}))
 			if err != nil {
-				return false, "provider"
+				return mailWakeFailedAsk(false, "provider", err)
 			}
 		}
 		obs, observeErr := workerObserveNudgeTarget(target, p.sessions, sp)
 		if observeErr != nil {
-			return false, "observe"
+			return mailWakeFailedAsk(false, "observe", observeErr)
 		}
 		facts.running = obs.Running
 		facts.ordinary = session.MailWakeBlock(info, wait, true) == ""
@@ -288,13 +344,13 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 	}
 	action, reason := decideMailWake(a, sender, facts, nil, nil, now)
 	if action == mailWakeNone {
-		return false, reason
+		return mailWakeDecline(reason)
 	}
 	var incoming, outgoing []session.MailWakeEntry
 	if id != "" {
 		incoming, err = p.front.MailWakeHistory(id)
 		if err != nil {
-			return false, "history"
+			return mailWakeFailedAsk(false, "history", err)
 		}
 	}
 	// Only a local session has a history of its own to check for a return
@@ -302,12 +358,12 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 	if _, peer := config.MailWakePeerKid(sender.agent); !peer && sender.key != "human" {
 		outgoing, err = p.front.MailWakeHistory(sender.key)
 		if err != nil {
-			return false, "history"
+			return mailWakeFailedAsk(false, "history", err)
 		}
 	}
 	action, reason = decideMailWake(a, sender, facts, incoming, outgoing, now)
 	if action == mailWakeNone {
-		return false, reason
+		return mailWakeDecline(reason)
 	}
 	// A request the history refuses was answered above without waiting. One
 	// that may proceed is counted one at a time by its controller: under the
@@ -321,28 +377,30 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 	defer reserved()
 	if host.reserve != nil && id != "" {
 		if incoming, err = p.front.MailWakeHistory(id); err != nil {
-			return false, "history"
+			return mailWakeFailedAsk(false, "history", err)
 		}
 		if action, reason = decideMailWake(a, sender, facts, incoming, outgoing, now); action == mailWakeNone {
-			return false, reason
+			return mailWakeDecline(reason)
 		}
 	}
 	created := action == mailWakeCreate
 	if created {
 		id, err = resolveSessionIDWithOptions(p.cityPath, p.cfg, p.sessions, message.To, namedSessionResolveOptions{materialize: true, provider: sp})
 		if err != nil {
-			return false, "create"
+			return mailWakeFailedAsk(false, "create", err)
 		}
 		info, err = p.front.Get(id)
 		if err != nil {
-			return true, "lookup"
+			return mailWakeFailedAsk(true, "lookup", err)
 		}
 		wait, err := p.front.HasOpenMailWakeWait(id)
 		if err != nil {
-			return true, "wait-lookup"
+			return mailWakeFailedAsk(true, "wait-lookup", err)
 		}
 		if block := session.MailWakeBlock(info, wait, false); block != "" {
-			return true, block
+			// The session is created, so a turn is requested in part; the block
+			// is a note, as the API reports it.
+			return mailWakeAskedTurn(block)
 		}
 		target = resolveNudgeTargetFromSessionInfo(p.cityPath, p.cfg, info)
 	}
@@ -352,15 +410,18 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 			break
 		}
 		if !errors.Is(err, session.ErrMailWakeHistoryChanged) || attempt == mailWakeRecordAttempts {
-			return created, "history-write"
+			return mailWakeFailedAsk(created, "history-write", err)
 		}
 		// A concurrent request for this recipient recorded first. Count the
 		// budget against what it wrote, then reserve again.
 		if incoming, err = p.front.MailWakeHistory(id); err != nil {
-			return created, "history"
+			return mailWakeFailedAsk(created, "history", err)
 		}
 		if again, reason := decideMailWake(a, sender, facts, incoming, outgoing, now); again == mailWakeNone {
-			return created, reason
+			if created {
+				return mailWakeAskedTurn(reason)
+			}
+			return mailWakeDecline(reason)
 		}
 	}
 	reserved()
@@ -379,13 +440,13 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 		})
 		item, landed, err = deliverLiveMailReminder(ctx, target, p.sessions, sp, item)
 		if errors.Is(err, errMailReminderWithdrawn) {
-			return false, ""
+			return mailWakeDecline("")
 		}
 		if err != nil {
-			return false, "delivery"
+			return mailWakeFailedAsk(false, "delivery", err)
 		}
 		if landed {
-			return true, ""
+			return mailWakeAskedTurn("")
 		}
 	}
 	nudges := host.nudges
@@ -396,22 +457,25 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 		if action == mailWakeRemind {
 			_ = releaseLiveNudgeReservation(target, sp, item.ID)
 		}
-		return created, "queue"
+		return mailWakeFailedAsk(created, "queue", err)
 	}
 	switch action {
 	case mailWakeStart:
 		asked, err := p.front.RequestMailWake(id, now)
 		if err != nil || !asked {
 			if err := rollbackQueuedNudge(p.cityPath, nudgeFrontDoor(nudges), item, "mail wake refused"); err != nil {
-				return false, "rollback"
+				return mailWakeFailedAsk(false, "rollback", err)
 			}
-			return false, "wake-refused"
+			if err != nil {
+				return mailWakeFailedAsk(false, "wake-request", err)
+			}
+			return mailWakeDecline("wake-refused")
 		}
 		if err := nudgePokeController(p.cityPath); err != nil {
-			return true, "poke"
+			return mailWakeAskedTurn("poke")
 		}
 	case mailWakeRemind:
 		maybeStartNudgePoller(target)
 	}
-	return true, ""
+	return mailWakeAskedTurn("")
 }

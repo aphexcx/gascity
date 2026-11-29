@@ -2512,6 +2512,7 @@ gc mail
 | [gc mail inbox](#gc-mail-inbox) | List unread messages (defaults to your inbox) |
 | [gc mail mark-read](#gc-mail-mark-read) | Mark a message as read |
 | [gc mail mark-unread](#gc-mail-mark-unread) | Mark a message as unread |
+| [gc mail notify](#gc-mail-notify) | Request a recipient turn for mail a peer city sent |
 | [gc mail peek](#gc-mail-peek) | Show a message without marking it as read |
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
@@ -2644,6 +2645,46 @@ gc mail mark-unread <id> [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--json` | bool |  | emit JSONL result |
+
+## gc mail notify
+
+Request a recipient turn for a stored message that the peer city &lt;city&gt; sent.
+
+The mail relay's agent runs this after it files a mail whose signature it
+verified under the peer's pinned key; --peer names that peer, and the message
+must be filed as mail from it, its sender starting with &lt;city&gt;/. The request is
+decided as the receiving city decides a peer's notify request through its API.
+A recipient with a mail_wake_from list is reminded, or started under
+mail_wake_start, only when the list names city:&lt;city&gt;, within its budget of
+three wakes per peer city in 15 minutes; the sender the mail writes is never
+matched against the list. A recipient with no list gets the explicit request
+that --notify makes. Mail for human requests nothing.
+
+A declined request is not an error: the mail stays in the inbox, the reason
+is printed on stderr, and the command exits 0. That covers the list, the
+budget, the recipient's settings, and every session state that rules a wake
+out. It exits 1 when the message is not the peer's, when the message, the
+city or the recipient cannot be read, or when a store read or write, a lookup
+or a delivery fails while asking; the error then names the step and its
+cause, and says if a turn was still requested in part. With --json the
+answer is one JSON object whose outcome is asked or declined, or a JSON error
+for an exit of 1.
+
+```
+gc mail notify --peer <city> <message-id> [flags]
+```
+
+**Example:**
+
+```
+gc mail notify --peer hub gm-abc123
+gc mail notify --json --peer hub gm-abc123
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--json` | bool |  | emit the policy's answer as one JSON object |
+| `--peer` | string |  | the peer city that sent the mail, as a wake list names it after city: |
 
 ## gc mail peek
 

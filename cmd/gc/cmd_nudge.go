@@ -1694,35 +1694,15 @@ func (cs *controllerState) NotifyListedMail(message mail.Message, originKid stri
 		return true, false
 	}
 	policy := localMailWakePolicy{cityPath, cfg, work, sessions, sessionFrontDoor(sessions), mp}
-	id := message.ToSessionID
-	var err error
-	if id == "" {
-		id, err = resolveSessionIDAllowClosedWithConfig(cityPath, cfg, sessions, message.To)
-	}
-	var recipient config.Agent
-	switch {
-	case err == nil:
-		info, lookupErr := policy.front.Get(id)
-		if lookupErr != nil {
-			return true, false
-		}
-		recipient, _ = policy.agent(info)
-	case errors.Is(err, session.ErrSessionNotFound):
-		spec, found, lookupErr := findNamedSessionSpecForTarget(cfg, loadedCityName(cfg, cityPath), message.To)
-		if lookupErr != nil {
-			return true, false
-		}
-		if found && spec.Agent != nil {
-			recipient = *spec.Agent
-		}
-	default:
+	id, list, err := policy.recipientWakeList(message)
+	if err != nil {
 		return true, false
 	}
-	if len(recipient.MailWakeFrom) == 0 {
+	if len(list) == 0 {
 		return false, false
 	}
 	peer := config.MailWakePeer(originKid)
-	if originKid == "" || !slices.Contains(recipient.MailWakeFrom, peer) {
+	if originKid == "" || !slices.Contains(list, peer) {
 		return true, false
 	}
 	// The listed path runs on what this controller holds, never on a
@@ -1730,7 +1710,7 @@ func (cs *controllerState) NotifyListedMail(message mail.Message, originKid stri
 	if host.provider == nil || host.nudges.Store == nil {
 		return true, false
 	}
-	if err == nil {
+	if id != "" {
 		// One live delivery per recipient at a time, shared with NotifyMail:
 		// a reminder that overlaps another goes to the queue.
 		_, busy := cs.liveMailNotifies.LoadOrStore(id, struct{}{})
@@ -1739,8 +1719,7 @@ func (cs *controllerState) NotifyListedMail(message mail.Message, originKid stri
 		}
 		host.queueOnly = busy
 	}
-	asked, _ := policy.request(message, peer, mailWakeSender{peer, peer}, time.Now().UTC(), host)
-	return true, asked
+	return true, policy.request(message, peer, mailWakeSender{peer, peer}, time.Now().UTC(), host).asked
 }
 
 var _ api.ListedMailNotifier = (*controllerState)(nil)

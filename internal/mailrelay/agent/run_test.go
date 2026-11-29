@@ -358,18 +358,20 @@ func TestSeenMailIsNotFiledAgain(t *testing.T) {
 	})
 }
 
-// A10: a running recipient is nudged; a stopped one gets a notice with
-// --notify; a failing gc leaves the mail filed and the place moving.
+// A10: the recipient is told through the city's own wake policy: one gc mail
+// notify for the filed mail, with the peer city whose pinned key signed it.
+// The agent never nudges the session itself, never mails a notice, and never
+// hands gc the subject. A failing gc leaves the mail filed and the place
+// moving.
 func TestTellTheRecipient(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		running, broken bool
-		nudge, notice   bool
 		failureLogLines int
 	}{
-		{name: "running", running: true, nudge: true},
-		{name: "stopped", nudge: true, notice: true},
-		{name: "gc failing", broken: true, nudge: true, notice: true, failureLogLines: 1},
+		{name: "running", running: true},
+		{name: "stopped"},
+		{name: "gc failing", broken: true, failureLogLines: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -386,18 +388,14 @@ func TestTellTheRecipient(t *testing.T) {
 				}
 				filed := city.inbox("reader")[0]
 				cmds := alpha.gc.commands()
-				nudged := slices.ContainsFunc(cmds, func(c []string) bool {
-					return isNudge(c, "reader") && strings.Contains(c[len(c)-1], "hub/writer") && strings.Contains(c[len(c)-1], subjectSentinel)
-				})
-				noticed := slices.ContainsFunc(cmds, func(c []string) bool {
-					return len(c) > 2 && c[0] == "mail" && c[1] == "send" && slices.Contains(c, "--notify") &&
-						slices.Contains(c, "--to=reader") && slices.Contains(c, "--from=human") &&
-						slices.ContainsFunc(c, func(a string) bool {
-							return strings.HasPrefix(a, "--subject=Relay mail from hub/writer") && strings.Contains(a, "hub/writer") && strings.Contains(a, subjectSentinel) && strings.Contains(a, filed.ID)
-						})
-				})
-				if nudged != tc.nudge || noticed != tc.notice {
-					t.Fatalf("nudged=%v noticed=%v, commands %q", nudged, noticed, cmds)
+				want := []string{"mail", "notify", "--json", "--peer=hub", "--", filed.ID}
+				if len(cmds) != 1 || !slices.Equal(cmds[0], want) {
+					t.Fatalf("gc commands %q, want only %q", cmds, want)
+				}
+				for _, arg := range cmds[0] {
+					if strings.Contains(arg, subjectSentinel) || strings.Contains(arg, "writer") || strings.Contains(arg, "human") {
+						t.Fatalf("gc was handed %q", arg)
+					}
 				}
 				if got := len(alpha.log.lines("tell-failed ")); got != tc.failureLogLines {
 					t.Fatalf("%d tell failure lines", got)
@@ -405,6 +403,56 @@ func TestTellTheRecipient(t *testing.T) {
 			})
 		})
 	}
+}
+
+// gf-gunk: relay mail wakes a recipient only when the recipient's wake list
+// lets the peer city that signed it, as the receiving city answers a peer's
+// API request. A list of only human is not woken by a pinned peer's mail,
+// even one that writes human as its sender; a list that names city:hub is.
+// Both mails are filed and neither decision is a fault.
+func TestRelayMailWakesOnlyWhomTheWakeListLets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		alpha.gc.running = true
+		alpha.gc.lists = map[string][]string{"reader": {"human"}, "listener": {"human", "city:hub"}}
+		city := newCityAPI(t, "alpha", "reader", "listener")
+		alpha.gc.mailTo = city.recipientOf
+		rel := newScriptedRelay()
+		asHuman := letter("reader")
+		asHuman.From = "human"
+		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+		rel.add(2, seal(t, hub, alpha, "m-2", time.Now(), asHuman))
+		rel.add(3, seal(t, hub, alpha, "m-3", time.Now(), letter("listener")))
+		run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
+		rel.recorder.await(t, "the place to pass all three", func() bool { return slices.Contains(rel.recorder.reads(), 3) })
+		run.stop(t)
+		if got := len(city.inbox("reader")); got != 2 {
+			t.Fatalf("reader holds %d mails, want both filed", got)
+		}
+		if got := len(city.inbox("listener")); got != 1 {
+			t.Fatalf("listener holds %d mails, want it filed", got)
+		}
+		if got := alpha.gc.wokenRecipients(); !slices.Equal(got, []string{"listener"}) {
+			t.Fatalf("woken %q, want only listener; commands %q", got, alpha.gc.commands())
+		}
+		if lines := alpha.log.lines("tell-failed "); len(lines) != 0 {
+			t.Fatalf("a declined wake was logged as a failure: %q", lines)
+		}
+		// gf-2axm: the log says declined for a decline, and told only for the
+		// wake that was asked for.
+		declined, told := alpha.log.lines("declined "), alpha.log.lines("told ")
+		if len(declined) != 2 || len(told) != 1 {
+			t.Fatalf("declined lines %q, told lines %q; want two declined and one told", declined, told)
+		}
+		for _, line := range declined {
+			if !strings.Contains(line, `reason="not-listed"`) {
+				t.Fatalf("declined line %q does not carry the policy's reason", line)
+			}
+		}
+		if !strings.Contains(told[0], "number=3 ") {
+			t.Fatalf("told line %q is not the listed recipient's mail", told[0])
+		}
+	})
 }
 
 // A11: a recipient the city does not have is dropped at its first refusal,
@@ -514,7 +562,10 @@ func TestPlaceAboveRelayCounterStartsOver(t *testing.T) {
 	})
 }
 
-// A 201 whose body cannot be read is still a filing: the place moves.
+// A 201 whose body cannot be read is still a filing: the place moves. The
+// agent asks the city once more under the same filing key for the mail's id;
+// when that answer cannot be read either, no gc command runs and the tell
+// failure names the mail by its relay id and sender city.
 func TestFilingAnsweredWithUnreadableBodyIsFiled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)
@@ -530,8 +581,58 @@ func TestFilingAnsweredWithUnreadableBodyIsFiled(t *testing.T) {
 		run := start(t, alpha.settings, alpha.deps(rel.transport(), apiTransport))
 		rel.recorder.await(t, "the place to move", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
 		run.stop(t)
-		if n := len(posts.all()); n != 1 {
-			t.Fatalf("filed %d times", n)
+		all := posts.all()
+		if n := len(all); n != 2 {
+			t.Fatalf("asked the city %d times, want the filing and one replay", n)
+		}
+		if a, b := all[0].header.Get("Idempotency-Key"), all[1].header.Get("Idempotency-Key"); a == "" || a != b {
+			t.Fatalf("the replay is not the same keyed filing: keys %q and %q", a, b)
+		}
+		if cmds := alpha.gc.commands(); len(cmds) != 0 {
+			t.Fatalf("gc was run without a mail id: %q", cmds)
+		}
+		lines := alpha.log.lines("tell-failed ")
+		if len(lines) != 1 || !strings.Contains(lines[0], errNoMailID.Error()) || !strings.Contains(lines[0], `id="m-1"`) || !strings.Contains(lines[0], "from=hub") {
+			t.Fatalf("tell failure lines %q, want one naming the mail m-1 from hub", lines)
+		}
+	})
+}
+
+// gf-2axm: a 201 whose body was cut is replayed under the same filing key,
+// the city answers with the mail it already holds, and the recipient is told
+// of that mail: one stored message and one wake.
+func TestTruncatedFilingAnswerIsReplayedForItsID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		city := newCityAPI(t, "alpha", "reader")
+		alpha.gc.mailTo = city.recipientOf
+		rel := newScriptedRelay()
+		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+		var answers atomic.Int32
+		apiTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			resp, err := city.transport().RoundTrip(r)
+			if err == nil && answers.Add(1) == 1 && resp.StatusCode == http.StatusCreated {
+				resp.Body.Close() //nolint:errcheck // replaced by the cut body
+				resp.Body = io.NopCloser(strings.NewReader(`{"id":`))
+			}
+			return resp, err
+		})
+		run := start(t, alpha.settings, alpha.deps(rel.transport(), apiTransport))
+		rel.recorder.await(t, "the place to move", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+		run.stop(t)
+		inbox := city.inbox("reader")
+		if len(inbox) != 1 {
+			t.Fatalf("the city holds %d mails, want the one filing", len(inbox))
+		}
+		want := []string{"mail", "notify", "--json", "--peer=hub", "--", inbox[0].ID}
+		if cmds := alpha.gc.commands(); len(cmds) != 1 || !slices.Equal(cmds[0], want) {
+			t.Fatalf("gc commands %q, want one %q", cmds, want)
+		}
+		if got := alpha.gc.wokenRecipients(); !slices.Equal(got, []string{"reader"}) {
+			t.Fatalf("woken %q, want reader once", got)
+		}
+		if lines := alpha.log.lines("tell-failed "); len(lines) != 0 {
+			t.Fatalf("tell failure lines %q", lines)
 		}
 	})
 }
@@ -790,5 +891,50 @@ func TestAgentListensOnlyOnUnixSockets(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("found %d listener calls, want the one Unix socket", calls)
+	}
+}
+
+// scriptedGC answers every gc command with one fixed output and error.
+type scriptedGC struct {
+	out []byte
+	err error
+}
+
+func (g scriptedGC) Run(context.Context, ...string) ([]byte, error) { return g.out, g.err }
+
+// gf-2axm: tell reads gc mail notify's typed answer: asked or declined with
+// the policy's reason; a failure keeps gc's own error message; an answer that
+// does not parse, or names another outcome, is a failure.
+func TestTellReadsTheTypedAnswer(t *testing.T) {
+	n := notice{recipient: "reader", peer: "hub", mailID: "gc-1"}
+	for _, tc := range []struct {
+		name            string
+		gc              scriptedGC
+		outcome, reason string
+		failure         string // what the error must say; empty for none
+	}{
+		{name: "asked", gc: scriptedGC{out: []byte(`{"ok":true,"outcome":"asked"}` + "\n")}, outcome: toldAsked},
+		{name: "asked with a note", gc: scriptedGC{out: []byte(`{"ok":true,"outcome":"asked","reason":"poke"}`)}, outcome: toldAsked, reason: "poke"},
+		{name: "declined", gc: scriptedGC{out: []byte(`{"ok":true,"outcome":"declined","reason":"drained"}`)}, outcome: toldDeclined, reason: "drained"},
+		{name: "failed", gc: scriptedGC{
+			out: []byte(`{"schema_version":"1","ok":false,"error":{"code":"mail_notify_failed","message":"gc mail notify: reader: asking for the turn failed: history-write: store write failed","exit_code":1}}`),
+			err: errors.New("exit status 1"),
+		}, failure: `error="gc mail notify: reader: asking for the turn failed: history-write: store write failed"`},
+		{name: "failed without an answer", gc: scriptedGC{err: errors.New("exit status 1")}, failure: `notify="exit status 1"`},
+		{name: "no answer", gc: scriptedGC{out: []byte("Requested a turn for reader\n")}, failure: "gc answered no result"},
+		{name: "another outcome", gc: scriptedGC{out: []byte(`{"ok":true,"outcome":"maybe"}`)}, failure: "maybe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outcome, reason, err := tell(context.Background(), tc.gc, n)
+			if tc.failure != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.failure) {
+					t.Fatalf("err=%v, want one that says %q", err, tc.failure)
+				}
+				return
+			}
+			if err != nil || outcome != tc.outcome || reason != tc.reason {
+				t.Fatalf("outcome=%q reason=%q err=%v, want %q %q", outcome, reason, err, tc.outcome, tc.reason)
+			}
+		})
 	}
 }

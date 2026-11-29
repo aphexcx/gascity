@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "next_id": 212,
+  "next_id": 213,
   "permanent_ids": [
     {
       "name": "help",
@@ -2352,6 +2352,21 @@
       "classification": "mail-mark-unread",
       "owner": "immediate",
       "id": 82
+    },
+    {
+      "path": "gc mail notify",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": false,
+      "effective_hidden": false,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
+      "recording_policy": "recordable",
+      "mode": "standard",
+      "notice_policy": "eligible",
+      "classification": "mail-notify",
+      "owner": "immediate",
+      "id": 212
     },
     {
       "path": "gc mail peek",
