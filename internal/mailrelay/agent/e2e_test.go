@@ -102,7 +102,7 @@ func askCount(r *recorder, city string) int {
 // isWakeRequest reports whether cmd hands the filed mail id to the city's wake
 // policy as mail from the peer city.
 func isWakeRequest(cmd []string, peer, id string) bool {
-	return slices.Equal(cmd, []string{"mail", "notify", "--peer=" + peer, "--", id})
+	return slices.Equal(cmd, []string{"mail", "notify", "--json", "--peer=" + peer, "--", id})
 }
 
 func keyFileContents(t *testing.T, c *cityFixture) []string {

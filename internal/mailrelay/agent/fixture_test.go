@@ -386,7 +386,8 @@ func (c *cityAPI) posts() []recorded { return c.recorder.matching("POST", "/mail
 // they woke. A direct nudge reaches a running session and a mail sent with
 // --notify asks for a turn, both whatever the recipient's wake list says.
 // mail notify asks for a turn only when the recipient has no wake list or its
-// list names the peer city the command was given.
+// list names the peer city the command was given, and with --json answers
+// asked, or declined with the reason not-listed.
 type standInGC struct {
 	mu      sync.Mutex
 	running bool
@@ -395,12 +396,13 @@ type standInGC struct {
 	after   func(args []string)
 	// lists holds each recipient's mail_wake_from.
 	lists map[string][]string
-	// mailTo names the recipient of a filed mail; nil when no test asks.
+	// mailTo names the recipient of a filed mail; nil when no test asks, and
+	// then mail notify asks for every turn.
 	mailTo func(id string) string
 	woken  []string
 }
 
-func (g *standInGC) Run(_ context.Context, args ...string) error {
+func (g *standInGC) Run(_ context.Context, args ...string) ([]byte, error) {
 	g.mu.Lock()
 	g.calls = append(g.calls, append([]string(nil), args...))
 	running, broken, after, lists, mailTo := g.running, g.broken, g.after, g.lists, g.mailTo
@@ -409,13 +411,14 @@ func (g *standInGC) Run(_ context.Context, args ...string) error {
 		defer after(args)
 	}
 	if broken {
-		return errors.New("gc: exit status 2")
+		return nil, errors.New("gc: exit status 2")
 	}
 	var woken string
+	var answer []byte
 	switch {
 	case len(args) >= 4 && args[0] == "session" && args[1] == "nudge":
 		if !running {
-			return errors.New("gc session nudge: session not running: exit status 1")
+			return nil, errors.New("gc session nudge: session not running: exit status 1")
 		}
 		woken = args[3]
 	case len(args) >= 2 && args[0] == "mail" && args[1] == "send" && slices.Contains(args, "--notify"):
@@ -424,11 +427,18 @@ func (g *standInGC) Run(_ context.Context, args ...string) error {
 				woken = to
 			}
 		}
-	case len(args) >= 2 && args[0] == "mail" && args[1] == "notify" && mailTo != nil:
+	case len(args) >= 2 && args[0] == "mail" && args[1] == "notify":
 		peer, id := notifyArgs(args)
-		to := mailTo(id)
-		if list := lists[to]; peer != "" && (len(list) == 0 || slices.Contains(list, "city:"+peer)) {
-			woken = to
+		asked := mailTo == nil
+		if mailTo != nil {
+			to := mailTo(id)
+			if list := lists[to]; peer != "" && (len(list) == 0 || slices.Contains(list, "city:"+peer)) {
+				woken, asked = to, true
+			}
+		}
+		answer = []byte(`{"schema_version":"1","ok":true,"command":"mail.notify","action":"notify","outcome":"declined","reason":"not-listed"}` + "\n")
+		if asked {
+			answer = []byte(`{"schema_version":"1","ok":true,"command":"mail.notify","action":"notify","outcome":"asked"}` + "\n")
 		}
 	}
 	if woken != "" {
@@ -436,7 +446,7 @@ func (g *standInGC) Run(_ context.Context, args ...string) error {
 		g.woken = append(g.woken, woken)
 		g.mu.Unlock()
 	}
-	return nil
+	return answer, nil
 }
 
 // notifyArgs reads the peer city and the mail id of a mail notify command.

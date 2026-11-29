@@ -388,7 +388,7 @@ func TestTellTheRecipient(t *testing.T) {
 				}
 				filed := city.inbox("reader")[0]
 				cmds := alpha.gc.commands()
-				want := []string{"mail", "notify", "--peer=hub", "--", filed.ID}
+				want := []string{"mail", "notify", "--json", "--peer=hub", "--", filed.ID}
 				if len(cmds) != 1 || !slices.Equal(cmds[0], want) {
 					t.Fatalf("gc commands %q, want only %q", cmds, want)
 				}
@@ -437,6 +437,20 @@ func TestRelayMailWakesOnlyWhomTheWakeListLets(t *testing.T) {
 		}
 		if lines := alpha.log.lines("tell-failed "); len(lines) != 0 {
 			t.Fatalf("a declined wake was logged as a failure: %q", lines)
+		}
+		// gf-2axm: the log says declined for a decline, and told only for the
+		// wake that was asked for.
+		declined, told := alpha.log.lines("declined "), alpha.log.lines("told ")
+		if len(declined) != 2 || len(told) != 1 {
+			t.Fatalf("declined lines %q, told lines %q; want two declined and one told", declined, told)
+		}
+		for _, line := range declined {
+			if !strings.Contains(line, `reason="not-listed"`) {
+				t.Fatalf("declined line %q does not carry the policy's reason", line)
+			}
+		}
+		if !strings.Contains(told[0], "number=3 ") {
+			t.Fatalf("told line %q is not the listed recipient's mail", told[0])
 		}
 	})
 }
@@ -548,9 +562,10 @@ func TestPlaceAboveRelayCounterStartsOver(t *testing.T) {
 	})
 }
 
-// A 201 whose body cannot be read is still a filing: the place moves. With
-// no mail id there is no stored mail for gc to judge the turn by, so no gc
-// command runs and the tell failure names the missing id, not gc.
+// A 201 whose body cannot be read is still a filing: the place moves. The
+// agent asks the city once more under the same filing key for the mail's id;
+// when that answer cannot be read either, no gc command runs and the tell
+// failure names the mail by its relay id and sender city.
 func TestFilingAnsweredWithUnreadableBodyIsFiled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)
@@ -566,13 +581,57 @@ func TestFilingAnsweredWithUnreadableBodyIsFiled(t *testing.T) {
 		run := start(t, alpha.settings, alpha.deps(rel.transport(), apiTransport))
 		rel.recorder.await(t, "the place to move", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
 		run.stop(t)
-		if n := len(posts.all()); n != 1 {
-			t.Fatalf("filed %d times", n)
+		all := posts.all()
+		if n := len(all); n != 2 {
+			t.Fatalf("asked the city %d times, want the filing and one replay", n)
+		}
+		if a, b := all[0].header.Get("Idempotency-Key"), all[1].header.Get("Idempotency-Key"); a == "" || a != b {
+			t.Fatalf("the replay is not the same keyed filing: keys %q and %q", a, b)
 		}
 		if cmds := alpha.gc.commands(); len(cmds) != 0 {
 			t.Fatalf("gc was run without a mail id: %q", cmds)
 		}
-		if lines := alpha.log.lines("tell-failed "); len(lines) != 1 || !strings.Contains(lines[0], errNoMailID.Error()) {
+		lines := alpha.log.lines("tell-failed ")
+		if len(lines) != 1 || !strings.Contains(lines[0], errNoMailID.Error()) || !strings.Contains(lines[0], `id="m-1"`) || !strings.Contains(lines[0], "from=hub") {
+			t.Fatalf("tell failure lines %q, want one naming the mail m-1 from hub", lines)
+		}
+	})
+}
+
+// gf-2axm: a 201 whose body was cut is replayed under the same filing key,
+// the city answers with the mail it already holds, and the recipient is told
+// of that mail: one stored message and one wake.
+func TestTruncatedFilingAnswerIsReplayedForItsID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		city := newCityAPI(t, "alpha", "reader")
+		alpha.gc.mailTo = city.recipientOf
+		rel := newScriptedRelay()
+		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+		var answers atomic.Int32
+		apiTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			resp, err := city.transport().RoundTrip(r)
+			if err == nil && answers.Add(1) == 1 && resp.StatusCode == http.StatusCreated {
+				resp.Body.Close() //nolint:errcheck // replaced by the cut body
+				resp.Body = io.NopCloser(strings.NewReader(`{"id":`))
+			}
+			return resp, err
+		})
+		run := start(t, alpha.settings, alpha.deps(rel.transport(), apiTransport))
+		rel.recorder.await(t, "the place to move", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+		run.stop(t)
+		inbox := city.inbox("reader")
+		if len(inbox) != 1 {
+			t.Fatalf("the city holds %d mails, want the one filing", len(inbox))
+		}
+		want := []string{"mail", "notify", "--json", "--peer=hub", "--", inbox[0].ID}
+		if cmds := alpha.gc.commands(); len(cmds) != 1 || !slices.Equal(cmds[0], want) {
+			t.Fatalf("gc commands %q, want one %q", cmds, want)
+		}
+		if got := alpha.gc.wokenRecipients(); !slices.Equal(got, []string{"reader"}) {
+			t.Fatalf("woken %q, want reader once", got)
+		}
+		if lines := alpha.log.lines("tell-failed "); len(lines) != 0 {
 			t.Fatalf("tell failure lines %q", lines)
 		}
 	})
