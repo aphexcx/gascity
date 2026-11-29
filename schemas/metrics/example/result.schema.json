@@ -221,7 +221,8 @@
               "beads-city-migrate-proxied",
               "maintenance-owner-backfill",
               "nudge-replay",
-              "extmsg-bindings"
+              "extmsg-bindings",
+              "mail-notify"
             ]
           },
           "event_id": {

@@ -20,7 +20,9 @@ import (
 )
 
 // Remote mail uses a city-scoped client. The server resolves the recipient
-// and stores the sender address asserted by the client. A city-write grant
+// and stores the sender address asserted by the client. Through a registered
+// city's directory key a hardened listener stores it as "<key id>/<name>",
+// never bound to a local session. A city-write grant
 // authorizes the request to its destination. The default return address
 // is "<local city>/<identity>", and --from overrides it verbatim.
 
@@ -64,7 +66,9 @@ func localCityNameForRemoteMail() string {
 // discoverable). The peer stores an unknown sender literally; if the peer
 // happens to have a session whose alias equals this string (a rig named after
 // the sending city), its beadmail binds the message to that session — so a
-// peer must not name a rig after a city that mails it (see the runbook).
+// peer must not name a rig after a city that mails it (see the runbook). A
+// mail delivered through a peer's directory key is instead stored as
+// "<key id>/<name>" and never bound to a session.
 func remoteMailSender(from string) string {
 	if from = strings.TrimSpace(from); from != "" {
 		return from

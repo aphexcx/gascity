@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
@@ -169,6 +170,14 @@ func isSafeReadMethod(method string) bool {
 // reject must be turned away here first; otherwise a valid grant is spent on a
 // request that never mutates and the legitimate retry is misread as a replay.
 func writeAuthMiddleware(v *citywriteauth.Verifier, readOnly bool, next http.Handler) http.Handler {
+	return scopedWriteAuthMiddleware(v, readOnly, nil, next)
+}
+
+// scopedWriteAuthMiddleware is writeAuthMiddleware with the hardened
+// listener's scope. With a non-nil scope a verified grant is admitted by the
+// key that signed it, and every grant the gate decides is recorded (see
+// hardenedWriteScope). A nil scope is the plain gate.
+func scopedWriteAuthMiddleware(v *citywriteauth.Verifier, readOnly bool, scope *hardenedWriteScope, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// G11: /svc/* is excluded from the grant gate (a service call is not a
 		// gc-config object mutation and can't bind a grant), so on a
@@ -251,14 +260,35 @@ func writeAuthMiddleware(v *citywriteauth.Verifier, readOnly bool, next http.Han
 			City:      city,
 			ReqDigest: citywriteauth.ReqDigest(r.Method, r.URL.Path, r.URL.RawQuery, body),
 		}
-		if _, err := v.Verify(token, expect); err != nil {
+		grant, err := v.Verify(token, expect)
+		if err != nil {
 			// Deliberately generic to the client (no verification oracle); the
 			// specific reason is for server-side audit, not the response.
+			if scope != nil {
+				scope.recordRejected(w, r, city, err)
+			}
 			problemWriteAuthRejected.writeTo(w)
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), verifiedWriteKidKey{}, grant.Kid))
+		if scope != nil {
+			scope.serve(w, r, city, grant.Kid, next)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// verifiedWriteKidKey is the context key for the key id of the write grant
+// the gate verified. The type is unexported so only the gate can set it.
+type verifiedWriteKidKey struct{}
+
+// verifiedWriteKid returns the key id of the write grant this request's gate
+// verified. It is empty for a request that passed no write gate, whatever the
+// request says about itself.
+func verifiedWriteKid(ctx context.Context) string {
+	kid, _ := ctx.Value(verifiedWriteKidKey{}).(string)
+	return kid
 }
 
 // Pre-serialized RFC 9457 problem responses for the write-auth gate. Like the

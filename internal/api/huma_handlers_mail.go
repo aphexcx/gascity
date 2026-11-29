@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/telemetry"
 )
 
@@ -380,14 +381,18 @@ func (s *Server) humaHandleMailGet(ctx context.Context, input *MailGetInput) (*I
 
 // humaHandleMailSend is the Huma-typed handler for POST /v0/mail.
 // Body validation (To and Subject required, minLength:"1") is enforced by
-// the framework from MailSendInput's struct tags.
+// the framework from MailSendInput's struct tags. A delivery whose sender the
+// stamp refuses is answered before the recipient is looked up, any provider
+// is asked or its Idempotency-Key is taken.
 func (s *Server) humaHandleMailSend(ctx context.Context, input *MailSendInput) (*IndexOutput[MailSendResult], error) {
+	if kid := deliveringKid(ctx); kid != "" {
+		if _, err := mail.DeliveredSender(kid, input.Body.From); err != nil {
+			return nil, deliveredSenderError(err)
+		}
+	}
 	resolved, resolveErr := s.resolveMailSendRecipientWithContext(ctx, input.Body.To)
 	if resolveErr != nil {
-		if errors.Is(resolveErr, errMailNoBeadStore) {
-			return nil, apierr.InvalidRequest.Msg(resolveErr.Error())
-		}
-		return nil, apierr.InvalidRequest.Msg(resolveErr.Error())
+		return nil, mailRecipientError(resolveErr)
 	}
 
 	mp := s.findMailProvider(input.Body.Rig)
@@ -395,7 +400,15 @@ func (s *Server) humaHandleMailSend(ctx context.Context, input *MailSendInput) (
 		return nil, apierr.InvalidRequest.Msg("no mail provider available")
 	}
 
-	msg, err := withIdempotency(s.idem, "/v0/mail", input.IdempotencyKey, input.Body,
+	idemPath, idemKey := "/v0/mail", input.IdempotencyKey
+	if kid := deliveringKid(ctx); kid != "" && idemKey != "" {
+		filing, err := mail.DeliveryFilingKey(kid, idemKey)
+		if err != nil {
+			return nil, apierr.Internal.Msg(err.Error())
+		}
+		idemPath, idemKey = mailDeliveryIdempotencyPath, filing
+	}
+	msg, err := withIdempotency(s.idem, idemPath, idemKey, input.Body,
 		func() (MailSendResult, error) {
 			sent, sendErr := s.fileMail(ctx, mp, input)
 			if sendErr != nil {
@@ -403,10 +416,8 @@ func (s *Server) humaHandleMailSend(ctx context.Context, input *MailSendInput) (
 			}
 			result := MailSendResult{Message: sent}
 			if input.Body.Notify {
-				if policy, ok := s.state.(interface {
-					NotifyListedMail(mail.Message) (listed, notified bool)
-				}); ok {
-					if listed, notified := policy.NotifyListedMail(sent); listed {
+				if policy, ok := s.state.(ListedMailNotifier); ok {
+					if listed, notified := policy.NotifyListedMail(sent, verifiedWriteKid(ctx)); listed {
 						result.Notified = &notified
 						return result, nil
 					}
@@ -433,20 +444,50 @@ func (s *Server) humaHandleMailSend(ctx context.Context, input *MailSendInput) (
 	}, nil
 }
 
+// mailRecipientError answers a failure to resolve a mail's recipient. An
+// address the city has no recipient for, or one that names more than one, is
+// the request's fault and answers 400. Any other failure is not, chiefly a
+// store the recipient is looked up in that cannot be read: it answers 503,
+// so the sender can file the same mail again later.
+func mailRecipientError(err error) error {
+	switch {
+	case errors.Is(err, errMailNoBeadStore),
+		errors.Is(err, session.ErrSessionNotFound),
+		errors.Is(err, session.ErrAmbiguous),
+		errors.Is(err, errConfiguredNamedSessionConflict):
+		return apierr.InvalidRequest.Msg(err.Error())
+	}
+	return apierr.StoreUnavailable.Msg(err.Error())
+}
+
+// deliveredSenderError answers a delivered sender the stamp refuses. A name
+// that is not ordinary segments joined by slashes is the request's fault and
+// answers 400; a key id the gate verified that cannot head a sender is not.
+func deliveredSenderError(err error) error {
+	if errors.Is(err, mail.ErrDeliveredSenderName) {
+		return apierr.InvalidRequest.Msg(err.Error())
+	}
+	return apierr.Internal.Msg(err.Error())
+}
+
+// mailDeliveryIdempotencyPath scopes the replay cache of deliveries. The
+// cache key is "POST:" + path + ":" + key, so a delivery's begins
+// "POST:/v0/mail#delivery:" and no other send, reply or endpoint can produce
+// it: their paths are fixed and none continues "/v0/mail" with "#".
+const mailDeliveryIdempotencyPath = "/v0/mail#delivery"
+
 func (s *Server) fileMail(ctx context.Context, mp mail.Provider, input *MailSendInput) (mail.Message, error) {
+	if kid := deliveringKid(ctx); kid != "" {
+		return s.fileDelivery(ctx, mp, kid, input)
+	}
 	send := func(create func(from, to, subject, body string) (mail.Message, error)) (mail.Message, error) {
 		to, err := s.resolveMailSendRecipientWithContext(ctx, input.Body.To)
 		if err != nil {
-			return mail.Message{}, apierr.InvalidRequest.Msg(err.Error())
+			return mail.Message{}, mailRecipientError(err)
 		}
-		msg, err := create(input.Body.From, to, input.Body.Subject, input.Body.Body)
-		telemetry.RecordMailOp(ctx, "send", err)
-		if err != nil {
-			return mail.Message{}, apierr.Internal.Msg(err.Error())
-		}
-		msg.Rig = input.Body.Rig
-		s.recordMailEvent(events.MailSent, msg.From, msg.ID, msg.Rig, &msg)
-		return msg, nil
+		return s.recordSentMail(ctx, input.Body.Rig, func() (mail.Message, error) {
+			return create(input.Body.From, to, input.Body.Subject, input.Body.Body)
+		})
 	}
 	key := input.IdempotencyKey
 	if key == "" {
@@ -457,9 +498,78 @@ func (s *Server) fileMail(ctx context.Context, mp mail.Provider, input *MailSend
 		return mail.Message{}, apierr.NotImplemented.Msg("mail provider does not support durable keyed filings")
 	}
 	bodyHash := hashBody(input.Body)
-	// Separate API processes can miss their caches together. Directory locks
-	// serialize probe + create across them. Bucket by key so unrelated sends
-	// can proceed concurrently without leaving a directory for every filing.
+	return s.fileUnderKey(ctx, key, input.Body.Rig,
+		func() (mail.Message, bool, error) { return filer.LookupFiling(key, bodyHash) },
+		func() (mail.Message, error) {
+			return send(func(from, to, subject, body string) (mail.Message, error) {
+				return filer.SendFiling(from, to, subject, body, key, bodyHash)
+			})
+		})
+}
+
+// fileDelivery stores a mail a registered city's key delivered, kid being the
+// key id the hardened listener's gate verified. The listener writes the
+// sender, mail.DeliveredSender(kid, written), and never binds it to a session
+// of this city. A provider with the mail.DeliveryProvider capability stores
+// the delivery itself, with the key id; one without it is given the stamped
+// sender through Send. A delivery sent with an Idempotency-Key is filed under
+// that key's own filing key, which needs the capability.
+func (s *Server) fileDelivery(ctx context.Context, mp mail.Provider, kid string, input *MailSendInput) (mail.Message, error) {
+	from, err := mail.DeliveredSender(kid, input.Body.From)
+	if err != nil {
+		return mail.Message{}, deliveredSenderError(err)
+	}
+	deliverer, capable := mp.(mail.DeliveryProvider)
+	deliver := func(filingKey, bodyHash string) (mail.Message, error) {
+		to, err := s.resolveMailSendRecipientWithContext(ctx, input.Body.To)
+		if err != nil {
+			return mail.Message{}, mailRecipientError(err)
+		}
+		return s.recordSentMail(ctx, input.Body.Rig, func() (mail.Message, error) {
+			if !capable {
+				return mp.Send(from, to, input.Body.Subject, input.Body.Body)
+			}
+			return deliverer.Deliver(mail.Delivery{
+				KeyID: kid, From: input.Body.From, To: to, Subject: input.Body.Subject, Body: input.Body.Body,
+				FilingKey: filingKey, BodyHash: bodyHash,
+			})
+		})
+	}
+	if input.IdempotencyKey == "" {
+		return deliver("", "")
+	}
+	if !capable {
+		return mail.Message{}, apierr.NotImplemented.Msg("mail provider does not support durable keyed deliveries")
+	}
+	filing, err := mail.DeliveryFilingKey(kid, input.IdempotencyKey)
+	if err != nil {
+		return mail.Message{}, apierr.Internal.Msg(err.Error())
+	}
+	bodyHash := hashBody(input.Body)
+	return s.fileUnderKey(ctx, filing, input.Body.Rig,
+		func() (mail.Message, bool, error) { return deliverer.LookupDelivery(filing, bodyHash) },
+		func() (mail.Message, error) { return deliver(filing, bodyHash) })
+}
+
+// recordSentMail stores one mail through create and records it: the send
+// metric, the rig tag, and the mail-sent event under the stored sender.
+func (s *Server) recordSentMail(ctx context.Context, rig string, create func() (mail.Message, error)) (mail.Message, error) {
+	msg, err := create()
+	telemetry.RecordMailOp(ctx, "send", err)
+	if err != nil {
+		return mail.Message{}, apierr.Internal.Msg(err.Error())
+	}
+	msg.Rig = rig
+	s.recordMailEvent(events.MailSent, msg.From, msg.ID, msg.Rig, &msg)
+	return msg, nil
+}
+
+// fileUnderKey returns the mail filed under key when lookup finds it, and
+// otherwise files one with create. Separate API processes can miss their
+// caches together, so a directory lock serializes probe + create across them.
+// The lock is bucketed by key so unrelated sends proceed concurrently without
+// leaving a directory for every filing.
+func (s *Server) fileUnderKey(ctx context.Context, key, rig string, lookup func() (mail.Message, bool, error), create func() (mail.Message, error)) (mail.Message, error) {
 	digest := sha256.Sum256([]byte(key))
 	dir := filepath.Join(citylayout.RuntimeDataDir(s.state.CityPath()), "mail-filing", fmt.Sprintf("%02x", digest[0]))
 	var msg mail.Message
@@ -467,7 +577,7 @@ func (s *Server) fileMail(ctx context.Context, mp mail.Provider, input *MailSend
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		stored, found, err := filer.LookupFiling(key, bodyHash)
+		stored, found, err := lookup()
 		if errors.Is(err, mail.ErrFilingMismatch) {
 			return apierr.IdempotencyMismatch.Msg("idempotency_mismatch: Idempotency-Key reused with different request body")
 		}
@@ -476,12 +586,10 @@ func (s *Server) fileMail(ctx context.Context, mp mail.Provider, input *MailSend
 		}
 		if found {
 			msg = stored
-			msg.Rig = input.Body.Rig
+			msg.Rig = rig
 			return nil
 		}
-		msg, err = send(func(from, to, subject, body string) (mail.Message, error) {
-			return filer.SendFiling(from, to, subject, body, key, bodyHash)
-		})
+		msg, err = create()
 		return err
 	})
 	return msg, err

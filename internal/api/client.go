@@ -1309,7 +1309,7 @@ func (c *Client) GetMail(id, rig string) (CachedRead[mail.Message], error) {
 // MailSendRequest carries the parameters of a mail send for Client.SendMail.
 type MailSendRequest struct {
 	Rig     string // optional rig whose mail provider receives the message
-	From    string // sender identity stored verbatim by the server (empty = server default)
+	From    string // sender identity stored by the server: verbatim for a local send or an inline key, as KEYID/NAME through a directory key (empty = server default)
 	To      string // recipient (server-side resolution)
 	Subject string // required by the API (minLength 1)
 	Body    string

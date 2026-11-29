@@ -241,7 +241,7 @@ func (sm *SupervisorMux) serveCityHookProxy(w http.ResponseWriter, r *http.Reque
 //   - /svc/* paths bypass CSRF/read-only entirely (workspace services apply
 //     their own publication rules).
 func (sm *SupervisorMux) Handler() http.Handler {
-	return sm.handlerWithAuth(sm.writeAuth, sm.readAuth, nil)
+	return sm.handlerWithAuth(sm.writeAuth, sm.readAuth, nil, nil)
 }
 
 // HardenedHandler returns the handler for the OPTIONAL hardened listener
@@ -257,21 +257,24 @@ func (sm *SupervisorMux) Handler() http.Handler {
 // with an independent verifier and refuses reads outside the per-city API.
 func (sm *SupervisorMux) HardenedHandler(writeAuth *citywriteauth.Verifier) http.Handler {
 	if sm.hardenedReadAuth != nil {
-		return sm.hardenedHandlerWithAuth(writeAuth, sm.hardenedReadAuth, true)
+		return sm.hardenedHandlerWithAuth(writeAuth, sm.hardenedReadAuth, true, nil)
 	}
-	return sm.hardenedHandlerWithAuth(writeAuth, sm.readAuth, false)
+	return sm.hardenedHandlerWithAuth(writeAuth, sm.readAuth, false, nil)
 }
 
-func (sm *SupervisorMux) hardenedHandlerWithAuth(writeAuth, readAuth *citywriteauth.Verifier, restrictReads bool) http.Handler {
+// hardenedHandlerWithAuth builds the hardened listener's chain. A non-nil
+// writeScope narrows the write gate by key (see hardenedWriteScope); with none,
+// every key that verifies is admitted on every operation.
+func (sm *SupervisorMux) hardenedHandlerWithAuth(writeAuth, readAuth *citywriteauth.Verifier, restrictReads bool, writeScope *hardenedWriteScope) http.Handler {
 	if writeAuth == nil {
 		panic("api: HardenedHandler requires a write-auth verifier")
 	}
 	if restrictReads {
-		return sm.handlerWithAuth(writeAuth, readAuth, func(next http.Handler) http.Handler {
+		return sm.handlerWithAuth(writeAuth, readAuth, writeScope, func(next http.Handler) http.Handler {
 			return hardenedListenerGuard(hardenedReadScopeGuard(next))
 		})
 	}
-	return sm.handlerWithAuth(writeAuth, readAuth, hardenedListenerGuard)
+	return sm.handlerWithAuth(writeAuth, readAuth, writeScope, hardenedListenerGuard)
 }
 
 // handlerWithAuth builds the full middleware chain around the mux with the
@@ -281,13 +284,13 @@ func (sm *SupervisorMux) hardenedHandlerWithAuth(writeAuth, readAuth *citywritea
 // gates and can never consume a single-use grant. The hardened listener uses
 // it to refuse the surfaces its per-request grant model cannot cover (see
 // hardenedListenerGuard).
-func (sm *SupervisorMux) handlerWithAuth(writeAuth, readAuth *citywriteauth.Verifier, extraGuard func(http.Handler) http.Handler) http.Handler {
+func (sm *SupervisorMux) handlerWithAuth(writeAuth, readAuth *citywriteauth.Verifier, writeScope *hardenedWriteScope, extraGuard func(http.Handler) http.Handler) http.Handler {
 	var root http.Handler = http.HandlerFunc(sm.ServeHTTP)
 	// When a verifying key is configured, gate city-scoped mutations on a
 	// signed grant. Wrapping root (innermost, after host/CORS checks) gives the
 	// middleware the request body to bind the grant to, just before dispatch.
 	if writeAuth != nil {
-		root = writeAuthMiddleware(writeAuth, sm.readOnly, root)
+		root = scopedWriteAuthMiddleware(writeAuth, sm.readOnly, writeScope, root)
 	}
 	// When a verifying key is configured, gate city-scoped reads on a signed
 	// grant. Disjoint from the write gate by method (GET/HEAD vs mutations), so

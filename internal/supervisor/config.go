@@ -79,15 +79,22 @@ type Section struct {
 // grant-gated listener. Enabled when Port > 0. A write key from WriteAuthVerifyKey
 // or TrustedKeysDir is REQUIRED — there is no unverified acknowledgement knob
 // because its whole purpose is to require grants; a hardened port without a key
-// is a boot error (fail closed). ReadAuthVerifyKey optionally gives this listener
-// its own read gate, as does TrustedKeysDir: city GET/HEAD requests require a
-// signed city read grant. Only /health and /v0/cities remain public; other reads
-// outside the per-city API are refused. Without either setting, the primary's
-// read posture is inherited and startup warns about the unauthenticated read
-// plane. The primary listener is never changed by these fields.
+// is a boot error (fail closed). ReadAuthVerifyKey gives this listener its own
+// read gate: city GET/HEAD requests require a read grant signed by one of its
+// keys. TrustedKeysDir trusts registered cities' keys for write grants only;
+// with a directory and no ReadAuthVerifyKey, every city GET/HEAD request is
+// refused. With either setting, only /health and /v0/cities remain public; other
+// reads outside the per-city API are refused. Without either setting, the
+// primary's read posture is inherited and startup warns about the
+// unauthenticated read plane. The primary listener is never changed by these
+// fields.
 type HardenedListener struct {
-	Bind               string `toml:"bind,omitempty"`
-	Port               int    `toml:"port,omitempty"`
+	Bind string `toml:"bind,omitempty"`
+	Port int    `toml:"port,omitempty"`
+	// WriteAuthVerifyKey is a comma-separated kid:base64-ed25519-public-key
+	// list of operator keys. A grant signed by one may make every per-city
+	// mutation on this listener. A peer that only sends mail belongs in
+	// TrustedKeysDir.
 	WriteAuthVerifyKey string `toml:"write_auth_verify_key,omitempty"`
 	// ReadAuthVerifyKey is a comma-separated kid:base64-ed25519-public-key list.
 	// It is independent of the primary read key and GC_CITY_READ_PUBKEY. Its kids
@@ -99,11 +106,16 @@ type HardenedListener struct {
 	// ReadAuthRequired refuses startup before either listener binds when the
 	// hardened read key and trusted_keys_dir are empty. A configured key always gates reads.
 	ReadAuthRequired bool `toml:"read_auth_required,omitempty"`
-	// TrustedKeysDir supplies both hardened verifiers with one <kid>.pub file
-	// per trusted city. Each regular file contains one standard-base64 32-byte
-	// Ed25519 public key; a trailing newline and lines starting with # are allowed.
-	// World-writable directories/files and symlink files are refused. Inline keys
-	// are merged; a duplicate kid is an error. Empty disables directory loading.
+	// TrustedKeysDir supplies the hardened write verifier with one <kid>.pub
+	// file per registered city. A directory key verifies a write grant for mail
+	// delivery only (POST /v0/city/{city}/mail): every other mutation it signs is
+	// refused, and it never verifies a read grant. Reads need ReadAuthVerifyKey;
+	// with a directory and no read key, every per-city read is refused. Each
+	// regular file contains one standard-base64 32-byte Ed25519 public key; a
+	// trailing newline and lines starting with # are allowed. World-writable
+	// directories/files and symlink files are refused. Inline write keys are
+	// merged; a directory kid that is also an inline or primary key's kid is an
+	// error. Empty disables directory loading.
 	// At boot malformed files are reported and valid files load; at least one
 	// write key is required. A failed reload retains the previous complete set.
 	// Add a file to register a city, remove it to revoke; run gc supervisor reload

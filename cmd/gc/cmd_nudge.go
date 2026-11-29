@@ -1666,9 +1666,20 @@ func sendMailNotifyWithWorker(target nudgeTarget, store beads.Store, sp runtime.
 // NotifyListedMail applies the receiving agent's wake policy before an
 // explicit request can materialize a named session. A recipient without a
 // sender list uses the ordinary explicit notification path.
-func (cs *controllerState) NotifyListedMail(message mail.Message) (listed, notified bool) {
+//
+// A request that arrives through the API is whoever's key signed it:
+// originKid is the key id of the write grant the receiving gate verified, and
+// the sender is the peer city of that key. The mail's written sender is only
+// the return address, so "human" and a local agent on a list are satisfied by
+// a local command alone. A request that passed no gate is declined.
+func (cs *controllerState) NotifyListedMail(message mail.Message, originKid string) (listed, notified bool) {
 	cs.mu.RLock()
 	cfg, cityPath, work, mp, sp := cs.cfg, cs.cityPath, cs.cityBeadStore, cs.cityMailProv, cs.sp
+	host := mailWakeHost{
+		provider: sp,
+		nudges:   beads.NudgesStore{Store: resolveNudgesStore(cs.storageRoutes, cs.cityBeadStore, cfg, cityPath, cs.eventProv)},
+		reserve:  &cs.mailWakeReserve,
+	}
 	cs.mu.RUnlock()
 	if message.To == "human" || cfg == nil || !slices.ContainsFunc(cfg.Agents, func(a config.Agent) bool { return len(a.MailWakeFrom) > 0 }) {
 		return false, false
@@ -1678,40 +1689,35 @@ func (cs *controllerState) NotifyListedMail(message mail.Message) (listed, notif
 		return true, false
 	}
 	policy := localMailWakePolicy{cityPath, cfg, work, sessions, sessionFrontDoor(sessions), mp}
-	id := message.ToSessionID
-	var err error
-	if id == "" {
-		id, err = resolveSessionIDAllowClosedWithConfig(cityPath, cfg, sessions, message.To)
-	}
-	var recipient config.Agent
-	switch {
-	case err == nil:
-		info, lookupErr := policy.front.Get(id)
-		if lookupErr != nil {
-			return true, false
-		}
-		recipient, _ = policy.agent(info)
-	case errors.Is(err, session.ErrSessionNotFound):
-		spec, found, lookupErr := findNamedSessionSpecForTarget(cfg, loadedCityName(cfg, cityPath), message.To)
-		if lookupErr != nil {
-			return true, false
-		}
-		if found && spec.Agent != nil {
-			recipient = *spec.Agent
-		}
-	default:
+	id, list, err := policy.recipientWakeList(message)
+	if err != nil {
 		return true, false
 	}
-	if len(recipient.MailWakeFrom) == 0 {
+	if len(list) == 0 {
 		return false, false
 	}
-	sender := policy.sender(message.From, "", message.FromSessionID)
-	if sender.key == "" {
+	peer := config.MailWakePeer(originKid)
+	if originKid == "" || !slices.Contains(list, peer) {
 		return true, false
 	}
-	asked, _ := policy.request(message, message.From, sender, time.Now().UTC(), sp)
-	return true, asked
+	// The listed path runs on what this controller holds, never on a
+	// provider or a store built from the process environment.
+	if host.provider == nil || host.nudges.Store == nil {
+		return true, false
+	}
+	if id != "" {
+		// One live delivery per recipient at a time, shared with NotifyMail:
+		// a reminder that overlaps another goes to the queue.
+		_, busy := cs.liveMailNotifies.LoadOrStore(id, struct{}{})
+		if !busy {
+			defer cs.liveMailNotifies.Delete(id)
+		}
+		host.queueOnly = busy
+	}
+	return true, policy.request(message, peer, mailWakeSender{peer, peer}, time.Now().UTC(), host).asked
 }
+
+var _ api.ListedMailNotifier = (*controllerState)(nil)
 
 type mailNotifyDelivery struct {
 	nudges    beads.NudgesStore
