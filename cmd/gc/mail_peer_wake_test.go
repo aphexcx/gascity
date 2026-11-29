@@ -256,8 +256,8 @@ func TestPeerCityListedByKeyIsAsked(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if from != writer.ID && stored.From != from {
-			t.Errorf("from %q: the return address was stored as %q", from, stored.From)
+		if want := "alpha/" + strings.TrimPrefix(from, "alpha/"); stored.From != want || stored.FromSessionID != "" {
+			t.Errorf("from %q: the return address was stored as %q bound to %q, want %q bound to no session", from, stored.From, stored.FromSessionID, want)
 		}
 		if typed := c.typed(reader); len(typed) != i+1 {
 			t.Fatalf("from %q: %d reminder(s) typed, want %d", from, len(typed), i+1)
@@ -310,11 +310,11 @@ func TestPeerCityCannotBeLocalAgent(t *testing.T) {
 		if answer.status != http.StatusCreated {
 			continue
 		}
-		// The written address still resolves to the local session, so the
-		// case is the one the list must refuse.
+		// The written address is a local session's. The delivery is stored
+		// under the key that sent it and bound to no session.
 		stored, err := c.state.cityMailProv.Get(answer.id)
-		if err != nil || stored.FromSessionID != writer.ID {
-			t.Errorf("%s %q: stored mail bound to %q (%v), want the local writer %q", label, from, stored.FromSessionID, err, writer.ID)
+		if err != nil || stored.FromSessionID != "" || stored.From != "alpha/"+from {
+			t.Errorf("%s %q: stored as %q bound to %q (%v), want alpha/%s bound to no session", label, from, stored.From, stored.FromSessionID, err, from)
 		}
 		c.assertDeclined("no key writing the local writer's "+label, c.unkeyed(reader.ID, from), reader)
 	}

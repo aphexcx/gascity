@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "mailtest",
-    srcs = ["conformance.go"],
+    srcs = [
+        "conformance.go",
+        "delivered_names.go",
+    ],
     importpath = "github.com/gastownhall/gascity/internal/mail/mailtest",
     visibility = ["//:__subpackages__"],
     deps = ["//internal/mail"],
