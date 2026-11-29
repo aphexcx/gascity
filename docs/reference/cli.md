@@ -2661,10 +2661,13 @@ matched against the list. A recipient with no list gets the explicit request
 that --notify makes. Mail for human requests nothing.
 
 A declined request is not an error: the mail stays in the inbox, the reason
-is printed on stderr, and the command exits 0. It exits 1 when the message is
-not the peer's, when the message, the city or the recipient cannot be read,
-or when asking for the turn fails; stdout then says if a turn was still
-requested in part.
+is printed on stderr, and the command exits 0. That covers the list, the
+budget, the recipient's settings, and every session state that rules a wake
+out. It exits 1 when the message is not the peer's, when the message, the
+city or the recipient cannot be read, or when a store read or write, a lookup
+or a delivery fails while asking; stdout then says if a turn was still
+requested in part. With --json the answer is one JSON object whose outcome is
+asked or declined, or a JSON error for an exit of 1.
 
 ```
 gc mail notify --peer <city> <message-id> [flags]
@@ -2674,10 +2677,12 @@ gc mail notify --peer <city> <message-id> [flags]
 
 ```
 gc mail notify --peer hub gm-abc123
+gc mail notify --json --peer hub gm-abc123
 ```
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--json` | bool |  | emit the policy's answer as one JSON object |
 | `--peer` | string |  | the peer city that sent the mail, as a wake list names it after city: |
 
 ## gc mail peek

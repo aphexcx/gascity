@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -81,13 +82,21 @@ func (c *relayNotifyCity) relayed(from, to string) mail.Message {
 	return m
 }
 
-func (c *relayNotifyCity) notify(m mail.Message, peer string) (bool, string, error) {
+// answer runs the relay's request through notifyPeerMail.
+func (c *relayNotifyCity) answer(m mail.Message, peer string) (mailWakeResult, error) {
 	policy := localMailWakePolicy{c.dir, c.cfg, c.store, c.store, sessionFrontDoor(c.store), c.mp}
 	explicit := func(to, id string) error {
 		c.explicit = append(c.explicit, to+" "+id)
 		return nil
 	}
 	return notifyPeerMail(policy, m, peer, c.now, mailWakeHost{}, explicit)
+}
+
+// notify reports whether a turn was requested, the policy's reason, and the
+// error of a failed answer.
+func (c *relayNotifyCity) notify(m mail.Message, peer string) (bool, string, error) {
+	result, err := c.answer(m, peer)
+	return result.asked, result.reason, err
 }
 
 func (c *relayNotifyCity) typed(name string) []string {
@@ -120,6 +129,129 @@ func (c *relayNotifyCity) queued() int {
 		c.t.Fatal(err)
 	}
 	return len(items)
+}
+
+// failingStore fails chosen reads and writes of one bead, for the policy's
+// failures to ask: every read of the bead after its first n succeed, and every
+// update of it.
+type failingStore struct {
+	beads.Store
+	id         string
+	readsOK    int
+	failUpdate bool
+	reads      int
+}
+
+func (s *failingStore) Get(id string) (beads.Bead, error) {
+	if id == s.id && s.readsOK > 0 {
+		s.reads++
+		if s.reads > s.readsOK {
+			return beads.Bead{}, errors.New("store read failed")
+		}
+	}
+	return s.Store.Get(id)
+}
+
+func (s *failingStore) Update(id string, opts beads.UpdateOpts) error {
+	if id == s.id && s.failUpdate {
+		return errors.New("store write failed")
+	}
+	return s.Store.Update(id, opts)
+}
+
+// decision runs the relay's request and says how the policy answered it:
+// asked, declined, or failed, and the policy's reason.
+func (c *relayNotifyCity) decision(m mail.Message, peer string) (string, string) {
+	result, err := c.answer(m, peer)
+	if (result.outcome == mailWakeFailed) != (err != nil) {
+		c.t.Fatalf("outcome %s with error %v: a failed answer and only a failed answer carries an error", result.outcome, err)
+	}
+	return result.outcome.String(), result.reason
+}
+
+// gf-2axm: ONE TABLE of the states a listed recipient can be in and how the
+// policy answers a relay mail from the peer it lists. Every state that rules a
+// wake out is a decline (exit 0, no tell fault), the eight the gate named
+// first; a store read or write that fails is a failure, never a decline.
+func TestRelayMailWakeStateTable(t *testing.T) {
+	type state struct {
+		name   string
+		meta   map[string]string // set on the recipient's session before the mail
+		setup  func(c *relayNotifyCity, info session.Info)
+		want   string // asked, declined or failed
+		reason string // the policy's reason, for a decline
+	}
+	block := func(name, key, value, reason string) state {
+		return state{name: name, meta: map[string]string{key: value}, want: "declined", reason: reason}
+	}
+	namedAsleep := func(c *relayNotifyCity, info session.Info) {
+		c.cfg.Agents[0].MailWakeStart = true
+		c.cfg.NamedSessions = []config.NamedSession{{Template: "listener"}}
+		managed, poke := nudgeCityUsesManagedReconciler, nudgePokeController
+		nudgeCityUsesManagedReconciler = func(string) bool { return true }
+		nudgePokeController = func(string) error { return nil }
+		c.t.Cleanup(func() { nudgeCityUsesManagedReconciler, nudgePokeController = managed, poke })
+		for key, value := range map[string]string{
+			"state": "asleep", "sleep_reason": "idle", "configured_named_session": "true",
+			"configured_named_identity": "listener", "configured_named_mode": "on_demand",
+		} {
+			if err := c.store.SetMetadata(info.ID, key, value); err != nil {
+				c.t.Fatal(err)
+			}
+		}
+		if err := c.sp.Stop(info.SessionName); err != nil {
+			c.t.Fatal(err)
+		}
+	}
+	for _, tc := range []state{
+		// The eight ordinary state blocks the gate and the read named.
+		block("drained", "state", "drained", "drained"),
+		block("quarantined", "state", "quarantined", "quarantined"),
+		block("archived", "state", "archived", "archived"),
+		block("closing", "state", "closing", "closing"),
+		block("rate_limit", "sleep_reason", "rate_limit", "rate_limit"),
+		block("context-churn", "sleep_reason", "context-churn", "context-churn"),
+		block("user-hold", "sleep_reason", "user-hold", "user-hold"),
+		block("wait-hold", "sleep_reason", "wait-hold", "wait-hold"),
+		// The blocks that were already declines stay declines.
+		block("suspended", "state", "suspended", "suspended"),
+		block("held", "held_until", "later", "held"),
+		block("quarantined until", "quarantined_until", "later", "quarantine"),
+		block("asleep for quarantine", "sleep_reason", "quarantine", "quarantine"),
+		block("asleep drained", "sleep_reason", "drained", "drained"),
+		block("waiting", "wait_hold", "true", "wait"),
+		block("stopping", "sleep_intent", "idle-stop-pending", "sleep-intent"),
+		// A recipient free to take a turn is asked.
+		{name: "idle", want: "asked"},
+		// Failures to ask.
+		{name: "recipient unreadable after its list", want: "failed", setup: func(c *relayNotifyCity, info session.Info) {
+			c.store = &failingStore{Store: c.store, id: info.ID, readsOK: 2}
+		}},
+		{name: "start request not written", want: "failed", setup: func(c *relayNotifyCity, info session.Info) {
+			namedAsleep(c, info)
+			c.store = &failingStore{Store: c.store, id: info.ID, failUpdate: true}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newRelayNotifyCity(t,
+				config.Agent{Name: "listener", Provider: "claude", StartCommand: "echo", MailWakeFrom: []string{"city:hub"}},
+			)
+			info := c.sessions["listener"]
+			for key, value := range tc.meta {
+				if err := c.store.SetMetadata(info.ID, key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := c.relayed("hub/writer", "listener")
+			if tc.setup != nil {
+				tc.setup(c, info)
+			}
+			got, reason := c.decision(m, "hub")
+			if got != tc.want || (tc.want == "declined" && reason != tc.reason) {
+				t.Fatalf("answered %s (reason %q), want %s (reason %q)", got, reason, tc.want, tc.reason)
+			}
+		})
+	}
 }
 
 // gf-gunk: a recipient whose wake list names only human is not woken by mail
@@ -274,11 +406,11 @@ func TestRelayMailToAnUnlistedRecipientIsAnExplicitRequest(t *testing.T) {
 	}
 }
 
-// gc mail notify is the command the relay agent runs after it files a mail:
-// a list of only human declines the peer and leaves the named session
-// uncreated; a list that names the peer city starts it, recorded under the
-// peer city. A peer id the wake list could never name is refused.
-func TestMailNotifyCommand(t *testing.T) {
+// newMailNotifyCLICity is a city on disk with two named recipients: reader,
+// whose list names only human, and listener, whose list names city:hub; both
+// may be started by listed mail. notify runs gc mail notify with the args.
+func newMailNotifyCLICity(t *testing.T) (string, beads.Store, mail.Provider, func(args ...string) (int, string, string)) {
+	t.Helper()
 	dir := t.TempDir()
 	clearGCEnv(t)
 	t.Setenv("GC_CITY", dir)
@@ -316,6 +448,15 @@ template = "listener"
 		code := run(append([]string{"mail", "notify"}, args...), &out, &stderr)
 		return code, out.String(), stderr.String()
 	}
+	return dir, store, mp, notify
+}
+
+// gc mail notify is the command the relay agent runs after it files a mail:
+// a list of only human declines the peer and leaves the named session
+// uncreated; a list that names the peer city starts it, recorded under the
+// peer city. A peer id the wake list could never name is refused.
+func TestMailNotifyCommand(t *testing.T) {
+	dir, store, mp, notify := newMailNotifyCLICity(t)
 	city, err := loadCityConfig(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -364,5 +505,40 @@ template = "listener"
 	}
 	if code, out, stderr := notify("--peer=hub", "--", "gc-missing"); code == 0 {
 		t.Errorf("missing mail: code=0 stdout=%q stderr=%q", out, stderr)
+	}
+}
+
+// gf-2axm: with --json the command answers how the policy decided, the relay
+// agent's typed record of the wake: declined, with the policy's reason, for a
+// list that does not name the peer; asked for one that does; a JSON error and
+// exit 1 for a failure.
+func TestMailNotifyCommandAnswersInJSON(t *testing.T) {
+	_, _, mp, notify := newMailNotifyCLICity(t)
+	answer := func(id string) (int, map[string]any) {
+		t.Helper()
+		code, out, stderr := notify("--json", "--peer=hub", "--", id)
+		var got map[string]any
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("answer is not one JSON object: %q (stderr %q): %v", out, stderr, err)
+		}
+		return code, got
+	}
+	toReader, err := mp.Send("hub/writer", "reader", "update", "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, got := answer(toReader.ID); code != 0 || got["ok"] != true || got["command"] != "mail.notify" || got["action"] != "notify" ||
+		got["id"] != toReader.ID || got["to"] != "reader" || got["outcome"] != "declined" || got["reason"] != mailWakeNotListed {
+		t.Fatalf("human-only list: code=%d answer=%v", code, got)
+	}
+	toListener, err := mp.Send("hub/writer", "listener", "update", "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, got := answer(toListener.ID); code != 0 || got["ok"] != true || got["outcome"] != "asked" || got["to"] != "listener" {
+		t.Fatalf("listed peer: code=%d answer=%v", code, got)
+	}
+	if code, got := answer("gc-missing"); code != 1 || got["ok"] != false || got["error"] == nil {
+		t.Fatalf("missing mail: code=%d answer=%v", code, got)
 	}
 }

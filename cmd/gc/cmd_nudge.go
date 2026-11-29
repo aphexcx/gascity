@@ -1719,8 +1719,7 @@ func (cs *controllerState) NotifyListedMail(message mail.Message, originKid stri
 		}
 		host.queueOnly = busy
 	}
-	asked, _ := policy.request(message, peer, mailWakeSender{peer, peer}, time.Now().UTC(), host)
-	return true, asked
+	return true, policy.request(message, peer, mailWakeSender{peer, peer}, time.Now().UTC(), host).asked
 }
 
 var _ api.ListedMailNotifier = (*controllerState)(nil)

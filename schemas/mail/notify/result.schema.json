@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["schema_version", "ok", "command", "action", "id", "to", "outcome"],
+  "properties": {
+    "schema_version": { "const": "1" },
+    "ok": { "const": true },
+    "command": { "const": "mail.notify" },
+    "action": { "const": "notify" },
+    "id": { "type": "string", "minLength": 1 },
+    "to": { "type": "string", "minLength": 1 },
+    "outcome": { "enum": ["asked", "declined"] },
+    "reason": { "type": "string" }
+  },
+  "additionalProperties": true
+}

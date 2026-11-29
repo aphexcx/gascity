@@ -71,6 +71,7 @@ go_library(
         "schemas/mail/inbox/result.schema.json",
         "schemas/mail/mark-read/result.schema.json",
         "schemas/mail/mark-unread/result.schema.json",
+        "schemas/mail/notify/result.schema.json",
         "schemas/mail/peek/result.schema.json",
         "schemas/mail/read/result.schema.json",
         "schemas/mail/reply/result.schema.json",
