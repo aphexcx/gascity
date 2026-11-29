@@ -141,7 +141,7 @@ hooks to deliver mail notifications into agent prompts.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
-				fmt.Fprintln(stderr, "gc mail: missing subcommand (archive, check, count, delete, inbox, mark-read, mark-unread, peek, read, reply, send, thread)") //nolint:errcheck // best-effort stderr
+				fmt.Fprintln(stderr, "gc mail: missing subcommand (archive, check, count, delete, inbox, mark-read, mark-unread, notify, peek, read, reply, send, thread)") //nolint:errcheck // best-effort stderr
 			} else {
 				fmt.Fprintf(stderr, "gc mail: unknown subcommand %q\n", args[0]) //nolint:errcheck // best-effort stderr
 			}
@@ -157,6 +157,7 @@ hooks to deliver mail notifications into agent prompts.`,
 		newMailInboxCmd(stdout, stderr),
 		newMailMarkReadCmd(stdout, stderr),
 		newMailMarkUnreadCmd(stdout, stderr),
+		newMailNotifyCmd(stdout, stderr),
 		newMailPeekCmd(stdout, stderr),
 		newMailReadCmd(stdout, stderr),
 		newMailReplyCmd(stdout, stderr),

@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -370,38 +371,97 @@ func (c *cityAPI) inbox(recipient string) []mail.Message {
 	return msgs
 }
 
+// recipientOf names the recipient the city filed a mail to.
+func (c *cityAPI) recipientOf(id string) string {
+	m, err := c.state.mail.Get(id)
+	if err != nil {
+		return ""
+	}
+	return m.To
+}
+
 func (c *cityAPI) posts() []recorded { return c.recorder.matching("POST", "/mail") }
 
-// standInGC answers the agent's gc commands the way gc would.
+// standInGC answers the agent's gc commands the way gc would, and keeps who
+// they woke. A direct nudge reaches a running session and a mail sent with
+// --notify asks for a turn, both whatever the recipient's wake list says.
+// mail notify asks for a turn only when the recipient has no wake list or its
+// list names the peer city the command was given.
 type standInGC struct {
 	mu      sync.Mutex
 	running bool
 	broken  bool
 	calls   [][]string
 	after   func(args []string)
+	// lists holds each recipient's mail_wake_from.
+	lists map[string][]string
+	// mailTo names the recipient of a filed mail; nil when no test asks.
+	mailTo func(id string) string
+	woken  []string
 }
 
 func (g *standInGC) Run(_ context.Context, args ...string) error {
 	g.mu.Lock()
 	g.calls = append(g.calls, append([]string(nil), args...))
-	running, broken, after := g.running, g.broken, g.after
+	running, broken, after, lists, mailTo := g.running, g.broken, g.after, g.lists, g.mailTo
 	g.mu.Unlock()
 	if after != nil {
 		defer after(args)
 	}
-	switch {
-	case broken:
+	if broken {
 		return errors.New("gc: exit status 2")
-	case len(args) >= 2 && args[0] == "session" && args[1] == "nudge" && !running:
-		return errors.New("gc session nudge: session not running: exit status 1")
+	}
+	var woken string
+	switch {
+	case len(args) >= 4 && args[0] == "session" && args[1] == "nudge":
+		if !running {
+			return errors.New("gc session nudge: session not running: exit status 1")
+		}
+		woken = args[3]
+	case len(args) >= 2 && args[0] == "mail" && args[1] == "send" && slices.Contains(args, "--notify"):
+		for _, a := range args {
+			if to, ok := strings.CutPrefix(a, "--to="); ok {
+				woken = to
+			}
+		}
+	case len(args) >= 2 && args[0] == "mail" && args[1] == "notify" && mailTo != nil:
+		peer, id := notifyArgs(args)
+		to := mailTo(id)
+		if list := lists[to]; peer != "" && (len(list) == 0 || slices.Contains(list, "city:"+peer)) {
+			woken = to
+		}
+	}
+	if woken != "" {
+		g.mu.Lock()
+		g.woken = append(g.woken, woken)
+		g.mu.Unlock()
 	}
 	return nil
+}
+
+// notifyArgs reads the peer city and the mail id of a mail notify command.
+func notifyArgs(args []string) (peer, id string) {
+	for i, a := range args {
+		if p, ok := strings.CutPrefix(a, "--peer="); ok {
+			peer = p
+		}
+		if a == "--" && i+1 < len(args) {
+			id = args[i+1]
+		}
+	}
+	return peer, id
 }
 
 func (g *standInGC) commands() [][]string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return append([][]string(nil), g.calls...)
+}
+
+func (g *standInGC) wokenRecipients() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.woken...)
 }
 
 // cityFixture lays out one city's agent files.

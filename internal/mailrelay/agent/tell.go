@@ -2,16 +2,16 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
-	"strings"
 	"time"
 )
 
 // gcTimeout bounds each gc command the agent runs.
 const gcTimeout = 45 * time.Second
 
-// maxTellText bounds the sender and subject quoted to a recipient.
+// maxTellText bounds the gc failure quoted in the agent's log.
 const maxTellText = 200
 
 // humanRecipient is gc's own mailbox for the person at the city; it has no
@@ -25,7 +25,7 @@ type Runner interface {
 
 // execRunner runs gc as a bounded child process, in the agent's working
 // folder and environment, so gc finds the city as it does for any command
-// run there. gc's output is not kept: it can quote the mail's subject.
+// run there. gc's output is not kept.
 type execRunner struct{ path string }
 
 func (r execRunner) Run(ctx context.Context, args ...string) error {
@@ -36,56 +36,34 @@ func (r execRunner) Run(ctx context.Context, args ...string) error {
 	return cmd.Run()
 }
 
-// notice is what the recipient is told about one filed mail.
+// notice names one filed mail for its recipient.
 type notice struct {
-	recipient, sender, subject, mailID string
+	// recipient is the recipient as the city resolved it.
+	recipient string
+	// peer is the city whose pinned signing key verified the mail.
+	peer string
+	// mailID is the city's message id.
+	mailID string
 }
 
-// tell asks gc to nudge the recipient's session. gc answers whether it
-// reached the session or queued its wake; when it could not, the recipient
-// gets a one-line local notice mailed with --notify, which wakes a stopped
-// session. It returns how the recipient was told.
+// tell asks gc for the recipient's turn by the receiving city's own wake
+// policy, with the peer city that signed the mail as the sender, never human
+// and never the sender the mail writes: a recipient with a mail_wake_from
+// list is woken only when the list names city:<peer>. A turn the policy
+// declines is not a failure; the mail stays filed either way. The command
+// carries no subject and no sender name. It returns how the recipient was
+// told.
 func tell(ctx context.Context, gc Runner, n notice) (string, error) {
 	if n.recipient == humanRecipient {
 		return "none", nil
 	}
-	sender, subject := plainText(n.sender), plainText(n.subject)
-	nudge := fmt.Sprintf("New relay mail from %s: %s", sender, subject)
-	line := fmt.Sprintf("Relay mail from %s: %s", sender, subject)
-	if n.mailID != "" {
-		nudge += " (gc mail read " + n.mailID + ")"
-		line = fmt.Sprintf("Relay mail from %s filed as %s: %s", sender, n.mailID, subject)
+	if n.mailID == "" {
+		return "", errors.New("the city did not name the filed mail")
 	}
-	nudgeErr := gc.Run(ctx, "session", "nudge", "--", n.recipient, nudge)
-	if nudgeErr == nil {
-		return "nudge", nil
+	if err := gc.Run(ctx, "mail", "notify", "--peer="+n.peer, "--", n.mailID); err != nil {
+		return "", fmt.Errorf("notify=%q", truncate(err.Error(), maxTellText))
 	}
-	noticeErr := gc.Run(ctx, "mail", "send", "--notify", "--from="+humanRecipient, "--to="+n.recipient, "--subject="+line)
-	if noticeErr == nil {
-		return "notice", nil
-	}
-	redact := func(err error) string {
-		s := err.Error()
-		for _, secret := range []string{nudge, line, n.subject, subject} {
-			if secret != "" {
-				s = strings.ReplaceAll(s, secret, "[text]")
-			}
-		}
-		return truncate(s, maxTellText)
-	}
-	return "", fmt.Errorf("nudge=%q notice=%q", redact(nudgeErr), redact(noticeErr))
-}
-
-// plainText makes text safe to type into a session: control characters
-// become spaces and the length is bounded.
-func plainText(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, s)
-	return truncate(strings.TrimSpace(s), maxTellText)
+	return "wake-policy", nil
 }
 
 func truncate(s string, n int) string {

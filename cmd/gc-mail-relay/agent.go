@@ -102,8 +102,10 @@ func newRunCommand(getenv func(string) string) *cobra.Command {
 		Short: "Receive this city's mail from the relay until stopped",
 		Long: `Publish this city's newest key statement, then keep one signed read open at
 the relay. Each mail is opened and checked, filed in the city's inbox through
-the city's own API before the agent moves its place, and the recipient is
-told through gc. With a socket path the agent answers gc's health probe on it.`,
+the city's own API before the agent moves its place, and the recipient's turn
+is asked for with gc mail notify, as the peer city whose key signed the mail,
+so the recipient's mail_wake_from list decides it. With a socket path the agent
+answers gc's health probe on it.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := resolveSettings(cmd, getenv)

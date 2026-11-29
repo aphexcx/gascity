@@ -358,18 +358,20 @@ func TestSeenMailIsNotFiledAgain(t *testing.T) {
 	})
 }
 
-// A10: a running recipient is nudged; a stopped one gets a notice with
-// --notify; a failing gc leaves the mail filed and the place moving.
+// A10: the recipient is told through the city's own wake policy: one gc mail
+// notify for the filed mail, with the peer city whose pinned key signed it.
+// The agent never nudges the session itself, never mails a notice, and never
+// hands gc the subject. A failing gc leaves the mail filed and the place
+// moving.
 func TestTellTheRecipient(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		running, broken bool
-		nudge, notice   bool
 		failureLogLines int
 	}{
-		{name: "running", running: true, nudge: true},
-		{name: "stopped", nudge: true, notice: true},
-		{name: "gc failing", broken: true, nudge: true, notice: true, failureLogLines: 1},
+		{name: "running", running: true},
+		{name: "stopped"},
+		{name: "gc failing", broken: true, failureLogLines: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -386,18 +388,14 @@ func TestTellTheRecipient(t *testing.T) {
 				}
 				filed := city.inbox("reader")[0]
 				cmds := alpha.gc.commands()
-				nudged := slices.ContainsFunc(cmds, func(c []string) bool {
-					return isNudge(c, "reader") && strings.Contains(c[len(c)-1], "hub/writer") && strings.Contains(c[len(c)-1], subjectSentinel)
-				})
-				noticed := slices.ContainsFunc(cmds, func(c []string) bool {
-					return len(c) > 2 && c[0] == "mail" && c[1] == "send" && slices.Contains(c, "--notify") &&
-						slices.Contains(c, "--to=reader") && slices.Contains(c, "--from=human") &&
-						slices.ContainsFunc(c, func(a string) bool {
-							return strings.HasPrefix(a, "--subject=Relay mail from hub/writer") && strings.Contains(a, "hub/writer") && strings.Contains(a, subjectSentinel) && strings.Contains(a, filed.ID)
-						})
-				})
-				if nudged != tc.nudge || noticed != tc.notice {
-					t.Fatalf("nudged=%v noticed=%v, commands %q", nudged, noticed, cmds)
+				want := []string{"mail", "notify", "--peer=hub", "--", filed.ID}
+				if len(cmds) != 1 || !slices.Equal(cmds[0], want) {
+					t.Fatalf("gc commands %q, want only %q", cmds, want)
+				}
+				for _, arg := range cmds[0] {
+					if strings.Contains(arg, subjectSentinel) || strings.Contains(arg, "writer") || strings.Contains(arg, "human") {
+						t.Fatalf("gc was handed %q", arg)
+					}
 				}
 				if got := len(alpha.log.lines("tell-failed ")); got != tc.failureLogLines {
 					t.Fatalf("%d tell failure lines", got)
@@ -405,6 +403,42 @@ func TestTellTheRecipient(t *testing.T) {
 			})
 		})
 	}
+}
+
+// gf-gunk: relay mail wakes a recipient only when the recipient's wake list
+// lets the peer city that signed it, as the receiving city answers a peer's
+// API request. A list of only human is not woken by a pinned peer's mail,
+// even one that writes human as its sender; a list that names city:hub is.
+// Both mails are filed and neither decision is a fault.
+func TestRelayMailWakesOnlyWhomTheWakeListLets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		alpha.gc.running = true
+		alpha.gc.lists = map[string][]string{"reader": {"human"}, "listener": {"human", "city:hub"}}
+		city := newCityAPI(t, "alpha", "reader", "listener")
+		alpha.gc.mailTo = city.recipientOf
+		rel := newScriptedRelay()
+		asHuman := letter("reader")
+		asHuman.From = "human"
+		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+		rel.add(2, seal(t, hub, alpha, "m-2", time.Now(), asHuman))
+		rel.add(3, seal(t, hub, alpha, "m-3", time.Now(), letter("listener")))
+		run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
+		rel.recorder.await(t, "the place to pass all three", func() bool { return slices.Contains(rel.recorder.reads(), 3) })
+		run.stop(t)
+		if got := len(city.inbox("reader")); got != 2 {
+			t.Fatalf("reader holds %d mails, want both filed", got)
+		}
+		if got := len(city.inbox("listener")); got != 1 {
+			t.Fatalf("listener holds %d mails, want it filed", got)
+		}
+		if got := alpha.gc.wokenRecipients(); !slices.Equal(got, []string{"listener"}) {
+			t.Fatalf("woken %q, want only listener; commands %q", got, alpha.gc.commands())
+		}
+		if lines := alpha.log.lines("tell-failed "); len(lines) != 0 {
+			t.Fatalf("a declined wake was logged as a failure: %q", lines)
+		}
+	})
 }
 
 // A11: a recipient the city does not have is dropped at its first refusal,

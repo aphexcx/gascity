@@ -44,7 +44,7 @@ func TestEndToEndBothWays(t *testing.T) {
 		t.Fatalf("alpha filed %+v", got)
 	}
 	rel.recorder.await(t, "alpha to tell the recipient", func() bool {
-		return slices.ContainsFunc(alpha.gc.commands(), func(c []string) bool { return isNudge(c, "reader") })
+		return slices.ContainsFunc(alpha.gc.commands(), func(c []string) bool { return isWakeRequest(c, "hub", got.ID) })
 	})
 
 	reply, err := Send(context.Background(), alpha.settings, alpha.deps(rel.transport, nil), Outgoing{To: "hub/writer", From: "reader", Subject: "Re: " + subjectSentinel, Body: "reply " + bodySentinel})
@@ -99,8 +99,10 @@ func askCount(r *recorder, city string) int {
 	return len(r.matching("GET", "/v1/city/"+city+"/queue"))
 }
 
-func isNudge(cmd []string, recipient string) bool {
-	return len(cmd) >= 4 && cmd[0] == "session" && cmd[1] == "nudge" && slices.Contains(cmd, recipient)
+// isWakeRequest reports whether cmd hands the filed mail id to the city's wake
+// policy as mail from the peer city.
+func isWakeRequest(cmd []string, peer, id string) bool {
+	return slices.Equal(cmd, []string{"mail", "notify", "--peer=" + peer, "--", id})
 }
 
 func keyFileContents(t *testing.T, c *cityFixture) []string {
