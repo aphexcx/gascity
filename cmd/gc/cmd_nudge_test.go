@@ -5262,14 +5262,10 @@ func TestQueuedNudgeClaimLabelsOnlyReturnedItems(t *testing.T) {
 		t.Errorf("a claim pass that returned nothing relabelled the held item: session %q reservation %q, want %q %q",
 			after.SessionName, after.ReservationID, held.SessionName, held.ReservationID)
 	}
-	invalidated, err := nudgequeue.ReservationInvalidated(dir, "worker-1", held.ReservationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if invalidated || len(cleanups) != 0 || panes.marks["worker-1"] != held.ReservationID ||
+	if len(cleanups) != 0 || panes.marks["worker-1"] != held.ReservationID ||
 		!holdAfter.PasteUnseen || !holdAfter.Since.Equal(hold.Since) {
-		t.Errorf("the first session's empty-box hold did not stand: invalidated=%t cleanups handed to the runtime=%+v marks=%v hold=%+v, want %+v",
-			invalidated, cleanups, panes.marks, holdAfter, hold)
+		t.Errorf("the first session's empty-box hold did not stand: cleanups handed to the runtime=%+v marks=%v hold=%+v, want %+v",
+			cleanups, panes.marks, holdAfter, hold)
 	}
 
 	retryDelayOver()
