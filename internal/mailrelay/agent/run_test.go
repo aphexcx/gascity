@@ -548,7 +548,9 @@ func TestPlaceAboveRelayCounterStartsOver(t *testing.T) {
 	})
 }
 
-// A 201 whose body cannot be read is still a filing: the place moves.
+// A 201 whose body cannot be read is still a filing: the place moves. With
+// no mail id there is no stored mail for gc to judge the turn by, so no gc
+// command runs and the tell failure names the missing id, not gc.
 func TestFilingAnsweredWithUnreadableBodyIsFiled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)
@@ -566,6 +568,12 @@ func TestFilingAnsweredWithUnreadableBodyIsFiled(t *testing.T) {
 		run.stop(t)
 		if n := len(posts.all()); n != 1 {
 			t.Fatalf("filed %d times", n)
+		}
+		if cmds := alpha.gc.commands(); len(cmds) != 0 {
+			t.Fatalf("gc was run without a mail id: %q", cmds)
+		}
+		if lines := alpha.log.lines("tell-failed "); len(lines) != 1 || !strings.Contains(lines[0], errNoMailID.Error()) {
+			t.Fatalf("tell failure lines %q", lines)
 		}
 	})
 }

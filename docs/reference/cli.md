@@ -2651,7 +2651,8 @@ gc mail mark-unread <id> [flags]
 Request a recipient turn for a stored message that the peer city &lt;city&gt; sent.
 
 The mail relay's agent runs this after it files a mail whose signature it
-verified under the peer's pinned key; --peer names that peer. The request is
+verified under the peer's pinned key; --peer names that peer, and the message
+must be filed as mail from it, its sender starting with &lt;city&gt;/. The request is
 decided as the receiving city decides a peer's notify request through its API.
 A recipient with a mail_wake_from list is reminded, or started under
 mail_wake_start, only when the list names city:&lt;city&gt;, within its budget of
@@ -2660,9 +2661,10 @@ matched against the list. A recipient with no list gets the explicit request
 that --notify makes. Mail for human requests nothing.
 
 A declined request is not an error: the mail stays in the inbox, the reason
-is printed on stderr, and the command exits 0. It exits 1, having requested
-no turn, when the message, the city or the recipient cannot be read, or when
-the explicit request fails.
+is printed on stderr, and the command exits 0. It exits 1 when the message is
+not the peer's, when the message, the city or the recipient cannot be read,
+or when asking for the turn fails; stdout then says if a turn was still
+requested in part.
 
 ```
 gc mail notify --peer <city> <message-id> [flags]

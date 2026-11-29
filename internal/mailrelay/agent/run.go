@@ -473,7 +473,11 @@ func (r *receiver) tell(ctx context.Context, number int64, label envelope.Label,
 	via, err := tell(ctx, r.d.GC, notice{recipient: recipient, peer: label.From, mailID: res.id})
 	if err != nil {
 		r.log.printf("tell-failed number=%d mail=%s %s", number, res.id, err.Error())
-		r.status.fault(Fault{At: r.d.Now(), Kind: "tell", Number: number, From: label.From, ID: label.ID, Detail: "gc could not tell the recipient"})
+		detail := "gc could not tell the recipient"
+		if errors.Is(err, errNoMailID) {
+			detail = errNoMailID.Error() + "; the recipient was not told"
+		}
+		r.status.fault(Fault{At: r.d.Now(), Kind: "tell", Number: number, From: label.From, ID: label.ID, Detail: detail})
 		return
 	}
 	r.log.printf("told number=%d mail=%s via=%s", number, res.id, via)

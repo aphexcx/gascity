@@ -36,6 +36,10 @@ func (r execRunner) Run(ctx context.Context, args ...string) error {
 	return cmd.Run()
 }
 
+// errNoMailID is why a recipient is not told of a filing the city answered
+// without the mail's id: there is no stored mail for gc to judge the turn by.
+var errNoMailID = errors.New("the city did not name the filed mail")
+
 // notice names one filed mail for its recipient.
 type notice struct {
 	// recipient is the recipient as the city resolved it.
@@ -58,7 +62,7 @@ func tell(ctx context.Context, gc Runner, n notice) (string, error) {
 		return "none", nil
 	}
 	if n.mailID == "" {
-		return "", errors.New("the city did not name the filed mail")
+		return "", errNoMailID
 	}
 	if err := gc.Run(ctx, "mail", "notify", "--peer="+n.peer, "--", n.mailID); err != nil {
 		return "", fmt.Errorf("notify=%q", truncate(err.Error(), maxTellText))

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -187,6 +188,48 @@ func TestRelayMailWakesAListThatNamesThePeerCity(t *testing.T) {
 	}
 	if len(c.explicit) != 0 {
 		t.Errorf("a listed recipient took the explicit path: %q", c.explicit)
+	}
+}
+
+// A wake list that names the peer, but whose turn cannot be asked for, is a
+// failure the caller must see, never a decline: here the recipient's session
+// provider cannot be built.
+func TestRelayMailWakeFailureIsNotADecline(t *testing.T) {
+	c := newRelayNotifyCity(t,
+		config.Agent{Name: "listener", Provider: "claude", StartCommand: "echo", MailWakeFrom: []string{"city:hub"}},
+	)
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return nil, errors.New("provider unavailable")
+	}
+	notified, reason, err := c.notify(c.relayed("hub/writer", "listener"), "hub")
+	if err == nil || notified || reason != "provider" {
+		t.Fatalf("notified=%t reason=%q err=%v, want a provider failure", notified, reason, err)
+	}
+	if history := c.history("listener"); len(history) != 0 {
+		t.Errorf("a failed request recorded a wake: %q", history)
+	}
+}
+
+// gc mail notify asks for a turn only for mail the named peer city sent, as
+// the relay files it: the peer city, a slash and the written sender.
+func TestRelayMailNotifyRefusesMailNotFromThePeer(t *testing.T) {
+	c := newRelayNotifyCity(t,
+		config.Agent{Name: "listener", Provider: "claude", StartCommand: "echo", MailWakeFrom: []string{"city:hub"}},
+	)
+	for _, from := range []string{"beta/writer", "writer", "hubx/writer", "human"} {
+		notified, _, err := c.notify(c.relayed(from, "listener"), "hub")
+		if err == nil || notified {
+			t.Fatalf("from %q: notified=%t err=%v, want refused", from, notified, err)
+		}
+	}
+	if history := c.history("listener"); len(history) != 0 {
+		t.Errorf("mail not from the peer recorded a wake: %q", history)
+	}
+	if typed := c.typed("listener"); len(typed) != 0 {
+		t.Errorf("mail not from the peer typed a reminder: %q", typed)
+	}
+	if len(c.explicit) != 0 {
+		t.Errorf("mail not from the peer took the explicit path: %q", c.explicit)
 	}
 }
 
