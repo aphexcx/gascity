@@ -128,10 +128,17 @@ func (h DraftHold) MatchesSession(id, epoch string) bool {
 
 // Covers reports whether a queued item keeps the hold filed under key open:
 // the item met the refusal, or it is addressed to the hold's own session and
-// waits behind the items that did.
+// waits behind the items that did. A waiting item that no claim has returned
+// can lack a session name; its session fence then says whose it is.
 func (h DraftHold) Covers(key string, item Item) bool {
-	return slices.Contains(h.Items, item.ID) ||
-		(item.DraftHoldKey() == key && h.MatchesSession(item.SessionID, item.ContinuationEpoch))
+	if slices.Contains(h.Items, item.ID) {
+		return true
+	}
+	if !h.MatchesSession(item.SessionID, item.ContinuationEpoch) {
+		return false
+	}
+	return item.DraftHoldKey() == key ||
+		(item.SessionName == "" && item.SessionID != "" && item.SessionID == h.SessionID)
 }
 
 // DraftHoldKey groups claimed items by the pane's session, including unfenced

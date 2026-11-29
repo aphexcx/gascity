@@ -5404,6 +5404,87 @@ func TestDraftHoldOutlivesItsHeldBatch(t *testing.T) {
 	}
 }
 
+// An item enqueued with a session fence and no session name is named only by
+// the claim that returns it. While it waits behind a held batch it still keeps
+// its session's hold open: the batch leaves the queue undelivered, and the
+// hold, its start and its one notice stand.
+func TestDraftHoldOutlivesItsHeldBatchForUnnamedItems(t *testing.T) {
+	dir, store, target := newDraftHoldNoticeCity(t, "")
+	target.agent = config.Agent{Name: "worker"}
+	mailbox := beadmail.New(store)
+	start := time.Now().UTC().Add(-time.Hour)
+	unowned := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	enqueue := func(message string) string {
+		t.Helper()
+		item := newQueuedNudgeWithOptions("worker", message, "session", start, queuedNudgeOptions{SessionID: target.sessionID, ContinuationEpoch: "1"})
+		if item.SessionID == "" || item.SessionName != "" {
+			t.Fatalf("fixture must be fenced by session id and carry no session name: %+v", item)
+		}
+		if err := enqueueQueuedNudge(dir, item); err != nil {
+			t.Fatal(err)
+		}
+		return item.ID
+	}
+	claim := func(after time.Duration, want ...string) {
+		t.Helper()
+		claimed, err := claimDueQueuedNudgesForTarget(dir, target, start.Add(after))
+		if got := queuedNudgeIDs(claimed); err != nil || strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Fatalf("claim at +%s = %v err=%v, want %v", after, got, err, want)
+		}
+	}
+	refuse := func(id string, after time.Duration) {
+		t.Helper()
+		if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, unowned, start.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notices := func() int {
+		t.Helper()
+		letters, err := mailbox.Inbox("operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(letters)
+	}
+
+	held := enqueue("held reminder")
+	claim(0, held)
+	refuse(held, 0)
+	behind := enqueue("waiting reminder")
+	claim(time.Second) // inside the held item's retry delay: nothing is returned
+	claim(time.Minute, held)
+	refuse(held, time.Minute)
+	if got := notices(); got != 1 {
+		t.Fatalf("notices after the delay = %d, want 1", got)
+	}
+	claim(time.Minute + time.Second)
+	// The held item is withdrawn. No claim ever returned the other item.
+	if err := ackQueuedNudgesWithOutcome(dir, []string{held}, "failed", "withdrawn", "delivery-withdrawn"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := nudgequeue.LoadState(dir)
+	if err != nil || len(state.Pending) != 1 || state.Pending[0].ID != behind {
+		t.Fatalf("queue after the withdrawal: %+v err=%v", state.Pending, err)
+	}
+	if hold, ok := state.DraftHolds["worker"]; !ok || !hold.Since.Equal(start) || hold.NotifiedAt.IsZero() {
+		t.Errorf("the hold ended with its held batch while an item of its session still waits: %+v", state.DraftHolds)
+	}
+	for _, after := range []time.Duration{2 * time.Minute, 4 * time.Minute, time.Hour} {
+		claim(after, behind)
+		refuse(behind, after)
+	}
+	state, err = nudgequeue.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hold := state.DraftHolds["worker"]; len(state.DraftHolds) != 1 || !hold.Since.Equal(start) {
+		t.Errorf("one draft must stay one hold started at %s: %+v", start, state.DraftHolds)
+	}
+	if got := notices(); got != 1 {
+		t.Errorf("one draft, one session, never emptied: notices = %d, want 1", got)
+	}
+}
+
 func newDraftHoldNoticeCity(t *testing.T, sessionConfig string) (string, beads.Store, nudgeTarget) {
 	t.Helper()
 	dir := t.TempDir()
