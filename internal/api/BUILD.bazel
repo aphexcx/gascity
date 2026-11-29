@@ -331,6 +331,7 @@ go_test(
         "handler_orders_test.go",
         "handler_packs_write_test.go",
         "handler_patches_test.go",
+        "handler_provider_codex_defaults_test.go",
         "handler_provider_crud_test.go",
         "handler_provider_readiness_test.go",
         "handler_rig_crud_test.go",
