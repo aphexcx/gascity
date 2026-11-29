@@ -354,9 +354,10 @@ session of this city, and its record carries `mail.delivered_key_id`. The
 promise that a key can only send as itself is the built-in mail provider's; on
 the `exec:` bridge to mcp_agent_mail
 (`contrib/mail-scripts/gc-mail-mcp-agent-mail`), which keeps each sender's name
-and token at the sender read as a file path, it rests on one check: the
-listener answers 400 to a delivered sender whose name after the key id has a
-`.` or `..` segment, an empty segment, a backslash or a control character.
+and token at the sender read as a file path, it rests on one check and on the
+naming rule below: the listener answers 400 to a delivered sender whose name
+after the key id has a `.` or `..` segment, an empty segment, a backslash or a
+control character, and no rig of this city is named as a key id.
 Broadcasts with `--all` are local only. On B, a bare `gc mail reply <id>`
 answers A through B's context whose `city` is `a`. With no such context, or
 with two, it exits 1 and names the `gc --context <city> mail send` form. For a

@@ -4,7 +4,9 @@ package mailtest
 // keyID may not write. In each, the name after one leading "keyID/" has a .
 // or .. segment, an empty segment (a leading, trailing or doubled slash), a
 // backslash, or a control character. A provider that maps a sender to a file
-// path would read such a name as another sender's path.
+// path would read a dot or empty segment as another sender's path, a
+// backslash is a path separator to some readers, and a view that prints the
+// sender would print its control characters.
 func RefusedDeliveredNames(keyID string) []string {
 	return []string{
 		"../mayor",
