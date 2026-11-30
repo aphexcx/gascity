@@ -206,6 +206,16 @@ func realCachedCheckout(t *testing.T, source string) (string, string, string) {
 	}
 	git("add", ".")
 	git("-c", "user.name=gc test", "-c", "user.email=gc-test@example.invalid", "commit", "--quiet", "-m", "pack fixture")
+	// Git's refresh needs index.lock only when it must rewrite the index. An
+	// index written in the same second as its files is racy and is rewritten;
+	// one written a second later is not, so the lock would not be needed and
+	// the tests would turn on the clock. A committed file whose modification
+	// time the index did not record, as in a restored checkout, makes every
+	// refresh rewrite the index. The file's bytes are unchanged.
+	unrecorded := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(repo, "README.md"), unrecorded, unrecorded); err != nil {
+		t.Fatal(err)
+	}
 	commit := git("rev-parse", "HEAD")
 	dir, err := RepoCachePath(source, commit)
 	if err != nil {
