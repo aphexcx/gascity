@@ -40,7 +40,7 @@ func TestValidateWorkRecordOnClose(t *testing.T) {
 			name: "absolute artifact passes without a branch",
 			meta: map[string]string{
 				beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped,
-				beadmeta.WorkCommitMetadataKey:  "/Users/tailor512/city/assets/ops/mayor-tools/tool.sh",
+				beadmeta.WorkCommitMetadataKey:  "/city/assets/tool.sh",
 			},
 		},
 		{
