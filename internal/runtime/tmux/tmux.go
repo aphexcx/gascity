@@ -2797,7 +2797,10 @@ func unconfirmedSubmitError(session string, d runtime.NudgeDelivery) error {
 //     probe ran and never saw it OR the submit sequence could not be
 //     delivered after the paste, and unverified when no probe exists for
 //     this pane's provider family or the pane was already busy when the
-//     new input arrived and the submit went out.
+//     new input arrived and the submit went out. On a Claude Code pane none
+//     of these is returned while the paste is still read in the input line:
+//     that is not_submitted (see proveNudgeSubmit), as is a paste that got no
+//     submit because its rendering could not be matched to the payload.
 //
 // The error return is for the send failing BEFORE anything landed (lock
 // timeout, paste rejected, session gone). A zero delivery accompanies every
@@ -3225,13 +3228,21 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// An idle prompt can appear before the TUI starts consuming input.
 		// Claude must show its own rendering of the entire fresh paste.
 		if waitForRender && !resumeDraft {
+			var renderErr error
 			if guardOwnedDraft && payloadBytes == len(message) {
-				var err error
-				renderedDraft, err = t.waitForNudgeDraftRendering(target, message, prefix, lockDeadline)
+				renderedDraft, renderErr = t.waitForNudgeDraftRendering(target, message, prefix, lockDeadline)
 				renderingRecorded = renderedDraft != ""
-				if err != nil {
-					log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, err)
+				if renderErr != nil {
+					log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, renderErr)
 				}
+			}
+			if !renderingRecorded && errors.Is(renderErr, errNudgeRenderingUnrecognized) {
+				// The line shows text after the paste, but not text this nudge
+				// can match to its payload, so no submit is sent. That is a
+				// paste sitting in the line: say so, instead of the quiet
+				// hold an unseen paste gets below.
+				log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the input line shows a rendering this nudge does not recognize, no submit sent", target, runtime.NudgePayloadDigest(message))
+				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, nil
 			}
 			if !renderingRecorded {
 				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitUnconfirmed}, errNudgeAwaitingRender
@@ -3319,6 +3330,22 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				submitted = true
 				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitConfirmed},
 					fmt.Errorf("%w: session %q", ErrNudgeSubmitDeliveredUnobserved, session)
+			}
+		}
+		// Whatever the verdict above, it is not returned while this nudge's
+		// own paste is still read in the line (see proveNudgeSubmit). A
+		// running turn gave the submit above nothing to watch, and a busy
+		// indicator can come from activity that is not this message. Like
+		// unconfirmed, not-submitted is evidence beside a landed paste: the
+		// error comes from the one translation (unconfirmedSubmitError).
+		if waitForRender && renderingRecorded {
+			stillInLine := func() bool {
+				return !ownershipLost && t.nudgeDraftStillInLine(target, message, prefix, renderedDraft, resumeDraft)
+			}
+			if proveNudgeSubmit(sendSubmit, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
+				submitted = false
+				log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the paste is still in the input line after a second submit", target, runtime.NudgePayloadDigest(message))
+				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, nil
 			}
 		}
 		return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: submit}, nil

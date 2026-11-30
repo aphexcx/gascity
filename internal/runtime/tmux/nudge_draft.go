@@ -139,10 +139,19 @@ func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lockDe
 	}
 	ctx, stop := context.WithTimeout(ctx, budget)
 	defer stop()
+	var unrecognizedSince time.Time
 	for {
 		recorded, err := t.recordNudgeDraftRendering(ctx, target, message, prefix, true)
 		if recorded != "" || errors.Is(err, ErrNudgeDraftDeferred) {
 			return recorded, err
+		}
+		switch {
+		case !errors.Is(err, errNudgeRenderingUnrecognized):
+			unrecognizedSince = time.Time{}
+		case unrecognizedSince.IsZero():
+			unrecognizedSince = time.Now()
+		case time.Since(unrecognizedSince) >= nudgeUnrecognizedRenderingGrace:
+			return "", err
 		}
 		select {
 		case <-ctx.Done():
@@ -196,7 +205,7 @@ func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, p
 			return "", fmt.Errorf("invalid pasted composer width %q", widthText)
 		}
 		if !reading.matches(message, width-2) {
-			return "", fmt.Errorf("pasted composer does not match the payload")
+			return "", errNudgeRenderingUnrecognized
 		}
 	}
 	if attachedStage {
@@ -343,13 +352,27 @@ type composerReading struct {
 // replaces every tab with four spaces, whatever the column.
 const claudePastedTab = "    "
 
+// claudePastedLineBreaks rewrites message the way it reaches Claude Code's
+// input: tmux turns every line feed of a paste into a carriage return, and
+// Claude Code breaks the line at each carriage return it reads. A carriage
+// return of the payload's own is therefore one more line, and CRLF is two.
+var claudePastedLineBreaks = strings.NewReplacer("\r\n", "\n\n", "\r", "\n")
+
 // matches reports whether the composer shows message. A Claude reading also
-// accepts each tab shown as Claude Code's four spaces, wherever those spaces
-// typed would match.
+// accepts each carriage return shown as a line break and each tab shown as
+// Claude Code's four spaces, wherever those spaces typed would match.
 func (r composerReading) matches(message string, width int) bool {
-	return r.shows(message, width) ||
-		(r.inputColumn >= 0 && strings.Contains(message, "\t") &&
-			r.shows(strings.ReplaceAll(message, "\t", claudePastedTab), width))
+	if r.shows(message, width) {
+		return true
+	}
+	if r.inputColumn < 0 {
+		return false
+	}
+	shown := claudePastedLineBreaks.Replace(message)
+	if shown != message && r.shows(shown, width) {
+		return true
+	}
+	return strings.Contains(shown, "\t") && r.shows(strings.ReplaceAll(shown, "\t", claudePastedTab), width)
 }
 
 // shows compares the trimmed rows and, for a Claude reading, the literal rows
@@ -562,6 +585,7 @@ var claudeCollapsedPaste = regexp.MustCompile(`^\[Pasted text #[1-9][0-9]*(?: \+
 
 // collapsedNudgeDraftMatches checks the renderer's line-count evidence only;
 // callers still need full-paste provenance and uninterrupted detached ownership.
+// The count is of line breaks as Claude Code reads them (claudePastedLineBreaks).
 func collapsedNudgeDraftMatches(draft, message string) bool {
 	match := claudeCollapsedPaste.FindStringSubmatch(draft)
 	if match == nil {
@@ -575,7 +599,7 @@ func collapsedNudgeDraftMatches(draft, message string) bool {
 			return false
 		}
 	}
-	return lines == strings.Count(message, "\n")
+	return lines == strings.Count(claudePastedLineBreaks.Replace(message), "\n")
 }
 
 func codexComposerFooter(line string) bool {
