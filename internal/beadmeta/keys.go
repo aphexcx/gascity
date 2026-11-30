@@ -336,10 +336,10 @@ const (
 //     worker is on; the durable handle from the bead to its work. Stamped at
 //     claim time alongside WorkDirMetadataKey and read by the close gate.
 //   - WorkOutcomeMetadataKey ("gc.work_outcome") — the typed close disposition,
-//     one of "shipped" | "ran" | "no-op" | "blocked" | "abandoned". Deliberately NOT
-//     OutcomeMetadataKey ("gc.outcome"): that key is the control-plane step
-//     result ("pass"/"fail"/"skipped") read by internal/dispatch, a disjoint
-//     vocabulary that must not be overloaded.
+//     one of "shipped" | "ran" | "no-op" | "blocked" | "abandoned" | "staged".
+//     Deliberately NOT OutcomeMetadataKey ("gc.outcome"): that key is the
+//     control-plane step result ("pass"/"fail"/"skipped") read by
+//     internal/dispatch, a disjoint vocabulary that must not be overloaded.
 //   - WorkCommitMetadataKey ("gc.work_commit") — the commit SHA or absolute
 //     artifact path that satisfied the bead; required for "shipped". A commit
 //     must be reachable on WorkBranchMetadataKey; an absolute path needs no
