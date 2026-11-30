@@ -4268,10 +4268,12 @@ func (cr *CityRuntime) recordPreservedShutdownTrace() {
 // normal shutdown) — only the first call takes effect.
 func (cr *CityRuntime) shutdown() {
 	cr.shutdownOnce.Do(func() {
-		// The retention lane deletes through the stores closed below. run()
-		// stops it before calling shutdown(); this covers a shutdown() called
-		// from outside run(), as a forced stop does while run() is still busy.
-		cr.stopOrderTrackingRetentionLane()
+		// The retention lane deletes through the stores closed last, below.
+		// run() stops it before calling shutdown(). A shutdown() called from
+		// outside run(), as a forced stop does while run() is still busy,
+		// cancels it here and waits for it only just before that close, so the
+		// session stops are not held up by the lane's store call in flight.
+		retentionLaneDone := cr.cancelOrderTrackingRetentionLane()
 		// The storage binding's engine is opened once per process and closed
 		// once, at the very end of this one — deferred first so it runs last.
 		//
@@ -4286,6 +4288,9 @@ func (cr *CityRuntime) shutdown() {
 		// process that exits holding it leaves the successor's open racing this
 		// one's.
 		defer func() {
+			if retentionLaneDone != nil {
+				<-retentionLaneDone
+			}
 			// Stop naming these routes before closing them: a sweep that
 			// resolved its bindings from a closed handle would answer every leg
 			// with an error instead of falling back to the one-shot funnel.

@@ -35,10 +35,9 @@ const (
 //
 // The pass lists every closed order-tracking bead of every store and deletes
 // up to orderTrackingRetentionWatchdogDeleteBudget of them, one bead and several
-// store calls at a time. Run from order dispatch, it held the supervisor's loop
-// for the whole pass: no order fired, no tick ran and no queued nudge was woken
-// until it returned. On its own goroutine the loop never waits on it, and the
-// pass budget bounds it.
+// store calls at a time, so a pass can take minutes. On its own goroutine
+// nothing on the supervisor's loop waits on it — not order dispatch, the ticks,
+// the nudge wake-up nor readiness — and the pass budget bounds it.
 //
 // The zero value is ready to use: run() starts the goroutine and stops it, and
 // a directly-constructed runtime can run a pass by hand.
@@ -94,22 +93,30 @@ func (cr *CityRuntime) startOrderTrackingRetentionLane(ctx context.Context) {
 	}()
 }
 
+// cancelOrderTrackingRetentionLane cancels the retention lane without waiting,
+// and returns the channel that closes when its goroutine has exited, or nil for
+// a lane never started. Safe to call more than once; a lane canceled before it
+// starts never starts.
+func (cr *CityRuntime) cancelOrderTrackingRetentionLane() <-chan struct{} {
+	lane := &cr.orderTrackingRetention
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	lane.stopped = true
+	if lane.cancel == nil {
+		return nil
+	}
+	lane.cancel()
+	return lane.done
+}
+
 // stopOrderTrackingRetentionLane cancels the retention lane and waits for its
 // goroutine to exit. The wait is at most the store call in flight: the pass
 // checks its context before each list and each delete, and no store call is cut
-// in the middle. Safe to call more than once and on a lane never started; a lane
-// stopped first never starts.
+// in the middle.
 func (cr *CityRuntime) stopOrderTrackingRetentionLane() {
-	lane := &cr.orderTrackingRetention
-	lane.mu.Lock()
-	lane.stopped = true
-	cancel, done := lane.cancel, lane.done
-	lane.mu.Unlock()
-	if cancel == nil {
-		return
+	if done := cr.cancelOrderTrackingRetentionLane(); done != nil {
+		<-done
 	}
-	cancel()
-	<-done
 }
 
 // runOrderTrackingRetentionLoop is the lane's goroutine: a pass now, then one
@@ -171,10 +178,9 @@ func orderTrackingRetentionCut(passCtx context.Context, cut bool) string {
 }
 
 // orderTrackingRetentionShedForFSPressure reports whether a due pass is put off
-// for FS pressure. Today's tick runs no pass while it sheds for pressure, and
-// the lane keeps that: while pressure reads high it puts the pass off for at
-// most maxConsecutiveFSPressureSkips polls in a row, writing one line per
-// episode, and then lets it run so retention cannot starve. A pass put off is
+// for FS pressure, the policy the tick applies to itself: while pressure reads
+// high the pass is put off for at most maxConsecutiveFSPressureSkips polls in a
+// row, with one line per episode, and then it runs so retention cannot starve. A pass put off is
 // not stamped, so it runs at the first poll after the pressure eases. The count
 // is the lane's own; the tick's is never touched. The caller holds the pass
 // slot.

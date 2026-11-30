@@ -7266,6 +7266,7 @@ func TestOrderTrackingRetentionWatchdog_SkipsWhenIntervalNotElapsed(t *testing.T
 		stderr:              io.Discard,
 		logPrefix:           "gc test",
 	}
+	cr.orderTrackingRetention.fsPressure = retentionLaneNoFSPressure
 	// Set last to now-1s: interval has not elapsed.
 	cr.orderTrackingRetention.last = now.Add(-time.Second)
 	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
@@ -7301,6 +7302,7 @@ func TestOrderTrackingRetentionWatchdog_PrunesEligibleBeads(t *testing.T) {
 		logPrefix:           "gc test",
 		// Zero last: watchdog fires immediately.
 	}
+	cr.orderTrackingRetention.fsPressure = retentionLaneNoFSPressure
 	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 
 	// 2 oldest beads (prune-00, prune-01) should be deleted.
@@ -7343,6 +7345,7 @@ func TestOrderTrackingRetentionWatchdog_LogsPrunedCount(t *testing.T) {
 		stderr:              &stderrBuf,
 		logPrefix:           "gc test",
 	}
+	cr.orderTrackingRetention.fsPressure = retentionLaneNoFSPressure
 	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 
 	got := stderrBuf.String()
@@ -7365,6 +7368,7 @@ func TestOrderTrackingRetentionWatchdog_NilCfgSkipsWithoutPanic(t *testing.T) {
 		stderr:              io.Discard,
 		logPrefix:           "gc test",
 	}
+	cr.orderTrackingRetention.fsPressure = retentionLaneNoFSPressure
 	// Must not panic.
 	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 }
@@ -7380,6 +7384,7 @@ func TestOrderTrackingRetentionWatchdog_StampsLastAfterFiring(t *testing.T) {
 		stderr:              io.Discard,
 		logPrefix:           "gc test",
 	}
+	cr.orderTrackingRetention.fsPressure = retentionLaneNoFSPressure
 	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 
 	if !cr.orderTrackingRetention.last.Equal(now) {
@@ -7434,6 +7439,7 @@ func seedRetentionWatchdogCity(t *testing.T, now time.Time, backupAge time.Durat
 		stderr:              &stderrBuf,
 		logPrefix:           "gc test",
 	}
+	cr.orderTrackingRetention.fsPressure = retentionLaneNoFSPressure
 	return cr, store, &stderrBuf
 }
 

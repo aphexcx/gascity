@@ -148,10 +148,16 @@ func retentionLaneSeed(order string, now time.Time, eligible int) []beads.Bead {
 	return seed
 }
 
+// retentionLaneNoFSPressure reads FS pressure as low, so a test's pass never
+// depends on the host's IO pressure, which the lane reads from /proc on Linux.
+func retentionLaneNoFSPressure(io.Writer) (fsPressureStatus, bool) {
+	return fsPressureStatus{Threshold: defaultFSPressureThreshold}, true
+}
+
 // retentionLaneRuntime is a runtime built by hand around store, with a zero
-// retention stamp and a stand-in order dispatcher.
+// retention stamp, low FS pressure and a stand-in order dispatcher.
 func retentionLaneRuntime(store beads.Store, od orderDispatcher, stderr io.Writer) *CityRuntime {
-	return &CityRuntime{
+	cr := &CityRuntime{
 		cityName:                  "test-city",
 		cfg:                       &config.City{Workspace: config.Workspace{Name: "test-city"}},
 		standaloneCityStore:       store,
@@ -161,6 +167,8 @@ func retentionLaneRuntime(store beads.Store, od orderDispatcher, stderr io.Write
 		logPrefix:                 "gc test",
 		wispIndexMigrationApplied: true,
 	}
+	cr.orderTrackingRetention.fsPressure = retentionLaneNoFSPressure
+	return cr
 }
 
 // waitFor fails the test unless ch receives inside bound.
@@ -250,8 +258,8 @@ func assertDispatchReturnsWhileRetentionBlocks(t *testing.T, store *retentionLan
 
 // newRetentionLaneCity builds a runtime run() can drive, as
 // TestCityRuntimeRunDispatchesOrdersBeforeStartupReconcile does, with store as
-// the controller's city store and a stand-in order dispatcher. started closes
-// when the city reports started.
+// the controller's city store, low FS pressure and a stand-in order dispatcher.
+// started closes when the city reports started.
 func newRetentionLaneCity(t *testing.T, store beads.Store) (cr *CityRuntime, started chan struct{}) {
 	t.Helper()
 	cityPath := t.TempDir()
@@ -282,6 +290,7 @@ func newRetentionLaneCity(t *testing.T, store beads.Store) (cr *CityRuntime, sta
 	cs := newControllerState(context.Background(), cfg, sp, events.NewFake(), "test-city", cityPath)
 	cs.cityBeadStore = store
 	cr.setControllerState(cs)
+	cr.orderTrackingRetention.fsPressure = retentionLaneNoFSPressure
 	return cr, started
 }
 
@@ -577,6 +586,44 @@ func TestRetentionLane_AFailedListAndTheCadence(t *testing.T) {
 	}
 }
 
+// retentionCutListStore fails its closed list with an error of its own while
+// the pass's context ends during the call.
+type retentionCutListStore struct {
+	*retentionLaneStore
+	cancel context.CancelFunc
+}
+
+func (s retentionCutListStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if isClosedOrderTrackingList(query) {
+		s.closedLists.Add(1)
+		s.cancel()
+		return nil, errors.New("list io boom")
+	}
+	return s.retentionLaneStore.List(query)
+}
+
+// TestRetentionLane_AListErrorAtTheCutIsReported: a list that fails on its own
+// in the same moment the pass is stopped still writes its error line, beside
+// the pass line's cut=stopped.
+func TestRetentionLane_AListErrorAtTheCutIsReported(t *testing.T) {
+	now := time.Now()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := retentionCutListStore{newRetentionLaneStore(retentionLaneSeed("cutfail", now, 2), nil), cancel}
+	var stderr bytes.Buffer
+	cr := retentionLaneRuntime(store, nil, &stderr)
+
+	cr.runOrderTrackingRetentionWatchdog(ctx, now)
+
+	out := stderr.String()
+	if got := strings.Count(out, "list io boom"); got != 1 {
+		t.Fatalf("error lines = %d, want the list's own error once; stderr:\n%s", got, out)
+	}
+	if got := passLines(out); len(got) != 1 || got[0] != [2]string{"0", orderTrackingRetentionCutStopped} {
+		t.Fatalf("pass lines = %v, want one with deleted=0 cut=stopped; stderr:\n%s", got, out)
+	}
+}
+
 // TestRetentionLane_ThePassLine is test 7: a pass that deletes two records
 // writes the old pruned line unchanged and one pass line with deleted=2 and
 // cut=none; a pass that deletes nothing writes the pass line with deleted=0
@@ -643,10 +690,19 @@ func retentionLaneDone(cr *CityRuntime) <-chan struct{} {
 
 // assertBindingClosesAfterTheDelete holds the binding's close against a pass
 // blocked in a delete: the close must not begin while the delete is held, and
-// when it begins the delete has returned and the lane has exited.
-func assertBindingClosesAfterTheDelete(t *testing.T, store *retentionLaneStore, closer *closeRecorder, gate chan struct{}, stop func(), stopped <-chan struct{}) {
+// when it begins the delete has returned and the lane has exited. whileHeld,
+// when set, runs after stop and before the delete is released; an error from
+// it fails the test once the delete is released.
+func assertBindingClosesAfterTheDelete(t *testing.T, store *retentionLaneStore, closer *closeRecorder, gate chan struct{}, stop func(), stopped <-chan struct{}, whileHeld func() error) {
 	t.Helper()
 	stop()
+	if whileHeld != nil {
+		if err := whileHeld(); err != nil {
+			close(gate)
+			<-stopped
+			t.Fatal(err)
+		}
+	}
 	select {
 	case <-closer.began:
 		close(gate)
@@ -660,6 +716,20 @@ func assertBindingClosesAfterTheDelete(t *testing.T, store *retentionLaneStore, 
 	if len(events) < 2 || !strings.HasPrefix(events[0], "delete-returned:") || events[len(events)-1] != "binding-close:lane-exited" {
 		t.Fatalf("events = %v, want the delete to return, then the binding to close with the lane exited", events)
 	}
+}
+
+// stopSignalProvider is the fake provider with a channel that closes when the
+// first session stop returns.
+type stopSignalProvider struct {
+	*runtime.Fake
+	once    sync.Once
+	stopped chan struct{}
+}
+
+func (p *stopSignalProvider) Stop(name string) error {
+	err := p.Fake.Stop(name)
+	p.once.Do(func() { close(p.stopped) })
+	return err
 }
 
 // TestRetentionLane_StopBeforeClose is test 9: with a pass blocked in a delete
@@ -683,26 +753,47 @@ func TestRetentionLane_StopBeforeClose(t *testing.T) {
 		}()
 		waitFor(t, started, retentionLaneWait, "the city reporting started")
 		waitFor(t, store.deleteEntered, retentionLaneWait, "the lane's pass blocking in a delete")
-		assertBindingClosesAfterTheDelete(t, store, closer, gate, cancel, ran)
+		assertBindingClosesAfterTheDelete(t, store, closer, gate, cancel, ran, nil)
 	})
 	t.Run("shutdown from outside run", func(t *testing.T) {
 		store := newRetentionLaneStore(retentionLaneSeed("stop", time.Now(), 2), nil)
 		cr, _ := newRetentionLaneCity(t, store)
 		closer := &closeRecorder{store: store, lane: func() <-chan struct{} { return retentionLaneDone(cr) }, began: make(chan struct{})}
 		cr.storageRoutes = &storageRoutes{closers: []io.Closer{closer}}
+		sp := &stopSignalProvider{Fake: cr.sp.(*runtime.Fake), stopped: make(chan struct{})}
+		cr.sp = sp
+		if err := sp.Start(context.Background(), "worker-1", runtime.Config{}); err != nil {
+			t.Fatalf("starting a session: %v", err)
+		}
 		gate := store.holdDeletes()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		cr.startOrderTrackingRetentionLane(ctx)
 		waitFor(t, store.deleteEntered, retentionLaneWait, "the lane's pass blocking in a delete")
+		// A forced stop, as stopManagedCity makes one: the flag, then shutdown().
+		forced := &atomic.Bool{}
+		forced.Store(true)
+		cr.forceStopShutdown = forced
 		shutDown := make(chan struct{})
 		assertBindingClosesAfterTheDelete(t, store, closer, gate, func() {
 			go func() {
 				defer close(shutDown)
 				cr.shutdown()
 			}()
-		}, shutDown)
+		}, shutDown, func() error {
+			// A forced stop is not held up by the lane: the sessions stop while
+			// its delete is still in flight.
+			select {
+			case <-sp.stopped:
+			case <-time.After(retentionLaneWait):
+				return fmt.Errorf("shutdown did not stop the city's session inside %s while the lane's delete was held", retentionLaneWait)
+			}
+			if sp.IsRunning("worker-1") {
+				return errors.New("the city's session is still running after its stop")
+			}
+			return nil
+		})
 	})
 }
 

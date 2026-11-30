@@ -3589,8 +3589,12 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 	if ctx.Err() != nil {
 		// A paged list stopped between pages, or a list that answered after the
 		// stop: either way this store's deletes wait for the next pass's list.
+		// A list that failed on its own is still reported.
 		sweep.cut = true
-		return sweep, nil
+		if errors.Is(err, context.Canceled) || warnings.accept(err) {
+			return sweep, nil
+		}
+		return sweep, fmt.Errorf("listing closed order-tracking beads: %w", err)
 	}
 	if !warnings.accept(err) {
 		return sweep, fmt.Errorf("listing closed order-tracking beads: %w", err)
