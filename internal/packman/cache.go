@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -265,14 +266,69 @@ func checkoutExistingCache(cachePath, commit string) error {
 	return refreshCachedRepoIndex(cachePath)
 }
 
+// staleIndexLockAge is how long ago an empty index.lock must have been last
+// modified before an install removes it. A live git creates index.lock empty
+// and fills it before renaming it over the index, so emptiness alone does not
+// prove a leftover; no index operation on a pack checkout runs this long.
+const staleIndexLockAge = 10 * time.Minute
+
+// processStart stands for when this gc process started: package variables are
+// initialized before main runs. An index.lock modified after it may be a git
+// run beside this process, by a pack script or a person, so it is never
+// stale. It is a var so tests can move it.
+var processStart = time.Now()
+
+// indexLockNow is the clock an index.lock's age is read against. It is a var
+// so tests can move it.
+var indexLockNow = time.Now
+
+// indexLockNotices receives one line for each stale index.lock an install
+// removes, so no removal is silent. It is a var so tests can read it.
+var indexLockNotices io.Writer = os.Stderr
+
 // refreshCachedRepoIndex pays the index-refresh cost once, under the install
 // write lock. Validation uses read-only status so killing it cannot strand an
 // index.lock or prevent a later reader from reusing the refreshed index.
+//
+// A git killed mid-operation can still strand an index.lock, and git never
+// removes one it did not create, so every later refresh would fail on it. When
+// the refresh fails beside a stale empty lock (staleEmptyIndexLock), the lock
+// is removed, the removal named on indexLockNotices, and the refresh run once
+// more; that second result is final. Every other failure is returned as it is,
+// and any other lock is kept.
 func refreshCachedRepoIndex(cachePath string) error {
-	if _, err := runGit(cachePath, "update-index", "--refresh"); err != nil {
+	_, err := runGit(cachePath, "update-index", "--refresh")
+	if err == nil {
+		return nil
+	}
+	lock := filepath.Join(cachePath, ".git", "index.lock")
+	age, stale := staleEmptyIndexLock(lock)
+	if !stale {
 		return fmt.Errorf("%w: %w", errCacheIndexRefresh, err)
 	}
+	if removeErr := os.Remove(lock); removeErr != nil {
+		return fmt.Errorf("%w: %w; removing stale empty %s: %w", errCacheIndexRefresh, err, lock, removeErr)
+	}
+	fmt.Fprintf(indexLockNotices, "gc: removed stale empty git index lock %s (last modified %s ago, before this gc started)\n", lock, age.Round(time.Second)) //nolint:errcheck // best-effort notice
+	if _, err := runGit(cachePath, "update-index", "--refresh"); err != nil {
+		return fmt.Errorf("%w after removing stale empty %s: %w", errCacheIndexRefresh, lock, err)
+	}
 	return nil
+}
+
+// staleEmptyIndexLock reports whether lock is an index.lock an install may
+// remove, and how long ago it was last modified. It may be removed only when
+// it is a regular file, not a directory or a symlink, of 0 bytes, last
+// modified both before this process started and at least staleIndexLockAge
+// ago.
+func staleEmptyIndexLock(lock string) (time.Duration, bool) {
+	info, err := os.Lstat(lock)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		return 0, false
+	}
+	modified := info.ModTime()
+	age := indexLockNow().Sub(modified)
+	return age, modified.Before(processStart) && age >= staleIndexLockAge
 }
 
 func cachedRepoDirty(cachePath string) (bool, error) {
