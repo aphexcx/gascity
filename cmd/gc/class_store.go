@@ -168,9 +168,11 @@ func (cr *CityRuntime) ordersBeadStore(_ string) beads.OrdersStore {
 // controller-side twin of relocatedOrdersClassStore (order_store.go), resolved
 // through the routes this process opened at boot rather than the one-shot CLI
 // funnel. nil is what keeps a federation on a single-store city byte-identical:
-// there is no second store to add.
+// there is no second store to add. It reads the config through
+// serviceConfigSnapshot because the order-tracking retention lane calls it off
+// the tick.
 func (cr *CityRuntime) relocatedOrdersStore() beads.Store {
-	return resolveOrderStore(cr.storageRoutes, nil, cr.cfg, cr.cityPath, cr.rec)
+	return resolveOrderStore(cr.storageRoutes, nil, cr.serviceConfigSnapshot(), cr.cityPath, cr.rec)
 }
 
 // cityWorkStore returns the runtime's city-level WORK-class bead store. Work is

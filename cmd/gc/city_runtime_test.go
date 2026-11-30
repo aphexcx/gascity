@@ -7265,10 +7265,10 @@ func TestOrderTrackingRetentionWatchdog_SkipsWhenIntervalNotElapsed(t *testing.T
 		stdout:              io.Discard,
 		stderr:              io.Discard,
 		logPrefix:           "gc test",
-		// Set last to now-1s: interval has not elapsed.
-		orderTrackingRetentionWatchdogLast: now.Add(-time.Second),
 	}
-	cr.runOrderTrackingRetentionWatchdog(now)
+	// Set last to now-1s: interval has not elapsed.
+	cr.orderTrackingRetention.last = now.Add(-time.Second)
+	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 
 	// Bead skip-00 should still exist (watchdog skipped).
 	if _, err := store.Get("skip-00"); err != nil {
@@ -7301,7 +7301,7 @@ func TestOrderTrackingRetentionWatchdog_PrunesEligibleBeads(t *testing.T) {
 		logPrefix:           "gc test",
 		// Zero last: watchdog fires immediately.
 	}
-	cr.runOrderTrackingRetentionWatchdog(now)
+	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 
 	// 2 oldest beads (prune-00, prune-01) should be deleted.
 	for _, id := range []string{"prune-00", "prune-01"} {
@@ -7343,7 +7343,7 @@ func TestOrderTrackingRetentionWatchdog_LogsPrunedCount(t *testing.T) {
 		stderr:              &stderrBuf,
 		logPrefix:           "gc test",
 	}
-	cr.runOrderTrackingRetentionWatchdog(now)
+	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 
 	got := stderrBuf.String()
 	if !strings.Contains(got, "pruned") {
@@ -7366,7 +7366,7 @@ func TestOrderTrackingRetentionWatchdog_NilCfgSkipsWithoutPanic(t *testing.T) {
 		logPrefix:           "gc test",
 	}
 	// Must not panic.
-	cr.runOrderTrackingRetentionWatchdog(now)
+	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 }
 
 func TestOrderTrackingRetentionWatchdog_StampsLastAfterFiring(t *testing.T) {
@@ -7380,16 +7380,16 @@ func TestOrderTrackingRetentionWatchdog_StampsLastAfterFiring(t *testing.T) {
 		stderr:              io.Discard,
 		logPrefix:           "gc test",
 	}
-	cr.runOrderTrackingRetentionWatchdog(now)
+	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 
-	if !cr.orderTrackingRetentionWatchdogLast.Equal(now) {
-		t.Fatalf("orderTrackingRetentionWatchdogLast = %v, want %v", cr.orderTrackingRetentionWatchdogLast, now)
+	if !cr.orderTrackingRetention.last.Equal(now) {
+		t.Fatalf("orderTrackingRetention.last = %v, want %v", cr.orderTrackingRetention.last, now)
 	}
 	// Second call within the interval must not update the timestamp.
 	later := now.Add(time.Minute)
-	cr.runOrderTrackingRetentionWatchdog(later)
-	if !cr.orderTrackingRetentionWatchdogLast.Equal(now) {
-		t.Fatalf("orderTrackingRetentionWatchdogLast = %v, want unchanged %v", cr.orderTrackingRetentionWatchdogLast, now)
+	cr.runOrderTrackingRetentionWatchdog(context.Background(), later)
+	if !cr.orderTrackingRetention.last.Equal(now) {
+		t.Fatalf("orderTrackingRetention.last = %v, want unchanged %v", cr.orderTrackingRetention.last, now)
 	}
 }
 
@@ -7442,7 +7442,7 @@ func TestOrderTrackingRetentionWatchdog_SkipsBulkDeleteWhenBackupStale(t *testin
 	// 48h since the last backup, past the 24h bulkDeleteMaxAge default.
 	cr, store, stderrBuf := seedRetentionWatchdogCity(t, now, 48*time.Hour)
 
-	cr.runOrderTrackingRetentionWatchdog(now)
+	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 
 	// Nothing may be deleted while the recovery point is stale.
 	for i := range minClosedOrderTrackingRetained + 2 {
@@ -7456,8 +7456,8 @@ func TestOrderTrackingRetentionWatchdog_SkipsBulkDeleteWhenBackupStale(t *testin
 	}
 	// The interval stamp is consumed even on the skip path, so a blocked
 	// watchdog does not re-scan on every tick.
-	if !cr.orderTrackingRetentionWatchdogLast.Equal(now) {
-		t.Fatalf("orderTrackingRetentionWatchdogLast = %v, want %v", cr.orderTrackingRetentionWatchdogLast, now)
+	if !cr.orderTrackingRetention.last.Equal(now) {
+		t.Fatalf("orderTrackingRetention.last = %v, want %v", cr.orderTrackingRetention.last, now)
 	}
 }
 
@@ -7466,7 +7466,7 @@ func TestOrderTrackingRetentionWatchdog_PrunesWhenBackupFresh(t *testing.T) {
 	// 1h since the last backup, well inside the 24h bulkDeleteMaxAge default.
 	cr, store, stderrBuf := seedRetentionWatchdogCity(t, now, time.Hour)
 
-	cr.runOrderTrackingRetentionWatchdog(now)
+	cr.runOrderTrackingRetentionWatchdog(context.Background(), now)
 
 	if got := stderrBuf.String(); strings.Contains(got, "skipping bulk delete") {
 		t.Fatalf("stderr = %q, want no skip with a fresh backup", got)
