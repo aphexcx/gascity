@@ -2959,6 +2959,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	waitForRender = family == "claude"
 	idleBeforePaste := false
 	resumeDraft := false
+	lineReadEmpty := false
 	if verifySubmit {
 		content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 		if err != nil {
@@ -3011,7 +3012,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			deferred := ErrNudgeDraftDeferred
 			if collapsed {
 				deferred = errors.Join(deferred, runtime.ErrNudgeDraftUnowned)
-				if t.cfg.DisableOpaquePasteRecovery || !collapsedNudgeDraftMatches(draft, message) {
+				// The placeholder's line count is Claude Code's own. Whose
+				// paste it is comes from the mark and the recorded rendering,
+				// both checked below.
+				if t.cfg.DisableOpaquePasteRecovery || !claudeCollapsedPaste.MatchString(draft) {
 					return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q holds a collapsed paste with a different or ambiguous shape", deferred, target)
 				}
 			}
@@ -3076,6 +3080,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 		}
 		idleBeforePaste = !paneContainsBusyIndicator(strings.Split(runtime.RenderPeek(content).Output, "\n"))
+		lineReadEmpty = observed && draft == ""
 	}
 
 	// 1. Preserve existing input on families with submit evidence. An earlier
@@ -3153,7 +3158,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// recording, both here and during the existing confirmation probes.
 	recordIfVisible := func() {
 		if verifySubmit && !waitForRender && !resumeDraft && !renderingRecorded {
-			draft, err := t.recordNudgeDraftRendering(context.Background(), target, message, t.resolveIdlePromptPrefix(session), false)
+			draft, err := t.recordNudgeDraftRendering(context.Background(), target, message, t.resolveIdlePromptPrefix(session), false, false)
 			renderingRecorded = draft != ""
 			if err != nil {
 				log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, err)
@@ -3230,7 +3235,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		if waitForRender && !resumeDraft {
 			var renderErr error
 			if guardOwnedDraft && payloadBytes == len(message) {
-				renderedDraft, renderErr = t.waitForNudgeDraftRendering(target, message, prefix, lockDeadline)
+				renderedDraft, renderErr = t.waitForNudgeDraftRendering(target, message, prefix, lineReadEmpty, lockDeadline)
 				renderingRecorded = renderedDraft != ""
 				if renderErr != nil {
 					log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, renderErr)

@@ -128,20 +128,21 @@ func normalizedNudgeDigest(message string) string {
 }
 
 // waitForNudgeDraftRendering leaves a third of the remaining lock budget for
-// confirmation and I/O after observing a Claude paste.
-func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lockDeadline time.Time) (string, error) {
+// confirmation and I/O after observing a Claude paste. lineReadEmpty says the
+// input line was read as empty just before this paste.
+func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lineReadEmpty bool, lockDeadline time.Time) (string, error) {
 	ctx, cancel := context.WithDeadline(context.Background(), lockDeadline)
 	defer cancel()
 	remaining := time.Until(lockDeadline)
 	budget := min(20*time.Second, remaining/3*2)
 	if budget <= 0 {
-		return t.recordNudgeDraftRendering(ctx, target, message, prefix, true)
+		return t.recordNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
 	}
 	ctx, stop := context.WithTimeout(ctx, budget)
 	defer stop()
 	var unrecognizedSince time.Time
 	for {
-		recorded, err := t.recordNudgeDraftRendering(ctx, target, message, prefix, true)
+		recorded, err := t.recordNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
 		if recorded != "" || errors.Is(err, ErrNudgeDraftDeferred) {
 			return recorded, err
 		}
@@ -163,7 +164,15 @@ func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lockDe
 
 // recordNudgeDraftRendering binds recovery to what the completed paste actually
 // displayed. An opaque placeholder needs its counter as well as its line count.
-func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, prefix string, claude bool) (string, error) {
+//
+// The line count is Claude Code's own, and the nudge's model of it can be
+// wrong (it was for carriage returns). So a lone placeholder is taken as this
+// nudge's paste whatever its count when nothing else can have put it there:
+// the line was read as empty before the paste (lineReadEmpty), the paste's
+// ownership mark is intact, and no client is attached. The last two are
+// checked again, with the recording, in one tmux command below. Where any of
+// the three does not hold, the count must match as before.
+func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, prefix string, claude, lineReadEmpty bool) (string, error) {
 	shape, err := t.runCtx(ctx, "show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
 	if err != nil {
 		return "", err
@@ -194,7 +203,8 @@ func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, p
 	if !observed || draft == "" {
 		return "", nil
 	}
-	collapsed := collapsedNudgeDraftMatches(draft, message)
+	collapsed := collapsedNudgeDraftMatches(draft, message) ||
+		(claude && lineReadEmpty && !attachedStage && claudeCollapsedPaste.MatchString(draft))
 	if !collapsed && !reading.matches(message, 0) {
 		widthText, err := t.runCtx(ctx, "display-message", "-p", "-t", exactPaneTarget(target), "#{pane_width}")
 		if err != nil {
