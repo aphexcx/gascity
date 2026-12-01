@@ -80,6 +80,8 @@ go_test(
         "main_test.go",
         "nudge_draft_test.go",
         "nudge_held_test.go",
+        "nudge_late_render_test.go",
+        "nudge_late_turn_test.go",
         "nudge_poke_hidden_test.go",
         "nudge_receipt_test.go",
         "nudge_recovery_safety_test.go",
