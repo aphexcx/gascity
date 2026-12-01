@@ -1565,15 +1565,20 @@ turn after delivery. An older peer still receives the mail. With --notify,
 			if to != "" || all {
 				addressArgs = 0
 			}
-			body, err := mailBodyInput{
-				verb:       "gc mail send",
-				stdinForm:  `gc mail send <to> -s "<subject>" -m - <<'EOF'`,
-				message:    message,
-				messageSet: cmd.Flags().Changed("message"),
-				bodyWords:  len(args) > addressArgs,
-			}.resolve(mailStdin())
-			if err != nil {
-				return writeMailBodyRefusal(err, jsonOut, stdout, stderr)
+			body := message
+			// A send missing its recipient reports that first; stdin is left alone.
+			if len(args) >= addressArgs {
+				var err error
+				body, err = mailBodyInput{
+					verb:       "gc mail send",
+					stdinForm:  `gc mail send <to> -s "<subject>" -m - <<'EOF' (no body: -m "")`,
+					message:    message,
+					messageSet: cmd.Flags().Changed("message"),
+					bodyWords:  len(args) > addressArgs,
+				}.resolve(mailStdin())
+				if err != nil {
+					return writeMailBodyRefusal(err, jsonOut, stdout, stderr)
+				}
 			}
 			code := cmdMailSendJSON(args, notify, all, from, to, subject, body, dedupKey, jsonOut, stdout, stderr)
 			if code != 0 {
@@ -1708,15 +1713,20 @@ selected city. Both remote delivery modes use the sender
   EOF`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			body, err := mailBodyInput{
-				verb:       "gc mail reply",
-				stdinForm:  "gc mail reply <id> -m - <<'EOF'",
-				message:    message,
-				messageSet: cmd.Flags().Changed("message"),
-				bodyWords:  len(args) > 1,
-			}.resolve(mailStdin())
-			if err != nil {
-				return writeMailBodyRefusal(err, jsonOut, stdout, stderr)
+			body := message
+			// A reply missing its message ID reports that first; stdin is left alone.
+			if len(args) > 0 {
+				var err error
+				body, err = mailBodyInput{
+					verb:       "gc mail reply",
+					stdinForm:  "gc mail reply <id> -m - <<'EOF'",
+					message:    message,
+					messageSet: cmd.Flags().Changed("message"),
+					bodyWords:  len(args) > 1,
+				}.resolve(mailStdin())
+				if err != nil {
+					return writeMailBodyRefusal(err, jsonOut, stdout, stderr)
+				}
 			}
 			code := 0
 			if jsonOut {

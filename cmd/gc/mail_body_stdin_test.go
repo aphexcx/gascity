@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -387,7 +388,9 @@ func TestMailSendRefusesHeredocBodyItDoesNotRead(t *testing.T) {
 
 				run := runMailVerb(t, newMailSendCmd, stdin(t, mailStdinHeredocBody), args...)
 
-				assertMailVerbRefused(t, run, "gc mail send:", "standard input", "-m -", "nothing sent")
+				// The refusal also names the explicit no-body form, so a
+				// subject-only send with stray bytes on stdin has a way out.
+				assertMailVerbRefused(t, run, "gc mail send:", "standard input", "-m -", "nothing sent", `-m ""`)
 				if after := len(storedMailBeads(t, cityPath)); after != before {
 					t.Fatalf("message beads went from %d to %d, want nothing stored", before, after)
 				}
@@ -482,6 +485,91 @@ func TestMailSendDashMRefusesWhenStdinHoldsNoBody(t *testing.T) {
 }
 
 // --- standard input inspection ---
+
+func TestMailVerbsReportMissingAddressBeforeStdin(t *testing.T) {
+	for name, tc := range map[string]struct {
+		newCmd func(stdout, stderr io.Writer) *cobra.Command
+		args   []string
+		want   string
+	}{
+		"reply without id":            {newCmd: newMailReplyCmd, args: nil, want: "gc mail reply: missing message ID"},
+		"reply -m - without id":       {newCmd: newMailReplyCmd, args: []string{"-m", "-"}, want: "gc mail reply: missing message ID"},
+		"send without recipient":      {newCmd: newMailSendCmd, args: []string{"-s", "Status"}, want: "gc mail send: missing recipient"},
+		"send -m - without recipient": {newCmd: newMailSendCmd, args: []string{"-s", "Status", "-m", "-"}, want: "gc mail send: missing recipient"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setupMailStdinCity(t)
+			stdin := heredocPipeStdin(t, mailStdinHeredocBody)
+
+			run := runMailVerb(t, tc.newCmd, stdin, tc.args...)
+
+			// The send path loads city config before its recipient check, so
+			// this fixture's missing-import warning can precede the error line.
+			if run.err == nil || !strings.Contains(run.stderr, tc.want) {
+				t.Fatalf("err = %v, stderr = %q; want a failure reporting %q", run.err, run.stderr, tc.want)
+			}
+			if strings.Contains(run.stderr, "standard input") {
+				t.Errorf("stderr = %q, want the missing address reported, not standard input", run.stderr)
+			}
+			if holds, err := mailStdinHoldsBytes(stdin); err != nil || !holds {
+				t.Errorf("stdin was read (holds=%v, err=%v); a verb missing its address must leave it alone", holds, err)
+			}
+		})
+	}
+}
+
+func TestMailSendStdinRefusalIsJSONWithJSONFlag(t *testing.T) {
+	cityPath, _ := setupMailStdinCity(t)
+	before := len(storedMailBeads(t, cityPath))
+
+	run := runMailVerb(t, newMailSendCmd, heredocPipeStdin(t, mailStdinHeredocBody), "alice", "-s", "Status", "--json")
+
+	if run.err == nil {
+		t.Fatalf("verb succeeded, want a refusal; stdout=%q", run.stdout)
+	}
+	var out cliJSONErrorOutput
+	if err := json.Unmarshal([]byte(run.stdout), &out); err != nil {
+		t.Fatalf("stdout is not a JSON error: %v; stdout=%q stderr=%q", err, run.stdout, run.stderr)
+	}
+	if out.OK || out.Error.Code != "invalid_arguments" || !strings.Contains(out.Error.Message, "-m -") {
+		t.Fatalf("JSON error = %+v, want invalid_arguments naming -m -", out)
+	}
+	if after := len(storedMailBeads(t, cityPath)); after != before {
+		t.Fatalf("message beads went from %d to %d, want nothing stored", before, after)
+	}
+}
+
+func TestReadMailStdinBodyRefusesOverLimit(t *testing.T) {
+	_, err := readMailStdinBody(strings.NewReader("12345678901"), time.Second, 10)
+	if !errors.Is(err, errMailStdinTooLarge) {
+		t.Fatalf("readMailStdinBody(11 bytes, limit 10) error = %v, want errMailStdinTooLarge", err)
+	}
+	body, err := readMailStdinBody(strings.NewReader("1234567890"), time.Second, 10)
+	if err != nil || string(body) != "1234567890" {
+		t.Fatalf("readMailStdinBody(10 bytes, limit 10) = %q, %v; want the whole body", body, err)
+	}
+}
+
+func TestReadMailStdinBodyRefusesStallMidStream(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = w.Close()
+		_ = r.Close()
+	})
+	// A writer that sends part of a body and then stalls without closing.
+	if _, err := io.WriteString(w, "first line\n"); err != nil {
+		t.Fatalf("writing partial body: %v", err)
+	}
+
+	_, err = readMailStdinBody(r, 50*time.Millisecond, mailStdinBodyMaxBytes)
+
+	if !errors.Is(err, errMailStdinIdle) {
+		t.Fatalf("readMailStdinBody(stalled writer) error = %v, want errMailStdinIdle", err)
+	}
+}
 
 func TestMailStdinPendingBytes(t *testing.T) {
 	for name, tc := range map[string]struct {
