@@ -1522,6 +1522,9 @@ A recipient can use mail_wake_from to request a reminder for listed local sender
 Use --from to override the sender identity.
 Use --to as an alternative to the positional <to> argument.
 Use -s/--subject for the summary line and -m/--message for the body text.
+gc reads standard input only for -m -, so a body of several lines goes in a
+here-document after -m -. A send given no body while text waits on standard
+input is refused, not sent without it; a subject-only send is otherwise fine.
 Use --all to broadcast to all live sessions (excluding sender and "human").
 
 Use --dedup <key> for repeating notifications (patrol and cooldown orders
@@ -1547,14 +1550,32 @@ turn after delivery. An older peer still receives the mail. With --notify,
 		Example: `  gc mail send mayor "Build is green"
   gc mail send mayor -s "Build is green"
   gc mail send myrig/reviewer -s "Need investigation" -m "Attach logs from the last failed run"
+  gc mail send mayor -s "Review notes" -m - <<'EOF'
+  First finding.
+  Second finding.
+  EOF
   gc mail send --to mayor "Build is green"
   gc mail send human "Review needed for PR #42"
   gc mail send worker "Priority task" --notify
   gc mail send --all "Status update: tests passing"
   gc mail send worker -s "disk warning" --dedup "disk-warn:hq"`,
 		Args: cobra.ArbitraryArgs,
-		RunE: func(_ *cobra.Command, args []string) error {
-			code := cmdMailSendJSON(args, notify, all, from, to, subject, message, dedupKey, jsonOut, stdout, stderr)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			addressArgs := 1
+			if to != "" || all {
+				addressArgs = 0
+			}
+			body, err := mailBodyInput{
+				verb:       "gc mail send",
+				stdinForm:  `gc mail send <to> -s "<subject>" -m - <<'EOF'`,
+				message:    message,
+				messageSet: cmd.Flags().Changed("message"),
+				bodyWords:  len(args) > addressArgs,
+			}.resolve(mailStdin())
+			if err != nil {
+				return writeMailBodyRefusal(err, jsonOut, stdout, stderr)
+			}
+			code := cmdMailSendJSON(args, notify, all, from, to, subject, body, dedupKey, jsonOut, stdout, stderr)
 			if code != 0 {
 				return errExit
 			}
@@ -1568,7 +1589,7 @@ turn after delivery. An older peer still receives the mail. With --notify,
 	cmd.Flags().StringVar(&from, "from", "", "sender identity (default: $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or \"human\")")
 	cmd.Flags().StringVar(&to, "to", "", "recipient address (alternative to positional argument)")
 	cmd.Flags().StringVarP(&subject, "subject", "s", "", "message subject line")
-	cmd.Flags().StringVarP(&message, "message", "m", "", "message body text")
+	cmd.Flags().StringVarP(&message, "message", "m", "", `message body text ("-" reads it from standard input)`)
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSONL result")
 	cmd.Flags().StringVar(&dedupKey, "dedup", "", "suppress the send while a live message with this dedup key is in the same mailbox (provider permitting)")
 	cmd.MarkFlagsMutuallyExclusive("to", "all")
@@ -1672,17 +1693,36 @@ it can request a wake for a non-running recipient.
 Unread mail alone does not request a wake.
 A recipient can use mail_wake_from to request a reminder for listed local senders.
 Use -s/--subject for the reply subject and -m/--message for the reply body.
+A reply needs a body: a reply with none is refused and nothing is stored.
+gc reads standard input only for -m -, so a body of several lines goes in a
+here-document after -m -.
 
 With --context/--city-url, the message ID and its thread belong to the
 selected city. Both remote delivery modes use the sender
 "<local city>/<identity>" and require replying without --notify.`,
+		Example: `  gc mail reply gc-42 -m "Merged in #12"
+  gc mail reply gc-42 words after the id are the body
+  gc mail reply gc-42 -s "Re: review" -m - <<'EOF'
+  Looks good.
+  One nit in the second hunk.
+  EOF`,
 		Args: cobra.ArbitraryArgs,
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			body, err := mailBodyInput{
+				verb:       "gc mail reply",
+				stdinForm:  "gc mail reply <id> -m - <<'EOF'",
+				message:    message,
+				messageSet: cmd.Flags().Changed("message"),
+				bodyWords:  len(args) > 1,
+			}.resolve(mailStdin())
+			if err != nil {
+				return writeMailBodyRefusal(err, jsonOut, stdout, stderr)
+			}
 			code := 0
 			if jsonOut {
-				code = cmdMailReplyJSON(args, subject, message, notify, true, stdout, stderr)
+				code = cmdMailReplyJSON(args, subject, body, notify, true, stdout, stderr)
 			} else {
-				code = cmdMailReply(args, subject, message, notify, stdout, stderr)
+				code = cmdMailReply(args, subject, body, notify, stdout, stderr)
 			}
 			if code != 0 {
 				return errExit
@@ -1691,7 +1731,7 @@ selected city. Both remote delivery modes use the sender
 		},
 	}
 	cmd.Flags().StringVarP(&subject, "subject", "s", "", "reply subject line")
-	cmd.Flags().StringVarP(&message, "message", "m", "", "reply body text")
+	cmd.Flags().StringVarP(&message, "message", "m", "", `reply body text ("-" reads it from standard input)`)
 	cmd.Flags().BoolVar(&notify, "notify", false, "request a recipient turn (including a managed wake if not running), even with earlier unread mail")
 	cmd.Flags().BoolVar(&notify, "nudge", false, "alias for --notify")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSONL result")
@@ -2376,6 +2416,10 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 		fmt.Fprintln(stderr, "gc mail reply: missing message ID") //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	body := mailReplyBody(args, message)
+	if strings.TrimSpace(body) == "" {
+		return mailReplyError("invalid_arguments", errMailReplyNoBody, jsonOut, stdout, stderr)
+	}
 	// Remote city: forward the reply over the control plane (see mail_remote.go).
 	if remoteC, isRemote, remoteTgt, rerr := resolveWriteTarget(); rerr != nil && !isCityDiscoveryNotFound(rerr) {
 		fmt.Fprintf(stderr, "gc mail reply: %v\n", rerr) //nolint:errcheck // best-effort stderr
@@ -2441,10 +2485,6 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 		if err != nil {
 			return mailReplyError("unresolved_reply_target", err, jsonOut, stdout, stderr)
 		}
-	}
-	body := message
-	if body == "" && len(args) > 1 {
-		body = strings.Join(args[1:], " ")
 	}
 	if target != nil {
 		c, err := buildRemoteWriteClient(target)
