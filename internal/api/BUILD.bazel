@@ -394,6 +394,7 @@ go_test(
         "peek_test.go",
         "read_model_no_get_test.go",
         "readauth_test.go",
+        "relay_door_probe_test.go",
         "relic_census_state_test.go",
         "request_id_test.go",
         "residency_by_id_test.go",

@@ -1323,6 +1323,7 @@ go_test(
         "reconciler_launch_guard_test.go",
         "refresh_desired_state_class_routing_test.go",
         "relaunch_forwarding_test.go",
+        "relay_door_probe_test.go",
         "relic_census_boot_test.go",
         "reload_preview_test.go",
         "remote_client_test.go",
