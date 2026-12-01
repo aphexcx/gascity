@@ -17,6 +17,16 @@ import (
 // sendAttempts bounds how often send posts one envelope when answers are lost.
 const sendAttempts = 5
 
+// errNotAPeer marks a mail to a city with no pinned signing key.
+var errNotAPeer = errors.New("not a peer")
+
+// errUnfitMail marks a mail whose text a city's store could never take.
+var errUnfitMail = errors.New("refusing the mail")
+
+// errUnconfirmed marks a post the relay did not confirm: it refused the
+// envelope or never answered, and nothing is kept to post later.
+var errUnconfirmed = errors.New("the relay did not confirm the mail")
+
 // Outgoing is one mail to send. To is a peer's city id, a slash and an
 // address in that city; From is the sender's address in this city.
 type Outgoing struct {
@@ -36,6 +46,33 @@ func Send(ctx context.Context, s Settings, d Deps, m Outgoing) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	d = d.withDefaults(s)
+	rc, err := newRelayClient(s, signer, d.RelayTransport)
+	if err != nil {
+		return "", err
+	}
+	return newSender(s, d, signer, rc).send(ctx, m)
+}
+
+// sender seals mail to pinned peers and posts it: the one mail of the send
+// verb, and each mail the door takes.
+type sender struct {
+	s      Settings
+	signer ed25519.PrivateKey
+	relay  *relayClient
+	now    func() time.Time
+	sleep  func(context.Context, time.Duration) error
+}
+
+// newSender sends as the city whose settings and signing key it is given,
+// through rc. d must carry its defaults.
+func newSender(s Settings, d Deps, signer ed25519.PrivateKey, rc *relayClient) *sender {
+	return &sender{s: s, signer: signer, relay: rc, now: d.Now, sleep: d.Sleep}
+}
+
+// send checks the mail, reads the pins, and only then reaches the relay: a
+// mail that is refused makes no request and leaves no state.
+func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	peer, address, ok := strings.Cut(m.To, "/")
 	switch {
 	case !ok || !envelope.ValidCityID(peer) || address == "":
@@ -44,31 +81,26 @@ func Send(ctx context.Context, s Settings, d Deps, m Outgoing) (string, error) {
 		return "", errors.New("a sender address is required")
 	}
 	if rule, bad := unfitText(envelope.Mail{From: m.From, Subject: m.Subject, Body: m.Body}); bad {
-		return "", fmt.Errorf("refusing the mail: %s", rule.text)
+		return "", fmt.Errorf("%w: %s", errUnfitMail, rule.text)
 	}
-	peers, err := loadPeers(s.PeersDir)
+	peers, err := loadPeers(x.s.PeersDir)
 	if err != nil {
 		return "", err
 	}
 	pinned, ok := peers[peer]
 	if !ok {
-		return "", fmt.Errorf("%s is not a peer: no %s.pub in %s", peer, peer, s.PeersDir)
+		return "", fmt.Errorf("%s is %w: no %s.pub in %s", peer, errNotAPeer, peer, x.s.PeersDir)
 	}
-	if err := ensureStateDir(s.StateDir); err != nil {
+	if err := ensureStateDir(x.s.StateDir); err != nil {
 		return "", err
 	}
-	d = d.withDefaults(s)
-	rc, err := newRelayClient(s, signer, d.RelayTransport)
-	if err != nil {
-		return "", err
-	}
-	stmt, err := peerKey(ctx, rc, s.StateDir, peer, pinned)
+	stmt, err := peerKey(ctx, x.relay, x.s.StateDir, peer, pinned)
 	if err != nil {
 		return "", err
 	}
 	id := rand.Text()
-	label := envelope.Label{Version: envelope.Version, ID: id, From: s.City, To: peer, Sent: d.Now().Unix()}
-	env, err := envelope.Seal(label, envelope.Mail{From: m.From, To: address, Subject: m.Subject, Body: m.Body, ID: id}, signer, stmt.PublicKey)
+	label := envelope.Label{Version: envelope.Version, ID: id, From: x.s.City, To: peer, Sent: x.now().Unix()}
+	env, err := envelope.Seal(label, envelope.Mail{From: m.From, To: address, Subject: m.Subject, Body: m.Body, ID: id}, x.signer, stmt.PublicKey)
 	if err != nil {
 		return "", fmt.Errorf("sealing mail: %w", err)
 	}
@@ -76,8 +108,8 @@ func Send(ctx context.Context, s Settings, d Deps, m Outgoing) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := postEnvelope(ctx, rc, wire, d.Sleep); err != nil {
-		return "", err
+	if err := postEnvelope(ctx, x.relay, wire, x.sleep); err != nil {
+		return "", fmt.Errorf("%w: %w", errUnconfirmed, err)
 	}
 	return id, nil
 }

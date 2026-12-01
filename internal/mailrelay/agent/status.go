@@ -108,7 +108,12 @@ func serveHealth(path string, b *board) (func() error, error) {
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(s)
 	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+	return serve(l, &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}), nil
+}
+
+// serve serves srv on l until the returned stop is called, which waits up
+// to five seconds for requests in flight.
+func serve(l net.Listener, srv *http.Server) func() error {
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(l) }()
 	return func() error {
@@ -119,5 +124,5 @@ func serveHealth(path string, b *board) (func() error, error) {
 			err = errors.Join(err, serveErr)
 		}
 		return err
-	}, nil
+	}
 }

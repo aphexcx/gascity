@@ -88,14 +88,49 @@ func refused() error {
 
 // syncBuffer is a log sink safe for concurrent writers.
 type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	written chan struct{}
 }
 
 func (b *syncBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	n, err := b.buf.Write(p)
+	written := b.signal()
+	b.mu.Unlock()
+	select {
+	case written <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+// signal returns the channel a write pokes. The caller holds mu.
+func (b *syncBuffer) signal() chan struct{} {
+	if b.written == nil {
+		b.written = make(chan struct{}, 1)
+	}
+	return b.written
+}
+
+// await returns the first line, after its timestamp, that starts with
+// prefix, waking on each write until one does.
+func (b *syncBuffer) await(t testing.TB, prefix string) string {
+	t.Helper()
+	deadline := time.After(testTimeout)
+	for {
+		if lines := b.lines(prefix); len(lines) > 0 {
+			return lines[0]
+		}
+		b.mu.Lock()
+		written := b.signal()
+		b.mu.Unlock()
+		select {
+		case <-written:
+		case <-deadline:
+			t.Fatalf("timed out waiting for a log line %q", prefix)
+		}
+	}
 }
 
 func (b *syncBuffer) String() string {

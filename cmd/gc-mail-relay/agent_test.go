@@ -6,11 +6,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/clientauth"
 	"github.com/spf13/cobra"
 )
 
@@ -154,4 +157,93 @@ func digest(t *testing.T, path string) [32]byte {
 		t.Fatal(err)
 	}
 	return sha256.Sum256(b)
+}
+
+// tokenState writes a state folder holding a door token with the given mode.
+func tokenState(t *testing.T, token string, mode os.FileMode) string {
+	t.Helper()
+	state := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "door-token"), []byte(token+"\n"), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(state, "door-token"), mode); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// A2 at the command line: door-token prints one line, the JSON gc reads
+// from a context's credential command, with the token and an expiry in the
+// future.
+func TestDoorTokenVerbPrintsGCsCredential(t *testing.T) {
+	token := strings.Repeat("5a", 32)
+	state := tokenState(t, token, 0o600)
+	root, out := agentRoot(nil)
+	root.SetArgs([]string{"door-token", "--state-dir=" + state})
+	if err := root.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(out.String(), "\n"); n != 1 || !strings.HasSuffix(out.String(), "\n") {
+		t.Fatalf("door-token printed %d lines", n)
+	}
+	var result clientauth.ExecResult
+	dec := json.NewDecoder(out)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	expires, err := time.Parse(time.RFC3339, result.ExpirationTimestamp)
+	if result.Token != token || err != nil || !expires.After(time.Now()) {
+		t.Fatalf("door-token's credential expires %q (%v), token matches: %t", result.ExpirationTimestamp, err, result.Token == token)
+	}
+}
+
+// door-token only reads the token: with none, or with one the group or
+// others can read, it exits non-zero and prints nothing.
+func TestDoorTokenVerbRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, want string
+	}{
+		{"no token yet", t.TempDir(), "run makes it"},
+		{"token open to others", tokenState(t, strings.Repeat("5a", 32), 0o644), "open to group or others"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, out := agentRoot(nil)
+			root.SetArgs([]string{"door-token", "--state-dir=" + tc.state})
+			err := root.Execute()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("door-token: %v", err)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("door-token printed %d bytes", out.Len())
+			}
+		})
+	}
+}
+
+// A6 at the command line: run with a door off loopback exits non-zero with
+// one line naming the setting, before it makes anything.
+func TestRunRefusesADoorOffLoopback(t *testing.T) {
+	for _, door := range []string{"0.0.0.0:8471", "192.0.2.1:8471", ":8471"} {
+		t.Run(door, func(t *testing.T) {
+			dir, key := cityFiles(t, 0o600)
+			root, out := agentRoot(map[string]string{"GC_MAIL_RELAY_DOOR": door})
+			root.SetArgs(append([]string{"run"}, settingArgs(dir, key)...))
+			err := root.Execute()
+			if err == nil || !strings.Contains(err.Error(), "setting door") || strings.Contains(err.Error(), "\n") {
+				t.Fatalf("run: %v", err)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("run printed %q", out.String())
+			}
+			for _, made := range []string{"keys", "state"} {
+				if _, err := os.Stat(filepath.Join(dir, made)); !os.IsNotExist(err) {
+					t.Fatalf("run made %s: %v", made, err)
+				}
+			}
+		})
+	}
 }

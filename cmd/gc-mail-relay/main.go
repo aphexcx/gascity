@@ -1,5 +1,5 @@
 // Command gc-mail-relay serves sealed mail for authenticated cities, and is
-// each city's agent for it: keygen, send and run.
+// each city's agent for it: keygen, send, run and door-token.
 package main
 
 import (

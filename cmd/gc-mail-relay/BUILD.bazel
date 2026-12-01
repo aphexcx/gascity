@@ -30,6 +30,7 @@ go_test(
     ],
     embed = [":gc-mail-relay_lib"],
     deps = [
+        "//internal/clientauth",
         "//internal/testenv",
         "@com_github_spf13_cobra//:cobra",
     ],

@@ -116,8 +116,9 @@ type receiver struct {
 
 // Run publishes the city's newest key statement and then keeps one read
 // open at the relay, filing each mail through the city's own API before it
-// moves the place, and telling the recipient through gc. It returns nil
-// when ctx ends.
+// moves the place, and telling the recipient through gc. With a door it also
+// takes gc's mail sends to peers, from before the statement is published. It
+// returns nil when ctx ends.
 func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	if err := s.checkRun(); err != nil {
 		return err
@@ -163,9 +164,16 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 		status: newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
 	}
 	if s.Socket != "" {
-		stop, err := serveHealth(s.Socket, r.status)
-		if err != nil {
-			return err
+		stop, healthErr := serveHealth(s.Socket, r.status)
+		if healthErr != nil {
+			return healthErr
+		}
+		defer func() { err = errors.Join(err, stop()) }()
+	}
+	if s.Door != "" {
+		stop, doorErr := r.openDoor(ctx, signer)
+		if doorErr != nil {
+			return doorErr
 		}
 		defer func() { err = errors.Join(err, stop()) }()
 	}
