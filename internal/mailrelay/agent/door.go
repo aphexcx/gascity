@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -29,8 +30,8 @@ import (
 // peer, into the one call the door answers: gc's own mail send, a POST to
 // /v0/city/{peer}/mail. The door seals that mail as this city and posts it to
 // the relay, so it answers only a request that carries the door token, which
-// only the city's user can read. Every other call is refused, and nothing is
-// kept to send later.
+// only the city's user can read and which is new at each start. Every other
+// call is refused, and nothing is kept to send later.
 
 const (
 	doorTokenFile  = "door-token"
@@ -50,7 +51,7 @@ const (
 )
 
 // doorOnlyMail is the door's answer to every call but a mail send.
-const doorOnlyMail = "this address carries mail only: it takes gc mail send and gc mail reply to a peer city, and nothing else"
+const doorOnlyMail = "this address carries mail only: it takes gc mail send to a peer city, and gc mail reply to a mail from that city, and nothing else"
 
 // checkDoor accepts no door, or a loopback IP address and a port. The door
 // sends as the city whatever it is handed, so it must never be reachable
@@ -70,22 +71,18 @@ func checkDoor(addr string) error {
 	return nil
 }
 
-// ensureDoorToken returns the door token, making it first when the state
-// folder holds none: 32 bytes from crypto/rand, as hex, in a file only the
-// city's user can read. A token is never replaced.
-func ensureDoorToken(stateDir string) (string, error) {
-	token, err := readDoorToken(stateDir)
-	if !errors.Is(err, os.ErrNotExist) {
-		return token, err
-	}
+// renewDoorToken makes a new door token in place of any before it: 32
+// bytes from crypto/rand, as hex, in a file only the city's user can read.
+func renewDoorToken(stateDir string) (string, error) {
 	b := make([]byte, doorTokenBytes)
 	if _, err := rand.Read(b); err != nil {
 		return "", fmt.Errorf("making the door token: %w", err)
 	}
-	if err := writeNewFile(stateDir, doorTokenFile, []byte(hex.EncodeToString(b)+"\n"), privateFileMode); err != nil && !errors.Is(err, os.ErrExist) {
+	token := hex.EncodeToString(b)
+	if err := writeFile(stateDir, doorTokenFile, []byte(token+"\n"), privateFileMode, true); err != nil {
 		return "", fmt.Errorf("saving the door token: %w", err)
 	}
-	return readDoorToken(stateDir)
+	return token, nil
 }
 
 // readDoorToken reads the door token. It refuses a file the group or others
@@ -120,39 +117,44 @@ func DoorCredential(s Settings, now time.Time) (clientauth.ExecResult, error) {
 	return clientauth.ExecResult{Token: token, ExpirationTimestamp: now.Add(doorCredentialLife).UTC().Format(time.RFC3339)}, nil
 }
 
-// serveDoor listens on the door's address and serves dr there until the
-// returned stop is called. Requests in flight end with ctx.
-func serveDoor(ctx context.Context, addr string, dr *door) (net.Addr, func() error, error) {
-	l, err := net.Listen("tcp", addr)
-	if err != nil {
-		return nil, nil, fmt.Errorf("door: %w", err)
-	}
-	srv := &http.Server{
-		Handler: dr, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
-		WriteTimeout: doorSendLimit + 5*time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: maxDoorHeaderBytes,
-		BaseContext: func(net.Listener) context.Context { return ctx },
-	}
-	return l.Addr(), serve(l, srv), nil
-}
-
-// openDoor makes the door token if the state folder holds none, opens the
-// door, and logs where it listens. The door sends with the run's signing key
-// and relay client.
+// openDoor listens on the door's address, makes a new door token, and
+// serves the door until the returned stop is called. The door sends with the
+// run's signing key and relay client. A token taken while the door was down,
+// by whoever held its port then, is refused once it is back. Stop ends the
+// sends in flight before it waits for them, so none outlives the run.
 func (r *receiver) openDoor(ctx context.Context, signer ed25519.PrivateKey) (func() error, error) {
-	token, err := ensureDoorToken(r.s.StateDir)
+	l, err := net.Listen("tcp", r.s.Door)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("door: %w", err)
+	}
+	token, err := renewDoorToken(r.s.StateDir)
+	if err != nil {
+		return nil, errors.Join(err, l.Close())
 	}
 	dr := &door{
 		city: r.s.City, gcCity: r.s.GCCity, token: []byte(token),
 		sender: newSender(r.s, r.d, signer, r.relay), log: r.log, now: r.d.Now,
 	}
-	addr, stop, err := serveDoor(ctx, r.s.Door, dr)
-	if err != nil {
-		return nil, err
-	}
-	r.log.printf("door listen=%s", addr)
-	return stop, nil
+	ctx, cancel := context.WithCancel(ctx)
+	stop := serve(l, &http.Server{
+		Handler: dr, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
+		WriteTimeout: doorSendLimit + 5*time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: maxDoorHeaderBytes,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+		ErrorLog:    log.New(serverErrors{r.log}, "", 0),
+	})
+	r.log.printf("door listen=%s", l.Addr())
+	return func() error {
+		cancel()
+		return stop()
+	}, nil
+}
+
+// serverErrors writes the door's HTTP server errors to the agent's log.
+type serverErrors struct{ log eventLog }
+
+func (e serverErrors) Write(p []byte) (int, error) {
+	e.log.printf("door-error %s", strings.TrimSpace(string(p)))
+	return len(p), nil
 }
 
 // door answers gc's mail sends to peer cities for one city.
@@ -242,11 +244,11 @@ func (dr *door) send(w http.ResponseWriter, r *http.Request, peer string) {
 	})
 }
 
-// senderName is the name the mail carries from the sender gc wrote: with
-// its surrounding white space removed and one leading name of this city
-// removed, its gc name or its relay id, and "human" when nothing is left. The
-// relay label says which city sent the mail, so any other city's name written
-// in front stays part of the sender's name and is never taken as a city.
+// senderName is the name the mail carries from the sender gc wrote: one
+// leading name of this city removed, its gc name or its relay id, white space
+// around what is left removed, and "human" when nothing is left. The relay
+// label says which city sent the mail, so any other city's name written in
+// front stays part of the sender's name and is never taken as a city.
 func (dr *door) senderName(written *string) string {
 	var name string
 	if written != nil {
@@ -254,11 +256,11 @@ func (dr *door) senderName(written *string) string {
 	}
 	for _, city := range []string{dr.gcCity, dr.city} {
 		if rest, ok := strings.CutPrefix(name, city+"/"); ok {
-			name = rest
+			name = strings.TrimSpace(rest)
 			break
 		}
 	}
-	if strings.TrimSpace(name) == "" {
+	if name == "" {
 		return "human"
 	}
 	return name
@@ -304,7 +306,7 @@ func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInp
 }
 
 // sendRefusal names why the sender did not send. A failure past the checks
-// is a 500, the one server status whose detail gc's client prints.
+// is the city's 500, with the reason in its detail, which gc prints.
 func sendRefusal(ctx context.Context, peer string, err error) doorRefusal {
 	switch {
 	case errors.Is(err, errNotAPeer):

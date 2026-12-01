@@ -145,6 +145,8 @@ func TestRelayDoorProbeSend(t *testing.T) {
 	}
 }
 
+// gc runs the context's credential command itself, through sh, once per
+// client; the helper records each run and prints a credential.
 func TestRelayDoorProbeBearer(t *testing.T) {
 	relayProbeCity(t, "")
 	dir := t.TempDir()

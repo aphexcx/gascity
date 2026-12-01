@@ -22,10 +22,11 @@ import (
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
 )
 
-// doorAt is a running agent's door: the address a context names and the
-// token gc presents there.
+// doorAt is a running agent's door: the address a context names, the
+// token gc presents there, and the agent's run.
 type doorAt struct {
 	url, token string
+	run        *running
 }
 
 // openDoor runs the city's agent with a door on a free loopback port and
@@ -33,13 +34,13 @@ type doorAt struct {
 func (c *cityFixture) openDoor(t *testing.T, d Deps) doorAt {
 	t.Helper()
 	c.settings.Door = "127.0.0.1:0"
-	start(t, c.settings, d)
+	run := start(t, c.settings, d)
 	addr := strings.TrimPrefix(c.log.await(t, "door listen="), "door listen=")
 	cred, err := DoorCredential(c.settings, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return doorAt{url: "http://" + addr, token: cred.Token}
+	return doorAt{url: "http://" + addr, token: cred.Token, run: run}
 }
 
 // gc is gc's own API client for a context whose city is peer and whose
@@ -238,32 +239,100 @@ func TestDoorSendsOnlyWithTheToken(t *testing.T) {
 	}
 }
 
-// The token is made once and kept: the agent reads the same token at every
-// start, and never takes a token file the group or others can read.
-func TestDoorTokenIsMadeOnceAndKeptPrivate(t *testing.T) {
-	dir := t.TempDir()
-	first, err := ensureDoorToken(dir)
-	if err != nil {
-		t.Fatal(err)
+// A new token is made at each start, so a token taken while the door was
+// down, by whoever held its port then, is refused once the agent is back.
+// The token file is always 0600, and door-token never hands out a token
+// the group or others can read.
+func TestDoorTokenIsNewAtEachStart(t *testing.T) {
+	w := newDoorWorld(t, nil)
+	first := w.door
+	first.run.stop(t)
+	w.hub.log = &syncBuffer{}
+	again := w.hub.openDoor(t, w.hub.deps(w.rel.transport, w.hubAPI.transport()))
+	if again.token == first.token {
+		t.Fatal("the restarted agent kept the old token")
 	}
-	again, err := ensureDoorToken(dir)
-	if err != nil || again != first {
-		t.Fatalf("second start read another token (%v)", err)
+	if status, _ := again.call(t, http.MethodPost, "/v0/city/alpha/mail", first.bearer(), doorMail); status != http.StatusUnauthorized {
+		t.Fatalf("the old token: status %d", status)
+	}
+	if _, err := again.gc(t, "alpha").SendMail(gcLetter("writer", "After the restart")); err != nil {
+		t.Fatalf("the new token: %v", err)
 	}
 
 	open := t.TempDir()
-	if err := os.WriteFile(filepath.Join(open, doorTokenFile), []byte(strings.Repeat("ab", 32)+"\n"), 0o644); err != nil {
+	path := filepath.Join(open, doorTokenFile)
+	if err := os.WriteFile(path, []byte(strings.Repeat("ab", 32)+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ensureDoorToken(open); err == nil || !strings.Contains(err.Error(), "open to group or others") {
-		t.Fatalf("an open token file: %v", err)
+	if _, err := DoorCredential(Settings{StateDir: open}, time.Now()); err == nil || !strings.Contains(err.Error(), "open to group or others") {
+		t.Fatalf("door-token with an open token file: %v", err)
 	}
-	s := Settings{StateDir: open}
-	if _, err := DoorCredential(s, time.Now()); err == nil {
-		t.Fatal("door-token handed out a token others can read")
+	if _, err := renewDoorToken(open); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the renewed token file: %v %v", info.Mode(), err)
 	}
 	if _, err := DoorCredential(Settings{StateDir: t.TempDir()}, time.Now()); err == nil || !strings.Contains(err.Error(), "run makes it") {
 		t.Fatalf("door-token without a token: %v", err)
+	}
+}
+
+// When run ends on an error, a send the door is still making ends with it:
+// nothing the door started outlives the run that holds the state folder.
+func TestDoorSendEndsWithTheRun(t *testing.T) {
+	hub, alpha := newCityFixture(t, "hub"), newCityFixture(t, "alpha")
+	hub.pin(alpha)
+	hub.keygen()
+	fetching := make(chan struct{})
+	var canceled atomic.Bool
+	relayDeps := hub.deps(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/keys/"):
+			close(fetching)
+			<-r.Context().Done()
+			canceled.Store(true)
+			return nil, r.Context().Err()
+		case r.Method == http.MethodPut:
+			// The relay refuses the key statement once a send is in flight,
+			// which ends the run.
+			<-fetching
+			return problem(r, http.StatusForbidden, "refused"), nil
+		}
+		return problem(r, http.StatusNotFound, "unexpected"), nil
+	}), newCityAPI(t, "hub", "writer").transport())
+	hub.settings.Door = "127.0.0.1:0"
+	ended := make(chan error, 1)
+	go func() { ended <- Run(context.Background(), hub.settings, relayDeps) }()
+	addr := strings.TrimPrefix(hub.log.await(t, "door listen="), "door listen=")
+	cred, err := DoorCredential(hub.settings, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	door := doorAt{url: "http://" + addr, token: cred.Token}
+	sent := make(chan error, 1)
+	go func() {
+		_, err := door.gc(t, "alpha").SendMail(gcLetter("writer", "Question"))
+		sent <- err
+	}()
+	select {
+	case err := <-ended:
+		if err == nil || !strings.Contains(err.Error(), "refused this city's key statement") {
+			t.Fatalf("run ended with %v", err)
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("run did not end")
+	}
+	if !canceled.Load() {
+		t.Fatal("run returned while the door's send was still waiting on the relay")
+	}
+	select {
+	case err := <-sent:
+		if err == nil {
+			t.Fatal("the cut send reported success")
+		}
+	case <-time.After(testTimeout):
+		t.Fatal("the send never ended")
 	}
 }
 
@@ -313,6 +382,7 @@ func TestDoorLabelsMailWithThisCity(t *testing.T) {
 		{"hub/writer", "hub/writer"},
 		{"writer", "hub/writer"},
 		{" hub-town/rig/worker ", "hub/rig/worker"},
+		{"hub-town/ writer", "hub/writer"},
 		{"alpha/writer", "hub/alpha/writer"},
 		{"hub-town/", "hub/human"},
 	} {
@@ -410,17 +480,16 @@ func TestDoorRefusesWhatGCMailSendDoesNotWrite(t *testing.T) {
 			t.Errorf("%s: status %d detail %q", tc.name, status, detail)
 		}
 	}
-	if n := doorTraffic(w.rel.recorder); n != 0 {
-		t.Fatalf("refused mail reached the relay %d times", n)
-	}
-
 	big := gcLetter("writer", "Question")
 	big.Body = strings.Repeat("x", envelope.MaxMailSize)
 	if _, err := w.door.gc(t, "alpha").SendMail(big); err == nil || !strings.Contains(err.Error(), "relay's limit") {
 		t.Fatalf("a mail over the relay's limit: %v", err)
 	}
-	if n := len(w.rel.recorder.matching(http.MethodPost, "/envelopes")); n != 0 {
-		t.Fatalf("the relay took %d envelopes", n)
+	if n := doorTraffic(w.rel.recorder); n != 0 {
+		t.Fatalf("refused mail reached the relay %d times", n)
+	}
+	if files := stateFiles(t, w.hub.settings.StateDir); files[filepath.Join(peersDir, "alpha"+statementSuffix)] != "" {
+		t.Fatal("a refused mail left the peer's key statement behind")
 	}
 }
 

@@ -111,10 +111,13 @@ so the recipient's mail_wake_from list decides it. With a socket path the agent
 answers gc's health probe on it.
 
 With a door address, a loopback address and port, the agent also takes the
-city's own gc mail send and gc mail reply to peer cities there: it seals each
-mail as this city and posts it to the relay. The door answers that one call,
-and only with the door token, which run makes in the state folder the first
-time and door-token hands to gc. Every other call through the door is refused.`,
+city's own gc mail send to peer cities there, and gc mail reply to their mail:
+it seals each mail as this city and posts it to the relay. The door answers
+that one call, and only with the door token, which run makes anew in the state
+folder at each start and door-token hands to gc. Every other call through the
+door is refused. While the agent is down, another local user could listen on
+the door's port and read what gc sends there; a token taken that way is
+refused once run starts again.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := resolveSettings(cmd, getenv)
@@ -134,7 +137,7 @@ func newDoorTokenCommand(getenv func(string) string) *cobra.Command {
 		Short: "Print the door token as gc reads a context's credential command",
 		Long: `Print the token the door asks of gc, as the one line of JSON gc reads from a
 context's credential_command: the token and an expiry an hour ahead. run makes
-the token in the state folder the first time it starts with a door; door-token
+a new token in the state folder each time it starts with a door; door-token
 only reads it. A context that sends a peer city's mail through the door names
 the peer's relay id as its city:
 
@@ -144,8 +147,8 @@ the peer's relay id as its city:
   url = "http://127.0.0.1:8471"
   credential_command = "gc-mail-relay door-token --config /path/to/agent.toml"
 
-Through that context gc mail send and gc mail reply reach the peer; every other
-call is refused.`,
+Through that context gc mail send reaches the peer, and so does gc mail reply
+to a mail from the peer; every other call is refused.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := resolveSettings(cmd, getenv)

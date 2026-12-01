@@ -83,6 +83,9 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	if rule, bad := unfitText(envelope.Mail{From: m.From, Subject: m.Subject, Body: m.Body}); bad {
 		return "", fmt.Errorf("%w: %s", errUnfitMail, rule.text)
 	}
+	if len(m.Subject)+len(m.Body) > envelope.MaxMailSize {
+		return "", fmt.Errorf("sealing mail: %w", envelope.ErrSize)
+	}
 	peers, err := loadPeers(x.s.PeersDir)
 	if err != nil {
 		return "", err

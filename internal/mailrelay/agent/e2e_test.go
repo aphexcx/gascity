@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"os"
@@ -63,6 +64,16 @@ func TestEndToEndBothWays(t *testing.T) {
 	if back := hubAPI.inbox("writer")[0]; back.From != "alpha/reader" || back.Subject != "Re: "+subjectSentinel {
 		t.Fatalf("hub filed %+v", back)
 	}
+
+	// The send verb takes the same road without the door.
+	verb, err := Send(context.Background(), hub.settings, hub.deps(rel.transport, nil), Outgoing{To: "alpha/reader", From: "writer", Subject: "By the verb", Body: bodySentinel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verb == "" || verb == sent.ID {
+		t.Fatalf("the send verb printed id %q", verb)
+	}
+	alphaAPI.recorder.await(t, "alpha to file the verb's mail", func() bool { return len(alphaAPI.inbox("reader")) == 2 })
 
 	store := rel.storeBytes()
 	for _, secret := range []string{subjectSentinel, bodySentinel} {
