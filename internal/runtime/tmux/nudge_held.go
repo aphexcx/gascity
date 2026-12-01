@@ -70,6 +70,59 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 	return nil, nil
 }
 
+// recordLateNudgeSubmit reads an empty composer against the marks of the last
+// paste. When that paste was seen in the composer, belongs to a retry owner,
+// and no client has attached since, the empty composer means its Enter took
+// effect after the owner stopped looking. The owner's receipt is written before
+// any caller clears those marks, so the owner's retry reports the submit and
+// pastes nothing, whichever delivery reads the composer first. It returns the
+// owner whose receipt it wrote, or "" when the marks prove no such submit.
+func (t *Tmux) recordLateNudgeSubmit(session, target string) (string, error) {
+	stored, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftPayloadOption)
+	if err != nil {
+		return "", fmt.Errorf("%w: reading seen paste ownership: %w", ErrNudgeDraftDeferred, err)
+	}
+	// An attachment empties this mark, and a pending or attached stage is prefixed.
+	digest := strings.TrimSpace(stored)
+	if len(digest) != len(runtime.NudgePayloadDigest("")) {
+		return "", nil
+	}
+	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
+	if err != nil {
+		return "", fmt.Errorf("%w: reading seen paste shape: %w", ErrNudgeDraftDeferred, err)
+	}
+	shape = strings.TrimSpace(shape)
+	if parts := strings.Split(shape, ":"); len(parts) != 5 || parts[0] != digest || parts[4] == "" {
+		return "", nil
+	}
+	owner, known, err := t.nudgeDraftIdentity(session, target, digest)
+	if err != nil {
+		// A canceled owner has no retry to answer. Its marks are cleared as before.
+		log.Printf("nudge: seen paste has no usable retry owner target=%q: %v", target, err)
+		return "", nil
+	}
+	if !known || owner == "" {
+		return "", nil
+	}
+	if _, err := t.nudgeDraftOwnershipHook(session, target, false); err != nil {
+		return "", nil
+	}
+	// Write the receipt only beside the marks that were read, with no client attached.
+	out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target),
+		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s:%s},#{==:#{session_attached},0}}}}",
+			nudgeDraftPayloadOption, digest, nudgeDraftShapeOption, shape, nudgeDraftIdentityOption, digest, owner),
+		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), recoveredNudgeOption(owner), digest}),
+		"display-message -p draft-ownership-changed")
+	if err != nil {
+		return "", fmt.Errorf("%w: recording late submit: %w", ErrNudgeDraftDeferred, err)
+	}
+	if strings.TrimSpace(out) != "" {
+		return "", nil
+	}
+	log.Printf("nudge: paste seen in the composer has left it; recording its late submit target=%q digest=%s", target, digest)
+	return owner, nil
+}
+
 // ownedPasteShape checks the recorded rendering. Until the first observation,
 // only a confirmed full paste and a single placeholder of its staged count match.
 func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {

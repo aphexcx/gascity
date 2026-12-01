@@ -3076,11 +3076,21 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 					return runtime.NudgeDelivery{Held: held}, err
 				}
 			}
+			// A paste that was seen here and is gone was submitted late. Its
+			// owner's receipt must exist before these marks are cleared.
+			lateOwner, err := t.recordLateNudgeSubmit(session, target)
+			if err != nil {
+				return runtime.NudgeDelivery{}, err
+			}
 			if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftPayloadOption, ""); err != nil {
 				return runtime.NudgeDelivery{}, fmt.Errorf("%w: clearing empty draft provenance for %q: %w", ErrNudgeDraftDeferred, target, err)
 			}
 			if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeHeldOption, ""); err != nil {
 				return runtime.NudgeDelivery{}, fmt.Errorf("clearing resolved composer hold: %w", err)
+			}
+			if lateOwner != "" && lateOwner == deliveryID {
+				// This retry is that owner: its one paste already ran.
+				return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitConfirmed}, nil
 			}
 		}
 		idleBeforePaste = !paneContainsBusyIndicator(strings.Split(runtime.RenderPeek(content).Output, "\n"))
