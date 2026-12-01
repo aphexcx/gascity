@@ -1,4 +1,5 @@
-// Package fsystest provides conformance tests for fsys.FS implementations.
+// Package fsystest provides test support for fsys: conformance tests for
+// fsys.FS implementations and a wait on the filesystem clock.
 package fsystest
 
 import (

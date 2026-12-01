@@ -76,16 +76,33 @@ func TestValidateSyntheticRepoDetectsSameSizeCorruptionAfterSuccessfulValidation
 	}
 }
 
-// BenchmarkValidateSyntheticRepoRepeated measures the repeated-validation path,
-// which is what a gc invocation actually does: the cache is materialized once
-// and then validated many times over the life of the process.
-func BenchmarkValidateSyntheticRepoRepeated(b *testing.B) {
-	dst := b.TempDir()
+// BenchmarkValidateSyntheticRepoStampedRepeated measures the repeated-validation
+// path, which is what a gc invocation actually does: the cache is materialized
+// once and then validated many times, in this process and every later one.
+func BenchmarkValidateSyntheticRepoStampedRepeated(b *testing.B) {
+	dst := filepath.Join(b.TempDir(), "cache")
 	if err := MaterializeSyntheticRepo(dst, Repository, testCommit); err != nil {
 		b.Fatalf("MaterializeSyntheticRepo: %v", err)
 	}
 	if err := ValidateSyntheticRepo(dst, Repository, testCommit); err != nil {
 		b.Fatalf("ValidateSyntheticRepo: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := ValidateSyntheticRepoStamped(dst, Repository, testCommit); err != nil {
+			b.Fatalf("ValidateSyntheticRepoStamped: %v", err)
+		}
+	}
+}
+
+// BenchmarkValidateSyntheticRepoFull measures the strict check that repair and
+// inspection run, and that the stamped path falls back to when a cache moved.
+func BenchmarkValidateSyntheticRepoFull(b *testing.B) {
+	dst := filepath.Join(b.TempDir(), "cache")
+	if err := MaterializeSyntheticRepo(dst, Repository, testCommit); err != nil {
+		b.Fatalf("MaterializeSyntheticRepo: %v", err)
 	}
 
 	b.ReportAllocs()

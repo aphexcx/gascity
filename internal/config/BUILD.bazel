@@ -19,8 +19,6 @@ go_library(
         "envname.go",
         "extmsg.go",
         "federation.go",
-        "fingerprint_ctime_unix.go",
-        "fingerprint_ctime_windows.go",
         "github_pr_monitor.go",
         "implicit.go",
         "launch_command.go",

@@ -132,6 +132,38 @@ func TestReadCachedPackImportsAcceptsBundledSyntheticCache(t *testing.T) {
 	}
 }
 
+// TestReadCachedPackImportsChecksAnUnchangedBundledCacheOnce pins that reading
+// nested imports does not re-check a verified bundled cache in full. One import
+// graph command reads the imports of every pack in a repository's cache, and
+// each of those packs shares the one cache directory.
+func TestReadCachedPackImportsChecksAnUnchangedBundledCacheOnce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	source := builtinpacks.MustSource("gastown")
+	commit := canonicalBundledCommit(source)
+	cachePath, err := RepoCachePath(source, commit)
+	if err != nil {
+		t.Fatalf("RepoCachePath: %v", err)
+	}
+	if err := builtinpacks.MaterializeSyntheticRepo(cachePath, builtinpacks.Repository, commit); err != nil {
+		t.Fatalf("MaterializeSyntheticRepo: %v", err)
+	}
+	if _, err := ReadCachedPackImports(source, commit); err != nil {
+		t.Fatalf("first ReadCachedPackImports: %v", err)
+	}
+
+	before := builtinpacks.SyntheticRepoFullChecks()
+	for read := 0; read < 3; read++ {
+		if _, err := ReadCachedPackImports(source, commit); err != nil {
+			t.Fatalf("ReadCachedPackImports: %v", err)
+		}
+	}
+	if n := builtinpacks.SyntheticRepoFullChecks() - before; n != 0 {
+		t.Fatalf("three reads of an unchanged bundled cache ran %d full checks, want 0", n)
+	}
+}
+
 func TestReadCachedPackImportsTreatsBundledGitENOTDIRAsNonCheckout(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
