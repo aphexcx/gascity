@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -85,6 +86,9 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	}
 	if len(m.Subject)+len(m.Body) > envelope.MaxMailSize {
 		return "", fmt.Errorf("sealing mail: %w", envelope.ErrSize)
+	}
+	if len(m.From) > math.MaxUint16 || len(address) > math.MaxUint16 {
+		return "", fmt.Errorf("%w: the sender or the recipient name is over %d bytes", errUnfitMail, math.MaxUint16)
 	}
 	peers, err := loadPeers(x.s.PeersDir)
 	if err != nil {

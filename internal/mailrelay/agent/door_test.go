@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -247,6 +248,10 @@ func TestDoorTokenIsNewAtEachStart(t *testing.T) {
 	w := newDoorWorld(t, nil)
 	first := w.door
 	first.run.stop(t)
+	// While the agent is down gc has no token to send anyone.
+	if _, err := DoorCredential(w.hub.settings, time.Now()); err == nil || !strings.Contains(err.Error(), "run makes") {
+		t.Fatalf("door-token while the agent is down: %v", err)
+	}
 	w.hub.log = &syncBuffer{}
 	again := w.hub.openDoor(t, w.hub.deps(w.rel.transport, w.hubAPI.transport()))
 	if again.token == first.token {
@@ -284,12 +289,16 @@ func TestDoorSendEndsWithTheRun(t *testing.T) {
 	hub, alpha := newCityFixture(t, "hub"), newCityFixture(t, "alpha")
 	hub.pin(alpha)
 	hub.keygen()
+	// Only the run's end may cut the key read short: the relay client's own
+	// limit and the server's shutdown wait must not do it first.
+	hub.settings.RequestLimit = testTimeout
 	fetching := make(chan struct{})
+	var fetched sync.Once
 	var canceled atomic.Bool
 	relayDeps := hub.deps(roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/keys/"):
-			close(fetching)
+			fetched.Do(func() { close(fetching) })
 			<-r.Context().Done()
 			canceled.Store(true)
 			return nil, r.Context().Err()
@@ -473,6 +482,8 @@ func TestDoorRefusesWhatGCMailSendDoesNotWrite(t *testing.T) {
 		{"no recipient", `{"from":"writer","to":" ","subject":"Question"}`, http.StatusUnprocessableEntity, "recipient"},
 		{"blank subject", `{"from":"writer","to":"reader","subject":" "}`, http.StatusUnprocessableEntity, "the subject is blank"},
 		{"control in sender", `{"from":"wri\u001bter","to":"reader","subject":"Question"}`, http.StatusUnprocessableEntity, "control character"},
+		{"long sender", `{"from":"` + strings.Repeat("w", 70000) + `","to":"reader","subject":"Question"}`, http.StatusUnprocessableEntity, "over 65535 bytes"},
+		{"long recipient", `{"from":"writer","to":"` + strings.Repeat("r", 70000) + `","subject":"Question"}`, http.StatusUnprocessableEntity, "over 65535 bytes"},
 		{"over the request limit", `{"from":"writer","to":"reader","subject":"Question","body":"` + strings.Repeat("x", maxDoorBody) + `"}`, http.StatusUnprocessableEntity, "over"},
 	} {
 		status, detail := w.door.call(t, http.MethodPost, "/v0/city/alpha/mail", w.door.bearer(), tc.body)

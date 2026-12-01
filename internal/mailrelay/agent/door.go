@@ -109,7 +109,7 @@ func DoorCredential(s Settings, now time.Time) (clientauth.ExecResult, error) {
 	}
 	token, err := readDoorToken(s.StateDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return clientauth.ExecResult{}, fmt.Errorf("no door token in %s yet: run makes it when it starts with the %s setting", s.StateDir, SettingDoor)
+		return clientauth.ExecResult{}, fmt.Errorf("no door token in %s: run makes it each time it starts with the %s setting, and removes it when it stops", s.StateDir, SettingDoor)
 	}
 	if err != nil {
 		return clientauth.ExecResult{}, err
@@ -121,7 +121,8 @@ func DoorCredential(s Settings, now time.Time) (clientauth.ExecResult, error) {
 // serves the door until the returned stop is called. The door sends with the
 // run's signing key and relay client. A token taken while the door was down,
 // by whoever held its port then, is refused once it is back. Stop ends the
-// sends in flight before it waits for them, so none outlives the run.
+// sends in flight before it waits for them, so none outlives the run, and
+// then removes the token, so gc has none to send while the door is shut.
 func (r *receiver) openDoor(ctx context.Context, signer ed25519.PrivateKey) (func() error, error) {
 	l, err := net.Listen("tcp", r.s.Door)
 	if err != nil {
@@ -145,7 +146,11 @@ func (r *receiver) openDoor(ctx context.Context, signer ed25519.PrivateKey) (fun
 	r.log.printf("door listen=%s", l.Addr())
 	return func() error {
 		cancel()
-		return stop()
+		err := stop()
+		if rmErr := os.Remove(filepath.Join(r.s.StateDir, doorTokenFile)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			err = errors.Join(err, fmt.Errorf("removing the door token: %w", rmErr))
+		}
+		return err
 	}, nil
 }
 
@@ -180,7 +185,7 @@ func (dr *door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		dr.log.printf("door-refused status=%d reason=token", http.StatusUnauthorized)
 		writeProblem(w, doorRefusal{
 			status: http.StatusUnauthorized,
-			detail: "this door needs the city's door token: set the context's credential_command to gc-mail-relay door-token",
+			detail: "this door needs the city's current door token: the context's credential_command must be gc-mail-relay door-token, and a token from before the agent last started is refused",
 		})
 		return
 	}
