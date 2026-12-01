@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -8,13 +9,16 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -627,5 +631,321 @@ func TestDoorLogsNoSecret(t *testing.T) {
 		if !slices.ContainsFunc(strings.Split(log, "\n"), func(line string) bool { return strings.Contains(line, want) }) {
 			t.Errorf("hub's log has no %q line", want)
 		}
+	}
+}
+
+// ended waits for a run stopped by its cancel and returns how it ended. The
+// test's cleanup then finds the run already ended.
+func (r *running) ended(t testing.TB) error {
+	t.Helper()
+	select {
+	case err := <-r.done:
+		close(r.done)
+		return err
+	case <-time.After(testTimeout):
+		t.Fatal("agent did not stop")
+		return nil
+	}
+}
+
+// soloDoor runs hub's agent alone with a door. Its relay is a scripted
+// stand-in that answers a read at once when the run ends, so the run's stop
+// reaches the door without delay.
+func soloDoor(t *testing.T, adjust func(*Deps)) (*cityFixture, doorAt) {
+	t.Helper()
+	hub := newCityFixture(t, "hub")
+	hub.keygen()
+	d := hub.deps(newScriptedRelay().transport(), newCityAPI(t, "hub", "writer").transport())
+	if adjust != nil {
+		adjust(&d)
+	}
+	return hub, hub.openDoor(t, d)
+}
+
+// takePort binds addr as soon as it is free, as any local process could: it
+// runs another city's agent with its door on addr until that door listens.
+// Each run that finds the port taken ends at once; the one that binds then
+// ends too, since its relay refuses its key statement.
+func takePort(t *testing.T, addr string) {
+	t.Helper()
+	taker := newCityFixture(t, "beta")
+	taker.keygen()
+	taker.settings.Door = addr
+	refusing := taker.deps(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return problem(r, http.StatusForbidden, "refused"), nil
+	}), nil)
+	deadline := time.Now().Add(testTimeout)
+	for {
+		err := Run(context.Background(), taker.settings, refusing)
+		if len(taker.log.lines("door listen=")) > 0 {
+			return
+		}
+		if err == nil || !strings.HasPrefix(err.Error(), "door: ") {
+			t.Fatalf("another agent with its door on %s: %v", addr, err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the door's port never came free: %v", err)
+		}
+	}
+}
+
+// noDoorToken fails the test if door-token would hand gc a token.
+func noDoorToken(t *testing.T, s Settings) {
+	t.Helper()
+	if cred, err := DoorCredential(s, time.Now()); err == nil {
+		t.Fatalf("door-token handed out a token (%d characters) while no door of this run held the port", len(cred.Token))
+	}
+	if _, err := os.Stat(filepath.Join(s.StateDir, doorTokenFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the door token is on disk: %v", err)
+	}
+}
+
+// writeStaleToken leaves a door token as a run killed before its stop leaves
+// it: 64 hex characters in a 0600 file.
+func writeStaleToken(t *testing.T, stateDir string) {
+	t.Helper()
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, doorTokenFile), []byte(strings.Repeat("ab", doorTokenBytes)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DoorCredential(Settings{StateDir: stateDir}, time.Now()); err != nil {
+		t.Fatalf("the stale token does not read as a token: %v", err)
+	}
+}
+
+// awaitContinue writes a mail send's headers with Expect: 100-continue and
+// returns once the door asks for the body, so its handler runs and waits on
+// the read.
+func awaitContinue(t *testing.T, conn net.Conn, door doorAt) {
+	t.Helper()
+	addr := strings.TrimPrefix(door.url, "http://")
+	if _, err := fmt.Fprintf(conn, "POST /v0/city/alpha/mail HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nExpect: 100-continue\r\n\r\n",
+		addr, door.bearer(), len(doorMail)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(testTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "HTTP/1.1 100 ") {
+		t.Fatalf("the door did not ask for the body: %q %v", line, err)
+	}
+	if _, err := io.WriteString(conn, doorMail[:len(doorMail)/2]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The door token is gone before the door lets its port go. A caller that
+// never finishes its headers holds the stop open for seconds after the
+// listener closes; a process that takes the port in that time finds no token
+// for gc to hand it.
+func TestDoorTokenGoesBeforeTheDoorCloses(t *testing.T) {
+	hub, door := soloDoor(t, nil)
+	addr := strings.TrimPrefix(door.url, "http://")
+	idle, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = idle.Close() }()
+	if _, err := io.WriteString(idle, "POST / HTTP/1.1\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// The door accepts in the order callers connect: once a later caller
+	// has its answer, the idle caller is the door's to wait for at the stop.
+	if status, _ := door.call(t, http.MethodGet, "/", "", ""); status != http.StatusUnauthorized {
+		t.Fatalf("a caller with no token: status %d", status)
+	}
+	door.run.cancel()
+	// The run's loop has ended; its door's stop comes next.
+	hub.log.await(t, "stop place=")
+	takePort(t, addr)
+	noDoorToken(t, hub.settings)
+	_ = idle.Close()
+	if err := door.run.ended(t); err != nil {
+		t.Fatalf("agent run: %v", err)
+	}
+}
+
+// Once run holds the state folder no live agent owns it, so a door token
+// found there is a killed run's. It goes at the start, whether the door then
+// listens or not: no token is on disk unless this run's door holds the port.
+func TestDoorTokenOfAKilledRunGoesAtStart(t *testing.T) {
+	t.Run("the door's port held by another process", func(t *testing.T) {
+		// Hub's running agent holds the port beta's door is set to.
+		_, held := soloDoor(t, nil)
+		beta := newCityFixture(t, "beta")
+		beta.keygen()
+		writeStaleToken(t, beta.settings.StateDir)
+		beta.settings.Door = strings.TrimPrefix(held.url, "http://")
+		if err := Run(context.Background(), beta.settings, beta.deps(nil, nil)); err == nil || !strings.HasPrefix(err.Error(), "door: ") {
+			t.Fatalf("run with its door's port taken: %v", err)
+		}
+		noDoorToken(t, beta.settings)
+	})
+	t.Run("no door", func(t *testing.T) {
+		hub := newCityFixture(t, "hub")
+		hub.keygen()
+		writeStaleToken(t, hub.settings.StateDir)
+		start(t, hub.settings, hub.deps(newScriptedRelay().transport(), newCityAPI(t, "hub", "writer").transport()))
+		hub.log.await(t, "start city=")
+		noDoorToken(t, hub.settings)
+	})
+}
+
+// heldRefusals holds each door-refused log line until the test lets it go,
+// and says when one is waiting.
+type heldRefusals struct {
+	w        io.Writer
+	waiting  chan struct{}
+	release  chan struct{}
+	released sync.Once
+}
+
+func (h *heldRefusals) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), " door-refused ") {
+		select {
+		case h.waiting <- struct{}{}:
+		default:
+		}
+		<-h.release
+	}
+	return h.w.Write(p)
+}
+
+// letGo writes every line held and every line after without holding it.
+func (h *heldRefusals) letGo() { h.released.Do(func() { close(h.release) }) }
+
+// No door handler outlives the run. A caller that stops halfway through its
+// body holds its handler past the stop's wait; the stop then closes the
+// door's connections, which cuts the handler's read short, and waits for the
+// handler to end, so nothing touches the state folder or the log once run
+// has returned.
+func TestNoDoorHandlerOutlivesTheRun(t *testing.T) {
+	held := &heldRefusals{waiting: make(chan struct{}, 1), release: make(chan struct{})}
+	hub, door := soloDoor(t, func(d *Deps) { held.w, d.Log = d.Log, held })
+	// Cleanups run last first: a test that fails early lets the handler go
+	// before the run's own cleanup waits for it.
+	t.Cleanup(held.letGo)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(door.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	awaitContinue(t, conn, door)
+	door.run.cancel()
+	select {
+	case <-held.waiting:
+	case <-time.After(testTimeout):
+		t.Fatal("the cut send's handler never logged its refusal")
+	}
+	// The handler is held in its log line: the run must still be waiting.
+	select {
+	case err := <-door.run.done:
+		close(door.run.done)
+		t.Fatalf("run returned (%v) while the cut send's handler still ran", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	held.letGo()
+	_ = door.run.ended(t)
+	lines := hub.log.lines("door-refused ")
+	if len(lines) != 1 {
+		t.Fatalf("when run returned the cut send's handler had logged %d lines: %q", len(lines), lines)
+	}
+	// 400, not 408: the stop closed the connection 5 seconds after the run
+	// ended, well inside the read's own 10 seconds.
+	if !strings.Contains(lines[0], "status=400 reason=broken-read") {
+		t.Fatalf("the cut send's handler logged %q", lines[0])
+	}
+}
+
+// failingReader fails every read with its error.
+type failingReader struct{ err error }
+
+func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+
+// A body the door could not read, cut by a timeout or a reset, gets its own
+// refusal and log reason: it is not a field gc mail send does not write.
+func TestDoorTellsABrokenReadFromAnUnknownField(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+	}{
+		{"a read timeout", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, http.StatusRequestTimeout},
+		{"a reset", &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, http.StatusBadRequest},
+		{"a body cut short", io.ErrUnexpectedEOF, http.StatusBadRequest},
+	} {
+		body := io.MultiReader(strings.NewReader(doorMail[:len(doorMail)/2]), failingReader{tc.err})
+		_, refusal := readMailSend(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v0/city/alpha/mail", body))
+		if refusal == nil || refusal.reason != "broken-read" || refusal.status != tc.status || strings.Contains(refusal.detail, "field") {
+			t.Errorf("%s: refusal %+v", tc.name, refusal)
+		}
+	}
+	_, refusal := readMailSend(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v0/city/alpha/mail",
+		strings.NewReader(`{"from":"writer","to":"reader","subject":"Question","cc":["x"]}`)))
+	if refusal == nil || refusal.reason != "unknown-field" {
+		t.Errorf("a field gc mail send does not write: refusal %+v", refusal)
+	}
+
+	// Through the door: a caller that resets its connection halfway through
+	// the body is logged as a broken read.
+	w := newDoorWorld(t, nil)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(w.door.url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitContinue(t, conn, w.door)
+	if err := conn.(*net.TCPConn).SetLinger(0); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if line := w.hub.log.await(t, "door-refused "); !strings.Contains(line, "reason=broken-read") {
+		t.Fatalf("the door logged %q", line)
+	}
+	if n := doorTraffic(w.rel.recorder); n != 0 {
+		t.Fatalf("the cut send reached the relay %d times", n)
+	}
+}
+
+// A peer segment that is no relay city id is cut to the logged length in the
+// log line and in the 404's detail, not echoed whole.
+func TestDoorCutsAnInvalidPeerToTheLoggedLength(t *testing.T) {
+	w := newDoorWorld(t, nil)
+	peer := strings.Repeat("x", 4*maxLoggedPath)
+	status, detail := w.door.call(t, http.MethodPost, "/v0/city/"+peer+"/mail", w.door.bearer(), doorMail)
+	if status != http.StatusNotFound || !strings.Contains(detail, "is not a peer of this city") || strings.Contains(detail, peer[:maxLoggedPath+1]) {
+		t.Fatalf("status %d detail %d bytes: %.60q", status, len(detail), detail)
+	}
+	if line := w.hub.log.await(t, "door-refused "); strings.Contains(line, peer[:maxLoggedPath+1]) {
+		t.Fatalf("the log line carries %d bytes: %.60q", len(line), line)
+	}
+}
+
+// The door takes one JSON object and nothing after it but white space; a
+// root that is no object is refused as one, with no empty field name.
+func TestDoorTakesOneJSONObject(t *testing.T) {
+	w := newDoorWorld(t, nil)
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		detail     string
+	}{
+		{"a second object", doorMail + doorMail, http.StatusBadRequest, "not the JSON gc mail send writes"},
+		{"bytes after the object", doorMail + "x", http.StatusBadRequest, "not the JSON gc mail send writes"},
+		{"an array", `[]`, http.StatusUnprocessableEntity, "not a JSON object"},
+		{"a string", `"mail"`, http.StatusUnprocessableEntity, "not a JSON object"},
+	} {
+		status, detail := w.door.call(t, http.MethodPost, "/v0/city/alpha/mail", w.door.bearer(), tc.body)
+		if status != tc.status || !strings.Contains(detail, tc.detail) || strings.Contains(detail, "  ") {
+			t.Errorf("%s: status %d detail %q", tc.name, status, detail)
+		}
+	}
+	if n := doorTraffic(w.rel.recorder); n != 0 {
+		t.Fatalf("refused bodies reached the relay %d times", n)
+	}
+	if status, detail := w.door.call(t, http.MethodPost, "/v0/city/alpha/mail", w.door.bearer(), doorMail+"\n\t "); status != http.StatusCreated {
+		t.Fatalf("white space after the object: status %d detail %q", status, detail)
 	}
 }

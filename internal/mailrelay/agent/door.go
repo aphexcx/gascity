@@ -46,7 +46,8 @@ const (
 	// for JSON escapes.
 	maxDoorBody        = 8 * envelope.MaxMailSize
 	maxDoorHeaderBytes = 16 << 10
-	// maxLoggedPath bounds how much of a refused path a log line carries.
+	// maxLoggedPath bounds how much of a refused path, or of a peer that is
+	// no relay city id, a log line or a refusal carries.
 	maxLoggedPath = 120
 )
 
@@ -100,6 +101,14 @@ func readDoorToken(stateDir string) (string, error) {
 	return token, nil
 }
 
+// removeDoorToken removes the door token, if there is one.
+func removeDoorToken(stateDir string) error {
+	if err := os.Remove(filepath.Join(stateDir, doorTokenFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing the door token: %w", err)
+	}
+	return nil
+}
+
 // DoorCredential returns the door token in the shape gc reads from a
 // context's credential command, good for an hour. It only reads the token:
 // run makes it.
@@ -120,9 +129,11 @@ func DoorCredential(s Settings, now time.Time) (clientauth.ExecResult, error) {
 // openDoor listens on the door's address, makes a new door token, and
 // serves the door until the returned stop is called. The door sends with the
 // run's signing key and relay client. A token taken while the door was down,
-// by whoever held its port then, is refused once it is back. Stop ends the
-// sends in flight before it waits for them, so none outlives the run, and
-// then removes the token, so gc has none to send while the door is shut.
+// by whoever held its port then, is refused once it is back. Stop removes
+// the token before the listener closes, so gc has none to hand whoever takes
+// the port next; a send in flight was checked against the token in memory.
+// It then ends the sends in flight before it waits for them, so none
+// outlives the run.
 func (r *receiver) openDoor(ctx context.Context, signer ed25519.PrivateKey) (func() error, error) {
 	l, err := net.Listen("tcp", r.s.Door)
 	if err != nil {
@@ -130,7 +141,9 @@ func (r *receiver) openDoor(ctx context.Context, signer ed25519.PrivateKey) (fun
 	}
 	token, err := renewDoorToken(r.s.StateDir)
 	if err != nil {
-		return nil, errors.Join(err, l.Close())
+		// A write that failed after its rename leaves a token: it goes
+		// before the port does.
+		return nil, errors.Join(err, removeDoorToken(r.s.StateDir), l.Close())
 	}
 	dr := &door{
 		city: r.s.City, gcCity: r.s.GCCity, token: []byte(token),
@@ -145,12 +158,9 @@ func (r *receiver) openDoor(ctx context.Context, signer ed25519.PrivateKey) (fun
 	})
 	r.log.printf("door listen=%s", l.Addr())
 	return func() error {
+		err := removeDoorToken(r.s.StateDir)
 		cancel()
-		err := stop()
-		if rmErr := os.Remove(filepath.Join(r.s.StateDir, doorTokenFile)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			err = errors.Join(err, fmt.Errorf("removing the door token: %w", rmErr))
-		}
-		return err
+		return errors.Join(err, stop())
 	}, nil
 }
 
@@ -191,11 +201,7 @@ func (dr *door) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	peer, ok := mailPeer(r.URL.Path)
 	if r.Method != http.MethodPost || !ok {
-		path := r.URL.Path
-		if len(path) > maxLoggedPath {
-			path = path[:maxLoggedPath]
-		}
-		dr.log.printf("door-refused status=%d reason=mail-only method=%q path=%q", http.StatusNotFound, r.Method, path)
+		dr.log.printf("door-refused status=%d reason=mail-only method=%q path=%q", http.StatusNotFound, r.Method, clipped(r.URL.Path))
 		writeProblem(w, doorRefusal{status: http.StatusNotFound, detail: doorOnlyMail})
 		return
 	}
@@ -225,7 +231,7 @@ func mailPeer(path string) (string, bool) {
 func (dr *door) send(w http.ResponseWriter, r *http.Request, peer string) {
 	in, refusal := readMailSend(w, r)
 	if refusal == nil && !envelope.ValidCityID(peer) {
-		refusal = &doorRefusal{status: http.StatusNotFound, reason: "not-a-peer", detail: peer + " is not a peer of this city"}
+		refusal = &doorRefusal{status: http.StatusNotFound, reason: "not-a-peer", detail: clipped(peer) + " is not a peer of this city"}
 	}
 	if refusal != nil {
 		dr.refuse(w, peer, *refusal)
@@ -272,30 +278,71 @@ func (dr *door) senderName(written *string) string {
 }
 
 func (dr *door) refuse(w http.ResponseWriter, peer string, refusal doorRefusal) {
-	dr.log.printf("door-refused status=%d reason=%s to=%q", refusal.status, refusal.reason, peer)
+	dr.log.printf("door-refused status=%d reason=%s to=%q", refusal.status, refusal.reason, clipped(peer))
 	writeProblem(w, refusal)
 }
 
-// readMailSend reads the body gc's mail send writes: from, to, subject and
-// body. Rig and notify, which gc's mail send can write to a city's own API,
-// are refused the way that API refuses a field it does not take, so gc mail
-// send --notify sends again without notify.
+// clipped cuts what a caller wrote to the length a log line or a refusal
+// carries of it.
+func clipped(s string) string {
+	if len(s) > maxLoggedPath {
+		return s[:maxLoggedPath]
+	}
+	return s
+}
+
+// errAfterObject is a body with more than white space after its JSON object.
+var errAfterObject = errors.New("bytes after the JSON object")
+
+// bodyReader keeps the first error reading the body met, other than its end,
+// so a read cut by a timeout or a reset is told from a body that does not
+// parse.
+type bodyReader struct {
+	r   io.Reader
+	err error
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && b.err == nil {
+		b.err = err
+	}
+	return n, err
+}
+
+// readMailSend reads the body gc's mail send writes: one JSON object with
+// from, to, subject and body. Rig and notify, which gc's mail send can write
+// to a city's own API, are refused the way that API refuses a field it does
+// not take, so gc mail send --notify sends again without notify.
 func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInputBody, *doorRefusal) {
 	var in genclient.MailSendInputBody
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxDoorBody))
+	body := &bodyReader{r: http.MaxBytesReader(w, r.Body, maxDoorBody)}
+	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
 	err := dec.Decode(&in)
+	if err == nil {
+		if _, next := dec.Token(); !errors.Is(next, io.EOF) {
+			err = errAfterObject
+		}
+	}
 	var tooLarge *http.MaxBytesError
+	var timeout net.Error
 	var syntax *json.SyntaxError
 	var mistyped *json.UnmarshalTypeError
 	unprocessable := func(reason, detail, field string) *doorRefusal {
 		return &doorRefusal{status: http.StatusUnprocessableEntity, reason: reason, detail: detail, field: field}
 	}
 	switch {
-	case errors.As(err, &tooLarge):
+	case errors.As(body.err, &tooLarge):
 		return in, unprocessable("too-large", fmt.Sprintf("the request is over %d bytes", maxDoorBody), "")
-	case errors.As(err, &syntax), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+	case errors.As(body.err, &timeout) && timeout.Timeout():
+		return in, &doorRefusal{status: http.StatusRequestTimeout, reason: "broken-read", detail: "the request body was not read in time"}
+	case body.err != nil:
+		return in, &doorRefusal{status: http.StatusBadRequest, reason: "broken-read", detail: "the request body could not be read"}
+	case errors.Is(err, errAfterObject), errors.As(err, &syntax), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return in, &doorRefusal{status: http.StatusBadRequest, reason: "not-json", detail: "the request body is not the JSON gc mail send writes"}
+	case errors.As(err, &mistyped) && mistyped.Field == "":
+		return in, unprocessable("mistyped", "the request body is not a JSON object, as gc mail send writes", "")
 	case errors.As(err, &mistyped):
 		return in, unprocessable("mistyped", "the field "+mistyped.Field+" is not what gc mail send writes", "")
 	case err != nil:

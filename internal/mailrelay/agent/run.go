@@ -146,6 +146,11 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 		return err
 	}
 	defer unlock()
+	// No live agent holds the state folder now, so a door token in it is a
+	// killed run's. It goes before anything listens, with a door or without.
+	if err := removeDoorToken(s.StateDir); err != nil {
+		return err
+	}
 	d = d.withDefaults(s)
 	rc, err := newRelayClient(s, signer, d.RelayTransport)
 	if err != nil {
