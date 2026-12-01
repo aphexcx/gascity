@@ -898,15 +898,36 @@ should_halt_for_jsonl_spike() {
     return 0
 }
 
+# The temp files of the export in flight, removed on every exit so a run
+# terminated at its deadline leaves none in the archive.
+EXPORT_RAW_TMP=""
+EXPORT_FILTERED_TMP=""
+
+# remove_export_tmp_files removes the in-flight export temp files, if any.
+remove_export_tmp_files() {
+    if [ -n "$EXPORT_RAW_TMP" ]; then
+        rm -f "$EXPORT_RAW_TMP"
+    fi
+    if [ -n "$EXPORT_FILTERED_TMP" ]; then
+        rm -f "$EXPORT_FILTERED_TMP"
+    fi
+    EXPORT_RAW_TMP=""
+    EXPORT_FILTERED_TMP=""
+}
+
+# on_exit runs on every exit, including one forced by SIGTERM.
+on_exit() {
+    remove_export_tmp_files
+    order_outcome_write
+}
+
 # export_scope exports the current scope into <archive>/<db>/issues.jsonl
 # (plus the flat <db>.jsonl mirror). Returns 1 when the scope failed; its
 # outputs are then restored to HEAD.
 export_scope() {
     local DB="$SCOPE_DB"
     local db_dir="$ARCHIVE_REPO/$DB"
-    local raw_tmp
     local out
-    local filtered_tmp
 
     if ! move_legacy_snapshot_files "$DB"; then
         echo "jsonl-export: moving the legacy snapshot of $DB to $DB/legacy/ failed" >&2
@@ -914,27 +935,32 @@ export_scope() {
         return 1
     fi
     mkdir -p "$db_dir"
+    # Temp files still here were left by a run killed before its trap could
+    # run (SIGKILL). Remove them so they neither pile up nor get staged with
+    # this scope's directory below.
+    rm -f "$db_dir"/export.jsonl.tmp.* "$db_dir"/issues.jsonl.tmp.*
 
     # Step 1: gc bd export of the whole scope (read-only; one consistent snapshot).
-    raw_tmp=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
-    if ! out=$(scope_bd export --all -o "$raw_tmp" 2>&1); then
+    EXPORT_RAW_TMP=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
+    if ! out=$(scope_bd export --all -o "$EXPORT_RAW_TMP" 2>&1); then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
-        rm -f "$raw_tmp"
+        remove_export_tmp_files
         discard_failed_db_outputs "$DB"
         return 1
     fi
 
     # Step 2: keep the archived records (see select_archived_records). A
     # malformed export fails the scope so it cannot become the new baseline.
-    filtered_tmp=$(mktemp "$db_dir/issues.jsonl.tmp.XXXXXX")
-    if ! select_archived_records "$SCRUB" <"$raw_tmp" >"$filtered_tmp"; then
+    EXPORT_FILTERED_TMP=$(mktemp "$db_dir/issues.jsonl.tmp.XXXXXX")
+    if ! select_archived_records "$SCRUB" <"$EXPORT_RAW_TMP" >"$EXPORT_FILTERED_TMP"; then
         echo "jsonl-export: gc bd export for $SCOPE_LABEL ($DB) is not valid JSONL" >&2
-        rm -f "$raw_tmp" "$filtered_tmp"
+        remove_export_tmp_files
         discard_failed_db_outputs "$DB"
         return 1
     fi
-    rm -f "$raw_tmp"
-    mv -f "$filtered_tmp" "$db_dir/issues.jsonl"
+    mv -f "$EXPORT_FILTERED_TMP" "$db_dir/issues.jsonl"
+    EXPORT_FILTERED_TMP=""
+    remove_export_tmp_files
 
     # The flat <db>.jsonl mirrors the per-db snapshot for readers of the
     # older flat layout.
@@ -957,7 +983,9 @@ else
     echo "jsonl-export: gc rig list failed; exporting the city scope only" >&2
     order_outcome_scope_skipped "rigs" "rig list unavailable"
 fi
-trap order_outcome_write EXIT
+# bash runs the EXIT trap on the SIGTERM the order runner sends at its
+# deadline too, so a terminated run removes its temp files.
+trap on_exit EXIT
 
 VISITED_DBS=""
 while IFS= read -r SCOPE_SPEC; do
