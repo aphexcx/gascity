@@ -2482,3 +2482,100 @@ func TestAssignedWork_NoRecordedCurrent_FirstMatchAnchors(t *testing.T) {
 		t.Fatal("RequiresFreshCycle = true, want false — no recorded current means no divergence")
 	}
 }
+
+// cityPoolUnselectedInput is a full city pool with one live seat that holds no
+// ticket and that the planner did not select, while one ticket waits.
+func cityPoolUnselectedInput() AwakeInput {
+	return AwakeInput{
+		Agents:                  []AwakeAgent{{QualifiedName: "worker"}},
+		SessionBeads:            []AwakeSessionBead{{ID: "seat-id", SessionName: "seat", Template: "worker", State: "active"}},
+		ScaleCheckCounts:        map[string]int{"worker": 1},
+		CityPoolDemandTemplates: map[string]bool{"worker": true},
+		RunningSessions:         map[string]bool{"seat": true},
+		Now:                     now,
+	}
+}
+
+func TestComputeAwakeSet_CityPoolUnselectedSeatGetsNoScaledWake(t *testing.T) {
+	result := ComputeAwakeSet(cityPoolUnselectedInput())
+	assertAsleep(t, result, "seat")
+	assertReason(t, result, "seat", awakeReasonCityPoolUnselected)
+}
+
+func TestComputeAwakeSet_CityPoolSelectedSeatKeepsScaledWake(t *testing.T) {
+	input := cityPoolUnselectedInput()
+	input.CityPoolDemandSessions = map[string]bool{"seat": true}
+	result := ComputeAwakeSet(input)
+	assertAwake(t, result, "seat")
+	assertReason(t, result, "seat", "scaled:demand")
+}
+
+// TestComputeAwakeSet_CityPoolUnselectedSeatKeepsOtherWakes is test 6 of
+// gf-npvd: every reason other than the scaled wake keeps the unselected seat
+// awake, and a heartbeat hold keeps its own reason (the reconciler keeps a
+// held live seat running). Without the rule the scaled pass writes its own
+// label over pending-create and explicit-wake, and wins before the pin
+// override, so those rows also accept "scaled:demand".
+func TestComputeAwakeSet_CityPoolUnselectedSeatKeepsOtherWakes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*AwakeInput)
+		wake   bool
+		reason string
+	}{
+		{"assigned work in progress", func(in *AwakeInput) {
+			in.WorkBeads = []AwakeWorkBead{{ID: "w-1", Assignee: "seat-id", Status: "in_progress"}}
+		}, true, "assigned-work"},
+		{"assigned open ready work", func(in *AwakeInput) {
+			in.WorkBeads = []AwakeWorkBead{{ID: "w-1", Assignee: "seat", Status: "open", Ready: true}}
+		}, true, "assigned-work"},
+		{"post-create protection", func(in *AwakeInput) {
+			in.SessionBeads[0].PostCreateProtected = true
+		}, true, "scaled:demand"},
+		{"pending create", func(in *AwakeInput) {
+			in.SessionBeads[0].PendingCreate = true
+		}, true, "pending-create"},
+		{"explicit wake", func(in *AwakeInput) {
+			in.SessionBeads[0].ExplicitWake = true
+		}, true, "explicit-wake"},
+		{"pin", func(in *AwakeInput) {
+			in.SessionBeads[0].Pinned = true
+		}, true, "pin"},
+		{"attached person", func(in *AwakeInput) {
+			in.AttachedSessions = map[string]bool{"seat": true}
+		}, true, "attached"},
+		{"pending interaction", func(in *AwakeInput) {
+			in.PendingSessions = map[string]bool{"seat": true}
+		}, true, "pending"},
+		{"min_active_sessions seat", func(in *AwakeInput) {
+			in.Agents[0].MinActiveSessions = 1
+		}, true, "scaled:demand"},
+		{"heartbeat hold", func(in *AwakeInput) {
+			in.SessionBeads[0].HeldUntil = now.Add(time.Hour)
+		}, false, "held"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := cityPoolUnselectedInput()
+			tc.mutate(&input)
+			got := ComputeAwakeSet(input)["seat"]
+			if got.ShouldWake != tc.wake || (got.Reason != tc.reason && (!tc.wake || got.Reason != "scaled:demand")) {
+				t.Fatalf("decision=%+v, want wake=%v reason=%q", got, tc.wake, tc.reason)
+			}
+		})
+	}
+}
+
+// TestComputeAwakeSet_CityPoolRuleKeyedOnTemplate pins R9's key: a template
+// outside CityPoolDemandTemplates keeps today's scaled wake even when the
+// planner selected sessions of another template, and an eligible template is
+// ruled even when the planner selected nothing at all.
+func TestComputeAwakeSet_CityPoolRuleKeyedOnTemplate(t *testing.T) {
+	input := cityPoolUnselectedInput()
+	input.Agents = append(input.Agents, AwakeAgent{QualifiedName: "other"})
+	input.SessionBeads = append(input.SessionBeads, AwakeSessionBead{ID: "other-id", SessionName: "other-seat", Template: "other", State: "active"})
+	input.ScaleCheckCounts["other"] = 1
+	input.CityPoolDemandSessions = map[string]bool{"elsewhere": true}
+	result := ComputeAwakeSet(input)
+	assertReason(t, result, "seat", awakeReasonCityPoolUnselected)
+	assertReason(t, result, "other-seat", "scaled:demand")
+}

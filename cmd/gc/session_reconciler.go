@@ -4040,6 +4040,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	)
 	awakeInput.DeferredTriggers = reconcileOpts.poolStartDeferredTriggers
 	awakeInput.CityPoolDemandSessions = selectedCityPoolDemandSessions(desiredState)
+	awakeInput.CityPoolDemandTemplates = reconcileOpts.cityPoolDemandTemplates
 	awakeDecisions := ComputeAwakeSet(awakeInput)
 	wakeEvals := awakeSetToWakeEvals(awakeDecisions, awakeInput.SessionBeads)
 

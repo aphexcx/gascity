@@ -15,6 +15,11 @@ import (
 // conversation turn, short enough to not waste resources.
 const defaultOnDemandIdleTimeout = 5 * time.Minute
 
+// awakeReasonCityPoolUnselected is the reason on a live seat of a full city
+// pool that the planner did not select and that has no other wake reason. Its
+// drain waits for the idle observation (session_reconciler.go).
+const awakeReasonCityPoolUnselected = "city-pool-unselected"
+
 // AwakeInput contains all pre-computed state needed to decide which sessions
 // should be awake. All external I/O (shell commands, tmux checks, store
 // queries) happens before this function is called.
@@ -25,6 +30,7 @@ type AwakeInput struct {
 	WorkBeads                []AwakeWorkBead    // in_progress assigned work plus ready open assigned work
 	ScaleCheckCounts         map[string]int     // agent template → scale_check count
 	CityPoolDemandSessions   map[string]bool    // concrete sessions selected by the rig-aware pool planner
+	CityPoolDemandTemplates  map[string]bool    // eligible city pools whose demand read this tick is complete; their scaled wake goes only to CityPoolDemandSessions
 	NamedSessionDemand       map[string]bool    // named-session identity → routed/assigned work demand
 	NamedSessionRoutedDemand map[string]bool    // named-session identity → pre-suppression routed demand on backing template (wake-only, see DesiredStateResult.NamedSessionRoutedDemand)
 	NamedSessionWorkQ        map[string]bool    // named-session identity → bridge-carried work_query demand
