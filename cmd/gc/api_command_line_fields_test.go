@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/supervisor"
 )
@@ -38,6 +40,21 @@ type apiProblem struct {
 func (p apiProblem) namesLocation(location string) bool {
 	for _, e := range p.Errors {
 		if e.Location == location {
+			return true
+		}
+	}
+	return false
+}
+
+// namesBodyField reports whether the problem names a body field: at its own
+// location, or, for a missing required property, at "body" with the property
+// named in the message (the API's format for every required field).
+func (p apiProblem) namesBodyField(field string) bool {
+	if p.namesLocation("body." + field) {
+		return true
+	}
+	for _, e := range p.Errors {
+		if e.Location == "body" && strings.Contains(e.Message, "required property "+field+" ") {
 			return true
 		}
 	}
@@ -188,6 +205,138 @@ func TestAPICityCreateRefusesStartCommand(t *testing.T) {
 	}
 	if reloads != 0 {
 		t.Fatalf("supervisor reloads = %d, want 0 after a refused create", reloads)
+	}
+}
+
+// patchFieldsCity carries a provider patch and an agent patch whose command
+// lines were written in the config file, for the PUT tests below.
+const patchFieldsCity = commandLineFieldsCity +
+	"\n[[patches.providers]]\nname = \"custom\"\nbase = \"builtin:claude\"\ncommand = \"custom-cli\"\n" +
+	"args = [\"--from-config\"]\nargs_append = [\"--appended\"]\nprompt_flag = \"-p\"\n" +
+	"env = { GC_TEST_FROM_CONFIG = \"1\" }\n" +
+	"\n[[patches.agent]]\nname = \"worker\"\nwork_dir = \"work\"\npre_start = [\"true\"]\n" +
+	"env = { GC_TEST_FROM_CONFIG = \"1\" }\n"
+
+func loadPatchFieldsConfig(t *testing.T, cityPath string) *config.City {
+	t.Helper()
+	cfg, err := loadCityConfigForEditFS(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		t.Fatalf("load city.toml: %v", err)
+	}
+	if len(cfg.Patches.Providers) != 1 || len(cfg.Patches.Agents) != 1 {
+		t.Fatalf("patches = %+v, want one provider patch and one agent patch", cfg.Patches)
+	}
+	return cfg
+}
+
+// A provider patch PUT sets the fields its body carries and keeps every other
+// field as written in the config file: command lines come from the file.
+func TestAPIProviderPatchPutKeepsFieldsTheBodyCannotCarry(t *testing.T) {
+	h := newCharCity(t, patchFieldsCity, nil)
+	handler := newCommandLineFieldsHandler(t, h.cs)
+	before := loadPatchFieldsConfig(t, h.cityPath).Patches.Providers[0]
+
+	rec := serveAPIWrite(t, handler, http.MethodPut, "/v0/city/"+charCityName+"/patches/providers", `{"name":"custom","ready_delay_ms":250}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	after := loadPatchFieldsConfig(t, h.cityPath).Patches.Providers[0]
+	if after.ReadyDelayMs == nil || *after.ReadyDelayMs != 250 {
+		t.Fatalf("ReadyDelayMs = %v, want 250", after.ReadyDelayMs)
+	}
+	after.ReadyDelayMs = before.ReadyDelayMs
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("provider patch fields the body cannot carry changed:\nbefore: %+v\nafter:  %+v", before, after)
+	}
+}
+
+// An agent patch PUT sets the fields its body carries and keeps every other
+// field as written in the config file.
+func TestAPIAgentPatchPutKeepsFieldsTheBodyCannotCarry(t *testing.T) {
+	h := newCharCity(t, patchFieldsCity, nil)
+	handler := newCommandLineFieldsHandler(t, h.cs)
+	before := loadPatchFieldsConfig(t, h.cityPath).Patches.Agents[0]
+
+	rec := serveAPIWrite(t, handler, http.MethodPut, "/v0/city/"+charCityName+"/patches/agents", `{"name":"worker","suspended":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	after := loadPatchFieldsConfig(t, h.cityPath).Patches.Agents[0]
+	if after.Suspended == nil || !*after.Suspended {
+		t.Fatalf("Suspended = %v, want true", after.Suspended)
+	}
+	after.Suspended = before.Suspended
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("agent patch fields the body cannot carry changed:\nbefore: %+v\nafter:  %+v", before, after)
+	}
+}
+
+// For the fields its body does carry, a patch PUT stays a replace: one left out
+// of the body is cleared, while the command line from the file stays.
+func TestAPIPatchPutClearsAnOwnedFieldLeftOut(t *testing.T) {
+	city := commandLineFieldsCity +
+		"\n[[patches.providers]]\nname = \"custom\"\ncommand = \"custom-cli\"\nprompt_mode = \"flag\"\n"
+	h := newCharCity(t, city, nil)
+	handler := newCommandLineFieldsHandler(t, h.cs)
+
+	rec := serveAPIWrite(t, handler, http.MethodPut, "/v0/city/"+charCityName+"/patches/providers", `{"name":"custom","ready_delay_ms":250}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	cfg, err := loadCityConfigForEditFS(fsys.OSFS{}, filepath.Join(h.cityPath, "city.toml"))
+	if err != nil {
+		t.Fatalf("load city.toml: %v", err)
+	}
+	got := cfg.Patches.Providers[0]
+	if got.PromptMode != nil {
+		t.Fatalf("PromptMode = %q, want cleared: the body owns it and left it out", *got.PromptMode)
+	}
+	if got.Command == nil || *got.Command != "custom-cli" {
+		t.Fatalf("Command = %v, want custom-cli kept from the config file", got.Command)
+	}
+}
+
+// A provider created over the API inherits its command line, so it must name
+// a base: no base, or an empty one, is refused with a 422 naming body.base.
+func TestAPIProviderCreateRequiresBase(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+	}{
+		{"absent", `{"name":"no-base"}`},
+		{"empty", `{"name":"no-base","base":""}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCharCity(t, commandLineFieldsCity, nil)
+			handler := newCommandLineFieldsHandler(t, h.cs)
+			tomlPath := filepath.Join(h.cityPath, "city.toml")
+			before, err := os.ReadFile(tomlPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rec := serveAPIWrite(t, handler, http.MethodPost, "/v0/city/"+charCityName+"/providers", tc.body)
+
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusUnprocessableEntity, rec.Body.String())
+			}
+			var problem apiProblem
+			if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+				t.Fatalf("decode problem body: %v; body=%s", err, rec.Body.String())
+			}
+			if !problem.namesBodyField("base") {
+				t.Fatalf("problem does not name body.base: %s", rec.Body.String())
+			}
+			after, err := os.ReadFile(tomlPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatalf("city.toml changed on a refused request")
+			}
+		})
 	}
 }
 

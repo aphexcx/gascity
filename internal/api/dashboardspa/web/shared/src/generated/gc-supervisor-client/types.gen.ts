@@ -2485,9 +2485,9 @@ export type ProjectIdentityStampedPayload = {
 
 export type ProviderCreateInputBody = {
     /**
-     * Provider base to inherit from, including its command line.
+     * Provider base to inherit from, including its command line (builtin:<name>, provider:<name> or a bare name).
      */
-    base?: string;
+    base: string;
     /**
      * Human-readable display name.
      */

@@ -3171,8 +3171,8 @@ type ProjectIdentityStampedPayload struct {
 
 // ProviderCreateInputBody defines model for ProviderCreateInputBody.
 type ProviderCreateInputBody struct {
-	// Base Provider base to inherit from, including its command line.
-	Base *string `json:"base,omitempty"`
+	// Base Provider base to inherit from, including its command line (builtin:<name>, provider:<name> or a bare name).
+	Base string `json:"base"`
 
 	// DisplayName Human-readable display name.
 	DisplayName *string `json:"display_name,omitempty"`

@@ -141,9 +141,10 @@ func (s *Server) humaHandleProviderCreate(_ context.Context, input *ProviderCrea
 				return "", errMutationsNotSupported
 			}
 
+			base := input.Body.Base
 			spec := config.ProviderSpec{
 				DisplayName: input.Body.DisplayName,
-				Base:        input.Body.Base,
+				Base:        &base,
 				PromptMode:  input.Body.PromptMode,
 			}
 			if input.Body.ReadyDelayMs != 0 {

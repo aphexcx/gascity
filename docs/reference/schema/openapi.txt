@@ -6336,7 +6336,8 @@
         "additionalProperties": false,
         "properties": {
           "base": {
-            "description": "Provider base to inherit from, including its command line.",
+            "description": "Provider base to inherit from, including its command line (builtin:\u003cname\u003e, provider:\u003cname\u003e or a bare name).",
+            "minLength": 1,
             "type": "string"
           },
           "display_name": {
@@ -6370,7 +6371,8 @@
           }
         },
         "required": [
-          "name"
+          "name",
+          "base"
         ],
         "type": "object"
       },

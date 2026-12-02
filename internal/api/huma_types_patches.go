@@ -36,8 +36,10 @@ func (i *AgentPatchGetQualifiedInput) QualifiedName() string {
 // AgentPatchSetInput is the Huma input for PUT /v0/city/{cityName}/patches/agents.
 //
 // The body sets no working directory or environment: those come from the
-// config file on disk, not from a request. The body is closed, so a request
-// that carries any other field is refused with a 422 naming it.
+// config file on disk, not from a request. On an existing patch a PUT sets
+// the fields below and keeps every other field as written in the file. The
+// body is closed, so a request that carries any other field is refused with
+// a 422 naming it.
 type AgentPatchSetInput struct {
 	CityScope
 	Body struct {
@@ -115,8 +117,10 @@ type ProviderPatchGetInput struct {
 // ProviderPatchSetInput is the Huma input for PUT /v0/city/{cityName}/patches/providers.
 //
 // The body sets no command, arguments or environment: command lines come from
-// the config file on disk, not from a request. The body is closed, so a
-// request that carries any other field is refused with a 422 naming it.
+// the config file on disk, not from a request. On an existing patch a PUT sets
+// the fields below and keeps every other field as written in the file. The
+// body is closed, so a request that carries any other field is refused with
+// a 422 naming it.
 type ProviderPatchSetInput struct {
 	CityScope
 	Body struct {

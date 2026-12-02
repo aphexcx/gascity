@@ -1231,8 +1231,9 @@ func TestResolveHardenedWriteAuthVerifier(t *testing.T) {
 }
 
 // The hardened listener's front door: supervisor-scope mutations (above all
-// POST /v0/city — city creation with a caller-chosen start_command, exempt from
-// write-auth by design), the /svc pass-through (any method: a GET can be a
+// POST /v0/city — city creation, which no grant can cover because a
+// not-yet-created city has no path-resident name to bind it to), the /svc
+// pass-through (any method: a GET can be a
 // WebSocket upgrade the proxy then tunnels), and protocol upgrades on any path
 // are refused with 403; safe reads and grant-signed per-city mutations pass to
 // the gates behind it. The primary handler is untouched by the guard.

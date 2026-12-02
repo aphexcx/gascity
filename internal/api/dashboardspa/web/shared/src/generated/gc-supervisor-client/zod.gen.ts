@@ -1283,7 +1283,7 @@ export const zProjectIdentityStampedPayload = z.object({
 });
 
 export const zProviderCreateInputBody = z.object({
-    base: z.string().optional(),
+    base: z.string().min(1),
     display_name: z.string().optional(),
     name: z.string().min(1),
     option_defaults: z.record(z.string(), z.string()).optional(),

@@ -1399,7 +1399,12 @@ func (e *Editor) DeleteProvider(name string) error {
 
 // --- Patch resource mutations ---
 
-// SetAgentPatch creates or replaces an agent patch in [[patches.agent]].
+// SetAgentPatch creates the agent patch for its target in [[patches.agent]], or
+// updates the existing one. On an existing patch it sets only the fields the
+// API's patch body carries (provider, tmux_alias, scope and suspended; a nil
+// one is cleared) and keeps every other field as written in the config file:
+// command lines, environment and working directories come from the file, not
+// from a request. A new patch is appended as given.
 func (e *Editor) SetAgentPatch(patch config.AgentPatch) error {
 	return e.Edit(func(cfg *config.City) error {
 		if err := patch.Validate(); err != nil {
@@ -1407,8 +1412,12 @@ func (e *Editor) SetAgentPatch(patch config.AgentPatch) error {
 		}
 		target := patch.TargetQualifiedName()
 		for i := range cfg.Patches.Agents {
-			if cfg.Patches.Agents[i].TargetQualifiedName() == target {
-				cfg.Patches.Agents[i] = patch
+			existing := &cfg.Patches.Agents[i]
+			if existing.TargetQualifiedName() == target {
+				existing.Provider = patch.Provider
+				existing.TmuxAlias = patch.TmuxAlias
+				existing.Scope = patch.Scope
+				existing.Suspended = patch.Suspended
 				return nil
 			}
 		}
@@ -1462,15 +1471,23 @@ func (e *Editor) DeleteRigPatch(name string) error {
 	})
 }
 
-// SetProviderPatch creates or replaces a provider patch in [[patches.providers]].
+// SetProviderPatch creates the provider patch for its name in
+// [[patches.providers]], or updates the existing one. On an existing patch it
+// sets only the fields the API's patch body carries (prompt_mode,
+// ready_delay_ms and accept_startup_dialogs; a nil one is cleared) and keeps
+// every other field as written in the config file: command lines come from
+// the file, not from a request. A new patch is appended as given.
 func (e *Editor) SetProviderPatch(patch config.ProviderPatch) error {
 	return e.Edit(func(cfg *config.City) error {
 		if patch.Name == "" {
 			return fmt.Errorf("provider patch: name is required")
 		}
 		for i := range cfg.Patches.Providers {
-			if cfg.Patches.Providers[i].Name == patch.Name {
-				cfg.Patches.Providers[i] = patch
+			existing := &cfg.Patches.Providers[i]
+			if existing.Name == patch.Name {
+				existing.PromptMode = patch.PromptMode
+				existing.ReadyDelayMs = patch.ReadyDelayMs
+				existing.AcceptStartupDialogs = patch.AcceptStartupDialogs
 				return nil
 			}
 		}

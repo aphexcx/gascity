@@ -86,8 +86,8 @@ func TestGCLiveContract_BeadsAndEvents(t *testing.T) {
 		RequestID   string `json:"request_id"`
 		EventCursor string `json:"event_cursor"`
 	}](t, baseURL, validator, http.MethodPost, "/v0/city", map[string]string{
-		"dir":           cityDir,
-		"start_command": "bash " + agentScript("stuck-agent.sh"),
+		"dir":      cityDir,
+		"provider": "claude",
 	}, http.StatusAccepted)
 	if createCity.RequestID == "" {
 		t.Fatalf("city create response missing request_id")
@@ -141,13 +141,16 @@ func TestGCLiveContract_BeadsAndEvents(t *testing.T) {
 		t.Fatalf("rig detail after create = %+v, want name=%q path=%q", createdRigDetail, rigName, rigDir)
 	}
 
+	// Command lines come from the config file, not from a request: the stub
+	// agent's command is written into the city's city.toml, and the API
+	// creates a provider that inherits it through its base.
+	appendLiveContractCityToml(t, cityDir, "\n[providers.stuck-agent]\ncommand = \"bash\"\nargs = ["+quote(agentScript("stuck-agent.sh"))+"]\nprompt_mode = \"none\"\n")
 	liveContractJSON[struct {
 		Status   string `json:"status"`
 		Provider string `json:"provider"`
 	}](t, baseURL, validator, http.MethodPost, cityBase+"/providers", map[string]any{
 		"name":        "contract-agent",
-		"command":     "bash",
-		"args":        []string{agentScript("stuck-agent.sh")},
+		"base":        "provider:stuck-agent",
 		"prompt_mode": "none",
 	}, http.StatusCreated)
 	createdAgent := liveContractJSON[struct {
@@ -657,6 +660,23 @@ func liveContractConfigHasAgent(agents []contractConfigAgent, name, dir string) 
 		}
 	}
 	return false
+}
+
+// appendLiveContractCityToml appends TOML to the city's config file on disk,
+// where command lines are written; the controller reloads it on change.
+func appendLiveContractCityToml(t *testing.T, cityDir, toml string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(cityDir, "city.toml"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open city.toml: %v", err)
+	}
+	if _, err := f.WriteString(toml); err != nil {
+		_ = f.Close()
+		t.Fatalf("append city.toml: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close city.toml: %v", err)
+	}
 }
 
 func createLiveContractAgentSession(t *testing.T, baseURL string, v openapivalidator.Validator, cityBase, targetAgent, rigName, label string) string {

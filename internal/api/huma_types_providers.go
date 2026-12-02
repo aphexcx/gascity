@@ -57,7 +57,8 @@ type ProviderGetInput struct {
 //
 // The body takes no command, arguments or environment: command lines come
 // from gc init and the config file on disk, not from a request. A provider
-// created here inherits its command line from its base. The body is closed
+// created here inherits its command line from its base, so the base is
+// required. The body is closed
 // (additionalProperties false), so a request that carries any other field is
 // refused with a 422 naming it, never accepted and ignored.
 type ProviderCreateInput struct {
@@ -67,7 +68,7 @@ type ProviderCreateInput struct {
 		_                  struct{}          `json:"-" additionalProperties:"false"`
 		Name               string            `json:"name" doc:"Provider name." minLength:"1"`
 		DisplayName        string            `json:"display_name,omitempty" doc:"Human-readable display name."`
-		Base               *string           `json:"base,omitempty" doc:"Provider base to inherit from, including its command line."`
+		Base               string            `json:"base" minLength:"1" doc:"Provider base to inherit from, including its command line (builtin:<name>, provider:<name> or a bare name)."`
 		PromptMode         string            `json:"prompt_mode,omitempty" doc:"Prompt delivery mode."`
 		ReadyDelayMs       int               `json:"ready_delay_ms,omitempty" doc:"Milliseconds to wait before probing readiness."`
 		OptionsSchemaMerge *string           `json:"options_schema_merge,omitempty" doc:"Options schema merge mode across inheritance chain."`
