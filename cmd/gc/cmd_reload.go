@@ -364,7 +364,7 @@ func supervisorCityInfo(cityPath string) (api.CityInfo, bool) {
 	if err != nil || !registered || supervisorAliveHook() == 0 {
 		return api.CityInfo{}, false
 	}
-	client, err := supervisorAPIClientVia(supervisorAPIBaseURLHook, "")
+	client, err := supervisorAPIClient("")
 	if err != nil {
 		return api.CityInfo{}, false
 	}

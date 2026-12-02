@@ -46,25 +46,29 @@ func NewHTTPAdapter(name, callbackURL string, caps AdapterCapabilities) *HTTPAda
 }
 
 // WithLocalTransport routes this adapter's callbacks through rt when the
-// callback URL names gc's own workspace-service path
-// (http://<loopback host>[:port]/v0/city/{city}/svc/{name}[/...]): the
+// callback URL names cityName's own workspace-service path
+// (http://<loopback host>[:port]/v0/city/{cityName}/svc/{name}[/...]): the
 // registration shape every proxy_process adapter uses. rt is the API's
-// in-process transport, so those callbacks reach the adapter through gc's
-// own service proxy without dialing any TCP listener. Any other callback, or
-// a nil rt, keeps the network client.
-func (a *HTTPAdapter) WithLocalTransport(rt http.RoundTripper) *HTTPAdapter {
-	if rt != nil && namesOwnServicePath(a.callbackURL) {
-		a.client = &http.Client{Timeout: a.client.Timeout, Transport: rt}
+// in-process transport for that city's /svc proxy, so those callbacks reach
+// the adapter without dialing any TCP listener, and no redirect is followed.
+// Any other callback, or a nil rt, keeps the network client.
+func (a *HTTPAdapter) WithLocalTransport(cityName string, rt http.RoundTripper) *HTTPAdapter {
+	if rt != nil && namesOwnServicePath(a.callbackURL, cityName) {
+		a.client = &http.Client{Timeout: a.client.Timeout, Transport: rt, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
 	}
 	return a
 }
 
 // namesOwnServicePath reports whether callbackURL is a plain-http URL on a
-// loopback host whose path is /v0/city/{city}/svc/{name}, optionally followed
-// by more path.
-func namesOwnServicePath(callbackURL string) bool {
+// loopback host whose path is /v0/city/{cityName}/svc/{name}, optionally
+// followed by more path, written plainly: no empty, "." or ".." segment, no
+// escaped spelling, no query and no fragment.
+func namesOwnServicePath(callbackURL, cityName string) bool {
 	u, err := url.Parse(callbackURL)
-	if err != nil || u.Scheme != "http" || u.User != nil {
+	if err != nil || u.Scheme != "http" || u.User != nil || cityName == "" ||
+		u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return false
 	}
 	host := u.Hostname()
@@ -75,9 +79,13 @@ func namesOwnServicePath(callbackURL string) bool {
 		}
 	}
 	segments := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	for _, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
 	return len(segments) >= 5 &&
-		segments[0] == "v0" && segments[1] == "city" && segments[2] != "" &&
-		segments[3] == "svc" && segments[4] != ""
+		segments[0] == "v0" && segments[1] == "city" && segments[2] == cityName && segments[3] == "svc"
 }
 
 // WithReplyInstructions sets the adapter-supplied reply-instruction

@@ -1466,6 +1466,28 @@ func runController(
 	telemetry.RecordControllerLifecycle(context.Background(), "started")
 	fmt.Fprintln(stdout, "Controller started.") //nolint:errcheck // best-effort stdout
 
+	// The city's API socket is opened, and its path exported, before the
+	// runtime starts any service, so services inherit GC_API_SOCKET and a
+	// socket folder another account could open starts nothing. The mux
+	// serves on it below, once it is built.
+	var apiSockLis net.Listener
+	if cfg.API.Port > 0 {
+		lis, apiSockPath, sockErr := apisocket.Listen(apisocket.CityFolder(cityPath), func(err error) {
+			fmt.Fprintf(stderr, "api: %v\n", err) //nolint:errcheck // best-effort stderr
+		})
+		if sockErr != nil {
+			fmt.Fprintf(stderr, "api socket: %v\n", sockErr) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		apiSockLis = lis
+		defer apiSockLis.Close() //nolint:errcheck // closed by the mux's Shutdown once served
+		// Sessions, services and orders this controller starts inherit the
+		// socket's path.
+		restoreAPISocketEnv := setEnvForProcessLifetime(apisocket.EnvVar, apiSockPath)
+		defer restoreAPISocketEnv()
+		fmt.Fprintf(stdout, "API socket: %s\n", apiSockPath) //nolint:errcheck // best-effort stdout
+	}
+
 	cr, err := newCityRuntime(CityRuntimeParams{
 		CityPath:                cityPath,
 		CityName:                cityName,
@@ -1606,14 +1628,6 @@ func runController(
 			}
 			warnUnauthenticatedReadPlane(stderr, bind, grantGated, readAuthInstalled)
 		}
-		// A socket folder another account could open is a refusal to start.
-		apiSockLis, apiSockPath, sockErr := apisocket.Listen(apisocket.CityFolder(cityPath), func(err error) {
-			fmt.Fprintf(stderr, "api: %v\n", err) //nolint:errcheck // best-effort stderr
-		})
-		if sockErr != nil {
-			fmt.Fprintf(stderr, "api socket: %v\n", sockErr) //nolint:errcheck // best-effort stderr
-			return 1
-		}
 		go func() {
 			if err := apiMux.Serve(apiSockLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				fmt.Fprintf(stderr, "api socket: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1624,10 +1638,6 @@ func runController(
 			defer cancel()
 			apiMux.Shutdown(shutCtx) //nolint:errcheck // best-effort cleanup
 		}()
-		// Sessions and orders this controller starts inherit the socket's path.
-		restoreAPISocketEnv := setEnvForProcessLifetime(apisocket.EnvVar, apiSockPath)
-		defer restoreAPISocketEnv()
-		fmt.Fprintf(stdout, "API socket: %s\n", apiSockPath) //nolint:errcheck // best-effort stdout
 		if legacyTCP {
 			addr := net.JoinHostPort(bind, strconv.Itoa(cfg.API.Port))
 			apiLis, apiErr := net.Listen("tcp", addr)

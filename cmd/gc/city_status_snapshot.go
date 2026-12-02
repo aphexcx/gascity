@@ -74,6 +74,9 @@ type cityStatusSnapshot struct {
 	Partial           bool
 	PartialErrors     []string
 	Summary           StatusSummaryJSON
+	// APISocket is the API socket gc's commands use for this city, named in
+	// the API line when there is no TCP address to show.
+	APISocket string
 }
 
 type cityStatusAgentRow struct {
@@ -172,6 +175,7 @@ func collectCityStatusSnapshotFromStoreSnapshot(
 	snapshot := cityStatusSnapshot{
 		CityPath:        cityPath,
 		EffectiveAPIURL: resolveEffectiveAPIURL(cityPath, cfg),
+		APISocket:       effectiveAPISocketPath(cityPath, cfg),
 		Controller:      controllerStatusForCity(cityPath),
 		Suspended:       suspended,
 	}
@@ -565,8 +569,11 @@ func agentSummaryLine(running, total int, partial bool) string {
 func renderCityStatusText(snapshot cityStatusSnapshot, dops drainOps, stdout io.Writer) {
 	fmt.Fprintf(stdout, "%s  %s\n", snapshot.CityName, snapshot.CityPath)                //nolint:errcheck // best-effort stdout
 	fmt.Fprintf(stdout, "  Controller: %s\n", controllerStatusLine(snapshot.Controller)) //nolint:errcheck // best-effort stdout
-	if snapshot.EffectiveAPIURL != "" {
+	switch {
+	case snapshot.EffectiveAPIURL != "":
 		fmt.Fprintf(stdout, "  API:        %s\n", snapshot.EffectiveAPIURL) //nolint:errcheck // best-effort stdout
+	case snapshot.APISocket != "":
+		fmt.Fprintf(stdout, "  API:        %s (socket)\n", snapshot.APISocket) //nolint:errcheck // best-effort stdout
 	}
 	for _, line := range controllerStatusGuidance(snapshot.Controller, snapshot.CityPath) {
 		fmt.Fprintf(stdout, "  %s\n", line) //nolint:errcheck // best-effort stdout

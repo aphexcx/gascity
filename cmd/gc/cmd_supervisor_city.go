@@ -614,7 +614,7 @@ func waitForSupervisorCity(cityPath string, wantRunning bool, timeout time.Durat
 
 // supervisorCityError fetches the error message for a city from the supervisor API.
 func supervisorCityError(cityPath string) string {
-	client, err := supervisorAPIClientVia(supervisorAPIBaseURL, "")
+	client, err := supervisorAPIClient("")
 	if err != nil {
 		return ""
 	}
@@ -867,15 +867,19 @@ var waitForSupervisorControllerStopHook = waitForSupervisorControllerStop
 
 var waitForSupervisorCityHook = waitForSupervisorCity
 
+// errSupervisorTCPListenerOff reports that legacy_tcp_listener is off: the
+// supervisor serves gc's API on its socket only and has no TCP address.
+var errSupervisorTCPListenerOff = errors.New("the supervisor serves gc's API on its socket only")
+
 // supervisorAPIBaseURL returns the supervisor's legacy TCP address. It is an
-// error when legacy_tcp_listener is off: the API is then on its socket only.
+// error wrapping errSupervisorTCPListenerOff when legacy_tcp_listener is off.
 func supervisorAPIBaseURL() (string, error) {
 	cfg, err := supervisor.LoadConfig(supervisor.ConfigPath())
 	if err != nil {
 		return "", err
 	}
 	if !cfg.Supervisor.LegacyTCPListenerEnabled() {
-		return "", fmt.Errorf("the supervisor serves gc's API on its socket only (legacy_tcp_listener = false in %s), so it has no TCP address; a browser needs one, so set legacy_tcp_listener = true to serve it", supervisor.ConfigPath())
+		return "", fmt.Errorf("%w (legacy_tcp_listener = false in %s), so it has no TCP address; a browser needs one, so set legacy_tcp_listener = true to serve it", errSupervisorTCPListenerOff, supervisor.ConfigPath())
 	}
 	bind := cfg.Supervisor.BindOrDefault()
 	switch bind {
@@ -897,7 +901,7 @@ func supervisorCityAPIClient(cityPath string) *api.Client {
 	if running, _, known := supervisorCityRunningHook(cityPath); !known || !running {
 		return nil
 	}
-	client, err := supervisorAPIClientVia(supervisorAPIBaseURL, entry.EffectiveName())
+	client, err := supervisorAPIClient(entry.EffectiveName())
 	if err != nil {
 		return nil
 	}
@@ -908,7 +912,7 @@ func supervisorCityRunning(cityPath string) (running bool, status string, known 
 	if supervisorAliveHook() == 0 {
 		return false, "", false
 	}
-	client, err := supervisorAPIClientVia(supervisorAPIBaseURL, "")
+	client, err := supervisorAPIClient("")
 	if err != nil {
 		return false, "", false
 	}

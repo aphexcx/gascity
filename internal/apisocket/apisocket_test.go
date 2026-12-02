@@ -375,3 +375,73 @@ func getOverSocket(t *testing.T, path, urlPath string) string {
 	}
 	return string(body)
 }
+
+func TestListenLeavesALiveSocketToItsServer(t *testing.T) {
+	folder := filepath.Join(testutil.ShortTempDir(t, "gfapi-"), "api")
+	first, path := listenOrFatal(t, folder)
+	serveOK(t, first)
+
+	lis, _, err := Listen(folder, nil)
+	if err == nil {
+		_ = lis.Close()
+		t.Fatal("a second Listen on a folder whose socket is served succeeded, want a refusal")
+	}
+	if want := "another gc is serving the API socket at " + path; !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+	if body := getOverSocket(t, path, "/health"); !strings.Contains(body, "path=/health") {
+		t.Fatalf("the live socket stopped answering: body = %q", body)
+	}
+}
+
+func TestListenLeavesASocketThatAnswersWithoutItsLock(t *testing.T) {
+	folder := filepath.Join(testutil.ShortTempDir(t, "gfapi-"), "api")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := Path(folder)
+	raw, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	serveOK(t, raw)
+
+	lis, _, err := Listen(folder, nil)
+	if err == nil {
+		_ = lis.Close()
+		t.Fatal("Listen over a socket that answers succeeded, want a refusal")
+	}
+	if want := "another gc is serving the API socket at " + path; !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+	if body := getOverSocket(t, path, "/health"); !strings.Contains(body, "path=/health") {
+		t.Fatalf("the answering socket stopped answering: body = %q", body)
+	}
+}
+
+func TestListenRefusingAnotherAccountsTempFolderNamesItsOwner(t *testing.T) {
+	root := useFallbackRoot(t)
+	owner := os.Geteuid()
+	old := effectiveUID
+	effectiveUID = func() int { return owner + 1 }
+	t.Cleanup(func() { effectiveUID = old })
+	folder := filepath.Join(testutil.ShortTempDir(t, "gfapi-"), strings.Repeat("w", 120), "api")
+	tempFolder := filepath.Join(root, fmt.Sprintf("gascity-api-%d", owner+1))
+	if err := os.Mkdir(tempFolder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	lis, _, err := Listen(folder, nil)
+	if err == nil {
+		_ = lis.Close()
+		t.Fatal("Listen into a temp folder another account owns succeeded, want a refusal")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, fmt.Sprintf("owned by uid %d", owner)) || !strings.Contains(msg, "administrator") {
+		t.Fatalf("error = %v, want the owning uid named and that account or an administrator asked to remove it", err)
+	}
+	if strings.Contains(msg, "remove it so gc can make its own") {
+		t.Fatalf("error = %v, want no advice this account cannot follow", err)
+	}
+}

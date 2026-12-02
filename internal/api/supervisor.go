@@ -542,7 +542,7 @@ func (sm *SupervisorMux) getCityServer(name string, state State) *Server {
 	// cached server observes the final provider.
 	srv.dashboardBase = sm.dashboardBase
 	srv.runCensusSource = sm.runCensusSource
-	srv.selfTransport = sm.LoopbackTransport()
+	srv.selfTransport = sm.citySvcTransport(name)
 
 	sm.cacheMu.Lock()
 	defer sm.cacheMu.Unlock()
@@ -554,6 +554,21 @@ func (sm *SupervisorMux) getCityServer(name string, state State) *Server {
 	}
 	sm.cache[name] = cachedCityServer{state: state, srv: srv}
 	return srv
+}
+
+// citySvcTransport is the in-process transport for cityName's own
+// workspace-service proxy: a request under /v0/city/{cityName}/svc/ goes to
+// that city's /svc proxy, and any other path is refused. It never hands a
+// request to the whole mux.
+func (sm *SupervisorMux) citySvcTransport(cityName string) http.RoundTripper {
+	prefix := "/v0/city/" + cityName + "/svc/"
+	return loopbackTransport{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, prefix) {
+			http.NotFound(w, r)
+			return
+		}
+		sm.serveCityRequest(w, r, cityName, strings.TrimPrefix(r.URL.Path, "/v0/city/"+cityName))
+	})}
 }
 
 // buildMultiplexer creates a Multiplexer from all running cities'

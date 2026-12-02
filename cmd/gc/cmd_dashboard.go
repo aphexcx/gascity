@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -96,6 +97,11 @@ func runDashboardNotice(apiURLOverride string, noOpen bool, stdout, stderr io.Wr
 	}
 
 	apiURL, err := resolveDashboardAPI(cityPath, cfg, apiURLOverride)
+	if errors.Is(err, errSupervisorTCPListenerOff) {
+		// The supervisor runs but serves no TCP listener for a browser.
+		fmt.Fprintf(stdout, "%v\n", err) //nolint:errcheck // best-effort stdout
+		return nil
+	}
 	if err != nil {
 		fmt.Fprintf(stdout, "The dashboard is served by the gc supervisor; start it with %q, then open the printed URL.\n", "gc supervisor start") //nolint:errcheck // best-effort stdout
 		return nil
