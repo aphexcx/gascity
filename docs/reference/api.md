@@ -85,7 +85,9 @@ legacy_tcp_listener = false
 ```
 
 A standalone controller takes the same key under `[api]` in its `city.toml`.
-With the TCP listener off, the dashboard has no browser address. The
+With the TCP listener off, open the dashboard with `gc dashboard`, which
+serves it on a local port of its own (see
+[Web dashboard](/getting-started/dashboard)). The
 `[supervisor.hardened]` listener is unaffected either way. This setting is
 transitional and will be removed.
 
