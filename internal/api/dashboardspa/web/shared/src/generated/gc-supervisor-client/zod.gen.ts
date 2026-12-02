@@ -32,14 +32,12 @@ export const zAgentMapping = z.object({
 
 export const zAgentPatchSetInputBody = z.object({
     dir: z.string().optional(),
-    env: z.record(z.string(), z.string()).optional(),
     name: z.string().optional(),
     provider: z.string().optional(),
     rig: z.string().optional(),
     scope: z.string().optional(),
     suspended: z.boolean().optional(),
-    tmux_alias: z.string().optional(),
-    work_dir: z.string().optional()
+    tmux_alias: z.string().optional()
 });
 
 export const zAgentUpdateInputBody = z.object({
@@ -194,8 +192,7 @@ export const zCityCreateRequest = z.object({
         'single-host-compat'
     ]).optional(),
     dir: z.string().min(1),
-    provider: z.string().min(1).optional(),
-    start_command: z.string().optional()
+    provider: z.string().min(1)
 });
 
 export const zCityCreateSucceededPayload = z.object({
@@ -1286,18 +1283,11 @@ export const zProjectIdentityStampedPayload = z.object({
 });
 
 export const zProviderCreateInputBody = z.object({
-    acp_args: z.array(z.string()).nullish(),
-    acp_command: z.string().optional(),
-    args: z.array(z.string()).nullish(),
-    args_append: z.array(z.string()).nullish(),
     base: z.string().optional(),
-    command: z.string().optional(),
     display_name: z.string().optional(),
-    env: z.record(z.string(), z.string()).optional(),
     name: z.string().min(1),
     option_defaults: z.record(z.string(), z.string()).optional(),
     options_schema_merge: z.string().optional(),
-    prompt_flag: z.string().optional(),
     prompt_mode: z.string().optional(),
     ready_delay_ms: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional()
 });
@@ -1343,13 +1333,7 @@ export const zListBodyProviderPatch = z.object({
 
 export const zProviderPatchSetInputBody = z.object({
     accept_startup_dialogs: z.boolean().optional(),
-    acp_args: z.array(z.string()).nullish(),
-    acp_command: z.string().optional(),
-    args: z.array(z.string()).nullish(),
-    command: z.string().optional(),
-    env: z.record(z.string(), z.string()).optional(),
     name: z.string().optional(),
-    prompt_flag: z.string().optional(),
     prompt_mode: z.string().optional(),
     ready_delay_ms: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional()
 });
@@ -1415,17 +1399,10 @@ export const zProviderSpecJson = z.object({
 });
 
 export const zProviderUpdateInputBody = z.object({
-    acp_args: z.array(z.string()).nullish(),
-    acp_command: z.string().optional(),
-    args: z.array(z.string()).nullish(),
-    args_append: z.array(z.string()).nullish(),
     base: z.string().optional(),
-    command: z.string().optional(),
     display_name: z.string().optional(),
-    env: z.record(z.string(), z.string()).optional(),
     option_defaults: z.record(z.string(), z.string()).optional(),
     options_schema_merge: z.string().optional(),
-    prompt_flag: z.string().optional(),
     prompt_mode: z.string().optional(),
     ready_delay_ms: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional()
 });

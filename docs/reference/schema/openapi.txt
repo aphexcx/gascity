@@ -607,13 +607,6 @@
             "description": "Agent directory scope (legacy targeting key; prefer rig).",
             "type": "string"
           },
-          "env": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "description": "Override environment variables.",
-            "type": "object"
-          },
           "name": {
             "description": "Agent name.",
             "type": "string"
@@ -636,10 +629,6 @@
           },
           "tmux_alias": {
             "description": "Override tmux session name template.",
-            "type": "string"
-          },
-          "work_dir": {
-            "description": "Override session working directory.",
             "type": "string"
           }
         },
@@ -1433,17 +1422,14 @@
             "type": "string"
           },
           "provider": {
-            "description": "Provider name for the city's default session template. Mutually exclusive with start_command.",
+            "description": "Builtin provider name for the city's default session template.",
             "minLength": 1,
-            "type": "string"
-          },
-          "start_command": {
-            "description": "Custom workspace start command for the city's default session template. Mutually exclusive with provider.",
             "type": "string"
           }
         },
         "required": [
-          "dir"
+          "dir",
+          "provider"
         ],
         "type": "object"
       },
@@ -6349,58 +6335,13 @@
       "ProviderCreateInputBody": {
         "additionalProperties": false,
         "properties": {
-          "acp_args": {
-            "description": "ACP transport command arguments override.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "acp_command": {
-            "description": "ACP transport command binary override.",
-            "type": "string"
-          },
-          "args": {
-            "description": "Command arguments.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "args_append": {
-            "description": "Arguments appended after inherited/base args.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
           "base": {
-            "description": "Optional provider base for inheritance.",
-            "type": "string"
-          },
-          "command": {
-            "description": "Provider command binary. Omit for base-only descendants.",
+            "description": "Provider base to inherit from, including its command line.",
             "type": "string"
           },
           "display_name": {
             "description": "Human-readable display name.",
             "type": "string"
-          },
-          "env": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "description": "Environment variables.",
-            "type": "object"
           },
           "name": {
             "description": "Provider name.",
@@ -6416,10 +6357,6 @@
           },
           "options_schema_merge": {
             "description": "Options schema merge mode across inheritance chain.",
-            "type": "string"
-          },
-          "prompt_flag": {
-            "description": "Flag for prompt delivery.",
             "type": "string"
           },
           "prompt_mode": {
@@ -6619,47 +6556,8 @@
             "description": "Override startup dialog acceptance behavior.",
             "type": "boolean"
           },
-          "acp_args": {
-            "description": "Override ACP transport command arguments.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "acp_command": {
-            "description": "Override ACP transport command binary.",
-            "type": "string"
-          },
-          "args": {
-            "description": "Override command arguments.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "command": {
-            "description": "Override command binary.",
-            "type": "string"
-          },
-          "env": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "description": "Override environment variables.",
-            "type": "object"
-          },
           "name": {
             "description": "Provider name.",
-            "type": "string"
-          },
-          "prompt_flag": {
-            "description": "Override prompt flag.",
             "type": "string"
           },
           "prompt_mode": {
@@ -6884,58 +6782,13 @@
       "ProviderUpdateInputBody": {
         "additionalProperties": false,
         "properties": {
-          "acp_args": {
-            "description": "ACP transport command arguments override.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "acp_command": {
-            "description": "ACP transport command binary override.",
-            "type": "string"
-          },
-          "args": {
-            "description": "Command arguments.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
-          "args_append": {
-            "description": "Arguments appended after inherited/base args.",
-            "items": {
-              "type": "string"
-            },
-            "type": [
-              "array",
-              "null"
-            ]
-          },
           "base": {
-            "description": "Provider base for inheritance.",
-            "type": "string"
-          },
-          "command": {
-            "description": "Provider command binary.",
+            "description": "Provider base to inherit from, including its command line.",
             "type": "string"
           },
           "display_name": {
             "description": "Human-readable display name.",
             "type": "string"
-          },
-          "env": {
-            "additionalProperties": {
-              "type": "string"
-            },
-            "description": "Environment variables.",
-            "type": "object"
           },
           "option_defaults": {
             "additionalProperties": {
@@ -6946,10 +6799,6 @@
           },
           "options_schema_merge": {
             "description": "Options schema merge mode across inheritance chain.",
-            "type": "string"
-          },
-          "prompt_flag": {
-            "description": "Flag for prompt delivery.",
             "type": "string"
           },
           "prompt_mode": {

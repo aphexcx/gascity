@@ -162,41 +162,33 @@ func TestSupervisorCityCreateScaffoldsViaInitializer(t *testing.T) {
 	}
 }
 
-func TestSupervisorCityCreateScaffoldsWithStartCommand(t *testing.T) {
+// A start command comes from gc init and the config file, not from a request:
+// a create body that carries start_command is refused with a 422 naming the
+// field, and the initializer never runs.
+func TestSupervisorCityCreateRefusesStartCommand(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
-	cityPath := filepath.Join(home, "mc-city")
 	init := &fakeInitializer{
-		scaffoldResult: &cityinit.InitResult{
-			CityName:     "mc-city",
-			CityPath:     cityPath,
-			ProviderUsed: "",
-		},
+		scaffoldResult: &cityinit.InitResult{CityName: "mc-city", CityPath: filepath.Join(home, "mc-city")},
 	}
 	sm := newTestSupervisorMuxWithInitializer(t, init)
 
-	req := httptest.NewRequest(http.MethodPost, "/v0/city", strings.NewReader(`{
-		"dir":"mc-city",
-		"start_command":"bash /tmp/hermetic-agent.sh"
-	}`))
+	req := httptest.NewRequest(http.MethodPost, "/v0/city", strings.NewReader(`{"dir":"mc-city","start_command":"true"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-GC-Request", "test")
 	rec := httptest.NewRecorder()
 
 	sm.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusAccepted, rec.Body.String())
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusUnprocessableEntity, rec.Body.String())
 	}
-	if init.scaffoldReq.Dir != cityPath {
-		t.Fatalf("Scaffold Dir = %q, want %q", init.scaffoldReq.Dir, cityPath)
+	if !strings.Contains(rec.Body.String(), `"location":"body.start_command"`) {
+		t.Fatalf("body = %s, want an error located at body.start_command", rec.Body.String())
 	}
-	if init.scaffoldReq.Provider != "" || init.scaffoldReq.StartCommand != "bash /tmp/hermetic-agent.sh" {
-		t.Fatalf("Scaffold request = %+v, want start_command without provider", init.scaffoldReq)
-	}
-	if !init.scaffoldReq.SkipProviderReadiness {
-		t.Fatal("Scaffold request should skip provider readiness for API callers")
+	if init.scaffoldReq.Dir != "" {
+		t.Fatalf("initializer ran on a refused create: %+v", init.scaffoldReq)
 	}
 }
 

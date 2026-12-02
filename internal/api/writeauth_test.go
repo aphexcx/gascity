@@ -9,10 +9,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/cityinit"
 	"github.com/gastownhall/gascity/internal/citywriteauth"
 )
 
@@ -289,22 +291,95 @@ func TestWriteAuthMiddleware_GatesBareCityPatch(t *testing.T) {
 	}
 }
 
-// POST /v0/city (city registry creation) is intentionally outside the
-// write-auth gate: a grant binds a path-resident city name, and a not-yet-
-// created city carries none, so creation stays governed by the existing
-// supervisor-registry guards (CSRF/read-only). This is the documented carve-out
-// in cityScopedObjectMutation and docs/reference/config.md, not an oversight.
-func TestWriteAuthMiddleware_PassesThroughCityRegistryCreate(t *testing.T) {
+// With a write key set, POST /v0/city (city registry creation) is refused like
+// every other write the gate cannot bind a grant to: a grant names a city in
+// the path, and a city that does not exist yet has none. Cities are created
+// with gc init on the city's own machine.
+func TestWriteAuthMiddleware_RefusesCityRegistryCreate(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	pub, _ := mustKeypair(t)
-	var seen bool
-	var got []byte
-	h := writeAuthMiddleware(newTestWriteVerifier(t, pub, now), false, echoNext(&seen, &got))
-	req := httptest.NewRequest(http.MethodPost, "/v0/city", strings.NewReader(`{}`))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if !seen {
-		t.Fatal("POST /v0/city (registry creation) must pass through to the supervisor-registry guards")
+	for _, tc := range []struct {
+		path   string
+		passes bool
+	}{
+		{"/v0/city", false},
+		{"/v0/city/", false},
+		// The dashboard's host-side /api/ plane is not a /v0 route; the gate
+		// leaves it to its own guards.
+		{"/api/session", true},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			var seen bool
+			var got []byte
+			h := writeAuthMiddleware(newTestWriteVerifier(t, pub, now), false, echoNext(&seen, &got))
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{}`))
+			req.Header.Set(csrfHeaderName, "1")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if seen != tc.passes {
+				t.Fatalf("POST %s with a write key set: reached handler=%v want %v; status=%d body=%s", tc.path, seen, tc.passes, rec.Code, rec.Body.String())
+			}
+			if !tc.passes && rec.Code != http.StatusForbidden {
+				t.Fatalf("POST %s with a write key set: status=%d want 403; body=%s", tc.path, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestIsUnscopedAPIMutationPath(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"/v0/city", true},
+		{"/v0/city/", true},
+		{"/v0/city//beads", true},
+		{"/v0/city/acme", false},
+		{"/v0/city/acme/providers", false},
+		{"/v0/city/acme/svc/x", false},
+		{"/api/session", false},
+		{"/health", false},
+	} {
+		if got := isUnscopedAPIMutationPath(tc.path); got != tc.want {
+			t.Errorf("isUnscopedAPIMutationPath(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+// City creation meets the write gate on the primary listener, as it already
+// does on the hardened one: with a write key set, both refuse POST /v0/city
+// before the initializer runs. With no key the primary keeps today's guards.
+func TestSupervisorMux_CityCreateMeetsWriteGate(t *testing.T) {
+	pub, _ := mustKeypair(t)
+	verifier := newTestWriteVerifier(t, pub, time.Now())
+	for _, tc := range []struct {
+		name      string
+		handler   func(sm *SupervisorMux) http.Handler
+		status    int
+		scaffolds bool
+	}{
+		{"primary", func(sm *SupervisorMux) http.Handler { return sm.Handler() }, http.StatusAccepted, true},
+		{"primary_with_write_key", func(sm *SupervisorMux) http.Handler { return sm.WithWriteAuth(verifier).Handler() }, http.StatusForbidden, false},
+		{"hardened", func(sm *SupervisorMux) http.Handler { return sm.HardenedHandler(verifier) }, http.StatusForbidden, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := filepath.Join(t.TempDir(), "new-city")
+			init := &fakeInitializer{scaffoldResult: &cityinit.InitResult{CityName: "new-city", CityPath: cityPath, ProviderUsed: "claude"}}
+			h := tc.handler(newTestSupervisorMuxWithInitializer(t, init))
+
+			req := newPostRequest("http://127.0.0.1/v0/city", strings.NewReader(`{"dir":"`+cityPath+`","provider":"claude"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.RemoteAddr = "127.0.0.1:12345"
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != tc.status {
+				t.Fatalf("status=%d want %d; body=%s", rec.Code, tc.status, rec.Body.String())
+			}
+			if scaffolded := init.scaffoldReq.Dir != ""; scaffolded != tc.scaffolds {
+				t.Fatalf("initializer ran=%v want %v (request %+v)", scaffolded, tc.scaffolds, init.scaffoldReq)
+			}
+		})
 	}
 }
 

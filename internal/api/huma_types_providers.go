@@ -54,43 +54,40 @@ type ProviderGetInput struct {
 }
 
 // ProviderCreateInput is the Huma input for POST /v0/city/{cityName}/providers.
+//
+// The body takes no command, arguments or environment: command lines come
+// from gc init and the config file on disk, not from a request. A provider
+// created here inherits its command line from its base. The body is closed
+// (additionalProperties false), so a request that carries any other field is
+// refused with a 422 naming it, never accepted and ignored.
 type ProviderCreateInput struct {
 	CityScope
 	IdempotencyKey string `header:"Idempotency-Key" required:"false" doc:"Idempotency key for safe retries."`
 	Body           struct {
+		_                  struct{}          `json:"-" additionalProperties:"false"`
 		Name               string            `json:"name" doc:"Provider name." minLength:"1"`
 		DisplayName        string            `json:"display_name,omitempty" doc:"Human-readable display name."`
-		Base               *string           `json:"base,omitempty" doc:"Optional provider base for inheritance."`
-		Command            string            `json:"command,omitempty" doc:"Provider command binary. Omit for base-only descendants."`
-		ACPCommand         string            `json:"acp_command,omitempty" doc:"ACP transport command binary override."`
-		Args               []string          `json:"args,omitempty" doc:"Command arguments."`
-		ACPArgs            []string          `json:"acp_args,omitempty" doc:"ACP transport command arguments override."`
-		ArgsAppend         []string          `json:"args_append,omitempty" doc:"Arguments appended after inherited/base args."`
+		Base               *string           `json:"base,omitempty" doc:"Provider base to inherit from, including its command line."`
 		PromptMode         string            `json:"prompt_mode,omitempty" doc:"Prompt delivery mode."`
-		PromptFlag         string            `json:"prompt_flag,omitempty" doc:"Flag for prompt delivery."`
 		ReadyDelayMs       int               `json:"ready_delay_ms,omitempty" doc:"Milliseconds to wait before probing readiness."`
-		Env                map[string]string `json:"env,omitempty" doc:"Environment variables."`
 		OptionsSchemaMerge *string           `json:"options_schema_merge,omitempty" doc:"Options schema merge mode across inheritance chain."`
 		OptionDefaults     map[string]string `json:"option_defaults,omitempty" doc:"Provider option defaults (e.g. model). Keys are merged on update."`
 	}
 }
 
 // ProviderUpdateInput is the Huma input for PATCH /v0/city/{cityName}/provider/{name}.
+//
+// Like the create body it takes no command, arguments or environment, and it
+// is closed: command lines come from the config file, not from a request.
 type ProviderUpdateInput struct {
 	CityScope
 	Name string `path:"name" doc:"Provider name."`
 	Body struct {
+		_                  struct{}          `json:"-" additionalProperties:"false"`
 		DisplayName        *string           `json:"display_name,omitempty" doc:"Human-readable display name."`
-		Base               *string           `json:"base,omitempty" doc:"Provider base for inheritance."`
-		Command            *string           `json:"command,omitempty" doc:"Provider command binary."`
-		ACPCommand         *string           `json:"acp_command,omitempty" doc:"ACP transport command binary override."`
-		Args               []string          `json:"args,omitempty" doc:"Command arguments."`
-		ACPArgs            []string          `json:"acp_args,omitempty" doc:"ACP transport command arguments override."`
-		ArgsAppend         []string          `json:"args_append,omitempty" doc:"Arguments appended after inherited/base args."`
+		Base               *string           `json:"base,omitempty" doc:"Provider base to inherit from, including its command line."`
 		PromptMode         *string           `json:"prompt_mode,omitempty" doc:"Prompt delivery mode."`
-		PromptFlag         *string           `json:"prompt_flag,omitempty" doc:"Flag for prompt delivery."`
 		ReadyDelayMs       *int              `json:"ready_delay_ms,omitempty" doc:"Milliseconds to wait before probing readiness."`
-		Env                map[string]string `json:"env,omitempty" doc:"Environment variables."`
 		OptionsSchemaMerge *string           `json:"options_schema_merge,omitempty" doc:"Options schema merge mode across inheritance chain."`
 		OptionDefaults     map[string]string `json:"option_defaults,omitempty" doc:"Provider option defaults (e.g. model). Keys are merged on update."`
 	}
