@@ -17,7 +17,6 @@ import (
 
 	gcapi "github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/api/genclient"
-	"github.com/gastownhall/gascity/internal/apisocket"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/spf13/cobra"
@@ -409,22 +408,15 @@ func resolveEventsScope(apiURLOverride string) (eventsAPIScope, error) {
 
 	if supervisorAliveHook() != 0 {
 		cityName = resolvedManagedEventsCityName(cityPath, cityName)
-		if path := supervisorAPISocketPath(); apisocket.Present(path) {
-			return eventsAPIScope{
-				apiURL:    apisocket.BaseURL,
-				transport: apisocket.Transport(path),
-				cityName:  cityName,
-				cityPath:  cityPath,
-			}, nil
-		}
-		baseURL, err := supervisorAPIBaseURL()
+		baseURL, socketPath, err := supervisorAPIEndpoint()
 		if err != nil {
 			return eventsAPIScope{}, err
 		}
 		return eventsAPIScope{
-			apiURL:   strings.TrimRight(baseURL, "/"),
-			cityName: cityName,
-			cityPath: cityPath,
+			apiURL:    strings.TrimRight(baseURL, "/"),
+			transport: endpointTransport(socketPath),
+			cityName:  cityName,
+			cityPath:  cityPath,
 		}, nil
 	}
 
@@ -439,28 +431,20 @@ func resolveEventsScope(apiURLOverride string) (eventsAPIScope, error) {
 	// can target it directly. Fall through to auto-discovery instead
 	// of rejecting.
 	if cfg != nil && cfg.API.Port > 0 {
-		alive := eventsControllerAliveHook(cityPath) != 0
-		if alive {
-			if path := cityAPISocketPath(cityPath); apisocket.Present(path) {
+		if eventsControllerAliveHook(cityPath) != 0 {
+			if baseURL, socketPath, ok := standaloneAPIEndpoint(cfg, cityPath); ok {
 				return eventsAPIScope{
-					apiURL:    apisocket.BaseURL,
-					transport: apisocket.Transport(path),
+					apiURL:    strings.TrimRight(baseURL, "/"),
+					transport: endpointTransport(socketPath),
 					cityName:  cityName,
 					cityPath:  cityPath,
 				}, nil
 			}
 		}
-		if !alive || !cfg.API.LegacyTCPListenerEnabled() {
-			return eventsAPIScope{
-				cityName:  cityName,
-				cityPath:  cityPath,
-				localOnly: true,
-			}, nil
-		}
 		return eventsAPIScope{
-			apiURL:   strings.TrimRight(standaloneAPIBaseURL(cfg), "/"),
-			cityName: cityName,
-			cityPath: cityPath,
+			cityName:  cityName,
+			cityPath:  cityPath,
+			localOnly: true,
 		}, nil
 	}
 	return eventsAPIScope{}, fmt.Errorf(

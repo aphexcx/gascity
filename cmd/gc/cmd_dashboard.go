@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -99,14 +100,21 @@ func bindDashboardFlags(cmd *cobra.Command, apiURL *string, noOpen *bool) {
 
 // runDashboard serves the dashboard on its own local port until ctx ends or
 // the process gets Ctrl-C or SIGTERM. With no terminal on stdout it prints
-// one line and ends instead, and with no API to reach it says how to start the
-// supervisor; both exit 0.
+// one line and ends instead, and with no API to reach it says what to do; all
+// of these exit 0.
 func runDashboard(ctx context.Context, apiURLOverride string, noOpen bool, stdout, stderr io.Writer) error {
 	if !dashboardOutputIsTerminal(stdout) {
 		fmt.Fprintln(stdout, dashboardNoTerminalLine) //nolint:errcheck // best-effort stdout
 		return nil
 	}
 	upstream, err := resolveDashboardUpstream(apiURLOverride)
+	if errors.Is(err, errSupervisorTCPListenerOff) {
+		// The supervisor runs, its socket is not there, and it has no TCP
+		// address either: a supervisor started before its socket existed.
+		fmt.Fprintf(stdout, "The supervisor runs, but its API socket is not at %s; restart it (%q, then %q), then run %q again.\n", //nolint:errcheck // best-effort stdout
+			supervisorAPISocketPath(), "gc supervisor stop", "gc supervisor start", "gc dashboard")
+		return nil
+	}
 	if err != nil {
 		fmt.Fprintf(stdout, "The dashboard needs the gc supervisor; start it with %q, then run %q again.\n", "gc supervisor start", "gc dashboard") //nolint:errcheck // best-effort stdout
 		return nil

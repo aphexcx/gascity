@@ -678,6 +678,7 @@ go_test(
     srcs = [
         "adoption_barrier_test.go",
         "agent_home_worktree_cleanup_test.go",
+        "api_socket_callers_test.go",
         "api_socket_clients_test.go",
         "api_state_cache_reconcile_snapshot_test.go",
         "api_state_dolt_drop_port_test.go",

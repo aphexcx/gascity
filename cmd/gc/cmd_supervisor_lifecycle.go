@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -24,7 +23,6 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/apisocket"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/processenv"
@@ -200,37 +198,17 @@ var (
 			return false
 		}
 	}
-	// supervisorAPIReachable reports whether the supervisor HTTP API answers
-	// on its configured loopback address. Complements the service-manager
+	// supervisorAPIReachable reports whether the supervisor HTTP API answers:
+	// over its socket when the socket is there, else on its loopback TCP
+	// address while legacy_tcp_listener is on. Complements the service-manager
 	// signal for supervisors not managed by launchd/systemd (gascity#2984).
 	supervisorAPIReachable = func() bool {
-		if path := supervisorAPISocketPath(); apisocket.Present(path) {
-			client := &http.Client{Transport: apisocket.Transport(path), Timeout: 750 * time.Millisecond}
-			resp, err := client.Get(apisocket.BaseURL + "/v0/cities")
-			if err != nil {
-				return false
-			}
-			defer resp.Body.Close() //nolint:errcheck
-			return resp.StatusCode >= 200 && resp.StatusCode < 300
-		}
-		cfg, err := supervisorLoadConfig(supervisor.ConfigPath())
-		if err != nil || !cfg.Supervisor.LegacyTCPListenerEnabled() {
+		baseURL, socketPath, err := supervisorAPIEndpoint()
+		if err != nil {
 			return false
 		}
-		// Normalize wildcard binds to loopback before dialing, mirroring
-		// cmd_service.go: a 0.0.0.0/:: bind is not itself a dialable address
-		// (and 0.0.0.0 GETs fail on macOS).
-		bind := cfg.Supervisor.BindOrDefault()
-		switch bind {
-		case "", "0.0.0.0":
-			bind = "127.0.0.1"
-		case "::", "[::]":
-			bind = "::1"
-		}
-		url := fmt.Sprintf("http://%s/v0/cities",
-			net.JoinHostPort(bind, strconv.Itoa(cfg.Supervisor.PortOrDefault())))
-		client := &http.Client{Timeout: 750 * time.Millisecond}
-		resp, err := client.Get(url)
+		client := &http.Client{Transport: endpointTransport(socketPath), Timeout: 750 * time.Millisecond}
+		resp, err := client.Get(strings.TrimRight(baseURL, "/") + "/v0/cities")
 		if err != nil {
 			return false
 		}

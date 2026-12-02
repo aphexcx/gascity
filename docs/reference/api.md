@@ -34,7 +34,10 @@ account.
 The `api` folder is mode `0700` and the socket `0600`. A start refuses a
 folder that another account owns or can open, and the server closes any
 connection that comes from another account. A socket path longer than 100
-bytes moves to `/tmp/gascity-api-<uid>/`, under the same checks.
+bytes moves to `/tmp/gascity-api-<uid>/`, under the same checks. One gc serves
+a socket at a time: while it runs it holds a lock file beside the socket
+(`api.sock.lock`), and a second start on the same socket refuses and leaves the
+first one serving.
 
 The scripts, services, orders and sessions that gc starts receive the socket's
 path in **`GC_API_SOCKET`**. Requests use the usual paths with `localhost` as

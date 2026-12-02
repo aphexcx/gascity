@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 
 	"github.com/gastownhall/gascity/internal/api"
@@ -46,40 +47,76 @@ func cityAPISocketPath(cityPath string) string {
 	return apisocket.Path(apisocket.CityFolder(cityPath))
 }
 
-// supervisorAPIClientVia returns a client for the supervisor's API (city
-// scoped when cityName is set): over the supervisor's socket when it is
-// there, otherwise over the TCP base URL that baseURL resolves, which is the
-// legacy listener while legacy_tcp_listener is on, or an older supervisor
+// supervisorAPIEndpoint resolves how gc's own commands reach the supervisor's
+// API: over its socket when the socket file is there (socketPath set),
+// otherwise over the TCP base URL supervisorAPIBaseURLHook resolves, which is
+// the legacy listener while legacy_tcp_listener is on, or an older supervisor
 // still running before its restart. That fallback goes with the setting.
-func supervisorAPIClientVia(baseURL func() (string, error), cityName string) (*api.Client, error) {
+func supervisorAPIEndpoint() (baseURL, socketPath string, err error) {
 	if path := supervisorAPISocketPath(); apisocket.Present(path) {
-		if cityName == "" {
-			return api.NewSocketClient(path), nil
-		}
-		return api.NewCityScopedSocketClient(path, cityName), nil
+		return apisocket.BaseURL, path, nil
 	}
-	url, err := baseURL()
+	baseURL, err = supervisorAPIBaseURLHook()
+	return baseURL, "", err
+}
+
+// standaloneAPIEndpoint resolves how gc's commands reach a standalone
+// controller's API: over the city's socket when it is there, otherwise over
+// its [api] TCP port while [api] legacy_tcp_listener is on. ok is false when
+// neither serves.
+func standaloneAPIEndpoint(cfg *config.City, cityPath string) (baseURL, socketPath string, ok bool) {
+	if path := cityAPISocketPath(cityPath); apisocket.Present(path) {
+		return apisocket.BaseURL, path, true
+	}
+	if cfg.API.Port <= 0 || !cfg.API.LegacyTCPListenerEnabled() {
+		return "", "", false
+	}
+	return standaloneAPIBaseURL(cfg), "", true
+}
+
+// endpointTransport is the HTTP transport for an endpoint: the API socket's
+// when socketPath is set, else nil (the default network transport).
+func endpointTransport(socketPath string) http.RoundTripper {
+	if socketPath == "" {
+		return nil
+	}
+	return apisocket.Transport(socketPath)
+}
+
+// apiClientAt returns an API client (city scoped when cityName is set) for an
+// endpoint that supervisorAPIEndpoint or standaloneAPIEndpoint resolved.
+func apiClientAt(baseURL, socketPath, cityName string) *api.Client {
+	switch {
+	case socketPath != "" && cityName == "":
+		return api.NewSocketClient(socketPath)
+	case socketPath != "":
+		return api.NewCityScopedSocketClient(socketPath, cityName)
+	case cityName == "":
+		return api.NewClient(baseURL)
+	default:
+		return api.NewCityScopedClient(baseURL, cityName)
+	}
+}
+
+// supervisorAPIClient returns a client for the supervisor's API (city scoped
+// when cityName is set) at supervisorAPIEndpoint.
+func supervisorAPIClient(cityName string) (*api.Client, error) {
+	baseURL, socketPath, err := supervisorAPIEndpoint()
 	if err != nil {
 		return nil, err
 	}
-	if cityName == "" {
-		return api.NewClient(url), nil
-	}
-	return api.NewCityScopedClient(url, cityName), nil
+	return apiClientAt(baseURL, socketPath, cityName), nil
 }
 
 // standaloneAPIClient returns a per-city client for a standalone controller's
-// API: over the city's socket when it is there, otherwise over its [api] TCP
-// port while [api] legacy_tcp_listener is on. Nil when neither serves.
+// API at standaloneAPIEndpoint. Nil when neither its socket nor its TCP port
+// serves.
 func standaloneAPIClient(cfg *config.City, cityPath string) *api.Client {
-	name := standaloneControllerCityName(cfg, cityPath)
-	if path := cityAPISocketPath(cityPath); apisocket.Present(path) {
-		return api.NewCityScopedSocketClient(path, name)
-	}
-	if cfg.API.Port <= 0 || !cfg.API.LegacyTCPListenerEnabled() {
+	baseURL, socketPath, ok := standaloneAPIEndpoint(cfg, cityPath)
+	if !ok {
 		return nil
 	}
-	return api.NewCityScopedClient(standaloneAPIBaseURL(cfg), name)
+	return apiClientAt(baseURL, socketPath, standaloneControllerCityName(cfg, cityPath))
 }
 
 // effectiveAPISocketPath is the socket a pack command should use for the

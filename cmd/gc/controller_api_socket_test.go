@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -18,10 +19,10 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
-// startStandaloneControllerWithAPI runs a standalone controller whose city
-// sets [api] port to a free loopback port, plus legacy (nil = absent), and
-// waits until its API socket exists.
-func startStandaloneControllerWithAPI(t *testing.T, legacy *bool) (dir, port string, stderr *lockedBuffer) {
+// standaloneAPICity makes a city folder whose [api] port is a free loopback
+// port, plus legacy (nil = absent) and any services. run runs its standalone
+// controller in the calling goroutine until it stops and returns its code.
+func standaloneAPICity(t *testing.T, legacy *bool, services ...config.Service) (dir, port string, run func(stdout, stderr io.Writer) int) {
 	t.Helper()
 	t.Setenv(apisocket.EnvVar, "")
 	dir = shortSocketTempDir(t, "gc-api-sock-")
@@ -37,16 +38,27 @@ func startStandaloneControllerWithAPI(t *testing.T, legacy *bool) (dir, port str
 		Workspace: config.Workspace{Name: "test"},
 		Beads:     config.BeadsConfig{Provider: "file"},
 		API:       config.APIConfig{Port: portNum, LegacyTCPListener: legacy},
+		Services:  services,
 	}
 	tomlPath := writeCityTOML(t, dir, "test")
 	buildFn := func(_ *config.City, _ runtime.Provider, _ beads.Store) DesiredStateResult {
 		return DesiredStateResult{State: map[string]TemplateParams{}}
 	}
+	return dir, port, func(stdout, stderr io.Writer) int {
+		return runController(dir, tomlPath, cfg, "", buildFn, nil, runtime.NewFake(), nil, nil, nil, nil, events.Discard, nil, stdout, stderr)
+	}
+}
+
+// startStandaloneControllerWithAPI runs a standalone controller for a
+// standaloneAPICity and waits until its API socket exists.
+func startStandaloneControllerWithAPI(t *testing.T, legacy *bool, services ...config.Service) (dir, port string, stderr *lockedBuffer) {
+	t.Helper()
+	dir, port, run := standaloneAPICity(t, legacy, services...)
 	var stdout lockedBuffer
 	stderr = &lockedBuffer{}
 	done := make(chan struct{})
 	go func() {
-		runController(dir, tomlPath, cfg, "", buildFn, nil, runtime.NewFake(), nil, nil, nil, nil, events.Discard, nil, &stdout, stderr)
+		run(&stdout, stderr)
 		close(done)
 	}()
 	t.Cleanup(func() {

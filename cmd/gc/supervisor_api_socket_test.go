@@ -33,14 +33,36 @@ type testSupervisorRun struct {
 // are serving.
 func startTestSupervisor(t *testing.T, extra string) *testSupervisorRun {
 	t.Helper()
+	gcHome := shortTempDir(t, "gc-home-")
+	t.Setenv("GC_HOME", gcHome)
+	port := writeTestSupervisorConfig(t, extra)
+	return runTestSupervisor(t, gcHome, port)
+}
+
+// writeTestSupervisorConfig writes supervisor.toml under GC_HOME with a free
+// loopback port plus extra, and returns the port.
+func writeTestSupervisorConfig(t *testing.T, extra string) string {
+	t.Helper()
+	port := freeLoopbackPort(t)
+	cfg := "[supervisor]\nport = " + port + "\npatrol_interval = \"100ms\"\n" + extra
+	if err := os.WriteFile(supervisor.ConfigPath(), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+// runTestSupervisor starts runSupervisor on gcHome (already GC_HOME, with its
+// supervisor.toml written) in a fresh runtime folder, and returns once it is
+// READY or has exited.
+func runTestSupervisor(t *testing.T, gcHome, port string) *testSupervisorRun {
+	t.Helper()
 	run := &testSupervisorRun{
-		gcHome: shortTempDir(t, "gc-home-"),
-		port:   freeLoopbackPort(t),
+		gcHome: gcHome,
+		port:   port,
 		stdout: &lockedBuffer{},
 		stderr: &lockedBuffer{},
 		done:   make(chan int, 1),
 	}
-	t.Setenv("GC_HOME", run.gcHome)
 	t.Setenv("XDG_RUNTIME_DIR", shortTempDir(t, "gc-run-"))
 	t.Setenv(apisocket.EnvVar, "")
 
@@ -51,11 +73,6 @@ func startTestSupervisor(t *testing.T, extra string) *testSupervisorRun {
 	}
 	t.Cleanup(func() { _ = notifyConn.Close() })
 	t.Setenv("NOTIFY_SOCKET", notifyPath)
-
-	cfg := "[supervisor]\nport = " + run.port + "\npatrol_interval = \"100ms\"\n" + extra
-	if err := os.WriteFile(supervisor.ConfigPath(), []byte(cfg), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	sigChReady := make(chan chan<- os.Signal, 1)
 	oldSignalNotify := supervisorSignalNotify
@@ -72,23 +89,24 @@ func startTestSupervisor(t *testing.T, extra string) *testSupervisorRun {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("timed out waiting for the supervisor; stdout=%q stderr=%q", run.stdout.String(), run.stderr.String())
 	}
-	if err := notifyConn.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	deadline := time.Now().Add(15 * time.Second)
 	buf := make([]byte, 256)
 	for {
-		n, err := notifyConn.Read(buf)
-		if err != nil {
-			select {
-			case code := <-run.done:
-				run.done <- code
-				return run
-			default:
-			}
-			t.Fatalf("waiting for READY=1: %v; stdout=%q stderr=%q", err, run.stdout.String(), run.stderr.String())
+		if err := notifyConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+			t.Fatal(err)
 		}
-		if string(buf[:n]) == "READY=1" {
+		n, err := notifyConn.Read(buf)
+		if err == nil && string(buf[:n]) == "READY=1" {
 			break
+		}
+		select {
+		case code := <-run.done:
+			run.done <- code
+			return run
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waiting for READY=1: %v; stdout=%q stderr=%q", err, run.stdout.String(), run.stderr.String())
 		}
 	}
 	t.Cleanup(func() { run.stop(t) })

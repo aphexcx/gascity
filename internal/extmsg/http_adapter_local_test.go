@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -47,11 +48,11 @@ func TestHTTPAdapterDeliversToGCsOwnServicePathInProcess(t *testing.T) {
 	for _, callback := range []string{
 		"http://127.0.0.1:1/v0/city/alpha/svc/chat",
 		"http://localhost:8372/v0/city/alpha/svc/chat",
-		"http://[::1]:9443/v0/city/alpha/svc/chat/",
+		"http://[::1]:9443/v0/city/alpha/svc/chat/v2",
 	} {
 		t.Run(callback, func(t *testing.T) {
 			local := &recordingTransport{reply: `{"message_id":"m1","delivered":true}`}
-			adapter := NewHTTPAdapter("chat/acct", callback, AdapterCapabilities{}).WithLocalTransport(local)
+			adapter := NewHTTPAdapter("chat/acct", callback, AdapterCapabilities{}).WithLocalTransport("alpha", local)
 
 			receipt, err := adapter.Publish(context.Background(), PublishRequest{Conversation: testConversation(), Text: "hello"})
 			if err != nil {
@@ -64,7 +65,11 @@ func TestHTTPAdapterDeliversToGCsOwnServicePathInProcess(t *testing.T) {
 			if len(seen) != 1 {
 				t.Fatalf("in-process requests = %d, want 1", len(seen))
 			}
-			if got := seen[0].URL.Path; got != "/v0/city/alpha/svc/chat/publish" && got != "/v0/city/alpha/svc/chat//publish" {
+			u, err := url.Parse(callback)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := seen[0].URL.Path, u.Path+"/publish"; got != want {
 				t.Fatalf("in-process path = %q, want the service's publish path", got)
 			}
 			if seen[0].Header.Get(csrfHeaderName) == "" {
@@ -79,7 +84,7 @@ func TestHTTPAdapterDeliversToGCsOwnServicePathInProcess(t *testing.T) {
 
 func TestHTTPAdapterAsksGCsOwnServicePathForAChildConversationInProcess(t *testing.T) {
 	local := &recordingTransport{reply: `{"provider":"chat","account_id":"acct","conversation_id":"c1-child","kind":"thread"}`}
-	adapter := NewHTTPAdapter("chat/acct", "http://127.0.0.1:1/v0/city/alpha/svc/chat", AdapterCapabilities{}).WithLocalTransport(local)
+	adapter := NewHTTPAdapter("chat/acct", "http://127.0.0.1:1/v0/city/alpha/svc/chat", AdapterCapabilities{}).WithLocalTransport("alpha", local)
 
 	child, err := adapter.EnsureChildConversation(context.Background(), testConversation(), "label")
 	if err != nil {
@@ -110,10 +115,18 @@ func TestNamesOwnServicePathMatchesOnlyGCsServicePathOnALoopbackHost(t *testing.
 		"http://gc.example/v0/city/alpha/svc/chat":             false, // a name other than localhost
 		"https://127.0.0.1:8372/v0/city/alpha/svc/chat":        false, // not plain http
 		"http://user:pw@127.0.0.1:8372/v0/city/alpha/svc/chat": false, // carries credentials
+		"http://127.0.0.1:8372/v0/city/beta/svc/chat":          false, // another city's service
+		"http://127.0.0.1:8372/v0/city/alpha/svc/chat/":        false, // an empty segment
+		"http://127.0.0.1:8372/v0/city/alpha/svc/chat/./x":     false, // a "." segment
+		"http://127.0.0.1:8372/v0/city/alpha/svc/chat/../x":    false, // a ".." segment
+		"http://127.0.0.1:8372/v0/city/alpha/svc/ch%61t":       false, // an escaped spelling
+		"http://127.0.0.1:8372/v0/city/alpha/svc/chat?x=1":     false, // a query
+		"http://127.0.0.1:8372/v0/city/alpha/svc/chat?":        false, // an empty query
+		"http://127.0.0.1:8372/v0/city/alpha/svc/chat#top":     false, // a fragment
 		"":            false,
 		"::not a url": false,
 	} {
-		if got := namesOwnServicePath(callback); got != want {
+		if got := namesOwnServicePath(callback, "alpha"); got != want {
 			t.Errorf("namesOwnServicePath(%q) = %v, want %v", callback, got, want)
 		}
 	}
@@ -125,7 +138,7 @@ const closedLoopbackCallback = "http://127.0.0.1:1"
 
 func TestHTTPAdapterKeepsOtherCallbacksOnTheNetwork(t *testing.T) {
 	local := &recordingTransport{reply: `{"delivered":true}`}
-	adapter := NewHTTPAdapter("chat/acct", closedLoopbackCallback+"/adapter", AdapterCapabilities{}).WithLocalTransport(local)
+	adapter := NewHTTPAdapter("chat/acct", closedLoopbackCallback+"/adapter", AdapterCapabilities{}).WithLocalTransport("alpha", local)
 	receipt, err := adapter.Publish(context.Background(), PublishRequest{Conversation: testConversation(), Text: "hello"})
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -139,7 +152,7 @@ func TestHTTPAdapterKeepsOtherCallbacksOnTheNetwork(t *testing.T) {
 }
 
 func TestHTTPAdapterWithoutALocalTransportUsesTheNetwork(t *testing.T) {
-	adapter := NewHTTPAdapter("chat/acct", closedLoopbackCallback+"/v0/city/alpha/svc/chat", AdapterCapabilities{}).WithLocalTransport(nil)
+	adapter := NewHTTPAdapter("chat/acct", closedLoopbackCallback+"/v0/city/alpha/svc/chat", AdapterCapabilities{}).WithLocalTransport("alpha", nil)
 	receipt, err := adapter.Publish(context.Background(), PublishRequest{Conversation: testConversation(), Text: "hello"})
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
