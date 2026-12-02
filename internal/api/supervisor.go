@@ -194,7 +194,7 @@ func NewSupervisorMux(resolver CityResolver, initializer cityInitializer, readOn
 	// /svc/* — it is NOT exempt from the mux-level write-auth grant (see
 	// cityScopedObjectMutation; the deliberate H2 reversal).
 	humaMux.HandleFunc("/v0/city/{cityName}/hook/", sm.serveCityHookProxy)
-	sm.server = &http.Server{Handler: sm.Handler()}
+	sm.server = sm.newHTTPServer()
 	return sm
 }
 
@@ -313,7 +313,7 @@ func (sm *SupervisorMux) handlerWithAuth(writeAuth, readAuth *citywriteauth.Veri
 // rebuilds the internal http.Server handler. Must be called before Serve.
 func (sm *SupervisorMux) WithAllowedOrigins(origins []string) *SupervisorMux {
 	sm.allowedOrigins = origins
-	sm.server = &http.Server{Handler: sm.Handler()}
+	sm.server = sm.newHTTPServer()
 	return sm
 }
 
@@ -322,7 +322,7 @@ func (sm *SupervisorMux) WithAllowedOrigins(origins []string) *SupervisorMux {
 // Serve.
 func (sm *SupervisorMux) WithAllowedHosts(hosts []string) *SupervisorMux {
 	sm.allowedHosts = hosts
-	sm.server = &http.Server{Handler: sm.Handler()}
+	sm.server = sm.newHTTPServer()
 	return sm
 }
 
@@ -338,7 +338,7 @@ func (sm *SupervisorMux) WithStaticHandler(h http.Handler) *SupervisorMux {
 		return sm
 	}
 	sm.humaMux.Handle("/", h)
-	sm.server = &http.Server{Handler: sm.Handler()}
+	sm.server = sm.newHTTPServer()
 	return sm
 }
 
@@ -353,7 +353,7 @@ func (sm *SupervisorMux) WithAPIPlane(h http.Handler) *SupervisorMux {
 		return sm
 	}
 	sm.humaMux.Handle("/api/", h)
-	sm.server = &http.Server{Handler: sm.Handler()}
+	sm.server = sm.newHTTPServer()
 	return sm
 }
 
@@ -402,7 +402,7 @@ func (sm *SupervisorMux) DashboardBaseURL() string {
 // verifier leaves write-auth disabled. Must be called before Serve.
 func (sm *SupervisorMux) WithWriteAuth(v *citywriteauth.Verifier) *SupervisorMux {
 	sm.writeAuth = v
-	sm.server = &http.Server{Handler: sm.Handler()}
+	sm.server = sm.newHTTPServer()
 	return sm
 }
 
@@ -411,7 +411,7 @@ func (sm *SupervisorMux) WithWriteAuth(v *citywriteauth.Verifier) *SupervisorMux
 // nil verifier leaves read-auth disabled. Must be called before Serve.
 func (sm *SupervisorMux) WithReadAuth(v *citywriteauth.Verifier) *SupervisorMux {
 	sm.readAuth = v
-	sm.server = &http.Server{Handler: sm.Handler()}
+	sm.server = sm.newHTTPServer()
 	return sm
 }
 
@@ -420,7 +420,7 @@ func (sm *SupervisorMux) WithReadAuth(v *citywriteauth.Verifier) *SupervisorMux 
 // keep Host validation enabled and use WithAllowedHosts for explicit names.
 func (sm *SupervisorMux) WithAnyHostAllowed() *SupervisorMux {
 	sm.allowAnyHost = true
-	sm.server = &http.Server{Handler: sm.Handler()}
+	sm.server = sm.newHTTPServer()
 	return sm
 }
 
@@ -462,7 +462,16 @@ func StartPprof(addr string) (*http.Server, error) {
 	return srv, nil
 }
 
-// Serve accepts connections on lis. Blocks until stopped.
+// newHTTPServer builds the server behind Serve. Its ConnContext marks
+// connections accepted on the owner-only API socket, so handlers that ask
+// whether a caller is on this machine count a socket caller as local.
+func (sm *SupervisorMux) newHTTPServer() *http.Server {
+	return &http.Server{Handler: sm.Handler(), ConnContext: markLocalSocketConn}
+}
+
+// Serve accepts connections on lis. Blocks until stopped. It may be called
+// once per listener (a TCP listener and the API socket) on the same mux;
+// Shutdown stops them all.
 func (sm *SupervisorMux) Serve(lis net.Listener) error {
 	return sm.server.Serve(lis)
 }
@@ -533,6 +542,7 @@ func (sm *SupervisorMux) getCityServer(name string, state State) *Server {
 	// cached server observes the final provider.
 	srv.dashboardBase = sm.dashboardBase
 	srv.runCensusSource = sm.runCensusSource
+	srv.selfTransport = sm.LoopbackTransport()
 
 	sm.cacheMu.Lock()
 	defer sm.cacheMu.Unlock()

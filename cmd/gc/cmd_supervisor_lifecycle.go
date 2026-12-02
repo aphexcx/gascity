@@ -24,6 +24,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/apisocket"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/processenv"
@@ -203,8 +204,17 @@ var (
 	// on its configured loopback address. Complements the service-manager
 	// signal for supervisors not managed by launchd/systemd (gascity#2984).
 	supervisorAPIReachable = func() bool {
+		if path := supervisorAPISocketPath(); apisocket.Present(path) {
+			client := &http.Client{Transport: apisocket.Transport(path), Timeout: 750 * time.Millisecond}
+			resp, err := client.Get(apisocket.BaseURL + "/v0/cities")
+			if err != nil {
+				return false
+			}
+			defer resp.Body.Close() //nolint:errcheck
+			return resp.StatusCode >= 200 && resp.StatusCode < 300
+		}
 		cfg, err := supervisorLoadConfig(supervisor.ConfigPath())
-		if err != nil {
+		if err != nil || !cfg.Supervisor.LegacyTCPListenerEnabled() {
 			return false
 		}
 		// Normalize wildcard binds to loopback before dialing, mirroring

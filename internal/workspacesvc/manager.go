@@ -654,7 +654,7 @@ func ensureStateRoot(cityPath string, svc config.Service) (string, error) {
 }
 
 func directBaseURL(cfg *config.City) string {
-	if cfg == nil || cfg.API.Port <= 0 {
+	if cfg == nil || cfg.API.Port <= 0 || !cfg.API.LegacyTCPListenerEnabled() {
 		return ""
 	}
 	bind := cfg.API.BindOrDefault()

@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -40,6 +43,41 @@ func NewHTTPAdapter(name, callbackURL string, caps AdapterCapabilities) *HTTPAda
 			Timeout: 30 * time.Second,
 		},
 	}
+}
+
+// WithLocalTransport routes this adapter's callbacks through rt when the
+// callback URL names gc's own workspace-service path
+// (http://<loopback host>[:port]/v0/city/{city}/svc/{name}[/...]): the
+// registration shape every proxy_process adapter uses. rt is the API's
+// in-process transport, so those callbacks reach the adapter through gc's
+// own service proxy without dialing any TCP listener. Any other callback, or
+// a nil rt, keeps the network client.
+func (a *HTTPAdapter) WithLocalTransport(rt http.RoundTripper) *HTTPAdapter {
+	if rt != nil && namesOwnServicePath(a.callbackURL) {
+		a.client = &http.Client{Timeout: a.client.Timeout, Transport: rt}
+	}
+	return a
+}
+
+// namesOwnServicePath reports whether callbackURL is a plain-http URL on a
+// loopback host whose path is /v0/city/{city}/svc/{name}, optionally followed
+// by more path.
+func namesOwnServicePath(callbackURL string) bool {
+	u, err := url.Parse(callbackURL)
+	if err != nil || u.Scheme != "http" || u.User != nil {
+		return false
+	}
+	host := u.Hostname()
+	if host != "localhost" {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return false
+		}
+	}
+	segments := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	return len(segments) >= 5 &&
+		segments[0] == "v0" && segments[1] == "city" && segments[2] != "" &&
+		segments[3] == "svc" && segments[4] != ""
 }
 
 // WithReplyInstructions sets the adapter-supplied reply-instruction

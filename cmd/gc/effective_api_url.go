@@ -21,13 +21,14 @@ type effectiveAPIClient interface {
 }
 
 func resolveEffectiveAPIURL(cityPath string, cfg *config.City) string {
-	if cfg != nil && controllerAlive(cityPath) != 0 && cfg.API.Port > 0 {
+	standaloneTCP := cfg != nil && cfg.API.Port > 0 && cfg.API.LegacyTCPListenerEnabled()
+	if standaloneTCP && controllerAlive(cityPath) != 0 {
 		return standaloneAPIBaseURL(cfg)
 	}
 	if baseURL, ok := discoverReachableSupervisorAPIBaseURL(); ok {
 		return baseURL
 	}
-	if cfg != nil && cfg.API.Port > 0 {
+	if standaloneTCP {
 		return standaloneAPIBaseURL(cfg)
 	}
 	return ""

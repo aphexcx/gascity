@@ -78,6 +78,11 @@ type Server struct {
 
 	runCensusSource RunCensusSource
 
+	// selfTransport dispatches a request against the supervisor's own mux in
+	// process. Adapter callbacks that name gc's own /svc path use it, so they
+	// reach their service without a TCP listener. Nil keeps them on the network.
+	selfTransport http.RoundTripper
+
 	backgroundTasks sync.WaitGroup
 
 	// inboundReceipts overrides the process-wide inbound receipt store

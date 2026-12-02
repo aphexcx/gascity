@@ -58,6 +58,10 @@
         "read_auth_required": {
           "type": "boolean",
           "description": "ReadAuthRequired makes a missing or empty ReadAuthVerifyKey a startup error\ninstead of silently disabling the gate, so a config that intends to gate\nreads fails closed if the key is ever dropped. The GC_CITY_READ_REQUIRED=1\nenv var has the same effect."
+        },
+        "legacy_tcp_listener": {
+          "type": "boolean",
+          "description": "LegacyTCPListener keeps a standalone controller's TCP listener (port and\nbind above) serving beside its owner-only API socket, so callers that\nstill dial the port keep working while they move to the socket. Absent\nmeans true. Set false to serve the API on the socket alone (port \u003e 0 still\nturns the API on). Ignored under the supervisor, which reads its own\n[supervisor] legacy_tcp_listener. This setting is transitional and will be\nremoved once those callers have moved."
         }
       },
       "additionalProperties": false,

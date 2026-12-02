@@ -17,6 +17,7 @@ import (
 
 	gcapi "github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/api/genclient"
+	"github.com/gastownhall/gascity/internal/apisocket"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/spf13/cobra"
@@ -34,6 +35,9 @@ type eventsAPIScope struct {
 	// no-timeout stream client). client() returns it instead of the bare local
 	// genclient so `gc events --context` streams from a hosted city.
 	gen *genclient.ClientWithResponses
+	// transport, when non-nil, carries the local client's requests: the API
+	// socket's transport when the scope was resolved to a socket.
+	transport http.RoundTripper
 }
 
 type eventsAPIError struct {
@@ -140,7 +144,7 @@ func (s eventsAPIScope) client() (*genclient.ClientWithResponses, error) {
 	if s.gen != nil {
 		return s.gen, nil // authenticated remote (--context/--city-url) client
 	}
-	httpClient := &http.Client{}
+	httpClient := &http.Client{Transport: s.transport}
 	return genclient.NewClientWithResponses(
 		s.apiURL,
 		genclient.WithHTTPClient(httpClient),
@@ -405,6 +409,14 @@ func resolveEventsScope(apiURLOverride string) (eventsAPIScope, error) {
 
 	if supervisorAliveHook() != 0 {
 		cityName = resolvedManagedEventsCityName(cityPath, cityName)
+		if path := supervisorAPISocketPath(); apisocket.Present(path) {
+			return eventsAPIScope{
+				apiURL:    apisocket.BaseURL,
+				transport: apisocket.Transport(path),
+				cityName:  cityName,
+				cityPath:  cityPath,
+			}, nil
+		}
 		baseURL, err := supervisorAPIBaseURL()
 		if err != nil {
 			return eventsAPIScope{}, err
@@ -426,8 +438,19 @@ func resolveEventsScope(apiURLOverride string) (eventsAPIScope, error) {
 	// supervisor-shaped /v0/city/{cityName}/... routes, so `gc events`
 	// can target it directly. Fall through to auto-discovery instead
 	// of rejecting.
-	if hasStandaloneDashboardAPI(cfg) {
-		if eventsControllerAliveHook(cityPath) == 0 {
+	if cfg != nil && cfg.API.Port > 0 {
+		alive := eventsControllerAliveHook(cityPath) != 0
+		if alive {
+			if path := cityAPISocketPath(cityPath); apisocket.Present(path) {
+				return eventsAPIScope{
+					apiURL:    apisocket.BaseURL,
+					transport: apisocket.Transport(path),
+					cityName:  cityName,
+					cityPath:  cityPath,
+				}, nil
+			}
+		}
+		if !alive || !cfg.API.LegacyTCPListenerEnabled() {
 			return eventsAPIScope{
 				cityName:  cityName,
 				cityPath:  cityPath,

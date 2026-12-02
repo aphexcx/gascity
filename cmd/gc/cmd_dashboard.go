@@ -161,7 +161,7 @@ func resolveDashboardAPI(cityPath string, cfg *config.City, apiURLOverride strin
 }
 
 func hasStandaloneDashboardAPI(cfg *config.City) bool {
-	return cfg != nil && cfg.API.Port > 0
+	return cfg != nil && cfg.API.Port > 0 && cfg.API.LegacyTCPListenerEnabled()
 }
 
 // standaloneAPIBaseURL assembles the local URL of the controller's API.

@@ -22,6 +22,7 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/apisocket"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
@@ -1550,7 +1551,12 @@ func runController(
 	// with the city name (accessible via the supervisor's /v0/cities).
 	if cfg.API.Port > 0 {
 		bind := cfg.API.BindOrDefault()
-		nonLocal := bind != "127.0.0.1" && bind != "localhost" && bind != "::1"
+		// The API is always served on the city's owner-only socket; the TCP
+		// listener (bind:port) serves beside it only while [api]
+		// legacy_tcp_listener is on. With it off there is no bind, so nothing
+		// is non-local or read-only.
+		legacyTCP := cfg.API.LegacyTCPListenerEnabled()
+		nonLocal := legacyTCP && bind != "127.0.0.1" && bind != "localhost" && bind != "::1"
 		readOnly := nonLocal && !cfg.API.AllowMutations
 		if readOnly {
 			fmt.Fprintf(stderr, "api: binding to %s — mutation endpoints disabled (non-localhost)\n", bind) //nolint:errcheck
@@ -1600,22 +1606,42 @@ func runController(
 			}
 			warnUnauthenticatedReadPlane(stderr, bind, grantGated, readAuthInstalled)
 		}
-		addr := net.JoinHostPort(bind, strconv.Itoa(cfg.API.Port))
-		apiLis, apiErr := net.Listen("tcp", addr)
-		if apiErr != nil {
-			fmt.Fprintf(stderr, "api: WARNING: listen %s failed: %v — continuing without API server\n", addr, apiErr) //nolint:errcheck // best-effort stderr
-		} else {
-			go func() {
-				if err := apiMux.Serve(apiLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
-					fmt.Fprintf(stderr, "api: %v\n", err) //nolint:errcheck // best-effort stderr
-				}
-			}()
-			defer func() {
-				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				apiMux.Shutdown(shutCtx) //nolint:errcheck // best-effort cleanup
-			}()
-			fmt.Fprintf(stdout, "API server listening on http://%s\n", addr) //nolint:errcheck // best-effort stdout
+		// A socket folder another account could open is a refusal to start.
+		apiSockLis, apiSockPath, sockErr := apisocket.Listen(apisocket.CityFolder(cityPath), func(err error) {
+			fmt.Fprintf(stderr, "api: %v\n", err) //nolint:errcheck // best-effort stderr
+		})
+		if sockErr != nil {
+			fmt.Fprintf(stderr, "api socket: %v\n", sockErr) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		go func() {
+			if err := apiMux.Serve(apiSockLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				fmt.Fprintf(stderr, "api socket: %v\n", err) //nolint:errcheck // best-effort stderr
+			}
+		}()
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			apiMux.Shutdown(shutCtx) //nolint:errcheck // best-effort cleanup
+		}()
+		// Sessions and orders this controller starts inherit the socket's path.
+		restoreAPISocketEnv := setEnvForProcessLifetime(apisocket.EnvVar, apiSockPath)
+		defer restoreAPISocketEnv()
+		fmt.Fprintf(stdout, "API socket: %s\n", apiSockPath) //nolint:errcheck // best-effort stdout
+		if legacyTCP {
+			addr := net.JoinHostPort(bind, strconv.Itoa(cfg.API.Port))
+			apiLis, apiErr := net.Listen("tcp", addr)
+			if apiErr != nil {
+				fmt.Fprintf(stderr, "api: WARNING: listen %s failed: %v — continuing on the API socket only\n", addr, apiErr) //nolint:errcheck // best-effort stderr
+			} else {
+				go func() {
+					if err := apiMux.Serve(apiLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+						fmt.Fprintf(stderr, "api: %v\n", err) //nolint:errcheck // best-effort stderr
+					}
+				}()
+				fmt.Fprintf(stdout, "API server listening on http://%s\n", addr) //nolint:errcheck // best-effort stdout
+				writeLegacyTCPListenerWarning(stderr, "api", addr, filepath.Join(cityPath, "city.toml"), "[api]")
+			}
 		}
 	}
 
