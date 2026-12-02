@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -856,14 +857,16 @@ func TestHealthOnServiceSocket(t *testing.T) {
 	}
 }
 
-// A13: the agent's code opens no listener but the Unix socket.
-func TestAgentListensOnlyOnUnixSockets(t *testing.T) {
+// A13: the agent's code opens two listeners and no others: the Unix socket
+// for gc's health probe, and the door's TCP listener, whose address
+// checkDoor holds to loopback.
+func TestAgentListensOnlyOnItsSocketAndDoor(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	fset := token.NewFileSet()
-	calls := 0
+	listeners := map[string]int{}
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
@@ -881,16 +884,23 @@ func TestAgentListensOnlyOnUnixSockets(t *testing.T) {
 			if !ok || !strings.HasPrefix(sel.Sel.Name, "Listen") {
 				return true
 			}
-			calls++
 			lit, ok := call.Args[0].(*ast.BasicLit)
-			if sel.Sel.Name != "Listen" || !ok || lit.Value != `"unix"` {
-				t.Errorf("%s: %s opens a listener other than a Unix socket", fset.Position(call.Pos()), sel.Sel.Name)
+			switch {
+			case sel.Sel.Name != "Listen" || !ok:
+				t.Errorf("%s: %s opens a listener the agent does not own", fset.Position(call.Pos()), sel.Sel.Name)
+			case lit.Value == `"unix"`:
+			case lit.Value == `"tcp"` && name == "door.go":
+			default:
+				t.Errorf("%s: a %s listener outside the door", fset.Position(call.Pos()), lit.Value)
+			}
+			if ok {
+				listeners[lit.Value]++
 			}
 			return true
 		})
 	}
-	if calls != 1 {
-		t.Fatalf("found %d listener calls, want the one Unix socket", calls)
+	if want := map[string]int{`"unix"`: 1, `"tcp"`: 1}; !maps.Equal(listeners, want) {
+		t.Fatalf("found listener calls %v, want the health socket and the door", listeners)
 	}
 }
 

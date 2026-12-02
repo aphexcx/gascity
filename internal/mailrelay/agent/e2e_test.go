@@ -10,11 +10,15 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/api"
 )
 
 // A1 and A14: hub mails alpha through a real relay, alpha files and tells,
-// alpha answers, hub files the answer. The relay never holds the subject or
-// body, and no agent log carries a subject, body, grant or private key.
+// alpha answers, hub files the answer. Each side sends through its own door
+// with gc's own API client, the way gc mail send and gc mail reply do with a
+// context that names the door. The relay never holds the subject or body, and
+// no agent log carries a subject, body, grant, private key or door token.
 func TestEndToEndBothWays(t *testing.T) {
 	hub, alpha := newCityFixture(t, "hub"), newCityFixture(t, "alpha")
 	hub.pin(alpha)
@@ -24,19 +28,18 @@ func TestEndToEndBothWays(t *testing.T) {
 	rel := newRelayFixture(t, map[string]ed25519.PublicKey{"hub": hub.public(), "alpha": alpha.public()})
 	hubAPI, alphaAPI := newCityAPI(t, "hub", "writer"), newCityAPI(t, "alpha", "reader")
 
-	start(t, hub.settings, hub.deps(rel.transport, hubAPI.transport()))
-	start(t, alpha.settings, alpha.deps(rel.transport, alphaAPI.transport()))
+	hubDoor := hub.openDoor(t, hub.deps(rel.transport, hubAPI.transport()))
+	alphaDoor := alpha.openDoor(t, alpha.deps(rel.transport, alphaAPI.transport()))
 	rel.recorder.await(t, "both agents to publish and ask", func() bool {
 		return len(rel.recorder.matching("PUT", "/key")) == 2 && askedBy(rel.recorder, "hub") && askedBy(rel.recorder, "alpha")
 	})
 
-	sendDeps := hub.deps(rel.transport, nil)
-	id, err := Send(context.Background(), hub.settings, sendDeps, Outgoing{To: "alpha/reader", From: "writer", Subject: subjectSentinel, Body: bodySentinel})
+	sent, err := hubDoor.gc(t, "alpha").SendMail(api.MailSendRequest{From: "hub/writer", To: "reader", Subject: subjectSentinel, Body: bodySentinel})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id == "" {
-		t.Fatal("send printed no id")
+	if sent.ID == "" || sent.From != "hub/writer" || sent.To != "reader" {
+		t.Fatalf("hub's door answered %+v", sent.Message)
 	}
 	alphaAPI.recorder.await(t, "alpha to file the mail", func() bool { return len(alphaAPI.inbox("reader")) == 1 })
 	got := alphaAPI.inbox("reader")[0]
@@ -47,17 +50,30 @@ func TestEndToEndBothWays(t *testing.T) {
 		return slices.ContainsFunc(alpha.gc.commands(), func(c []string) bool { return isWakeRequest(c, "hub", got.ID) })
 	})
 
-	reply, err := Send(context.Background(), alpha.settings, alpha.deps(rel.transport, nil), Outgoing{To: "hub/writer", From: "reader", Subject: "Re: " + subjectSentinel, Body: "reply " + bodySentinel})
+	// The answer goes where gc mail reply sends it: through the context for
+	// the city before the sender's first slash, to the rest of the sender.
+	senderCity, recipient, _ := strings.Cut(got.From, "/")
+	reply, err := alphaDoor.gc(t, senderCity).SendMail(api.MailSendRequest{From: "alpha/reader", To: recipient, Subject: "Re: " + subjectSentinel, Body: "reply " + bodySentinel})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reply == id {
+	if reply.ID == sent.ID {
 		t.Fatal("two envelopes share one id")
 	}
 	hubAPI.recorder.await(t, "hub to file the reply", func() bool { return len(hubAPI.inbox("writer")) == 1 })
 	if back := hubAPI.inbox("writer")[0]; back.From != "alpha/reader" || back.Subject != "Re: "+subjectSentinel {
 		t.Fatalf("hub filed %+v", back)
 	}
+
+	// The send verb takes the same road without the door.
+	verb, err := Send(context.Background(), hub.settings, hub.deps(rel.transport, nil), Outgoing{To: "alpha/reader", From: "writer", Subject: "By the verb", Body: bodySentinel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if verb == "" || verb == sent.ID {
+		t.Fatalf("the send verb printed id %q", verb)
+	}
+	alphaAPI.recorder.await(t, "alpha to file the verb's mail", func() bool { return len(alphaAPI.inbox("reader")) == 2 })
 
 	store := rel.storeBytes()
 	for _, secret := range []string{subjectSentinel, bodySentinel} {
@@ -72,7 +88,7 @@ func TestEndToEndBothWays(t *testing.T) {
 	}
 	for _, city := range []*cityFixture{hub, alpha} {
 		log := city.log.String()
-		secrets := append([]string{subjectSentinel, bodySentinel, base64.StdEncoding.EncodeToString(city.signer.Seed())}, keyFileContents(t, city)...)
+		secrets := append([]string{subjectSentinel, bodySentinel, base64.StdEncoding.EncodeToString(city.signer.Seed()), hubDoor.token, alphaDoor.token}, keyFileContents(t, city)...)
 		for _, g := range grants {
 			secrets = append(secrets, g, strings.SplitN(g, ".", 2)[0])
 		}
