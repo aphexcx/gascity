@@ -2335,7 +2335,7 @@ func startOneCity(
 	poolSessions := computePoolSessions(cfg, cityName, path, sp)
 	poolDeathHandlers := computePoolDeathHandlers(cfg, cityName, path, sp, stderr)
 	watchTargets := config.WatchTargets(prov, cfg, path)
-	configRev := config.Revision(fsys.OSFS{}, prov, cfg, path)
+	configRevs := config.ComputeRevisions(fsys.OSFS{}, prov, cfg, path)
 	pokeCh := make(chan struct{}, 1)
 	configDirty := &atomic.Bool{}
 	forceShutdown := &atomic.Bool{}
@@ -2355,7 +2355,8 @@ func startOneCity(
 			CityName:                cityName,
 			TomlPath:                tomlPath,
 			WatchTargets:            watchTargets,
-			ConfigRev:               configRev,
+			ConfigRev:               configRevs.Full,
+			ConfigRevNoCityOrders:   configRevs.NoCityOrders,
 			ConfigDirty:             configDirty,
 			Cfg:                     cfg,
 			SP:                      sp,

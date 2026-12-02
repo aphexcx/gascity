@@ -117,6 +117,10 @@ type CityRuntime struct {
 
 	configLoadHealth *configLoadHealth
 
+	// configRevNoCityOrders is configRev taken without the city's own
+	// orders/ folder; it advances with configRev.
+	configRevNoCityOrders string
+
 	serviceStateMu          sync.RWMutex
 	cfg                     *config.City
 	sp                      runtime.Provider
@@ -303,6 +307,10 @@ type CityRuntimeParams struct {
 	ConfigRev    string
 	ConfigDirty  *atomic.Bool
 
+	// ConfigRevNoCityOrders is ConfigRev taken without the city's own
+	// orders/ folder. Empty makes the first save a full reload.
+	ConfigRevNoCityOrders string
+
 	ConfigLoadHealth *configLoadHealth
 
 	Cfg                     *config.City
@@ -440,6 +448,7 @@ func newCityRuntime(p CityRuntimeParams) (*CityRuntime, error) {
 		tomlPath:                p.TomlPath,
 		watchTargets:            p.WatchTargets,
 		configRev:               p.ConfigRev,
+		configRevNoCityOrders:   p.ConfigRevNoCityOrders,
 		configDirty:             configDirty,
 		configLoadHealth:        loadHealth,
 		cfg:                     p.Cfg,
@@ -1579,9 +1588,97 @@ func (cr *CityRuntime) replaceOrderDispatcher(next orderDispatcher) {
 			nextMem.carryLastRunCacheFrom(prev)
 			nextMem.carryGateBackoffFrom(prev, time.Now())
 			nextMem.carryOpenWorkSuppressionFrom(prev)
+			carryDispatchCursor(nextMem, prev)
 		}
 	}
 	cr.od = next
+}
+
+// carryDispatchCursor points next's rotation cursor at the order prev's
+// cursor pointed at, so a rebuilt dispatcher resumes the rotation instead of
+// starting over at its first order. If that order is gone, the rotation
+// resumes at the next order of prev's that next still holds.
+func carryDispatchCursor(next, prev *memoryOrderDispatcher) {
+	if len(prev.aa) == 0 || len(next.aa) == 0 {
+		return
+	}
+	nextIndex := make(map[string]int, len(next.aa))
+	for i, a := range next.aa {
+		if _, seen := nextIndex[a.ScopedName()]; !seen {
+			nextIndex[a.ScopedName()] = i
+		}
+	}
+	start := prev.nextDispatchStart % len(prev.aa)
+	for offset := 0; offset < len(prev.aa); offset++ {
+		if i, ok := nextIndex[prev.aa[(start+offset)%len(prev.aa)].ScopedName()]; ok {
+			next.nextDispatchStart = i
+			return
+		}
+	}
+}
+
+// reloadChangesCityOrdersOnly reports whether result differs from the
+// applied configuration only in the city's own orders/ folder: the revision
+// moved and the same hash taken without that folder did not. A revision
+// pair not known on either side reads as a full reload.
+func (cr *CityRuntime) reloadChangesCityOrdersOnly(result *reloadResult) bool {
+	return cr.configRev != "" &&
+		cr.configRevNoCityOrders != "" &&
+		result.RevisionNoCityOrders != "" &&
+		result.Revision != cr.configRev &&
+		result.RevisionNoCityOrders == cr.configRevNoCityOrders
+}
+
+// applyCityOrdersOnlyReload applies a save that changed only the city's own
+// orders/ folder. It runs what a same-revision reload runs, the order rescan
+// on the running configuration (carrying last-run times and the rotation
+// cursor) and the store-metadata check, then advances the stored revisions.
+// It skips the store lifecycle, formulas, trackers, the API state rebuild,
+// the watcher restart and the skill pass: none of them reads the city's
+// order files. A failed scan keeps the old orders and the old revisions.
+func (cr *CityRuntime) applyCityOrdersOnlyReload(
+	ctx context.Context,
+	cityRoot string,
+	result *reloadResult,
+	source reloadSource,
+	warnings []string,
+	trace *sessionReconcilerTraceCycle,
+) reloadControlReply {
+	oldRevision := cr.configRev
+	_, orderSummary, orderErr := cr.rescanOrderDispatcher(ctx, cityRoot, cr.cfg, "gc reload: order scan", time.Now())
+	if orderErr != nil {
+		err := fmt.Errorf("order reload: %w (keeping old orders)", orderErr)
+		telemetry.RecordConfigReload(ctx, result.Revision, string(source), string(reloadOutcomeFailed), len(warnings), err)
+		if trace != nil {
+			trace.RecordConfigReload(oldRevision, result.Revision, TraceOutcomeFailed, source, nil, nil, false, warnings, err)
+		}
+		return reloadControlReply{
+			Outcome:  reloadOutcomeFailed,
+			Error:    err.Error(),
+			Warnings: warnings,
+		}
+	}
+	message := fmt.Sprintf("Orders reloaded: %s (config rev %s)", orderSummary, shortRev(result.Revision))
+	if cr.cs != nil && cr.cs.storeMetadataChanged(cr.cfg) {
+		cr.cs.update(cr.cfg, cr.sp)
+		message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))
+	}
+	cr.serviceStateMu.Lock()
+	cr.configRev = result.Revision
+	cr.configRevNoCityOrders = result.RevisionNoCityOrders
+	cr.serviceStateMu.Unlock()
+	fmt.Fprintln(cr.stdout, message) //nolint:errcheck // best-effort stdout
+	if trace != nil {
+		trace.configRevision = result.Revision
+		trace.RecordConfigReload(oldRevision, result.Revision, TraceOutcomeApplied, source, nil, nil, false, warnings, nil)
+	}
+	telemetry.RecordConfigReload(ctx, result.Revision, string(source), string(reloadOutcomeApplied), len(warnings), nil)
+	return reloadControlReply{
+		Outcome:  reloadOutcomeApplied,
+		Message:  message,
+		Revision: result.Revision,
+		Warnings: warnings,
+	}
 }
 
 func (cr *CityRuntime) rescanOrderDispatcher(ctx context.Context, cityRoot string, cfg *config.City, cmdName string, now time.Time) (bool, string, error) {
@@ -2139,6 +2236,9 @@ func (cr *CityRuntime) reloadConfigTraced(
 			Warnings: warnings,
 		}
 	}
+	if cr.reloadChangesCityOrdersOnly(result) {
+		return cr.applyCityOrdersOnlyReload(ctx, cityRoot, result, source, warnings, trace)
+	}
 
 	oldAgentCount := len(cr.cfg.Agents)
 	oldRigCount := len(cr.cfg.Rigs)
@@ -2388,6 +2488,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 	}
 	cr.serviceStateMu.Lock()
 	cr.configRev = result.Revision
+	cr.configRevNoCityOrders = result.RevisionNoCityOrders
 	cr.serviceStateMu.Unlock()
 	cr.watchTargets = config.WatchTargets(result.Prov, nextCfg, cityRoot)
 	cr.restartConfigWatcher()

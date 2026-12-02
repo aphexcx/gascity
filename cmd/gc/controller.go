@@ -987,7 +987,10 @@ type reloadResult struct {
 	Cfg      *config.City
 	Prov     *config.Provenance
 	Revision string
-	Warnings []string
+	// RevisionNoCityOrders is Revision taken without the city's own
+	// orders/ folder; empty when not computed, which reads as a full reload.
+	RevisionNoCityOrders string
+	Warnings             []string
 }
 
 type reloadWarningError struct {
@@ -1095,8 +1098,14 @@ func tryReloadConfig(tomlPath, lockedWorkspaceName, cityRoot string) (*reloadRes
 	if newName != lockedWorkspaceName {
 		return failWithWarnings(fmt.Errorf("workspace.name changed from %q to %q (restart controller to apply)", lockedWorkspaceName, newName))
 	}
-	rev := config.Revision(fsys.OSFS{}, prov, newCfg, cityRoot)
-	return &reloadResult{Cfg: newCfg, Prov: prov, Revision: rev, Warnings: reloadWarnings}, nil
+	revs := config.ComputeRevisions(fsys.OSFS{}, prov, newCfg, cityRoot)
+	return &reloadResult{
+		Cfg:                  newCfg,
+		Prov:                 prov,
+		Revision:             revs.Full,
+		RevisionNoCityOrders: revs.NoCityOrders,
+		Warnings:             reloadWarnings,
+	}, nil
 }
 
 // gracefulStopAll performs two-pass graceful shutdown:
