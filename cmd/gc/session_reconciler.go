@@ -1632,6 +1632,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	defer func() {
 		telemetry.RecordReconcileCycle(context.Background(), startedThisTick)
 	}()
+	// The idle probes this pass launches are from an earlier pass for the next.
+	defer dt.endReconcilePass()
 	if ctx != nil && ctx.Err() != nil {
 		return 0
 	}
@@ -4035,12 +4037,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	awakeWorkBeads, awakeReadyFlags := reconcileOpts.poolStartDeferredTriggers.filterWithFlags(
 		assignedWorkBeads, reconcileOpts.assignedWorkStoreRefs, reconcileOpts.readyAssignedFlags)
 	awakeInput, runtimeObservationErrors := buildAwakeInputFromReconcilerWithObservationErrors(
-		cfg, cityPath, sessionInfos, poolDesired, namedSessionDemand, namedRoutedDemand, workSet, readyWaitSet,
+		cfg, cityPath, sessionInfos, poolDesired, reconcileOpts.cityPoolDemandTemplates, namedSessionDemand, namedRoutedDemand, workSet, readyWaitSet,
 		awakeWorkBeads, awakeReadyFlags, wakeTargets, sp, clk.Now(),
 	)
 	awakeInput.DeferredTriggers = reconcileOpts.poolStartDeferredTriggers
 	awakeInput.CityPoolDemandSessions = selectedCityPoolDemandSessions(desiredState)
-	awakeInput.CityPoolDemandTemplates = reconcileOpts.cityPoolDemandTemplates
 	awakeDecisions := ComputeAwakeSet(awakeInput)
 	wakeEvals := awakeSetToWakeEvals(awakeDecisions, awakeInput.SessionBeads)
 
@@ -4446,9 +4447,13 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// A live city pool seat withheld from the scaled wake holds no
 			// ticket, but it can still be inside a turn: it closed its ticket
 			// and is writing its record, or its claim is under way. Its drain
-			// begins only once it passes the idle observation.
+			// begins only once it passes the idle observation, read from a
+			// probe an earlier pass launched.
 			cityPoolSeat := reason == "no-wake-reason" && hasDec && decision.Reason == awakeReasonCityPoolUnselected
 			if cityPoolSeat && dt.get(target.info.ID) == nil {
+				if !dt.idleProbeFromEarlierPass(target.info.ID) {
+					continue
+				}
 				quiet, observationErr := idleProbeShowsQuietInfo(info, eval, dt, sp)
 				if observationErr != nil {
 					fmt.Fprintf(stderr, "session reconciler: deferring city pool seat drain for %s after activity observation failure: %v\n", name, observationErr) //nolint:errcheck
@@ -4479,14 +4484,18 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				}
 			}
 			if beginSessionDrainInfo(info, sp, dt, reason, clk, defaultDrainTimeout) {
-				if ds := dt.get(target.info.ID); ds != nil && cityPoolSeat {
-					ds.sleepReason = string(sessionpkg.SleepReasonIdle)
+				drainLine := reason
+				payload := traceRecordPayload{"sleep_intent": intent}
+				if cityPoolSeat {
+					if ds := dt.get(target.info.ID); ds != nil {
+						ds.sleepReason = string(sessionpkg.SleepReasonIdle)
+					}
+					drainLine += " (" + awakeReasonCityPoolUnselected + ")"
+					payload["wake_reason"] = awakeReasonCityPoolUnselected
 				}
-				fmt.Fprintf(stdout, "Draining session '%s': %s\n", name, reason) //nolint:errcheck
+				fmt.Fprintf(stdout, "Draining session '%s': %s\n", name, drainLine) //nolint:errcheck
 				if trace != nil {
-					trace.RecordDecision(TraceSiteReconcilerDrainDecision, TraceReasonCode(reason), TraceOutcomeDrain, target.tp.TemplateName, name, traceRecordPayload{
-						"sleep_intent": intent,
-					})
+					trace.RecordDecision(TraceSiteReconcilerDrainDecision, TraceReasonCode(reason), TraceOutcomeDrain, target.tp.TemplateName, name, payload)
 				}
 			}
 		}
@@ -6443,10 +6452,11 @@ func shouldBeginIdleDrainInfo(
 	return idleProbeShowsQuietInfo(info, eval, dt, sp)
 }
 
-// idleProbeShowsQuietInfo is the idle observation: an idle probe launched by an
-// earlier pass found the session at rest, and the runtime reports no activity
-// since the probe answered. It consumes a finished probe. A runtime without
-// full sleep capability cannot make the observation, so it never passes.
+// idleProbeShowsQuietInfo is the idle observation: a finished idle probe found
+// the session at rest, and the runtime reports no activity since the probe
+// answered. It consumes a finished probe. A runtime without full sleep
+// capability cannot make the observation, so it never passes. The city pool
+// arm reads it only once the probe is from an earlier pass.
 func idleProbeShowsQuietInfo(
 	info sessionpkg.Info,
 	eval wakeEvaluation,
@@ -6574,9 +6584,12 @@ func launchIdleProbes(
 
 // cityPoolSeatAwaitsIdleObservation reports whether eval is a city pool seat
 // withheld from the scaled wake whose runtime can make the idle observation
-// its drain waits for.
+// its drain waits for. A non-interactive seat shows the probe no prompt, so it
+// takes no probe slot and is never stopped by this rule.
 func cityPoolSeatAwaitsIdleObservation(eval wakeEvaluation) bool {
-	return eval.Reason == awakeReasonCityPoolUnselected && eval.Policy.Capability == runtime.SessionSleepCapabilityFull
+	return eval.Reason == awakeReasonCityPoolUnselected &&
+		eval.Policy.Capability == runtime.SessionSleepCapabilityFull &&
+		eval.Policy.Class != config.SessionSleepNonInteractive
 }
 
 func clearCompletedIdleProbe(beadID string, dt *drainTracker) {

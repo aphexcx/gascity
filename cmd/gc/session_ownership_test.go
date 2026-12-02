@@ -276,6 +276,7 @@ func ownershipDeciders() []ownershipDecider {
 				f.env.addDesired(ownershipWorkerName, ownershipPoolTemplate, false)
 				probe := f.env.dt.startIdleProbe(f.session.ID)
 				f.env.dt.finishIdleProbe(f.session.ID, probe, true, f.env.clk.Now())
+				f.env.dt.endReconcilePass() // the probe is from an earlier pass
 				f.env.startOptions = append(f.env.startOptions, withCityPoolDemandTemplates(map[string]bool{ownershipPoolTemplate: true}))
 				f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{ownershipPoolTemplate: 1}, f.dops)
 			},

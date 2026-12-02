@@ -45,7 +45,7 @@ func buildAwakeInputFromReconciler(
 	clk time.Time,
 ) AwakeInput {
 	input, _ := buildAwakeInputFromReconcilerWithObservationErrors(
-		cfg, cityPath, sessionInfos, poolDesired, namedSessionDemand, namedRoutedDemand,
+		cfg, cityPath, sessionInfos, poolDesired, nil, namedSessionDemand, namedRoutedDemand,
 		workSet, readyWaitSet, assignedWorkBeads, readyAssignedFlags, wakeTargets, sp, clk,
 	)
 	return input
@@ -54,11 +54,15 @@ func buildAwakeInputFromReconciler(
 // buildAwakeInputFromReconcilerWithObservationErrors is the lifecycle form of
 // buildAwakeInputFromReconciler. It returns attachment uncertainty per session
 // so the reconciler can retain the target without mutating drain state.
+// cityPoolDemandTemplates is the snapshot's eligible city pools with a complete
+// demand read (DesiredStateResult.cityPoolDemandTemplates); it becomes
+// AwakeInput.CityPoolDemandTemplates.
 func buildAwakeInputFromReconcilerWithObservationErrors(
 	cfg *config.City,
 	cityPath string,
 	sessionInfos []session.Info,
 	poolDesired map[string]int,
+	cityPoolDemandTemplates map[string]bool,
 	namedSessionDemand map[string]bool,
 	namedRoutedDemand map[string]bool,
 	workSet map[string]bool,
@@ -71,6 +75,7 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 ) (AwakeInput, map[string]error) {
 	input := AwakeInput{
 		ScaleCheckCounts:         poolDesired,
+		CityPoolDemandTemplates:  cityPoolDemandTemplates,
 		NamedSessionDemand:       cloneBoolMap(namedSessionDemand),
 		NamedSessionRoutedDemand: cloneBoolMap(namedRoutedDemand),
 		WorkSet:                  workSet,
@@ -235,7 +240,7 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 		if target.alive {
 			input.RunningSessions[name] = true
 		}
-		if shouldProbeAttachmentForAwakeInput(info, target.alive, cfg, poolDesired) {
+		if shouldProbeAttachmentForAwakeInput(info, target.alive, cfg, poolDesired, cityPoolDemandTemplates) {
 			attached, err := workerSessionTargetAttachedWithConfig("", nil, sp, nil, name)
 			if errors.Is(err, runtime.ErrRuntimeUnavailable) {
 				input.AttachedSessions[name] = true
@@ -252,7 +257,7 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 	return input, observationErrors
 }
 
-func shouldProbeAttachmentForAwakeInput(info session.Info, alive bool, cfg *config.City, poolDesired map[string]int) bool {
+func shouldProbeAttachmentForAwakeInput(info session.Info, alive bool, cfg *config.City, poolDesired map[string]int, cityPoolDemandTemplates map[string]bool) bool {
 	if !alive {
 		return false
 	}
@@ -271,7 +276,10 @@ func shouldProbeAttachmentForAwakeInput(info session.Info, alive bool, cfg *conf
 	if template == "" {
 		template = info.Template
 	}
-	if template != "" && poolDesired[template] > 0 {
+	// A live seat of an eligible city pool can be withheld from the scaled
+	// wake (ComputeAwakeSet), so demand alone does not keep it awake: its
+	// attachment is read so an attached person keeps it.
+	if template != "" && poolDesired[template] > 0 && !cityPoolDemandTemplates[template] {
 		return false
 	}
 	return true

@@ -258,6 +258,21 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 		// so every other candidate is woken exactly as without the rule.
 		selectedOnly := input.CityPoolDemandTemplates[template]
 		kept := filled
+		// A withheld seat that a standing reason keeps awake counts toward
+		// min_active_sessions once, before the loop, wherever it stands in it.
+		var keptOtherwise map[string]bool
+		if selectedOnly {
+			for _, bead := range candidates {
+				if input.cityPoolSeatUnselected(bead) && !sessionHasAssignedWork(input.WorkBeads, input.NamedSessions, bead) &&
+					input.cityPoolSeatKeptOtherwise(bead, desired[bead.SessionName]) {
+					if keptOtherwise == nil {
+						keptOtherwise = make(map[string]bool)
+					}
+					keptOtherwise[bead.SessionName] = true
+					kept++
+				}
+			}
+		}
 		for _, bead := range candidates {
 			if filled >= count {
 				break
@@ -266,7 +281,7 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 				continue
 			}
 			filled++
-			if selectedOnly && kept >= agent.MinActiveSessions && input.cityPoolSeatUnselected(bead) {
+			if selectedOnly && input.cityPoolSeatUnselected(bead) && (keptOtherwise[bead.SessionName] || kept >= agent.MinActiveSessions) {
 				unselectedSeats[bead.SessionName] = true
 				continue
 			}
@@ -760,6 +775,26 @@ func (input AwakeInput) excludeDeferredSessions(candidates []AwakeSessionBead) [
 // preference for a scaled slot.
 func (input AwakeInput) cityPoolSeatUnselected(bead AwakeSessionBead) bool {
 	return bead.State == "active" && !bead.PostCreateProtected && !input.CityPoolDemandSessions[bead.SessionName]
+}
+
+// cityPoolSeatKeptOtherwise reports whether bead, a scaled candidate the city
+// pool rule withholds, is kept awake this pass by a standing reason: a pending
+// create or explicit wake already in the desired set (desiredReason), or an
+// attached person, a pending interaction or a pin, as the decide step applies
+// them. A hold or quarantine overrides each of these, so a seat under one is
+// not counted. Scaled candidates exclude deferred, drained and dependency-only
+// seats, and their template's agent is not suspended.
+func (input AwakeInput) cityPoolSeatKeptOtherwise(bead AwakeSessionBead, desiredReason string) bool {
+	if bead.HeldUntil.After(input.Now) || bead.QuarantinedUntil.After(input.Now) {
+		return false
+	}
+	if desiredReason == "pending-create" || desiredReason == "explicit-wake" {
+		return true
+	}
+	if bead.WaitHold {
+		return false
+	}
+	return bead.Pinned || input.AttachedSessions[bead.SessionName] || input.PendingSessions[bead.SessionName]
 }
 
 func collectActiveBeads(beads []AwakeSessionBead, template string, now time.Time) []AwakeSessionBead {

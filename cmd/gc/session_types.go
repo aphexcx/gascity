@@ -70,6 +70,7 @@ type idleProbeState struct {
 	ready       bool
 	success     bool
 	completedAt time.Time
+	pass        uint64 // drainTracker.pass when the probe was launched
 }
 
 // drainTracker manages in-memory drain states for all sessions.
@@ -82,6 +83,7 @@ type drainTracker struct {
 	suspendDeferrals map[string]int             // session bead ID -> consecutive ticks a named session has been suspend-drain-eligible with its spec absent (#3630)
 	liveClaimVetoes  map[string]string          // session bead ID -> claimed work bead ID whose live claim last vetoed a demand-class drain (log-once dedupe)
 	idleProbeCursor  int
+	pass             uint64 // reconcile passes ended; a probe launched during the current pass carries this value
 }
 
 func newDrainTracker() *drainTracker {
@@ -226,9 +228,32 @@ func (dt *drainTracker) startIdleProbe(beadID string) *idleProbeState {
 	if _, exists := dt.idleProbes[beadID]; exists {
 		return nil
 	}
-	probe := &idleProbeState{}
+	probe := &idleProbeState{pass: dt.pass}
 	dt.idleProbes[beadID] = probe
 	return probe
+}
+
+// endReconcilePass marks the end of one reconcile pass: every idle probe
+// launched before it is from an earlier pass than the next one.
+func (dt *drainTracker) endReconcilePass() {
+	if dt == nil {
+		return
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	dt.pass++
+}
+
+// idleProbeFromEarlierPass reports whether beadID has an idle probe launched
+// by a reconcile pass that has ended.
+func (dt *drainTracker) idleProbeFromEarlierPass(beadID string) bool {
+	if dt == nil {
+		return false
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	probe, ok := dt.idleProbes[beadID]
+	return ok && probe != nil && probe.pass < dt.pass
 }
 
 func (dt *drainTracker) finishIdleProbe(beadID string, probe *idleProbeState, success bool, completedAt time.Time) {

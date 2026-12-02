@@ -2541,6 +2541,9 @@ func TestComputeAwakeSet_CityPoolUnselectedSeatKeepsOtherWakes(t *testing.T) {
 		{"pin", func(in *AwakeInput) {
 			in.SessionBeads[0].Pinned = true
 		}, true, "pin"},
+		// This row tests ComputeAwakeSet only: it sets AttachedSessions by
+		// hand. TestCityPoolAttachedPersonKeepsWithheldSeat shows the
+		// controller reads the attachment of such a seat.
 		{"attached person", func(in *AwakeInput) {
 			in.AttachedSessions = map[string]bool{"seat": true}
 		}, true, "attached"},
@@ -2561,6 +2564,44 @@ func TestComputeAwakeSet_CityPoolUnselectedSeatKeepsOtherWakes(t *testing.T) {
 			if got.ShouldWake != tc.wake || (got.Reason != tc.reason && (!tc.wake || got.Reason != "scaled:demand")) {
 				t.Fatalf("decision=%+v, want wake=%v reason=%q", got, tc.wake, tc.reason)
 			}
+		})
+	}
+}
+
+// TestComputeAwakeSet_CityPoolFloorCountsStandingKeep is order 2 of gf-65ln. It
+// asserts ComputeAwakeSet only. With min_active_sessions 1 and a demand of two,
+// two unselected seats: the first holds no other wake, the second is kept by a
+// standing reason. That second seat meets the floor, so the first is withheld
+// for the waiting ticket instead of taking a scaled wake for the floor.
+func TestComputeAwakeSet_CityPoolFloorCountsStandingKeep(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		keep   func(in *AwakeInput)
+	}{
+		{"pin", func(in *AwakeInput) { in.SessionBeads[1].Pinned = true }},
+		{"attached", func(in *AwakeInput) { in.AttachedSessions = map[string]bool{"seat2": true} }},
+		{"pending", func(in *AwakeInput) { in.PendingSessions = map[string]bool{"seat2": true} }},
+		{"explicit-wake", func(in *AwakeInput) { in.SessionBeads[1].ExplicitWake = true }},
+		{"pending-create", func(in *AwakeInput) { in.SessionBeads[1].PendingCreate = true }},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			input := AwakeInput{
+				Agents: []AwakeAgent{{QualifiedName: "worker", MinActiveSessions: 1}},
+				SessionBeads: []AwakeSessionBead{
+					{ID: "seat1-id", SessionName: "seat1", Template: "worker", State: "active"},
+					{ID: "seat2-id", SessionName: "seat2", Template: "worker", State: "active"},
+				},
+				ScaleCheckCounts:        map[string]int{"worker": 2},
+				CityPoolDemandTemplates: map[string]bool{"worker": true},
+				RunningSessions:         map[string]bool{"seat1": true, "seat2": true},
+				Now:                     now,
+			}
+			tc.keep(&input)
+			result := ComputeAwakeSet(input)
+			assertAsleep(t, result, "seat1")
+			assertReason(t, result, "seat1", awakeReasonCityPoolUnselected)
+			assertAwake(t, result, "seat2")
+			assertReason(t, result, "seat2", tc.reason)
 		})
 	}
 }

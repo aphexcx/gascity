@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -49,7 +50,9 @@ func TestCityPoolIdleSeatAtCap(t *testing.T) {
 
 // TestCityPoolIdleSeatAtCapOne is test 2 of gf-npvd: with a cap of one the
 // planner selects nothing at all, and the rule still applies because it is
-// keyed on the template, not on whether any session was selected.
+// keyed on the template, not on whether any session was selected. It asserts
+// ComputeAwakeSet only: the controller drains this seat as orphaned
+// (TestCityPoolCapOneSeatIsOrphanDrained).
 func TestCityPoolIdleSeatAtCapOne(t *testing.T) {
 	f := newCityPoolFixture(t)
 	f.cfg.Agents[0].MaxActiveSessions = intPtr(1)
@@ -179,7 +182,8 @@ func assertNoUnselectedSeat(t *testing.T, decisions map[string]AwakeDecision) {
 // drains as it does without the rule. The first seat, which would have taken
 // that wake, was not selected by the planner and is withheld by the rule. Both
 // seats are stopped: the waiting ticket needs one of them, and alpha has no
-// work for the other.
+// work for the other. It asserts ComputeAwakeSet only: the controller drains
+// both seats as orphaned (TestCityPoolTwoIdleSeatsAreOrphanDrained).
 func TestCityPoolTwoIdleSeatsOneWaitingTicket(t *testing.T) {
 	f := newCityPoolFixture(t)
 	f.cfg.Agents[0].MaxActiveSessions = intPtr(2)
@@ -202,7 +206,7 @@ func TestCityPoolTwoIdleSeatsOneWaitingTicket(t *testing.T) {
 // another rig's ticket, and the rule never takes the pool below its minimum.
 func TestCityPoolMinimumSeatKeepsWake(t *testing.T) {
 	for _, tc := range []struct{ max, min, tickets, wantUnselected int }{
-		{1, 1, 1, 0},
+		{1, 1, 1, 0}, // asserts ComputeAwakeSet only, not what the controller does with the seat
 		{2, 1, 1, 0},
 		{2, 2, 1, 0},
 		{2, 2, 2, 0},
@@ -478,6 +482,10 @@ type cityPoolTicks struct {
 	dops   drainOps
 	stdout bytes.Buffer
 	stderr bytes.Buffer
+	// rp is the provider the reconciler observes, when a test wraps sp.
+	rp runtime.Provider
+	// trace, when set, records the next pass's decisions.
+	trace *sessionReconcilerTraceCycle
 }
 
 func newCityPoolTicks(t *testing.T, f *cityPoolFixture) *cityPoolTicks {
@@ -534,12 +542,16 @@ func (h *cityPoolTicks) plan() cityPoolTickPlan {
 func (h *cityPoolTicks) reconcile(p cityPoolTickPlan) {
 	h.t.Helper()
 	f := h.f
-	reconcileSessionBeadsAtPathWithNamedDemand(
+	var sp runtime.Provider = h.sp
+	if h.rp != nil {
+		sp = h.rp
+	}
+	reconcileSessionBeadsTracedWithNamedDemand(
 		context.Background(), f.root, p.snap.OpenForReconcile(), p.snap, p.ds.State,
-		configuredSessionNamesWithSnapshot(f.cfg, "fixture", p.snap), f.cfg, h.sp, f.store,
+		configuredSessionNamesWithSnapshot(f.cfg, "fixture", p.snap), f.cfg, sp, beads.SessionStore{Store: f.store},
 		h.dops, p.work, f.rigs, nil, h.dt, nil, p.counts,
 		p.ds.NamedSessionDemand, p.ds.NamedSessionRoutedDemand, p.ds.snapshotQueryPartial(), nil, "fixture",
-		nil, h.clk, events.Discard, 0, 0, &h.stdout, &h.stderr,
+		nil, h.clk, events.Discard, 0, 0, &h.stdout, &h.stderr, h.trace,
 		withStartStabilityWaiter(immediateStartStabilityWaiter),
 		withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter),
 		withReadyAssignedFlags(readyAssignedFlagsForBeads(p.ds.ReadyAssigned, p.work, p.workRefs)),
@@ -848,4 +860,211 @@ func TestCityPoolUnselectedSeatDrainsOnlyWhenQuiet(t *testing.T) {
 			h.clk.Time = h.clk.Time.Add(30 * time.Second)
 		}
 	})
+}
+
+// requireKept runs twelve passes thirty seconds apart, past the five-minute
+// drain deadline, with the seat's idle probe answering that it is at rest. It
+// fails if any pass began a drain of the seat or stopped it.
+func (h *cityPoolTicks) requireKept(seat beads.Bead) {
+	h.t.Helper()
+	for tick := 1; tick <= 12; tick++ {
+		h.tick()
+		if !h.isRunning(seat) || h.draining(seat) != "" {
+			h.t.Fatalf("pass %d: running=%v drain=%q\nstdout:\n%s\nstderr:\n%s", tick, h.isRunning(seat), h.draining(seat), h.stdout.String(), h.stderr.String())
+		}
+		h.clk.Time = h.clk.Time.Add(30 * time.Second)
+	}
+}
+
+// attachmentUnreadableProvider is a runtime that cannot read one session's
+// attachment: the liveness observation an attachment read makes
+// (workerSessionTargetAttachedWithConfig) fails as unavailable, while every
+// other observation of that session, its liveness and its activity, succeeds.
+type attachmentUnreadableProvider struct {
+	*runtime.Fake
+	session string
+}
+
+func (p attachmentUnreadableProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	if name == p.session && calledFrom("workerSessionTargetAttachedWithConfig") {
+		return runtime.Liveness{}, fmt.Errorf("attachment observation for %s: %w", name, runtime.ErrRuntimeUnavailable)
+	}
+	return runtime.ObserveLiveness(p.Fake, name, processNames), nil
+}
+
+// calledFrom reports whether the function fn of this package is on the
+// caller's stack.
+func calledFrom(fn string) bool {
+	pcs := make([]uintptr, 64)
+	frames := goruntime.CallersFrames(pcs[:goruntime.Callers(2, pcs)])
+	for {
+		frame, more := frames.Next()
+		if strings.HasSuffix(frame.Function, "."+fn) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+// TestCityPoolAttachedPersonKeepsWithheldSeat is order 1 of gf-65ln, on the
+// reconciler harness: R9's pool with a person attached to the seat the city
+// pool rule withholds. The controller reads the attachment of every live seat
+// of an eligible city pool, so the seat wakes "attached" and no drain begins.
+// When that attachment cannot be read, the seat's lifecycle is deferred, and
+// stderr says so.
+func TestCityPoolAttachedPersonKeepsWithheldSeat(t *testing.T) {
+	for _, sleepAfterIdle := range []string{"", "1h"} {
+		t.Run("attached, sleep_after_idle="+sleepAfterIdle, func(t *testing.T) {
+			f := newCityPoolFixture(t)
+			f.cfg.Agents[0].SleepAfterIdle = sleepAfterIdle
+			h := newCityPoolTicks(t, f)
+			_, seat := r9Pool(t, f, h)
+			h.sp.SetAttached(seat.Metadata["session_name"], true)
+			h.requireKept(seat)
+		})
+	}
+	t.Run("attachment unreadable", func(t *testing.T) {
+		f := newCityPoolFixture(t)
+		h := newCityPoolTicks(t, f)
+		_, seat := r9Pool(t, f, h)
+		name := seat.Metadata["session_name"]
+		h.rp = attachmentUnreadableProvider{Fake: h.sp, session: name}
+		h.requireKept(seat)
+		want := fmt.Sprintf("session reconciler: deferring lifecycle for %s after runtime observation failure", name)
+		if !strings.Contains(h.stderr.String(), want) {
+			t.Fatalf("stderr does not say the drain was deferred (want %q):\n%s", want, h.stderr.String())
+		}
+	})
+}
+
+// TestCityPoolProbeFromItsOwnPassBeginsNoDrain is order 4 of gf-65ln: the
+// observation the withheld seat's drain waits for comes from an earlier pass.
+// A probe that has answered within the pass that reads it (the state a probe
+// launched by this pass and answered before the city pool arm leaves) begins no
+// drain that pass; the next pass reads the same probe as from an earlier pass
+// and the drain begins.
+func TestCityPoolProbeFromItsOwnPassBeginsNoDrain(t *testing.T) {
+	f := newCityPoolFixture(t)
+	h := newCityPoolTicks(t, f)
+	_, seat := r9Pool(t, f, h)
+	probe := h.dt.startIdleProbe(seat.ID)
+	h.dt.finishIdleProbe(seat.ID, probe, true, h.clk.Now())
+	h.tick()
+	if got := h.draining(seat); got != "" {
+		t.Fatalf("drain=%q began on a probe that answered inside its own pass\n%s", got, h.stdout.String())
+	}
+	h.clk.Time = h.clk.Time.Add(30 * time.Second)
+	h.tick()
+	if got := h.draining(seat); got != "no-wake-reason" {
+		t.Fatalf("drain=%q on the next pass, want no-wake-reason from the earlier pass's probe\n%s", got, h.stdout.String())
+	}
+}
+
+// TestCityPoolDrainCarriesWakeReason is order 5 of gf-65ln: the drain of a seat
+// the city pool rule withholds names the wake reason in the "Draining session"
+// line and in the drain decision's trace payload.
+func TestCityPoolDrainCarriesWakeReason(t *testing.T) {
+	f := newCityPoolFixture(t)
+	h := newCityPoolTicks(t, f)
+	_, seat := r9Pool(t, f, h)
+	name := seat.Metadata["session_name"]
+	h.tick() // launches the idle observation
+	h.clk.Time = h.clk.Time.Add(30 * time.Second)
+
+	tracer := newSessionReconcilerTracer(f.root, "fixture", io.Discard)
+	now := h.clk.Now()
+	if _, err := tracer.armStore.upsertArm(TraceArm{
+		ScopeType: TraceArmScopeTemplate, ScopeValue: f.cfg.Agents[0].QualifiedName(), Source: TraceArmSourceManual, Level: TraceModeDetail,
+		ArmedAt: now, ExpiresAt: now.Add(15 * time.Minute), LastExtendedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("upsert arm: %v", err)
+	}
+	cycle := tracer.BeginCycle(TraceTickTriggerPatrol, "controller_tick", now, f.cfg)
+	if cycle == nil {
+		t.Fatal("BeginCycle returned nil")
+	}
+	cycle.syncArms(now, f.cfg)
+	h.trace = cycle
+	h.tick()
+	h.trace = nil
+	if err := cycle.End(TraceCompletionCompleted, traceRecordPayload{"phase": "tick"}); err != nil {
+		t.Fatalf("cycle.End: %v", err)
+	}
+	if err := tracer.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if h.draining(seat) != "no-wake-reason" {
+		t.Fatalf("drain=%q, want no-wake-reason\n%s", h.draining(seat), h.stdout.String())
+	}
+	wantLine := fmt.Sprintf("Draining session '%s': no-wake-reason (%s)\n", name, awakeReasonCityPoolUnselected)
+	if !strings.Contains(h.stdout.String(), wantLine) {
+		t.Errorf("stdout lacks %q:\n%s", wantLine, h.stdout.String())
+	}
+	records, err := ReadTraceRecords(traceCityRuntimeDir(f.root), TraceFilter{TraceID: cycle.traceID})
+	if err != nil {
+		t.Fatalf("ReadTraceRecords: %v", err)
+	}
+	var drains []map[string]any
+	for _, rec := range records {
+		if rec.SiteCode == TraceSiteReconcilerDrainDecision && rec.SessionName == name && rec.OutcomeCode == TraceOutcomeDrain {
+			drains = append(drains, rec.Fields)
+		}
+	}
+	if len(drains) != 1 || drains[0]["wake_reason"] != awakeReasonCityPoolUnselected {
+		t.Fatalf("drain decision payloads for %s = %v, want one with wake_reason=%s", name, drains, awakeReasonCityPoolUnselected)
+	}
+}
+
+// TestCityPoolTwoIdleSeatsAreOrphanDrained is order 6 of gf-65ln: test 10's
+// fixture on the reconciler harness. The planner selects no seat, so the
+// desired-state overlay leaves both seats out and the not-desired arm drains
+// each as orphaned on the first pass; neither reaches the wake pass. It pins
+// the base's behavior as it is (gf-7il7 holds it).
+func TestCityPoolTwoIdleSeatsAreOrphanDrained(t *testing.T) {
+	f := newCityPoolFixture(t)
+	f.cfg.Agents[0].MaxActiveSessions = intPtr(2)
+	h := newCityPoolTicks(t, f)
+	old := h.clk.Now().Add(-24 * time.Hour)
+	first := f.liveAt(t, "rig:alpha", old)
+	second := f.liveAt(t, "rig:alpha", old)
+	h.start(first)
+	h.start(second)
+	f.route(t, "beta", "waiting")
+	h.tick()
+	for _, seat := range []beads.Bead{first, second} {
+		if got := h.draining(seat); got != "orphaned" {
+			t.Errorf("%s drain=%q, want orphaned", seat.Metadata["session_name"], got)
+		}
+	}
+	if t.Failed() {
+		t.Logf("stdout:\n%s", h.stdout.String())
+	}
+}
+
+// TestSelectIdleProbeTargets_NonInteractiveCityPoolSeat is order 3 of gf-65ln:
+// a non-interactive seat shows no prompt to the idle probe, so a withheld city
+// pool seat of that class takes no probe slot; an interactive one does.
+func TestSelectIdleProbeTargets_NonInteractiveCityPoolSeat(t *testing.T) {
+	for _, tc := range []struct {
+		class config.SessionSleepClass
+		want  bool
+	}{
+		{config.SessionSleepNonInteractive, false},
+		{config.SessionSleepInteractiveResume, true},
+	} {
+		t.Run(string(tc.class), func(t *testing.T) {
+			info := session.Info{ID: "seat-id", SessionNameMetadata: "seat"}
+			evals := map[string]wakeEvaluation{"seat-id": {
+				Reason: awakeReasonCityPoolUnselected,
+				Policy: resolvedSessionSleepPolicy{Class: tc.class, Capability: runtime.SessionSleepCapabilityFull},
+			}}
+			targets := selectIdleProbeTargets([]wakeTarget{{info: info, alive: true}}, evals, newDrainTracker(), map[string]session.Info{"seat-id": info})
+			if targets["seat-id"] != tc.want {
+				t.Fatalf("probe targets=%v, want seat-id targeted=%v", targets, tc.want)
+			}
+		})
+	}
 }
