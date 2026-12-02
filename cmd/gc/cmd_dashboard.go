@@ -1,42 +1,72 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
+	"github.com/gastownhall/gascity/internal/apisocket"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/dashboardproxy"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
-// openDashboardURLHook opens the resolved dashboard URL in the user's browser.
-// It is a package variable so tests can stub the browser launch.
+// openDashboardURLHook opens a page or address in the user's browser. It is a
+// package variable so tests can stub the browser launch.
 var openDashboardURLHook = openURL
 
-// newDashboardCmd creates the "gc dashboard" command group.
-//
-// The dashboard is no longer a standalone cross-origin static server. The
-// compiled SPA is embedded into the gc binary and served same-origin by the
-// supervisor, so this command resolves where it is served and opens the user's
-// browser there (or prints how to start the supervisor).
+// dashboardOutputIsTerminal reports whether gc dashboard's standard output is
+// a terminal; tests replace it.
+var dashboardOutputIsTerminal = dashboardStdoutIsTerminal
+
+// dashboardIsTerminalFD reports whether fd is a terminal; tests replace it.
+var dashboardIsTerminalFD = term.IsTerminal
+
+// dashboardStdoutIsTerminal looks through the writer gc wraps os.Stdout in
+// (fileWriterForSupervisorLog unwraps it) to the file, and asks whether that
+// file is a terminal.
+func dashboardStdoutIsTerminal(w io.Writer) bool {
+	f, ok := fileWriterForSupervisorLog(w)
+	return ok && dashboardIsTerminalFD(int(f.Fd()))
+}
+
+// dashboardNoTerminalLine is all gc dashboard prints when no terminal is
+// there to keep it running: it serves only while it runs in the foreground.
+const dashboardNoTerminalLine = `gc dashboard serves the dashboard only while it runs in a terminal; run "gc dashboard" in a terminal to open it.`
+
+const dashboardLong = `Serve the GC dashboard on a local port of its own and open it in your browser.
+
+gc dashboard listens on 127.0.0.1 and ::1 at a port the system picks, under a
+host name of its own for this run (gc-<random>.localhost), and passes every
+request to the gc supervisor's API socket. It prints one address that carries
+a one-time token and opens it in your browser; the token gives the browser a
+session and works once. The dashboard is served until you press Ctrl-C;
+nothing is left listening after that, and the next run prints a new address.
+
+With --no-open it serves and prints the address without opening a browser.
+When standard output is not a terminal it prints one line naming the command
+to run in a terminal, and ends. "gc dashboard serve" is a second name for the
+same command.`
+
+// newDashboardCmd creates the "gc dashboard" command.
 func newDashboardCmd(stdout, stderr io.Writer) *cobra.Command {
 	var apiURL string
 	var noOpen bool
 	cmd := &cobra.Command{
 		Use:   "dashboard",
-		Short: "Open the web dashboard in your browser",
-		Long: `Open the GC dashboard in your browser.
-
-The dashboard SPA is embedded in the gc binary and served same-origin by the
-supervisor; it is no longer a separate static server. This command resolves the
-supervisor URL, opens it in your default browser, and prints it too (or tells
-you how to start the supervisor). Use --no-open to print the URL without
-launching a browser.`,
-		Args: cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return runDashboardNotice(apiURL, noOpen, stdout, stderr)
+		Short: "Serve the web dashboard on a local port and open it in your browser",
+		Long:  dashboardLong,
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runDashboard(cmd.Context(), apiURL, noOpen, stdout, stderr)
 		},
 	}
 	bindDashboardFlags(cmd, &apiURL, &noOpen)
@@ -44,26 +74,18 @@ launching a browser.`,
 	return cmd
 }
 
-// newDashboardServeCmd creates the "gc dashboard serve" subcommand.
-//
-// Retained for backwards compatibility: the dashboard is served by the
-// supervisor, so this resolves and prints the supervisor URL rather than
-// starting a server. It does not open a browser.
+// newDashboardServeCmd creates "gc dashboard serve", a second name for
+// "gc dashboard".
 func newDashboardServeCmd(stdout, stderr io.Writer) *cobra.Command {
 	var apiURL string
 	var noOpen bool
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Print where the web dashboard is served",
-		Long: `Report the URL where the GC dashboard is served.
-
-The dashboard SPA is embedded in the gc binary and served same-origin by the
-supervisor; "gc dashboard serve" no longer starts a static server. It resolves
-and prints the supervisor URL (or tells you how to start the supervisor).`,
-		Args: cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			// "serve" is the legacy print-only entry point: never open a browser.
-			return runDashboardNotice(apiURL, true, stdout, stderr)
+		Short: "Serve the web dashboard on a local port (same as gc dashboard)",
+		Long:  dashboardLong,
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runDashboard(cmd.Context(), apiURL, noOpen, stdout, stderr)
 		},
 	}
 	bindDashboardFlags(cmd, &apiURL, &noOpen)
@@ -71,50 +93,119 @@ and prints the supervisor URL (or tells you how to start the supervisor).`,
 }
 
 func bindDashboardFlags(cmd *cobra.Command, apiURL *string, noOpen *bool) {
-	cmd.Flags().StringVar(apiURL, "api", "", "GC API server URL override (auto-discovered by default)")
-	cmd.Flags().BoolVar(noOpen, "no-open", false, "print the dashboard URL instead of opening a browser")
+	cmd.Flags().StringVar(apiURL, "api", "", "GC API base URL to pass requests to instead of the supervisor's socket")
+	cmd.Flags().BoolVar(noOpen, "no-open", false, "serve and print the dashboard address without opening a browser")
 }
 
-// runDashboardNotice resolves where the supervisor serves the dashboard SPA,
-// opens it in the user's browser, and prints the URL. It is purely
-// informational and always exits 0: city/config resolution only feeds the
-// standalone-controller fallback, so a failure there is non-fatal — the command
-// falls back to live supervisor discovery and still prints a useful answer (the
-// supervisor URL, or how to start it).
-//
-// Browser-open is best-effort and only happens on the served path: when noOpen
-// is false and the URL actually resolves, it launches the browser via
-// openDashboardURLHook; a launch failure just falls back to the printed URL and
-// never errors the command. The not-running path (URL unresolvable) prints the
-// start hint and never opens a (dead) URL.
-func runDashboardNotice(apiURLOverride string, noOpen bool, stdout, stderr io.Writer) error {
-	// A city-resolution error (not in a city, or an unreadable city.toml) must
-	// not abort: the supervisor may be running regardless of the current dir.
-	cityPath, cfg, err := resolveDashboardContext(stderr)
-	if err != nil {
-		cityPath, cfg = "", nil
-	}
-
-	apiURL, err := resolveDashboardAPI(cityPath, cfg, apiURLOverride)
-	if err != nil {
-		fmt.Fprintf(stdout, "The dashboard is served by the gc supervisor; start it with %q, then open the printed URL.\n", "gc supervisor start") //nolint:errcheck // best-effort stdout
+// runDashboard serves the dashboard on its own local port until ctx ends or
+// the process gets Ctrl-C or SIGTERM. With no terminal on stdout it prints
+// one line and ends instead, and with no API to reach it says how to start the
+// supervisor; both exit 0.
+func runDashboard(ctx context.Context, apiURLOverride string, noOpen bool, stdout, stderr io.Writer) error {
+	if !dashboardOutputIsTerminal(stdout) {
+		fmt.Fprintln(stdout, dashboardNoTerminalLine) //nolint:errcheck // best-effort stdout
 		return nil
 	}
+	upstream, err := resolveDashboardUpstream(apiURLOverride)
+	if err != nil {
+		fmt.Fprintf(stdout, "The dashboard needs the gc supervisor; start it with %q, then run %q again.\n", "gc supervisor start", "gc dashboard") //nolint:errcheck // best-effort stdout
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// The URL is live (supervisor/standalone/override resolved): open it in the
-	// browser unless --no-open was passed, then always print it so it stays
-	// copyable when the browser does not open.
+	srv, err := dashboardproxy.Start(dashboardproxy.Config{
+		Upstream:     upstream.transport,
+		UpstreamBase: upstream.base,
+		Logf: func(format string, args ...any) {
+			fmt.Fprintf(stderr, format+"\n", args...) //nolint:errcheck // best-effort stderr
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("gc dashboard: %w", err)
+	}
+	defer srv.Close() //nolint:errcheck // closing listeners on the way out
+	if notice := srv.Notice(); notice != "" {
+		fmt.Fprintln(stderr, notice) //nolint:errcheck // best-effort stderr
+	}
+	fmt.Fprintf(stdout, "Dashboard: %s\n", srv.EntryURL())                                                            //nolint:errcheck // best-effort stdout
+	fmt.Fprintln(stdout, "gc dashboard serves it from this terminal until you press Ctrl-C; the address works once.") //nolint:errcheck // best-effort stdout
+
 	if !noOpen {
-		if openErr := openDashboardURLHook(apiURL); openErr != nil {
-			fmt.Fprintf(stdout, "Could not open a browser automatically; open this URL:\n%s\n", apiURL) //nolint:errcheck // best-effort stdout
-			return nil
+		page := openDashboardPage(srv.EntryURL(), stdout, stderr)
+		if page != nil {
+			defer page.Remove() //nolint:errcheck // best-effort cleanup of the run's own page
+			go func() {
+				select {
+				case <-srv.Entered():
+				case <-ctx.Done():
+				}
+				_ = page.Remove()
+			}()
 		}
-		fmt.Fprintf(stdout, "Opened the dashboard in your browser: %s\n", apiURL) //nolint:errcheck // best-effort stdout
-		return nil
 	}
 
-	fmt.Fprintf(stdout, "The dashboard is served by the gc supervisor at %s\n", apiURL) //nolint:errcheck // best-effort stdout
+	<-ctx.Done()
+	fmt.Fprintln(stdout, "Dashboard stopped.") //nolint:errcheck // best-effort stdout
 	return nil
+}
+
+// openDashboardPage opens the browser on a page, in a folder only this
+// account can open, that forwards to entryURL, so the token is never in a
+// process's arguments. It returns the page so the caller can remove it, or nil
+// when the browser could not be opened; the printed address still works then.
+func openDashboardPage(entryURL string, stdout, stderr io.Writer) *dashboardproxy.OpenPage {
+	page, err := dashboardproxy.WriteOpenPage(os.TempDir(), entryURL)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc dashboard: %v\n", err)                            //nolint:errcheck // best-effort stderr
+		fmt.Fprintln(stdout, "Could not open a browser; open the address above.") //nolint:errcheck // best-effort stdout
+		return nil
+	}
+	if err := openDashboardURLHook(page.Path()); err != nil {
+		_ = page.Remove()
+		fmt.Fprintln(stdout, "Could not open a browser; open the address above.") //nolint:errcheck // best-effort stdout
+		return nil
+	}
+	return page
+}
+
+// dashboardUpstream is where the dashboard's proxy passes requests.
+type dashboardUpstream struct {
+	transport http.RoundTripper
+	base      string
+}
+
+// resolveDashboardUpstream picks where the proxy passes requests: the --api
+// address when given; otherwise the supervisor's API socket whenever the
+// supervisor runs and its socket is there, whatever legacy_tcp_listener says;
+// otherwise the TCP address of a running supervisor that has no socket yet
+// (one not restarted onto this version). The dashboard's page is the
+// supervisor's, so with no supervisor running there is nothing to serve.
+func resolveDashboardUpstream(apiURLOverride string) (dashboardUpstream, error) {
+	if override := strings.TrimSpace(apiURLOverride); override != "" {
+		return dashboardUpstream{transport: newDashboardTCPTransport(), base: strings.TrimRight(override, "/")}, nil
+	}
+	if supervisorAliveHook() != 0 {
+		if path := supervisorAPISocketPath(); apisocket.Present(path) {
+			return dashboardUpstream{transport: apisocket.Transport(path), base: apisocket.BaseURL}, nil
+		}
+	}
+	apiURL, err := resolveDashboardAPI("", nil, "")
+	if err != nil {
+		return dashboardUpstream{}, err
+	}
+	return dashboardUpstream{transport: newDashboardTCPTransport(), base: apiURL}, nil
+}
+
+// newDashboardTCPTransport is the transport for an API reached over TCP. It
+// sets no response timeout, so the dashboard's streams stay open.
+func newDashboardTCPTransport() http.RoundTripper {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return t
 }
 
 func resolveDashboardContext(warningWriter ...io.Writer) (cityPath string, cfg *config.City, err error) {

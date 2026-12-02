@@ -507,6 +507,7 @@ go_library(
         "//internal/convoy",
         "//internal/coordclass",
         "//internal/credentialprovider",
+        "//internal/dashboardproxy",
         "//internal/deps",
         "//internal/dispatch",
         "//internal/docgen",
@@ -839,6 +840,7 @@ go_test(
         "cmd_convoy_store_unavailable_test.go",
         "cmd_convoy_test.go",
         "cmd_costs_test.go",
+        "cmd_dashboard_proxy_test.go",
         "cmd_dashboard_test.go",
         "cmd_doctor_drift_test.go",
         "cmd_doctor_extract_test.go",
@@ -1605,6 +1607,7 @@ go_test(
         "//internal/agentutil",
         "//internal/api",
         "//internal/api/genclient",
+        "//internal/apisocket",
         "//internal/bazeltest",
         "//internal/bdflags",
         "//internal/beadmeta",
@@ -1738,11 +1741,7 @@ go_test(
         "@rules_go//go/platform:android": [
             "//internal/pathdurability",
         ],
-        "@rules_go//go/platform:darwin": [
-            "//internal/apisocket",
-        ],
         "@rules_go//go/platform:linux": [
-            "//internal/apisocket",
             "//internal/pathdurability",
         ],
         "//conditions:default": [],
