@@ -21,6 +21,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 	"github.com/pb33f/libopenapi"
 	openapivalidator "github.com/pb33f/libopenapi-validator"
 )
@@ -35,6 +36,13 @@ func TestGCLiveContract_BeadsAndEvents(t *testing.T) {
 	bin := buildGCBinary(t)
 
 	root := shortTempDir(t)
+	// The city is created with the builtin claude provider, whose mayor
+	// session is always on: stage an idle double first on PATH so the test
+	// never starts a real provider binary.
+	providerBinDir := filepath.Join(root, "bin")
+	if err := helpers.StageIdleProviderBinary(providerBinDir, "claude"); err != nil {
+		t.Fatalf("stage Claude provider double: %v", err)
+	}
 	gcHome := filepath.Join(root, "home")
 	runtimeDir := filepath.Join(root, "run")
 	for _, dir := range []string{gcHome, runtimeDir} {
@@ -50,6 +58,7 @@ func TestGCLiveContract_BeadsAndEvents(t *testing.T) {
 
 	baseURL := "http://127.0.0.1:" + strconv.Itoa(port)
 	env := append(integrationEnvFor(gcHome, runtimeDir, true), "GC_SESSION=subprocess")
+	env = replaceEnv(env, "PATH", prependPath(providerBinDir, parseEnvList(env)["PATH"]))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

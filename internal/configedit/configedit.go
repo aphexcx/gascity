@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -43,6 +44,12 @@ var (
 	// config (duplicate names, missing required fields, etc.). Maps to
 	// HTTP 400.
 	ErrValidation = errors.New("validation failed")
+
+	// ErrProviderNoCommand is returned when a provider create or update
+	// would leave the provider with no command line: its base is blank, does
+	// not resolve, or resolves to no command. Command lines come from the
+	// config file, not from a request. Maps to HTTP 422 naming the base.
+	ErrProviderNoCommand = errors.New("provider has no command line")
 
 	// ErrUnmodified signals that an [Editor.EditExpanded] callback
 	// completed successfully without mutating the raw config, and the
@@ -1291,17 +1298,58 @@ type ProviderUpdate struct {
 
 // CreateProvider adds a new city-level provider to the config.
 // Returns an error if a provider with the same name already exists.
+//
+// The new provider must resolve to a command line (see requireProviderCommand):
+// its base names where that comes from, so a blank base or one that resolves
+// to no command is refused with ErrProviderNoCommand.
 func (e *Editor) CreateProvider(name string, spec config.ProviderSpec) error {
-	return e.Edit(func(cfg *config.City) error {
+	return e.EditExpanded(func(cfg, expanded *config.City) error {
 		if cfg.Providers == nil {
 			cfg.Providers = make(map[string]config.ProviderSpec)
 		}
 		if _, exists := cfg.Providers[name]; exists {
 			return fmt.Errorf("%w: provider %q", ErrAlreadyExists, name)
 		}
+		if err := refuseBlankBase(name, spec.Base); err != nil {
+			return err
+		}
+		if err := requireProviderCommand(name, spec, expanded.Providers); err != nil {
+			return err
+		}
 		cfg.Providers[name] = spec
 		return nil
 	})
+}
+
+// refuseBlankBase refuses a base that a write sets to blank: a blank base opts
+// out of inheritance, and a provider written over the API has no command line
+// of its own to fall back on.
+func refuseBlankBase(name string, base *string) error {
+	if base != nil && strings.TrimSpace(*base) == "" {
+		return fmt.Errorf("%w: provider %q: base is blank", ErrProviderNoCommand, name)
+	}
+	return nil
+}
+
+// requireProviderCommand resolves the provider named name, with spec as its
+// written form, the way sessions resolve it (config.ResolveProvider over the
+// city's providers, PATH not consulted), and refuses a provider that resolves
+// to no command line.
+func requireProviderCommand(name string, spec config.ProviderSpec, providers map[string]config.ProviderSpec) error {
+	catalog := make(map[string]config.ProviderSpec, len(providers)+1)
+	for providerName, providerSpec := range providers {
+		catalog[providerName] = providerSpec
+	}
+	catalog[name] = spec
+	anyPath := func(string) (string, error) { return "", nil }
+	resolved, err := config.ResolveProvider(&config.Agent{Provider: name}, nil, catalog, anyPath)
+	if err != nil {
+		return fmt.Errorf("%w: provider %q: %w", ErrProviderNoCommand, name, err)
+	}
+	if strings.TrimSpace(resolved.Command) == "" {
+		return fmt.Errorf("%w: provider %q: its base resolves to no command", ErrProviderNoCommand, name)
+	}
+	return nil
 }
 
 // mergeStringMapInto additively merges src into dst, lazily allocating dst
@@ -1324,8 +1372,12 @@ func mergeStringMapInto(dst, src map[string]string) map[string]string {
 // UpdateProvider partially updates an existing city-level provider.
 // Returns an error if the provider is not found in the raw config
 // (builtin-only providers cannot be updated directly — use patches).
+//
+// The updated provider must still resolve to a command line: a base the
+// update sets to blank, or an update after which the provider resolves to no
+// command, is refused with ErrProviderNoCommand.
 func (e *Editor) UpdateProvider(name string, patch ProviderUpdate) error {
-	return e.Edit(func(cfg *config.City) error {
+	return e.EditExpanded(func(cfg, expanded *config.City) error {
 		if cfg.Providers == nil {
 			return fmt.Errorf("%w: provider %q", ErrNotFound, name)
 		}
@@ -1333,53 +1385,76 @@ func (e *Editor) UpdateProvider(name string, patch ProviderUpdate) error {
 		if !ok {
 			return fmt.Errorf("%w: provider %q", ErrNotFound, name)
 		}
-		if patch.DisplayName != nil {
-			spec.DisplayName = *patch.DisplayName
-		}
 		if patch.Base != nil {
-			// Outer non-nil: patch touches Base. Inner may be nil (clear
-			// to absent/inherit) or a pointer to a string ("" opt-out
-			// or concrete).
-			spec.Base = *patch.Base
+			if err := refuseBlankBase(name, *patch.Base); err != nil {
+				return err
+			}
 		}
-		if patch.Command != nil {
-			spec.Command = *patch.Command
+		// Check the provider as sessions will see it: the expanded entry
+		// (with any patches over it) under this update, or the raw entry
+		// when the provider is not in the expanded config.
+		updated := applyProviderUpdate(spec, patch)
+		resolvable := updated
+		if expandedSpec, ok := expanded.Providers[name]; ok {
+			resolvable = applyProviderUpdate(expandedSpec, patch)
 		}
-		if patch.ACPCommand != nil {
-			spec.ACPCommand = *patch.ACPCommand
+		if err := requireProviderCommand(name, resolvable, expanded.Providers); err != nil {
+			return err
 		}
-		if patch.Args != nil {
-			spec.Args = make([]string, len(patch.Args))
-			copy(spec.Args, patch.Args)
-		}
-		if patch.ACPArgs != nil {
-			spec.ACPArgs = make([]string, len(patch.ACPArgs))
-			copy(spec.ACPArgs, patch.ACPArgs)
-		}
-		if patch.ArgsAppend != nil {
-			spec.ArgsAppend = make([]string, len(patch.ArgsAppend))
-			copy(spec.ArgsAppend, patch.ArgsAppend)
-		}
-		if patch.PromptMode != nil {
-			spec.PromptMode = *patch.PromptMode
-		}
-		if patch.PromptFlag != nil {
-			spec.PromptFlag = *patch.PromptFlag
-		}
-		if patch.ReadyDelayMs != nil {
-			spec.ReadyDelayMs = *patch.ReadyDelayMs
-		}
-		spec.Env = mergeStringMapInto(spec.Env, patch.Env)
-		if patch.OptionsSchemaMerge != nil {
-			spec.OptionsSchemaMerge = *patch.OptionsSchemaMerge
-		}
-		if patch.OptionsSchema != nil {
-			spec.OptionsSchema = append([]config.ProviderOption(nil), patch.OptionsSchema...)
-		}
-		spec.OptionDefaults = mergeStringMapInto(spec.OptionDefaults, patch.OptionDefaults)
-		cfg.Providers[name] = spec
+		cfg.Providers[name] = updated
 		return nil
 	})
+}
+
+// applyProviderUpdate returns spec with patch applied: set fields replace,
+// slices are copied, and Env and OptionDefaults merge additively into copies,
+// so the caller's spec is never changed.
+func applyProviderUpdate(spec config.ProviderSpec, patch ProviderUpdate) config.ProviderSpec {
+	if patch.DisplayName != nil {
+		spec.DisplayName = *patch.DisplayName
+	}
+	if patch.Base != nil {
+		// Outer non-nil: patch touches Base. Inner may be nil (clear
+		// to absent/inherit) or a pointer to a string ("" opt-out
+		// or concrete).
+		spec.Base = *patch.Base
+	}
+	if patch.Command != nil {
+		spec.Command = *patch.Command
+	}
+	if patch.ACPCommand != nil {
+		spec.ACPCommand = *patch.ACPCommand
+	}
+	if patch.Args != nil {
+		spec.Args = make([]string, len(patch.Args))
+		copy(spec.Args, patch.Args)
+	}
+	if patch.ACPArgs != nil {
+		spec.ACPArgs = make([]string, len(patch.ACPArgs))
+		copy(spec.ACPArgs, patch.ACPArgs)
+	}
+	if patch.ArgsAppend != nil {
+		spec.ArgsAppend = make([]string, len(patch.ArgsAppend))
+		copy(spec.ArgsAppend, patch.ArgsAppend)
+	}
+	if patch.PromptMode != nil {
+		spec.PromptMode = *patch.PromptMode
+	}
+	if patch.PromptFlag != nil {
+		spec.PromptFlag = *patch.PromptFlag
+	}
+	if patch.ReadyDelayMs != nil {
+		spec.ReadyDelayMs = *patch.ReadyDelayMs
+	}
+	spec.Env = mergeStringMapInto(maps.Clone(spec.Env), patch.Env)
+	if patch.OptionsSchemaMerge != nil {
+		spec.OptionsSchemaMerge = *patch.OptionsSchemaMerge
+	}
+	if patch.OptionsSchema != nil {
+		spec.OptionsSchema = append([]config.ProviderOption(nil), patch.OptionsSchema...)
+	}
+	spec.OptionDefaults = mergeStringMapInto(maps.Clone(spec.OptionDefaults), patch.OptionDefaults)
+	return spec
 }
 
 // DeleteProvider removes a city-level provider from the config.

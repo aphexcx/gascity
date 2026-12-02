@@ -340,6 +340,62 @@ func TestAPIProviderCreateRequiresBase(t *testing.T) {
 	}
 }
 
+// A provider write over the API never leaves a provider without a command
+// line: a base that is blank, or one that resolves to no command, is refused
+// with a 422 naming body.base, and city.toml is unchanged. A good base still
+// creates.
+func TestAPIProviderWriteRefusesABaseWithNoCommand(t *testing.T) {
+	city := "/v0/city/" + charCityName
+	// "standalone" opts out of inheritance in the file and has no command;
+	// "bare" has neither a command nor a base.
+	withStandalone := commandLineFieldsCity + "\n[providers.standalone]\nbase = \"\"\n"
+	withBare := commandLineFieldsCity + "\n[providers.bare]\ndisplay_name = \"Bare\"\n"
+	for _, tc := range []struct {
+		name, cityToml, method, path, body string
+		want                               int
+	}{
+		{"create with a blank base", commandLineFieldsCity, http.MethodPost, city + "/providers", `{"name":"fresh","base":" "}`, http.StatusUnprocessableEntity},
+		{"update to an empty base", commandLineFieldsCity, http.MethodPatch, city + "/provider/custom", `{"base":""}`, http.StatusUnprocessableEntity},
+		{"update to a blank base", commandLineFieldsCity, http.MethodPatch, city + "/provider/custom", `{"base":" "}`, http.StatusUnprocessableEntity},
+		{"create on a base with no command", withStandalone, http.MethodPost, city + "/providers", `{"name":"fresh","base":"provider:standalone"}`, http.StatusUnprocessableEntity},
+		{"create on a base with no command and no base", withBare, http.MethodPost, city + "/providers", `{"name":"fresh","base":"provider:bare"}`, http.StatusUnprocessableEntity},
+		{"create with a good base", commandLineFieldsCity, http.MethodPost, city + "/providers", `{"name":"fresh","base":"builtin:claude"}`, http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCharCity(t, tc.cityToml, nil)
+			handler := newCommandLineFieldsHandler(t, h.cs)
+			tomlPath := filepath.Join(h.cityPath, "city.toml")
+			before, err := os.ReadFile(tomlPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			rec := serveAPIWrite(t, handler, tc.method, tc.path, tc.body)
+
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tc.want, rec.Body.String())
+			}
+			if tc.want != http.StatusUnprocessableEntity {
+				return
+			}
+			var problem apiProblem
+			if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+				t.Fatalf("decode problem body: %v; body=%s", err, rec.Body.String())
+			}
+			if !problem.namesBodyField("base") {
+				t.Fatalf("problem does not name body.base: %s", rec.Body.String())
+			}
+			after, err := os.ReadFile(tomlPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatalf("city.toml changed on a refused request:\nbefore:\n%s\nafter:\n%s", before, after)
+			}
+		})
+	}
+}
+
 func TestAPIProviderKeptFieldsCreateAndUpdate(t *testing.T) {
 	h := newCharCity(t, commandLineFieldsCity, nil)
 	handler := newCommandLineFieldsHandler(t, h.cs)

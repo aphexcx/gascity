@@ -2814,6 +2814,36 @@ env = { FROM_CONFIG = "1" }
 	}
 }
 
+// For the fields the request does carry, SetAgentPatch stays a replace: one
+// left out is cleared, while the fields from the file stay.
+func TestSetAgentPatch_UpdateClearsAnOwnedFieldLeftOut(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTOML(t, dir, minimalCity()+`
+[[patches.agent]]
+name = "mayor"
+provider = "claude"
+scope = "city"
+work_dir = "work"
+`)
+	ed := configedit.NewEditor(fsys.OSFS{}, path)
+
+	suspended := true
+	if err := ed.SetAgentPatch(config.AgentPatch{Name: "mayor", Suspended: &suspended}); err != nil {
+		t.Fatalf("SetAgentPatch: %v", err)
+	}
+
+	got := readTOML(t, path).Patches.Agents[0]
+	if got.Provider != nil || got.Scope != nil {
+		t.Fatalf("Provider = %v, Scope = %v, want both cleared: the request owns them and left them out", got.Provider, got.Scope)
+	}
+	if got.WorkDir == nil || *got.WorkDir != "work" {
+		t.Fatalf("WorkDir = %v, want work kept from the file", got.WorkDir)
+	}
+	if got.Suspended == nil || !*got.Suspended {
+		t.Fatalf("Suspended = %v, want true", got.Suspended)
+	}
+}
+
 func TestDeleteProviderPatch(t *testing.T) {
 	dir := t.TempDir()
 	path := writeTOML(t, dir, minimalCity())

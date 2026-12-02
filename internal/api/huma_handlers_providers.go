@@ -129,8 +129,10 @@ func (s *Server) humaHandleProviderGet(_ context.Context, input *ProviderGetInpu
 }
 
 // humaHandleProviderCreate is the Huma-typed handler for POST /v0/providers.
-// Name is required via struct tags on ProviderCreateInput; the command line is
-// inherited from the base, never taken from the request.
+// Name and base are required via struct tags on ProviderCreateInput. The
+// command line is inherited from the base, never taken from the request, so
+// the base must resolve to a command: a blank base or one that resolves to no
+// command is refused with a 422 naming body.base.
 func (s *Server) humaHandleProviderCreate(_ context.Context, input *ProviderCreateInput) (*ProviderCreatedOutput, error) {
 	// Idempotency: create at most once per Idempotency-Key. The cached value is
 	// the provider name; the response body is rebuilt from it on replay.
