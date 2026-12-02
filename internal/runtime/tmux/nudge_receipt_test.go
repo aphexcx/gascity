@@ -178,6 +178,11 @@ func TestNudgeDeliveryPreservesUncertainDraft(t *testing.T) {
 							switch {
 							case slices.Contains(args, "show-environment") && args[len(args)-1] == "GC_PROVIDER":
 								return "GC_PROVIDER=claude", nil
+							case busyAfter && submits > 0 && slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "capture-pane -p -e -J "):
+								// The paste changed hands after the capture that
+								// confirmed the submit, so tmux answers the later
+								// conditional read of the line with its alternative.
+								return "draft-ownership-changed", nil
 							case slices.Contains(args, "capture-pane") || (slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "capture-pane ")):
 								pane := "────\n❯ " + strings.ReplaceAll(tt.draft, "\n", "\n  ") + "\n────"
 								if busyAfter && submits > 0 {
@@ -349,17 +354,22 @@ func TestNudgeDeliveryPreservesUncertainDraft(t *testing.T) {
 				return len(text), nil
 			})
 			if i == 0 {
-				if err != nil || delivery.Submit != runtime.NudgeSubmitUnverified {
-					t.Errorf("delivery %d = %+v, %v; want unverified without a replay signal", i, delivery, err)
+				// The paste is read still sitting in the line after a second
+				// submit: never a delivery, and the caller's signal is a retry
+				// that resumes this draft, not a second paste.
+				if err != nil || delivery.Submit != runtime.NudgeSubmitNotSubmitted || !errors.Is(delivery.UnconfirmedSubmitError(t.Name()), runtime.ErrNudgeNotSubmitted) {
+					t.Errorf("delivery %d = %+v, %v; want not submitted", i, delivery, err)
 				}
-			} else if !errors.Is(err, ErrNudgeDraftDeferred) || delivery.Landed() {
+				continue
+			}
+			if !errors.Is(err, ErrNudgeDraftDeferred) || delivery.Landed() {
 				t.Errorf("delivery %d = %+v, %v; different input must wait for the preserved draft", i, delivery, err)
 			}
 			if err := delivery.UnconfirmedSubmitError(t.Name()); err != nil {
-				t.Errorf("unverified input licensed a replay: %v", err)
+				t.Errorf("held input licensed a replay: %v", err)
 			}
 		}
-		if draft, enters := pane.draft, pane.enters; draft != "input-0" || pastes != 1 || enters != 1 || clears != 0 {
+		if draft, enters := pane.draft, pane.enters; draft != "input-0" || pastes != 1 || enters != 2 || clears != 0 {
 			t.Errorf("draft=%q pastes=%d enters=%d clears=%d; uncertain input must survive exactly once", draft, pastes, enters, clears)
 		}
 	})
@@ -838,7 +848,8 @@ func TestNudgeDeliveredVouchesForARealDelivery(t *testing.T) {
 // confirmed.
 //
 // The composer starts empty and retains the pasted message. No busy marker is
-// rendered, so the submit stays unconfirmed and later calls retry the draft.
+// rendered and the paste is read still sitting in the line, so the delivery is
+// not submitted and later calls retry the draft.
 func claudeNeverBusyExecutor(message string) *fakeExecutor {
 	pane := &recoveryPane{options: map[string]string{}, loseEnter: true}
 	pane.onPaste = func() { pane.draft += message }
@@ -888,9 +899,9 @@ func TestNudgeDeliveredVouchesForAPasteWhoseSubmitWasNeverConfirmed(t *testing.T
 	if delivery.Bytes != len(message) {
 		t.Fatalf("NudgeDelivered() Bytes = %d, want %d (what was actually pasted)", delivery.Bytes, len(message))
 	}
-	if delivery.Submit != runtime.NudgeSubmitUnconfirmed {
-		t.Fatalf("NudgeDelivered() Submit = %q, want %q: the pane never went busy, so the submit is unconfirmed, not confirmed",
-			delivery.Submit, runtime.NudgeSubmitUnconfirmed)
+	if delivery.Submit != runtime.NudgeSubmitNotSubmitted {
+		t.Fatalf("NudgeDelivered() Submit = %q, want %q: the pane never went busy and the paste was read still in the line",
+			delivery.Submit, runtime.NudgeSubmitNotSubmitted)
 	}
 }
 
@@ -955,8 +966,8 @@ func TestNudgeDeliveredVouchesForAPasteWhoseSubmitEnterWasRefused(t *testing.T) 
 	if !delivery.Delivered || delivery.Bytes != len(message) {
 		t.Fatalf("NudgeDelivered() = %+v, want Delivered with Bytes=%d", delivery, len(message))
 	}
-	if delivery.Submit != runtime.NudgeSubmitUnconfirmed {
-		t.Fatalf("NudgeDelivered() Submit = %q, want %q: the submit never reached tmux, so it is unconfirmed", delivery.Submit, runtime.NudgeSubmitUnconfirmed)
+	if delivery.Submit != runtime.NudgeSubmitNotSubmitted {
+		t.Fatalf("NudgeDelivered() Submit = %q, want %q: the submit never reached tmux and the paste was read still in the line", delivery.Submit, runtime.NudgeSubmitNotSubmitted)
 	}
 
 	// The retrying callers keep their signal for the same shape.

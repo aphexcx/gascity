@@ -41,6 +41,15 @@ const (
 	// but its submit can no longer be attributed to this payload. This is a
 	// terminal outcome: consumers must record the loss and never replay it.
 	NudgeSubmitOwnershipLost NudgeSubmit = "ownership_lost"
+	// NudgeSubmitNotSubmitted means the runtime READ its own paste still
+	// sitting unchanged in the input line after its bounded submits, or sent
+	// no submit because it could not recognize how the pane shows the paste.
+	// Unlike unconfirmed, which is an absence of evidence, this is evidence
+	// that the agent has not taken the message. It is never a delivery: a
+	// consumer surfaces it and does not redeliver, because one submit on the
+	// pane sends the paste that is already there. It always travels with
+	// [ErrNudgeNotSubmitted].
+	NudgeSubmitNotSubmitted NudgeSubmit = "not_submitted"
 )
 
 // ErrNudgeSubmitUnconfirmed is the retry signal for callers that have no
@@ -58,6 +67,13 @@ const (
 // [NudgeDelivery.UnconfirmedSubmitError] for the one place the translation
 // is made.
 var ErrNudgeSubmitUnconfirmed = errors.New("nudge: payload delivered to tmux but submit not confirmed")
+
+// ErrNudgeNotSubmitted reports a paste the runtime read still sitting in the
+// input line ([NudgeSubmitNotSubmitted]). It wraps
+// [ErrNudgeSubmitUnconfirmed] so every retry-capable caller keeps its signal:
+// a retry of the same payload finds the owned draft and sends a submit, never
+// a second paste. A caller that carries evidence reads the verdict instead.
+var ErrNudgeNotSubmitted = fmt.Errorf("%w: the payload is still in the input line", ErrNudgeSubmitUnconfirmed)
 
 // ErrNudgeDraftUnowned means a preserved draft lacks evidence tying it to the
 // pending payload. A queue must bound these deferrals and surface exhaustion.
@@ -146,8 +162,9 @@ func (d NudgeDelivery) Landed() bool {
 // UnconfirmedSubmitError is the ONE translation from delivery evidence to
 // the error that callers without an evidence channel rely on:
 // [ErrNudgeSubmitUnconfirmed] when the payload landed ([Landed]) but the submit
-// is unconfirmed, or terminal [ErrNudgeDraftOwnershipLost] when ownership was
-// lost before acceptance. Only the former permits a retry. tmux's NudgeSession/NudgeNow
+// is unconfirmed, [ErrNudgeNotSubmitted] when the runtime read the payload
+// still sitting in the input line, or terminal [ErrNudgeDraftOwnershipLost]
+// when ownership was lost before acceptance. Only the last forbids a retry. tmux's NudgeSession/NudgeNow
 // wrappers apply it on the way out, and every consumer that acks, commits,
 // or reports success on a delivery applies it before doing so.
 //
@@ -157,6 +174,9 @@ func (d NudgeDelivery) Landed() bool {
 func (d NudgeDelivery) UnconfirmedSubmitError(target string) error {
 	if d.Submit == NudgeSubmitOwnershipLost {
 		return fmt.Errorf("%w: session %q", ErrNudgeDraftOwnershipLost, target)
+	}
+	if d.Landed() && d.Submit == NudgeSubmitNotSubmitted {
+		return fmt.Errorf("%w: session %q", ErrNudgeNotSubmitted, target)
 	}
 	if d.Landed() && d.Submit == NudgeSubmitUnconfirmed {
 		return fmt.Errorf("%w: session %q", ErrNudgeSubmitUnconfirmed, target)

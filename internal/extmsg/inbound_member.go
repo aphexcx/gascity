@@ -38,6 +38,10 @@ type InboundMemberOutcome struct {
 	DeliveredBytes int
 	Reason         string
 	Held           *runtime.NudgeHeld
+	// NotSubmitted marks a payload the runtime read still sitting in the
+	// member's input line. The caller announces it; see
+	// [events.ExtMsgInboundNotSubmitted].
+	NotSubmitted bool
 }
 
 // ClassifyInboundMember is the ONLY place a member's send result becomes a
@@ -68,6 +72,7 @@ type InboundMemberOutcome struct {
 //	landed, runtime did not vouch (Submit == "")       → delivered, expected bytes (pre-receipt reading);
 //	                                                     pending if the send path also errored
 //	landed, ownership lost before confirmation       → pending, its bytes (terminal hold; never replay)
+//	landed, read still sitting in the input line     → pending, its bytes (terminal hold; announced; one submit on the pane sends it)
 //	landed, vouched, 0 < bytes < expected              → partial, its bytes (truncated; whatever Delivered says)
 //	landed, vouched, bytes > expected                  → pending, its bytes (contradiction; hold)
 //	landed, vouched, no bytes (Delivered flag only)    → pending, 0 bytes (contradiction; hold)
@@ -132,6 +137,15 @@ func ClassifyInboundMember(e InboundMemberEvidence) InboundMemberOutcome {
 	if e.Submit == runtime.NudgeSubmitOwnershipLost {
 		out := hold(max(e.Bytes, 0), "draft ownership lost before confirmation; terminal outcome, do not redeliver")
 		out.Terminal = true
+		return out
+	}
+
+	if e.Submit == runtime.NudgeSubmitNotSubmitted {
+		// The runtime read the payload still sitting in the input line. It is
+		// in the terminal, so a redelivery would paste a second copy, and no
+		// wait will submit it: the hold is terminal and the row says what does.
+		out := hold(max(e.Bytes, 0), "pasted into the input line but not submitted: the runtime read it still sitting there; one Enter on the session's pane submits it, do not redeliver")
+		out.Terminal, out.NotSubmitted = true, true
 		return out
 	}
 

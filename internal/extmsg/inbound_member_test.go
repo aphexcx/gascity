@@ -215,6 +215,22 @@ func TestClassifyInboundMemberTable(t *testing.T) {
 			reason:   "draft ownership lost before confirmation; terminal outcome, do not redeliver; send path errored: " + sendErr.Error(),
 		},
 		{
+			name:     "pasted whole but read still sitting in the input line: never delivered, a terminal hold with a reason an operator can act on",
+			evidence: InboundMemberEvidence{ExpectedBytes: expected, NudgeDelivery: evidence(true, expected, runtime.NudgeSubmitNotSubmitted), Err: runtime.ErrNudgeNotSubmitted},
+			status:   InboundDeliveryPending,
+			terminal: true,
+			bytes:    expected,
+			reason:   "pasted into the input line but not submitted",
+		},
+		{
+			name:     "not submitted, and the send path dropped its error: the verdict alone still refuses delivered",
+			evidence: InboundMemberEvidence{ExpectedBytes: expected, NudgeDelivery: evidence(true, expected, runtime.NudgeSubmitNotSubmitted)},
+			status:   InboundDeliveryPending,
+			terminal: true,
+			bytes:    expected,
+			reason:   "one Enter on the session's pane submits it",
+		},
+		{
 			name:     "unknown submit state from a newer runtime: landed, so hold rather than guess",
 			evidence: InboundMemberEvidence{ExpectedBytes: expected, NudgeDelivery: evidence(true, expected, runtime.NudgeSubmit("queued"))},
 			status:   InboundDeliveryPending,
@@ -257,7 +273,7 @@ func TestClassifyInboundMemberNeverSaysFailedForALandedPayload(t *testing.T) {
 	sendErr := errors.New("boom")
 	for _, delivered := range []bool{true, false} {
 		for _, submit := range []runtime.NudgeSubmit{
-			"", runtime.NudgeSubmitConfirmed, runtime.NudgeSubmitUnconfirmed, runtime.NudgeSubmitUnverified, "something-new",
+			"", runtime.NudgeSubmitConfirmed, runtime.NudgeSubmitUnconfirmed, runtime.NudgeSubmitUnverified, runtime.NudgeSubmitNotSubmitted, "something-new",
 		} {
 			for _, bytes := range []int{0, 1, 41, 1214, 1215, 1216} {
 				for _, err := range []error{nil, sendErr} {
@@ -274,6 +290,10 @@ func TestClassifyInboundMemberNeverSaysFailedForALandedPayload(t *testing.T) {
 					if !e.Landed() && got.Status != InboundDeliveryFailed {
 						t.Fatalf("delivered=%v submit=%q bytes=%d err=%v classified as %s although nothing landed: %+v",
 							delivered, submit, bytes, err, got.Status, got)
+					}
+					if submit == runtime.NudgeSubmitNotSubmitted && e.Landed() && (got.Status != InboundDeliveryPending || !got.Terminal || !got.NotSubmitted) {
+						t.Fatalf("delivered=%v bytes=%d err=%v: a paste read still sitting in the line classified as %s terminal=%t: %+v",
+							delivered, bytes, err, got.Status, got.Terminal, got)
 					}
 					if err != nil && got.Status == InboundDeliveryDelivered {
 						t.Fatalf("delivered=%v submit=%q bytes=%d with a send error classified as delivered: an errored send is never a clean delivery claim: %+v",

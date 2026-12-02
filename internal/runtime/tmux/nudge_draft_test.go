@@ -238,7 +238,7 @@ func TestClaudePastedTabMatchesLikeFourTypedSpaces(t *testing.T) {
 
 // TestNudgeHoldsDraftThatMisrendersPastedTab keeps Enter back when the
 // composer shows neither Claude Code's four spaces nor the terminal tab stop
-// for every tab of the payload.
+// for every tab of the payload, and reports the paste as not submitted.
 func TestNudgeHoldsDraftThatMisrendersPastedTab(t *testing.T) {
 	for _, tc := range []struct{ name, message, rendered string }{
 		{"five spaces", "one\tcopy", "one     copy"},
@@ -250,7 +250,7 @@ func TestNudgeHoldsDraftThatMisrendersPastedTab(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				tm, pane := newClaudeTabPane(t, "")
 				d, err := tm.nudgeSessionDeliveryWith(t.Name(), tc.message, pane.paste(tc.rendered))
-				if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed || pane.enters != 0 || len(pane.submitted) != 0 {
+				if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted || pane.enters != 0 || len(pane.submitted) != 0 {
 					t.Fatalf("delivery=%+v err=%v Enters=%d submitted=%q", d, err, pane.enters, pane.submitted)
 				}
 			})
@@ -284,7 +284,7 @@ func TestNudgeRetrySubmitsPastedTabDraftOnce(t *testing.T) {
 			return pane.paste(rendered)(target, text, delay)
 		}
 		pane.loseEnter = true
-		if d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", paste); err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed || pane.enters == 0 {
+		if d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", paste); err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted || pane.enters == 0 {
 			t.Fatalf("lost Enter: delivery=%+v err=%v Enters=%d", d, err, pane.enters)
 		}
 		pane.loseEnter = false

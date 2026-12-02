@@ -128,21 +128,31 @@ func normalizedNudgeDigest(message string) string {
 }
 
 // waitForNudgeDraftRendering leaves a third of the remaining lock budget for
-// confirmation and I/O after observing a Claude paste.
-func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lockDeadline time.Time) (string, error) {
+// confirmation and I/O after observing a Claude paste. lineReadEmpty says the
+// input line was read as empty just before this paste.
+func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lineReadEmpty bool, lockDeadline time.Time) (string, error) {
 	ctx, cancel := context.WithDeadline(context.Background(), lockDeadline)
 	defer cancel()
 	remaining := time.Until(lockDeadline)
 	budget := min(20*time.Second, remaining/3*2)
 	if budget <= 0 {
-		return t.recordNudgeDraftRendering(ctx, target, message, prefix, true)
+		return t.recordNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
 	}
 	ctx, stop := context.WithTimeout(ctx, budget)
 	defer stop()
+	var unrecognizedSince time.Time
 	for {
-		recorded, err := t.recordNudgeDraftRendering(ctx, target, message, prefix, true)
+		recorded, err := t.recordNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
 		if recorded != "" || errors.Is(err, ErrNudgeDraftDeferred) {
 			return recorded, err
+		}
+		switch {
+		case !errors.Is(err, errNudgeRenderingUnrecognized):
+			unrecognizedSince = time.Time{}
+		case unrecognizedSince.IsZero():
+			unrecognizedSince = time.Now()
+		case time.Since(unrecognizedSince) >= nudgeUnrecognizedRenderingGrace:
+			return "", err
 		}
 		select {
 		case <-ctx.Done():
@@ -154,7 +164,15 @@ func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lockDe
 
 // recordNudgeDraftRendering binds recovery to what the completed paste actually
 // displayed. An opaque placeholder needs its counter as well as its line count.
-func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, prefix string, claude bool) (string, error) {
+//
+// The line count is Claude Code's own, and the nudge's model of it can be
+// wrong (it was for carriage returns). So a lone placeholder is taken as this
+// nudge's paste whatever its count when nothing else can have put it there:
+// the line was read as empty before the paste (lineReadEmpty), the paste's
+// ownership mark is intact, and no client is attached. The last two are
+// checked again, with the recording, in one tmux command below. Where any of
+// the three does not hold, the count must match as before.
+func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, prefix string, claude, lineReadEmpty bool) (string, error) {
 	shape, err := t.runCtx(ctx, "show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
 	if err != nil {
 		return "", err
@@ -185,7 +203,8 @@ func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, p
 	if !observed || draft == "" {
 		return "", nil
 	}
-	collapsed := collapsedNudgeDraftMatches(draft, message)
+	collapsed := collapsedNudgeDraftMatches(draft, message) ||
+		(claude && lineReadEmpty && !attachedStage && claudeCollapsedPaste.MatchString(draft))
 	if !collapsed && !reading.matches(message, 0) {
 		widthText, err := t.runCtx(ctx, "display-message", "-p", "-t", exactPaneTarget(target), "#{pane_width}")
 		if err != nil {
@@ -196,7 +215,7 @@ func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, p
 			return "", fmt.Errorf("invalid pasted composer width %q", widthText)
 		}
 		if !reading.matches(message, width-2) {
-			return "", fmt.Errorf("pasted composer does not match the payload")
+			return "", errNudgeRenderingUnrecognized
 		}
 	}
 	if attachedStage {
@@ -343,13 +362,27 @@ type composerReading struct {
 // replaces every tab with four spaces, whatever the column.
 const claudePastedTab = "    "
 
+// claudePastedLineBreaks rewrites message the way it reaches Claude Code's
+// input: tmux turns every line feed of a paste into a carriage return, and
+// Claude Code breaks the line at each carriage return it reads. A carriage
+// return of the payload's own is therefore one more line, and CRLF is two.
+var claudePastedLineBreaks = strings.NewReplacer("\r\n", "\n\n", "\r", "\n")
+
 // matches reports whether the composer shows message. A Claude reading also
-// accepts each tab shown as Claude Code's four spaces, wherever those spaces
-// typed would match.
+// accepts each carriage return shown as a line break and each tab shown as
+// Claude Code's four spaces, wherever those spaces typed would match.
 func (r composerReading) matches(message string, width int) bool {
-	return r.shows(message, width) ||
-		(r.inputColumn >= 0 && strings.Contains(message, "\t") &&
-			r.shows(strings.ReplaceAll(message, "\t", claudePastedTab), width))
+	if r.shows(message, width) {
+		return true
+	}
+	if r.inputColumn < 0 {
+		return false
+	}
+	shown := claudePastedLineBreaks.Replace(message)
+	if shown != message && r.shows(shown, width) {
+		return true
+	}
+	return strings.Contains(shown, "\t") && r.shows(strings.ReplaceAll(shown, "\t", claudePastedTab), width)
 }
 
 // shows compares the trimmed rows and, for a Claude reading, the literal rows
@@ -562,6 +595,7 @@ var claudeCollapsedPaste = regexp.MustCompile(`^\[Pasted text #[1-9][0-9]*(?: \+
 
 // collapsedNudgeDraftMatches checks the renderer's line-count evidence only;
 // callers still need full-paste provenance and uninterrupted detached ownership.
+// The count is of line breaks as Claude Code reads them (claudePastedLineBreaks).
 func collapsedNudgeDraftMatches(draft, message string) bool {
 	match := claudeCollapsedPaste.FindStringSubmatch(draft)
 	if match == nil {
@@ -575,7 +609,7 @@ func collapsedNudgeDraftMatches(draft, message string) bool {
 			return false
 		}
 	}
-	return lines == strings.Count(message, "\n")
+	return lines == strings.Count(claudePastedLineBreaks.Replace(message), "\n")
 }
 
 func codexComposerFooter(line string) bool {
