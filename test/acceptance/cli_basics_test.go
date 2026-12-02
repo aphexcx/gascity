@@ -128,14 +128,13 @@ func TestRestart_NotInitialized_ReturnsError(t *testing.T) {
 }
 
 // TestDashboard_HelpFlag verifies that gc dashboard --help remains available
-// now that bare gc dashboard prints where the supervisor serves the dashboard
-// instead of starting a static server.
+// and lists "serve" as the second name for the same command.
 func TestDashboard_HelpFlag(t *testing.T) {
 	out, err := helpers.RunGC(testEnv, "", "dashboard", "--help")
 	if err != nil {
 		t.Fatalf("gc dashboard --help failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "Print where the web dashboard is served") {
+	if !strings.Contains(out, "Serve the web dashboard on a local port (same as gc dashboard)") {
 		t.Fatalf("dashboard help missing serve description:\n%s", out)
 	}
 }
