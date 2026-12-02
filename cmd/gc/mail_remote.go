@@ -304,11 +304,7 @@ func cmdMailReplyRemote(c *api.Client, target *remoteTarget, args []string, subj
 	if len(args) < 1 {
 		return mailReplyError("invalid_arguments", fmt.Errorf("missing message ID"), jsonOut, stdout, stderr)
 	}
-	body := message
-	if body == "" && len(args) > 1 {
-		body = strings.Join(args[1:], " ")
-	}
-	return sendRemoteReply(c, target, events.Discard, args[0], "", remoteMailSender(""), subject, body, notify, jsonOut, stdout, stderr)
+	return sendRemoteReply(c, target, events.Discard, args[0], "", remoteMailSender(""), subject, mailReplyBody(args, message), notify, jsonOut, stdout, stderr)
 }
 
 func sendRemoteReply(c *api.Client, target *remoteTarget, rec events.Recorder, id, recipient, sender, subject, body string, notify, jsonOut bool, stdout, stderr io.Writer) int {

@@ -1,0 +1,92 @@
+# Mail and standard input: gc never drops a body given on standard input
+# without a word, and never stores an empty reply.
+#
+# The *-heredoc.sh scripts below are the exact lines an agent wrote: a
+# here-document and no -m. gc reads standard input only with -m -, so it
+# refuses those lines and stores nothing. The *-dash-m.sh scripts put -m - on
+# the same lines, and the here-document becomes the body. Running them through
+# sh gives each gc process the here-document exactly as a shell builds it.
+
+env GC_BEADS=file
+env GC_DOLT=skip
+env GC_SESSION=fake
+
+exec gc init $WORK/bright-lights
+cd $WORK/bright-lights
+
+env GC_ALIAS=mayor
+exec gc mail send human 'Can you answer?'
+stdout 'Sent message gc-1 to human'
+env GC_ALIAS=
+
+# gc mail reply <id> 2>&1 <<'EOF' ... EOF: refused, nothing stored.
+! exec sh $WORK/reply-heredoc.sh gc-1
+stdout 'gc mail reply: .*standard input.*-m -.*nothing sent'
+! stdout 'Replied to'
+
+# The same here-document under send, to a mail ID (the incident's first try)
+# and to a real recipient with a subject: refused, nothing stored.
+! exec sh $WORK/send-heredoc.sh gc-1
+stdout 'gc mail send: .*standard input.*-m -.*nothing sent'
+! exec sh $WORK/send-heredoc.sh mayor
+stdout 'gc mail send: .*standard input.*-m -.*nothing sent'
+
+exec gc mail inbox mayor
+stdout 'No unread messages for mayor'
+
+# A reply with no body is refused, not stored empty.
+! exec gc mail reply gc-1
+stderr 'gc mail reply: the reply has no body; nothing sent'
+! exec gc mail reply gc-1 -m ''
+stderr 'gc mail reply: the reply has no body; nothing sent'
+
+exec gc mail inbox mayor
+stdout 'No unread messages for mayor'
+
+# -m - reads the here-document as the body.
+exec sh $WORK/reply-dash-m.sh gc-1
+stdout 'Replied to gc-1 — sent message gc-2 to mayor'
+exec gc mail read gc-2
+stdout 'Body:     three lines'
+stdout '^of reply$'
+stdout '^text$'
+
+exec sh $WORK/send-dash-m.sh mayor
+stdout 'Sent message gc-3 to mayor'
+exec gc mail read gc-3
+stdout 'Subject:  Status'
+stdout 'Body:     three lines'
+stdout '^text$'
+
+# The documented forms keep working.
+exec gc mail reply gc-1 -m 'one line answer'
+stdout 'Replied to gc-1 — sent message gc-4 to mayor'
+exec gc mail reply gc-1 words after the id
+stdout 'Replied to gc-1 — sent message gc-5 to mayor'
+exec gc mail send mayor -s 'Build is green'
+stdout 'Sent message gc-6 to mayor'
+
+-- reply-heredoc.sh --
+gc mail reply "$1" 2>&1 <<'EOF'
+three lines
+of reply
+text
+EOF
+-- send-heredoc.sh --
+gc mail send "$1" --subject "Re: Can you answer?" 2>&1 <<'EOF'
+three lines
+of reply
+text
+EOF
+-- reply-dash-m.sh --
+gc mail reply "$1" -m - 2>&1 <<'EOF'
+three lines
+of reply
+text
+EOF
+-- send-dash-m.sh --
+gc mail send "$1" -s Status -m - 2>&1 <<'EOF'
+three lines
+of reply
+text
+EOF
