@@ -4,6 +4,7 @@ go_library(
     name = "fsys",
     srcs = [
         "atomic.go",
+        "change_time.go",
         "fake.go",
         "fsys.go",
         "read_regular_unix.go",
@@ -56,6 +57,7 @@ go_test(
     srcs = [
         "atomic_internal_test.go",
         "atomic_test.go",
+        "change_time_test.go",
         "conformance_test.go",
         "fake_test.go",
         "read_regular_unix_internal_test.go",

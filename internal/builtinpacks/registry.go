@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -358,119 +359,130 @@ func ValidateHistoricalSyntheticRepo(dir string) (bool, error) {
 // for the current binary content and the source's canonical pin commit without
 // walking the materialized file set. It is the resolution-path variant: callers
 // on the hot pack-resolution path use it to gate cache hits cheaply. Full
-// file-set and file-content integrity is verified only by ValidateSyntheticRepo.
+// file-set and file-content integrity is verified only by ValidateSyntheticRepo
+// and ValidateSyntheticRepoStamped.
 func ValidateSyntheticRepoFast(dir, repository, commit string) error {
-	info, err := os.Lstat(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("missing bundled pack cache marker")
-		}
-		return fmt.Errorf("checking bundled pack cache root: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("bundled pack cache root %q is a symlink", dir)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("bundled pack cache root %q is not a directory", dir)
-	}
-	data, err := os.ReadFile(filepath.Join(dir, syntheticMarkerFile))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("missing bundled pack cache marker")
-		}
-		return fmt.Errorf("reading bundled pack cache marker: %w", err)
-	}
-	var marker syntheticMarker
-	if _, err := toml.Decode(string(data), &marker); err != nil {
-		return fmt.Errorf("parsing bundled pack cache marker: %w", err)
-	}
-	if !KnownRepository(repository) {
-		// This variant never consults the layout set at all, so an unknown
-		// repository would be accepted on the marker fields alone. Rejecting it
-		// keeps the fast path a strict prefilter: it must never admit a cache
-		// that ValidateSyntheticRepo would reject.
-		return fmt.Errorf("unknown bundled pack repository %q", repository)
-	}
-	if marker.Schema != syntheticMarkerSchema {
-		return fmt.Errorf("unsupported bundled pack cache marker schema %d", marker.Schema)
-	}
-	// The caller supplies the repository it resolved this cache directory for,
-	// exactly as it supplies the commit. Trusting the marker's own value instead
-	// would leave a cache materialized for the wrong repository validating
-	// cleanly and then failing later at import resolution.
-	if marker.Repository != repository {
-		return fmt.Errorf("bundled pack cache repository %q does not match %q", marker.Repository, repository)
-	}
-	if !gitutil.SameCommit(marker.Commit, commit) {
-		return fmt.Errorf("bundled pack cache commit %q does not match %q", marker.Commit, commit)
-	}
-	wantHash, err := syntheticContentHashOnce()
-	if err != nil {
-		return err
-	}
-	if marker.ContentHash != wantHash {
-		return fmt.Errorf("bundled pack cache content hash %q does not match current binary %q", marker.ContentHash, wantHash)
-	}
-	return nil
+	_, err := checkSyntheticMarker(dir, repository, commit)
+	return err
 }
 
 // ValidateSyntheticRepo verifies that dir is a synthetic bundled-pack cache
 // created for the current binary content and the source's canonical pin
 // commit (the only commit production callers materialize).
+//
+// It always runs the full check: a walk of the whole tree against the allowed
+// file set, and a mode check and byte compare of every expected file. It is the
+// variant for repair and inspection, which must not take an earlier verdict's
+// word. A passing check records a verdict that ValidateSyntheticRepoStamped
+// reuses; a failing one withdraws any verdict recorded for dir.
 func ValidateSyntheticRepo(dir, repository, commit string) error {
+	return validateSyntheticRepo(dir, repository, commit, false)
+}
+
+// ValidateSyntheticRepoStamped verifies dir exactly as ValidateSyntheticRepo
+// does, but skips the full check while the tree's stat stamp still matches the
+// one a passing full check recorded, in this process or (where the platform
+// gives a change time) in an earlier one, through a receipt beside dir.
+//
+// It is the variant for the read path, which asks this question in every
+// process and several times in one. The marker checks run every time. The stamp
+// lstats every expected file and directory and reads no directory and no file
+// content, and any edit, chmod, deletion, or added entry moves it; see
+// syntheticTreeReceipt.
+func ValidateSyntheticRepoStamped(dir, repository, commit string) error {
+	return validateSyntheticRepo(dir, repository, commit, true)
+}
+
+func validateSyntheticRepo(dir, repository, commit string, reuseVerdict bool) error {
+	marker, err := checkSyntheticMarker(dir, repository, commit)
+	if err != nil {
+		return err
+	}
+	// The stamp is taken before the tree is read. A write racing the full check
+	// can then only leave a stamp that no longer matches the tree, which costs
+	// one more full check; it can never make a stamp vouch for bytes the check
+	// did not see.
+	receipt, durable, stampErr := syntheticTreeReceipt(dir, repository, marker)
+	if reuseVerdict && stampErr == nil && syntheticRepoVerified(dir, receipt, durable) {
+		return nil
+	}
+	syntheticRepoFullChecks.Add(1)
+	if err := validateSyntheticRepoTree(dir, repository); err != nil {
+		if revokeErr := revokeSyntheticVerification(dir); revokeErr != nil {
+			return errors.Join(err, revokeErr)
+		}
+		return err
+	}
+	if stampErr == nil {
+		recordSyntheticVerification(dir, receipt, durable)
+	}
+	return nil
+}
+
+// checkSyntheticMarker verifies dir's root and marker: a real directory whose
+// marker names the caller's repository and commit and the running binary's
+// content hash. It reads the marker and nothing else in the tree.
+func checkSyntheticMarker(dir, repository, commit string) (syntheticMarker, error) {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return fmt.Errorf("missing bundled pack cache marker")
+			return syntheticMarker{}, fmt.Errorf("missing bundled pack cache marker")
 		}
-		return fmt.Errorf("checking bundled pack cache root: %w", err)
+		return syntheticMarker{}, fmt.Errorf("checking bundled pack cache root: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("bundled pack cache root %q is a symlink", dir)
+		return syntheticMarker{}, fmt.Errorf("bundled pack cache root %q is a symlink", dir)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("bundled pack cache root %q is not a directory", dir)
+		return syntheticMarker{}, fmt.Errorf("bundled pack cache root %q is not a directory", dir)
 	}
-
 	data, err := os.ReadFile(filepath.Join(dir, syntheticMarkerFile))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return fmt.Errorf("missing bundled pack cache marker")
+			return syntheticMarker{}, fmt.Errorf("missing bundled pack cache marker")
 		}
-		return fmt.Errorf("reading bundled pack cache marker: %w", err)
+		return syntheticMarker{}, fmt.Errorf("reading bundled pack cache marker: %w", err)
 	}
 	var marker syntheticMarker
 	if _, err := toml.Decode(string(data), &marker); err != nil {
-		return fmt.Errorf("parsing bundled pack cache marker: %w", err)
+		return syntheticMarker{}, fmt.Errorf("parsing bundled pack cache marker: %w", err)
 	}
 	if !KnownRepository(repository) {
-		// Without this an unknown repository collapses the layout set to empty,
-		// so the allowed-path set is just the marker and the per-pack compare
-		// loop never runs — a directory holding nothing but a well-formed marker
-		// would validate. MaterializeSyntheticRepo has always rejected this on
-		// the write side; the read side must match.
-		return fmt.Errorf("unknown bundled pack repository %q", repository)
+		// The fast variant never consults the layout set, so an unknown
+		// repository would be accepted on the marker fields alone; and for the
+		// full check it collapses the layout set to empty, so the allowed-path
+		// set is just the marker and the per-pack compare loop never runs — a
+		// directory holding nothing but a well-formed marker would validate.
+		// MaterializeSyntheticRepo has always rejected this on the write side;
+		// the read side must match.
+		return syntheticMarker{}, fmt.Errorf("unknown bundled pack repository %q", repository)
 	}
 	if marker.Schema != syntheticMarkerSchema {
-		return fmt.Errorf("unsupported bundled pack cache marker schema %d", marker.Schema)
+		return syntheticMarker{}, fmt.Errorf("unsupported bundled pack cache marker schema %d", marker.Schema)
 	}
 	// The caller supplies the repository it resolved this cache directory for,
 	// exactly as it supplies the commit. Trusting the marker's own value instead
 	// would leave a cache materialized for the wrong repository validating
 	// cleanly and then failing later at import resolution.
 	if marker.Repository != repository {
-		return fmt.Errorf("bundled pack cache repository %q does not match %q", marker.Repository, repository)
+		return syntheticMarker{}, fmt.Errorf("bundled pack cache repository %q does not match %q", marker.Repository, repository)
 	}
 	if !gitutil.SameCommit(marker.Commit, commit) {
-		return fmt.Errorf("bundled pack cache commit %q does not match %q", marker.Commit, commit)
+		return syntheticMarker{}, fmt.Errorf("bundled pack cache commit %q does not match %q", marker.Commit, commit)
 	}
 	wantHash, err := syntheticContentHashOnce()
 	if err != nil {
-		return err
+		return syntheticMarker{}, err
 	}
 	if marker.ContentHash != wantHash {
-		return fmt.Errorf("bundled pack cache content hash %q does not match current binary %q", marker.ContentHash, wantHash)
+		return syntheticMarker{}, fmt.Errorf("bundled pack cache content hash %q does not match current binary %q", marker.ContentHash, wantHash)
 	}
+	return marker, nil
+}
+
+// validateSyntheticRepoTree is the full check of a cache whose marker already
+// passed: the file-set walk, then every pack's files.
+func validateSyntheticRepoTree(dir, repository string) error {
 	if err := validateSyntheticRepoFileSet(dir, repository); err != nil {
 		return err
 	}
@@ -590,30 +602,11 @@ func materializeFS(src fs.FS, dst string) error {
 	return nil
 }
 
-// packContentValidationMemo memoizes successful pack content validation,
-// keyed by (dst, pack name) and guarded by a stat signature over the pack's
-// files. Verifying content costs an os.ReadFile of every file in the pack, and
-// a single config load runs the full ValidateSyntheticRepo repeatedly. The
-// materialized cache is immutable for a given binary unless something rewrites
-// it, and any rewrite changes a file's size or mtime, so an unchanged signature
-// means the content verified earlier in this process is still on disk.
-//
-// The signature is deliberately RECOMPUTED ON EVERY CALL rather than trusting
-// the memo outright, because the cache self-heal contract requires that a file
-// corrupted mid-process is still detected: cmd/gc's
-// TestEnsureBuiltinRuntimeAssetsRehydratesCorruptedCache overwrites a cached
-// file and revalidates IN THE SAME PROCESS. os.WriteFile changes both size and
-// mtime, so the signature differs and full content validation runs. Do not
-// "optimize" this into a plain memo lookup -- that is the same mistake as
-// swapping this gate for ValidateSyntheticRepoFast, which reads only the marker
-// and cannot see content corruption at all.
-//
-// The lstat that builds the signature is not extra work: validatePackFiles
-// already lstats every file to check its mode.
-var packContentValidationMemo sync.Map // dst + "\x00" + pack.Name -> signature string
-
 // validatePackFiles verifies a materialized pack against the embedded manifest:
-// every expected file present, with the expected mode and content.
+// every expected file present, with the expected mode and content. It reads
+// every file on every call; skipping a check of an unchanged cache is the stat
+// stamp's job (ValidateSyntheticRepoStamped), never this function's, so the
+// full check stays full.
 //
 // It does not walk dst looking for unexpected files. validateSyntheticRepoFileSet
 // already walks the whole cache once against the union of that repository's
@@ -632,7 +625,6 @@ func validatePackFiles(pack Pack, dst string) error {
 	}
 	sort.Strings(rels)
 
-	var sig strings.Builder
 	for _, rel := range rels {
 		want := manifest[rel]
 		target := filepath.Join(dst, filepath.FromSlash(rel))
@@ -643,25 +635,17 @@ func validatePackFiles(pack Pack, dst string) error {
 		if !info.Mode().IsRegular() || info.Mode().Perm() != want.perm.Perm() {
 			return fmt.Errorf("bundled pack cache %q file %s has mode %s, expected %s", pack.Name, rel, info.Mode().Perm(), want.perm.Perm())
 		}
-		fmt.Fprintf(&sig, "%s:%d:%d;", rel, info.Size(), info.ModTime().UnixNano())
 	}
-
-	memoKey := dst + "\x00" + pack.Name
-	signature := sig.String()
-	if memoized, ok := packContentValidationMemo.Load(memoKey); !ok || memoized.(string) != signature {
-		for _, rel := range rels {
-			want := manifest[rel]
-			target := filepath.Join(dst, filepath.FromSlash(rel))
-			got, err := os.ReadFile(target)
-			if err != nil {
-				return fmt.Errorf("reading bundled pack cache %q file %s: %w", pack.Name, rel, err)
-			}
-			if !bytes.Equal(got, want.data) {
-				return fmt.Errorf("bundled pack cache %q file %s content differs from current binary", pack.Name, rel)
-			}
+	for _, rel := range rels {
+		target := filepath.Join(dst, filepath.FromSlash(rel))
+		got, err := os.ReadFile(target)
+		if err != nil {
+			return fmt.Errorf("reading bundled pack cache %q file %s: %w", pack.Name, rel, err)
+		}
+		if !bytes.Equal(got, manifest[rel].data) {
+			return fmt.Errorf("bundled pack cache %q file %s content differs from current binary", pack.Name, rel)
 		}
 	}
-	packContentValidationMemo.Store(memoKey, signature)
 	return nil
 }
 

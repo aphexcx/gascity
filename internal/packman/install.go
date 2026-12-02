@@ -59,7 +59,7 @@ func ReadCachedPackImports(source, commit string) (map[string]config.Import, err
 	var imports map[string]config.Import
 	if err := config.WithRepoCacheReadLock(root, func() error {
 		if repository, known := builtinpacks.RepositoryForSource(source); known && config.IsBundledSourceAtCanonicalPin(source, commit) {
-			if err := builtinpacks.ValidateSyntheticRepo(cachePath, repository, commit); err != nil {
+			if err := builtinpacks.ValidateSyntheticRepoStamped(cachePath, repository, commit); err != nil {
 				gitInfo, gitErr := os.Stat(filepath.Join(cachePath, ".git"))
 				if gitutil.MissingCheckoutMarker(gitInfo, gitErr) {
 					return fmt.Errorf("synthetic cache is invalid: %w", err)
