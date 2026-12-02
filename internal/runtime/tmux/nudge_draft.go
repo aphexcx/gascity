@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -204,16 +205,64 @@ func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, p
 		// must never acquire a reusable rendering mark.
 		return draft, nil
 	}
-	if !collapsed {
-		// Inline recovery compares this slot to the normalized rendering,
-		// including its observed wrap boundaries, rather than the payload.
-		parts[3] = normalizedNudgeDigest(draft)
-	}
-	parts[4] = runtime.NudgePayloadDigest(draft)
-	if err := t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(shape), payload, strings.Join(parts, ":")); err != nil {
+	if err := t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(shape), payload, observedNudgeShape(parts, draft, collapsed)); err != nil {
 		return "", err
 	}
 	return draft, nil
+}
+
+// observedNudgeShape fills a staged shape's rendering slots from the draft the
+// composer showed. Inline recovery compares the normalized slot to the
+// rendering, including its observed row breaks, rather than to the payload.
+func observedNudgeShape(staged []string, draft string, collapsed bool) string {
+	parts := slices.Clone(staged)
+	if !collapsed {
+		parts[3] = normalizedNudgeDigest(draft)
+	}
+	parts[4] = runtime.NudgePayloadDigest(draft)
+	return strings.Join(parts, ":")
+}
+
+// maxLateInlineReadings bounds the texts tried for one unrecorded inline
+// rendering. A rendering with more row breaks than the bound admits is not
+// bound to the paste; its delivery is held as a draft.
+const maxLateInlineReadings = 1 << 12
+
+// lateInlineRenderingIs reports whether an inline draft shows the paste whose
+// trimmed text digests to want, before any rendering of that paste was
+// recorded. Only the digest is on record, so the rows are read back each way
+// their breaks allow: a break is one of the paste's own newlines, at most
+// newlines of them, or one the renderer made inside a line, which stands for
+// a space or for nothing and falls only between two nonempty rows.
+func lateInlineRenderingIs(draft string, newlines int, want string) bool {
+	rows := strings.Split(draft, "\n")
+	readings := 0
+	var reads func(row, left int, text string) bool
+	reads = func(row, left int, text string) bool {
+		if row == len(rows) {
+			readings++
+			return runtime.NudgePayloadDigest(text) == want
+		}
+		for _, joint := range [...]string{"\n", " ", ""} {
+			if readings >= maxLateInlineReadings {
+				return false
+			}
+			next := left
+			switch {
+			case joint == "\n" && left == 0:
+				continue
+			case joint == "\n":
+				next--
+			case rows[row-1] == "" || rows[row] == "":
+				continue
+			}
+			if reads(row+1, next, text+joint+rows[row]) {
+				return true
+			}
+		}
+		return false
+	}
+	return reads(1, newlines, rows[0])
 }
 
 func (t *Tmux) saveNudgeDraftShape(ctx context.Context, target, shape, payload, updated string) error {

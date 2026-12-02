@@ -3024,7 +3024,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				return runtime.NudgeDelivery{}, fmt.Errorf("%w: reading draft provenance for %q: %w", deferred, target, err)
 			}
 			if strings.TrimSpace(stored) != runtime.NudgePayloadDigest(message) {
-				if strings.TrimSpace(stored) == "" || strings.HasPrefix(strings.TrimSpace(stored), "attached:") {
+				// No provenance for this payload: none, an attached stage, or
+				// another paste's that recovery could not match to this draft.
+				// Each is preserved input the queue holds.
+				if strings.TrimSpace(stored) == "" || strings.HasPrefix(strings.TrimSpace(stored), "attached:") || !collapsed {
 					deferred = errors.Join(deferred, runtime.ErrNudgeDraftUnowned)
 				}
 				return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q has no matching paste provenance", deferred, target)

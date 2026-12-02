@@ -71,7 +71,8 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 }
 
 // ownedPasteShape checks the recorded rendering. Until the first observation,
-// only a confirmed full paste and a single placeholder of its staged count match.
+// only a confirmed full paste matches: shown as a single placeholder of its
+// staged count, or inline as rows that read back as its text.
 func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 	parts := strings.Split(shape, ":")
 	pending := strings.HasPrefix(stored, "pending:")
@@ -91,8 +92,13 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	if parts[4] == "" {
-		_, digestErr := strconv.ParseUint(parts[3], 16, 64)
-		return time.UnixMilli(at), !pending && len(parts[3]) == len(stored) && digestErr == nil && collapsedPasteHasLines(draft, lines)
+		if _, err := strconv.ParseUint(parts[3], 16, 64); pending || len(parts[3]) != len(stored) || err != nil {
+			return time.UnixMilli(at), false
+		}
+		if strings.Contains(draft, "[Pasted text #") {
+			return time.UnixMilli(at), collapsedPasteHasLines(draft, lines)
+		}
+		return time.UnixMilli(at), lateInlineRenderingIs(draft, lines, parts[3])
 	}
 	if strings.Contains(draft, "[Pasted text #") {
 		return time.UnixMilli(at), claudeCollapsedPaste.MatchString(draft) && runtime.NudgePayloadDigest(draft) == parts[4]
@@ -115,7 +121,10 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 	}
 	shape = strings.TrimSpace(shape)
 	since, owned := ownedPasteShape(stored, shape, draft)
-	if !owned {
+	// Only a Claude pane binds a rendering it did not record; on any other
+	// pane an unrecorded shape is not this caller's to recover.
+	late := strings.HasSuffix(shape, ":")
+	if !owned || (late && !claude) {
 		return false, time.Time{}, nil
 	}
 	digest := strings.TrimPrefix(stored, "pending:")
@@ -136,10 +145,7 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 	if !known {
 		return false, since, fmt.Errorf("%w: earlier paste has another or unknown retry owner", ErrNudgeDraftDeferred)
 	}
-	if strings.HasSuffix(shape, ":") {
-		if !claude {
-			return false, time.Time{}, nil
-		}
+	if late {
 		// The initial composer read preceded the mark reads. Confirm that
 		// rendering under the detached ownership guard before binding it.
 		lines, err := t.captureOwnedNudgeDraftInput(target, digest, true)
@@ -149,7 +155,8 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 		if current := read(strings.Join(lines, "\n")); !current.observed || current.draft != draft {
 			return false, time.Time{}, fmt.Errorf("%w: %w: late paste rendering changed", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched)
 		}
-		if err := t.saveNudgeDraftShape(context.Background(), target, shape, stored, shape+runtime.NudgePayloadDigest(draft)); err != nil {
+		observed := observedNudgeShape(strings.Split(shape, ":"), draft, strings.Contains(draft, "[Pasted text #"))
+		if err := t.saveNudgeDraftShape(context.Background(), target, shape, stored, observed); err != nil {
 			return false, time.Time{}, fmt.Errorf("%w: recording late paste rendering: %w", ErrNudgeDraftDeferred, err)
 		}
 	}
