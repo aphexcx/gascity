@@ -2708,6 +2708,9 @@
             "$ref": "#/components/schemas/InboundEventPayload"
           },
           {
+            "$ref": "#/components/schemas/InboundNotSubmittedEventPayload"
+          },
+          {
             "$ref": "#/components/schemas/MailEventPayload"
           },
           {
@@ -4274,6 +4277,41 @@
           "conversation_id",
           "actor",
           "target_session"
+        ],
+        "type": "object"
+      },
+      "InboundNotSubmittedEventPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "provider_message_id": {
+            "type": "string"
+          },
+          "selector": {
+            "type": "string"
+          },
+          "target_session": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "conversation_id",
+          "target_session",
+          "bytes",
+          "digest"
         ],
         "type": "object"
       },
@@ -12867,6 +12905,7 @@
             "extmsg.inbound": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInbound",
             "extmsg.inbound_dropped": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundDropped",
             "extmsg.inbound_duplicate": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundDuplicate",
+            "extmsg.inbound_not_submitted": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundNotSubmitted",
             "extmsg.outbound": "#/components/schemas/TypedEventStreamEnvelopeExtmsgOutbound",
             "extmsg.outbound_channel_mismatch": "#/components/schemas/TypedEventStreamEnvelopeExtmsgOutboundChannelMismatch",
             "extmsg.unbound": "#/components/schemas/TypedEventStreamEnvelopeExtmsgUnbound",
@@ -13051,6 +13090,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundDuplicate"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundNotSubmitted"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeExtmsgOutbound"
@@ -14633,6 +14675,7 @@
                 "webhook.rejected",
                 "extmsg.inbound_dropped",
                 "extmsg.inbound_duplicate",
+                "extmsg.inbound_not_submitted",
                 "events.rotated",
                 "gc.store.maintenance.done",
                 "gc.store.maintenance.failed",
@@ -15632,6 +15675,63 @@
           "payload"
         ],
         "title": "TypedEventStreamEnvelope extmsg.inbound_duplicate",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopeExtmsgInboundNotSubmitted": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/InboundNotSubmittedEventPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "extmsg.inbound_not_submitted",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope extmsg.inbound_not_submitted",
         "type": "object"
       },
       "TypedEventStreamEnvelopeExtmsgOutbound": {
@@ -19325,6 +19425,7 @@
             "extmsg.inbound": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInbound",
             "extmsg.inbound_dropped": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundDropped",
             "extmsg.inbound_duplicate": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate",
+            "extmsg.inbound_not_submitted": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted",
             "extmsg.outbound": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgOutbound",
             "extmsg.outbound_channel_mismatch": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgOutboundChannelMismatch",
             "extmsg.unbound": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgUnbound",
@@ -19509,6 +19610,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgOutbound"
@@ -21182,6 +21286,7 @@
                 "webhook.rejected",
                 "extmsg.inbound_dropped",
                 "extmsg.inbound_duplicate",
+                "extmsg.inbound_not_submitted",
                 "events.rotated",
                 "gc.store.maintenance.done",
                 "gc.store.maintenance.failed",
@@ -22250,6 +22355,67 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope extmsg.inbound_duplicate",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/InboundNotSubmittedEventPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "extmsg.inbound_not_submitted",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope extmsg.inbound_not_submitted",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeExtmsgOutbound": {
