@@ -3078,7 +3078,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 			// A paste that was seen here and is gone was submitted late. Its
 			// owner's receipt must exist before these marks are cleared.
-			lateOwner, err := t.recordLateNudgeSubmit(session, target)
+			lateOwner, err := t.recordLateNudgeSubmit(session, target, read)
 			if err != nil {
 				return runtime.NudgeDelivery{}, err
 			}

@@ -25,6 +25,15 @@ const nudgeDraftPayloadOption = "@gc-nudge-draft-payload"
 // payload and retry owner are unchanged. Cleanup compares it atomically.
 const nudgeDraftGenerationOption = "@gc-nudge-draft-generation"
 
+// nudgeDraftProgramOption holds the pane's process id at the paste. A program
+// started again in the same pane keeps the pane's options but not its composer,
+// so an empty composer proves a submit only to the process that showed the paste.
+const nudgeDraftProgramOption = "@gc-nudge-draft-program"
+
+// errNudgeDraftHookNotFirst reports an attachment hook that can no longer
+// invalidate provenance before a client's first key.
+var errNudgeDraftHookNotFirst = errors.New("draft ownership hook is not first")
+
 // nudgeDraftOwnershipHook invalidates provenance when a client attaches or switches sessions.
 // Invalidation runs before user hooks, which may block. Checking that ordering
 // on retry also detects another caller replacing or moving the clear.
@@ -49,7 +58,7 @@ func (t *Tmux) nudgeDraftOwnershipHook(session, target string, install bool) (st
 			continue
 		}
 		if !install {
-			return "", fmt.Errorf("draft ownership hook %q is not first", event)
+			return "", fmt.Errorf("%w: %q", errNudgeDraftHookNotFirst, event)
 		}
 		if strings.TrimSpace(hooks) == "" {
 			// A local array masks the inherited global array. Preserve its
@@ -90,6 +99,13 @@ func (t *Tmux) stageNudgeDraftProvenance(pane, message string, deliveryID ...str
 	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftGenerationOption, rand.Text()); err != nil {
 		return err
 	}
+	program, err := t.run("display-message", "-p", "-t", exactPaneTarget(pane), "#{pane_pid}")
+	if err != nil {
+		return err
+	}
+	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftProgramOption, strings.TrimSpace(program)); err != nil {
+		return err
+	}
 	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftIdentityOption,
 		runtime.NudgePayloadDigest(message)+":"+id); err != nil {
 		return err
@@ -101,7 +117,7 @@ func (t *Tmux) stageNudgeDraftProvenance(pane, message string, deliveryID ...str
 		return err
 	}
 	digest := runtime.NudgePayloadDigest(message)
-	_, err := t.run("if-shell", "-F", "-t", exactPaneTarget(pane), "#{==:#{session_attached},0}",
+	_, err = t.run("if-shell", "-F", "-t", exactPaneTarget(pane), "#{==:#{session_attached},0}",
 		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftPayloadOption, "pending:" + digest}),
 		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftPayloadOption, "attached:" + digest}))
 	return err

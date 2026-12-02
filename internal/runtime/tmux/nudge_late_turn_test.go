@@ -22,14 +22,18 @@ const (
 	lateTurnMessage = "one\ntwo\nthree"
 	// lateTurnOwner is the delivery whose paste is staged and whose turn starts late.
 	lateTurnOwner = "queue-A"
+	// lateTurnCollapsed is how the pane shows lateTurnMessage, and
+	// lateTurnCollapsedAgain how it would show a second paste of it.
+	lateTurnCollapsed      = "[Pasted text #5 +2 lines]"
+	lateTurnCollapsedAgain = "[Pasted text #6 +2 lines]"
 )
 
 var lateTurnRenderings = []struct{ name, message, rendering string }{
-	{"a collapsed paste", lateTurnMessage, "[Pasted text #5 +2 lines]"},
+	{"a collapsed paste", lateTurnMessage, lateTurnCollapsed},
 	{"an inline paste", "earlier short nudge", "earlier short nudge"},
 }
 
-// lateTurnPane counts the pastes written to a recoveryPane.
+// lateTurnPane is a recoveryPane that has a process id and counts its pastes.
 type lateTurnPane struct {
 	tm     *Tmux
 	pane   *recoveryPane
@@ -39,7 +43,23 @@ type lateTurnPane struct {
 func newLateTurnPane(t *testing.T) *lateTurnPane {
 	t.Helper()
 	tm, pane := newRecoveryPane(t)
-	return &lateTurnPane{tm: tm, pane: pane}
+	l := &lateTurnPane{tm: tm, pane: pane}
+	l.startProgram("4242")
+	tm.exec = &fakeExecutor{fn: l.exec}
+	return l
+}
+
+// startProgram is the pane's process: a program started again in the same
+// pane has another id and an empty composer, and the pane keeps its options.
+func (l *lateTurnPane) startProgram(pid string) {
+	l.pane.options["pane_pid"] = pid
+}
+
+func (l *lateTurnPane) exec(args []string) (string, error) {
+	if slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_pid}") {
+		return l.pane.options["pane_pid"], nil
+	}
+	return l.pane.exec(args)
 }
 
 func (l *lateTurnPane) deliver(t *testing.T, message, id, rendering string) (runtime.NudgeDelivery, error) {
@@ -81,6 +101,30 @@ func (l *lateTurnPane) startLateTurn(busy bool) {
 	l.pane.draft, l.pane.busy = "", busy
 }
 
+// wantSubmittedWithoutInput checks one retry of lateTurnOwner: reported as
+// submitted, with no paste and no key since the staging.
+func (l *lateTurnPane) wantSubmittedWithoutInput(t *testing.T, what string, d runtime.NudgeDelivery, err error, enters int, submitted ...string) {
+	t.Helper()
+	if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitConfirmed {
+		t.Fatalf("%s was not reported as submitted: delivery=%+v err=%v", what, d, err)
+	}
+	if l.pastes != 1 || l.pane.enters != enters || l.pane.draft != "" || !slices.Equal(l.pane.submitted, submitted) {
+		t.Fatalf("%s: pastes=%d enters=%d (was %d) draft=%q submitted=%q; want the one paste, run once, and no key sent", what, l.pastes, l.pane.enters, enters, l.pane.draft, l.pane.submitted)
+	}
+}
+
+// wantDeferredUntouched checks a retry that proved nothing: deferred, with no
+// paste, no key, no receipt, and the paste's mark kept for the next retry.
+func (l *lateTurnPane) wantDeferredUntouched(t *testing.T, what, message string, d runtime.NudgeDelivery, err error, enters int) {
+	t.Helper()
+	if !errors.Is(err, ErrNudgeDraftDeferred) || d.Landed() {
+		t.Fatalf("%s was not deferred: delivery=%+v err=%v", what, d, err)
+	}
+	if l.pastes != 1 || l.pane.enters != enters || l.pane.options[nudgeDraftPayloadOption] != runtime.NudgePayloadDigest(message) || l.pane.options[recoveredNudgeOption(lateTurnOwner)] != "" {
+		t.Fatalf("%s: pastes=%d enters=%d (was %d) mark=%q receipt=%q; want nothing sent, the paste's mark kept and no receipt", what, l.pastes, l.pane.enters, enters, l.pane.options[nudgeDraftPayloadOption], l.pane.options[recoveredNudgeOption(lateTurnOwner)])
+	}
+}
+
 func TestNudgeRetryAfterLateTurnDoesNotPasteAgain(t *testing.T) {
 	for _, r := range lateTurnRenderings {
 		for _, busy := range []bool{true, false} {
@@ -92,48 +136,100 @@ func TestNudgeRetryAfterLateTurnDoesNotPasteAgain(t *testing.T) {
 					enters := l.pane.enters
 					l.startLateTurn(busy)
 					// The second call is a retry whose first answer was lost.
-					for attempt := 1; attempt <= 2; attempt++ {
+					for _, attempt := range []string{"the retry", "the retry after a lost answer"} {
 						d, err := l.deliver(t, r.message, lateTurnOwner, r.rendering)
-						if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitConfirmed {
-							t.Fatalf("retry %d was not reported as submitted: delivery=%+v err=%v", attempt, d, err)
-						}
-						if l.pastes != 1 || l.pane.enters != enters || l.pane.draft != "" || !slices.Equal(l.pane.submitted, []string{r.rendering}) {
-							t.Fatalf("retry %d: pastes=%d enters=%d (was %d) draft=%q submitted=%q; want the one paste, run once, and no key sent", attempt, l.pastes, l.pane.enters, enters, l.pane.draft, l.pane.submitted)
-						}
+						l.wantSubmittedWithoutInput(t, attempt, d, err, enters, r.rendering)
 					}
 				})
 			})
 		}
 	}
+	// A batch that lost a member keeps its id and sends its survivors as a
+	// shorter text. They ran in the late turn too.
+	t.Run("a batch that lost members since", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			l := newLateTurnPane(t)
+			l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
+			enters := l.pane.enters
+			l.startLateTurn(false)
+			l.tm.cfg.NudgeReservationInvalidated = func(_, id string) (bool, error) { return id == lateTurnOwner, nil }
+			d, err := l.deliver(t, "two\nthree", lateTurnOwner, "[Pasted text #6 +1 lines]")
+			l.wantSubmittedWithoutInput(t, "the survivors' retry", d, err, enters, lateTurnCollapsed)
+		})
+	})
 }
 
-// A receipt that cannot be written proves nothing yet. The retry is deferred
-// with every mark in place, and the next retry reads the same composer.
-func TestNudgeRetryAfterLateTurnWaitsForItsReceipt(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		l := newLateTurnPane(t)
-		l.stageSeenPaste(t, lateTurnMessage, "[Pasted text #5 +2 lines]")
-		enters := l.pane.enters
-		l.startLateTurn(false)
+// A reading that is not sure proves nothing yet. The retry is deferred with
+// every mark in place, and the next retry reads the same composer.
+func TestNudgeLateTurnReadingDefersWhenUnsure(t *testing.T) {
+	failOnce := func(l *lateTurnPane, matches func(args []string) bool) *bool {
 		failed := false
 		l.tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
-			if !failed && slices.Contains(args, "if-shell") && strings.Contains(strings.Join(args, " "), recoveredNudgeOption(lateTurnOwner)) {
+			if !failed && matches(args) {
 				failed = true
 				return "", errors.New("tmux temporarily unavailable")
 			}
-			return l.pane.exec(args)
+			return l.exec(args)
 		}}
-		d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, "[Pasted text #6 +2 lines]")
-		if !failed || !errors.Is(err, ErrNudgeDraftDeferred) || d.Landed() {
-			t.Fatalf("a retry whose receipt was not written: failed=%v delivery=%+v err=%v", failed, d, err)
-		}
-		if l.pastes != 1 || l.pane.enters != enters || l.pane.options[nudgeDraftPayloadOption] != runtime.NudgePayloadDigest(lateTurnMessage) {
-			t.Fatalf("pastes=%d enters=%d (was %d) mark=%q; want nothing sent and the paste's mark kept", l.pastes, l.pane.enters, enters, l.pane.options[nudgeDraftPayloadOption])
-		}
-		d, err = l.deliver(t, lateTurnMessage, lateTurnOwner, "[Pasted text #6 +2 lines]")
-		if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitConfirmed || l.pastes != 1 || l.pane.enters != enters {
-			t.Fatalf("the next retry: delivery=%+v err=%v pastes=%d enters=%d (was %d)", d, err, l.pastes, l.pane.enters, enters)
-		}
+		return &failed
+	}
+	for _, c := range []struct {
+		name    string
+		matches func(args []string) bool
+	}{
+		{"the retry owner cannot be read", func(args []string) bool {
+			return slices.Contains(args, "show-options") && args[len(args)-1] == nudgeDraftIdentityOption
+		}},
+		{"the pane's process cannot be read", func(args []string) bool {
+			return slices.Contains(args, "show-options") && args[len(args)-1] == nudgeDraftProgramOption
+		}},
+		{"the attachment hook cannot be read", func(args []string) bool {
+			return slices.Contains(args, "show-hooks")
+		}},
+		{"the composer cannot be read again", func(args []string) bool {
+			return slices.Contains(args, "if-shell") && strings.Contains(strings.Join(args, " "), "capture-pane")
+		}},
+		{"the receipt cannot be written", func(args []string) bool {
+			return slices.Contains(args, "if-shell") && strings.Contains(strings.Join(args, " "), recoveredNudgeOption(lateTurnOwner))
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newLateTurnPane(t)
+				l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
+				enters := l.pane.enters
+				l.startLateTurn(false)
+				failed := failOnce(l, c.matches)
+				d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
+				if !*failed {
+					t.Fatal("the failing read was not reached")
+				}
+				l.wantDeferredUntouched(t, "a retry that could not finish its reading", lateTurnMessage, d, err, enters)
+				d, err = l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
+				l.wantSubmittedWithoutInput(t, "the next retry", d, err, enters, lateTurnCollapsed)
+			})
+		})
+	}
+	// One capture can land inside a redraw and show an empty composer while
+	// the paste is still there.
+	t.Run("the paste shows again at the second read", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			l := newLateTurnPane(t)
+			l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
+			enters := l.pane.enters
+			l.pane.draft = "" // the first read lands inside a redraw
+			l.tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if slices.Contains(args, "if-shell") && strings.Contains(strings.Join(args, " "), "capture-pane") {
+					l.pane.draft = lateTurnCollapsed
+				}
+				return l.exec(args)
+			}}
+			d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
+			l.wantDeferredUntouched(t, "a retry that read the composer inside a redraw", lateTurnMessage, d, err, enters)
+			if l.pane.draft != lateTurnCollapsed || len(l.pane.submitted) != 0 {
+				t.Fatalf("draft=%q submitted=%q; want the paste left as it was", l.pane.draft, l.pane.submitted)
+			}
+		})
 	})
 }
 
@@ -179,34 +275,84 @@ func TestNudgeLaterDeliveryAfterLateTurnRunsOnce(t *testing.T) {
 }
 
 func TestNudgeLateTurnRails(t *testing.T) {
+	// pastedAgain checks a retry whose empty composer proves no submit: the
+	// message is delivered by a second paste, as it was before.
+	pastedAgain := func(t *testing.T, l *lateTurnPane, what string, d runtime.NudgeDelivery, err error) {
+		t.Helper()
+		if err != nil || !d.Landed() {
+			t.Fatalf("%s: delivery=%+v err=%v", what, d, err)
+		}
+		if l.pastes != 2 || !slices.Equal(l.pane.submitted, []string{lateTurnCollapsedAgain}) {
+			t.Fatalf("%s: pastes=%d submitted=%q; an empty composer that proves no submit was read as submitted", what, l.pastes, l.pane.submitted)
+		}
+		if receipt := l.pane.options[recoveredNudgeOption(lateTurnOwner)]; receipt != "" {
+			t.Fatalf("%s: a receipt was written: %q", what, receipt)
+		}
+	}
 	t.Run("a client attached since the paste", func(t *testing.T) {
 		for _, attached := range []bool{true, false} {
 			t.Run(map[bool]string{true: "and stays", false: "and left"}[attached], func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					l := newLateTurnPane(t)
-					l.stageSeenPaste(t, lateTurnMessage, "[Pasted text #5 +2 lines]")
+					l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
 					// The attachment hook empties the payload mark before any key
 					// of the client arrives. The person then clears the composer.
 					l.pane.attached = attached
 					l.pane.options[nudgeDraftPayloadOption] = ""
 					l.pane.draft = ""
-					d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, "[Pasted text #6 +2 lines]")
-					if err != nil || !d.Landed() {
-						t.Fatalf("the retry after a person's edit: delivery=%+v err=%v", d, err)
-					}
-					if l.pastes != 2 || !slices.Equal(l.pane.submitted, []string{"[Pasted text #6 +2 lines]"}) {
-						t.Fatalf("pastes=%d submitted=%q; an empty composer a person could have emptied was read as submitted", l.pastes, l.pane.submitted)
-					}
+					d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
+					pastedAgain(t, l, "the retry after a person's edit", d, err)
 				})
 			})
 		}
+	})
+	t.Run("a client attached whose hook did not run", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			l := newLateTurnPane(t)
+			l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
+			l.pane.attached = true
+			l.pane.draft = ""
+			d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
+			pastedAgain(t, l, "the retry beside an attached client", d, err)
+		})
+	})
+	t.Run("an attachment hook that is no longer first", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			l := newLateTurnPane(t)
+			l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
+			l.pane.draft = ""
+			replaced := true
+			l.tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if replaced && slices.Contains(args, "show-hooks") {
+					return args[len(args)-1] + "[0] display-message another-hook", nil
+				}
+				if slices.Contains(args, "set-hook") {
+					replaced = false // the fresh paste installs the hook again
+				}
+				return l.exec(args)
+			}}
+			d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
+			pastedAgain(t, l, "the retry without a trusted hook", d, err)
+		})
+	})
+	t.Run("a program started again in the same pane", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			l := newLateTurnPane(t)
+			l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
+			// The pane keeps its options. The new process has an empty composer
+			// and never ran the paste.
+			l.startProgram("4343")
+			l.pane.draft = ""
+			d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
+			pastedAgain(t, l, "the retry into a new process", d, err)
+		})
 	})
 	t.Run("a composer that holds other text", func(t *testing.T) {
 		for _, id := range []string{lateTurnOwner, "queue-B"} {
 			t.Run(map[string]string{lateTurnOwner: "the same delivery retries", "queue-B": "a later delivery arrives"}[id], func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					l := newLateTurnPane(t)
-					l.stageSeenPaste(t, lateTurnMessage, "[Pasted text #5 +2 lines]")
+					l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
 					enters := l.pane.enters
 					l.startLateTurn(false)
 					l.pane.draft = "words that are not gc's"
@@ -240,33 +386,15 @@ func TestNudgeLateTurnRails(t *testing.T) {
 			})
 		}
 	})
-	t.Run("a withdrawn owner is not answered from its marks", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			l := newLateTurnPane(t)
-			l.stageSeenPaste(t, lateTurnMessage, "[Pasted text #5 +2 lines]")
-			enters := l.pane.enters
-			l.startLateTurn(false)
-			l.tm.cfg.NudgeReservationInvalidated = func(_, id string) (bool, error) { return id == lateTurnOwner, nil }
-			d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, "[Pasted text #6 +2 lines]")
-			if !errors.Is(err, ErrNudgeDraftDeferred) || d.Landed() || l.pastes != 1 || l.pane.enters != enters {
-				t.Fatalf("a withdrawn delivery: delivery=%+v err=%v pastes=%d enters=%d (was %d)", d, err, l.pastes, l.pane.enters, enters)
-			}
-			if receipt := l.pane.options[recoveredNudgeOption(lateTurnOwner)]; receipt != "" {
-				t.Fatalf("a withdrawn delivery was given a receipt: %q", receipt)
-			}
-		})
-	})
 	t.Run("a paste whose retry owner was released is pasted again", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			l := newLateTurnPane(t)
-			l.stageSeenPaste(t, "earlier short nudge", "earlier short nudge")
-			l.startLateTurn(false)
+			l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
+			l.pane.draft = ""
 			// The owner ended without a retry; its id is free for a new use.
-			l.pane.options[nudgeDraftIdentityOption] = runtime.NudgePayloadDigest("earlier short nudge") + ":"
-			d, err := l.deliver(t, "earlier short nudge", lateTurnOwner, "earlier short nudge")
-			if err != nil || !d.Landed() || l.pastes != 2 {
-				t.Fatalf("a delivery with no reservation on the pane: delivery=%+v err=%v pastes=%d", d, err, l.pastes)
-			}
+			l.pane.options[nudgeDraftIdentityOption] = runtime.NudgePayloadDigest(lateTurnMessage) + ":"
+			d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
+			pastedAgain(t, l, "a delivery with no reservation on the pane", d, err)
 		})
 	})
 }
