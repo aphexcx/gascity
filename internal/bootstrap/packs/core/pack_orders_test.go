@@ -50,6 +50,27 @@ func TestCoreOrdersValidate(t *testing.T) {
 	}
 }
 
+// TestJsonlExportOrderLeavesTheStoreIdleAfterATimeout pins a gap between the
+// order's timeout and its cooldown interval. The cooldown counts from the time
+// a run fires, so with interval == timeout a run killed at its deadline is
+// followed at once by the next, and a store too slow to export runs one export
+// after another for ever.
+func TestJsonlExportOrderLeavesTheStoreIdleAfterATimeout(t *testing.T) {
+	o := readOrder(t, "jsonl-export.toml")
+	interval, err := time.ParseDuration(o.Interval)
+	if err != nil {
+		t.Fatalf("jsonl-export interval %q: %v", o.Interval, err)
+	}
+	timeout, err := time.ParseDuration(o.Timeout)
+	if err != nil {
+		t.Fatalf("jsonl-export timeout %q: %v", o.Timeout, err)
+	}
+	const minIdle = 5 * time.Minute
+	if idle := interval - timeout; idle < minIdle {
+		t.Fatalf("jsonl-export interval %s - timeout %s leaves %s idle after a timeout, want at least %s", interval, timeout, idle, minIdle)
+	}
+}
+
 // assertEventExecOrder checks an event-triggered exec order: it must validate,
 // listen for the expected event type, dispatch via exec (not a formula/pool),
 // and point at a script that is actually embedded in the pack.

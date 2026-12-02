@@ -7650,6 +7650,103 @@ func TestJsonlExportHaltCommitFailureLeavesArchiveClean(t *testing.T) {
 	}
 }
 
+// terminateJsonlExportOnIssuesRead is a dolt-stub prelude that stands in for
+// the order runner's deadline: when the export reads the issues table, it sends
+// SIGTERM to the top-level jsonl-export.sh and fails the read, as bd does when
+// it is terminated mid-export. The script's subshells share its command line,
+// so the walk up the process tree takes the last ancestor of the unbroken run
+// that names the script and stops at the first ancestor after it that does
+// not (the test binary), so it can never signal a process outside the test.
+const terminateJsonlExportOnIssuesRead = `
+case "$*" in
+  *"SELECT * FROM"*".issues"*)
+    target=""
+    pid=$PPID
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+      case "$(ps -o command= -p "$pid" 2>/dev/null)" in
+        *assets/scripts/jsonl-export.sh*) target=$pid ;;
+        *) [ -n "$target" ] && break ;;
+      esac
+      pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    done
+    [ -n "$target" ] && kill -TERM "$target"
+    exit 1
+    ;;
+esac
+`
+
+// TestJsonlExportRemovesItsTempFileWhenTerminated pins that a run terminated
+// at its deadline, mid-export, leaves no temp file in the archive. Before, the
+// empty export.jsonl.tmp.* stayed, one per killed run, and the next successful
+// run's `git add -A -- <db>` committed them.
+func TestJsonlExportRemovesItsTempFileWhenTerminated(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+	initSeedArchive(t, archiveRepo, 1)
+
+	writeIssuesPayloadDoltStubWithPrelude(t, binDir, `{"rows":[{"id":"c0","title":"cur-0"}]}`, terminateJsonlExportOnIssuesRead)
+	writeJsonlExportGCStub(t, binDir)
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+
+	out, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+	if err == nil {
+		t.Fatalf("jsonl-export.sh exited 0 after SIGTERM mid-export, want a failure; output:\n%s", out)
+	}
+	gcData, readErr := os.ReadFile(gcLog)
+	if readErr != nil || !strings.Contains(string(gcData), "export --all -o ") {
+		t.Fatalf("the export never started (read %v); gc log:\n%s", readErr, gcData)
+	}
+	leftovers, globErr := filepath.Glob(filepath.Join(archiveRepo, "*", "*.jsonl.tmp.*"))
+	if globErr != nil {
+		t.Fatal(globErr)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("terminated run left temp files %v; output:\n%s", leftovers, out)
+	}
+}
+
+// TestJsonlExportSweepsTempFilesLeftByAKilledRun pins that a run first removes
+// the temp files an earlier run left in a scope's archive directory, so a run
+// killed with SIGKILL (no trap runs) does not leave them to pile up or to be
+// committed by the next successful run.
+func TestJsonlExportSweepsTempFilesLeftByAKilledRun(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+	initSeedArchive(t, archiveRepo, 3)
+	stale := []string{
+		filepath.Join(archiveRepo, "beads", "export.jsonl.tmp.Ab12Cd"),
+		filepath.Join(archiveRepo, "beads", "issues.jsonl.tmp.Ef34Gh"),
+	}
+	for _, path := range stale {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeMultiRecordDoltStub(t, binDir, 3)
+	writeJsonlExportGCStub(t, binDir)
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	for _, path := range stale {
+		if fileExists(path) {
+			t.Errorf("stale temp file %s survived the run", filepath.Base(path))
+		}
+	}
+	if !fileExists(filepath.Join(archiveRepo, "beads", "issues.jsonl")) {
+		t.Fatal("the run did not write beads/issues.jsonl")
+	}
+}
+
 func TestJsonlExportHaltMailFailurePersistsPendingAlertAndRetriesNextRun(t *testing.T) {
 	cityDir := t.TempDir()
 	binDir := t.TempDir()
