@@ -56,8 +56,22 @@ func (l *lateTurnPane) startProgram(pid string) {
 }
 
 func (l *lateTurnPane) exec(args []string) (string, error) {
-	if slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_pid}") {
+	if i := slices.Index(args, ";"); i >= 0 {
+		// One tmux command list: each command in turn, stopping at an error.
+		if out, err := l.exec(args[:i]); err != nil {
+			return out, err
+		}
+		return l.exec(args[i+1:])
+	}
+	switch {
+	case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_pid}"):
 		return l.pane.options["pane_pid"], nil
+	case slices.Contains(args, "set-option") && slices.Contains(args, "-pqu"):
+		delete(l.pane.options, args[len(args)-1])
+		return "", nil
+	case slices.Contains(args, "send-keys") && args[len(args)-1] == "C-c":
+		l.pane.draft = "" // the program clears a composer that holds input
+		return "", nil
 	}
 	return l.pane.exec(args)
 }
@@ -346,6 +360,30 @@ func TestNudgeLateTurnRails(t *testing.T) {
 			d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
 			pastedAgain(t, l, "the retry into a new process", d, err)
 		})
+	})
+	t.Run("a key gc sent for another caller cleared the composer", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			send func(p *Provider, session string) error
+		}{
+			{"an interrupt", func(p *Provider, session string) error { return p.Interrupt(session) }},
+			{"a raw key", func(p *Provider, session string) error { return p.SendKeys(session, "C-c") }},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					l := newLateTurnPane(t)
+					l.stageSeenPaste(t, lateTurnMessage, lateTurnCollapsed)
+					if err := c.send(&Provider{tm: l.tm}, t.Name()); err != nil {
+						t.Fatal(err)
+					}
+					if l.pane.draft != "" || len(l.pane.submitted) != 0 {
+						t.Fatalf("draft=%q submitted=%q; want the key to clear the composer and run nothing", l.pane.draft, l.pane.submitted)
+					}
+					d, err := l.deliver(t, lateTurnMessage, lateTurnOwner, lateTurnCollapsedAgain)
+					pastedAgain(t, l, "the retry after gc's own key", d, err)
+				})
+			})
+		}
 	})
 	t.Run("a composer that holds other text", func(t *testing.T) {
 		for _, id := range []string{lateTurnOwner, "queue-B"} {

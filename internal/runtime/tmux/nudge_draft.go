@@ -25,10 +25,22 @@ const nudgeDraftPayloadOption = "@gc-nudge-draft-payload"
 // payload and retry owner are unchanged. Cleanup compares it atomically.
 const nudgeDraftGenerationOption = "@gc-nudge-draft-generation"
 
-// nudgeDraftProgramOption holds the pane's process id at the paste. A program
-// started again in the same pane keeps the pane's options but not its composer,
-// so an empty composer proves a submit only to the process that showed the paste.
+// nudgeDraftProgramOption witnesses that a pasted nudge's composer was left
+// alone: it holds the pane's process id at the paste, and a key gc sends for
+// another caller removes it (sendForeignKey). A program started again in the
+// same pane keeps the pane's options but not its composer, and an interrupt
+// can clear a composer without submitting it, so an empty composer proves a
+// submit only while this witness still names the pane's process.
 const nudgeDraftProgramOption = "@gc-nudge-draft-program"
+
+// sendForeignKey sends one key that is not a nudge's own submit. The same tmux
+// command first removes the witness above, so no reader can see the key's
+// effect on the composer beside an intact witness.
+func (t *Tmux) sendForeignKey(session, key string) error {
+	target := exactPaneTarget(session)
+	_, err := t.run("set-option", "-pqu", "-t", target, nudgeDraftProgramOption, ";", "send-keys", "-t", target, key)
+	return err
+}
 
 // errNudgeDraftHookNotFirst reports an attachment hook that can no longer
 // invalidate provenance before a client's first key.
