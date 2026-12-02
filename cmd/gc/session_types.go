@@ -58,6 +58,10 @@ type drainState struct {
 	generation int    // generation at drain start — fence for Stop
 	ackSet     bool   // true after GC_DRAIN_ACK has been set by the reconciler
 	followUp   bool   // true when the controller should trigger one more immediate tick
+	// sleepReason is the sleep_reason written when the drain completes; empty
+	// writes reason. A city pool seat stopped for another repository's ticket
+	// passed the idle observation and completes as idle, which frees its slot.
+	sleepReason string
 }
 
 // idleProbeState tracks an async WaitForIdle probe for interactive idle sleep.

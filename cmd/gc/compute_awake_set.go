@@ -132,7 +132,8 @@ type AwakeDecision struct {
 // ComputeAwakeSet determines which sessions should be awake.
 //
 // Pure function. Algorithm:
-//  1. Build desired set from config + demand signals
+//  1. Build desired set from config + demand signals; an eligible city
+//     pool's scaled wake goes only to the sessions its planner selected
 //  2. Any session in desired set should wake
 //  3. Attached/pending/ready-wait override (wake even if not desired)
 //  4. Idle sleep suppression
@@ -232,6 +233,7 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 	}
 
 	// Agent templates (scaled)
+	unselectedSeats := make(map[string]bool) // live city pool seats withheld from a scaled wake
 	for template, count := range input.ScaleCheckCounts {
 		if count <= 0 {
 			continue
@@ -249,6 +251,13 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 			})
 		}
 		filled := countAssignedScaleSlots(input.excludeDeferredSessions(input.SessionBeads), input.WorkBeads, input.NamedSessions, template)
+		// For an eligible city pool whose read is complete the scaled wake goes
+		// only to the sessions the planner selected: a live seat it left out
+		// could not take the waiting ticket, so it gets no substitute wake.
+		// Such a seat still takes the slot it would otherwise have woken in,
+		// so every other candidate is woken exactly as without the rule.
+		selectedOnly := input.CityPoolDemandTemplates[template]
+		kept := filled
 		for _, bead := range candidates {
 			if filled >= count {
 				break
@@ -256,11 +265,16 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 			if sessionHasAssignedWork(input.WorkBeads, input.NamedSessions, bead) {
 				continue
 			}
+			filled++
+			if selectedOnly && kept >= agent.MinActiveSessions && input.cityPoolSeatUnselected(bead) {
+				unselectedSeats[bead.SessionName] = true
+				continue
+			}
 			desired[bead.SessionName] = "scaled:demand"
 			if isCreatingCandidateState(bead.State) {
 				desired[bead.SessionName] = "scaled:creating"
 			}
-			filled++
+			kept++
 		}
 	}
 
@@ -440,6 +454,8 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 				decision.ShouldWake = true
 				decision.Reason = reason
 			}
+		} else if unselectedSeats[name] {
+			decision.Reason = awakeReasonCityPoolUnselected
 		}
 
 		// Attached override — even drained beads wake if user is attached
@@ -737,6 +753,13 @@ func (input AwakeInput) excludeDeferredSessions(candidates []AwakeSessionBead) [
 		kept = append(kept, b)
 	}
 	return kept
+}
+
+// cityPoolSeatUnselected reports whether bead is a live seat the pool planner
+// did not select this tick. A seat inside its post-create protection keeps its
+// preference for a scaled slot.
+func (input AwakeInput) cityPoolSeatUnselected(bead AwakeSessionBead) bool {
+	return bead.State == "active" && !bead.PostCreateProtected && !input.CityPoolDemandSessions[bead.SessionName]
 }
 
 func collectActiveBeads(beads []AwakeSessionBead, template string, now time.Time) []AwakeSessionBead {

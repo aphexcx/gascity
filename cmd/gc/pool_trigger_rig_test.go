@@ -486,12 +486,18 @@ func newCityPoolTicks(t *testing.T, f *cityPoolFixture) *cityPoolTicks {
 	return &cityPoolTicks{t: t, f: f, sp: sp, clk: &clock.Fake{Time: time.Now().UTC()}, dt: newDrainTracker(), dops: newDrainOps(sp)}
 }
 
-// start runs a fixture seat in the fake provider. Its idle probe answers
-// that the seat is at rest.
+// start runs a fixture seat in the fake provider with the generation and
+// instance token a started seat carries. Its idle probe answers that the seat
+// is at rest.
 func (h *cityPoolTicks) start(seat beads.Bead) {
 	h.t.Helper()
 	name := seat.Metadata["session_name"]
+	token := "token-" + name
+	h.f.setSessionMetadata(h.t, seat.ID, map[string]string{"generation": "1", "continuation_epoch": "1", "instance_token": token})
 	if err := h.sp.Start(context.Background(), name, runtime.Config{Command: "true"}); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := h.sp.SetMeta(name, "GC_INSTANCE_TOKEN", token); err != nil {
 		h.t.Fatal(err)
 	}
 	h.sp.WaitForIdleErrors[name] = nil
@@ -771,9 +777,12 @@ func TestCityPoolUnselectedSeatLiveClaim(t *testing.T) {
 		if h.draining(seat) != "no-wake-reason" {
 			t.Fatalf("drain=%q, want no-wake-reason\n%s", h.draining(seat), h.stdout.String())
 		}
-		// Point 4: the reconciler's drain is held in memory and in the
-		// runtime's GC_DRAIN_ACK; it does not write state=draining, so the
-		// claim-side fence does not refuse this claim.
+		// Point 4: beginning the drain writes nothing to the session row; the
+		// drain lives in the tracker and the runtime's GC_DRAIN_ACK. The row
+		// reads state=draining only once a later pass consumes that ack
+		// (markDrainAckStopPending), and only from then does the claim-side
+		// fence refuse. A claim landing before that is seen by the ack-time
+		// assigned-work check and cancels the drain.
 		state, _, err := sessionFrontDoor(f.store).GetState(seat.ID)
 		if err != nil || state == session.StateDraining {
 			t.Fatalf("session row state=%q err=%v during the reconciler's drain", state, err)
