@@ -371,6 +371,9 @@ type startExecutionOptions struct {
 	readyAssignedFlags        []bool
 	poolStartDeferredTriggers workStartDeferrals
 	assignedWorkStoreRefs     []string
+	// cityPoolDemandTemplates is DesiredStateResult.cityPoolDemandTemplates for
+	// the snapshot this pass reconciles. Nil rules no pool's scaled wake.
+	cityPoolDemandTemplates map[string]bool
 	// assignedWorkStores is index-aligned with the assignedWorkBeads passed to
 	// the same reconcile pass: the store each row was read through. The
 	// orphan-close tie-break releases through it instead of re-deriving an owner
@@ -501,6 +504,14 @@ func withPoolStartDeferrals(deferred workStartDeferrals, refs []string) startExe
 	return func(opts *startExecutionOptions) {
 		opts.poolStartDeferredTriggers = deferred
 		opts.assignedWorkStoreRefs = refs
+	}
+}
+
+// withCityPoolDemandTemplates carries the snapshot's eligible city pools with a
+// complete demand read into the wake pass. It does not recompute eligibility.
+func withCityPoolDemandTemplates(templates map[string]bool) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.cityPoolDemandTemplates = templates
 	}
 }
 

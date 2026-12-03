@@ -46,11 +46,18 @@ func newCityPoolFixture(t *testing.T) *cityPoolFixture {
 
 func (f *cityPoolFixture) route(t *testing.T, rig, id string) {
 	t.Helper()
+	f.routeTo(t, 0, rig, id)
+}
+
+// routeTo routes a ticket in rig's store (the city store when rig is empty) to
+// the fixture's agent at index agent.
+func (f *cityPoolFixture) routeTo(t *testing.T, agent int, rig, id string) {
+	t.Helper()
 	store := f.store
 	if rig != "" {
 		store = f.rigs[rig]
 	}
-	b, err := store.Create(beads.Bead{ID: id, Title: id, Type: "task", Metadata: map[string]string{"gc.routed_to": f.cfg.Agents[0].QualifiedName()}})
+	b, err := store.Create(beads.Bead{ID: id, Title: id, Type: "task", Metadata: map[string]string{"gc.routed_to": f.cfg.Agents[agent].QualifiedName()}})
 	if err != nil || b.ID != id {
 		t.Fatalf("creating %s in %q: id=%s, err=%v", id, rig, b.ID, err)
 	}
@@ -63,13 +70,26 @@ func (f *cityPoolFixture) live(t *testing.T, ref string) beads.Bead {
 
 func (f *cityPoolFixture) liveAt(t *testing.T, ref string, createdAt time.Time) beads.Bead {
 	t.Helper()
-	slot := len(f.sessions) + 1
-	b := protectedPoolSessionBeadAt(fmt.Sprintf("session-%d", slot), createdAt)
-	b.Labels = []string{sessionBeadLabel, "template:worker"}
-	b.Metadata["template"] = "worker"
-	b.Metadata["agent_name"] = fmt.Sprintf("worker-%d", slot)
+	return f.liveOf(t, 0, ref, createdAt)
+}
+
+// liveOf adds a live seat of the fixture's agent at index agent.
+func (f *cityPoolFixture) liveOf(t *testing.T, agent int, ref string, createdAt time.Time) beads.Bead {
+	t.Helper()
+	n := len(f.sessions) + 1
+	template := f.cfg.Agents[agent].QualifiedName()
+	slot := 1
+	for _, s := range f.sessions {
+		if s.Metadata["template"] == template {
+			slot++
+		}
+	}
+	b := protectedPoolSessionBeadAt(fmt.Sprintf("session-%d", n), createdAt)
+	b.Labels = []string{sessionBeadLabel, "template:" + template}
+	b.Metadata["template"] = template
+	b.Metadata["agent_name"] = fmt.Sprintf("%s-%d", template, slot)
 	b.Metadata["pool_slot"] = fmt.Sprint(slot)
-	b.Metadata["session_name"] = fmt.Sprintf("worker-live-%d", slot)
+	b.Metadata["session_name"] = fmt.Sprintf("%s-live-%d", f.cfg.Agents[agent].Name, n)
 	b.Metadata[beadmeta.TriggerBeadIDMetadataKey] = "previous"
 	b.Metadata[beadmeta.TriggerBeadStoreRefMetadataKey] = ref
 	b, err := f.store.Create(b)
