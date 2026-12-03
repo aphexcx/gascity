@@ -56,6 +56,7 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/agent",
+        "//internal/apisocket",
         "//internal/beadmeta",
         "//internal/beads",
         "//internal/beads/contract",
@@ -130,6 +131,7 @@ go_test(
         "checks_semantic_test.go",
         "checks_service_secrets_test.go",
         "checks_ssh_keepalive_test.go",
+        "checks_supervisor_http_socket_test.go",
         "checks_supervisor_http_test.go",
         "checks_supervisor_launchd_spawn_type_test.go",
         "checks_supervisor_unit_ownership_test.go",
@@ -173,7 +175,15 @@ go_test(
         "//internal/suspensionstate",
         "//internal/testenv",
         "//internal/testutil",
-    ],
+    ] + select({
+        "@rules_go//go/platform:darwin": [
+            "//internal/apisocket",
+        ],
+        "@rules_go//go/platform:linux": [
+            "//internal/apisocket",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---

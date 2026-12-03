@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/apisocket"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
@@ -1475,7 +1476,11 @@ func runSupervisor(stdout, stderr io.Writer) int {
 	startedAt := time.Now()
 	bind := supCfg.Supervisor.BindOrDefault()
 	port := supCfg.Supervisor.PortOrDefault()
-	nonLocal := bind != "127.0.0.1" && bind != "localhost" && bind != "::1"
+	// gc's own API is always served on the owner-only socket. The primary TCP
+	// listener (bind:port) serves beside it only while legacy_tcp_listener is
+	// on; with it off there is no bind, so nothing is non-local or read-only.
+	legacyTCP := supCfg.Supervisor.LegacyTCPListenerEnabled()
+	nonLocal := legacyTCP && bind != "127.0.0.1" && bind != "localhost" && bind != "::1"
 	readOnly := nonLocal && !supCfg.Supervisor.AllowMutations
 	if readOnly {
 		fmt.Fprintf(stderr, "gc supervisor: binding to %s — mutation endpoints disabled (non-localhost)\n", bind) //nolint:errcheck
@@ -1535,7 +1540,7 @@ func runSupervisor(stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "gc supervisor: hardened listener: the primary bind %s is read-only (non-loopback without allow_mutations); a hardened listener needs a mutation-capable mux\n", bind) //nolint:errcheck
 			return 1
 		}
-		if hardenedCfg.BindOrDefault() == bind && hardenedCfg.Port == port {
+		if legacyTCP && hardenedCfg.BindOrDefault() == bind && hardenedCfg.Port == port {
 			fmt.Fprintf(stderr, "gc supervisor: hardened listener: %s:%d is the primary listener address; use a distinct port\n", bind, port) //nolint:errcheck
 			return 1
 		}
@@ -1562,7 +1567,13 @@ func runSupervisor(stdout, stderr io.Writer) int {
 	// Host the embedded dashboard SPA + host-side /api plane on the same
 	// listener (same-origin), so the supervisor serves the dashboard for all
 	// registered cities. Disabled with GC_SUPERVISOR_DASHBOARD=0.
-	dashboardPlane, dashErr := attachDashboard(apiMux, registry, readOnly, bind, port)
+	// The dashboard's browser origin is the TCP listener; without one (port 0)
+	// it mints no dashboard links and advertises no URL.
+	dashboardPort := port
+	if !legacyTCP {
+		dashboardPort = 0
+	}
+	dashboardPlane, dashErr := attachDashboard(apiMux, registry, readOnly, bind, dashboardPort)
 	if dashErr != nil {
 		fmt.Fprintf(stderr, "gc supervisor: dashboard: %v\n", dashErr) //nolint:errcheck
 		return 1
@@ -1588,20 +1599,34 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		}()
 	}
 
-	addr := net.JoinHostPort(bind, strconv.Itoa(port))
-	apiLis, apiErr := net.Listen("tcp", addr)
-	if apiErr != nil {
-		if supervisorAddrInUse(apiErr) && supervisorRespondingGCSupervisor(addr) {
-			fmt.Fprint(stderr, supervisorPortInUseMessage(addr, supervisor.ConfigPath())) //nolint:errcheck
-			return supervisorExitCodePortInUse
-		}
-		fmt.Fprintf(stderr, "gc supervisor: api: listen %s failed: %v\n", addr, apiErr) //nolint:errcheck
+	// The owner-only API socket binds first: a socket folder another account
+	// could open is a refusal to start, before any TCP listener comes up.
+	apiSockLis, apiSockPath, sockErr := apisocket.Listen(apisocket.SupervisorFolder(supervisor.DefaultHome()), func(err error) {
+		fmt.Fprintf(stderr, "gc supervisor: %v\n", err) //nolint:errcheck
+	})
+	if sockErr != nil {
+		fmt.Fprintf(stderr, "gc supervisor: api socket: %v\n", sockErr) //nolint:errcheck
 		return 1
 	}
-	if port >= supervisorEphemeralPortWarningThreshold {
-		_, _ = fmt.Fprintf(stderr,
-			"gc supervisor: WARNING: API binding to ephemeral port %d -- "+
-				"set port = 8372 in ~/.gc/supervisor.toml\n", port)
+	addr := net.JoinHostPort(bind, strconv.Itoa(port))
+	var apiLis net.Listener
+	if legacyTCP {
+		var apiErr error
+		apiLis, apiErr = net.Listen("tcp", addr)
+		if apiErr != nil {
+			_ = apiSockLis.Close()
+			if supervisorAddrInUse(apiErr) && supervisorRespondingGCSupervisor(addr) {
+				fmt.Fprint(stderr, supervisorPortInUseMessage(addr, supervisor.ConfigPath())) //nolint:errcheck
+				return supervisorExitCodePortInUse
+			}
+			fmt.Fprintf(stderr, "gc supervisor: api: listen %s failed: %v\n", addr, apiErr) //nolint:errcheck
+			return 1
+		}
+		if port >= supervisorEphemeralPortWarningThreshold {
+			_, _ = fmt.Fprintf(stderr,
+				"gc supervisor: WARNING: API binding to ephemeral port %d -- "+
+					"set port = 8372 in ~/.gc/supervisor.toml\n", port)
+		}
 	}
 	// Bind the hardened listener BEFORE either listener starts serving, so a
 	// hardened bind failure (port taken, overlapping bind) never leaves the
@@ -1614,23 +1639,41 @@ func runSupervisor(stdout, stderr io.Writer) int {
 		var hardenedErr error
 		hardenedLis, hardenedErr = net.Listen("tcp", hardenedAddr)
 		if hardenedErr != nil {
-			_ = apiLis.Close()
+			_ = apiSockLis.Close()
+			if apiLis != nil {
+				_ = apiLis.Close()
+			}
 			fmt.Fprintf(stderr, "gc supervisor: hardened listener: listen %s failed: %v\n", hardenedAddr, hardenedErr) //nolint:errcheck
 			return 1
 		}
 	}
 	go func() {
-		if err := apiMux.Serve(apiLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(stderr, "gc supervisor: api: %v\n", err) //nolint:errcheck
+		if err := apiMux.Serve(apiSockLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(stderr, "gc supervisor: api socket: %v\n", err) //nolint:errcheck
 		}
 	}()
+	if apiLis != nil {
+		go func() {
+			if err := apiMux.Serve(apiLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				fmt.Fprintf(stderr, "gc supervisor: api: %v\n", err) //nolint:errcheck
+			}
+		}()
+	}
 	defer func() {
 		shutCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
 		defer c()
 		apiMux.Shutdown(shutCtx) //nolint:errcheck
 	}()
-	fmt.Fprintf(stdout, "Supervisor API listening on http://%s\n", addr) //nolint:errcheck
-	writeSupervisorDashboardStartup(stdout, dashboardMounted, readOnly, bind, port)
+	// The services, orders and sessions this supervisor starts inherit the
+	// socket's path (sessions take every GC_* variable through passthroughEnv).
+	restoreAPISocketEnv := setEnvForProcessLifetime(apisocket.EnvVar, apiSockPath)
+	defer restoreAPISocketEnv()
+	fmt.Fprintf(stdout, "Supervisor API socket: %s\n", apiSockPath) //nolint:errcheck
+	if apiLis != nil {
+		fmt.Fprintf(stdout, "Supervisor API listening on http://%s\n", addr) //nolint:errcheck
+		writeLegacyTCPListenerWarning(stderr, "gc supervisor", addr, supervisor.ConfigPath(), "[supervisor]")
+	}
+	writeSupervisorDashboardStartup(stdout, dashboardMounted, readOnly, bind, dashboardPort)
 
 	if hardenedLis != nil {
 		hardenedBind := hardenedCfg.BindOrDefault()

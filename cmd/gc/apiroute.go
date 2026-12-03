@@ -3,10 +3,8 @@ package main
 import (
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/config"
@@ -82,16 +80,16 @@ func standaloneControllerClient(cityPath string) *api.Client {
 	}
 	// Non-localhost bind means API runs read-only — skip API routing
 	// (unless allow_mutations is set).
+	// A non-loopback TCP bind (while legacy_tcp_listener is on) makes the
+	// controller's API read-only on every listener, its socket included.
 	bind := cfg.API.BindOrDefault()
-	if bind != "127.0.0.1" && bind != "localhost" && bind != "::1" && !cfg.API.AllowMutations {
+	if cfg.API.LegacyTCPListenerEnabled() && bind != "127.0.0.1" && bind != "localhost" && bind != "::1" && !cfg.API.AllowMutations {
 		return nil
 	}
-	baseURL := fmt.Sprintf("http://%s", net.JoinHostPort(bind, strconv.Itoa(cfg.API.Port)))
 	// Standalone controller serves /v0/city/{cityName}/... routes via
 	// api.NewSupervisorMux, so per-city method calls need a city-scoped
-	// client. Derive the city name from config; the controller only
-	// serves one city in standalone mode.
-	return api.NewCityScopedClient(baseURL, standaloneControllerCityName(cfg, cityPath))
+	// client, on the city's socket or its legacy TCP port.
+	return standaloneAPIClient(cfg, cityPath)
 }
 
 // standaloneControllerCityName resolves the effective city name for a
@@ -147,7 +145,7 @@ func apiClientFallbackReason(cityPath string) string {
 	}
 	if controllerAlive(cityPath) != 0 {
 		tomlPath := filepath.Join(cityPath, "city.toml")
-		if cfg, err := config.Load(fsys.OSFS{}, tomlPath); err == nil && cfg.API.Port > 0 {
+		if cfg, err := config.Load(fsys.OSFS{}, tomlPath); err == nil && cfg.API.Port > 0 && cfg.API.LegacyTCPListenerEnabled() {
 			bind := cfg.API.BindOrDefault()
 			if bind != "127.0.0.1" && bind != "localhost" && bind != "::1" && !cfg.API.AllowMutations {
 				return "non-loopback-bind"

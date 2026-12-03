@@ -183,6 +183,10 @@
         "hardened": {
           "$ref": "#/$defs/HardenedListener",
           "description": "Hardened is an OPTIONAL second listener ([supervisor.hardened]) that\nserves the same mux as the primary listener but with a write-auth verify\nkey of its own, so every per-city mutation arriving on it must carry a\nsigned write grant while the primary (loopback) listener keeps\nserving first-party callers — the dashboard SPA, workspace-service\nadapters, the local gc client — that mint no grant. It exists for the\ndeployment where one supervisor must be BOTH the trusted local control\nplane and a grant-gated remote city (front the hardened port with a TLS /\nprivate-network edge; gc has no TLS of its own). See HardenedListener."
+        },
+        "legacy_tcp_listener": {
+          "type": "boolean",
+          "description": "LegacyTCPListener keeps the primary TCP listener (bind and port above)\nserving beside the owner-only API socket, so callers that still dial the\nport keep working while they move to the socket. Absent means true. Set\nfalse to serve gc's own API on the socket alone; the hardened listener is\nunaffected either way. This setting is transitional and will be removed\nonce those callers have moved."
         }
       },
       "additionalProperties": false,

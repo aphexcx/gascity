@@ -228,17 +228,19 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	}
 
 	exePath, exeErr := readSupervisorExePathHook(pid)
-	baseURL, urlErr := supervisorAPIBaseURLHook()
+	// The supervisor's API socket when it is there, else its TCP address.
+	baseURL, socketPath, urlErr := supervisorAPIEndpoint()
 	if urlErr != nil {
-		// Without a base URL we can't query /health. Don't block
+		// Without an address we can't query /health. Don't block
 		// startup — just continue silently. (The operator's `gc start`
 		// today doesn't do drift detection, so we prefer fail-open.)
 		return 0, true
 	}
+	transport := endpointTransport(socketPath)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	client := newHTTPSupervisorClient(baseURL)
+	client := newSupervisorHealthClient(baseURL, transport)
 	status, statusErr := client.Status(ctx)
 	if statusErr != nil {
 		// Supervisor is alive (PID exists) but /health didn't respond.
@@ -372,14 +374,14 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 			// not replaced" before the late replacement lands. Poll for genuine
 			// replacement *and* drift-clearance evidence until it is observed
 			// or driftReadyTimeout expires, then surface the last obstacle.
-			if msg := pollDelegatedRestartVerified(baseURL, pid, status.BuildID, commit, delegation, driftReadyTimeout); msg != "" {
+			if msg := pollDelegatedRestartVerified(newSupervisorHealthClient(baseURL, transport), pid, status.BuildID, commit, delegation, driftReadyTimeout); msg != "" {
 				fmt.Fprintln(stdout)             //nolint:errcheck // best-effort stdout
 				fmt.Fprintf(stderr, "%s\n", msg) //nolint:errcheck // best-effort stderr
 				return 1, false
 			}
 		} else {
 			// Wait for the new supervisor to come up.
-			if err := PollReady(newHTTPSupervisorClient(baseURL), driftReadyTimeout); err != nil {
+			if err := PollReady(newSupervisorHealthClient(baseURL, transport), driftReadyTimeout); err != nil {
 				fmt.Fprintln(stdout)                                                                                                                                                  //nolint:errcheck // best-effort stdout
 				fmt.Fprintf(stderr, "error: supervisor restart timed out after %s; check '%s' for details. Last known pid=%d.\n", driftReadyTimeout, supervisorStatusGuidance(), pid) //nolint:errcheck // best-effort stderr
 				return 1, false
@@ -400,7 +402,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 			newExe, _ := readSupervisorExePathHook(newPID)
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel2()
-			newStatus, statusErr2 := newHTTPSupervisorClient(baseURL).Status(ctx2)
+			newStatus, statusErr2 := newSupervisorHealthClient(baseURL, transport).Status(ctx2)
 			if statusErr2 == nil {
 				printSupervisorIdentity(stdout, supervisorIdentity{
 					PID:     newPID,
@@ -435,8 +437,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 // failure arms it can report — an unverifiable probe, a supervisor that was
 // never replaced, and a replacement whose ExecStart still serves the
 // drifted build — mirror the single-probe checks they replace.
-func pollDelegatedRestartVerified(baseURL string, oldPID int, oldBuildID, localBuildID string, d systemdDelegation, readyTimeout time.Duration) string {
-	client := newHTTPSupervisorClient(baseURL)
+func pollDelegatedRestartVerified(client *httpSupervisorClient, oldPID int, oldBuildID, localBuildID string, d systemdDelegation, readyTimeout time.Duration) string {
 	deadline := driftVerifyNow().Add(readyTimeout)
 	var lastMsg string
 	for {

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/apisocket"
 	"github.com/gastownhall/gascity/internal/cacheexec"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
@@ -347,9 +348,19 @@ func runDiscoveredCommand(entry config.DiscoveredCommand, cityPath, cityName str
 	// URL the same way the CLI routes its own API calls; an explicit
 	// ambient value stays authoritative, and the GC_NO_API escape hatch
 	// suppresses the injection like it suppresses API routing. (hq-fh9)
-	if disabled, _ := classifyGCNoAPI(os.Getenv("GC_NO_API")); !disabled && os.Getenv("GC_API_BASE_URL") == "" {
-		if baseURL := packCommandAPIBaseURL(cityPath); baseURL != "" {
-			cmd.Env = append(cmd.Env, "GC_API_BASE_URL="+baseURL)
+	// GC_API_SOCKET is the documented way for a script to reach the API (curl
+	// --unix-socket "$GC_API_SOCKET" http://localhost/...); GC_API_BASE_URL is
+	// injected beside it only while a TCP listener serves.
+	if disabled, _ := classifyGCNoAPI(os.Getenv("GC_NO_API")); !disabled {
+		if os.Getenv(apisocket.EnvVar) == "" {
+			if socketPath := packCommandAPISocketPath(cityPath); socketPath != "" {
+				cmd.Env = append(removeEnvKey(cmd.Env, apisocket.EnvVar), apisocket.EnvVar+"="+socketPath)
+			}
+		}
+		if os.Getenv("GC_API_BASE_URL") == "" {
+			if baseURL := packCommandAPIBaseURL(cityPath); baseURL != "" {
+				cmd.Env = append(cmd.Env, "GC_API_BASE_URL="+baseURL)
+			}
 		}
 	}
 	cmd.Env = mergeCanonicalScopeDoltEnv(cmd.Env, cityPath)
@@ -387,6 +398,16 @@ func packCommandAPIBaseURL(cityPath string) string {
 		cfg = nil
 	}
 	return resolveEffectiveAPIURL(cityPath, cfg)
+}
+
+// packCommandAPISocketPath resolves the API socket for a pack command's
+// environment, the same way packCommandAPIBaseURL resolves the TCP URL.
+func packCommandAPISocketPath(cityPath string) string {
+	cfg, err := config.Load(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		cfg = nil
+	}
+	return effectiveAPISocketPath(cityPath, cfg)
 }
 
 // mergeCanonicalScopeDoltEnv projects the city's canonical Dolt

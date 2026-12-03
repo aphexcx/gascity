@@ -20,6 +20,78 @@ API projects over.
   the `gc events` JSONL line schema. It references DTO components in
   `openapi.json`, so the API remains the source of truth.
 
+## Reach the API
+
+The supervisor serves its API on a Unix socket that only the city's account
+can open. gc's own commands use it, and so can any script that runs as that
+account.
+
+| Served by | Socket |
+|---|---|
+| The supervisor | `$GC_HOME/api/api.sock` (`~/.gc/api/api.sock` by default) |
+| A standalone controller (a city with an `[api]` port) | `<city>/.gc/api/api.sock` |
+
+The `api` folder is mode `0700` and the socket `0600`. A start refuses a
+folder that another account owns or can open, and the server closes any
+connection that comes from another account. A socket path longer than 100
+bytes moves to `/tmp/gascity-api-<uid>/`, under the same checks. One gc serves
+a socket at a time: while it runs it holds a lock file beside the socket
+(`api.sock.lock`), and a second start on the same socket refuses and leaves the
+first one serving.
+
+The scripts, services, orders and sessions that gc starts receive the socket's
+path in **`GC_API_SOCKET`**. Requests use the usual paths with `localhost` as
+the host, and mutations carry `X-GC-Request` as they do over TCP:
+
+```bash
+curl --unix-socket "$GC_API_SOCKET" http://localhost/v0/cities
+curl --unix-socket "$GC_API_SOCKET" -X POST -H 'X-GC-Request: true' \
+  -H 'Content-Type: application/json' -d '{"title":"from a script"}' \
+  http://localhost/v0/city/my-city/beads
+```
+
+Node and Python reach it the same way:
+
+```js
+import http from 'node:http'
+http.get({ socketPath: process.env.GC_API_SOCKET, path: '/v0/cities' },
+  (res) => res.pipe(process.stdout))
+```
+
+```python
+import http.client, os, socket
+
+class GCAPI(http.client.HTTPConnection):
+    def __init__(self):
+        super().__init__("localhost")
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(os.environ["GC_API_SOCKET"])
+
+conn = GCAPI()
+conn.request("GET", "/v0/cities")
+print(conn.getresponse().read().decode())
+```
+
+### The TCP listener
+
+By default the supervisor also serves the API on its `[supervisor]` address
+(`127.0.0.1:8372`), and a standalone controller on its `[api]` port, so callers
+that still dial that port keep working. Each start prints a warning while it
+does. Once nothing dials the port, serve the API on the socket alone:
+
+```toml
+# ~/.gc/supervisor.toml
+[supervisor]
+legacy_tcp_listener = false
+```
+
+A standalone controller takes the same key under `[api]` in its `city.toml`.
+With the TCP listener off, the dashboard has no browser address. The
+`[supervisor.hardened]` listener is unaffected either way. This setting is
+transitional and will be removed.
+
 ## Endpoint families
 
 The spec is the full reference. A brief summary of the surfaces:

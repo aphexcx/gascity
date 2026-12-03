@@ -31,6 +31,7 @@ go_test(
         "config_test.go",
         "export_gate_test.go",
         "home_fallback_test.go",
+        "legacy_tcp_listener_test.go",
         "maintenance_alert_test.go",
         "maintenance_events_test.go",
         "maintenance_gc_test.go",

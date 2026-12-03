@@ -114,7 +114,7 @@ func recordSupervisorRequest(audit requestAuditConfig, r *http.Request, status i
 		Path:            path,
 		Status:          status,
 		DurationMs:      dur.Milliseconds(),
-		RemoteAddrClass: remoteAddrClass(r.RemoteAddr),
+		RemoteAddrClass: requestRemoteAddrClass(r),
 		Host:            sanitizeAuditString(canonicalHostName(r.Host), 128),
 		OriginAllowed:   originAllowed(r.Header.Get("Origin"), audit.allowedOrigins),
 		Phase:           sanitizeAuditString(phase, 16),

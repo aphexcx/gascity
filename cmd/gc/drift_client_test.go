@@ -10,6 +10,12 @@ import (
 	"time"
 )
 
+// newHTTPSupervisorClient returns a supervisor /health client over the
+// network to baseURL, as these tests' httptest servers need.
+func newHTTPSupervisorClient(baseURL string) *httpSupervisorClient {
+	return newSupervisorHealthClient(baseURL, nil)
+}
+
 // TestHTTPSupervisorClient_StatusRoundTrips confirms the client surfaces
 // the supervisor's reported buildID. This is the load-bearing field for
 // binary-drift detection in `gc start`.

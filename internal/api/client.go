@@ -307,6 +307,10 @@ type Client struct {
 	// request, never captured. nil means no grant is attached (a city that
 	// authenticates on X-GC-Request alone, or one fronted by a bearer edge).
 	grantSource GrantSource
+
+	// transport carries a local client's requests and event streams; nil is
+	// the default network transport. NewSocketClient sets the API socket's.
+	transport http.RoundTripper
 }
 
 // IsRemote reports whether this client targets a remote city over the control
@@ -472,7 +476,7 @@ func (c *Client) waitForEventOnce(ctx context.Context, requestID, successType, f
 
 	httpClient := c.streamClient
 	if httpClient == nil {
-		httpClient = &http.Client{}
+		httpClient = &http.Client{Transport: c.transport}
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -623,7 +627,13 @@ func NewCityScopedClient(baseURL, cityName string) *Client {
 }
 
 func newClient(baseURL, cityName string) *Client {
-	httpClient := &http.Client{Timeout: defaultClientTimeout}
+	return newClientVia(baseURL, cityName, nil)
+}
+
+// newClientVia builds a client whose requests, event streams included, go
+// through transport; nil uses the default network transport.
+func newClientVia(baseURL, cityName string, transport http.RoundTripper) *Client {
+	httpClient := &http.Client{Timeout: defaultClientTimeout, Transport: transport}
 	cw, err := genclient.NewClientWithResponses(
 		baseURL,
 		genclient.WithHTTPClient(httpClient),
@@ -638,7 +648,7 @@ func newClient(baseURL, cityName string) *Client {
 		// every method rather than panicking.
 		return &Client{initErr: &clientInitError{err: err}}
 	}
-	return &Client{cw: cw, baseURL: baseURL, cityName: cityName}
+	return &Client{cw: cw, baseURL: baseURL, cityName: cityName, transport: transport}
 }
 
 // requireCityScope reports an error if the client was constructed as a

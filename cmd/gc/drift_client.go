@@ -11,8 +11,9 @@ import (
 )
 
 // httpSupervisorClient is the production SupervisorClient implementation.
-// It calls the supervisor's /health endpoint over plain HTTP to discover
-// build identity and to verify post-restart readiness.
+// It calls the supervisor's /health endpoint over HTTP, on the API socket or
+// the TCP port, to discover build identity and to verify post-restart
+// readiness.
 //
 // /health is the right endpoint for both purposes: it is the supervisor's
 // canonical liveness probe (no auth, no per-city scope, fast), and it
@@ -22,14 +23,16 @@ type httpSupervisorClient struct {
 	httpClient *http.Client
 }
 
-// newHTTPSupervisorClient returns a client targeting baseURL. The base
+// newSupervisorHealthClient returns a client targeting baseURL whose requests
+// go through transport (the API socket's, or nil for the network). The base
 // URL must include scheme and authority (e.g. "http://127.0.0.1:8080");
 // /health is appended at request time.
-func newHTTPSupervisorClient(baseURL string) *httpSupervisorClient {
+func newSupervisorHealthClient(baseURL string, transport http.RoundTripper) *httpSupervisorClient {
 	return &httpSupervisorClient{
 		baseURL: strings.TrimSuffix(baseURL, "/"),
 		httpClient: &http.Client{
-			Timeout: 5 * time.Second,
+			Timeout:   5 * time.Second,
+			Transport: transport,
 		},
 	}
 }

@@ -32,6 +32,7 @@ go_library(
 go_test(
     name = "workspacesvc_test",
     srcs = [
+        "direct_base_url_test.go",
         "manager_test.go",
         "orphan_reap_test.go",
         "proxy_process_test.go",

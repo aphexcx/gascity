@@ -5,11 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"strconv"
 	"testing"
-
-	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
 func TestSupervisorStatusJSON(t *testing.T) {
@@ -180,22 +176,10 @@ func TestSupervisorAPIReachable_StatusFiltering(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 
-			u, err := url.Parse(srv.URL)
-			if err != nil {
-				t.Fatalf("parse server URL: %v", err)
-			}
-			port, err := strconv.Atoi(u.Port())
-			if err != nil {
-				t.Fatalf("parse server port: %v", err)
-			}
-
-			origLoad := supervisorLoadConfig
-			supervisorLoadConfig = func(string) (supervisor.Config, error) {
-				return supervisor.Config{
-					Supervisor: supervisor.Section{Bind: u.Hostname(), Port: port},
-				}, nil
-			}
-			t.Cleanup(func() { supervisorLoadConfig = origLoad })
+			// No API socket is there, so the probe asks the TCP address.
+			origBaseURL := supervisorAPIBaseURLHook
+			supervisorAPIBaseURLHook = func() (string, error) { return srv.URL, nil }
+			t.Cleanup(func() { supervisorAPIBaseURLHook = origBaseURL })
 
 			if got := supervisorAPIReachable(); got != tc.want {
 				t.Fatalf("supervisorAPIReachable() = %v, want %v (status %d)", got, tc.want, tc.code)

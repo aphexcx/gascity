@@ -16,6 +16,9 @@ var configEffectiveAPIBaseURLHook = func() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if !cfg.Supervisor.LegacyTCPListenerEnabled() {
+		return "", fmt.Errorf("the supervisor serves no TCP listener (legacy_tcp_listener = false)")
+	}
 	bind := cfg.Supervisor.BindOrDefault()
 	switch bind {
 	case "0.0.0.0":
@@ -44,7 +47,7 @@ func configEffectiveAPIURL(state State) string {
 		return baseURL
 	}
 	cfg := state.Config()
-	if cfg == nil || cfg.API.Port <= 0 {
+	if cfg == nil || cfg.API.Port <= 0 || !cfg.API.LegacyTCPListenerEnabled() {
 		return ""
 	}
 	bind := cfg.API.BindOrDefault()
