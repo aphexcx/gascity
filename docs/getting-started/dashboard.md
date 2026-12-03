@@ -36,7 +36,7 @@ listening, and the next run prints a new address.
 | `gc dashboard serve` | The same command under a second name |
 | `gc dashboard --api <url>` | Passes requests to that API address instead of the supervisor's socket |
 | Any of these with no terminal (a script or an agent), while the supervisor can serve it | Prints one line saying to run `gc dashboard` in a terminal, and exits |
-| Any of these with no supervisor running, in a terminal or not | Prints how to start it, and exits |
+| Any of these with no supervisor running, in a terminal or not | Prints how to start it, and exits; with no terminal, both lines print: how to start it, then the line above |
 
 <Note>
 While `legacy_tcp_listener` is on (the default) the supervisor also serves the

@@ -106,22 +106,27 @@ func bindDashboardFlags(cmd *cobra.Command, apiURL *string, noOpen *bool) {
 // runDashboard serves the dashboard on its own local port until ctx ends or
 // the process gets Ctrl-C or SIGTERM, and exits 1 if the proxy cannot start,
 // printing why, or stops serving on its own first. With no API to reach it
-// says what to do, terminal or not; with a dashboard to serve but no terminal
-// on stdout it prints one line and ends instead; all of these exit 0.
+// says what to do, terminal or not, and with no terminal on stdout the
+// no-terminal line follows; with a dashboard to serve but no terminal on
+// stdout it prints that line alone and ends instead; all of these exit 0.
 func runDashboard(ctx context.Context, apiURLOverride string, noOpen bool, stdout, stderr io.Writer) error {
 	upstream, err := resolveDashboardUpstream(apiURLOverride)
-	if errors.Is(err, errSupervisorTCPListenerOff) {
-		// The supervisor runs, its socket is not there, and it has no TCP
-		// address either: a supervisor started before its socket existed.
-		fmt.Fprintf(stdout, "The supervisor runs, but its API socket is not at %s; restart it (%q, then %q), then run %q again.\n", //nolint:errcheck // best-effort stdout
-			supervisorAPISocketPath(), "gc supervisor stop", "gc supervisor start", "gc dashboard")
-		return nil
-	}
+	terminal := dashboardOutputIsTerminal(stdout)
 	if err != nil {
-		fmt.Fprintf(stdout, "The dashboard needs the gc supervisor; start it with %q, then run %q again.\n", "gc supervisor start", "gc dashboard") //nolint:errcheck // best-effort stdout
+		if errors.Is(err, errSupervisorTCPListenerOff) {
+			// The supervisor runs, its socket is not there, and it has no TCP
+			// address either: a supervisor started before its socket existed.
+			fmt.Fprintf(stdout, "The supervisor runs, but its API socket is not at %s; restart it (%q, then %q), then run %q again.\n", //nolint:errcheck // best-effort stdout
+				supervisorAPISocketPath(), "gc supervisor stop", "gc supervisor start", "gc dashboard")
+		} else {
+			fmt.Fprintf(stdout, "The dashboard needs the gc supervisor; start it with %q, then run %q again.\n", "gc supervisor start", "gc dashboard") //nolint:errcheck // best-effort stdout
+		}
+		if !terminal {
+			fmt.Fprintln(stdout, dashboardNoTerminalLine) //nolint:errcheck // best-effort stdout
+		}
 		return nil
 	}
-	if !dashboardOutputIsTerminal(stdout) {
+	if !terminal {
 		fmt.Fprintln(stdout, dashboardNoTerminalLine) //nolint:errcheck // best-effort stdout
 		return nil
 	}

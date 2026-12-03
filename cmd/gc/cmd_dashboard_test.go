@@ -159,11 +159,13 @@ func TestDashboardSaysHowToStartTheSupervisorWhenNoneRuns(t *testing.T) {
 }
 
 // TestDashboardNamesAMissingSupervisorOrSocketWithOrWithoutATerminal pins
-// order 2 of the first review's fix round: gc dashboard finds out whether a
-// dashboard can be served before it checks for a terminal, so with no
-// supervisor running, or with a running supervisor whose socket is missing
-// and that has no TCP address, the caller gets that case's own line whether
-// standard output is a terminal or not.
+// order 2 of the first review's fix round, as order 2 of the second review's
+// fix round amends it: gc dashboard finds out whether a dashboard can be
+// served before it checks for a terminal, so with no supervisor running, or
+// with a running supervisor whose socket is missing and that has no TCP
+// address, the caller gets that case's own line whether standard output is a
+// terminal or not. In a terminal that line is all it prints; with no terminal
+// the no-terminal line follows it.
 func TestDashboardNamesAMissingSupervisorOrSocketWithOrWithoutATerminal(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -206,7 +208,11 @@ func TestDashboardNamesAMissingSupervisorOrSocketWithOrWithoutATerminal(t *testi
 					if err != nil {
 						t.Fatalf("gc dashboard %v: %v", args, err)
 					}
-					if want := tc.want(); stdout != want {
+					want := tc.want()
+					if !terminal {
+						want += dashboardNoTerminalLine + "\n"
+					}
+					if stdout != want {
 						t.Fatalf("gc dashboard %v printed %q (stderr %q), want %q", args, stdout, stderr, want)
 					}
 					if got := opened(); got != "" {
