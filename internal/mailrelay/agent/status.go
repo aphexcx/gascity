@@ -108,16 +108,58 @@ func serveHealth(path string, b *board) (func() error, error) {
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(s)
 	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+	return serve(l, &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}), nil
+}
+
+// serve serves srv on l until the returned stop is called. Stop waits up to
+// five seconds for requests in flight, then closes every connection still
+// open, and returns only once no handler runs, so none outlives the run.
+func serve(l net.Listener, srv *http.Server) func() error {
+	handlers := &handlerGate{next: srv.Handler}
+	srv.Handler = handlers
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(l) }()
 	return func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		err := srv.Shutdown(ctx)
+		if err != nil {
+			err = errors.Join(err, srv.Close())
+		}
 		if serveErr := <-served; !errors.Is(serveErr, http.ErrServerClosed) {
 			err = errors.Join(err, serveErr)
 		}
+		handlers.close()
 		return err
-	}, nil
+	}
+}
+
+// handlerGate counts the handlers running so serve's stop can wait for the
+// last one, and turns away a request that reaches it after the stop.
+type handlerGate struct {
+	next    http.Handler
+	mu      sync.Mutex
+	closed  bool
+	running sync.WaitGroup
+}
+
+func (g *handlerGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	g.running.Add(1)
+	g.mu.Unlock()
+	defer g.running.Done()
+	g.next.ServeHTTP(w, r)
+}
+
+// close turns away every later request and waits for the handlers running.
+func (g *handlerGate) close() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+	g.running.Wait()
 }

@@ -2,11 +2,16 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/builtinpacks"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/fsys/fsystest"
 	"github.com/gastownhall/gascity/internal/packman"
 )
 
@@ -190,29 +195,54 @@ fetched = "2026-01-01T00:00:00Z"
 	}
 }
 
-// TestWarmSyntheticCacheVerifierReusesPositiveVerdictsAcrossPasses pins the
-// ready fast path's two halves, and like the pass-scoped test above the
-// assertions are deliberately opposed: with no cross-pass memo the first
-// fails, and with a memo that never re-validates the second fails.
-//
-// Half one is the performance contract. Re-reading every cached pack file on
-// every config load — and a config load happens on every gc command — is what
-// made the ready path cost O(bundled pack files) per command. The only
-// corruption the stat fingerprint cannot see is one that preserves BOTH size
-// and mtime, so that is what proves the memo was consulted rather than the
-// tree re-read. It is also the contract's documented blind spot, stated here
-// as a test rather than left to a comment.
-//
-// packContentHashCache used to make the same trade, but #5367 closed it there
-// by adding ctime to that fingerprint — precisely because mtime-preserving
-// tooling does exist (cp -p, rsync --checksum --times). So this assertion now
-// pins a gap the sibling no longer has, and it should be inverted into a
-// self-healing assertion when the ctime follow-up lands here too.
-//
-// Half two is the self-healing contract that blind spot must not swallow. Any
-// ordinary write moves size or mtime, so a later pass still re-runs the full
-// validator and reports the corruption for repair.
-func TestWarmSyntheticCacheVerifierReusesPositiveVerdictsAcrossPasses(t *testing.T) {
+// TestEnsureBuiltinRuntimeAssetsRunsNoFullCheckOfAnUnchangedCache pins what a
+// readiness pass costs once the bundled caches are verified. Every gc command
+// that builds the city's configuration runs at least one pass, and a single
+// command runs several; a pass that walks each cache and re-reads every cached
+// pack file is what made a gc call cost most of a second on a sandboxed file
+// system. A pass over a cache nothing has touched must run no full check; the
+// stat stamp it takes instead still notices any change (the tests below).
+func TestEnsureBuiltinRuntimeAssetsRunsNoFullCheckOfAnUnchangedCache(t *testing.T) {
+	clearGCEnv(t) // isolated GC_HOME, so these cache paths are unique to this test
+	newCity := func() string {
+		city := t.TempDir()
+		// A locked public-repository source too, so the pass covers both
+		// bundled repositories' caches.
+		writePreflightImportLock(t, city, strings.TrimPrefix(config.PublicGastownPackVersion, "sha:"))
+		return city
+	}
+	city := newCity()
+	materializeBuiltinPacksForTest(t, city)
+	// The repair path that builds a missing cache checks only the pack root it
+	// wrote, so the next question about that cache is its first full check.
+	// Ask it once before counting.
+	materializeBuiltinPacksForTest(t, city)
+
+	before := builtinpacks.SyntheticRepoFullChecks()
+	for pass := 0; pass < 3; pass++ {
+		if err := EnsureBuiltinRuntimeAssets(city, io.Discard); err != nil {
+			t.Fatalf("readiness pass %d: %v", pass, err)
+		}
+	}
+	if n := builtinpacks.SyntheticRepoFullChecks() - before; n != 0 {
+		t.Fatalf("three readiness passes over unchanged caches ran %d full checks, want 0: each pass walks and re-reads the bundled pack caches again", n)
+	}
+
+	// A first, cold pass for another city over the same verified caches asks
+	// the same question and gets the same answer.
+	before = builtinpacks.SyntheticRepoFullChecks()
+	materializeBuiltinPacksForTest(t, newCity())
+	if n := builtinpacks.SyntheticRepoFullChecks() - before; n != 0 {
+		t.Fatalf("a cold readiness pass over verified caches ran %d full checks, want 0", n)
+	}
+}
+
+// TestSyntheticCacheVerifierNoticesAnMtimePreservingCorruptionAcrossPasses pins
+// the self-healing contract for the edit a size+mtime fingerprint cannot see:
+// different bytes at the same size, with the mtime put back, as cp -p or rsync
+// --times leave it. The change time still moves, and the stamp covers it, so a
+// later pass re-runs the full check and reports the cache for repair.
+func TestSyntheticCacheVerifierNoticesAnMtimePreservingCorruptionAcrossPasses(t *testing.T) {
 	clearGCEnv(t) // isolated GC_HOME, so this cache path is unique to this test
 	source, ok := builtinpacks.Source("core")
 	if !ok {
@@ -224,56 +254,45 @@ func TestWarmSyntheticCacheVerifierReusesPositiveVerdictsAcrossPasses(t *testing
 	}
 	commit := bundledPackImportCommit()
 	cacheDir := materializeSyntheticCacheForTest(t, source, commit)
-
-	if !newWarmSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
-		t.Fatal("freshly materialized cache reported invalid by the warm verifier")
+	target := filepath.Join(cacheDir, filepath.FromSlash(pack.Subpath), "pack.toml")
+	info, err := os.Lstat(target)
+	if err != nil {
+		t.Fatalf("stat cached core pack.toml: %v", err)
+	}
+	if _, ok := fsys.ChangeTimeNanos(info); !ok {
+		t.Skip("this platform exposes no change time; an edit that keeps size and mtime is its documented blind spot")
 	}
 
-	target := filepath.Join(cacheDir, filepath.FromSlash(pack.Subpath), "pack.toml")
+	if !newSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
+		t.Fatal("freshly materialized cache reported invalid")
+	}
+	fsystest.WaitForClockPast(t, target)
+
 	original, err := os.ReadFile(target)
 	if err != nil {
 		t.Fatalf("reading cached core pack.toml: %v", err)
 	}
-	info, err := os.Stat(target)
-	if err != nil {
-		t.Fatalf("stat cached core pack.toml: %v", err)
-	}
-
-	// Same length as the original, so only the bytes differ. Flip a bit rather
-	// than splice in a chosen byte: the first byte of this file is already "#",
-	// so an "overwrite byte 0 with #" corruption reproduces the original
-	// exactly and asserts nothing.
-	invisible := make([]byte, len(original))
-	copy(invisible, original)
+	// Flip a bit rather than splice in a chosen byte: the first byte of this
+	// file is already "#", so an "overwrite byte 0 with #" corruption
+	// reproduces the original exactly and asserts nothing.
+	invisible := append([]byte(nil), original...)
 	invisible[len(invisible)-1] ^= 0x20
-	if len(invisible) != len(original) || string(invisible) == string(original) {
-		t.Fatalf("invisible corruption must preserve length (%d vs %d) and change content", len(invisible), len(original))
-	}
-	if err := os.WriteFile(target, invisible, 0o644); err != nil {
+	if err := os.WriteFile(target, invisible, info.Mode().Perm()); err != nil {
 		t.Fatalf("writing size-preserving corruption: %v", err)
 	}
 	if err := os.Chtimes(target, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatalf("restoring mtime: %v", err)
 	}
-
-	if !newWarmSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
-		t.Error("a later pass re-read the cached tree instead of reusing the memoized verdict; the per-command re-read of every pack file is back")
+	after, err := os.Lstat(target)
+	if err != nil {
+		t.Fatalf("stat after corruption: %v", err)
+	}
+	if after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+		t.Fatalf("premise: size and mtime must be unchanged (%d/%v -> %d/%v)", info.Size(), info.ModTime(), after.Size(), after.ModTime())
 	}
 
-	// Now an ordinary corruption. Keep it a different length from the original
-	// so the fingerprint moves at any timestamp resolution — the same
-	// discipline the revision tests apply, and the reason this assertion
-	// cannot flake on a coarse-granularity runner.
-	visible := append([]byte("[pack]\nname = \"tampered\"\n"), original...)
-	if len(visible) == len(original) {
-		t.Fatalf("visible corruption must differ in length from the %d-byte original", len(original))
-	}
-	if err := os.WriteFile(target, visible, 0o644); err != nil {
-		t.Fatalf("writing size-changing corruption: %v", err)
-	}
-
-	if newWarmSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
-		t.Error("a corrupted cache reported valid; the ready path would never repair it")
+	if newSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
+		t.Error("a cache corrupted at the same size with its mtime put back reported valid; the ready path would never repair it")
 	}
 }
 
@@ -309,16 +328,12 @@ func firstExecutableCachedFile(t *testing.T, cacheDir string) (string, os.FileIn
 	return found, info
 }
 
-// TestWarmSyntheticCacheVerifierNoticesAModeChange pins the first of the two
-// gaps between the stat fingerprint and what ValidateSyntheticRepo actually
-// rejects.
-//
-// validatePackFiles fails a cached file whose permission bits differ from the
-// embedded copy, but chmod moves ctime — NOT mtime — and leaves size untouched.
-// A fingerprint over path+size+mtime alone therefore cannot see it, so a
-// stale positive verdict would let the ready path keep serving a cache whose
-// bd shim is no longer executable. The memo must not outlive a chmod.
-func TestWarmSyntheticCacheVerifierNoticesAModeChange(t *testing.T) {
+// TestSyntheticCacheVerifierNoticesAModeChangeAcrossPasses pins that a verdict
+// from an earlier pass does not outlive a chmod. validatePackFiles fails a
+// cached file whose permission bits differ from the embedded copy, but chmod
+// moves neither size nor mtime, so a stamp over those alone would let the
+// ready path keep serving a cache whose bd shim is no longer executable.
+func TestSyntheticCacheVerifierNoticesAModeChangeAcrossPasses(t *testing.T) {
 	clearGCEnv(t) // isolated GC_HOME, so this cache path is unique to this test
 	source, ok := builtinpacks.Source("core")
 	if !ok {
@@ -327,8 +342,8 @@ func TestWarmSyntheticCacheVerifierNoticesAModeChange(t *testing.T) {
 	commit := bundledPackImportCommit()
 	cacheDir := materializeSyntheticCacheForTest(t, source, commit)
 
-	if !newWarmSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
-		t.Fatal("freshly materialized cache reported invalid by the warm verifier")
+	if !newSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
+		t.Fatal("freshly materialized cache reported invalid")
 	}
 
 	target, before := firstExecutableCachedFile(t, cacheDir)
@@ -339,26 +354,25 @@ func TestWarmSyntheticCacheVerifierNoticesAModeChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat after chmod: %v", err)
 	}
-	// Guard the premise: if chmod ever moved size or mtime, the existing
-	// fingerprint would catch this for the wrong reason and the assertion
-	// below would pass vacuously.
+	// Guard the premise: if chmod ever moved size or mtime, the stamp would
+	// catch this for the wrong reason and the assertion below would pass
+	// vacuously.
 	if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
 		t.Fatalf("chmod changed size/mtime (%d/%v -> %d/%v); this test no longer isolates the mode gap",
 			before.Size(), before.ModTime(), after.Size(), after.ModTime())
 	}
 
-	if newWarmSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
-		t.Errorf("a cache whose %s lost its executable bit reported valid; the stat fingerprint is no longer covering mode, so the ready path would never repair it", filepath.Base(target))
+	if newSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
+		t.Errorf("a cache whose %s lost its executable bit reported valid; the stamp no longer covers mode, so the ready path would never repair it", filepath.Base(target))
 	}
 }
 
-// TestWarmSyntheticCacheVerifierNoticesAnUnexpectedDirectory pins the second
-// gap. validateSyntheticRepoFileSet rejects any directory outside the layout's
-// allowed set, but a fingerprint over files alone would skip directory entries
-// entirely, so an added directory would change no hashed entry — it contains no
-// files, and a parent directory's own mtime is never hashed. This is why the
-// walk hashes directory paths; the memo must not outlive a stray directory.
-func TestWarmSyntheticCacheVerifierNoticesAnUnexpectedDirectory(t *testing.T) {
+// TestSyntheticCacheVerifierNoticesAnUnexpectedDirectoryAcrossPasses pins that
+// a verdict from an earlier pass does not outlive a stray directory.
+// validateSyntheticRepoFileSet rejects any directory outside the layout's
+// allowed set, and an empty added directory moves no file's stat at all; only
+// the stamped parent directory's own mtime shows it.
+func TestSyntheticCacheVerifierNoticesAnUnexpectedDirectoryAcrossPasses(t *testing.T) {
 	clearGCEnv(t) // isolated GC_HOME, so this cache path is unique to this test
 	source, ok := builtinpacks.Source("core")
 	if !ok {
@@ -367,18 +381,19 @@ func TestWarmSyntheticCacheVerifierNoticesAnUnexpectedDirectory(t *testing.T) {
 	commit := bundledPackImportCommit()
 	cacheDir := materializeSyntheticCacheForTest(t, source, commit)
 
-	if !newWarmSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
-		t.Fatal("freshly materialized cache reported invalid by the warm verifier")
+	if !newSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
+		t.Fatal("freshly materialized cache reported invalid")
 	}
+	fsystest.WaitForClockPast(t, cacheDir)
 
 	// Empty on purpose: a directory holding a file would move that file's
-	// entry into the hash and pass for the wrong reason.
+	// entry into the stamp and pass for the wrong reason.
 	stray := filepath.Join(cacheDir, "unexpected-dir")
 	if err := os.Mkdir(stray, 0o755); err != nil {
 		t.Fatalf("creating unexpected directory: %v", err)
 	}
 
-	if newWarmSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
-		t.Error("a cache containing an unexpected directory reported valid; the stat fingerprint is no longer covering directory entries, so the ready path would never repair it")
+	if newSyntheticCacheVerifier().Valid(cacheDir, builtinpacks.Repository, commit) {
+		t.Error("a cache containing an unexpected directory reported valid; the stamp no longer covers directory entries, so the ready path would never repair it")
 	}
 }

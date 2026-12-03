@@ -2101,15 +2101,14 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			ackErr := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "injected_unobserved", "", "provider-nudge-return")
 			return true, errors.Join(bookkeepErr, ackErr)
 		}
-		if _, recErr := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), err, time.Now()); recErr != nil {
-			return false, errors.Join(bookkeepErr, recErr)
-		}
+		_, recErr := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), err, time.Now())
 		if errors.Is(err, tmux.ErrNudgeDraftDeferred) {
 			// Surface the blocker to the dispatcher/operator. Retrying a changed
 			// batch must neither modify its old draft nor silently spend attempts.
-			return false, errors.Join(bookkeepErr, err)
+			// A failed hold notice is reported beside the blocker, not in its place.
+			return false, errors.Join(bookkeepErr, err, recErr)
 		}
-		return false, bookkeepErr
+		return false, errors.Join(bookkeepErr, recErr)
 	}
 	if !result.Landed() {
 		// The runtime declined without an error (e.g. the session stopped

@@ -2369,6 +2369,20 @@ type APIConfig struct {
 	// reads fails closed if the key is ever dropped. The GC_CITY_READ_REQUIRED=1
 	// env var has the same effect.
 	ReadAuthRequired bool `toml:"read_auth_required,omitempty"`
+	// LegacyTCPListener keeps a standalone controller's TCP listener (port and
+	// bind above) serving beside its owner-only API socket, so callers that
+	// still dial the port keep working while they move to the socket. Absent
+	// means true. Set false to serve the API on the socket alone (port > 0 still
+	// turns the API on). Ignored under the supervisor, which reads its own
+	// [supervisor] legacy_tcp_listener. This setting is transitional and will be
+	// removed once those callers have moved.
+	LegacyTCPListener *bool `toml:"legacy_tcp_listener,omitempty"`
+}
+
+// LegacyTCPListenerEnabled reports whether a standalone controller's TCP
+// listener serves beside its API socket (legacy_tcp_listener, default true).
+func (c APIConfig) LegacyTCPListenerEnabled() bool {
+	return c.LegacyTCPListener == nil || *c.LegacyTCPListener
 }
 
 // BindOrDefault returns the bind address, defaulting to "127.0.0.1".

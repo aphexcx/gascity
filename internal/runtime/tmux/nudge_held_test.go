@@ -68,6 +68,11 @@ func TestNudgeRecoversEarlierOpaquePaste(t *testing.T) {
 					switch {
 					case slices.Contains(args, "show-environment") && args[len(args)-1] == "GC_PROVIDER":
 						return "GC_PROVIDER=claude", nil
+					case stagingStartup && terminalRetry && slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "capture-pane -p -e -J "):
+						// The line cannot be read after the submit, so the proof
+						// of the submit is inconclusive and the busy delivery
+						// keeps its terminal, unverified verdict.
+						return "", errors.New("pane unavailable")
 					case slices.Contains(args, "capture-pane") || (slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "capture-pane ")):
 						pane := "────\n❯ " + draft + "\n────"
 						if scenario == "suggestion" && draft == "" {
@@ -218,6 +223,12 @@ func TestOwnedPasteShape(t *testing.T) {
 	digest := runtime.NudgePayloadDigest("one\ntwo\nthree")
 	staged := digest + ":1700000000000:2:" + digest + ":"
 	shape := staged + runtime.NudgePayloadDigest("[Pasted text #12 +2 lines]")
+	// One line of text that a narrow composer breaks into rows: at a space,
+	// and inside a token longer than a row.
+	const line = "Run gc hook --claim now, then report: abcdefghijklmnopqrstuvwxyz0123456789"
+	lineDigest := runtime.NudgePayloadDigest(line)
+	lineStaged := lineDigest + ":1700000000000:0:" + lineDigest + ":"
+	const lineRows = "Run gc hook --claim now, then\nreport:\nabcdefghijklmnopqr\nstuvwxyz0123456789"
 	for _, tc := range []struct {
 		name, stored, shape, draft string
 		want                       bool
@@ -227,7 +238,14 @@ func TestOwnedPasteShape(t *testing.T) {
 		{"late wrong count", digest, staged, "[Pasted text #12 +3 lines]", false},
 		{"late two placeholders", digest, staged, "[Pasted text #12 +2 lines]\n[Pasted text #13]", false},
 		{"late attached", "attached:" + digest, staged, "[Pasted text #12 +2 lines]", false},
-		{"late inline", digest, staged, "one\ntwo\nthree", false},
+		{"late inline", digest, staged, "one\ntwo\nthree", true},
+		{"late inline one row", lineDigest, lineStaged, line, true},
+		{"late inline broken into rows", lineDigest, lineStaged, lineRows, true},
+		{"late inline edited", lineDigest, lineStaged, lineRows + " human", false},
+		{"late inline row break for a newline", digest, staged, "one two\nthree", false},
+		{"late inline extra newline", lineDigest, lineStaged, "Run gc hook --claim now, then\n\nreport:\nabcdefghijklmnopqr\nstuvwxyz0123456789", false},
+		{"late inline unconfirmed", "pending:" + lineDigest, lineStaged, line, false},
+		{"late inline attached", "attached:" + lineDigest, lineStaged, line, false},
 		{"wrong count", digest, shape, "[Pasted text #12 +3 lines]", false},
 		{"no provenance", "", shape, "[Pasted text #12 +2 lines]", false},
 		{"pending observed", "pending:" + digest, shape, "[Pasted text #12 +2 lines]", true},
@@ -249,8 +267,24 @@ func TestOwnedPasteShape(t *testing.T) {
 		})
 	}
 	t.Run("record rendering before retry", checkRecoveryBindsLatePlaceholder)
+	t.Run("late placeholder of a payload with carriage returns", checkRecoveryBindsLateCarriageReturnPlaceholder)
+	// The direct path's matcher counts a carriage return as Claude Code does,
+	// through the wanted count it passes to collapsedPasteHasLines.
+	t.Run("direct matcher counts carriage returns", func(t *testing.T) {
+		for _, tc := range []struct{ message, placeholder string }{
+			{"one\r\ntwo\r\nthree\nfour", "[Pasted text #1 +5 lines]"},
+			{"one\rtwo\nthree\nfour", "[Pasted text #1 +3 lines]"},
+		} {
+			if !collapsedNudgeDraftMatches(tc.placeholder, tc.message) {
+				t.Errorf("%q did not match its placeholder %q", tc.message, tc.placeholder)
+			}
+		}
+	})
 	t.Run("unseen paste age limit", checkUnseenPasteAgeLimit)
 	t.Run("unseen paste retirement guards", checkUnseenPasteRetirementGuards)
+	t.Run("record inline rendering before retry", checkRecoveryBindsLateInlineRendering)
+	t.Run("late inline paste after an empty-composer hold", checkLateInlinePasteAfterUnseenHold)
+	t.Run("unobserved shape on another provider", checkUnobservedShapeOnAnotherProvider)
 	t.Run("empty composer before late render", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			tm, pane := newRecoveryPane(t)
@@ -459,6 +493,167 @@ func checkRecoveryBindsLatePlaceholder(t *testing.T) {
 			t.Fatalf("confirmed late paste: recovered=%t enters=%d err=%v", recovered, pane.enters, err)
 		}
 	})
+}
+
+// A payload with carriage returns is pasted and staged by the delivery
+// itself, then shown late as Claude Code's collapsed placeholder, which counts
+// each carriage return as a line. The staged count must be that same count for
+// the placeholder to bind to the paste.
+func checkRecoveryBindsLateCarriageReturnPlaceholder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newRecoveryPane(t)
+		const message = "one\r\ntwo\r\nthree\nfour" // five line breaks as Claude Code reads them
+		receipt, err := tm.nudgeSessionDeliveryWith(t.Name(), message, func(_, text string, _ time.Duration) (int, error) {
+			return len(text), nil
+		})
+		if err != nil || receipt.Submit != runtime.NudgeSubmitUnconfirmed {
+			t.Fatalf("unseen paste: %+v, %v", receipt, err)
+		}
+		if parts := strings.Split(pane.options[nudgeDraftShapeOption], ":"); len(parts) != 5 || parts[2] != "5" {
+			t.Fatalf("staged shape %q, want the five line breaks Claude Code reads", pane.options[nudgeDraftShapeOption])
+		}
+		pane.agePaste(t, time.Minute)
+		pane.draft = "[Pasted text #1 +5 lines]"
+		read := func(content string) composerReading {
+			return readNudgeComposer(content, DefaultReadyPromptPrefix, true)
+		}
+		recovered, _, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", pane.draft, "new message", "", true, read)
+		if !recovered || err != nil || pane.enters != 1 {
+			t.Fatalf("late placeholder of the paste: recovered=%t enters=%d err=%v shape=%q", recovered, pane.enters, err, pane.options[nudgeDraftShapeOption])
+		}
+	})
+}
+
+// A late inline rendering binds to the paste once its rows read back as the
+// paste's text. The recorded rendering keeps the rows as the composer broke
+// them, so a later check compares what is shown, not the payload.
+func checkRecoveryBindsLateInlineRendering(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newRecoveryPane(t)
+		const message = "Run gc hook --claim now, then report the result to the operator"
+		const rendering = "Run gc hook --claim now, then report the\nresult to the operator"
+		digest := runtime.NudgePayloadDigest(message)
+		at := time.Now().UnixMilli()
+		pane.options[nudgeDraftPayloadOption] = digest
+		pane.options[nudgeDraftShapeOption] = fmt.Sprintf("%s:%d:0:%s:", digest, at, digest)
+		pane.options[nudgeDraftIdentityOption] = digest + ":"
+		pane.draft = rendering
+		recoverPaste := func() (bool, error) {
+			read := func(content string) composerReading {
+				return readNudgeComposer(content, DefaultReadyPromptPrefix, true)
+			}
+			owned, _, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", pane.draft, "new message", "", true, read)
+			return owned, err
+		}
+		if recovered, err := recoverPaste(); recovered || !errors.Is(err, ErrNudgeDraftDeferred) || pane.enters != 0 {
+			t.Fatalf("young paste: recovered=%t enters=%d err=%v", recovered, pane.enters, err)
+		}
+		want := fmt.Sprintf("%s:%d:0:%s:%s", digest, at, normalizedNudgeDigest(rendering), runtime.NudgePayloadDigest(rendering))
+		if got := pane.options[nudgeDraftShapeOption]; got != want {
+			t.Fatalf("late inline rendering recorded as %q, want %q", got, want)
+		}
+		pane.agePaste(t, time.Minute)
+		pane.draft = "Run gc hook --claim now, then report the\nresult to someone else"
+		if recovered, err := recoverPaste(); recovered || err != nil || pane.enters != 0 {
+			t.Fatalf("changed rendering: recovered=%t enters=%d err=%v", recovered, pane.enters, err)
+		}
+		pane.draft = rendering
+		if recovered, err := recoverPaste(); !recovered || err != nil || pane.enters != 1 || !slices.Equal(pane.submitted, []string{rendering}) {
+			t.Fatalf("confirmed late inline paste: recovered=%t enters=%d submitted=%q err=%v", recovered, pane.enters, pane.submitted, err)
+		}
+	})
+}
+
+// The review's six steps, at the runtime. An inline paste is taken by the
+// terminal and not shown before the render wait ends; a later nudge is held on
+// the empty composer; then the paste shows inline and outlives the recovery
+// age. A rendering of that paste is submitted once and the later nudge
+// follows. Other text is preserved input, refused as a draft the queue holds.
+func checkLateInlinePasteAfterUnseenHold(t *testing.T) {
+	const first = "Run gc hook --claim now, then report: abcdefghijklmnopqrstuvwxyz0123456789"
+	for _, tc := range []struct {
+		name, rendering string
+		recovered       bool
+	}{
+		{"one row", first, true},
+		{"broken into rows", "Run gc hook --claim now, then\nreport:\nabcdefghijklmnopqr\nstuvwxyz0123456789", true},
+		{"changed", "Run gc hook --claim now, then\nreport: something else", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, pane := newRecoveryPane(t)
+				const next = "follow-up reminder"
+				// Steps 1 and 2: accepted, not shown within the render wait.
+				receipt, err := tm.nudgeSessionDeliveryWith(t.Name(), first, func(_, text string, _ time.Duration) (int, error) {
+					return len(text), nil
+				})
+				if err != nil || receipt.Submit != runtime.NudgeSubmitUnconfirmed {
+					t.Fatalf("unseen first paste: %+v, %v", receipt, err)
+				}
+				digest := runtime.NudgePayloadDigest(first)
+				if shape := pane.options[nudgeDraftShapeOption]; pane.options[nudgeDraftPayloadOption] != digest ||
+					!strings.HasPrefix(shape, digest+":") || !strings.HasSuffix(shape, ":0:"+normalizedNudgeDigest(first)+":") {
+					t.Fatalf("unseen paste marks: payload=%q shape=%q", pane.options[nudgeDraftPayloadOption], shape)
+				}
+				// Steps 3 and 4: a later nudge meets the empty composer.
+				refused := func(_, _ string, _ time.Duration) (int, error) {
+					t.Fatal("pasted over the earlier paste")
+					return 0, nil
+				}
+				if d, err := tm.nudgeSessionDeliveryWith(t.Name(), next, refused); !errors.Is(err, runtime.ErrNudgePasteUnseen) || d.Held == nil {
+					t.Fatalf("empty composer: want an unseen-paste hold, got delivery=%+v err=%v", d, err)
+				}
+				// Step 5: the paste shows inline, older than the recovery age.
+				pane.draft = tc.rendering
+				pane.agePaste(t, time.Minute)
+				// Step 6: the later nudge again.
+				pastes := 0
+				paste := pane.paste("")
+				d, err := tm.nudgeSessionDeliveryWith(t.Name(), next, func(target, text string, timeout time.Duration) (int, error) {
+					pastes++
+					return paste(target, text, timeout)
+				})
+				if !tc.recovered {
+					if !errors.Is(err, ErrNudgeDraftDeferred) || !errors.Is(err, runtime.ErrNudgeDraftUnowned) || errors.Is(err, runtime.ErrNudgePasteUnseen) {
+						t.Fatalf("changed late paste: want a draft hold the queue counts, got %v", err)
+					}
+					if d.Landed() || d.Held == nil || d.Held.State != "unowned_draft" || pastes != 0 || pane.enters != 0 || pane.draft != tc.rendering {
+						t.Fatalf("changed late paste: delivery=%+v pastes=%d enters=%d draft=%q", d, pastes, pane.enters, pane.draft)
+					}
+					return
+				}
+				if err != nil || !d.Landed() || pastes != 1 {
+					t.Fatalf("late inline paste: delivery=%+v err=%v pastes=%d", d, err, pastes)
+				}
+				if want := []string{tc.rendering, next}; !slices.Equal(pane.submitted, want) {
+					t.Fatalf("submitted %q, want the late paste once and then the later nudge: %q", pane.submitted, want)
+				}
+			})
+		})
+	}
+}
+
+// A pane of another provider never records a late rendering, so an unobserved
+// shape is not its to recover. It is left alone before any ownership query.
+func checkUnobservedShapeOnAnotherProvider(t *testing.T) {
+	tm, pane := newRecoveryPane(t)
+	digest := runtime.NudgePayloadDigest("one\ntwo\nthree")
+	pane.options[nudgeDraftPayloadOption] = digest
+	pane.options[nudgeDraftShapeOption] = fmt.Sprintf("%s:%d:2:%s:", digest, time.Now().Add(-time.Minute).UnixMilli(), digest)
+	var queries []string
+	tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+		if slices.Contains(args, "show-hooks") || slices.Contains(args, "display-message") || slices.Contains(args, nudgeDraftIdentityOption) {
+			queries = append(queries, strings.Join(args, " "))
+		}
+		return pane.exec(args)
+	}}
+	read := func(content string) composerReading {
+		return readNudgeComposer(content, DefaultReadyPromptPrefix, false)
+	}
+	owned, since, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", "[Pasted text #1 +2 lines]", "next", "", false, read)
+	if owned || err != nil || !since.IsZero() || len(queries) != 0 {
+		t.Fatalf("recovered=%t since=%s err=%v queries=%q; want the shape left alone with no ownership query", owned, since, err, queries)
+	}
 }
 
 func TestNudgeHeldAgeAndStateChangeLogging(t *testing.T) {

@@ -16,7 +16,7 @@ import (
 
 // A missing session must never resolve to another session with the same prefix.
 func TestExactSessionTargetsRealTmux(t *testing.T) {
-	for _, operation := range []string{"kill missing", "stop missing", "read environment", "write environment", "send keys", "stop present"} {
+	for _, operation := range []string{"kill missing", "stop missing", "read environment", "write environment", "send keys", "stop present", "hold present", "hold restaged", "hold missing"} {
 		t.Run(operation, func(t *testing.T) {
 			guard := tmuxtest.NewGuard(t)
 			cfg := DefaultConfig()
@@ -68,6 +68,8 @@ func TestExactSessionTargetsRealTmux(t *testing.T) {
 				if present, err := tm.HasSession("abc"); err != nil || present {
 					t.Errorf("stopped abc present = %v, error = %v", present, err)
 				}
+			case "hold present", "hold restaged", "hold missing":
+				checkUnseenPasteHoldTargets(t, tm, operation)
 			}
 			if present, err := tm.HasSession("abc-foreign"); err != nil || !present {
 				t.Errorf("foreign session survived = %v, error = %v", present, err)

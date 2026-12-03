@@ -2737,6 +2737,9 @@ it can request a wake for a non-running recipient.
 Unread mail alone does not request a wake.
 A recipient can use mail_wake_from to request a reminder for listed local senders.
 Use -s/--subject for the reply subject and -m/--message for the reply body.
+A reply needs a body: a reply with none is refused and nothing is stored.
+gc reads standard input only for -m -, so a body of several lines goes in a
+here-document after -m -.
 
 With --context/--city-url, the message ID and its thread belong to the
 selected city. Both remote delivery modes use the sender
@@ -2746,10 +2749,21 @@ selected city. Both remote delivery modes use the sender
 gc mail reply <id> [-s subject] [-m body] [flags]
 ```
 
+**Example:**
+
+```
+gc mail reply gc-42 -m "Merged in #12"
+gc mail reply gc-42 words after the id are the body
+gc mail reply gc-42 -s "Re: review" -m - <<'EOF'
+Looks good.
+One nit in the second hunk.
+EOF
+```
+
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--json` | bool |  | emit JSONL result |
-| `-m`, `--message` | string |  | reply body text |
+| `-m`, `--message` | string |  | reply body text ("-" reads it from standard input) |
 | `--notify` | bool |  | request a recipient turn (including a managed wake if not running), even with earlier unread mail |
 | `-s`, `--subject` | string |  | reply subject line |
 
@@ -2765,6 +2779,9 @@ A recipient can use mail_wake_from to request a reminder for listed local sender
 Use --from to override the sender identity.
 Use --to as an alternative to the positional &lt;to&gt; argument.
 Use -s/--subject for the summary line and -m/--message for the body text.
+gc reads standard input only for -m -, so a body of several lines goes in a
+here-document after -m -. A send given no body while text waits on standard
+input is refused, not sent without it; a subject-only send is otherwise fine.
 Use --all to broadcast to all live sessions (excluding sender and "human").
 
 Use --dedup &lt;key&gt; for repeating notifications (patrol and cooldown orders
@@ -2798,6 +2815,10 @@ gc mail send [<to>] [<body>] [flags]
 gc mail send mayor "Build is green"
 gc mail send mayor -s "Build is green"
 gc mail send myrig/reviewer -s "Need investigation" -m "Attach logs from the last failed run"
+gc mail send mayor -s "Review notes" -m - <<'EOF'
+First finding.
+Second finding.
+EOF
 gc mail send --to mayor "Build is green"
 gc mail send human "Review needed for PR #42"
 gc mail send worker "Priority task" --notify
@@ -2811,7 +2832,7 @@ gc mail send worker -s "disk warning" --dedup "disk-warn:hq"
 | `--dedup` | string |  | suppress the send while a live message with this dedup key is in the same mailbox (provider permitting) |
 | `--from` | string |  | sender identity (default: $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human") |
 | `--json` | bool |  | emit JSONL result |
-| `-m`, `--message` | string |  | message body text |
+| `-m`, `--message` | string |  | message body text ("-" reads it from standard input) |
 | `--notify` | bool |  | request a recipient turn (including a managed wake if not running), even with earlier unread mail |
 | `-s`, `--subject` | string |  | message subject line |
 | `--to` | string |  | recipient address (alternative to positional argument) |

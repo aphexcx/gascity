@@ -362,11 +362,15 @@ func sendNudgeQueueMail(cityPath string, cfg *config.City, to, subject, body, de
 	if filer, ok := mailer.(mail.FilingProvider); ok && dedupKey != "" {
 		// A dispatcher can exit after delivery, before saving the receipt.
 		// Filing lookup also finds a notice its recipient already archived.
+		// The key names one notice; a filing under it whose text has changed
+		// since (a setting the text quotes was edited) is still that notice.
 		bucket := sha256.Sum256([]byte(dedupKey))
 		dir := citylayout.RuntimePath(cityPath, "nudges", "hold-notices", fmt.Sprintf("%02x", bucket[0]))
 		bodyHash := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
 		return runtime.WithProviderStateDirLock(dir, func() error {
-			if _, found, err := filer.LookupFiling(dedupKey, bodyHash); err != nil || found {
+			if _, found, err := filer.LookupFiling(dedupKey, bodyHash); found || errors.Is(err, mail.ErrFilingMismatch) {
+				return nil
+			} else if err != nil {
 				return err
 			}
 			_, err := filer.SendFiling("nudge-dispatcher", to, subject, body, dedupKey, bodyHash)
@@ -384,6 +388,21 @@ func sendNudgeQueueMail(cityPath string, cfg *config.City, to, subject, body, de
 type draftHoldNotice struct {
 	key  string
 	hold nudgequeue.DraftHold
+}
+
+// draftHoldNoticeRetryDelay is how long a hold notice that could not be sent
+// waits before its next try.
+const draftHoldNoticeRetryDelay = 5 * time.Minute
+
+// draftHoldNoticeKey names the one notice of a hold episode: the session, its
+// generation, when the episode began and what holds it (an empty composer or
+// a draft), so two episodes that begin at one instant file two notices.
+func draftHoldNoticeKey(key string, hold nudgequeue.DraftHold) string {
+	kind := "draft"
+	if hold.PasteUnseen {
+		kind = "unseen-paste"
+	}
+	return fmt.Sprintf("nudge-hold/%s/%s/%s/%d/%s", key, hold.SessionID, hold.ContinuationEpoch, hold.Since.UnixNano(), kind)
 }
 
 // Reserve the session notice under the queue lock. The lease lets another
@@ -460,8 +479,7 @@ func (notice draftHoldNotice) send(cityPath string, now time.Time) error {
 			resolveRigPaths(cityPath, cfg.Rigs)
 			subject := "NUDGE HOLD: " + key
 			body := draftHoldNoticeBody(key, notice.hold.PasteUnseen, cfg.Session.NudgeUnseenPasteAgeDuration())
-			dedupKey := fmt.Sprintf("nudge-hold/%s/%s/%s/%d", key, notice.hold.SessionID, notice.hold.ContinuationEpoch, notice.hold.Since.UnixNano())
-			sendErr = sendNudgeQueueMail(cityPath, cfg, to, subject, body, dedupKey)
+			sendErr = sendNudgeQueueMail(cityPath, cfg, to, subject, body, draftHoldNoticeKey(key, notice.hold))
 		}
 	}
 	saveErr := nudgequeue.WithState(cityPath, func(state *nudgeQueueState) error {
@@ -472,6 +490,10 @@ func (notice draftHoldNotice) send(cityPath string, now time.Time) error {
 		hold.NotifyLease = time.Time{}
 		if sendErr == nil {
 			hold.NotifiedAt = now.UTC()
+		} else {
+			// Keep the lease as a backoff: a notice that cannot be sent now
+			// (no recipient set, mail down) is not tried on every pass.
+			hold.NotifyLease = now.UTC().Add(draftHoldNoticeRetryDelay)
 		}
 		state.DraftHolds[key] = hold
 		return nil

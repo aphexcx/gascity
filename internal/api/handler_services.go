@@ -52,7 +52,7 @@ func serviceRequestAllowed(w http.ResponseWriter, status workspacesvc.Status, r 
 	}
 	if !directPublished {
 		internalProxyRequest := r.Header.Get("X-GC-Request") != ""
-		if !isLoopbackRemoteAddr(r.RemoteAddr) && !internalProxyRequest {
+		if !requestFromLocalPeer(r) && !internalProxyRequest {
 			problemServiceRouteNotFound.writeTo(w)
 			return false
 		}

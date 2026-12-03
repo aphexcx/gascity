@@ -1,0 +1,55 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "apisocket",
+    srcs = [
+        "apisocket.go",
+        "listen_unix.go",
+        "peercred_darwin.go",
+        "peercred_linux.go",
+        "unsupported.go",
+    ],
+    importpath = "github.com/gastownhall/gascity/internal/apisocket",
+    visibility = ["//:__subpackages__"],
+    deps = select({
+        "@rules_go//go/platform:darwin": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@rules_go//go/platform:linux": [
+            "@org_golang_x_sys//unix",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+go_test(
+    name = "apisocket_test",
+    srcs = [
+        "apisocket_test.go",
+        "testenv_import_test.go",
+    ],
+    embed = [":apisocket"],
+    deps = [
+        "//internal/testenv",
+    ] + select({
+        "@rules_go//go/platform:darwin": [
+            "//internal/testutil",
+        ],
+        "@rules_go//go/platform:linux": [
+            "//internal/testutil",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
+
+filegroup(
+    name = "bazel_repo_srcs",
+    srcs = glob(
+        ["**"],
+        allow_empty = True,
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)

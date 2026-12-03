@@ -50,6 +50,27 @@ func TestCoreOrdersValidate(t *testing.T) {
 	}
 }
 
+// TestJsonlExportOrderLeavesTheStoreIdleAfterATimeout pins a gap between the
+// order's timeout and its cooldown interval. The cooldown counts from the time
+// a run fires, so with interval == timeout a run killed at its deadline is
+// followed at once by the next, and a store too slow to export runs one export
+// after another for ever.
+func TestJsonlExportOrderLeavesTheStoreIdleAfterATimeout(t *testing.T) {
+	o := readOrder(t, "jsonl-export.toml")
+	interval, err := time.ParseDuration(o.Interval)
+	if err != nil {
+		t.Fatalf("jsonl-export interval %q: %v", o.Interval, err)
+	}
+	timeout, err := time.ParseDuration(o.Timeout)
+	if err != nil {
+		t.Fatalf("jsonl-export timeout %q: %v", o.Timeout, err)
+	}
+	const minIdle = 5 * time.Minute
+	if idle := interval - timeout; idle < minIdle {
+		t.Fatalf("jsonl-export interval %s - timeout %s leaves %s idle after a timeout, want at least %s", interval, timeout, idle, minIdle)
+	}
+}
+
 // assertEventExecOrder checks an event-triggered exec order: it must validate,
 // listen for the expected event type, dispatch via exec (not a formula/pool),
 // and point at a script that is actually embedded in the pack.
@@ -280,7 +301,7 @@ func TestRenudgeStaleHumanGatesOrder(t *testing.T) {
 //     matching the sibling scripts' cross-rig convention.
 //   - Timestamp parsing is portable: GNU-only `date -d` returns empty on
 //     BSD/macOS, skipping every gate and silently disabling the sweep, so the
-//     BSD `date -ju -f` fallback (matching wisp-compact.sh) is required.
+//     BSD `date -ju -f` fallback is required.
 //   - Loud-fail: an undeliverable send must surface and NOT be recorded. As
 //     with the creation notify, surfacing requires a NON-ZERO exit (the
 //     controller logs an exec order's output only on a non-zero exit), so the
@@ -320,8 +341,7 @@ func TestRenudgeStaleHumanGatesScriptContract(t *testing.T) {
 	}
 	// Timestamp parsing must be portable: GNU-only `date -d` returns empty on
 	// BSD/macOS, which skips every gate at the age check and silently disables
-	// the whole sweep. The BSD `date -ju -f` fallback (matching wisp-compact.sh)
-	// is load-bearing.
+	// the whole sweep. The BSD `date -ju -f` fallback is load-bearing.
 	if !strings.Contains(body, "date -ju -f") {
 		t.Error("renudge-stale-human-gates.sh must parse timestamps portably via the BSD `date -ju -f` fallback; GNU-only `date -d` disables the sweep on macOS")
 	}

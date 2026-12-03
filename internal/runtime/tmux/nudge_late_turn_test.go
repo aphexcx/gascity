@@ -92,7 +92,7 @@ func (l *lateTurnPane) stageSeenPaste(t *testing.T, message, rendering string) {
 	t.Helper()
 	l.pane.loseEnter = true
 	d, err := l.deliver(t, message, lateTurnOwner, rendering)
-	if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitUnconfirmed {
+	if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
 		t.Fatalf("staging a seen paste: delivery=%+v err=%v", d, err)
 	}
 	if l.pastes != 1 || l.pane.enters == 0 || l.pane.draft != rendering {

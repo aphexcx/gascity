@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -5640,6 +5641,196 @@ func TestDraftHoldNoticeSaysWhatIsThere(t *testing.T) {
 		got := bodies(t, f)
 		if len(got) != 2 || strings.Count(strings.Join(got, "\n"), draftHoldNoticeDraftText) != 1 {
 			t.Fatalf("want one notice for each hold, got %q", got)
+		}
+	})
+}
+
+// A hold notice that cannot be sent is reported beside the refusal, never in
+// its place, and is not tried again on every pass: the next try waits out a
+// retry delay longer than the queue's. Once a recipient is set, that try
+// sends it.
+func TestDraftHoldNoticeFailureKeepsTheRefusal(t *testing.T) {
+	dir, store, target := newDraftHoldNoticeCity(t, "nudge_hold_notice_delay='1ns'\n")
+	cityToml := filepath.Join(dir, "city.toml")
+	configured, err := os.ReadFile(cityToml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unset := strings.Replace(string(configured), "park_alert_to='operator'\n", "", 1)
+	if unset == string(configured) {
+		t.Fatalf("fixture has no recipient to remove:\n%s", configured)
+	}
+	if err := os.WriteFile(cityToml, []byte(unset), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if target.cfg, err = loadCityConfigWithoutBuiltinPackRefresh(dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	target.agent = config.Agent{Name: "worker"}
+	refusal := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	fake := runtime.NewFake()
+	fake.NudgeErrors = map[string]error{"worker": refusal}
+	if err := fake.Start(context.Background(), "worker", runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	item := newQueuedNudgeWithOptions("worker", "held reminder", "session", time.Now().Add(-time.Minute), queuedNudgeOptions{SessionID: target.sessionID, SessionName: "worker", ContinuationEpoch: "1"})
+	if err := enqueueQueuedNudgeWithStore(dir, beads.NudgesStore{Store: store}, item); err != nil {
+		t.Fatal(err)
+	}
+	var lease time.Time
+	pass := func(t *testing.T) error {
+		t.Helper()
+		if err := withNudgeQueueState(dir, func(state *nudgeQueueState) error {
+			for i := range state.Pending {
+				state.Pending[i].DeliverAfter = time.Now().Add(-time.Second)
+			}
+			if hold, ok := state.DraftHolds["worker"]; ok && !lease.IsZero() {
+				hold.NotifyLease = lease
+				state.DraftHolds["worker"] = hold
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, fake, 0, worker.LiveObservation{Running: true})
+		if delivered || !errors.Is(err, tmux.ErrNudgeDraftDeferred) || !errors.Is(err, runtime.ErrNudgeDraftUnowned) {
+			t.Fatalf("the refusal must reach the caller: delivered=%t err=%v", delivered, err)
+		}
+		return err
+	}
+	notices := func(t *testing.T) int {
+		t.Helper()
+		letters, err := beadmail.New(store).Inbox("operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(letters)
+	}
+
+	// The hold opens; its notice falls due on the next pass and cannot be sent.
+	if err := pass(t); strings.Contains(fmt.Sprint(err), "park_alert_to") {
+		t.Fatalf("notice tried before its delay: %v", err)
+	}
+	failedAt := time.Now()
+	if err := pass(t); !strings.Contains(fmt.Sprint(err), "session.park_alert_to is unset") {
+		t.Fatalf("a failed notice must be reported beside the refusal: %v", err)
+	}
+	state, err := nudgequeue.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := state.DraftHolds["worker"]
+	if !hold.NotifiedAt.IsZero() || !hold.NotifyLease.After(failedAt.Add(defaultQueuedNudgeRetryDelay)) {
+		t.Fatalf("a failed notice must wait out its retry delay: %+v", hold)
+	}
+	// Passes inside the retry delay do not try the notice again.
+	for range 3 {
+		if err := pass(t); strings.Contains(fmt.Sprint(err), "park_alert_to") {
+			t.Fatalf("notice retried inside its delay: %v", err)
+		}
+	}
+	// The operator sets a recipient; once the delay has passed, the notice goes.
+	if err := os.WriteFile(cityToml, configured, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lease = time.Now().Add(-time.Second)
+	if err := pass(t); strings.Contains(fmt.Sprint(err), "notice") {
+		t.Fatalf("notice after the retry delay: %v", err)
+	}
+	lease = time.Time{}
+	if got := notices(t); got != 1 {
+		t.Fatalf("notices after the retry = %d, want 1", got)
+	}
+	if err := pass(t); strings.Contains(fmt.Sprint(err), "notice") || notices(t) != 1 {
+		t.Fatalf("a sent notice was tried again: %v", err)
+	}
+}
+
+// Each hold episode files one notice under its own key. The key names the
+// kind of hold, so an empty-box hold and a draft hold that start at one
+// instant are two notices. A notice already filed for an episode counts as
+// sent even when its text has changed since, as it does when a dispatcher
+// exits after the send and the unseen-paste age is edited before the retry.
+func TestDraftHoldNoticeFilesOncePerEpisode(t *testing.T) {
+	unseen := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen)
+	unowned := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	setup := func(t *testing.T) (string, beads.Store, nudgeTarget, string) {
+		t.Helper()
+		dir, store, target := newDraftHoldNoticeCity(t, "nudge_hold_notice_delay='0s'\nnudge_unseen_paste_age='7m'\n")
+		var err error
+		if target.cfg, err = loadCityConfigWithoutBuiltinPackRefresh(dir, nil); err != nil {
+			t.Fatal(err)
+		}
+		item := newQueuedNudgeWithOptions("worker", "held reminder", "session", time.Now().Add(-time.Hour), queuedNudgeOptions{SessionID: target.sessionID, SessionName: "worker", ContinuationEpoch: "1"})
+		if err := enqueueQueuedNudge(dir, item); err != nil {
+			t.Fatal(err)
+		}
+		return dir, store, target, item.ID
+	}
+	bodies := func(t *testing.T, store beads.Store) []string {
+		t.Helper()
+		letters, err := beadmail.New(store).Inbox("operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, letter := range letters {
+			got = append(got, letter.Body)
+		}
+		return got
+	}
+	at := time.Now().UTC().Add(-time.Hour)
+
+	t.Run("two kinds at one instant", func(t *testing.T) {
+		_, store, target, id := setup(t)
+		for _, cause := range []error{unseen, unowned} {
+			if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, cause, at); err != nil {
+				t.Fatalf("refusal %v: %v", cause, err)
+			}
+		}
+		got := bodies(t, store)
+		if len(got) != 2 || !slices.Contains(got, draftHoldNoticeEmptyText) || !slices.Contains(got, draftHoldNoticeDraftText) {
+			t.Fatalf("want one notice for each hold, got %q", got)
+		}
+	})
+
+	t.Run("filed before the receipt was saved", func(t *testing.T) {
+		dir, store, target, id := setup(t)
+		if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, unseen, at); err != nil {
+			t.Fatal(err)
+		}
+		if got := bodies(t, store); len(got) != 1 {
+			t.Fatalf("first notice: %q", got)
+		}
+		// The dispatcher exited after the send: the receipt never reached the queue.
+		if err := withNudgeQueueState(dir, func(state *nudgeQueueState) error {
+			hold := state.DraftHolds["worker"]
+			hold.NotifiedAt = time.Time{}
+			state.DraftHolds["worker"] = hold
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cityToml := filepath.Join(dir, "city.toml")
+		configured, err := os.ReadFile(cityToml)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cityToml, []byte(strings.Replace(string(configured), "nudge_unseen_paste_age='7m'", "nudge_unseen_paste_age='9m'", 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, unseen, at.Add(time.Minute)); err != nil {
+			t.Fatalf("an episode's filed notice must count as sent: %v", err)
+		}
+		state, err := nudgequeue.LoadState(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hold := state.DraftHolds["worker"]; hold.NotifiedAt.IsZero() {
+			t.Fatalf("receipt not recorded: %+v", hold)
+		}
+		if got := bodies(t, store); len(got) != 1 {
+			t.Fatalf("the episode's notice was filed again: %q", got)
 		}
 	})
 }

@@ -65,13 +65,13 @@ func EnsureBuiltinRuntimeAssets(cityPath string, warningWriter io.Writer) error 
 		return nil
 	}
 	// The ready fast path re-validates the shared synthetic cache so an
-	// in-place corruption after readiness is still detected and repaired. It
-	// uses a verifier that reuses an earlier pass's positive verdict while the
-	// cache tree's stat fingerprint is unchanged, so that guarantee no longer
-	// re-reads every cached pack file on every config load.
+	// in-place corruption after readiness is still detected and repaired. The
+	// validator restamps the cache on every question and runs its full check
+	// only when the stamp moved, so that guarantee costs one stat pass, not a
+	// walk and a re-read of every cached pack file, on every config load.
 	if state.ready {
-		warm := newWarmSyntheticCacheVerifier()
-		if requiredBuiltinSourcesUsable(cityPath, warm) && lockedBundledImportsUsable(cityPath, warm) {
+		pass := newSyntheticCacheVerifier()
+		if requiredBuiltinSourcesUsable(cityPath, pass) && lockedBundledImportsUsable(cityPath, pass) {
 			return nil
 		}
 	}

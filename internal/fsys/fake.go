@@ -645,7 +645,7 @@ func (fi fakeFileInfo) IsDir() bool        { return fi.dir }
 // Sys returns a stat shape carrying Dev/Ino (consumed via reflection by
 // fileIdentityFromSys) plus Ctime in nanoseconds since the epoch — the fake
 // equivalent of *syscall.Stat_t's platform-specific Ctim/Ctimespec field,
-// consumed by internal/config's statCtimeNanos. Real files have no userspace
+// consumed by ChangeTimeNanos. Real files have no userspace
 // syscall that sets ctime; Fake mirrors that by only ever advancing it from
 // WriteFile (see nextCTime), never from a caller-supplied value.
 func (fi fakeFileInfo) Sys() any {
