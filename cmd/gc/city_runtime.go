@@ -154,10 +154,14 @@ type CityRuntime struct {
 	detachedOrphan     *detachedOrphanLane
 	detachedOrphanOnce sync.Once
 
-	orderSweepWatchdogLast             time.Time
-	orderTrackingRetentionWatchdogLast time.Time
-	nudgeMailSweepWatchdogLast         time.Time
-	wispIndexMigrationApplied          bool
+	// orderTrackingRetention is the closed order-tracking retention lane: the
+	// pass that runs on its own goroutine so the loop never waits on it
+	// (order_tracking_retention_lane.go). It owns the pass's interval stamp.
+	orderTrackingRetention orderTrackingRetentionLane
+
+	orderSweepWatchdogLast     time.Time
+	nudgeMailSweepWatchdogLast time.Time
+	wispIndexMigrationApplied  bool
 
 	rec events.Recorder
 	cs  *controllerState // nil when controller-managed bead stores are unavailable
@@ -494,7 +498,9 @@ func newCityRuntime(p CityRuntimeParams) (*CityRuntime, error) {
 		managedDoltPort:   managedDoltPort,
 		logPrefix:         logPrefix,
 		stdout:            p.Stdout,
-		stderr:            p.Stderr,
+		// Serialized: the order-tracking retention lane writes its lines from
+		// its own goroutine while the loop writes its own.
+		stderr: lockedStderr(p.Stderr),
 	}
 	cr.svc = workspacesvc.NewManager(&serviceRuntime{cr: cr})
 	if err := cr.svc.Reload(); err != nil {
@@ -810,6 +816,13 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	// The closed order-tracking retention pass runs on its own goroutine, so the
+	// loop below — order dispatch, the ticks and the nudge wake-up — never waits
+	// on it. It starts only now, so readiness does not wait on it either. The
+	// deferred stop runs before the deferred shutdown() above, so the lane has
+	// exited before the stores it deletes through are closed.
+	cr.startOrderTrackingRetentionLane(ctx)
+	defer cr.stopOrderTrackingRetentionLane()
 	// Track pool instance liveness for death detection.
 	var prevPoolRunning map[string]bool
 	runTick := func(trigger string) {
@@ -1543,7 +1556,6 @@ func (cr *CityRuntime) dispatchOrders(ctx context.Context, cityRoot string) {
 	}
 	cr.rescanOrderDispatcherIfDue(ctx, cityRoot, now)
 	cr.runOrderTrackingSweepWatchdog(now)
-	cr.runOrderTrackingRetentionWatchdog(now)
 	cr.runNudgeMailSweepWatchdog(now)
 	if cr.od != nil {
 		cr.od.dispatch(ctx, cityRoot, now)
@@ -1664,7 +1676,7 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(now time.Time) {
 	}
 	cr.orderSweepWatchdogLast = now
 
-	stores, _, closeOpened, storeErr := cr.orderTrackingSweepStores()
+	stores, _, closeOpened, storeErr := cr.orderTrackingSweepStores(cr.cfg)
 	defer closeOpened()
 	if len(stores) == 0 {
 		if storeErr != nil && cr.stderr != nil {
@@ -1708,21 +1720,44 @@ func bulkDeleteMaxAge(_ *config.City) time.Duration {
 	return 24 * time.Hour
 }
 
-// runOrderTrackingRetentionWatchdog deletes closed order-tracking beads that
-// are past their TTL (defaulting to 7d) and beyond the retain-10 floor, at
-// most once every orderTrackingRetentionWatchdogInterval. It deletes at most
-// orderTrackingRetentionWatchdogDeleteBudget beads per invocation.
-func (cr *CityRuntime) runOrderTrackingRetentionWatchdog(now time.Time) {
-	if !cr.orderTrackingRetentionWatchdogLast.IsZero() &&
-		now.Sub(cr.orderTrackingRetentionWatchdogLast) < orderTrackingRetentionWatchdogInterval {
+// runOrderTrackingRetentionWatchdog is one pass of the order-tracking retention
+// lane (order_tracking_retention_lane.go). It deletes closed order-tracking
+// beads that are past their TTL (defaulting to 7d) and beyond the retain-10
+// floor, at most once every orderTrackingRetentionWatchdogInterval, counted
+// from the start of a pass, and at most
+// orderTrackingRetentionWatchdogDeleteBudget beads per pass.
+//
+// The lane's goroutine is its only caller outside tests, so it runs beside the
+// tick: it reads the config through serviceConfigSnapshot and keeps its stamp
+// on the lane. A pass asked for while another runs returns at once. ctx is the
+// lane's: canceling it, or spending orderTrackingRetentionPassBudget, stops the
+// pass at its next list or delete, and the next pass's own list finds what is
+// left. Every pass that reaches the stores ends with one pass line.
+func (cr *CityRuntime) runOrderTrackingRetentionWatchdog(ctx context.Context, now time.Time) {
+	if ctx.Err() != nil {
 		return
 	}
-	cr.orderTrackingRetentionWatchdogLast = now
+	lane := &cr.orderTrackingRetention
+	if !lane.beginPass() {
+		return
+	}
+	defer lane.endPass()
+	if !lane.due(now) {
+		return
+	}
+	if cr.orderTrackingRetentionShedForFSPressure(lane) {
+		return
+	}
+	lane.last = now
+	began := time.Now()
+	passCtx, release := lane.budgeted(ctx)
+	defer release()
+	cfg := cr.serviceConfigSnapshot()
 
 	// The cityPath guard is a test affordance: real controllers always set it,
 	// so the backup-age check below always runs in production.
 	if cr.cityPath != "" {
-		if safe, reason := doctor.BulkDeleteSafe(cr.cityPath, cr.cfg, bulkDeleteMaxAge(cr.cfg), now); !safe {
+		if safe, reason := doctor.BulkDeleteSafe(cr.cityPath, cfg, bulkDeleteMaxAge(cfg), now); !safe {
 			if cr.stderr != nil {
 				fmt.Fprintf(cr.stderr, "%s: order-tracking retention watchdog: skipping bulk delete — %s\n", cr.logPrefix, reason) //nolint:errcheck // best-effort stderr
 			}
@@ -1730,7 +1765,7 @@ func (cr *CityRuntime) runOrderTrackingRetentionWatchdog(now time.Time) {
 		}
 	}
 
-	stores, _, closeOpened, storeErr := cr.orderTrackingSweepStores()
+	stores, _, closeOpened, storeErr := cr.orderTrackingSweepStores(cfg)
 	defer closeOpened()
 	if len(stores) == 0 {
 		if storeErr != nil && cr.stderr != nil {
@@ -1739,15 +1774,17 @@ func (cr *CityRuntime) runOrderTrackingRetentionWatchdog(now time.Time) {
 		return
 	}
 
-	policy := orderTrackingRetentionPolicyForConfig(cr.cfg)
-	deleted, sweepErr := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
-		stores, now, policy, nil, orderTrackingRetentionWatchdogDeleteBudget)
+	policy := orderTrackingRetentionPolicyForConfig(cfg)
+	sweep, sweepErr := sweepClosedOrderTrackingRetentionAcrossStoresUntil(
+		passCtx, stores, now, policy, nil, orderTrackingRetentionWatchdogDeleteBudget)
+	cut := orderTrackingRetentionCut(passCtx, sweep.cut)
 	if err := errors.Join(storeErr, sweepErr); err != nil && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: order-tracking retention watchdog: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
 	}
-	if deleted > 0 && cr.stderr != nil {
-		fmt.Fprintf(cr.stderr, "%s: order-tracking retention watchdog: pruned %d closed bead(s)\n", cr.logPrefix, deleted) //nolint:errcheck // best-effort stderr
+	if sweep.deleted > 0 && cr.stderr != nil {
+		fmt.Fprintf(cr.stderr, "%s: order-tracking retention watchdog: pruned %d closed bead(s)\n", cr.logPrefix, sweep.deleted) //nolint:errcheck // best-effort stderr
 	}
+	cr.logOrderTrackingRetentionPass(time.Since(began), sweep, cut)
 }
 
 const (
@@ -1840,8 +1877,11 @@ func (cr *CityRuntime) runNudgeMailSweepWatchdog(now time.Time) {
 	}
 }
 
-func (cr *CityRuntime) orderTrackingSweepStores() ([]beads.Store, []orderTrackingSweepTarget, func(), error) { //nolint:unparam // targets slice returned for callers that need sweep scope metadata; current call sites discard it
-	targets := orderTrackingSweepTargetsForConfig(cr.cityPath, cr.cfg)
+// orderTrackingSweepStores opens the stores both order-tracking watchdogs sweep,
+// for cfg. The tick's stale-close watchdog passes cr.cfg; the retention lane,
+// which runs beside the tick, passes its serviceConfigSnapshot.
+func (cr *CityRuntime) orderTrackingSweepStores(cfg *config.City) ([]beads.Store, []orderTrackingSweepTarget, func(), error) { //nolint:unparam // targets slice returned for callers that need sweep scope metadata; current call sites discard it
+	targets := orderTrackingSweepTargetsForConfig(cr.cityPath, cfg)
 	rigStores := cr.rigBeadStores()
 	var freshlyOpened []beads.Store
 	stores, err := orderTrackingSweepStoresFromTargets(targets, func(sweepTarget orderTrackingSweepTarget) (beads.Store, error) {
@@ -4228,6 +4268,12 @@ func (cr *CityRuntime) recordPreservedShutdownTrace() {
 // normal shutdown) — only the first call takes effect.
 func (cr *CityRuntime) shutdown() {
 	cr.shutdownOnce.Do(func() {
+		// The retention lane deletes through the stores closed last, below.
+		// run() stops it before calling shutdown(). A shutdown() called from
+		// outside run(), as a forced stop does while run() is still busy,
+		// cancels it here and waits for it only just before that close, so the
+		// session stops are not held up by the lane's store call in flight.
+		retentionLaneDone := cr.cancelOrderTrackingRetentionLane()
 		// The storage binding's engine is opened once per process and closed
 		// once, at the very end of this one — deferred first so it runs last.
 		//
@@ -4242,6 +4288,9 @@ func (cr *CityRuntime) shutdown() {
 		// process that exits holding it leaves the successor's open racing this
 		// one's.
 		defer func() {
+			if retentionLaneDone != nil {
+				<-retentionLaneDone
+			}
 			// Stop naming these routes before closing them: a sweep that
 			// resolved its bindings from a closed handle would answer every leg
 			// with an error instead of falling back to the one-shot funnel.

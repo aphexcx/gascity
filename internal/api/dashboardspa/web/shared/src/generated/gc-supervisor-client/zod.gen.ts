@@ -792,6 +792,16 @@ export const zInboundEventPayload = z.object({
     target_session: z.string()
 });
 
+export const zInboundNotSubmittedEventPayload = z.object({
+    bytes: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    conversation_id: z.string(),
+    digest: z.string(),
+    provider: z.string(),
+    provider_message_id: z.string().optional(),
+    selector: z.string().optional(),
+    target_session: z.string()
+});
+
 export const zListBodyBead = z.object({
     items: z.array(zBead).nullable(),
     next_cursor: z.string().optional(),
@@ -3461,6 +3471,7 @@ export const zEventPayload = z.union([
     zInboundDroppedEventPayload,
     zInboundDuplicateEventPayload,
     zInboundEventPayload,
+    zInboundNotSubmittedEventPayload,
     zMailEventPayload,
     zMoleculeResolvedPayload,
     zNoPayload,
@@ -4307,6 +4318,24 @@ export const zTypedEventStreamEnvelopeExtmsgInboundDuplicate = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('extmsg.inbound_duplicate'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedEventStreamEnvelope extmsg.inbound_not_submitted
+ */
+export const zTypedEventStreamEnvelopeExtmsgInboundNotSubmitted = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zInboundNotSubmittedEventPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('extmsg.inbound_not_submitted'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -5507,6 +5536,7 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeExtmsgInbound.extend({ type: z.literal('extmsg.inbound') }),
     zTypedEventStreamEnvelopeExtmsgInboundDropped.extend({ type: z.literal('extmsg.inbound_dropped') }),
     zTypedEventStreamEnvelopeExtmsgInboundDuplicate.extend({ type: z.literal('extmsg.inbound_duplicate') }),
+    zTypedEventStreamEnvelopeExtmsgInboundNotSubmitted.extend({ type: z.literal('extmsg.inbound_not_submitted') }),
     zTypedEventStreamEnvelopeExtmsgOutbound.extend({ type: z.literal('extmsg.outbound') }),
     zTypedEventStreamEnvelopeExtmsgOutboundChannelMismatch.extend({ type: z.literal('extmsg.outbound_channel_mismatch') }),
     zTypedEventStreamEnvelopeExtmsgUnbound.extend({ type: z.literal('extmsg.unbound') }),
@@ -6339,6 +6369,25 @@ export const zTypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('extmsg.inbound_duplicate'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedTaggedEventStreamEnvelope extmsg.inbound_not_submitted
+ */
+export const zTypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zInboundNotSubmittedEventPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('extmsg.inbound_not_submitted'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -7603,6 +7652,7 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeExtmsgInbound.extend({ type: z.literal('extmsg.inbound') }),
     zTypedTaggedEventStreamEnvelopeExtmsgInboundDropped.extend({ type: z.literal('extmsg.inbound_dropped') }),
     zTypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate.extend({ type: z.literal('extmsg.inbound_duplicate') }),
+    zTypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted.extend({ type: z.literal('extmsg.inbound_not_submitted') }),
     zTypedTaggedEventStreamEnvelopeExtmsgOutbound.extend({ type: z.literal('extmsg.outbound') }),
     zTypedTaggedEventStreamEnvelopeExtmsgOutboundChannelMismatch.extend({ type: z.literal('extmsg.outbound_channel_mismatch') }),
     zTypedTaggedEventStreamEnvelopeExtmsgUnbound.extend({ type: z.literal('extmsg.unbound') }),

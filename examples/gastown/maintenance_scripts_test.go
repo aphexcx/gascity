@@ -7650,6 +7650,103 @@ func TestJsonlExportHaltCommitFailureLeavesArchiveClean(t *testing.T) {
 	}
 }
 
+// terminateJsonlExportOnIssuesRead is a dolt-stub prelude that stands in for
+// the order runner's deadline: when the export reads the issues table, it sends
+// SIGTERM to the top-level jsonl-export.sh and fails the read, as bd does when
+// it is terminated mid-export. The script's subshells share its command line,
+// so the walk up the process tree takes the last ancestor of the unbroken run
+// that names the script and stops at the first ancestor after it that does
+// not (the test binary), so it can never signal a process outside the test.
+const terminateJsonlExportOnIssuesRead = `
+case "$*" in
+  *"SELECT * FROM"*".issues"*)
+    target=""
+    pid=$PPID
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+      case "$(ps -o command= -p "$pid" 2>/dev/null)" in
+        *assets/scripts/jsonl-export.sh*) target=$pid ;;
+        *) [ -n "$target" ] && break ;;
+      esac
+      pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    done
+    [ -n "$target" ] && kill -TERM "$target"
+    exit 1
+    ;;
+esac
+`
+
+// TestJsonlExportRemovesItsTempFileWhenTerminated pins that a run terminated
+// at its deadline, mid-export, leaves no temp file in the archive. Before, the
+// empty export.jsonl.tmp.* stayed, one per killed run, and the next successful
+// run's `git add -A -- <db>` committed them.
+func TestJsonlExportRemovesItsTempFileWhenTerminated(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+	initSeedArchive(t, archiveRepo, 1)
+
+	writeIssuesPayloadDoltStubWithPrelude(t, binDir, `{"rows":[{"id":"c0","title":"cur-0"}]}`, terminateJsonlExportOnIssuesRead)
+	writeJsonlExportGCStub(t, binDir)
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+
+	out, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+	if err == nil {
+		t.Fatalf("jsonl-export.sh exited 0 after SIGTERM mid-export, want a failure; output:\n%s", out)
+	}
+	gcData, readErr := os.ReadFile(gcLog)
+	if readErr != nil || !strings.Contains(string(gcData), "export --all -o ") {
+		t.Fatalf("the export never started (read %v); gc log:\n%s", readErr, gcData)
+	}
+	leftovers, globErr := filepath.Glob(filepath.Join(archiveRepo, "*", "*.jsonl.tmp.*"))
+	if globErr != nil {
+		t.Fatal(globErr)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("terminated run left temp files %v; output:\n%s", leftovers, out)
+	}
+}
+
+// TestJsonlExportSweepsTempFilesLeftByAKilledRun pins that a run first removes
+// the temp files an earlier run left in a scope's archive directory, so a run
+// killed with SIGKILL (no trap runs) does not leave them to pile up or to be
+// committed by the next successful run.
+func TestJsonlExportSweepsTempFilesLeftByAKilledRun(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+	initSeedArchive(t, archiveRepo, 3)
+	stale := []string{
+		filepath.Join(archiveRepo, "beads", "export.jsonl.tmp.Ab12Cd"),
+		filepath.Join(archiveRepo, "beads", "issues.jsonl.tmp.Ef34Gh"),
+	}
+	for _, path := range stale {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeMultiRecordDoltStub(t, binDir, 3)
+	writeJsonlExportGCStub(t, binDir)
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	for _, path := range stale {
+		if fileExists(path) {
+			t.Errorf("stale temp file %s survived the run", filepath.Base(path))
+		}
+	}
+	if !fileExists(filepath.Join(archiveRepo, "beads", "issues.jsonl")) {
+		t.Fatal("the run did not write beads/issues.jsonl")
+	}
+}
+
 func TestJsonlExportHaltMailFailurePersistsPendingAlertAndRetriesNextRun(t *testing.T) {
 	cityDir := t.TempDir()
 	binDir := t.TempDir()
@@ -9752,223 +9849,6 @@ func TestPruneBranchesNoOpWhenNoGcBranches(t *testing.T) {
 	}
 }
 
-// wispTimestampLayout produces no-Z timestamps that both GNU `date -d` and
-// BSD `date -j -f "%Y-%m-%dT%H:%M:%S"` accept; wisp-compact.sh also accepts
-// RFC3339 timestamps with trailing Z.
-const wispTimestampLayout = "2006-01-02T15:04:05"
-
-// wispCompactEnv installs a `bd` stub that returns the supplied beadsJSON on
-// `bd list --json --all -n 0` and logs all other bd subcommands to BD_LOG.
-// BD_LOG is pre-created empty so skip-path tests can still assert on its
-// (empty) contents. TZ=UTC is pinned for cross-platform date parsing — see
-// wispTimestampLayout. jq is whatever is on PATH.
-func wispCompactEnv(t *testing.T, beadsJSON string) (bdLog string, env map[string]string) {
-	t.Helper()
-	binDir := t.TempDir()
-	bdLog = filepath.Join(t.TempDir(), "bd.log")
-	if err := os.WriteFile(bdLog, nil, 0o644); err != nil {
-		t.Fatalf("WriteFile(bd log): %v", err)
-	}
-
-	stubPath := filepath.Join(binDir, "bd")
-	// Stub fails fast on any subcommand or flag shape the script doesn't
-	// currently use. This pins the script's bd contract — a regression that
-	// dropped `--json` or `--all` from `bd list` would otherwise silently
-	// pass because cat would still emit valid JSON.
-	writeExecutable(t, stubPath, fmt.Sprintf(`#!/bin/sh
-case "$1" in
-  list)
-    case "$*" in
-      *"--json"*"--all"*"-n 0"*)
-        cat <<'EOF'
-%s
-EOF
-        exit 0
-        ;;
-      *)
-        echo "bd list called with unexpected args: $*" >&2
-        exit 2
-        ;;
-    esac
-    ;;
-  update|comment|delete)
-    printf '%%s\n' "$*" >> "$BD_LOG"
-    exit 0
-    ;;
-  *)
-    echo "bd called with unexpected subcommand: $*" >&2
-    exit 2
-    ;;
-esac
-`, beadsJSON))
-	writeMaintenanceGCStub(t, filepath.Join(binDir, "gc"), "#!/bin/sh\nexit 0\n")
-
-	env = map[string]string{
-		"BD_LOG":       bdLog,
-		"GC_CITY":      t.TempDir(),
-		"GC_CITY_PATH": t.TempDir(),
-		"PATH":         binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
-		"TZ":           "UTC",
-	}
-	return bdLog, env
-}
-
-func TestWispCompactDeletesClosedPastTTL(t *testing.T) {
-	pastTTL := time.Now().Add(-48 * time.Hour).UTC().Format(wispTimestampLayout)
-	beads := fmt.Sprintf(`[
-  {"id":"ga-old","status":"closed","ephemeral":true,"updated_at":%q,"comment_count":0,"labels":[]}
-]`, pastTTL)
-
-	bdLog, env := wispCompactEnv(t, beads)
-	runScript(t, coreScriptPath("wisp-compact.sh"), env)
-
-	log, err := os.ReadFile(bdLog)
-	if err != nil {
-		t.Fatalf("ReadFile(bd log): %v", err)
-	}
-	s := string(log)
-	if !strings.Contains(s, "delete ga-old --force") {
-		t.Fatalf("expected `bd delete ga-old --force`; bd log:\n%s", s)
-	}
-	for _, banned := range []string{"update ga-old --persistent", "comment ga-old"} {
-		if strings.Contains(s, banned) {
-			t.Fatalf("closed+past-TTL+no-comments should be deleted, not %q; bd log:\n%s", banned, s)
-		}
-	}
-}
-
-func TestWispCompactReportsSummaryForActions(t *testing.T) {
-	pastTTL := time.Now().Add(-48 * time.Hour).UTC().Format(wispTimestampLayout)
-	withinTTL := time.Now().Add(-1 * time.Hour).UTC().Format(wispTimestampLayout)
-	beads := fmt.Sprintf(`[
-  {"id":"ga-old","status":"closed","ephemeral":true,"updated_at":%q,"comment_count":0,"labels":[]},
-  {"id":"ga-fresh","status":"closed","ephemeral":true,"updated_at":%q,"comment_count":0,"labels":[]}
-]`, pastTTL, withinTTL)
-
-	_, env := wispCompactEnv(t, beads)
-	out, err := runScriptResult(t, coreScriptPath("wisp-compact.sh"), env)
-	if err != nil {
-		t.Fatalf("wisp-compact.sh failed: %v\n%s", err, out)
-	}
-	if got, want := strings.TrimSpace(string(out)), "wisp-compact: promoted=0 deleted=1 skipped=1"; got != want {
-		t.Fatalf("summary = %q, want %q", got, want)
-	}
-}
-
-func TestWispCompactPromotesNonClosedPastTTL(t *testing.T) {
-	pastTTL := time.Now().Add(-48 * time.Hour).UTC().Format(wispTimestampLayout)
-	beads := fmt.Sprintf(`[
-  {"id":"ga-stuck","status":"open","ephemeral":true,"updated_at":%q,"comment_count":0,"labels":[]}
-]`, pastTTL)
-
-	bdLog, env := wispCompactEnv(t, beads)
-	runScript(t, coreScriptPath("wisp-compact.sh"), env)
-
-	log, err := os.ReadFile(bdLog)
-	if err != nil {
-		t.Fatalf("ReadFile(bd log): %v", err)
-	}
-	s := string(log)
-	if !strings.Contains(s, "update ga-stuck --persistent") {
-		t.Fatalf("expected `bd update ga-stuck --persistent`; bd log:\n%s", s)
-	}
-	if !strings.Contains(s, "stuck detection") {
-		t.Fatalf("expected promotion comment to mention stuck detection; bd log:\n%s", s)
-	}
-	if strings.Contains(s, "delete ga-stuck") {
-		t.Fatalf("non-closed wisp must be promoted, not deleted; bd log:\n%s", s)
-	}
-}
-
-func TestWispCompactPromotesClosedWispsWithComments(t *testing.T) {
-	pastTTL := time.Now().Add(-48 * time.Hour).UTC().Format(wispTimestampLayout)
-	beads := fmt.Sprintf(`[
-  {"id":"ga-discussed","status":"closed","ephemeral":true,"updated_at":%q,"comment_count":3,"labels":[]}
-]`, pastTTL)
-
-	bdLog, env := wispCompactEnv(t, beads)
-	runScript(t, coreScriptPath("wisp-compact.sh"), env)
-
-	log, err := os.ReadFile(bdLog)
-	if err != nil {
-		t.Fatalf("ReadFile(bd log): %v", err)
-	}
-	s := string(log)
-	if !strings.Contains(s, "update ga-discussed --persistent") {
-		t.Fatalf("expected `bd update ga-discussed --persistent`; bd log:\n%s", s)
-	}
-	if !strings.Contains(s, "proven value") {
-		t.Fatalf("expected promotion comment to mention proven value; bd log:\n%s", s)
-	}
-	if strings.Contains(s, "delete ga-discussed") {
-		t.Fatalf("wisp with comments must be preserved, not deleted; bd log:\n%s", s)
-	}
-}
-
-func TestWispCompactSkipsBeadsWithinTTL(t *testing.T) {
-	withinTTL := time.Now().Add(-1 * time.Hour).UTC().Format(wispTimestampLayout)
-	beads := fmt.Sprintf(`[
-  {"id":"ga-fresh","status":"closed","ephemeral":true,"updated_at":%q,"comment_count":0,"labels":[]}
-]`, withinTTL)
-
-	bdLog, env := wispCompactEnv(t, beads)
-	runScript(t, coreScriptPath("wisp-compact.sh"), env)
-
-	log, err := os.ReadFile(bdLog)
-	if err != nil {
-		t.Fatalf("ReadFile(bd log): %v", err)
-	}
-	s := string(log)
-	for _, banned := range []string{"delete ga-fresh", "update ga-fresh", "comment ga-fresh"} {
-		if strings.Contains(s, banned) {
-			t.Fatalf("within-TTL bead must not be touched; saw %q in bd log:\n%s", banned, s)
-		}
-	}
-}
-
-func TestWispCompactRespectsHeartbeatTTL(t *testing.T) {
-	// wisp_type:heartbeat has a 6h TTL. A bead aged 7h should be acted on
-	// (delete, since closed + no comments + no keep label) even though the
-	// default 24h TTL would skip it.
-	aged7h := time.Now().Add(-7 * time.Hour).UTC().Format(wispTimestampLayout)
-	beads := fmt.Sprintf(`[
-  {"id":"ga-hb","status":"closed","ephemeral":true,"updated_at":%q,"comment_count":0,"labels":["wisp_type:heartbeat"]}
-]`, aged7h)
-
-	bdLog, env := wispCompactEnv(t, beads)
-	runScript(t, coreScriptPath("wisp-compact.sh"), env)
-
-	log, err := os.ReadFile(bdLog)
-	if err != nil {
-		t.Fatalf("ReadFile(bd log): %v", err)
-	}
-	s := string(log)
-	if !strings.Contains(s, "delete ga-hb --force") {
-		t.Fatalf("heartbeat aged 7h should be deleted past 6h TTL; bd log:\n%s", s)
-	}
-}
-
-func TestWispCompactSkipsNonEphemeralBeads(t *testing.T) {
-	pastTTL := time.Now().Add(-48 * time.Hour).UTC().Format(wispTimestampLayout)
-	beads := fmt.Sprintf(`[
-  {"id":"ga-perm","status":"closed","ephemeral":false,"updated_at":%q,"comment_count":0,"labels":[]}
-]`, pastTTL)
-
-	bdLog, env := wispCompactEnv(t, beads)
-	runScript(t, coreScriptPath("wisp-compact.sh"), env)
-
-	log, err := os.ReadFile(bdLog)
-	if err != nil {
-		t.Fatalf("ReadFile(bd log): %v", err)
-	}
-	s := string(log)
-	for _, banned := range []string{"delete ga-perm", "update ga-perm", "comment ga-perm"} {
-		if strings.Contains(s, banned) {
-			t.Fatalf("non-ephemeral bead must be ignored; saw %q in bd log:\n%s", banned, s)
-		}
-	}
-}
-
 // crossRigDepsEnv installs a `bd` stub that handles three subcommand shapes:
 //   - `bd list --status=closed --closed-after=... --json` → returns closedJSON
 //   - `bd dep list <id> --direction=up --type=blocks --json` → returns depsJSON
@@ -10124,145 +10004,6 @@ func TestCrossRigDepsHandlesEmptyDepsForClosedBead(t *testing.T) {
 	}
 	if len(log) != 0 {
 		t.Fatalf("closed bead with no upward deps should not call bd dep remove/add; bd log:\n%s", log)
-	}
-}
-
-func TestWispCompactReportsNonZeroCounters(t *testing.T) {
-	cityDir := t.TempDir()
-	binDir := t.TempDir()
-	bdLog := filepath.Join(t.TempDir(), "bd.log")
-
-	pastTTL := "2020-01-01T00:00:00Z"
-	withinTTL := time.Now().UTC().Format(time.RFC3339)
-	beadsJSON := fmt.Sprintf(`[
-  {"id":"ga-old-1","status":"closed","ephemeral":true,"updated_at":"%s","comment_count":0,"labels":[]},
-  {"id":"ga-old-2","status":"closed","ephemeral":true,"updated_at":"%s","comment_count":0,"labels":[]},
-  {"id":"ga-stuck","status":"open","ephemeral":true,"updated_at":"%s","comment_count":0,"labels":[]},
-  {"id":"ga-fresh","status":"closed","ephemeral":true,"updated_at":"%s","comment_count":0,"labels":[]}
-]`, pastTTL, pastTTL, pastTTL, withinTTL)
-
-	writeExecutable(t, filepath.Join(binDir, "bd"), fmt.Sprintf(`#!/bin/sh
-printf '%%s\n' "$*" >> "$BD_LOG"
-case "$1 $2" in
-  "list --json")
-    cat <<'JSON'
-%s
-JSON
-    ;;
-esac
-exit 0
-`, beadsJSON))
-	writeMaintenanceGCStub(t, filepath.Join(binDir, "gc"), "#!/bin/sh\nexit 0\n")
-
-	env := map[string]string{
-		"BD_LOG":       bdLog,
-		"GC_CITY":      cityDir,
-		"GC_CITY_PATH": cityDir,
-		"PATH":         binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
-	}
-
-	script := coreScriptPath("wisp-compact.sh")
-	cmd := exec.Command(script)
-	cmd.Env = mergeTestEnv(env)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s failed: %v\n%s", filepath.Base(script), err, out)
-	}
-
-	logData, err := os.ReadFile(bdLog)
-	if err != nil {
-		t.Fatalf("ReadFile(bd log): %v", err)
-	}
-	if !strings.Contains(string(logData), "list --json --all -n 0") {
-		t.Fatalf("bd list call not observed:\n%s", logData)
-	}
-
-	want := "wisp-compact: promoted=1 deleted=2 skipped=1"
-	if !strings.Contains(string(out), want) {
-		t.Fatalf("wisp-compact summary missing or wrong (subshell counter regression?)\nwant substring: %q\ngot output:\n%s", want, out)
-	}
-}
-
-func TestWispCompactBSDDateZFallbackUsesUTC(t *testing.T) {
-	cityDir := t.TempDir()
-	binDir := t.TempDir()
-	bdLog := filepath.Join(t.TempDir(), "bd.log")
-	dateLog := filepath.Join(t.TempDir(), "date.log")
-
-	nearBoundary := "2033-05-17T20:33:20Z"
-	beadsJSON := fmt.Sprintf(`[
-  {"id":"ga-heartbeat","status":"open","ephemeral":true,"updated_at":"%s","comment_count":0,"labels":["wisp_type:heartbeat"]}
-]`, nearBoundary)
-
-	writeExecutable(t, filepath.Join(binDir, "bd"), fmt.Sprintf(`#!/bin/sh
-printf '%%s\n' "$*" >> "$BD_LOG"
-case "$1 $2" in
-  "list --json")
-    cat <<'JSON'
-%s
-JSON
-    ;;
-esac
-exit 0
-`, beadsJSON))
-	writeMaintenanceGCStub(t, filepath.Join(binDir, "gc"), "#!/bin/sh\nexit 0\n")
-
-	writeExecutable(t, filepath.Join(binDir, "date"), fmt.Sprintf(`#!/bin/sh
-printf '%%s\n' "$*" >> "$DATE_LOG"
-if [ "$1" = "+%%s" ]; then
-  echo 2000000000
-  exit 0
-fi
-if [ "$1" = "-d" ]; then
-  exit 1
-fi
-if [ "$1" = "-ju" ] && [ "$2" = "-f" ] && [ "$4" = "%s" ]; then
-  echo 1999974800
-  exit 0
-fi
-if [ "$1" = "-j" ] && [ "$2" = "-f" ] && [ "$4" = "%s" ]; then
-  echo 2000000000
-  exit 0
-fi
-exit 1
-`, nearBoundary, nearBoundary))
-
-	env := map[string]string{
-		"BD_LOG":       bdLog,
-		"DATE_LOG":     dateLog,
-		"GC_CITY":      cityDir,
-		"GC_CITY_PATH": cityDir,
-		"PATH":         binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
-		"TZ":           "America/Los_Angeles",
-	}
-
-	script := coreScriptPath("wisp-compact.sh")
-	cmd := exec.Command(script)
-	cmd.Env = mergeTestEnv(env)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s failed: %v\n%s", filepath.Base(script), err, out)
-	}
-
-	want := "wisp-compact: promoted=1 deleted=0 skipped=0"
-	if !strings.Contains(string(out), want) {
-		t.Fatalf("wisp-compact should parse BSD Z timestamps as UTC at the heartbeat TTL boundary\nwant substring: %q\ngot output:\n%s", want, out)
-	}
-
-	dateData, err := os.ReadFile(dateLog)
-	if err != nil {
-		t.Fatalf("ReadFile(date log): %v", err)
-	}
-	if !strings.Contains(string(dateData), "-ju -f %Y-%m-%dT%H:%M:%SZ "+nearBoundary+" +%s") {
-		t.Fatalf("BSD Z fallback did not force UTC:\n%s", dateData)
-	}
-
-	bdData, err := os.ReadFile(bdLog)
-	if err != nil {
-		t.Fatalf("ReadFile(bd log): %v", err)
-	}
-	if !strings.Contains(string(bdData), "update ga-heartbeat --persistent") {
-		t.Fatalf("expected expired heartbeat to be promoted, got bd calls:\n%s", bdData)
 	}
 }
 

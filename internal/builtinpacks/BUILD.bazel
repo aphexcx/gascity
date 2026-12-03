@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "builtinpacks",
-    srcs = ["registry.go"],
+    srcs = [
+        "registry.go",
+        "synthetic_receipt.go",
+    ],
     importpath = "github.com/gastownhall/gascity/internal/builtinpacks",
     visibility = ["//:__subpackages__"],
     deps = [
@@ -23,6 +26,7 @@ go_test(
         "embedded_overlay_test.go",
         "registry_content_memo_test.go",
         "registry_scoped_test.go",
+        "registry_stamp_test.go",
         "registry_test.go",
         "registry_validate_tree_test.go",
         "testenv_import_test.go",
@@ -40,6 +44,8 @@ go_test(
     embed = [":builtinpacks"],
     deps = [
         "//internal/bazeltest",
+        "//internal/fsys",
+        "//internal/fsys/fsystest",
         "//internal/testenv",
     ],
 )

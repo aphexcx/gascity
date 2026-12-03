@@ -73,6 +73,19 @@ type Section struct {
 	// plane and a grant-gated remote city (front the hardened port with a TLS /
 	// private-network edge; gc has no TLS of its own). See HardenedListener.
 	Hardened HardenedListener `toml:"hardened,omitempty"`
+	// LegacyTCPListener keeps the primary TCP listener (bind and port above)
+	// serving beside the owner-only API socket, so callers that still dial the
+	// port keep working while they move to the socket. Absent means true. Set
+	// false to serve gc's own API on the socket alone; the hardened listener is
+	// unaffected either way. This setting is transitional and will be removed
+	// once those callers have moved.
+	LegacyTCPListener *bool `toml:"legacy_tcp_listener,omitempty"`
+}
+
+// LegacyTCPListenerEnabled reports whether the primary TCP listener serves
+// beside the API socket (legacy_tcp_listener, default true).
+func (s Section) LegacyTCPListenerEnabled() bool {
+	return s.LegacyTCPListener == nil || *s.LegacyTCPListener
 }
 
 // HardenedListener holds the [supervisor.hardened] table: an additional

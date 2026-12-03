@@ -224,6 +224,7 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		outcomes = append(outcomes, m)
 	}
 
+	emitEvent := s.extmsgEmitEvent()
 	notifyResolved := func(sessionSelector, resolvedID string) {
 		handle := s.extmsgSessionHandleForResolvedID(resolvedID, sessionSelector)
 		nudge := formatExtmsgNotifyReminder(extmsgNotifyReminder{
@@ -273,6 +274,20 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		outcome.Error = verdict.Reason
 		if verdict.Status != extmsg.InboundDeliveryDelivered {
 			log.Printf("extmsg: notify %s %s (%d/%d bytes): %s", sessionSelector, verdict.Status, verdict.DeliveredBytes, len(nudge), verdict.Reason)
+		}
+		if verdict.NotSubmitted {
+			// The paste holds the session's input line, and every later
+			// delivery behind it, until someone submits it. Say so where the
+			// city is watched, not only on this request's receipt.
+			emitEvent(events.ExtMsgInboundNotSubmitted, resolvedID, extmsg.InboundNotSubmittedEventPayload{
+				Provider:          conv.Provider,
+				ConversationID:    conv.ConversationID,
+				ProviderMessageID: b.ProviderMessageID,
+				TargetSession:     resolvedID,
+				Selector:          sessionSelector,
+				Bytes:             verdict.DeliveredBytes,
+				Digest:            outcome.Digest,
+			})
 		}
 		record(outcome)
 	}

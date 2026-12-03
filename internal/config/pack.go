@@ -2988,7 +2988,7 @@ func packContentHashRecursive(fs fsys.FS, topoDir string, useCache bool) string 
 		fmt.Fprintf(fp, "%s\x00", relPath) //nolint:errcheck // hash.Write never errors
 		if info, statErr := fs.Stat(filepath.Join(topoDir, relPath)); statErr == nil {
 			fmt.Fprintf(fp, "%d\x00%d\x00", info.Size(), info.ModTime().UnixNano()) //nolint:errcheck
-			if ctime, ok := statCtimeNanos(info); ok {
+			if ctime, ok := fsys.ChangeTimeNanos(info); ok {
 				fmt.Fprintf(fp, "%d\x00", ctime) //nolint:errcheck // hash.Write never errors
 			}
 		}

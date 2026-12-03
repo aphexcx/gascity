@@ -186,6 +186,14 @@ func (s *Store) OrphanedOpenRuns() ([]OrderRun, error) {
 // Identified row-decoding warnings accompany the usable runs. Callers must
 // report those warnings; all other errors make the result unusable.
 func (s *Store) ClosedRunsForRetention() ([]OrderRun, error) {
+	return s.ClosedRunsForRetentionContext(context.Background())
+}
+
+// ClosedRunsForRetentionContext is ClosedRunsForRetention with a stop. On a
+// store that reads in exact pages, ctx is checked before each page, and a read
+// stopped that way answers ctx's error with no runs. A store that answers in one
+// read is not cut in the middle of it.
+func (s *Store) ClosedRunsForRetentionContext(ctx context.Context) ([]OrderRun, error) {
 	if s.store.Store == nil {
 		return nil, nil
 	}
@@ -218,6 +226,9 @@ func (s *Store) ClosedRunsForRetention() ([]OrderRun, error) {
 	// every already-read run again. Config is not a complete history catalog.
 	visited := make(map[string]bool)
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		page, err := reader.List(query)
 		if err != nil && len(beads.SkippedListRowIDs(err)) == 0 {
 			return nil, err
@@ -236,7 +247,7 @@ func (s *Store) ClosedRunsForRetention() ([]OrderRun, error) {
 				orderQuery.Label = label
 				orderQuery.SeekAfter = nil
 				orderQuery.ExcludeLabels = nil
-				if err := s.walkClosedRetentionPages(orderQuery, appendRun); err != nil {
+				if err := s.walkClosedRetentionPages(ctx, orderQuery, appendRun); err != nil {
 					if len(beads.SkippedListRowIDs(err)) == 0 {
 						return nil, fmt.Errorf("reading retention label %q: %w", label, err)
 					}
@@ -267,9 +278,12 @@ func (s *Store) ClosedRunsForRetention() ([]OrderRun, error) {
 	return out, warnings
 }
 
-func (s *Store) walkClosedRetentionPages(query beads.ListQuery, visit func(beads.Bead)) error {
+func (s *Store) walkClosedRetentionPages(ctx context.Context, query beads.ListQuery, visit func(beads.Bead)) error {
 	var warnings error
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		page, err := beads.HandlesFor(s.store.Store).Live.List(query)
 		if err != nil && len(beads.SkippedListRowIDs(err)) == 0 {
 			return err

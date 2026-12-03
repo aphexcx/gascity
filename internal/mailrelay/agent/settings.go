@@ -1,8 +1,9 @@
 // Package agent is a city's side of the hosted mail relay. It keeps the
 // city's encryption key, sends sealed mail, and holds one signed read open at
 // the relay, filing each mail it receives through the city's own mail API and
-// then telling the recipient through the gc program. It makes outbound calls
-// only; the one thing it listens on is a Unix socket for gc's health probe.
+// then telling the recipient through the gc program. It listens on two things
+// only: a Unix socket for gc's health probe and, when it is given one, the
+// door, a loopback port where the city's own gc hands it mail for peer cities.
 package agent
 
 import (
@@ -30,6 +31,7 @@ const (
 	SettingGC                = "gc"
 	SettingStateDir          = "state-dir"
 	SettingSocket            = "socket"
+	SettingDoor              = "door"
 	SettingWait              = "wait"
 	SettingRequestLimit      = "request-limit"
 )
@@ -62,6 +64,7 @@ type Settings struct {
 	GC                string        // the gc program
 	StateDir          string        // the folder of the agent's own durable state
 	Socket            string        // the Unix socket gc probes for health; empty for none
+	Door              string        // the loopback address where gc hands over mail for peers; empty for none
 	Wait              time.Duration // how long the relay may hold one read
 	RequestLimit      time.Duration // the longest any one relay request may take
 }
@@ -79,6 +82,7 @@ var SettingUsage = []struct{ Name, Usage string }{
 	{SettingGC, "the gc program (default: gc on PATH)"},
 	{SettingStateDir, "folder of the agent's state (default: $" + envServiceStateRoot + ")"},
 	{SettingSocket, "Unix socket for the health path (default: $" + envServiceSocket + ")"},
+	{SettingDoor, "loopback address and port where gc hands over mail for peer cities, such as 127.0.0.1:8471 (default: no door)"},
 	{SettingWait, "how long the relay may hold one read (default 25s)"},
 	{SettingRequestLimit, "longest one relay request may take (default 35s)"},
 }
@@ -184,6 +188,8 @@ func (s *Settings) set(name, value string) error {
 		s.StateDir = value
 	case SettingSocket:
 		s.Socket = value
+	case SettingDoor:
+		s.Door = value
 	case SettingWait:
 		s.Wait, err = time.ParseDuration(value)
 	case SettingRequestLimit:
@@ -209,7 +215,7 @@ func (s Settings) checkSend() error {
 
 func (s Settings) checkRun() error {
 	return firstError(s.checkKeygen(), s.checkSend(), checkAddress(SettingAPIURL, s.APIURL, true),
-		required(SettingGCCity, s.GCCity), required(SettingGC, s.GC))
+		required(SettingGCCity, s.GCCity), required(SettingGC, s.GC), checkDoor(s.Door))
 }
 
 func (s Settings) checkCity() error {

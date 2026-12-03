@@ -68,6 +68,11 @@ func TestNudgeRecoversEarlierOpaquePaste(t *testing.T) {
 					switch {
 					case slices.Contains(args, "show-environment") && args[len(args)-1] == "GC_PROVIDER":
 						return "GC_PROVIDER=claude", nil
+					case stagingStartup && terminalRetry && slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "capture-pane -p -e -J "):
+						// The line cannot be read after the submit, so the proof
+						// of the submit is inconclusive and the busy delivery
+						// keeps its terminal, unverified verdict.
+						return "", errors.New("pane unavailable")
 					case slices.Contains(args, "capture-pane") || (slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "capture-pane ")):
 						pane := "────\n❯ " + draft + "\n────"
 						if scenario == "suggestion" && draft == "" {
@@ -262,6 +267,19 @@ func TestOwnedPasteShape(t *testing.T) {
 		})
 	}
 	t.Run("record rendering before retry", checkRecoveryBindsLatePlaceholder)
+	t.Run("late placeholder of a payload with carriage returns", checkRecoveryBindsLateCarriageReturnPlaceholder)
+	// The direct path's matcher counts a carriage return as Claude Code does,
+	// through the wanted count it passes to collapsedPasteHasLines.
+	t.Run("direct matcher counts carriage returns", func(t *testing.T) {
+		for _, tc := range []struct{ message, placeholder string }{
+			{"one\r\ntwo\r\nthree\nfour", "[Pasted text #1 +5 lines]"},
+			{"one\rtwo\nthree\nfour", "[Pasted text #1 +3 lines]"},
+		} {
+			if !collapsedNudgeDraftMatches(tc.placeholder, tc.message) {
+				t.Errorf("%q did not match its placeholder %q", tc.message, tc.placeholder)
+			}
+		}
+	})
 	t.Run("unseen paste age limit", checkUnseenPasteAgeLimit)
 	t.Run("unseen paste retirement guards", checkUnseenPasteRetirementGuards)
 	t.Run("record inline rendering before retry", checkRecoveryBindsLateInlineRendering)
@@ -473,6 +491,35 @@ func checkRecoveryBindsLatePlaceholder(t *testing.T) {
 		pane.draft = "[Pasted text #1 +2 lines]"
 		if recovered, err := recoverPaste(); !recovered || err != nil || pane.enters != 1 {
 			t.Fatalf("confirmed late paste: recovered=%t enters=%d err=%v", recovered, pane.enters, err)
+		}
+	})
+}
+
+// A payload with carriage returns is pasted and staged by the delivery
+// itself, then shown late as Claude Code's collapsed placeholder, which counts
+// each carriage return as a line. The staged count must be that same count for
+// the placeholder to bind to the paste.
+func checkRecoveryBindsLateCarriageReturnPlaceholder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newRecoveryPane(t)
+		const message = "one\r\ntwo\r\nthree\nfour" // five line breaks as Claude Code reads them
+		receipt, err := tm.nudgeSessionDeliveryWith(t.Name(), message, func(_, text string, _ time.Duration) (int, error) {
+			return len(text), nil
+		})
+		if err != nil || receipt.Submit != runtime.NudgeSubmitUnconfirmed {
+			t.Fatalf("unseen paste: %+v, %v", receipt, err)
+		}
+		if parts := strings.Split(pane.options[nudgeDraftShapeOption], ":"); len(parts) != 5 || parts[2] != "5" {
+			t.Fatalf("staged shape %q, want the five line breaks Claude Code reads", pane.options[nudgeDraftShapeOption])
+		}
+		pane.agePaste(t, time.Minute)
+		pane.draft = "[Pasted text #1 +5 lines]"
+		read := func(content string) composerReading {
+			return readNudgeComposer(content, DefaultReadyPromptPrefix, true)
+		}
+		recovered, _, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", pane.draft, "new message", "", true, read)
+		if !recovered || err != nil || pane.enters != 1 {
+			t.Fatalf("late placeholder of the paste: recovered=%t enters=%d err=%v shape=%q", recovered, pane.enters, err, pane.options[nudgeDraftShapeOption])
 		}
 	})
 }

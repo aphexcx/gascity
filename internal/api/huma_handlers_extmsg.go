@@ -654,7 +654,8 @@ func (s *Server) humaHandleExtMsgAdapterRegister(_ context.Context, input *ExtMs
 
 			adapter := extmsg.NewHTTPAdapter(resolved, input.Body.CallbackURL, input.Body.Capabilities).
 				WithReplyInstructions(input.Body.ReplyInstructions).
-				WithEnvelopeFormat(input.Body.EnvelopeFormat)
+				WithEnvelopeFormat(input.Body.EnvelopeFormat).
+				WithLocalTransport(s.state.CityName(), s.selfTransport)
 			key := extmsg.AdapterKey{Provider: input.Body.Provider, AccountID: input.Body.AccountID}
 			reg.Register(key, adapter)
 

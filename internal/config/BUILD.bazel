@@ -19,8 +19,6 @@ go_library(
         "envname.go",
         "extmsg.go",
         "federation.go",
-        "fingerprint_ctime_unix.go",
-        "fingerprint_ctime_windows.go",
         "github_pr_monitor.go",
         "implicit.go",
         "launch_command.go",
@@ -101,6 +99,7 @@ go_test(
     srcs = [
         "agent_discovery_test.go",
         "agent_layout_test.go",
+        "api_legacy_tcp_listener_test.go",
         "builtin_family_test.go",
         "bundled_import_test.go",
         "cache_validation_mode_test.go",

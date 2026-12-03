@@ -17,6 +17,21 @@ gc mail reply <id> -m "reply body"                     # Reply to a message
 gc mail reply <id> -s "Re: topic" -m "reply body"      # Reply with subject
 ```
 
+A body of several lines goes in a here-document after `-m -`. gc reads
+standard input only for `-m -`: a here-document given in place of a body is
+refused with nothing sent, and so is a reply with no body.
+
+```
+gc mail reply <id> -m - <<'EOF'
+First line of the reply.
+Second line.
+EOF
+gc mail send <to> -s "Subject" -m - <<'EOF'
+First line of the body.
+Second line.
+EOF
+```
+
 For repeating notifications (a patrol or cooldown order that re-detects the
 same condition every run), add `--dedup <key>`: the send is suppressed (exit
 0) while a previous message with the same key is still live in the same

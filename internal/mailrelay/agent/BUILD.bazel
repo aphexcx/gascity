@@ -4,6 +4,7 @@ go_library(
     name = "agent",
     srcs = [
         "content.go",
+        "door.go",
         "filing.go",
         "keys.go",
         "lock_other.go",
@@ -20,6 +21,7 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/api/genclient",
+        "//internal/clientauth",
         "//internal/mailrelay/envelope",
         "//internal/mailrelay/relay",
         "//internal/supervisor",
@@ -33,6 +35,7 @@ go_test(
         "asks_test.go",
         "cityanswers_test.go",
         "content_test.go",
+        "door_test.go",
         "e2e_test.go",
         "fixture_test.go",
         "keys_test.go",
@@ -49,6 +52,7 @@ go_test(
     deps = [
         "//internal/api",
         "//internal/beads",
+        "//internal/clientauth",
         "//internal/config",
         "//internal/events",
         "//internal/mail",

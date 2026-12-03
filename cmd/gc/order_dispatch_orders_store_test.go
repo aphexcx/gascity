@@ -457,7 +457,7 @@ func TestOrderTrackingWatchdogsReachTheOrdersBinding(t *testing.T) {
 	// the resolver rather than by running the prune, because the prune's own
 	// gates (backup freshness, the retain-last floor) are policy this change
 	// does not touch.
-	stores, _, closeOpened, err := cr.orderTrackingSweepStores()
+	stores, _, closeOpened, err := cr.orderTrackingSweepStores(cr.cfg)
 	defer closeOpened()
 	if err != nil {
 		t.Fatalf("resolving the watchdog sweep stores: %v", err)

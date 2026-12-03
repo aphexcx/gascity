@@ -39,6 +39,13 @@ registered city. Pick the city you want from the switcher in the dashboard
 header. If the supervisor is not running, `gc dashboard` prints how to start it
 instead of opening a (dead) URL.
 
+<Note>
+The browser reaches the dashboard through the supervisor's TCP listener. With
+`legacy_tcp_listener = false` in `~/.gc/supervisor.toml`, the API is served
+only on its owner-only socket (see [Reach the API](/reference/api#reach-the-api)),
+so the dashboard has no browser address and `gc dashboard` says so.
+</Note>
+
 ## What it shows
 
 The dashboard reads the supervisor's typed API directly (same origin), so it

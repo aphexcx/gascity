@@ -576,14 +576,14 @@ same kind of hard error — delegation is a systemd contract.
 
 ## JSONL Archive Push Failures
 
-The core pack runs `jsonl-export` every 15 minutes to export each bead
+The core pack runs `jsonl-export` every 20 minutes to export each bead
 store (the city and every rig) with `bd export` into a text-diffable JSONL
 snapshot inside a local git repository (the "JSONL archive"): one issue per
 line, with its labels, dependencies and comments. The archive serves as a
 disaster-recovery backup: a snapshot from any commit restores with
 `gc bd import <file>`.
 
-`jsonl-export` (every 15 minutes) and `reaper` (every 30 minutes) ship in
+`jsonl-export` (every 20 minutes) and `reaper` (every 30 minutes) ship in
 the core pack, so they are active in every city by default — including
 cities that previously ran them only via the opt-in gastown maintenance
 pack. Both reach every bead store through `gc bd`, so they work the same on

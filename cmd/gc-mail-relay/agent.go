@@ -1,16 +1,19 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/mailrelay/agent"
 	"github.com/spf13/cobra"
 )
 
-// newAgentCommands returns a city's verbs: keygen, send and run. Settings
-// come from a settings file, the environment read through getenv, and flags.
+// newAgentCommands returns a city's verbs: keygen, send, run and door-token.
+// Settings come from a settings file, the environment read through getenv,
+// and flags.
 func newAgentCommands(getenv func(string) string) []*cobra.Command {
-	return []*cobra.Command{newKeygenCommand(getenv), newSendCommand(getenv), newRunCommand(getenv)}
+	return []*cobra.Command{newKeygenCommand(getenv), newSendCommand(getenv), newRunCommand(getenv), newDoorTokenCommand(getenv)}
 }
 
 func addSettingFlags(cmd *cobra.Command) {
@@ -105,7 +108,16 @@ the relay. Each mail is opened and checked, filed in the city's inbox through
 the city's own API before the agent moves its place, and the recipient's turn
 is asked for with gc mail notify, as the peer city whose key signed the mail,
 so the recipient's mail_wake_from list decides it. With a socket path the agent
-answers gc's health probe on it.`,
+answers gc's health probe on it.
+
+With a door address, a loopback address and port, the agent also takes the
+city's own gc mail send to peer cities there, and gc mail reply to their mail:
+it seals each mail as this city and posts it to the relay. The door answers
+that one call, and only with the door token, which run makes anew in the state
+folder at each start, removes when it stops, and door-token hands to gc. Every
+other call through the door is refused. If the agent stops without removing
+the token, another local user could listen on the door's port and read what
+gc sends there; a token taken that way is refused once run starts again.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := resolveSettings(cmd, getenv)
@@ -113,6 +125,41 @@ answers gc's health probe on it.`,
 				return err
 			}
 			return agent.Run(cmd.Context(), s, agent.Deps{Log: cmd.ErrOrStderr()})
+		},
+	}
+	addSettingFlags(cmd)
+	return cmd
+}
+
+func newDoorTokenCommand(getenv func(string) string) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "door-token",
+		Short: "Print the door token as gc reads a context's credential command",
+		Long: `Print the token the door asks of gc, as the one line of JSON gc reads from a
+context's credential_command: the token and an expiry an hour ahead. run makes
+a new token in the state folder each time it starts with a door and removes it
+when it stops; door-token only reads it. A context that sends a peer city's mail through the door names
+the peer's relay id as its city:
+
+  [[context]]
+  name = "beta"
+  city = "beta"
+  url = "http://127.0.0.1:8471"
+  credential_command = "gc-mail-relay door-token --config /path/to/agent.toml"
+
+Through that context gc mail send reaches the peer, and so does gc mail reply
+to a mail from the peer; every other call is refused.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			s, err := resolveSettings(cmd, getenv)
+			if err != nil {
+				return err
+			}
+			credential, err := agent.DoorCredential(s, time.Now())
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(credential)
 		},
 	}
 	addSettingFlags(cmd)
