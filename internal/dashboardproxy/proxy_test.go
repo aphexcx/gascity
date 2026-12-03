@@ -415,6 +415,80 @@ func TestARequestFromAnotherOriginIsRefused(t *testing.T) {
 	}
 }
 
+// TestEveryRefusalIsReleasedWithinABoundWhateverTheClientStillSends pins
+// order 3 of the first review's fix round: whichever check refuses a request,
+// a client that goes on sending a body that never ends does not hold the
+// connection open; the proxy closes it within the bound.
+func TestEveryRefusalIsReleasedWithinABoundWhateverTheClientStillSends(t *testing.T) {
+	const bound = 5 * time.Second
+	up := &countingUpstream{}
+	s, _ := startProxy(t, serveUpstream(t, up))
+	name, port := runName(t, s)
+	hostPort := net.JoinHostPort(name, strconv.Itoa(port))
+	for _, tc := range []struct {
+		name, method, target, host, header string
+		want                               int
+	}{
+		{"another host", http.MethodPost, "/v0/city", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), "", http.StatusMisdirectedRequest},
+		{"another origin", http.MethodPost, "/v0/city", hostPort, "Origin: http://elsewhere.example\r\n", http.StatusForbidden},
+		{"no session", http.MethodPost, "/v0/city", hostPort, "", http.StatusForbidden},
+		{"the entry address not with GET", http.MethodPost, entryPath + "?" + tokenParam + "=" + entryToken(t, s), hostPort, "", http.StatusMethodNotAllowed},
+		{"the entry address with a wrong token", http.MethodGet, entryPath + "?" + tokenParam + "=not-the-token", hostPort, "", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close() //nolint:errcheck
+			if _, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\n%sTransfer-Encoding: chunked\r\n\r\n", tc.method, tc.target, tc.host, tc.header); err != nil {
+				t.Fatal(err)
+			}
+			// The body never ends: one chunk now and another every 50ms
+			// until the connection is closed or the test is over.
+			stopSending := make(chan struct{})
+			sending := make(chan struct{})
+			go func() {
+				defer close(sending)
+				for {
+					if _, err := io.WriteString(conn, "5\r\nchunk\r\n"); err != nil {
+						return
+					}
+					select {
+					case <-stopSending:
+						return
+					case <-time.After(50 * time.Millisecond):
+					}
+				}
+			}()
+			defer func() { close(stopSending); <-sending }()
+
+			if err := conn.SetReadDeadline(time.Now().Add(bound)); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(conn)
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				t.Fatalf("the connection of a refused request whose body never ends was still open %s later; it had answered %q", bound, got)
+			}
+			// A reset may cut the answer off; when it arrived it is the refusal.
+			if len(got) > 0 {
+				resp, err := http.ReadResponse(bufio.NewReader(strings.NewReader(string(got))), nil)
+				if err != nil {
+					t.Fatalf("the answer %q is not an HTTP response: %v", got, err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != tc.want {
+					t.Fatalf("the refusal = %d, want %d", resp.StatusCode, tc.want)
+				}
+			}
+		})
+	}
+	if up.count() != 0 {
+		t.Fatalf("%d refused requests reached the API, want none", up.count())
+	}
+}
+
 func TestStreamsPassThroughAsTheyAreWrittenAndEndWithEitherSide(t *testing.T) {
 	release := make(chan struct{})
 	upstreamDone := make(chan struct{}, 4)

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -137,8 +138,19 @@ func (g *gate) hasSession(r *http.Request) bool {
 	return g.session != "" && subtle.ConstantTimeCompare([]byte(c.Value), []byte(g.session)) == 1
 }
 
+// refuse answers a request the gate turns away, and its connection with it.
+// The read deadline of now ends at once whatever the client still sends of the
+// request's body, which the server would otherwise read on with no deadline
+// before it lets the connection go. "Connection: close" ends the connection
+// after the refusal: a read cut by that deadline can cancel the connection's
+// context, which the next request on it would inherit.
 func refuse(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Cache-Control", "no-store")
+	// The proxy serves HTTP/1 alone, where this fails only on a connection
+	// that is already closed.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	h := w.Header()
+	h.Set("Connection", "close")
+	h.Set("Cache-Control", "no-store")
 	http.Error(w, "gc dashboard: "+msg, status)
 }
 
