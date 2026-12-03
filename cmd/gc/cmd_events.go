@@ -34,6 +34,9 @@ type eventsAPIScope struct {
 	// no-timeout stream client). client() returns it instead of the bare local
 	// genclient so `gc events --context` streams from a hosted city.
 	gen *genclient.ClientWithResponses
+	// transport, when non-nil, carries the local client's requests: the API
+	// socket's transport when the scope was resolved to a socket.
+	transport http.RoundTripper
 }
 
 type eventsAPIError struct {
@@ -140,7 +143,7 @@ func (s eventsAPIScope) client() (*genclient.ClientWithResponses, error) {
 	if s.gen != nil {
 		return s.gen, nil // authenticated remote (--context/--city-url) client
 	}
-	httpClient := &http.Client{}
+	httpClient := &http.Client{Transport: s.transport}
 	return genclient.NewClientWithResponses(
 		s.apiURL,
 		genclient.WithHTTPClient(httpClient),
@@ -405,14 +408,15 @@ func resolveEventsScope(apiURLOverride string) (eventsAPIScope, error) {
 
 	if supervisorAliveHook() != 0 {
 		cityName = resolvedManagedEventsCityName(cityPath, cityName)
-		baseURL, err := supervisorAPIBaseURL()
+		baseURL, socketPath, err := supervisorAPIEndpoint()
 		if err != nil {
 			return eventsAPIScope{}, err
 		}
 		return eventsAPIScope{
-			apiURL:   strings.TrimRight(baseURL, "/"),
-			cityName: cityName,
-			cityPath: cityPath,
+			apiURL:    strings.TrimRight(baseURL, "/"),
+			transport: endpointTransport(socketPath),
+			cityName:  cityName,
+			cityPath:  cityPath,
 		}, nil
 	}
 
@@ -426,18 +430,21 @@ func resolveEventsScope(apiURLOverride string) (eventsAPIScope, error) {
 	// supervisor-shaped /v0/city/{cityName}/... routes, so `gc events`
 	// can target it directly. Fall through to auto-discovery instead
 	// of rejecting.
-	if hasStandaloneDashboardAPI(cfg) {
-		if eventsControllerAliveHook(cityPath) == 0 {
-			return eventsAPIScope{
-				cityName:  cityName,
-				cityPath:  cityPath,
-				localOnly: true,
-			}, nil
+	if cfg != nil && cfg.API.Port > 0 {
+		if eventsControllerAliveHook(cityPath) != 0 {
+			if baseURL, socketPath, ok := standaloneAPIEndpoint(cfg, cityPath); ok {
+				return eventsAPIScope{
+					apiURL:    strings.TrimRight(baseURL, "/"),
+					transport: endpointTransport(socketPath),
+					cityName:  cityName,
+					cityPath:  cityPath,
+				}, nil
+			}
 		}
 		return eventsAPIScope{
-			apiURL:   strings.TrimRight(standaloneAPIBaseURL(cfg), "/"),
-			cityName: cityName,
-			cityPath: cityPath,
+			cityName:  cityName,
+			cityPath:  cityPath,
+			localOnly: true,
 		}, nil
 	}
 	return eventsAPIScope{}, fmt.Errorf(

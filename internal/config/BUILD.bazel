@@ -99,6 +99,7 @@ go_test(
     srcs = [
         "agent_discovery_test.go",
         "agent_layout_test.go",
+        "api_legacy_tcp_listener_test.go",
         "builtin_family_test.go",
         "bundled_import_test.go",
         "cache_validation_mode_test.go",
