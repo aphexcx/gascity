@@ -221,7 +221,7 @@ func TestNudgeRecoveryInlineAndPending(t *testing.T) {
 			const message = "one\n    two"
 			pane.loseEnter = true
 			d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "", pane.paste(""))
-			if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed {
+			if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted {
 				t.Fatalf("staging: delivery=%+v err=%v", d, err)
 			}
 			pane.agePaste(t, time.Minute)
@@ -311,7 +311,7 @@ func TestNudgeAttachedStageCannotAuthorizeRetry(t *testing.T) {
 								return p.paste("")(target, text, timeout)
 							}
 							d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, id, paste)
-							if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed || p.enters != 3 || pastes != 1 {
+							if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted || p.enters != submitEnterMaxSends+1 || pastes != 1 {
 								t.Fatalf("fresh attached delivery: %+v err=%v Enters=%d pastes=%d", d, err, p.enters, pastes)
 							}
 							p.draft = edit.draft
@@ -446,7 +446,7 @@ func TestNudgeAttachedEarlierPaste(t *testing.T) {
 				const message = "earlier paste"
 				p.loseEnter = true
 				d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
-				if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed {
+				if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted {
 					t.Fatalf("seed paste: delivery=%+v err=%v", d, err)
 				}
 				text, owner := message, "owner"
@@ -545,7 +545,7 @@ func TestNudgeReservationInvalidationBoundaries(t *testing.T) {
 					}
 					if path != "fresh paste" {
 						d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, owner, paste)
-						if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed {
+						if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted {
 							t.Fatalf("seed paste: delivery=%+v err=%v", d, err)
 						}
 					}
@@ -664,7 +664,7 @@ func TestNudgeWrappedOneLineRecovery(t *testing.T) {
 					p.draft = "a human's unfinished instruction"
 				} else {
 					d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(rendering))
-					if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed {
+					if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted {
 						t.Fatalf("lost Enter: delivery=%+v err=%v", d, err)
 					}
 					shape := strings.Split(p.options[nudgeDraftShapeOption], ":")
@@ -723,7 +723,7 @@ func TestNudgeReservationExpiresAfterAbandonedHandoff(t *testing.T) {
 						// Deliberately reuse both payload and retry identity: only
 						// the paste generation distinguishes the renewed input.
 						d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste("[Pasted text #13 +1 lines]"))
-						if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed {
+						if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted {
 							t.Fatalf("renewed paste=%+v err=%v", d, err)
 						}
 					}
@@ -1200,7 +1200,7 @@ func TestNudgeCompletionPreservesConcurrentPaste(t *testing.T) {
 					p.afterEnter = nil
 					p.loseEnter = true
 					d, err := second.nudgeSessionDeliveryWithIdentity(secondSession, "later paste", "", p.paste(""))
-					if err != nil || d.Submit != runtime.NudgeSubmitUnverified {
+					if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted {
 						t.Fatalf("second delivery=%+v err=%v", d, err)
 					}
 				}
@@ -1444,7 +1444,7 @@ func TestNudgeKeepsWrappedPasteWhenEnterIsLost(t *testing.T) {
 		message := strings.Repeat("a", 28) + strings.Repeat("b", 28)
 		rendered := message[:28] + "\n" + message[28:]
 		d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, p.paste(rendered))
-		if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed || p.enters == 0 || p.options[nudgeDraftPayloadOption] == "" {
+		if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted || p.enters == 0 || p.options[nudgeDraftPayloadOption] == "" {
 			t.Fatalf("delivery=%+v err=%v Enters=%d options=%v", d, err, p.enters, p.options)
 		}
 	})

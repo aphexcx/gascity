@@ -67,6 +67,11 @@ func TestNudgeRecoversEarlierOpaquePaste(t *testing.T) {
 					switch {
 					case slices.Contains(args, "show-environment") && args[len(args)-1] == "GC_PROVIDER":
 						return "GC_PROVIDER=claude", nil
+					case stagingStartup && terminalRetry && slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "capture-pane -p -e -J "):
+						// The line cannot be read after the submit, so the proof
+						// of the submit is inconclusive and the busy delivery
+						// keeps its terminal, unverified verdict.
+						return "", errors.New("pane unavailable")
 					case slices.Contains(args, "capture-pane") || (slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "capture-pane ")):
 						pane := "────\n❯ " + draft + "\n────"
 						if scenario == "suggestion" && draft == "" {

@@ -396,6 +396,16 @@ const (
 	// auth wall).
 	ExtMsgInboundDuplicate = "extmsg.inbound_duplicate"
 
+	// ExtMsgInboundNotSubmitted fires when an inbound message was pasted into
+	// a member session's input line and the runtime then read it still
+	// sitting there: the submit did not take, or was withheld because the
+	// runtime could not recognize how the pane shows the paste. The member's
+	// receipt row is a terminal hold, and every later delivery to that
+	// session is held behind the paste until one submit on its pane sends
+	// it. Subject is the session; the payload names the message, never its
+	// text.
+	ExtMsgInboundNotSubmitted = "extmsg.inbound_not_submitted"
+
 	// EventsRotated is the forensic anchor written as the first event in
 	// a freshly-rotated active log. Its payload carries the prior
 	// archive's filename and seq range so log readers can stitch back
@@ -526,6 +536,7 @@ var KnownEventTypes = []string{
 	WebhookReceived, WebhookRejected,
 	ExtMsgInboundDropped,
 	ExtMsgInboundDuplicate,
+	ExtMsgInboundNotSubmitted,
 	EventsRotated,
 	StoreMaintenanceDone, StoreMaintenanceFailed,
 	StoreDiskWarn, StoreDiskCritical,

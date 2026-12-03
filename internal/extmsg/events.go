@@ -60,6 +60,27 @@ type InboundDuplicateEventPayload struct {
 // IsEventPayload marks InboundDuplicateEventPayload as an events.Payload variant.
 func (InboundDuplicateEventPayload) IsEventPayload() {}
 
+// InboundNotSubmittedEventPayload is emitted on
+// events.ExtMsgInboundNotSubmitted when an inbound message was pasted into a
+// member session's input line and the runtime read it still sitting there
+// ([runtime.NudgeSubmitNotSubmitted]). TargetSession is the member whose line
+// holds the paste and Selector the membership selector that resolved to it.
+// Bytes and Digest are the pasted reminder's size and content address, the
+// same values on the member's receipt row and on the runtime's
+// "nudge-receipt" log line; the message text is never carried.
+type InboundNotSubmittedEventPayload struct {
+	Provider          string `json:"provider"`
+	ConversationID    string `json:"conversation_id"`
+	ProviderMessageID string `json:"provider_message_id,omitempty"`
+	TargetSession     string `json:"target_session"`
+	Selector          string `json:"selector,omitempty"`
+	Bytes             int    `json:"bytes"`
+	Digest            string `json:"digest"`
+}
+
+// IsEventPayload marks InboundNotSubmittedEventPayload as an events.Payload variant.
+func (InboundNotSubmittedEventPayload) IsEventPayload() {}
+
 // OutboundEventPayload is emitted on "extmsg.outbound" events.
 type OutboundEventPayload struct {
 	Provider       string `json:"provider"`
@@ -138,6 +159,7 @@ func init() {
 	events.RegisterPayload(events.ExtMsgInbound, InboundEventPayload{})
 	events.RegisterPayload(events.ExtMsgInboundDropped, InboundDroppedEventPayload{})
 	events.RegisterPayload(events.ExtMsgInboundDuplicate, InboundDuplicateEventPayload{})
+	events.RegisterPayload(events.ExtMsgInboundNotSubmitted, InboundNotSubmittedEventPayload{})
 	events.RegisterPayload(events.ExtMsgOutbound, OutboundEventPayload{})
 	events.RegisterPayload(events.ExtMsgOutboundChannelMismatch, OutboundChannelMismatchPayload{})
 }
