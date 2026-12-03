@@ -33,7 +33,8 @@ The printed address works once: its token gives the browser a session, and the
 next run prints a new address.
 
 **Run by an agent** (no terminal on standard output), `gc dashboard` prints one
-line saying to run it in a terminal, and exits. It never serves in the
+line saying to run it in a terminal, and exits; with no supervisor running, or
+one to restart, it says what to run instead. It never serves in the
 background. To point a person at the dashboard, tell them to run
 `gc dashboard` in their own terminal.
 

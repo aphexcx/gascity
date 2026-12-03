@@ -25,8 +25,9 @@ the switcher in the dashboard header.
 
 The printed address carries a **one-time token**. Your browser's first visit
 trades it for a session, and the address stops working after that. Keep the
-command running while you use the dashboard; press Ctrl-C to stop it. Nothing is
-left listening, and the next run prints a new address.
+command running while you use the dashboard; press Ctrl-C to stop it. If it
+stops serving on its own, it says why and exits with status 1. Nothing is left
+listening, and the next run prints a new address.
 
 | You run | What happens |
 |---|---|
@@ -34,8 +35,8 @@ left listening, and the next run prints a new address.
 | `gc dashboard --no-open` | Serves and prints the address without opening a browser |
 | `gc dashboard serve` | The same command under a second name |
 | `gc dashboard --api <url>` | Passes requests to that API address instead of the supervisor's socket |
-| Any of these with no terminal (a script or an agent) | Prints one line saying to run `gc dashboard` in a terminal, and exits |
-| Any of these with no supervisor running | Prints how to start it |
+| Any of these with no terminal (a script or an agent), while the supervisor can serve it | Prints one line saying to run `gc dashboard` in a terminal, and exits |
+| Any of these with no supervisor running, in a terminal or not | Prints how to start it, and exits |
 
 <Note>
 While `legacy_tcp_listener` is on (the default) the supervisor also serves the
@@ -59,7 +60,12 @@ trend).
 
 - It listens on loopback only (`127.0.0.1` and `::1`) at a port the system
   picks, under a host name made for this run (`gc-<random>.localhost`).
-  Browsers resolve `.localhost` names to loopback themselves.
+  Browsers resolve `.localhost` names to loopback themselves. If it cannot
+  listen on `::1` as well, it does not start, unless the machine has no IPv6
+  loopback at all: then it listens on `127.0.0.1` alone, and its address names
+  `127.0.0.1` itself, so the browser is never sent to a `::1` it does not hold.
+  The session cookie is then scoped to `127.0.0.1`, which browsers do not
+  separate by port.
 - The token gives your browser a session cookie for that host name alone. A
   request without the session, for another address, or from another page is
   refused before it reaches the supervisor.

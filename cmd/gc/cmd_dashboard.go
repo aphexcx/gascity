@@ -48,15 +48,19 @@ const dashboardLong = `Serve the GC dashboard on a local port of its own and ope
 
 gc dashboard listens on 127.0.0.1 and ::1 at a port the system picks, under a
 host name of its own for this run (gc-<random>.localhost), and passes every
-request to the gc supervisor's API socket. It prints one address that carries
-a one-time token and opens it in your browser; the token gives the browser a
-session and works once. The dashboard is served until you press Ctrl-C;
-nothing is left listening after that, and the next run prints a new address.
+request to the gc supervisor's API socket. On a machine with no IPv6 loopback
+it listens on 127.0.0.1 alone and its address names 127.0.0.1. It prints one
+address that carries a one-time token and opens it in your browser; the token
+gives the browser a session and works once. The dashboard is served until you
+press Ctrl-C, or until it stops serving on its own, which it reports before it
+exits 1; nothing is left listening after that, and the next run prints a new
+address.
 
 With --no-open it serves and prints the address without opening a browser.
 When standard output is not a terminal it prints one line naming the command
-to run in a terminal, and ends. "gc dashboard serve" is a second name for the
-same command.`
+to run in a terminal, and ends. With no supervisor running, or one to restart,
+it says what to run instead, in a terminal or not. "gc dashboard serve" is a
+second name for the same command.`
 
 // newDashboardCmd creates the "gc dashboard" command.
 func newDashboardCmd(stdout, stderr io.Writer) *cobra.Command {
