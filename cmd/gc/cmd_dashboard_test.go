@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -214,6 +215,71 @@ func TestDashboardNamesAMissingSupervisorOrSocketWithOrWithoutATerminal(t *testi
 				})
 			}
 		}
+	}
+}
+
+// TestDashboardPrintsAFailedStartsLineAndExits1 pins order 1 of the second
+// review's fix round: when the dashboard cannot start, a machine with no IPv6
+// loopback among the reasons, gc dashboard run through gc's root command, as a
+// person runs it, prints the reason as one line on stderr, prints no address,
+// opens nothing and exits 1.
+func TestDashboardPrintsAFailedStartsLineAndExits1(t *testing.T) {
+	isolateDashboard(t)
+	opened := stubDashboardOpen(t)
+	stubDashboardTerminal(t, true)
+
+	// The proxy refuses to start with an --api address that has no scheme.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"dashboard", "--api", "localhost:8372"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("gc dashboard with a failed start exited %d, want 1; stdout %q stderr %q", code, stdout.String(), stderr.String())
+	}
+	var said []string
+	for _, line := range strings.Split(stderr.String(), "\n") {
+		if strings.HasPrefix(line, "gc dashboard: ") && strings.Contains(line, "localhost:8372") {
+			said = append(said, line)
+		}
+	}
+	if len(said) != 1 {
+		t.Fatalf("gc dashboard with a failed start printed stderr %q, want one line naming why it could not start", stderr.String())
+	}
+	if strings.Contains(stdout.String()+stderr.String(), "token=") {
+		t.Fatalf("gc dashboard with a failed start printed an address: stdout %q stderr %q", stdout.String(), stderr.String())
+	}
+	if got := opened(); got != "" {
+		t.Fatalf("gc dashboard with a failed start opened %q, want nothing", got)
+	}
+}
+
+// TestDashboardWithJSONOutputPrintsWhatItPrintedBeforeAFailedStartPrintedItsLine
+// pins the condition on order 1 of the second review's fix round: with gc's
+// JSON output on, a failed start prints byte for byte what it printed before
+// a failed start printed its line on stderr. gc refuses --json for gc
+// dashboard before the command runs, so nothing on stderr and one JSON
+// refusal on stdout, as measured at cb8910a55e218ed8dc4e5ade8accdbefd28ff29b.
+func TestDashboardWithJSONOutputPrintsWhatItPrintedBeforeAFailedStartPrintedItsLine(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"dashboard", "--json", "--api", "localhost:8372"}, `{"schema_version":"1","ok":false,"error":{"code":"json_unsupported","message":"command \"dashboard\" does not declare JSON support","exit_code":1}}` + "\n"},
+		{[]string{"--json", "dashboard", "--api", "localhost:8372"}, `{"schema_version":"1","ok":false,"error":{"code":"json_unsupported","message":"command \"dashboard\" does not declare JSON support","exit_code":1}}` + "\n"},
+		{[]string{"dashboard", "serve", "--json", "--api", "localhost:8372"}, `{"schema_version":"1","ok":false,"error":{"code":"json_unsupported","message":"command \"dashboard serve\" does not declare JSON support","exit_code":1}}` + "\n"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			isolateDashboard(t)
+			opened := stubDashboardOpen(t)
+			stubDashboardTerminal(t, true)
+
+			var stdout, stderr bytes.Buffer
+			code := run(tc.args, &stdout, &stderr)
+			if code != 1 || stdout.String() != tc.want || stderr.String() != "" {
+				t.Fatalf("gc %v = exit %d, stdout %q, stderr %q; want exit 1, stdout %q and nothing on stderr", tc.args, code, stdout.String(), stderr.String(), tc.want)
+			}
+			if got := opened(); got != "" {
+				t.Fatalf("gc %v opened %q, want nothing", tc.args, got)
+			}
+		})
 	}
 }
 

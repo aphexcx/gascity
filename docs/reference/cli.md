@@ -1421,7 +1421,7 @@ Serve the GC dashboard on a local port of its own and open it in your browser.
 gc dashboard listens on 127.0.0.1 and ::1 at a port the system picks, under a
 host name of its own for this run (gc-&lt;random&gt;.localhost), and passes every
 request to the gc supervisor's API socket. On a machine with no IPv6 loopback
-it listens on 127.0.0.1 alone and its address names 127.0.0.1. It prints one
+it says it needs both addresses and does not start. It prints one
 address that carries a one-time token and opens it in your browser; the token
 gives the browser a session and works once. The dashboard is served until you
 press Ctrl-C, or until it stops serving on its own, which it reports before it
@@ -1454,7 +1454,7 @@ Serve the GC dashboard on a local port of its own and open it in your browser.
 gc dashboard listens on 127.0.0.1 and ::1 at a port the system picks, under a
 host name of its own for this run (gc-&lt;random&gt;.localhost), and passes every
 request to the gc supervisor's API socket. On a machine with no IPv6 loopback
-it listens on 127.0.0.1 alone and its address names 127.0.0.1. It prints one
+it says it needs both addresses and does not start. It prints one
 address that carries a one-time token and opens it in your browser; the token
 gives the browser a session and works once. The dashboard is served until you
 press Ctrl-C, or until it stops serving on its own, which it reports before it

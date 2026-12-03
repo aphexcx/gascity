@@ -49,7 +49,7 @@ const dashboardLong = `Serve the GC dashboard on a local port of its own and ope
 gc dashboard listens on 127.0.0.1 and ::1 at a port the system picks, under a
 host name of its own for this run (gc-<random>.localhost), and passes every
 request to the gc supervisor's API socket. On a machine with no IPv6 loopback
-it listens on 127.0.0.1 alone and its address names 127.0.0.1. It prints one
+it says it needs both addresses and does not start. It prints one
 address that carries a one-time token and opens it in your browser; the token
 gives the browser a session and works once. The dashboard is served until you
 press Ctrl-C, or until it stops serving on its own, which it reports before it
@@ -104,10 +104,10 @@ func bindDashboardFlags(cmd *cobra.Command, apiURL *string, noOpen *bool) {
 }
 
 // runDashboard serves the dashboard on its own local port until ctx ends or
-// the process gets Ctrl-C or SIGTERM, and exits 1 if the proxy stops serving
-// on its own first. With no API to reach it says what to do, terminal or not;
-// with a dashboard to serve but no terminal on stdout it prints one line and
-// ends instead; all of these exit 0.
+// the process gets Ctrl-C or SIGTERM, and exits 1 if the proxy cannot start,
+// printing why, or stops serving on its own first. With no API to reach it
+// says what to do, terminal or not; with a dashboard to serve but no terminal
+// on stdout it prints one line and ends instead; all of these exit 0.
 func runDashboard(ctx context.Context, apiURLOverride string, noOpen bool, stdout, stderr io.Writer) error {
 	upstream, err := resolveDashboardUpstream(apiURLOverride)
 	if errors.Is(err, errSupervisorTCPListenerOff) {
@@ -139,12 +139,11 @@ func runDashboard(ctx context.Context, apiURLOverride string, noOpen bool, stdou
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("gc dashboard: %w", err)
+		fmt.Fprintf(stderr, "gc dashboard: %v\n", err) //nolint:errcheck // best-effort stderr
+		return errExit
 	}
 	defer srv.Close() //nolint:errcheck // closing listeners on the way out
-	if notice := srv.Notice(); notice != "" {
-		fmt.Fprintln(stderr, notice) //nolint:errcheck // best-effort stderr
-	}
+
 	fmt.Fprintf(stdout, "Dashboard: %s\n", srv.EntryURL())                                                            //nolint:errcheck // best-effort stdout
 	fmt.Fprintln(stdout, "gc dashboard serves it from this terminal until you press Ctrl-C; the address works once.") //nolint:errcheck // best-effort stdout
 

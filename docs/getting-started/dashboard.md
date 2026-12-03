@@ -61,11 +61,8 @@ trend).
 - It listens on loopback only (`127.0.0.1` and `::1`) at a port the system
   picks, under a host name made for this run (`gc-<random>.localhost`).
   Browsers resolve `.localhost` names to loopback themselves. If it cannot
-  listen on `::1` as well, it does not start, unless the machine has no IPv6
-  loopback at all: then it listens on `127.0.0.1` alone, and its address names
-  `127.0.0.1` itself, so the browser is never sent to a `::1` it does not hold.
-  The session cookie is then scoped to `127.0.0.1`, which browsers do not
-  separate by port.
+  listen on `::1` as well, it does not start; on a machine with no IPv6
+  loopback it says it needs both addresses.
 - The token gives your browser a session cookie for that host name alone. A
   request without the session, for another address, or from another page is
   refused before it reaches the supervisor.

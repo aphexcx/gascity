@@ -577,14 +577,8 @@ func TestItListensOnTheTwoLoopbackAddressesAndNothingElse(t *testing.T) {
 		}
 		ips[tcp.IP.String()] = true
 	}
-	if !ips["127.0.0.1"] {
-		t.Fatalf("listeners %v, want 127.0.0.1", s.Addrs())
-	}
-	if s.Notice() == "" && (!ips["::1"] || len(ips) != 2) {
-		t.Fatalf("listeners %v with no notice, want exactly 127.0.0.1 and ::1", s.Addrs())
-	}
-	if s.Notice() != "" && len(ips) != 1 {
-		t.Fatalf("listeners %v with notice %q, want 127.0.0.1 alone", s.Addrs(), s.Notice())
+	if !ips["127.0.0.1"] || !ips["::1"] || len(ips) != 2 {
+		t.Fatalf("listeners %v, want exactly 127.0.0.1 and ::1", s.Addrs())
 	}
 
 	addrs, err := net.InterfaceAddrs()
@@ -635,51 +629,8 @@ func TestABusyPortOnIPv6PicksAnotherPortForBoth(t *testing.T) {
 	if *v4Binds != 3 {
 		t.Fatalf("127.0.0.1 was bound %d times, want 3 (two ports given back, the third kept)", *v4Binds)
 	}
-	if s.Notice() != "" || len(s.Addrs()) != 2 {
-		t.Fatalf("listeners %v notice %q, want both loopback addresses and no notice", s.Addrs(), s.Notice())
-	}
-}
-
-// TestAMachineWithNoIPv6LoopbackServes127001AloneAtAnAddressThatCannotResolveToIPv6
-// pins order 1 of the first review's fix round: when the ::1 bind fails with
-// an error that means this machine has no IPv6 loopback at all, the proxy
-// serves 127.0.0.1 alone, says so, and its address names 127.0.0.1 itself, not
-// a .localhost name a browser may send to ::1.
-func TestAMachineWithNoIPv6LoopbackServes127001AloneAtAnAddressThatCannotResolveToIPv6(t *testing.T) {
-	for _, errno := range []syscall.Errno{syscall.EADDRNOTAVAIL, syscall.EAFNOSUPPORT} {
-		t.Run(errno.Error(), func(t *testing.T) {
-			fakeListen(t, errno, 1)
-			up := &countingUpstream{}
-			s, _ := startProxy(t, serveUpstream(t, up))
-			addrs := s.Addrs()
-			if len(addrs) != 1 || !addrs[0].(*net.TCPAddr).IP.Equal(net.IPv4(127, 0, 0, 1)) {
-				t.Fatalf("listeners %v, want 127.0.0.1 alone", addrs)
-			}
-			n := s.Notice()
-			if n == "" || strings.Contains(n, "\n") || !strings.Contains(n, "127.0.0.1") || !strings.Contains(n, "::1") {
-				t.Fatalf("notice = %q, want one line naming 127.0.0.1 and ::1", n)
-			}
-
-			for what, raw := range map[string]string{"entry address": s.EntryURL(), "origin": s.Origin()} {
-				u, err := url.Parse(raw)
-				if err != nil {
-					t.Fatal(err)
-				}
-				ip := net.ParseIP(u.Hostname())
-				if ip == nil || ip.To4() == nil || !ip.IsLoopback() {
-					t.Fatalf("the %s %q names %q, which may resolve to ::1; want an IPv4 loopback address", what, raw, u.Hostname())
-				}
-				if u.Port() != strconv.Itoa(addrs[0].(*net.TCPAddr).Port) {
-					t.Fatalf("the %s %q is not at the port served, %v", what, raw, addrs[0])
-				}
-			}
-
-			c := browser(t)
-			enter(t, c, s)
-			if resp, body := do(t, c, http.MethodGet, s.Origin()+"/v0/cities", nil); resp.StatusCode != http.StatusOK || up.count() != 1 {
-				t.Fatalf("a request with the session at %s = %d %q, %d reached the API; want 200 and one", s.Origin(), resp.StatusCode, body, up.count())
-			}
-		})
+	if len(s.Addrs()) != 2 {
+		t.Fatalf("listeners %v, want both loopback addresses", s.Addrs())
 	}
 }
 
@@ -715,13 +666,53 @@ func TestAnIPv6BindErrorThatIsNotAMissingLoopbackFailsTheStart(t *testing.T) {
 			s, err := Start(Config{Upstream: apisocket.Transport(path), UpstreamBase: apisocket.BaseURL})
 			if err == nil {
 				defer s.Close() //nolint:errcheck
-				t.Fatalf("Start with ::1 failing on %q = nil error, serving %v at %s with notice %q; want the start to fail", errno, s.Addrs(), s.Origin(), s.Notice())
+				t.Fatalf("Start with ::1 failing on %q = nil error, serving %v at %s; want the start to fail", errno, s.Addrs(), s.Origin())
 			}
 			if !errors.Is(err, errno) {
 				t.Fatalf("Start error %q does not carry the ::1 bind error %q", err, errno)
 			}
 			if s != nil {
 				t.Fatalf("Start failed but returned a server with address %q", s.EntryURL())
+			}
+			if len(*v4) == 0 {
+				t.Fatal("127.0.0.1 was never bound")
+			}
+			for _, l := range *v4 {
+				if conn, derr := net.DialTimeout("tcp", l.Addr().String(), time.Second); derr == nil {
+					_ = conn.Close()
+					t.Fatalf("127.0.0.1 still answers at %s after the start failed", l.Addr())
+				}
+			}
+		})
+	}
+}
+
+// TestAMachineWithNoIPv6LoopbackFailsTheStartWithOnePlainLine pins order 1 of
+// the second review's fix round: the proxy starts only when it holds both
+// 127.0.0.1 and ::1 at one port. When binding ::1 fails with either error that
+// means this machine has no IPv6 loopback, the start fails with one plain line
+// saying the dashboard needs both loopback addresses and this machine has no
+// IPv6 loopback, returns no server (so no token is printed), and leaves
+// 127.0.0.1 unanswered at that port.
+func TestAMachineWithNoIPv6LoopbackFailsTheStartWithOnePlainLine(t *testing.T) {
+	path := serveUpstream(t, &countingUpstream{})
+	for _, errno := range []syscall.Errno{syscall.EADDRNOTAVAIL, syscall.EAFNOSUPPORT} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			v4 := failIPv6Bind(t, errno)
+			s, err := Start(Config{Upstream: apisocket.Transport(path), UpstreamBase: apisocket.BaseURL})
+			if err == nil {
+				defer s.Close() //nolint:errcheck
+				t.Fatalf("Start with ::1 failing on %q = nil error, serving %v at %s; want the start to fail", errno, s.Addrs(), s.Origin())
+			}
+			if s != nil {
+				t.Fatalf("Start failed but returned a server with address %q", s.EntryURL())
+			}
+			line := err.Error()
+			if strings.Contains(line, "\n") || !strings.Contains(line, "needs both loopback addresses") || !strings.Contains(line, "no IPv6 loopback") {
+				t.Fatalf("Start error = %q, want one line saying the dashboard needs both loopback addresses and this machine has no IPv6 loopback", line)
+			}
+			if !errors.Is(err, errno) {
+				t.Fatalf("Start error %q does not carry the ::1 bind error %q", err, errno)
 			}
 			if len(*v4) == 0 {
 				t.Fatal("127.0.0.1 was never bound")
@@ -784,7 +775,7 @@ func TestOneServingLoopEndingStopsTheOther(t *testing.T) {
 
 			s, logs := startProxy(t, serveUpstream(t, &countingUpstream{}))
 			if len(s.Addrs()) != 2 {
-				t.Skipf("this machine serves %v alone (%s); the test needs both loopback addresses", s.Addrs(), s.Notice())
+				t.Fatalf("listeners %v, want both loopback addresses", s.Addrs())
 			}
 			mu.Lock()
 			dead := planted[failing]

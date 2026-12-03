@@ -345,9 +345,6 @@ func TestDashboardEndsWithNothingListeningAndANewRunGetsANewToken(t *testing.T) 
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), time.Second)
 		if err != nil {
-			if host == "::1" && strings.Contains(first.stderr.String(), "127.0.0.1") {
-				continue // this machine serves 127.0.0.1 alone and said so
-			}
 			t.Fatalf("dial %s:%s while gc dashboard runs: %v", host, port, err)
 		}
 		_ = conn.Close()

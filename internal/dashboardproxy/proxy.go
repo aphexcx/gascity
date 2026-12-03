@@ -3,10 +3,8 @@
 // every admitted request on to gc's API.
 //
 // Each run gets a host name of its own under .localhost, so the session
-// cookie, which carries no Domain, goes only to this run. On a machine with no
-// IPv6 loopback the run is served at 127.0.0.1 itself instead, since a
-// .localhost name may still send the browser to ::1. The proxy answers only
-// requests whose Host is exactly that name and port, whose Origin, when
+// cookie, which carries no Domain, goes only to this run. The proxy answers
+// only requests whose Host is exactly that name and port, whose Origin, when
 // present, is exactly this run's origin, and that carry the session the token
 // gave. Anything else is refused before it reaches the API.
 package dashboardproxy
@@ -42,7 +40,6 @@ type Server struct {
 	srv      *http.Server
 	gate     *gate
 	lns      []net.Listener
-	notice   string
 	entryURL string
 	origin   string
 	wg       sync.WaitGroup
@@ -78,17 +75,11 @@ func Start(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	lns, notice, err := listenLoopbackPair()
+	lns, err := listenLoopbackPair()
 	if err != nil {
 		return nil, fmt.Errorf("dashboard proxy: %w", err)
 	}
-	addr := lns[0].Addr().(*net.TCPAddr)
-	host := name
-	if len(lns) == 1 {
-		// No IPv6 loopback: the address names the one address served.
-		host = addr.IP.String()
-	}
-	hostPort := net.JoinHostPort(host, strconv.Itoa(addr.Port))
+	hostPort := net.JoinHostPort(name, strconv.Itoa(lns[0].Addr().(*net.TCPAddr).Port))
 	origin := "http://" + hostPort
 
 	g := newGate(hostPort, origin, token, newForwarder(target, cfg.Upstream, logf))
@@ -101,7 +92,6 @@ func Start(cfg Config) (*Server, error) {
 		},
 		gate:     g,
 		lns:      lns,
-		notice:   notice,
 		entryURL: origin + entryPath + "?" + url.Values{tokenParam: {token}}.Encode(),
 		origin:   origin,
 		stopped:  make(chan struct{}),
@@ -141,10 +131,6 @@ func (s *Server) Addrs() []net.Addr {
 	}
 	return out
 }
-
-// Notice is one line saying the proxy serves 127.0.0.1 alone because ::1
-// could not be bound, or "" when it serves both.
-func (s *Server) Notice() string { return s.notice }
 
 // Entered is closed once the token has been used.
 func (s *Server) Entered() <-chan struct{} { return s.gate.entered }
