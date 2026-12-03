@@ -39,8 +39,9 @@ func dashboardStdoutIsTerminal(w io.Writer) bool {
 	return ok && dashboardIsTerminalFD(int(f.Fd()))
 }
 
-// dashboardNoTerminalLine is all gc dashboard prints when no terminal is
-// there to keep it running: it serves only while it runs in the foreground.
+// dashboardNoTerminalLine is all gc dashboard prints when it has a dashboard
+// to serve but no terminal is there to keep it running: it serves only while
+// it runs in the foreground.
 const dashboardNoTerminalLine = `gc dashboard serves the dashboard only while it runs in a terminal; run "gc dashboard" in a terminal to open it.`
 
 const dashboardLong = `Serve the GC dashboard on a local port of its own and open it in your browser.
@@ -100,13 +101,10 @@ func bindDashboardFlags(cmd *cobra.Command, apiURL *string, noOpen *bool) {
 
 // runDashboard serves the dashboard on its own local port until ctx ends or
 // the process gets Ctrl-C or SIGTERM, and exits 1 if the proxy stops serving
-// on its own first. With no terminal on stdout it prints one line and ends
-// instead, and with no API to reach it says what to do; all of these exit 0.
+// on its own first. With no API to reach it says what to do, terminal or not;
+// with a dashboard to serve but no terminal on stdout it prints one line and
+// ends instead; all of these exit 0.
 func runDashboard(ctx context.Context, apiURLOverride string, noOpen bool, stdout, stderr io.Writer) error {
-	if !dashboardOutputIsTerminal(stdout) {
-		fmt.Fprintln(stdout, dashboardNoTerminalLine) //nolint:errcheck // best-effort stdout
-		return nil
-	}
 	upstream, err := resolveDashboardUpstream(apiURLOverride)
 	if errors.Is(err, errSupervisorTCPListenerOff) {
 		// The supervisor runs, its socket is not there, and it has no TCP
@@ -117,6 +115,10 @@ func runDashboard(ctx context.Context, apiURLOverride string, noOpen bool, stdou
 	}
 	if err != nil {
 		fmt.Fprintf(stdout, "The dashboard needs the gc supervisor; start it with %q, then run %q again.\n", "gc supervisor start", "gc dashboard") //nolint:errcheck // best-effort stdout
+		return nil
+	}
+	if !dashboardOutputIsTerminal(stdout) {
+		fmt.Fprintln(stdout, dashboardNoTerminalLine) //nolint:errcheck // best-effort stdout
 		return nil
 	}
 	if ctx == nil {

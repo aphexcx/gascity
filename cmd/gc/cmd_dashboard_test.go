@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/apisocket"
+	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
 // stubDashboardOpen replaces the browser-open hook with a recorder for the
@@ -152,6 +154,66 @@ func TestDashboardSaysHowToStartTheSupervisorWhenNoneRuns(t *testing.T) {
 	}
 	if got := opened(); got != "" {
 		t.Fatalf("gc dashboard with no supervisor opened %q, want nothing", got)
+	}
+}
+
+// TestDashboardNamesAMissingSupervisorOrSocketWithOrWithoutATerminal pins
+// order 2 of the first review's fix round: gc dashboard finds out whether a
+// dashboard can be served before it checks for a terminal, so with no
+// supervisor running, or with a running supervisor whose socket is missing
+// and that has no TCP address, the caller gets that case's own line whether
+// standard output is a terminal or not.
+func TestDashboardNamesAMissingSupervisorOrSocketWithOrWithoutATerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T)
+		want  func() string
+	}{
+		{
+			name:  "no supervisor",
+			setup: func(*testing.T) {},
+			want: func() string {
+				return "The dashboard needs the gc supervisor; start it with \"gc supervisor start\", then run \"gc dashboard\" again.\n"
+			},
+		},
+		{
+			name: "supervisor without its socket",
+			setup: func(t *testing.T) {
+				supervisorAliveHook = func() int { return 4242 }
+				if err := os.WriteFile(supervisor.ConfigPath(), []byte("[supervisor]\nlegacy_tcp_listener = false\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: func() string {
+				return "The supervisor runs, but its API socket is not at " + supervisorAPISocketPath() +
+					"; restart it (\"gc supervisor stop\", then \"gc supervisor start\"), then run \"gc dashboard\" again.\n"
+			},
+		},
+	} {
+		for _, terminal := range []bool{true, false} {
+			for _, args := range [][]string{nil, {"--no-open"}} {
+				t.Run(fmt.Sprintf("%s/terminal=%t/%v", tc.name, terminal, args), func(t *testing.T) {
+					isolateDashboard(t)
+					opened := stubDashboardOpen(t)
+					stubDashboardTerminal(t, terminal)
+					tc.setup(t)
+					if apisocket.Present(supervisorAPISocketPath()) {
+						t.Fatalf("the supervisor's socket is at %s; the test needs it missing", supervisorAPISocketPath())
+					}
+
+					stdout, stderr, err := runDashboardToEnd(t, args...)
+					if err != nil {
+						t.Fatalf("gc dashboard %v: %v", args, err)
+					}
+					if want := tc.want(); stdout != want {
+						t.Fatalf("gc dashboard %v printed %q (stderr %q), want %q", args, stdout, stderr, want)
+					}
+					if got := opened(); got != "" {
+						t.Fatalf("gc dashboard %v opened %q, want nothing", args, got)
+					}
+				})
+			}
+		}
 	}
 }
 
