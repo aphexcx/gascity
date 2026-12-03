@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,5 +192,48 @@ func TestWriteSupervisorDashboardStartupOnlyAdvertisesMountedDashboard(t *testin
 	want := "Dashboard:  http://127.0.0.1:8372/  [read-only]\n"
 	if out.String() != want {
 		t.Fatalf("mounted dashboard output = %q, want %q", out.String(), want)
+	}
+}
+
+// TestAttachDashboardWithoutATCPListenerLeavesNoDashboardBase pins the shape
+// with legacy_tcp_listener off (port 0): a browser has no origin to open, so
+// sling responses omit dashboard_url instead of minting a dead link.
+func TestAttachDashboardWithoutATCPListenerLeavesNoDashboardBase(t *testing.T) {
+	t.Setenv("GC_SUPERVISOR_DASHBOARD", "")
+	mux := newTestSupervisorMuxForDashboard()
+	plane, err := attachDashboard(mux, fakeDashResolver{}, false, "127.0.0.1", 0)
+	if err != nil {
+		t.Fatalf("attachDashboard: %v", err)
+	}
+	if plane == nil {
+		t.Fatal("attachDashboard returned nil plane with dashboard enabled")
+	}
+	if got := mux.DashboardBaseURL(); got != "" {
+		t.Fatalf("DashboardBaseURL without a TCP listener = %q, want empty", got)
+	}
+}
+
+func TestWriteSupervisorDashboardStartupWithoutATCPListenerNamesTheSetting(t *testing.T) {
+	var out bytes.Buffer
+	writeSupervisorDashboardStartup(&out, true, false, "127.0.0.1", 0)
+	if strings.Contains(out.String(), "http://") {
+		t.Fatalf("output = %q, want no URL without a TCP listener", out.String())
+	}
+	if !strings.Contains(out.String(), "legacy_tcp_listener") {
+		t.Fatalf("output = %q, want it to name legacy_tcp_listener", out.String())
+	}
+}
+
+func TestPrintDashboardStartHintNamesTheSettingWithoutATCPListener(t *testing.T) {
+	gcHome := t.TempDir()
+	t.Setenv("GC_HOME", gcHome)
+	t.Setenv("GC_SUPERVISOR_DASHBOARD", "")
+	if err := os.WriteFile(filepath.Join(gcHome, "supervisor.toml"), []byte("[supervisor]\nport = 8372\nlegacy_tcp_listener = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	printDashboardStartHint(&out)
+	if strings.Contains(out.String(), "http://") || !strings.Contains(out.String(), "legacy_tcp_listener") {
+		t.Fatalf("start hint = %q, want no URL and the setting named", out.String())
 	}
 }

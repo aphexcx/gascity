@@ -6,6 +6,7 @@ go_library(
         "adoption_barrier.go",
         "agent_build_params.go",
         "agent_home_worktree_cleanup.go",
+        "api_socket.go",
         "api_state.go",
         "api_state_conditional_writes.go",
         "api_state_emergency_relay.go",
@@ -481,6 +482,7 @@ go_library(
         "//internal/api/dashboardbff",
         "//internal/api/dashboardspa",
         "//internal/api/genclient",
+        "//internal/apisocket",
         "//internal/bdflags",
         "//internal/beadmeta",
         "//internal/beads",
@@ -676,6 +678,8 @@ go_test(
     srcs = [
         "adoption_barrier_test.go",
         "agent_home_worktree_cleanup_test.go",
+        "api_socket_callers_test.go",
+        "api_socket_clients_test.go",
         "api_state_cache_reconcile_snapshot_test.go",
         "api_state_dolt_drop_port_test.go",
         "api_state_rig_path_containment_test.go",
@@ -1011,6 +1015,7 @@ go_test(
         "control_dispatcher_scope_gap_event_test.go",
         "control_rig_graph_federation_test.go",
         "control_semantic_retry_test.go",
+        "controller_api_socket_test.go",
         "controller_hang_deadline_lint_test.go",
         "controller_message_ownership_test.go",
         "controller_message_wake_test.go",
@@ -1525,6 +1530,7 @@ go_test(
         "strict_warnings_test.go",
         "subagent_kill_guard_test.go",
         "suggest_test.go",
+        "supervisor_api_socket_test.go",
         "supervisor_boot_phases_test.go",
         "supervisor_boot_schedule_test.go",
         "supervisor_dashboard_test.go",
@@ -1735,7 +1741,11 @@ go_test(
         "@rules_go//go/platform:android": [
             "//internal/pathdurability",
         ],
+        "@rules_go//go/platform:darwin": [
+            "//internal/apisocket",
+        ],
         "@rules_go//go/platform:linux": [
+            "//internal/apisocket",
             "//internal/pathdurability",
         ],
         "//conditions:default": [],

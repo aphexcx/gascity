@@ -458,7 +458,7 @@ func webhookRequestAllowed(w http.ResponseWriter, visibility string, r *http.Req
 	public := visibility == "public"
 	if !public {
 		internalProxyRequest := r.Header.Get("X-GC-Request") != ""
-		if !isLoopbackRemoteAddr(r.RemoteAddr) && !internalProxyRequest {
+		if !requestFromLocalPeer(r) && !internalProxyRequest {
 			problemWebhookRouteNotFound.writeTo(w)
 			return false
 		}

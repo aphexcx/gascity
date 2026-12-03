@@ -72,7 +72,9 @@ func attachDashboard(mux *api.SupervisorMux, resolver api.CityResolver, readOnly
 	// host, so a remote /v0 caller would receive a dashboard_url pointing at
 	// its own machine. Omitting the link is the decided degradation — do NOT
 	// derive a base from request Host headers, which are spoofable.
-	if !wildcardBind(bind) {
+	// Port 0 means no TCP listener (legacy_tcp_listener off): there is no
+	// browser origin either, so the same degradation applies.
+	if !wildcardBind(bind) && port > 0 {
 		base := dashboardLoopbackBaseURL(bind, port)
 		mux.WithDashboardBase(func() string { return base })
 	}
@@ -94,6 +96,10 @@ func newRunCensusPlane(mux *api.SupervisorMux, resolver api.CityResolver) *dashb
 
 func writeSupervisorDashboardStartup(stdout io.Writer, mounted, readOnly bool, bind string, port int) {
 	if !mounted {
+		return
+	}
+	if port <= 0 {
+		fmt.Fprintln(stdout, "Dashboard:  no browser address while legacy_tcp_listener = false (the API is on its socket only)") //nolint:errcheck
 		return
 	}
 	dashTag := ""
@@ -171,8 +177,11 @@ func printDashboardStartHint(stdout io.Writer) {
 	if err != nil {
 		return
 	}
-	url := dashboardLoopbackBaseURL(cfg.Supervisor.BindOrDefault(), cfg.Supervisor.PortOrDefault())
-	fmt.Fprintf(stdout, "Dashboard:  %s/\n", url) //nolint:errcheck // best-effort stdout
+	port := cfg.Supervisor.PortOrDefault()
+	if !cfg.Supervisor.LegacyTCPListenerEnabled() {
+		port = 0
+	}
+	writeSupervisorDashboardStartup(stdout, true, false, cfg.Supervisor.BindOrDefault(), port)
 }
 
 // runCwdAllowedRootsFromEnv parses RUN_CWD_ALLOWED_ROOTS (PATH-style,
