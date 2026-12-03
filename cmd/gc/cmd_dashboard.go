@@ -99,9 +99,9 @@ func bindDashboardFlags(cmd *cobra.Command, apiURL *string, noOpen *bool) {
 }
 
 // runDashboard serves the dashboard on its own local port until ctx ends or
-// the process gets Ctrl-C or SIGTERM. With no terminal on stdout it prints
-// one line and ends instead, and with no API to reach it says what to do; all
-// of these exit 0.
+// the process gets Ctrl-C or SIGTERM, and exits 1 if the proxy stops serving
+// on its own first. With no terminal on stdout it prints one line and ends
+// instead, and with no API to reach it says what to do; all of these exit 0.
 func runDashboard(ctx context.Context, apiURLOverride string, noOpen bool, stdout, stderr io.Writer) error {
 	if !dashboardOutputIsTerminal(stdout) {
 		fmt.Fprintln(stdout, dashboardNoTerminalLine) //nolint:errcheck // best-effort stdout
@@ -156,8 +156,12 @@ func runDashboard(ctx context.Context, apiURLOverride string, noOpen bool, stdou
 		}
 	}
 
-	<-ctx.Done()
+	stopErr := srv.Wait(ctx)
 	fmt.Fprintln(stdout, "Dashboard stopped.") //nolint:errcheck // best-effort stdout
+	if stopErr != nil {
+		// The proxy stopped serving on its own and its line on stderr says why.
+		return errExit
+	}
 	return nil
 }
 

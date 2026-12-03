@@ -3,13 +3,16 @@
 // every admitted request on to gc's API.
 //
 // Each run gets a host name of its own under .localhost, so the session
-// cookie, which carries no Domain, goes only to this run. The proxy answers
-// only requests whose Host is exactly that name and port, whose Origin, when
+// cookie, which carries no Domain, goes only to this run. On a machine with no
+// IPv6 loopback the run is served at 127.0.0.1 itself instead, since a
+// .localhost name may still send the browser to ::1. The proxy answers only
+// requests whose Host is exactly that name and port, whose Origin, when
 // present, is exactly this run's origin, and that carry the session the token
 // gave. Anything else is refused before it reaches the API.
 package dashboardproxy
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -44,10 +47,17 @@ type Server struct {
 	origin   string
 	wg       sync.WaitGroup
 	once     sync.Once
+
+	// stopped is closed once serving has stopped on its own; stopErr says
+	// why and is set before stopped is closed.
+	stopped  chan struct{}
+	stopErr  error
+	stopOnce sync.Once
 }
 
 // Start picks this run's host name, token and port, listens on 127.0.0.1 and
-// ::1 at that port, and serves until Close.
+// ::1 at that port, and serves until Close or until either address stops
+// being served, which stops both.
 func Start(cfg Config) (*Server, error) {
 	if cfg.Upstream == nil {
 		return nil, errors.New("dashboard proxy: no upstream transport")
@@ -72,8 +82,13 @@ func Start(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dashboard proxy: %w", err)
 	}
-	port := lns[0].Addr().(*net.TCPAddr).Port
-	hostPort := net.JoinHostPort(name, strconv.Itoa(port))
+	addr := lns[0].Addr().(*net.TCPAddr)
+	host := name
+	if len(lns) == 1 {
+		// No IPv6 loopback: the address names the one address served.
+		host = addr.IP.String()
+	}
+	hostPort := net.JoinHostPort(host, strconv.Itoa(addr.Port))
 	origin := "http://" + hostPort
 
 	g := newGate(hostPort, origin, token, newForwarder(target, cfg.Upstream, logf))
@@ -89,14 +104,24 @@ func Start(cfg Config) (*Server, error) {
 		notice:   notice,
 		entryURL: origin + entryPath + "?" + url.Values{tokenParam: {token}}.Encode(),
 		origin:   origin,
+		stopped:  make(chan struct{}),
 	}
 	for _, l := range lns {
 		s.wg.Add(1)
 		go func(l net.Listener) {
 			defer s.wg.Done()
-			if err := s.srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logf("gc dashboard: serving on %s stopped: %v", l.Addr(), err)
+			err := s.srv.Serve(l)
+			if errors.Is(err, http.ErrServerClosed) {
+				return
 			}
+			// One address is no longer served: stop the other as well, so
+			// the run never serves one loopback address of the pair alone.
+			s.stopOnce.Do(func() {
+				s.stopErr = fmt.Errorf("serving on %s stopped: %w", l.Addr(), err)
+				logf("gc dashboard: %v; the dashboard stopped serving on every address", s.stopErr)
+				_ = s.srv.Close()
+				close(s.stopped)
+			})
 		}(l)
 	}
 	return s, nil
@@ -123,6 +148,17 @@ func (s *Server) Notice() string { return s.notice }
 
 // Entered is closed once the token has been used.
 func (s *Server) Entered() <-chan struct{} { return s.gate.entered }
+
+// Wait blocks until ctx ends, and returns nil, or until the proxy has stopped
+// serving on its own, and returns why.
+func (s *Server) Wait(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-s.stopped:
+		return s.stopErr
+	}
+}
 
 // Close stops listening and ends every open connection, streams included.
 func (s *Server) Close() error {

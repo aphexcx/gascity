@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -565,15 +566,231 @@ func TestABusyPortOnIPv6PicksAnotherPortForBoth(t *testing.T) {
 	}
 }
 
-func TestIPv6ThatCannotBeBoundServesIPv4AloneAndSaysSo(t *testing.T) {
-	fakeListen(t, syscall.EADDRNOTAVAIL, 1)
-	s, _ := startProxy(t, serveUpstream(t, &countingUpstream{}))
-	if len(s.Addrs()) != 1 {
-		t.Fatalf("listeners %v, want 127.0.0.1 alone", s.Addrs())
+// TestAMachineWithNoIPv6LoopbackServes127001AloneAtAnAddressThatCannotResolveToIPv6
+// pins order 1 of the first review's fix round: when the ::1 bind fails with
+// an error that means this machine has no IPv6 loopback at all, the proxy
+// serves 127.0.0.1 alone, says so, and its address names 127.0.0.1 itself, not
+// a .localhost name a browser may send to ::1.
+func TestAMachineWithNoIPv6LoopbackServes127001AloneAtAnAddressThatCannotResolveToIPv6(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EADDRNOTAVAIL, syscall.EAFNOSUPPORT} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			fakeListen(t, errno, 1)
+			up := &countingUpstream{}
+			s, _ := startProxy(t, serveUpstream(t, up))
+			addrs := s.Addrs()
+			if len(addrs) != 1 || !addrs[0].(*net.TCPAddr).IP.Equal(net.IPv4(127, 0, 0, 1)) {
+				t.Fatalf("listeners %v, want 127.0.0.1 alone", addrs)
+			}
+			n := s.Notice()
+			if n == "" || strings.Contains(n, "\n") || !strings.Contains(n, "127.0.0.1") || !strings.Contains(n, "::1") {
+				t.Fatalf("notice = %q, want one line naming 127.0.0.1 and ::1", n)
+			}
+
+			for what, raw := range map[string]string{"entry address": s.EntryURL(), "origin": s.Origin()} {
+				u, err := url.Parse(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ip := net.ParseIP(u.Hostname())
+				if ip == nil || ip.To4() == nil || !ip.IsLoopback() {
+					t.Fatalf("the %s %q names %q, which may resolve to ::1; want an IPv4 loopback address", what, raw, u.Hostname())
+				}
+				if u.Port() != strconv.Itoa(addrs[0].(*net.TCPAddr).Port) {
+					t.Fatalf("the %s %q is not at the port served, %v", what, raw, addrs[0])
+				}
+			}
+
+			c := browser(t)
+			enter(t, c, s)
+			if resp, body := do(t, c, http.MethodGet, s.Origin()+"/v0/cities", nil); resp.StatusCode != http.StatusOK || up.count() != 1 {
+				t.Fatalf("a request with the session at %s = %d %q, %d reached the API; want 200 and one", s.Origin(), resp.StatusCode, body, up.count())
+			}
+		})
 	}
-	n := s.Notice()
-	if n == "" || strings.Contains(n, "\n") || !strings.Contains(n, "127.0.0.1") || !strings.Contains(n, "::1") {
-		t.Fatalf("notice = %q, want one line naming 127.0.0.1 and ::1", n)
+}
+
+// failIPv6Bind routes listen through the real one but fails every ::1 bind
+// with errno, and returns the 127.0.0.1 listeners it handed out.
+func failIPv6Bind(t *testing.T, errno syscall.Errno) *[]net.Listener {
+	t.Helper()
+	realListen := listen
+	var v4 []net.Listener
+	listen = func(network, address string) (net.Listener, error) {
+		if network == "tcp6" {
+			return nil, &net.OpError{Op: "listen", Net: network, Err: os.NewSyscallError("bind", errno)}
+		}
+		l, err := realListen(network, address)
+		if err == nil {
+			v4 = append(v4, l)
+		}
+		return l, err
+	}
+	t.Cleanup(func() { listen = realListen })
+	return &v4
+}
+
+// TestAnIPv6BindErrorThatIsNotAMissingLoopbackFailsTheStart pins order 1 of
+// the first review's fix round: a ::1 bind error other than a taken port or a
+// machine with no IPv6 loopback fails the start with that error, gives
+// 127.0.0.1 back, and hands out no address (so no token is printed).
+func TestAnIPv6BindErrorThatIsNotAMissingLoopbackFailsTheStart(t *testing.T) {
+	path := serveUpstream(t, &countingUpstream{})
+	for _, errno := range []syscall.Errno{syscall.EMFILE, syscall.EACCES, syscall.EPERM, syscall.ENOBUFS} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			v4 := failIPv6Bind(t, errno)
+			s, err := Start(Config{Upstream: apisocket.Transport(path), UpstreamBase: apisocket.BaseURL})
+			if err == nil {
+				defer s.Close() //nolint:errcheck
+				t.Fatalf("Start with ::1 failing on %q = nil error, serving %v at %s with notice %q; want the start to fail", errno, s.Addrs(), s.Origin(), s.Notice())
+			}
+			if !errors.Is(err, errno) {
+				t.Fatalf("Start error %q does not carry the ::1 bind error %q", err, errno)
+			}
+			if s != nil {
+				t.Fatalf("Start failed but returned a server with address %q", s.EntryURL())
+			}
+			if len(*v4) == 0 {
+				t.Fatal("127.0.0.1 was never bound")
+			}
+			for _, l := range *v4 {
+				if conn, derr := net.DialTimeout("tcp", l.Addr().String(), time.Second); derr == nil {
+					_ = conn.Close()
+					t.Fatalf("127.0.0.1 still answers at %s after the start failed", l.Addr())
+				}
+			}
+		})
+	}
+}
+
+// errPlantedAccept is the error a stoppingListener's Accept returns once
+// failed: not a net.Error, so http.Server.Serve ends on it.
+var errPlantedAccept = errors.New("planted accept failure")
+
+// stoppingListener is a real listener whose Accept the test can make fail for
+// good, ending the serving loop that owns it.
+type stoppingListener struct {
+	net.Listener
+	failed atomic.Bool
+}
+
+func (l *stoppingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil && l.failed.Load() {
+		return nil, errPlantedAccept
+	}
+	return c, err
+}
+
+func (l *stoppingListener) fail() {
+	l.failed.Store(true)
+	_ = l.Close()
+}
+
+// TestOneServingLoopEndingStopsTheOther pins order 1 of the first review's fix
+// round: when the serving loop of either loopback address ends, the proxy
+// stops serving the other one too and says so.
+func TestOneServingLoopEndingStopsTheOther(t *testing.T) {
+	for _, failing := range []string{"tcp4", "tcp6"} {
+		t.Run(failing, func(t *testing.T) {
+			realListen := listen
+			var mu sync.Mutex
+			planted := map[string]*stoppingListener{}
+			listen = func(network, address string) (net.Listener, error) {
+				l, err := realListen(network, address)
+				if err != nil {
+					return nil, err
+				}
+				sl := &stoppingListener{Listener: l}
+				mu.Lock()
+				planted[network] = sl
+				mu.Unlock()
+				return sl, nil
+			}
+			t.Cleanup(func() { listen = realListen })
+
+			s, logs := startProxy(t, serveUpstream(t, &countingUpstream{}))
+			if len(s.Addrs()) != 2 {
+				t.Skipf("this machine serves %v alone (%s); the test needs both loopback addresses", s.Addrs(), s.Notice())
+			}
+			mu.Lock()
+			dead := planted[failing]
+			var other net.Addr
+			for network, l := range planted {
+				if network != failing {
+					other = l.Addr()
+				}
+			}
+			mu.Unlock()
+			if conn, err := net.DialTimeout("tcp", other.String(), time.Second); err != nil {
+				t.Fatalf("%s does not answer before the other loop ends: %v", other, err)
+			} else {
+				_ = conn.Close()
+			}
+
+			dead.fail()
+
+			deadline := time.After(5 * time.Second)
+			for {
+				conn, err := net.DialTimeout("tcp", other.String(), time.Second)
+				if err != nil {
+					break
+				}
+				_ = conn.Close()
+				select {
+				case <-deadline:
+					t.Fatalf("%s still answers 5s after the serving loop of %s ended", other, dead.Addr())
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+
+			var said bool
+			for _, line := range logs.all() {
+				if strings.Contains(line, dead.Addr().String()) && strings.Contains(line, errPlantedAccept.Error()) && strings.Contains(line, "every address") {
+					said = true
+				}
+			}
+			if !said {
+				t.Fatalf("log lines %q, want one naming %s, why it stopped, and that the dashboard stopped serving on every address", logs.all(), dead.Addr())
+			}
+		})
+	}
+}
+
+// TestWaitEndsWithItsContextOrWithWhyTheProxyStoppedOnItsOwn pins what gc
+// dashboard waits on: Wait returns nil once its context ends, and returns why
+// once the proxy has stopped serving on its own.
+func TestWaitEndsWithItsContextOrWithWhyTheProxyStoppedOnItsOwn(t *testing.T) {
+	path := serveUpstream(t, &countingUpstream{})
+
+	s, _ := startProxy(t, path)
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Wait(ended); err != nil {
+		t.Fatalf("Wait with its context ended = %v, want nil", err)
+	}
+
+	realListen := listen
+	var planted *stoppingListener
+	listen = func(network, address string) (net.Listener, error) {
+		l, err := realListen(network, address)
+		if err != nil || network != "tcp4" {
+			return l, err
+		}
+		planted = &stoppingListener{Listener: l}
+		return planted, nil
+	}
+	t.Cleanup(func() { listen = realListen })
+	s, _ = startProxy(t, path)
+	planted.fail()
+	done := make(chan error, 1)
+	go func() { done <- s.Wait(context.Background()) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errPlantedAccept) {
+			t.Fatalf("Wait after the 127.0.0.1 serving loop ended = %v, want that loop's error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return within 5s of a serving loop ending")
 	}
 }
 
