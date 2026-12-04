@@ -129,7 +129,10 @@ func (s *Server) humaHandleProviderGet(_ context.Context, input *ProviderGetInpu
 }
 
 // humaHandleProviderCreate is the Huma-typed handler for POST /v0/providers.
-// Name and Command required via struct tags on ProviderCreateInput.
+// Name and base are required via struct tags on ProviderCreateInput. The
+// command line is inherited from the base, never taken from the request, so
+// the base must resolve to a command: a blank base or one that resolves to no
+// command is refused with a 422 naming body.base.
 func (s *Server) humaHandleProviderCreate(_ context.Context, input *ProviderCreateInput) (*ProviderCreatedOutput, error) {
 	// Idempotency: create at most once per Idempotency-Key. The cached value is
 	// the provider name; the response body is rebuilt from it on replay.
@@ -140,17 +143,11 @@ func (s *Server) humaHandleProviderCreate(_ context.Context, input *ProviderCrea
 				return "", errMutationsNotSupported
 			}
 
+			base := input.Body.Base
 			spec := config.ProviderSpec{
 				DisplayName: input.Body.DisplayName,
-				Base:        input.Body.Base,
-				Command:     input.Body.Command,
-				ACPCommand:  input.Body.ACPCommand,
-				Args:        input.Body.Args,
-				ACPArgs:     input.Body.ACPArgs,
-				ArgsAppend:  input.Body.ArgsAppend,
+				Base:        &base,
 				PromptMode:  input.Body.PromptMode,
-				PromptFlag:  input.Body.PromptFlag,
-				Env:         input.Body.Env,
 			}
 			if input.Body.ReadyDelayMs != 0 {
 				spec.ReadyDelayMs = input.Body.ReadyDelayMs
@@ -185,15 +182,8 @@ func (s *Server) humaHandleProviderUpdate(_ context.Context, input *ProviderUpda
 
 	patch := ProviderUpdate{
 		DisplayName:        input.Body.DisplayName,
-		Command:            input.Body.Command,
-		ACPCommand:         input.Body.ACPCommand,
-		Args:               input.Body.Args,
-		ACPArgs:            input.Body.ACPArgs,
-		ArgsAppend:         input.Body.ArgsAppend,
 		PromptMode:         input.Body.PromptMode,
-		PromptFlag:         input.Body.PromptFlag,
 		ReadyDelayMs:       input.Body.ReadyDelayMs,
-		Env:                input.Body.Env,
 		OptionsSchemaMerge: input.Body.OptionsSchemaMerge,
 		OptionDefaults:     input.Body.OptionDefaults,
 	}

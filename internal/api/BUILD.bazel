@@ -390,6 +390,7 @@ go_test(
         "loopback_transport_test.go",
         "mail_origin_test.go",
         "middleware_host_test.go",
+        "openapi_command_line_fields_test.go",
         "openapi_response_validation_test.go",
         "openapi_sync_test.go",
         "orders_class_store_test.go",

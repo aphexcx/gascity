@@ -1089,9 +1089,6 @@ type AgentPatchSetInputBody struct {
 	// Dir Agent directory scope (legacy targeting key; prefer rig).
 	Dir *string `json:"dir,omitempty"`
 
-	// Env Override environment variables.
-	Env *map[string]string `json:"env,omitempty"`
-
 	// Name Agent name.
 	Name *string `json:"name,omitempty"`
 
@@ -1109,9 +1106,6 @@ type AgentPatchSetInputBody struct {
 
 	// TmuxAlias Override tmux session name template.
 	TmuxAlias *string `json:"tmux_alias,omitempty"`
-
-	// WorkDir Override session working directory.
-	WorkDir *string `json:"work_dir,omitempty"`
 }
 
 // AgentResponse defines model for AgentResponse.
@@ -1419,11 +1413,8 @@ type CityCreateRequest struct {
 	// Dir Directory to create the city in. Absolute or relative to $HOME.
 	Dir string `json:"dir"`
 
-	// Provider Provider name for the city's default session template. Mutually exclusive with start_command.
-	Provider *string `json:"provider,omitempty"`
-
-	// StartCommand Custom workspace start command for the city's default session template. Mutually exclusive with provider.
-	StartCommand *string `json:"start_command,omitempty"`
+	// Provider Builtin provider name for the city's default session template.
+	Provider string `json:"provider"`
 }
 
 // CityCreateRequestBootstrapProfile Optional bootstrap profile.
@@ -3191,29 +3182,11 @@ type ProjectIdentityStampedPayload struct {
 
 // ProviderCreateInputBody defines model for ProviderCreateInputBody.
 type ProviderCreateInputBody struct {
-	// AcpArgs ACP transport command arguments override.
-	AcpArgs *[]string `json:"acp_args,omitempty"`
-
-	// AcpCommand ACP transport command binary override.
-	AcpCommand *string `json:"acp_command,omitempty"`
-
-	// Args Command arguments.
-	Args *[]string `json:"args,omitempty"`
-
-	// ArgsAppend Arguments appended after inherited/base args.
-	ArgsAppend *[]string `json:"args_append,omitempty"`
-
-	// Base Optional provider base for inheritance.
-	Base *string `json:"base,omitempty"`
-
-	// Command Provider command binary. Omit for base-only descendants.
-	Command *string `json:"command,omitempty"`
+	// Base Provider base to inherit from, including its command line (builtin:<name>, provider:<name> or a bare name).
+	Base string `json:"base"`
 
 	// DisplayName Human-readable display name.
 	DisplayName *string `json:"display_name,omitempty"`
-
-	// Env Environment variables.
-	Env *map[string]string `json:"env,omitempty"`
 
 	// Name Provider name.
 	Name string `json:"name"`
@@ -3223,9 +3196,6 @@ type ProviderCreateInputBody struct {
 
 	// OptionsSchemaMerge Options schema merge mode across inheritance chain.
 	OptionsSchemaMerge *string `json:"options_schema_merge,omitempty"`
-
-	// PromptFlag Flag for prompt delivery.
-	PromptFlag *string `json:"prompt_flag,omitempty"`
 
 	// PromptMode Prompt delivery mode.
 	PromptMode *string `json:"prompt_mode,omitempty"`
@@ -3276,26 +3246,8 @@ type ProviderPatchSetInputBody struct {
 	// AcceptStartupDialogs Override startup dialog acceptance behavior.
 	AcceptStartupDialogs *bool `json:"accept_startup_dialogs,omitempty"`
 
-	// AcpArgs Override ACP transport command arguments.
-	AcpArgs *[]string `json:"acp_args,omitempty"`
-
-	// AcpCommand Override ACP transport command binary.
-	AcpCommand *string `json:"acp_command,omitempty"`
-
-	// Args Override command arguments.
-	Args *[]string `json:"args,omitempty"`
-
-	// Command Override command binary.
-	Command *string `json:"command,omitempty"`
-
-	// Env Override environment variables.
-	Env *map[string]string `json:"env,omitempty"`
-
 	// Name Provider name.
 	Name *string `json:"name,omitempty"`
-
-	// PromptFlag Override prompt flag.
-	PromptFlag *string `json:"prompt_flag,omitempty"`
 
 	// PromptMode Override prompt delivery mode.
 	PromptMode *string `json:"prompt_mode,omitempty"`
@@ -3369,38 +3321,17 @@ type ProviderSpecJSON struct {
 
 // ProviderUpdateInputBody defines model for ProviderUpdateInputBody.
 type ProviderUpdateInputBody struct {
-	// AcpArgs ACP transport command arguments override.
-	AcpArgs *[]string `json:"acp_args,omitempty"`
-
-	// AcpCommand ACP transport command binary override.
-	AcpCommand *string `json:"acp_command,omitempty"`
-
-	// Args Command arguments.
-	Args *[]string `json:"args,omitempty"`
-
-	// ArgsAppend Arguments appended after inherited/base args.
-	ArgsAppend *[]string `json:"args_append,omitempty"`
-
-	// Base Provider base for inheritance.
+	// Base Provider base to inherit from, including its command line.
 	Base *string `json:"base,omitempty"`
-
-	// Command Provider command binary.
-	Command *string `json:"command,omitempty"`
 
 	// DisplayName Human-readable display name.
 	DisplayName *string `json:"display_name,omitempty"`
-
-	// Env Environment variables.
-	Env *map[string]string `json:"env,omitempty"`
 
 	// OptionDefaults Provider option defaults (e.g. model). Keys are merged on update.
 	OptionDefaults *map[string]string `json:"option_defaults,omitempty"`
 
 	// OptionsSchemaMerge Options schema merge mode across inheritance chain.
 	OptionsSchemaMerge *string `json:"options_schema_merge,omitempty"`
-
-	// PromptFlag Flag for prompt delivery.
-	PromptFlag *string `json:"prompt_flag,omitempty"`
 
 	// PromptMode Prompt delivery mode.
 	PromptMode *string `json:"prompt_mode,omitempty"`
