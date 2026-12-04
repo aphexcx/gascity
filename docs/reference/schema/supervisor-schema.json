@@ -164,7 +164,7 @@
         },
         "write_auth_verify_key": {
           "type": "string",
-          "description": "WriteAuthVerifyKey / WriteAuthRequired require a signed write grant on\nevery mutating request to an already-registered city (the per-city routes\nunder /v0/city/{cityName}); city registry creation (POST /v0/city) stays\non the supervisor-registry guards. See config.APIConfig for the key format\nand full semantics."
+          "description": "WriteAuthVerifyKey / WriteAuthRequired require a signed write grant on\nevery mutating request to an already-registered city (the per-city routes\nunder /v0/city/{cityName}); city registry creation (POST /v0/city) is\nrefused while the key is set, since no grant can name a city that does\nnot exist yet. See config.APIConfig for the key format and full semantics."
         },
         "write_auth_required": {
           "type": "boolean"

@@ -592,11 +592,17 @@ func (f *fakeMutatorState) DeleteProvider(name string) error {
 	return nil
 }
 
+// SetAgentPatch mirrors configedit.Editor.SetAgentPatch: on an existing patch
+// it sets only the API-owned fields and keeps every other field.
 func (f *fakeMutatorState) SetAgentPatch(patch config.AgentPatch) error {
 	target := patch.TargetQualifiedName()
 	for i := range f.cfg.Patches.Agents {
-		if f.cfg.Patches.Agents[i].TargetQualifiedName() == target {
-			f.cfg.Patches.Agents[i] = patch
+		existing := &f.cfg.Patches.Agents[i]
+		if existing.TargetQualifiedName() == target {
+			existing.Provider = patch.Provider
+			existing.TmuxAlias = patch.TmuxAlias
+			existing.Scope = patch.Scope
+			existing.Suspended = patch.Suspended
 			return nil
 		}
 	}
@@ -635,10 +641,15 @@ func (f *fakeMutatorState) DeleteRigPatch(name string) error {
 	return fmt.Errorf("%w: rig patch %q", configedit.ErrNotFound, name)
 }
 
+// SetProviderPatch mirrors configedit.Editor.SetProviderPatch: on an existing
+// patch it sets only the API-owned fields and keeps every other field.
 func (f *fakeMutatorState) SetProviderPatch(patch config.ProviderPatch) error {
 	for i := range f.cfg.Patches.Providers {
-		if f.cfg.Patches.Providers[i].Name == patch.Name {
-			f.cfg.Patches.Providers[i] = patch
+		existing := &f.cfg.Patches.Providers[i]
+		if existing.Name == patch.Name {
+			existing.PromptMode = patch.PromptMode
+			existing.ReadyDelayMs = patch.ReadyDelayMs
+			existing.AcceptStartupDialogs = patch.AcceptStartupDialogs
 			return nil
 		}
 	}

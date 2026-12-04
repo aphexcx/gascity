@@ -34,18 +34,23 @@ func (i *AgentPatchGetQualifiedInput) QualifiedName() string {
 }
 
 // AgentPatchSetInput is the Huma input for PUT /v0/city/{cityName}/patches/agents.
+//
+// The body sets no working directory or environment: those come from the
+// config file on disk, not from a request. On an existing patch a PUT sets
+// the fields below and keeps every other field as written in the file. The
+// body is closed, so a request that carries any other field is refused with
+// a 422 naming it.
 type AgentPatchSetInput struct {
 	CityScope
 	Body struct {
-		Dir       string            `json:"dir,omitempty" doc:"Agent directory scope (legacy targeting key; prefer rig)."`
-		Rig       string            `json:"rig,omitempty" doc:"Rig targeting key. \"*\" matches the agent name across all rigs and city. Mutually exclusive with dir."`
-		Name      string            `json:"name,omitempty" doc:"Agent name."`
-		Provider  *string           `json:"provider,omitempty" doc:"Override the agent's provider."`
-		WorkDir   *string           `json:"work_dir,omitempty" doc:"Override session working directory."`
-		TmuxAlias *string           `json:"tmux_alias,omitempty" doc:"Override tmux session name template."`
-		Scope     *string           `json:"scope,omitempty" doc:"Override agent scope."`
-		Suspended *bool             `json:"suspended,omitempty" doc:"Override suspended state."`
-		Env       map[string]string `json:"env,omitempty" doc:"Override environment variables."`
+		_         struct{} `json:"-" additionalProperties:"false"`
+		Dir       string   `json:"dir,omitempty" doc:"Agent directory scope (legacy targeting key; prefer rig)."`
+		Rig       string   `json:"rig,omitempty" doc:"Rig targeting key. \"*\" matches the agent name across all rigs and city. Mutually exclusive with dir."`
+		Name      string   `json:"name,omitempty" doc:"Agent name."`
+		Provider  *string  `json:"provider,omitempty" doc:"Override the agent's provider."`
+		TmuxAlias *string  `json:"tmux_alias,omitempty" doc:"Override tmux session name template."`
+		Scope     *string  `json:"scope,omitempty" doc:"Override agent scope."`
+		Suspended *bool    `json:"suspended,omitempty" doc:"Override suspended state."`
 	}
 }
 
@@ -110,19 +115,20 @@ type ProviderPatchGetInput struct {
 }
 
 // ProviderPatchSetInput is the Huma input for PUT /v0/city/{cityName}/patches/providers.
+//
+// The body sets no command, arguments or environment: command lines come from
+// the config file on disk, not from a request. On an existing patch a PUT sets
+// the fields below and keeps every other field as written in the file. The
+// body is closed, so a request that carries any other field is refused with
+// a 422 naming it.
 type ProviderPatchSetInput struct {
 	CityScope
 	Body struct {
-		Name                 string            `json:"name,omitempty" doc:"Provider name."`
-		Command              *string           `json:"command,omitempty" doc:"Override command binary."`
-		ACPCommand           *string           `json:"acp_command,omitempty" doc:"Override ACP transport command binary."`
-		Args                 []string          `json:"args,omitempty" doc:"Override command arguments."`
-		ACPArgs              []string          `json:"acp_args,omitempty" doc:"Override ACP transport command arguments."`
-		PromptMode           *string           `json:"prompt_mode,omitempty" doc:"Override prompt delivery mode."`
-		PromptFlag           *string           `json:"prompt_flag,omitempty" doc:"Override prompt flag."`
-		ReadyDelayMs         *int              `json:"ready_delay_ms,omitempty" doc:"Override ready delay in milliseconds."`
-		AcceptStartupDialogs *bool             `json:"accept_startup_dialogs,omitempty" doc:"Override startup dialog acceptance behavior."`
-		Env                  map[string]string `json:"env,omitempty" doc:"Override environment variables."`
+		_                    struct{} `json:"-" additionalProperties:"false"`
+		Name                 string   `json:"name,omitempty" doc:"Provider name."`
+		PromptMode           *string  `json:"prompt_mode,omitempty" doc:"Override prompt delivery mode."`
+		ReadyDelayMs         *int     `json:"ready_delay_ms,omitempty" doc:"Override ready delay in milliseconds."`
+		AcceptStartupDialogs *bool    `json:"accept_startup_dialogs,omitempty" doc:"Override startup dialog acceptance behavior."`
 	}
 }
 

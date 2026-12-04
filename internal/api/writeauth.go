@@ -75,8 +75,8 @@ const (
 //
 // It matches on path only; the caller applies the method policy (write-auth
 // gates mutations; read-auth gates GET/HEAD). Registry creation (POST /v0/city)
-// carries no path-resident city and so does not match here — see the
-// method-policy callers for the carve-out rationale.
+// carries no path-resident city and so does not match here; the write gate
+// refuses it instead (isUnscopedAPIMutationPath).
 func cityScopedObjectPath(path string) (city string, ok bool) {
 	const prefix = "/v0/city/"
 	if !strings.HasPrefix(path, prefix) {
@@ -109,11 +109,12 @@ func cityScopedObjectPath(path string) (city string, ok bool) {
 // cityScopedObjectMutation reports whether path targets an existing city whose
 // config the write-auth gate must cover, returning the city name. It shares the
 // grammar in cityScopedObjectPath; the write gate additionally restricts by
-// method (mutations only). Notes on the write-side carve-outs:
+// method (mutations only). Notes on the write side:
 //   - registry creation (POST /v0/city) carries no path-resident city name, so
-//     creating a city stays governed by the prior supervisor-registry guards,
-//     not this gate. Write-auth covers mutations of cities that already exist
-//     (including unregister, which does carry the city in its path).
+//     no grant can bind to it: with a write key set the gate refuses it (see
+//     isUnscopedAPIMutationPath). Write-auth admits mutations of cities that
+//     already exist (including unregister, which does carry the city in its
+//     path) on a valid grant.
 //   - the /svc/ workspace-service pass-through is exempt (shared grammar).
 //
 // The /hook/ webhook receiver is deliberately NOT exempted (the H2 reversal): a
@@ -123,6 +124,18 @@ func cityScopedObjectPath(path string) (city string, ok bool) {
 // webhooks, never a replacement for this one. Do not add a /hook/ exemption here.
 func cityScopedObjectMutation(path string) (city string, ok bool) {
 	return cityScopedObjectPath(path)
+}
+
+// isUnscopedAPIMutationPath reports whether path is a /v0 route that names no
+// city, so a write grant (which binds the city named in the path) can never
+// cover it. City creation (POST /v0/city) is the one such write the API
+// serves. The write gate refuses these while a write key is set.
+func isUnscopedAPIMutationPath(path string) bool {
+	if !strings.HasPrefix(path, "/v0/") || isServiceSubresourcePath(path) {
+		return false
+	}
+	_, scoped := cityScopedObjectPath(path)
+	return !scoped
 }
 
 // isServiceSubresourcePath reports whether path targets the /svc/* workspace-
@@ -204,6 +217,13 @@ func scopedWriteAuthMiddleware(v *citywriteauth.Verifier, readOnly bool, scope *
 		}
 		city, ok := cityScopedObjectMutation(r.URL.Path)
 		if !ok {
+			// A /v0 write that names no city (city creation, POST /v0/city)
+			// cannot carry a grant, so with a write key set it is refused, as
+			// the hardened listener refuses it.
+			if isUnscopedAPIMutationPath(r.URL.Path) {
+				problemWriteAuthUnscopedRefused.writeTo(w)
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -322,6 +342,13 @@ var (
 	problemWriteAuthServiceGated = problemBody{
 		status: http.StatusForbidden,
 		body:   []byte(`{"status":403,"title":"Forbidden","detail":"workspace-service mutations are disabled on a write-auth-hardened city"}`),
+	}
+	// problemWriteAuthUnscopedRefused refuses a /v0 write that names no city,
+	// above all city creation (POST /v0/city), while write auth is on: a grant
+	// binds a city named in the path, so such a write can never carry one.
+	problemWriteAuthUnscopedRefused = problemBody{
+		status: http.StatusForbidden,
+		body:   []byte(`{"status":403,"title":"Forbidden","detail":"write auth is on: writes that name no city, such as city creation, are refused; create a city with gc init"}`),
 	}
 	// problemWriteAuthCSRF and problemWriteAuthReadOnly are emitted by the
 	// write-auth gate for the front-door checks it evaluates ahead of grant
@@ -506,9 +533,8 @@ func InstallWriteAuth(sm *SupervisorMux, configKey string, configRequired bool, 
 // whose entire reason to exist is "remote peers may only make grant-signed
 // per-city writes":
 //   - supervisor-scope mutations — above all POST /v0/city (city registry
-//     creation, which scaffolds a city with a caller-chosen start_command and
-//     is exempt from write-auth because a not-yet-created city has no
-//     path-resident name to bind a grant to) — are refused outright (403);
+//     creation, which no grant can cover because a not-yet-created city has no
+//     path-resident name to bind it to) — are refused outright (403);
 //   - the /svc/* workspace-service pass-through is refused for EVERY method: a
 //     GET can be a WebSocket upgrade that the reverse proxy then tunnels as a
 //     long-lived bidirectional stream, which no single-use, request-bound grant

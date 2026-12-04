@@ -77,11 +77,16 @@ type SupervisorProviderReadinessOutput struct {
 }
 
 // cityCreateRequest is the body for POST /v0/city.
+//
+// It names a builtin provider and takes no start command: command lines come
+// from gc init and the config file on disk, not from a request. The body is
+// closed, so a request that carries any other field is refused with a 422
+// naming it, never accepted and ignored.
 type cityCreateRequest struct {
-	Dir              string `json:"dir" minLength:"1" doc:"Directory to create the city in. Absolute or relative to $HOME."`
-	Provider         string `json:"provider,omitempty" minLength:"1" doc:"Provider name for the city's default session template. Mutually exclusive with start_command."`
-	StartCommand     string `json:"start_command,omitempty" doc:"Custom workspace start command for the city's default session template. Mutually exclusive with provider."`
-	BootstrapProfile string `json:"bootstrap_profile,omitempty" enum:"k8s-cell,kubernetes,kubernetes-cell,single-host-compat" doc:"Optional bootstrap profile."`
+	_                struct{} `json:"-" additionalProperties:"false"`
+	Dir              string   `json:"dir" minLength:"1" doc:"Directory to create the city in. Absolute or relative to $HOME."`
+	Provider         string   `json:"provider" minLength:"1" doc:"Builtin provider name for the city's default session template."`
+	BootstrapProfile string   `json:"bootstrap_profile,omitempty" enum:"k8s-cell,kubernetes,kubernetes-cell,single-host-compat" doc:"Optional bootstrap profile."`
 }
 
 // cityCreateResponse is the response body for POST /v0/city. This
@@ -439,7 +444,6 @@ func (sm *SupervisorMux) scaffoldCityOnce(ctx context.Context, body cityCreateRe
 	result, scaffoldErr := sm.initializer.Scaffold(ctx, cityinit.InitRequest{
 		Dir:                   dir,
 		Provider:              body.Provider,
-		StartCommand:          body.StartCommand,
 		BootstrapProfile:      body.BootstrapProfile,
 		SkipProviderReadiness: true,
 	})

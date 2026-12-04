@@ -401,7 +401,9 @@ type StateMutator interface {
 
 	// --- Patch resource mutations ---
 
-	// SetAgentPatch creates or replaces an agent patch.
+	// SetAgentPatch creates the agent patch for its target, or updates the
+	// existing one: it sets provider, tmux_alias, scope and suspended (a nil
+	// one is cleared) and keeps every other field as written in the file.
 	SetAgentPatch(patch config.AgentPatch) error
 
 	// DeleteAgentPatch removes an agent patch by qualified name.
@@ -413,7 +415,10 @@ type StateMutator interface {
 	// DeleteRigPatch removes a rig patch by name.
 	DeleteRigPatch(name string) error
 
-	// SetProviderPatch creates or replaces a provider patch.
+	// SetProviderPatch creates the provider patch for its name, or updates the
+	// existing one: it sets prompt_mode, ready_delay_ms and
+	// accept_startup_dialogs (a nil one is cleared) and keeps every other
+	// field as written in the file.
 	SetProviderPatch(patch config.ProviderPatch) error
 
 	// DeleteProviderPatch removes a provider patch by name.

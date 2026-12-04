@@ -2771,7 +2771,9 @@ func (cs *controllerState) DeleteProvider(name string) error {
 	})
 }
 
-// SetAgentPatch creates or replaces an agent patch in city.toml.
+// SetAgentPatch creates the agent patch for its target in city.toml, or
+// updates the existing one in place, keeping the fields a request cannot carry
+// (see configedit.Editor.SetAgentPatch).
 func (cs *controllerState) SetAgentPatch(patch config.AgentPatch) error {
 	return cs.mutateAndPoke(func() error {
 		return cs.editor.SetAgentPatch(patch)
@@ -2799,7 +2801,9 @@ func (cs *controllerState) DeleteRigPatch(name string) error {
 	})
 }
 
-// SetProviderPatch creates or replaces a provider patch in city.toml.
+// SetProviderPatch creates the provider patch for its name in city.toml, or
+// updates the existing one in place, keeping the fields a request cannot carry
+// (see configedit.Editor.SetProviderPatch).
 func (cs *controllerState) SetProviderPatch(patch config.ProviderPatch) error {
 	return cs.mutateAndPoke(func() error {
 		return cs.editor.SetProviderPatch(patch)

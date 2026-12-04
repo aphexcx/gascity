@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2747,6 +2748,99 @@ func TestSetProviderPatch(t *testing.T) {
 	cfg := readTOML(t, path)
 	if len(cfg.Patches.Providers) != 1 {
 		t.Fatalf("patches.providers count = %d, want 1", len(cfg.Patches.Providers))
+	}
+}
+
+// On an existing provider patch, SetProviderPatch sets the fields the API's
+// patch body carries and keeps every other field as written in the file.
+func TestSetProviderPatch_UpdateKeepsFieldsTheRequestDoesNotCarry(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTOML(t, dir, minimalCity()+`
+[[patches.providers]]
+name = "claude"
+command = "my-claude"
+args = ["--from-config"]
+prompt_flag = "-p"
+prompt_mode = "flag"
+env = { FROM_CONFIG = "1" }
+`)
+	ed := configedit.NewEditor(fsys.OSFS{}, path)
+	before := readTOML(t, path).Patches.Providers[0]
+
+	delay := 250
+	if err := ed.SetProviderPatch(config.ProviderPatch{Name: "claude", ReadyDelayMs: &delay}); err != nil {
+		t.Fatalf("SetProviderPatch: %v", err)
+	}
+
+	after := readTOML(t, path).Patches.Providers[0]
+	if after.ReadyDelayMs == nil || *after.ReadyDelayMs != 250 {
+		t.Fatalf("ReadyDelayMs = %v, want 250", after.ReadyDelayMs)
+	}
+	if after.PromptMode != nil {
+		t.Fatalf("PromptMode = %q, want cleared: the request owns it and left it out", *after.PromptMode)
+	}
+	after.ReadyDelayMs, after.PromptMode = before.ReadyDelayMs, before.PromptMode
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("fields the request does not carry changed:\nbefore: %+v\nafter:  %+v", before, after)
+	}
+}
+
+// On an existing agent patch, SetAgentPatch sets the fields the API's patch
+// body carries and keeps every other field as written in the file.
+func TestSetAgentPatch_UpdateKeepsFieldsTheRequestDoesNotCarry(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTOML(t, dir, minimalCity()+`
+[[patches.agent]]
+name = "mayor"
+work_dir = "work"
+pre_start = ["true"]
+env = { FROM_CONFIG = "1" }
+`)
+	ed := configedit.NewEditor(fsys.OSFS{}, path)
+	before := readTOML(t, path).Patches.Agents[0]
+
+	suspended := true
+	if err := ed.SetAgentPatch(config.AgentPatch{Name: "mayor", Suspended: &suspended}); err != nil {
+		t.Fatalf("SetAgentPatch: %v", err)
+	}
+
+	after := readTOML(t, path).Patches.Agents[0]
+	if after.Suspended == nil || !*after.Suspended {
+		t.Fatalf("Suspended = %v, want true", after.Suspended)
+	}
+	after.Suspended = before.Suspended
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("fields the request does not carry changed:\nbefore: %+v\nafter:  %+v", before, after)
+	}
+}
+
+// For the fields the request does carry, SetAgentPatch stays a replace: one
+// left out is cleared, while the fields from the file stay.
+func TestSetAgentPatch_UpdateClearsAnOwnedFieldLeftOut(t *testing.T) {
+	dir := t.TempDir()
+	path := writeTOML(t, dir, minimalCity()+`
+[[patches.agent]]
+name = "mayor"
+provider = "claude"
+scope = "city"
+work_dir = "work"
+`)
+	ed := configedit.NewEditor(fsys.OSFS{}, path)
+
+	suspended := true
+	if err := ed.SetAgentPatch(config.AgentPatch{Name: "mayor", Suspended: &suspended}); err != nil {
+		t.Fatalf("SetAgentPatch: %v", err)
+	}
+
+	got := readTOML(t, path).Patches.Agents[0]
+	if got.Provider != nil || got.Scope != nil {
+		t.Fatalf("Provider = %v, Scope = %v, want both cleared: the request owns them and left them out", got.Provider, got.Scope)
+	}
+	if got.WorkDir == nil || *got.WorkDir != "work" {
+		t.Fatalf("WorkDir = %v, want work kept from the file", got.WorkDir)
+	}
+	if got.Suspended == nil || !*got.Suspended {
+		t.Fatalf("Suspended = %v, want true", got.Suspended)
 	}
 }
 

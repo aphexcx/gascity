@@ -21,6 +21,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 	"github.com/pb33f/libopenapi"
 	openapivalidator "github.com/pb33f/libopenapi-validator"
 )
@@ -35,6 +36,13 @@ func TestGCLiveContract_BeadsAndEvents(t *testing.T) {
 	bin := buildGCBinary(t)
 
 	root := shortTempDir(t)
+	// The city is created with the builtin claude provider, whose mayor
+	// session is always on: stage an idle double first on PATH so the test
+	// never starts a real provider binary.
+	providerBinDir := filepath.Join(root, "bin")
+	if err := helpers.StageIdleProviderBinary(providerBinDir, "claude"); err != nil {
+		t.Fatalf("stage Claude provider double: %v", err)
+	}
 	gcHome := filepath.Join(root, "home")
 	runtimeDir := filepath.Join(root, "run")
 	for _, dir := range []string{gcHome, runtimeDir} {
@@ -50,6 +58,7 @@ func TestGCLiveContract_BeadsAndEvents(t *testing.T) {
 
 	baseURL := "http://127.0.0.1:" + strconv.Itoa(port)
 	env := append(integrationEnvFor(gcHome, runtimeDir, true), "GC_SESSION=subprocess")
+	env = replaceEnv(env, "PATH", prependPath(providerBinDir, parseEnvList(env)["PATH"]))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -86,8 +95,8 @@ func TestGCLiveContract_BeadsAndEvents(t *testing.T) {
 		RequestID   string `json:"request_id"`
 		EventCursor string `json:"event_cursor"`
 	}](t, baseURL, validator, http.MethodPost, "/v0/city", map[string]string{
-		"dir":           cityDir,
-		"start_command": "bash " + agentScript("stuck-agent.sh"),
+		"dir":      cityDir,
+		"provider": "claude",
 	}, http.StatusAccepted)
 	if createCity.RequestID == "" {
 		t.Fatalf("city create response missing request_id")
@@ -141,13 +150,16 @@ func TestGCLiveContract_BeadsAndEvents(t *testing.T) {
 		t.Fatalf("rig detail after create = %+v, want name=%q path=%q", createdRigDetail, rigName, rigDir)
 	}
 
+	// Command lines come from the config file, not from a request: the stub
+	// agent's command is written into the city's city.toml, and the API
+	// creates a provider that inherits it through its base.
+	appendLiveContractCityToml(t, cityDir, "\n[providers.stuck-agent]\ncommand = \"bash\"\nargs = ["+quote(agentScript("stuck-agent.sh"))+"]\nprompt_mode = \"none\"\n")
 	liveContractJSON[struct {
 		Status   string `json:"status"`
 		Provider string `json:"provider"`
 	}](t, baseURL, validator, http.MethodPost, cityBase+"/providers", map[string]any{
 		"name":        "contract-agent",
-		"command":     "bash",
-		"args":        []string{agentScript("stuck-agent.sh")},
+		"base":        "provider:stuck-agent",
 		"prompt_mode": "none",
 	}, http.StatusCreated)
 	createdAgent := liveContractJSON[struct {
@@ -657,6 +669,23 @@ func liveContractConfigHasAgent(agents []contractConfigAgent, name, dir string) 
 		}
 	}
 	return false
+}
+
+// appendLiveContractCityToml appends TOML to the city's config file on disk,
+// where command lines are written; the controller reloads it on change.
+func appendLiveContractCityToml(t *testing.T, cityDir, toml string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(cityDir, "city.toml"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open city.toml: %v", err)
+	}
+	if _, err := f.WriteString(toml); err != nil {
+		_ = f.Close()
+		t.Fatalf("append city.toml: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close city.toml: %v", err)
+	}
 }
 
 func createLiveContractAgentSession(t *testing.T, baseURL string, v openapivalidator.Validator, cityBase, targetAgent, rigName, label string) string {

@@ -243,6 +243,9 @@ func mutationError(err error) error {
 		return huma.Error409Conflict(msg)
 	case errors.Is(err, configedit.ErrPackDerived):
 		return huma.Error409Conflict(msg)
+	case errors.Is(err, configedit.ErrProviderNoCommand):
+		// A provider's command line comes from its base: name that field.
+		return huma.Error422UnprocessableEntity(msg, &huma.ErrorDetail{Location: "body.base", Message: msg})
 	case errors.Is(err, configedit.ErrValidation):
 		return huma.Error400BadRequest(msg)
 	default:
