@@ -5155,6 +5155,406 @@ func TestCityRuntimeReloadSameRevisionIsNoOp(t *testing.T) {
 	}
 }
 
+// orderOnlyReloadFixture is a running city whose own orders/ folder holds
+// two exec orders, alpha and beta, with a per-tick budget so the dispatcher
+// keeps a rotation cursor. One full reload has already been applied, and
+// the store lifecycle is counted through its seam.
+type orderOnlyReloadFixture struct {
+	t                *testing.T
+	cityPath         string
+	tomlPath         string
+	cr               *CityRuntime
+	lifecycleCalls   int
+	lastProviderName string
+}
+
+const orderOnlyReloadCityTOML = "[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"fake\"\n\n[orders]\nmax_dispatches_per_tick = 2\n"
+
+func newOrderOnlyReloadFixture(t *testing.T) *orderOnlyReloadFixture {
+	t.Helper()
+	f := buildOrderOnlyReloadFixture(t, "")
+
+	// One full apply, as a running city has had before any order save.
+	f.writeCityTOML(orderOnlyReloadCityTOML + "\n[daemon]\nshutdown_timeout = \"1s\"\n")
+	if reply := f.reload(); reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("priming reload outcome = %q, want %q (error %q)", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if f.lifecycleCalls != 1 {
+		t.Fatalf("priming reload lifecycle calls = %d, want 1", f.lifecycleCalls)
+	}
+	f.lifecycleCalls = 0
+	return f
+}
+
+// buildOrderOnlyReloadFixture builds the city and its runtime with the boot
+// revision and, when bootRevNoCityOrders is non-empty, the boot revision
+// taken without the city's orders, as the supervisor passes them.
+func buildOrderOnlyReloadFixture(t *testing.T, bootRevNoCityOrders string) *orderOnlyReloadFixture {
+	t.Helper()
+	clearInheritedBeadsEnv(t)
+	cityPath := t.TempDir()
+	requireNoLeakedDoltAfterForPaths(t, cityPath)
+	f := &orderOnlyReloadFixture{
+		t:                t,
+		cityPath:         cityPath,
+		tomlPath:         filepath.Join(cityPath, "city.toml"),
+		lastProviderName: "fake",
+	}
+	f.writeCityTOML(orderOnlyReloadCityTOML)
+	if err := os.WriteFile(filepath.Join(cityPath, "pack.toml"), []byte("[pack]\nname = \"test-city\"\nschema = 1\n"), 0o644); err != nil {
+		t.Fatalf("write pack.toml: %v", err)
+	}
+	f.writeOrder("alpha", "5m")
+	f.writeOrder("beta", "5m")
+
+	cfg, configRev := loadCityRuntimeControllerConfig(t, cityPath)
+	if bootRevNoCityOrders == orderOnlyReloadSeedFromLoad {
+		cfg, configRev, bootRevNoCityOrders = loadOrderOnlyReloadBootRevisions(t, cityPath)
+	}
+	sp := runtime.NewFake()
+	f.cr = newTestCityRuntime(t, CityRuntimeParams{
+		CityPath:              cityPath,
+		CityName:              "test-city",
+		TomlPath:              f.tomlPath,
+		ConfigRev:             configRev,
+		ConfigRevNoCityOrders: bootRevNoCityOrders,
+		Cfg:                   cfg,
+		SP:                    sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.Discard,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+
+	prevStart := cityRuntimeStartBeadsLifecycle
+	cityRuntimeStartBeadsLifecycle = func(string, string, *config.City, io.Writer) error {
+		f.lifecycleCalls++
+		return nil
+	}
+	t.Cleanup(func() { cityRuntimeStartBeadsLifecycle = prevStart })
+
+	for _, name := range []string{"alpha", "beta"} {
+		if f.order(name) == nil {
+			t.Fatalf("dispatcher has no order %q", name)
+		}
+	}
+	return f
+}
+
+// orderOnlyReloadSeedFromLoad asks buildOrderOnlyReloadFixture to compute
+// the boot revision pair from the boot load, as startOneCity does.
+const orderOnlyReloadSeedFromLoad = "seed-from-load"
+
+func loadOrderOnlyReloadBootRevisions(t *testing.T, cityPath string) (*config.City, string, string) {
+	t.Helper()
+	cfg, prov, err := loadCityConfigWithBuiltinPacks(cityPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	applyFeatureFlags(cfg)
+	revs := config.ComputeRevisions(fsys.OSFS{}, prov, cfg, cityPath)
+	return cfg, revs.Full, revs.NoCityOrders
+}
+
+func (f *orderOnlyReloadFixture) writeCityTOML(content string) {
+	f.t.Helper()
+	if err := os.WriteFile(f.tomlPath, []byte(content), 0o644); err != nil {
+		f.t.Fatalf("write city.toml: %v", err)
+	}
+}
+
+func (f *orderOnlyReloadFixture) writeOrder(name, interval string) {
+	f.t.Helper()
+	f.writeOrderFile(name, "[order]\nexec = \"true\"\ntrigger = \"cooldown\"\ninterval = \""+interval+"\"\n")
+}
+
+func (f *orderOnlyReloadFixture) writeOrderFile(name, content string) {
+	f.t.Helper()
+	dir := filepath.Join(f.cityPath, "orders")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		f.t.Fatalf("mkdir orders: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name+".toml"), []byte(content), 0o644); err != nil {
+		f.t.Fatalf("write order %s: %v", name, err)
+	}
+}
+
+func (f *orderOnlyReloadFixture) removeOrder(name string) {
+	f.t.Helper()
+	if err := os.Remove(filepath.Join(f.cityPath, "orders", name+".toml")); err != nil {
+		f.t.Fatalf("remove order %s: %v", name, err)
+	}
+}
+
+func (f *orderOnlyReloadFixture) reload() reloadControlReply {
+	f.t.Helper()
+	return f.cr.reloadConfigTraced(context.Background(), &f.lastProviderName, f.cityPath, nil, reloadSourceManual)
+}
+
+func (f *orderOnlyReloadFixture) dispatcher() *memoryOrderDispatcher {
+	f.t.Helper()
+	m, ok := f.cr.od.(*memoryOrderDispatcher)
+	if !ok {
+		f.t.Fatalf("dispatcher = %T, want *memoryOrderDispatcher", f.cr.od)
+	}
+	return m
+}
+
+func (f *orderOnlyReloadFixture) order(name string) *orders.Order {
+	f.t.Helper()
+	m := f.dispatcher()
+	for i := range m.aa {
+		if m.aa[i].Name == name {
+			return &m.aa[i]
+		}
+	}
+	return nil
+}
+
+// pointCursorAt sets the rotation cursor so the next tick starts at name.
+func (f *orderOnlyReloadFixture) pointCursorAt(name string) {
+	f.t.Helper()
+	m := f.dispatcher()
+	for i := range m.aa {
+		if m.aa[i].Name == name {
+			m.nextDispatchStart = i
+			return
+		}
+	}
+	f.t.Fatalf("no order %q to point the cursor at", name)
+}
+
+// cursorOrder names the order the next tick starts at.
+func (f *orderOnlyReloadFixture) cursorOrder() string {
+	f.t.Helper()
+	m := f.dispatcher()
+	if len(m.aa) == 0 {
+		f.t.Fatal("dispatcher holds no orders")
+	}
+	return m.aa[m.nextDispatchStart%len(m.aa)].Name
+}
+
+func (f *orderOnlyReloadFixture) diskRevision() string {
+	f.t.Helper()
+	_, rev := loadCityRuntimeControllerConfig(f.t, f.cityPath)
+	return rev
+}
+
+var orderOnlyReloadStoreKeys = []string{"test-store"}
+
+func (f *orderOnlyReloadFixture) rememberLastRun(name string, at time.Time) {
+	f.dispatcher().rememberLastRun(name, orderOnlyReloadStoreKeys, at)
+}
+
+func (f *orderOnlyReloadFixture) lastRun(name string) time.Time {
+	m := f.dispatcher()
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	return m.lastRunCache[orderHistoryCacheKey(name, orderOnlyReloadStoreKeys)]
+}
+
+func TestCityRuntimeReloadOrderOnlyEditReloadsOrdersAlone(t *testing.T) {
+	f := newOrderOnlyReloadFixture(t)
+	ranAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	f.rememberLastRun("alpha", ranAt)
+	f.pointCursorAt("beta")
+
+	f.writeOrder("alpha", "7m")
+	wantRev := f.diskRevision()
+	reply := f.reload()
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q, want %q (error %q)", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if f.lifecycleCalls != 0 {
+		t.Fatalf("lifecycle calls = %d, want 0 for an order-only save", f.lifecycleCalls)
+	}
+	if got := f.order("alpha"); got == nil || got.Interval != "7m" {
+		t.Fatalf("dispatcher alpha = %+v, want the edited interval 7m", got)
+	}
+	if got := f.lastRun("alpha"); !got.Equal(ranAt) {
+		t.Fatalf("alpha last run = %v, want %v carried", got, ranAt)
+	}
+	if got := f.cursorOrder(); got != "beta" {
+		t.Fatalf("rotation cursor at %q, want beta carried", got)
+	}
+	if f.cr.configRev != wantRev {
+		t.Fatalf("configRev = %q, want the new revision %q", f.cr.configRev, wantRev)
+	}
+}
+
+func TestCityRuntimeReloadOrderOnlyAddAndRemoveReloadsOrdersAlone(t *testing.T) {
+	f := newOrderOnlyReloadFixture(t)
+	ranAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	f.rememberLastRun("beta", ranAt)
+	f.pointCursorAt("beta")
+
+	f.writeOrder("gamma", "5m")
+	f.removeOrder("alpha")
+	wantRev := f.diskRevision()
+	reply := f.reload()
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q, want %q (error %q)", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if f.lifecycleCalls != 0 {
+		t.Fatalf("lifecycle calls = %d, want 0 for an order-only save", f.lifecycleCalls)
+	}
+	if f.order("gamma") == nil {
+		t.Fatal("dispatcher has no added order gamma")
+	}
+	if f.order("alpha") != nil {
+		t.Fatal("dispatcher still holds removed order alpha")
+	}
+	if got := f.lastRun("beta"); !got.Equal(ranAt) {
+		t.Fatalf("beta last run = %v, want %v carried", got, ranAt)
+	}
+	if got := f.cursorOrder(); got != "beta" {
+		t.Fatalf("rotation cursor at %q, want beta carried", got)
+	}
+	if f.cr.configRev != wantRev {
+		t.Fatalf("configRev = %q, want the new revision %q", f.cr.configRev, wantRev)
+	}
+}
+
+func TestCityRuntimeReloadOrderEditWithCityTOMLEditAppliesFully(t *testing.T) {
+	f := newOrderOnlyReloadFixture(t)
+	f.pointCursorAt("beta")
+
+	f.writeOrder("alpha", "7m")
+	f.writeCityTOML(orderOnlyReloadCityTOML + "\n[daemon]\nshutdown_timeout = \"2s\"\n")
+	wantRev := f.diskRevision()
+	reply := f.reload()
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q, want %q (error %q)", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if f.lifecycleCalls != 1 {
+		t.Fatalf("lifecycle calls = %d, want 1 for a full apply", f.lifecycleCalls)
+	}
+	if got := f.cr.cfg.Daemon.ShutdownTimeout; got != "2s" {
+		t.Fatalf("applied shutdown_timeout = %q, want 2s", got)
+	}
+	if got := f.order("alpha"); got == nil || got.Interval != "7m" {
+		t.Fatalf("dispatcher alpha = %+v, want the edited interval 7m", got)
+	}
+	if got := f.cursorOrder(); got != "beta" {
+		t.Fatalf("rotation cursor at %q, want beta carried", got)
+	}
+	if f.cr.configRev != wantRev {
+		t.Fatalf("configRev = %q, want the new revision %q", f.cr.configRev, wantRev)
+	}
+}
+
+func TestCityRuntimeReloadBadOrderFileKeepsOrdersAndRevision(t *testing.T) {
+	f := newOrderOnlyReloadFixture(t)
+	oldRev := f.cr.configRev
+
+	f.writeOrderFile("alpha", "[order\nexec = \n")
+	reply := f.reload()
+
+	if reply.Outcome != reloadOutcomeFailed {
+		t.Fatalf("reply.Outcome = %q, want %q", reply.Outcome, reloadOutcomeFailed)
+	}
+	if f.cr.od == nil {
+		t.Fatal("a bad order file left the city with no order dispatcher")
+	}
+	if got := f.order("alpha"); got == nil || got.Interval != "5m" {
+		t.Fatalf("dispatcher alpha = %+v, want the old order kept", got)
+	}
+	if f.order("beta") == nil {
+		t.Fatal("a bad order file dropped order beta")
+	}
+	if f.cr.configRev != oldRev {
+		t.Fatalf("configRev = %q, want the old revision %q kept", f.cr.configRev, oldRev)
+	}
+	if f.lifecycleCalls != 0 {
+		t.Fatalf("lifecycle calls = %d, want 0 for a bad order file", f.lifecycleCalls)
+	}
+
+	f.writeOrder("alpha", "7m")
+	wantRev := f.diskRevision()
+	reply = f.reload()
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("next good save outcome = %q, want %q (error %q)", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if got := f.order("alpha"); got == nil || got.Interval != "7m" {
+		t.Fatalf("dispatcher alpha after the good save = %+v, want 7m", got)
+	}
+	if f.cr.configRev != wantRev {
+		t.Fatalf("configRev after the good save = %q, want %q", f.cr.configRev, wantRev)
+	}
+	if f.lifecycleCalls != 0 {
+		t.Fatalf("lifecycle calls after the good save = %d, want 0", f.lifecycleCalls)
+	}
+}
+
+func TestCityRuntimeReloadSecondOrderOnlySaveStaysOrderOnly(t *testing.T) {
+	f := newOrderOnlyReloadFixture(t)
+
+	f.writeOrder("alpha", "7m")
+	if reply := f.reload(); reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("first save outcome = %q, want %q (error %q)", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	f.writeOrder("beta", "9m")
+	wantRev := f.diskRevision()
+	reply := f.reload()
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("second save outcome = %q, want %q (error %q)", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if f.lifecycleCalls != 0 {
+		t.Fatalf("lifecycle calls over two order-only saves = %d, want 0", f.lifecycleCalls)
+	}
+	if got := f.order("beta"); got == nil || got.Interval != "9m" {
+		t.Fatalf("dispatcher beta = %+v, want the edited interval 9m", got)
+	}
+	if f.cr.configRev != wantRev {
+		t.Fatalf("configRev = %q, want the new revision %q", f.cr.configRev, wantRev)
+	}
+}
+
+func TestCityRuntimeReloadFirstOrderSaveAfterBootIsOrderOnly(t *testing.T) {
+	f := buildOrderOnlyReloadFixture(t, orderOnlyReloadSeedFromLoad)
+
+	f.writeOrder("alpha", "7m")
+	wantRev := f.diskRevision()
+	reply := f.reload()
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q, want %q (error %q)", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if f.lifecycleCalls != 0 {
+		t.Fatalf("lifecycle calls = %d, want 0 for the first order save after boot", f.lifecycleCalls)
+	}
+	if got := f.order("alpha"); got == nil || got.Interval != "7m" {
+		t.Fatalf("dispatcher alpha = %+v, want the edited interval 7m", got)
+	}
+	if f.cr.configRev != wantRev {
+		t.Fatalf("configRev = %q, want the new revision %q", f.cr.configRev, wantRev)
+	}
+}
+
+func TestCityRuntimeReloadFirstOrderSaveWithoutBootPairIsFull(t *testing.T) {
+	f := buildOrderOnlyReloadFixture(t, "")
+
+	f.writeOrder("alpha", "7m")
+	reply := f.reload()
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q, want %q (error %q)", reply.Outcome, reloadOutcomeApplied, reply.Error)
+	}
+	if f.lifecycleCalls != 1 {
+		t.Fatalf("lifecycle calls = %d, want 1: an unknown pair reads as a full reload", f.lifecycleCalls)
+	}
+	if got := f.order("alpha"); got == nil || got.Interval != "7m" {
+		t.Fatalf("dispatcher alpha = %+v, want the edited interval 7m", got)
+	}
+}
+
 func TestCityRuntimeReloadSameRevisionRefreshesStoresWhenMetadataChanges(t *testing.T) {
 	cityPath := t.TempDir()
 	tomlPath := filepath.Join(cityPath, "city.toml")

@@ -466,6 +466,97 @@ name = "test"
 	}
 }
 
+func computeRevisionsCity(t *testing.T) (string, *Provenance, *City) {
+	t.Helper()
+	dir := t.TempDir()
+	writeFile(t, dir, "city.toml", "[workspace]\nname = \"test\"\n")
+	writeFile(t, dir, "agents/worker/prompt.template.md", "prompt\n")
+	writeFile(t, dir, "orders/alpha.toml", "[order]\nexec = \"true\"\ntrigger = \"cooldown\"\ninterval = \"5m\"\n")
+	packDir := filepath.Join(dir, "packs", "ops")
+	writeFile(t, dir, "packs/ops/pack.toml", "[pack]\nname = \"ops\"\nschema = 1\n")
+	writeFile(t, dir, "packs/ops/orders/sweep.toml", "[order]\nexec = \"true\"\ntrigger = \"cooldown\"\ninterval = \"5m\"\n")
+	prov := &Provenance{Sources: []string{filepath.Join(dir, "city.toml")}}
+	return dir, prov, &City{PackDirs: []string{packDir}}
+}
+
+func TestComputeRevisions_FullIsRevision(t *testing.T) {
+	dir, prov, cfg := computeRevisionsCity(t)
+	revs := ComputeRevisions(fsys.OSFS{}, prov, cfg, dir)
+	if got := Revision(fsys.OSFS{}, prov, cfg, dir); revs.Full != got {
+		t.Fatalf("Full = %q, Revision = %q", revs.Full, got)
+	}
+	if revs.NoCityOrders == revs.Full {
+		t.Fatal("NoCityOrders equals Full with a city orders folder present")
+	}
+}
+
+func TestComputeRevisions_CityOrderSaveMovesOnlyFull(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		save func(t *testing.T, dir string)
+	}{
+		{"edit", func(t *testing.T, dir string) {
+			writeFile(t, dir, "orders/alpha.toml", "[order]\nexec = \"true\"\ntrigger = \"cooldown\"\ninterval = \"7m\"\n")
+		}},
+		{"add", func(t *testing.T, dir string) {
+			writeFile(t, dir, "orders/beta.toml", "[order]\nexec = \"true\"\ntrigger = \"cooldown\"\ninterval = \"5m\"\n")
+		}},
+		{"remove", func(t *testing.T, dir string) {
+			if err := os.Remove(filepath.Join(dir, "orders", "alpha.toml")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"remove the folder", func(t *testing.T, dir string) {
+			if err := os.RemoveAll(filepath.Join(dir, "orders")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, prov, cfg := computeRevisionsCity(t)
+			before := ComputeRevisions(fsys.OSFS{}, prov, cfg, dir)
+			tc.save(t, dir)
+			after := ComputeRevisions(fsys.OSFS{}, prov, cfg, dir)
+			if after.Full == before.Full {
+				t.Error("Full should change when the city's orders change")
+			}
+			if after.NoCityOrders != before.NoCityOrders {
+				t.Error("NoCityOrders should not change when only the city's orders change")
+			}
+		})
+	}
+}
+
+func TestComputeRevisions_OtherSavesMoveBoth(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		save func(t *testing.T, dir string)
+	}{
+		{"city.toml", func(t *testing.T, dir string) {
+			writeFile(t, dir, "city.toml", "[workspace]\nname = \"test\"\n\n[daemon]\nshutdown_timeout = \"1s\"\n")
+		}},
+		{"a convention folder other than orders", func(t *testing.T, dir string) {
+			writeFile(t, dir, "agents/worker/prompt.template.md", "edited prompt\n")
+		}},
+		{"an order inside a pack folder", func(t *testing.T, dir string) {
+			writeFile(t, dir, "packs/ops/orders/sweep.toml", "[order]\nexec = \"true\"\ntrigger = \"cooldown\"\ninterval = \"7m\"\n")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, prov, cfg := computeRevisionsCity(t)
+			before := ComputeRevisions(fsys.OSFS{}, prov, cfg, dir)
+			tc.save(t, dir)
+			after := ComputeRevisions(fsys.OSFS{}, prov, cfg, dir)
+			if after.Full == before.Full {
+				t.Error("Full should change")
+			}
+			if after.NoCityOrders == before.NoCityOrders {
+				t.Error("NoCityOrders should change for a save outside the city's orders folder")
+			}
+		})
+	}
+}
+
 func TestWatchDirs_ConfigOnly(t *testing.T) {
 	dir := t.TempDir()
 	prov := &Provenance{
