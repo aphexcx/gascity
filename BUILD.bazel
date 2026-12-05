@@ -259,6 +259,7 @@ filegroup(
         "//internal/convoy:bazel_repo_srcs",
         "//internal/coordclass:bazel_repo_srcs",
         "//internal/credentialprovider:bazel_repo_srcs",
+        "//internal/dashboardproxy:bazel_repo_srcs",
         "//internal/deps:bazel_repo_srcs",
         "//internal/dispatch:bazel_repo_srcs",
         "//internal/docgen:bazel_repo_srcs",

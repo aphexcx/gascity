@@ -10,57 +10,33 @@ convoys, agents, mail, rigs, sessions, and events in real time.
 
 ## Prerequisites
 
-The dashboard is a separate web server. It needs a GC API server to talk to,
-but it no longer has to be launched from inside a city directory.
+The dashboard's page is served by the machine-wide supervisor. Start it with
+`gc supervisor start`. A city run by its own controller, without the
+supervisor, has no dashboard.
 
-### Standalone city mode
+## Opening the dashboard
 
-If you are using `gc start` without the machine-wide supervisor, the dashboard
-talks to that city's own API server. This `[api]` config is only consulted in
-standalone mode — if the machine-wide supervisor is running, it takes over
-(see Supervisor mode below) and this per-city port is ignored. Ensure the
-city API is enabled in `city.toml`:
-
-```toml
-[api]
-port = 9443
-```
-
-Then start the city normally with `gc start`. The API server starts with the
-controller on that port.
-
-### Supervisor mode
-
-If you are using the machine-wide supervisor, the dashboard talks to the
-supervisor API instead. The default supervisor API address is:
-
-```text
-http://127.0.0.1:8372
-```
-
-In this mode, per-city `[api]` ports are ignored. The dashboard detects
-supervisor mode automatically via `/v0/cities`, enables a city selector, and
-routes requests through `/v0/city/{name}/...`.
-
-## Starting the dashboard
+`gc dashboard` is for the person at the machine. Run in a terminal, it serves
+the dashboard on a local port of its own, prints one address that carries a
+one-time token, opens it in the browser, and keeps serving until Ctrl-C. It
+passes every request to the supervisor over the supervisor's API socket, so
+it works whether or not the supervisor still listens on a TCP port.
 
 ```
-gc dashboard                               # Auto-discover API server, open dashboard in browser
-gc dashboard --no-open                    # Print the dashboard URL instead of opening a browser
-gc dashboard serve                        # Print where the web dashboard is served
-gc dashboard --city /path/to/city         # Optional city context for standalone discovery
-gc dashboard --api http://127.0.0.1:8372 # Optional override
+gc dashboard                          # Serve on a local port and open the browser; Ctrl-C stops it
+gc dashboard --no-open                # Serve and print the address without opening a browser
+gc dashboard serve                    # A second name for gc dashboard
+gc dashboard --api http://host:port   # Pass requests to this API address instead of the supervisor's socket
 ```
 
-`gc dashboard` auto-discovers the right API server in this order:
+The printed address works once: its token gives the browser a session, and the
+next run prints a new address.
 
-- Supervisor-managed city: uses the machine supervisor API and defaults the UI
-  to the supervisor view. Pick a city in the UI.
-- Standalone city context: uses that city's configured `[api]` listener.
-- No city context: if the machine supervisor is running, uses the supervisor
-  API and shows supervisor-level state.
-
-The `--api` flag remains available as an override for non-standard setups.
+**Run by an agent** (no terminal on standard output), `gc dashboard` prints one
+line saying to run it in a terminal, and exits; with no supervisor running, or
+one to restart, it says what to run instead. It never serves in the
+background. To point a person at the dashboard, tell them to run
+`gc dashboard` in their own terminal.
 
 ## Features
 

@@ -2,20 +2,14 @@
 
 // Dashboard acceptance tests.
 //
-// The dashboard is no longer a standalone static server. The compiled SPA is
-// embedded in the gc binary and served same-origin by the supervisor, so
-// `gc dashboard` is now an informational command that resolves and prints the
-// supervisor URL (or tells the user how to start the supervisor). These tests
-// assert that shim contract:
-//
-//   - `gc dashboard` exits 0 and prints where the dashboard is served.
-//   - When the supervisor is running, the printed notice carries the
-//     supervisor's URL.
-//
-// The behavioral tests that previously asserted on the static server's wire
-// surface (served /dashboard.js, injected supervisor-url meta tag, 404 on the
-// legacy /api/* proxy) are gone with that server; same-origin SPA rendering is
-// covered by the browser-level suite against the live supervisor.
+// gc dashboard serves the supervisor's dashboard on a local port of its own,
+// behind a one-time token, for as long as it runs in a terminal. Run with its
+// output captured, as these tests and agents run it, there is no terminal to
+// keep it running, so it prints one line naming the command to run in a
+// terminal and exits 0 without serving. These tests assert that contract
+// against a city running under the supervisor. Serving through the port is
+// covered in-process by cmd/gc/cmd_dashboard_proxy_test.go and
+// internal/dashboardproxy.
 package acceptance_test
 
 import (
@@ -27,28 +21,29 @@ import (
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 )
 
-func TestDashboard_PrintsSupervisorNotice(t *testing.T) {
+func TestDashboard_WithoutATerminalPrintsOneLineAndExits(t *testing.T) {
 	c := newShortDashboardCity(t)
 	startCityUnderSupervisor(t, c)
 
-	// --no-open keeps this out-of-process command from launching a real
-	// browser in CI; the served notice still names the supervisor as the
-	// dashboard host and carries its resolved URL. (The default browser-open
-	// path is covered in-process by cmd/gc/cmd_dashboard_test.go, which can
-	// stub the launch hook.)
-	out, err := c.GC("dashboard", "--no-open", "--city", c.Dir)
-	if err != nil {
-		t.Fatalf("gc dashboard failed: %v\n%s", err, out)
-	}
-
-	// The notice always names the supervisor as the dashboard host and,
-	// because the city is running under the supervisor, carries an http
-	// URL pointing at it.
-	if !strings.Contains(out, "supervisor") {
-		t.Fatalf("gc dashboard output did not mention the supervisor:\n%s", out)
-	}
-	if !strings.Contains(out, "http://") {
-		t.Fatalf("gc dashboard output did not include a resolved supervisor URL:\n%s", out)
+	// c.GCStdout captures the output, so gc dashboard has no terminal: each form
+	// prints its one line and exits 0 instead of serving in the background,
+	// even while the supervisor serves the city.
+	for _, args := range [][]string{
+		{"dashboard", "--city", c.Dir},
+		{"dashboard", "--no-open", "--city", c.Dir},
+		{"dashboard", "serve", "--city", c.Dir},
+	} {
+		out, err := c.GCStdout(args...)
+		if err != nil {
+			t.Fatalf("gc %v failed: %v\n%s", args, err, out)
+		}
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) != 1 || !strings.Contains(lines[0], `"gc dashboard"`) || !strings.Contains(lines[0], "terminal") {
+			t.Fatalf("gc %v printed %q, want one line naming \"gc dashboard\" and a terminal", args, out)
+		}
+		if strings.Contains(out, "http://") {
+			t.Fatalf("gc %v printed an address without a terminal:\n%s", args, out)
+		}
 	}
 }
 
