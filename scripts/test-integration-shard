@@ -138,6 +138,8 @@ cmd_gc_integration_tests=(
   TestCmdStopSubprocessPersistedIdentity
   TestControllerDiscoversAddedCronOrderWithoutRestart
   TestExtMsgConditionalFlagsRoundTrip
+  TestLateClaudePasteQueue
+  TestLateInlinePasteQueueTmux
   TestManagedBdRigProviderStoreRecoversAfterHardKillPortRebind
   TestManagedBeadsNativeCLICompatibility
   TestManualStopRealTmuxSessionVanishes
