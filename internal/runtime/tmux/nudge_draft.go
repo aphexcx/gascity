@@ -14,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/mattn/go-runewidth"
+	"golang.org/x/text/unicode/norm"
 )
 
 // nudgeDraftPayloadOption belongs to the pane, so paste provenance survives a
@@ -416,7 +417,16 @@ func (r composerReading) matches(message string, width int) bool {
 	if shown != message && r.shows(shown, width) {
 		return true
 	}
-	return strings.Contains(shown, "\t") && r.shows(strings.ReplaceAll(shown, "\t", claudePastedTab), width)
+	if strings.Contains(shown, "\t") {
+		shown = strings.ReplaceAll(shown, "\t", claudePastedTab)
+		if r.shows(shown, width) {
+			return true
+		}
+	}
+	// Claude's renderer normalizes the text before wrapping it, including
+	// when a resize makes a previously clipped paste fully visible.
+	normalized := norm.NFC.String(shown)
+	return normalized != shown && r.shows(normalized, width)
 }
 
 // shows compares the trimmed rows and, for a Claude reading, the literal rows

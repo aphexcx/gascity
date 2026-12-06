@@ -84,13 +84,10 @@ func proveNudgeSubmit(sendSubmit func() error, wake func(), stillInLine func() b
 	return nudgeSubmitStillInLine
 }
 
-// nudgeDraftStillInLine reports whether target's input line holds exactly the
-// rendering recorded for this nudge's paste. It reads the line the way the
-// rendering was recorded, so the two compare equal while nothing changed, and
-// in the same tmux command that checks the paste is still this payload's: a
-// line that changed hands says nothing about this nudge (an attachment after
-// a confirmed submit does not revoke it). An unreadable pane reports false as
-// well: the proof fails only on a paste it can see.
+// nudgeDraftStillInLine checks ownership and captures the composer in one
+// tmux command. It reports whether the recorded paste is still visible and
+// updates rendering when the same inline paste reflows. The caller uses
+// that change to suppress a proof Enter and retain the new recovery shape.
 func (t *Tmux) nudgeDraftStillInLine(target, message, prefix string, rendering *nudgeRendering, requireDetached bool) bool {
 	if rendering.draft == "" {
 		return false
@@ -113,17 +110,19 @@ func (t *Tmux) nudgeDraftStillInLine(target, message, prefix string, rendering *
 	if reading.draft == rendering.draft {
 		return true
 	}
-	// A clipped paste can reflow while Enter is in flight. Reuse the paste
-	// proof at the current geometry before a retry can act on the new rows.
-	if !rendering.clipped {
+	// A resize can move an inline paste into or out of a clipped viewport.
+	// A changed rendering is evidence of retained input, never authority
+	// for another Enter. Collapsed placeholders keep their original proof.
+	if claudeCollapsedPaste.MatchString(rendering.draft) {
 		return false
 	}
-	if _, err := t.matchPastedComposer(context.Background(), target, reading, message, prefix, true); err != nil {
+	clipped, err := t.matchPastedComposer(context.Background(), target, reading, message, prefix, true)
+	if err != nil {
 		if !errors.Is(err, errNudgeRenderingUnrecognized) {
 			log.Printf("tmux nudge: cannot recheck the viewport of %q after the submit: %v", target, err)
 		}
 		return false
 	}
-	rendering.draft = reading.draft
+	*rendering = nudgeRendering{draft: reading.draft, clipped: clipped}
 	return true
 }

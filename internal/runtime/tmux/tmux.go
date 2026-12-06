@@ -3330,7 +3330,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			drained := false
 			if capErr == nil {
 				if waitForRender {
-					drained = renderingRecorded && claudeComposerDrained(lines, message, prefix, rendering)
+					drained = renderingRecorded && t.claudeComposerDrained(target, lines, message, prefix, rendering)
 				} else {
 					drained = paneShowsDrainedComposer(lines, message)
 				}
@@ -3352,12 +3352,18 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			stillInLine := func() bool {
 				return !ownershipLost && t.nudgeDraftStillInLine(target, message, prefix, &rendering, requireDetached)
 			}
-			if proveNudgeSubmit(sendSubmit, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
+			resend := func() error {
+				if rendering.draft != recordedDraft {
+					return ErrNudgeDraftDeferred
+				}
+				return sendSubmit()
+			}
+			if proveNudgeSubmit(resend, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
 				submitted = false
-				log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the paste is still in the input line after a second submit", target, runtime.NudgePayloadDigest(message))
+				log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the paste is still in the input line after submit verification", target, runtime.NudgePayloadDigest(message))
 				var recordErr error
 				if rendering.draft != recordedDraft {
-					recordErr = t.recordResumedNudgeRendering(target, runtime.NudgePayloadDigest(message), rendering.draft, true)
+					recordErr = t.recordResumedNudgeRendering(target, runtime.NudgePayloadDigest(message), rendering.draft, rendering.clipped)
 				}
 				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, recordErr
 			}
@@ -5126,7 +5132,7 @@ func lastComposerRemainder(lines []string, readyPromptPrefix string) (string, bo
 // claudeComposerDrained checks whether a previously seen paste has left
 // the provider's live composer. A narrow pane can wrap the first row before
 // the 40-rune sample ends, leaving only a prefix of the message on that row.
-func claudeComposerDrained(lines []string, sent, prefix string, rendering nudgeRendering) bool {
+func (t *Tmux) claudeComposerDrained(target string, lines []string, sent, prefix string, rendering nudgeRendering) bool {
 	reading := readNudgeComposer(strings.Join(lines, "\n"), prefix, true)
 	content := reading.draft
 	if !reading.observed || strings.Contains(content, "[Pasted text #") {
@@ -5147,7 +5153,10 @@ func claudeComposerDrained(lines []string, sent, prefix string, rendering nudgeR
 			return false
 		}
 	}
-	return true
+	// A formerly complete paste can become clipped. A changed first row
+	// alone cannot establish that it left the composer.
+	_, err := t.matchPastedComposer(context.Background(), target, reading, sent, prefix, true)
+	return errors.Is(err, errNudgeRenderingUnrecognized)
 }
 
 // firstNonEmptyLine returns the first line of s (split on "\n") that is not

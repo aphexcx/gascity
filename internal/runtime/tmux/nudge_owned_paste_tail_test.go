@@ -137,46 +137,74 @@ func TestNudgeOwnedPasteFrames(t *testing.T) {
 }
 
 func TestNudgeOwnedPasteTailRecovery(t *testing.T) {
-	sample := capturedPasteFrames(t)[2]
-	for _, resume := range []bool{false, true} {
-		for _, busy := range []bool{false, true} {
-			t.Run(fmt.Sprintf("resize after swallowed Enter/resume%t/busy%t", resume, busy), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					tm, p, draft := setupPasteFrame(t, sample.Frame, 80, 24, "2.1.309")
-					p.loseEnter = true
-					paste := p.paste(draft)
-					if resume {
+	samples := capturedPasteFrames(t)
+	sample := samples[2]
+	tail := readNudgeComposer(sample.Frame, DefaultReadyPromptPrefix, true).rows
+	// Bun 1.4.4 hard-wraps the column68 fixture into these four rows at
+	// 36 input cells. At a 16-row pane height only the last three fit.
+	narrow := []string{
+		"alpha beta gamma delta alpha beta", "gamma delta alpha beta gamma delta",
+		"Traverse the numbered samples and", "describe their order. zzzzzzzzzz",
+	}
+	wide := strings.Repeat("界", 17)
+	unicodeRows := []string{"café — 測定 😊", wide, "🪴 café — 測定 😊", wide, "🪴 café — 測定 😊", wide, "🪴 café — 測定 😊", wide, "🪴"}
+	unicodePaste := pasteFrame{Message: strings.TrimSpace(strings.Repeat("cafe\u0301 — 測定 😊 "+wide+" 🪴 ", 4)), Frame: framedPaste(unicodeRows[6:])}
+	for _, view := range []struct {
+		name                        string
+		sample                      pasteFrame
+		rows                        []string
+		initialWidth, initialHeight int
+		width, height               int
+	}{
+		{"clipped to clipped", sample, tail[1:], 80, 24, 80, 22},
+		{"clipped to full", sample, []string{sample.Message}, 80, 24, 700, 24},
+		{"full to clipped", samples[4], narrow[1:], 80, 24, 40, 16},
+		{"full to full", samples[4], narrow, 80, 24, 40, 24},
+		{"normalized clipped to full", unicodePaste, unicodeRows, 40, 16, 40, 50},
+	} {
+		for _, resume := range []bool{false, true} {
+			for _, busy := range []bool{false, true} {
+				t.Run(fmt.Sprintf("resize after swallowed Enter/%s/resume%t/busy%t", view.name, resume, busy), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						sample := view.sample
+						tm, p, draft := setupPasteFrame(t, sample.Frame, view.initialWidth, view.initialHeight, "2.1.309")
+						p.loseEnter = true
+						paste := p.paste(draft)
+						if resume {
+							d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), sample.Message, "first", paste)
+							require.NoError(t, err)
+							require.Equal(t, runtime.NudgeSubmitNotSubmitted, d.Submit)
+							p.enters = 0
+							paste = func(string, string, time.Duration) (int, error) {
+								t.Fatal("retry pasted again")
+								return 0, nil
+							}
+						}
+						frame := framedPaste(view.rows)
+						resized := readNudgeComposer(frame, DefaultReadyPromptPrefix, true).draft
+						run := tm.exec.(*fakeExecutor).fn
+						tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+							if p.draft == resized && slices.Contains(args, "#{pane_width}\t#{pane_height}\t#{alternate_on}\t#{pane_current_command}") {
+								return fmt.Sprintf("%d\t%d\t1\t2.1.309\n%s", view.width, view.height, frame), nil
+							}
+							out, err := run(args)
+							if p.enters > 0 && p.draft == draft {
+								p.draft, p.busy, p.width = resized, busy, view.width
+							}
+							return out, err
+						}}
 						d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), sample.Message, "first", paste)
 						require.NoError(t, err)
 						require.Equal(t, runtime.NudgeSubmitNotSubmitted, d.Submit)
-						p.enters = 0
-						paste = func(string, string, time.Duration) (int, error) {
-							t.Fatal("retry pasted again")
-							return 0, nil
+						require.Empty(t, p.submitted)
+						if busy {
+							require.Equal(t, 1, p.enters, "changed rows must not authorize a proof retry")
 						}
-					}
-					rows := readNudgeComposer(sample.Frame, DefaultReadyPromptPrefix, true).rows
-					frame := framedPaste(rows[1:])
-					resized := readNudgeComposer(frame, DefaultReadyPromptPrefix, true).draft
-					run := tm.exec.(*fakeExecutor).fn
-					tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
-						if p.draft == resized && slices.Contains(args, "#{pane_width}\t#{pane_height}\t#{alternate_on}\t#{pane_current_command}") {
-							return "80\t22\t1\t2.1.309\n" + frame, nil
-						}
-						out, err := run(args)
-						if p.enters > 0 && p.draft == draft {
-							p.draft, p.busy = resized, busy
-						}
-						return out, err
-					}}
-					d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), sample.Message, "first", paste)
-					require.NoError(t, err)
-					require.Equal(t, runtime.NudgeSubmitNotSubmitted, d.Submit)
-					require.Empty(t, p.submitted)
-					require.Equal(t, runtime.NudgePayloadDigest(sample.Message), p.options[nudgeDraftPayloadOption])
-					require.True(t, strings.HasSuffix(p.options[nudgeDraftShapeOption], ":"+runtime.NudgePayloadDigest(resized)))
+						require.Equal(t, runtime.NudgePayloadDigest(sample.Message), p.options[nudgeDraftPayloadOption])
+						require.True(t, strings.HasSuffix(p.options[nudgeDraftShapeOption], ":"+runtime.NudgePayloadDigest(resized)))
+					})
 				})
-			})
+			}
 		}
 	}
 	for _, scenario := range []string{"same delivery", "earlier delivery", "late rendering", "retry record failure", "unrecognized"} {
