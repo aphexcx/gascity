@@ -3048,17 +3048,14 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			if strings.TrimSpace(attached) != "0" {
 				return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q is not confirmed detached for draft retry", deferred, target)
 			}
-			if !collapsed && !reading.matches(message, 0) {
-				widthText, err := t.run("display-message", "-p", "-t", exactPaneTarget(target), "#{pane_width}")
-				if err != nil {
-					return runtime.NudgeDelivery{}, fmt.Errorf("%w: reading pane width for %q: %w", ErrNudgeDraftDeferred, target, err)
-				}
-				width, err := strconv.Atoi(strings.TrimSpace(widthText))
-				if err != nil || width <= 2 {
-					return runtime.NudgeDelivery{}, fmt.Errorf("%w: invalid pane width %q for %q", ErrNudgeDraftDeferred, widthText, target)
-				}
-				if !reading.matches(message, width-2) {
+			var clipped bool
+			if !collapsed {
+				clipped, err = t.matchPastedComposer(context.Background(), target, reading, message, prefix, waitForRender)
+				if errors.Is(err, errNudgeRenderingUnrecognized) {
 					return runtime.NudgeDelivery{}, fmt.Errorf("%w: %w: target %q holds a different or opaque draft", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, target)
+				}
+				if err != nil {
+					return runtime.NudgeDelivery{}, fmt.Errorf("%w: matching draft for %q: %w", ErrNudgeDraftDeferred, target, err)
 				}
 			}
 			guardOwnedDraft = true
@@ -3070,6 +3067,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			} else if id != "" && id != deliveryID {
 				heldState = "own_paste"
 				return runtime.NudgeDelivery{}, fmt.Errorf("%w: draft belongs to another retry owner", ErrNudgeDraftDeferred)
+			}
+			if waitForRender && !collapsed {
+				if err := t.recordResumedNudgeRendering(target, strings.TrimSpace(stored), draft, clipped); err != nil {
+					return runtime.NudgeDelivery{}, err
+				}
 			}
 		} else if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftPayloadOption, ""); err != nil {
 			return runtime.NudgeDelivery{}, fmt.Errorf("%w: clearing empty draft provenance for %q: %w", ErrNudgeDraftDeferred, target, err)
@@ -3158,8 +3160,8 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// recording, both here and during the existing confirmation probes.
 	recordIfVisible := func() {
 		if verifySubmit && !waitForRender && !resumeDraft && !renderingRecorded {
-			draft, err := t.recordNudgeDraftRendering(context.Background(), target, message, t.resolveIdlePromptPrefix(session), false, false)
-			renderingRecorded = draft != ""
+			rendering, err := t.observeNudgeDraftRendering(context.Background(), target, message, t.resolveIdlePromptPrefix(session), false, false)
+			renderingRecorded = rendering.draft != ""
 			if err != nil {
 				log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, err)
 			}
@@ -3204,6 +3206,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// only for single-key (plain Enter) sequences, which is what every family
 	// without a table entry has. Adding a multi-key entry for a family that is
 	// not submit-verify eligible would need that gap closed first.
+	requireDetached := resumeDraft
 	sendSubmit := func() error {
 		if verifySubmit && t.cfg.NudgeReservationInvalidated != nil {
 			if _, _, err := t.nudgeDraftIdentity(session, target, runtime.NudgePayloadDigest(message)); err != nil {
@@ -3214,7 +3217,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			if ownershipLost {
 				return ErrNudgeDraftDeferred
 			}
-			_, err := t.sendNudgeDraftSubmitSequence(target, message, submitKeys, resumeDraft)
+			_, err := t.sendNudgeDraftSubmitSequence(target, message, submitKeys, requireDetached)
 			ownershipLost = errors.Is(err, ErrNudgeDraftDeferred)
 			return err
 		}
@@ -3231,11 +3234,14 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	delivered = true
 	if verifySubmit {
 		// An idle prompt can appear before the TUI starts consuming input.
-		// Claude must show its own rendering of the entire fresh paste.
+		// Claude must show a recognized rendering of the fresh paste.
 		if waitForRender && !resumeDraft {
 			var renderErr error
 			if guardOwnedDraft && payloadBytes == len(message) {
-				renderedDraft, renderErr = t.waitForNudgeDraftRendering(target, message, prefix, lineReadEmpty, lockDeadline)
+				var rendering nudgeRendering
+				rendering, renderErr = t.waitForNudgeDraftRendering(target, message, prefix, lineReadEmpty, lockDeadline)
+				renderedDraft = rendering.draft
+				requireDetached = rendering.clipped
 				renderingRecorded = renderedDraft != ""
 				if renderErr != nil {
 					log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, renderErr)
@@ -3259,7 +3265,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				if ownershipLost {
 					return nil, ErrNudgeDraftDeferred
 				}
-				lines, err := t.captureNudgeDraftSubmit(target, message, resumeDraft)
+				lines, err := t.captureNudgeDraftSubmit(target, message, requireDetached)
 				ownershipLost = errors.Is(err, ErrNudgeDraftDeferred)
 				return lines, err
 			}
@@ -3345,7 +3351,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// error comes from the one translation (unconfirmedSubmitError).
 		if waitForRender && renderingRecorded {
 			stillInLine := func() bool {
-				return !ownershipLost && t.nudgeDraftStillInLine(target, message, prefix, renderedDraft, resumeDraft)
+				return !ownershipLost && t.nudgeDraftStillInLine(target, message, prefix, renderedDraft, requireDetached)
 			}
 			if proveNudgeSubmit(sendSubmit, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
 				submitted = false
