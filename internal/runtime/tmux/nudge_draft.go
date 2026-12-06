@@ -267,7 +267,10 @@ func (t *Tmux) recordResumedNudgeRendering(target, digest, draft string, clipped
 	if parts[4] == runtime.NudgePayloadDigest(draft) {
 		return nil
 	}
-	return t.recordNudgeDraftRendering(context.Background(), target, digest, draft, parts, false)
+	if err := t.recordNudgeDraftRendering(context.Background(), target, digest, draft, parts, false); err != nil {
+		return fmt.Errorf("%w: recording retry rendering: %w", ErrNudgeDraftDeferred, err)
+	}
+	return nil
 }
 
 func (t *Tmux) clearNudgeDraftProvenance(target, digest string) error {

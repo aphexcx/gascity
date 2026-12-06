@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
+	"github.com/mattn/go-runewidth"
 	"github.com/rivo/uniseg"
 	"golang.org/x/text/unicode/norm"
 )
@@ -41,6 +42,8 @@ func (t *Tmux) matchPastedComposer(ctx context.Context, target string, r compose
 		return false, nil
 	}
 	// 2.1.309 reserves three prompt columns and one cursor column.
+	// A clipped frame proves the last rows of this owned paste. An earlier
+	// duplicate with identical final rows is invisible at the viewport cap.
 	if !allowTail || len(r.rows) < 3 || !claudeWrappedTail(message, width-4, r.rows) {
 		return false, errNudgeRenderingUnrecognized
 	}
@@ -101,7 +104,19 @@ func claudeWrappedTail(message string, width int, visible []string) bool {
 			end++ // The space occupies a cell even when it will be trimmed.
 			cells++
 		}
-		room, wordWidth := width-cells, uniseg.StringWidth(word)
+		room, wordWidth := width-cells, 0
+		// The measured width table is for individual Unicode scalars.
+		// Joined glyphs can have different widths and hard-break positions.
+		if uniseg.GraphemeClusterCount(word) != utf8.RuneCountInString(word) {
+			return false
+		}
+		for _, r := range word {
+			w := claudeCellWidth(r)
+			if w == 0 {
+				return false
+			}
+			wordWidth += w
+		}
 		if wordWidth <= room {
 			end += len(word)
 			cells += wordWidth
@@ -114,21 +129,41 @@ func claudeWrappedTail(message string, width int, visible []string) bool {
 				newRow()
 			}
 		}
-		graphemes := uniseg.NewGraphemes(word)
-		for graphemes.Next() {
-			n := graphemes.Width()
+		for _, r := range word {
+			n := claudeCellWidth(r)
 			if n > width {
 				return false
 			}
 			if cells+n > width {
 				newRow()
 			}
-			end += len(graphemes.Str())
+			end += utf8.RuneLen(r)
 			cells += n
 		}
 	}
 	newRow()
 	return len(rows) > len(visible) && slices.Equal(rows[len(rows)-len(visible):], visible)
+}
+
+// Claude Code 2.1.309 embeds Bun 1.4.4. For printable single-scalar letters,
+// numbers, punctuation and symbols its cell widths match go-runewidth's narrow
+// mode except for the zero-width characters below. The class test checks the
+// entire scalar table against the pinned Bun oracle. Zero means unmeasured or
+// unsuitable for proving a clipped layout.
+func claudeCellWidth(r rune) int {
+	if r >= ' ' && r <= '~' {
+		return 1
+	}
+	if !unicode.IsLetter(r) && !unicode.IsNumber(r) && !unicode.IsPunct(r) && !unicode.IsSymbol(r) {
+		return 0
+	}
+	switch {
+	case r == 0x0980, r == 0x0c80, r == 0x0d3a,
+		r >= 0x1160 && r <= 0x11ff, r >= 0xd7b0 && r <= 0xd7c6, r >= 0xd7cb && r <= 0xd7fb:
+		return 0
+	}
+	condition := runewidth.Condition{EastAsianWidth: false, StrictEmojiNeutral: true}
+	return condition.RuneWidth(r)
 }
 
 // measuredClaudeProcess checks the running foreground process against Claude's

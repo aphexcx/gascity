@@ -1,7 +1,9 @@
 package tmux
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -10,6 +12,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/stretchr/testify/require"
@@ -135,7 +138,7 @@ func TestNudgeOwnedPasteFrames(t *testing.T) {
 
 func TestNudgeOwnedPasteTailRecovery(t *testing.T) {
 	sample := capturedPasteFrames(t)[2]
-	for _, scenario := range []string{"same delivery", "earlier delivery", "late rendering", "unrecognized"} {
+	for _, scenario := range []string{"same delivery", "earlier delivery", "late rendering", "retry record failure", "unrecognized"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				frame := sample.Frame
@@ -149,7 +152,8 @@ func TestNudgeOwnedPasteTailRecovery(t *testing.T) {
 					id = "first"
 				}
 				paste := p.paste(draft)
-				if scenario == "late rendering" {
+				late := scenario == "late rendering" || scenario == "retry record failure"
+				if late {
 					// Initially the renderer has shown only a fragment. The
 					// original paste lands in full before the retry reads it.
 					paste = p.paste("fragment")
@@ -157,13 +161,30 @@ func TestNudgeOwnedPasteTailRecovery(t *testing.T) {
 				d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), sample.Message, id, paste)
 				require.NoError(t, err)
 				require.Equal(t, runtime.NudgeSubmitNotSubmitted, d.Submit)
-				if scenario == "late rendering" {
+				if late {
 					require.True(t, strings.HasSuffix(p.options[nudgeDraftShapeOption], ":"))
 					p.draft = draft
+					writeErr := errors.New("record unavailable")
+					if scenario == "retry record failure" {
+						run := tm.exec.(*fakeExecutor).fn
+						tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+							if slices.Contains(args, "if-shell") && strings.Contains(args[len(args)-2], " "+nudgeDraftShapeOption+" ") {
+								return "", writeErr
+							}
+							return run(args)
+						}}
+					}
 					d, err = tm.nudgeSessionDeliveryWithIdentity(t.Name(), sample.Message, id, func(string, string, time.Duration) (int, error) {
 						t.Fatal("retry pasted the late rendering again")
 						return 0, nil
 					})
+					if scenario == "retry record failure" {
+						require.ErrorIs(t, err, ErrNudgeDraftDeferred)
+						require.ErrorIs(t, err, writeErr)
+						require.Zero(t, p.enters)
+						require.Equal(t, draft, p.draft)
+						return
+					}
 					require.NoError(t, err)
 					require.Equal(t, runtime.NudgeSubmitNotSubmitted, d.Submit)
 					require.True(t, strings.HasSuffix(p.options[nudgeDraftShapeOption], ":"+runtime.NudgePayloadDigest(draft)))
@@ -199,16 +220,60 @@ func TestNudgeOwnedPasteTailRecovery(t *testing.T) {
 // wrapped rows (Bun.wrapAnsi with hard=true and trim=false). Rebuild the text
 // from the seed so that hard breaks, spaces and the exact tail are observable.
 func TestNudgeOwnedPasteTailClass(t *testing.T) {
+	t.Run("pinned Bun 1.4.4 scalar widths", func(t *testing.T) {
+		// One byte per code point in ascending order. The oracle uses
+		// Bun.stringWidth(String.fromCodePoint(cp)) for L/N/P/S and space,
+		// zero elsewhere. This also catches Unicode table upgrades in Go.
+		widths := make([]byte, utf8.MaxRune+1)
+		for i := range widths {
+			widths[i] = byte(claudeCellWidth(rune(i)))
+		}
+		// Both versions of the standard library's Unicode category tables
+		// were swept against the same Bun executable.
+		require.Contains(t, []string{
+			"68ae74d2f0724896975dec51b8202c400f1a573e876851b9723bc8d0389a84b1", // Go 1.26.6
+			"2593c2c676e700721eff425ad51b901d0600a1e5976a2ccab5b1c052da954f12", // Go 1.27.3
+		}, fmt.Sprintf("%x", sha256.Sum256(widths)))
+	})
+	t.Run("renderer widths cannot authorize a false tail", func(t *testing.T) {
+		// At 36 input cells Bun fits all 39 dashes in two rows. Counting
+		// each as four cells would make this fragment look like the last
+		// three of five rows. Regional indicators also differ in isolation.
+		for _, glyph := range []string{"⸻", "⸺", "🇬"} {
+			t.Run(glyph, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					n := map[string]int{"⸻": 9, "⸺": 12, "🇬": 18}[glyph]
+					message := strings.Repeat(glyph, 4*n+3)
+					frame := framedPaste([]string{strings.Repeat(glyph, n), strings.Repeat(glyph, n), strings.Repeat(glyph, 3)})
+					tm, p, draft := setupPasteFrame(t, frame, 40, 16, "2.1.309")
+					_, _ = tm.nudgeSessionDeliveryWith(t.Name(), message, p.paste(draft))
+					require.Zero(t, p.enters)
+				})
+			})
+		}
+	})
 	t.Run("Unicode cells and graphemes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			wide := strings.Repeat("界", 17)
-			message := strings.TrimSpace(strings.Repeat("cafe\u0301 — 測定 👩‍🔬 "+wide+" 🪴 ", 4))
-			frame := framedPaste([]string{"🪴 café — 測定 👩‍🔬", wide, "🪴"})
+			message := strings.TrimSpace(strings.Repeat("cafe\u0301 — 測定 😊 "+wide+" 🪴 ", 4))
+			frame := framedPaste([]string{"🪴 café — 測定 😊", wide, "🪴"})
 			tm, p, draft := setupPasteFrame(t, frame, 40, 16, "2.1.309")
 			d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, p.paste(draft))
 			require.NoError(t, err)
 			require.Equal(t, runtime.NudgeSubmitConfirmed, d.Submit)
 			require.Equal(t, 1, p.enters)
+		})
+	})
+	t.Run("unmeasured joined glyph", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			wide := strings.Repeat("界", 17)
+			message := strings.TrimSpace(strings.Repeat("café — 測定 👩‍🔬 "+wide+" 🪴 ", 4))
+			frame := framedPaste([]string{"🪴 café — 測定 👩‍🔬", wide, "🪴"})
+			tm, p, draft := setupPasteFrame(t, frame, 40, 16, "2.1.309")
+			d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, p.paste(draft))
+			require.NoError(t, err)
+			require.Equal(t, runtime.NudgeSubmitNotSubmitted, d.Submit)
+			require.Zero(t, p.enters)
 		})
 	})
 	data, err := os.ReadFile("testdata/claude-wrap-lengths.txt")
