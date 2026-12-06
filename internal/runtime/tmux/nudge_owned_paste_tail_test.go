@@ -138,6 +138,47 @@ func TestNudgeOwnedPasteFrames(t *testing.T) {
 
 func TestNudgeOwnedPasteTailRecovery(t *testing.T) {
 	sample := capturedPasteFrames(t)[2]
+	for _, resume := range []bool{false, true} {
+		for _, busy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("resize after swallowed Enter/resume%t/busy%t", resume, busy), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					tm, p, draft := setupPasteFrame(t, sample.Frame, 80, 24, "2.1.309")
+					p.loseEnter = true
+					paste := p.paste(draft)
+					if resume {
+						d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), sample.Message, "first", paste)
+						require.NoError(t, err)
+						require.Equal(t, runtime.NudgeSubmitNotSubmitted, d.Submit)
+						p.enters = 0
+						paste = func(string, string, time.Duration) (int, error) {
+							t.Fatal("retry pasted again")
+							return 0, nil
+						}
+					}
+					rows := readNudgeComposer(sample.Frame, DefaultReadyPromptPrefix, true).rows
+					frame := framedPaste(rows[1:])
+					resized := readNudgeComposer(frame, DefaultReadyPromptPrefix, true).draft
+					run := tm.exec.(*fakeExecutor).fn
+					tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+						if p.draft == resized && slices.Contains(args, "#{pane_width}\t#{pane_height}\t#{alternate_on}\t#{pane_current_command}") {
+							return "80\t22\t1\t2.1.309\n" + frame, nil
+						}
+						out, err := run(args)
+						if p.enters > 0 && p.draft == draft {
+							p.draft, p.busy = resized, busy
+						}
+						return out, err
+					}}
+					d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), sample.Message, "first", paste)
+					require.NoError(t, err)
+					require.Equal(t, runtime.NudgeSubmitNotSubmitted, d.Submit)
+					require.Empty(t, p.submitted)
+					require.Equal(t, runtime.NudgePayloadDigest(sample.Message), p.options[nudgeDraftPayloadOption])
+					require.True(t, strings.HasSuffix(p.options[nudgeDraftShapeOption], ":"+runtime.NudgePayloadDigest(resized)))
+				})
+			})
+		}
+	}
 	for _, scenario := range []string{"same delivery", "earlier delivery", "late rendering", "retry record failure", "unrecognized"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

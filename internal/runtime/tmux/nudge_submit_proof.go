@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -90,8 +91,8 @@ func proveNudgeSubmit(sendSubmit func() error, wake func(), stillInLine func() b
 // line that changed hands says nothing about this nudge (an attachment after
 // a confirmed submit does not revoke it). An unreadable pane reports false as
 // well: the proof fails only on a paste it can see.
-func (t *Tmux) nudgeDraftStillInLine(target, message, prefix, rendering string, requireDetached bool) bool {
-	if rendering == "" {
+func (t *Tmux) nudgeDraftStillInLine(target, message, prefix string, rendering *nudgeRendering, requireDetached bool) bool {
+	if rendering.draft == "" {
 		return false
 	}
 	content, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target),
@@ -106,5 +107,23 @@ func (t *Tmux) nudgeDraftStillInLine(target, message, prefix, rendering string, 
 		return false
 	}
 	reading := readNudgeComposer(content, prefix, true)
-	return reading.observed && reading.draft == rendering
+	if !reading.observed || reading.draft == "" {
+		return false
+	}
+	if reading.draft == rendering.draft {
+		return true
+	}
+	// A clipped paste can reflow while Enter is in flight. Reuse the paste
+	// proof at the current geometry before a retry can act on the new rows.
+	if !rendering.clipped {
+		return false
+	}
+	if _, err := t.matchPastedComposer(context.Background(), target, reading, message, prefix, true); err != nil {
+		if !errors.Is(err, errNudgeRenderingUnrecognized) {
+			log.Printf("tmux nudge: cannot recheck the viewport of %q after the submit: %v", target, err)
+		}
+		return false
+	}
+	rendering.draft = reading.draft
+	return true
 }

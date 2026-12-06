@@ -2891,7 +2891,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	payloadBytes := 0
 	submitted := false
 	renderingRecorded := false
-	var renderedDraft string
+	var rendering nudgeRendering
 	waitForRender := false
 	verifySubmit := false
 	guardOwnedDraft := false
@@ -3061,7 +3061,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			guardOwnedDraft = true
 			resumeDraft = true
 			renderingRecorded = true // the matching owned draft is visible now
-			renderedDraft = draft
+			rendering = nudgeRendering{draft: draft, clipped: clipped}
 			if id, _, err := t.nudgeDraftIdentity(session, target, runtime.NudgePayloadDigest(message)); err != nil {
 				return runtime.NudgeDelivery{}, err
 			} else if id != "" && id != deliveryID {
@@ -3238,11 +3238,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		if waitForRender && !resumeDraft {
 			var renderErr error
 			if guardOwnedDraft && payloadBytes == len(message) {
-				var rendering nudgeRendering
 				rendering, renderErr = t.waitForNudgeDraftRendering(target, message, prefix, lineReadEmpty, lockDeadline)
-				renderedDraft = rendering.draft
 				requireDetached = rendering.clipped
-				renderingRecorded = renderedDraft != ""
+				renderingRecorded = rendering.draft != ""
 				if renderErr != nil {
 					log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, renderErr)
 				}
@@ -3332,7 +3330,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			drained := false
 			if capErr == nil {
 				if waitForRender {
-					drained = renderingRecorded && claudeComposerDrained(lines, message, prefix, renderedDraft)
+					drained = renderingRecorded && claudeComposerDrained(lines, message, prefix, rendering)
 				} else {
 					drained = paneShowsDrainedComposer(lines, message)
 				}
@@ -3350,13 +3348,18 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// unconfirmed, not-submitted is evidence beside a landed paste: the
 		// error comes from the one translation (unconfirmedSubmitError).
 		if waitForRender && renderingRecorded {
+			recordedDraft := rendering.draft
 			stillInLine := func() bool {
-				return !ownershipLost && t.nudgeDraftStillInLine(target, message, prefix, renderedDraft, requireDetached)
+				return !ownershipLost && t.nudgeDraftStillInLine(target, message, prefix, &rendering, requireDetached)
 			}
 			if proveNudgeSubmit(sendSubmit, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
 				submitted = false
 				log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the paste is still in the input line after a second submit", target, runtime.NudgePayloadDigest(message))
-				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, nil
+				var recordErr error
+				if rendering.draft != recordedDraft {
+					recordErr = t.recordResumedNudgeRendering(target, runtime.NudgePayloadDigest(message), rendering.draft, true)
+				}
+				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, recordErr
 			}
 		}
 		return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: submit}, nil
@@ -5123,7 +5126,7 @@ func lastComposerRemainder(lines []string, readyPromptPrefix string) (string, bo
 // claudeComposerDrained checks whether a previously seen paste has left
 // the provider's live composer. A narrow pane can wrap the first row before
 // the 40-rune sample ends, leaving only a prefix of the message on that row.
-func claudeComposerDrained(lines []string, sent, prefix, rendering string) bool {
+func claudeComposerDrained(lines []string, sent, prefix string, rendering nudgeRendering) bool {
 	reading := readNudgeComposer(strings.Join(lines, "\n"), prefix, true)
 	content := reading.draft
 	if !reading.observed || strings.Contains(content, "[Pasted text #") {
@@ -5133,7 +5136,12 @@ func claudeComposerDrained(lines []string, sent, prefix, rendering string) bool 
 	if row == "" {
 		return true
 	}
-	for _, candidate := range []string{rendering, sent} {
+	// A resize can scroll the first visible row of a clipped paste out of
+	// view. Only an observed empty line establishes drain in that case.
+	if rendering.clipped {
+		return false
+	}
+	for _, candidate := range []string{rendering.draft, sent} {
 		draft := firstNRunes(firstNonEmptyLine(candidate), 40)
 		if draft != "" && (strings.Contains(row, draft) || strings.HasPrefix(draft, row)) {
 			return false
