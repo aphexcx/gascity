@@ -722,7 +722,7 @@ export const getV0CityByCityNamePacks = <ThrowOnError extends boolean = false>(o
 /**
  * Add a pack
  *
- * Imports a pack into the city by source (a remote git URL or registry ref), resolving + installing it so its templates compose into the city.
+ * Imports a pack into the city by source (a remote git URL or registry ref), resolving + installing it so its templates compose into the city. Before it writes anything it loads the city with the pack the way the city's reload would; a pack the city would not load is refused with 422 and nothing written, and a lock rebuild that would change another pack, or another import in progress, is refused with 409.
  */
 export const addPack = <ThrowOnError extends boolean = false>(options: Options<AddPackData, ThrowOnError>) => (options.client ?? client).post<AddPackResponses, AddPackErrors, ThrowOnError>({
     url: '/v0/city/{cityName}/packs',

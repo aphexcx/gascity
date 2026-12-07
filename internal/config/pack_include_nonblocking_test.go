@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // lockRepoCacheRoot takes mode on an existing cache root's lock file. Unlike
@@ -51,7 +53,7 @@ func TestResolvePackRefNonBlockingRefusesBusyCache(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := resolvePackRef(ref, cityDir, cityDir, true)
+		_, err := resolvePackRef(fsys.OSFS{}, ref, cityDir, cityDir, true)
 		done <- err
 	}()
 
@@ -90,7 +92,7 @@ func TestResolvePackRefBlockingWaitsOnBusyCache(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := resolvePackRef(ref, cityDir, cityDir, false)
+		_, err := resolvePackRef(fsys.OSFS{}, ref, cityDir, cityDir, false)
 		done <- err
 	}()
 

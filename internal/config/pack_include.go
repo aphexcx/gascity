@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/builtinpacks"
 	"github.com/gastownhall/gascity/internal/cacheexec"
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/fsys"
 	gitutil "github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/remotesource"
 )
@@ -100,7 +101,7 @@ func parseGitHubTreeURL(s string) (source, subpath, ref string) {
 
 // resolvePackRef resolves a pack reference to a local directory.
 // Handles local paths, GitHub tree URLs, and git source//sub#ref URLs.
-func resolvePackRef(ref, declDir, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, error) {
+func resolvePackRef(fs fsys.FS, ref, declDir, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, error) {
 	if isGitHubTreeURL(ref) || isRemoteInclude(ref) {
 		// parseRemoteInclude handles GitHub tree/blob URLs too
 		// (remotesource.Parse short-circuits to ParseGitHubTreeOrBlob),
@@ -125,7 +126,7 @@ func resolvePackRef(ref, declDir, cityRoot string, nonBlocking bool, mode ...Cac
 			lockKeys = append(lockKeys, source)
 		}
 		for _, key := range lockKeys {
-			if cacheDir, ok, err := resolveLockedRemoteImport(key, cityRoot, nonBlocking, mode...); err != nil {
+			if cacheDir, ok, err := resolveLockedRemoteImport(fs, key, cityRoot, nonBlocking, mode...); err != nil {
 				return "", err
 			} else if ok {
 				if subpath != "" {
@@ -154,9 +155,9 @@ type remoteImportLockEntry struct {
 	Commit string `toml:"commit"`
 }
 
-func resolveLockedRemoteImport(source, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, bool, error) {
+func resolveLockedRemoteImport(fs fsys.FS, source, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, bool, error) {
 	lockPath := filepath.Join(cityRoot, "packs.lock")
-	data, err := os.ReadFile(lockPath)
+	data, err := fs.ReadFile(lockPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", false, nil
@@ -325,9 +326,9 @@ func resolveBundledSourceWithoutLock(source, declaredVersion string, nonBlocking
 	return cacheDir, true, nil
 }
 
-func resolveInstalledRemoteImport(source, declaredVersion, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, error) {
+func resolveInstalledRemoteImport(fs fsys.FS, source, declaredVersion, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, error) {
 	lockPath := filepath.Join(cityRoot, "packs.lock")
-	data, err := os.ReadFile(lockPath)
+	data, err := fs.ReadFile(lockPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			if cacheDir, ok, err := resolveBundledSourceWithoutLock(source, declaredVersion, nonBlocking); ok {

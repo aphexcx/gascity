@@ -22,30 +22,42 @@ import (
 func TestHandlePackAdd(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		add  func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error)
+		add  func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error)
 		want int
 	}{
-		{"created", func(_ fsys.FS, _, source, _, version string) (*importsvc.AddResult, error) {
+		{"created", func(_ fsys.FS, _, source, _, version string, _ importsvc.Deps) (*importsvc.AddResult, error) {
 			return &importsvc.AddResult{Name: "review", Source: source, Version: version, GitBacked: true}, nil
 		}, http.StatusCreated},
-		{"already imported -> 409", func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error) {
+		{"already imported -> 409", func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
 			return nil, importsvc.ErrImportExists
 		}, http.StatusConflict},
-		{"invalid source -> 400", func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error) {
+		{"invalid source -> 400", func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
 			return nil, importsvc.ErrInvalidSource
 		}, http.StatusBadRequest},
-		{"name derive failed -> 400", func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error) {
+		{"name derive failed -> 400", func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
 			return nil, importsvc.ErrNameDerive
 		}, http.StatusBadRequest},
-		{"reserved prefix -> 400", func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error) {
+		{"reserved prefix -> 400", func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
 			return nil, importsvc.ErrReservedPrefix
 		}, http.StatusBadRequest},
-		{"version resolve failed -> 502", func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error) {
+		{"version resolve failed -> 502", func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
 			return nil, importsvc.ErrVersionResolveFailed
 		}, http.StatusBadGateway},
-		{"install failed -> 500", func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error) {
+		{"install failed -> 500", func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
 			return nil, importsvc.ErrInstallFailed
 		}, http.StatusInternalServerError},
+		{"already installed at that commit -> 409, not 201", func(_ fsys.FS, _, source, _, version string, _ importsvc.Deps) (*importsvc.AddResult, error) {
+			return &importsvc.AddResult{Name: "review", Source: source, Version: version, GitBacked: true, AlreadyInstalled: true}, nil
+		}, http.StatusConflict},
+		{"city does not load as it is -> 409", func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
+			return nil, fmt.Errorf("%w: %w: parsing city.toml", importsvc.ErrScopeLoad, importsvc.ErrCityNotLoading)
+		}, http.StatusConflict},
+		{"does not load -> 422", func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
+			return nil, importsvc.ErrDoesNotLoad
+		}, http.StatusUnprocessableEntity},
+		{"busy -> 409", func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
+			return nil, importsvc.ErrBusy
+		}, http.StatusConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			orig := packAddImport
@@ -78,7 +90,7 @@ func TestHandlePackAddMapsAuthErrorToCredentialRequiredConflict(t *testing.T) {
 
 	const secret = "ghp_must_not_reach_the_response"
 	orig := packAddImport
-	packAddImport = func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error) {
+	packAddImport = func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
 		return nil, fmt.Errorf("resolving pack version: %w", &gitcred.AuthError{
 			Host:      "github.com",
 			OrgPrefix: "github.com/gascity",
@@ -136,13 +148,13 @@ func TestHandlePackAddMapsAuthErrorToCredentialRequiredConflict(t *testing.T) {
 func TestHandlePackRemove(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		remove func(fsys.FS, string, string) (*importsvc.RemoveResult, error)
+		remove func(fsys.FS, string, string, importsvc.Deps) (*importsvc.RemoveResult, error)
 		want   int
 	}{
-		{"ok", func(_ fsys.FS, _, name string) (*importsvc.RemoveResult, error) {
+		{"ok", func(_ fsys.FS, _, name string, _ importsvc.Deps) (*importsvc.RemoveResult, error) {
 			return &importsvc.RemoveResult{Name: name}, nil
 		}, http.StatusOK},
-		{"not found -> 404", func(fsys.FS, string, string) (*importsvc.RemoveResult, error) {
+		{"not found -> 404", func(fsys.FS, string, string, importsvc.Deps) (*importsvc.RemoveResult, error) {
 			return nil, importsvc.ErrNotFound
 		}, http.StatusNotFound},
 	} {
@@ -176,10 +188,10 @@ func TestPackAddRemoveSerializeThroughConfigWriteLock(t *testing.T) {
 	defer restore()
 
 	origAdd, origRemove := packAddImport, packRemoveImport
-	packAddImport = func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error) {
+	packAddImport = func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
 		return &importsvc.AddResult{Name: "review", Source: "https://github.com/org/repo", GitBacked: true}, nil
 	}
-	packRemoveImport = func(fsys.FS, string, string) (*importsvc.RemoveResult, error) {
+	packRemoveImport = func(fsys.FS, string, string, importsvc.Deps) (*importsvc.RemoveResult, error) {
 		return &importsvc.RemoveResult{Name: "review"}, nil
 	}
 	defer func() { packAddImport, packRemoveImport = origAdd, origRemove }()

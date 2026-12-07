@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -28,13 +29,16 @@ var (
 	// "default-rig:" prefix. Distinct from ErrInvalidSource for the same
 	// CLI-message-parity reason. HTTP: 400.
 	ErrReservedPrefix = errors.New("import name uses reserved prefix")
-	// ErrImportExists means the resolved binding name is already imported in the
-	// target scope (or is owned by a city.toml [imports] override). HTTP: 409.
+	// ErrImportExists means the resolved binding name is already bound in the
+	// target scope (or by a city.toml [imports] override) to another source, or
+	// to the same source at another commit. HTTP: 409.
 	ErrImportExists = errors.New("import already exists")
 	// ErrVersionResolveFailed means version/HEAD resolution for a git-backed
 	// source failed. HTTP: 502 (upstream git probe) or 400 depending on caller.
 	ErrVersionResolveFailed = errors.New("import version resolution failed")
-	// ErrInstallFailed means the lock sync or lockfile write failed. HTTP: 500.
+	// ErrInstallFailed means a local step of the install failed: reading the
+	// import graph, the pre-write cache check, or a manifest or lockfile write
+	// (whose earlier writes are put back). HTTP: 500.
 	ErrInstallFailed = errors.New("import install failed")
 	// ErrNotFound means RemoveImport was asked to remove a binding that is not
 	// present in any scope. HTTP: 404.
@@ -58,6 +62,9 @@ type AddResult struct {
 	// GitBacked reports whether the resolved source is a git source (and thus
 	// has a lock entry); false for plain local path imports.
 	GitBacked bool
+	// AlreadyInstalled reports that the name was already bound to the same
+	// source at the same commit; nothing was written.
+	AlreadyInstalled bool
 }
 
 // RemoveResult reports the binding RemoveImport deleted.
@@ -82,6 +89,35 @@ type Deps struct {
 	// import past the API. Leave nil (the trusted CLI/local path) to allow every
 	// source.
 	SourcePolicy func(source string) error
+
+	// LoadCity composes the city's configuration from fs the way the running
+	// city's reload composes it and returns its load warnings. The add calls it
+	// on the city as it is, as it would be, and as it would be between the
+	// packs.lock write and the table write. Nil uses config.LoadWithIncludes;
+	// a gc binary passes the reload's own loader.
+	LoadCity func(fs fsys.FS, cityPath string) (*config.City, []string, error)
+
+	// PackRuntimes vets pack-declared runtimes against the binary's builtin
+	// runtime names, as the reload does. Nil skips that one check.
+	PackRuntimes func(*config.City) error
+
+	// NoNewWarnings refuses an add whose load carries a warning the city does
+	// not carry today (counted: one more copy of a warning is new). Fatal-kind
+	// warnings refuse with or without it.
+	NoNewWarnings bool
+
+	// LockWait bounds how long an add or remove waits while another one holds
+	// the city. Zero means DefaultLockWait.
+	LockWait time.Duration
+
+	// ValidateCaches checks the cached checkouts a packs.lock names, read
+	// through fs, before the add writes. Nil uses
+	// config.ValidatePresentRemoteCachesFS.
+	ValidateCaches func(fs fsys.FS, cityPath string) error
+
+	// ImportClosure returns the lock sources the new import reaches through a
+	// lock: its own and its nested imports'. Nil walks the cached checkouts.
+	ImportClosure func(cityPath string, imp config.Import, lock *packman.Lockfile) (map[string]struct{}, error)
 
 	// SyncLock, WriteLockfile, ResolveVersion, DefaultConstraint, and
 	// ResolveHeadCommit mirror the packman seams. Leave nil to use the package
@@ -208,9 +244,30 @@ func AddImport(fs fsys.FS, cityPath, source, nameOverride, versionConstraint str
 	return AddImportWith(fs, cityPath, source, nameOverride, versionConstraint, Deps{})
 }
 
-// AddImportWith is AddImport with injectable seams and rig scope.
+// AddImportWith is AddImport with injectable seams and rig scope. It holds the
+// city's import lock for its whole length, composes the city as it would be
+// in memory and loads it as the city's reload would before it writes
+// anything, and writes nothing when that load fails or (with NoNewWarnings)
+// adds a warning. A name already bound to the same source at the same commit
+// returns AlreadyInstalled with nothing written.
 func AddImportWith(fs fsys.FS, cityPath, source, nameOverride, versionConstraint string, deps Deps) (*AddResult, error) {
-	scope, err := loadImportScope(fs, cityPath, deps.Rig)
+	var res *AddResult
+	err := withCityLock(cityPath, deps.lockWait(), func() error {
+		var err error
+		res, err = addImportLocked(fs, cityPath, source, nameOverride, versionConstraint, deps)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func addImportLocked(fs fsys.FS, cityPath, source, nameOverride, versionConstraint string, deps Deps) (*AddResult, error) {
+	// The scope is loaded through an overlay so its save lands in memory: the
+	// add composes every file it would write before it writes any of them.
+	staged := fsys.NewOverlay(fs)
+	scope, err := loadImportScope(staged, cityPath, deps.Rig)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrScopeLoad, err)
 	}
@@ -238,17 +295,12 @@ func AddImportWith(fs fsys.FS, cityPath, source, nameOverride, versionConstraint
 	if strings.HasPrefix(name, "default-rig:") {
 		return nil, fmt.Errorf("import name %q uses reserved prefix \"default-rig:\": %w", name, ErrReservedPrefix)
 	}
-	if _, exists := scope.imports[name]; exists {
-		return nil, fmt.Errorf("%w: import %q already exists", ErrImportExists, name)
+	bound, isBound, err := findBoundImport(fs, cityPath, name, scope)
+	if err != nil {
+		return nil, err
 	}
-	if scope.isRootPackScope() {
-		cityOwned, err := cityRootImportExists(fs, cityPath, name)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrScopeLoad, err)
-		}
-		if cityOwned {
-			return nil, fmt.Errorf("%w: import %q is defined by city.toml [imports], which overrides pack.toml; edit city.toml instead", ErrImportExists, name)
-		}
+	if isBound {
+		return deps.alreadyInstalled(fs, cityPath, name, source, versionConstraint, gitBacked, localHead, bound)
 	}
 
 	version, err := deps.resolveImportVersion(cityPath, source, versionConstraint, gitBacked, localHead)
@@ -256,24 +308,54 @@ func AddImportWith(fs fsys.FS, cityPath, source, nameOverride, versionConstraint
 		return nil, err
 	}
 
-	scope.imports[name] = config.Import{
+	imp := config.Import{
 		Source:  source,
 		Version: version,
 	}
+	scope.imports[name] = imp
 	allImports, err := CollectAllImports(fs, cityPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInstallFailed, err)
 	}
-	allImports[scope.syntheticKey(name)] = scope.imports[name]
+	allImports[scope.syntheticKey(name)] = imp
+	// Read the lock before the sync so a malformed packs.lock fails as the
+	// city's own fault, not as a fetch failure.
+	oldLock, err := packman.ReadLockfile(fs, cityPath)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrScopeLoad, err)
+	}
 	lock, err := deps.syncLock()(cityPath, allImports, packman.InstallResolveIfNeeded)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInstallFailed, err)
+		return nil, fmt.Errorf("%w: %w", ErrFetchFailed, err)
 	}
+	if err := deps.checkOtherPacks(cityPath, imp, oldLock, lock); err != nil {
+		return nil, err
+	}
+
+	// staged: the city as it would be. between: the old tables with the new
+	// lock, the state a watching city can reload between the two writes.
 	if err := scope.save(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInstallFailed, err)
 	}
-	if err := deps.writeLockfile()(fs, cityPath, lock); err != nil {
+	if err := deps.writeLockfile()(staged, cityPath, lock); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInstallFailed, err)
+	}
+	between := fsys.NewOverlay(fs)
+	if err := deps.writeLockfile()(between, cityPath, lock); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInstallFailed, err)
+	}
+	if _, err := fs.Stat(filepath.Join(cityPath, "city.toml")); err == nil {
+		if err := deps.checkCity(fs, staged, between, cityPath); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("%w: %w", ErrScopeLoad, err)
+	}
+	if err := deps.validateCaches()(staged, cityPath); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInstallFailed, err)
+	}
+	if err := commitStaged(fs, cityPath, staged.Pending()); err != nil {
+		return nil, err
 	}
 	return &AddResult{
 		Name:      name,
@@ -294,8 +376,23 @@ func RemoveImport(fs fsys.FS, cityPath, name string) (*RemoveResult, error) {
 	return RemoveImportWith(fs, cityPath, name, Deps{})
 }
 
-// RemoveImportWith is RemoveImport with injectable seams and rig scope.
+// RemoveImportWith is RemoveImport with injectable seams and rig scope. It
+// holds the city's import lock, so a remove and an add at once lose neither
+// change.
 func RemoveImportWith(fs fsys.FS, cityPath, name string, deps Deps) (*RemoveResult, error) {
+	var res *RemoveResult
+	err := withCityLock(cityPath, deps.lockWait(), func() error {
+		var err error
+		res, err = removeImportLocked(fs, cityPath, name, deps)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func removeImportLocked(fs fsys.FS, cityPath, name string, deps Deps) (*RemoveResult, error) {
 	scope, err := loadImportScope(fs, cityPath, deps.Rig)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrScopeLoad, err)

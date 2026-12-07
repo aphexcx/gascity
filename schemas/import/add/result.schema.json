@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gc import add --json result",
+  "description": "The result line of a gc import add that wrote the import (installed) or found it already bound to the same source at the same commit (already-installed). Every other result prints the shared failure envelope with error.code set to its result word: failed, name-taken, does-not-load, changes-other-packs, fetch-failed, busy.",
+  "type": "object",
+  "required": ["schema_version", "ok", "result", "name", "source"],
+  "properties": {
+    "schema_version": { "const": "1" },
+    "ok": { "const": true },
+    "result": {
+      "enum": ["installed", "already-installed"],
+      "description": "installed exits 0; already-installed exits 2 and writes nothing."
+    },
+    "name": { "type": "string", "description": "The [imports.<name>] binding name." },
+    "source": { "type": "string", "description": "The canonical source string the binding holds." },
+    "version": { "type": "string", "description": "The version constraint the binding holds, when it has one." }
+  },
+  "additionalProperties": false
+}

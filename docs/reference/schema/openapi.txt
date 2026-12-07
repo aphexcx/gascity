@@ -40890,7 +40890,7 @@
         "summary": "Get v0 city by city name packs"
       },
       "post": {
-        "description": "Imports a pack into the city by source (a remote git URL or registry ref), resolving + installing it so its templates compose into the city.",
+        "description": "Imports a pack into the city by source (a remote git URL or registry ref), resolving + installing it so its templates compose into the city. Before it writes anything it loads the city with the pack the way the city's reload would; a pack the city would not load is refused with 422 and nothing written, and a lock rebuild that would change another pack, or another import in progress, is refused with 409.",
         "operationId": "add-pack",
         "parameters": [
           {
@@ -41184,6 +41184,21 @@
               }
             },
             "description": "Not Found",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Conflict",
             "headers": {
               "X-GC-Request-Id": {
                 "$ref": "#/components/headers/X-GC-Request-Id"

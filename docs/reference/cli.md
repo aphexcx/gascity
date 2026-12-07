@@ -2231,6 +2231,31 @@ source and optional version.
 The [imports.&lt;name&gt;] table key is the local binding name. Imported package
 names are display/advisory metadata and never become registry identity.
 
+Before it writes anything, add composes the city as it would be with the new
+import, in memory over the city's files, and loads it the way the running
+city's reload does, with strict checking on. It writes nothing when that load
+fails. With --no-new-warnings it also writes nothing when the load carries a
+warning the city does not carry today (counted: one more copy of a warning is
+new; order is not). It holds a lock on the city while it runs, writes
+packs.lock before the import table, and puts back any file it wrote when a
+later write fails.
+
+It ends with one result, each with its own exit code:
+
+- installed (0): the import and its lock entry were written
+- failed (1): any other failure; nothing is left half-written
+- already-installed (2): the name is bound to this source at this commit
+- name-taken (3): the name is bound to another source or commit
+- does-not-load (4): the city would not load cleanly with the pack
+- changes-other-packs (5): the rebuilt packs.lock would change another pack
+- fetch-failed (6): the source could not be resolved or fetched
+- busy (7): another import held the city for 30 seconds
+
+With --json, installed and already-installed print one result line with
+"result" set to the word; every other result prints the shared failure
+envelope with error.code set to the word. gc's own explanation goes to
+standard error.
+
 ```
 gc import add <source> [flags]
 ```
@@ -2248,7 +2273,9 @@ gc import add https://github.com/org/repo/tree/main/packs/review --version '^1.2
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--json` | bool |  | Print one JSON result line |
 | `--name` | string |  | Local binding name override |
+| `--no-new-warnings` | bool |  | Refuse the import when the city's load would carry a warning it does not carry today |
 | `--version` | string |  | Version constraint for git-backed imports |
 
 ## gc import check

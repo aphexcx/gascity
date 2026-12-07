@@ -12,11 +12,13 @@ import (
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/importsvc"
 	"github.com/gastownhall/gascity/internal/packman"
 )
 
 func TestDoImportAddRemoteWritesConfigAndLock(t *testing.T) {
 	clearGCEnv(t)
+	stubImportAddCityLoad(t)
 	dir := t.TempDir()
 	writeCityToml(t, dir, "[workspace]\nname = \"demo\"\n")
 
@@ -76,6 +78,7 @@ func TestDoImportAddRemoteWritesConfigAndLock(t *testing.T) {
 
 func TestDoImportAddPreservesExistingPackTomlContent(t *testing.T) {
 	clearGCEnv(t)
+	stubImportAddCityLoad(t)
 	dir := t.TempDir()
 	writeCityToml(t, dir, "[workspace]\nname = \"demo\"\n")
 	writePackToml(t, dir, `[pack]
@@ -210,6 +213,7 @@ knob = "keep-me"
 
 func TestDoImportAddPreservesRootPackDefaultRigImports(t *testing.T) {
 	clearGCEnv(t)
+	stubImportAddCityLoad(t)
 	dir := t.TempDir()
 	writeCityToml(t, dir, "[workspace]\nname = \"demo\"\n")
 	writePackToml(t, dir, `[pack]
@@ -279,6 +283,7 @@ source = "./packs/gastown"
 
 func TestDoImportAddPreservesQuotedRootPackDefaultRigImportBinding(t *testing.T) {
 	clearGCEnv(t)
+	stubImportAddCityLoad(t)
 	dir := t.TempDir()
 	writeCityToml(t, dir, "[workspace]\nname = \"demo\"\n")
 	writePackToml(t, dir, `[pack]
@@ -326,6 +331,7 @@ source = "./packs/foo"
 
 func TestDoImportAddPreservesRootPackDefaultRigImportOrder(t *testing.T) {
 	clearGCEnv(t)
+	stubImportAddCityLoad(t)
 	dir := t.TempDir()
 	writeCityToml(t, dir, "[workspace]\nname = \"demo\"\n")
 	writePackToml(t, dir, `[pack]
@@ -418,6 +424,7 @@ func TestDoImportAddRejectsRepositoryRefInSource(t *testing.T) {
 
 func TestDoImportAddAcceptsGitHubTreeSource(t *testing.T) {
 	clearGCEnv(t)
+	stubImportAddCityLoad(t)
 	dir := t.TempDir()
 	writeCityToml(t, dir, "[workspace]\nname = \"demo\"\n")
 
@@ -466,6 +473,7 @@ func TestDoImportAddAcceptsGitHubTreeSource(t *testing.T) {
 
 func TestDoImportAddGitHubSubpathWithVersionWritesImport(t *testing.T) {
 	clearGCEnv(t)
+	stubImportAddCityLoad(t)
 	dir := t.TempDir()
 	writeCityToml(t, dir, "[workspace]\nname = \"demo\"\n")
 
@@ -611,8 +619,8 @@ source = "packs/tools"
 
 	var stdout, stderr bytes.Buffer
 	code := doImportAdd(fsys.OSFS{}, dir, "https://example.com/tools.git", "tools", "^1.4", &stdout, &stderr)
-	if code != 1 {
-		t.Fatalf("code = %d, want 1; stderr = %s", code, stderr.String())
+	if code != importAddExitCode(importsvc.OutcomeNameTaken) {
+		t.Fatalf("code = %d, want the name-taken code; stderr = %s", code, stderr.String())
 	}
 	if !strings.Contains(stderr.String(), "city.toml") {
 		t.Fatalf("stderr must point at city.toml ownership:\n%s", stderr.String())
@@ -1728,13 +1736,21 @@ func TestDoImportAddExactLineWhenImportExists(t *testing.T) {
 	dir := t.TempDir()
 	writeCityToml(t, dir, "[workspace]\nname = \"demo\"\n")
 	writePackToml(t, dir, "[pack]\nname = \"demo\"\nschema = 1\n\n[imports.tools]\nsource = \"https://example.com/tools.git\"\nversion = \"^1.4\"\n")
+	// A bound name is already-installed or name-taken by the commit the
+	// request resolves to; this one has no packs.lock entry, so it is taken.
+	prevResolve, prevConstraint := resolveImportVersion, defaultImportConstraint
+	t.Cleanup(func() { resolveImportVersion, defaultImportConstraint = prevResolve, prevConstraint })
+	resolveImportVersion = func(_, _, _ string) (packman.ResolvedVersion, error) {
+		return packman.ResolvedVersion{Version: "1.4.2", Commit: "abc123"}, nil
+	}
+	defaultImportConstraint = func(string) (string, error) { return "^1.4", nil }
 
 	var stdout, stderr bytes.Buffer
 	code := doImportAdd(fsys.OSFS{}, dir, "https://example.com/tools.git", "", "", &stdout, &stderr)
-	if code == 0 {
-		t.Fatal("expected duplicate import add to fail")
+	if code != importAddExitCode(importsvc.OutcomeNameTaken) {
+		t.Fatalf("code = %d, want the name-taken code; stderr = %s", code, stderr.String())
 	}
-	want := "gc import add: import already exists: import \"tools\" already exists\n"
+	want := "gc import add: import already exists: import \"tools\" is bound to https://example.com/tools.git with no packs.lock entry, not at abc123\n"
 	if stderr.String() != want {
 		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
 	}
@@ -1999,6 +2015,7 @@ source = "../packs/local"
 
 func TestDoImportAddWritesRigScopedImportToCityToml(t *testing.T) {
 	clearGCEnv(t)
+	stubImportAddCityLoad(t)
 	dir := t.TempDir()
 	localPack := filepath.Join(dir, "packs", "local")
 	if err := os.MkdirAll(localPack, 0o755); err != nil {
@@ -2965,6 +2982,7 @@ AWS_REGION = "us-west-2"
 
 func TestDoImportAddBareGitHubSourceDefaultsVersion(t *testing.T) {
 	clearGCEnv(t)
+	stubImportAddCityLoad(t)
 	dir := t.TempDir()
 	writeCityToml(t, dir, "[workspace]\nname = \"demo\"\n")
 
@@ -3448,6 +3466,18 @@ schema = 1
 	if _, ok := cfg.Imports["tools"]; !ok {
 		t.Fatalf("imports = %#v, want tools", cfg.Imports)
 	}
+}
+
+// stubImportAddCityLoad stands in for the add's city load in command tests
+// whose network stubs leave no real pack checkouts for a load to read. The
+// load-first gate itself is covered by cmd_import_add_gate_test.go.
+func stubImportAddCityLoad(t *testing.T) {
+	t.Helper()
+	prev := loadImportAddCity
+	loadImportAddCity = func(fsys.FS, string) (*config.City, []string, error) {
+		return &config.City{}, nil, nil
+	}
+	t.Cleanup(func() { loadImportAddCity = prev })
 }
 
 //nolint:unparam // test helper keeps the explicit city.toml payload at call sites.

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // CacheValidationMode selects how a locked remote checkout is validated.
@@ -32,7 +33,13 @@ func quickCacheValidation(modes []CacheValidationMode) bool {
 // without composing the city. Import inspection and repair must also work for
 // incomplete configurations and locks whose checkouts have not been installed.
 func ValidatePresentRemoteCaches(root string) error {
-	data, err := os.ReadFile(filepath.Join(root, "packs.lock"))
+	return ValidatePresentRemoteCachesFS(fsys.OSFS{}, root)
+}
+
+// ValidatePresentRemoteCachesFS is ValidatePresentRemoteCaches reading
+// packs.lock through fs, so a caller can check a lock it has not written yet.
+func ValidatePresentRemoteCachesFS(fs fsys.FS, root string) error {
+	data, err := fs.ReadFile(filepath.Join(root, "packs.lock"))
 	if os.IsNotExist(err) {
 		return nil
 	}

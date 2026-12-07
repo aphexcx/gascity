@@ -3,6 +3,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "importsvc",
     srcs = [
+        "citylock.go",
+        "citylock_unix.go",
+        "citylock_windows.go",
+        "gate.go",
         "importsvc.go",
         "manifest.go",
         "source.go",
@@ -17,13 +21,21 @@ go_library(
         "//internal/packman",
         "//internal/pathutil",
         "//internal/pricing",
+        "//internal/reloadcheck",
         "@com_github_burntsushi_toml//:toml",
-    ],
+    ] + select({
+        "@rules_go//go/platform:windows": [
+            "//internal/citylayout",
+            "@org_golang_x_sys//windows",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 go_test(
     name = "importsvc_test",
     srcs = [
+        "gate_test.go",
         "importsvc_test.go",
         "source_test.go",
         "source_userinfo_test.go",
