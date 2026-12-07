@@ -140,6 +140,64 @@ func TestOverlayNeverRemovesOrRenamesBaseFiles(t *testing.T) {
 	}
 }
 
+// A path absent from both layers answers as the OS would, so a caller that
+// forgives "not there" (the site binding writer removing an empty file) does
+// so through the overlay too. A base file is there: refusing to change it is
+// never a not-exist answer.
+func TestOverlayAnswersNotExistForAPathAbsentFromBothLayers(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.toml")
+	kept := filepath.Join(dir, "keep.toml")
+	writeBaseFile(t, kept, "keep")
+	ov := fsys.NewOverlay(fsys.OSFS{})
+	for name, call := range map[string]func(string) error{
+		"Remove": ov.Remove,
+		"Chmod":  func(p string) error { return ov.Chmod(p, 0o600) },
+		"Rename": func(p string) error { return ov.Rename(p, filepath.Join(dir, "moved.toml")) },
+	} {
+		if err := call(missing); !os.IsNotExist(err) {
+			t.Errorf("%s(absent) = %v, want an error os.IsNotExist accepts", name, err)
+		}
+		if err := call(kept); err == nil || os.IsNotExist(err) {
+			t.Errorf("%s(base file) = %v, want a refusal that is not not-exist", name, err)
+		}
+	}
+}
+
+// Removing a directory the overlay made refuses while it holds a child
+// directory, as it does while it holds a child file.
+func TestOverlayRemoveRefusesADirectoryWithAChildDirectory(t *testing.T) {
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "made")
+	child := filepath.Join(parent, "child")
+	ov := fsys.NewOverlay(fsys.OSFS{})
+	if err := ov.MkdirAll(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ov.Remove(parent); err == nil {
+		t.Fatal("Remove of a directory holding a child directory succeeded")
+	}
+	if info, err := ov.Stat(child); err != nil || !info.IsDir() {
+		t.Fatalf("Stat(child) = %v, %v; want the child directory kept", info, err)
+	}
+}
+
+// A directory the overlay made exists: changing it otherwise than by Remove
+// is refused, never answered as not-exist.
+func TestOverlayRefusesToChangeADirectoryItHolds(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "made")
+	ov := fsys.NewOverlay(fsys.OSFS{})
+	if err := ov.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ov.Chmod(dir, 0o700); err == nil || os.IsNotExist(err) {
+		t.Errorf("Chmod(held directory) = %v, want a refusal that is not not-exist", err)
+	}
+	if err := ov.Rename(dir, dir+"-moved"); err == nil || os.IsNotExist(err) {
+		t.Errorf("Rename(held directory) = %v, want a refusal that is not not-exist", err)
+	}
+}
+
 func TestOverlayRemoveDropsAPendingWrite(t *testing.T) {
 	dir := t.TempDir()
 	ov := fsys.NewOverlay(fsys.OSFS{})

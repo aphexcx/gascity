@@ -43,6 +43,7 @@ go_test(
     ],
     embed = [":importsvc"],
     deps = [
+        "//internal/builtinpacks",
         "//internal/config",
         "//internal/fsys",
         "//internal/git",

@@ -24,10 +24,11 @@ var (
 	// fails, a reload check refuses it, or (with Deps.NoNewWarnings) it adds a
 	// warning the city does not carry today. Nothing is written. HTTP: 422.
 	ErrDoesNotLoad = errors.New("the city does not load with this import")
-	// ErrChangesOtherPacks means the rebuilt packs.lock changes, drops or adds
-	// an entry other than the new import's own, or the state between the
-	// lock write and the table write loads differently from the city today.
-	// Nothing is written. HTTP: 409.
+	// ErrChangesOtherPacks means the rebuilt packs.lock changes or drops an
+	// existing entry, or adds one that is neither the new import's own nor a
+	// bundled pack the city already loads at its canonical pin, or the state
+	// between the lock write and the table write loads differently from the
+	// city today. Nothing is written. HTTP: 409.
 	ErrChangesOtherPacks = errors.New("the import changes other packs")
 	// ErrFetchFailed means resolving or fetching the import's lock closure
 	// failed. HTTP: 502.
@@ -36,8 +37,9 @@ var (
 	// HTTP: 409.
 	ErrBusy = errors.New("another import is in progress for this city")
 	// ErrCityNotLoading means the city does not load as it is, before the
-	// add, so there is no baseline to check the add against. It is wrapped
-	// with ErrScopeLoad. HTTP: 409.
+	// add, or its own files fail a check its reload applies, so there is no
+	// baseline to check the add against: the fault is the city's, not the
+	// import's. It is wrapped with ErrScopeLoad. HTTP: 409.
 	ErrCityNotLoading = errors.New("the city does not load as it is")
 )
 
@@ -128,17 +130,17 @@ func (d Deps) validateCaches() func(fsys.FS, string) error {
 	return defaultValidateCaches
 }
 
-func (d Deps) importClosure() func(string, config.Import, *packman.Lockfile) (map[string]struct{}, error) {
+func (d Deps) importClosure() func(string, map[string]config.Import, *packman.Lockfile) (map[string]struct{}, error) {
 	if d.ImportClosure != nil {
 		return d.ImportClosure
 	}
 	return lockClosureSources
 }
 
-// lockClosureSources is the set of lock sources the import reaches through
-// lock alone: its own source and its nested imports.
-func lockClosureSources(cityPath string, imp config.Import, lock *packman.Lockfile) (map[string]struct{}, error) {
-	closure, err := packman.LockClosure(cityPath, map[string]config.Import{"import": imp}, lock)
+// lockClosureSources is the set of lock sources the imports reach through
+// lock alone: their own sources and their nested imports.
+func lockClosureSources(cityPath string, imports map[string]config.Import, lock *packman.Lockfile) (map[string]struct{}, error) {
+	closure, err := packman.LockClosure(cityPath, imports, lock)
 	if err != nil {
 		return nil, err
 	}
@@ -220,8 +222,12 @@ func (d Deps) alreadyInstalled(fs fsys.FS, cityPath, name, source, versionConstr
 
 // checkOtherPacks refuses a rebuilt lock that changes or drops any existing
 // entry, or adds one outside the new import's own closure: an owner approved
-// one pack, not a re-pin of another.
-func (d Deps) checkOtherPacks(cityPath string, imp config.Import, oldLock, newLock *packman.Lockfile) error {
+// one pack, not a re-pin of another. One added entry is the city's, not the
+// new pack's: a bundled pack an existing import reaches, pinned at its
+// canonical commit. The loader serves exactly that commit when the lock has
+// no entry, so the rebuild fills in what the city already loads. A bundled
+// pack the rebuild pins anywhere else is a re-pin, and refuses.
+func (d Deps) checkOtherPacks(cityPath string, imp config.Import, standing map[string]config.Import, oldLock, newLock *packman.Lockfile) error {
 	var touched []string
 	for source, old := range oldLock.Packs {
 		cur, ok := newLock.Packs[source]
@@ -239,13 +245,20 @@ func (d Deps) checkOtherPacks(cityPath string, imp config.Import, oldLock, newLo
 		}
 	}
 	if len(added) > 0 {
-		closure, err := d.importClosure()(cityPath, imp, newLock)
+		own, err := d.importClosure()(cityPath, map[string]config.Import{"import": imp}, newLock)
 		if err != nil {
 			return fmt.Errorf("%w: reading the import's lock closure: %w", ErrInstallFailed, err)
 		}
+		needed, err := d.importClosure()(cityPath, standing, newLock)
+		if err != nil {
+			return fmt.Errorf("%w: reading the city's lock closure: %w", ErrInstallFailed, err)
+		}
 		for _, source := range added {
-			if _, own := closure[source]; !own {
-				touched = append(touched, "adds "+source)
+			_, isOwn := own[source]
+			_, isNeeded := needed[source]
+			standingBundled := isNeeded && config.IsBundledSourceAtCanonicalPin(source, newLock.Packs[source].Commit)
+			if !isOwn && !standingBundled {
+				touched = append(touched, fmt.Sprintf("adds %s at %s", source, newLock.Packs[source].Commit))
 			}
 		}
 	}
@@ -281,10 +294,21 @@ func sameWarnings(a, b []string) bool {
 // checkCity loads the city as it is, as it would be after the add (staged),
 // and in the state a watching city could reload between the two writes
 // (between: the old tables with the new lock), and refuses what the city's
-// own reload would refuse.
+// own reload would refuse because of the import.
+//
+// It judges what the import changes, not the whole city. A fault the city
+// already has is the city's: a check its own files fail today ends with
+// ErrCityNotLoading, and the load warnings it carries today are not charged
+// to the import. The strict split judges only the warnings a load adds to the
+// city's (counted: one more copy of a warning is added), so a fatal-kind
+// warning the import brings always refuses and one the city carries does not.
+//
+// Every load reads through a staged view, the city as it is included, so a
+// check run inside the process that serves the city adopts nothing from it
+// (see fsys.IsStaged).
 func (d Deps) checkCity(fs, staged, between fsys.FS, cityPath string) error {
 	load := d.loadCity()
-	beforeCfg, beforeWarnings, err := load(fs, cityPath)
+	beforeCfg, beforeWarnings, err := load(fsys.NewOverlay(fs), cityPath)
 	if err != nil {
 		return fmt.Errorf("%w: %w: %w", ErrScopeLoad, ErrCityNotLoading, err)
 	}
@@ -294,25 +318,31 @@ func (d Deps) checkCity(fs, staged, between fsys.FS, cityPath string) error {
 		CityPath:            cityPath,
 		PackRuntimes:        d.PackRuntimes,
 	}
+	// The city as it is, checked as a supervisor's reload checks it: its own
+	// warnings stand, its other checks must pass.
+	asItIs := opts
+	asItIs.Strict = false
+	if err := reloadcheck.Validate(beforeCfg, beforeWarnings, asItIs); err != nil {
+		return fmt.Errorf("%w: %w: %w", ErrScopeLoad, ErrCityNotLoading, err)
+	}
 
 	afterCfg, afterWarnings, err := load(staged, cityPath)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrDoesNotLoad, err)
 	}
-	if err := reloadcheck.Validate(afterCfg, afterWarnings, opts); err != nil {
+	added := newWarnings(beforeWarnings, afterWarnings)
+	if err := reloadcheck.Validate(afterCfg, added, opts); err != nil {
 		return fmt.Errorf("%w: %w", ErrDoesNotLoad, describeStrict(err))
 	}
-	if d.NoNewWarnings {
-		if added := newWarnings(beforeWarnings, afterWarnings); len(added) > 0 {
-			return fmt.Errorf("%w: it adds %d warning(s): %s", ErrDoesNotLoad, len(added), strings.Join(added, "; "))
-		}
+	if d.NoNewWarnings && len(added) > 0 {
+		return fmt.Errorf("%w: it adds %d warning(s): %s", ErrDoesNotLoad, len(added), strings.Join(added, "; "))
 	}
 
 	midCfg, midWarnings, err := load(between, cityPath)
 	if err != nil {
 		return fmt.Errorf("%w: between the packs.lock write and the import table write the city would not load: %w", ErrChangesOtherPacks, err)
 	}
-	if err := reloadcheck.Validate(midCfg, midWarnings, opts); err != nil {
+	if err := reloadcheck.Validate(midCfg, newWarnings(beforeWarnings, midWarnings), opts); err != nil {
 		return fmt.Errorf("%w: between the packs.lock write and the import table write: %w", ErrChangesOtherPacks, describeStrict(err))
 	}
 	if !sameWarnings(beforeWarnings, midWarnings) {
@@ -356,15 +386,24 @@ func commitStaged(fs fsys.FS, cityPath string, pending []fsys.PendingFile) error
 	var written []previous
 	putBack := func() error {
 		var errs []error
+		var kept []string
 		for i := len(written) - 1; i >= 0; i-- {
 			p := written[i]
+			var err error
 			if p.existed {
-				errs = append(errs, fsys.WriteFileAtomic(fs, p.path, p.data, p.mode))
+				err = fsys.WriteFileAtomic(fs, p.path, p.data, p.mode)
 			} else {
-				errs = append(errs, fs.Remove(p.path))
+				err = fs.Remove(p.path)
+			}
+			if err != nil {
+				kept = append(kept, p.path)
+				errs = append(errs, err)
 			}
 		}
-		return errors.Join(errs...)
+		if len(kept) > 0 {
+			return fmt.Errorf("could not put back %s, which keep the add's new contents: %w", strings.Join(kept, ", "), errors.Join(errs...))
+		}
+		return nil
 	}
 	for _, f := range pending {
 		prev := previous{path: f.Path, mode: f.Mode}

@@ -215,8 +215,10 @@ func parseGateJSON(t *testing.T, r gateRun) gateJSON {
 	return out
 }
 
-func serviceTOML(name string) string {
-	return fmt.Sprintf("[[service]]\nname = %q\nkind = \"proxy_process\"\n\n[service.process]\ncommand = [\"true\"]\n", name)
+// serviceTOML declares a service named "svc"; two packs that both carry it
+// collide on the name.
+func serviceTOML() string {
+	return "[[service]]\nname = \"svc\"\nkind = \"proxy_process\"\n\n[service.process]\ncommand = [\"true\"]\n"
 }
 
 // ── TESTS 1: a pack that does not load beside the city's other packs ────────
@@ -224,11 +226,11 @@ func serviceTOML(name string) string {
 func TestImportAddGateRefusesPackWhoseLoadFails(t *testing.T) {
 	f := newGateFixture(t)
 	svcA, _ := f.gitPack("svca", map[string]string{
-		"pack.toml": "[pack]\nname = \"svca\"\nschema = 2\n\n" + serviceTOML("svc"),
+		"pack.toml": "[pack]\nname = \"svca\"\nschema = 2\n\n" + serviceTOML(),
 	})
 	requireGateExit(t, f.add(svcA, "--version", "^1.0"), gateExitInstalled)
 	svcB := f.localPack("svcb", map[string]string{
-		"pack.toml": "[pack]\nname = \"svcb\"\nschema = 2\n\n" + serviceTOML("svc"),
+		"pack.toml": "[pack]\nname = \"svcb\"\nschema = 2\n\n" + serviceTOML(),
 	})
 
 	before := f.snapshot()
@@ -810,5 +812,51 @@ func TestImportAddGateRefusesWhatTheReloadRefuses(t *testing.T) {
 			requireGateExit(t, r, gateExitDoesNotLoad)
 			f.assertUnchanged(before)
 		})
+	}
+}
+
+// installed is final: the add checks the caches its packs.lock names before
+// it writes, and the import command's after-run cache check does not run for
+// it. Here the pre-write check is stubbed to pass a lock whose cache the real
+// check refuses, so an after-run check would turn installed into exit 1 after
+// the result was printed.
+func TestImportAddInstalledIsFinalWithNoAfterRunCacheCheck(t *testing.T) {
+	f := newGateFixture(t)
+	const (
+		source = "https://example.invalid/damaged.git"
+		commit = "0123456789abcdef0123456789abcdef01234567"
+	)
+	f.write(filepath.Join(f.city, "pack.toml"), fmt.Sprintf("[pack]\nname = \"gate\"\nschema = 2\n\n[imports.damaged]\nsource = %q\nversion = \"^1.0\"\n", source))
+	f.write(filepath.Join(f.city, "packs.lock"), fmt.Sprintf("schema = 1\n\n[packs.%q]\nversion = \"1.0.0\"\ncommit = %q\n", source, commit))
+	cacheRoot, err := config.GlobalRepoCacheRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cacheRoot, config.RepoCacheKey(source, commit)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.ValidatePresentRemoteCaches(f.city); err == nil {
+		t.Fatal("fixture: the real cache check accepts the damaged checkout")
+	}
+
+	prevSync, prevLoad, prevCaches := syncImports, loadImportAddCity, validateImportAddCaches
+	t.Cleanup(func() { syncImports, loadImportAddCity, validateImportAddCaches = prevSync, prevLoad, prevCaches })
+	syncImports = func(cityRoot string, _ map[string]config.Import, _ packman.InstallMode) (*packman.Lockfile, error) {
+		return packman.ReadLockfile(fsys.OSFS{}, cityRoot)
+	}
+	loadImportAddCity = func(fsys.FS, string) (*config.City, []string, error) {
+		cfg := &config.City{}
+		cfg.Workspace.Name = "gate"
+		return cfg, nil, nil
+	}
+	validateImportAddCaches = func(fsys.FS, string) error { return nil }
+
+	r := f.add(f.localPack("clean", nil))
+	requireGateExit(t, r, gateExitInstalled)
+	if !strings.Contains(r.stdout, "Added import \"clean\"") {
+		t.Fatalf("stdout does not report the install:\n%s", r)
+	}
+	if strings.TrimSpace(r.stderr) != "" {
+		t.Fatalf("stderr after an install = %q, want nothing", r.stderr)
 	}
 }

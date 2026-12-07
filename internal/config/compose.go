@@ -861,6 +861,15 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 		}
 	}
 
+	// A load through a staged view (fsys.IsStaged) composes a city that is
+	// not on disk: a check of a would-be state, not the city's. It adopts
+	// nothing process-wide, so a refused candidate leaves the execution guard
+	// as it was, and it takes no revision snapshot, which only a configuration
+	// the caller keeps would ever be compared against.
+	if fsys.IsStaged(fs) {
+		return root, prov, nil
+	}
+
 	// Capture revision inputs after all config and pack discovery so callers
 	// can compare the loaded snapshot to future reloads without re-reading
 	// mutable files from disk. Callers that never compute a Revision opt out

@@ -2233,17 +2233,22 @@ names are display/advisory metadata and never become registry identity.
 
 Before it writes anything, add composes the city as it would be with the new
 import, in memory over the city's files, and loads it the way the running
-city's reload does, with strict checking on. It writes nothing when that load
-fails. With --no-new-warnings it also writes nothing when the load carries a
-warning the city does not carry today (counted: one more copy of a warning is
-new; order is not). It holds a lock on the city while it runs, writes
-packs.lock before the import table, and puts back any file it wrote when a
-later write fails.
+city's reload does. It judges what the import changes, not the whole city: it
+writes nothing when that load fails, when a reload check refuses it, or when
+it carries a fatal-kind warning the city does not carry today; a warning the
+city already carries is not charged to the import, and a check the city's own
+files already fail ends with failed. With --no-new-warnings it also writes
+nothing when the load carries any warning the city does not carry today
+(counted: one more copy of a warning is new; order is not). It holds a lock
+on the city while it runs, writes packs.lock before the import table, and
+puts back any file it wrote when a later write fails.
 
 It ends with one result, each with its own exit code:
 
 - installed (0): the import and its lock entry were written
-- failed (1): any other failure; nothing is left half-written
+- failed (1): any other failure, the city's own faults included; files
+  already written are put back, and standard error names any it could not
+  put back
 - already-installed (2): the name is bound to this source at this commit
 - name-taken (3): the name is bound to another source or commit
 - does-not-load (4): the city would not load cleanly with the pack

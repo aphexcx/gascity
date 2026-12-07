@@ -2,7 +2,6 @@ package fsys
 
 import (
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -27,12 +26,23 @@ func IsOSBacked(fsys FS) bool {
 	}
 }
 
+// IsStaged reports whether fsys is a staged view: an [Overlay], whose reads
+// show writes that are not on disk. A load through a staged view composes a
+// state that may never exist, so a loader must adopt nothing process-wide from
+// it (the config loader neither publishes a city's cache scope nor registers
+// checkouts for execution from such a load).
+func IsStaged(fsys FS) bool {
+	_, ok := fsys.(*Overlay)
+	return ok
+}
+
 // Overlay is a file system that reads through to a base and keeps every
 // write in memory. A caller composes a would-be state of a directory (the
 // files a command is about to write) and reads it back through the same
 // interface the loaders use, without touching the base. It never writes,
 // removes, renames or changes the mode of a base file: those calls fail for
-// paths it does not hold. [Overlay.Pending] reports the files it holds.
+// paths it does not hold, with a not-exist error when the base lacks the path
+// too, as the OS would answer. [Overlay.Pending] reports the files it holds.
 //
 // Paths are held by their form with the base's symlinks resolved, so a writer
 // that resolves a link before it writes and a reader that does not see the
@@ -262,7 +272,7 @@ func (o *Overlay) Rename(oldpath, newpath string) error {
 	defer o.mu.Unlock()
 	f, ok := o.files[oldKey]
 	if !ok {
-		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: fmt.Errorf("overlay holds no file at %s", oldpath)}
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: o.notHeldLocked(oldKey)}
 	}
 	if !o.isDirLocked(filepath.Dir(newKey)) {
 		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: os.ErrNotExist}
@@ -286,16 +296,50 @@ func (o *Overlay) Remove(name string) error {
 		return nil
 	}
 	if _, ok := o.dirs[k]; ok {
-		prefix := k + string(filepath.Separator)
-		for path := range o.files {
-			if strings.HasPrefix(path, prefix) {
-				return overlayPathError("remove", name, errors.New("directory not empty"))
-			}
+		if o.holdsUnderLocked(k) {
+			return overlayPathError("remove", name, errors.New("directory not empty"))
 		}
 		delete(o.dirs, k)
 		return nil
 	}
-	return overlayPathError("remove", name, errors.New("overlay holds no such file"))
+	return overlayPathError("remove", name, o.notHeldLocked(k))
+}
+
+// holdsUnderLocked reports whether the overlay holds a file or a directory
+// below the directory k.
+func (o *Overlay) holdsUnderLocked(k string) bool {
+	prefix := k + string(filepath.Separator)
+	for path := range o.files {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	for path := range o.dirs {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// Causes of a refused change to a path the overlay holds no file at.
+var (
+	errBaseUnchanged = errors.New("the overlay never changes a file of its base")
+	errHeldDirectory = errors.New("the overlay changes no directory it holds but by Remove")
+)
+
+// notHeldLocked is the cause of a refused change to the resolved path k,
+// where the overlay holds no file: errHeldDirectory for a directory it made,
+// not-exist when the base lacks k too, as the OS would answer, and
+// errBaseUnchanged when the base has it.
+func (o *Overlay) notHeldLocked(k string) error {
+	if _, ok := o.dirs[k]; ok {
+		return errHeldDirectory
+	}
+	if _, err := o.base.Lstat(k); os.IsNotExist(err) {
+		return os.ErrNotExist
+	}
+	return errBaseUnchanged
 }
 
 // Chmod changes the mode of a file the overlay holds.
@@ -305,7 +349,7 @@ func (o *Overlay) Chmod(name string, mode os.FileMode) error {
 	defer o.mu.Unlock()
 	f, ok := o.files[k]
 	if !ok {
-		return overlayPathError("chmod", name, errors.New("overlay holds no such file"))
+		return overlayPathError("chmod", name, o.notHeldLocked(k))
 	}
 	f.mode = mode.Perm()
 	o.files[k] = f

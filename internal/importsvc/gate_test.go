@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/builtinpacks"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/packman"
@@ -182,16 +183,43 @@ func TestAddImportRefusesAWorkspaceNameChange(t *testing.T) {
 	city.unchanged(before)
 }
 
+// The add hands its PackRuntimes to the check. A runtime the import brings
+// refuses it as does-not-load; one the city's own files already declare is the
+// city's fault and ends with ErrCityNotLoading (failed), not charged to it.
 func TestAddImportPassesPackRuntimesToTheCheck(t *testing.T) {
-	city := newGateCity(t)
-	deps := gateDeps(t, func(map[string]config.Import, map[string]packman.LockedPack) []string { return nil })
-	deps.PackRuntimes = func(*config.City) error { return errors.New("runtime \"tmux\" collides with a builtin") }
-	before := city.snapshot()
-	_, err := AddImportWith(fsys.OSFS{}, city.dir, toolsSource, "", "", deps)
-	if !errors.Is(err, ErrDoesNotLoad) {
-		t.Fatalf("err = %v, want ErrDoesNotLoad", err)
+	for _, tc := range []struct {
+		name    string
+		refuses func(cfg *config.City) bool
+		want    error
+	}{
+		{name: "the import's", refuses: func(cfg *config.City) bool { _, ok := cfg.Imports["tools"]; return ok }, want: ErrDoesNotLoad},
+		{name: "the city's own", refuses: func(*config.City) bool { return true }, want: ErrCityNotLoading},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := newGateCity(t)
+			deps := stubDeps(t)
+			deps.LoadCity = func(fs fsys.FS, cityPath string) (*config.City, []string, error) {
+				cfg := &config.City{Imports: declaredImports(t, fs, cityPath)}
+				cfg.Workspace.Name = "demo"
+				return cfg, nil, nil
+			}
+			deps.PackRuntimes = func(cfg *config.City) error {
+				if tc.refuses(cfg) {
+					return errors.New("runtime \"tmux\" collides with a builtin")
+				}
+				return nil
+			}
+			before := city.snapshot()
+			res, err := AddImportWith(fsys.OSFS{}, city.dir, toolsSource, "", "", deps)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			if errors.Is(tc.want, ErrCityNotLoading) && Outcome(res, err) != OutcomeFailed {
+				t.Fatalf("Outcome = %s, want %s", Outcome(res, err), OutcomeFailed)
+			}
+			city.unchanged(before)
+		})
 	}
-	city.unchanged(before)
 }
 
 func TestAddImportDefaultLoaderLoadsTheCity(t *testing.T) {
@@ -264,7 +292,7 @@ func TestAddImportRefusesALockRebuildThatTouchesAnotherEntry(t *testing.T) {
 				return &packman.Lockfile{Schema: packman.LockfileSchema, Packs: tc.rebuilt}, nil
 			}
 			// The new import's own closure is the lock entry for its source.
-			deps.ImportClosure = func(string, config.Import, *packman.Lockfile) (map[string]struct{}, error) {
+			deps.ImportClosure = func(string, map[string]config.Import, *packman.Lockfile) (map[string]struct{}, error) {
 				return map[string]struct{}{toolsSource: {}}, nil
 			}
 			before := city.snapshot()
@@ -460,5 +488,171 @@ func TestAddImportInAPackRootCreatesNoRuntimeDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".gc")); !os.IsNotExist(err) {
 		t.Fatalf("the add created %s (stat err = %v)", filepath.Join(dir, ".gc"), err)
+	}
+}
+
+// The write order on a city reached by its own path (no link in it): packs.lock
+// is written before the import table, for a root add (pack.toml) and a
+// rig-scoped add (city.toml).
+func TestAddImportWritesTheLockBeforeTheTable(t *testing.T) {
+	for _, tc := range []struct {
+		name, rig, table string
+	}{
+		{name: "root", table: "pack.toml"},
+		{name: "rig", rig: "r", table: "city.toml"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "city.toml"), "[workspace]\nname = \"demo\"\n\n[[rigs]]\nname = \"r\"\n")
+			writeFile(t, filepath.Join(dir, "pack.toml"), "[pack]\nname = \"demo\"\nschema = 1\n")
+			writeFileMkdir(t, filepath.Join(dir, ".gc", "site.toml"), "workspace_name = \"demo\"\n\n[[rig]]\nname = \"r\"\npath = \"./r\"\n")
+			if err := os.MkdirAll(filepath.Join(dir, "r"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			deps := stubDeps(t)
+			deps.Rig = tc.rig
+			var renamed []string
+			if _, err := AddImportWith(recordingFS{renamed: &renamed}, dir, toolsSource, "", "", deps); err != nil {
+				t.Fatalf("AddImportWith: %v", err)
+			}
+			lockAt, tableAt := -1, -1
+			for i, name := range renamed {
+				switch name {
+				case "packs.lock":
+					lockAt = i
+				case tc.table:
+					tableAt = i
+				}
+			}
+			if lockAt < 0 || tableAt < 0 || lockAt > tableAt {
+				t.Fatalf("write order = %v, want packs.lock before %s", renamed, tc.table)
+			}
+		})
+	}
+}
+
+// sourcesClosure is an ImportClosure stub with no nested imports: each import
+// reaches its own source.
+func sourcesClosure(_ string, imports map[string]config.Import, _ *packman.Lockfile) (map[string]struct{}, error) {
+	out := make(map[string]struct{}, len(imports))
+	for _, imp := range imports {
+		out[imp.Source] = struct{}{}
+	}
+	return out, nil
+}
+
+// A bundled pack the city imports with no packs.lock entry loads at its
+// canonical pin. A rebuild that pins it there fills in what the city already
+// loads, and the add installs; a rebuild that pins it anywhere else re-pins
+// another pack, and the add refuses with nothing written.
+func TestAddImportFillsAStandingBundledEntryOnlyAtItsCanonicalPin(t *testing.T) {
+	core, ok := builtinpacks.Source("core")
+	if !ok {
+		t.Fatal("no bundled core source")
+	}
+	canonical := strings.TrimPrefix(config.BundledSourcePinnedVersion(core), "sha:")
+	for _, tc := range []struct {
+		name   string
+		commit string
+		want   error
+	}{
+		{name: "canonical pin", commit: canonical},
+		{name: "another commit", commit: "0123456789abcdef0123456789abcdef01234567", want: ErrChangesOtherPacks},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := newGateCity(t)
+			writeFile(t, filepath.Join(city.dir, "pack.toml"), "[pack]\nname = \"demo\"\nschema = 1\n\n[imports.core]\nsource = \""+core+"\"\n")
+			deps := gateDeps(t, func(map[string]config.Import, map[string]packman.LockedPack) []string { return nil })
+			deps.SyncLock = func(string, map[string]config.Import, packman.InstallMode) (*packman.Lockfile, error) {
+				return &packman.Lockfile{Schema: packman.LockfileSchema, Packs: map[string]packman.LockedPack{
+					toolsSource: {Version: "1.4.2", Commit: toolsCommit},
+					core:        {Version: "sha:" + tc.commit, Commit: tc.commit},
+				}}, nil
+			}
+			deps.ImportClosure = sourcesClosure
+			before := city.snapshot()
+			_, err := AddImportWith(fsys.OSFS{}, city.dir, toolsSource, "", "", deps)
+			if tc.want == nil {
+				if err != nil {
+					t.Fatalf("AddImportWith: %v", err)
+				}
+				if got := lockSources(t, fsys.OSFS{}, city.dir)[core].Commit; got != canonical {
+					t.Fatalf("core lock entry commit = %q, want the canonical pin %q", got, canonical)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), "adds "+core+" at "+tc.commit) {
+				t.Fatalf("err = %v, want %v naming the re-pinned bundled entry", err, tc.want)
+			}
+			city.unchanged(before)
+		})
+	}
+}
+
+// Every read the add makes of a would-be state goes through a staged view
+// (fsys.IsStaged): the three loads (the city as it is included) and the
+// pre-write cache check. A loader adopts nothing process-wide from such a read.
+func TestAddImportReadsEveryTrialThroughAStagedView(t *testing.T) {
+	city := newGateCity(t)
+	deps := stubDeps(t)
+	var loads, staged int
+	deps.LoadCity = func(fs fsys.FS, _ string) (*config.City, []string, error) {
+		loads++
+		if fsys.IsStaged(fs) {
+			staged++
+		}
+		cfg := &config.City{}
+		cfg.Workspace.Name = "demo"
+		return cfg, nil, nil
+	}
+	cacheCheckStaged := false
+	deps.ValidateCaches = func(fs fsys.FS, _ string) error {
+		cacheCheckStaged = fsys.IsStaged(fs)
+		return nil
+	}
+	if _, err := AddImportWith(fsys.OSFS{}, city.dir, toolsSource, "", "", deps); err != nil {
+		t.Fatalf("AddImportWith: %v", err)
+	}
+	if loads != 3 || staged != 3 {
+		t.Fatalf("loads = %d, through a staged view = %d; want 3 and 3", loads, staged)
+	}
+	if !cacheCheckStaged {
+		t.Fatal("the pre-write cache check did not read through a staged view")
+	}
+}
+
+// failingPutBackFS fails the import table's write, then the put-back of
+// packs.lock: the add ends failed and names the file it could not put back.
+type failingPutBackFS struct {
+	fsys.OSFS
+	lockRenames *int
+}
+
+func (f failingPutBackFS) Rename(oldpath, newpath string) error {
+	switch filepath.Base(newpath) {
+	case "pack.toml":
+		return errors.New("injected table write failure")
+	case "packs.lock":
+		*f.lockRenames++
+		if *f.lockRenames > 1 {
+			return errors.New("injected put-back failure")
+		}
+	}
+	return os.Rename(oldpath, newpath)
+}
+
+func TestAddImportNamesTheFilesItCouldNotPutBack(t *testing.T) {
+	city := newGateCity(t)
+	writeFile(t, filepath.Join(city.dir, "packs.lock"), "schema = 1\n")
+	lockRenames := 0
+	_, err := AddImportWith(failingPutBackFS{lockRenames: &lockRenames}, city.dir, toolsSource, "", "", stubDeps(t))
+	if !errors.Is(err, ErrInstallFailed) {
+		t.Fatalf("err = %v, want ErrInstallFailed", err)
+	}
+	if !strings.Contains(err.Error(), "could not put back") || !strings.Contains(err.Error(), packman.LockfileName) {
+		t.Fatalf("err = %v, want it to name packs.lock as not put back", err)
 	}
 }

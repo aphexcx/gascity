@@ -38,6 +38,8 @@ func ValidatePresentRemoteCaches(root string) error {
 
 // ValidatePresentRemoteCachesFS is ValidatePresentRemoteCaches reading
 // packs.lock through fs, so a caller can check a lock it has not written yet.
+// Through a staged view (fsys.IsStaged) it registers no checkout for
+// execution.
 func ValidatePresentRemoteCachesFS(fs fsys.FS, root string) error {
 	data, err := fs.ReadFile(filepath.Join(root, "packs.lock"))
 	if os.IsNotExist(err) {
@@ -68,7 +70,7 @@ func ValidatePresentRemoteCachesFS(fs fsys.FS, root string) error {
 		if _, err := os.Stat(cacheDir); os.IsNotExist(err) {
 			continue
 		}
-		if err := validateInstalledRemoteCacheLocked(source, cacheRoot, cacheDir, commit, false, CacheValidationInspect); err != nil {
+		if err := cacheValidatorFor(fs)(source, cacheRoot, cacheDir, commit, false, CacheValidationInspect); err != nil {
 			return err
 		}
 	}

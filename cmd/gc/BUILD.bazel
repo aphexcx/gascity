@@ -902,6 +902,7 @@ go_test(
         "cmd_hook_visibility_test.go",
         "cmd_import_add_gate_test.go",
         "cmd_import_add_load_test.go",
+        "cmd_import_add_standing_test.go",
         "cmd_import_credential_test.go",
         "cmd_import_hint_test.go",
         "cmd_import_prune_test.go",

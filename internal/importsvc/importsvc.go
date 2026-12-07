@@ -3,6 +3,7 @@ package importsvc
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,8 +103,8 @@ type Deps struct {
 	PackRuntimes func(*config.City) error
 
 	// NoNewWarnings refuses an add whose load carries a warning the city does
-	// not carry today (counted: one more copy of a warning is new). Fatal-kind
-	// warnings refuse with or without it.
+	// not carry today (counted: one more copy of a warning is new). A
+	// fatal-kind warning the import adds refuses with or without it.
 	NoNewWarnings bool
 
 	// LockWait bounds how long an add or remove waits while another one holds
@@ -115,9 +116,10 @@ type Deps struct {
 	// config.ValidatePresentRemoteCachesFS.
 	ValidateCaches func(fs fsys.FS, cityPath string) error
 
-	// ImportClosure returns the lock sources the new import reaches through a
-	// lock: its own and its nested imports'. Nil walks the cached checkouts.
-	ImportClosure func(cityPath string, imp config.Import, lock *packman.Lockfile) (map[string]struct{}, error)
+	// ImportClosure returns the lock sources the imports reach through a
+	// lock: their own and their nested imports'. Nil walks the cached
+	// checkouts.
+	ImportClosure func(cityPath string, imports map[string]config.Import, lock *packman.Lockfile) (map[string]struct{}, error)
 
 	// SyncLock, WriteLockfile, ResolveVersion, DefaultConstraint, and
 	// ResolveHeadCommit mirror the packman seams. Leave nil to use the package
@@ -247,9 +249,12 @@ func AddImport(fs fsys.FS, cityPath, source, nameOverride, versionConstraint str
 // AddImportWith is AddImport with injectable seams and rig scope. It holds the
 // city's import lock for its whole length, composes the city as it would be
 // in memory and loads it as the city's reload would before it writes
-// anything, and writes nothing when that load fails or (with NoNewWarnings)
-// adds a warning. A name already bound to the same source at the same commit
-// returns AlreadyInstalled with nothing written.
+// anything, and writes nothing when that load fails or adds a fatal-kind
+// warning (with NoNewWarnings, any warning). It judges what the import
+// changes: a fault the city already has is not charged to it, and a check
+// the city's own files fail ends with ErrCityNotLoading. A name already bound
+// to the same source at the same commit returns AlreadyInstalled with nothing
+// written.
 func AddImportWith(fs fsys.FS, cityPath, source, nameOverride, versionConstraint string, deps Deps) (*AddResult, error) {
 	var res *AddResult
 	err := withCityLock(cityPath, deps.lockWait(), func() error {
@@ -317,6 +322,7 @@ func addImportLocked(fs fsys.FS, cityPath, source, nameOverride, versionConstrai
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInstallFailed, err)
 	}
+	standing := maps.Clone(allImports)
 	allImports[scope.syntheticKey(name)] = imp
 	// Read the lock before the sync so a malformed packs.lock fails as the
 	// city's own fault, not as a fetch failure.
@@ -328,7 +334,7 @@ func addImportLocked(fs fsys.FS, cityPath, source, nameOverride, versionConstrai
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrFetchFailed, err)
 	}
-	if err := deps.checkOtherPacks(cityPath, imp, oldLock, lock); err != nil {
+	if err := deps.checkOtherPacks(cityPath, imp, standing, oldLock, lock); err != nil {
 		return nil, err
 	}
 

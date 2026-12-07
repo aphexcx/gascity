@@ -40,9 +40,11 @@ func (e *StrictWarningsError) Error() string {
 	return fmt.Sprintf("strict mode: %d collision warning(s)", len(e.Fatal))
 }
 
-// Validate runs the reload's checks on cfg, composed with warnings: the strict
-// split (when opts.Strict), agents, services, webhooks, service runtime
-// support, pack runtimes, and the workspace-name refusal. The first failure is
+// Validate runs the reload's checks on cfg: the strict split (when
+// opts.Strict) over warnings, then agents, services, webhooks, service runtime
+// support, pack runtimes, and the workspace-name refusal. warnings are the
+// load warnings the strict split judges: all of a load's, or, for a caller
+// that judges a change, only those the change adds. The first failure is
 // returned; a strict refusal is a *StrictWarningsError.
 func Validate(cfg *config.City, warnings []string, opts Options) error {
 	if opts.Strict {

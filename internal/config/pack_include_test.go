@@ -460,7 +460,7 @@ func TestResolveBundledSourceWithoutLockHitsFastPathOnPreMaterializedCache(t *te
 		t.Fatalf("MaterializeSyntheticRepo: %v", err)
 	}
 
-	got, ok, err := resolveBundledSourceWithoutLock(source, "", false)
+	got, ok, err := resolveBundledSourceWithoutLock(source, "", false, true)
 	if err != nil {
 		t.Fatalf("resolveBundledSourceWithoutLock: %v", err)
 	}
