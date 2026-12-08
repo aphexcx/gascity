@@ -1821,16 +1821,20 @@ func TestPrepareStartCandidate_GeneratesMissingSessionKeyBeforeWake(t *testing.T
 		t.Fatalf("prepareStartCandidate: %v", err)
 	}
 
-	stored, err := store.Get(session.ID)
-	if err != nil {
-		t.Fatalf("store.Get: %v", err)
-	}
-	sessionKey := stored.Metadata["session_key"]
+	sessionKey := prepared.sessionKeyPrepared
 	if sessionKey == "" {
 		t.Fatal("session_key should be generated before wake")
 	}
 	if !strings.Contains(prepared.cfg.Command, "--session-id "+sessionKey) {
 		t.Fatalf("prepared.cfg.Command = %q, want --session-id %s", prepared.cfg.Command, sessionKey)
+	}
+	// The key reaches the bead with the launch that carries it.
+	if result := runSingleStart(t, runtime.NewFake(), store, prepared); result.err != nil {
+		t.Fatalf("start: %v", result.err)
+	}
+	stored, err := store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("store.Get: %v", err)
 	}
 	if stored.Metadata["session_key"] != sessionKey {
 		t.Fatalf("stored session_key = %q, want %q", stored.Metadata["session_key"], sessionKey)

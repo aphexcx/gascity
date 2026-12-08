@@ -15,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
@@ -461,13 +462,14 @@ func relaunchWithStaleKeyEnv(t *testing.T, priorKey string) (*reconcilerTestEnv,
 	}
 }
 
-func callLaunchDriftRelaunch(env *reconcilerTestEnv, tp TemplateParams, session beads.Bead, hashes [4]string) bool {
-	relaunched, _ := relaunchAgentForLaunchDrift(
-		context.Background(), env.sp, sessionFrontDoor(env.store), env.sessionInfo(session.ID), "worker",
+// callLaunchDriftRelaunch runs the relaunch from snapshot, the session as the
+// reconciler last read it.
+func callLaunchDriftRelaunch(env *reconcilerTestEnv, tp TemplateParams, snapshot sessionpkg.Info, hashes [4]string) (bool, map[string]string) {
+	return relaunchAgentForLaunchDrift(
+		context.Background(), env.sp, sessionFrontDoor(env.store), snapshot, "worker",
 		tp, "", env.cfg, env.store, hashes[0], hashes[1], hashes[2], hashes[3],
 		[]string{"Command"}, env.rec, nil, &env.stdout, &env.stderr,
 	)
-	return relaunched
 }
 
 // TestLaunchDriftRelaunchStoresTheKeyItsCommandCarries is a control for the
@@ -478,7 +480,7 @@ func TestLaunchDriftRelaunchStoresTheKeyItsCommandCarries(t *testing.T) {
 	const priorKey = "00000000-0000-4000-8000-0000000000d1"
 	env, tp, session, hashes := relaunchWithStaleKeyEnv(t, priorKey)
 
-	if !callLaunchDriftRelaunch(env, tp, session, hashes) {
+	if relaunched, _ := callLaunchDriftRelaunch(env, tp, env.sessionInfo(session.ID), hashes); !relaunched {
 		t.Fatalf("relaunched = false, want true; stderr=%s", env.stderr.String())
 	}
 	rc := env.sp.LastRelaunchConfig("worker")
@@ -505,10 +507,39 @@ func TestLaunchDriftRelaunchThatFailsLeavesNoKeyItCarried(t *testing.T) {
 	env, tp, session, hashes := relaunchWithStaleKeyEnv(t, priorKey)
 	env.sp.RelaunchErrors["worker"] = errors.New("warm box vanished")
 
-	if callLaunchDriftRelaunch(env, tp, session, hashes) {
+	if relaunched, _ := callLaunchDriftRelaunch(env, tp, env.sessionInfo(session.ID), hashes); relaunched {
 		t.Fatalf("relaunched = true, want false for a failed relaunch; stderr=%s", env.stderr.String())
 	}
 	if got := env.sessionInfo(session.ID).SessionKey; got != priorKey {
 		t.Fatalf("session_key = %q after a failed relaunch, want the key the bead held before prepare (%q)", got, priorKey)
+	}
+}
+
+// TestLaunchDriftRelaunchAbortLeavesAKeyItDidNotStore: a relaunch decided from
+// a snapshot that shows no key generates one, so it is refused as a
+// speculative resume and falls back to the full restart. That generated key
+// never reached the bead; a key another writer stored there after the
+// snapshot (a launch that stored its own key) must survive the fallback, which
+// still clears the stale baseline.
+func TestLaunchDriftRelaunchAbortLeavesAKeyItDidNotStore(t *testing.T) {
+	env, tp, session, hashes := relaunchWithStaleKeyEnv(t, "")
+	snapshot := env.sessionInfo(session.ID)
+	if err := env.store.SetMetadata(session.ID, "session_key", keyOtherWriterStored); err != nil {
+		t.Fatalf("storing the other writer's key: %v", err)
+	}
+
+	relaunched, fold := callLaunchDriftRelaunch(env, tp, snapshot, hashes)
+	if relaunched {
+		t.Fatalf("relaunched = true, want false for a speculative resume key; stderr=%s", env.stderr.String())
+	}
+	after := env.sessionInfo(session.ID)
+	if after.SessionKey != keyOtherWriterStored {
+		t.Fatalf("session_key = %q after the fallback, want the key another writer stored (%q)", after.SessionKey, keyOtherWriterStored)
+	}
+	if after.StartedConfigHash != "" {
+		t.Fatalf("started_config_hash = %q, want cleared for the fresh full restart", after.StartedConfigHash)
+	}
+	if got, present := fold["started_config_hash"]; !present || got != "" {
+		t.Fatalf("abort fold started_config_hash = %q (present=%v), want cleared", got, present)
 	}
 }

@@ -7171,23 +7171,31 @@ func relaunchAgentForLaunchDrift(
 //
 // When the bead carried no session_key before preparation,
 // buildPreparedStartWithWorkDirResolver minted one so it could build the
-// relaunch command; the caller passes an info carrying it, though it reaches
-// the store only at the relaunch itself. That key names a conversation the
-// aborted relaunch never created. Left in place,
-// resetConfiguredNamedSessionForConfigDrift would see a non-empty session_key
-// plus the stale started_config_hash and PRESERVE both, so the next start would
-// --resume a phantom conversation instead of doing the fresh restart the fallback
-// is meant to provide. Clear the speculative key exactly as buildPreparedStart's
-// own stale-resume guard does (session_key + started_config_hash +
-// continuation_reset_pending, persisted to the store and folded onto the local
-// Info), whose pendingCreateResidueFold below then carries the cleared
-// started_config_hash onto the caller's snapshot.
+// relaunch command; the caller passes an info carrying it. That key names a
+// conversation the aborted relaunch never created, and it never reached the
+// bead: prepare stores no key it generates, and the relaunch stores it only
+// when it relaunches. The fallback must still be the fresh restart it is meant
+// to be, so clear the rest of what buildPreparedStart's own stale-resume guard
+// clears (started_config_hash + continuation_reset_pending + the priming
+// markers, persisted to the store and folded onto the local Info), whose
+// pendingCreateResidueFold below then carries the cleared started_config_hash
+// onto the caller's snapshot. The bead's session_key is not written: any key
+// there was stored by another writer after this snapshot.
 //
 // When a real resume key predated preparation, leave it untouched so the fallback
 // resumes the prior conversation (the intended preserve-resume path).
 func relaunchAbortResidueFold(info sessionpkg.Info, sessFront *sessionpkg.Store, hadResumeKeyBeforePrepare bool) map[string]string {
 	if !hadResumeKeyBeforePrepare && strings.TrimSpace(info.SessionKey) != "" {
-		info = info.ApplyPatch(clearStaleResumeKeyMetadata(info.ID, sessFront))
+		// The patch alone (no handle, no store): the speculative key never
+		// reached the bead, so the session_key there is another writer's (a
+		// launch that stored its own key since this snapshot) and is left alone.
+		patch := clearStaleResumeKeyMetadata("", nil)
+		delete(patch, "session_key")
+		if sessFront != nil && strings.TrimSpace(info.ID) != "" {
+			_ = sessFront.ApplyPatch(info.ID, patch)
+			recordLegacyCompareWrites(info.ID, "clearStaleResumeKeyMetadata", patch)
+		}
+		info = info.ApplyPatch(patch)
 	}
 	return pendingCreateResidueFold(info)
 }
