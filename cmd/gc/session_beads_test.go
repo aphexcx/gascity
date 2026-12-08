@@ -5149,7 +5149,6 @@ func TestSyncSessionBeads_ProjectsSessionIDFlag(t *testing.T) {
 	cs := &countingStore{Store: store}
 	clk := &clock.Fake{Time: time.Date(2026, 8, 23, 12, 0, 0, 0, time.UTC)}
 	sp := runtime.NewFake()
-	_ = sp.Start(context.TODO(), "worker", runtime.Config{Command: "claude --dangerously-skip-permissions"})
 
 	claudeCmd := "claude --dangerously-skip-permissions"
 	ds := map[string]TemplateParams{
@@ -5166,8 +5165,11 @@ func TestSyncSessionBeads_ProjectsSessionIDFlag(t *testing.T) {
 	var stderr bytes.Buffer
 
 	// Tick 1 (create path): a keyed provider stamps session_id_flag at creation,
-	// alongside the generated session_key.
+	// alongside the generated session_key. The runtime is not up yet: a bead
+	// created over a running runtime gets no key, since that process was never
+	// launched with one.
 	syncSessionBeads("", cs, ds, sp, allConfiguredDS(ds), nil, clk, &stderr, false)
+	_ = sp.Start(context.TODO(), "worker", runtime.Config{Command: claudeCmd})
 	beads1 := allSessionBeads(t, cs)
 	if len(beads1) != 1 {
 		t.Fatalf("expected 1 bead after tick 1, got %d", len(beads1))

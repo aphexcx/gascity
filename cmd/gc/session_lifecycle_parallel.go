@@ -238,6 +238,13 @@ type preparedStart struct {
 	launchHash             string
 	startupContentPrevious string
 	startupContentPrepared bool
+	// sessionKeyPrevious is the session_key the bead held before prepare's
+	// stale-resume clear and key mint; sessionKeyPrepared is the key prepare
+	// left on the bead for the launch. They differ only when prepare wrote the
+	// key. A start that ends up adopting a runtime it did not launch handed that
+	// key to no process, so restoreReusedSessionKey puts sessionKeyPrevious back.
+	sessionKeyPrevious string
+	sessionKeyPrepared string
 	// promptDelivered reports whether a delivery mechanism was selected for
 	// THIS incarnation's rendered startup prompt (S19 confirmation signal 1)
 	// — a pure routing decision, not I/O: it means delivery was
@@ -1156,6 +1163,7 @@ func buildPreparedStartWithWorkDirResolver(
 	// transcriptState carries the same probe result forward to the firstStart
 	// classification below, so the disk is read once per launch.
 	transcriptState := sessTranscriptUnknown
+	sessionKeyPrevious := candidate.info.SessionKey
 	if sk := strings.TrimSpace(candidate.info.SessionKey); sk != "" && agentCfg.WorkDir != "" {
 		provider := sessionTranscriptProvider(tp.ResolvedProvider, candidate.info)
 		present, probeable := staleResumeKeyProbe(provider, agentCfg.WorkDir, sk)
@@ -1196,6 +1204,7 @@ func buildPreparedStartWithWorkDirResolver(
 		// way the probe above went for the key it replaced.
 		transcriptState = sessTranscriptAbsent
 	}
+	sessionKeyPrepared := candidate.info.SessionKey
 	// firstStart classification routes through the level-triggered converge core
 	// (deriveFirstStart), fed the transcript probe taken above. Passing a real
 	// state (rather than sessTranscriptUnknown) activates both crash-loop
@@ -1326,16 +1335,18 @@ func buildPreparedStartWithWorkDirResolver(
 	agentCfg.Env = git.ApplySSHKeepaliveEnv(agentCfg.Env)
 	agentCfg = runtime.SyncWorkDirEnv(agentCfg)
 	return &preparedStart{
-		fingerprintConfig: fingerprintConfig,
-		candidate:         candidate,
-		cfg:               agentCfg,
-		coreHash:          coreHash,
-		coreBreakdown:     coreBreakdown,
-		liveHash:          liveHash,
-		provisionHash:     provisionHash,
-		launchHash:        launchHash,
-		promptDelivered:   promptDelivered,
-		promptHash:        promptHash,
+		fingerprintConfig:  fingerprintConfig,
+		candidate:          candidate,
+		cfg:                agentCfg,
+		coreHash:           coreHash,
+		coreBreakdown:      coreBreakdown,
+		liveHash:           liveHash,
+		provisionHash:      provisionHash,
+		launchHash:         launchHash,
+		sessionKeyPrevious: sessionKeyPrevious,
+		sessionKeyPrepared: sessionKeyPrepared,
+		promptDelivered:    promptDelivered,
+		promptHash:         promptHash,
 	}, candidate.info, nil
 }
 
@@ -1760,6 +1771,9 @@ func runPreparedStartCandidate(
 	reusedRuntime := !startedFresh && (err == nil || errors.Is(err, runtime.ErrSessionExists))
 	if reusedRuntime && store != nil {
 		if restoreErr := restoreReusedStartupContent(&item, sessionFrontDoor(store)); restoreErr != nil {
+			return startResult{prepared: item, started: started, finished: time.Now(), err: restoreErr}
+		}
+		if restoreErr := restoreReusedSessionKey(&item, sessionFrontDoor(store)); restoreErr != nil {
 			return startResult{prepared: item, started: started, finished: time.Now(), err: restoreErr}
 		}
 	}
@@ -2518,6 +2532,33 @@ func clearStaleResumeKeyMetadata(handle string, sessFront *sessionpkg.Store) map
 	return patch
 }
 
+// restoreReusedSessionKey puts back the session_key a prepared start found when
+// the start adopted a runtime it did not launch. Prepare clears a stale key and
+// mints a fresh one for the --session-id of the launch it expects; when the
+// runtime turns out to be up already, that launch never happens and the minted
+// key would name a transcript no process can ever write. The restore is a
+// compare-and-swap: a key another writer stored since prepare (the prime hook
+// recording the provider's own session id) belongs to the running process and
+// is kept.
+func restoreReusedSessionKey(item *preparedStart, store *sessionpkg.Store) error {
+	if item.candidate.info.ID == "" || item.sessionKeyPrepared == item.sessionKeyPrevious {
+		return nil
+	}
+	current, err := store.Get(item.candidate.info.ID)
+	if err != nil {
+		return fmt.Errorf("reading session key of reused runtime: %w", err)
+	}
+	if current.SessionKey != item.sessionKeyPrepared {
+		item.candidate.info = item.candidate.info.ApplyPatch(sessionpkg.MetadataPatch{"session_key": current.SessionKey})
+		return nil
+	}
+	if _, err := store.ApplyPatchInfo(current, sessionpkg.MetadataPatch{"session_key": item.sessionKeyPrevious}); err != nil {
+		return fmt.Errorf("restoring session key of reused runtime: %w", err)
+	}
+	item.candidate.info = item.candidate.info.ApplyPatch(sessionpkg.MetadataPatch{"session_key": item.sessionKeyPrevious})
+	return nil
+}
+
 func commitStartResult(
 	result startResult,
 	sessFront *sessionpkg.Store,
@@ -2922,6 +2963,12 @@ func recoverRunningPendingCreate(
 		// not the stale pre-prep hash. Pre-R4 the raw-bead mirror carried this; now the
 		// threaded partialInfo does.
 		return false, pendingCreateResidueFold(partialInfo)
+	}
+	// The runtime this heals is already running, so a key the rebuild minted
+	// reached no process.
+	if err := restoreReusedSessionKey(prepared, sessionFrontDoor(store)); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: recovering session key for %s: %v\n", info.ID, err) //nolint:errcheck
+		return false, pendingCreateResidueFold(prepared.candidate.info)
 	}
 	coreBreakdown := ""
 	if bdj, err := json.Marshal(prepared.coreBreakdown); err == nil {
