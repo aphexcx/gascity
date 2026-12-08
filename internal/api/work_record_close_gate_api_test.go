@@ -159,6 +159,32 @@ func TestAPIBeadCloseEnforcesWorkRecord(t *testing.T) {
 			meta:    map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow},
 			enforce: true,
 		},
+		{
+			name:    "a staged outcome closes clean",
+			meta:    map[string]string{beadmeta.WorkOutcomeMetadataKey: "staged"},
+			enforce: true,
+		},
+		{
+			name: "a staged outcome closes clean by default",
+			meta: map[string]string{beadmeta.WorkOutcomeMetadataKey: "staged"},
+		},
+		{
+			name: "a staged outcome with an absolute path closes clean",
+			meta: map[string]string{
+				beadmeta.WorkOutcomeMetadataKey: "staged",
+				beadmeta.WorkCommitMetadataKey:  "/city/report.txt",
+			},
+			enforce: true,
+		},
+		{
+			name: "a staged outcome with an unreachable commit closes clean without a probe",
+			meta: map[string]string{
+				beadmeta.WorkOutcomeMetadataKey: "staged",
+				beadmeta.WorkCommitMetadataKey:  "0000000000000000000000000000000000000000",
+				beadmeta.WorkBranchMetadataKey:  "main",
+			},
+			enforce: true,
+		},
 	}
 
 	for _, spelling := range closeSpellings() {
