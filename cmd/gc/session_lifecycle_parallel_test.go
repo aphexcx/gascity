@@ -141,18 +141,6 @@ func (s *failPostCloseSessionNameStore) Tx(_ string, fn func(beads.Tx) error) er
 	return fn(s)
 }
 
-type failSetMetadataStore struct {
-	*beads.MemStore
-	failKey string
-}
-
-func (s *failSetMetadataStore) SetMetadata(id, key, value string) error {
-	if key == s.failKey {
-		return fmt.Errorf("set metadata %s failed", key)
-	}
-	return s.MemStore.SetMetadata(id, key, value)
-}
-
 type taskWorkDirLiveListCountingStore struct {
 	beads.Store
 	liveInProgressAssigneeLists int
@@ -1821,16 +1809,20 @@ func TestPrepareStartCandidate_GeneratesMissingSessionKeyBeforeWake(t *testing.T
 		t.Fatalf("prepareStartCandidate: %v", err)
 	}
 
-	stored, err := store.Get(session.ID)
-	if err != nil {
-		t.Fatalf("store.Get: %v", err)
-	}
-	sessionKey := stored.Metadata["session_key"]
+	sessionKey := prepared.sessionKeyPrepared
 	if sessionKey == "" {
 		t.Fatal("session_key should be generated before wake")
 	}
 	if !strings.Contains(prepared.cfg.Command, "--session-id "+sessionKey) {
 		t.Fatalf("prepared.cfg.Command = %q, want --session-id %s", prepared.cfg.Command, sessionKey)
+	}
+	// The key reaches the bead with the launch that carries it.
+	if result := runSingleStart(t, runtime.NewFake(), store, prepared); result.err != nil {
+		t.Fatalf("start: %v", result.err)
+	}
+	stored, err := store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("store.Get: %v", err)
 	}
 	if stored.Metadata["session_key"] != sessionKey {
 		t.Fatalf("stored session_key = %q, want %q", stored.Metadata["session_key"], sessionKey)
@@ -3051,7 +3043,7 @@ func TestCityRuntimeForceShutdownRelistsLateAsyncStart(t *testing.T) {
 }
 
 func TestExecutePlannedStartsTraced_AsyncPrepareFailureClearsPreWakeLease(t *testing.T) {
-	store := &failSetMetadataStore{MemStore: beads.NewMemStore(), failKey: "session_key"}
+	store := beads.NewMemStore()
 	clk := &clock.Fake{Time: time.Date(2026, 4, 26, 12, 1, 27, 0, time.UTC)}
 	session, err := store.Create(beads.Bead{
 		ID:     "gc-worker",
@@ -3065,6 +3057,9 @@ func TestExecutePlannedStartsTraced_AsyncPrepareFailureClearsPreWakeLease(t *tes
 			"continuation_epoch":   "1",
 			"instance_token":       "tok-worker",
 			"pending_create_claim": "true",
+			// Preparation fails after preWake: the provider below cannot make
+			// the fork launch this asks for.
+			beadmeta.BrainParentSIDMetadataKey: "brain-parent",
 		}),
 	})
 	if err != nil {

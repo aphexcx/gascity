@@ -124,7 +124,7 @@ func TestStartPassAdoptingALiveRuntimeDoesNotKeepTheKeyItMinted(t *testing.T) {
 	startKeylessRuntime(t, sp, bead.ID)
 
 	prepared := prepareUnlaunchedKeyCandidate(t, store, bead)
-	minted := storedSessionKey(t, store, bead.ID)
+	minted := prepared.sessionKeyPrepared
 	if minted == "" {
 		t.Fatal("precondition: prepare minted no session_key, so the adopt path is not exercised")
 	}
@@ -161,7 +161,7 @@ func TestStartPassAdoptingALiveRuntimeRestoresAStaleClearedKey(t *testing.T) {
 	startKeylessRuntime(t, sp, bead.ID)
 
 	prepared := prepareUnlaunchedKeyCandidate(t, store, bead)
-	minted := storedSessionKey(t, store, bead.ID)
+	minted := prepared.sessionKeyPrepared
 	if minted == "" || minted == launchedKey {
 		t.Fatalf("precondition: prepare should have cleared %q and minted a new key, stored %q", launchedKey, minted)
 	}

@@ -874,11 +874,15 @@ func persistPrimeHookProviderSessionKey(hookProviderSessionID string, stderr io.
 	}
 	captured := strings.TrimSpace(info.SessionKey) == ""
 	if captured {
-		if err := sessFront.SetMarker(gcSessionID, "session_key", providerSessionID); err != nil {
+		// Swap from the empty key just read: a key a launch stored since then
+		// is that launch's, and it stands.
+		current, err := sessFront.CompareAndSwapSessionKey(gcSessionID, info.SessionKey, providerSessionID)
+		if err != nil {
 			warn("writing session_key for session %q: %v", gcSessionID, err)
 			return
 		}
-		info.SessionKey = providerSessionID
+		captured = current == providerSessionID
+		info.SessionKey = current
 	}
 	if info.SessionName != "" {
 		sp, err := newSessionProviderForCity(cfg, cityPath)
