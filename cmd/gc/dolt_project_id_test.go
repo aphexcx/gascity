@@ -271,7 +271,11 @@ func TestProjectIdentityL3AdapterContractAndManagedComposition(t *testing.T) {
 	skipSlowCmdGCTest(t, "requires a managed dolt server; run make test-cmd-gc-process for full coverage")
 	cityDir := t.TempDir()
 	repoDir := filepath.Join(cityDir, "hq")
-	_, port, _, cleanup := startPasswordedDoltServer(t, repoDir)
+	_, port, _, cleanup := startPasswordedDoltServer(t, repoDir,
+		// Dolt retains the empty table if a first seed rolls back after CREATE.
+		"CREATE TABLE metadata (`key` VARCHAR(255) PRIMARY KEY, value LONGTEXT)",
+		"CREATE TABLE unrelated (id INT PRIMARY KEY)",
+	)
 	defer cleanup()
 	portString := fmt.Sprintf("%d", port)
 
@@ -298,6 +302,24 @@ func TestProjectIdentityL3AdapterContractAndManagedComposition(t *testing.T) {
 
 	if _, err := db.ExecContext(ctx, "DELETE FROM metadata WHERE `key` = '_project_id'"); err != nil {
 		t.Fatalf("delete database _project_id: %v", err)
+	}
+	if _, err := seedDatabaseProjectID(ctx, db, "composition-id"); err == nil || !strings.Contains(err.Error(), "existing changes to \"metadata\"") {
+		t.Fatalf("seed over dirty metadata: got %v", err)
+	}
+	for _, query := range []string{
+		"CALL DOLT_ADD('metadata')",
+		"CALL DOLT_COMMIT('-m', 'reset project identity')",
+		"CALL DOLT_ADD('unrelated')",
+	} {
+		if _, err := db.ExecContext(ctx, query); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	if _, err := seedDatabaseProjectID(ctx, db, "composition-id"); err == nil || !strings.Contains(err.Error(), "existing changes to \"unrelated\"") {
+		t.Fatalf("seed with unrelated staged changes: got %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "CALL DOLT_RESET('unrelated')"); err != nil {
+		t.Fatalf("unstage unrelated table: %v", err)
 	}
 	if projectID, ok, err := readDatabaseProjectID(ctx, db); err != nil || ok || projectID != "" {
 		t.Fatalf("L3 after contract reset = (%q, %v, %v), want absent", projectID, ok, err)
@@ -339,5 +361,13 @@ func TestProjectIdentityL3AdapterContractAndManagedComposition(t *testing.T) {
 	}
 	if !l1OK || !l3OK || l1 != "composition-id" || l2 != "composition-id" || l3 != "composition-id" {
 		t.Fatalf("composition state = (L1:%q/%v L2:%q L3:%q/%v), want composition-id in all layers", l1, l1OK, l2, l3, l3OK)
+	}
+	var dirtyMetadata, dirtyUnrelated int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN table_name = 'metadata' THEN 1 END),
+		COUNT(CASE WHEN table_name = 'unrelated' THEN 1 END) FROM dolt_status`).Scan(&dirtyMetadata, &dirtyUnrelated); err != nil {
+		t.Fatalf("read Dolt working set after identity seed: %v", err)
+	}
+	if dirtyMetadata != 0 || dirtyUnrelated != 1 {
+		t.Fatalf("after identity seed, dirty entries for metadata = %d, unrelated = %d; want 0 and 1 before bd migrates", dirtyMetadata, dirtyUnrelated)
 	}
 }
