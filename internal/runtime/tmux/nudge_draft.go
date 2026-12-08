@@ -131,26 +131,42 @@ func normalizedNudgeDigest(message string) string {
 type nudgeRendering struct {
 	draft   string
 	clipped bool
+	// hookPhase says the capture that saw this rendering also showed a
+	// prompt's UserPromptSubmit hooks running (Claude Code only).
+	hookPhase bool
 }
 
 // waitForNudgeDraftRendering leaves a third of the remaining lock budget for
 // confirmation and I/O after observing a Claude paste. lineReadEmpty says the
 // input line was read as empty just before this paste.
+//
+// A turn can end and the next one open between the paste and the Enter, so a
+// rendering seen while the pane shows a prompt's hook phase is held until the
+// phase ends. When the budget runs out first, the seen rendering comes back
+// with ErrNudgePromptHookPhase and no submit is sent.
 func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lineReadEmpty bool, lockDeadline time.Time) (nudgeRendering, error) {
 	ctx, cancel := context.WithDeadline(context.Background(), lockDeadline)
 	defer cancel()
 	remaining := time.Until(lockDeadline)
 	budget := min(20*time.Second, remaining/3*2)
 	if budget <= 0 {
-		return t.observeNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
+		recorded, err := t.observeNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
+		if err == nil && recorded.draft != "" && recorded.hookPhase {
+			return recorded, errNudgeSubmitHeldForHookPhase
+		}
+		return recorded, err
 	}
 	ctx, stop := context.WithTimeout(ctx, budget)
 	defer stop()
 	var unrecognizedSince time.Time
+	var held nudgeRendering
 	for {
 		recorded, err := t.observeNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
-		if recorded.draft != "" || errors.Is(err, ErrNudgeDraftDeferred) {
+		if (recorded.draft != "" && !recorded.hookPhase) || errors.Is(err, ErrNudgeDraftDeferred) {
 			return recorded, err
+		}
+		if recorded.draft != "" {
+			held = recorded
 		}
 		switch {
 		case !errors.Is(err, errNudgeRenderingUnrecognized):
@@ -162,11 +178,18 @@ func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lineRe
 		}
 		select {
 		case <-ctx.Done():
+			if held.draft != "" {
+				return held, errNudgeSubmitHeldForHookPhase
+			}
 			return nudgeRendering{}, err
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }
+
+// errNudgeSubmitHeldForHookPhase is the render wait's report that it saw the
+// paste but held its submit, the hook phase outlasting the wait's budget.
+var errNudgeSubmitHeldForHookPhase = fmt.Errorf("%w: the paste is in the input line and its submit is held", ErrNudgePromptHookPhase)
 
 // observeNudgeDraftRendering binds recovery to what the completed paste actually
 // displayed. An opaque placeholder needs its counter as well as its line count.
@@ -218,15 +241,16 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 			return nudgeRendering{}, err
 		}
 	}
+	hookPhase := claude && paneShowsPromptHookPhase(strings.Split(runtime.RenderPeek(content).Output, "\n"))
 	if attachedStage {
 		// Only this fresh call may use this observation. An attached pane
 		// must never acquire a reusable rendering mark.
-		return nudgeRendering{draft: draft, clipped: clipped}, nil
+		return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
 	}
 	if err := t.recordNudgeDraftRendering(ctx, target, payload, draft, parts, collapsed); err != nil {
 		return nudgeRendering{}, err
 	}
-	return nudgeRendering{draft: draft, clipped: clipped}, nil
+	return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
 }
 
 func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, payload, draft string, parts []string, collapsed bool) error {

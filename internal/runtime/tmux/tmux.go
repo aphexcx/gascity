@@ -3081,8 +3081,18 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				return runtime.NudgeDelivery{}, fmt.Errorf("clearing resolved composer hold: %w", err)
 			}
 		}
-		idleBeforePaste = !paneContainsBusyIndicator(strings.Split(runtime.RenderPeek(content).Output, "\n"))
+		paneLines := strings.Split(runtime.RenderPeek(content).Output, "\n")
+		idleBeforePaste = !paneContainsBusyIndicator(paneLines)
 		lineReadEmpty = observed && draft == ""
+		// A paste or a resumed submit whose Enter lands in a prompt's hook
+		// phase can be queued behind the whole turn. Defer both, after the
+		// empty line's bookkeeping above. gc's own draft awaiting its submit
+		// is not a held draft.
+		if waitForRender && paneShowsPromptHookPhase(paneLines) {
+			heldDraft = ""
+			log.Printf("tmux nudge: target=%q digest=%s reason=hook_phase; the pane shows a prompt's UserPromptSubmit hooks running, nothing pasted or submitted", target, runtime.NudgePayloadDigest(message))
+			return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q", ErrNudgePromptHookPhase, target)
+		}
 	}
 
 	// 1. Preserve existing input on families with submit evidence. An earlier
@@ -3241,6 +3251,12 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				rendering, renderErr = t.waitForNudgeDraftRendering(target, message, prefix, lineReadEmpty, lockDeadline)
 				requireDetached = rendering.clipped
 				renderingRecorded = rendering.draft != ""
+				if renderingRecorded && errors.Is(renderErr, ErrNudgePromptHookPhase) {
+					// The paste is seen and kept; a retry finds this owned
+					// draft and sends the submit only, as for an unseen paste.
+					log.Printf("tmux nudge: target=%q digest=%s reason=hook_phase; the paste is in the input line and the hook phase outlasted the wait, no submit sent", target, runtime.NudgePayloadDigest(message))
+					return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitUnconfirmed}, errNudgeAwaitingRender
+				}
 				if renderErr != nil {
 					log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, renderErr)
 				}
@@ -5053,6 +5069,61 @@ func codexTranscriptTailContainsTurnAborted(tail string) bool {
 // "·"/"•" separator so it does NOT match idle chrome — "(ctrl+o to expand)",
 // "(main)", "⏱️ Jun 4 02:57:04", or the "✻ Worked for 3m 38s" done marker.
 var claudeBusySpinnerRe = regexp.MustCompile(`\([0-9]+[ms][^)]*[·•]`)
+
+// ErrNudgePromptHookPhase is a plain deferral: the pane showed a prompt's
+// UserPromptSubmit hooks running, so this attempt pasted and submitted
+// nothing. Like every plain [ErrNudgeDraftDeferred] the queue requeues it
+// with no attempt spent. It carries no draft-hold error: a hook phase is a
+// few seconds of an ordinary turn, not input preserved for an operator.
+var ErrNudgePromptHookPhase = fmt.Errorf("%w: the pane shows a prompt's UserPromptSubmit hooks running", ErrNudgeDraftDeferred)
+
+// claudePromptHookPhase is what Claude Code's spinner shows while a prompt's
+// UserPromptSubmit hooks run: "(running UserPromptSubmit hook · 5s)" for one
+// hook, "(running UserPromptSubmit hooks… 1/2 · 3s)" for two, as on every gc
+// seat. A prompt submitted while the turn's FIRST prompt shows it is queued
+// out of the turn's reach, with every later prompt behind it (gf-d74o). The
+// same words show while a mid-turn prompt's hooks run, where the window is
+// harmless; the pane does not tell the two apart.
+const claudePromptHookPhase = "(running UserPromptSubmit hook"
+
+// claudeStatusRows bounds how far above the composer the status row is read:
+// the spinner, a tip under it and the effort hint.
+const claudeStatusRows = 3
+
+// paneShowsPromptHookPhase reports whether a busy Claude Code pane's live
+// status row says a prompt's UserPromptSubmit hooks are running. The status
+// row is the spinner just above the composer's top frame; text quoting the
+// words in scrollback is above that spinner and is never read.
+func paneShowsPromptHookPhase(lines []string) bool {
+	if !paneContainsBusyIndicator(lines) {
+		return false
+	}
+	top, frames := -1, 0
+	for i := len(lines) - 1; i >= 0 && frames < 2; i-- {
+		if composerFrameBoundary(lines[i]) {
+			frames++
+			top = i
+		}
+	}
+	if frames < 2 {
+		return false
+	}
+	read := 0
+	for i := top - 1; i >= 0 && read < claudeStatusRows; i-- {
+		row := strings.TrimSpace(lines[i])
+		if row == "" {
+			continue
+		}
+		read++
+		if strings.Contains(row, claudePromptHookPhase) {
+			return true
+		}
+		if strings.Contains(row, "… (") {
+			return false // the spinner shows something else
+		}
+	}
+	return false
+}
 
 // paneContainsBusyIndicator checks captured pane lines for signs that the agent
 // is actively processing. Agent TUIs surface this differently: older Claude Code
