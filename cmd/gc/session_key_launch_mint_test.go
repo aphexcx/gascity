@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -413,4 +414,101 @@ func sessionIDFlagArg(command string) string {
 		}
 	}
 	return ""
+}
+
+// relaunchWithStaleKeyEnv builds the launch-only-drift shape of
+// setupLaunchDriftResumeEnv for a session whose key has no transcript on disk:
+// prepare clears that key and generates a fresh one for the relaunch, which
+// then carries --session-id with it. It returns the env, the desired params,
+// the session and the drift hashes relaunchAgentForLaunchDrift takes.
+func relaunchWithStaleKeyEnv(t *testing.T, priorKey string) (*reconcilerTestEnv, TemplateParams, beads.Bead, [4]string) {
+	t.Helper()
+	prevProbe := staleResumeKeyProbe
+	staleResumeKeyProbe = func(_, _, _ string) (present, probeable bool) { return false, true }
+	t.Cleanup(func() { staleResumeKeyProbe = prevProbe })
+
+	env := newReconcilerTestEnv()
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	tp := TemplateParams{
+		Command:          "claude",
+		SessionName:      "worker",
+		TemplateName:     "worker",
+		InstanceName:     "worker",
+		Alias:            "worker",
+		Prompt:           "do the work",
+		WorkDir:          t.TempDir(),
+		ResolvedProvider: forkClaude(),
+	}
+	env.desiredState["worker"] = tp
+	if err := env.sp.Start(context.Background(), "worker", runtime.Config{Command: "claude"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	session := env.createSessionBead("worker", "worker")
+	env.markSessionActive(&session)
+	agentCfg := sessionCoreConfigForHashInfo(tp, env.sessionInfo(session.ID))
+	oldCfg := agentCfg
+	oldCfg.Command = "stale-" + agentCfg.Command
+	env.setSessionMetadata(&session, map[string]string{
+		"session_key":            priorKey,
+		"started_config_hash":    runtime.CoreFingerprint(oldCfg),
+		"started_provision_hash": runtime.ProvisionFingerprint(oldCfg),
+		"started_launch_hash":    runtime.LaunchFingerprint(oldCfg),
+		"started_live_hash":      runtime.LiveFingerprint(agentCfg),
+	})
+	return env, tp, session, [4]string{
+		runtime.CoreFingerprint(oldCfg), runtime.CoreFingerprint(agentCfg),
+		runtime.ProvisionFingerprint(oldCfg), runtime.LaunchFingerprint(oldCfg),
+	}
+}
+
+func callLaunchDriftRelaunch(env *reconcilerTestEnv, tp TemplateParams, session beads.Bead, hashes [4]string) bool {
+	relaunched, _ := relaunchAgentForLaunchDrift(
+		context.Background(), env.sp, sessionFrontDoor(env.store), env.sessionInfo(session.ID), "worker",
+		tp, "", env.cfg, env.store, hashes[0], hashes[1], hashes[2], hashes[3],
+		[]string{"Command"}, env.rec, nil, &env.stdout, &env.stderr,
+	)
+	return relaunched
+}
+
+// TestLaunchDriftRelaunchStoresTheKeyItsCommandCarries is a control for the
+// warm-box relaunch, the other path that launches from a prepared start: the
+// key generated for it is stored once the relaunch is the launch, and it is
+// the key the relaunched process gets in its command and GC_SESSION_KEY.
+func TestLaunchDriftRelaunchStoresTheKeyItsCommandCarries(t *testing.T) {
+	const priorKey = "00000000-0000-4000-8000-0000000000d1"
+	env, tp, session, hashes := relaunchWithStaleKeyEnv(t, priorKey)
+
+	if !callLaunchDriftRelaunch(env, tp, session, hashes) {
+		t.Fatalf("relaunched = false, want true; stderr=%s", env.stderr.String())
+	}
+	rc := env.sp.LastRelaunchConfig("worker")
+	if rc == nil {
+		t.Fatal("no Relaunch config recorded")
+	}
+	stored := env.sessionInfo(session.ID).SessionKey
+	if stored == "" || stored == priorKey {
+		t.Fatalf("session_key = %q after the relaunch, want the fresh key it was given", stored)
+	}
+	if !strings.Contains(rc.Command, "--session-id "+stored) {
+		t.Fatalf("Relaunch command %q does not carry --session-id %s, the key on the bead", rc.Command, stored)
+	}
+	if got := rc.Env["GC_SESSION_KEY"]; got != stored {
+		t.Fatalf("Relaunch GC_SESSION_KEY = %q, want %q, the key on the bead", got, stored)
+	}
+}
+
+// TestLaunchDriftRelaunchThatFailsLeavesNoKeyItCarried: when the warm-box
+// relaunch fails, no process received the key generated for it, so the bead
+// goes back to the key it held before prepare.
+func TestLaunchDriftRelaunchThatFailsLeavesNoKeyItCarried(t *testing.T) {
+	const priorKey = "00000000-0000-4000-8000-0000000000d2"
+	env, tp, session, hashes := relaunchWithStaleKeyEnv(t, priorKey)
+	env.sp.RelaunchErrors["worker"] = errors.New("warm box vanished")
+
+	if callLaunchDriftRelaunch(env, tp, session, hashes) {
+		t.Fatalf("relaunched = true, want false for a failed relaunch; stderr=%s", env.stderr.String())
+	}
+	if got := env.sessionInfo(session.ID).SessionKey; got != priorKey {
+		t.Fatalf("session_key = %q after a failed relaunch, want the key the bead held before prepare (%q)", got, priorKey)
+	}
 }

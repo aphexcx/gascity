@@ -7047,8 +7047,8 @@ func relaunchAgentForLaunchDrift(
 	// buildPreparedStart*, NOT prepareStartCandidateForCity — the session is alive,
 	// not waking, so no preWakeCommit / named-template refresh. The SECOND return
 	// value is the fold-coherent Info: every start-prep mutation (stale-resume
-	// clear, session_key / instance_token mint) is folded onto it the moment it
-	// persists, so it is the post-prepare state on the success AND the error return.
+	// clear, instance_token mint) is folded onto it the moment it persists, so it
+	// is the post-prepare state on the success AND the error return.
 	prepared, preparedInfo, err := buildPreparedStartWithWorkDirResolver(startCandidate{info: info, tp: tp}, cityPath, cfg, store, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "session reconciler: preparing relaunch config for %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
@@ -7059,10 +7059,16 @@ func relaunchAgentForLaunchDrift(
 	// means a concurrent bead mutation or a derivation divergence between the
 	// hash-form and prepared configs — take the full restart rather than
 	// relaunch-then-rebaseline against an unverified baseline.
+	//
+	// A key buildPreparedStart generated for the launch stays off the bead and off
+	// preparedInfo until the launch stores it (storeLaunchSessionKey), so the guard
+	// and the abort folds below judge the key the relaunch command carries.
+	launchInfo := preparedInfo
+	launchInfo.SessionKey = prepared.sessionKeyPrepared
 	if prepared.coreHash != currentHash || prepared.provisionHash != storedProvisionHash || prepared.launchHash == storedLaunchHash {
 		fmt.Fprintf(stderr, "session reconciler: relaunch precondition skew for %s (core=%v provision=%v launch-unchanged=%v); falling back to full restart\n", //nolint:errcheck
 			name, prepared.coreHash != currentHash, prepared.provisionHash != storedProvisionHash, prepared.launchHash == storedLaunchHash)
-		return false, relaunchAbortResidueFold(preparedInfo, sessFront, hadResumeKeyBeforePrepare)
+		return false, relaunchAbortResidueFold(launchInfo, sessFront, hadResumeKeyBeforePrepare)
 	}
 	// A warm-box relaunch resumes a TRACKED conversation. When the bead carried no
 	// session_key before preparation but buildPreparedStart minted one — a
@@ -7083,9 +7089,15 @@ func relaunchAgentForLaunchDrift(
 	// cleared it and zeroed started_config_hash before re-minting, so firstStart is
 	// true, the command is a fresh `--session-id`, and hadResumeKeyBeforePrepare is
 	// true, so this guard does not fire.
-	if mintedSpeculativeResumeKey := !hadResumeKeyBeforePrepare && strings.TrimSpace(preparedInfo.SessionKey) != ""; mintedSpeculativeResumeKey {
+	if mintedSpeculativeResumeKey := !hadResumeKeyBeforePrepare && strings.TrimSpace(launchInfo.SessionKey) != ""; mintedSpeculativeResumeKey {
 		fmt.Fprintf(stderr, "session reconciler: launch-drift relaunch for %s minted a speculative resume key (no prior conversation); falling back to full restart\n", name) //nolint:errcheck
-		return false, relaunchAbortResidueFold(preparedInfo, sessFront, hadResumeKeyBeforePrepare)
+		return false, relaunchAbortResidueFold(launchInfo, sessFront, hadResumeKeyBeforePrepare)
+	}
+	// The relaunch is the launch: store the key its command carries now. A key
+	// another writer stored since prepare stands, and the full restart takes over.
+	if err := storeLaunchSessionKey(prepared, sessFront); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
+		return false, relaunchAbortResidueFold(launchInfo, sessFront, hadResumeKeyBeforePrepare)
 	}
 	if err := r.Relaunch(ctx, name, prepared.cfg); err != nil {
 		// ErrRelaunchUnsupported (a wrapper whose backend cannot relaunch) or a
@@ -7094,7 +7106,11 @@ func relaunchAgentForLaunchDrift(
 		if !errors.Is(err, runtime.ErrRelaunchUnsupported) {
 			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
 		}
-		return false, relaunchAbortResidueFold(preparedInfo, sessFront, hadResumeKeyBeforePrepare)
+		// No process received the key stored for this relaunch.
+		if restoreErr := restoreReusedSessionKey(prepared, sessFront); restoreErr != nil {
+			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v\n", name, restoreErr) //nolint:errcheck
+		}
+		return false, relaunchAbortResidueFold(launchInfo, sessFront, hadResumeKeyBeforePrepare)
 	}
 	fmt.Fprintf(stdout, "Launch-only config change for '%s', relaunched agent in warm box\n", tp.DisplayName()) //nolint:errcheck
 	// Rebaseline the Core baseline (started_config_hash) and the partition
@@ -7154,9 +7170,10 @@ func relaunchAgentForLaunchDrift(
 // speculatively-minted resume key from surviving the fallback.
 //
 // When the bead carried no session_key before preparation,
-// buildPreparedStartWithWorkDirResolver minted one (persisting it to the store
-// via SetMarker) so it could build the relaunch command. That key names a
-// conversation the aborted relaunch never created. Left in place,
+// buildPreparedStartWithWorkDirResolver minted one so it could build the
+// relaunch command; the caller passes an info carrying it, though it reaches
+// the store only at the relaunch itself. That key names a conversation the
+// aborted relaunch never created. Left in place,
 // resetConfiguredNamedSessionForConfigDrift would see a non-empty session_key
 // plus the stale started_config_hash and PRESERVE both, so the next start would
 // --resume a phantom conversation instead of doing the fresh restart the fallback
