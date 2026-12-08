@@ -23,6 +23,9 @@ func TestPaneShowsPromptHookPhase(t *testing.T) {
 	frame := func(above ...string) string {
 		return strings.Join(append(above, rule, "❯", rule, "  ⏵⏵ auto mode on · esc to interrupt"), "\n")
 	}
+	idle := func(above ...string) string {
+		return strings.Join(append(above, rule, "❯", rule, claudeIdleFooter), "\n")
+	}
 	for _, tc := range []struct {
 		name    string
 		fixture string // testdata/claude-hook-phase/<fixture>
@@ -52,6 +55,40 @@ func TestPaneShowsPromptHookPhase(t *testing.T) {
 		},
 		{name: "another event's hooks", pane: frame("· Forming… (running PreToolUse hook · 2s)"), want: false},
 		{name: "no composer frame", pane: "· Forming… (running UserPromptSubmit hook · 5s)\nesc to interrupt", want: false},
+		// gf-xain: an idle pane whose transcript quotes the busy words and the
+		// hook words is no hook phase. Busy is read from the composer's footer.
+		// Each of the three read true at 016598401f, so every nudge to the idle
+		// pane was deferred and nothing ended the deferral.
+		{name: "idle pane, a prompt quoting both", pane: idle(idlePromptQuotingBoth...), want: false},
+		{
+			name: "idle pane, the busy words forty rows up",
+			pane: idle(slices.Concat(
+				[]string{"⏺ The footer said · esc to interrupt"},
+				slices.Repeat([]string{"  ⎿  a line of output"}, 40),
+				[]string{"⏺ The gate quoted the spinner as (running UserPromptSubmit hook · 5s) on an idle pane.", "", "✻ Worked for 12s", ""},
+			)...),
+			want: false,
+		},
+		{
+			name: "idle pane, a quoted spinner timer",
+			pane: idle("⏺ The busy pane showed ✶ Stewing… (12s · ↓ 40 tokens) and then", "  (running UserPromptSubmit hook · 5s).", "", "✻ Worked for 3s", ""),
+			want: false,
+		},
+		{
+			name: "idle pane, a prompt quoting the hook words only",
+			pane: idle(`❯ Check why "(running UserPromptSubmit hook" shows`, "", "⏺ Checked; no issue found.", "", "✻ Worked for 4s", ""),
+			want: false,
+		},
+		// gf-xain: on a busy pane only a spinner-shaped status row counts
+		// (glyph, word, then the hook words), and the walk up from the
+		// composer stops at a done row or a transcript row.
+		{
+			name: "busy pane, a todo under a plain spinner quoting the hook words",
+			pane: frame("✶ Stewing… (12s · ↓ 40 tokens)", "  ⎿  ☐ Read the (running UserPromptSubmit hook status row"),
+			want: false,
+		},
+		{name: "busy pane, a hook line above a done row", pane: frame(hookPhaseStatus, "✻ Worked for 4s", ""), want: false},
+		{name: "busy pane, a hook line above a transcript row", pane: frame(hookPhaseStatus, "⏺ Checked; no issue found.", ""), want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			content := tc.pane
@@ -77,13 +114,31 @@ func TestPaneShowsPromptHookPhase(t *testing.T) {
 // hookPhaseStatus is the status a gc seat shows while its two hooks run.
 const hookPhaseStatus = "· Forming… (running UserPromptSubmit hooks… 1/2 · 3s)"
 
-// hookPhasePane is a recoveryPane that shows the hook phase until hookUntil
+// claudeIdleFooter is the footer row under an idle composer. A busy pane
+// appends " · esc to interrupt".
+const claudeIdleFooter = "  ⏵⏵ auto mode on (shift+tab to cycle)"
+
+// idlePromptQuotingBoth is the transcript of an idle pane whose last prompt
+// quotes the busy words and the hook words (the gate's pane, gf-xain).
+var idlePromptQuotingBoth = []string{
+	`❯ Check why "esc to interrupt" and "(running UserPromptSubmit hook" interact`,
+	"",
+	"⏺ Checked; no issue found.",
+	"",
+	"✻ Worked for 4s",
+	"",
+}
+
+// hookPhasePane is a recoveryPane drawn where Claude Code draws it: its
+// transcript, the status row just above the composer, and the busy words in
+// the footer row under the composer. It shows the hook phase until hookUntil
 // and records when each submit and paste reached it.
 type hookPhasePane struct {
 	*recoveryPane
-	hookUntil time.Time
-	enteredAt []time.Time
-	pastes    int
+	hookUntil  time.Time
+	transcript []string
+	enteredAt  []time.Time
+	pastes     int
 }
 
 func newHookPhasePane(t *testing.T) (*Tmux, *hookPhasePane) {
@@ -102,10 +157,25 @@ func (h *hookPhasePane) exec(args []string) (string, error) {
 	if h.enters > before {
 		h.enteredAt = append(h.enteredAt, time.Now())
 	}
-	if h.showing() && strings.Contains(strings.Join(args, " "), "capture-pane") {
-		out = "esc to interrupt\n" + hookPhaseStatus + "\n" + strings.TrimPrefix(out, "esc to interrupt\n")
+	if strings.Contains(strings.Join(args, " "), "capture-pane") && strings.TrimSpace(out) != "draft-ownership-changed" {
+		out = h.draw(out)
 	}
 	return out, err
+}
+
+// draw moves recoveryPane's busy words from the top of its capture into the
+// footer row under the composer, and puts the hook status just above it.
+func (h *hookPhasePane) draw(capture string) string {
+	composer, busy := strings.CutPrefix(capture, "esc to interrupt\n")
+	rows := slices.Clone(h.transcript)
+	if h.showing() {
+		rows = append(rows, hookPhaseStatus)
+	}
+	footer := claudeIdleFooter
+	if busy || h.showing() {
+		footer += " · esc to interrupt"
+	}
+	return strings.Join(append(rows, composer, footer), "\n")
 }
 
 // paste lands the text and then runs then, which may open the hook phase.
@@ -190,6 +260,18 @@ func TestNudgeDefersBeforePasteWhileHookPhaseShows(t *testing.T) {
 			d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, h.paste(nil))
 			if err != nil || d.Submit != runtime.NudgeSubmitUnverified || h.pastes != 1 || h.enters != 1 || !slices.Equal(h.submitted, []string{message}) {
 				t.Fatalf("delivery=%+v err=%v pastes=%d Enters=%d submitted=%q", d, err, h.pastes, h.enters, h.submitted)
+			}
+		})
+	})
+	// gf-xain: at 016598401f this idle pane read as a hook phase and every
+	// nudge to it was deferred. It is pasted and submitted, as at 8f1fed55.
+	t.Run("an idle pane whose transcript quotes the busy and hook words is delivered", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, h := newHookPhasePane(t)
+			h.transcript = idlePromptQuotingBoth
+			d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, h.paste(nil))
+			if err != nil || !d.Landed() || h.pastes != 1 || h.enters != 1 || !slices.Equal(h.submitted, []string{message}) {
+				t.Fatalf("delivery=%+v err=%v pastes=%d Enters=%d submitted=%q, want the nudge pasted and submitted once", d, err, h.pastes, h.enters, h.submitted)
 			}
 		})
 	})
