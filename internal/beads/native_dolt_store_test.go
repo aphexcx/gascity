@@ -3596,3 +3596,53 @@ func TestNativeDoltStoreCustomTypesComeFromTheDatabaseNotYAML(t *testing.T) {
 		}
 	}
 }
+
+// TestNativeDoltStoreEventTypeNeedsNoRegistration guards the premise extmsg
+// transcript rows rest on (gf-wbj2): bd's built-in "event" type is accepted by
+// a store whose types.custom never lists it, lands as a durable row rather
+// than on the wisp plane, and stays out of Ready. Were the library to start
+// requiring registration, every store gc does not register itself would
+// refuse transcript rows with "invalid issue type".
+func TestNativeDoltStoreEventTypeNeedsNoRegistration(t *testing.T) {
+	ctx := context.Background()
+	beadsDir := filepath.Join(t.TempDir(), ".beads")
+	storage, err := beadslib.OpenBestAvailable(ctx, beadsDir)
+	if err != nil {
+		t.Skipf("upstream beads storage unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := storage.Close(); err != nil {
+			t.Fatalf("close upstream storage: %v", err)
+		}
+	})
+	if err := storage.SetConfig(ctx, "issue_prefix", "gc"); err != nil {
+		t.Fatalf("SetConfig(issue_prefix): %v", err)
+	}
+	if err := storage.SetConfig(ctx, "types.custom", "molecule,session"); err != nil {
+		t.Fatalf("SetConfig(types.custom): %v", err)
+	}
+	store := newNativeDoltStoreWithStorageAndPrefix(storage, "native-test", "gc")
+
+	record, err := store.Create(Bead{Title: "transcript row", Type: "event"})
+	if err != nil {
+		t.Fatalf("Create(event) on a store without event in types.custom: %v", err)
+	}
+	got, err := store.Get(record.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", record.ID, err)
+	}
+	if got.Type != "event" || got.Ephemeral {
+		t.Fatalf("stored row type=%q ephemeral=%v, want a durable event row", got.Type, got.Ephemeral)
+	}
+	work, err := store.Create(Bead{Title: "ordinary ticket", Type: "task"})
+	if err != nil {
+		t.Fatalf("Create(task): %v", err)
+	}
+	ready, err := store.Ready()
+	if err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+	if len(ready) != 1 || ready[0].ID != work.ID {
+		t.Fatalf("Ready = %+v, want only the ordinary ticket %s", ready, work.ID)
+	}
+}

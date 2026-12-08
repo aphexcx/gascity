@@ -390,6 +390,61 @@ func TestHandleOutbound_OwnBindingNoMismatchEvent(t *testing.T) {
 	}
 }
 
+// TestHandleOutbound_TranscriptRecordsReplyTo confirms an outbound reply's
+// transcript row names the line it answers: the reply-to the caller hands
+// the adapter is the same one the stored row carries, so a reader of the
+// store can tie a reply to its line (gf-wbj2).
+func TestHandleOutbound_TranscriptRecordsReplyTo(t *testing.T) {
+	freezeTestClock(t)
+	fabric, adapter, _, deps := newOutboundTestRig(t)
+	ref := testConversationRef()
+
+	if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+		Conversation: ref,
+		SessionID:    "sess-bound",
+		Now:          testNow(),
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+
+	const replyTo = "1796700000.000100"
+	result, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+		SessionID:        "sess-bound",
+		Conversation:     ref,
+		Text:             "hello",
+		ReplyToMessageID: replyTo,
+	})
+	if err != nil {
+		t.Fatalf("HandleOutbound: %v", err)
+	}
+	if got := adapter.publishs[0].ReplyToMessageID; got != replyTo {
+		t.Fatalf("adapter publish ReplyToMessageID = %q, want %q", got, replyTo)
+	}
+	if result.TranscriptEntry == nil {
+		t.Fatalf("TranscriptEntry = nil, want the appended outbound row")
+	}
+	if got := result.TranscriptEntry.ReplyToMessageID; got != replyTo {
+		t.Fatalf("TranscriptEntry.ReplyToMessageID = %q, want %q", got, replyTo)
+	}
+
+	entries, err := fabric.Transcript.List(context.Background(), ListTranscriptInput{
+		Caller:       testControllerCaller(),
+		Conversation: ref,
+	})
+	if err != nil {
+		t.Fatalf("Transcript.List: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("transcript entries = %d, want 1", len(entries))
+	}
+	if entries[0].Kind != TranscriptMessageOutbound {
+		t.Fatalf("stored entry kind = %q, want outbound", entries[0].Kind)
+	}
+	if got := entries[0].ReplyToMessageID; got != replyTo {
+		t.Fatalf("stored entry ReplyToMessageID = %q, want %q", got, replyTo)
+	}
+}
+
 // --- ResolveOutbound unit tests ---
 
 func TestResolveOutbound_NoGroup(t *testing.T) {
