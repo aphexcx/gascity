@@ -1,0 +1,19 @@
+
+  Sleeping 20 seconds (3 of 15) · 16s
+  ⎿  $ sleep 20 (17s)
+     (ctrl+b to run in background)
+
+❯ A second synthetic prompt.
+  ⎿  Queued · ctrl+x ctrl+s to send now
+
+
+
+✶ Stewing… (1m 13s · ↓ 264 tokens)
+  ⎿  Tip: Use /btw to ask a side question without interrupting Claude
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Press up to edit queued messages
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   scratch  0k/1000k 0%                                                                      Model · medium
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
+
