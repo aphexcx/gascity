@@ -1403,6 +1403,7 @@ go_test(
         "session_identity_test.go",
         "session_idle_kill_wake_treadmill_test.go",
         "session_index_test.go",
+        "session_key_launch_mint_test.go",
         "session_key_unlaunched_test.go",
         "session_keys_test.go",
         "session_kill_fence_reconcile_test.go",
