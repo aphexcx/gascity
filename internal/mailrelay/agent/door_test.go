@@ -124,9 +124,10 @@ func newDoorWorld(t *testing.T, adjust func(*Deps)) *doorWorld {
 	w.rel = newRelayFixture(t, map[string]ed25519.PublicKey{"hub": w.hub.public(), "alpha": w.alpha.public()})
 	w.hubAPI, w.alphaAPI = newCityAPI(t, "hub-town", "writer"), newCityAPI(t, "alpha", "reader")
 	start(t, w.alpha.settings, w.alpha.deps(w.rel.transport, w.alphaAPI.transport()))
-	w.rel.recorder.await(t, "alpha to publish its key", func() bool {
-		return len(w.rel.recorder.matching("PUT", "/alpha/key")) > 0
-	})
+	// recorder.wrap notes a request before RoundTrip runs, so waiting on the
+	// recorded PUT can race with the relay committing alpha's statement; the
+	// published log line is written only after the relay answers 204.
+	w.alpha.log.await(t, "published ")
 	d := w.hub.deps(w.rel.transport, w.hubAPI.transport())
 	if adjust != nil {
 		adjust(&d)

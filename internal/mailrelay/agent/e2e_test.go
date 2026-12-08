@@ -75,6 +75,11 @@ func TestEndToEndBothWays(t *testing.T) {
 	}
 	alphaAPI.recorder.await(t, "alpha to file the verb's mail", func() bool { return len(alphaAPI.inbox("reader")) == 2 })
 
+	// Stop both agents before reading the relay's store files so an active
+	// SQLite journal cannot vanish between ReadDir and ReadFile.
+	hubDoor.run.stop(t)
+	alphaDoor.run.stop(t)
+
 	store := rel.storeBytes()
 	for _, secret := range []string{subjectSentinel, bodySentinel} {
 		if bytes.Contains(store, []byte(secret)) {
