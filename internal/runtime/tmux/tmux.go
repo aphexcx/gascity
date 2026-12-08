@@ -5090,35 +5090,49 @@ const claudePromptHookPhase = "(running UserPromptSubmit hook"
 // the spinner, a tip under it and the effort hint.
 const claudeStatusRows = 3
 
+var (
+	// claudeHookPhaseStatusRe matches the hook phase's spinner row: from
+	// column 0, a glyph, a word ending in "…", then the hook words.
+	claudeHookPhaseStatusRe = regexp.MustCompile(`^[^\p{L}\p{N}\s] \S+… ` + regexp.QuoteMeta(claudePromptHookPhase))
+	// claudeTurnDoneRe matches the row a finished turn leaves, such as
+	// "✻ Worked for 4s": a glyph, a word, then "for" and its duration.
+	claudeTurnDoneRe = regexp.MustCompile(`^[^\p{L}\p{N}\s] \S+ for [0-9]`)
+)
+
 // paneShowsPromptHookPhase reports whether a busy Claude Code pane's live
-// status row says a prompt's UserPromptSubmit hooks are running. The status
-// row is the spinner just above the composer's top frame; text quoting the
-// words in scrollback is above that spinner and is never read.
+// status row says a prompt's UserPromptSubmit hooks are running. Busy is
+// read from the footer rows under the composer's bottom frame, never from
+// the transcript. The status row is the spinner just above the composer's
+// top frame; the walk up to it stops at a finished turn's row or a
+// transcript row, so text quoting the words is never read.
 func paneShowsPromptHookPhase(lines []string) bool {
-	if !paneContainsBusyIndicator(lines) {
-		return false
-	}
-	top, frames := -1, 0
-	for i := len(lines) - 1; i >= 0 && frames < 2; i-- {
-		if composerFrameBoundary(lines[i]) {
-			frames++
+	top, bottom := -1, -1
+	for i := len(lines) - 1; i >= 0 && top < 0; i-- {
+		if !composerFrameBoundary(lines[i]) {
+			continue
+		}
+		if bottom < 0 {
+			bottom = i
+		} else {
 			top = i
 		}
 	}
-	if frames < 2 {
+	if top < 0 || !paneContainsBusyIndicator(lines[bottom+1:]) {
 		return false
 	}
 	read := 0
 	for i := top - 1; i >= 0 && read < claudeStatusRows; i-- {
-		row := strings.TrimSpace(lines[i])
-		if row == "" {
+		row := strings.TrimRight(lines[i], " \t")
+		if strings.TrimSpace(row) == "" {
 			continue
 		}
 		read++
-		if strings.Contains(row, claudePromptHookPhase) {
+		switch {
+		case strings.HasPrefix(row, "⏺"), strings.HasPrefix(row, "❯"), claudeTurnDoneRe.MatchString(row):
+			return false // a transcript row or a finished turn's row: all above it is transcript
+		case claudeHookPhaseStatusRe.MatchString(row):
 			return true
-		}
-		if strings.Contains(row, "… (") {
+		case strings.Contains(row, "… ("):
 			return false // the spinner shows something else
 		}
 	}
