@@ -141,18 +141,6 @@ func (s *failPostCloseSessionNameStore) Tx(_ string, fn func(beads.Tx) error) er
 	return fn(s)
 }
 
-type failSetMetadataStore struct {
-	*beads.MemStore
-	failKey string
-}
-
-func (s *failSetMetadataStore) SetMetadata(id, key, value string) error {
-	if key == s.failKey {
-		return fmt.Errorf("set metadata %s failed", key)
-	}
-	return s.MemStore.SetMetadata(id, key, value)
-}
-
 type taskWorkDirLiveListCountingStore struct {
 	beads.Store
 	liveInProgressAssigneeLists int
@@ -3055,7 +3043,7 @@ func TestCityRuntimeForceShutdownRelistsLateAsyncStart(t *testing.T) {
 }
 
 func TestExecutePlannedStartsTraced_AsyncPrepareFailureClearsPreWakeLease(t *testing.T) {
-	store := &failSetMetadataStore{MemStore: beads.NewMemStore(), failKey: "session_key"}
+	store := beads.NewMemStore()
 	clk := &clock.Fake{Time: time.Date(2026, 4, 26, 12, 1, 27, 0, time.UTC)}
 	session, err := store.Create(beads.Bead{
 		ID:     "gc-worker",
@@ -3069,6 +3057,9 @@ func TestExecutePlannedStartsTraced_AsyncPrepareFailureClearsPreWakeLease(t *tes
 			"continuation_epoch":   "1",
 			"instance_token":       "tok-worker",
 			"pending_create_claim": "true",
+			// Preparation fails after preWake: the provider below cannot make
+			// the fork launch this asks for.
+			beadmeta.BrainParentSIDMetadataKey: "brain-parent",
 		}),
 	})
 	if err != nil {
