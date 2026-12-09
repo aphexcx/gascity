@@ -58,7 +58,7 @@ func (s *deliveryContextService) Record(ctx context.Context, caller Caller, inpu
 		"last_message_id":        strings.TrimSpace(input.LastMessageID),
 		"source_session_id":      strings.TrimSpace(input.SourceSessionID),
 	})
-	return withBindingLock(s.locks, ref, func() error {
+	return withBindingLock(ctx, s.locks, ref, func() error {
 		activeBinding, err := resolveActiveBindingLocked(ctx, s.store, deliveryCleaner{s.store, s.locks}, s.transcript, ref, timeNow())
 		if err != nil {
 			return err
@@ -66,7 +66,7 @@ func (s *deliveryContextService) Record(ctx context.Context, caller Caller, inpu
 		if activeBinding == nil || activeBinding.SessionID != sessionID || activeBinding.BindingGeneration != input.BindingGeneration {
 			return ErrBindingMismatch
 		}
-		return withLockKey(s.locks, label, func() error {
+		return withLockKey(ctx, s.locks, label, func() error {
 			items, err := s.store.List(beads.ListQuery{Label: label})
 			if err != nil {
 				return fmt.Errorf("list delivery contexts: %w", err)
@@ -121,12 +121,12 @@ func (s *deliveryContextService) Resolve(ctx context.Context, sessionID string, 
 	}
 	label := deliveryRouteLabel(ref, sessionID)
 	var out *DeliveryContextRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		activeBinding, err := resolveActiveBindingLocked(ctx, s.store, deliveryCleaner{s.store, s.locks}, s.transcript, ref, timeNow())
 		if err != nil {
 			return err
 		}
-		return withLockKey(s.locks, label, func() error {
+		return withLockKey(ctx, s.locks, label, func() error {
 			items, err := s.store.List(beads.ListQuery{Label: label})
 			if err != nil {
 				return fmt.Errorf("list delivery contexts: %w", err)
@@ -210,7 +210,7 @@ func (c deliveryCleaner) ClearForConversation(ctx context.Context, sessionID str
 		return nil
 	}
 	label := deliveryRouteLabel(ref, sessionID)
-	return withLockKey(c.locks, label, func() error {
+	return withLockKey(ctx, c.locks, label, func() error {
 		items, err := c.store.List(beads.ListQuery{Label: label})
 		if err != nil {
 			return fmt.Errorf("list delivery contexts: %w", err)
