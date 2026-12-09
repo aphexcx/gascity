@@ -146,8 +146,12 @@ func cmdHandoffWithForce(args []string, target string, auto bool, hookFormat str
 		fmt.Fprintf(stderr, "gc handoff: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	var routeCfg *config.City
+	routeCfgLoaded := false
 	if auto {
-		recordInjectAutoHandoffContextLost(current.cityPath, current.display)
+		routeCfg, _ = loadCityConfigWithoutBuiltinPackRefresh(current.cityPath, io.Discard)
+		routeCfgLoaded = true
+		recordInjectAutoHandoffContextLost(current.cityPath, current.display, routeCfg)
 	}
 
 	store, err := openCityStoreAt(current.cityPath)
@@ -162,7 +166,9 @@ func cmdHandoffWithForce(args []string, target string, auto bool, hookFormat str
 	// handoff the same way it reaches the controller. The routing cfg is loaded
 	// refresh-free — the auto branch runs before the main cfg load; identity today,
 	// so byte-identical.
-	routeCfg, _ := loadCityConfigWithoutBuiltinPackRefresh(current.cityPath, io.Discard)
+	if !routeCfgLoaded {
+		routeCfg, _ = loadCityConfigWithoutBuiltinPackRefresh(current.cityPath, io.Discard)
+	}
 	sessStore := cliSessionStore(store, routeCfg, current.cityPath)
 	// The handoff bead is ClassMessaging; left on the work store, a relocated
 	// city writes the handoff into the ledger nothing delivers from.

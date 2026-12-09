@@ -174,8 +174,15 @@ func readInjectContextLostCount(cityPath, sessionKey string) (int64, bool) {
 }
 
 // recordInjectAutoHandoffContextLost raises the context-lost counter for the
-// current session during `gc handoff --auto` without touching any bead store.
-func recordInjectAutoHandoffContextLost(cityPath, fallback string) {
+// current session during `gc handoff --auto` when hook_text="new" is active,
+// without touching any bead store.
+func recordInjectAutoHandoffContextLost(cityPath, fallback string, cfg *config.City) {
+	if cfg == nil {
+		return
+	}
+	if !config.HookTextEnabled(cfg.AgentDefaults.HookText, os.Getenv(config.HookTextEnvVar)) {
+		return
+	}
 	bumpInjectContextLostCount(cityPath, injectShownSessionKey(fallback, os.Getenv))
 }
 
