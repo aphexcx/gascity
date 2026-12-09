@@ -367,7 +367,7 @@ func TestSupervisorCityCreateIdempotentReplay(t *testing.T) {
 func TestPackAddIdempotentReplay(t *testing.T) {
 	calls := 0
 	orig := packAddImport
-	packAddImport = func(_ fsys.FS, _, source, _, version string) (*importsvc.AddResult, error) {
+	packAddImport = func(_ fsys.FS, _, source, _, version string, _ importsvc.Deps) (*importsvc.AddResult, error) {
 		calls++
 		return &importsvc.AddResult{Name: "review", Source: source, Version: version, GitBacked: true}, nil
 	}

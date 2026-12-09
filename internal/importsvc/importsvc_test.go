@@ -18,20 +18,23 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-// stubDeps returns a Deps whose lock sync records the imports it was handed and
-// returns a fixed lockfile, so add/remove can exercise the real manifest writes
-// without touching the network or git.
-func stubDeps(t *testing.T, captured *map[string]config.Import) Deps {
+// stubDeps returns a Deps whose lock sync returns a fixed lockfile, so add/remove can exercise the real manifest writes
+// without touching the network or git. The lock it returns names a commit with
+// no cached checkout, so the city load and the cache check are stubbed too.
+func stubDeps(t *testing.T) Deps {
 	t.Helper()
 	return Deps{
+		LoadCity: func(fsys.FS, string) (*config.City, []string, error) {
+			cfg := &config.City{}
+			cfg.Workspace.Name = "demo"
+			return cfg, nil, nil
+		},
+		ValidateCaches: func(fsys.FS, string) error { return nil },
 		ResolveVersion: func(_, _, _ string) (packman.ResolvedVersion, error) {
 			return packman.ResolvedVersion{Version: "1.4.2", Commit: "abc123"}, nil
 		},
 		DefaultConstraint: func(_ string) (string, error) { return "^1.4", nil },
-		SyncLock: func(_ string, imports map[string]config.Import, _ packman.InstallMode) (*packman.Lockfile, error) {
-			if captured != nil {
-				*captured = imports
-			}
+		SyncLock: func(_ string, _ map[string]config.Import, _ packman.InstallMode) (*packman.Lockfile, error) {
 			return &packman.Lockfile{
 				Schema: packman.LockfileSchema,
 				Packs: map[string]packman.LockedPack{
@@ -49,7 +52,7 @@ func TestAddImportHappyPathWritesManifestAndResult(t *testing.T) {
 	res, err := AddImportWith(
 		fsys.OSFS{}, dir,
 		"https://github.com/example/tools.git", "", "",
-		stubDeps(t, nil),
+		stubDeps(t),
 	)
 	if err != nil {
 		t.Fatalf("AddImportWith: %v", err)
@@ -100,6 +103,11 @@ version = "^1.4"
 `)
 
 	deps := Deps{
+		// The bound import has no packs.lock entry, so it is not installed at
+		// the commit the request resolves to: the name is taken.
+		ResolveVersion: func(_, _, _ string) (packman.ResolvedVersion, error) {
+			return packman.ResolvedVersion{Version: "1.4.2", Commit: "abc123"}, nil
+		},
 		SyncLock: func(_ string, _ map[string]config.Import, _ packman.InstallMode) (*packman.Lockfile, error) {
 			t.Fatal("SyncLock must not run when the import already exists")
 			return nil, nil
@@ -244,7 +252,7 @@ func TestListImportsRoundTripsAddedBinding(t *testing.T) {
 	if _, err := AddImportWith(
 		fsys.OSFS{}, dir,
 		"https://github.com/example/tools.git", "", "",
-		stubDeps(t, nil),
+		stubDeps(t),
 	); err != nil {
 		t.Fatalf("AddImportWith: %v", err)
 	}
@@ -391,12 +399,24 @@ func TestAddImportDefaultExportsUsePackmanSeams(t *testing.T) {
 	prevConstraint := defaultConstraint
 	prevSync := syncLock
 	prevWrite := writeLockfile
+	prevLoad := defaultLoadCity
+	prevCaches := defaultValidateCaches
 	t.Cleanup(func() {
 		resolveVersion = prevResolve
 		defaultConstraint = prevConstraint
 		syncLock = prevSync
 		writeLockfile = prevWrite
+		defaultLoadCity = prevLoad
+		defaultValidateCaches = prevCaches
 	})
+	// No lock lands (writeLockfile is a no-op), so the city load and the cache
+	// check are stubbed with the rest.
+	defaultLoadCity = func(fsys.FS, string) (*config.City, []string, error) {
+		cfg := &config.City{}
+		cfg.Workspace.Name = "demo"
+		return cfg, nil, nil
+	}
+	defaultValidateCaches = func(fsys.FS, string) error { return nil }
 	resolveVersion = func(_, _, _ string) (packman.ResolvedVersion, error) {
 		return packman.ResolvedVersion{Version: "1.4.2", Commit: "abc123"}, nil
 	}

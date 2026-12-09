@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -26,16 +27,19 @@ var (
 // the caller-supplied source (also pre-checked in humaHandlePackAdd) but every
 // transitive import packman resolves during lock sync — a nested internal, file,
 // or link-local import in an accepted public pack's pack.toml is rejected before
-// its git/cache seam runs.
-func packAddImportFenced(fs fsys.FS, cityPath, source, name, version string) (*importsvc.AddResult, error) {
-	return importsvc.AddImportWith(fs, cityPath, source, name, version, importsvc.Deps{SourcePolicy: validateHTTPPackSource})
+// its git/cache seam runs. deps carries the city load check, so the add takes
+// the same load-first path as the CLI.
+func packAddImportFenced(fs fsys.FS, cityPath, source, name, version string, deps importsvc.Deps) (*importsvc.AddResult, error) {
+	deps.SourcePolicy = validateHTTPPackSource
+	return importsvc.AddImportWith(fs, cityPath, source, name, version, deps)
 }
 
 // packRemoveImportFenced is the default remove seam. Remove re-syncs the lock
 // graph, so it threads the same source policy to fence any transitive import a
 // re-resolution would otherwise fetch.
-func packRemoveImportFenced(fs fsys.FS, cityPath, name string) (*importsvc.RemoveResult, error) {
-	return importsvc.RemoveImportWith(fs, cityPath, name, importsvc.Deps{SourcePolicy: validateHTTPPackSource})
+func packRemoveImportFenced(fs fsys.FS, cityPath, name string, deps importsvc.Deps) (*importsvc.RemoveResult, error) {
+	deps.SourcePolicy = validateHTTPPackSource
+	return importsvc.RemoveImportWith(fs, cityPath, name, deps)
 }
 
 // PackListBody is the response body for GET /v0/packs.
@@ -119,10 +123,15 @@ func (s *Server) humaHandlePackAdd(_ context.Context, input *PackAddInput) (*Pac
 			var added *importsvc.AddResult
 			if err := s.serializeConfigWrite(func() error {
 				var addErr error
-				added, addErr = packAddImport(fsys.OSFS{}, s.state.CityPath(), input.Body.Source, input.Body.Name, input.Body.Version)
+				added, addErr = packAddImport(fsys.OSFS{}, s.state.CityPath(), input.Body.Source, input.Body.Name, input.Body.Version, s.packImportDeps())
 				return addErr
 			}); err != nil {
 				return importsvc.AddResult{}, packImportHTTPError(err)
+			}
+			if added.AlreadyInstalled {
+				// Nothing was written: answer as an existing binding always has,
+				// not with a 201.
+				return importsvc.AddResult{}, apierr.ConflictWrongState.Msg(fmt.Sprintf("import %q is already installed from %s at that commit", added.Name, added.Source))
 			}
 			return *added, nil
 		})
@@ -156,7 +165,7 @@ func (s *Server) humaHandlePackRemove(_ context.Context, input *PackRemoveInput)
 	var res *importsvc.RemoveResult
 	if err := s.serializeConfigWrite(func() error {
 		var rmErr error
-		res, rmErr = packRemoveImport(fsys.OSFS{}, s.state.CityPath(), input.Name)
+		res, rmErr = packRemoveImport(fsys.OSFS{}, s.state.CityPath(), input.Name, s.packImportDeps())
 		return rmErr
 	}); err != nil {
 		return nil, packImportHTTPError(err)
@@ -184,6 +193,10 @@ func packImportHTTPError(err error) error {
 	switch {
 	case errors.As(err, &authErr):
 		return packCredentialRequiredProblem(authErr)
+	case errors.Is(err, importsvc.ErrCityNotLoading):
+		// The city's own configuration does not load today; the request is
+		// fine, the city's state refuses it.
+		return apierr.ConflictWrongState.Msg(err.Error())
 	case errors.Is(err, importsvc.ErrInvalidSource), errors.Is(err, importsvc.ErrScopeLoad),
 		errors.Is(err, importsvc.ErrNameDerive), errors.Is(err, importsvc.ErrReservedPrefix):
 		// ErrNameDerive and ErrReservedPrefix are client input-validation failures
@@ -192,9 +205,16 @@ func packImportHTTPError(err error) error {
 		return apierr.InvalidRequest.Msg(err.Error())
 	case errors.Is(err, importsvc.ErrImportExists):
 		return apierr.ConflictWrongState.Msg(err.Error())
+	case errors.Is(err, importsvc.ErrBusy):
+		return apierr.OperationInProgress.Msg(err.Error())
+	case errors.Is(err, importsvc.ErrDoesNotLoad):
+		// The city would not load with the pack; nothing was written.
+		return apierr.ValidationFailed.Msg(err.Error())
+	case errors.Is(err, importsvc.ErrChangesOtherPacks):
+		return apierr.ConflictWrongState.Msg(err.Error())
 	case errors.Is(err, importsvc.ErrNotFound):
 		return apierr.PackNotFound.Msg(err.Error())
-	case errors.Is(err, importsvc.ErrVersionResolveFailed):
+	case errors.Is(err, importsvc.ErrVersionResolveFailed), errors.Is(err, importsvc.ErrFetchFailed):
 		// Resolving the operator-named source via `git ls-remote` is a genuinely
 		// upstream dependency, so a failure here is a bad gateway.
 		return apierr.BadGateway.Msg(err.Error())

@@ -100,6 +100,7 @@ type cityPackManifestBody struct {
 }
 
 func newImportCmd(stdout, stderr io.Writer) *cobra.Command {
+	addCmd := newImportAddCmd(stdout, stderr)
 	cmd := &cobra.Command{
 		Use:   "import",
 		Short: "Manage pack imports",
@@ -125,6 +126,11 @@ func newImportCmd(stdout, stderr io.Writer) *cobra.Command {
 			if cmd.HasSubCommands() {
 				return nil // bare command groups print help, without validation
 			}
+			if cmd == addCmd {
+				// The add checks the caches its packs.lock names before it
+				// writes anything, so the result it printed is final.
+				return nil
+			}
 			// Mutation commands keep their repair behavior: validate the resulting
 			// caches, rather than refusing the damaged state they are fixing.
 			if root, err := resolveImportRoot(); err == nil {
@@ -137,7 +143,7 @@ func newImportCmd(stdout, stderr io.Writer) *cobra.Command {
 		},
 	}
 	cmd.AddCommand(
-		newImportAddCmd(stdout, stderr),
+		addCmd,
 		newImportRemoveCmd(stdout, stderr),
 		newImportCheckCmd(stdout, stderr),
 		newImportInstallCmd(stdout, stderr),
@@ -171,6 +177,7 @@ func printCredentialHint(stderr io.Writer, err error) {
 
 func newImportAddCmd(stdout, stderr io.Writer) *cobra.Command {
 	var version, name string
+	var noNewWarnings, jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "add <source>",
 		Short: "Add a pack import",
@@ -192,7 +199,37 @@ Registry catalog handles are lookup shortcuts in this wave, not durable
 source and optional version.
 
 The [imports.<name>] table key is the local binding name. Imported package
-names are display/advisory metadata and never become registry identity.`,
+names are display/advisory metadata and never become registry identity.
+
+Before it writes anything, add composes the city as it would be with the new
+import, in memory over the city's files, and loads it the way the running
+city's reload does. It judges what the import changes, not the whole city: it
+writes nothing when that load fails, when a reload check refuses it, or when
+it carries a fatal-kind warning the city does not carry today; a warning the
+city already carries is not charged to the import, and a check the city's own
+files already fail ends with failed. With --no-new-warnings it also writes
+nothing when the load carries any warning the city does not carry today
+(counted: one more copy of a warning is new; order is not). It holds a lock
+on the city while it runs, writes packs.lock before the import table, and
+puts back any file it wrote when a later write fails.
+
+It ends with one result, each with its own exit code:
+
+- installed (0): the import and its lock entry were written
+- failed (1): any other failure, the city's own faults included; files
+  already written are put back, and standard error names any it could not
+  put back
+- already-installed (2): the name is bound to this source at this commit
+- name-taken (3): the name is bound to another source or commit
+- does-not-load (4): the city would not load cleanly with the pack
+- changes-other-packs (5): the rebuilt packs.lock would change another pack
+- fetch-failed (6): the source could not be resolved or fetched
+- busy (7): another import held the city for 30 seconds
+
+With --json, installed and already-installed print one result line with
+"result" set to the word; every other result prints the shared failure
+envelope with error.code set to the word. gc's own explanation goes to
+standard error.`,
 		Example: `gc import add ./packs/review
 gc import add https://github.com/org/repo/tree/main/packs/review --version '^1.2.0'
 
@@ -204,16 +241,27 @@ gc import add https://github.com/org/repo/tree/main/packs/review --version '^1.2
 			cityPath, err := resolveImportRoot()
 			if err != nil {
 				fmt.Fprintf(stderr, "gc import add: %v\n", err) //nolint:errcheck
-				return errExit
+				code := importAddExitCode(importsvc.OutcomeFailed)
+				if jsonOut {
+					if werr := writeJSONFailure(stdout, string(importsvc.OutcomeFailed), importAddFailureMessage(importsvc.OutcomeFailed), code); werr != nil {
+						fmt.Fprintf(stderr, "gc import add: writing JSON result: %v\n", werr) //nolint:errcheck
+					}
+				}
+				return exitForCode(code)
 			}
-			if doImportAdd(fsys.OSFS{}, cityPath, args[0], name, version, stdout, stderr) != 0 {
-				return errExit
-			}
-			return nil
+			return exitForCode(doImportAddWith(fsys.OSFS{}, cityPath, importAddRequest{
+				source:        args[0],
+				name:          name,
+				version:       version,
+				noNewWarnings: noNewWarnings,
+				json:          jsonOut,
+			}, stdout, stderr))
 		},
 	}
 	cmd.Flags().StringVar(&version, "version", "", "Version constraint for git-backed imports")
 	cmd.Flags().StringVar(&name, "name", "", "Local binding name override")
+	cmd.Flags().BoolVar(&noNewWarnings, "no-new-warnings", false, "Refuse the import when the city's load would carry a warning it does not carry today")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print one JSON result line")
 	return cmd
 }
 
@@ -672,19 +720,140 @@ func importSvcDeps() importsvc.Deps {
 		ResolveVersion:    resolveImportVersion,
 		DefaultConstraint: defaultImportConstraint,
 		ResolveHeadCommit: resolveImportHeadCommit,
+		LoadCity:          loadImportAddCity,
+		PackRuntimes:      validatePackRuntimeRegistrations,
+		ValidateCaches:    validateImportAddCaches,
+		LockWait:          importLockWait,
 	}
 }
 
+// validateImportAddCaches is the add's pre-write check of the cached
+// checkouts its packs.lock names, read through the staged view. A var so
+// command tests can stub it, as they stub the load.
+var validateImportAddCaches = config.ValidatePresentRemoteCachesFS
+
+// loadImportAddCity is the add's city loader. A var so command tests that
+// stub the network seams (and so have no real pack checkouts for a load to
+// read) can stub it too, as they stub validateComposedConfigAfterInstall.
+var loadImportAddCity = importAddLoadCity
+
+// importAddLoadCity composes the city at cityPath from fs exactly as the
+// running city's reload composes it, so the add checks the configuration the
+// city would adopt. Feature flags are not applied: they are process state, and
+// a check must not change the process it runs in.
+func importAddLoadCity(fs fsys.FS, cityPath string) (*config.City, []string, error) {
+	cfg, prov, err := composeCityConfigForReload(fs, filepath.Join(cityPath, "city.toml"), cityPath, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, prov.Warnings, nil
+}
+
+// importAddRequest is one `gc import add` invocation.
+type importAddRequest struct {
+	source        string
+	name          string
+	version       string
+	noNewWarnings bool
+	json          bool
+}
+
+// doImportAdd runs an add with the default options and returns its exit code.
+//
 //nolint:unparam // keep fs injectable for parity with the other import helpers and direct tests.
 func doImportAdd(fs fsys.FS, cityPath, source, nameOverride, versionFlag string, stdout, stderr io.Writer) int {
-	res, err := importsvc.AddImportWith(fs, cityPath, source, nameOverride, versionFlag, importSvcDeps())
+	return doImportAddWith(fs, cityPath, importAddRequest{source: source, name: nameOverride, version: versionFlag}, stdout, stderr)
+}
+
+// doImportAddWith runs one add and reports its one result: a line on stdout
+// (or the --json line), gc's own explanation on stderr, and the result's exit
+// code.
+func doImportAddWith(fs fsys.FS, cityPath string, req importAddRequest, stdout, stderr io.Writer) int {
+	deps := importSvcDeps()
+	deps.NoNewWarnings = req.noNewWarnings
+	res, err := importsvc.AddImportWith(fs, cityPath, req.source, req.name, req.version, deps)
+	outcome := importsvc.Outcome(res, err)
+	code := importAddExitCode(outcome)
 	if err != nil {
-		fmt.Fprintln(stderr, importAddErrorLine(source, nameOverride, err)) //nolint:errcheck
+		fmt.Fprintln(stderr, importAddErrorLine(req.source, req.name, err)) //nolint:errcheck
 		printCredentialHint(stderr, err)
-		return 1
+		if req.json {
+			if werr := writeJSONFailure(stdout, string(outcome), importAddFailureMessage(outcome), code); werr != nil {
+				fmt.Fprintf(stderr, "gc import add: writing JSON result: %v\n", werr) //nolint:errcheck
+			}
+		}
+		return code
+	}
+	if req.json {
+		if writeCLIJSONLineOrExit(stdout, stderr, "gc import add", importAddJSON{
+			SchemaVersion: "1",
+			OK:            true,
+			Result:        string(outcome),
+			Name:          res.Name,
+			Source:        res.Source,
+			Version:       res.Version,
+		}) != 0 {
+			return importAddExitCode(importsvc.OutcomeFailed)
+		}
+		return code
+	}
+	if res.AlreadyInstalled {
+		fmt.Fprintf(stdout, "Import %q is already installed from %s\n", res.Name, res.Source) //nolint:errcheck
+		return code
 	}
 	fmt.Fprintf(stdout, "Added import %q from %s\n", res.Name, res.Source) //nolint:errcheck
-	return 0
+	return code
+}
+
+// importAddJSON is the --json result line of `gc import add` for installed
+// and already-installed (schemas/import/add/result.schema.json).
+type importAddJSON struct {
+	SchemaVersion string `json:"schema_version"`
+	OK            bool   `json:"ok"`
+	Result        string `json:"result"`
+	Name          string `json:"name"`
+	Source        string `json:"source"`
+	Version       string `json:"version,omitempty"`
+}
+
+// importLockWait is how long an add or remove waits for another one holding
+// the city. A var so tests can shorten it.
+var importLockWait = importsvc.DefaultLockWait
+
+// importAddResult is one row of the `gc import add` result table.
+type importAddResult struct {
+	exitCode int
+	// message is the fixed text a failure envelope carries. It never carries
+	// gc's own words, which go to stderr.
+	message string
+}
+
+// importAddResults is the one table of `gc import add` results.
+var importAddResults = map[importsvc.AddOutcome]importAddResult{
+	importsvc.OutcomeInstalled:         {exitCode: 0},
+	importsvc.OutcomeFailed:            {exitCode: 1, message: "The import did not complete."},
+	importsvc.OutcomeAlreadyInstalled:  {exitCode: 2},
+	importsvc.OutcomeNameTaken:         {exitCode: 3, message: "The name is already bound to another source or commit."},
+	importsvc.OutcomeDoesNotLoad:       {exitCode: 4, message: "The city does not load cleanly with this pack."},
+	importsvc.OutcomeChangesOtherPacks: {exitCode: 5, message: "Adding this pack would change other packs."},
+	importsvc.OutcomeFetchFailed:       {exitCode: 6, message: "The pack could not be fetched."},
+	importsvc.OutcomeBusy:              {exitCode: 7, message: "Another import is in progress for this city."},
+}
+
+// importAddExitCode is the exit code of a result word.
+func importAddExitCode(outcome importsvc.AddOutcome) int {
+	if r, ok := importAddResults[outcome]; ok {
+		return r.exitCode
+	}
+	return importAddResults[importsvc.OutcomeFailed].exitCode
+}
+
+// importAddFailureMessage is the fixed text of a failure word's envelope.
+func importAddFailureMessage(outcome importsvc.AddOutcome) string {
+	if r, ok := importAddResults[outcome]; ok && r.message != "" {
+		return r.message
+	}
+	return importAddResults[importsvc.OutcomeFailed].message
 }
 
 // importAddErrorLine frames the `gc import add` exit-1 stderr line. The

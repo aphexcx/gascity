@@ -180,7 +180,7 @@ func TestHandlePackAdd_BlocksSSRFSourceBeforeSeam(t *testing.T) {
 
 	orig := packAddImport
 	var seamCalled bool
-	packAddImport = func(fsys.FS, string, string, string, string) (*importsvc.AddResult, error) {
+	packAddImport = func(fsys.FS, string, string, string, string, importsvc.Deps) (*importsvc.AddResult, error) {
 		seamCalled = true
 		return &importsvc.AddResult{Name: "review"}, nil
 	}
@@ -218,7 +218,7 @@ func TestPackAddImportFenced_ThreadsSSRFPolicyIntoImportsvc(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n"), 0o644); err != nil {
 		t.Fatalf("write city.toml: %v", err)
 	}
-	_, err := packAddImportFenced(fsys.OSFS{}, dir, "http://10.0.0.5/repo.git", "", "")
+	_, err := packAddImportFenced(fsys.OSFS{}, dir, "http://10.0.0.5/repo.git", "", "", importsvc.Deps{})
 	if !errors.Is(err, importsvc.ErrInvalidSource) {
 		t.Fatalf("default add seam did not thread the SSRF fence into importsvc: err = %v", err)
 	}

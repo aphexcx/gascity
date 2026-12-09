@@ -1,26 +1,11 @@
 package main
 
-import "github.com/gastownhall/gascity/internal/config"
+import "github.com/gastownhall/gascity/internal/reloadcheck"
 
 // splitStrictConfigWarnings separates warnings that should remain fatal in
 // strict mode from compatibility/migration guidance that should stay warnings.
+// The list of soft kinds lives in reloadcheck so gc start, the reload and the
+// pack-import add share one definition.
 func splitStrictConfigWarnings(warnings []string) (fatal []string, nonFatal []string) {
-	for _, warning := range warnings {
-		if strictWarningIsNonFatal(warning) {
-			nonFatal = append(nonFatal, warning)
-			continue
-		}
-		fatal = append(fatal, warning)
-	}
-	return fatal, nonFatal
-}
-
-func strictWarningIsNonFatal(warning string) bool {
-	return config.IsNonFatalSiteBindingWarning(warning) ||
-		config.IsLegacyV1SurfaceWarning(warning) ||
-		config.IsLegacyWorkspaceFieldWarning(warning) ||
-		config.IsIdleSleepMaskedByIdleTimeoutWarning(warning) ||
-		config.IsAlwaysFreshWakeModeWarning(warning) ||
-		config.IsRetiredKeyWarning(warning) ||
-		config.IsSessionSetupTimeoutAdvisory(warning)
+	return reloadcheck.SplitStrictWarnings(warnings)
 }

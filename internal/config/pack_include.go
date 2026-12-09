@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/builtinpacks"
 	"github.com/gastownhall/gascity/internal/cacheexec"
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/fsys"
 	gitutil "github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/remotesource"
 )
@@ -100,7 +101,7 @@ func parseGitHubTreeURL(s string) (source, subpath, ref string) {
 
 // resolvePackRef resolves a pack reference to a local directory.
 // Handles local paths, GitHub tree URLs, and git source//sub#ref URLs.
-func resolvePackRef(ref, declDir, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, error) {
+func resolvePackRef(fs fsys.FS, ref, declDir, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, error) {
 	if isGitHubTreeURL(ref) || isRemoteInclude(ref) {
 		// parseRemoteInclude handles GitHub tree/blob URLs too
 		// (remotesource.Parse short-circuits to ParseGitHubTreeOrBlob),
@@ -125,7 +126,7 @@ func resolvePackRef(ref, declDir, cityRoot string, nonBlocking bool, mode ...Cac
 			lockKeys = append(lockKeys, source)
 		}
 		for _, key := range lockKeys {
-			if cacheDir, ok, err := resolveLockedRemoteImport(key, cityRoot, nonBlocking, mode...); err != nil {
+			if cacheDir, ok, err := resolveLockedRemoteImport(fs, key, cityRoot, nonBlocking, mode...); err != nil {
 				return "", err
 			} else if ok {
 				if subpath != "" {
@@ -154,9 +155,9 @@ type remoteImportLockEntry struct {
 	Commit string `toml:"commit"`
 }
 
-func resolveLockedRemoteImport(source, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, bool, error) {
+func resolveLockedRemoteImport(fs fsys.FS, source, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, bool, error) {
 	lockPath := filepath.Join(cityRoot, "packs.lock")
-	data, err := os.ReadFile(lockPath)
+	data, err := fs.ReadFile(lockPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return "", false, nil
@@ -178,7 +179,7 @@ func resolveLockedRemoteImport(source, cityRoot string, nonBlocking bool, mode .
 		return "", false, err
 	}
 	cacheDir := filepath.Join(cacheRoot, RepoCacheKey(source, entry.Commit))
-	if err := validateInstalledRemoteCacheLocked(source, cacheRoot, cacheDir, entry.Commit, nonBlocking, mode...); err != nil {
+	if err := cacheValidatorFor(fs)(source, cacheRoot, cacheDir, entry.Commit, nonBlocking, mode...); err != nil {
 		return "", false, err
 	}
 	return cacheDir, true, nil
@@ -288,7 +289,10 @@ func IsBundledSourceAtCanonicalPin(source, commit string) bool {
 // be installed for real, exactly like any other remote import. This
 // fallback keeps cities composable before the first "gc import install"
 // writes the lock.
-func resolveBundledSourceWithoutLock(source, declaredVersion string, nonBlocking bool) (string, bool, error) {
+//
+// register records the checkout for execution (rememberRemoteCache); a read
+// through a staged view passes false.
+func resolveBundledSourceWithoutLock(source, declaredVersion string, nonBlocking, register bool) (string, bool, error) {
 	if !builtinpacks.IsSource(source) {
 		return "", false, nil
 	}
@@ -307,7 +311,9 @@ func resolveBundledSourceWithoutLock(source, declaredVersion string, nonBlocking
 		return "", true, fmt.Errorf("resolving bundled repository for %q", source)
 	}
 	if builtinpacks.ValidateSyntheticRepoFast(cacheDir, repository, commit) == nil {
-		rememberRemoteCache(source, cacheRoot, cacheDir, commit)
+		if register {
+			rememberRemoteCache(source, cacheRoot, cacheDir, commit)
+		}
 		return cacheDir, true, nil
 	}
 	if _, err := withRepoCacheWriteLock(cacheRoot, nonBlocking, func() (string, error) {
@@ -321,16 +327,18 @@ func resolveBundledSourceWithoutLock(source, declaredVersion string, nonBlocking
 		}
 		return "", true, fmt.Errorf("hydrating synthetic repo cache: %w", err)
 	}
-	rememberRemoteCache(source, cacheRoot, cacheDir, commit)
+	if register {
+		rememberRemoteCache(source, cacheRoot, cacheDir, commit)
+	}
 	return cacheDir, true, nil
 }
 
-func resolveInstalledRemoteImport(source, declaredVersion, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, error) {
+func resolveInstalledRemoteImport(fs fsys.FS, source, declaredVersion, cityRoot string, nonBlocking bool, mode ...CacheValidationMode) (string, error) {
 	lockPath := filepath.Join(cityRoot, "packs.lock")
-	data, err := os.ReadFile(lockPath)
+	data, err := fs.ReadFile(lockPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			if cacheDir, ok, err := resolveBundledSourceWithoutLock(source, declaredVersion, nonBlocking); ok {
+			if cacheDir, ok, err := resolveBundledSourceWithoutLock(source, declaredVersion, nonBlocking, !fsys.IsStaged(fs)); ok {
 				if err != nil {
 					return "", fmt.Errorf("resolving remote import %s without lock: %w", source, err)
 				}
@@ -347,7 +355,7 @@ func resolveInstalledRemoteImport(source, declaredVersion, cityRoot string, nonB
 	}
 	entry, ok := lock.Packs[source]
 	if !ok || entry.Commit == "" {
-		if cacheDir, ok, err := resolveBundledSourceWithoutLock(source, declaredVersion, nonBlocking); ok {
+		if cacheDir, ok, err := resolveBundledSourceWithoutLock(source, declaredVersion, nonBlocking, !fsys.IsStaged(fs)); ok {
 			if err != nil {
 				return "", fmt.Errorf("resolving remote import %s without lock entry: %w", source, err)
 			}
@@ -361,7 +369,7 @@ func resolveInstalledRemoteImport(source, declaredVersion, cityRoot string, nonB
 		return "", err
 	}
 	cacheDir := filepath.Join(cacheRoot, RepoCacheKey(source, entry.Commit))
-	if err := validateInstalledRemoteCacheLocked(source, cacheRoot, cacheDir, entry.Commit, nonBlocking, mode...); err != nil {
+	if err := cacheValidatorFor(fs)(source, cacheRoot, cacheDir, entry.Commit, nonBlocking, mode...); err != nil {
 		return "", err
 	}
 	return cacheDir, nil
@@ -402,12 +410,31 @@ func remoteCacheFingerprint(cacheDir string) string {
 	return b.String()
 }
 
-// validateInstalledRemoteCacheLocked validates the remote cache under the
-// repo-cache read lock, memoizing the success so a warm, unchanged cache skips
-// both the flock and the git execs on subsequent loads.
+// remoteCacheValidator validates one locked remote checkout.
+type remoteCacheValidator func(source, cacheRoot, cacheDir, commit string, nonBlocking bool, mode ...CacheValidationMode) error
+
+// cacheValidatorFor is the checkout validation for a read through fs. A read
+// through a staged view (fsys.IsStaged) checks a lock that is not on disk, so
+// it registers no checkout for execution.
+func cacheValidatorFor(fs fsys.FS) remoteCacheValidator {
+	if fsys.IsStaged(fs) {
+		return checkInstalledRemoteCacheLocked
+	}
+	return validateInstalledRemoteCacheLocked
+}
+
+// validateInstalledRemoteCacheLocked records the checkout for execution and
+// validates it (checkInstalledRemoteCacheLocked).
 func validateInstalledRemoteCacheLocked(source, cacheRoot, cacheDir, commit string, nonBlocking bool, mode ...CacheValidationMode) error {
 	// Execution needs the lock identity even when a prior FULL check is cached.
 	rememberRemoteCache(source, cacheRoot, cacheDir, commit)
+	return checkInstalledRemoteCacheLocked(source, cacheRoot, cacheDir, commit, nonBlocking, mode...)
+}
+
+// checkInstalledRemoteCacheLocked validates the remote cache under the
+// repo-cache read lock, memoizing the success so a warm, unchanged cache skips
+// both the flock and the git execs on subsequent loads.
+func checkInstalledRemoteCacheLocked(source, cacheRoot, cacheDir, commit string, nonBlocking bool, mode ...CacheValidationMode) error {
 	key := cacheDir + "\x00" + commit
 	inspect := len(mode) == 1 && mode[0] == CacheValidationInspect
 	fp := remoteCacheFingerprint(cacheDir)

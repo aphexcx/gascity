@@ -393,12 +393,7 @@ func emitBuiltinRuntimeWarning(w io.Writer, err error) {
 }
 
 func usesOSFS(fs fsys.FS) bool {
-	switch fs.(type) {
-	case fsys.OSFS, *fsys.OSFS:
-		return true
-	default:
-		return false
-	}
+	return fsys.IsOSBacked(fs)
 }
 
 // packExists checks if a pack.toml exists in the given directory.
