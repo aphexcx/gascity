@@ -46,7 +46,7 @@ func (s *bindingService) unbindConditional(ctx context.Context, caller Caller, i
 	}
 	now := zeroNow(input.Now)
 	var removed []SessionBindingRecord
-	err := withBindingLock(s.locks, ref, func() error {
+	err := withBindingLock(ctx, s.locks, ref, func() error {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
