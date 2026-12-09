@@ -1165,6 +1165,84 @@ func (s *NativeDoltStore) Get(id string) (Bead, error) {
 	return out, err
 }
 
+// nativeExactBatchMaxIDs caps each SearchIssues IDs clause inside
+// GetExactBatch so direct callers passing a large slice still execute bounded
+// IN-list queries.
+const nativeExactBatchMaxIDs = 200
+
+// GetExactBatch retrieves multiple beads by exact ID across both issues and
+// wisps in bounded read-gated SearchIssues calls (using the "get" gate, off
+// the "list" gate). Absent IDs are omitted from both found and unresolved; any
+// row whose conversion fails is returned in unresolved so callers can resolve
+// or report it via Get without failing the rest of the batch.
+func (s *NativeDoltStore) GetExactBatch(ids []string) (map[string]Bead, []string, error) {
+	_, release, err := s.acquireStorage()
+	if err != nil {
+		return nil, nil, err
+	}
+	release()
+	found := make(map[string]Bead, len(ids))
+	if len(ids) == 0 {
+		return found, nil, nil
+	}
+	uniqueIDs, requested := dedupeBatchIDs(ids)
+	if len(uniqueIDs) == 0 {
+		return found, nil, nil
+	}
+	var unresolved []string
+	for start := 0; start < len(uniqueIDs); start += nativeExactBatchMaxIDs {
+		chunk := uniqueIDs[start:min(start+nativeExactBatchMaxIDs, len(uniqueIDs))]
+		chunkFound := make(map[string]Bead, len(chunk))
+		var chunkUnresolved []string
+		err := s.withReadRetry(context.Background(), "get", func(ctx context.Context, storage beadslib.Storage) error {
+			clear(chunkFound)
+			chunkUnresolved = nil
+			issues, err := storage.SearchIssues(ctx, "", beadslib.IssueFilter{
+				IDs:                 chunk,
+				IncludeDependencies: true,
+			})
+			if err != nil {
+				if nativeUpstreamNotFound(err) {
+					return nil
+				}
+				return err
+			}
+			s.noteRows(len(issues))
+			decodeFailed := make(map[string]bool)
+			for _, issue := range issues {
+				if issue == nil || !requested[issue.ID] {
+					continue
+				}
+				if _, already := chunkFound[issue.ID]; already || decodeFailed[issue.ID] {
+					continue
+				}
+				bead, err := beadFromNativeIssue(issue)
+				if err != nil {
+					decodeFailed[issue.ID] = true
+					continue
+				}
+				chunkFound[issue.ID] = bead
+			}
+			if len(decodeFailed) > 0 {
+				for _, id := range chunk {
+					if decodeFailed[id] {
+						chunkUnresolved = append(chunkUnresolved, id)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		for id, bead := range chunkFound {
+			found[id] = bead
+		}
+		unresolved = append(unresolved, chunkUnresolved...)
+	}
+	return found, unresolved, nil
+}
+
 // Update modifies an existing bead through the upstream beads storage layer.
 func (s *NativeDoltStore) Update(id string, opts UpdateOpts) error {
 	storage, release, err := s.acquireStorage()

@@ -48,13 +48,13 @@ var recordCacheScanLarge = telemetry.RecordCacheScanLarge
 // cacheFullScanQuery is the single query shape Prime and the reconciler use
 // to load the cache's authoritative snapshot. The reconcile diff treats the
 // result as the COMPLETE active universe: any cached bead absent from it is
-// re-verified per ID (recoverMissingFromList) and then evicted with a
+// re-verified in batches (recoverMissingFromList) and then evicted with a
 // synthetic bead.closed event. Two bounds follow from that authority:
 //
 //   - Limit must stay unset (0). A bounded list would route every active
-//     bead beyond the limit through the per-bead Get recovery path on every
-//     cycle — O(active−limit) bd round-trips — and synthesize false
-//     bead.closed evictions whenever those Gets degrade.
+//     bead beyond the limit through the missing-bead recovery path on every
+//     cycle — O(active−limit) extra reads — and synthesize false
+//     bead.closed evictions whenever those reads degrade.
 //   - IncludeClosed is pinned false. The scan cost is O(active beads) by
 //     design; closed history grows without bound and would multiply the
 //     per-cycle bd payload without changing the diff result.
@@ -746,18 +746,142 @@ func (c *CachingStore) depsForReconcileLocked(id string, freshBead Bead, depMap 
 	return freshDeps
 }
 
-// recoverMissingFromList re-fetches any cached active bead that didn't appear
-// in freshByID and merges verified-alive ones back. This guards against
-// cleanly incomplete List results: a List that drops an active bead must not
-// synthesize a spurious bead.closed event for it.
+// cacheMissingBatchSize bounds how many missing/stale bead IDs CachingStore
+// looks up per backing ExactBatchGetter call during reconciliation and
+// live-list refresh. Keeping chunks in the 100-200 range turns a bulk close of
+// hundreds of beads into a handful of indexed queries instead of hundreds of
+// sequential single-ID Gets while keeping SQL IN-lists and bd show argv small.
+const cacheMissingBatchSize = 150
+
+type batchBeadFetchResult struct {
+	found    map[string]Bead
+	notFound map[string]struct{}
+	errs     map[string]error
+}
+
+// fetchBackingBeadsBatch resolves the current backing state for every ID in
+// ids using chunked ExactBatchGetter calls (cacheMissingBatchSize per query)
+// when the backing store supports it, falling back to per-ID Get for stores
+// without batch support or for IDs left unresolved by the batch reader.
 //
-// On ErrNotFound the bead is left absent so the diff path can emit
-// bead.closed as before. When Get confirms a closed bead, the returned map
-// carries that fresh row so the diff path can emit an authoritative close
-// payload instead of a stale cached status flip. On any other error the cached
-// entry is merged back conservatively, deferring the close to a later scan
-// when the backing store's state is unambiguous. Callers must own freshByID
-// and not access it concurrently while recovery is running.
+// An empty ids slice returns immediately without making any backing call.
+func (c *CachingStore) fetchBackingBeadsBatch(op string, ids []string) batchBeadFetchResult {
+	res := batchBeadFetchResult{
+		found:    make(map[string]Bead),
+		notFound: make(map[string]struct{}),
+		errs:     make(map[string]error),
+	}
+	if len(ids) == 0 {
+		return res
+	}
+
+	// Deduplicate and sort so batching is deterministic regardless of caller
+	// map iteration order.
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	sort.Strings(unique)
+
+	fetchPerID := func(perIDs []string) {
+		for _, id := range perIDs {
+			bead, err := c.backing.Get(id)
+			switch {
+			case err == nil:
+				if bead.ID != id {
+					mismatch := fmt.Errorf("backing returned bead %q", bead.ID)
+					c.recordProblem(op, fmt.Errorf("%s: %w", id, mismatch))
+					res.errs[id] = mismatch
+					continue
+				}
+				res.found[id] = cloneBead(bead)
+			case errors.Is(err, ErrNotFound):
+				res.notFound[id] = struct{}{}
+			default:
+				c.recordProblem(op, fmt.Errorf("%s: %w", id, err))
+				res.errs[id] = err
+			}
+		}
+	}
+
+	getter, hasBatch := c.backing.(ExactBatchGetter)
+	if !hasBatch {
+		fetchPerID(unique)
+		return res
+	}
+
+	for start := 0; start < len(unique); start += cacheMissingBatchSize {
+		chunk := unique[start:min(start+cacheMissingBatchSize, len(unique))]
+		found, unresolved, err := getter.GetExactBatch(chunk)
+		if err != nil {
+			if errors.Is(err, ErrExactBatchGetUnsupported) {
+				fetchPerID(unique[start:])
+				return res
+			}
+			c.recordProblem(op, fmt.Errorf("batch of %d ids: %w", len(chunk), err))
+			for _, id := range chunk {
+				res.errs[id] = err
+			}
+			continue
+		}
+
+		chunkSet := make(map[string]struct{}, len(chunk))
+		for _, id := range chunk {
+			chunkSet[id] = struct{}{}
+		}
+		unresolvedSet := make(map[string]struct{}, len(unresolved))
+		var toResolve []string
+		for _, id := range unresolved {
+			if _, inChunk := chunkSet[id]; !inChunk {
+				continue
+			}
+			if _, dup := unresolvedSet[id]; dup {
+				continue
+			}
+			unresolvedSet[id] = struct{}{}
+			toResolve = append(toResolve, id)
+		}
+		for _, id := range chunk {
+			if _, isUnresolved := unresolvedSet[id]; isUnresolved {
+				continue
+			}
+			if bead, ok := found[id]; ok {
+				if bead.ID != id {
+					mismatch := fmt.Errorf("backing returned bead %q", bead.ID)
+					c.recordProblem(op, fmt.Errorf("%s: %w", id, mismatch))
+					res.errs[id] = mismatch
+					continue
+				}
+				res.found[id] = cloneBead(bead)
+			} else {
+				res.notFound[id] = struct{}{}
+			}
+		}
+		if len(toResolve) > 0 {
+			fetchPerID(toResolve)
+		}
+	}
+	return res
+}
+
+// recoverMissingFromList re-fetches any cached active bead that didn't appear
+// in freshByID (in batches via ExactBatchGetter when supported) and merges
+// verified-alive ones back. This guards against cleanly incomplete List
+// results: a List that drops an active bead must not synthesize a spurious
+// bead.closed event for it.
+//
+// On confirmed absence (ErrNotFound) the bead is left absent so the diff path
+// can emit bead.closed as before. When backing lookup confirms a closed bead,
+// the returned map carries that fresh row so the diff path can emit an
+// authoritative close payload instead of a stale cached status flip. On any
+// other error the cached entry is merged back conservatively, deferring the
+// close to a later scan when the backing store's state is unambiguous. Callers
+// must own freshByID and not access it concurrently while recovery is running.
 func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[string]Bead {
 	c.mu.RLock()
 	candidates := make(map[string]Bead)
@@ -774,41 +898,34 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[str
 	if len(candidates) == 0 {
 		return nil
 	}
+	candidateIDs := make([]string, 0, len(candidates))
+	for id := range candidates {
+		candidateIDs = append(candidateIDs, id)
+	}
+	fetched := c.fetchBackingBeadsBatch("verify missing bead before close", candidateIDs)
+
 	var confirmedClosed map[string]Bead
 	var recoveredAlive int64
 	var deferredClose int64
 	for id, cached := range candidates {
-		bead, err := c.backing.Get(id)
-		switch {
-		case err == nil:
-			if bead.ID != id {
-				c.recordProblem(
-					"verify missing bead before close",
-					fmt.Errorf("%s: backing returned bead %q", id, bead.ID),
-				)
-				freshByID[id] = cached
-				deferredClose++
-				continue
-			}
+		if bead, ok := fetched.found[id]; ok {
 			if bead.Status == "closed" {
 				if confirmedClosed == nil {
 					confirmedClosed = make(map[string]Bead)
 				}
-				confirmedClosed[id] = cloneBead(bead)
+				confirmedClosed[id] = bead
 				continue
 			}
-			freshByID[id] = cloneBead(bead)
+			freshByID[id] = bead
 			recoveredAlive++
-		case errors.Is(err, ErrNotFound):
-			// Confirmed gone; let the diff path emit bead.closed.
-		default:
-			c.recordProblem(
-				"verify missing bead before close",
-				fmt.Errorf("%s: %w", id, err),
-			)
-			freshByID[id] = cached
-			deferredClose++
+			continue
 		}
+		if _, ok := fetched.notFound[id]; ok {
+			// Confirmed gone; let the diff path emit bead.closed.
+			continue
+		}
+		freshByID[id] = cached
+		deferredClose++
 	}
 	if recoveredAlive != 0 || deferredClose != 0 {
 		c.mu.Lock()

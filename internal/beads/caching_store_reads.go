@@ -2,7 +2,6 @@ package beads
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -303,32 +302,12 @@ func (c *CachingStore) cacheServableForListQueryLocked(query ListQuery) bool {
 
 func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, items []Bead) []Bead {
 	var notifications []cacheNotification
-	refreshedParents := make(map[string]Bead)
-	removedParents := make(map[string]struct{})
-	refreshedLiveMissing := make(map[string]Bead)
-	removedLiveMissing := make(map[string]struct{})
-	for _, id := range c.staleParentCacheIDs(query.ParentID, items) {
-		fresh, err := c.backing.Get(id)
-		switch {
-		case err == nil:
-			refreshedParents[id] = cloneBead(fresh)
-		case errors.Is(err, ErrNotFound):
-			removedParents[id] = struct{}{}
-		default:
-			c.recordProblem("refresh parent cache during list", fmt.Errorf("%s: %w", id, err))
-		}
-	}
-	for _, id := range c.staleLiveCacheIDs(query, items) {
-		fresh, err := c.backing.Get(id)
-		switch {
-		case err == nil:
-			refreshedLiveMissing[id] = cloneBead(fresh)
-		case errors.Is(err, ErrNotFound):
-			removedLiveMissing[id] = struct{}{}
-		default:
-			c.recordProblem("refresh live cache during list", fmt.Errorf("%s: %w", id, err))
-		}
-	}
+	parentFetched := c.fetchBackingBeadsBatch("refresh parent cache during list", c.staleParentCacheIDs(query.ParentID, items))
+	refreshedParents := parentFetched.found
+	removedParents := parentFetched.notFound
+	liveFetched := c.fetchBackingBeadsBatch("refresh live cache during list", c.staleLiveCacheIDs(query, items))
+	refreshedLiveMissing := liveFetched.found
+	removedLiveMissing := liveFetched.notFound
 	if len(items) == 0 && len(refreshedParents) == 0 && len(removedParents) == 0 &&
 		len(refreshedLiveMissing) == 0 && len(removedLiveMissing) == 0 {
 		return items

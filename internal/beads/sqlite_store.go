@@ -1037,6 +1037,61 @@ func (s *SQLiteStore) Get(id string) (Bead, error) {
 	return b, nil
 }
 
+const sqliteExactBatchMaxIDs = 500
+
+// GetExactBatch retrieves multiple beads by exact ID in bounded SQL IN-list
+// queries against the primary key. Absent IDs are omitted from both found and
+// unresolved.
+func (s *SQLiteStore) GetExactBatch(ids []string) (map[string]Bead, []string, error) {
+	if err := s.ensureOpen(); err != nil {
+		return nil, nil, err
+	}
+	found := make(map[string]Bead, len(ids))
+	if len(ids) == 0 {
+		return found, nil, nil
+	}
+	uniqueIDs, requested := dedupeBatchIDs(ids)
+	if len(uniqueIDs) == 0 {
+		return found, nil, nil
+	}
+	projection := s.sqliteBeadProjection()
+	for start := 0; start < len(uniqueIDs); start += sqliteExactBatchMaxIDs {
+		chunk := uniqueIDs[start:min(start+sqliteExactBatchMaxIDs, len(uniqueIDs))]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, err := s.readDB.QueryContext(
+			context.Background(),
+			`SELECT `+projection+` FROM beads b WHERE b.id IN (`+strings.Join(placeholders, ",")+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, nil, fmt.Errorf("getting beads batch: %w", err)
+		}
+		for rows.Next() {
+			b, err := scanSQLiteBead(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, nil, fmt.Errorf("scanning bead in batch: %w", err)
+			}
+			if requested[b.ID] {
+				found[b.ID] = b
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, nil, fmt.Errorf("iterating beads batch: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, nil, fmt.Errorf("closing beads batch: %w", err)
+		}
+	}
+	return found, nil, nil
+}
+
 func (s *SQLiteStore) revisionSelectExpr(tableAlias string) string {
 	if !s.hasRevisionColumn {
 		return "0"
