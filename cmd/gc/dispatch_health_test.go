@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -448,6 +449,177 @@ func TestDispatchStatusFirstLineWhenHealthMissingOrStale(t *testing.T) {
 		line := firstLine(out.String())
 		if !strings.Contains(line, "the check is not running") {
 			t.Fatalf("first line at 91s = %q, want 'the check is not running'", line)
+		}
+	})
+}
+
+func TestDispatchUnopenableRigStoreReportsDegradedAndListsOtherTickets(t *testing.T) {
+	setupCityWithBrokenRig := func(t *testing.T, seedValidStores bool) (cityDir string) {
+		t.Helper()
+		root := t.TempDir()
+		cityDir = filepath.Join(root, "city")
+		rig1Dir := filepath.Join(root, "rig1")
+		rig2Dir := filepath.Join(root, "rig2")
+		for _, dir := range []string{
+			filepath.Join(cityDir, ".gc"),
+			filepath.Join(rig1Dir, ".gc"),
+			filepath.Join(rig2Dir, ".gc"),
+		} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Write a truncated/corrupt file bead store in rig1 so opening rig1 fails.
+		if err := os.WriteFile(filepath.Join(rig1Dir, ".gc", "beads.json"), []byte(`{"seq":1,"beads":[{"id":`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Seed city store and rig2 store as valid file stores.
+		cityStore, err := beads.OpenFileStore(fsys.OSFS{}, filepath.Join(cityDir, ".gc", "beads.json"))
+		if err != nil {
+			t.Fatalf("open city file store: %v", err)
+		}
+		rig2Store, err := beads.OpenFileStore(fsys.OSFS{}, filepath.Join(rig2Dir, ".gc", "beads.json"))
+		if err != nil {
+			t.Fatalf("open rig2 file store: %v", err)
+		}
+		if seedValidStores {
+			oldTime := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+			if _, err := cityStore.Create(beads.Bead{
+				Title: "city routed work",
+				Type:  "task",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "lane",
+					dispatchAtMetadataKey:        oldTime,
+				},
+			}); err != nil {
+				t.Fatalf("seed city ticket: %v", err)
+			}
+			// Advance rig2's sequence so its routed ticket ID does not collide
+			// with the city store's gc-1 in the merged scan map.
+			if seedDummy, err := rig2Store.Create(beads.Bead{
+				Title: "rig2 seed",
+				Type:  "task",
+			}); err != nil {
+				t.Fatalf("seed rig2 dummy: %v", err)
+			} else if err := rig2Store.Close(seedDummy.ID); err != nil {
+				t.Fatalf("close rig2 dummy: %v", err)
+			}
+			if _, err := rig2Store.Create(beads.Bead{
+				Title: "rig2 routed work",
+				Type:  "task",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig2/worker",
+					dispatchAtMetadataKey:        oldTime,
+				},
+			}); err != nil {
+				t.Fatalf("seed rig2 ticket: %v", err)
+			}
+		}
+
+		cityToml := "[workspace]\nname = \"rigfail-city\"\n\n[beads]\nprovider = \"file\"\n\n[dispatch]\nconfirm = \"on\"\n\n[[agent]]\nname = \"lane\"\nmax_active_sessions = 1\n\n[[agent]]\nname = \"worker\"\ndir = \"rig2\"\nmax_active_sessions = 1\n\n[[rigs]]\nname = \"rig1\"\npath = \"" + rig1Dir + "\"\n\n[[rigs]]\nname = \"rig2\"\npath = \"" + rig2Dir + "\"\n"
+		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityToml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		setCwd(t, cityDir)
+		t.Setenv("GC_CITY", cityDir)
+		t.Setenv("GC_CITY_PATH", cityDir)
+		t.Setenv("GC_BEADS", "file")
+		t.Setenv("GC_SESSION", "fake")
+		origCityFlag := cityFlag
+		cityFlag = cityDir
+		t.Cleanup(func() { cityFlag = origCityFlag })
+		return cityDir
+	}
+
+	firstLine := func(s string) string {
+		line, _, _ := strings.Cut(s, "\n")
+		return line
+	}
+
+	t.Run("broken_rig_with_no_other_tickets_marks_health_non_ok_and_status_names_scope", func(t *testing.T) {
+		cityDir := setupCityWithBrokenRig(t, false)
+
+		var tickOut, tickErr bytes.Buffer
+		if code := cmdDispatchTick(&tickOut, &tickErr); code != 0 {
+			t.Fatalf("cmdDispatchTick exit = %d, stderr=%q", code, tickErr.String())
+		}
+
+		raw, err := os.ReadFile(dispatchHealthPath(cityDir))
+		if err != nil {
+			t.Fatalf("read health file: %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("decode health JSON: %v\n%s", err, raw)
+		}
+		if decoded["state"] == dispatchHealthStateOK {
+			t.Fatalf("health state = %q with unopenable rig1, want non-ok:\n%s", decoded["state"], raw)
+		}
+		if !strings.Contains(string(raw), "rig rig1") {
+			t.Fatalf("health file did not name skipped scope 'rig rig1':\n%s", raw)
+		}
+		if strings.Contains(string(raw), cityDir) {
+			t.Fatalf("health file leaked filesystem path %q:\n%s", cityDir, raw)
+		}
+
+		var statusOut, statusErr bytes.Buffer
+		if code := cmdDispatchStatus(&statusOut, &statusErr); code != 0 {
+			t.Fatalf("cmdDispatchStatus exit = %d, stderr=%q", code, statusErr.String())
+		}
+		line := firstLine(statusOut.String())
+		if strings.HasPrefix(line, "dispatch check ok") {
+			t.Fatalf("status first line = %q, must not claim ok when rig1 was skipped", line)
+		}
+		if !strings.Contains(line, "skipped") || !strings.Contains(line, "rig rig1") {
+			t.Fatalf("status first line = %q, want skipped scope 'rig rig1'", line)
+		}
+	})
+
+	t.Run("broken_rig_still_lists_other_rig_and_city_tickets", func(t *testing.T) {
+		cityDir := setupCityWithBrokenRig(t, true)
+
+		var tickOut, tickErr bytes.Buffer
+		if code := cmdDispatchTick(&tickOut, &tickErr); code != 0 {
+			t.Fatalf("cmdDispatchTick exit = %d, stderr=%q", code, tickErr.String())
+		}
+		raw, err := os.ReadFile(dispatchHealthPath(cityDir))
+		if err != nil {
+			t.Fatalf("read health file: %v", err)
+		}
+		if !strings.Contains(string(raw), "rig rig1") {
+			t.Fatalf("health file missing skipped scope 'rig rig1':\n%s", raw)
+		}
+
+		var statusOut, statusErr bytes.Buffer
+		if code := cmdDispatchStatus(&statusOut, &statusErr); code != 0 {
+			t.Fatalf("cmdDispatchStatus exit = %d, stderr=%q", code, statusErr.String())
+		}
+		out := statusOut.String()
+		line := firstLine(out)
+		if !strings.Contains(line, "skipped") || !strings.Contains(line, "rig rig1") {
+			t.Fatalf("status first line = %q, want skipped scope 'rig rig1'", line)
+		}
+		if !strings.Contains(out, "lane is asleep") || !strings.Contains(out, "rig2/worker is asleep") {
+			t.Fatalf("status output missing tickets from healthy city/rig2 stores:\n%s", out)
+		}
+	})
+
+	t.Run("status_without_health_file_still_names_skipped_scope", func(t *testing.T) {
+		_ = setupCityWithBrokenRig(t, false)
+
+		var statusOut, statusErr bytes.Buffer
+		if code := cmdDispatchStatus(&statusOut, &statusErr); code != 0 {
+			t.Fatalf("cmdDispatchStatus exit = %d, stderr=%q", code, statusErr.String())
+		}
+		line := firstLine(statusOut.String())
+		if !strings.Contains(line, "the check is not running") {
+			t.Fatalf("status first line = %q, want 'the check is not running'", line)
+		}
+		if !strings.Contains(line, "skipped") || !strings.Contains(line, "rig rig1") {
+			t.Fatalf("status first line = %q, want skipped scope 'rig rig1'", line)
 		}
 	})
 }

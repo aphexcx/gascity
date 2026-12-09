@@ -20,8 +20,9 @@ const (
 	dispatchHealthFileName = "never-silent-health.json"
 	dispatchHealthStaleAge = 90 * time.Second
 
-	dispatchHealthStateOK      = "ok"
-	dispatchHealthStateOverdue = "overdue"
+	dispatchHealthStateOK       = "ok"
+	dispatchHealthStateDegraded = "degraded"
+	dispatchHealthStateOverdue  = "overdue"
 )
 
 type dispatchItemState string
@@ -46,6 +47,7 @@ type dispatchHealth struct {
 	OverdueCount      int                  `json:"overdue_count"`
 	QueuedCount       int                  `json:"queued_count"`
 	InTurnCount       int                  `json:"in_turn_count"`
+	SkippedScopes     []string             `json:"skipped_scopes,omitempty"`
 	Items             []dispatchHealthItem `json:"items"`
 }
 
@@ -75,6 +77,7 @@ type dispatchScanOptions struct {
 	Now              time.Time
 	CityStore        beads.Store
 	RigStores        map[string]beads.Store
+	SkippedScopes    []string
 	SessionStore     beads.Store
 	MailStore        beads.Store
 	SessionIdleProbe func(sessionpkg.Info) (idle bool, known bool)
@@ -104,6 +107,7 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 		CheckedAt:         now.Format(time.RFC3339),
 		BoundSeconds:      int64(claimBound.Seconds()),
 		QueueBoundSeconds: int64(queueBound.Seconds()),
+		SkippedScopes:     normalizeDispatchSkippedScopes(opts.SkippedScopes),
 		Items:             []dispatchHealthItem{},
 	}
 
@@ -236,8 +240,11 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 		}
 	}
 
-	if health.OverdueCount > 0 {
+	switch {
+	case health.OverdueCount > 0:
 		health.State = dispatchHealthStateOverdue
+	case len(health.SkippedScopes) > 0:
+		health.State = dispatchHealthStateDegraded
 	}
 	return health, explanations, nil
 }
@@ -355,6 +362,8 @@ func dispatchSessionIsClaude(info sessionpkg.Info, cfg *config.City) bool {
 	return strings.EqualFold(strings.TrimSpace(sessionpkg.ProviderFamilyFromInfo(info, fallback)), "claude")
 }
 
+// residency:allow — the dispatch scan deduplicates the city store and
+// non-suspended rig stores already opened by the caller; it resolves no owner.
 func collectDispatchWorkStores(cityStore beads.Store, rigStores map[string]beads.Store) []beads.Store {
 	var stores []beads.Store
 	seen := make(map[beads.Store]bool)
@@ -438,27 +447,58 @@ func readDispatchHealth(cityPath string) (dispatchHealth, bool, error) {
 
 // dispatchHealthStatusLine formats the mandatory first line of `gc dispatch status`.
 // When the health file is missing, unreadable, or older than 90 seconds, it
-// reports that the check is not running.
-func dispatchHealthStatusLine(cityPath string, now time.Time) string {
+// reports that the check is not running, and it carries any skipped rig scopes
+// from either the health file or the live scan.
+func dispatchHealthStatusLine(cityPath string, now time.Time, liveSkipped []string) string {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	liveNorm := normalizeDispatchSkippedScopes(liveSkipped)
+	skippedSuffix := func(scopes []string) string {
+		if len(scopes) == 0 {
+			return ""
+		}
+		return fmt.Sprintf("; skipped=%s", strings.Join(scopes, ", "))
+	}
+
 	health, exists, err := readDispatchHealth(cityPath)
 	if !exists {
-		return "the check is not running (health file missing)"
+		return fmt.Sprintf("the check is not running (health file missing%s)", skippedSuffix(liveNorm))
 	}
 	if err != nil {
-		return fmt.Sprintf("the check is not running (health file unreadable: %v)", err)
+		return fmt.Sprintf("the check is not running (health file unreadable: %v%s)", err, skippedSuffix(liveNorm))
 	}
 	checkedAt, ok := parseRFC3339Metadata(health.CheckedAt)
 	if !ok {
-		return "the check is not running (health file missing checked_at timestamp)"
+		return fmt.Sprintf("the check is not running (health file missing checked_at timestamp%s)", skippedSuffix(liveNorm))
 	}
 	age := now.Sub(checkedAt)
 	if age > dispatchHealthStaleAge {
-		return fmt.Sprintf("the check is not running (last check %d s ago, at %s)",
-			int64(age.Seconds()), health.CheckedAt)
+		return fmt.Sprintf("the check is not running (last check %d s ago, at %s%s)",
+			int64(age.Seconds()), health.CheckedAt, skippedSuffix(liveNorm))
 	}
-	return fmt.Sprintf("dispatch check %s (checked %s; overdue=%d queued=%d in_turn=%d)",
-		health.State, health.CheckedAt, health.OverdueCount, health.QueuedCount, health.InTurnCount)
+	skipped := normalizeDispatchSkippedScopes(health.SkippedScopes, liveNorm)
+	state := health.State
+	if state == dispatchHealthStateOK && len(skipped) > 0 {
+		state = dispatchHealthStateDegraded
+	}
+	return fmt.Sprintf("dispatch check %s (checked %s; overdue=%d queued=%d in_turn=%d%s)",
+		state, health.CheckedAt, health.OverdueCount, health.QueuedCount, health.InTurnCount, skippedSuffix(skipped))
+}
+
+func normalizeDispatchSkippedScopes(lists ...[]string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, list := range lists {
+		for _, raw := range list {
+			scope := strings.TrimSpace(raw)
+			if scope == "" || seen[scope] {
+				continue
+			}
+			seen[scope] = true
+			out = append(out, scope)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

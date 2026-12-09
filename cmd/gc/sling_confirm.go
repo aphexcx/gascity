@@ -15,6 +15,8 @@ import (
 	"github.com/gastownhall/gascity/internal/sling"
 )
 
+const dispatchByMetadataKey = beadmeta.DispatchByMetadataKey
+
 // slingConfirmFlags holds the active CLI --wait / --no-wait overrides for a
 // single gc sling invocation without changing the signatures of cmdSling,
 // doSling, or internal/sling.
@@ -134,7 +136,10 @@ func slingConfirmPreRoute(
 	defer closeSess()
 
 	now := time.Now().UTC()
-	rigStores := slingConfirmRigStores(deps)
+	var rigStores map[string]beads.Store
+	if rigName, rigStore, ok := slingConfirmRigScope(deps); ok {
+		rigStores = map[string]beads.Store{rigName: rigStore}
+	}
 	preExp := explainDispatch(dispatchExplainInput{
 		Bead:           bead,
 		Now:            now,
@@ -228,7 +233,10 @@ func slingConfirmAfterRoute(
 	noWaitEffective := pre.noWait || (!pre.waitFlag && isSlingInsideWorkflowStep(deps, sessStore))
 
 	wakeRequested := false
-	rigStores := slingConfirmRigStores(deps)
+	var rigStores map[string]beads.Store
+	if rigName, rigStore, ok := slingConfirmRigScope(deps); ok {
+		rigStores = map[string]beads.Store{rigName: rigStore}
+	}
 	readExplain := func(now time.Time, alreadyRouted bool, poke error) (dispatchExplanation, beads.Bead) {
 		b, _ := readSlingConfirmBeadLive(deps.Store, beadID)
 		exp := explainDispatch(dispatchExplainInput{
@@ -431,15 +439,15 @@ func slingNotifierPokeErr(n sling.Notifier) error {
 	return nil
 }
 
-func slingConfirmRigStores(deps slingDeps) map[string]beads.Store {
+func slingConfirmRigScope(deps slingDeps) (string, beads.Store, bool) {
 	if deps.Store == nil || !strings.HasPrefix(deps.StoreRef, "rig:") {
-		return nil
+		return "", nil, false
 	}
 	rigName := strings.TrimSpace(strings.TrimPrefix(deps.StoreRef, "rig:"))
 	if rigName == "" {
-		return nil
+		return "", nil, false
 	}
-	return map[string]beads.Store{rigName: deps.Store}
+	return rigName, deps.Store, true
 }
 
 func slingConfirmSessionStore(deps slingDeps) (beads.Store, func()) {
@@ -496,21 +504,26 @@ func isSlingInsideWorkflowStep(deps slingDeps, sessStore beads.Store) bool {
 	if err != nil || strings.TrimSpace(claimID) == "" {
 		return false
 	}
-	for _, st := range []beads.Store{deps.Store, sessStore} {
-		if st == nil {
-			continue
-		}
-		claimed, err := liveBeadRead(st, claimID)
-		if err != nil {
-			continue
-		}
-		if strings.TrimSpace(claimed.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" ||
-			strings.TrimSpace(claimed.Metadata[beadmeta.StepIDMetadataKey]) != "" {
-			return true
-		}
-		return false
+	if found, isStep := claimBeadIsWorkflowStep(deps.Store, claimID); found {
+		return isStep
+	}
+	if found, isStep := claimBeadIsWorkflowStep(sessStore, claimID); found {
+		return isStep
 	}
 	return false
+}
+
+func claimBeadIsWorkflowStep(st beads.Store, claimID string) (found, isStep bool) {
+	if st == nil {
+		return false, false
+	}
+	claimed, err := liveBeadRead(st, claimID)
+	if err != nil {
+		return false, false
+	}
+	isStep = strings.TrimSpace(claimed.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" ||
+		strings.TrimSpace(claimed.Metadata[beadmeta.StepIDMetadataKey]) != ""
+	return true, isStep
 }
 
 // maybePrintBdReopenRoutedLine adds the one-line reopen reminder after bd's

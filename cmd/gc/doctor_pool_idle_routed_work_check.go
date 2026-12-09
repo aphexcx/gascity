@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
@@ -157,18 +158,23 @@ func (c *poolIdleRoutedWorkCheck) collectStoreFindings(store beads.Store, label 
 	if err != nil {
 		return nil, fmt.Errorf("listing routed work: %w", err)
 	}
-	eligibleTemplates := make(map[string]bool, len(idleByTemplate))
-	for template := range idleByTemplate {
-		eligibleTemplates[template] = true
+	workByTemplate := make(map[string][]string)
+	for _, b := range items {
+		template := b.Metadata[beadmeta.RoutedToMetadataKey]
+		if len(idleByTemplate[template]) == 0 || strings.TrimSpace(b.Assignee) != "" || b.Status != "open" {
+			continue
+		}
+		workByTemplate[template] = append(workByTemplate[template], b.ID)
 	}
-	return collectPoolIdleRoutedWorkFindings(
-		c.cfg,
-		c.cityPath,
-		store,
-		cliSessionStore(store, c.cfg, c.cityPath),
-		sessions,
-		items,
-		eligibleTemplates,
-		label,
-	), nil
+	var findings []poolIdleRoutedWorkFinding
+	for template, beadIDs := range workByTemplate {
+		idle := idleByTemplate[template]
+		sort.Strings(beadIDs)
+		sort.Strings(idle)
+		findings = append(findings, poolIdleRoutedWorkFinding{
+			scope: label, template: template, beadIDs: beadIDs, idleInstances: idle,
+		})
+	}
+	sort.Slice(findings, func(i, j int) bool { return findings[i].template < findings[j].template })
+	return findings, nil
 }

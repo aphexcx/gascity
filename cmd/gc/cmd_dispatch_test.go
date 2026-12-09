@@ -2,13 +2,16 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -245,6 +248,258 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 		assertNoDispatchArtifacts(t, cityDir, nil, nil)
 	})
 
+	t.Run("doctor pool-idle-routed-work check preserves base bytes and query counts", func(t *testing.T) {
+		const (
+			tpl         = "rig/builder"
+			wantFixHint = "nudge the idle instance (gc session nudge <name>) or investigate why it has not claimed the routed work"
+		)
+		baseCfg := &config.City{Agents: []config.Agent{{Name: "builder", Dir: "rig"}}}
+
+		makeSess := func(id, template, state, trigger, claim string) beads.Bead {
+			meta := map[string]string{
+				"template":     template,
+				"state":        state,
+				"session_name": id,
+			}
+			if trigger != "" {
+				meta["gc.trigger_bead_id"] = trigger
+			}
+			if claim != "" {
+				meta["current_claim_bead_id"] = claim
+			}
+			return beads.Bead{
+				ID:       id,
+				Status:   "open",
+				Type:     "session",
+				Labels:   []string{"gc:session"},
+				Metadata: meta,
+			}
+		}
+		makeWork := func(id, routed, status, assignee string, extra map[string]string) beads.Bead {
+			meta := map[string]string{}
+			if routed != "" {
+				meta["gc.routed_to"] = routed
+			}
+			for k, v := range extra {
+				meta[k] = v
+			}
+			return beads.Bead{
+				ID:       id,
+				Title:    "sample work",
+				Type:     "task",
+				Status:   status,
+				Assignee: assignee,
+				Metadata: meta,
+			}
+		}
+
+		blockedClosedFail := makeWork("Y", tpl, "open", "", nil)
+		blockedClosedFail.Dependencies = []beads.Dep{{IssueID: "Y", DependsOnID: "Q", Type: "blocks"}}
+
+		blockedOpen := makeWork("Y", tpl, "open", "", nil)
+		blockedOpen.Dependencies = []beads.Dep{{IssueID: "Y", DependsOnID: "Q", Type: "blocks"}}
+
+		blockedOtherStore := makeWork("Y", tpl, "open", "", nil)
+		blockedOtherStore.Dependencies = []beads.Dep{{IssueID: "Y", DependsOnID: "other-rig-1", Type: "blocks"}}
+
+		bigCfg := &config.City{}
+		var bigRows []beads.Bead
+		var bigDetails []string
+		for i := 0; i < 10; i++ {
+			name := fmt.Sprintf("worker-%d", i)
+			bigCfg.Agents = append(bigCfg.Agents, config.Agent{Name: name})
+			bigRows = append(bigRows, makeSess("session-"+name, name, "active", "", ""))
+			var ids []string
+			for j := 0; j < 5; j++ {
+				id := fmt.Sprintf("work-%d-%d", i, j)
+				ids = append(ids, id)
+				bigRows = append(bigRows, makeWork(id, name, "open", "", nil))
+			}
+			bigDetails = append(bigDetails, fmt.Sprintf("city pool %s has 5 unclaimed routed bead(s) (%s) while 1 instance(s) sit idle (session-%s)",
+				name, strings.Join(ids, ", "), name))
+		}
+
+		cases := []struct {
+			name        string
+			cfg         *config.City
+			rows        []beads.Bead
+			wantMsg     string
+			wantDetails []string
+		}{
+			{
+				name: "baseline",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "active", "", ""),
+					makeWork("Y", tpl, "open", "", nil),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "hook_claim_without_trigger",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "active", "", ""),
+					makeSess("S-B", tpl, "active", "", "W"),
+					makeWork("W", tpl, "in_progress", "S-B", map[string]string{"gc.session_id": "S-B"}),
+					makeWork("Y", tpl, "open", "", nil),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 2 instance(s) sit idle (S-A, S-B)"},
+			},
+			{
+				name: "start_failures",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "active", "", ""),
+					makeWork("Y", tpl, "open", "", map[string]string{"gc.start_failures": "1", "gc.start_failure": "spawn failed"}),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "parked_at",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "active", "", ""),
+					makeWork("Y", tpl, "open", "", map[string]string{"gc.parked_at": "2026-12-09T00:00:00Z"}),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "blocks_dep_on_closed_failed",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "active", "", ""),
+					blockedClosedFail,
+					makeWork("Q", "", "closed", "", map[string]string{"gc.outcome": "fail"}),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "blocks_dep_on_open",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "active", "", ""),
+					blockedOpen,
+					makeWork("Q", "", "open", "", nil),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "blocks_dep_in_another_store",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "active", "", ""),
+					blockedOtherStore,
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "idle_session_quarantined",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "quarantined", "", ""),
+					makeWork("Y", tpl, "open", "", nil),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "idle_session_suspended",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "suspended", "", ""),
+					makeWork("Y", tpl, "open", "", nil),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "idle_session_failed_create",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "failed-create", "", ""),
+					makeWork("Y", tpl, "open", "", nil),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "idle_session_archived",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "archived", "", ""),
+					makeWork("Y", tpl, "open", "", nil),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "closed_trigger_beside_idle",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "active", "", ""),
+					makeSess("S-C", tpl, "active", "Z", ""),
+					makeWork("Z", tpl, "closed", "", nil),
+					makeWork("Y", tpl, "open", "", nil),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name: "started_not_claimed_trigger",
+				cfg:  baseCfg,
+				rows: []beads.Bead{
+					makeSess("S-A", tpl, "active", "", ""),
+					makeSess("S-D", tpl, "active", "Y", ""),
+					makeWork("Y", tpl, "open", "", nil),
+				},
+				wantMsg:     "1 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: []string{"city pool rig/builder has 1 unclaimed routed bead(s) (Y) while 1 instance(s) sit idle (S-A)"},
+			},
+			{
+				name:        "ten_pools_fifty_routed",
+				cfg:         bigCfg,
+				rows:        bigRows,
+				wantMsg:     "10 pool(s) have unclaimed routed work while an instance sits idle",
+				wantDetails: bigDetails,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cityDir := t.TempDir()
+				cs := &dispatchDoctorCountingStore{Store: beads.NewMemStoreFrom(0, tc.rows, nil)}
+				res := newPoolIdleRoutedWorkCheck(tc.cfg, cityDir, func(string) (beads.Store, error) {
+					return cs, nil
+				}).Run(&doctor.CheckContext{})
+
+				if res.Status != doctor.StatusWarning {
+					t.Fatalf("status = %v, want %v (msg=%q details=%v)", res.Status, doctor.StatusWarning, res.Message, res.Details)
+				}
+				if res.Message != tc.wantMsg {
+					t.Fatalf("message = %q, want %q", res.Message, tc.wantMsg)
+				}
+				if res.FixHint != wantFixHint {
+					t.Fatalf("fix hint = %q, want %q", res.FixHint, wantFixHint)
+				}
+				if !reflect.DeepEqual(res.Details, tc.wantDetails) {
+					t.Fatalf("details = %#v, want %#v", res.Details, tc.wantDetails)
+				}
+				if cs.lists != 2 || cs.gets != 0 {
+					t.Fatalf("store calls = (lists=%d, gets=%d), want (lists=2, gets=0)", cs.lists, cs.gets)
+				}
+				assertNoDispatchArtifacts(t, cityDir, cs.Store, nil)
+			})
+		}
+	})
+
 	t.Run("sling blocked assigned asleep held and json switch off", func(t *testing.T) {
 		cityDir := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
@@ -363,6 +618,22 @@ echo "bd:$*"
 		}
 		assertNoDispatchArtifacts(t, cityDir, nil, nil)
 	})
+}
+
+type dispatchDoctorCountingStore struct {
+	beads.Store
+	lists int
+	gets  int
+}
+
+func (s *dispatchDoctorCountingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.lists++
+	return s.Store.List(q)
+}
+
+func (s *dispatchDoctorCountingStore) Get(id string) (beads.Bead, error) {
+	s.gets++
+	return s.Store.Get(id)
 }
 
 func TestDispatchCommandRegisteredAndTickRespectsSwitch(t *testing.T) {
