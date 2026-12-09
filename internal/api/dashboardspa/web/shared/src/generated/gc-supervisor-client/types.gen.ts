@@ -13355,6 +13355,10 @@ export type PostV0CityByCityNameExtmsgOutboundErrors = {
      * Service Unavailable
      */
     503: ErrorModel;
+    /**
+     * Gateway Timeout
+     */
+    504: ErrorModel;
 };
 
 export type PostV0CityByCityNameExtmsgOutboundError = PostV0CityByCityNameExtmsgOutboundErrors[keyof PostV0CityByCityNameExtmsgOutboundErrors];

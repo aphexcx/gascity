@@ -2,24 +2,49 @@ package beads
 
 import "context"
 
-// QueuedListReader can cancel a List waiting to start. Once a read starts, the
-// provider retains its normal retry budget and single-flight ownership; caller
-// cancellation must not release that ownership while a statement may still run.
+// ContextListReader is an optional List capability for callers that propagate
+// their context into both read-slot queuing and the backing list read itself.
+type ContextListReader interface {
+	ListContext(context.Context, ListQuery) ([]Bead, error)
+}
+
+// QueuedListReader propagates a caller context into both waiting for a read
+// slot and executing the backing list read. Single-flight gate ownership is
+// released only after the active backing call returns, so cancellation never
+// overlaps two backing reads on the same slot.
 type QueuedListReader interface {
 	ListWithQueueContext(context.Context, ListQuery) ([]Bead, error)
 }
 
+// ListContext forwards caller cancellation and deadlines through a reader's
+// optional context-aware list capability. Readers without that capability
+// retain their normal List behavior.
+func ListContext(ctx context.Context, reader interface {
+	List(ListQuery) ([]Bead, error)
+}, query ListQuery,
+) ([]Bead, error) {
+	return ListWithQueueContext(ctx, reader, query)
+}
+
 // ListWithQueueContext forwards cancellation through a reader's optional queue
-// capability. Readers without that capability retain their normal List behavior.
+// or context-aware list capability. Wrappers implementing QueuedListReader run
+// first so tier/policy transformations stay intact; readers without either
+// capability retain their normal List behavior.
 func ListWithQueueContext(ctx context.Context, reader interface {
 	List(ListQuery) ([]Bead, error)
 }, query ListQuery,
 ) ([]Bead, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if queued, ok := reader.(QueuedListReader); ok {
 		return queued.ListWithQueueContext(ctx, query)
+	}
+	if ctxReader, ok := reader.(ContextListReader); ok {
+		return ctxReader.ListContext(ctx, query)
 	}
 	return reader.List(query)
 }

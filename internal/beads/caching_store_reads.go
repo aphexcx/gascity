@@ -15,15 +15,36 @@ import (
 // backing-store history when possible, preserving partial backing rows when bd
 // reports corrupt entries and returning partial-result errors when backing
 // history cannot be fully read.
+//
+// List has no context parameter on beads.Store, so it delegates to ListContext
+// with context.Background() to preserve the existing 90s backing retry budget.
 func (c *CachingStore) List(query ListQuery) ([]Bead, error) {
+	return c.ListContext(context.Background(), query)
+}
+
+// ListWithQueueContext implements QueuedListReader by forwarding caller
+// cancellation and deadlines into ListContext.
+func (c *CachingStore) ListWithQueueContext(ctx context.Context, query ListQuery) ([]Bead, error) {
+	return c.ListContext(ctx, query)
+}
+
+// ListContext returns beads matching the query while propagating ctx into any
+// backing-store list read (both read-slot wait and the backing read itself).
+func (c *CachingStore) ListContext(ctx context.Context, query ListQuery) ([]Bead, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("listing beads: %w", ErrQueryRequiresScan)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if query.Live || query.ParentID != "" {
 		c.mu.RLock()
 		startSeq := c.mutationSeq
 		c.mu.RUnlock()
-		items, err := c.backing.List(query)
+		items, err := ListWithQueueContext(ctx, c.backing, query)
 		if err == nil {
 			items = c.refreshCachedBeads(query, startSeq, items)
 		}
@@ -62,14 +83,21 @@ func (c *CachingStore) List(query ListQuery) ([]Bead, error) {
 			return finish(cached, nil)
 		}
 
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		// The cache never has a complete closed-only or parent-history view, so
 		// preserve the old backing-store behavior for those query shapes.
 		if query.Status == "closed" || query.ParentID != "" {
-			return c.backing.List(liveListQuery(query))
+			return ListWithQueueContext(ctx, c.backing, liveListQuery(query))
 		}
 
-		all, err := c.backing.List(liveListQuery(query))
+		all, err := ListWithQueueContext(ctx, c.backing, liveListQuery(query))
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, err
+			}
 			if !IsPartialResult(err) {
 				c.recordProblem("list include closed backing failure", err)
 				return finish(cached, &PartialResultError{
@@ -92,7 +120,7 @@ func (c *CachingStore) List(query ListQuery) ([]Bead, error) {
 		}
 		return finish(cached, err)
 	}
-	return c.backing.List(liveListQuery(query))
+	return ListWithQueueContext(ctx, c.backing, liveListQuery(query))
 }
 
 func liveListQuery(query ListQuery) ListQuery {

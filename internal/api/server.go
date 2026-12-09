@@ -92,6 +92,11 @@ type Server struct {
 	// production shares one.
 	inboundReceipts *extmsg.InboundReceiptStore
 
+	// extmsgOutboundPrePublishTimeout overrides
+	// extmsg.DefaultOutboundPrePublishTimeout in tests. Zero uses the
+	// production default (20s).
+	extmsgOutboundPrePublishTimeout time.Duration
+
 	// sessionLogSearchPaths overrides the default search paths for Claude
 	// session JSONL files. Nil means use worker.DefaultSearchPaths().
 	sessionLogSearchPaths []string
