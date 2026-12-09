@@ -214,7 +214,9 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 		}
 	}
 
-	// Step 6: Append outbound transcript entry.
+	// Step 6: Append outbound transcript entry. The row carries the reply-to
+	// handed to the adapter, so a reader of the store can tie the reply to
+	// the line it answers.
 	entry, _, err := deps.Services.Transcript.Append(ctx, AppendTranscriptInput{
 		Caller:            caller,
 		Conversation:      req.Conversation,
@@ -222,6 +224,7 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 		Provenance:        TranscriptProvenanceLive,
 		ProviderMessageID: receipt.MessageID,
 		Text:              req.Text,
+		ReplyToMessageID:  req.ReplyToMessageID,
 		SourceSessionID:   req.SessionID,
 		CreatedAt:         now,
 		Metadata:          req.Metadata,

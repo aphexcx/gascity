@@ -1,65 +1,75 @@
 ---
 title: Web dashboard
-description: The supervisor hosts a built-in web dashboard for all your cities.
+description: Open the built-in web dashboard for all your cities with gc dashboard.
 ---
 
 The Gas City supervisor hosts a built-in web dashboard. It is a single-page app
-compiled into the `gc` binary and served by the supervisor on its own listener,
-so there is nothing extra to install or run.
+compiled into the `gc` binary, so there is nothing extra to install.
 
 ## Open it
 
-Start the supervisor, then open the URL it prints:
-
-```bash
-gc supervisor start
-# Supervisor API listening on http://127.0.0.1:8372
-# Dashboard:  http://127.0.0.1:8372/
-```
-
-If the supervisor is already running, `gc dashboard` opens it in your browser
-and prints the URL too:
+With the supervisor running (`gc supervisor start`), run `gc dashboard` in a
+terminal:
 
 ```bash
 gc dashboard
-# Opened the dashboard in your browser: http://127.0.0.1:8372
+# Dashboard: http://gc-7f3kq2….localhost:52731/__gc_dashboard/enter?token=…
+# gc dashboard serves it from this terminal until you press Ctrl-C; the address works once.
 ```
 
-Pass `--no-open` to print the URL without launching a browser (useful over SSH
-or in scripts):
+`gc dashboard` serves the dashboard on a local port of its own and opens it in
+your browser. It passes every request to the supervisor over the supervisor's
+API socket, so it works whether or not the supervisor still listens on a TCP
+port. One supervisor serves every registered city: pick the city you want from
+the switcher in the dashboard header.
 
-```bash
-gc dashboard --no-open
-# The dashboard is served by the gc supervisor at http://127.0.0.1:8372
-```
+The printed address carries a **one-time token**. Your browser's first visit
+trades it for a session, and the address stops working after that. Keep the
+command running while you use the dashboard; press Ctrl-C to stop it. If it
+stops serving on its own, it says why and exits with status 1. Nothing is left
+listening, and the next run prints a new address.
 
-`gc dashboard` does not start a server — it points your browser at the running
-supervisor. The supervisor is the host, and one supervisor serves every
-registered city. Pick the city you want from the switcher in the dashboard
-header. If the supervisor is not running, `gc dashboard` prints how to start it
-instead of opening a (dead) URL.
+| You run | What happens |
+|---|---|
+| `gc dashboard` | Serves, prints the address, and opens your browser |
+| `gc dashboard --no-open` | Serves and prints the address without opening a browser |
+| `gc dashboard serve` | The same command under a second name |
+| `gc dashboard --api <url>` | Passes requests to that API address instead of the supervisor's socket |
+| Any of these with no terminal (a script or an agent), while the supervisor can serve it | Prints one line saying to run `gc dashboard` in a terminal, and exits |
+| Any of these with no supervisor running, in a terminal or not | Prints how to start it, and exits; with no terminal, both lines print: how to start it, then the line above |
 
 <Note>
-The browser reaches the dashboard through the supervisor's TCP listener. With
-`legacy_tcp_listener = false` in `~/.gc/supervisor.toml`, the API is served
-only on its owner-only socket (see [Reach the API](/reference/api#reach-the-api)),
-so the dashboard has no browser address and `gc dashboard` says so.
+While `legacy_tcp_listener` is on (the default) the supervisor also serves the
+dashboard at its own TCP address, `http://127.0.0.1:8372/`, and its start lines
+print that address. With `legacy_tcp_listener = false` in
+`~/.gc/supervisor.toml`, the API is served only on its owner-only socket (see
+[Reach the API](/reference/api#reach-the-api)) and the start lines say the
+supervisor has no browser address. `gc dashboard` uses the socket either way.
 </Note>
 
 ## What it shows
 
-The dashboard reads the supervisor's typed API directly (same origin), so it
+The dashboard reads the supervisor's typed API through that port, so it
 reflects live state: agents and their sessions, beads, mail, formula runs, and a
 health view (system, local tools, per-rig store health, and the dolt store
 trend).
 
 ## Security posture
 
-The dashboard is served on the supervisor's bind address, which defaults to
-loopback (`127.0.0.1`). It is intended for local, single-operator use:
+`gc dashboard` is for the person at the machine:
 
-- It is same-origin with the API; browser mutations carry the supervisor's
-  `X-GC-Request` CSRF header.
+- It listens on loopback only (`127.0.0.1` and `::1`) at a port the system
+  picks, under a host name made for this run (`gc-<random>.localhost`).
+  Browsers resolve `.localhost` names to loopback themselves. If it cannot
+  listen on `::1` as well, it does not start; on a machine with no IPv6
+  loopback it says it needs both addresses.
+- The token gives your browser a session cookie for that host name alone. A
+  request without the session, for another address, or from another page is
+  refused before it reaches the supervisor.
+- The browser is opened on a small page in a folder only your account can open,
+  so the token is never on a command line. The page is removed once the token is
+  used.
+- Browser mutations carry the supervisor's `X-GC-Request` CSRF header.
 - When the supervisor binds a non-localhost address without
   `allow_mutations`, it runs read-only and the dashboard disables its mutating
   controls.

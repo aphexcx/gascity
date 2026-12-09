@@ -1183,6 +1183,64 @@ func TestTranscriptServiceAppendDedupeAndList(t *testing.T) {
 	}
 }
 
+// TestTranscriptServiceRowsStayOutOfReadyWork confirms transcript rows are
+// records, not work: the store's open-work frontier (Ready) leaves them out
+// while an ordinary task still shows, and the service's own reads still
+// return every open row (gf-wbj2).
+func TestTranscriptServiceRowsStayOutOfReadyWork(t *testing.T) {
+	freezeTestClock(t)
+	store := beads.NewMemStore()
+	svc := NewServices(store).Transcript
+	ref := testConversationRef()
+
+	ticket, err := store.Create(beads.Bead{Title: "an ordinary ticket", Type: "task"})
+	if err != nil {
+		t.Fatalf("Create(ticket): %v", err)
+	}
+	for i, kind := range []TranscriptMessageKind{TranscriptMessageInbound, TranscriptMessageOutbound} {
+		if _, _, err := svc.Append(context.Background(), AppendTranscriptInput{
+			Caller:            testAdapterCaller(),
+			Conversation:      ref,
+			Kind:              kind,
+			Provenance:        TranscriptProvenanceLive,
+			ProviderMessageID: fmt.Sprintf("msg-%d", i),
+			Text:              "hello",
+			CreatedAt:         testNow(),
+		}); err != nil {
+			t.Fatalf("Append(%s): %v", kind, err)
+		}
+	}
+
+	ready, err := store.Ready()
+	if err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+	sawTicket := false
+	for _, b := range ready {
+		if b.ID == ticket.ID {
+			sawTicket = true
+		}
+		if hasLabel(b, labelTranscriptBase) {
+			t.Fatalf("Ready returned transcript row %s (type %q), want transcripts left out of open work", b.ID, b.Type)
+		}
+	}
+	if !sawTicket {
+		t.Fatalf("Ready did not return the ordinary ticket %s; got %d rows", ticket.ID, len(ready))
+	}
+
+	got, err := svc.List(context.Background(), ListTranscriptInput{
+		Caller:       testControllerCaller(),
+		Conversation: ref,
+		Limit:        10,
+	})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("List len = %d, want 2 (the service still reads its open rows)", len(got))
+	}
+}
+
 func TestTranscriptServiceListOrderLimitAndCursor(t *testing.T) {
 	freezeTestClock(t)
 	store := beads.NewMemStore()

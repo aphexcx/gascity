@@ -127,12 +127,6 @@ export type AgentPatchSetInputBody = {
      */
     dir?: string;
     /**
-     * Override environment variables.
-     */
-    env?: {
-        [key: string]: string;
-    };
-    /**
      * Agent name.
      */
     name?: string;
@@ -156,10 +150,6 @@ export type AgentPatchSetInputBody = {
      * Override tmux session name template.
      */
     tmux_alias?: string;
-    /**
-     * Override session working directory.
-     */
-    work_dir?: string;
 };
 
 export type AgentResponse = {
@@ -499,13 +489,9 @@ export type CityCreateRequest = {
      */
     dir: string;
     /**
-     * Provider name for the city's default session template. Mutually exclusive with start_command.
+     * Builtin provider name for the city's default session template.
      */
-    provider?: string;
-    /**
-     * Custom workspace start command for the city's default session template. Mutually exclusive with provider.
-     */
-    start_command?: string;
+    provider: string;
 };
 
 export type CityCreateSucceededPayload = {
@@ -2509,39 +2495,13 @@ export type ProjectIdentityStampedPayload = {
 
 export type ProviderCreateInputBody = {
     /**
-     * ACP transport command arguments override.
+     * Provider base to inherit from, including its command line (builtin:<name>, provider:<name> or a bare name).
      */
-    acp_args?: Array<string> | null;
-    /**
-     * ACP transport command binary override.
-     */
-    acp_command?: string;
-    /**
-     * Command arguments.
-     */
-    args?: Array<string> | null;
-    /**
-     * Arguments appended after inherited/base args.
-     */
-    args_append?: Array<string> | null;
-    /**
-     * Optional provider base for inheritance.
-     */
-    base?: string;
-    /**
-     * Provider command binary. Omit for base-only descendants.
-     */
-    command?: string;
+    base: string;
     /**
      * Human-readable display name.
      */
     display_name?: string;
-    /**
-     * Environment variables.
-     */
-    env?: {
-        [key: string]: string;
-    };
     /**
      * Provider name.
      */
@@ -2556,10 +2516,6 @@ export type ProviderCreateInputBody = {
      * Options schema merge mode across inheritance chain.
      */
     options_schema_merge?: string;
-    /**
-     * Flag for prompt delivery.
-     */
-    prompt_flag?: string;
     /**
      * Prompt delivery mode.
      */
@@ -2615,35 +2571,9 @@ export type ProviderPatchSetInputBody = {
      */
     accept_startup_dialogs?: boolean;
     /**
-     * Override ACP transport command arguments.
-     */
-    acp_args?: Array<string> | null;
-    /**
-     * Override ACP transport command binary.
-     */
-    acp_command?: string;
-    /**
-     * Override command arguments.
-     */
-    args?: Array<string> | null;
-    /**
-     * Override command binary.
-     */
-    command?: string;
-    /**
-     * Override environment variables.
-     */
-    env?: {
-        [key: string]: string;
-    };
-    /**
      * Provider name.
      */
     name?: string;
-    /**
-     * Override prompt flag.
-     */
-    prompt_flag?: string;
     /**
      * Override prompt delivery mode.
      */
@@ -2725,39 +2655,13 @@ export type ProviderSpecJson = {
 
 export type ProviderUpdateInputBody = {
     /**
-     * ACP transport command arguments override.
-     */
-    acp_args?: Array<string> | null;
-    /**
-     * ACP transport command binary override.
-     */
-    acp_command?: string;
-    /**
-     * Command arguments.
-     */
-    args?: Array<string> | null;
-    /**
-     * Arguments appended after inherited/base args.
-     */
-    args_append?: Array<string> | null;
-    /**
-     * Provider base for inheritance.
+     * Provider base to inherit from, including its command line.
      */
     base?: string;
-    /**
-     * Provider command binary.
-     */
-    command?: string;
     /**
      * Human-readable display name.
      */
     display_name?: string;
-    /**
-     * Environment variables.
-     */
-    env?: {
-        [key: string]: string;
-    };
     /**
      * Provider option defaults (e.g. model). Keys are merged on update.
      */
@@ -2768,10 +2672,6 @@ export type ProviderUpdateInputBody = {
      * Options schema merge mode across inheritance chain.
      */
     options_schema_merge?: string;
-    /**
-     * Flag for prompt delivery.
-     */
-    prompt_flag?: string;
     /**
      * Prompt delivery mode.
      */

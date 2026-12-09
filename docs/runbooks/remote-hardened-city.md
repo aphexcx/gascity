@@ -130,9 +130,9 @@ read_auth_required = true
 
 The hardened listener uses the primary's routes and host/CORS/audit checks,
 with independent write and read verifiers. It refuses (403) every supervisor-scope mutation
-(above all `POST /v0/city` — city creation with a caller-chosen
-`start_command`, which write-auth exempts because a not-yet-created city has
-no name to bind a grant to), the whole `/svc/*` workspace-service pass-through
+(above all `POST /v0/city` — city creation, which no grant can cover because a
+not-yet-created city has no name to bind it to; the primary listener refuses it
+too while a write key is set), the whole `/svc/*` workspace-service pass-through
 (any method — a GET can be a WebSocket upgrade the proxy then tunnels), and any
 protocol upgrade on any path. With a read key or trusted-key directory set,
 `/v0/city/{city}/…` mutations require write grants, and reads require a grant

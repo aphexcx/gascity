@@ -15,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/mattn/go-runewidth"
+	"golang.org/x/text/unicode/norm"
 )
 
 // nudgeDraftPayloadOption belongs to the pane, so paste provenance survives a
@@ -129,24 +130,45 @@ func normalizedNudgeDigest(message string) string {
 	return runtime.NudgePayloadDigest(strings.TrimSpace(message))
 }
 
+type nudgeRendering struct {
+	draft   string
+	clipped bool
+	// hookPhase says the capture that saw this rendering also showed a
+	// prompt's UserPromptSubmit hooks running (Claude Code only).
+	hookPhase bool
+}
+
 // waitForNudgeDraftRendering leaves a third of the remaining lock budget for
 // confirmation and I/O after observing a Claude paste. lineReadEmpty says the
 // input line was read as empty just before this paste.
-func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lineReadEmpty bool, lockDeadline time.Time) (string, error) {
+//
+// A turn can end and the next one open between the paste and the Enter, so a
+// rendering seen while the pane shows a prompt's hook phase is held until the
+// phase ends. When the budget runs out first, the seen rendering comes back
+// with ErrNudgePromptHookPhase and no submit is sent.
+func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lineReadEmpty bool, lockDeadline time.Time) (nudgeRendering, error) {
 	ctx, cancel := context.WithDeadline(context.Background(), lockDeadline)
 	defer cancel()
 	remaining := time.Until(lockDeadline)
 	budget := min(20*time.Second, remaining/3*2)
 	if budget <= 0 {
-		return t.recordNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
+		recorded, err := t.observeNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
+		if err == nil && recorded.draft != "" && recorded.hookPhase {
+			return recorded, errNudgeSubmitHeldForHookPhase
+		}
+		return recorded, err
 	}
 	ctx, stop := context.WithTimeout(ctx, budget)
 	defer stop()
 	var unrecognizedSince time.Time
+	var held nudgeRendering
 	for {
-		recorded, err := t.recordNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
-		if recorded != "" || errors.Is(err, ErrNudgeDraftDeferred) {
+		recorded, err := t.observeNudgeDraftRendering(ctx, target, message, prefix, true, lineReadEmpty)
+		if (recorded.draft != "" && !recorded.hookPhase) || errors.Is(err, ErrNudgeDraftDeferred) {
 			return recorded, err
+		}
+		if recorded.draft != "" {
+			held = recorded
 		}
 		switch {
 		case !errors.Is(err, errNudgeRenderingUnrecognized):
@@ -154,17 +176,24 @@ func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lineRe
 		case unrecognizedSince.IsZero():
 			unrecognizedSince = time.Now()
 		case time.Since(unrecognizedSince) >= nudgeUnrecognizedRenderingGrace:
-			return "", err
+			return nudgeRendering{}, err
 		}
 		select {
 		case <-ctx.Done():
-			return "", err
+			if held.draft != "" {
+				return held, errNudgeSubmitHeldForHookPhase
+			}
+			return nudgeRendering{}, err
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }
 
-// recordNudgeDraftRendering binds recovery to what the completed paste actually
+// errNudgeSubmitHeldForHookPhase is the render wait's report that it saw the
+// paste but held its submit, the hook phase outlasting the wait's budget.
+var errNudgeSubmitHeldForHookPhase = fmt.Errorf("%w: the paste is in the input line and its submit is held", ErrNudgePromptHookPhase)
+
+// observeNudgeDraftRendering binds recovery to what the completed paste actually
 // displayed. An opaque placeholder needs its counter as well as its line count.
 //
 // The line count is Claude Code's own, and the nudge's model of it can be
@@ -174,61 +203,60 @@ func (t *Tmux) waitForNudgeDraftRendering(target, message, prefix string, lineRe
 // ownership mark is intact, and no client is attached. The last two are
 // checked again, with the recording, in one tmux command below. Where any of
 // the three does not hold, the count must match as before.
-func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, message, prefix string, claude, lineReadEmpty bool) (string, error) {
+func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, prefix string, claude, lineReadEmpty bool) (nudgeRendering, error) {
 	shape, err := t.runCtx(ctx, "show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
 	if err != nil {
-		return "", err
+		return nudgeRendering{}, err
 	}
 	parts := strings.Split(strings.TrimSpace(shape), ":")
 	digest := runtime.NudgePayloadDigest(message)
 	if len(parts) != 5 || parts[0] != digest {
-		return "", fmt.Errorf("%w: paste shape changed before rendering observation", ErrNudgeDraftDeferred)
+		return nudgeRendering{}, fmt.Errorf("%w: paste shape changed before rendering observation", ErrNudgeDraftDeferred)
 	}
 	if !claude && parts[4] != "" {
-		return parts[4], nil
+		return nudgeRendering{draft: parts[4]}, nil
 	}
 	payload, err := t.runCtx(ctx, "show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftPayloadOption)
 	if err != nil {
-		return "", err
+		return nudgeRendering{}, err
 	}
 	payload = strings.TrimSpace(payload)
 	attachedStage := claude && payload == "attached:"+digest
 	if !attachedStage && payload != digest && payload != "pending:"+digest {
-		return "", fmt.Errorf("%w: paste ownership changed before rendering observation", ErrNudgeDraftDeferred)
+		return nudgeRendering{}, fmt.Errorf("%w: paste ownership changed before rendering observation", ErrNudgeDraftDeferred)
 	}
 	content, err := t.runCtx(ctx, "capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 	if err != nil {
-		return "", err
+		return nudgeRendering{}, err
 	}
 	reading := readNudgeComposer(content, prefix, claude)
 	draft, observed := reading.draft, reading.observed
 	if !observed || draft == "" {
-		return "", nil
+		return nudgeRendering{}, nil
 	}
 	collapsed := collapsedNudgeDraftMatches(draft, message) ||
 		(claude && lineReadEmpty && !attachedStage && claudeCollapsedPaste.MatchString(draft))
-	if !collapsed && !reading.matches(message, 0) {
-		widthText, err := t.runCtx(ctx, "display-message", "-p", "-t", exactPaneTarget(target), "#{pane_width}")
+	var clipped bool
+	if !collapsed {
+		clipped, err = t.matchPastedComposer(ctx, target, reading, message, prefix, claude && lineReadEmpty && payload == digest)
 		if err != nil {
-			return "", fmt.Errorf("reading pasted composer width: %w", err)
-		}
-		width, err := strconv.Atoi(strings.TrimSpace(widthText))
-		if err != nil || width <= 2 {
-			return "", fmt.Errorf("invalid pasted composer width %q", widthText)
-		}
-		if !reading.matches(message, width-2) {
-			return "", errNudgeRenderingUnrecognized
+			return nudgeRendering{}, err
 		}
 	}
+	hookPhase := claude && paneShowsPromptHookPhase(strings.Split(runtime.RenderPeek(content).Output, "\n"))
 	if attachedStage {
 		// Only this fresh call may use this observation. An attached pane
 		// must never acquire a reusable rendering mark.
-		return draft, nil
+		return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
 	}
-	if err := t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(shape), payload, observedNudgeShape(parts, draft, collapsed)); err != nil {
-		return "", err
+	if err := t.recordNudgeDraftRendering(ctx, target, payload, draft, parts, collapsed); err != nil {
+		return nudgeRendering{}, err
 	}
-	return draft, nil
+	return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
+}
+
+func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, payload, draft string, parts []string, collapsed bool) error {
+	return t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(strings.Join(parts, ":")), payload, observedNudgeShape(parts, draft, collapsed))
 }
 
 // observedNudgeShape fills a staged shape's rendering slots from the draft the
@@ -295,6 +323,30 @@ func (t *Tmux) saveNudgeDraftShape(ctx context.Context, target, shape, payload, 
 	}
 	if strings.TrimSpace(out) != "" {
 		return fmt.Errorf("%w: paste ownership changed during rendering observation", ErrNudgeDraftDeferred)
+	}
+	return nil
+}
+
+// A retry can be the first caller to see the paste render. Bind that proof to
+// its original shape so another delivery can recover it if this Enter is lost.
+func (t *Tmux) recordResumedNudgeRendering(target, digest, draft string, clipped bool) error {
+	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
+	if err != nil {
+		return fmt.Errorf("%w: reading retry paste shape: %w", ErrNudgeDraftDeferred, err)
+	}
+	parts := strings.Split(strings.TrimSpace(shape), ":")
+	if len(parts) != 5 || parts[0] != digest {
+		// A legacy mark can resume a fully visible paste without a shape.
+		if clipped {
+			return fmt.Errorf("%w: clipped retry has no matching paste shape", ErrNudgeDraftDeferred)
+		}
+		return nil
+	}
+	if parts[4] == runtime.NudgePayloadDigest(draft) {
+		return nil
+	}
+	if err := t.recordNudgeDraftRendering(context.Background(), target, digest, draft, parts, false); err != nil {
+		return fmt.Errorf("%w: recording retry rendering: %w", ErrNudgeDraftDeferred, err)
 	}
 	return nil
 }
@@ -411,8 +463,11 @@ func nudgeComposer(content, prefix string) (string, bool) {
 
 type composerReading struct {
 	draft, literal string
-	inputColumn    int
-	observed       bool
+	// Physical rows of the framed Claude input, including empty rows.
+	// draft and literal trim the outside whitespace for whole-paste matching.
+	rows        []string
+	inputColumn int
+	observed    bool
 }
 
 // claudePastedTab is how Claude Code shows each pasted tab: its prompt input
@@ -447,14 +502,26 @@ func (r composerReading) matches(message string, width int) bool {
 	if shown != message && r.shows(shown, width) {
 		return true
 	}
-	return strings.Contains(shown, "\t") && r.shows(strings.ReplaceAll(shown, "\t", claudePastedTab), width)
+	if strings.Contains(shown, "\t") {
+		shown = strings.ReplaceAll(shown, "\t", claudePastedTab)
+		if r.shows(shown, width) {
+			return true
+		}
+	}
+	// Claude's renderer normalizes the text before wrapping it, including
+	// when a resize makes a previously clipped paste fully visible.
+	normalized := norm.NFC.String(shown)
+	return normalized != shown && r.shows(normalized, width)
 }
 
 // shows compares the trimmed rows and, for a Claude reading, the literal rows
 // with their terminal tab stops and end-of-row padding.
 func (r composerReading) shows(message string, width int) bool {
-	return nudgeDraftMatches(r.draft, message, width) ||
-		(r.inputColumn >= 0 && matchNudgeRows(r.literal, message, width, r.inputColumn))
+	if r.inputColumn < 0 {
+		return nudgeDraftMatches(r.draft, message, width)
+	}
+	return matchNudgeRows(r.draft, message, width, r.inputColumn) ||
+		(r.literal != r.draft && matchNudgeRows(r.literal, message, width, r.inputColumn))
 }
 
 // readNudgeComposer keeps the observed input column and literal row padding
@@ -576,7 +643,11 @@ func readNudgeComposer(content, prefix string, claude bool) composerReading {
 	for i := range parts {
 		parts[i] = strings.TrimRight(parts[i], " ")
 	}
-	return composerReading{draft: strings.TrimSpace(strings.Join(parts, "\n")), literal: literal, inputColumn: inputColumn, observed: true}
+	reading := composerReading{draft: strings.TrimSpace(strings.Join(parts, "\n")), literal: literal, inputColumn: inputColumn, observed: true}
+	if claude && framed && !boxed && start > 0 && composerFrameBoundary(lines[start-1]) && inputColumn == 2 {
+		reading.rows = parts
+	}
+	return reading
 }
 
 // nudgeDraftMatches checks rendering compatibility, not payload identity.
@@ -624,6 +695,15 @@ func matchNudgeRows(draft, message string, wrapWidth, inputColumn int) bool {
 				match(pos)
 				if pos < len(message) && message[pos] == ' ' {
 					match(pos + 1)
+					// Claude can drop the separator run, including part of
+					// one split across the margin. Keep interior spaces exact.
+					if inputColumn >= 0 {
+						run := len(message[pos:]) - len(strings.TrimLeft(message[pos:], " "))
+						leading := len(row) - len(strings.TrimLeft(row, " "))
+						for skip := max(2, run-leading); skip <= run; skip++ {
+							match(pos + skip)
+						}
+					}
 				}
 			}
 		}

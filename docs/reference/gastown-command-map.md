@@ -24,7 +24,7 @@ See the [`gc` CLI reference](/reference/cli) and the [`bd` CLI reference](https:
 | `gt shutdown` | `gc stop` | Collapses onto the same `gc stop` as `gt down`; use `--force` for an immediate kill instead of the graceful wave. |
 | `gt daemon` | `gc supervisor` | Supervisor is the canonical long-running runtime in Gas City. |
 | `gt status` | `gc status` | City-wide overview. |
-| `gt dashboard` | `gc dashboard` | Same general purpose; `gc dashboard serve` still exists as the explicit form. |
+| `gt dashboard` | `gc dashboard` | Same general purpose; `gc dashboard serve` is a second name for it. |
 | `gt doctor` | `gc doctor` | Near-direct mapping. |
 | `gt config` | `gc config` plus editing `city.toml` | Gas City config is file-first; `gc config` is mostly inspect/explain. |
 | `gt disable` | `gc suspend` | Closest operational match is per-city suspension, not a system-wide Town toggle. |

@@ -748,6 +748,15 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, id string, b bea
 			}
 			return false, err
 		}
+		// The preparation may store launch metadata, such as the session key
+		// this launch's command carries. Re-read the bead so the stale-key
+		// recovery below works from the key the process is launched with.
+		if b, _, err = m.sessionBead(id); err != nil {
+			if unroute != nil {
+				unroute()
+			}
+			return false, err
+		}
 	}
 	started := false
 	// Refuse to respawn if a prior escaped process for this session could not

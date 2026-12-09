@@ -2303,10 +2303,10 @@ type APIConfig struct {
 	// already-registered city — the per-city routes under /v0/city/{cityName} —
 	// to carry a signed write grant from a configured trusted authority. It
 	// gates all per-city writes (beads, mail, sessions, agents, and config), not
-	// only config edits. City registry creation (POST /v0/city) is not covered:
-	// a grant binds a path-resident city name, which a not-yet-created city
-	// lacks, so creation stays governed by the supervisor-registry guards.
-	// Built-in callers (the bundled gc API client and dashboard SPA) send only
+	// only config edits. City registry creation (POST /v0/city) is refused
+	// while the key is set: a grant binds a path-resident city name, which a
+	// not-yet-created city lacks, so no grant can cover it; create cities with
+	// gc init. Built-in callers (the bundled gc API client and dashboard SPA) send only
 	// the CSRF header and mint no grant, so enabling this gate turns their direct
 	// city mutations away with a clear 401; such deployments front mutations
 	// through the trusted authority that mints grants instead. The value is one

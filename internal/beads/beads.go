@@ -603,6 +603,7 @@ var readyExcludeTypes = map[string]bool{
 	"role":                   true, // agent role definitions
 	"rig":                    true, // rig identity beads
 	"startup-health-episode": true, // per-session-name bookkeeping record, never actionable Ready work (ga-o04bfr.1.1)
+	"event":                  true, // audit-trail records (bd set-state, extmsg transcript rows), never actionable Ready work (gf-wbj2)
 }
 
 var readyBlockingDependencyTypes = map[string]bool{

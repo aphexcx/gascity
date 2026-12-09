@@ -1,0 +1,14 @@
+
+❯ A synthetic first prompt.
+
+
+
+
+· Forming… (running UserPromptSubmit hook · 5s)
+                                                                                                     ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   scratch  0k/1000k 0%                                                                      Model · medium
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ← for agents
+
