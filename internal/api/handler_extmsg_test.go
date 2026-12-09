@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api/apierr"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/session"
@@ -768,5 +769,283 @@ func TestFormatExtmsgNotifyReminderGenericFallbackKeepsMessageIDs(t *testing.T) 
 	}
 	if !strings.Contains(got, "Message id: msg-42") {
 		t.Fatalf("generic fallback missing message id line:\n%s", got)
+	}
+}
+
+type blockingBindingService struct {
+	extmsg.BindingService
+	fn func(context.Context, extmsg.ConversationRef) (*extmsg.SessionBindingRecord, error)
+}
+
+func (b blockingBindingService) ResolveByConversation(ctx context.Context, ref extmsg.ConversationRef) (*extmsg.SessionBindingRecord, error) {
+	return b.fn(ctx, ref)
+}
+
+func TestHandleExtMsgOutboundTimeoutReturns504WithStepDetail(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "context deadline exceeded", err: context.DeadlineExceeded},
+		{name: "store timeout string", err: errors.New("bd query: timed out after 30s")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, srv, services, ref := newExtMsgAgentBindingFixture(t)
+			services.Bindings = faultBindingService{err: tc.err}
+
+			var logs bytes.Buffer
+			prev := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(prev) })
+
+			rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+				"session_id":   "sess-1",
+				"conversation": conversationBody(ref),
+				"text":         "hello",
+			})
+			if rec.Code != http.StatusGatewayTimeout {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusGatewayTimeout, rec.Body.String())
+			}
+			var body apierr.ErrorModel
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal error body: %v (%s)", err, rec.Body.String())
+			}
+			if body.Status != http.StatusGatewayTimeout {
+				t.Fatalf("body.Status = %d, want 504", body.Status)
+			}
+			if body.Code != apierr.GatewayTimeout.Code || body.Type != apierr.GatewayTimeout.URN() {
+				t.Fatalf("body code/type = %q/%q, want %q/%q", body.Code, body.Type, apierr.GatewayTimeout.Code, apierr.GatewayTimeout.URN())
+			}
+			if !strings.Contains(body.Detail, "step=binding-resolve") {
+				t.Fatalf("body.Detail = %q, want step=binding-resolve", body.Detail)
+			}
+			if !strings.Contains(logs.String(), "step=binding-resolve") || !strings.Contains(logs.String(), "elapsed=") {
+				t.Fatalf("logs = %q, want step=binding-resolve and elapsed=", logs.String())
+			}
+		})
+	}
+}
+
+func TestHandleExtMsgOutboundTransientStoreErrorReturns503WithStepDetail(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "database is locked", err: errors.New("database is locked")},
+		{name: "invalid connection", err: errors.New("begin read tx: invalid connection")},
+		{name: "cache unavailable", err: beads.ErrCacheUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, srv, services, ref := newExtMsgAgentBindingFixture(t)
+			services.Bindings = faultBindingService{err: tc.err}
+
+			var logs bytes.Buffer
+			prev := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(prev) })
+
+			rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+				"session_id":   "sess-1",
+				"conversation": conversationBody(ref),
+				"text":         "hello",
+			})
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
+			}
+			var body apierr.ErrorModel
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal error body: %v (%s)", err, rec.Body.String())
+			}
+			if body.Status != http.StatusServiceUnavailable {
+				t.Fatalf("body.Status = %d, want 503", body.Status)
+			}
+			if body.Code != apierr.StoreUnavailable.Code || body.Type != apierr.StoreUnavailable.URN() {
+				t.Fatalf("body code/type = %q/%q, want %q/%q", body.Code, body.Type, apierr.StoreUnavailable.Code, apierr.StoreUnavailable.URN())
+			}
+			if !strings.Contains(body.Detail, "step=binding-resolve") {
+				t.Fatalf("body.Detail = %q, want step=binding-resolve", body.Detail)
+			}
+			if !strings.Contains(logs.String(), "step=binding-resolve") || !strings.Contains(logs.String(), "elapsed=") {
+				t.Fatalf("logs = %q, want step=binding-resolve and elapsed=", logs.String())
+			}
+		})
+	}
+}
+
+func TestHandleExtMsgOutboundValidationFailuresStay422WithStepDetail(t *testing.T) {
+	t.Run("session ownership mismatch", func(t *testing.T) {
+		fs, srv, services, ref := newExtMsgAgentBindingFixture(t)
+		caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}
+		if _, err := services.Bindings.Bind(context.Background(), caller, extmsg.BindInput{
+			Conversation: ref,
+			SessionID:    "sess-owner",
+			Now:          time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+			"session_id":   "sess-imposter",
+			"conversation": conversationBody(ref),
+			"text":         "hello",
+		})
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status = %d, want 422; body: %s", rec.Code, rec.Body.String())
+		}
+		var body apierr.ErrorModel
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if !strings.Contains(body.Detail, "step=session-authorize") {
+			t.Fatalf("detail = %q, want step=session-authorize", body.Detail)
+		}
+	})
+
+	t.Run("no active binding even with transient-looking conversation id", func(t *testing.T) {
+		fs, srv, _, ref := newExtMsgAgentBindingFixture(t)
+		ref.ConversationID = "database is locked"
+		rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+			"session_id":   "sess-1",
+			"conversation": conversationBody(ref),
+			"text":         "hello",
+		})
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status = %d, want 422; body: %s", rec.Code, rec.Body.String())
+		}
+		var body apierr.ErrorModel
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if !strings.Contains(body.Detail, "step=group-route") {
+			t.Fatalf("detail = %q, want step=group-route", body.Detail)
+		}
+	})
+
+	t.Run("schema validation empty session_id stays 422", func(t *testing.T) {
+		fs, srv, _, ref := newExtMsgAgentBindingFixture(t)
+		rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+			"session_id":   "",
+			"conversation": conversationBody(ref),
+			"text":         "hello",
+		})
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status = %d, want 422; body: %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
+func TestHandleExtMsgOutboundStuckBindingResolveReturns504InsideServerDeadline(t *testing.T) {
+	fs, srv, services, ref := newExtMsgAgentBindingFixture(t)
+	srv.extmsgOutboundPrePublishTimeout = 50 * time.Millisecond
+
+	block := make(chan struct{})
+	defer close(block)
+	services.Bindings = blockingBindingService{
+		BindingService: services.Bindings,
+		fn: func(ctx context.Context, _ extmsg.ConversationRef) (*extmsg.SessionBindingRecord, error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-block:
+				return nil, nil
+			}
+		},
+	}
+
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	started := time.Now()
+	rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+		"session_id":   "sess-1",
+		"conversation": conversationBody(ref),
+		"text":         "hello",
+	})
+	elapsed := time.Since(started)
+
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504; body: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("stuck binding resolve took %s, want return promptly at 50ms server deadline", elapsed)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+		t.Fatalf("Content-Type = %q, want application/problem+json", ct)
+	}
+	var body apierr.ErrorModel
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal 504 body: %v (%s)", err, rec.Body.String())
+	}
+	if body.Status != http.StatusGatewayTimeout || body.Code != apierr.GatewayTimeout.Code || body.Type != apierr.GatewayTimeout.URN() || body.Title != apierr.GatewayTimeout.Title {
+		t.Fatalf("504 problem body = %+v (raw=%s)", body, rec.Body.String())
+	}
+	if body.Detail != "step=binding-resolve: resolving binding: context deadline exceeded" {
+		t.Fatalf("504 detail = %q, want exact step=binding-resolve deadline detail (raw=%s)", body.Detail, rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), "step=binding-resolve") || !strings.Contains(logs.String(), "elapsed=") {
+		t.Fatalf("logs = %q, want step=binding-resolve and elapsed=", logs.String())
+	}
+	t.Logf("504 wire body: %s", strings.TrimSpace(rec.Body.String()))
+}
+
+type failingExtMsgDeliveryService struct {
+	extmsg.DeliveryContextService
+	err error
+}
+
+func (f failingExtMsgDeliveryService) Record(context.Context, extmsg.Caller, extmsg.DeliveryContextRecord) error {
+	return f.err
+}
+
+type failingExtMsgTranscriptService struct {
+	extmsg.TranscriptService
+	err error
+}
+
+func (f failingExtMsgTranscriptService) Append(context.Context, extmsg.AppendTranscriptInput) (extmsg.ConversationTranscriptRecord, bool, error) {
+	return extmsg.ConversationTranscriptRecord{}, false, f.err
+}
+
+func TestHandleExtMsgOutboundPostPublishWarningsStay200AndLogStep(t *testing.T) {
+	fs, srv, services, ref := newExtMsgAgentBindingFixture(t)
+	source := createTestSession(t, fs.cityBeadStore, fs.sp, "Publisher")
+	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}
+	if _, err := services.Bindings.Bind(context.Background(), caller, extmsg.BindInput{
+		Conversation: ref,
+		SessionID:    source.ID,
+		Now:          time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	services.Delivery = failingExtMsgDeliveryService{
+		DeliveryContextService: services.Delivery,
+		err:                    errors.New("delivery store busy"),
+	}
+	services.Transcript = failingExtMsgTranscriptService{
+		TranscriptService: services.Transcript,
+		err:               errors.New("transcript store busy"),
+	}
+
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+		"session_id":   source.ID,
+		"conversation": conversationBody(ref),
+		"text":         "hello",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after delivered publish; body: %s", rec.Code, rec.Body.String())
+	}
+	logText := logs.String()
+	for _, want := range []string{"step=delivery-record", "step=transcript-append", "elapsed="} {
+		if !strings.Contains(logText, want) {
+			t.Fatalf("logs missing %q:\n%s", want, logText)
+		}
 	}
 }

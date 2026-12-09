@@ -615,12 +615,24 @@ const (
 // reconcile scan / Get surfaced "begin read tx: dial tcp <old-port>: i/o
 // timeout" after a managed-Dolt rebind instead of recovering.
 func (s *NativeDoltStore) withReadRetry(parent context.Context, kind string, fn func(context.Context, beadslib.Storage) error) error {
-	return s.withReadRetryQueue(parent, context.Background(), kind, fn)
+	return s.withReadRetryQueue(parent, parent, kind, fn)
 }
 
 func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Context, kind string, fn func(context.Context, beadslib.Storage) error) error {
 	if s == nil {
 		return fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	if queueContext == nil {
+		queueContext = context.Background()
+	}
+	if err := queueContext.Err(); err != nil {
+		return err
+	}
+	if err := nativeReadContextError(parent); err != nil {
+		return err
 	}
 	budget := nativeReadRetryBudget
 	if s.readRetryBudgetOverride > 0 {
@@ -628,8 +640,9 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 	}
 	// One wall-clock context bounds the WHOLE chain — queuing, the read, the reconnect
 	// (env re-resolution + recovery + reopen), the retried read, and the backoff.
-	// Every step derives its deadline from this ctx and is canceled in-flight
-	// when it expires, so the total cannot stack per-call timeouts past budget.
+	// Deriving from parent ensures caller cancellation or a shorter caller
+	// deadline aborts both the queue wait and an in-flight read/reconnect so the
+	// read slot is released immediately instead of being held for nativeReadRetryBudget.
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	s.readMu.Lock()
@@ -646,7 +659,7 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 	case gate <- struct{}{}:
 		defer func() { <-gate }()
 	case <-ctx.Done():
-		return nativeReadRetryBudgetError(ctx.Err(), nil)
+		return nativeReadRetryError(parent, ctx.Err(), nil)
 	case <-queueContext.Done():
 		return queueContext.Err()
 	}
@@ -656,7 +669,7 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 	backoff := nativeReadRetryBackoff
 	for {
 		if ctxErr := nativeReadContextError(ctx); ctxErr != nil {
-			return nativeReadRetryBudgetError(ctxErr, nil)
+			return nativeReadRetryError(parent, ctxErr, nil)
 		}
 		storage, gen, release, err := s.acquireStorageGen()
 		if err != nil {
@@ -664,7 +677,7 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 		}
 		if ctxErr := nativeReadContextError(ctx); ctxErr != nil {
 			release()
-			return nativeReadRetryBudgetError(ctxErr, nil)
+			return nativeReadRetryError(parent, ctxErr, nil)
 		}
 		opErr := fn(ctx, storage)
 		release()
@@ -672,7 +685,7 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 			return nil
 		}
 		if ctxErr := nativeReadContextError(ctx); ctxErr != nil {
-			return nativeReadRetryBudgetError(ctxErr, opErr)
+			return nativeReadRetryError(parent, ctxErr, opErr)
 		}
 		reopen, closed := s.reopenState()
 		if closed {
@@ -687,21 +700,34 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 			// worth another pass while the budget remains; a non-transient
 			// reconnect failure or an exhausted budget is terminal.
 			if ctxErr := nativeReadContextError(ctx); ctxErr != nil {
-				return nativeReadRetryBudgetError(ctxErr, reconnectErr)
+				return nativeReadRetryError(parent, ctxErr, reconnectErr)
 			}
 			if !isNativeDoltTransientReadError(rcErr) {
 				return reconnectErr
 			}
 		}
-		// Cancellable backoff: budget expiry during the wait aborts the chain
-		// instead of sleeping past the wall.
+		// Cancellable backoff: caller cancellation or budget expiry during the
+		// wait aborts the chain instead of sleeping past the wall.
 		select {
 		case <-ctx.Done():
-			return nativeReadRetryBudgetError(ctx.Err(), opErr)
+			return nativeReadRetryError(parent, ctx.Err(), opErr)
 		case <-time.After(backoff):
 		}
 		backoff = min(backoff*2, nativeReadRetryMaxBackoff)
 	}
+}
+
+func nativeReadRetryError(parent context.Context, ctxErr, lastErr error) error {
+	if parentErr := nativeReadContextError(parent); parentErr != nil {
+		if lastErr == nil {
+			return parentErr
+		}
+		if errors.Is(lastErr, parentErr) {
+			return lastErr
+		}
+		return fmt.Errorf("native Dolt read (%w): %w", parentErr, lastErr)
+	}
+	return nativeReadRetryBudgetError(ctxErr, lastErr)
 }
 
 func nativeReadContextError(ctx context.Context) error {
@@ -1473,21 +1499,34 @@ func (s *NativeDoltStore) CloseAll(ids []string, metadata map[string]string) (in
 	return closed, nil
 }
 
-// List returns beads matching the query.
+// List returns beads matching the query. beads.Store.List carries no context,
+// so it uses context.Background() and retains the full 90s retry budget.
 func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
-	return s.ListWithQueueContext(context.Background(), query)
+	return s.ListContext(context.Background(), query)
 }
 
-// ListWithQueueContext allows an abandoned caller to leave the list queue.
-// A read that has acquired the gate retains its entire normal retry chain,
-// including backoff, so cancellation cannot overlap two backing reads.
+// ListWithQueueContext implements QueuedListReader by forwarding caller
+// cancellation and deadlines into both the list read slot wait and the backing
+// list read itself.
 func (s *NativeDoltStore) ListWithQueueContext(queueContext context.Context, query ListQuery) ([]Bead, error) {
+	return s.ListContext(queueContext, query)
+}
+
+// ListContext returns beads matching the query while carrying callerCtx into
+// both the read-slot queue wait and the backing storage read/reconnect chain,
+// so a canceled caller aborts its read and releases the read slot promptly.
+// Gate ownership is still released only after the active storage call returns,
+// so cancellation never overlaps two backing reads.
+func (s *NativeDoltStore) ListContext(callerCtx context.Context, query ListQuery) ([]Bead, error) {
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("listing beads: %w", ErrQueryRequiresScan)
 	}
+	if callerCtx == nil {
+		callerCtx = context.Background()
+	}
 	var out []Bead
 	var decodeErr error
-	err := s.withReadRetryQueue(context.Background(), queueContext, "list", func(ctx context.Context, storage beadslib.Storage) error {
+	err := s.withReadRetryQueue(callerCtx, callerCtx, "list", func(ctx context.Context, storage beadslib.Storage) error {
 		decodeErr = nil
 		filter := nativeIssueFilterFromListQuery(query)
 		exactPages := query.Sort == SortCreatedDescIDAsc && filter.Limit > 0

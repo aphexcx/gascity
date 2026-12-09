@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
@@ -561,4 +562,412 @@ func TestResolveOutbound_EmptySessionRejected(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stubBindingServiceFault struct {
+	BindingService
+	resolveFn func(context.Context, ConversationRef) (*SessionBindingRecord, error)
+}
+
+func (s stubBindingServiceFault) ResolveByConversation(ctx context.Context, ref ConversationRef) (*SessionBindingRecord, error) {
+	return s.resolveFn(ctx, ref)
+}
+
+type stubGroupServiceFault struct {
+	GroupService
+	resolveFn func(context.Context, ConversationRef, string) (*GroupOutboundDecision, error)
+}
+
+func (s stubGroupServiceFault) ResolveOutbound(ctx context.Context, ref ConversationRef, sessionID string) (*GroupOutboundDecision, error) {
+	return s.resolveFn(ctx, ref, sessionID)
+}
+
+type stubDeliveryServiceFault struct {
+	DeliveryContextService
+	recordErr error
+}
+
+func (s stubDeliveryServiceFault) Record(context.Context, Caller, DeliveryContextRecord) error {
+	return s.recordErr
+}
+
+type stubTranscriptServiceFault struct {
+	TranscriptService
+	appendErr error
+}
+
+func (s stubTranscriptServiceFault) Append(context.Context, AppendTranscriptInput) (ConversationTranscriptRecord, bool, error) {
+	return ConversationTranscriptRecord{}, false, s.appendErr
+}
+
+func assertOutboundStepError(t *testing.T, err error, wantStep OutboundStep) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("err = nil, want *OutboundStepError(%q)", wantStep)
+	}
+	var stepErr *OutboundStepError
+	if !errors.As(err, &stepErr) {
+		t.Fatalf("err = %T (%v), want *OutboundStepError(%q)", err, err, wantStep)
+	}
+	if stepErr.Step != wantStep {
+		t.Fatalf("stepErr.Step = %q, want %q (err=%v)", stepErr.Step, wantStep, err)
+	}
+	if !strings.Contains(err.Error(), "step="+string(wantStep)) {
+		t.Fatalf("err.Error() = %q, want substring %q", err.Error(), "step="+string(wantStep))
+	}
+}
+
+func TestHandleOutbound_EveryStepNamesFailure(t *testing.T) {
+	freezeTestClock(t)
+	ref := testConversationRef()
+
+	t.Run("binding-resolve", func(t *testing.T) {
+		_, _, _, deps := newOutboundTestRig(t)
+		deps.Services.Bindings = stubBindingServiceFault{
+			BindingService: deps.Services.Bindings,
+			resolveFn: func(context.Context, ConversationRef) (*SessionBindingRecord, error) {
+				return nil, errors.New("backing store boom")
+			},
+		}
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-1",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepBindingResolve)
+	})
+
+	t.Run("binding-resolve empty session no binding", func(t *testing.T) {
+		_, _, _, deps := newOutboundTestRig(t)
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepBindingResolve)
+		if !errors.Is(err, ErrBindingNotFound) {
+			t.Fatalf("err = %v, want ErrBindingNotFound", err)
+		}
+	})
+
+	t.Run("session-authorize mismatch", func(t *testing.T) {
+		fabric, _, _, deps := newOutboundTestRig(t)
+		if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+			Conversation: ref,
+			SessionID:    "sess-owner",
+			Now:          testNow(),
+		}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-other",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepSessionAuthorize)
+		if !errors.Is(err, ErrBindingMismatch) {
+			t.Fatalf("err = %v, want ErrBindingMismatch", err)
+		}
+	})
+
+	t.Run("session-authorize selector error", func(t *testing.T) {
+		fabric, _, _, deps := newOutboundTestRig(t)
+		if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+			Conversation: ref,
+			AgentName:    "myrig/worker",
+			Now:          testNow(),
+		}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		deps.ResolveSessionSelector = func(context.Context, string) (string, error) {
+			return "", context.DeadlineExceeded
+		}
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-1",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepSessionAuthorize)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("group-route error", func(t *testing.T) {
+		_, _, _, deps := newOutboundTestRig(t)
+		deps.Services.Groups = stubGroupServiceFault{
+			GroupService: deps.Services.Groups,
+			resolveFn: func(context.Context, ConversationRef, string) (*GroupOutboundDecision, error) {
+				return nil, errors.New("group lookup failed")
+			},
+		}
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-1",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepGroupRoute)
+	})
+
+	t.Run("group-route no match", func(t *testing.T) {
+		_, _, _, deps := newOutboundTestRig(t)
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-1",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepGroupRoute)
+		if !strings.Contains(err.Error(), "no active binding for conversation") {
+			t.Fatalf("err = %v, want historical phrase", err)
+		}
+		if !errors.Is(err, ErrBindingNotFound) {
+			t.Fatalf("err = %v, want ErrBindingNotFound", err)
+		}
+	})
+
+	t.Run("adapter-lookup missing", func(t *testing.T) {
+		fabric, _, _, deps := newOutboundTestRig(t)
+		if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+			Conversation: ref,
+			SessionID:    "sess-bound",
+			Now:          testNow(),
+		}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		deps.Registry = NewAdapterRegistry()
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-bound",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepAdapterLookup)
+	})
+
+	t.Run("adapter-lookup nil registry", func(t *testing.T) {
+		_, _, _, deps := newOutboundTestRig(t)
+		deps.Registry = nil
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-bound",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepAdapterLookup)
+	})
+
+	t.Run("adapter-publish error", func(t *testing.T) {
+		fabric, adapter, _, deps := newOutboundTestRig(t)
+		if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+			Conversation: ref,
+			SessionID:    "sess-bound",
+			Now:          testNow(),
+		}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		adapter.err = errors.New("adapter transport failure")
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-bound",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepAdapterPublish)
+	})
+
+	t.Run("delivery-record non-fatal step error", func(t *testing.T) {
+		fabric, _, _, deps := newOutboundTestRig(t)
+		if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+			Conversation: ref,
+			SessionID:    "sess-bound",
+			Now:          testNow(),
+		}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		deps.Services.Delivery = stubDeliveryServiceFault{
+			DeliveryContextService: deps.Services.Delivery,
+			recordErr:              errors.New("delivery write timeout"),
+		}
+		res, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-bound",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		if err != nil {
+			t.Fatalf("HandleOutbound returned fatal err after delivery: %v", err)
+		}
+		if !res.Receipt.Delivered || res.DeliveryContext != nil {
+			t.Fatalf("result = %+v, want delivered with nil DeliveryContext", res)
+		}
+		if len(res.PostPublishErrors) != 1 {
+			t.Fatalf("PostPublishErrors = %v, want 1 delivery-record error", res.PostPublishErrors)
+		}
+		assertOutboundStepError(t, res.PostPublishErrors[0], OutboundStepDeliveryRecord)
+	})
+
+	t.Run("transcript-append non-fatal step error", func(t *testing.T) {
+		fabric, _, _, deps := newOutboundTestRig(t)
+		if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+			Conversation: ref,
+			SessionID:    "sess-bound",
+			Now:          testNow(),
+		}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		deps.Services.Transcript = stubTranscriptServiceFault{
+			TranscriptService: deps.Services.Transcript,
+			appendErr:         errors.New("transcript store unavailable"),
+		}
+		res, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-bound",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		if err != nil {
+			t.Fatalf("HandleOutbound returned fatal err after delivery: %v", err)
+		}
+		if !res.Receipt.Delivered || res.TranscriptEntry != nil {
+			t.Fatalf("result = %+v, want delivered with nil TranscriptEntry", res)
+		}
+		if len(res.PostPublishErrors) != 1 {
+			t.Fatalf("PostPublishErrors = %v, want 1 transcript-append error", res.PostPublishErrors)
+		}
+		assertOutboundStepError(t, res.PostPublishErrors[0], OutboundStepTranscriptAppend)
+	})
+}
+
+func TestHandleOutbound_PrePublishPassesBoundedServerDeadline(t *testing.T) {
+	freezeTestClock(t)
+	if DefaultOutboundPrePublishTimeout <= 0 || DefaultOutboundPrePublishTimeout >= 30*time.Second {
+		t.Fatalf("DefaultOutboundPrePublishTimeout = %s, want > 0 and < 30s", DefaultOutboundPrePublishTimeout)
+	}
+	ref := testConversationRef()
+	_, _, _, deps := newOutboundTestRig(t)
+
+	var seenDeadline time.Time
+	var hasDeadline bool
+	deps.Services.Bindings = stubBindingServiceFault{
+		BindingService: deps.Services.Bindings,
+		resolveFn: func(ctx context.Context, _ ConversationRef) (*SessionBindingRecord, error) {
+			seenDeadline, hasDeadline = ctx.Deadline()
+			return nil, errors.New("stop")
+		},
+	}
+	before := time.Now()
+	_, _ = HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+		SessionID:    "sess-1",
+		Conversation: ref,
+		Text:         "hello",
+	})
+	if !hasDeadline {
+		t.Fatalf("ResolveByConversation received context without deadline; want bounded server deadline < 30s")
+	}
+	remaining := seenDeadline.Sub(before)
+	if remaining <= 0 || remaining >= 30*time.Second {
+		t.Fatalf("pre-publish deadline = %s from call start, want > 0 and < 30s", remaining)
+	}
+}
+
+func TestHandleOutbound_PrePublishDeadlineBoundsStuckStepsAndExcludesPublish(t *testing.T) {
+	freezeTestClock(t)
+	ref := testConversationRef()
+
+	t.Run("stuck binding-resolve ignoring ctx aborts inside deadline", func(t *testing.T) {
+		_, _, _, deps := newOutboundTestRig(t)
+		deps.PrePublishTimeout = 40 * time.Millisecond
+		block := make(chan struct{})
+		defer close(block)
+		deps.Services.Bindings = stubBindingServiceFault{
+			BindingService: deps.Services.Bindings,
+			resolveFn: func(context.Context, ConversationRef) (*SessionBindingRecord, error) {
+				<-block
+				return nil, nil
+			},
+		}
+		started := time.Now()
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-1",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		elapsed := time.Since(started)
+		assertOutboundStepError(t, err, OutboundStepBindingResolve)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("stuck binding-resolve took %s, want promptly after 40ms deadline", elapsed)
+		}
+	})
+
+	t.Run("stuck group-route aborts inside deadline", func(t *testing.T) {
+		_, _, _, deps := newOutboundTestRig(t)
+		deps.PrePublishTimeout = 40 * time.Millisecond
+		deps.Services.Groups = stubGroupServiceFault{
+			GroupService: deps.Services.Groups,
+			resolveFn: func(ctx context.Context, _ ConversationRef, _ string) (*GroupOutboundDecision, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		_, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-1",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		assertOutboundStepError(t, err, OutboundStepGroupRoute)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("adapter publish runs under caller ctx not canceled prePublishCtx", func(t *testing.T) {
+		fabric, _, _, deps := newOutboundTestRig(t)
+		deps.PrePublishTimeout = 40 * time.Millisecond
+		if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
+			Conversation: ref,
+			SessionID:    "sess-bound",
+			Now:          testNow(),
+		}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+		var publishCtxErr error
+		var publishHasDeadline bool
+		checkAdapter := &ctxInspectAdapter{
+			stubAdapter: newStubAdapter("inspect", ref),
+			onPublish: func(ctx context.Context) {
+				publishCtxErr = ctx.Err()
+				_, publishHasDeadline = ctx.Deadline()
+			},
+		}
+		deps.Registry = NewAdapterRegistry()
+		deps.Registry.Register(AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, checkAdapter)
+
+		res, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+			SessionID:    "sess-bound",
+			Conversation: ref,
+			Text:         "hello",
+		})
+		if err != nil {
+			t.Fatalf("HandleOutbound: %v", err)
+		}
+		if !res.Receipt.Delivered {
+			t.Fatalf("Receipt.Delivered = false, want true")
+		}
+		if publishCtxErr != nil {
+			t.Fatalf("adapter.Publish received canceled ctx: %v", publishCtxErr)
+		}
+		if publishHasDeadline {
+			t.Fatalf("adapter.Publish inherited pre-publish deadline from Background caller ctx")
+		}
+	})
+}
+
+type ctxInspectAdapter struct {
+	*stubAdapter
+	onPublish func(context.Context)
+}
+
+func (a *ctxInspectAdapter) Publish(ctx context.Context, req PublishRequest) (*PublishReceipt, error) {
+	if a.onPublish != nil {
+		a.onPublish(ctx)
+	}
+	return a.stubAdapter.Publish(ctx, req)
 }
