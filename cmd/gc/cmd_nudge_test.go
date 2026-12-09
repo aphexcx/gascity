@@ -11,11 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
@@ -4847,6 +4849,27 @@ func TestRecordQueuedNudgeFailureRequeuesClaimedNudge(t *testing.T) {
 }
 
 func TestQueuedNudgeFailureMovesToDeadLetter(t *testing.T) {
+	t.Run("older bounded hold keeps its original queue lifetime", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("GC_BEADS", "file")
+		now := time.Now().UTC()
+		item := newQueuedNudge("worker", "waiting reminder", now.Add(-time.Hour))
+		originalExpiry := item.ExpiresAt
+		item.Attempts = 3
+		item.LastAttemptAt = now.Add(-10 * time.Minute)
+		item.ExpiresAt = item.LastAttemptAt.Add(time.Minute)
+		item.LastError = fmt.Sprintf("%v; after 3 attempts; resolve the preserved pane input before retrying", runtime.ErrNudgeDraftUnowned)
+		if err := nudgequeue.WithState(dir, func(state *nudgeQueueState) error {
+			state.Pending = []queuedNudge{item}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pending, _, dead, err := listQueuedNudges(dir, "worker", now)
+		if err != nil || len(dead) != 0 || len(pending) != 1 || !originalExpiry.Equal(pending[0].ExpiresAt) {
+			t.Fatalf("pending=%+v dead=%+v err=%v", pending, dead, err)
+		}
+	})
 	checkNotification := func(t *testing.T) func(queuedNudge) {
 		t.Helper()
 		var warnings bytes.Buffer
@@ -4862,9 +4885,6 @@ func TestQueuedNudgeFailureMovesToDeadLetter(t *testing.T) {
 			t.Helper()
 			if len(notifications) != 1 || strings.Count(warnings.String(), "dead-lettered") != 1 {
 				t.Fatalf("want one terminal notification: mails=%d warnings=%q", len(notifications), warnings.String())
-			}
-			if strings.Contains(item.LastError, "preserved pane input") && !strings.Contains(warnings.String(), "automatic hold expires at") {
-				t.Fatalf("bounded hold warning missing: %q", warnings.String())
 			}
 			notified := <-notifications
 			_, body := nudgeDeadLetterMail(notified)
@@ -4899,6 +4919,10 @@ func TestQueuedNudgeFailureMovesToDeadLetter(t *testing.T) {
 	})
 	for _, cause := range []error{context.DeadlineExceeded, errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned), errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched)} {
 		t.Run(cause.Error(), func(t *testing.T) {
+			if isNudgeDraftHold(cause) {
+				checkQueuedDraftHold(t, cause, 5*time.Second)
+				return
+			}
 			check := checkNotification(t)
 			t.Setenv("GC_BEADS", "file")
 			dir := t.TempDir()
@@ -4930,9 +4954,6 @@ func TestQueuedNudgeFailureMovesToDeadLetter(t *testing.T) {
 				t.Fatalf("attempts = %d, want %d", dead[0].Attempts, defaultQueuedNudgeMaxAttempts)
 			}
 			wantReason := cause.Error()
-			if errors.Is(cause, runtime.ErrNudgeDraftUnowned) || errors.Is(cause, runtime.ErrNudgeDraftUnmatched) {
-				wantReason += "; after 5 attempts; resolve the preserved pane input before retrying"
-			}
 			if dead[0].LastError != wantReason {
 				t.Fatalf("terminal reason = %q, want %q", dead[0].LastError, wantReason)
 			}
@@ -4940,38 +4961,878 @@ func TestQueuedNudgeFailureMovesToDeadLetter(t *testing.T) {
 		})
 	}
 	for _, draftCause := range []error{runtime.ErrNudgeDraftUnowned, runtime.ErrNudgeDraftUnmatched} {
-		t.Run(draftCause.Error()+" expires with a visible reason even without five retries", func(t *testing.T) {
-			check := checkNotification(t)
-			t.Setenv("GC_BEADS", "file")
-			dir := t.TempDir()
-			now := time.Now()
-			item := newQueuedNudge("worker", "preserved reminder", now)
-			if err := enqueueQueuedNudge(dir, item); err != nil {
-				t.Fatal(err)
-			}
-			cause := errors.Join(tmux.ErrNudgeDraftDeferred, draftCause)
-			if err := recordQueuedNudgeFailure(dir, []string{item.ID}, cause, now); err != nil {
-				t.Fatal(err)
-			}
-			// A subsequent persisted retry must not extend the first hold.
-			if err := recordQueuedNudgeFailure(dir, []string{item.ID}, cause, now.Add(15*time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			pending, _, _, err := listQueuedNudges(dir, "worker", now.Add(59*time.Second))
-			if err != nil || len(pending) != 1 || !pending[0].ExpiresAt.Equal(now.Add(time.Minute)) {
-				t.Fatalf("pending=%+v err=%v, want hold bounded at one minute", pending, err)
-			}
-			pending, inFlight, dead, err := listQueuedNudges(dir, "worker", now.Add(time.Minute))
-			if err != nil || len(pending) != 0 || len(inFlight) != 0 || len(dead) != 1 {
-				t.Fatalf("pending=%+v inFlight=%+v dead=%+v err=%v", pending, inFlight, dead, err)
-			}
-			wantReason := cause.Error() + "; after 2 attempts; resolve the preserved pane input before retrying"
-			if dead[0].LastError != wantReason {
-				t.Fatalf("terminal reason = %q, want %q", dead[0].LastError, wantReason)
-			}
-			check(dead[0])
+		t.Run(draftCause.Error()+" survives a minute without exhausting retries", func(t *testing.T) {
+			checkQueuedDraftHold(t, draftCause, 30*time.Second)
 		})
 	}
+}
+
+func checkQueuedDraftHold(t *testing.T, cause error, interval time.Duration) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("GC_CITY", dir)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_MAIL", "")
+	t.Setenv("GC_SESSION", "fake")
+	if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte("[workspace]\nname='hold-test'\n[beads]\nprovider='file'\n[session]\npark_alert_to='operator'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openCityStoreAt(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeBeadStoreHandle(store) })
+	sessionBead, err := store.Create(beads.Bead{
+		Type: session.BeadType, Labels: []string{session.LabelSession},
+		Metadata: map[string]string{"session_name": "worker", "template": "worker", "continuation_epoch": "1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Add(-2 * time.Minute)
+	opts := queuedNudgeOptions{SessionID: sessionBead.ID, SessionName: "worker", ContinuationEpoch: "1"}
+	var ids []string
+	target := nudgeTarget{cityPath: dir, sessionName: "worker", sessionID: sessionBead.ID, continuationEpoch: "1"}
+	for i := range 5 {
+		fence := opts
+		switch i {
+		case 0:
+			fence.ContinuationEpoch = "previous"
+		case 1:
+			fence = queuedNudgeOptions{}
+		}
+		item := newQueuedNudgeWithOptions("worker", "queued reminder", "session", now, fence)
+		if err := enqueueQueuedNudge(dir, item); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, item.ID)
+	}
+	mailbox := beadmail.New(store)
+	for elapsed := time.Duration(0); elapsed <= time.Minute+interval; elapsed += interval {
+		// Exercise separately persisted items, including several attempts
+		// at the same threshold. All five share one session notice.
+		for _, id := range ids {
+			if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, errors.Join(tmux.ErrNudgeDraftDeferred, cause), now.Add(elapsed)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		letters, err := mailbox.Inbox("operator")
+		want := 0
+		if elapsed >= time.Minute {
+			want = 1
+		}
+		if err != nil || len(letters) != want || (want == 1 && !strings.Contains(letters[0].Subject, "HOLD")) {
+			t.Fatalf("at %s: letters=%+v err=%v", elapsed, letters, err)
+		}
+	}
+	var out, diag bytes.Buffer
+	if code := cmdNudgeStatus([]string{sessionBead.ID}, true, &out, &diag); code != 0 {
+		t.Fatalf("status: %d %s", code, &diag)
+	}
+	var status nudgeStatusJSON
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.DraftHold == nil || !status.DraftHold.Since.Equal(now) || status.Counts != (nudgeStatusCounts{Pending: 5}) {
+		t.Fatalf("held session status: %s", &out)
+	}
+	// A crash can lose the local receipt even if the recipient has
+	// already archived the notice. Retry the same episode in both states.
+	for _, want := range []int{1, 0} {
+		if err := nudgequeue.WithState(dir, func(state *nudgeQueueState) error {
+			hold := state.DraftHolds[target.sessionName]
+			hold.NotifiedAt = time.Time{}
+			state.DraftHolds[target.sessionName] = hold
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, ids, cause, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		letters, err := mailbox.Inbox("operator")
+		if err != nil || len(letters) != want {
+			t.Fatalf("retried notice: want %d live, got %+v, err=%v", want, letters, err)
+		}
+		if want == 1 {
+			if err := mailbox.Archive(letters[0].ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, item := range status.Pending {
+		if !item.ExpiresAt.Equal(now.Add(defaultQueuedNudgeTTL)) {
+			t.Fatalf("hold changed item expiry: %s", item.ExpiresAt)
+		}
+	}
+	if err := ackQueuedNudgesWithOutcome(dir, ids[:1], "injected_unobserved", "", "provider-nudge-return"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := nudgequeue.LoadState(dir)
+	if err != nil || len(state.DraftHolds) != 0 || len(state.Pending) != 4 {
+		t.Fatalf("a proven submit must resolve the hold: holds=%+v pending=%d err=%v", state.DraftHolds, len(state.Pending), err)
+	}
+}
+
+// Two live sessions match one selector. The first claims an unfenced item and
+// its composer refuses it. Recording that hold leaves the item's routing as it
+// was, so the other session can still take the item.
+func TestDraftHoldKeepsItemRouting(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	prev := liveNudgeFenceSessionIDs
+	t.Cleanup(func() { liveNudgeFenceSessionIDs = prev })
+	liveNudgeFenceSessionIDs = func(string) map[string]struct{} {
+		return map[string]struct{}{"gc-1": {}, "gc-2": {}}
+	}
+	item := newQueuedNudge("worker", "shared reminder", time.Now().Add(-time.Minute))
+	if item.SessionID != "" || item.ContinuationEpoch != "" {
+		t.Fatalf("fixture must be unfenced: %+v", item)
+	}
+	if err := enqueueQueuedNudge(dir, item); err != nil {
+		t.Fatal(err)
+	}
+	first := nudgeTarget{cityPath: dir, agent: config.Agent{Name: "worker"}, sessionID: "gc-1", continuationEpoch: "1", sessionName: "worker-1"}
+	second := nudgeTarget{cityPath: dir, agent: config.Agent{Name: "worker"}, sessionID: "gc-2", continuationEpoch: "1", sessionName: "worker-2"}
+	routing := func() (string, *nudgeQueueState) {
+		t.Helper()
+		state, err := nudgequeue.LoadState(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, saved := range append(append([]queuedNudge(nil), state.Pending...), state.InFlight...) {
+			if saved.ID == item.ID {
+				fields, err := json.Marshal([]string{saved.Agent, saved.SessionID, saved.SessionName, saved.ContinuationEpoch})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(fields), &state
+			}
+		}
+		t.Fatalf("item %s left the queue: %+v", item.ID, state)
+		return "", nil
+	}
+
+	now := time.Now()
+	claimed, err := claimDueQueuedNudgesForTarget(dir, first, now)
+	if err != nil || len(claimed) != 1 || claimed[0].ID != item.ID {
+		t.Fatalf("first session claim = %+v, err=%v", claimed, err)
+	}
+	before, _ := routing()
+	cause := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	if _, err := recordQueuedNudgeFailureForTarget(first, beads.NudgesStore{}, []string{item.ID}, cause, now); err != nil {
+		t.Fatal(err)
+	}
+	after, state := routing()
+	if after != before {
+		t.Fatalf("recording a hold rewrote the item's routing:\n before %s\n after  %s", before, after)
+	}
+	if want := `["worker","","worker-1",""]`; after != want {
+		t.Fatalf("saved routing = %s, want the unfenced item with only its claim label: %s", after, want)
+	}
+	hold, ok := state.DraftHolds["worker-1"]
+	if !ok || hold.SessionID != "gc-1" || hold.ContinuationEpoch != "1" || len(hold.Items) != 1 || hold.Items[0] != item.ID {
+		t.Fatalf("hold must name the session that read the composer and the held item: %+v", state.DraftHolds)
+	}
+	if got := draftHoldForTarget(state, first, state.Pending); got == nil {
+		t.Fatal("the refusing session's status lost its hold")
+	}
+	if got := draftHoldForTarget(state, second, state.Pending); got != nil {
+		t.Fatalf("the other session's status shows a hold it never met: %+v", got)
+	}
+
+	retry := now.Add(defaultQueuedNudgeRetryDelay + time.Second)
+	claimed, err = claimDueQueuedNudgesForTarget(dir, second, retry)
+	if err != nil || len(claimed) != 1 || claimed[0].ID != item.ID {
+		t.Fatalf("the other session could not take the held item: claimed=%+v err=%v", claimed, err)
+	}
+	if deliverable, rejected := splitQueuedNudgesForTarget(second, claimed); len(deliverable) != 1 || len(rejected) != 0 {
+		t.Fatalf("the other session rejected the held item: deliverable=%+v rejected=%+v", deliverable, rejected)
+	}
+	if err := ackQueuedNudges(dir, []string{item.ID}); err != nil {
+		t.Fatal(err)
+	}
+	final, err := nudgequeue.LoadState(dir)
+	if err != nil || len(final.Pending)+len(final.InFlight) != 0 || len(final.DraftHolds) != 0 {
+		t.Fatalf("after the other session delivered it: state=%+v err=%v", final, err)
+	}
+}
+
+// unseenPasteFake models panes whose terminal accepts a paste and never shows
+// it. A pane keeps the mark of its paste and holds every retry of that paste
+// on its empty box until the mark is cleared.
+type unseenPasteFake struct {
+	*runtime.Fake
+	marks  map[string]string
+	pastes map[string]int
+}
+
+func (p *unseenPasteFake) ReleaseNudgeReservation(name, id string, invalidate bool) error { //nolint:unparam // Provider cleanup requires an error result.
+	if invalidate && p.marks[name] == id {
+		delete(p.marks, name)
+	}
+	return nil
+}
+
+func (p *unseenPasteFake) NudgeDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	id := runtime.NudgeIdentity(content)
+	if id != "" && p.marks[name] == id {
+		return runtime.NudgeDelivery{}, errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen)
+	}
+	p.pastes[name]++
+	p.marks[name] = id
+	return runtime.NudgeDelivery{Delivered: true, Bytes: len(runtime.FlattenText(content)), Submit: runtime.NudgeSubmitUnconfirmed}, nil
+}
+
+// Two live sessions match one selector. The first pasted an unfenced item that
+// its terminal accepted and never showed, and holds on the empty box. The
+// other session's claim pass runs while the item is still in its retry delay
+// and returns nothing: the item keeps its label, the hold stands, and the
+// first session's next attempt does not paste the item a second time.
+func TestQueuedNudgeClaimLabelsOnlyReturnedItems(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	prev := liveNudgeFenceSessionIDs
+	t.Cleanup(func() { liveNudgeFenceSessionIDs = prev })
+	liveNudgeFenceSessionIDs = func(string) map[string]struct{} {
+		return map[string]struct{}{"gc-1": {}, "gc-2": {}}
+	}
+	panes := &unseenPasteFake{Fake: runtime.NewFake(), marks: map[string]string{}, pastes: map[string]int{}}
+	var cleanups []nudgeReservationRelease
+	prevRelease := nudgeReleaseEndedReservations
+	t.Cleanup(func() { nudgeReleaseEndedReservations = prevRelease })
+	nudgeReleaseEndedReservations = func(_ string, ended []nudgeReservationRelease) ([]nudgeReservationRelease, error) {
+		cleanups = append(cleanups, ended...)
+		return releaseQueuedNudgeReservations(panes, ended)
+	}
+	item := newQueuedNudge("worker", "shared reminder", time.Now().Add(-time.Minute))
+	if item.SessionID != "" || item.ContinuationEpoch != "" {
+		t.Fatalf("fixture must be unfenced: %+v", item)
+	}
+	if err := enqueueQueuedNudge(dir, item); err != nil {
+		t.Fatal(err)
+	}
+	first := nudgeTarget{cityPath: dir, agent: config.Agent{Name: "worker"}, sessionID: "gc-1", continuationEpoch: "1", sessionName: "worker-1"}
+	second := nudgeTarget{cityPath: dir, agent: config.Agent{Name: "worker"}, sessionID: "gc-2", continuationEpoch: "1", sessionName: "worker-2"}
+	for _, target := range []nudgeTarget{first, second} {
+		if err := panes.Start(context.Background(), target.sessionName, runtime.Config{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deliver := func(target nudgeTarget) (bool, error) {
+		return tryDeliverQueuedNudgesByPoller(target, nil, nil, panes, 0, worker.LiveObservation{Running: true})
+	}
+	retryDelayOver := func() {
+		t.Helper()
+		if err := withNudgeQueueState(dir, func(state *nudgeQueueState) error {
+			for i := range state.Pending {
+				state.Pending[i].DeliverAfter = time.Now().Add(-time.Second)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := func() (queuedNudge, nudgequeue.DraftHold) {
+		t.Helper()
+		state, err := nudgequeue.LoadState(dir)
+		if err != nil || len(state.Pending) != 1 || len(state.InFlight) != 0 || state.Pending[0].ID != item.ID {
+			t.Fatalf("the item must wait in the queue: %+v err=%v", state, err)
+		}
+		return state.Pending[0], state.DraftHolds["worker-1"]
+	}
+
+	if delivered, err := deliver(first); delivered || err != nil || panes.pastes["worker-1"] != 1 {
+		t.Fatalf("first session's paste: delivered=%t err=%v pastes=%v", delivered, err, panes.pastes)
+	}
+	retryDelayOver()
+	if delivered, err := deliver(first); delivered || !errors.Is(err, runtime.ErrNudgePasteUnseen) {
+		t.Fatalf("first session's retry must hold on its empty box: delivered=%t err=%v", delivered, err)
+	}
+	held, hold := saved()
+	if held.SessionName != "worker-1" || held.ReservationID == "" || !hold.PasteUnseen || hold.SessionID != "gc-1" ||
+		!held.DeliverAfter.After(time.Now()) || panes.marks["worker-1"] != held.ReservationID || panes.pastes["worker-1"] != 1 || len(cleanups) != 0 {
+		t.Fatalf("fixture: item=%+v hold=%+v marks=%v pastes=%v cleanups=%+v", held, hold, panes.marks, panes.pastes, cleanups)
+	}
+
+	if delivered, err := deliver(second); delivered || err != nil || panes.pastes["worker-2"] != 0 {
+		t.Fatalf("the other session's pass must take nothing inside the retry delay: delivered=%t err=%v pastes=%v", delivered, err, panes.pastes)
+	}
+	after, holdAfter := saved()
+	if after.SessionName != held.SessionName || after.ReservationID != held.ReservationID {
+		t.Errorf("a claim pass that returned nothing relabelled the held item: session %q reservation %q, want %q %q",
+			after.SessionName, after.ReservationID, held.SessionName, held.ReservationID)
+	}
+	if len(cleanups) != 0 || panes.marks["worker-1"] != held.ReservationID ||
+		!holdAfter.PasteUnseen || !holdAfter.Since.Equal(hold.Since) {
+		t.Errorf("the first session's empty-box hold did not stand: cleanups handed to the runtime=%+v marks=%v hold=%+v, want %+v",
+			cleanups, panes.marks, holdAfter, hold)
+	}
+
+	retryDelayOver()
+	delivered, err := deliver(first)
+	if panes.pastes["worker-1"] != 1 || panes.pastes["worker-2"] != 0 {
+		t.Errorf("the held item was pasted again well before the unseen-paste limit (%s): pastes=%v delivered=%t err=%v",
+			tmux.DefaultConfig().NudgeUnseenPasteAge, panes.pastes, delivered, err)
+	}
+	if delivered || !errors.Is(err, runtime.ErrNudgePasteUnseen) {
+		t.Errorf("first session's next attempt must still hold on its empty box: delivered=%t err=%v", delivered, err)
+	}
+}
+
+// A superseded item keeps its own fence when the successor's composer refuses
+// it. The hold still lasts while the item waits and ends on its proven submit.
+func TestDraftHoldOutlivesItemsWithAnotherFence(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	prev := liveNudgeFenceSessionIDs
+	t.Cleanup(func() { liveNudgeFenceSessionIDs = prev })
+	liveNudgeFenceSessionIDs = func(string) map[string]struct{} { return map[string]struct{}{"gc-new": {}} }
+	item := newQueuedNudgeWithOptions("worker", "predecessor reminder", "wait", time.Now().Add(-time.Minute), queuedNudgeOptions{SessionID: "gc-old", ContinuationEpoch: "1"})
+	if err := enqueueQueuedNudge(dir, item); err != nil {
+		t.Fatal(err)
+	}
+	successor := nudgeTarget{cityPath: dir, agent: config.Agent{Name: "worker"}, sessionID: "gc-new", continuationEpoch: "2", sessionName: "worker"}
+	cause := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	now := time.Now()
+	var since time.Time
+	for attempt := range 3 {
+		at := now.Add(time.Duration(attempt) * (defaultQueuedNudgeRetryDelay + time.Second))
+		claimed, err := claimDueQueuedNudgesForTarget(dir, successor, at)
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("attempt %d: claimed=%+v err=%v", attempt, claimed, err)
+		}
+		if _, err := recordQueuedNudgeFailureForTarget(successor, beads.NudgesStore{}, []string{item.ID}, cause, at); err != nil {
+			t.Fatal(err)
+		}
+		state, err := nudgequeue.LoadState(dir)
+		if err != nil || len(state.Pending) != 1 || state.Pending[0].SessionID != "gc-old" || state.Pending[0].ContinuationEpoch != "1" {
+			t.Fatalf("attempt %d: the item's own fence changed: %+v err=%v", attempt, state.Pending, err)
+		}
+		hold, ok := state.DraftHolds["worker"]
+		if !ok || hold.SessionID != "gc-new" {
+			t.Fatalf("attempt %d: hold lost between refusals: %+v", attempt, state.DraftHolds)
+		}
+		if attempt == 0 {
+			since = hold.Since
+		} else if !hold.Since.Equal(since) {
+			t.Fatalf("attempt %d: hold restarted at %s, want one episode since %s", attempt, hold.Since, since)
+		}
+	}
+	if _, err := claimDueQueuedNudgesForTarget(dir, successor, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ackQueuedNudges(dir, []string{item.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := nudgequeue.LoadState(dir); err != nil || len(state.DraftHolds) != 0 {
+		t.Fatalf("a proven submit must end the hold: %+v err=%v", state.DraftHolds, err)
+	}
+}
+
+// One draft holds one session. The held batch leaves the queue undelivered
+// while another item waits behind it: the hold and its one notice stand.
+func TestDraftHoldOutlivesItsHeldBatch(t *testing.T) {
+	dir, store, target := newDraftHoldNoticeCity(t, "")
+	mailbox := beadmail.New(store)
+	start := time.Now().UTC().Add(-time.Hour)
+	unowned := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	enqueue := func(message string) string {
+		t.Helper()
+		item := newQueuedNudgeWithOptions("worker", message, "session", start, queuedNudgeOptions{SessionID: target.sessionID, SessionName: "worker", ContinuationEpoch: "1"})
+		if err := enqueueQueuedNudge(dir, item); err != nil {
+			t.Fatal(err)
+		}
+		return item.ID
+	}
+	refuse := func(id string, after time.Duration) {
+		t.Helper()
+		if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, unowned, start.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notices := func() int {
+		t.Helper()
+		letters, err := mailbox.Inbox("operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(letters)
+	}
+	held, behind := enqueue("held reminder"), enqueue("waiting reminder")
+	refuse(held, 0)
+	refuse(held, time.Minute)
+	if got := notices(); got != 1 {
+		t.Fatalf("notices after the delay = %d, want 1", got)
+	}
+	// The held item is withdrawn. The other item was never attempted.
+	if err := ackQueuedNudgesWithOutcome(dir, []string{held}, "failed", "withdrawn", "delivery-withdrawn"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := nudgequeue.LoadState(dir)
+	if err != nil || len(state.Pending) != 1 || state.Pending[0].ID != behind {
+		t.Fatalf("queue after the withdrawal: %+v err=%v", state.Pending, err)
+	}
+	if hold, ok := state.DraftHolds["worker"]; !ok || !hold.Since.Equal(start) || hold.NotifiedAt.IsZero() {
+		t.Fatalf("the hold ended with its held batch while an item still waits: %+v", state.DraftHolds)
+	}
+	for _, after := range []time.Duration{2 * time.Minute, 4 * time.Minute, time.Hour} {
+		refuse(behind, after)
+	}
+	state, err = nudgequeue.LoadState(dir)
+	if err != nil || !state.DraftHolds["worker"].Since.Equal(start) || len(state.DraftHolds["worker"].Items) != 1 {
+		t.Fatalf("one draft must stay one hold: %+v err=%v", state.DraftHolds, err)
+	}
+	if got := notices(); got != 1 {
+		t.Fatalf("one draft, one session, never emptied: notices = %d, want 1", got)
+	}
+
+	// A hold saved without its item list is kept while its session's item waits.
+	if err := nudgequeue.WithState(dir, func(state *nudgeQueueState) error {
+		hold := state.DraftHolds["worker"]
+		hold.Items = nil
+		state.DraftHolds["worker"] = hold
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err = nudgequeue.LoadState(dir); err != nil || !state.DraftHolds["worker"].Since.Equal(start) {
+		t.Fatalf("a hold without an item list was dropped: %+v err=%v", state.DraftHolds, err)
+	}
+	status, err := readNudgeStatus(dir, target, start, clock.Real{})
+	if err != nil || status.DraftHold == nil {
+		t.Fatalf("status lost the hold: %+v err=%v", status.DraftHold, err)
+	}
+}
+
+// An item enqueued with a session fence and no session name is named only by
+// the claim that returns it. While it waits behind a held batch it still keeps
+// its session's hold open: the batch leaves the queue undelivered, and the
+// hold, its start and its one notice stand.
+func TestDraftHoldOutlivesItsHeldBatchForUnnamedItems(t *testing.T) {
+	dir, store, target := newDraftHoldNoticeCity(t, "")
+	target.agent = config.Agent{Name: "worker"}
+	mailbox := beadmail.New(store)
+	start := time.Now().UTC().Add(-time.Hour)
+	unowned := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	enqueue := func(message string) string {
+		t.Helper()
+		item := newQueuedNudgeWithOptions("worker", message, "session", start, queuedNudgeOptions{SessionID: target.sessionID, ContinuationEpoch: "1"})
+		if item.SessionID == "" || item.SessionName != "" {
+			t.Fatalf("fixture must be fenced by session id and carry no session name: %+v", item)
+		}
+		if err := enqueueQueuedNudge(dir, item); err != nil {
+			t.Fatal(err)
+		}
+		return item.ID
+	}
+	claim := func(after time.Duration, want ...string) {
+		t.Helper()
+		claimed, err := claimDueQueuedNudgesForTarget(dir, target, start.Add(after))
+		if got := queuedNudgeIDs(claimed); err != nil || strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Fatalf("claim at +%s = %v err=%v, want %v", after, got, err, want)
+		}
+	}
+	refuse := func(id string, after time.Duration) {
+		t.Helper()
+		if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, unowned, start.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notices := func() int {
+		t.Helper()
+		letters, err := mailbox.Inbox("operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(letters)
+	}
+
+	held := enqueue("held reminder")
+	claim(0, held)
+	refuse(held, 0)
+	behind := enqueue("waiting reminder")
+	claim(time.Second) // inside the held item's retry delay: nothing is returned
+	claim(time.Minute, held)
+	refuse(held, time.Minute)
+	if got := notices(); got != 1 {
+		t.Fatalf("notices after the delay = %d, want 1", got)
+	}
+	claim(time.Minute + time.Second)
+	// The held item is withdrawn. No claim ever returned the other item.
+	if err := ackQueuedNudgesWithOutcome(dir, []string{held}, "failed", "withdrawn", "delivery-withdrawn"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := nudgequeue.LoadState(dir)
+	if err != nil || len(state.Pending) != 1 || state.Pending[0].ID != behind {
+		t.Fatalf("queue after the withdrawal: %+v err=%v", state.Pending, err)
+	}
+	if hold, ok := state.DraftHolds["worker"]; !ok || !hold.Since.Equal(start) || hold.NotifiedAt.IsZero() {
+		t.Errorf("the hold ended with its held batch while an item of its session still waits: %+v", state.DraftHolds)
+	}
+	for _, after := range []time.Duration{2 * time.Minute, 4 * time.Minute, time.Hour} {
+		claim(after, behind)
+		refuse(behind, after)
+	}
+	state, err = nudgequeue.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hold := state.DraftHolds["worker"]; len(state.DraftHolds) != 1 || !hold.Since.Equal(start) {
+		t.Errorf("one draft must stay one hold started at %s: %+v", start, state.DraftHolds)
+	}
+	if got := notices(); got != 1 {
+		t.Errorf("one draft, one session, never emptied: notices = %d, want 1", got)
+	}
+}
+
+func newDraftHoldNoticeCity(t *testing.T, sessionConfig string) (string, beads.Store, nudgeTarget) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("GC_CITY", dir)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_MAIL", "")
+	t.Setenv("GC_SESSION", "fake")
+	if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte("[workspace]\nname='hold-test'\n[beads]\nprovider='file'\n[session]\npark_alert_to='operator'\n"+sessionConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openCityStoreAt(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeBeadStoreHandle(store) })
+	sessionBead, err := store.Create(beads.Bead{
+		Type: session.BeadType, Labels: []string{session.LabelSession},
+		Metadata: map[string]string{"session_name": "worker", "template": "worker", "continuation_epoch": "1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir, store, nudgeTarget{cityPath: dir, sessionName: "worker", sessionID: sessionBead.ID, continuationEpoch: "1"}
+}
+
+const (
+	draftHoldNoticeDraftText = "Queued nudges for worker are waiting on preserved composer input. Inspect the draft and resolve it to resume delivery. Do not press Enter by hand on gc's own stuck paste: gc cannot see that submit and delivers a second copy once the box empties, so clear the box instead and gc delivers the held nudges itself. Run gc nudge status worker --json to see the queue."
+	draftHoldNoticeEmptyText = "Queued nudges for worker are waiting on an empty composer: the box is empty, and gc's last paste was accepted by the terminal but never shown. There is no draft to resolve. The hold ends by itself once the box has stayed empty with no client attached for 7m0s (session.nudge_unseen_paste_age); gc then treats that paste as lost and delivers the queue again. Run gc nudge status worker --json to see the queue."
+)
+
+// The hold notice says what is in the box. A hold on an empty box and a hold
+// on a draft each send their own text, once.
+func TestDraftHoldNoticeSaysWhatIsThere(t *testing.T) {
+	unseen := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen)
+	unowned := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	type fixture struct {
+		dir     string
+		store   beads.Store
+		target  nudgeTarget
+		mailbox *beadmail.Provider
+		start   time.Time
+	}
+	setup := func(t *testing.T) fixture {
+		dir, store, target := newDraftHoldNoticeCity(t, "nudge_unseen_paste_age='7m'\n")
+		return fixture{dir, store, target, beadmail.New(store), time.Now().UTC().Add(-time.Hour)}
+	}
+	enqueue := func(t *testing.T, f fixture, message string) string {
+		t.Helper()
+		item := newQueuedNudgeWithOptions("worker", message, "session", f.start, queuedNudgeOptions{SessionID: f.target.sessionID, SessionName: "worker", ContinuationEpoch: "1"})
+		if err := enqueueQueuedNudge(f.dir, item); err != nil {
+			t.Fatal(err)
+		}
+		return item.ID
+	}
+	refuse := func(t *testing.T, f fixture, cause error, after time.Duration, ids ...string) {
+		t.Helper()
+		if _, err := recordQueuedNudgeFailureForTarget(f.target, beads.NudgesStore{Store: f.store}, ids, cause, f.start.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bodies := func(t *testing.T, f fixture) []string {
+		t.Helper()
+		letters, err := f.mailbox.Inbox("operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, letter := range letters {
+			if letter.Subject != "NUDGE HOLD: worker" {
+				t.Fatalf("unexpected subject %q", letter.Subject)
+			}
+			got = append(got, letter.Body)
+		}
+		return got
+	}
+	holdStatus := func(t *testing.T, f fixture) *nudgequeue.DraftHold {
+		t.Helper()
+		status, err := readNudgeStatus(f.dir, f.target, f.start, clock.Real{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return status.DraftHold
+	}
+
+	t.Run("a draft in the box", func(t *testing.T) {
+		f := setup(t)
+		id := enqueue(t, f, "held reminder")
+		refuse(t, f, unowned, 0, id)
+		if got := bodies(t, f); len(got) != 0 {
+			t.Fatalf("notice before the delay: %q", got)
+		}
+		for _, after := range []time.Duration{time.Minute, 2 * time.Minute, time.Hour} {
+			refuse(t, f, unowned, after, id)
+		}
+		if got := bodies(t, f); len(got) != 1 || got[0] != draftHoldNoticeDraftText {
+			t.Fatalf("draft hold notice = %q\nwant one: %q", got, draftHoldNoticeDraftText)
+		}
+		if hold := holdStatus(t, f); hold == nil || hold.PasteUnseen {
+			t.Fatalf("status of a draft hold: %+v", hold)
+		}
+	})
+
+	t.Run("an empty box, then the lost paste shows up after delivery resumed", func(t *testing.T) {
+		f := setup(t)
+		held, behind := enqueue(t, f, "held reminder"), enqueue(t, f, "next reminder")
+		refuse(t, f, unseen, 0, held, behind)
+		if got := bodies(t, f); len(got) != 0 {
+			t.Fatalf("notice before the delay: %q", got)
+		}
+		for _, after := range []time.Duration{time.Minute, 2 * time.Minute, 6 * time.Minute} {
+			refuse(t, f, unseen, after, held, behind)
+		}
+		if got := bodies(t, f); len(got) != 1 || got[0] != draftHoldNoticeEmptyText {
+			t.Fatalf("empty-box hold notice = %q\nwant one: %q", got, draftHoldNoticeEmptyText)
+		}
+		if hold := holdStatus(t, f); hold == nil || !hold.PasteUnseen || !hold.Since.Equal(f.start) {
+			t.Fatalf("status of an empty-box hold: %+v", hold)
+		}
+		// The runtime retired the mark at its limit and delivered both items.
+		for _, id := range []string{held, behind} {
+			if err := ackQueuedNudges(f.dir, []string{id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if state, err := nudgequeue.LoadState(f.dir); err != nil || len(state.DraftHolds) != 0 || len(state.Pending) != 0 {
+			t.Fatalf("delivery must end the empty-box hold: %+v err=%v", state, err)
+		}
+		// The lost paste now shows up: an unowned draft, an ordinary hold.
+		later := enqueue(t, f, "later reminder")
+		for _, after := range []time.Duration{10 * time.Minute, 11 * time.Minute, 12 * time.Minute, time.Hour} {
+			refuse(t, f, unowned, after, later)
+		}
+		got := bodies(t, f)
+		if len(got) != 2 || strings.Count(strings.Join(got, "\n"), draftHoldNoticeDraftText) != 1 || strings.Count(strings.Join(got, "\n"), draftHoldNoticeEmptyText) != 1 {
+			t.Fatalf("want the earlier empty-box notice and exactly one draft notice, got %q", got)
+		}
+	})
+
+	t.Run("an empty box, then a draft with no delivery between", func(t *testing.T) {
+		f := setup(t)
+		id := enqueue(t, f, "held reminder")
+		refuse(t, f, unseen, 0, id)
+		refuse(t, f, unseen, time.Minute, id)
+		refuse(t, f, unowned, 2*time.Minute, id)
+		if got := bodies(t, f); len(got) != 1 || got[0] != draftHoldNoticeEmptyText {
+			t.Fatalf("the draft hold is a new episode with its own delay: %q", got)
+		}
+		if hold := holdStatus(t, f); hold == nil || hold.PasteUnseen || !hold.Since.Equal(f.start.Add(2*time.Minute)) {
+			t.Fatalf("status after the box filled: %+v", hold)
+		}
+		refuse(t, f, unowned, 3*time.Minute, id)
+		refuse(t, f, unowned, 4*time.Minute, id)
+		got := bodies(t, f)
+		if len(got) != 2 || strings.Count(strings.Join(got, "\n"), draftHoldNoticeDraftText) != 1 {
+			t.Fatalf("want one notice for each hold, got %q", got)
+		}
+	})
+}
+
+// A hold notice that cannot be sent is reported beside the refusal, never in
+// its place, and is not tried again on every pass: the next try waits out a
+// retry delay longer than the queue's. Once a recipient is set, that try
+// sends it.
+func TestDraftHoldNoticeFailureKeepsTheRefusal(t *testing.T) {
+	dir, store, target := newDraftHoldNoticeCity(t, "nudge_hold_notice_delay='1ns'\n")
+	cityToml := filepath.Join(dir, "city.toml")
+	configured, err := os.ReadFile(cityToml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unset := strings.Replace(string(configured), "park_alert_to='operator'\n", "", 1)
+	if unset == string(configured) {
+		t.Fatalf("fixture has no recipient to remove:\n%s", configured)
+	}
+	if err := os.WriteFile(cityToml, []byte(unset), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if target.cfg, err = loadCityConfigWithoutBuiltinPackRefresh(dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	target.agent = config.Agent{Name: "worker"}
+	refusal := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	fake := runtime.NewFake()
+	fake.NudgeErrors = map[string]error{"worker": refusal}
+	if err := fake.Start(context.Background(), "worker", runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	item := newQueuedNudgeWithOptions("worker", "held reminder", "session", time.Now().Add(-time.Minute), queuedNudgeOptions{SessionID: target.sessionID, SessionName: "worker", ContinuationEpoch: "1"})
+	if err := enqueueQueuedNudgeWithStore(dir, beads.NudgesStore{Store: store}, item); err != nil {
+		t.Fatal(err)
+	}
+	var lease time.Time
+	pass := func(t *testing.T) error {
+		t.Helper()
+		if err := withNudgeQueueState(dir, func(state *nudgeQueueState) error {
+			for i := range state.Pending {
+				state.Pending[i].DeliverAfter = time.Now().Add(-time.Second)
+			}
+			if hold, ok := state.DraftHolds["worker"]; ok && !lease.IsZero() {
+				hold.NotifyLease = lease
+				state.DraftHolds["worker"] = hold
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, fake, 0, worker.LiveObservation{Running: true})
+		if delivered || !errors.Is(err, tmux.ErrNudgeDraftDeferred) || !errors.Is(err, runtime.ErrNudgeDraftUnowned) {
+			t.Fatalf("the refusal must reach the caller: delivered=%t err=%v", delivered, err)
+		}
+		return err
+	}
+	notices := func(t *testing.T) int {
+		t.Helper()
+		letters, err := beadmail.New(store).Inbox("operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(letters)
+	}
+
+	// The hold opens; its notice falls due on the next pass and cannot be sent.
+	if err := pass(t); strings.Contains(fmt.Sprint(err), "park_alert_to") {
+		t.Fatalf("notice tried before its delay: %v", err)
+	}
+	failedAt := time.Now()
+	if err := pass(t); !strings.Contains(fmt.Sprint(err), "session.park_alert_to is unset") {
+		t.Fatalf("a failed notice must be reported beside the refusal: %v", err)
+	}
+	state, err := nudgequeue.LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold := state.DraftHolds["worker"]
+	if !hold.NotifiedAt.IsZero() || !hold.NotifyLease.After(failedAt.Add(defaultQueuedNudgeRetryDelay)) {
+		t.Fatalf("a failed notice must wait out its retry delay: %+v", hold)
+	}
+	// Passes inside the retry delay do not try the notice again.
+	for range 3 {
+		if err := pass(t); strings.Contains(fmt.Sprint(err), "park_alert_to") {
+			t.Fatalf("notice retried inside its delay: %v", err)
+		}
+	}
+	// The operator sets a recipient; once the delay has passed, the notice goes.
+	if err := os.WriteFile(cityToml, configured, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lease = time.Now().Add(-time.Second)
+	if err := pass(t); strings.Contains(fmt.Sprint(err), "notice") {
+		t.Fatalf("notice after the retry delay: %v", err)
+	}
+	lease = time.Time{}
+	if got := notices(t); got != 1 {
+		t.Fatalf("notices after the retry = %d, want 1", got)
+	}
+	if err := pass(t); strings.Contains(fmt.Sprint(err), "notice") || notices(t) != 1 {
+		t.Fatalf("a sent notice was tried again: %v", err)
+	}
+}
+
+// Each hold episode files one notice under its own key. The key names the
+// kind of hold, so an empty-box hold and a draft hold that start at one
+// instant are two notices. A notice already filed for an episode counts as
+// sent even when its text has changed since, as it does when a dispatcher
+// exits after the send and the unseen-paste age is edited before the retry.
+func TestDraftHoldNoticeFilesOncePerEpisode(t *testing.T) {
+	unseen := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen)
+	unowned := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
+	setup := func(t *testing.T) (string, beads.Store, nudgeTarget, string) {
+		t.Helper()
+		dir, store, target := newDraftHoldNoticeCity(t, "nudge_hold_notice_delay='0s'\nnudge_unseen_paste_age='7m'\n")
+		var err error
+		if target.cfg, err = loadCityConfigWithoutBuiltinPackRefresh(dir, nil); err != nil {
+			t.Fatal(err)
+		}
+		item := newQueuedNudgeWithOptions("worker", "held reminder", "session", time.Now().Add(-time.Hour), queuedNudgeOptions{SessionID: target.sessionID, SessionName: "worker", ContinuationEpoch: "1"})
+		if err := enqueueQueuedNudge(dir, item); err != nil {
+			t.Fatal(err)
+		}
+		return dir, store, target, item.ID
+	}
+	bodies := func(t *testing.T, store beads.Store) []string {
+		t.Helper()
+		letters, err := beadmail.New(store).Inbox("operator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, letter := range letters {
+			got = append(got, letter.Body)
+		}
+		return got
+	}
+	at := time.Now().UTC().Add(-time.Hour)
+
+	t.Run("two kinds at one instant", func(t *testing.T) {
+		_, store, target, id := setup(t)
+		for _, cause := range []error{unseen, unowned} {
+			if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, cause, at); err != nil {
+				t.Fatalf("refusal %v: %v", cause, err)
+			}
+		}
+		got := bodies(t, store)
+		if len(got) != 2 || !slices.Contains(got, draftHoldNoticeEmptyText) || !slices.Contains(got, draftHoldNoticeDraftText) {
+			t.Fatalf("want one notice for each hold, got %q", got)
+		}
+	})
+
+	t.Run("filed before the receipt was saved", func(t *testing.T) {
+		dir, store, target, id := setup(t)
+		if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, unseen, at); err != nil {
+			t.Fatal(err)
+		}
+		if got := bodies(t, store); len(got) != 1 {
+			t.Fatalf("first notice: %q", got)
+		}
+		// The dispatcher exited after the send: the receipt never reached the queue.
+		if err := withNudgeQueueState(dir, func(state *nudgeQueueState) error {
+			hold := state.DraftHolds["worker"]
+			hold.NotifiedAt = time.Time{}
+			state.DraftHolds["worker"] = hold
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cityToml := filepath.Join(dir, "city.toml")
+		configured, err := os.ReadFile(cityToml)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cityToml, []byte(strings.Replace(string(configured), "nudge_unseen_paste_age='7m'", "nudge_unseen_paste_age='9m'", 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: store}, []string{id}, unseen, at.Add(time.Minute)); err != nil {
+			t.Fatalf("an episode's filed notice must count as sent: %v", err)
+		}
+		state, err := nudgequeue.LoadState(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hold := state.DraftHolds["worker"]; hold.NotifiedAt.IsZero() {
+			t.Fatalf("receipt not recorded: %+v", hold)
+		}
+		if got := bodies(t, store); len(got) != 1 {
+			t.Fatalf("the episode's notice was filed again: %q", got)
+		}
+	})
 }
 
 func TestFailedQueuedNudge_DeadLettersFenceMismatch(t *testing.T) {

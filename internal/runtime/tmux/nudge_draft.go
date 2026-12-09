@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -96,9 +97,10 @@ func (t *Tmux) stageNudgeDraftProvenance(pane, message string, deliveryID ...str
 		return err
 	}
 	// Shape contains no payload text. It is useful only beside the matching,
-	// confirmed digest, which the attachment hooks invalidate atomically.
+	// confirmed digest, which the attachment hooks invalidate atomically. Its
+	// count is the one a late collapsed placeholder shows (claudePastedLineCount).
 	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftShapeOption,
-		fmt.Sprintf("%s:%d:%d:%s:", runtime.NudgePayloadDigest(message), time.Now().UnixMilli(), strings.Count(message, "\n"), normalizedNudgeDigest(message))); err != nil {
+		fmt.Sprintf("%s:%d:%d:%s:", runtime.NudgePayloadDigest(message), time.Now().UnixMilli(), claudePastedLineCount(message), normalizedNudgeDigest(message))); err != nil {
 		return err
 	}
 	digest := runtime.NudgePayloadDigest(message)
@@ -254,16 +256,67 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 }
 
 func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, payload, draft string, parts []string, collapsed bool) error {
-	shape := strings.Join(parts, ":")
+	return t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(strings.Join(parts, ":")), payload, observedNudgeShape(parts, draft, collapsed))
+}
+
+// observedNudgeShape fills a staged shape's rendering slots from the draft the
+// composer showed. Inline recovery compares the normalized slot to the
+// rendering, including its observed row breaks, rather than to the payload.
+func observedNudgeShape(staged []string, draft string, collapsed bool) string {
+	parts := slices.Clone(staged)
 	if !collapsed {
-		// Inline recovery compares this slot to the normalized rendering,
-		// including its observed wrap boundaries, rather than the payload.
 		parts[3] = normalizedNudgeDigest(draft)
 	}
 	parts[4] = runtime.NudgePayloadDigest(draft)
+	return strings.Join(parts, ":")
+}
+
+// maxLateInlineReadings bounds the texts tried for one unrecorded inline
+// rendering. A rendering with more row breaks than the bound admits is not
+// bound to the paste; its delivery is held as a draft.
+const maxLateInlineReadings = 1 << 12
+
+// lateInlineRenderingIs reports whether an inline draft shows the paste whose
+// trimmed text digests to want, before any rendering of that paste was
+// recorded. Only the digest is on record, so the rows are read back each way
+// their breaks allow: a break is one of the paste's own newlines, at most
+// newlines of them, or one the renderer made inside a line, which stands for
+// a space or for nothing and falls only between two nonempty rows.
+func lateInlineRenderingIs(draft string, newlines int, want string) bool {
+	rows := strings.Split(draft, "\n")
+	readings := 0
+	var reads func(row, left int, text string) bool
+	reads = func(row, left int, text string) bool {
+		if row == len(rows) {
+			readings++
+			return runtime.NudgePayloadDigest(text) == want
+		}
+		for _, joint := range [...]string{"\n", " ", ""} {
+			if readings >= maxLateInlineReadings {
+				return false
+			}
+			next := left
+			switch {
+			case joint == "\n" && left == 0:
+				continue
+			case joint == "\n":
+				next--
+			case rows[row-1] == "" || rows[row] == "":
+				continue
+			}
+			if reads(row+1, next, text+joint+rows[row]) {
+				return true
+			}
+		}
+		return false
+	}
+	return reads(1, newlines, rows[0])
+}
+
+func (t *Tmux) saveNudgeDraftShape(ctx context.Context, target, shape, payload, updated string) error {
 	out, err := t.runCtx(ctx, "if-shell", "-F", "-t", exactPaneTarget(target),
-		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}", nudgeDraftShapeOption, strings.TrimSpace(shape), nudgeDraftPayloadOption, payload),
-		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftShapeOption, strings.Join(parts, ":")}),
+		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}", nudgeDraftShapeOption, shape, nudgeDraftPayloadOption, payload),
+		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftShapeOption, updated}),
 		"display-message -p draft-ownership-changed")
 	if err != nil {
 		return err
@@ -426,6 +479,14 @@ const claudePastedTab = "    "
 // Claude Code breaks the line at each carriage return it reads. A carriage
 // return of the payload's own is therefore one more line, and CRLF is two.
 var claudePastedLineBreaks = strings.NewReplacer("\r\n", "\n\n", "\r", "\n")
+
+// claudePastedLineCount is the number of line breaks Claude Code reads in a
+// paste of message, the count its collapsed placeholder shows. Every count
+// compared with a collapsed placeholder is this one, on the direct path and as
+// staged for the held path.
+func claudePastedLineCount(message string) int {
+	return strings.Count(claudePastedLineBreaks.Replace(message), "\n")
+}
 
 // matches reports whether the composer shows message. A Claude reading also
 // accepts each carriage return shown as a line break and each tab shown as
@@ -681,6 +742,10 @@ var claudeCollapsedPaste = regexp.MustCompile(`^\[Pasted text #[1-9][0-9]*(?: \+
 // callers still need full-paste provenance and uninterrupted detached ownership.
 // The count is of line breaks as Claude Code reads them (claudePastedLineBreaks).
 func collapsedNudgeDraftMatches(draft, message string) bool {
+	return collapsedPasteHasLines(draft, claudePastedLineCount(message))
+}
+
+func collapsedPasteHasLines(draft string, want int) bool {
 	match := claudeCollapsedPaste.FindStringSubmatch(draft)
 	if match == nil {
 		return false
@@ -693,7 +758,7 @@ func collapsedNudgeDraftMatches(draft, message string) bool {
 			return false
 		}
 	}
-	return lines == strings.Count(claudePastedLineBreaks.Replace(message), "\n")
+	return lines == want
 }
 
 func codexComposerFooter(line string) bool {
