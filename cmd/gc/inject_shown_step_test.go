@@ -1117,3 +1117,44 @@ func TestInjectShownStepSequenceWithHeldTicketsAndNudges(t *testing.T) {
 		t.Fatalf("expected hook_text=\"new\" to suppress at least one repeated mail block, got 0")
 	}
 }
+
+// TestInjectShownStepHandoffAutoKeyOnDropsStepRecord verifies Point 1(b) for T2:
+// with hook_text="new" on a Claude session and a .step.json record confirmed in
+// the transcript (with no .mail.json beside it), gc handoff --auto raises the
+// context-lost counter so the next prompt resends the full step text with a
+// fresh tag.
+func TestInjectShownStepHandoffAutoKeyOnDropsStepRecord(t *testing.T) {
+	f := seedInjectShownCity(t, "new", "claude")
+	_, step := f.createActiveStep(t, "Step 1: build feature", "Full step instructions for handoff test.")
+
+	first := f.runNudgeDrain(t, "", "conv-step-handoff", f.transcriptPath)
+	tag1 := extractTrailingHookTag(first)
+	if tag1 == "" || !strings.Contains(first, step.Title) || !strings.Contains(first, step.Description) {
+		t.Fatalf("first prompt missing full step text or tag:\n%s", first)
+	}
+	appendTranscriptHookAttachment(t, f.transcriptPath, first)
+
+	if second := f.runNudgeDrain(t, "", "conv-step-handoff", f.transcriptPath); second != "" {
+		t.Fatalf("expected silence after step text confirmed in transcript, got:\n%s", second)
+	}
+
+	// Run real PreCompact handoff --auto without mutating the transcript.
+	var handoffOut, handoffErr bytes.Buffer
+	if code := cmdHandoffWithForce([]string{"context cycle"}, "", true, "", false, &handoffOut, &handoffErr); code != 0 {
+		t.Fatalf("cmdHandoffWithForce --auto = %d, want 0; stderr=%s", code, handoffErr.String())
+	}
+
+	after := f.runNudgeDrain(t, "", "conv-step-handoff", f.transcriptPath)
+	tag2 := extractTrailingHookTag(after)
+	if tag2 == "" || tag2 == tag1 {
+		t.Fatalf("expected fresh hook tag after handoff --auto (tag1=%q, tag2=%q):\n%s", tag1, tag2, after)
+	}
+	if !strings.Contains(after, step.Title) || !strings.Contains(after, step.Description) {
+		t.Fatalf("post-handoff prompt did not resend full step text (%q / %q):\n%s", step.Title, step.Description, after)
+	}
+
+	appendTranscriptHookAttachment(t, f.transcriptPath, after)
+	if silent := f.runNudgeDrain(t, "", "conv-step-handoff", f.transcriptPath); silent != "" {
+		t.Fatalf("expected silence after post-handoff step text confirmed, got:\n%s", silent)
+	}
+}
