@@ -1487,7 +1487,7 @@ func loadPackWithCacheOptionsLocked(fs fsys.FS, topoPath, topoDir, cityRoot, rig
 			}
 		}
 	}
-	inheritedWarnings = appendUnique(inheritedWarnings, warnUnusedPackAgentDefaultsForImports(includedAgents, tc.AgentDefaults)...)
+	inheritedWarnings = appendUnique(inheritedWarnings, warnUnusedPackAgentDefaultsForImports(topoPath, includedAgents, tc.AgentDefaults)...)
 
 	// Collect this pack's own requirements.
 	allRequires = append(allRequires, tc.Pack.Requires...)
@@ -1889,7 +1889,11 @@ func applyInheritedPackAgentDefaults(agents []Agent, defaults AgentDefaults) {
 // would have used anyway. An imported agent that already sets its own
 // value for a field is not counted -- agent_defaults not applying there is
 // expected, not a bug.
-func warnUnusedPackAgentDefaultsForImports(agents []Agent, defaults AgentDefaults) []string {
+//
+// source is the pack's file path (topoPath), formatted as "<source>: ..." to
+// match sibling pack load warnings so equal warnings from distinct packs are
+// never collapsed by appendUnique.
+func warnUnusedPackAgentDefaultsForImports(source string, agents []Agent, defaults AgentDefaults) []string {
 	var skippedProvider, skippedFormula, skippedFragments int
 	for i := range agents {
 		if agents[i].BindingName == "" {
@@ -1919,7 +1923,11 @@ func warnUnusedPackAgentDefaultsForImports(agents []Agent, defaults AgentDefault
 	if len(fields) == 0 {
 		return nil
 	}
-	return []string{fmt.Sprintf("agent_defaults currently does not apply to a pack's own [imports.*] agents (the loader scopes it to the pack's own agents/ and [[agent]] blocks; see pack-spec §2.7); %s", strings.Join(fields, ", "))}
+	msg := fmt.Sprintf("agent_defaults currently does not apply to a pack's own [imports.*] agents (the loader scopes it to the pack's own agents/ and [[agent]] blocks; see pack-spec §2.7); %s", strings.Join(fields, ", "))
+	if source != "" {
+		msg = fmt.Sprintf("%s: %s", source, msg)
+	}
+	return []string{msg}
 }
 
 // cachedPackField resolves topoDir to an absolute cache key, looks up its
