@@ -146,6 +146,9 @@ func cmdHandoffWithForce(args []string, target string, auto bool, hookFormat str
 		fmt.Fprintf(stderr, "gc handoff: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	if auto {
+		recordInjectAutoHandoffContextLost(current.cityPath, current.display)
+	}
 
 	store, err := openCityStoreAt(current.cityPath)
 	if err != nil {

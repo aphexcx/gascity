@@ -150,6 +150,7 @@ AgentDefaults provides agent defaults declared via [agent_defaults] in city.toml
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `context_advisory` | ContextAdvisory |  |  | ContextAdvisory is the city-wide default context-pressure guidance. |
+| `hook_text` | string |  |  | HookText controls whether prompt hooks repeat unread-mail blocks on every prompt ("always", default when unset) or emit them only when new and confirmed in the session transcript ("new"). Set GC_HOOK_TEXT=always in a session environment to force repeat mode for that session. Enum: `always`, `new` |
 | `provider` | string |  |  | Provider is the default provider name for agents that do not set their own provider. It also counts as a configured provider for implicit agent injection. |
 | `model` | string |  |  | Model is the parsed/composed default model name for agents (e.g., "claude-sonnet-4-6"), but it is not yet auto-applied at runtime. Agents with their own model override would take precedence. |
 | `upstream` | string |  |  | Upstream is the default model-serving endpoint (a key in [upstreams]) for agents that do not set their own upstream (Phase C — the Upstream axis). Applied to agents with an empty Upstream by ApplyAgentDefaults. |

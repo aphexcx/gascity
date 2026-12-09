@@ -328,6 +328,14 @@
           "$ref": "#/$defs/ContextAdvisory",
           "description": "ContextAdvisory is the city-wide default context-pressure guidance."
         },
+        "hook_text": {
+          "type": "string",
+          "enum": [
+            "always",
+            "new"
+          ],
+          "description": "HookText controls whether prompt hooks repeat unread-mail blocks on every\nprompt (\"always\", default when unset) or emit them only when new and\nconfirmed in the session transcript (\"new\"). Set GC_HOOK_TEXT=always in a\nsession environment to force repeat mode for that session."
+        },
         "provider": {
           "type": "string",
           "description": "Provider is the default provider name for agents that do not set their\nown provider. It also counts as a configured provider for implicit agent\ninjection."
