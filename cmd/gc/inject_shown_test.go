@@ -2,20 +2,24 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/session"
@@ -617,8 +621,77 @@ func TestInjectShownTimeoutChildHelper(t *testing.T) {
 		t.Fatalf("doMailCheckTargetWithFormat = %d", code)
 	}
 	_, _ = io.WriteString(os.Stdout, buf.String())
-	_ = os.WriteFile(marker, []byte("printed"), 0o644)
+	_ = fsys.WriteFileAtomic(fsys.OSFS{}, marker, []byte("printed"), 0o644)
 	select {}
+}
+
+type markerTimeoutContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	stopCh   chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	err      error
+}
+
+func newMarkerTimeoutContext(parent context.Context, marker string, safetyTimeout time.Duration) (context.Context, context.CancelFunc) {
+	c := &markerTimeoutContext{
+		Context:  parent,
+		deadline: time.Now().Add(safetyTimeout),
+		done:     make(chan struct{}),
+		stopCh:   make(chan struct{}),
+	}
+	finish := func(err error) {
+		c.once.Do(func() {
+			c.mu.Lock()
+			c.err = err
+			c.mu.Unlock()
+			close(c.done)
+		})
+	}
+	go func() {
+		timer := time.NewTimer(safetyTimeout)
+		defer timer.Stop()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if _, err := os.Stat(marker); err == nil {
+				finish(context.DeadlineExceeded)
+				return
+			}
+			select {
+			case <-c.stopCh:
+				finish(context.Canceled)
+				return
+			case <-parent.Done():
+				finish(parent.Err())
+				return
+			case <-timer.C:
+				finish(context.DeadlineExceeded)
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	cancel := func() {
+		c.once.Do(func() {
+			c.mu.Lock()
+			c.err = context.Canceled
+			c.mu.Unlock()
+			close(c.stopCh)
+			close(c.done)
+		})
+	}
+	return c, cancel
+}
+
+func (c *markerTimeoutContext) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *markerTimeoutContext) Done() <-chan struct{}       { return c.done }
+func (c *markerTimeoutContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
 }
 
 // TestInjectShownTimeoutChildKilledResendsBlock proves that when gc hook run
@@ -637,6 +710,12 @@ func TestInjectShownTimeoutChildKilledResendsBlock(t *testing.T) {
 	hookRunExecutable = os.Executable
 	t.Cleanup(func() { hookRunExecutable = prevExe })
 
+	prevCtx := hookRunContext
+	hookRunContext = func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+		return newMarkerTimeoutContext(parent, marker, timeout)
+	}
+	t.Cleanup(func() { hookRunContext = prevCtx })
+
 	stdinPayload, err := json.Marshal(struct {
 		SessionID      string `json:"session_id"`
 		TranscriptPath string `json:"transcript_path"`
@@ -651,7 +730,7 @@ func TestInjectShownTimeoutChildKilledResendsBlock(t *testing.T) {
 	var hookOut, hookErr bytes.Buffer
 	code := cmdHookRun(
 		[]string{"-test.run=^TestInjectShownTimeoutChildHelper$"},
-		hookRunOptions{Timeout: 1500 * time.Millisecond, TimeoutExitCode: 0},
+		hookRunOptions{Timeout: 30 * time.Second, TimeoutExitCode: 0},
 		bytes.NewReader(stdinPayload),
 		&hookOut,
 		&hookErr,
@@ -1177,7 +1256,7 @@ func TestInjectShownHandoffAutoRaisesContextLostBeforeStoreOpen(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(city, ".gc", "beads.json"), 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\n\n[beads]\nprovider = \"file\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\n\n[beads]\nprovider = \"file\"\n\n[agent_defaults]\nhook_text = \"new\"\n"), 0o644); err != nil {
 		t.Fatalf("write city.toml: %v", err)
 	}
 	t.Setenv("GC_BEADS", "file")
@@ -1219,4 +1298,209 @@ func TestInjectShownPrimePostCompactConfirmedOnFirstPrompt(t *testing.T) {
 	if got := f.runMailCheck(t, "", "conv-postcompact", f.transcriptPath); got != "" {
 		t.Fatalf("expected silence after post-compact prime confirmed, got:\n%s", got)
 	}
+}
+
+func assertNothingUnderInjectDir(t *testing.T, cityPath string) {
+	t.Helper()
+	injectRoot := filepath.Join(cityPath, ".gc", "inject")
+	if _, err := os.Stat(injectRoot); os.IsNotExist(err) {
+		return
+	}
+	var found []string
+	_ = filepath.WalkDir(injectRoot, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		rel, rerr := filepath.Rel(cityPath, path)
+		if rerr != nil {
+			rel = path
+		}
+		found = append(found, rel)
+		return nil
+	})
+	t.Fatalf("wrote under .gc/inject while hook_text is off: %v", found)
+}
+
+func runPrimeHookForTest(t *testing.T, hookSessionID string) string {
+	t.Helper()
+	payload, err := json.Marshal(struct {
+		HookEventName string `json:"hook_event_name"`
+		SessionID     string `json:"session_id"`
+	}{
+		HookEventName: "SessionStart",
+		SessionID:     hookSessionID,
+	})
+	if err != nil {
+		t.Fatalf("marshal prime stdin: %v", err)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		_ = r.Close()
+		_ = w.Close()
+		t.Fatalf("write pipe: %v", err)
+	}
+	_ = w.Close()
+
+	prevStdin := os.Stdin
+	os.Stdin = r
+	defer func() {
+		os.Stdin = prevStdin
+		_ = r.Close()
+	}()
+
+	var stdout, stderr bytes.Buffer
+	code := doPrimeWithHookFormat(nil, &stdout, &stderr, true, "codex", false)
+	if code != 0 {
+		t.Fatalf("doPrimeWithHookFormat = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	return stdout.String()
+}
+
+// TestInjectShownKeyOffWritesNothingUnderInject verifies that when hook_text is
+// absent, set to "always", or forced off via GC_HOOK_TEXT=always, running
+// mail check --inject, prime --hook, and handoff --auto writes nothing under
+// <city>/.gc/inject.
+func TestInjectShownKeyOffWritesNothingUnderInject(t *testing.T) {
+	cases := []struct {
+		name     string
+		hookText string
+		envValue string
+	}{
+		{name: "hook_text_absent", hookText: "", envValue: ""},
+		{name: "hook_text_always", hookText: "always", envValue: ""},
+		{name: "env_override_always", hookText: "new", envValue: "always"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := seedInjectShownCity(t, tc.hookText, "claude")
+			t.Setenv("GC_MANAGED_SESSION_HOOK", "1")
+			if tc.envValue != "" {
+				t.Setenv("GC_HOOK_TEXT", tc.envValue)
+			}
+			m1 := f.sendMail(t, "alice", "subj-1", "body 1")
+			wantMail := formatInjectOutput([]mail.Message{m1})
+
+			// 1. mail check --inject (twice, with transcript append in between).
+			mailOut1 := f.runMailCheck(t, "", "conv-off", f.transcriptPath)
+			if mailOut1 != wantMail {
+				t.Fatalf("mail check prompt 1 differs from default:\ngot:\n%q\nwant:\n%q", mailOut1, wantMail)
+			}
+			appendTranscriptHookAttachment(t, f.transcriptPath, mailOut1)
+			mailOut2 := f.runMailCheck(t, "", "conv-off", f.transcriptPath)
+			if mailOut2 != wantMail {
+				t.Fatalf("mail check prompt 2 differs from default:\ngot:\n%q\nwant:\n%q", mailOut2, wantMail)
+			}
+
+			// 2. prime --hook (SessionStart).
+			primeOut := runPrimeHookForTest(t, "conv-off")
+			if !strings.Contains(primeOut, m1.ID) {
+				t.Fatalf("prime --hook missing unread mail %s:\n%s", m1.ID, primeOut)
+			}
+
+			// 3. handoff --auto (PreCompact).
+			var handoffOut, handoffErr bytes.Buffer
+			if code := cmdHandoffWithForce([]string{"context cycle"}, "", true, "", false, &handoffOut, &handoffErr); code != 0 {
+				t.Fatalf("cmdHandoffWithForce --auto = %d, want 0; stderr=%s", code, handoffErr.String())
+			}
+
+			assertNothingUnderInjectDir(t, f.city)
+		})
+	}
+}
+
+// TestInjectShownHandoffAutoKeyOnDropsMailRecord verifies that with
+// hook_text="new", gc handoff --auto raises the context-lost counter so a
+// previously confirmed mail block (or an unscanned prime record) is dropped and
+// the next prompt resends the whole block with a fresh tag.
+func TestInjectShownHandoffAutoKeyOnDropsMailRecord(t *testing.T) {
+	t.Run("confirmed_mail_record_resends_whole_block_after_handoff_auto", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+		m2 := f.sendMail(t, "bob", "s2", "body 2")
+
+		first := f.runMailCheck(t, "", "conv-keyon", f.transcriptPath)
+		tag1 := extractTrailingHookTag(first)
+		if tag1 == "" || !strings.Contains(first, "- "+m1.ID+" ") || !strings.Contains(first, "- "+m2.ID+" ") {
+			t.Fatalf("first block missing expected mails or tag:\n%s", first)
+		}
+		appendTranscriptHookAttachment(t, f.transcriptPath, first)
+		if silent := f.runMailCheck(t, "", "conv-keyon", f.transcriptPath); silent != "" {
+			t.Fatalf("expected silence after confirmation, got:\n%s", silent)
+		}
+
+		// Run real PreCompact handoff --auto without mutating the transcript.
+		var handoffOut, handoffErr bytes.Buffer
+		if code := cmdHandoffWithForce([]string{"context cycle"}, "", true, "", false, &handoffOut, &handoffErr); code != 0 {
+			t.Fatalf("cmdHandoffWithForce --auto = %d, want 0; stderr=%s", code, handoffErr.String())
+		}
+
+		// Next prompt must drop the confirmed record and resend the whole block
+		// (including previously confirmed m1 and m2) with a fresh tag.
+		after := f.runMailCheck(t, "", "conv-keyon", f.transcriptPath)
+		tag2 := extractTrailingHookTag(after)
+		if tag2 == "" || tag2 == tag1 {
+			t.Fatalf("expected fresh hook tag after handoff --auto (tag1=%q, tag2=%q):\n%s", tag1, tag2, after)
+		}
+		if !strings.Contains(after, "- "+m1.ID+" ") || !strings.Contains(after, "- "+m2.ID+" ") {
+			t.Fatalf("post-handoff block did not resend previously confirmed mails %s and %s:\n%s", m1.ID, m2.ID, after)
+		}
+
+		appendTranscriptHookAttachment(t, f.transcriptPath, after)
+		if silent := f.runMailCheck(t, "", "conv-keyon", f.transcriptPath); silent != "" {
+			t.Fatalf("expected silence after post-handoff block confirmed, got:\n%s", silent)
+		}
+	})
+
+	t.Run("prime_record_dropped_before_first_scan_after_handoff_auto", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		primeInj := primeHookContextSuffix(f.city, true, primeHookContext{
+			HookEventName:     "SessionStart",
+			ProviderSessionID: "conv-prime-loss",
+		}, io.Discard, true)
+		primeTag := extractTrailingHookTag(primeInj.text)
+		if primeTag == "" || !strings.Contains(primeInj.text, "- "+m1.ID+" ") {
+			t.Fatalf("prime missing tagged mail block:\n%s", primeInj.text)
+		}
+		if primeInj.afterDelivery != nil {
+			primeInj.afterDelivery()
+		}
+
+		// PreCompact handoff --auto bumps the counter before prompt 1 scans the transcript.
+		var handoffOut, handoffErr bytes.Buffer
+		if code := cmdHandoffWithForce([]string{"context cycle"}, "", true, "", false, &handoffOut, &handoffErr); code != 0 {
+			t.Fatalf("cmdHandoffWithForce --auto = %d, want 0; stderr=%s", code, handoffErr.String())
+		}
+
+		// Even if the prime tag appears after a compact boundary (e.g. quoted in summary),
+		// the count bump must drop the prime record before scanning.
+		appendTranscriptCompactBoundary(t, f.transcriptPath)
+		appendTranscriptRawLine(t, f.transcriptPath, fmt.Sprintf(`{"type":"user","content":"summary quoting %s"}`, primeTag))
+
+		after := f.runMailCheck(t, "", "conv-prime-loss", f.transcriptPath)
+		tag2 := extractTrailingHookTag(after)
+		if tag2 == "" || tag2 == primeTag {
+			t.Fatalf("expected fresh tag after handoff --auto dropped prime record (primeTag=%q, tag2=%q):\n%s", primeTag, tag2, after)
+		}
+		if !strings.Contains(after, "- "+m1.ID+" ") {
+			t.Fatalf("post-handoff block did not resend mail %s after prime record dropped:\n%s", m1.ID, after)
+		}
+	})
+
+	t.Run("unwritable_inject_path_does_not_fail_handoff", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		// Block creation of .gc/inject/shown by placing a plain file at .gc/inject.
+		if err := os.WriteFile(filepath.Join(f.city, ".gc", "inject"), []byte("blocker"), 0o644); err != nil {
+			t.Fatalf("WriteFile(.gc/inject): %v", err)
+		}
+		var handoffOut, handoffErr bytes.Buffer
+		if code := cmdHandoffWithForce([]string{"context cycle"}, "", true, "", false, &handoffOut, &handoffErr); code != 0 {
+			t.Fatalf("cmdHandoffWithForce --auto failed when .gc/inject is unwritable: code=%d stderr=%s", code, handoffErr.String())
+		}
+	})
 }
