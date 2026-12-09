@@ -19,8 +19,7 @@ const (
 	// dispatched under [dispatch] confirm = "on". Tickets slung before T2 omit
 	// it; explainDispatch falls back to UpdatedAt/CreatedAt and marks the age
 	// approximate ("about").
-	dispatchAtMetadataKey = "gc.dispatch_at"
-	dispatchByMetadataKey = "gc.dispatch_by"
+	dispatchAtMetadataKey = beadmeta.DispatchAtMetadataKey
 )
 
 type dispatchReason string
@@ -330,15 +329,7 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 	// Row 11: Live idle session exists and has not claimed the routed ticket.
 	if len(liveIdle) > 0 {
 		s := liveIdle[0]
-		idleNames := make([]string, 0, len(liveIdle))
-		for _, idle := range liveIdle {
-			name := strings.TrimSpace(idle.SessionName)
-			if name == "" {
-				name = idle.ID
-			}
-			idleNames = append(idleNames, name)
-		}
-		sort.Strings(idleNames)
+		idleNames := doctorIdleInstancesForExplain(in.Cfg, base.Target, in.Bead, liveIdle)
 		startedAt := sessionAwakeStartTime(s)
 		base.Reason = dispatchReasonSessionStartedNoClaim
 		base.SessionID = s.ID
@@ -462,66 +453,74 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 	return base
 }
 
-// collectPoolIdleRoutedWorkFindings backs poolIdleRoutedWorkCheck using
-// explainDispatch so doctor and dispatch status share the exact same
-// live-idle-session-with-unclaimed-work classifier without duplicating logic
-// or adding extra list queries.
-func collectPoolIdleRoutedWorkFindings(
-	cfg *config.City,
-	cityPath string,
-	workStore beads.Store,
-	sessStore beads.Store,
-	sessions []sessionpkg.Info,
-	openItems []beads.Bead,
-	eligibleTemplates map[string]bool,
-	scopeLabel string,
-) []poolIdleRoutedWorkFinding {
-	workByID := make(map[string]beads.Bead, len(openItems))
-	for _, b := range openItems {
-		workByID[b.ID] = b
-	}
-	now := time.Now().UTC()
-	workByTemplate := make(map[string][]string)
-	idleByTemplate := make(map[string][]string)
-
-	for _, b := range openItems {
-		template := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
-		if !eligibleTemplates[template] || b.Status != "open" {
-			continue
+// doctorIdleInstancesForExplain reuses poolIdleRoutedWorkCheck's base classifier
+// over an in-memory snapshot of the already-resolved live idle sessions so
+// Row 11 delegates to the doctor check without altering doctor's behavior or
+// issuing additional store reads.
+func doctorIdleInstancesForExplain(cfg *config.City, target string, bead beads.Bead, liveIdle []sessionpkg.Info) []string {
+	fallback := func() []string {
+		names := make([]string, 0, len(liveIdle))
+		for _, idle := range liveIdle {
+			name := strings.TrimSpace(idle.SessionName)
+			if name == "" {
+				name = idle.ID
+			}
+			names = append(names, name)
 		}
-		exp := explainDispatch(dispatchExplainInput{
-			Bead:         b,
-			Now:          now,
-			Cfg:          cfg,
-			CityPath:     cityPath,
-			SessionStore: sessStore,
-			WorkStore:    workStore,
-			Sessions:     sessions,
-			WorkByID:     workByID,
+		sort.Strings(names)
+		return names
+	}
+	if len(liveIdle) == 0 {
+		return nil
+	}
+	var agent config.Agent
+	if matched := findDispatchAgentConfig(cfg, target); matched != nil {
+		agent = *matched
+	} else if dir, name, ok := strings.Cut(target, "/"); ok {
+		agent = config.Agent{Name: name, Dir: dir}
+	} else {
+		agent = config.Agent{Name: target}
+	}
+	if agent.Suspended || !agent.SupportsGenericEphemeralSessions() || agent.QualifiedName() == "" {
+		return fallback()
+	}
+	beadID := bead.ID
+	if beadID == "" {
+		beadID = "routed"
+	}
+	rows := make([]beads.Bead, 0, len(liveIdle)+1)
+	rows = append(rows, beads.Bead{
+		ID:     beadID,
+		Title:  bead.Title,
+		Type:   "task",
+		Status: "open",
+		Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey: target,
+		},
+	})
+	for _, s := range liveIdle {
+		meta := map[string]string{
+			"template": target,
+			"state":    s.MetadataState,
+		}
+		if name := strings.TrimSpace(s.SessionName); name != "" {
+			meta["session_name"] = name
+		}
+		rows = append(rows, beads.Bead{
+			ID:       s.ID,
+			Status:   "open",
+			Type:     "session",
+			Labels:   []string{"gc:session"},
+			Metadata: meta,
 		})
-		if exp.Reason != dispatchReasonSessionStartedNoClaim || len(exp.IdleInstances) == 0 {
-			continue
-		}
-		workByTemplate[template] = append(workByTemplate[template], b.ID)
-		if len(idleByTemplate[template]) == 0 {
-			idleByTemplate[template] = exp.IdleInstances
-		}
 	}
-
-	findings := make([]poolIdleRoutedWorkFinding, 0, len(workByTemplate))
-	for template, beadIDs := range workByTemplate {
-		idle := append([]string(nil), idleByTemplate[template]...)
-		sort.Strings(beadIDs)
-		sort.Strings(idle)
-		findings = append(findings, poolIdleRoutedWorkFinding{
-			scope:         scopeLabel,
-			template:      template,
-			beadIDs:       beadIDs,
-			idleInstances: idle,
-		})
+	checkCfg := &config.City{Agents: []config.Agent{agent}}
+	snapshot := beads.NewMemStoreFrom(0, rows, nil)
+	findings, err := newPoolIdleRoutedWorkCheck(checkCfg, "", nil).collectStoreFindings(snapshot, "city")
+	if err != nil || len(findings) == 0 || len(findings[0].idleInstances) == 0 {
+		return fallback()
 	}
-	sort.Slice(findings, func(i, j int) bool { return findings[i].template < findings[j].template })
-	return findings
+	return findings[0].idleInstances
 }
 
 func loadDispatchSessions(in dispatchExplainInput) []sessionpkg.Info {
@@ -799,7 +798,7 @@ func workClaimedTime(work beads.Bead, ok bool) time.Time {
 	if !ok {
 		return time.Time{}
 	}
-	if t, parsed := parseRFC3339Metadata(work.Metadata["gc.claimed_at"]); parsed {
+	if t, parsed := parseRFC3339Metadata(work.Metadata[beadmeta.ClaimedAtMetadataKey]); parsed {
 		return t
 	}
 	if !work.UpdatedAt.IsZero() {

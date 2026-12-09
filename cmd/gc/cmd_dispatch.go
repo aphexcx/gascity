@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -136,6 +137,7 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 	closers = append(closers, cityStore)
 
 	rigStores := make(map[string]beads.Store)
+	var skippedScopes []string
 	openStore := openStoreForCity(cityPath)
 	suspState, _ := loadSuspensionState(fsys.OSFS{}, cityPath)
 	for _, rig := range cfg.Rigs {
@@ -144,11 +146,13 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		}
 		rs, err := openStore(rig.Path)
 		if err != nil {
+			skippedScopes = append(skippedScopes, "rig "+rig.Name)
 			continue
 		}
 		rigStores[rig.Name] = rs
 		closers = append(closers, rs)
 	}
+	sort.Strings(skippedScopes)
 
 	// Route session and mail reads through the exact same coordination-class
 	// handles that sling and mail use so relocated stores are read accurately.
@@ -161,6 +165,7 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		Now:              time.Now().UTC(),
 		CityStore:        cityStore,
 		RigStores:        rigStores,
+		SkippedScopes:    skippedScopes,
 		SessionStore:     sessStore,
 		MailStore:        mailStore,
 		SessionIdleProbe: buildDispatchIdleProbe(cfg, cityPath),
@@ -216,7 +221,7 @@ func runDispatchStatus(opts dispatchScanOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	fmt.Fprintln(stdout, dispatchHealthStatusLine(opts.CityPath, now)) //nolint:errcheck // best-effort stdout
+	fmt.Fprintln(stdout, dispatchHealthStatusLine(opts.CityPath, now, opts.SkippedScopes)) //nolint:errcheck // best-effort stdout
 	for _, exp := range explanations {
 		fmt.Fprintln(stdout, exp.Line) //nolint:errcheck // best-effort stdout
 	}
