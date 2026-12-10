@@ -4761,7 +4761,7 @@ func TestOrderSweepTrackingReadsClosedHistoryOnce(t *testing.T) {
 set -eu
 printf '%s %s\n' "$1" "${2:-}" >> "$SWEEP_TEST_DIR/calls"
 case "$1:${2:-}" in
-  list-by-label:order-tracking)
+  list-by-label:order-tracking|list-by-label:order-run:build)
     cat "$SWEEP_TEST_DIR/history.json" ;;
   get:ct-*) cat "$SWEEP_TEST_DIR/$2.json" ;;
   children:*|dep-list:*|list:*) printf '[]\n' ;;
@@ -4778,13 +4778,21 @@ esac
 		t.Fatalf("exit %d, stderr %q", code, stderr.String())
 	}
 	calls := readFileString(t, filepath.Join(dir, "calls"))
-	before, _, found := strings.Cut(calls, "delete --force\n")
+	before, after, found := strings.Cut(calls, "delete --force\n")
 	gets := strings.Count(before, "get ct-")
-	lists := strings.Count(calls, "list-by-label order-tracking\n")
-	if !found || strings.Count(calls, "delete --force\n") != 2 || lists != 2 || gets != 12 {
-		t.Fatalf("want 2 deletes, 2 tracking lists and 12 Gets before first delete, got:\n%s", calls)
+	trackingLists := strings.Count(calls, "list-by-label order-tracking\n")
+	orderLists := strings.Count(calls, "list-by-label order-run:build\n")
+	listsAfterDelete := strings.Count(after, "list-by-label ")
+	// All 12 fixture runs are expired with no young runs on a non-paging exec
+	// store, so confirmation runs 1 stale-open sweep + 1 due-rows cutoff read
+	// + 2 order-run:build floor reads (top-10 probe then full-label fallback
+	// when all 10 probed rows are past cutoff) + 1 unlabeled legacy floor
+	// check, and pruning does 0 list re-reads (rechecking via 12 point Gets
+	// before the first delete).
+	if !found || strings.Count(calls, "delete --force\n") != 2 || trackingLists != 3 || orderLists != 2 || listsAfterDelete != 0 || gets != 12 {
+		t.Fatalf("want 2 deletes, 3 tracking lists, 2 order-run lists, 0 lists after first delete, and 12 Gets before first delete, got:\n%s", calls)
 	}
-	t.Logf("12 expired runs, 2 candidates: %d tracking lists, %d Gets before first delete", lists, gets)
+	t.Logf("12 expired runs, 2 candidates: %d tracking lists, %d order-run lists, %d Gets before first delete", trackingLists, orderLists, gets)
 }
 
 // The component tests exercise selection and guarded deletion separately from
@@ -4894,8 +4902,11 @@ func backlogTrackingRuns(now time.Time, count int) []beads.Bead {
 func TestOrderTrackingBacklogReadBound(t *testing.T) {
 	now := time.Now()
 	policy := orderTrackingRetentionPolicy{deleteAfterClose: 7 * 24 * time.Hour}
+	// Each bulk refresh on an all-expired legacy-only store makes 2 closed
+	// order-tracking List calls (1 cutoff due-row query + 1 unlabeled legacy
+	// keep-floor check); point-checked passes (<=64) make 0 during prune.
 	for _, tc := range []struct{ count, gets, lists int }{
-		{63, 11, 0}, {64, 11, 0}, {65, 0, 1}, {5010, 0, 1},
+		{63, 11, 0}, {64, 11, 0}, {65, 0, 2}, {5010, 0, 2},
 	} {
 		t.Run(fmt.Sprint(tc.count), func(t *testing.T) {
 			seed := backlogTrackingRuns(now, tc.count)
@@ -4966,8 +4977,10 @@ func TestOrderTrackingBulkRecheckPreservesCeilingFloorAndGuards(t *testing.T) {
 	if err := store.Close("incoming"); err != nil {
 		t.Fatal(err)
 	}
+	// Prepare + bulk refresh on an all-expired legacy-only store each make 2
+	// closed order-tracking List calls (cutoff query + legacy floor check).
 	result, err := pruneOrderTrackingSelections(selections, now, policy, nil)
-	if err != nil || result.deleted != 53 || store.getsBeforeFirst != 1 || store.listsBeforeFirst != 2 {
+	if err != nil || result.deleted != 53 || store.getsBeforeFirst != 1 || store.listsBeforeFirst != 4 {
 		t.Errorf("prune %+v, err %v; first delete after %d Get, %d history List", result, err, store.getsBeforeFirst, store.listsBeforeFirst)
 	}
 	// 00 was reopened. Its neighbor owns live work. 55 became eligible
@@ -5006,8 +5019,10 @@ func TestOrderTrackingMixedBacklogMatchesIndependentPrune(t *testing.T) {
 		t.Fatalf("independent prune: %d deletions, err %v", n, err)
 	}
 	actual.gets = 0 // exclude stale-close verification
+	// Prepare + bulk refresh on a legacy-only store each make 2 closed
+	// order-tracking List calls (cutoff query + legacy floor check).
 	r, err := sweepClosedOrderTrackingRetentionAcrossStores([]beads.Store{actual}, now, policy, nil)
-	if err != nil || r.deleted != n || actual.getsBeforeFirst != 1 || actual.listsBeforeFirst != 2 {
+	if err != nil || r.deleted != n || actual.getsBeforeFirst != 1 || actual.listsBeforeFirst != 4 {
 		t.Errorf("prepared prune: %+v, err %v; first delete after %d Get, %d history List", r, err, actual.getsBeforeFirst, actual.listsBeforeFirst)
 	}
 	var deleted, closed []string
@@ -5196,10 +5211,12 @@ func TestOrderTrackingRecheckOracle(t *testing.T) {
 				s.checkDeletes(counted, retentionOracle(rows, now), "")
 				if change == "stable" {
 					// Each guarded delete gets its target once in addition to
-					// the point rechecks. Above 64 a history List replaces them.
-					points, lists := len(rows), 1
+					// the point rechecks. Above 64 a refresh replaces them.
+					// On an all-expired non-paging store each selection pass
+					// makes 2 order-tracking List calls (cutoff + legacy floor).
+					points, lists := len(rows), 2
 					if len(rows) > 64 {
-						points, lists = 0, 2
+						points, lists = 0, 4
 					}
 					if s.gets != points+len(counted) || s.histories != lists {
 						t.Errorf("Get=%d List=%d, want %d and %d", s.gets, s.histories, points+len(counted), lists)
@@ -5305,8 +5322,10 @@ func TestOrderTrackingPointCheck(t *testing.T) {
 					t.Errorf("prune: %v", err)
 				}
 				s.checkDeletes(counted, eligible, keep)
-				if role == "floor" && s.histories != 2 {
-					t.Errorf("history reads %d, want confirmation and fresh ranking", s.histories)
+				// Confirmation + fresh ranking after a floor mutation each make 2
+				// order-tracking List calls on an all-expired non-paging store.
+				if role == "floor" && s.histories != 4 {
+					t.Errorf("history reads %d, want confirmation and fresh ranking (4)", s.histories)
 				}
 				if keep != "" {
 					if _, err := s.MemStore.Get(keep); err != nil {

@@ -45,6 +45,9 @@ func (s *retentionNativeStorage) SearchIssues(_ context.Context, _ string, f bea
 		if !match {
 			continue
 		}
+		if f.CreatedBefore != nil && !row.CreatedAt.Before(*f.CreatedBefore) {
+			continue
+		}
 		if f.AfterCreatedAt != nil && (row.CreatedAt.After(*f.AfterCreatedAt) || row.CreatedAt.Equal(*f.AfterCreatedAt) && row.ID <= f.AfterID) {
 			continue
 		}

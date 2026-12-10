@@ -3466,15 +3466,23 @@ func closedOrderTrackingCandidates(store beads.Store, now time.Time, policy orde
 	if policy.retainLast < minClosedOrderTrackingRetained {
 		policy.retainLast = minClosedOrderTrackingRetained
 	}
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetention()
+	cutoff := now.Add(-policy.deleteAfterClose)
+	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionDueContext(
+		context.Background(),
+		orders.RetentionReadOptions{
+			Cutoff:     cutoff,
+			RetainLast: policy.retainLast,
+			OnlyOrders: onlyOrders,
+		},
+	)
 	if !warnings.accept(err) {
 		return selection, fmt.Errorf("listing closed order-tracking beads: %w", err)
 	}
 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
-	cutoff := now.Add(-policy.deleteAfterClose)
-	for _, runs := range byOrder {
+	for _, bucket := range sortedRetentionBucketKeys(byOrder) {
+		runs := byOrder[bucket]
 		sort.Slice(runs, func(i, j int) bool {
 			left := orderTrackingClosedReferenceTime(runs[i])
 			right := orderTrackingClosedReferenceTime(runs[j])
@@ -3583,8 +3591,16 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 		sweep.cut = true
 		return sweep, nil
 	}
+	cutoff := now.Add(-policy.deleteAfterClose)
 	listStart := time.Now()
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionContext(ctx)
+	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionDueContext(
+		ctx,
+		orders.RetentionReadOptions{
+			Cutoff:     cutoff,
+			RetainLast: policy.retainLast,
+			OnlyOrders: onlyOrders,
+		},
+	)
 	sweep.list = time.Since(listStart)
 	if ctx.Err() != nil {
 		// A paged list stopped between pages, or a list that answered after the
@@ -3602,11 +3618,11 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
-	cutoff := now.Add(-policy.deleteAfterClose)
 	var retained []string
 	var deleteErr error
 buckets:
-	for _, runs := range byOrder {
+	for _, bucket := range sortedRetentionBucketKeys(byOrder) {
+		runs := byOrder[bucket]
 		if sweep.deleted >= limit {
 			break
 		}
@@ -3687,6 +3703,15 @@ func bucketClosedRetentionRuns(runs []orders.OrderRun, onlyOrders map[string]str
 		byOrder[scopedName] = append(byOrder[scopedName], run)
 	}
 	return byOrder
+}
+
+func sortedRetentionBucketKeys(byOrder map[string][]orders.OrderRun) []string {
+	keys := make([]string, 0, len(byOrder))
+	for k := range byOrder {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func sweepStaleOrderWispSubtrees(store beads.Store, cutoff time.Time, onlyOrders map[string]struct{}) (int, error) {
