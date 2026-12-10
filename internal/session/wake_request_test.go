@@ -292,3 +292,70 @@ func TestRequestWakeOnlyHonorsDrainedAndRejectsNonSession(t *testing.T) {
 		t.Fatalf("RequestWakeOnly(missing) err = %v, want ErrNotFound", err)
 	}
 }
+
+type wakeRaceCASStore struct {
+	*beads.MemStore
+	onBeforeUpdate func()
+	fired          bool
+}
+
+func (s *wakeRaceCASStore) UpdateIfMatch(id string, expectedRevision int64, opts beads.UpdateOpts) error {
+	if !s.fired && s.onBeforeUpdate != nil {
+		s.fired = true
+		s.onBeforeUpdate()
+	}
+	return s.MemStore.UpdateIfMatch(id, expectedRevision, opts)
+}
+
+func TestT2Codex11RequestWakeOnlyRequiresAsleepOrDrainedAndUsesCAS(t *testing.T) {
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+
+	t.Run("active_session_rejected_without_write", func(t *testing.T) {
+		active := wakeTestSessionBead("sess-active", "open", map[string]string{
+			"state": "active",
+		})
+		mem := beads.NewMemStoreFrom(0, []beads.Bead{active}, nil)
+		counting := &writeCountingStore{Store: mem}
+		store := NewStore(beads.SessionStore{Store: counting})
+
+		res, err := store.RequestWakeOnly("sess-active", now)
+		if err != nil {
+			t.Fatalf("RequestWakeOnly(active) error = %v", err)
+		}
+		if res.Recorded || res.AlreadyRequested || res.SkippedReason == "" {
+			t.Fatalf("RequestWakeOnly(active) = %+v, want SkippedReason set and Recorded=false", res)
+		}
+		if counting.totalWrites() != 0 {
+			t.Fatalf("RequestWakeOnly(active) issued %d writes, want 0", counting.totalWrites())
+		}
+	})
+
+	t.Run("concurrent_wait_hold_installed_before_write_not_clobbered", func(t *testing.T) {
+		asleep := wakeTestSessionBead("sess-race", "open", map[string]string{
+			"state": "asleep",
+		})
+		mem := beads.NewMemStoreFrom(0, []beads.Bead{asleep}, nil)
+		racy := &wakeRaceCASStore{
+			MemStore: mem,
+			onBeforeUpdate: func() {
+				_ = mem.SetMetadata("sess-race", "wait_hold", "true")
+			},
+		}
+		store := NewStore(beads.SessionStore{Store: racy})
+
+		res, err := store.RequestWakeOnly("sess-race", now)
+		if err != nil {
+			t.Fatalf("RequestWakeOnly(race) error = %v", err)
+		}
+		if !racy.fired {
+			t.Fatalf("RequestWakeOnly did not use ConditionalWriter.UpdateIfMatch (unconditional write bypassed CAS)")
+		}
+		if res.Recorded || res.SkippedReason == "" {
+			t.Fatalf("RequestWakeOnly(race after concurrent wait_hold) = %+v, want skipped without recording wake", res)
+		}
+		got, _ := mem.Get("sess-race")
+		if got.Metadata["wake_request"] != "" {
+			t.Fatalf("wake_request = %q after concurrent wait_hold, want empty", got.Metadata["wake_request"])
+		}
+	})
+}

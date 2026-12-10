@@ -1869,6 +1869,10 @@ func cmdMailSend(args []string, notify bool, all bool, from string, to string, s
 // [mail.DedupSender] capability so a repeating notifier keeps at most one live
 // copy; an empty dedupKey sends unconditionally.
 func cmdMailSendJSON(args []string, notify bool, all bool, from string, to string, subject string, message string, dedupKey string, jsonOut bool, stdout, stderr io.Writer) int {
+	return cmdMailSendJSONWithTicket(args, notify, all, from, to, subject, message, dedupKey, "", jsonOut, stdout, stderr)
+}
+
+func cmdMailSendJSONWithTicket(args []string, notify bool, all bool, from string, to string, subject string, message string, dedupKey string, explicitTicket string, jsonOut bool, stdout, stderr io.Writer) int {
 	// Remote city: forward the mutation over the control plane before any local
 	// provider/store work (mirrors gc sling). A "no city discoverable" error is
 	// deferred to the local path so it reports exactly as before; a genuine
@@ -1984,9 +1988,9 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 	}
 
 	var sendConfirm *mailSendConfirmState
-	if !all && len(args) > 0 && store != nil {
+	if !all && len(args) >= 2 && store != nil {
 		var preCode int
-		sendConfirm, preCode = prepareMailSendConfirm(cityPath, cfg, store, sessStore, sender, senderID, args[0], all, notify, jsonOut, stdout, stderr)
+		sendConfirm, preCode = prepareMailSendConfirm(cityPath, cfg, store, sessStore, sender, senderID, args[0], explicitTicket, all, notify, jsonOut, stdout, stderr)
 		if preCode != 0 {
 			return preCode
 		}
@@ -1995,6 +1999,9 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 
 	if all {
 		rec := openCityRecorder(stderr)
+		if mailConfirmEnabledForConfig(cfg) && store != nil {
+			return doMailSendAllWithConfirm(cityPath, cfg, store, sessStore, mp, rec, validRecipients, sender, senderID, args, nf, notify, jsonOut, stdout, stderr)
+		}
 		return doMailSendAllJSON(mp, rec, validRecipients, sender, args, nf, jsonOut, stdout, stderr)
 	}
 
@@ -2087,13 +2094,16 @@ func doMailSendWithConfirm(mp mail.Provider, rec events.Recorder, validRecipient
 	if !jsonOut {
 		fmt.Fprintf(stdout, "Sent message %s to %s\n", m.ID, to) //nolint:errcheck // best-effort stdout
 	}
-	confirm.onStored(m, stdout, jsonOut)
+	stampErr := confirm.onStored(m, stdout, stderr, jsonOut)
 
 	// Nudge recipient if requested and recipient is not human.
 	notice := m
 	notice.To = to
 	notified := notifyStoredMail(notice, nudgeFn, list, "gc mail send", stderr)
 	notifyExit := confirm.onNotifyResult(m, notified)
+	if stampErr != nil {
+		notifyExit = 1
+	}
 	if jsonOut {
 		summary := summarizeMailMessage(m)
 		return finalizeMailConfirmJSONExit(writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", ID: m.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified}), notifyExit)
@@ -2546,7 +2556,7 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 		return preCode
 	}
 	if replyConfirm != nil && replyConfirm.overrideTo != "" {
-		return sendRedirectedReplyMessage(mp, rec, original, sender, subject, body, nf, list, replyConfirm, jsonOut, stdout, stderr)
+		return sendRedirectedReplyMessage(mp, rec, original, sender, subject, body, nf, list, replyConfirm, routeWarnings.String(), jsonOut, stdout, stderr)
 	}
 	code = doMailReplyWithConfirm(mp, rec, args[0], sender, subject, body, nf, jsonOut, stdout, stderr, list, replyConfirm)
 	if code == 0 && routeWarnings.Len() != 0 {
@@ -2585,10 +2595,13 @@ func doMailReplyWithConfirm(mp mail.Provider, rec events.Recorder, id, sender, s
 	if !jsonOut {
 		fmt.Fprintf(stdout, "Replied to %s — sent message %s to %s\n", id, reply.ID, reply.To) //nolint:errcheck // best-effort stdout
 	}
-	confirm.onStored(reply, stdout, jsonOut)
+	stampErr := confirm.onStored(reply, stdout, stderr, jsonOut)
 
 	notified := notifyStoredMail(reply, nudgeFn, list, "gc mail reply", stderr)
 	notifyExit := confirm.onNotifyResult(reply, notified)
+	if stampErr != nil {
+		notifyExit = 1
+	}
 	if jsonOut {
 		summary := summarizeMailMessage(reply)
 		return finalizeMailConfirmJSONExit(writeCLIJSONLineOrExit(stdout, stderr, "gc mail reply", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.reply", Action: "reply", ID: reply.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified}), notifyExit)

@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/storeref"
 )
 
 const (
@@ -44,7 +44,9 @@ type dispatchHealth struct {
 	State             string               `json:"state"`
 	CheckedAt         string               `json:"checked_at"`
 	BoundSeconds      int64                `json:"bound_seconds"`
+	BoundMS           int64                `json:"bound_ms,omitempty"`
 	QueueBoundSeconds int64                `json:"queue_bound_seconds,omitempty"`
+	QueueBoundMS      int64                `json:"queue_bound_ms,omitempty"`
 	OverdueCount      int                  `json:"overdue_count"`
 	QueuedCount       int                  `json:"queued_count"`
 	InTurnCount       int                  `json:"in_turn_count"`
@@ -57,6 +59,7 @@ type dispatchHealth struct {
 type dispatchHealthItem struct {
 	Kind         string `json:"kind"`
 	ID           string `json:"id"`
+	Scope        string `json:"scope,omitempty"`
 	Target       string `json:"target,omitempty"`
 	State        string `json:"state"`
 	Reason       string `json:"reason"`
@@ -67,6 +70,7 @@ type dispatchHealthItem struct {
 	AgeSeconds   int64  `json:"age_seconds"`
 	AgeApprox    bool   `json:"age_approx,omitempty"`
 	BoundSeconds int64  `json:"bound_seconds"`
+	BoundMS      int64  `json:"bound_ms,omitempty"`
 	Action       string `json:"action,omitempty"`
 }
 
@@ -83,7 +87,26 @@ type dispatchScanOptions struct {
 	MailStore        beads.Store
 	Events           events.Recorder
 	SessionIdleProbe func(sessionpkg.Info) (idle bool, known bool)
+	SessionLiveProbe func(sessionpkg.Info) (live bool, known bool)
 	MailPasteFunc    dispatchMailPasteFunc
+}
+
+func dispatchSubSecondMS(d time.Duration) int64 {
+	if d > 0 && (d < time.Second || d%time.Second != 0) {
+		return d.Milliseconds()
+	}
+	return 0
+}
+
+func dispatchExactAge(now, ref time.Time) time.Duration {
+	if ref.IsZero() {
+		return 0
+	}
+	age := now.Sub(ref)
+	if age < 0 {
+		return 0
+	}
+	return age
 }
 
 func dispatchHealthPath(cityPath string) string {
@@ -109,7 +132,9 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 		State:             dispatchHealthStateOK,
 		CheckedAt:         now.Format(time.RFC3339),
 		BoundSeconds:      int64(claimBound.Seconds()),
+		BoundMS:           dispatchSubSecondMS(claimBound),
 		QueueBoundSeconds: int64(queueBound.Seconds()),
+		QueueBoundMS:      dispatchSubSecondMS(queueBound),
 		SkippedScopes:     normalizeDispatchSkippedScopes(opts.SkippedScopes),
 		Items:             []dispatchHealthItem{},
 	}
@@ -123,75 +148,111 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 		mailStore = cliMailStore(opts.CityStore, opts.Cfg, opts.CityPath).Store
 	}
 
-	var sessions []sessionpkg.Info
-	if sessStore != nil {
-		var err error
-		sessions, err = sessionFrontDoor(sessStore).List("", "")
-		if err != nil {
-			return dispatchHealth{}, nil, fmt.Errorf("listing sessions: %w", err)
-		}
+	sessions, sessionStores, sessSkipped, err := collectDispatchSessions(sessStore, opts.RigStores)
+	if err != nil {
+		return dispatchHealth{}, nil, err
+	}
+	if len(sessSkipped) > 0 {
+		health.SkippedScopes = normalizeDispatchSkippedScopes(health.SkippedScopes, sessSkipped)
 	}
 
-	type routedEntry struct {
-		bead  beads.Bead
+	workLegs := collectDispatchWorkLegs(opts)
+
+	type storeBeadKey struct {
 		store beads.Store
+		id    string
 	}
-	workByID := make(map[string]beads.Bead)
-	routedByID := make(map[string]routedEntry)
+	type routedEntry struct {
+		bead       beads.Bead
+		store      beads.Store
+		legIndex   int
+		scopeLabel string
+	}
+	workByStore := make(map[beads.Store]map[string]beads.Bead)
+	routedByKey := make(map[storeBeadKey]routedEntry)
 
-	workStores := collectDispatchWorkStores(opts.CityStore, opts.RigStores)
-	for _, ws := range workStores {
+	for legIdx, leg := range workLegs {
+		ws := leg.store
+		if ws == nil {
+			continue
+		}
+		storeWork := workByStore[ws]
+		if storeWork == nil {
+			storeWork = make(map[string]beads.Bead)
+			workByStore[ws] = storeWork
+		}
+		legFailed := false
 		for _, status := range []string{"open", "in_progress"} {
 			items, err := beads.HandlesFor(ws).Live.List(beads.ListQuery{
 				Status:   status,
 				TierMode: beads.FederatedReadTier,
 			})
 			if err != nil {
+				if leg.onError == storeref.PolicyPartialDegrade {
+					health.SkippedScopes = normalizeDispatchSkippedScopes(health.SkippedScopes, []string{leg.label})
+					legFailed = true
+					break
+				}
 				return dispatchHealth{}, nil, fmt.Errorf("listing %s work: %w", status, err)
 			}
 			for _, b := range items {
-				if _, exists := workByID[b.ID]; !exists {
-					workByID[b.ID] = b
+				if _, exists := storeWork[b.ID]; !exists {
+					storeWork[b.ID] = b
 				}
 				if b.Type == "session" || b.Type == "message" {
 					continue
 				}
-				if strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) == "" {
+				if dispatchRoutedTarget(b) == "" {
 					continue
 				}
-				if _, exists := routedByID[b.ID]; !exists {
-					routedByID[b.ID] = routedEntry{bead: b, store: ws}
+				key := storeBeadKey{store: ws, id: b.ID}
+				if _, exists := routedByKey[key]; !exists {
+					routedByKey[key] = routedEntry{bead: b, store: ws, legIndex: legIdx, scopeLabel: leg.label}
 				}
 			}
 		}
+		if legFailed {
+			continue
+		}
 	}
 
-	ticketIDs := make([]string, 0, len(routedByID))
-	for id := range routedByID {
-		ticketIDs = append(ticketIDs, id)
+	entries := make([]routedEntry, 0, len(routedByKey))
+	for _, entry := range routedByKey {
+		entries = append(entries, entry)
 	}
-	sort.Strings(ticketIDs)
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].bead.ID != entries[j].bead.ID {
+			return entries[i].bead.ID < entries[j].bead.ID
+		}
+		return entries[i].legIndex < entries[j].legIndex
+	})
 
+	claimCache := make(map[string]dispatchCachedClaim)
+	liveCache := make(map[string]dispatchCachedProbe)
 	var explanations []dispatchExplanation
-	for _, id := range ticketIDs {
-		entry := routedByID[id]
+	for _, entry := range entries {
 		exp := explainDispatch(dispatchExplainInput{
-			Bead:         entry.bead,
-			Now:          now,
-			Cfg:          opts.Cfg,
-			CityPath:     opts.CityPath,
-			SessionStore: sessStore,
-			WorkStore:    entry.store,
-			RigStores:    opts.RigStores,
-			Sessions:     sessions,
-			WorkByID:     workByID,
+			Bead:             entry.bead,
+			Now:              now,
+			Cfg:              opts.Cfg,
+			CityPath:         opts.CityPath,
+			SessionStore:     sessStore,
+			SessionStores:    sessionStores,
+			WorkStore:        entry.store,
+			RigStores:        opts.RigStores,
+			Sessions:         sessions,
+			WorkByID:         workByStore[entry.store],
+			StatusScan:       true,
+			ClaimCache:       claimCache,
+			SessionLiveProbe: opts.SessionLiveProbe,
+			LiveCache:        liveCache,
 		})
 		if exp.Reason == dispatchReasonClaimed {
 			continue
 		}
 		explanations = append(explanations, exp)
 
-		age := time.Duration(exp.AgeSeconds) * time.Second
+		age := dispatchExactAge(now, exp.DispatchedAt)
 		if exp.Queued {
 			itemState := dispatchItemStateQueued
 			if age >= queueBound {
@@ -203,6 +264,7 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 			health.Items = append(health.Items, dispatchHealthItem{
 				Kind:         "ticket",
 				ID:           exp.BeadID,
+				Scope:        entry.scopeLabel,
 				Target:       exp.Target,
 				State:        string(itemState),
 				Reason:       string(exp.Reason),
@@ -213,6 +275,7 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 				AgeSeconds:   exp.AgeSeconds,
 				AgeApprox:    exp.AgeApprox,
 				BoundSeconds: int64(queueBound.Seconds()),
+				BoundMS:      dispatchSubSecondMS(queueBound),
 				Action:       exp.Action,
 			})
 			continue
@@ -222,6 +285,7 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 			health.Items = append(health.Items, dispatchHealthItem{
 				Kind:         "ticket",
 				ID:           exp.BeadID,
+				Scope:        entry.scopeLabel,
 				Target:       exp.Target,
 				State:        string(dispatchItemStateOverdue),
 				Reason:       string(exp.Reason),
@@ -232,13 +296,14 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 				AgeSeconds:   exp.AgeSeconds,
 				AgeApprox:    exp.AgeApprox,
 				BoundSeconds: int64(claimBound.Seconds()),
+				BoundMS:      dispatchSubSecondMS(claimBound),
 				Action:       exp.Action,
 			})
 		}
 	}
 
 	if mailStore != nil {
-		if err := appendDispatchMailHealthItems(&health, mailStore, sessions, opts, now, claimBound, queueBound); err != nil {
+		if err := appendDispatchMailHealthItems(&health, mailStore, sessions, opts, now, claimBound, queueBound, liveCache); err != nil {
 			return dispatchHealth{}, nil, err
 		}
 	}
@@ -259,6 +324,7 @@ func appendDispatchMailHealthItems(
 	opts dispatchScanOptions,
 	now time.Time,
 	claimBound, queueBound time.Duration,
+	liveCache map[string]dispatchCachedProbe,
 ) error {
 	msgs, err := beads.HandlesFor(mailStore).Live.List(beads.ListQuery{
 		Type:     "message",
@@ -269,6 +335,12 @@ func appendDispatchMailHealthItems(
 		return fmt.Errorf("listing notified mail: %w", err)
 	}
 	sort.Slice(msgs, func(i, j int) bool { return msgs[i].ID < msgs[j].ID })
+
+	idleCache := make(map[string]dispatchCachedProbe)
+	liveIn := dispatchExplainInput{
+		SessionLiveProbe: opts.SessionLiveProbe,
+		LiveCache:        liveCache,
+	}
 
 	for _, m := range msgs {
 		if strings.TrimSpace(m.Metadata["mail.notify"]) != "true" {
@@ -281,13 +353,13 @@ func appendDispatchMailHealthItems(
 		if readerKey == "" {
 			readerKey = strings.TrimSpace(m.Assignee)
 		}
-		sess, found := findDispatchSession(sessions, readerKey)
+		sess, found := findDispatchMailReaderSession(sessions, m)
 		if mailIsCurrentlyAcked(m, sess, found) {
 			continue
 		}
 		sentAt := mailSentTime(m)
 		ageSeconds := dispatchAgeSeconds(now, sentAt)
-		age := time.Duration(ageSeconds) * time.Second
+		age := dispatchExactAge(now, sentAt)
 
 		sessID := readerKey
 		var incarnation string
@@ -296,16 +368,25 @@ func appendDispatchMailHealthItems(
 			incarnation = strings.TrimSpace(sess.ContinuationEpoch)
 		}
 
+		sessLive := found && dispatchSessionIsLiveWith(liveIn, sess)
+
 		// Rule 4: Only a live Claude session observed in turn gets the
 		// queue_bound (30m) grace. Codex, Gemini, and other providers cannot have
 		// turn busyness observed by gc, so their mail uses claim_bound (3m).
-		if found && dispatchSessionIsLive(sess) && dispatchSessionIsClaude(sess, opts.Cfg) && opts.SessionIdleProbe != nil {
-			if idle, known := opts.SessionIdleProbe(sess); known && !idle {
+		if sessLive && dispatchSessionIsClaude(sess, opts.Cfg) && opts.SessionIdleProbe != nil {
+			cached, ok := idleCache[sess.ID]
+			if !ok {
+				idle, known := opts.SessionIdleProbe(sess)
+				cached = dispatchCachedProbe{val: idle, known: known}
+				idleCache[sess.ID] = cached
+			}
+			if cached.known && !cached.val {
 				if age >= queueBound {
 					health.OverdueCount++
 					health.Items = append(health.Items, dispatchHealthItem{
 						Kind:         "mail",
 						ID:           m.ID,
+						Scope:        "city",
 						Target:       strings.TrimSpace(sess.Template),
 						State:        string(dispatchItemStateOverdue),
 						Reason:       "mail_in_turn_overdue",
@@ -313,6 +394,7 @@ func appendDispatchMailHealthItems(
 						Incarnation:  incarnation,
 						AgeSeconds:   ageSeconds,
 						BoundSeconds: int64(queueBound.Seconds()),
+						BoundMS:      dispatchSubSecondMS(queueBound),
 						Action:       "inspect busy session",
 					})
 				} else {
@@ -320,6 +402,7 @@ func appendDispatchMailHealthItems(
 					health.Items = append(health.Items, dispatchHealthItem{
 						Kind:         "mail",
 						ID:           m.ID,
+						Scope:        "city",
 						Target:       strings.TrimSpace(sess.Template),
 						State:        string(dispatchItemStateInTurn),
 						Reason:       "in_turn",
@@ -327,6 +410,7 @@ func appendDispatchMailHealthItems(
 						Incarnation:  incarnation,
 						AgeSeconds:   ageSeconds,
 						BoundSeconds: int64(queueBound.Seconds()),
+						BoundMS:      dispatchSubSecondMS(queueBound),
 						Action:       "wait",
 					})
 				}
@@ -338,7 +422,7 @@ func appendDispatchMailHealthItems(
 			reason := "mail_unacked"
 			action := "check reader session"
 			switch {
-			case !found || !dispatchSessionIsLive(sess):
+			case !sessLive:
 				reason = string(dispatchReasonHolderGone)
 			case strings.EqualFold(strings.TrimSpace(sess.Transport), config.SessionTransportACP):
 				reason = "acp_no_paste"
@@ -352,6 +436,7 @@ func appendDispatchMailHealthItems(
 			health.Items = append(health.Items, dispatchHealthItem{
 				Kind:         "mail",
 				ID:           m.ID,
+				Scope:        "city",
 				Target:       strings.TrimSpace(sess.Template),
 				State:        string(dispatchItemStateOverdue),
 				Reason:       reason,
@@ -359,6 +444,7 @@ func appendDispatchMailHealthItems(
 				Incarnation:  incarnation,
 				AgeSeconds:   ageSeconds,
 				BoundSeconds: int64(claimBound.Seconds()),
+				BoundMS:      dispatchSubSecondMS(claimBound),
 				Action:       action,
 			})
 		}
@@ -372,6 +458,54 @@ func dispatchSessionIsClaude(info sessionpkg.Info, cfg *config.City) bool {
 		fallback = agentCfg.Provider
 	}
 	return strings.EqualFold(strings.TrimSpace(sessionpkg.ProviderFamilyFromInfo(info, fallback)), "claude")
+}
+
+// collectDispatchWorkLegs assembles the work-store legs for dispatch scans via
+// the canonical RoutedWork residency plan when cityPath is available (so split
+// cities include their relocated graph binding), falling back to deduplicated
+// city+rig stores for in-memory unit tests without a city directory.
+//
+// residency:allow — delegates to readyFederationLegs (Plan(RoutedWork)) when a
+// city path is present; the CityPath=="" fallback only iterates caller-supplied
+// test stores with no residency resolution.
+func collectDispatchWorkLegs(opts dispatchScanOptions) []readyLeg {
+	if opts.CityPath != "" && opts.Cfg != nil && opts.CityStore != nil {
+		legs, err := readyFederationLegs(opts.CityPath, loadedCityName(opts.Cfg, opts.CityPath), opts.Cfg, opts.CityStore, opts.RigStores)
+		if err == nil {
+			seen := make(map[beads.Store]bool, len(legs))
+			deduped := make([]readyLeg, 0, len(legs))
+			for _, leg := range legs {
+				if leg.store == nil || seen[leg.store] {
+					continue
+				}
+				seen[leg.store] = true
+				deduped = append(deduped, leg)
+			}
+			return deduped
+		}
+	}
+	var legs []readyLeg
+	seen := make(map[beads.Store]bool)
+	if opts.CityStore != nil {
+		legs = append(legs, readyLeg{label: "city", store: opts.CityStore, onError: storeref.PolicyFatal})
+		seen[opts.CityStore] = true
+	}
+	if len(opts.RigStores) > 0 {
+		names := make([]string, 0, len(opts.RigStores))
+		for name := range opts.RigStores {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			rs := opts.RigStores[name]
+			if rs == nil || seen[rs] {
+				continue
+			}
+			legs = append(legs, readyLeg{label: "rig " + name, store: rs, onError: storeref.PolicyPartialDegrade})
+			seen[rs] = true
+		}
+	}
+	return legs
 }
 
 // residency:allow — the dispatch scan deduplicates the city store and
@@ -399,6 +533,66 @@ func collectDispatchWorkStores(cityStore beads.Store, rigStores map[string]beads
 		}
 	}
 	return stores
+}
+
+// collectDispatchSessions loads sessions from the primary session store and any
+// distinct rig-local stores holding legacy rig-resident session beads, keeping
+// track of each session's owning store for live claim reads.
+//
+// residency:allow — primary session store is resolved by cliSessionStore before
+// calling here; distinct rig stores are scanned only as a legacy fallback for
+// rig-resident holders.
+func collectDispatchSessions(
+	sessStore beads.Store,
+	rigStores map[string]beads.Store,
+) ([]sessionpkg.Info, map[string]beads.Store, []string, error) {
+	var sessions []sessionpkg.Info
+	owners := make(map[string]beads.Store)
+	seenStores := make(map[beads.Store]bool)
+	var skipped []string
+
+	if sessStore != nil {
+		seenStores[sessStore] = true
+		list, err := sessionFrontDoor(sessStore).List("", "")
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("listing sessions: %w", err)
+		}
+		for _, info := range list {
+			if _, exists := owners[info.ID]; exists {
+				continue
+			}
+			owners[info.ID] = sessStore
+			sessions = append(sessions, info)
+		}
+	}
+
+	if len(rigStores) > 0 {
+		names := make([]string, 0, len(rigStores))
+		for name := range rigStores {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			rs := rigStores[name]
+			if rs == nil || seenStores[rs] {
+				continue
+			}
+			seenStores[rs] = true
+			list, err := sessionFrontDoor(rs).List("", "")
+			if err != nil {
+				skipped = append(skipped, "rig "+name)
+				continue
+			}
+			for _, info := range list {
+				if _, exists := owners[info.ID]; exists {
+					continue
+				}
+				owners[info.ID] = rs
+				sessions = append(sessions, info)
+			}
+		}
+	}
+	return sessions, owners, skipped, nil
 }
 
 // writeDispatchHealth atomically writes the health JSON file via a sibling
@@ -474,11 +668,11 @@ func dispatchHealthStatusLine(cityPath string, now time.Time, liveSkipped []stri
 	}
 
 	health, exists, err := readDispatchHealth(cityPath)
-	if !exists {
-		return fmt.Sprintf("the check is not running (health file missing%s)", skippedSuffix(liveNorm))
-	}
 	if err != nil {
 		return fmt.Sprintf("the check is not running (health file unreadable: %v%s)", err, skippedSuffix(liveNorm))
+	}
+	if !exists {
+		return fmt.Sprintf("the check is not running (health file missing%s)", skippedSuffix(liveNorm))
 	}
 	checkedAt, ok := parseRFC3339Metadata(health.CheckedAt)
 	if !ok {

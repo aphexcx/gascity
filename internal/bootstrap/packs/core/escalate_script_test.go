@@ -43,8 +43,12 @@ func runEscalate(t *testing.T, binDir string, extraEnv ...string) (string, error
 	return string(out), err
 }
 
+func shellScriptCommand(shell string, args ...string) *exec.Cmd {
+	return exec.Command(shell, args...)
+}
+
 func escalateCommand(binDir string, extraEnv ...string) *exec.Cmd {
-	cmd := exec.Command("bash", escalateScriptPath, "--subject", "Dolt backup: 1/2 databases failed to sync [MEDIUM]", "--message", "Failed databases: hq(sync failed)")
+	cmd := shellScriptCommand("bash", escalateScriptPath, "--subject", "Dolt backup: 1/2 databases failed to sync [MEDIUM]", "--message", "Failed databases: hq(sync failed)")
 	inherited := os.Environ()
 	env := make([]string, 0, len(inherited)+1+len(extraEnv))
 	for _, entry := range inherited {
@@ -199,4 +203,176 @@ func TestEscalateRealTimeoutBoundsCommand(t *testing.T) {
 	if !strings.Contains(out, "wake exceeded 1s") {
 		t.Fatalf("real timeout must bound the command:\n%s", out)
 	}
+}
+
+func TestT3Opus2CorePackScriptsTreatExit4AsStored(t *testing.T) {
+	t.Run("escalate_treats_exit_4_as_stored_in_best_effort_mode", func(t *testing.T) {
+		binDir, logPath := fakeGCBin(t, "exit 4\n")
+		out, err := runEscalate(t, binDir, "GC_ESCALATION_RECIPIENT=local-core.manager")
+		if err != nil {
+			t.Fatalf("escalate.sh failed on gc mail send exit 4 (stored, wake failed): %v\n%s", err, out)
+		}
+		logged, readErr := os.ReadFile(logPath)
+		if readErr != nil {
+			t.Fatalf("read gc log: %v", readErr)
+		}
+		if !strings.Contains(string(logged), "mail send local-core.manager --notify") {
+			t.Fatalf("expected mail send --notify attempt, got:\n%s", logged)
+		}
+	})
+
+	t.Run("notify_on_human_gate_creation_treats_exit_4_as_stored_and_dedups", func(t *testing.T) {
+		if _, err := exec.LookPath("jq"); err != nil {
+			t.Skip("jq not installed")
+		}
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sendLog := filepath.Join(tmp, "sends.log")
+		fakeGC := `#!/bin/sh
+case "$1 $2" in
+  "events --type"*)
+    printf '{"payload":{"id":"gt-1","issue_type":"gate"}}\n'
+    exit 0
+    ;;
+  "rig list")
+    printf '{"rigs":[]}\n'
+    exit 0
+    ;;
+  "bd show")
+    printf '{"id":"gt-1","status":"open","await_type":"human","assignee":"worker","title":"Approve release"}\n'
+    exit 0
+    ;;
+  "mail send")
+    printf 'send %s\n' "$*" >> "` + sendLog + `"
+    exit 4
+    ;;
+esac
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(binDir, "gc"), []byte(fakeGC), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(tmp, "state")
+		if err := os.MkdirAll(stateDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runOnce := func() (string, error) {
+			cmd := shellScriptCommand("sh", "assets/scripts/notify-on-human-gate-creation.sh")
+			cmd.Env = []string{
+				"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + tmp,
+				"GC_CITY=" + tmp,
+				"GC_PACK_STATE_DIR=" + stateDir,
+				"GC_ESCALATION_RECIPIENT=worker",
+			}
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		if out, err := runOnce(); err != nil {
+			t.Fatalf("first run failed on exit 4: %v\n%s", err, out)
+		}
+		if out, err := runOnce(); err != nil {
+			t.Fatalf("second run failed: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(sendLog)
+		if err != nil {
+			t.Fatalf("read send log: %v", err)
+		}
+		sendCount := 0
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "send ") {
+				sendCount++
+			}
+		}
+		if sendCount != 1 {
+			t.Fatalf("expected 1 stored mail across two sweeps on exit 4, got %d:\n%s", sendCount, string(raw))
+		}
+	})
+
+	t.Run("renudge_stale_human_gates_treats_exit_4_as_stored_and_dedups", func(t *testing.T) {
+		if _, err := exec.LookPath("jq"); err != nil {
+			t.Skip("jq not installed")
+		}
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sendLog := filepath.Join(tmp, "sends.log")
+		fakeGC := `#!/bin/sh
+case "$1 $2" in
+  "rig list")
+    printf '{"rigs":[]}\n'
+    exit 0
+    ;;
+  "bd gate")
+    printf '[{"id":"gt-2","status":"open","await_type":"human","created_at":"2020-01-01T00:00:00Z"}]\n'
+    exit 0
+    ;;
+  "bd show")
+    printf '{"id":"gt-2","status":"open","await_type":"human","assignee":"worker","title":"Stale approval"}\n'
+    exit 0
+    ;;
+  "mail send")
+    printf 'send %s\n' "$*" >> "` + sendLog + `"
+    exit 4
+    ;;
+esac
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(binDir, "gc"), []byte(fakeGC), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(tmp, "state")
+		if err := os.MkdirAll(stateDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runOnce := func() (string, error) {
+			cmd := shellScriptCommand("sh", "assets/scripts/renudge-stale-human-gates.sh")
+			cmd.Env = []string{
+				"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + tmp,
+				"GC_CITY=" + tmp,
+				"GC_PACK_STATE_DIR=" + stateDir,
+				"GC_ESCALATION_RECIPIENT=worker",
+				"GC_STALE_GATE_THRESHOLD=1m",
+				"GC_STALE_GATE_RENUDGE_INTERVAL=1h",
+			}
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		if out, err := runOnce(); err != nil {
+			t.Fatalf("first renudge run failed on exit 4: %v\n%s", err, out)
+		}
+		if out, err := runOnce(); err != nil {
+			t.Fatalf("second renudge run failed: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(sendLog)
+		if err != nil {
+			t.Fatalf("read send log: %v", err)
+		}
+		sendCount := 0
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "send ") {
+				sendCount++
+			}
+		}
+		if sendCount != 1 {
+			t.Fatalf("expected 1 stored re-nudge mail across two sweeps on exit 4, got %d:\n%s", sendCount, string(raw))
+		}
+	})
+
+	t.Run("jsonl_export_treats_exit_4_from_escalate_as_escalated", func(t *testing.T) {
+		raw, err := os.ReadFile("assets/scripts/jsonl-export.sh")
+		if err != nil {
+			t.Fatalf("read jsonl-export.sh: %v", err)
+		}
+		body := string(raw)
+		if !strings.Contains(body, "-eq 4") {
+			t.Fatalf("jsonl-export.sh does not treat escalate exit 4 as stored before mark_push_failure_escalated")
+		}
+	})
 }

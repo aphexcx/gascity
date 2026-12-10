@@ -186,9 +186,18 @@ Resolve with: gc bd gate resolve $gate_id"
 
     # `gc mail send --notify` mails the addressee and nudges them when they are
     # a real session; it skips the nudge for the "human" recipient natively.
-    # Loud-fail: on an undeliverable send, surface it and do NOT record the
-    # gate as notified, so the next sweep retries.
+    # Exit 0 means stored and notified (or person recipient); exit 4 under
+    # [dispatch] confirm = "on" means the message WAS stored and only the wake
+    # failed, so treat 0 and 4 as stored to prevent endless duplicate mail.
+    # Loud-fail: on an undeliverable send (any other non-zero exit), surface it
+    # and do NOT record the gate as notified, so the next sweep retries.
+    send_rc=0
     if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then
+        send_rc=0
+    else
+        send_rc=$?
+    fi
+    if [ "$send_rc" -eq 0 ] || [ "$send_rc" -eq 4 ]; then
         STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW" '.[$k] = $now')"
         NOTIFIED=$((NOTIFIED + 1))
     else

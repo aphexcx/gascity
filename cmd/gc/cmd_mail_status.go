@@ -53,7 +53,7 @@ func newMailStatusCmd(stdout, stderr io.Writer) *cobra.Command {
 		Long: `Show the current delivery state of a message bead (pending, in_flight,
 acked, overdue, or returned) without mutating store state.
 
-Read-only. Works whether [dispatch] confirm is enabled or absent.`,
+Read-only. Requires [dispatch] confirm = "on".`,
 		Example: `  gc mail status gc-42
   gc mail status gc-42 --json`,
 		Args: cobra.ArbitraryArgs,
@@ -100,6 +100,10 @@ func cmdMailStatusWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer
 		return code
 	}
 	defer cleanup()
+	if !mailConfirmEnabledForConfig(opts.Cfg) {
+		fmt.Fprintln(stderr, `gc mail status: requires [dispatch] confirm = "on"`) //nolint:errcheck
+		return 1
+	}
 	return runMailStatus(opts, args[0], jsonOut, stdout, stderr)
 }
 
@@ -113,9 +117,17 @@ func runMailStatus(opts dispatchScanOptions, msgID string, jsonOut bool, stdout,
 		fmt.Fprintf(stderr, "gc mail status: %v\n", err) //nolint:errcheck
 		return 1
 	}
+	if strings.TrimSpace(b.Type) != "message" {
+		fmt.Fprintf(stderr, "gc mail status: %s is not a message (type %q)\n", msgID, b.Type) //nolint:errcheck
+		return 1
+	}
 	var sessions []sessionpkg.Info
 	if opts.SessionStore != nil {
-		sessions, _ = sessionFrontDoor(opts.SessionStore).List("all", "")
+		sessions, err = sessionFrontDoor(opts.SessionStore).List("all", "")
+		if err != nil {
+			fmt.Fprintf(stderr, "gc mail status: listing sessions: %v\n", err) //nolint:errcheck
+			return 1
+		}
 	}
 	now := opts.Now.UTC()
 	if now.IsZero() {
@@ -139,6 +151,10 @@ func cmdMailSentWithJSON(unacked bool, from string, jsonOut bool, stdout, stderr
 		return code
 	}
 	defer cleanup()
+	if !mailConfirmEnabledForConfig(opts.Cfg) {
+		fmt.Fprintln(stderr, `gc mail sent: requires [dispatch] confirm = "on"`) //nolint:errcheck
+		return 1
+	}
 	return runMailSent(opts, unacked, from, jsonOut, stdout, stderr)
 }
 
@@ -147,15 +163,23 @@ func runMailSent(opts dispatchScanOptions, unacked bool, from string, jsonOut bo
 		fmt.Fprintln(stderr, "gc mail sent: mail store unavailable") //nolint:errcheck
 		return 1
 	}
-	var sessions []sessionpkg.Info
+	var (
+		sessions []sessionpkg.Info
+		err      error
+	)
 	if opts.SessionStore != nil {
-		sessions, _ = sessionFrontDoor(opts.SessionStore).List("all", "")
+		sessions, err = sessionFrontDoor(opts.SessionStore).List("all", "")
+		if err != nil {
+			fmt.Fprintf(stderr, "gc mail sent: listing sessions: %v\n", err) //nolint:errcheck
+			return 1
+		}
 	}
 	senderAddrs := resolveSentSenderFilter(opts, from)
 
 	msgs, err := opts.MailStore.List(beads.ListQuery{
 		Type:          "message",
 		IncludeClosed: !unacked,
+		TierMode:      beads.FederatedReadTier,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc mail sent: listing messages: %v\n", err) //nolint:errcheck
@@ -288,11 +312,7 @@ func computeMailDeliveryStatus(
 	ageSeconds := dispatchAgeSeconds(now, sentAt)
 	age := time.Duration(ageSeconds) * time.Second
 
-	readerKey := strings.TrimSpace(b.Metadata[mailReaderSessionMetadataKey])
-	if readerKey == "" {
-		readerKey = strings.TrimSpace(b.Assignee)
-	}
-	readerSess, readerFound := findDispatchSession(sessions, readerKey)
+	readerSess, readerFound := findDispatchMailReaderSession(sessions, b)
 
 	attempts := parseMailAttempts(b.Metadata[mailAttemptsMetadataKey])
 	res := mailStatusResult{
@@ -337,11 +357,15 @@ func computeMailDeliveryStatus(
 		if ackBy == "" {
 			ackBy = b.Assignee
 		}
-		switch res.AckKind {
-		case mailAckKindRead:
+		switch {
+		case mailIsAckedRead(b):
 			res.Detail = "read"
-			res.Line = fmt.Sprintf("%s to %s: acked %s by %s (read)", b.ID, b.Assignee, res.AckAt, ackBy)
-		case mailAckKindRenderedTranscript:
+			if res.AckAt != "" {
+				res.Line = fmt.Sprintf("%s to %s: acked %s by %s (read)", b.ID, b.Assignee, res.AckAt, ackBy)
+			} else {
+				res.Line = fmt.Sprintf("%s to %s: acked by %s (read)", b.ID, b.Assignee, ackBy)
+			}
+		case res.AckKind == mailAckKindRenderedTranscript:
 			res.Detail = fmt.Sprintf("shown in its prompt, incarnation %s, not read", res.AckIncarnation)
 			res.Line = fmt.Sprintf("%s to %s: acked %s by %s (%s)", b.ID, b.Assignee, res.AckAt, ackBy, res.Detail)
 		default:
@@ -381,11 +405,14 @@ func computeMailDeliveryStatus(
 	// saw the mail before handing off/restarting with it still unread.
 	if len(attempts) > 0 || res.AckAt != "" {
 		res.State = mailStateInFlight
-		if res.AckAt != "" && res.AckIncarnation != "" {
+		switch {
+		case res.AckAt != "" && res.AckIncarnation != "":
 			res.Detail = fmt.Sprintf("previously shown to incarnation %s; awaiting current incarnation", res.AckIncarnation)
-		} else {
+		case len(attempts) > 0:
 			last := attempts[len(attempts)-1]
 			res.Detail = fmt.Sprintf("last %s at %s", last.How, last.At)
+		default:
+			res.Detail = fmt.Sprintf("previously shown at %s; awaiting current incarnation", res.AckAt)
 		}
 		res.Line = fmt.Sprintf("%s to %s: in_flight (%s)", b.ID, b.Assignee, res.Detail)
 		return res

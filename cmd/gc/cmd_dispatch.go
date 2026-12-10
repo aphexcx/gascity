@@ -10,6 +10,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -67,8 +68,9 @@ in-progress tickets whose holding session is no longer live). Read-only.`,
 func newDispatchTickCmd(stdout, stderr io.Writer) *cobra.Command {
 	return &cobra.Command{
 		Use:   "tick",
-		Short: "Write the dispatch confirmation health file",
-		Long: `Run one read-only dispatch confirmation check and atomically write
+		Short: "Run one dispatch confirmation tick and write the health file",
+		Long: `Run one dispatch confirmation pass: recover or paste overdue notified mail,
+record overdue transition events, and atomically write
 .gc/dispatch/never-silent-health.json. When [dispatch] confirm is not "on",
 tick exits 0 without writing any file.`,
 		Args: cobra.NoArgs,
@@ -113,7 +115,7 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		fmt.Fprintf(stderr, "%s: %v\n", cmdLabel, err) //nolint:errcheck // best-effort stderr
 		return dispatchScanOptions{}, noop, 1
 	}
-	cfg, err := loadCityConfig(cityPath, stderr)
+	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", cmdLabel, err) //nolint:errcheck // best-effort stderr
 		return dispatchScanOptions{}, noop, 1
@@ -159,6 +161,12 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 	sessStore := cliSessionStore(cityStore, cfg, cityPath)
 	mailStore := cliMailStore(cityStore, cfg, cityPath).Store
 
+	var recorder events.Recorder
+	if exitEarlyIfOff {
+		recorder = cliFactoryEventsRecorder(cityPath, cfg)
+	}
+	idleProbe, liveProbe := buildDispatchRuntimeProbes(cfg, cityPath)
+
 	opts := dispatchScanOptions{
 		CityPath:         cityPath,
 		Cfg:              cfg,
@@ -168,18 +176,22 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		SkippedScopes:    skippedScopes,
 		SessionStore:     sessStore,
 		MailStore:        mailStore,
-		Events:           cliFactoryEventsRecorder(cityPath, cfg),
-		SessionIdleProbe: buildDispatchIdleProbe(cfg, cityPath),
+		Events:           recorder,
+		SessionIdleProbe: idleProbe,
+		SessionLiveProbe: liveProbe,
 	}
 	return opts, cleanup, 0
 }
 
-// buildDispatchIdleProbe builds a best-effort non-blocking idle snapshot probe
-// for observing whether a live Claude session is currently in turn. Any
-// runtime that cannot answer SnapshotIdle fails closed (known=false).
-func buildDispatchIdleProbe(cfg *config.City, cityPath string) func(sessionpkg.Info) (bool, bool) {
+// buildDispatchRuntimeProbes opens the city's session provider once and builds
+// both the best-effort idle probe (SnapshotIdle for live Claude sessions) and
+// the runtime liveness probe (IsRunning for real session providers).
+func buildDispatchRuntimeProbes(cfg *config.City, cityPath string) (
+	idleProbe func(sessionpkg.Info) (bool, bool),
+	liveProbe func(sessionpkg.Info) (bool, bool),
+) {
 	if cfg == nil {
-		return nil
+		return nil, nil
 	}
 	providerName := strings.TrimSpace(os.Getenv("GC_SESSION"))
 	if providerName == "" {
@@ -187,23 +199,34 @@ func buildDispatchIdleProbe(cfg *config.City, cityPath string) func(sessionpkg.I
 	}
 	sp, err := newSessionProviderForCityByName(cfg, providerName, cfg.Session, loadedCityName(cfg, cityPath), cityPath)
 	if err != nil || sp == nil {
-		return nil
+		return nil, nil
 	}
-	isp, ok := sp.(runtime.IdleSnapshotProvider)
-	if !ok {
-		return nil
-	}
-	return func(info sessionpkg.Info) (bool, bool) {
-		name := strings.TrimSpace(info.SessionName)
-		if name == "" {
-			return false, false
+	if isp, ok := sp.(runtime.IdleSnapshotProvider); ok {
+		idleProbe = func(info sessionpkg.Info) (bool, bool) {
+			name := strings.TrimSpace(info.SessionName)
+			if name == "" {
+				return false, false
+			}
+			idle, err := isp.SnapshotIdle(name)
+			if err != nil {
+				return false, false
+			}
+			return idle, true
 		}
-		idle, err := isp.SnapshotIdle(name)
-		if err != nil {
-			return false, false
-		}
-		return idle, true
 	}
+	// In-memory fake/fail providers start empty on every CLI invocation and
+	// cannot answer cross-process liveness; real providers (tmux, exec:,
+	// subprocess, k8s, auto, hybrid) answer IsRunning authoritatively.
+	if !strings.EqualFold(providerName, "fake") && !strings.EqualFold(providerName, "fail") {
+		liveProbe = func(info sessionpkg.Info) (bool, bool) {
+			name := strings.TrimSpace(info.SessionName)
+			if name == "" {
+				return false, false
+			}
+			return sp.IsRunning(name), true
+		}
+	}
+	return idleProbe, liveProbe
 }
 
 // runDispatchStatus prints the health check freshness line first, followed by
@@ -216,13 +239,14 @@ func runDispatchStatus(opts dispatchScanOptions, stdout, stderr io.Writer) int {
 	}
 	opts.Now = now
 
-	_, explanations, err := buildDispatchHealth(opts)
+	health, explanations, err := buildDispatchHealth(opts)
 	if err != nil {
-		fmt.Fprintf(stderr, "gc dispatch status: %v\n", err) //nolint:errcheck // best-effort stderr
+		fmt.Fprintln(stdout, dispatchHealthStatusLine(opts.CityPath, now, opts.SkippedScopes)) //nolint:errcheck // best-effort stdout
+		fmt.Fprintf(stderr, "gc dispatch status: %v\n", err)                                   //nolint:errcheck // best-effort stderr
 		return 1
 	}
 
-	fmt.Fprintln(stdout, dispatchHealthStatusLine(opts.CityPath, now, opts.SkippedScopes)) //nolint:errcheck // best-effort stdout
+	fmt.Fprintln(stdout, dispatchHealthStatusLine(opts.CityPath, now, health.SkippedScopes)) //nolint:errcheck // best-effort stdout
 	for _, exp := range explanations {
 		fmt.Fprintln(stdout, exp.Line) //nolint:errcheck // best-effort stdout
 	}
@@ -253,6 +277,7 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	health = preserveSkippedScopeOverdueItems(opts.Cfg, prevHealth, hadPrevHealth, health)
 	if err := writeDispatchHealth(opts.CityPath, health); err != nil {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1

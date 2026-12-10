@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // stubSlingPoke replaces slingPokeController for the duration of a test.
@@ -975,7 +978,7 @@ max_active_sessions = 1
 			t.Errorf("claim.behind = %v, want t-busy-j", claimObj["behind"])
 		}
 
-		// Not-slung JSON -> exit 2, routed=false, success=false, claim.state=not_slung.
+		// Not-slung JSON -> exit 2, ok=false with base error object (Mayor Form 1).
 		assigned := beads.Bead{ID: "t-json-2", Title: "assigned", Type: "task", Status: "open", Assignee: "mayor"}
 		store2 := newSlingConfirmTestStore([]beads.Bead{assigned})
 		deps2, _, stderr2 := makeSlingConfirmDeps(t, cfg, store2)
@@ -988,12 +991,12 @@ max_active_sessions = 1
 		if err := json.Unmarshal(jsonOut2.Bytes(), &payload2); err != nil {
 			t.Fatalf("invalid not-slung JSON %q: %v", jsonOut2.String(), err)
 		}
-		if payload2["routed"] != false || payload2["success"] != false {
-			t.Errorf("not-slung JSON routed/success = %v/%v, want false/false", payload2["routed"], payload2["success"])
+		if payload2["ok"] != false {
+			t.Errorf("not-slung JSON ok = %v, want false", payload2["ok"])
 		}
-		claim2, ok := payload2["claim"].(map[string]any)
-		if !ok || claim2["state"] != "not_slung" || claim2["reason"] != string(dispatchReasonAssigned) {
-			t.Errorf("not-slung claim = %v, want state=not_slung reason=assigned", payload2["claim"])
+		errObj2, ok := payload2["error"].(map[string]any)
+		if !ok || errObj2["code"] != string(dispatchReasonAssigned) || errObj2["exit_code"] != float64(2) {
+			t.Errorf("not-slung error = %v, want code=assigned exit_code=2", payload2["error"])
 		}
 
 		// Claimed JSON -> exit 0, routed=true, success=true, claim.state=claimed.
@@ -1131,4 +1134,623 @@ echo "bd:$*"
 			t.Fatalf("stdout = %q, want %q", got, want)
 		}
 	})
+}
+
+func TestT2Opus4NotSlungJSONMatchesWriteJSONErrorEnvelope(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-json"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "100ms"},
+		Agents:    []config.Agent{{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)}},
+	}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "t-held", Title: "held", Type: "task", Status: "open", Labels: []string{"hold:external"}},
+	}, nil)
+	deps, _, stderr := makeSlingConfirmDeps(t, cfg, store)
+	var jsonOut bytes.Buffer
+	code := doSlingBatchWithJSON(testOpts(cfg.Agents[0], "t-held"), deps, store, true, &bytes.Buffer{}, &jsonOut, stderr)
+	if code != 2 {
+		t.Fatalf("not-slung --json exit = %d, want 2; out=%q stderr=%q", code, jsonOut.String(), stderr.String())
+	}
+	var env map[string]any
+	if err := json.Unmarshal(jsonOut.Bytes(), &env); err != nil {
+		t.Fatalf("invalid JSON %q: %v", jsonOut.String(), err)
+	}
+	if okVal, _ := env["ok"].(bool); okVal {
+		t.Fatalf("not-slung --json ok = true, want false (Mayor Form 1): %s", jsonOut.String())
+	}
+	errObj, hasErr := env["error"].(map[string]any)
+	if !hasErr || errObj["code"] == "" || errObj["message"] == "" {
+		t.Fatalf("not-slung --json missing error object (Mayor Form 1): %s", jsonOut.String())
+	}
+}
+
+func TestT2Opus5NoWaitAndOrderStillRefuseBlockedOrAssigned(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-nowait"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "2s"},
+		Agents:    []config.Agent{{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)}},
+	}
+
+	t.Run("no_wait_refuses_blocked_and_assigned_at_exit_2", func(t *testing.T) {
+		defer setSlingConfirmFlags(false, true)()
+		for _, seed := range []beads.Bead{
+			{ID: "t-blk", Title: "held", Type: "task", Status: "open", Labels: []string{"hold:external"}},
+			{ID: "t-asg", Title: "assigned", Type: "task", Status: "open", Assignee: "other-holder"},
+		} {
+			store := beads.NewMemStoreFrom(0, []beads.Bead{seed}, nil)
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+			code := doSling(testOpts(cfg.Agents[0], seed.ID), deps, store, stdout, stderr)
+			if code != 2 {
+				t.Fatalf("--no-wait %s exit = %d, want 2; stdout=%q stderr=%q", seed.ID, code, stdout.String(), stderr.String())
+			}
+			got, _ := store.Get(seed.ID)
+			if got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+				t.Fatalf("--no-wait %s routed despite refusal: gc.routed_to=%q", seed.ID, got.Metadata[beadmeta.RoutedToMetadataKey])
+			}
+		}
+	})
+
+	t.Run("order_env_refuses_blocked_and_returns_immediately_for_ready", func(t *testing.T) {
+		t.Setenv("GC_ORDER_OUTCOME_FILE", filepath.Join(t.TempDir(), "outcome.json"))
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "t-blk", Title: "held", Type: "task", Status: "open", Labels: []string{"hold:external"}},
+			{ID: "t-ready", Title: "ready", Type: "task", Status: "open"},
+			makeDispatchSessionBead("sess-asleep", "rig/worker-a", "asleep", nil),
+		}, nil)
+		deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+		codeBlk := doSling(testOpts(cfg.Agents[0], "t-blk"), deps, store, stdout, stderr)
+		if codeBlk != 2 {
+			t.Fatalf("order env blocked exit = %d, want 2; stdout=%q", codeBlk, stdout.String())
+		}
+		gotBlk, _ := store.Get("t-blk")
+		if gotBlk.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+			t.Fatalf("order env blocked routed despite refusal: %q", gotBlk.Metadata[beadmeta.RoutedToMetadataKey])
+		}
+		start := time.Now()
+		stdout.Reset()
+		codeReady := doSling(testOpts(cfg.Agents[0], "t-ready"), deps, store, stdout, stderr)
+		if codeReady != 0 || time.Since(start) > time.Second {
+			t.Fatalf("order env ready exit = %d elapsed=%v, want exit 0 without waiting; stdout=%q", codeReady, time.Since(start), stdout.String())
+		}
+	})
+}
+
+type timestampedWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	firstAt time.Time
+}
+
+func (w *timestampedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.firstAt.IsZero() && len(p) > 0 {
+		w.firstAt = time.Now()
+	}
+	return w.buf.Write(p)
+}
+
+func TestT2Opus7PrintsRoutedStatusBeforeWait(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-prewait"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "200ms"},
+		Agents:    []config.Agent{{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)}},
+	}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "t-wait", Title: "waiting work", Type: "task", Status: "open"},
+		makeDispatchSessionBead("sess-a", "rig/worker-a", "asleep", nil),
+	}, nil)
+	deps, _, stderr := makeSlingConfirmDeps(t, cfg, store)
+	out := &timestampedWriter{}
+	started := time.Now()
+	code := doSling(testOpts(cfg.Agents[0], "t-wait"), deps, store, out, stderr)
+	if code != 3 {
+		t.Fatalf("doSling exit = %d, want 3; stdout=%q stderr=%q", code, out.buf.String(), stderr.String())
+	}
+	if out.firstAt.IsZero() || out.firstAt.Sub(started) > 120*time.Millisecond {
+		t.Fatalf("human stdout remained completely silent until wait ended (first write after %v, bound=200ms); stdout=%q",
+			out.firstAt.Sub(started), out.buf.String())
+	}
+	if !strings.Contains(out.buf.String(), "t-wait") || !strings.Contains(out.buf.String(), "rig/worker-a") {
+		t.Fatalf("stdout = %q, want routed ticket and lane printed before wait", out.buf.String())
+	}
+}
+
+type t2FaultyConfirmStore struct {
+	*beads.MemStore
+	mu             sync.Mutex
+	failGetID      string
+	failGetAfter   int
+	getCount       int
+	failBatchID    string
+	failBatchCalls int
+}
+
+func (s *t2FaultyConfirmStore) Get(id string) (beads.Bead, error) {
+	s.mu.Lock()
+	if id == s.failGetID {
+		s.getCount++
+		if s.getCount > s.failGetAfter {
+			s.mu.Unlock()
+			return beads.Bead{}, errors.New("backend read failed")
+		}
+	}
+	s.mu.Unlock()
+	return s.MemStore.Get(id)
+}
+
+func (s *t2FaultyConfirmStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	s.mu.Lock()
+	if id == s.failBatchID {
+		s.failBatchCalls++
+		s.mu.Unlock()
+		return errors.New("metadata batch write refused")
+	}
+	s.mu.Unlock()
+	return s.MemStore.SetMetadataBatch(id, kvs)
+}
+
+func TestT2Opus8Codex12StoreErrorsSurfacedOnConfirmReadAndWrites(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-errs"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "50ms"},
+		Agents:    []config.Agent{{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)}},
+	}
+
+	t.Run("mid_wait_ticket_get_error_surfaced_with_bead_id", func(t *testing.T) {
+		mem := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "t-err", Title: "work", Type: "task", Status: "open"},
+			makeDispatchSessionBead("sess-a", "rig/worker-a", "active", nil),
+		}, nil)
+		// Let pre-route and sling.DoSling read t-err cleanly, then fail post-route reads.
+		fs := &t2FaultyConfirmStore{MemStore: mem, failGetID: "t-err", failGetAfter: 4}
+		deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, fs)
+		code := doSling(testOpts(cfg.Agents[0], "t-err"), deps, fs, stdout, stderr)
+		if code != 3 {
+			t.Fatalf("exit = %d, want 3; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		combined := stdout.String() + "\n" + stderr.String()
+		if !strings.Contains(combined, "t-err") || !strings.Contains(combined, "backend read failed") {
+			t.Fatalf("mid-wait Get error swallowed or empty bead printed; stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("stamp_and_wake_write_errors_surfaced_with_ids", func(t *testing.T) {
+		defer setSlingConfirmFlags(false, true)()
+		mem := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "t-stamp", Title: "work", Type: "task", Status: "open"},
+			makeDispatchSessionBead("sess-a", "rig/worker-a", "asleep", nil),
+		}, nil)
+		fs := &t2FaultyConfirmStore{MemStore: mem, failBatchID: "t-stamp"}
+		deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, fs)
+		_ = doSling(testOpts(cfg.Agents[0], "t-stamp"), deps, fs, stdout, stderr)
+		if !strings.Contains(stderr.String(), "t-stamp") || !strings.Contains(stderr.String(), "metadata batch write refused") {
+			t.Fatalf("failed dispatch stamp write not reported on stderr: stderr=%q stdout=%q", stderr.String(), stdout.String())
+		}
+	})
+}
+
+func TestT2Opus9WaitPollIntervalAtLeastTwoSeconds(t *testing.T) {
+	got := slingConfirmPollInterval(3 * time.Minute)
+	if got < 2*time.Second || got > 5*time.Second {
+		t.Fatalf("slingConfirmPollInterval(3m) = %v, want between 2s and 5s", got)
+	}
+	if short := slingConfirmPollInterval(100 * time.Millisecond); short != 25*time.Millisecond {
+		t.Fatalf("slingConfirmPollInterval(100ms) = %v, want 25ms (bound/4 preserved for short bounds)", short)
+	}
+}
+
+func TestT2Opus11Codex4PokeFailureStillRecordsDurableWake(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return errors.New("controller socket refused") })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-poke"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "100ms"},
+		Agents:    []config.Agent{{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)}},
+	}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "t-poke", Title: "work", Type: "task", Status: "open"},
+		makeDispatchSessionBead("sess-asleep", "rig/worker-a", "asleep", nil),
+	}, nil)
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+	code := doSling(testOpts(cfg.Agents[0], "t-poke"), deps, store, stdout, stderr)
+	if code != 3 {
+		t.Fatalf("poke failure exit = %d, want 3; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "controller did not answer the poke") {
+		t.Fatalf("stdout = %q, want controller poke diagnostic", stdout.String())
+	}
+	sess, _ := store.Get("sess-asleep")
+	if sess.Metadata["wake_request"] != "explicit" {
+		t.Fatalf("durable wake_request dropped on poke error: wake_request=%q, want explicit", sess.Metadata["wake_request"])
+	}
+}
+
+func TestT2Codex2BaseDomainRefusalsPrecedeConfirmNotReady(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-order", Prefix: "hq"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "100ms"},
+		Rigs: []config.Rig{
+			{Name: "alpha", Prefix: "al", Path: "/tmp/alpha"},
+			{Name: "beta", Prefix: "be", Path: "/tmp/beta"},
+		},
+		Agents: []config.Agent{
+			{Name: "worker-b", Dir: "beta", MaxActiveSessions: intPtr(1)},
+		},
+	}
+
+	t.Run("cross_rig_refusal_wins_over_hold_label", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "al-1", Title: "alpha held bead", Type: "task", Status: "open", Labels: []string{"hold:external"}},
+		}, nil)
+		deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+		code := doSling(testOpts(cfg.Agents[0], "al-1"), deps, store, stdout, stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "refusing cross-rig route") {
+			t.Fatalf("cross-rig + hold exit=%d stderr=%q stdout=%q, want exit 1 cross-rig refusal", code, stderr.String(), stdout.String())
+		}
+	})
+
+	t.Run("scheduled_deferral_reassign_error_wins_over_not_ready", func(t *testing.T) {
+		future := time.Now().UTC().Add(2 * time.Hour)
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "be-1", Title: "scheduled", Type: "task", Status: "deferred", DeferUntil: &future, Assignee: "old"},
+		}, nil)
+		deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+		deps.StoreRef = "rig:beta"
+		opts := testOpts(cfg.Agents[0], "be-1")
+		opts.Reassign = true
+		code := doSling(opts, deps, store, stdout, stderr)
+		if code != 1 || !strings.Contains(stderr.String(), "clear the scheduled deferral before reassignment") {
+			t.Fatalf("scheduled reassign exit=%d stderr=%q stdout=%q, want exit 1 scheduled deferral refusal", code, stderr.String(), stdout.String())
+		}
+	})
+}
+
+func TestT2Codex5PoolSlotCanonicalIdentityAndRigLocalSessionFallback(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-pool-id"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "60ms"},
+		Agents: []config.Agent{
+			{Name: "worker", Dir: "rig", MaxActiveSessions: intPtr(2)},
+		},
+	}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "t-slot", Title: "work", Type: "task", Status: "open"},
+		makeDispatchSessionBead("sess-pool-sleep", "rig/worker", "asleep", nil),
+	}, nil)
+	// Pool slot target "rig/worker-2" with PoolName="rig/worker".
+	slotTarget := config.Agent{
+		Name:              "worker-2",
+		Dir:               "rig",
+		PoolName:          "rig/worker",
+		MaxActiveSessions: intPtr(2),
+	}
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+	defer setSlingConfirmFlags(false, true)()
+	code := doSling(testOpts(slotTarget, "t-slot"), deps, store, stdout, stderr)
+	if code != 0 {
+		t.Fatalf("pool slot sling exit = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	sess, _ := store.Get("sess-pool-sleep")
+	if sess.Metadata["wake_request"] != "explicit" {
+		t.Fatalf("pool slot sling missed canonical template rig/worker sleeper: wake_request=%q stdout=%q", sess.Metadata["wake_request"], stdout.String())
+	}
+}
+
+func TestT2Codex7ControllerStepGCBeadIDAndCrossRigClaim(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-step"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "2s"},
+		Agents:    []config.Agent{{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)}},
+	}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{
+			ID:     "step-check-1",
+			Title:  "ralph check step",
+			Type:   "task",
+			Status: "in_progress",
+			Metadata: map[string]string{
+				beadmeta.RootBeadIDMetadataKey: "wf-1",
+				beadmeta.StepIDMetadataKey:     "check",
+			},
+		},
+		{ID: "t-child", Title: "work", Type: "task", Status: "open"},
+		makeDispatchSessionBead("sess-a", "rig/worker-a", "asleep", nil),
+	}, nil)
+
+	t.Setenv("GC_BEAD_ID", "step-check-1")
+	t.Setenv("GC_SESSION_ID", "")
+	t.Setenv("GC_ORDER_OUTCOME_FILE", "")
+
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+	start := time.Now()
+	code := doSling(testOpts(cfg.Agents[0], "t-child"), deps, store, stdout, stderr)
+	if code != 0 || time.Since(start) > time.Second {
+		t.Fatalf("GC_BEAD_ID workflow step waited or failed: exit=%d elapsed=%v stdout=%q", code, time.Since(start), stdout.String())
+	}
+}
+
+func TestT2Codex8BdReopenOutputFlagParsing(t *testing.T) {
+	cases := []struct {
+		name         string
+		args         []string
+		wantSuppress bool
+	}{
+		{name: "format_equals_json", args: []string{"reopen", "t-1", "--format=json"}, wantSuppress: true},
+		{name: "format_space_json", args: []string{"reopen", "t-1", "--format", "json"}, wantSuppress: true},
+		{name: "quiet_short", args: []string{"reopen", "-q", "t-1"}, wantSuppress: true},
+		{name: "quiet_long", args: []string{"reopen", "--quiet", "t-1"}, wantSuppress: true},
+		{name: "json_false_shows_reminder", args: []string{"reopen", "--json=false", "t-1"}, wantSuppress: false},
+		{name: "quiet_false_shows_reminder", args: []string{"reopen", "--quiet=false", "t-1"}, wantSuppress: false},
+		{name: "json_then_json_false_shows", args: []string{"reopen", "--json", "--json=false", "t-1"}, wantSuppress: false},
+	}
+	cfg := &config.City{Dispatch: config.DispatchConfig{Confirm: config.DispatchConfirmOn}}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "t-1", Title: "routed", Type: "task", Status: "open", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "rig/worker-a"}},
+	}, nil)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			maybePrintBdReopenRoutedLine(0, tc.args, cfg, "", execStoreTarget{}, store, nil, &out)
+			gotSuppressed := out.Len() == 0
+			if gotSuppressed != tc.wantSuppress {
+				t.Fatalf("args=%v suppressed=%v (out=%q), want suppressed=%v", tc.args, gotSuppressed, out.String(), tc.wantSuppress)
+			}
+		})
+	}
+}
+
+func TestT2Codex9ConvoyChildHoldRefusedAndFormulaWait(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-convoy"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "100ms"},
+		Agents:    []config.Agent{{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)}},
+	}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "cv-1", Title: "convoy", Type: "convoy", Status: "open"},
+		{ID: "t-c1", Title: "held child", Type: "task", Status: "open", ParentID: "cv-1", Labels: []string{"hold:external"}},
+		{ID: "t-c2", Title: "ready child", Type: "task", Status: "open", ParentID: "cv-1"},
+	}, nil)
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+	code := doSlingBatchWithJSON(testOpts(cfg.Agents[0], "cv-1"), deps, store, false, stdout, stdout, stderr)
+	if code != 2 {
+		t.Fatalf("convoy with held child exit = %d, want 2; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	c1, _ := store.Get("t-c1")
+	c2, _ := store.Get("t-c2")
+	if c1.Metadata[beadmeta.RoutedToMetadataKey] != "" || c2.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+		t.Fatalf("convoy with held child routed children despite refusal: c1=%q c2=%q",
+			c1.Metadata[beadmeta.RoutedToMetadataKey], c2.Metadata[beadmeta.RoutedToMetadataKey])
+	}
+}
+
+func TestT2Codex10IdempotentRetryPreservesDispatchStamps(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t2-idem"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn, ClaimBound: "1m"},
+		Agents:    []config.Agent{{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)}},
+	}
+	origAt := "2026-12-10T01:00:00Z"
+	origBy := "original-actor"
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{
+			ID:     "t-idem",
+			Title:  "overdue routed",
+			Type:   "task",
+			Status: "open",
+			Metadata: map[string]string{
+				beadmeta.RoutedToMetadataKey:   "rig/worker-a",
+				beadmeta.DispatchAtMetadataKey: origAt,
+				beadmeta.DispatchByMetadataKey: origBy,
+			},
+		},
+	}, nil)
+	defer setSlingConfirmFlags(false, true)()
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+	opts := testOpts(cfg.Agents[0], "t-idem")
+	opts.NoConvoy = true
+	code := doSling(opts, deps, store, stdout, stderr)
+	if code != 0 {
+		t.Fatalf("idempotent --no-wait exit = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	got, _ := store.Get("t-idem")
+	if got.Metadata[beadmeta.DispatchAtMetadataKey] != origAt || got.Metadata[beadmeta.DispatchByMetadataKey] != origBy {
+		t.Fatalf("idempotent retry overwrote dispatch history: at=%q (want %q) by=%q (want %q)",
+			got.Metadata[beadmeta.DispatchAtMetadataKey], origAt,
+			got.Metadata[beadmeta.DispatchByMetadataKey], origBy)
+	}
+}
+
+func TestT2Codex13ExpiredBackoffContinuesWaitingAndNoPostDeadlineAccept(t *testing.T) {
+	now := time.Now().UTC()
+	expired := now.Add(-1 * time.Minute).Format(time.RFC3339)
+	b := beads.Bead{
+		ID:     "t-backoff",
+		Status: "open",
+		Metadata: map[string]string{
+			beadmeta.StartFailuresMetadataKey:     "1",
+			beadmeta.StartFailureMetadataKey:      "transient error",
+			beadmeta.StartBackoffUntilMetadataKey: expired,
+		},
+	}
+	exp := dispatchExplanation{BeadID: "t-backoff", Reason: dispatchReasonStartFailed}
+	if shouldReturnImmediatelyAfterRoute(exp, b, now.Add(30*time.Second)) {
+		t.Fatalf("expired start backoff (not parked) returned immediately instead of waiting for eligible retry")
+	}
+}
+
+func TestT2Codex14ReopenReminderHonorsDBFlagAndClassOwnedPath(t *testing.T) {
+	t.Run("db_flag_does_not_read_unrelated_guard_store", func(t *testing.T) {
+		cfg := &config.City{Dispatch: config.DispatchConfig{Confirm: config.DispatchConfirmOn}}
+		unrelatedGuard := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "t-1", Title: "wrong db row", Type: "task", Status: "open", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "rig/wrong-lane"}},
+		}, nil)
+		otherDB := filepath.Join(t.TempDir(), "other.db")
+		var out bytes.Buffer
+		maybePrintBdReopenRoutedLine(0, []string{"--db", otherDB, "reopen", "t-1"}, cfg, "", execStoreTarget{}, unrelatedGuard, nil, &out)
+		if strings.Contains(out.String(), "rig/wrong-lane") {
+			t.Fatalf("--db redirected reopen printed unrelated guardStore lane: %q", out.String())
+		}
+	})
+
+	t.Run("class_owned_reopen_prints_routed_reminder", func(t *testing.T) {
+		configureIsolatedRuntimeEnv(t)
+		t.Setenv("GC_BEADS", "file")
+		t.Setenv("GC_SESSION", "fake")
+		cityDir := t.TempDir()
+		if err := ensureScopedFileStoreLayout(cityDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensurePersistedScopeLocalFileStore(cityDir); err != nil {
+			t.Fatal(err)
+		}
+		infraDir := filepath.Join(t.TempDir(), "infra")
+		cityTOML := fmt.Sprintf(`%s
+[workspace]
+prefix = "ct"
+
+[beads]
+provider = "file"
+
+[dispatch]
+confirm = "on"
+
+[storage.classes]
+work = "work"
+graph = "infra"
+sessions = "infra"
+messaging = "infra"
+orders = "infra"
+nudges = "infra"
+
+[storage.bindings.infra]
+provider = %q
+path = %q
+`, builtinImportsTOML("core"), config.StorageProviderSQLiteBeads, infraDir)
+		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityTOML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cityDir, ".gc", "site.toml"), []byte("workspace_name = \"reopen-split\"\nworkspace_prefix = \"ct\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeBuiltinImportsLock(t, cityDir, "core")
+		t.Chdir(cityDir)
+		t.Setenv("GC_CITY", cityDir)
+		t.Setenv("GC_CITY_PATH", cityDir)
+		resetCLIStorageRoutes(t)
+		origCityFlag, origRigFlag := cityFlag, rigFlag
+		cityFlag, rigFlag = cityDir, ""
+		t.Cleanup(func() { cityFlag, rigFlag = origCityFlag, origRigFlag })
+
+		stubInfraControllerPing(t, 0)
+		cfgLoaded, err := loadCityConfigWithoutBuiltinPackRefresh(cityDir, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var migLog bytes.Buffer
+		if rep := migrateInfraClasses(t, cityDir, cfgLoaded, &migLog); rep.Outcome != infraMigrationConverged {
+			t.Fatalf("migrateInfraClasses: %s %s", rep.Outcome, migLog.String())
+		}
+		graphStore, ok := graphClassBinding(cliStorageRoutes(cityDir))
+		if !ok || graphStore == nil {
+			t.Fatal("expected graph class binding")
+		}
+		step, err := graphStore.Create(beads.Bead{
+			Title: "routed step",
+			Type:  "task",
+			Metadata: map[string]string{
+				beadmeta.RoutedToMetadataKey: "rig/worker-a",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := graphStore.Close(step.ID); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"reopen", step.ID}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("class-owned doBd reopen exit = %d, stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "still routed to rig/worker-a; not dispatched: sling it") {
+			t.Fatalf("class-owned reopen omitted reminder: stdout=%q", stdout.String())
+		}
+	})
+}
+
+func TestT2Codex15ClosedPoolSessionWarningRunsOnExit3(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_SESSION", "fake")
+	stubSlingPoke(t, func(string) error { return nil })
+
+	cityDir := t.TempDir()
+	if err := ensureScopedFileStoreLayout(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePersistedScopeLocalFileStore(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	cityTOML := `[workspace]
+name = "t2-warn-city"
+
+[dispatch]
+confirm = "on"
+claim_bound = "40ms"
+
+[[agent]]
+name = "worker"
+max_active_sessions = 1
+`
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(cityDir)
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", cityDir)
+	origCityFlag := cityFlag
+	cityFlag = cityDir
+	t.Cleanup(func() { cityFlag = origCityFlag })
+
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = closeBeadStoreHandle(store) }()
+
+	holder, err := store.Create(beads.Bead{
+		Type:   sessionpkg.BeadType,
+		Labels: []string{sessionpkg.LabelSession},
+		Metadata: map[string]string{
+			"session_name":          "worker",
+			"session_origin":        "unknown",
+			"session_name_explicit": "true",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(holder.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := cmdSling([]string{"worker", "ship feature"}, false, false, false, "", nil, "", true, false, false, "", false, false, false, "", "", &stdout, &stderr)
+	if code != 3 {
+		t.Fatalf("cmdSling exit = %d, want 3 (routed, unclaimed); stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	want := fmt.Sprintf("warning: pool \"worker\" cannot create its next session: name \"worker\" is held by closed session bead %s", holder.ID)
+	if !strings.Contains(stderr.String(), want) {
+		t.Fatalf("closed pool session reservation warning suppressed on exit 3: stderr=%q", stderr.String())
+	}
 }

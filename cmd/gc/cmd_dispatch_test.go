@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -33,6 +35,7 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 		"gc.dispatch_at",
 		"gc.dispatch_by",
 		"gc.comments_shown",
+		"gc.comments_shown_session",
 		"gc.comments_notified",
 		"mail.notify",
 		"mail.reader_ticket",
@@ -49,6 +52,7 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 		"mail.returned_reason",
 		"mail.returned_to",
 		"mail.is_return",
+		"mail.recovery_key",
 	}
 	forbiddenEventTypes := map[string]bool{
 		"mail.acked":       true,
@@ -238,6 +242,7 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 		}{
 			{args: []string{"reopen", "t-1"}, wantOut: "bd:reopen t-1\n", wantCode: 0},
 			{args: []string{"close", "t-1"}, wantOut: "bd:close t-1\n", wantCode: 0},
+			{args: []string{"done", "t-1"}, wantOut: "bd:done t-1\n", wantCode: 0},
 			{args: []string{"comments", "add", "t-1", "note"}, wantOut: "bd:comments add t-1 note\n", wantCode: 0},
 		}
 		for _, tc := range cases {
@@ -863,6 +868,15 @@ echo "bd:$*"
 	t.Run("sling with switch off and no lane groups preserves exact base bytes and errors", func(t *testing.T) {
 		f := setupSlingGroupTestCity(t, false, false, false, "")
 		bead := f.createTask(t, "plain switch-off bead", "open", "", nil)
+		beadJSON := f.createTask(t, "json switch-off bead", "open", "", nil)
+
+		gitCalls := 0
+		prevList := slingGroupListWorktrees
+		slingGroupListWorktrees = func(string) ([]git.Worktree, error) {
+			gitCalls++
+			return nil, nil
+		}
+		t.Cleanup(func() { slingGroupListWorktrees = prevList })
 
 		// Known target prints exact base bytes and writes no dispatch metadata or artifacts.
 		var stdout, stderr bytes.Buffer
@@ -877,6 +891,17 @@ echo "bd:$*"
 			t.Fatalf("cmdSling stderr = %q, want empty", stderr.String())
 		}
 
+		// JSON sling with switch off and no groups emits single-line JSON without claim object.
+		stdout.Reset()
+		stderr.Reset()
+		code = cmdSlingWithJSON([]string{"rig/worker-a", beadJSON.ID}, false, false, false, "", nil, "", true, false, false, "", true, false, false, "", "", true, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("cmdSlingWithJSON(rig/worker-a, %s) exit = %d, want 0; stderr=%q", beadJSON.ID, code, stderr.String())
+		}
+		if strings.Contains(stdout.String(), `"claim"`) {
+			t.Fatalf("switch-off no-group sling JSON gained claim field: %s", stdout.String())
+		}
+
 		// Unknown target (not an agent, and no [[lane_group]] declared) prints exact base agentNotFoundMsg and exit 1.
 		stdout.Reset()
 		stderr.Reset()
@@ -887,8 +912,15 @@ echo "bd:$*"
 		if stdout.Len() != 0 {
 			t.Fatalf("unknown target stdout = %q, want empty", stdout.String())
 		}
-		if got := stderr.String(); !strings.Contains(got, `gc sling: agent "builders" not found in city.toml`) {
-			t.Fatalf("unknown target stderr = %q, want agent not found message", got)
+		cfg, err := loadCityConfig(f.cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := stderr.String(), agentNotFoundMsg("gc sling", "builders", cfg)+"\n"; got != want {
+			t.Fatalf("unknown target stderr = %q, want exact %q", got, want)
+		}
+		if gitCalls != 0 {
+			t.Fatalf("no-group switch-off sling ran %d git calls, want 0", gitCalls)
 		}
 
 		rigStoreCheck, err := openStoreAtForCity(f.rigDir, f.cityDir)
@@ -902,6 +934,43 @@ echo "bd:$*"
 				t.Errorf("switch-off emitted forbidden event %q", ev.Type)
 			}
 		}
+	})
+
+	t.Run("config show json omits Dispatch and LaneGroups with switch off and no groups", func(t *testing.T) {
+		f := setupSlingGroupTestCity(t, false, false, false, "")
+		var stdout, stderr bytes.Buffer
+		code := doConfigShow(false, false, true, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("doConfigShow --json exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &doc); err != nil {
+			t.Fatalf("json.Unmarshal(config show --json): %v", err)
+		}
+		if cfgObj, ok := doc["config"].(map[string]any); ok {
+			doc = cfgObj
+		}
+		for _, forbidden := range []string{"Dispatch", "dispatch", "LaneGroups", "lane_groups"} {
+			if _, present := doc[forbidden]; present {
+				t.Fatalf("gc config show --json emitted %q when [dispatch] and [[lane_group]] are absent:\n%s", forbidden, stdout.String())
+			}
+		}
+		assertNoDispatchArtifacts(t, f.cityDir, nil, nil)
+	})
+
+	t.Run("disabled dispatch tick writes zero files and no events.jsonl", func(t *testing.T) {
+		f := setupSlingGroupTestCity(t, false, false, false, "")
+		var stdout, stderr bytes.Buffer
+		if code := cmdDispatchTick(&stdout, &stderr); code != 0 {
+			t.Fatalf("disabled cmdDispatchTick exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("disabled cmdDispatchTick output = (%q, %q), want empty", stdout.String(), stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(f.cityDir, ".gc", "events.jsonl")); !os.IsNotExist(err) {
+			t.Fatalf("disabled cmdDispatchTick created .gc/events.jsonl (err=%v)", err)
+		}
+		assertNoDispatchArtifacts(t, f.cityDir, nil, nil)
 	})
 }
 
@@ -955,4 +1024,85 @@ func TestDispatchCommandRegisteredAndTickRespectsSwitch(t *testing.T) {
 			t.Fatalf(".gc/dispatch should not exist when [dispatch] confirm is absent (stat err=%v)", err)
 		}
 	})
+}
+
+func TestT1Codex16DisabledTickWritesNoFilesOrShims(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_SESSION", "fake")
+
+	cityDir := t.TempDir()
+	if err := ensureScopedFileStoreLayout(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePersistedScopeLocalFileStore(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	// Do NOT import builtin packs into .gc/system/packs so ensureBuiltinPacksForConfigLoad
+	// would materialize builtin packs/bd shim if called on the disabled tick path!
+	cityTOML := "[workspace]\nname = \"tick-ro\"\nprefix = \"ct\"\n\n[beads]\nprovider = \"file\"\n\n[[agent]]\nname = \"worker-a\"\nmax_active_sessions = 1\n"
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityDir, ".gc", "site.toml"), []byte("workspace_name = \"tick-ro\"\nworkspace_prefix = \"ct\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshotTree := func(root string) map[string]int64 {
+		snap := make(map[string]int64)
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, p)
+			if d.IsDir() {
+				snap[rel+"/"] = -1
+			} else if info, statErr := d.Info(); statErr == nil {
+				snap[rel] = info.Size()
+			}
+			return nil
+		})
+		return snap
+	}
+
+	before := snapshotTree(cityDir)
+
+	t.Chdir(cityDir)
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", cityDir)
+	origCityFlag := cityFlag
+	cityFlag = cityDir
+	t.Cleanup(func() { cityFlag = origCityFlag })
+
+	var out, errBuf bytes.Buffer
+	if code := cmdDispatchTick(&out, &errBuf); code != 0 {
+		t.Fatalf("cmdDispatchTick exit = %d, stderr=%q", code, errBuf.String())
+	}
+	afterTick := snapshotTree(cityDir)
+	if !reflect.DeepEqual(before, afterTick) {
+		var added []string
+		for k := range afterTick {
+			if _, ok := before[k]; !ok {
+				added = append(added, k)
+			}
+		}
+		t.Fatalf("disabled gc dispatch tick wrote files: added=%v", added)
+	}
+
+	// Read-only gc dispatch status must also never create .gc/events.jsonl or builtin shims.
+	out.Reset()
+	errBuf.Reset()
+	if code := cmdDispatchStatus(&out, &errBuf); code != 0 {
+		t.Fatalf("cmdDispatchStatus exit = %d, stderr=%q", code, errBuf.String())
+	}
+	afterStatus := snapshotTree(cityDir)
+	if !reflect.DeepEqual(before, afterStatus) {
+		var added []string
+		for k := range afterStatus {
+			if _, ok := before[k]; !ok {
+				added = append(added, k)
+			}
+		}
+		t.Fatalf("read-only gc dispatch status wrote files: added=%v", added)
+	}
 }

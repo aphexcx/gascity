@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 )
 
@@ -279,4 +283,178 @@ func TestMailSentUnackedListsOnlyWaitingMail(t *testing.T) {
 		t.Fatalf("gc mail sent --unacked mutated %s: err=%v bead=%+v", mWaiting.ID, err, b)
 	}
 	_ = beads.ListQuery{}
+}
+
+type tierCheckingMailStore struct {
+	*beads.MemStore
+	sawList      bool
+	lastTierMode beads.TierMode
+}
+
+func (s *tierCheckingMailStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.sawList = true
+	s.lastTierMode = q.TierMode
+	if q.TierMode != beads.FederatedReadTier {
+		// Mimic a split messaging store where default persistent tier excludes Ephemeral=true messages.
+		all, err := s.MemStore.List(q)
+		if err != nil {
+			return nil, err
+		}
+		var out []beads.Bead
+		for _, b := range all {
+			if !b.Ephemeral {
+				out = append(out, b)
+			}
+		}
+		return out, nil
+	}
+	return s.MemStore.List(q)
+}
+
+func TestT3Codex11MailSentIncludesEphemeralRowsViaFederatedReadTier(t *testing.T) {
+	mem := beads.NewMemStore()
+	mp := beadmail.New(mem)
+	sentMsg, err := mp.Send("mayor", "worker", "ephemeral msg", "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &tierCheckingMailStore{MemStore: mem}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t3-codex11"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+	}
+	var stdout, stderr bytes.Buffer
+	code := runMailSent(dispatchScanOptions{
+		Cfg:          cfg,
+		MailStore:    wrapped,
+		SessionStore: mem,
+	}, false, "mayor", false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("runMailSent exit=%d stderr=%q", code, stderr.String())
+	}
+	if wrapped.lastTierMode != beads.FederatedReadTier {
+		t.Fatalf("runMailSent TierMode = %v, want %v", wrapped.lastTierMode, beads.FederatedReadTier)
+	}
+	if !strings.Contains(stdout.String(), sentMsg.ID) {
+		t.Fatalf("runMailSent omitted ephemeral message %s; stdout=%q", sentMsg.ID, stdout.String())
+	}
+}
+
+func TestT3Codex15MailStatusDoesNotPanicOnTimestampOnlyAckWithNoAttempts(t *testing.T) {
+	now := time.Date(2026, 12, 10, 4, 0, 30, 0, time.UTC)
+	b := beads.Bead{
+		ID:        "m-ts-only",
+		Type:      "message",
+		Status:    "open",
+		From:      "mayor",
+		Assignee:  "worker",
+		CreatedAt: now.Add(-30 * time.Second),
+		Metadata: map[string]string{
+			"mail.notify":  "true",
+			"mail.sent_at": now.Add(-30 * time.Second).Format(time.RFC3339),
+			"mail.ack_at":  now.Add(-10 * time.Second).Format(time.RFC3339),
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("computeMailDeliveryStatus panicked on timestamp-only ack with empty attempts: %v", r)
+		}
+	}()
+	res := computeMailDeliveryStatus(b, nil, &config.City{Dispatch: config.DispatchConfig{Confirm: config.DispatchConfirmOn}}, nil, now)
+	if res.State != mailStateInFlight {
+		t.Fatalf("state = %q, want in_flight", res.State)
+	}
+}
+
+type failingSessionListStore struct {
+	*beads.MemStore
+}
+
+func (s *failingSessionListStore) List(_ beads.ListQuery) ([]beads.Bead, error) {
+	return nil, errors.New("session store list unavailable")
+}
+
+func TestT3Codex21MailStatusRejectsNonMessageAndPropagatesSessionListError(t *testing.T) {
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t3-codex21"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+	}
+	t.Run("rejects_work_bead_in_mail_status", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "t-work", Title: "not a message", Type: "task", Status: "open"},
+		}, nil)
+		var stdout, stderr bytes.Buffer
+		code := runMailStatus(dispatchScanOptions{
+			Cfg:          cfg,
+			MailStore:    store,
+			SessionStore: store,
+		}, "t-work", false, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("gc mail status accepted work bead t-work (exit 0); stdout=%q", stdout.String())
+		}
+	})
+
+	t.Run("propagates_session_list_error_in_status_and_sent", func(t *testing.T) {
+		mailStore := beads.NewMemStore()
+		mp := beadmail.New(mailStore)
+		m, err := mp.Send("mayor", "worker", "hi", "body")
+		if err != nil {
+			t.Fatal(err)
+		}
+		badSess := &failingSessionListStore{MemStore: beads.NewMemStore()}
+		var stdout, stderr bytes.Buffer
+		if code := runMailStatus(dispatchScanOptions{
+			Cfg:          cfg,
+			MailStore:    mailStore,
+			SessionStore: badSess,
+		}, m.ID, false, &stdout, &stderr); code == 0 {
+			t.Fatalf("runMailStatus ignored session list error; stdout=%q", stdout.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runMailSent(dispatchScanOptions{
+			Cfg:          cfg,
+			MailStore:    mailStore,
+			SessionStore: badSess,
+		}, false, "mayor", false, &stdout, &stderr); code == 0 {
+			t.Fatalf("runMailSent ignored session list error; stdout=%q", stdout.String())
+		}
+	})
+}
+
+func TestT3Opus4Codex22ReadOnlyVerbsCreateNoEventsFileAndTickHelpAccurate(t *testing.T) {
+	cityPath, store := setupMailAckTestCity(t, true, "mayor", "worker")
+	mp := beadmail.New(store)
+	m, err := mp.Send("mayor", "worker", "check", "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsPath := filepath.Join(cityPath, ".gc", "events.jsonl")
+	_ = os.Remove(eventsPath)
+
+	for _, args := range [][]string{
+		{"dispatch", "status"},
+		{"mail", "status", m.ID},
+		{"mail", "sent", "--from", "mayor"},
+	} {
+		var stdout, stderr bytes.Buffer
+		root := newRootCmd(&stdout, &stderr)
+		root.SetArgs(args)
+		if err := root.Execute(); err != nil {
+			t.Fatalf("gc %v failed: %v; stderr=%q", args, err, stderr.String())
+		}
+		if _, err := os.Stat(eventsPath); !os.IsNotExist(err) {
+			t.Fatalf("read-only command gc %v created %s", args, eventsPath)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	root := newRootCmd(&stdout, &stderr)
+	root.SetArgs([]string{"dispatch", "tick", "--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("gc dispatch tick --help failed: %v", err)
+	}
+	if strings.Contains(strings.ToLower(stdout.String()), "read-only") {
+		t.Fatalf("gc dispatch tick --help still calls tick read-only:\n%s", stdout.String())
+	}
 }

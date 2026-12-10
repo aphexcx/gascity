@@ -635,6 +635,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// cwd) is resolved inside resolveBdScopeTarget and deliberately does not
 	// travel — see refuseRigScopedClassOwnedTarget.
 	if code, handled := maybeRouteBdByIDWithConfig(cityPath, cfg, rigName, bdArgs, stdout, stderr); handled {
+		maybePrintBdByIDReopenRoutedLine(code, bdArgs, cfg, cityPath, stdout)
 		return code
 	}
 	if id, expectedAssignee, ok, err := parseBdReleaseIfCurrentArgs(bdArgs); ok || err != nil {
@@ -752,6 +753,9 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	// store/beads the write-ID guard above already opened and read, and the
 	// config the caller already loaded.
 	if runWorkRecordCloseGate(bdArgs, target.ScopeRoot, cityPath, cfg, guardStore, guardBeads, stderr) {
+		return 1
+	}
+	if runUnseenCommentCloseGateForExtraCloseVerbs(bdArgs, target.ScopeRoot, cityPath, cfg, guardStore, guardBeads, stderr) {
 		return 1
 	}
 

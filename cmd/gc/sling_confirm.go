@@ -1,18 +1,25 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/agentutil"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sling"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 const dispatchByMetadataKey = beadmeta.DispatchByMetadataKey
@@ -104,11 +111,74 @@ func slingConfirmActive(cfg *config.City) bool {
 	return cfg != nil && cfg.Dispatch.ConfirmEnabled()
 }
 
+func slingConfirmCanonicalTarget(cfg *config.City, target config.Agent) string {
+	route := strings.TrimSpace(agentutil.RoutedToIdentity(&target))
+	if cfg != nil && route != "" {
+		if norm := strings.TrimSpace(agentutil.NormalizePoolRouteTarget(cfg, route)); norm != "" {
+			return norm
+		}
+	}
+	if route != "" {
+		return route
+	}
+	return strings.TrimSpace(target.QualifiedName())
+}
+
+func emitSlingNotSlungRefusal(
+	exp dispatchExplanation,
+	jsonOutput bool,
+	humanStdout, jsonStdout, stderr io.Writer,
+) int {
+	if jsonOutput {
+		code := string(exp.Reason)
+		if code == "" {
+			code = "not_slung"
+		}
+		return writeJSONError(jsonStdout, stderr, code, exp.Line, 2)
+	}
+	fmt.Fprintln(humanStdout, exp.Line) //nolint:errcheck // best-effort stdout
+	return 2
+}
+
+func slingBaseDomainWouldRefuse(opts slingOpts, deps slingDeps, bead beads.Bead, now time.Time) bool {
+	if opts.ScopeKind != "" && !opts.IsFormula && opts.OnFormula == "" &&
+		(opts.NoFormula || opts.Target.EffectiveDefaultSlingFormula() == "") {
+		return true
+	}
+	if deps.Store == nil {
+		return true
+	}
+	if !opts.Force && sling.CrossRigRouteError(bead.ID, opts.Target, deps.Cfg) != nil {
+		return true
+	}
+	if sling.DetectCycle(bead.ID, deps.Store) != nil {
+		return true
+	}
+	if opts.Reassign && bead.Status == "deferred" && bead.DeferUntil != nil && now.Before(*bead.DeferUntil) {
+		return true
+	}
+	return false
+}
+
+func listSlingConfirmConvoyChildren(querier BeadQuerier, store beads.Store, convoyID string) []beads.Bead {
+	if cq, ok := querier.(BeadChildQuerier); ok && cq != nil {
+		if children, err := cq.List(beads.ListQuery{ParentID: convoyID, IncludeClosed: false}); err == nil {
+			return children
+		}
+	}
+	if store != nil {
+		if children, err := store.List(beads.ListQuery{ParentID: convoyID, IncludeClosed: false}); err == nil {
+			return children
+		}
+	}
+	return nil
+}
+
 // slingConfirmPreRoute inspects the bead and target lane through explainDispatch
 // before routing when [dispatch] confirm = "on". When the ticket is not ready
 // (blocked/deferred/hold-labeled without --force) or already assigned to a
 // holder (without --reassign), it writes nothing (no route, convoy, or stamp),
-// prints explain's "not slung" line (or JSON), and stops the sling with exit 2.
+// prints explain's "not slung" line (or JSON error), and stops the sling with exit 2.
 func slingConfirmPreRoute(
 	opts slingOpts,
 	deps slingDeps,
@@ -116,7 +186,21 @@ func slingConfirmPreRoute(
 	jsonOutput bool,
 	humanStdout, jsonStdout, stderr io.Writer,
 ) (slingConfirmPreState, int, bool) {
-	if !slingConfirmActive(deps.Cfg) || opts.DryRun || opts.IsFormula {
+	if !slingConfirmActive(deps.Cfg) || opts.DryRun {
+		return slingConfirmPreState{}, 0, false
+	}
+	flags := currentSlingConfirmFlags()
+	if opts.IsFormula {
+		if flags.wait {
+			refusal := dispatchExplanation{
+				BeadID:   strings.TrimSpace(opts.BeadOrFormula),
+				Target:   slingConfirmCanonicalTarget(deps.Cfg, opts.Target),
+				Reason:   dispatchReasonNotReady,
+				Line:     fmt.Sprintf("not slung: --wait is not supported with --formula %s; use --no-wait or sling the materialized bead", strings.TrimSpace(opts.BeadOrFormula)),
+				ExitCode: 2,
+			}
+			return slingConfirmPreState{}, emitSlingNotSlungRefusal(refusal, jsonOutput, humanStdout, jsonStdout, stderr), true
+		}
 		return slingConfirmPreState{}, 0, false
 	}
 	beadID := strings.TrimSpace(opts.BeadOrFormula)
@@ -128,12 +212,8 @@ func slingConfirmPreRoute(
 		// Let internal/sling produce its normal missing-bead or validation error.
 		return slingConfirmPreState{}, 0, false
 	}
-	if bead.Type == "convoy" || bead.Type == "epic" {
-		// Batch containers expand to children; keep batch flow intact.
-		return slingConfirmPreState{}, 0, false
-	}
 
-	target := opts.Target.QualifiedName()
+	target := slingConfirmCanonicalTarget(deps.Cfg, opts.Target)
 	sessStore, closeSess := slingConfirmSessionStore(deps)
 	defer closeSess()
 
@@ -142,14 +222,59 @@ func slingConfirmPreRoute(
 	if rigName, rigStore, ok := slingConfirmRigScope(deps); ok {
 		rigStores = map[string]beads.Store{rigName: rigStore}
 	}
+	sessions, sessionOwners, _, _ := collectDispatchSessions(sessStore, slingConfirmFallbackSessionStores(deps, sessStore))
+
+	if bead.Type == "epic" {
+		// Let internal/sling emit its normal epic refusal.
+		return slingConfirmPreState{}, 0, false
+	}
+	if bead.Type == "convoy" {
+		// Apply hold/readiness/assignment checks to every open child before
+		// convoy expansion routes anything.
+		children := listSlingConfirmConvoyChildren(querier, deps.Store, bead.ID)
+		for _, child := range children {
+			if child.Status == "closed" {
+				continue
+			}
+			if slingBaseDomainWouldRefuse(opts, deps, child, now) {
+				return slingConfirmPreState{}, 0, false
+			}
+			childExp := explainDispatch(dispatchExplainInput{
+				Bead:           child,
+				Now:            now,
+				Cfg:            deps.Cfg,
+				CityPath:       deps.CityPath,
+				SessionStore:   sessStore,
+				SessionStores:  sessionOwners,
+				WorkStore:      deps.Store,
+				RigStores:      rigStores,
+				Sessions:       sessions,
+				TargetOverride: target,
+				Force:          opts.Force,
+				Reassign:       opts.Reassign,
+			})
+			if (childExp.Reason == dispatchReasonNotReady && !opts.Force) ||
+				(childExp.Reason == dispatchReasonAssigned && !opts.Reassign) {
+				return slingConfirmPreState{}, emitSlingNotSlungRefusal(childExp, jsonOutput, humanStdout, jsonStdout, stderr), true
+			}
+		}
+		return slingConfirmPreState{}, 0, false
+	}
+
+	if slingBaseDomainWouldRefuse(opts, deps, bead, now) {
+		return slingConfirmPreState{}, 0, false
+	}
+
 	preExp := explainDispatch(dispatchExplainInput{
 		Bead:           bead,
 		Now:            now,
 		Cfg:            deps.Cfg,
 		CityPath:       deps.CityPath,
 		SessionStore:   sessStore,
+		SessionStores:  sessionOwners,
 		WorkStore:      deps.Store,
 		RigStores:      rigStores,
+		Sessions:       sessions,
 		TargetOverride: target,
 		Force:          opts.Force,
 		Reassign:       opts.Reassign,
@@ -157,29 +282,9 @@ func slingConfirmPreRoute(
 
 	if (preExp.Reason == dispatchReasonNotReady && !opts.Force) ||
 		(preExp.Reason == dispatchReasonAssigned && !opts.Reassign) {
-		if jsonOutput {
-			payload := slingJSONResult{
-				SchemaVersion: "1",
-				Success:       false,
-				Target:        target,
-				Method:        "bead",
-				BeadID:        bead.ID,
-				Routed:        false,
-				Queued:        false,
-				DryRun:        false,
-				Claim:         slingJSONClaimFromExplanation(preExp),
-			}
-			if err := writeCLIJSONLine(jsonStdout, payload); err != nil {
-				fmt.Fprintf(stderr, "gc sling: %v\n", err) //nolint:errcheck // best-effort stderr
-				return slingConfirmPreState{}, 1, true
-			}
-			return slingConfirmPreState{}, 2, true
-		}
-		fmt.Fprintln(humanStdout, preExp.Line) //nolint:errcheck // best-effort stdout
-		return slingConfirmPreState{}, 2, true
+		return slingConfirmPreState{}, emitSlingNotSlungRefusal(preExp, jsonOutput, humanStdout, jsonStdout, stderr), true
 	}
 
-	flags := currentSlingConfirmFlags()
 	return slingConfirmPreState{
 		active:          true,
 		waitFlag:        flags.wait,
@@ -206,7 +311,7 @@ func slingConfirmAfterRoute(
 	dashboardURL string,
 	humanStdout, jsonStdout, stderr io.Writer,
 ) (int, bool) {
-	groupCtx := currentSlingGroupResolution()
+	groupCtx := consumeSlingGroupResolution()
 	if !pre.active {
 		if !groupCtx.active || result.DryRun || len(result.Children) > 0 || result.WorkflowID != "" {
 			return 0, false
@@ -248,13 +353,20 @@ func slingConfirmAfterRoute(
 	if beadID == "" {
 		beadID = pre.beadID
 	}
-	target := strings.TrimSpace(result.Target)
+	target := pre.target
 	if target == "" {
-		target = pre.target
+		target = slingConfirmCanonicalTarget(deps.Cfg, opts.Target)
+	}
+	if target == "" {
+		target = strings.TrimSpace(result.Target)
 	}
 
 	dispatchedAt := time.Now().UTC()
-	stampDispatchMetadata(deps.Store, beadID, dispatchedAt)
+	if !result.Idempotent {
+		if err := stampDispatchMetadata(deps.Store, beadID, dispatchedAt); err != nil {
+			fmt.Fprintf(stderr, "gc sling: warning: stamping dispatch metadata on %s: %v\n", beadID, err) //nolint:errcheck // best-effort stderr
+		}
+	}
 
 	sessStore, closeSess := slingConfirmSessionStore(deps)
 	defer closeSess()
@@ -267,16 +379,41 @@ func slingConfirmAfterRoute(
 	if rigName, rigStore, ok := slingConfirmRigScope(deps); ok {
 		rigStores = map[string]beads.Store{rigName: rigStore}
 	}
-	readExplain := func(now time.Time, alreadyRouted bool, poke error) (dispatchExplanation, beads.Bead) {
-		b, _ := readSlingConfirmBeadLive(deps.Store, beadID)
+	fallbackSessStores := slingConfirmFallbackSessionStores(deps, sessStore)
+	readExplain := func(now time.Time, alreadyRouted bool, poke error) (dispatchExplanation, beads.Bead, error) {
+		b, readErr := readSlingConfirmBeadLive(deps.Store, beadID)
+		if readErr != nil {
+			if poke != nil {
+				return dispatchExplanation{
+					BeadID:   beadID,
+					Target:   target,
+					Reason:   dispatchReasonControllerUnreachable,
+					Line:     fmt.Sprintf("routed; the controller did not answer the poke: %v (bead %s read error: %v)", poke, beadID, readErr),
+					ExitCode: 3,
+					Action:   "check controller",
+				}, beads.Bead{}, readErr
+			}
+			return dispatchExplanation{
+				BeadID:   beadID,
+				Target:   target,
+				Reason:   dispatchReason("store_read_error"),
+				Line:     fmt.Sprintf("not claimed: %s routed to %s, but reading claim state failed: %v", beadID, target, readErr),
+				ExitCode: 3,
+				Action:   "inspect bead store",
+			}, beads.Bead{}, readErr
+		}
+		sessions, sessionOwners, _, _ := collectDispatchSessions(sessStore, fallbackSessStores)
 		exp := explainDispatch(dispatchExplainInput{
 			Bead:            b,
 			Now:             now,
 			Cfg:             deps.Cfg,
 			CityPath:        deps.CityPath,
 			SessionStore:    sessStore,
+			SessionStores:   sessionOwners,
 			WorkStore:       deps.Store,
 			RigStores:       rigStores,
+			Sessions:        sessions,
+			ClaimCache:      make(map[string]dispatchCachedClaim),
 			TargetOverride:  target,
 			Force:           true, // already routed
 			Reassign:        true, // already routed
@@ -285,13 +422,14 @@ func slingConfirmAfterRoute(
 			AssigneeCleared: pre.assigneeCleared,
 			WakeRequested:   wakeRequested,
 		})
-		return exp, b
+		return exp, b, nil
 	}
 
 	emit := func(exp dispatchExplanation, exitCode int) int {
 		if jsonOutput {
 			payload := slingJSONFromResult(result)
 			payload.DashboardURL = dashboardURL
+			payload.Queued = exp.Queued
 			payload.Claim = slingJSONClaimFromExplanation(exp)
 			if groupCtx.active && payload.Claim != nil {
 				payload.Claim.Group = groupCtx.result.GroupName
@@ -307,11 +445,41 @@ func slingConfirmAfterRoute(
 		return exitCode
 	}
 
+	tryRequestWake := func(exp dispatchExplanation) bool {
+		if exp.Reason != dispatchReasonLaneAsleep || exp.SessionID == "" {
+			return false
+		}
+		wakeStore := sessStore
+		if sessions, owners, _, err := collectDispatchSessions(sessStore, fallbackSessStores); err == nil {
+			_ = sessions
+			if owner := owners[exp.SessionID]; owner != nil {
+				wakeStore = owner
+			}
+		}
+		if wakeStore == nil {
+			return false
+		}
+		wakeRes, err := sessionpkg.NewStore(beads.SessionStore{Store: wakeStore}).RequestWakeOnly(exp.SessionID, dispatchedAt)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc sling: warning: requesting wake for session %s (bead %s): %v\n", exp.SessionID, beadID, err) //nolint:errcheck // best-effort stderr
+			return false
+		}
+		if wakeRes.Recorded || wakeRes.AlreadyRequested {
+			wakeRequested = true
+		}
+		return wakeRes.Recorded
+	}
+
 	if pokeErr != nil {
-		if groupCtx.active && !groupCtx.result.AllBusy && !jsonOutput {
+		// Persist durable wake intent even when the controller IPC poke failed
+		// so the controller consumes the wake once it recovers.
+		if preWakeExp, _, rErr := readExplain(dispatchedAt, false, nil); rErr == nil {
+			tryRequestWake(preWakeExp)
+		}
+		if groupCtx.active && !jsonOutput {
 			fmt.Fprintln(humanStdout, groupCtx.result.Line) //nolint:errcheck // best-effort stdout
 		}
-		exp, _ := readExplain(dispatchedAt, false, pokeErr)
+		exp, _, _ := readExplain(dispatchedAt, false, pokeErr)
 		if noWaitEffective {
 			return emit(exp, 0), true
 		}
@@ -320,6 +488,17 @@ func slingConfirmAfterRoute(
 
 	if groupCtx.active {
 		if groupCtx.result.AllBusy {
+			if postExp, _, postReadErr := readExplain(dispatchedAt, pre.alreadyRouted, nil); postReadErr == nil {
+				if postExp.Reason == dispatchReasonClaimed {
+					return emit(postExp, 0), true
+				}
+				if postExp.Reason == dispatchReasonLaneAsleep && postExp.SessionID != "" {
+					recorded := tryRequestWake(postExp)
+					if recorded && !opts.SkipPoke && deps.Notify != nil {
+						deps.Notify.PokeController(deps.CityPath)
+					}
+				}
+			}
 			queuedExp := groupAllBusyExplanation(beadID, target, dispatchedAt, groupCtx.result)
 			if noWaitEffective {
 				return emit(queuedExp, 0), true
@@ -332,17 +511,14 @@ func slingConfirmAfterRoute(
 	}
 
 	// Inspect the lane state after routing to decide whether to request a wake.
-	postExp, postBead := readExplain(dispatchedAt, false, nil)
+	postExp, postBead, postReadErr := readExplain(dispatchedAt, false, nil)
 	wasAsleep := pre.wasAsleep || postExp.Reason == dispatchReasonLaneAsleep
-	if postExp.Reason == dispatchReasonLaneAsleep && postExp.SessionID != "" && sessStore != nil {
-		wakeRes, err := sessionpkg.NewStore(beads.SessionStore{Store: sessStore}).RequestWakeOnly(postExp.SessionID, dispatchedAt)
-		if err == nil && (wakeRes.Recorded || wakeRes.AlreadyRequested) {
-			wakeRequested = true
-		}
-		if err == nil && wakeRes.Recorded && !opts.SkipPoke && deps.Notify != nil {
+	if postReadErr == nil && postExp.Reason == dispatchReasonLaneAsleep && postExp.SessionID != "" {
+		recorded := tryRequestWake(postExp)
+		if recorded && !opts.SkipPoke && deps.Notify != nil {
 			deps.Notify.PokeController(deps.CityPath)
 			if pErr := slingNotifierPokeErr(deps.Notify); pErr != nil {
-				exp, _ := readExplain(time.Now().UTC(), false, pErr)
+				exp, _, _ := readExplain(time.Now().UTC(), false, pErr)
 				if noWaitEffective {
 					return emit(exp, 0), true
 				}
@@ -350,32 +526,43 @@ func slingConfirmAfterRoute(
 			}
 		}
 		// Refresh explanation after wake request so line reflects "wake requested".
-		postExp, postBead = readExplain(time.Now().UTC(), false, nil)
+		postExp, postBead, postReadErr = readExplain(time.Now().UTC(), false, nil)
 	}
 
 	// --no-wait and slings inside a workflow step return at once with the read's
 	// line and today's exit code (0).
 	alreadyRouted := result.Idempotent || pre.alreadyRouted
 	if noWaitEffective {
-		if alreadyRouted && postExp.Reason != dispatchReasonClaimed {
-			postExp, _ = readExplain(time.Now().UTC(), true, nil)
+		if postReadErr == nil && alreadyRouted && postExp.Reason != dispatchReasonClaimed {
+			postExp, _, _ = readExplain(time.Now().UTC(), true, nil)
 		}
 		return emit(decorateClaimedWithWake(postExp, wasAsleep, wakeRequested), 0), true
 	}
 
-	if postExp.Reason == dispatchReasonClaimed {
+	if postReadErr == nil && postExp.Reason == dispatchReasonClaimed {
 		return emit(decorateClaimedWithWake(postExp, wasAsleep, wakeRequested), 0), true
 	}
 
 	claimBound := deps.Cfg.Dispatch.ClaimBoundDuration()
 	deadline := dispatchedAt.Add(claimBound)
 
-	if shouldReturnImmediatelyAfterRoute(postExp, postBead, deadline) {
+	if postReadErr == nil && shouldReturnImmediatelyAfterRoute(postExp, postBead, deadline) {
 		return emit(postExp, 3), true
 	}
 
+	// Tell human callers that routing succeeded before entering the wait so a
+	// Ctrl-C / SIGINT mid-wait never leaves stdout blank.
+	if !jsonOutput {
+		fmt.Fprintf(humanStdout, "routed: %s → %s; waiting for claim\n", beadID, target) //nolint:errcheck // best-effort stdout
+	}
+
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
 	// Wait up to claim_bound for a live session to claim the ticket.
 	pollInterval := slingConfirmPollInterval(claimBound)
+	lastExp := postExp
+	lastReadErr := postReadErr
 	for {
 		now := time.Now().UTC()
 		if !now.Before(deadline) {
@@ -385,27 +572,50 @@ func slingConfirmAfterRoute(
 		if rem := deadline.Sub(now); rem < sleepFor {
 			sleepFor = rem
 		}
-		time.Sleep(sleepFor)
+		timer := time.NewTimer(sleepFor)
+		select {
+		case <-sigCtx.Done():
+			timer.Stop()
+			interruptedExp := lastExp
+			interruptedExp.Line = fmt.Sprintf("interrupted: %s was routed to %s (%s)", beadID, target, lastExp.Line)
+			return emit(interruptedExp, 130), true
+		case <-timer.C:
+		}
 
 		tickNow := time.Now().UTC()
-		exp, curBead := readExplain(tickNow, false, nil)
-		if exp.Reason == dispatchReasonClaimed {
-			return emit(decorateClaimedWithWake(exp, wasAsleep, wakeRequested), 0), true
+		exp, curBead, readErr := readExplain(tickNow, false, nil)
+		lastExp = exp
+		lastReadErr = readErr
+		if readErr == nil && exp.Reason == dispatchReasonClaimed {
+			if !claimArrivedAfterDeadline(curBead, deadline) {
+				return emit(decorateClaimedWithWake(exp, wasAsleep, wakeRequested), 0), true
+			}
+			break
 		}
-		if shouldReturnImmediatelyAfterRoute(exp, curBead, deadline) {
+		if readErr == nil && shouldReturnImmediatelyAfterRoute(exp, curBead, deadline) {
 			return emit(exp, 3), true
 		}
 	}
 
-	finalNow := time.Now().UTC()
-	finalExp, _ := readExplain(finalNow, false, nil)
-	if finalExp.Reason == dispatchReasonClaimed {
-		return emit(decorateClaimedWithWake(finalExp, wasAsleep, wakeRequested), 0), true
+	if lastReadErr != nil {
+		return emit(lastExp, 3), true
 	}
 	if alreadyRouted {
-		finalExp, _ = readExplain(finalNow, true, nil)
+		if arExp, _, arErr := readExplain(time.Now().UTC(), true, nil); arErr == nil {
+			lastExp = arExp
+		}
 	}
-	return emit(finalExp, 3), true
+	return emit(lastExp, 3), true
+}
+
+func claimArrivedAfterDeadline(b beads.Bead, deadline time.Time) bool {
+	if deadline.IsZero() {
+		return false
+	}
+	if claimedAt, ok := parseRFC3339Metadata(b.Metadata[beadmeta.ClaimedAtMetadataKey]); ok {
+		return claimedAt.After(deadline)
+	}
+	return false
 }
 
 func decorateClaimedWithWake(exp dispatchExplanation, wasAsleep, wakeRequested bool) dispatchExplanation {
@@ -422,10 +632,13 @@ func shouldReturnImmediatelyAfterRoute(exp dispatchExplanation, b beads.Bead, de
 		return true
 	case dispatchReasonStartFailed:
 		deferReason, until, deferred := workStartDeferral(b, time.Now().UTC())
-		if !deferred || deferReason == TraceReasonParked {
+		if deferReason == TraceReasonParked {
 			return true
 		}
-		return !until.IsZero() && until.After(deadline)
+		if deferred && !until.IsZero() && until.After(deadline) {
+			return true
+		}
+		return false
 	default:
 		return false
 	}
@@ -433,7 +646,7 @@ func shouldReturnImmediatelyAfterRoute(exp dispatchExplanation, b beads.Bead, de
 
 func slingConfirmPollInterval(claimBound time.Duration) time.Duration {
 	const (
-		maxPoll = 500 * time.Millisecond
+		maxPoll = 2 * time.Second
 		minPoll = 5 * time.Millisecond
 	)
 	if claimBound <= 0 {
@@ -449,15 +662,15 @@ func slingConfirmPollInterval(claimBound time.Duration) time.Duration {
 	return d
 }
 
-func stampDispatchMetadata(store beads.Store, beadID string, dispatchedAt time.Time) {
+func stampDispatchMetadata(store beads.Store, beadID string, dispatchedAt time.Time) error {
 	if store == nil || strings.TrimSpace(beadID) == "" {
-		return
+		return nil
 	}
 	meta := map[string]string{
 		dispatchAtMetadataKey: dispatchedAt.UTC().Format(time.RFC3339),
 		dispatchByMetadataKey: slingDispatchActor(),
 	}
-	_ = store.SetMetadataBatch(beadID, meta)
+	return store.SetMetadataBatch(beadID, meta)
 }
 
 func slingDispatchActor() string {
@@ -515,6 +728,19 @@ func slingConfirmSessionStore(deps slingDeps) (beads.Store, func()) {
 	return cliSessionStore(deps.Store, deps.Cfg, deps.CityPath), noop
 }
 
+// residency:allow — passes the caller's already-open rig work store as a legacy
+// fallback when the primary session store is the city store; enumerates no new store.
+func slingConfirmFallbackSessionStores(deps slingDeps, primary beads.Store) map[string]beads.Store {
+	if deps.Store == nil || deps.Store == primary {
+		return nil
+	}
+	rigName := "rig"
+	if name, _, ok := slingConfirmRigScope(deps); ok {
+		rigName = name
+	}
+	return map[string]beads.Store{rigName: deps.Store}
+}
+
 func readSlingConfirmBead(querier BeadQuerier, store beads.Store, id string) (beads.Bead, bool) {
 	if querier != nil {
 		if b, err := querier.Get(id); err == nil {
@@ -529,22 +755,28 @@ func readSlingConfirmBead(querier BeadQuerier, store beads.Store, id string) (be
 	return beads.Bead{}, false
 }
 
-func readSlingConfirmBeadLive(store beads.Store, id string) (beads.Bead, bool) {
-	if store == nil || strings.TrimSpace(id) == "" {
-		return beads.Bead{}, false
+func readSlingConfirmBeadLive(store beads.Store, id string) (beads.Bead, error) {
+	if store == nil {
+		return beads.Bead{}, fmt.Errorf("bead store unavailable")
 	}
-	if b, err := liveBeadRead(store, id); err == nil {
-		return b, true
+	if strings.TrimSpace(id) == "" {
+		return beads.Bead{}, fmt.Errorf("empty bead id")
 	}
-	return beads.Bead{}, false
+	return liveBeadRead(store, id)
 }
 
 // isSlingInsideWorkflowStep reports whether the current gc sling invocation is
-// running inside an order execution script or a session whose active claim is
-// a workflow/molecule step bead (carrying gc.root_bead_id or gc.step_id).
+// running inside an order execution script, a controller-run condition step
+// (GC_BEAD_ID), or a session whose active claim is a workflow/molecule step
+// bead (carrying gc.root_bead_id or gc.step_id) in any configured city/rig/graph store.
 func isSlingInsideWorkflowStep(deps slingDeps, sessStore beads.Store) bool {
 	if strings.TrimSpace(os.Getenv("GC_ORDER_OUTCOME_FILE")) != "" {
 		return true
+	}
+	if envBeadID := strings.TrimSpace(os.Getenv("GC_BEAD_ID")); envBeadID != "" {
+		if findWorkflowStepAcrossStores(deps, sessStore, envBeadID) {
+			return true
+		}
 	}
 	sessID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
 	if sessID == "" || sessStore == nil {
@@ -554,11 +786,48 @@ func isSlingInsideWorkflowStep(deps slingDeps, sessStore beads.Store) bool {
 	if err != nil || strings.TrimSpace(claimID) == "" {
 		return false
 	}
-	if found, isStep := claimBeadIsWorkflowStep(deps.Store, claimID); found {
+	return findWorkflowStepAcrossStores(deps, sessStore, claimID)
+}
+
+func findWorkflowStepAcrossStores(deps slingDeps, sessStore beads.Store, beadID string) bool {
+	if found, isStep := claimBeadIsWorkflowStep(deps.Store, beadID); found {
 		return isStep
 	}
-	if found, isStep := claimBeadIsWorkflowStep(sessStore, claimID); found {
-		return isStep
+	if sessStore != nil && sessStore != deps.Store {
+		if found, isStep := claimBeadIsWorkflowStep(sessStore, beadID); found {
+			return isStep
+		}
+	}
+	if deps.GraphStore != nil && deps.GraphStore != deps.Store && deps.GraphStore != sessStore {
+		if found, isStep := claimBeadIsWorkflowStep(deps.GraphStore, beadID); found {
+			return isStep
+		}
+	}
+	if deps.CityPath != "" {
+		if graphStore := cityGraphClassBinding(deps.CityPath); graphStore != nil {
+			if found, isStep := claimBeadIsWorkflowStep(graphStore, beadID); found {
+				return isStep
+			}
+		}
+		if deps.Cfg != nil {
+			openStore := openStoreForCity(deps.CityPath)
+			suspState, _ := loadSuspensionState(fsys.OSFS{}, deps.CityPath)
+			for _, rig := range deps.Cfg.Rigs {
+				if strings.TrimSpace(rig.Path) == "" ||
+					suspensionstate.EffectiveRigSuspended(suspState, rig.Name, rig.EffectiveSuspendedOnStart()) {
+					continue
+				}
+				rs, err := openStore(rig.Path)
+				if err != nil || rs == nil {
+					continue
+				}
+				found, isStep := claimBeadIsWorkflowStep(rs, beadID)
+				_ = closeBeadStoreHandle(rs)
+				if found {
+					return isStep
+				}
+			}
+		}
 	}
 	return false
 }
@@ -571,9 +840,56 @@ func claimBeadIsWorkflowStep(st beads.Store, claimID string) (found, isStep bool
 	if err != nil {
 		return false, false
 	}
+	kind := strings.TrimSpace(claimed.Metadata[beadmeta.KindMetadataKey])
 	isStep = strings.TrimSpace(claimed.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" ||
-		strings.TrimSpace(claimed.Metadata[beadmeta.StepIDMetadataKey]) != ""
+		strings.TrimSpace(claimed.Metadata[beadmeta.StepIDMetadataKey]) != "" ||
+		kind == beadmeta.KindCheck || kind == beadmeta.KindWorkflow
 	return true, isStep
+}
+
+// maybePrintBdByIDReopenRoutedLine prints the reopen reminder for a class-owned
+// bead reopened in-process through maybeRouteBdByIDWithConfig when [dispatch]
+// confirm = "on".
+func maybePrintBdByIDReopenRoutedLine(
+	code int,
+	bdArgs []string,
+	cfg *config.City,
+	cityPath string,
+	stdout io.Writer,
+) {
+	if code != 0 || !slingConfirmActive(cfg) || cityPath == "" {
+		return
+	}
+	cmdArgs := bdCommandFirstArgs(bdArgs)
+	if len(cmdArgs) == 0 || cmdArgs[0] != "reopen" {
+		return
+	}
+	if bdReopenOutputSuppressed(bdArgs) {
+		return
+	}
+	ids, ok, ambiguous := bdMutationWriteIDs(bdArgs)
+	if !ok || ambiguous || len(ids) == 0 {
+		return
+	}
+	graphStore := cityGraphClassBinding(cityPath)
+	if graphStore == nil {
+		return
+	}
+	for _, id := range ids {
+		b, err := liveBeadRead(graphStore, id)
+		if err != nil {
+			continue
+		}
+		lane := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+		if lane == "" {
+			continue
+		}
+		if len(ids) == 1 {
+			fmt.Fprintf(stdout, "still routed to %s; not dispatched: sling it\n", lane) //nolint:errcheck // best-effort stdout
+		} else {
+			fmt.Fprintf(stdout, "%s: still routed to %s; not dispatched: sling it\n", id, lane) //nolint:errcheck // best-effort stdout
+		}
+	}
 }
 
 // maybePrintBdReopenRoutedLine adds the one-line reopen reminder after bd's
@@ -597,15 +913,29 @@ func maybePrintBdReopenRoutedLine(
 	if len(cmdArgs) == 0 || cmdArgs[0] != "reopen" {
 		return
 	}
-	if bdArgsHasJSONFlag(cmdArgs) {
+	if bdReopenOutputSuppressed(bdArgs) {
 		return
 	}
 	ids, ok, ambiguous := bdMutationWriteIDs(bdArgs)
 	if !ok || ambiguous || len(ids) == 0 {
 		return
 	}
+	explicitDB, explicitDir := bdArgsExplicitDBOrDir(bdArgs)
+	if explicitDB {
+		// An explicit --db/--database targets a database independent of the
+		// resolved scope's guardStore; do not risk reading an unrelated row.
+		return
+	}
 	store := guardStore
-	if store == nil {
+	useGuardBeads := guardBeads
+	if explicitDir != "" {
+		useGuardBeads = nil
+		store = nil
+		if opened, err := openStoreAtForCityWithConfig(explicitDir, cityPath, cfg); err == nil {
+			store = opened
+			defer func() { _ = closeBeadStoreHandle(opened) }()
+		}
+	} else if store == nil && target.ScopeRoot != "" {
 		if opened, err := openStoreAtForCityWithConfig(target.ScopeRoot, cityPath, cfg); err == nil {
 			store = opened
 			defer func() { _ = closeBeadStoreHandle(opened) }()
@@ -622,8 +952,8 @@ func maybePrintBdReopenRoutedLine(
 				found = true
 			}
 		}
-		if !found && guardBeads != nil {
-			if prev, exists := guardBeads[id]; exists {
+		if !found && useGuardBeads != nil {
+			if prev, exists := useGuardBeads[id]; exists {
 				b = prev
 				found = true
 			}
@@ -643,14 +973,64 @@ func maybePrintBdReopenRoutedLine(
 	}
 }
 
-func bdArgsHasJSONFlag(args []string) bool {
-	for _, a := range args {
+// bdReopenOutputSuppressed parses bd's global/reopen output flags (--json,
+// --format, -q/--quiet) with last-flag-wins semantics up to "--".
+func bdReopenOutputSuppressed(args []string) bool {
+	jsonMode := false
+	quietMode := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" {
-			return false
+			break
 		}
-		if a == "--json" || strings.HasPrefix(a, "--json=") {
-			return true
+		switch {
+		case a == "--json":
+			jsonMode = true
+		case strings.HasPrefix(a, "--json="):
+			if v, err := strconv.ParseBool(strings.TrimPrefix(a, "--json=")); err == nil {
+				jsonMode = v
+			}
+		case a == "--format":
+			if i+1 < len(args) {
+				i++
+				jsonMode = strings.EqualFold(strings.TrimSpace(args[i]), "json")
+			}
+		case strings.HasPrefix(a, "--format="):
+			val := strings.TrimSpace(strings.TrimPrefix(a, "--format="))
+			jsonMode = strings.EqualFold(val, "json")
+		case a == "-q" || a == "--quiet":
+			quietMode = true
+		case strings.HasPrefix(a, "--quiet="):
+			if v, err := strconv.ParseBool(strings.TrimPrefix(a, "--quiet=")); err == nil {
+				quietMode = v
+			}
 		}
 	}
-	return false
+	return jsonMode || quietMode
+}
+
+func bdArgsExplicitDBOrDir(args []string) (hasDB bool, dirOverride string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "--db" || a == "--database":
+			hasDB = true
+			if i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(a, "--db=") || strings.HasPrefix(a, "--database="):
+			hasDB = true
+		case a == "-C" || a == "--directory":
+			if i+1 < len(args) {
+				i++
+				dirOverride = strings.TrimSpace(args[i])
+			}
+		case strings.HasPrefix(a, "--directory="):
+			dirOverride = strings.TrimSpace(strings.TrimPrefix(a, "--directory="))
+		}
+	}
+	return hasDB, dirOverride
 }

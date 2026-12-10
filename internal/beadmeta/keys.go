@@ -85,6 +85,7 @@ const (
 	ClosedByAttemptMetadataKey           = "gc.closed_by_attempt"
 	CommentsNotifiedMetadataKey          = "gc.comments_notified"
 	CommentsShownMetadataKey             = "gc.comments_shown"
+	CommentsShownSessionMetadataKey      = "gc.comments_shown_session"
 	ContinuationGroupMetadataKey         = "gc.continuation_group"
 	ControlDispatcherFallbackMetadataKey = "gc.control_dispatcher_fallback"
 	ControlEpochMetadataKey              = "gc.control_epoch"
@@ -475,6 +476,9 @@ var KnownMetadataKeys = []string{
 	ClaimedAtMetadataKey,
 	ClaimGenerationMetadataKey,
 	ClosedByAttemptMetadataKey,
+	CommentsNotifiedMetadataKey,
+	CommentsShownMetadataKey,
+	CommentsShownSessionMetadataKey,
 	ContinuationGroupMetadataKey,
 	ControlEpochMetadataKey,
 	ControlForMetadataKey,

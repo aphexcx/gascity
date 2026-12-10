@@ -612,10 +612,12 @@ Remediation:
 - See docs/getting-started/troubleshooting.md#jsonl-archive-push-failures
 ESCALATION
 )
-            if "$ESCALATE_SCRIPT" \
+            esc_rc=0
+            "$ESCALATE_SCRIPT" \
                 --subject "ESCALATION: JSONL push failed [HIGH]" \
                 --message "$body" \
-                2>/dev/null; then
+                2>/dev/null || esc_rc=$?
+            if [ "$esc_rc" -eq 0 ] || [ "$esc_rc" -eq 4 ]; then
                 mark_push_failure_escalated
             fi
         fi
