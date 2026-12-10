@@ -2961,7 +2961,7 @@ func (c *DoltVersionCheck) Run(_ *CheckContext) *CheckResult {
 			ctx, cancel := context.WithTimeout(context.Background(), doltVersionCommandTimeout)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, path, "version")
-			out, err := cmd.CombinedOutput()
+			out, err := cmd.Output()
 			if ctx.Err() == context.DeadlineExceeded {
 				return string(out), fmt.Errorf("dolt version timed out after %s", doltVersionCommandTimeout)
 			}

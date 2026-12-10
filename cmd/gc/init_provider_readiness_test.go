@@ -1108,6 +1108,20 @@ func TestShellQuotePathForOSWindows(t *testing.T) {
 	}
 }
 
+func TestInitVersionFloorReadsBannerAfterWarning(t *testing.T) {
+	previous := initRunVersion
+	t.Cleanup(func() { initRunVersion = previous })
+	initRunVersion = func(binary string) (string, error) {
+		return "2.7.7 cached locally\n" + binary + " version 1.0.0\n", nil
+	}
+	for _, binary := range []string{"bd", "dolt"} {
+		version, meets := depMeetsMinVersion(binary, "2.0.0")
+		if version != "1.0.0" || meets {
+			t.Errorf("%s version = %q, meets minimum = %t; want 1.0.0, false", binary, version, meets)
+		}
+	}
+}
+
 func TestInitRunVersionTimesOutHungVersionCommand(t *testing.T) {
 	oldCommandContext := initRunVersionCommandContext
 	oldTimeout := initRunVersionTimeout

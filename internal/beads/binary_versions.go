@@ -2,12 +2,14 @@ package beads
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/cacheexec"
+	"github.com/gastownhall/gascity/internal/deps"
 	"github.com/gastownhall/gascity/internal/doltversion"
 )
 
@@ -44,7 +46,7 @@ func ProbeDoltVersion() (string, error) {
 
 // probeBinaryVersion locates name on PATH — the same resolution used when the
 // binary is driven for real work — and runs `<name> version` under a bounded
-// timeout, returning combined output.
+// timeout, returning stdout. Stderr is diagnostic even if it resembles a banner.
 func probeBinaryVersion(name string) (string, error) {
 	path, err := exec.LookPath(name)
 	if err != nil {
@@ -54,11 +56,15 @@ func probeBinaryVersion(name string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "version")
 	cacheexec.GuardCachedExecCommand(ctx, cmd)
-	out, err := cmd.CombinedOutput()
+	out, err := cmd.Output()
 	if ctx.Err() == context.DeadlineExceeded {
 		return string(out), fmt.Errorf("%s version timed out after %s", name, binaryVersionProbeTimeout)
 	}
 	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return "", fmt.Errorf("%s version: %w: %s", name, err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
 		return string(out), fmt.Errorf("%s version: %w", name, err)
 	}
 	return string(out), nil
@@ -69,21 +75,9 @@ func probeBinaryVersion(name string) (string, error) {
 // leniency: the "bd version " prefix, a leading "v", and any trailing
 // build/commit descriptor are stripped.
 func parseBDVersion(out string) (string, error) {
-	line := strings.TrimSpace(out)
-	if i := strings.IndexByte(line, '\n'); i >= 0 {
-		line = line[:i]
+	version, err := deps.CommandVersion("bd", out)
+	if err != nil {
+		return "", err
 	}
-	line = strings.TrimSpace(line)
-	const prefix = "bd version "
-	if strings.HasPrefix(strings.ToLower(line), prefix) {
-		line = line[len(prefix):]
-	}
-	if i := strings.IndexAny(line, " \t"); i >= 0 {
-		line = line[:i]
-	}
-	line = strings.TrimSpace(strings.TrimPrefix(line, "v"))
-	if line == "" || line[0] < '0' || line[0] > '9' {
-		return "", fmt.Errorf("no version token in bd version output")
-	}
-	return line, nil
+	return version.Original(), nil
 }
