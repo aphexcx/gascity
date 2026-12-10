@@ -1267,6 +1267,7 @@ go_test(
         "order_outcome_test.go",
         "order_retention_corrupt_test.go",
         "order_retention_paging_test.go",
+        "order_retention_parity_test.go",
         "order_scan_contract_test.go",
         "order_store_concurrency_test.go",
         "order_tracking_retention_lane_test.go",
