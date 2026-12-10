@@ -737,11 +737,10 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	if inject {
 		injectPrefix += contextInjectLineForAdvisory(contextHookInput, target.cfg.AgentDefaults.ContextAdvisory, target.agent.ContextAdvisory)
 		// Full step on first sight (or a step change), a one-line pointer on
-		// every prompt after that — see wisp_step_inject_once.go.
-		wispExtra, wispDelivered = wispStepInjectionForPrompt(
-			target.cityPath,
-			firstNonEmpty(target.sessionID, targetID),
-			wispStepConversationKey(target.continuationEpoch, conversationID),
+		// every prompt after that — see wisp_step_inject_once.go and inject_shown_step.go.
+		wispExtra, wispDelivered = prepareStepInjectionForPrompt(
+			target, targetID, hookFormat,
+			contextHookInput, conversationID,
 		)
 	}
 
