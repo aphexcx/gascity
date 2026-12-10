@@ -806,7 +806,11 @@ func completeDrain(info sessions.Info, sessFront *sessions.Store, ds *drainState
 	if sessFront == nil {
 		return
 	}
-	batch := sessions.CompleteDrainPatch(clk.Now(), ds.reason, info.WakeMode == "fresh")
+	reason := ds.reason
+	if ds.sleepReason != "" {
+		reason = ds.sleepReason
+	}
+	batch := sessions.CompleteDrainPatch(clk.Now(), reason, info.WakeMode == "fresh")
 	_ = sessFront.ApplyPatch(info.ID, batch)
 }
 

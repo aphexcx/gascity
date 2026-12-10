@@ -237,16 +237,35 @@ func TestStartDriftCheckDryRunReportsOverTheSocketWithTCPOff(t *testing.T) {
 	}
 }
 
-func TestDashboardNoticeNamesTheTCPSettingWhileTheSupervisorRuns(t *testing.T) {
+// TestDashboardNeverAsksToStartASupervisorThatRuns pins that, with the TCP
+// listener off, gc dashboard serves through the running supervisor's socket
+// and asks for no TCP listener; and that a running supervisor whose socket is
+// not there is named as running, never as one to start.
+func TestDashboardNeverAsksToStartASupervisorThatRuns(t *testing.T) {
 	supervisorOnSocketOnly(t)
 	t.Chdir(t.TempDir())
+	stubDashboardTerminal(t, true)
 
-	var stdout, stderr bytes.Buffer
-	if err := runDashboardNotice("", true, &stdout, &stderr); err != nil {
-		t.Fatalf("runDashboardNotice: %v", err)
+	run := startDashboard(t, "--no-open")
+	run.address(t)
+	if err := run.stop(t); err != nil {
+		t.Fatalf("gc dashboard: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "legacy_tcp_listener") || strings.Contains(stdout.String(), "start it with") {
-		t.Fatalf("stdout = %q, want the setting's error, not a hint to start a supervisor that runs", stdout.String())
+	if out := run.stdout.String(); strings.Contains(out, "start it with") || strings.Contains(out, "legacy_tcp_listener") {
+		t.Fatalf("gc dashboard on a socket-only supervisor printed %q, want the address and no setting or start hint", out)
+	}
+
+	// The same running supervisor, as if started before its socket existed.
+	t.Setenv("GC_HOME", shortTempDir(t, "gc-home-"))
+	if err := os.WriteFile(supervisor.ConfigPath(), []byte("[supervisor]\nport = 1\nlegacy_tcp_listener = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err := runDashboardToEnd(t)
+	if err != nil {
+		t.Fatalf("gc dashboard: %v", err)
+	}
+	if strings.Contains(stdout, "start it with") || !strings.Contains(stdout, "supervisor runs") || !strings.Contains(stdout, supervisorAPISocketPath()) {
+		t.Fatalf("gc dashboard with a running supervisor and no socket printed %q, want it named as running with the socket's path", stdout)
 	}
 }
 

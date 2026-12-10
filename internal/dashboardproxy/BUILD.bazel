@@ -1,0 +1,51 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "dashboardproxy",
+    srcs = [
+        "forward.go",
+        "gate.go",
+        "listen.go",
+        "openpage.go",
+        "owner_other.go",
+        "owner_unix.go",
+        "proxy.go",
+    ],
+    importpath = "github.com/gastownhall/gascity/internal/dashboardproxy",
+    visibility = ["//:__subpackages__"],
+)
+
+go_test(
+    name = "dashboardproxy_test",
+    srcs = [
+        "openpage_test.go",
+        "proxy_test.go",
+        "testenv_import_test.go",
+    ],
+    embed = [":dashboardproxy"],
+    deps = [
+        "//internal/testenv",
+    ] + select({
+        "@rules_go//go/platform:darwin": [
+            "//internal/apisocket",
+            "//internal/testutil",
+        ],
+        "@rules_go//go/platform:linux": [
+            "//internal/apisocket",
+            "//internal/testutil",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+# --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
+
+filegroup(
+    name = "bazel_repo_srcs",
+    srcs = glob(
+        ["**"],
+        allow_empty = True,
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//visibility:public"],
+)

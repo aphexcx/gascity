@@ -82,7 +82,7 @@ func (s *groupService) EnsureGroup(ctx context.Context, caller Caller, input Ens
 		delete(fields, "last_addressed_handle")
 	}
 	var out ConversationGroupRecord
-	err = withLockKey(s.locks, groupRootLabel(ref), func() error {
+	err = withLockKey(ctx, s.locks, groupRootLabel(ref), func() error {
 		items, err := s.store.List(beads.ListQuery{Label: groupRootLabel(ref)})
 		if err != nil {
 			return fmt.Errorf("list groups by root label: %w", err)
@@ -169,10 +169,9 @@ func (s *groupService) UpsertParticipant(ctx context.Context, caller Caller, inp
 		"public":         strconv.FormatBool(input.Public),
 	})
 	var out ConversationGroupParticipant
-	err = withLockKey(s.locks, groupParticipantsMutationLock(groupID), func() error {
+	err = withLockKey(ctx, s.locks, groupParticipantsMutationLock(groupID), func() error {
 		items, err := s.store.List(beads.ListQuery{
-			Label:         groupParticipantLabel(groupID),
-			IncludeClosed: true,
+			Label: groupParticipantLabel(groupID),
 		})
 		if err != nil {
 			return fmt.Errorf("list group participants: %w", err)
@@ -267,7 +266,7 @@ func (s *groupService) RemoveParticipant(ctx context.Context, caller Caller, inp
 	}
 	var sessionIDs []string
 	var found bool
-	err = withLockKey(s.locks, groupParticipantsMutationLock(groupID), func() error {
+	err = withLockKey(ctx, s.locks, groupParticipantsMutationLock(groupID), func() error {
 		items, err := s.store.List(beads.ListQuery{
 			Label:         groupParticipantLabel(groupID),
 			IncludeClosed: true,

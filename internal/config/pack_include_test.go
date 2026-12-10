@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/builtinpacks"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 func TestIsRemoteInclude(t *testing.T) {
@@ -384,7 +385,7 @@ func TestResolvePackRefUsesLockedImportForGitHubTreeURL(t *testing.T) {
 	const ref = "https://github.com/example/packs/tree/main/gastown"
 	cityDir, cacheDir := setupLockedPackRefTest(t, ref)
 
-	got, err := resolvePackRef(ref, cityDir, cityDir, false)
+	got, err := resolvePackRef(fsys.OSFS{}, ref, cityDir, cityDir, false)
 	if err != nil {
 		t.Fatalf("resolvePackRef: %v", err)
 	}
@@ -398,7 +399,7 @@ func TestResolvePackRefUsesLockedImportForRefRemoteInclude(t *testing.T) {
 	const ref = "git@github.com:example/packs//gastown#main"
 	cityDir, cacheDir := setupLockedPackRefTest(t, ref)
 
-	got, err := resolvePackRef(ref, cityDir, cityDir, false)
+	got, err := resolvePackRef(fsys.OSFS{}, ref, cityDir, cityDir, false)
 	if err != nil {
 		t.Fatalf("resolvePackRef: %v", err)
 	}
@@ -417,7 +418,7 @@ func TestResolvePackRefFallsBackToIncludeCacheWhenUnlocked(t *testing.T) {
 	mustMkdirAll(t, cityDir, 0o755)
 
 	const ref = "https://github.com/example/packs/tree/main/gastown"
-	_, err := resolvePackRef(ref, cityDir, cityDir, false)
+	_, err := resolvePackRef(fsys.OSFS{}, ref, cityDir, cityDir, false)
 	if err == nil {
 		t.Fatal("expected uncached include error for unlocked remote ref")
 	}
@@ -459,7 +460,7 @@ func TestResolveBundledSourceWithoutLockHitsFastPathOnPreMaterializedCache(t *te
 		t.Fatalf("MaterializeSyntheticRepo: %v", err)
 	}
 
-	got, ok, err := resolveBundledSourceWithoutLock(source, "", false)
+	got, ok, err := resolveBundledSourceWithoutLock(source, "", false, true)
 	if err != nil {
 		t.Fatalf("resolveBundledSourceWithoutLock: %v", err)
 	}

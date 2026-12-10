@@ -21,7 +21,7 @@ const defaultTouchDebounce = 30 * time.Second
 const defaultRouteCallerID = "extmsg-default-route"
 
 type bindingLockEntry struct {
-	mu   sync.Mutex
+	sem  chan struct{}
 	refs int
 }
 
@@ -136,7 +136,7 @@ func (s *bindingService) Bind(ctx context.Context, caller Caller, input BindInpu
 	now := zeroNow(input.Now)
 
 	var out SessionBindingRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
@@ -717,7 +717,7 @@ func (s *bindingService) Unbind(ctx context.Context, caller Caller, input Unbind
 
 	closed := make([]SessionBindingRecord, 0, len(seeds))
 	for _, seed := range seeds {
-		err := withBindingLock(s.locks, seed.Conversation, func() error {
+		err := withBindingLock(ctx, s.locks, seed.Conversation, func() error {
 			if err := checkContext(ctx); err != nil {
 				return err
 			}
@@ -795,7 +795,7 @@ func ReassignSessionBindings(ctx context.Context, store beads.Store, oldSessionI
 		if seed.Status != BindingActive || seed.SessionID != oldSessionID {
 			continue
 		}
-		if err := withBindingLock(locks, seed.Conversation, func() error {
+		if err := withBindingLock(ctx, locks, seed.Conversation, func() error {
 			latest, err := store.Get(seed.ID)
 			if err != nil {
 				return fmt.Errorf("get binding %s: %w", seed.ID, err)
@@ -930,7 +930,7 @@ func ReassignSessionParticipants(ctx context.Context, store beads.Store, oldSess
 			continue
 		}
 		seedGroupID := strings.TrimSpace(item.Metadata["group_id"])
-		if err := withLockKey(locks, groupParticipantsMutationLock(seedGroupID), func() error {
+		if err := withLockKey(ctx, locks, groupParticipantsMutationLock(seedGroupID), func() error {
 			latest, err := store.Get(item.ID)
 			if err != nil {
 				return fmt.Errorf("get participant %s: %w", item.ID, err)
@@ -1107,8 +1107,7 @@ func closeSessionMemberships(ctx context.Context, svc Services, caller Caller, s
 
 func activeBindingExistsForSession(store beads.Store, ref ConversationRef, currentID, sessionID string) (bool, error) {
 	items, err := store.List(beads.ListQuery{
-		Label:         bindingConversationLabel(ref),
-		IncludeClosed: true,
+		Label: bindingConversationLabel(ref),
 	})
 	if err != nil {
 		return false, fmt.Errorf("list bindings by conversation label: %w", err)
@@ -1321,7 +1320,7 @@ func resolveActiveBinding(ctx context.Context, locks *bindingLockPool, store bea
 		return nil, err
 	}
 	var out *SessionBindingRecord
-	err := withBindingLock(locks, ref, func() error {
+	err := withBindingLock(ctx, locks, ref, func() error {
 		var err error
 		out, err = resolveActiveBindingLocked(ctx, store, delivery, transcript, ref, now)
 		return err
@@ -1334,8 +1333,7 @@ func resolveActiveBindingLocked(ctx context.Context, store beads.Store, delivery
 		return nil, err
 	}
 	items, err := store.List(beads.ListQuery{
-		Label:         bindingConversationLabel(ref),
-		IncludeClosed: true,
+		Label: bindingConversationLabel(ref),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list bindings by conversation label: %w", err)
@@ -1415,12 +1413,15 @@ func selectActiveBinding(ctx context.Context, history []SessionBindingRecord, no
 	return active, nil
 }
 
-func withBindingLock(pool *bindingLockPool, ref ConversationRef, fn func() error) error {
-	return withLockKey(pool, conversationLockKey(ref), fn)
+func withBindingLock(ctx context.Context, pool *bindingLockPool, ref ConversationRef, fn func() error) error {
+	return withLockKey(ctx, pool, conversationLockKey(ref), fn)
 }
 
-func withLockKey(pool *bindingLockPool, key string, fn func() error) error {
-	lock := pool.acquire(key)
+func withLockKey(ctx context.Context, pool *bindingLockPool, key string, fn func() error) error {
+	lock, err := pool.acquire(ctx, key)
+	if err != nil {
+		return err
+	}
 	defer pool.release(key, lock)
 	return fn()
 }
@@ -1452,26 +1453,45 @@ func bindingLockPoolKey(store beads.Store) string {
 	}
 }
 
-func (p *bindingLockPool) acquire(key string) *bindingLockEntry {
+func (p *bindingLockPool) acquire(ctx context.Context, key string) (*bindingLockEntry, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
 	lock := p.locks[key]
 	if lock == nil {
-		lock = &bindingLockEntry{}
+		lock = &bindingLockEntry{sem: make(chan struct{}, 1)}
 		p.locks[key] = lock
 	}
 	lock.refs++
 	p.mu.Unlock()
 
-	lock.mu.Lock()
-	return lock
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	select {
+	case lock.sem <- struct{}{}:
+		if err := checkContext(ctx); err != nil {
+			p.release(key, lock)
+			return nil, err
+		}
+		return lock, nil
+	case <-done:
+		p.dropRef(key, lock)
+		return nil, ctx.Err()
+	}
 }
 
 func (p *bindingLockPool) release(key string, lock *bindingLockEntry) {
-	lock.mu.Unlock()
+	<-lock.sem
+	p.dropRef(key, lock)
+}
 
+func (p *bindingLockPool) dropRef(key string, lock *bindingLockEntry) {
 	p.mu.Lock()
 	lock.refs--
-	if lock.refs == 0 {
+	if lock.refs == 0 && p.locks[key] == lock {
 		delete(p.locks, key)
 	}
 	p.mu.Unlock()

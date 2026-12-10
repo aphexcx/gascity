@@ -68,6 +68,7 @@ type DesiredStateResult struct {
 	BaseState          map[string]TemplateParams
 	ScaleCheckCounts   map[string]int              // nil when store is nil or scale_check not run
 	cityPoolWakeDemand map[string]scaleCheckDemand // same-tick rig provenance for wake-side capacity allocation
+	cityPoolTemplates  map[string]bool             // eligible city pools of this build: the keys of agentBuildParams.cityPoolRigDemand
 	// ScaleCheckPartialTemplates records all templates whose bead-backed demand
 	// probe failed. PoolScaleCheckPartialTemplates blocks fresh pool creates;
 	// PoolPartialRetentionTemplates preserves existing pool capacity and may also
@@ -208,6 +209,28 @@ type ControlDispatcherScopeGap struct {
 
 func (r DesiredStateResult) snapshotQueryPartial() bool {
 	return r.StoreQueryPartial || r.SessionQueryPartial
+}
+
+// cityPoolDemandTemplates names the eligible city pools whose demand read on
+// this build is complete. For these templates the wake pass gives the scaled
+// wake only to sessions the planner selected (ComputeAwakeSet). A template
+// whose read is partial, or every template on a tick whose snapshot is
+// partial, keeps today's wake and its partial retention.
+func (r DesiredStateResult) cityPoolDemandTemplates() map[string]bool {
+	if len(r.cityPoolTemplates) == 0 || r.snapshotQueryPartial() {
+		return nil
+	}
+	var complete map[string]bool
+	for template := range r.cityPoolTemplates {
+		if r.ScaleCheckPartialTemplates[template] || r.PoolScaleCheckPartialTemplates[template] || r.PoolPartialRetentionTemplates[template] {
+			continue
+		}
+		if complete == nil {
+			complete = make(map[string]bool)
+		}
+		complete[template] = true
+	}
+	return complete
 }
 
 type poolEvalWork struct {
@@ -1269,6 +1292,7 @@ func buildDesiredStateWithSessionBeadsAt(
 		BaseState:                          baseDesired,
 		ScaleCheckCounts:                   scaleCheckCounts,
 		cityPoolWakeDemand:                 cityPoolWakeDemand,
+		cityPoolTemplates:                  cityPoolTemplateSet(bp.cityPoolRigDemand),
 		ScaleCheckPartialTemplates:         scaleCheckPartialTemplates,
 		PoolScaleCheckPartialTemplates:     poolScaleCheckPartialTemplates,
 		PoolPartialRetentionTemplates:      poolPartialRetentionTemplates,
@@ -1993,6 +2017,19 @@ func defaultScaleCheckTargetForAgent(
 	target.store = nil
 	target.err = fmt.Errorf("default scale_check %s: rig store %q unavailable", target.template, rigName)
 	return target
+}
+
+// cityPoolTemplateSet hands the planner's eligible city pools on to wake. A
+// template is eligible on this build whether or not its read was partial.
+func cityPoolTemplateSet(cityPoolRigDemand map[string]map[string]string) map[string]bool {
+	if len(cityPoolRigDemand) == 0 {
+		return nil
+	}
+	templates := make(map[string]bool, len(cityPoolRigDemand))
+	for template := range cityPoolRigDemand {
+		templates[template] = true
+	}
+	return templates
 }
 
 func cityPoolRigTargets(own defaultScaleCheckTarget, rigs []config.Rig, stores map[string]beads.Store, suspended map[string]bool) []defaultScaleCheckTarget {

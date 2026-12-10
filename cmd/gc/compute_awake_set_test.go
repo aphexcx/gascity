@@ -462,6 +462,111 @@ func TestNamedOnDemand_WorkQueryWakesIdleAsleepSession(t *testing.T) {
 	assertReason(t, result, "hello-world--refinery", "work-query")
 }
 
+// TestNamedOnDemand_RoutedDemandWakesDrainedSession pins that a drained
+// on-demand named session with live routed-but-unassigned demand wakes.
+// Before the fix, the on_demand branch gated desired[sn] = reason on
+// !bead.Drained for every reason including "routed-demand", silently
+// discarding the demand and stranding routed work until an unrelated wake
+// touched the session.
+func TestNamedOnDemand_RoutedDemandWakesDrainedSession(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:                   []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:            []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:             []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		NamedSessionRoutedDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                      now,
+	})
+	assertAwake(t, result, "hello-world--refinery")
+	assertReason(t, result, "hello-world--refinery", "routed-demand")
+}
+
+// TestNamedOnDemand_DrainedSessionWithReadyAssignedWorkWakes pins that
+// assignee-direct demand still wakes a drained on-demand named session: ready
+// assigned work reaches it through the assigned-work pass, which is not gated
+// on Drained, so named-demand needs no drained exemption of its own.
+func TestNamedOnDemand_DrainedSessionWithReadyAssignedWorkWakes(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:             []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:      []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:       []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		WorkBeads:          []AwakeWorkBead{{ID: "w-1", Assignee: "hello-world/refinery", Status: "open", Ready: true}},
+		NamedSessionDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                now,
+	})
+	assertAwake(t, result, "hello-world--refinery")
+	assertReason(t, result, "hello-world--refinery", "assigned-work")
+}
+
+// TestNamedOnDemand_NamedDemandDoesNotWakeDrainedSessionWithBlockedWork is the
+// loop guard: NamedSessionDemand does not filter blocked in_progress work, so
+// exempting named-demand from the Drained gate would re-wake a session that
+// drain-acked on blocked work every tick. A drained session whose only
+// assigned work is blocked must stay asleep.
+func TestNamedOnDemand_NamedDemandDoesNotWakeDrainedSessionWithBlockedWork(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:             []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:      []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:       []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		WorkBeads:          []AwakeWorkBead{{ID: "w-1", Assignee: "hello-world/refinery", Status: "in_progress", Blocked: true}},
+		NamedSessionDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                now,
+	})
+	assertAsleep(t, result, "hello-world--refinery")
+}
+
+// TestNamedOnDemand_RoutedDemandWakesDrainedSessionDespiteBlockedNamedDemand
+// pins the combined case: named-demand from blocked in_progress work wins the
+// reason switch, but on a drained holder it must not mask live routed demand.
+func TestNamedOnDemand_RoutedDemandWakesDrainedSessionDespiteBlockedNamedDemand(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:                   []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:            []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:             []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		WorkBeads:                []AwakeWorkBead{{ID: "w-1", Assignee: "hello-world/refinery", Status: "in_progress", Blocked: true}},
+		NamedSessionDemand:       map[string]bool{"hello-world/refinery": true},
+		NamedSessionRoutedDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                      now,
+	})
+	assertAwake(t, result, "hello-world--refinery")
+	assertReason(t, result, "hello-world--refinery", "routed-demand")
+}
+
+// TestNamedOnDemand_RoutedDemandLabelsAsleepHolderDespiteBlockedNamedDemand
+// pins the same combined case on a holder that is asleep but not drained (the
+// idle latch): the reason must still read routed-demand, because the
+// reconciler's sleep-suppression override keys off that label. A named-demand
+// label from blocked work leaves the latched holder asleep while alias
+// suppression keeps the standby at zero.
+func TestNamedOnDemand_RoutedDemandLabelsAsleepHolderDespiteBlockedNamedDemand(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:                   []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:            []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:             []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "asleep", NamedIdentity: "hello-world/refinery"}},
+		WorkBeads:                []AwakeWorkBead{{ID: "w-1", Assignee: "hello-world/refinery", Status: "in_progress", Blocked: true}},
+		NamedSessionDemand:       map[string]bool{"hello-world/refinery": true},
+		NamedSessionRoutedDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                      now,
+	})
+	assertAwake(t, result, "hello-world--refinery")
+	assertReason(t, result, "hello-world--refinery", "routed-demand")
+}
+
+// TestNamedOnDemand_WorkQueryDoesNotWakeDrainedSession is the negative
+// regression guard for the scope boundary: "work-query" is deliberately not
+// exempted from the Drained gate because it lacks NamedSessionRoutedDemand's
+// UsesCanonicalSingletonPoolIdentity() scoping, and widening it risks a
+// herd-wake on multi-instance pools.
+func TestNamedOnDemand_WorkQueryDoesNotWakeDrainedSession(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:            []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:     []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:      []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		NamedSessionWorkQ: map[string]bool{"hello-world/refinery": true},
+		Now:               now,
+	})
+	assertAsleep(t, result, "hello-world--refinery")
+}
+
 func TestNamedOnDemand_PendingCreateWakesWithoutDemand(t *testing.T) {
 	result := ComputeAwakeSet(AwakeInput{
 		Agents:        []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
@@ -2481,4 +2586,142 @@ func TestAssignedWork_NoRecordedCurrent_FirstMatchAnchors(t *testing.T) {
 	if d.RequiresFreshCycle {
 		t.Fatal("RequiresFreshCycle = true, want false — no recorded current means no divergence")
 	}
+}
+
+// cityPoolUnselectedInput is a full city pool with one live seat that holds no
+// ticket and that the planner did not select, while one ticket waits.
+func cityPoolUnselectedInput() AwakeInput {
+	return AwakeInput{
+		Agents:                  []AwakeAgent{{QualifiedName: "worker"}},
+		SessionBeads:            []AwakeSessionBead{{ID: "seat-id", SessionName: "seat", Template: "worker", State: "active"}},
+		ScaleCheckCounts:        map[string]int{"worker": 1},
+		CityPoolDemandTemplates: map[string]bool{"worker": true},
+		RunningSessions:         map[string]bool{"seat": true},
+		Now:                     now,
+	}
+}
+
+func TestComputeAwakeSet_CityPoolUnselectedSeatGetsNoScaledWake(t *testing.T) {
+	result := ComputeAwakeSet(cityPoolUnselectedInput())
+	assertAsleep(t, result, "seat")
+	assertReason(t, result, "seat", awakeReasonCityPoolUnselected)
+}
+
+func TestComputeAwakeSet_CityPoolSelectedSeatKeepsScaledWake(t *testing.T) {
+	input := cityPoolUnselectedInput()
+	input.CityPoolDemandSessions = map[string]bool{"seat": true}
+	result := ComputeAwakeSet(input)
+	assertAwake(t, result, "seat")
+	assertReason(t, result, "seat", "scaled:demand")
+}
+
+// TestComputeAwakeSet_CityPoolUnselectedSeatKeepsOtherWakes is test 6 of
+// gf-npvd: every reason other than the scaled wake keeps the unselected seat
+// awake, and a heartbeat hold keeps its own reason (the reconciler keeps a
+// held live seat running). Without the rule the scaled pass writes its own
+// label over pending-create and explicit-wake, and wins before the pin
+// override, so those rows also accept "scaled:demand".
+func TestComputeAwakeSet_CityPoolUnselectedSeatKeepsOtherWakes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*AwakeInput)
+		wake   bool
+		reason string
+	}{
+		{"assigned work in progress", func(in *AwakeInput) {
+			in.WorkBeads = []AwakeWorkBead{{ID: "w-1", Assignee: "seat-id", Status: "in_progress"}}
+		}, true, "assigned-work"},
+		{"assigned open ready work", func(in *AwakeInput) {
+			in.WorkBeads = []AwakeWorkBead{{ID: "w-1", Assignee: "seat", Status: "open", Ready: true}}
+		}, true, "assigned-work"},
+		{"post-create protection", func(in *AwakeInput) {
+			in.SessionBeads[0].PostCreateProtected = true
+		}, true, "scaled:demand"},
+		{"pending create", func(in *AwakeInput) {
+			in.SessionBeads[0].PendingCreate = true
+		}, true, "pending-create"},
+		{"explicit wake", func(in *AwakeInput) {
+			in.SessionBeads[0].ExplicitWake = true
+		}, true, "explicit-wake"},
+		{"pin", func(in *AwakeInput) {
+			in.SessionBeads[0].Pinned = true
+		}, true, "pin"},
+		// This row tests ComputeAwakeSet only: it sets AttachedSessions by
+		// hand. TestCityPoolAttachedPersonKeepsWithheldSeat shows the
+		// controller reads the attachment of such a seat.
+		{"attached person", func(in *AwakeInput) {
+			in.AttachedSessions = map[string]bool{"seat": true}
+		}, true, "attached"},
+		{"pending interaction", func(in *AwakeInput) {
+			in.PendingSessions = map[string]bool{"seat": true}
+		}, true, "pending"},
+		{"min_active_sessions seat", func(in *AwakeInput) {
+			in.Agents[0].MinActiveSessions = 1
+		}, true, "scaled:demand"},
+		{"heartbeat hold", func(in *AwakeInput) {
+			in.SessionBeads[0].HeldUntil = now.Add(time.Hour)
+		}, false, "held"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := cityPoolUnselectedInput()
+			tc.mutate(&input)
+			got := ComputeAwakeSet(input)["seat"]
+			if got.ShouldWake != tc.wake || (got.Reason != tc.reason && (!tc.wake || got.Reason != "scaled:demand")) {
+				t.Fatalf("decision=%+v, want wake=%v reason=%q", got, tc.wake, tc.reason)
+			}
+		})
+	}
+}
+
+// TestComputeAwakeSet_CityPoolFloorCountsStandingKeep is order 2 of gf-65ln. It
+// asserts ComputeAwakeSet only. With min_active_sessions 1 and a demand of two,
+// two unselected seats: the first holds no other wake, the second is kept by a
+// standing reason. That second seat meets the floor, so the first is withheld
+// for the waiting ticket instead of taking a scaled wake for the floor.
+func TestComputeAwakeSet_CityPoolFloorCountsStandingKeep(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		keep   func(in *AwakeInput)
+	}{
+		{"pin", func(in *AwakeInput) { in.SessionBeads[1].Pinned = true }},
+		{"attached", func(in *AwakeInput) { in.AttachedSessions = map[string]bool{"seat2": true} }},
+		{"pending", func(in *AwakeInput) { in.PendingSessions = map[string]bool{"seat2": true} }},
+		{"explicit-wake", func(in *AwakeInput) { in.SessionBeads[1].ExplicitWake = true }},
+		{"pending-create", func(in *AwakeInput) { in.SessionBeads[1].PendingCreate = true }},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			input := AwakeInput{
+				Agents: []AwakeAgent{{QualifiedName: "worker", MinActiveSessions: 1}},
+				SessionBeads: []AwakeSessionBead{
+					{ID: "seat1-id", SessionName: "seat1", Template: "worker", State: "active"},
+					{ID: "seat2-id", SessionName: "seat2", Template: "worker", State: "active"},
+				},
+				ScaleCheckCounts:        map[string]int{"worker": 2},
+				CityPoolDemandTemplates: map[string]bool{"worker": true},
+				RunningSessions:         map[string]bool{"seat1": true, "seat2": true},
+				Now:                     now,
+			}
+			tc.keep(&input)
+			result := ComputeAwakeSet(input)
+			assertAsleep(t, result, "seat1")
+			assertReason(t, result, "seat1", awakeReasonCityPoolUnselected)
+			assertAwake(t, result, "seat2")
+			assertReason(t, result, "seat2", tc.reason)
+		})
+	}
+}
+
+// TestComputeAwakeSet_CityPoolRuleKeyedOnTemplate pins R9's key: a template
+// outside CityPoolDemandTemplates keeps today's scaled wake even when the
+// planner selected sessions of another template, and an eligible template is
+// ruled even when the planner selected nothing at all.
+func TestComputeAwakeSet_CityPoolRuleKeyedOnTemplate(t *testing.T) {
+	input := cityPoolUnselectedInput()
+	input.Agents = append(input.Agents, AwakeAgent{QualifiedName: "other"})
+	input.SessionBeads = append(input.SessionBeads, AwakeSessionBead{ID: "other-id", SessionName: "other-seat", Template: "other", State: "active"})
+	input.ScaleCheckCounts["other"] = 1
+	input.CityPoolDemandSessions = map[string]bool{"elsewhere": true}
+	result := ComputeAwakeSet(input)
+	assertReason(t, result, "seat", awakeReasonCityPoolUnselected)
+	assertReason(t, result, "other-seat", "scaled:demand")
 }

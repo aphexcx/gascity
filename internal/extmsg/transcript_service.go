@@ -15,6 +15,14 @@ const (
 	transcriptBucketSize      = int64(64)
 	defaultTranscriptPageSize = 100
 	maxTranscriptPageSize     = 500
+
+	// transcriptEntryBeadType is the bead type of each transcript row. A row
+	// records a message that was received or sent; it is not work. bd's
+	// built-in "event" type is its audit-trail record: bd accepts it on every
+	// store without a types.custom registration, it stays a durable row
+	// (bd's infra types would move it to the TTL-collected wisp plane), and
+	// every store's Ready() leaves it out of open work.
+	transcriptEntryBeadType = "event"
 )
 
 type transcriptService struct {
@@ -56,7 +64,7 @@ func (s *transcriptService) Append(ctx context.Context, input AppendTranscriptIn
 	text := strings.TrimSpace(input.Text)
 	var out ConversationTranscriptRecord
 	createdNew := false
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		state, err := s.ensureStateLocked(ref)
 		if err != nil {
 			return err
@@ -116,7 +124,7 @@ func (s *transcriptService) Append(ctx context.Context, input AppendTranscriptIn
 		}
 		created, err := s.store.Create(beads.Bead{
 			Title:       fmt.Sprintf("%s#%d", conversationTitle(ref), sequence),
-			Type:        "task",
+			Type:        transcriptEntryBeadType,
 			Description: text,
 			Labels:      append([]string{"gc:extmsg-transcript"}, labels...),
 			Metadata:    fields,
@@ -165,7 +173,7 @@ func (s *transcriptService) List(ctx context.Context, input ListTranscriptInput)
 		return nil, err
 	}
 	var out []ConversationTranscriptRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		state, err := s.findStateLocked(ref)
 		if err != nil {
 			return err
@@ -205,7 +213,7 @@ func (s *transcriptService) EnsureMembership(ctx context.Context, input EnsureMe
 	}
 	now := zeroNow(input.Now)
 	var out ConversationMembershipRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		var lockedErr error
 		out, lockedErr = s.ensureMembershipLocked(EnsureMembershipInput{
 			Caller:         input.Caller,
@@ -241,7 +249,7 @@ func (s *transcriptService) UpdateMembership(ctx context.Context, input UpdateMe
 		return ConversationMembershipRecord{}, err
 	}
 	var out ConversationMembershipRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		existing, err := s.findActiveMembershipLocked(ref, sessionID)
 		if err != nil {
 			return err
@@ -288,7 +296,7 @@ func (s *transcriptService) RemoveMembership(ctx context.Context, input RemoveMe
 		return err
 	}
 	now := zeroNow(input.Now)
-	return withBindingLock(s.locks, ref, func() error {
+	return withBindingLock(ctx, s.locks, ref, func() error {
 		return s.removeMembershipLocked(RemoveMembershipInput{
 			Caller:       input.Caller,
 			Conversation: ref,
@@ -556,7 +564,7 @@ func (s *transcriptService) ListBackfill(ctx context.Context, input ListBackfill
 	}
 	limit := clampTranscriptLimit(input.Limit)
 	var out []ConversationTranscriptRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		state, err := s.ensureStateLocked(ref)
 		if err != nil {
 			return err
@@ -599,7 +607,7 @@ func (s *transcriptService) Ack(ctx context.Context, input AckMembershipInput) e
 	if input.Sequence < 0 {
 		return fmt.Errorf("%w: sequence must be non-negative", ErrInvalidInput)
 	}
-	return withBindingLock(s.locks, ref, func() error {
+	return withBindingLock(ctx, s.locks, ref, func() error {
 		state, err := s.ensureStateLocked(ref)
 		if err != nil {
 			return err
@@ -634,7 +642,7 @@ func (s *transcriptService) BeginHydration(ctx context.Context, caller Caller, r
 		return ConversationTranscriptStateRecord{}, err
 	}
 	var out ConversationTranscriptStateRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		state, err := s.ensureStateLocked(ref)
 		if err != nil {
 			return err
@@ -678,7 +686,7 @@ func (s *transcriptService) State(ctx context.Context, caller Caller, ref Conver
 		return nil, err
 	}
 	var out *ConversationTranscriptStateRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		state, err := s.findStateLocked(ref)
 		if err != nil {
 			return err
@@ -709,7 +717,7 @@ func (s *transcriptService) updateHydrationState(ctx context.Context, caller Cal
 		return ConversationTranscriptStateRecord{}, err
 	}
 	var out ConversationTranscriptStateRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		state, err := s.ensureStateLocked(ref)
 		if err != nil {
 			return err

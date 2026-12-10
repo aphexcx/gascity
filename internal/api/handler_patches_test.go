@@ -408,7 +408,7 @@ func TestHandleProviderPatchSet(t *testing.T) {
 	fs := newFakeMutatorState(t)
 	h := newTestCityHandler(t, fs)
 
-	body := `{"name":"claude","command":"my-claude","acp_command":"my-claude-acp","acp_args":["serve","--stdio"],"accept_startup_dialogs":true}`
+	body := `{"name":"claude","prompt_mode":"flag","ready_delay_ms":250,"accept_startup_dialogs":true}`
 	req := httptest.NewRequest("PUT", cityURL(fs, "/patches/providers"), strings.NewReader(body))
 	req.Header.Set("X-GC-Request", "true")
 	w := httptest.NewRecorder()
@@ -421,14 +421,18 @@ func TestHandleProviderPatchSet(t *testing.T) {
 	if len(fs.cfg.Patches.Providers) != 1 {
 		t.Fatalf("patches.providers count = %d, want 1", len(fs.cfg.Patches.Providers))
 	}
-	if got := fs.cfg.Patches.Providers[0].ACPCommand; got == nil || *got != "my-claude-acp" {
-		t.Fatalf("ACPCommand = %v, want %q", got, "my-claude-acp")
+	got := fs.cfg.Patches.Providers[0]
+	if got.PromptMode == nil || *got.PromptMode != "flag" {
+		t.Fatalf("PromptMode = %v, want flag", got.PromptMode)
 	}
-	if got := fs.cfg.Patches.Providers[0].ACPArgs; len(got) != 2 || got[0] != "serve" || got[1] != "--stdio" {
-		t.Fatalf("ACPArgs = %#v, want [\"serve\" \"--stdio\"]", got)
+	if got.ReadyDelayMs == nil || *got.ReadyDelayMs != 250 {
+		t.Fatalf("ReadyDelayMs = %v, want 250", got.ReadyDelayMs)
 	}
-	if got := fs.cfg.Patches.Providers[0].AcceptStartupDialogs; got == nil || !*got {
-		t.Fatalf("AcceptStartupDialogs = %v, want true", got)
+	if got.AcceptStartupDialogs == nil || !*got.AcceptStartupDialogs {
+		t.Fatalf("AcceptStartupDialogs = %v, want true", got.AcceptStartupDialogs)
+	}
+	if got.Command != nil || got.ACPCommand != nil || got.Args != nil || got.ACPArgs != nil || got.Env != nil {
+		t.Fatalf("provider patch carries a command line from the request: %+v", got)
 	}
 }
 

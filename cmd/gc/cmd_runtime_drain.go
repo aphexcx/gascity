@@ -751,9 +751,9 @@ func waitForControllerRestart(ctx context.Context, dops drainOps, sp runtime.Pro
 			}
 			if time.Now().After(deadline) {
 				if lastPollErr != nil {
-					fmt.Fprintf(stderr, "gc handoff: controller did not act within %s; last poll error: %v; check `gc dashboard` or `gc trace`\n", timeout, lastPollErr) //nolint:errcheck // best-effort stderr
+					fmt.Fprintf(stderr, "gc handoff: controller did not act within %s; last poll error: %v; check `gc trace`, or `gc dashboard` from a terminal\n", timeout, lastPollErr) //nolint:errcheck // best-effort stderr
 				} else {
-					fmt.Fprintf(stderr, "gc handoff: controller did not act within %s; check `gc dashboard` or `gc trace`\n", timeout) //nolint:errcheck // best-effort stderr
+					fmt.Fprintf(stderr, "gc handoff: controller did not act within %s; check `gc trace`, or `gc dashboard` from a terminal\n", timeout) //nolint:errcheck // best-effort stderr
 				}
 				return 1
 			}

@@ -31,11 +31,11 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/packman"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"github.com/gastownhall/gascity/internal/reloadcheck"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/supervisor"
 	"github.com/gastownhall/gascity/internal/telemetry"
-	"github.com/gastownhall/gascity/internal/workspacesvc"
 )
 
 var (
@@ -988,7 +988,10 @@ type reloadResult struct {
 	Cfg      *config.City
 	Prov     *config.Provenance
 	Revision string
-	Warnings []string
+	// RevisionNoCityOrders is Revision taken without the city's own
+	// orders/ folder; empty when not computed, which reads as a full reload.
+	RevisionNoCityOrders string
+	Warnings             []string
 }
 
 type reloadWarningError struct {
@@ -1030,25 +1033,9 @@ func reloadWarningsFromError(err error) []string {
 // canonical/compat default tables stay strict-fatal unless --no-strict
 // disables the gate.
 func tryReloadConfig(tomlPath, lockedWorkspaceName, cityRoot string) (*reloadResult, error) {
-	if err := ensureLegacyNamedPacksCached(cityRoot); err != nil {
-		return nil, fmt.Errorf("fetching packs: %w", err)
-	}
-	// Re-materialize any bundled pack synthetic caches that were written by a
-	// different binary version. The config loader's strict content-hash check
-	// rejects caches whose hash was produced by a binary whose embedded pack
-	// content differs from the running controller (e.g., after "gc import install"
-	// runs with a newer on-disk binary). EnsureBundledPacksCurrent repairs stale
-	// caches from the running binary's embedded packs before the loader validates.
-	if err := packman.EnsureBundledPacksCurrent(cityRoot); err != nil {
-		return nil, fmt.Errorf("refreshing bundled pack caches: %w", err)
-	}
-
-	if err := ensureBuiltinPacksForConfigLoad(fsys.OSFS{}, tomlPath, resolveLoadCityConfigWarningWriter()); err != nil {
-		return nil, err
-	}
-	newCfg, prov, err := config.LoadWithIncludes(fsys.OSFS{}, tomlPath, extraConfigFiles...)
+	newCfg, prov, err := composeCityConfigForReload(fsys.OSFS{}, tomlPath, cityRoot, extraConfigFiles)
 	if err != nil {
-		return nil, fmt.Errorf("parsing city.toml: %w", err)
+		return nil, err
 	}
 	applyFeatureFlags(newCfg)
 	reloadWarnings := append([]string(nil), prov.Warnings...)
@@ -1068,36 +1055,59 @@ func tryReloadConfig(tomlPath, lockedWorkspaceName, cityRoot string) (*reloadRes
 			warnings: reloadWarnings,
 		}
 	}
-	fatalWarnings, _ := splitStrictConfigWarnings(reloadWarnings)
-	if strictMode && len(fatalWarnings) > 0 {
-		warnings := append(append([]string(nil), reloadWarnings...), reloadStrictWarningHint)
-		result := resultWithWarnings(warnings)
-		return result, reloadWarningError{
-			err:      fmt.Errorf("strict mode: %d collision warning(s)", len(fatalWarnings)),
-			warnings: warnings,
+	if err := reloadcheck.Validate(newCfg, reloadWarnings, reloadcheck.Options{
+		Strict:              strictMode,
+		LockedWorkspaceName: lockedWorkspaceName,
+		CityPath:            filepath.Dir(tomlPath),
+		PackRuntimes:        validatePackRuntimeRegistrations,
+	}); err != nil {
+		var strictErr *reloadcheck.StrictWarningsError
+		if errors.As(err, &strictErr) {
+			warnings := append(append([]string(nil), reloadWarnings...), reloadStrictWarningHint)
+			return resultWithWarnings(warnings), reloadWarningError{
+				err:      err,
+				warnings: warnings,
+			}
 		}
+		return failWithWarnings(err)
 	}
-	if err := config.ValidateAgents(newCfg.Agents); err != nil {
-		return failWithWarnings(fmt.Errorf("validating agents: %w", err))
+	revs := config.ComputeRevisions(fsys.OSFS{}, prov, newCfg, cityRoot)
+	return &reloadResult{
+		Cfg:                  newCfg,
+		Prov:                 prov,
+		Revision:             revs.Full,
+		RevisionNoCityOrders: revs.NoCityOrders,
+		Warnings:             reloadWarnings,
+	}, nil
+}
+
+// composeCityConfigForReload readies the caches a reload's load depends on and
+// composes the city's configuration from fs exactly as a reload does: legacy
+// named packs fetched, bundled pack caches made current, builtin pack
+// readiness, then the full load with any extra config files. The pack-import
+// add composes its would-be city through this same function, so the two loads
+// cannot drift.
+func composeCityConfigForReload(fs fsys.FS, tomlPath, cityRoot string, extra []string) (*config.City, *config.Provenance, error) {
+	if err := ensureLegacyNamedPacksCached(cityRoot); err != nil {
+		return nil, nil, fmt.Errorf("fetching packs: %w", err)
 	}
-	if err := config.ValidateServices(newCfg.Services); err != nil {
-		return failWithWarnings(fmt.Errorf("validating services: %w", err))
+	// Re-materialize any bundled pack synthetic caches that were written by a
+	// different binary version. The config loader's strict content-hash check
+	// rejects caches whose hash was produced by a binary whose embedded pack
+	// content differs from the running controller (e.g., after "gc import install"
+	// runs with a newer on-disk binary). EnsureBundledPacksCurrent repairs stale
+	// caches from the running binary's embedded packs before the loader validates.
+	if err := packman.EnsureBundledPacksCurrent(cityRoot); err != nil {
+		return nil, nil, fmt.Errorf("refreshing bundled pack caches: %w", err)
 	}
-	if err := config.ValidateWebhooks(newCfg.Webhooks); err != nil {
-		return failWithWarnings(fmt.Errorf("validating webhooks: %w", err))
+	if err := ensureBuiltinPacksForConfigLoad(fs, tomlPath, resolveLoadCityConfigWarningWriter()); err != nil {
+		return nil, nil, err
 	}
-	if err := workspacesvc.ValidateRuntimeSupport(newCfg.Services); err != nil {
-		return failWithWarnings(fmt.Errorf("validating services: %w", err))
+	cfg, prov, err := config.LoadWithIncludes(fs, tomlPath, extra...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing city.toml: %w", err)
 	}
-	if err := validatePackRuntimeRegistrations(newCfg); err != nil {
-		return failWithWarnings(fmt.Errorf("validating pack runtimes: %w", err))
-	}
-	newName := loadedCityName(newCfg, filepath.Dir(tomlPath))
-	if newName != lockedWorkspaceName {
-		return failWithWarnings(fmt.Errorf("workspace.name changed from %q to %q (restart controller to apply)", lockedWorkspaceName, newName))
-	}
-	rev := config.Revision(fsys.OSFS{}, prov, newCfg, cityRoot)
-	return &reloadResult{Cfg: newCfg, Prov: prov, Revision: rev, Warnings: reloadWarnings}, nil
+	return cfg, prov, nil
 }
 
 // gracefulStopAll performs two-pass graceful shutdown:

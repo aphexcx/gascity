@@ -3,7 +3,7 @@ package config
 import (
 	"crypto/sha256"
 	"fmt"
-	"hash"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,7 +28,23 @@ type revisionSnapshot struct {
 // plus pack directory contents for any rigs with packs (including
 // plural pack lists and city-level packs).
 func Revision(fs fsys.FS, prov *Provenance, cfg *City, cityRoot string) string {
-	h := sha256.New()
+	return ComputeRevisions(fs, prov, cfg, cityRoot).Full
+}
+
+// Revisions pairs a config revision with the same hash taken without the
+// city's own orders/ folder. When Full changes and NoCityOrders does
+// not, the only change is to files in that folder.
+type Revisions struct {
+	Full         string
+	NoCityOrders string
+}
+
+// ComputeRevisions computes Revision and, in the same pass, the hash of
+// every part except the city's own orders/ folder. Orders folders inside
+// pack folders stay in both hashes.
+func ComputeRevisions(fs fsys.FS, prov *Provenance, cfg *City, cityRoot string) Revisions {
+	full, noCityOrders := sha256.New(), sha256.New()
+	h := io.MultiWriter(full, noCityOrders)
 
 	// Hash all config source files in stable order.
 	sources := make([]string, len(prov.Sources))
@@ -53,14 +69,14 @@ func Revision(fs fsys.FS, prov *Provenance, cfg *City, cityRoot string) string {
 	rigs := cfg.Rigs
 	for _, r := range rigs {
 		for _, ref := range r.Includes {
-			topoDir, _ := resolvePackRef(ref, cityRoot, cityRoot, false)
+			topoDir, _ := resolvePackRef(fs, ref, cityRoot, cityRoot, false)
 			writeRevisionDirHash(h, prov, "pack:"+r.Name+":"+ref, fs, topoDir)
 		}
 	}
 
 	// Hash city-level pack directory contents.
 	for _, ref := range cfg.Workspace.LegacyIncludes() {
-		topoDir, _ := resolvePackRef(ref, cityRoot, cityRoot, false)
+		topoDir, _ := resolvePackRef(fs, ref, cityRoot, cityRoot, false)
 		writeRevisionDirHash(h, prov, "city-pack:"+ref, fs, topoDir)
 	}
 
@@ -106,11 +122,19 @@ func Revision(fs fsys.FS, prov *Provenance, cfg *City, cityRoot string) string {
 	}
 	// Hash convention-discovered city-pack trees so adding or editing
 	// agents/commands/doctor content changes the effective revision too.
+	cityOrdersDir := filepath.Join(cityRoot, cityOrdersDirName)
 	for _, dir := range revisionConventionDirs(prov, fs, cityRoot) {
-		writeRevisionDirHash(h, prov, "city-discovery:"+dir, fs, dir)
+		w := h
+		if dir == cityOrdersDir {
+			w = full
+		}
+		writeRevisionDirHash(w, prov, "city-discovery:"+dir, fs, dir)
 	}
 
-	return fmt.Sprintf("%x", h.Sum(nil))
+	return Revisions{
+		Full:         fmt.Sprintf("%x", full.Sum(nil)),
+		NoCityOrders: fmt.Sprintf("%x", noCityOrders.Sum(nil)),
+	}
 }
 
 func (p *Provenance) captureRevisionSnapshot(fs fsys.FS, cfg *City, cityRoot string, mode CacheValidationMode) {
@@ -129,12 +153,12 @@ func (p *Provenance) captureRevisionSnapshot(fs fsys.FS, cfg *City, cityRoot str
 
 	for _, r := range cfg.Rigs {
 		for _, ref := range r.Includes {
-			topoDir, _ := resolvePackRef(ref, cityRoot, cityRoot, false, mode)
+			topoDir, _ := resolvePackRef(fs, ref, cityRoot, cityRoot, false, mode)
 			recordDir("pack:"+r.Name+":"+ref, topoDir)
 		}
 	}
 	for _, ref := range cfg.Workspace.LegacyIncludes() {
-		topoDir, _ := resolvePackRef(ref, cityRoot, cityRoot, false, mode)
+		topoDir, _ := resolvePackRef(fs, ref, cityRoot, cityRoot, false, mode)
 		recordDir("city-pack:"+ref, topoDir)
 	}
 	if tracksPackV2Imports(cfg) {
@@ -186,7 +210,7 @@ func (p *Provenance) recordMissingSourceContents(fs fsys.FS) {
 	}
 }
 
-func writeRevisionDirHash(h hash.Hash, prov *Provenance, label string, fs fsys.FS, dir string) {
+func writeRevisionDirHash(h io.Writer, prov *Provenance, label string, fs fsys.FS, dir string) {
 	topoHash, ok := revisionSnapshotDirHash(prov, label)
 	if !ok {
 		topoHash = packContentHashRecursive(fs, dir, false)
@@ -194,7 +218,7 @@ func writeRevisionDirHash(h hash.Hash, prov *Provenance, label string, fs fsys.F
 	writeRevisionBytes(h, label, []byte(topoHash))
 }
 
-func writeRevisionBytes(h hash.Hash, label string, data []byte) {
+func writeRevisionBytes(h io.Writer, label string, data []byte) {
 	h.Write([]byte(label)) //nolint:errcheck // hash.Write never errors
 	h.Write([]byte{0})     //nolint:errcheck // hash.Write never errors
 	h.Write(data)          //nolint:errcheck // hash.Write never errors
@@ -321,7 +345,8 @@ func revisionPackDir(ref, declDir, cityRoot string) (string, bool) {
 	if strings.TrimSpace(ref) == "" {
 		return "", false
 	}
-	dir, err := resolvePackRef(ref, declDir, cityRoot, false)
+	// Watch targets name real directories, so they resolve against the disk.
+	dir, err := resolvePackRef(fsys.OSFS{}, ref, declDir, cityRoot, false)
 	if err != nil || strings.TrimSpace(dir) == "" {
 		return "", false
 	}
@@ -353,7 +378,10 @@ func tracksPackV2Imports(cfg *City) bool {
 	return false
 }
 
-var conventionDiscoveryDirNames = []string{"agents", "commands", "doctor", "formulas", "orders", "template-fragments", "skills", "mcp"}
+// cityOrdersDirName is the convention folder that holds the city's own orders.
+const cityOrdersDirName = "orders"
+
+var conventionDiscoveryDirNames = []string{"agents", "commands", "doctor", "formulas", cityOrdersDirName, "template-fragments", "skills", "mcp"}
 
 // ConventionDiscoveryDirNames returns the fixed top-level directory names
 // whose contents participate in convention-based pack discovery.

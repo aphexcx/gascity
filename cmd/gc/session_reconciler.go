@@ -1632,6 +1632,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	defer func() {
 		telemetry.RecordReconcileCycle(context.Background(), startedThisTick)
 	}()
+	// The idle probes this pass launches are from an earlier pass for the next.
+	defer dt.endReconcilePass()
 	if ctx != nil && ctx.Err() != nil {
 		return 0
 	}
@@ -4035,7 +4037,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	awakeWorkBeads, awakeReadyFlags := reconcileOpts.poolStartDeferredTriggers.filterWithFlags(
 		assignedWorkBeads, reconcileOpts.assignedWorkStoreRefs, reconcileOpts.readyAssignedFlags)
 	awakeInput, runtimeObservationErrors := buildAwakeInputFromReconcilerWithObservationErrors(
-		cfg, cityPath, sessionInfos, poolDesired, namedSessionDemand, namedRoutedDemand, workSet, readyWaitSet,
+		cfg, cityPath, sessionInfos, poolDesired, reconcileOpts.cityPoolDemandTemplates, namedSessionDemand, namedRoutedDemand, workSet, readyWaitSet,
 		awakeWorkBeads, awakeReadyFlags, wakeTargets, sp, clk.Now(),
 	)
 	awakeInput.DeferredTriggers = reconcileOpts.poolStartDeferredTriggers
@@ -4442,6 +4444,25 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue
 				}
 			}
+			// A live city pool seat withheld from the scaled wake holds no
+			// ticket, but it can still be inside a turn: it closed its ticket
+			// and is writing its record, or its claim is under way. Its drain
+			// begins only once it passes the idle observation, read from a
+			// probe an earlier pass launched.
+			cityPoolSeat := reason == "no-wake-reason" && hasDec && decision.Reason == awakeReasonCityPoolUnselected
+			if cityPoolSeat && dt.get(target.info.ID) == nil {
+				if !dt.idleProbeFromEarlierPass(target.info.ID) {
+					continue
+				}
+				quiet, observationErr := idleProbeShowsQuietInfo(info, eval, dt, sp)
+				if observationErr != nil {
+					fmt.Fprintf(stderr, "session reconciler: deferring city pool seat drain for %s after activity observation failure: %v\n", name, observationErr) //nolint:errcheck
+					continue
+				}
+				if !quiet {
+					continue
+				}
+			}
 			if reason != "idle" {
 				clearCompletedIdleProbe(target.info.ID, dt)
 			}
@@ -4463,11 +4484,18 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				}
 			}
 			if beginSessionDrainInfo(info, sp, dt, reason, clk, defaultDrainTimeout) {
-				fmt.Fprintf(stdout, "Draining session '%s': %s\n", name, reason) //nolint:errcheck
+				drainLine := reason
+				payload := traceRecordPayload{"sleep_intent": intent}
+				if cityPoolSeat {
+					if ds := dt.get(target.info.ID); ds != nil {
+						ds.sleepReason = string(sessionpkg.SleepReasonIdle)
+					}
+					drainLine += " (" + awakeReasonCityPoolUnselected + ")"
+					payload["wake_reason"] = awakeReasonCityPoolUnselected
+				}
+				fmt.Fprintf(stdout, "Draining session '%s': %s\n", name, drainLine) //nolint:errcheck
 				if trace != nil {
-					trace.RecordDecision(TraceSiteReconcilerDrainDecision, TraceReasonCode(reason), TraceOutcomeDrain, target.tp.TemplateName, name, traceRecordPayload{
-						"sleep_intent": intent,
-					})
+					trace.RecordDecision(TraceSiteReconcilerDrainDecision, TraceReasonCode(reason), TraceOutcomeDrain, target.tp.TemplateName, name, payload)
 				}
 			}
 		}
@@ -6421,6 +6449,20 @@ func shouldBeginIdleDrainInfo(
 	if eval.Policy.Class == config.SessionSleepNonInteractive {
 		return true, nil
 	}
+	return idleProbeShowsQuietInfo(info, eval, dt, sp)
+}
+
+// idleProbeShowsQuietInfo is the idle observation: a finished idle probe found
+// the session at rest, and the runtime reports no activity since the probe
+// answered. It consumes a finished probe. A runtime without full sleep
+// capability cannot make the observation, so it never passes. The city pool
+// arm reads it only once the probe is from an earlier pass.
+func idleProbeShowsQuietInfo(
+	info sessionpkg.Info,
+	eval wakeEvaluation,
+	dt *drainTracker,
+	sp runtime.Provider,
+) (bool, error) {
 	if eval.Policy.Capability != runtime.SessionSleepCapabilityFull || sp == nil {
 		return false, nil
 	}
@@ -6482,10 +6524,11 @@ func selectIdleProbeTargets(
 			continue
 		}
 		eval, ok := wakeEvals[target.info.ID]
-		if !ok || len(eval.Reasons) > 0 || !eval.ConfigSuppressed || !eval.Policy.enabled() {
+		if !ok || len(eval.Reasons) > 0 {
 			continue
 		}
-		if eval.Policy.Class == config.SessionSleepNonInteractive {
+		idleSleep := eval.ConfigSuppressed && eval.Policy.enabled() && eval.Policy.Class != config.SessionSleepNonInteractive
+		if !idleSleep && !cityPoolSeatAwaitsIdleObservation(eval) {
 			continue
 		}
 		candidates = append(candidates, target.info.ID)
@@ -6537,6 +6580,16 @@ func launchIdleProbes(
 			dt.finishIdleProbe(beadID, probe, err == nil, clk.Now().UTC())
 		}(target.info.ID, name, probe)
 	}
+}
+
+// cityPoolSeatAwaitsIdleObservation reports whether eval is a city pool seat
+// withheld from the scaled wake whose runtime can make the idle observation
+// its drain waits for. A non-interactive seat shows the probe no prompt, so it
+// takes no probe slot and is never stopped by this rule.
+func cityPoolSeatAwaitsIdleObservation(eval wakeEvaluation) bool {
+	return eval.Reason == awakeReasonCityPoolUnselected &&
+		eval.Policy.Capability == runtime.SessionSleepCapabilityFull &&
+		eval.Policy.Class != config.SessionSleepNonInteractive
 }
 
 func clearCompletedIdleProbe(beadID string, dt *drainTracker) {
@@ -6994,8 +7047,8 @@ func relaunchAgentForLaunchDrift(
 	// buildPreparedStart*, NOT prepareStartCandidateForCity — the session is alive,
 	// not waking, so no preWakeCommit / named-template refresh. The SECOND return
 	// value is the fold-coherent Info: every start-prep mutation (stale-resume
-	// clear, session_key / instance_token mint) is folded onto it the moment it
-	// persists, so it is the post-prepare state on the success AND the error return.
+	// clear, instance_token mint) is folded onto it the moment it persists, so it
+	// is the post-prepare state on the success AND the error return.
 	prepared, preparedInfo, err := buildPreparedStartWithWorkDirResolver(startCandidate{info: info, tp: tp}, cityPath, cfg, store, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "session reconciler: preparing relaunch config for %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
@@ -7006,10 +7059,16 @@ func relaunchAgentForLaunchDrift(
 	// means a concurrent bead mutation or a derivation divergence between the
 	// hash-form and prepared configs — take the full restart rather than
 	// relaunch-then-rebaseline against an unverified baseline.
+	//
+	// A key buildPreparedStart generated for the launch stays off the bead and off
+	// preparedInfo until the launch stores it (storeLaunchSessionKey), so the guard
+	// and the abort folds below judge the key the relaunch command carries.
+	launchInfo := preparedInfo
+	launchInfo.SessionKey = prepared.sessionKeyPrepared
 	if prepared.coreHash != currentHash || prepared.provisionHash != storedProvisionHash || prepared.launchHash == storedLaunchHash {
 		fmt.Fprintf(stderr, "session reconciler: relaunch precondition skew for %s (core=%v provision=%v launch-unchanged=%v); falling back to full restart\n", //nolint:errcheck
 			name, prepared.coreHash != currentHash, prepared.provisionHash != storedProvisionHash, prepared.launchHash == storedLaunchHash)
-		return false, relaunchAbortResidueFold(preparedInfo, sessFront, hadResumeKeyBeforePrepare)
+		return false, relaunchAbortResidueFold(launchInfo, sessFront, hadResumeKeyBeforePrepare)
 	}
 	// A warm-box relaunch resumes a TRACKED conversation. When the bead carried no
 	// session_key before preparation but buildPreparedStart minted one — a
@@ -7030,9 +7089,15 @@ func relaunchAgentForLaunchDrift(
 	// cleared it and zeroed started_config_hash before re-minting, so firstStart is
 	// true, the command is a fresh `--session-id`, and hadResumeKeyBeforePrepare is
 	// true, so this guard does not fire.
-	if mintedSpeculativeResumeKey := !hadResumeKeyBeforePrepare && strings.TrimSpace(preparedInfo.SessionKey) != ""; mintedSpeculativeResumeKey {
+	if mintedSpeculativeResumeKey := !hadResumeKeyBeforePrepare && strings.TrimSpace(launchInfo.SessionKey) != ""; mintedSpeculativeResumeKey {
 		fmt.Fprintf(stderr, "session reconciler: launch-drift relaunch for %s minted a speculative resume key (no prior conversation); falling back to full restart\n", name) //nolint:errcheck
-		return false, relaunchAbortResidueFold(preparedInfo, sessFront, hadResumeKeyBeforePrepare)
+		return false, relaunchAbortResidueFold(launchInfo, sessFront, hadResumeKeyBeforePrepare)
+	}
+	// The relaunch is the launch: store the key its command carries now. A key
+	// another writer stored since prepare stands, and the full restart takes over.
+	if err := storeLaunchSessionKey(prepared, sessFront); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
+		return false, relaunchAbortResidueFold(launchInfo, sessFront, hadResumeKeyBeforePrepare)
 	}
 	if err := r.Relaunch(ctx, name, prepared.cfg); err != nil {
 		// ErrRelaunchUnsupported (a wrapper whose backend cannot relaunch) or a
@@ -7041,7 +7106,11 @@ func relaunchAgentForLaunchDrift(
 		if !errors.Is(err, runtime.ErrRelaunchUnsupported) {
 			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
 		}
-		return false, relaunchAbortResidueFold(preparedInfo, sessFront, hadResumeKeyBeforePrepare)
+		// No process received the key stored for this relaunch.
+		if restoreErr := restoreReusedSessionKey(prepared, sessFront); restoreErr != nil {
+			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v\n", name, restoreErr) //nolint:errcheck
+		}
+		return false, relaunchAbortResidueFold(launchInfo, sessFront, hadResumeKeyBeforePrepare)
 	}
 	fmt.Fprintf(stdout, "Launch-only config change for '%s', relaunched agent in warm box\n", tp.DisplayName()) //nolint:errcheck
 	// Rebaseline the Core baseline (started_config_hash) and the partition
@@ -7101,23 +7170,32 @@ func relaunchAgentForLaunchDrift(
 // speculatively-minted resume key from surviving the fallback.
 //
 // When the bead carried no session_key before preparation,
-// buildPreparedStartWithWorkDirResolver minted one (persisting it to the store
-// via SetMarker) so it could build the relaunch command. That key names a
-// conversation the aborted relaunch never created. Left in place,
-// resetConfiguredNamedSessionForConfigDrift would see a non-empty session_key
-// plus the stale started_config_hash and PRESERVE both, so the next start would
-// --resume a phantom conversation instead of doing the fresh restart the fallback
-// is meant to provide. Clear the speculative key exactly as buildPreparedStart's
-// own stale-resume guard does (session_key + started_config_hash +
-// continuation_reset_pending, persisted to the store and folded onto the local
-// Info), whose pendingCreateResidueFold below then carries the cleared
-// started_config_hash onto the caller's snapshot.
+// buildPreparedStartWithWorkDirResolver minted one so it could build the
+// relaunch command; the caller passes an info carrying it. That key names a
+// conversation the aborted relaunch never created, and it never reached the
+// bead: prepare stores no key it generates, and the relaunch stores it only
+// when it relaunches. The fallback must still be the fresh restart it is meant
+// to be, so clear the rest of what buildPreparedStart's own stale-resume guard
+// clears (started_config_hash + continuation_reset_pending + the priming
+// markers, persisted to the store and folded onto the local Info), whose
+// pendingCreateResidueFold below then carries the cleared started_config_hash
+// onto the caller's snapshot. The bead's session_key is not written: any key
+// there was stored by another writer after this snapshot.
 //
 // When a real resume key predated preparation, leave it untouched so the fallback
 // resumes the prior conversation (the intended preserve-resume path).
 func relaunchAbortResidueFold(info sessionpkg.Info, sessFront *sessionpkg.Store, hadResumeKeyBeforePrepare bool) map[string]string {
 	if !hadResumeKeyBeforePrepare && strings.TrimSpace(info.SessionKey) != "" {
-		info = info.ApplyPatch(clearStaleResumeKeyMetadata(info.ID, sessFront))
+		// The patch alone (no handle, no store): the speculative key never
+		// reached the bead, so the session_key there is another writer's (a
+		// launch that stored its own key since this snapshot) and is left alone.
+		patch := clearStaleResumeKeyMetadata("", nil)
+		delete(patch, "session_key")
+		if sessFront != nil && strings.TrimSpace(info.ID) != "" {
+			_ = sessFront.ApplyPatch(info.ID, patch)
+			recordLegacyCompareWrites(info.ID, "clearStaleResumeKeyMetadata", patch)
+		}
+		info = info.ApplyPatch(patch)
 	}
 	return pendingCreateResidueFold(info)
 }

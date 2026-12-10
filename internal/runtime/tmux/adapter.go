@@ -1878,7 +1878,10 @@ const startupNudgeRetryBudgetFraction = 0.5
 // send's delivery cycle: Claude Code queues input typed mid-turn
 // rather than rejecting it, so a resend against an already-busy pane risks
 // enqueueing a second copy of the nudge behind the one that just landed
-// (gastownhall/gascity#5019 review discussion). busy may be nil, in which
+// (gastownhall/gascity#5019 review discussion). The exception is a send that
+// read its own paste still in the input line (ErrNudgeNotSubmitted): that
+// paste has not been taken, so busy returns that error instead of nil and the
+// caller's warning and record name the unsubmitted paste. busy may be nil, in which
 // case this check is skipped and the ladder behaves as before. A busy
 // check's own error is treated the same as "not busy" — best-effort, never
 // a reason to fail the retry loop itself.
@@ -1925,12 +1928,15 @@ func sendStartupNudgeWithRetry(ctx context.Context, send func() error, sleep fun
 		}
 	}
 
-	var err error
-	mayHaveDelivered := false
+	// landed is the latest send that may have delivered this nudge. A later
+	// deferral sends nothing and does not replace it.
+	var err, landed error
 	for attempt := 0; ; attempt++ {
 		err = send()
 		unconfirmed := errors.Is(err, ErrNudgeSubmitUnconfirmed)
-		mayHaveDelivered = mayHaveDelivered || unconfirmed
+		if unconfirmed {
+			landed = err
+		}
 		if !unconfirmed && !errors.Is(err, ErrNudgeDraftDeferred) {
 			return err
 		}
@@ -1948,8 +1954,14 @@ func sendStartupNudgeWithRetry(ctx context.Context, send func() error, sleep fun
 		if ctx.Err() != nil {
 			return err
 		}
-		if mayHaveDelivered && busy != nil {
+		if landed != nil && busy != nil {
 			if isBusy, _ := busy(); isBusy {
+				if errors.Is(landed, runtime.ErrNudgeNotSubmitted) {
+					// The runtime read this paste still in the input line, so
+					// a busy pane is not its turn. Resending is what the busy
+					// check rules out; the caller warns and records it.
+					return landed
+				}
 				return nil
 			}
 		}

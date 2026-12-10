@@ -1,0 +1,19 @@
+
+⏺ Running sleep 20 · 7s
+  ⎿  $ sleep 20 (7s)
+     (ctrl+b to run in background)
+
+❯ A second synthetic prompt.
+  ⎿  Queued · ctrl+x ctrl+s to send now
+
+
+
+✢ Wrangling… (10s · ↓ 77 tokens)
+  ⎿  Tip: Drag and drop images into your terminal
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Press up to edit queued messages
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   scratch  0k/1000k 0%                                                                      Model · medium
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
+

@@ -35,29 +35,29 @@ func TestHandleProviderCreate_AllowsBaseOnlyDescendant(t *testing.T) {
 	}
 }
 
-func TestHandleProviderCreate_PersistsACPTransportOverrides(t *testing.T) {
+// ACP transport overrides are a command line, which comes from the config file,
+// not from a request: a create body that carries them is refused with a 422
+// naming each field, and no provider is created.
+func TestHandleProviderCreate_RefusesACPTransportOverrides(t *testing.T) {
 	fs := newFakeMutatorState(t)
 	srv := New(fs)
 	h := newTestCityHandlerWith(t, fs, srv)
 
 	req := newPostRequest(cityURL(fs, "/providers"), strings.NewReader(
-		`{"name":"custom-acp","command":"custom","acp_command":"custom-acp","acp_args":["rpc","--stdio"]}`))
+		`{"name":"custom-acp","base":"builtin:codex","acp_command":"custom-acp","acp_args":["rpc"]}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusCreated, rec.Body.String())
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusUnprocessableEntity, rec.Body.String())
 	}
-
-	spec, ok := fs.cfg.Providers["custom-acp"]
-	if !ok {
-		t.Fatal("provider custom-acp not created")
+	for _, field := range []string{"acp_command", "acp_args"} {
+		if !strings.Contains(rec.Body.String(), `"location":"body.`+field+`"`) {
+			t.Fatalf("body = %s, want an error located at body.%s", rec.Body.String(), field)
+		}
 	}
-	if spec.ACPCommand != "custom-acp" {
-		t.Fatalf("ACPCommand = %q, want %q", spec.ACPCommand, "custom-acp")
-	}
-	if len(spec.ACPArgs) != 2 || spec.ACPArgs[0] != "rpc" || spec.ACPArgs[1] != "--stdio" {
-		t.Fatalf("ACPArgs = %#v, want [rpc --stdio]", spec.ACPArgs)
+	if _, ok := fs.cfg.Providers["custom-acp"]; ok {
+		t.Fatal("provider custom-acp was created by a refused request")
 	}
 }
 
@@ -67,7 +67,7 @@ func TestHandleProviderCreate_PersistsOptionDefaults(t *testing.T) {
 	h := newTestCityHandlerWith(t, fs, srv)
 
 	req := newPostRequest(cityURL(fs, "/providers"), strings.NewReader(
-		`{"name":"custom-model","command":"custom","option_defaults":{"model":"x"}}`))
+		`{"name":"custom-model","base":"builtin:codex","option_defaults":{"model":"x"}}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
@@ -120,7 +120,7 @@ func TestHandleProviderUpdate_UpdatesInheritanceFields(t *testing.T) {
 	srv := New(fs)
 	h := newTestCityHandlerWith(t, fs, srv)
 
-	req := httptest.NewRequest(http.MethodPatch, cityURL(fs, "/provider/custom"), strings.NewReader(`{"base":"builtin:codex","args_append":["--sandbox"],"options_schema_merge":"by_key"}`))
+	req := httptest.NewRequest(http.MethodPatch, cityURL(fs, "/provider/custom"), strings.NewReader(`{"base":"builtin:codex","options_schema_merge":"by_key"}`))
 	req.Header.Set("X-GC-Request", "true")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -133,36 +133,39 @@ func TestHandleProviderUpdate_UpdatesInheritanceFields(t *testing.T) {
 	if spec.Base == nil || *spec.Base != "builtin:codex" {
 		t.Fatalf("Base = %#v, want builtin:codex", spec.Base)
 	}
-	if len(spec.ArgsAppend) != 1 || spec.ArgsAppend[0] != "--sandbox" {
-		t.Fatalf("ArgsAppend = %#v, want [--sandbox]", spec.ArgsAppend)
-	}
 	if spec.OptionsSchemaMerge != "by_key" {
 		t.Fatalf("OptionsSchemaMerge = %q, want by_key", spec.OptionsSchemaMerge)
 	}
 }
 
-func TestHandleProviderUpdate_UpdatesACPTransportOverrides(t *testing.T) {
+// ACP transport overrides written in the config file stay as written: an
+// update body that carries them is refused with a 422 naming each field.
+func TestHandleProviderUpdate_RefusesACPTransportOverrides(t *testing.T) {
 	fs := newFakeMutatorState(t)
-	fs.cfg.Providers["custom"] = fs.cfg.Providers["test-agent"]
+	custom := fs.cfg.Providers["test-agent"]
+	custom.ACPCommand = "from-config"
+	custom.ACPArgs = []string{"from-config"}
+	fs.cfg.Providers["custom"] = custom
 	srv := New(fs)
 	h := newTestCityHandlerWith(t, fs, srv)
 
 	req := httptest.NewRequest(http.MethodPatch, cityURL(fs, "/provider/custom"), strings.NewReader(
-		`{"acp_command":"custom-acp","acp_args":["rpc","--stdio"]}`))
+		`{"acp_command":"custom-acp","acp_args":["rpc"]}`))
 	req.Header.Set("X-GC-Request", "true")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusUnprocessableEntity, rec.Body.String())
 	}
-
+	for _, field := range []string{"acp_command", "acp_args"} {
+		if !strings.Contains(rec.Body.String(), `"location":"body.`+field+`"`) {
+			t.Fatalf("body = %s, want an error located at body.%s", rec.Body.String(), field)
+		}
+	}
 	spec := fs.cfg.Providers["custom"]
-	if spec.ACPCommand != "custom-acp" {
-		t.Fatalf("ACPCommand = %q, want %q", spec.ACPCommand, "custom-acp")
-	}
-	if len(spec.ACPArgs) != 2 || spec.ACPArgs[0] != "rpc" || spec.ACPArgs[1] != "--stdio" {
-		t.Fatalf("ACPArgs = %#v, want [rpc --stdio]", spec.ACPArgs)
+	if spec.ACPCommand != "from-config" || len(spec.ACPArgs) != 1 || spec.ACPArgs[0] != "from-config" {
+		t.Fatalf("ACP overrides changed by a refused request: command=%q args=%#v", spec.ACPCommand, spec.ACPArgs)
 	}
 }
 

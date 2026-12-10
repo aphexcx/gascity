@@ -43,6 +43,7 @@ go_test(
     name = "extmsg_test",
     srcs = [
         "agent_binding_test.go",
+        "binding_cache_lock_test.go",
         "binding_survival_test.go",
         "conditional_binding_test.go",
         "default_route_test.go",

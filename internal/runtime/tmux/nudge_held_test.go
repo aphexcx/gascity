@@ -282,8 +282,10 @@ func TestOwnedPasteShape(t *testing.T) {
 	})
 	t.Run("unseen paste age limit", checkUnseenPasteAgeLimit)
 	t.Run("unseen paste retirement guards", checkUnseenPasteRetirementGuards)
+	t.Run("unseen paste retirement defers to hook phase", checkUnseenPasteRetirementDefersToHookPhase)
 	t.Run("record inline rendering before retry", checkRecoveryBindsLateInlineRendering)
 	t.Run("late inline paste after an empty-composer hold", checkLateInlinePasteAfterUnseenHold)
+	t.Run("late paste during hook phase records shape without submitting", checkLatePasteDuringHookPhase)
 	t.Run("unobserved shape on another provider", checkUnobservedShapeOnAnotherProvider)
 	t.Run("empty composer before late render", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -631,6 +633,78 @@ func checkLateInlinePasteAfterUnseenHold(t *testing.T) {
 			})
 		})
 	}
+}
+
+// An empty-composer hold for an unseen paste runs before the hook-phase check
+// so the mark is preserved while waiting; once the limit retires the mark, the
+// hook-phase check still defers without pasting into the hook phase.
+func checkUnseenPasteRetirementDefersToHookPhase(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, h := newHookPhasePane(t)
+		const first = "one\ntwo\nthree"
+		if d, err := tm.nudgeSessionDeliveryWith(t.Name(), first, func(_, text string, _ time.Duration) (int, error) {
+			return len(text), nil
+		}); err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed {
+			t.Fatalf("unseen first paste: delivery=%+v err=%v", d, err)
+		}
+		mark := h.options[nudgeDraftPayloadOption]
+		if mark != runtime.NudgePayloadDigest(first) || !strings.HasSuffix(h.options[nudgeDraftShapeOption], ":") {
+			t.Fatalf("unseen mark not staged: payload=%q shape=%q", mark, h.options[nudgeDraftShapeOption])
+		}
+		h.hookUntil = time.Now().Add(time.Hour)
+		refused := func(_, _ string, _ time.Duration) (int, error) {
+			t.Fatal("pasted while unseen hold or hook phase was active")
+			return 0, nil
+		}
+		d, err := tm.nudgeSessionDeliveryWith(t.Name(), "next", refused)
+		if !errors.Is(err, runtime.ErrNudgePasteUnseen) || d.Held == nil || d.Held.State != "own_paste" {
+			t.Fatalf("before limit: delivery=%+v err=%v, want unseen-paste hold", d, err)
+		}
+		if h.options[nudgeDraftPayloadOption] != mark {
+			t.Fatalf("unseen mark cleared before limit: %q", h.options[nudgeDraftPayloadOption])
+		}
+		h.ageHold(t, DefaultConfig().NudgeUnseenPasteAge)
+		d, err = tm.nudgeSessionDeliveryWith(t.Name(), "next", refused)
+		requirePlainHookPhaseDeferral(t, d, err)
+		if h.options[nudgeDraftPayloadOption] != "" || h.enters != 0 {
+			t.Fatalf("after limit in hook phase: payload=%q enters=%d, want mark retired and zero enters", h.options[nudgeDraftPayloadOption], h.enters)
+		}
+	})
+}
+
+// When a late paste appears while a prompt's hooks run, a same-message retry
+// records its rendering shape and still defers with a plain hook-phase error
+// (no Enter, no draft hold). Once the hook phase ends, the next retry submits
+// the recorded draft without repasting.
+func checkLatePasteDuringHookPhase(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, h := newHookPhasePane(t)
+		const first = "Run gc hook --claim now, then report the result"
+		if d, err := tm.nudgeSessionDeliveryWith(t.Name(), first, func(_, text string, _ time.Duration) (int, error) {
+			return len(text), nil
+		}); err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed {
+			t.Fatalf("unseen first paste: delivery=%+v err=%v", d, err)
+		}
+		if !strings.HasSuffix(h.options[nudgeDraftShapeOption], ":") {
+			t.Fatalf("shape already recorded: %q", h.options[nudgeDraftShapeOption])
+		}
+		h.draft = first
+		h.hookUntil = time.Now().Add(time.Hour)
+		refused := func(_, _ string, _ time.Duration) (int, error) {
+			t.Fatal("retry pasted again")
+			return 0, nil
+		}
+		d, err := tm.nudgeSessionDeliveryWith(t.Name(), first, refused)
+		requirePlainHookPhaseDeferral(t, d, err)
+		if h.enters != 0 || !strings.HasSuffix(h.options[nudgeDraftShapeOption], ":"+runtime.NudgePayloadDigest(first)) {
+			t.Fatalf("during hook phase: enters=%d shape=%q, want 0 enters and recorded shape", h.enters, h.options[nudgeDraftShapeOption])
+		}
+		h.hookUntil = time.Time{}
+		d, err = tm.nudgeSessionDeliveryWith(t.Name(), first, refused)
+		if err != nil || d.Submit != runtime.NudgeSubmitConfirmed || h.enters != 1 || !slices.Equal(h.submitted, []string{first}) {
+			t.Fatalf("after hook phase: delivery=%+v err=%v enters=%d submitted=%q", d, err, h.enters, h.submitted)
+		}
+	})
 }
 
 // A pane of another provider never records a late rendering, so an unobserved

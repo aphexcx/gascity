@@ -224,6 +224,11 @@ func TestStartupContentRebaselineWriteObservation(t *testing.T) {
 					if kase == "pre_receipt" {
 						// The new launch has not installed its record yet. A prior
 						// repair hash may remain, but this snapshot sees no receipt.
+						// The launch stores its session key just before its record,
+						// so the snapshot falls between the two.
+						if err := storeLaunchSessionKey(prepared, front); err != nil {
+							t.Fatal(err)
+						}
 						if err := front.ApplyPatch(f.beadID, sessionpkg.MetadataPatch{sessionpkg.StartupContentMetadataKey: ""}); err != nil {
 							t.Fatal(err)
 						}

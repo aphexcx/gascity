@@ -171,7 +171,7 @@ func (s *bindingService) resolveAndRepairInboundBinding(ctx context.Context, ref
 
 	var binding *SessionBindingRecord
 	var repairErr error
-	err = withBindingLock(s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() error {
 		var resolveErr error
 		binding, resolveErr = resolveActiveBindingLocked(ctx, s.store, s.delivery, s.transcript, ref, timeNow())
 		if resolveErr != nil || binding == nil {

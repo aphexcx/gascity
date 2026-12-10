@@ -89,7 +89,7 @@ func TestProviderCreateIdempotentReplay(t *testing.T) {
 
 	// fakeMutatorState.CreateProvider rejects duplicates with ErrAlreadyExists,
 	// so a replay that re-ran the create would surface as a 409 here.
-	body := `{"name":"ollama","command":"ollama run"}`
+	body := `{"name":"ollama","base":"builtin:codex"}`
 	first := postIdempotent(t, h, cityURL(fs, "/providers"), "prov-create-1", body)
 	if first.Code != http.StatusCreated {
 		t.Fatalf("first create: status = %d, want 201; body = %s", first.Code, first.Body.String())
@@ -367,7 +367,7 @@ func TestSupervisorCityCreateIdempotentReplay(t *testing.T) {
 func TestPackAddIdempotentReplay(t *testing.T) {
 	calls := 0
 	orig := packAddImport
-	packAddImport = func(_ fsys.FS, _, source, _, version string) (*importsvc.AddResult, error) {
+	packAddImport = func(_ fsys.FS, _, source, _, version string, _ importsvc.Deps) (*importsvc.AddResult, error) {
 		calls++
 		return &importsvc.AddResult{Name: "review", Source: source, Version: version, GitBacked: true}, nil
 	}

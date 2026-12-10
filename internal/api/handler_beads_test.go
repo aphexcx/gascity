@@ -2366,14 +2366,14 @@ func TestPackListAddRemoveShareNamespace(t *testing.T) {
 		}
 		return out, nil
 	}
-	packAddImport = func(_ fsys.FS, _, source, name, version string) (*importsvc.AddResult, error) {
+	packAddImport = func(_ fsys.FS, _, source, name, version string, _ importsvc.Deps) (*importsvc.AddResult, error) {
 		if name == "" {
 			name = "review"
 		}
 		bindings[name] = config.Import{Source: source, Version: version}
 		return &importsvc.AddResult{Name: name, Source: source, Version: version, GitBacked: true}, nil
 	}
-	packRemoveImport = func(_ fsys.FS, _, name string) (*importsvc.RemoveResult, error) {
+	packRemoveImport = func(_ fsys.FS, _, name string, _ importsvc.Deps) (*importsvc.RemoveResult, error) {
 		if _, ok := bindings[name]; !ok {
 			return nil, importsvc.ErrNotFound
 		}

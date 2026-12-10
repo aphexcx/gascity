@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
@@ -238,6 +239,19 @@ type preparedStart struct {
 	launchHash             string
 	startupContentPrevious string
 	startupContentPrepared bool
+	// sessionKeyPrevious is the session_key the bead held before prepare.
+	// sessionKeyStored is what prepare left on the bead: "" after its
+	// stale-resume clear, otherwise sessionKeyPrevious. sessionKeyPrepared is the
+	// key the prepared launch carries; when prepare generated it, it differs
+	// from sessionKeyStored and reaches the store only through
+	// storeLaunchSessionKey, once the start has decided to launch a process
+	// with it, which sets sessionKeyLaunchStored. A start that adopts a runtime
+	// it did not launch gave its key to no process, so restoreReusedSessionKey
+	// puts sessionKeyPrevious back over whatever this pass left on the bead.
+	sessionKeyPrevious     string
+	sessionKeyStored       string
+	sessionKeyPrepared     string
+	sessionKeyLaunchStored bool
 	// promptDelivered reports whether a delivery mechanism was selected for
 	// THIS incarnation's rendered startup prompt (S19 confirmation signal 1)
 	// — a pure routing decision, not I/O: it means delivery was
@@ -371,6 +385,9 @@ type startExecutionOptions struct {
 	readyAssignedFlags        []bool
 	poolStartDeferredTriggers workStartDeferrals
 	assignedWorkStoreRefs     []string
+	// cityPoolDemandTemplates is DesiredStateResult.cityPoolDemandTemplates for
+	// the snapshot this pass reconciles. Nil rules no pool's scaled wake.
+	cityPoolDemandTemplates map[string]bool
 	// assignedWorkStores is index-aligned with the assignedWorkBeads passed to
 	// the same reconcile pass: the store each row was read through. The
 	// orphan-close tie-break releases through it instead of re-deriving an owner
@@ -501,6 +518,14 @@ func withPoolStartDeferrals(deferred workStartDeferrals, refs []string) startExe
 	return func(opts *startExecutionOptions) {
 		opts.poolStartDeferredTriggers = deferred
 		opts.assignedWorkStoreRefs = refs
+	}
+}
+
+// withCityPoolDemandTemplates carries the snapshot's eligible city pools with a
+// complete demand read into the wake pass. It does not recompute eligibility.
+func withCityPoolDemandTemplates(templates map[string]bool) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.cityPoolDemandTemplates = templates
 	}
 }
 
@@ -976,9 +1001,11 @@ func prepareStartCandidateForCity(
 	}
 	candidate = refreshConfiguredNamedStartCandidate(candidate, cityPath, cityName, cfg, sp, store, clk, stderr)
 	// buildPreparedStart folds its own post-append mutations (stale-resume clears,
-	// session_key / instance_token mints) onto candidate.info at their write sites, so
-	// the returned prepared.candidate.info stays coherent with the store WITHOUT a
-	// second re-Get. The post-prep reads (session_key at runPreparedStartCandidate;
+	// the instance_token mint) onto candidate.info at their write sites, so the
+	// returned prepared.candidate.info stays coherent with the store WITHOUT a
+	// second re-Get; a session key it generates for the launch is stored and
+	// folded only at the launch (storeLaunchSessionKey). The post-prep reads
+	// (session_key at runPreparedStartCandidate;
 	// recordWakeFailure's session_key/started_config_hash) read that folded twin. The
 	// partial-Info second return is only load-bearing for recoverRunningPendingCreate's
 	// abort residue; here the prepared already carries it, so it is discarded.
@@ -1037,10 +1064,13 @@ func buildPreparedStart(
 }
 
 // buildPreparedStartWithWorkDirResolver builds the prepared start for a candidate,
-// persisting a few start-prep mutations (stale-resume clear, session_key /
-// instance_token mints) through the session front door and folding each onto the
-// local candidate.info the moment it lands. It returns that (possibly partially
-// folded) Info as the SECOND value on EVERY path — success and error alike — because
+// persisting a few start-prep mutations (stale-resume clear, instance_token mint)
+// through the session front door and folding each onto the local candidate.info
+// the moment it lands. A session key it generates for the launch is neither
+// persisted nor folded here: it travels in preparedStart.sessionKeyPrepared and
+// is stored only once the start decides to launch (storeLaunchSessionKey). It
+// returns that (possibly partially folded) Info as the SECOND value on EVERY
+// path — success and error alike — because
 // each persisted mutation is folded immediately after the persist succeeds (an error
 // returns before its fold), so the returned Info is byte-coherent with the store even
 // on an abort partway through. recoverRunningPendingCreate's abort path folds
@@ -1145,6 +1175,7 @@ func buildPreparedStartWithWorkDirResolver(
 	// transcriptState carries the same probe result forward to the firstStart
 	// classification below, so the disk is read once per launch.
 	transcriptState := sessTranscriptUnknown
+	sessionKeyPrevious := candidate.info.SessionKey
 	if sk := strings.TrimSpace(candidate.info.SessionKey); sk != "" && agentCfg.WorkDir != "" {
 		provider := sessionTranscriptProvider(tp.ResolvedProvider, candidate.info)
 		present, probeable := staleResumeKeyProbe(provider, agentCfg.WorkDir, sk)
@@ -1168,21 +1199,23 @@ func buildPreparedStartWithWorkDirResolver(
 			candidate.info = candidate.info.ApplyPatch(clearStaleResumeKeyMetadata(candidate.info.ID, sessFront))
 		}
 	}
-	if candidate.info.SessionKey == "" && tp.ResolvedProvider != nil && tp.ResolvedProvider.SessionIDFlag != "" {
+	sessionKeyStored := candidate.info.SessionKey
+	// launchKey is the key this launch carries in its command and environment.
+	// A key generated here stays off the bead and off the typed twin: it is
+	// stored only by storeLaunchSessionKey, once the start has decided to
+	// launch a process with it. Until then the bead keeps what it held, so a
+	// pass that fails, is canceled or adopts a live runtime leaves no key that
+	// no process received, and a provider hook that runs meanwhile still finds
+	// the key the running process holds.
+	launchKey := sessionKeyStored
+	if launchKey == "" && tp.ResolvedProvider != nil && tp.ResolvedProvider.SessionIDFlag != "" {
 		sessionKey, err := sessionpkg.GenerateSessionKey()
 		if err != nil {
 			return nil, candidate.info, fmt.Errorf("generating session key: %w", err)
 		}
-		if store != nil && candidate.info.ID != "" {
-			if err := sessionFrontDoor(store).SetMarker(candidate.info.ID, "session_key", sessionKey); err != nil {
-				return nil, candidate.info, fmt.Errorf("storing session key: %w", err)
-			}
-		}
-		// Fold the mint onto the typed twin so the stale-key death detection at
-		// runPreparedStartCandidate (info.SessionKey != "") sees the minted key.
-		candidate.info = candidate.info.ApplyPatch(sessionpkg.MetadataPatch{"session_key": sessionKey})
-		// A key minted right here has no conversation behind it yet, whichever
-		// way the probe above went for the key it replaced.
+		launchKey = sessionKey
+		// A key generated right here has no conversation behind it yet,
+		// whichever way the probe above went for the key it replaced.
 		transcriptState = sessTranscriptAbsent
 	}
 	// firstStart classification routes through the level-triggered converge core
@@ -1223,10 +1256,10 @@ func buildPreparedStartWithWorkDirResolver(
 			return nil, candidate.info, err
 		}
 	}
-	if sk := candidate.info.SessionKey; sk != "" && tp.ResolvedProvider != nil && !tp.IsACP {
+	if sk := launchKey; sk != "" && tp.ResolvedProvider != nil && !tp.IsACP {
 		agentCfg.Command = resolveSessionCommand(agentCfg.Command, sk, parentSID, tp.ResolvedProvider, firstStart, forceFresh)
 	}
-	hasResumeKey := strings.TrimSpace(candidate.info.SessionKey) != ""
+	hasResumeKey := strings.TrimSpace(launchKey) != ""
 	// S19 priming confirmation (write-only in Stage 2): a marker is stamped only
 	// when the pure delivery decision holds AND this incarnation is a fresh
 	// launch — the exact complement of the resume override below, which swaps in
@@ -1299,6 +1332,7 @@ func buildPreparedStartWithWorkDirResolver(
 	}
 	runtimeInfo := candidate.info
 	runtimeInfo.SessionName = candidate.name()
+	runtimeInfo.SessionKey = launchKey
 	runtimeEnv := sessionpkg.RuntimeEnvWithSessionContext(
 		runtimeInfo,
 		generation,
@@ -1315,16 +1349,19 @@ func buildPreparedStartWithWorkDirResolver(
 	agentCfg.Env = git.ApplySSHKeepaliveEnv(agentCfg.Env)
 	agentCfg = runtime.SyncWorkDirEnv(agentCfg)
 	return &preparedStart{
-		fingerprintConfig: fingerprintConfig,
-		candidate:         candidate,
-		cfg:               agentCfg,
-		coreHash:          coreHash,
-		coreBreakdown:     coreBreakdown,
-		liveHash:          liveHash,
-		provisionHash:     provisionHash,
-		launchHash:        launchHash,
-		promptDelivered:   promptDelivered,
-		promptHash:        promptHash,
+		fingerprintConfig:  fingerprintConfig,
+		candidate:          candidate,
+		cfg:                agentCfg,
+		coreHash:           coreHash,
+		coreBreakdown:      coreBreakdown,
+		liveHash:           liveHash,
+		provisionHash:      provisionHash,
+		launchHash:         launchHash,
+		sessionKeyPrevious: sessionKeyPrevious,
+		sessionKeyStored:   sessionKeyStored,
+		sessionKeyPrepared: launchKey,
+		promptDelivered:    promptDelivered,
+		promptHash:         promptHash,
 	}, candidate.info, nil
 }
 
@@ -1751,6 +1788,9 @@ func runPreparedStartCandidate(
 		if restoreErr := restoreReusedStartupContent(&item, sessionFrontDoor(store)); restoreErr != nil {
 			return startResult{prepared: item, started: started, finished: time.Now(), err: restoreErr}
 		}
+		if restoreErr := restoreReusedSessionKey(&item, sessionFrontDoor(store)); restoreErr != nil {
+			return startResult{prepared: item, started: started, finished: time.Now(), err: restoreErr}
+		}
 	}
 	startCtxErr := startCtx.Err()
 	// diedDuringStartup starts true when the provider/resume layer already
@@ -1816,8 +1856,12 @@ func runPreparedStartCandidate(
 	}
 	finished := time.Now()
 	livenessUnavailable := errors.Is(err, runtime.ErrRuntimeUnavailable)
-	rollbackPending := err != nil && !livenessUnavailable && shouldRollbackPendingCreateInfo(item.candidate.info)
-	rateLimitScreen := err != nil && !livenessUnavailable && startupRateLimitScreenDetected(item, cityPath, sp, store, cfg)
+	// A launch refused because the bead's key changed after prepare started
+	// nothing and failed nothing: defer it like unknown liveness.
+	keyChangedBeforeLaunch := errors.Is(err, errSessionKeyChangedBeforeLaunch)
+	deferred := livenessUnavailable || keyChangedBeforeLaunch
+	rollbackPending := err != nil && !deferred && shouldRollbackPendingCreateInfo(item.candidate.info)
+	rateLimitScreen := err != nil && !deferred && startupRateLimitScreenDetected(item, cityPath, sp, store, cfg)
 	if err != nil && rollbackPending && !rateLimitScreen && runningSessionMatchesPendingCreateInfo(item.candidate.info, item.candidate.name(), sp) {
 		return startResult{
 			prepared:          item,
@@ -1836,7 +1880,7 @@ func runPreparedStartCandidate(
 	case errors.Is(err, runtime.ErrSessionInitializing):
 		outcome = TraceOutcomeSessionInitializing
 		err = nil
-	case livenessUnavailable:
+	case deferred:
 		outcome = TraceOutcomeDeferred
 		err = nil
 	case startCtxErr == context.DeadlineExceeded:
@@ -2335,6 +2379,11 @@ func startPreparedStartCandidate(
 	prepare := func(actual runtime.Config) (runtime.Config, error) {
 		item.cfg = actual
 		if store != nil {
+			// The key first: a launch refused for a changed key records no
+			// startup content that would then need undoing.
+			if err := storeLaunchSessionKey(item, sessionFrontDoor(store)); err != nil {
+				return actual, err
+			}
 			if err := prepareStartupContent(item, cityPath, sessionFrontDoor(store)); err != nil {
 				return actual, err
 			}
@@ -2505,6 +2554,78 @@ func clearStaleResumeKeyMetadata(handle string, sessFront *sessionpkg.Store) map
 		recordLegacyCompareWrites(handle, "clearStaleResumeKeyMetadata", patch)
 	}
 	return patch
+}
+
+// errSessionKeyChangedBeforeLaunch reports that the bead's session_key changed
+// between prepare and the launch, so the prepared command carries a key the bead
+// no longer holds. Nothing is launched; the pass is deferred and the next one
+// prepares from the newer key.
+var errSessionKeyChangedBeforeLaunch = errors.New("session key changed after prepare")
+
+// storeLaunchSessionKey stores the key prepare generated for this launch. It
+// runs from the worker boundary's launch preparation, which runs only for an
+// actual launch, after the runtime was found down, so the key reaches the store
+// only when a process is about to receive it. The store is a compare-and-swap
+// against what prepare left on the bead: when another writer stored a key since
+// (a provider hook recording its own session id), that newer key stands and the
+// launch is refused with errSessionKeyChangedBeforeLaunch. On success the twin
+// and the launch environment carry the key; the session layer read the bead
+// before this ran, so its GC_SESSION_KEY was the stored one.
+func storeLaunchSessionKey(item *preparedStart, store *sessionpkg.Store) error {
+	id := item.candidate.info.ID
+	if id == "" || item.sessionKeyPrepared == item.sessionKeyStored {
+		return nil
+	}
+	current, err := store.CompareAndSwapSessionKey(id, item.sessionKeyStored, item.sessionKeyPrepared)
+	if err != nil {
+		return fmt.Errorf("storing session key for launch: %w", err)
+	}
+	item.candidate.info = item.candidate.info.ApplyPatch(sessionpkg.MetadataPatch{"session_key": current})
+	if current != item.sessionKeyPrepared {
+		return fmt.Errorf("%w: session %s", errSessionKeyChangedBeforeLaunch, id)
+	}
+	item.sessionKeyLaunchStored = true
+	item.cfg.Env = maps.Clone(item.cfg.Env)
+	if item.cfg.Env == nil {
+		item.cfg.Env = make(map[string]string)
+	}
+	item.cfg.Env["GC_SESSION_KEY"] = current
+	return nil
+}
+
+// restoreReusedSessionKey puts back the session_key a prepared start found when
+// the start adopted a runtime it did not launch. This pass may have left a key
+// on the bead that no process received: prepare's stale-resume clear, or the
+// launch's key when the runtime came up between the launch decision and the
+// launch. The restore replaces it only while the bead still holds it, as one
+// compare-and-swap, so a key another writer stored meanwhile (the prime hook
+// recording the provider's own session id) belongs to the running process and
+// is kept. Either way the twin ends with the key the bead holds.
+func restoreReusedSessionKey(item *preparedStart, store *sessionpkg.Store) error {
+	id := item.candidate.info.ID
+	if id == "" || item.sessionKeyPrepared == item.sessionKeyPrevious {
+		return nil
+	}
+	left := item.sessionKeyStored
+	if item.sessionKeyLaunchStored {
+		left = item.sessionKeyPrepared
+	}
+	var current string
+	if left == item.sessionKeyPrevious {
+		info, err := store.Get(id)
+		if err != nil {
+			return fmt.Errorf("reading session key of reused runtime: %w", err)
+		}
+		current = info.SessionKey
+	} else {
+		swapped, err := store.CompareAndSwapSessionKey(id, left, item.sessionKeyPrevious)
+		if err != nil {
+			return fmt.Errorf("restoring session key of reused runtime: %w", err)
+		}
+		current = swapped
+	}
+	item.candidate.info = item.candidate.info.ApplyPatch(sessionpkg.MetadataPatch{"session_key": current})
+	return nil
 }
 
 func commitStartResult(
@@ -2858,7 +2979,8 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// even for a namepool-themed pool instance whose bead predates agent_name.
 	// The candidate.info twin is coherent for the reads recordWakeFailure makes
 	// (WakeAttemptsMetadata / SessionKey / StartedConfigHash — the last two reflecting
-	// buildPreparedStart's stale-resume clears / session_key mint via the
+	// buildPreparedStart's stale-resume clears and the launch's stored session_key
+	// (storeLaunchSessionKey) via the
 	// prepareStartCandidateForCity + refreshAsyncStartResult coherence refresh). The
 	// SetMarker of last_woke_at="" above is not one of those reads, so the twin need
 	// not carry it. Terminal failure arm; discard the fold (never assign back into
@@ -2895,8 +3017,8 @@ func recoverRunningPendingCreate(
 	// start-prep metadata off the candidate's typed twin, so thread the caller's
 	// coherent infoByID snapshot in. It returns the post-mutation Info even on error:
 	// any persisted start-prep mutation (a stale-resume started_config_hash clear
-	// before a session-key/instance-token mint error) is folded onto it the moment it
-	// lands, so the abort residue below matches the store.
+	// before a later prepare error) is folded onto it the moment it lands, so the
+	// abort residue below matches the store.
 	prepared, partialInfo, err := buildPreparedStart(startCandidate{info: info, tp: tp}, cfg, store)
 	if err != nil {
 		if trace != nil {
@@ -2911,6 +3033,12 @@ func recoverRunningPendingCreate(
 		// not the stale pre-prep hash. Pre-R4 the raw-bead mirror carried this; now the
 		// threaded partialInfo does.
 		return false, pendingCreateResidueFold(partialInfo)
+	}
+	// The runtime this heals is already running, so a key the rebuild minted
+	// reached no process.
+	if err := restoreReusedSessionKey(prepared, sessionFrontDoor(store)); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: recovering session key for %s: %v\n", info.ID, err) //nolint:errcheck
+		return false, pendingCreateResidueFold(prepared.candidate.info)
 	}
 	coreBreakdown := ""
 	if bdj, err := json.Marshal(prepared.coreBreakdown); err == nil {

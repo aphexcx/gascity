@@ -413,7 +413,7 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	for _, inc := range includes {
 		var fragPath string
 		if isRemoteInclude(inc) || isGitHubTreeURL(inc) {
-			resolved, err := resolvePackRef(inc, cityRoot, cityRoot, opts.RepoCacheNonBlocking, opts.RemoteCacheValidation)
+			resolved, err := resolvePackRef(fs, inc, cityRoot, cityRoot, opts.RepoCacheNonBlocking, opts.RemoteCacheValidation)
 			if err != nil {
 				return nil, nil, fmt.Errorf("resolving include %q: %w", inc, err)
 			}
@@ -569,7 +569,7 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	// Anything that would change what composes has already been resolved and
 	// hard-failed upstream by then.
 	for _, ref := range root.Workspace.LegacyIncludes() {
-		topoDir, _ := resolvePackRef(ref, cityRoot, cityRoot, opts.RepoCacheNonBlocking, opts.RemoteCacheValidation)
+		topoDir, _ := resolvePackRef(fs, ref, cityRoot, cityRoot, opts.RepoCacheNonBlocking, opts.RemoteCacheValidation)
 		topoPath := filepath.Join(topoDir, packFile)
 		for _, a := range root.Agents {
 			if a.Dir == "" {
@@ -859,6 +859,15 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 				a.source = sourceAutoImport
 			}
 		}
+	}
+
+	// A load through a staged view (fsys.IsStaged) composes a city that is
+	// not on disk: a check of a would-be state, not the city's. It adopts
+	// nothing process-wide, so a refused candidate leaves the execution guard
+	// as it was, and it takes no revision snapshot, which only a configuration
+	// the caller keeps would ever be compared against.
+	if fsys.IsStaged(fs) {
+		return root, prov, nil
 	}
 
 	// Capture revision inputs after all config and pack discovery so callers
@@ -1746,7 +1755,7 @@ func LoadPackGraphDirsForDoctor(fs fsys.FS, cityTomlPath string) ([]string, erro
 }
 
 func loadImportPackGraphDirsForDoctor(fs fsys.FS, imp Import, declDir, cityRoot string, cache *packLoadCache) ([]string, error) {
-	impDir, err := resolveImportPackRef(imp.Source, imp.Version, declDir, cityRoot, false)
+	impDir, err := resolveImportPackRef(fs, imp.Source, imp.Version, declDir, cityRoot, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1931,7 +1940,7 @@ func resolvedPackNames(includes []string, imports map[string]Import, sysFS fsys.
 	}
 
 	visitInclude = func(ref, declDir string, transitive bool) {
-		dir, err := resolvePackRef(ref, declDir, cityRoot, nonBlocking, mode...)
+		dir, err := resolvePackRef(sysFS, ref, declDir, cityRoot, nonBlocking, mode...)
 		if err != nil {
 			noteResolveErr(err)
 			return
@@ -1940,7 +1949,7 @@ func resolvedPackNames(includes []string, imports map[string]Import, sysFS fsys.
 	}
 
 	visitImport = func(ref, declDir string, transitive bool) {
-		dir, err := resolveImportPackRef(ref, "", declDir, cityRoot, nonBlocking, mode...)
+		dir, err := resolveImportPackRef(sysFS, ref, "", declDir, cityRoot, nonBlocking, mode...)
 		if err != nil {
 			noteResolveErr(err)
 			return

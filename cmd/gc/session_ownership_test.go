@@ -267,6 +267,21 @@ func ownershipDeciders() []ownershipDecider {
 			},
 		},
 		{
+			// gf-npvd: a full city pool's live seat the planner did not select
+			// gets no scaled wake and reaches the same no-wake-reason arm once
+			// it passes the idle observation; the veto runs first.
+			name:         "no-wake-reason drain begin (city pool seat the planner did not select)",
+			negativeStop: "drain:no-wake-reason",
+			drive: func(_ *testing.T, f *ownershipFixture) {
+				f.env.addDesired(ownershipWorkerName, ownershipPoolTemplate, false)
+				probe := f.env.dt.startIdleProbe(f.session.ID)
+				f.env.dt.finishIdleProbe(f.session.ID, probe, true, f.env.clk.Now())
+				f.env.dt.endReconcilePass() // the probe is from an earlier pass
+				f.env.startOptions = append(f.env.startOptions, withCityPoolDemandTemplates(map[string]bool{ownershipPoolTemplate: true}))
+				f.env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{f.session}, map[string]int{ownershipPoolTemplate: 1}, f.dops)
+			},
+		},
+		{
 			name:         "idle drain begin (idle probe authorized idle-stop-pending)",
 			negativeStop: "drain:idle",
 			drive: func(_ *testing.T, f *ownershipFixture) {

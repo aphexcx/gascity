@@ -174,12 +174,22 @@ func SyncLockSelectiveUpgrade(cityRoot string, imports map[string]config.Import,
 	return syncLock(cityRoot, imports, InstallResolveIfNeeded, upgradeSources, nil)
 }
 
+// LockClosure returns the entries of lock reachable from imports, reading each
+// nested import from the checkout lock pins. It resolves nothing: a reachable
+// remote source without an entry is an error.
+func LockClosure(cityRoot string, imports map[string]config.Import, lock *Lockfile) (*Lockfile, error) {
+	return syncLockFrom(cityRoot, imports, InstallFromLock, nil, nil, lock)
+}
+
 func syncLock(cityRoot string, imports map[string]config.Import, mode InstallMode, upgradeSources map[string]struct{}, policy SourcePolicy) (*Lockfile, error) {
 	existing, err := ReadLockfile(fsys.OSFS{}, cityRoot)
 	if err != nil {
 		return nil, err
 	}
+	return syncLockFrom(cityRoot, imports, mode, upgradeSources, policy, existing)
+}
 
+func syncLockFrom(cityRoot string, imports map[string]config.Import, mode InstallMode, upgradeSources map[string]struct{}, policy SourcePolicy, existing *Lockfile) (*Lockfile, error) {
 	state := syncState{
 		cityRoot:       cityRoot,
 		mode:           mode,

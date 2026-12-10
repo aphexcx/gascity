@@ -39,7 +39,7 @@ gc [flags]
 | [gc converge](#gc-converge) | Manage convergence loops (bounded iterative refinement) |
 | [gc convoy](#gc-convoy) | Manage convoys — graphs of related work |
 | [gc costs](#gc-costs) | Show per-run usage and estimated cost for this city |
-| [gc dashboard](#gc-dashboard) | Open the web dashboard in your browser |
+| [gc dashboard](#gc-dashboard) | Serve the web dashboard on a local port and open it in your browser |
 | [gc doctor](#gc-doctor) | Check workspace health |
 | [gc dolt-cleanup](#gc-dolt-cleanup) | Find and remove orphaned Dolt databases (Go-side core) |
 | [gc event](#gc-event) | Event operations |
@@ -1416,13 +1416,23 @@ gc costs
 
 ## gc dashboard
 
-Open the GC dashboard in your browser.
+Serve the GC dashboard on a local port of its own and open it in your browser.
 
-The dashboard SPA is embedded in the gc binary and served same-origin by the
-supervisor; it is no longer a separate static server. This command resolves the
-supervisor URL, opens it in your default browser, and prints it too (or tells
-you how to start the supervisor). Use --no-open to print the URL without
-launching a browser.
+gc dashboard listens on 127.0.0.1 and ::1 at a port the system picks, under a
+host name of its own for this run (gc-&lt;random&gt;.localhost), and passes every
+request to the gc supervisor's API socket. On a machine with no IPv6 loopback
+it says it needs both addresses and does not start. It prints one
+address that carries a one-time token and opens it in your browser; the token
+gives the browser a session and works once. The dashboard is served until you
+press Ctrl-C, or until it stops serving on its own, which it reports before it
+exits 1; nothing is left listening after that, and the next run prints a new
+address.
+
+With --no-open it serves and prints the address without opening a browser.
+When standard output is not a terminal it prints one line naming the command
+to run in a terminal, and ends. With no supervisor running, or one to restart,
+it says what to run instead, in a terminal or not. "gc dashboard serve" is a
+second name for the same command.
 
 ```
 gc dashboard [flags]
@@ -1430,20 +1440,32 @@ gc dashboard [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--api` | string |  | GC API server URL override (auto-discovered by default) |
-| `--no-open` | bool |  | print the dashboard URL instead of opening a browser |
+| `--api` | string |  | GC API base URL to pass requests to instead of the supervisor's socket |
+| `--no-open` | bool |  | serve and print the dashboard address without opening a browser |
 
 | Subcommand | Description |
 |------------|-------------|
-| [gc dashboard serve](#gc-dashboard-serve) | Print where the web dashboard is served |
+| [gc dashboard serve](#gc-dashboard-serve) | Serve the web dashboard on a local port (same as gc dashboard) |
 
 ## gc dashboard serve
 
-Report the URL where the GC dashboard is served.
+Serve the GC dashboard on a local port of its own and open it in your browser.
 
-The dashboard SPA is embedded in the gc binary and served same-origin by the
-supervisor; "gc dashboard serve" no longer starts a static server. It resolves
-and prints the supervisor URL (or tells you how to start the supervisor).
+gc dashboard listens on 127.0.0.1 and ::1 at a port the system picks, under a
+host name of its own for this run (gc-&lt;random&gt;.localhost), and passes every
+request to the gc supervisor's API socket. On a machine with no IPv6 loopback
+it says it needs both addresses and does not start. It prints one
+address that carries a one-time token and opens it in your browser; the token
+gives the browser a session and works once. The dashboard is served until you
+press Ctrl-C, or until it stops serving on its own, which it reports before it
+exits 1; nothing is left listening after that, and the next run prints a new
+address.
+
+With --no-open it serves and prints the address without opening a browser.
+When standard output is not a terminal it prints one line naming the command
+to run in a terminal, and ends. With no supervisor running, or one to restart,
+it says what to run instead, in a terminal or not. "gc dashboard serve" is a
+second name for the same command.
 
 ```
 gc dashboard serve [flags]
@@ -1451,8 +1473,8 @@ gc dashboard serve [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--api` | string |  | GC API server URL override (auto-discovered by default) |
-| `--no-open` | bool |  | print the dashboard URL instead of opening a browser |
+| `--api` | string |  | GC API base URL to pass requests to instead of the supervisor's socket |
+| `--no-open` | bool |  | serve and print the dashboard address without opening a browser |
 
 ## gc doctor
 
@@ -2209,6 +2231,36 @@ source and optional version.
 The [imports.&lt;name&gt;] table key is the local binding name. Imported package
 names are display/advisory metadata and never become registry identity.
 
+Before it writes anything, add composes the city as it would be with the new
+import, in memory over the city's files, and loads it the way the running
+city's reload does. It judges what the import changes, not the whole city: it
+writes nothing when that load fails, when a reload check refuses it, or when
+it carries a fatal-kind warning the city does not carry today; a warning the
+city already carries is not charged to the import, and a check the city's own
+files already fail ends with failed. With --no-new-warnings it also writes
+nothing when the load carries any warning the city does not carry today
+(counted: one more copy of a warning is new; order is not). It holds a lock
+on the city while it runs, writes packs.lock before the import table, and
+puts back any file it wrote when a later write fails.
+
+It ends with one result, each with its own exit code:
+
+- installed (0): the import and its lock entry were written
+- failed (1): any other failure, the city's own faults included; files
+  already written are put back, and standard error names any it could not
+  put back
+- already-installed (2): the name is bound to this source at this commit
+- name-taken (3): the name is bound to another source or commit
+- does-not-load (4): the city would not load cleanly with the pack
+- changes-other-packs (5): the rebuilt packs.lock would change another pack
+- fetch-failed (6): the source could not be resolved or fetched
+- busy (7): another import held the city for 30 seconds
+
+With --json, installed and already-installed print one result line with
+"result" set to the word; every other result prints the shared failure
+envelope with error.code set to the word. gc's own explanation goes to
+standard error.
+
 ```
 gc import add <source> [flags]
 ```
@@ -2226,7 +2278,9 @@ gc import add https://github.com/org/repo/tree/main/packs/review --version '^1.2
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--json` | bool |  | Print one JSON result line |
 | `--name` | string |  | Local binding name override |
+| `--no-new-warnings` | bool |  | Refuse the import when the city's load would carry a warning it does not carry today |
 | `--version` | string |  | Version constraint for git-backed imports |
 
 ## gc import check
