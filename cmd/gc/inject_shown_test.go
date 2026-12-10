@@ -1504,3 +1504,307 @@ func TestInjectShownHandoffAutoKeyOnDropsMailRecord(t *testing.T) {
 		}
 	})
 }
+
+func appendTranscriptHookSuccessAttachment(t *testing.T, path, hookEvent, shownContent, rawStdout string) {
+	t.Helper()
+	att := map[string]any{
+		"type":      "hook_success",
+		"hookEvent": hookEvent,
+	}
+	if shownContent != "" {
+		att["content"] = shownContent
+	}
+	if rawStdout != "" {
+		att["stdout"] = rawStdout
+	}
+	row, err := json.Marshal(map[string]any{
+		"type":       "attachment",
+		"attachment": att,
+	})
+	if err != nil {
+		t.Fatalf("marshal hook_success attachment row: %v", err)
+	}
+	appendTranscriptRawLine(t, path, string(row))
+}
+
+func appendTranscriptHookAdditionalContextAttachment(t *testing.T, path, hookEvent string, contents []string) {
+	t.Helper()
+	row, err := json.Marshal(map[string]any{
+		"type": "attachment",
+		"attachment": map[string]any{
+			"type":      "hook_additional_context",
+			"hookEvent": hookEvent,
+			"content":   contents,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal hook_additional_context attachment row: %v", err)
+	}
+	appendTranscriptRawLine(t, path, string(row))
+}
+
+func appendTranscriptCompactSummaryRow(t *testing.T, path, summaryText string) {
+	t.Helper()
+	row, err := json.Marshal(map[string]any{
+		"type":             "user",
+		"isCompactSummary": true,
+		"message": map[string]any{
+			"role":    "user",
+			"content": summaryText,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal compact summary row: %v", err)
+	}
+	appendTranscriptRawLine(t, path, string(row))
+}
+
+func formatPersistedOutputFirst2KBPreview(full string) string {
+	head := full
+	if len(head) > 2048 {
+		head = head[:2048]
+	} else if idx := strings.Index(head, injectShownTagPrefix); idx >= 0 {
+		head = head[:idx]
+	}
+	return "<persisted-output>\nOutput too large (25.0KB). Full output saved to: /tmp/x/hook-stdout.txt\n\nPreview (first 2KB):\n" + head + "\n...\n</persisted-output>"
+}
+
+func formatPersistedOutputStartAndEndPreview(full string, includeTailTag bool) string {
+	head := full
+	if len(head) > 2048 {
+		head = head[:2048]
+	} else if idx := strings.Index(head, injectShownTagPrefix); idx >= 0 {
+		head = head[:idx]
+	}
+	tail := "tail snippet without tag"
+	if includeTailTag {
+		if len(full) > 512 {
+			tail = full[len(full)-512:]
+		} else {
+			tail = full
+		}
+	}
+	return "<persisted-output>\nOutput too large (25.0KB). Full output saved to: /tmp/x/hook-stdout.txt\n\nPreview (start and end):\n" + head + "\n...\n" + tail + "\n</persisted-output>"
+}
+
+// TestInjectShownOnlyShownTextConfirms verifies that a hook tag confirms only
+// when present in the un-truncated text shown to the model, never from raw
+// fields such as attachment.stdout or from <persisted-output> previews.
+func TestInjectShownOnlyShownTextConfirms(t *testing.T) {
+	t.Run("prompt_persisted_output_first_2kb_with_raw_stdout_does_not_confirm", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		first := f.runMailCheck(t, "", "conv-persisted-2kb", f.transcriptPath)
+		tag1 := extractTrailingHookTag(first)
+		if tag1 == "" || !strings.Contains(first, "- "+m1.ID+" ") {
+			t.Fatalf("first block missing expected mail or tag:\n%s", first)
+		}
+
+		preview := formatPersistedOutputFirst2KBPreview(first)
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", preview, first)
+
+		second := f.runMailCheck(t, "", "conv-persisted-2kb", f.transcriptPath)
+		tag2 := extractTrailingHookTag(second)
+		if !strings.Contains(second, "- "+m1.ID+" ") || tag2 == "" || tag2 == tag1 {
+			t.Fatalf("persisted-output 2KB preview with raw stdout must not confirm; want resend with fresh tag (tag1=%q, tag2=%q), got:\n%s", tag1, tag2, second)
+		}
+
+		// Once a real hook_success attachment carries the whole block in shown content,
+		// the next prompt confirms it and stays silent.
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", second, second)
+		if silent := f.runMailCheck(t, "", "conv-persisted-2kb", f.transcriptPath); silent != "" {
+			t.Fatalf("expected silence after full hook_success shown content confirmed, got:\n%s", silent)
+		}
+	})
+
+	t.Run("prompt_persisted_output_start_and_end_without_tag_does_not_confirm", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		first := f.runMailCheck(t, "", "conv-persisted-se-notag", f.transcriptPath)
+		tag1 := extractTrailingHookTag(first)
+		if tag1 == "" {
+			t.Fatalf("first block missing tag:\n%s", first)
+		}
+
+		preview := formatPersistedOutputStartAndEndPreview(first, false)
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", preview, first)
+
+		second := f.runMailCheck(t, "", "conv-persisted-se-notag", f.transcriptPath)
+		tag2 := extractTrailingHookTag(second)
+		if !strings.Contains(second, "- "+m1.ID+" ") || tag2 == "" || tag2 == tag1 {
+			t.Fatalf("persisted-output start-and-end preview without tag in shown text must not confirm (tag1=%q, tag2=%q), got:\n%s", tag1, tag2, second)
+		}
+	})
+
+	t.Run("prompt_persisted_output_start_and_end_with_tag_in_tail_does_not_confirm", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		first := f.runMailCheck(t, "", "conv-persisted-se-withtag", f.transcriptPath)
+		tag1 := extractTrailingHookTag(first)
+		if tag1 == "" {
+			t.Fatalf("first block missing tag:\n%s", first)
+		}
+
+		preview := formatPersistedOutputStartAndEndPreview(first, true)
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", preview, first)
+
+		second := f.runMailCheck(t, "", "conv-persisted-se-withtag", f.transcriptPath)
+		tag2 := extractTrailingHookTag(second)
+		if !strings.Contains(second, "- "+m1.ID+" ") || tag2 == "" || tag2 == tag1 {
+			t.Fatalf("persisted-output start-and-end preview carrying tail tag must not confirm truncated block (tag1=%q, tag2=%q), got:\n%s", tag1, tag2, second)
+		}
+	})
+
+	t.Run("prime_persisted_output_first_2kb_with_raw_stdout_does_not_confirm", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		primeInj := primeHookContextSuffix(f.city, true, primeHookContext{
+			HookEventName:     "SessionStart",
+			ProviderSessionID: "conv-prime-persisted",
+		}, io.Discard, true)
+		primeTag := extractTrailingHookTag(primeInj.text)
+		if primeTag == "" || !strings.Contains(primeInj.text, "- "+m1.ID+" ") {
+			t.Fatalf("prime block missing expected mail or tag:\n%s", primeInj.text)
+		}
+		if primeInj.afterDelivery != nil {
+			primeInj.afterDelivery()
+		}
+
+		preview := formatPersistedOutputFirst2KBPreview(primeInj.text)
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "SessionStart", preview, primeInj.text)
+
+		firstPrompt := f.runMailCheck(t, "", "conv-prime-persisted", f.transcriptPath)
+		tag2 := extractTrailingHookTag(firstPrompt)
+		if !strings.Contains(firstPrompt, "- "+m1.ID+" ") || tag2 == "" || tag2 == primeTag {
+			t.Fatalf("prime persisted-output preview with raw stdout must not confirm; want resend with fresh tag (primeTag=%q, tag2=%q), got:\n%s", primeTag, tag2, firstPrompt)
+		}
+	})
+
+	t.Run("raw_stdout_without_shown_content_does_not_confirm", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		first := f.runMailCheck(t, "", "conv-raw-stdout-only", f.transcriptPath)
+		tag1 := extractTrailingHookTag(first)
+		if tag1 == "" {
+			t.Fatalf("first block missing tag:\n%s", first)
+		}
+
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", "", first)
+
+		second := f.runMailCheck(t, "", "conv-raw-stdout-only", f.transcriptPath)
+		tag2 := extractTrailingHookTag(second)
+		if !strings.Contains(second, "- "+m1.ID+" ") || tag2 == "" || tag2 == tag1 {
+			t.Fatalf("raw stdout without shown content must not confirm (tag1=%q, tag2=%q), got:\n%s", tag1, tag2, second)
+		}
+	})
+
+	t.Run("full_block_mentioning_persisted_output_in_mail_body_still_confirms", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_ = f.sendMail(t, "alice", "check wrapper", "Handle <persisted-output>Output too large</persisted-output> previews")
+
+		first := f.runMailCheck(t, "", "conv-mentions-tag", f.transcriptPath)
+		if extractTrailingHookTag(first) == "" {
+			t.Fatalf("first block missing tag:\n%s", first)
+		}
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", first, first)
+
+		if silent := f.runMailCheck(t, "", "conv-mentions-tag", f.transcriptPath); silent != "" {
+			t.Fatalf("full un-truncated block quoting persisted-output in body should confirm, got:\n%s", silent)
+		}
+	})
+}
+
+// TestInjectShownCompactSummaryNeverConfirms verifies that a tag quoted only in
+// a Claude Code compaction summary row (type "user", isCompactSummary: true)
+// never confirms on any record scan, including a SessionStart record's first
+// scan when the PreCompact bump did not run.
+func TestInjectShownCompactSummaryNeverConfirms(t *testing.T) {
+	t.Run("session_start_record_without_precompact_bump_resends_after_summary_quote", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+		m2 := f.sendMail(t, "bob", "s2", "body 2")
+
+		primeInj := primeHookContextSuffix(f.city, true, primeHookContext{
+			HookEventName:     "SessionStart",
+			ProviderSessionID: "conv-summary-no-bump",
+		}, io.Discard, true)
+		primeTag := extractTrailingHookTag(primeInj.text)
+		if primeTag == "" || !strings.Contains(primeInj.text, "- "+m1.ID+" ") || !strings.Contains(primeInj.text, "- "+m2.ID+" ") {
+			t.Fatalf("prime missing tagged mail block:\n%s", primeInj.text)
+		}
+		if primeInj.afterDelivery != nil {
+			primeInj.afterDelivery()
+		}
+
+		// PreCompact bump is intentionally NOT made.
+		// Transcript records pre-compaction prime block, then compact_boundary,
+		// then a compaction summary row quoting the prime tag.
+		appendTranscriptHookAttachment(t, f.transcriptPath, primeInj.text)
+		appendTranscriptCompactBoundary(t, f.transcriptPath)
+		appendTranscriptCompactSummaryRow(t, f.transcriptPath, "Compaction summary quoting "+primeTag)
+
+		after := f.runMailCheck(t, "", "conv-summary-no-bump", f.transcriptPath)
+		tag2 := extractTrailingHookTag(after)
+		if tag2 == "" || tag2 == primeTag {
+			t.Fatalf("compaction summary quoting prime tag must not confirm; want fresh tag (primeTag=%q, tag2=%q), got:\n%s", primeTag, tag2, after)
+		}
+		if !strings.Contains(after, "You have 2 unread message(s).") || !strings.Contains(after, "- "+m1.ID+" ") || !strings.Contains(after, "- "+m2.ID+" ") {
+			t.Fatalf("expected whole unread block resent after compaction summary, got:\n%s", after)
+		}
+
+		// Confirming the resent block via a real attachment row silences the next prompt.
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", after, after)
+		if silent := f.runMailCheck(t, "", "conv-summary-no-bump", f.transcriptPath); silent != "" {
+			t.Fatalf("expected silence after resent block confirmed, got:\n%s", silent)
+		}
+	})
+
+	t.Run("prompt_record_summary_row_quoting_tag_never_confirms", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		first := f.runMailCheck(t, "", "conv-prompt-summary", f.transcriptPath)
+		tag1 := extractTrailingHookTag(first)
+		if tag1 == "" {
+			t.Fatalf("first block missing tag:\n%s", first)
+		}
+
+		appendTranscriptCompactSummaryRow(t, f.transcriptPath, "Compaction summary quoting "+tag1)
+
+		second := f.runMailCheck(t, "", "conv-prompt-summary", f.transcriptPath)
+		tag2 := extractTrailingHookTag(second)
+		if !strings.Contains(second, "- "+m1.ID+" ") || tag2 == "" || tag2 == tag1 {
+			t.Fatalf("compaction summary quoting prompt tag must not confirm (tag1=%q, tag2=%q), got:\n%s", tag1, tag2, second)
+		}
+	})
+
+	t.Run("post_compact_prime_hook_additional_context_still_confirms_after_summary", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		appendTranscriptUsageRow(t, f.transcriptPath, 150_000)
+		appendTranscriptCompactBoundary(t, f.transcriptPath)
+		appendTranscriptCompactSummaryRow(t, f.transcriptPath, "Summary of prior conversation")
+
+		primeInj := primeHookContextSuffix(f.city, true, primeHookContext{
+			HookEventName:     "SessionStart",
+			ProviderSessionID: "conv-postcompact-summary",
+		}, io.Discard, true)
+		if !strings.Contains(primeInj.text, "- "+m1.ID+" ") || extractTrailingHookTag(primeInj.text) == "" {
+			t.Fatalf("prime missing tagged mail block:\n%s", primeInj.text)
+		}
+		if primeInj.afterDelivery != nil {
+			primeInj.afterDelivery()
+		}
+
+		appendTranscriptHookAdditionalContextAttachment(t, f.transcriptPath, "SessionStart", []string{primeInj.text})
+		if got := f.runMailCheck(t, "", "conv-postcompact-summary", f.transcriptPath); got != "" {
+			t.Fatalf("expected silence after post-compact prime hook_additional_context confirmed, got:\n%s", got)
+		}
+	})
+}
