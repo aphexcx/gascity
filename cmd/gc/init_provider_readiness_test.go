@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1109,12 +1110,16 @@ func TestShellQuotePathForOSWindows(t *testing.T) {
 }
 
 func TestInitVersionFloorReadsBannerAfterWarning(t *testing.T) {
-	previous := initRunVersion
-	t.Cleanup(func() { initRunVersion = previous })
-	initRunVersion = func(binary string) (string, error) {
-		return "2.7.7 cached locally\n" + binary + " version 1.0.0\n", nil
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture requires /bin/sh")
 	}
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
 	for _, binary := range []string{"bd", "dolt"} {
+		script := "#!/bin/sh\nprintf '%s\\n' '2.7.7 cached locally' '" + binary + " version 1.0.0'\n"
+		if err := os.WriteFile(filepath.Join(binDir, binary), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		version, meets := depMeetsMinVersion(binary, "2.0.0")
 		if version != "1.0.0" || meets {
 			t.Errorf("%s version = %q, meets minimum = %t; want 1.0.0, false", binary, version, meets)
