@@ -110,6 +110,10 @@ const (
 	MailMarkedUnread         = "mail.marked_unread"
 	MailReplied              = "mail.replied"
 	MailDeleted              = "mail.deleted"
+	MailAcked                = "mail.acked"
+	MailReturned             = "mail.returned"
+	BeadCommented            = "bead.commented"
+	DispatchOverdue          = "dispatch.overdue"
 	SessionDraining          = "session.draining"
 	SessionUndrained         = "session.undrained"
 	SessionQuarantined       = "session.quarantined"
@@ -514,6 +518,8 @@ var KnownEventTypes = []string{
 	ExecutionStepStalled,
 	MailSent, MailRead, MailArchived, MailMarkedRead, MailMarkedUnread,
 	MailReplied, MailDeleted,
+	MailAcked, MailReturned,
+	BeadCommented, DispatchOverdue,
 	ConvoyCreated, ConvoyClosed,
 	ControllerStarted, ControllerStopped,
 	ControlStalled,

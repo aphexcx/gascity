@@ -83,6 +83,8 @@ const (
 	// guarantee this does and does not provide.
 	ClaimGenerationMetadataKey           = "gc.claim_generation"
 	ClosedByAttemptMetadataKey           = "gc.closed_by_attempt"
+	CommentsNotifiedMetadataKey          = "gc.comments_notified"
+	CommentsShownMetadataKey             = "gc.comments_shown"
 	ContinuationGroupMetadataKey         = "gc.continuation_group"
 	ControlDispatcherFallbackMetadataKey = "gc.control_dispatcher_fallback"
 	ControlEpochMetadataKey              = "gc.control_epoch"

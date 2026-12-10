@@ -45,9 +45,8 @@ const (
 	mailAckKindRenderedTranscript = "rendered_transcript"
 
 	// Event types emitted under [dispatch] confirm = "on".
-	// T4 registers these constants in internal/events.KnownEventTypes + OpenAPI.
-	mailAckedEventType    = "mail.acked"
-	mailReturnedEventType = "mail.returned"
+	mailAckedEventType    = events.MailAcked
+	mailReturnedEventType = events.MailReturned
 
 	// Exit code returned by `gc mail send --notify` and `gc mail reply --notify`
 	// when [dispatch] confirm = "on" and the message was stored but no turn

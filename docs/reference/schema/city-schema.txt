@@ -1297,6 +1297,13 @@
           "$ref": "#/$defs/DispatchConfig",
           "description": "Dispatch configures dispatch confirmation checks and overdue bounds."
         },
+        "lane_group": {
+          "items": {
+            "$ref": "#/$defs/LaneGroup"
+          },
+          "type": "array",
+          "description": "LaneGroups defines named ordered lists of lanes for group-targeted gc sling dispatch."
+        },
         "federation": {
           "$ref": "#/$defs/FederationConfig",
           "description": "Federation names this city in a bead store it shares with other cities\n(see FederationConfig). Unset on a non-federated city."
@@ -1992,6 +1999,28 @@
       "additionalProperties": false,
       "type": "object",
       "description": "K8sConfig holds native K8s session provider settings."
+    },
+    "LaneGroup": {
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Name is the group identifier passed to gc sling \u003cgroup\u003e \u003cbead\u003e."
+        },
+        "lanes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "Lanes is the ordered list of lane qualified names in this group."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "name",
+        "lanes"
+      ],
+      "description": "LaneGroup defines a named ordered list of configured lanes that can be targeted as a group by gc sling."
     },
     "LocalDoctorCheck": {
       "properties": {

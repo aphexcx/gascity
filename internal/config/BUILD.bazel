@@ -112,6 +112,7 @@ go_test(
         "config_test.go",
         "context_advisory_test.go",
         "diagnostic_locations_test.go",
+        "dispatch_group_test.go",
         "dispatch_test.go",
         "doctor_config_test.go",
         "doctor_discovery_test.go",
