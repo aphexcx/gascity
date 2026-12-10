@@ -32,7 +32,7 @@ type recoveryPane struct {
 
 var (
 	recoveryFormatValue     = regexp.MustCompile(`#\{([^{}:,]+)\}`)
-	recoveryFormatOperation = regexp.MustCompile(`#\{(==|&&|\|\|):([^{}]*),([^{}]*)\}`)
+	recoveryFormatOperation = regexp.MustCompile(`#\{(==|!=|&&|\|\|):([^{}]*),([^{}]*)\}`)
 )
 
 func (p *recoveryPane) condition(condition string) bool {
@@ -49,7 +49,7 @@ func (p *recoveryPane) condition(condition string) bool {
 	for recoveryFormatOperation.MatchString(condition) {
 		condition = recoveryFormatOperation.ReplaceAllStringFunc(condition, func(operation string) string {
 			m := recoveryFormatOperation.FindStringSubmatch(operation)
-			if (m[1] == "==" && m[2] == m[3]) ||
+			if (m[1] == "==" && m[2] == m[3]) || (m[1] == "!=" && m[2] != m[3]) ||
 				(m[1] == "&&" && m[2] == "1" && m[3] == "1") ||
 				(m[1] == "||" && (m[2] == "1" || m[3] == "1")) {
 				return "1"
@@ -107,6 +107,10 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 				}
 			case strings.HasPrefix(statement, "set-option"):
 				fields := strings.Fields(statement)
+				if slices.Contains(fields, "-u") {
+					delete(p.options, fields[len(fields)-1])
+					continue
+				}
 				p.options[fields[len(fields)-2]] = strings.Trim(fields[len(fields)-1], "'\"")
 			}
 		}

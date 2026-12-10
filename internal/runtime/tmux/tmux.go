@@ -2986,6 +2986,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			if !since.IsZero() {
 				heldState, heldSince = "own_paste", since
 			}
+			if errors.Is(err, errNudgeEarlierPasteGone) {
+				heldDraft = "" // the composer no longer holds it
+			}
 			if err != nil {
 				return runtime.NudgeDelivery{}, err
 			}

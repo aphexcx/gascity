@@ -38,9 +38,12 @@ const nudgeDraftProgramOption = "@gc-nudge-draft-program"
 // nudgeDraftSubmitOption is the mark of an Enter sent for a paste: it holds
 // the paste's digest. The tmux command that sends the paste's submit key
 // writes it after the key, and staging a fresh paste removes it. An empty
-// input line reads as a paste's submit only beside this mark. Without it the
-// paste left the line some other way (the program cleared its input, or a key
-// sent outside the nudge path did) and was never taken.
+// input line reads as a paste's submit only beside this mark. Without it no
+// Enter is known to have been sent: the paste left the line some other way
+// (the program cleared its input, or a key sent outside the nudge path did),
+// and its owner delivers the message again. A paste staged by a gc that did
+// not write this mark is read the same way, so its owner may deliver it
+// once more after an upgrade.
 const nudgeDraftSubmitOption = "@gc-nudge-draft-submit"
 
 // nudgeSubmitSent reports whether an Enter was sent for the paste with this
@@ -423,8 +426,8 @@ func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []s
 		}
 		send := shellquote.Join([]string{"send-keys", "-t", exactPaneTarget(target), key})
 		if i == len(keys)-1 {
-			// The submit key's mark follows it in the same command list,
-			// which tmux stops at a failed command.
+			// The sequence's last key submits. Its mark follows it in the
+			// same command list, which tmux stops at a failed command.
 			send += " ; " + shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftSubmitOption, digest})
 		}
 		out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target), condition, send,

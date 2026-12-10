@@ -70,6 +70,11 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 	return nil, nil
 }
 
+// errNudgeEarlierPasteGone is recovery's report that the earlier paste left
+// the composer with no Enter sent for it. Nothing is held: the next delivery
+// reads an empty composer.
+var errNudgeEarlierPasteGone = fmt.Errorf("%w: earlier paste left the composer with no Enter sent for it", ErrNudgeDraftDeferred)
+
 // lateSubmitConfirmDelay separates the two composer reads that must both be
 // empty before a seen paste is recorded as submitted. One capture can land
 // inside a redraw; a receipt is permanent.
@@ -106,14 +111,6 @@ func (t *Tmux) recordLateNudgeSubmit(session, target string, read func(string) c
 	if parts := strings.Split(shape, ":"); len(parts) != 5 || parts[0] != digest || parts[4] == "" {
 		return "", nil
 	}
-	submit, err := mark(nudgeDraftSubmitOption, "submit")
-	if err != nil {
-		return "", err
-	}
-	if submit != digest {
-		log.Printf("nudge: paste seen in the composer has left it with no Enter sent for it; no submit recorded target=%q digest=%s", target, digest)
-		return "", nil
-	}
 	// The receipt records a submit that happened. It is owed to a batch that
 	// has since lost members as well: its survivors ran in that submit.
 	identity, err := mark(nudgeDraftIdentityOption, "retry owner")
@@ -122,6 +119,19 @@ func (t *Tmux) recordLateNudgeSubmit(session, target string, read func(string) c
 	}
 	owner, owned := strings.CutPrefix(identity, digest+":")
 	if !owned || owner == "" {
+		return "", nil
+	}
+	submit, err := mark(nudgeDraftSubmitOption, "submit")
+	if err != nil {
+		return "", err
+	}
+	if submit != digest {
+		// The caller clears these marks next. A pending receipt recovery
+		// left for this paste would then read as lost ownership.
+		log.Printf("nudge: paste seen in the composer has left it with no Enter sent for it; no submit recorded target=%q digest=%s", target, digest)
+		if err := t.retireUnsentPendingReceipt(target, owner, digest); err != nil {
+			return "", fmt.Errorf("%w: retiring pending receipt of a paste never sent its Enter: %w", ErrNudgeDraftDeferred, err)
+		}
 		return "", nil
 	}
 	program, err := mark(nudgeDraftProgramOption, "process")
@@ -311,22 +321,30 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 		return err
 	}
 	outcome := recoverStagedDraft(send, func() { t.WakePaneIfDetached(session) }, observe, time.Sleep)
+	// The pending receipt written above covers an Enter that takes effect
+	// after recovery stops looking. With none sent for this paste, by its
+	// delivery or here, it is retired whatever the outcome.
+	sent, sentErr := t.nudgeSubmitSent(target, digest)
+	if sentErr == nil && !sent {
+		sentErr = t.retireUnsentPendingReceipt(target, id, digest)
+	}
 	if outcome != stagedDraftCleared && outcome != stagedDraftSubmittedBusy {
 		if observeErr != nil {
 			if errors.Is(observeErr, runtime.ErrNudgeDraftUnowned) {
 				since = time.Time{}
 			}
-			return false, since, fmt.Errorf("%w: recovering own paste: %w", ErrNudgeDraftDeferred, observeErr)
+			return false, since, errors.Join(fmt.Errorf("%w: recovering own paste: %w", ErrNudgeDraftDeferred, observeErr), sentErr)
 		}
-		return false, since, fmt.Errorf("%w: own paste remains held (%s)", ErrNudgeDraftDeferred, outcome)
+		return false, since, errors.Join(fmt.Errorf("%w: own paste remains held (%s)", ErrNudgeDraftDeferred, outcome), sentErr)
+	}
+	if sentErr != nil {
+		return false, since, fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, sentErr)
 	}
 	// The composer can empty before recovery sends its first Enter. That is
 	// the original Enter taken late only if one was sent for this paste.
-	if sent, err := t.nudgeSubmitSent(target, digest); err != nil {
-		return false, since, fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, err)
-	} else if !sent {
+	if !sent {
 		log.Printf("nudge: earlier paste has left the composer with no Enter sent for it; not recorded as submitted target=%q digest=%s", target, digest)
-		return false, since, fmt.Errorf("%w: earlier paste left the composer with no Enter sent for it", ErrNudgeDraftDeferred)
+		return false, time.Time{}, errNudgeEarlierPasteGone
 	}
 	if id != "" {
 		// Expiry may overtake a live queue owner whose retry was delayed. Keep
