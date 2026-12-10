@@ -369,3 +369,96 @@ func TestNudgePendingReceiptReaderRetiresItWithoutAnEnter(t *testing.T) {
 		})
 	}
 }
+
+// One capture can land inside a redraw and show the input line empty while
+// the owner's paste is still in it. For a paste whose Enter was never sent,
+// that one reading must not cost the paste its owner: the line is read again
+// under the paste's guard before any mark or receipt is given up. The retry
+// is deferred with the paste still owned, and once the prompt's hooks have
+// finished, the owner's next retry sends the paste its Enter.
+func TestNudgeOneEmptyCaptureKeepsAPasteWithoutItsEnterOwned(t *testing.T) {
+	digest := runtime.NudgePayloadDigest(unsentEnterMessage)
+	for _, c := range []struct {
+		name string
+		// receipt is the owner's recovery receipt before the retry.
+		receipt string
+		// redraw is the plain capture of the retry that lands inside the
+		// redraw, counting from 1.
+		redraw int
+	}{
+		{"no recovery receipt, the retry's first capture", "", 1},
+		// The pending receipt's reader reads the line first and sees the
+		// paste; the late-submit reading's capture lands in the redraw.
+		{"a pending receipt left by a recovery that stopped, the retry's next capture", "pending:" + digest, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newUnsentEnterPane(t)
+				p.holdForHookPhase(t)
+				receipt := recoveredNudgeOption(unsentEnterOwner)
+				if c.receipt != "" {
+					p.options[receipt] = c.receipt
+				}
+				marks := map[string]string{}
+				for _, option := range []string{nudgeDraftPayloadOption, nudgeDraftShapeOption, nudgeDraftIdentityOption, nudgeDraftProgramOption} {
+					marks[option] = p.options[option]
+				}
+				// The prompt's hooks still run.
+				redrawn := p.redrawCapture(c.redraw)
+				d, err := p.retryOwner(t)
+				p.tm.exec = &fakeExecutor{fn: p.exec}
+				if !*redrawn {
+					t.Fatal("the retry took no capture inside the redraw")
+				}
+				// The second read defers the retry. A retry that runs on to the
+				// hook-phase deferral took the redrawn capture as the line's
+				// state, or never acted on it.
+				if !errors.Is(err, ErrNudgeDraftDeferred) || errors.Is(err, ErrNudgePromptHookPhase) || d.Landed() || d.Held != nil {
+					t.Errorf("the retry that read the line inside a redraw: delivery=%+v err=%v; want the second read's deferral, nothing landed and nothing held", d, err)
+				}
+				if p.pastes != 1 || p.enters != 0 || p.draft != unsentEnterMessage || len(p.submitted) != 0 {
+					t.Errorf("pastes=%d enters=%d draft=%q submitted=%q; want the paste left in the line, nothing sent", p.pastes, p.enters, p.draft, p.submitted)
+				}
+				for option, want := range marks {
+					if got := p.options[option]; got != want {
+						t.Errorf("mark %s = %q after the redraw, want %q kept", option, got, want)
+					}
+				}
+				if got := p.options[receipt]; got != c.receipt {
+					t.Errorf("owner's receipt = %q after the redraw, want %q", got, c.receipt)
+				}
+				if t.Failed() {
+					t.FailNow()
+				}
+				p.hookUntil = time.Now() // the prompt's hooks have finished
+				d, err = p.retryOwner(t)
+				if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitConfirmed || p.pastes != 1 || p.enters != 1 || !slices.Equal(p.submitted, []string{unsentEnterMessage}) {
+					t.Fatalf("the owner's next retry: delivery=%+v err=%v pastes=%d enters=%d submitted=%q; want the one paste sent its Enter and run once", d, err, p.pastes, p.enters, p.submitted)
+				}
+			})
+		})
+	}
+}
+
+// redrawCapture makes one plain capture of the pane, the nth from now on
+// counting from 1, land inside a redraw: it shows the input line empty while
+// the paste stays in it. Captures taken under a tmux guard are not counted.
+// It reports whether that capture was taken.
+func (p *unsentEnterPane) redrawCapture(n int) *bool {
+	taken, seen := false, 0
+	p.tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+		if slices.Contains(args, "if-shell") || !slices.Contains(args, "capture-pane") {
+			return p.exec(args)
+		}
+		seen++
+		if seen != n {
+			return p.exec(args)
+		}
+		taken = true
+		draft := p.draft
+		p.draft = ""
+		defer func() { p.draft = draft }()
+		return p.exec(args)
+	}}
+	return &taken
+}
