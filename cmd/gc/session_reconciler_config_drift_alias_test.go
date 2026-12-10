@@ -17,15 +17,15 @@ func configDriftAliasTestIntPtr(v int) *int {
 }
 
 // TestReconcileSessionBeads_ConfigDriftDeferredOnPoolAliasAssignedWork pins
-// gf-0bqm: a canonical singleton pool lane (max_active_sessions=1) whose
+// pool-alias deferral: a canonical singleton lane (max_active_sessions=1) whose
 // `gc hook --claim` stamped its ticket assignee in pool-alias form
 // (assignee == template/alias, not session_id/session_name) must defer
 // config-drift drain while that work is open or in_progress, then drain once
 // the work closes.
 func TestReconcileSessionBeads_ConfigDriftDeferredOnPoolAliasAssignedWork(t *testing.T) {
 	const (
-		rigName     = "gascity"
-		agentName   = "implementation-worker-opus"
+		rigName     = "demo-rig"
+		agentName   = "worker-a"
 		template    = rigName + "/" + agentName
 		sessionName = agentName + "-gc-lane-1"
 	)
@@ -421,30 +421,30 @@ func TestSessionConfigDriftAssignmentIdentifiers(t *testing.T) {
 			name: "canonical singleton pool includes alias even when template name ends in hyphen-digit",
 			cfg: &config.City{
 				Agents: []config.Agent{{
-					Dir:               "houmanoids-www",
-					Name:              "implementation-worker-codex-www-3",
+					Dir:               "rig-a",
+					Name:              "worker-3",
 					MaxActiveSessions: configDriftAliasTestIntPtr(1),
 				}},
 			},
 			info: sessionpkg.Info{
-				ID:                  "ci-wisp-pijz33l",
-				SessionNameMetadata: "implementation-worker-codex-www-3-ci-wisp-pijz33l",
-				Template:            "houmanoids-www/implementation-worker-codex-www-3",
-				Alias:               "houmanoids-www/implementation-worker-codex-www-3",
+				ID:                  "demo-sess-abc1234",
+				SessionNameMetadata: "worker-3-demo-sess-abc1234",
+				Template:            "rig-a/worker-3",
+				Alias:               "rig-a/worker-3",
 				PoolManaged:         true,
 				SessionOrigin:       "ephemeral",
 			},
 			want: []string{
-				"ci-wisp-pijz33l",
-				"implementation-worker-codex-www-3-ci-wisp-pijz33l",
-				"houmanoids-www/implementation-worker-codex-www-3",
+				"demo-sess-abc1234",
+				"worker-3-demo-sess-abc1234",
+				"rig-a/worker-3",
 			},
 		},
 		{
 			name: "canonical singleton pool excludes stale numbered slot alias",
 			cfg: &config.City{
 				Agents: []config.Agent{{
-					Dir:               "gascity",
+					Dir:               "demo-rig",
 					Name:              "worker",
 					MaxActiveSessions: configDriftAliasTestIntPtr(1),
 				}},
@@ -452,13 +452,13 @@ func TestSessionConfigDriftAssignmentIdentifiers(t *testing.T) {
 			info: sessionpkg.Info{
 				ID:                  "s-1",
 				SessionNameMetadata: "worker-s-1",
-				Template:            "gascity/worker",
-				Alias:               "gascity/worker",
-				AliasHistory:        []string{"gascity/worker-1", "gascity/old-lane"},
+				Template:            "demo-rig/worker",
+				Alias:               "demo-rig/worker",
+				AliasHistory:        []string{"demo-rig/worker-1", "demo-rig/old-lane"},
 				PoolManaged:         true,
 				SessionOrigin:       "ephemeral",
 			},
-			want: []string{"s-1", "worker-s-1", "gascity/worker", "gascity/old-lane"},
+			want: []string{"s-1", "worker-s-1", "demo-rig/worker", "demo-rig/old-lane"},
 		},
 		{
 			name: "namepool member includes alias and history despite pool_slot",
