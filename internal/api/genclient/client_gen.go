@@ -5599,6 +5599,22 @@ type TypedEventStreamEnvelopeBeadClosed struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeBeadCommented defines model for TypedEventStreamEnvelopeBeadCommented.
+type TypedEventStreamEnvelopeBeadCommented struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeBeadCreated defines model for TypedEventStreamEnvelopeBeadCreated.
 type TypedEventStreamEnvelopeBeadCreated struct {
 	Actor            string                   `json:"actor"`
@@ -5893,6 +5909,22 @@ type TypedEventStreamEnvelopeCustom struct {
 	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
 	Message          *string                  `json:"message,omitempty"`
 	Payload          interface{}              `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedEventStreamEnvelopeDispatchOverdue defines model for TypedEventStreamEnvelopeDispatchOverdue.
+type TypedEventStreamEnvelopeDispatchOverdue struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
 	RunId            *string                  `json:"run_id,omitempty"`
 	Seq              int64                    `json:"seq"`
 	SessionId        *string                  `json:"session_id,omitempty"`
@@ -6319,6 +6351,22 @@ type TypedEventStreamEnvelopeHookClaimReclaimedStale struct {
 	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeMailAcked defines model for TypedEventStreamEnvelopeMailAcked.
+type TypedEventStreamEnvelopeMailAcked struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeMailArchived defines model for TypedEventStreamEnvelopeMailArchived.
 type TypedEventStreamEnvelopeMailArchived struct {
 	Actor            string                   `json:"actor"`
@@ -6405,6 +6453,22 @@ type TypedEventStreamEnvelopeMailReplied struct {
 	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
 	Message          *string                  `json:"message,omitempty"`
 	Payload          MailEventPayload         `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedEventStreamEnvelopeMailReturned defines model for TypedEventStreamEnvelopeMailReturned.
+type TypedEventStreamEnvelopeMailReturned struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
 	RunId            *string                  `json:"run_id,omitempty"`
 	Seq              int64                    `json:"seq"`
 	SessionId        *string                  `json:"session_id,omitempty"`
@@ -7288,6 +7352,23 @@ type TypedTaggedEventStreamEnvelopeBeadClosed struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedTaggedEventStreamEnvelopeBeadCommented defines model for TypedTaggedEventStreamEnvelopeBeadCommented.
+type TypedTaggedEventStreamEnvelopeBeadCommented struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedTaggedEventStreamEnvelopeBeadCreated defines model for TypedTaggedEventStreamEnvelopeBeadCreated.
 type TypedTaggedEventStreamEnvelopeBeadCreated struct {
 	Actor            string                   `json:"actor"`
@@ -7601,6 +7682,23 @@ type TypedTaggedEventStreamEnvelopeCustom struct {
 	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
 	Message          *string                  `json:"message,omitempty"`
 	Payload          interface{}              `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeDispatchOverdue defines model for TypedTaggedEventStreamEnvelopeDispatchOverdue.
+type TypedTaggedEventStreamEnvelopeDispatchOverdue struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
 	RunId            *string                  `json:"run_id,omitempty"`
 	Seq              int64                    `json:"seq"`
 	SessionId        *string                  `json:"session_id,omitempty"`
@@ -8053,6 +8151,23 @@ type TypedTaggedEventStreamEnvelopeHookClaimReclaimedStale struct {
 	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
 }
 
+// TypedTaggedEventStreamEnvelopeMailAcked defines model for TypedTaggedEventStreamEnvelopeMailAcked.
+type TypedTaggedEventStreamEnvelopeMailAcked struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedTaggedEventStreamEnvelopeMailArchived defines model for TypedTaggedEventStreamEnvelopeMailArchived.
 type TypedTaggedEventStreamEnvelopeMailArchived struct {
 	Actor            string                   `json:"actor"`
@@ -8145,6 +8260,23 @@ type TypedTaggedEventStreamEnvelopeMailReplied struct {
 	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
 	Message          *string                  `json:"message,omitempty"`
 	Payload          MailEventPayload         `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeMailReturned defines model for TypedTaggedEventStreamEnvelopeMailReturned.
+type TypedTaggedEventStreamEnvelopeMailReturned struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
 	RunId            *string                  `json:"run_id,omitempty"`
 	Seq              int64                    `json:"seq"`
 	SessionId        *string                  `json:"session_id,omitempty"`
@@ -13977,6 +14109,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeBeadClosed(v Typ
 	return err
 }
 
+// AsTypedEventStreamEnvelopeBeadCommented returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeBeadCommented
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeBeadCommented() (TypedEventStreamEnvelopeBeadCommented, error) {
+	var body TypedEventStreamEnvelopeBeadCommented
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeBeadCommented overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeBeadCommented
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeBeadCommented(v TypedEventStreamEnvelopeBeadCommented) error {
+	v.Type = "bead.commented"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeBeadCommented performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeBeadCommented
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeBeadCommented(v TypedEventStreamEnvelopeBeadCommented) error {
+	v.Type = "bead.commented"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeBeadCreated returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeBeadCreated
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeBeadCreated() (TypedEventStreamEnvelopeBeadCreated, error) {
 	var body TypedEventStreamEnvelopeBeadCreated
@@ -14471,6 +14631,34 @@ func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeConvoyCreated(v T
 // MergeTypedEventStreamEnvelopeConvoyCreated performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeConvoyCreated
 func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeConvoyCreated(v TypedEventStreamEnvelopeConvoyCreated) error {
 	v.Type = "convoy.created"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedEventStreamEnvelopeDispatchOverdue returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeDispatchOverdue
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeDispatchOverdue() (TypedEventStreamEnvelopeDispatchOverdue, error) {
+	var body TypedEventStreamEnvelopeDispatchOverdue
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeDispatchOverdue overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeDispatchOverdue
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeDispatchOverdue(v TypedEventStreamEnvelopeDispatchOverdue) error {
+	v.Type = "dispatch.overdue"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeDispatchOverdue performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeDispatchOverdue
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeDispatchOverdue(v TypedEventStreamEnvelopeDispatchOverdue) error {
+	v.Type = "dispatch.overdue"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -15209,6 +15397,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeHookClaimReclaim
 	return err
 }
 
+// AsTypedEventStreamEnvelopeMailAcked returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeMailAcked
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeMailAcked() (TypedEventStreamEnvelopeMailAcked, error) {
+	var body TypedEventStreamEnvelopeMailAcked
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeMailAcked overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeMailAcked
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeMailAcked(v TypedEventStreamEnvelopeMailAcked) error {
+	v.Type = "mail.acked"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeMailAcked performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeMailAcked
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeMailAcked(v TypedEventStreamEnvelopeMailAcked) error {
+	v.Type = "mail.acked"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeMailArchived returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeMailArchived
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeMailArchived() (TypedEventStreamEnvelopeMailArchived, error) {
 	var body TypedEventStreamEnvelopeMailArchived
@@ -15367,6 +15583,34 @@ func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeMailReplied(v Typ
 // MergeTypedEventStreamEnvelopeMailReplied performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeMailReplied
 func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeMailReplied(v TypedEventStreamEnvelopeMailReplied) error {
 	v.Type = "mail.replied"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedEventStreamEnvelopeMailReturned returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeMailReturned
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeMailReturned() (TypedEventStreamEnvelopeMailReturned, error) {
+	var body TypedEventStreamEnvelopeMailReturned
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeMailReturned overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeMailReturned
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeMailReturned(v TypedEventStreamEnvelopeMailReturned) error {
+	v.Type = "mail.returned"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeMailReturned performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeMailReturned
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeMailReturned(v TypedEventStreamEnvelopeMailReturned) error {
+	v.Type = "mail.returned"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -16829,6 +17073,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeBeadClaimReleased()
 	case "bead.closed":
 		return t.AsTypedEventStreamEnvelopeBeadClosed()
+	case "bead.commented":
+		return t.AsTypedEventStreamEnvelopeBeadCommented()
 	case "bead.created":
 		return t.AsTypedEventStreamEnvelopeBeadCreated()
 	case "bead.dead_assignee_reopened":
@@ -16865,6 +17111,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeConvoyClosed()
 	case "convoy.created":
 		return t.AsTypedEventStreamEnvelopeConvoyCreated()
+	case "dispatch.overdue":
+		return t.AsTypedEventStreamEnvelopeDispatchOverdue()
 	case "emergency.acked":
 		return t.AsTypedEventStreamEnvelopeEmergencyAcked()
 	case "emergency.signaled":
@@ -16917,6 +17165,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeGcStoreMaintenanceFailed()
 	case "hook.claim.reclaimed_stale":
 		return t.AsTypedEventStreamEnvelopeHookClaimReclaimedStale()
+	case "mail.acked":
+		return t.AsTypedEventStreamEnvelopeMailAcked()
 	case "mail.archived":
 		return t.AsTypedEventStreamEnvelopeMailArchived()
 	case "mail.deleted":
@@ -16929,6 +17179,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeMailRead()
 	case "mail.replied":
 		return t.AsTypedEventStreamEnvelopeMailReplied()
+	case "mail.returned":
+		return t.AsTypedEventStreamEnvelopeMailReturned()
 	case "mail.sent":
 		return t.AsTypedEventStreamEnvelopeMailSent()
 	case "molecule.resolved":
@@ -17146,6 +17398,34 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeBeadC
 // MergeTypedTaggedEventStreamEnvelopeBeadClosed performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeBeadClosed
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeBeadClosed(v TypedTaggedEventStreamEnvelopeBeadClosed) error {
 	v.Type = "bead.closed"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeBeadCommented returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeBeadCommented
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeBeadCommented() (TypedTaggedEventStreamEnvelopeBeadCommented, error) {
+	var body TypedTaggedEventStreamEnvelopeBeadCommented
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeBeadCommented overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeBeadCommented
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeBeadCommented(v TypedTaggedEventStreamEnvelopeBeadCommented) error {
+	v.Type = "bead.commented"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeBeadCommented performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeBeadCommented
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeBeadCommented(v TypedTaggedEventStreamEnvelopeBeadCommented) error {
+	v.Type = "bead.commented"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -17650,6 +17930,34 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeConvo
 // MergeTypedTaggedEventStreamEnvelopeConvoyCreated performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeConvoyCreated
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeConvoyCreated(v TypedTaggedEventStreamEnvelopeConvoyCreated) error {
 	v.Type = "convoy.created"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeDispatchOverdue returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeDispatchOverdue
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeDispatchOverdue() (TypedTaggedEventStreamEnvelopeDispatchOverdue, error) {
+	var body TypedTaggedEventStreamEnvelopeDispatchOverdue
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeDispatchOverdue overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeDispatchOverdue
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeDispatchOverdue(v TypedTaggedEventStreamEnvelopeDispatchOverdue) error {
+	v.Type = "dispatch.overdue"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeDispatchOverdue performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeDispatchOverdue
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeDispatchOverdue(v TypedTaggedEventStreamEnvelopeDispatchOverdue) error {
+	v.Type = "dispatch.overdue"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -18388,6 +18696,34 @@ func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeHook
 	return err
 }
 
+// AsTypedTaggedEventStreamEnvelopeMailAcked returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeMailAcked
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeMailAcked() (TypedTaggedEventStreamEnvelopeMailAcked, error) {
+	var body TypedTaggedEventStreamEnvelopeMailAcked
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeMailAcked overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeMailAcked
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeMailAcked(v TypedTaggedEventStreamEnvelopeMailAcked) error {
+	v.Type = "mail.acked"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeMailAcked performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeMailAcked
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeMailAcked(v TypedTaggedEventStreamEnvelopeMailAcked) error {
+	v.Type = "mail.acked"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedTaggedEventStreamEnvelopeMailArchived returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeMailArchived
 func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeMailArchived() (TypedTaggedEventStreamEnvelopeMailArchived, error) {
 	var body TypedTaggedEventStreamEnvelopeMailArchived
@@ -18546,6 +18882,34 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeMailR
 // MergeTypedTaggedEventStreamEnvelopeMailReplied performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeMailReplied
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeMailReplied(v TypedTaggedEventStreamEnvelopeMailReplied) error {
 	v.Type = "mail.replied"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeMailReturned returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeMailReturned
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeMailReturned() (TypedTaggedEventStreamEnvelopeMailReturned, error) {
+	var body TypedTaggedEventStreamEnvelopeMailReturned
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeMailReturned overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeMailReturned
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeMailReturned(v TypedTaggedEventStreamEnvelopeMailReturned) error {
+	v.Type = "mail.returned"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeMailReturned performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeMailReturned
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeMailReturned(v TypedTaggedEventStreamEnvelopeMailReturned) error {
+	v.Type = "mail.returned"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -20008,6 +20372,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeBeadClaimReleased()
 	case "bead.closed":
 		return t.AsTypedTaggedEventStreamEnvelopeBeadClosed()
+	case "bead.commented":
+		return t.AsTypedTaggedEventStreamEnvelopeBeadCommented()
 	case "bead.created":
 		return t.AsTypedTaggedEventStreamEnvelopeBeadCreated()
 	case "bead.dead_assignee_reopened":
@@ -20044,6 +20410,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeConvoyClosed()
 	case "convoy.created":
 		return t.AsTypedTaggedEventStreamEnvelopeConvoyCreated()
+	case "dispatch.overdue":
+		return t.AsTypedTaggedEventStreamEnvelopeDispatchOverdue()
 	case "emergency.acked":
 		return t.AsTypedTaggedEventStreamEnvelopeEmergencyAcked()
 	case "emergency.signaled":
@@ -20096,6 +20464,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeGcStoreMaintenanceFailed()
 	case "hook.claim.reclaimed_stale":
 		return t.AsTypedTaggedEventStreamEnvelopeHookClaimReclaimedStale()
+	case "mail.acked":
+		return t.AsTypedTaggedEventStreamEnvelopeMailAcked()
 	case "mail.archived":
 		return t.AsTypedTaggedEventStreamEnvelopeMailArchived()
 	case "mail.deleted":
@@ -20108,6 +20478,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeMailRead()
 	case "mail.replied":
 		return t.AsTypedTaggedEventStreamEnvelopeMailReplied()
+	case "mail.returned":
+		return t.AsTypedTaggedEventStreamEnvelopeMailReturned()
 	case "mail.sent":
 		return t.AsTypedTaggedEventStreamEnvelopeMailSent()
 	case "molecule.resolved":

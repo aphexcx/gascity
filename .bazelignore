@@ -3,3 +3,4 @@
 ga-
 bin
 frontend
+internal/api/dashboardspa/web/node_modules
