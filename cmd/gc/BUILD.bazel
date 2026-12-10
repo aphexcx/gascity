@@ -1456,6 +1456,7 @@ go_test(
         "session_reconciler_bead_reassign_test.go",
         "session_reconciler_binding_orphan_test.go",
         "session_reconciler_close_orphan_trace_test.go",
+        "session_reconciler_config_drift_alias_test.go",
         "session_reconciler_drift_defer_test.go",
         "session_reconciler_drift_resume_test.go",
         "session_reconciler_fork_launch_test.go",
