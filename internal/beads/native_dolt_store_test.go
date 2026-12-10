@@ -3341,6 +3341,9 @@ func filterNativeIssuesForTest(issues []*beadslib.Issue, filter beadslib.IssueFi
 		if filter.Assignee != nil && issue.Assignee != *filter.Assignee {
 			continue
 		}
+		if filter.CreatedBefore != nil && !issue.CreatedAt.Before(*filter.CreatedBefore) {
+			continue
+		}
 		if filter.AfterCreatedAt != nil && (issue.CreatedAt.After(*filter.AfterCreatedAt) ||
 			(issue.CreatedAt.Equal(*filter.AfterCreatedAt) && issue.ID <= filter.AfterID)) {
 			continue
