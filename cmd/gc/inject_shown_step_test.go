@@ -1158,3 +1158,190 @@ func TestInjectShownStepHandoffAutoKeyOnDropsStepRecord(t *testing.T) {
 		t.Fatalf("expected silence after post-handoff step text confirmed, got:\n%s", silent)
 	}
 }
+
+// TestInjectShownStepPersistedOutputAndCompactSummary verifies that on T2's
+// step block (>10 KB held ticket), Claude Code's persisted-output preview rows
+// (keeping raw stdout beside a 2 KB or start-and-end preview) and compaction
+// summary rows (type "user", isCompactSummary: true) never confirm delivery on
+// either the prompt or SessionStart prime paths.
+func TestInjectShownStepPersistedOutputAndCompactSummary(t *testing.T) {
+	appendHookSuccessRow := func(t *testing.T, path, hookEvent, shownContent, rawStdout string) {
+		t.Helper()
+		row, err := json.Marshal(map[string]any{
+			"type": "attachment",
+			"attachment": map[string]any{
+				"type":      "hook_success",
+				"hookEvent": hookEvent,
+				"content":   shownContent,
+				"stdout":    rawStdout,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal hook_success row: %v", err)
+		}
+		appendTranscriptRawLine(t, path, string(row))
+	}
+
+	appendCompactSummary := func(t *testing.T, path, summaryText string) {
+		t.Helper()
+		row, err := json.Marshal(map[string]any{
+			"type":             "user",
+			"isCompactSummary": true,
+			"message": map[string]any{
+				"role":    "user",
+				"content": summaryText,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal compact summary row: %v", err)
+		}
+		appendTranscriptRawLine(t, path, string(row))
+	}
+
+	largeDesc := strings.Repeat("Step detail line for oversize preview verification.\n", 500) // ~26 KB
+
+	t.Run("prompt_over_10kb_persisted_output_first_2kb_with_raw_stdout_never_goes_silent", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_, step := f.createActiveStep(t, "Step 1: oversize held ticket", largeDesc)
+
+		first := f.runNudgeDrain(t, "", "conv-step-2kb", f.transcriptPath)
+		if len(first) <= 10*1024 {
+			t.Fatalf("step block len = %d, want > 10 KB", len(first))
+		}
+		if extractTrailingHookTag(first) == "" || !strings.Contains(first, step.Title) {
+			t.Fatalf("first prompt missing full step text or tag (len=%d)", len(first))
+		}
+
+		preview := "<persisted-output>\nOutput too large (25.0KB). Full output saved to: /tmp/x/hook-stdout.txt\n\nPreview (first 2KB):\n" + first[:2048] + "\n...\n</persisted-output>"
+		appendHookSuccessRow(t, f.transcriptPath, "UserPromptSubmit", preview, first)
+
+		second := f.runNudgeDrain(t, "", "conv-step-2kb", f.transcriptPath)
+		wantPtr := formatWispStepPointer(&step)
+		if second == "" {
+			t.Fatalf("over-10KB persisted-output 2KB preview with raw stdout must not confirm step block; got empty output, want pointer %q", wantPtr)
+		}
+		if second != wantPtr {
+			t.Fatalf("second prompt after unconfirmed persisted-output = %q, want pointer %q", second, wantPtr)
+		}
+		if third := f.runNudgeDrain(t, "", "conv-step-2kb", f.transcriptPath); third != wantPtr {
+			t.Fatalf("third prompt while still unconfirmed = %q, want pointer %q", third, wantPtr)
+		}
+
+		// Once a full hook_success row carries the entire block in shown content,
+		// the next prompt confirms it and emits nothing.
+		appendHookSuccessRow(t, f.transcriptPath, "UserPromptSubmit", first, first)
+		if silent := f.runNudgeDrain(t, "", "conv-step-2kb", f.transcriptPath); silent != "" {
+			t.Fatalf("expected silence after full hook_success shown content confirmed, got:\n%s", silent)
+		}
+	})
+
+	t.Run("prompt_over_10kb_persisted_output_start_and_end_never_goes_silent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			includeTailTag bool
+		}{
+			{name: "tag_outside_preview", includeTailTag: false},
+			{name: "tag_in_preview_tail", includeTailTag: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := seedInjectShownCity(t, "new", "claude")
+				_, step := f.createActiveStep(t, "Step 1: oversize start-end ticket", largeDesc)
+
+				first := f.runNudgeDrain(t, "", "conv-step-se-"+tc.name, f.transcriptPath)
+				if len(first) <= 10*1024 || extractTrailingHookTag(first) == "" {
+					t.Fatalf("first prompt missing >10KB step block or tag (len=%d)", len(first))
+				}
+				tail := "tail excerpt without tag"
+				if tc.includeTailTag {
+					tail = first[len(first)-512:]
+				}
+				preview := "<persisted-output>\nOutput too large (25.0KB). Full output saved to: /tmp/x/hook-stdout.txt\n\nPreview (start and end):\n" + first[:2048] + "\n...\n" + tail + "\n</persisted-output>"
+				appendHookSuccessRow(t, f.transcriptPath, "UserPromptSubmit", preview, first)
+
+				second := f.runNudgeDrain(t, "", "conv-step-se-"+tc.name, f.transcriptPath)
+				wantPtr := formatWispStepPointer(&step)
+				if second != wantPtr {
+					t.Fatalf("persisted-output start-and-end (%s) must not confirm step block; got %q, want pointer %q", tc.name, second, wantPtr)
+				}
+			})
+		}
+	})
+
+	t.Run("prime_over_10kb_persisted_output_first_2kb_with_raw_stdout_resends_full", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_, step := f.createActiveStep(t, "Step 1: oversize prime ticket", largeDesc)
+
+		primeInj := primeHookContextSuffix(f.city, true, primeHookContext{
+			HookEventName:     "SessionStart",
+			ProviderSessionID: "conv-step-prime-2kb",
+		}, io.Discard, true)
+		primeTag := extractTrailingHookTag(primeInj.text)
+		if len(primeInj.text) <= 10*1024 || primeTag == "" || !strings.Contains(primeInj.text, step.Title) {
+			t.Fatalf("prime missing >10KB step block or tag (len=%d)", len(primeInj.text))
+		}
+		if primeInj.afterDelivery != nil {
+			primeInj.afterDelivery()
+		}
+
+		preview := "<persisted-output>\nOutput too large (25.0KB). Full output saved to: /tmp/x/hook-stdout.txt\n\nPreview (first 2KB):\n" + primeInj.text[:2048] + "\n...\n</persisted-output>"
+		appendHookSuccessRow(t, f.transcriptPath, "SessionStart", preview, primeInj.text)
+
+		firstPrompt := f.runNudgeDrain(t, "", "conv-step-prime-2kb", f.transcriptPath)
+		tag2 := extractTrailingHookTag(firstPrompt)
+		if firstPrompt == "" || !strings.Contains(firstPrompt, step.Title) || tag2 == "" || tag2 == primeTag {
+			t.Fatalf("prime persisted-output preview with raw stdout must not confirm step block; want full resend with fresh tag (primeTag=%q, tag2=%q), got len=%d", primeTag, tag2, len(firstPrompt))
+		}
+	})
+
+	t.Run("prime_record_no_precompact_bump_compact_summary_quoting_tag_resends_full", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_, step := f.createActiveStep(t, "Step 1: summary guard ticket", largeDesc)
+
+		primeInj := primeHookContextSuffix(f.city, true, primeHookContext{
+			HookEventName:     "SessionStart",
+			ProviderSessionID: "conv-step-summary-no-bump",
+		}, io.Discard, true)
+		primeTag := extractTrailingHookTag(primeInj.text)
+		if primeTag == "" || !strings.Contains(primeInj.text, step.Title) {
+			t.Fatalf("prime missing tagged step block (len=%d)", len(primeInj.text))
+		}
+		if primeInj.afterDelivery != nil {
+			primeInj.afterDelivery()
+		}
+
+		// PreCompact bump intentionally NOT made.
+		appendTranscriptHookAttachment(t, f.transcriptPath, primeInj.text)
+		appendTranscriptCompactBoundary(t, f.transcriptPath)
+		appendCompactSummary(t, f.transcriptPath, "Compaction summary quoting "+primeTag)
+
+		after := f.runNudgeDrain(t, "", "conv-step-summary-no-bump", f.transcriptPath)
+		tag2 := extractTrailingHookTag(after)
+		if after == "" || !strings.Contains(after, step.Title) || tag2 == "" || tag2 == primeTag {
+			t.Fatalf("compaction summary quoting prime step tag must not confirm; want full resend with fresh tag (primeTag=%q, tag2=%q), got len=%d", primeTag, tag2, len(after))
+		}
+
+		appendHookSuccessRow(t, f.transcriptPath, "UserPromptSubmit", after, after)
+		if silent := f.runNudgeDrain(t, "", "conv-step-summary-no-bump", f.transcriptPath); silent != "" {
+			t.Fatalf("expected silence after resent step block confirmed, got:\n%s", silent)
+		}
+	})
+
+	t.Run("prompt_record_compact_summary_quoting_tag_never_confirms", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_, step := f.createActiveStep(t, "Step 1: prompt summary guard", largeDesc)
+
+		first := f.runNudgeDrain(t, "", "conv-step-prompt-summary", f.transcriptPath)
+		tag1 := extractTrailingHookTag(first)
+		if tag1 == "" {
+			t.Fatalf("first prompt missing tag (len=%d)", len(first))
+		}
+
+		appendCompactSummary(t, f.transcriptPath, "Compaction summary quoting "+tag1)
+
+		second := f.runNudgeDrain(t, "", "conv-step-prompt-summary", f.transcriptPath)
+		tag2 := extractTrailingHookTag(second)
+		if second == "" || !strings.Contains(second, step.Title) || tag2 == "" || tag2 == tag1 {
+			t.Fatalf("compaction summary quoting prompt step tag must not confirm; want full resend with fresh tag (tag1=%q, tag2=%q), got len=%d", tag1, tag2, len(second))
+		}
+	})
+}
