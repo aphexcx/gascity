@@ -5,6 +5,7 @@ go_library(
     srcs = ["version.go"],
     importpath = "github.com/gastownhall/gascity/internal/deps",
     visibility = ["//:__subpackages__"],
+    deps = ["@com_github_masterminds_semver_v3//:semver"],
 )
 
 go_test(
