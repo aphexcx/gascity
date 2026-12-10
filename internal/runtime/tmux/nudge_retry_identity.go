@@ -3,6 +3,7 @@ package tmux
 import (
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -129,7 +130,17 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string) (runtime.NudgeSu
 			return runtime.NudgeSubmitOwnershipLost, nil
 		}
 		// An intact marker permits a late original Enter. An attachment or
-		// withdrawal invalidates that marker, checked above.
+		// withdrawal invalidates that marker, checked above. With no Enter
+		// sent for the paste, by its delivery or by recovery, the empty
+		// composer means the paste is gone: the owner delivers it again.
+		sent, err := t.nudgeSubmitSent(target, digest)
+		if err != nil {
+			return "", fmt.Errorf("reading pending recovery submit: %w", err)
+		}
+		if !sent {
+			log.Printf("nudge: pending recovery of a paste never sent its Enter found the composer empty; the paste is not submitted target=%q digest=%s", target, digest)
+			return "", nil
+		}
 		return runtime.NudgeSubmitUnverified, nil
 	}
 	// Queue survivors keep their attempted batch's identity even when its

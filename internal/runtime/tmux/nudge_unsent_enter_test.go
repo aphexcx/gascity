@@ -1,0 +1,273 @@
+package tmux
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// A paste can be seen in the input line and never sent its Enter: its submit
+// is held while a prompt's hooks run past the render wait, or tmux refuses
+// every Enter. When the line then empties with no Enter of that delivery (the
+// program clears its input, or a key sent outside the nudge path does), the
+// message was never taken. An empty line is read as the paste's submit only
+// beside the mark of an Enter sent for that paste. Without that mark, the
+// owner's retry delivers the message again (gf-emjx).
+
+const (
+	unsentEnterMessage = "one\ntwo\nthree"
+	// unsentEnterOwner is the delivery whose paste never gets its Enter.
+	unsentEnterOwner = "queue-A"
+	// unsentEnterOther is a later delivery that finds that paste in the line.
+	unsentEnterOther   = "queue-B"
+	unsentEnterNext    = "next nudge"
+	unsentEnterProgram = "4242"
+)
+
+// unsentEnterPane is a hookPhasePane whose process has an id, which the
+// late-submit receipt reads, and whose input line a C-u clears.
+type unsentEnterPane struct {
+	*hookPhasePane
+	tm *Tmux
+	// refuseEnter makes tmux refuse every guarded Enter, as it does when a
+	// client detaches between the paste and the submit.
+	refuseEnter bool
+	// afterSet runs after each plain set-option of option to value.
+	afterSet func(option, value string)
+}
+
+func newUnsentEnterPane(t *testing.T) *unsentEnterPane {
+	t.Helper()
+	tm, h := newHookPhasePane(t)
+	h.options["pane_pid"] = unsentEnterProgram
+	p := &unsentEnterPane{hookPhasePane: h, tm: tm}
+	tm.exec = &fakeExecutor{fn: p.exec}
+	return p
+}
+
+func (p *unsentEnterPane) exec(args []string) (string, error) {
+	switch {
+	case p.refuseEnter && ifShellSendsEnter(args):
+		return "", errors.New("no current client")
+	case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_pid}"):
+		return p.options["pane_pid"], nil
+	case !slices.Contains(args, "if-shell") && slices.Contains(args, "send-keys") && args[len(args)-1] == "C-u":
+		p.draft = "" // the key clears the input line and runs nothing
+		return "", nil
+	}
+	out, err := p.hookPhasePane.exec(args)
+	if p.afterSet != nil && !slices.Contains(args, "if-shell") && slices.Contains(args, "set-option") && len(args) >= 2 {
+		p.afterSet(args[len(args)-2], args[len(args)-1])
+	}
+	return out, err
+}
+
+// holdForHookPhase delivers the owner's paste into an idle pane whose next
+// prompt's hooks start running as the paste lands and outlast the render wait.
+func (p *unsentEnterPane) holdForHookPhase(t *testing.T) {
+	t.Helper()
+	d, err := p.tm.deliverNudge(t.Name(), unsentEnterMessage, unsentEnterOwner, p.paste(func() {
+		p.hookUntil = time.Now().Add(time.Hour)
+	}))
+	if !errors.Is(err, errNudgeAwaitingRender) || !d.Landed() || d.Submit != runtime.NudgeSubmitUnconfirmed {
+		t.Fatalf("the held paste: delivery=%+v err=%v; want the paste landed, its submit held", d, err)
+	}
+	p.wantSeenWithoutEnter(t)
+}
+
+// refuseEveryEnter delivers the owner's paste into an idle pane where tmux
+// refuses every Enter.
+func (p *unsentEnterPane) refuseEveryEnter(t *testing.T) {
+	t.Helper()
+	p.refuseEnter = true
+	d, err := p.tm.deliverNudge(t.Name(), unsentEnterMessage, unsentEnterOwner, p.paste(nil))
+	if err != nil || !d.Landed() || d.Submit == runtime.NudgeSubmitConfirmed {
+		t.Fatalf("the refused submit: delivery=%+v err=%v; want the paste landed and not confirmed", d, err)
+	}
+	p.refuseEnter = false
+	p.wantSeenWithoutEnter(t)
+}
+
+// wantSeenWithoutEnter checks that every mark a late-submit receipt reads is
+// in place for the owner's paste, shown in the line, and that no Enter reached
+// the pane.
+func (p *unsentEnterPane) wantSeenWithoutEnter(t *testing.T) {
+	t.Helper()
+	digest := runtime.NudgePayloadDigest(unsentEnterMessage)
+	if p.pastes != 1 || p.enters != 0 || p.draft != unsentEnterMessage || len(p.submitted) != 0 {
+		t.Fatalf("pastes=%d enters=%d draft=%q submitted=%q; want one paste, shown, with no Enter", p.pastes, p.enters, p.draft, p.submitted)
+	}
+	if parts := strings.Split(p.options[nudgeDraftShapeOption], ":"); len(parts) != 5 || parts[4] == "" {
+		t.Fatalf("the paste was not recorded as seen: shape=%q", p.options[nudgeDraftShapeOption])
+	}
+	if p.options[nudgeDraftPayloadOption] != digest ||
+		p.options[nudgeDraftIdentityOption] != digest+":"+unsentEnterOwner ||
+		p.options[nudgeDraftProgramOption] != unsentEnterProgram {
+		t.Fatalf("marks payload=%q identity=%q program=%q; want the owner's confirmed paste in this process",
+			p.options[nudgeDraftPayloadOption], p.options[nudgeDraftIdentityOption], p.options[nudgeDraftProgramOption])
+	}
+}
+
+// retryOwner runs the owner's retry with the same message.
+func (p *unsentEnterPane) retryOwner(t *testing.T) (runtime.NudgeDelivery, error) {
+	t.Helper()
+	return p.tm.deliverNudge(t.Name(), unsentEnterMessage, unsentEnterOwner, p.paste(nil))
+}
+
+// wantDeliveredAgain checks the owner's retry after its paste left the line
+// with no Enter: the message is pasted a second time and runs once, by the
+// retry's own Enter, and no receipt says the first paste was submitted.
+func (p *unsentEnterPane) wantDeliveredAgain(t *testing.T, d runtime.NudgeDelivery, err error) {
+	t.Helper()
+	if receipt := p.options[recoveredNudgeOption(unsentEnterOwner)]; receipt == runtime.NudgePayloadDigest(unsentEnterMessage) {
+		t.Errorf("a receipt says the paste whose Enter was never sent was submitted: %q", receipt)
+	}
+	if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitConfirmed || p.pastes != 2 || p.enters != 1 || !slices.Equal(p.submitted, []string{unsentEnterMessage}) {
+		t.Fatalf("the owner's retry: delivery=%+v err=%v pastes=%d enters=%d submitted=%q; want the message pasted again and run once by the retry's own Enter (a message never taken was reported delivered)",
+			d, err, p.pastes, p.enters, p.submitted)
+	}
+}
+
+// The class: a reading of an empty input line as the submit of a paste whose
+// Enter was never sent. Each reader of an empty line is held to the Enter's
+// own mark: the late-submit receipt of the owner's retry, another delivery's
+// recovery of the paste, and the pending receipt that recovery leaves.
+func TestNudgePasteWithoutItsEnterIsNeverReadAsSubmitted(t *testing.T) {
+	leaves := []struct {
+		name  string
+		leave func(p *unsentEnterPane, t *testing.T)
+	}{
+		{"its submit held for a prompt's hook phase", (*unsentEnterPane).holdForHookPhase},
+		{"tmux refused every Enter", (*unsentEnterPane).refuseEveryEnter},
+	}
+	clears := []struct {
+		name  string
+		clear func(t *testing.T, p *unsentEnterPane)
+	}{
+		{"the program clears its input", func(_ *testing.T, p *unsentEnterPane) { p.draft = "" }},
+		{"a key sent outside the nudge path clears it", func(t *testing.T, p *unsentEnterPane) {
+			if err := p.tm.SendKeysRaw(t.Name(), "C-u"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+
+	t.Run("the owner's retry reads the empty line", func(t *testing.T) {
+		for _, leave := range leaves {
+			for _, clear := range clears {
+				t.Run(leave.name+", then "+clear.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						p := newUnsentEnterPane(t)
+						leave.leave(p, t)
+						clear.clear(t, p)
+						p.hookUntil = time.Now() // the prompt's hooks have finished
+						d, err := p.retryOwner(t)
+						p.wantDeliveredAgain(t, d, err)
+					})
+				})
+			}
+		}
+		// The hooks still run at the retry: nothing proves a submit, so the
+		// retry is the plain hook-phase deferral, and the next one pastes.
+		t.Run("while the prompt's hooks still run", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newUnsentEnterPane(t)
+				p.holdForHookPhase(t)
+				p.draft = ""
+				d, err := p.retryOwner(t)
+				requirePlainHookPhaseDeferral(t, d, err)
+				if p.pastes != 1 || p.enters != 0 {
+					t.Fatalf("pastes=%d enters=%d during the hook phase; want nothing sent", p.pastes, p.enters)
+				}
+				p.hookUntil = time.Now()
+				d, err = p.retryOwner(t)
+				p.wantDeliveredAgain(t, d, err)
+			})
+		})
+	})
+
+	// Another delivery finds the owner's paste held past the owner's
+	// reservation and recovers it. Recovery writes the owner's pending
+	// receipt before it observes, so that the owner's Enter, taken late, is
+	// not pasted again. No Enter was sent here, so neither recovery's reading
+	// nor that pending receipt may stand for a submit.
+	t.Run("another delivery's recovery reads the empty line", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			p := newUnsentEnterPane(t)
+			p.holdForHookPhase(t)
+			p.agePaste(t, 11*time.Minute)
+			pending := recoveredNudgeOption(unsentEnterOwner)
+			p.afterSet = func(option, value string) {
+				if option == pending && strings.HasPrefix(value, "pending:") {
+					p.draft = "" // the program clears its input as recovery starts
+				}
+			}
+			d, err := p.tm.deliverNudge(t.Name(), unsentEnterNext, unsentEnterOther, p.paste(nil))
+			if !errors.Is(err, ErrNudgeDraftDeferred) || d.Landed() || p.pastes != 1 || p.enters != 0 {
+				t.Fatalf("the recovering delivery: delivery=%+v err=%v pastes=%d enters=%d; want it deferred with nothing sent", d, err, p.pastes, p.enters)
+			}
+			p.afterSet = nil
+			p.hookUntil = time.Now()
+			d, err = p.retryOwner(t)
+			p.wantDeliveredAgain(t, d, err)
+		})
+	})
+	t.Run("the pending receipt recovery left is read on the empty line", func(t *testing.T) {
+		for _, clear := range clears {
+			t.Run(clear.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					p := newUnsentEnterPane(t)
+					p.holdForHookPhase(t)
+					p.agePaste(t, 11*time.Minute)
+					// The hooks still run: recovery finds the paste in a busy
+					// pane, sends nothing, and leaves its pending receipt.
+					d, err := p.tm.deliverNudge(t.Name(), unsentEnterNext, unsentEnterOther, p.paste(nil))
+					if !errors.Is(err, ErrNudgeDraftDeferred) || d.Landed() || p.pastes != 1 || p.enters != 0 {
+						t.Fatalf("the recovering delivery: delivery=%+v err=%v pastes=%d enters=%d; want it deferred with nothing sent", d, err, p.pastes, p.enters)
+					}
+					if receipt := p.options[recoveredNudgeOption(unsentEnterOwner)]; !strings.HasPrefix(receipt, "pending:") {
+						t.Fatalf("recovery left no pending receipt (%q); the case is not reached", receipt)
+					}
+					clear.clear(t, p)
+					p.hookUntil = time.Now()
+					d, err = p.retryOwner(t)
+					p.wantDeliveredAgain(t, d, err)
+				})
+			})
+		}
+	})
+}
+
+// The reverse rail: a paste whose Enter was sent and taken late, by a turn
+// that opens with its prompt's hooks, is reported submitted at once and never
+// pasted again. The owner's receipt is read before the hook-phase deferral.
+func TestNudgeLateSubmitInHookPhaseIsNotPastedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newUnsentEnterPane(t)
+		p.loseEnter = true
+		d, err := p.retryOwner(t)
+		if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted || p.pastes != 1 || p.enters == 0 {
+			t.Fatalf("staging a seen paste with its Enter sent: delivery=%+v err=%v pastes=%d enters=%d", d, err, p.pastes, p.enters)
+		}
+		enters := p.enters
+		// The starved program takes the Enter it was sent; the turn opens
+		// with the prompt's hooks.
+		p.loseEnter = false
+		p.submitted = append(p.submitted, p.draft)
+		p.draft, p.busy, p.hookUntil = "", true, time.Now().Add(time.Hour)
+		for _, attempt := range []string{"the retry while the hooks run", "the retry after a lost answer"} {
+			d, err := p.retryOwner(t)
+			if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitConfirmed {
+				t.Fatalf("%s: delivery=%+v err=%v; want the late submit reported at once", attempt, d, err)
+			}
+			if p.pastes != 1 || p.enters != enters || !slices.Equal(p.submitted, []string{unsentEnterMessage}) {
+				t.Fatalf("%s: pastes=%d enters=%d (was %d) submitted=%q; want the one paste, run once, and no key sent", attempt, p.pastes, p.enters, enters, p.submitted)
+			}
+		}
+	})
+}

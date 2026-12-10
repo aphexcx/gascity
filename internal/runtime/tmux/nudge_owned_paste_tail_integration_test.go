@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +31,7 @@ func (v *viewportTrace) executeCtx(ctx context.Context, args []string) (string, 
 			v.visibleRows = max(v.visibleRows, len(r.rows))
 		}
 	}
-	if slices.Contains(args, "if-shell") && strings.HasSuffix(args[len(args)-2], " Enter") {
+	if ifShellSendsEnter(args) {
 		v.enters++
 	}
 	return out, err

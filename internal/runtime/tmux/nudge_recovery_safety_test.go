@@ -94,20 +94,18 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 			}
 			command = r[5]
 		}
-		switch {
-		case strings.HasPrefix(command, "display-message"):
-			return "draft-ownership-changed", nil
-		case strings.HasPrefix(command, "capture-pane"):
-			return p.render(), nil
-		case strings.HasPrefix(command, "send-keys"):
-			if strings.HasSuffix(command, " Enter") {
-				p.enter()
-			}
-		case strings.HasPrefix(command, "set-option"):
-			for _, statement := range strings.Split(command, " ; ") {
-				if strings.HasPrefix(statement, "display-message") {
-					return "draft-ownership-changed", nil
+		// One tmux command list: each command in turn.
+		for _, statement := range strings.Split(command, " ; ") {
+			switch {
+			case strings.HasPrefix(statement, "display-message"):
+				return "draft-ownership-changed", nil
+			case strings.HasPrefix(statement, "capture-pane"):
+				return p.render(), nil
+			case strings.HasPrefix(statement, "send-keys"):
+				if strings.HasSuffix(statement, " Enter") {
+					p.enter()
 				}
+			case strings.HasPrefix(statement, "set-option"):
 				fields := strings.Fields(statement)
 				p.options[fields[len(fields)-2]] = strings.Trim(fields[len(fields)-1], "'\"")
 			}
@@ -151,6 +149,31 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		p.enter()
 	}
 	return "", nil
+}
+
+// ifShellSendsEnter reports whether args is a guarded tmux if-shell whose
+// command sends Enter. The command may go on, after the key, to record it.
+func ifShellSendsEnter(args []string) bool {
+	i := slices.Index(args, "if-shell")
+	if i < 0 || len(args) < i+6 {
+		return false
+	}
+	key, _, _ := strings.Cut(args[i+5], " ; ")
+	return strings.HasPrefix(key, "send-keys ") && strings.HasSuffix(key, " Enter")
+}
+
+// recordIfShellSubmitMark applies the option writes that follow the key in a
+// guarded submit command, for fakes that model the key themselves.
+func recordIfShellSubmitMark(args []string, options map[string]string) {
+	i := slices.Index(args, "if-shell")
+	if i < 0 || len(args) < i+6 {
+		return
+	}
+	for _, statement := range strings.Split(args[i+5], " ; ")[1:] {
+		if fields := strings.Fields(statement); len(fields) > 2 && fields[0] == "set-option" {
+			options[fields[len(fields)-2]] = strings.Trim(fields[len(fields)-1], "'\"")
+		}
+	}
 }
 
 func newRecoveryPane(t *testing.T) (*Tmux, *recoveryPane) {

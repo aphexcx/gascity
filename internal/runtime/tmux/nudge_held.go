@@ -77,8 +77,10 @@ const lateSubmitConfirmDelay = 250 * time.Millisecond
 
 // recordLateNudgeSubmit reads an empty composer against the marks of the last
 // paste. When that paste was seen in the composer of the process still running
-// in the pane, belongs to a retry owner, and no client has attached since, the
-// empty composer means its Enter took effect after the owner stopped looking.
+// in the pane, was sent its Enter, belongs to a retry owner, and no client has
+// attached since, the empty composer means that Enter took effect after the
+// owner stopped looking. A paste never sent its Enter that leaves the
+// composer was not taken, and gets no receipt.
 // The owner's receipt is written before any caller clears those marks, so the
 // owner's retry reports the submit and pastes nothing, whichever delivery reads
 // the composer first. It returns the owner whose receipt it wrote, or "" when
@@ -102,6 +104,14 @@ func (t *Tmux) recordLateNudgeSubmit(session, target string, read func(string) c
 		return "", err
 	}
 	if parts := strings.Split(shape, ":"); len(parts) != 5 || parts[0] != digest || parts[4] == "" {
+		return "", nil
+	}
+	submit, err := mark(nudgeDraftSubmitOption, "submit")
+	if err != nil {
+		return "", err
+	}
+	if submit != digest {
+		log.Printf("nudge: paste seen in the composer has left it with no Enter sent for it; no submit recorded target=%q digest=%s", target, digest)
 		return "", nil
 	}
 	// The receipt records a submit that happened. It is owed to a batch that
@@ -138,11 +148,12 @@ func (t *Tmux) recordLateNudgeSubmit(session, target string, read func(string) c
 	if again := read(strings.Join(lines, "\n")); !again.observed || again.draft != "" {
 		return "", fmt.Errorf("%w: composer changed while reading a late submit", ErrNudgeDraftDeferred)
 	}
-	// Write the receipt only beside the marks that were read, in the process
-	// that showed the paste, with no client attached.
+	// Write the receipt only beside the marks that were read, the Enter's
+	// among them, in the process that showed the paste, with no client
+	// attached.
 	out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target),
-		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},#{pane_pid}},#{==:#{session_attached},0}}}}}",
-			nudgeDraftPayloadOption, digest, nudgeDraftShapeOption, shape, nudgeDraftIdentityOption, identity, nudgeDraftProgramOption),
+		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},#{pane_pid}},#{==:#{session_attached},0}}}}}}",
+			nudgeDraftPayloadOption, digest, nudgeDraftSubmitOption, digest, nudgeDraftShapeOption, shape, nudgeDraftIdentityOption, identity, nudgeDraftProgramOption),
 		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), recoveredNudgeOption(owner), digest}),
 		"display-message -p draft-ownership-changed")
 	if err != nil {
@@ -308,6 +319,14 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 			return false, since, fmt.Errorf("%w: recovering own paste: %w", ErrNudgeDraftDeferred, observeErr)
 		}
 		return false, since, fmt.Errorf("%w: own paste remains held (%s)", ErrNudgeDraftDeferred, outcome)
+	}
+	// The composer can empty before recovery sends its first Enter. That is
+	// the original Enter taken late only if one was sent for this paste.
+	if sent, err := t.nudgeSubmitSent(target, digest); err != nil {
+		return false, since, fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, err)
+	} else if !sent {
+		log.Printf("nudge: earlier paste has left the composer with no Enter sent for it; not recorded as submitted target=%q digest=%s", target, digest)
+		return false, since, fmt.Errorf("%w: earlier paste left the composer with no Enter sent for it", ErrNudgeDraftDeferred)
 	}
 	if id != "" {
 		// Expiry may overtake a live queue owner whose retry was delayed. Keep

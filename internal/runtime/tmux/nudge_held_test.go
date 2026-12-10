@@ -110,6 +110,7 @@ func TestNudgeRecoversEarlierOpaquePaste(t *testing.T) {
 						pastes++
 						draft = "[Pasted text #12 +2 lines]"
 					case slices.Contains(args, "send-keys") || (slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "send-keys ")):
+						recordIfShellSubmitMark(args, options)
 						if stagingStartup {
 							return "", nil
 						}
