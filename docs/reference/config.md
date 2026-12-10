@@ -42,6 +42,7 @@ City is the top-level configuration for a Gas City instance.
 | `doctor` | DoctorConfig |  |  | Doctor configures gc doctor thresholds and policy toggles (worktree size warnings, nested-worktree auto-prune). |
 | `maintenance` | MaintenanceConfig |  |  | Maintenance configures periodic store-maintenance loops. |
 | `dispatch` | DispatchConfig |  |  | Dispatch configures dispatch confirmation checks and overdue bounds. |
+| `lane_group` | []LaneGroup |  |  | LaneGroups defines named ordered lists of lanes for group-targeted gc sling dispatch. |
 | `federation` | FederationConfig |  |  | Federation names this city in a bead store it shares with other cities (see FederationConfig). Unset on a non-federated city. |
 | `service` | []Service |  |  | Services declares workspace-owned HTTP services mounted on the controller edge under /svc/&#123;name&#125;. |
 | `webhook` | []Webhook |  |  | Webhooks declares inbound HTTP receivers mounted on the supervisor edge under /hook/&#123;name&#125;. Composed like Services (pack concatenation + SourceDir provenance + the default-closed public pack-guard). |
@@ -552,6 +553,15 @@ K8sConfig holds native K8s session provider settings.
 | `cpu_limit` | string |  | `2` | CPULimit is the pod CPU limit. Default: "2". |
 | `mem_limit` | string |  | `4Gi` | MemLimit is the pod memory limit. Default: "4Gi". |
 | `prebaked` | boolean |  |  | Prebaked skips init container staging and EmptyDir volumes when true. Use with images built by `gc build-image` that have city content baked in. |
+
+## LaneGroup
+
+LaneGroup defines a named ordered list of configured lanes that can be targeted as a group by gc sling.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `name` | string | **yes** |  | Name is the group identifier passed to gc sling &lt;group&gt; &lt;bead&gt;. |
+| `lanes` | []string | **yes** |  | Lanes is the ordered list of lane qualified names in this group. |
 
 ## LocalDoctorCheck
 

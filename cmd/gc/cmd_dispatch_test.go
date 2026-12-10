@@ -859,6 +859,50 @@ echo "bd:$*"
 			}
 		}
 	})
+
+	t.Run("sling with switch off and no lane groups preserves exact base bytes and errors", func(t *testing.T) {
+		f := setupSlingGroupTestCity(t, false, false, false, "")
+		bead := f.createTask(t, "plain switch-off bead", "open", "", nil)
+
+		// Known target prints exact base bytes and writes no dispatch metadata or artifacts.
+		var stdout, stderr bytes.Buffer
+		code := cmdSling([]string{"rig/worker-a", bead.ID}, false, false, false, "", nil, "", true, false, false, "", true, false, false, "", "", &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("cmdSling(rig/worker-a, %s) exit = %d, want 0; stderr=%q", bead.ID, code, stderr.String())
+		}
+		if got, want := stdout.String(), fmt.Sprintf("Slung %s → rig/worker-a\n", bead.ID); got != want {
+			t.Fatalf("cmdSling stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("cmdSling stderr = %q, want empty", stderr.String())
+		}
+
+		// Unknown target (not an agent, and no [[lane_group]] declared) prints exact base agentNotFoundMsg and exit 1.
+		stdout.Reset()
+		stderr.Reset()
+		code = cmdSling([]string{"builders", bead.ID}, false, false, false, "", nil, "", true, false, false, "", true, false, false, "", "", &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("cmdSling(builders, %s) exit = %d, want 1; stdout=%q stderr=%q", bead.ID, code, stdout.String(), stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("unknown target stdout = %q, want empty", stdout.String())
+		}
+		if got := stderr.String(); !strings.Contains(got, `gc sling: agent "builders" not found in city.toml`) {
+			t.Fatalf("unknown target stderr = %q, want agent not found message", got)
+		}
+
+		rigStoreCheck, err := openStoreAtForCity(f.rigDir, f.cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closeBeadStoreHandle(rigStoreCheck) }()
+		assertNoDispatchArtifacts(t, f.cityDir, rigStoreCheck, nil)
+		for _, ev := range readCityEventTypes(t, f.cityDir) {
+			if forbiddenEventTypes[ev.Type] {
+				t.Errorf("switch-off emitted forbidden event %q", ev.Type)
+			}
+		}
+	})
 }
 
 type dispatchDoctorCountingStore struct {

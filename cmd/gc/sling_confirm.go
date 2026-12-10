@@ -53,12 +53,14 @@ func currentSlingConfirmFlags() slingConfirmFlags {
 // retains its prior meaning; when [dispatch] confirm is off, Claim is nil and
 // omitted so JSON output stays byte-identical.
 type slingJSONClaim struct {
-	State   string `json:"state"`
-	Session string `json:"session,omitempty"`
-	AfterS  int64  `json:"after_s"`
-	Reason  string `json:"reason"`
-	Action  string `json:"action,omitempty"`
-	Behind  string `json:"behind,omitempty"`
+	State      string `json:"state"`
+	Session    string `json:"session,omitempty"`
+	AfterS     int64  `json:"after_s"`
+	Reason     string `json:"reason"`
+	Action     string `json:"action,omitempty"`
+	Behind     string `json:"behind,omitempty"`
+	Group      string `json:"group,omitempty"`
+	PickedLine string `json:"picked_line,omitempty"`
 }
 
 func slingJSONClaimFromExplanation(exp dispatchExplanation) *slingJSONClaim {
@@ -204,7 +206,35 @@ func slingConfirmAfterRoute(
 	dashboardURL string,
 	humanStdout, jsonStdout, stderr io.Writer,
 ) (int, bool) {
+	groupCtx := currentSlingGroupResolution()
 	if !pre.active {
+		if !groupCtx.active || result.DryRun || len(result.Children) > 0 || result.WorkflowID != "" {
+			return 0, false
+		}
+		if groupCtx.result.AllBusy {
+			if jsonOutput {
+				payload := slingJSONFromResult(result)
+				payload.DashboardURL = dashboardURL
+				payload.Queued = true
+				queuedExp := groupAllBusyExplanation(result.BeadID, result.Target, time.Now().UTC(), groupCtx.result)
+				payload.Claim = slingJSONClaimFromExplanation(queuedExp)
+				payload.Claim.Group = groupCtx.result.GroupName
+				payload.Claim.PickedLine = groupCtx.result.Line
+				if err := writeCLIJSONLine(jsonStdout, payload); err != nil {
+					fmt.Fprintf(stderr, "gc sling: %v\n", err) //nolint:errcheck // best-effort stderr
+					return 1, true
+				}
+			} else {
+				fmt.Fprintln(humanStdout, groupCtx.result.Line) //nolint:errcheck // best-effort stdout
+			}
+			if currentSlingConfirmFlags().noWait {
+				return 0, true
+			}
+			return 3, true
+		}
+		if !jsonOutput {
+			fmt.Fprintln(humanStdout, groupCtx.result.Line) //nolint:errcheck // best-effort stdout
+		}
 		return 0, false
 	}
 	if result.DryRun || len(result.Children) > 0 || result.WorkflowID != "" {
@@ -263,6 +293,10 @@ func slingConfirmAfterRoute(
 			payload := slingJSONFromResult(result)
 			payload.DashboardURL = dashboardURL
 			payload.Claim = slingJSONClaimFromExplanation(exp)
+			if groupCtx.active && payload.Claim != nil {
+				payload.Claim.Group = groupCtx.result.GroupName
+				payload.Claim.PickedLine = groupCtx.result.Line
+			}
 			if err := writeCLIJSONLine(jsonStdout, payload); err != nil {
 				fmt.Fprintf(stderr, "gc sling: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 1
@@ -274,11 +308,27 @@ func slingConfirmAfterRoute(
 	}
 
 	if pokeErr != nil {
+		if groupCtx.active && !groupCtx.result.AllBusy && !jsonOutput {
+			fmt.Fprintln(humanStdout, groupCtx.result.Line) //nolint:errcheck // best-effort stdout
+		}
 		exp, _ := readExplain(dispatchedAt, false, pokeErr)
 		if noWaitEffective {
 			return emit(exp, 0), true
 		}
 		return emit(exp, 3), true
+	}
+
+	if groupCtx.active {
+		if groupCtx.result.AllBusy {
+			queuedExp := groupAllBusyExplanation(beadID, target, dispatchedAt, groupCtx.result)
+			if noWaitEffective {
+				return emit(queuedExp, 0), true
+			}
+			return emit(queuedExp, 3), true
+		}
+		if !jsonOutput {
+			fmt.Fprintln(humanStdout, groupCtx.result.Line) //nolint:errcheck // best-effort stdout
+		}
 	}
 
 	// Inspect the lane state after routing to decide whether to request a wake.

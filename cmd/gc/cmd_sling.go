@@ -468,6 +468,13 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 
 	a, ok := resolveAgentIdentity(cfg, target, currentRigContext(cfg))
 	if !ok {
+		var groupCode int
+		if a, ok, groupCode = resolveSlingLaneGroupTarget(cfg, cityPath, cityName, target, beadOrFormula, sourceBead, isFormula, dryRun, jsonOutput, stdout, stderr); groupCode != 0 {
+			return groupCode
+		}
+		defer clearSlingGroupResolution()
+	}
+	if !ok {
 		if jsonOutput {
 			return writeJSONError(stdout, stderr, "target_resolve_failed", agentNotFoundMsg("gc sling", target, cfg), 1)
 		}
