@@ -24,8 +24,9 @@ import (
 //
 // When enabled for a Claude Code session, prompt hooks emit unread-mail previews
 // only when the block carries something new, and treat a preview as shown only
-// after finding that block's random trailing tag in a non-assistant row of the
-// session's own JSONL transcript after the last loss of context.
+// after finding that block's random trailing tag in the model-shown text of a
+// non-assistant, non-sidechain, non-compact-summary row of the session's own
+// JSONL transcript after the last loss of context.
 //
 // Failure mode is strictly fail-open to repeating the full unread-mail block:
 // any missing, corrupt, shorter, over-budget, stale, or mismatched state drops
@@ -103,12 +104,21 @@ type injectTranscriptScan struct {
 	confirmedHashes map[string]bool
 }
 
+type injectTranscriptAttachment struct {
+	Content json.RawMessage `json:"content"`
+}
+
 type injectTranscriptRow struct {
-	Type        string `json:"type"`
-	Subtype     string `json:"subtype"`
-	IsSidechain bool   `json:"isSidechain"`
-	Message     struct {
-		Usage *transcriptUsage `json:"usage"`
+	Type             string          `json:"type"`
+	Subtype          string          `json:"subtype"`
+	IsSidechain      bool            `json:"isSidechain"`
+	IsCompactSummary bool            `json:"isCompactSummary"`
+	IsMeta           bool            `json:"isMeta"`
+	Content          json.RawMessage `json:"content"`
+	Attachment       json.RawMessage `json:"attachment"`
+	Message          struct {
+		Content json.RawMessage  `json:"content"`
+		Usage   *transcriptUsage `json:"usage"`
 	} `json:"message"`
 }
 
@@ -325,16 +335,150 @@ func isLowerHexByte(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
-// collectHookTagHashesInLine scans a valid non-assistant transcript line for
-// complete [gc-hook-tag:<32-hex>] tokens and records any whose SHA-256 hash is
-// present in pendingHashes.
-func collectHookTagHashesInLine(line []byte, pendingHashes map[string]bool, matched map[string]bool) {
-	if len(pendingHashes) == 0 || !bytes.Contains(line, []byte(injectShownTagPrefix)) {
+const (
+	persistedOutputOpenTag  = "<persisted-output>"
+	persistedOutputCloseTag = "</persisted-output>"
+)
+
+// stripPersistedOutputBlocks removes Claude Code <persisted-output> preview
+// wrappers from shown text before tag matching. Persisted-output previews omit
+// part or most of a hook output, so even a start-and-end preview whose tail
+// includes a trailing tag must never confirm delivery.
+func stripPersistedOutputBlocks(text string) string {
+	if strings.HasPrefix(strings.TrimSpace(text), persistedOutputOpenTag) {
+		return ""
+	}
+	if !strings.Contains(text, persistedOutputOpenTag) {
+		return text
+	}
+	var sb strings.Builder
+	rem := text
+	for {
+		start := strings.Index(rem, persistedOutputOpenTag)
+		if start < 0 {
+			sb.WriteString(rem)
+			break
+		}
+		sb.WriteString(rem[:start])
+		afterOpen := rem[start+len(persistedOutputOpenTag):]
+		end := strings.Index(afterOpen, persistedOutputCloseTag)
+		if end < 0 {
+			if strings.Contains(afterOpen, "Output too large") {
+				break
+			}
+			sb.WriteString(rem[start:])
+			break
+		}
+		rem = afterOpen[end+len(persistedOutputCloseTag):]
+	}
+	return sb.String()
+}
+
+// extractShownContentJSON decodes a JSON content field that holds text shown to
+// the model: a JSON string, a JSON array of strings (hook_additional_context),
+// or a JSON array of text content blocks. Tool-result blocks and raw fields are
+// ignored.
+func extractShownContentJSON(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil && s != "" {
+			return []string{s}
+		}
+	case '[':
+		var elems []json.RawMessage
+		if err := json.Unmarshal(trimmed, &elems); err != nil {
+			return nil
+		}
+		out := make([]string, 0, len(elems))
+		for _, elem := range elems {
+			e := bytes.TrimSpace(elem)
+			if len(e) == 0 {
+				continue
+			}
+			switch e[0] {
+			case '"':
+				var s string
+				if err := json.Unmarshal(e, &s); err == nil && s != "" {
+					out = append(out, s)
+				}
+			case '{':
+				var block struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				}
+				if err := json.Unmarshal(e, &block); err == nil && (block.Type == "" || block.Type == "text") && block.Text != "" {
+					out = append(out, block.Text)
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// extractShownTextsForConfirm returns only the text shown to the model on a
+// non-assistant, non-sidechain, non-compact-summary transcript row. Raw fields
+// such as attachment.stdout are never returned.
+func extractShownTextsForConfirm(row *injectTranscriptRow) []string {
+	if row == nil || row.IsSidechain || row.IsCompactSummary {
+		return nil
+	}
+	switch row.Type {
+	case "attachment":
+		trimmedAtt := bytes.TrimSpace(row.Attachment)
+		if len(trimmedAtt) > 0 && !bytes.Equal(trimmedAtt, []byte("null")) {
+			var att injectTranscriptAttachment
+			if err := json.Unmarshal(trimmedAtt, &att); err != nil {
+				return nil
+			}
+			return extractShownContentJSON(att.Content)
+		}
+		return extractShownContentJSON(row.Content)
+	case "user":
+		if !row.IsMeta {
+			return nil
+		}
+		trimmedMsgContent := bytes.TrimSpace(row.Message.Content)
+		if len(trimmedMsgContent) > 0 && !bytes.Equal(trimmedMsgContent, []byte("null")) {
+			return extractShownContentJSON(trimmedMsgContent)
+		}
+		return extractShownContentJSON(row.Content)
+	default:
+		return nil
+	}
+}
+
+// collectHookTagHashesInRow scans only the un-truncated shown text of a
+// transcript row for complete [gc-hook-tag:<32-hex>] tokens whose SHA-256 hash
+// is present in pendingHashes.
+func collectHookTagHashesInRow(row *injectTranscriptRow, pendingHashes map[string]bool, matched map[string]bool) {
+	if len(pendingHashes) == 0 {
+		return
+	}
+	for _, shown := range extractShownTextsForConfirm(row) {
+		cleaned := stripPersistedOutputBlocks(shown)
+		if cleaned == "" {
+			continue
+		}
+		collectHookTagHashesInText([]byte(cleaned), pendingHashes, matched)
+	}
+}
+
+// collectHookTagHashesInText scans model-shown text for complete
+// [gc-hook-tag:<32-hex>] tokens and records any whose SHA-256 hash is present
+// in pendingHashes.
+func collectHookTagHashesInText(text []byte, pendingHashes map[string]bool, matched map[string]bool) {
+	if len(pendingHashes) == 0 || !bytes.Contains(text, []byte(injectShownTagPrefix)) {
 		return
 	}
 	prefix := []byte(injectShownTagPrefix)
 	totalLen := len(prefix) + injectShownTagHexLen + 1
-	search := line
+	search := text
 	for len(search) >= totalLen {
 		idx := bytes.Index(search, prefix)
 		if idx < 0 {
@@ -475,6 +619,12 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 		if row.IsSidechain {
 			continue
 		}
+		if row.IsCompactSummary {
+			if !allowConfirmAfterLoss {
+				return injectTranscriptScan{dropped: true, sawLoss: true}
+			}
+			continue
+		}
 		if tok := usageContextTokens(row.Message.Usage); tok > 0 {
 			if peakContext > 0 && tok*2 <= peakContext {
 				sawLoss = true
@@ -491,8 +641,8 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 				}
 			}
 		}
-		if row.Type != "assistant" {
-			collectHookTagHashesInLine(line, pendingHashes, confirmed)
+		if row.Type != "assistant" && len(pendingHashes) > 0 && bytes.Contains(line, []byte(injectShownTagPrefix)) {
+			collectHookTagHashesInRow(&row, pendingHashes, confirmed)
 		}
 	}
 
