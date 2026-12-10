@@ -1789,7 +1789,7 @@ func mailReminderItem(target nudgeTarget, sender, messageID string, now time.Tim
 	if messageID != "" {
 		opts.Reference = &nudgeReference{Kind: "mail", ID: messageID}
 	}
-	return newQueuedNudgeWithOptions(target.agentKey(), fmt.Sprintf("You have mail from %s", sender), "mail", now, opts)
+	return newQueuedNudgeWithOptions(target.agentKey(), mailReminderText(target.cfg, sender, messageID), "mail", now, opts)
 }
 
 func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore beads.Store, sp runtime.Provider, item queuedNudge) (queuedNudge, bool, error) {

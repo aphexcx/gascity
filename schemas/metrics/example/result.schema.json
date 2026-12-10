@@ -224,7 +224,9 @@
               "extmsg-bindings",
               "mail-notify",
               "dispatch-status",
-              "dispatch-tick"
+              "dispatch-tick",
+              "mail-sent",
+              "mail-status"
             ]
           },
           "event_id": {
