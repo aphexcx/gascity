@@ -12,6 +12,35 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Upgrading Notes
 
+- **Protect running sessions before upgrading the supervisor.** This release
+  changes the bundled `gc-mail` and `gc-dashboard` skills. The new supervisor
+  can adopt a healthy process and then detect that its configured skills have
+  changed. A quiet, unpinned configured named session can restart on the same
+  bead and resume its conversation with a new process. Shell jobs owned by the
+  old process can die. A pin protects a configured named session from this
+  restart. An ordinary pool worker with the same drift can drain.
+
+  1. Before the kickstart, run `gc session pin <name> --json` for the configured
+     named session coordinating the upgrade and each other named session that
+     must survive. For each returned `session_id`, run
+     `gc bd show <session_id> --json` and verify that `metadata.pin_awake` is
+     `"true"`.
+  2. Check each affected pool worker's open and in-progress assignments. For
+     builds predating [#181](https://github.com/aphexcx/gascity/pull/181),
+     finish or hand off work assigned only to its alias. With that fix, stable
+     aliases count as assignments. A reusable numbered slot can still drain
+     if its slot alias is the only name on the work. An ordinary worker can
+     drain while pinned.
+  3. Record each critical process's PID and start time. List the watchers,
+     in-process timers and background jobs it owns, how to check them and how
+     to re-arm them.
+  4. After the kickstart, check the original processes by PID and start time.
+     Once the new supervisor serves, run `gc reload --soft` to accept the new
+     configuration for surviving sessions and cancel pending drift drains.
+     Sessions that already stopped need their jobs re-armed. Verify the
+     watchers before releasing the pins. Surviving sessions pick up the new
+     skill text on their next start.
+
 - **Delete any `[[orders.overrides]]` entry that names `wisp-compact`.** The
   core pack no longer ships that order (see Fixed). An override naming an
   order that no longer exists is a config error: `gc order` commands exit 1,
