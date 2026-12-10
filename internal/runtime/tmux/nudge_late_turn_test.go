@@ -191,6 +191,9 @@ func TestNudgeLateTurnReadingDefersWhenUnsure(t *testing.T) {
 		name    string
 		matches func(args []string) bool
 	}{
+		{"the mark of its Enter cannot be read", func(args []string) bool {
+			return slices.Contains(args, "show-options") && args[len(args)-1] == nudgeDraftSubmitOption
+		}},
 		{"the retry owner cannot be read", func(args []string) bool {
 			return slices.Contains(args, "show-options") && args[len(args)-1] == nudgeDraftIdentityOption
 		}},

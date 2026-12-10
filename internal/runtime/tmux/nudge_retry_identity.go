@@ -3,6 +3,7 @@ package tmux
 import (
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -129,12 +130,44 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string) (runtime.NudgeSu
 			return runtime.NudgeSubmitOwnershipLost, nil
 		}
 		// An intact marker permits a late original Enter. An attachment or
-		// withdrawal invalidates that marker, checked above.
+		// withdrawal invalidates that marker, checked above. With no Enter
+		// sent for the paste, by its delivery or by recovery, the empty
+		// composer means the paste is gone: the receipt is retired and this
+		// delivery goes on to read the composer as any other.
+		sent, err := t.nudgeSubmitSent(target, digest)
+		if err != nil {
+			return "", fmt.Errorf("reading pending recovery submit: %w", err)
+		}
+		if !sent {
+			log.Printf("nudge: pending recovery of a paste never sent its Enter found the composer empty; the paste is not submitted target=%q digest=%s", target, digest)
+			if err := t.retireUnsentPendingReceipt(target, id, digest); err != nil {
+				return "", fmt.Errorf("retiring pending recovery receipt: %w", err)
+			}
+			return "", nil
+		}
 		return runtime.NudgeSubmitUnverified, nil
 	}
 	// Queue survivors keep their attempted batch's identity even when its
 	// payload has shrunk. The original submission already included them.
 	return runtime.NudgeSubmitConfirmed, nil
+}
+
+// retireUnsentPendingReceipt removes owner's pending recovery receipt for the
+// paste with this digest while no Enter has been sent for that paste. The
+// pending receipt covers an Enter that takes effect after recovery stops
+// looking. With none sent, it could only report a message that was never
+// taken, or lost ownership once the paste's marks are cleared. The guard runs
+// in tmux beside the paste's marks, with no client attached.
+func (t *Tmux) retireUnsentPendingReceipt(target, owner, digest string) error {
+	if owner == "" {
+		return nil
+	}
+	receipt := recoveredNudgeOption(owner)
+	_, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target),
+		fmt.Sprintf("#{&&:#{==:#{%s},pending:%s},#{&&:#{||:#{==:#{%s},%s},#{==:#{%s},pending:%s}},#{&&:#{!=:#{%s},%s},#{==:#{session_attached},0}}}}",
+			receipt, digest, nudgeDraftPayloadOption, digest, nudgeDraftPayloadOption, digest, nudgeDraftSubmitOption, digest),
+		shellquote.Join([]string{"set-option", "-p", "-u", "-t", exactPaneTarget(target), receipt}))
+	return err
 }
 
 // A nonempty identity reserves submission for the caller that owns retries.
