@@ -518,7 +518,7 @@ func ticketBelongsToForeignCity(ticket beads.Bead, targetCityPath string, cfg *c
 	if targetCityPath == "" || len(ticket.Metadata) == 0 {
 		return false
 	}
-	for _, key := range []string{"gc.city", "city_path"} {
+	for _, key := range []string{beadmeta.CityPathMetadataKey, "city_path"} {
 		if raw := strings.TrimSpace(ticket.Metadata[key]); raw != "" {
 			canon := canonicalizeDispatchScopePath(raw)
 			if canon != "" && !sameCleanPath(canon, targetCityPath) {
@@ -526,7 +526,7 @@ func ticketBelongsToForeignCity(ticket beads.Bead, targetCityPath string, cfg *c
 			}
 		}
 	}
-	for _, key := range []string{"work_dir", "gc.work_dir"} {
+	for _, key := range []string{beadmeta.LegacyWorkDirMetadataKey, beadmeta.WorkDirMetadataKey} {
 		if wd := strings.TrimSpace(ticket.Metadata[key]); wd != "" {
 			if dirBelongsToForeignCity(wd, targetCityPath, cfg) {
 				return true
