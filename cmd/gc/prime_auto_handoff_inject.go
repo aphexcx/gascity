@@ -42,7 +42,9 @@ func primeHookContextSuffix(cityPath string, hookMode bool, hookContext primeHoo
 		// READ-ONLY — it never archives, so it can never consume/hide a message —
 		// and it excludes the auto-handoff messages already rendered above so a
 		// beadmail-backed ordinary provider does not double-render them.
-		injection.text += primeUnreadMailInjection(autoHandoffIDs)
+		unreadMail := primeUnreadMailHookInjection(cityPath, hookContext, autoHandoffIDs, consumeHandoff)
+		injection.text += unreadMail.text
+		injection.afterDelivery = chainHookAfterDelivery(injection.afterDelivery, unreadMail.afterDelivery)
 	}
 	return injection
 }
@@ -68,6 +70,10 @@ func primeInjectMailContent() string {
 // archives/mutates mail (so the SessionStart preview cannot consume/hide a
 // message), and any error degrades silently to "" so a prime is never blocked.
 func primeUnreadMailInjection(skip map[string]bool) string {
+	return primeUnreadMailHookInjection("", primeHookContext{}, skip, false).text
+}
+
+func primeUnreadMailHookInjection(cityPath string, hookContext primeHookContext, skip map[string]bool, recordPending bool) primeHookContextInjection {
 	messages := primeUnreadMailMessages()
 	if len(skip) > 0 {
 		kept := make([]mail.Message, 0, len(messages))
@@ -79,9 +85,12 @@ func primeUnreadMailInjection(skip map[string]bool) string {
 		messages = kept
 	}
 	if len(messages) == 0 {
-		return ""
+		return primeHookContextInjection{}
 	}
-	return formatInjectOutput(messages)
+	if cityPath == "" {
+		return primeHookContextInjection{text: formatInjectOutput(messages)}
+	}
+	return preparePrimeUnreadMailInjection(cityPath, hookContext, messages, recordPending)
 }
 
 // primeUnreadMailMessages returns the current agent's unread ordinary mail via

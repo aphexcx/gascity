@@ -3173,6 +3173,11 @@ func (c *City) PackDirsForRig(rigName string) []string {
 type AgentDefaults struct {
 	// ContextAdvisory is the city-wide default context-pressure guidance.
 	ContextAdvisory *ContextAdvisory `toml:"context_advisory,omitempty"`
+	// HookText controls whether prompt hooks repeat unread-mail blocks on every
+	// prompt ("always", default when unset) or emit them only when new and
+	// confirmed in the session transcript ("new"). Set GC_HOOK_TEXT=always in a
+	// session environment to force repeat mode for that session.
+	HookText string `toml:"hook_text,omitempty" jsonschema:"enum=always,enum=new"`
 	// Provider is the default provider name for agents that do not set their
 	// own provider. It also counts as a configured provider for implicit agent
 	// injection.
@@ -3219,6 +3224,7 @@ type AgentDefaults struct {
 }
 
 func mergeAgentDefaultsAliasPreferCanonical(dst *AgentDefaults, src AgentDefaults, meta toml.MetaData) {
+	mergeHookTextAliasPreferCanonical(dst, src, meta)
 	if !meta.IsDefined("agent_defaults", "provider") {
 		dst.Provider = src.Provider
 	}
@@ -4093,6 +4099,7 @@ func hasDeprecatedAttachmentFields(cfg *City) bool {
 // scalars and additive append semantics for list fields.
 func mergeAgentDefaults(dst *AgentDefaults, src AgentDefaults, label string, prov *Provenance) {
 	mergeContextAdvisory(&dst.ContextAdvisory, src.ContextAdvisory)
+	mergeHookText(&dst.HookText, src.HookText, label, prov)
 	if src.Provider != "" {
 		if prov != nil && dst.Provider != "" && dst.Provider != src.Provider {
 			prov.Warnings = append(prov.Warnings, fmt.Sprintf("agent_defaults.provider redefined by %q", label))
@@ -4836,6 +4843,9 @@ func Parse(data []byte) (*City, error) {
 	normalizeLegacyOrderOverrideAliases(&cfg)
 	NormalizeSessionSleepFields(&cfg)
 	if err := validateContextAdvisories(&cfg); err != nil {
+		return nil, err
+	}
+	if err := validateHookText(&cfg); err != nil {
 		return nil, err
 	}
 	// Stamp source=sourceInline on agents declared via [[agent]] in
