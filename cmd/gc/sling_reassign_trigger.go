@@ -70,8 +70,7 @@ func restampReassignedManualSessionTrigger(opts slingOpts, deps slingDeps, resul
 		return
 	}
 	if oldTrigger != "" {
-		triggerStore := sessionTriggerTargetStore(cityStore, slingTriggerRigStores(deps, info.TriggerBeadStoreRef, stderr), info.TriggerBeadStoreRef, deps.CityName)
-		if !sessionTriggerStale(triggerStore, info) {
+		if !sessionTriggerStale(slingTriggerTargetStore(deps, cityStore, info.TriggerBeadStoreRef, stderr), info) {
 			fmt.Fprintf(stderr, "gc sling: session %s still holds trigger %s; not re-aimed at %s\n", info.SessionNameMetadata, oldTrigger, beadID) //nolint:errcheck
 			return
 		}
@@ -98,19 +97,20 @@ func restampReassignedManualSessionTrigger(opts slingOpts, deps slingDeps, resul
 	fmt.Fprintf(stdout, "Re-aimed session %s at %s (trigger was %s)\n", info.SessionNameMetadata, beadID, was) //nolint:errcheck
 }
 
-// slingTriggerRigStores opens the one rig store a "rig:<name>" trigger ref
-// names, reusing the routed bead's own store when it is that rig. Any other
-// ref needs no rig store (sessionTriggerTargetStore places city refs itself
-// and refuses the rest). A rig that cannot be opened yields no store, which
-// keeps the stamp.
-func slingTriggerRigStores(deps slingDeps, storeRef string, stderr io.Writer) map[string]beads.Store {
-	rigName, ok := strings.CutPrefix(strings.TrimSpace(storeRef), "rig:")
+// slingTriggerTargetStore returns the one store a session's stamped trigger
+// ref names. A "rig:<name>" ref reads the routed bead's own store when it is
+// that rig, otherwise that rig's store opened from config; every other ref is
+// placed by sessionTriggerTargetStore (the city store for the same-store city
+// spellings, nothing for the rest). A store it cannot place or open is nil,
+// and nil keeps the stamp.
+func slingTriggerTargetStore(deps slingDeps, cityStore beads.Store, storeRef string, stderr io.Writer) beads.Store {
+	rigName, isRig := strings.CutPrefix(strings.TrimSpace(storeRef), "rig:")
 	rigName = strings.TrimSpace(rigName)
-	if !ok || rigName == "" {
-		return nil
+	if !isRig || rigName == "" {
+		return sessionTriggerTargetStore(cityStore, nil, storeRef, deps.CityName)
 	}
 	if strings.TrimSpace(deps.StoreRef) == "rig:"+rigName {
-		return map[string]beads.Store{rigName: deps.Store}
+		return deps.Store
 	}
 	rig, found := rigByName(deps.Cfg, rigName)
 	if !found || strings.TrimSpace(rig.Path) == "" {
@@ -121,5 +121,5 @@ func slingTriggerRigStores(deps slingDeps, storeRef string, stderr io.Writer) ma
 		fmt.Fprintf(stderr, "warning: reading trigger store %s: %v\n", storeRef, err) //nolint:errcheck
 		return nil
 	}
-	return map[string]beads.Store{rigName: store}
+	return store
 }
