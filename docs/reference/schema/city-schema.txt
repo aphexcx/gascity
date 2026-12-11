@@ -1293,6 +1293,10 @@
           "$ref": "#/$defs/MaintenanceConfig",
           "description": "Maintenance configures periodic store-maintenance loops."
         },
+        "dispatch": {
+          "$ref": "#/$defs/DispatchConfig",
+          "description": "Dispatch configures dispatch confirmation checks and overdue bounds."
+        },
         "federation": {
           "$ref": "#/$defs/FederationConfig",
           "description": "Federation names this city in a bead store it shares with other cities\n(see FederationConfig). Unset on a non-federated city."
@@ -1530,6 +1534,32 @@
       "additionalProperties": false,
       "type": "object",
       "description": "DaemonConfig holds controller daemon settings."
+    },
+    "DispatchConfig": {
+      "properties": {
+        "confirm": {
+          "type": "string",
+          "enum": [
+            "off",
+            "on"
+          ],
+          "description": "Confirm enables dispatch confirmation (\"on\" or \"off\"). Defaults to \"off\".",
+          "default": "off"
+        },
+        "claim_bound": {
+          "type": "string",
+          "description": "ClaimBound is the maximum wait for a routed ticket or unqueued notified\nmail to be claimed or acknowledged before becoming overdue. Duration\nstring (e.g., \"3m\"). Defaults to \"3m\".",
+          "default": "3m"
+        },
+        "queue_bound": {
+          "type": "string",
+          "description": "QueueBound is the maximum wait for queued work (busy lane, full pool,\nheld lane) or a Claude session observed in turn before becoming overdue.\nDuration string (e.g., \"30m\"). Defaults to \"30m\".",
+          "default": "30m"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "description": "DispatchConfig configures the [dispatch] table for dispatch confirmation checks and overdue bounds."
     },
     "DoctorConfig": {
       "properties": {

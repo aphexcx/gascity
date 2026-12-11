@@ -222,7 +222,9 @@
               "maintenance-owner-backfill",
               "nudge-replay",
               "extmsg-bindings",
-              "mail-notify"
+              "mail-notify",
+              "dispatch-status",
+              "dispatch-tick"
             ]
           },
           "event_id": {

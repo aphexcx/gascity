@@ -40,6 +40,7 @@ gc [flags]
 | [gc convoy](#gc-convoy) | Manage convoys — graphs of related work |
 | [gc costs](#gc-costs) | Show per-run usage and estimated cost for this city |
 | [gc dashboard](#gc-dashboard) | Serve the web dashboard on a local port and open it in your browser |
+| [gc dispatch](#gc-dispatch) | Inspect dispatch confirmation status and health |
 | [gc doctor](#gc-doctor) | Check workspace health |
 | [gc dolt-cleanup](#gc-dolt-cleanup) | Find and remove orphaned Dolt databases (Go-side core) |
 | [gc event](#gc-event) | Event operations |
@@ -1475,6 +1476,45 @@ gc dashboard serve [flags]
 |------|------|---------|-------------|
 | `--api` | string |  | GC API base URL to pass requests to instead of the supervisor's socket |
 | `--no-open` | bool |  | serve and print the dashboard address without opening a browser |
+
+## gc dispatch
+
+Inspect routed ticket claim state and run the dispatch confirmation health check.
+
+Use "gc dispatch status" to read the health file freshness and explain every
+open routed ticket that is not currently claimed by a live session.
+
+Use "gc dispatch tick" to refresh .gc/dispatch/never-silent-health.json when
+[dispatch] confirm = "on" is enabled in city.toml.
+
+```
+gc dispatch
+```
+
+| Subcommand | Description |
+|------------|-------------|
+| [gc dispatch status](#gc-dispatch-status) | Show dispatch check health and explain unclaimed routed tickets |
+| [gc dispatch tick](#gc-dispatch-tick) | Write the dispatch confirmation health file |
+
+## gc dispatch status
+
+Show whether the dispatch check is running and print one explanation line
+for every open routed ticket that is not claimed by a live session (including
+in-progress tickets whose holding session is no longer live). Read-only.
+
+```
+gc dispatch status
+```
+
+## gc dispatch tick
+
+Run one read-only dispatch confirmation check and atomically write
+.gc/dispatch/never-silent-health.json. When [dispatch] confirm is not "on",
+tick exits 0 without writing any file.
+
+```
+gc dispatch tick
+```
 
 ## gc doctor
 
