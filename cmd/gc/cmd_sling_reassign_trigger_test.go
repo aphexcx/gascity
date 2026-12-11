@@ -1,0 +1,191 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// reassignTriggerFixture routes rig work (prefix "fe") to a single-session
+// agent in that rig whose one session bead lives in the city store. The rig
+// holds fe-1, the ticket the session last worked, and fe-2, the ticket the
+// operator now slings to the lane with --reassign.
+type reassignTriggerFixture struct {
+	agent     config.Agent
+	deps      slingDeps
+	cityStore *beads.MemStore
+	sessionID string
+	stdout    *strings.Builder
+	stderr    *strings.Builder
+}
+
+const reassignTriggerSessionID = "ss-1"
+
+func newReassignTriggerFixture(t *testing.T, maxActive int, lastTicket beads.Bead, sessionMetadata map[string]string) reassignTriggerFixture {
+	t.Helper()
+	a := config.Agent{Name: "worker", Dir: "frontend", MaxActiveSessions: intPtr(maxActive)}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents:    []config.Agent{a},
+		Rigs:      []config.Rig{{Name: "frontend", Path: "/frontend", Prefix: "fe"}},
+	}
+	deps, _, _ := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.StoreRef = "rig:frontend"
+	deps.Store = beads.NewMemStoreFrom(2, []beads.Bead{
+		lastTicket,
+		{ID: "fe-2", Title: "next ticket", Type: "task", Status: "open"},
+	}, nil)
+	metadata := map[string]string{
+		"template":       a.QualifiedName(),
+		"agent_name":     a.QualifiedName(),
+		"session_name":   "s-frontend-worker",
+		"state":          "asleep",
+		"session_origin": "manual",
+		"manual_session": "true",
+	}
+	for k, v := range sessionMetadata {
+		metadata[k] = v
+	}
+	cityStore := beads.NewMemStoreFrom(1, []beads.Bead{{
+		ID: reassignTriggerSessionID, Title: a.QualifiedName(), Type: sessionBeadType, Status: "open",
+		Labels: []string{sessionBeadLabel}, Metadata: metadata,
+	}}, nil)
+	previous := slingOpenCityStore
+	slingOpenCityStore = func(path string) (beads.Store, error) {
+		if path != deps.CityPath {
+			t.Fatalf("city path = %q, want %q", path, deps.CityPath)
+		}
+		return cityStore, nil
+	}
+	t.Cleanup(func() { slingOpenCityStore = previous })
+	return reassignTriggerFixture{agent: a, deps: deps, cityStore: cityStore, sessionID: reassignTriggerSessionID, stdout: &strings.Builder{}, stderr: &strings.Builder{}}
+}
+
+func (f reassignTriggerFixture) sling(t *testing.T, reassign bool) {
+	t.Helper()
+	opts := testOpts(f.agent, "fe-2")
+	opts.NoFormula, opts.NoConvoy = true, true
+	opts.Reassign = reassign
+	if code := doSlingBatch(opts, f.deps, f.deps.Store, f.stdout, f.stderr); code != 0 {
+		t.Fatalf("doSlingBatch code = %d; stdout=%s stderr=%s", code, f.stdout.String(), f.stderr.String())
+	}
+}
+
+func (f reassignTriggerFixture) sessionMetadata(t *testing.T) map[string]string {
+	t.Helper()
+	b, err := f.cityStore.Get(f.sessionID)
+	if err != nil {
+		t.Fatalf("get session bead: %v", err)
+	}
+	return b.Metadata
+}
+
+func staleRigTriggerStamp() map[string]string {
+	return map[string]string{
+		beadmeta.TriggerBeadIDMetadataKey:       "fe-1",
+		beadmeta.TriggerBeadStoreRefMetadataKey: "rig:frontend",
+		beadmeta.CurrentClaimBeadIDMetadataKey:  "fe-1",
+	}
+}
+
+// TestSlingReassignRestampsManualLaneTrigger is the operator's recovery move:
+// the lane's trigger still names a ticket it closed, and `gc sling <lane>
+// <ticket> --reassign` must re-aim the lane's session at the new ticket (and
+// its store) so the next start prepares that ticket's workspace, dropping the
+// claim stamp that named the closed one.
+func TestSlingReassignRestampsManualLaneTrigger(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stamp map[string]string
+	}{
+		{name: "stale closed trigger", stamp: staleRigTriggerStamp()},
+		{name: "no trigger", stamp: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReassignTriggerFixture(t, 1,
+				beads.Bead{ID: "fe-1", Title: "finished ticket", Type: "task", Status: "closed"},
+				tc.stamp)
+
+			f.sling(t, true)
+
+			meta := f.sessionMetadata(t)
+			if v := meta[beadmeta.TriggerBeadIDMetadataKey]; v != "fe-2" {
+				t.Errorf("trigger = %q, want re-stamped to fe-2; stdout=%s stderr=%s", v, f.stdout.String(), f.stderr.String())
+			}
+			if v := meta[beadmeta.TriggerBeadStoreRefMetadataKey]; v != "rig:frontend" {
+				t.Errorf("trigger store ref = %q, want rig:frontend", v)
+			}
+			if v := meta[beadmeta.CurrentClaimBeadIDMetadataKey]; v != "" {
+				t.Errorf("current claim = %q, want cleared", v)
+			}
+			if !strings.Contains(f.stdout.String(), "fe-2") || !strings.Contains(f.stdout.String(), "s-frontend-worker") {
+				t.Errorf("stdout = %q, want a line naming the re-aimed session and ticket", f.stdout.String())
+			}
+		})
+	}
+}
+
+// TestSlingReassignLeavesLaneMidTicket is the must-not: a lane working its own
+// open ticket keeps its trigger, and sling says why it left it alone.
+func TestSlingReassignLeavesLaneMidTicket(t *testing.T) {
+	f := newReassignTriggerFixture(t, 1,
+		beads.Bead{
+			ID: "fe-1", Title: "own ticket", Type: "task", Status: "in_progress", Assignee: "frontend/worker",
+			Metadata: map[string]string{beadmeta.SessionIDMetadataKey: reassignTriggerSessionID},
+		},
+		staleRigTriggerStamp())
+
+	f.sling(t, true)
+
+	meta := f.sessionMetadata(t)
+	if v := meta[beadmeta.TriggerBeadIDMetadataKey]; v != "fe-1" {
+		t.Errorf("trigger = %q, want fe-1 kept for a lane mid-ticket", v)
+	}
+	if v := meta[beadmeta.CurrentClaimBeadIDMetadataKey]; v != "fe-1" {
+		t.Errorf("current claim = %q, want fe-1 kept", v)
+	}
+	if !strings.Contains(f.stderr.String(), "fe-1") {
+		t.Errorf("stderr = %q, want a note that the session still holds fe-1", f.stderr.String())
+	}
+}
+
+// TestSlingReassignLeavesOtherSessionShapesAlone: only a manual session of a
+// single-session agent is re-stamped. Pool-managed sessions take their trigger
+// from pool dispatch every tick, multi-slot pools have no one session to aim,
+// and a plain sling without --reassign changes no session.
+func TestSlingReassignLeavesOtherSessionShapesAlone(t *testing.T) {
+	poolManaged := staleRigTriggerStamp()
+	poolManaged["session_origin"] = "ephemeral"
+	poolManaged["manual_session"] = ""
+	poolManaged[poolManagedMetadataKey] = boolMetadata(true)
+	for _, tc := range []struct {
+		name      string
+		maxActive int
+		stamp     map[string]string
+		reassign  bool
+	}{
+		{name: "multi-slot pool", maxActive: 2, stamp: staleRigTriggerStamp(), reassign: true},
+		{name: "pool-managed session", maxActive: 1, stamp: poolManaged, reassign: true},
+		{name: "without --reassign", maxActive: 1, stamp: staleRigTriggerStamp(), reassign: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReassignTriggerFixture(t, tc.maxActive,
+				beads.Bead{ID: "fe-1", Title: "finished ticket", Type: "task", Status: "closed"},
+				tc.stamp)
+
+			f.sling(t, tc.reassign)
+
+			meta := f.sessionMetadata(t)
+			if v := meta[beadmeta.TriggerBeadIDMetadataKey]; v != "fe-1" {
+				t.Errorf("trigger = %q, want fe-1 untouched", v)
+			}
+			if v := meta[beadmeta.CurrentClaimBeadIDMetadataKey]; v != "fe-1" {
+				t.Errorf("current claim = %q, want fe-1 untouched", v)
+			}
+		})
+	}
+}

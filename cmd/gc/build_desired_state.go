@@ -3176,6 +3176,11 @@ func discoverSessionBeadsWithRoots(
 			sessionQualifiedName string
 		)
 		if isManualSessionInfoForAgent(info, cfgAgent) {
+			if cleared, err := clearStaleManualSessionTrigger(bp, bInfo); err != nil {
+				fmt.Fprintf(stderr, "buildDesiredState: manual session %s trigger bead %s: %v (keeping existing stamp)\n", bInfo.ID, bInfo.TriggerBeadID, err) //nolint:errcheck
+			} else {
+				bInfo = cleared
+			}
 			sessionQualifiedName = sessionBeadQualifiedNameInfo(bp.cityPath, cfgAgent, bp.rigs, bInfo)
 			resolveAgent = sessionBeadConfigAgent(cfgAgent, sessionQualifiedName)
 		} else {
@@ -3845,9 +3850,7 @@ func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName 
 		// snapshots, pre-1.0.5 bd) fails open: the stamp survives one more tick
 		// rather than risking a wrong clear. The literal check stays for stores
 		// that do surface the raw status.
-		stale = target.Status == "closed" ||
-			target.Status == "blocked" ||
-			(target.IsBlocked != nil && *target.IsBlocked)
+		stale = sessionTriggerTargetParked(target)
 	}
 	if !stale {
 		return info, nil
