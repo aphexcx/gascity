@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -38,7 +39,20 @@ func (s *Store) RequestWakeOnly(id string, now time.Time) (WakeRequestResult, er
 		now = time.Now().UTC()
 	}
 	const maxCASAttempts = 4
-	cw, hasCAS := beads.ConditionalWriterFor(s.store.Store)
+	cw, diag, resolveErr := beads.ResolveConditionalWriter(s.store.Store)
+	if resolveErr != nil {
+		return WakeRequestResult{}, resolveErr
+	}
+	allowUnsupportedFallback := false
+	if cw == nil && diag == nil {
+		// Unstamped wrappers or off-mode stores: preserve CAS when the store
+		// directly implements ConditionalWriter, falling back to plain writes
+		// if it answers ErrConditionalWriteUnsupported.
+		if fallbackCW, ok := beads.ConditionalWriterFor(s.store.Store); ok {
+			cw = fallbackCW
+			allowUnsupportedFallback = true
+		}
+	}
 	for attempt := 0; attempt < maxCASAttempts; attempt++ {
 		b, err := s.store.Get(id)
 		if err != nil {
@@ -62,7 +76,7 @@ func (s *Store) RequestWakeOnly(id string, now time.Time) (WakeRequestResult, er
 		}
 
 		patch := RequestExplicitWakePatch(string(WakeCauseExplicit), now)
-		if hasCAS {
+		if cw != nil {
 			err = cw.UpdateIfMatch(b.ID, b.Revision, beads.UpdateOpts{Metadata: patch})
 			if err == nil {
 				return WakeRequestResult{Recorded: true, Info: info}, nil
@@ -71,6 +85,12 @@ func (s *Store) RequestWakeOnly(id string, now time.Time) (WakeRequestResult, er
 				// Row changed concurrently (e.g. hold installed or session activated);
 				// re-read and re-evaluate eligibility before deciding.
 				continue
+			}
+			if errors.Is(err, beads.ErrConditionalWriteUnsupported) && allowUnsupportedFallback {
+				if err := s.store.SetMetadataBatch(b.ID, patch); err != nil {
+					return WakeRequestResult{}, err
+				}
+				return WakeRequestResult{Recorded: true, Info: info}, nil
 			}
 			return WakeRequestResult{}, err
 		}

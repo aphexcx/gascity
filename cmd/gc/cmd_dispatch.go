@@ -104,13 +104,27 @@ func cmdDispatchTick(stdout, stderr io.Writer) int {
 	return runDispatchTick(opts, stdout, stderr)
 }
 
+// resolveDispatchCity locates the target city without triggering a full
+// config load or builtin-pack/shim refresh, keeping disabled dispatch ticks
+// strictly read-only.
+func resolveDispatchCity() (string, error) {
+	if flag := strings.TrimSpace(cityFlag); flag != "" {
+		if path, err := validateCityPath(flag); err == nil {
+			return path, nil
+		}
+		return resolveCity()
+	}
+	ctx, err := resolveContextMode(contextResolutionMode{cityOnly: true})
+	return ctx.CityPath, err
+}
+
 // loadDispatchCLIOptions resolves the city, loads city.toml, and opens
 // read-only city, rig, session (via cliSessionStore), and mail (via
 // cliMailStore) store handles. When exitEarlyIfOff is true and [dispatch]
 // confirm is not "on", it skips store opens completely.
 func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writer) (dispatchScanOptions, func(), int) {
 	noop := func() {}
-	cityPath, err := resolveCity()
+	cityPath, err := resolveDispatchCity()
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", cmdLabel, err) //nolint:errcheck // best-effort stderr
 		return dispatchScanOptions{}, noop, 1
@@ -266,22 +280,29 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 	}
 	opts.Now = now
 
-	if err := runDispatchMailTick(opts, stderr); err != nil {
-		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
+	mailErr := runDispatchMailTick(opts, stderr)
 
 	prevHealth, hadPrevHealth, _ := readDispatchHealth(opts.CityPath)
 	health, _, err := buildDispatchHealth(opts)
 	if err != nil {
+		if mailErr != nil {
+			fmt.Fprintf(stderr, "gc dispatch tick: %v\n", mailErr) //nolint:errcheck // best-effort stderr
+		}
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 	health = preserveSkippedScopeOverdueItems(opts.Cfg, prevHealth, hadPrevHealth, health)
 	if err := writeDispatchHealth(opts.CityPath, health); err != nil {
+		if mailErr != nil {
+			fmt.Fprintf(stderr, "gc dispatch tick: %v\n", mailErr) //nolint:errcheck // best-effort stderr
+		}
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 	emitDispatchOverdueTransitions(opts, prevHealth, hadPrevHealth, health)
+	if mailErr != nil {
+		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", mailErr) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	return 0
 }

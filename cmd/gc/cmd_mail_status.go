@@ -267,11 +267,10 @@ func resolveSentSenderFilter(opts dispatchScanOptions, explicitFrom string) map[
 			for _, addr := range sessionpkg.MailboxAddressesFromInfo(caller) {
 				add(addr)
 			}
+			return filter
 		}
 	}
-	for _, c := range defaultMailIdentityCandidates() {
-		add(c)
-	}
+	add("human")
 	return filter
 }
 

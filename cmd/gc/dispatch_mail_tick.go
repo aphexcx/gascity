@@ -185,6 +185,13 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 		case pasteErr == nil || errors.Is(pasteErr, tmux.ErrNudgeSubmitDeliveredUnobserved):
 			// Delivered (or submit Enter delivered unobserved): finalize paste mark.
 			_ = finalizeMailPasteSlotCAS(mailStore, m.ID, readerSess.ID, incarnation, claimAt)
+		case errors.Is(pasteErr, runtime.ErrNudgeNotSubmitted):
+			// Reminder text remained unsubmitted in the input buffer: release
+			// the claimed paste slot so a future tick can retry in this incarnation.
+			if stderr != nil {
+				fmt.Fprintf(stderr, "gc dispatch tick: paste reminder for %s to %s: %v\n", m.ID, readerSess.ID, pasteErr) //nolint:errcheck
+			}
+			_ = releaseMailPasteSlotCAS(mailStore, m.ID, readerSess.ID, incarnation, claimAt)
 		case errors.Is(pasteErr, runtime.ErrNudgeSubmitUnconfirmed):
 			// Paste reached the pane even if submit could not be confirmed: keep
 			// finalized paste mark so we never double-paste the same reminder.

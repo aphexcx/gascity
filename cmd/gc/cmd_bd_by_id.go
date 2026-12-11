@@ -940,6 +940,7 @@ func maybeRouteBdByIDWithConfig(cityPath string, cfg *config.City, rigName strin
 	// memo. Supply the command's config only after the subject cost gate above.
 	if cfg != nil {
 		cliStorageRoutesWithConfig(cityPath, cfg)
+		defer withDispatchLoadedConfig(cityPath, cfg)()
 	}
 	door, routed, err := openBdByIDClassFrontDoor(cityPath)
 	if err != nil {

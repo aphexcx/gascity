@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -29,26 +27,36 @@ import (
 	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
+// slingGroupWorkItem pairs a work bead with its owning store so store-local IDs
+// remain distinct across multiple stores during group load accounting.
+type slingGroupWorkItem struct {
+	Store beads.Store
+	Bead  beads.Bead
+}
+
 // slingGroupPickInput holds the read-only inputs for picking a lane from a
 // configured [[lane_group]].
 type slingGroupPickInput struct {
-	Cfg            *config.City
-	CityPath       string
-	CityName       string
-	RigContext     string
-	WorkStoreDir   string
-	Group          config.LaneGroup
-	Bead           beads.Bead
-	BeadID         string
-	ConvoyChildren []beads.Bead
-	Now            time.Time
-	SessionStore   beads.Store
-	WorkStore      beads.Store
-	RigStores      map[string]beads.Store
-	Sessions       []sessionpkg.Info
-	AllSessions    []sessionpkg.Info
-	WorkBeads      []beads.Bead
-	ListWorktrees  func(dir string) ([]git.Worktree, error)
+	Cfg                 *config.City
+	CityPath            string
+	CityName            string
+	RigContext          string
+	WorkStoreDir        string
+	Group               config.LaneGroup
+	Bead                beads.Bead
+	BeadID              string
+	HasSourceStoreOwner bool
+	Force               bool
+	ConvoyChildren      []beads.Bead
+	Now                 time.Time
+	SessionStore        beads.Store
+	WorkStore           beads.Store
+	RigStores           map[string]beads.Store
+	Sessions            []sessionpkg.Info
+	AllSessions         []sessionpkg.Info
+	WorkBeads           []beads.Bead
+	WorkItems           []slingGroupWorkItem
+	ListWorktrees       func(dir string) ([]git.Worktree, error)
 }
 
 // slingGroupPickResult captures the outcome of resolving a [[lane_group]]
@@ -115,14 +123,13 @@ func lockMutexForGroupPath(lockPath string) *sync.Mutex {
 	return actual.(*sync.Mutex)
 }
 
-func acquireSlingGroupLock(cityPath, groupName string) *slingGroupLock {
-	cityPath = strings.TrimSpace(cityPath)
+func acquireSlingGroupLock(cityPath, _ string) *slingGroupLock {
+	cityPath = canonicalizeGroupPath(cityPath)
 	if cityPath == "" {
 		return nil
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(groupName)))
 	lockDir := filepath.Join(cityPath, ".gc", dispatchDirName)
-	lockPath := filepath.Join(lockDir, "group-"+hex.EncodeToString(sum[:8])+".lock")
+	lockPath := filepath.Join(lockDir, "lane-group.lock")
 
 	mu := lockMutexForGroupPath(lockPath)
 	mu.Lock()
@@ -217,7 +224,7 @@ func resolveSlingLaneGroupTarget(
 	cfg *config.City,
 	cityPath, cityName, target, beadOrFormula string,
 	sourceBead existingSlingSourceBead,
-	isFormula, dryRun, jsonOutput bool,
+	isFormula, force, dryRun, jsonOutput bool,
 	stdout, stderr io.Writer,
 ) (config.Agent, bool, int, func()) {
 	noop := func() {}
@@ -374,12 +381,9 @@ func resolveSlingLaneGroupTarget(
 		}
 	}
 
-	var (
-		allSessions  []sessionpkg.Info
-		openSessions []sessionpkg.Info
-	)
+	var openSessions []sessionpkg.Info
 	if sessStore != nil {
-		list, err := sessionFrontDoor(sessStore).List("all", "")
+		list, err := sessionFrontDoor(sessStore).List("", "")
 		if err != nil {
 			res := slingGroupPickResult{
 				GroupName:     strings.TrimSpace(group.Name),
@@ -389,7 +393,6 @@ func resolveSlingLaneGroupTarget(
 			}
 			return config.Agent{}, false, emitSlingGroupRefusal(res, beadID, jsonOutput, stdout, stderr), noop
 		}
-		allSessions = list
 		for _, s := range list {
 			if !s.Closed {
 				openSessions = append(openSessions, s)
@@ -397,7 +400,7 @@ func resolveSlingLaneGroupTarget(
 		}
 	}
 
-	workBeads, err := loadLaneGroupWorkBeadsMulti(allWorkStores)
+	workItems, err := loadLaneGroupWorkItemsMulti(allWorkStores)
 	if err != nil {
 		res := slingGroupPickResult{
 			GroupName:     strings.TrimSpace(group.Name),
@@ -407,24 +410,30 @@ func resolveSlingLaneGroupTarget(
 		}
 		return config.Agent{}, false, emitSlingGroupRefusal(res, beadID, jsonOutput, stdout, stderr), noop
 	}
+	workBeads := make([]beads.Bead, len(workItems))
+	for i, item := range workItems {
+		workBeads[i] = item.Bead
+	}
 
 	res := pickSlingLaneGroup(slingGroupPickInput{
-		Cfg:            cfg,
-		CityPath:       cityPath,
-		CityName:       cityName,
-		RigContext:     rigCtx,
-		WorkStoreDir:   workStoreDir,
-		Group:          group,
-		Bead:           bead,
-		BeadID:         beadID,
-		ConvoyChildren: convoyChildren,
-		Now:            time.Now().UTC(),
-		SessionStore:   sessStore,
-		WorkStore:      workStore,
-		RigStores:      rigStores,
-		Sessions:       openSessions,
-		AllSessions:    allSessions,
-		WorkBeads:      workBeads,
+		Cfg:                 cfg,
+		CityPath:            cityPath,
+		CityName:            cityName,
+		RigContext:          rigCtx,
+		WorkStoreDir:        workStoreDir,
+		Group:               group,
+		Bead:                bead,
+		BeadID:              beadID,
+		HasSourceStoreOwner: sourceBead.exists || bead.ID != "",
+		Force:               force,
+		ConvoyChildren:      convoyChildren,
+		Now:                 time.Now().UTC(),
+		SessionStore:        sessStore,
+		WorkStore:           workStore,
+		RigStores:           rigStores,
+		Sessions:            openSessions,
+		WorkBeads:           workBeads,
+		WorkItems:           workItems,
 	})
 	if res.Refused {
 		return config.Agent{}, false, emitSlingGroupRefusal(res, beadID, jsonOutput, stdout, stderr), noop
@@ -474,7 +483,7 @@ func rigNameForStoreDir(cfg *config.City, cityPath, storeDir string) string {
 	return ""
 }
 
-func ticketRigNameForSling(cfg *config.City, cityPath, workStoreDir, beadID string) string {
+func ticketRigNameForSling(cfg *config.City, cityPath, workStoreDir, beadID string, hasSourceStoreOwner bool) string {
 	if cfg == nil {
 		return ""
 	}
@@ -483,16 +492,19 @@ func ticketRigNameForSling(cfg *config.City, cityPath, workStoreDir, beadID stri
 			return rig.Name
 		}
 	}
+	if !hasSourceStoreOwner {
+		return ""
+	}
 	return rigNameForStoreDir(cfg, cityPath, workStoreDir)
 }
 
-func loadLaneGroupWorkBeadsMulti(stores []beads.Store) ([]beads.Bead, error) {
+func loadLaneGroupWorkItemsMulti(stores []beads.Store) ([]slingGroupWorkItem, error) {
 	type storeBeadKey struct {
 		store beads.Store
 		id    string
 	}
 	seen := make(map[storeBeadKey]bool)
-	var out []beads.Bead
+	var out []slingGroupWorkItem
 	for _, ws := range stores {
 		if ws == nil {
 			continue
@@ -514,16 +526,28 @@ func loadLaneGroupWorkBeadsMulti(stores []beads.Store) ([]beads.Bead, error) {
 					continue
 				}
 				seen[key] = true
-				out = append(out, b)
+				out = append(out, slingGroupWorkItem{Store: ws, Bead: b})
 			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		if !out[i].Bead.CreatedAt.Equal(out[j].Bead.CreatedAt) {
+			return out[i].Bead.CreatedAt.Before(out[j].Bead.CreatedAt)
 		}
-		return out[i].ID < out[j].ID
+		return out[i].Bead.ID < out[j].Bead.ID
 	})
+	return out, nil
+}
+
+func loadLaneGroupWorkBeadsMulti(stores []beads.Store) ([]beads.Bead, error) {
+	items, err := loadLaneGroupWorkItemsMulti(stores)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]beads.Bead, len(items))
+	for i, item := range items {
+		out[i] = item.Bead
+	}
 	return out, nil
 }
 
@@ -577,14 +601,24 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 		beadID = strings.TrimSpace(in.Bead.ID)
 	}
 
-	allSessions := in.AllSessions
-	if len(allSessions) == 0 {
-		allSessions = in.Sessions
+	openSessions := make([]sessionpkg.Info, 0, len(in.Sessions))
+	for _, s := range in.Sessions {
+		if !s.Closed {
+			openSessions = append(openSessions, s)
+		}
 	}
 
 	workByID := make(map[string]beads.Bead, len(in.WorkBeads)+1)
-	for _, wb := range in.WorkBeads {
-		workByID[wb.ID] = wb
+	if len(in.WorkItems) > 0 {
+		for _, wi := range in.WorkItems {
+			if in.WorkStore == nil || wi.Store == in.WorkStore {
+				workByID[wi.Bead.ID] = wi.Bead
+			}
+		}
+	} else {
+		for _, wb := range in.WorkBeads {
+			workByID[wb.ID] = wb
+		}
 	}
 	if in.Bead.ID != "" {
 		workByID[in.Bead.ID] = in.Bead
@@ -597,36 +631,20 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 		SessionStore: in.SessionStore,
 		WorkStore:    in.WorkStore,
 		RigStores:    in.RigStores,
-		Sessions:     in.Sessions,
+		Sessions:     openSessions,
 		WorkByID:     workByID,
 	}
 
-	// Preserve existing live claim holder before picking a free sibling so a
-	// repeat group sling of an in-progress ticket never moves its route while
-	// its holder keeps the claim.
+	// Preserve any existing claim holder (live or asleep) on an in-progress
+	// ticket, and refuse when the holder is outside the group, closed, or
+	// missing so repeat group slings never move an in-progress ticket's route.
 	if in.Bead.Status == "in_progress" && beadID != "" {
-		if holderSess, hasHolder := findLiveGroupTicketHolder(explainIn, in.Sessions, in.Bead); hasHolder {
-			holderLane := matchSessionToGroupMember(holderSess, orderedMembers, in.Cfg)
-			if holderLane != "" {
-				return slingGroupPickResult{
-					GroupName:   groupName,
-					PickedLane:  holderLane,
-					PickedAgent: memberAgents[holderLane],
-					Line:        fmt.Sprintf("picked: lane %s of %s (holds active claim on %s)", holderLane, groupName, beadID),
-				}
-			}
-			holderLabel := groupSessionDisplayName(holderSess)
-			return slingGroupPickResult{
-				GroupName:     groupName,
-				Refused:       true,
-				RefusalReason: "assigned",
-				BranchHolder:  holderLabel,
-				Line:          fmt.Sprintf("not slung: %s is held in progress by %s (not in group %s)", beadID, holderLabel, groupName),
-			}
+		if res, handled := preserveGroupInProgressTicketHolder(explainIn, openSessions, in.Bead, groupName, beadID, orderedMembers, memberAgents); handled {
+			return res
 		}
 	}
 
-	// Rule 3 for convoys: apply live-claim and branch affinity to every open
+	// Rule 3 for convoys: apply claim-holder and branch affinity to every open
 	// convoy child before picking a lane for the convoy.
 	if in.Bead.Type == "convoy" && len(in.ConvoyChildren) > 0 {
 		var (
@@ -639,34 +657,27 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 				continue
 			}
 			if child.Status == "in_progress" {
-				if holderSess, hasHolder := findLiveGroupTicketHolder(explainIn, in.Sessions, child); hasHolder {
-					holderLane := matchSessionToGroupMember(holderSess, orderedMembers, in.Cfg)
-					if holderLane == "" {
-						holderLabel := groupSessionDisplayName(holderSess)
-						return slingGroupPickResult{
-							GroupName:     groupName,
-							Refused:       true,
-							RefusalReason: "assigned",
-							BranchHolder:  holderLabel,
-							Line:          fmt.Sprintf("not slung: convoy %s child %s is held in progress by %s (not in group %s)", beadID, child.ID, holderLabel, groupName),
-						}
+				if childRes, handled := preserveGroupInProgressTicketHolder(explainIn, openSessions, child, groupName, child.ID, orderedMembers, memberAgents); handled {
+					if childRes.Refused {
+						childRes.Line = fmt.Sprintf("not slung: convoy %s child %s is held in progress by %s (not available in group %s)", beadID, child.ID, childRes.BranchHolder, groupName)
+						return childRes
 					}
-					if convoyLane != "" && convoyLane != holderLane {
+					if convoyLane != "" && convoyLane != childRes.PickedLane {
 						return slingGroupPickResult{
 							GroupName:     groupName,
 							Refused:       true,
 							RefusalReason: "branch_conflict",
-							Line:          fmt.Sprintf("not slung: convoy %s children span multiple lanes (%s and %s)", beadID, convoyLane, holderLane),
+							Line:          fmt.Sprintf("not slung: convoy %s children span multiple lanes (%s and %s)", beadID, convoyLane, childRes.PickedLane),
 						}
 					}
-					convoyLane = holderLane
+					convoyLane = childRes.PickedLane
 					convoyChild = child.ID
 				}
 			}
 			childIn := in
 			childIn.Bead = child
 			childIn.BeadID = child.ID
-			childMatch := findTicketBranchWorktreeHolder(childIn, orderedMembers, memberAgents, allSessions, child.ID)
+			childMatch := findTicketBranchWorktreeHolder(childIn, orderedMembers, memberAgents, openSessions, child.ID)
 			if childMatch.err != nil {
 				return slingGroupPickResult{
 					GroupName:     groupName,
@@ -731,7 +742,7 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 
 	// Rule 3: A ticket whose branch is checked out in a lane's worktree goes
 	// back to that lane or is refused naming that lane when it is outside the group.
-	branchRes := findTicketBranchWorktreeHolder(in, orderedMembers, memberAgents, allSessions, beadID)
+	branchRes := findTicketBranchWorktreeHolder(in, orderedMembers, memberAgents, openSessions, beadID)
 	if branchRes.err != nil {
 		return slingGroupPickResult{
 			GroupName:     groupName,
@@ -775,15 +786,27 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 		}
 	}
 
-	// Filter candidate pick lanes to members eligible for the ticket's rig so
-	// a cross-rig group does not pick an incompatible rig lane and fail the
-	// cross-rig route guard.
-	ticketRig := ticketRigNameForSling(in.Cfg, in.CityPath, in.WorkStoreDir, beadID)
+	// Filter candidate pick lanes to members eligible for an existing source
+	// ticket's rig and reachable store. Inline work without an existing source
+	// owner is not pinned to the provisional store's rig, and --force allows
+	// cross-rig members that can reach the source store (including custom
+	// sling_query lanes).
+	hasSourceStoreOwner := in.HasSourceStoreOwner || strings.TrimSpace(in.Bead.ID) != ""
+	ticketRig := ticketRigNameForSling(in.Cfg, in.CityPath, in.WorkStoreDir, beadID, hasSourceStoreOwner)
+	sourceStoreRef := ""
+	if in.Cfg != nil && hasSourceStoreOwner && strings.TrimSpace(in.WorkStoreDir) != "" {
+		sourceStoreRef = workflowStoreRefForDir(in.WorkStoreDir, in.CityPath, in.CityName, in.Cfg)
+	}
 	eligibleMembers := make([]string, 0, len(orderedMembers))
 	for _, m := range orderedMembers {
 		a := memberAgents[m]
-		if ticketRig != "" && strings.TrimSpace(a.Dir) != "" && strings.TrimSpace(a.Dir) != ticketRig {
+		if !in.Force && ticketRig != "" && strings.TrimSpace(a.Dir) != "" && strings.TrimSpace(a.Dir) != ticketRig {
 			continue
+		}
+		if in.Cfg != nil && hasSourceStoreOwner && sourceStoreRef != "" && !sling.IsCustomSlingQuery(a) {
+			if !agentutil.AgentReachesWorkflowStore(sourceStoreRef, &a, in.CityPath, in.Cfg) {
+				continue
+			}
 		}
 		eligibleMembers = append(eligibleMembers, m)
 	}
@@ -816,7 +839,7 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 	)
 	for _, member := range eligibleMembers {
 		agent := memberAgents[member]
-		heldID, hasInProgress, waitingID, load := laneGroupMemberWork(explainIn, in.Cfg, in.Sessions, in.WorkBeads, member, beadID)
+		heldID, hasInProgress, waitingID, load := laneGroupMemberWork(explainIn, in.Cfg, openSessions, in.WorkItems, in.WorkBeads, member, in.WorkStore, beadID)
 
 		// Compute availability independently of current load so a suspended,
 		// rig-suspended, held, or workspace-bound lane with queued work can
@@ -961,8 +984,11 @@ func laneGroupMemberWork(
 	explainIn dispatchExplainInput,
 	cfg *config.City,
 	sessions []sessionpkg.Info,
+	workItems []slingGroupWorkItem,
 	workBeads []beads.Bead,
-	member, currentBeadID string,
+	member string,
+	currentStore beads.Store,
+	currentBeadID string,
 ) (inProgressID string, hasInProgress bool, waitingID string, load int) {
 	normMember := normalizeLaneGroupRoute(cfg, member)
 	if heldID, busy := dispatchLaneBusyClaim(explainIn, sessions, member); busy && heldID != currentBeadID {
@@ -975,25 +1001,48 @@ func laneGroupMemberWork(
 		}
 	}
 
-	seenLoad := make(map[string]bool)
-	if hasInProgress && inProgressID != "" {
-		seenLoad[inProgressID] = true
+	type loadKey struct {
+		store beads.Store
+		idx   int
+		id    string
 	}
-	for _, wb := range workBeads {
-		if wb.ID == currentBeadID || wb.Status == "closed" || wb.Type == "session" || wb.Type == "message" {
-			continue
+	seenLoad := make(map[loadKey]bool)
+	var liveClaimKey loadKey
+	liveClaimCollapsed := false
+	if hasInProgress && inProgressID != "" {
+		liveClaimKey = loadKey{store: explainIn.WorkStore, idx: -1, id: inProgressID}
+		seenLoad[liveClaimKey] = true
+	}
+
+	processBead := func(store beads.Store, idx int, wb beads.Bead, hasStore bool) {
+		if wb.Status == "closed" || wb.Type == "session" || wb.Type == "message" {
+			return
+		}
+		if wb.ID == currentBeadID && (!hasStore || currentStore == nil || store == currentStore) {
+			return
 		}
 		routed := normalizeLaneGroupRoute(cfg, wb.Metadata[beadmeta.RoutedToMetadataKey])
 		matchesMember := routed != "" && (routed == member || (normMember != "" && routed == normMember))
 		assignee := strings.TrimSpace(wb.Assignee)
 		assigneeMatches := assigneeMatchesLaneMember(assignee, member, normMember, sessions)
+
+		key := loadKey{store: store, idx: -1, id: wb.ID}
+		if !hasStore {
+			if hasInProgress && !liveClaimCollapsed && wb.ID == inProgressID {
+				key = liveClaimKey
+				liveClaimCollapsed = true
+			} else {
+				key = loadKey{idx: idx, id: wb.ID}
+			}
+		}
+
 		if wb.Status == "in_progress" && (matchesMember || assigneeMatches) {
 			if !hasInProgress {
 				inProgressID = wb.ID
 				hasInProgress = true
 			}
-			seenLoad[wb.ID] = true
-			continue
+			seenLoad[key] = true
+			return
 		}
 		if matchesMember {
 			// A ticket routed to this lane but explicitly assigned/parked on
@@ -1001,12 +1050,22 @@ func laneGroupMemberWork(
 			// to claim it. Blocked and deferred tickets routed here without an
 			// outside assignee still hold the lane busy so it is not double-stacked.
 			if assignee != "" && !assigneeMatches {
-				continue
+				return
 			}
 			if waitingID == "" {
 				waitingID = wb.ID
 			}
-			seenLoad[wb.ID] = true
+			seenLoad[key] = true
+		}
+	}
+
+	if len(workItems) > 0 {
+		for i, item := range workItems {
+			processBead(item.Store, i, item.Bead, true)
+		}
+	} else {
+		for i, wb := range workBeads {
+			processBead(nil, i, wb, false)
 		}
 	}
 	return inProgressID, hasInProgress, waitingID, len(seenLoad)
@@ -1190,7 +1249,7 @@ func findTicketBranchWorktreeHolder(
 	in slingGroupPickInput,
 	orderedMembers []string,
 	memberAgents map[string]config.Agent,
-	allSessions []sessionpkg.Info,
+	openSessions []sessionpkg.Info,
 	beadID string,
 ) branchWorktreeMatchResult {
 	workBranch := strings.TrimSpace(strings.TrimPrefix(in.Bead.Metadata[beadmeta.WorkBranchMetadataKey], "refs/heads/"))
@@ -1204,8 +1263,7 @@ func findTicketBranchWorktreeHolder(
 		listWorktrees = slingGroupListWorktrees
 	}
 
-	worktreeToLane := mapWorktreePathsToLanes(in.Cfg, in.CityPath, in.CityName, allSessions)
-	worktrees, err := collectCandidateWorktrees(in, orderedMembers, memberAgents, allSessions, beadID, listWorktrees, injected)
+	worktrees, err := collectCandidateWorktrees(in, orderedMembers, memberAgents, openSessions, beadID, listWorktrees, injected)
 	if err != nil {
 		return branchWorktreeMatchResult{err: err}
 	}
@@ -1213,17 +1271,88 @@ func findTicketBranchWorktreeHolder(
 		return branchWorktreeMatchResult{}
 	}
 
-	matchWorktree := func(wt git.Worktree) ticketBranchHolder {
+	var (
+		worktreeToLanes map[string][]string
+		closedLoaded    bool
+		closedSessions  []sessionpkg.Info
+	)
+	ensureLaneMap := func() map[string][]string {
+		if worktreeToLanes == nil {
+			worktreeToLanes = mapWorktreePathsToLanes(in.Cfg, in.CityPath, in.CityName, openSessions)
+		}
+		return worktreeToLanes
+	}
+	loadClosedSessions := func() []sessionpkg.Info {
+		if closedLoaded {
+			return closedSessions
+		}
+		closedLoaded = true
+		if len(in.AllSessions) > 0 {
+			for _, s := range in.AllSessions {
+				if s.Closed {
+					closedSessions = append(closedSessions, s)
+				}
+			}
+			return closedSessions
+		}
+		if in.SessionStore != nil {
+			if listed, listErr := sessionFrontDoor(in.SessionStore).List("closed", ""); listErr == nil {
+				for _, s := range listed {
+					if s.Closed {
+						closedSessions = append(closedSessions, s)
+					}
+				}
+			}
+		}
+		return closedSessions
+	}
+
+	matchWorktree := func(wt git.Worktree) []ticketBranchHolder {
 		canon := canonicalizeGroupPath(wt.Path)
-		lane := matchWorktreePathToLane(canon, worktreeToLane)
-		return ticketBranchHolder{
+		lane, ambiguous := matchWorktreePathToLane(canon, ensureLaneMap())
+		if len(ambiguous) > 1 {
+			holders := make([]ticketBranchHolder, 0, len(ambiguous))
+			for _, l := range ambiguous {
+				holders = append(holders, ticketBranchHolder{
+					lane:         l,
+					branch:       wt.Branch,
+					worktreePath: wt.Path,
+				})
+			}
+			return holders
+		}
+		if lane == "" {
+			// Lazily recognize a retained worktree owned by a closed session
+			// using pure canonical path matching (no git subprocess calls).
+			closedLane, closedAmb := matchWorktreePathToClosedSessions(canon, in.Cfg, in.CityPath, loadClosedSessions())
+			if len(closedAmb) > 1 {
+				holders := make([]ticketBranchHolder, 0, len(closedAmb))
+				for _, l := range closedAmb {
+					holders = append(holders, ticketBranchHolder{
+						lane:         l,
+						branch:       wt.Branch,
+						worktreePath: wt.Path,
+					})
+				}
+				return holders
+			}
+			lane = closedLane
+		}
+		return []ticketBranchHolder{{
 			lane:         lane,
 			branch:       wt.Branch,
 			worktreePath: wt.Path,
-		}
+		}}
 	}
 
-	resolveMatches := func(matches []ticketBranchHolder) branchWorktreeMatchResult {
+	resolveMatches := func(matchedWTs []git.Worktree) branchWorktreeMatchResult {
+		if len(matchedWTs) == 0 {
+			return branchWorktreeMatchResult{}
+		}
+		var matches []ticketBranchHolder
+		for _, wt := range matchedWTs {
+			matches = append(matches, matchWorktree(wt)...)
+		}
 		if len(matches) == 1 {
 			return branchWorktreeMatchResult{matched: true, holder: matches[0]}
 		}
@@ -1237,13 +1366,13 @@ func findTicketBranchWorktreeHolder(
 	// against each worktree's OWN repository default branches (never pooled
 	// across unrelated repositories).
 	if workBranch != "" {
-		var matches []ticketBranchHolder
+		var matchedWTs []git.Worktree
 		for _, cwt := range worktrees {
 			if !isGenericDefaultBranch(workBranch, cwt.defaults) && cwt.wt.Branch == workBranch {
-				matches = append(matches, matchWorktree(cwt.wt))
+				matchedWTs = append(matchedWTs, cwt.wt)
 			}
 		}
-		if res := resolveMatches(matches); res.matched || len(res.ambiguous) > 1 {
+		if res := resolveMatches(matchedWTs); res.matched || len(res.ambiguous) > 1 {
 			return res
 		}
 	}
@@ -1252,26 +1381,26 @@ func findTicketBranchWorktreeHolder(
 	// worktrees before any whole-token match so a stacked branch carrying two
 	// ticket IDs never beats the exact branch holder.
 	if beadID != "" {
-		var exactMatches []ticketBranchHolder
+		var exactWTs []git.Worktree
 		for _, cwt := range worktrees {
 			b := cwt.wt.Branch
 			if b != "" && (b == beadID || strings.HasSuffix(b, "/"+beadID)) {
-				exactMatches = append(exactMatches, matchWorktree(cwt.wt))
+				exactWTs = append(exactWTs, cwt.wt)
 			}
 		}
-		if res := resolveMatches(exactMatches); res.matched || len(res.ambiguous) > 1 {
+		if res := resolveMatches(exactWTs); res.matched || len(res.ambiguous) > 1 {
 			return res
 		}
 
 		// Tier 3: whole-token bead ID match on checked-out branch names.
 		re := regexp.MustCompile(`(^|[^[:alnum:].])(` + regexp.QuoteMeta(beadID) + `)([^[:alnum:].]|$)`)
-		var tokenMatches []ticketBranchHolder
+		var tokenWTs []git.Worktree
 		for _, cwt := range worktrees {
 			if cwt.wt.Branch != "" && re.MatchString(cwt.wt.Branch) {
-				tokenMatches = append(tokenMatches, matchWorktree(cwt.wt))
+				tokenWTs = append(tokenWTs, cwt.wt)
 			}
 		}
-		if res := resolveMatches(tokenMatches); res.matched || len(res.ambiguous) > 1 {
+		if res := resolveMatches(tokenWTs); res.matched || len(res.ambiguous) > 1 {
 			return res
 		}
 	}
@@ -1283,18 +1412,21 @@ func collectCandidateWorktrees(
 	in slingGroupPickInput,
 	orderedMembers []string,
 	memberAgents map[string]config.Agent,
-	allSessions []sessionpkg.Info,
+	openSessions []sessionpkg.Info,
 	beadID string,
 	listWorktrees func(dir string) ([]git.Worktree, error),
 	injected bool,
 ) ([]candidateWorktree, error) {
-	ticketRig := ticketRigNameForSling(in.Cfg, in.CityPath, in.WorkStoreDir, beadID)
+	hasSourceStoreOwner := in.HasSourceStoreOwner || strings.TrimSpace(in.Bead.ID) != ""
+	ticketRig := ticketRigNameForSling(in.Cfg, in.CityPath, in.WorkStoreDir, beadID, hasSourceStoreOwner)
 
 	type candidateRepo struct {
 		dir      string
+		canonDir string
 		defaults map[string]bool
 	}
 	var candidates []candidateRepo
+	seenCandDirs := make(map[string]bool)
 	addDir := func(dir string, rigName string) {
 		dir = strings.TrimSpace(dir)
 		if dir == "" {
@@ -1302,6 +1434,13 @@ func collectCandidateWorktrees(
 		}
 		if _, err := os.Stat(dir); err != nil {
 			return
+		}
+		canonDir := canonicalizeGroupPath(dir)
+		if canonDir != "" && seenCandDirs[canonDir] {
+			return
+		}
+		if canonDir != "" {
+			seenCandDirs[canonDir] = true
 		}
 		defaults := map[string]bool{"main": true, "master": true}
 		if in.Cfg != nil && rigName != "" {
@@ -1314,7 +1453,7 @@ func collectCandidateWorktrees(
 				}
 			}
 		}
-		candidates = append(candidates, candidateRepo{dir: dir, defaults: defaults})
+		candidates = append(candidates, candidateRepo{dir: dir, canonDir: canonDir, defaults: defaults})
 	}
 
 	if ticketRig != "" {
@@ -1340,7 +1479,10 @@ func collectCandidateWorktrees(
 				}
 			}
 		}
-		for _, s := range allSessions {
+		for _, s := range openSessions {
+			if s.Closed {
+				continue
+			}
 			wd := strings.TrimSpace(s.WorkDir)
 			if wd == "" {
 				continue
@@ -1369,7 +1511,10 @@ func collectCandidateWorktrees(
 				}
 			}
 		}
-		for _, s := range allSessions {
+		for _, s := range openSessions {
+			if s.Closed {
+				continue
+			}
 			if wd := strings.TrimSpace(s.WorkDir); wd != "" {
 				addDir(resolveAgentDirPath(in.CityPath, wd), "")
 			}
@@ -1386,10 +1531,26 @@ func collectCandidateWorktrees(
 	}
 
 	seenPaths := make(map[string]bool)
+	var listedRoots []string
+	alreadyCovered := func(canonDir string) bool {
+		if canonDir == "" {
+			return false
+		}
+		if seenPaths[canonDir] {
+			return true
+		}
+		for _, root := range listedRoots {
+			if pathWithinDir(canonDir, root) {
+				return true
+			}
+		}
+		return false
+	}
+
 	var worktrees []candidateWorktree
 	for _, cand := range candidates {
-		canonDir := canonicalizeGroupPath(cand.dir)
-		if canonDir != "" && seenPaths[canonDir] {
+		canonDir := cand.canonDir
+		if alreadyCovered(canonDir) {
 			continue
 		}
 		wts, err := listWorktrees(cand.dir)
@@ -1423,6 +1584,9 @@ func collectCandidateWorktrees(
 				continue
 			}
 			seenPaths[canonWT] = true
+			if canonWT != "" {
+				listedRoots = append(listedRoots, canonWT)
+			}
 			wt.Branch = strings.TrimSpace(strings.TrimPrefix(wt.Branch, "refs/heads/"))
 			worktrees = append(worktrees, candidateWorktree{
 				wt:       wt,
@@ -1445,29 +1609,40 @@ func sessionBelongsToOtherRig(s sessionpkg.Info, ticketRig string) bool {
 	return false
 }
 
-func mapWorktreePathsToLanes(cfg *config.City, cityPath, cityName string, sessions []sessionpkg.Info) map[string]string {
-	out := make(map[string]string)
+func mapWorktreePathsToLanes(cfg *config.City, cityPath, cityName string, sessions []sessionpkg.Info) map[string][]string {
+	out := make(map[string][]string)
 	sharedRoots := make(map[string]bool)
 	if cityPath != "" {
 		sharedRoots[canonicalizeGroupPath(cityPath)] = true
+	}
+	topLevelCache := make(map[string]string)
+	addOwner := func(canonPath, lane string) {
+		if canonPath == "" || lane == "" || sharedRoots[canonPath] {
+			return
+		}
+		for _, existing := range out[canonPath] {
+			if existing == lane {
+				return
+			}
+		}
+		out[canonPath] = append(out[canonPath], lane)
 	}
 	register := func(rawDir, lane string) {
 		canon := canonicalizeGroupPath(rawDir)
 		if canon == "" || sharedRoots[canon] {
 			return
 		}
-		if _, exists := out[canon]; !exists {
-			out[canon] = lane
-		}
+		addOwner(canon, lane)
 		// If work_dir sits in a subdirectory of a real git worktree, also map
 		// the worktree's top-level root to this lane (unless it is a shared root).
-		if top := slingGroupGitTopLevel(rawDir); top != "" {
+		top, cached := topLevelCache[canon]
+		if !cached {
+			top = slingGroupGitTopLevel(rawDir)
+			topLevelCache[canon] = top
+		}
+		if top != "" {
 			canonTop := canonicalizeGroupPath(top)
-			if canonTop != "" && !sharedRoots[canonTop] {
-				if _, exists := out[canonTop]; !exists {
-					out[canonTop] = lane
-				}
-			}
+			addOwner(canonTop, lane)
 		}
 	}
 
@@ -1489,59 +1664,121 @@ func mapWorktreePathsToLanes(cfg *config.City, cityPath, cityName string, sessio
 			register(dir, a.QualifiedName())
 		}
 	}
-	// Secondary signal: session rows (open/live first, then closed) for lanes
-	// whose worktree path is recorded on the session bead.
-	addSession := func(s sessionpkg.Info) {
-		wd := strings.TrimSpace(s.WorkDir)
-		if wd == "" {
-			return
-		}
-		lane := strings.TrimSpace(s.Template)
-		if lane == "" {
-			lane = strings.TrimSpace(s.Alias)
-		}
-		if lane == "" {
-			lane = strings.TrimSpace(s.AgentName)
-		}
-		if lane != "" {
-			register(resolveAgentDirPath(cityPath, wd), lane)
-		}
-	}
-	for _, s := range sessions {
-		if !s.Closed {
-			addSession(s)
-		}
-	}
+	// Secondary signal: open session rows whose worktree path is recorded on the
+	// session bead.
 	for _, s := range sessions {
 		if s.Closed {
-			addSession(s)
+			continue
+		}
+		wd := strings.TrimSpace(s.WorkDir)
+		if wd == "" {
+			continue
+		}
+		lane := groupSessionLaneName(s)
+		if lane != "" {
+			register(resolveAgentDirPath(cityPath, wd), lane)
 		}
 	}
 	return out
 }
 
-func matchWorktreePathToLane(canonWT string, worktreeToLane map[string]string) string {
-	if lane, ok := worktreeToLane[canonWT]; ok {
-		return lane
+func groupSessionLaneName(s sessionpkg.Info) string {
+	if t := strings.TrimSpace(s.Template); t != "" {
+		return t
 	}
+	if a := strings.TrimSpace(s.Alias); a != "" {
+		return a
+	}
+	return strings.TrimSpace(s.AgentName)
+}
+
+func matchWorktreePathToLane(canonWT string, worktreeToLanes map[string][]string) (string, []string) {
 	if canonWT == "" {
-		return ""
+		return "", nil
 	}
-	// Subdirectory fallback: if a lane's configured or session work_dir lies
-	// strictly underneath this worktree root (e.g. `<wt>/packages/app`), map
-	// the worktree back to that lane when unambiguous.
+	seen := make(map[string]bool)
+	var owners []string
+	addLanes := func(lanes []string) {
+		for _, l := range lanes {
+			if l == "" || seen[l] {
+				continue
+			}
+			seen[l] = true
+			owners = append(owners, l)
+		}
+	}
+	addLanes(worktreeToLanes[canonWT])
+
+	// Subdirectory fallback: if lane work_dirs lie strictly underneath this
+	// worktree root (e.g. `<wt>/packages/app`), collect all distinct owners.
 	prefix := canonWT + string(filepath.Separator)
-	matchedLane := ""
-	for mappedDir, lane := range worktreeToLane {
-		if !strings.HasPrefix(mappedDir, prefix) {
+	var subDirs []string
+	for mappedDir := range worktreeToLanes {
+		if strings.HasPrefix(mappedDir, prefix) {
+			subDirs = append(subDirs, mappedDir)
+		}
+	}
+	sort.Strings(subDirs)
+	for _, mappedDir := range subDirs {
+		addLanes(worktreeToLanes[mappedDir])
+	}
+
+	if len(owners) == 1 {
+		return owners[0], nil
+	}
+	if len(owners) > 1 {
+		return "", owners
+	}
+	return "", nil
+}
+
+func matchWorktreePathToClosedSessions(canonWT string, cfg *config.City, cityPath string, closedSessions []sessionpkg.Info) (string, []string) {
+	if canonWT == "" || len(closedSessions) == 0 {
+		return "", nil
+	}
+	sharedRoots := make(map[string]bool)
+	if cityPath != "" {
+		sharedRoots[canonicalizeGroupPath(cityPath)] = true
+	}
+	if cfg != nil {
+		for _, r := range cfg.Rigs {
+			if strings.TrimSpace(r.Path) != "" {
+				sharedRoots[canonicalizeGroupPath(resolveAgentDirPath(cityPath, r.Path))] = true
+			}
+		}
+	}
+	if sharedRoots[canonWT] {
+		return "", nil
+	}
+	prefix := canonWT + string(filepath.Separator)
+	seen := make(map[string]bool)
+	var owners []string
+	for _, s := range closedSessions {
+		wd := strings.TrimSpace(s.WorkDir)
+		if wd == "" {
 			continue
 		}
-		if matchedLane != "" && matchedLane != lane {
-			return ""
+		canonWD := canonicalizeGroupPath(resolveAgentDirPath(cityPath, wd))
+		if canonWD == "" || sharedRoots[canonWD] {
+			continue
 		}
-		matchedLane = lane
+		if canonWD != canonWT && !strings.HasPrefix(canonWD, prefix) {
+			continue
+		}
+		lane := groupSessionLaneName(s)
+		if lane == "" || seen[lane] {
+			continue
+		}
+		seen[lane] = true
+		owners = append(owners, lane)
 	}
-	return matchedLane
+	if len(owners) == 1 {
+		return owners[0], nil
+	}
+	if len(owners) > 1 {
+		return "", owners
+	}
+	return "", nil
 }
 
 func isGenericDefaultBranch(branch string, defaults map[string]bool) bool {
@@ -1592,45 +1829,100 @@ func groupAllBusyExplanation(beadID, target string, dispatchedAt time.Time, res 
 	}
 }
 
+func preserveGroupInProgressTicketHolder(
+	explainIn dispatchExplainInput,
+	sessions []sessionpkg.Info,
+	bead beads.Bead,
+	groupName, beadID string,
+	orderedMembers []string,
+	memberAgents map[string]config.Agent,
+) (slingGroupPickResult, bool) {
+	if bead.Status != "in_progress" || strings.TrimSpace(bead.ID) == "" {
+		return slingGroupPickResult{}, false
+	}
+	binding, err := resolveBoundDispatchScope(dispatchScopeRequest{
+		TargetCityPath:     explainIn.CityPath,
+		Cfg:                explainIn.Cfg,
+		SessionStore:       explainIn.SessionStore,
+		Sessions:           sessions,
+		ResolveHolder:      true,
+		Ticket:             &bead,
+		AllowNonLiveHolder: true,
+	})
+	if err != nil {
+		return slingGroupPickResult{}, false
+	}
+	if binding.HasHolderSession {
+		if binding.HolderSession.Closed {
+			holderLabel := binding.HolderLabel
+			if holderLabel == "" {
+				holderLabel = groupSessionDisplayName(binding.HolderSession)
+			}
+			return slingGroupPickResult{
+				GroupName:     groupName,
+				Refused:       true,
+				RefusalReason: "assigned",
+				BranchHolder:  holderLabel,
+				Line:          fmt.Sprintf("not slung: %s is held in progress by closed session %s", beadID, holderLabel),
+			}, true
+		}
+		holderLane := matchSessionToGroupMember(binding.HolderSession, orderedMembers, explainIn.Cfg)
+		if holderLane != "" {
+			claimKind := "holds claim"
+			if binding.HolderSessionLive {
+				claimKind = "holds active claim"
+			}
+			return slingGroupPickResult{
+				GroupName:   groupName,
+				PickedLane:  holderLane,
+				PickedAgent: memberAgents[holderLane],
+				Line:        fmt.Sprintf("picked: lane %s of %s (%s on %s)", holderLane, groupName, claimKind, beadID),
+			}, true
+		}
+		holderLabel := binding.HolderLabel
+		if holderLabel == "" {
+			holderLabel = groupSessionDisplayName(binding.HolderSession)
+		}
+		return slingGroupPickResult{
+			GroupName:     groupName,
+			Refused:       true,
+			RefusalReason: "assigned",
+			BranchHolder:  holderLabel,
+			Line:          fmt.Sprintf("not slung: %s is held in progress by %s (not in group %s)", beadID, holderLabel, groupName),
+		}, true
+	}
+	if binding.HolderUnresolved {
+		holderLabel := binding.HolderLabel
+		if holderLabel == "" {
+			holderLabel = strings.TrimSpace(bead.Assignee)
+		}
+		return slingGroupPickResult{
+			GroupName:     groupName,
+			Refused:       true,
+			RefusalReason: "assigned",
+			BranchHolder:  holderLabel,
+			Line:          fmt.Sprintf("not slung: %s is held in progress by %s (session unavailable)", beadID, holderLabel),
+		}, true
+	}
+	return slingGroupPickResult{}, false
+}
+
 func findLiveGroupTicketHolder(explainIn dispatchExplainInput, sessions []sessionpkg.Info, bead beads.Bead) (sessionpkg.Info, bool) {
 	if bead.Status != "in_progress" || strings.TrimSpace(bead.ID) == "" {
 		return sessionpkg.Info{}, false
 	}
-	holderID := strings.TrimSpace(bead.Metadata[beadmeta.SessionIDMetadataKey])
-	assignee := strings.TrimSpace(bead.Assignee)
-	// First check explicit session owner by gc.session_id.
-	if holderID != "" {
-		for _, s := range sessions {
-			if s.ID == holderID && dispatchSessionIsLive(s) && claimedWorkStillHeldBy(bead, s.ID) {
-				if owns, cid := dispatchSessionLiveClaim(explainIn, s); (owns && cid == bead.ID) || assignee != "" {
-					return s, true
-				}
-			}
-		}
+	binding, err := resolveBoundDispatchScope(dispatchScopeRequest{
+		TargetCityPath: explainIn.CityPath,
+		Cfg:            explainIn.Cfg,
+		SessionStore:   explainIn.SessionStore,
+		Sessions:       sessions,
+		ResolveHolder:  true,
+		Ticket:         &bead,
+	})
+	if err != nil || !binding.HasHolderSession || !binding.HolderSessionLive {
+		return sessionpkg.Info{}, false
 	}
-	// Next check live sessions whose live claim matches bead.ID and ticket ownership.
-	for _, s := range sessions {
-		if !dispatchSessionIsLive(s) || !claimedWorkStillHeldBy(bead, s.ID) {
-			continue
-		}
-		if owns, cid := dispatchSessionLiveClaim(explainIn, s); owns && cid == bead.ID {
-			return s, true
-		}
-	}
-	// Finally check live session matching bead.Assignee via canonical assignee identities.
-	if assignee != "" {
-		for _, s := range sessions {
-			if !dispatchSessionIsLive(s) {
-				continue
-			}
-			for _, ident := range sessionpkg.AssigneeIdentities(s) {
-				if strings.TrimSpace(ident) == assignee {
-					return s, true
-				}
-			}
-		}
-	}
-	return sessionpkg.Info{}, false
+	return binding.HolderSession, true
 }
 
 func matchSessionToGroupMember(s sessionpkg.Info, orderedMembers []string, cfg *config.City) string {

@@ -101,7 +101,16 @@ func maybeNotifyBdCommentAdded(
 	if !ok || beadID == "" {
 		return
 	}
-	selectorFlags := extractBdSelectorFlags(bdArgs)
+	scopeBinding, scopeErr := resolveBoundDispatchScope(dispatchScopeRequest{
+		TargetCityPath: cityPath,
+		ScopeRoot:      target.ScopeRoot,
+		Cfg:            cfg,
+		BDArgs:         bdArgs,
+	})
+	if scopeErr != nil {
+		return
+	}
+	selectorFlags := scopeBinding.SelectorFlags
 	workStore := guardStore
 	if workStore == nil {
 		opened, err := openStoreAtForCityWithConfig(target.ScopeRoot, cityPath, cfg)
@@ -167,37 +176,73 @@ func maybeNotifyBdCommentAdded(
 		defer func() { _ = closeBeadStoreHandle(openedCity) }()
 	}
 	sessStore := cliSessionStore(cityStore, cfg, cityPath)
-	holder, hasHolder := findLiveCommentHolder(sessStore, ticket)
-	if !hasHolder {
+	identBinding, identErr := resolveBoundDispatchScope(dispatchScopeRequest{
+		TargetCityPath: cityPath,
+		ScopeRoot:      target.ScopeRoot,
+		Cfg:            cfg,
+		WorkStore:      workStore,
+		SessionStore:   sessStore,
+		ResolveCaller:  true,
+		Env:            env,
+		ResolveHolder:  true,
+		Ticket:         &ticket,
+	})
+	if identErr != nil || !identBinding.HasHolderSession || !identBinding.HolderSessionLive {
 		return
 	}
+	holder := identBinding.HolderSession
 
 	comments, err = loadComments(canonicalID)
 	if err != nil || len(comments) == 0 {
 		return
 	}
 
-	callerSessionID := commentCallerSessionID(env)
+	callerSessionID := ""
+	if identBinding.HasCallerSession {
+		callerSessionID = identBinding.CallerSession.ID
+	}
 	if callerSessionID != "" && callerSessionID == holder.ID {
-		// Holder's own comment (judged by GC_SESSION_ID, regardless of
-		// BEADS_ACTOR): send no notice, and if no earlier comment was unseen
-		// for this holder session, advance gc.comments_shown so the holder's
-		// own comment does not trip its own close guard.
+		// Holder's own comment (judged by bound caller session ID, never
+		// BEADS_ACTOR): send no notice, advance gc.comments_shown when no
+		// earlier comment was unseen for this holder session, and advance
+		// gc.comments_notified past pre-claim and holder-authored comments so a
+		// later reviewer comment does not re-scan them.
+		batch := make(map[string]string, 3)
 		shown := holderCommentsShown(ticket, holder.ID)
 		if shown == len(comments)-1 {
-			_ = workStore.SetMetadataBatch(canonicalID, map[string]string{
-				beadmeta.CommentsShownMetadataKey:        strconv.Itoa(len(comments)),
-				beadmeta.CommentsShownSessionMetadataKey: holder.ID,
-			})
+			batch[beadmeta.CommentsShownMetadataKey] = strconv.Itoa(len(comments))
+			batch[beadmeta.CommentsShownSessionMetadataKey] = holder.ID
+		}
+		notified := parseNonNegativeInt(ticket.Metadata[beadmeta.CommentsNotifiedMetadataKey])
+		claimedAt := parseCommentNoticeTime(ticket.Metadata[beadmeta.ClaimedAtMetadataKey])
+		if newNotified := advanceNotifiedPastSkippableComments(comments, notified, claimedAt, holder, ticket, len(comments)-1); newNotified > notified {
+			batch[beadmeta.CommentsNotifiedMetadataKey] = strconv.Itoa(newNotified)
+		}
+		if len(batch) > 0 {
+			_ = workStore.SetMetadataBatch(canonicalID, batch)
 		}
 		return
 	}
 
-	deliverCommentNotice(cityPath, cfg, workStore, cityStore, sessStore, ticket, holder, comments, callerSessionID, explicitAuthor, argText, env, stderr)
+	deliverCommentNoticeScoped(cityPath, target.ScopeRoot, cfg, workStore, cityStore, sessStore, ticket, holder, comments, callerSessionID, explicitAuthor, argText, env, stderr)
 }
 
 func deliverCommentNotice(
 	cityPath string,
+	cfg *config.City,
+	workStore, cityStore, sessStore beads.Store,
+	ticket beads.Bead,
+	holder sessionpkg.Info,
+	comments []bdCommentRecord,
+	callerSessionID, explicitAuthor, argText string,
+	env []string,
+	stderr io.Writer,
+) {
+	deliverCommentNoticeScoped(cityPath, "", cfg, workStore, cityStore, sessStore, ticket, holder, comments, callerSessionID, explicitAuthor, argText, env, stderr)
+}
+
+func deliverCommentNoticeScoped(
+	cityPath, scopeRoot string,
 	cfg *config.City,
 	workStore, cityStore, sessStore beads.Store,
 	ticket beads.Bead,
@@ -215,6 +260,7 @@ func deliverCommentNotice(
 	if notified >= total {
 		return
 	}
+	claimedAt := parseCommentNoticeTime(ticket.Metadata[beadmeta.ClaimedAtMetadataKey])
 
 	holderAddr := sessionpkg.MailboxAddressFromInfo(holder)
 	if holderAddr == "" {
@@ -240,16 +286,80 @@ func deliverCommentNotice(
 		beadMP = beadmail.NewWithStores(mailStore, sessStore)
 	}
 
-	mailFrom, senderSessID := resolveCommentNoticeSender(sessStore, callerSessionID)
-	senderTicket := ""
-	if senderSessID != "" {
-		senderTicket = resolveSessionCurrentTicket(sessStore, senderSessID)
+	// Lazily resolve caller and per-author session metadata only when a notice
+	// actually needs to be sent, avoiding redundant session-store reads.
+	var (
+		callerResolved     bool
+		callerMailFrom     string
+		callerSenderSessID string
+		callerSenderTicket string
+
+		sessionsLoaded bool
+		citySessions   []sessionpkg.Info
+	)
+	resolveCaller := func() (string, string, string) {
+		if !callerResolved {
+			callerResolved = true
+			callerMailFrom, callerSenderSessID = resolveCommentNoticeSenderForCity(cityPath, cfg, sessStore, callerSessionID)
+			if callerSenderSessID != "" {
+				callerSenderTicket = resolveSessionCurrentTicket(sessStore, callerSenderSessID)
+			}
+		}
+		return callerMailFrom, callerSenderSessID, callerSenderTicket
+	}
+	resolveBacklogAuthor := func(author string) (string, string, string) {
+		author = strings.TrimSpace(author)
+		if author == "" || strings.EqualFold(author, "human") || sessStore == nil {
+			return "human", "", ""
+		}
+		if !sessionsLoaded {
+			sessionsLoaded = true
+			if listed, err := sessionFrontDoor(sessStore).List("", ""); err == nil {
+				for _, s := range listed {
+					if !sessionBelongsToForeignCity(s, cityPath, cfg) {
+						citySessions = append(citySessions, s)
+					}
+				}
+			}
+		}
+		var matched sessionpkg.Info
+		matches := 0
+		for _, s := range citySessions {
+			if sessionMatchesCommentAuthor(s, author) {
+				matched = s
+				matches++
+			}
+		}
+		if matches == 1 {
+			addr := strings.TrimSpace(sessionpkg.MailboxAddressFromInfo(matched))
+			if addr == "" {
+				addr = matched.ID
+			}
+			return addr, matched.ID, resolveSessionCurrentTicket(sessStore, matched.ID)
+		}
+		return "human", "", ""
 	}
 
 	delivered := notified
 	for idx := notified; idx < total; idx++ {
 		c := comments[idx]
 		pos := idx + 1
+
+		if !claimedAt.IsZero() {
+			if commentTime := parseCommentNoticeTime(c.CreatedAt); !commentTime.IsZero() && commentTime.Before(claimedAt) {
+				delivered = pos
+				continue
+			}
+		}
+		if idx == total-1 && callerSessionID != "" {
+			if callerSessionID == holder.ID {
+				delivered = pos
+				continue
+			}
+		} else if isCommentAuthoredByHolder(c.Author, holder, ticket) {
+			delivered = pos
+			continue
+		}
 
 		author := strings.TrimSpace(c.Author)
 		if author == "" && idx == total-1 {
@@ -260,6 +370,13 @@ func deliverCommentNotice(
 		}
 		if author == "" {
 			author = "human"
+		}
+
+		var mailFrom, senderSessID, senderTicket string
+		if idx == total-1 {
+			mailFrom, senderSessID, senderTicket = resolveCaller()
+		} else {
+			mailFrom, senderSessID, senderTicket = resolveBacklogAuthor(author)
 		}
 
 		rawText := c.Text
@@ -277,7 +394,7 @@ func deliverCommentNotice(
 		if commentKey == "" {
 			commentKey = strconv.Itoa(pos)
 		}
-		dedupKey := fmt.Sprintf("comment:%s:%s", ticket.ID, commentKey)
+		dedupKey := commentNoticeRecoveryKey(cityPath, scopeRoot, cfg, workStore, cityStore, holder, ticket, commentKey)
 
 		var (
 			msg        mail.Message
@@ -384,14 +501,25 @@ func runUnseenCommentCloseGate(
 	preFetched map[string]beads.Bead,
 	stderr io.Writer,
 ) bool {
+	return runUnseenCommentCloseGateBound(bdArgs, scopeRoot, cityPath, cfg, store, preFetched, false, stderr)
+}
+
+func runUnseenCommentCloseGateBound(
+	bdArgs []string,
+	scopeRoot, cityPath string,
+	cfg *config.City,
+	store beads.Store,
+	preFetched map[string]beads.Bead,
+	requireBdStoreAtScope bool,
+	stderr io.Writer,
+) bool {
 	if !commentNoticeConfirmEnabled(cfg) || store == nil {
 		return false
 	}
 	if bdArgsHasForceCloseFlag(bdArgs) || bdArgsHasReadOnlyFlag(bdArgs) {
 		return false
 	}
-	callerSessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
-	if callerSessionID == "" {
+	if strings.TrimSpace(os.Getenv("GC_SESSION_ID")) == "" {
 		return false
 	}
 	ids, ok := commentCloseTargets(bdArgs)
@@ -399,7 +527,6 @@ func runUnseenCommentCloseGate(
 		return false
 	}
 	ifStatus, hasIfStatus := bdArgsIfStatusFlag(bdArgs)
-	selectorFlags := extractBdSelectorFlags(bdArgs)
 
 	cityStore := store
 	if !sameCleanPath(scopeRoot, cityPath) {
@@ -414,11 +541,22 @@ func runUnseenCommentCloseGate(
 	if sessStore == nil {
 		return false
 	}
-	front := sessionFrontDoor(sessStore)
-	callerInfo, err := front.Get(callerSessionID)
-	if err != nil || !dispatchSessionIsLive(callerInfo) {
+	binding, err := resolveBoundDispatchScope(dispatchScopeRequest{
+		TargetCityPath:        cityPath,
+		ScopeRoot:             scopeRoot,
+		Cfg:                   cfg,
+		WorkStore:             store,
+		SessionStore:          sessStore,
+		BDArgs:                bdArgs,
+		RequireBdStoreAtScope: requireBdStoreAtScope,
+		ResolveCaller:         true,
+	})
+	if err != nil || !binding.HasCallerSession || !dispatchSessionIsLive(binding.CallerSession) {
 		return false
 	}
+	selectorFlags := binding.SelectorFlags
+	front := sessionFrontDoor(sessStore)
+	callerInfo := binding.CallerSession
 	callerClaim, claimErr := front.CurrentClaimBeadID(callerInfo.ID)
 	callerClaim = strings.TrimSpace(callerClaim)
 
@@ -471,6 +609,9 @@ func runUnseenCommentCloseGate(
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(bead.Status), "in_progress") {
+			continue
+		}
+		if ticketBelongsToForeignCity(bead, cityPath, cfg) {
 			continue
 		}
 		if !isLiveCommentHolder(callerInfo, callerClaim, claimErr, bead) {
@@ -604,11 +745,18 @@ func runUnseenCommentCloseGateForClassDoor(
 	if strings.TrimSpace(door.CityPath) == "" || door.Store == nil {
 		return false
 	}
-	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(door.CityPath)
-	if err != nil || !commentNoticeConfirmEnabled(cfg) {
+	cfg, loaded := lookupDispatchLoadedConfig(door.CityPath)
+	if !loaded {
+		var err error
+		cfg, err = loadCityConfigWithoutBuiltinPackRefresh(door.CityPath, io.Discard)
+		if err != nil {
+			return false
+		}
+	}
+	if !commentNoticeConfirmEnabled(cfg) {
 		return false
 	}
-	return runUnseenCommentCloseGate(bdArgs, door.CityPath, door.CityPath, cfg, door.Store, preFetched, stderr)
+	return runUnseenCommentCloseGateBound(bdArgs, door.CityPath, door.CityPath, cfg, door.Store, preFetched, true, stderr)
 }
 
 // resolveHookClaimCommentCount populates CommentCount on gc hook --claim --json
@@ -659,14 +807,14 @@ func preserveSkippedScopeOverdueItems(cfg *config.City, prev dispatchHealth, had
 	}
 	present := make(map[string]bool, len(curr.Items))
 	for _, item := range curr.Items {
-		present[item.Kind+":"+item.ID] = true
+		present[dispatchHealthItemKey(cfg, item)] = true
 	}
 	added := false
 	for _, item := range prev.Items {
 		if item.State != string(dispatchItemStateOverdue) {
 			continue
 		}
-		key := item.Kind + ":" + item.ID
+		key := dispatchHealthItemKey(cfg, item)
 		if present[key] {
 			continue
 		}
@@ -688,10 +836,19 @@ func preserveSkippedScopeOverdueItems(cfg *config.City, prev dispatchHealth, had
 			if curr.Items[i].Kind != curr.Items[j].Kind {
 				return curr.Items[i].Kind < curr.Items[j].Kind
 			}
+			si := dispatchHealthItemScope(cfg, curr.Items[i])
+			sj := dispatchHealthItemScope(cfg, curr.Items[j])
+			if si != sj {
+				return si < sj
+			}
 			return curr.Items[i].ID < curr.Items[j].ID
 		})
 	}
 	return curr
+}
+
+func dispatchHealthItemKey(cfg *config.City, item dispatchHealthItem) string {
+	return item.Kind + "\x00" + dispatchHealthItemScope(cfg, item) + "\x00" + item.ID
 }
 
 func dispatchHealthItemScope(cfg *config.City, item dispatchHealthItem) string {
@@ -736,14 +893,14 @@ func emitDispatchOverdueTransitions(opts dispatchScanOptions, prev dispatchHealt
 	if hadPrev {
 		for _, item := range prev.Items {
 			if item.State == string(dispatchItemStateOverdue) {
-				prevOverdue[item.Kind+":"+item.ID] = item
+				prevOverdue[dispatchHealthItemKey(opts.Cfg, item)] = item
 			}
 		}
 	}
 	currOverdue := make(map[string]dispatchHealthItem)
 	for _, item := range curr.Items {
 		if item.State == string(dispatchItemStateOverdue) {
-			key := item.Kind + ":" + item.ID
+			key := dispatchHealthItemKey(opts.Cfg, item)
 			currOverdue[key] = item
 			if _, wasOverdue := prevOverdue[key]; !wasOverdue {
 				rec.Record(events.Event{
@@ -771,39 +928,15 @@ func emitDispatchOverdueTransitions(opts dispatchScanOptions, prev dispatchHealt
 }
 
 func findLiveCommentHolder(sessStore beads.Store, ticket beads.Bead) (sessionpkg.Info, bool) {
-	if sessStore == nil || strings.TrimSpace(ticket.ID) == "" {
+	binding, err := resolveBoundDispatchScope(dispatchScopeRequest{
+		SessionStore:  sessStore,
+		ResolveHolder: true,
+		Ticket:        &ticket,
+	})
+	if err != nil || !binding.HasHolderSession || !binding.HolderSessionLive {
 		return sessionpkg.Info{}, false
 	}
-	front := sessionFrontDoor(sessStore)
-	sessions, err := front.List("", "")
-	if err != nil {
-		return sessionpkg.Info{}, false
-	}
-	ticketSession := strings.TrimSpace(ticket.Metadata[beadmeta.SessionIDMetadataKey])
-	if ticketSession != "" {
-		for _, s := range sessions {
-			if s.ID == ticketSession && dispatchSessionIsLive(s) {
-				return s, true
-			}
-		}
-		return sessionpkg.Info{}, false
-	}
-	var assigneeMatch sessionpkg.Info
-	hasAssigneeMatch := false
-	for _, s := range sessions {
-		if !dispatchSessionIsLive(s) {
-			continue
-		}
-		claimed, err := front.CurrentClaimBeadID(s.ID)
-		if err == nil && strings.TrimSpace(claimed) == ticket.ID && ticketOwnerMatchesSession(ticket, s) {
-			return s, true
-		}
-		if !hasAssigneeMatch && strings.TrimSpace(ticket.Assignee) != "" && ticketOwnerMatchesSession(ticket, s) {
-			assigneeMatch = s
-			hasAssigneeMatch = true
-		}
-	}
-	return assigneeMatch, hasAssigneeMatch
+	return binding.HolderSession, true
 }
 
 func isLiveCommentHolder(callerInfo sessionpkg.Info, callerClaim string, claimErr error, bead beads.Bead) bool {
@@ -1135,34 +1268,6 @@ func commentExtraCloseTargets(bdArgs []string) ([]string, bool) {
 	return ids, true
 }
 
-func extractBdSelectorFlags(bdArgs []string) []string {
-	globalVals := bdflags.GlobalValueFlags()
-	var out []string
-	for i := 0; i < len(bdArgs); i++ {
-		arg := bdArgs[i]
-		if arg == "--" {
-			break
-		}
-		if strings.HasPrefix(arg, "--db=") || strings.HasPrefix(arg, "--database=") ||
-			strings.HasPrefix(arg, "--directory=") || strings.HasPrefix(arg, "-C=") {
-			out = append(out, arg)
-			continue
-		}
-		switch arg {
-		case "--db", "--database", "-C", "--directory":
-			if i+1 < len(bdArgs) {
-				out = append(out, arg, bdArgs[i+1])
-				i++
-			}
-			continue
-		}
-		if !strings.Contains(arg, "=") && globalVals[arg] && i+1 < len(bdArgs) {
-			i++
-		}
-	}
-	return out
-}
-
 func reconstructExecStoreTarget(scopeRoot, cityPath string, cfg *config.City) execStoreTarget {
 	if cfg != nil {
 		for _, rig := range cfg.Rigs {
@@ -1190,13 +1295,13 @@ func commentNoticeMailProviderName(cfg *config.City) string {
 	return ""
 }
 
-func resolveCommentNoticeSender(sessStore beads.Store, callerSessionID string) (mailFrom, senderSessID string) {
+func resolveCommentNoticeSenderForCity(cityPath string, cfg *config.City, sessStore beads.Store, callerSessionID string) (mailFrom, senderSessID string) {
 	callerSessionID = strings.TrimSpace(callerSessionID)
 	if callerSessionID == "" {
 		return "human", ""
 	}
 	if sessStore != nil {
-		if info, err := sessionFrontDoor(sessStore).Get(callerSessionID); err == nil {
+		if info, err := sessionFrontDoor(sessStore).Get(callerSessionID); err == nil && !sessionBelongsToForeignCity(info, cityPath, cfg) {
 			addr := strings.TrimSpace(sessionpkg.MailboxAddressFromInfo(info))
 			if addr == "" {
 				addr = info.ID
@@ -1204,7 +1309,114 @@ func resolveCommentNoticeSender(sessStore beads.Store, callerSessionID string) (
 			return addr, info.ID
 		}
 	}
-	return callerSessionID, callerSessionID
+	return "human", ""
+}
+
+func parseCommentNoticeTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
+}
+
+func advanceNotifiedPastSkippableComments(comments []bdCommentRecord, notified int, claimedAt time.Time, holder sessionpkg.Info, ticket beads.Bead, uptoIdx int) int {
+	cur := notified
+	for idx := notified; idx <= uptoIdx && idx < len(comments); idx++ {
+		c := comments[idx]
+		isPreClaim := !claimedAt.IsZero() && func() bool {
+			t := parseCommentNoticeTime(c.CreatedAt)
+			return !t.IsZero() && t.Before(claimedAt)
+		}()
+		if idx == uptoIdx || isPreClaim || isCommentAuthoredByHolder(c.Author, holder, ticket) {
+			cur = idx + 1
+			continue
+		}
+		// Stop advancing if an earlier unnotified post-claim comment by another
+		// actor is still pending delivery.
+		break
+	}
+	return cur
+}
+
+func sessionMatchesCommentAuthor(s sessionpkg.Info, author string) bool {
+	if s.ID == author {
+		return true
+	}
+	for _, cand := range []string{
+		sessionpkg.MailboxAddressFromInfo(s),
+		s.Alias,
+		s.Template,
+		s.AgentName,
+		s.SessionName,
+	} {
+		if strings.TrimSpace(cand) != "" && strings.EqualFold(strings.TrimSpace(cand), author) {
+			return true
+		}
+	}
+	return false
+}
+
+func commentNoticeRecoveryKey(
+	cityPath, scopeRoot string,
+	cfg *config.City,
+	workStore, cityStore beads.Store,
+	holder sessionpkg.Info,
+	ticket beads.Bead,
+	commentKey string,
+) string {
+	scope := ""
+	if scopeRoot != "" && !sameCleanPath(scopeRoot, cityPath) {
+		if rig := rigNameForStoreDir(cfg, cityPath, scopeRoot); rig != "" {
+			scope = "rig:" + rig
+		} else {
+			scope = canonicalizeDispatchScopePath(scopeRoot)
+		}
+	} else if workStore != nil && cityStore != nil && workStore != cityStore {
+		if bdStore, ok := unwrapDispatchStore(workStore).(*beads.BdStore); ok {
+			if dir := bdStore.Dir(); dir != "" && !sameCleanPath(dir, cityPath) {
+				if rig := rigNameForStoreDir(cfg, cityPath, dir); rig != "" {
+					scope = "rig:" + rig
+				} else {
+					scope = canonicalizeDispatchScopePath(dir)
+				}
+			}
+		}
+		if scope == "" && cfg != nil {
+			for _, candidate := range []string{
+				holder.Template,
+				holder.Alias,
+				holder.AgentName,
+				ticket.Assignee,
+				ticket.Metadata[beadmeta.RoutedToMetadataKey],
+			} {
+				if rig, _, qualified := strings.Cut(strings.TrimSpace(candidate), "/"); qualified && rig != "" {
+					for _, r := range cfg.Rigs {
+						if r.Name == rig {
+							scope = "rig:" + rig
+							break
+						}
+					}
+					if scope != "" {
+						break
+					}
+				}
+			}
+		}
+		if scope == "" {
+			scope = fmt.Sprintf("store:%p", unwrapDispatchStore(workStore))
+		}
+	}
+	if scope == "" {
+		return fmt.Sprintf("comment:%s:%s", ticket.ID, commentKey)
+	}
+	return fmt.Sprintf("comment:%s:%s:%s", scope, ticket.ID, commentKey)
 }
 
 func formatCommentNoticeBody(mailFrom, author, rawText string) string {
@@ -1248,13 +1460,6 @@ func sanitizeTerminalCommentText(s string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
-}
-
-func commentCallerSessionID(env []string) string {
-	if v := strings.TrimSpace(hookClaimEnvValue(env, "GC_SESSION_ID")); v != "" {
-		return v
-	}
-	return strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
 }
 
 func isCommentAuthoredByHolder(author string, holder sessionpkg.Info, bead beads.Bead) bool {

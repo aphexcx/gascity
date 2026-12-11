@@ -260,7 +260,7 @@ exit 0
 			t.Fatal(err)
 		}
 		runOnce := func() (string, error) {
-			cmd := shellScriptCommand("sh", "assets/scripts/notify-on-human-gate-creation.sh")
+			cmd := shellScriptCommand("bash", "assets/scripts/notify-on-human-gate-creation.sh")
 			cmd.Env = []string{
 				"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 				"HOME=" + tmp,
@@ -331,7 +331,7 @@ exit 0
 			t.Fatal(err)
 		}
 		runOnce := func() (string, error) {
-			cmd := shellScriptCommand("sh", "assets/scripts/renudge-stale-human-gates.sh")
+			cmd := shellScriptCommand("bash", "assets/scripts/renudge-stale-human-gates.sh")
 			cmd.Env = []string{
 				"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 				"HOME=" + tmp,

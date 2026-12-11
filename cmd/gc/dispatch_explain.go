@@ -237,10 +237,16 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	if lookupKey == "" {
 		lookupKey = assignee
 	}
-	holder, found := findDispatchSession(sessions, lookupKey)
-	if !found && assignee != "" && assignee != lookupKey {
-		holder, found = findDispatchSession(sessions, assignee)
-	}
+	binding, _ := resolveBoundDispatchScope(dispatchScopeRequest{
+		TargetCityPath:     in.CityPath,
+		Cfg:                in.Cfg,
+		SessionStore:       in.SessionStore,
+		Sessions:           sessions,
+		Ticket:             &b,
+		ResolveHolder:      true,
+		AllowNonLiveHolder: true,
+	})
+	holder, found := binding.HolderSession, binding.HasHolderSession
 
 	classifyClaimed := func(claimer sessionpkg.Info) dispatchExplanation {
 		if targetOverride := strings.TrimSpace(in.TargetOverride); targetOverride != "" && !sessionMatchesDispatchTarget(claimer, targetOverride) {
@@ -277,7 +283,7 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 		}
 	}
 	for _, s := range sessions {
-		if !dispatchSessionIsLiveWith(in, s) || !claimedWorkStillHeldBy(b, s.ID) {
+		if sessionBelongsToForeignCity(s, in.CityPath, in.Cfg) || !dispatchSessionIsLiveWith(in, s) || !claimedWorkStillHeldBy(b, s.ID) {
 			continue
 		}
 		if owns, claimID := dispatchSessionLiveClaim(in, s); owns && claimID == b.ID {

@@ -287,48 +287,44 @@ func isSessionRecipientOfMailWithToSessionID(sessStore beads.Store, callerSessio
 	return sessionpkg.Info{}, false
 }
 
-// resolveCallerSessionForMail resolves the currently invoking session from
-// environment variables ($GC_SESSION_ID first, then $GC_ALIAS / $GC_AGENT).
-// Returns (info, true) if a session bead is resolved, or (Info{}, false) for
-// a human / non-session caller.
+// resolveCallerSessionForMail resolves the currently invoking session strictly
+// bound to cityPath through resolveBoundDispatchScope. An ambient session from
+// another city or an unknown GC_SESSION_ID is treated as a non-session caller
+// with no alias fallback.
 func resolveCallerSessionForMail(cityPath string, cfg *config.City, sessStore beads.Store) (sessionpkg.Info, bool) {
-	if sessStore == nil {
+	binding, err := resolveBoundDispatchScope(dispatchScopeRequest{
+		TargetCityPath: cityPath,
+		Cfg:            cfg,
+		SessionStore:   sessStore,
+		ResolveCaller:  true,
+	})
+	if err != nil || !binding.HasCallerSession {
 		return sessionpkg.Info{}, false
 	}
-	front := sessionFrontDoor(sessStore)
-	if rawID := strings.TrimSpace(os.Getenv("GC_SESSION_ID")); rawID != "" {
-		if info, err := front.Get(rawID); err == nil {
-			return info, true
-		}
-		if id, err := sessionpkg.ResolveSessionIDByExactID(sessStore, rawID); err == nil {
-			if info, err := front.Get(id); err == nil {
-				return info, true
-			}
-		}
-	}
-	for _, cand := range defaultMailIdentityCandidates() {
-		if cand == "" || cand == "human" {
-			continue
-		}
-		if id, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, cand); err == nil {
-			if info, err := front.Get(id); err == nil {
-				return info, true
-			}
-		}
-	}
-	return sessionpkg.Info{}, false
+	return binding.CallerSession, true
 }
 
 const mailCASMaxAttempts = 4
 
 // updateMailMetadataCAS applies mutate(bead) -> batch atomically via
-// ConditionalWriter.UpdateIfMatch when supported by mailStore, retrying on
-// revision conflicts. If mutate returns an empty map, no write occurs.
+// ConditionalWriter.UpdateIfMatch when supported by mailStore and allowed by
+// the conditional-write policy, retrying on revision conflicts. Under
+// conditional-write require mode, incapable stores fail closed.
 func updateMailMetadataCAS(mailStore beads.Store, msgID string, mutate func(beads.Bead) (map[string]string, bool, error)) (bool, error) {
 	if mailStore == nil || strings.TrimSpace(msgID) == "" {
 		return false, nil
 	}
-	cw, hasCAS := beads.ConditionalWriterFor(mailStore)
+	cw, diag, resolveErr := beads.ResolveConditionalWriter(mailStore)
+	if resolveErr != nil {
+		return false, resolveErr
+	}
+	allowUnsupportedFallback := false
+	if cw == nil && diag == nil {
+		if fallbackCW, ok := beads.ConditionalWriterFor(mailStore); ok {
+			cw = fallbackCW
+			allowUnsupportedFallback = true
+		}
+	}
 	for attempt := 0; attempt < mailCASMaxAttempts; attempt++ {
 		b, err := mailStore.Get(msgID)
 		if err != nil {
@@ -341,7 +337,7 @@ func updateMailMetadataCAS(mailStore beads.Store, msgID string, mutate func(bead
 		if !proceed || len(batch) == 0 {
 			return false, nil
 		}
-		if hasCAS {
+		if cw != nil {
 			err = cw.UpdateIfMatch(msgID, b.Revision, beads.UpdateOpts{Metadata: batch})
 			if err == nil {
 				return true, nil
@@ -350,7 +346,7 @@ func updateMailMetadataCAS(mailStore beads.Store, msgID string, mutate func(bead
 			if errors.As(err, &pre) {
 				continue
 			}
-			if errors.Is(err, beads.ErrConditionalWriteUnsupported) {
+			if errors.Is(err, beads.ErrConditionalWriteUnsupported) && allowUnsupportedFallback {
 				if err := mailStore.SetMetadataBatch(msgID, batch); err != nil {
 					return false, err
 				}
@@ -566,7 +562,10 @@ func prepareMailCheckInjectWithConfirm(messages []mail.Message) (string, []mail.
 // the prompt block has been emitted to stdout. When [dispatch] confirm is off
 // it returns formatInjectOutput(messages) and a nil callback.
 func preparePrimeMailInjectWithConfirm(messages []mail.Message) (string, func()) {
-	cityPath, cfg := ambientMailTargetConfig()
+	cityPath, cfg, loaded := lookupAmbientDispatchLoadedConfig()
+	if !loaded {
+		cityPath, cfg = ambientMailTargetConfig()
+	}
 	if !mailConfirmEnabledForConfig(cfg) || isStorelessMailProvider() {
 		return formatInjectOutput(messages), nil
 	}
@@ -1082,6 +1081,9 @@ func findLiveHolderForTicketWithErr(
 	if !strings.EqualFold(strings.TrimSpace(ticketBead.Status), "in_progress") {
 		return sessionpkg.Info{}, false, false, nil
 	}
+	if ticketBelongsToForeignCity(ticketBead, cityPath, cfg) {
+		return sessionpkg.Info{}, false, false, nil
+	}
 	front := sessionFrontDoor(sessStore)
 	if sessions == nil {
 		sessions, err = front.List("", "")
@@ -1090,7 +1092,7 @@ func findLiveHolderForTicketWithErr(
 		}
 	}
 	for _, s := range sessions {
-		if !dispatchSessionIsLive(s) {
+		if sessionBelongsToForeignCity(s, cityPath, cfg) || !dispatchSessionIsLive(s) {
 			continue
 		}
 		if excludeSessionID != "" && s.ID == excludeSessionID {

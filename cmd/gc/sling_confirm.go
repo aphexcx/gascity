@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -449,17 +450,28 @@ func slingConfirmAfterRoute(
 		if exp.Reason != dispatchReasonLaneAsleep || exp.SessionID == "" {
 			return false
 		}
-		wakeStore := sessStore
-		if sessions, owners, _, err := collectDispatchSessions(sessStore, fallbackSessStores); err == nil {
-			_ = sessions
-			if owner := owners[exp.SessionID]; owner != nil {
-				wakeStore = owner
+		var fallbacks []beads.Store
+		if len(fallbackSessStores) > 0 {
+			keys := make([]string, 0, len(fallbackSessStores))
+			for k := range fallbackSessStores {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				fallbacks = append(fallbacks, fallbackSessStores[k])
 			}
 		}
-		if wakeStore == nil {
+		binding, err := resolveBoundDispatchScope(dispatchScopeRequest{
+			TargetCityPath: deps.CityPath,
+			Cfg:            deps.Cfg,
+			SessionStore:   sessStore,
+			FallbackStores: fallbacks,
+			WakeSessionID:  exp.SessionID,
+		})
+		if err != nil || !binding.HasWakeSession || binding.WakeStore == nil {
 			return false
 		}
-		wakeRes, err := sessionpkg.NewStore(beads.SessionStore{Store: wakeStore}).RequestWakeOnly(exp.SessionID, dispatchedAt)
+		wakeRes, err := sessionpkg.NewStore(beads.SessionStore{Store: binding.WakeStore}).RequestWakeOnly(exp.SessionID, dispatchedAt)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc sling: warning: requesting wake for session %s (bead %s): %v\n", exp.SessionID, beadID, err) //nolint:errcheck // best-effort stderr
 			return false

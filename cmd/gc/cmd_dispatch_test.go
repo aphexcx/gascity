@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -971,6 +972,122 @@ echo "bd:$*"
 			t.Fatalf("disabled cmdDispatchTick created .gc/events.jsonl (err=%v)", err)
 		}
 		assertNoDispatchArtifacts(t, f.cityDir, nil, nil)
+	})
+
+	t.Run("class-door close on split-storage city emits no duplicate config warnings with switch off", func(t *testing.T) {
+		cityDir, classStore := foreignProviderCity(t)
+		// Add a non-fatal config warning (events.rotation archive_retain_age < 24h) with confirm absent.
+		raw, err := os.ReadFile(filepath.Join(cityDir, "city.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		withWarn := string(raw) + "\n[events.rotation]\narchive_retain_age = \"1h\"\n"
+		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(withWarn), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		b, err := classStore.Create(beads.Bead{Title: "class bead", Type: "convoy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(cityDir)
+		t.Setenv("GC_CITY", cityDir)
+		t.Setenv("GC_CITY_PATH", cityDir)
+		t.Setenv("GC_WORK_RECORD_ENFORCE", "")
+		origCityFlag := cityFlag
+		origRigFlag := rigFlag
+		cityFlag = cityDir
+		rigFlag = ""
+		t.Cleanup(func() {
+			cityFlag = origCityFlag
+			rigFlag = origRigFlag
+		})
+
+		// Capture process os.Stderr alongside the command stderr buffer: a helper
+		// that calls loadCityConfigWithoutBuiltinPackRefresh without a warning writer
+		// writes duplicate config warnings straight to os.Stderr.
+		origStderr := os.Stderr
+		rPipe, wPipe, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = wPipe
+		beforePremat := loadPrematerializedCityConfigCalls.Load()
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"close", b.ID}, &stdout, &stderr)
+		_ = wPipe.Close()
+		os.Stderr = origStderr
+		rawOSErr, readErr := io.ReadAll(rPipe)
+		_ = rPipe.Close()
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if code != 0 {
+			t.Fatalf("switch-off class-door close exit=%d, want 0; stdout=%q stderr=%q osStderr=%q", code, stdout.String(), stderr.String(), string(rawOSErr))
+		}
+		combinedStderr := stderr.String() + string(rawOSErr)
+		if count := strings.Count(combinedStderr, "archive_retain_age=1h"); count != 1 {
+			t.Fatalf("switch-off class-door close printed config warning %d times, want 1; stderr=%q osStderr=%q", count, stderr.String(), string(rawOSErr))
+		}
+		if extra := loadPrematerializedCityConfigCalls.Load() - beforePremat; extra != 0 {
+			t.Fatalf("switch-off class-door close ran %d extra prematerialized config load(s), want 0", extra)
+		}
+		assertNoDispatchArtifacts(t, cityDir, classStore, nil)
+	})
+
+	t.Run("prime SessionStart with unread mail performs no extra config load with switch off", func(t *testing.T) {
+		cityDir, store := setupMailAckTestCity(t, false, "worker")
+		sess := createTestSessionBead(t, store, "worker", "worker", "active", "1", "")
+
+		t.Chdir(cityDir)
+		t.Setenv("GC_SESSION_ID", sess.ID)
+		t.Setenv("GC_SESSION_NAME", sess.Metadata["session_name"])
+		t.Setenv("GC_ALIAS", "worker")
+		t.Setenv("GC_AGENT", "worker")
+
+		runSessionStartPrime := func() (string, int64, int64) {
+			origStdin := os.Stdin
+			rIn, wIn, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := wIn.WriteString(`{"hook_event_name":"SessionStart"}`); err != nil {
+				t.Fatal(err)
+			}
+			_ = wIn.Close()
+			os.Stdin = rIn
+			defer func() {
+				os.Stdin = origStdin
+				_ = rIn.Close()
+			}()
+
+			beforeFull := loadCityConfigCalls.Load()
+			beforePremat := loadPrematerializedCityConfigCalls.Load()
+			var stdout, stderr bytes.Buffer
+			code := doPrimeWithHookFormat([]string{"worker"}, &stdout, &stderr, true, "", false)
+			if code != 0 {
+				t.Fatalf("switch-off doPrimeWithHookFormat exit=%d, want 0; stderr=%q", code, stderr.String())
+			}
+			return stdout.String(), loadCityConfigCalls.Load() - beforeFull, loadPrematerializedCityConfigCalls.Load() - beforePremat
+		}
+
+		// Baseline: SessionStart prime with 0 unread messages does not enter preparePrimeMailInjectWithConfirm.
+		_, baseFull, basePremat := runSessionStartPrime()
+
+		// Now add 1 unread message and run SessionStart prime again. With [dispatch] confirm off,
+		// preparePrimeMailInjectWithConfirm must reuse the loaded config and add 0 extra config loads.
+		mp := beadmail.New(store)
+		if _, err := mp.Send("human", "worker", "hello", "switch-off prime body"); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		outWithMail, mailFull, mailPremat := runSessionStartPrime()
+		if !strings.Contains(outWithMail, "switch-off prime body") {
+			t.Fatalf("switch-off SessionStart prime did not inject unread mail; stdout=%q", outWithMail)
+		}
+		if mailFull != baseFull || mailPremat != basePremat {
+			t.Fatalf("switch-off SessionStart prime with unread mail performed (%d full, %d premat) config loads vs baseline (%d full, %d premat), want equal (0 extra loads)",
+				mailFull, mailPremat, baseFull, basePremat)
+		}
+		assertNoDispatchArtifacts(t, cityDir, store, nil)
 	})
 }
 

@@ -472,7 +472,7 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 			groupCode    int
 			releaseGroup func()
 		)
-		if a, ok, groupCode, releaseGroup = resolveSlingLaneGroupTarget(cfg, cityPath, cityName, target, beadOrFormula, sourceBead, isFormula, dryRun, jsonOutput, stdout, stderr); groupCode != 0 {
+		if a, ok, groupCode, releaseGroup = resolveSlingLaneGroupTarget(cfg, cityPath, cityName, target, beadOrFormula, sourceBead, isFormula, force, dryRun, jsonOutput, stdout, stderr); groupCode != 0 {
 			return groupCode
 		}
 		defer releaseGroup()

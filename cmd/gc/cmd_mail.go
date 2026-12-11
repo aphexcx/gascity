@@ -1372,6 +1372,9 @@ func resolveDefaultMailSenderForCommandCached(cityPath string, cfg *config.City,
 }
 
 func resolveDefaultMailSenderForCommandCachedID(cityPath string, cfg *config.City, sessStore beads.Store, stderr io.Writer, cmdName string, cache *mailIdentitySessionCache, resolvedID *string) (string, bool) {
+	if sender, ok, handled := resolveConfirmDefaultMailSender(cityPath, cfg, sessStore, resolvedID); handled {
+		return sender, ok
+	}
 	candidates := defaultMailIdentityCandidates()
 	for _, c := range candidates {
 		sender, err := resolveMailIdentityWithConfigCachedID(cityPath, cfg, sessStore, c, cache, resolvedID)

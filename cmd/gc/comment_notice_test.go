@@ -1847,13 +1847,14 @@ func TestT4Codex3CloseGuardAndCommentNoticeCarryRigScopeAndDbSelectors(t *testin
 		}
 
 		t.Setenv("GC_SESSION_ID", "sess-worker")
+		inCityDB := filepath.Join(env.cityDir, ".beads", "ledger.db")
 		var stdout, stderr bytes.Buffer
-		_ = doBd([]string{"--db", "/custom/ledger.db", "close", "t-1"}, &stdout, &stderr)
+		_ = doBd([]string{"--db", inCityDB, "close", "t-1"}, &stdout, &stderr)
 		raw, err := os.ReadFile(argsLog)
 		if err != nil {
 			t.Fatalf("comments read never logged: %v", err)
 		}
-		if !strings.Contains(string(raw), "--db") || !strings.Contains(string(raw), "/custom/ledger.db") {
+		if !strings.Contains(string(raw), "--db") || !strings.Contains(string(raw), inCityDB) {
 			t.Fatalf("explicit --db flag dropped from follow-up comment read: %q", string(raw))
 		}
 	})
