@@ -98,17 +98,23 @@ func staleRigTriggerStamp() map[string]string {
 // its store) so the next start prepares that ticket's workspace, dropping the
 // claim stamp that named the closed one.
 func TestSlingReassignRestampsManualLaneTrigger(t *testing.T) {
+	closedTicket := beads.Bead{ID: "fe-1", Title: "finished ticket", Type: "task", Status: "closed"}
 	for _, tc := range []struct {
-		name  string
-		stamp map[string]string
+		name       string
+		lastTicket beads.Bead
+		stamp      map[string]string
 	}{
-		{name: "stale closed trigger", stamp: staleRigTriggerStamp()},
-		{name: "no trigger", stamp: nil},
+		{name: "stale closed trigger", lastTicket: closedTicket, stamp: staleRigTriggerStamp()},
+		{name: "no trigger", lastTicket: closedTicket, stamp: nil},
+		{
+			// bd update --claim stamps no gc.session_id: the assignee is the claim.
+			name:       "trigger claimed by hand",
+			lastTicket: beads.Bead{ID: "fe-1", Title: "hand-claimed ticket", Type: "task", Status: "in_progress", Assignee: "hand-claimer"},
+			stamp:      staleRigTriggerStamp(),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newReassignTriggerFixture(t, 1,
-				beads.Bead{ID: "fe-1", Title: "finished ticket", Type: "task", Status: "closed"},
-				tc.stamp)
+			f := newReassignTriggerFixture(t, 1, tc.lastTicket, tc.stamp)
 
 			f.sling(t, true)
 
@@ -130,26 +136,100 @@ func TestSlingReassignRestampsManualLaneTrigger(t *testing.T) {
 }
 
 // TestSlingReassignLeavesLaneMidTicket is the must-not: a lane working its own
-// open ticket keeps its trigger, and sling says why it left it alone.
+// open ticket keeps its trigger, and sling says why it left it alone. So does
+// a lane already re-aimed at a reopened ticket it has not claimed yet: the
+// gc.session_id a past claim left on that ticket is history, not a claim.
 func TestSlingReassignLeavesLaneMidTicket(t *testing.T) {
-	f := newReassignTriggerFixture(t, 1,
-		beads.Bead{
-			ID: "fe-1", Title: "own ticket", Type: "task", Status: "in_progress", Assignee: "frontend/worker",
-			Metadata: map[string]string{beadmeta.SessionIDMetadataKey: reassignTriggerSessionID},
+	for _, tc := range []struct {
+		name       string
+		lastTicket beads.Bead
+	}{
+		{
+			name: "own claimed ticket",
+			lastTicket: beads.Bead{
+				ID: "fe-1", Title: "own ticket", Type: "task", Status: "in_progress", Assignee: "frontend/worker",
+				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: reassignTriggerSessionID},
+			},
 		},
+		{
+			name: "re-aimed at a reopened ticket, not yet claimed",
+			lastTicket: beads.Bead{
+				ID: "fe-1", Title: "reopened ticket", Type: "task", Status: "open",
+				Metadata: map[string]string{
+					"gc.routed_to":                "frontend/worker",
+					beadmeta.SessionIDMetadataKey: "ss-old",
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReassignTriggerFixture(t, 1, tc.lastTicket, staleRigTriggerStamp())
+
+			f.sling(t, true)
+
+			meta := f.sessionMetadata(t)
+			if v := meta[beadmeta.TriggerBeadIDMetadataKey]; v != "fe-1" {
+				t.Errorf("trigger = %q, want fe-1 kept for a lane mid-ticket", v)
+			}
+			if v := meta[beadmeta.CurrentClaimBeadIDMetadataKey]; v != "fe-1" {
+				t.Errorf("current claim = %q, want fe-1 kept", v)
+			}
+			if !strings.Contains(f.stderr.String(), "fe-1") {
+				t.Errorf("stderr = %q, want a note that the session still holds fe-1", f.stderr.String())
+			}
+		})
+	}
+}
+
+// TestSlingReassignOntoReopenedTicketSurvivesControllerClear is the reopen
+// road end to end: a ticket another session once claimed is released (open,
+// unassigned, its gc.session_id left behind), `gc sling --reassign` aims the
+// lane at it, and the controller's stale-trigger clear must keep that aim
+// until the lane wakes and claims it.
+func TestSlingReassignOntoReopenedTicketSurvivesControllerClear(t *testing.T) {
+	f := newReassignTriggerFixture(t, 1,
+		beads.Bead{ID: "fe-1", Title: "finished ticket", Type: "task", Status: "closed"},
 		staleRigTriggerStamp())
+	if err := f.deps.Store.Update("fe-2", beads.UpdateOpts{Metadata: map[string]string{
+		"gc.routed_to":                "frontend/worker",
+		beadmeta.SessionIDMetadataKey: "ss-old",
+	}}); err != nil {
+		t.Fatalf("seed fe-2's past claim: %v", err)
+	}
 
 	f.sling(t, true)
 
+	if v := f.sessionMetadata(t)[beadmeta.TriggerBeadIDMetadataKey]; v != "fe-2" {
+		t.Fatalf("trigger after sling = %q, want fe-2; stdout=%s stderr=%s", v, f.stdout.String(), f.stderr.String())
+	}
+	snapshot, err := loadSessionBeadSnapshot(f.cityStore)
+	if err != nil {
+		t.Fatalf("load session snapshot: %v", err)
+	}
+	info, ok := snapshot.FindInfoByID(f.sessionID)
+	if !ok {
+		t.Fatalf("session %s missing from snapshot", f.sessionID)
+	}
+	bp := &agentBuildParams{
+		cityName:               "test-city",
+		beadStore:              f.cityStore,
+		sessionCensusRigStores: map[string]beads.Store{"frontend": f.deps.Store},
+	}
+
+	got, err := clearStaleManualSessionTrigger(bp, info)
+	if err != nil {
+		t.Fatalf("clearStaleManualSessionTrigger: %v", err)
+	}
+
+	if got.TriggerBeadID != "fe-2" {
+		t.Errorf("trigger after controller clear = %q, want fe-2 kept", got.TriggerBeadID)
+	}
 	meta := f.sessionMetadata(t)
-	if v := meta[beadmeta.TriggerBeadIDMetadataKey]; v != "fe-1" {
-		t.Errorf("trigger = %q, want fe-1 kept for a lane mid-ticket", v)
+	if v := meta[beadmeta.TriggerBeadIDMetadataKey]; v != "fe-2" {
+		t.Errorf("durable trigger = %q, want fe-2 kept", v)
 	}
-	if v := meta[beadmeta.CurrentClaimBeadIDMetadataKey]; v != "fe-1" {
-		t.Errorf("current claim = %q, want fe-1 kept", v)
-	}
-	if !strings.Contains(f.stderr.String(), "fe-1") {
-		t.Errorf("stderr = %q, want a note that the session still holds fe-1", f.stderr.String())
+	if v := meta[beadmeta.TriggerBeadStoreRefMetadataKey]; v != "rig:frontend" {
+		t.Errorf("durable trigger store ref = %q, want rig:frontend kept", v)
 	}
 }
 

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -42,13 +43,34 @@ func sessionTriggerTargetParked(target beads.Bead) bool {
 		(target.IsBlocked != nil && *target.IsBlocked)
 }
 
+// sessionTriggerTargetClaimedElsewhere reports whether bead's live claim names
+// someone other than the session info describes. The assignee is the claim,
+// whether gc hook --claim or a hand claim (bd update --claim) wrote it, and it
+// is this session's own when it is one of the identities the session answers
+// to (session.AssigneeIdentities) or the agent it runs. gc.session_id is only
+// consulted for an in_progress bead with no assignee: it is a durable
+// back-reference that a reopen or an orphan release leaves behind, so on an
+// unclaimed bead it names a past claimant, not a present one.
+func sessionTriggerTargetClaimedElsewhere(bead beads.Bead, info session.Info) bool {
+	claimant := strings.TrimSpace(bead.Assignee)
+	if claimant == "" && bead.Status == "in_progress" {
+		claimant = strings.TrimSpace(bead.Metadata[beadmeta.SessionIDMetadataKey])
+	}
+	if claimant == "" {
+		return false
+	}
+	own := append(session.AssigneeIdentities(info), strings.TrimSpace(info.Template), strings.TrimSpace(info.AgentName))
+	return !slices.Contains(own, claimant)
+}
+
 // sessionTriggerStale reads info's trigger target from target and reports
 // whether the stamp is stale: the bead is gone, parked (closed or blocked), or
-// claimed by a different session (its gc.session_id names another session --
-// the work was handed to someone else). An open bead with no claim is not
-// stale: a trigger stamped before the claim looks exactly like that. A read
-// that fails for any reason other than not-found reports not stale, so an
-// unreadable target keeps its stamp.
+// claimed by someone else (sessionTriggerTargetClaimedElsewhere -- the work was
+// handed over). An open, unassigned bead is not stale, whatever session last
+// claimed it: a trigger stamped before the claim, or aimed by sling --reassign
+// at reopened work, looks exactly like that. A read that fails for any reason
+// other than not-found reports not stale, so an unreadable target keeps its
+// stamp.
 func sessionTriggerStale(target beads.Store, info session.Info) bool {
 	triggerID := strings.TrimSpace(info.TriggerBeadID)
 	if triggerID == "" || target == nil {
@@ -61,11 +83,7 @@ func sessionTriggerStale(target beads.Store, info session.Info) bool {
 	if err != nil {
 		return false
 	}
-	if sessionTriggerTargetParked(bead) {
-		return true
-	}
-	owner := strings.TrimSpace(bead.Metadata[beadmeta.SessionIDMetadataKey])
-	return owner != "" && owner != strings.TrimSpace(info.ID)
+	return sessionTriggerTargetParked(bead) || sessionTriggerTargetClaimedElsewhere(bead, info)
 }
 
 // sessionTriggerClearPatch is the write that drops a stale trigger: the

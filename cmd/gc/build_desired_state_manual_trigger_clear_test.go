@@ -171,26 +171,43 @@ func TestBuildDesiredState_ManualSessionClearsAbsentRigTrigger(t *testing.T) {
 }
 
 // TestBuildDesiredState_ManualSessionClearsRigTriggerClaimedByAnotherSession:
-// a ticket handed to another session (its gc.session_id names someone else)
-// no longer belongs to this lane, so the lane's worktree must not be re-aimed
-// at it.
+// a ticket another session or a person now holds no longer belongs to this
+// lane, so the lane's worktree must not be re-aimed at it. A hand claim
+// (bd update --claim) stamps no gc.session_id; its assignee is the claim.
 func TestBuildDesiredState_ManualSessionClearsRigTriggerClaimedByAnotherSession(t *testing.T) {
-	f := newManualTriggerFixture(t,
-		beads.Bead{
-			ID: "fe-1", Title: "handed-over ticket", Type: "task", Status: "in_progress",
-			Assignee: "other-session",
-			Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "other-session"},
+	for _, tc := range []struct {
+		name    string
+		trigger beads.Bead
+	}{
+		{
+			name: "claimed by another session",
+			trigger: beads.Bead{
+				ID: "fe-1", Title: "handed-over ticket", Type: "task", Status: "in_progress",
+				Assignee: "other-session",
+				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "other-session"},
+			},
 		},
-		rigTriggerStamp("fe-1"))
+		{
+			name: "claimed by hand without a session stamp",
+			trigger: beads.Bead{
+				ID: "fe-1", Title: "hand-claimed ticket", Type: "task", Status: "in_progress",
+				Assignee: "hand-claimer",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newManualTriggerFixture(t, tc.trigger, rigTriggerStamp("fe-1"))
 
-	f.build(t, map[string]beads.Store{"frontend": f.rigStore})
+			f.build(t, map[string]beads.Store{"frontend": f.rigStore})
 
-	meta := f.sessionMetadata(t)
-	if v := meta[beadmeta.TriggerBeadIDMetadataKey]; v != "" {
-		t.Errorf("durable trigger = %q, want cleared for a ticket another session claimed", v)
-	}
-	if v := meta[beadmeta.CurrentClaimBeadIDMetadataKey]; v != "" {
-		t.Errorf("durable current claim = %q, want cleared with the trigger it matched", v)
+			meta := f.sessionMetadata(t)
+			if v := meta[beadmeta.TriggerBeadIDMetadataKey]; v != "" {
+				t.Errorf("durable trigger = %q, want cleared for a ticket someone else claimed", v)
+			}
+			if v := meta[beadmeta.CurrentClaimBeadIDMetadataKey]; v != "" {
+				t.Errorf("durable current claim = %q, want cleared with the trigger it matched", v)
+			}
+		})
 	}
 }
 
@@ -215,6 +232,20 @@ func TestBuildDesiredState_ManualSessionKeepsOwnOpenRigTrigger(t *testing.T) {
 				return beads.Bead{
 					ID: "fe-1", Title: "next ticket", Type: "task", Status: "open",
 					Metadata: map[string]string{"gc.routed_to": manualTriggerTemplate},
+				}
+			},
+		},
+		{
+			// A reopened or released ticket keeps the gc.session_id of the
+			// session that last claimed it; that past claim is not a live one.
+			name: "reopened after another session's claim",
+			trigger: func(string) beads.Bead {
+				return beads.Bead{
+					ID: "fe-1", Title: "reopened ticket", Type: "task", Status: "open",
+					Metadata: map[string]string{
+						"gc.routed_to":                manualTriggerTemplate,
+						beadmeta.SessionIDMetadataKey: "ss-old",
+					},
 				}
 			},
 		},
