@@ -499,6 +499,125 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("sling blocked assigned asleep held and json switch off", func(t *testing.T) {
+		cityDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runner := newFakeRunner()
+		sp := runtime.NewFake()
+		a := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "switch-off-city"},
+			Agents:    []config.Agent{a},
+		}
+		rec := events.NewFake()
+		asleepSess := makeDispatchSessionBead("sess-off", "worker", "asleep", map[string]string{
+			"sleep_reason": "drained",
+		})
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{
+				ID:     "t-201",
+				Title:  "blocked task",
+				Type:   "task",
+				Status: "open",
+				Dependencies: []beads.Dep{
+					{IssueID: "t-201", DependsOnID: "t-blk", Type: "blocks"},
+				},
+			},
+			{ID: "t-blk", Title: "open blocker", Type: "task", Status: "open"},
+			{ID: "t-202", Title: "assigned task", Type: "task", Status: "open", Assignee: "mayor"},
+			asleepSess,
+		}, nil)
+		deps, stdout, stderr := testDeps(cfg, sp, runner.run)
+		deps.CityPath = cityDir
+		deps.Events = rec
+		deps.Store = store
+
+		code := doSling(testOpts(a, "t-201"), deps, store, stdout, stderr)
+		if code != 0 {
+			t.Fatalf("switch-off blocked doSling exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if got, want := stdout.String(), "Auto-convoy gc-1\nSlung t-201 → worker\n"; got != want {
+			t.Fatalf("switch-off blocked doSling stdout = %q, want %q", got, want)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		var jsonOut bytes.Buffer
+		code = doSlingBatchWithJSON(testOpts(a, "t-202"), deps, store, true, stdout, &jsonOut, stderr)
+		if code != 0 {
+			t.Fatalf("switch-off json doSlingBatchWithJSON exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if strings.Contains(jsonOut.String(), `"claim"`) {
+			t.Fatalf("switch-off json output gained claim field: %s", jsonOut.String())
+		}
+		sessAfter, err := store.Get("sess-off")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sessAfter.Metadata["wake_request"] != "" {
+			t.Fatalf("switch-off sling wrote wake_request=%q", sessAfter.Metadata["wake_request"])
+		}
+		assertNoDispatchArtifacts(t, cityDir, store, rec)
+	})
+
+	t.Run("bd reopen of routed ticket switch off", func(t *testing.T) {
+		disableManagedDoltRecoveryForTest(t)
+		cityDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(cityDir, ".beads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		setCwd(t, cityDir)
+		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeBuiltinImportsFixture(t, cityDir, "core", "bd")
+		binDir := t.TempDir()
+		stubBd := filepath.Join(binDir, "bd")
+		script := `#!/bin/sh
+if [ "$1" = "show" ]; then
+  case "$*" in
+    *t-routed*)
+      echo '[{"id":"t-routed","title":"routed","status":"open","issue_type":"task","metadata":{"gc.routed_to":"rig/worker-a"}}]'
+      exit 0
+      ;;
+  esac
+  exit 1
+fi
+echo "bd:$*"
+`
+		if err := os.WriteFile(stubBd, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GC_CITY", cityDir)
+		t.Setenv("GC_CITY_PATH", cityDir)
+		t.Setenv("GC_WORK_RECORD_ENFORCE", "")
+
+		origCityFlag := cityFlag
+		origRigFlag := rigFlag
+		cityFlag = cityDir
+		rigFlag = ""
+		t.Cleanup(func() {
+			cityFlag = origCityFlag
+			rigFlag = origRigFlag
+		})
+
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"reopen", "t-routed"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("doBd(reopen t-routed) exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if got, want := stdout.String(), "bd:reopen t-routed\n"; got != want {
+			t.Fatalf("doBd(reopen t-routed) stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("doBd(reopen t-routed) stderr = %q, want empty", stderr.String())
+		}
+		assertNoDispatchArtifacts(t, cityDir, nil, nil)
+	})
 }
 
 type dispatchDoctorCountingStore struct {

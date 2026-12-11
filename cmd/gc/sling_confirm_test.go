@@ -1,0 +1,1134 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// stubSlingPoke replaces slingPokeController for the duration of a test.
+func stubSlingPoke(t *testing.T, fn func(string) error) {
+	t.Helper()
+	orig := slingPokeController
+	slingPokeController = fn
+	t.Cleanup(func() { slingPokeController = orig })
+}
+
+// pokeHookStore wraps a beads.Store and runs an optional hook when gc.routed_to
+// is written, or on live reads after routing, so tests can simulate concurrent
+// session claims and mid-wait claim releases deterministically without sleeps.
+type slingConfirmTestStore struct {
+	*beads.MemStore
+	mu          sync.Mutex
+	onRoute     func(id string, store beads.Store)
+	onGet       func(id string, getCount int, store beads.Store)
+	routedFired map[string]bool
+	getCounts   map[string]int
+}
+
+func newSlingConfirmTestStore(seed []beads.Bead) *slingConfirmTestStore {
+	return &slingConfirmTestStore{
+		MemStore:    beads.NewMemStoreFrom(0, seed, nil),
+		routedFired: make(map[string]bool),
+		getCounts:   make(map[string]int),
+	}
+}
+
+func (s *slingConfirmTestStore) SetMetadata(id, key, value string) error {
+	if err := s.MemStore.SetMetadata(id, key, value); err != nil {
+		return err
+	}
+	if key == beadmeta.RoutedToMetadataKey {
+		s.mu.Lock()
+		fn := s.onRoute
+		already := s.routedFired[id]
+		if !already {
+			s.routedFired[id] = true
+		}
+		s.mu.Unlock()
+		if fn != nil && !already {
+			fn(id, s.MemStore)
+		}
+	}
+	return nil
+}
+
+func (s *slingConfirmTestStore) Get(id string) (beads.Bead, error) {
+	s.mu.Lock()
+	s.getCounts[id]++
+	count := s.getCounts[id]
+	fn := s.onGet
+	s.mu.Unlock()
+	if fn != nil {
+		fn(id, count, s.MemStore)
+	}
+	return s.MemStore.Get(id)
+}
+
+func slingConfirmTestConfig(claimBound string) *config.City {
+	return &config.City{
+		Workspace: config.Workspace{Name: "confirm-city"},
+		Dispatch: config.DispatchConfig{
+			Confirm:    config.DispatchConfirmOn,
+			ClaimBound: claimBound,
+		},
+		Agents: []config.Agent{
+			{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)},
+			{Name: "worker-b", Dir: "rig", MaxActiveSessions: intPtr(1)},
+			{Name: "worker-c", Dir: "rig", MaxActiveSessions: intPtr(1)},
+			{Name: "worker-d", Dir: "rig", MaxActiveSessions: intPtr(1)},
+			{Name: "worker-e", Dir: "rig", MaxActiveSessions: intPtr(1)},
+			{Name: "worker-f", Dir: "rig", MaxActiveSessions: intPtr(1)},
+			{Name: "pool-w", Dir: "rig", MaxActiveSessions: intPtr(2)},
+		},
+	}
+}
+
+func makeSlingConfirmDeps(t *testing.T, cfg *config.City, store beads.Store) (slingDeps, *bytes.Buffer, *bytes.Buffer) {
+	t.Helper()
+	cityDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runner := newFakeRunner()
+	sp := runtime.NewFake()
+	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
+	deps.CityPath = cityDir
+	deps.Store = store
+	return deps, stdout, stderr
+}
+
+func TestSlingConfirmOverExplainFixtures(t *testing.T) {
+	now := time.Now().UTC()
+	heldUntil := now.Add(45 * time.Minute).Format(time.RFC3339)
+	nextTry := now.Add(15 * time.Minute).Format(time.RFC3339)
+	busySince := time.Date(2026, 12, 9, 4, 2, 0, 0, time.UTC)
+	startedAgo := now.Add(-150 * time.Second).Format(time.RFC3339)
+
+	type fixtureCase struct {
+		name           string
+		target         config.Agent
+		bead           beads.Bead
+		extraBeads     []beads.Bead
+		sessions       []beads.Bead
+		reassign       bool
+		force          bool
+		pokeErr        error
+		onRoute        func(id string, st beads.Store)
+		onWakeClaim    string // session ID that claims ticket after wake_request=explicit is written
+		wantExit       int
+		wantLineSubstr []string
+		checkStore     func(t *testing.T, st beads.Store)
+	}
+
+	cfg := slingConfirmTestConfig("35ms")
+	agentByName := func(name string) config.Agent {
+		for _, a := range cfg.Agents {
+			if a.Name == name {
+				return a
+			}
+		}
+		t.Fatalf("unknown test agent %q", name)
+		return config.Agent{}
+	}
+
+	cases := []fixtureCase{
+		{
+			name:   "1_claimed",
+			target: agentByName("worker-a"),
+			bead:   beads.Bead{ID: "t-1", Title: "claim lands", Type: "task", Status: "open"},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-1", "rig/worker-a", "active", nil),
+			},
+			onRoute: func(id string, st beads.Store) {
+				status := "in_progress"
+				assignee := "sess-1"
+				_ = st.Update(id, beads.UpdateOpts{Status: &status, Assignee: &assignee})
+				_ = st.SetMetadata(id, beadmeta.SessionIDMetadataKey, "sess-1")
+				_ = st.SetMetadata("sess-1", beadmeta.CurrentClaimBeadIDMetadataKey, id)
+			},
+			wantExit:       0,
+			wantLineSubstr: []string{"claimed:", "t-1", "by sess-1", "after"},
+		},
+		{
+			name:   "2a_lane_asleep_woken_and_claimed",
+			target: agentByName("worker-a"),
+			bead:   beads.Bead{ID: "t-2a", Title: "wake and claim", Type: "task", Status: "open"},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-2a", "rig/worker-a", "asleep", map[string]string{
+					"sleep_reason": "drained",
+				}),
+			},
+			onWakeClaim:    "sess-2a",
+			wantExit:       0,
+			wantLineSubstr: []string{"claimed:", "t-2a", "by sess-2a", "the lane was asleep; wake requested"},
+		},
+		{
+			name:   "2b_lane_asleep_unclaimed",
+			target: agentByName("worker-a"),
+			bead:   beads.Bead{ID: "t-2b", Title: "asleep no claim", Type: "task", Status: "open"},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-2b", "rig/worker-a", "asleep", map[string]string{
+					"sleep_reason": "drained",
+				}),
+			},
+			wantExit:       3,
+			wantLineSubstr: []string{"not claimed after", "t-2b", "sess-2b is asleep; wake requested"},
+			checkStore: func(t *testing.T, st beads.Store) {
+				sess, err := st.Get("sess-2b")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sess.Metadata["wake_request"] != "explicit" {
+					t.Errorf("wake_request = %q, want explicit", sess.Metadata["wake_request"])
+				}
+				if sess.Metadata["sleep_reason"] != "drained" {
+					t.Errorf("sleep_reason mutated to %q, want drained", sess.Metadata["sleep_reason"])
+				}
+			},
+		},
+		{
+			name:   "3_lane_held",
+			target: agentByName("worker-b"),
+			bead:   beads.Bead{ID: "t-3", Title: "held lane", Type: "task", Status: "open"},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-3", "rig/worker-b", "asleep", map[string]string{
+					"held_until":   heldUntil,
+					"sleep_reason": "user-hold",
+				}),
+			},
+			wantExit:       3,
+			wantLineSubstr: []string{"queued:", "t-3", "held until", heldUntil, "user-hold"},
+			checkStore: func(t *testing.T, st beads.Store) {
+				sess, err := st.Get("sess-3")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sess.Metadata["held_until"] != heldUntil {
+					t.Errorf("held_until was modified: %q", sess.Metadata["held_until"])
+				}
+				if sess.Metadata["wake_request"] != "" {
+					t.Errorf("wake_request = %q, want empty for held lane", sess.Metadata["wake_request"])
+				}
+			},
+		},
+		{
+			name:   "4_lane_busy",
+			target: agentByName("worker-c"),
+			bead:   beads.Bead{ID: "t-4", Title: "busy lane", Type: "task", Status: "open"},
+			extraBeads: []beads.Bead{
+				{
+					ID:        "t-active",
+					Title:     "active ticket",
+					Type:      "task",
+					Status:    "in_progress",
+					Assignee:  "sess-4",
+					UpdatedAt: busySince,
+					Metadata: map[string]string{
+						beadmeta.RoutedToMetadataKey:  "rig/worker-c",
+						beadmeta.SessionIDMetadataKey: "sess-4",
+						"gc.claimed_at":               busySince.Format(time.RFC3339),
+					},
+				},
+			},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-4", "rig/worker-c", "active", map[string]string{
+					beadmeta.CurrentClaimBeadIDMetadataKey: "t-active",
+				}),
+			},
+			wantExit:       3,
+			wantLineSubstr: []string{"queued:", "t-4", "behind t-active", "in progress since 04:02Z"},
+		},
+		{
+			name:   "5_pool_full",
+			target: agentByName("pool-w"),
+			bead:   beads.Bead{ID: "t-5", Title: "full pool", Type: "task", Status: "open"},
+			extraBeads: []beads.Bead{
+				{
+					ID:       "t-pa",
+					Title:    "pool a",
+					Type:     "task",
+					Status:   "in_progress",
+					Assignee: "sess-5a",
+					Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "sess-5a"},
+				},
+				{
+					ID:       "t-pb",
+					Title:    "pool b",
+					Type:     "task",
+					Status:   "in_progress",
+					Assignee: "sess-5b",
+					Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "sess-5b"},
+				},
+			},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-5a", "rig/pool-w", "active", map[string]string{
+					"pool_managed":                         "true",
+					beadmeta.CurrentClaimBeadIDMetadataKey: "t-pa",
+				}),
+				makeDispatchSessionBead("sess-5b", "rig/pool-w", "active", map[string]string{
+					"pool_managed":                         "true",
+					beadmeta.CurrentClaimBeadIDMetadataKey: "t-pb",
+				}),
+			},
+			wantExit:       3,
+			wantLineSubstr: []string{"queued:", "t-5", "in rig/pool-w", "2 of 2 sessions hold tickets", "t-pa", "t-pb"},
+		},
+		{
+			name:   "7a_not_ready_blocked_dep",
+			target: agentByName("worker-a"),
+			bead: beads.Bead{
+				ID:     "t-7a",
+				Title:  "blocked ticket",
+				Type:   "task",
+				Status: "open",
+				Dependencies: []beads.Dep{
+					{IssueID: "t-7a", DependsOnID: "t-dep", Type: "blocks"},
+				},
+			},
+			extraBeads: []beads.Bead{
+				{
+					ID:     "t-dep",
+					Title:  "failed blocker",
+					Type:   "task",
+					Status: "closed",
+					Metadata: map[string]string{
+						beadmeta.OutcomeMetadataKey: "fail",
+					},
+				},
+			},
+			wantExit:       2,
+			wantLineSubstr: []string{"not slung:", "t-7a is blocked by t-dep (closed, failed)"},
+			checkStore: func(t *testing.T, st beads.Store) {
+				b, err := st.Get("t-7a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if b.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+					t.Errorf("blocked ticket got routed to %q", b.Metadata[beadmeta.RoutedToMetadataKey])
+				}
+			},
+		},
+		{
+			name:           "7b_not_ready_deferred",
+			target:         agentByName("worker-a"),
+			bead:           beads.Bead{ID: "t-7b", Title: "deferred ticket", Type: "task", Status: "deferred"},
+			wantExit:       2,
+			wantLineSubstr: []string{"not slung:", "t-7b", "deferred"},
+		},
+		{
+			name:           "7c_not_ready_hold_label",
+			target:         agentByName("worker-a"),
+			bead:           beads.Bead{ID: "t-7c", Title: "held label ticket", Type: "task", Status: "open", Labels: []string{beadmeta.HoldMayorLabel}},
+			wantExit:       2,
+			wantLineSubstr: []string{"not slung:", "t-7c", beadmeta.HoldMayorLabel},
+		},
+		{
+			name:   "7d_not_ready_blocked_force_routes",
+			target: agentByName("worker-a"),
+			force:  true,
+			bead: beads.Bead{
+				ID:     "t-7d",
+				Title:  "forced blocked ticket",
+				Type:   "task",
+				Status: "open",
+				Dependencies: []beads.Dep{
+					{IssueID: "t-7d", DependsOnID: "t-dep", Type: "blocks"},
+				},
+			},
+			extraBeads: []beads.Bead{
+				{ID: "t-dep", Title: "open blocker", Type: "task", Status: "open"},
+			},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-7d", "rig/worker-a", "active", nil),
+			},
+			onRoute: func(id string, st beads.Store) {
+				status := "in_progress"
+				assignee := "sess-7d"
+				_ = st.Update(id, beads.UpdateOpts{Status: &status, Assignee: &assignee})
+				_ = st.SetMetadata(id, beadmeta.SessionIDMetadataKey, "sess-7d")
+				_ = st.SetMetadata("sess-7d", beadmeta.CurrentClaimBeadIDMetadataKey, id)
+			},
+			wantExit:       0,
+			wantLineSubstr: []string{"claimed:", "t-7d", "by sess-7d"},
+		},
+		{
+			name:           "8_assigned_to_holder_fixed_lane",
+			target:         agentByName("worker-a"),
+			bead:           beads.Bead{ID: "t-8", Title: "assigned ticket", Type: "task", Status: "open", Assignee: "mayor"},
+			wantExit:       2,
+			wantLineSubstr: []string{"not slung:", "t-8 is assigned to mayor; pass --reassign"},
+		},
+		{
+			name:     "9_already_routed_assignee_cleared_and_woken",
+			target:   agentByName("worker-a"),
+			reassign: true,
+			bead: beads.Bead{
+				ID:       "t-9",
+				Title:    "already routed ticket",
+				Type:     "task",
+				Status:   "open",
+				Assignee: "mayor",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-a",
+				},
+			},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-9", "rig/worker-a", "asleep", map[string]string{
+					"sleep_reason": "drained",
+				}),
+			},
+			wantExit:       3,
+			wantLineSubstr: []string{"already routed", "assignee cleared", "lane asleep", "wake requested"},
+			checkStore: func(t *testing.T, st beads.Store) {
+				b, err := st.Get("t-9")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if b.Assignee != "" {
+					t.Errorf("assignee not cleared: %q", b.Assignee)
+				}
+				sess, err := st.Get("sess-9")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sess.Metadata["wake_request"] != "explicit" {
+					t.Errorf("wake_request = %q, want explicit", sess.Metadata["wake_request"])
+				}
+			},
+		},
+		{
+			name:     "9b_already_routed_claimed_during_wait",
+			target:   agentByName("worker-a"),
+			reassign: true,
+			bead: beads.Bead{
+				ID:       "t-9b",
+				Title:    "already routed claimed",
+				Type:     "task",
+				Status:   "open",
+				Assignee: "mayor",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-a",
+				},
+			},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-9b", "rig/worker-a", "asleep", map[string]string{
+					"sleep_reason": "drained",
+				}),
+			},
+			onWakeClaim:    "sess-9b",
+			wantExit:       0,
+			wantLineSubstr: []string{"claimed:", "t-9b", "by sess-9b", "the lane was asleep; wake requested"},
+		},
+		{
+			name:   "10_workspace_bound",
+			target: agentByName("worker-d"),
+			bead:   beads.Bead{ID: "t-10", Title: "workspace bound", Type: "task", Status: "open"},
+			extraBeads: []beads.Bead{
+				{ID: "t-old", Title: "old closed", Type: "task", Status: "closed"},
+			},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-10", "rig/worker-d", "drained", map[string]string{
+					beadmeta.CurrentClaimBeadIDMetadataKey: "t-old",
+				}),
+			},
+			wantExit:       3,
+			wantLineSubstr: []string{"not claimed:", "sess-10 is bound to t-old (closed) and drains at each wake"},
+			checkStore: func(t *testing.T, st beads.Store) {
+				sess, err := st.Get("sess-10")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if sess.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey] != "t-old" {
+					t.Errorf("stale session binding was altered: %q", sess.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey])
+				}
+				if sess.Metadata["wake_request"] != "" {
+					t.Errorf("workspace_bound session should not get wake_request, got %q", sess.Metadata["wake_request"])
+				}
+			},
+		},
+		{
+			name:   "11_session_started_no_claim",
+			target: agentByName("worker-e"),
+			bead:   beads.Bead{ID: "t-11", Title: "idle session", Type: "task", Status: "open"},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-11", "rig/worker-e", "active", map[string]string{
+					"awake_started_at": startedAgo,
+				}),
+			},
+			wantExit:       3,
+			wantLineSubstr: []string{"not claimed after", "sess-11 started", "has not run its claim"},
+		},
+		{
+			name:   "12_start_failed",
+			target: agentByName("worker-f"),
+			bead: beads.Bead{
+				ID:     "t-12",
+				Title:  "start failed",
+				Type:   "task",
+				Status: "open",
+				Metadata: map[string]string{
+					beadmeta.StartFailuresMetadataKey:     "2",
+					beadmeta.StartFailureMetadataKey:      "spawn exited 1",
+					beadmeta.StartBackoffUntilMetadataKey: nextTry,
+				},
+			},
+			wantExit:       3,
+			wantLineSubstr: []string{"not claimed:", "start failed twice:", "spawn exited 1", "next try " + nextTry},
+		},
+		{
+			name:           "13_controller_unreachable",
+			target:         agentByName("worker-a"),
+			bead:           beads.Bead{ID: "t-13", Title: "controller down", Type: "task", Status: "open"},
+			pokeErr:        errors.New("connection refused"),
+			wantExit:       3,
+			wantLineSubstr: []string{"routed; the controller did not answer the poke: connection refused"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stubSlingPoke(t, func(string) error { return tc.pokeErr })
+
+			all := append([]beads.Bead{tc.bead}, tc.extraBeads...)
+			all = append(all, tc.sessions...)
+			store := newSlingConfirmTestStore(all)
+			store.onRoute = tc.onRoute
+			if tc.onWakeClaim != "" {
+				sessID := tc.onWakeClaim
+				beadID := tc.bead.ID
+				store.onGet = func(id string, _ int, st beads.Store) {
+					if id != beadID {
+						return
+					}
+					sb, err := st.Get(sessID)
+					if err != nil || sb.Metadata["wake_request"] != "explicit" {
+						return
+					}
+					_ = st.SetMetadata(sessID, "state", "active")
+					_ = st.SetMetadata(sessID, beadmeta.CurrentClaimBeadIDMetadataKey, beadID)
+					status := "in_progress"
+					assignee := sessID
+					_ = st.Update(beadID, beads.UpdateOpts{Status: &status, Assignee: &assignee})
+					_ = st.SetMetadata(beadID, beadmeta.SessionIDMetadataKey, sessID)
+				}
+			}
+
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+			opts := testOpts(tc.target, tc.bead.ID)
+			opts.Reassign = tc.reassign
+			opts.Force = tc.force
+
+			code := doSling(opts, deps, store, stdout, stderr)
+			if code != tc.wantExit {
+				t.Fatalf("doSling exit = %d, want %d; stdout=%q stderr=%q", code, tc.wantExit, stdout.String(), stderr.String())
+			}
+			line := strings.TrimSpace(stdout.String())
+			for _, sub := range tc.wantLineSubstr {
+				if !strings.Contains(line, sub) {
+					t.Errorf("stdout line = %q, missing %q", line, sub)
+				}
+			}
+			if tc.checkStore != nil {
+				tc.checkStore(t, store.MemStore)
+			}
+		})
+	}
+}
+
+func TestSlingConfirmClaimSemantics(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := slingConfirmTestConfig("40ms")
+	target := cfg.Agents[0]
+
+	t.Run("reopened_after_old_claim_not_claimed_until_live_session_holds_it", func(t *testing.T) {
+		oldClaimedAt := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+		reopened := beads.Bead{
+			ID:     "t-reopen",
+			Title:  "reopened ticket",
+			Type:   "task",
+			Status: "open",
+			Metadata: map[string]string{
+				beadmeta.SessionIDMetadataKey: "sess-old",
+				beadmeta.ClaimedAtMetadataKey: oldClaimedAt,
+			},
+		}
+		sessOld := makeDispatchSessionBead("sess-old", "rig/worker-a", "closed", map[string]string{
+			beadmeta.CurrentClaimBeadIDMetadataKey: "t-reopen",
+		})
+		sessNew := makeDispatchSessionBead("sess-new", "rig/worker-a", "active", nil)
+
+		// Without a new live claim, must NOT report "claimed after 0 s".
+		store1 := newSlingConfirmTestStore([]beads.Bead{reopened, sessOld, sessNew})
+		deps1, stdout1, stderr1 := makeSlingConfirmDeps(t, cfg, store1)
+		code1 := doSling(testOpts(target, "t-reopen"), deps1, store1, stdout1, stderr1)
+		if code1 != 3 {
+			t.Fatalf("unclaimed reopened exit = %d, want 3; stdout=%q stderr=%q", code1, stdout1.String(), stderr1.String())
+		}
+		if strings.Contains(stdout1.String(), "claimed:") {
+			t.Fatalf("reopened ticket falsely reported claimed from stale metadata: %q", stdout1.String())
+		}
+
+		// When live sess-new claims it mid-wait, it reports claimed by sess-new.
+		store2 := newSlingConfirmTestStore([]beads.Bead{reopened, sessOld, sessNew})
+		var polls int
+		store2.onGet = func(id string, _ int, st beads.Store) {
+			if id != "t-reopen" {
+				return
+			}
+			b, err := st.Get(id)
+			if err != nil || b.Metadata[beadmeta.RoutedToMetadataKey] == "" {
+				return
+			}
+			polls++
+			if polls == 2 {
+				status := "in_progress"
+				assignee := "sess-new"
+				_ = st.Update(id, beads.UpdateOpts{Status: &status, Assignee: &assignee})
+				_ = st.SetMetadata(id, beadmeta.SessionIDMetadataKey, "sess-new")
+				_ = st.SetMetadata("sess-new", beadmeta.CurrentClaimBeadIDMetadataKey, id)
+			}
+		}
+		deps2, stdout2, stderr2 := makeSlingConfirmDeps(t, cfg, store2)
+		code2 := doSling(testOpts(target, "t-reopen"), deps2, store2, stdout2, stderr2)
+		if code2 != 0 {
+			t.Fatalf("claimed reopened exit = %d, want 0; stdout=%q stderr=%q", code2, stdout2.String(), stderr2.String())
+		}
+		if !strings.Contains(stdout2.String(), "claimed: t-reopen by sess-new") {
+			t.Fatalf("stdout = %q, want claimed by sess-new", stdout2.String())
+		}
+	})
+
+	t.Run("claim_released_inside_wait_is_not_claimed", func(t *testing.T) {
+		ticket := beads.Bead{ID: "t-rel", Title: "released inside wait", Type: "task", Status: "open"}
+		sess := makeDispatchSessionBead("sess-rel", "rig/worker-a", "active", nil)
+
+		// Session claims AND releases back to open right after route (leaving fresh
+		// gc.claimed_at and gc.session_id, but status=open and empty current_claim_bead_id).
+		store := newSlingConfirmTestStore([]beads.Bead{ticket, sess})
+		store.onRoute = func(id string, st beads.Store) {
+			_ = st.SetMetadata(id, beadmeta.ClaimedAtMetadataKey, time.Now().UTC().Format(time.RFC3339))
+			_ = st.SetMetadata(id, beadmeta.SessionIDMetadataKey, "sess-rel")
+			openStatus := "open"
+			empty := ""
+			_ = st.Update(id, beads.UpdateOpts{Status: &openStatus, Assignee: &empty})
+			_ = st.SetMetadata("sess-rel", beadmeta.CurrentClaimBeadIDMetadataKey, "")
+		}
+		deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+		code := doSling(testOpts(target, "t-rel"), deps, store, stdout, stderr)
+		if code != 3 {
+			t.Fatalf("released-in-wait exit = %d, want 3; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if strings.Contains(stdout.String(), "claimed:") {
+			t.Fatalf("released ticket must not report claimed: %q", stdout.String())
+		}
+
+		// Even if work bead stays in_progress with gc.session_id=sess-rel, if
+		// sess-rel's own row no longer names the ticket (released), it is NOT claimed.
+		store2 := newSlingConfirmTestStore([]beads.Bead{ticket, sess})
+		store2.onRoute = func(id string, st beads.Store) {
+			inProg := "in_progress"
+			assignee := "sess-rel"
+			_ = st.Update(id, beads.UpdateOpts{Status: &inProg, Assignee: &assignee})
+			_ = st.SetMetadata(id, beadmeta.SessionIDMetadataKey, "sess-rel")
+			_ = st.SetMetadata("sess-rel", beadmeta.CurrentClaimBeadIDMetadataKey, "")
+		}
+		deps2, stdout2, stderr2 := makeSlingConfirmDeps(t, cfg, store2)
+		code2 := doSling(testOpts(target, "t-rel"), deps2, store2, stdout2, stderr2)
+		if code2 != 3 {
+			t.Fatalf("session-row-released exit = %d, want 3; stdout=%q stderr=%q", code2, stdout2.String(), stderr2.String())
+		}
+		if strings.Contains(stdout2.String(), "claimed:") {
+			t.Fatalf("session whose own row released claim must not report claimed: %q", stdout2.String())
+		}
+	})
+
+	t.Run("held_quarantined_suspended_waiting_lanes_lift_no_hold_and_record_no_wake", func(t *testing.T) {
+		future := time.Now().UTC().Add(30 * time.Minute).Format(time.RFC3339)
+		subcases := []struct {
+			name    string
+			state   string
+			meta    map[string]string
+			wantSub []string
+		}{
+			{
+				name:    "held",
+				state:   "asleep",
+				meta:    map[string]string{"held_until": future, "sleep_reason": "user-hold"},
+				wantSub: []string{"queued:", "held until", future, "user-hold"},
+			},
+			{
+				name:    "quarantined",
+				state:   "asleep",
+				meta:    map[string]string{"quarantined_until": future, "sleep_reason": "quarantine"},
+				wantSub: []string{"queued:", future, "quarantine"},
+			},
+			{
+				name:    "wait_hold",
+				state:   "asleep",
+				meta:    map[string]string{"wait_hold": "true", "sleep_reason": "wait-hold"},
+				wantSub: []string{"queued:", "wait-hold"},
+			},
+			{
+				name:    "suspended",
+				state:   "suspended",
+				meta:    map[string]string{"suspended_at": "2026-12-09T09:00:00Z"},
+				wantSub: []string{"queued:", "suspended"},
+			},
+		}
+
+		for _, sc := range subcases {
+			t.Run(sc.name, func(t *testing.T) {
+				ticket := beads.Bead{ID: "t-h-" + sc.name, Title: "held test", Type: "task", Status: "open"}
+				sess := makeDispatchSessionBead("sess-h-"+sc.name, "rig/worker-a", sc.state, sc.meta)
+				store := newSlingConfirmTestStore([]beads.Bead{ticket, sess})
+				deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+
+				code := doSling(testOpts(target, ticket.ID), deps, store, stdout, stderr)
+				if code != 3 {
+					t.Fatalf("exit = %d, want 3; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+				}
+				for _, sub := range sc.wantSub {
+					if !strings.Contains(stdout.String(), sub) {
+						t.Errorf("stdout = %q, missing %q", stdout.String(), sub)
+					}
+				}
+				afterSess, err := store.Get(sess.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if afterSess.Metadata["wake_request"] != "" {
+					t.Errorf("wake_request = %q, want empty", afterSess.Metadata["wake_request"])
+				}
+				for k, want := range sc.meta {
+					if got := afterSess.Metadata[k]; got != want {
+						t.Errorf("session metadata %q changed from %q to %q", k, want, got)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestSlingConfirmNotSlungNoWaitWorkflowAndJSON(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+
+	t.Run("not_slung_writes_no_route_convoy_or_stamp", func(t *testing.T) {
+		cfg := slingConfirmTestConfig("35ms")
+		target := cfg.Agents[0]
+		blocked := beads.Bead{
+			ID:     "t-ns-1",
+			Title:  "blocked",
+			Type:   "task",
+			Status: "open",
+			Dependencies: []beads.Dep{
+				{IssueID: "t-ns-1", DependsOnID: "t-blk", Type: "blocks"},
+			},
+		}
+		blocker := beads.Bead{ID: "t-blk", Title: "open blocker", Type: "task", Status: "open"}
+		assigned := beads.Bead{ID: "t-ns-2", Title: "held by mayor", Type: "task", Status: "open", Assignee: "mayor"}
+
+		for _, id := range []string{"t-ns-1", "t-ns-2"} {
+			store := newSlingConfirmTestStore([]beads.Bead{blocked, blocker, assigned})
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+			opts := testOpts(target, id)
+			opts.NoConvoy = false // verify auto-convoy is NOT created
+
+			code := doSlingBatchWithJSON(opts, deps, store, false, stdout, stdout, stderr)
+			if code != 2 {
+				t.Fatalf("sling(%s) exit = %d, want 2; stdout=%q stderr=%q", id, code, stdout.String(), stderr.String())
+			}
+			b, err := store.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{beadmeta.RoutedToMetadataKey, dispatchAtMetadataKey, dispatchByMetadataKey} {
+				if v := b.Metadata[key]; v != "" {
+					t.Errorf("%s gained %s=%q on not-slung refusal", id, key, v)
+				}
+			}
+			all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range all {
+				if row.Type == "convoy" {
+					t.Errorf("unexpected convoy %s created on not-slung refusal", row.ID)
+				}
+			}
+		}
+	})
+
+	t.Run("no_wait_flag_and_remote_help", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		cmd := newSlingCmd(&out, &errBuf)
+		if cmd.Flags().Lookup("wait") == nil {
+			t.Fatal("gc sling missing --wait flag")
+		}
+		noWaitFlag := cmd.Flags().Lookup("no-wait")
+		if noWaitFlag == nil {
+			t.Fatal("gc sling missing --no-wait flag")
+		}
+		if !strings.Contains(strings.ToLower(noWaitFlag.Usage), "remote") {
+			t.Errorf("--no-wait help should note remote path prints far city's answer as today, got %q", noWaitFlag.Usage)
+		}
+
+		// End-to-end --no-wait on a city with a 3m claim_bound must return at once with exit 0.
+		cityDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cityToml := `[workspace]
+name = "nowait-city"
+
+[beads]
+provider = "file"
+
+[dispatch]
+confirm = "on"
+claim_bound = "3m"
+
+[[agent]]
+name = "worker"
+max_active_sessions = 1
+`
+		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityToml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		store, err := openStoreAtForCity(cityDir, cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ticket, err := store.Create(beads.Bead{Title: "nowait task", Type: "task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess, err := store.Create(beads.Bead{
+			Title:  "asleep worker",
+			Type:   "session",
+			Labels: []string{"gc:session"},
+			Metadata: map[string]string{
+				"template":     "worker",
+				"alias":        "worker",
+				"agent_name":   "worker",
+				"state":        "asleep",
+				"sleep_reason": "drained",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(cityDir)
+		t.Setenv("GC_CITY_PATH", cityDir)
+		t.Setenv("GC_CITY", cityDir)
+		origCityFlag := cityFlag
+		cityFlag = cityDir
+		t.Cleanup(func() { cityFlag = origCityFlag })
+
+		var runOut, runErr bytes.Buffer
+		runCmd := newSlingCmd(&runOut, &runErr)
+		runCmd.SetArgs([]string{"--no-wait", "worker", ticket.ID})
+		start := time.Now()
+		err = runCmd.Execute()
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("gc sling --no-wait returned error %v (code %d); stdout=%q stderr=%q", err, commandExitCode(err), runOut.String(), runErr.String())
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("--no-wait took %v, want immediate return", elapsed)
+		}
+		if !strings.Contains(runOut.String(), ticket.ID) || !strings.Contains(runOut.String(), "asleep") {
+			t.Fatalf("--no-wait stdout = %q, want explain read line naming ticket and lane state", runOut.String())
+		}
+		updatedSess, err := store.Get(sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if updatedSess.Metadata["wake_request"] != "explicit" {
+			t.Errorf("asleep session wake_request = %q, want explicit", updatedSess.Metadata["wake_request"])
+		}
+	})
+
+	t.Run("workflow_step_sling_returns_at_once_with_exit_0", func(t *testing.T) {
+		// ClaimBound is 3m, so waiting would time out; workflow-step sling must return immediately with exit 0.
+		cfg := slingConfirmTestConfig("3m")
+		target := cfg.Agents[0]
+		stepBead := beads.Bead{
+			ID:       "wf-step-1",
+			Title:    "workflow step",
+			Type:     "task",
+			Status:   "in_progress",
+			Assignee: "sess-caller",
+			Metadata: map[string]string{
+				beadmeta.RootBeadIDMetadataKey: "wf-root-1",
+				beadmeta.StepIDMetadataKey:     "dispatch-child",
+				beadmeta.SessionIDMetadataKey:  "sess-caller",
+			},
+		}
+		callerSess := makeDispatchSessionBead("sess-caller", "rig/worker-b", "active", map[string]string{
+			beadmeta.CurrentClaimBeadIDMetadataKey: "wf-step-1",
+		})
+		targetSess := makeDispatchSessionBead("sess-target", "rig/worker-a", "asleep", map[string]string{
+			"sleep_reason": "drained",
+		})
+		ticket := beads.Bead{ID: "t-wf", Title: "child work", Type: "task", Status: "open"}
+		store := newSlingConfirmTestStore([]beads.Bead{stepBead, callerSess, targetSess, ticket})
+		t.Setenv("GC_SESSION_ID", "sess-caller")
+
+		deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+		start := time.Now()
+		code := doSling(testOpts(target, "t-wf"), deps, store, stdout, stderr)
+		elapsed := time.Since(start)
+		if code != 0 {
+			t.Fatalf("workflow-step sling exit = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("workflow-step sling waited %v, want immediate return", elapsed)
+		}
+		if !strings.Contains(stdout.String(), "t-wf") || !strings.Contains(stdout.String(), "asleep") {
+			t.Fatalf("workflow-step sling stdout = %q, want read line", stdout.String())
+		}
+	})
+
+	t.Run("json_gains_claim_object_and_keeps_existing_fields", func(t *testing.T) {
+		cfg := slingConfirmTestConfig("35ms")
+		target := cfg.Agents[0]
+
+		// Busy lane -> routed=true, convoy_id present, exit 3, claim object populated.
+		busyWork := beads.Bead{
+			ID:       "t-busy-j",
+			Title:    "busy work",
+			Type:     "task",
+			Status:   "in_progress",
+			Assignee: "sess-j",
+			Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "sess-j"},
+		}
+		sessJ := makeDispatchSessionBead("sess-j", "rig/worker-a", "active", map[string]string{
+			beadmeta.CurrentClaimBeadIDMetadataKey: "t-busy-j",
+		})
+		ticket := beads.Bead{ID: "t-json-1", Title: "json task", Type: "task", Status: "open"}
+		store := newSlingConfirmTestStore([]beads.Bead{busyWork, sessJ, ticket})
+		deps, _, stderr := makeSlingConfirmDeps(t, cfg, store)
+		var jsonOut bytes.Buffer
+		opts := testOpts(target, "t-json-1")
+		opts.NoConvoy = false
+
+		code := doSlingBatchWithJSON(opts, deps, store, true, &bytes.Buffer{}, &jsonOut, stderr)
+		if code != 3 {
+			t.Fatalf("json queued sling exit = %d, want 3; out=%q err=%q", code, jsonOut.String(), stderr.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(jsonOut.Bytes(), &payload); err != nil {
+			t.Fatalf("invalid JSON %q: %v", jsonOut.String(), err)
+		}
+		// Existing fields keep their meaning.
+		if payload["schema_version"] != "1" {
+			t.Errorf("schema_version = %v, want 1", payload["schema_version"])
+		}
+		if payload["success"] != true {
+			t.Errorf("success = %v, want true", payload["success"])
+		}
+		if payload["target"] != "rig/worker-a" {
+			t.Errorf("target = %v, want rig/worker-a", payload["target"])
+		}
+		if payload["bead_id"] != "t-json-1" {
+			t.Errorf("bead_id = %v, want t-json-1", payload["bead_id"])
+		}
+		if payload["routed"] != true {
+			t.Errorf("routed = %v, want true", payload["routed"])
+		}
+		if payload["convoy_id"] == "" || payload["convoy_id"] == nil {
+			t.Errorf("convoy_id missing: %v", payload)
+		}
+		// New claim object has all expected fields.
+		claimObj, ok := payload["claim"].(map[string]any)
+		if !ok {
+			t.Fatalf("claim object missing or not an object: %v", payload)
+		}
+		if claimObj["state"] != "queued" {
+			t.Errorf("claim.state = %v, want queued", claimObj["state"])
+		}
+		if claimObj["session"] != "sess-j" {
+			t.Errorf("claim.session = %v, want sess-j", claimObj["session"])
+		}
+		if _, hasAfter := claimObj["after_s"]; !hasAfter {
+			t.Errorf("claim.after_s missing: %v", claimObj)
+		}
+		if claimObj["reason"] != string(dispatchReasonLaneBusy) {
+			t.Errorf("claim.reason = %v, want %s", claimObj["reason"], dispatchReasonLaneBusy)
+		}
+		if claimObj["action"] == "" || claimObj["action"] == nil {
+			t.Errorf("claim.action empty: %v", claimObj)
+		}
+		if claimObj["behind"] != "t-busy-j" {
+			t.Errorf("claim.behind = %v, want t-busy-j", claimObj["behind"])
+		}
+
+		// Not-slung JSON -> exit 2, routed=false, success=false, claim.state=not_slung.
+		assigned := beads.Bead{ID: "t-json-2", Title: "assigned", Type: "task", Status: "open", Assignee: "mayor"}
+		store2 := newSlingConfirmTestStore([]beads.Bead{assigned})
+		deps2, _, stderr2 := makeSlingConfirmDeps(t, cfg, store2)
+		var jsonOut2 bytes.Buffer
+		code2 := doSlingBatchWithJSON(testOpts(target, "t-json-2"), deps2, store2, true, &bytes.Buffer{}, &jsonOut2, stderr2)
+		if code2 != 2 {
+			t.Fatalf("json not-slung exit = %d, want 2; out=%q err=%q", code2, jsonOut2.String(), stderr2.String())
+		}
+		var payload2 map[string]any
+		if err := json.Unmarshal(jsonOut2.Bytes(), &payload2); err != nil {
+			t.Fatalf("invalid not-slung JSON %q: %v", jsonOut2.String(), err)
+		}
+		if payload2["routed"] != false || payload2["success"] != false {
+			t.Errorf("not-slung JSON routed/success = %v/%v, want false/false", payload2["routed"], payload2["success"])
+		}
+		claim2, ok := payload2["claim"].(map[string]any)
+		if !ok || claim2["state"] != "not_slung" || claim2["reason"] != string(dispatchReasonAssigned) {
+			t.Errorf("not-slung claim = %v, want state=not_slung reason=assigned", payload2["claim"])
+		}
+
+		// Claimed JSON -> exit 0, routed=true, success=true, claim.state=claimed.
+		ready := beads.Bead{ID: "t-json-3", Title: "claimed", Type: "task", Status: "open"}
+		sess3 := makeDispatchSessionBead("sess-j3", "rig/worker-a", "active", nil)
+		store3 := newSlingConfirmTestStore([]beads.Bead{ready, sess3})
+		store3.onRoute = func(id string, st beads.Store) {
+			status := "in_progress"
+			assignee := "sess-j3"
+			_ = st.Update(id, beads.UpdateOpts{Status: &status, Assignee: &assignee})
+			_ = st.SetMetadata(id, beadmeta.SessionIDMetadataKey, "sess-j3")
+			_ = st.SetMetadata("sess-j3", beadmeta.CurrentClaimBeadIDMetadataKey, id)
+		}
+		deps3, _, stderr3 := makeSlingConfirmDeps(t, cfg, store3)
+		var jsonOut3 bytes.Buffer
+		code3 := doSlingBatchWithJSON(testOpts(target, "t-json-3"), deps3, store3, true, &bytes.Buffer{}, &jsonOut3, stderr3)
+		if code3 != 0 {
+			t.Fatalf("json claimed exit = %d, want 0; out=%q err=%q", code3, jsonOut3.String(), stderr3.String())
+		}
+		var payload3 map[string]any
+		if err := json.Unmarshal(jsonOut3.Bytes(), &payload3); err != nil {
+			t.Fatalf("invalid claimed JSON %q: %v", jsonOut3.String(), err)
+		}
+		claim3, ok := payload3["claim"].(map[string]any)
+		if !ok || claim3["state"] != "claimed" || claim3["session"] != "sess-j3" || claim3["reason"] != string(dispatchReasonClaimed) {
+			t.Errorf("claimed claim = %v, want state=claimed session=sess-j3 reason=claimed", payload3["claim"])
+		}
+	})
+}
+
+func TestBdReopenRoutedTicketLine(t *testing.T) {
+	disableManagedDoltRecoveryForTest(t)
+
+	setupReopenCity := func(t *testing.T, confirmOn bool) {
+		t.Helper()
+		cityDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(cityDir, ".beads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		setCwd(t, cityDir)
+		tomlBody := "[workspace]\n"
+		if confirmOn {
+			tomlBody += "\n[dispatch]\nconfirm = \"on\"\n"
+		}
+		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(tomlBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeBuiltinImportsFixture(t, cityDir, "core", "bd")
+
+		binDir := t.TempDir()
+		stubBd := filepath.Join(binDir, "bd")
+		script := `#!/bin/sh
+if [ "$1" = "show" ]; then
+  case "$*" in
+    *t-routed*)
+      echo '[{"id":"t-routed","title":"routed work","status":"open","issue_type":"task","metadata":{"gc.routed_to":"rig/worker-a"}}]'
+      exit 0
+      ;;
+    *t-plain*)
+      echo '[{"id":"t-plain","title":"plain work","status":"open","issue_type":"task","metadata":{}}]'
+      exit 0
+      ;;
+  esac
+  exit 1
+fi
+if [ "$1" = "reopen" ] && [ "$2" = "t-fail" ]; then
+  echo "not found" >&2
+  exit 1
+fi
+echo "bd:$*"
+`
+		if err := os.WriteFile(stubBd, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GC_CITY", cityDir)
+		t.Setenv("GC_CITY_PATH", cityDir)
+		t.Setenv("GC_WORK_RECORD_ENFORCE", "")
+
+		origCityFlag := cityFlag
+		origRigFlag := rigFlag
+		cityFlag = cityDir
+		rigFlag = ""
+		t.Cleanup(func() {
+			cityFlag = origCityFlag
+			rigFlag = origRigFlag
+		})
+	}
+
+	t.Run("confirm_on_routed_ticket_prints_reopen_line", func(t *testing.T) {
+		setupReopenCity(t, true)
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"reopen", "t-routed"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("doBd exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		want := "bd:reopen t-routed\nstill routed to rig/worker-a; not dispatched: sling it\n"
+		if stdout.String() != want {
+			t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+		}
+	})
+
+	t.Run("confirm_on_unrouted_ticket_adds_no_line", func(t *testing.T) {
+		setupReopenCity(t, true)
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"reopen", "t-plain"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("doBd exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if got, want := stdout.String(), "bd:reopen t-plain\n"; got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("confirm_on_failed_reopen_adds_no_line", func(t *testing.T) {
+		setupReopenCity(t, true)
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"reopen", "t-fail"}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("doBd exit = %d, want 1", code)
+		}
+		if strings.Contains(stdout.String(), "still routed") {
+			t.Fatalf("failed reopen printed extra line: %q", stdout.String())
+		}
+	})
+
+	t.Run("confirm_off_routed_ticket_adds_no_line", func(t *testing.T) {
+		setupReopenCity(t, false)
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"reopen", "t-routed"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("doBd exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if got, want := stdout.String(), "bd:reopen t-routed\n"; got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+	})
+}

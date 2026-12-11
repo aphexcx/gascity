@@ -4960,6 +4960,7 @@ gc sling [target] <bead-or-formula-or-text> [flags]
 | `--merge` | string |  | merge strategy: direct, mr, or local |
 | `--no-convoy` | bool |  | skip auto-convoy creation |
 | `--no-formula` | bool |  | suppress default formula (route raw bead) |
+| `--no-wait` | bool |  | return immediately after routing without waiting for a claim (local dispatch only; remote cities print the far city's answer as today) |
 | `--nudge` | bool |  | nudge target after routing |
 | `--on` | string |  | attach wisp from formula to bead before routing |
 | `--owned` | bool |  | mark auto-convoy as owned (skip auto-close) |
@@ -4969,6 +4970,7 @@ gc sling [target] <bead-or-formula-or-text> [flags]
 | `--stdin` | bool |  | read bead text from stdin (first line = title, rest = description) |
 | `-t`, `--title` | string |  | wisp root bead title (with --formula or --on) |
 | `--var` | stringArray |  | variable substitution for formula (key=value, repeatable) |
+| `--wait` | bool |  | wait for a live session to claim the routed bead (local dispatch only; remote cities print the far city's answer as today) |
 
 ## gc start
 
