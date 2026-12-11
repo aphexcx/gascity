@@ -346,6 +346,7 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 		writePrimePromptWithFormat(stdout, "", "", defaultPrimePrompt, hookMode, hookFormat, suppressHookPrompt, injection.text, injection.afterDelivery)
 		return 0, nil
 	}
+	defer withDispatchLoadedConfig(cityPath, cfg)()
 	resolveRigPaths(cityPath, cfg.Rigs)
 
 	if citySuspended(cfg) {

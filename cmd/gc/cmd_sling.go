@@ -468,11 +468,14 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 
 	a, ok := resolveAgentIdentity(cfg, target, currentRigContext(cfg))
 	if !ok {
-		var groupCode int
-		if a, ok, groupCode = resolveSlingLaneGroupTarget(cfg, cityPath, cityName, target, beadOrFormula, sourceBead, isFormula, dryRun, jsonOutput, stdout, stderr); groupCode != 0 {
+		var (
+			groupCode    int
+			releaseGroup func()
+		)
+		if a, ok, groupCode, releaseGroup = resolveSlingLaneGroupTarget(cfg, cityPath, cityName, target, beadOrFormula, sourceBead, isFormula, force, dryRun, jsonOutput, stdout, stderr); groupCode != 0 {
 			return groupCode
 		}
-		defer clearSlingGroupResolution()
+		defer releaseGroup()
 	}
 	if !ok {
 		if jsonOutput {
@@ -596,7 +599,7 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 	}
 
 	code := doSlingBatchWithJSON(opts, deps, store, jsonOutput, humanStdout, stdout, stderr)
-	if code == 0 && !opts.DryRun {
+	if (code == 0 || code == 3) && !opts.DryRun {
 		printClosedPoolSessionNameWarnings(opts, deps, stderr)
 	}
 	return code
@@ -1126,6 +1129,9 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 		return 1
 	}
 	if result.DryRun {
+		if code, handled := slingGroupDryRunOutput(result, jsonOutput, humanStdout, jsonStdout, stderr); handled {
+			return code
+		}
 		if jsonOutput {
 			return writeSlingJSONResult(result, "", jsonStdout, stderr)
 		}

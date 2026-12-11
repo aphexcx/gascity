@@ -221,9 +221,17 @@ $DESC"
         BODY="$BODY
 Resolve with: gc bd gate resolve $gate_id"
 
-        # Loud-fail: record the re-nudge only on a delivered send, so an
-        # undeliverable one surfaces and retries next sweep.
+        # Loud-fail: record the re-nudge on a stored send (exit 0, or exit 4
+        # under [dispatch] confirm = "on" where the mail was stored and only
+        # the wake failed), so an undeliverable send surfaces and retries next
+        # sweep without re-sending already-stored reminders.
+        send_rc=0
         if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then
+            send_rc=0
+        else
+            send_rc=$?
+        fi
+        if [ "$send_rc" -eq 0 ] || [ "$send_rc" -eq 4 ]; then
             STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW_ISO" '.[$k] = $now')"
             write_state
             RENUDGED=$((RENUDGED + 1))

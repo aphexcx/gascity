@@ -34,14 +34,17 @@ name = "group-city"
 [[agent]]
 name = "worker-a"
 dir = "rig"
+max_active_sessions = 1
 
 [[agent]]
 name = "worker-b"
 dir = "rig"
+max_active_sessions = 1
 
 [[agent]]
 name = "worker-c"
 dir = "rig"
+max_active_sessions = 1
 
 [[lane_group]]
 name = "builders"
@@ -139,6 +142,141 @@ lanes = ["rig/worker-a"]
 		for _, wantSub := range []string{"name is required", "duplicate", "empty-lanes", "blank-entry", "collides with configured agent"} {
 			if !strings.Contains(warnings, wantSub) {
 				t.Errorf("ValidateDispatchConfig() warnings missing %q:\n%s", wantSub, warnings)
+			}
+		}
+	})
+}
+
+func TestT5Codex10IncludedLaneGroupsMerged(t *testing.T) {
+	dir := t.TempDir()
+	rootPath := filepath.Join(dir, "city.toml")
+	incPath := filepath.Join(dir, "lanes.toml")
+	extraPath := filepath.Join(dir, "extra.toml")
+
+	rootTOML := `include = ["lanes.toml"]
+
+[workspace]
+name = "group-inc"
+
+[[agent]]
+name = "worker-a"
+max_active_sessions = 1
+
+[[agent]]
+name = "worker-b"
+max_active_sessions = 1
+
+[[lane_group]]
+name = "root-group"
+lanes = ["worker-a"]
+`
+	incTOML := `[[lane_group]]
+name = "inc-group"
+lanes = ["worker-a", "worker-b"]
+`
+	extraTOML := `[[lane_group]]
+name = "extra-group"
+lanes = ["worker-b"]
+`
+	if err := os.WriteFile(rootPath, []byte(rootTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(incPath, []byte(incTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extraPath, []byte(extraTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, _, err := LoadWithIncludes(fsys.OSFS{}, rootPath, extraPath)
+	if err != nil {
+		t.Fatalf("LoadWithIncludes() error = %v", err)
+	}
+	want := []LaneGroup{
+		{Name: "root-group", Lanes: []string{"worker-a"}},
+		{Name: "inc-group", Lanes: []string{"worker-a", "worker-b"}},
+		{Name: "extra-group", Lanes: []string{"worker-b"}},
+	}
+	if !reflect.DeepEqual(cfg.LaneGroups, want) {
+		t.Fatalf("LoadWithIncludes() LaneGroups = %#v, want %#v", cfg.LaneGroups, want)
+	}
+}
+
+func TestT5Codex11Opus8LoadWithIncludesValidatesLaneGroups(t *testing.T) {
+	t.Run("surfaces all lane group warnings through LoadWithIncludes", func(t *testing.T) {
+		dir := t.TempDir()
+		rootPath := filepath.Join(dir, "city.toml")
+		raw := `[workspace]
+name = "group-warn"
+
+[[agent]]
+name = "worker-a"
+dir = "rig"
+max_active_sessions = 1
+
+[[agent]]
+name = "worker-susp"
+dir = "rig"
+max_active_sessions = 1
+suspended = true
+
+[[agent]]
+name = "pool-a"
+dir = "rig"
+max_active_sessions = 3
+
+[[lane_group]]
+name = "dup"
+lanes = ["rig/worker-a"]
+
+[[lane_group]]
+name = "dup"
+lanes = ["rig/worker-a"]
+
+[[lane_group]]
+name = "rig/worker-a"
+lanes = ["rig/worker-a"]
+
+[[lane_group]]
+name = "problems"
+lanes = ["rig/worker-a", "rig/worker-a", "rig/missing", "rig/pool-a", "rig/worker-susp"]
+`
+		if err := os.WriteFile(rootPath, []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, prov, err := LoadWithIncludes(fsys.OSFS{}, rootPath)
+		if err != nil {
+			t.Fatalf("LoadWithIncludes() error = %v", err)
+		}
+		joined := strings.Join(prov.Warnings, "\n")
+		for _, want := range []string{
+			"duplicate lane group name",
+			"collides with configured agent",
+			"duplicate lane",
+			"unknown lane",
+			"pool",
+			"suspended",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("LoadWithIncludes() prov.Warnings missing %q; got:\n%s", want, joined)
+			}
+		}
+	})
+
+	t.Run("plain city with no dispatch or lane groups emits zero dispatch warnings", func(t *testing.T) {
+		dir := t.TempDir()
+		rootPath := filepath.Join(dir, "city.toml")
+		raw := "[workspace]\nname = \"clean\"\n\n[[agent]]\nname = \"worker-a\"\nmax_active_sessions = 1\n"
+		if err := os.WriteFile(rootPath, []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, prov, err := LoadWithIncludes(fsys.OSFS{}, rootPath)
+		if err != nil {
+			t.Fatalf("LoadWithIncludes() error = %v", err)
+		}
+		for _, w := range prov.Warnings {
+			if strings.Contains(w, "dispatch") || strings.Contains(w, "lane_group") {
+				t.Errorf("unexpected dispatch/lane_group warning on clean city: %s", w)
 			}
 		}
 	})

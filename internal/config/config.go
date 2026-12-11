@@ -292,9 +292,9 @@ type City struct {
 	// Maintenance configures periodic store-maintenance loops.
 	Maintenance MaintenanceConfig `toml:"maintenance,omitempty"`
 	// Dispatch configures dispatch confirmation checks and overdue bounds.
-	Dispatch DispatchConfig `toml:"dispatch,omitempty"`
+	Dispatch DispatchConfig `toml:"dispatch,omitempty" json:"Dispatch,omitzero"`
 	// LaneGroups defines named ordered lists of lanes for group-targeted gc sling dispatch.
-	LaneGroups []LaneGroup `toml:"lane_group,omitempty"`
+	LaneGroups []LaneGroup `toml:"lane_group,omitempty" json:"LaneGroups,omitempty"`
 	// Federation names this city in a bead store it shares with other cities
 	// (see FederationConfig). Unset on a non-federated city.
 	Federation FederationConfig `toml:"federation,omitempty"`

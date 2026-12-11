@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,9 +15,13 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/runtime/tmux"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worker"
 )
+
+var errDispatchMailPasteNotDelivered = errors.New("live-only mail paste was not delivered")
 
 const (
 	// dispatchMailPasteDelay is the elapsed time after which gc dispatch tick
@@ -93,19 +98,27 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 		pasteFn = buildDefaultDispatchMailPasteFunc(opts, sessStore)
 	}
 
+	var tickErrs []error
 	for _, m := range msgs {
 		if strings.TrimSpace(m.Metadata[mailNotifyMetadataKey]) != "true" {
 			continue
 		}
-		if mailIsAckedRead(m) || strings.TrimSpace(m.Metadata[mailReturnedAtMetadataKey]) != "" {
+		if mailIsAckedRead(m) {
+			continue
+		}
+		// Resume archiving an original whose prior tick marked mail.returned_at
+		// before failing on mp.Archive.
+		if strings.TrimSpace(m.Metadata[mailReturnedAtMetadataKey]) != "" {
+			if err := mp.Archive(m.ID); err != nil {
+				if stderr != nil {
+					fmt.Fprintf(stderr, "gc dispatch tick: resume archive %s: %v\n", m.ID, err) //nolint:errcheck
+				}
+				tickErrs = append(tickErrs, fmt.Errorf("resuming archive of %s: %w", m.ID, err))
+			}
 			continue
 		}
 
-		readerKey := strings.TrimSpace(m.Metadata[mailReaderSessionMetadataKey])
-		if readerKey == "" {
-			readerKey = strings.TrimSpace(m.Assignee)
-		}
-		readerSess, readerFound := findDispatchSession(sessions, readerKey)
+		readerSess, readerFound := findDispatchMailReaderSession(sessions, m)
 
 		// Rule 5: Ended reader session.
 		if readerFound && mailSessionEnded(readerSess) {
@@ -114,8 +127,11 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 			if strings.TrimSpace(m.Metadata[mailIsReturnMetadataKey]) == "true" {
 				continue
 			}
-			if err := handleEndedReaderMail(opts, mp, mailStore, sessStore, rec, sessions, m, readerSess, now); err != nil && stderr != nil {
-				fmt.Fprintf(stderr, "gc dispatch tick: ended-reader mail %s: %v\n", m.ID, err) //nolint:errcheck
+			if err := handleEndedReaderMail(opts, mp, mailStore, sessStore, rec, sessions, m, readerSess, now, stderr); err != nil {
+				if stderr != nil {
+					fmt.Fprintf(stderr, "gc dispatch tick: ended-reader mail %s: %v\n", m.ID, err) //nolint:errcheck
+				}
+				tickErrs = append(tickErrs, fmt.Errorf("ended-reader mail %s: %w", m.ID, err))
 			}
 			continue
 		}
@@ -142,31 +158,130 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 			continue
 		}
 		incarnation := strings.TrimSpace(readerSess.ContinuationEpoch)
-		if mailHasAttemptForIncarnation(m.Metadata, readerSess.ID, incarnation, "paste") {
+		if mailHasPasteClaimForIncarnation(m.Metadata, readerSess.ID, incarnation) {
+			continue
+		}
+
+		// Atomically claim the paste slot before calling pasteFn so concurrent
+		// ticks cannot double-paste into the same live pane.
+		claimAt := now.Format(time.RFC3339)
+		claimed, claimErr := claimMailPasteSlotCAS(mailStore, m.ID, readerSess.ID, incarnation, claimAt)
+		if claimErr != nil {
+			if stderr != nil {
+				fmt.Fprintf(stderr, "gc dispatch tick: claiming paste slot for %s: %v\n", m.ID, claimErr) //nolint:errcheck
+			}
+			continue
+		}
+		if !claimed {
 			continue
 		}
 
 		reminder := mailReminderText(opts.Cfg, m.From, m.ID)
+		var pasteErr error
 		if pasteFn != nil {
-			if err := pasteFn(readerSess, reminder); err != nil {
-				if stderr != nil {
-					fmt.Fprintf(stderr, "gc dispatch tick: paste reminder for %s to %s: %v\n", m.ID, readerSess.ID, err) //nolint:errcheck
-				}
-				continue
-			}
+			pasteErr = pasteFn(readerSess, reminder)
 		}
-		attempts := parseMailAttempts(m.Metadata[mailAttemptsMetadataKey])
-		attempts = append(attempts, mailAttempt{
-			Session:     readerSess.ID,
-			Incarnation: incarnation,
-			At:          now.Format(time.RFC3339),
-			How:         "paste",
-		})
-		if encoded := encodeMailAttempts(attempts); encoded != "" {
-			_ = mailStore.SetMetadata(m.ID, mailAttemptsMetadataKey, encoded)
+		switch {
+		case pasteErr == nil || errors.Is(pasteErr, tmux.ErrNudgeSubmitDeliveredUnobserved):
+			// Delivered (or submit Enter delivered unobserved): finalize paste mark.
+			_ = finalizeMailPasteSlotCAS(mailStore, m.ID, readerSess.ID, incarnation, claimAt)
+		case errors.Is(pasteErr, runtime.ErrNudgeNotSubmitted):
+			// Reminder text remained unsubmitted in the input buffer: release
+			// the claimed paste slot so a future tick can retry in this incarnation.
+			if stderr != nil {
+				fmt.Fprintf(stderr, "gc dispatch tick: paste reminder for %s to %s: %v\n", m.ID, readerSess.ID, pasteErr) //nolint:errcheck
+			}
+			_ = releaseMailPasteSlotCAS(mailStore, m.ID, readerSess.ID, incarnation, claimAt)
+		case errors.Is(pasteErr, runtime.ErrNudgeSubmitUnconfirmed):
+			// Paste reached the pane even if submit could not be confirmed: keep
+			// finalized paste mark so we never double-paste the same reminder.
+			if stderr != nil {
+				fmt.Fprintf(stderr, "gc dispatch tick: paste reminder for %s to %s: %v\n", m.ID, readerSess.ID, pasteErr) //nolint:errcheck
+			}
+			_ = finalizeMailPasteSlotCAS(mailStore, m.ID, readerSess.ID, incarnation, claimAt)
+		default:
+			// Delivery failed before landing (or live-only returned not delivered):
+			// release the claimed slot so a future tick can retry once idle.
+			if stderr != nil {
+				fmt.Fprintf(stderr, "gc dispatch tick: paste reminder for %s to %s: %v\n", m.ID, readerSess.ID, pasteErr) //nolint:errcheck
+			}
+			_ = releaseMailPasteSlotCAS(mailStore, m.ID, readerSess.ID, incarnation, claimAt)
 		}
 	}
-	return nil
+	return errors.Join(tickErrs...)
+}
+
+func claimMailPasteSlotCAS(mailStore beads.Store, msgID, sessionID, incarnation, claimAt string) (bool, error) {
+	return updateMailMetadataCAS(mailStore, msgID, func(b beads.Bead) (map[string]string, bool, error) {
+		if mailIsAckedRead(b) || mailHasPasteClaimForIncarnation(b.Metadata, sessionID, incarnation) {
+			return nil, false, nil
+		}
+		attempts := parseMailAttempts(b.Metadata[mailAttemptsMetadataKey])
+		attempts = append(attempts, mailAttempt{
+			Session:     sessionID,
+			Incarnation: incarnation,
+			At:          claimAt,
+			How:         "paste_claiming",
+		})
+		encoded := encodeMailAttempts(attempts)
+		if encoded == "" {
+			return nil, false, nil
+		}
+		return map[string]string{mailAttemptsMetadataKey: encoded}, true, nil
+	})
+}
+
+func finalizeMailPasteSlotCAS(mailStore beads.Store, msgID, sessionID, incarnation, claimAt string) error {
+	_, err := updateMailMetadataCAS(mailStore, msgID, func(b beads.Bead) (map[string]string, bool, error) {
+		attempts := parseMailAttempts(b.Metadata[mailAttemptsMetadataKey])
+		replaced := false
+		for i := len(attempts) - 1; i >= 0; i-- {
+			if attempts[i].How == "paste_claiming" &&
+				attempts[i].Session == sessionID &&
+				attempts[i].Incarnation == incarnation &&
+				attempts[i].At == claimAt {
+				attempts[i].How = "paste"
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			attempts = append(attempts, mailAttempt{
+				Session:     sessionID,
+				Incarnation: incarnation,
+				At:          claimAt,
+				How:         "paste",
+			})
+		}
+		encoded := encodeMailAttempts(attempts)
+		if encoded == "" {
+			return nil, false, nil
+		}
+		return map[string]string{mailAttemptsMetadataKey: encoded}, true, nil
+	})
+	return err
+}
+
+func releaseMailPasteSlotCAS(mailStore beads.Store, msgID, sessionID, incarnation, claimAt string) error {
+	_, err := updateMailMetadataCAS(mailStore, msgID, func(b beads.Bead) (map[string]string, bool, error) {
+		attempts := parseMailAttempts(b.Metadata[mailAttemptsMetadataKey])
+		idx := -1
+		for i := len(attempts) - 1; i >= 0; i-- {
+			if attempts[i].How == "paste_claiming" &&
+				attempts[i].Session == sessionID &&
+				attempts[i].Incarnation == incarnation &&
+				attempts[i].At == claimAt {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return nil, false, nil
+		}
+		attempts = append(attempts[:idx], attempts[idx+1:]...)
+		return map[string]string{mailAttemptsMetadataKey: encodeMailAttempts(attempts)}, true, nil
+	})
+	return err
 }
 
 // dispatchSessionEligibleForMailPaste enforces rule 4:
@@ -223,9 +338,115 @@ func buildDefaultDispatchMailPasteFunc(opts dispatchScanOptions, sessStore beads
 			Wake:     worker.NudgeWakeLiveOnly,
 		})
 		if err != nil {
+			if errors.Is(err, tmux.ErrNudgeSubmitDeliveredUnobserved) {
+				return tmux.ErrNudgeSubmitDeliveredUnobserved
+			}
 			return err
 		}
-		return res.UnconfirmedSubmitError(target.agentKey())
+		if unconfirmed := res.UnconfirmedSubmitError(target.agentKey()); unconfirmed != nil {
+			return unconfirmed
+		}
+		if !res.Landed() {
+			return errDispatchMailPasteNotDelivered
+		}
+		return nil
+	}
+}
+
+func lookupRecoveryMail(mailStore beads.Store, recoveryKey string) (beads.Bead, bool, error) {
+	if mailStore == nil || strings.TrimSpace(recoveryKey) == "" {
+		return beads.Bead{}, false, nil
+	}
+	matches, err := mailStore.List(beads.ListQuery{
+		Type:          "message",
+		Metadata:      map[string]string{mailRecoveryKeyMetadataKey: recoveryKey},
+		IncludeClosed: true,
+		TierMode:      beads.FederatedReadTier,
+	})
+	if err != nil {
+		return beads.Bead{}, false, err
+	}
+	if len(matches) == 0 {
+		return beads.Bead{}, false, nil
+	}
+	return matches[0], true, nil
+}
+
+func copyConversationLabels(mailStore beads.Store, orig beads.Bead, newMsg mail.Message) error {
+	if mailStore == nil || newMsg.ID == "" {
+		return nil
+	}
+	var origThread, origReplyTo string
+	for _, l := range orig.Labels {
+		if strings.HasPrefix(l, "thread:") && origThread == "" {
+			origThread = strings.TrimPrefix(l, "thread:")
+		} else if strings.HasPrefix(l, "reply-to:") && origReplyTo == "" {
+			origReplyTo = strings.TrimPrefix(l, "reply-to:")
+		}
+	}
+	var addLabels, removeLabels []string
+	if origThread != "" && origThread != newMsg.ThreadID {
+		addLabels = append(addLabels, "thread:"+origThread)
+		if newMsg.ThreadID != "" {
+			removeLabels = append(removeLabels, "thread:"+newMsg.ThreadID)
+		}
+	}
+	if origReplyTo != "" {
+		addLabels = append(addLabels, "reply-to:"+origReplyTo)
+	}
+	if len(addLabels) == 0 && len(removeLabels) == 0 {
+		return nil
+	}
+	return mailStore.Update(newMsg.ID, beads.UpdateOpts{
+		Labels:       addLabels,
+		RemoveLabels: removeLabels,
+	})
+}
+
+func notifyRecoveredMail(
+	opts dispatchScanOptions,
+	mailStore beads.Store,
+	sessions []sessionpkg.Info,
+	msg mail.Message,
+	targetAddr, targetSessID, sender string,
+	now time.Time,
+	stderr io.Writer,
+) {
+	if opts.Cfg == nil || opts.CityPath == "" || msg.ID == "" {
+		return
+	}
+	if normalizeNamedSessionTarget(targetAddr) == "human" {
+		return
+	}
+	var (
+		targetSess    sessionpkg.Info
+		hasTargetSess bool
+	)
+	if targetSessID != "" {
+		if s, ok := findDispatchSession(sessions, targetSessID); ok && dispatchSessionIsLive(s) {
+			targetSess = s
+			hasTargetSess = true
+		}
+	}
+	if !hasTargetSess {
+		if s, ok := findDispatchMailReaderSession(sessions, beads.Bead{Assignee: targetAddr}); ok && dispatchSessionIsLive(s) {
+			targetSess = s
+			hasTargetSess = true
+		}
+	}
+	if !hasTargetSess {
+		return
+	}
+	nudgeFn := newBoundMailNudgeFunc(opts.CityPath, opts.Cfg, opts.CityStore, targetSess, sender)
+	notice := msg
+	notice.To = targetAddr
+	if notifyStoredMail(notice, nudgeFn, nil, "gc dispatch tick", stderr) {
+		_ = appendMailAttemptCAS(mailStore, msg.ID, mailAttempt{
+			Session:     targetSess.ID,
+			Incarnation: strings.TrimSpace(targetSess.ContinuationEpoch),
+			At:          now.Format(time.RFC3339),
+			How:         "notify",
+		})
 	}
 }
 
@@ -238,16 +459,22 @@ func handleEndedReaderMail(
 	orig beads.Bead,
 	endedReader sessionpkg.Info,
 	now time.Time,
+	stderr io.Writer,
 ) error {
 	senderSessID := strings.TrimSpace(orig.Metadata[mailSenderSessionMetadataKey])
+	if senderSessID == "" {
+		senderSessID = strings.TrimSpace(orig.Metadata[mail.FromSessionIDMetadataKey])
+	}
 	if senderSessID == "" && orig.From != "" && orig.From != "human" {
 		if s, ok := findDispatchSession(sessions, orig.From); ok {
 			senderSessID = s.ID
 		}
 	}
 
+	origWasConfirmStamped := strings.TrimSpace(orig.Metadata[mailSentAtMetadataKey]) != "" ||
+		strings.TrimSpace(orig.Metadata[mailReaderSessionMetadataKey]) != ""
 	readerTicket := strings.TrimSpace(orig.Metadata[mailReaderTicketMetadataKey])
-	if readerTicket == "" {
+	if readerTicket == "" && !origWasConfirmStamped {
 		readerTicket = resolveSessionCurrentTicket(sessStore, endedReader.ID)
 	}
 
@@ -256,7 +483,7 @@ func handleEndedReaderMail(
 	// 1. If a live non-sender session holds mail.reader_ticket in progress,
 	// forward the mail there, mark & archive the original in the same pass.
 	if readerTicket != "" {
-		holder, hasHolder, _ := findLiveHolderForTicket(
+		holder, hasHolder, _, lookupErr := findLiveHolderForTicketWithErr(
 			opts.Cfg,
 			opts.CityPath,
 			opts.CityStore,
@@ -266,29 +493,51 @@ func handleEndedReaderMail(
 			readerTicket,
 			senderSessID,
 		)
+		if lookupErr != nil {
+			// Leave the original open and pending when ticket resolution hit a
+			// transient store error.
+			return fmt.Errorf("looking up holder for ticket %s: %w", readerTicket, lookupErr)
+		}
 		if hasHolder {
 			destAddr := sessionpkg.MailboxAddressFromInfo(holder)
 			if destAddr == "" {
 				destAddr = holder.ID
 			}
-			fwdMsg, suppressed, err := mp.SendDeduped(orig.From, destAddr, orig.Title, orig.Description, "forwarded:"+orig.ID)
+			recoveryKey := "forwarded:" + orig.ID
+			existing, alreadySent, err := lookupRecoveryMail(mailStore, recoveryKey)
 			if err != nil {
-				return fmt.Errorf("forwarding %s to %s: %w", orig.ID, destAddr, err)
+				return fmt.Errorf("checking existing forward for %s: %w", orig.ID, err)
 			}
-			if !suppressed {
-				fwdMeta := map[string]string{
-					mailNotifyMetadataKey:        "true",
-					mailReaderSessionMetadataKey: holder.ID,
-					mailReaderTicketMetadataKey:  readerTicket,
-					mailSentAtMetadataKey:        ts,
+			var fwdMsg mail.Message
+			if alreadySent {
+				fwdMsg = mail.Message{ID: existing.ID, From: existing.From, To: existing.Assignee}
+			} else {
+				fwdMsg, err = mp.Send(orig.From, destAddr, orig.Title, orig.Description)
+				if err != nil {
+					return fmt.Errorf("forwarding %s to %s: %w", orig.ID, destAddr, err)
 				}
-				if senderSessID != "" {
-					fwdMeta[mailSenderSessionMetadataKey] = senderSessID
+				if err := copyConversationLabels(mailStore, orig, fwdMsg); err != nil {
+					return fmt.Errorf("preserving thread links on forward %s: %w", fwdMsg.ID, err)
 				}
-				if st := strings.TrimSpace(orig.Metadata[mailSenderTicketMetadataKey]); st != "" {
-					fwdMeta[mailSenderTicketMetadataKey] = st
-				}
-				_ = mailStore.SetMetadataBatch(fwdMsg.ID, fwdMeta)
+			}
+			fwdMeta := map[string]string{
+				mailNotifyMetadataKey:        "true",
+				mailReaderSessionMetadataKey: holder.ID,
+				mailReaderTicketMetadataKey:  readerTicket,
+				mailSentAtMetadataKey:        ts,
+				mailRecoveryKeyMetadataKey:   recoveryKey,
+			}
+			if senderSessID != "" {
+				fwdMeta[mailSenderSessionMetadataKey] = senderSessID
+			}
+			if st := strings.TrimSpace(orig.Metadata[mailSenderTicketMetadataKey]); st != "" {
+				fwdMeta[mailSenderTicketMetadataKey] = st
+			}
+			if err := mailStore.SetMetadataBatch(fwdMsg.ID, fwdMeta); err != nil {
+				return fmt.Errorf("stamping forwarded mail %s: %w", fwdMsg.ID, err)
+			}
+			if !alreadySent {
+				notifyRecoveredMail(opts, mailStore, sessions, fwdMsg, destAddr, holder.ID, orig.From, now, stderr)
 			}
 
 			// Mark and archive the original in the same pass so a later session
@@ -326,31 +575,39 @@ func handleEndedReaderMail(
 		"Original message %s to %s (%s) could not be delivered because session %s ended.\n\nOriginal subject: %s\n",
 		orig.ID, orig.Assignee, endedReader.ID, endedReader.ID, orig.Title,
 	)
-	var (
-		retMsg     mail.Message
-		suppressed bool
-		err        error
-	)
-	retMsg, suppressed, err = mp.SendDeduped("dispatch", returnAddr, retSub, retBody, "returned:"+orig.ID)
+	recoveryKey := "returned:" + orig.ID
+	existing, alreadySent, err := lookupRecoveryMail(mailStore, recoveryKey)
 	if err != nil {
-		return fmt.Errorf("sending RETURNED mail for %s to %s: %w", orig.ID, returnAddr, err)
+		return fmt.Errorf("checking existing RETURNED mail for %s: %w", orig.ID, err)
 	}
-	if !suppressed {
-		retMeta := map[string]string{
-			mailNotifyMetadataKey:   "true",
-			mailIsReturnMetadataKey: "true",
-			mailSentAtMetadataKey:   ts,
+	var retMsg mail.Message
+	if alreadySent {
+		retMsg = mail.Message{ID: existing.ID, From: existing.From, To: existing.Assignee}
+	} else {
+		retMsg, err = mp.Send("dispatch", returnAddr, retSub, retBody)
+		if err != nil {
+			return fmt.Errorf("sending RETURNED mail for %s to %s: %w", orig.ID, returnAddr, err)
 		}
-		if returnSessID != "" {
-			retMeta[mailReaderSessionMetadataKey] = returnSessID
-		}
-		_ = mailStore.SetMetadataBatch(retMsg.ID, retMeta)
+	}
+	retMeta := map[string]string{
+		mailNotifyMetadataKey:      "true",
+		mailIsReturnMetadataKey:    "true",
+		mailSentAtMetadataKey:      ts,
+		mailRecoveryKeyMetadataKey: recoveryKey,
+	}
+	if returnSessID != "" {
+		retMeta[mailReaderSessionMetadataKey] = returnSessID
+	}
+	if err := mailStore.SetMetadataBatch(retMsg.ID, retMeta); err != nil {
+		return fmt.Errorf("stamping RETURNED mail %s: %w", retMsg.ID, err)
+	}
+	if !alreadySent {
+		notifyRecoveredMail(opts, mailStore, sessions, retMsg, returnAddr, returnSessID, "dispatch", now, stderr)
 	}
 
-	// Mark and archive the original in the same pass: the dedup key
-	// returned:<ID> only holds while the RETURNED mail stays open, so the
-	// mark + archive on the original is what guarantees RETURNED happens once
-	// and prevents the lane's next session from seeing the original.
+	// Mark and archive the original in the same pass: mail.recovery_key prevents
+	// duplicate RETURNED mail across retries even if archive fails mid-pass, and
+	// archiving prevents the lane's next session from seeing the original.
 	if err := mailStore.SetMetadataBatch(orig.ID, map[string]string{
 		mailReturnedAtMetadataKey:     ts,
 		mailReturnedReasonMetadataKey: "reader_ended",

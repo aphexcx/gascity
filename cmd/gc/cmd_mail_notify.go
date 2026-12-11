@@ -126,6 +126,7 @@ func cmdMailNotify(messageID, peer string, jsonOut bool, stdout, stderr io.Write
 		}
 		return fail(fmt.Errorf("%s: %w", message.To, err))
 	}
+	recordPeerMailNotifyConfirm(cityPath, cfg, store, sessions, message, result, time.Now().UTC())
 	if result.reason != "" {
 		fmt.Fprintf(stderr, "%s: %s: %s\n", command, message.To, result.reason) //nolint:errcheck // best-effort stderr
 	}

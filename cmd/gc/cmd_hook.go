@@ -171,8 +171,10 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
 	if err == nil {
-		_, _ = stdout.Write(childOut.Bytes()) //nolint:errcheck
-		mailAckPlan.Commit()
+		n, writeErr := stdout.Write(childOut.Bytes())
+		if writeErr == nil && n == childOut.Len() {
+			mailAckPlan.Commit()
+		}
 		return 0
 	}
 	if ctx.Err() == context.DeadlineExceeded {

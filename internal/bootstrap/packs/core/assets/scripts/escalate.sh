@@ -90,8 +90,26 @@ if command -v timeout >/dev/null 2>&1; then
         echo "escalate: mail to $RECIPIENT sent; wake exceeded ${ESCALATE_SEND_TIMEOUT_SECS}s and was abandoned" >&2
         exit 0
     fi
+    if [ "$send_rc" -eq 4 ]; then
+        if [ "${GC_ESCALATE_TIMEOUT_IS_UNCONFIRMED:-}" = 1 ]; then
+            echo "escalate: mail to $RECIPIENT stored; wake failed; delivery unconfirmed" >&2
+            exit 4
+        fi
+        echo "escalate: mail to $RECIPIENT stored; wake failed" >&2
+        exit 0
+    fi
     exit "$send_rc"
 fi
 
+send_rc=0
 # shellcheck disable=SC2086 # NOTIFY_ARGS is a controlled empty-or-one-flag string
-gc mail send "$RECIPIENT" $NOTIFY_ARGS -s "$SUBJECT" -m "$MESSAGE"
+gc mail send "$RECIPIENT" $NOTIFY_ARGS -s "$SUBJECT" -m "$MESSAGE" || send_rc=$?
+if [ "$send_rc" -eq 4 ]; then
+    if [ "${GC_ESCALATE_TIMEOUT_IS_UNCONFIRMED:-}" = 1 ]; then
+        echo "escalate: mail to $RECIPIENT stored; wake failed; delivery unconfirmed" >&2
+        exit 4
+    fi
+    echo "escalate: mail to $RECIPIENT stored; wake failed" >&2
+    exit 0
+fi
+exit "$send_rc"

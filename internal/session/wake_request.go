@@ -1,9 +1,12 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // WakeRequestResult reports the outcome of a sling-safe wake request recorded
@@ -35,32 +38,68 @@ func (s *Store) RequestWakeOnly(id string, now time.Time) (WakeRequestResult, er
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	b, err := s.store.Get(id)
-	if err != nil {
-		return WakeRequestResult{}, err
+	const maxCASAttempts = 4
+	cw, diag, resolveErr := beads.ResolveConditionalWriter(s.store.Store)
+	if resolveErr != nil {
+		return WakeRequestResult{}, resolveErr
 	}
-	if !IsSessionBeadOrRepairable(b) {
-		return WakeRequestResult{}, fmt.Errorf("%w: %s", ErrNotSessionBead, id)
+	allowUnsupportedFallback := false
+	if cw == nil && diag == nil {
+		// Unstamped wrappers or off-mode stores: preserve CAS when the store
+		// directly implements ConditionalWriter, falling back to plain writes
+		// if it answers ErrConditionalWriteUnsupported.
+		if fallbackCW, ok := beads.ConditionalWriterFor(s.store.Store); ok {
+			cw = fallbackCW
+			allowUnsupportedFallback = true
+		}
 	}
-	info := infoFromPersistedBead(b)
+	for attempt := 0; attempt < maxCASAttempts; attempt++ {
+		b, err := s.store.Get(id)
+		if err != nil {
+			return WakeRequestResult{}, err
+		}
+		if !IsSessionBeadOrRepairable(b) {
+			return WakeRequestResult{}, fmt.Errorf("%w: %s", ErrNotSessionBead, id)
+		}
+		info := infoFromPersistedBead(b)
 
-	lcInput := LifecycleInputFromMetadata(b.Status, b.Metadata)
-	lcInput.Now = now
-	view := ProjectLifecycle(lcInput)
+		lcInput := LifecycleInputFromMetadata(b.Status, b.Metadata)
+		lcInput.Now = now
+		view := ProjectLifecycle(lcInput)
 
-	if reason := wakeOnlySkipReason(view, b.Metadata); reason != "" {
-		return WakeRequestResult{SkippedReason: reason, Info: info}, nil
-	}
+		if reason := wakeOnlySkipReason(view, b.Metadata); reason != "" {
+			return WakeRequestResult{SkippedReason: reason, Info: info}, nil
+		}
 
-	if strings.TrimSpace(b.Metadata["wake_request"]) == string(WakeCauseExplicit) {
-		return WakeRequestResult{AlreadyRequested: true, Info: info}, nil
-	}
+		if strings.TrimSpace(b.Metadata["wake_request"]) == string(WakeCauseExplicit) {
+			return WakeRequestResult{AlreadyRequested: true, Info: info}, nil
+		}
 
-	patch := RequestExplicitWakePatch(string(WakeCauseExplicit), now)
-	if err := s.store.SetMetadataBatch(b.ID, patch); err != nil {
-		return WakeRequestResult{}, err
+		patch := RequestExplicitWakePatch(string(WakeCauseExplicit), now)
+		if cw != nil {
+			err = cw.UpdateIfMatch(b.ID, b.Revision, beads.UpdateOpts{Metadata: patch})
+			if err == nil {
+				return WakeRequestResult{Recorded: true, Info: info}, nil
+			}
+			if beads.IsPreconditionFailed(err) {
+				// Row changed concurrently (e.g. hold installed or session activated);
+				// re-read and re-evaluate eligibility before deciding.
+				continue
+			}
+			if errors.Is(err, beads.ErrConditionalWriteUnsupported) && allowUnsupportedFallback {
+				if err := s.store.SetMetadataBatch(b.ID, patch); err != nil {
+					return WakeRequestResult{}, err
+				}
+				return WakeRequestResult{Recorded: true, Info: info}, nil
+			}
+			return WakeRequestResult{}, err
+		}
+		if err := s.store.SetMetadataBatch(b.ID, patch); err != nil {
+			return WakeRequestResult{}, err
+		}
+		return WakeRequestResult{Recorded: true, Info: info}, nil
 	}
-	return WakeRequestResult{Recorded: true, Info: info}, nil
+	return WakeRequestResult{}, fmt.Errorf("requesting explicit wake for %s: concurrent update conflict", id)
 }
 
 func wakeOnlySkipReason(view LifecycleView, meta map[string]string) string {
@@ -94,6 +133,12 @@ func wakeOnlySkipReason(view LifecycleView, meta map[string]string) string {
 		if strings.TrimSpace(meta["quarantined_until"]) == "" {
 			return string(BlockerQuarantined)
 		}
+	}
+	switch view.BaseState {
+	case BaseStateAsleep, BaseStateDrained, BaseStateStopped, BaseStateFailedCreate, BaseStateNone:
+		// Eligible non-live states that can receive a narrow explicit wake request.
+	default:
+		return string(view.BaseState)
 	}
 	return ""
 }

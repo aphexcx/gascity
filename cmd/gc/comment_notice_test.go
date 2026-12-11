@@ -4,17 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
 type testFakeBdState struct {
@@ -1175,5 +1180,970 @@ func TestDispatchOverdueTransitionEvents(t *testing.T) {
 	}
 	if evs := overdueEvents(); len(evs) != 2 || evs[1].Subject != created.ID || !strings.HasPrefix(evs[1].Message, "cleared:") {
 		t.Fatalf("tick 4 dispatch.overdue events = %+v, want 2nd cleared event for %s", evs, created.ID)
+	}
+}
+
+func TestT4Codex1CrossCityCommentNoticeNudgeStaysBoundToTargetCity(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+
+	setupExecCity := func(name string, confirmOn bool) (cityDir string, store beads.Store, nudgeLog string) {
+		cityDir = t.TempDir()
+		if err := ensureScopedFileStoreLayout(cityDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensurePersistedScopeLocalFileStore(cityDir); err != nil {
+			t.Fatal(err)
+		}
+		nudgeLog = filepath.Join(cityDir, "nudges.log")
+		sessScript := filepath.Join(cityDir, "session-provider.sh")
+		scriptBody := "#!/bin/sh\n" +
+			"op=\"$1\"\n" +
+			"sess=\"$2\"\n" +
+			"case \"$op\" in\n" +
+			"  is-running) echo true; exit 0 ;;\n" +
+			"  nudge) body=$(cat); printf '%s|%s|%s\\n' \"" + name + "\" \"$sess\" \"$body\" >> \"" + nudgeLog + "\"; exit 0 ;;\n" +
+			"  *) exit 2 ;;\n" +
+			"esac\n"
+		if err := os.WriteFile(sessScript, []byte(scriptBody), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		b.WriteString(builtinImportsTOML("core"))
+		b.WriteString("\n[workspace]\nprefix = \"ct\"\n\n")
+		b.WriteString("[beads]\nprovider = \"file\"\n\n")
+		b.WriteString("[session]\nprovider = \"exec:" + sessScript + "\"\n\n")
+		b.WriteString("[providers.claude]\nbase = \"builtin:claude\"\n\n")
+		if confirmOn {
+			b.WriteString("[dispatch]\nconfirm = \"on\"\n\n")
+		}
+		b.WriteString("[[agent]]\nname = \"shared-worker\"\nprovider = \"claude\"\nmax_active_sessions = 1\n")
+		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		siteToml := "workspace_name = \"" + name + "\"\nworkspace_prefix = \"ct\"\n"
+		if err := os.WriteFile(filepath.Join(cityDir, ".gc", "site.toml"), []byte(siteToml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeBuiltinImportsLock(t, cityDir, "core")
+
+		st, err := openStoreAtForCity(cityDir, cityDir)
+		if err != nil {
+			t.Fatalf("openStoreAtForCity(%s): %v", name, err)
+		}
+		t.Cleanup(func() { _ = closeBeadStoreHandle(st) })
+		return cityDir, st, nudgeLog
+	}
+
+	cityA, storeA, logA := setupExecCity("city-a", false)
+	cityB, storeB, logB := setupExecCity("city-b", true)
+
+	// Both cities have a live session with the exact same alias "shared-worker".
+	sessA, err := storeA.Create(beads.Bead{
+		Title:  "shared-worker",
+		Type:   "session",
+		Labels: []string{"gc:session"},
+		Metadata: map[string]string{
+			"template":     "shared-worker",
+			"alias":        "shared-worker",
+			"agent_name":   "shared-worker",
+			"session_name": "city-a-worker-sess",
+			"state":        "active",
+			"provider":     "claude",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sessA
+
+	sessB, err := storeB.Create(beads.Bead{
+		Title:  "shared-worker",
+		Type:   "session",
+		Labels: []string{"gc:session"},
+		Metadata: map[string]string{
+			"template":     "shared-worker",
+			"alias":        "shared-worker",
+			"agent_name":   "shared-worker",
+			"session_name": "city-b-worker-sess",
+			"state":        "active",
+			"provider":     "claude",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inProg := "in_progress"
+	ticketB, err := storeB.Create(beads.Bead{
+		Title:    "city B ticket",
+		Type:     "task",
+		Assignee: "shared-worker",
+		Metadata: map[string]string{
+			beadmeta.SessionIDMetadataKey: sessB.ID,
+			beadmeta.RoutedToMetadataKey:  "shared-worker",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeB.Update(ticketB.ID, beads.UpdateOpts{Status: &inProg}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeB.SetMetadata(sessB.ID, beadmeta.CurrentClaimBeadIDMetadataKey, ticketB.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ambient city is cityA (simulating `gc bd --city /path/to/cityB comments add ...` run from cityA).
+	t.Chdir(cityA)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_SESSION", "")
+	t.Setenv("GC_CITY", cityA)
+	t.Setenv("GC_CITY_PATH", cityA)
+	t.Setenv("GC_SESSION_ID", "sess-reviewer")
+	origCityFlag := cityFlag
+	cityFlag = cityA
+	t.Cleanup(func() { cityFlag = origCityFlag })
+
+	cfgB, err := loadCityConfig(cityB)
+	if err != nil {
+		t.Fatalf("loadCityConfig(cityB): %v", err)
+	}
+	holderB, err := sessionFrontDoor(storeB).Get(sessB.ID)
+	if err != nil {
+		t.Fatalf("get holderB: %v", err)
+	}
+	ticketBLive, err := storeB.Get(ticketB.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	comments := []bdCommentRecord{{
+		ID:        "c-1",
+		IssueID:   ticketB.ID,
+		Author:    "reviewer",
+		Text:      "review note from city A",
+		CreatedAt: "2026-12-10T10:00:00Z",
+	}}
+	var stderr bytes.Buffer
+	deliverCommentNotice(cityB, cfgB, storeB, storeB, storeB, ticketBLive, holderB, comments, "sess-reviewer", "reviewer", "", nil, &stderr)
+
+	rawA, _ := os.ReadFile(logA)
+	rawB, _ := os.ReadFile(logB)
+	var pendingA, pendingB []queuedNudge
+	_ = withNudgeQueueState(cityA, func(st *nudgeQueueState) error {
+		pendingA = append(pendingA, st.Pending...)
+		return nil
+	})
+	_ = withNudgeQueueState(cityB, func(st *nudgeQueueState) error {
+		pendingB = append(pendingB, st.Pending...)
+		return nil
+	})
+	if len(bytes.TrimSpace(rawA)) != 0 || len(pendingA) != 0 {
+		t.Fatalf("cross-city leak: ambient city A received nudge for city B comment: logA=%q pendingA=%+v", string(rawA), pendingA)
+	}
+	deliveredB := strings.Contains(string(rawB), "city-b|city-b-worker-sess|")
+	queuedB := false
+	for _, item := range pendingB {
+		if item.SessionID == sessB.ID || item.SessionName == "city-b-worker-sess" {
+			queuedB = true
+		}
+	}
+	if !deliveredB && !queuedB {
+		t.Fatalf("target city B session did not receive comment nudge; logB=%q pendingB=%+v stderr=%q", string(rawB), pendingB, stderr.String())
+	}
+}
+
+func TestT4Opus1FailedStampPassesCloseWithoutNotClosedLine(t *testing.T) {
+	env := setupCommentNoticeCity(t, true, testFakeBdState{
+		Beads: map[string]testFakeBdRecord{
+			"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-1"),
+			"t-1":         makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-worker"),
+		},
+		Comments: map[string][]testFakeComment{
+			"t-1": {{ID: "c-1", IssueID: "t-1", Author: "reviewer", Text: "please check edge case", CreatedAt: "2026-12-10T03:41:00Z"}},
+		},
+	})
+	// Wrap bd so setting gc.comments_shown fails while everything else works.
+	realBd := filepath.Join(env.binDir, "bd-real")
+	origBd := filepath.Join(env.binDir, "bd")
+	if err := os.Rename(origBd, realBd); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    *gc.comments_shown*) echo 'injected stamp write error' >&2; exit 1 ;;\n  esac\ndone\nexec \"" + realBd + "\" \"$@\"\n"
+	if err := os.WriteFile(origBd, []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GC_SESSION_ID", "sess-worker")
+	var stdout, stderr bytes.Buffer
+	code := doBd([]string{"close", "t-1"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("close with failed stamp exit = %d, want 0 (lane never stuck); stderr=%q", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "not closed:") {
+		t.Fatalf("close succeeded on failed stamp but stderr still printed contradictory 'not closed:' line:\n%s", stderr.String())
+	}
+	if st := env.loadState(t); st.Beads["t-1"].Status != "closed" {
+		t.Fatalf("t-1 status = %q, want closed", st.Beads["t-1"].Status)
+	}
+}
+
+func TestT4Opus2FailedCommentReadPassesCloseWithDiagnosticLine(t *testing.T) {
+	env := setupCommentNoticeCity(t, true, testFakeBdState{
+		Beads: map[string]testFakeBdRecord{
+			"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-1"),
+			"t-1":         makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-worker"),
+		},
+		Comments: map[string][]testFakeComment{
+			"t-1": {{ID: "c-1", IssueID: "t-1", Author: "reviewer", Text: "unseen note", CreatedAt: "2026-12-10T03:41:00Z"}},
+		},
+	})
+	realBd := filepath.Join(env.binDir, "bd-real")
+	origBd := filepath.Join(env.binDir, "bd")
+	if err := os.Rename(origBd, realBd); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"comments\" ]; then\n    echo 'simulated comments read failure' >&2\n    exit 1\n  fi\ndone\nexec \"" + realBd + "\" \"$@\"\n"
+	if err := os.WriteFile(origBd, []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GC_SESSION_ID", "sess-worker")
+	var stdout, stderr bytes.Buffer
+	code := doBd([]string{"close", "t-1"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("close on failed comment read exit = %d, want 0 (rule 3: lane never stuck); stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "t-1") || !strings.Contains(strings.ToLower(stderr.String()), "comment") {
+		t.Fatalf("close passed silently on failed comment read; want diagnostic stderr line naming t-1 and read failure, got %q", stderr.String())
+	}
+}
+
+func TestT4Opus3Codex6DeliversEveryUnnotifiedCommentAndCanonicalID(t *testing.T) {
+	t.Run("two_comments_before_one_notice_run_deliver_two_notices", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker":   makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-1"),
+				"sess-reviewer": makeFakeSessionRecord("sess-reviewer", "reviewer", "reviewer", "active", ""),
+				"t-1":           makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-worker"),
+			},
+			Comments: map[string][]testFakeComment{
+				"t-1": {
+					{ID: "c-1", IssueID: "t-1", Author: "reviewer", Text: "FIRST comment lost in window", CreatedAt: "2026-12-10T03:41:00Z"},
+					{ID: "c-2", IssueID: "t-1", Author: "reviewer", Text: "SECOND comment in window", CreatedAt: "2026-12-10T03:42:00Z"},
+				},
+			},
+		})
+		cfg, err := loadCityConfig(env.cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := openStoreAtForCityWithConfig(env.cityDir, env.cityDir, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closeBeadStoreHandle(store) }()
+		ticket, err := store.Get("t-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		holder, err := sessionFrontDoor(store).Get("sess-worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments := []bdCommentRecord{
+			{ID: "c-1", IssueID: "t-1", Author: "reviewer", Text: "FIRST comment lost in window", CreatedAt: "2026-12-10T03:41:00Z"},
+			{ID: "c-2", IssueID: "t-1", Author: "reviewer", Text: "SECOND comment in window", CreatedAt: "2026-12-10T03:42:00Z"},
+		}
+		var stderr bytes.Buffer
+		deliverCommentNotice(env.cityDir, cfg, store, store, store, ticket, holder, comments, "sess-reviewer", "reviewer", "", nil, &stderr)
+
+		msgs := env.messageBeads(t)
+		if len(msgs) != 2 {
+			t.Fatalf("expected 2 notice mails for 2 unnotified comments, got %d: %+v", len(msgs), msgs)
+		}
+		evs := env.eventsOfType(t, events.BeadCommented)
+		if len(evs) != 2 {
+			t.Fatalf("expected 2 bead.commented events, got %d: %+v", len(evs), evs)
+		}
+	})
+
+	t.Run("abbreviated_ticket_id_resolves_canonical_issue_id", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker":   makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "gc-full99"),
+				"sess-reviewer": makeFakeSessionRecord("sess-reviewer", "reviewer", "reviewer", "active", ""),
+				"gc-full99":     makeFakeWorkRecord("gc-full99", "in_progress", "worker", "sess-worker"),
+			},
+		})
+		// Wrap bd so `comments add full99 ...` and `comments full99 --json` resolve to canonical `gc-full99`,
+		// while `show full99` fails as an unexpanded abbreviation.
+		realBd := filepath.Join(env.binDir, "bd-real")
+		origBd := filepath.Join(env.binDir, "bd")
+		if err := os.Rename(origBd, realBd); err != nil {
+			t.Fatal(err)
+		}
+		wrapper := `#!/bin/sh
+is_comments=0
+for a in "$@"; do
+  if [ "$a" = "comments" ]; then is_comments=1; fi
+done
+if [ "$is_comments" = "1" ]; then
+  exec python3 -c 'import os,sys; argv=[("gc-full99" if x=="full99" else x) for x in sys.argv[2:]]; os.execv(sys.argv[1], [sys.argv[1]]+argv)' "` + realBd + `" "$@"
+fi
+exec "` + realBd + `" "$@"
+`
+		if err := os.WriteFile(origBd, []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("GC_SESSION_ID", "sess-reviewer")
+		t.Setenv("BEADS_ACTOR", "reviewer")
+		var stdout, stderr bytes.Buffer
+		if code := doBd([]string{"comments", "add", "full99", "check abbreviated id"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("comments add full99 exit=%d stderr=%q", code, stderr.String())
+		}
+		msgs := env.messageBeads(t)
+		if len(msgs) != 1 {
+			t.Fatalf("abbreviated ticket id lost comment notice: got %d messages, want 1", len(msgs))
+		}
+		if !strings.Contains(msgs[0].Title, "gc-full99") {
+			t.Fatalf("notice title = %q, want canonical issue id gc-full99", msgs[0].Title)
+		}
+	})
+}
+
+func TestT4Opus5Codex11SenderAddressMatchesSessionOrHuman(t *testing.T) {
+	t.Run("person_without_session_id_uses_from_human_with_author_in_body", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-1"),
+				"t-1":         makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-worker"),
+			},
+		})
+		t.Setenv("GC_SESSION_ID", "")
+		t.Setenv("BEADS_ACTOR", "Terminal Operator")
+		var stdout, stderr bytes.Buffer
+		if code := doBd([]string{"comments", "add", "t-1", "please split the patch"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("comments add exit=%d stderr=%q", code, stderr.String())
+		}
+		msgs := env.messageBeads(t)
+		if len(msgs) != 1 {
+			t.Fatalf("expected 1 notice mail, got %d", len(msgs))
+		}
+		if msgs[0].From != "human" {
+			t.Fatalf("person notice From = %q, want \"human\"", msgs[0].From)
+		}
+		if !strings.Contains(msgs[0].Description, "Terminal Operator") || !strings.Contains(msgs[0].Description, "please split the patch") {
+			t.Fatalf("person notice body = %q, want author name and comment text", msgs[0].Description)
+		}
+		if msgs[0].Metadata["mail.sender_session"] != "" {
+			t.Fatalf("person notice unexpectedly set mail.sender_session=%q", msgs[0].Metadata["mail.sender_session"])
+		}
+	})
+
+	t.Run("session_with_spoofed_actor_uses_session_mailbox_for_from", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker":   makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-1"),
+				"sess-reviewer": makeFakeSessionRecord("sess-reviewer", "reviewer", "reviewer", "active", ""),
+				"t-1":           makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-worker"),
+			},
+		})
+		t.Setenv("GC_SESSION_ID", "sess-reviewer")
+		t.Setenv("BEADS_ACTOR", "worker")
+		var stdout, stderr bytes.Buffer
+		if code := doBd([]string{"comments", "add", "t-1", "review note"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("comments add exit=%d stderr=%q", code, stderr.String())
+		}
+		msgs := env.messageBeads(t)
+		if len(msgs) != 1 {
+			t.Fatalf("expected 1 notice mail, got %d", len(msgs))
+		}
+		if msgs[0].From != "reviewer" {
+			t.Fatalf("notice From = %q, want reviewer (must match mail.sender_session sess-reviewer, not spoofed BEADS_ACTOR worker)", msgs[0].From)
+		}
+		if msgs[0].Metadata["mail.sender_session"] != "sess-reviewer" {
+			t.Fatalf("mail.sender_session = %q, want sess-reviewer", msgs[0].Metadata["mail.sender_session"])
+		}
+	})
+}
+
+func TestT4Opus8RefusalCapsDisplayedUnseenComments(t *testing.T) {
+	comments := make([]testFakeComment, 0, 30)
+	for i := 1; i <= 30; i++ {
+		comments = append(comments, testFakeComment{
+			ID:        fmt.Sprintf("c-%02d", i),
+			IssueID:   "t-many",
+			Author:    "reviewer",
+			Text:      fmt.Sprintf("note number %02d", i),
+			CreatedAt: fmt.Sprintf("2026-12-10T03:%02d:00Z", i),
+		})
+	}
+	env := setupCommentNoticeCity(t, true, testFakeBdState{
+		Beads: map[string]testFakeBdRecord{
+			"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-many"),
+			"t-many":      makeFakeWorkRecord("t-many", "in_progress", "worker", "sess-worker"),
+		},
+		Comments: map[string][]testFakeComment{"t-many": comments},
+	})
+	t.Setenv("GC_SESSION_ID", "sess-worker")
+	var stdout, stderr bytes.Buffer
+	if code := doBd([]string{"close", "t-many"}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected refusal on 30 unseen comments, got exit 0")
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "and 10 more") {
+		t.Fatalf("refusal with 30 unseen comments did not cap display at 20 with 'and 10 more':\n%s", out)
+	}
+	if strings.Contains(out, "note number 25") {
+		t.Fatalf("refusal printed comment #25 beyond display cap of 20:\n%s", out)
+	}
+	if got := env.loadState(t).Beads["t-many"].Metadata[beadmeta.CommentsShownMetadataKey]; got != "30" {
+		t.Fatalf("gc.comments_shown = %q, want 30 (full count stamped)", got)
+	}
+}
+
+func TestT4Opus14Codex15FirstLineTruncatesAtRuneBoundary(t *testing.T) {
+	// 119 ASCII bytes followed by a 3-byte UTF-8 em-dash '—'.
+	input := strings.Repeat("a", 119) + "—trailing"
+	got := commentFirstLine(input)
+	if !utf8.ValidString(got) {
+		t.Fatalf("commentFirstLine produced invalid UTF-8 bytes: %x", []byte(got))
+	}
+	if utf8.RuneCountInString(got) > 120 {
+		t.Fatalf("commentFirstLine rune count = %d, want <= 120", utf8.RuneCountInString(got))
+	}
+}
+
+func TestT4Opus16Codex7CloseAliasesForcePrecedenceAndClassDoor(t *testing.T) {
+	t.Run("live_holder_force_close_and_update_pass", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-w1": makeFakeSessionRecord("sess-w1", "worker", "worker", "active", "t-f1"),
+				"sess-w2": makeFakeSessionRecord("sess-w2", "worker", "worker", "active", "t-f2"),
+				"t-f1":    makeFakeWorkRecord("t-f1", "in_progress", "worker", "sess-w1"),
+				"t-f2":    makeFakeWorkRecord("t-f2", "in_progress", "worker", "sess-w2"),
+			},
+			Comments: map[string][]testFakeComment{
+				"t-f1": {{ID: "c-1", IssueID: "t-f1", Author: "reviewer", Text: "unseen 1", CreatedAt: "2026-12-10T03:41:00Z"}},
+				"t-f2": {{ID: "c-2", IssueID: "t-f2", Author: "reviewer", Text: "unseen 2", CreatedAt: "2026-12-10T03:42:00Z"}},
+			},
+		})
+		t.Setenv("GC_SESSION_ID", "sess-w1")
+		var stdout, stderr bytes.Buffer
+		if code := doBd([]string{"close", "--force", "t-f1"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("live holder close --force exit=%d stderr=%q", code, stderr.String())
+		}
+		t.Setenv("GC_SESSION_ID", "sess-w2")
+		stdout.Reset()
+		stderr.Reset()
+		if code := doBd([]string{"update", "t-f2", "--status=closed", "--force"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("live holder update --status=closed --force exit=%d stderr=%q", code, stderr.String())
+		}
+		st := env.loadState(t)
+		if st.Beads["t-f1"].Status != "closed" || st.Beads["t-f2"].Status != "closed" {
+			t.Fatalf("forced holder closes did not close beads: %+v", st.Beads)
+		}
+	})
+
+	t.Run("last_force_flag_wins_force_false_still_guards", func(t *testing.T) {
+		_ = setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-ff"),
+				"t-ff":        makeFakeWorkRecord("t-ff", "in_progress", "worker", "sess-worker"),
+			},
+			Comments: map[string][]testFakeComment{
+				"t-ff": {{ID: "c-1", IssueID: "t-ff", Author: "reviewer", Text: "still unseen", CreatedAt: "2026-12-10T03:41:00Z"}},
+			},
+		})
+		t.Setenv("GC_SESSION_ID", "sess-worker")
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"close", "t-ff", "--force", "--force=false"}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("--force --force=false bypassed unseen-comment close guard (last value must win)")
+		}
+	})
+
+	t.Run("bd_done_alias_is_guarded", func(t *testing.T) {
+		_ = setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-done"),
+				"t-done":      makeFakeWorkRecord("t-done", "in_progress", "worker", "sess-worker"),
+			},
+			Comments: map[string][]testFakeComment{
+				"t-done": {{ID: "c-1", IssueID: "t-done", Author: "reviewer", Text: "must see before done", CreatedAt: "2026-12-10T03:41:00Z"}},
+			},
+		})
+		t.Setenv("GC_SESSION_ID", "sess-worker")
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"done", "t-done"}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("gc bd done bypassed unseen-comment close guard")
+		}
+	})
+
+	t.Run("class_door_close_runs_unseen_comment_guard", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-cls"),
+				"t-cls":       makeFakeWorkRecord("t-cls", "in_progress", "worker", "sess-worker"),
+			},
+			Comments: map[string][]testFakeComment{
+				"t-cls": {{ID: "c-1", IssueID: "t-cls", Author: "reviewer", Text: "class bead comment", CreatedAt: "2026-12-10T03:41:00Z"}},
+			},
+		})
+		cfg, err := loadCityConfig(env.cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := openStoreAtForCityWithConfig(env.cityDir, env.cityDir, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closeBeadStoreHandle(store) }()
+		bead, err := store.Get("t-cls")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GC_SESSION_ID", "sess-worker")
+		graph, err := storebinding.NewBeadsGraphStore(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		door := bdByIDClassDoor{
+			Graph:    graph,
+			Store:    store,
+			Binding:  "city",
+			CityPath: env.cityDir,
+		}
+		op := bdByIDOp{Verb: bdByIDClose, ID: "t-cls"}
+		res := bdByIDResolution{Found: true, Bead: bead, Graph: door.Graph}
+		var stderr bytes.Buffer
+		blocked := gateBdByIDClassClose(door, op, []string{"close", "t-cls"}, res, workRecordRepoDirs{cityPath: env.cityDir}, &stderr)
+		if !blocked {
+			t.Fatalf("gateBdByIDClassClose did not run unseen-comment close guard for class-owned close; stderr=%q", stderr.String())
+		}
+	})
+}
+
+func TestT4Codex2PreservesIfStatusAndReadOnlyWithoutStampingCommentsShown(t *testing.T) {
+	t.Run("if_status_mismatch_does_not_stamp_or_mask_exit_13", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-1"),
+				"t-1":         makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-worker"),
+			},
+			Comments: map[string][]testFakeComment{
+				"t-1": {{ID: "c-1", IssueID: "t-1", Author: "reviewer", Text: "note", CreatedAt: "2026-12-10T03:41:00Z"}},
+			},
+		})
+		realBd := filepath.Join(env.binDir, "bd-real")
+		origBd := filepath.Join(env.binDir, "bd")
+		if err := os.Rename(origBd, realBd); err != nil {
+			t.Fatal(err)
+		}
+		wrapper := "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --if-status=open) echo '{\"error\":\"status mismatch\"}' ; exit 13 ;;\n  esac\ndone\nexec \"" + realBd + "\" \"$@\"\n"
+		if err := os.WriteFile(origBd, []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("GC_SESSION_ID", "sess-worker")
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"update", "t-1", "--status=closed", "--if-status=open", "--json"}, &stdout, &stderr)
+		if code != 13 {
+			t.Fatalf("update --if-status=open mismatch exit = %d, want 13 (native bd refusal); stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if got := env.loadState(t).Beads["t-1"].Metadata[beadmeta.CommentsShownMetadataKey]; got != "" {
+			t.Fatalf("if-status mismatch wrongly stamped gc.comments_shown=%q", got)
+		}
+	})
+
+	t.Run("readonly_close_does_not_stamp_comments_shown", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-1"),
+				"t-1":         makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-worker"),
+			},
+			Comments: map[string][]testFakeComment{
+				"t-1": {{ID: "c-1", IssueID: "t-1", Author: "reviewer", Text: "note", CreatedAt: "2026-12-10T03:41:00Z"}},
+			},
+		})
+		t.Setenv("GC_SESSION_ID", "sess-worker")
+		var stdout, stderr bytes.Buffer
+		_ = doBd([]string{"--readonly", "close", "t-1"}, &stdout, &stderr)
+		if got := env.loadState(t).Beads["t-1"].Metadata[beadmeta.CommentsShownMetadataKey]; got != "" {
+			t.Fatalf("--readonly close mutated store by stamping gc.comments_shown=%q", got)
+		}
+	})
+}
+
+func TestT4Codex3CloseGuardAndCommentNoticeCarryRigScopeAndDbSelectors(t *testing.T) {
+	t.Run("rig_scoped_close_passes_rig_scope_env_to_comment_read", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "al-1"),
+				"al-1":        makeFakeWorkRecord("al-1", "in_progress", "worker", "sess-worker"),
+			},
+			Comments: map[string][]testFakeComment{
+				"al-1": {{ID: "c-1", IssueID: "al-1", Author: "reviewer", Text: "rig comment", CreatedAt: "2026-12-10T03:41:00Z"}},
+			},
+		})
+		rigDir := filepath.Join(env.cityDir, "rigs", "alpha")
+		if err := os.MkdirAll(filepath.Join(rigDir, ".beads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		toml := "[workspace]\n\n[providers.claude]\nbase = \"builtin:claude\"\n\n[dispatch]\nconfirm = \"on\"\n\n[[rigs]]\nname = \"alpha\"\nprefix = \"al\"\n"
+		if err := os.WriteFile(filepath.Join(env.cityDir, "city.toml"), []byte(toml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		siteToml := "[[rig]]\nname = \"alpha\"\npath = \"" + rigDir + "\"\n"
+		if err := os.WriteFile(filepath.Join(env.cityDir, ".gc", "site.toml"), []byte(siteToml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		scopeLog := filepath.Join(t.TempDir(), "scope.log")
+		realBd := filepath.Join(env.binDir, "bd-real")
+		origBd := filepath.Join(env.binDir, "bd")
+		if err := os.Rename(origBd, realBd); err != nil {
+			t.Fatal(err)
+		}
+		wrapper := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"comments\" ]; then\n    printf 'scope=%s root=%s args=%s\\n' \"$GC_STORE_SCOPE\" \"$GC_STORE_ROOT\" \"$*\" >> \"" + scopeLog + "\"\n    break\n  fi\ndone\nexec \"" + realBd + "\" \"$@\"\n"
+		if err := os.WriteFile(origBd, []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("GC_SESSION_ID", "sess-worker")
+		var stdout, stderr bytes.Buffer
+		_ = doBd([]string{"--rig", "alpha", "close", "al-1"}, &stdout, &stderr)
+		raw, err := os.ReadFile(scopeLog)
+		if err != nil {
+			t.Fatalf("comments read never logged: %v; stderr=%q", err, stderr.String())
+		}
+		if !strings.Contains(string(raw), "scope=rig ") {
+			t.Fatalf("rig-scoped close read comments with wrong scope env: %q (want scope=rig)", string(raw))
+		}
+	})
+
+	t.Run("explicit_db_flag_propagates_to_comment_read", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-1"),
+				"t-1":         makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-worker"),
+			},
+			Comments: map[string][]testFakeComment{
+				"t-1": {{ID: "c-1", IssueID: "t-1", Author: "reviewer", Text: "db comment", CreatedAt: "2026-12-10T03:41:00Z"}},
+			},
+		})
+		argsLog := filepath.Join(t.TempDir(), "args.log")
+		realBd := filepath.Join(env.binDir, "bd-real")
+		origBd := filepath.Join(env.binDir, "bd")
+		if err := os.Rename(origBd, realBd); err != nil {
+			t.Fatal(err)
+		}
+		wrapper := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"comments\" ]; then\n    printf '%s\\n' \"$*\" >> \"" + argsLog + "\"\n    break\n  fi\ndone\nexec \"" + realBd + "\" \"$@\"\n"
+		if err := os.WriteFile(origBd, []byte(wrapper), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("GC_SESSION_ID", "sess-worker")
+		inCityDB := filepath.Join(env.cityDir, ".beads", "ledger.db")
+		var stdout, stderr bytes.Buffer
+		_ = doBd([]string{"--db", inCityDB, "close", "t-1"}, &stdout, &stderr)
+		raw, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("comments read never logged: %v", err)
+		}
+		if !strings.Contains(string(raw), "--db") || !strings.Contains(string(raw), inCityDB) {
+			t.Fatalf("explicit --db flag dropped from follow-up comment read: %q", string(raw))
+		}
+	})
+}
+
+func TestT4Codex4UnifiedHolderResolverCatchesUpdateClaimAndRejectsStaleClaim(t *testing.T) {
+	t.Run("update_claim_assignee_without_session_id_is_recognized_as_holder", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			makeDispatchSessionBead("sess-1", "worker", "active", map[string]string{
+				"alias": "worker",
+			}),
+		}, nil)
+		ticket := beads.Bead{
+			ID:       "t-1",
+			Type:     "task",
+			Status:   "in_progress",
+			Assignee: "worker", // set by `gc bd update t-1 --claim` with BEADS_ACTOR=worker, no gc.session_id
+		}
+		holder, found := findLiveCommentHolder(store, ticket)
+		if !found || holder.ID != "sess-1" {
+			t.Fatalf("findLiveCommentHolder missed update --claim holder: found=%v holder=%q, want sess-1", found, holder.ID)
+		}
+	})
+
+	t.Run("stale_reverse_claim_after_release_does_not_steal_notice", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			makeDispatchSessionBead("sess-old", "worker-old", "active", map[string]string{
+				"alias":                                "worker-old",
+				beadmeta.CurrentClaimBeadIDMetadataKey: "t-1", // stale reverse claim after release-if-current
+			}),
+			makeDispatchSessionBead("sess-new", "worker-new", "active", map[string]string{
+				"alias":                                "worker-new",
+				beadmeta.CurrentClaimBeadIDMetadataKey: "t-1",
+			}),
+		}, nil)
+		ticket := beads.Bead{
+			ID:       "t-1",
+			Type:     "task",
+			Status:   "in_progress",
+			Assignee: "worker-new",
+			Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "sess-new"},
+		}
+		holder, found := findLiveCommentHolder(store, ticket)
+		if !found || holder.ID != "sess-new" {
+			t.Fatalf("findLiveCommentHolder returned stale former holder %q (found=%v), want sess-new", holder.ID, found)
+		}
+	})
+}
+
+func TestT4Codex5ShownAckScopedToHolderSessionAcrossHandoff(t *testing.T) {
+	env := setupCommentNoticeCity(t, true, testFakeBdState{
+		Beads: map[string]testFakeBdRecord{
+			"sess-a": makeFakeSessionRecord("sess-a", "worker-a", "worker", "active", "t-hand"),
+			"sess-b": makeFakeSessionRecord("sess-b", "worker-b", "worker", "active", ""),
+			"t-hand": makeFakeWorkRecord("t-hand", "in_progress", "worker-a", "sess-a"),
+		},
+	})
+	// Holder A adds its own comment, which advances gc.comments_shown to 1 for A.
+	t.Setenv("GC_SESSION_ID", "sess-a")
+	t.Setenv("BEADS_ACTOR", "worker-a")
+	var stdout, stderr bytes.Buffer
+	if code := doBd([]string{"comments", "add", "t-hand", "handoff note from A"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("holder A comments add exit=%d stderr=%q", code, stderr.String())
+	}
+
+	// Ticket hands off from A to B.
+	st := env.loadState(t)
+	sa := st.Beads["sess-a"]
+	delete(sa.Metadata, beadmeta.CurrentClaimBeadIDMetadataKey)
+	st.Beads["sess-a"] = sa
+	sb := st.Beads["sess-b"]
+	sb.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey] = "t-hand"
+	st.Beads["sess-b"] = sb
+	tk := st.Beads["t-hand"]
+	tk.Assignee = "worker-b"
+	tk.Metadata[beadmeta.SessionIDMetadataKey] = "sess-b"
+	st.Beads["t-hand"] = tk
+	raw, _ := json.MarshalIndent(st, "", "  ")
+	if err := os.WriteFile(env.statePath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Holder B closes t-hand: must be refused once and shown A's comment!
+	t.Setenv("GC_SESSION_ID", "sess-b")
+	t.Setenv("BEADS_ACTOR", "worker-b")
+	stdout.Reset()
+	stderr.Reset()
+	code := doBd([]string{"close", "t-hand"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("holder B close passed without showing prior holder A's comment (ticket-wide comments_shown hid it)")
+	}
+	if !strings.Contains(stderr.String(), "handoff note from A") {
+		t.Fatalf("holder B refusal stderr missing A's comment: %q", stderr.String())
+	}
+}
+
+func TestT4Codex9FileBackedAddDoesNotReopenFIFO(t *testing.T) {
+	fifoPath := filepath.Join(t.TempDir(), "comment.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _, _, _ = parseBdCommentAddArgs([]string{"comments", "add", "t-1", "-f", fifoPath})
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		// Unblock any hung reader before failing the test.
+		f, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			_ = f.Close()
+		}
+		t.Fatalf("parseBdCommentAddArgs reopened -f FIFO and blocked (must never read -f file a second time)")
+	}
+}
+
+type failOnceCreateMailStore struct {
+	*beads.MemStore
+	failCreate bool
+}
+
+func (s *failOnceCreateMailStore) Create(b beads.Bead) (beads.Bead, error) {
+	if s.failCreate && b.Type == "message" {
+		return beads.Bead{}, errors.New("injected mail store outage")
+	}
+	return s.MemStore.Create(b)
+}
+
+func TestT4Codex10FailedMailSendDoesNotAdvanceNotifiedAndReportsFailure(t *testing.T) {
+	mem := beads.NewMemStoreFrom(0, []beads.Bead{
+		makeDispatchSessionBead("sess-worker", "worker", "active", map[string]string{
+			"alias":                                "worker",
+			beadmeta.CurrentClaimBeadIDMetadataKey: "t-1",
+		}),
+		makeDispatchSessionBead("sess-reviewer", "reviewer", "active", map[string]string{
+			"alias": "reviewer",
+		}),
+		{
+			ID:       "t-1",
+			Title:    "work",
+			Type:     "task",
+			Status:   "in_progress",
+			Assignee: "worker",
+			Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "sess-worker"},
+		},
+	}, nil)
+	failing := &failOnceCreateMailStore{MemStore: mem, failCreate: true}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t4-codex10"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+	}
+	ticket, _ := mem.Get("t-1")
+	holder, _ := sessionFrontDoor(mem).Get("sess-worker")
+	comments := []bdCommentRecord{
+		{ID: "c-1", IssueID: "t-1", Author: "reviewer", Text: "first note", CreatedAt: "2026-12-10T03:41:00Z"},
+	}
+
+	var stderr bytes.Buffer
+	deliverCommentNotice(t.TempDir(), cfg, mem, failing, mem, ticket, holder, comments, "sess-reviewer", "reviewer", "", nil, &stderr)
+	if !strings.Contains(stderr.String(), "t-1") || !strings.Contains(strings.ToLower(stderr.String()), "notice") {
+		t.Fatalf("failed mail send stayed silent on stderr (want diagnostic naming t-1 and notice failure), got %q", stderr.String())
+	}
+	afterFail, _ := mem.Get("t-1")
+	if got := afterFail.Metadata[beadmeta.CommentsNotifiedMetadataKey]; got != "" && got != "0" {
+		t.Fatalf("failed mail send wrongly advanced gc.comments_notified to %q", got)
+	}
+}
+
+func TestT4Codex12CloseRefusalEscapesTerminalControlBytes(t *testing.T) {
+	_ = setupCommentNoticeCity(t, true, testFakeBdState{
+		Beads: map[string]testFakeBdRecord{
+			"sess-worker": makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-ansi"),
+			"t-ansi":      makeFakeWorkRecord("t-ansi", "in_progress", "worker", "sess-worker"),
+		},
+		Comments: map[string][]testFakeComment{
+			"t-ansi": {{
+				ID:        "c-1",
+				IssueID:   "t-ansi",
+				Author:    "rev\x1b]0;pwn\x07",
+				Text:      "\x1b[31mred alert\x1b[0m\nsecond line",
+				CreatedAt: "2026-12-10T03:41:00Z",
+			}},
+		},
+	})
+	t.Setenv("GC_SESSION_ID", "sess-worker")
+	var stdout, stderr bytes.Buffer
+	if code := doBd([]string{"close", "t-ansi"}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected refusal on unseen comment, got exit 0")
+	}
+	out := stderr.String()
+	if strings.ContainsRune(out, '\x1b') || strings.ContainsRune(out, '\x07') {
+		t.Fatalf("close refusal emitted raw terminal control bytes verbatim: %q", out)
+	}
+	if !strings.Contains(out, "red alert") || !strings.Contains(out, "second line") {
+		t.Fatalf("sanitized refusal lost readable text or line breaks: %q", out)
+	}
+}
+
+func TestT4Codex13SkippedScopePreservesLastOverdueStateWithoutFalseClear(t *testing.T) {
+	cityDir := t.TempDir()
+	cityStore := beads.NewMemStore()
+	rigStore := beads.NewMemStore()
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "t4-codex13"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+		Rigs:      []config.Rig{{Name: "alpha", Prefix: "al", Path: filepath.Join(cityDir, "rigs", "alpha")}},
+		Agents:    []config.Agent{{Name: "worker", Dir: "alpha"}},
+	}
+	baseNow := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	created, err := rigStore.Create(beads.Bead{
+		Title:    "rig overdue ticket",
+		Type:     "task",
+		Status:   "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "alpha/worker", beadmeta.DispatchAtMetadataKey: baseNow.Format(time.RFC3339)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := events.NewFake()
+	var stdout, stderr bytes.Buffer
+
+	// Tick 1 at +4m: rig alpha is available -> al ticket becomes overdue (1 overdue event).
+	opts := dispatchScanOptions{
+		CityPath:     cityDir,
+		Cfg:          cfg,
+		Now:          baseNow.Add(4 * time.Minute),
+		CityStore:    cityStore,
+		RigStores:    map[string]beads.Store{"alpha": rigStore},
+		SessionStore: cityStore,
+		MailStore:    cityStore,
+		Events:       rec,
+	}
+	if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+		t.Fatalf("tick 1 exit=%d stderr=%q", code, stderr.String())
+	}
+
+	// Tick 2 at +5m: rig alpha is temporarily unavailable (SkippedScopes=["rig alpha"]).
+	opts.Now = baseNow.Add(5 * time.Minute)
+	opts.RigStores = nil
+	opts.SkippedScopes = []string{"rig alpha"}
+	if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+		t.Fatalf("tick 2 exit=%d stderr=%q", code, stderr.String())
+	}
+
+	// Tick 3 at +6m: rig alpha returns with ticket still overdue.
+	opts.Now = baseNow.Add(6 * time.Minute)
+	opts.RigStores = map[string]beads.Store{"alpha": rigStore}
+	opts.SkippedScopes = nil
+	if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+		t.Fatalf("tick 3 exit=%d stderr=%q", code, stderr.String())
+	}
+
+	var overdueEvs []events.Event
+	for _, ev := range rec.Events {
+		if ev.Type == events.DispatchOverdue && ev.Subject == created.ID {
+			overdueEvs = append(overdueEvs, ev)
+		}
+	}
+	if len(overdueEvs) != 1 {
+		t.Fatalf("skipped rig caused false clear/re-overdue churn: got %d dispatch.overdue events (%+v), want 1", len(overdueEvs), overdueEvs)
+	}
+}
+
+func TestT4Codex14CommentNoticeUsesConfiguredExecMailProvider(t *testing.T) {
+	_ = setupCommentNoticeCity(t, true, testFakeBdState{
+		Beads: map[string]testFakeBdRecord{
+			"sess-worker":   makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-1"),
+			"sess-reviewer": makeFakeSessionRecord("sess-reviewer", "reviewer", "reviewer", "active", ""),
+			"t-1":           makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-worker"),
+		},
+	})
+	execLog := filepath.Join(t.TempDir(), "mail-exec.log")
+	mailScript := filepath.Join(t.TempDir(), "mail-provider.sh")
+	script := "#!/bin/sh\nop=\"$1\"\nbody=$(cat)\nprintf '%s|%s\\n' \"$op\" \"$body\" >> \"" + execLog + "\"\nif [ \"$op\" = \"send\" ]; then\n  printf '{\"id\":\"exec-m1\",\"from\":\"reviewer\",\"to\":\"worker\",\"subject\":\"COMMENT\",\"body\":\"ok\"}\\n'\n  exit 0\nfi\nexit 2\n"
+	if err := os.WriteFile(mailScript, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_MAIL", "exec:"+mailScript)
+	t.Setenv("GC_SESSION_ID", "sess-reviewer")
+	t.Setenv("BEADS_ACTOR", "reviewer")
+
+	var stdout, stderr bytes.Buffer
+	if code := doBd([]string{"comments", "add", "t-1", "via exec mail"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("comments add exit=%d stderr=%q", code, stderr.String())
+	}
+	raw, err := os.ReadFile(execLog)
+	if err != nil || !strings.Contains(string(raw), "send|") {
+		t.Fatalf("comment notice bypassed configured exec: mail provider (execLog err=%v content=%q)", err, string(raw))
 	}
 }

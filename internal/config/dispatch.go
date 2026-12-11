@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/BurntSushi/toml"
 )
 
 const (
@@ -140,28 +142,56 @@ func ValidateDispatchConfig(cfg *City, source string) []string {
 	return warnings
 }
 
+func mergeDispatchConfig(base, fragment *City, fragMeta toml.MetaData) {
+	if base == nil || fragment == nil {
+		return
+	}
+	if fragMeta.IsDefined("dispatch", "confirm") {
+		base.Dispatch.Confirm = fragment.Dispatch.Confirm
+	}
+	if fragMeta.IsDefined("dispatch", "claim_bound") {
+		base.Dispatch.ClaimBound = fragment.Dispatch.ClaimBound
+	}
+	if fragMeta.IsDefined("dispatch", "queue_bound") {
+		base.Dispatch.QueueBound = fragment.Dispatch.QueueBound
+	}
+	if len(fragment.LaneGroups) > 0 {
+		base.LaneGroups = append(base.LaneGroups, fragment.LaneGroups...)
+	}
+}
+
 func validateLaneGroups(cfg *City, source string) []string {
 	if cfg == nil || len(cfg.LaneGroups) == 0 {
 		return nil
 	}
-	agentNames := make(map[string]bool, len(cfg.Agents)*2)
+	agentByKey := make(map[string]*Agent, len(cfg.Agents)*2)
 	bareCounts := make(map[string]int, len(cfg.Agents))
+	bareAgents := make(map[string]*Agent, len(cfg.Agents))
 	for i := range cfg.Agents {
-		if q := strings.TrimSpace(cfg.Agents[i].QualifiedName()); q != "" {
-			agentNames[q] = true
+		ag := &cfg.Agents[i]
+		if q := strings.TrimSpace(ag.QualifiedName()); q != "" {
+			agentByKey[q] = ag
 		}
-		if n := strings.TrimSpace(cfg.Agents[i].Name); n != "" {
+		if n := strings.TrimSpace(ag.Name); n != "" {
 			bareCounts[n]++
-			if cfg.Agents[i].Dir == "" {
-				agentNames[n] = true
+			bareAgents[n] = ag
+			if ag.Dir == "" {
+				agentByKey[n] = ag
 			}
 		}
 	}
 	for n, count := range bareCounts {
 		if count == 1 {
-			agentNames[n] = true
+			agentByKey[n] = bareAgents[n]
 		}
 	}
+	rigSuspended := make(map[string]bool, len(cfg.Rigs))
+	for _, r := range cfg.Rigs {
+		if r.Suspended {
+			rigSuspended[strings.TrimSpace(r.Name)] = true
+		}
+	}
+
 	var warnings []string
 	seen := make(map[string]bool, len(cfg.LaneGroups))
 	for i, g := range cfg.LaneGroups {
@@ -174,18 +204,67 @@ func validateLaneGroups(cfg *City, source string) []string {
 			warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q: duplicate lane group name", source, name))
 		}
 		seen[name] = true
-		if agentNames[name] {
+		if _, collides := agentByKey[name]; collides {
 			warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q collides with configured agent %q; a sling to a lane by name is never moved", source, name, name))
 		}
 		if len(g.Lanes) == 0 {
 			warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q: lanes must list at least one lane", source, name))
 			continue
 		}
-		for j, lane := range g.Lanes {
-			if strings.TrimSpace(lane) == "" {
+		groupRig := ""
+		if dir, _, ok := strings.Cut(name, "/"); ok {
+			groupRig = strings.TrimSpace(dir)
+		}
+		seenLanes := make(map[string]bool, len(g.Lanes))
+		for j, rawLane := range g.Lanes {
+			lane := strings.TrimSpace(rawLane)
+			if lane == "" {
 				warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q: lanes[%d] is empty", source, name, j))
+				continue
+			}
+			ag := agentByKey[lane]
+			if ag == nil && groupRig != "" && !strings.Contains(lane, "/") {
+				ag = agentByKey[groupRig+"/"+lane]
+			}
+			if ag == nil {
+				if seenLanes[lane] {
+					warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q: duplicate lane %q", source, name, lane))
+				}
+				seenLanes[lane] = true
+				warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q: unknown lane %q", source, name, lane))
+				continue
+			}
+			qn := ag.QualifiedName()
+			if seenLanes[qn] {
+				warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q: duplicate lane %q", source, name, lane))
+				continue
+			}
+			seenLanes[qn] = true
+			if isLaneGroupPoolAgent(cfg, ag) {
+				warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q: lane %q refers to pool %q; lane groups target single-session lanes", source, name, lane, qn))
+			}
+			if ag.Suspended {
+				warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q: lane %q is suspended", source, name, qn))
+			} else if ag.Dir != "" && rigSuspended[strings.TrimSpace(ag.Dir)] {
+				warnings = append(warnings, fmt.Sprintf("%s: [[lane_group]] %q: lane %q belongs to suspended rig %q", source, name, qn, ag.Dir))
 			}
 		}
 	}
 	return warnings
+}
+
+func isLaneGroupPoolAgent(cfg *City, ag *Agent) bool {
+	if ag == nil {
+		return false
+	}
+	if !ag.SupportsExpandedSessionIdentities() {
+		return false
+	}
+	if strings.TrimSpace(ag.Namepool) != "" || len(ag.NamepoolNames) > 0 {
+		return true
+	}
+	if resolved := ag.ResolvedMaxActiveSessions(cfg); resolved != nil && *resolved == 1 {
+		return false
+	}
+	return true
 }

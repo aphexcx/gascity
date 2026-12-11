@@ -778,6 +778,7 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	// Validate all duration strings in the fully-merged config.
 	prov.Warnings = append(prov.Warnings, ValidateDurations(root, path)...)
 	prov.Warnings = append(prov.Warnings, ValidateEventsRotation(root)...)
+	prov.Warnings = append(prov.Warnings, ValidateDispatchConfig(root, path)...)
 	if err := ValidateBeadPolicyStorageCompatibility(root, path); err != nil {
 		return nil, nil, err
 	}
@@ -1196,6 +1197,7 @@ func mergeFragment(base, fragment *City, fragMeta toml.MetaData, fragPath string
 	if fragMeta.IsDefined("federation") {
 		base.Federation = fragment.Federation
 	}
+	mergeDispatchConfig(base, fragment, fragMeta)
 	if fragMeta.IsDefined("agent_defaults") || fragMeta.IsDefined("agents") {
 		mergeAgentDefaults(&base.AgentDefaults, fragment.AgentDefaults, fragPath, prov)
 	}

@@ -1494,7 +1494,7 @@ gc dispatch
 | Subcommand | Description |
 |------------|-------------|
 | [gc dispatch status](#gc-dispatch-status) | Show dispatch check health and explain unclaimed routed tickets |
-| [gc dispatch tick](#gc-dispatch-tick) | Write the dispatch confirmation health file |
+| [gc dispatch tick](#gc-dispatch-tick) | Run one dispatch confirmation tick and write the health file |
 
 ## gc dispatch status
 
@@ -1508,7 +1508,8 @@ gc dispatch status
 
 ## gc dispatch tick
 
-Run one read-only dispatch confirmation check and atomically write
+Run one dispatch confirmation pass: recover or paste overdue notified mail,
+record overdue transition events, and atomically write
 .gc/dispatch/never-silent-health.json. When [dispatch] confirm is not "on",
 tick exits 0 without writing any file.
 
@@ -2964,7 +2965,7 @@ gc mail sent --from mayor --unacked --json
 Show the current delivery state of a message bead (pending, in_flight,
 acked, overdue, or returned) without mutating store state.
 
-Read-only. Works whether [dispatch] confirm is enabled or absent.
+Read-only. Requires [dispatch] confirm = "on".
 
 ```
 gc mail status <id> [flags]

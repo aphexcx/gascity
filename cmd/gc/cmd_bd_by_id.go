@@ -940,6 +940,7 @@ func maybeRouteBdByIDWithConfig(cityPath string, cfg *config.City, rigName strin
 	// memo. Supply the command's config only after the subject cost gate above.
 	if cfg != nil {
 		cliStorageRoutesWithConfig(cityPath, cfg)
+		defer withDispatchLoadedConfig(cityPath, cfg)()
 	}
 	door, routed, err := openBdByIDClassFrontDoor(cityPath)
 	if err != nil {
@@ -1095,7 +1096,11 @@ func gateBdByIDClassClose(door bdByIDClassDoor, op bdByIDOp, bdArgs []string, re
 		return false
 	}
 	preFetched := map[string]beads.Bead{op.ID: resolution.Bead}
-	return evaluateWorkRecordCloseGate(bdArgs, door.Store, preFetched, repoDirs, workRecordEnforceEnabled(), stderr)
+	block := evaluateWorkRecordCloseGate(bdArgs, door.Store, preFetched, repoDirs, workRecordEnforceEnabled(), stderr)
+	if runUnseenCommentCloseGateForClassDoor(door, bdArgs, preFetched, stderr) {
+		block = true
+	}
+	return block
 }
 
 // refuseRigScopedClassOwnedTarget refuses a by-ID invocation that pins a rig

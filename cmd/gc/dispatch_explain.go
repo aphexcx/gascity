@@ -41,22 +41,40 @@ const (
 	dispatchReasonHolderGone            dispatchReason = "holder_gone"
 )
 
+type dispatchCachedClaim struct {
+	owns    bool
+	claimID string
+}
+
+type dispatchCachedProbe struct {
+	val   bool
+	known bool
+}
+
 // dispatchExplainInput holds the read-only inputs for explainDispatch.
 // Callers scanning many tickets (gc dispatch status, gc dispatch tick,
 // doctor pool-idle-routed-work) can preload Sessions and WorkByID to avoid
 // redundant list queries.
 type dispatchExplainInput struct {
-	Bead         beads.Bead
-	Now          time.Time
-	Cfg          *config.City
-	CityPath     string
-	SessionStore beads.Store
-	WorkStore    beads.Store
-	RigStores    map[string]beads.Store
+	Bead          beads.Bead
+	Now           time.Time
+	Cfg           *config.City
+	CityPath      string
+	SessionStore  beads.Store
+	SessionStores map[string]beads.Store
+	WorkStore     beads.Store
+	RigStores     map[string]beads.Store
 
-	// Optional preloaded snapshots.
-	Sessions []sessionpkg.Info
-	WorkByID map[string]beads.Bead
+	// Optional preloaded snapshots and per-scan caches.
+	Sessions         []sessionpkg.Info
+	WorkByID         map[string]beads.Bead
+	ClaimCache       map[string]dispatchCachedClaim
+	SessionLiveProbe func(sessionpkg.Info) (live bool, known bool)
+	LiveCache        map[string]dispatchCachedProbe
+
+	// StatusScan indicates the ticket is already routed and being classified
+	// for `gc dispatch status` / `gc dispatch tick` (never "not slung:").
+	StatusScan bool
 
 	// Optional sling-call context.
 	TargetOverride  string
@@ -102,7 +120,7 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 	b := in.Bead
 	target := strings.TrimSpace(in.TargetOverride)
 	if target == "" {
-		target = strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+		target = dispatchRoutedTarget(b)
 	}
 	dispatchedAt, ageApprox := dispatchReferenceTime(b)
 	ageSeconds := dispatchAgeSeconds(now, dispatchedAt)
@@ -164,7 +182,7 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 
 	// Row 7: Blocking dependency, deferral, hold label, or blocked status.
 	if !in.Force {
-		if reasonLine, blocked := dispatchNotReadyLine(in, b, now); blocked {
+		if reasonLine, blocked := dispatchNotReadyLine(in, b, target, now); blocked {
 			base.Reason = dispatchReasonNotReady
 			base.Line = reasonLine
 			base.ExitCode = 2
@@ -176,8 +194,16 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 	// Row 8: Open ticket already assigned to a holder.
 	if !in.Reassign {
 		if holder := strings.TrimSpace(b.Assignee); holder != "" {
+			prefix := "not slung:"
+			if in.StatusScan {
+				if target != "" {
+					prefix = fmt.Sprintf("routed to %s:", target)
+				} else {
+					prefix = "waiting:"
+				}
+			}
 			base.Reason = dispatchReasonAssigned
-			base.Line = fmt.Sprintf("not slung: %s is assigned to %s; pass --reassign", b.ID, holder)
+			base.Line = fmt.Sprintf("%s %s is assigned to %s; pass --reassign", prefix, b.ID, holder)
 			base.ExitCode = 2
 			base.Action = "pass --reassign"
 			return base
@@ -193,6 +219,16 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 	return explainTargetLaneSessions(in, base, sessions, now)
 }
 
+func dispatchRoutedTarget(b beads.Bead) string {
+	if routed := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]); routed != "" {
+		return routed
+	}
+	if strings.TrimSpace(b.Metadata[beadmeta.WorkflowExpandedMetadataKey]) == "true" {
+		return ""
+	}
+	return legacyWorkflowRunTarget(b)
+}
+
 func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, sessions []sessionpkg.Info) dispatchExplanation {
 	b := in.Bead
 	holderID := strings.TrimSpace(b.Metadata[beadmeta.SessionIDMetadataKey])
@@ -201,44 +237,80 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	if lookupKey == "" {
 		lookupKey = assignee
 	}
-	holder, found := findDispatchSession(sessions, lookupKey)
-	if !found && assignee != "" && assignee != lookupKey {
-		holder, found = findDispatchSession(sessions, assignee)
-	}
-	if found && dispatchSessionIsLive(holder) && claimedWorkStillHeldBy(b, holder.ID) {
-		owns, claimID := dispatchSessionLiveClaim(in, holder)
-		if owns && claimID == b.ID {
-			base.Reason = dispatchReasonClaimed
-			base.SessionID = holder.ID
-			base.Incarnation = strings.TrimSpace(holder.ContinuationEpoch)
-			base.ExitCode = 0
-			base.Line = fmt.Sprintf("claimed: %s by %s after %s", b.ID, holder.ID, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
+	binding, _ := resolveBoundDispatchScope(dispatchScopeRequest{
+		TargetCityPath:     in.CityPath,
+		Cfg:                in.Cfg,
+		SessionStore:       in.SessionStore,
+		Sessions:           sessions,
+		Ticket:             &b,
+		ResolveHolder:      true,
+		AllowNonLiveHolder: true,
+	})
+	holder, found := binding.HolderSession, binding.HasHolderSession
+
+	classifyClaimed := func(claimer sessionpkg.Info) dispatchExplanation {
+		if targetOverride := strings.TrimSpace(in.TargetOverride); targetOverride != "" && !sessionMatchesDispatchTarget(claimer, targetOverride) {
+			claimerTarget := strings.TrimSpace(claimer.Template)
+			if claimerTarget == "" {
+				claimerTarget = strings.TrimSpace(claimer.Alias)
+			}
+			if claimerTarget == "" {
+				claimerTarget = claimer.ID
+			}
+			base.Reason = dispatchReasonAssigned
+			base.SessionID = claimer.ID
+			base.Incarnation = strings.TrimSpace(claimer.ContinuationEpoch)
+			base.ExitCode = 2
+			base.Action = "pass --reassign"
+			base.Line = fmt.Sprintf("not slung: %s is already claimed by %s on %s; pass --reassign", b.ID, claimer.ID, claimerTarget)
 			return base
+		}
+		base.Reason = dispatchReasonClaimed
+		base.SessionID = claimer.ID
+		base.Incarnation = strings.TrimSpace(claimer.ContinuationEpoch)
+		base.ExitCode = 0
+		base.Line = fmt.Sprintf("claimed: %s by %s after %s", b.ID, claimer.ID, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
+		return base
+	}
+
+	holderLive := found && dispatchSessionIsLiveWith(in, holder)
+	var holderOwns bool
+	var holderClaimID string
+	if holderLive {
+		holderOwns, holderClaimID = dispatchSessionLiveClaim(in, holder)
+		if claimedWorkStillHeldBy(b, holder.ID) && holderOwns && holderClaimID == b.ID {
+			return classifyClaimed(holder)
 		}
 	}
 	for _, s := range sessions {
-		if !dispatchSessionIsLive(s) || !claimedWorkStillHeldBy(b, s.ID) {
+		if sessionBelongsToForeignCity(s, in.CityPath, in.Cfg) || !dispatchSessionIsLiveWith(in, s) || !claimedWorkStillHeldBy(b, s.ID) {
 			continue
 		}
 		if owns, claimID := dispatchSessionLiveClaim(in, s); owns && claimID == b.ID {
-			base.Reason = dispatchReasonClaimed
-			base.SessionID = s.ID
-			base.Incarnation = strings.TrimSpace(s.ContinuationEpoch)
-			base.ExitCode = 0
-			base.Line = fmt.Sprintf("claimed: %s by %s after %s", b.ID, s.ID, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
-			return base
+			return classifyClaimed(s)
 		}
 	}
 	holderLabel := lookupKey
 	if holderLabel == "" {
 		holderLabel = "unknown"
 	}
+	holderDetail := "not live"
+	if holderLive {
+		if holderOwns && holderClaimID != "" && holderClaimID != b.ID {
+			holderDetail = fmt.Sprintf("live, holds %s", holderClaimID)
+		} else {
+			holderDetail = "live, but its row names no claim"
+		}
+	}
 	base.Reason = dispatchReasonHolderGone
 	base.SessionID = holderID
+	if base.SessionID == "" && found {
+		base.SessionID = holder.ID
+	}
 	base.ExitCode = 3
 	base.Action = "reopen or reassign"
-	base.Line = fmt.Sprintf("holder_gone: %s in progress under %s (not live) after %s",
-		b.ID, holderLabel, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
+	base.Line = fmt.Sprintf("holder_gone: %s in progress under %s (%s) after %s",
+		b.ID, holderLabel, holderDetail, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
 	return base
 }
 
@@ -250,7 +322,7 @@ func explainAlreadyRouted(in dispatchExplainInput, base dispatchExplanation, ses
 	matched := matchingTargetSessions(sessions, base.Target)
 	laneState := "lane asleep"
 	for _, s := range matched {
-		if dispatchSessionIsLive(s) {
+		if dispatchSessionIsLiveWith(in, s) {
 			if busy, _ := dispatchSessionLiveClaim(in, s); busy {
 				laneState = "lane busy"
 			} else {
@@ -276,7 +348,13 @@ func explainAlreadyRouted(in dispatchExplainInput, base dispatchExplanation, ses
 func explainStartFailure(b beads.Bead, base dispatchExplanation, now time.Time) (dispatchExplanation, bool) {
 	deferReason, until, deferred := workStartDeferral(b, now)
 	failures, _ := strconv.Atoi(strings.TrimSpace(b.Metadata[beadmeta.StartFailuresMetadataKey]))
+	if failures <= 0 {
+		failures, _ = strconv.Atoi(strings.TrimSpace(b.Metadata[beadmeta.ParkFailuresMetadataKey]))
+	}
 	errText := strings.TrimSpace(b.Metadata[beadmeta.StartFailureMetadataKey])
+	if errText == "" {
+		errText = strings.TrimSpace(b.Metadata[beadmeta.ParkReasonMetadataKey])
+	}
 	if !deferred && failures <= 0 {
 		return dispatchExplanation{}, false
 	}
@@ -323,7 +401,7 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 	var asleep []sessionpkg.Info
 
 	for _, s := range matched {
-		if dispatchSessionIsLive(s) {
+		if dispatchSessionIsLiveWith(in, s) {
 			owns, claimID := dispatchSessionLiveClaim(in, s)
 			if owns && claimID != "" {
 				w, hasW := lookupDispatchWorkBead(in, claimID)
@@ -350,9 +428,19 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 	}
 
 	// Row 11: Live idle session exists and has not claimed the routed ticket.
+	// This is explain's wider live-idle classification (covering both pools and
+	// fixed lanes), separate from doctor's pool-idle-routed-work check.
 	if len(liveIdle) > 0 {
 		s := liveIdle[0]
-		idleNames := doctorIdleInstancesForExplain(in.Cfg, base.Target, in.Bead, liveIdle)
+		idleNames := make([]string, 0, len(liveIdle))
+		for _, idle := range liveIdle {
+			name := strings.TrimSpace(idle.SessionName)
+			if name == "" {
+				name = idle.ID
+			}
+			idleNames = append(idleNames, name)
+		}
+		sort.Strings(idleNames)
 		startedAt := sessionAwakeStartTime(s)
 		base.Reason = dispatchReasonSessionStartedNoClaim
 		base.SessionID = s.ID
@@ -372,11 +460,12 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 	}
 
 	// Rows 5 & 4: All capacity on the target lane holds other tickets.
-	// If a multi-session pool still has unused capacity (len(liveBusy) < poolCap),
-	// fall through so bound/held/asleep explains why a new slot has not claimed it.
+	// When a pool is unlimited (poolCap == 0) or still has unused capacity
+	// (len(liveBusy) < poolCap), fall through so an asleep/held/bound slot or
+	// spare-capacity message explains why a new session has not claimed it.
+	agentCfg := findDispatchAgentConfig(in.Cfg, base.Target)
+	poolCap := dispatchPoolCapacity(in.Cfg, agentCfg, len(liveBusy))
 	if len(liveBusy) > 0 {
-		agentCfg := findDispatchAgentConfig(in.Cfg, base.Target)
-		poolCap := dispatchPoolCapacity(agentCfg, len(liveBusy))
 		if poolCap > 1 && len(liveBusy) >= poolCap {
 			heldIDs := make([]string, 0, len(liveBusy))
 			for _, bs := range liveBusy {
@@ -392,7 +481,7 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 				base.BeadID, base.Target, len(liveBusy), poolCap, strings.Join(heldIDs, ", "))
 			return base
 		}
-		if poolCap <= 1 {
+		if poolCap == 1 {
 			bs := liveBusy[0]
 			sinceTime := workClaimedTime(bs.work, bs.hasWork)
 			sinceDesc := "in progress"
@@ -410,6 +499,24 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 			base.Line = fmt.Sprintf("queued: %s behind %s (%s) on %s", base.BeadID, bs.claimID, sinceDesc, bs.info.ID)
 			return base
 		}
+	}
+
+	// Row 2 (eligible asleep slot): In a multi-session pool, an available asleep
+	// slot must not be suppressed behind a held or workspace-bound sibling slot.
+	if len(asleep) > 0 {
+		a := asleep[0]
+		base.Reason = dispatchReasonLaneAsleep
+		base.ExitCode = 3
+		base.Action = "wake lane"
+		base.SessionID = a.ID
+		base.Incarnation = strings.TrimSpace(a.ContinuationEpoch)
+		wakeNote := "no wake requested"
+		if strings.TrimSpace(a.WakeRequest) != "" || in.WakeRequested {
+			wakeNote = "wake requested"
+		}
+		base.Line = fmt.Sprintf("not claimed after %s: %s (%s is asleep; %s)",
+			formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, a.ID, wakeNote)
+		return base
 	}
 
 	// Row 10: Drained/asleep session still bound to an old closed ticket.
@@ -465,95 +572,24 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 		return base
 	}
 
-	// Row 2: Lane is asleep (or has no live session yet).
+	// Row 2: No existing asleep slot — either pool has spare capacity beside live
+	// busy sessions, or lane has no live session yet.
 	base.Reason = dispatchReasonLaneAsleep
 	base.ExitCode = 3
 	base.Action = "wake lane"
-	if len(asleep) > 0 {
-		a := asleep[0]
-		base.SessionID = a.ID
-		base.Incarnation = strings.TrimSpace(a.ContinuationEpoch)
-		wakeNote := "no wake requested"
-		if strings.TrimSpace(a.WakeRequest) != "" || in.WakeRequested {
-			wakeNote = "wake requested"
+	if len(liveBusy) > 0 {
+		if poolCap > 0 {
+			base.Line = fmt.Sprintf("not claimed after %s: %s (%d of %d sessions busy on %s; waiting for another session)",
+				formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, len(liveBusy), poolCap, base.Target)
+		} else {
+			base.Line = fmt.Sprintf("not claimed after %s: %s (%d active session(s) on %s; waiting for another session)",
+				formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, len(liveBusy), base.Target)
 		}
-		base.Line = fmt.Sprintf("not claimed after %s: %s (%s is asleep; %s)",
-			formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, a.ID, wakeNote)
 		return base
 	}
 	base.Line = fmt.Sprintf("not claimed after %s: %s (lane %s is asleep; no live session)",
 		formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, base.Target)
 	return base
-}
-
-// doctorIdleInstancesForExplain reuses poolIdleRoutedWorkCheck's base classifier
-// over an in-memory snapshot of the already-resolved live idle sessions so
-// Row 11 delegates to the doctor check without altering doctor's behavior or
-// issuing additional store reads.
-func doctorIdleInstancesForExplain(cfg *config.City, target string, bead beads.Bead, liveIdle []sessionpkg.Info) []string {
-	fallback := func() []string {
-		names := make([]string, 0, len(liveIdle))
-		for _, idle := range liveIdle {
-			name := strings.TrimSpace(idle.SessionName)
-			if name == "" {
-				name = idle.ID
-			}
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		return names
-	}
-	if len(liveIdle) == 0 {
-		return nil
-	}
-	var agent config.Agent
-	if matched := findDispatchAgentConfig(cfg, target); matched != nil {
-		agent = *matched
-	} else if dir, name, ok := strings.Cut(target, "/"); ok {
-		agent = config.Agent{Name: name, Dir: dir}
-	} else {
-		agent = config.Agent{Name: target}
-	}
-	if agent.Suspended || !agent.SupportsGenericEphemeralSessions() || agent.QualifiedName() == "" {
-		return fallback()
-	}
-	beadID := bead.ID
-	if beadID == "" {
-		beadID = "routed"
-	}
-	rows := make([]beads.Bead, 0, len(liveIdle)+1)
-	rows = append(rows, beads.Bead{
-		ID:     beadID,
-		Title:  bead.Title,
-		Type:   "task",
-		Status: "open",
-		Metadata: map[string]string{
-			beadmeta.RoutedToMetadataKey: target,
-		},
-	})
-	for _, s := range liveIdle {
-		meta := map[string]string{
-			"template": target,
-			"state":    s.MetadataState,
-		}
-		if name := strings.TrimSpace(s.SessionName); name != "" {
-			meta["session_name"] = name
-		}
-		rows = append(rows, beads.Bead{
-			ID:       s.ID,
-			Status:   "open",
-			Type:     "session",
-			Labels:   []string{"gc:session"},
-			Metadata: meta,
-		})
-	}
-	checkCfg := &config.City{Agents: []config.Agent{agent}}
-	snapshot := beads.NewMemStoreFrom(0, rows, nil)
-	findings, err := newPoolIdleRoutedWorkCheck(checkCfg, "", nil).collectStoreFindings(snapshot, "city")
-	if err != nil || len(findings) == 0 || len(findings[0].idleInstances) == 0 {
-		return fallback()
-	}
-	return findings[0].idleInstances
 }
 
 func loadDispatchSessions(in dispatchExplainInput) []sessionpkg.Info {
@@ -579,8 +615,33 @@ func dispatchSessionIsLive(info sessionpkg.Info) bool {
 		return false
 	}
 	switch strings.TrimSpace(info.MetadataState) {
-	case "closed", "archived", "suspended", "failed-create", "quarantined":
+	case "closed", "archived", "suspended", "failed-create", "quarantined", "creating", "start-pending":
 		return false
+	}
+	return true
+}
+
+func dispatchSessionIsLiveWith(in dispatchExplainInput, info sessionpkg.Info) bool {
+	if !dispatchSessionIsLive(info) {
+		return false
+	}
+	if in.SessionLiveProbe == nil {
+		return true
+	}
+	if in.LiveCache != nil && info.ID != "" {
+		if cached, ok := in.LiveCache[info.ID]; ok {
+			if cached.known {
+				return cached.val
+			}
+			return true
+		}
+	}
+	live, known := in.SessionLiveProbe(info)
+	if in.LiveCache != nil && info.ID != "" {
+		in.LiveCache[info.ID] = dispatchCachedProbe{val: live, known: known}
+	}
+	if known {
+		return live
 	}
 	return true
 }
@@ -602,33 +663,72 @@ func dispatchSessionIsHeld(info sessionpkg.Info, now time.Time) bool {
 	return false
 }
 
+func resolveDispatchSessionStore(in dispatchExplainInput, sessionID string) beads.Store {
+	if in.SessionStores != nil {
+		if s := in.SessionStores[sessionID]; s != nil {
+			return s
+		}
+	}
+	return in.SessionStore
+}
+
 // dispatchSessionLiveClaim reuses sessionOwnsLiveClaim and
 // claimedWorkStillHeldBy from session_ownership.go to determine whether a live
-// session currently holds a work bead.
+// session currently holds a work bead. Only an authoritative
+// current_claim_bead_id (never a trigger-only spawn hint) proves a live claim.
 func dispatchSessionLiveClaim(in dispatchExplainInput, info sessionpkg.Info) (bool, string) {
-	if in.SessionStore != nil && strings.TrimSpace(info.ID) != "" {
-		owns, claimID, err := sessionOwnsLiveClaim(in.CityPath, in.Cfg, in.SessionStore, in.RigStores, info)
+	sid := strings.TrimSpace(info.ID)
+	if sid == "" {
+		return false, ""
+	}
+	if in.ClaimCache != nil {
+		if cached, ok := in.ClaimCache[sid]; ok {
+			return cached.owns, cached.claimID
+		}
+	}
+	store := resolveDispatchSessionStore(in, sid)
+	var owns bool
+	var claimID string
+	if store != nil {
+		var err error
+		owns, claimID, err = sessionOwnsLiveClaim(in.CityPath, in.Cfg, store, in.RigStores, info)
+		if err != nil && errors.Is(err, beads.ErrNotFound) && len(in.RigStores) > 0 {
+			for _, rs := range in.RigStores {
+				if rs == nil || rs == store {
+					continue
+				}
+				o2, c2, e2 := sessionOwnsLiveClaim(in.CityPath, in.Cfg, rs, in.RigStores, info)
+				if e2 == nil {
+					owns, claimID, err = o2, c2, nil
+					break
+				}
+			}
+		}
 		if err == nil && owns && claimID != "" {
+			if in.ClaimCache != nil {
+				in.ClaimCache[sid] = dispatchCachedClaim{owns: true, claimID: claimID}
+			}
 			return true, claimID
 		}
 		if claimID != "" {
 			if work, ok := lookupDispatchWorkBead(in, claimID); ok {
-				return claimedWorkStillHeldBy(work, info.ID), claimID
+				held := claimedWorkStillHeldBy(work, sid)
+				if in.ClaimCache != nil {
+					in.ClaimCache[sid] = dispatchCachedClaim{owns: held, claimID: claimID}
+				}
+				return held, claimID
 			}
 		}
 	}
-	if trigID := strings.TrimSpace(info.TriggerBeadID); trigID != "" {
-		if work, ok := lookupDispatchWorkBead(in, trigID); ok {
-			return claimedWorkStillHeldBy(work, info.ID), trigID
-		}
-		return true, trigID
+	if in.ClaimCache != nil {
+		in.ClaimCache[sid] = dispatchCachedClaim{owns: false, claimID: ""}
 	}
 	return false, ""
 }
 
 func dispatchLaneBusyClaim(in dispatchExplainInput, sessions []sessionpkg.Info, target string) (string, bool) {
 	for _, s := range matchingTargetSessions(sessions, target) {
-		if !dispatchSessionIsLive(s) {
+		if !dispatchSessionIsLiveWith(in, s) {
 			continue
 		}
 		if owns, claimID := dispatchSessionLiveClaim(in, s); owns && claimID != "" {
@@ -643,8 +743,8 @@ func detectWorkspaceBoundSession(in dispatchExplainInput, info sessionpkg.Info, 
 		return dispatchBoundSession{}, false
 	}
 	var oldID string
-	if in.SessionStore != nil && strings.TrimSpace(info.ID) != "" {
-		if id, err := sessionFrontDoor(in.SessionStore).CurrentClaimBeadID(info.ID); err == nil && id != "" {
+	if store := resolveDispatchSessionStore(in, strings.TrimSpace(info.ID)); store != nil && strings.TrimSpace(info.ID) != "" {
+		if id, err := sessionFrontDoor(store).CurrentClaimBeadID(info.ID); err == nil && id != "" {
 			oldID = id
 		}
 	}
@@ -654,51 +754,93 @@ func detectWorkspaceBoundSession(in dispatchExplainInput, info sessionpkg.Info, 
 	if oldID == "" || oldID == currentBeadID {
 		return dispatchBoundSession{}, false
 	}
-	oldStatus := "closed"
-	if oldWork, ok := lookupDispatchWorkBead(in, oldID); ok {
-		if oldWork.Status != "closed" {
-			return dispatchBoundSession{}, false
-		}
-		oldStatus = oldWork.Status
+	oldWork, ok := lookupDispatchWorkBead(in, oldID)
+	if !ok || oldWork.Status != "closed" {
+		return dispatchBoundSession{}, false
 	}
 	return dispatchBoundSession{
 		info:      info,
 		oldID:     oldID,
-		oldStatus: oldStatus,
+		oldStatus: oldWork.Status,
 	}, true
 }
 
-func dispatchNotReadyLine(in dispatchExplainInput, b beads.Bead, now time.Time) (string, bool) {
+func dispatchNotReadyLine(in dispatchExplainInput, b beads.Bead, target string, now time.Time) (string, bool) {
+	prefix := "not slung:"
+	if in.StatusScan {
+		if target != "" {
+			prefix = fmt.Sprintf("routed to %s:", target)
+		} else {
+			prefix = "waiting:"
+		}
+	}
 	if blockerDesc, blocked := dispatchBlockingDependency(in, b); blocked {
-		return fmt.Sprintf("not slung: %s is blocked by %s", b.ID, blockerDesc), true
+		return fmt.Sprintf("%s %s is blocked by %s", prefix, b.ID, blockerDesc), true
+	}
+	if b.IsBlocked != nil && *b.IsBlocked {
+		return fmt.Sprintf("%s %s is blocked", prefix, b.ID), true
 	}
 	for _, label := range b.Labels {
 		for _, holdLabel := range beadmeta.DispatchHoldLabels {
 			if strings.TrimSpace(label) == holdLabel {
-				return fmt.Sprintf("not slung: %s is under hold label %s", b.ID, holdLabel), true
+				return fmt.Sprintf("%s %s is under hold label %s", prefix, b.ID, holdLabel), true
 			}
 		}
 	}
-	if b.Status == "deferred" || beads.IsDeferred(b, now) {
+	if b.IndefinitelyDeferred || b.Status == "deferred" || beads.IsDeferred(b, now) {
 		if b.DeferUntil != nil && now.Before(*b.DeferUntil) {
-			return fmt.Sprintf("not slung: %s is deferred until %s", b.ID, b.DeferUntil.UTC().Format(time.RFC3339)), true
+			return fmt.Sprintf("%s %s is deferred until %s", prefix, b.ID, b.DeferUntil.UTC().Format(time.RFC3339)), true
 		}
-		return fmt.Sprintf("not slung: %s is deferred", b.ID), true
+		return fmt.Sprintf("%s %s is deferred", prefix, b.ID), true
 	}
 	if until, ok := parseRFC3339Metadata(b.Metadata[beadmeta.BudgetDeferredUntilMetadataKey]); ok && now.Before(until) {
-		return fmt.Sprintf("not slung: %s is deferred until %s", b.ID, until.UTC().Format(time.RFC3339)), true
+		return fmt.Sprintf("%s %s is deferred until %s", prefix, b.ID, until.UTC().Format(time.RFC3339)), true
 	}
 	if b.Status == "blocked" {
-		return fmt.Sprintf("not slung: %s is blocked", b.ID), true
+		return fmt.Sprintf("%s %s is blocked", prefix, b.ID), true
 	}
 	return "", false
 }
 
 func dispatchBlockingDependency(in dispatchExplainInput, b beads.Bead) (string, bool) {
+	deps := make([]beads.Dep, 0, len(b.Dependencies))
+	type depKey struct {
+		typ string
+		id  string
+	}
+	seen := make(map[depKey]bool, len(b.Dependencies))
 	for _, dep := range b.Dependencies {
-		switch strings.TrimSpace(dep.Type) {
+		k := depKey{typ: strings.TrimSpace(dep.Type), id: strings.TrimSpace(dep.DependsOnID)}
+		if k.id == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		deps = append(deps, dep)
+	}
+	if in.WorkStore != nil && strings.TrimSpace(b.ID) != "" {
+		if storeDeps, err := in.WorkStore.DepList(b.ID, "down"); err == nil {
+			for _, dep := range storeDeps {
+				k := depKey{typ: strings.TrimSpace(dep.Type), id: strings.TrimSpace(dep.DependsOnID)}
+				if k.id == "" || seen[k] {
+					continue
+				}
+				seen[k] = true
+				deps = append(deps, dep)
+			}
+		}
+	}
+
+	for _, dep := range deps {
+		depType := strings.TrimSpace(dep.Type)
+		switch depType {
 		case "", "blocks", "waits-for", "conditional-blocks":
 		default:
+			continue
+		}
+		// When the backing store already computed readiness and reported
+		// IsBlocked == false, a waits-for gate is satisfied even while its
+		// spawner bead remains open.
+		if depType == "waits-for" && b.IsBlocked != nil && !*b.IsBlocked {
 			continue
 		}
 		depID := strings.TrimSpace(dep.DependsOnID)
@@ -709,11 +851,17 @@ func dispatchBlockingDependency(in dispatchExplainInput, b beads.Bead) (string, 
 		if !ok {
 			return fmt.Sprintf("%s (unresolved)", depID), true
 		}
+		if blocker.Status == "pinned" {
+			continue
+		}
 		if blocker.Status != "closed" {
 			return fmt.Sprintf("%s (%s)", blocker.ID, blocker.Status), true
 		}
 		if strings.TrimSpace(blocker.Metadata[beadmeta.OutcomeMetadataKey]) == "fail" {
 			return fmt.Sprintf("%s (closed, failed)", blocker.ID), true
+		}
+		if strings.TrimSpace(blocker.Metadata[beadmeta.WorkOutcomeMetadataKey]) == "blocked" {
+			return fmt.Sprintf("%s (closed, blocked)", blocker.ID), true
 		}
 	}
 	return "", false
@@ -747,6 +895,25 @@ func lookupDispatchWorkBead(in dispatchExplainInput, id string) (beads.Bead, boo
 	return beads.Bead{}, false
 }
 
+func sessionMatchesDispatchTarget(s sessionpkg.Info, target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	if strings.TrimSpace(s.Template) == target ||
+		strings.TrimSpace(s.Alias) == target ||
+		strings.TrimSpace(s.AgentName) == target ||
+		strings.TrimSpace(s.ID) == target {
+		return true
+	}
+	for _, id := range sessionpkg.AssigneeIdentities(s) {
+		if id == target {
+			return true
+		}
+	}
+	return false
+}
+
 func matchingTargetSessions(sessions []sessionpkg.Info, target string) []sessionpkg.Info {
 	target = strings.TrimSpace(target)
 	if target == "" {
@@ -757,10 +924,7 @@ func matchingTargetSessions(sessions []sessionpkg.Info, target string) []session
 		if s.Closed {
 			continue
 		}
-		if strings.TrimSpace(s.Template) == target ||
-			strings.TrimSpace(s.Alias) == target ||
-			strings.TrimSpace(s.AgentName) == target ||
-			strings.TrimSpace(s.ID) == target {
+		if sessionMatchesDispatchTarget(s, target) {
 			out = append(out, s)
 		}
 	}
@@ -775,6 +939,11 @@ func findDispatchSession(sessions []sessionpkg.Info, key string) (sessionpkg.Inf
 	for _, s := range sessions {
 		if s.ID == key || strings.TrimSpace(s.SessionName) == key || strings.TrimSpace(s.Alias) == key {
 			return s, true
+		}
+		for _, ident := range sessionpkg.AssigneeIdentities(s) {
+			if ident == key {
+				return s, true
+			}
 		}
 	}
 	return sessionpkg.Info{}, false
@@ -792,9 +961,15 @@ func findDispatchAgentConfig(cfg *config.City, target string) *config.Agent {
 	return nil
 }
 
-func dispatchPoolCapacity(agentCfg *config.Agent, liveBusyCount int) int {
-	if agentCfg != nil && agentCfg.MaxActiveSessions != nil && *agentCfg.MaxActiveSessions > 0 {
-		return *agentCfg.MaxActiveSessions
+// dispatchPoolCapacity resolves the target lane's effective active-session cap
+// via Agent.ResolvedMaxActiveSessions. A return value of 0 means unlimited.
+func dispatchPoolCapacity(cfg *config.City, agentCfg *config.Agent, liveBusyCount int) int {
+	if agentCfg != nil {
+		capPtr := agentCfg.ResolvedMaxActiveSessions(cfg)
+		if capPtr == nil || *capPtr < 0 {
+			return 0
+		}
+		return *capPtr
 	}
 	if liveBusyCount > 1 {
 		return liveBusyCount
