@@ -501,17 +501,42 @@ func probeAntigravity(homeDir string) providerProbeResult {
 		return providerProbeResult{status: probeStatusNotInstalled, detail: "agy executable not found in probe PATH"}
 	}
 
-	data, err := os.ReadFile(filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return providerProbeResult{status: probeStatusNeedsAuth, detail: "missing ~/.gemini/antigravity-cli/antigravity-oauth-token"}
+	cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+	var unreadable []string
+	for _, name := range antigravityOAuthTokenFiles {
+		data, err := os.ReadFile(filepath.Join(cliDir, name))
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				unreadable = append(unreadable, antigravityTokenDisplayPath(name))
+			}
+			continue
 		}
-		return providerProbeResult{status: probeStatusProbeError, detail: "failed to read Antigravity OAuth token"}
+		if strings.TrimSpace(string(data)) != "" {
+			return providerProbeResult{status: probeStatusConfigured}
+		}
 	}
-	if strings.TrimSpace(string(data)) == "" {
-		return providerProbeResult{status: probeStatusNeedsAuth, detail: "Antigravity OAuth token is empty"}
+	if len(unreadable) > 0 {
+		return providerProbeResult{status: probeStatusProbeError, detail: "failed to read Antigravity OAuth token " + strings.Join(unreadable, " and ")}
 	}
-	return providerProbeResult{status: probeStatusConfigured}
+	paths := make([]string, 0, len(antigravityOAuthTokenFiles))
+	for _, name := range antigravityOAuthTokenFiles {
+		paths = append(paths, antigravityTokenDisplayPath(name))
+	}
+	return providerProbeResult{status: probeStatusNeedsAuth, detail: "missing or empty Antigravity OAuth token: " + strings.Join(paths, " and ")}
+}
+
+// antigravityOAuthTokenFiles names agy's OAuth token files under
+// ~/.gemini/antigravity-cli in probe order. agy 1.5.30 signs in to the
+// -unified file; earlier releases write antigravity-oauth-token. The
+// antigravity-oauth-token-unified-session file agy writes beside them is
+// not a token and is never read.
+var antigravityOAuthTokenFiles = []string{
+	"antigravity-oauth-token-unified",
+	"antigravity-oauth-token",
+}
+
+func antigravityTokenDisplayPath(name string) string {
+	return "~/.gemini/antigravity-cli/" + name
 }
 
 func probeMimoCode(homeDir string) providerProbeResult {
