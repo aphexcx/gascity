@@ -45,22 +45,39 @@ func sessionTriggerTargetParked(target beads.Bead) bool {
 
 // sessionTriggerTargetClaimedElsewhere reports whether bead's live claim names
 // someone other than the session info describes. The assignee is the claim,
-// whether gc hook --claim or a hand claim (bd update --claim) wrote it, and it
-// is this session's own when it is one of the identities the session answers
-// to (session.AssigneeIdentities) or the agent it runs. gc.session_id is only
-// consulted for an in_progress bead with no assignee: it is a durable
-// back-reference that a reopen or an orphan release leaves behind, so on an
-// unclaimed bead it names a past claimant, not a present one.
+// whether gc hook --claim or a hand claim (bd update --claim) wrote it:
+//
+//   - under a name only this session holds -- its bead ID, session_name,
+//     configured named identity or current alias -- the claim is its own, even
+//     while gc.session_id still names an older session: a claim writes the
+//     assignee before it stamps gc.session_id.
+//   - under a name other sessions may hold too -- the template and agent_name,
+//     which can name the agent rather than this session (every session of a
+//     single-session agent carries the agent's name in both), or a former
+//     alias, which another session may have taken since -- the name cannot say
+//     whose claim it is, and gc.session_id decides as it does for an
+//     unassigned bead.
+//   - under any other name, the claim is someone else's.
+//
+// gc.session_id is a durable back-reference that a reopen or an orphan
+// release leaves behind, so it names a claimant only on an in_progress bead,
+// and that claimant is this session only when it is this session's bead ID.
 func sessionTriggerTargetClaimedElsewhere(bead beads.Bead, info session.Info) bool {
-	claimant := strings.TrimSpace(bead.Assignee)
-	if claimant == "" && bead.Status == "in_progress" {
-		claimant = strings.TrimSpace(bead.Metadata[beadmeta.SessionIDMetadataKey])
+	if assignee := strings.TrimSpace(bead.Assignee); assignee != "" {
+		if sessionNameIn(assignee, info.ID, info.SessionNameMetadata, info.ConfiguredNamedIdentity, info.Alias) {
+			return false
+		}
+		if !sessionNameIn(assignee, append([]string{info.Template, info.AgentName}, info.AliasHistory...)...) {
+			return true
+		}
 	}
-	if claimant == "" {
-		return false
-	}
-	own := append(session.AssigneeIdentities(info), strings.TrimSpace(info.Template), strings.TrimSpace(info.AgentName))
-	return !slices.Contains(own, claimant)
+	stamp := strings.TrimSpace(bead.Metadata[beadmeta.SessionIDMetadataKey])
+	return bead.Status == "in_progress" && stamp != "" && stamp != strings.TrimSpace(info.ID)
+}
+
+// sessionNameIn reports whether name is one of names, each trimmed.
+func sessionNameIn(name string, names ...string) bool {
+	return slices.ContainsFunc(names, func(n string) bool { return strings.TrimSpace(n) == name })
 }
 
 // sessionTriggerStale reads info's trigger target from target and reports

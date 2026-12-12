@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -22,6 +23,8 @@ import (
 // the pool path stamped gc.trigger_bead_id/gc.trigger_bead_store_ref while the
 // lane held the ticket, and once the ticket ends no pool request names the
 // session again, so only the open-session backfill in buildDesiredState sees it.
+// Its alias is the agent's qualified name, the alias `gc session new` gives a
+// single-session agent's session and the name its claims are assigned under.
 type manualTriggerFixture struct {
 	cityPath  string
 	cfg       *config.City
@@ -61,34 +64,48 @@ func newManualTriggerFixture(t *testing.T, trigger beads.Bead, sessionMetadata m
 		if _, err := rigStore.Create(trigger); err != nil {
 			t.Fatalf("create rig trigger bead: %v", err)
 		}
-		if trigger.Status == "closed" {
+		// Create always stores "open"; carry the status the case names.
+		switch trigger.Status {
+		case "closed":
 			if err := rigStore.Close(trigger.ID); err != nil {
 				t.Fatalf("close rig trigger bead: %v", err)
 			}
+		case "in_progress":
+			if err := rigStore.Update(trigger.ID, beads.UpdateOpts{Status: &trigger.Status}); err != nil {
+				t.Fatalf("mark rig trigger bead in_progress: %v", err)
+			}
 		}
 	}
+	cityStore := beads.NewMemStore()
+	sessionID := createManualSessionBead(t, cityStore, manualTriggerSessionName, sessionMetadata)
+	return manualTriggerFixture{cityPath: cityPath, cfg: cfg, cityStore: cityStore, rigStore: rigStore, sessionID: sessionID}
+}
+
+// createManualSessionBead stores an open manual session of the agent under
+// sessionName, with metadata on top of the shape the fixture's sessions share,
+// and returns its bead ID.
+func createManualSessionBead(t *testing.T, store beads.Store, sessionName string, sessionMetadata map[string]string) string {
+	t.Helper()
 	metadata := map[string]string{
 		"template":       manualTriggerTemplate,
 		"agent_name":     manualTriggerTemplate,
-		"session_name":   manualTriggerSessionName,
+		"alias":          manualTriggerTemplate,
+		"session_name":   sessionName,
 		"state":          "asleep",
 		"session_origin": "manual",
 		"manual_session": "true",
 	}
-	for k, v := range sessionMetadata {
-		metadata[k] = v
-	}
-	cityStore := beads.NewMemStore()
-	sess, err := cityStore.Create(beads.Bead{
+	maps.Copy(metadata, sessionMetadata)
+	sess, err := store.Create(beads.Bead{
 		Title:    manualTriggerTemplate,
 		Type:     sessionBeadType,
 		Labels:   []string{sessionBeadLabel, "agent:" + manualTriggerTemplate, "template:" + manualTriggerTemplate},
 		Metadata: metadata,
 	})
 	if err != nil {
-		t.Fatalf("create session bead: %v", err)
+		t.Fatalf("create session bead %s: %v", sessionName, err)
 	}
-	return manualTriggerFixture{cityPath: cityPath, cfg: cfg, cityStore: cityStore, rigStore: rigStore, sessionID: sess.ID}
+	return sess.ID
 }
 
 func (f manualTriggerFixture) build(t *testing.T, rigStores map[string]beads.Store) (DesiredStateResult, string) {
@@ -117,6 +134,13 @@ func rigTriggerStamp(triggerID string) map[string]string {
 		beadmeta.TriggerBeadStoreRefMetadataKey: "rig:frontend",
 		beadmeta.CurrentClaimBeadIDMetadataKey:  triggerID,
 	}
+}
+
+// rigTriggerStampWith is rigTriggerStamp plus further session metadata.
+func rigTriggerStampWith(triggerID string, session map[string]string) map[string]string {
+	stamp := rigTriggerStamp(triggerID)
+	maps.Copy(stamp, session)
+	return stamp
 }
 
 // TestBuildDesiredState_ManualSessionClearsClosedRigTrigger is the reported
@@ -173,12 +197,40 @@ func TestBuildDesiredState_ManualSessionClearsAbsentRigTrigger(t *testing.T) {
 // TestBuildDesiredState_ManualSessionClearsRigTriggerClaimedByAnotherSession:
 // a ticket another session or a person now holds no longer belongs to this
 // lane, so the lane's worktree must not be re-aimed at it. A hand claim
-// (bd update --claim) stamps no gc.session_id; its assignee is the claim.
+// (bd update --claim) stamps no gc.session_id; its assignee is the claim. A
+// claim under a name this session shares with others -- the agent's name,
+// which another session of the agent may hold as its alias, or a former alias
+// of this session now held by another -- is someone else's when its
+// gc.session_id names another session.
 func TestBuildDesiredState_ManualSessionClearsRigTriggerClaimedByAnotherSession(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		trigger beads.Bead
+		session map[string]string
+		// holderAlias, when set, is the current alias of another open session
+		// of the agent: the session whose claim the trigger carries.
+		holderAlias string
+		trigger     beads.Bead
 	}{
+		{
+			name:        "claimed under the agent's name by the session that holds it as its alias",
+			session:     map[string]string{"alias": "lane-2"},
+			holderAlias: manualTriggerTemplate,
+			trigger: beads.Bead{
+				ID: "fe-1", Title: "handed-over ticket", Type: "task", Status: "in_progress",
+				Assignee: manualTriggerTemplate,
+				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "ss-9"},
+			},
+		},
+		{
+			name:        "claimed under a former alias by the session that holds it now",
+			session:     map[string]string{"alias": "lane-2", "alias_history": "lane-a"},
+			holderAlias: "lane-a",
+			trigger: beads.Bead{
+				ID: "fe-1", Title: "handed-over ticket", Type: "task", Status: "in_progress",
+				Assignee: "lane-a",
+				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "ss-9"},
+			},
+		},
 		{
 			name: "claimed by another session",
 			trigger: beads.Bead{
@@ -196,10 +248,20 @@ func TestBuildDesiredState_ManualSessionClearsRigTriggerClaimedByAnotherSession(
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newManualTriggerFixture(t, tc.trigger, rigTriggerStamp("fe-1"))
+			f := newManualTriggerFixture(t, tc.trigger, rigTriggerStampWith("fe-1", tc.session))
+			if tc.holderAlias != "" {
+				createManualSessionBead(t, f.cityStore, "s-frontend-worker-holder", map[string]string{"alias": tc.holderAlias})
+			}
 
-			f.build(t, map[string]beads.Store{"frontend": f.rigStore})
+			result, stderr := f.build(t, map[string]beads.Store{"frontend": f.rigStore})
 
+			tp, ok := result.State[manualTriggerSessionName]
+			if !ok {
+				t.Fatalf("desired state missing manual session %q; keys=%v stderr=%q", manualTriggerSessionName, mapKeys(result.State), stderr)
+			}
+			if got := tp.Env["GC_TRIGGER_BEAD_ID"]; got != "" {
+				t.Errorf("GC_TRIGGER_BEAD_ID = %q, want unset for a ticket someone else claimed", got)
+			}
 			meta := f.sessionMetadata(t)
 			if v := meta[beadmeta.TriggerBeadIDMetadataKey]; v != "" {
 				t.Errorf("durable trigger = %q, want cleared for a ticket someone else claimed", v)
@@ -216,42 +278,63 @@ func TestBuildDesiredState_ManualSessionClearsRigTriggerClaimedByAnotherSession(
 func TestBuildDesiredState_ManualSessionKeepsOwnOpenRigTrigger(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		trigger func(sessionID string) beads.Bead
+		session map[string]string
+		trigger beads.Bead
+		// ownStamp stamps the trigger's gc.session_id with this session's
+		// bead ID, as gc hook --claim does once its claim lands.
+		ownStamp bool
 	}{
 		{
-			name: "claimed by this session",
-			trigger: func(string) beads.Bead {
-				return beads.Bead{ID: "fe-1", Title: "own ticket", Type: "task", Status: "in_progress", Assignee: manualTriggerTemplate}
+			name:    "claimed by this session",
+			trigger: beads.Bead{ID: "fe-1", Title: "own ticket", Type: "task", Status: "in_progress", Assignee: manualTriggerTemplate},
+		},
+		{
+			// A claim writes the assignee first and gc.session_id after, so a
+			// reopened ticket briefly carries this lane's claim under its alias
+			// beside the older session's stamp.
+			name: "claimed by this session, an older session's stamp not yet replaced",
+			trigger: beads.Bead{
+				ID: "fe-1", Title: "own ticket", Type: "task", Status: "in_progress", Assignee: manualTriggerTemplate,
+				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "ss-old"},
 			},
+		},
+		{
+			// A single-session agent's session claims under the agent's name
+			// whatever alias it was given; its own stamp makes the claim its own.
+			name:     "claimed under the agent's name by this session with an alias of its own",
+			session:  map[string]string{"alias": "lane-2"},
+			trigger:  beads.Bead{ID: "fe-1", Title: "own ticket", Type: "task", Status: "in_progress", Assignee: manualTriggerTemplate},
+			ownStamp: true,
 		},
 		{
 			// A trigger stamped before the claim (a re-aim by sling --reassign,
 			// or a pool dispatch) looks like this: routed, open, unassigned.
 			name: "routed and not yet claimed",
-			trigger: func(string) beads.Bead {
-				return beads.Bead{
-					ID: "fe-1", Title: "next ticket", Type: "task", Status: "open",
-					Metadata: map[string]string{"gc.routed_to": manualTriggerTemplate},
-				}
+			trigger: beads.Bead{
+				ID: "fe-1", Title: "next ticket", Type: "task", Status: "open",
+				Metadata: map[string]string{"gc.routed_to": manualTriggerTemplate},
 			},
 		},
 		{
 			// A reopened or released ticket keeps the gc.session_id of the
 			// session that last claimed it; that past claim is not a live one.
 			name: "reopened after another session's claim",
-			trigger: func(string) beads.Bead {
-				return beads.Bead{
-					ID: "fe-1", Title: "reopened ticket", Type: "task", Status: "open",
-					Metadata: map[string]string{
-						"gc.routed_to":                manualTriggerTemplate,
-						beadmeta.SessionIDMetadataKey: "ss-old",
-					},
-				}
+			trigger: beads.Bead{
+				ID: "fe-1", Title: "reopened ticket", Type: "task", Status: "open",
+				Metadata: map[string]string{
+					"gc.routed_to":                manualTriggerTemplate,
+					beadmeta.SessionIDMetadataKey: "ss-old",
+				},
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newManualTriggerFixture(t, tc.trigger(""), rigTriggerStamp("fe-1"))
+			f := newManualTriggerFixture(t, tc.trigger, rigTriggerStampWith("fe-1", tc.session))
+			if tc.ownStamp {
+				if err := f.rigStore.Update("fe-1", beads.UpdateOpts{Metadata: map[string]string{beadmeta.SessionIDMetadataKey: f.sessionID}}); err != nil {
+					t.Fatalf("stamp own claim: %v", err)
+				}
+			}
 			rigRec := beadstest.NewRecordingStore(f.rigStore)
 
 			result, stderr := f.build(t, map[string]beads.Store{"frontend": rigRec})

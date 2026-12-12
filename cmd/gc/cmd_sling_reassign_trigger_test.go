@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -11,9 +12,11 @@ import (
 )
 
 // reassignTriggerFixture routes rig work (prefix "fe") to a single-session
-// agent in that rig whose one session bead lives in the city store. The rig
-// holds fe-1, the ticket the session last worked, and fe-2, the ticket the
-// operator now slings to the lane with --reassign.
+// agent in that rig whose one session bead lives in the city store, under the
+// agent's qualified name as its alias (what `gc session new` gives a
+// single-session agent's session). The rig holds fe-1, the ticket the session
+// last worked, and fe-2, the ticket the operator now slings to the lane with
+// --reassign.
 type reassignTriggerFixture struct {
 	agent     config.Agent
 	deps      slingDeps
@@ -42,6 +45,7 @@ func newReassignTriggerFixture(t *testing.T, maxActive int, lastTicket beads.Bea
 	metadata := map[string]string{
 		"template":       a.QualifiedName(),
 		"agent_name":     a.QualifiedName(),
+		"alias":          a.QualifiedName(),
 		"session_name":   "s-frontend-worker",
 		"state":          "asleep",
 		"session_origin": "manual",
@@ -92,6 +96,23 @@ func staleRigTriggerStamp() map[string]string {
 	}
 }
 
+// staleRigTriggerStampWith is staleRigTriggerStamp plus further session
+// metadata.
+func staleRigTriggerStampWith(session map[string]string) map[string]string {
+	stamp := staleRigTriggerStamp()
+	maps.Copy(stamp, session)
+	return stamp
+}
+
+// claimedBySession is fe-1 claimed under assignee by the session whose bead
+// ID is sessionID, as gc hook --claim leaves it once both its writes land.
+func claimedBySession(assignee, sessionID string) beads.Bead {
+	return beads.Bead{
+		ID: "fe-1", Title: "claimed ticket", Type: "task", Status: "in_progress", Assignee: assignee,
+		Metadata: map[string]string{beadmeta.SessionIDMetadataKey: sessionID},
+	}
+}
+
 // TestSlingReassignRestampsManualLaneTrigger is the operator's recovery move:
 // the lane's trigger still names a ticket it closed, and `gc sling <lane>
 // <ticket> --reassign` must re-aim the lane's session at the new ticket (and
@@ -111,6 +132,18 @@ func TestSlingReassignRestampsManualLaneTrigger(t *testing.T) {
 			name:       "trigger claimed by hand",
 			lastTicket: beads.Bead{ID: "fe-1", Title: "hand-claimed ticket", Type: "task", Status: "in_progress", Assignee: "hand-claimer"},
 			stamp:      staleRigTriggerStamp(),
+		},
+		{
+			// Another session of the agent holds the agent's name as its alias
+			// and claimed the ticket under it; this lane has an alias of its own.
+			name:       "trigger claimed under the agent's name by the session that holds it as its alias",
+			lastTicket: claimedBySession("frontend/worker", "ss-9"),
+			stamp:      staleRigTriggerStampWith(map[string]string{"alias": "lane-2"}),
+		},
+		{
+			name:       "trigger claimed under a former alias by the session that holds it now",
+			lastTicket: claimedBySession("lane-a", "ss-9"),
+			stamp:      staleRigTriggerStampWith(map[string]string{"alias": "lane-2", "alias_history": "lane-a"}),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -142,14 +175,23 @@ func TestSlingReassignRestampsManualLaneTrigger(t *testing.T) {
 func TestSlingReassignLeavesLaneMidTicket(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		session    map[string]string
 		lastTicket beads.Bead
 	}{
 		{
-			name: "own claimed ticket",
-			lastTicket: beads.Bead{
-				ID: "fe-1", Title: "own ticket", Type: "task", Status: "in_progress", Assignee: "frontend/worker",
-				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: reassignTriggerSessionID},
-			},
+			name:       "own claimed ticket",
+			lastTicket: claimedBySession("frontend/worker", reassignTriggerSessionID),
+		},
+		{
+			// A claim writes the assignee first and gc.session_id after: the
+			// lane's claim under its alias beside an older session's stamp.
+			name:       "own claim, an older session's stamp not yet replaced",
+			lastTicket: claimedBySession("frontend/worker", "ss-old"),
+		},
+		{
+			name:       "own claim under the agent's name by a lane with an alias of its own",
+			session:    map[string]string{"alias": "lane-2"},
+			lastTicket: claimedBySession("frontend/worker", reassignTriggerSessionID),
 		},
 		{
 			name: "re-aimed at a reopened ticket, not yet claimed",
@@ -163,7 +205,7 @@ func TestSlingReassignLeavesLaneMidTicket(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newReassignTriggerFixture(t, 1, tc.lastTicket, staleRigTriggerStamp())
+			f := newReassignTriggerFixture(t, 1, tc.lastTicket, staleRigTriggerStampWith(tc.session))
 
 			f.sling(t, true)
 
