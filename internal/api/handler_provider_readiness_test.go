@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -1170,6 +1171,134 @@ func TestHandleProviderReadinessReturnsNeedsAuthForAntigravityWithoutToken(t *te
 	assertProviderStatus(t, h, state, "/provider-readiness?providers=antigravity&fresh=1", "antigravity", probeStatusNeedsAuth)
 }
 
+func TestHandleProviderReadinessAntigravityTokenFiles(t *testing.T) {
+	const (
+		unified = "antigravity-oauth-token-unified"
+		legacy  = "antigravity-oauth-token"
+		session = "antigravity-oauth-token-unified-session"
+		// tokenValue and sessionValue are file contents the detail must
+		// never carry.
+		tokenValue   = "ya29.test-access-token"
+		sessionValue = "test-session-state"
+	)
+	// legacyNameRE matches the legacy file name only where it is not the
+	// prefix of the unified or session names.
+	legacyNameRE := regexp.MustCompile(`antigravity-oauth-token($|[^-])`)
+
+	tests := []struct {
+		name       string
+		files      map[string]string
+		dirs       []string
+		wantStatus string
+		// wantBothNames requires the detail to name the unified and the
+		// legacy token files.
+		wantBothNames bool
+	}{
+		{
+			name:       "unified file only",
+			files:      map[string]string{unified: tokenValue},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "legacy file only",
+			files:      map[string]string{legacy: tokenValue},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "unified empty and legacy set",
+			files:      map[string]string{unified: "", legacy: tokenValue},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "unified set and legacy empty",
+			files:      map[string]string{unified: tokenValue, legacy: " \n"},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:          "neither file",
+			wantStatus:    probeStatusNeedsAuth,
+			wantBothNames: true,
+		},
+		{
+			name:          "unified empty and no legacy",
+			files:         map[string]string{unified: "  \n"},
+			wantStatus:    probeStatusNeedsAuth,
+			wantBothNames: true,
+		},
+		{
+			name:          "session file alone",
+			files:         map[string]string{session: sessionValue},
+			wantStatus:    probeStatusNeedsAuth,
+			wantBothNames: true,
+		},
+		{
+			name:       "unified unreadable and legacy set",
+			files:      map[string]string{legacy: tokenValue},
+			dirs:       []string{unified},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "unified unreadable and no legacy",
+			dirs:       []string{unified},
+			wantStatus: probeStatusProbeError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			binDir := filepath.Join(homeDir, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatalf("mkdir bin: %v", err)
+			}
+			writeExecutable(t, binDir, "agy", "#!/bin/sh\nexit 0\n")
+
+			cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+			if err := os.MkdirAll(cliDir, 0o755); err != nil {
+				t.Fatalf("mkdir antigravity dir: %v", err)
+			}
+			for name, content := range tt.files {
+				if err := os.WriteFile(filepath.Join(cliDir, name), []byte(content), 0o600); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			for _, name := range tt.dirs {
+				if err := os.MkdirAll(filepath.Join(cliDir, name), 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", name, err)
+				}
+			}
+
+			t.Setenv("HOME", homeDir)
+			originalPathEnv := providerProbePathEnv
+			providerProbePathEnv = binDir
+			defer func() {
+				providerProbePathEnv = originalPathEnv
+			}()
+
+			state := newFakeState(t)
+			h := newTestCityHandler(t, state)
+			got := providerReadinessFor(t, h, state, "/provider-readiness?providers=antigravity&fresh=1", "antigravity")
+			if got.Status != tt.wantStatus {
+				t.Fatalf("antigravity status = %q (detail %q), want %q", got.Status, got.Detail, tt.wantStatus)
+			}
+			if tt.wantBothNames {
+				if !strings.Contains(got.Detail, unified) {
+					t.Errorf("antigravity detail = %q, want it to name %s", got.Detail, unified)
+				}
+				if !legacyNameRE.MatchString(got.Detail) {
+					t.Errorf("antigravity detail = %q, want it to name %s", got.Detail, legacy)
+				}
+			}
+			if strings.Contains(got.Detail, session) {
+				t.Errorf("antigravity detail = %q, must not name %s", got.Detail, session)
+			}
+			if strings.Contains(got.Detail, tokenValue) || strings.Contains(got.Detail, sessionValue) {
+				t.Errorf("antigravity detail = %q leaks token file content", got.Detail)
+			}
+		})
+	}
+}
+
 func TestHandleProviderReadinessReturnsInvalidConfigurationForUnsupportedAuthModes(t *testing.T) {
 	homeDir := t.TempDir()
 	binDir := filepath.Join(homeDir, "bin")
@@ -1644,6 +1773,27 @@ func assertProviderStatus(t *testing.T, h http.Handler, state State, path, provi
 	if got := resp.Providers[provider].Status; got != want {
 		t.Fatalf("%s status = %q, want %q", provider, got, want)
 	}
+}
+
+func providerReadinessFor(t *testing.T, h http.Handler, state State, path, provider string) providerReadiness {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, cityURL(state, path), nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	var resp providerReadinessResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	got, ok := resp.Providers[provider]
+	if !ok {
+		t.Fatalf("response has no %s entry (body: %s)", provider, rec.Body.String())
+	}
+	return got
 }
 
 func assertGitHubCLIReadinessStatus(t *testing.T, h http.Handler, state State, want string) {
