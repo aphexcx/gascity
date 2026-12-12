@@ -127,6 +127,21 @@ The spec is the full reference. A brief summary of the surfaces:
 - **Config & packs.** Per-city config and pack metadata under
   `/v0/city/{cityName}/config` and `/v0/city/{cityName}/packs`.
 
+### Where the provider checks look
+
+The readiness routes, `gc init` and `gc doctor` decide whether a provider's
+program is installed by walking a fixed list of folders, not the process's
+`PATH`: the home's `.local/bin` and `bin`, the system folders, the tool
+folders that exist under the home, then the platform's package-manager
+folders. To add folders to that walk, set `GC_PROVIDER_PROBE_PATH` in the
+environment of the gc process (the supervisor, or the `gc` command) to a list
+in the platform's `PATH` form. Only absolute folders count; empty and
+relative entries and repeats are dropped. The named folders come after the
+fixed list, so a program the fixed list finds is never replaced by one in a
+named folder. A program a check runs (the Claude and GitHub checks run
+theirs) gets the same list as its `PATH`, named folders last. Unset or
+empty, the walk is the fixed list alone.
+
 ## External-conversation bindings
 
 Inspect a conversation before removing its route with
