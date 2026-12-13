@@ -3,9 +3,15 @@ package hooks
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -172,5 +178,338 @@ func TestCodexInspectionFailureNamesLauncher(t *testing.T) {
 	_, _, err := inspectCodexHooks(context.Background(), launcher, t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), launcher) {
 		t.Fatalf("inspection must name the failed launcher: %v", err)
+	}
+}
+
+// fakeCodexLauncher is a Codex app-server stand-in for TrustCodexManagedHooks.
+// It counts its launches and answers hooks/list from hooks-list.json, so a test
+// can tell whether trust was verified on record or re-inspected through the
+// launcher.
+type fakeCodexLauncher struct {
+	dir, home, launcher string
+}
+
+func newFakeCodexLauncher(t *testing.T) fakeCodexLauncher {
+	t.Helper()
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "codex")
+	body := `#!/bin/sh
+[ "$#" = 1 ] && [ "$1" = app-server ] || exit 21
+echo launched >> "$FAKE_CODEX_DIR/launches"
+read -r request || exit 22
+printf '{"id":1,"result":{"codexHome":"%s"}}\n' "$FAKE_CODEX_DIR/home"
+read -r request || exit 23
+read -r request || exit 24
+if [ -f "$FAKE_CODEX_DIR/edit-during-inspection" ]; then
+  printf ' ' >> "$(cat "$FAKE_CODEX_DIR/edit-during-inspection")"
+fi
+printf '{"id":2,"result":%s}\n' "$(cat "$FAKE_CODEX_DIR/hooks-list.json")"
+`
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return fakeCodexLauncher{dir: dir, home: home, launcher: "FAKE_CODEX_DIR=" + shellquote.Quote(dir) + " " + shellquote.Quote(script)}
+}
+
+func (f fakeCodexLauncher) list(t *testing.T, workDir string, hooks []codexHook) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"data": []any{map[string]any{"cwd": workDir, "hooks": hooks}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, "hooks-list.json"), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f fakeCodexLauncher) launches(t *testing.T) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.dir, "launches"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "launched\n")
+}
+
+func (f fakeCodexLauncher) trustedHashes(t *testing.T) map[string]codexHookState {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(f.home, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	states, err := codexHookStates(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return states
+}
+
+func (f fakeCodexLauncher) writeConfig(t *testing.T, data string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.home, "config.toml"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// bundledCodexHookList is the hooks/list answer Codex gives for a lane whose
+// hooks.json is the bundled overlay: one entry per managed handler, keyed the
+// way Codex keys them, with a stand-in definition hash.
+func bundledCodexHookList(t *testing.T, workDir string) []codexHook {
+	t.Helper()
+	raw, err := core.PackFS.ReadFile("overlay/per-provider/codex/.codex/hooks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Hooks map[string][]struct {
+			Hooks []struct{ Command string }
+		}
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(workDir, ".codex", "hooks.json")
+	var hooks []codexHook
+	for _, event := range []struct{ name, label, key string }{
+		{"SessionStart", "sessionStart", "session_start"},
+		{"PreCompact", "preCompact", "pre_compact"},
+		{"UserPromptSubmit", "userPromptSubmit", "user_prompt_submit"},
+	} {
+		for g, entry := range doc.Hooks[event.name] {
+			for h, hook := range entry.Hooks {
+				key := fmt.Sprintf("%s:%s:%d:%d", source, event.key, g, h)
+				hooks = append(hooks, codexHook{Key: key, CurrentHash: fakeCodexHash(key + hook.Command), SourcePath: source, EventName: event.label, HandlerType: "command", Command: hook.Command, Enabled: true, TimeoutSec: 600})
+			}
+		}
+	}
+	if len(hooks) == 0 {
+		t.Fatal("bundled overlay has no managed Codex hooks")
+	}
+	return hooks
+}
+
+func fakeCodexHash(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func writeLaneCodexHooks(t *testing.T, workDir string, data []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(workDir, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".codex", "hooks.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func bundledCodexHooksFile(t *testing.T) []byte {
+	t.Helper()
+	raw, err := core.PackFS.ReadFile("overlay/per-provider/codex/.codex/hooks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// newTrustedCodexLane writes a lane hooks.json, lists the bundled hooks for it
+// and runs one trust pass through the launcher, as the first start does.
+func newTrustedCodexLane(t *testing.T) (fake fakeCodexLauncher, cityDir, workDir string, hooks []codexHook) {
+	t.Helper()
+	fake = newFakeCodexLauncher(t)
+	cityDir, workDir = t.TempDir(), t.TempDir()
+	writeLaneCodexHooks(t, workDir, bundledCodexHooksFile(t))
+	hooks = bundledCodexHookList(t, workDir)
+	fake.list(t, workDir, hooks)
+	first, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+	if err != nil {
+		t.Fatalf("first trust: %v", err)
+	}
+	if !first.Inspected || first.Appended != len(hooks) || first.RecordErr != nil || fake.launches(t) != 1 {
+		t.Fatalf("first trust must inspect and append every managed hook: %+v launches=%d", first, fake.launches(t))
+	}
+	return fake, cityDir, workDir, hooks
+}
+
+func TestTrustCodexManagedHooksSkipsLauncherWhenTrustIsOnRecord(t *testing.T) {
+	fake, cityDir, workDir, _ := newTrustedCodexLane(t)
+	before, err := os.ReadFile(filepath.Join(fake.home, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+		if err != nil || got.Inspected || got.Appended != 0 || got.RecordErr != nil {
+			t.Fatalf("restart %d must verify trust on record: %+v err=%v", i, got, err)
+		}
+	}
+	if fake.launches(t) != 1 {
+		t.Fatalf("launcher started %d times; unchanged trusted hooks need only the first", fake.launches(t))
+	}
+	after, err := os.ReadFile(filepath.Join(fake.home, "config.toml"))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("verifying trust must not rewrite Codex config: err=%v", err)
+	}
+}
+
+func TestTrustCodexManagedHooksRetrustsChangedHooks(t *testing.T) {
+	fake, cityDir, workDir, hooks := newTrustedCodexLane(t)
+	// The installer adds a managed group: hooks.json changes and Codex lists
+	// the handler under a key with no trust decision yet.
+	writeLaneCodexHooks(t, workDir, append(bundledCodexHooksFile(t), '\n'))
+	added := hooks[0]
+	added.Key = strings.TrimSuffix(added.Key, ":0:0") + ":1:0"
+	added.CurrentHash = fakeCodexHash("added " + added.Key)
+	fake.list(t, workDir, append(append([]codexHook(nil), hooks...), added))
+	got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+	if err != nil || !got.Inspected || got.Appended != 1 {
+		t.Fatalf("changed hooks.json must be re-inspected and its new hook trusted: %+v err=%v", got, err)
+	}
+	if state := fake.trustedHashes(t)[added.Key]; state.TrustedHash != added.CurrentHash {
+		t.Fatalf("new managed hook trust = %q, want %q", state.TrustedHash, added.CurrentHash)
+	}
+	again, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+	if err != nil || again.Inspected || fake.launches(t) != 2 {
+		t.Fatalf("re-trusted hooks must then verify on record: %+v err=%v launches=%d", again, err, fake.launches(t))
+	}
+}
+
+func TestTrustCodexManagedHooksDoesNotSkipChangedDefinition(t *testing.T) {
+	fake, cityDir, workDir, hooks := newTrustedCodexLane(t)
+	// Same key, new definition: Codex reports a new hash for a recorded key.
+	// The launcher must run so the existing decision is surfaced, not skipped.
+	writeLaneCodexHooks(t, workDir, bytes.Replace(bundledCodexHooksFile(t), []byte("context cycle"), []byte("context cycled"), 1))
+	changed := append([]codexHook(nil), hooks...)
+	changed[0].CurrentHash = fakeCodexHash("changed " + changed[0].Key)
+	fake.list(t, workDir, changed)
+	_, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+	if err == nil || !strings.Contains(err.Error(), "existing trust decision") || fake.launches(t) != 2 {
+		t.Fatalf("changed definition must be re-inspected and refused: err=%v launches=%d", err, fake.launches(t))
+	}
+}
+
+func TestTrustCodexManagedHooksReinspectsWhenTrustRecordChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		edit    func(record string) string
+		wantErr string
+	}{
+		{name: "record removed", edit: func(string) string { return "" }},
+		{name: "record disabled", edit: func(record string) string { return record + "enabled = false\n" }, wantErr: "explicitly disabled"},
+		{name: "record re-approved for another definition", edit: func(record string) string {
+			return regexp.MustCompile(`sha256:[0-9a-f]{64}`).ReplaceAllString(record, fakeCodexHash("other"))
+		}, wantErr: "existing trust decision"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, cityDir, workDir, hooks := newTrustedCodexLane(t)
+			config, err := os.ReadFile(filepath.Join(fake.home, "config.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := "[hooks.state." + strconv.Quote(hooks[0].Key) + "]\ntrusted_hash = " + strconv.Quote(hooks[0].CurrentHash) + "\n"
+			if !strings.Contains(string(config), record) {
+				t.Fatalf("config lacks the first record:\n%s", config)
+			}
+			fake.writeConfig(t, strings.Replace(string(config), record, tc.edit(record), 1))
+			got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+			if fake.launches(t) != 2 {
+				t.Fatalf("a changed trust record must be re-inspected: launches=%d", fake.launches(t))
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got.Appended != 1 || fake.trustedHashes(t)[hooks[0].Key].TrustedHash != hooks[0].CurrentHash {
+				t.Fatalf("removed trust must be recorded again: %+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestTrustCodexManagedHooksVerificationIsPerLauncher(t *testing.T) {
+	fake, cityDir, workDir, _ := newTrustedCodexLane(t)
+	// Another launcher may report another CODEX_HOME; trust verified for one
+	// launcher says nothing about the other.
+	got, err := TrustCodexManagedHooks(t.Context(), "CODEX_PROFILE_SELECTOR=team "+fake.launcher, cityDir, workDir)
+	if err != nil || !got.Inspected || fake.launches(t) != 2 {
+		t.Fatalf("a different launcher must be inspected: %+v err=%v launches=%d", got, err, fake.launches(t))
+	}
+}
+
+func TestTrustCodexManagedHooksDoesNotRecordHooksEditedDuringInspection(t *testing.T) {
+	fake := newFakeCodexLauncher(t)
+	cityDir, workDir := t.TempDir(), t.TempDir()
+	writeLaneCodexHooks(t, workDir, bundledCodexHooksFile(t))
+	fake.list(t, workDir, bundledCodexHookList(t, workDir))
+	hooksPath := filepath.Join(workDir, ".codex", "hooks.json")
+	if err := os.WriteFile(filepath.Join(fake.dir, "edit-during-inspection"), []byte(hooksPath), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(fake.dir, "edit-during-inspection")); err != nil {
+		t.Fatal(err)
+	}
+	// Codex may have listed bytes that are no longer on disk, so the next
+	// start must inspect the current file rather than reuse that answer.
+	got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+	if err != nil || !got.Inspected || fake.launches(t) != 2 {
+		t.Fatalf("hooks edited during inspection must be re-inspected: %+v err=%v launches=%d", got, err, fake.launches(t))
+	}
+}
+
+func TestTrustCodexManagedHooksReinspectsWhenNoManagedHookWasListed(t *testing.T) {
+	fake := newFakeCodexLauncher(t)
+	cityDir, workDir := t.TempDir(), t.TempDir()
+	writeLaneCodexHooks(t, workDir, bundledCodexHooksFile(t))
+	// Codex lists nothing for an untrusted project; once the project is
+	// trusted it lists the managed hooks for the same file, so an empty answer
+	// is never taken as settled.
+	fake.list(t, workDir, nil)
+	for i := 1; i <= 2; i++ {
+		got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+		if err != nil || !got.Inspected || fake.launches(t) != i {
+			t.Fatalf("pass %d: %+v err=%v launches=%d", i, got, err, fake.launches(t))
+		}
+	}
+}
+
+func TestTrustCodexManagedHooksWithoutHooksFileStartsNothing(t *testing.T) {
+	fake := newFakeCodexLauncher(t)
+	got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, t.TempDir(), t.TempDir())
+	if err != nil || got.Inspected || got.Appended != 0 || fake.launches(t) != 0 {
+		t.Fatalf("no hooks.json must start nothing: %+v err=%v launches=%d", got, err, fake.launches(t))
+	}
+}
+
+func TestTrustCodexManagedHooksReportsUnwritableVerificationRecord(t *testing.T) {
+	fake := newFakeCodexLauncher(t)
+	cityDir, workDir := t.TempDir(), t.TempDir()
+	writeLaneCodexHooks(t, workDir, bundledCodexHooksFile(t))
+	hooks := bundledCodexHookList(t, workDir)
+	fake.list(t, workDir, hooks)
+	// A file where the runtime directory belongs makes the record unwritable.
+	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityDir, ".gc", "runtime"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+	if err != nil || got.Appended != len(hooks) || got.RecordErr == nil {
+		t.Fatalf("trust must be recorded and the unwritable record reported: %+v err=%v", got, err)
+	}
+	if state := fake.trustedHashes(t)[hooks[0].Key]; state.TrustedHash != hooks[0].CurrentHash {
+		t.Fatal("trust missing after an unwritable verification record")
 	}
 }

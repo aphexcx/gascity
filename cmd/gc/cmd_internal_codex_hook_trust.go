@@ -26,11 +26,21 @@ func newInternalCodexHookTrustCmd(stdout, stderr io.Writer) *cobra.Command {
 			if launcher == "" || !filepath.IsAbs(cityDir) || !filepath.IsAbs(workDir) {
 				return fmt.Errorf("codex hook trust requires --launcher and absolute --city-dir/--workdir")
 			}
-			count, err := hooks.TrustCodexManagedHooks(cmd.Context(), launcher, cityDir, workDir)
+			trust, err := hooks.TrustCodexManagedHooks(cmd.Context(), launcher, cityDir, workDir)
 			if err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(stdout, "codex-hook-trust: appended %d managed hook trust record(s) for %s\n", count, workDir)
+			if trust.RecordErr != nil {
+				fmt.Fprintf(stderr, "gc internal trust-codex-hooks: warning: %v; the next start inspects again\n", trust.RecordErr) //nolint:errcheck
+			}
+			switch {
+			case trust.Verified:
+				_, err = fmt.Fprintf(stdout, "codex-hook-trust: managed hook trust already on record for %s; launcher not started\n", workDir)
+			case trust.Inspected:
+				_, err = fmt.Fprintf(stdout, "codex-hook-trust: appended %d managed hook trust record(s) for %s\n", trust.Appended, workDir)
+			default:
+				_, err = fmt.Fprintf(stdout, "codex-hook-trust: no Codex hooks file in %s\n", workDir)
+			}
 			return err
 		},
 	}

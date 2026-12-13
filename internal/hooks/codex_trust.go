@@ -3,6 +3,7 @@ package hooks
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"mvdan.cc/sh/v3/expand"
@@ -24,7 +26,46 @@ import (
 )
 
 type codexTrustRecord struct {
-	Key, Hash string
+	Key  string `json:"key"`
+	Hash string `json:"hash"`
+}
+
+// codexHookState is one [hooks.state."<key>"] decision in Codex's config.toml.
+type codexHookState struct {
+	TrustedHash string `toml:"trusted_hash"`
+	Enabled     *bool  `toml:"enabled"`
+}
+
+// codexHookListingVersion versions the saved listing; a listing of any other
+// version is ignored and the launcher inspects again.
+const codexHookListingVersion = 1
+
+// codexHookListing is what one launcher inspection established for a session
+// workdir: the managed hook keys and hashes Codex listed for exact hooks.json
+// bytes, and the CODEX_HOME whose config.toml holds their trust. A later start
+// with the same launcher checks it against that live config.toml instead of
+// starting the launcher again. The hashes are Codex's own; gc never computes
+// them.
+type codexHookListing struct {
+	Version     int                `json:"version"`
+	HooksSHA256 string             `json:"hooks_sha256"`
+	CodexHome   string             `json:"codex_home"`
+	Records     []codexTrustRecord `json:"records"`
+}
+
+// CodexHookTrustResult reports one TrustCodexManagedHooks pass.
+type CodexHookTrustResult struct {
+	// Appended counts trust records newly written to Codex's config.
+	Appended int
+	// Inspected reports that the configured launcher was started to list hooks.
+	Inspected bool
+	// Verified reports that every managed hook Codex last listed for the
+	// current hooks.json bytes is still trusted in that CODEX_HOME's
+	// config.toml, so the launcher was not started.
+	Verified bool
+	// RecordErr is a failure to save this inspection's listing for later
+	// starts. The trust itself is recorded; the next start inspects again.
+	RecordErr error
 }
 
 type codexHook struct {
@@ -57,32 +98,139 @@ type codexHooksList struct {
 // the first turn. The configured launcher reports its own CODEX_HOME and hook
 // hashes; neither is inferred from the supervisor's environment. Existing
 // decisions and unrelated configuration are preserved. No model turn runs.
-func TrustCodexManagedHooks(ctx context.Context, launcher, cityDir, workDir string) (int, error) {
-	path := filepath.Join(workDir, ".codex", "hooks.json")
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+//
+// Starting the launcher can cost seconds (a wrapper may log in or resolve a
+// package before Codex runs), so each inspection that leaves every managed
+// hook trusted is saved under the city runtime directory. A later start with
+// the same launcher and workdir skips the launcher only when hooks.json still
+// has the exact bytes Codex listed and that CODEX_HOME's config.toml still
+// trusts every listed hash. Any other state inspects again.
+func TrustCodexManagedHooks(ctx context.Context, launcher, cityDir, workDir string) (CodexHookTrustResult, error) {
+	var result CodexHookTrustResult
+	hooksPath := filepath.Join(workDir, ".codex", "hooks.json")
+	hooksFile, err := os.ReadFile(hooksPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return result, nil
 	} else if err != nil {
-		return 0, fmt.Errorf("reading Codex hooks: %w", err)
+		return result, fmt.Errorf("reading Codex hooks: %w", err)
 	}
+	listingPath := codexHookListingPath(cityDir, launcher, workDir)
+	if codexTrustOnRecord(listingPath, hooksFile) {
+		result.Verified = true
+		return result, nil
+	}
+	result.Inspected = true
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	home, listed, err := inspectCodexHooks(ctx, launcher, workDir)
 	if err != nil {
-		return 0, err
+		return result, err
 	}
 	records, err := managedCodexTrustRecords(listed, cityDir, workDir)
 	if err != nil || len(records) == 0 {
-		return 0, err
+		// An empty listing is never saved: Codex lists nothing for an
+		// untrusted project and the managed hooks once it is trusted.
+		return result, err
 	}
 	if !filepath.IsAbs(home) {
-		return 0, fmt.Errorf("codex initialize returned a non-absolute codexHome")
+		return result, fmt.Errorf("codex initialize returned a non-absolute codexHome")
 	}
+	if result.Appended, err = recordCodexTrust(home, records); err != nil {
+		return result, err
+	}
+	result.RecordErr = saveCodexHookListing(listingPath, hooksFile, home, records)
+	return result, nil
+}
+
+// codexHookListingPath names the saved listing for one launcher and workdir.
+// The launcher is part of the name because it decides CODEX_HOME.
+func codexHookListingPath(cityDir, launcher, workDir string) string {
+	return filepath.Join(citylayout.RuntimeDataDir(cityDir), "codex-hook-trust",
+		sha256Hex([]byte(launcher+"\x00"+workDir))+".json")
+}
+
+// codexTrustOnRecord reports whether the saved listing still holds for the
+// current hooks.json bytes and the live Codex config. Any doubt (no listing,
+// an unreadable or unparseable file, a missing, changed or disabled trust
+// record) answers false, so the launcher inspects and reports real errors.
+func codexTrustOnRecord(listingPath string, hooksFile []byte) bool {
+	data, err := os.ReadFile(listingPath)
+	if err != nil {
+		return false
+	}
+	var listing codexHookListing
+	if err := json.Unmarshal(data, &listing); err != nil ||
+		listing.Version != codexHookListingVersion || listing.HooksSHA256 != sha256Hex(hooksFile) ||
+		len(listing.Records) == 0 || !filepath.IsAbs(listing.CodexHome) {
+		return false
+	}
+	configPath, err := codexConfigPath(listing.CodexHome)
+	if err != nil {
+		return false
+	}
+	config, err := os.ReadFile(configPath)
+	if err != nil {
+		return false
+	}
+	states, err := codexHookStates(config)
+	if err != nil {
+		return false
+	}
+	for _, record := range listing.Records {
+		state, ok := states[record.Key]
+		if !ok || state.TrustedHash != record.Hash || (state.Enabled != nil && !*state.Enabled) {
+			return false
+		}
+	}
+	return true
+}
+
+// saveCodexHookListing saves what this inspection established. The digest is
+// of the hooks.json bytes read before the launcher started, so a file edited
+// during or after the inspection no longer matches it and the next start
+// inspects again.
+func saveCodexHookListing(listingPath string, hooksFile []byte, home string, records []codexTrustRecord) error {
+	data, err := json.Marshal(codexHookListing{
+		Version:     codexHookListingVersion,
+		HooksSHA256: sha256Hex(hooksFile),
+		CodexHome:   home,
+		Records:     records,
+	})
+	if err != nil {
+		return fmt.Errorf("encoding Codex hook listing: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(listingPath), 0o700); err != nil {
+		return fmt.Errorf("saving Codex hook listing: %w", err)
+	}
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, listingPath, data, 0o600); err != nil {
+		return fmt.Errorf("saving Codex hook listing: %w", err)
+	}
+	return nil
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// codexConfigPath is CODEX_HOME's config.toml, resolved through a symlink so
+// symlinked user configuration is read and updated at its actual target.
+func codexConfigPath(home string) (string, error) {
 	configPath := filepath.Join(home, "config.toml")
-	// Preserve symlinked user configuration by updating the actual target.
 	if target, err := filepath.EvalSymlinks(configPath); err == nil {
-		configPath = target
+		return target, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return 0, fmt.Errorf("resolving Codex config: %w", err)
+		return "", fmt.Errorf("resolving Codex config: %w", err)
+	}
+	return configPath, nil
+}
+
+// recordCodexTrust appends trust for records to CODEX_HOME's config.toml and
+// returns how many records it appended.
+func recordCodexTrust(home string, records []codexTrustRecord) (int, error) {
+	configPath, err := codexConfigPath(home)
+	if err != nil {
+		return 0, err
 	}
 	// Lock the existing directory inode, not a status/lock file. Atomic rename
 	// replaces config.toml's inode, so locking the config file would not serialize
@@ -122,16 +270,22 @@ func TrustCodexManagedHooks(ctx context.Context, launcher, cityDir, workDir stri
 	return count, nil
 }
 
-func appendCodexTrust(existing []byte, records []codexTrustRecord) ([]byte, int, error) {
+// codexHookStates reads the [hooks.state] decisions from Codex config TOML.
+func codexHookStates(config []byte) (map[string]codexHookState, error) {
 	var cfg struct {
 		Hooks struct {
-			State map[string]struct {
-				TrustedHash string `toml:"trusted_hash"`
-				Enabled     *bool  `toml:"enabled"`
-			}
+			State map[string]codexHookState
 		}
 	}
-	if _, err := toml.Decode(string(existing), &cfg); err != nil {
+	if _, err := toml.Decode(string(config), &cfg); err != nil {
+		return nil, err
+	}
+	return cfg.Hooks.State, nil
+}
+
+func appendCodexTrust(existing []byte, records []codexTrustRecord) ([]byte, int, error) {
+	states, err := codexHookStates(existing)
+	if err != nil {
 		return existing, 0, fmt.Errorf("parsing Codex hook trust: %w", err)
 	}
 	var suffix strings.Builder
@@ -146,7 +300,7 @@ func appendCodexTrust(existing []byte, records []codexTrustRecord) ([]byte, int,
 		if record.Key == "" || !strings.HasPrefix(record.Hash, "sha256:") || err != nil || len(hash) != 32 {
 			return existing, 0, fmt.Errorf("codex returned an invalid hook trust record")
 		}
-		if state, ok := cfg.Hooks.State[record.Key]; ok {
+		if state, ok := states[record.Key]; ok {
 			if state.Enabled != nil && !*state.Enabled {
 				return existing, 0, fmt.Errorf("codex hook %q was explicitly disabled; preserving user decision", record.Key)
 			}
@@ -162,7 +316,7 @@ func appendCodexTrust(existing []byte, records []codexTrustRecord) ([]byte, int,
 		return existing, 0, nil
 	}
 	updated := append(bytes.Clone(existing), suffix.String()...)
-	if _, err := toml.Decode(string(updated), &cfg); err != nil {
+	if _, err := codexHookStates(updated); err != nil {
 		return existing, 0, fmt.Errorf("validating appended Codex hook trust: %w", err)
 	}
 	return updated, count, nil
