@@ -2717,9 +2717,9 @@ type DaemonConfig struct {
 	// single tick. Fresh generic pool session-bead creation uses the same
 	// budget so the controller does not materialize more ordinary pool sessions
 	// than it can wake. Bounded dependency-floor prerequisites are exempt.
-	// Nil (unset) defaults to 5. Values <= 0 are treated as the default — set a
+	// Nil (unset) defaults to 12. Values <= 0 are treated as the default — set a
 	// positive integer to override.
-	MaxWakesPerTick *int `toml:"max_wakes_per_tick,omitempty" jsonschema:"default=5"`
+	MaxWakesPerTick *int `toml:"max_wakes_per_tick,omitempty" jsonschema:"default=12"`
 	// NudgeDispatcher selects how queued nudges get delivered to running
 	// sessions. "legacy" (default) auto-spawns a per-session `gc nudge poll`
 	// process that polls the file-backed queue every 2s. "supervisor" runs
@@ -2777,8 +2777,8 @@ type DaemonConfig struct {
 	// registered or adopted sessions take longer to start because the
 	// per-tick wake budget (max_wakes_per_tick) throttles startup: wall
 	// time to wake N sessions is roughly ceil(N / max_wakes_per_tick) *
-	// patrol_interval. At the defaults (5 wakes / 30s), ~40 sessions
-	// need ~4 minutes. Duration string (e.g., "5m", "10m"). Defaults to
+	// patrol_interval. At the defaults (12 wakes / 30s), ~40 sessions
+	// need ~2 minutes. Duration string (e.g., "5m", "10m"). Defaults to
 	// DefaultStartReadyTimeout (5m). When set, this value replaces the
 	// default start/register budget; [session].startup_timeout may still
 	// extend the effective wait for a slow single session.
@@ -2998,7 +2998,7 @@ func (d *DaemonConfig) ProbeConcurrencyOrDefault() int {
 
 // DefaultMaxWakesPerTick is the per-tick wake budget the reconciler uses
 // when [daemon].max_wakes_per_tick is unset.
-const DefaultMaxWakesPerTick = 5
+const DefaultMaxWakesPerTick = 12
 
 // MaxWakesPerTickOrDefault returns the per-tick wake budget. Nil (unset)
 // and non-positive values fall back to DefaultMaxWakesPerTick.
@@ -3017,7 +3017,7 @@ func (d *DaemonConfig) DriftDrainTimeoutDuration() time.Duration {
 
 // DefaultStartReadyTimeout is the default wall-clock budget `gc start` and
 // `gc register` allow for the supervisor to report a city as Running.
-// Sized to cover cities with up to ~40 sessions at the default per-tick
+// Sized to cover cities with up to ~100 sessions at the default per-tick
 // wake budget; operators with larger cities override via
 // [daemon].start_ready_timeout.
 const DefaultStartReadyTimeout = 5 * time.Minute
