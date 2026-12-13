@@ -782,9 +782,10 @@ func preflightInitSelectedProviders(cityPath string, wiz wizardConfig, skip bool
 	// program that the finish's provider resolution, like a session's start,
 	// looks for on PATH and does not find. Then resolve each ready provider
 	// here the way the finish will, so gc init refuses it before it writes
-	// the city. With no named folder the preflight is readiness alone, and
-	// on a folder doInit refuses as already initialized it is readiness
-	// alone too, so that refusal is not masked by the lookup.
+	// the city; a named folder the fixed list already walks counts too. With
+	// no named folder the preflight is readiness alone, and on a folder
+	// doInit refuses as already initialized it is readiness alone too, so
+	// that refusal is not masked by the lookup.
 	resolveReady := api.ProviderProbeUsesNamedDirs() && !initRefusesExistingCityFS(fsys.OSFS{}, cityPath, wiz)
 	var blockers []string
 	for _, provider := range providers {

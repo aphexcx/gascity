@@ -792,37 +792,34 @@ func providerProbeSearchDirs(homeDir, goos, basePath string) []string {
 	return searchpath.Dedupe(all)
 }
 
-// ProviderProbeUsesNamedDirs reports whether GC_PROVIDER_PROBE_PATH adds at
-// least one folder to the readiness walk. A program found only there may be
-// off the PATH a provider is resolved and started from, so gc init uses this
-// to resolve a ready provider before it writes a city.
+// ProviderProbeUsesNamedDirs reports whether GC_PROVIDER_PROBE_PATH names at
+// least one folder the readiness walk keeps, whether or not the fixed list
+// already walks it. A program the walk finds may be off the PATH a provider
+// is resolved and started from, so gc init uses this to resolve a ready
+// provider before it writes a city.
 func ProviderProbeUsesNamedDirs() bool {
-	named := providerProbeNamedDirs(os.Getenv(providerProbeNamedDirsEnv))
-	if len(named) == 0 {
-		return false
-	}
-	homeDir, _ := workspaceHomeDir() // readiness refuses without a home before init asks this
-	fixed := providerProbeExpandDirs(homeDir, providerProbeGOOS, providerProbePathEnv)
-	for _, dir := range named {
-		if !slices.Contains(fixed, dir) {
-			return true
-		}
-	}
-	return false
+	return len(providerProbeNamedDirs(os.Getenv(providerProbeNamedDirsEnv))) > 0
 }
 
 // providerProbeNamedDirs returns the absolute folders of a PATH-form list in
-// the order given, cleaned. Empty and relative entries are dropped.
+// the order given, cleaned. Empty and relative entries are dropped, and so is
+// an entry holding a ".." element: cleaning resolves that ".." as text, and
+// after a linked folder the file system resolves it to another folder.
 func providerProbeNamedDirs(list string) []string {
 	var dirs []string
 	for _, dir := range filepath.SplitList(list) {
 		dir = strings.TrimSpace(dir)
-		if dir == "" || !filepath.IsAbs(dir) {
+		if dir == "" || !filepath.IsAbs(dir) || pathHasParentElement(dir) {
 			continue
 		}
 		dirs = append(dirs, filepath.Clean(dir))
 	}
 	return dirs
+}
+
+// pathHasParentElement reports whether a path holds a ".." element.
+func pathHasParentElement(path string) bool {
+	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..")
 }
 
 func providerProbeSearchPath(homeDir string) string {
