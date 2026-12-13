@@ -182,16 +182,20 @@ SELECT ?, ? WHERE unixepoch() <= ? ON CONFLICT(id) DO NOTHING`, id, expiry.Unix(
 	return err
 }
 
-func (s *store) post(ctx context.Context, label envelope.Label, wire []byte, cfg Config, now time.Time) error {
-	if len(label.ID) > maxMailID {
+func checkMailID(id string) error {
+	if len(id) > maxMailID {
 		return envelope.ErrAddress
 	}
+	return nil
+}
+
+func (s *store) post(ctx context.Context, label envelope.Label, wire []byte, cfg Config, now time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		var sender, recipient string
 		err := tx.QueryRowContext(ctx, "SELECT sender, recipient FROM labels WHERE id=?", []byte(label.ID)).Scan(&sender, &recipient)
 		switch {
 		case err == nil && sender == label.From && recipient == label.To:
-			return nil
+			return checkMailID(label.ID)
 		case err == nil:
 			return errConflict
 		case !errors.Is(err, sql.ErrNoRows):
@@ -218,6 +222,11 @@ WHERE rates.minute<>excluded.minute OR posts<?`, label.From, minute, cfg.PostsPe
 		}
 		if changed == 0 {
 			return errRate
+		}
+		// A conflicting label, a full queue and the rate limit all take
+		// precedence. Rejecting here rolls back the rate charge too.
+		if err := checkMailID(label.ID); err != nil {
+			return err
 		}
 		var number int64
 		err = tx.QueryRowContext(ctx, `INSERT INTO queues VALUES(?,1)

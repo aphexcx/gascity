@@ -343,7 +343,7 @@ func dbReply(err error) reply {
 		return reply{status: 429, limit: "rate"}
 	case errors.Is(err, errQueueFull):
 		return reply{status: 429, limit: "queue"}
-	case errors.Is(err, errCursor):
+	case errors.Is(err, errCursor), errors.Is(err, envelope.ErrAddress):
 		return status(400)
 	case errors.Is(err, sql.ErrNoRows):
 		return status(404)
@@ -354,7 +354,7 @@ func dbReply(err error) reply {
 
 func (s *Server) post(ctx context.Context, set *trust, city string, body []byte) reply {
 	env, err := envelope.ParseEnvelope(body)
-	if err != nil || len(env.Label.ID) > maxMailID {
+	if err != nil {
 		return status(400)
 	}
 	if env.Label.From != city || !s.pair(set, city, env.Label.To) {

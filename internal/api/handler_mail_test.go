@@ -1594,6 +1594,107 @@ func TestMailFilingRecovery(t *testing.T) {
 	}
 }
 
+func TestMailSendRefusalOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name, from, to, kid, key string
+		setup                    func(*fakeState)
+		want                     apierr.ProblemType
+	}{
+		{"sender", "../writer", "human", "peer", "", nil, apierr.InvalidRequest},
+		{"recipient", "human", "nobody", "", "", nil, apierr.InvalidRequest},
+		{"lookup", "human", "nobody", "", "", func(s *fakeState) {
+			s.sessionsBeadStore = unreachableSessionStore{beads.NewMemStore()}
+		}, apierr.StoreUnavailable},
+		{"provider", "", "human", "", "", func(s *fakeState) { s.cityMailProv = nil }, apierr.InvalidRequest},
+		{"unsupported filing", "", "human", "", "K", func(s *fakeState) { s.cityMailProv = mail.NewFake() }, apierr.NotImplemented},
+		{"unsupported delivery", "", "human", "peer", "K", func(s *fakeState) { s.cityMailProv = mail.NewFake() }, apierr.NotImplemented},
+		{"cached", "", "human", "", "K", nil, apierr.IdempotencyMismatch},
+		{"expired", "", "human", "", "K", nil, apierr.IdempotencyMismatch},
+		{"delivered", "", "human", "peer", "K", nil, apierr.IdempotencyMismatch},
+		{"pending", "", "human", "", "K", nil, apierr.IdempotencyInFlight},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newFakeState(t)
+			state.cityName = "alpha"
+			state.sessionsBeadStore = beads.NewMemStore()
+			if tc.setup != nil {
+				tc.setup(state)
+			}
+			srv := New(state)
+			h := newTestCityHandlerWith(t, state, srv)
+			post := func(t *testing.T, in MailSendInput) *httptest.ResponseRecorder {
+				t.Helper()
+				data, err := json.Marshal(in.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := newPostRequest(cityURL(state, "/mail"), bytes.NewReader(data))
+				if tc.kid != "" {
+					req = req.WithContext(context.WithValue(req.Context(), deliveringKidKey{}, tc.kid))
+				}
+				if tc.key != "" {
+					req.Header.Set("Idempotency-Key", tc.key)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				return rec
+			}
+			var in MailSendInput
+			in.Body.From, in.Body.To, in.Body.Subject = tc.from, tc.to, "first"
+			if tc.want == apierr.IdempotencyMismatch {
+				filedMessage(t, post(t, in))
+				if tc.name != "cached" {
+					ageFilingCache(srv, 31*time.Minute)
+				}
+			}
+			for _, text := range []struct{ name, subject, body string }{
+				{"dash", "- revised", ""},
+				{"blank", " ", ""},
+				{"long", strings.Repeat("s", 501), ""},
+				{"subject NUL", "a\x00b", ""},
+				{"body NUL", "s", "a\x00b"},
+			} {
+				t.Run(text.name, func(t *testing.T) {
+					in.Body.Subject, in.Body.Body = text.subject, text.body
+					if tc.to == "nobody" && text.name == "dash" {
+						in.Body.Subject = "- follow up"
+					}
+					if tc.want == apierr.IdempotencyInFlight {
+						const key = "POST:/v0/mail:K"
+						srv.idem.reserve(key, hashBody(in.Body))
+						defer srv.idem.unreserve(key)
+					}
+					rec := post(t, in)
+					var problem apierr.ErrorModel
+					if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+						t.Fatal(err)
+					}
+					if rec.Code != tc.want.Status || problem.Code != tc.want.Code {
+						t.Fatalf("got %d %s, want %d %s", rec.Code, problem.Code, tc.want.Status, tc.want.Code)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestMailFilingValidatesTextOnReplay(t *testing.T) {
+	state := newFakeState(t)
+	var in MailSendInput
+	in.Body.To, in.Body.Subject = "human", "- old"
+	// Seed a matching filing made before the text restrictions.
+	filer := state.cityMailProv.(mail.FilingProvider)
+	if _, err := filer.SendFiling("", in.Body.To, in.Body.Subject, "", "K", hashBody(in.Body)); err != nil {
+		t.Fatal(err)
+	}
+	h := newTestCityHandler(t, state)
+	rec := postFiling(h, cityURL(state, "/mail"), "K", `{"to":"human","subject":"- old"}`)
+	var problem apierr.ErrorModel
+	if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil || rec.Code != http.StatusUnprocessableEntity || problem.Code != apierr.ValidationFailed.Code {
+		t.Fatalf("replay: status %d, body %s, decode error %v", rec.Code, rec.Body.String(), err)
+	}
+}
+
 func TestMailFilingMismatch(t *testing.T) {
 	const payload = `{"from":"sender","to":"worker","subject":"subject","body":"text"}`
 	state := newFakeState(t)
