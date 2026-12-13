@@ -1464,6 +1464,36 @@ func TestProviderProbeSearchDirsUnchangedWithoutNamedFolders(t *testing.T) {
 	}
 }
 
+// TestProviderProbeUsesNamedDirsOnlyWhenTheWalkGainsAFolder pins that the
+// named folders count as used only when one of them is a folder the fixed
+// list does not already walk. Naming only folders of the fixed list leaves
+// the walk as it is, so it must leave gc init's preflight as it is too.
+func TestProviderProbeUsesNamedDirsOnlyWhenTheWalkGainsAFolder(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	useFixedProviderProbeList(t, "/usr/local/bin:/usr/bin:/bin", "linux")
+	sep := string(os.PathListSeparator)
+	newDir := filepath.Join(t.TempDir(), "named")
+
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "a system folder of the fixed list", value: "/usr/bin"},
+		{name: "only folders of the fixed list", value: strings.Join([]string{"/usr/bin", filepath.Join(homeDir, ".local", "bin"), "/usr/bin/", "relative/bin"}, sep)},
+		{name: "a folder the fixed list lacks", value: newDir, want: true},
+		{name: "a fixed folder then a new one", value: "/usr/bin" + sep + newDir, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GC_PROVIDER_PROBE_PATH", tt.value)
+			if got := ProviderProbeUsesNamedDirs(); got != tt.want {
+				t.Fatalf("ProviderProbeUsesNamedDirs() with %q = %v, want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestProbeCommandEnvEndsPathWithNamedFolders(t *testing.T) {
 	homeDir := t.TempDir()
 	namedDir := filepath.Join(t.TempDir(), "named")

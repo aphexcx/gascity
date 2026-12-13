@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -796,7 +797,18 @@ func providerProbeSearchDirs(homeDir, goos, basePath string) []string {
 // off the PATH a provider is resolved and started from, so gc init uses this
 // to resolve a ready provider before it writes a city.
 func ProviderProbeUsesNamedDirs() bool {
-	return len(providerProbeNamedDirs(os.Getenv(providerProbeNamedDirsEnv))) > 0
+	named := providerProbeNamedDirs(os.Getenv(providerProbeNamedDirsEnv))
+	if len(named) == 0 {
+		return false
+	}
+	homeDir, _ := workspaceHomeDir() // readiness refuses without a home before init asks this
+	fixed := providerProbeExpandDirs(homeDir, providerProbeGOOS, providerProbePathEnv)
+	for _, dir := range named {
+		if !slices.Contains(fixed, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 // providerProbeNamedDirs returns the absolute folders of a PATH-form list in
