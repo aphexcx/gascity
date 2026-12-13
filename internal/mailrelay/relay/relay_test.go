@@ -191,6 +191,55 @@ func TestExchange(t *testing.T) {
 	}
 }
 
+func TestPostRefusalOrder(t *testing.T) {
+	id := strings.Repeat("x", 129)
+	for _, tc := range []struct {
+		name, caller, from, to string
+		setup                  func(*fixture) error
+		want                   int
+	}{
+		{"non-hub", "alpha", "alpha", "beta", nil, 403},
+		{"self", "alpha", "alpha", "alpha", nil, 403},
+		{"sender", "alpha", "beta", "hub", nil, 403},
+		{"unknown", "hub", "hub", "unknown", nil, 403},
+		{"existing label", "alpha", "alpha", "hub", func(f *fixture) error {
+			// A label written before the ID limit can still own this ID.
+			_, err := f.server.store.db.Exec("INSERT INTO labels VALUES(?, 'beta', 'hub', 1, 1, ?)", []byte(id), time.Now().Unix())
+			return err
+		}, 409},
+		{"rate", "alpha", "alpha", "hub", func(f *fixture) error {
+			now := time.Now()
+			f.server.now = func() time.Time { return now }
+			f.server.config.PostsPerMinute = 1
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "first"), 204)
+			return nil
+		}, 429},
+		{"full queue", "hub", "hub", "alpha", func(f *fixture) error {
+			_, err := f.server.store.db.Exec(`WITH RECURSIVE numbers(n) AS (
+ VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n < ?
+) INSERT INTO envelopes SELECT 'alpha', n, ?, ? FROM numbers`, queueCapacity, f.letter("hub", "alpha", "queued"), time.Now().Unix())
+			if err != nil {
+				return err
+			}
+			if err := f.server.Close(); err != nil {
+				return err
+			}
+			f.open()
+			return nil
+		}, 429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			if tc.setup != nil {
+				if err := tc.setup(f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.call(tc.caller, "POST", "envelopes", f.letter(tc.from, tc.to, id), tc.want)
+		})
+	}
+}
+
 func TestPairsAndKeyStatements(t *testing.T) {
 	f := newFixture(t)
 	for _, c := range []struct {
@@ -216,13 +265,23 @@ func TestPairsAndKeyStatements(t *testing.T) {
 
 func TestPostBoundsLabelID(t *testing.T) {
 	f := newFixture(t)
+	now := time.Now()
+	f.server.now = func() time.Time { return now }
+	f.server.config.PostsPerMinute = 2
 	id := strings.Repeat("x", 128)
 	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id), 204)
 	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id+"x"), 400)
+	// The rejected post must leave the second slot available.
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "second"), 204)
 	var n int
 	if err := f.server.store.db.QueryRow("SELECT count(*) FROM labels WHERE length(id)>128").Scan(&n); err != nil || n != 0 {
 		t.Fatalf("oversize labels = %d, err = %v", n, err)
 	}
+	// Even a matching label from an older store cannot admit an oversize ID.
+	if _, err := f.server.store.db.Exec("UPDATE labels SET id=? WHERE id=?", []byte(id+"x"), []byte(id)); err != nil {
+		t.Fatal(err)
+	}
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id+"x"), 400)
 }
 
 func TestQueueShareAndRate(t *testing.T) {

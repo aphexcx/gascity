@@ -34,6 +34,25 @@ type TextViolation struct {
 // CheckText validates subject and body before transport or filing. The
 // command-backed store takes the title and description as arguments.
 func CheckText(subject, body string) *TextViolation {
+	if v := checkSubject(subject); v != nil {
+		return v
+	}
+	if v := CheckStoreArgs(subject, body); v != nil {
+		return v
+	}
+	return checkEncoding(subject, body)
+}
+
+// CheckEnvelopeText checks the subject and encoding independently of the
+// receiving store's argument restrictions.
+func CheckEnvelopeText(subject, body string) *TextViolation {
+	if v := checkSubject(subject); v != nil {
+		return v
+	}
+	return checkEncoding(subject, body)
+}
+
+func checkSubject(subject string) *TextViolation {
 	switch {
 	case strings.TrimSpace(subject) == "":
 		return &TextViolation{"subject-blank", "the subject is blank"}
@@ -41,10 +60,23 @@ func CheckText(subject, body string) *TextViolation {
 		return &TextViolation{"subject-starts-with-dash", "the subject starts with a dash"}
 	case len(subject) > 500:
 		return &TextViolation{"subject-over-500-bytes", "the subject is over 500 bytes"}
+	}
+	return nil
+}
+
+// CheckStoreArgs rejects embedded NULs in command arguments.
+func CheckStoreArgs(subject, body string) *TextViolation {
+	switch {
 	case strings.IndexByte(subject, 0) >= 0:
 		return &TextViolation{"subject-nul", "the subject contains NUL"}
 	case strings.IndexByte(body, 0) >= 0:
 		return &TextViolation{"body-nul", "the body contains NUL"}
+	}
+	return nil
+}
+
+func checkEncoding(subject, body string) *TextViolation {
+	switch {
 	case !utf8.ValidString(subject):
 		return &TextViolation{"subject-not-utf8", "the subject is not valid UTF-8"}
 	case !utf8.ValidString(body):

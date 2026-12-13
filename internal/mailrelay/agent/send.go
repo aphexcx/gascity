@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
 )
 
@@ -85,14 +86,11 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	case m.From == "":
 		return "", errors.New("a sender address is required")
 	}
-	if rule, bad := unfitText(envelope.Mail{From: m.From, Subject: m.Subject, Body: m.Body}); bad {
+	if rule, bad := contentViolation(m.From, mail.CheckEnvelopeText(m.Subject, m.Body)); bad {
 		return "", fmt.Errorf("%w: %s", errUnfitMail, rule.text)
 	}
 	if len(m.Subject)+len(m.Body) > envelope.MaxMailSize {
 		return "", fmt.Errorf("sealing mail: %w", envelope.ErrSize)
-	}
-	if len(m.Body) > maxStoreBody {
-		return "", fmt.Errorf("%w: the body exceeds the receiving store's limit of %d bytes", errUnfitMail, maxStoreBody)
 	}
 	if len(m.From) > math.MaxUint16 || len(address) > math.MaxUint16 {
 		return "", fmt.Errorf("%w: the sender or the recipient name is over %d bytes", errUnfitMail, math.MaxUint16)
@@ -104,6 +102,14 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	pinned, ok := peers[peer]
 	if !ok {
 		return "", fmt.Errorf("%s is %w: no %s.pub in %s", peer, errNotAPeer, peer, x.s.PeersDir)
+	}
+	// Store restrictions come after address and pin checks, before any
+	// state change or request for the peer's encryption key.
+	if violation := mail.CheckStoreArgs(m.Subject, m.Body); violation != nil {
+		return "", fmt.Errorf("%w: %s", errUnfitMail, violation.Detail)
+	}
+	if len(m.Body) > maxStoreBody {
+		return "", fmt.Errorf("%w: the body exceeds the receiving store's limit of %d bytes", errUnfitMail, maxStoreBody)
 	}
 	if err := ensureStateDir(x.s.StateDir); err != nil {
 		return "", err
