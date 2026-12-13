@@ -126,7 +126,7 @@ func TrustCodexManagedHooks(ctx context.Context, launcher, cityDir, workDir stri
 	if err != nil {
 		return result, err
 	}
-	records, err := managedCodexTrustRecords(listed, cityDir, workDir)
+	records, disabled, err := managedCodexTrustRecords(listed, cityDir, workDir)
 	if err != nil || len(records) == 0 {
 		// An empty listing is never saved: Codex lists nothing for an
 		// untrusted project and the managed hooks once it is trusted.
@@ -139,7 +139,12 @@ func TrustCodexManagedHooks(ctx context.Context, launcher, cityDir, workDir stri
 		return result, err
 	}
 	if inputsErr == nil {
-		result.ListingErr = saveCodexHookListing(listingPath, hooksPath, hooksFile, inputs, home, records)
+		result.ListingErr = saveCodexHookListing(listingPath, hooksPath, hooksFile, codexHookListing{
+			InputsSHA256: inputs,
+			CodexHome:    home,
+			Records:      records,
+			Disabled:     disabled,
+		})
 	}
 	return result, nil
 }
@@ -292,12 +297,15 @@ func codexManagedHookAllowList(cityDir string) (map[string]bool, error) {
 	return allowed, nil
 }
 
-func managedCodexTrustRecords(listed codexHooksList, cityDir, workDir string) ([]codexTrustRecord, error) {
+// managedCodexTrustRecords picks the bundled Gas City hooks out of Codex's
+// listing for workDir. records are the enabled ones, which gc trusts; disabled
+// are the keys of the ones the user disabled, a decision gc preserves and
+// never trusts over.
+func managedCodexTrustRecords(listed codexHooksList, cityDir, workDir string) (records []codexTrustRecord, disabled []string, err error) {
 	allowed, err := codexManagedHookAllowList(cityDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var records []codexTrustRecord
 	found := false
 	for _, result := range listed.Data {
 		if filepath.Clean(result.Cwd) != filepath.Clean(workDir) {
@@ -305,7 +313,7 @@ func managedCodexTrustRecords(listed codexHooksList, cityDir, workDir string) ([
 		}
 		found = true
 		if len(result.Errors) != 0 {
-			return nil, fmt.Errorf("codex could not load hooks for %q: %s", workDir, result.Errors[0].Message)
+			return nil, nil, fmt.Errorf("codex could not load hooks for %q: %s", workDir, result.Errors[0].Message)
 		}
 		for _, hook := range result.Hooks {
 			matcher := ""
@@ -313,18 +321,22 @@ func managedCodexTrustRecords(listed codexHooksList, cityDir, workDir string) ([
 				matcher = *hook.Matcher
 			}
 			if filepath.Clean(hook.SourcePath) != filepath.Join(workDir, ".codex", "hooks.json") ||
-				hook.HandlerType != "command" || !hook.Enabled || hook.Async || hook.TimeoutSec != 600 ||
+				hook.HandlerType != "command" || hook.Async || hook.TimeoutSec != 600 ||
 				hook.StatusMessage != nil || hook.AdditionalContextLimit != nil ||
 				!allowed[hook.EventName+"\x00"+matcher+"\x00"+hook.Command] {
+				continue
+			}
+			if !hook.Enabled {
+				disabled = append(disabled, hook.Key)
 				continue
 			}
 			records = append(records, codexTrustRecord{Key: hook.Key, Hash: hook.CurrentHash})
 		}
 	}
 	if !found {
-		return nil, fmt.Errorf("codex hooks/list omitted working directory %q", workDir)
+		return nil, nil, fmt.Errorf("codex hooks/list omitted working directory %q", workDir)
 	}
-	return records, nil
+	return records, disabled, nil
 }
 
 func inspectCodexHooks(ctx context.Context, launcher, workDir string) (home string, listed codexHooksList, resultErr error) {

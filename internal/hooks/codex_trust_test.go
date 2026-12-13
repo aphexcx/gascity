@@ -107,20 +107,23 @@ func TestManagedCodexTrustRequiresExactBundledDefinition(t *testing.T) {
 			if err := json.Unmarshal(payload, &listed); err != nil {
 				t.Fatal(err)
 			}
-			records, err := managedCodexTrustRecords(listed, t.TempDir(), work)
+			records, disabled, err := managedCodexTrustRecords(listed, t.TempDir(), work)
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := 0
-			if kind == "bundled" {
+			want, wantDisabled := 0, 0
+			switch kind {
+			case "bundled":
 				want = 1
+			case "disabled":
+				wantDisabled = 1
 			}
-			if len(records) != want {
-				t.Fatalf("trusted %d definitions, want %d", len(records), want)
+			if len(records) != want || len(disabled) != wantDisabled {
+				t.Fatalf("trusted %d definitions and noted %d disabled, want %d and %d", len(records), len(disabled), want, wantDisabled)
 			}
 		})
 	}
-	if _, err := managedCodexTrustRecords(codexHooksList{}, t.TempDir(), work); err == nil {
+	if _, _, err := managedCodexTrustRecords(codexHooksList{}, t.TempDir(), work); err == nil {
 		t.Fatal("missing inspection must fail")
 	}
 }
@@ -217,6 +220,22 @@ printf '{"id":2,"result":%s}\n' "$(cat "$FAKE_CODEX_DIR/hooks-list.json")"
 		t.Fatal(err)
 	}
 	return fakeCodexLauncher{dir: dir, home: home, launcher: "FAKE_CODEX_DIR=" + shellquote.Quote(dir) + " " + shellquote.Quote(script)}
+}
+
+func (f fakeCodexLauncher) script() string {
+	return filepath.Join(f.dir, "codex")
+}
+
+// replaceScript rewrites the fake launcher's executable, as an upgrade would.
+func (f fakeCodexLauncher) replaceScript(t *testing.T) {
+	t.Helper()
+	body, err := os.ReadFile(f.script())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.script(), append(body, "# upgraded build\n"...), 0o700); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (f fakeCodexLauncher) list(t *testing.T, workDir string, hooks []codexHook) {
@@ -497,14 +516,7 @@ func TestTrustCodexManagedHooksReinspectsWhenALaunchInputChanges(t *testing.T) {
 		{
 			name: "terminal executable replaced",
 			change: func(t *testing.T, fake fakeCodexLauncher, cityDir string) string {
-				script := filepath.Join(fake.dir, "codex")
-				body, err := os.ReadFile(script)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(script, append(body, "# upgraded build\n"...), 0o700); err != nil {
-					t.Fatal(err)
-				}
+				fake.replaceScript(t)
 				return cityDir
 			},
 		},
@@ -521,6 +533,126 @@ func TestTrustCodexManagedHooksReinspectsWhenALaunchInputChanges(t *testing.T) {
 			got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
 			if err != nil || got.Outcome != CodexHookTrustInspected || got.InspectReason != "launch inputs changed since the saved listing" || fake.launches(t) != 2 {
 				t.Fatalf("a changed launch input must be inspected: %+v err=%v launches=%d", got, err, fake.launches(t))
+			}
+		})
+	}
+}
+
+// TestTrustCodexManagedHooksTracksTheExecutableAShellLauncherRuns covers the
+// shell forms a launcher can take. The listing is reused only when gc can
+// name, without running the shell, every executable file the terminal command
+// runs; otherwise every start inspects.
+func TestTrustCodexManagedHooksTracksTheExecutableAShellLauncherRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		launcher func(fake fakeCodexLauncher) string
+		reusable bool
+	}{
+		{name: "absolute path", reusable: true, launcher: func(f fakeCodexLauncher) string { return shellquote.Quote(f.script()) }},
+		{name: "env pass-through", reusable: true, launcher: func(f fakeCodexLauncher) string { return "env " + shellquote.Quote(f.script()) }},
+		{name: "bare name found on PATH", reusable: true, launcher: func(fakeCodexLauncher) string { return "env FAKE_CODEX_PASS=1 codex" }},
+		{name: "exec builtin", launcher: func(f fakeCodexLauncher) string { return "exec " + shellquote.Quote(f.script()) }},
+		{name: "inline PATH", launcher: func(f fakeCodexLauncher) string { return "PATH=" + shellquote.Quote(f.dir) + `:"$PATH" codex` }},
+		{name: "PATH set by an earlier statement", launcher: func(f fakeCodexLauncher) string {
+			return "export PATH=" + shellquote.Quote(f.dir) + `:"$PATH"; codex`
+		}},
+		{name: "command substitution", launcher: func(f fakeCodexLauncher) string { return `"$(printf %s ` + shellquote.Quote(f.script()) + `)"` }},
+		{name: "shell function", launcher: func(f fakeCodexLauncher) string {
+			return "codex() { " + shellquote.Quote(f.script()) + ` "$@"; }; codex`
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeCodexLauncher(t)
+			t.Setenv("FAKE_CODEX_DIR", fake.dir)
+			t.Setenv("PATH", fake.dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			cityDir, workDir := t.TempDir(), t.TempDir()
+			writeLaneCodexHooks(t, workDir, bundledCodexHooksFile(t))
+			fake.list(t, workDir, bundledCodexHookList(t, workDir))
+			launcher := tc.launcher(fake)
+			if first, err := TrustCodexManagedHooks(t.Context(), launcher, cityDir, workDir); err != nil || first.Outcome != CodexHookTrustInspected {
+				t.Fatalf("first start: %+v err=%v", first, err)
+			}
+			got, err := TrustCodexManagedHooks(t.Context(), launcher, cityDir, workDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.reusable {
+				if got.Outcome != CodexHookTrustInspected || fake.launches(t) != 2 {
+					t.Fatalf("a launcher whose executable gc cannot name must inspect every start: %+v launches=%d", got, fake.launches(t))
+				}
+				return
+			}
+			if got.Outcome != CodexHookTrustVerified {
+				t.Fatalf("unchanged launcher must verify on record: %+v", got)
+			}
+			fake.replaceScript(t)
+			got, err = TrustCodexManagedHooks(t.Context(), launcher, cityDir, workDir)
+			if err != nil || got.Outcome != CodexHookTrustInspected || fake.launches(t) != 2 {
+				t.Fatalf("replacing the executable must inspect again: %+v err=%v launches=%d", got, err, fake.launches(t))
+			}
+		})
+	}
+}
+
+// TestTrustCodexManagedHooksReinspectsWhenADisabledManagedHookIsReenabled
+// covers the managed hooks Codex lists but gc does not trust because the user
+// disabled them: the listing must notice when that decision changes.
+func TestTrustCodexManagedHooksReinspectsWhenADisabledManagedHookIsReenabled(t *testing.T) {
+	stale := fakeCodexHash("stale definition")
+	for _, tc := range []struct {
+		name         string
+		disabled     string
+		reenable     func(config, block string) string
+		wantErr      string
+		wantAppended int
+	}{
+		{
+			name:     "stale trust kept",
+			disabled: "trusted_hash = " + strconv.Quote(stale) + "\nenabled = false\n",
+			reenable: func(config, block string) string {
+				return strings.Replace(config, block, strings.Replace(block, "enabled = false\n", "", 1), 1)
+			},
+			wantErr: "existing trust decision",
+		},
+		{
+			name:         "decision removed",
+			disabled:     "enabled = false\n",
+			reenable:     func(config, block string) string { return strings.Replace(config, block, "", 1) },
+			wantAppended: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeCodexLauncher(t)
+			cityDir, workDir := t.TempDir(), t.TempDir()
+			writeLaneCodexHooks(t, workDir, bundledCodexHooksFile(t))
+			hooks := bundledCodexHookList(t, workDir)
+			block := "[hooks.state." + strconv.Quote(hooks[1].Key) + "]\n" + tc.disabled
+			fake.writeConfig(t, block)
+			listed := append([]codexHook(nil), hooks...)
+			listed[1].Enabled = false
+			fake.list(t, workDir, listed)
+			first, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+			if err != nil || first.Appended != len(hooks)-1 {
+				t.Fatalf("first start must trust every enabled managed hook: %+v err=%v", first, err)
+			}
+			config, err := os.ReadFile(filepath.Join(fake.home, "config.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fake.writeConfig(t, tc.reenable(string(config), block))
+			fake.list(t, workDir, hooks)
+			got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+			if fake.launches(t) != 2 || got.Outcome != CodexHookTrustInspected {
+				t.Fatalf("a re-enabled managed hook must be re-inspected: %+v err=%v launches=%d", got, err, fake.launches(t))
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err=%v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got.Appended != tc.wantAppended || fake.trustedHashes(t)[hooks[1].Key].TrustedHash != hooks[1].CurrentHash {
+				t.Fatalf("re-enabled hook must be trusted: %+v err=%v", got, err)
 			}
 		})
 	}
