@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"crypto/ed25519"
 	"io"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -44,47 +46,109 @@ func TestInstantAnswersAreAskedAtMostOncePerSecond(t *testing.T) {
 	}
 }
 
-func TestGenerationlessRelayAndRollback(t *testing.T) {
-	for _, mode := range []string{"legacy", "rollback", "header omitted"} {
-		t.Run(mode, func(t *testing.T) {
-			hub, alpha := pair(t)
-			city := newCityAPI(t, "alpha", "reader")
-			rel := newScriptedRelay()
-			rel.add(1, seal(t, hub, alpha, "one", time.Now(), mailTo("reader")))
-			var reads atomic.Int32
-			record := newRecorder()
-			transport := record.wrap(roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if req.Method != http.MethodGet {
-					return handlerTransport{rel}.RoundTrip(req)
-				}
-				n := reads.Add(1)
-				if mode != "legacy" && n == 1 {
-					return handlerTransport{rel}.RoundTrip(req)
-				}
-				if mode == "rollback" && req.URL.Query().Has("generation") {
-					return problem(req, 400, "invalid-request"), nil
-				}
-				resp, err := handlerTransport{rel}.RoundTrip(req)
-				if err == nil {
-					resp.Header.Del("X-GC-Relay-Generation")
-				}
-				return resp, err
-			}))
-			alpha.settings.Wait = time.Millisecond
-			run := start(t, alpha.settings, alpha.deps(transport, city.transport()))
-			record.await(t, "empty reads after acknowledgement", func() bool { return reads.Load() >= 6 })
-			run.stop(t)
-			wantLog := 1
-			if mode == "legacy" {
-				wantLog = 0
+func TestGenerationlessRelay(t *testing.T) {
+	hub, alpha := pair(t)
+	city := newCityAPI(t, "alpha", "reader")
+	rel := newScriptedRelay()
+	rel.add(1, seal(t, hub, alpha, "one", time.Now(), mailTo("reader")))
+	transport := rel.recorder.wrap(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := handlerTransport{rel}.RoundTrip(req)
+		if err == nil {
+			resp.Header.Del("X-GC-Relay-Generation")
+		}
+		return resp, err
+	}))
+	alpha.settings.Wait = time.Millisecond
+	run := start(t, alpha.settings, alpha.deps(transport, city.transport()))
+	rel.recorder.await(t, "empty reads after acknowledgement", func() bool { return len(rel.recorder.reads()) >= 4 })
+	run.stop(t)
+	if len(city.posts()) != 1 || len(city.inbox("reader")) != 1 || len(rel.queue) != 0 || !strings.Contains(alpha.log.String(), "outcome=empty") {
+		t.Fatalf("expected one filing and an empty queue, reads=%v", rel.recorder.reads())
+	}
+}
+
+func TestRollbackKeepsUnreadMail(t *testing.T) {
+	hub, alpha := pair(t)
+	alpha.settings.Socket = shortSocket(t)
+	city := newCityAPI(t, "alpha", "reader")
+	first, restored := newScriptedRelay(), newScriptedRelay()
+	first.add(1, seal(t, hub, alpha, "one", time.Now(), mailTo("reader")))
+	first.add(2, seal(t, hub, alpha, "two", time.Now(), mailTo("reader")))
+	for i, id := range []string{"a", "b", "c"} {
+		restored.add(int64(i+1), seal(t, hub, alpha, id, time.Now(), mailTo("reader")))
+	}
+	var reads atomic.Int32
+	record := newRecorder()
+	transport := record.wrap(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || reads.Add(1) == 1 {
+			return handlerTransport{first}.RoundTrip(req)
+		}
+		// The old relay rejects the generation query before touching its queue.
+		if req.URL.Query().Has("generation") {
+			return problem(req, 400, "invalid-request"), nil
+		}
+		resp, err := handlerTransport{restored}.RoundTrip(req)
+		if err == nil {
+			resp.Header.Del("X-GC-Relay-Generation")
+		}
+		return resp, err
+	}))
+	alpha.settings.Wait = time.Millisecond
+	heldSince := time.Now().UTC()
+	for i := range 2 {
+		before := reads.Load()
+		run := start(t, alpha.settings, alpha.deps(transport, city.transport()))
+		record.await(t, "rollback retries", func() bool { return reads.Load() >= before+6 })
+		s := health(t, alpha.settings.Socket)
+		run.stop(t)
+		if len(restored.queue) != 3 || len(city.posts()) != 2 || s.Place != 2 || !strings.Contains(s.Degraded, "generation") {
+			t.Fatalf("restart=%d waiting=%d filed=%d place=%d degraded=%q", i, len(restored.queue), len(city.posts()), s.Place, s.Degraded)
+		}
+		if i == 0 {
+			// Resume an older hold, saved before holds recorded a reason.
+			saved := placeRecord{City: "alpha", Relay: relayBase, Place: 2, Generation: "scripted", Hold: &filingHold{Number: 3, Since: heldSince}}
+			if err := writeJSON(filepath.Join(alpha.settings.StateDir, placeFile), saved); err != nil {
+				t.Fatal(err)
 			}
-			if len(city.posts()) != 1 || len(city.inbox("reader")) != 1 || len(alpha.log.lines("place-reset ")) != 0 || len(alpha.log.lines("generation-unavailable ")) != wantLog {
-				t.Fatalf("posts=%d resets=%d downgrades=%d", len(city.posts()), len(alpha.log.lines("place-reset ")), len(alpha.log.lines("generation-unavailable ")))
-			}
-			if got := record.reads(); got[len(got)-1] != 1 || len(rel.queue) != 0 || !strings.Contains(alpha.log.String(), "outcome=empty") {
-				t.Fatalf("did not acknowledge once and poll successfully: %v", got)
-			}
-		})
+		}
+	}
+	in, _, err := loadInbound(alpha.settings.StateDir, placeOwner{City: "alpha", Relay: relayBase})
+	if err != nil || in.generation != "scripted" || in.hold == nil || !in.hold.Since.Equal(heldSince) || in.hold.Reason != "ambiguous-recipient" {
+		t.Fatalf("rollback lost the saved generation or hold: %v", err)
+	}
+}
+
+func TestRollbackRepublishesKey(t *testing.T) {
+	hub, alpha := pair(t)
+	alpha.settings.Socket = shortSocket(t)
+	first := newScriptedRelay()
+	restored := newRelayFixture(t, map[string]ed25519.PublicKey{"hub": hub.public(), "alpha": alpha.public()})
+	var reads atomic.Int32
+	record := newRecorder()
+	transport := record.wrap(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPut && reads.Load() > 0 {
+			return restored.transport.RoundTrip(req)
+		}
+		resp, err := handlerTransport{first}.RoundTrip(req)
+		if err == nil && req.Method == http.MethodGet && reads.Add(1) > 1 {
+			resp.Header.Del("X-GC-Relay-Generation")
+		}
+		return resp, err
+	}))
+	alpha.settings.Wait = time.Millisecond
+	run := start(t, alpha.settings, alpha.deps(transport, nil))
+	record.await(t, "rollback retries after an empty read", func() bool { return reads.Load() >= 4 })
+	s := health(t, alpha.settings.Socket)
+	run.stop(t)
+	if _, err := Send(t.Context(), hub.settings, hub.deps(restored.transport, nil), outgoing()); err != nil {
+		t.Fatalf("peer cannot seal after rollback: %v", err)
+	}
+	if !strings.Contains(s.Degraded, "generation") || s.Place != 0 {
+		t.Fatalf("place=%d degraded=%q", s.Place, s.Degraded)
+	}
+	in, _, err := loadInbound(alpha.settings.StateDir, placeOwner{City: "alpha", Relay: relayBase})
+	if err != nil || in.generation != "scripted" {
+		t.Fatalf("empty read did not persist the generation: %v", err)
 	}
 }
 

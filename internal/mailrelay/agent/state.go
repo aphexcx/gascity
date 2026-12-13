@@ -122,9 +122,12 @@ func loadInbound(dir string, owner placeOwner) (*inbound, *placeReset, error) {
 	reason := p.ownerChange(owner)
 	if reason == "" {
 		in.generation, in.hold = p.Generation, p.Hold
+		if in.hold != nil && in.hold.Reason == "" {
+			in.hold.Reason = "ambiguous-recipient"
+		}
 		return in, nil, nil
 	}
-	if err := in.reset(); err != nil {
+	if err := in.reset(""); err != nil {
 		return nil, nil, err
 	}
 	return in, &placeReset{from: p.Place, reason: reason}, nil
@@ -163,11 +166,11 @@ func (in *inbound) advance(number int64) error {
 }
 
 // reset starts the place over from zero.
-func (in *inbound) reset() error {
-	if err := writeJSON(filepath.Join(in.dir, placeFile), placeRecord{City: in.owner.City, Relay: in.owner.Relay}); err != nil {
+func (in *inbound) reset(generation string) error {
+	if err := writeJSON(filepath.Join(in.dir, placeFile), placeRecord{City: in.owner.City, Relay: in.owner.Relay, Generation: generation}); err != nil {
 		return err
 	}
-	in.place, in.generation, in.hold = 0, "", nil
+	in.place, in.generation, in.hold = 0, generation, nil
 	return nil
 }
 
@@ -176,15 +179,15 @@ func (in *inbound) record(place int64) placeRecord {
 	return placeRecord{Place: place, City: in.owner.City, Relay: in.owner.Relay, Generation: in.generation, Legacy: in.generation == ""}
 }
 
-// useLegacyRelay preserves the place and any active hold across a rollback,
-// even if the queue stays empty until the next agent restart.
-func (in *inbound) useLegacyRelay() error {
+// saveGeneration remembers the first generation even on an empty read.
+// Restarting must not let the agent acknowledge a different, older queue.
+func (in *inbound) saveGeneration(generation string) error {
 	p := in.record(in.place)
-	p.Generation, p.Legacy, p.Hold = "", true, in.hold
+	p.Generation, p.Legacy, p.Hold = generation, false, in.hold
 	if err := writeJSON(filepath.Join(in.dir, placeFile), p); err != nil {
 		return err
 	}
-	in.generation = ""
+	in.generation = generation
 	return nil
 }
 

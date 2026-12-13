@@ -332,19 +332,6 @@ func (r *receiver) loop(ctx context.Context) {
 		}
 		lastAsk = r.d.Now()
 		batch, out := r.ask(ctx)
-		if r.in.generation != "" && out.generation == "" && out.status == http.StatusBadRequest {
-			// A legacy relay rejects the unknown generation parameter. Probe
-			// without acknowledging anything before retrying the saved place.
-			_, probe := r.relay.read(ctx, 0, "", 0)
-			switch probe.kind {
-			case outcomeMail, outcomeEmpty:
-				if probe.generation == "" {
-					out = askOutcome{kind: outcomeEmpty}
-				}
-			default:
-				out = probe
-			}
-		}
 		switch out.kind {
 		case outcomeStopped:
 			return
@@ -361,7 +348,7 @@ func (r *receiver) loop(ctx context.Context) {
 				// start over: what is filed again is passed as seen or
 				// filed under the same key.
 				from := r.in.place
-				if err := r.in.reset(); err != nil {
+				if err := r.in.reset(out.generation); err != nil {
 					r.log.printf("state-failed error=%q", err.Error())
 				} else {
 					r.log.printf("place-reset from=%d status=%d", from, out.status)
@@ -371,7 +358,7 @@ func (r *receiver) loop(ctx context.Context) {
 				}
 			}
 			fallthrough
-		case outcomeCut:
+		case outcomeCut, outcomeNoGeneration:
 			r.status.degrade("relay: last read " + out.kind)
 			republish = true
 			if r.d.Sleep(ctx, relayWait.step()) != nil {
@@ -379,16 +366,16 @@ func (r *receiver) loop(ctx context.Context) {
 			}
 			continue
 		}
-		relayWait.reset()
-		if r.in.generation != "" && out.generation == "" {
-			if err := r.in.useLegacyRelay(); err != nil {
+		for r.in.generation != out.generation {
+			if err := r.in.saveGeneration(out.generation); err != nil {
 				r.log.printf("state-failed error=%q", err.Error())
 				r.status.degrade("state: " + err.Error())
-				continue
+				if r.d.Sleep(ctx, relayWait.step()) != nil {
+					return
+				}
 			}
-			r.log.printf("generation-unavailable place=%d using-legacy-relay", r.in.place)
 		}
-		r.in.generation = out.generation
+		relayWait.reset()
 		if !r.readPins() {
 			if r.d.Sleep(ctx, pinsWait.step()) != nil {
 				return

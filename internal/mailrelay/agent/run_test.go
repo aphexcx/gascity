@@ -113,8 +113,9 @@ func TestRememberedMailIsSkippedAfterRestart(t *testing.T) {
 		if err := Run(ctx, alpha.settings, alpha.deps(rel.transport(), city.transport())); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := os.Stat(filepath.Join(alpha.settings.StateDir, placeFile)); !os.IsNotExist(err) {
-			t.Fatalf("the first run saved the place: %v", err)
+		var saved placeRecord
+		if ok, err := readJSON(filepath.Join(alpha.settings.StateDir, placeFile), &saved); err != nil || !ok || saved.Place != 0 || saved.Generation != "scripted" {
+			t.Fatalf("expected the generation without an acknowledgement, got %+v: %v", saved, err)
 		}
 		if _, err := os.Stat(filepath.Join(alpha.settings.StateDir, seenFile)); err != nil {
 			t.Fatalf("the first run did not remember the mail: %v", err)

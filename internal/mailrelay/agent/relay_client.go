@@ -32,12 +32,13 @@ const (
 
 // The ways one relay read can end.
 const (
-	outcomeMail    = "mail"
-	outcomeEmpty   = "empty"
-	outcomeBusy    = "busy"
-	outcomeCut     = "cut"
-	outcomeError   = "error"
-	outcomeStopped = "stopped"
+	outcomeMail         = "mail"
+	outcomeEmpty        = "empty"
+	outcomeBusy         = "busy"
+	outcomeCut          = "cut"
+	outcomeError        = "error"
+	outcomeNoGeneration = "generation-unavailable"
+	outcomeStopped      = "stopped"
 )
 
 // askOutcome is how one read ended. Status is the HTTP status, if one came.
@@ -157,15 +158,19 @@ func (c *relayClient) read(ctx context.Context, after int64, generation string, 
 	if err != nil {
 		return nil, transportOutcome(ctx, reqCtx, err)
 	}
+	current := resp.Header.Get(relay.GenerationHeader)
 	switch {
+	case generation != "" && current == "" && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusBadRequest):
+		// Older relays reject the generation query. Never retry a saved
+		// acknowledgement without it, even if a headerless read succeeds.
+		return nil, askOutcome{kind: outcomeNoGeneration, status: resp.StatusCode}
 	case resp.StatusCode == http.StatusConflict:
 		return nil, askOutcome{kind: outcomeBusy, status: resp.StatusCode}
 	case resp.StatusCode != http.StatusOK:
-		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, generation: resp.Header.Get(relay.GenerationHeader)}
+		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, generation: current}
 	case len(data) > maxBatchBytes:
 		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, reason: "too-large"}
 	}
-	current := resp.Header.Get(relay.GenerationHeader)
 	if values := resp.Header.Values(relay.GenerationHeader); len(values) > 1 || (len(values) == 1 && (current == "" || (generation != "" && current != generation))) {
 		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, reason: "invalid-generation"}
 	}
