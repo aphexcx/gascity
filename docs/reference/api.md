@@ -145,9 +145,12 @@ finds (or `ZCODE_NODE_BIN`) with the gc process's own environment, so that
 the fixed list alone.
 
 A session starts a provider's program from the gc process's `PATH`, not
-from this walk. So when a named folder is in the walk, `gc init` also looks
-each ready provider up on `PATH`, as its finish does, and refuses one it
-cannot find there before it writes the city.
+from this walk. So when the variable adds a folder to the walk, `gc init`
+run from its wizard or with a provider flag, and without
+`--skip-provider-readiness`, also looks each ready provider up on `PATH`,
+as its finish does, and refuses one it cannot find there before it writes
+the city. `gc init --file` and `--from` write the city first, and only
+their finish does that lookup, after.
 
 ## External-conversation bindings
 
