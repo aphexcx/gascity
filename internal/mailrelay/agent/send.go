@@ -18,6 +18,10 @@ import (
 // sendAttempts bounds how often send posts one envelope when answers are lost.
 const sendAttempts = 5
 
+// A command-backed store passes the body as one argument. Linux with
+// 4 KiB pages permits 32 pages including the terminating NUL.
+const maxStoreBody = 128*1024 - 1
+
 // errNotAPeer marks a mail to a city with no pinned signing key.
 var errNotAPeer = errors.New("not a peer")
 
@@ -86,6 +90,9 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	}
 	if len(m.Subject)+len(m.Body) > envelope.MaxMailSize {
 		return "", fmt.Errorf("sealing mail: %w", envelope.ErrSize)
+	}
+	if len(m.Body) > maxStoreBody {
+		return "", fmt.Errorf("%w: the body exceeds the receiving store's limit of %d bytes", errUnfitMail, maxStoreBody)
 	}
 	if len(m.From) > math.MaxUint16 || len(address) > math.MaxUint16 {
 		return "", fmt.Errorf("%w: the sender or the recipient name is over %d bytes", errUnfitMail, math.MaxUint16)
@@ -178,6 +185,8 @@ func postEnvelope(ctx context.Context, rc *relayClient, wire []byte, sleep func(
 		switch {
 		case err == nil && code == http.StatusNoContent:
 			return nil
+		case code == http.StatusTooManyRequests && err != nil:
+			return err
 		case err == nil && code != http.StatusRequestTimeout && code < 500:
 			return fmt.Errorf("relay refused the mail with HTTP %d", code)
 		case attempt == sendAttempts && err != nil:

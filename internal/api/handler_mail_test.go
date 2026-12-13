@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -561,6 +562,42 @@ func TestMailSendLeavesRecipientWakeStateAlone(t *testing.T) {
 		pending, err := store.List(beads.ListQuery{Label: "gc:nudge", TierMode: beads.TierBoth})
 		if err != nil || len(pending) != 0 {
 			t.Fatalf("queued reminders = %v, %v", pending, err)
+		}
+	}
+}
+
+func TestMailSendRefusesUnfileableText(t *testing.T) {
+	state := newFakeState(t)
+	h := newTestCityHandler(t, state)
+	for _, text := range []string{
+		`"subject":"a\u0000b"`, `"subject":"ok","body":"a\u0000b"`,
+		`"subject":"--help"`, `"subject":"   "`, `"subject":"` + strings.Repeat("é", 251) + `"`,
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, newPostRequest(cityURL(state, "/mail"), strings.NewReader(`{"to":"human",`+text+`}`)))
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Errorf("unfileable input %.30s: got %d, want 422", text, rec.Code)
+		}
+	}
+	if inbox, err := state.cityMailProv.Inbox("human"); err != nil || len(inbox) != 0 {
+		t.Fatalf("mail after rejection: %d, %v", len(inbox), err)
+	}
+}
+
+func TestMailStoreInputTooLarge(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{fmt.Errorf("create: %w", syscall.E2BIG), 400},
+		{errors.New("store offline"), 500},
+	} {
+		_, err := (&Server{}).recordSentMail(t.Context(), "", func() (mail.Message, error) {
+			return mail.Message{}, tc.err
+		})
+		var problem *apierr.ErrorModel
+		if !errors.As(err, &problem) || problem.Status != tc.want {
+			t.Errorf("%v: got %v, want %d", tc.err, err, tc.want)
 		}
 	}
 }

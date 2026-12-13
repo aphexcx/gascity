@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"os"
@@ -1360,7 +1361,24 @@ func (s *BdStore) CreateWithStorage(b Bead, storage StorageClass) (Bead, error) 
 	if b.Priority != nil {
 		args = append(args, "--priority", strconv.Itoa(*b.Priority))
 	}
-	if b.Description != "" {
+	// Linux with 4 KiB pages limits each argument, including its NUL,
+	// to 128 KiB. Keep the file available across transient create retries.
+	if len(b.Description) >= 128*1024 {
+		body, err := os.CreateTemp("", "gc-bd-body-*")
+		if err != nil {
+			return Bead{}, fmt.Errorf("bd create: opening description file: %w", err)
+		}
+		defer func() {
+			if err := os.Remove(body.Name()); err != nil {
+				slog.Warn("bd create: removing description file", "error", err)
+			}
+		}()
+		_, writeErr := body.WriteString(b.Description)
+		if err := errors.Join(writeErr, body.Close()); err != nil {
+			return Bead{}, fmt.Errorf("bd create: writing description file: %w", err)
+		}
+		args = append(args, "--body-file", body.Name())
+	} else if b.Description != "" {
 		args = append(args, "--description", b.Description)
 	}
 	if b.Assignee != "" {

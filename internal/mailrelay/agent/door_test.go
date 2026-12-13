@@ -486,6 +486,7 @@ func TestDoorRefusesWhatGCMailSendDoesNotWrite(t *testing.T) {
 		{"not JSON", `from=writer`, http.StatusBadRequest, "JSON"},
 		{"no recipient", `{"from":"writer","to":" ","subject":"Question"}`, http.StatusUnprocessableEntity, "recipient"},
 		{"blank subject", `{"from":"writer","to":"reader","subject":" "}`, http.StatusUnprocessableEntity, "the subject is blank"},
+		{"store argument too large", `{"from":"writer","to":"reader","subject":"s","body":"` + strings.Repeat("x", 131072) + `"}`, http.StatusUnprocessableEntity, "131071"},
 		{"control in sender", `{"from":"wri\u001bter","to":"reader","subject":"Question"}`, http.StatusUnprocessableEntity, "control character"},
 		{"long sender", `{"from":"` + strings.Repeat("w", 70000) + `","to":"reader","subject":"Question"}`, http.StatusUnprocessableEntity, "over 65535 bytes"},
 		{"long recipient", `{"from":"writer","to":"` + strings.Repeat("r", 70000) + `","subject":"Question"}`, http.StatusUnprocessableEntity, "over 65535 bytes"},
@@ -910,8 +911,14 @@ func TestDoorTellsABrokenReadFromAnUnknownField(t *testing.T) {
 	}
 }
 
-// A peer segment that is no relay city id is cut to the logged length in the
-// log line and in the 404's detail, not echoed whole.
+func TestDoorClipsAtRuneBoundary(t *testing.T) {
+	prefix := strings.Repeat("x", maxLoggedPath-1)
+	if got := clipped(prefix + "界"); got != prefix {
+		t.Fatalf("clipped peer %q, want %q", got, prefix)
+	}
+}
+
+// An invalid peer is clipped in both the log and the 404 detail.
 func TestDoorCutsAnInvalidPeerToTheLoggedLength(t *testing.T) {
 	w := newDoorWorld(t, nil)
 	peer := strings.Repeat("x", 4*maxLoggedPath)
@@ -936,6 +943,7 @@ func TestDoorTakesOneJSONObject(t *testing.T) {
 		{"a second object", doorMail + doorMail, http.StatusBadRequest, "not the JSON gc mail send writes"},
 		{"bytes after the object", doorMail + "x", http.StatusBadRequest, "not the JSON gc mail send writes"},
 		{"an array", `[]`, http.StatusUnprocessableEntity, "not a JSON object"},
+		{"null", ` null `, http.StatusUnprocessableEntity, "not a JSON object"},
 		{"a string", `"mail"`, http.StatusUnprocessableEntity, "not a JSON object"},
 	} {
 		status, detail := w.door.call(t, http.MethodPost, "/v0/city/alpha/mail", w.door.bearer(), tc.body)
