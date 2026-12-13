@@ -25,18 +25,66 @@ func TestInstantAnswersAreAskedAtMostOncePerSecond(t *testing.T) {
 			asks = append(asks, clock.Now())
 			mu.Unlock()
 			resp.StatusCode, resp.Body = http.StatusOK, io.NopCloser(strings.NewReader("[]"))
+			resp.Header.Set("X-GC-Relay-Generation", "one")
 		}
 		return resp, nil
 	}))
 	run := start(t, alpha.settings, clock.use(alpha.deps(relayTransport, nil)))
 	answered.await(t, "five asks", func() bool { return len(answered.reads()) >= 5 })
 	run.stop(t)
+	if asks := alpha.log.lines("ask "); len(asks) < 4 || !strings.Contains(asks[0], "outcome=empty") || !strings.Contains(asks[3], "outcome=empty") {
+		t.Fatalf("expected successful empty reads, got %d asks", len(asks))
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	for i := 1; i < len(asks); i++ {
 		if gap := asks[i].Sub(asks[i-1]); gap < time.Second {
 			t.Fatalf("ask %d came %s after the one before it", i+1, gap)
 		}
+	}
+}
+
+func TestGenerationlessRelayAndRollback(t *testing.T) {
+	for _, mode := range []string{"legacy", "rollback", "header omitted"} {
+		t.Run(mode, func(t *testing.T) {
+			hub, alpha := pair(t)
+			city := newCityAPI(t, "alpha", "reader")
+			rel := newScriptedRelay()
+			rel.add(1, seal(t, hub, alpha, "one", time.Now(), mailTo("reader")))
+			var reads atomic.Int32
+			record := newRecorder()
+			transport := record.wrap(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet {
+					return handlerTransport{rel}.RoundTrip(req)
+				}
+				n := reads.Add(1)
+				if mode != "legacy" && n == 1 {
+					return handlerTransport{rel}.RoundTrip(req)
+				}
+				if mode == "rollback" && req.URL.Query().Has("generation") {
+					return problem(req, 400, "invalid-request"), nil
+				}
+				resp, err := handlerTransport{rel}.RoundTrip(req)
+				if err == nil {
+					resp.Header.Del("X-GC-Relay-Generation")
+				}
+				return resp, err
+			}))
+			alpha.settings.Wait = time.Millisecond
+			run := start(t, alpha.settings, alpha.deps(transport, city.transport()))
+			record.await(t, "empty reads after acknowledgement", func() bool { return reads.Load() >= 6 })
+			run.stop(t)
+			wantLog := 1
+			if mode == "legacy" {
+				wantLog = 0
+			}
+			if len(city.posts()) != 1 || len(city.inbox("reader")) != 1 || len(alpha.log.lines("place-reset ")) != 0 || len(alpha.log.lines("generation-unavailable ")) != wantLog {
+				t.Fatalf("posts=%d resets=%d downgrades=%d", len(city.posts()), len(alpha.log.lines("place-reset ")), len(alpha.log.lines("generation-unavailable ")))
+			}
+			if got := record.reads(); got[len(got)-1] != 1 || len(rel.queue) != 0 || !strings.Contains(alpha.log.String(), "outcome=empty") {
+				t.Fatalf("did not acknowledge once and poll successfully: %v", got)
+			}
+		})
 	}
 }
 

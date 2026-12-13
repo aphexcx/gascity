@@ -161,12 +161,12 @@ func (c *relayClient) read(ctx context.Context, after int64, generation string, 
 	case resp.StatusCode == http.StatusConflict:
 		return nil, askOutcome{kind: outcomeBusy, status: resp.StatusCode}
 	case resp.StatusCode != http.StatusOK:
-		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode}
+		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, generation: resp.Header.Get(relay.GenerationHeader)}
 	case len(data) > maxBatchBytes:
 		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, reason: "too-large"}
 	}
 	current := resp.Header.Get(relay.GenerationHeader)
-	if current == "" || (generation != "" && current != generation) {
+	if values := resp.Header.Values(relay.GenerationHeader); len(values) > 1 || (len(values) == 1 && (current == "" || (generation != "" && current != generation))) {
 		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, reason: "invalid-generation"}
 	}
 	var batch []relay.Delivery

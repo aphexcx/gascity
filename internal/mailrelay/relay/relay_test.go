@@ -252,6 +252,8 @@ func TestQueueShareAndRate(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.open()
+	now := time.Now()
+	f.server.now = func() time.Time { return now }
 	f.server.config.PostsPerMinute = 100
 	checkLimit("alpha", "over", "queue")
 	f.server.config.PostsPerMinute = 1

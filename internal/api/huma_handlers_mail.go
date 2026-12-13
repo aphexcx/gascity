@@ -561,7 +561,8 @@ func (s *Server) recordSentMail(ctx context.Context, rig string, create func() (
 	msg, err := create()
 	telemetry.RecordMailOp(ctx, "send", err)
 	if errors.Is(err, syscall.E2BIG) {
-		return mail.Message{}, apierr.ValidationFailed.Msg("mail exceeds the store's argument size limit")
+		// Older agents keep an unrecognized 400 but discard every 422.
+		return mail.Message{}, apierr.InvalidRequest.Msg(mail.StoreSizeDetail)
 	}
 	if err != nil {
 		return mail.Message{}, apierr.Internal.Msg(err.Error())

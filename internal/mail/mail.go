@@ -22,6 +22,10 @@ var ErrNotFound = errors.New("message not found")
 // ErrFilingMismatch indicates reuse of a filing key with a different request.
 var ErrFilingMismatch = errors.New("mail filing key reused with different request body")
 
+// StoreSizeDetail identifies a filing that exceeds the receiving store's
+// command argument limit. A receiver can retain this mail for a later retry.
+const StoreSizeDetail = "mail exceeds the store's argument size limit"
+
 // TextViolation identifies unfileable mail without including its contents.
 type TextViolation struct {
 	Code, Detail string

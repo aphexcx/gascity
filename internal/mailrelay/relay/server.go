@@ -315,7 +315,13 @@ func (s *Server) authorize(r *http.Request, body []byte) (string, string, reply)
 		}
 		return city, "publish", dbReply(s.store.publish(ctx, stmt, body, set.keys[city]))
 	case r.Method == "GET" && route == "queue" && len(body) == 0:
-		return city, "read", s.heldRead(ctx, r.URL, city, set.keys[city])
+		result := s.heldRead(ctx, r.URL, city, set.keys[city])
+		// Distinguish a refused cursor from a legacy relay rejecting the
+		// generation query parameter during rollback.
+		if result.status == http.StatusBadRequest {
+			result.generation = s.store.generation
+		}
+		return city, "read", result
 	case r.Method == "GET" && strings.HasPrefix(route, "keys/") && len(body) == 0 && r.URL.RawQuery == "":
 		return city, "key", s.key(ctx, set, city, strings.TrimPrefix(route, "keys/"))
 	default:

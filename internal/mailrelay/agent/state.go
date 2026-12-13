@@ -62,6 +62,7 @@ type placeOwner struct {
 
 type placeRecord struct {
 	Generation string      `json:"generation,omitempty"`
+	Legacy     bool        `json:"legacy,omitempty"`
 	Hold       *filingHold `json:"hold,omitempty"`
 	Place      int64       `json:"place"`
 	City       string      `json:"city,omitempty"`
@@ -77,7 +78,7 @@ func (p placeRecord) ownerChange(owner placeOwner) string {
 		return "city-changed"
 	case p.Relay != owner.Relay:
 		return "relay-changed"
-	case p.Place > 0 && p.Generation == "":
+	case p.Place > 0 && p.Generation == "" && !p.Legacy:
 		return "generation-unrecorded"
 	}
 	return ""
@@ -172,7 +173,19 @@ func (in *inbound) reset() error {
 
 // record is the place as saved, with its owner.
 func (in *inbound) record(place int64) placeRecord {
-	return placeRecord{Place: place, City: in.owner.City, Relay: in.owner.Relay, Generation: in.generation}
+	return placeRecord{Place: place, City: in.owner.City, Relay: in.owner.Relay, Generation: in.generation, Legacy: in.generation == ""}
+}
+
+// useLegacyRelay preserves the place and any active hold across a rollback,
+// even if the queue stays empty until the next agent restart.
+func (in *inbound) useLegacyRelay() error {
+	p := in.record(in.place)
+	p.Generation, p.Legacy, p.Hold = "", true, in.hold
+	if err := writeJSON(filepath.Join(in.dir, placeFile), p); err != nil {
+		return err
+	}
+	in.generation = ""
+	return nil
 }
 
 // readJSON fills v from path and reports whether the file was there; a

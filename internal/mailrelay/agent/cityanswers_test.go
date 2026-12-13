@@ -128,6 +128,29 @@ func TestMailToAmbiguousRecipientIsTriedAgain(t *testing.T) {
 	}
 }
 
+func TestLegacyOversizeMailIsKept(t *testing.T) {
+	for _, code := range []int{400, 413, 422} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			hub, alpha := pair(t)
+			alpha.settings.Socket = shortSocket(t)
+			rel, clock := newScriptedRelay(), newTestClock()
+			m := mailTo("reader")
+			m.Body = strings.Repeat("x", 131072)
+			rel.add(1, seal(t, hub, alpha, "large", clock.Now(), m))
+			reject := problemWith(code, "validation-failed", "mail exceeds the store's argument size limit")
+			run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), roundTripFunc(reject))))
+			rel.recorder.await(t, "sealed copy retained or refusal", func() bool {
+				return slices.Contains(rel.recorder.reads(), 1) || clock.elapsed() > 6*time.Minute
+			})
+			s := health(t, alpha.settings.Socket)
+			run.stop(t)
+			if len(alpha.log.lines("drop ")) != 0 || s.SetAside != 1 || !strings.Contains(s.Degraded, "set aside") {
+				t.Fatalf("lost mail on size failure: place=%d saved=%d degraded=%q", s.Place, s.SetAside, s.Degraded)
+			}
+		})
+	}
+}
+
 func TestAmbiguousMailSetAsideThenFiled(t *testing.T) {
 	hub, alpha := pair(t)
 	alpha.settings.Socket = shortSocket(t)
@@ -140,6 +163,9 @@ func TestAmbiguousMailSetAsideThenFiled(t *testing.T) {
 	// Measure the filing, before the next read's one-second floor.
 	filed := make(chan time.Duration, 1)
 	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("Idempotency-Key") == filingKey("hub", "held") && clock.elapsed() >= 5*time.Minute {
+			t.Error("filing retry started at or past the deadline")
+		}
 		resp, err := city.transport().RoundTrip(req)
 		if err == nil && resp.StatusCode == http.StatusCreated {
 			select {
@@ -238,15 +264,13 @@ func TestStoreAbsentAnswersAreTriedAgain(t *testing.T) {
 	}
 }
 
-// Only an answer that puts the fault in the mail passes it: too large, or
-// malformed. Any other refusal is asked again.
+// Malformed mail passes. Unclassified refusals remain at the relay.
 func TestOnlyAMailFaultPassesTheMail(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		answer func(*http.Request) (*http.Response, error)
 		passed bool
 	}{
-		{"413 too large", problemWith(http.StatusRequestEntityTooLarge, "request-too-large", "request body too large"), true},
 		{"422 malformed", problemWith(http.StatusUnprocessableEntity, "validation-failed", "validation failed"), true},
 		{"400 without a recipient fault", problemWith(http.StatusBadRequest, "invalid-request", "something else"), false},
 		{"405", problemWith(http.StatusMethodNotAllowed, "method-not-allowed", ""), false},

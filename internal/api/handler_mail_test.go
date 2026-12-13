@@ -589,7 +589,7 @@ func TestMailStoreInputTooLarge(t *testing.T) {
 		err  error
 		want int
 	}{
-		{fmt.Errorf("create: %w", syscall.E2BIG), 422},
+		{fmt.Errorf("create: %w", syscall.E2BIG), 400},
 		{errors.New("store offline"), 500},
 	} {
 		_, err := (&Server{}).recordSentMail(t.Context(), "", func() (mail.Message, error) {

@@ -22,18 +22,19 @@ type filingHold struct {
 	Number int64             `json:"number"`
 	Since  time.Time         `json:"since"`
 	Digest [sha256.Size]byte `json:"digest"`
+	Reason string            `json:"reason"`
 }
 
 func (h *filingHold) matches(dl relay.Delivery) bool {
 	return h != nil && h.Number == dl.Number && h.Digest == sha256.Sum256(dl.Envelope)
 }
 
-func (in *inbound) startHold(dl relay.Delivery, now time.Time) error {
+func (in *inbound) startHold(dl relay.Delivery, now time.Time, reason string) error {
 	if in.hold.matches(dl) {
 		return nil
 	}
 	p := in.record(in.place)
-	p.Hold = &filingHold{Number: dl.Number, Since: now, Digest: sha256.Sum256(dl.Envelope)}
+	p.Hold = &filingHold{Number: dl.Number, Since: now, Digest: sha256.Sum256(dl.Envelope), Reason: reason}
 	if err := writeJSON(filepath.Join(in.dir, placeFile), p); err != nil {
 		return err
 	}
@@ -83,10 +84,15 @@ func (r *receiver) setAside(dl relay.Delivery, label envelope.Label) (bool, erro
 		if err := syncDir(dir); err != nil {
 			return false, err
 		}
+		// A previous attempt may have linked the file but failed to sync
+		// its directory, before the health count could be updated.
+		if _, err := r.pendingMailLocked(); err != nil {
+			return false, err
+		}
 	} else {
 		r.status.update(func(s *Status) { s.SetAside++ })
 	}
-	r.log.printf("set-aside number=%d id=%q from=%s reason=ambiguous-recipient retry=hourly", dl.Number, label.ID, label.From)
+	r.log.printf("set-aside number=%d id=%q from=%s reason=%s retry=hourly", dl.Number, label.ID, label.From, r.in.hold.Reason)
 	r.status.fault(Fault{At: r.d.Now(), Kind: "set-aside", Number: dl.Number, From: label.From, ID: label.ID})
 	return r.advance(dl.Number)
 }
@@ -94,6 +100,10 @@ func (r *receiver) setAside(dl relay.Delivery, label envelope.Label) (bool, erro
 func (r *receiver) pendingMail() ([]string, error) {
 	r.asideMu.Lock()
 	defer r.asideMu.Unlock()
+	return r.pendingMailLocked()
+}
+
+func (r *receiver) pendingMailLocked() ([]string, error) {
 	entries, err := os.ReadDir(r.asideDir())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err

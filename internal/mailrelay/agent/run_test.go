@@ -532,6 +532,43 @@ func TestPeerPinnedWhileRunningIsAccepted(t *testing.T) {
 	})
 }
 
+func TestRetryAsideBeforeRelayPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		city := newSessionCity(t, "reader")
+		s := alpha.settings
+		dir := filepath.Join(s.StateDir, "set-aside")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pending := heldMail{Owner: placeOwner{City: s.City, Relay: s.RelayURL}, Accepted: time.Now()}
+		pending.Delivery.Number = 1
+		pending.Delivery.Envelope = seal(t, hub, alpha, "pending", time.Now(), mailTo("reader"))
+		if err := writeJSON(filepath.Join(dir, "pending.json"), pending); err != nil {
+			t.Fatal(err)
+		}
+		deps := alpha.deps(roundTripFunc(problemWith(503, "unavailable", "")), city.transport())
+		deps.Sleep = sleepContext
+		run := start(t, s, deps)
+		synctest.Wait()
+		<-time.After(time.Hour)
+		synctest.Wait()
+		run.stop(t)
+		if len(city.inbox("reader")) != 1 || len(alpha.log.lines("filed-late ")) != 1 || len(alpha.log.lines("publish-failed ")) == 0 {
+			t.Fatal("local recovery stalled during relay publication outage")
+		}
+	})
+}
+
+func TestHealthShowsBothFailures(t *testing.T) {
+	b := newBoard("alpha", 0)
+	b.update(func(s *Status) { s.SetAside = 1 })
+	b.degrade("relay: offline")
+	if got := b.snapshot().Degraded; !strings.Contains(got, "relay: offline") || !strings.Contains(got, "set aside") {
+		t.Fatalf("incomplete health warning: %q", got)
+	}
+}
+
 func TestHourlyRetryDuringHeldRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)

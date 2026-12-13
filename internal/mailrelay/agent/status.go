@@ -64,7 +64,10 @@ func (b *board) snapshot() Status {
 	defer b.mu.Unlock()
 	s := b.s
 	if s.SetAside > 0 {
-		s.Degraded = "mail set aside awaiting filing"
+		if s.Degraded != "" {
+			s.Degraded += " / "
+		}
+		s.Degraded += "mail set aside awaiting filing"
 	}
 	s.Faults = append([]Fault{}, b.s.Faults...)
 	if b.s.LastAsk != nil {

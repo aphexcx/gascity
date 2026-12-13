@@ -192,18 +192,20 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 		r.log.printf("place-reset from=%d reason=%s", reset.from, reset.reason)
 	}
 	r.log.printf("start city=%s place=%d keys=%d peers=%d key-id=%s", s.City, in.place, len(ring.private), len(peers), ring.newest.KeyID)
-	if err := r.publish(ctx); err != nil {
-		return err
-	}
 	retryCtx, stopRetry := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		r.retryAside(retryCtx, pending)
 	}()
+	defer func() {
+		stopRetry()
+		<-done
+	}()
+	if err := r.publish(ctx); err != nil {
+		return err
+	}
 	r.loop(ctx)
-	stopRetry()
-	<-done
 	r.log.printf("stop place=%d", r.in.place)
 	return nil
 }
@@ -330,6 +332,19 @@ func (r *receiver) loop(ctx context.Context) {
 		}
 		lastAsk = r.d.Now()
 		batch, out := r.ask(ctx)
+		if r.in.generation != "" && out.generation == "" && out.status == http.StatusBadRequest {
+			// A legacy relay rejects the unknown generation parameter. Probe
+			// without acknowledging anything before retrying the saved place.
+			_, probe := r.relay.read(ctx, 0, "", 0)
+			switch probe.kind {
+			case outcomeMail, outcomeEmpty:
+				if probe.generation == "" {
+					out = askOutcome{kind: outcomeEmpty}
+				}
+			default:
+				out = probe
+			}
+		}
 		switch out.kind {
 		case outcomeStopped:
 			return
@@ -365,6 +380,14 @@ func (r *receiver) loop(ctx context.Context) {
 			continue
 		}
 		relayWait.reset()
+		if r.in.generation != "" && out.generation == "" {
+			if err := r.in.useLegacyRelay(); err != nil {
+				r.log.printf("state-failed error=%q", err.Error())
+				r.status.degrade("state: " + err.Error())
+				continue
+			}
+			r.log.printf("generation-unavailable place=%d using-legacy-relay", r.in.place)
+		}
 		r.in.generation = out.generation
 		if !r.readPins() {
 			if r.d.Sleep(ctx, pinsWait.step()) != nil {
@@ -455,7 +478,17 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		r.log.printf("skip number=%d id=%q from=%s reason=seen", dl.Number, label.ID, label.From)
 		return r.advance(dl.Number)
 	}
-	res := r.city.file(ctx, key, label.From, m)
+	fileCtx := ctx
+	if h := r.in.hold; h.matches(dl) {
+		left := h.Since.Add(holdLimit).Sub(r.d.Now())
+		if left <= 0 {
+			return r.setAside(dl, label)
+		}
+		var cancel context.CancelFunc
+		fileCtx, cancel = context.WithTimeout(ctx, left)
+		defer cancel()
+	}
+	res := r.city.file(fileCtx, key, label.From, m)
 	switch res.kind {
 	case filingFiled:
 		if err := r.in.remember(key, now); err != nil {
@@ -481,13 +514,17 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		return r.advance(dl.Number)
 	case filingRefused:
 		return r.drop(dl, label, "refused", res.detail)
-	case filingAmbiguous:
-		if err := r.in.startHold(dl, now); err != nil {
+	case filingAmbiguous, filingTooLarge:
+		reason := "ambiguous-recipient"
+		if res.kind == filingTooLarge {
+			reason = "store-size"
+		}
+		if err := r.in.startHold(dl, now, reason); err != nil {
 			return false, err
 		}
-		if !r.d.Now().Before(r.in.hold.Since.Add(holdLimit)) {
-			return r.setAside(dl, label)
-		}
+	}
+	if h := r.in.hold; h.matches(dl) && ctx.Err() == nil && !r.d.Now().Before(h.Since.Add(holdLimit)) {
+		return r.setAside(dl, label)
 	}
 	r.log.printf("file-failed number=%d id=%q from=%s %s", dl.Number, label.ID, label.From, res.detail)
 	r.status.degrade("city API: mail not filed (" + res.detail + ")")

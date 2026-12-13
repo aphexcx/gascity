@@ -486,6 +486,7 @@ func TestDoorRefusesWhatGCMailSendDoesNotWrite(t *testing.T) {
 		{"not JSON", `from=writer`, http.StatusBadRequest, "JSON"},
 		{"no recipient", `{"from":"writer","to":" ","subject":"Question"}`, http.StatusUnprocessableEntity, "recipient"},
 		{"blank subject", `{"from":"writer","to":"reader","subject":" "}`, http.StatusUnprocessableEntity, "the subject is blank"},
+		{"store argument too large", `{"from":"writer","to":"reader","subject":"s","body":"` + strings.Repeat("x", 131072) + `"}`, http.StatusUnprocessableEntity, "131071"},
 		{"control in sender", `{"from":"wri\u001bter","to":"reader","subject":"Question"}`, http.StatusUnprocessableEntity, "control character"},
 		{"long sender", `{"from":"` + strings.Repeat("w", 70000) + `","to":"reader","subject":"Question"}`, http.StatusUnprocessableEntity, "over 65535 bytes"},
 		{"long recipient", `{"from":"writer","to":"` + strings.Repeat("r", 70000) + `","subject":"Question"}`, http.StatusUnprocessableEntity, "over 65535 bytes"},
