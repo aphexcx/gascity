@@ -127,6 +127,31 @@ The spec is the full reference. A brief summary of the surfaces:
 - **Config & packs.** Per-city config and pack metadata under
   `/v0/city/{cityName}/config` and `/v0/city/{cityName}/packs`.
 
+### Where the provider checks look
+
+The readiness routes, `gc init` and `gc doctor` decide whether a provider's
+program is installed by walking a fixed list of folders, not the process's
+`PATH`: the home's `.local/bin` and `bin`, the system folders, the tool
+folders that exist under the home, then the platform's package-manager
+folders. To add folders to that walk, set `GC_PROVIDER_PROBE_PATH` in the
+environment of the gc process (the supervisor, or the `gc` command) to a list
+in the platform's `PATH` form. Only absolute folders count; empty and
+relative entries and repeats are dropped. The named folders come after the
+fixed list, so a program the fixed list finds is never replaced by one in a
+named folder. The Claude and GitHub checks run their program with the same
+list as its `PATH`, named folders last. The ZCode check runs the `node` it
+finds (or `ZCODE_NODE_BIN`) with the gc process's own environment, so that
+`node` gets the process's `PATH`, not this list. Unset or empty, the walk is
+the fixed list alone.
+
+A session starts a provider's program from the gc process's `PATH`, not
+from this walk. So when the variable adds a folder to the walk, `gc init`
+run from its wizard or with a provider flag, and without
+`--skip-provider-readiness`, also looks each ready provider up on `PATH`,
+as its finish does, and refuses one it cannot find there before it writes
+the city. `gc init --file` and `--from` write the city first, and only
+their finish does that lookup, after.
+
 ## External-conversation bindings
 
 Inspect a conversation before removing its route with

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -754,6 +755,7 @@ func probeGitHubCLIAuthStatus(ctx context.Context, homeDir, ghPath string) provi
 func findProbeBinary(name, homeDir string) (string, bool) {
 	// Readiness probes use a deterministic, user-aware path rather than the
 	// ambient process PATH so API calls do not depend on shell-specific edits.
+	// The operator may add folders after it; see providerProbeNamedDirsEnv.
 	for _, dir := range providerProbeSearchDirs(homeDir, providerProbeGOOS, providerProbePathEnv) {
 		dir = strings.TrimSpace(dir)
 		if dir == "" {
@@ -772,8 +774,55 @@ func findProbeBinary(name, homeDir string) (string, bool) {
 	return "", false
 }
 
+// providerProbeNamedDirsEnv names the environment variable of the gc process
+// that lists folders the operator adds to the probe search, in the
+// platform's PATH form. They are walked after the fixed list, so a named
+// folder can add a place to look but never shadow a folder of the fixed list.
+const providerProbeNamedDirsEnv = "GC_PROVIDER_PROBE_PATH"
+
 func providerProbeSearchDirs(homeDir, goos, basePath string) []string {
-	return providerProbeExpandDirs(homeDir, goos, basePath)
+	dirs := providerProbeExpandDirs(homeDir, goos, basePath)
+	named := providerProbeNamedDirs(os.Getenv(providerProbeNamedDirsEnv))
+	if len(named) == 0 {
+		return dirs
+	}
+	all := make([]string, 0, len(dirs)+len(named))
+	all = append(all, dirs...)
+	all = append(all, named...)
+	return searchpath.Dedupe(all)
+}
+
+// ProviderProbeUsesNamedDirs reports whether GC_PROVIDER_PROBE_PATH adds at
+// least one folder to the readiness walk. A program found only there may be
+// off the PATH a provider is resolved and started from, so gc init uses this
+// to resolve a ready provider before it writes a city.
+func ProviderProbeUsesNamedDirs() bool {
+	named := providerProbeNamedDirs(os.Getenv(providerProbeNamedDirsEnv))
+	if len(named) == 0 {
+		return false
+	}
+	homeDir, _ := workspaceHomeDir() // readiness refuses without a home before init asks this
+	fixed := providerProbeExpandDirs(homeDir, providerProbeGOOS, providerProbePathEnv)
+	for _, dir := range named {
+		if !slices.Contains(fixed, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// providerProbeNamedDirs returns the absolute folders of a PATH-form list in
+// the order given, cleaned. Empty and relative entries are dropped.
+func providerProbeNamedDirs(list string) []string {
+	var dirs []string
+	for _, dir := range filepath.SplitList(list) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		dirs = append(dirs, filepath.Clean(dir))
+	}
+	return dirs
 }
 
 func providerProbeSearchPath(homeDir string) string {

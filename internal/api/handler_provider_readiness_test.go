@@ -1299,6 +1299,248 @@ func TestHandleProviderReadinessAntigravityTokenFiles(t *testing.T) {
 	}
 }
 
+// TestHandleProviderReadinessAntigravityInNamedProbeFolder covers an agy
+// that sits only in a folder named by GC_PROVIDER_PROBE_PATH, outside every
+// folder of the fixed probe list.
+func TestHandleProviderReadinessAntigravityInNamedProbeFolder(t *testing.T) {
+	tests := []struct {
+		name string
+		// named sets GC_PROVIDER_PROBE_PATH to the folder holding agy;
+		// otherwise the variable is unset.
+		named      bool
+		tokenFile  string
+		wantStatus string
+	}{
+		{
+			name:       "named folder without a token",
+			named:      true,
+			wantStatus: probeStatusNeedsAuth,
+		},
+		{
+			name:       "named folder with the unified token file",
+			named:      true,
+			tokenFile:  "antigravity-oauth-token-unified",
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "variable unset",
+			tokenFile:  "antigravity-oauth-token-unified",
+			wantStatus: probeStatusNotInstalled,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			namedDir := filepath.Join(t.TempDir(), "agy-folder")
+			if err := os.MkdirAll(namedDir, 0o755); err != nil {
+				t.Fatalf("mkdir named folder: %v", err)
+			}
+			writeExecutable(t, namedDir, "agy", "#!/bin/sh\nexit 0\n")
+
+			if tt.tokenFile != "" {
+				cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+				if err := os.MkdirAll(cliDir, 0o755); err != nil {
+					t.Fatalf("mkdir antigravity dir: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(cliDir, tt.tokenFile), []byte("ya29.test-access-token\n"), 0o600); err != nil {
+					t.Fatalf("write %s: %v", tt.tokenFile, err)
+				}
+			}
+
+			t.Setenv("HOME", homeDir)
+			useFixedProviderProbeList(t, filepath.Join(homeDir, "empty-path"), "test")
+			if tt.named {
+				t.Setenv("GC_PROVIDER_PROBE_PATH", namedDir)
+			} else {
+				unsetEnvForTest(t, "GC_PROVIDER_PROBE_PATH")
+			}
+
+			state := newFakeState(t)
+			h := newTestCityHandler(t, state)
+			got := providerReadinessFor(t, h, state, "/provider-readiness?providers=antigravity&fresh=1", "antigravity")
+			if got.Status != tt.wantStatus {
+				t.Fatalf("antigravity status = %q (detail %q), want %q", got.Status, got.Detail, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestFindProbeBinaryPrefersFixedListOverNamedFolder(t *testing.T) {
+	homeDir := t.TempDir()
+	userBin := filepath.Join(homeDir, ".local", "bin")
+	namedDir := filepath.Join(t.TempDir(), "named")
+	for _, dir := range []string{userBin, namedDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		writeExecutable(t, dir, "agy", "#!/bin/sh\nexit 0\n")
+	}
+
+	useFixedProviderProbeList(t, filepath.Join(homeDir, "empty-path"), "test")
+	t.Setenv("GC_PROVIDER_PROBE_PATH", namedDir)
+
+	got, ok := findProbeBinary("agy", homeDir)
+	if !ok {
+		t.Fatal("findProbeBinary did not find agy")
+	}
+	if want := filepath.Join(userBin, "agy"); got != want {
+		t.Fatalf("findProbeBinary = %q, want the home's %q", got, want)
+	}
+
+	// With the home's copy gone, the named folder's copy is the one found.
+	if err := os.Remove(filepath.Join(userBin, "agy")); err != nil {
+		t.Fatalf("remove home agy: %v", err)
+	}
+	got, ok = findProbeBinary("agy", homeDir)
+	if !ok {
+		t.Fatal("findProbeBinary did not find agy in the named folder")
+	}
+	if want := filepath.Join(namedDir, "agy"); got != want {
+		t.Fatalf("findProbeBinary = %q, want the named folder's %q", got, want)
+	}
+}
+
+func TestProviderProbeSearchDirsAppendsNamedFoldersLast(t *testing.T) {
+	homeDir := t.TempDir()
+	first := filepath.Join(t.TempDir(), "first")
+	second := filepath.Join(t.TempDir(), "second")
+	sep := string(os.PathListSeparator)
+	t.Setenv("GC_PROVIDER_PROBE_PATH", strings.Join([]string{
+		"relative/bin",
+		"",
+		first,
+		"  ",
+		second,
+		first,
+		"/usr/bin",
+		first + string(os.PathSeparator),
+		".",
+	}, sep))
+
+	got := providerProbeSearchDirs(homeDir, "linux", "/usr/local/bin:/usr/bin:/bin")
+	want := []string{
+		filepath.Join(homeDir, ".local", "bin"),
+		filepath.Join(homeDir, "bin"),
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+		"/snap/bin",
+		"/home/linuxbrew/.linuxbrew/bin",
+		"/home/linuxbrew/.linuxbrew/sbin",
+		first,
+		second,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("providerProbeSearchDirs = %v, want %v", got, want)
+	}
+}
+
+func TestProviderProbeSearchDirsUnchangedWithoutNamedFolders(t *testing.T) {
+	homeDir := t.TempDir()
+	const basePath = "/usr/local/bin:/usr/bin:/bin"
+	want := providerProbeExpandDirs(homeDir, "linux", basePath)
+
+	for _, tt := range []struct {
+		name  string
+		value string
+		unset bool
+	}{
+		{name: "unset", unset: true},
+		{name: "empty", value: ""},
+		{name: "only relative and empty entries", value: strings.Join([]string{"", "relative/bin", " ", "."}, string(os.PathListSeparator))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.unset {
+				unsetEnvForTest(t, "GC_PROVIDER_PROBE_PATH")
+			} else {
+				t.Setenv("GC_PROVIDER_PROBE_PATH", tt.value)
+			}
+			got := providerProbeSearchDirs(homeDir, "linux", basePath)
+			if !slices.Equal(got, want) {
+				t.Fatalf("providerProbeSearchDirs = %v, want the fixed list %v", got, want)
+			}
+		})
+	}
+}
+
+// TestProviderProbeUsesNamedDirsOnlyWhenTheWalkGainsAFolder pins that the
+// named folders count as used only when one of them is a folder the fixed
+// list does not already walk. Naming only folders of the fixed list leaves
+// the walk as it is, so it must leave gc init's preflight as it is too.
+func TestProviderProbeUsesNamedDirsOnlyWhenTheWalkGainsAFolder(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	useFixedProviderProbeList(t, "/usr/local/bin:/usr/bin:/bin", "linux")
+	sep := string(os.PathListSeparator)
+	newDir := filepath.Join(t.TempDir(), "named")
+
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "a system folder of the fixed list", value: "/usr/bin"},
+		{name: "only folders of the fixed list", value: strings.Join([]string{"/usr/bin", filepath.Join(homeDir, ".local", "bin"), "/usr/bin/", "relative/bin"}, sep)},
+		{name: "a folder the fixed list lacks", value: newDir, want: true},
+		{name: "a fixed folder then a new one", value: "/usr/bin" + sep + newDir, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GC_PROVIDER_PROBE_PATH", tt.value)
+			if got := ProviderProbeUsesNamedDirs(); got != tt.want {
+				t.Fatalf("ProviderProbeUsesNamedDirs() with %q = %v, want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProbeCommandEnvEndsPathWithNamedFolders(t *testing.T) {
+	homeDir := t.TempDir()
+	namedDir := filepath.Join(t.TempDir(), "named")
+	useFixedProviderProbeList(t, "/usr/local/bin:/usr/bin:/bin", "linux")
+	t.Setenv("GC_PROVIDER_PROBE_PATH", namedDir)
+
+	env := probeCommandEnv(homeDir)
+	wantPath := "PATH=" + strings.Join([]string{
+		filepath.Join(homeDir, ".local", "bin"),
+		filepath.Join(homeDir, "bin"),
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+		"/snap/bin",
+		"/home/linuxbrew/.linuxbrew/bin",
+		"/home/linuxbrew/.linuxbrew/sbin",
+		namedDir,
+	}, string(os.PathListSeparator))
+	if !slices.Contains(env, wantPath) {
+		t.Fatalf("probeCommandEnv missing PATH %q in %v", wantPath, env)
+	}
+}
+
+// useFixedProviderProbeList pins the probe's base PATH and platform for one
+// test and restores both when it ends.
+func useFixedProviderProbeList(t *testing.T, pathEnv, goos string) {
+	t.Helper()
+	originalPathEnv := providerProbePathEnv
+	originalGOOS := providerProbeGOOS
+	providerProbePathEnv = pathEnv
+	providerProbeGOOS = goos
+	t.Cleanup(func() {
+		providerProbePathEnv = originalPathEnv
+		providerProbeGOOS = originalGOOS
+	})
+}
+
+// unsetEnvForTest unsets key for one test and restores its value when the
+// test ends.
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("unset %s: %v", key, err)
+	}
+}
+
 func TestHandleProviderReadinessReturnsInvalidConfigurationForUnsupportedAuthModes(t *testing.T) {
 	homeDir := t.TempDir()
 	binDir := filepath.Join(homeDir, "bin")
