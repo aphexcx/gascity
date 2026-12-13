@@ -734,7 +734,7 @@ func TestTrustCodexManagedHooksReportsUnwritableListing(t *testing.T) {
 func TestCodexLaunchInputsCoverManagedAllowList(t *testing.T) {
 	// The allow-list is normalized for the city, so a city whose managed
 	// definitions differ must yield different inputs for the same launcher.
-	launcher := "codex -p city"
+	launcher := shellquote.Quote(newFakeCodexLauncher(t).script()) + " -p city"
 	cityA, cityB := t.TempDir(), t.TempDir()
 	a, err := codexLaunchInputs(launcher, cityA)
 	if err != nil {
