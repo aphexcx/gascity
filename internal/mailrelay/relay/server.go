@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,6 +28,10 @@ const (
 	// MaxHeaderBytes bounds request metadata before a grant can be decoded.
 	MaxHeaderBytes = 16 << 10
 	grantHeader    = "X-GC-Relay-Grant"
+	// GenerationHeader identifies the store that assigned the queue numbers.
+	GenerationHeader = "X-GC-Relay-Generation"
+	// LimitHeader distinguishes exhausted queue space from the post rate limit.
+	LimitHeader    = "X-GC-Relay-Limit"
 	maxTokenBytes  = 4096
 	maxWaitCeiling = 300 * time.Second
 )
@@ -69,17 +74,19 @@ type Server struct {
 	now     func() time.Time
 	mu      sync.Mutex
 	waiting map[string]chan struct{}
+	// A backup can restore the generation along with an earlier counter.
+	// Evidence that this process offered a batch must not survive a restore.
+	offered map[string]int64
 
 	// keyMu serializes rebuilds of the key set. pinned and fromRegistry are
 	// the keys from each source that the published set was built from.
-	// lastRead is the pinned keys of the last good read of the keys
-	// directory, whole or not.
+	// missing holds pins absent from the immediately preceding valid scan.
 	keyMu        sync.Mutex
 	pins         keySource
 	registry     keySource // nil when no registry address is set
 	pinned       cityKeys
 	fromRegistry cityKeys
-	lastRead     cityKeys
+	missing      map[string]bool
 }
 
 // Open validates settings, opens the durable store and loads the initial
@@ -103,6 +110,7 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 		return nil, fmt.Errorf("open relay store: %w", err)
 	}
 	s := &Server{config: cfg, store: st, now: time.Now, logger: log.New(out, "", log.LstdFlags|log.LUTC), waiting: make(map[string]chan struct{}), pins: keysDirectory(cfg.KeysDir)}
+	s.offered = make(map[string]int64)
 	if registry != nil {
 		s.registry = registry
 	}
@@ -112,7 +120,7 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 	if s.pinned[cfg.Hub] == nil {
 		return nil, errors.Join(fmt.Errorf("hub city %q has no pinned signing key in the keys directory", cfg.Hub), st.db.Close())
 	}
-	s.copyRegistry(context.Background())
+	s.copyRegistry(context.Background(), true)
 	if err := st.sweep(context.Background(), s.now()); err != nil {
 		return nil, errors.Join(err, st.db.Close())
 	}
@@ -122,16 +130,13 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 // Close releases the store.
 func (s *Server) Close() error { return s.store.db.Close() }
 
-// reloadKeys re-reads the pinned keys and, when the read is whole, publishes
-// them with the registry keys in force, less any city that is now pinned. A
-// read is good when every key file is taken and the keys build a verifier; it
-// is whole when it is good and no pin of the last good read is missing. A read
-// that is not whole changes nothing, so a pin in force stays in force until a
-// whole read shows it gone: a pin file absent at one read, as while it is
-// replaced, is still in force, and it leaves at the next read that misses it.
+// reloadKeys requires two consecutive valid scans to retire each pin.
+// During an unconfirmed absence only confirmed removals may take effect.
 func (s *Server) reloadKeys() error {
 	s.keyMu.Lock()
 	defer s.keyMu.Unlock()
+	previous := s.missing
+	s.missing = nil
 	pinned, err := s.pins.read(context.Background())
 	if err != nil {
 		return err
@@ -141,23 +146,32 @@ func (s *Server) reloadKeys() error {
 	if err != nil {
 		return &pinReadError{reason: "verifier refused the pinned keys", err: err}
 	}
-	missing := 0
-	for city := range s.lastRead {
-		if pinned[city] == nil {
-			missing++
+	missing := make(map[string]bool)
+	for city := range s.pinned {
+		if pinned[city] == nil && !previous[city] {
+			missing[city] = true
 		}
 	}
-	s.lastRead = pinned
-	if missing > 0 {
-		return &pinReadError{reason: fmt.Sprintf("%d pinned key files missing since the last good read", missing)}
+	if len(missing) > 0 {
+		kept := maps.Clone(s.pinned)
+		for city := range previous {
+			if pinned[city] == nil {
+				delete(kept, city)
+			}
+		}
+		set, err = s.keySet(kept, s.fromRegistry)
+		if err != nil {
+			return &pinReadError{reason: "verifier refused the retained keys", err: err}
+		}
+		s.swapKeys(set, kept, s.fromRegistry)
+		s.missing = missing
+		return &pinReadError{reason: fmt.Sprintf("%d pinned key files missing since the last good read", len(missing))}
 	}
 	s.swapKeys(set, pinned, registry)
 	return nil
 }
 
-// refreshKeys re-reads the pinned keys and reports whether the read was whole.
-// A read that is not whole keeps the whole key set, pinned and registry keys
-// alike, and writes one line.
+// refreshKeys reports whether it is safe to admit new registry keys.
 func (s *Server) refreshKeys() bool {
 	err := s.reloadKeys()
 	if err == nil {
@@ -168,13 +182,11 @@ func (s *Server) refreshKeys() bool {
 	if errors.As(err, &notWhole) {
 		reason = notWhole.reason
 	}
-	s.logger.Printf("trusted key reload failed; keeping the whole key set, no trust decision this interval reason=%q", reason)
+	s.logger.Printf("trusted key reload failed; only removals allowed reason=%q", reason)
 	return false
 }
 
-// Maintain re-reads the pinned keys, copies the registry when an address is
-// set and the pinned keys read whole, and removes expired records, until ctx
-// ends.
+// Maintain refreshes trust and removes expired records until ctx ends.
 func (s *Server) Maintain(ctx context.Context) {
 	reload := time.NewTicker(s.config.ReloadInterval)
 	sweep := time.NewTicker(time.Minute)
@@ -184,16 +196,14 @@ func (s *Server) Maintain(ctx context.Context) {
 }
 
 // maintain does Maintain's work on the given clock. Each reload tick re-reads
-// the pinned keys and, only when that read is whole, copies the registry.
+// the pinned keys before copying the registry.
 func (s *Server) maintain(ctx context.Context, reload, sweep <-chan time.Time) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-reload:
-			if s.refreshKeys() {
-				s.copyRegistry(ctx)
-			}
+			s.copyRegistry(ctx, s.refreshKeys())
 		case <-sweep:
 			if err := s.store.sweep(ctx, s.now()); err != nil && ctx.Err() == nil {
 				s.logger.Print("store sweep failed")
@@ -204,6 +214,8 @@ func (s *Server) maintain(ctx context.Context, reload, sweep <-chan time.Time) {
 
 type reply struct {
 	status      int
+	generation  string
+	limit       string
 	body        []byte
 	contentType string
 	diagnostic  string
@@ -248,6 +260,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if result.generation != "" {
+		w.Header().Set(GenerationHeader, result.generation)
+	}
+	if result.limit != "" {
+		w.Header().Set(LimitHeader, result.limit)
+	}
 	if result.contentType != "" {
 		w.Header().Set("Content-Type", result.contentType)
 	}
@@ -315,8 +333,10 @@ func dbReply(err error) reply {
 		return status(204)
 	case errors.Is(err, errConflict), errors.Is(err, envelope.ErrStaleKey):
 		return status(409)
-	case errors.Is(err, errRate), errors.Is(err, errQueueFull):
-		return status(429)
+	case errors.Is(err, errRate):
+		return reply{status: 429, limit: "rate"}
+	case errors.Is(err, errQueueFull):
+		return reply{status: 429, limit: "queue"}
 	case errors.Is(err, errCursor):
 		return status(400)
 	case errors.Is(err, sql.ErrNoRows):
@@ -328,13 +348,13 @@ func dbReply(err error) reply {
 
 func (s *Server) post(ctx context.Context, set *trust, city string, body []byte) reply {
 	env, err := envelope.ParseEnvelope(body)
-	if err != nil {
+	if err != nil || len(env.Label.ID) > maxMailID {
 		return status(400)
 	}
 	if env.Label.From != city || !s.pair(set, city, env.Label.To) {
 		return status(403)
 	}
-	if err := s.store.post(ctx, env.Label, body, s.config.PostsPerMinute, s.now()); err != nil {
+	if err := s.store.post(ctx, env.Label, body, s.config, s.now()); err != nil {
 		return dbReply(err)
 	}
 	s.mu.Lock()
@@ -366,7 +386,7 @@ func (s *Server) key(ctx context.Context, set *trust, city, peer string) reply {
 	return reply{status: 200, body: wire, contentType: "application/octet-stream"}
 }
 
-func readParams(u *url.URL, maxWait time.Duration) (int64, time.Duration, error) {
+func readParams(u *url.URL, maxWait time.Duration, generation string) (int64, time.Duration, error) {
 	if _, err := url.ParseQuery(u.RawQuery); err != nil {
 		return 0, 0, err
 	}
@@ -383,6 +403,11 @@ func readParams(u *url.URL, maxWait time.Duration) (int64, time.Duration, error)
 			after, err = strconv.ParseInt(vs[0], 10, 64)
 		case "wait":
 			wait, err = time.ParseDuration(vs[0])
+		case "generation":
+			// Only pre-generation agents omit this signed parameter.
+			if vs[0] != generation {
+				return 0, 0, errCursor
+			}
 		default:
 			return 0, 0, errCursor
 		}
@@ -397,7 +422,7 @@ func readParams(u *url.URL, maxWait time.Duration) (int64, time.Duration, error)
 }
 
 func (s *Server) heldRead(ctx context.Context, u *url.URL, city string, key ed25519.PublicKey) reply {
-	after, wait, err := readParams(u, s.config.MaxWait)
+	after, wait, err := readParams(u, s.config.MaxWait, s.store.generation)
 	if err != nil {
 		return status(400)
 	}
@@ -408,9 +433,10 @@ func (s *Server) heldRead(ctx context.Context, u *url.URL, city string, key ed25
 		return status(409)
 	}
 	s.waiting[city] = wake
+	offered := s.offered[city]
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.waiting, city); s.mu.Unlock() }()
-	if err := s.store.acknowledge(ctx, city, after); err != nil {
+	if err := s.store.acknowledge(ctx, city, after, offered); err != nil {
 		return dbReply(err)
 	}
 	deadline := time.NewTimer(wait)
@@ -431,7 +457,12 @@ func (s *Server) heldRead(ctx context.Context, u *url.URL, city string, key ed25
 			if err != nil {
 				return status(500)
 			}
-			return reply{status: 200, body: b, contentType: "application/json"}
+			if len(batch) > 0 {
+				s.mu.Lock()
+				s.offered[city] = batch[len(batch)-1].Number
+				s.mu.Unlock()
+			}
+			return reply{status: 200, body: b, contentType: "application/json", generation: s.store.generation}
 		}
 		select {
 		case <-deadline.C:

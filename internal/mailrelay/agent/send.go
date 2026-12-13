@@ -178,6 +178,8 @@ func postEnvelope(ctx context.Context, rc *relayClient, wire []byte, sleep func(
 		switch {
 		case err == nil && code == http.StatusNoContent:
 			return nil
+		case code == http.StatusTooManyRequests && err != nil:
+			return err
 		case err == nil && code != http.StatusRequestTimeout && code < 500:
 			return fmt.Errorf("relay refused the mail with HTTP %d", code)
 		case attempt == sendAttempts && err != nil:

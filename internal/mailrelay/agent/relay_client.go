@@ -42,10 +42,11 @@ const (
 
 // askOutcome is how one read ended. Status is the HTTP status, if one came.
 type askOutcome struct {
-	kind   string
-	reason string
-	status int
-	count  int
+	generation string
+	kind       string
+	reason     string
+	status     int
+	count      int
 }
 
 // relayClient makes the city's signed requests to the relay.
@@ -112,6 +113,14 @@ func (c *relayClient) call(ctx context.Context, method, route string, body []byt
 	if int64(len(data)) > maxBody {
 		return resp.StatusCode, nil, fmt.Errorf("relay answer exceeds %d bytes", maxBody)
 	}
+	if method == http.MethodPost && resp.StatusCode == http.StatusTooManyRequests {
+		switch resp.Header.Get(relay.LimitHeader) {
+		case "queue":
+			return resp.StatusCode, nil, errors.New("relay refused the mail with HTTP 429: recipient queue full")
+		case "rate":
+			return resp.StatusCode, nil, errors.New("relay refused the mail with HTTP 429: post rate exceeded")
+		}
+	}
 	return resp.StatusCode, data, nil
 }
 
@@ -132,11 +141,14 @@ func (c *relayClient) post(ctx context.Context, wire []byte) (int, error) {
 // read is the held-open read: it acknowledges everything at or below after
 // and waits up to wait for more. The answer must be in queue order, above
 // after.
-func (c *relayClient) read(ctx context.Context, after int64, wait time.Duration) ([]relay.Delivery, askOutcome) {
+func (c *relayClient) read(ctx context.Context, after int64, generation string, wait time.Duration) ([]relay.Delivery, askOutcome) {
 	reqCtx, cancel := context.WithTimeout(ctx, c.limit)
 	defer cancel()
-	query := url.Values{"after": {strconv.FormatInt(after, 10)}, "wait": {wait.String()}}.Encode()
-	resp, err := c.do(reqCtx, http.MethodGet, "queue", query, nil)
+	query := url.Values{"after": {strconv.FormatInt(after, 10)}, "wait": {wait.String()}}
+	if generation != "" {
+		query.Set("generation", generation)
+	}
+	resp, err := c.do(reqCtx, http.MethodGet, "queue", query.Encode(), nil)
 	if err != nil {
 		return nil, transportOutcome(ctx, reqCtx, err)
 	}
@@ -153,6 +165,10 @@ func (c *relayClient) read(ctx context.Context, after int64, wait time.Duration)
 	case len(data) > maxBatchBytes:
 		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, reason: "too-large"}
 	}
+	current := resp.Header.Get(relay.GenerationHeader)
+	if current == "" || (generation != "" && current != generation) {
+		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, reason: "invalid-generation"}
+	}
 	var batch []relay.Delivery
 	if err := json.Unmarshal(data, &batch); err != nil {
 		return nil, askOutcome{kind: outcomeError, status: resp.StatusCode, reason: "malformed"}
@@ -165,9 +181,9 @@ func (c *relayClient) read(ctx context.Context, after int64, wait time.Duration)
 		last = d.Number
 	}
 	if len(batch) == 0 {
-		return nil, askOutcome{kind: outcomeEmpty, status: resp.StatusCode}
+		return nil, askOutcome{kind: outcomeEmpty, status: resp.StatusCode, generation: current}
 	}
-	return batch, askOutcome{kind: outcomeMail, status: resp.StatusCode, count: len(batch)}
+	return batch, askOutcome{kind: outcomeMail, status: resp.StatusCode, count: len(batch), generation: current}
 }
 
 // transportOutcome names a read that failed below HTTP. A read cut by the

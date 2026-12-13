@@ -1,0 +1,187 @@
+package agent
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
+	"github.com/gastownhall/gascity/internal/mailrelay/relay"
+)
+
+const holdLimit = 5 * time.Minute
+
+// A restart during a refusal must not give the same mail another five minutes.
+type filingHold struct {
+	Number int64             `json:"number"`
+	Since  time.Time         `json:"since"`
+	Digest [sha256.Size]byte `json:"digest"`
+}
+
+func (h *filingHold) matches(dl relay.Delivery) bool {
+	return h != nil && h.Number == dl.Number && h.Digest == sha256.Sum256(dl.Envelope)
+}
+
+func (in *inbound) startHold(dl relay.Delivery, now time.Time) error {
+	if in.hold.matches(dl) {
+		return nil
+	}
+	p := in.record(in.place)
+	p.Hold = &filingHold{Number: dl.Number, Since: now, Digest: sha256.Sum256(dl.Envelope)}
+	if err := writeJSON(filepath.Join(in.dir, placeFile), p); err != nil {
+		return err
+	}
+	in.hold = p.Hold
+	return nil
+}
+
+// Keep only the original sealed delivery and the context in which its
+// signature and age were accepted. Revalidate the peer at every retry.
+type heldMail struct {
+	Owner    placeOwner     `json:"owner"`
+	Accepted time.Time      `json:"accepted"`
+	Delivery relay.Delivery `json:"delivery"`
+}
+
+func (r *receiver) asideDir() string { return filepath.Join(r.in.dir, "set-aside") }
+
+func (r *receiver) setAside(dl relay.Delivery, label envelope.Label) (bool, error) {
+	data, err := json.Marshal(heldMail{r.in.owner, r.in.hold.Since, dl})
+	if err != nil {
+		return false, err
+	}
+	r.asideMu.Lock()
+	defer r.asideMu.Unlock()
+	dir := r.asideDir()
+	if err := os.MkdirAll(dir, privateDirMode); err != nil {
+		return false, err
+	}
+	if err := syncDir(r.in.dir); err != nil {
+		return false, err
+	}
+	// A crash between saving and advancing can deliver this same envelope
+	// again. Never overwrite another envelope, even on reuse of a mail ID.
+	name := fmt.Sprintf("%x.json", r.in.hold.Digest)
+	if err := writeNewFile(dir, name, data, privateFileMode); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return false, err
+		}
+		var saved heldMail
+		found, err := readJSON(filepath.Join(dir, name), &saved)
+		if err != nil {
+			return false, fmt.Errorf("verify existing set-aside mail %s: %w", name, err)
+		}
+		if !found || saved.Owner != r.in.owner || sha256.Sum256(saved.Delivery.Envelope) != r.in.hold.Digest {
+			return false, fmt.Errorf("cannot verify existing set-aside mail %s", name)
+		}
+		if err := syncDir(dir); err != nil {
+			return false, err
+		}
+	} else {
+		r.status.update(func(s *Status) { s.SetAside++ })
+	}
+	r.log.printf("set-aside number=%d id=%q from=%s reason=ambiguous-recipient retry=hourly", dl.Number, label.ID, label.From)
+	r.status.fault(Fault{At: r.d.Now(), Kind: "set-aside", Number: dl.Number, From: label.From, ID: label.ID})
+	return r.advance(dl.Number)
+}
+
+func (r *receiver) pendingMail() ([]string, error) {
+	r.asideMu.Lock()
+	defer r.asideMu.Unlock()
+	entries, err := os.ReadDir(r.asideDir())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".json") {
+			paths = append(paths, filepath.Join(r.asideDir(), entry.Name()))
+		}
+	}
+	r.status.update(func(s *Status) { s.SetAside = len(paths) })
+	return paths, nil
+}
+
+// Retry independently of the held relay read and its backoffs. Removing a
+// file by hand also clears its health warning at the next scan.
+func (r *receiver) retryAside(ctx context.Context, paths []string) {
+	tick := time.NewTicker(time.Hour)
+	defer tick.Stop()
+	for {
+		for _, path := range paths {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := r.retryOne(ctx, path); err != nil {
+				r.log.printf("set-aside-retry-failed file=%s error=%q", filepath.Base(path), err.Error())
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			var err error
+			paths, err = r.pendingMail()
+			if err != nil {
+				r.log.printf("set-aside-scan-failed error=%q", err.Error())
+			}
+		}
+	}
+}
+
+func (r *receiver) retryOne(ctx context.Context, path string) error {
+	var held heldMail
+	found, err := readJSON(path, &held)
+	if err != nil || !found {
+		return err
+	}
+	if held.Owner != r.in.owner {
+		return errors.New("mail belongs to another city or relay")
+	}
+	env, err := envelope.ParseEnvelope(held.Delivery.Envelope)
+	if err != nil {
+		return err
+	}
+	peers, err := loadPeers(r.s.PeersDir)
+	if err != nil {
+		return err
+	}
+	label := env.Label
+	signer, ok := peers[label.From]
+	if !ok {
+		return errors.New("sender no longer pinned")
+	}
+	m, err := envelope.Open(env, r.s.City, r.ring.private, label.From, signer, held.Accepted)
+	if err != nil {
+		return err
+	}
+	key := filingKey(label.From, label.ID)
+	res := r.city.file(ctx, key, label.From, m)
+	if res.kind != filingFiled {
+		return fmt.Errorf("not filed: %s", res.detail)
+	}
+	if err := r.in.remember(key, r.d.Now()); err != nil {
+		return err
+	}
+	if res.id == "" {
+		res = r.nameFiling(ctx, key, label.From, m, res)
+	}
+	r.tell(ctx, held.Delivery.Number, label, m, res)
+	r.asideMu.Lock()
+	defer r.asideMu.Unlock()
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	if err := syncDir(r.asideDir()); err != nil {
+		return err
+	}
+	r.status.update(func(s *Status) { s.SetAside-- })
+	r.log.printf("filed-late number=%d id=%q from=%s mail=%s", held.Delivery.Number, label.ID, label.From, res.id)
+	return nil
+}

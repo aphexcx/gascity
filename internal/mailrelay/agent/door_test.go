@@ -910,8 +910,14 @@ func TestDoorTellsABrokenReadFromAnUnknownField(t *testing.T) {
 	}
 }
 
-// A peer segment that is no relay city id is cut to the logged length in the
-// log line and in the 404's detail, not echoed whole.
+func TestDoorClipsAtRuneBoundary(t *testing.T) {
+	prefix := strings.Repeat("x", maxLoggedPath-1)
+	if got := clipped(prefix + "界"); got != prefix {
+		t.Fatalf("clipped peer %q, want %q", got, prefix)
+	}
+}
+
+// An invalid peer is clipped in both the log and the 404 detail.
 func TestDoorCutsAnInvalidPeerToTheLoggedLength(t *testing.T) {
 	w := newDoorWorld(t, nil)
 	peer := strings.Repeat("x", 4*maxLoggedPath)
@@ -936,6 +942,7 @@ func TestDoorTakesOneJSONObject(t *testing.T) {
 		{"a second object", doorMail + doorMail, http.StatusBadRequest, "not the JSON gc mail send writes"},
 		{"bytes after the object", doorMail + "x", http.StatusBadRequest, "not the JSON gc mail send writes"},
 		{"an array", `[]`, http.StatusUnprocessableEntity, "not a JSON object"},
+		{"null", ` null `, http.StatusUnprocessableEntity, "not a JSON object"},
 		{"a string", `"mail"`, http.StatusUnprocessableEntity, "not a JSON object"},
 	} {
 		status, detail := w.door.call(t, http.MethodPost, "/v0/city/alpha/mail", w.door.bearer(), tc.body)

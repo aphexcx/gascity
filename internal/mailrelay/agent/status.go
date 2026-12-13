@@ -19,6 +19,7 @@ const maxFaults = 32
 type Status struct {
 	City     string     `json:"city"`
 	Place    int64      `json:"place"`
+	SetAside int        `json:"set_aside,omitempty"`
 	Degraded string     `json:"degraded,omitempty"`
 	LastAsk  *AskRecord `json:"last_ask,omitempty"`
 	Faults   []Fault    `json:"faults"`
@@ -62,6 +63,9 @@ func (b *board) snapshot() Status {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	s := b.s
+	if s.SetAside > 0 {
+		s.Degraded = "mail set aside awaiting filing"
+	}
 	s.Faults = append([]Fault{}, b.s.Faults...)
 	if b.s.LastAsk != nil {
 		last := *b.s.LastAsk

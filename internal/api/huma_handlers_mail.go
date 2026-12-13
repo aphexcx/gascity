@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api/apierr"
@@ -385,6 +386,9 @@ func (s *Server) humaHandleMailGet(ctx context.Context, input *MailGetInput) (*I
 // stamp refuses is answered before the recipient is looked up, any provider
 // is asked or its Idempotency-Key is taken.
 func (s *Server) humaHandleMailSend(ctx context.Context, input *MailSendInput) (*IndexOutput[MailSendResult], error) {
+	if violation := mail.CheckText(input.Body.Subject, input.Body.Body); violation != nil {
+		return nil, apierr.ValidationFailed.Msg(violation.Detail)
+	}
 	if kid := deliveringKid(ctx); kid != "" {
 		if _, err := mail.DeliveredSender(kid, input.Body.From); err != nil {
 			return nil, deliveredSenderError(err)
@@ -556,6 +560,9 @@ func (s *Server) fileDelivery(ctx context.Context, mp mail.Provider, kid string,
 func (s *Server) recordSentMail(ctx context.Context, rig string, create func() (mail.Message, error)) (mail.Message, error) {
 	msg, err := create()
 	telemetry.RecordMailOp(ctx, "send", err)
+	if errors.Is(err, syscall.E2BIG) {
+		return mail.Message{}, apierr.ValidationFailed.Msg("mail exceeds the store's argument size limit")
+	}
 	if err != nil {
 		return mail.Message{}, apierr.Internal.Msg(err.Error())
 	}

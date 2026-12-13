@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
@@ -103,15 +104,16 @@ func (e eventLog) printf(format string, args ...any) {
 
 // receiver is one run of the agent's loop.
 type receiver struct {
-	s      Settings
-	d      Deps
-	relay  *relayClient
-	city   *cityMail
-	peers  map[string]ed25519.PublicKey
-	ring   *keyRing
-	in     *inbound
-	status *board
-	log    eventLog
+	asideMu sync.Mutex // serializes changes to the set-aside directory and health count
+	s       Settings
+	d       Deps
+	relay   *relayClient
+	city    *cityMail
+	peers   map[string]ed25519.PublicKey
+	ring    *keyRing
+	in      *inbound
+	status  *board
+	log     eventLog
 }
 
 // Run publishes the city's newest key statement and then keeps one read
@@ -168,6 +170,10 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 		s: s, d: d, relay: rc, city: city, peers: peers, ring: ring, in: in,
 		status: newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
 	}
+	pending, err := r.pendingMail()
+	if err != nil {
+		return err
+	}
 	if s.Socket != "" {
 		stop, healthErr := serveHealth(s.Socket, r.status)
 		if healthErr != nil {
@@ -189,7 +195,15 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	if err := r.publish(ctx); err != nil {
 		return err
 	}
+	retryCtx, stopRetry := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.retryAside(retryCtx, pending)
+	}()
 	r.loop(ctx)
+	stopRetry()
+	<-done
 	r.log.printf("stop place=%d", r.in.place)
 	return nil
 }
@@ -325,7 +339,7 @@ func (r *receiver) loop(ctx context.Context) {
 			}
 			continue
 		case outcomeError:
-			if out.status == http.StatusBadRequest && r.in.place > 0 {
+			if out.status == http.StatusBadRequest && (r.in.place > 0 || r.in.generation != "") {
 				// The relay refuses a place above the highest number it
 				// handed out, as after it lost its store. Waiting would let
 				// its new counter pass the place and delete mail unread, so
@@ -351,6 +365,7 @@ func (r *receiver) loop(ctx context.Context) {
 			continue
 		}
 		relayWait.reset()
+		r.in.generation = out.generation
 		if !r.readPins() {
 			if r.d.Sleep(ctx, pinsWait.step()) != nil {
 				return
@@ -371,7 +386,13 @@ func (r *receiver) loop(ctx context.Context) {
 				break
 			}
 			if !done {
-				if ctx.Err() == nil && r.d.Sleep(ctx, apiWait.step()) != nil {
+				wait := apiWait.step()
+				if h := r.in.hold; h.matches(dl) {
+					if left := h.Since.Add(holdLimit).Sub(r.d.Now()); left > 0 {
+						wait = min(wait, left)
+					}
+				}
+				if ctx.Err() == nil && r.d.Sleep(ctx, wait) != nil {
 					return
 				}
 				handled = false
@@ -388,7 +409,7 @@ func (r *receiver) loop(ctx context.Context) {
 // ask makes one held read from the place and logs one line for it.
 func (r *receiver) ask(ctx context.Context) ([]relay.Delivery, askOutcome) {
 	began := r.d.Now()
-	batch, out := r.relay.read(ctx, r.in.place, r.s.Wait)
+	batch, out := r.relay.read(ctx, r.in.place, r.in.generation, r.s.Wait)
 	ended := r.d.Now()
 	line := fmt.Sprintf("ask began=%s ended=%s ms=%d after=%d outcome=%s",
 		began.UTC().Format(time.RFC3339Nano), ended.UTC().Format(time.RFC3339Nano), ended.Sub(began).Milliseconds(), r.in.place, out.kind)
@@ -418,7 +439,11 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		return r.drop(dl, envelope.Label{}, "malformed", "")
 	}
 	label := env.Label
-	m, reason := r.open(env, now)
+	accepted := now
+	if h := r.in.hold; h.matches(dl) {
+		accepted = h.Since
+	}
+	m, reason := r.open(env, accepted)
 	if reason != "" {
 		return r.drop(dl, label, reason, "")
 	}
@@ -456,6 +481,13 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		return r.advance(dl.Number)
 	case filingRefused:
 		return r.drop(dl, label, "refused", res.detail)
+	case filingAmbiguous:
+		if err := r.in.startHold(dl, now); err != nil {
+			return false, err
+		}
+		if !r.d.Now().Before(r.in.hold.Since.Add(holdLimit)) {
+			return r.setAside(dl, label)
+		}
 	}
 	r.log.printf("file-failed number=%d id=%q from=%s %s", dl.Number, label.ID, label.From, res.detail)
 	r.status.degrade("city API: mail not filed (" + res.detail + ")")

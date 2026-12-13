@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"crypto/ed25519"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -8,6 +10,31 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAwayCityAfterStoreLoss(t *testing.T) {
+	hub, alpha := pair(t)
+	city := newCityAPI(t, "alpha", "reader")
+	for i, count := range []int{2, 3} {
+		// Same address and signing keys, but a new database whose queue
+		// has already passed the place saved by the previous run.
+		rel := newRelayFixture(t, map[string]ed25519.PublicKey{"hub": hub.public(), "alpha": alpha.public()})
+		for j := range count {
+			wire := seal(t, hub, alpha, fmt.Sprintf("batch-%d-%d", i, j), time.Now(), letter("reader"))
+			if code := rel.post("hub", hub.signer, wire); code != 204 {
+				t.Fatalf("post: %d", code)
+			}
+		}
+		run := start(t, alpha.settings, alpha.deps(rel.transport, city.transport()))
+		rel.recorder.await(t, "the last place", func() bool { return slices.Contains(rel.recorder.reads(), int64(count)) })
+		run.stop(t)
+	}
+	if n := len(city.inbox("reader")); n != 5 {
+		t.Fatalf("filed %d of five across store loss", n)
+	}
+	if n := len(alpha.log.lines("place-reset ")); n != 1 {
+		t.Fatalf("got %d resets, want one", n)
+	}
+}
 
 // The saved place belongs to one city on one relay. A state folder kept
 // across a change of relay address, reused under another city's name, or
@@ -21,6 +48,12 @@ func TestSavedPlaceBelongsToItsCityAndRelay(t *testing.T) {
 		reason string // empty when the place is kept
 	}{
 		{"unchanged", func(_ *testing.T, alpha *cityFixture) *cityFixture { return alpha }, ""},
+		{"legacy place", func(t *testing.T, alpha *cityFixture) *cityFixture {
+			if err := writeJSON(filepath.Join(alpha.settings.StateDir, placeFile), placeRecord{Place: 2, City: "alpha", Relay: relayBase}); err != nil {
+				t.Fatal(err)
+			}
+			return alpha
+		}, "generation-unrecorded"},
 		{"relay address changed", func(_ *testing.T, alpha *cityFixture) *cityFixture {
 			alpha.settings.RelayURL = "https://relay-two.test"
 			return alpha

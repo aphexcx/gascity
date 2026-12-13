@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrAlreadyArchived is returned by [Provider.Archive] when the message has
@@ -20,6 +21,33 @@ var ErrNotFound = errors.New("message not found")
 
 // ErrFilingMismatch indicates reuse of a filing key with a different request.
 var ErrFilingMismatch = errors.New("mail filing key reused with different request body")
+
+// TextViolation identifies unfileable mail without including its contents.
+type TextViolation struct {
+	Code, Detail string
+}
+
+// CheckText validates subject and body before transport or filing. The
+// command-backed store takes the title and description as arguments.
+func CheckText(subject, body string) *TextViolation {
+	switch {
+	case strings.TrimSpace(subject) == "":
+		return &TextViolation{"subject-blank", "the subject is blank"}
+	case strings.HasPrefix(subject, "-"):
+		return &TextViolation{"subject-starts-with-dash", "the subject starts with a dash"}
+	case len(subject) > 500:
+		return &TextViolation{"subject-over-500-bytes", "the subject is over 500 bytes"}
+	case strings.IndexByte(subject, 0) >= 0:
+		return &TextViolation{"subject-nul", "the subject contains NUL"}
+	case strings.IndexByte(body, 0) >= 0:
+		return &TextViolation{"body-nul", "the body contains NUL"}
+	case !utf8.ValidString(subject):
+		return &TextViolation{"subject-not-utf8", "the subject is not valid UTF-8"}
+	case !utf8.ValidString(body):
+		return &TextViolation{"body-not-utf8", "the body is not valid UTF-8"}
+	}
+	return nil
+}
 
 const (
 	// AutoHandoffLabel marks mail created by gc handoff --auto for provider

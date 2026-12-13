@@ -532,9 +532,40 @@ func TestPeerPinnedWhileRunningIsAccepted(t *testing.T) {
 	})
 }
 
-// A place above the relay's highest number, as after the relay lost its
-// store, starts over from zero instead of waiting for the relay's counter to
-// pass it and delete mail unread.
+func TestHourlyRetryDuringHeldRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		alpha.settings.Wait, alpha.settings.RequestLimit = 2*time.Hour, 3*time.Hour
+		rel := newScriptedRelay()
+		clock := newTestClock()
+		rel.add(1, seal(t, hub, alpha, "delayed", clock.Now(), mailTo("twin")))
+		ambiguous, fixed := newSessionCity(t, "twin", "twin"), newSessionCity(t, "twin")
+		var resolved atomic.Bool
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if resolved.Load() {
+				return fixed.transport().RoundTrip(req)
+			}
+			return ambiguous.transport().RoundTrip(req)
+		})
+		run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), api)))
+		rel.recorder.await(t, "set-aside acknowledgement", func() bool {
+			return slices.Contains(rel.recorder.reads(), 1) || clock.elapsed() > 6*time.Minute
+		})
+		if !slices.Contains(rel.recorder.reads(), 1) {
+			t.Fatal("intake never advanced")
+		}
+		synctest.Wait()
+		resolved.Store(true)
+		<-time.After(time.Hour)
+		synctest.Wait()
+		run.stop(t)
+		if len(fixed.inbox("twin")) != 1 || len(alpha.log.lines("filed-late ")) != 1 {
+			t.Fatal("mail was not filed in the background")
+		}
+	})
+}
+
+// A place above the relay's highest number starts over from zero.
 func TestPlaceAboveRelayCounterStartsOver(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)
@@ -542,7 +573,7 @@ func TestPlaceAboveRelayCounterStartsOver(t *testing.T) {
 		if err := os.MkdirAll(alpha.settings.StateDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(alpha.settings.StateDir, placeFile), []byte(`{"place":10,"city":"alpha","relay":"`+relayBase+`"}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(alpha.settings.StateDir, placeFile), []byte(`{"place":10,"city":"alpha","generation":"scripted","relay":"`+relayBase+`"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		rel := newScriptedRelay()

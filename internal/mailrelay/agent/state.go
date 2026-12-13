@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -42,10 +43,13 @@ func filingKey(senderCity, id string) string {
 
 // inbound is the receiving side's durable state.
 type inbound struct {
-	dir   string
-	owner placeOwner
-	place int64
-	seen  map[string]int64 // filing key -> Unix second first filed
+	seenMu     sync.Mutex
+	dir        string
+	owner      placeOwner
+	place      int64
+	generation string
+	hold       *filingHold
+	seen       map[string]int64 // filing key -> Unix second first filed
 }
 
 // placeOwner is whose a saved place is. A place counts only for the city it
@@ -57,9 +61,11 @@ type placeOwner struct {
 }
 
 type placeRecord struct {
-	Place int64  `json:"place"`
-	City  string `json:"city,omitempty"`
-	Relay string `json:"relay,omitempty"`
+	Generation string      `json:"generation,omitempty"`
+	Hold       *filingHold `json:"hold,omitempty"`
+	Place      int64       `json:"place"`
+	City       string      `json:"city,omitempty"`
+	Relay      string      `json:"relay,omitempty"`
 }
 
 // ownerChange names why a saved place does not belong to owner, or is "".
@@ -71,6 +77,8 @@ func (p placeRecord) ownerChange(owner placeOwner) string {
 		return "city-changed"
 	case p.Relay != owner.Relay:
 		return "relay-changed"
+	case p.Place > 0 && p.Generation == "":
+		return "generation-unrecorded"
 	}
 	return ""
 }
@@ -112,6 +120,7 @@ func loadInbound(dir string, owner placeOwner) (*inbound, *placeReset, error) {
 	}
 	reason := p.ownerChange(owner)
 	if reason == "" {
+		in.generation, in.hold = p.Generation, p.Hold
 		return in, nil, nil
 	}
 	if err := in.reset(); err != nil {
@@ -121,12 +130,16 @@ func loadInbound(dir string, owner placeOwner) (*inbound, *placeReset, error) {
 }
 
 func (in *inbound) hasSeen(key string, now time.Time) bool {
+	in.seenMu.Lock()
+	defer in.seenMu.Unlock()
 	at, ok := in.seen[key]
 	return ok && now.Sub(time.Unix(at, 0)) < seenFor
 }
 
 // remember records a filed mail and saves the list before anything else.
 func (in *inbound) remember(key string, now time.Time) error {
+	in.seenMu.Lock()
+	defer in.seenMu.Unlock()
 	in.seen[key] = now.Unix()
 	for k, at := range in.seen {
 		if now.Sub(time.Unix(at, 0)) >= seenFor {
@@ -144,22 +157,22 @@ func (in *inbound) advance(number int64) error {
 	if err := writeJSON(filepath.Join(in.dir, placeFile), in.record(number)); err != nil {
 		return err
 	}
-	in.place = number
+	in.place, in.hold = number, nil
 	return nil
 }
 
 // reset starts the place over from zero.
 func (in *inbound) reset() error {
-	if err := writeJSON(filepath.Join(in.dir, placeFile), in.record(0)); err != nil {
+	if err := writeJSON(filepath.Join(in.dir, placeFile), placeRecord{City: in.owner.City, Relay: in.owner.Relay}); err != nil {
 		return err
 	}
-	in.place = 0
+	in.place, in.generation, in.hold = 0, "", nil
 	return nil
 }
 
 // record is the place as saved, with its owner.
 func (in *inbound) record(place int64) placeRecord {
-	return placeRecord{Place: place, City: in.owner.City, Relay: in.owner.Relay}
+	return placeRecord{Place: place, City: in.owner.City, Relay: in.owner.Relay, Generation: in.generation}
 }
 
 // readJSON fills v from path and reports whether the file was there; a

@@ -29,6 +29,8 @@ type filingKind int
 const (
 	// filingRetry: not filed; the place stays and the mail is tried again.
 	filingRetry filingKind = iota
+	// Only a mail-specific refusal may start the hold timer.
+	filingAmbiguous
 	// filingFiled: the city holds the mail.
 	filingFiled
 	// filingMismatch: the sender city reused an id with other content; the
@@ -90,6 +92,11 @@ func (c *cityMail) file(ctx context.Context, key, senderCity string, m envelope.
 		return filingResult{kind: filingMismatch, detail: status}
 	case mailFault(code, resp):
 		return filingResult{kind: filingRefused, detail: status + problemSuffix(resp)}
+	case code == http.StatusBadRequest:
+		detail := problemDetail(resp.ApplicationproblemJSON400)
+		if strings.HasPrefix(detail, "ambiguous session identifier") || strings.HasPrefix(detail, "ambiguous address") || strings.HasPrefix(detail, "configured named session conflict") {
+			return filingResult{kind: filingAmbiguous, detail: status + problemSuffix(resp)}
+		}
 	}
 	return filingResult{kind: filingRetry, detail: status + problemSuffix(resp)}
 }
