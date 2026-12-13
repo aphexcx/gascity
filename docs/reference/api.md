@@ -138,9 +138,11 @@ environment of the gc process (the supervisor, or the `gc` command) to a list
 in the platform's `PATH` form. Only absolute folders count; empty and
 relative entries and repeats are dropped. The named folders come after the
 fixed list, so a program the fixed list finds is never replaced by one in a
-named folder. A program a check runs (the Claude and GitHub checks run
-theirs) gets the same list as its `PATH`, named folders last. Unset or
-empty, the walk is the fixed list alone.
+named folder. The Claude and GitHub checks run their program with the same
+list as its `PATH`, named folders last. The ZCode check runs the `node` it
+finds (or `ZCODE_NODE_BIN`) with the gc process's own environment, so that
+`node` gets the process's `PATH`, not this list. Unset or empty, the walk is
+the fixed list alone.
 
 A session starts a provider's program from the gc process's `PATH`, not
 from this walk. So when a named folder is in the walk, `gc init` also looks
