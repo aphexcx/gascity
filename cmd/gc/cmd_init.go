@@ -767,10 +767,24 @@ func preflightInitSelectedProviders(wiz wizardConfig, skip bool) error {
 	if err != nil {
 		return fmt.Errorf("checking provider readiness: %w", err)
 	}
+	// A folder named in GC_PROVIDER_PROBE_PATH can let readiness find a
+	// program that the finish's provider resolution, like a session's start,
+	// looks for on PATH and does not find. Then resolve each ready provider
+	// here the way the finish will, so gc init refuses it before it writes
+	// the city. With no named folder the preflight is readiness alone.
+	resolveReady := api.ProviderProbeUsesNamedDirs()
 	var blockers []string
 	for _, provider := range providers {
 		item, ok := items[provider]
-		if !ok || item.Status == api.ProbeStatusConfigured {
+		if !ok {
+			continue
+		}
+		if item.Status == api.ProbeStatusConfigured {
+			if resolveReady {
+				if err := resolveInitSelectedProvider(provider); err != nil {
+					blockers = append(blockers, fmt.Sprintf("%s: %v", item.DisplayName, err))
+				}
+			}
 			continue
 		}
 		blockers = append(blockers, fmt.Sprintf("%s: %s", item.DisplayName, providerStatusSummary(item.Status)))
@@ -779,6 +793,15 @@ func preflightInitSelectedProviders(wiz wizardConfig, skip bool) error {
 		return nil
 	}
 	return fmt.Errorf("provider readiness preflight failed: %s", strings.Join(blockers, "; "))
+}
+
+// resolveInitSelectedProvider resolves a provider the wizard selected the way
+// finalizeInit's collectInitProviderTargets will: through the builtin alias
+// the scaffold writes for it, with initLookPath.
+func resolveInitSelectedProvider(provider string) error {
+	catalog := map[string]config.ProviderSpec{provider: config.BuiltinProviderAlias(provider)}
+	_, err := config.ResolveProvider(&config.Agent{Provider: provider}, &config.Workspace{}, catalog, initLookPath)
+	return err
 }
 
 func normalizeBootstrapProfile(profile string) (string, error) {

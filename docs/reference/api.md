@@ -142,6 +142,11 @@ named folder. A program a check runs (the Claude and GitHub checks run
 theirs) gets the same list as its `PATH`, named folders last. Unset or
 empty, the walk is the fixed list alone.
 
+A session starts a provider's program from the gc process's `PATH`, not
+from this walk. So when a named folder is in the walk, `gc init` also looks
+each ready provider up on `PATH`, as its finish does, and refuses one it
+cannot find there before it writes the city.
+
 ## External-conversation bindings
 
 Inspect a conversation before removing its route with

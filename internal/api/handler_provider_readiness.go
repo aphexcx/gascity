@@ -791,6 +791,14 @@ func providerProbeSearchDirs(homeDir, goos, basePath string) []string {
 	return searchpath.Dedupe(all)
 }
 
+// ProviderProbeUsesNamedDirs reports whether GC_PROVIDER_PROBE_PATH adds at
+// least one folder to the readiness walk. A program found only there may be
+// off the PATH a provider is resolved and started from, so gc init uses this
+// to resolve a ready provider before it writes a city.
+func ProviderProbeUsesNamedDirs() bool {
+	return len(providerProbeNamedDirs(os.Getenv(providerProbeNamedDirsEnv))) > 0
+}
+
 // providerProbeNamedDirs returns the absolute folders of a PATH-form list in
 // the order given, cleaned. Empty and relative entries are dropped.
 func providerProbeNamedDirs(list string) []string {

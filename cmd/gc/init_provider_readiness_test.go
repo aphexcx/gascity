@@ -1054,6 +1054,132 @@ func TestNormalizeInitProviderAcceptsPiWithoutSkip(t *testing.T) {
 	}
 }
 
+// TestCmdInitRefusesNamedFolderProviderBeforeWritingCity covers a provider
+// whose program the readiness check finds in a folder GC_PROVIDER_PROBE_PATH
+// names, while the PATH lookup the finish resolves providers with (and a
+// session's start uses) cannot find it. gc init must refuse that provider at
+// its readiness preflight, before it writes the city, not write the city and
+// then fail at the finish.
+func TestCmdInitRefusesNamedFolderProviderBeforeWritingCity(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	disableBootstrapForTests(t)
+	stubInitRemoteImports(t)
+	stubInitDependencyChecks(t)
+	// The PATH lookup finds every dependency but not codex.
+	// stubInitDependencyChecks restores the real lookup at cleanup.
+	dependencyLookPath := initLookPath
+	initLookPath = func(name string) (string, error) {
+		if name == "codex" {
+			return "", exec.ErrNotFound
+		}
+		return dependencyLookPath(name)
+	}
+
+	homeDir := t.TempDir()
+	codexDir := filepath.Join(homeDir, ".codex")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"test-token"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+	namedDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(namedDir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_PROVIDER_PROBE_PATH", namedDir)
+
+	oldRegister := registerCityWithSupervisorTestHook
+	registerCityWithSupervisorTestHook = func(_ string, _ string, _ io.Writer, _ io.Writer) (bool, int) {
+		t.Fatal("registerCityWithSupervisor should not run")
+		return true, 0
+	}
+	t.Cleanup(func() { registerCityWithSupervisorTestHook = oldRegister })
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--default-provider", "codex", "--no-start", cityPath}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("gc init = 0, want a refusal; stdout=%s", stdout.String())
+	}
+	if strings.Contains(stderr.String(), "city created") {
+		t.Fatalf("stderr = %q: gc init wrote the city and then failed; want the refusal before it writes", stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat city.toml: err = %v, want not-exist (no city written); stderr=%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "provider readiness preflight failed") || !strings.Contains(stderr.String(), "codex") {
+		t.Fatalf("stderr = %q, want the readiness preflight to refuse codex", stderr.String())
+	}
+}
+
+// TestPreflightInitSelectedProvidersResolvesOnlyWithNamedFolders pins when
+// the preflight resolves a ready provider on PATH: only when
+// GC_PROVIDER_PROBE_PATH adds a folder to the readiness walk. Unset, empty,
+// or naming only entries the walk drops, the preflight is today's: it asks
+// readiness alone and never looks the provider up.
+func TestPreflightInitSelectedProvidersResolvesOnlyWithNamedFolders(t *testing.T) {
+	tests := []struct {
+		name    string
+		set     bool
+		value   string
+		wantErr bool
+	}{
+		{name: "unset"},
+		{name: "empty", set: true, value: ""},
+		{name: "only entries the walk drops", set: true, value: strings.Join([]string{"relative/bin", "", "."}, string(os.PathListSeparator))},
+		{name: "an absolute folder", set: true, value: t.TempDir(), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.set {
+				t.Setenv("GC_PROVIDER_PROBE_PATH", tt.value)
+			} else {
+				unsetTestEnv(t, "GC_PROVIDER_PROBE_PATH")
+			}
+
+			oldProbe := initProbeProvidersReadiness
+			initProbeProvidersReadiness = func(_ context.Context, _ []string, _ bool) (map[string]api.ReadinessItem, error) {
+				return map[string]api.ReadinessItem{
+					"codex": {
+						Name:        "codex",
+						Kind:        api.ProbeKindProvider,
+						DisplayName: "Codex CLI",
+						Status:      api.ProbeStatusConfigured,
+					},
+				}, nil
+			}
+			t.Cleanup(func() { initProbeProvidersReadiness = oldProbe })
+
+			var lookedUp []string
+			oldLookPath := initLookPath
+			initLookPath = func(name string) (string, error) {
+				lookedUp = append(lookedUp, name)
+				return "", exec.ErrNotFound
+			}
+			t.Cleanup(func() { initLookPath = oldLookPath })
+
+			err := preflightInitSelectedProviders(wizardConfig{provider: "codex"}, false)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("preflightInitSelectedProviders = nil, want a refusal of a ready provider PATH cannot find")
+				}
+				if !strings.Contains(err.Error(), "Codex CLI") {
+					t.Fatalf("error = %q, want it to name Codex CLI", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("preflightInitSelectedProviders = %v, want nil (today's preflight)", err)
+			}
+			if len(lookedUp) != 0 {
+				t.Fatalf("initLookPath looked up %v, want no lookup (today's preflight)", lookedUp)
+			}
+		})
+	}
+}
+
 func TestCmdInitNoStartSkipsSupervisorRegistration(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_DOLT", "skip")
