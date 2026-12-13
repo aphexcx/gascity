@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -201,7 +203,9 @@ func newFakeCodexLauncher(t *testing.T) fakeCodexLauncher {
 [ "$#" = 1 ] && [ "$1" = app-server ] || exit 21
 echo launched >> "$FAKE_CODEX_DIR/launches"
 read -r request || exit 22
-printf '{"id":1,"result":{"codexHome":"%s"}}\n' "$FAKE_CODEX_DIR/home"
+home="$FAKE_CODEX_DIR/home"
+[ "${FAKE_CODEX_ENV_HOME:-}" = 1 ] && home="$CODEX_HOME"
+printf '{"id":1,"result":{"codexHome":"%s"}}\n' "$home"
 read -r request || exit 23
 read -r request || exit 24
 if [ -f "$FAKE_CODEX_DIR/edit-during-inspection" ]; then
@@ -323,7 +327,15 @@ func bundledCodexHooksFile(t *testing.T) []byte {
 // and runs one trust pass through the launcher, as the first start does.
 func newTrustedCodexLane(t *testing.T) (fake fakeCodexLauncher, cityDir, workDir string, hooks []codexHook) {
 	t.Helper()
+	return newTrustedCodexLaneWith(t, "")
+}
+
+// newTrustedCodexLaneWith is newTrustedCodexLane with shell words (such as
+// environment assignments) placed before the fake launcher's command.
+func newTrustedCodexLaneWith(t *testing.T, prefix string) (fake fakeCodexLauncher, cityDir, workDir string, hooks []codexHook) {
+	t.Helper()
 	fake = newFakeCodexLauncher(t)
+	fake.launcher = prefix + fake.launcher
 	cityDir, workDir = t.TempDir(), t.TempDir()
 	writeLaneCodexHooks(t, workDir, bundledCodexHooksFile(t))
 	hooks = bundledCodexHookList(t, workDir)
@@ -332,7 +344,7 @@ func newTrustedCodexLane(t *testing.T) (fake fakeCodexLauncher, cityDir, workDir
 	if err != nil {
 		t.Fatalf("first trust: %v", err)
 	}
-	if !first.Inspected || first.Appended != len(hooks) || first.RecordErr != nil || fake.launches(t) != 1 {
+	if first.Outcome != CodexHookTrustInspected || first.Appended != len(hooks) || first.ListingErr != nil || fake.launches(t) != 1 {
 		t.Fatalf("first trust must inspect and append every managed hook: %+v launches=%d", first, fake.launches(t))
 	}
 	return fake, cityDir, workDir, hooks
@@ -346,7 +358,7 @@ func TestTrustCodexManagedHooksSkipsLauncherWhenTrustIsOnRecord(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
-		if err != nil || got.Inspected || got.Appended != 0 || got.RecordErr != nil {
+		if err != nil || got.Outcome != CodexHookTrustVerified || got.Appended != 0 || got.ListingErr != nil {
 			t.Fatalf("restart %d must verify trust on record: %+v err=%v", i, got, err)
 		}
 	}
@@ -369,14 +381,14 @@ func TestTrustCodexManagedHooksRetrustsChangedHooks(t *testing.T) {
 	added.CurrentHash = fakeCodexHash("added " + added.Key)
 	fake.list(t, workDir, append(append([]codexHook(nil), hooks...), added))
 	got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
-	if err != nil || !got.Inspected || got.Appended != 1 {
+	if err != nil || got.Outcome != CodexHookTrustInspected || got.Appended != 1 {
 		t.Fatalf("changed hooks.json must be re-inspected and its new hook trusted: %+v err=%v", got, err)
 	}
 	if state := fake.trustedHashes(t)[added.Key]; state.TrustedHash != added.CurrentHash {
 		t.Fatalf("new managed hook trust = %q, want %q", state.TrustedHash, added.CurrentHash)
 	}
 	again, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
-	if err != nil || again.Inspected || fake.launches(t) != 2 {
+	if err != nil || again.Outcome != CodexHookTrustVerified || fake.launches(t) != 2 {
 		t.Fatalf("re-trusted hooks must then verify on record: %+v err=%v launches=%d", again, err, fake.launches(t))
 	}
 }
@@ -440,8 +452,77 @@ func TestTrustCodexManagedHooksVerificationIsPerLauncher(t *testing.T) {
 	// Another launcher may report another CODEX_HOME; trust verified for one
 	// launcher says nothing about the other.
 	got, err := TrustCodexManagedHooks(t.Context(), "CODEX_PROFILE_SELECTOR=team "+fake.launcher, cityDir, workDir)
-	if err != nil || !got.Inspected || fake.launches(t) != 2 {
+	if err != nil || got.Outcome != CodexHookTrustInspected || fake.launches(t) != 2 {
 		t.Fatalf("a different launcher must be inspected: %+v err=%v launches=%d", got, err, fake.launches(t))
+	}
+}
+
+// TestTrustCodexManagedHooksReinspectsWhenALaunchInputChanges is the class
+// test for the saved listing: it is reused only while every input that
+// decides what the launcher's Codex reports is unchanged, not only the
+// launcher text and the workdir.
+func TestTrustCodexManagedHooksReinspectsWhenALaunchInputChanges(t *testing.T) {
+	newHome := func(t *testing.T) string {
+		t.Helper()
+		home := filepath.Join(t.TempDir(), "codex-home")
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return home
+	}
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		before func(t *testing.T)
+		change func(t *testing.T, fake fakeCodexLauncher, cityDir string) string
+	}{
+		{
+			name:   "inherited CODEX_HOME",
+			prefix: "FAKE_CODEX_ENV_HOME=1 ",
+			before: func(t *testing.T) { t.Setenv("CODEX_HOME", newHome(t)) },
+			change: func(t *testing.T, _ fakeCodexLauncher, cityDir string) string {
+				t.Setenv("CODEX_HOME", newHome(t))
+				return cityDir
+			},
+		},
+		{
+			name:   "variable the launcher expands",
+			prefix: `CODEX_HOME="$FAKE_CODEX_SEAT_HOME" FAKE_CODEX_ENV_HOME=1 `,
+			before: func(t *testing.T) { t.Setenv("FAKE_CODEX_SEAT_HOME", newHome(t)) },
+			change: func(t *testing.T, _ fakeCodexLauncher, cityDir string) string {
+				t.Setenv("FAKE_CODEX_SEAT_HOME", newHome(t))
+				return cityDir
+			},
+		},
+		{
+			name: "terminal executable replaced",
+			change: func(t *testing.T, fake fakeCodexLauncher, cityDir string) string {
+				script := filepath.Join(fake.dir, "codex")
+				body, err := os.ReadFile(script)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(script, append(body, "# upgraded build\n"...), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return cityDir
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.before != nil {
+				tc.before(t)
+			}
+			fake, cityDir, workDir, _ := newTrustedCodexLaneWith(t, tc.prefix)
+			if got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir); err != nil || got.Outcome != CodexHookTrustVerified {
+				t.Fatalf("unchanged inputs must verify on record: %+v err=%v", got, err)
+			}
+			cityDir = tc.change(t, fake, cityDir)
+			got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+			if err != nil || got.Outcome != CodexHookTrustInspected || got.InspectReason != "launch inputs changed since the saved listing" || fake.launches(t) != 2 {
+				t.Fatalf("a changed launch input must be inspected: %+v err=%v launches=%d", got, err, fake.launches(t))
+			}
+		})
 	}
 }
 
@@ -463,7 +544,7 @@ func TestTrustCodexManagedHooksDoesNotRecordHooksEditedDuringInspection(t *testi
 	// Codex may have listed bytes that are no longer on disk, so the next
 	// start must inspect the current file rather than reuse that answer.
 	got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
-	if err != nil || !got.Inspected || fake.launches(t) != 2 {
+	if err != nil || got.Outcome != CodexHookTrustInspected || fake.launches(t) != 2 {
 		t.Fatalf("hooks edited during inspection must be re-inspected: %+v err=%v launches=%d", got, err, fake.launches(t))
 	}
 }
@@ -478,7 +559,7 @@ func TestTrustCodexManagedHooksReinspectsWhenNoManagedHookWasListed(t *testing.T
 	fake.list(t, workDir, nil)
 	for i := 1; i <= 2; i++ {
 		got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
-		if err != nil || !got.Inspected || fake.launches(t) != i {
+		if err != nil || got.Outcome != CodexHookTrustInspected || fake.launches(t) != i {
 			t.Fatalf("pass %d: %+v err=%v launches=%d", i, got, err, fake.launches(t))
 		}
 	}
@@ -487,29 +568,60 @@ func TestTrustCodexManagedHooksReinspectsWhenNoManagedHookWasListed(t *testing.T
 func TestTrustCodexManagedHooksWithoutHooksFileStartsNothing(t *testing.T) {
 	fake := newFakeCodexLauncher(t)
 	got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, t.TempDir(), t.TempDir())
-	if err != nil || got.Inspected || got.Appended != 0 || fake.launches(t) != 0 {
+	if err != nil || got.Outcome != CodexHookTrustNoHooksFile || got.Appended != 0 || fake.launches(t) != 0 {
 		t.Fatalf("no hooks.json must start nothing: %+v err=%v launches=%d", got, err, fake.launches(t))
 	}
 }
 
-func TestTrustCodexManagedHooksReportsUnwritableVerificationRecord(t *testing.T) {
+func TestTrustCodexManagedHooksReportsUnwritableListing(t *testing.T) {
 	fake := newFakeCodexLauncher(t)
 	cityDir, workDir := t.TempDir(), t.TempDir()
 	writeLaneCodexHooks(t, workDir, bundledCodexHooksFile(t))
 	hooks := bundledCodexHookList(t, workDir)
 	fake.list(t, workDir, hooks)
-	// A file where the runtime directory belongs makes the record unwritable.
+	// A file where the cache directory belongs makes the listing unwritable.
 	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cityDir, ".gc", "runtime"), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(cityDir, ".gc", "cache"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	got, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
-	if err != nil || got.Appended != len(hooks) || got.RecordErr == nil {
-		t.Fatalf("trust must be recorded and the unwritable record reported: %+v err=%v", got, err)
+	if err != nil || got.Appended != len(hooks) || got.ListingErr == nil {
+		t.Fatalf("trust must be recorded and the unwritable listing reported: %+v err=%v", got, err)
 	}
 	if state := fake.trustedHashes(t)[hooks[0].Key]; state.TrustedHash != hooks[0].CurrentHash {
-		t.Fatal("trust missing after an unwritable verification record")
+		t.Fatal("trust missing after an unwritable listing")
+	}
+	again, err := TrustCodexManagedHooks(t.Context(), fake.launcher, cityDir, workDir)
+	if err != nil || again.Outcome != CodexHookTrustInspected || again.Appended != 0 || fake.launches(t) != 2 {
+		t.Fatalf("without a saved listing the next start must inspect again: %+v err=%v launches=%d", again, err, fake.launches(t))
+	}
+}
+
+func TestCodexLaunchInputsCoverManagedAllowList(t *testing.T) {
+	// The allow-list is normalized for the city, so a city whose managed
+	// definitions differ must yield different inputs for the same launcher.
+	launcher := "codex -p city"
+	cityA, cityB := t.TempDir(), t.TempDir()
+	a, err := codexLaunchInputs(launcher, cityA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := codexLaunchInputs(launcher, cityA)
+	if err != nil || again != a {
+		t.Fatalf("launch inputs must be deterministic: %q then %q err=%v", a, again, err)
+	}
+	allowA, errA := codexManagedHookAllowList(cityA)
+	allowB, errB := codexManagedHookAllowList(cityB)
+	if errA != nil || errB != nil {
+		t.Fatal(errA, errB)
+	}
+	if fmt.Sprint(slices.Sorted(maps.Keys(allowA))) == fmt.Sprint(slices.Sorted(maps.Keys(allowB))) {
+		t.Fatal("fixture cities share an allow-list; the test needs city-bound managed definitions")
+	}
+	b, err := codexLaunchInputs(launcher, cityB)
+	if err != nil || b == a {
+		t.Fatalf("a different managed allow-list must change the launch inputs: %q err=%v", b, err)
 	}
 }

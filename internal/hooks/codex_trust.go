@@ -3,7 +3,6 @@ package hooks
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
-	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"mvdan.cc/sh/v3/expand"
@@ -36,36 +34,34 @@ type codexHookState struct {
 	Enabled     *bool  `toml:"enabled"`
 }
 
-// codexHookListingVersion versions the saved listing; a listing of any other
-// version is ignored and the launcher inspects again.
-const codexHookListingVersion = 1
+// CodexHookTrustOutcome says how one TrustCodexManagedHooks pass settled trust.
+type CodexHookTrustOutcome int
 
-// codexHookListing is what one launcher inspection established for a session
-// workdir: the managed hook keys and hashes Codex listed for exact hooks.json
-// bytes, and the CODEX_HOME whose config.toml holds their trust. A later start
-// with the same launcher checks it against that live config.toml instead of
-// starting the launcher again. The hashes are Codex's own; gc never computes
-// them.
-type codexHookListing struct {
-	Version     int                `json:"version"`
-	HooksSHA256 string             `json:"hooks_sha256"`
-	CodexHome   string             `json:"codex_home"`
-	Records     []codexTrustRecord `json:"records"`
-}
+const (
+	// CodexHookTrustNoHooksFile means the workdir has no .codex/hooks.json, so
+	// there was nothing to trust and nothing ran.
+	CodexHookTrustNoHooksFile CodexHookTrustOutcome = iota
+	// CodexHookTrustVerified means the saved listing still held: every managed
+	// hook Codex last listed is still trusted on record, so the launcher was
+	// not started.
+	CodexHookTrustVerified
+	// CodexHookTrustInspected means the launcher was started to list hooks and
+	// any missing trust was appended.
+	CodexHookTrustInspected
+)
 
 // CodexHookTrustResult reports one TrustCodexManagedHooks pass.
 type CodexHookTrustResult struct {
+	// Outcome says which path settled trust.
+	Outcome CodexHookTrustOutcome
 	// Appended counts trust records newly written to Codex's config.
 	Appended int
-	// Inspected reports that the configured launcher was started to list hooks.
-	Inspected bool
-	// Verified reports that every managed hook Codex last listed for the
-	// current hooks.json bytes is still trusted in that CODEX_HOME's
-	// config.toml, so the launcher was not started.
-	Verified bool
-	// RecordErr is a failure to save this inspection's listing for later
+	// InspectReason says why the saved listing did not settle trust when
+	// Outcome is CodexHookTrustInspected.
+	InspectReason string
+	// ListingErr is a failure to save this inspection's listing for later
 	// starts. The trust itself is recorded; the next start inspects again.
-	RecordErr error
+	ListingErr error
 }
 
 type codexHook struct {
@@ -101,12 +97,13 @@ type codexHooksList struct {
 //
 // Starting the launcher can cost seconds (a wrapper may log in or resolve a
 // package before Codex runs), so each inspection that leaves every managed
-// hook trusted is saved under the city runtime directory. A later start with
-// the same launcher and workdir skips the launcher only when hooks.json still
-// has the exact bytes Codex listed and that CODEX_HOME's config.toml still
-// trusts every listed hash. Any other state inspects again.
+// hook trusted is saved in the city cache (see codexHookListing). A later
+// start skips the launcher only when that listing still holds: the same
+// launcher, workdir, hooks.json bytes and launch inputs, and every listed hash
+// still trusted in that CODEX_HOME's live config.toml. Any other state
+// inspects again.
 func TrustCodexManagedHooks(ctx context.Context, launcher, cityDir, workDir string) (CodexHookTrustResult, error) {
-	var result CodexHookTrustResult
+	result := CodexHookTrustResult{Outcome: CodexHookTrustNoHooksFile}
 	hooksPath := filepath.Join(workDir, ".codex", "hooks.json")
 	hooksFile, err := os.ReadFile(hooksPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -115,11 +112,14 @@ func TrustCodexManagedHooks(ctx context.Context, launcher, cityDir, workDir stri
 		return result, fmt.Errorf("reading Codex hooks: %w", err)
 	}
 	listingPath := codexHookListingPath(cityDir, launcher, workDir)
-	if codexTrustOnRecord(listingPath, hooksFile) {
-		result.Verified = true
+	inputs, inputsErr := codexLaunchInputs(launcher, cityDir)
+	if inputsErr != nil {
+		result.InspectReason = inputsErr.Error()
+	} else if result.InspectReason = codexTrustOnRecord(listingPath, hooksFile, inputs); result.InspectReason == "" {
+		result.Outcome = CodexHookTrustVerified
 		return result, nil
 	}
-	result.Inspected = true
+	result.Outcome = CodexHookTrustInspected
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	home, listed, err := inspectCodexHooks(ctx, launcher, workDir)
@@ -138,79 +138,10 @@ func TrustCodexManagedHooks(ctx context.Context, launcher, cityDir, workDir stri
 	if result.Appended, err = recordCodexTrust(home, records); err != nil {
 		return result, err
 	}
-	result.RecordErr = saveCodexHookListing(listingPath, hooksFile, home, records)
+	if inputsErr == nil {
+		result.ListingErr = saveCodexHookListing(listingPath, hooksPath, hooksFile, inputs, home, records)
+	}
 	return result, nil
-}
-
-// codexHookListingPath names the saved listing for one launcher and workdir.
-// The launcher is part of the name because it decides CODEX_HOME.
-func codexHookListingPath(cityDir, launcher, workDir string) string {
-	return filepath.Join(citylayout.RuntimeDataDir(cityDir), "codex-hook-trust",
-		sha256Hex([]byte(launcher+"\x00"+workDir))+".json")
-}
-
-// codexTrustOnRecord reports whether the saved listing still holds for the
-// current hooks.json bytes and the live Codex config. Any doubt (no listing,
-// an unreadable or unparseable file, a missing, changed or disabled trust
-// record) answers false, so the launcher inspects and reports real errors.
-func codexTrustOnRecord(listingPath string, hooksFile []byte) bool {
-	data, err := os.ReadFile(listingPath)
-	if err != nil {
-		return false
-	}
-	var listing codexHookListing
-	if err := json.Unmarshal(data, &listing); err != nil ||
-		listing.Version != codexHookListingVersion || listing.HooksSHA256 != sha256Hex(hooksFile) ||
-		len(listing.Records) == 0 || !filepath.IsAbs(listing.CodexHome) {
-		return false
-	}
-	configPath, err := codexConfigPath(listing.CodexHome)
-	if err != nil {
-		return false
-	}
-	config, err := os.ReadFile(configPath)
-	if err != nil {
-		return false
-	}
-	states, err := codexHookStates(config)
-	if err != nil {
-		return false
-	}
-	for _, record := range listing.Records {
-		state, ok := states[record.Key]
-		if !ok || state.TrustedHash != record.Hash || (state.Enabled != nil && !*state.Enabled) {
-			return false
-		}
-	}
-	return true
-}
-
-// saveCodexHookListing saves what this inspection established. The digest is
-// of the hooks.json bytes read before the launcher started, so a file edited
-// during or after the inspection no longer matches it and the next start
-// inspects again.
-func saveCodexHookListing(listingPath string, hooksFile []byte, home string, records []codexTrustRecord) error {
-	data, err := json.Marshal(codexHookListing{
-		Version:     codexHookListingVersion,
-		HooksSHA256: sha256Hex(hooksFile),
-		CodexHome:   home,
-		Records:     records,
-	})
-	if err != nil {
-		return fmt.Errorf("encoding Codex hook listing: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(listingPath), 0o700); err != nil {
-		return fmt.Errorf("saving Codex hook listing: %w", err)
-	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, listingPath, data, 0o600); err != nil {
-		return fmt.Errorf("saving Codex hook listing: %w", err)
-	}
-	return nil
-}
-
-func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
 }
 
 // codexConfigPath is CODEX_HOME's config.toml, resolved through a symlink so
@@ -322,7 +253,9 @@ func appendCodexTrust(existing []byte, records []codexTrustRecord) ([]byte, int,
 	return updated, count, nil
 }
 
-func managedCodexTrustRecords(listed codexHooksList, cityDir, workDir string) ([]codexTrustRecord, error) {
+// codexManagedHookAllowList is the set of hook definitions gc trusts on the
+// user's behalf for cityDir, each as event, matcher and command joined by NUL.
+func codexManagedHookAllowList(cityDir string) (map[string]bool, error) {
 	raw, err := core.PackFS.ReadFile("overlay/per-provider/codex/.codex/hooks.json")
 	if err != nil {
 		return nil, err
@@ -355,6 +288,14 @@ func managedCodexTrustRecords(listed codexHooksList, cityDir, workDir string) ([
 				}
 			}
 		}
+	}
+	return allowed, nil
+}
+
+func managedCodexTrustRecords(listed codexHooksList, cityDir, workDir string) ([]codexTrustRecord, error) {
+	allowed, err := codexManagedHookAllowList(cityDir)
+	if err != nil {
+		return nil, err
 	}
 	var records []codexTrustRecord
 	found := false
@@ -450,24 +391,26 @@ func inspectCodexHooks(ctx context.Context, launcher, workDir string) (home stri
 	return init.CodexHome, listed, nil
 }
 
-// Codex 0.153.3 rejects --profile and other TUI options on app-server.
-// Hook keys/hashes are definition-based; inspect through the same launcher
-// and CODEX_HOME, retaining config overrides but omitting runtime-only flags.
-func codexInspectionCommand(launcher string) (string, error) {
+// parseCodexLauncher parses the configured launcher as POSIX shell.
+func parseCodexLauncher(launcher string) (*syntax.File, error) {
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangPOSIX)).Parse(strings.NewReader(launcher), "launcher")
 	if err != nil {
-		return "", fmt.Errorf("parsing launcher: %w", err)
+		return nil, fmt.Errorf("parsing launcher: %w", err)
 	}
+	return file, nil
+}
+
+// codexTerminalCall is the launcher's terminal command: the last statement,
+// followed through any &&, || or | chain. It is the command the runtime
+// appends provider arguments to.
+func codexTerminalCall(file *syntax.File) (*syntax.CallExpr, error) {
 	if len(file.Stmts) == 0 {
-		return "", fmt.Errorf("codex hook inspection requires an executable launcher")
+		return nil, fmt.Errorf("codex hook inspection requires an executable launcher")
 	}
-	// The runtime appends provider arguments to the terminal command. Keep
-	// shell setup, assignments, quoting, expansions, redirects and operators
-	// intact; only adapt that terminal invocation to the app-server protocol.
 	stmt := file.Stmts[len(file.Stmts)-1]
 	for {
 		if stmt.Background || stmt.Negated {
-			return "", fmt.Errorf("codex inspection requires a foreground terminal command")
+			return nil, fmt.Errorf("codex inspection requires a foreground terminal command")
 		}
 		binary, ok := stmt.Cmd.(*syntax.BinaryCmd)
 		if !ok {
@@ -477,7 +420,25 @@ func codexInspectionCommand(launcher string) (string, error) {
 	}
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
 	if !ok || len(call.Args) == 0 {
-		return "", fmt.Errorf("codex inspection requires a terminal executable command")
+		return nil, fmt.Errorf("codex inspection requires a terminal executable command")
+	}
+	return call, nil
+}
+
+// Codex 0.153.3 rejects --profile and other TUI options on app-server.
+// Hook keys/hashes are definition-based; inspect through the same launcher
+// and CODEX_HOME, retaining config overrides but omitting runtime-only flags.
+func codexInspectionCommand(launcher string) (string, error) {
+	file, err := parseCodexLauncher(launcher)
+	if err != nil {
+		return "", err
+	}
+	// The runtime appends provider arguments to the terminal command. Keep
+	// shell setup, assignments, quoting, expansions, redirects and operators
+	// intact; only adapt that terminal invocation to the app-server protocol.
+	call, err := codexTerminalCall(file)
+	if err != nil {
+		return "", err
 	}
 	args := call.Args[:1:1]
 	for i := 1; i < len(call.Args); i++ {
