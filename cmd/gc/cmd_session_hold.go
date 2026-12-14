@@ -38,7 +38,12 @@ the next --release. Releasing an unheld session has no effect.`,
 				case release:
 					err = releaseSessionHold(cmd.Context(), target)
 				case cmd.Flags().Changed("reason"):
-					err = nudgequeue.SetSessionHold(target.cityPath, target.sessionID, reason, time.Now())
+					paths := worker.MergeSearchPaths(target.cfg.Daemon.ObservePaths)
+					cutoff, readErr := worker.HoldRecoveryCutoff(*target.sessionInfo, paths)
+					if readErr != nil {
+						fmt.Fprintf(stderr, "gc session hold: transcript unavailable, skipping recovery: %v\n", readErr) //nolint:errcheck
+					}
+					err = nudgequeue.SetSessionHoldWithRecovery(target.cityPath, target.sessionID, reason, time.Now(), cutoff)
 				}
 			}
 			if err == nil {

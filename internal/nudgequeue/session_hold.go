@@ -9,10 +9,13 @@ import (
 	"time"
 )
 
+const holdMaxAge = 48 * time.Hour
+
 type holdState struct {
 	SessionHolds  map[string]*SessionHold `json:"session_holds,omitempty"`
 	HoldHistory   []HeldDelivery          `json:"hold_history,omitempty"`
 	ReleasedHolds []releasedHold          `json:"released_holds,omitempty"`
+	Deliveries    []HeldDelivery          `json:"deliveries,omitempty"`
 }
 
 type releasedHold struct {
@@ -25,11 +28,12 @@ type releasedHold struct {
 // SessionHold owns arrivals in queue-lock order. Its pending items are outside
 // normal retries, draft recovery, expiry, and dead-letter maintenance.
 type SessionHold struct {
-	Since      time.Time      `json:"since"`
-	Reason     string         `json:"reason"`
-	Pending    []HeldDelivery `json:"pending,omitempty"`
-	ReleaseID  string         `json:"release_id,omitempty"`
-	LeaseUntil time.Time      `json:"lease_until,omitzero"`
+	Since          time.Time      `json:"since"`
+	Reason         string         `json:"reason"`
+	Pending        []HeldDelivery `json:"pending,omitempty"`
+	ReleaseID      string         `json:"release_id,omitempty"`
+	LeaseUntil     time.Time      `json:"lease_until,omitzero"`
+	RecoveryCutoff time.Time      `json:"recovery_cutoff,omitzero"`
 }
 
 // HeldDelivery retains the original payload and attribution after disposition.
@@ -39,6 +43,8 @@ type HeldDelivery struct {
 	Key            string    `json:"key,omitempty"`
 	Message        string    `json:"message"`
 	CreatedAt      time.Time `json:"created_at"`
+	DeliveredAt    time.Time `json:"delivered_at,omitzero"`
+	RequeuedAt     time.Time `json:"requeued_at,omitzero"`
 	Outcome        string    `json:"outcome,omitempty"`
 	Reason         string    `json:"reason,omitempty"`
 	PossibleRepeat bool      `json:"possible_repeat,omitempty"`
@@ -47,6 +53,13 @@ type HeldDelivery struct {
 // SetSessionHold stops delivery, preserving an existing hold's start and queue.
 // A fresh hold request also fences out any release still in progress.
 func SetSessionHold(cityPath, sessionID, reason string, now time.Time) error {
+	return SetSessionHoldWithRecovery(cityPath, sessionID, reason, now, time.Time{})
+}
+
+// SetSessionHoldWithRecovery puts unanswered deliveries ahead of held arrivals
+// in the same transaction that marks their original receipts. A zero cutoff
+// means the session's transcript was unavailable.
+func SetSessionHoldWithRecovery(cityPath, sessionID, reason string, now, cutoff time.Time) error {
 	if sessionID == "" || strings.TrimSpace(reason) == "" {
 		return errors.New("session hold requires a session ID and reason")
 	}
@@ -60,7 +73,63 @@ func SetSessionHold(cityPath, sessionID, reason string, now time.Time) error {
 			state.SessionHolds[sessionID] = h
 		}
 		h.Reason, h.ReleaseID, h.LeaseUntil = reason, "", time.Time{}
+		h.RecoveryCutoff = cutoff
+		if !cutoff.IsZero() {
+			for i := range state.Deliveries {
+				d := &state.Deliveries[i]
+				if d.SessionID == sessionID {
+					h.recoverDelivery(d, now)
+				}
+			}
+			h.orderRecoveries()
+		}
 		return nil
+	})
+}
+
+// RecordDelivery keeps a successful receipt under the queue lock. A send
+// started before a hold can finish after it, so check for that race here too.
+func (state *State) RecordDelivery(d HeldDelivery) {
+	if d.SessionID == "" || d.Source == "mail" {
+		return
+	}
+	switch d.Outcome {
+	case "accepted_for_injection", "injected", "delivered":
+	default:
+		return
+	}
+	if h := state.SessionHolds[d.SessionID]; h != nil && !h.RecoveryCutoff.IsZero() {
+		h.recoverDelivery(&d, d.DeliveredAt)
+		// A release owns its snapshot prefix until it checkpoints.
+		if h.ReleaseID == "" {
+			h.orderRecoveries()
+		}
+	}
+	state.Deliveries = append(state.Deliveries, d)
+}
+
+func (h *SessionHold) recoverDelivery(d *HeldDelivery, now time.Time) {
+	if !d.RequeuedAt.IsZero() || !d.DeliveredAt.After(h.RecoveryCutoff) || d.DeliveredAt.Before(now.Add(-holdMaxAge)) {
+		return
+	}
+	d.RequeuedAt = now.UTC()
+	recovered := *d
+	recovered.Outcome = "re-queued"
+	h.Pending = append(h.Pending, recovered)
+}
+
+func (h *SessionHold) orderRecoveries() {
+	slices.SortStableFunc(h.Pending, func(a, b HeldDelivery) int {
+		switch {
+		case a.RequeuedAt.IsZero() && b.RequeuedAt.IsZero():
+			return 0
+		case a.RequeuedAt.IsZero():
+			return 1
+		case b.RequeuedAt.IsZero():
+			return -1
+		default:
+			return a.CreatedAt.Compare(b.CreatedAt)
+		}
 	})
 }
 
@@ -216,7 +285,7 @@ func planRelease(h *SessionHold, now time.Time) (string, []HeldDelivery) {
 	for i := range plan {
 		item := &plan[i]
 		switch {
-		case item.CreatedAt.Before(now.Add(-48 * time.Hour)):
+		case item.CreatedAt.Before(now.Add(-holdMaxAge)):
 			item.Reason = "older than 48h"
 		case item.Key != "" && last[identity{item.Source, item.Key}] != i:
 			item.Reason = "superseded"
@@ -238,6 +307,9 @@ func planRelease(h *SessionHold, now time.Time) (string, []HeldDelivery) {
 	summary := "none"
 	if len(lines) > 0 {
 		summary = strings.Join(lines, ", ")
+	}
+	if h.RecoveryCutoff.IsZero() {
+		summary += ". Earlier deliveries not recovered (transcript unavailable)"
 	}
 	return fmt.Sprintf("Session deliveries held from %s to %s. %d held, %d to replay. Not replayed: %s. Replies may be late.",
 		h.Since.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339), len(plan), count, summary), plan

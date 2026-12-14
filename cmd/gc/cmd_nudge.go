@@ -141,6 +141,7 @@ type queuedNudge = nudgequeue.Item
 type nudgeQueueState = nudgequeue.State
 
 type nudgeTarget struct {
+	sessionInfo       *session.Info
 	holdSource        string
 	holdKey           string
 	cityPath          string
@@ -841,14 +842,14 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 	if inject {
-		if err := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "accepted_for_injection", "", "hook-transport-accepted"); err != nil {
+		if err := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "accepted_for_injection", "", "hook-transport-accepted", target.sessionID); err != nil {
 			fmt.Fprintf(stderr, "gc nudge drain: recording injection ack: %v\n", err) //nolint:errcheck
 			return 0
 		}
 		stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
 		return 0
 	}
-	if err := ackQueuedNudges(target.cityPath, queuedNudgeIDs(items)); err != nil {
+	if err := ackQueuedNudges(target.cityPath, queuedNudgeIDs(items), target.sessionID); err != nil {
 		fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck
 		return 1
 	}
@@ -1331,7 +1332,8 @@ func canRequestManagedNudgeWake(target nudgeTarget, store beads.Store) bool {
 }
 
 func queueManagedSessionNudgeWake(target nudgeTarget, store beads.Store, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
-	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
+	item := newQueuedNudgeWithOptions(target.agentKey(), message, firstNonEmpty(target.holdSource, "session"), time.Now(), queuedNudgeOptionsFromTarget(target))
+	item.HoldKey = target.holdKey
 	if err := enqueueManagedNudgeThenWake(target, store, item); err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
 		return 1
@@ -1547,7 +1549,8 @@ func queueSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runti
 	if len(deliveryID) > 0 {
 		opts.ID = deliveryID[0]
 	}
-	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", now, opts)
+	item := newQueuedNudgeWithOptions(target.agentKey(), message, firstNonEmpty(target.holdSource, "session"), now, opts)
+	item.HoldKey = target.holdKey
 	if undelivered == "submit_unconfirmed" {
 		item, _ = failedQueuedNudge(item, runtime.ErrNudgeSubmitUnconfirmed, now)
 	}
@@ -1902,7 +1905,7 @@ func resolveNudgeTargetFromSessionInfo(cityPath string, cfg *config.City, i sess
 	if sessionName == "" {
 		sessionName = sessionNameFromBeadID(i.ID)
 	}
-	return buildNudgeTarget(cityPath, cfg, nudgeTargetFields{
+	target := buildNudgeTarget(cityPath, cfg, nudgeTargetFields{
 		sessionID:         i.ID,
 		sessionName:       sessionName,
 		alias:             strings.TrimSpace(i.Alias),
@@ -1914,6 +1917,8 @@ func resolveNudgeTargetFromSessionInfo(cityPath string, cfg *config.City, i sess
 		provider:          strings.TrimSpace(i.Provider),
 		continuationEpoch: strings.TrimSpace(i.ContinuationEpoch),
 	})
+	target.sessionInfo = &i
+	return target
 }
 
 func buildNudgeTarget(cityPath string, cfg *config.City, f nudgeTargetFields) nudgeTarget {
@@ -2132,7 +2137,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	}
 	telemetry.RecordNudge(context.Background(), target.agentKey(), nil)
 	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
-	return true, errors.Join(bookkeepErr, ackQueuedNudges(target.cityPath, queuedNudgeIDs(items)))
+	return true, errors.Join(bookkeepErr, ackQueuedNudges(target.cityPath, queuedNudgeIDs(items), target.sessionID))
 }
 
 func stampLastNudgeDeliveredAt(sessFront *session.Store, sessionID string, t time.Time) {
@@ -3107,11 +3112,11 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 	return err
 }
 
-func ackQueuedNudges(cityPath string, ids []string) error {
-	return ackQueuedNudgesWithOutcome(cityPath, ids, "injected", "", "provider-nudge-return")
+func ackQueuedNudges(cityPath string, ids []string, recipient ...string) error {
+	return ackQueuedNudgesWithOutcome(cityPath, ids, "injected", "", "provider-nudge-return", recipient...)
 }
 
-func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, commitBoundary string) error {
+func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, commitBoundary string, recipient ...string) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -3167,6 +3172,19 @@ func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, 
 			if err := markQueuedNudgeTerminal(maint.ensureOpen(), item, outcome, reason, commitBoundary, now); err != nil {
 				return err
 			}
+			// An alias can resolve to a different session between enqueue and drain.
+			id := item.SessionID
+			if len(recipient) != 0 {
+				id = recipient[0]
+			}
+			key := item.HoldKey
+			if key == "" && item.Reference != nil && item.Reference.ID != "" {
+				key = item.Reference.Kind + ":" + item.Reference.ID
+			}
+			state.RecordDelivery(nudgequeue.HeldDelivery{
+				SessionID: id, Message: item.Message, Source: item.Source, Key: key,
+				CreatedAt: item.CreatedAt, DeliveredAt: now.UTC(), Outcome: outcome,
+			})
 		}
 		return nil
 	})

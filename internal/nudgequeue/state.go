@@ -46,6 +46,7 @@ type Item struct {
 	BlockedBy         string     `json:"blocked_by,omitempty"`
 	ContinuationEpoch string     `json:"continuation_epoch,omitempty"`
 	Source            string     `json:"source"`
+	HoldKey           string     `json:"hold_key,omitempty"`
 	Message           string     `json:"message"`
 	Reference         *Reference `json:"reference,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
@@ -453,8 +454,14 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 		return err
 	}
 	previous := append(append([]Item(nil), state.Pending...), state.InFlight...)
+	receipts := len(state.Deliveries)
 	if err := fn(&state); err != nil {
 		return err
+	}
+	if len(state.Deliveries) > receipts {
+		if err := state.archiveReceipts(dir); err != nil {
+			return err
+		}
 	}
 	recordEndedReservations(&state, previous)
 	if len(state.DraftHolds) != 0 {
@@ -484,7 +491,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	}
 	// Persist any expiry changes before lifting a hold. A failed hold
 	// write leaves the previous pending prefix and its replay marker intact.
-	if previousHolds == nil && len(state.SessionHolds)+len(state.HoldHistory)+len(state.ReleasedHolds) == 0 {
+	if previousHolds == nil && len(state.SessionHolds)+len(state.HoldHistory)+len(state.ReleasedHolds)+len(state.Deliveries) == 0 {
 		return nil
 	}
 	holds, err := json.Marshal(state.holdState)
@@ -496,6 +503,40 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 			return fmt.Errorf("write session holds: %w", err)
 		}
 	}
+	return nil
+}
+
+// archiveReceipts keeps old payloads out of the frequently rewritten snapshot.
+// Save whole hours past the replay window before committing the new snapshot.
+// A crash between writes leaves the original intact and the same batch hashes
+// to the same file on retry.
+func (state *State) archiveReceipts(dir string) error {
+	cutoff := state.Deliveries[len(state.Deliveries)-1].DeliveredAt.Add(-holdMaxAge).Truncate(time.Hour)
+	var older []HeldDelivery
+	active := state.Deliveries[:0]
+	for _, d := range state.Deliveries {
+		if d.DeliveredAt.Before(cutoff) {
+			older = append(older, d)
+		} else {
+			active = append(active, d)
+		}
+	}
+	if len(older) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(older)
+	if err != nil {
+		return fmt.Errorf("encoding delivery receipts: %w", err)
+	}
+	dir = filepath.Join(dir, "receipts")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("creating receipt archive: %w", err)
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%x.json", sha256.Sum256(data)))
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o600); err != nil {
+		return fmt.Errorf("archiving delivery receipts: %w", err)
+	}
+	state.Deliveries = active
 	return nil
 }
 

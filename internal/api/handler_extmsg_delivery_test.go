@@ -51,6 +51,9 @@ func TestExtmsgNotifyMembersSessionHoldAcceptsAndKeepsPaste(t *testing.T) {
 	if nudges != 1 {
 		t.Fatalf("live nudges = %d, want only the other member", nudges)
 	}
+	if len(state.Deliveries) != 0 {
+		t.Fatalf("held and outbound notifications cannot be recovered as live inbound pastes: %+v", state.Deliveries)
+	}
 }
 
 func TestExtmsgNotifyMembersExcludesOrphanAfterBind(t *testing.T) {
@@ -131,6 +134,33 @@ func notifyDeliveryFixture(t *testing.T) (*fakeState, *Server, extmsg.Conversati
 		}
 	}
 	return fs, srv, ref
+}
+
+func TestDeliveredInboundPasteKeptForHold(t *testing.T) {
+	fs, srv, ref := notifyDeliveryFixture(t)
+	msg := extmsg.ExternalInboundMessage{Conversation: ref, ProviderMessageID: "example-message", Text: "example paste"}
+	receipt := srv.extmsgNotifyInboundWithReceipt(t.Context(), msg, extmsg.NextInboundReceiptID())
+	if receipt.Status != extmsg.InboundDeliveryDelivered || len(receipt.Members) != 2 {
+		t.Fatalf("inbound receipt: %+v", receipt)
+	}
+	state, err := nudgequeue.LoadState(fs.CityPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Deliveries) != len(receipt.Members) {
+		t.Fatalf("got %d paste records for %d recipients", len(state.Deliveries), len(receipt.Members))
+	}
+	for _, member := range receipt.Members {
+		found := false
+		for _, d := range state.Deliveries {
+			if d.SessionID == member.SessionID && d.Outcome == "delivered" && runtime.NudgePayloadDigest(d.Message) == member.Digest {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("no recoverable copy of the rendered paste for %s", member.SessionID)
+		}
+	}
 }
 
 // TestExtmsgNotifyMembersReceiptMatchesWhatWasActuallySent is the core
