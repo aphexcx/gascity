@@ -141,6 +141,8 @@ type queuedNudge = nudgequeue.Item
 type nudgeQueueState = nudgequeue.State
 
 type nudgeTarget struct {
+	holdSource        string
+	holdKey           string
 	cityPath          string
 	cityName          string
 	cfg               *config.City
@@ -1147,6 +1149,17 @@ func deliverSessionNudge(target nudgeTarget, message string, mode nudgeDeliveryM
 }
 
 func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
+	held, err := nudgequeue.HoldDelivery(target.cityPath, nudgequeue.HeldDelivery{
+		SessionID: target.sessionID, Source: firstNonEmpty(target.holdSource, "session"),
+		Key: target.holdKey, Message: message, CreatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "gc session nudge: checking session hold: %v\n", err) //nolint:errcheck
+		return 1
+	}
+	if held {
+		return writeQueuedSessionNudgeResult(target, mode, jsonOutput, "", stdout, stderr)
+	}
 	if mode == nudgeDeliveryQueue {
 		return queueSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, "", stdout, stderr)
 	}
@@ -2707,14 +2720,19 @@ func claimDueQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time
 	}
 	return claimDueQueuedNudgesMatching(cityPath, now, func(item queuedNudge) bool {
 		return queuedNudgeClaimableForTarget(target, item, liveSessions)
-	}, target.sessionName)
+	}, target)
 }
 
-func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(queuedNudge) bool, sessionName ...string) ([]queuedNudge, error) {
+func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(queuedNudge) bool, target ...nudgeTarget) ([]queuedNudge, error) {
 	maint := nudgeMaintenanceStore{cityPath: cityPath}
 	defer maint.close() //nolint:errcheck // best-effort
 	var claimed []queuedNudge
 	err := withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
+		// Older items can be addressed by alias alone. Fence the resolved
+		// recipient as well as sessions stamped on individual queue items.
+		if len(target) > 0 && state.SessionHolds[target[0].sessionID] != nil {
+			return nil
+		}
 		front := maint.frontForState(state)
 		deadline := now.Add(nudgeEnqueueMaintenanceBudget)
 		if err := recoverExpiredInFlightNudges(state, front, now, deadline); err != nil {
@@ -2727,17 +2745,17 @@ func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(que
 			return err
 		}
 		claimed = nudgequeue.ClaimDueBatch(state, now, defaultQueuedNudgeClaimTTL, match)
-		if len(sessionName) > 0 && sessionName[0] != "" {
+		if len(target) > 0 && target[0].sessionName != "" {
 			// Only a returned item changes hands. A label written onto an item
 			// left waiting would end its current holder's reservation.
 			returned := make(map[string]bool, len(claimed))
 			for i := range claimed {
-				claimed[i].SessionName = sessionName[0]
+				claimed[i].SessionName = target[0].sessionName
 				returned[claimed[i].ID] = true
 			}
 			for i := range state.InFlight {
 				if returned[state.InFlight[i].ID] {
-					state.InFlight[i].SessionName = sessionName[0]
+					state.InFlight[i].SessionName = target[0].sessionName
 				}
 			}
 		}
@@ -3510,7 +3528,7 @@ func pruneExpiredQueuedNudgesWithClock(state *nudgeQueueState, front *nudgequeue
 			filtered = append(filtered, state.Pending[i:]...)
 			break
 		}
-		if !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
+		if state.SessionHolds[item.SessionID] == nil && !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
 			item.DeadAt = now.UTC()
 			if item.LastError == "" {
 				item.LastError = "expired"
@@ -3539,7 +3557,7 @@ func recoverExpiredInFlightNudgesWithClock(state *nudgeQueueState, front *nudgeq
 			filtered = append(filtered, state.InFlight[i:]...)
 			break
 		}
-		if !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
+		if state.SessionHolds[item.SessionID] == nil && !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
 			item.DeadAt = now.UTC()
 			if item.LastError == "" {
 				item.LastError = "expired"

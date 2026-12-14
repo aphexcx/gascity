@@ -12,7 +12,7 @@ import (
 func TestSessionListJSONShowsStartupMenu(t *testing.T) {
 	var out, stderr bytes.Buffer
 	infos := []session.Info{{ID: "s-1", SessionName: "worker", State: session.StateActive}}
-	if code := writeSessionListJSONWithMenus(infos, "", "", map[string]string{"s-1": "Hooks need review"}, &out, &stderr); code != 0 {
+	if code := writeSessionListJSONWithMenus(infos, "", "", map[string]string{"s-1": "Hooks need review"}, nil, &out, &stderr); code != 0 {
 		t.Fatal(stderr.String())
 	}
 	var got sessionListJSON
