@@ -230,6 +230,47 @@ func (s *DoltliteReadStore) Get(id string) (Bead, error) {
 	return beads[0], nil
 }
 
+var _ ExactBatchGetter = (*DoltliteReadStore)(nil)
+
+// GetExactBatch retrieves multiple beads by exact ID directly from SQL across
+// both issues and wisps, overriding the embedded BdStore's subprocess batch get.
+func (s *DoltliteReadStore) GetExactBatch(ids []string) (map[string]Bead, []string, error) {
+	found := make(map[string]Bead, len(ids))
+	if len(ids) == 0 {
+		return found, nil, nil
+	}
+	uniqueIDs, requested := dedupeBatchIDs(ids)
+	if len(uniqueIDs) == 0 {
+		return found, nil, nil
+	}
+	for start := 0; start < len(uniqueIDs); start += doltliteMaxHydrateIDsPerChunk {
+		chunk := uniqueIDs[start:min(start+doltliteMaxHydrateIDsPerChunk, len(uniqueIDs))]
+		placeholders := strings.TrimRight(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := s.queryIssues(
+			ListQuery{AllowScan: true, IncludeClosed: true, TierMode: TierBoth},
+			"i.id IN ("+placeholders+")",
+			args,
+			0,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, row := range rows {
+			if !requested[row.ID] {
+				continue
+			}
+			if _, exists := found[row.ID]; !exists {
+				found[row.ID] = row
+			}
+		}
+	}
+	return found, nil, nil
+}
+
 func (s *DoltliteReadStore) GetSessionBead(id string) (Bead, error) {
 	sessions, err := s.ListSessionBeads()
 	if err == nil {

@@ -2279,3 +2279,46 @@ func TestDoltliteDependencySnapshotCompletenessIsGuarded(t *testing.T) {
 		t.Fatalf("cached DepList = %#v, want the snapshot's gc-child -> gc-parent", cached)
 	}
 }
+
+// TestDoltliteReadStoreGetExactBatchReadsSQLWithoutBdRunner proves
+// DoltliteReadStore overrides the embedded BdStore's subprocess GetExactBatch
+// with direct SQL lookups across both issues and wisps, and makes no call on an
+// empty batch.
+func TestDoltliteReadStoreGetExactBatchReadsSQLWithoutBdRunner(t *testing.T) {
+	store, closeStore := newTestDoltliteReadStore(t)
+	defer closeStore()
+
+	// Empty batch must not call the backing bd runner or fail.
+	found, unresolved, err := store.GetExactBatch(nil)
+	if err != nil || len(found) != 0 || len(unresolved) != 0 {
+		t.Fatalf("GetExactBatch(nil) = (%v, %v, %v), want empty, nil, nil", found, unresolved, err)
+	}
+
+	// Mixed open issue, closed issue, wisp, and absent ID must resolve in SQL
+	// without invoking the failing bd runner.
+	found, unresolved, err = store.GetExactBatch([]string{
+		"gc-ready",
+		"gc-order-closed",
+		"gc-tier-wisp",
+		"gc-does-not-exist",
+		"gc-order-closed",
+	})
+	if err != nil {
+		t.Fatalf("GetExactBatch: %v", err)
+	}
+	if len(unresolved) != 0 {
+		t.Fatalf("unresolved = %v, want empty (SQL lookup settles absence authoritatively)", unresolved)
+	}
+	if len(found) != 3 {
+		t.Fatalf("found len = %d (%v), want 3", len(found), found)
+	}
+	if found["gc-ready"].Status != "open" {
+		t.Fatalf("gc-ready status = %q, want open", found["gc-ready"].Status)
+	}
+	if found["gc-order-closed"].Status != "closed" {
+		t.Fatalf("gc-order-closed status = %q, want closed", found["gc-order-closed"].Status)
+	}
+	if !found["gc-tier-wisp"].Ephemeral {
+		t.Fatalf("gc-tier-wisp Ephemeral = false, want true")
+	}
+}
