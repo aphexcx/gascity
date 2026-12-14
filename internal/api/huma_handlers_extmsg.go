@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api/apierr"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 )
@@ -200,6 +202,108 @@ func (s *Server) humaHandleExtMsgInbound(ctx context.Context, input *ExtMsgInbou
 
 // --- Outbound ---
 
+// extmsgOutboundTransientStoreNeedles mirrors the native Dolt and controller
+// transient storage error signatures so outbound calls surface store outages
+// as 503 instead of permanent 422 validation errors.
+var extmsgOutboundTransientStoreNeedles = []string{
+	"invalid connection",
+	"bad connection",
+	"connection reset",
+	"broken pipe",
+	"dial tcp",
+	"unexpected eof",
+	"use of closed network connection",
+	"connection refused",
+	"server has gone away",
+	"too many connections",
+	"database is locked",
+	"database table is locked",
+	"sqlite_busy",
+	"deadlock found",
+	"lock wait timeout",
+	"dolt circuit breaker is open",
+	"server appears down",
+	"dolt server unreachable",
+	"native dolt reconnect",
+	"native dolt read retry budget exhausted",
+}
+
+func isExtMsgOutboundPermanentError(step string, err error) bool {
+	if errors.Is(err, extmsg.ErrInvalidInput) ||
+		errors.Is(err, extmsg.ErrInvalidConversation) ||
+		errors.Is(err, extmsg.ErrUnauthorized) ||
+		errors.Is(err, extmsg.ErrBindingNotFound) ||
+		errors.Is(err, extmsg.ErrBindingMismatch) ||
+		errors.Is(err, extmsg.ErrInvariantViolation) {
+		return true
+	}
+	return step == string(extmsg.OutboundStepAdapterLookup) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, context.Canceled)
+}
+
+func isExtMsgOutboundTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || beads.IsTimeoutError(err) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "i/o timeout")
+}
+
+func isExtMsgOutboundTransientStoreError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, beads.ErrCacheUnavailable) ||
+		errors.Is(err, beads.ErrStoreClosed) ||
+		beads.IsPartialResult(err) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range extmsgOutboundTransientStoreNeedles {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyExtMsgOutboundError(err error) (string, *apierr.ErrorModel) {
+	step := "unknown"
+	detail := err.Error()
+	var stepErr *extmsg.OutboundStepError
+	if errors.As(err, &stepErr) && stepErr.Step != "" {
+		step = string(stepErr.Step)
+		if !strings.Contains(detail, "step="+step) {
+			detail = fmt.Sprintf("step=%s: %s", step, detail)
+		}
+	} else {
+		detail = fmt.Sprintf("step=%s: %s", step, detail)
+	}
+
+	switch {
+	case isExtMsgOutboundPermanentError(step, err):
+		return step, apierr.ValidationFailed.Msg(detail)
+	case isExtMsgOutboundTimeoutError(err):
+		return step, apierr.GatewayTimeout.Msg(detail)
+	case isExtMsgOutboundTransientStoreError(err):
+		if step == string(extmsg.OutboundStepAdapterPublish) {
+			return step, apierr.ServiceUnavailable.Msg(detail)
+		}
+		return step, apierr.StoreUnavailable.Msg(detail)
+	case errors.Is(err, context.Canceled):
+		return step, apierr.ServiceUnavailable.Msg(detail)
+	default:
+		return step, apierr.ValidationFailed.Msg(detail)
+	}
+}
+
 // humaHandleExtMsgOutbound is the Huma-typed handler for POST /v0/extmsg/outbound.
 func (s *Server) humaHandleExtMsgOutbound(ctx context.Context, input *ExtMsgOutboundInput) (*ExtMsgOutboundOutput, error) {
 	svc, err := s.humaExtmsgServices()
@@ -211,12 +315,14 @@ func (s *Server) humaHandleExtMsgOutbound(ctx context.Context, input *ExtMsgOutb
 		return nil, err
 	}
 
+	started := time.Now()
 	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "api"}
 	deps := extmsg.OutboundDeps{
 		Services:               *svc,
 		Registry:               reg,
 		EmitEvent:              s.extmsgEmitEvent(),
 		ResolveSessionSelector: s.extmsgResolveSessionSelector(),
+		PrePublishTimeout:      s.extmsgOutboundPrePublishTimeout,
 	}
 
 	result, err := extmsg.HandleOutbound(ctx, deps, caller, extmsg.OutboundRequest{
@@ -227,7 +333,20 @@ func (s *Server) humaHandleExtMsgOutbound(ctx context.Context, input *ExtMsgOutb
 		IdempotencyKey:   input.Body.IdempotencyKey,
 	})
 	if err != nil {
-		return nil, apierr.ValidationFailed.Msg(err.Error())
+		elapsed := time.Since(started)
+		step, apiErr := classifyExtMsgOutboundError(err)
+		log.Printf("extmsg: outbound failed step=%s status=%d elapsed=%s conversation=%s/%s: %v",
+			step, apiErr.Status, elapsed.Round(time.Millisecond),
+			input.Body.Conversation.Provider, input.Body.Conversation.ConversationID, err)
+		return nil, apiErr
+	}
+	if result != nil && len(result.PostPublishErrors) > 0 {
+		elapsed := time.Since(started)
+		for _, stepErr := range result.PostPublishErrors {
+			log.Printf("extmsg: outbound post-publish warning step=%s elapsed=%s conversation=%s/%s: %v",
+				stepErr.Step, elapsed.Round(time.Millisecond),
+				input.Body.Conversation.Provider, input.Body.Conversation.ConversationID, stepErr)
+		}
 	}
 	if result != nil && result.Receipt.Delivered {
 		notifyConversation := input.Body.Conversation
