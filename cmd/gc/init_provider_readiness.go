@@ -16,6 +16,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/deps"
 	"github.com/gastownhall/gascity/internal/doltversion"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
@@ -570,7 +571,7 @@ var initRunDoltConfigGet = func(key string) (string, error) {
 	return value, nil
 }
 
-// initRunVersion runs "<binary> version" and returns the first line.
+// initRunVersion runs "<binary> version" and returns stdout.
 // Tests can override this.
 var initRunVersion = func(binary string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), initRunVersionTimeout)
@@ -583,8 +584,7 @@ var initRunVersion = func(binary string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	line := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
-	return line, nil
+	return string(out), nil
 }
 
 // Minimum versions for beads-provider binaries.
@@ -885,12 +885,12 @@ func initConfigForBdTooling(cityPath string) (*config.City, bool) {
 }
 
 func depMeetsMinVersion(binary, minVersion string) (string, bool) {
-	line, err := initRunVersion(binary)
+	out, err := initRunVersion(binary)
 	if err != nil {
 		return "", true
 	}
 	if binary == "dolt" {
-		info, err := doltversion.CheckFinalMinimum(line, minVersion)
+		info, err := doltversion.CheckFinalMinimum(out, minVersion)
 		if errors.Is(err, doltversion.ErrPreRelease) || errors.Is(err, doltversion.ErrBelowMinimum) {
 			return info.Raw, false
 		}
@@ -899,21 +899,12 @@ func depMeetsMinVersion(binary, minVersion string) (string, bool) {
 		}
 		return info.Raw, true
 	}
-	ver := parseDepVersionLine(line)
-	if ver == "" {
+	version, err := deps.CommandVersion(binary, out)
+	if err != nil {
 		return "", true
 	}
+	ver := version.Original()
 	return ver, compareVersions(ver, minVersion) >= 0
-}
-
-func parseDepVersionLine(line string) string {
-	// Patterns: "dolt version 1.86.1", "bd version 1.0.0 (3ac028bf: ...)"
-	for _, field := range strings.Fields(line) {
-		if len(field) > 0 && field[0] >= '0' && field[0] <= '9' && strings.Contains(field, ".") {
-			return field
-		}
-	}
-	return ""
 }
 
 // compareVersions compares two dot-separated version strings.

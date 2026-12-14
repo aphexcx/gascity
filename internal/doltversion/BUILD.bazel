@@ -5,6 +5,7 @@ go_library(
     srcs = ["doltversion.go"],
     importpath = "github.com/gastownhall/gascity/internal/doltversion",
     visibility = ["//:__subpackages__"],
+    deps = ["//internal/deps"],
 )
 
 go_test(

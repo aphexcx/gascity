@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -4157,6 +4158,22 @@ func TestDoltVersionCheck_OK(t *testing.T) {
 	}
 	if !strings.Contains(r.Message, "2.1.1") {
 		t.Errorf("message = %q, want version in message", r.Message)
+	}
+}
+
+func TestDoltVersionCheckReadsOnlyStdout(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("fixture requires /bin/sh")
+	}
+	binDir := t.TempDir()
+	script := "#!/bin/sh\nprintf 'dolt version 0.1.0\\n' >&2\nprintf 'dolt version 2.7.7\\n'\n"
+	if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	result := NewDoltVersionCheck().Run(&CheckContext{})
+	if result.Status != StatusOK || !strings.Contains(result.Message, "2.7.7") {
+		t.Fatalf("status = %v, message = %q; want OK for 2.7.7", result.Status, result.Message)
 	}
 }
 

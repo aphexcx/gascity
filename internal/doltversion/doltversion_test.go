@@ -25,6 +25,19 @@ func TestParse(t *testing.T) {
 			wantPatch: 2,
 		},
 		{
+			name:      "log before and after version",
+			input:     "time=\"2025-01-02T03:04:05Z\" level=info\ndolt version 2.7.7\nlog complete",
+			wantRaw:   "2.7.7",
+			wantMajor: 2,
+			wantMinor: 7,
+			wantPatch: 7,
+		},
+		{
+			name:    "log mentions a version without reporting one",
+			input:   "2.7.7 expected from cache\nwarn: dolt version 1.0.0 was cached",
+			wantErr: true,
+		},
+		{
 			name:      "build metadata",
 			input:     "dolt version 1.86.2+build-5",
 			wantRaw:   "1.86.2",

@@ -2,9 +2,31 @@
 package deps
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/Masterminds/semver/v3"
 )
+
+// CommandVersion parses a bare semantic version or a "<command> version X.Y.Z"
+// banner. Diagnostics may surround the banner in command output.
+func CommandVersion(command, output string) (*semver.Version, error) {
+	output = strings.TrimSpace(output)
+	if version, err := semver.StrictNewVersion(strings.TrimPrefix(output, "v")); err == nil {
+		return version, nil
+	}
+	for line := range strings.Lines(output) {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || !strings.EqualFold(fields[0], command) || !strings.EqualFold(fields[1], "version") {
+			continue
+		}
+		if version, err := semver.StrictNewVersion(strings.TrimPrefix(fields[2], "v")); err == nil {
+			return version, nil
+		}
+	}
+	return nil, fmt.Errorf("no semantic version in %s version output", command)
+}
 
 // CompareVersions compares two semver strings.
 // Returns -1 if a < b, 0 if a == b, 1 if a > b.
