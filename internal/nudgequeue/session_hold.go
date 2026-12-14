@@ -9,6 +9,19 @@ import (
 	"time"
 )
 
+type holdState struct {
+	SessionHolds  map[string]*SessionHold `json:"session_holds,omitempty"`
+	HoldHistory   []HeldDelivery          `json:"hold_history,omitempty"`
+	ReleasedHolds []releasedHold          `json:"released_holds,omitempty"`
+}
+
+type releasedHold struct {
+	SessionID  string    `json:"session_id"`
+	Since      time.Time `json:"since"`
+	Reason     string    `json:"reason"`
+	ReleasedAt time.Time `json:"released_at"`
+}
+
 // SessionHold owns arrivals in queue-lock order. Its pending items are outside
 // normal retries, draft recovery, expiry, and dead-letter maintenance.
 type SessionHold struct {
@@ -21,13 +34,14 @@ type SessionHold struct {
 
 // HeldDelivery retains the original payload and attribution after disposition.
 type HeldDelivery struct {
-	SessionID string    `json:"session_id"`
-	Source    string    `json:"source"`
-	Key       string    `json:"key,omitempty"`
-	Message   string    `json:"message"`
-	CreatedAt time.Time `json:"created_at"`
-	Outcome   string    `json:"outcome,omitempty"`
-	Reason    string    `json:"reason,omitempty"`
+	SessionID      string    `json:"session_id"`
+	Source         string    `json:"source"`
+	Key            string    `json:"key,omitempty"`
+	Message        string    `json:"message"`
+	CreatedAt      time.Time `json:"created_at"`
+	Outcome        string    `json:"outcome,omitempty"`
+	Reason         string    `json:"reason,omitempty"`
+	PossibleRepeat bool      `json:"possible_repeat,omitempty"`
 }
 
 // SetSessionHold stops delivery, preserving an existing hold's start and queue.
@@ -58,7 +72,8 @@ func HoldDelivery(cityPath string, item HeldDelivery) (bool, error) {
 	}
 	// The snapshot is atomically replaced. Avoid locking and rewriting the
 	// city queue on the normal live path. Recheck under lock before appending.
-	state, err := LoadState(cityPath)
+	var state holdState
+	_, err := loadHolds(cityPath, &state)
 	if err != nil || state.SessionHolds[item.SessionID] == nil {
 		return false, err
 	}
@@ -81,9 +96,13 @@ type ReplayTurn struct {
 	ID      string
 }
 
+// ErrReplayLanded marks an error after a full paste. The release must stop,
+// but the payload is already in the session and must not be sent again.
+var ErrReplayLanded = errors.New("replay payload was pasted")
+
 // ReleaseSessionHold replays one snapshot, including at most 49 payloads
-// after the header. send must wait for the turn to finish. No queue lock is
-// held during a turn. A failed turn and all later arrivals remain pending.
+// after the header. send waits for the turn to finish without the queue lock
+// and wraps ErrReplayLanded if a later step fails after a full paste.
 func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(ReplayTurn) error) error {
 	token := rand.Text()
 	var snapshot *SessionHold
@@ -106,24 +125,26 @@ func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(Rep
 	turn := ReplayTurn{Header: true, Message: header, ID: token}
 	for {
 		sendErr := send(turn)
-		// Commit the answered turn and the adjacent entries the header
-		// accounted for. Never advance past an unanswered turn.
 		n := 0
+		if !turn.Header && (sendErr == nil || errors.Is(sendErr, ErrReplayLanded)) {
+			n++
+		}
+		// Only an answered turn advances past adjacent listed entries.
 		if sendErr == nil {
-			if !turn.Header {
-				n++
-			}
 			for n < len(plan) && plan[n].Outcome == "listed" {
 				n++
 			}
 		}
 		done := sendErr != nil || n == len(plan)
-		err = checkpointRelease(cityPath, sessionID, token, plan[:n], done, sendErr == nil)
+		err = checkpointRelease(cityPath, sessionID, token, plan, n, sendErr == nil)
 		if err != nil || done {
 			return errors.Join(sendErr, err)
 		}
 		plan = plan[n:]
 		turn = ReplayTurn{Message: plan[0].Message, ID: rand.Text()}
+		if plan[0].PossibleRepeat {
+			turn.Message = "[possible repeat: previous replay checkpoint incomplete] " + turn.Message
+		}
 	}
 }
 
@@ -131,22 +152,32 @@ func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(Rep
 // from the last committed prefix, without a lock spanning runtime calls.
 const releaseLease = 15 * time.Minute
 
-func checkpointRelease(cityPath, id, token string, completed []HeldDelivery, done, answered bool) error {
+func checkpointRelease(cityPath, id, token string, plan []HeldDelivery, completed int, answered bool) error {
 	return WithState(cityPath, func(state *State) error {
 		h := state.SessionHolds[id]
 		if h == nil || h.ReleaseID != token {
 			return errors.New("session release superseded")
 		}
-		if len(completed) > len(h.Pending) {
+		if len(plan) > len(h.Pending) {
 			return errors.New("session hold lost its pending prefix")
 		}
-		state.HoldHistory = append(state.HoldHistory, completed...)
-		h.Pending = h.Pending[len(completed):]
+		state.HoldHistory = append(state.HoldHistory, plan[:completed]...)
+		h.Pending = h.Pending[completed:]
+		if completed < len(plan) {
+			// Mark the next paste before leaving the lock. If its checkpoint
+			// cannot be written, a retry must disclose the uncertainty. A
+			// failed attempt restores the marker from before this release.
+			h.Pending[0].PossibleRepeat = answered || plan[completed].PossibleRepeat
+		}
 		h.LeaseUntil = time.Now().Add(releaseLease)
-		if done {
+		if !answered || completed == len(plan) {
 			h.ReleaseID, h.LeaseUntil = "", time.Time{}
 			if answered && len(h.Pending) == 0 {
-				resumeExpiry(state, id, h.Since, time.Now())
+				now := time.Now().UTC()
+				resumeExpiry(state, id, h.Since, now)
+				state.ReleasedHolds = append(state.ReleasedHolds, releasedHold{
+					SessionID: id, Since: h.Since, Reason: h.Reason, ReleasedAt: now,
+				})
 				delete(state.SessionHolds, id)
 			}
 		}

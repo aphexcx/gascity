@@ -2,6 +2,7 @@
 package nudgequeue
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -153,17 +154,16 @@ func (item Item) DraftHoldKey() string {
 	return item.Agent
 }
 
-// State is the persisted nudge queue snapshot.
+// State combines the queue and its separately persisted session holds.
 type State struct {
-	SessionHolds          map[string]*SessionHold `json:"session_holds,omitempty"`
-	HoldHistory           []HeldDelivery          `json:"hold_history,omitempty"`
-	DraftHolds            map[string]DraftHold    `json:"draft_holds,omitempty"`
-	Pending               []Item                  `json:"pending,omitempty"`
-	InFlight              []Item                  `json:"in_flight,omitempty"`
-	Dead                  []Item                  `json:"dead,omitempty"`
-	Tombstones            []Tombstone             `json:"tombstones,omitempty"`
-	ReservationReleases   []ReservationRelease    `json:"reservation_releases,omitempty"`
-	ReservationGeneration uint64                  `json:"reservation_generation,omitempty"`
+	holdState             `json:"-"`
+	DraftHolds            map[string]DraftHold `json:"draft_holds,omitempty"`
+	Pending               []Item               `json:"pending,omitempty"`
+	InFlight              []Item               `json:"in_flight,omitempty"`
+	Dead                  []Item               `json:"dead,omitempty"`
+	Tombstones            []Tombstone          `json:"tombstones,omitempty"`
+	ReservationReleases   []ReservationRelease `json:"reservation_releases,omitempty"`
+	ReservationGeneration uint64               `json:"reservation_generation,omitempty"`
 
 	// DispatchSkips counts, by reason, how many times the supervisor
 	// dispatch tick's per-session loop has silently skipped a target
@@ -448,7 +448,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	}
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
 
-	state, err := LoadState(cityPath)
+	state, previousHolds, err := loadState(cityPath)
 	if err != nil {
 		return err
 	}
@@ -482,11 +482,42 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), append(data, '\n'), 0o644); err != nil {
 		return fmt.Errorf("write nudge queue: %w", err)
 	}
+	// Persist any expiry changes before lifting a hold. A failed hold
+	// write leaves the previous pending prefix and its replay marker intact.
+	if previousHolds == nil && len(state.SessionHolds)+len(state.HoldHistory)+len(state.ReleasedHolds) == 0 {
+		return nil
+	}
+	holds, err := json.Marshal(state.holdState)
+	if err != nil {
+		return fmt.Errorf("marshal session holds: %w", err)
+	}
+	if !bytes.Equal(holds, previousHolds) {
+		if err := fsys.WriteFileAtomic(fsys.OSFS{}, holdPath(cityPath), holds, 0o600); err != nil {
+			return fmt.Errorf("write session holds: %w", err)
+		}
+	}
 	return nil
 }
 
-// LoadState reads the persisted queue state from disk.
+// LoadState reads both snapshots without taking the writer lock.
 func LoadState(cityPath string) (State, error) {
+	state, _, err := loadState(cityPath)
+	return state, err
+}
+
+func loadState(cityPath string) (State, []byte, error) {
+	state, err := loadQueue(cityPath)
+	if err != nil {
+		return State{}, nil, err
+	}
+	data, err := loadHolds(cityPath, &state.holdState)
+	if err != nil {
+		return State{}, nil, err
+	}
+	return state, data, nil
+}
+
+func loadQueue(cityPath string) (State, error) {
 	data, err := os.ReadFile(StatePath(cityPath))
 	if errors.Is(err, os.ErrNotExist) {
 		return State{}, nil
@@ -520,6 +551,26 @@ func LoadState(cityPath string) (State, error) {
 // StatePath returns the persisted queue state path for a city.
 func StatePath(cityPath string) string {
 	return citylayout.RuntimePath(cityPath, "nudges", "state.json")
+}
+
+// Older queue writers replace state.json with only the fields they know.
+// Keep holds, delivery outcomes and completed holds together across upgrades.
+func holdPath(cityPath string) string {
+	return citylayout.RuntimePath(cityPath, "nudges", "holds.json")
+}
+
+func loadHolds(cityPath string, state *holdState) ([]byte, error) {
+	data, err := os.ReadFile(holdPath(cityPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read session holds: %w", err)
+	}
+	if err := json.Unmarshal(data, state); err != nil {
+		return nil, fmt.Errorf("parse session holds: %w", err)
+	}
+	return data, nil
 }
 
 // LockPath returns the queue state lock path for a city.

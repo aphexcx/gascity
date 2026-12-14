@@ -127,17 +127,24 @@ func sendHoldTurn(ctx context.Context, name string, waiter runtime.IdleWaitProvi
 	result, err := handle.Nudge(ctx, worker.NudgeRequest{
 		Text: turn.Message, DeliveryID: turn.ID, Wake: worker.NudgeWakeLiveOnly, Source: "session-hold",
 	})
-	if err != nil {
-		return fmt.Errorf("sending replay turn: %w", err)
-	}
-	if err := result.UnconfirmedSubmitError(name); err != nil {
+	landed := result.Landed() && !result.Queued && (result.Bytes == 0 || result.Bytes >= len(turn.Message))
+	turnError := func(err error) error {
+		if landed && !turn.Header {
+			return fmt.Errorf("%w: %w", nudgequeue.ErrReplayLanded, err)
+		}
 		return err
 	}
-	if !result.Landed() || result.Queued || result.Bytes > 0 && result.Bytes < len(turn.Message) {
+	if err != nil {
+		return turnError(fmt.Errorf("sending replay turn: %w", err))
+	}
+	if err := result.UnconfirmedSubmitError(name); err != nil {
+		return turnError(err)
+	}
+	if !landed {
 		return errors.New("replay turn was not fully delivered")
 	}
 	if err := waiter.WaitForIdle(ctx, name, 10*time.Minute); err != nil {
-		return fmt.Errorf("waiting for replay turn to finish: %w", err)
+		return turnError(fmt.Errorf("waiting for replay turn to finish: %w", err))
 	}
 	if turn.Header {
 		transcript, err := handle.Transcript(ctx, worker.TranscriptRequest{})

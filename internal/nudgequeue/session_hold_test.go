@@ -1,8 +1,12 @@
 package nudgequeue
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -74,6 +78,133 @@ func TestSessionHoldPersistsAndOrdersDeliveries(t *testing.T) {
 	state = heldState(t, dir)
 	if state.SessionHolds["target"] != nil || len(state.HoldHistory) != 3 {
 		t.Fatalf("after release: %+v", state)
+	}
+}
+
+func TestSessionHoldSurvivesOlderQueueWriter(t *testing.T) {
+	dir, now := t.TempDir(), time.Now().UTC()
+	for _, id := range []string{"released", "paused", "other"} {
+		if err := SetSessionHold(dir, id, "maintenance", now); err != nil {
+			t.Fatal(err)
+		}
+		for _, text := range []string{"one", "two"} {
+			item := HeldDelivery{SessionID: id, Source: "chat", Message: text, Key: text, CreatedAt: now}
+			if held, err := HoldDelivery(dir, item); !held || err != nil {
+				t.Fatalf("hold %q: %t, %v", text, held, err)
+			}
+		}
+	}
+	if err := ReleaseSessionHold(dir, "released", now, func(ReplayTurn) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := WithState(dir, func(s *State) error {
+		s.Pending = []Item{{ID: "ordinary"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := heldState(t, dir)
+	if len(before.SessionHolds) != 2 || len(before.HoldHistory) != 2 {
+		t.Fatalf("before rewrite: %+v", before)
+	}
+	// An older writer round-trips only the queue fields it knows.
+	data, err := os.ReadFile(StatePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queue struct {
+		Pending []Item `json:"pending"`
+	}
+	if err := json.Unmarshal(data, &queue); err != nil {
+		t.Fatal(err)
+	}
+	queue.Pending = append(queue.Pending, Item{ID: "added"})
+	updated, err := json.Marshal(queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(StatePath(dir), updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	after := heldState(t, dir)
+	if len(after.Pending) != 2 || !reflect.DeepEqual(before.SessionHolds, after.SessionHolds) || !reflect.DeepEqual(before.HoldHistory, after.HoldHistory) {
+		t.Errorf("queue rewrite changed held deliveries: %+v", after)
+	}
+	if strings.Contains(string(data), "session_holds") || strings.Contains(string(data), "hold_history") {
+		t.Error("queue file contains hold data")
+	}
+	records, err := os.ReadFile(filepath.Join(filepath.Dir(StatePath(dir)), "holds.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var history struct {
+		Released []struct {
+			SessionID  string    `json:"session_id"`
+			Since      time.Time `json:"since"`
+			Reason     string    `json:"reason"`
+			ReleasedAt time.Time `json:"released_at"`
+		} `json:"released_holds"`
+	}
+	if err := json.Unmarshal(records, &history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history.Released) != 1 {
+		t.Fatalf("hold history = %+v", history.Released)
+	}
+	record := history.Released[0]
+	if record.SessionID != "released" || !record.Since.Equal(now) || record.Reason != "maintenance" || record.ReleasedAt.Before(now) || record.ReleasedAt.After(time.Now()) {
+		t.Fatalf("released hold = %+v", record)
+	}
+}
+
+func TestSessionHoldReplayAfterCheckpointFailure(t *testing.T) {
+	dir, now := t.TempDir(), time.Now().UTC()
+	if err := SetSessionHold(dir, "target", "paused", now); err != nil {
+		t.Fatal(err)
+	}
+	item := HeldDelivery{SessionID: "target", Source: "chat", Message: "payload", CreatedAt: now}
+	if held, err := HoldDelivery(dir, item); !held || err != nil {
+		t.Fatalf("hold: %t, %v", held, err)
+	}
+	// Make the lock unavailable only after the payload has been sent.
+	lock := LockPath(dir)
+	err := ReleaseSessionHold(dir, "target", now, func(turn ReplayTurn) error {
+		if !turn.Header {
+			if err := os.Rename(lock, lock+".saved"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(lock, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("checkpoint failure was not reported")
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(lock+".saved", lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := WithState(dir, func(s *State) error {
+		s.SessionHolds["target"].LeaseUntil = now.Add(-time.Hour)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReleaseSessionHold(dir, "target", now, func(turn ReplayTurn) error {
+		if !turn.Header && (!strings.Contains(turn.Message, "possible repeat") || !strings.Contains(turn.Message, item.Message)) {
+			t.Errorf("unmarked retry after failed checkpoint: %q", turn.Message)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state := heldState(t, dir)
+	if len(state.HoldHistory) != 1 || state.HoldHistory[0].Message != item.Message {
+		t.Fatalf("original payload missing: %+v", state.HoldHistory)
 	}
 }
 
