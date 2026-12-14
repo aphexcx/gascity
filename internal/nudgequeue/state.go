@@ -155,13 +155,15 @@ func (item Item) DraftHoldKey() string {
 
 // State is the persisted nudge queue snapshot.
 type State struct {
-	DraftHolds            map[string]DraftHold `json:"draft_holds,omitempty"`
-	Pending               []Item               `json:"pending,omitempty"`
-	InFlight              []Item               `json:"in_flight,omitempty"`
-	Dead                  []Item               `json:"dead,omitempty"`
-	Tombstones            []Tombstone          `json:"tombstones,omitempty"`
-	ReservationReleases   []ReservationRelease `json:"reservation_releases,omitempty"`
-	ReservationGeneration uint64               `json:"reservation_generation,omitempty"`
+	SessionHolds          map[string]*SessionHold `json:"session_holds,omitempty"`
+	HoldHistory           []HeldDelivery          `json:"hold_history,omitempty"`
+	DraftHolds            map[string]DraftHold    `json:"draft_holds,omitempty"`
+	Pending               []Item                  `json:"pending,omitempty"`
+	InFlight              []Item                  `json:"in_flight,omitempty"`
+	Dead                  []Item                  `json:"dead,omitempty"`
+	Tombstones            []Tombstone             `json:"tombstones,omitempty"`
+	ReservationReleases   []ReservationRelease    `json:"reservation_releases,omitempty"`
+	ReservationGeneration uint64                  `json:"reservation_generation,omitempty"`
 
 	// DispatchSkips counts, by reason, how many times the supervisor
 	// dispatch tick's per-session loop has silently skipped a target
@@ -304,6 +306,11 @@ func SortState(state *State) {
 // fresh arrivals from changing its formatted payload. An in-flight batch or a
 // retry still in backoff holds later items without spending their attempts.
 func ClaimDueBatch(state *State, now time.Time, lease time.Duration, match func(Item) bool) []Item {
+	for _, item := range state.Pending {
+		if state.SessionHolds[item.SessionID] != nil && match(item) {
+			return nil
+		}
+	}
 	for _, item := range state.InFlight {
 		if match(item) {
 			return nil

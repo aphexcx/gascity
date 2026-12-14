@@ -4,6 +4,7 @@ go_library(
     name = "nudgequeue",
     srcs = [
         "replay.go",
+        "session_hold.go",
         "state.go",
         "store.go",
         "waits.go",
@@ -23,6 +24,7 @@ go_test(
     srcs = [
         "first_attempt_test.go",
         "replay_test.go",
+        "session_hold_test.go",
         "state_test.go",
         "store_test.go",
         "testenv_import_test.go",

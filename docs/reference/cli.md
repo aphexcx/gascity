@@ -4459,6 +4459,7 @@ gc session
 |------------|-------------|
 | [gc session attach](#gc-session-attach) | Attach to (or resume) a chat session |
 | [gc session close](#gc-session-close) | Close a session permanently |
+| [gc session hold](#gc-session-hold) | Hold, inspect, or replay a session's incoming deliveries |
 | [gc session kill](#gc-session-kill) | Force-kill session runtime (reconciler restarts) |
 | [gc session list](#gc-session-list) | List chat sessions |
 | [gc session logs](#gc-session-logs) | Show session logs for a session |
@@ -4502,6 +4503,28 @@ gc session close <session-id-or-alias> [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--json` | bool |  | emit JSONL |
+
+## gc session hold
+
+With --reason, keep nudges, routed orders and incoming chat in the
+durable queue without waking or suspending the session. With no flag, show
+the reason, start time and pending count. Repeating --reason keeps the queue.
+
+--release waits for an idle session and an answered summary turn, then sends
+one message at a time in arrival order, waiting for idle between turns.
+The 50-turn limit includes the summary. It lists older (over 48h), superseded
+and excess items by source and count. Their payloads stay in the queue record.
+On failure the remaining messages stay held. Arrivals during replay wait for
+the next --release. Releasing an unheld session has no effect.
+
+```
+gc session hold <id-or-alias> [--reason text | --release] [flags]
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--reason` | string |  | Set a delivery hold with this reason |
+| `--release` | bool |  | Replay the held snapshot and resume live delivery if empty |
 
 ## gc session kill
 
@@ -4632,8 +4655,10 @@ gc session nudge <id-or-alias> <message...> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--dedupe-key` | string |  | Keep only the latest nudge with this key in a session hold replay |
 | `--delivery` | string | `wait-idle` | delivery mode: immediate, wait-idle, or queue |
 | `--json` | bool |  | JSON output |
+| `--order-key` | string |  | Identify a routed order for session hold replay |
 
 ## gc session peek
 
