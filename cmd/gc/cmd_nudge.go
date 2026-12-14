@@ -141,7 +141,6 @@ type queuedNudge = nudgequeue.Item
 type nudgeQueueState = nudgequeue.State
 
 type nudgeTarget struct {
-	sessionInfo       *session.Info
 	holdSource        string
 	holdKey           string
 	cityPath          string
@@ -1847,36 +1846,46 @@ func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore 
 }
 
 func resolveNudgeTarget(identifier string, warningWriter ...io.Writer) (nudgeTarget, error) {
+	target, _, err := resolveNudgeTargetAndSession(identifier, warningWriter...)
+	return target, err
+}
+
+func resolveNudgeTargetAndSession(identifier string, warningWriter ...io.Writer) (nudgeTarget, session.Info, error) {
 	cityPath, err := resolveCity()
 	if err != nil {
-		return nudgeTarget{}, err
+		return nudgeTarget{}, session.Info{}, err
 	}
 	cfg, err := loadCityConfig(cityPath, warningWriter...)
 	if err != nil {
-		return nudgeTarget{}, err
+		return nudgeTarget{}, session.Info{}, err
 	}
 	store := openNudgeBeadStore(cityPath)
 	if store.Store == nil {
-		return nudgeTarget{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
+		return nudgeTarget{}, session.Info{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
 	}
-	return resolveNudgeTargetInCity(cityPath, cfg, cliSessionStore(store.Store, cfg, cityPath), identifier, nil)
+	return resolveNudgeTargetAndSessionInCity(cityPath, cfg, cliSessionStore(store.Store, cfg, cityPath), identifier, nil)
 }
 
 func resolveNudgeTargetInCity(cityPath string, cfg *config.City, sessStore beads.Store, identifier string, sp runtime.Provider) (nudgeTarget, error) {
+	target, _, err := resolveNudgeTargetAndSessionInCity(cityPath, cfg, sessStore, identifier, sp)
+	return target, err
+}
+
+func resolveNudgeTargetAndSessionInCity(cityPath string, cfg *config.City, sessStore beads.Store, identifier string, sp runtime.Provider) (nudgeTarget, session.Info, error) {
 	if sessStore != nil {
 		sessionID, err := resolveSessionIDWithOptions(cityPath, cfg, sessStore, identifier, namedSessionResolveOptions{materialize: true, provider: sp})
 		if err == nil {
 			info, getErr := sessionFrontDoor(sessStore).Get(sessionID)
 			if getErr != nil {
-				return nudgeTarget{}, getErr
+				return nudgeTarget{}, session.Info{}, getErr
 			}
-			return resolveNudgeTargetFromSessionInfo(cityPath, cfg, info), nil
+			return resolveNudgeTargetFromSessionInfo(cityPath, cfg, info), info, nil
 		}
 		if !errors.Is(err, session.ErrSessionNotFound) {
-			return nudgeTarget{}, err
+			return nudgeTarget{}, session.Info{}, err
 		}
 	}
-	return nudgeTarget{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
+	return nudgeTarget{}, session.Info{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
 }
 
 // nudgeTargetFields carries the pre-extracted session attributes buildNudgeTarget
@@ -1905,7 +1914,7 @@ func resolveNudgeTargetFromSessionInfo(cityPath string, cfg *config.City, i sess
 	if sessionName == "" {
 		sessionName = sessionNameFromBeadID(i.ID)
 	}
-	target := buildNudgeTarget(cityPath, cfg, nudgeTargetFields{
+	return buildNudgeTarget(cityPath, cfg, nudgeTargetFields{
 		sessionID:         i.ID,
 		sessionName:       sessionName,
 		alias:             strings.TrimSpace(i.Alias),
@@ -1917,8 +1926,6 @@ func resolveNudgeTargetFromSessionInfo(cityPath string, cfg *config.City, i sess
 		provider:          strings.TrimSpace(i.Provider),
 		continuationEpoch: strings.TrimSpace(i.ContinuationEpoch),
 	})
-	target.sessionInfo = &i
-	return target
 }
 
 func buildNudgeTarget(cityPath string, cfg *config.City, f nudgeTargetFields) nudgeTarget {
