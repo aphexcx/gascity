@@ -79,6 +79,7 @@ var canonicalProviderCalls = map[string]int{
 	"cmd_session.go:doSessionListFallback:newSessionProviderFromContext:forward-to-withSessionProviderConstructionContext":                     1,
 	"cmd_session.go:doSessionListFallback:withSessionProviderConstructionContext:bind-error":                                                   1,
 	"cmd_session.go:doSessionPeekFallback:newSessionProvider:bind-error":                                                                       1,
+	"cmd_session_hold.go:releaseSessionHold:newSessionProvider:bind-error":                                                                     1,
 	"cmd_session_reset.go:cmdSessionReset:newSessionProvider:bind-error":                                                                       1,
 	"cmd_sling.go:cmdSlingWithImplicitPolicy:newSessionProvider:bind-error":                                                                    1,
 	"cmd_start.go:doStartStandalone:newSessionProviderForCity:bind-error":                                                                      1,
