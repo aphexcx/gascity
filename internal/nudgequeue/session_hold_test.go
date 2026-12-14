@@ -107,25 +107,7 @@ func TestSessionHoldSurvivesOlderQueueWriter(t *testing.T) {
 	if len(before.SessionHolds) != 2 || len(before.HoldHistory) != 2 {
 		t.Fatalf("before rewrite: %+v", before)
 	}
-	// An older writer round-trips only the queue fields it knows.
-	data, err := os.ReadFile(StatePath(dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var queue struct {
-		Pending []Item `json:"pending"`
-	}
-	if err := json.Unmarshal(data, &queue); err != nil {
-		t.Fatal(err)
-	}
-	queue.Pending = append(queue.Pending, Item{ID: "added"})
-	updated, err := json.Marshal(queue)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(StatePath(dir), updated, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	data := rewriteQueueAsOlderWriter(t, dir)
 	after := heldState(t, dir)
 	if len(after.Pending) != 2 || !reflect.DeepEqual(before.SessionHolds, after.SessionHolds) || !reflect.DeepEqual(before.HoldHistory, after.HoldHistory) {
 		t.Errorf("queue rewrite changed held deliveries: %+v", after)
@@ -155,6 +137,30 @@ func TestSessionHoldSurvivesOlderQueueWriter(t *testing.T) {
 	if record.SessionID != "released" || !record.Since.Equal(now) || record.Reason != "maintenance" || record.ReleasedAt.Before(now) || record.ReleasedAt.After(time.Now()) {
 		t.Fatalf("released hold = %+v", record)
 	}
+}
+
+// An older writer round-trips only the queue fields it knows.
+func rewriteQueueAsOlderWriter(t *testing.T, dir string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(StatePath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queue struct {
+		Pending []Item `json:"pending"`
+	}
+	if err := json.Unmarshal(data, &queue); err != nil {
+		t.Fatal(err)
+	}
+	queue.Pending = append(queue.Pending, Item{ID: "added"})
+	updated, err := json.Marshal(queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(StatePath(dir), updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 func TestSessionHoldReplayAfterCheckpointFailure(t *testing.T) {

@@ -32,13 +32,18 @@ the next --release. Releasing an unheld session has no effect.`,
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeSessionIDs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			target, err := resolveNudgeTarget(args[0], stderr)
+			target, info, err := resolveNudgeTargetAndSession(args[0], stderr)
 			if err == nil {
 				switch {
 				case release:
 					err = releaseSessionHold(cmd.Context(), target)
 				case cmd.Flags().Changed("reason"):
-					err = nudgequeue.SetSessionHold(target.cityPath, target.sessionID, reason, time.Now())
+					paths := worker.MergeSearchPaths(target.cfg.Daemon.ObservePaths)
+					cutoff, readErr := worker.HoldRecoveryCutoff(info, paths)
+					if readErr != nil {
+						fmt.Fprintf(stderr, "gc session hold: transcript unavailable, skipping recovery: %v\n", readErr) //nolint:errcheck
+					}
+					err = nudgequeue.SetSessionHoldWithRecovery(target.cityPath, target.sessionID, reason, time.Now(), cutoff)
 				}
 			}
 			if err == nil {
