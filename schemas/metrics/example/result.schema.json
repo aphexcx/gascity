@@ -224,7 +224,8 @@
               "extmsg-bindings",
               "mail-notify",
               "dispatch-status",
-              "dispatch-tick"
+              "dispatch-tick",
+              "session-hold"
             ]
           },
           "event_id": {

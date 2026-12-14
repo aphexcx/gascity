@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "next_id": 215,
+  "next_id": 216,
   "permanent_ids": [
     {
       "name": "help",
@@ -3752,6 +3752,21 @@
       "classification": "session-close",
       "owner": "immediate",
       "id": 141
+    },
+    {
+      "path": "gc session hold",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": false,
+      "effective_hidden": false,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
+      "recording_policy": "recordable",
+      "mode": "standard",
+      "notice_policy": "eligible",
+      "classification": "session-hold",
+      "owner": "immediate",
+      "id": 215
     },
     {
       "path": "gc session kill",
