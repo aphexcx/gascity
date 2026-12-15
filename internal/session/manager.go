@@ -2045,6 +2045,18 @@ func (m *Manager) Get(id string) (Info, error) {
 	return m.infoFromBead(b), nil
 }
 
+// RouteTransportForInfo resolves info's effective transport (including legacy
+// MCP metadata and live provider transport detection) and registers an ACP
+// route on the provider when needed. It makes no bead store calls.
+func (m *Manager) RouteTransportForInfo(info Info) string {
+	if info.Closed || strings.TrimSpace(info.SessionName) == "" {
+		return ""
+	}
+	transport, _ := m.transportForInfo(info)
+	_ = m.routeACPIfNeeded(info.Provider, transport, info.SessionName)
+	return transport
+}
+
 // ObserveRuntimeForInfo reports live provider state for a session whose Info
 // has already been loaded by the caller, avoiding a redundant store fetch.
 func (m *Manager) ObserveRuntimeForInfo(info Info, processNames []string) (RuntimeObservation, error) {

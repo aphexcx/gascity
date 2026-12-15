@@ -999,6 +999,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 
 	var missingSince time.Time
 	var lastFreeOS time.Time
+	lastObserveAt := clk.Now()
 	var idleTicksSinceObserve int
 	for {
 		// Each tick that observes a changed beads.json re-parses the whole-file
@@ -1011,32 +1012,46 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			lastFreeOS = now
 		}
 
-		// Drain any prior wake signal before inspecting the queue so a write
-		// racing with this check leaves a fresh signal in wakeCh instead of
-		// being missed across the next sleep.
+		// Drain any prior wake signal and capture the queue file signature
+		// before inspecting the queue so a write racing with this check leaves
+		// a fresh signal and/or stat delta instead of being missed across the
+		// next sleep.
 		drainNudgeWake(wakeCh)
+		stateSig := nudgeQueueFileSignature(statePath)
 
 		// Cheap gate, read before paying for the expensive observe/deliver
 		// pair: this target's queue state alone (no tmux/session probe, no
 		// store read) tells us whether there is anything to deliver this tick.
 		// When nothing is due, most ticks skip observation entirely -- but
-		// never for more than nudgePollIdleObserveEvery consecutive ticks (or
-		// one backed-off interval), so a poller whose session died while its
-		// queue sat empty still notices and exits instead of being immortalized
+		// never for longer than nudgePollIdleObserveEvery configured intervals
+		// of wall-clock time (or one backed-off interval), whatever queue
+		// notifications arrive, so a poller whose session died while its queue
+		// sat empty still notices and exits instead of being immortalized
 		// (ga-8x82f4).
 		now := clk.Now()
-		hasDue, nextDueIn, hasFutureDue := nudgePollQueueStatus(target, now)
+		if now.Before(lastObserveAt) {
+			lastObserveAt = now
+		}
+		hasDue, nextDueAt := nudgePollQueueStatus(target, now)
 		observeThisTick := hasDue
+		idleCadence := nudgePollIdleObserveCadence(interval, backoff.Current())
 		if !observeThisTick {
-			idleTicksSinceObserve++
-			if backoff.BackedOff() || idleTicksSinceObserve >= nudgePollIdleObserveEvery {
+			if now.Sub(lastObserveAt) >= idleCadence ||
+				idleTicksSinceObserve >= nudgePollIdleObserveEvery ||
+				(backoff.BackedOff() && idleTicksSinceObserve >= 1) {
 				observeThisTick = true
 			}
 		}
 		if !observeThisTick {
-			sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueIn, hasFutureDue)
-			if nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath) {
-				idleTicksSinceObserve--
+			sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, now)
+			if livenessRemaining := lastObserveAt.Add(idleCadence).Sub(now); livenessRemaining < sleepDur {
+				sleepDur = livenessRemaining
+			}
+			if sleepDur > 0 {
+				woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+				if !woke && sleepDur >= backoff.Current() {
+					idleTicksSinceObserve++
+				}
 			}
 			continue
 		}
@@ -1051,6 +1066,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		}
 		storeTimer.BeginTick()
 		obs, err := nudgeObserveTarget(target, observeStore, sp)
+		lastObserveAt = clk.Now()
 		if err != nil {
 			if saw, maxDur := storeTimer.EndTick(); saw {
 				backoff.RecordDuration(maxDur)
@@ -1062,16 +1078,19 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			// exiting here strands the queue until something re-launches a
 			// poller. Reuse the missing-session grace window; persistent
 			// failures still exit once it elapses or the queue drains.
-			now := clk.Now()
+			now := lastObserveAt
 			if shouldKeepNudgePollerAlive(target, missingSince, now) {
 				if missingSince.IsZero() {
 					missingSince = now
 				}
-				sleepDur := interval
-				if !hasDue {
-					sleepDur = nudgePollIdleSleepDuration(backoff.Current(), nextDueIn, hasFutureDue)
+				if hasDue {
+					nudgePollWaitFunc(interval, nil, 0, "", nudgeQueueFileSig{})
+				} else if sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, now); sleepDur > 0 {
+					woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+					if !woke && sleepDur >= backoff.Current() {
+						idleTicksSinceObserve++
+					}
 				}
-				nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath)
 				continue
 			}
 			return 1
@@ -1080,16 +1099,19 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			if saw, maxDur := storeTimer.EndTick(); saw {
 				backoff.RecordDuration(maxDur)
 			}
-			now := clk.Now()
+			now := lastObserveAt
 			if shouldKeepNudgePollerAlive(target, missingSince, now) {
 				if missingSince.IsZero() {
 					missingSince = now
 				}
-				sleepDur := interval
-				if !hasDue {
-					sleepDur = nudgePollIdleSleepDuration(backoff.Current(), nextDueIn, hasFutureDue)
+				if hasDue {
+					nudgePollWaitFunc(interval, nil, 0, "", nudgeQueueFileSig{})
+				} else if sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, now); sleepDur > 0 {
+					woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+					if !woke && sleepDur >= backoff.Current() {
+						idleTicksSinceObserve++
+					}
 				}
-				nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath)
 				continue
 			}
 			return 0
@@ -1101,9 +1123,14 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			}
 			// Observed from the runtime only to satisfy the idle-cadence
 			// liveness check above; the cheap gate already established there is
-			// nothing to deliver.
-			sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueIn, hasFutureDue)
-			nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath)
+			// nothing to deliver. Re-evaluate any future deadline against the
+			// post-observation clock so observation latency is not added on top.
+			if sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, lastObserveAt); sleepDur > 0 {
+				woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+				if !woke && sleepDur >= backoff.Current() {
+					idleTicksSinceObserve++
+				}
+			}
 			continue
 		}
 		delivered, pollErr := nudgePollDeliverQueued(target, timedStore, timedSessStore, sp, quiescence, obs)
@@ -1114,6 +1141,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", pollErr) //nolint:errcheck
 		}
 		if delivered {
+			lastObserveAt = clk.Now()
 			continue
 		}
 		// Mirror dispatchAllQueuedNudges' skip accounting (nudge_dispatcher.go),
@@ -1136,10 +1164,11 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 				fmt.Fprintf(stderr, "gc nudge poll: recording dispatch skip counter: %v\n", recErr) //nolint:errcheck
 			}
 		}
-		// Due work is still waiting (for example behind the quiescence gate):
-		// retry at the configured interval rather than the backed-off idle
-		// interval so due nudges are not delayed past one interval.
-		nudgePollWaitFunc(interval, wakeCh, interval, statePath)
+		// Due work was not delivered (for example behind the quiescence gate,
+		// a released claim, or a held/fenced item): wait one full configured
+		// interval without waking on queue notifications (including our own
+		// state.json write above) so delivery retries never spin.
+		nudgePollWaitFunc(interval, nil, 0, "", nudgeQueueFileSig{})
 	}
 }
 
@@ -1614,8 +1643,12 @@ func observeNudgeSessionInfo(target nudgeTarget, info session.Info, sp runtime.P
 			SessionName:      info.SessionName,
 		}, nil
 	}
-	if !info.Closed && info.SessionName != "" {
-		if target.sessionTransport() == "acp" || info.Transport == "acp" || info.TransportMetadata == "acp" {
+	if !info.Closed && strings.TrimSpace(info.SessionName) != "" {
+		var transport string
+		if factory, err := workerFactoryWithConfig("", nil, sp, target.cfg); err == nil {
+			transport = factory.RouteTransportForInfo(info)
+		}
+		if transport == "acp" || target.sessionTransport() == "acp" || info.Transport == "acp" {
 			if router, ok := sp.(interface{ RouteACP(string) }); ok {
 				router.RouteACP(info.SessionName)
 			}

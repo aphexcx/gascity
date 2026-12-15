@@ -294,6 +294,7 @@ func TestSessionList200SessionsFilterAndPageAvoidOffPageProbes(t *testing.T) {
 
 func TestSessionListBareModePreservesReadModelFieldsAndSkipsPeek(t *testing.T) {
 	fs, cityCount, rigCount, mayorSessionName := seedActiveSessionsForLoadTest(t, 5, true)
+	fs.sp.SetAttached(mayorSessionName, true)
 	h := newTestCityHandler(t, fs)
 
 	cityCount.reset()
@@ -321,6 +322,11 @@ func TestSessionListBareModePreservesReadModelFieldsAndSkipsPeek(t *testing.T) {
 	if got.Alias != "mayor" || got.Template != "mayor" || got.SessionName != mayorSessionName || got.State != "active" || got.ID == "" {
 		t.Fatalf("bare item missing read-model fields: %+v", got)
 	}
+	// Bare mode skips runtime probes, so required runtime booleans stay false
+	// (unobserved) even for a running, attached session; non-bare reports true.
+	if got.Running || got.Attached {
+		t.Fatalf("bare item unexpectedly reported runtime state: running=%v attached=%v", got.Running, got.Attached)
+	}
 	if got.LastOutput != "" || got.ActiveBead != "" {
 		t.Fatalf("bare item unexpectedly enriched: last_output=%q active_bead=%q", got.LastOutput, got.ActiveBead)
 	}
@@ -330,6 +336,23 @@ func TestSessionListBareModePreservesReadModelFieldsAndSkipsPeek(t *testing.T) {
 	if cityCount.lists.Load() != 0 || cityCount.gets.Load() != 0 || rigCount.lists.Load() != 0 {
 		t.Fatalf("warm-cache bare store calls: city_list=%d city_get=%d rig_list=%d, want 0/0/0",
 			cityCount.lists.Load(), cityCount.gets.Load(), rigCount.lists.Load())
+	}
+
+	// Non-bare list probes the live runtime and reports running=true, attached=true.
+	fw := httptest.NewRecorder()
+	fr := httptest.NewRequest("GET", cityURL(fs, "/sessions?state=active&alias=mayor"), nil)
+	h.ServeHTTP(fw, fr)
+	if fw.Code != http.StatusOK {
+		t.Fatalf("full status=%d: %s", fw.Code, fw.Body.String())
+	}
+	var fullResp struct {
+		Items []sessionResponse `json:"items"`
+	}
+	if err := json.NewDecoder(fw.Body).Decode(&fullResp); err != nil {
+		t.Fatalf("full decode: %v", err)
+	}
+	if len(fullResp.Items) != 1 || !fullResp.Items[0].Running || !fullResp.Items[0].Attached {
+		t.Fatalf("full item = %+v, want running=true attached=true", fullResp.Items)
 	}
 
 	// Legacy /v0/sessions handler mirrors alias, bare, and page-only overlay.

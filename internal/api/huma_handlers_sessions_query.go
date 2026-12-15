@@ -95,9 +95,10 @@ func (s *Server) humaHandleSessionList(_ context.Context, input *SessionListInpu
 
 // buildSessionListPageResponses turns the already-paginated persisted sessions
 // into API responses. In bare mode it emits read-model fields alone (zero
-// runtime probes, zero active-bead lookups, zero transcript scans). Otherwise
-// it applies the live runtime overlay and response enrichment only to this
-// page, reusing each row's EnrichInfo liveness result to avoid redundant
+// runtime probes, zero active-bead lookups, zero transcript scans), leaving
+// the required runtime booleans running and attached false (unobserved).
+// Otherwise it applies the live runtime overlay and response enrichment only to
+// this page, reusing each row's EnrichInfo liveness result to avoid redundant
 // IsRunning probes within the same request.
 func (s *Server) buildSessionListPageResponses(
 	mgr *session.Manager,

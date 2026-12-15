@@ -316,21 +316,19 @@ func (s *timedBeadStore) CloseStore() error {
 }
 
 // nudgePollQueueStatus checks the queue file once (no flock, no store access)
-// and reports whether target has due work now or a future item that will become
-// due in nextDueIn.
-func nudgePollQueueStatus(target nudgeTarget, now time.Time) (hasDue bool, nextDueIn time.Duration, hasFutureDue bool) {
+// and reports whether target has due work now or the earliest future time at
+// which queued work will become due.
+func nudgePollQueueStatus(target nudgeTarget, now time.Time) (hasDue bool, nextDueAt time.Time) {
 	state, err := nudgequeue.LoadState(target.cityPath)
 	if err != nil {
-		return false, 0, false
+		return false, time.Time{}
 	}
 	updateNext := func(at time.Time) {
-		d := at.Sub(now)
-		if d <= 0 {
+		if !at.After(now) {
 			return
 		}
-		if !hasFutureDue || d < nextDueIn {
-			nextDueIn = d
-			hasFutureDue = true
+		if nextDueAt.IsZero() || at.Before(nextDueAt) {
+			nextDueAt = at
 		}
 	}
 	for _, item := range state.Pending {
@@ -338,7 +336,7 @@ func nudgePollQueueStatus(target nudgeTarget, now time.Time) (hasDue bool, nextD
 			continue
 		}
 		if item.DeliverAfter.IsZero() || !item.DeliverAfter.After(now) {
-			return true, 0, false
+			return true, time.Time{}
 		}
 		updateNext(item.DeliverAfter)
 	}
@@ -350,21 +348,41 @@ func nudgePollQueueStatus(target nudgeTarget, now time.Time) (hasDue bool, nextD
 			continue
 		}
 		if item.LeaseUntil.Before(now) {
-			return true, 0, false
+			return true, time.Time{}
 		}
 		updateNext(item.LeaseUntil)
 	}
-	return false, nextDueIn, hasFutureDue
+	return false, nextDueAt
 }
 
 // nudgePollIdleSleepDuration bounds an idle sleep so a future-dated nudge
 // queued during backoff still wakes on time rather than waiting for the full
-// backed-off interval.
-func nudgePollIdleSleepDuration(idleInterval, nextDueIn time.Duration, hasFutureDue bool) time.Duration {
-	if hasFutureDue && nextDueIn > 0 && nextDueIn < idleInterval {
-		return nextDueIn
+// backed-off interval. Remaining time is evaluated against now (after any
+// runtime observation) so observation latency does not extend the deadline;
+// a deadline already reached returns 0.
+func nudgePollIdleSleepDuration(idleInterval time.Duration, nextDueAt, now time.Time) time.Duration {
+	if !nextDueAt.IsZero() {
+		remaining := nextDueAt.Sub(now)
+		if remaining <= 0 {
+			return 0
+		}
+		if remaining < idleInterval {
+			return remaining
+		}
 	}
 	return idleInterval
+}
+
+// nudgePollIdleObserveCadence returns the wall-clock ceiling between runtime
+// liveness observations for an idle poller: nudgePollIdleObserveEvery
+// configured intervals, or one backed-off interval when slow-store backoff
+// exceeds that window.
+func nudgePollIdleObserveCadence(interval, backoffInterval time.Duration) time.Duration {
+	cadence := time.Duration(nudgePollIdleObserveEvery) * interval
+	if backoffInterval > cadence {
+		return backoffInterval
+	}
+	return cadence
 }
 
 // startNudgeQueueWatcher watches the city's nudges runtime directory so a
@@ -390,39 +408,50 @@ func startNudgeQueueWatcher(cityPath string) (<-chan struct{}, func()) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for {
-			select {
-			case ev, ok := <-watcher.Events:
-				if !ok {
-					return
-				}
-				base := filepath.Base(ev.Name)
-				if base == lockBase || base == wakeSockBase {
-					continue
-				}
-				// Wake on create/write/rename/remove inside the nudges
-				// directory: atomic WriteFileAtomic creates a temp file and
-				// renames it over state.json, which on kqueue can surface as a
-				// temp-file remove/rename after replacement completes.
-				if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename|fsnotify.Remove) == 0 {
-					continue
-				}
-				select {
-				case wakeCh <- struct{}{}:
-				default:
-				}
-			case _, ok := <-watcher.Errors:
-				if !ok {
-					return
-				}
-			}
-		}
+		forwardNudgeQueueWatchEvents(watcher.Events, watcher.Errors, lockBase, wakeSockBase, wakeCh)
 	}()
 	stop := func() {
 		_ = watcher.Close()
 		<-done
 	}
 	return wakeCh, stop
+}
+
+func forwardNudgeQueueWatchEvents(events <-chan fsnotify.Event, errs <-chan error, lockBase, wakeSockBase string, wakeCh chan<- struct{}) {
+	signalWake := func() {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			base := filepath.Base(ev.Name)
+			if base == lockBase || base == wakeSockBase {
+				continue
+			}
+			// Wake on create/write/rename/remove inside the nudges
+			// directory: atomic WriteFileAtomic creates a temp file and
+			// renames it over state.json, which on kqueue can surface as a
+			// temp-file remove/rename after replacement completes.
+			if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename|fsnotify.Remove) == 0 {
+				continue
+			}
+			signalWake()
+		case _, ok := <-errs:
+			if !ok {
+				return
+			}
+			// A watcher error (such as an inotify queue overflow) means an
+			// event may have been dropped; wake so the poller re-checks the
+			// queue instead of waiting out the full backoff interval.
+			signalWake()
+		}
+	}
 }
 
 func drainNudgeWake(wakeCh <-chan struct{}) {
@@ -439,9 +468,23 @@ func drainNudgeWake(wakeCh <-chan struct{}) {
 }
 
 type nudgeQueueFileSig struct {
+	info    os.FileInfo
 	exists  bool
 	modUnix int64
 	size    int64
+}
+
+func (s nudgeQueueFileSig) equal(other nudgeQueueFileSig) bool {
+	if s.exists != other.exists {
+		return false
+	}
+	if !s.exists {
+		return true
+	}
+	if s.info != nil && other.info != nil && !os.SameFile(s.info, other.info) {
+		return false
+	}
+	return s.modUnix == other.modUnix && s.size == other.size
 }
 
 func nudgeQueueFileSignature(path string) nudgeQueueFileSig {
@@ -450,40 +493,49 @@ func nudgeQueueFileSignature(path string) nudgeQueueFileSig {
 		return nudgeQueueFileSig{}
 	}
 	return nudgeQueueFileSig{
+		info:    info,
 		exists:  true,
 		modUnix: info.ModTime().UnixNano(),
 		size:    info.Size(),
 	}
 }
 
-func waitNudgePollSleep(waitDur time.Duration, wakeCh <-chan struct{}, fallbackInterval time.Duration, statePath string) bool {
+func waitNudgePollSleep(waitDur time.Duration, wakeCh <-chan struct{}, fallbackInterval time.Duration, statePath string, prevSig nudgeQueueFileSig) bool {
 	if waitDur <= 0 {
 		return false
 	}
-	if wakeCh != nil {
-		timer := time.NewTimer(waitDur)
-		defer timer.Stop()
-		select {
-		case <-wakeCh:
-			return true
-		case <-timer.C:
-			return false
-		}
+	checkStat := fallbackInterval > 0 && statePath != ""
+	if checkStat && !nudgeQueueFileSignature(statePath).equal(prevSig) {
+		return true
 	}
-	if fallbackInterval <= 0 || waitDur <= fallbackInterval || statePath == "" {
-		time.Sleep(waitDur)
-		return false
+	stepDur := waitDur
+	if checkStat && fallbackInterval < stepDur {
+		stepDur = fallbackInterval
 	}
-	prevSig := nudgeQueueFileSignature(statePath)
 	remaining := waitDur
 	for remaining > 0 {
-		step := fallbackInterval
+		step := stepDur
 		if remaining < step {
 			step = remaining
 		}
-		time.Sleep(step)
+		timer := time.NewTimer(step)
+		if wakeCh != nil {
+			select {
+			case <-wakeCh:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return true
+			case <-timer.C:
+			}
+		} else {
+			<-timer.C
+		}
 		remaining -= step
-		if remaining > 0 && nudgeQueueFileSignature(statePath) != prevSig {
+		if remaining > 0 && checkStat && !nudgeQueueFileSignature(statePath).equal(prevSig) {
 			return true
 		}
 	}

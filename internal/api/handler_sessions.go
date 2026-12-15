@@ -36,7 +36,10 @@ type sessionResponse struct {
 	// LastNudgeDeliveredAt is the most recent successful nudge delivery
 	// timestamp for this session.
 	LastNudgeDeliveredAt string `json:"last_nudge_delivered_at,omitempty"`
-	Attached             bool   `json:"attached"`
+	// Attached reports whether a client is attached to the live runtime.
+	// In bare=true list responses runtime probes are skipped, so this required
+	// wire boolean is always false (unobserved).
+	Attached bool `json:"attached"`
 
 	// Classification fields derived from config (for dashboard grouping).
 	Rig  string `json:"rig,omitempty"`
@@ -50,6 +53,9 @@ type sessionResponse struct {
 	AgentKind string `json:"agent_kind,omitempty"`
 
 	// Enrichment fields for dashboard consumption.
+	// Running reports whether the live runtime session is running.
+	// In bare=true list responses runtime probes are skipped, so this required
+	// wire boolean is always false (unobserved); read State for persisted state.
 	Running       bool   `json:"running"`
 	ActiveBead    string `json:"active_bead,omitempty"`
 	LastOutput    string `json:"last_output,omitempty"`
