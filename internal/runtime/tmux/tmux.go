@@ -2860,9 +2860,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
 		target = agentPane
 	}
-	if status, err := t.recoveredNudgeStatus(session, target, deliveryID); err != nil {
+	status, err := t.recoveredNudgeStatus(session, target, deliveryID)
+	if err != nil {
 		return runtime.NudgeDelivery{}, err
-	} else if status != "" {
+	} else if status != "" && status != runtime.NudgeSubmitNotSubmitted {
 		return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: status}, nil
 	}
 	heldDraft, heldState := "", "unowned_draft"
@@ -3083,6 +3084,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 		}
 		if draft == "" {
+			if status == runtime.NudgeSubmitNotSubmitted {
+				// The pending receipt just showed this owner's intact paste.
+				// A late Enter between reads cannot authorize another paste.
+				return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitUnverified}, nil
+			}
 			if waitForRender {
 				if held, err := t.holdForUnseenNudgePaste(target, time.Now()); err != nil {
 					return runtime.NudgeDelivery{Held: held}, err
@@ -3390,6 +3396,16 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 			if proveNudgeSubmit(resend, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
 				submitted = false
+				if !t.cfg.DisableOpaquePasteRecovery && !ownershipLost && rendering.draft == recordedDraft {
+					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix)
+					if retryErr != nil {
+						log.Printf("tmux nudge: rechecking retained paste for %q: %v", target, retryErr)
+					}
+					if status != "" {
+						submitted = status == runtime.NudgeSubmitConfirmed
+						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: status}, nil
+					}
+				}
 				log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the paste is still in the input line after submit verification", target, runtime.NudgePayloadDigest(message))
 				var recordErr error
 				if rendering.draft != recordedDraft {
