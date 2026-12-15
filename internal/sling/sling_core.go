@@ -2362,6 +2362,7 @@ var ParkReleaseMetadataKeys = []string{
 	beadmeta.ParkFailuresMetadataKey,
 	beadmeta.ParkMailFailedMetadataKey,
 	beadmeta.StartFailuresMetadataKey,
+	beadmeta.StartPendingSinceMetadataKey,
 	beadmeta.StartFailedAtMetadataKey,
 	beadmeta.StartFailureMetadataKey,
 	beadmeta.StartBackoffUntilMetadataKey,

@@ -503,7 +503,7 @@ func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drai
 	if sessionpkg.DecideSessionExit(sessionExitFactsInfo(info, cfg, alive, dt, clk)) != sessionpkg.ExitRapidCrash {
 		return info, false
 	}
-	info = recordWakeFailure(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg))
+	info = recordWakeFailure(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg), false)
 	info = clearLastWokeAt(info, sessFront)
 	return info, true
 }
@@ -684,13 +684,7 @@ func wakeFailureKeepsConversation(info sessionpkg.Info) bool {
 	return probeable && present
 }
 
-func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string) sessionpkg.Info {
-	// Parse the raw wake_attempts mirror (not the pre-parsed info.WakeAttempts,
-	// which zeroes on strconv.ErrRange) so an out-of-range counter yields the
-	// same clamped value the old strconv.Atoi(session.Metadata[...]) path did —
-	// byte-identical, mirroring how recordChurn treats info.ChurnCount.
-	attempts, _ := strconv.Atoi(info.WakeAttemptsMetadata)
-
+func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string, pending bool) sessionpkg.Info {
 	// Clear session_key and started_config_hash so the next start gets a
 	// fresh conversation. Clearing session_key triggers backfill of a new
 	// UUID; clearing started_config_hash ensures resolveSessionCommand
@@ -719,6 +713,11 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 			info = info.ApplyPatch(reset)
 		}
 	}
+	if pending {
+		return info
+	}
+	// Parse the raw mirror to preserve Atoi's clamped value on range errors.
+	attempts, _ := strconv.Atoi(info.WakeAttemptsMetadata)
 	accrual := sessionpkg.WakeFailureAccrualPatch(attempts, defaultMaxWakeAttempts, clk.Now().Add(defaultQuarantineDuration))
 	if accrual.Quarantined {
 		if next, err := sessFront.ApplyPatchInfo(info, accrual.Patch); err == nil {

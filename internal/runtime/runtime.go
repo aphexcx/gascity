@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -27,6 +28,24 @@ var ErrSessionExists = errors.New("session already exists")
 // still starting up (e.g., K8s pod is running but tmux hasn't started yet).
 // Callers should back off and retry rather than treating it as a failure.
 var ErrSessionInitializing = errors.New("session is initializing")
+
+// ErrPreStartPending reports that a pre_start command exited with status 75
+// while its start and command budgets were still live.
+var ErrPreStartPending = errors.New("pre_start still preparing")
+
+// PreStartPendingExit is EX_TEMPFAIL, the pre_start request to retry later.
+const PreStartPendingExit = 75
+
+// PreStartCommandError classifies a local pre_start error after the provider
+// has ruled out its own timeouts. A shell trap can exit 75 on cancellation.
+func PreStartCommandError(ctx context.Context, err error) error {
+	var exit *exec.ExitError
+	if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == PreStartPendingExit &&
+		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%w: %w", ErrPreStartPending, err)
+	}
+	return err
+}
 
 // ErrInteractionUnsupported reports that a provider does not implement the
 // structured pending/respond interaction capability for the requested session.
