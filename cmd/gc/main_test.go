@@ -5920,7 +5920,7 @@ func TestDoStopBrokenRuntimeFailsClosed(t *testing.T) {
 	if strings.Contains(stdout.String(), "City stopped.") {
 		t.Errorf("stdout reported City stopped. for an unlistable runtime: %q", stdout.String())
 	}
-	if !strings.Contains(stderr.String(), "gc stop: listing sessions: session unavailable") {
+	if !strings.Contains(stderr.String(), "gc stop: listing sessions: runtime backend: session unavailable") {
 		t.Errorf("stderr = %q, want the listing failure", stderr.String())
 	}
 }

@@ -2755,7 +2755,9 @@ func TestDoStopFailsClosedOnFailedRuntimeInventory(t *testing.T) {
 	code := doStop([]string{"observed-worker"}, sp, nil, nil, 0, events.Discard, &stdout, &stderr)
 
 	assertStopNotConfirmed(t, code, stdout.String(), stderr.String())
-	if !strings.Contains(stderr.String(), "gc stop: listing sessions: runtime socket unreachable") {
+	// The stop lists each runtime backend on its own and names the one whose
+	// listing failed.
+	if !strings.Contains(stderr.String(), "gc stop: listing sessions: runtime backend: runtime socket unreachable") {
 		t.Fatalf("stderr = %q, want the listing failure", stderr.String())
 	}
 	if sp.IsRunning("observed-worker") {
