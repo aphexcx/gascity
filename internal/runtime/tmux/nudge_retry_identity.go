@@ -15,6 +15,12 @@ func recoveredNudgeOption(id string) string {
 	return "@gc-nudge-recovered-" + runtime.NudgePayloadDigest(id)
 }
 
+// The original caller's proof is revocable on cancellation, unlike a receipt
+// for a recovery that has already begun. One-shot deliveries share one slot.
+func retainedNudgeOption(id string) string {
+	return "@gc-nudge-retained-" + runtime.NudgePayloadDigest(id)
+}
+
 // ReleaseNudgeReservation retires only the named caller's reservation. It never
 // sends keys or clears input, including when the pane has changed owners.
 func (p *Provider) ReleaseNudgeReservation(name, id string, invalidate bool) (err error) {
@@ -43,6 +49,9 @@ func (p *Provider) ReleaseNudgeReservation(name, id string, invalidate bool) (er
 	}
 	if !invalidate {
 		if _, err := p.tm.run("set-option", "-p", "-u", "-t", exactPaneTarget(target), recoveredNudgeOption(id)); err != nil {
+			return err
+		}
+		if _, err := p.tm.run("set-option", "-p", "-u", "-t", exactPaneTarget(target), retainedNudgeOption(id)); err != nil {
 			return err
 		}
 	}
@@ -74,6 +83,7 @@ func (p *Provider) ReleaseNudgeReservation(name, id string, invalidate bool) (er
 	if invalidate {
 		// A withdrawn batch must not regain submission permission. Preserve
 		// both its input and any receipt from recovery that already occurred.
+		command = shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), retainedNudgeOption(id), ""}) + " ; " + command
 		command = shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftPayloadOption, ""}) + " ; " + command
 	}
 	_, err = p.tm.run("if-shell", "-F", "-t", exactPaneTarget(target),
@@ -92,7 +102,17 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string) (runtime.NudgeSu
 	}
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return "", nil
+		shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), retainedNudgeOption(id))
+		if err != nil {
+			return "", fmt.Errorf("reading retained nudge receipt: %w", err)
+		}
+		if strings.TrimSpace(shape) == "" {
+			return "", nil
+		}
+		// A late original Enter has the same ambiguity as a recovery whose
+		// acknowledgement was lost. Only resume a still-visible owned draft.
+		digest, _, _ := strings.Cut(strings.TrimSpace(shape), ":")
+		value = "pending:" + digest
 	}
 	if strings.HasPrefix(value, "pending:") {
 		// A crash or failed acknowledgement after Enter cannot license a fresh
@@ -121,7 +141,7 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string) (runtime.NudgeSu
 				return "", err
 			}
 			if _, owned := ownedPasteShape(stored, strings.TrimSpace(shape), draft); owned {
-				return "", nil
+				return runtime.NudgeSubmitNotSubmitted, nil
 			}
 			// Input still present without ownership proof is not evidence of
 			// acceptance. Preserve it and require terminal attention instead
