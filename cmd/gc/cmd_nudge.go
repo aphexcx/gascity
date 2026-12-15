@@ -1375,7 +1375,8 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 		if errors.Is(err, runtime.ErrPendingInteraction) {
 			// The prompt appeared between the probe above and delivery; the
 			// runtime refused to type into it. When the refusal came after
-			// the paste (the look before the first Enter), the text is in
+			// the paste (the look before the first Enter, or a look of the
+			// recheck of a paste that stayed in the line), the text is in
 			// the input line under retryID: the queued nudge keeps that
 			// identity, like the other queue paths here, so its delivery
 			// finds its own paste and sends the submit only.
@@ -1460,8 +1461,10 @@ func describeWorkerPendingInteraction(pending *worker.PendingInteraction) string
 // is waiting on a permission prompt: wait-idle queues it for delivery after
 // the prompt is answered; immediate fails with an explanation.
 //
-// pasted says the live attempt's text reached the input line before the
-// runtime refused to send Enter. deliveryID is that attempt's delivery
+// pasted says the live attempt's text reached the input line and is still
+// there: the runtime found the prompt before the first Enter, or before the
+// one Enter its recheck of a paste that stayed in the line may send, and sent
+// no key after that. deliveryID is that attempt's delivery
 // identity, or empty when none was made: a wait-idle nudge is queued under it,
 // because a queued nudge with a fresh identity would be held behind the paste
 // as another owner's and delivered a second time once that paste was
@@ -1473,7 +1476,7 @@ func refuseOrQueueNudgeBehindPendingInteraction(target nudgeTarget, store beads.
 		return queueSessionNudge(target, store, sp, message, mode, jsonOutput, worker.NudgeUndeliveredPendingInteraction, deliveryID, pasted, stdout, stderr)
 	}
 	if pasted {
-		fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s). The nudge's text was typed before the prompt appeared: it is in the input line, not submitted, and no Enter was sent. Approve or deny the prompt first (POST .../session/{id}/respond). Do not send the message again: the text in the input line is submitted with the next nudge delivered to this session, so a second copy would arrive twice\n", target.agentKey(), what) //nolint:errcheck
+		fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s). The nudge's text was typed before the prompt appeared: it is in the input line, not submitted, and no key was sent once the prompt was up. Approve or deny the prompt first (POST .../session/{id}/respond). Do not send the message again: the text in the input line is submitted with the next nudge delivered to this session, so a second copy would arrive twice\n", target.agentKey(), what) //nolint:errcheck
 		return 1
 	}
 	fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s); typing now would answer it. Approve or deny it first (POST .../session/{id}/respond), or retry with --delivery=wait-idle or --delivery=queue to deliver after it is answered\n", target.agentKey(), what) //nolint:errcheck

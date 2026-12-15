@@ -3595,6 +3595,18 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				// prompt still up it sends nothing and records nothing.
 				if !t.cfg.DisableOpaquePasteRecovery && !ownershipLost && rendering.draft == recordedDraft {
 					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix, prompt.check)
+					if errors.Is(retryErr, runtime.ErrPendingInteraction) {
+						// A look of the recheck found a permission prompt. The
+						// delivery ends the way the look before the first
+						// submit ends it (lookRefused): the paste is in the
+						// input line, not submitted, and the refusal stands
+						// beside that evidence. A caller then waits for the
+						// prompt to be answered (the queue releases the nudge
+						// with its delay) instead of counting a failed attempt
+						// against a nudge that only met a prompt.
+						log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; the paste is still in the input line and a permission prompt is up, no key sent: %v", target, runtime.NudgePayloadDigest(message), retryErr)
+						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, retryErr
+					}
 					if retryErr != nil {
 						log.Printf("tmux nudge: rechecking retained paste for %q: %v", target, retryErr)
 					}

@@ -8822,6 +8822,54 @@ func TestDeliverSessionNudgeImmediateSaysThePastedTextIsInTheInputLine(t *testin
 	}
 }
 
+// TestTryDeliverQueuedNudgesByPollerWaitsForThePromptOverAPastedNudge pins the
+// queue's answer to a delivery that ends as a pending interaction with its
+// paste in the input line. The tmux runtime ends a delivery that way when a
+// look finds a permission prompt before the first Enter, and when a look of
+// its recheck of a paste that stayed in the line finds one. The claim is
+// released until the retry delay has passed and no attempt is counted, however
+// often the prompt is met: a nudge that only waits for an answer never reaches
+// the dead letter.
+func TestTryDeliverQueuedNudgesByPollerWaitsForThePromptOverAPastedNudge(t *testing.T) {
+	sp, target := pasteThenPromptSession(t)
+	item := newQueuedNudgeWithOptions("worker", "review the deploy logs", "session", time.Now().Add(-time.Minute), queuedNudgeOptionsFromTarget(target))
+	if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+		t.Fatalf("enqueueQueuedNudge: %v", err)
+	}
+	idle := time.Now().Add(-time.Minute)
+	for round := 1; round <= defaultQueuedNudgeMaxAttempts+2; round++ {
+		if err := withNudgeQueueState(target.cityPath, func(state *nudgeQueueState) error {
+			for i := range state.Pending {
+				state.Pending[i].DeliverAfter = time.Now().Add(-time.Second)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		before := time.Now()
+		delivered, err := tryDeliverQueuedNudgesByPoller(target, nil, nil, sp, 0, worker.LiveObservation{Running: true, LastActivity: &idle})
+		if err != nil || delivered {
+			t.Fatalf("round %d: tryDeliverQueuedNudgesByPoller = %t, %v, want the nudge kept queued behind the prompt", round, delivered, err)
+		}
+		if len(sp.deliveryIDs) != round || sp.deliveryIDs[round-1] != item.ID {
+			t.Fatalf("round %d: delivery identities = %q, want one attempt per round under the nudge's identity %q", round, sp.deliveryIDs, item.ID)
+		}
+		pending, inFlight, dead, err := listQueuedNudges(target.cityPath, "worker", time.Now())
+		if err != nil {
+			t.Fatalf("listQueuedNudges: %v", err)
+		}
+		if len(pending) != 1 || len(inFlight) != 0 || len(dead) != 0 {
+			t.Fatalf("round %d: pending=%d inFlight=%d dead=%d, want the nudge pending", round, len(pending), len(inFlight), len(dead))
+		}
+		if pending[0].Attempts != 0 || pending[0].LastError != "" {
+			t.Fatalf("round %d: attempts=%d last error %q, want no attempt counted for a prompt nobody answered", round, pending[0].Attempts, pending[0].LastError)
+		}
+		if wait := pending[0].DeliverAfter.Sub(before); wait < defaultQueuedNudgeRetryDelay-time.Second || wait > defaultQueuedNudgeRetryDelay+time.Minute {
+			t.Fatalf("round %d: next delivery in %s, want the claim released for the retry delay (%s)", round, wait, defaultQueuedNudgeRetryDelay)
+		}
+	}
+}
+
 // TestTryDeliverQueuedNudgesByPollerKeepsNudgeQueuedBehindPermissionPrompt
 // pins that the queue drain does not spend a delivery attempt (and so cannot
 // dead-letter the nudge) when the runtime refuses to type into a pending

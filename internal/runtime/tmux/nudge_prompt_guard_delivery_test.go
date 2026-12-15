@@ -382,9 +382,11 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 	// reads idle with the same paste in the line. Here the pane turns idle
 	// with a permission prompt up before the recheck begins: no key is sent
 	// and no retained mark is recorded (the mark says the paste was last seen
-	// in the line, and a prompt hides the line). The paste stays in the
-	// input line, and once the prompt is gone the retry submits it without
-	// pasting again.
+	// in the line, and a prompt hides the line). The delivery ends as the
+	// look before the first submit ends it: a pending interaction beside the
+	// landed, unsubmitted paste, so its caller waits for the prompt instead of
+	// counting a failed attempt. The paste stays in the input line, and once
+	// the prompt is gone the retry submits it without pasting again.
 	t.Run("own paste still in the input line, prompt comes up before the recheck's Enter", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			tm, pane := newKeyRecordingPane(t)
@@ -405,8 +407,8 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 			}}
 
 			d, err := deliverGuarded(t, tm, pane.promptGuardedPane)
-			if !settled || err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
-				t.Fatalf("settled=%t delivery = %+v, %v, want a landed paste reported not submitted", settled, d, err)
+			if !settled || !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
+				t.Fatalf("settled=%t delivery = %+v, %v, want a landed paste reported not submitted beside runtime.ErrPendingInteraction", settled, d, err)
 			}
 			if len(pane.keys) != keys || pane.enters != enters || len(pane.submitted) != 0 || pane.draft != guardedNudgeMessage {
 				t.Fatalf("keys=%q (had %d) enters=%d (had %d) submitted=%q draft=%q, want no key once the prompt is up and the paste kept",
@@ -426,7 +428,8 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 	})
 
 	// The prompt comes up later: after the recheck recorded its mark, before
-	// its Enter. No key is sent and the mark stays. The owner's next delivery
+	// its Enter. No key is sent, the mark stays, and the delivery ends as a
+	// pending interaction as above. The owner's next delivery
 	// then meets a pane that shows the prompt where the input line was. It
 	// settles the mark by reading the input line, and under a prompt that
 	// read is not of the line, so it takes a look first: the delivery ends as
@@ -454,12 +457,15 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 			}
 
 			d, err := deliver()
-			if !marked || err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
-				t.Fatalf("marked=%t delivery = %+v, %v, want a landed paste reported not submitted", marked, d, err)
+			if !marked || !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
+				t.Fatalf("marked=%t delivery = %+v, %v, want a landed paste reported not submitted beside runtime.ErrPendingInteraction", marked, d, err)
 			}
 			if len(pane.keys) != keys || pane.enters != enters || len(pane.submitted) != 0 || pane.draft != guardedNudgeMessage {
 				t.Fatalf("keys=%q (had %d) enters=%d (had %d) submitted=%q draft=%q, want no key once the prompt is up and the paste kept",
 					pane.keys, keys, pane.enters, enters, pane.submitted, pane.draft)
+			}
+			if pane.options[retainedNudgeOption("owner")] == "" {
+				t.Fatal("the mark the recheck recorded before the prompt came up is gone")
 			}
 
 			// The owner's next delivery, the prompt still up and drawn over
