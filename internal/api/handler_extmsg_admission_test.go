@@ -145,6 +145,9 @@ func TestInboundReceiptRestartBeforePaste(t *testing.T) {
 	t.Cleanup(f.srv.waitForBackground)
 	f.post(t, "first")
 	f.srv.waitForBackground()
+	if len(p.entered) != 1 {
+		t.Fatalf("first repost after restart made %d pastes, want one", len(p.entered))
+	}
 	again := f.post(t, "first")
 	f.srv.waitForBackground()
 	if again.Delivery.ReceiptID != first.ReceiptID || again.Delivery.Status != extmsg.InboundDeliveryDelivered ||
@@ -179,6 +182,9 @@ func TestInboundReceiptRepairsShortPasteOnce(t *testing.T) {
 	}
 	f.post(t, "cut")
 	f.srv.waitForBackground()
+	if len(p.pastes) != 2 {
+		t.Fatalf("first repost left %d pastes, want a fragment and a whole reminder", len(p.pastes))
+	}
 	again := f.post(t, "cut")
 	f.srv.waitForBackground()
 	if again.Delivery.ReceiptID != first.Delivery.ReceiptID || again.Delivery.Status != extmsg.InboundDeliveryDelivered ||
