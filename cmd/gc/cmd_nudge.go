@@ -1470,7 +1470,7 @@ func describeWorkerPendingInteraction(pending *worker.PendingInteraction) string
 func refuseOrQueueNudgeBehindPendingInteraction(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, what string, pasted bool, deliveryID string, stdout, stderr io.Writer) int {
 	if mode == nudgeDeliveryWaitIdle {
 		// An empty deliveryID queues under a fresh identity.
-		return queueSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, worker.NudgeUndeliveredPendingInteraction, stdout, stderr, deliveryID)
+		return queueSessionNudge(target, store, sp, message, mode, jsonOutput, worker.NudgeUndeliveredPendingInteraction, deliveryID, pasted, stdout, stderr)
 	}
 	if pasted {
 		fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s). The nudge's text was typed before the prompt appeared: it is in the input line, not submitted, and no Enter was sent. Approve or deny the prompt first (POST .../session/{id}/respond). Do not send the message again: the text in the input line is submitted with the next nudge delivered to this session, so a second copy would arrive twice\n", target.agentKey(), what) //nolint:errcheck
@@ -1850,15 +1850,29 @@ func deliverSessionNudgeWithProvider(target nudgeTarget, sp runtime.Provider, mo
 // line can say it; it is empty for a caller that queued by request rather than
 // by downgrade.
 func queueSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, undelivered worker.NudgeUndeliveredReason, stdout, stderr io.Writer, deliveryID ...string) int {
+	id := ""
+	if len(deliveryID) > 0 {
+		id = deliveryID[0]
+	}
+	return queueSessionNudge(target, store, sp, message, mode, jsonOutput, undelivered, id, false, stdout, stderr)
+}
+
+// queueSessionNudge is queueSessionNudgeWithWorker with the two facts a live
+// attempt leaves behind: deliveryID, the identity the queued nudge keeps (empty
+// queues under a fresh one), and pastedBehindPrompt, which says that attempt's
+// text is in the input line and a permission prompt refused its Enter (see
+// queuedAfterLivePaste).
+func queueSessionNudge(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, undelivered worker.NudgeUndeliveredReason, deliveryID string, pastedBehindPrompt bool, stdout, stderr io.Writer) int {
 	now := time.Now()
 	opts := queuedNudgeOptionsFromTarget(target)
-	if len(deliveryID) > 0 {
-		opts.ID = deliveryID[0]
-	}
+	opts.ID = deliveryID
 	item := newQueuedNudgeWithOptions(target.agentKey(), message, firstNonEmpty(target.holdSource, "session"), now, opts)
 	item.HoldKey = target.holdKey
 	if undelivered == "submit_unconfirmed" {
 		item, _ = failedQueuedNudge(item, runtime.ErrNudgeSubmitUnconfirmed, now)
+	}
+	if pastedBehindPrompt {
+		item = queuedAfterLivePaste(item, now)
 	}
 	if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
 		err = errors.Join(err, releaseLiveNudgeReservation(target, sp, item.ID))
@@ -2140,6 +2154,11 @@ func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore 
 		}
 		if errors.Is(nudgeErr, runtime.ErrNudgeSubmitUnconfirmed) {
 			item, _ = failedQueuedNudge(item, nudgeErr, time.Now())
+		}
+		if result.Landed() && errors.Is(nudgeErr, runtime.ErrPendingInteraction) {
+			// The reminder's text is in the input line under item.ID, and a
+			// permission prompt refused its Enter: the caller queues it.
+			item = queuedAfterLivePaste(item, time.Now())
 		}
 		// The submit Enter can be delivered and the composer drained with
 		// only the busy-indicator OBSERVATION timing out. Delivery is
@@ -3712,6 +3731,33 @@ func recordQueuedNudgeFailureForTarget(target nudgeTarget, store beads.NudgesSto
 
 func isNudgeDraftHold(cause error) bool {
 	return errors.Is(cause, runtime.ErrNudgeDraftUnowned) || errors.Is(cause, runtime.ErrNudgeDraftUnmatched)
+}
+
+// queuedAfterLivePaste marks a nudge that is queued while its text is already
+// in the session's input line: its live attempt pasted the text, and a look
+// for a permission prompt (#2892) then refused the Enter. The queue's delivery
+// has to find that paste and send the submit only, which it does when it asks
+// for the same text under the identity the text was pasted under.
+//
+// The mark is the stamp a claim puts on an item before its delivery
+// (nudgequeue.ClaimDueBatch): the live attempt was this nudge's first one. The
+// claim gives an attempted item its turn before fresh ones and claims it with
+// the items of its own attempt only, so the nudge is delivered alone, under its
+// own identity. Without the stamp it is claimed in one batch with any other
+// fresh item for the session and delivered under the batch's identity and
+// text: the waiting paste is then held as another owner's until its
+// reservation runs out, submitted by the recovery, and pasted a second time
+// inside the batch.
+//
+// No attempt is counted. A prompt nobody has answered is not a failure of the
+// nudge (see queuedNudgeReleaseAfter), so it must not bring the dead letter
+// closer.
+func queuedAfterLivePaste(item queuedNudge, now time.Time) queuedNudge {
+	if item.FirstAttemptAt.IsZero() && item.Attempts == 0 {
+		item.FirstAttemptAt = now.UTC()
+	}
+	item.LastAttemptAt = now.UTC()
+	return item
 }
 
 func failedQueuedNudge(item queuedNudge, cause error, now time.Time) (queuedNudge, bool) {

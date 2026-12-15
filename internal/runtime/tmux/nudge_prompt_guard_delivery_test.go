@@ -653,6 +653,76 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 		})
 	})
 
+	// The same waiting paste, and a delivery under another identity: another
+	// queued nudge, or a queue batch. While the paste is reserved for its
+	// owner that delivery is deferred behind the owner and types nothing. The
+	// owner's delivery of the same text then submits the waiting paste, and
+	// the other delivery is pasted and submitted after it: each text reaches
+	// the agent once.
+	t.Run("own paste left unsent by a prompt, another owner's delivery waits for the paste's own delivery", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			const other = "another reminder"
+			deliver := func(message, id string) (runtime.NudgeDelivery, error) {
+				return tm.deliverNudge(t.Name(), message, id, pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			}
+			pane.promptAfterPaste = true
+			d, err := deliver(guardedNudgeMessage, "owner")
+			if !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || pane.enters != 0 {
+				t.Fatalf("live attempt = %+v, %v, enters=%d, want a landed paste, no Enter and the refusal", d, err, pane.enters)
+			}
+
+			pane.promptAfterPaste, pane.pasted = false, false // the prompt is answered
+			d, err = deliver(other, "another")
+			var owner *runtime.NudgeRetryOwnerError
+			if !errors.Is(err, ErrNudgeDraftDeferred) || !errors.As(err, &owner) || owner.ID != "owner" {
+				t.Fatalf("another owner's delivery = %+v, %v, want it deferred behind the paste's owner", d, err)
+			}
+			if d.Landed() || pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || len(pane.submitted) != 0 || pane.draft != guardedNudgeMessage {
+				t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d submitted=%q draft=%q, want nothing typed and the waiting paste kept",
+					d, pane.pasted, pane.keys, pane.enters, pane.submitted, pane.draft)
+			}
+
+			d, err = deliver(guardedNudgeMessage, "owner")
+			if err != nil || !d.Landed() || pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+				t.Fatalf("the owner's delivery = %+v, %v, pasted=%t submitted=%q, want the waiting paste submitted and nothing pasted",
+					d, err, pane.pasted, pane.submitted)
+			}
+
+			pane.busy = false // the turn the paste started has ended
+			d, err = deliver(other, "another")
+			if err != nil || !d.Landed() || !pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage, other}) {
+				t.Fatalf("another owner's delivery after it = %+v, %v, pasted=%t submitted=%q, want each text submitted once",
+					d, err, pane.pasted, pane.submitted)
+			}
+		})
+	})
+
+	// Why the paste's owner must be delivered first, under its own identity.
+	// Once the paste's reservation has run out, a delivery under another
+	// identity submits the waiting paste and then pastes and submits its own
+	// text. A queue batch that held the pasted nudge would carry the paste's
+	// text a second time.
+	t.Run("own paste left unsent by a prompt, past its reservation another owner's delivery submits it and then its own text", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			const other = "another reminder"
+			pane.promptAfterPaste = true
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || pane.enters != 0 {
+				t.Fatalf("live attempt = %+v, %v, enters=%d, want a landed paste, no Enter and the refusal", d, err, pane.enters)
+			}
+
+			pane.promptAfterPaste, pane.pasted = false, false // the prompt is answered
+			pane.agePaste(t, DefaultConfig().NudgeReservationAge+time.Minute)
+			d, err = tm.deliverNudge(t.Name(), other, "another", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if err != nil || !d.Landed() || !pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage, other}) {
+				t.Fatalf("another owner's delivery = %+v, %v, pasted=%t submitted=%q, want the waiting paste submitted and then the other text",
+					d, err, pane.pasted, pane.submitted)
+			}
+		})
+	})
+
 	// A relaunch in the pane empties the input line over an unsent paste and
 	// retires the paste's marks, so its owner's retry pastes the message
 	// again. That paste is a new one and gets the look before it: with the

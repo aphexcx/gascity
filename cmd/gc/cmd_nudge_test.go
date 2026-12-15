@@ -8463,6 +8463,12 @@ func TestDeliverSessionNudgeWaitIdleQueuesAPastedNudgeUnderItsDeliveryID(t *test
 	if got := nudgequeue.DeliveryIdentity(pending); got != sp.deliveryIDs[0] {
 		t.Fatalf("queued nudge will be delivered as %q, want the identity %q its text was pasted under", got, sp.deliveryIDs[0])
 	}
+	// The live attempt was the nudge's first: it carries the stamp a claim
+	// puts on an item, so the queue claims it alone, and no failed attempt.
+	if pending[0].LastAttemptAt.IsZero() || pending[0].FirstAttemptAt.IsZero() || pending[0].Attempts != 0 {
+		t.Fatalf("queued nudge: first attempt %v, last attempt %v, attempts %d, want the live attempt stamped and no attempt counted",
+			pending[0].FirstAttemptAt, pending[0].LastAttemptAt, pending[0].Attempts)
+	}
 }
 
 // TestWaitIdleNudgeQueuedBehindAPromptIsDeliveredAsTheTextItPasted measures
@@ -8515,6 +8521,269 @@ func TestWaitIdleNudgeQueuedBehindAPromptIsDeliveredAsTheTextItPasted(t *testing
 				t.Fatalf("the queued delivery pastes other bytes than the live attempt pasted:\nlive:   %q\nqueued: %q", live, queued)
 			}
 		})
+	}
+}
+
+// promptedLineFake is a runtime with one input line and a permission prompt,
+// as far as the queue can see the tmux runtime's handling of them. Each rule
+// is pinned on the tmux pane model by
+// TestNudgeDeliveryNeverTypesIntoAPermissionPrompt ("own paste left unsent by
+// a prompt, ..."):
+//   - with a prompt up nothing is typed and the delivery is refused;
+//   - a paste whose Enter the prompt refuses stays in the line under its
+//     delivery identity, reported landed and not submitted beside the refusal;
+//   - a delivery of the same text under that identity submits the waiting
+//     paste and pastes nothing;
+//   - any other delivery is deferred behind the paste's owner while the paste
+//     is reserved for it, and once that reservation has run out it submits the
+//     waiting paste and then pastes and submits its own text.
+type promptedLineFake struct {
+	*runtime.Fake
+	// promptUp: a permission prompt is on screen. promptAfterPaste: one comes
+	// up as soon as the next paste has landed.
+	promptUp, promptAfterPaste bool
+	// reservationRanOut: the waiting paste is older than its owner's
+	// reservation.
+	reservationRanOut bool
+	// lineID and lineText are the paste waiting in the input line.
+	lineID, lineText string
+	// requests are the deliveries asked for ("identity\x00text"), pastes the
+	// texts typed into the line, submitted the texts the agent received.
+	requests, pastes, submitted []string
+}
+
+func (p *promptedLineFake) NudgeNowDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	id, text := runtime.NudgeIdentity(content), runtime.FlattenText(content)
+	p.requests = append(p.requests, id+"\x00"+text)
+	refusal := fmt.Errorf("%w: session %q is waiting on a permission prompt (Bash: date, request tmux-abc123)", runtime.ErrPendingInteraction, name)
+	delivered := runtime.NudgeDelivery{Delivered: true, Bytes: len(text), Submit: runtime.NudgeSubmitConfirmed}
+	if p.promptUp {
+		return runtime.NudgeDelivery{}, refusal
+	}
+	if p.lineText != "" {
+		if id != "" && id == p.lineID && text == p.lineText {
+			p.submitted = append(p.submitted, p.lineText)
+			p.lineID, p.lineText = "", ""
+			return delivered, nil
+		}
+		if !p.reservationRanOut {
+			return runtime.NudgeDelivery{}, &runtime.NudgeRetryOwnerError{ID: p.lineID, Cause: tmux.ErrNudgeDraftDeferred}
+		}
+		p.submitted = append(p.submitted, p.lineText)
+		p.lineID, p.lineText = "", ""
+	}
+	p.pastes = append(p.pastes, text)
+	if p.promptAfterPaste {
+		p.promptAfterPaste, p.promptUp = false, true
+		p.lineID, p.lineText = id, text
+		return runtime.NudgeDelivery{Delivered: true, Bytes: len(text), Submit: runtime.NudgeSubmitNotSubmitted}, refusal
+	}
+	p.submitted = append(p.submitted, text)
+	return delivered, nil
+}
+
+func (p *promptedLineFake) NudgeDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	return p.NudgeNowDelivered(name, content)
+}
+
+func (p *promptedLineFake) WaitForIdle(context.Context, string, time.Duration) error { return nil }
+
+func (p *promptedLineFake) GetLastActivity(string) (time.Time, error) { return time.Time{}, nil }
+
+func countTextsHolding(texts []string, needle string) int {
+	n := 0
+	for _, text := range texts {
+		if strings.Contains(text, needle) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestNudgePastedBehindAPromptIsDeliveredOnceBesideOtherQueuedNudges drives a
+// nudge whose live attempt pasted its text and was refused its Enter by a
+// permission prompt, together with a second nudge queued for the same session:
+// the live attempt (session nudge, mail reminder or sling nudge), the queue's
+// own claim (nudgequeue.ClaimDueBatch through tryDeliverQueuedNudgesByPoller),
+// its failure records, releases and acknowledgements, against a runtime that
+// keeps the tmux runtime's rules for a paste waiting in the input line.
+//
+// The pasted nudge must be claimed alone and delivered under the identity its
+// text was pasted under: that delivery submits the waiting paste. Claimed in
+// one batch with the other nudge it is delivered under the batch's identity
+// and text; the waiting paste is then another owner's, held until its
+// reservation runs out, submitted by the recovery, and pasted a second time
+// inside the batch.
+func TestNudgePastedBehindAPromptIsDeliveredOnceBesideOtherQueuedNudges(t *testing.T) {
+	const other = "review the deploy logs"
+	callers := []struct {
+		name, text string
+		live       func(t *testing.T, target nudgeTarget, sp runtime.Provider)
+	}{
+		{"session nudge", "check deploy status", func(t *testing.T, target nudgeTarget, sp runtime.Provider) {
+			var stdout, stderr bytes.Buffer
+			if code := deliverSessionNudgeWithWorker(target, nil, sp, "check deploy status", nudgeDeliveryWaitIdle, false, &stdout, &stderr); code != 0 {
+				t.Fatalf("deliverSessionNudgeWithWorker = %d, want 0; stderr: %s", code, stderr.String())
+			}
+		}},
+		{"mail reminder", "You have mail from bob", func(t *testing.T, target nudgeTarget, sp runtime.Provider) {
+			if err := sendMailNotifyWithWorker(target, nil, sp, "bob", ""); err != nil {
+				t.Fatalf("sendMailNotifyWithWorker: %v", err)
+			}
+		}},
+		{"sling nudge", "Work slung. Check your hook.", func(_ *testing.T, target nudgeTarget, sp runtime.Provider) {
+			deliverSlingNudge(target, sp, nil, target.cityPath, io.Discard, io.Discard)
+		}},
+	}
+	orders := []string{
+		"the other nudge is queued after it",
+		"the other nudge is queued before it",
+		"the other nudge was attempted before it",
+	}
+	for _, caller := range callers {
+		for _, order := range orders {
+			t.Run(caller.name+", "+order, func(t *testing.T) {
+				t.Setenv("GC_BEADS", "file")
+				dir := t.TempDir()
+				sp := &promptedLineFake{Fake: runtime.NewFake()}
+				target := nudgeTarget{
+					cityPath:    dir,
+					agent:       config.Agent{Name: "worker"},
+					resolved:    &config.ResolvedProvider{Name: "claude"},
+					sessionName: "sess-worker",
+				}
+				if err := sp.Start(context.Background(), target.sessionName, runtime.Config{}); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				prevPoller, prevRelease := startNudgePoller, nudgeReleaseEndedReservations
+				startNudgePoller = func(string, string, string) error { return nil }
+				nudgeReleaseEndedReservations = func(_ string, ended []nudgeReservationRelease) ([]nudgeReservationRelease, error) { return ended, nil }
+				t.Cleanup(func() { startNudgePoller, nudgeReleaseEndedReservations = prevPoller, prevRelease })
+
+				idle := time.Now().Add(-time.Minute)
+				pass := func() {
+					t.Helper()
+					// The retry delay of every waiting nudge has passed.
+					if err := withNudgeQueueState(dir, func(state *nudgeQueueState) error {
+						for i := range state.Pending {
+							state.Pending[i].DeliverAfter = time.Now().Add(-time.Second)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					// A nudge deferred behind the paste's owner is reported as
+					// an error to the dispatcher; the queue keeps it.
+					if _, err := tryDeliverQueuedNudgesByPoller(target, nil, nil, sp, 0, worker.LiveObservation{Running: true, LastActivity: &idle}); err != nil && !errors.Is(err, tmux.ErrNudgeDraftDeferred) {
+						t.Fatalf("tryDeliverQueuedNudgesByPoller: %v", err)
+					}
+				}
+				queueOther := func() {
+					t.Helper()
+					item := newQueuedNudgeWithOptions(target.agentKey(), other, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
+					if err := enqueueQueuedNudge(dir, item); err != nil {
+						t.Fatalf("enqueueQueuedNudge: %v", err)
+					}
+				}
+
+				switch order {
+				case "the other nudge is queued before it":
+					queueOther()
+				case "the other nudge was attempted before it":
+					// Claimed alone and refused by an earlier prompt, before
+					// anything was typed: it keeps that attempt's stamp.
+					queueOther()
+					sp.promptUp = true
+					pass()
+					sp.promptUp = false
+				}
+
+				// The live attempt: the paste lands, a prompt comes up, the
+				// Enter is refused, the nudge is queued.
+				sp.promptAfterPaste = true
+				before := len(sp.requests)
+				caller.live(t, target, sp)
+				if len(sp.requests) != before+1 || sp.lineText == "" || !strings.Contains(sp.lineText, caller.text) || len(sp.submitted) != 0 {
+					t.Fatalf("live attempt: requests=%d line=%q submitted=%q, want one attempt that left its paste unsent in the input line",
+						len(sp.requests)-before, sp.lineText, sp.submitted)
+				}
+				liveID, liveText := sp.lineID, sp.lineText
+				if liveID == "" {
+					t.Fatal("the live attempt carried no delivery identity")
+				}
+				if order == "the other nudge is queued after it" {
+					queueOther()
+				}
+
+				// The queue's pass with the prompt still up types nothing and
+				// spends no attempt of either nudge.
+				pass()
+				if len(sp.pastes) != 1 || len(sp.submitted) != 0 || sp.lineText != liveText {
+					t.Fatalf("with the prompt up: pastes=%d submitted=%q line=%q, want nothing typed and the paste kept", len(sp.pastes), sp.submitted, sp.lineText)
+				}
+				pending, inFlight, dead, err := listQueuedNudges(dir, "worker", time.Now())
+				if err != nil {
+					t.Fatalf("listQueuedNudges: %v", err)
+				}
+				if len(pending) != 2 || len(inFlight) != 0 || len(dead) != 0 {
+					t.Fatalf("with the prompt up: pending=%d inFlight=%d dead=%d, want both nudges waiting", len(pending), len(inFlight), len(dead))
+				}
+				for _, item := range pending {
+					if item.Attempts != 0 {
+						t.Fatalf("nudge %s was charged %d attempt(s) for a prompt nobody answered", item.ID, item.Attempts)
+					}
+				}
+
+				// The prompt is answered. The queue drains without the paste's
+				// reservation running out.
+				sp.promptUp = false
+				drained := func() bool {
+					pending, inFlight, _, err := listQueuedNudges(dir, "worker", time.Now())
+					if err != nil {
+						t.Fatalf("listQueuedNudges: %v", err)
+					}
+					return len(pending)+len(inFlight) == 0
+				}
+				for i := 0; i < 5 && !drained(); i++ {
+					pass()
+				}
+				heldUntilTheReservationRanOut := !drained()
+				if heldUntilTheReservationRanOut {
+					sp.reservationRanOut = true
+					for i := 0; i < 5 && !drained(); i++ {
+						pass()
+					}
+				}
+
+				for _, request := range sp.requests[before:] {
+					id, text, _ := strings.Cut(request, "\x00")
+					if strings.Contains(text, caller.text) && (id != liveID || text != liveText) {
+						t.Errorf("the pasted nudge was asked for under identity %q as %d bytes, want only under its paste's identity %q as the %d bytes pasted",
+							id, len(text), liveID, len(liveText))
+						break
+					}
+				}
+				if heldUntilTheReservationRanOut {
+					t.Errorf("the pasted nudge was held until its paste's reservation ran out")
+				}
+				if pastes, submits := countTextsHolding(sp.pastes, caller.text), countTextsHolding(sp.submitted, caller.text); pastes != 1 || submits != 1 {
+					t.Errorf("the pasted nudge's text was pasted %d time(s) and reached the agent %d time(s), want once each", pastes, submits)
+				}
+				if pastes, submits := countTextsHolding(sp.pastes, other), countTextsHolding(sp.submitted, other); pastes != 1 || submits != 1 {
+					t.Errorf("the other nudge's text was pasted %d time(s) and reached the agent %d time(s), want once each", pastes, submits)
+				}
+				if len(sp.submitted) == 2 && !strings.Contains(sp.submitted[0], caller.text) {
+					t.Errorf("the agent received %q first, want the text that was already in its input line", sp.submitted[0])
+				}
+				pending, inFlight, dead, err = listQueuedNudges(dir, "worker", time.Now())
+				if err != nil {
+					t.Fatalf("listQueuedNudges: %v", err)
+				}
+				if len(pending)+len(inFlight)+len(dead) != 0 || sp.lineText != "" {
+					t.Errorf("pending=%d inFlight=%d dead=%d line=%q, want both nudges delivered and acknowledged", len(pending), len(inFlight), len(dead), sp.lineText)
+				}
+			})
+		}
 	}
 }
 

@@ -1761,6 +1761,11 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store beads.Stor
 			if errors.Is(nudgeErr, runtime.ErrNudgeSubmitUnconfirmed) {
 				item, _ = failedQueuedNudge(item, nudgeErr, time.Now())
 			}
+			if result.Landed() && errors.Is(nudgeErr, runtime.ErrPendingInteraction) {
+				// The nudge's text is in the input line under item.ID, and a
+				// permission prompt refused its Enter: it is queued below.
+				item = queuedAfterLivePaste(item, time.Now())
+			}
 			if nudgeErr == nil && result.Landed() {
 				telemetry.RecordNudge(context.Background(), target.agent.QualifiedName(), nil)
 				var sessFront *session.Store
