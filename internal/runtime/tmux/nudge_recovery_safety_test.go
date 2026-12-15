@@ -81,6 +81,14 @@ func (p *recoveryPane) render() string {
 }
 
 func (p *recoveryPane) exec(args []string) (string, error) {
+	if i := slices.Index(args, ";"); i >= 0 {
+		before, err := p.exec(args[:i])
+		if err != nil {
+			return "", err
+		}
+		after, err := p.exec(args[i+1:])
+		return strings.TrimSpace(before + "\n" + after), err
+	}
 	if i := slices.Index(args, "if-shell"); i >= 0 {
 		r := args[i+1:]
 		condition, command := r[3], r[4]
@@ -133,6 +141,11 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 			return strconv.Itoa(p.width), nil
 		}
 		return "120", nil
+	case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_id}"):
+		format := strings.ReplaceAll(args[len(args)-1], "#{pane_id}", "%0")
+		return recoveryFormatValue.ReplaceAllStringFunc(format, func(field string) string {
+			return p.options[recoveryFormatValue.FindStringSubmatch(field)[1]]
+		}), nil
 	case slices.Contains(args, "show-hooks"):
 		return args[len(args)-1] + `[0] set-option -p -t "%0" @gc-nudge-draft-payload ''`, nil
 	case slices.Contains(args, "show-options"):
@@ -147,6 +160,9 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		if p.onPaste != nil {
 			p.onPaste()
 		}
+	case slices.Contains(args, "respawn-pane"), slices.Contains(args, "send-keys") && args[len(args)-1] == "C-c":
+		// The line disappears without a submit. Pane options survive both.
+		p.draft, p.busy = "", false
 	case slices.Contains(args, "send-keys") && args[len(args)-1] == "Enter":
 		p.enter()
 	}
@@ -211,6 +227,7 @@ func TestNudgeRecoveryInlineAndPending(t *testing.T) {
 	t.Run("retained paste without another caller", checkRetainedPasteNoLaterCaller)
 	t.Run("recover retained paste before next delivery", checkRetainedPasteTiming)
 	t.Run("recheck retained input", checkRetainedPasteInput)
+	t.Run("pane reset", checkRetainedPasteReset)
 	t.Run("observed boxed indentation survives recovery reads", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			tm, pane := newRecoveryPane(t)
@@ -1524,6 +1541,107 @@ func checkRetainedPasteTiming(t *testing.T) {
 					if err != nil || retry.Submit != runtime.NudgeSubmitConfirmed || len(p.submitted) != 2 {
 						t.Fatalf("late owner delivery=%+v err=%v submitted=%q", retry, err, p.submitted)
 					}
+				}
+			})
+		})
+	}
+}
+
+func checkRetainedPasteReset(t *testing.T) {
+	const message = "queued reminder"
+	t.Run("interrupt during recheck", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, p := newRecoveryPane(t)
+			p.busy, p.loseEnter = true, true
+			interrupted := false
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				out, err := p.exec(args)
+				if !interrupted && p.options[retainedNudgeOption("owner")] != "" {
+					interrupted = true
+					if err := (&Provider{tm: tm}).Interrupt(t.Name()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return out, err
+			}}
+			first, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
+			if !interrupted || err != nil || first.Submit != runtime.NudgeSubmitNotSubmitted || p.draft != "" {
+				t.Fatalf("interrupted=%v submit=%s err=%v draft=%q", interrupted, first.Submit, err, p.draft)
+			}
+			p.loseEnter = false
+			retry, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
+			if err != nil || !retry.Landed() || !slices.Equal(p.submitted, []string{message}) {
+				t.Fatalf("retry=%s err=%v submitted=%q", retry.Submit, err, p.submitted)
+			}
+		})
+	})
+	for _, tc := range []struct {
+		name                                     string
+		interrupt, nextFirst, lateEnter, pending bool
+		resetAfterRead                           string
+	}{
+		{name: "relaunch"},
+		{name: "relaunch before another delivery", nextFirst: true},
+		{name: "relaunch during pending recovery", pending: true},
+		{name: "interrupt", interrupt: true},
+		{name: "interrupt before another delivery", interrupt: true, nextFirst: true},
+		{name: "late Enter before relaunch", lateEnter: true},
+		{name: "late Enter before interrupt", interrupt: true, lateEnter: true},
+		{name: "relaunch while reading receipt", resetAfterRead: retainedNudgeOption("owner")},
+		{name: "relaunch after reading draft", resetAfterRead: nudgeDraftShapeOption},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, p := newRecoveryPane(t)
+				p.busy, p.loseEnter = true, true
+				first, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
+				if err != nil || first.Submit != runtime.NudgeSubmitNotSubmitted || p.draft != message {
+					t.Fatalf("staging delivery=%+v err=%v draft=%q", first, err, p.draft)
+				}
+				p.loseEnter = false
+				wantPastes := 1
+				if tc.pending {
+					p.options[recoveredNudgeOption("owner")] = "pending:" + runtime.NudgePayloadDigest(message)
+				}
+				if tc.lateEnter {
+					p.enter()
+					wantPastes = 0
+				}
+				switch {
+				case tc.resetAfterRead != "":
+					tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+						out, err := p.exec(args)
+						if slices.Contains(args, "show-options") && args[len(args)-1] == tc.resetAfterRead {
+							tm.exec = &fakeExecutor{fn: p.exec}
+							if err := tm.RespawnPane(t.Name(), "agent"); err != nil {
+								t.Fatal(err)
+							}
+						}
+						return out, err
+					}}
+				case tc.interrupt:
+					err = (&Provider{tm: tm}).Interrupt(t.Name())
+				default:
+					err = tm.RespawnPaneWithWorkDir(t.Name(), "/work", "agent")
+				}
+				if err != nil || (tc.resetAfterRead == "" && p.draft != "") {
+					t.Fatalf("reset err=%v draft=%q", err, p.draft)
+				}
+				want := []string{message}
+				if tc.nextFirst {
+					next, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), "next", "other", p.paste(""))
+					if err != nil || !next.Landed() || !slices.Equal(p.submitted, []string{"next"}) {
+						t.Fatalf("next delivery=%+v err=%v submitted=%q", next, err, p.submitted)
+					}
+					want = []string{"next", message}
+				}
+				pastes := 0
+				retry, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", func(target, text string, delay time.Duration) (int, error) {
+					pastes++
+					return p.paste("")(target, text, delay)
+				})
+				if err != nil || !retry.Landed() || retry.UnconfirmedSubmitError(t.Name()) != nil || pastes != wantPastes || !slices.Equal(p.submitted, want) {
+					t.Fatalf("retry=%s err=%v pastes=%d want=%d submitted=%q want=%q", retry.Submit, err, pastes, wantPastes, p.submitted, want)
 				}
 			})
 		})
