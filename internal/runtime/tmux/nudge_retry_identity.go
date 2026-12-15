@@ -54,9 +54,22 @@ func (t *Tmux) resetPaneInput(target string, action ...string) error {
 	if !ok || strings.HasSuffix(shape, ":") {
 		return nil
 	}
-	line := readNudgeComposer(out[:last], t.resolveIdlePromptPrefix(target), true)
+	prefix := t.resolveIdlePromptPrefix(target)
+	line := readNudgeComposer(out[:last], prefix, true)
 	if _, owned := ownedPasteShape(digest, shape, line.draft); !line.observed || line.draft == "" || !owned {
 		return nil
+	}
+	// Ctrl-C can stop a turn without clearing the composer. Read the same
+	// pane after the key and leave the original retry proof intact only for
+	// the unchanged rendering. A respawn cannot preserve the input line.
+	if len(action) > 0 && action[0] == "send-keys" {
+		content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", pane, "-S", fmt.Sprintf("-%d", promptObservationLines))
+		if err != nil {
+			return fmt.Errorf("checking draft after interrupt: %w", err)
+		}
+		if after := readNudgeComposer(content, prefix, true); after.observed && after.draft == line.draft {
+			return nil
+		}
 	}
 
 	// A newer paste, attachment or completed recovery must win. The reset

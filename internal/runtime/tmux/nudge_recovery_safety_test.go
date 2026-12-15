@@ -28,6 +28,7 @@ type recoveryPane struct {
 	afterEnter      func()
 	width           int
 	attached        bool
+	keepOnInterrupt bool
 }
 
 var (
@@ -160,6 +161,8 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		if p.onPaste != nil {
 			p.onPaste()
 		}
+	case slices.Contains(args, "send-keys") && args[len(args)-1] == "C-c" && p.busy && p.keepOnInterrupt:
+		p.busy = false
 	case slices.Contains(args, "respawn-pane"), slices.Contains(args, "send-keys") && args[len(args)-1] == "C-c":
 		// The line disappears without a submit. Pane options survive both.
 		p.draft, p.busy = "", false
@@ -1578,12 +1581,15 @@ func checkRetainedPasteReset(t *testing.T) {
 	for _, tc := range []struct {
 		name                                     string
 		interrupt, nextFirst, lateEnter, pending bool
+		midTurn, retype                          bool
 		resetAfterRead                           string
 	}{
 		{name: "relaunch"},
 		{name: "relaunch before another delivery", nextFirst: true},
 		{name: "relaunch during pending recovery", pending: true},
 		{name: "interrupt", interrupt: true},
+		{name: "interrupt mid turn", interrupt: true, midTurn: true},
+		{name: "interrupt then retype same text", interrupt: true, retype: true},
 		{name: "interrupt before another delivery", interrupt: true, nextFirst: true},
 		{name: "late Enter before relaunch", lateEnter: true},
 		{name: "late Enter before interrupt", interrupt: true, lateEnter: true},
@@ -1600,6 +1606,11 @@ func checkRetainedPasteReset(t *testing.T) {
 				}
 				p.loseEnter = false
 				wantPastes := 1
+				wantDraft := ""
+				if tc.midTurn {
+					p.keepOnInterrupt = true
+					wantDraft, wantPastes = message, 0
+				}
 				if tc.pending {
 					p.options[recoveredNudgeOption("owner")] = "pending:" + runtime.NudgePayloadDigest(message)
 				}
@@ -1620,12 +1631,22 @@ func checkRetainedPasteReset(t *testing.T) {
 						return out, err
 					}}
 				case tc.interrupt:
+					p.busy = tc.midTurn
 					err = (&Provider{tm: tm}).Interrupt(t.Name())
 				default:
 					err = tm.RespawnPaneWithWorkDir(t.Name(), "/work", "agent")
 				}
-				if err != nil || (tc.resetAfterRead == "" && p.draft != "") {
+				if err != nil || (tc.resetAfterRead == "" && (p.draft != wantDraft || p.busy)) {
 					t.Fatalf("reset err=%v draft=%q", err, p.draft)
+				}
+				if tc.retype {
+					p.draft = message
+					keys := p.enters
+					_, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
+					if !errors.Is(err, ErrNudgeDraftDeferred) || p.enters != keys || p.draft != message || len(p.submitted) != 0 {
+						t.Fatalf("retry on retyped input err=%v enters=%d draft=%q submitted=%q", err, p.enters-keys, p.draft, p.submitted)
+					}
+					return
 				}
 				want := []string{message}
 				if tc.nextFirst {
@@ -1642,6 +1663,13 @@ func checkRetainedPasteReset(t *testing.T) {
 				})
 				if err != nil || !retry.Landed() || retry.UnconfirmedSubmitError(t.Name()) != nil || pastes != wantPastes || !slices.Equal(p.submitted, want) {
 					t.Fatalf("retry=%s err=%v pastes=%d want=%d submitted=%q want=%q", retry.Submit, err, pastes, wantPastes, p.submitted, want)
+				}
+				if tc.midTurn {
+					p.busy = false
+					next, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), "next", "other", p.paste(""))
+					if err != nil || !next.Landed() || !slices.Equal(p.submitted, []string{message, "next"}) {
+						t.Fatalf("next delivery=%+v err=%v submitted=%q", next, err, p.submitted)
+					}
 				}
 			})
 		})
