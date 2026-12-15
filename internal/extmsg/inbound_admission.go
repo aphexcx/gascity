@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -25,12 +26,25 @@ type InboundTurn struct {
 	store                    *InboundReceiptStore
 	root, city, conversation string
 	status                   InboundReceiptStatus
+	attempt                  string
+	saved                    []byte
 	previous, done           chan struct{}
 }
 
+// An unrouted attempt is positive evidence that no pane was touched. Route
+// removes it before fan-out. Older receipts lack this proof and stay closed
+// to replay. The marker is private to SQLite, never part of the wire type.
+type storedInboundReceipt struct {
+	InboundReceiptStatus
+	Unrouted string `json:"unrouted,omitempty"`
+}
+
+// A duplicate in this process must keep its original place in the queue,
+// even across Server replacements. Overlapping processes arbitrate in save.
+var liveInboundAttempts sync.Map // attempt token -> struct{}
+
 // Admit commits the claim before starting any store or pane work. The unique
-// key also arbitrates overlapping processes. Pending sends have no timeout:
-// after a crash the absence of a final verdict is not permission to re-paste.
+// key also arbitrates overlapping processes. Pending sends have no timeout.
 func (s *InboundReceiptStore) Admit(root, city string, msg ExternalInboundMessage, sessions []string) (InboundReceiptStatus, *InboundTurn, error) {
 	ref, err := validateConversationRef(msg.Conversation)
 	if err != nil {
@@ -63,14 +77,15 @@ func (s *InboundReceiptStore) Admit(root, city string, msg ExternalInboundMessag
 	if err != nil {
 		return InboundReceiptStatus{}, nil, err
 	}
-	if prior.State != InboundReceiptUnknown && !retryableInbound(prior) {
-		return prior, nil, nil
+	if prior.State != InboundReceiptUnknown && !prior.retryable() {
+		return prior.InboundReceiptStatus, nil, nil
 	}
 	st := InboundReceiptStatus{ReceiptID: prior.ReceiptID, State: InboundReceiptPending, BegunAt: now, SessionIDs: slices.Clone(sessions)}
 	if st.ReceiptID == "" {
 		st.ReceiptID = "ir-" + rand.Text()
 	}
-	data, err := json.Marshal(st)
+	attempt := rand.Text()
+	data, err := json.Marshal(storedInboundReceipt{InboundReceiptStatus: st, Unrouted: attempt})
 	if err != nil {
 		return InboundReceiptStatus{}, nil, err
 	}
@@ -78,7 +93,9 @@ func (s *InboundReceiptStore) Admit(root, city string, msg ExternalInboundMessag
  ON CONFLICT(city,message) DO UPDATE SET status=excluded.status,expires=NULL`, city, hash[:], st.ReceiptID, data); err != nil {
 		return InboundReceiptStatus{}, nil, err
 	}
+	liveInboundAttempts.Store(attempt, struct{}{})
 	if err := tx.Commit(); err != nil {
+		liveInboundAttempts.Delete(attempt)
 		return InboundReceiptStatus{}, nil, err
 	}
 
@@ -86,16 +103,27 @@ func (s *InboundReceiptStore) Admit(root, city string, msg ExternalInboundMessag
 	if s.tails == nil {
 		s.tails = make(map[string]chan struct{})
 	}
-	turn := &InboundTurn{store: s, root: root, city: city, conversation: conv, status: st, previous: s.tails[conv], done: make(chan struct{})}
+	turn := &InboundTurn{
+		store: s, root: root, city: city, conversation: conv, status: st,
+		attempt: attempt, saved: data, previous: s.tails[conv], done: make(chan struct{}),
+	}
 	s.tails[conv] = turn.done
 	return st, turn, nil
 }
 
-// Only a proven non-delivery can accept another attempt. A fragment or
-// uncertain submit is already pane activity and must never be repeated.
-func retryableInbound(st InboundReceiptStatus) bool {
+func (st storedInboundReceipt) retryable() bool {
+	if st.State == InboundReceiptPending {
+		_, live := liveInboundAttempts.Load(st.Unrouted)
+		return st.Unrouted != "" && !live
+	}
 	d := st.Delivery
-	return d != nil && d.DeliveredBytes == 0 && (d.Status == InboundDeliveryFailed || d.Status == InboundDeliveryHeld || d.Status == InboundDeliveryNoRoute)
+	if d == nil {
+		return false
+	}
+	// SummarizeInboundDelivery only reports partial when no member has a
+	// whole or uncertain copy. Re-posting repairs the truncated reminder.
+	return d.Status == InboundDeliveryPartial || (d.DeliveredBytes == 0 &&
+		(d.Status == InboundDeliveryFailed || d.Status == InboundDeliveryHeld || d.Status == InboundDeliveryNoRoute))
 }
 
 // QueuedAt is the admission time, including time behind earlier turns.
@@ -112,6 +140,7 @@ func (t *InboundTurn) Wait() {
 func (t *InboundTurn) Finish() {
 	t.store.admissionMu.Lock()
 	defer t.store.admissionMu.Unlock()
+	liveInboundAttempts.Delete(t.attempt)
 	close(t.done)
 	if t.store.tails[t.conversation] == t.done {
 		delete(t.store.tails, t.conversation)
@@ -149,7 +178,10 @@ func (t *InboundTurn) save(expires sql.NullInt64) error {
 	if err != nil {
 		return err
 	}
-	result, err := db.Exec("UPDATE receipt SET status=?,expires=? WHERE city=? AND id=? AND expires IS NULL", data, expires, t.city, t.status.ReceiptID)
+	// A restart can reclaim an unrouted attempt while the old process is
+	// still alive. Compare the exact prior bytes (including its unique token)
+	// so only the winner can cross Route or publish a conclusion.
+	result, err := db.Exec("UPDATE receipt SET status=?,expires=? WHERE city=? AND id=? AND expires IS NULL AND status=?", data, expires, t.city, t.status.ReceiptID, t.saved)
 	if err != nil {
 		return err
 	}
@@ -158,8 +190,9 @@ func (t *InboundTurn) save(expires sql.NullInt64) error {
 		return err
 	}
 	if n != 1 {
-		return fmt.Errorf("inbound receipt %q is no longer pending", t.status.ReceiptID)
+		return fmt.Errorf("inbound receipt %q is no longer pending for this attempt", t.status.ReceiptID)
 	}
+	t.saved = data
 	return nil
 }
 
@@ -175,22 +208,28 @@ func (s *InboundReceiptStore) ReadReceipt(root, city, key, id string) (InboundRe
 	}
 	defer closeInboundReceipts(db)
 	now := s.now().UnixNano()
+	var row *sql.Row
 	if key != "" {
 		hash := sha256.Sum256([]byte(key))
-		return scanReceipt(db.QueryRow("SELECT status FROM receipt WHERE city=? AND message=? AND (expires IS NULL OR expires>=?)", city, hash[:], now), "")
+		row = db.QueryRow("SELECT status FROM receipt WHERE city=? AND message=? AND (expires IS NULL OR expires>=?)", city, hash[:], now)
+		id = ""
+	} else {
+		row = db.QueryRow("SELECT status FROM receipt WHERE city=? AND id=? AND (expires IS NULL OR expires>=?)", city, id, now)
 	}
-	return scanReceipt(db.QueryRow("SELECT status FROM receipt WHERE city=? AND id=? AND (expires IS NULL OR expires>=?)", city, id, now), id)
+	st, err := scanReceipt(row, id)
+	return st.InboundReceiptStatus, err
 }
 
-func scanReceipt(row *sql.Row, id string) (InboundReceiptStatus, error) {
+func scanReceipt(row *sql.Row, id string) (storedInboundReceipt, error) {
+	var st storedInboundReceipt
 	var data []byte
 	if err := row.Scan(&data); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return InboundReceiptStatus{ReceiptID: id, State: InboundReceiptUnknown}, nil
+			st.ReceiptID, st.State = id, InboundReceiptUnknown
+			return st, nil
 		}
-		return InboundReceiptStatus{}, err
+		return st, err
 	}
-	var st InboundReceiptStatus
 	if err := json.Unmarshal(data, &st); err != nil {
 		return st, fmt.Errorf("decode inbound receipt: %w", err)
 	}

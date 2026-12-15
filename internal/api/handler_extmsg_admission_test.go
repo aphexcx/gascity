@@ -128,6 +128,65 @@ func (p *orderedInboundProvider) NudgeDelivered(_ string, content []runtime.Cont
 	return runtime.NudgeDelivery{Delivered: true, Bytes: len(text), Submit: runtime.NudgeSubmitConfirmed}, nil
 }
 
+func TestInboundReceiptRestartBeforePaste(t *testing.T) {
+	f := boundInbound(t)
+	p := &orderedInboundProvider{Fake: f.fs.sp, entered: make(chan string, 4), release: make(chan struct{})}
+	close(p.release)
+	f.fs.sessionProvider = p
+	msg := extmsg.ExternalInboundMessage{Conversation: f.ref, ProviderMessageID: "first"}
+	first, turn, err := f.srv.inboundReceipts.Admit(f.fs.CityPath(), f.fs.CityName(), msg, []string{f.id})
+	if err != nil || turn == nil {
+		t.Fatalf("admit: %+v, %v", first, err)
+	}
+	// Stop after durable admission, without recording targets or a verdict.
+	turn.Finish()
+	f.srv = New(f.fs)
+	f.srv.inboundReceipts = extmsg.NewInboundReceiptStore()
+	t.Cleanup(f.srv.waitForBackground)
+	f.post(t, "first")
+	f.srv.waitForBackground()
+	again := f.post(t, "first")
+	f.srv.waitForBackground()
+	if again.Delivery.ReceiptID != first.ReceiptID || again.Delivery.Status != extmsg.InboundDeliveryDelivered ||
+		len(p.entered) != 1 || !strings.Contains(<-p.entered, "private body first") {
+		t.Fatalf("expected one paste after restart, got receipt %v, queued pastes %d", again.Delivery, len(p.entered))
+	}
+}
+
+type shortPasteProvider struct {
+	*runtime.Fake
+	pastes []string
+}
+
+func (p *shortPasteProvider) NudgeDelivered(_ string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	text := runtime.FlattenText(content)
+	if len(p.pastes) == 0 {
+		text = text[:7]
+	}
+	p.pastes = append(p.pastes, text)
+	return runtime.NudgeDelivery{Delivered: true, Bytes: len(text), Submit: runtime.NudgeSubmitConfirmed}, nil
+}
+
+func TestInboundReceiptRepairsShortPasteOnce(t *testing.T) {
+	f := boundInbound(t)
+	p := &shortPasteProvider{Fake: f.fs.sp}
+	f.fs.sessionProvider = p
+	first := f.post(t, "cut")
+	f.srv.waitForBackground()
+	st := f.read(t, "cut")
+	if st.Delivery == nil || st.Delivery.Status != extmsg.InboundDeliveryPartial || st.Delivery.DeliveredBytes != 7 {
+		t.Fatalf("expected a seven-byte fragment, got %v", st.Delivery)
+	}
+	f.post(t, "cut")
+	f.srv.waitForBackground()
+	again := f.post(t, "cut")
+	f.srv.waitForBackground()
+	if again.Delivery.ReceiptID != first.Delivery.ReceiptID || again.Delivery.Status != extmsg.InboundDeliveryDelivered ||
+		len(p.pastes) != 2 || len(p.pastes[1]) != st.Delivery.ExpectedBytes || !strings.Contains(p.pastes[1], "private body cut") {
+		t.Fatalf("expected a fragment then one whole paste, got receipt %v, pastes %d", again.Delivery, len(p.pastes))
+	}
+}
+
 func TestInboundReceiptLostResponseRestartAndLateSubmit(t *testing.T) {
 	f := boundInbound(t)
 	if st := f.read(t, "unknown"); st.State != extmsg.InboundReceiptUnknown {

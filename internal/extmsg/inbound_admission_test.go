@@ -54,6 +54,40 @@ func TestInboundAdmissionSurvivesRestartAndRetention(t *testing.T) {
 	}
 }
 
+func TestInboundAdmissionFencesSupersededTurn(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item"}
+	first, old, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil)
+	if err != nil || old == nil {
+		t.Fatalf("admit: %+v, %v", first, err)
+	}
+	old.Finish()
+	// Reclaim at the same clock tick with identical targets. Even a delayed
+	// writer from the original process must lose before reaching a pane.
+	fresh := newTestReceiptStore(&now)
+	st, next, err := fresh.Admit(root, "city", msg, nil)
+	if err != nil || next == nil || st.ReceiptID != first.ReceiptID {
+		t.Fatalf("reclaim: %+v, %v", st, err)
+	}
+	if err := old.Route([]string{"stale"}); err == nil {
+		t.Fatal("superseded attempt could still paste")
+	}
+	if err := old.Conclude(FailedInboundDelivery(first.ReceiptID, "stale")); err == nil {
+		t.Fatal("superseded attempt overwrote the new receipt")
+	}
+	if err := next.Route([]string{"current"}); err != nil {
+		t.Fatal(err)
+	}
+	next.Finish()
+	// A crash after Route leaves the paste uncertain even after the owner
+	// is gone. The durable marker alone must now suppress redelivery.
+	pending, again, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil)
+	if err != nil || again != nil || pending.State != InboundReceiptPending || !slices.Equal(pending.SessionIDs, []string{"current"}) {
+		t.Fatalf("replayed an uncertain paste: %+v, %v", pending, err)
+	}
+}
+
 func TestInboundAdmissionRetryEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		status InboundDeliveryStatus
@@ -65,7 +99,7 @@ func TestInboundAdmissionRetryEvidence(t *testing.T) {
 		{InboundDeliveryNoRoute, 0, true},
 		{InboundDeliveryDelivered, 10, false},
 		{InboundDeliveryPending, 10, false},
-		{InboundDeliveryPartial, 3, false},
+		{InboundDeliveryPartial, 3, true},
 	} {
 		t.Run(string(tc.status), func(t *testing.T) {
 			root := t.TempDir()
