@@ -315,6 +315,11 @@ func initAlreadyInitialized(stderr io.Writer) int {
 	return initExitAlreadyInitialized
 }
 
+// errInitAlreadyInitialized is returned by a check that runs before doInit
+// when it finds a folder doInit refuses as already initialized; the caller
+// answers it with initAlreadyInitialized.
+var errInitAlreadyInitialized = errors.New("already initialized")
+
 // initRefusesExistingCityFS reports whether doInit refuses cityPath as
 // already initialized: it holds the runtime scaffold, or a city.toml that
 // wiz cannot bootstrap a runtime scaffold around.
@@ -568,6 +573,9 @@ func cmdInitWithPreparedWizardInternal(args []string, prepared wizardConfig, pre
 		wiz = defaultWizardConfig()
 	}
 	if err := preflightInitSelectedProviders(cityPath, wiz, skipProviderReadiness); err != nil {
+		if errors.Is(err, errInitAlreadyInitialized) {
+			return initAlreadyInitialized(stderr)
+		}
 		fmt.Fprintf(stderr, "gc init: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -774,6 +782,15 @@ func preflightInitSelectedProviders(cityPath string, wiz wizardConfig, skip bool
 	if skip || len(providers) == 0 {
 		return nil
 	}
+	existingCity := initRefusesExistingCityFS(fsys.OSFS{}, cityPath, wiz)
+	// A GC_PROVIDER_PROBE_PATH entry holding ".." is left out of the walk, so
+	// readiness may miss a program it names. On a folder doInit refuses as
+	// already initialized, that miss must not replace the refusal: answer the
+	// refusal here. Every other request asks readiness first. A folder gc init
+	// can resume never reaches here; it resumes before the preflight.
+	if existingCity && api.ProviderProbeDropsParentEntry() {
+		return errInitAlreadyInitialized
+	}
 	items, err := initProbeProvidersReadiness(context.Background(), providers, true)
 	if err != nil {
 		return fmt.Errorf("checking provider readiness: %w", err)
@@ -782,10 +799,11 @@ func preflightInitSelectedProviders(cityPath string, wiz wizardConfig, skip bool
 	// program that the finish's provider resolution, like a session's start,
 	// looks for on PATH and does not find. Then resolve each ready provider
 	// here the way the finish will, so gc init refuses it before it writes
-	// the city. With no named folder the preflight is readiness alone, and
-	// on a folder doInit refuses as already initialized it is readiness
-	// alone too, so that refusal is not masked by the lookup.
-	resolveReady := api.ProviderProbeUsesNamedDirs() && !initRefusesExistingCityFS(fsys.OSFS{}, cityPath, wiz)
+	// the city; a named folder the fixed list already walks counts too, and
+	// so does an entry the walk drops. With no named folder the preflight is
+	// readiness alone, and on a folder doInit refuses as already initialized
+	// it is readiness alone too, so that refusal is not masked by the lookup.
+	resolveReady := api.ProviderProbeUsesNamedDirs() && !existingCity
 	var blockers []string
 	for _, provider := range providers {
 		item, ok := items[provider]
