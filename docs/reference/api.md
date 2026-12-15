@@ -152,9 +152,13 @@ the fixed list already walks or one the walk drops for holding `..`,
 `gc init` run from its wizard or with a provider flag, and without
 `--skip-provider-readiness`, also looks each ready provider up on `PATH`,
 as its finish does, and refuses one it cannot find there before it writes
-the city. A target that is already initialized is refused as such first,
-whatever the providers' readiness. `gc init --file` and `--from` write the
-city first, and only their finish does that lookup, after.
+the city. When the variable holds an entry the walk drops for `..`,
+readiness may miss a program that entry names, so `gc init` refuses a
+target that is already initialized as such before it checks readiness; a
+target holding a whole city resumes instead, and an interactive wizard that
+finds no configured coding agent stops before either. `gc init --file` and
+`--from` write the city first, and only their finish does that lookup,
+after.
 
 ## External-conversation bindings
 

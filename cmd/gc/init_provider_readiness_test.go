@@ -1301,8 +1301,45 @@ func TestCmdInitAlreadyInitializedWhenNamedParentEntryIsDropped(t *testing.T) {
 	}
 }
 
-// treeSnapshot lists every path under root with its size, one per line, so a
-// test can see that a command wrote nothing there.
+// TestCmdInitReadinessRefusalFirstWithoutProbePath holds the base's order of
+// gc init's refusals with GC_PROVIDER_PROBE_PATH unset: on a folder holding
+// only city.toml, a selected codex installed in the home's .local/bin but not
+// signed in is refused by the readiness preflight (exit 1), not as already
+// initialized. Only a probe-path entry the walk drops for ".." puts the
+// "already initialized" refusal first.
+func TestCmdInitReadinessRefusalFirstWithoutProbePath(t *testing.T) {
+	homeDir := stubCodexReadyOffPATH(t, func(homeDir string) string {
+		return filepath.Join(homeDir, ".local", "bin")
+	})
+	if err := os.Remove(filepath.Join(homeDir, ".codex", "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	unsetTestEnv(t, "GC_PROVIDER_PROBE_PATH")
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := treeSnapshot(t, cityPath)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--default-provider", "codex", "--no-start", cityPath}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("gc init = %d, want 1 (the readiness refusal); stderr=%s", code, stderr.String())
+	}
+	if want := "provider readiness preflight failed: Codex: needs authentication"; !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+	}
+	if after := treeSnapshot(t, cityPath); after != before {
+		t.Fatalf("city folder changed:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+}
+
+// treeSnapshot lists every path under root with its file contents, one per
+// line, so a test can see that a command wrote nothing there.
 func treeSnapshot(t *testing.T, root string) string {
 	t.Helper()
 	var b strings.Builder
@@ -1310,15 +1347,15 @@ func treeSnapshot(t *testing.T, root string) string {
 		if err != nil {
 			return err
 		}
-		info, err := d.Info()
-		if err != nil {
+		content, err := os.ReadFile(path)
+		if err != nil && !d.IsDir() {
 			return err
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(&b, "%s %v %d\n", rel, d.IsDir(), info.Size())
+		fmt.Fprintf(&b, "%s %v %q\n", rel, d.IsDir(), content)
 		return nil
 	})
 	if err != nil {

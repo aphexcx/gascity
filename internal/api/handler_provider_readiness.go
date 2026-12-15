@@ -803,6 +803,13 @@ func ProviderProbeUsesNamedDirs() bool {
 	return len(providerProbeAbsoluteEntries(os.Getenv(providerProbeNamedDirsEnv))) > 0
 }
 
+// ProviderProbeDropsParentEntry reports whether GC_PROVIDER_PROBE_PATH holds
+// an absolute entry the readiness walk drops for holding "..", so readiness
+// may miss a program that entry names.
+func ProviderProbeDropsParentEntry() bool {
+	return slices.ContainsFunc(providerProbeAbsoluteEntries(os.Getenv(providerProbeNamedDirsEnv)), pathHasParentElement)
+}
+
 // providerProbeNamedDirs returns the folders of a PATH-form list the walk
 // probes: its absolute entries in the order given, cleaned, without an entry
 // holding a ".." element. Cleaning resolves that ".." as text, and after a
