@@ -10256,7 +10256,7 @@ func TestReaperStaleCloseDisabled(t *testing.T) {
 				t.Errorf("stale age query present = %v, disabled = %v", got, tc.disabled)
 			}
 			if tc.wantHours != "" {
-				want := "updated_at < DATE_SUB(NOW(), INTERVAL " + tc.wantHours + " HOUR)"
+				want := "updated_at < DATE_SUB(UTC_TIMESTAMP(), INTERVAL " + tc.wantHours + " HOUR)"
 				if !strings.Contains(string(queries), want) {
 					t.Errorf("want stale age query with %q, got:\n%s", want, queries)
 				}
