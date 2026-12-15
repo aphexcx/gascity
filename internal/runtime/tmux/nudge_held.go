@@ -106,24 +106,36 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 	return time.UnixMilli(at), normalizedNudgeDigest(draft) == parts[3]
 }
 
-// retryRetainedPaste records the timestamped rendering that survived submit
-// verification. Fence the owner's retry before waiting because the original
-// Enter can still land during the wait.
+// retryRetainedPaste records a timestamped rendering whose departure could
+// not be verified. An empty status means no retry receipt was established.
+// Fence the owner's retry before waiting because Enter can still land.
+//
+// The rendering was either read still in the input line after submit
+// verification, or it could not be read at all (hidden): after a submit that
+// an idle pane answered by turning busy, a redraw drew over the input line.
 //
 // look, when set, is the delivery's look for a pending permission prompt
-// (#2892). It is taken three times: before the retained mark is recorded,
-// after the wait and immediately before the read of the input line that can
-// acknowledge the message, and immediately before the one Enter this recheck
-// may send. The reads after that Enter take no look: an Enter that was sent
-// makes an emptied line evidence of a submit. A refused look sends
-// no key and is returned as it is: a prompt it found ends the delivery as a
-// pending interaction with the paste reported not submitted (deliverNudge).
-// Refused before the mark, it records none: a prompt hides the input line, and
-// the mark is read by the next delivery as "this paste was last seen in the
-// line". Refused before the Enter, the paste stays in the line with its mark,
-// which the next delivery reads only after a look of its own
-// (recoveredNudgeStatus).
-func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix string, look func() error) (runtime.NudgeSubmit, error) {
+// (#2892). It is taken three times: beside the retained mark, after the wait
+// and immediately before the read of the input line that can acknowledge the
+// message, and immediately before the one Enter this recheck may send. The
+// reads after that Enter take no look: an Enter that was sent makes an emptied
+// line evidence of a submit. A refused look sends no key and is returned as it
+// is: a prompt it found ends the delivery as a pending interaction
+// (deliverNudge).
+//
+// For a paste read in the line the first look comes before the mark, and
+// refused it records none: a prompt hides the input line, and the mark is read
+// by the next delivery as "this paste was last seen in the line". That paste
+// keeps its place behind the prompt and the retry finds it there.
+//
+// For a hidden paste the mark comes first and the look after it. The mark is
+// the retry receipt: the submit may have taken, and without the receipt the
+// owner's retry would find an empty line and paste a second copy. Recording it
+// reads nothing from the line and sends no key, so a prompt cannot mislead it.
+//
+// Refused after the mark, the paste keeps its mark, which the next delivery
+// reads only after a look of its own (recoveredNudgeStatus).
+func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix string, hidden bool, look func() error) (runtime.NudgeSubmit, error) {
 	digest := runtime.NudgePayloadDigest(message)
 	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
 	if err != nil {
@@ -133,7 +145,7 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 	if _, owned := ownedPasteShape(digest, shape, draft); !owned || strings.HasSuffix(shape, ":") {
 		return "", nil
 	}
-	if look != nil {
+	if look != nil && !hidden {
 		if err := look(); err != nil {
 			return "", err
 		}
@@ -149,41 +161,52 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 	if strings.TrimSpace(out) != "" {
 		return "", nil
 	}
+	if look != nil && hidden {
+		// The receipt is in. A prompt that is already up ends the recheck
+		// here, before its wait: nothing was read and no key is sent.
+		if err := look(); err != nil {
+			return runtime.NudgeSubmitUnconfirmed, err
+		}
+	}
 
 	// A one-shot caller may never come back. Give the pane one chance to
 	// settle while we still hold the session lock. Never re-paste.
 	time.Sleep(submitDraftRecoveryBackoff)
 	if _, err := t.nudgeDraftOwnershipHook(session, target, false); err != nil {
-		return "", err
+		return runtime.NudgeSubmitUnconfirmed, err
 	}
 	// The read below settles the delivery: a line read empty counts as a late
 	// Enter and acknowledges the message. A prompt that came up during the
 	// wait is drawn in place of the input line, so the look is taken again
-	// immediately before that read.
+	// immediately before that read. The receipt stands, so a refusal reports
+	// the submit unconfirmed.
 	if look != nil {
 		if err := look(); err != nil {
-			return "", err
+			return runtime.NudgeSubmitUnconfirmed, err
 		}
 	}
 	read := func(content string) composerReading { return readNudgeComposer(content, prefix, true) }
 	before, err := t.observeOwnedPaste(target, digest, draft, read)
 	if err != nil {
-		return "", err
+		return runtime.NudgeSubmitUnconfirmed, err
 	}
 	if !before.drafted {
 		return runtime.NudgeSubmitUnverified, nil
 	}
 	if before.busy {
-		return "", nil
+		return runtime.NudgeSubmitNotSubmitted, nil
 	}
 	if err := t.submitOwnedPaste(session, target, digest, id, look); err != nil {
-		return "", err
+		return runtime.NudgeSubmitNotSubmitted, err
 	}
 	t.WakePaneIfDetached(session)
 	time.Sleep(submitProofPollInterval)
 	after, err := t.observeOwnedPaste(target, digest, draft, read)
-	if err != nil || after.drafted {
-		return "", err
+	if err != nil {
+		return runtime.NudgeSubmitUnconfirmed, err
+	}
+	if after.drafted {
+		return runtime.NudgeSubmitNotSubmitted, nil
 	}
 	if after.busy {
 		return runtime.NudgeSubmitConfirmed, nil

@@ -3582,8 +3582,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// error comes from the one translation (unconfirmedSubmitError).
 		if waitForRender && renderingRecorded {
 			recordedDraft := rendering.draft
-			stillInLine := func() bool {
-				return !ownershipLost && t.nudgeDraftStillInLine(target, message, prefix, &rendering, requireDetached)
+			observe := func() nudgeSubmitProof {
+				if ownershipLost {
+					return nudgeSubmitLeftLine
+				}
+				return t.observeNudgeSubmit(target, message, prefix, &rendering, requireDetached)
 			}
 			resend := func() error {
 				if rendering.draft != recordedDraft {
@@ -3591,35 +3594,64 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				}
 				return sendSubmit()
 			}
-			if proveNudgeSubmit(resend, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
+			proof := proveNudgeSubmit(resend, wake, observe, time.Sleep)
+			// A busy transition can be a redraw that temporarily hides the
+			// composer. Only a retry owner can use a retained receipt to
+			// resolve that ambiguity without risking another paste.
+			recheckBusy := submitted && deliveryID != "" && proof == nudgeSubmitUnreadable
+			if proof == nudgeSubmitStillInLine || recheckBusy {
 				submitted = false
 				// A look that refused a re-send above stopped the re-sends of
 				// this delivery (see lookRefused). The recheck below is not one
 				// of them: it may press Enter once more only after a look of
 				// its own, taken immediately before that key, and only on the
 				// unchanged owned paste of a detached, idle pane. With the
-				// prompt still up it sends nothing and records nothing.
+				// prompt still up it sends nothing, and it records nothing for
+				// a paste it read in the line. For a paste the redraw hid it
+				// records the retry receipt first (see retryRetainedPaste).
 				if !t.cfg.DisableOpaquePasteRecovery && !ownershipLost && rendering.draft == recordedDraft {
-					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix, prompt.check)
+					hidden := proof == nudgeSubmitUnreadable
+					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix, hidden, prompt.check)
 					if errors.Is(retryErr, runtime.ErrPendingInteraction) {
 						// A look of the recheck found a permission prompt. The
 						// delivery ends the way the look before the first
-						// submit ends it (lookRefused): the paste is in the
-						// input line, not submitted, and the refusal stands
-						// beside that evidence. A caller then waits for the
-						// prompt to be answered (the queue releases the nudge
-						// with its delay) instead of counting a failed attempt
-						// against a nudge that only met a prompt.
-						log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; the paste is still in the input line and a permission prompt is up, no key sent: %v", target, runtime.NudgePayloadDigest(message), retryErr)
-						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, retryErr
+						// submit ends it (lookRefused): the refusal stands
+						// beside the evidence of a landed paste. A caller then
+						// waits for the prompt to be answered (the queue
+						// releases the nudge with its delay) instead of
+						// counting a failed attempt against a nudge that only
+						// met a prompt.
+						//
+						// A paste that was read in the line is reported not
+						// submitted. A hidden paste was never read: its submit
+						// may have taken, so it is reported unconfirmed, and
+						// the owner's retry settles it against the receipt.
+						refused := runtime.NudgeSubmitNotSubmitted
+						if hidden && status != runtime.NudgeSubmitNotSubmitted {
+							refused = runtime.NudgeSubmitUnconfirmed
+						}
+						log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; submit=%s and a permission prompt is up, no key sent: %v", target, runtime.NudgePayloadDigest(message), refused, retryErr)
+						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: refused}, retryErr
 					}
 					if retryErr != nil {
 						log.Printf("tmux nudge: rechecking retained paste for %q: %v", target, retryErr)
 					}
-					if status != "" {
+					switch status {
+					case runtime.NudgeSubmitNotSubmitted:
+						proof = nudgeSubmitStillInLine
+					case runtime.NudgeSubmitUnconfirmed:
+						if proof == nudgeSubmitUnreadable {
+							return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: status}, nil
+						}
+					case runtime.NudgeSubmitConfirmed, runtime.NudgeSubmitUnverified:
 						submitted = status == runtime.NudgeSubmitConfirmed
 						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: status}, nil
 					}
+				}
+				if proof == nudgeSubmitUnreadable {
+					// Without a retained receipt, retrying after a late Enter
+					// could paste the same reminder a second time.
+					return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitOwnershipLost}, nil
 				}
 				log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the paste is still in the input line after submit verification", target, runtime.NudgePayloadDigest(message))
 				var recordErr error
