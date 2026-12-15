@@ -34,7 +34,11 @@ func main(){
 	visible := !stale
 	input := ""
 	var timer *time.Timer
-	composer := func() { fmt.Print("\r\x1b[2K│ ❯ " + input) }
+	// The input row is a plain prompt row, the row this package's other
+	// real-tmux nudge fakes draw (buildBusyOnEnterBinary). A box row with no
+	// closing border under it is not an input line this fork's delivery can
+	// read (readNudgeComposer), and it holds a nudge to a pane it cannot read.
+	composer := func() { fmt.Print("\r\x1b[2K❯ " + input) }
 	if stale {
 		fmt.Print(survey + "SURVEY_DISMISSED" + strings.Repeat("\n", 40))
 	} else {
