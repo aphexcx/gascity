@@ -453,6 +453,63 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 		})
 	})
 
+	// A nudge whose paste landed and whose first Enter the look refused is
+	// queued by its sender under the paste's identity. Once the prompt is
+	// answered, the queued delivery asks for the same text under that
+	// identity: it finds its own paste, sends the submit only, with its look,
+	// and never pastes a second time.
+	t.Run("own paste left unsent by a prompt, the queued delivery of the same text submits it once the prompt is answered", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			pane.promptAfterPaste = true
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted || pane.enters != 0 {
+				t.Fatalf("live attempt = %+v, %v, enters=%d, want a landed paste, no Enter and the refusal", d, err, pane.enters)
+			}
+
+			pane.promptAfterPaste, pane.pasted = false, false // the prompt is answered
+			looks := pane.looks
+			d, err = tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitConfirmed {
+				t.Fatalf("queued delivery = %+v, %v, want the waiting paste submitted at once", d, err)
+			}
+			if pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) || pane.enters != 1 {
+				t.Fatalf("pasted=%t submitted=%q enters=%d, want no second paste and the one paste submitted once", pane.pasted, pane.submitted, pane.enters)
+			}
+			if got := pane.looks - looks; got < 2 {
+				t.Fatalf("looks = %d, want at least 2 (under the lock, before the submit)", got)
+			}
+		})
+	})
+
+	// The same waiting paste, and a delivery under the same identity that
+	// asks for other text (what a queued delivery would be if it did not ask
+	// for the bytes its live attempt pasted). The waiting paste is an earlier
+	// paste of that owner, reserved for its retry: the delivery is deferred,
+	// no key is sent, nothing is pasted over or after the waiting paste, and
+	// the paste stays in the input line.
+	t.Run("own paste left unsent by a prompt, a delivery of other text under its identity is held and types nothing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			pane.promptAfterPaste = true
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || pane.enters != 0 {
+				t.Fatalf("live attempt = %+v, %v, enters=%d, want a landed paste, no Enter and the refusal", d, err, pane.enters)
+			}
+
+			pane.promptAfterPaste, pane.pasted = false, false // the prompt is answered
+			d, err = tm.deliverNudge(t.Name(), "the same message in other words", "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			var owner *runtime.NudgeRetryOwnerError
+			if !errors.Is(err, ErrNudgeDraftDeferred) || !errors.As(err, &owner) || owner.ID != "owner" {
+				t.Fatalf("delivery of other text = %+v, %v, want it deferred behind the paste's own reservation", d, err)
+			}
+			if d.Landed() || pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || len(pane.submitted) != 0 || pane.draft != guardedNudgeMessage {
+				t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d submitted=%q draft=%q, want nothing typed and the waiting paste kept",
+					d, pane.pasted, pane.keys, pane.enters, pane.submitted, pane.draft)
+			}
+		})
+	})
+
 	// A relaunch in the pane empties the input line over an unsent paste and
 	// retires the paste's marks, so its owner's retry pastes the message
 	// again. That paste is a new one and gets the look before it: with the

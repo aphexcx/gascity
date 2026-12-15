@@ -1331,7 +1331,11 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 		DeliveryID: retryID,
 		Text:       message,
 		Delivery:   delivery,
-		Source:     "session",
+		// The source the queue names for this nudge (queueSessionNudgeWithWorker).
+		// A wait-idle attempt pastes a reminder block that names it, and a nudge
+		// queued after that paste is delivered under the paste's identity: its
+		// delivery resumes the paste only when it asks for the same bytes.
+		Source: firstNonEmpty(target.holdSource, "session"),
 	})
 	if err != nil && errors.Is(err, tmux.ErrNudgeSubmitDeliveredUnobserved) {
 		// The submit Enter was delivered and the composer drained; only the

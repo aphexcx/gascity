@@ -8392,12 +8392,15 @@ func TestDeliverSessionNudgeImmediateRefusesPendingPermissionPrompt(t *testing.T
 // prompt to show the look the CLI takes before delivery.
 type pasteThenPromptFake struct {
 	*runtime.Fake
-	// deliveryIDs holds the delivery identity of each live attempt.
+	// deliveryIDs holds the delivery identity of each attempt, and texts the
+	// text the runtime was asked to paste.
 	deliveryIDs []string
+	texts       []string
 }
 
 func (p *pasteThenPromptFake) NudgeNowDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
 	p.deliveryIDs = append(p.deliveryIDs, runtime.NudgeIdentity(content))
+	p.texts = append(p.texts, runtime.FlattenText(content))
 	return runtime.NudgeDelivery{Delivered: true, Bytes: len(runtime.FlattenText(content)), Submit: runtime.NudgeSubmitNotSubmitted},
 		fmt.Errorf("%w: session %q is waiting on a permission prompt (Bash: date, request tmux-abc123); answer it with respond (approve or deny) before sending text", runtime.ErrPendingInteraction, name)
 }
@@ -8459,6 +8462,59 @@ func TestDeliverSessionNudgeWaitIdleQueuesAPastedNudgeUnderItsDeliveryID(t *test
 	}
 	if got := nudgequeue.DeliveryIdentity(pending); got != sp.deliveryIDs[0] {
 		t.Fatalf("queued nudge will be delivered as %q, want the identity %q its text was pasted under", got, sp.deliveryIDs[0])
+	}
+}
+
+// TestWaitIdleNudgeQueuedBehindAPromptIsDeliveredAsTheTextItPasted measures
+// the two texts of one wait-idle nudge: the text its live attempt pastes
+// (worker.RuntimeHandle's reminder block) and the text the queue's delivery
+// pastes for the nudge it queued (formatNudgeInjectOutput, through
+// tryDeliverQueuedNudgesByPoller). The live attempt here pastes and is then
+// refused its Enter by a permission prompt, so the nudge is queued under the
+// paste's identity. The queued delivery finds that paste by its text: with
+// the same bytes it resumes the paste and sends the submit only; with other
+// bytes the paste is an earlier paste of the same owner and waits for the
+// tmux runtime's recovery. Both deliveries must therefore ask the runtime
+// for the same bytes under the same identity, whatever the nudge's source.
+func TestWaitIdleNudgeQueuedBehindAPromptIsDeliveredAsTheTextItPasted(t *testing.T) {
+	for _, tc := range []struct{ name, holdSource, holdKey string }{
+		{name: "plain nudge"},
+		{name: "order-keyed nudge", holdSource: "order", holdKey: "order-run-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp, target := pasteThenPromptSession(t)
+			target.holdSource, target.holdKey = tc.holdSource, tc.holdKey
+			prev := startNudgePoller
+			startNudgePoller = func(string, string, string) error { return nil }
+			t.Cleanup(func() { startNudgePoller = prev })
+
+			var stdout, stderr bytes.Buffer
+			if code := deliverSessionNudgeWithProvider(target, sp, nudgeDeliveryWaitIdle, &stdout, &stderr); code != 0 {
+				t.Fatalf("deliverSessionNudgeWithProvider = %d, want 0; stderr: %s", code, stderr.String())
+			}
+			if len(sp.texts) != 1 {
+				t.Fatalf("live attempts = %d, want 1; stdout: %s", len(sp.texts), stdout.String())
+			}
+
+			// The queue's delivery of the nudge that was just queued.
+			idle := time.Now().Add(-time.Minute)
+			delivered, err := tryDeliverQueuedNudgesByPoller(target, nil, nil, sp, 0, worker.LiveObservation{Running: true, LastActivity: &idle})
+			if err != nil || delivered {
+				t.Fatalf("tryDeliverQueuedNudgesByPoller = %t, %v, want the nudge kept queued behind the prompt", delivered, err)
+			}
+			if len(sp.texts) != 2 {
+				t.Fatalf("attempts = %d, want the live one and the queued one", len(sp.texts))
+			}
+			live, queued := sp.texts[0], sp.texts[1]
+			t.Logf("MEASURE live=%d bytes digest %s id %s; queued=%d bytes digest %s id %s",
+				len(live), runtime.NudgePayloadDigest(live), sp.deliveryIDs[0], len(queued), runtime.NudgePayloadDigest(queued), sp.deliveryIDs[1])
+			if sp.deliveryIDs[0] == "" || sp.deliveryIDs[0] != sp.deliveryIDs[1] {
+				t.Fatalf("delivery identities = %q, want the queued delivery under the live attempt's identity", sp.deliveryIDs)
+			}
+			if live != queued || runtime.NudgePayloadDigest(live) != runtime.NudgePayloadDigest(queued) {
+				t.Fatalf("the queued delivery pastes other bytes than the live attempt pasted:\nlive:   %q\nqueued: %q", live, queued)
+			}
+		})
 	}
 }
 
