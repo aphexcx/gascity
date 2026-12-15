@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -195,5 +196,122 @@ func TestNudgeDeliveryWithoutALookTakesNone(t *testing.T) {
 		if err != nil || !d.Landed() || pane.looks != 0 {
 			t.Fatalf("delivery = %+v, %v, looks = %d, want a delivery with no look", d, err, pane.looks)
 		}
+	})
+}
+
+// keyRecordingPane is a promptGuardedPane that records every command that
+// would put a key into the pane: a send-keys the fake ran (alone or as the
+// taken branch of an if-shell) and a paste-buffer. The paste itself goes
+// through the paste function and is seen as pane.pasted.
+type keyRecordingPane struct {
+	*promptGuardedPane
+	keys []string
+}
+
+func newKeyRecordingPane(t *testing.T) (*Tmux, *keyRecordingPane) {
+	t.Helper()
+	tm, base := newPromptGuardedPane(t)
+	pane := &keyRecordingPane{promptGuardedPane: base}
+	tm.exec = &fakeExecutor{fn: pane.exec}
+	return tm, pane
+}
+
+func (p *keyRecordingPane) exec(args []string) (string, error) {
+	if i := slices.Index(args, "if-shell"); i >= 0 {
+		r := args[i+1:]
+		command := r[4]
+		if !p.condition(r[3]) {
+			command = ""
+			if len(r) >= 6 {
+				command = r[5]
+			}
+		}
+		if strings.HasPrefix(command, "send-keys") {
+			p.keys = append(p.keys, command)
+		}
+	} else if slices.Contains(args, "send-keys") || slices.Contains(args, "paste-buffer") {
+		p.keys = append(p.keys, strings.Join(args, " "))
+	}
+	return p.promptGuardedPane.exec(args)
+}
+
+// A nudge never answers or dismisses a pending permission prompt, whether the
+// input line is empty or holds text the nudge does not own (a draft an
+// operator typed, or a prompt Claude restored after an interrupt).
+//
+// The second case is where this fork differs from upstream: upstream clears
+// such a draft and delivers, the fork holds the nudge and leaves the draft
+// (see ErrNudgeDraftDeferred). Either way the property is the same: with the
+// prompt up no key reaches the pane, and a held nudge sends no key at all, so
+// it has nothing that a prompt appearing later could take as an answer.
+func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
+	const unowned = "half a sentence the operator had typed"
+	for _, tc := range []struct{ name, draft string }{
+		{"empty input line", ""},
+		{"unowned draft in the input line", unowned},
+	} {
+		t.Run(tc.name+", prompt up at the first look", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, pane := newKeyRecordingPane(t)
+				pane.draft = tc.draft
+				pane.promptFromLook = 1
+
+				d, err := deliverGuarded(t, tm, pane.promptGuardedPane)
+				if !errors.Is(err, runtime.ErrPendingInteraction) {
+					t.Fatalf("delivery = %+v, %v, want runtime.ErrPendingInteraction", d, err)
+				}
+				if d.Landed() || pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || pane.draft != tc.draft {
+					t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d draft=%q, want nothing typed and the line as it was",
+						d, pane.pasted, pane.keys, pane.enters, pane.draft)
+				}
+			})
+		})
+	}
+
+	// Empty line, prompt comes up once the paste is in: the paste was typed
+	// before there was a prompt, and after it no key is sent.
+	t.Run("empty input line, prompt comes up after the paste", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			pane.promptAfterPaste = true
+
+			d, err := deliverGuarded(t, tm, pane.promptGuardedPane)
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("delivery = %+v, %v, want runtime.ErrPendingInteraction", d, err)
+			}
+			if len(pane.keys) != 0 || pane.enters != 0 || len(pane.submitted) != 0 {
+				t.Fatalf("keys=%q enters=%d submitted=%q, want no key after the paste", pane.keys, pane.enters, pane.submitted)
+			}
+		})
+	})
+
+	// Unowned draft, no prompt yet: the nudge is held and sends no key at
+	// all, neither a clear nor a paste nor Enter. A prompt that comes up
+	// afterwards therefore finds nothing of the nudge's to act on, and the
+	// next attempt refuses at the first look.
+	t.Run("unowned draft in the input line, prompt comes up later", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			pane.draft = unowned
+
+			d, err := deliverGuarded(t, tm, pane.promptGuardedPane)
+			if !errors.Is(err, ErrNudgeDraftDeferred) {
+				t.Fatalf("delivery = %+v, %v, want ErrNudgeDraftDeferred (the nudge held behind the draft)", d, err)
+			}
+			if d.Landed() || pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || pane.draft != unowned {
+				t.Fatalf("held delivery %+v pasted=%t keys=%q enters=%d draft=%q, want no key sent and the draft kept",
+					d, pane.pasted, pane.keys, pane.enters, pane.draft)
+			}
+
+			pane.promptFromLook = pane.looks + 1
+			d, err = deliverGuarded(t, tm, pane.promptGuardedPane)
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("delivery with the prompt up = %+v, %v, want runtime.ErrPendingInteraction", d, err)
+			}
+			if d.Landed() || pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || pane.draft != unowned {
+				t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d draft=%q, want nothing typed with the prompt up",
+					d, pane.pasted, pane.keys, pane.enters, pane.draft)
+			}
+		})
 	})
 }
