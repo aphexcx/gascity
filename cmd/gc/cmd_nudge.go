@@ -982,11 +982,24 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		fmt.Fprintf(stderr, "gc nudge poll: opening the nudge store for %q: %v\n", target.agentKey(), err) //nolint:errcheck
 		return 1
 	}
+	clk := nudgePollClock
+	if clk == nil {
+		clk = clock.Real{}
+	}
+	storeTimer := newNudgePollStoreTimer(clk)
+	backoff := newNudgePollBackoff(interval, nudgePollMaxBackoff, nudgePollSlowStoreThreshold)
 	// Session-class store for the observe read (nudgeObserveTarget); the raw
 	// nudges store keeps flowing to the queue-delivery path. Identity today.
-	sessStore := cliSessionStore(store.Store, target.cfg, target.cityPath)
+	rawSessStore := cliSessionStore(store.Store, target.cfg, target.cityPath)
+	timedStore := wrapTimedBeadStore(store.Store, storeTimer)
+	timedSessStore := wrapTimedBeadStore(rawSessStore, storeTimer)
+	statePath := nudgequeue.StatePath(target.cityPath)
+	wakeCh, stopQueueWatch := startNudgeQueueWatcher(target.cityPath)
+	defer stopQueueWatch()
+
 	var missingSince time.Time
 	var lastFreeOS time.Time
+	lastObserveAt := clk.Now()
 	var idleTicksSinceObserve int
 	for {
 		// Each tick that observes a changed beads.json re-parses the whole-file
@@ -994,34 +1007,70 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		// memory limit caps live arena, but proactively returning freed pages to
 		// the OS on a throttled cadence keeps steady-state RSS near the live
 		// working set rather than the GC's high-water mark.
-		if now := time.Now(); now.Sub(lastFreeOS) >= nudgePollFreeOSInterval {
+		if now := clk.Now(); now.Sub(lastFreeOS) >= nudgePollFreeOSInterval {
 			debug.FreeOSMemory()
 			lastFreeOS = now
 		}
 
+		// Drain any prior wake signal and capture the queue file signature
+		// before inspecting the queue so a write racing with this check leaves
+		// a fresh signal and/or stat delta instead of being missed across the
+		// next sleep.
+		drainNudgeWake(wakeCh)
+		stateSig := nudgeQueueFileSignature(statePath)
+
 		// Cheap gate, read before paying for the expensive observe/deliver
-		// pair: this target's queue state alone (no tmux/session probe) tells
-		// us whether there is anything to deliver this tick. When nothing is
-		// due, most ticks skip nudgeObserveTarget entirely -- but never for
-		// more than nudgePollIdleObserveEvery consecutive ticks, so a poller
-		// whose session died while its queue sat empty still notices and
-		// exits instead of being immortalized (ga-8x82f4).
-		hasDue := nudgePollTargetHasDueWork(target, time.Now())
+		// pair: this target's queue state alone (no tmux/session probe, no
+		// store read) tells us whether there is anything to deliver this tick.
+		// When nothing is due, most ticks skip observation entirely -- but
+		// never for longer than nudgePollIdleObserveEvery configured intervals
+		// of wall-clock time (or one backed-off interval), whatever queue
+		// notifications arrive, so a poller whose session died while its queue
+		// sat empty still notices and exits instead of being immortalized
+		// (ga-8x82f4).
+		now := clk.Now()
+		if now.Before(lastObserveAt) {
+			lastObserveAt = now
+		}
+		hasDue, nextDueAt := nudgePollQueueStatus(target, now)
 		observeThisTick := hasDue
+		idleCadence := nudgePollIdleObserveCadence(interval, backoff.Current())
 		if !observeThisTick {
-			idleTicksSinceObserve++
-			if idleTicksSinceObserve >= nudgePollIdleObserveEvery {
+			if now.Sub(lastObserveAt) >= idleCadence ||
+				idleTicksSinceObserve >= nudgePollIdleObserveEvery ||
+				(backoff.BackedOff() && idleTicksSinceObserve >= 1) {
 				observeThisTick = true
 			}
 		}
 		if !observeThisTick {
-			time.Sleep(interval)
+			sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, now)
+			if livenessRemaining := lastObserveAt.Add(idleCadence).Sub(now); livenessRemaining < sleepDur {
+				sleepDur = livenessRemaining
+			}
+			if sleepDur > 0 {
+				woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+				if !woke && sleepDur >= backoff.Current() {
+					idleTicksSinceObserve++
+				}
+			}
 			continue
 		}
 		idleTicksSinceObserve = 0
 
-		obs, err := nudgeObserveTarget(target, sessStore, sp)
+		// Idle ticks observe liveness from the runtime alone (nil store) so an
+		// idle poller issues zero store calls. Due-work ticks read the session
+		// store once and reuse that observation in delivery.
+		var observeStore beads.Store
+		if hasDue {
+			observeStore = timedSessStore
+		}
+		storeTimer.BeginTick()
+		obs, err := nudgeObserveTarget(target, observeStore, sp)
+		lastObserveAt = clk.Now()
 		if err != nil {
+			if saw, maxDur := storeTimer.EndTick(); saw {
+				backoff.RecordDuration(maxDur)
+			}
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 			// Transient observation failures (store hiccup, runtime probe
 			// race) must not kill the poller while queued work is pending:
@@ -1029,39 +1078,70 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			// exiting here strands the queue until something re-launches a
 			// poller. Reuse the missing-session grace window; persistent
 			// failures still exit once it elapses or the queue drains.
-			now := time.Now()
+			now := lastObserveAt
 			if shouldKeepNudgePollerAlive(target, missingSince, now) {
 				if missingSince.IsZero() {
 					missingSince = now
 				}
-				time.Sleep(interval)
+				if hasDue {
+					nudgePollWaitFunc(interval, nil, 0, "", nudgeQueueFileSig{})
+				} else if sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, now); sleepDur > 0 {
+					woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+					if !woke && sleepDur >= backoff.Current() {
+						idleTicksSinceObserve++
+					}
+				}
 				continue
 			}
 			return 1
 		}
 		if !obs.Running {
-			now := time.Now()
+			if saw, maxDur := storeTimer.EndTick(); saw {
+				backoff.RecordDuration(maxDur)
+			}
+			now := lastObserveAt
 			if shouldKeepNudgePollerAlive(target, missingSince, now) {
 				if missingSince.IsZero() {
 					missingSince = now
 				}
-				time.Sleep(interval)
+				if hasDue {
+					nudgePollWaitFunc(interval, nil, 0, "", nudgeQueueFileSig{})
+				} else if sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, now); sleepDur > 0 {
+					woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+					if !woke && sleepDur >= backoff.Current() {
+						idleTicksSinceObserve++
+					}
+				}
 				continue
 			}
 			return 0
 		}
 		missingSince = time.Time{}
 		if !hasDue {
-			// Observed only to satisfy the idle-cadence liveness check above;
-			// the cheap gate already established there is nothing to deliver.
-			time.Sleep(interval)
+			if saw, maxDur := storeTimer.EndTick(); saw {
+				backoff.RecordDuration(maxDur)
+			}
+			// Observed from the runtime only to satisfy the idle-cadence
+			// liveness check above; the cheap gate already established there is
+			// nothing to deliver. Re-evaluate any future deadline against the
+			// post-observation clock so observation latency is not added on top.
+			if sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, lastObserveAt); sleepDur > 0 {
+				woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+				if !woke && sleepDur >= backoff.Current() {
+					idleTicksSinceObserve++
+				}
+			}
 			continue
 		}
-		delivered, pollErr := nudgePollDeliverQueued(target, store.Store, cliSessionStore(store.Store, target.cfg, target.cityPath), sp, quiescence, obs)
+		delivered, pollErr := nudgePollDeliverQueued(target, timedStore, timedSessStore, sp, quiescence, obs)
+		if saw, maxDur := storeTimer.EndTick(); saw {
+			backoff.RecordDuration(maxDur)
+		}
 		if pollErr != nil {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", pollErr) //nolint:errcheck
 		}
 		if delivered {
+			lastObserveAt = clk.Now()
 			continue
 		}
 		// Mirror dispatchAllQueuedNudges' skip accounting (nudge_dispatcher.go),
@@ -1075,7 +1155,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		// flock every interval. See #5317. Re-checked fresh (not reusing the
 		// pre-observe hasDue above) because the delivery attempt just run can
 		// itself have consumed the only due item.
-		if nudgePollTargetHasDueWork(target, time.Now()) {
+		if nudgePollTargetHasDueWork(target, clk.Now()) {
 			skipReason := "not-delivered"
 			if pollErr != nil {
 				skipReason = "not-delivered-error"
@@ -1084,7 +1164,11 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 				fmt.Fprintf(stderr, "gc nudge poll: recording dispatch skip counter: %v\n", recErr) //nolint:errcheck
 			}
 		}
-		time.Sleep(interval)
+		// Due work was not delivered (for example behind the quiescence gate,
+		// a released claim, or a held/fenced item): wait one full configured
+		// interval without waking on queue notifications (including our own
+		// state.json write above) so delivery retries never spin.
+		nudgePollWaitFunc(interval, nil, 0, "", nudgeQueueFileSig{})
 	}
 }
 
@@ -1442,6 +1526,10 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 				return nil, err
 			}
 		}
+		var processNames []string
+		if target.resolved != nil {
+			processNames = target.resolved.ProcessNames
+		}
 		handle, err := runtimeWorkerHandleWithConfig(
 			target.cityPath,
 			store,
@@ -1450,7 +1538,7 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 			target.sessionName,
 			strings.TrimSpace(target.providerName()),
 			strings.TrimSpace(target.sessionTransport()),
-			nil,
+			processNames,
 		)
 		if err == nil {
 			return handle, nil
@@ -1474,28 +1562,142 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 	)
 }
 
+// workerHandleForObservedNudgeTarget reuses a live observation already fetched
+// on this tick instead of re-reading the session store to observe the same
+// runtime target a second time before delivery.
+func workerHandleForObservedNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider, obs worker.LiveObservation) (worker.Handle, error) {
+	if target.sessionName != "" && obs.Running {
+		if target.sessionID != "" || target.continuationEpoch != "" {
+			matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
+			if err != nil {
+				return nil, err
+			}
+			if !matches {
+				return nil, fmt.Errorf("%w: live runtime %q no longer matches session generation %q", runtime.ErrSessionNotFound, target.sessionName, target.pollerKey())
+			}
+		}
+		var processNames []string
+		if target.resolved != nil {
+			processNames = target.resolved.ProcessNames
+		}
+		handle, err := runtimeWorkerHandleWithConfig(
+			target.cityPath,
+			store,
+			sp,
+			target.cfg,
+			target.sessionName,
+			strings.TrimSpace(target.providerName()),
+			strings.TrimSpace(target.sessionTransport()),
+			processNames,
+		)
+		if err == nil {
+			return handle, nil
+		}
+		if target.sessionID == "" || !errors.Is(err, runtime.ErrSessionNotFound) {
+			return nil, err
+		}
+	}
+	return workerHandleForNudgeTarget(target, store, sp)
+}
+
 func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
+	if target.sessionID != "" && store != nil {
+		info, _, err := session.ResolveSessionRecordByExactID(store, target.sessionID)
+		if err == nil {
+			if info.Closed {
+				return worker.LiveObservation{
+					Running:          false,
+					Alive:            false,
+					SessionID:        info.ID,
+					RuntimeSessionID: info.ID,
+					SessionName:      info.SessionName,
+				}, nil
+			}
+			if target.sessionName == "" || info.SessionName == target.sessionName {
+				return observeNudgeSessionInfo(target, info, sp)
+			}
+		} else if !errors.Is(err, session.ErrSessionNotFound) {
+			return worker.LiveObservation{}, err
+		}
+	}
 	if target.sessionName != "" {
 		obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
 		if err != nil {
 			return worker.LiveObservation{}, err
 		}
-		matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
-		if err != nil {
-			return worker.LiveObservation{}, err
-		}
-		if !matches {
-			obs.Running = false
-			obs.Alive = false
-			obs.Attached = false
-			obs.LastActivity = nil
-		}
-		return obs, nil
+		return applyNudgeTargetGenerationFence(target, obs, sp)
 	}
 	if target.sessionID != "" {
 		return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionID)
 	}
 	return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+}
+
+func observeNudgeSessionInfo(target nudgeTarget, info session.Info, sp runtime.Provider) (worker.LiveObservation, error) {
+	if target.continuationEpoch != "" && info.ContinuationEpoch != "" && info.ContinuationEpoch != target.continuationEpoch {
+		return worker.LiveObservation{
+			Running:          false,
+			Alive:            false,
+			SessionID:        info.ID,
+			RuntimeSessionID: info.ID,
+			SessionName:      info.SessionName,
+		}, nil
+	}
+	if !info.Closed && strings.TrimSpace(info.SessionName) != "" {
+		var transport string
+		if factory, err := workerFactoryWithConfig("", nil, sp, target.cfg); err == nil {
+			transport = factory.RouteTransportForInfo(info)
+		}
+		if transport == "acp" || target.sessionTransport() == "acp" || info.Transport == "acp" {
+			if router, ok := sp.(interface{ RouteACP(string) }); ok {
+				router.RouteACP(info.SessionName)
+			}
+		}
+	}
+	var processNames []string
+	if target.resolved != nil {
+		processNames = target.resolved.ProcessNames
+	}
+	obs := worker.LiveObservation{
+		Suspended:        info.State == session.StateSuspended,
+		RuntimeSessionID: info.ID,
+		SessionID:        info.ID,
+		SessionName:      info.SessionName,
+	}
+	if strings.TrimSpace(info.SessionName) != "" && sp != nil {
+		liveness, err := runtime.ObserveLivenessWithError(sp, info.SessionName, processNames)
+		if err != nil {
+			return worker.LiveObservation{}, err
+		}
+		obs.Running = liveness.Running
+		obs.Alive = liveness.Alive
+		if obs.Running {
+			obs.Attached = sp.IsAttached(info.SessionName)
+			lastActive, err := sp.GetLastActivity(info.SessionName)
+			if errors.Is(err, runtime.ErrRuntimeUnavailable) {
+				return worker.LiveObservation{}, fmt.Errorf("observe last activity for %q: %w", info.SessionName, err)
+			}
+			if err == nil && !lastActive.IsZero() {
+				last := lastActive
+				obs.LastActivity = &last
+			}
+		}
+	}
+	return applyNudgeTargetGenerationFence(target, obs, sp)
+}
+
+func applyNudgeTargetGenerationFence(target nudgeTarget, obs worker.LiveObservation, sp runtime.Provider) (worker.LiveObservation, error) {
+	matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
+	if err != nil {
+		return worker.LiveObservation{}, err
+	}
+	if !matches {
+		obs.Running = false
+		obs.Alive = false
+		obs.Attached = false
+		obs.LastActivity = nil
+	}
+	return obs, nil
 }
 
 func nudgeTargetLiveGenerationMatches(target nudgeTarget, obs worker.LiveObservation, sp runtime.Provider) (bool, error) {
@@ -2019,7 +2221,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if !pollerSessionIdleEnough(target, sp, quiescence, obs) {
 		return false, nil
 	}
-	items, err := claimDueQueuedNudgesForTarget(target.cityPath, target, time.Now())
+	items, err := claimDueQueuedNudgesForTarget(target.cityPath, target, nudgePollNow())
 	if err != nil || len(items) == 0 {
 		return false, err
 	}
@@ -2057,7 +2259,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	var bookkeepErr error
 	items, rejected := splitQueuedNudgesForTarget(target, items)
 	if len(rejected) > 0 {
-		if recErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now()); recErr != nil {
+		if recErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, nudgePollNow()); recErr != nil {
 			bookkeepErr = fmt.Errorf("dead-lettering fence-mismatched nudges: %w", recErr)
 		}
 	}
@@ -2082,7 +2284,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	} else {
 		msg = formatNudgeInjectOutput(items)
 	}
-	handle, err := workerHandleForNudgeTarget(target, handleSessStore, sp)
+	handle, err := workerHandleForObservedNudgeTarget(target, handleSessStore, sp, obs)
 	if err != nil {
 		relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items))
 		return false, errors.Join(bookkeepErr, err, relErr)
@@ -2097,7 +2299,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if result.Submit == runtime.NudgeSubmitOwnershipLost || errors.Is(err, runtime.ErrNudgeDraftOwnershipLost) {
 		// Persist the terminal queue transition before best-effort bead writes.
 		// A backing-store failure must never leave a lease that can replay.
-		terminalErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), runtime.ErrNudgeDraftOwnershipLost, time.Now())
+		terminalErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), runtime.ErrNudgeDraftOwnershipLost, nudgePollNow())
 		return false, errors.Join(bookkeepErr, terminalErr)
 	}
 	if err == nil {
@@ -2122,11 +2324,11 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			// must ack like a success, not run through failedQueuedNudge's
 			// attempt-counting/dead-letter path — that would re-inject the same
 			// reminder on the next pass.
-			stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
+			stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, nudgePollNow())
 			ackErr := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "injected_unobserved", "", "provider-nudge-return")
 			return true, errors.Join(bookkeepErr, ackErr)
 		}
-		_, recErr := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), err, time.Now())
+		_, recErr := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), err, nudgePollNow())
 		if errors.Is(err, tmux.ErrNudgeDraftDeferred) {
 			// Surface the blocker to the dispatcher/operator. Retrying a changed
 			// batch must neither modify its old draft nor silently spend attempts.
@@ -2143,7 +2345,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		return false, errors.Join(bookkeepErr, relErr)
 	}
 	telemetry.RecordNudge(context.Background(), target.agentKey(), nil)
-	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
+	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, nudgePollNow())
 	return true, errors.Join(bookkeepErr, ackQueuedNudges(target.cityPath, queuedNudgeIDs(items), target.sessionID))
 }
 
@@ -2161,7 +2363,7 @@ func pollerSessionIdleEnough(target nudgeTarget, sp runtime.Provider, quiescence
 		return true
 	}
 	if obs.LastActivity != nil && !obs.LastActivity.IsZero() {
-		return time.Since(*obs.LastActivity) >= quiescence
+		return nudgePollNow().Sub(*obs.LastActivity) >= quiescence
 	}
 	if pollerCanDeliverWithoutActivitySignal(target, sp) {
 		return true

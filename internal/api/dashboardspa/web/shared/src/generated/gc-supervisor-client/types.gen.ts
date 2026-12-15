@@ -18803,9 +18803,17 @@ export type GetV0CityByCityNameSessionsData = {
          */
         template?: string;
         /**
+         * Filter by session alias.
+         */
+        alias?: string;
+        /**
          * Include last output preview.
          */
         peek?: boolean;
+        /**
+         * Return persisted read-model fields only, skipping runtime probes, active-bead lookups, peek, and transcript enrichment.
+         */
+        bare?: boolean;
     };
     url: '/v0/city/{cityName}/sessions';
 };

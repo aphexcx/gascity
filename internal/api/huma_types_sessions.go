@@ -17,7 +17,9 @@ type SessionListInput struct {
 	PaginationParam
 	State    string `query:"state" required:"false" doc:"Filter by session state (e.g. active, closed)."`
 	Template string `query:"template" required:"false" doc:"Filter by session template (agent qualified name)."`
+	Alias    string `query:"alias" required:"false" doc:"Filter by session alias."`
 	Peek     bool   `query:"peek" required:"false" doc:"Include last output preview."`
+	Bare     bool   `query:"bare" required:"false" doc:"Return persisted read-model fields only, skipping runtime probes, active-bead lookups, peek, and transcript enrichment."`
 }
 
 // CityPendingInput is the Huma input for GET /v0/city/{cityName}/pending.
