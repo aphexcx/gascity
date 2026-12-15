@@ -106,9 +106,9 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 	return time.UnixMilli(at), normalizedNudgeDigest(draft) == parts[3]
 }
 
-// retryRetainedPaste records the timestamped rendering that survived submit
-// verification. Fence the owner's retry before waiting because the original
-// Enter can still land during the wait.
+// retryRetainedPaste records a timestamped rendering whose departure could
+// not be verified. An empty status means no retry receipt was established.
+// Fence the owner's retry before waiting because Enter can still land.
 func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix string) (runtime.NudgeSubmit, error) {
 	digest := runtime.NudgePayloadDigest(message)
 	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
@@ -135,27 +135,30 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 	// settle while we still hold the session lock. Never re-paste.
 	time.Sleep(submitDraftRecoveryBackoff)
 	if _, err := t.nudgeDraftOwnershipHook(session, target, false); err != nil {
-		return "", err
+		return runtime.NudgeSubmitUnconfirmed, err
 	}
 	read := func(content string) composerReading { return readNudgeComposer(content, prefix, true) }
 	before, err := t.observeOwnedPaste(target, digest, draft, read)
 	if err != nil {
-		return "", err
+		return runtime.NudgeSubmitUnconfirmed, err
 	}
 	if !before.drafted {
 		return runtime.NudgeSubmitUnverified, nil
 	}
 	if before.busy {
-		return "", nil
+		return runtime.NudgeSubmitNotSubmitted, nil
 	}
 	if err := t.submitOwnedPaste(session, target, digest, id); err != nil {
-		return "", err
+		return runtime.NudgeSubmitNotSubmitted, err
 	}
 	t.WakePaneIfDetached(session)
 	time.Sleep(submitProofPollInterval)
 	after, err := t.observeOwnedPaste(target, digest, draft, read)
-	if err != nil || after.drafted {
-		return "", err
+	if err != nil {
+		return runtime.NudgeSubmitUnconfirmed, err
+	}
+	if after.drafted {
+		return runtime.NudgeSubmitNotSubmitted, nil
 	}
 	if after.busy {
 		return runtime.NudgeSubmitConfirmed, nil

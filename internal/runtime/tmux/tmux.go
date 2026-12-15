@@ -3394,8 +3394,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// error comes from the one translation (unconfirmedSubmitError).
 		if waitForRender && renderingRecorded {
 			recordedDraft := rendering.draft
-			stillInLine := func() bool {
-				return !ownershipLost && t.nudgeDraftStillInLine(target, message, prefix, &rendering, requireDetached)
+			observe := func() nudgeSubmitProof {
+				if ownershipLost {
+					return nudgeSubmitLeftLine
+				}
+				return t.observeNudgeSubmit(target, message, prefix, &rendering, requireDetached)
 			}
 			resend := func() error {
 				if rendering.draft != recordedDraft {
@@ -3403,17 +3406,33 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				}
 				return sendSubmit()
 			}
-			if proveNudgeSubmit(resend, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
+			proof := proveNudgeSubmit(resend, wake, observe, time.Sleep)
+			// A busy transition can be a redraw that temporarily hides the
+			// composer. Recheck that apparent confirmation under the paste
+			// guard. An already busy pane has no such transition to verify.
+			if proof == nudgeSubmitStillInLine || (submitted && proof == nudgeSubmitUnreadable) {
 				submitted = false
 				if !t.cfg.DisableOpaquePasteRecovery && !ownershipLost && rendering.draft == recordedDraft {
 					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix)
 					if retryErr != nil {
 						log.Printf("tmux nudge: rechecking retained paste for %q: %v", target, retryErr)
 					}
-					if status != "" {
+					switch status {
+					case runtime.NudgeSubmitNotSubmitted:
+						proof = nudgeSubmitStillInLine
+					case runtime.NudgeSubmitUnconfirmed:
+						if proof == nudgeSubmitUnreadable {
+							return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: status}, nil
+						}
+					case runtime.NudgeSubmitConfirmed, runtime.NudgeSubmitUnverified:
 						submitted = status == runtime.NudgeSubmitConfirmed
 						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: status}, nil
 					}
+				}
+				if proof == nudgeSubmitUnreadable {
+					// Without a retained receipt, retrying after a late Enter
+					// could paste the same reminder a second time.
+					return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitOwnershipLost}, nil
 				}
 				log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the paste is still in the input line after submit verification", target, runtime.NudgePayloadDigest(message))
 				var recordErr error

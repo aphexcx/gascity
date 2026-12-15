@@ -41,9 +41,12 @@ func TestProveNudgeSubmit(t *testing.T) {
 			got := proveNudgeSubmit(
 				func() error { sends++; return tc.sendErr },
 				func() { wakes++ },
-				func() bool {
+				func() nudgeSubmitProof {
 					reads++
-					return tc.sittingReads == forever || reads <= tc.sittingReads
+					if tc.sittingReads == forever || reads <= tc.sittingReads {
+						return nudgeSubmitStillInLine
+					}
+					return nudgeSubmitLeftLine
 				},
 				func(d time.Duration) { slept += d },
 			)
