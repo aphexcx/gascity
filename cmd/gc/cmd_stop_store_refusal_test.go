@@ -123,8 +123,11 @@ func TestCmdStopBodyStopsAskingARefusingStore(t *testing.T) {
 		if n := strings.Count(errText, "schema version mismatch"); n != 1 {
 			t.Fatalf("stderr carries the store refusal %d times, want once; stderr=%q", n, errText)
 		}
-		if n := strings.Count(errText, "gc stop: bead store unavailable"); n != 1 {
-			t.Fatalf("stderr carries the 'gc stop: bead store unavailable' notice %d times, want once; stderr=%q", n, errText)
+		if n := strings.Count(errText, "gc stop: bead store unavailable; sessions are left running"); n != 1 {
+			t.Fatalf("stderr carries the 'gc stop: bead store unavailable; sessions are left running' notice %d times, want once; stderr=%q", n, errText)
+		}
+		if strings.Contains(errText, "stopping sessions") {
+			t.Fatalf("stderr = %q: it says sessions are being stopped, and none is", errText)
 		}
 		if strings.Contains(errText, "pool bead lookup") {
 			t.Fatalf("stderr = %q, want no per-pool lookup against a store that already refused", errText)
@@ -148,10 +151,10 @@ func TestCmdStopBodyStopsAskingARefusingStore(t *testing.T) {
 
 // TestMarkCityStopSessionSleepReasonLeavesTheBookkeepingNoticeToItsCaller:
 // the helper reports a failed session listing with the neutral marking error
-// only. Whether the stop goes on without bead bookkeeping is its caller's
-// decision: the standalone stop drops the store and says so, while
-// CityRuntime.shutdown keeps handing the same store to its graceful stop, so a
-// notice printed here would overstate what that path skips.
+// only. What the stop does without the store is its caller's decision: the
+// standalone stop drops the store and says so, while CityRuntime.shutdown
+// keeps handing the same store to its graceful stop, so a notice printed here
+// would overstate what that path skips.
 func TestMarkCityStopSessionSleepReasonLeavesTheBookkeepingNoticeToItsCaller(t *testing.T) {
 	store := &refusingStopStore{Store: beads.NewMemStore()}
 	var stderr strings.Builder
@@ -166,7 +169,7 @@ func TestMarkCityStopSessionSleepReasonLeavesTheBookkeepingNoticeToItsCaller(t *
 	if !strings.HasPrefix(got, "gc stop: marking sessions: ") || strings.Count(got, "\n") != 1 || !strings.Contains(got, "schema version mismatch") {
 		t.Fatalf("stderr = %q, want exactly one 'gc stop: marking sessions: <refusal>' line", got)
 	}
-	if strings.Contains(got, "without bead bookkeeping") {
-		t.Fatalf("stderr = %q: the helper announced that bookkeeping stops, but only its caller decides that", got)
+	if strings.Contains(got, "bead store unavailable") {
+		t.Fatalf("stderr = %q: the helper announced what the stop does without the store, but only its caller decides that", got)
 	}
 }

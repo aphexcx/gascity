@@ -406,7 +406,11 @@ refuses to start it too.
   and then `gc stop: bead store unavailable, stopping sessions without bead
   bookkeeping (session sleep reasons are not recorded)`, stops sessions from
   the runtime's own inventory, and then retires the scopes' bd-owned Dolt
-  servers (#9903).
+  servers (#9903). This fork's `gc stop` stops only a session whose record
+  it can read, so in that state it stops none: it prints the refusal once
+  and then `gc stop: bead store unavailable; sessions are left running
+  (their records cannot be read). Migrate or repair the store, or stop the
+  sessions by hand`, names the sessions left running, and exits 1.
 - **`gc doctor` no longer stalls about 2s per live bd 1.4 proxied store.** bd
   1.4's proxy data port accepts only bd's `BDPROXY1` handshake, and doctor
   used to open a plain MySQL session to it, wait out its probe budget and

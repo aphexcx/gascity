@@ -393,16 +393,22 @@ func cmdStopBodyWithoutSuccess(cityPath string, cfg *config.City, force bool, st
 	// whole flow through the session coordination-class store for relocation-safety.
 	sessStore := cliSessionStore(store, cfg, cityPath)
 	if !markCityStopSessionSleepReason(sessionFrontDoor(sessStore), stderr) {
-		// The store refused its first read. Every bead lookup below is
-		// bookkeeping a stop can do without — session names fall back to
-		// the legacy derivation and the orphan sweep stops whatever the
-		// runtime reports — while every further read against a refusing
-		// store repeats the refusal and, through gc's bd transport, a
-		// provider health and recover cycle that restarts the scope's Dolt.
-		// A bd 1.4 binary over stores still at the bd 1.3 schema refused
-		// once per configured agent and pool and kept gc stop running past
-		// five minutes.
-		fmt.Fprintln(stderr, "gc stop: bead store unavailable, stopping sessions without bead bookkeeping (session sleep reasons are not recorded)") //nolint:errcheck // best-effort warning
+		// The store refused its first read. Every further read against a
+		// refusing store repeats the refusal and, through gc's bd transport,
+		// a provider health and recover cycle that restarts the scope's
+		// Dolt: a bd 1.4 binary over stores still at the bd 1.3 schema
+		// refused once per configured agent and pool and kept gc stop
+		// running past five minutes. So the store is not asked again.
+		//
+		// What follows differs from upstream, where this branch comes from:
+		// there the stop goes on without bead bookkeeping and stops whatever
+		// the runtime reports. This stop stops only a session whose record
+		// it can read, so without the store it stops none. Session names
+		// still fall back to the legacy derivation, the sweep for sessions
+		// outside the configuration is skipped, the check for surviving
+		// sessions names what is left running, and the command exits 1. The
+		// notice is this fork's text and says so.
+		fmt.Fprintln(stderr, "gc stop: bead store unavailable; sessions are left running (their records cannot be read). Migrate or repair the store, or stop the sessions by hand") //nolint:errcheck // best-effort warning
 		sessStore = nil
 	}
 
