@@ -406,7 +406,7 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 	// landed, unsubmitted paste, so its caller waits for the prompt instead of
 	// counting a failed attempt. The paste stays in the input line, and once
 	// the prompt is gone the retry submits it without pasting again.
-	t.Run("own paste still in the input line, prompt comes up before the recheck's Enter", func(t *testing.T) {
+	t.Run("own paste still in the input line, prompt comes up before the recheck begins", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			tm, pane := newKeyRecordingPane(t)
 			pane.busy, pane.loseEnter = true, true
