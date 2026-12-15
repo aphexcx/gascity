@@ -546,6 +546,44 @@ func TestProvider_ProcessAliveAbsentIsFalse(t *testing.T) {
 	}
 }
 
+func TestProvider_PreStartPending(t *testing.T) {
+	for _, tc := range []struct {
+		code      int
+		cancel    bool
+		transport error
+	}{
+		{code: 1},
+		{code: 74},
+		{code: 75},
+		{code: 76},
+		{code: -1, transport: context.DeadlineExceeded},
+		{code: 75, transport: context.DeadlineExceeded},
+		{code: 75, cancel: true},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		calls := 0
+		f := &fakeRunner{respond: func(argv []string) ([]byte, int, error) {
+			if isTmux("has-session")(argv) {
+				return nil, 1, nil
+			}
+			if len(argv) >= 2 && argv[0] == "sh" && argv[1] == "-c" {
+				calls++
+				if tc.cancel {
+					cancel()
+				}
+				return nil, tc.code, tc.transport
+			}
+			return nil, 0, nil
+		}}
+		err := providerWith(f).Start(ctx, "s", runtime.Config{Command: "agent", PreStart: []string{"prepare", "unexpected"}})
+		cancel()
+		want := tc.code == 75 && tc.transport == nil && !tc.cancel
+		if err == nil || errors.Is(err, runtime.ErrPreStartPending) != want || calls != 1 || firstCall(f, isTmux("new-session")) != nil {
+			t.Fatalf("%+v: Start = %v, pre_start calls = %d", tc, err, calls)
+		}
+	}
+}
+
 func TestProvider_StartRunsPreStartAndAbortsOnFailure(t *testing.T) {
 	f := &fakeRunner{respond: func(argv []string) ([]byte, int, error) {
 		switch {

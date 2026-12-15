@@ -2855,11 +2855,9 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	name := result.prepared.candidate.name()
 	tp := result.prepared.candidate.tp
 	fmt.Fprintf(stderr, "session reconciler: starting %s: %s\n", name, formatLifecycleError(result.err)) //nolint:errcheck
-	// Charge the WORK bead this start was for before the per-arm session-bead
-	// side effects: the rollback arm below closes the session bead, so the work
-	// bead is the only place a consecutive-failure count survives the tick
-	// (pool_start_backoff.go; provider-error outcomes only).
-	recordWorkStartFailure(result, clk, stderr, trace)
+	// Decide once, before rollback can close the session. The work bead owns
+	// the preparation window across both fresh creates and subsequent wakes.
+	pending := recordWorkStartFailure(result, clk, stderr, trace) == workStartPendingUncounted
 	if reason := runtime.ProviderTerminalErrorReason(result.err.Error()); reason != "" {
 		if result.rollbackPending && !releaseBeadScopedPoolRuntime(info, result.provider, stderr) {
 			// The runtime teardown could not be confirmed, so the row must stay
@@ -2937,18 +2935,20 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 				"error": formatLifecycleError(result.err),
 			})
 		}
-		episodeKey := startupHealthEpisodeKey(info, name)
-		if prior, loadErr := sessFront.LoadStartupHealthEpisode(episodeKey); loadErr != nil {
-			fmt.Fprintf(stderr, "session reconciler: loading startup-health episode for %s: %v\n", name, loadErr) //nolint:errcheck
-		} else {
-			prior.SessionName = episodeKey
-			kind := sessionpkg.FailureKindOther
-			if errors.Is(result.err, context.DeadlineExceeded) {
-				kind = sessionpkg.FailureKindTimeout
-			}
-			episode := sessionpkg.RecordStartupFailure(prior, kind, result.err.Error(), clk.Now(), defaultMaxWakeAttempts, defaultQuarantineDuration)
-			if saveErr := sessFront.SaveStartupHealthEpisode(episode); saveErr != nil {
-				fmt.Fprintf(stderr, "session reconciler: saving startup-health episode for %s: %v\n", name, saveErr) //nolint:errcheck
+		if !pending {
+			episodeKey := startupHealthEpisodeKey(info, name)
+			if prior, loadErr := sessFront.LoadStartupHealthEpisode(episodeKey); loadErr != nil {
+				fmt.Fprintf(stderr, "session reconciler: loading startup-health episode for %s: %v\n", name, loadErr) //nolint:errcheck
+			} else {
+				prior.SessionName = episodeKey
+				kind := sessionpkg.FailureKindOther
+				if errors.Is(result.err, context.DeadlineExceeded) {
+					kind = sessionpkg.FailureKindTimeout
+				}
+				episode := sessionpkg.RecordStartupFailure(prior, kind, result.err.Error(), clk.Now(), defaultMaxWakeAttempts, defaultQuarantineDuration)
+				if saveErr := sessFront.SaveStartupHealthEpisode(episode); saveErr != nil {
+					fmt.Fprintf(stderr, "session reconciler: saving startup-health episode for %s: %v\n", name, saveErr) //nolint:errcheck
+				}
 			}
 		}
 		if !result.prepared.candidate.configured || result.diedDuringStartup {
@@ -2986,7 +2986,7 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// not carry it. Terminal failure arm; discard the fold (never assign back into
 	// infoByID — this is the async start goroutine). The persist lands via
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
-	_ = recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName())
+	_ = recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
 			"error": formatLifecycleError(result.err),
