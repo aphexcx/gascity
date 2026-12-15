@@ -3048,6 +3048,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	verifySubmit := false
 	guardOwnedDraft := false
 	ownershipLost := false
+	// receiptRecorded says this delivery left its retry receipt, the retained
+	// mark its owner's next delivery reads against the paste's mark.
+	receiptRecorded := false
 	var prefix string
 	defer func() {
 		if !delivered {
@@ -3087,7 +3090,16 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// as empty, it would retire the marks of a paste that is still there,
 		// and the retry would meet that paste as text nobody owns. The marks
 		// stay as they are.
-		if canClear && verifySubmit && !submitted && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
+		//
+		// A delivery that left its retry receipt and ends with the submit
+		// unconfirmed is settled by its owner's next delivery, which reads the
+		// receipt against the paste's mark after a look of its own: an empty
+		// line then acknowledges the message. The read below would retire
+		// that mark on the same empty line, and the retry would end as lost
+		// ownership, a dead letter for a message that was submitted. The mark
+		// stays for the retry.
+		awaitsReceipt := receiptRecorded && delivery.Submit == runtime.NudgeSubmitUnconfirmed
+		if canClear && verifySubmit && !submitted && !awaitsReceipt && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
 			content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 			if err == nil {
 				reading := readNudgeComposer(content, t.resolveIdlePromptPrefix(session), waitForRender)
@@ -3476,6 +3488,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				log.Printf("tmux nudge: recording the retry receipt for %q after a refused re-send: %v", target, markErr)
 			}
 			receipt = recorded
+			receiptRecorded = receiptRecorded || recorded
 		}
 		log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; submit not re-sent, retry receipt recorded=%t: %v", target, digest, receipt, err)
 		if receipt && errors.Is(err, runtime.ErrPendingInteraction) {
@@ -3653,6 +3666,8 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 					hidden := proof == nudgeSubmitUnreadable
 					receiptFirst := hidden || (deliveryID != "" && ownSubmitKeySent)
 					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix, receiptFirst, prompt.check)
+					// Any status says the receipt is in (retryRetainedPaste).
+					receiptRecorded = receiptRecorded || status != ""
 					if errors.Is(retryErr, runtime.ErrPendingInteraction) {
 						// A look of the recheck found a permission prompt. The
 						// delivery ends the way the look before the first

@@ -919,6 +919,67 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 		})
 	})
 
+	// The submit took, the redraw hid the line, and the recheck could not
+	// settle it: the line was still obscured at its read, or the look before
+	// that read could not read the pane. No prompt is anywhere. The delivery
+	// reports the submit unconfirmed with its receipt in. As it returns it
+	// reads the input line once more, and by then the line can be read and is
+	// empty. That read must not retire the paste's mark: the receipt is read
+	// against it, and without it the owner's retry ends as lost ownership, a
+	// dead letter for a message that was submitted. The mark stays, and the
+	// retry acknowledges the message after a look of its own, with no key.
+	for _, tc := range []struct {
+		name     string
+		obscured bool
+	}{
+		{"the line still obscured at the recheck's read and the redraw over right after it", true},
+		{"the look before the recheck's read cannot read the pane", false},
+	} {
+		t.Run("input line hidden by a busy redraw after a submit that took, "+tc.name+", the delivery's closing read keeps the paste's mark", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, pane := newKeyRecordingPane(t)
+				marked, read := false, false
+				var redraw *busyRedraw
+				redraw = hideLineAfterFirstEnter(tm, pane, func(args []string) {
+					switch {
+					case !marked && pane.options[retainedNudgeOption("owner")] != "":
+						marked = true
+						if !tc.obscured {
+							pane.lookErr, pane.lookErrFromLook = errors.New("capture-pane: timed out"), pane.looks+2
+						}
+					case tc.obscured && marked && !read && pane.readsTheScreen(args) && slices.Contains(args, "if-shell"):
+						// The recheck has read the line and could not see it.
+						// The redraw ends now, before the delivery returns.
+						read = true
+						redraw.stays, redraw.over = false, true
+					}
+				})
+				redraw.stays = tc.obscured
+				deliver := func() (runtime.NudgeDelivery, error) {
+					return tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+				}
+
+				d, err := deliver()
+				if !marked || read != tc.obscured || err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitUnconfirmed || pane.enters != 1 || len(pane.keys) != redraw.keys {
+					t.Fatalf("marked=%t read=%t delivery = %+v, %v, enters=%d keys=%q (had %d), want a landed paste with an unconfirmed submit, no error and no key after the Enter",
+						marked, read, d, err, pane.enters, pane.keys, redraw.keys)
+				}
+				if pane.options[retainedNudgeOption("owner")] == "" || pane.options[nudgeDraftPayloadOption] != runtime.NudgePayloadDigest(guardedNudgeMessage) {
+					t.Fatalf("marks after the delivery = %v, want the retry receipt and the paste's mark it is read against", pane.options)
+				}
+
+				pane.lookErr, pane.lookErrFromLook, pane.pasted, pane.busy = nil, 0, false, false // the turn is over, the pane can be read
+				d, err = deliver()
+				if err != nil || !d.Landed() || d.UnconfirmedSubmitError(t.Name()) != nil {
+					t.Fatalf("retry = %+v, %v, want the message acknowledged: its Enter took", d, err)
+				}
+				if pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) || pane.enters != 1 || len(pane.keys) != redraw.keys {
+					t.Fatalf("retry: pasted=%t submitted=%q enters=%d keys=%q, want no second paste and no key", pane.pasted, pane.submitted, pane.enters, pane.keys)
+				}
+			})
+		})
+	}
+
 	// The look before a RE-SEND. The first Enter went out and the pane was not
 	// seen turning busy, so the submit is about to be sent again, and the look
 	// before that second Enter finds a permission prompt: no key is sent. The
@@ -1027,8 +1088,10 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 
 	// The same refused re-send where the look could not read the pane (no
 	// prompt was found). The delivery keeps its ending, an unconfirmed submit
-	// with no error, and leaves the same receipt: if the first Enter took, the
-	// owner's retry does not paste the message a second time.
+	// with no error, and leaves the same receipt. Its closing read of the
+	// line does not retire the paste's mark the receipt is read against, so
+	// if the first Enter took, the owner's retry acknowledges the message and
+	// does not paste it a second time.
 	t.Run("first Enter not seen turning the pane busy, the look before the re-send cannot read the pane, the Enter took", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			tm, pane := newKeyRecordingPane(t)
@@ -1051,14 +1114,17 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 			if !failed || err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitUnconfirmed || pane.enters != 1 || len(pane.keys) != keys {
 				t.Fatalf("failed=%t delivery = %+v, %v, enters=%d keys=%q, want a landed paste with an unconfirmed submit and no key after the failed look", failed, d, err, pane.enters, pane.keys)
 			}
-			if pane.options[retainedNudgeOption("owner")] == "" {
-				t.Fatalf("marks after the failed look = %v, want the retry receipt", pane.options)
+			if pane.options[retainedNudgeOption("owner")] == "" || pane.options[nudgeDraftPayloadOption] != runtime.NudgePayloadDigest(guardedNudgeMessage) {
+				t.Fatalf("marks after the failed look = %v, want the retry receipt and the paste's mark", pane.options)
 			}
 
 			pane.lookErr, pane.lookErrFromLook, pane.pasted = nil, 0, false // the pane can be read again
 			d, err = deliver()
-			if err != nil || pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) || pane.enters != 1 || len(pane.keys) != keys {
-				t.Fatalf("retry = %+v, %v, pasted=%t submitted=%q enters=%d keys=%q, want no second paste and no key", d, err, pane.pasted, pane.submitted, pane.enters, pane.keys)
+			if err != nil || !d.Landed() || d.UnconfirmedSubmitError(t.Name()) != nil {
+				t.Fatalf("retry = %+v, %v, want the message acknowledged: its Enter took", d, err)
+			}
+			if pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) || pane.enters != 1 || len(pane.keys) != keys {
+				t.Fatalf("retry: pasted=%t submitted=%q enters=%d keys=%q, want no second paste and no key", pane.pasted, pane.submitted, pane.enters, pane.keys)
 			}
 		})
 	})
