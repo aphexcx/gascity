@@ -109,7 +109,12 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 // recoverEarlierNudgePaste submits a proven earlier paste once its age and retry
 // reservation permit recovery. Activity with the paste still visible is a hold,
 // not an acknowledgement, and recoverStagedDraft checks before every Enter.
-func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, requestedID string, claude bool, read func(string) composerReading) (bool, time.Time, error) {
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892). It is taken immediately before each Enter this recovery sends: a
+// look that finds a prompt, or cannot read the pane, sends no key, and the
+// paste stays held with the refusal as the reason.
+func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, requestedID string, claude bool, read func(string) composerReading, look func() error) (bool, time.Time, error) {
 	stored, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftPayloadOption)
 	if err != nil {
 		return false, time.Time{}, fmt.Errorf("%w: reading paste ownership: %w", ErrNudgeDraftDeferred, err)
@@ -209,6 +214,14 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 		if _, _, err := t.nudgeDraftIdentity(session, target, digest); err != nil {
 			observeErr = err
 			return err
+		}
+		// Enter on a permission prompt picks its highlighted option, so this
+		// Enter gets the look every other submit of the delivery gets.
+		if look != nil {
+			if err := look(); err != nil {
+				observeErr = err
+				return err
+			}
 		}
 		_, err := t.sendOwnedNudgeDraftSubmitSequence(target, digest, t.nudgeSubmitKeySequence(target), true)
 		observeErr = err

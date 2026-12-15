@@ -314,4 +314,67 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 			}
 		})
 	})
+
+	// The fork's own Enter path. An earlier nudge's paste is still in the
+	// input line, provably the nudge's own and old enough to recover, so the
+	// next delivery submits it before its own paste. That Enter gets a look
+	// like every other submit. Here the prompt comes up after the look under
+	// the nudge lock and before the recovery's Enter: no key is sent, and the
+	// earlier paste stays held in the input line.
+	t.Run("own earlier paste in the input line, prompt comes up before the recovery Enter", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			const earlier = "an earlier nudge"
+			stageOwnEarlierPaste(t, tm, pane, earlier)
+
+			pane.promptFromLook = pane.looks + 2 // the look under the lock still sees no prompt
+			d, err := deliverGuarded(t, tm, pane.promptGuardedPane)
+			if d.Landed() || pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || len(pane.submitted) != 0 || pane.draft != earlier {
+				t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d submitted=%q draft=%q, want no key sent and the earlier paste kept",
+					d, pane.pasted, pane.keys, pane.enters, pane.submitted, pane.draft)
+			}
+			if !errors.Is(err, runtime.ErrPendingInteraction) || !errors.Is(err, ErrNudgeDraftDeferred) {
+				t.Fatalf("delivery = %+v, %v, want the nudge deferred by the look's refusal", d, err)
+			}
+			if d.Held == nil || d.Held.State != "own_paste" {
+				t.Fatalf("held = %+v, want the earlier paste reported as a held own paste", d.Held)
+			}
+		})
+	})
+
+	// The same pane with no prompt: the looks let the recovery through. The
+	// earlier paste is submitted, then the nudge is delivered, with a look
+	// under the lock, before the recovery's Enter, before the paste and
+	// before the submit.
+	t.Run("own earlier paste in the input line, no prompt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			const earlier = "an earlier nudge"
+			stageOwnEarlierPaste(t, tm, pane, earlier)
+
+			looks := pane.looks
+			d, err := deliverGuarded(t, tm, pane.promptGuardedPane)
+			if err != nil || !d.Landed() || !slices.Equal(pane.submitted, []string{earlier, guardedNudgeMessage}) {
+				t.Fatalf("delivery = %+v, %v, submitted %q, want the earlier paste and then the nudge", d, err, pane.submitted)
+			}
+			if got := pane.looks - looks; got < 4 {
+				t.Fatalf("looks = %d, want at least 4 (under the lock, before the recovery's Enter, before the paste, before the submit)", got)
+			}
+		})
+	})
+}
+
+// stageOwnEarlierPaste leaves an earlier nudge's paste in the input line the
+// way a lost Enter does: marked as the nudge's own, not submitted, and old
+// enough for the next delivery to recover. It then resets what the pane has
+// recorded, so a test sees only the delivery it makes.
+func stageOwnEarlierPaste(t *testing.T, tm *Tmux, pane *keyRecordingPane, message string) {
+	t.Helper()
+	pane.loseEnter = true
+	d, err := tm.nudgeSessionDeliveryGuarded(t.Name(), message, "", pane.paste())
+	if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted || pane.draft != message {
+		t.Fatalf("staging the earlier paste: delivery = %+v, %v, draft %q", d, err, pane.draft)
+	}
+	pane.agePaste(t, time.Minute)
+	pane.loseEnter, pane.pasted, pane.enters, pane.keys = false, false, 0, nil
 }

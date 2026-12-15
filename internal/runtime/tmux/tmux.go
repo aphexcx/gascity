@@ -2982,8 +2982,10 @@ func (g *nudgePromptGuard) submit(send func() error) error {
 }
 
 // noPendingPrompt, when set, is checked under the nudge lock before the first
-// key, immediately before the paste, and immediately before every submit key;
-// its error aborts the nudge with no further keys sent.
+// key, immediately before the paste, and immediately before every submit key,
+// the Enters that submit an earlier paste of the nudge's own included
+// (recoverEarlierNudgePaste); its error aborts the nudge with no further keys
+// sent.
 func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error) (delivery runtime.NudgeDelivery, deliveryErr error) {
 	// Serialize nudges to this session to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
@@ -3128,7 +3130,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q composer is unreadable", ErrNudgeDraftDeferred, target)
 		}
 		if draft != "" && !t.cfg.DisableOpaquePasteRecovery {
-			recovered, since, err := t.recoverEarlierNudgePaste(session, target, draft, message, deliveryID, waitForRender, read)
+			recovered, since, err := t.recoverEarlierNudgePaste(session, target, draft, message, deliveryID, waitForRender, read, prompt.check)
 			if !since.IsZero() {
 				heldState, heldSince = "own_paste", since
 			}

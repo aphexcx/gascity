@@ -476,7 +476,7 @@ func checkRecoveryBindsLatePlaceholder(t *testing.T) {
 			read := func(content string) composerReading {
 				return readNudgeComposer(content, DefaultReadyPromptPrefix, true)
 			}
-			owned, _, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", pane.draft, "new message", "", true, read)
+			owned, _, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", pane.draft, "new message", "", true, read, nil)
 			return owned, err
 		}
 		if recovered, err := recoverPaste(); recovered || !errors.Is(err, ErrNudgeDraftDeferred) || pane.enters != 0 {
@@ -519,7 +519,7 @@ func checkRecoveryBindsLateCarriageReturnPlaceholder(t *testing.T) {
 		read := func(content string) composerReading {
 			return readNudgeComposer(content, DefaultReadyPromptPrefix, true)
 		}
-		recovered, _, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", pane.draft, "new message", "", true, read)
+		recovered, _, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", pane.draft, "new message", "", true, read, nil)
 		if !recovered || err != nil || pane.enters != 1 {
 			t.Fatalf("late placeholder of the paste: recovered=%t enters=%d err=%v shape=%q", recovered, pane.enters, err, pane.options[nudgeDraftShapeOption])
 		}
@@ -544,7 +544,7 @@ func checkRecoveryBindsLateInlineRendering(t *testing.T) {
 			read := func(content string) composerReading {
 				return readNudgeComposer(content, DefaultReadyPromptPrefix, true)
 			}
-			owned, _, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", pane.draft, "new message", "", true, read)
+			owned, _, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", pane.draft, "new message", "", true, read, nil)
 			return owned, err
 		}
 		if recovered, err := recoverPaste(); recovered || !errors.Is(err, ErrNudgeDraftDeferred) || pane.enters != 0 {
@@ -724,7 +724,7 @@ func checkUnobservedShapeOnAnotherProvider(t *testing.T) {
 	read := func(content string) composerReading {
 		return readNudgeComposer(content, DefaultReadyPromptPrefix, false)
 	}
-	owned, since, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", "[Pasted text #1 +2 lines]", "next", "", false, read)
+	owned, since, err := tm.recoverEarlierNudgePaste(t.Name(), "%0", "[Pasted text #1 +2 lines]", "next", "", false, read, nil)
 	if owned || err != nil || !since.IsZero() || len(queries) != 0 {
 		t.Fatalf("recovered=%t since=%s err=%v queries=%q; want the shape left alone with no ownership query", owned, since, err, queries)
 	}
