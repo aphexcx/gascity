@@ -1,147 +1,455 @@
 package tmux
 
 import (
+	"context"
 	"errors"
 	"slices"
-	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
-	"github.com/stretchr/testify/require"
 )
 
-func TestExactSessionTargetCommands(t *testing.T) {
-	for _, target := range []string{"abc", "=abc", "%42", "@42", "$42", "abc:^.0", "abc:2", "=abc:", "=abc:2.0"} {
-		t.Run(target, func(t *testing.T) {
-			executor := &fakeExecutor{}
-			tm := NewTmux()
-			tm.exec = executor
-			wantTarget := target
-			if target == "abc" || target == "abc:^.0" || target == "abc:2" {
-				wantTarget = "=" + target
+// tmux resolves a bare "-t name" by unique prefix: once "worker-1" has exited,
+// "-t worker-1" names a live "worker-10". These tests pin the exact target
+// every session-keyed destructive, meta, fence and input command sends.
+
+// exactSessionCommands take a target-session; exactPaneCommands take a
+// target-window or target-pane, where only "=name:" is exact.
+var (
+	exactSessionCommands = []string{"kill-session", "set-environment", "show-environment", "rename-session"}
+	exactPaneCommands    = []string{"display-message", "send-keys", "paste-buffer", "capture-pane", "list-panes", "respawn-pane", "clear-history"}
+)
+
+// scriptedTargetExecutor records argv and answers capture-pane from captures
+// (then capture), display-message with display, and everything else with "".
+type scriptedTargetExecutor struct {
+	calls    [][]string
+	captures []string
+	capture  string
+	display  string
+}
+
+func (s *scriptedTargetExecutor) execute(args []string) (string, error) {
+	s.calls = append(s.calls, slices.Clone(args))
+	switch {
+	case slices.Contains(args, "capture-pane"):
+		if len(s.captures) > 0 {
+			out := s.captures[0]
+			s.captures = s.captures[1:]
+			return out, nil
+		}
+		return s.capture, nil
+	case slices.Contains(args, "display-message"):
+		return s.display, nil
+	}
+	return "", nil
+}
+
+func (s *scriptedTargetExecutor) executeCtx(_ context.Context, args []string) (string, error) {
+	return s.execute(args)
+}
+
+// tmuxSubcommand returns the subcommand after runCtx's "-u" and "-L sock".
+func tmuxSubcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-u":
+		case "-L":
+			i++
+		default:
+			return args[i]
+		}
+	}
+	return ""
+}
+
+func tmuxTargetArg(args []string) (string, bool) {
+	i := slices.Index(args, "-t")
+	if i < 0 || i+1 >= len(args) {
+		return "", false
+	}
+	return args[i+1], true
+}
+
+// requireExactTargets fails on any session- or pane-kind command whose target
+// is not the exact form of name, and on any wanted subcommand that never ran.
+func requireExactTargets(t *testing.T, calls [][]string, name string, want ...string) {
+	t.Helper()
+	seen := map[string]bool{}
+	for _, call := range calls {
+		sub := tmuxSubcommand(call)
+		target, ok := tmuxTargetArg(call)
+		if !ok {
+			continue
+		}
+		switch {
+		case slices.Contains(exactSessionCommands, sub):
+			if target != "="+name {
+				t.Errorf("%s -t %q, want %q; argv=%q", sub, target, "="+name, call)
 			}
-			wantSessionTarget := wantTarget
-			if target == "abc" || target == "=abc" {
-				wantTarget = "=abc:"
+		case slices.Contains(exactPaneCommands, sub):
+			if target != "="+name+":" && target != "="+name+":^.0" {
+				t.Errorf("%s -t %q, want %q or %q; argv=%q", sub, target, "="+name+":", "="+name+":^.0", call)
 			}
-			if err := tm.SendKeysRaw(target, "Enter"); err != nil {
-				t.Fatal(err)
+		default:
+			continue
+		}
+		seen[sub] = true
+	}
+	for _, sub := range want {
+		if !seen[sub] {
+			t.Errorf("no targeted %s call; calls=%q", sub, calls)
+		}
+	}
+}
+
+func notFoundErr(args ...string) error {
+	return wrapError(errors.New("exit status 1"), "can't find session: worker-1", args)
+}
+
+func TestKillSessionTargetsExactSession(t *testing.T) {
+	fe := &fakeExecutor{}
+	tm := &Tmux{exec: fe}
+
+	if err := tm.KillSession("worker-1"); err != nil {
+		t.Fatalf("KillSession: %v", err)
+	}
+	want := []string{"-u", "kill-session", "-t", "=worker-1"}
+	if len(fe.calls) != 1 || !slices.Equal(fe.calls[0], want) {
+		t.Fatalf("calls = %q, want [%q]", fe.calls, want)
+	}
+}
+
+// The tmux 3.4 answers for a vanished worker-1 beside a live worker-10: the
+// exact kill-plan probe expands to nothing and the exact kill-session cannot
+// find the session. Stop stays idempotent and never names a bare target.
+func TestStopOnVanishedSessionNeverTargetsByPrefix(t *testing.T) {
+	fe := &fakeExecutor{
+		outs: []string{"", "", ""},
+		errs: []error{nil, notFoundErr("has-session"), notFoundErr("kill-session")},
+	}
+	p := &Provider{tm: &Tmux{exec: fe}, cache: NewStateCache(nil, time.Hour)}
+
+	if err := p.Stop("worker-1"); err != nil {
+		t.Fatalf("Stop on a vanished session = %v, want nil", err)
+	}
+	// An empty answer to the kill-plan probe does not say whether the session
+	// or only its pane is missing, so an exact has-session asks.
+	want := [][]string{
+		{"-u", "display-message", "-t", "=worker-1:^.0", "-p", "#{pane_pid}\t#{pane_dead}"},
+		{"-u", "has-session", "-t", "=worker-1"},
+		{"-u", "kill-session", "-t", "=worker-1"},
+	}
+	if len(fe.calls) != len(want) {
+		t.Fatalf("calls = %q, want %q", fe.calls, want)
+	}
+	for i := range want {
+		if !slices.Equal(fe.calls[i], want[i]) {
+			t.Errorf("call %d = %q, want %q", i, fe.calls[i], want[i])
+		}
+	}
+}
+
+func TestPaneTargetKeepsPaneIDsAndQualifiedTargets(t *testing.T) {
+	cases := []struct {
+		in, session, pane, primary string
+	}{
+		{"worker-1", "=worker-1", "=worker-1:", "=worker-1:^.0"},
+		{"%12", "%12", "%12", "%12"},
+		// A target with its own window and pane selectors keeps them, and
+		// its session component is exact too.
+		{"s:1.0", "=s:1.0", "=s:1.0", "=s:1.0:^.0"},
+		{"=worker-1", "=worker-1", "=worker-1:", "=worker-1:^.0"},
+	}
+	for _, tc := range cases {
+		if got := sessionTarget(tc.in); got != tc.session {
+			t.Errorf("sessionTarget(%q) = %q, want %q", tc.in, got, tc.session)
+		}
+		if got := paneTarget(tc.in); got != tc.pane {
+			t.Errorf("paneTarget(%q) = %q, want %q", tc.in, got, tc.pane)
+		}
+		if got := primaryPaneTarget(tc.in); got != tc.primary {
+			t.Errorf("primaryPaneTarget(%q) = %q, want %q", tc.in, got, tc.primary)
+		}
+	}
+}
+
+// "list-panes -s -t =name" still prefix-matches on tmux 3.4; only "=name:"
+// is exact.
+func TestSessionPanesDeadUsesPaneScopedExactTarget(t *testing.T) {
+	fe := &fakeExecutor{out: "1"}
+	tm := &Tmux{exec: fe}
+
+	if _, err := tm.sessionPanesDead("worker-1"); err != nil {
+		t.Fatalf("sessionPanesDead: %v", err)
+	}
+	want := []string{"-u", "list-panes", "-s", "-t", "=worker-1:", "-F", "#{pane_dead}"}
+	if len(fe.calls) != 1 || !slices.Equal(fe.calls[0], want) {
+		t.Fatalf("calls = %q, want [%q]", fe.calls, want)
+	}
+}
+
+func TestEnvironmentOpsTargetExactSession(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		run  func(*Tmux) error
+		want []string
+	}{
+		{
+			"SetEnvironment", "", func(tm *Tmux) error { return tm.SetEnvironment("worker-1", "GC_SESSION_ID", "gc-1") },
+			[]string{"-u", "set-environment", "-t", "=worker-1", "GC_SESSION_ID", "gc-1"},
+		},
+		{
+			"RemoveEnvironment", "", func(tm *Tmux) error { return tm.RemoveEnvironment("worker-1", "GC_K") },
+			[]string{"-u", "set-environment", "-t", "=worker-1", "-u", "GC_K"},
+		},
+		{
+			"GetEnvironment", "GC_K=v", func(tm *Tmux) error { _, err := tm.GetEnvironment("worker-1", "GC_K"); return err },
+			[]string{"-u", "show-environment", "-t", "=worker-1", "GC_K"},
+		},
+		{
+			"GetAllEnvironment", "GC_K=v", func(tm *Tmux) error { _, err := tm.GetAllEnvironment("worker-1"); return err },
+			[]string{"-u", "show-environment", "-t", "=worker-1"},
+		},
+		{
+			"markSessionEnvRemoved", "", func(tm *Tmux) error { return tm.markSessionEnvRemoved("worker-1", []string{"GC_K"}) },
+			[]string{"-u", "set-environment", "-t", "=worker-1", "-r", "GC_K"},
+		},
+		{
+			"RenameSession", "", func(tm *Tmux) error { return tm.RenameSession("worker-1", "worker-2") },
+			[]string{"-u", "rename-session", "-t", "=worker-1", "worker-2"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fe := &fakeExecutor{out: tc.out}
+			if err := tc.run(&Tmux{exec: fe}); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
 			}
-			want := []string{"-u", "send-keys", "-t", wantTarget, "Enter"}
-			if !slices.Equal(executor.calls[0], want) {
-				t.Errorf("send args = %q, want %q", executor.calls[0], want)
-			}
-			if err := tm.KillSession(target); err != nil {
-				t.Fatal(err)
-			}
-			want = []string{"-u", "kill-session", "-t", wantSessionTarget}
-			if !slices.Equal(executor.calls[1], want) {
-				t.Errorf("kill args = %q, want %q", executor.calls[1], want)
+			if len(fe.calls) != 1 || !slices.Equal(fe.calls[0], tc.want) {
+				t.Fatalf("calls = %q, want [%q]", fe.calls, tc.want)
 			}
 		})
 	}
-	t.Run("missing environment session", func(t *testing.T) {
-		for _, command := range []string{"set-environment", "show-environment"} {
-			err := wrapError(errors.New("exit status 1"), "no such session: abc", []string{command})
-			if !errors.Is(err, ErrSessionNotFound) {
-				t.Errorf("%s error = %v, want ErrSessionNotFound", command, err)
+}
+
+// Input typed or pasted into a prefix-matched session lands in another agent.
+func TestInputOpsTargetExactPane(t *testing.T) {
+	cases := []struct {
+		name     string
+		ex       scriptedTargetExecutor
+		run      func(*Tmux)
+		wantSubs []string
+	}{
+		{
+			"SendKeysDebounced",
+			scriptedTargetExecutor{display: "1"},
+			func(tm *Tmux) { _ = tm.SendKeysDebounced("worker-1", "hi", 0) },
+			[]string{"display-message", "send-keys"},
+		},
+		{
+			"SendKeysRaw",
+			scriptedTargetExecutor{},
+			func(tm *Tmux) { _ = tm.SendKeysRaw("worker-1", "Enter") },
+			[]string{"send-keys"},
+		},
+		{
+			"SendKeysReplace",
+			scriptedTargetExecutor{},
+			func(tm *Tmux) { _ = tm.SendKeysReplace("worker-1", "hi", 0) },
+			[]string{"send-keys"},
+		},
+		{
+			"sendLiteralText",
+			scriptedTargetExecutor{},
+			func(tm *Tmux) { _, _ = tm.sendLiteralText("worker-1", "hi") },
+			[]string{"paste-buffer"}, // every literal send is one bracketed paste
+		},
+		{
+			"pasteLiteralText",
+			scriptedTargetExecutor{},
+			func(tm *Tmux) { _, _ = tm.pasteLiteralText("worker-1", "hi") },
+			[]string{"paste-buffer"},
+		},
+		{
+			"sendNudgeSubmitSequence",
+			scriptedTargetExecutor{},
+			func(tm *Tmux) { _ = tm.sendNudgeSubmitSequence("worker-1", []string{"Enter"}) },
+			[]string{"send-keys"},
+		},
+		{
+			"NudgeSession",
+			scriptedTargetExecutor{},
+			func(tm *Tmux) { _ = tm.NudgeSession("worker-1", "hi") },
+			[]string{"display-message", "send-keys", "capture-pane", "list-panes", "show-environment"},
+		},
+		{
+			"NudgePane",
+			scriptedTargetExecutor{},
+			func(tm *Tmux) { _ = tm.NudgePane("worker-1", "hi") },
+			[]string{"send-keys"},
+		},
+		{
+			"DismissModelSwitchModalIfPresent",
+			scriptedTargetExecutor{captures: []string{"Approaching rate limits\n" +
+				"Switch to gpt-5.4-mini for lower credit usage?\n  2. Keep current model\nPress enter to confirm or esc to go back"}},
+			func(tm *Tmux) { tm.DismissModelSwitchModalIfPresent("worker-1") },
+			[]string{"capture-pane", "send-keys"},
+		},
+		{
+			"DismissFeedbackSurveyModalIfPresent",
+			scriptedTargetExecutor{captures: []string{feedbackSurveySessionFixture, feedbackSurveySessionFixture}, display: "worker-1|0"},
+			func(tm *Tmux) { _ = tm.DismissFeedbackSurveyModalIfPresent("worker-1") },
+			[]string{"capture-pane", "display-message", "send-keys"},
+		},
+		{
+			"DismissKnownDialogs",
+			scriptedTargetExecutor{capture: "Resume from summary\nResume full session as-is\nEnter to confirm"},
+			func(tm *Tmux) { _ = tm.DismissKnownDialogs(context.Background(), "worker-1", 10*time.Millisecond) },
+			[]string{"capture-pane", "send-keys"},
+		},
+		{
+			"CapturePaneJoined",
+			scriptedTargetExecutor{},
+			func(tm *Tmux) { _, _ = tm.CapturePaneJoined("worker-1", 5) },
+			[]string{"capture-pane"},
+		},
+		{
+			"CapturePaneAll",
+			scriptedTargetExecutor{},
+			func(tm *Tmux) { _, _ = tm.CapturePaneAll("worker-1") },
+			[]string{"capture-pane"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := tc.ex
+			cfg := DefaultConfig()
+			cfg.DebounceMs = 0
+			tc.run(&Tmux{cfg: cfg, exec: &ex})
+			requireExactTargets(t, ex.calls, "worker-1", tc.wantSubs...)
+		})
+	}
+}
+
+// Pane reads feed liveness, the kill plan and respawn. Answered for a
+// prefix-matched session they describe, or replace, the wrong process.
+func TestPaneReadsAndPaneOpsTargetExactSession(t *testing.T) {
+	cases := []struct {
+		name    string
+		display string
+		run     func(*Tmux)
+		wantSub string
+	}{
+		{"GetPaneCommand", "claude", func(tm *Tmux) { _, _ = tm.GetPaneCommand("worker-1") }, "display-message"},
+		{"GetPaneID", "%1", func(tm *Tmux) { _, _ = tm.GetPaneID("worker-1") }, "display-message"},
+		{"GetPaneWorkDir", "/w", func(tm *Tmux) { _, _ = tm.GetPaneWorkDir("worker-1") }, "display-message"},
+		{"GetPanePID", "42", func(tm *Tmux) { _, _ = tm.GetPanePID("worker-1") }, "display-message"},
+		{"IsPaneDead", "0", func(tm *Tmux) { _, _ = tm.IsPaneDead("worker-1") }, "display-message"},
+		{"PaneDeadInfo", "0|", func(tm *Tmux) { _, _ = tm.PaneDeadInfo("worker-1") }, "display-message"},
+		{"IsSessionAttached", "1", func(tm *Tmux) { _ = tm.IsSessionAttached("worker-1") }, "display-message"},
+		{"GetSessionCreatedUnix", "1", func(tm *Tmux) { _, _ = tm.GetSessionCreatedUnix("worker-1") }, "display-message"},
+		{"FindAgentPane", "", func(tm *Tmux) { _, _ = tm.FindAgentPane("worker-1") }, "list-panes"},
+		{"CapturePane", "", func(tm *Tmux) { _, _ = tm.CapturePane("worker-1", 5) }, "capture-pane"},
+		{"RespawnPane", "", func(tm *Tmux) { _ = tm.RespawnPane("worker-1", "true") }, "respawn-pane"},
+		{"RespawnPaneWithWorkDir", "", func(tm *Tmux) { _ = tm.RespawnPaneWithWorkDir("worker-1", "/w", "true") }, "respawn-pane"},
+		{"ClearHistory", "", func(tm *Tmux) { _ = tm.ClearHistory("worker-1") }, "clear-history"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := &scriptedTargetExecutor{display: tc.display}
+			tc.run(&Tmux{cfg: DefaultConfig(), exec: ex})
+			requireExactTargets(t, ex.calls, "worker-1", tc.wantSub)
+		})
+	}
+}
+
+func TestWrapErrorMapsNoSuchSession(t *testing.T) {
+	err := wrapError(errors.New("exit status 1"), "no such session: =worker-1", []string{"show-environment"})
+	if !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("wrapError(no such session) = %v, want ErrSessionNotFound", err)
+	}
+}
+
+func TestGetMetaUnsetKeyIsEmpty(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		err  error
+	}{
+		{"unknown variable", "", wrapError(errors.New("exit status 1"), "unknown variable: GC_K", []string{"show-environment"})},
+		{"marked for removal", "-GC_K", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Provider{tm: &Tmux{exec: &fakeExecutor{out: tc.out, err: tc.err}}}
+			got, err := p.GetMeta("worker-1", "GC_K")
+			if err != nil || got != "" {
+				t.Fatalf("GetMeta = (%q, %v), want (\"\", nil)", got, err)
 			}
-		}
-	})
-	t.Run("window option target", func(t *testing.T) {
-		executor := &fakeExecutor{}
-		tm := NewTmux()
-		tm.exec = executor
-		ops := newTmuxStartOps(tm, "", 0, runtime.Config{}, true)
-		if err := ops.disableMouseAndActivity("abc"); err != nil {
-			t.Fatal(err)
-		}
-		want := []string{"-u", "set-option", "-wt", "=abc:", "monitor-activity", "off"}
-		if len(executor.calls) != 2 || !slices.Equal(executor.calls[1], want) {
-			t.Errorf("option calls = %q, want window target %q", executor.calls, want)
-		}
-	})
-	t.Run("hook log keeps session identity", func(t *testing.T) {
-		executor := &fakeExecutor{}
-		tm := NewTmux()
-		tm.exec = executor
-		if err := tm.SetPaneDiedHook("abc", "worker"); err != nil {
-			t.Fatal(err)
-		}
-		call := executor.calls[0]
-		if call[3] != "=abc:" || !strings.Contains(call[len(call)-1], "--session 'abc'") {
-			t.Errorf("hook call = %q, want exact target and unqualified log identity", call)
-		}
-	})
-	t.Run("missing pane or window is not session absence", func(t *testing.T) {
-		for _, kind := range []string{"pane", "window"} {
-			want := ErrPaneNotFound
-			if kind == "window" {
-				want = ErrWindowNotFound
+		})
+	}
+}
+
+func TestGetMetaFailuresAreTyped(t *testing.T) {
+	failed := func(stderr string) error {
+		return wrapError(errors.New("exit status 1"), stderr, []string{"show-environment"})
+	}
+	cases := []struct {
+		name     string
+		out      string
+		err      error
+		wantIs   []error
+		wantNots []error
+	}{
+		{
+			"no such session", "", failed("no such session: =worker-1"),
+			[]error{runtime.ErrSessionNotFound, ErrSessionNotFound},
+			[]error{runtime.ErrRuntimeUnavailable},
+		},
+		{
+			"can't find session", "", failed("can't find session: worker-1"),
+			[]error{runtime.ErrSessionNotFound},
+			[]error{runtime.ErrRuntimeUnavailable},
+		},
+		{
+			"no server", "", failed("no server running on /tmp/tmux-1000/x"),
+			[]error{runtime.ErrRuntimeUnavailable, ErrNoServer},
+			[]error{runtime.ErrSessionNotFound},
+		},
+		{
+			"timeout", "", context.DeadlineExceeded,
+			[]error{runtime.ErrRuntimeUnavailable},
+			[]error{runtime.ErrSessionNotFound},
+		},
+		{
+			"unparsable", "garbage", nil,
+			[]error{runtime.ErrRuntimeUnavailable},
+			[]error{runtime.ErrSessionNotFound},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Provider{tm: &Tmux{exec: &fakeExecutor{out: tc.out, err: tc.err}}}
+			got, err := p.GetMeta("worker-1", "GC_K")
+			if err == nil || got != "" {
+				t.Fatalf("GetMeta = (%q, %v), want (\"\", error)", got, err)
 			}
-			for _, wording := range []string{"no such ", "can't find "} {
-				err := wrapError(errors.New("exit status 1"), wording+kind+": =abc:99.99", []string{"set-option"})
-				if !errors.Is(err, want) || errors.Is(err, ErrSessionNotFound) {
-					t.Errorf("%s%s error = %v, want %s absence only", wording, kind, err, kind)
+			for _, want := range tc.wantIs {
+				if !errors.Is(err, want) {
+					t.Errorf("GetMeta error %v does not wrap %v", err, want)
 				}
 			}
-		}
-	})
-	t.Run("ambiguous absence requires an exact session probe", func(t *testing.T) {
-		for _, tc := range []struct {
-			name   string
-			args   []string
-			result error
-		}{
-			{"window option", []string{"set-option", "-wt", "=abc:99", "remain-on-exit", "on"}, ErrWindowNotFound},
-			{"pane option", []string{"set-option", "-p", "-t", "=abc:^.99", "@test", "value"}, ErrPaneNotFound},
-			{"if-shell", []string{"if-shell", "-F", "-t", "=abc:", "1", "display-message ok"}, ErrPaneNotFound},
-			{"quiet if-shell", []string{"if-shell", "-F", "-t", "=abc:", "0", "display-message ok"}, nil},
-			{"display", []string{"display-message", "-p", "-t", "=abc:", "#{pane_id}"}, nil},
-			{"quiet option", []string{"show-options", "-p", "-qv", "-t", "=abc:", "@unset"}, nil},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				for _, probeErr := range []error{nil, ErrSessionNotFound, ErrNoServer, ErrPaneNotFound, errors.New("probe failed")} {
-					executor := &fakeExecutor{errs: []error{tc.result, probeErr}}
-					tm := NewTmux()
-					tm.exec = executor
-					_, err := tm.run(tc.args...)
-					require.Len(t, executor.calls, 2)
-					require.Equal(t, []string{"-u", "has-session", "-t", "=abc"}, executor.calls[1])
-					if probeErr == nil {
-						require.Equal(t, tc.result, err)
-					} else {
-						require.ErrorIs(t, err, probeErr)
-					}
-					if tc.result != nil {
-						require.ErrorIs(t, err, tc.result)
-					}
-					require.Equal(t, errors.Is(probeErr, ErrSessionNotFound), errors.Is(err, ErrSessionNotFound))
+			for _, not := range tc.wantNots {
+				if errors.Is(err, not) {
+					t.Errorf("GetMeta error %v wraps %v", err, not)
 				}
-			})
-		}
-	})
-	t.Run("unambiguous results and opaque IDs need no probe", func(t *testing.T) {
-		for _, tc := range []struct {
-			args []string
-			out  string
-			err  error
-		}{
-			{[]string{"display-message", "-p", "-t", "=abc:", "#{pane_dead}"}, "0", nil},
-			{[]string{"display-message", "-p", "-t", "%42", "#{pane_id}"}, "", nil},
-			{[]string{"set-option", "-p", "-t", "%42", "@test", "value"}, "", ErrPaneNotFound},
-			{[]string{"set-option", "-wt", "@42", "remain-on-exit", "on"}, "", ErrWindowNotFound},
-			{[]string{"send-keys", "-t", "=abc:", "x"}, "", ErrSessionNotFound},
-			{[]string{"send-keys", "-t", "=abc:", "x"}, "", errors.New("invalid key")},
-			{[]string{"show-options", "-gqv", "@unset"}, "", nil},
-		} {
-			executor := &fakeExecutor{out: tc.out, err: tc.err}
-			tm := NewTmux()
-			tm.exec = executor
-			out, err := tm.run(tc.args...)
-			require.Equal(t, tc.out, out)
-			require.Equal(t, tc.err, err)
-			require.Len(t, executor.calls, 1)
-		}
-	})
+			}
+			if isNoServerError(err) != errors.Is(tc.err, ErrNoServer) {
+				t.Errorf("isNoServerError(%v) = %t", err, isNoServerError(err))
+			}
+		})
+	}
 }

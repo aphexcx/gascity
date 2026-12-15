@@ -469,7 +469,7 @@ func TestStartCommitKeepsWakeMadeDuringStart(t *testing.T) {
 					}
 				}
 				if operation == "sync" {
-					if !commitStartResultTraced(result, sessionFrontDoor(f.store), clock.Real{}, f.events, 0, io.Discard, io.Discard, nil) {
+					if commitStartResultTraced(result, sessionFrontDoor(f.store), clock.Real{}, f.events, 0, io.Discard, io.Discard, nil) != startCommitSucceeded {
 						return errors.New("sync commit rejected")
 					}
 					return nil

@@ -1,0 +1,199 @@
+package tmux
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// The looks for a permission prompt (#2892) inside the delivery every live
+// nudge goes through: under the nudge lock, before the paste, and before every
+// submit. nudge_prompt_guard_test.go covers the refusals that happen before
+// anything is typed; these cover a prompt that comes up once the paste is in
+// the input line, on a pane that models the paste's ownership marks.
+
+// promptGuardedPane is a recoveryPane whose looks for a permission prompt can
+// be made to show one, or to fail, from a chosen point on.
+type promptGuardedPane struct {
+	*recoveryPane
+	prompt string
+	// looks counts the guard's captures of the pane.
+	looks int
+	// promptFromLook shows the prompt from that look on (1-based).
+	promptFromLook int
+	// promptAfterPaste shows the prompt as soon as the paste landed.
+	promptAfterPaste bool
+	// lookErr fails every look from lookErrFromLook on (1-based), or every
+	// look after the paste when lookErrAfterPaste is set.
+	lookErr           error
+	lookErrFromLook   int
+	lookErrAfterPaste bool
+	pasted            bool
+}
+
+func newPromptGuardedPane(t *testing.T) (*Tmux, *promptGuardedPane) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "claude-approval", "edit-80x24.txt"))
+	if err != nil {
+		t.Fatalf("reading fixture: %v", err)
+	}
+	tm, base := newRecoveryPane(t)
+	pane := &promptGuardedPane{recoveryPane: base, prompt: string(data)}
+	tm.exec = &fakeExecutor{fn: pane.exec}
+	return tm, pane
+}
+
+// isPromptLook reports whether args is the guard's capture: the plain
+// 40-line capture checkNoApprovalPromptIn takes. The delivery's own reads of
+// the input line ask for attributes and joined rows.
+func isPromptLook(args []string) bool {
+	return slices.Contains(args, "capture-pane") && slices.Contains(args, "-40") &&
+		!slices.Contains(args, "-e") && !slices.Contains(args, "-J")
+}
+
+func (p *promptGuardedPane) exec(args []string) (string, error) {
+	if !isPromptLook(args) {
+		return p.recoveryPane.exec(args)
+	}
+	p.looks++
+	if p.lookErr != nil && ((p.lookErrFromLook > 0 && p.looks >= p.lookErrFromLook) || (p.lookErrAfterPaste && p.pasted)) {
+		return "", p.lookErr
+	}
+	if (p.promptFromLook > 0 && p.looks >= p.promptFromLook) || (p.promptAfterPaste && p.pasted) {
+		return p.prompt, nil
+	}
+	return p.recoveryPane.exec(args)
+}
+
+func (p *promptGuardedPane) paste() func(string, string, time.Duration) (int, error) {
+	inner := p.recoveryPane.paste("")
+	return func(target, text string, timeout time.Duration) (int, error) {
+		p.pasted = true
+		return inner(target, text, timeout)
+	}
+}
+
+// guardedNudgeMessage is the one message every delivery in this file sends.
+const guardedNudgeMessage = "run the tests"
+
+func deliverGuarded(t *testing.T, tm *Tmux, pane *promptGuardedPane) (runtime.NudgeDelivery, error) {
+	t.Helper()
+	return tm.deliverNudge(t.Name(), guardedNudgeMessage, "", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+}
+
+// The prompt is up at the first look under the nudge lock: nothing is pasted
+// and no submit is sent.
+func TestNudgeDeliveryRefusesPromptUnderTheNudgeLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newPromptGuardedPane(t)
+		pane.promptFromLook = 1
+
+		d, err := deliverGuarded(t, tm, pane)
+		if !errors.Is(err, runtime.ErrPendingInteraction) {
+			t.Fatalf("delivery = %+v, %v, want runtime.ErrPendingInteraction", d, err)
+		}
+		if d.Landed() || pane.pasted || pane.enters != 0 {
+			t.Fatalf("delivery %+v pasted=%t enters=%d, want nothing typed", d, pane.pasted, pane.enters)
+		}
+	})
+}
+
+// The prompt comes up while the message is being pasted: the paste sits in
+// the input line, but Enter would now answer the prompt, so none is sent. The
+// evidence says the paste landed and was not submitted.
+func TestNudgeDeliverySendsNoEnterWhenPromptAppearsAfterThePaste(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newPromptGuardedPane(t)
+		pane.promptAfterPaste = true
+
+		d, err := deliverGuarded(t, tm, pane)
+		if !errors.Is(err, runtime.ErrPendingInteraction) {
+			t.Fatalf("delivery = %+v, %v, want runtime.ErrPendingInteraction", d, err)
+		}
+		if !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
+			t.Fatalf("delivery = %+v, want a landed paste that was not submitted", d)
+		}
+		if pane.enters != 0 || len(pane.submitted) != 0 {
+			t.Fatalf("enters=%d submitted=%q, want no Enter", pane.enters, pane.submitted)
+		}
+	})
+}
+
+// The look before Enter cannot read the pane: a look that cannot rule a
+// prompt out refuses the submit like a prompt on screen does.
+func TestNudgeDeliverySendsNoEnterWhenTheLookBeforeItCannotReadThePane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newPromptGuardedPane(t)
+		pane.lookErr = errors.New("capture-pane: timed out")
+		pane.lookErrAfterPaste = true
+
+		d, err := deliverGuarded(t, tm, pane)
+		if !errors.Is(err, errPromptLookFailed) || !errors.Is(err, pane.lookErr) {
+			t.Fatalf("delivery = %+v, %v, want the failed look", d, err)
+		}
+		if !d.Landed() || pane.enters != 0 {
+			t.Fatalf("delivery = %+v enters=%d, want a landed paste and no Enter", d, pane.enters)
+		}
+	})
+}
+
+// A look that refuses only a re-send, after the first submit went out, stops
+// the re-sends and reports the submit unconfirmed rather than failed: that
+// submit may already have delivered the message, and a caller that retries a
+// failure would send it twice.
+func TestNudgeDeliveryReportsARefusedReSendUnconfirmed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newPromptGuardedPane(t)
+		pane.loseEnter = true // the pane never turns busy, so the submit is re-sent
+		pane.lookErr = errors.New("capture-pane: timed out")
+		pane.lookErrFromLook = 4 // under the lock, before the paste, before the first submit
+
+		d, err := deliverGuarded(t, tm, pane)
+		if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed || !d.Landed() {
+			t.Fatalf("delivery = %+v, %v, want a landed paste with an unconfirmed submit", d, err)
+		}
+		if !errors.Is(unconfirmedSubmitError(t.Name(), d), ErrNudgeSubmitUnconfirmed) {
+			t.Fatalf("the retry signal for %+v is not ErrNudgeSubmitUnconfirmed", d)
+		}
+		if pane.enters != 1 {
+			t.Fatalf("sent Enter %d times, want 1 (the re-send refused)", pane.enters)
+		}
+	})
+}
+
+// Without a prompt the guarded delivery still submits, after three looks.
+func TestNudgeDeliveryDeliversWhenNoPromptAppears(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newPromptGuardedPane(t)
+
+		d, err := deliverGuarded(t, tm, pane)
+		if err != nil || d.Submit != runtime.NudgeSubmitConfirmed {
+			t.Fatalf("delivery = %+v, %v, want a confirmed submit", d, err)
+		}
+		if !slices.Equal(pane.submitted, []string{"run the tests"}) {
+			t.Fatalf("submitted %q, want the message", pane.submitted)
+		}
+		if pane.looks < 3 {
+			t.Fatalf("looks = %d, want at least 3 (under the lock, before the paste, before the submit)", pane.looks)
+		}
+	})
+}
+
+// The unguarded seam the startup prompt uses takes no look at all.
+func TestNudgeDeliveryWithoutALookTakesNone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newPromptGuardedPane(t)
+		pane.promptFromLook = 1
+
+		d, err := tm.deliverNudge(t.Name(), "startup prompt", "", pane.paste(), nil)
+		if err != nil || !d.Landed() || pane.looks != 0 {
+			t.Fatalf("delivery = %+v, %v, looks = %d, want a delivery with no look", d, err, pane.looks)
+		}
+	})
+}

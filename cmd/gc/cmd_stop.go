@@ -39,6 +39,13 @@ will not be found by name or auto-started again until it is re-registered
 with "gc register". Use "gc unregister" directly to remove a registration
 without stopping sessions.
 
+gc stop reports "City stopped." only when it could confirm that every
+session stopped. If it could not list the runtime's sessions completely,
+or could not check whether a session is still running, it names what it
+could not verify, still stops every session it did see, and exits
+non-zero; a supervisor registration is restored. Resolve the reported
+error and run gc stop again.
+
 Use --timeout=DURATION to cap the wall-clock time gc stop will spend
 before giving up; the default budgets configured session interrupt and
 stop waves, the configured shutdown grace wait, and a second orphan
@@ -60,6 +67,10 @@ straight to kill.`,
 }
 
 var sessionProviderForStopCity = newSessionProviderForCity
+
+// openCityStoreForStop opens the bead store the stop flow does its session
+// bookkeeping against. A seam so tests can hand the flow a refusing store.
+var openCityStoreForStop = openCityStoreAt
 
 // cmdStop stops the city by terminating all configured agent sessions.
 // If a path is given, operates there; otherwise uses cwd.
@@ -123,12 +134,23 @@ func cmdStopJSONSequence(args []string, stdout, stderr io.Writer, force bool, js
 	}
 
 	unregisteredFromSupervisor := false
-	if handled, code := unregisterCityFromSupervisorWithForce(cityPath, stopStdout, stderr, "gc stop", force, unregisterTx); handled {
+	handled, code, ownership := unregisterCityFromSupervisorForStop(cityPath, stopStdout, stderr, "gc stop", force, unregisterTx)
+	if ownership != nil {
+		// The supervisor stopped the controller; hold its lock until the bead
+		// store below is retired. It is released when this returns, before
+		// the caller commits or rolls back the unregister, so a restored
+		// registration never finds the lock still held by this stop.
+		defer ownership.Close() //nolint:errcheck // releasing the flock cannot fail meaningfully
+	}
+	if handled {
 		if code != 0 {
 			return stopCommandOutcome{code: code, cityPath: cityPath}
 		}
 		unregisteredFromSupervisor = true
-		if supervisorAliveHook() != 0 {
+		// Retained ownership proves the supervisor path ran; re-probing the
+		// supervisor could fall through to the standalone stop while this
+		// process still holds the lock that path waits on.
+		if ownership != nil || supervisorAliveHook() != 0 {
 			if !stopCityManagedBeadsProviderAfterSuccessfulStop(cityPath, stderr) {
 				return stopCommandOutcome{code: 1, cityPath: cityPath}
 			}
@@ -340,13 +362,17 @@ func cmdStopBodyWithoutSuccess(cityPath string, cfg *config.City, force bool, st
 	stopResult := tryStopControllerWithForce(cityPath, stdout, force)
 	switch stopResult.outcome {
 	case controllerStopAcknowledged:
-		if err := waitForStandaloneControllerStop(cityPath, cfg.Daemon.ShutdownTimeoutDuration()+15*time.Second); err != nil {
+		ownership, err := acquireStoppedControllerOwnership(cityPath, cfg.Daemon.ShutdownTimeoutDuration()+15*time.Second)
+		if err != nil {
 			fmt.Fprintf(stderr, "gc stop: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1
 		}
+		defer ownership.Close() //nolint:errcheck // releasing the flock cannot fail meaningfully
 		// Controller handled the shutdown — still stop the bead store, and
 		// only after waiting for the controller to be gone: a live reader
-		// restarts a provider-owned proxy the moment it is retired.
+		// restarts a provider-owned proxy the moment it is retired. The
+		// controller lock stays held until this returns so a restarted or
+		// second controller cannot come up against a provider being retired.
 		if err := shutdownBeadsProviderForStop(cityPath); err != nil {
 			fmt.Fprintf(stderr, "gc stop: bead store: %v\n", err) //nolint:errcheck // best-effort stderr
 		}
@@ -361,12 +387,24 @@ func cmdStopBodyWithoutSuccess(cityPath string, cfg *config.City, force bool, st
 		return 1
 	}
 
-	store, _ := openCityStoreAt(cityPath)
+	store, _ := openCityStoreForStop(cityPath)
 	// Every store consumer in this stop flow is session-class (sleep-reason marks,
 	// session-name lookups, session-runtime stop, orphan cleanup), so route the
 	// whole flow through the session coordination-class store for relocation-safety.
 	sessStore := cliSessionStore(store, cfg, cityPath)
-	markCityStopSessionSleepReason(sessionFrontDoor(sessStore), stderr)
+	if !markCityStopSessionSleepReason(sessionFrontDoor(sessStore), stderr) {
+		// The store refused its first read. Every bead lookup below is
+		// bookkeeping a stop can do without — session names fall back to
+		// the legacy derivation and the orphan sweep stops whatever the
+		// runtime reports — while every further read against a refusing
+		// store repeats the refusal and, through gc's bd transport, a
+		// provider health and recover cycle that restarts the scope's Dolt.
+		// A bd 1.4 binary over stores still at the bd 1.3 schema refused
+		// once per configured agent and pool and kept gc stop running past
+		// five minutes.
+		fmt.Fprintln(stderr, "gc stop: bead store unavailable, stopping sessions without bead bookkeeping (session sleep reasons are not recorded)") //nolint:errcheck // best-effort warning
+		sessStore = nil
+	}
 
 	sp, err := sessionProviderForStopCity(cfg, cityPath)
 	if err != nil {
@@ -374,11 +412,7 @@ func cmdStopBodyWithoutSuccess(cityPath string, cfg *config.City, force bool, st
 		return 1
 	}
 	sessionNames, desired, manualTargets, desiredErr := resolveStopSessionNames(sessStore, cfg, cityPath, cityName, sp, stderr)
-	recorder := events.Discard
-	if fr, err := newFileEventsRecorder(
-		filepath.Join(cityPath, ".gc", "events.jsonl"), cfg.Events, stderr); err == nil {
-		recorder = fr
-	}
+	recorder := openCityRecorderAt(cityPath, stderr)
 
 	graceTimeout := cfg.Daemon.ShutdownTimeoutDuration()
 	if force {
@@ -578,9 +612,14 @@ func teardownServerForStop(sp runtime.Provider, stderr io.Writer, logPrefix stri
 	}
 }
 
-func markCityStopSessionSleepReason(sessFront *session.Store, stderr io.Writer) {
+// markCityStopSessionSleepReason records city-stop as the sleep reason of every
+// active session bead. It reports whether the store answered the session
+// listing: false means the listing failed and nothing was marked. It prints
+// only that error; whether the stop goes on without the store is the caller's
+// decision.
+func markCityStopSessionSleepReason(sessFront *session.Store, stderr io.Writer) bool {
 	if !sessFront.Backed() {
-		return
+		return true
 	}
 	// The label-only, closed-excluded, IsSessionBeadOrRepairable-UNfiltered Info
 	// lister is byte-identical to the former ListByLabel("gc:session") + closed-skip
@@ -590,7 +629,7 @@ func markCityStopSessionSleepReason(sessFront *session.Store, stderr io.Writer) 
 	sessions, err := sessFront.ListLabeledSessionInfosUnfiltered()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc stop: marking sessions: %v\n", err) //nolint:errcheck // best-effort warning
-		return
+		return false
 	}
 	for _, info := range sessions {
 		if sessionMetadataStateInfo(info) != "active" {
@@ -603,6 +642,7 @@ func markCityStopSessionSleepReason(sessFront *session.Store, stderr io.Writer) 
 			fmt.Fprintf(stderr, "gc stop: marking session %s: %v\n", info.ID, err) //nolint:errcheck // best-effort warning
 		}
 	}
+	return true
 }
 
 func stopCityManagedBeadsProviderAfterSuccessfulStop(cityPath string, stderr io.Writer) bool {
@@ -640,10 +680,15 @@ func stopCityManagedBeadsProvider(cityPath string) (bool, error) {
 var shutdownBeadsProviderForStop = shutdownBeadsProvider
 
 func stopManagedRuntimeWithoutConfig(cityPath string, cfgErr error, stdout, stderr io.Writer, force bool) (bool, int) {
-	controllerStopped, controllerErr := stopStandaloneControllerWithoutConfig(cityPath, stdout, force)
+	controllerStopped, ownership, controllerErr := stopStandaloneControllerWithoutConfig(cityPath, stdout, force)
 	if controllerErr != nil {
 		fmt.Fprintf(stderr, "gc stop: %v\n", controllerErr) //nolint:errcheck // best-effort stderr
 		return true, 1
+	}
+	if ownership != nil {
+		// Keep the controller lock through provider shutdown; see
+		// acquireStoppedControllerOwnership.
+		defer ownership.Close() //nolint:errcheck // releasing the flock cannot fail meaningfully
 	}
 	stopped, stopErr := stopCityManagedBeadsProvider(cityPath)
 	if stopErr != nil {
@@ -657,31 +702,37 @@ func stopManagedRuntimeWithoutConfig(cityPath string, cfgErr error, stdout, stde
 	return true, 0
 }
 
-func stopStandaloneControllerWithoutConfig(cityPath string, stdout io.Writer, force bool) (bool, error) {
+// stopStandaloneControllerWithoutConfig stops (or proves the absence of) a
+// standalone controller for a city whose config does not load. On success the
+// returned lock, when non-nil, is the held controller lock: the caller must
+// keep it through provider shutdown and then Close it.
+func stopStandaloneControllerWithoutConfig(cityPath string, stdout io.Writer, force bool) (bool, *os.File, error) {
 	stopResult := tryStopControllerWithForce(cityPath, stdout, force)
 	switch stopResult.outcome {
 	case controllerStopAcknowledged:
-		if err := waitForStandaloneControllerStop(cityPath, supervisorCityStopTimeout(cityPath)); err != nil {
-			return true, err
+		ownership, err := acquireStoppedControllerOwnership(cityPath, supervisorCityStopTimeout(cityPath))
+		if err != nil {
+			return true, nil, err
 		}
-		return true, nil
+		return true, ownership, nil
 	case controllerStopDefinitePreEntryUnavailable:
 		// No stop request entered a controller, so the lock probe may proceed.
 	case controllerStopMayHaveEntered, controllerStopOutcomeInvalid:
-		return true, stopResult.failClosedError()
+		return true, nil, stopResult.failClosedError()
 	default:
-		return true, stopResult.failClosedError()
+		return true, nil, stopResult.failClosedError()
 	}
 	if _, err := os.Stat(filepath.Join(cityPath, ".gc")); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return false, nil, nil
 		}
-		return false, fmt.Errorf("probing standalone controller runtime dir: %w", err)
+		return false, nil, fmt.Errorf("probing standalone controller runtime dir: %w", err)
 	}
-	if err := waitForStandaloneControllerStop(cityPath, 0); err != nil {
-		return false, err
+	ownership, err := acquireStoppedControllerOwnership(cityPath, 0)
+	if err != nil {
+		return false, nil, err
 	}
-	return false, nil
+	return false, ownership, nil
 }
 
 func warnInvalidConfigAfterSuccessfulStop(cityPath string, stderr io.Writer) {
@@ -902,15 +953,63 @@ func tryStopControllerWithForce(cityPath string, stdout io.Writer, force bool) c
 	return result
 }
 
-func waitForStandaloneControllerStop(cityPath string, timeout time.Duration) error {
-	return waitForControllerStop(cityPath, timeout)
-}
-
 func waitForSupervisorControllerStop(cityPath string, timeout time.Duration) error {
 	return waitForControllerStop(cityPath, timeout)
 }
 
+// waitForControllerStop waits until no controller serves the city and then
+// releases the controller lock again. Use it only where nothing that needs
+// the controller to stay down follows; stop paths that go on to retire the
+// bead store use acquireStoppedControllerOwnership and hold the lock.
 func waitForControllerStop(cityPath string, timeout time.Duration) error {
+	lock, err := acquireStoppedControllerOwnership(cityPath, timeout)
+	if err != nil {
+		return err
+	}
+	lock.Close() //nolint:errcheck // best-effort probe cleanup
+	return nil
+}
+
+// claimStoppedControllerOwnership takes the controller lock once, right after
+// a wait has already proven the controller stopped, and returns it held (nil
+// when the city has no runtime dir, so no controller can have run there).
+// Losing the lock here means another controller started in between, so the
+// caller must not go on to retire the bead store underneath it.
+func claimStoppedControllerOwnership(cityPath string) (*os.File, error) {
+	if _, err := os.Stat(filepath.Join(cityPath, ".gc")); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("probing controller runtime dir: %w", err)
+	}
+	lock, err := acquireControllerLock(cityPath)
+	if errors.Is(err, errControllerAlreadyRunning) {
+		return nil, errors.New("a controller started for the city before stop could retire the bead store")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("claiming controller lock: %w", err)
+	}
+	return lock, nil
+}
+
+// acquireStoppedControllerOwnership waits until no controller answers on the
+// city's controller socket and the controller lock is free, then returns the
+// held lock. The caller owns the lock and must Close it on every path.
+//
+// Holding the lock is what makes "the controller is gone" stay true: both a
+// standalone controller (runController) and a supervisor-hosted city take this
+// lock before they serve, so while it is held neither a supervisor restart nor
+// a second `gc start` can bring a controller up against state the caller is
+// still tearing down (the bead-store provider in particular). The controller
+// being stopped released the lock itself as its last shutdown step, so holding
+// it here cannot block that controller's own shutdown.
+//
+// The lock is a non-blocking flock on a close-on-exec descriptor: it is
+// released by Close or process exit and is never inherited by provider
+// subprocesses. Callers must not call waitForControllerStop, ensureNoStandaloneController,
+// or anything else that probes acquireControllerLock while holding it — a
+// second flock on a separate descriptor conflicts even within this process.
+func acquireStoppedControllerOwnership(cityPath string, timeout time.Duration) (*os.File, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -920,12 +1019,11 @@ func waitForControllerStop(cityPath string, timeout time.Duration) error {
 		lock, err := acquireControllerLock(cityPath)
 		switch {
 		case err == nil && pid == 0:
-			lock.Close() //nolint:errcheck // best-effort probe cleanup
-			return nil
+			return lock, nil
 		case err == nil:
-			lock.Close() //nolint:errcheck // best-effort probe cleanup
+			lock.Close() //nolint:errcheck // a controller still answers; retry after it exits
 		case !errors.Is(err, errControllerAlreadyRunning):
-			return fmt.Errorf("probing controller: %w", err)
+			return nil, fmt.Errorf("probing controller: %w", err)
 		}
 		if time.Now().After(deadline) {
 			if pid != 0 {
@@ -933,9 +1031,9 @@ func waitForControllerStop(cityPath string, timeout time.Duration) error {
 				if identity.PID == 0 {
 					identity.PID = pid
 				}
-				return controllerStopTimeoutError(identity, false)
+				return nil, controllerStopTimeoutError(identity, false)
 			}
-			return controllerStopTimeoutError(controllerIdentityReply{}, true)
+			return nil, controllerStopTimeoutError(controllerIdentityReply{}, true)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -983,10 +1081,12 @@ func doStopWithoutSuccessAt(cityPath string, sessionNames []string, sp runtime.P
 ) (int, []runtime.BackendListResult) {
 	code := 0
 	visible := map[string]bool{}
+	inventoryComplete := true
 	if sp != nil {
 		names, err := runtime.MergeBackendListResults(listSessionBackendsWithAbsenceCheck(sp)...)
 		if err != nil {
 			code = 1
+			inventoryComplete = false
 		}
 		partialList := runtime.IsPartialListError(err)
 		if err != nil && !partialList {
@@ -1009,15 +1109,25 @@ func doStopWithoutSuccessAt(cityPath string, sessionNames []string, sp runtime.P
 			visible[name] = true
 		}
 	}
-	var running []string
+	var running, unverified []string
 	for _, sn := range sessionNames {
 		sn = strings.TrimSpace(sn)
 		if sn == "" {
 			continue
 		}
-		if alive, err := workerSessionTargetRunningWithConfig("", store, sp, cfg, sn); err == nil && alive {
+		alive, err := workerSessionTargetRunningWithConfig("", store, sp, cfg, sn)
+		switch {
+		case err == nil && alive:
 			running = append(running, sn)
 			continue
+		case err != nil && !errors.Is(err, session.ErrSessionNotFound):
+			// The session's own observation failed, so it is unknown, not
+			// absent. Report it against its name and withhold success; it is
+			// still stopped below if the runtime inventory witnessed it.
+			fmt.Fprintf(stderr, "gc stop: observing session %s: %v\n", sn, err) //nolint:errcheck // best-effort stderr
+			if !slices.Contains(unverified, sn) {
+				unverified = append(unverified, sn)
+			}
 		}
 		if visible[sn] {
 			running = append(running, sn)
@@ -1035,6 +1145,14 @@ func doStopWithoutSuccessAt(cityPath string, sessionNames []string, sp runtime.P
 		}
 	}
 	if !gracefulStopTargets(targets, sp, timeout, rec, cfg, beads.SessionStore{Store: store}, stdout, stderr, nil) {
+		code = 1
+	}
+	if len(unverified) > 0 {
+		fmt.Fprintf(stderr, "gc stop: stop not confirmed: could not verify that session(s) %s stopped, so they may still be running; resolve the error above and run gc stop again\n", strings.Join(unverified, ", ")) //nolint:errcheck // best-effort stderr
+		code = 1
+	}
+	if !inventoryComplete {
+		fmt.Fprintln(stderr, "gc stop: stop not confirmed: the runtime inventory was incomplete, so sessions it could not see may still be running; resolve the runtime error and run gc stop again") //nolint:errcheck // best-effort stderr
 		code = 1
 	}
 	if manual, ok := sp.(*manualStopProvider); ok && manual.shutdownError() != nil {

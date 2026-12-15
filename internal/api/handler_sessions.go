@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api/apierr"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -88,16 +89,43 @@ func (s *Server) runtimeSessionResponseHandle(info session.Info) sessionResponse
 	return newProviderSessionResponseHandle(s.state.SessionProvider(), info.SessionName, info.Provider)
 }
 
+// sessionProviderInfo is resolveProviderInfo for a session: the provider it
+// recorded, else the workspace default. A control-dispatcher session records
+// none because its agent has none (agentProviderName), so it inherits none.
+func sessionProviderInfo(info session.Info, cfg *config.City) (provider, displayName string) {
+	if strings.TrimSpace(info.Provider) == "" && isControlDispatcherSession(info, cfg) {
+		return "", ""
+	}
+	return resolveProviderInfo(info.Provider, cfg)
+}
+
+// isControlDispatcherSession reports whether a session's template resolves to
+// the SDK's providerless control dispatcher
+// (config.IsDeterministicControlDispatcher).
+func isControlDispatcherSession(info session.Info, cfg *config.City) bool {
+	if cfg == nil {
+		return false
+	}
+	a, ok := findAgent(cfg, info.Template)
+	return ok && config.IsDeterministicControlDispatcher(&a)
+}
+
 func sessionToResponse(info session.Info, cfg *config.City) sessionResponse {
 	provider, displayName := info.Provider, ""
 	if cfg != nil {
-		provider, displayName = resolveProviderInfo(info.Provider, cfg)
+		provider, displayName = sessionProviderInfo(info, cfg)
 	}
 	rig, _ := config.ParseQualifiedName(info.Template)
+	state := string(info.State)
+	if info.Closed {
+		// session.Info blanks State on a closed bead and carries closure in
+		// Closed; the wire reports it as the closed lifecycle state.
+		state = string(session.BaseStateClosed)
+	}
 	r := sessionResponse{
 		ID:          info.ID,
 		Template:    info.Template,
-		State:       string(info.State),
+		State:       state,
 		Title:       info.Title,
 		Alias:       info.Alias,
 		Provider:    provider,
@@ -246,7 +274,7 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 	templateFilter := q.Get("template")
 	wantPeek := q.Get("peek") == "true"
 
-	listings, partialErrors, err := sessionReadModelListings(session.NewStore(store))
+	listings, partialErrors, err := sessionReadModelListings(session.NewStore(store), stateFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
@@ -476,7 +504,6 @@ func (s *Server) handleSessionWake(w http.ResponseWriter, r *http.Request) {
 		writeResolveError(w, err)
 		return
 	}
-
 	res, err := session.NewStore(store).WakeSession(id, time.Now().UTC(), session.WakeOpts{})
 	if err != nil {
 		if errors.Is(err, session.ErrNotSessionBead) {
@@ -503,6 +530,10 @@ func (s *Server) handleSessionWake(w http.ResponseWriter, r *http.Request) {
 	sessionName := res.Info.SessionNameMetadata
 	if sessionName != "" {
 		s.state.ClearCrashHistory(sessionName)
+	}
+	if msg := demandOnlySingletonWakeRefusal(s.state.Config(), res.Info); msg != "" {
+		writeError(w, apierr.DemandOnlySingleton.Status, apierr.DemandOnlySingleton.Code, msg)
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "id": id})
@@ -693,6 +724,11 @@ func (s *Server) applySessionModelContext(resp *sessionResponse, info session.In
 	// Prefer session-key lookup to avoid cross-reading another session's transcript.
 	provider := info.Provider
 	if strings.TrimSpace(provider) == "" && cfg != nil {
+		if isControlDispatcherSession(info, cfg) {
+			// The control dispatcher runs no model, so it writes no
+			// transcript: one found in its work dir is another session's.
+			return
+		}
 		provider, _ = resolveProviderInfo(provider, cfg)
 	}
 	transcriptProvider := session.ProviderFamilyFromInfo(info, provider)

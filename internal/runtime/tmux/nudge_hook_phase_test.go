@@ -306,7 +306,7 @@ func TestNudgeHoldsEnterWhileHookPhaseShows(t *testing.T) {
 			start := time.Now()
 			d, err := tm.deliverNudge(t.Name(), message, "", h.paste(func() {
 				h.hookUntil = time.Now().Add(time.Hour)
-			}))
+			}), nil)
 			if !errors.Is(err, errNudgeAwaitingRender) || d.Submit != runtime.NudgeSubmitUnconfirmed || !d.Landed() {
 				t.Fatalf("delivery=%+v err=%v, want what an unseen paste returns", d, err)
 			}

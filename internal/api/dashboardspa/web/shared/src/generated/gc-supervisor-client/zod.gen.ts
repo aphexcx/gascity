@@ -165,10 +165,23 @@ export const zBeadsDiagnostic = z.object({
     preflight_reason: z.string().optional()
 });
 
+export const zBeadsSchemaMigrationPendingPayload = z.object({
+    binary_schema: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    command: z.string(),
+    db_schema: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    scope: z.string()
+});
+
 /**
  * Lifecycle state of a session binding.
  */
 export const zBindingStatus = z.enum(['active', 'ended']);
+
+export const zBlockedRecomputedPayload = z.object({
+    bd_version: z.string(),
+    rows_corrected: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    scope: z.string()
+});
 
 export const zBoundEventPayload = z.object({
     agent_name: z.string().optional(),
@@ -393,7 +406,7 @@ export const zDeliveryContextRecord = z.object({
     ID: z.string(),
     LastMessageID: z.string(),
     LastPublishedAt: z.iso.datetime(),
-    Metadata: z.record(z.string(), z.string()),
+    Metadata: z.record(z.string(), z.string()).optional(),
     SchemaVersion: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     SessionID: z.string(),
     SourceSessionID: z.string()
@@ -1222,11 +1235,11 @@ export const zAgentPatch = z.object({
     AssignedWorkDeferLimit: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).nullable(),
     Attach: z.boolean().nullable(),
     AutoReclaimStaleClaims: z.boolean().nullable(),
-    ContextAdvisory: zContextAdvisory,
+    ContextAdvisory: zContextAdvisory.optional(),
     DefaultSlingFormula: z.string().nullable(),
     DependsOn: z.array(z.string()).nullable(),
     Dir: z.string(),
-    Env: z.record(z.string(), z.string()),
+    Env: z.record(z.string(), z.string()).optional(),
     EnvRemove: z.array(z.string()).nullable(),
     HooksInstalled: z.boolean().nullable(),
     IdleTimeout: z.string().nullable(),
@@ -1248,9 +1261,9 @@ export const zAgentPatch = z.object({
     MouseMode: z.string().nullable(),
     Name: z.string(),
     Nudge: z.string().nullable(),
-    OptionDefaults: z.record(z.string(), z.string()),
+    OptionDefaults: z.record(z.string(), z.string()).optional(),
     OverlayDir: z.string().nullable(),
-    Pool: zPoolOverride,
+    Pool: zPoolOverride.optional(),
     PreStart: z.array(z.string()).nullable(),
     PreStartAppend: z.array(z.string()).nullable(),
     PromptTemplate: z.string().nullable(),
@@ -1323,7 +1336,7 @@ export const zProviderPatch = z.object({
     ArgsAppend: z.array(z.string()).nullable(),
     Base: z.string().nullable(),
     Command: z.string().nullable(),
-    Env: z.record(z.string(), z.string()),
+    Env: z.record(z.string(), z.string()).optional(),
     EnvRemove: z.array(z.string()).nullable(),
     Name: z.string(),
     OptionsSchemaMerge: z.string().nullable(),
@@ -1422,7 +1435,7 @@ export const zPublishReceipt = z.object({
     Delivered: z.boolean(),
     FailureKind: z.string(),
     MessageID: z.string(),
-    Metadata: z.record(z.string(), z.string()),
+    Metadata: z.record(z.string(), z.string()).optional(),
     RetryAfter: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
 });
 
@@ -1504,7 +1517,7 @@ export const zRigCreateSucceededPayload = z.object({
 
 export const zRigPatch = z.object({
     DefaultBranch: z.string().nullable(),
-    FormulaVars: z.record(z.string(), z.string()),
+    FormulaVars: z.record(z.string(), z.string()).optional(),
     Name: z.string(),
     Path: z.string().nullable(),
     Prefix: z.string().nullable(),
@@ -2888,6 +2901,21 @@ export const zSessionWakeRefusedPayload = z.object({
     wake_request: z.string()
 });
 
+export const zSlingChildFailure = z.object({
+    bead_id: z.string(),
+    reason: z.string()
+});
+
+export const zSlingBatchSummary = z.object({
+    container_type: z.string().optional(),
+    failed: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    failures: z.array(zSlingChildFailure).nullish(),
+    idempotent: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    routed: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    skipped: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    total: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
+});
+
 export const zSlingInputBody = z.object({
     attached_bead_id: z.string().optional(),
     bead: z.string().optional(),
@@ -2908,13 +2936,16 @@ export const zSlingInputBody = z.object({
 
 export const zSlingResponse = z.object({
     attached_bead_id: z.string().optional(),
+    batch: zSlingBatchSummary.optional(),
     bead: z.string().optional(),
+    convoy_id: z.string().optional(),
     dashboard_url: z.string().optional(),
     formula: z.string().optional(),
     mode: z.string().optional(),
+    molecule_id: z.string().optional(),
     root_bead_id: z.string().optional(),
     run: zRunRef.optional(),
-    status: z.string(),
+    status: z.enum(['slung', 'partial']),
     target: z.string(),
     warnings: z.array(z.string()).nullish(),
     workflow_id: z.string().optional()
@@ -3085,6 +3116,7 @@ export const zStorageBindingOutcomePayload = z.object({
     binding: z.string(),
     database: z.string(),
     invariant: z.string(),
+    lost_cross_edges: z.array(z.string()).nullish(),
     outcome: z.string(),
     proven_beads: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
 });
@@ -3265,7 +3297,7 @@ export const zConversationTranscriptRecord = z.object({
     ExplicitTarget: z.string(),
     ID: z.string(),
     Kind: zTranscriptMessageKind,
-    Metadata: z.record(z.string(), z.string()),
+    Metadata: z.record(z.string(), z.string()).optional(),
     Provenance: zTranscriptProvenance,
     ProviderMessageID: z.string(),
     ReplyToMessageID: z.string(),
@@ -3276,13 +3308,13 @@ export const zConversationTranscriptRecord = z.object({
 });
 
 export const zInboundResult = z.object({
-    Binding: zSessionBindingRecord,
+    Binding: zSessionBindingRecord.optional(),
     Duplicate: z.boolean(),
-    GroupRoute: zGroupRouteDecision,
+    GroupRoute: zGroupRouteDecision.optional(),
     Message: zExternalInboundMessage,
     TargetAgentName: z.string(),
     TargetSessionID: z.string(),
-    TranscriptEntry: zConversationTranscriptRecord,
+    TranscriptEntry: zConversationTranscriptRecord.optional(),
     delivery: zInboundDelivery.optional()
 });
 
@@ -3295,9 +3327,9 @@ export const zListBodyConversationTranscriptRecord = z.object({
 });
 
 export const zOutboundResult = z.object({
-    DeliveryContext: zDeliveryContextRecord,
+    DeliveryContext: zDeliveryContextRecord.optional(),
     Receipt: zPublishReceipt,
-    TranscriptEntry: zConversationTranscriptRecord
+    TranscriptEntry: zConversationTranscriptRecord.optional()
 });
 
 export const zUnboundEventPayload = z.object({
@@ -3433,6 +3465,8 @@ export const zEventPayload = z.union([
     zBeadEventPayload,
     zBeadWorktreeReapSkippedPayload,
     zBeadWorktreeReapedPayload,
+    zBeadsSchemaMigrationPendingPayload,
+    zBlockedRecomputedPayload,
     zBoundEventPayload,
     zCityCreateSucceededPayload,
     zCityLifecyclePayload,
@@ -3759,6 +3793,24 @@ export const zTypedEventStreamEnvelopeBeadWorktreeReaped = z.object({
 });
 
 /**
+ * TypedEventStreamEnvelope beads.blocked.recomputed
+ */
+export const zTypedEventStreamEnvelopeBeadsBlockedRecomputed = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zBlockedRecomputedPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('beads.blocked.recomputed'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedEventStreamEnvelope beads.conditional_writes.degraded
  */
 export const zTypedEventStreamEnvelopeBeadsConditionalWritesDegraded = z.object({
@@ -3773,6 +3825,24 @@ export const zTypedEventStreamEnvelopeBeadsConditionalWritesDegraded = z.object(
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('beads.conditional_writes.degraded'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedEventStreamEnvelope beads.schema.migration_pending
+ */
+export const zTypedEventStreamEnvelopeBeadsSchemaMigrationPending = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zBeadsSchemaMigrationPendingPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('beads.schema.migration_pending'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -5484,7 +5554,9 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeBeadUpdated.extend({ type: z.literal('bead.updated') }),
     zTypedEventStreamEnvelopeBeadWorktreeReapSkipped.extend({ type: z.literal('bead.worktree.reap_skipped') }),
     zTypedEventStreamEnvelopeBeadWorktreeReaped.extend({ type: z.literal('bead.worktree.reaped') }),
+    zTypedEventStreamEnvelopeBeadsBlockedRecomputed.extend({ type: z.literal('beads.blocked.recomputed') }),
     zTypedEventStreamEnvelopeBeadsConditionalWritesDegraded.extend({ type: z.literal('beads.conditional_writes.degraded') }),
+    zTypedEventStreamEnvelopeBeadsSchemaMigrationPending.extend({ type: z.literal('beads.schema.migration_pending') }),
     zTypedEventStreamEnvelopeCityCreated.extend({ type: z.literal('city.created') }),
     zTypedEventStreamEnvelopeCityResumed.extend({ type: z.literal('city.resumed') }),
     zTypedEventStreamEnvelopeCitySuspended.extend({ type: z.literal('city.suspended') }),
@@ -5780,6 +5852,25 @@ export const zTypedTaggedEventStreamEnvelopeBeadWorktreeReaped = z.object({
 });
 
 /**
+ * TypedTaggedEventStreamEnvelope beads.blocked.recomputed
+ */
+export const zTypedTaggedEventStreamEnvelopeBeadsBlockedRecomputed = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zBlockedRecomputedPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('beads.blocked.recomputed'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedTaggedEventStreamEnvelope beads.conditional_writes.degraded
  */
 export const zTypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded = z.object({
@@ -5795,6 +5886,25 @@ export const zTypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded = z.o
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('beads.conditional_writes.degraded'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedTaggedEventStreamEnvelope beads.schema.migration_pending
+ */
+export const zTypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zBeadsSchemaMigrationPendingPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('beads.schema.migration_pending'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -7600,7 +7710,9 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeBeadUpdated.extend({ type: z.literal('bead.updated') }),
     zTypedTaggedEventStreamEnvelopeBeadWorktreeReapSkipped.extend({ type: z.literal('bead.worktree.reap_skipped') }),
     zTypedTaggedEventStreamEnvelopeBeadWorktreeReaped.extend({ type: z.literal('bead.worktree.reaped') }),
+    zTypedTaggedEventStreamEnvelopeBeadsBlockedRecomputed.extend({ type: z.literal('beads.blocked.recomputed') }),
     zTypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded.extend({ type: z.literal('beads.conditional_writes.degraded') }),
+    zTypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending.extend({ type: z.literal('beads.schema.migration_pending') }),
     zTypedTaggedEventStreamEnvelopeCityCreated.extend({ type: z.literal('city.created') }),
     zTypedTaggedEventStreamEnvelopeCityResumed.extend({ type: z.literal('city.resumed') }),
     zTypedTaggedEventStreamEnvelopeCitySuspended.extend({ type: z.literal('city.suspended') }),

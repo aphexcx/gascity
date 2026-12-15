@@ -24,6 +24,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/packman"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -122,6 +123,11 @@ func configureSupervisorHooksForTests() {
 	supervisorLingerEnabled = func(_ string) bool { return true }
 	startNudgePoller = func(string, string, string) error { return nil }
 	initLookPath = func(file string) (string, error) { return file, nil }
+	// The bd version cache is keyed by the stat of bd on PATH. Tests stub
+	// initLookPath to paths like /usr/bin/bd that may exist on the host;
+	// failing the stat keeps every test's bd version read uncached unless the
+	// test stubs bdVersionStat itself.
+	bdVersionStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 	initProbeProvidersReadiness = func(_ context.Context, providers []string, _ bool) (map[string]api.ReadinessItem, error) {
 		out := make(map[string]api.ReadinessItem, len(providers))
 		for _, provider := range providers {
@@ -286,6 +292,14 @@ func TestMain(m *testing.M) {
 	}
 	if err := os.Setenv("GC_HOME", gcHome); err != nil {
 		panic(err)
+	}
+	// The shared GC_HOME has no registries.toml, which means the public
+	// default registry; an add without --version would fetch that catalog
+	// over the network into the shared home, where it changes what later
+	// tests resolve (registry pack names). Command tests that exercise
+	// registry defaults configure their own GC_HOME and restore this seam.
+	resolveImportRegistryRelease = func(string, string) (packman.RegistryRelease, bool, error, error) {
+		return packman.RegistryRelease{}, false, nil, nil
 	}
 	if err := os.Setenv("XDG_RUNTIME_DIR", runtimeDir); err != nil {
 		panic(err)
@@ -5893,16 +5907,21 @@ func TestDoStop_UsesDependencyAwareOrdering(t *testing.T) {
 	}
 }
 
-func TestDoStopStopError(t *testing.T) {
-	sp := runtime.NewFailFake()
+func TestDoStopBrokenRuntimeFailsClosed(t *testing.T) {
+	sp := runtime.NewFailFake() // ListRunning and Stop fail; IsRunning is false
 
 	var stdout, stderr bytes.Buffer
-	code := doStop([]string{"worker"}, sp, nil, nil, 0, events.Discard, &stdout, &stderr)
+	code := doStop([]string{"mayor"}, sp, nil, nil, 0, events.Discard, &stdout, &stderr)
+	// The runtime could not be listed, so gc stop cannot know that nothing is
+	// running: it must not report success.
 	if code != 1 {
-		t.Fatalf("doStop = %d, want 1 for an unavailable runtime; stderr: %s", code, stderr.String())
+		t.Fatalf("doStop = %d, want 1 for an unlistable runtime; stderr: %s", code, stderr.String())
 	}
 	if strings.Contains(stdout.String(), "City stopped.") {
-		t.Errorf("unavailable runtime reported success: %q", stdout.String())
+		t.Errorf("stdout reported City stopped. for an unlistable runtime: %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "gc stop: listing sessions: session unavailable") {
+		t.Errorf("stderr = %q, want the listing failure", stderr.String())
 	}
 }
 
