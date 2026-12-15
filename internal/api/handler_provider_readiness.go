@@ -793,23 +793,24 @@ func providerProbeSearchDirs(homeDir, goos, basePath string) []string {
 }
 
 // ProviderProbeUsesNamedDirs reports whether GC_PROVIDER_PROBE_PATH names at
-// least one folder the readiness walk keeps, whether or not the fixed list
-// already walks it. A program the walk finds may be off the PATH a provider
-// is resolved and started from, so gc init uses this to resolve a ready
-// provider before it writes a city.
+// least one absolute folder, whether or not the readiness walk keeps it: a
+// folder the fixed list already walks counts, and so does an entry holding
+// "..", which the walk drops. A program the walk finds may be off the PATH a
+// provider is resolved and started from, so gc init uses this to resolve a
+// ready provider before it writes a city; which entries the walk may probe
+// does not decide whether that check runs.
 func ProviderProbeUsesNamedDirs() bool {
-	return len(providerProbeNamedDirs(os.Getenv(providerProbeNamedDirsEnv))) > 0
+	return len(providerProbeAbsoluteEntries(os.Getenv(providerProbeNamedDirsEnv))) > 0
 }
 
-// providerProbeNamedDirs returns the absolute folders of a PATH-form list in
-// the order given, cleaned. Empty and relative entries are dropped, and so is
-// an entry holding a ".." element: cleaning resolves that ".." as text, and
-// after a linked folder the file system resolves it to another folder.
+// providerProbeNamedDirs returns the folders of a PATH-form list the walk
+// probes: its absolute entries in the order given, cleaned, without an entry
+// holding a ".." element. Cleaning resolves that ".." as text, and after a
+// linked folder the file system resolves it to another folder.
 func providerProbeNamedDirs(list string) []string {
 	var dirs []string
-	for _, dir := range filepath.SplitList(list) {
-		dir = strings.TrimSpace(dir)
-		if dir == "" || !filepath.IsAbs(dir) || pathHasParentElement(dir) {
+	for _, dir := range providerProbeAbsoluteEntries(list) {
+		if pathHasParentElement(dir) {
 			continue
 		}
 		dirs = append(dirs, filepath.Clean(dir))
@@ -817,9 +818,34 @@ func providerProbeNamedDirs(list string) []string {
 	return dirs
 }
 
+// providerProbeAbsoluteEntries returns the absolute entries of a PATH-form
+// list in the order given, trimmed. Empty and relative entries are dropped.
+func providerProbeAbsoluteEntries(list string) []string {
+	var entries []string
+	for _, dir := range filepath.SplitList(list) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		entries = append(entries, dir)
+	}
+	return entries
+}
+
 // pathHasParentElement reports whether a path holds a ".." element.
 func pathHasParentElement(path string) bool {
 	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..")
+}
+
+// SetProviderProbeFixedListForTest pins the base PATH and platform the
+// readiness walk's fixed list is built from, so a test outside this package
+// can keep the host's own programs out of the walk, and returns a restore
+// func. Test only: production never mutates them, and the values are
+// process-global, so tests that use it must not run in parallel.
+func SetProviderProbeFixedListForTest(basePath, goos string) (restore func()) {
+	prevPath, prevGOOS := providerProbePathEnv, providerProbeGOOS
+	providerProbePathEnv, providerProbeGOOS = basePath, goos
+	return func() { providerProbePathEnv, providerProbeGOOS = prevPath, prevGOOS }
 }
 
 func providerProbeSearchPath(homeDir string) string {

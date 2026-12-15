@@ -1465,12 +1465,13 @@ func TestProviderProbeSearchDirsUnchangedWithoutNamedFolders(t *testing.T) {
 }
 
 // TestProviderProbeUsesNamedDirsWhenTheVariableNamesAFolder pins that the
-// named folders count as used whenever the variable names a folder the walk
-// keeps, whether or not the fixed list already walks it. gc init's PATH lookup
-// hangs on this answer, so it must not depend on how the walk drops repeats:
-// a program the fixed list finds in a folder PATH lacks is as unlaunchable as
-// one only a named folder finds. Only a variable whose every entry the walk
-// drops leaves gc init's preflight as it is.
+// named folders count as used whenever the variable names an absolute
+// folder, whether or not the fixed list already walks it and whether or not
+// the walk keeps it. gc init's PATH lookup hangs on this answer, so it must
+// not depend on which entries the walk drops (repeats, or entries holding
+// ".."): a program the fixed list finds in a folder PATH lacks is as
+// unlaunchable as one only a named folder finds. Only a variable of empty and
+// relative entries leaves gc init's preflight as it is.
 func TestProviderProbeUsesNamedDirsWhenTheVariableNamesAFolder(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -1484,7 +1485,8 @@ func TestProviderProbeUsesNamedDirsWhenTheVariableNamesAFolder(t *testing.T) {
 		value string
 		want  bool
 	}{
-		{name: "only entries the walk drops", value: strings.Join([]string{"", "relative/bin", " ", ".", parentEntry}, sep)},
+		{name: "only empty and relative entries", value: strings.Join([]string{"", "relative/bin", " ", "."}, sep)},
+		{name: "only an entry holding .. the walk drops", value: parentEntry, want: true},
 		{name: "a system folder of the fixed list", value: "/usr/bin", want: true},
 		{name: "the home's folder of the fixed list", value: filepath.Join(homeDir, ".local", "bin"), want: true},
 		{name: "a folder the fixed list lacks", value: newDir, want: true},
@@ -1505,8 +1507,9 @@ func TestProviderProbeUsesNamedDirsWhenTheVariableNamesAFolder(t *testing.T) {
 // entry as text takes it from the link's own folder, so the two name
 // different folders. With a program of one name in each, the readiness walk
 // must find and hand a probe neither of them: the entry is dropped from the
-// lookup and from the PATH a probe's program runs with. The other entries of
-// the variable keep working, still after the fixed list.
+// lookup and from the PATH a probe's program runs with, though it still
+// turns on gc init's launch check. The other entries of the variable keep
+// working, still after the fixed list.
 func TestNamedProbeEntryWithParentAfterLinkIsDropped(t *testing.T) {
 	root := t.TempDir()
 	linkTarget := filepath.Join(root, "releases", "v2", "lib")
@@ -1556,8 +1559,8 @@ func TestNamedProbeEntryWithParentAfterLinkIsDropped(t *testing.T) {
 	if env := probeCommandEnv(homeDir); !slices.Contains(env, fixedPath) {
 		t.Fatalf("probeCommandEnv = %v, want the fixed list alone as %q", env, fixedPath)
 	}
-	if ProviderProbeUsesNamedDirs() {
-		t.Fatal("ProviderProbeUsesNamedDirs() = true, want false: the variable's only entry is dropped")
+	if !ProviderProbeUsesNamedDirs() {
+		t.Fatal("ProviderProbeUsesNamedDirs() = false, want true: the entry is kept out of the walk, not out of gc init's launch check")
 	}
 
 	// The variable's other entries are unchanged: the release's bin, named

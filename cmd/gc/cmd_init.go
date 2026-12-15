@@ -774,6 +774,12 @@ func preflightInitSelectedProviders(cityPath string, wiz wizardConfig, skip bool
 	if skip || len(providers) == 0 {
 		return nil
 	}
+	// On a folder doInit refuses as already initialized, the preflight steps
+	// aside: no readiness answer may replace that refusal (exit 2). A folder
+	// gc init can resume never reaches here; it resumes before the preflight.
+	if initRefusesExistingCityFS(fsys.OSFS{}, cityPath, wiz) {
+		return nil
+	}
 	items, err := initProbeProvidersReadiness(context.Background(), providers, true)
 	if err != nil {
 		return fmt.Errorf("checking provider readiness: %w", err)
@@ -782,11 +788,10 @@ func preflightInitSelectedProviders(cityPath string, wiz wizardConfig, skip bool
 	// program that the finish's provider resolution, like a session's start,
 	// looks for on PATH and does not find. Then resolve each ready provider
 	// here the way the finish will, so gc init refuses it before it writes
-	// the city; a named folder the fixed list already walks counts too. With
-	// no named folder the preflight is readiness alone, and on a folder
-	// doInit refuses as already initialized it is readiness alone too, so
-	// that refusal is not masked by the lookup.
-	resolveReady := api.ProviderProbeUsesNamedDirs() && !initRefusesExistingCityFS(fsys.OSFS{}, cityPath, wiz)
+	// the city; a named folder the fixed list already walks counts too, and
+	// so does an entry the walk drops. With no named folder the preflight is
+	// readiness alone.
+	resolveReady := api.ProviderProbeUsesNamedDirs()
 	var blockers []string
 	for _, provider := range providers {
 		item, ok := items[provider]
