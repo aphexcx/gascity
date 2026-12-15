@@ -219,6 +219,9 @@ func TestPoolStartBackoff_PendingAcrossCreatesAndWakes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if err := h.store.SetMetadata(wakeID, "wake_request", string(sessionpkg.WakeCauseExplicit)); err != nil {
+				t.Fatal(err)
+			}
 			var err error
 			if row, err = h.store.Get(wakeID); err != nil {
 				t.Fatal(err)

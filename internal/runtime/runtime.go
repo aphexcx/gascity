@@ -13,10 +13,13 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/execgrace"
 )
 
 // ErrSessionExists reports that the runtime already has a live session with the
@@ -31,6 +34,22 @@ var ErrSessionInitializing = errors.New("session is initializing")
 // ErrPreStartPending reports that a pre_start command exited with status 75
 // while its start and command budgets were still live.
 var ErrPreStartPending = errors.New("pre_start still preparing")
+
+// PreStartPendingExit is EX_TEMPFAIL, the pre_start request to retry later.
+const PreStartPendingExit = 75
+
+// PreStartCommandError classifies a local pre_start error after the setup
+// runner has attached any cancellation cause. A shell trap can exit 75 while
+// unwinding a deadline. Only an unforced exit requests another attempt.
+func PreStartCommandError(ctx context.Context, err error) error {
+	var exit *exec.ExitError
+	if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == PreStartPendingExit &&
+		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, execgrace.ErrIdle) && !errors.Is(err, execgrace.ErrCeiling) {
+		return fmt.Errorf("%w: %w", ErrPreStartPending, err)
+	}
+	return err
+}
 
 // ErrInteractionUnsupported reports that a provider does not implement the
 // structured pending/respond interaction capability for the requested session.

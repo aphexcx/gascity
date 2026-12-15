@@ -2034,6 +2034,7 @@ func runPreStart(ctx context.Context, ops startOps, _ string, cfg runtime.Config
 	diagnostics := &lanectx.PreStartDiagnostics{}
 	for i, cmd := range cfg.PreStart {
 		if err := ops.runSetupCommand(ctx, cmd, setupEnv, setupTimeout, diagnostics); err != nil {
+			err = runtime.PreStartCommandError(ctx, err)
 			return errors.Join(fmt.Errorf("pre_start[%d]: %w", i, err), diagnostics.Flush(cfg.Env, false))
 		}
 	}
