@@ -1200,7 +1200,9 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 		return 1
 	}
 	if pending != nil {
-		return refuseOrQueueNudgeBehindPendingInteraction(target, store, sp, message, mode, jsonOutput, describeWorkerPendingInteraction(pending), stdout, stderr)
+		// Nothing was typed, so there is no live attempt whose identity the
+		// queued nudge has to keep.
+		return refuseOrQueueNudgeBehindPendingInteraction(target, store, sp, message, mode, jsonOutput, describeWorkerPendingInteraction(pending), false, "", stdout, stderr)
 	}
 	// A wait-idle nudge to a RUNNING-but-busy target must not block the caller in
 	// the worker's synchronous WaitForIdle (runtimeHandleWaitIdleTimeout, 30s):
@@ -1281,8 +1283,12 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 		}
 		if errors.Is(err, runtime.ErrPendingInteraction) {
 			// The prompt appeared between the probe above and delivery; the
-			// runtime refused to type into it.
-			return refuseOrQueueNudgeBehindPendingInteraction(target, store, sp, message, mode, jsonOutput, err.Error(), stdout, stderr)
+			// runtime refused to type into it. When the refusal came after
+			// the paste (the look before the first Enter), the text is in
+			// the input line under retryID: the queued nudge keeps that
+			// identity, like the other queue paths here, so its delivery
+			// finds its own paste and sends the submit only.
+			return refuseOrQueueNudgeBehindPendingInteraction(target, store, sp, message, mode, jsonOutput, err.Error(), result.Landed(), retryID, stdout, stderr)
 		}
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
 		return 1
@@ -1362,9 +1368,22 @@ func describeWorkerPendingInteraction(pending *worker.PendingInteraction) string
 // refuseOrQueueNudgeBehindPendingInteraction handles a nudge to a session that
 // is waiting on a permission prompt: wait-idle queues it for delivery after
 // the prompt is answered; immediate fails with an explanation.
-func refuseOrQueueNudgeBehindPendingInteraction(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, what string, stdout, stderr io.Writer) int {
+//
+// pasted says the live attempt's text reached the input line before the
+// runtime refused to send Enter. deliveryID is that attempt's delivery
+// identity, or empty when none was made: a wait-idle nudge is queued under it,
+// because a queued nudge with a fresh identity would be held behind the paste
+// as another owner's and delivered a second time once that paste was
+// recovered. An immediate nudge whose text was pasted says so: a caller told
+// that nothing was typed would send the message again.
+func refuseOrQueueNudgeBehindPendingInteraction(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, what string, pasted bool, deliveryID string, stdout, stderr io.Writer) int {
 	if mode == nudgeDeliveryWaitIdle {
-		return queueSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, worker.NudgeUndeliveredPendingInteraction, stdout, stderr)
+		// An empty deliveryID queues under a fresh identity.
+		return queueSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, worker.NudgeUndeliveredPendingInteraction, stdout, stderr, deliveryID)
+	}
+	if pasted {
+		fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s). The nudge's text was typed before the prompt appeared: it is in the input line, not submitted, and no Enter was sent. Approve or deny the prompt first (POST .../session/{id}/respond). Do not send the message again: the text in the input line is submitted with the next nudge delivered to this session, so a second copy would arrive twice\n", target.agentKey(), what) //nolint:errcheck
+		return 1
 	}
 	fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s); typing now would answer it. Approve or deny it first (POST .../session/{id}/respond), or retry with --delivery=wait-idle or --delivery=queue to deliver after it is answered\n", target.agentKey(), what) //nolint:errcheck
 	return 1
