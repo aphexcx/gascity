@@ -195,10 +195,11 @@ const preStartFailureText = "pre_start[0]: setup command failed\nfatal: two bran
 
 var errPreStart = fmt.Errorf("%s", preStartFailureText) //nolint:staticcheck // ST1005: the runner's error carries the tail verbatim, trailing newline included
 
+var errPendingPreparation = fmt.Errorf("pre_start[0]: %w: exit status 75", runtime.ErrPreStartPending)
+
 func TestPoolStartBackoff_PendingAcrossCreatesAndWakes(t *testing.T) {
 	h := newPoolStartBackoffHarness(t, nil)
 	first := h.clk.Now()
-	pending := errors.New("pre_start[0]: exit status 75")
 	front := sessionFrontDoor(h.store)
 	var wakeID string
 	// The same slot can be retried as a fresh create or a wake of an existing
@@ -224,7 +225,7 @@ func TestPoolStartBackoff_PendingAcrossCreatesAndWakes(t *testing.T) {
 			}
 		}
 		before := h.sp.CountCalls("Start", "sky")
-		stderr := h.tickSession(row, pending, h.policy)
+		stderr := h.tickSession(row, errPendingPreparation, h.policy)
 		if h.sp.CountCalls("Start", "sky") != before+1 {
 			t.Fatalf("at %v: missing start (create=%t): %s", h.clk.Now().Sub(first), create, stderr)
 		}
@@ -263,7 +264,7 @@ func TestPoolStartBackoff_PendingAcrossCreatesAndWakes(t *testing.T) {
 	} {
 		h.clk.Time = first.Add(time.Duration(step.at) * time.Second)
 		tick(i%2 == 0, 0, 0, 0)
-		if got := h.meta("gc.start_pending_since"); got != first.Format(time.RFC3339) {
+		if got := h.meta(beadmeta.StartPendingSinceMetadataKey); got != first.Format(time.RFC3339) {
 			t.Fatalf("tick %d: pending stamp = %q, want %v", i, got, first)
 		}
 		want := h.clk.Now().Add(time.Duration(step.delay) * time.Second)
@@ -275,11 +276,80 @@ func TestPoolStartBackoff_PendingAcrossCreatesAndWakes(t *testing.T) {
 	// counter on each attempt. The fifth charge moves the count to the park.
 	h.clk.Time = first.Add(30 * time.Minute)
 	for n := 1; n <= 5; n++ {
-		tick(n%2 == 1, n%5, (n+1)/2, n/2)
+		wantFailures := n
+		if n == 5 {
+			wantFailures = 0 // moved to gc.park_failures
+		}
+		tick(n%2 == 1, wantFailures, (n+1)/2, n/2)
 		h.clk.Time = h.clk.Now().Add(startFailureBackoff(n))
 	}
 	if h.meta(beadmeta.ParkFailuresMetadataKey) != "5" || h.meta(beadmeta.ParkedAtMetadataKey) == "" || len(h.parkMails()) != 1 {
 		t.Fatal("expected one park after five charges")
+	}
+	if h.meta(beadmeta.StartPendingSinceMetadataKey) != "" || h.meta(beadmeta.StartBackoffUntilMetadataKey) != "" {
+		t.Fatal("park must clear the preparation window and retry deadline")
+	}
+	if reason := h.meta(beadmeta.ParkReasonMetadataKey); !strings.Contains(reason, "still preparing after 30m0s") {
+		t.Fatalf("park reason lacks preparation timeout: %q", reason)
+	}
+}
+
+func TestPoolStartBackoff_PendingPokeAndRecovery(t *testing.T) {
+	h := newPoolStartBackoffHarness(t, nil)
+	first := h.clk.Now().Format(time.RFC3339)
+	h.tick(errPendingPreparation, h.policy)
+	work := h.workBead()
+	for _, elapsed := range []time.Duration{0, 14 * time.Second, 15 * time.Second} {
+		pass := newWorkStartDeferralPass(h.clk.Now().Add(elapsed), nil)
+		pass.filterWithRefs([]beads.Bead{work}, []string{""}, true)
+		_, rows, _ := poolDemandAssignedWork(h.cfg, "", nil, nil, []beads.Bead{work}, []string{""}, pass.deferred)
+		counts, _, _, _ := defaultScaleCheckCountsAndDemand(h.cfg, []defaultScaleCheckTarget{{template: "helper", storeKey: "city", store: h.store}}, pass)
+		want := 0
+		if elapsed == 15*time.Second {
+			want = 1
+		}
+		if len(rows) != want || counts["helper"] != want {
+			t.Fatalf("poke at %v: assigned=%d, scale=%d, want %d", elapsed, len(rows), counts["helper"], want)
+		}
+	}
+	h.clk.Time = h.clk.Now().Add(15 * time.Second)
+	h.tick(errPreStart, h.policy)
+	if h.meta(beadmeta.StartFailuresMetadataKey) != "1" || h.meta(beadmeta.StartPendingSinceMetadataKey) != first {
+		t.Fatal("ordinary failure must count and keep the original preparation window")
+	}
+	h.clk.Time = h.clk.Now().Add(10 * time.Second)
+	h.tick(errPendingPreparation, h.policy)
+	if h.meta(beadmeta.StartFailuresMetadataKey) != "1" || h.meta(beadmeta.StartPendingSinceMetadataKey) != first {
+		t.Fatal("pending retry changed the preceding charge or window")
+	}
+	h.clk.Time = h.clk.Now().Add(time.Minute)
+	h.tick(nil, h.policy)
+	if !h.sp.IsRunning("sky") || h.meta(beadmeta.StartPendingSinceMetadataKey) != "" || h.meta(beadmeta.StartFailuresMetadataKey) != "" {
+		t.Fatal("confirmed start must clear the pending stamp and failure count")
+	}
+}
+
+func TestPoolStartBackoff_PendingNamedSessionStillFails(t *testing.T) {
+	for _, withWork := range []bool{false, true} {
+		h := newPoolStartBackoffHarness(t, nil)
+		row := h.pendingSessionBead()
+		info := seedSessionInfo(row)
+		info.ConfiguredNamedIdentity = "sky"
+		want := ""
+		if withWork {
+			want = "1"
+		} else {
+			info.TriggerBeadID, info.TriggerBeadStoreRef = "", ""
+		}
+		prepared := preparedStart{candidate: startCandidate{info: info, tp: h.desired["sky"], configured: true}}
+		prepared.attachWorkStartPolicy(h.policy)
+		var stderr bytes.Buffer
+		commitStartFailure(startResult{prepared: prepared, err: errPendingPreparation, outcome: TraceOutcomeProviderError},
+			sessionFrontDoor(h.store), h.clk, events.Discard, 0, &stderr, nil)
+		got, err := h.store.Get(row.ID)
+		if err != nil || got.Metadata["wake_attempts"] != "1" || h.meta(beadmeta.StartFailuresMetadataKey) != want || h.meta(beadmeta.StartPendingSinceMetadataKey) != "" {
+			t.Fatalf("withWork=%t: named session must accrue normally: %v, %s", withWork, err, stderr.String())
+		}
 	}
 }
 

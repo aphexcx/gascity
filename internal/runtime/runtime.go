@@ -28,6 +28,10 @@ var ErrSessionExists = errors.New("session already exists")
 // Callers should back off and retry rather than treating it as a failure.
 var ErrSessionInitializing = errors.New("session is initializing")
 
+// ErrPreStartPending reports that a pre_start command exited with status 75
+// while its start and command budgets were still live.
+var ErrPreStartPending = errors.New("pre_start still preparing")
+
 // ErrInteractionUnsupported reports that a provider does not implement the
 // structured pending/respond interaction capability for the requested session.
 var ErrInteractionUnsupported = errors.New("session interaction is unsupported")
