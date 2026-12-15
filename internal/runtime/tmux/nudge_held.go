@@ -111,8 +111,11 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 // Enter can still land during the wait.
 //
 // look, when set, is the delivery's look for a pending permission prompt
-// (#2892). It is taken twice: before the retained mark is recorded, and
-// immediately before the one Enter this recheck may send. A refused look sends
+// (#2892). It is taken three times: before the retained mark is recorded,
+// after the wait and immediately before the read of the input line that can
+// acknowledge the message, and immediately before the one Enter this recheck
+// may send. The reads after that Enter take no look: an Enter that was sent
+// makes an emptied line evidence of a submit. A refused look sends
 // no key and is returned as it is: a prompt it found ends the delivery as a
 // pending interaction with the paste reported not submitted (deliverNudge).
 // Refused before the mark, it records none: a prompt hides the input line, and
@@ -152,6 +155,15 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 	time.Sleep(submitDraftRecoveryBackoff)
 	if _, err := t.nudgeDraftOwnershipHook(session, target, false); err != nil {
 		return "", err
+	}
+	// The read below settles the delivery: a line read empty counts as a late
+	// Enter and acknowledges the message. A prompt that came up during the
+	// wait is drawn in place of the input line, so the look is taken again
+	// immediately before that read.
+	if look != nil {
+		if err := look(); err != nil {
+			return "", err
+		}
 	}
 	read := func(content string) composerReading { return readNudgeComposer(content, prefix, true) }
 	before, err := t.observeOwnedPaste(target, digest, draft, read)

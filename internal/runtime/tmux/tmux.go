@@ -3081,7 +3081,13 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		}
 		canClear := !waitForRender || renderingRecorded
 		clearProvenance := canClear && submitted
-		if canClear && verifySubmit && !submitted {
+		// A delivery that a look ended as a pending interaction leaves its
+		// paste in the input line behind the prompt. The prompt is drawn in
+		// place of the line, so the read below would not be of the line: read
+		// as empty, it would retire the marks of a paste that is still there,
+		// and the retry would meet that paste as text nobody owns. The marks
+		// stay as they are.
+		if canClear && verifySubmit && !submitted && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
 			content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 			if err == nil {
 				reading := readNudgeComposer(content, t.resolveIdlePromptPrefix(session), waitForRender)
