@@ -54,6 +54,37 @@ func TestInboundAdmissionSurvivesRestartAndRetention(t *testing.T) {
 	}
 }
 
+func TestInboundAdmissionLiveReceipt(t *testing.T) {
+	root := t.TempDir()
+	msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "live"}
+	key := InboundMessageKey(msg.Conversation, msg.ProviderMessageID)
+	st, turn, err := NewInboundReceiptStore().Admit(root, "city", msg, nil)
+	if err != nil || turn == nil {
+		t.Fatalf("admit: %+v, %v", st, err)
+	}
+	defer turn.Finish()
+	// A replacement server in this process still sees the live owner.
+	reader := NewInboundReceiptStore()
+	check := func(want InboundReceiptState, sessions ...string) {
+		t.Helper()
+		for _, q := range []struct{ key, id string }{{key, ""}, {"", st.ReceiptID}} {
+			got, err := reader.ReadReceipt(root, "city", q.key, q.id)
+			if err != nil || got.State != want || got.ReceiptID != st.ReceiptID || !slices.Equal(got.SessionIDs, sessions) {
+				t.Fatalf("want %s for %+v, got %+v, %v", want, q, got, err)
+			}
+		}
+	}
+	check(InboundReceiptPending)
+	if err := turn.Route([]string{"s1"}); err != nil {
+		t.Fatal(err)
+	}
+	check(InboundReceiptPending, "s1")
+	if err := turn.Conclude(InboundDelivery{ReceiptID: st.ReceiptID, Status: InboundDeliveryDelivered}); err != nil {
+		t.Fatal(err)
+	}
+	check(InboundReceiptConcluded, "s1")
+}
+
 func TestInboundAdmissionFencesSupersededTurn(t *testing.T) {
 	root := t.TempDir()
 	now := time.Now().UTC()
@@ -63,6 +94,9 @@ func TestInboundAdmissionFencesSupersededTurn(t *testing.T) {
 		t.Fatalf("admit: %+v, %v", first, err)
 	}
 	old.Finish()
+	if got, err := newTestReceiptStore(&now).ReadReceipt(root, "city", "", first.ReceiptID); err != nil || got.State != InboundReceiptUnknown || got.ReceiptID != first.ReceiptID {
+		t.Fatalf("abandoned admission: %+v, %v", got, err)
+	}
 	// Reclaim at the same clock tick with identical targets. Even a delayed
 	// writer from the original process must lose before reaching a pane.
 	fresh := newTestReceiptStore(&now)
@@ -80,6 +114,9 @@ func TestInboundAdmissionFencesSupersededTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.Finish()
+	if got, err := newTestReceiptStore(&now).ReadReceipt(root, "city", "", st.ReceiptID); err != nil || got.State != InboundReceiptUnknown || got.ReceiptID != st.ReceiptID {
+		t.Fatalf("uncertain paste: %+v, %v", got, err)
+	}
 	// A crash after Route leaves the paste uncertain even after the owner
 	// is gone. The durable marker alone must now suppress redelivery.
 	pending, again, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil)
