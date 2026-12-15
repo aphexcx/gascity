@@ -21,6 +21,70 @@ func retainedNudgeOption(id string) string {
 	return "@gc-nudge-retained-" + runtime.NudgePayloadDigest(id)
 }
 
+// A reset is evidence for the interrupted delivery only. It never grants
+// permission to send Enter, even if someone types the same text again.
+func resetNudgePayload(digest, id string) string {
+	return "reset:" + digest + ":" + runtime.NudgePayloadDigest(id)
+}
+
+// resetPaneInput snapshots the composer and runs the reset in one tmux command
+// list. An already empty line could mean a late Enter won the race. Only retire
+// a retained paste that was still visible when the reset discarded the line.
+func (t *Tmux) resetPaneInput(target string, action ...string) error {
+	pane := exactPaneTarget(target)
+	format := fmt.Sprintf("#{pane_id}\t#{%s}\t#{%s}\t#{%s}", nudgeDraftGenerationOption, nudgeDraftShapeOption, nudgeDraftIdentityOption)
+	args := []string{
+		"capture-pane", "-p", "-e", "-J", "-t", pane, "-S", fmt.Sprintf("-%d", promptObservationLines), ";",
+		"display-message", "-p", "-t", pane, format, ";",
+	}
+	out, err := t.run(append(args, action...)...)
+	if err != nil {
+		return err
+	}
+	last := strings.LastIndexByte(out, '\n')
+	if last < 0 {
+		return nil
+	}
+	fields := strings.SplitN(out[last+1:], "\t", 4)
+	if len(fields) != 4 || fields[1] == "" {
+		return nil
+	}
+	pane, generation, shape := fields[0], fields[1], fields[2]
+	digest, id, ok := strings.Cut(fields[3], ":")
+	if !ok || strings.HasSuffix(shape, ":") {
+		return nil
+	}
+	prefix := t.resolveIdlePromptPrefix(target)
+	line := readNudgeComposer(out[:last], prefix, true)
+	if _, owned := ownedPasteShape(digest, shape, line.draft); !line.observed || line.draft == "" || !owned {
+		return nil
+	}
+	// Ctrl-C can stop a turn without clearing the composer. Read the same
+	// pane after the key and leave the original retry proof intact only for
+	// the unchanged rendering. A respawn cannot preserve the input line.
+	if len(action) > 0 && action[0] == "send-keys" {
+		content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", pane, "-S", fmt.Sprintf("-%d", promptObservationLines))
+		if err != nil {
+			return fmt.Errorf("checking draft after interrupt: %w", err)
+		}
+		if after := readNudgeComposer(content, prefix, true); after.observed && after.draft == line.draft {
+			return nil
+		}
+	}
+
+	// A newer paste, attachment or completed recovery must win. The reset
+	// value cannot authorize Enter, but tells an in-flight recheck to retry.
+	retained, recovered := retainedNudgeOption(id), recoveredNudgeOption(id)
+	condition := fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{||:#{==:#{%s},},#{==:#{%s},pending:%s}}}}}",
+		nudgeDraftGenerationOption, generation, nudgeDraftPayloadOption, digest, retained, shape, recovered, recovered, digest)
+	set := func(option, value string) string {
+		return shellquote.Join([]string{"set-option", "-p", "-t", pane, option, value})
+	}
+	_, err = t.run("if-shell", "-F", "-t", pane, condition,
+		set(nudgeDraftPayloadOption, resetNudgePayload(digest, id))+" ; "+set(retained, "")+" ; "+set(recovered, ""))
+	return err
+}
+
 // ReleaseNudgeReservation retires only the named caller's reservation. It never
 // sends keys or clears input, including when the pane has changed owners.
 func (p *Provider) ReleaseNudgeReservation(name, id string, invalidate bool) (err error) {
@@ -132,6 +196,10 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string) (runtime.NudgeSu
 			return "", fmt.Errorf("reading pending recovery ownership: %w", err)
 		}
 		stored = strings.TrimSpace(stored)
+		if stored == resetNudgePayload(digest, id) {
+			// The pane reset after we read the receipt.
+			return "", nil
+		}
 		if stored != digest && stored != "pending:"+digest {
 			return runtime.NudgeSubmitOwnershipLost, nil
 		}
