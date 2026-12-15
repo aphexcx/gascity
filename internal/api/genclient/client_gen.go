@@ -10505,8 +10505,14 @@ type GetV0CityByCityNameSessionsParams struct {
 	// Template Filter by session template (agent qualified name).
 	Template *string `form:"template,omitempty" json:"template,omitempty"`
 
+	// Alias Filter by session alias.
+	Alias *string `form:"alias,omitempty" json:"alias,omitempty"`
+
 	// Peek Include last output preview.
 	Peek *bool `form:"peek,omitempty" json:"peek,omitempty"`
+
+	// Bare Return persisted read-model fields only, skipping runtime probes, active-bead lookups, peek, and transcript enrichment.
+	Bare *bool `form:"bare,omitempty" json:"bare,omitempty"`
 }
 
 // CreateSessionParams defines parameters for CreateSession.
@@ -33343,9 +33349,41 @@ func NewGetV0CityByCityNameSessionsRequest(server string, cityName string, param
 
 		}
 
+		if params.Alias != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "alias", *params.Alias, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+				return nil, err
+			} else {
+				for k, v := range parsed {
+					for _, v2 := range v {
+						queryValues.Add(k, v2)
+					}
+				}
+			}
+
+		}
+
 		if params.Peek != nil {
 
 			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "peek", *params.Peek, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "boolean", Format: ""}); err != nil {
+				return nil, err
+			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+				return nil, err
+			} else {
+				for k, v := range parsed {
+					for _, v2 := range v {
+						queryValues.Add(k, v2)
+					}
+				}
+			}
+
+		}
+
+		if params.Bare != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "bare", *params.Bare, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "boolean", Format: ""}); err != nil {
 				return nil, err
 			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
 				return nil, err

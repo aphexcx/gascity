@@ -72,12 +72,32 @@ func tmuxTargetArg(args []string) (string, bool) {
 	return args[i+1], true
 }
 
+// tmuxCommandList splits one tmux invocation into the commands of its command
+// list (a ";" argument separates two commands): a pane reset reads the input
+// line and respawns the pane in one invocation, and each of those commands
+// names its own target.
+func tmuxCommandList(args []string) [][]string {
+	var commands [][]string
+	for {
+		i := slices.Index(args, ";")
+		if i < 0 {
+			return append(commands, args)
+		}
+		commands = append(commands, args[:i])
+		args = args[i+1:]
+	}
+}
+
 // requireExactTargets fails on any session- or pane-kind command whose target
 // is not the exact form of name, and on any wanted subcommand that never ran.
 func requireExactTargets(t *testing.T, calls [][]string, name string, want ...string) {
 	t.Helper()
 	seen := map[string]bool{}
+	var commands [][]string
 	for _, call := range calls {
+		commands = append(commands, tmuxCommandList(call)...)
+	}
+	for _, call := range commands {
 		sub := tmuxSubcommand(call)
 		target, ok := tmuxTargetArg(call)
 		if !ok {

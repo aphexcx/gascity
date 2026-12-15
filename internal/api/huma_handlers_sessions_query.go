@@ -9,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api/apierr"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sessionlog"
@@ -39,7 +40,7 @@ func (s *Server) humaHandleSessionList(_ context.Context, input *SessionListInpu
 	if err != nil {
 		return nil, apierr.Internal.Msg(err.Error())
 	}
-	sessions, responseByID := filterEnrichReadModel(mgr, listings, input.State, input.Template)
+	sessions, responseByID := filterReadModel(listings, input.State, input.Template, input.Alias)
 
 	// Unified page contract (S4): default 100 like every other keyset list.
 	// The offset-cursor era defaulted sessions to the 1000-row server cap;
@@ -54,15 +55,16 @@ func (s *Server) humaHandleSessionList(_ context.Context, input *SessionListInpu
 	}
 
 	// The read model returns sessions in the canonical (created_at DESC, id
-	// DESC) total order. Resolve the page before runtime/transcript enrichment:
-	// Codex exact-key lookup can probe bounded date directories, so off-page
-	// rows must not pay that I/O on every dashboard poll. The keyset boundary is
-	// compared and minted from the UNDERLYING session times (sessions[i]),
-	// never the response's RFC3339-formatted string, so sub-second precision
-	// survives the round trip — hence the index-keyed reuse of the shared
-	// helpers. Total keeps its full-match-count meaning, and a truncated
-	// response always carries next_cursor — cursor-less requests previously
-	// truncated silently, the #3208 defect class the bead list already fixed.
+	// DESC) total order. Resolve the page before the runtime overlay and
+	// transcript enrichment: both runtime probes (IsRunning/IsAttached/
+	// GetLastActivity) and Codex exact-key lookup must not run on off-page or
+	// filtered-out sessions. The keyset boundary is compared and minted from
+	// the UNDERLYING session times (sessions[i]), never the response's
+	// RFC3339-formatted string, so sub-second precision survives the round
+	// trip — hence the index-keyed reuse of the shared helpers. Total keeps
+	// its full-match-count meaning, and a truncated response always carries
+	// next_cursor — cursor-less requests previously truncated silently, the
+	// #3208 defect class the bead list already fixed.
 	rowIdx := make([]int, len(sessions))
 	for i := range rowIdx {
 		rowIdx[i] = i
@@ -73,18 +75,11 @@ func (s *Server) humaHandleSessionList(_ context.Context, input *SessionListInpu
 	pageIdx, total, hasMore := resolveKeysetPage(rowIdx, infoKey, seek, limit)
 	nextCursor := mintKeysetNextCursor(pageIdx, infoKey, hasMore)
 
-	wantPeek := input.Peek
-	hasDeferredQueue := strings.TrimSpace(s.state.CityPath()) != ""
 	pageSessions := make([]session.Info, len(pageIdx))
 	for j, i := range pageIdx {
 		pageSessions[j] = sessions[i]
 	}
-	keyedTranscriptPaths := session.ResolveKeyedTranscriptPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
-	page := make([]sessionResponse, len(pageSessions))
-	for j, sess := range pageSessions {
-		page[j] = sessionResponseWithReason(sess, responseByID[sess.ID], cfg, s.state.SessionProvider(), hasDeferredQueue)
-		s.enrichSessionResponseWithKeyedPaths(&page[j], sess, cfg, s.runtimeSessionResponseHandle(sess), wantPeek, false, false, 0, keyedTranscriptPaths)
-	}
+	page := s.buildSessionListPageResponses(mgr, cfg, pageSessions, responseByID, input.Peek, input.Bare)
 	return &ListOutput[sessionResponse]{
 		Index:     s.latestIndex(),
 		CacheAgeS: cacheAgeSeconds(store.Store),
@@ -96,6 +91,58 @@ func (s *Server) humaHandleSessionList(_ context.Context, input *SessionListInpu
 			PartialErrors: partialErrors,
 		},
 	}, nil
+}
+
+// buildSessionListPageResponses turns the already-paginated persisted sessions
+// into API responses. In bare mode it emits read-model fields alone (zero
+// runtime probes, zero active-bead lookups, zero transcript scans), leaving
+// the required runtime booleans running and attached false (unobserved).
+// Otherwise it applies the live runtime overlay and response enrichment only to
+// this page, reusing each row's EnrichInfo liveness result to avoid redundant
+// IsRunning probes within the same request.
+func (s *Server) buildSessionListPageResponses(
+	mgr *session.Manager,
+	cfg *config.City,
+	pageSessions []session.Info,
+	responseByID map[string]session.PersistedResponse,
+	wantPeek bool,
+	bare bool,
+) []sessionResponse {
+	hasDeferredQueue := strings.TrimSpace(s.state.CityPath()) != ""
+	page := make([]sessionResponse, len(pageSessions))
+	if bare {
+		for j, sess := range pageSessions {
+			page[j] = sessionResponseWithReasonAndLiveness(sess, responseByID[sess.ID], cfg, nil, hasDeferredQueue)
+		}
+		return page
+	}
+
+	sp := s.state.SessionProvider()
+	wasActive := make([]bool, len(pageSessions))
+	for j, sess := range pageSessions {
+		wasActive[j] = !sess.Closed && sess.State == session.StateActive
+	}
+	pageSessions = mgr.EnrichInfos(pageSessions)
+	keyedTranscriptPaths := session.ResolveKeyedTranscriptPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
+	for j, sess := range pageSessions {
+		var isRunning func(string) bool
+		var handle sessionResponseHandle
+		if sp != nil {
+			if wasActive[j] {
+				running := sess.State == session.StateActive
+				isRunning = func(string) bool { return running }
+				if running {
+					handle = newProviderSessionResponseHandleWithKnownRunning(sp, sess.SessionName, sess.Provider, &running)
+				}
+			} else {
+				isRunning = sp.IsRunning
+				handle = s.runtimeSessionResponseHandle(sess)
+			}
+		}
+		page[j] = sessionResponseWithReasonAndLiveness(sess, responseByID[sess.ID], cfg, isRunning, hasDeferredQueue)
+		s.enrichSessionResponseWithKeyedPaths(&page[j], sess, cfg, handle, wantPeek, false, false, 0, keyedTranscriptPaths)
+	}
+	return page
 }
 
 // --- Session Get ---

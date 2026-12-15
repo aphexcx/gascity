@@ -310,7 +310,7 @@ func (p *Provider) Interrupt(name string) error {
 		}
 		return nil
 	}
-	err := p.tm.SendKeysRaw(name, "C-c")
+	err := p.tm.resetPaneInput(name, "send-keys", "-t", exactPaneTarget(name), "C-c")
 	if err != nil && (errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer)) {
 		return nil
 	}

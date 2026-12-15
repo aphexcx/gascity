@@ -737,6 +737,92 @@ func TestStageAntigravityAuthFromSourceHome(t *testing.T) {
 	require.DirExists(t, filepath.Join(gcHome, ".gemini", "antigravity-cli", "brain"))
 }
 
+// writeAntigravitySourceCLI creates a fake Antigravity source home whose
+// antigravity-cli directory holds the given files, and returns the home and
+// that directory.
+func writeAntigravitySourceCLI(t *testing.T, files map[string]string) (string, string) {
+	t.Helper()
+	sourceHome := t.TempDir()
+	sourceCLI := filepath.Join(sourceHome, ".gemini", "antigravity-cli")
+	require.NoError(t, os.MkdirAll(sourceCLI, 0o755))
+	for name, content := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(sourceCLI, name), []byte(content), 0o600))
+	}
+	return sourceHome, sourceCLI
+}
+
+func TestStageAntigravityHomeSourceStagesUnifiedTokenOnly(t *testing.T) {
+	sourceHome, _ := writeAntigravitySourceCLI(t, map[string]string{
+		"antigravity-oauth-token-unified": "fake-unified-token",
+	})
+	gcHome := filepath.Join(t.TempDir(), "gc-home")
+
+	require.NoError(t, stageAntigravityHomeSource(sourceHome, gcHome))
+
+	stagedCLI := filepath.Join(gcHome, ".gemini", "antigravity-cli")
+	staged, err := os.ReadFile(filepath.Join(stagedCLI, "antigravity-oauth-token-unified"))
+	require.NoError(t, err)
+	require.Equal(t, "fake-unified-token", string(staged))
+	require.NoFileExists(t, filepath.Join(stagedCLI, "antigravity-oauth-token"))
+}
+
+func TestStageAntigravityHomeSourceStagesLegacyTokenOnly(t *testing.T) {
+	sourceHome, _ := writeAntigravitySourceCLI(t, map[string]string{
+		"antigravity-oauth-token": "fake-legacy-token",
+	})
+	gcHome := filepath.Join(t.TempDir(), "gc-home")
+
+	require.NoError(t, stageAntigravityHomeSource(sourceHome, gcHome))
+
+	stagedCLI := filepath.Join(gcHome, ".gemini", "antigravity-cli")
+	staged, err := os.ReadFile(filepath.Join(stagedCLI, "antigravity-oauth-token"))
+	require.NoError(t, err)
+	require.Equal(t, "fake-legacy-token", string(staged))
+	require.NoFileExists(t, filepath.Join(stagedCLI, "antigravity-oauth-token-unified"))
+}
+
+func TestStageAntigravityHomeSourceStagesBothTokens(t *testing.T) {
+	sourceHome, _ := writeAntigravitySourceCLI(t, map[string]string{
+		"antigravity-oauth-token-unified": "fake-unified-token",
+		"antigravity-oauth-token":         "fake-legacy-token",
+	})
+	gcHome := filepath.Join(t.TempDir(), "gc-home")
+
+	require.NoError(t, stageAntigravityHomeSource(sourceHome, gcHome))
+
+	stagedCLI := filepath.Join(gcHome, ".gemini", "antigravity-cli")
+	require.FileExists(t, filepath.Join(stagedCLI, "antigravity-oauth-token-unified"))
+	require.FileExists(t, filepath.Join(stagedCLI, "antigravity-oauth-token"))
+}
+
+func TestStageAntigravityHomeSourceWithoutTokenNamesBothFiles(t *testing.T) {
+	sourceHome, sourceCLI := writeAntigravitySourceCLI(t, nil)
+	gcHome := filepath.Join(t.TempDir(), "gc-home")
+
+	err := stageAntigravityHomeSource(sourceHome, gcHome)
+
+	require.Error(t, err)
+	named := strings.Fields(err.Error())
+	require.Contains(t, named, filepath.Join(sourceCLI, "antigravity-oauth-token-unified"))
+	require.Contains(t, named, filepath.Join(sourceCLI, "antigravity-oauth-token"))
+}
+
+func TestStageAntigravityHomeSourceIgnoresUnifiedSessionFile(t *testing.T) {
+	sourceHome, sourceCLI := writeAntigravitySourceCLI(t, nil)
+	withoutToken := stageAntigravityHomeSource(sourceHome, filepath.Join(t.TempDir(), "gc-home"))
+	require.Error(t, withoutToken)
+
+	// agy 1.5.30 leaves this file empty beside the unified token; it is not a
+	// sign-in on its own and is never staged.
+	require.NoError(t, os.WriteFile(filepath.Join(sourceCLI, "antigravity-oauth-token-unified-session"), nil, 0o600))
+	gcHome := filepath.Join(t.TempDir(), "gc-home")
+
+	err := stageAntigravityHomeSource(sourceHome, gcHome)
+
+	require.EqualError(t, err, withoutToken.Error())
+	require.NoFileExists(t, filepath.Join(gcHome, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified-session"))
+}
+
 func TestWaitForBusyTurnStartPiUsesAssistantTranscriptSignal(t *testing.T) {
 	gcHome := t.TempDir()
 	sessionDir := filepath.Join(gcHome, ".pi", "agent", "sessions")

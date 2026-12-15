@@ -362,6 +362,183 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 			}
 		})
 	})
+
+	// The recheck of a paste that survived submit verification. Every Enter
+	// of the delivery was swallowed by a busy pane, so the delivery records
+	// the paste as retained, waits, and may press Enter once more if the pane
+	// reads idle with the same paste in the line. Here the pane turns idle
+	// with a permission prompt up before that Enter: no key is sent, the
+	// paste stays in the input line with its retained mark, and once the
+	// prompt is gone the retry submits that paste without pasting again.
+	t.Run("own paste still in the input line, prompt comes up before the recheck's Enter", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			pane.busy, pane.loseEnter = true, true
+			start := time.Now()
+			settled, keys, enters := false, 0, 0
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if !settled && time.Since(start) >= 5*time.Second {
+					// The pane is idle again and would take an Enter, and a
+					// prompt is on screen from the next look on.
+					settled = true
+					pane.busy, pane.loseEnter = false, false
+					pane.promptFromLook = pane.looks + 1
+					keys, enters = len(pane.keys), pane.enters
+				}
+				return pane.exec(args)
+			}}
+
+			d, err := deliverGuarded(t, tm, pane.promptGuardedPane)
+			if !settled || err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
+				t.Fatalf("settled=%t delivery = %+v, %v, want a landed paste reported not submitted", settled, d, err)
+			}
+			if len(pane.keys) != keys || pane.enters != enters || len(pane.submitted) != 0 || pane.draft != guardedNudgeMessage {
+				t.Fatalf("keys=%q (had %d) enters=%d (had %d) submitted=%q draft=%q, want no key once the prompt is up and the paste kept",
+					pane.keys, keys, pane.enters, enters, pane.submitted, pane.draft)
+			}
+			if pane.options[retainedNudgeOption("")] == "" {
+				t.Fatalf("the paste lost its retained mark: options %v", pane.options)
+			}
+
+			pane.promptFromLook, pane.pasted = 0, false
+			d, err = deliverGuarded(t, tm, pane.promptGuardedPane)
+			if err != nil || !d.Landed() || pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+				t.Fatalf("retry with the prompt gone: delivery = %+v, %v, pasted=%t submitted=%q, want the kept paste submitted once",
+					d, err, pane.pasted, pane.submitted)
+			}
+		})
+	})
+
+	// A retained paste hands its recovery to the next delivery at once,
+	// without the age an unproven paste must reach. The Enter that submits it
+	// is the recovery's, so it gets the same look: with the prompt up before
+	// it no key is sent and the earlier paste stays held.
+	t.Run("another owner's retained paste in the input line, prompt comes up before the recovery Enter", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			const earlier = "an earlier nudge"
+			stageRetainedPaste(t, tm, pane, earlier, "queue-a")
+
+			pane.promptFromLook = pane.looks + 2 // the look under the lock still sees no prompt
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, "queue-b", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if d.Landed() || pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || len(pane.submitted) != 0 || pane.draft != earlier {
+				t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d submitted=%q draft=%q, want no key sent and the earlier paste kept",
+					d, pane.pasted, pane.keys, pane.enters, pane.submitted, pane.draft)
+			}
+			if !errors.Is(err, runtime.ErrPendingInteraction) || !errors.Is(err, ErrNudgeDraftDeferred) {
+				t.Fatalf("delivery = %+v, %v, want the nudge deferred by the look's refusal", d, err)
+			}
+			if d.Held == nil || d.Held.State != "own_paste" {
+				t.Fatalf("held = %+v, want the earlier paste reported as a held own paste", d.Held)
+			}
+		})
+	})
+
+	// The same pane with no prompt: the retained paste is submitted first,
+	// then the nudge is delivered, each Enter and the paste after a look.
+	t.Run("another owner's retained paste in the input line, no prompt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			const earlier = "an earlier nudge"
+			stageRetainedPaste(t, tm, pane, earlier, "queue-a")
+
+			looks := pane.looks
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, "queue-b", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if err != nil || !d.Landed() || !slices.Equal(pane.submitted, []string{earlier, guardedNudgeMessage}) {
+				t.Fatalf("delivery = %+v, %v, submitted %q, want the retained paste and then the nudge", d, err, pane.submitted)
+			}
+			if got := pane.looks - looks; got < 4 {
+				t.Fatalf("looks = %d, want at least 4 (under the lock, before the recovery's Enter, before the paste, before the submit)", got)
+			}
+		})
+	})
+
+	// A relaunch in the pane empties the input line over an unsent paste and
+	// retires the paste's marks, so its owner's retry pastes the message
+	// again. That paste is a new one and gets the look before it: with the
+	// prompt up nothing is typed, and once the prompt is gone the message is
+	// pasted and submitted once.
+	t.Run("unsent paste lost to a pane relaunch, prompt comes up before the retry pastes again", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			stageRetainedPaste(t, tm, pane, guardedNudgeMessage, "owner")
+			if err := tm.RespawnPaneWithWorkDir(t.Name(), "/work", "agent"); err != nil || pane.draft != "" {
+				t.Fatalf("relaunch: %v, draft %q, want an empty input line", err, pane.draft)
+			}
+			if got, want := pane.options[nudgeDraftPayloadOption], resetNudgePayload(runtime.NudgePayloadDigest(guardedNudgeMessage), "owner"); got != want {
+				t.Fatalf("paste mark after the relaunch = %q, want the reset mark %q", got, want)
+			}
+
+			pane.promptFromLook = pane.looks + 2 // the look under the lock still sees no prompt
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("delivery = %+v, %v, want runtime.ErrPendingInteraction", d, err)
+			}
+			if d.Landed() || pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || pane.draft != "" {
+				t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d draft=%q, want nothing typed with the prompt up",
+					d, pane.pasted, pane.keys, pane.enters, pane.draft)
+			}
+
+			pane.promptFromLook = 0
+			d, err = tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if err != nil || !d.Landed() || !pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+				t.Fatalf("retry with the prompt gone: delivery = %+v, %v, pasted=%t submitted=%q, want the message pasted and submitted once",
+					d, err, pane.pasted, pane.submitted)
+			}
+		})
+	})
+
+	// An interrupt in mid turn stops the turn and leaves the input line as
+	// it was, so the unsent paste keeps its marks and its owner's retry
+	// sends the submit only. That Enter gets the look: with the prompt up no
+	// key is sent and the paste stays in the input line.
+	t.Run("unsent paste kept by an interrupt in mid turn, prompt comes up before the retry's Enter", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			stageRetainedPaste(t, tm, pane, guardedNudgeMessage, "owner")
+			pane.busy, pane.keepOnInterrupt = true, true
+			if err := (&Provider{tm: tm}).Interrupt(t.Name()); err != nil || pane.draft != guardedNudgeMessage || pane.busy {
+				t.Fatalf("interrupt: %v, draft %q busy=%t, want the turn stopped and the paste kept", err, pane.draft, pane.busy)
+			}
+			pane.keys = nil // the interrupt's own Ctrl-C
+
+			pane.promptFromLook = pane.looks + 2 // the look under the lock still sees no prompt
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("delivery = %+v, %v, want runtime.ErrPendingInteraction", d, err)
+			}
+			if pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || len(pane.submitted) != 0 || pane.draft != guardedNudgeMessage {
+				t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d submitted=%q draft=%q, want no key sent and the paste kept",
+					d, pane.pasted, pane.keys, pane.enters, pane.submitted, pane.draft)
+			}
+
+			pane.promptFromLook = 0
+			d, err = tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if err != nil || !d.Landed() || pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+				t.Fatalf("retry with the prompt gone: delivery = %+v, %v, pasted=%t submitted=%q, want the kept paste submitted once",
+					d, err, pane.pasted, pane.submitted)
+			}
+		})
+	})
+}
+
+// stageRetainedPaste leaves a nudge's paste in the input line the way a busy
+// pane that swallows every Enter does: marked as the nudge's own under its
+// delivery identity, proven still in the line after submit verification
+// (retained), and not submitted. It is not aged: only the retained mark lets a
+// later delivery act on it. The pane is left idle, and what it has recorded is
+// reset so a test sees only the delivery it makes.
+func stageRetainedPaste(t *testing.T, tm *Tmux, pane *keyRecordingPane, message, deliveryID string) {
+	t.Helper()
+	pane.busy, pane.loseEnter = true, true
+	d, err := tm.nudgeSessionDeliveryGuarded(t.Name(), message, deliveryID, pane.paste())
+	if err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted || pane.draft != message {
+		t.Fatalf("staging the retained paste: delivery = %+v, %v, draft %q", d, err, pane.draft)
+	}
+	if pane.options[retainedNudgeOption(deliveryID)] == "" {
+		t.Fatalf("staging the retained paste: no retained mark in %v", pane.options)
+	}
+	pane.busy, pane.loseEnter, pane.pasted, pane.enters, pane.keys = false, false, false, 0, nil
 }
 
 // stageOwnEarlierPaste leaves an earlier nudge's paste in the input line the

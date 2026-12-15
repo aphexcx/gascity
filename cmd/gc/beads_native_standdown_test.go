@@ -1736,10 +1736,19 @@ func newNudgePollFixture(t *testing.T, due bool) *nudgePollFixture {
 		return worker.LiveObservation{Running: true, LastActivity: &idle}, nil
 	}
 	nudgePollDeliverQueued = func(_ nudgeTarget, store, sessStore beads.Store, _ runtime.Provider, _ time.Duration, _ worker.LiveObservation) (bool, error) {
-		f.deliveries = append(f.deliveries, nudgePollDelivery{nudges: store, sessions: sessStore, fenced: beads.NativeDoltStoreStoodDown(f.native)})
+		f.deliveries = append(f.deliveries, nudgePollDelivery{nudges: storeBehindTimedView(store), sessions: storeBehindTimedView(sessStore), fenced: beads.NativeDoltStoreStoodDown(f.native)})
 		return f.deliver(len(f.deliveries)), nil
 	}
 	return f
+}
+
+// storeBehindTimedView returns the store behind the timed view the poller
+// hands a delivery (it times each store call of a tick), or store itself.
+func storeBehindTimedView(store beads.Store) beads.Store {
+	if timed, ok := store.(*timedBeadStore); ok {
+		return timed.Store
+	}
+	return store
 }
 
 // drainQueue removes every queued nudge, as an acknowledged delivery does.

@@ -1479,24 +1479,31 @@ func TestProviderProbeSearchDirsUnchangedWithoutNamedFolders(t *testing.T) {
 	}
 }
 
-// TestProviderProbeUsesNamedDirsOnlyWhenTheWalkGainsAFolder pins that the
-// named folders count as used only when one of them is a folder the fixed
-// list does not already walk. Naming only folders of the fixed list leaves
-// the walk as it is, so it must leave gc init's preflight as it is too.
-func TestProviderProbeUsesNamedDirsOnlyWhenTheWalkGainsAFolder(t *testing.T) {
+// TestProviderProbeUsesNamedDirsWhenTheVariableNamesAFolder pins that the
+// named folders count as used whenever the variable names an absolute
+// folder, whether or not the fixed list already walks it and whether or not
+// the walk keeps it. gc init's PATH lookup hangs on this answer, so it must
+// not depend on which entries the walk drops (repeats, or entries holding
+// ".."): a program the fixed list finds in a folder PATH lacks is as
+// unlaunchable as one only a named folder finds. Only a variable of empty and
+// relative entries leaves gc init's preflight as it is.
+func TestProviderProbeUsesNamedDirsWhenTheVariableNamesAFolder(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 	useFixedProviderProbeList(t, "/usr/local/bin:/usr/bin:/bin", "linux")
 	sep := string(os.PathListSeparator)
 	newDir := filepath.Join(t.TempDir(), "named")
+	parentEntry := strings.Join([]string{newDir, "..", "bin"}, string(os.PathSeparator))
 
 	for _, tt := range []struct {
 		name  string
 		value string
 		want  bool
 	}{
-		{name: "a system folder of the fixed list", value: "/usr/bin"},
-		{name: "only folders of the fixed list", value: strings.Join([]string{"/usr/bin", filepath.Join(homeDir, ".local", "bin"), "/usr/bin/", "relative/bin"}, sep)},
+		{name: "only empty and relative entries", value: strings.Join([]string{"", "relative/bin", " ", "."}, sep)},
+		{name: "only an entry holding .. the walk drops", value: parentEntry, want: true},
+		{name: "a system folder of the fixed list", value: "/usr/bin", want: true},
+		{name: "the home's folder of the fixed list", value: filepath.Join(homeDir, ".local", "bin"), want: true},
 		{name: "a folder the fixed list lacks", value: newDir, want: true},
 		{name: "a fixed folder then a new one", value: "/usr/bin" + sep + newDir, want: true},
 	} {
@@ -1506,6 +1513,77 @@ func TestProviderProbeUsesNamedDirsOnlyWhenTheWalkGainsAFolder(t *testing.T) {
 				t.Fatalf("ProviderProbeUsesNamedDirs() with %q = %v, want %v", tt.value, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestNamedProbeEntryWithParentAfterLinkIsDropped covers a
+// GC_PROVIDER_PROBE_PATH entry that holds ".." after a linked folder. The
+// file system takes that ".." from the link's target, while cleaning the
+// entry as text takes it from the link's own folder, so the two name
+// different folders. With a program of one name in each, the readiness walk
+// must find and hand a probe neither of them: the entry is dropped from the
+// lookup and from the PATH a probe's program runs with, though it still
+// turns on gc init's launch check. The other entries of the variable keep
+// working, still after the fixed list.
+func TestNamedProbeEntryWithParentAfterLinkIsDropped(t *testing.T) {
+	root := t.TempDir()
+	linkTarget := filepath.Join(root, "releases", "v2", "lib")
+	meantDir := filepath.Join(root, "releases", "v2", "bin")
+	textDir := filepath.Join(root, "bin")
+	for _, dir := range []string{linkTarget, meantDir, textDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	writeExecutable(t, meantDir, "agy", "#!/bin/sh\nexit 0\n")
+	writeExecutable(t, textDir, "agy", "#!/bin/sh\nexit 0\n")
+	link := filepath.Join(root, "current")
+	if err := os.Symlink(linkTarget, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	// Built by hand: filepath.Join would clean the ".." away.
+	entry := strings.Join([]string{link, "..", "bin"}, string(os.PathSeparator))
+
+	// Precondition: the file system resolves the entry to the release's bin,
+	// and cleaning it as text gives the other folder.
+	gotResolved, err := filepath.EvalSymlinks(entry)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", entry, err)
+	}
+	wantResolved, err := filepath.EvalSymlinks(meantDir)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", meantDir, err)
+	}
+	if gotResolved != wantResolved || filepath.Clean(entry) != textDir {
+		t.Fatalf("fixture: %s resolves to %s and cleans to %s; want %s and %s", entry, gotResolved, filepath.Clean(entry), wantResolved, textDir)
+	}
+
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	useFixedProviderProbeList(t, filepath.Join(homeDir, "empty-path"), "test")
+	t.Setenv("GC_PROVIDER_PROBE_PATH", entry)
+
+	if got, ok := findProbeBinary("agy", homeDir); ok {
+		t.Fatalf("findProbeBinary = %q, want no program: the entry %q is dropped", got, entry)
+	}
+	dirs := providerProbeSearchDirs(homeDir, providerProbeGOOS, providerProbePathEnv)
+	if slices.Contains(dirs, textDir) || slices.Contains(dirs, entry) {
+		t.Fatalf("providerProbeSearchDirs = %v, want neither %q nor %q", dirs, textDir, entry)
+	}
+	fixedPath := "PATH=" + strings.Join(providerProbeExpandDirs(homeDir, providerProbeGOOS, providerProbePathEnv), string(os.PathListSeparator))
+	if env := probeCommandEnv(homeDir); !slices.Contains(env, fixedPath) {
+		t.Fatalf("probeCommandEnv = %v, want the fixed list alone as %q", env, fixedPath)
+	}
+	if !ProviderProbeUsesNamedDirs() {
+		t.Fatal("ProviderProbeUsesNamedDirs() = false, want true: the entry is kept out of the walk, not out of gc init's launch check")
+	}
+
+	// The variable's other entries are unchanged: the release's bin, named
+	// plainly after the dropped entry, is walked and its program found.
+	t.Setenv("GC_PROVIDER_PROBE_PATH", entry+string(os.PathListSeparator)+meantDir)
+	got, ok := findProbeBinary("agy", homeDir)
+	if want := filepath.Join(meantDir, "agy"); !ok || got != want {
+		t.Fatalf("findProbeBinary = %q, %v; want %q, true", got, ok, want)
 	}
 }
 

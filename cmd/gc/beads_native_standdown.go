@@ -812,6 +812,11 @@ func nativeDoltStoreBehind(store beads.Store) *beads.NativeDoltStore {
 			store = emitting.Store
 			continue
 		}
+		if timed, ok := store.(*timedBeadStore); ok {
+			// A nudge poller's timed view of one of its stores.
+			store = timed.Store
+			continue
+		}
 		return nil
 	}
 	return nil
