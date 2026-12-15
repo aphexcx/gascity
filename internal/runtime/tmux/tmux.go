@@ -3642,12 +3642,17 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				// of them: it may press Enter once more only after a look of
 				// its own, taken immediately before that key, and only on the
 				// unchanged owned paste of a detached, idle pane. With the
-				// prompt still up it sends nothing, and it records nothing for
-				// a paste it read in the line. For a paste the redraw hid it
-				// records the retry receipt first (see retryRetainedPaste).
+				// prompt still up it sends nothing. It records the retry
+				// receipt first where one is owed: for a paste the redraw
+				// hid, and for a paste read in the line by a retry owner
+				// whose submit key went out, since that Enter can still take
+				// after the last read (see retryRetainedPaste). A delivery
+				// with no retry owner, or none of whose submit keys went out,
+				// records nothing with the prompt up.
 				if !t.cfg.DisableOpaquePasteRecovery && !ownershipLost && rendering.draft == recordedDraft {
 					hidden := proof == nudgeSubmitUnreadable
-					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix, hidden, prompt.check)
+					receiptFirst := hidden || (deliveryID != "" && ownSubmitKeySent)
+					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix, receiptFirst, prompt.check)
 					if errors.Is(retryErr, runtime.ErrPendingInteraction) {
 						// A look of the recheck found a permission prompt. The
 						// delivery ends the way the look before the first

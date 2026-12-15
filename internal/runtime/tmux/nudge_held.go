@@ -123,28 +123,32 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 // is: a prompt it found ends the delivery as a pending interaction
 // (deliverNudge).
 //
-// For a paste read in the line the first look comes before the mark, and
-// refused it records none: a prompt hides the input line, and the mark is read
-// by the next delivery as "this paste was last seen in the line". That paste
-// keeps its place behind the prompt and the retry finds it there.
+// receiptFirst says the mark is owed as a retry receipt: a submit key of this
+// delivery may still take, and without the receipt its owner's retry would
+// find an empty line and paste a second copy. That is so for a hidden paste,
+// and for a paste read in the line when the delivery has a retry owner and a
+// submit key of its own went out (an Enter can be taken late, after the last
+// read that showed the paste). The mark then comes first and the look after
+// it. Recording it reads nothing from the line and sends no key, so a prompt
+// cannot mislead it.
 //
-// For a hidden paste the mark comes first and the look after it. The mark is
-// the retry receipt: the submit may have taken, and without the receipt the
-// owner's retry would find an empty line and paste a second copy. Recording it
-// reads nothing from the line and sends no key, so a prompt cannot mislead it.
+// Otherwise the first look comes before the mark, and refused it records
+// none: nobody would read a receipt, and the mark would only hand the paste to
+// the next delivery as "last seen in the line" while a prompt hides the line.
+// That paste keeps its place behind the prompt and the retry finds it there.
 //
 // Refused after the mark, the paste keeps its mark, which the next delivery
 // reads only after a look of its own (recoveredNudgeStatus).
-func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix string, hidden bool, look func() error) (runtime.NudgeSubmit, error) {
+func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix string, receiptFirst bool, look func() error) (runtime.NudgeSubmit, error) {
 	digest := runtime.NudgePayloadDigest(message)
 	var lookBeforeMark func() error
-	if !hidden {
+	if !receiptFirst {
 		lookBeforeMark = look
 	}
 	if recorded, err := t.recordRetainedPaste(target, digest, id, draft, lookBeforeMark); err != nil || !recorded {
 		return "", err
 	}
-	if look != nil && hidden {
+	if look != nil && receiptFirst {
 		// The receipt is in. A prompt that is already up ends the recheck
 		// here, before its wait: nothing was read and no key is sent.
 		if err := look(); err != nil {

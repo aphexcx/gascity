@@ -401,8 +401,9 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 	// reads idle with the same paste in the line. Here the pane turns idle
 	// with a permission prompt up before the recheck begins: no key is sent
 	// and no retained mark is recorded (the mark says the paste was last seen
-	// in the line, and a prompt hides the line). The delivery ends as the
-	// look before the first submit ends it: a pending interaction beside the
+	// in the line, and a prompt hides the line; this delivery has no retry
+	// owner, so nobody would read the mark as a receipt). The delivery ends as
+	// the look before the first submit ends it: a pending interaction beside the
 	// landed, unsubmitted paste, so its caller waits for the prompt instead of
 	// counting a failed attempt. The paste stays in the input line, and once
 	// the prompt is gone the retry submits it without pasting again.
@@ -534,10 +535,11 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 				out, err := pane.exec(args)
 				if !marked && pane.options[retainedNudgeOption("owner")] != "" {
 					// The mark is in. The turn ends and a prompt comes up
-					// while the recheck waits.
+					// while the recheck waits: the look that follows the mark
+					// still sees none, the one after the wait does.
 					marked = true
 					pane.busy, pane.loseEnter = false, false
-					pane.promptFromLook, pane.lineUnderPrompt = pane.looks+1, emptyLine
+					pane.promptFromLook, pane.lineUnderPrompt = pane.looks+2, emptyLine
 					keys, enters = len(pane.keys), pane.enters
 				}
 				return out, err
@@ -1121,6 +1123,145 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 			}
 			if mark := pane.options[retainedNudgeOption("")]; mark != "" {
 				t.Fatalf("a one-shot delivery recorded a retained mark %q", mark)
+			}
+		})
+	})
+
+	// The same recheck for a delivery with a retry owner. Its Enters went out
+	// and were swallowed by a running turn, its paste was read in the line,
+	// and then a look finds a permission prompt: the look before the proof's
+	// re-send, or the recheck's first look. A swallowed Enter can still take:
+	// just before the prompt comes up, after the last read that showed the
+	// paste, or once the prompt is answered and the turn goes on. So the
+	// retry receipt is owed, and the recheck records it before its look. The
+	// delivery ends as a pending interaction beside a paste reported not
+	// submitted (it was read in the line), with no key sent once the prompt is
+	// up. The owner's next delivery settles the receipt after a look of its
+	// own: an emptied line is the Enter that took, acknowledged and never
+	// pasted a second time, and the paste still in the line is submitted by
+	// one Enter.
+	for _, tc := range []struct {
+		name string
+		// atReSend raises the prompt at the look before the proof's re-send;
+		// otherwise it comes up at the recheck's first look.
+		atReSend bool
+		// late says when the swallowed Enter takes: "before" the prompt comes
+		// up, "after" it is answered, or never.
+		late string
+	}{
+		{"prompt up before the proof's re-send, the Enter takes just before the prompt comes up", true, "before"},
+		{"prompt up before the proof's re-send, the Enter takes once the prompt is answered", true, "after"},
+		{"prompt up before the proof's re-send, the Enter was lost", true, ""},
+		{"prompt up when the recheck begins, the Enter takes just before the prompt comes up", false, "before"},
+		{"prompt up when the recheck begins, the Enter takes once the prompt is answered", false, "after"},
+		{"prompt up when the recheck begins, the Enter was lost", false, ""},
+	} {
+		t.Run("a retry owner's paste read in the input line after its Enter, "+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, pane := newKeyRecordingPane(t)
+				pane.busy, pane.loseEnter = true, true
+				raised, keys, enters := false, 0, 0
+				takeLate := func() {
+					pane.submitted = append(pane.submitted, pane.draft)
+					pane.draft = ""
+				}
+				tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+					// The look that follows the delivery's first Enter is the
+					// one before the proof's re-send; the one that follows its
+					// second Enter is the recheck's first.
+					sent := 2
+					if tc.atReSend {
+						sent = 1
+					}
+					if !raised && pane.enters == sent && isPromptLook(args) {
+						// The turn that swallowed the Enters ends at a
+						// permission prompt.
+						raised = true
+						pane.busy, pane.loseEnter = false, false
+						if tc.late == "before" {
+							takeLate()
+						}
+						pane.promptFromLook = pane.looks + 1
+						keys, enters = len(pane.keys), pane.enters
+					}
+					return pane.exec(args)
+				}}
+				deliver := func() (runtime.NudgeDelivery, error) {
+					return tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+				}
+
+				d, err := deliver()
+				if !raised || !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
+					t.Errorf("raised=%t delivery = %+v, %v, want a landed paste reported not submitted beside runtime.ErrPendingInteraction", raised, d, err)
+				}
+				if len(pane.keys) != keys || pane.enters != enters {
+					t.Errorf("keys=%q (had %d) enters=%d (had %d), want no key once the prompt is up", pane.keys, keys, pane.enters, enters)
+				}
+				if pane.options[retainedNudgeOption("owner")] == "" || pane.options[nudgeDraftPayloadOption] != runtime.NudgePayloadDigest(guardedNudgeMessage) {
+					t.Errorf("marks after the refusal = %v, want the retry receipt and the paste's marks", pane.options)
+				}
+
+				// The owner's next delivery, the prompt still up and drawn over
+				// the input line.
+				pane.lineUnderPrompt, pane.pasted = pane.prompt, false
+				pane.promptFromLook = pane.looks + 1
+				d, err = deliver()
+				if !errors.Is(err, runtime.ErrPendingInteraction) || d.Landed() || pane.pasted || len(pane.keys) != keys || pane.enters != enters {
+					t.Errorf("next delivery with the prompt up = %+v, %v, pasted=%t keys=%q enters=%d, want runtime.ErrPendingInteraction with nothing typed and nothing acknowledged",
+						d, err, pane.pasted, pane.keys, pane.enters)
+				}
+
+				pane.promptFromLook, pane.lineUnderPrompt = 0, "" // the prompt is answered
+				if tc.late == "after" {
+					takeLate()
+				}
+				d, err = deliver()
+				if err != nil || !d.Landed() || d.UnconfirmedSubmitError(t.Name()) != nil || pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+					t.Fatalf("delivery with the prompt gone = %+v, %v, pasted=%t submitted=%q, want the message delivered once and never pasted a second time",
+						d, err, pane.pasted, pane.submitted)
+				}
+				if want := map[bool]int{false: enters, true: enters + 1}[tc.late == ""]; pane.enters != want {
+					t.Fatalf("sent Enter %d times in all, want %d (one more only for the paste still in the line)", pane.enters, want)
+				}
+			})
+		})
+	}
+
+	// The same recheck when its first look cannot read the pane (no prompt
+	// was found). The delivery keeps its ending, not submitted with no error,
+	// and no key is sent. The receipt is in, as for any retry owner whose
+	// Enter went out; the paste is still in the line and the retry submits it
+	// by one Enter.
+	t.Run("a retry owner's paste read in the input line after its Enter, the recheck's first look cannot read the pane, the Enter was lost", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			pane.busy, pane.loseEnter = true, true
+			failed, keys := false, 0
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if !failed && pane.enters == 2 && isPromptLook(args) {
+					failed = true
+					pane.busy = false
+					pane.lookErr, pane.lookErrFromLook = errors.New("capture-pane: timed out"), pane.looks+1
+					keys = len(pane.keys)
+				}
+				return pane.exec(args)
+			}}
+			deliver := func() (runtime.NudgeDelivery, error) {
+				return tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			}
+
+			d, err := deliver()
+			if !failed || err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted || pane.enters != 2 || len(pane.keys) != keys {
+				t.Fatalf("failed=%t delivery = %+v, %v, enters=%d keys=%q, want a landed paste reported not submitted, no error and no key after the failed look", failed, d, err, pane.enters, pane.keys)
+			}
+			if pane.options[retainedNudgeOption("owner")] == "" || pane.options[nudgeDraftPayloadOption] != runtime.NudgePayloadDigest(guardedNudgeMessage) {
+				t.Fatalf("marks after the failed look = %v, want the retry receipt and the paste's marks", pane.options)
+			}
+
+			pane.lookErr, pane.lookErrFromLook, pane.pasted, pane.loseEnter = nil, 0, false, false // the pane can be read again
+			d, err = deliver()
+			if err != nil || !d.Landed() || pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) || pane.enters != 3 {
+				t.Fatalf("retry = %+v, %v, pasted=%t submitted=%q enters=%d, want the kept paste submitted by one Enter", d, err, pane.pasted, pane.submitted, pane.enters)
 			}
 		})
 	})
