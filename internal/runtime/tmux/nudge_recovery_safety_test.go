@@ -227,6 +227,7 @@ func TestNudgeRecoveryRequiresExactObservedPlaceholder(t *testing.T) {
 }
 
 func TestNudgeRecoveryInlineAndPending(t *testing.T) {
+	t.Run("queued reminder during a busy redraw", checkQueuedPasteRedraw)
 	t.Run("retained paste without another caller", checkRetainedPasteNoLaterCaller)
 	t.Run("recover retained paste before next delivery", checkRetainedPasteTiming)
 	t.Run("recheck retained input", checkRetainedPasteInput)
@@ -1454,6 +1455,55 @@ func TestNudgeCodexCapturedComposers(t *testing.T) {
 				if err != nil || d.Submit != runtime.NudgeSubmitConfirmed || pane.enters != 1 ||
 					!slices.Equal(pane.submitted, []string{message}) {
 					t.Fatalf("delivery=%+v err=%v Enters=%d submissions=%q", d, err, pane.enters, pane.submitted)
+				}
+			})
+		})
+	}
+}
+
+func checkQueuedPasteRedraw(t *testing.T) {
+	const message = "<system-reminder>\nDeferred reminder\n\n- [mail] New notice\n\nAfter this turn.\n</system-reminder>\n"
+	const paste = "[Pasted text #1 +7 lines]"
+	for _, scenario := range []string{"lost Enter", "late Enter", "still obscured"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, p := newRecoveryPane(t)
+				p.loseEnter = true
+				var redraw time.Time
+				tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+					out, err := p.exec(args)
+					if p.enters == 1 && redraw.IsZero() {
+						redraw = time.Now()
+						p.loseEnter = false
+					}
+					if !redraw.IsZero() && out == p.render() {
+						// A busy indicator replaces the whole composer for one redraw.
+						if scenario == "still obscured" || time.Since(redraw) < 450*time.Millisecond {
+							return "esc to interrupt", nil
+						}
+						if scenario == "late Enter" && p.draft == paste {
+							p.submitted, p.draft = []string{paste}, ""
+							return p.render(), nil
+						}
+					}
+					return out, err
+				}}
+				d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(paste))
+				if scenario == "still obscured" {
+					if d.Submit != runtime.NudgeSubmitUnconfirmed || p.enters != 1 || p.draft != paste {
+						t.Fatalf("obscured: delivery=%+v err=%v keys=%d draft=%q", d, err, p.enters, p.draft)
+					}
+					tm.exec = &fakeExecutor{fn: p.exec}
+					d, err = tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", func(string, string, time.Duration) (int, error) {
+						t.Fatal("retry pasted the reminder again")
+						return 0, nil
+					})
+				}
+				if err != nil || d.UnconfirmedSubmitError(t.Name()) != nil || !slices.Equal(p.submitted, []string{paste}) || (scenario == "late Enter" && p.enters != 1) {
+					t.Fatalf("delivery=%+v err=%v keys=%d submitted=%q draft=%q", d, err, p.enters, p.submitted, p.draft)
+				}
+				if _, err := tm.nudgeSessionDeliveryWith(t.Name(), "next", p.paste("")); err != nil || !slices.Equal(p.submitted, []string{paste, "next"}) {
+					t.Fatalf("following delivery: err=%v submitted=%q", err, p.submitted)
 				}
 			})
 		})
