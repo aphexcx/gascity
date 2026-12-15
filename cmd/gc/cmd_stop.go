@@ -1115,7 +1115,7 @@ func doStopWithoutSuccessAt(cityPath string, sessionNames []string, sp runtime.P
 			visible[name] = true
 		}
 	}
-	var running, unverified []string
+	var running, unverified, beadless []string
 	for _, sn := range sessionNames {
 		sn = strings.TrimSpace(sn)
 		if sn == "" {
@@ -1132,7 +1132,12 @@ func doStopWithoutSuccessAt(cityPath string, sessionNames []string, sp runtime.P
 			// observe the session through. It is stopped below when the
 			// runtime inventory witnessed it, and the check for surviving
 			// sessions after the stop judges it by the runtime's own
-			// ownership record.
+			// ownership record. The stop says so, once per session, so a
+			// success is never silent about it.
+			if !slices.Contains(beadless, sn) {
+				beadless = append(beadless, sn)
+				fmt.Fprintf(stderr, "gc stop: session %s: its session bead is missing; judged by the runtime's ownership record\n", sn) //nolint:errcheck // best-effort stderr
+			}
 		case err != nil && !errors.Is(err, session.ErrSessionNotFound):
 			// The session's own observation failed, so it is unknown, not
 			// absent. Report it against its name and withhold success; it is
