@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -452,12 +451,20 @@ func TestExtmsgComposerHeldCarriesAgeThroughReceipt(t *testing.T) {
 	// must be able to claim a fresh fan-out, unlike a pending receipt.
 	srv.inboundReceipts = store
 	msg := extmsg.ExternalInboundMessage{Conversation: ref, ProviderMessageID: "held-message", Text: "new message"}
-	id, _, _ := srv.extmsgClaimInboundFanout(&extmsg.InboundResult{}, msg)
-	store.Conclude(fs.CityName(), id, delivery)
-	next, _, retained := srv.extmsgClaimInboundFanout(&extmsg.InboundResult{Duplicate: true}, msg)
-	if retained || next == "" || next == id {
-		t.Fatalf("resolved hold cannot retry: next=%q retained=%t", next, retained)
+	first, turn, err := store.Admit(fs.CityPath(), fs.CityName(), msg, nil)
+	if err != nil || turn == nil {
+		t.Fatalf("admit held: %v", err)
 	}
+	delivery.ReceiptID = first.ReceiptID
+	if err := turn.Conclude(delivery); err != nil {
+		t.Fatal(err)
+	}
+	turn.Finish()
+	next, retry, err := store.Admit(fs.CityPath(), fs.CityName(), msg, nil)
+	if err != nil || retry == nil || next.ReceiptID != first.ReceiptID {
+		t.Fatalf("resolved hold cannot retry: %+v %v", next, err)
+	}
+	retry.Finish()
 }
 
 // TestExtmsgNotifyMembersReportsUnconfirmedSubmitAsPendingWithFullBytes is
@@ -521,10 +528,12 @@ func TestExtmsgOwnershipLossCarriesTerminalHoldThroughReceipt(t *testing.T) {
 	store := extmsg.NewInboundReceiptStore()
 	srv.inboundReceipts = store
 	msg := extmsg.ExternalInboundMessage{Conversation: ref, ProviderMessageID: "ownership-lost", Text: "keep this draft"}
-	id, _, held := srv.extmsgClaimInboundFanout(&extmsg.InboundResult{}, msg)
-	if held || id == "" {
-		t.Fatal("first fan-out was not claimed")
+	first, turn, err := store.Admit(fs.CityPath(), fs.CityName(), msg, nil)
+	if err != nil || turn == nil {
+		t.Fatalf("first fan-out: %v", err)
 	}
+	defer turn.Finish()
+	id := first.ReceiptID
 	members, err := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation: ref, ActorDisplay: "Taylor", ActorKind: "human", Text: msg.Text, ProviderMessageID: msg.ProviderMessageID,
 	})
@@ -537,12 +546,14 @@ func TestExtmsgOwnershipLossCarriesTerminalHoldThroughReceipt(t *testing.T) {
 		}
 	}
 	delivery := extmsg.SummarizeInboundDelivery(id, members)
-	store.Conclude(fs.CityName(), id, delivery)
-	_, duplicate, held := srv.extmsgClaimInboundFanout(&extmsg.InboundResult{Duplicate: true}, msg)
-	if !held || duplicate.ReceiptID != id || !duplicate.Terminal {
-		t.Fatalf("redelivery must retain the terminal receipt without another fan-out: held=%t receipt=%+v", held, duplicate)
+	if err := turn.Conclude(delivery); err != nil {
+		t.Fatal(err)
 	}
-	sm := &SupervisorMux{inboundReceipts: store}
+	duplicate, again, err := store.Admit(fs.CityPath(), fs.CityName(), msg, nil)
+	if err != nil || again != nil || duplicate.ReceiptID != id || duplicate.Delivery == nil || !duplicate.Delivery.Terminal {
+		t.Fatalf("terminal redelivery: %+v %v", duplicate, err)
+	}
+	sm := &SupervisorMux{inboundReceipts: store, resolver: &singleStateResolver{state: fs}}
 	poll, err := sm.humaHandleExtMsgInboundReceipt(context.Background(), &ExtMsgInboundReceiptInput{
 		CityScope: CityScope{CityName: fs.CityName()}, ReceiptID: id,
 	})
@@ -660,135 +671,10 @@ func TestHandleExtMsgInboundRedeliveryRetriesAfterFailedNotify(t *testing.T) {
 		t.Fatalf("runtime received %d nudges after the redelivery, want exactly 1", n)
 	}
 
-	// 3. A further redelivery of a message the member now holds is the
-	// hq-703om case: suppressed, answered no_route (commit the claim), and
-	// no extra turn reaches the runtime.
+	// Delivery evidence stays attached to the same receipt across retries.
 	third := post("redelivery after delivery")
-	if !third.Duplicate {
-		t.Fatal("second redelivery not marked Duplicate")
-	}
-	if third.Delivery.Status != extmsg.InboundDeliveryNoRoute {
-		t.Fatalf("redelivery of a delivered message: status = %q, want no_route (suppressed): %+v", third.Delivery.Status, third.Delivery)
-	}
-	if n := nudges(); n != 1 {
-		t.Fatalf("redelivery of a delivered message re-nudged the runtime (%d nudges, want 1)", n)
-	}
-	if st := srv.inboundReceiptStore().Lookup(fs.CityName(), third.Delivery.ReceiptID); st.State != extmsg.InboundReceiptConcluded || st.Delivery == nil || st.Delivery.Status != extmsg.InboundDeliveryNoRoute {
-		t.Fatalf("suppression receipt in store = %+v, want the same no_route conclusion the response carried", st)
-	}
-}
-
-// TestExtmsgClaimInboundFanoutFollowsFirstDeliveryEvidence is the decision
-// table behind the test above: whether the fan-out is skipped depends only on
-// what the message's latest fan-out receipt says, never on the transcript
-// row. Held arms answer with a receipt the adapter can act on; claimed arms
-// hand the handler a receipt id the store already holds as the message's
-// pending fan-out — so the claim itself is what the NEXT request of the same
-// message is judged against.
-func TestExtmsgClaimInboundFanoutFollowsFirstDeliveryEvidence(t *testing.T) {
-	fs := newSessionFakeState(t)
-	srv := New(fs)
-	store := extmsg.NewInboundReceiptStore()
-	srv.inboundReceipts = store
-	city := fs.CityName()
-	ref := extmsg.ConversationRef{ScopeID: "guild-1", Provider: "slack", AccountID: "acct-1", ConversationID: "C1", Kind: extmsg.ConversationRoom}
-	msg := extmsg.ExternalInboundMessage{Conversation: ref, ProviderMessageID: "1785354286.000100", Text: "ship it"}
-	key := extmsg.InboundMessageKey(ref, msg.ProviderMessageID)
-	dup := &extmsg.InboundResult{Duplicate: true}
-	member := func(st extmsg.InboundDeliveryStatus, delivered int) []extmsg.InboundDeliveryMember {
-		return []extmsg.InboundDeliveryMember{{SessionID: "s1", Status: st, DeliveredBytes: delivered, ExpectedBytes: 10}}
-	}
-
-	// No evidence in this process: claimed, and the claim is registered as
-	// the message's pending fan-out in the same step.
-	first, _, held := srv.extmsgClaimInboundFanout(&extmsg.InboundResult{}, msg)
-	if held || first == "" {
-		t.Fatalf("a first delivery with no evidence: held=%v receipt=%q, want claimed with a receipt id", held, first)
-	}
-	if got := store.LatestFor(city, key); got.State != extmsg.InboundReceiptPending || got.ReceiptID != first {
-		t.Fatalf("after the claim the store reports %+v, want pending on %s — the claim must register the fan-out atomically", got, first)
-	}
-	// A duplicate arriving while that claim runs holds on it, whatever the
-	// transcript said about either request.
-	for _, result := range []*extmsg.InboundResult{dup, {}, nil} {
-		_, got, held := srv.extmsgClaimInboundFanout(result, msg)
-		if !held || got.Status != extmsg.InboundDeliveryPending || got.ReceiptID != first {
-			t.Fatalf("second request (result=%+v) while the first claim runs: held=%v receipt=%+v, want held pending on %s", result, held, got, first)
-		}
-	}
-	store.Conclude(city, first, extmsg.FailedInboundDelivery(first, "runtime dead"))
-
-	// A message without a provider id is never held: at-least-once.
-	anon := msg
-	anon.ProviderMessageID = ""
-	for i := 0; i < 2; i++ {
-		if id, _, held := srv.extmsgClaimInboundFanout(dup, anon); held || id == "" {
-			t.Fatalf("message without a provider id (attempt %d): held=%v receipt=%q, want claimed", i, held, id)
-		}
-	}
-
-	for _, tc := range []struct {
-		name  string
-		prior func(id string) extmsg.InboundDelivery
-		held  bool
-		want  extmsg.InboundDeliveryStatus
-	}{
-		{"failed", func(id string) extmsg.InboundDelivery { return extmsg.FailedInboundDelivery(id, "runtime dead") }, false, ""},
-		{"partial", func(id string) extmsg.InboundDelivery {
-			return extmsg.SummarizeInboundDelivery(id, member(extmsg.InboundDeliveryPartial, 4))
-		}, false, ""},
-		{"no_route", func(id string) extmsg.InboundDelivery { return extmsg.SummarizeInboundDelivery(id, nil) }, false, ""},
-		{"concluded pending", func(id string) extmsg.InboundDelivery {
-			return extmsg.SummarizeInboundDelivery(id, member(extmsg.InboundDeliveryPending, 10))
-		}, true, extmsg.InboundDeliveryPending},
-		{"delivered", func(id string) extmsg.InboundDelivery {
-			return extmsg.SummarizeInboundDelivery(id, member(extmsg.InboundDeliveryDelivered, 10))
-		}, true, extmsg.InboundDeliveryNoRoute},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			id := extmsg.NextInboundReceiptID()
-			store.BeginFor(city, id, key)
-			store.Conclude(city, id, tc.prior(id))
-			claimed, got, held := srv.extmsgClaimInboundFanout(dup, msg)
-			if held != tc.held {
-				t.Fatalf("held = %v, want %v (got %+v)", held, tc.held, got)
-			}
-			if !held {
-				if claimed == "" {
-					t.Fatal("not held but no receipt id to run the fan-out under")
-				}
-				if latest := store.LatestFor(city, key); latest.State != extmsg.InboundReceiptPending || latest.ReceiptID != claimed {
-					t.Fatalf("after a claim on %s evidence the store reports %+v, want pending on %s", tc.name, latest, claimed)
-				}
-				return
-			}
-			if claimed != "" {
-				t.Fatalf("held, but a receipt id %q was handed out as if the fan-out should run", claimed)
-			}
-			if got.Status != tc.want {
-				t.Fatalf("held receipt status = %q, want %q: %+v", got.Status, tc.want, got)
-			}
-			if tc.want == extmsg.InboundDeliveryPending && got.ReceiptID != id {
-				t.Fatalf("held on receipt %q, want the ORIGINAL %q so the adapter polls the fan-out carrying the message", got.ReceiptID, id)
-			}
-			if tc.want == extmsg.InboundDeliveryNoRoute {
-				if st := store.Lookup(city, got.ReceiptID); st.State != extmsg.InboundReceiptConcluded || st.Delivery == nil || st.Delivery.Status != extmsg.InboundDeliveryNoRoute {
-					t.Fatalf("suppression receipt %s in store = %+v, want the no_route conclusion the response carried", got.ReceiptID, st)
-				}
-				if latest := store.LatestFor(city, key); latest.ReceiptID != id {
-					t.Fatalf("suppression receipt displaced the delivered fan-out as the message's evidence: %+v", latest)
-				}
-			}
-		})
-	}
-
-	// Still running: held on the original receipt, so the adapter's poll
-	// lands on the fan-out that is actually carrying the message.
-	id := extmsg.NextInboundReceiptID()
-	store.BeginFor(city, id, key)
-	_, got, held := srv.extmsgClaimInboundFanout(dup, msg)
-	if !held || got.Status != extmsg.InboundDeliveryPending || got.ReceiptID != id {
-		t.Fatalf("redelivery while the first fan-out runs: held=%v receipt=%+v, want held pending on %s", held, got, id)
+	if !third.Duplicate || third.Delivery.Status != extmsg.InboundDeliveryDelivered || third.Delivery.ReceiptID != second.Delivery.ReceiptID || second.Delivery.ReceiptID != first.Delivery.ReceiptID || nudges() != 1 {
+		t.Fatalf("redelivery changed receipt or repeated the paste: %+v, nudges=%d", third.Delivery, nudges())
 	}
 }
 
@@ -846,187 +732,55 @@ func (p *gatedNudgeProvider) Nudge(name string, content []runtime.ContentBlock) 
 	return p.Fake.Nudge(name, content)
 }
 
-// TestHandleExtMsgInboundConcurrentDeliveriesFanOutOnce is the codex r3
-// MAJOR 1 regression: receipt lookup and registration used to be separate
-// store calls, so a second request of the same message landing between the
-// first's transcript append and its BeginFor read "no evidence" and fanned
-// out too — and the first, not being a transcript duplicate, fanned out
-// regardless. The claim is now one atomic store operation for EVERY request
-// carrying a provider message id, first deliveries included, so exactly one
-// fan-out runs and the other request is answered from its evidence.
-//
-// The first request is frozen deterministically in that window (its row is
-// written, its claim is not yet made) while the duplicate runs to completion;
-// then the frozen request is released and must find the duplicate's claim.
+// Even a duplicate arriving between the transcript write and the first
+// paste finds the original pending claim.
 func TestHandleExtMsgInboundConcurrentDeliveriesFanOutOnce(t *testing.T) {
-	const providerMessageID = "1785354286.000100"
-
-	type fixture struct {
-		fs       *fakeState
-		srv      *Server
-		gate     *gatedTranscript
-		raw      string
-		frozen   chan *httptest.ResponseRecorder
-		decode   func(step string, rec *httptest.ResponseRecorder) extmsg.InboundResult
-		nudges   func() int
-		serveDup func() *httptest.ResponseRecorder
+	f := boundInbound(t)
+	pane := &gatedNudgeProvider{Fake: f.fs.sp, entered: make(chan struct{}, 2), release: make(chan struct{})}
+	f.fs.sessionProvider = pane
+	submit := sync.OnceFunc(func() { close(pane.release) })
+	defer submit()
+	gate := newGatedTranscript(f.fs.extmsgSvc.Transcript, "item")
+	f.fs.extmsgSvc.Transcript = gate
+	release := sync.OnceFunc(func() { close(gate.release) })
+	defer release()
+	first := f.post(t, "item")
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("append not reached")
 	}
-	setup := func(t *testing.T) *fixture {
-		t.Helper()
-		fs, srv, services, ref := newExtMsgAgentBindingFixture(t)
-		source := createTestSession(t, fs.cityBeadStore, fs.sp, "Mayor")
-		caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}
-		if _, err := services.Bindings.Bind(context.Background(), caller, extmsg.BindInput{
-			Conversation: ref,
-			SessionID:    source.ID,
-			Now:          time.Now().UTC(),
-		}); err != nil {
-			t.Fatalf("Bind: %v", err)
-		}
-		gate := newGatedTranscript(services.Transcript, providerMessageID)
-		services.Transcript = gate
-
-		raw, err := json.Marshal(map[string]any{
-			"message": map[string]any{
-				"provider_message_id": providerMessageID,
-				"conversation":        conversationBody(ref),
-				"actor":               map[string]any{"id": "user-1", "display_name": "Afik", "is_bot": false},
-				"text":                "ship it",
-				"received_at":         time.Now().UTC().Format(time.RFC3339),
-			},
-		})
-		if err != nil {
-			t.Fatalf("Marshal(body): %v", err)
-		}
-		f := &fixture{fs: fs, srv: srv, gate: gate, raw: string(raw), frozen: make(chan *httptest.ResponseRecorder, 1)}
-		serve := func() *httptest.ResponseRecorder {
-			req := newPostRequest(cityURL(fs, "/extmsg/inbound"), strings.NewReader(f.raw))
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
-			return rec
-		}
-		f.serveDup = serve
-		f.decode = func(step string, rec *httptest.ResponseRecorder) extmsg.InboundResult {
-			t.Helper()
-			if rec.Code != http.StatusOK {
-				t.Fatalf("%s: status = %d, want 200; body: %s", step, rec.Code, rec.Body.String())
-			}
-			var result extmsg.InboundResult
-			if err := json.NewDecoder(rec.Body).Decode(&result); err != nil {
-				t.Fatalf("%s: decode: %v", step, err)
-			}
-			if result.Delivery == nil {
-				t.Fatalf("%s: response carries no delivery receipt", step)
-			}
-			return result
-		}
-		f.nudges = func() int {
-			n := 0
-			for _, call := range fs.sp.Calls {
-				if call.Method == "Nudge" {
-					n++
-				}
-			}
-			return n
-		}
-
-		// The first delivery: its transcript row is written, then it is
-		// frozen before it can claim the fan-out.
-		go func() { f.frozen <- serve() }()
-		select {
-		case <-gate.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("first delivery never reached the transcript append")
-		}
-		return f
+	duplicate := f.post(t, "item")
+	if first.Duplicate || !duplicate.Duplicate || duplicate.Delivery.Status != extmsg.InboundDeliveryPending || first.Delivery.ReceiptID != duplicate.Delivery.ReceiptID {
+		t.Fatalf("first %+v duplicate %+v", first.Delivery, duplicate.Delivery)
 	}
-	awaitFrozen := func(t *testing.T, f *fixture) extmsg.InboundResult {
-		t.Helper()
-		select {
-		case rec := <-f.frozen:
-			return f.decode("frozen first delivery", rec)
-		case <-time.After(10 * time.Second):
-			t.Fatal("frozen first delivery never returned after release — it fanned out and is waiting on the runtime")
-		}
-		return extmsg.InboundResult{}
+	release()
+	select {
+	case <-pane.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first paste did not reach the runtime")
 	}
+	during := f.post(t, "item")
+	if !during.Duplicate || during.Delivery.ReceiptID != first.Delivery.ReceiptID || during.Delivery.Status != extmsg.InboundDeliveryPending {
+		t.Fatalf("during paste: %+v", during)
+	}
+	submit()
+	f.srv.waitForBackground()
+	count := 0
+	for _, call := range f.fs.sp.Calls {
+		if call.Method == "Nudge" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("got %d pastes, want one", count)
+	}
+}
 
-	t.Run("duplicate delivered before the first request claimed", func(t *testing.T) {
-		f := setup(t)
-
-		// The duplicate runs to completion in the window: it is a transcript
-		// duplicate with no receipt evidence, so it claims and delivers.
-		dup := f.decode("duplicate in the window", f.serveDup())
-		if !dup.Duplicate {
-			t.Fatal("second request not marked Duplicate — the first's row was not visible to it, so this is not the race")
-		}
-		if dup.Delivery.Status != extmsg.InboundDeliveryDelivered || dup.Delivery.DeliveredBytes == 0 {
-			t.Fatalf("duplicate in the window: %+v, want delivered — it holds the only claim", dup.Delivery)
-		}
-
-		// The first request wakes up holding a fresh transcript row and NO
-		// claim: the message is already delivered, so it must not fan out.
-		close(f.gate.release)
-		first := awaitFrozen(t, f)
-		if first.Duplicate {
-			t.Fatal("first delivery marked Duplicate — the gate did not freeze the request that wrote the row")
-		}
-		if first.Delivery.Status != extmsg.InboundDeliveryNoRoute {
-			t.Fatalf("first delivery after the duplicate delivered: status = %q, want no_route (suppressed on the duplicate's receipt): %+v",
-				first.Delivery.Status, first.Delivery)
-		}
-		if n := f.nudges(); n != 1 {
-			t.Fatalf("runtime received %d nudges for one message posted twice, want exactly 1", n)
-		}
-		if st := f.srv.inboundReceiptStore().Lookup(f.fs.CityName(), first.Delivery.ReceiptID); st.State != extmsg.InboundReceiptConcluded || st.Delivery == nil || st.Delivery.Status != extmsg.InboundDeliveryNoRoute {
-			t.Fatalf("suppression receipt in store = %+v, want the no_route conclusion the response carried", st)
-		}
-	})
-
-	t.Run("duplicate still fanning out when the first request claims", func(t *testing.T) {
-		f := setup(t)
-		gatedRuntime := &gatedNudgeProvider{Fake: f.fs.sp, entered: make(chan struct{}, 2), release: make(chan struct{})}
-		f.fs.sessionProvider = gatedRuntime
-
-		// The duplicate claims and its fan-out parks inside the runtime.
-		dupDone := make(chan *httptest.ResponseRecorder, 1)
-		go func() { dupDone <- f.serveDup() }()
-		select {
-		case <-gatedRuntime.entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("duplicate's fan-out never reached the runtime")
-		}
-
-		// The first request wakes up while that fan-out is running: it must
-		// hold on the duplicate's receipt, not start a second fan-out.
-		close(f.gate.release)
-		first := awaitFrozen(t, f)
-		if first.Delivery.Status != extmsg.InboundDeliveryPending {
-			t.Fatalf("first delivery while the duplicate's fan-out runs: status = %q, want pending (held): %+v", first.Delivery.Status, first.Delivery)
-		}
-		select {
-		case <-gatedRuntime.entered:
-			t.Fatal("a second nudge reached the runtime: both requests fanned out")
-		default:
-		}
-
-		close(gatedRuntime.release)
-		var dup extmsg.InboundResult
-		select {
-		case rec := <-dupDone:
-			dup = f.decode("duplicate", rec)
-		case <-time.After(10 * time.Second):
-			t.Fatal("duplicate never returned after the runtime was released")
-		}
-		if !dup.Duplicate || dup.Delivery.Status != extmsg.InboundDeliveryDelivered {
-			t.Fatalf("duplicate: %+v (Duplicate=%v), want delivered by the only fan-out", dup.Delivery, dup.Duplicate)
-		}
-		if first.Delivery.ReceiptID != dup.Delivery.ReceiptID {
-			t.Fatalf("first delivery held on receipt %q, want the duplicate's %q so its poll lands on the fan-out carrying the message",
-				first.Delivery.ReceiptID, dup.Delivery.ReceiptID)
-		}
-		if n := f.nudges(); n != 1 {
-			t.Fatalf("runtime received %d nudges for one message posted twice, want exactly 1", n)
-		}
-	})
+func TestInboundAnonymousAlwaysFansOut(t *testing.T) {
+	f := boundInbound(t)
+	first, second := f.post(t, ""), f.post(t, "")
+	if first.Delivery.ReceiptID == second.Delivery.ReceiptID || first.Delivery.Status != extmsg.InboundDeliveryDelivered || second.Delivery.Status != extmsg.InboundDeliveryDelivered {
+		t.Fatalf("anonymous deliveries: %+v %+v", first.Delivery, second.Delivery)
+	}
 }

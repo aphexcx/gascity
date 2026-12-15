@@ -4144,6 +4144,10 @@
       "InboundDeliveryMember": {
         "additionalProperties": false,
         "properties": {
+          "acknowledged_at": {
+            "format": "date-time",
+            "type": "string"
+          },
           "delivered_bytes": {
             "format": "int64",
             "type": "integer"
@@ -4161,6 +4165,14 @@
           "held": {
             "$ref": "#/components/schemas/NudgeHeld"
           },
+          "pasted_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "queued_at": {
+            "format": "date-time",
+            "type": "string"
+          },
           "selector": {
             "type": "string"
           },
@@ -4169,6 +4181,10 @@
           },
           "status": {
             "description": "One of delivered, no_route, partial, failed, held, pending. When held, nothing landed: retain the message and retry after the composer clears. The held object carries state, since and age_ms. Never automatically redeliver pending.",
+            "type": "string"
+          },
+          "submitted_at": {
+            "format": "date-time",
             "type": "string"
           },
           "terminal": {
@@ -4317,6 +4333,15 @@
           },
           "receipt_id": {
             "type": "string"
+          },
+          "session_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "state": {
             "enum": [
@@ -35117,6 +35142,130 @@
           }
         },
         "summary": "Post v0 city by city name extmsg inbound"
+      }
+    },
+    "/v0/city/{cityName}/extmsg/inbound/receipts": {
+      "get": {
+        "operationId": "get-v0-city-by-city-name-extmsg-inbound-receipts",
+        "parameters": [
+          {
+            "description": "City name.",
+            "in": "path",
+            "name": "cityName",
+            "required": true,
+            "schema": {
+              "description": "City name.",
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "parent_conversation_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ConversationKind",
+              "enum": [
+                "dm",
+                "room",
+                "thread"
+              ]
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "provider_message_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundReceiptStatus"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          }
+        },
+        "summary": "Get v0 city by city name extmsg inbound receipts"
       }
     },
     "/v0/city/{cityName}/extmsg/inbound/receipts/{receipt_id}": {

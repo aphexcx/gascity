@@ -1,0 +1,132 @@
+package extmsg
+
+import (
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+)
+
+func TestInboundAdmissionSurvivesRestartAndRetention(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	s := newTestReceiptStore(&now)
+	msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item", Text: "must stay private"}
+	key := InboundMessageKey(msg.Conversation, msg.ProviderMessageID)
+	st, turn, err := s.Admit(root, "city", msg, []string{"s1"})
+	if err != nil || turn == nil || st.ReceiptID == "" {
+		t.Fatalf("admit: %+v %v", st, err)
+	}
+	defer turn.Finish()
+	fresh := newTestReceiptStore(&now)
+	pending, another, err := fresh.Admit(root, "city", msg, nil)
+	if err != nil || another != nil || !slices.Equal(pending.SessionIDs, []string{"s1"}) || pending.ReceiptID != st.ReceiptID {
+		t.Fatalf("recovered %+v, turn %v, %v", pending, another, err)
+	}
+	if err := turn.Route([]string{"s2"}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * inboundReceiptRetention)
+	d := SummarizeInboundDelivery(st.ReceiptID, []InboundDeliveryMember{{SessionID: "s2", Status: InboundDeliveryDelivered, Error: msg.Text}})
+	if err := turn.Conclude(d); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []struct {
+		city, key, id string
+		want          InboundReceiptState
+	}{
+		{"city", key, "", InboundReceiptConcluded}, {"city", "", st.ReceiptID, InboundReceiptConcluded}, {"other", key, "", InboundReceiptUnknown}, {"other", "", st.ReceiptID, InboundReceiptUnknown},
+	} {
+		got, err := fresh.ReadReceipt(root, q.city, q.key, q.id)
+		if err != nil || got.State != q.want {
+			t.Fatalf("read %+v: %+v %v", q, got, err)
+		}
+		if got.Delivery != nil && (got.Delivery.Members[0].Error != "" || !slices.Equal(got.SessionIDs, []string{"s2"})) {
+			t.Fatalf("stored data %+v", got)
+		}
+	}
+	now = now.Add(inboundReceiptRetention + time.Second)
+	expired, err := fresh.ReadReceipt(root, "city", key, "")
+	if err != nil || expired.State != InboundReceiptUnknown {
+		t.Fatalf("expiry: %+v %v", expired, err)
+	}
+}
+
+func TestInboundAdmissionRetryEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		status InboundDeliveryStatus
+		bytes  int
+		retry  bool
+	}{
+		{InboundDeliveryFailed, 0, true},
+		{InboundDeliveryHeld, 0, true},
+		{InboundDeliveryNoRoute, 0, true},
+		{InboundDeliveryDelivered, 10, false},
+		{InboundDeliveryPending, 10, false},
+		{InboundDeliveryPartial, 3, false},
+	} {
+		t.Run(string(tc.status), func(t *testing.T) {
+			root := t.TempDir()
+			store := NewInboundReceiptStore()
+			msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item"}
+			first, turn, err := store.Admit(root, "city", msg, nil)
+			if err != nil || turn == nil {
+				t.Fatalf("admit: %v", err)
+			}
+			if err := turn.Conclude(InboundDelivery{ReceiptID: first.ReceiptID, Status: tc.status, DeliveredBytes: tc.bytes}); err != nil {
+				t.Fatal(err)
+			}
+			turn.Finish()
+			second, next, err := store.Admit(root, "city", msg, nil)
+			if next != nil {
+				defer next.Finish()
+			}
+			if err != nil || (next != nil) != tc.retry || second.ReceiptID != first.ReceiptID {
+				t.Fatalf("redelivered %+v, retry=%t: %v", second, next != nil, err)
+			}
+		})
+	}
+}
+
+func TestInboundRouteSnapshotTracksMembership(t *testing.T) {
+	s := NewServices(beads.NewMemStore())
+	ref := testConversationRef()
+	caller := testControllerCaller()
+	if _, err := s.Bindings.Bind(t.Context(), caller, BindInput{Conversation: ref, SessionID: "session-one"}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want ...string) {
+		t.Helper()
+		if got := s.InboundSessionIDs(ref, ""); !slices.Equal(got, want) {
+			t.Fatalf("route = %v, want %v", got, want)
+		}
+	}
+	check("session-one")
+	if _, err := HandleInboundNormalized(t.Context(), InboundDeps{Services: s}, ExternalInboundMessage{Conversation: ref, Text: "example", ProviderMessageID: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	check("session-one")
+	if _, err := s.Bindings.Bind(t.Context(), caller, BindInput{Conversation: ref, SessionID: "session-two", Replace: true}); err != nil {
+		t.Fatal(err)
+	}
+	// An in-flight lookup for the old membership cannot resurrect it.
+	s.ObserveInboundSession(ref, "session-one", "session-one")
+	check("session-two")
+	if _, err := s.Bindings.Unbind(t.Context(), caller, UnbindInput{Conversation: &ref}); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
+func TestInboundAdmissionFailsClosed(t *testing.T) {
+	root := t.TempDir() + "/file"
+	if err := os.WriteFile(root, []byte("occupied"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item"}
+	if _, turn, err := NewInboundReceiptStore().Admit(root, "city", msg, nil); err == nil || turn != nil {
+		t.Fatal("accepted without a durable receipt")
+	}
+}

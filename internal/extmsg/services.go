@@ -38,8 +38,12 @@ func newServicesWithSessionDirectory(store beads.Store, sessions session.Address
 	locks := sharedBindingLockPool(store)
 	transcript := newTranscriptService(store, locks)
 	delivery := newDeliveryContextService(store, locks, transcript)
+	routes := &inboundRoutes{}
+	transcript.routes = routes
+	bindings := newBindingServiceWithSessionDirectory(store, sessions, delivery, transcript, locks, opts...)
+	bindings.routes = routes
 	return Services{
-		Bindings:   newBindingServiceWithSessionDirectory(store, sessions, delivery, transcript, locks, opts...),
+		Bindings:   bindings,
 		Delivery:   delivery,
 		Groups:     newGroupServiceWithSessionDirectory(store, sessions, locks, transcript),
 		Transcript: transcript,
