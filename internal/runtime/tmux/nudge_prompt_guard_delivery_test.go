@@ -917,6 +917,214 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 		})
 	})
 
+	// The look before a RE-SEND. The first Enter went out and the pane was not
+	// seen turning busy, so the submit is about to be sent again, and the look
+	// before that second Enter finds a permission prompt: no key is sent. The
+	// first Enter may have taken (the prompt can be the very turn it started),
+	// so a delivery with a retry owner leaves the retry receipt behind and
+	// ends as a pending interaction beside a landed paste whose submit is
+	// unconfirmed: its owner waits for the prompt to be answered instead of
+	// counting a failed attempt. The owner's next delivery settles the receipt
+	// after a look of its own. An empty line is the Enter that took: the
+	// message is acknowledged and never pasted a second time. The unchanged
+	// paste still in the line is submitted by one Enter. Other text in the
+	// line ends the delivery as lost ownership, and that text is neither
+	// cleared nor submitted.
+	for _, tc := range []struct {
+		name string
+		// took: the first Enter submitted the message and the agent went
+		// straight to the prompt, so no busy indicator was ever read.
+		took bool
+		// drawn: the delivery's own reads of the screen see the prompt while
+		// it is up, as on a real pane.
+		drawn bool
+		// typed is text found in the input line once the prompt is answered.
+		typed string
+	}{
+		{name: "the Enter took", took: true},
+		{name: "the Enter took, the prompt drawn over the input line", took: true, drawn: true},
+		{name: "the Enter was lost"},
+		{name: "the Enter was lost, the prompt drawn over the input line", drawn: true},
+		{name: "the Enter took, other text in the line afterwards", took: true, typed: unowned},
+	} {
+		t.Run("first Enter not seen turning the pane busy, prompt up before the re-send, "+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, pane := newKeyRecordingPane(t)
+				if tc.took {
+					pane.afterEnter = func() { pane.busy = false }
+				} else {
+					pane.loseEnter = true
+				}
+				if tc.drawn {
+					pane.lineUnderPrompt = pane.prompt
+				}
+				raised, keys := false, 0
+				tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+					out, err := pane.exec(args)
+					if !raised && pane.enters == 1 {
+						// The first Enter is out: the prompt is on screen from
+						// the next look on, the one before the re-send.
+						raised = true
+						pane.promptFromLook = pane.looks + 1
+						keys = len(pane.keys)
+					}
+					return out, err
+				}}
+				deliver := func() (runtime.NudgeDelivery, error) {
+					return tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+				}
+
+				d, err := deliver()
+				if !raised || !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || d.Submit != runtime.NudgeSubmitUnconfirmed {
+					t.Errorf("raised=%t delivery = %+v, %v, want a landed paste with an unconfirmed submit beside runtime.ErrPendingInteraction", raised, d, err)
+				}
+				if len(pane.keys) != keys || pane.enters != 1 {
+					t.Errorf("keys=%q (had %d) enters=%d, want no key once the prompt is up", pane.keys, keys, pane.enters)
+				}
+				if pane.options[retainedNudgeOption("owner")] == "" || pane.options[nudgeDraftPayloadOption] != runtime.NudgePayloadDigest(guardedNudgeMessage) {
+					t.Errorf("marks after the refusal = %v, want the retry receipt and the paste's marks", pane.options)
+				}
+
+				// The owner's next delivery, the prompt still up and drawn over
+				// the input line.
+				enters := pane.enters
+				pane.lineUnderPrompt, pane.pasted = pane.prompt, false
+				pane.promptFromLook = pane.looks + 1
+				d, err = deliver()
+				if !errors.Is(err, runtime.ErrPendingInteraction) || d.Landed() || pane.pasted || len(pane.keys) != keys || pane.enters != enters {
+					t.Errorf("next delivery with the prompt up = %+v, %v, pasted=%t keys=%q enters=%d, want runtime.ErrPendingInteraction with nothing typed and nothing acknowledged",
+						d, err, pane.pasted, pane.keys, pane.enters)
+				}
+
+				pane.promptFromLook, pane.lineUnderPrompt, pane.loseEnter = 0, "", false // the prompt is answered
+				if tc.typed != "" {
+					pane.draft = tc.typed
+				}
+				d, err = deliver()
+				if pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+					t.Fatalf("delivery with the prompt gone = %+v, %v, pasted=%t submitted=%q, want the message delivered once and never pasted a second time",
+						d, err, pane.pasted, pane.submitted)
+				}
+				switch {
+				case tc.typed != "":
+					if err != nil || d.Submit != runtime.NudgeSubmitOwnershipLost || len(pane.keys) != keys || pane.draft != tc.typed {
+						t.Fatalf("delivery over other text = %+v, %v, keys=%q draft=%q, want lost ownership, no key and the text kept", d, err, pane.keys, pane.draft)
+					}
+				case tc.took:
+					if err != nil || !d.Landed() || d.UnconfirmedSubmitError(t.Name()) != nil || pane.enters != 1 || len(pane.keys) != keys {
+						t.Fatalf("delivery after the Enter that took = %+v, %v, enters=%d keys=%q, want the message acknowledged with no key sent", d, err, pane.enters, pane.keys)
+					}
+				default:
+					if err != nil || !d.Landed() || d.UnconfirmedSubmitError(t.Name()) != nil || pane.enters != 2 {
+						t.Fatalf("delivery after the lost Enter = %+v, %v, enters=%d, want the kept paste submitted by one Enter", d, err, pane.enters)
+					}
+				}
+			})
+		})
+	}
+
+	// The same refused re-send where the look could not read the pane (no
+	// prompt was found). The delivery keeps its ending, an unconfirmed submit
+	// with no error, and leaves the same receipt: if the first Enter took, the
+	// owner's retry does not paste the message a second time.
+	t.Run("first Enter not seen turning the pane busy, the look before the re-send cannot read the pane, the Enter took", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			pane.afterEnter = func() { pane.busy = false }
+			failed, keys := false, 0
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				out, err := pane.exec(args)
+				if !failed && pane.enters == 1 {
+					failed = true
+					pane.lookErr, pane.lookErrFromLook = errors.New("capture-pane: timed out"), pane.looks+1
+					keys = len(pane.keys)
+				}
+				return out, err
+			}}
+			deliver := func() (runtime.NudgeDelivery, error) {
+				return tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			}
+
+			d, err := deliver()
+			if !failed || err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitUnconfirmed || pane.enters != 1 || len(pane.keys) != keys {
+				t.Fatalf("failed=%t delivery = %+v, %v, enters=%d keys=%q, want a landed paste with an unconfirmed submit and no key after the failed look", failed, d, err, pane.enters, pane.keys)
+			}
+			if pane.options[retainedNudgeOption("owner")] == "" {
+				t.Fatalf("marks after the failed look = %v, want the retry receipt", pane.options)
+			}
+
+			pane.lookErr, pane.lookErrFromLook, pane.pasted = nil, 0, false // the pane can be read again
+			d, err = deliver()
+			if err != nil || pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) || pane.enters != 1 || len(pane.keys) != keys {
+				t.Fatalf("retry = %+v, %v, pasted=%t submitted=%q enters=%d keys=%q, want no second paste and no key", d, err, pane.pasted, pane.submitted, pane.enters, pane.keys)
+			}
+		})
+	})
+
+	// The receipt says an emptied line is an Enter that took, so it is left
+	// only when a submit key went out. Here tmux fails the first submit: no
+	// key reached the pane, and the look before the second finds a prompt.
+	// No receipt is recorded and the delivery keeps its ending. The paste is
+	// still in the line, and the retry submits it by one Enter.
+	t.Run("prompt up before the re-send, the first submit never reached the pane: no receipt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			failed := false
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if i := slices.Index(args, "if-shell"); !failed && i >= 0 && strings.HasPrefix(args[i+5], "send-keys") {
+					failed = true
+					pane.promptFromLook = pane.looks + 1
+					return "", errors.New("send-keys: server busy")
+				}
+				return pane.exec(args)
+			}}
+			deliver := func() (runtime.NudgeDelivery, error) {
+				return tm.deliverNudge(t.Name(), guardedNudgeMessage, "owner", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			}
+
+			d, err := deliver()
+			if !failed || err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitUnconfirmed || pane.enters != 0 || len(pane.keys) != 0 {
+				t.Fatalf("failed=%t delivery = %+v, %v, enters=%d keys=%q, want a landed paste with an unconfirmed submit, no error and no key", failed, d, err, pane.enters, pane.keys)
+			}
+			if mark := pane.options[retainedNudgeOption("owner")]; mark != "" {
+				t.Fatalf("a delivery whose submit never went out recorded the receipt %q", mark)
+			}
+
+			pane.promptFromLook, pane.pasted = 0, false // the prompt is answered
+			d, err = deliver()
+			if err != nil || !d.Landed() || pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) || pane.enters != 1 {
+				t.Fatalf("retry = %+v, %v, pasted=%t submitted=%q enters=%d, want the kept paste submitted by one Enter", d, err, pane.pasted, pane.submitted, pane.enters)
+			}
+		})
+	})
+
+	// A one-shot delivery has no retry owner to read a receipt: its refused
+	// re-send keeps the ending it had, an unconfirmed submit with no error and
+	// no mark.
+	t.Run("first Enter not seen turning the pane busy, prompt up before the re-send, a delivery with no retry owner keeps its ending", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			pane.loseEnter = true
+			raised := false
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				out, err := pane.exec(args)
+				if !raised && pane.enters == 1 {
+					raised = true
+					pane.promptFromLook = pane.looks + 1
+				}
+				return out, err
+			}}
+
+			d, err := deliverGuarded(t, tm, pane.promptGuardedPane)
+			if !raised || err != nil || !d.Landed() || d.Submit != runtime.NudgeSubmitUnconfirmed || pane.enters != 1 {
+				t.Fatalf("raised=%t delivery = %+v, %v, enters=%d, want a landed paste with an unconfirmed submit, no error and one Enter", raised, d, err, pane.enters)
+			}
+			if mark := pane.options[retainedNudgeOption("")]; mark != "" {
+				t.Fatalf("a one-shot delivery recorded a retained mark %q", mark)
+			}
+		})
+	})
+
 	// A retained paste hands its recovery to the next delivery at once,
 	// without the age an unproven paste must reach. The Enter that submits it
 	// is the recovery's, so it gets the same look: with the prompt up before

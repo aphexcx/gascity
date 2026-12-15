@@ -1379,7 +1379,12 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 			// recheck of a paste that stayed in the line), the text is in
 			// the input line under retryID: the queued nudge keeps that
 			// identity, like the other queue paths here, so its delivery
-			// finds its own paste and sends the submit only.
+			// finds its own paste and sends the submit only. When it came
+			// after an Enter that may have taken (the look before a re-send,
+			// or the recheck of a paste a redraw hid), the runtime left a
+			// retry receipt under retryID, and the queued delivery under
+			// that identity acknowledges an emptied line instead of pasting
+			// a second copy.
 			return refuseOrQueueNudgeBehindPendingInteraction(target, store, sp, message, mode, jsonOutput, err.Error(), result.Landed(), retryID, stdout, stderr)
 		}
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
@@ -1461,15 +1466,18 @@ func describeWorkerPendingInteraction(pending *worker.PendingInteraction) string
 // is waiting on a permission prompt: wait-idle queues it for delivery after
 // the prompt is answered; immediate fails with an explanation.
 //
-// pasted says the live attempt's text reached the input line and is still
-// there: the runtime found the prompt before the first Enter, or before the
-// one Enter its recheck of a paste that stayed in the line may send, and sent
-// no key after that. deliveryID is that attempt's delivery
+// pasted says the live attempt's text reached the input line: the runtime
+// found the prompt before the first Enter, or before a later key of the
+// delivery (a re-send, or the one Enter of its recheck), and sent no key
+// after that. deliveryID is that attempt's delivery
 // identity, or empty when none was made: a wait-idle nudge is queued under it,
 // because a queued nudge with a fresh identity would be held behind the paste
 // as another owner's and delivered a second time once that paste was
-// recovered. An immediate nudge whose text was pasted says so: a caller told
-// that nothing was typed would send the message again.
+// recovered, or would paste a second copy where an Enter of the live attempt
+// had taken. An immediate nudge whose text was pasted says so: a caller told
+// that nothing was typed would send the message again. It has no delivery
+// identity, so the runtime ends it this way only with its text still in the
+// input line: unsent, or read there after its Enters.
 func refuseOrQueueNudgeBehindPendingInteraction(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, what string, pasted bool, deliveryID string, stdout, stderr io.Writer) int {
 	if mode == nudgeDeliveryWaitIdle {
 		// An empty deliveryID queues under a fresh identity.
@@ -3740,7 +3748,10 @@ func isNudgeDraftHold(cause error) bool {
 // in the session's input line: its live attempt pasted the text, and a look
 // for a permission prompt (#2892) then refused the Enter. The queue's delivery
 // has to find that paste and send the submit only, which it does when it asks
-// for the same text under the identity the text was pasted under.
+// for the same text under the identity the text was pasted under. Where the
+// look refused a later key, after an Enter that may have taken, the runtime
+// holds a retry receipt under that identity, and the same delivery settles it:
+// an emptied line is acknowledged, never pasted again.
 //
 // The mark is the stamp a claim puts on an item before its delivery
 // (nudgequeue.ClaimDueBatch): the live attempt was this nudge's first one. The

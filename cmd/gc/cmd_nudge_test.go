@@ -8396,12 +8396,27 @@ type pasteThenPromptFake struct {
 	// text the runtime was asked to paste.
 	deliveryIDs []string
 	texts       []string
+	// submit, when set, is the submit evidence reported beside the refusal
+	// in place of not submitted.
+	submit runtime.NudgeSubmit
 }
+
+// pastedBehindPromptSubmits are the submit verdicts the tmux runtime reports
+// beside a pending interaction once a delivery with a retry identity has
+// pasted: not submitted when the prompt came up before the first Enter or the
+// paste was read still in the line, unconfirmed when it came up after an Enter
+// that may have taken (the runtime then holds a retry receipt under the
+// delivery's identity).
+var pastedBehindPromptSubmits = []runtime.NudgeSubmit{runtime.NudgeSubmitNotSubmitted, runtime.NudgeSubmitUnconfirmed}
 
 func (p *pasteThenPromptFake) NudgeNowDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
 	p.deliveryIDs = append(p.deliveryIDs, runtime.NudgeIdentity(content))
 	p.texts = append(p.texts, runtime.FlattenText(content))
-	return runtime.NudgeDelivery{Delivered: true, Bytes: len(runtime.FlattenText(content)), Submit: runtime.NudgeSubmitNotSubmitted},
+	submit := runtime.NudgeSubmitNotSubmitted
+	if p.submit != "" {
+		submit = p.submit
+	}
+	return runtime.NudgeDelivery{Delivered: true, Bytes: len(runtime.FlattenText(content)), Submit: submit},
 		fmt.Errorf("%w: session %q is waiting on a permission prompt (Bash: date, request tmux-abc123); answer it with respond (approve or deny) before sending text", runtime.ErrPendingInteraction, name)
 }
 
@@ -8435,9 +8450,20 @@ func pasteThenPromptSession(t *testing.T) (*pasteThenPromptFake, nudgeTarget) {
 // text is in the input line under the live attempt's delivery identity. The
 // queued nudge must carry that identity. Under a fresh one its delivery would
 // be held behind the paste as another owner's, and the message would be
-// delivered a second time once that paste was recovered.
+// delivered a second time once that paste was recovered. The same holds when
+// the refusal came after an Enter that may have taken: the retry receipt the
+// runtime left is read under that identity alone.
 func TestDeliverSessionNudgeWaitIdleQueuesAPastedNudgeUnderItsDeliveryID(t *testing.T) {
+	for _, submit := range pastedBehindPromptSubmits {
+		t.Run("submit "+string(submit), func(t *testing.T) {
+			waitIdleQueuesAPastedNudgeUnderItsDeliveryID(t, submit)
+		})
+	}
+}
+
+func waitIdleQueuesAPastedNudgeUnderItsDeliveryID(t *testing.T, submit runtime.NudgeSubmit) {
 	sp, target := pasteThenPromptSession(t)
+	sp.submit = submit
 	prev := startNudgePoller
 	startNudgePoller = func(string, string, string) error { return nil }
 	t.Cleanup(func() { startNudgePoller = prev })
@@ -8829,9 +8855,19 @@ func TestDeliverSessionNudgeImmediateSaysThePastedTextIsInTheInputLine(t *testin
 // its recheck of a paste that stayed in the line finds one. The claim is
 // released until the retry delay has passed and no attempt is counted, however
 // often the prompt is met: a nudge that only waits for an answer never reaches
-// the dead letter.
+// the dead letter. The submit verdict beside the refusal does not change
+// that: unconfirmed, after an Enter that may have taken, waits the same way.
 func TestTryDeliverQueuedNudgesByPollerWaitsForThePromptOverAPastedNudge(t *testing.T) {
+	for _, submit := range pastedBehindPromptSubmits {
+		t.Run("submit "+string(submit), func(t *testing.T) {
+			pollerWaitsForThePromptOverAPastedNudge(t, submit)
+		})
+	}
+}
+
+func pollerWaitsForThePromptOverAPastedNudge(t *testing.T, submit runtime.NudgeSubmit) {
 	sp, target := pasteThenPromptSession(t)
+	sp.submit = submit
 	item := newQueuedNudgeWithOptions("worker", "review the deploy logs", "session", time.Now().Add(-time.Minute), queuedNudgeOptionsFromTarget(target))
 	if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
 		t.Fatalf("enqueueQueuedNudge: %v", err)

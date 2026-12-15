@@ -3415,6 +3415,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// without a table entry has. Adding a multi-key entry for a family that is
 	// not submit-verify eligible would need that gap closed first.
 	requireDetached := resumeDraft
+	// ownSubmitKeySent says a submit key of this delivery went out to its own
+	// paste. A look that let a submit through does not say so: the send after
+	// it can fail.
+	ownSubmitKeySent := false
 	sendSubmitKeys := func() error {
 		if verifySubmit && t.cfg.NudgeReservationInvalidated != nil {
 			if _, _, err := t.nudgeDraftIdentity(session, target, runtime.NudgePayloadDigest(message)); err != nil {
@@ -3425,7 +3429,8 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			if ownershipLost {
 				return ErrNudgeDraftDeferred
 			}
-			_, err := t.sendNudgeDraftSubmitSequence(target, message, submitKeys, requireDetached)
+			sent, err := t.sendNudgeDraftSubmitSequence(target, message, submitKeys, requireDetached)
+			ownSubmitKeySent = ownSubmitKeySent || sent
 			ownershipLost = errors.Is(err, ErrNudgeDraftDeferred)
 			return err
 		}
@@ -3440,12 +3445,43 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// retry finds the owned draft and sends the submit only. Before a
 	// re-send, the first submit may already have delivered the message, so
 	// the re-sends stop and the submit is reported unconfirmed.
+	//
+	// A retry owner whose submit key went out gets the retry receipt here (the
+	// retained mark, as the recheck below records it): without it, a retry
+	// after a submit that took finds an empty line and pastes the message a
+	// second time. Recording it reads nothing from the line and sends no key.
+	// With the receipt in, a prompt the look found stands beside the evidence
+	// as it does before the first submit: the caller waits for the prompt to
+	// be answered instead of counting a failed attempt, and the delivery's
+	// closing read is not taken under the prompt, where it could retire the
+	// paste's mark that the receipt is read against. The owner's next delivery
+	// settles the receipt after a look of its own (recoveredNudgeStatus): an
+	// empty line acknowledges the message, the unchanged paste gets one Enter,
+	// other text ends as lost ownership with that text kept.
+	//
+	// The other refused re-sends keep their ending, unconfirmed with no error:
+	// a delivery that can hold no receipt (no retry owner, a client attached,
+	// the paste's marks changed, no recorded rendering), and a look that could
+	// not read the pane.
 	lookRefused := func(err error) (runtime.NudgeDelivery, error) {
 		if prompt.submitsSent == 0 {
 			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, err
 		}
-		log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; submit not re-sent: %v", target, runtime.NudgePayloadDigest(message), err)
-		return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitUnconfirmed}, nil
+		digest := runtime.NudgePayloadDigest(message)
+		unconfirmed := runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitUnconfirmed}
+		receipt := false
+		if ownSubmitKeySent && deliveryID != "" && guardOwnedDraft && waitForRender && renderingRecorded && !ownershipLost && !t.cfg.DisableOpaquePasteRecovery {
+			recorded, markErr := t.recordRetainedPaste(target, digest, deliveryID, rendering.draft, nil)
+			if markErr != nil {
+				log.Printf("tmux nudge: recording the retry receipt for %q after a refused re-send: %v", target, markErr)
+			}
+			receipt = recorded
+		}
+		log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; submit not re-sent, retry receipt recorded=%t: %v", target, digest, receipt, err)
+		if receipt && errors.Is(err, runtime.ErrPendingInteraction) {
+			return unconfirmed, err
+		}
+		return unconfirmed, nil
 	}
 	wake := func() { t.WakePaneIfDetached(session) }
 	// From here on the paste is in the pane, whatever happens to the submit

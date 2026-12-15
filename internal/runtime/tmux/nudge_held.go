@@ -137,29 +137,12 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 // reads only after a look of its own (recoveredNudgeStatus).
 func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix string, hidden bool, look func() error) (runtime.NudgeSubmit, error) {
 	digest := runtime.NudgePayloadDigest(message)
-	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
-	if err != nil {
-		return "", fmt.Errorf("reading retained paste shape: %w", err)
+	var lookBeforeMark func() error
+	if !hidden {
+		lookBeforeMark = look
 	}
-	shape = strings.TrimSpace(shape)
-	if _, owned := ownedPasteShape(digest, shape, draft); !owned || strings.HasSuffix(shape, ":") {
-		return "", nil
-	}
-	if look != nil && !hidden {
-		if err := look(); err != nil {
-			return "", err
-		}
-	}
-	pane := exactPaneTarget(target)
-	mark := shellquote.Join([]string{"set-option", "-p", "-t", pane, retainedNudgeOption(id), shape})
-	condition := fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s:%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}}",
-		nudgeDraftShapeOption, shape, nudgeDraftIdentityOption, digest, id, nudgeDraftPayloadOption, digest)
-	out, err := t.run("if-shell", "-F", "-t", pane, condition, mark, "display-message -p draft-ownership-changed")
-	if err != nil {
-		return "", fmt.Errorf("recording retained paste: %w", err)
-	}
-	if strings.TrimSpace(out) != "" {
-		return "", nil
+	if recorded, err := t.recordRetainedPaste(target, digest, id, draft, lookBeforeMark); err != nil || !recorded {
+		return "", err
 	}
 	if look != nil && hidden {
 		// The receipt is in. A prompt that is already up ends the recheck
@@ -212,6 +195,40 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 		return runtime.NudgeSubmitConfirmed, nil
 	}
 	return runtime.NudgeSubmitUnverified, nil
+}
+
+// recordRetainedPaste records the retained mark of the paste whose recorded
+// rendering is draft, under the retry identity id. It reports whether the mark
+// is in. It is not when the pane's recorded shape is not that rendering of this
+// payload, or when the paste's shape, retry owner or payload mark changed or a
+// client is attached: the mark is set by one tmux command that checks all four.
+//
+// It reads nothing from the input line and sends no key. look, when set, is
+// taken once the shape is known to be the paste's and before the mark; its
+// refusal is returned as it is and records nothing.
+func (t *Tmux) recordRetainedPaste(target, digest, id, draft string, look func() error) (bool, error) {
+	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
+	if err != nil {
+		return false, fmt.Errorf("reading retained paste shape: %w", err)
+	}
+	shape = strings.TrimSpace(shape)
+	if _, owned := ownedPasteShape(digest, shape, draft); !owned || strings.HasSuffix(shape, ":") {
+		return false, nil
+	}
+	if look != nil {
+		if err := look(); err != nil {
+			return false, err
+		}
+	}
+	pane := exactPaneTarget(target)
+	mark := shellquote.Join([]string{"set-option", "-p", "-t", pane, retainedNudgeOption(id), shape})
+	condition := fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s:%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}}",
+		nudgeDraftShapeOption, shape, nudgeDraftIdentityOption, digest, id, nudgeDraftPayloadOption, digest)
+	out, err := t.run("if-shell", "-F", "-t", pane, condition, mark, "display-message -p draft-ownership-changed")
+	if err != nil {
+		return false, fmt.Errorf("recording retained paste: %w", err)
+	}
+	return strings.TrimSpace(out) == "", nil
 }
 
 func (t *Tmux) observeOwnedPaste(target, digest, draft string, read func(string) composerReading) (paneSubmitObservation, error) {
