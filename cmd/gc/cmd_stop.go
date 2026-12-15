@@ -1120,6 +1120,13 @@ func doStopWithoutSuccessAt(cityPath string, sessionNames []string, sp runtime.P
 		case err == nil && alive:
 			running = append(running, sn)
 			continue
+		case err != nil && errors.Is(err, beads.ErrNotFound):
+			// The runtime names a session bead that no longer exists. That is
+			// an answer, not a failed observation: there is no record left to
+			// observe the session through. It is stopped below when the
+			// runtime inventory witnessed it, and the check for surviving
+			// sessions after the stop judges it by the runtime's own
+			// ownership record.
 		case err != nil && !errors.Is(err, session.ErrSessionNotFound):
 			// The session's own observation failed, so it is unknown, not
 			// absent. Report it against its name and withhold success; it is
