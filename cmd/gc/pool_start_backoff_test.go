@@ -139,12 +139,16 @@ func (h *poolStartBackoffHarness) pendingSessionBead() beads.Bead {
 // means the provider start succeeds. Returns the reconciler's stderr.
 func (h *poolStartBackoffHarness) tick(startErr error, policy *workStartFailurePolicy) string {
 	h.t.Helper()
+	return h.tickSession(h.pendingSessionBead(), startErr, policy)
+}
+
+func (h *poolStartBackoffHarness) tickSession(session beads.Bead, startErr error, policy *workStartFailurePolicy) string {
+	h.t.Helper()
 	if startErr != nil {
 		h.sp.StartErrors["sky"] = startErr
 	} else {
 		delete(h.sp.StartErrors, "sky")
 	}
-	session := h.pendingSessionBead()
 	var stdout, stderr bytes.Buffer
 	cfgNames := configuredSessionNames(h.cfg, "", h.store)
 	opts := []startExecutionOption{
@@ -190,6 +194,94 @@ func (h *poolStartBackoffHarness) parkMails() []mail.Message {
 const preStartFailureText = "pre_start[0]: setup command failed\nfatal: two branches match gp-fh5f\n"
 
 var errPreStart = fmt.Errorf("%s", preStartFailureText) //nolint:staticcheck // ST1005: the runner's error carries the tail verbatim, trailing newline included
+
+func TestPoolStartBackoff_PendingAcrossCreatesAndWakes(t *testing.T) {
+	h := newPoolStartBackoffHarness(t, nil)
+	first := h.clk.Now()
+	pending := errors.New("pre_start[0]: exit status 75")
+	front := sessionFrontDoor(h.store)
+	var wakeID string
+	// The same slot can be retried as a fresh create or a wake of an existing
+	// session. Reuse the wake row so any accrued attempts survive across ticks.
+	tick := func(create bool, wantFailures, wantEpisode, wantWakes int) {
+		t.Helper()
+		var row beads.Bead
+		if create {
+			row = h.pendingSessionBead()
+		} else {
+			if wakeID == "" {
+				wakeID = h.pendingSessionBead().ID
+				if err := h.store.Update(wakeID, beads.UpdateOpts{Metadata: map[string]string{
+					"pending_create_claim": "", "state": "asleep",
+					"creation_complete_at": first.Add(-time.Hour).Format(time.RFC3339),
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var err error
+			if row, err = h.store.Get(wakeID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := h.sp.CountCalls("Start", "sky")
+		stderr := h.tickSession(row, pending, h.policy)
+		if h.sp.CountCalls("Start", "sky") != before+1 {
+			t.Fatalf("at %v: missing start (create=%t): %s", h.clk.Now().Sub(first), create, stderr)
+		}
+		if got := metadataInt(h.meta(beadmeta.StartFailuresMetadataKey)); got != wantFailures {
+			t.Fatalf("at %v: gc.start_failures = %d, want %d", h.clk.Now().Sub(first), got, wantFailures)
+		}
+		episode, err := front.LoadStartupHealthEpisode("sky")
+		if err != nil || episode.ConsecutiveCount != wantEpisode || !episode.QuarantinedUntil.IsZero() {
+			t.Fatalf("at %v: episode = %+v, %v, want %d failures without quarantine", h.clk.Now().Sub(first), episode, err, wantEpisode)
+		}
+		after, err := h.store.Get(row.ID)
+		if err != nil || (after.Status == "closed") != create {
+			t.Fatalf("create=%t: session status = %q, %v", create, after.Status, err)
+		}
+		if wakeID != "" {
+			wake, err := h.store.Get(wakeID)
+			if err != nil || metadataInt(wake.Metadata["wake_attempts"]) != wantWakes || wake.Metadata["quarantined_until"] != "" {
+				t.Fatalf("at %v: wake attempts = %q, quarantine = %q, %v, want %d without quarantine",
+					h.clk.Now().Sub(first), wake.Metadata["wake_attempts"], wake.Metadata["quarantined_until"], err, wantWakes)
+			}
+		}
+	}
+	for i, step := range []struct{ at, delay int }{
+		{0, 15},
+		{15, 15},
+		{30, 15},
+		{50, 25},
+		{80, 40},
+		{120, 60},
+		{180, 60},
+		{300, 60},
+		{480, 60},
+		{720, 60},
+		{1080, 60},
+		{1500, 60},
+	} {
+		h.clk.Time = first.Add(time.Duration(step.at) * time.Second)
+		tick(i%2 == 0, 0, 0, 0)
+		if got := h.meta("gc.start_pending_since"); got != first.Format(time.RFC3339) {
+			t.Fatalf("tick %d: pending stamp = %q, want %v", i, got, first)
+		}
+		want := h.clk.Now().Add(time.Duration(step.delay) * time.Second)
+		if reason, until, held := workStartDeferral(h.workBead(), h.clk.Now()); !held || reason != TraceReasonStartBackoff || !until.Equal(want) {
+			t.Fatalf("tick %d: deferral = %s until %v, want backoff until %v", i, reason, until, want)
+		}
+	}
+	// At exactly 30 minutes, charge the work and the appropriate session
+	// counter on each attempt. The fifth charge moves the count to the park.
+	h.clk.Time = first.Add(30 * time.Minute)
+	for n := 1; n <= 5; n++ {
+		tick(n%2 == 1, n%5, (n+1)/2, n/2)
+		h.clk.Time = h.clk.Now().Add(startFailureBackoff(n))
+	}
+	if h.meta(beadmeta.ParkFailuresMetadataKey) != "5" || h.meta(beadmeta.ParkedAtMetadataKey) == "" || len(h.parkMails()) != 1 {
+		t.Fatal("expected one park after five charges")
+	}
+}
 
 // TestPoolStartBackoff_ConsecutiveFailuresBackOffOnTheWorkBead is test (a):
 // the counter and the backoff deadline live on the WORK bead and the gaps
