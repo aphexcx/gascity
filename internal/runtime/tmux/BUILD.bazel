@@ -85,6 +85,8 @@ go_test(
         "nudge_draft_test.go",
         "nudge_held_test.go",
         "nudge_hook_phase_test.go",
+        "nudge_late_render_test.go",
+        "nudge_late_turn_test.go",
         "nudge_lone_placeholder_test.go",
         "nudge_owned_paste_tail_test.go",
         "nudge_poke_hidden_test.go",

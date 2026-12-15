@@ -309,7 +309,7 @@ func (p *Provider) Interrupt(name string) error {
 		}
 		return nil
 	}
-	err := p.tm.SendKeysRaw(name, "C-c")
+	err := p.tm.sendForeignKey(name, "C-c")
 	if err != nil && (errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer)) {
 		return nil
 	}
@@ -938,7 +938,7 @@ func (p *Provider) SendKeys(name string, keys ...string) error {
 		return nil
 	}
 	for _, k := range keys {
-		err := p.tm.SendKeysRaw(name, k)
+		err := p.tm.sendForeignKey(name, k)
 		if err != nil && (errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer)) {
 			return nil // best-effort
 		}
