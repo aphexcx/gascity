@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/api/genclient"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -166,6 +167,18 @@ func contractSessionsFamily(t *testing.T, h *contractHarness) {
 	woke, err := c.PostV0CityByCityNameSessionByIdWakeWithResponse(ctx, city, sess.Id,
 		&genclient.PostV0CityByCityNameSessionByIdWakeParams{XGCRequest: contractCSRF})
 	expectStatus(t, "wake session", woke, err, http.StatusOK)
+	// Wake records the request and returns. Where a controller runs the
+	// city, its reconciler starts the runtime afterwards: on the tick the
+	// wake pokes or, for a session stopped soon after its last start, on a
+	// later tick, at the latest the next patrol. Stop and kill act on a live
+	// runtime, so wait on the read path until the session runs again. The
+	// bound allows one patrol interval (the harness city keeps the default)
+	// on top of contractWait.
+	wakeBound := contractWait + (&config.DaemonConfig{}).PatrolIntervalDuration()
+	h.backoffWithin(t, "woken session to run again", wakeBound, func() (bool, string) {
+		got := h.getSession(t, sess.Id)
+		return got.Running && h.sp.IsRunning(got.SessionName), "state=" + got.State
+	})
 	stopped, err := c.PostV0CityByCityNameSessionByIdStopWithResponse(ctx, city, sess.Id,
 		&genclient.PostV0CityByCityNameSessionByIdStopParams{XGCRequest: contractCSRF})
 	expectStatus(t, "stop session", stopped, err, http.StatusOK)

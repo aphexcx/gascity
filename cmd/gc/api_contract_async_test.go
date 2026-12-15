@@ -94,8 +94,11 @@ var contractAsyncCases = []contractAsyncCase{
 		operationID: "post-v0-city",
 		terminal:    "explicit refusal: a single-city controller mux has no city initializer, so create answers the documented 501 (the supervisor path is owned by TestGCLiveContract_BeadsAndEvents)",
 		run: func(t *testing.T, h *contractHarness) {
+			// The create body must name a provider: without one the request
+			// is refused 422 at validation and never reaches the refusal
+			// this row is about.
 			resp, err := h.client.PostV0CityWithResponse(h.ctx, &genclient.PostV0CityParams{XGCRequest: contractCSRF},
-				genclient.PostV0CityJSONRequestBody{Dir: filepath.Join(t.TempDir(), "new-city")})
+				genclient.PostV0CityJSONRequestBody{Dir: filepath.Join(t.TempDir(), "new-city"), Provider: "claude"})
 			expectStatus(t, "create city", resp, err, http.StatusNotImplemented)
 		},
 	},

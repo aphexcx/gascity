@@ -387,7 +387,14 @@ func (h *contractHarness) readAfterWrite(t *testing.T, what string, check func()
 // passes or contractWait expires, failing with the last observed state.
 func (h *contractHarness) backoff(t *testing.T, what string, check func() (bool, string)) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(h.ctx, contractWait)
+	h.backoffWithin(t, what, contractWait, check)
+}
+
+// backoffWithin is backoff with a caller-chosen bound, for a fact that
+// arrives on the controller's own schedule rather than within contractWait.
+func (h *contractHarness) backoffWithin(t *testing.T, what string, limit time.Duration, check func() (bool, string)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(h.ctx, limit)
 	defer cancel()
 	delay := 5 * time.Millisecond
 	timer := time.NewTimer(0)

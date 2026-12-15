@@ -60,6 +60,24 @@ func contractExtmsgFamily(t *testing.T, h *contractHarness) {
 			Text:              "hello from the contract suite",
 		}})
 	expectStatus(t, "inbound message", inbound, err, http.StatusOK)
+	// The inbound response names the receipt of its delivery, and the receipt
+	// stays queryable afterwards: under the same id it reads back pending or
+	// concluded, and an id nobody issued reads back the definite state
+	// unknown, which is a 200 and never a 404.
+	delivery := mustJSON(t, "inbound message", inbound.JSON200, inbound).Delivery
+	if delivery == nil || delivery.ReceiptId == "" {
+		t.Fatalf("inbound response names no delivery receipt: %s", contractBody(inbound))
+	}
+	receipt, err := c.GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse(ctx, city, delivery.ReceiptId)
+	expectStatus(t, "inbound receipt", receipt, err, http.StatusOK)
+	if r := mustJSON(t, "inbound receipt", receipt.JSON200, receipt); r.ReceiptId != delivery.ReceiptId || r.State == genclient.InboundReceiptStatusStateUnknown {
+		t.Fatalf("receipt %s reads back %s", delivery.ReceiptId, contractBody(receipt))
+	}
+	noReceipt, err := c.GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse(ctx, city, "no-such-receipt")
+	expectStatus(t, "unknown inbound receipt", noReceipt, err, http.StatusOK)
+	if r := mustJSON(t, "unknown inbound receipt", noReceipt.JSON200, noReceipt); r.State != genclient.InboundReceiptStatusStateUnknown {
+		t.Fatalf("receipt nobody issued reads back %s, want state unknown", contractBody(noReceipt))
+	}
 	transcript, err := c.GetV0CityByCityNameExtmsgTranscriptWithResponse(ctx, city, &genclient.GetV0CityByCityNameExtmsgTranscriptParams{
 		Provider: ptr(conv.Provider), AccountId: ptr(conv.AccountId), ScopeId: ptr(conv.ScopeId), ConversationId: ptr(conv.ConversationId), Kind: ptr(string(conv.Kind)),
 	})
