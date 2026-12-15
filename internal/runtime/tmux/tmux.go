@@ -3408,9 +3408,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 			proof := proveNudgeSubmit(resend, wake, observe, time.Sleep)
 			// A busy transition can be a redraw that temporarily hides the
-			// composer. Recheck that apparent confirmation under the paste
-			// guard. An already busy pane has no such transition to verify.
-			if proof == nudgeSubmitStillInLine || (submitted && proof == nudgeSubmitUnreadable) {
+			// composer. Only a retry owner can use a retained receipt to
+			// resolve that ambiguity without risking another paste.
+			recheckBusy := submitted && deliveryID != "" && proof == nudgeSubmitUnreadable
+			if proof == nudgeSubmitStillInLine || recheckBusy {
 				submitted = false
 				if !t.cfg.DisableOpaquePasteRecovery && !ownershipLost && rendering.draft == recordedDraft {
 					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix)
