@@ -18,8 +18,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/gastownhall/gascity/internal/execgrace"
 )
 
 // ErrSessionExists reports that the runtime already has a live session with the
@@ -38,14 +36,12 @@ var ErrPreStartPending = errors.New("pre_start still preparing")
 // PreStartPendingExit is EX_TEMPFAIL, the pre_start request to retry later.
 const PreStartPendingExit = 75
 
-// PreStartCommandError classifies a local pre_start error after the setup
-// runner has attached any cancellation cause. A shell trap can exit 75 while
-// unwinding a deadline. Only an unforced exit requests another attempt.
+// PreStartCommandError classifies a local pre_start error after the provider
+// has ruled out its own timeouts. A shell trap can exit 75 on cancellation.
 func PreStartCommandError(ctx context.Context, err error) error {
 	var exit *exec.ExitError
 	if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == PreStartPendingExit &&
-		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) &&
-		!errors.Is(err, execgrace.ErrIdle) && !errors.Is(err, execgrace.ErrCeiling) {
+		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 		return fmt.Errorf("%w: %w", ErrPreStartPending, err)
 	}
 	return err

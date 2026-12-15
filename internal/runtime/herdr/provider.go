@@ -463,7 +463,9 @@ func (p *Provider) runPreStart(ctx context.Context, cfg runtime.Config) error {
 	diagnostics := &lanectx.PreStartDiagnostics{}
 	for i, cmd := range cfg.PreStart {
 		if err := p.runSetupCommand(ctx, cmd, cfg.Env, diagnostics); err != nil {
-			err = runtime.PreStartCommandError(ctx, err)
+			if !errors.Is(err, execgrace.ErrIdle) && !errors.Is(err, execgrace.ErrCeiling) {
+				err = runtime.PreStartCommandError(ctx, err)
+			}
 			return errors.Join(fmt.Errorf("pre_start[%d]: %w", i, err), diagnostics.Flush(cfg.Env, false))
 		}
 	}
