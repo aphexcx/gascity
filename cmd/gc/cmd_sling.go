@@ -1762,8 +1762,10 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store beads.Stor
 				item, _ = failedQueuedNudge(item, nudgeErr, time.Now())
 			}
 			if result.Landed() && errors.Is(nudgeErr, runtime.ErrPendingInteraction) {
-				// The nudge's text is in the input line under item.ID, and a
-				// permission prompt refused its Enter: it is queued below.
+				// The nudge's text was pasted under item.ID, and a permission
+				// prompt refused an Enter of its delivery: it is queued below.
+				// It is still in the input line, or an earlier Enter took it
+				// and the runtime holds a retry receipt under item.ID.
 				item = queuedAfterLivePaste(item, time.Now())
 			}
 			if nudgeErr == nil && result.Landed() {
