@@ -141,6 +141,14 @@ func sessionToResponse(info session.Info, cfg *config.City) sessionResponse {
 // "no persisted bead found" — the same case the pre-S2 path handled with a nil
 // bead — and the reason and metadata-derived fields are omitted.
 func sessionResponseWithReason(info session.Info, pr session.PersistedResponse, cfg *config.City, sp runtime.Provider, hasDeferredQueue bool) sessionResponse {
+	var isRunning func(string) bool
+	if sp != nil {
+		isRunning = sp.IsRunning
+	}
+	return sessionResponseWithReasonAndLiveness(info, pr, cfg, isRunning, hasDeferredQueue)
+}
+
+func sessionResponseWithReasonAndLiveness(info session.Info, pr session.PersistedResponse, cfg *config.City, isRunning func(string) bool, hasDeferredQueue bool) sessionResponse {
 	r := sessionToResponse(info, cfg)
 	hasPersisted := pr.Status != "" || pr.Metadata != nil
 	// Expose effective options: provider EffectiveDefaults merged with
@@ -179,10 +187,6 @@ func sessionResponseWithReason(info session.Info, pr session.PersistedResponse, 
 	}
 	if !hasPersisted || info.Closed {
 		return r
-	}
-	var isRunning func(string) bool
-	if sp != nil {
-		isRunning = sp.IsRunning
 	}
 	r.Reason = session.LifecycleDisplayReasonWithLiveness(pr.Status, pr.Metadata, time.Now().UTC(), info.SessionName, isRunning)
 	r.ConfiguredNamedSession = strings.TrimSpace(pr.Metadata[apiNamedSessionMetadataKey]) == "true"
@@ -244,17 +248,19 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	stateFilter := q.Get("state")
 	templateFilter := q.Get("template")
+	aliasFilter := q.Get("alias")
 	wantPeek := q.Get("peek") == "true"
+	bare := q.Get("bare") == "true"
 
 	listings, partialErrors, err := sessionReadModelListings(session.NewStore(store))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	sessions, responseByID := filterEnrichReadModel(mgr, listings, stateFilter, templateFilter)
+	sessions, responseByID := filterReadModel(listings, stateFilter, templateFilter, aliasFilter)
 
 	// Resolve the legacy offset page before runtime/transcript enrichment so
-	// off-page sessions do not perform filesystem discovery on every list poll.
+	// off-page sessions never run runtime probes or filesystem discovery.
 	pp := parsePagination(r, maxPaginationLimit)
 	rowIdx := make([]int, len(sessions))
 	for i := range rowIdx {
@@ -279,13 +285,7 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 	for i, row := range pageIdx {
 		pageSessions[i] = sessions[row]
 	}
-	keyedTranscriptPaths := session.ResolveKeyedTranscriptPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
-	items := make([]sessionResponse, len(pageSessions))
-	hasDeferredQueue := strings.TrimSpace(s.state.CityPath()) != ""
-	for i, sess := range pageSessions {
-		items[i] = sessionResponseWithReason(sess, responseByID[sess.ID], cfg, s.state.SessionProvider(), hasDeferredQueue)
-		s.enrichSessionResponseWithKeyedPaths(&items[i], sess, cfg, s.runtimeSessionResponseHandle(sess), wantPeek, false, false, 0, keyedTranscriptPaths)
-	}
+	items := s.buildSessionListPageResponses(mgr, cfg, pageSessions, responseByID, wantPeek, bare)
 
 	if !pp.IsPaging {
 		writeJSON(w, http.StatusOK, listResponse{

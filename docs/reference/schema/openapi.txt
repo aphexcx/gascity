@@ -49189,12 +49189,32 @@
             }
           },
           {
+            "description": "Filter by session alias.",
+            "explode": false,
+            "in": "query",
+            "name": "alias",
+            "schema": {
+              "description": "Filter by session alias.",
+              "type": "string"
+            }
+          },
+          {
             "description": "Include last output preview.",
             "explode": false,
             "in": "query",
             "name": "peek",
             "schema": {
               "description": "Include last output preview.",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Return persisted read-model fields only, skipping runtime probes, active-bead lookups, peek, and transcript enrichment.",
+            "explode": false,
+            "in": "query",
+            "name": "bare",
+            "schema": {
+              "description": "Return persisted read-model fields only, skipping runtime probes, active-bead lookups, peek, and transcript enrichment.",
               "type": "boolean"
             }
           }

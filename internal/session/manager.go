@@ -2168,6 +2168,28 @@ func (m *Manager) PersistedStore() *Store {
 	return NewStore(beads.SessionStore{Store: m.store})
 }
 
+// FilterInfos filters a pre-loaded persisted Info feed by state, template, and
+// optional alias without applying the live runtime overlay. Callers that
+// paginate before enriching call FilterInfos, resolve the page, and pass only
+// the page rows to Manager.EnrichInfos.
+func FilterInfos(infos []Info, stateFilter, templateFilter, aliasFilter string) []Info {
+	aliasFilter = strings.TrimSpace(aliasFilter)
+	result := make([]Info, 0, len(infos))
+	for _, info := range infos {
+		if !IsSessionBeadOrRepairableInfo(info) {
+			continue
+		}
+		if !sessionMatchesFiltersInfo(info, stateFilter, templateFilter) {
+			continue
+		}
+		if aliasFilter != "" && strings.TrimSpace(info.Alias) != aliasFilter {
+			continue
+		}
+		result = append(result, info)
+	}
+	return result
+}
+
 // ListFromInfos filters a pre-loaded persisted Info feed by state and template
 // and applies the live runtime overlay to the survivors, returning the enriched
 // list. It is the typed pre-fed listing — the Info analog of the retired
@@ -2177,17 +2199,7 @@ func (m *Manager) PersistedStore() *Store {
 // persisted projection, before the runtime stale-active downgrade), and the
 // IsSessionBeadOrRepairableInfo guard mirrors the old defensive filter.
 func (m *Manager) ListFromInfos(infos []Info, stateFilter, templateFilter string) []Info {
-	result := make([]Info, 0, len(infos))
-	for _, info := range infos {
-		if !IsSessionBeadOrRepairableInfo(info) {
-			continue
-		}
-		if !sessionMatchesFiltersInfo(info, stateFilter, templateFilter) {
-			continue
-		}
-		result = append(result, info)
-	}
-	return m.EnrichInfos(result)
+	return m.EnrichInfos(FilterInfos(infos, stateFilter, templateFilter, ""))
 }
 
 // PersistSessionKey stores a provider resume key on an existing session when
