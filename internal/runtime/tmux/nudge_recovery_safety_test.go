@@ -249,7 +249,7 @@ func TestNudgeRecoveryInlineAndPending(t *testing.T) {
 			}
 			pane.agePaste(t, time.Minute)
 			pane.options[recoveredNudgeOption("owner")] = "pending:" + runtime.NudgePayloadDigest(message)
-			if status, err := tm.recoveredNudgeStatus(t.Name(), "%0", "owner"); err != nil || status != runtime.NudgeSubmitNotSubmitted {
+			if status, err := tm.recoveredNudgeStatus(t.Name(), "%0", "owner", nil); err != nil || status != runtime.NudgeSubmitNotSubmitted {
 				t.Errorf("pending receipt rejected the unchanged paste: %q, %v", status, err)
 			}
 			pane.loseEnter = false

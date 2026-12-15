@@ -156,7 +156,18 @@ func (p *Provider) ReleaseNudgeReservation(name, id string, invalidate bool) (er
 	return err
 }
 
-func (t *Tmux) recoveredNudgeStatus(session, target, id string) (runtime.NudgeSubmit, error) {
+// recoveredNudgeStatus reads what an earlier delivery under id left behind: a
+// completed recovery receipt, or a pending one (a recovery that began, or a
+// paste retained after submit verification), which it settles by reading the
+// input line.
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892). It is taken before the input line is read: a prompt is drawn in
+// place of the input line, so a read under one says nothing about the paste
+// (it could read as an empty line, which a pending receipt takes for a late
+// Enter and acknowledges). A refused look is returned as it is and nothing is
+// read; no key is sent on any path of this function.
+func (t *Tmux) recoveredNudgeStatus(session, target, id string, look func() error) (runtime.NudgeSubmit, error) {
 	if id == "" {
 		return "", nil
 	}
@@ -181,6 +192,11 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string) (runtime.NudgeSu
 	if strings.HasPrefix(value, "pending:") {
 		// A crash or failed acknowledgement after Enter cannot license a fresh
 		// paste. Only the unchanged owned draft can resume a pending recovery.
+		if look != nil {
+			if err := look(); err != nil {
+				return "", err
+			}
+		}
 		digest := strings.TrimPrefix(value, "pending:")
 		content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 		if err != nil {

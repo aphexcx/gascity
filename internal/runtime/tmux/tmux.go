@@ -3001,7 +3001,13 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
 		target = agentPane
 	}
-	status, err := t.recoveredNudgeStatus(session, target, deliveryID)
+	// The looks for a pending permission prompt. The first of the delivery
+	// is taken below, once the pane is awake. The receipt read here takes one
+	// of its own before it reads the input line: under a prompt that read is
+	// not of the input line, and its refusal ends the nudge as the first
+	// look's does, with nothing typed and nothing acknowledged.
+	prompt := &nudgePromptGuard{session: session, target: target, look: noPendingPrompt}
+	status, err := t.recoveredNudgeStatus(session, target, deliveryID, prompt.check)
 	if err != nil {
 		return runtime.NudgeDelivery{}, err
 	} else if status != "" && status != runtime.NudgeSubmitNotSubmitted {
@@ -3103,7 +3109,6 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 
 	// A permission prompt may have appeared since the caller last looked
 	// (the lock wait alone can take seconds): nothing may be typed into it.
-	prompt := &nudgePromptGuard{session: session, target: target, look: noPendingPrompt}
 	if err := prompt.check(); err != nil {
 		return runtime.NudgeDelivery{}, err
 	}
@@ -3142,7 +3147,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				return runtime.NudgeDelivery{}, err
 			}
 			if recovered {
-				if status, err := t.recoveredNudgeStatus(session, target, deliveryID); err != nil {
+				if status, err := t.recoveredNudgeStatus(session, target, deliveryID, prompt.check); err != nil {
 					return runtime.NudgeDelivery{}, err
 				} else if status != "" {
 					return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: status}, nil
@@ -3582,6 +3587,12 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 			if proveNudgeSubmit(resend, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
 				submitted = false
+				// A look that refused a re-send above stopped the re-sends of
+				// this delivery (see lookRefused). The recheck below is not one
+				// of them: it may press Enter once more only after a look of
+				// its own, taken immediately before that key, and only on the
+				// unchanged owned paste of a detached, idle pane. With the
+				// prompt still up it sends nothing and records nothing.
 				if !t.cfg.DisableOpaquePasteRecovery && !ownershipLost && rendering.draft == recordedDraft {
 					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix, prompt.check)
 					if retryErr != nil {

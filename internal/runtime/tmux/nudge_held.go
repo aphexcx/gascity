@@ -111,9 +111,13 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 // Enter can still land during the wait.
 //
 // look, when set, is the delivery's look for a pending permission prompt
-// (#2892), taken immediately before the one Enter this recheck may send. A
-// refused look sends no key: the paste stays in the input line with its
-// retained mark, and the delivery reports it not submitted.
+// (#2892). It is taken twice: before the retained mark is recorded, and
+// immediately before the one Enter this recheck may send. A refused look sends
+// no key, and the delivery reports the paste not submitted. Refused before the
+// mark, it records none: a prompt hides the input line, and the mark is read by
+// the next delivery as "this paste was last seen in the line". Refused before
+// the Enter, the paste stays in the line with its mark, which the next
+// delivery reads only after a look of its own (recoveredNudgeStatus).
 func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix string, look func() error) (runtime.NudgeSubmit, error) {
 	digest := runtime.NudgePayloadDigest(message)
 	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
@@ -123,6 +127,11 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 	shape = strings.TrimSpace(shape)
 	if _, owned := ownedPasteShape(digest, shape, draft); !owned || strings.HasSuffix(shape, ":") {
 		return "", nil
+	}
+	if look != nil {
+		if err := look(); err != nil {
+			return "", err
+		}
 	}
 	pane := exactPaneTarget(target)
 	mark := shellquote.Join([]string{"set-option", "-p", "-t", pane, retainedNudgeOption(id), shape})
