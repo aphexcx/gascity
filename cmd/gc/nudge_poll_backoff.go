@@ -26,13 +26,12 @@ const (
 )
 
 var (
-	// Test seams for cmdNudgePoll timing, backoff, and session provider
-	// injection. Tests replacing these package variables must stay serial.
+	// Test seams for cmdNudgePoll timing and backoff. Tests replacing these
+	// package variables must stay serial.
 	nudgePollClock              clock.Clock = clock.Real{}
 	nudgePollSlowStoreThreshold             = defaultNudgePollSlowStoreThreshold
 	nudgePollMaxBackoff                     = defaultNudgePollMaxBackoff
 	nudgePollWaitFunc                       = waitNudgePollSleep
-	nudgePollNewSessionProvider             = newSessionProvider
 )
 
 func nudgePollNow() time.Time {

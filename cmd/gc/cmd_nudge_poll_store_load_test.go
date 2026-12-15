@@ -10,6 +10,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worker"
@@ -253,9 +254,11 @@ func TestCmdNudgePollIdleTicksZeroStoreCalls(t *testing.T) {
 	}
 	_ = sp.SetMeta("worker-session", "GC_SESSION_ID", created.ID)
 
-	origSP := nudgePollNewSessionProvider
-	nudgePollNewSessionProvider = func() (runtime.Provider, error) { return sp, nil }
-	defer func() { nudgePollNewSessionProvider = origSP }()
+	origBuild := buildSessionProviderByName
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return sp, nil
+	}
+	defer func() { buildSessionProviderByName = origBuild }()
 
 	const targetIdleTicks = 50
 	expectedLiveObserves := targetIdleTicks / nudgePollIdleObserveEvery
@@ -373,9 +376,11 @@ func TestCmdNudgePollMeasureDueWorkTickStoreCalls(t *testing.T) {
 	_ = sp.SetMeta("worker-session", "GC_SESSION_ID", created.ID)
 	sp.SetActivity("worker-session", time.Now().Add(-time.Hour))
 
-	origSP := nudgePollNewSessionProvider
-	nudgePollNewSessionProvider = func() (runtime.Provider, error) { return sp, nil }
-	defer func() { nudgePollNewSessionProvider = origSP }()
+	origBuild := buildSessionProviderByName
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return sp, nil
+	}
+	defer func() { buildSessionProviderByName = origBuild }()
 
 	observeCalls := 0
 	origObserve := nudgeObserveTarget
@@ -495,9 +500,11 @@ func TestCmdNudgePollSlowStoreBackoffRecoveryAndQueueWake(t *testing.T) {
 	_ = sp.SetMeta("worker-session", "GC_SESSION_ID", created.ID)
 	sp.SetActivity("worker-session", time.Now().Add(-time.Hour))
 
-	origSP := nudgePollNewSessionProvider
-	nudgePollNewSessionProvider = func() (runtime.Provider, error) { return sp, nil }
-	defer func() { nudgePollNewSessionProvider = origSP }()
+	origBuild := buildSessionProviderByName
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return sp, nil
+	}
+	defer func() { buildSessionProviderByName = origBuild }()
 
 	enqueueAt := func(msg string, now time.Time) {
 		item := newQueuedNudgeWithOptions("worker", msg, "session", now.Add(-time.Second), queuedNudgeOptions{
@@ -687,9 +694,11 @@ func TestCmdNudgePollRealQueueFileWakeDuringBackoff(t *testing.T) {
 	_ = sp.SetMeta("worker-session", "GC_SESSION_ID", created.ID)
 	sp.SetActivity("worker-session", time.Now().Add(-time.Hour))
 
-	origSP := nudgePollNewSessionProvider
-	nudgePollNewSessionProvider = func() (runtime.Provider, error) { return sp, nil }
-	defer func() { nudgePollNewSessionProvider = origSP }()
+	origBuild := buildSessionProviderByName
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return sp, nil
+	}
+	defer func() { buildSessionProviderByName = origBuild }()
 
 	// Seed the first nudge so state.json already exists before the second
 	// enqueue (covering atomic rename over an existing state.json on kqueue and
