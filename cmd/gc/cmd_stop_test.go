@@ -2865,10 +2865,14 @@ func TestDoStopTreatsAbsentRuntimeServerAsEmptyInventory(t *testing.T) {
 	}
 }
 
-// TestCmdStopBodyFailsClosedOnFailedOrphanInventory proves the orphan sweep's
-// own inventory counts too: sessions outside the config may still be running,
-// so success is withheld, while the remaining safe cleanup (server teardown,
-// bead-store shutdown) still runs.
+// TestCmdStopBodyFailsClosedOnFailedOrphanInventory proves an inventory that
+// fails after the configured stop counts too: sessions outside the config may
+// still be running, so success is withheld.
+//
+// What still runs differs from upstream on purpose. Upstream tears the
+// runtime server down here. This fork tears a server down only after a
+// listing showed it empty, so with the listing failing the teardown is
+// skipped and said so; the bead-store shutdown still runs.
 func TestCmdStopBodyFailsClosedOnFailedOrphanInventory(t *testing.T) {
 	cityDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
@@ -2897,18 +2901,22 @@ func TestCmdStopBodyFailsClosedOnFailedOrphanInventory(t *testing.T) {
 	var stdout, stderr lockedBuffer
 	code := cmdStopBody(cityDir, cfg, false, &stdout, &stderr)
 
-	assertStopNotConfirmed(t, code, stdout.String(), stderr.String())
-	if !strings.Contains(stderr.String(), "gc stop: listing sessions: orphan listing failed") {
-		t.Fatalf("stderr = %q, want the orphan listing failure", stderr.String())
+	if code != 1 || strings.Contains(stdout.String(), "City stopped.") {
+		t.Fatalf("stop code = %d, want fail-closed 1 without City stopped.; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "outside the configuration") {
-		t.Fatalf("stderr = %q, want the orphan-inventory summary", stderr.String())
+	for _, want := range []string{
+		"gc stop: verifying surviving sessions: runtime backend: orphan listing failed",
+		"gc stop: server teardown skipped: runtime backend: orphan listing failed",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+		}
 	}
 	sp.mu.Lock()
 	providerEvents := append([]string(nil), sp.events...)
 	sp.mu.Unlock()
-	if !containsString(providerEvents, "TeardownServer") {
-		t.Fatalf("provider events = %v, want server teardown to still run", providerEvents)
+	if containsString(providerEvents, "TeardownServer") {
+		t.Fatalf("provider events = %v: the server was torn down although its sessions could not be listed", providerEvents)
 	}
 	if !shutdownCalled {
 		t.Fatal("bead-store shutdown did not run after an unconfirmed stop")
@@ -2934,6 +2942,11 @@ func (p *orphanListFailingProvider) ListRunning(prefix string) ([]string, error)
 
 // TestCmdStopFailsClosedOnPartialRuntimeInventory is the command-boundary
 // proof: an unverified stop exits non-zero and never prints "City stopped.".
+//
+// What happens to a session outside the configuration differs from upstream
+// on purpose. Upstream stops every such session it positively observed. This
+// fork stops only a session the runtime records as this city's, and this one
+// carries no such record, so it is left running.
 func TestCmdStopFailsClosedOnPartialRuntimeInventory(t *testing.T) {
 	t.Setenv("GC_HOME", shortSocketTempDir(t, "gc-home-"))
 
@@ -2961,7 +2974,7 @@ func TestCmdStopFailsClosedOnPartialRuntimeInventory(t *testing.T) {
 	code := cmdStop([]string{cityDir}, &stdout, &stderr, 0, false)
 
 	assertStopNotConfirmed(t, code, stdout.String(), stderr.String())
-	if healthy.IsRunning("orphan-worker") {
-		t.Fatal("positively observed orphan survived the stop")
+	if !healthy.IsRunning("orphan-worker") {
+		t.Fatalf("a session with no ownership record was stopped; stderr=%q", stderr.String())
 	}
 }
