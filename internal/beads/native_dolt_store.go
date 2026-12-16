@@ -1493,7 +1493,7 @@ func (s *NativeDoltStore) ListWithQueueContext(queueContext context.Context, que
 		exactPages := query.Sort == SortCreatedDescIDAsc && filter.Limit > 0
 		var rows []Bead
 		for {
-			issues, err := storage.SearchIssues(ctx, "", filter)
+			issues, err := nativeListIssues(ctx, storage, query, filter)
 			if err != nil {
 				return err
 			}
