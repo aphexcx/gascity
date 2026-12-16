@@ -9271,3 +9271,84 @@ func TestTextDrainsLeaveANudgeWithADeliveryAttemptToThePoller(t *testing.T) {
 		})
 	}
 }
+
+// TestWaitIdleNudgeThroughTheSessionHandleIsQueuedUnderItsPasteBehindAPrompt
+// pins what happens to a wait-idle nudge that reaches its session through the
+// session handle (a session that was not running and is woken for the nudge,
+// in a city without the managed reconciler) and meets a permission prompt
+// after its text was pasted. The runtime refuses the Enter and reports the
+// refusal beside the evidence of a landed paste.
+//
+// The session manager must hand that refusal on. The nudge is then queued the
+// way every other live attempt queues it: under the identity its text was
+// pasted under, stamped as attempted so the queue claims it alone, and with
+// no failed attempt counted, because a prompt nobody has answered is not a
+// failure of the nudge. With the refusal swallowed the evidence alone reads
+// as a submit that failed, and the nudge is charged one of its five attempts
+// for every prompt it meets.
+func TestWaitIdleNudgeThroughTheSessionHandleIsQueuedUnderItsPasteBehindAPrompt(t *testing.T) {
+	for _, submit := range pastedBehindPromptSubmits {
+		t.Run("submit "+string(submit), func(t *testing.T) {
+			t.Setenv("GC_BEADS", "file")
+			dir := t.TempDir()
+			store := openNudgeBeadStore(dir)
+			sp := &pasteThenPromptFake{Fake: runtime.NewFake(), submit: submit}
+			mgr := newSessionManagerWithConfig(dir, store, sp, nil)
+
+			info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Worker", Command: "claude", WorkDir: dir, Provider: "claude", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if err := mgr.Suspend(info.ID); err != nil {
+				t.Fatalf("Suspend: %v", err)
+			}
+			target := nudgeTarget{
+				cityPath:    dir,
+				sessionID:   info.ID,
+				sessionName: info.SessionName,
+			}
+			prev := startNudgePoller
+			startNudgePoller = func(string, string, string) error { return nil }
+			t.Cleanup(func() { startNudgePoller = prev })
+
+			var stdout, stderr bytes.Buffer
+			code := deliverSessionNudgeWithWorker(target, store, sp, "check deploy status", nudgeDeliveryWaitIdle, false, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("deliverSessionNudgeWithWorker = %d, want 0; stderr: %s", code, stderr.String())
+			}
+			// The session was suspended and is running now: the nudge went
+			// through the session handle, which woke it.
+			got, err := mgr.Get(info.ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got.State != session.StateActive {
+				t.Fatalf("state = %q, want %q: the nudge did not take the session handle's wake", got.State, session.StateActive)
+			}
+			if len(sp.deliveryIDs) != 1 || sp.deliveryIDs[0] == "" {
+				t.Fatalf("live attempts = %q, want one attempt with a delivery identity", sp.deliveryIDs)
+			}
+			if !strings.Contains(stdout.String(), "Queued nudge for "+info.ID) || !strings.Contains(stdout.String(), "permission prompt") {
+				t.Errorf("stdout = %q, want a queued confirmation that names the permission prompt", stdout.String())
+			}
+			pending, inFlight, dead, err := listQueuedNudges(dir, info.ID, time.Now())
+			if err != nil {
+				t.Fatalf("listQueuedNudges: %v", err)
+			}
+			if len(pending) != 1 || len(inFlight) != 0 || len(dead) != 0 {
+				t.Fatalf("pending=%d inFlight=%d dead=%d, want the one nudge pending", len(pending), len(inFlight), len(dead))
+			}
+			if pending[0].ID != sp.deliveryIDs[0] || nudgequeue.DeliveryIdentity(pending) != sp.deliveryIDs[0] {
+				t.Fatalf("queued nudge %q will be delivered as %q, want the identity %q its text was pasted under",
+					pending[0].ID, nudgequeue.DeliveryIdentity(pending), sp.deliveryIDs[0])
+			}
+			if pending[0].Attempts != 0 || pending[0].LastError != "" {
+				t.Errorf("queued nudge: attempts %d, last error %q, want no attempt counted for a prompt nobody answered", pending[0].Attempts, pending[0].LastError)
+			}
+			if pending[0].LastAttemptAt.IsZero() || pending[0].FirstAttemptAt.IsZero() {
+				t.Fatalf("queued nudge: first attempt %v, last attempt %v, want the live attempt stamped so the queue claims the nudge alone",
+					pending[0].FirstAttemptAt, pending[0].LastAttemptAt)
+			}
+		})
+	}
+}

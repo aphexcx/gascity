@@ -942,6 +942,26 @@ func normalizeWaitIdleNudgeSource(source string) string {
 	return source
 }
 
+// waitIdleNudgeRefusal returns the one send error a wait-idle nudge reports to
+// its caller beside the evidence: the runtime's refusal to type into a pending
+// permission prompt (#2892). Every other send error stays what it has always
+// been on this route, a downgrade to the queue with a nil error.
+//
+// The refusal is not swallowed because the caller needs it to queue the nudge
+// the right way. With the nudge's text already pasted, the evidence alone
+// reads as a submit that failed: the caller would count a failed attempt
+// against a nudge that only met a prompt. With the refusal beside it the
+// caller queues the nudge under its paste's identity, with no attempt
+// counted, and the queued delivery submits the waiting paste once the prompt
+// is answered. The worker's runtime handle returns the same refusal on its
+// own wait-idle route.
+func waitIdleNudgeRefusal(err error) error {
+	if errors.Is(err, runtime.ErrPendingInteraction) {
+		return err
+	}
+	return nil
+}
+
 func (m *Manager) tryWaitIdleNudgeLocked(ctx context.Context, id string, b beads.Bead, source, sessName, message, resumeCommand string, hints runtime.Config) (runtime.NudgeDelivery, error) {
 	if transportFromMetadata(b) == "acp" {
 		if err := m.ensureRunning(ctx, id, b, sessName, resumeCommand, hints); err != nil {
@@ -965,9 +985,11 @@ func (m *Manager) tryWaitIdleNudgeLocked(ctx context.Context, id string, b beads
 	// A send that fails here downgrades to the queue: nil error, and whatever
 	// evidence the runtime produced before failing — zero when nothing
 	// landed, non-zero when it did, so the caller holds rather than queueing
-	// a duplicate (see runtime.NudgeDelivery).
-	delivery, _ := m.nudgeSession(ctx, sessName, formatWaitIdleReminder(normalizeWaitIdleNudgeSource(source), message), true)
-	return delivery, nil
+	// a duplicate (see runtime.NudgeDelivery). The one failure returned is the
+	// runtime's refusal to type into a permission prompt (see
+	// waitIdleNudgeRefusal).
+	delivery, err := m.nudgeSession(ctx, sessName, formatWaitIdleReminder(normalizeWaitIdleNudgeSource(source), message), true)
+	return delivery, waitIdleNudgeRefusal(err)
 }
 
 func (m *Manager) tryWaitIdleNudgeLiveOnlyLocked(ctx context.Context, b beads.Bead, source, sessName, message string) (runtime.NudgeDelivery, error) {
@@ -996,9 +1018,11 @@ func (m *Manager) tryWaitIdleNudgeLiveOnlyLocked(ctx context.Context, b beads.Be
 	// A send that fails here downgrades to the queue: nil error, and whatever
 	// evidence the runtime produced before failing — zero when nothing
 	// landed, non-zero when it did, so the caller holds rather than queueing
-	// a duplicate (see runtime.NudgeDelivery).
-	delivery, _ := m.nudgeSession(ctx, sessName, formatWaitIdleReminder(normalizeWaitIdleNudgeSource(source), message), true)
-	return delivery, nil
+	// a duplicate (see runtime.NudgeDelivery). The one failure returned is the
+	// runtime's refusal to type into a permission prompt (see
+	// waitIdleNudgeRefusal).
+	delivery, err := m.nudgeSession(ctx, sessName, formatWaitIdleReminder(normalizeWaitIdleNudgeSource(source), message), true)
+	return delivery, waitIdleNudgeRefusal(err)
 }
 
 func (m *Manager) pendingInteractionLocked(sessName string) error {
