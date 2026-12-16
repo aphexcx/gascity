@@ -747,18 +747,14 @@ func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, in
 	}
 
 	if inject {
-		if len(messages) > 0 {
-			if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", formatInjectOutput(messages)); err != nil {
+		out, injectedMessages, afterWrite := prepareMailCheckInjection(target, hookFormat, messages)
+		if out != "" {
+			if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", out); err != nil {
 				fmt.Fprintf(stderr, "gc mail check: writing hook output: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 0
 			}
-			// Archive the SAME messages that were injected: priority-sort
-			// before the clamp so the archived set matches formatInjectOutput's
-			// displayed set (a priority:1 handoff that floats into the window is
-			// injected AND archived, never injected-but-not-archived).
-			injectedMessages := sortMailByPriority(messages)
-			if len(injectedMessages) > mailInjectMaxMessages {
-				injectedMessages = injectedMessages[:mailInjectMaxMessages]
+			if afterWrite != nil {
+				afterWrite()
 			}
 			archiveInjectedAutoHandoffMessages(mp, injectedMessages, stderr)
 		}

@@ -1640,6 +1640,9 @@ func parseWithMeta(data []byte, source string) (*City, toml.MetaData, []string, 
 	if err := validateContextAdvisories(&cfg); err != nil {
 		return nil, md, nil, err
 	}
+	if err := validateHookText(&cfg); err != nil {
+		return nil, md, nil, err
+	}
 	warnings := agentDefaultsCompatibilityWarnings(md, source)
 	normalizeLegacyOrderOverrideAliases(&cfg)
 	warnings = append(warnings, CheckUndecodedKeys(md, source)...)
