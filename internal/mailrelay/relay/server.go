@@ -174,7 +174,7 @@ func (s *Server) reloadKeys() error {
 	return nil
 }
 
-// refreshKeys reports whether it is safe to admit new registry keys.
+// refreshKeys reports whether it is safe to admit new registry keys and pairs.
 func (s *Server) refreshKeys() bool {
 	err := s.reloadKeys()
 	if err == nil {

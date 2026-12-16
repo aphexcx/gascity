@@ -84,6 +84,31 @@ func TestAllowedPairsReload(t *testing.T) {
 	f.call("hub", "GET", "keys/beta", nil, 200)
 }
 
+func TestAllowedPairsDuringIncompletePinScan(t *testing.T) {
+	f := relayFixture(t, "hub", "alpha", "beta")
+	f.addKey("gamma")
+	f.writePairs("alpha gamma\n")
+	f.open()
+	f.call("beta", "PUT", "key", f.statement("beta", "beta", 1), 204)
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "gamma", "old"), 204)
+
+	// The first absence retains beta's pin. Apply the removal immediately,
+	// but do not combine the retained key with a new pair.
+	f.unpin("beta")
+	f.writePairs("alpha beta\n")
+	tick(t, f.server, 1)
+	f.call("hub", "GET", "keys/beta", nil, 200)
+	f.call("alpha", "GET", "keys/gamma", nil, 403)
+	wire := f.letter("alpha", "beta", "new")
+	f.call("alpha", "POST", "envelopes", wire, 403)
+	f.call("alpha", "GET", "keys/beta", nil, 403)
+
+	f.writePin("beta", publicKey(f.sign["beta"]))
+	tick(t, f.server, 1)
+	f.call("alpha", "GET", "keys/beta", nil, 200)
+	f.call("alpha", "POST", "envelopes", wire, 204)
+}
+
 func TestAllowedPairsDuringReload(t *testing.T) {
 	f, reg := registryFixture(t, nil)
 	f.writePairs("alpha gamma\n")

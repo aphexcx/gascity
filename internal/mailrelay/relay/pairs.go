@@ -113,8 +113,11 @@ func (s *Server) refreshTrust(ctx context.Context) {
 		maps.DeleteFunc(kept, func(pair cityPair, _ bool) bool { return !next[pair] })
 		s.setPairs(kept)
 	}
-	s.copyRegistry(ctx, s.refreshKeys())
-	if changed {
+	// An incomplete scan may retain a retiring pin. Do not grant that
+	// key a new pair while its absence is unconfirmed.
+	admit := s.refreshKeys()
+	s.copyRegistry(ctx, admit)
+	if changed && admit {
 		s.setPairs(next)
 	}
 }
