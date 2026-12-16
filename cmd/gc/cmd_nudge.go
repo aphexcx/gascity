@@ -748,7 +748,10 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	}
 
 	now := time.Now()
-	items, err := claimDueQueuedNudgesForTarget(target.cityPath, target, now)
+	// The drain hands text over without reading the pane, so it leaves a
+	// nudge that a tmux delivery was already attempted for, and the nudges
+	// waiting behind it, to the poller (claimFreshQueuedNudgesForTarget).
+	items, err := claimFreshQueuedNudgesForTarget(target.cityPath, target, now)
 	if err != nil {
 		if inject {
 			return 0
@@ -3061,6 +3064,22 @@ func nudgeQueueHasWork(state *nudgeQueueState) bool {
 }
 
 func claimDueQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, error) {
+	return claimDueQueuedNudgesMatching(cityPath, now, queuedNudgeMatchForTarget(cityPath, target), target)
+}
+
+// claimFreshQueuedNudgesForTarget is claimDueQueuedNudgesForTarget for the
+// text drains (gc nudge drain, with and without --inject): they hand a nudge's
+// text to the agent without reading the pane, so they claim nothing while a
+// nudge with a delivery attempt is waiting for the target. That nudge's text
+// may be in the input line or already submitted through tmux, and the poller's
+// delivery under its identity is what settles it (nudgequeue.ClaimFreshBatch).
+func claimFreshQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, error) {
+	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimFreshBatch, queuedNudgeMatchForTarget(cityPath, target), target)
+}
+
+// queuedNudgeMatchForTarget returns the claim filter for target's queued
+// nudges. The census of live sessions it may need is read once, on first use.
+func queuedNudgeMatchForTarget(cityPath string, target nudgeTarget) func(queuedNudge) bool {
 	var (
 		liveOnce sync.Once
 		liveIDs  map[string]struct{}
@@ -3071,12 +3090,19 @@ func claimDueQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time
 		})
 		return liveIDs
 	}
-	return claimDueQueuedNudgesMatching(cityPath, now, func(item queuedNudge) bool {
+	return func(item queuedNudge) bool {
 		return queuedNudgeClaimableForTarget(target, item, liveSessions)
-	}, target)
+	}
 }
 
 func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(queuedNudge) bool, target ...nudgeTarget) ([]queuedNudge, error) {
+	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimDueBatch, match, target...)
+}
+
+// claimQueuedNudgesMatching runs the queue's maintenance and then claim, the
+// batch selection: nudgequeue.ClaimDueBatch, or nudgequeue.ClaimFreshBatch for
+// a consumer that must leave attempted nudges alone.
+func claimQueuedNudgesMatching(cityPath string, now time.Time, claim func(*nudgeQueueState, time.Time, time.Duration, func(queuedNudge) bool) []queuedNudge, match func(queuedNudge) bool, target ...nudgeTarget) ([]queuedNudge, error) {
 	maint := nudgeMaintenanceStore{cityPath: cityPath}
 	defer maint.close() //nolint:errcheck // best-effort
 	var claimed []queuedNudge
@@ -3097,7 +3123,7 @@ func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(que
 		if err := pruneDeadQueuedNudges(cityPath, state, front, now, deadline); err != nil {
 			return err
 		}
-		claimed = nudgequeue.ClaimDueBatch(state, now, defaultQueuedNudgeClaimTTL, match)
+		claimed = claim(state, now, defaultQueuedNudgeClaimTTL, match)
 		if len(target) > 0 && target[0].sessionName != "" {
 			// Only a returned item changes hands. A label written onto an item
 			// left waiting would end its current holder's reservation.

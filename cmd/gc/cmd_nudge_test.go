@@ -8962,3 +8962,312 @@ func TestTryDeliverQueuedNudgesByPollerKeepsNudgeQueuedBehindPermissionPrompt(t 
 		t.Fatalf("deliver after = %v, want a later pass while the prompt waits for an answer", pending[0].DeliverAfter)
 	}
 }
+
+// unconfirmedSubmitFake is a runtime whose delivery pastes the text and sends
+// its Enter without ever seeing the agent take it: a landed paste with an
+// unconfirmed submit and no error. The text is then either still in the input
+// line or already submitted, and only a read of the pane can tell which.
+type unconfirmedSubmitFake struct {
+	*runtime.Fake
+}
+
+func (p *unconfirmedSubmitFake) NudgeNowDelivered(_ string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	return runtime.NudgeDelivery{Delivered: true, Bytes: len(runtime.FlattenText(content)), Submit: runtime.NudgeSubmitUnconfirmed}, nil
+}
+
+func (p *unconfirmedSubmitFake) NudgeDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	return p.NudgeNowDelivered(name, content)
+}
+
+func (p *unconfirmedSubmitFake) WaitForIdle(context.Context, string, time.Duration) error { return nil }
+
+func (p *unconfirmedSubmitFake) GetLastActivity(string) (time.Time, error) { return time.Time{}, nil }
+
+// textDrainSession is a city with one session the text drains can resolve
+// (gc nudge drain <session id>), and the nudge target the live entry points
+// and the poller use for that same session.
+func textDrainSession(t *testing.T) (beads.Store, nudgeTarget) {
+	t.Helper()
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	t.Setenv("GC_BEADS", "file")
+
+	cityDir := t.TempDir()
+	writeNamedSessionCityTOML(t, cityDir)
+	t.Setenv("GC_CITY", cityDir)
+
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	created, err := store.Create(beads.Bead{
+		Title:  "Session: worker",
+		Type:   session.BeadType,
+		Status: "open",
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"session_name": "worker-session",
+			"agent_name":   "worker",
+			"template":     "worker",
+			"state":        string(session.StateActive),
+		},
+	})
+	if err != nil {
+		t.Fatalf("store.Create session: %v", err)
+	}
+	prev := startNudgePoller
+	startNudgePoller = func(string, string, string) error { return nil }
+	t.Cleanup(func() { startNudgePoller = prev })
+	return store, nudgeTarget{
+		cityPath:    cityDir,
+		agent:       config.Agent{Name: "worker"},
+		resolved:    &config.ResolvedProvider{Name: "claude"},
+		sessionID:   created.ID,
+		sessionName: "worker-session",
+	}
+}
+
+// TestTextDrainHandsOverANudgeAnEarlierDrainClaimedAndNeverAcknowledged pins
+// that a text drain's own claim is not a delivery attempt. The agent's hook
+// runs gc nudge drain --inject under a timeout, so a drain can be stopped
+// between its claim and its acknowledgement. Nothing was typed into the pane
+// for that nudge, so once the claim's lease has run out the next drain hands
+// it over, as it did before the drains began to leave attempted nudges to the
+// poller. Had the drain's claim stamped an attempt, the nudge and every fresh
+// one behind it would wait for the poller on the word of a tmux delivery that
+// was never made.
+func TestTextDrainHandsOverANudgeAnEarlierDrainClaimedAndNeverAcknowledged(t *testing.T) {
+	const text = "review the deploy logs"
+	for _, drain := range []struct {
+		name   string
+		inject bool
+	}{{"gc nudge drain --inject", true}, {"gc nudge drain", false}} {
+		t.Run(drain.name, func(t *testing.T) {
+			_, target := textDrainSession(t)
+			item := newQueuedNudgeWithOptions(target.agentKey(), text, "session", time.Now().Add(-time.Minute), queuedNudgeOptionsFromTarget(target))
+			if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+				t.Fatalf("enqueueQueuedNudge: %v", err)
+			}
+			// The first drain's claim.
+			claimed, err := claimFreshQueuedNudgesForTarget(target.cityPath, target, time.Now())
+			if err != nil || len(claimed) != 1 || !claimed[0].LastAttemptAt.IsZero() {
+				t.Fatalf("the drain's claim = %+v, %v, want the one nudge with no attempt stamped", claimed, err)
+			}
+			// That drain is stopped before its acknowledgement, and its lease
+			// runs out.
+			if err := withNudgeQueueState(target.cityPath, func(state *nudgeQueueState) error {
+				for i := range state.InFlight {
+					state.InFlight[i].LeaseUntil = time.Now().Add(-time.Second)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := cmdNudgeDrainWithFormat([]string{target.sessionID}, drain.inject, "", &stdout, &stderr)
+			state, err := nudgequeue.LoadState(target.cityPath)
+			if err != nil {
+				t.Fatalf("LoadState: %v", err)
+			}
+			if code != 0 || !strings.Contains(stdout.String(), text) || len(state.Pending) != 0 || len(state.InFlight) != 0 || len(state.Dead) != 0 {
+				t.Fatalf("next drain: rc=%d stdout=%q stderr=%q pending=%d inFlight=%d dead=%d, want the nudge handed over and acknowledged",
+					code, stdout.String(), stderr.String(), len(state.Pending), len(state.InFlight), len(state.Dead))
+			}
+		})
+	}
+}
+
+// TestTextDrainsLeaveANudgeWithADeliveryAttemptToThePoller pins which queue
+// consumer settles a nudge that a tmux delivery has already been attempted
+// for.
+//
+// A delivery through tmux can end with the nudge's text in the pane and its
+// fate open: pasted and refused its Enter by a permission prompt (not
+// submitted), or pasted with an Enter that may have taken (unconfirmed, with a
+// retry receipt in the pane). The nudge is queued again under the identity its
+// text was pasted under, and the poller's next delivery settles it by reading
+// the pane: it submits the waiting paste, or acknowledges an emptied line, and
+// pastes nothing.
+//
+// The two text drains (gc nudge drain --inject, run by the agent's
+// UserPromptSubmit hook at every turn, and the plain gc nudge drain) hand a
+// nudge's text to the agent without reading the pane. If one of them claims
+// such a nudge the agent receives it a second time, the queue records it as
+// delivered, and the unsent paste stays in the input line with nobody to
+// submit it, where it holds every later nudge.
+//
+// So for every entry point that can leave a nudge queued with a delivery
+// attempt (the live attempt of a session nudge, of a mail reminder and of a
+// sling nudge, and the poller's own retry), for both verdicts a refused
+// delivery reports, and for both drains: the drain claims nothing, prints
+// nothing of the nudge and acknowledges nothing. A nudge queued beside it
+// waits too, so the two keep their order. With no attempted nudge waiting,
+// both drains deliver as they always have.
+func TestTextDrainsLeaveANudgeWithADeliveryAttemptToThePoller(t *testing.T) {
+	const other = "review the deploy logs"
+	idle := time.Now().Add(-time.Minute)
+	pollerPass := func(t *testing.T, target nudgeTarget, store beads.Store, sp runtime.Provider) {
+		t.Helper()
+		delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, sp, 0, worker.LiveObservation{Running: true, LastActivity: &idle})
+		if err != nil || delivered {
+			t.Fatalf("tryDeliverQueuedNudgesByPoller = %t, %v, want the nudge kept queued", delivered, err)
+		}
+	}
+	queueFresh := func(t *testing.T, target nudgeTarget, text string) {
+		t.Helper()
+		item := newQueuedNudgeWithOptions(target.agentKey(), text, "session", time.Now().Add(-time.Minute), queuedNudgeOptionsFromTarget(target))
+		if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+			t.Fatalf("enqueueQueuedNudge: %v", err)
+		}
+	}
+	entries := []struct {
+		name, text string
+		attempt    func(t *testing.T, target nudgeTarget, store beads.Store, sp runtime.Provider)
+	}{
+		{"session nudge", "check deploy status", func(t *testing.T, target nudgeTarget, _ beads.Store, sp runtime.Provider) {
+			var stdout, stderr bytes.Buffer
+			if code := deliverSessionNudgeWithWorker(target, nil, sp, "check deploy status", nudgeDeliveryWaitIdle, false, &stdout, &stderr); code != 0 {
+				t.Fatalf("deliverSessionNudgeWithWorker = %d, want 0; stderr: %s", code, stderr.String())
+			}
+		}},
+		{"mail reminder", "You have mail from bob", func(t *testing.T, target nudgeTarget, _ beads.Store, sp runtime.Provider) {
+			if err := sendMailNotifyWithWorker(target, nil, sp, "bob", ""); err != nil {
+				t.Fatalf("sendMailNotifyWithWorker: %v", err)
+			}
+		}},
+		{"sling nudge", "Work slung. Check your hook.", func(_ *testing.T, target nudgeTarget, _ beads.Store, sp runtime.Provider) {
+			deliverSlingNudge(target, sp, nil, target.cityPath, io.Discard, io.Discard)
+		}},
+		{"poller retry", "run the nightly report", func(t *testing.T, target nudgeTarget, store beads.Store, sp runtime.Provider) {
+			queueFresh(t, target, "run the nightly report")
+			pollerPass(t, target, store, sp)
+		}},
+	}
+	type outcome struct {
+		name string
+		// pollerOnly marks an ending only the poller's retry is driven to here.
+		pollerOnly bool
+		runtime    func() runtime.Provider
+	}
+	var outcomes []outcome
+	for _, submit := range pastedBehindPromptSubmits {
+		outcomes = append(outcomes, outcome{
+			name: "paste landed, a permission prompt refused an Enter, submit " + string(submit),
+			runtime: func() runtime.Provider {
+				return &pasteThenPromptFake{Fake: runtime.NewFake(), submit: submit}
+			},
+		})
+	}
+	outcomes = append(outcomes, outcome{
+		name:       "paste landed, submit unconfirmed, no prompt",
+		pollerOnly: true,
+		runtime:    func() runtime.Provider { return &unconfirmedSubmitFake{Fake: runtime.NewFake()} },
+	})
+	drains := []struct {
+		name   string
+		inject bool
+	}{{"gc nudge drain --inject", true}, {"gc nudge drain", false}}
+
+	for _, entry := range entries {
+		for _, oc := range outcomes {
+			if oc.pollerOnly && entry.name != "poller retry" {
+				continue
+			}
+			for _, drain := range drains {
+				t.Run(entry.name+", "+oc.name+", "+drain.name, func(t *testing.T) {
+					store, target := textDrainSession(t)
+					sp := oc.runtime()
+					if err := sp.Start(context.Background(), target.sessionName, runtime.Config{}); err != nil {
+						t.Fatalf("Start: %v", err)
+					}
+					entry.attempt(t, target, store, sp)
+
+					// Any retry delay of the attempted nudge has passed: it is
+					// due, and the next consumer to ask for work would get it.
+					var attempted queuedNudge
+					if err := withNudgeQueueState(target.cityPath, func(state *nudgeQueueState) error {
+						if len(state.Pending) != 1 || len(state.InFlight) != 0 || len(state.Dead) != 0 {
+							t.Fatalf("after the attempt: pending=%d inFlight=%d dead=%d, want the one nudge pending", len(state.Pending), len(state.InFlight), len(state.Dead))
+						}
+						state.Pending[0].DeliverAfter = time.Now().Add(-time.Second)
+						attempted = state.Pending[0]
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if !strings.Contains(attempted.Message, entry.text) {
+						t.Fatalf("queued nudge = %q, want the %s", attempted.Message, entry.name)
+					}
+					if attempted.LastAttemptAt.IsZero() {
+						t.Fatalf("queued nudge %+v carries no delivery attempt: the entry point did not reach the case under test", attempted)
+					}
+
+					check := func(when string, wantPending int, stdout string) {
+						t.Helper()
+						for _, text := range []string{entry.text, other} {
+							if strings.Contains(stdout, text) {
+								t.Errorf("%s: the drain printed %q for the agent: a nudge with a tmux delivery attempt was handed over a second time (stdout %q)", when, text, stdout)
+							}
+						}
+						state, err := nudgequeue.LoadState(target.cityPath)
+						if err != nil {
+							t.Fatalf("LoadState: %v", err)
+						}
+						if len(state.Pending) != wantPending || len(state.InFlight) != 0 || len(state.Dead) != 0 || len(state.Deliveries) != 0 {
+							t.Fatalf("%s: pending=%d inFlight=%d dead=%d acknowledged=%d, want %d pending and nothing claimed or acknowledged",
+								when, len(state.Pending), len(state.InFlight), len(state.Dead), len(state.Deliveries), wantPending)
+						}
+						for _, item := range state.Pending {
+							if item.ID != attempted.ID {
+								if !item.LastAttemptAt.IsZero() {
+									t.Errorf("%s: the nudge queued beside it was claimed (last attempt %v)", when, item.LastAttemptAt)
+								}
+								continue
+							}
+							if item.Attempts != attempted.Attempts || !item.LastAttemptAt.Equal(attempted.LastAttemptAt) || !item.DeliverAfter.Equal(attempted.DeliverAfter) || item.ReservationID != attempted.ReservationID {
+								t.Errorf("%s: the attempted nudge changed in the queue: %+v, was %+v", when, item, attempted)
+							}
+						}
+					}
+
+					var stdout, stderr bytes.Buffer
+					cmdNudgeDrainWithFormat([]string{target.sessionID}, drain.inject, "", &stdout, &stderr)
+					check("the drain beside the attempted nudge", 1, stdout.String())
+
+					// A nudge queued after it waits behind it for the poller.
+					queueFresh(t, target, other)
+					stdout.Reset()
+					stderr.Reset()
+					cmdNudgeDrainWithFormat([]string{target.sessionID}, drain.inject, "", &stdout, &stderr)
+					check("the drain with a fresh nudge queued beside it", 2, stdout.String())
+				})
+			}
+		}
+	}
+
+	// The control: nothing waiting carries an attempt, so the drain claims the
+	// fresh nudge, hands it over and acknowledges it.
+	for _, drain := range drains {
+		t.Run("no attempted nudge waiting, "+drain.name, func(t *testing.T) {
+			_, target := textDrainSession(t)
+			queueFresh(t, target, other)
+
+			var stdout, stderr bytes.Buffer
+			if code := cmdNudgeDrainWithFormat([]string{target.sessionID}, drain.inject, "", &stdout, &stderr); code != 0 {
+				t.Fatalf("cmdNudgeDrainWithFormat = %d, want 0; stderr: %s", code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), other) {
+				t.Fatalf("stdout = %q, want the fresh nudge handed over", stdout.String())
+			}
+			state, err := nudgequeue.LoadState(target.cityPath)
+			if err != nil {
+				t.Fatalf("LoadState: %v", err)
+			}
+			if len(state.Pending) != 0 || len(state.InFlight) != 0 || len(state.Dead) != 0 || len(state.Deliveries) != 1 {
+				t.Fatalf("pending=%d inFlight=%d dead=%d acknowledged=%d, want the fresh nudge acknowledged",
+					len(state.Pending), len(state.InFlight), len(state.Dead), len(state.Deliveries))
+			}
+		})
+	}
+}
