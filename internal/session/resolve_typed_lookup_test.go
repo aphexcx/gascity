@@ -2,9 +2,11 @@ package session_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -13,13 +15,13 @@ import (
 )
 
 // assertTypedThenEmptySessionQueries checks that every metadata lookup in calls
-// came in typed-first + separate empty-type+label pairs on TierBoth (optionally
-// followed by an ID-bounded ordering tie-breaker when both legs matched), never
-// as an unfiltered scan over all open beads.
+// came in empty-type+label then typed-session pairs on TierBoth (optionally
+// followed by one live ID-bounded ownership List when candidates matched),
+// never as an unfiltered scan over all open beads.
 func assertTypedThenEmptySessionQueries(t *testing.T, calls []beads.ListQuery, wantKey, wantValue string) {
 	t.Helper()
 	if len(calls) < 2 {
-		t.Fatalf("List calls = %d (%+v), want at least one (typed, empty-type+label) pair", len(calls), calls)
+		t.Fatalf("List calls = %d (%+v), want at least one (empty-type+label, typed) pair", len(calls), calls)
 	}
 	foundPair := false
 	pairIdx := 0
@@ -27,42 +29,39 @@ func assertTypedThenEmptySessionQueries(t *testing.T, calls []beads.ListQuery, w
 		if i+1 >= len(calls) {
 			t.Fatalf("dangling List call at index %d: %+v", i, calls[i])
 		}
-		typed := calls[i]
-		empty := calls[i+1]
-		if typed.Type != session.BeadType || typed.EmptyType || typed.Label != "" {
-			t.Errorf("pair %d leg 1 (typed): Type=%q EmptyType=%v Label=%q, want Type=%q EmptyType=false Label=%q (query=%+v)",
-				pairIdx, typed.Type, typed.EmptyType, typed.Label, session.BeadType, "", typed)
-		}
+		empty := calls[i]
+		typed := calls[i+1]
 		if empty.Type != "" || !empty.EmptyType || empty.Label != session.LabelSession {
-			t.Errorf("pair %d leg 2 (empty-type): Type=%q EmptyType=%v Label=%q, want Type=%q EmptyType=true Label=%q (query=%+v)",
+			t.Errorf("pair %d leg 1 (empty-type): Type=%q EmptyType=%v Label=%q, want Type=%q EmptyType=true Label=%q (query=%+v)",
 				pairIdx, empty.Type, empty.EmptyType, empty.Label, "", session.LabelSession, empty)
 		}
-		if typed.Status == "open" && !typed.ExactStatus {
-			t.Errorf("pair %d leg 1 open query missing ExactStatus=true: %+v", pairIdx, typed)
+		if typed.Type != session.BeadType || typed.EmptyType || typed.Label != "" {
+			t.Errorf("pair %d leg 2 (typed): Type=%q EmptyType=%v Label=%q, want Type=%q EmptyType=false Label=%q (query=%+v)",
+				pairIdx, typed.Type, typed.EmptyType, typed.Label, session.BeadType, "", typed)
 		}
 		if empty.Status == "open" && !empty.ExactStatus {
-			t.Errorf("pair %d leg 2 open query missing ExactStatus=true: %+v", pairIdx, empty)
+			t.Errorf("pair %d leg 1 open query missing ExactStatus=true: %+v", pairIdx, empty)
 		}
-		if typed.TierMode != beads.TierBoth || empty.TierMode != beads.TierBoth {
+		if typed.Status == "open" && !typed.ExactStatus {
+			t.Errorf("pair %d leg 2 open query missing ExactStatus=true: %+v", pairIdx, typed)
+		}
+		if empty.TierMode != beads.TierBoth || typed.TierMode != beads.TierBoth {
 			t.Errorf("pair %d TierMode = (%v, %v), want (%v, %v)",
-				pairIdx, typed.TierMode, empty.TierMode, beads.TierBoth, beads.TierBoth)
+				pairIdx, empty.TierMode, typed.TierMode, beads.TierBoth, beads.TierBoth)
 		}
-		if !reflect.DeepEqual(typed.Metadata, empty.Metadata) || len(typed.Metadata) == 0 {
-			t.Errorf("pair %d Metadata mismatch: leg1=%v leg2=%v", pairIdx, typed.Metadata, empty.Metadata)
+		if !reflect.DeepEqual(empty.Metadata, typed.Metadata) || len(typed.Metadata) == 0 {
+			t.Errorf("pair %d Metadata mismatch: leg1=%v leg2=%v", pairIdx, empty.Metadata, typed.Metadata)
 		}
 		if wantKey != "" && typed.Metadata[wantKey] == wantValue {
 			foundPair = true
 		}
 		i += 2
-		// When both typed and empty-type legs returned canonical candidates,
-		// allow the single ID-bounded tie-breaker query that recovers backend order.
-		if i < len(calls) && len(calls[i].IDs) >= 2 && calls[i].Type == "" && !calls[i].EmptyType && calls[i].Label == "" {
-			tieBreak := calls[i]
-			if tieBreak.TierMode != beads.TierBoth {
-				t.Errorf("pair %d tie-breaker TierMode = %v, want %v", pairIdx, tieBreak.TierMode, beads.TierBoth)
-			}
-			if !reflect.DeepEqual(tieBreak.Metadata, typed.Metadata) {
-				t.Errorf("pair %d tie-breaker Metadata = %v, want %v", pairIdx, tieBreak.Metadata, typed.Metadata)
+		// When either narrowed leg returned candidates, allow the single live
+		// ID-bounded ownership List that settles canonical rows across tiers.
+		if i < len(calls) && len(calls[i].IDs) >= 1 && calls[i].Type == "" && !calls[i].EmptyType && calls[i].Label == "" && len(calls[i].Metadata) == 0 {
+			owner := calls[i]
+			if !owner.IncludeClosed || !owner.Live || owner.TierMode != beads.TierBoth {
+				t.Errorf("pair %d owner List = %+v, want IncludeClosed=true Live=true TierMode=TierBoth", pairIdx, owner)
 			}
 			i++
 		}
@@ -140,9 +139,9 @@ func TestResolveSession_FullRecordTypedFirstAndSeparateEmptyType(t *testing.T) {
 			info.Alias != "chief" || info.Template != "core/overseer" || info.WorkDir != "/workspace/core" {
 			t.Fatalf("ResolveAddress(chief) returned unexpected Info: %+v", info)
 		}
-		// Exact ID miss -> session_name (2 legs) -> alias (2 legs).
-		if len(store.listCalls) != 4 {
-			t.Fatalf("List calls = %d, want 4 (typed + empty-type for session_name, then alias): %+v", len(store.listCalls), store.listCalls)
+		// Exact ID miss -> session_name (2 legs) -> alias (2 legs + 1 ID-bounded owner List).
+		if len(store.listCalls) != 5 {
+			t.Fatalf("List calls = %d, want 5 (empty+typed for session_name, then alias + ID-bounded owner List): %+v", len(store.listCalls), store.listCalls)
 		}
 		assertTypedThenEmptySessionQueries(t, store.listCalls[:2], "session_name", "chief")
 		assertTypedThenEmptySessionQueries(t, store.listCalls[2:], "alias", "chief")
@@ -902,4 +901,470 @@ func TestResolveSession_PreservesBackendMixedOrderWhenRepairablePrecedesTyped(t 
 			t.Fatalf("NameOwnerError = %+v, want open holder legacy-first (Closed=false)", ownerErr)
 		}
 	})
+}
+
+// TestResolveSession_CachingStorePreservesBackingFreshness verifies that
+// canonical ownership resolution stays as fresh as the candidate query itself
+// on a primed CachingStore when another store handle mutates a backing row.
+func TestResolveSession_CachingStorePreservesBackingFreshness(t *testing.T) {
+	t.Run("prime_ensure_session_name_available_refuses_updated_backing_alias", func(t *testing.T) {
+		backing := beads.NewMemStore()
+		created, err := backing.Create(beads.Bead{
+			Type:   session.BeadType,
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"session_name": "run-a",
+				"alias":        "old",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		cache := beads.NewCachingStoreForTest(backing, nil)
+		if err := cache.Prime(context.Background()); err != nil {
+			t.Fatalf("Prime: %v", err)
+		}
+		if err := backing.SetMetadata(created.ID, "alias", "held"); err != nil {
+			t.Fatalf("backing.SetMetadata: %v", err)
+		}
+
+		err = session.EnsureSessionNameAvailableWithConfig(cache, nil, "held", "")
+		if !errors.Is(err, session.ErrSessionNameExists) {
+			t.Fatalf("EnsureSessionNameAvailableWithConfig(held) err = %v, want ErrSessionNameExists", err)
+		}
+	})
+
+	t.Run("prime_active_ensure_alias_available_refuses_updated_backing_alias", func(t *testing.T) {
+		backing := beads.NewMemStore()
+		created, err := backing.Create(beads.Bead{
+			Type:   session.BeadType,
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"session_name": "run-a",
+				"alias":        "old",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		cache := beads.NewCachingStoreForTest(backing, nil)
+		if err := cache.PrimeActive(); err != nil {
+			t.Fatalf("PrimeActive: %v", err)
+		}
+		if err := backing.SetMetadata(created.ID, "alias", "held"); err != nil {
+			t.Fatalf("backing.SetMetadata: %v", err)
+		}
+
+		err = session.EnsureAliasAvailable(cache, "held", "")
+		if !errors.Is(err, session.ErrSessionAliasExists) {
+			t.Fatalf("EnsureAliasAvailable(held) err = %v, want ErrSessionAliasExists", err)
+		}
+	})
+
+	t.Run("cache_created_then_external_backing_alias_update_still_refuses", func(t *testing.T) {
+		backing := beads.NewMemStore()
+		cache := beads.NewCachingStoreForTest(backing, nil)
+		if err := cache.Prime(context.Background()); err != nil {
+			t.Fatalf("Prime: %v", err)
+		}
+		created, err := cache.Create(beads.Bead{
+			Type:   session.BeadType,
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"session_name": "run-a",
+				"alias":        "old",
+			},
+		})
+		if err != nil {
+			t.Fatalf("cache.Create: %v", err)
+		}
+		if err := backing.SetMetadata(created.ID, "alias", "held"); err != nil {
+			t.Fatalf("backing.SetMetadata: %v", err)
+		}
+
+		err = session.EnsureSessionNameAvailableWithConfig(cache, nil, "held", "")
+		if !errors.Is(err, session.ErrSessionNameExists) {
+			t.Fatalf("EnsureSessionNameAvailableWithConfig(held) err = %v, want ErrSessionNameExists", err)
+		}
+	})
+
+	t.Run("prime_resolve_session_id_allow_closed_sees_updated_backing_alias", func(t *testing.T) {
+		backing := beads.NewMemStore()
+		created, err := backing.Create(beads.Bead{
+			Type:   session.BeadType,
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"session_name": "run-a",
+				"alias":        "old",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		cache := beads.NewCachingStoreForTest(backing, nil)
+		if err := cache.Prime(context.Background()); err != nil {
+			t.Fatalf("Prime: %v", err)
+		}
+		if err := backing.SetMetadata(created.ID, "alias", "held"); err != nil {
+			t.Fatalf("backing.SetMetadata: %v", err)
+		}
+
+		gotID, err := session.ResolveSessionIDAllowClosed(cache, "held")
+		if err != nil {
+			t.Fatalf("ResolveSessionIDAllowClosed(held) err = %v, want %q", err, created.ID)
+		}
+		if gotID != created.ID {
+			t.Fatalf("ResolveSessionIDAllowClosed(held) = %q, want %q", gotID, created.ID)
+		}
+	})
+}
+
+type fakeBdCLIState struct {
+	durable   []beads.Bead
+	ephemeral []beads.Bead
+	calls     [][]string
+	updates   [][]string
+}
+
+func (f *fakeBdCLIState) run(_, _ string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, append([]string(nil), args...))
+	if len(args) == 0 {
+		return nil, errors.New("empty bd args")
+	}
+	switch args[0] {
+	case "show":
+		var wantIDs []string
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			wantIDs = append(wantIDs, a)
+		}
+		wantSet := make(map[string]bool, len(wantIDs))
+		for _, id := range wantIDs {
+			wantSet[id] = true
+		}
+		var out []beads.Bead
+		for _, b := range f.durable {
+			if wantSet[b.ID] {
+				out = append(out, b)
+			}
+		}
+		if len(out) == 0 {
+			return nil, errors.New("no issues found matching the provided IDs")
+		}
+		return json.Marshal(out)
+	case "list":
+		var typeFilter, labelFilter, statusFilter string
+		includeAll := false
+		metaFilter := map[string]string{}
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case a == "--all":
+				includeAll = true
+			case strings.HasPrefix(a, "--type="):
+				typeFilter = strings.TrimPrefix(a, "--type=")
+			case strings.HasPrefix(a, "--label="):
+				labelFilter = strings.TrimPrefix(a, "--label=")
+			case strings.HasPrefix(a, "--status="):
+				statusFilter = strings.TrimPrefix(a, "--status=")
+			case a == "--metadata-field" && i+1 < len(args):
+				i++
+				if k, v, ok := strings.Cut(args[i], "="); ok {
+					metaFilter[k] = v
+				}
+			}
+		}
+		out := make([]beads.Bead, 0)
+		for _, b := range f.durable {
+			if !includeAll && statusFilter == "" && b.Status == "closed" {
+				continue
+			}
+			if statusFilter != "" && b.Status != statusFilter {
+				continue
+			}
+			if typeFilter != "" && b.Type != typeFilter {
+				continue
+			}
+			if labelFilter != "" && !beadSliceHasLabel(b.Labels, labelFilter) {
+				continue
+			}
+			if !beadMatchesMeta(b.Metadata, metaFilter) {
+				continue
+			}
+			out = append(out, b)
+		}
+		return json.Marshal(out)
+	case "query":
+		var expr string
+		includeAll := false
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--json":
+			case "--all":
+				includeAll = true
+			case "--limit":
+				i++
+			default:
+				if expr == "" {
+					expr = args[i]
+				}
+			}
+		}
+		out := make([]beads.Bead, 0)
+		for _, b := range f.ephemeral {
+			if !includeAll && b.Status == "closed" && !strings.Contains(expr, "status=closed") {
+				continue
+			}
+			if !matchesFakeBdQueryExpr(b, expr) {
+				continue
+			}
+			out = append(out, b)
+		}
+		return json.Marshal(out)
+	case "update":
+		f.updates = append(f.updates, append([]string(nil), args...))
+		return []byte(`{}`), nil
+	default:
+		return nil, fmt.Errorf("unexpected bd command: %v", args)
+	}
+}
+
+func beadSliceHasLabel(labels []string, want string) bool {
+	for _, l := range labels {
+		if l == want {
+			return true
+		}
+	}
+	return false
+}
+
+func beadMatchesMeta(meta, want map[string]string) bool {
+	for k, v := range want {
+		if meta[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesFakeBdQueryExpr(b beads.Bead, expr string) bool {
+	for _, rawClause := range strings.Split(expr, " AND ") {
+		clause := strings.TrimSpace(rawClause)
+		if clause == "" {
+			continue
+		}
+		if strings.HasPrefix(clause, "(") && strings.HasSuffix(clause, ")") {
+			inner := strings.TrimSpace(clause[1 : len(clause)-1])
+			matchedAny := false
+			for _, branch := range strings.Split(inner, " OR ") {
+				if matchesFakeBdQueryAtom(b, strings.TrimSpace(branch)) {
+					matchedAny = true
+					break
+				}
+			}
+			if !matchedAny {
+				return false
+			}
+			continue
+		}
+		if !matchesFakeBdQueryAtom(b, clause) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesFakeBdQueryAtom(b beads.Bead, clause string) bool {
+	k, v, ok := strings.Cut(clause, "=")
+	if !ok {
+		return true
+	}
+	switch k {
+	case "ephemeral":
+		return v == "true"
+	case "id":
+		return b.ID == v
+	case "type":
+		return b.Type == v
+	case "status":
+		return b.Status == v
+	case "label":
+		return beadSliceHasLabel(b.Labels, v)
+	default:
+		return true
+	}
+}
+
+// TestResolveSession_BdStoreCrossTierCollisionBothDirections tests both cross-tier
+// ID collision directions through the real BdStore adapter, where List prefers
+// ephemeral wisps while Get (bd show) is durable-first.
+func TestResolveSession_BdStoreCrossTierCollisionBothDirections(t *testing.T) {
+	t.Run("durable_empty_type_session_shadowed_by_ephemeral_task", func(t *testing.T) {
+		cli := &fakeBdCLIState{
+			durable: []beads.Bead{{
+				ID:       "bd-col-1",
+				Title:    "shadowed durable empty-type session",
+				Status:   "open",
+				Type:     "",
+				Labels:   []string{session.LabelSession},
+				Metadata: map[string]string{"alias": "rig/sky", "session_name": "runtime-sky"},
+			}},
+			ephemeral: []beads.Bead{{
+				ID:        "bd-col-1",
+				Title:     "canonical ephemeral task",
+				Status:    "open",
+				Type:      "task",
+				Ephemeral: true,
+				Metadata:  map[string]string{},
+			}},
+		}
+		store := beads.NewBdStore(t.TempDir(), cli.run)
+
+		_, err := session.NewStore(beads.SessionStore{Store: store}).ResolveMailboxAddress("rig/sky", false)
+		if !errors.Is(err, session.ErrSessionNotFound) {
+			t.Fatalf("ResolveMailboxAddress(rig/sky) err = %v, want ErrSessionNotFound (ephemeral task shadows durable session)", err)
+		}
+		if len(cli.updates) != 0 {
+			t.Fatalf("unexpected bd update calls on shadowed durable row: %v", cli.updates)
+		}
+		if id, err := session.ResolveSessionID(store, "rig/sky"); !errors.Is(err, session.ErrSessionNotFound) {
+			t.Fatalf("ResolveSessionID(rig/sky) = (%q, %v), want ErrSessionNotFound", id, err)
+		}
+	})
+
+	t.Run("durable_task_shadowed_by_ephemeral_session", func(t *testing.T) {
+		cli := &fakeBdCLIState{
+			durable: []beads.Bead{{
+				ID:       "bd-col-2",
+				Title:    "shadowed durable task",
+				Status:   "open",
+				Type:     "task",
+				Metadata: map[string]string{},
+			}},
+			ephemeral: []beads.Bead{{
+				ID:        "bd-col-2",
+				Title:     "canonical ephemeral session",
+				Status:    "open",
+				Type:      session.BeadType,
+				Ephemeral: true,
+				Labels:    []string{session.LabelSession},
+				Metadata:  map[string]string{"alias": "rig/sky", "session_name": "runtime-sky"},
+			}},
+		}
+		store := beads.NewBdStore(t.TempDir(), cli.run)
+
+		info, err := session.NewStore(beads.SessionStore{Store: store}).ResolveMailboxAddress("rig/sky", false)
+		if err != nil {
+			t.Fatalf("ResolveMailboxAddress(rig/sky) err = %v, want canonical ephemeral session bd-col-2", err)
+		}
+		if info.ID != "bd-col-2" {
+			t.Fatalf("ResolveMailboxAddress(rig/sky) ID = %q, want bd-col-2", info.ID)
+		}
+		id, err := session.ResolveSessionID(store, "rig/sky")
+		if err != nil || id != "bd-col-2" {
+			t.Fatalf("ResolveSessionID(rig/sky) = (%q, %v), want (bd-col-2, nil)", id, err)
+		}
+	})
+}
+
+type repairBetweenLegsStore struct {
+	beads.Store
+	targetID string
+	matchKey string
+	repaired bool
+}
+
+func (s *repairBetweenLegsStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	if err == nil && !s.repaired && q.Metadata[s.matchKey] != "" {
+		s.repaired = true
+		typ := session.BeadType
+		_ = s.Update(s.targetID, beads.UpdateOpts{Type: &typ})
+	}
+	return rows, err
+}
+
+// TestResolveSession_ConcurrentEmptyTypeRepairBetweenLegsNotMissed verifies that
+// repairing an empty-type session bead between the two narrowed reads does not
+// cause both queries to miss its alias or session_name.
+func TestResolveSession_ConcurrentEmptyTypeRepairBetweenLegsNotMissed(t *testing.T) {
+	t.Run("alias_availability_still_refuses", func(t *testing.T) {
+		inner := beads.NewMemStore()
+		target := newEmptyTypeSessionBead(t, inner, map[string]string{
+			"alias": "raced-alias",
+		})
+		hooked := &repairBetweenLegsStore{Store: inner, targetID: target.ID, matchKey: "alias"}
+
+		err := session.EnsureAliasAvailable(hooked, "raced-alias", "")
+		if !errors.Is(err, session.ErrSessionAliasExists) {
+			t.Fatalf("EnsureAliasAvailable(raced-alias) err = %v, want ErrSessionAliasExists", err)
+		}
+	})
+
+	t.Run("resolve_session_id_still_finds_repaired_holder", func(t *testing.T) {
+		inner := beads.NewMemStore()
+		target := newEmptyTypeSessionBead(t, inner, map[string]string{
+			"session_name": "raced-name",
+		})
+		hooked := &repairBetweenLegsStore{Store: inner, targetID: target.ID, matchKey: "session_name"}
+
+		id, err := session.ResolveSessionID(hooked, "raced-name")
+		if err != nil {
+			t.Fatalf("ResolveSessionID(raced-name) err = %v, want %q", err, target.ID)
+		}
+		if id != target.ID {
+			t.Fatalf("ResolveSessionID(raced-name) = %q, want %q", id, target.ID)
+		}
+	})
+}
+
+type listAndGetCountingStore struct {
+	beads.Store
+	listCalls []beads.ListQuery
+	getCalls  []string
+}
+
+func (s *listAndGetCountingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.listCalls = append(s.listCalls, q)
+	return s.Store.List(q)
+}
+
+func (s *listAndGetCountingStore) Get(id string) (beads.Bead, error) {
+	s.getCalls = append(s.getCalls, id)
+	return s.Store.Get(id)
+}
+
+// TestEnsureSessionNameAvailable_BatchesHistoricalHolderOwnershipReads verifies
+// that checking a name with many historical holders resolves canonical ownership
+// in a batched ID-scoped List rather than serial per-holder Get calls.
+func TestEnsureSessionNameAvailable_BatchesHistoricalHolderOwnershipReads(t *testing.T) {
+	inner := beads.NewMemStore()
+	const holders = 200
+	for i := 0; i < holders; i++ {
+		b, err := inner.Create(beads.Bead{
+			Type:     session.BeadType,
+			Labels:   []string{session.LabelSession},
+			Metadata: map[string]string{"session_name": "historical-held"},
+		})
+		if err != nil {
+			t.Fatalf("Create holder %d: %v", i, err)
+		}
+		if err := inner.Close(b.ID); err != nil {
+			t.Fatalf("Close holder %d: %v", i, err)
+		}
+	}
+
+	spy := &listAndGetCountingStore{Store: inner}
+	err := session.EnsureSessionNameAvailableWithConfig(spy, nil, "historical-held", "")
+	if !errors.Is(err, session.ErrSessionNameExists) {
+		t.Fatalf("EnsureSessionNameAvailableWithConfig err = %v, want ErrSessionNameExists", err)
+	}
+	if len(spy.getCalls) != 0 {
+		t.Fatalf("Get calls = %d, want 0 (ownership reads must be batched, not serial Get per historical holder)", len(spy.getCalls))
+	}
+	if len(spy.listCalls) > 15 {
+		t.Fatalf("List calls = %d, want small bounded constant (<= 15)", len(spy.listCalls))
+	}
 }

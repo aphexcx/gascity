@@ -487,16 +487,22 @@ func TestFindClosedNamedSessionBead_AcceptsLegacySessionType(t *testing.T) {
 	}
 }
 
-// listCountingStore wraps a MemStore and records every List query so tests
-// can assert on call count and shape.
+// listCountingStore wraps a MemStore and records every List and Get call so
+// tests can assert on call count and shape.
 type listCountingStore struct {
 	*beads.MemStore
-	queries []beads.ListQuery
+	queries  []beads.ListQuery
+	getCalls []string
 }
 
 func (s *listCountingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	s.queries = append(s.queries, query)
 	return s.MemStore.List(query)
+}
+
+func (s *listCountingStore) Get(id string) (beads.Bead, error) {
+	s.getCalls = append(s.getCalls, id)
+	return s.MemStore.Get(id)
 }
 
 func TestLookupConfiguredNamedSession_BoundedConflictQueries(t *testing.T) {
@@ -528,10 +534,16 @@ func TestLookupConfiguredNamedSession_BoundedConflictQueries(t *testing.T) {
 	if lookup.Conflict.ID != conflict.ID {
 		t.Fatalf("Conflict.ID = %q, want %q", lookup.Conflict.ID, conflict.ID)
 	}
-	if len(store.queries) > 8 {
+	if len(store.queries) > 12 {
 		t.Fatalf("List calls = %d, want bounded small constant without duplicate session_name lookup", len(store.queries))
 	}
+	if len(store.getCalls) != 0 {
+		t.Fatalf("Get calls = %d (%v), want 0 (ownership reads must stay batched in List)", len(store.getCalls), store.getCalls)
+	}
 	for i, query := range store.queries {
+		if len(query.IDs) > 0 && query.IncludeClosed && query.Live && query.TierMode == beads.TierBoth && len(query.Metadata) == 0 && query.Type == "" && !query.EmptyType && query.Label == "" {
+			continue
+		}
 		if len(query.Metadata) == 0 {
 			t.Fatalf("query #%d has no metadata filter: %+v", i, query)
 		}

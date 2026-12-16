@@ -161,12 +161,15 @@ func listSessionBeadsByMetadata(store beads.Store, key, value string, allowClose
 
 // listSessionBeadsByTypedMetadata queries session beads matching metadata
 // key=value in two narrowed legs across both tiers:
-//  1. typed session records (Type: BeadType)
-//  2. empty-type records carrying the gc:session label (EmptyType: true, Label: LabelSession)
+//  1. empty-type records carrying the gc:session label (EmptyType: true, Label: LabelSession)
+//  2. typed session records (Type: BeadType)
 //
-// Both legs are always queried and unioned (deduped by bead ID) before returning
-// so duplicate/ambiguity checks, dual alias/session_name demotion, and empty-type
-// normalization/repair keep identical semantics while avoiding full open scans.
+// Reading empty-type rows before typed rows ensures a concurrent "" -> "session"
+// repair between the two legs cannot drop a holder from both queries. Any
+// candidate IDs are then re-read in one batched live ID-scoped List so
+// canonical ownership uses the exact same freshness and cross-tier precedence
+// as List itself (never a stale cache Get or single-tier Get) while preserving
+// backend ordering.
 func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, key, value string, repair bool) ([]beads.Bead, error) {
 	key = strings.TrimSpace(key)
 	value = strings.TrimSpace(value)
@@ -181,13 +184,12 @@ func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, ke
 		base.ExactStatus = true
 	}
 
-	typedQuery := base
-	typedQuery.Type = BeadType
-	typedQuery.EmptyType = false
-	typedQuery.Label = ""
-	typed, err := store.List(typedQuery)
-	if err != nil {
-		return nil, err
+	if !base.Live && !base.IncludesClosed() {
+		if cached, ok := store.(cachedListStore); ok {
+			if rows, hit := cached.CachedList(base); hit {
+				return finishSessionMetadataMatches(store, rows, repair), nil
+			}
+		}
 	}
 
 	emptyQuery := base
@@ -199,118 +201,72 @@ func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, ke
 		return nil, err
 	}
 
-	if len(typed) == 0 && len(empty) == 0 {
+	typedQuery := base
+	typedQuery.Type = BeadType
+	typedQuery.EmptyType = false
+	typedQuery.Label = ""
+	typed, err := store.List(typedQuery)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(empty) == 0 && len(typed) == 0 {
 		return nil, nil
 	}
 
-	// Resolve canonical ownership for every candidate ID before accepting or
-	// repairing it. Narrowing physical reads by type/label can otherwise
-	// surface a durable record shadowed by a different-type wisp with the same
-	// ID, causing read paths to return the shadowed ID or repair paths to
-	// overwrite the canonical wisp's type.
-	seen := make(map[string]struct{}, len(typed)+len(empty))
-	canonicalByID := make(map[string]beads.Bead, len(typed)+len(empty))
-	typedCanonical := make([]beads.Bead, 0, len(typed))
-	emptyCanonical := make([]beads.Bead, 0, len(empty))
-	replacedAny := false
-	collectCanonical := func(items []beads.Bead, dst *[]beads.Bead) error {
-		for _, b := range items {
-			if _, dup := seen[b.ID]; dup {
+	candidateIDs := make(map[string]struct{}, len(empty)+len(typed))
+	ids := make([]string, 0, len(empty)+len(typed))
+	for _, group := range [][]beads.Bead{empty, typed} {
+		for _, b := range group {
+			if _, dup := candidateIDs[b.ID]; dup {
 				continue
 			}
-			seen[b.ID] = struct{}{}
-			canonical, err := store.Get(b.ID)
-			if err != nil {
-				if errors.Is(err, beads.ErrNotFound) {
-					continue
-				}
-				return err
-			}
-			if canonical.ID != b.ID {
-				continue
-			}
-			if !IsSessionBeadOrRepairable(canonical) || !base.Matches(canonical) {
-				continue
-			}
-			if canonical.Type != b.Type || canonical.Ephemeral != b.Ephemeral || canonical.NoHistory != b.NoHistory || !canonical.CreatedAt.Equal(b.CreatedAt) {
-				replacedAny = true
-			}
-			canonicalByID[canonical.ID] = canonical
-			*dst = append(*dst, canonical)
+			candidateIDs[b.ID] = struct{}{}
+			ids = append(ids, b.ID)
 		}
+	}
+
+	ownerQuery := beads.ListQuery{
+		IDs:              ids,
+		IncludeClosed:    true,
+		TierMode:         base.TierMode,
+		Live:             true,
+		Sort:             base.Sort,
+		SkipDependencies: base.SkipDependencies,
+	}
+	owners, err := beads.HandlesFor(store).Live.List(ownerQuery)
+	if err != nil {
+		return nil, err
+	}
+	matched := make([]beads.Bead, 0, len(owners))
+	for _, b := range owners {
+		if _, ok := candidateIDs[b.ID]; !ok || !base.Matches(b) {
+			continue
+		}
+		matched = append(matched, b)
+	}
+	return finishSessionMetadataMatches(store, matched, repair), nil
+}
+
+func finishSessionMetadataMatches(store beads.Store, rows []beads.Bead, repair bool) []beads.Bead {
+	if len(rows) == 0 {
 		return nil
 	}
-	if err := collectCanonical(typed, &typedCanonical); err != nil {
-		return nil, err
-	}
-	if err := collectCanonical(empty, &emptyCanonical); err != nil {
-		return nil, err
-	}
-
-	var ordered []beads.Bead
-	needsBackendOrder := (len(typedCanonical) > 0 && len(emptyCanonical) > 0) ||
-		(len(canonicalByID) > 1 && replacedAny)
-	switch {
-	case !needsBackendOrder && len(typedCanonical) == 0:
-		ordered = emptyCanonical
-	case !needsBackendOrder && len(emptyCanonical) == 0:
-		ordered = typedCanonical
-	default:
-		// Both typed and repairable records matched (or a multi-row candidate
-		// set had a cross-tier replacement). Re-query only those matched IDs
-		// without a type split so mixed holders preserve the backing store's
-		// own ordering before any repair runs.
-		ids := make([]string, 0, len(typedCanonical)+len(emptyCanonical))
-		for _, b := range typedCanonical {
-			ids = append(ids, b.ID)
+	seen := make(map[string]struct{}, len(rows))
+	out := make([]beads.Bead, 0, len(rows))
+	for _, b := range rows {
+		if _, dup := seen[b.ID]; dup || !IsSessionBeadOrRepairable(b) {
+			continue
 		}
-		for _, b := range emptyCanonical {
-			ids = append(ids, b.ID)
-		}
-		orderedQuery := base
-		orderedQuery.IDs = ids
-		orderedQuery.Type = ""
-		orderedQuery.EmptyType = false
-		orderedQuery.Label = ""
-		rows, err := store.List(orderedQuery)
-		if err != nil {
-			return nil, err
-		}
-		emitted := make(map[string]struct{}, len(canonicalByID))
-		ordered = make([]beads.Bead, 0, len(canonicalByID))
-		for _, b := range rows {
-			canonical, ok := canonicalByID[b.ID]
-			if !ok {
-				continue
-			}
-			if _, dup := emitted[canonical.ID]; dup {
-				continue
-			}
-			emitted[canonical.ID] = struct{}{}
-			ordered = append(ordered, canonical)
-		}
-		for _, b := range typedCanonical {
-			if _, dup := emitted[b.ID]; !dup {
-				emitted[b.ID] = struct{}{}
-				ordered = append(ordered, b)
-			}
-		}
-		for _, b := range emptyCanonical {
-			if _, dup := emitted[b.ID]; !dup {
-				emitted[b.ID] = struct{}{}
-				ordered = append(ordered, b)
-			}
-		}
-	}
-
-	for i := range ordered {
+		seen[b.ID] = struct{}{}
 		if repair {
-			RepairEmptyType(store, &ordered[i])
+			RepairEmptyType(store, &b)
 		} else {
-			normalizeEmptyType(&ordered[i])
+			normalizeEmptyType(&b)
 		}
+		out = append(out, b)
 	}
-	return ordered, nil
+	return out
 }
 
 func filterOutAliasMatches(in []beads.Bead, identifier string) []beads.Bead {

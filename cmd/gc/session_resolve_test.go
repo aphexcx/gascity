@@ -17,11 +17,17 @@ import (
 type listQueryCaptureStore struct {
 	beads.Store
 	listCalls []beads.ListQuery
+	getCalls  []string
 }
 
 func (s *listQueryCaptureStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	s.listCalls = append(s.listCalls, q)
 	return s.Store.List(q)
+}
+
+func (s *listQueryCaptureStore) Get(id string) (beads.Bead, error) {
+	s.getCalls = append(s.getCalls, id)
+	return s.Store.Get(id)
 }
 
 func TestResolveConfiguredNamedSessionID_BoundedListCalls(t *testing.T) {
@@ -81,10 +87,16 @@ func TestResolveConfiguredNamedSessionID_BoundedListCalls(t *testing.T) {
 	if len(store.listCalls) == 0 {
 		t.Fatalf("expected at least one List call")
 	}
-	if len(store.listCalls) != 2 {
-		t.Fatalf("List calls = %d, want 2 (typed + empty-type legs for canonical lookup)", len(store.listCalls))
+	if len(store.listCalls) != 3 {
+		t.Fatalf("List calls = %d, want 3 (empty+typed legs + ID-bounded owner List for canonical lookup)", len(store.listCalls))
+	}
+	if len(store.getCalls) != 0 {
+		t.Fatalf("Get calls = %d (%v), want 0 (ownership reads must stay batched in List)", len(store.getCalls), store.getCalls)
 	}
 	for i, q := range store.listCalls {
+		if len(q.IDs) > 0 && q.IncludeClosed && q.Live && q.TierMode == beads.TierBoth && len(q.Metadata) == 0 && q.Type == "" && !q.EmptyType && q.Label == "" {
+			continue
+		}
 		if len(q.Metadata) == 0 {
 			t.Fatalf("List call #%d has no metadata filter (would scan all beads): %+v", i, q)
 		}
@@ -140,10 +152,16 @@ func TestResolveConfiguredNamedSessionID_BoundedConflictListCalls(t *testing.T) 
 	if len(store.listCalls) == 0 {
 		t.Fatalf("expected at least one List call")
 	}
-	if len(store.listCalls) > 8 {
+	if len(store.listCalls) > 12 {
 		t.Fatalf("List calls = %d, want bounded small constant without duplicate session_name lookup", len(store.listCalls))
 	}
+	if len(store.getCalls) != 0 {
+		t.Fatalf("Get calls = %d (%v), want 0 (ownership reads must stay batched in List)", len(store.getCalls), store.getCalls)
+	}
 	for i, q := range store.listCalls {
+		if len(q.IDs) > 0 && q.IncludeClosed && q.Live && q.TierMode == beads.TierBoth && len(q.Metadata) == 0 && q.Type == "" && !q.EmptyType && q.Label == "" {
+			continue
+		}
 		if len(q.Metadata) == 0 {
 			t.Fatalf("List call #%d has no metadata filter (would scan all beads): %+v", i, q)
 		}
@@ -263,6 +281,7 @@ func TestResolveSessionIDWithConfig_UsesTargetedConfiguredNamedLookup(t *testing
 	}
 
 	startCalls := store.calls
+	store.getCalls = nil
 	id, err := resolveSessionIDWithConfig(cityPath, cfg, store, "mayor")
 	if err != nil {
 		t.Fatalf("resolveSessionIDWithConfig(mayor): %v", err)
@@ -270,19 +289,28 @@ func TestResolveSessionIDWithConfig_UsesTargetedConfiguredNamedLookup(t *testing
 	if id != b.ID {
 		t.Fatalf("got %q, want %q", id, b.ID)
 	}
-	if delta := store.calls - startCalls; delta > 2 {
-		t.Fatalf("resolveSessionIDWithConfig issued %d List calls, want ≤2 (regression risk for ga-pa57 contention)", delta)
+	if delta := store.calls - startCalls; delta > 3 {
+		t.Fatalf("resolveSessionIDWithConfig issued %d List calls, want <=3 (empty+typed legs + batched owner List)", delta)
+	}
+	if len(store.getCalls) != 1 || store.getCalls[0] != "mayor" {
+		t.Fatalf("resolveSessionIDWithConfig Get calls = %v, want only the initial direct-ID probe [mayor]", store.getCalls)
 	}
 }
 
 type countingSessionListStore struct {
 	*beads.MemStore
-	calls int
+	calls    int
+	getCalls []string
 }
 
 func (s *countingSessionListStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	s.calls++
 	return s.MemStore.List(query)
+}
+
+func (s *countingSessionListStore) Get(id string) (beads.Bead, error) {
+	s.getCalls = append(s.getCalls, id)
+	return s.MemStore.Get(id)
 }
 
 func TestResolveSessionID_DoesNotResolveHistoricalAlias(t *testing.T) {

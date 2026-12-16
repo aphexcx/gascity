@@ -925,7 +925,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 		// this fetch; a SQL LIMIT cut before that filter would silently drop
 		// page rows, so seeked reads fetch unbounded and let the Go
 		// filter+sort+limit below cut the exact page.
-		if query.SeekAfter != nil || len(query.ExcludeLabels) > 0 || query.Sort == SortCreatedDescIDAsc {
+		if query.SeekAfter != nil || len(query.ExcludeLabels) > 0 || len(query.IDs) > doltliteMaxHydrateIDsPerChunk || query.Sort == SortCreatedDescIDAsc {
 			tableLimit = 0
 		}
 		// A before-filter admits NULL-julianday rows into the SQL result (see
@@ -954,7 +954,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 		merged = filterDoltliteMetadata(merged, query.Metadata)
 	}
 	merged = filterDoltliteBeforeTimes(merged, query)
-	if len(query.ExcludeLabels) > 0 {
+	if len(query.ExcludeLabels) > 0 || len(query.IDs) > doltliteMaxHydrateIDsPerChunk {
 		kept := merged[:0]
 		for _, row := range merged {
 			if query.Matches(row) {
@@ -982,7 +982,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 // back to the full-read merge.
 func doltliteCanSelectBoundedTopN(query ListQuery, sets []doltliteTableSet, extraWhere string, limit int, orderBy string) bool {
 	return limit > 0 &&
-		len(query.ExcludeLabels) == 0 && query.Sort != SortCreatedDescIDAsc &&
+		len(query.ExcludeLabels) == 0 && len(query.IDs) == 0 && query.Sort != SortCreatedDescIDAsc &&
 		len(sets) > 1 &&
 		orderBy == "" &&
 		extraWhere == "" &&
@@ -1301,10 +1301,23 @@ func (s *DoltliteReadStore) buildDoltliteTableQuery(query ListQuery, tables dolt
 		args = append(args, query.Status)
 	}
 	if query.EmptyType {
-		where = append(where, "i.issue_type = ''")
+		where = append(where, "(i.issue_type = '' OR i.issue_type IS NULL)")
 	} else if query.Type != "" {
 		where = append(where, "i.issue_type = ?")
 		args = append(args, query.Type)
+	}
+	if len(query.IDs) > 0 {
+		ids := compactStrings(query.IDs)
+		if len(ids) == 0 {
+			return doltliteTableQuery{skipTable: true}, nil
+		}
+		if len(ids) <= doltliteMaxHydrateIDsPerChunk {
+			placeholders := strings.TrimRight(strings.Repeat("?,", len(ids)), ",")
+			where = append(where, "i.id IN ("+placeholders+")")
+			for _, id := range ids {
+				args = append(args, id)
+			}
+		}
 	}
 	if query.Assignee != "" {
 		where = append(where, "i.assignee = ?")

@@ -261,11 +261,17 @@ func (s *cachedOnlyListStoreForSessionTest) CachedList(query beads.ListQuery) ([
 type apiListQueryCaptureStore struct {
 	beads.Store
 	listCalls []beads.ListQuery
+	getCalls  []string
 }
 
 func (s *apiListQueryCaptureStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	s.listCalls = append(s.listCalls, query)
 	return s.Store.List(query)
+}
+
+func (s *apiListQueryCaptureStore) Get(id string) (beads.Bead, error) {
+	s.getCalls = append(s.getCalls, id)
+	return s.Store.Get(id)
 }
 
 type partialPrimeSessionStore struct {
@@ -5313,8 +5319,11 @@ func TestResolveConfiguredNamedSessionIDWithContext_BoundedListCalls(t *testing.
 	if id != target.ID {
 		t.Fatalf("id = %q, want canonical %q", id, target.ID)
 	}
-	if len(store.listCalls) != 2 {
-		t.Fatalf("List calls = %d, want 2 (typed + empty-type legs for canonical lookup)", len(store.listCalls))
+	if len(store.listCalls) != 3 {
+		t.Fatalf("List calls = %d, want 3 (empty+typed legs + ID-bounded owner List for canonical lookup)", len(store.listCalls))
+	}
+	if len(store.getCalls) != 0 {
+		t.Fatalf("Get calls = %d (%v), want 0 (ownership reads must stay batched in List)", len(store.getCalls), store.getCalls)
 	}
 	assertSessionResolverMetadataFilteredListCalls(t, store.listCalls)
 }
@@ -5355,8 +5364,11 @@ func TestResolveConfiguredNamedSessionIDWithContext_BoundedConflictListCalls(t *
 	if !errors.Is(err, errConfiguredNamedSessionConflict) {
 		t.Fatalf("error = %v, want errConfiguredNamedSessionConflict", err)
 	}
-	if len(store.listCalls) > 8 {
+	if len(store.listCalls) > 12 {
 		t.Fatalf("List calls = %d, want bounded small constant without duplicate session_name lookup", len(store.listCalls))
+	}
+	if len(store.getCalls) != 0 {
+		t.Fatalf("Get calls = %d (%v), want 0 (ownership reads must stay batched in List)", len(store.getCalls), store.getCalls)
 	}
 	assertSessionResolverMetadataFilteredListCalls(t, store.listCalls)
 }
@@ -5367,6 +5379,9 @@ func assertSessionResolverMetadataFilteredListCalls(t *testing.T, calls []beads.
 		t.Fatal("expected at least one List call")
 	}
 	for i, query := range calls {
+		if len(query.IDs) > 0 && query.IncludeClosed && query.Live && query.TierMode == beads.TierBoth && len(query.Metadata) == 0 && query.Type == "" && !query.EmptyType && query.Label == "" {
+			continue
+		}
 		if len(query.Metadata) == 0 {
 			t.Fatalf("List call #%d has no metadata filter (would scan broad bead sets): %+v", i, query)
 		}
