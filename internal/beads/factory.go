@@ -214,6 +214,22 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 		return opts.openBdFallback(provider, diag)
 	}
 
+	// BD_ALLOW_MIGRATE or BD_ALLOW_REMOTE_MIGRATE in gc's own environment
+	// would let the linked beads 1.4 library migrate a store behind it,
+	// one-way, at the native open (migrate_consent_env.go). Refuse native
+	// before preflight runs. The variable is not scrubbed: it is the
+	// operator's consent to the bd CLI.
+	if reason, set := MigrateConsentEnvSet(); set {
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       BeadsGateMigrateConsentEnv,
+			PreflightReason:     reason + "; the linked beads library would migrate a store behind it one-way on a native open, so the native store is not used (unset it to restore native eligibility)",
+		}
+		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
+	}
+
 	result, err := opts.PreflightChecker.Check(opts.ScopeRoot)
 	if err != nil {
 		diag := BeadsDiagnostic{
