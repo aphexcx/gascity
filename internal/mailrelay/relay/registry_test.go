@@ -220,6 +220,46 @@ func oneLine(t *testing.T, text, want string, keys ...string) {
 	}
 }
 
+func TestBrokenPinStillRevokesRegistryKeys(t *testing.T) {
+	f, reg := registryFixture(t, nil)
+	f.readSigned("beta", "beta", 200)
+	f.writePin("broken", "invalid")
+	reg.reply(200, list(f.entry("gamma", "alpha")))
+	tick(t, f.server, 1)
+	f.readSigned("beta", "beta", 401)
+	f.readSigned("gamma", "alpha", 401)
+	f.readSigned("alpha", "alpha", 200)
+}
+
+func TestStaggeredPinRemovals(t *testing.T) {
+	f := relayFixture(t, "hub", "alpha", "beta")
+	f.open()
+	f.unpin("alpha")
+	tick(t, f.server, 1)
+	f.readSigned("alpha", "alpha", 200)
+	f.unpin("beta")
+	tick(t, f.server, 1)
+	f.readSigned("alpha", "alpha", 401)
+	f.readSigned("beta", "beta", 200)
+	tick(t, f.server, 1)
+	f.readSigned("beta", "beta", 401)
+}
+
+func TestFailedReadInterruptsPinRemoval(t *testing.T) {
+	f, reg := registryFixture(t, nil)
+	reg.reply(200, list(f.entry("alpha", "beta")))
+	f.unpin("alpha")
+	tick(t, f.server, 1)
+	f.writePin("alpha", publicKey(f.sign["alpha"]))
+	f.writePin("broken", "invalid")
+	tick(t, f.server, 1)
+	f.unpin("broken")
+	f.unpin("alpha")
+	tick(t, f.server, 1)
+	f.readSigned("alpha", "beta", 401)
+	f.readSigned("alpha", "alpha", 200)
+}
+
 func TestRegistryCitySignsIn(t *testing.T) {
 	f, _ := registryFixture(t, nil)
 	oneLine(t, f.logFrom(0), "registry copy good entries=1 pinned=0 added=1 removed=0 changed=0", publicKey(f.sign["beta"]))
@@ -702,7 +742,7 @@ func (f *fixture) tickLog() string {
 // notWhole is the line a pass writes when its read of the pinned keys is not
 // whole.
 func notWhole(reason string) string {
-	return `trusted key reload failed; keeping the whole key set, no trust decision this interval reason="` + reason + `"`
+	return `trusted key reload failed; only removals allowed reason="` + reason + `"`
 }
 
 // A registry row whose key is not a real signing key makes the whole copy
@@ -766,11 +806,11 @@ func TestPinWithoutARealKeyIsRefused(t *testing.T) {
 	}
 }
 
-// In a pass whose read of the pinned keys is not whole, the relay makes no
-// trust decision: a city whose pin arrives in that pass is not taken from the
+// In a pass whose read of the pinned keys is not whole, the relay admits no
+// new keys: a city whose pin arrives in that pass is not taken from the
 // registry. The next whole read puts the pin in force and drops the registry
 // row for that city.
-func TestPinReadNotWholeMakesNoTrustDecision(t *testing.T) {
+func TestPinReadNotWholeAdmitsNoNewKeys(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string
 		breakPins    func(*fixture) (repair func())

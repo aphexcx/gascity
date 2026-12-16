@@ -3534,7 +3534,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							// assigned work and drain naturally. The same shape
 							// of protection is already applied to the
 							// orphan/suspended drain at line 754.
-							hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForReachableStore(cityPath, cfg, store, rigStores, infoByID[id])
+							hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForConfigDrift(cityPath, cfg, store, rigStores, infoByID[id])
 							if assignedErr != nil {
 								fmt.Fprintf(stderr, "session reconciler: checking assigned work before config-drift drain for %s: %v\n", name, assignedErr) //nolint:errcheck
 								continue
@@ -4780,6 +4780,65 @@ func sessionHasOpenAssignedWorkForReachableStore(
 	return assignedWorkExistsForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (bool, error) {
 		return sessionHasOpenAssignedWorkInStoreByIdentifiers(s, identifiers)
 	})
+}
+
+// sessionHasOpenAssignedWorkForConfigDrift reports whether any open or
+// in-progress work bead is assigned to the given session in its reachable
+// store(s) for the config-drift drain deferral.
+//
+// Unlike the narrow sessionAssignmentIdentifiersForConfigInfo set used by
+// close gates (which stops at {ID, session_name, configured_named_identity}),
+// this includes the session's stable alias identities (alias and
+// alias_history) — canonical singleton pool lanes, namepool members, and
+// manual aliased sessions — because `gc hook --claim` records their claims
+// under GC_ALIAS. Transient numeric pool slot aliases (multi-slot
+// non-namepool pool sessions, and stale numbered "-N" aliases on canonical
+// singleton pools) stay excluded so a rebinding pool chair never shields a
+// session from config-drift drain.
+func sessionHasOpenAssignedWorkForConfigDrift(
+	cityPath string,
+	cfg *config.City,
+	store beads.Store,
+	rigStores map[string]beads.Store,
+	info sessionpkg.Info,
+) (bool, error) {
+	identifiers := sessionConfigDriftAssignmentIdentifiers(info, cfg)
+	return assignedWorkExistsForSession(cityPath, cfg, store, rigStores, info, func(s beads.Store) (bool, error) {
+		return sessionHasOpenAssignedWorkInStoreByIdentifiers(s, identifiers)
+	})
+}
+
+func sessionConfigDriftAssignmentIdentifiers(info sessionpkg.Info, cfg *config.City) []string {
+	raw := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
+	cfgAgent := sessionAgentConfigInfo(cfg, info)
+	if !isManualSessionInfoForAgent(info, cfgAgent) &&
+		(isPoolManagedSessionInfo(info) || isEphemeralSessionInfoForAgent(info, cfgAgent)) {
+		if cfgAgent == nil || usesTransientPoolSlotIdentity(cfgAgent) {
+			return raw
+		}
+		candidates := make([]string, 0, 1+len(info.AliasHistory))
+		if al := strings.TrimSpace(info.Alias); al != "" {
+			candidates = append(candidates, al)
+		}
+		candidates = append(candidates, info.AliasHistory...)
+		for _, candidate := range candidates {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "" || nonExpandingPoolIdentitySlot(cfgAgent, candidate) > 0 {
+				continue
+			}
+			raw = append(raw, candidate)
+		}
+		return compactSessionAssignmentIdentifiers(raw)
+	}
+	if al := strings.TrimSpace(info.Alias); al != "" {
+		raw = append(raw, al)
+	}
+	for _, prior := range info.AliasHistory {
+		if prior = strings.TrimSpace(prior); prior != "" {
+			raw = append(raw, prior)
+		}
+	}
+	return compactSessionAssignmentIdentifiers(raw)
 }
 
 // assignedWorkExistsForSession is the existence probe every "does this session

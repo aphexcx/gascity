@@ -3633,6 +3633,10 @@ func TestCmdNudgeDrainStampsLastNudgeDeliveredAt(t *testing.T) {
 			item := newQueuedNudgeWithOptions("worker", "check hook output", "session", time.Now().Add(-time.Minute), queuedNudgeOptions{
 				SessionID: created.ID,
 			})
+			if tc.inject {
+				// An agent-addressed nudge only gains a recipient at delivery.
+				item.SessionID = ""
+			}
 			if err := enqueueQueuedNudgeWithStore(cityDir, beads.NudgesStore{Store: store}, item); err != nil {
 				t.Fatalf("enqueueQueuedNudgeWithStore: %v", err)
 			}
@@ -3644,6 +3648,19 @@ func TestCmdNudgeDrainStampsLastNudgeDeliveredAt(t *testing.T) {
 			}
 			if !strings.Contains(stdout.String(), "check hook output") {
 				t.Fatalf("stdout = %q, want drained nudge text", stdout.String())
+			}
+
+			state, err := nudgequeue.LoadState(cityDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantOutcome := "injected"
+			if tc.inject {
+				wantOutcome = "accepted_for_injection"
+			}
+			if len(state.Deliveries) != 1 || state.Deliveries[0].Outcome != wantOutcome ||
+				state.Deliveries[0].SessionID != created.ID || state.Deliveries[0].Message != item.Message {
+				t.Fatalf("missing recoverable %s receipt: %+v", wantOutcome, state.Deliveries)
 			}
 
 			refetched, err := store.Get(created.ID)

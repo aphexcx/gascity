@@ -315,6 +315,22 @@ func initAlreadyInitialized(stderr io.Writer) int {
 	return initExitAlreadyInitialized
 }
 
+// errInitAlreadyInitialized is returned by a check that runs before doInit
+// when it finds a folder doInit refuses as already initialized; the caller
+// answers it with initAlreadyInitialized.
+var errInitAlreadyInitialized = errors.New("already initialized")
+
+// initRefusesExistingCityFS reports whether doInit refuses cityPath as
+// already initialized: it holds the runtime scaffold, or a city.toml that
+// wiz cannot bootstrap a runtime scaffold around.
+func initRefusesExistingCityFS(fs fsys.FS, cityPath string, wiz wizardConfig) bool {
+	if cityHasScaffoldFS(fs, cityPath) {
+		return true
+	}
+	_, err := fs.Stat(filepath.Join(cityPath, citylayout.CityConfigFile))
+	return err == nil && !canBootstrapExistingCity(wiz)
+}
+
 func newInitCmd(stdout, stderr io.Writer) *cobra.Command {
 	var fileFlag string
 	var fromFlag string
@@ -556,7 +572,10 @@ func cmdInitWithPreparedWizardInternal(args []string, prepared wizardConfig, pre
 	default:
 		wiz = defaultWizardConfig()
 	}
-	if err := preflightInitSelectedProviders(wiz, skipProviderReadiness); err != nil {
+	if err := preflightInitSelectedProviders(cityPath, wiz, skipProviderReadiness); err != nil {
+		if errors.Is(err, errInitAlreadyInitialized) {
+			return initAlreadyInitialized(stderr)
+		}
 		fmt.Fprintf(stderr, "gc init: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -758,19 +777,45 @@ func stringInSlice(value string, items []string) bool {
 	return false
 }
 
-func preflightInitSelectedProviders(wiz wizardConfig, skip bool) error {
+func preflightInitSelectedProviders(cityPath string, wiz wizardConfig, skip bool) error {
 	providers := wizardProviders(wiz)
 	if skip || len(providers) == 0 {
 		return nil
+	}
+	existingCity := initRefusesExistingCityFS(fsys.OSFS{}, cityPath, wiz)
+	// A GC_PROVIDER_PROBE_PATH entry holding ".." is left out of the walk, so
+	// readiness may miss a program it names. On a folder doInit refuses as
+	// already initialized, that miss must not replace the refusal: answer the
+	// refusal here. Every other request asks readiness first. A folder gc init
+	// can resume never reaches here; it resumes before the preflight.
+	if existingCity && api.ProviderProbeDropsParentEntry() {
+		return errInitAlreadyInitialized
 	}
 	items, err := initProbeProvidersReadiness(context.Background(), providers, true)
 	if err != nil {
 		return fmt.Errorf("checking provider readiness: %w", err)
 	}
+	// A folder named in GC_PROVIDER_PROBE_PATH can let readiness find a
+	// program that the finish's provider resolution, like a session's start,
+	// looks for on PATH and does not find. Then resolve each ready provider
+	// here the way the finish will, so gc init refuses it before it writes
+	// the city; a named folder the fixed list already walks counts too, and
+	// so does an entry the walk drops. With no named folder the preflight is
+	// readiness alone, and on a folder doInit refuses as already initialized
+	// it is readiness alone too, so that refusal is not masked by the lookup.
+	resolveReady := api.ProviderProbeUsesNamedDirs() && !existingCity
 	var blockers []string
 	for _, provider := range providers {
 		item, ok := items[provider]
-		if !ok || item.Status == api.ProbeStatusConfigured {
+		if !ok {
+			continue
+		}
+		if item.Status == api.ProbeStatusConfigured {
+			if resolveReady {
+				if err := resolveInitSelectedProvider(provider); err != nil {
+					blockers = append(blockers, fmt.Sprintf("%s: %v", item.DisplayName, err))
+				}
+			}
 			continue
 		}
 		blockers = append(blockers, fmt.Sprintf("%s: %s", item.DisplayName, providerStatusSummary(item.Status)))
@@ -779,6 +824,15 @@ func preflightInitSelectedProviders(wiz wizardConfig, skip bool) error {
 		return nil
 	}
 	return fmt.Errorf("provider readiness preflight failed: %s", strings.Join(blockers, "; "))
+}
+
+// resolveInitSelectedProvider resolves a provider the wizard selected the way
+// finalizeInit's collectInitProviderTargets will: through the builtin alias
+// the scaffold writes for it, with initLookPath.
+func resolveInitSelectedProvider(provider string) error {
+	catalog := map[string]config.ProviderSpec{provider: config.BuiltinProviderAlias(provider)}
+	_, err := config.ResolveProvider(&config.Agent{Provider: provider}, &config.Workspace{}, catalog, initLookPath)
+	return err
 }
 
 func normalizeBootstrapProfile(profile string) (string, error) {
@@ -1361,13 +1415,10 @@ func warnEmptyTemplateMissingBootstrapProfile(wiz wizardConfig, stderr io.Writer
 func doInit(fs fsys.FS, cityPath string, wiz wizardConfig, nameOverride string, stdout, stderr io.Writer, preserveExisting bool) int {
 	warnEmptyTemplateMissingBootstrapProfile(wiz, stderr)
 	tomlPath := filepath.Join(cityPath, citylayout.CityConfigFile)
-	if cityHasScaffoldFS(fs, cityPath) {
+	if initRefusesExistingCityFS(fs, cityPath, wiz) {
 		return initAlreadyInitialized(stderr)
 	}
 	if _, err := fs.Stat(tomlPath); err == nil {
-		if !canBootstrapExistingCity(wiz) {
-			return initAlreadyInitialized(stderr)
-		}
 		if err := ensureCityScaffoldFS(fs, cityPath); err != nil {
 			fmt.Fprintf(stderr, "gc init: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1

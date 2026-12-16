@@ -179,8 +179,12 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		}
 		if code != 0 {
 			detail := runtime.RedactSecrets(strings.TrimSpace(string(out)), secrets)
-			return fmt.Errorf("ssh start %q: pre_start %q exited %d: %s",
+			failure := fmt.Errorf("ssh start %q: pre_start %q exited %d: %s",
 				name, runtime.RedactSecrets(cmd, secrets), code, detail)
+			if code == runtime.PreStartPendingExit && ctx.Err() == nil {
+				return fmt.Errorf("%w: %w", runtime.ErrPreStartPending, failure)
+			}
+			return failure
 		}
 	}
 

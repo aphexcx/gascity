@@ -223,7 +223,21 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 			}
 			if sn := resolveNamedSessionBeadName(input.SessionBeads, ns); sn != "" {
 				bead := findBeadBySessionName(input.SessionBeads, sn)
-				if bead != nil && !bead.DependencyOnly && !bead.Drained && bead.State != "closed" {
+				// Drained override: routed-demand wakes even a drained bead (real
+				// demand for a canonical-singleton holder, like attached/pending).
+				// named-demand stays gated because NamedSessionDemand does not filter
+				// blocked work, so exempting it would recreate the wake/drain loop the
+				// reset-pending guard prevents; ready assigned work already wakes a
+				// drained bead via assigned-work (workBeadHasAwakeDemand). work-query
+				// stays gated because it lacks UsesCanonicalSingletonPoolIdentity()
+				// scoping and risks herd-waking multi-instance pools. When both signals
+				// are set, promote named-demand to routed-demand so blocked work cannot
+				// mask live routed demand on drained or idle-latched holders.
+				if bead != nil && reason == "named-demand" && input.NamedSessionRoutedDemand[ns.Identity] {
+					reason = "routed-demand"
+				}
+				drainedExempt := reason == "routed-demand"
+				if bead != nil && !bead.DependencyOnly && (!bead.Drained || drainedExempt) && bead.State != "closed" {
 					desired[sn] = reason
 				}
 			} else {

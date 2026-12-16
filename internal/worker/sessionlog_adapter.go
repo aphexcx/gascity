@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sessionlog"
 	workertranscript "github.com/gastownhall/gascity/internal/worker/transcript"
 )
@@ -60,6 +61,36 @@ type SessionLogAdapter struct {
 	// activity memoizes derived tail activity across the per-request handles a
 	// Factory hands out. Nil (the zero adapter) derives on every call.
 	activity *DerivedActivityMemo
+}
+
+// HoldRecoveryCutoff identifies the last real answer in this exact conversation.
+// Before its first answer, only deliveries since the current start are eligible.
+func HoldRecoveryCutoff(info sessionpkg.Info, searchPaths []string) (time.Time, error) {
+	path := sessionpkg.ResolveKeyedTranscriptPath(info, searchPaths)
+	if path == "" {
+		return time.Time{}, fmt.Errorf("no keyed transcript for session %q", info.ID)
+	}
+	last, err := sessionlog.LastAnsweredTurn(sessionpkg.ProviderFamilyFromInfo(info, ""), path)
+	if err != nil || !last.IsZero() {
+		return last, err
+	}
+	start := info.CreatedAt
+	for _, raw := range []string{info.AwakeStartedAt, info.LastWokeAt, info.PendingCreateStartedAt} {
+		if raw == "" {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("reading session start: %w", err)
+		}
+		if at.After(start) {
+			start = at
+		}
+	}
+	if start.IsZero() {
+		return time.Time{}, fmt.Errorf("session %q has no recorded start", info.ID)
+	}
+	return start, nil
 }
 
 // DiscoverTranscript returns the best available transcript path for a worker.

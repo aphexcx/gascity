@@ -2,6 +2,7 @@
 package nudgequeue
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,7 @@ type Item struct {
 	BlockedBy         string     `json:"blocked_by,omitempty"`
 	ContinuationEpoch string     `json:"continuation_epoch,omitempty"`
 	Source            string     `json:"source"`
+	HoldKey           string     `json:"hold_key,omitempty"`
 	Message           string     `json:"message"`
 	Reference         *Reference `json:"reference,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
@@ -153,8 +155,9 @@ func (item Item) DraftHoldKey() string {
 	return item.Agent
 }
 
-// State is the persisted nudge queue snapshot.
+// State combines the queue and its separately persisted session holds.
 type State struct {
+	holdState             `json:"-"`
 	DraftHolds            map[string]DraftHold `json:"draft_holds,omitempty"`
 	Pending               []Item               `json:"pending,omitempty"`
 	InFlight              []Item               `json:"in_flight,omitempty"`
@@ -304,6 +307,11 @@ func SortState(state *State) {
 // fresh arrivals from changing its formatted payload. An in-flight batch or a
 // retry still in backoff holds later items without spending their attempts.
 func ClaimDueBatch(state *State, now time.Time, lease time.Duration, match func(Item) bool) []Item {
+	for _, item := range state.Pending {
+		if state.SessionHolds[item.SessionID] != nil && match(item) {
+			return nil
+		}
+	}
 	for _, item := range state.InFlight {
 		if match(item) {
 			return nil
@@ -441,13 +449,19 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	}
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
 
-	state, err := LoadState(cityPath)
+	state, previousHolds, err := loadState(cityPath)
 	if err != nil {
 		return err
 	}
 	previous := append(append([]Item(nil), state.Pending...), state.InFlight...)
+	receipts := len(state.Deliveries)
 	if err := fn(&state); err != nil {
 		return err
+	}
+	if len(state.Deliveries) > receipts {
+		if err := state.archiveReceipts(dir); err != nil {
+			return err
+		}
 	}
 	recordEndedReservations(&state, previous)
 	if len(state.DraftHolds) != 0 {
@@ -475,11 +489,76 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), append(data, '\n'), 0o644); err != nil {
 		return fmt.Errorf("write nudge queue: %w", err)
 	}
+	// Persist any expiry changes before lifting a hold. A failed hold
+	// write leaves the previous pending prefix and its replay marker intact.
+	if previousHolds == nil && len(state.SessionHolds)+len(state.HoldHistory)+len(state.ReleasedHolds)+len(state.Deliveries) == 0 {
+		return nil
+	}
+	holds, err := json.Marshal(state.holdState)
+	if err != nil {
+		return fmt.Errorf("marshal session holds: %w", err)
+	}
+	if !bytes.Equal(holds, previousHolds) {
+		if err := fsys.WriteFileAtomic(fsys.OSFS{}, holdPath(cityPath), holds, 0o600); err != nil {
+			return fmt.Errorf("write session holds: %w", err)
+		}
+	}
 	return nil
 }
 
-// LoadState reads the persisted queue state from disk.
+// archiveReceipts keeps old payloads out of the frequently rewritten snapshot.
+// Save whole hours past the replay window before committing the new snapshot.
+// A crash between writes leaves the original intact and the same batch hashes
+// to the same file on retry.
+func (state *State) archiveReceipts(dir string) error {
+	cutoff := state.Deliveries[len(state.Deliveries)-1].DeliveredAt.Add(-holdMaxAge).Truncate(time.Hour)
+	var older []HeldDelivery
+	active := state.Deliveries[:0]
+	for _, d := range state.Deliveries {
+		if d.DeliveredAt.Before(cutoff) {
+			older = append(older, d)
+		} else {
+			active = append(active, d)
+		}
+	}
+	if len(older) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(older)
+	if err != nil {
+		return fmt.Errorf("encoding delivery receipts: %w", err)
+	}
+	dir = filepath.Join(dir, "receipts")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("creating receipt archive: %w", err)
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%x.json", sha256.Sum256(data)))
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o600); err != nil {
+		return fmt.Errorf("archiving delivery receipts: %w", err)
+	}
+	state.Deliveries = active
+	return nil
+}
+
+// LoadState reads both snapshots without taking the writer lock.
 func LoadState(cityPath string) (State, error) {
+	state, _, err := loadState(cityPath)
+	return state, err
+}
+
+func loadState(cityPath string) (State, []byte, error) {
+	state, err := loadQueue(cityPath)
+	if err != nil {
+		return State{}, nil, err
+	}
+	data, err := loadHolds(cityPath, &state.holdState)
+	if err != nil {
+		return State{}, nil, err
+	}
+	return state, data, nil
+}
+
+func loadQueue(cityPath string) (State, error) {
 	data, err := os.ReadFile(StatePath(cityPath))
 	if errors.Is(err, os.ErrNotExist) {
 		return State{}, nil
@@ -513,6 +592,26 @@ func LoadState(cityPath string) (State, error) {
 // StatePath returns the persisted queue state path for a city.
 func StatePath(cityPath string) string {
 	return citylayout.RuntimePath(cityPath, "nudges", "state.json")
+}
+
+// Older queue writers replace state.json with only the fields they know.
+// Keep holds, delivery outcomes and completed holds together across upgrades.
+func holdPath(cityPath string) string {
+	return citylayout.RuntimePath(cityPath, "nudges", "holds.json")
+}
+
+func loadHolds(cityPath string, state *holdState) ([]byte, error) {
+	data, err := os.ReadFile(holdPath(cityPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read session holds: %w", err)
+	}
+	if err := json.Unmarshal(data, state); err != nil {
+		return nil, fmt.Errorf("parse session holds: %w", err)
+	}
+	return data, nil
 }
 
 // LockPath returns the queue state lock path for a city.

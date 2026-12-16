@@ -40,6 +40,7 @@ gc [flags]
 | [gc convoy](#gc-convoy) | Manage convoys — graphs of related work |
 | [gc costs](#gc-costs) | Show per-run usage and estimated cost for this city |
 | [gc dashboard](#gc-dashboard) | Serve the web dashboard on a local port and open it in your browser |
+| [gc dispatch](#gc-dispatch) | Inspect dispatch confirmation status and health |
 | [gc doctor](#gc-doctor) | Check workspace health |
 | [gc dolt-cleanup](#gc-dolt-cleanup) | Find and remove orphaned Dolt databases (Go-side core) |
 | [gc event](#gc-event) | Event operations |
@@ -1475,6 +1476,45 @@ gc dashboard serve [flags]
 |------|------|---------|-------------|
 | `--api` | string |  | GC API base URL to pass requests to instead of the supervisor's socket |
 | `--no-open` | bool |  | serve and print the dashboard address without opening a browser |
+
+## gc dispatch
+
+Inspect routed ticket claim state and run the dispatch confirmation health check.
+
+Use "gc dispatch status" to read the health file freshness and explain every
+open routed ticket that is not currently claimed by a live session.
+
+Use "gc dispatch tick" to refresh .gc/dispatch/never-silent-health.json when
+[dispatch] confirm = "on" is enabled in city.toml.
+
+```
+gc dispatch
+```
+
+| Subcommand | Description |
+|------------|-------------|
+| [gc dispatch status](#gc-dispatch-status) | Show dispatch check health and explain unclaimed routed tickets |
+| [gc dispatch tick](#gc-dispatch-tick) | Write the dispatch confirmation health file |
+
+## gc dispatch status
+
+Show whether the dispatch check is running and print one explanation line
+for every open routed ticket that is not claimed by a live session (including
+in-progress tickets whose holding session is no longer live). Read-only.
+
+```
+gc dispatch status
+```
+
+## gc dispatch tick
+
+Run one read-only dispatch confirmation check and atomically write
+.gc/dispatch/never-silent-health.json. When [dispatch] confirm is not "on",
+tick exits 0 without writing any file.
+
+```
+gc dispatch tick
+```
 
 ## gc doctor
 
@@ -4419,6 +4459,7 @@ gc session
 |------------|-------------|
 | [gc session attach](#gc-session-attach) | Attach to (or resume) a chat session |
 | [gc session close](#gc-session-close) | Close a session permanently |
+| [gc session hold](#gc-session-hold) | Hold, inspect, or replay a session's incoming deliveries |
 | [gc session kill](#gc-session-kill) | Force-kill session runtime (reconciler restarts) |
 | [gc session list](#gc-session-list) | List chat sessions |
 | [gc session logs](#gc-session-logs) | Show session logs for a session |
@@ -4462,6 +4503,28 @@ gc session close <session-id-or-alias> [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--json` | bool |  | emit JSONL |
+
+## gc session hold
+
+With --reason, keep nudges, routed orders and incoming chat in the
+durable queue without waking or suspending the session. With no flag, show
+the reason, start time and pending count. Repeating --reason keeps the queue.
+
+--release waits for an idle session and an answered summary turn, then sends
+one message at a time in arrival order, waiting for idle between turns.
+The 50-turn limit includes the summary. It lists older (over 48h), superseded
+and excess items by source and count. Their payloads stay in the queue record.
+On failure the remaining messages stay held. Arrivals during replay wait for
+the next --release. Releasing an unheld session has no effect.
+
+```
+gc session hold <id-or-alias> [--reason text | --release] [flags]
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--reason` | string |  | Set a delivery hold with this reason |
+| `--release` | bool |  | Replay the held snapshot and resume live delivery if empty |
 
 ## gc session kill
 
@@ -4592,8 +4655,10 @@ gc session nudge <id-or-alias> <message...> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--dedupe-key` | string |  | Keep only the latest nudge with this key in a session hold replay |
 | `--delivery` | string | `wait-idle` | delivery mode: immediate, wait-idle, or queue |
 | `--json` | bool |  | JSON output |
+| `--order-key` | string |  | Identify a routed order for session hold replay |
 
 ## gc session peek
 
