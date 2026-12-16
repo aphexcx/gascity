@@ -719,6 +719,16 @@ func (p *Provider) Check(recipient string) ([]mail.Message, error) {
 	return p.filterMessages(recipient, false)
 }
 
+// CheckRecipients returns unread messages matching any recipient route in one
+// message-bead read without marking them read. Empty recipients return no
+// messages.
+func (p *Provider) CheckRecipients(recipients []string) ([]mail.Message, error) {
+	if len(recipients) == 0 {
+		return nil, nil
+	}
+	return p.filterMessagesForRecipients(recipients, false)
+}
+
 // CheckAutoHandoffs returns unread continuation mail carrying both labels that
 // opt it into automatic SessionStart delivery. It deliberately excludes normal
 // mail so a recycle does not duplicate the UserPromptSubmit inbox injection.

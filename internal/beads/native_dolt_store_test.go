@@ -3333,6 +3333,9 @@ func filterNativeIssuesForTest(issues []*beadslib.Issue, filter beadslib.IssueFi
 		if len(filter.IDs) > 0 && !slices.Contains(filter.IDs, issue.ID) {
 			continue
 		}
+		if filter.SkipWisps && issue.Ephemeral {
+			continue
+		}
 		if filter.Status != nil && issue.Status != *filter.Status {
 			continue
 		}
