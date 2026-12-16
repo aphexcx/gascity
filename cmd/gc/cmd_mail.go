@@ -705,15 +705,16 @@ func formatMailCheckPartialDegradedNotice() string {
 
 // doMailCheckFallback is the direct-bd path for `gc mail check`.
 func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, stderr io.Writer) int {
-	mp, code := openCityMailProvider(stderr, "gc mail check")
-	if mp == nil {
+	cityPath, err := resolveCity()
+	mailbox, code := openResolvedCityMail(cityPath, err, stderr, "gc mail check")
+	if mailbox.provider == nil {
 		if inject {
 			return 0 // --inject always exits 0
 		}
 		return code
 	}
 
-	target, ok := resolveMailTargetFromArgs(args, stderr, "gc mail check")
+	target, ok := resolveCommandMailboxTarget(cityPath, mailbox, args, stderr, "gc mail check")
 	if !ok {
 		if inject {
 			return 0
@@ -721,7 +722,7 @@ func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, 
 		return 1
 	}
 
-	return doMailCheckTargetWithFormat(mp, target, inject, hookFormat, stdout, stderr)
+	return doMailCheckTargetWithFormat(mailbox.provider, target, inject, hookFormat, stdout, stderr)
 }
 
 // doMailCheck checks for unread messages. Without --inject, prints the count
@@ -736,7 +737,7 @@ func doMailCheckTarget(mp mail.Provider, target resolvedMailTarget, inject bool,
 }
 
 func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, inject bool, hookFormat string, stdout, stderr io.Writer) int {
-	messages, err := collectMailMessages(mp.Check, target.recipients)
+	messages, err := readMailCheck(mp, target.recipients)
 	if err != nil {
 		if inject {
 			fmt.Fprintf(stderr, "gc mail check: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1387,6 +1388,19 @@ func resolveDefaultMailSenderForCommandCachedID(cityPath string, cfg *config.Cit
 	return "", false
 }
 
+func resolveCommandMailboxTarget(cityPath string, mailbox commandMailbox, args []string, stderr io.Writer, cmdName string) (resolvedMailTarget, bool) {
+	if mailbox.sessionStore == nil {
+		return resolveMailTargetFromArgs(args, stderr, cmdName)
+	}
+	candidates := args
+	if len(candidates) == 0 {
+		candidates = defaultMailIdentityCandidates()
+	} else {
+		candidates = args[:1]
+	}
+	return resolveMailTargetCandidates(cityPath, mailbox.cfg, mailbox.sessionStore, candidates, stderr, cmdName)
+}
+
 func resolveMailTargetFromArgs(args []string, stderr io.Writer, cmdName string) (resolvedMailTarget, bool) {
 	if len(args) > 0 {
 		return resolveMailTargetsForCommand(args[0], stderr, cmdName)
@@ -1490,6 +1504,25 @@ func collectMailCounts(count func(string) (int, int, error), recipients []string
 		unread += recipientUnread
 	}
 	return total, unread, nil
+}
+
+type multiRecipientMailChecker interface {
+	CheckRecipients([]string) ([]mail.Message, error)
+}
+
+func readMailCheck(mp mail.Provider, recipients []string) ([]mail.Message, error) {
+	if batch, ok := mp.(multiRecipientMailChecker); ok && len(recipients) > 1 {
+		messages, err := batch.CheckRecipients(recipients)
+		if err != nil {
+			return nil, err
+		}
+		if messages == nil {
+			return []mail.Message{}, nil
+		}
+		sortMailByCreation(messages)
+		return messages, nil
+	}
+	return collectMailMessages(mp.Check, recipients)
 }
 
 type multiRecipientMailCounter interface {
@@ -2174,19 +2207,7 @@ func cmdMailInboxWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer)
 		return code
 	}
 
-	var target resolvedMailTarget
-	var ok bool
-	if mailbox.sessionStore == nil {
-		target, ok = resolveMailTargetFromArgs(args, stderr, "gc mail inbox")
-	} else {
-		candidates := args
-		if len(candidates) == 0 {
-			candidates = defaultMailIdentityCandidates()
-		} else {
-			candidates = args[:1]
-		}
-		target, ok = resolveMailTargetCandidates(ctx.CityPath, mailbox.cfg, mailbox.sessionStore, candidates, stderr, "gc mail inbox")
-	}
+	target, ok := resolveCommandMailboxTarget(ctx.CityPath, mailbox, args, stderr, "gc mail inbox")
 	if !ok {
 		return 1
 	}
@@ -2905,17 +2926,18 @@ func routeMailCount(_ string, args []string, c *api.Client, nilReason string, js
 
 // doMailCountFallback is the direct-bd path for `gc mail count`.
 func doMailCountFallback(args []string, jsonOut bool, stdout, stderr io.Writer) int {
-	mp, code := openCityMailProvider(stderr, "gc mail count")
-	if mp == nil {
+	cityPath, err := resolveCity()
+	mailbox, code := openResolvedCityMail(cityPath, err, stderr, "gc mail count")
+	if mailbox.provider == nil {
 		return code
 	}
 
-	target, ok := resolveMailTargetFromArgs(args, stderr, "gc mail count")
+	target, ok := resolveCommandMailboxTarget(cityPath, mailbox, args, stderr, "gc mail count")
 	if !ok {
 		return 1
 	}
 
-	return doMailCountTargetWithJSON(mp, target, jsonOut, stdout, stderr)
+	return doMailCountTargetWithJSON(mailbox.provider, target, jsonOut, stdout, stderr)
 }
 
 // doMailCount displays total/unread message counts.

@@ -1490,6 +1490,40 @@ func (s *NativeDoltStore) ListWithQueueContext(queueContext context.Context, que
 	err := s.withReadRetryQueue(context.Background(), queueContext, "list", func(ctx context.Context, storage beadslib.Storage) error {
 		decodeErr = nil
 		filter := nativeIssueFilterFromListQuery(query)
+		if assignees := nativeAssigneePushdown(query); len(assignees) > 1 {
+			rows := make([]Bead, 0)
+			indexByID := make(map[string]int)
+			for _, assignee := range assignees {
+				legFilter := filter
+				a := assignee
+				legFilter.Assignee = &a
+				issues, err := storage.SearchIssues(ctx, "", legFilter)
+				if err != nil {
+					return err
+				}
+				s.noteRows(len(issues))
+				for _, issue := range issues {
+					bead, err := beadFromNativeIssue(issue)
+					if err != nil {
+						if isNativeIssueMetadataParseError(err) {
+							if query.Sort == SortCreatedDescIDAsc {
+								decodeErr = errors.Join(decodeErr, &RowDecodeError{ID: issue.ID, Err: err})
+							}
+							continue
+						}
+						return err
+					}
+					if idx, dup := indexByID[bead.ID]; dup {
+						rows[idx] = bead
+						continue
+					}
+					indexByID[bead.ID] = len(rows)
+					rows = append(rows, bead)
+				}
+			}
+			out = ApplyListQuery(rows, query)
+			return nil
+		}
 		exactPages := query.Sort == SortCreatedDescIDAsc && filter.Limit > 0
 		var rows []Bead
 		for {
@@ -2962,11 +2996,37 @@ func nativeIssueFilterFromListQuery(query ListQuery) beadslib.IssueFilter {
 	}
 	if query.Assignee != "" {
 		filter.Assignee = &query.Assignee
+	} else if assignees := nativeAssigneePushdown(query); len(assignees) == 1 {
+		assignee := assignees[0]
+		filter.Assignee = &assignee
 	}
 	if query.ParentID != "" {
 		filter.ParentID = &query.ParentID
 	}
 	return filter
+}
+
+// nativeAssigneePushdown returns the deduplicated non-empty assignees to push
+// into beadslib.IssueFilter.Assignee when query filters by plural Assignees
+// without a singular Assignee. Any empty string in query.Assignees disables
+// pushdown so unassigned-row matches stay exact.
+func nativeAssigneePushdown(query ListQuery) []string {
+	if query.Assignee != "" || len(query.Assignees) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(query.Assignees))
+	seen := make(map[string]struct{}, len(query.Assignees))
+	for _, assignee := range query.Assignees {
+		if assignee == "" {
+			return nil
+		}
+		if _, ok := seen[assignee]; ok {
+			continue
+		}
+		seen[assignee] = struct{}{}
+		out = append(out, assignee)
+	}
+	return out
 }
 
 func nativeStoreError(id string, err error) error {
