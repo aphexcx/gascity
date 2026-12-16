@@ -2,7 +2,9 @@ package beads
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -11,6 +13,105 @@ import (
 
 	beadslib "github.com/steveyegge/beads"
 )
+
+// Exercise the native candidate query with a SQL fixture. The backing library
+// still owns hydration and merging the two physical tables.
+func TestNativeLastRunLabelCandidates(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`
+		CREATE TABLE issues (id TEXT PRIMARY KEY, created_at INTEGER, status TEXT);
+		CREATE TABLE labels (issue_id TEXT, label TEXT);
+		CREATE TABLE wisps (id TEXT PRIMARY KEY, created_at INTEGER, status TEXT);
+		CREATE TABLE wisp_labels (issue_id TEXT, label TEXT);
+		INSERT INTO issues VALUES ('i-old', 1, 'open'), ('i-last', 2, 'closed'), ('i-other', 9, 'open');
+		INSERT INTO labels VALUES ('i-old', 'order-run:rig/digest'), ('i-last', 'order-run:rig/digest'),
+			('i-other', 'order-run:digest'), ('missing', 'order-run:rig/digest');
+		INSERT INTO wisps VALUES ('w-z', 3, 'open'), ('w-a', 3, 'closed'), ('w-other', 9, 'closed');
+		INSERT INTO wisp_labels VALUES ('w-z', 'order-run:rig/digest'), ('w-a', 'order-run:rig/digest'),
+			('w-other', 'order-run:rig/digest-more');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, label string
+		want        []string
+	}{
+		{"newest and ascending ID tie", "order-run:rig/digest", []string{"w-a", "i-last"}},
+		{"exact scope", "order-run:digest", []string{"i-other"}},
+		{"no matching label", "order-run:absent", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			spy := &nativeDoltStorageSpy{searchIssues: func(_ context.Context, _ string, f beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+				calls++
+				if len(f.IDs) == 0 || !slices.Equal(f.IDs, tc.want) || !slices.Equal(f.Labels, []string{tc.label}) || f.Limit != 1 {
+					t.Fatalf("hydrating IDs %v with labels %v and limit %d, want %v, %q, 1", f.IDs, f.Labels, f.Limit, tc.want, tc.label)
+				}
+				return []*beadslib.Issue{{ID: tc.want[0], Labels: f.Labels}}, nil
+			}}
+			store := newNativeDoltStoreForTest(&metadataPageStorage{Storage: spy, db: db})
+			got, err := store.List(ListQuery{
+				Label: tc.label, IncludeClosed: true, TierMode: TierBoth,
+				Sort: SortCreatedDesc, Limit: 1, AllowBackingCreatedLimit: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tc.want) == 0 {
+				if calls != 0 || len(got) != 0 {
+					t.Fatalf("empty selection triggered %d backing searches and returned %v", calls, got)
+				}
+			} else if calls != 1 || len(got) != 1 || got[0].ID != tc.want[0] {
+				t.Fatalf("backing calls = %d, result = %v", calls, got)
+			}
+		})
+	}
+	t.Run("winner lost its label before hydration", func(t *testing.T) {
+		spy := &nativeDoltStorageSpy{searchIssues: func(_ context.Context, _ string, f beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+			// The other wisp now wins, ahead of the durable candidate.
+			id := "w-z"
+			if len(f.IDs) > 0 {
+				id = "i-last"
+			}
+			return []*beadslib.Issue{{ID: id, Labels: f.Labels}}, nil
+		}}
+		store := newNativeDoltStoreForTest(&metadataPageStorage{Storage: spy, db: db})
+		got, err := store.List(ListQuery{
+			Label: "order-run:rig/digest", IncludeClosed: true, TierMode: TierBoth,
+			Sort: SortCreatedDesc, Limit: 1, AllowBackingCreatedLimit: true,
+		})
+		if err != nil || len(got) != 1 || got[0].ID != "w-z" {
+			t.Fatalf("after label removal got %v, %v, want w-z", got, err)
+		}
+	})
+}
+
+func TestNativeLastRunExtraFilterUsesOrdinarySearch(t *testing.T) {
+	// This DB has no tables. Querying it would bypass the status constraint.
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var filter beadslib.IssueFilter
+	spy := &nativeDoltStorageSpy{searchIssues: func(_ context.Context, _ string, f beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+		filter = f
+		return nil, nil
+	}}
+	store := newNativeDoltStoreForTest(&metadataPageStorage{Storage: spy, db: db})
+	_, err = store.List(ListQuery{
+		Label: "order-run:rig/digest", IncludeClosed: true, TierMode: TierBoth, Status: "closed",
+		Sort: SortCreatedDesc, Limit: 1, AllowBackingCreatedLimit: true,
+	})
+	if err != nil || filter.Status == nil || *filter.Status != beadslib.StatusClosed || len(filter.IDs) != 0 {
+		t.Fatalf("status = %v, IDs = %v, error = %v", filter.Status, filter.IDs, err)
+	}
+}
 
 // A created-order ListQuery sort pushes down to the backing search
 // (IssueFilter.SortBy) so the caller's limit survives and the store pages
