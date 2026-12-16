@@ -79,12 +79,16 @@ func (s *Server) keySet(pinned, registry cityKeys) (*trust, error) {
 }
 
 // swapKeys swaps in set, built from pinned and registry, for every request
-// that follows. After Open the caller holds keyMu.
+// that follows. It carries over only the pairs whose two cities keep their
+// keys across the swap: a reload swaps keys twice, pins and then registry,
+// and a pair must not join one city's new key to the other's old one in
+// between. The reload republishes its whole list after its last swap. After
+// Open the caller holds keyMu.
 func (s *Server) swapKeys(set *trust, pinned, registry cityKeys) {
 	if current := s.trusted.Load(); current != nil {
-		set.pairs = current.pairs
+		set.pairs = pairsOnSameKeys(current.pairs, current.keys, set.keys)
 	}
-	s.trusted.Store(set)
+	s.publish(set)
 	s.pinned, s.fromRegistry = pinned, registry
 }
 
@@ -106,21 +110,23 @@ func (s *Server) unpinned(listed, pinned cityKeys) (cityKeys, int) {
 // Registry keys are kept without the cities they lost to a pin, so removing a
 // pin uncovers nothing from an old copy: the city comes from the registry only
 // through a newer good copy, normally the one in the interval whose whole read
-// shows the pin gone.
-func (s *Server) copyRegistry(ctx context.Context, admit bool) {
+// shows the pin gone. It reports whether the copy was whole: true with no
+// registry address set, false when the registry keys in force may hold a key
+// the registry no longer lists.
+func (s *Server) copyRegistry(ctx context.Context, admit bool) bool {
 	if s.registry == nil {
-		return
+		return true
 	}
 	listed, err := s.registry.read(ctx)
 	switch {
 	case err != nil && ctx.Err() != nil:
-		return // shutting down; not a bad copy
+		return false // shutting down; not a bad copy
 	case err != nil:
 		s.logBadCopy(err)
-		return
+		return false
 	case len(listed) == 0 && !s.config.RegistryAllowEmpty:
 		s.logBadCopy(&copyError{reason: "empty list"})
-		return
+		return false
 	}
 	next, leftOut := s.unpinned(listed, s.pinned)
 	if !admit {
@@ -132,17 +138,18 @@ func (s *Server) copyRegistry(ctx context.Context, admit bool) {
 			}
 		}
 		if len(next) == len(s.fromRegistry) {
-			return
+			return true
 		}
 	}
 	added, removed, changed := countChanges(s.fromRegistry, next)
 	set, err := s.keySet(s.pinned, next)
 	if err != nil {
 		s.logBadCopy(&copyError{reason: "verifier refused the key set", entries: len(listed)})
-		return
+		return false
 	}
 	s.swapKeys(set, s.pinned, next)
 	s.logger.Printf("registry copy good entries=%d pinned=%d added=%d removed=%d changed=%d", len(listed), leftOut, added, removed, changed)
+	return true
 }
 
 func (s *Server) logBadCopy(err error) {

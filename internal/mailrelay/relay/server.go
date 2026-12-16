@@ -1,4 +1,9 @@
 // Package relay serves sealed mail and signed public keys for configured city pairs.
+//
+// A post past a queue limit (the recipient's whole queue, the sender's share
+// of it, or the part listed peers may fill together) is refused 429 queue
+// before the post rate and the mail ID's length are checked, as a city past
+// its share of the hub's queue always was.
 package relay
 
 import (
@@ -14,6 +19,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,11 +43,16 @@ const (
 )
 
 // Config describes one relay. All processes serving it must share the same store.
-// The optional allowed-pairs file in KeysDir lists additional city pairs,
-// two whitespace-separated city IDs per line. Replace it atomically. Open
-// and each trust reload read it alongside the signing keys.
+// The optional allowed-pairs file lists the city pairs, besides the hub's, that
+// may exchange mail and keys: two whitespace-separated city IDs per line, in
+// either order, and lines starting with # are comments. Replace it atomically.
+// Open and each trust reload read it alongside the signing keys.
 type Config struct {
 	Hub, KeysDir, StorePath string
+	// AllowedPairs is the allowed-pairs file's path. Empty means the file
+	// allowed-pairs in KeysDir. A path of its own lets a deploy keep the list
+	// writable while the keys directory stays read-only.
+	AllowedPairs            string
 	MaxWait, ReloadInterval time.Duration
 	PostsPerMinute          int
 	// RegistryURL is the key registry's list of city signing keys: https, or
@@ -91,6 +102,21 @@ type Server struct {
 	pinned       cityKeys
 	fromRegistry cityKeys
 	missing      map[string]bool
+	// pairsLogged is the state of the allowed-pairs file that the last pair
+	// line logged; a copy in the same state that changes nothing is silent.
+	pairsLogged pairsFile
+	// published, when set, sees every trust set as it is published. Tests
+	// use it to check each snapshot a reload makes.
+	published func(*trust)
+}
+
+// publish makes set the trust of every request that follows. After Open the
+// caller holds keyMu.
+func (s *Server) publish(set *trust) {
+	s.trusted.Store(set)
+	if s.published != nil {
+		s.published(set)
+	}
 }
 
 // Open validates settings, opens the durable store and loads the initial
@@ -109,6 +135,9 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.AllowedPairs == "" {
+		cfg.AllowedPairs = filepath.Join(cfg.KeysDir, pairsFileName)
+	}
 	st, err := openStore(cfg.StorePath)
 	if err != nil {
 		return nil, fmt.Errorf("open relay store: %w", err)
@@ -125,7 +154,7 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 		return nil, errors.Join(fmt.Errorf("hub city %q has no pinned signing key in the keys directory", cfg.Hub), st.db.Close())
 	}
 	s.copyRegistry(context.Background(), true)
-	s.setPairs(s.loadPairs())
+	s.openPairs()
 	if err := st.sweep(context.Background(), s.now()); err != nil {
 		return nil, errors.Join(err, st.db.Close())
 	}
@@ -174,7 +203,8 @@ func (s *Server) reloadKeys() error {
 	return nil
 }
 
-// refreshKeys reports whether it is safe to admit new registry keys and pairs.
+// refreshKeys reports whether the pin scan was whole. New registry keys need
+// it; new pairs need it and a whole registry copy (refreshTrust).
 func (s *Server) refreshKeys() bool {
 	err := s.reloadKeys()
 	if err == nil {
