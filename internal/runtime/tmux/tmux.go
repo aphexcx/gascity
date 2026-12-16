@@ -2794,10 +2794,21 @@ const nudgeSubmitKeySettle = 100 * time.Millisecond
 // nudgeSubmitKeySettle between keys. Returns the first error encountered;
 // remaining keys are not sent after an error, matching sendEnter's previous
 // single-key contract (the caller decides how to react to a failed submit).
-func (t *Tmux) sendNudgeSubmitSequence(target string, keys []string) error {
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892). It is taken immediately before each key, the later keys of a
+// multi-key sequence included: a prompt can come up during the settle pause,
+// and Enter on one picks its highlighted option. A refused look is returned as
+// it is and no further key is sent.
+func (t *Tmux) sendNudgeSubmitSequence(target string, keys []string, look func() error) error {
 	for i, key := range keys {
 		if i > 0 {
 			time.Sleep(nudgeSubmitKeySettle)
+		}
+		if look != nil {
+			if err := look(); err != nil {
+				return err
+			}
 		}
 		if _, err := t.run("send-keys", "-t", paneTarget(target), key); err != nil {
 			return err
@@ -2955,13 +2966,19 @@ func isLookRefusal(err error) bool {
 // immediately before every submit key. A look that finds a prompt, or cannot
 // read the pane, aborts the nudge with no further keys sent: text typed into a
 // prompt is read as menu input, and Enter picks its highlighted option.
+//
+// "Immediately before" is meant literally: nothing that can block runs between
+// a look and its key. The reads of the paste's ownership and of the retry
+// reservation (a tmux option, and a callback that can read the whole persisted
+// queue) come before the look, and each key of a multi-key submit gets a look
+// of its own (see key).
 type nudgePromptGuard struct {
 	session, target string
 	// look returns a refusal (see isLookRefusal) when a prompt is on screen
 	// or the pane cannot be read. Nil skips the looks.
 	look func(target string) error
-	// submitsSent counts the submits the looks let through.
-	submitsSent int
+	// submitKeysPassed counts the submit keys the looks let through.
+	submitKeysPassed int
 }
 
 // check takes one look.
@@ -2972,13 +2989,16 @@ func (g *nudgePromptGuard) check() error {
 	return g.look(g.target)
 }
 
-// submit takes a look, then sends the submit keys with send.
-func (g *nudgePromptGuard) submit(send func() error) error {
+// key takes the look that goes immediately before one submit key. The key
+// senders call it once per key (sendNudgeSubmitSequence,
+// sendOwnedNudgeDraftSubmitSequence), after every ownership and reservation
+// read of that submit.
+func (g *nudgePromptGuard) key() error {
 	if err := g.check(); err != nil {
 		return err
 	}
-	g.submitsSent++
-	return send()
+	g.submitKeysPassed++
+	return nil
 }
 
 // noPendingPrompt, when set, is checked under the nudge lock before the first
@@ -3326,14 +3346,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// retries enter here; they may repeat the submit, never the paste.
 		payloadBytes = len(message)
 	} else {
-		// A last look for a permission prompt before the paste: the composer
-		// reads and the survey check above take time, and a paste into a
-		// prompt is read as menu input. The look comes before the paste's
-		// provenance is staged, so a refusal leaves no mark for a paste that
-		// was never sent.
-		if err := prompt.check(); err != nil {
-			return runtime.NudgeDelivery{}, err
-		}
+		// The reservation read and the staging of the paste's provenance come
+		// first: the reservation callback can read the whole persisted queue,
+		// and the staging runs several tmux commands. The look for a
+		// permission prompt is taken after them, immediately before the paste
+		// (see below).
 		if verifySubmit && deliveryID != "" && t.cfg.NudgeReservationInvalidated != nil {
 			pending, err := t.cfg.NudgeReservationInvalidated(session, deliveryID)
 			if err != nil {
@@ -3358,6 +3375,19 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				provenancePane = pane
 				guardOwnedDraft = true
 			}
+		}
+		// A last look for a permission prompt, immediately before the paste:
+		// the composer reads, the survey check, the reservation read and the
+		// staging above take time, and a paste into a prompt is read as menu
+		// input. A refusal retires the mark staged above, so no mark stands
+		// for a paste that was never sent.
+		if err := prompt.check(); err != nil {
+			if provenancePane != "" {
+				if clearErr := t.clearNudgeDraftProvenance(provenancePane, runtime.NudgePayloadDigest(message)); clearErr != nil {
+					log.Printf("tmux nudge: retiring the staged mark of a paste a look refused for %q: %v", target, clearErr)
+				}
+			}
+			return runtime.NudgeDelivery{}, err
 		}
 		written, err := sendText(target, message, t.cfg.NudgeReadyTimeout)
 		if err != nil {
@@ -3394,6 +3424,15 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// Escape as a semantic control key in some busy states, so default submit
 	// must not synthesize it for them.
 	if t.shouldSendEscapeBeforeEnter(target) {
+		// Escape is a key of the nudge like the submit keys, and on a
+		// permission prompt it dismisses the request: it gets its look too,
+		// immediately before it. A refusal ends the delivery the way the look
+		// before the first submit key ends it: the paste is in the input line,
+		// not submitted, and no further key is sent.
+		if err := prompt.check(); err != nil {
+			delivered = true
+			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, err
+		}
 		// See: https://github.com/anthropics/gastown/issues/307
 		_, _ = t.run("send-keys", "-t", paneTarget(target), "Escape")
 		time.Sleep(100 * time.Millisecond)
@@ -3431,7 +3470,15 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// paste. A look that let a submit through does not say so: the send after
 	// it can fail.
 	ownSubmitKeySent := false
-	sendSubmitKeys := func() error {
+	// Every submit key is preceded by a look for a permission prompt: Enter on
+	// one picks its highlighted option. The order inside a submit is fixed:
+	// first the reads that can block (the paste's retry owner, and through it
+	// the reservation callback, which can read the whole persisted queue), then
+	// for each key the look and, with nothing between them, the key
+	// (prompt.key, taken by the key senders). A prompt that comes up during the
+	// ownership reads, or between two keys of a multi-key submit, therefore
+	// gets no key.
+	sendSubmit := func() error {
 		if verifySubmit && t.cfg.NudgeReservationInvalidated != nil {
 			if _, _, err := t.nudgeDraftIdentity(session, target, runtime.NudgePayloadDigest(message)); err != nil {
 				return err
@@ -3441,16 +3488,13 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			if ownershipLost {
 				return ErrNudgeDraftDeferred
 			}
-			sent, err := t.sendNudgeDraftSubmitSequence(target, message, submitKeys, requireDetached)
+			sent, err := t.sendNudgeDraftSubmitSequence(target, message, submitKeys, requireDetached, prompt.key)
 			ownSubmitKeySent = ownSubmitKeySent || sent
 			ownershipLost = errors.Is(err, ErrNudgeDraftDeferred)
 			return err
 		}
-		return t.sendNudgeSubmitSequence(target, submitKeys)
+		return t.sendNudgeSubmitSequence(target, submitKeys, prompt.key)
 	}
-	// Every submit is preceded by a look for a permission prompt: Enter on
-	// one picks its highlighted option.
-	sendSubmit := func() error { return prompt.submit(sendSubmitKeys) }
 	// lookRefused is what the nudge reports once a look has refused a submit.
 	// The paste is in the input line either way. Before the first submit it
 	// stays there unsent and the refusal stands beside that evidence; a
@@ -3476,7 +3520,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// the paste's marks changed, no recorded rendering), and a look that could
 	// not read the pane.
 	lookRefused := func(err error) (runtime.NudgeDelivery, error) {
-		if prompt.submitsSent == 0 {
+		if prompt.submitKeysPassed == 0 {
 			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, err
 		}
 		digest := runtime.NudgePayloadDigest(message)
@@ -3833,7 +3877,7 @@ func (t *Tmux) NudgePane(pane, message string) error {
 		if attempt > 0 {
 			time.Sleep(200 * time.Millisecond)
 		}
-		if err := t.sendNudgeSubmitSequence(pane, submitKeys); err != nil {
+		if err := t.sendNudgeSubmitSequence(pane, submitKeys, nil); err != nil {
 			lastErr = err
 			continue
 		}

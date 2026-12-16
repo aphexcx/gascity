@@ -199,7 +199,7 @@ func TestExactSessionTargetsRealTmux(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, tm.stageNudgeDraftProvenance(pane, "DRAFT_MARKER"))
 				require.NoError(t, tm.confirmNudgeDraftProvenance(pane, "DRAFT_MARKER"))
-				owned, err := tm.sendNudgeDraftSubmitSequence("abc", "DRAFT_MARKER", []string{"x"}, true)
+				owned, err := tm.sendNudgeDraftSubmitSequence("abc", "DRAFT_MARKER", []string{"x"}, true, nil)
 				require.NoError(t, err)
 				require.True(t, owned)
 				awaitText("=abc:", "x")
@@ -247,7 +247,7 @@ func TestExactSessionTargetsRealTmux(t *testing.T) {
 						return err
 					}},
 					{"if-shell", func() error {
-						_, err := tm.sendNudgeDraftSubmitSequence("abc", "MARKER", []string{"x"}, true)
+						_, err := tm.sendNudgeDraftSubmitSequence("abc", "MARKER", []string{"x"}, true, nil)
 						return err
 					}},
 					{"created", func() error { _, err := tm.GetSessionCreatedUnix("abc"); return err }},

@@ -1570,6 +1570,11 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 			}
 		})
 	})
+
+	// The look is taken immediately before each key: after the reads of the
+	// paste's retry owner and of the retry reservation, and before every key
+	// of a multi-key submit.
+	t.Run("the look comes immediately before each key", checkLooksImmediatelyBeforeEachKey)
 }
 
 // busyRedraw is a pane's answer to a delivery's first Enter: a busy redraw
@@ -1651,4 +1656,279 @@ func stageOwnEarlierPaste(t *testing.T, tm *Tmux, pane *keyRecordingPane, messag
 	}
 	pane.agePaste(t, time.Minute)
 	pane.loseEnter, pane.pasted, pane.enters, pane.keys = false, false, 0, nil
+}
+
+// The look for a permission prompt (#2892) is taken immediately before each
+// key a nudge sends. Nothing that can block runs between a look and its key:
+// the reads of the paste's retry owner and of the retry reservation come
+// first, and each key of a multi-key submit has a look of its own.
+//
+// These tests put the permission prompt on screen in exactly the gaps an
+// earlier order left open: while the reservation callback runs (it can read
+// the whole persisted queue), and between two keys of one submit.
+
+// showPromptFromTheNextLook puts the approval fixture on screen from the next
+// look on, drawn in place of the input line the way Claude Code draws it.
+func showPromptFromTheNextLook(pane *keyRecordingPane) {
+	pane.promptFromLook = pane.looks + 1
+	pane.lineUnderPrompt = pane.prompt
+}
+
+// answerPrompt takes the prompt off the screen again.
+func answerPrompt(pane *keyRecordingPane) {
+	pane.promptFromLook, pane.lineUnderPrompt = 0, ""
+}
+
+// withTwoKeySubmit declares Escape then Enter as the submit sequence of a
+// Claude pane for the length of a test, the shape codex has today.
+func withTwoKeySubmit(t *testing.T) {
+	t.Helper()
+	orig := nudgeSubmitKeySequences
+	nudgeSubmitKeySequences = map[string][]string{"claude": {"Escape", "Enter"}}
+	t.Cleanup(func() { nudgeSubmitKeySequences = orig })
+}
+
+// sentKey reports whether command put key into the pane.
+func sentKey(command, key string) bool {
+	return strings.Contains(command, "send-keys") && strings.HasSuffix(command, " "+key)
+}
+
+func checkLooksImmediatelyBeforeEachKey(t *testing.T) {
+	const owner = "queued-delivery"
+
+	// The reservation read of a fresh paste. A queued delivery asks the
+	// reservation callback whether its retry batch was withdrawn before it
+	// pastes. The callback answers that the reservation is valid, and while it
+	// runs a permission prompt comes up. Nothing of the nudge reaches the
+	// session: no paste, no key, and no mark for a paste that was never sent.
+	t.Run("prompt comes up during the reservation read before the paste", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			calls := 0
+			tm.cfg.NudgeReservationInvalidated = func(string, string) (bool, error) {
+				if calls++; calls == 1 {
+					showPromptFromTheNextLook(pane)
+				}
+				return false, nil
+			}
+
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, owner, pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if calls == 0 {
+				t.Fatal("the reservation callback was never asked")
+			}
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("delivery = %+v, %v, want runtime.ErrPendingInteraction", d, err)
+			}
+			if d.Landed() || pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || pane.draft != "" {
+				t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d draft=%q, want nothing of the nudge in the session",
+					d, pane.pasted, pane.keys, pane.enters, pane.draft)
+			}
+			if mark := pane.options[nudgeDraftPayloadOption]; mark != "" {
+				t.Fatalf("payload mark = %q after a refused paste, want none for a paste that was never sent", mark)
+			}
+
+			// The prompt is answered: the retry pastes and submits once.
+			answerPrompt(pane)
+			d, err = tm.deliverNudge(t.Name(), guardedNudgeMessage, owner, pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if err != nil || !d.Landed() || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+				t.Fatalf("retry with the prompt gone: delivery = %+v, %v, submitted %q, want the message delivered once", d, err, pane.submitted)
+			}
+		})
+	})
+
+	// The gate's sequence. The paste has rendered and no prompt is up. The
+	// submit reads the paste's retry owner, which asks the reservation
+	// callback; the callback answers that the reservation is valid, and while
+	// it runs the pane changes to the approval screen. The look comes after
+	// that read and immediately before Enter, so no key of the nudge reaches
+	// the session, and the paste stays in the input line for the retry.
+	t.Run("prompt comes up during the ownership read before the first submit key", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			calls := 0
+			tm.cfg.NudgeReservationInvalidated = func(string, string) (bool, error) {
+				// The first call is the reservation read before the paste.
+				if calls++; calls == 2 {
+					if !pane.pasted {
+						t.Error("the second reservation read came before the paste")
+					}
+					showPromptFromTheNextLook(pane)
+				}
+				return false, nil
+			}
+
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, owner, pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if calls < 2 {
+				t.Fatalf("the reservation callback was asked %d times, want the read before the submit", calls)
+			}
+			if !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
+				t.Fatalf("delivery = %+v, %v, want a landed paste reported not submitted beside runtime.ErrPendingInteraction", d, err)
+			}
+			if len(pane.keys) != 0 || pane.enters != 0 || len(pane.submitted) != 0 || pane.draft != guardedNudgeMessage {
+				t.Fatalf("keys=%q enters=%d submitted=%q draft=%q, want no key once the prompt is up and the paste kept",
+					pane.keys, pane.enters, pane.submitted, pane.draft)
+			}
+
+			// The prompt is answered: the retry finds its own paste and sends
+			// the submit only.
+			answerPrompt(pane)
+			pane.pasted = false
+			d, err = tm.deliverNudge(t.Name(), guardedNudgeMessage, owner, pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if err != nil || !d.Landed() || pane.pasted || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+				t.Fatalf("retry with the prompt gone: delivery = %+v, %v, pasted=%t submitted=%q, want the kept paste submitted once",
+					d, err, pane.pasted, pane.submitted)
+			}
+		})
+	})
+
+	// A submit of two keys. The first key goes out with no prompt on screen,
+	// and the prompt comes up during the settle pause before the second: the
+	// second key gets a look of its own and is not sent.
+	t.Run("prompt comes up between the two keys of a submit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			withTwoKeySubmit(t)
+			tm, pane := newKeyRecordingPane(t)
+			shown := false
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				out, err := pane.exec(args)
+				if !shown && len(pane.keys) == 1 && sentKey(pane.keys[0], "Escape") {
+					shown = true
+					showPromptFromTheNextLook(pane)
+				}
+				return out, err
+			}}
+
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, owner, pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if !shown {
+				t.Fatalf("the first key of the submit never went out: keys=%q, delivery = %+v, %v", pane.keys, d, err)
+			}
+			if len(pane.keys) != 1 || pane.enters != 0 || len(pane.submitted) != 0 || pane.draft != guardedNudgeMessage {
+				t.Fatalf("keys=%q enters=%d submitted=%q draft=%q, want only the first key and the paste kept",
+					pane.keys, pane.enters, pane.submitted, pane.draft)
+			}
+			if !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() {
+				t.Fatalf("delivery = %+v, %v, want a landed paste beside runtime.ErrPendingInteraction", d, err)
+			}
+		})
+	})
+
+	// The recovery of an earlier paste of the nudge's own sends its submit
+	// through the same key sender. With two keys, a prompt that comes up
+	// between them stops the second.
+	t.Run("prompt comes up between the two keys of a recovery submit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			withTwoKeySubmit(t)
+			tm, pane := newKeyRecordingPane(t)
+			const earlier = "an earlier nudge"
+			stageOwnEarlierPaste(t, tm, pane, earlier)
+			shown := false
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				out, err := pane.exec(args)
+				if !shown && len(pane.keys) == 1 && sentKey(pane.keys[0], "Escape") {
+					shown = true
+					showPromptFromTheNextLook(pane)
+				}
+				return out, err
+			}}
+
+			d, err := deliverGuarded(t, tm, pane.promptGuardedPane)
+			if !shown {
+				t.Fatalf("the first key of the recovery submit never went out: keys=%q, delivery = %+v, %v", pane.keys, d, err)
+			}
+			if d.Landed() || pane.pasted || len(pane.keys) != 1 || pane.enters != 0 || len(pane.submitted) != 0 || pane.draft != earlier {
+				t.Fatalf("delivery %+v pasted=%t keys=%q enters=%d submitted=%q draft=%q, want only the first key and the earlier paste kept",
+					d, pane.pasted, pane.keys, pane.enters, pane.submitted, pane.draft)
+			}
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("delivery = %+v, %v, want runtime.ErrPendingInteraction", d, err)
+			}
+		})
+	})
+
+	// A provider family outside the no-Escape list gets an Escape before its
+	// Enter. On a permission prompt Escape dismisses the request, so it is a
+	// key of the nudge like the others and gets its look: with the prompt up
+	// after the paste, neither Escape nor Enter is sent.
+	t.Run("prompt comes up after the paste, before the Escape that precedes Enter", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			keysAtPaste := -1
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if slices.Contains(args, "show-environment") && args[len(args)-1] == "GC_PROVIDER" {
+					return "GC_PROVIDER=plainshell", nil
+				}
+				if slices.Contains(args, "display-message") && args[len(args)-1] == "#{session_name}|#{session_attached}" {
+					return t.Name() + "|0", nil
+				}
+				return pane.exec(args)
+			}}
+			inner := pane.paste()
+			paste := func(target, text string, timeout time.Duration) (int, error) {
+				keysAtPaste = len(pane.keys)
+				showPromptFromTheNextLook(pane)
+				return inner(target, text, timeout)
+			}
+
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, "", paste, tm.pendingPromptRecheck(t.Name()))
+			if keysAtPaste < 0 {
+				t.Fatalf("the nudge was never pasted: delivery = %+v, %v", d, err)
+			}
+			if len(pane.keys) != keysAtPaste || pane.enters != 0 {
+				t.Fatalf("keys after the paste = %q, enters=%d, want no key once the prompt is up", pane.keys[keysAtPaste:], pane.enters)
+			}
+			if !errors.Is(err, runtime.ErrPendingInteraction) || !d.Landed() || d.Submit != runtime.NudgeSubmitNotSubmitted {
+				t.Fatalf("delivery = %+v, %v, want a landed paste reported not submitted beside runtime.ErrPendingInteraction", d, err)
+			}
+		})
+	})
+
+	// The same family with no prompt: Escape, then Enter.
+	t.Run("Escape before Enter, no prompt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newKeyRecordingPane(t)
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if slices.Contains(args, "show-environment") && args[len(args)-1] == "GC_PROVIDER" {
+					return "GC_PROVIDER=plainshell", nil
+				}
+				if slices.Contains(args, "display-message") && args[len(args)-1] == "#{session_name}|#{session_attached}" {
+					return t.Name() + "|0", nil
+				}
+				return pane.exec(args)
+			}}
+
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, "", pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if err != nil || !d.Landed() || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+				t.Fatalf("delivery = %+v, %v, submitted %q, want the message submitted", d, err, pane.submitted)
+			}
+			var after []string
+			for _, key := range pane.keys {
+				if sentKey(key, "Escape") || sentKey(key, "Enter") {
+					after = append(after, key[strings.LastIndex(key, " ")+1:])
+				}
+			}
+			if !slices.Equal(after, []string{"Escape", "Enter"}) {
+				t.Fatalf("keys = %q, want Escape then Enter", pane.keys)
+			}
+		})
+	})
+
+	// With no prompt, the two-key submit goes out whole, each key after a
+	// look of its own.
+	t.Run("two keys, no prompt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			withTwoKeySubmit(t)
+			tm, pane := newKeyRecordingPane(t)
+
+			d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, owner, pane.paste(), tm.pendingPromptRecheck(t.Name()))
+			if err != nil || d.Submit != runtime.NudgeSubmitConfirmed || !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) {
+				t.Fatalf("delivery = %+v, %v, submitted %q, want a confirmed submit of the message", d, err, pane.submitted)
+			}
+			if len(pane.keys) != 2 || !sentKey(pane.keys[0], "Escape") || !sentKey(pane.keys[1], "Enter") {
+				t.Fatalf("keys = %q, want Escape then Enter", pane.keys)
+			}
+			if pane.looks < 4 {
+				t.Fatalf("looks = %d, want at least 4 (under the lock, before the paste, before each of the two keys)", pane.looks)
+			}
+		})
+	})
 }

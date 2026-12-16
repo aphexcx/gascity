@@ -296,7 +296,7 @@ func TestInputOpsTargetExactPane(t *testing.T) {
 		{
 			"sendNudgeSubmitSequence",
 			scriptedTargetExecutor{},
-			func(tm *Tmux) { _ = tm.sendNudgeSubmitSequence("worker-1", []string{"Enter"}) },
+			func(tm *Tmux) { _ = tm.sendNudgeSubmitSequence("worker-1", []string{"Enter"}, nil) },
 			[]string{"send-keys"},
 		},
 		{

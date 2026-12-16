@@ -253,10 +253,12 @@ func (t *Tmux) observeOwnedPaste(target, digest, draft string, read func(string)
 // the input line, once the paste's retry owner is confirmed unchanged.
 //
 // look, when set, is the delivery's look for a pending permission prompt
-// (#2892). Enter on a permission prompt picks its highlighted option, so this
-// Enter gets the look every other submit of the delivery gets, immediately
-// before the keys: a look that finds a prompt, or cannot read the pane,
-// returns its refusal and sends no key.
+// (#2892). Enter on a permission prompt picks its highlighted option, so these
+// keys get the look every other submit of the delivery gets: after the read of
+// the retry owner, which can block on the reservation callback, and
+// immediately before each key (sendOwnedNudgeDraftSubmitSequence). A look that
+// finds a prompt, or cannot read the pane, returns its refusal and sends no
+// further key.
 func (t *Tmux) submitOwnedPaste(session, target, digest, id string, look func() error) error {
 	owner, known, err := t.nudgeDraftIdentity(session, target, digest)
 	if err != nil {
@@ -265,12 +267,8 @@ func (t *Tmux) submitOwnedPaste(session, target, digest, id string, look func() 
 	if !known || owner != id {
 		return fmt.Errorf("%w: paste retry owner changed", runtime.ErrNudgeDraftUnowned)
 	}
-	if look != nil {
-		if err := look(); err != nil {
-			return err
-		}
-	}
-	_, err = t.sendOwnedNudgeDraftSubmitSequence(target, digest, t.nudgeSubmitKeySequence(target), true)
+	keys := t.nudgeSubmitKeySequence(target)
+	_, err = t.sendOwnedNudgeDraftSubmitSequence(target, digest, keys, true, look)
 	return err
 }
 
