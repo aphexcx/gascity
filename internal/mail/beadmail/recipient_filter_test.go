@@ -130,6 +130,9 @@ func issueMatchesNativeFilter(iss *beadslib.Issue, filter beadslib.IssueFilter) 
 	if filter.Ephemeral != nil && iss.Ephemeral != *filter.Ephemeral {
 		return false
 	}
+	if filter.SkipWisps && iss.Ephemeral {
+		return false
+	}
 	if filter.Assignee != nil && iss.Assignee != *filter.Assignee {
 		return false
 	}
@@ -602,4 +605,161 @@ func TestMailReadRecipientWithNoMail(t *testing.T) {
 			t.Fatalf("CheckRecipients(nil) made %d message searches, want 0", len(storage.messageSearches))
 		}
 	})
+}
+
+type twoTableNativeMailStorage struct {
+	beads.NativeStorage
+	durable   []*beadslib.Issue
+	wisps     []*beadslib.Issue
+	closedIDs []string
+}
+
+func (s *twoTableNativeMailStorage) Close() error { return nil }
+
+func (s *twoTableNativeMailStorage) GetIssue(_ context.Context, id string) (*beadslib.Issue, error) {
+	for _, iss := range s.wisps {
+		if iss.ID == id {
+			return cloneRecordedIssue(iss), nil
+		}
+	}
+	for _, iss := range s.durable {
+		if iss.ID == id {
+			return cloneRecordedIssue(iss), nil
+		}
+	}
+	return nil, errors.New("not found: issue " + id)
+}
+
+func (s *twoTableNativeMailStorage) CloseIssue(_ context.Context, id, _, _, _ string) error {
+	s.closedIDs = append(s.closedIDs, id)
+	for _, iss := range s.wisps {
+		if iss.ID == id {
+			iss.Status = beadslib.StatusClosed
+			return nil
+		}
+	}
+	for _, iss := range s.durable {
+		if iss.ID == id {
+			iss.Status = beadslib.StatusClosed
+			return nil
+		}
+	}
+	return errors.New("not found: issue " + id)
+}
+
+func (s *twoTableNativeMailStorage) SearchIssues(_ context.Context, _ string, filter beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+	match := func(rows []*beadslib.Issue) []*beadslib.Issue {
+		var out []*beadslib.Issue
+		for _, iss := range rows {
+			if issueMatchesNativeFilter(iss, filter) {
+				out = append(out, cloneRecordedIssue(iss))
+			}
+		}
+		return out
+	}
+	durable := match(s.durable)
+	if filter.SkipWisps {
+		return durable, nil
+	}
+	wisps := match(s.wisps)
+	byID := make(map[string]*beadslib.Issue, len(durable)+len(wisps))
+	order := make([]string, 0, len(durable)+len(wisps))
+	for _, iss := range durable {
+		byID[iss.ID] = iss
+		order = append(order, iss.ID)
+	}
+	for _, iss := range wisps {
+		if _, seen := byID[iss.ID]; !seen {
+			order = append(order, iss.ID)
+		}
+		byID[iss.ID] = iss
+	}
+	out := make([]*beadslib.Issue, 0, len(order))
+	for _, id := range order {
+		out = append(out, byID[id])
+	}
+	return out, nil
+}
+
+func TestArchiveMatchingExcludesShadowedDurableCollision(t *testing.T) {
+	base := time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC)
+	storage := &twoTableNativeMailStorage{
+		durable: []*beadslib.Issue{{
+			ID:        "msg-collision",
+			Title:     "Notice",
+			Status:    beadslib.StatusOpen,
+			IssueType: beadslib.IssueType(messageBeadType),
+			Assignee:  "human",
+			Sender:    "sender",
+			Priority:  2,
+			CreatedAt: base,
+			Ephemeral: false,
+		}},
+		wisps: []*beadslib.Issue{
+			{
+				ID:        "msg-collision",
+				Title:     "Handoff",
+				Status:    beadslib.StatusOpen,
+				IssueType: beadslib.IssueType(messageBeadType),
+				Assignee:  "other-recipient",
+				Sender:    "sender",
+				Priority:  2,
+				CreatedAt: base.Add(time.Minute),
+				Ephemeral: true,
+			},
+			{
+				ID:        "msg-third",
+				Title:     "Unrelated",
+				Status:    beadslib.StatusOpen,
+				IssueType: beadslib.IssueType(messageBeadType),
+				Assignee:  "third-recipient",
+				Sender:    "sender",
+				Priority:  2,
+				CreatedAt: base.Add(2 * time.Minute),
+				Ephemeral: true,
+			},
+		},
+	}
+	provider := New(beads.NewNativeDoltStoreWithStorage(storage, "test"))
+
+	archived, results, err := provider.ArchiveMatching(ArchiveFilter{
+		Recipients:    []string{"human"},
+		SubjectPrefix: "Notice",
+	})
+	if err != nil {
+		t.Fatalf("ArchiveMatching: %v", err)
+	}
+	if len(archived) != 0 || len(results) != 0 || len(storage.closedIDs) != 0 {
+		t.Fatalf("ArchiveMatching archived=%+v results=%+v closedIDs=%v, want none", archived, results, storage.closedIDs)
+	}
+
+	otherInbox, err := provider.Inbox("other-recipient")
+	if err != nil {
+		t.Fatalf("Inbox(other-recipient): %v", err)
+	}
+	if len(otherInbox) != 1 || otherInbox[0].ID != "msg-collision" || otherInbox[0].Subject != "Handoff" {
+		t.Fatalf("Inbox(other-recipient) = %+v, want intact canonical wisp Handoff", otherInbox)
+	}
+
+	revNotice, err := provider.ArchiveCandidates(ArchiveFilter{
+		Recipients:    []string{"other-recipient", "human"},
+		SubjectPrefix: "Notice",
+	})
+	if err != nil {
+		t.Fatalf("ArchiveCandidates(reversed Notice): %v", err)
+	}
+	if len(revNotice) != 0 {
+		t.Fatalf("ArchiveCandidates(reversed Notice) = %+v, want empty", revNotice)
+	}
+
+	revHandoff, err := provider.ArchiveCandidates(ArchiveFilter{
+		Recipients:    []string{"other-recipient", "human"},
+		SubjectPrefix: "Handoff",
+	})
+	if err != nil {
+		t.Fatalf("ArchiveCandidates(reversed Handoff): %v", err)
+	}
+	if len(revHandoff) != 1 || revHandoff[0].ID != "msg-collision" || revHandoff[0].To != "other-recipient" {
+		t.Fatalf("ArchiveCandidates(reversed Handoff) = %+v, want canonical wisp for other-recipient", revHandoff)
+	}
 }

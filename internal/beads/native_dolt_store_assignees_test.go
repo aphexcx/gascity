@@ -29,10 +29,14 @@ func TestNativeDoltStoreListAssigneesPushesIntoBackingSearch(t *testing.T) {
 	var loadedOther []string
 	storage := &nativeDoltStorageSpy{
 		searchIssues: func(_ context.Context, _ string, filter beadslib.IssueFilter) ([]*beadslib.Issue, error) {
-			if filter.Assignee == nil {
-				askedAssignees = append(askedAssignees, "<nil>")
-			} else {
-				askedAssignees = append(askedAssignees, *filter.Assignee)
+			if !filter.SkipWisps {
+				if filter.Assignee == nil {
+					askedAssignees = append(askedAssignees, "<nil>")
+				} else {
+					askedAssignees = append(askedAssignees, *filter.Assignee)
+				}
+			} else if filter.Assignee == nil {
+				t.Errorf("durable SkipWisps probe had nil Assignee")
 			}
 			matched := filterNativeIssuesForTest(corpus, filter)
 			for _, iss := range matched {
@@ -141,6 +145,9 @@ func TestNativeDoltStoreListAssigneesDedupesConcurrentReassignment(t *testing.T)
 			if filter.Assignee == nil {
 				t.Fatal("expected per-assignee filter, got nil Assignee")
 			}
+			if filter.SkipWisps {
+				return nil, nil
+			}
 			// Simulate a bead moving from route-a to route-b between legs.
 			return []*beadslib.Issue{{
 				ID:        "msg-moved",
@@ -175,6 +182,9 @@ func TestNativeDoltStoreListAssigneesPreservesDecodeErrorReporting(t *testing.T)
 		searchIssues: func(_ context.Context, _ string, filter beadslib.IssueFilter) ([]*beadslib.Issue, error) {
 			if filter.Assignee == nil {
 				t.Fatal("expected per-assignee filter, got nil Assignee")
+			}
+			if filter.SkipWisps {
+				return nil, nil
 			}
 			switch *filter.Assignee {
 			case "route-a":
@@ -256,4 +266,284 @@ func TestSQLiteStoreListAssigneesPushesSQLInClause(t *testing.T) {
 		t.Fatalf("List: %v", err)
 	}
 	assertBeadIDsForTest(t, got, "msg-a", "msg-b")
+}
+
+func TestNativeDoltStoreListAssigneesRestoresNativeOrderBeforeLimit(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC)
+	t1 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)
+	t3 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("reversed assignee order prefers newer equal-priority molecule", func(t *testing.T) {
+		corpus := []*beadslib.Issue{
+			{ID: "mol-old", Title: "older molecule", Status: beadslib.StatusInProgress, IssueType: beadslib.IssueType("molecule"), Assignee: "session-alias", Priority: 2, CreatedAt: t1, Ephemeral: true},
+			{ID: "mol-new", Title: "newer molecule", Status: beadslib.StatusInProgress, IssueType: beadslib.IssueType("molecule"), Assignee: "session-id", Priority: 2, CreatedAt: t2, Ephemeral: true},
+		}
+		store := newNativeDoltStoreForTest(&nativeDoltStorageSpy{
+			searchIssues: func(_ context.Context, _ string, filter beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+				if filter.SkipWisps {
+					return nil, nil
+				}
+				return filterNativeIssuesForTest(corpus, filter), nil
+			},
+		})
+
+		for _, assignees := range [][]string{
+			{"session-alias", "session-id"},
+			{"session-id", "session-alias"},
+		} {
+			gotAll, err := store.List(ListQuery{
+				Status:    "in_progress",
+				Type:      "molecule",
+				TierMode:  TierBoth,
+				Assignees: assignees,
+				Limit:     5,
+			})
+			if err != nil {
+				t.Fatalf("List(%v, limit=5): %v", assignees, err)
+			}
+			assertBeadIDsForTest(t, gotAll, "mol-new", "mol-old")
+
+			gotOne, err := store.List(ListQuery{
+				Status:    "in_progress",
+				Type:      "molecule",
+				TierMode:  TierBoth,
+				Assignees: assignees,
+				Limit:     1,
+			})
+			if err != nil {
+				t.Fatalf("List(%v, limit=1): %v", assignees, err)
+			}
+			assertBeadIDsForTest(t, gotOne, "mol-new")
+		}
+	})
+
+	t.Run("priority asc created desc id asc applied before limit", func(t *testing.T) {
+		corpus := []*beadslib.Issue{
+			{ID: "id-p3-newest", Title: "p3", Status: beadslib.StatusOpen, IssueType: beadslib.IssueType("message"), Assignee: "route-b", Priority: 3, CreatedAt: t3, Ephemeral: true},
+			{ID: "id-p2-old", Title: "p2 old", Status: beadslib.StatusOpen, IssueType: beadslib.IssueType("message"), Assignee: "route-b", Priority: 2, CreatedAt: t1, Ephemeral: true},
+			{ID: "id-p2-tie-b", Title: "p2 tie b", Status: beadslib.StatusOpen, IssueType: beadslib.IssueType("message"), Assignee: "route-b", Priority: 2, CreatedAt: t2, Ephemeral: true},
+			{ID: "id-p2-tie-a", Title: "p2 tie a", Status: beadslib.StatusOpen, IssueType: beadslib.IssueType("message"), Assignee: "route-a", Priority: 2, CreatedAt: t2, Ephemeral: true},
+			{ID: "id-p1-oldest", Title: "p1", Status: beadslib.StatusOpen, IssueType: beadslib.IssueType("message"), Assignee: "route-a", Priority: 1, CreatedAt: t0, Ephemeral: true},
+		}
+		store := newNativeDoltStoreForTest(&nativeDoltStorageSpy{
+			searchIssues: func(_ context.Context, _ string, filter beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+				if filter.SkipWisps {
+					return nil, nil
+				}
+				return filterNativeIssuesForTest(corpus, filter), nil
+			},
+		})
+
+		for _, assignees := range [][]string{
+			{"route-b", "route-a"},
+			{"route-a", "route-b"},
+		} {
+			gotAll, err := store.List(ListQuery{
+				Type:      "message",
+				Status:    "open",
+				TierMode:  TierBoth,
+				Assignees: assignees,
+			})
+			if err != nil {
+				t.Fatalf("List(%v): %v", assignees, err)
+			}
+			assertBeadIDsForTest(t, gotAll, "id-p1-oldest", "id-p2-tie-a", "id-p2-tie-b", "id-p2-old", "id-p3-newest")
+
+			gotTop3, err := store.List(ListQuery{
+				Type:      "message",
+				Status:    "open",
+				TierMode:  TierBoth,
+				Assignees: assignees,
+				Limit:     3,
+			})
+			if err != nil {
+				t.Fatalf("List(%v, limit=3): %v", assignees, err)
+			}
+			assertBeadIDsForTest(t, gotTop3, "id-p1-oldest", "id-p2-tie-a", "id-p2-tie-b")
+		}
+	})
+}
+
+func TestNativeDoltStoreListAssigneesResolvesCanonicalWispBeforeFilter(t *testing.T) {
+	t1 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 7, 1, 10, 1, 0, 0, time.UTC)
+
+	durableTable := []*beadslib.Issue{
+		{
+			ID: "msg-dup", Title: "Notice", Status: beadslib.StatusOpen,
+			IssueType: beadslib.IssueType("message"), Assignee: "human",
+			Priority: 2, CreatedAt: t1, Ephemeral: false,
+		},
+		{
+			ID: "msg-closed-shadow", Title: "Stale open", Status: beadslib.StatusOpen,
+			IssueType: beadslib.IssueType("message"), Assignee: "human",
+			Priority: 2, CreatedAt: t1, Ephemeral: false,
+		},
+		{
+			ID: "msg-durable-only", Title: "Durable Only", Status: beadslib.StatusOpen,
+			IssueType: beadslib.IssueType("message"), Assignee: "durable-user",
+			Priority: 2, CreatedAt: t2, Ephemeral: false,
+		},
+	}
+	wispsTable := []*beadslib.Issue{
+		{
+			ID: "msg-dup", Title: "Handoff", Status: beadslib.StatusOpen,
+			IssueType: beadslib.IssueType("message"), Assignee: "other-recipient",
+			Priority: 2, CreatedAt: t2, Ephemeral: true,
+		},
+		{
+			ID: "msg-closed-shadow", Title: "Closed canonical", Status: beadslib.StatusClosed,
+			IssueType: beadslib.IssueType("message"), Assignee: "human",
+			Priority: 2, CreatedAt: t2, Ephemeral: true,
+		},
+		{
+			ID: "msg-third", Title: "Unrelated", Status: beadslib.StatusOpen,
+			IssueType: beadslib.IssueType("message"), Assignee: "third-recipient",
+			Priority: 2, CreatedAt: t2, Ephemeral: true,
+		},
+	}
+
+	matchTable := func(rows []*beadslib.Issue, filter beadslib.IssueFilter) []*beadslib.Issue {
+		var matched []*beadslib.Issue
+		for _, iss := range rows {
+			if len(filter.IDs) > 0 && !slices.Contains(filter.IDs, iss.ID) {
+				continue
+			}
+			if filter.IssueType != nil && iss.IssueType != *filter.IssueType {
+				continue
+			}
+			if filter.Status != nil && iss.Status != *filter.Status {
+				continue
+			}
+			if len(filter.ExcludeStatus) > 0 && slices.Contains(filter.ExcludeStatus, iss.Status) {
+				continue
+			}
+			if filter.Ephemeral != nil && iss.Ephemeral != *filter.Ephemeral {
+				continue
+			}
+			if filter.Assignee != nil && iss.Assignee != *filter.Assignee {
+				continue
+			}
+			matched = append(matched, cloneNativeIssueForTest(iss))
+		}
+		return matched
+	}
+
+	var loadedThird []string
+	storage := &nativeDoltStorageSpy{
+		searchIssues: func(_ context.Context, _ string, filter beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+			durableMatches := matchTable(durableTable, filter)
+			if filter.SkipWisps {
+				return durableMatches, nil
+			}
+			wispMatches := matchTable(wispsTable, filter)
+			byID := make(map[string]*beadslib.Issue, len(durableMatches)+len(wispMatches))
+			order := make([]string, 0, len(durableMatches)+len(wispMatches))
+			for _, iss := range durableMatches {
+				byID[iss.ID] = iss
+				order = append(order, iss.ID)
+			}
+			for _, iss := range wispMatches {
+				if _, seen := byID[iss.ID]; !seen {
+					order = append(order, iss.ID)
+				}
+				byID[iss.ID] = iss // wisp shadows durable copy on matching ID
+			}
+			out := make([]*beadslib.Issue, 0, len(order))
+			for _, id := range order {
+				iss := byID[id]
+				if iss.Assignee == "third-recipient" {
+					loadedThird = append(loadedThird, iss.ID)
+				}
+				out = append(out, iss)
+			}
+			return out, nil
+		},
+	}
+	store := newNativeDoltStoreForTest(storage)
+
+	t.Run("single route excludes shadowed durable copy", func(t *testing.T) {
+		loadedThird = nil
+		got, err := store.List(ListQuery{
+			Type:      "message",
+			Status:    "open",
+			TierMode:  TierBoth,
+			Assignees: []string{"human"},
+		})
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("List(human) = %+v, want empty (stale durable copies must be shadowed by canonical wisps)", got)
+		}
+		if len(loadedThird) > 0 {
+			t.Fatalf("loaded unrelated recipient rows: %v", loadedThird)
+		}
+	})
+
+	t.Run("multi route disjoint aliases excludes shadowed durable copy", func(t *testing.T) {
+		loadedThird = nil
+		got, err := store.List(ListQuery{
+			Type:      "message",
+			Status:    "open",
+			TierMode:  TierBoth,
+			Assignees: []string{"human", "human-alias"},
+		})
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("List(human, human-alias) = %+v, want empty", got)
+		}
+		if len(loadedThird) > 0 {
+			t.Fatalf("loaded unrelated recipient rows: %v", loadedThird)
+		}
+	})
+
+	t.Run("multi route canonical and reversed order keep canonical wisp", func(t *testing.T) {
+		for _, assignees := range [][]string{
+			{"human", "other-recipient"},
+			{"other-recipient", "human"},
+		} {
+			loadedThird = nil
+			got, err := store.List(ListQuery{
+				Type:      "message",
+				Status:    "open",
+				TierMode:  TierBoth,
+				Assignees: assignees,
+			})
+			if err != nil {
+				t.Fatalf("List(%v): %v", assignees, err)
+			}
+			assertBeadIDsForTest(t, got, "msg-dup")
+			if got[0].Assignee != "other-recipient" || got[0].Title != "Handoff" {
+				t.Fatalf("List(%v)[0] = {Assignee:%q Title:%q}, want canonical wisp {Assignee:%q Title:%q}",
+					assignees, got[0].Assignee, got[0].Title, "other-recipient", "Handoff")
+			}
+			if len(loadedThird) > 0 {
+				t.Fatalf("List(%v) loaded unrelated recipient rows: %v", assignees, loadedThird)
+			}
+		}
+	})
+
+	t.Run("unshadowed durable row remains visible", func(t *testing.T) {
+		loadedThird = nil
+		got, err := store.List(ListQuery{
+			Type:      "message",
+			Status:    "open",
+			TierMode:  TierBoth,
+			Assignees: []string{"durable-user"},
+		})
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		assertBeadIDsForTest(t, got, "msg-durable-only")
+		if got[0].Title != "Durable Only" {
+			t.Fatalf("got Title = %q, want Durable Only", got[0].Title)
+		}
+		if len(loadedThird) > 0 {
+			t.Fatalf("loaded unrelated recipient rows: %v", loadedThird)
+		}
+	})
 }
