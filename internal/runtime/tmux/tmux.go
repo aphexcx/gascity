@@ -3071,6 +3071,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// receiptRecorded says this delivery left its retry receipt, the retained
 	// mark its owner's next delivery reads against the paste's mark.
 	receiptRecorded := false
+	// unresolvedBehindLook says a look refused a re-send of this delivery and
+	// it could hold no retry receipt: it ended unresolved with the refusing
+	// screen still up (see lookRefused).
+	unresolvedBehindLook := false
 	var prefix string
 	defer func() {
 		if !delivered {
@@ -3118,8 +3122,12 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// that mark on the same empty line, and the retry would end as lost
 		// ownership, a dead letter for a message that was submitted. The mark
 		// stays for the retry.
+		//
+		// A delivery that ended unresolved behind a refused look has the
+		// refusing screen still up, and that read would not be of the line
+		// either. Its marks stay as they are too.
 		awaitsReceipt := receiptRecorded && delivery.Submit == runtime.NudgeSubmitUnconfirmed
-		if canClear && verifySubmit && !submitted && !awaitsReceipt && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
+		if canClear && verifySubmit && !submitted && !awaitsReceipt && !unresolvedBehindLook && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
 			content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 			if err == nil {
 				reading := readNudgeComposer(content, t.resolveIdlePromptPrefix(session), waitForRender)
@@ -3515,10 +3523,20 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// empty line acknowledges the message, the unchanged paste gets one Enter,
 	// other text ends as lost ownership with that text kept.
 	//
+	// A retry owner on a Claude pane whose submit key went out and who can hold
+	// no receipt (a client attached, the paste's marks changed, no reusable
+	// rendering, recovery disabled, the mark not written) must not end
+	// unconfirmed with nothing beside it: its retry would find an empty line
+	// after a submit that took and paste the message a second time. That
+	// delivery ends unresolved, as lost ownership: the submit may have taken,
+	// nothing on the pane can settle it, and automatic replay stops. It leaves
+	// the unresolved mark under its identity, so a retry that comes anyway is
+	// answered the same way before anything is read or typed
+	// (recoveredNudgeStatus), and it takes no closing read under the prompt.
+	//
 	// The other refused re-sends keep their ending, unconfirmed with no error:
-	// a delivery that can hold no receipt (no retry owner, a client attached,
-	// the paste's marks changed, no recorded rendering), and a look that could
-	// not read the pane.
+	// a delivery with no retry owner, a family with no retry receipts, and a
+	// look that could not read the pane after the receipt was recorded.
 	lookRefused := func(err error) (runtime.NudgeDelivery, error) {
 		if prompt.submitKeysPassed == 0 {
 			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, err
@@ -3537,6 +3555,14 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; submit not re-sent, retry receipt recorded=%t: %v", target, digest, receipt, err)
 		if receipt && errors.Is(err, runtime.ErrPendingInteraction) {
 			return unconfirmed, err
+		}
+		if !receipt && ownSubmitKeySent && deliveryID != "" && waitForRender {
+			if _, markErr := t.run("set-option", "-p", "-t", exactPaneTarget(target), recoveredNudgeOption(deliveryID), unresolvedNudgePayload(digest)); markErr != nil {
+				log.Printf("tmux nudge: recording the unresolved submit of %q: %v", target, markErr)
+			}
+			log.Printf("tmux nudge: target=%q digest=%s reason=submit_unresolved; a submit key went out, a look refused the re-send and no retry receipt could be recorded; automatic replay stopped", target, digest)
+			unresolvedBehindLook = true
+			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitOwnershipLost}, nil
 		}
 		return unconfirmed, nil
 	}

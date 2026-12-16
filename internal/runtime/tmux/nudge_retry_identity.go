@@ -21,6 +21,17 @@ func retainedNudgeOption(id string) string {
 	return "@gc-nudge-retained-" + runtime.NudgePayloadDigest(id)
 }
 
+// unresolvedNudgePayload is the value a delivery leaves in its recovered-receipt
+// slot when a submit key of its own went out, a look refused the re-send, and
+// it could hold no retry receipt (a client attached, no reusable rendering).
+// Whether the message was submitted cannot be settled from the pane. The value
+// grants nothing: it only makes a retry under the same identity end as lost
+// ownership before it reads or types anything, so an empty input line after a
+// submit that took is never read as leave to paste a second copy.
+func unresolvedNudgePayload(digest string) string {
+	return "unresolved:" + digest
+}
+
 // A reset is evidence for the interrupted delivery only. It never grants
 // permission to send Enter, even if someone types the same text again.
 func resetNudgePayload(digest, id string) string {
@@ -188,6 +199,14 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string, look func() erro
 		// acknowledgement was lost. Only resume a still-visible owned draft.
 		digest, _, _ := strings.Cut(strings.TrimSpace(shape), ":")
 		value = "pending:" + digest
+	}
+	if strings.HasPrefix(value, "unresolved:") {
+		// An earlier delivery under this identity sent a submit key and ended
+		// with no receipt it could hold (see unresolvedNudgePayload). Nothing
+		// on the pane can tell a submit that took from a line someone
+		// cleared, so the retry is not allowed a fresh paste and the message
+		// is not acknowledged: terminal, for an operator to look at.
+		return runtime.NudgeSubmitOwnershipLost, nil
 	}
 	if strings.HasPrefix(value, "pending:") {
 		// A crash or failed acknowledgement after Enter cannot license a fresh
