@@ -169,7 +169,7 @@ func TestNudgeHookPhaseOnRealTmux(t *testing.T) {
 		tm, control, events := start(t, "hpoutlast", 6*time.Second)
 		control("hook-after-paste:60")
 		began := time.Now()
-		d, err := tm.deliverNudge(session, message, "", tm.sendKeysLiteralWithRetry)
+		d, err := tm.deliverNudge(session, message, "", tm.sendKeysLiteralWithRetry, nil)
 		t.Logf("first attempt returned after %s: %+v %v", time.Since(began).Round(time.Millisecond), d, err)
 		if !errors.Is(err, errNudgeAwaitingRender) || d.Submit != runtime.NudgeSubmitUnconfirmed || !d.Landed() {
 			t.Fatalf("delivery=%+v err=%v, want unconfirmed with errNudgeAwaitingRender", d, err)

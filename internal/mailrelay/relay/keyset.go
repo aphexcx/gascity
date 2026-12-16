@@ -79,8 +79,11 @@ func (s *Server) keySet(pinned, registry cityKeys) (*trust, error) {
 }
 
 // swapKeys swaps in set, built from pinned and registry, for every request
-// that follows. The caller holds keyMu.
+// that follows. After Open the caller holds keyMu.
 func (s *Server) swapKeys(set *trust, pinned, registry cityKeys) {
+	if current := s.trusted.Load(); current != nil {
+		set.pairs = current.pairs
+	}
 	s.trusted.Store(set)
 	s.pinned, s.fromRegistry = pinned, registry
 }
@@ -108,8 +111,6 @@ func (s *Server) copyRegistry(ctx context.Context, admit bool) {
 	if s.registry == nil {
 		return
 	}
-	s.keyMu.Lock()
-	defer s.keyMu.Unlock()
 	listed, err := s.registry.read(ctx)
 	switch {
 	case err != nil && ctx.Err() != nil:
