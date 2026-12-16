@@ -22,7 +22,11 @@ const (
 	batchCount    = 32
 	batchBytes    = 2 * envelope.MaxEnvelopeSize
 	queueCapacity = 1024
-	maxGrantID    = 128
+	// The hub has room for sixteen full sender shares. Other recipients
+	// have only one eligible sender and retain their entire queue.
+	hubShare   = queueCapacity / 16
+	maxMailID  = 128
+	maxGrantID = 128
 )
 
 var (
@@ -38,11 +42,16 @@ type Delivery struct {
 	Envelope []byte `json:"envelope"`
 }
 
-type store struct{ db *sql.DB }
+type store struct {
+	db         *sql.DB
+	generation string
+}
 
 // Labels survive acknowledgement, allowing a sender to retry a lost response.
 // Queue counters survive both acknowledgement and expiry.
 const schema = `
+CREATE TABLE IF NOT EXISTS generation(singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL);
+INSERT OR IGNORE INTO generation VALUES(1, lower(hex(randomblob(16))));
 CREATE TABLE IF NOT EXISTS queues(city TEXT PRIMARY KEY, last INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS labels(
  id BLOB PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL,
@@ -54,6 +63,13 @@ CREATE TABLE IF NOT EXISTS envelopes(
  PRIMARY KEY(city, number)
 );
 CREATE INDEX IF NOT EXISTS envelopes_received ON envelopes(received);
+CREATE TABLE IF NOT EXISTS queue_senders(
+ city TEXT NOT NULL, number INTEGER NOT NULL, sender TEXT NOT NULL, PRIMARY KEY(city, number)
+);
+CREATE INDEX IF NOT EXISTS queue_share ON queue_senders(city, sender);
+CREATE TRIGGER IF NOT EXISTS release_share AFTER DELETE ON envelopes BEGIN
+ DELETE FROM queue_senders WHERE city=OLD.city AND number=OLD.number;
+END;
 CREATE TABLE IF NOT EXISTS statements(city TEXT PRIMARY KEY, wire BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY, expires INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS grants_expiry ON grants(expires);
@@ -86,7 +102,52 @@ func openStore(path string) (*store, error) {
 	if _, err := db.Exec(schema); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	return &store{db: db}, nil
+	s := &store{db: db}
+	if err := db.QueryRow("SELECT value FROM generation WHERE singleton=1").Scan(&s.generation); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	if err := s.transaction(context.Background(), indexSenders); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return s, nil
+}
+
+// indexSenders charges mail queued by older servers to its sender. Keep
+// envelopes unchanged so a rollback can still post and acknowledge mail.
+func indexSenders(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT city, number, wire FROM envelopes
+WHERE NOT EXISTS (SELECT 1 FROM queue_senders AS q WHERE q.city=envelopes.city AND q.number=envelopes.number)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close() //nolint:errcheck // rows.Err reports read errors.
+	type entry struct {
+		city, sender string
+		number       int64
+	}
+	var pending []entry
+	for rows.Next() {
+		var e entry
+		var wire []byte
+		if err := rows.Scan(&e.city, &e.number, &wire); err != nil {
+			return err
+		}
+		env, err := envelope.ParseEnvelope(wire)
+		if err != nil {
+			return fmt.Errorf("index queued envelope: %w", err)
+		}
+		e.sender = env.Label.From
+		pending = append(pending, e)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, e := range pending {
+		if _, err := tx.Exec("INSERT INTO queue_senders VALUES(?,?,?)", e.city, e.number, e.sender); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *store) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -121,30 +182,37 @@ SELECT ?, ? WHERE unixepoch() <= ? ON CONFLICT(id) DO NOTHING`, id, expiry.Unix(
 	return err
 }
 
-func (s *store) post(ctx context.Context, label envelope.Label, wire []byte, rate int, now time.Time) error {
+func checkMailID(id string) error {
+	if len(id) > maxMailID {
+		return envelope.ErrAddress
+	}
+	return nil
+}
+
+func (s *store) post(ctx context.Context, label envelope.Label, wire []byte, cfg Config, now time.Time) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		var sender, recipient string
 		err := tx.QueryRowContext(ctx, "SELECT sender, recipient FROM labels WHERE id=?", []byte(label.ID)).Scan(&sender, &recipient)
 		switch {
 		case err == nil && sender == label.From && recipient == label.To:
-			return nil
+			return checkMailID(label.ID)
 		case err == nil:
 			return errConflict
 		case !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
-		var used int
-		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM envelopes WHERE city=?", label.To).Scan(&used); err != nil {
+		var used, share int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*), count(*) FILTER (WHERE sender=?) FROM queue_senders WHERE city=?", label.From, label.To).Scan(&used, &share); err != nil {
 			return err
 		}
-		if used >= queueCapacity {
+		if used >= queueCapacity || (label.To == cfg.Hub && share >= hubShare) {
 			return errQueueFull
 		}
 		minute := now.Unix() / 60
 		result, err := tx.ExecContext(ctx, `INSERT INTO rates VALUES(?,?,1)
 ON CONFLICT(city) DO UPDATE SET minute=excluded.minute,
 posts=CASE WHEN rates.minute=excluded.minute THEN posts+1 ELSE 1 END
-WHERE rates.minute<>excluded.minute OR posts<?`, label.From, minute, rate)
+WHERE rates.minute<>excluded.minute OR posts<?`, label.From, minute, cfg.PostsPerMinute)
 		if err != nil {
 			return err
 		}
@@ -155,6 +223,11 @@ WHERE rates.minute<>excluded.minute OR posts<?`, label.From, minute, rate)
 		if changed == 0 {
 			return errRate
 		}
+		// A conflicting label, a full queue and the rate limit all take
+		// precedence. Rejecting here rolls back the rate charge too.
+		if err := checkMailID(label.ID); err != nil {
+			return err
+		}
 		var number int64
 		err = tx.QueryRowContext(ctx, `INSERT INTO queues VALUES(?,1)
 ON CONFLICT(city) DO UPDATE SET last=last+1 RETURNING last`, label.To).Scan(&number)
@@ -164,12 +237,15 @@ ON CONFLICT(city) DO UPDATE SET last=last+1 RETURNING last`, label.To).Scan(&num
 		if _, err := tx.ExecContext(ctx, "INSERT INTO labels VALUES(?,?,?,?,?,?)", []byte(label.ID), label.From, label.To, label.Sent, len(wire), now.Unix()); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO queue_senders VALUES(?,?,?)", label.To, number, label.From); err != nil {
+			return err
+		}
 		_, err = tx.ExecContext(ctx, "INSERT INTO envelopes VALUES(?,?,?,?)", label.To, number, wire, now.Unix())
 		return err
 	})
 }
 
-func (s *store) acknowledge(ctx context.Context, city string, after int64) error {
+func (s *store) acknowledge(ctx context.Context, city string, after, offered int64) error {
 	if after == 0 {
 		return nil
 	}
@@ -181,6 +257,19 @@ func (s *store) acknowledge(ctx context.Context, city string, after int64) error
 		}
 		if after > last {
 			return errCursor
+		}
+		// A place from a previous run may be valid but cannot prove receipt
+		// of anything still queued. Both legacy and current agents restart
+		// at zero on a refused place. An already drained prefix is safe.
+		if after > offered {
+			var unread bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM envelopes WHERE city=? AND number<=?)", city, after).Scan(&unread); err != nil {
+				return err
+			}
+			if unread {
+				return errCursor
+			}
+			return nil
 		}
 		_, err = tx.ExecContext(ctx, "DELETE FROM envelopes WHERE city=? AND number<=?", city, after)
 		return err

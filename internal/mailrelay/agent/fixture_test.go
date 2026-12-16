@@ -680,6 +680,7 @@ func (s *scriptedRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/key"):
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/queue"):
+		w.Header().Set("X-GC-Relay-Generation", "scripted")
 		after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 		wait, _ := time.ParseDuration(r.URL.Query().Get("wait"))
 		s.mu.Lock()

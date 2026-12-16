@@ -191,6 +191,55 @@ func TestExchange(t *testing.T) {
 	}
 }
 
+func TestPostRefusalOrder(t *testing.T) {
+	id := strings.Repeat("x", 129)
+	for _, tc := range []struct {
+		name, caller, from, to string
+		setup                  func(*fixture) error
+		want                   int
+	}{
+		{"non-hub", "alpha", "alpha", "beta", nil, 403},
+		{"self", "alpha", "alpha", "alpha", nil, 403},
+		{"sender", "alpha", "beta", "hub", nil, 403},
+		{"unknown", "hub", "hub", "unknown", nil, 403},
+		{"existing label", "alpha", "alpha", "hub", func(f *fixture) error {
+			// A label written before the ID limit can still own this ID.
+			_, err := f.server.store.db.Exec("INSERT INTO labels VALUES(?, 'beta', 'hub', 1, 1, ?)", []byte(id), time.Now().Unix())
+			return err
+		}, 409},
+		{"rate", "alpha", "alpha", "hub", func(f *fixture) error {
+			now := time.Now()
+			f.server.now = func() time.Time { return now }
+			f.server.config.PostsPerMinute = 1
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "first"), 204)
+			return nil
+		}, 429},
+		{"full queue", "hub", "hub", "alpha", func(f *fixture) error {
+			_, err := f.server.store.db.Exec(`WITH RECURSIVE numbers(n) AS (
+ VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n < ?
+) INSERT INTO envelopes SELECT 'alpha', n, ?, ? FROM numbers`, queueCapacity, f.letter("hub", "alpha", "queued"), time.Now().Unix())
+			if err != nil {
+				return err
+			}
+			if err := f.server.Close(); err != nil {
+				return err
+			}
+			f.open()
+			return nil
+		}, 429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			if tc.setup != nil {
+				if err := tc.setup(f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.call(tc.caller, "POST", "envelopes", f.letter(tc.from, tc.to, id), tc.want)
+		})
+	}
+}
+
 func TestPairsAndKeyStatements(t *testing.T) {
 	f := newFixture(t)
 	for _, c := range []struct {
@@ -212,6 +261,142 @@ func TestPairsAndKeyStatements(t *testing.T) {
 	f.call("alpha", "PUT", "key", f.statement("alpha", "alpha", 1), 409)
 	f.call("alpha", "PUT", "key", f.statement("alpha", "beta", 3), 403)
 	f.call("alpha", "PUT", "key", f.statement("beta", "beta", 3), 403)
+}
+
+func TestPostBoundsLabelID(t *testing.T) {
+	f := newFixture(t)
+	now := time.Now()
+	f.server.now = func() time.Time { return now }
+	f.server.config.PostsPerMinute = 2
+	id := strings.Repeat("x", 128)
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id), 204)
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id+"x"), 400)
+	// The rejected post must leave the second slot available.
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "second"), 204)
+	var n int
+	if err := f.server.store.db.QueryRow("SELECT count(*) FROM labels WHERE length(id)>128").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("oversize labels = %d, err = %v", n, err)
+	}
+	// Even a matching label from an older store cannot admit an oversize ID.
+	if _, err := f.server.store.db.Exec("UPDATE labels SET id=? WHERE id=?", []byte(id+"x"), []byte(id)); err != nil {
+		t.Fatal(err)
+	}
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id+"x"), 400)
+}
+
+func TestQueueShareAndRate(t *testing.T) {
+	f := newFixture(t)
+	f.server.config.PostsPerMinute = 100
+	for i := range 64 {
+		f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", fmt.Sprint(i)), 204)
+	}
+	// A lost response is still retryable when the sender has no slots.
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "0"), 204)
+	checkLimit := func(city, id, want string) {
+		t.Helper()
+		path := "/v1/city/" + city + "/envelopes"
+		wire := f.letter(city, "hub", id)
+		w := f.request("POST", path, wire, f.token(city, "POST", path, wire))
+		if w.Code != 429 || w.Header().Get("X-GC-Relay-Limit") != want {
+			t.Fatalf("got %d %v, want 429 %s", w.Code, w.Header(), want)
+		}
+	}
+	checkLimit("alpha", "over", "queue")
+	// The previous schema had envelopes but no sender index. Reopening
+	// must count this backlog before accepting another post.
+	if _, err := f.server.store.db.Exec("DROP TRIGGER release_share; DROP TABLE queue_senders"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	now := time.Now()
+	f.server.now = func() time.Time { return now }
+	f.server.config.PostsPerMinute = 100
+	checkLimit("alpha", "over", "queue")
+	f.server.config.PostsPerMinute = 1
+	f.call("beta", "POST", "envelopes", f.letter("beta", "hub", "other"), 204)
+	checkLimit("beta", "fast", "rate")
+	f.read(0)
+	f.read(1)
+	f.server.config.PostsPerMinute = 100
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "over"), 204)
+}
+
+func TestGenerationSurvivesRestartAndRejectsStalePlace(t *testing.T) {
+	f := newFixture(t)
+	generation := func() string {
+		path := "/v1/city/hub/queue?after=0&wait=0s"
+		w := f.request("GET", path, nil, f.token("hub", "GET", path, nil))
+		g := w.Header().Get("X-GC-Relay-Generation")
+		if w.Code != 200 || g == "" {
+			t.Fatalf("no generation on read: %d %v", w.Code, w.Header())
+		}
+		return g
+	}
+	old := generation()
+	if err := f.server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	if generation() != old {
+		t.Fatal("ordinary restart changed generation")
+	}
+	if err := f.server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.StorePath = filepath.Join(t.TempDir(), "new.db")
+	f.open()
+	current := generation()
+	if current == old {
+		t.Fatal("new store reused generation")
+	}
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "new"), 204)
+	for _, g := range []string{old, "", current + "&generation=" + old} {
+		f.call("hub", "GET", "queue?after=1&wait=0s&generation="+g, nil, 400)
+	}
+	if len(f.read(0)) != 1 {
+		t.Fatal("stale place erased unread mail")
+	}
+	f.call("hub", "GET", "queue?after=1&wait=0s&generation="+current, nil, 200)
+	if len(f.read(0)) != 0 {
+		t.Fatal("current place did not acknowledge mail")
+	}
+}
+
+func TestRestoreCannotAcknowledgeUnofferedMail(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			f := newFixture(t)
+			path := "/v1/city/hub/queue?wait=0s"
+			w := f.request("GET", path, nil, f.token("hub", "GET", path, nil))
+			g := ""
+			if !legacy {
+				g = "&generation=" + w.Header().Get("X-GC-Relay-Generation")
+			}
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "first"), 204)
+			f.read(0)
+			f.read(1)
+			if err := f.server.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// Restore at 1 with the same generation. The absent agent has
+			// already filed a different number 2 in the lost timeline.
+			f.open()
+			for _, id := range []string{"replacement", "third"} {
+				f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id), 204)
+			}
+			f.call("hub", "GET", "queue?after=2&wait=0s"+g, nil, 400)
+			if got := f.read(0); len(got) != 2 || got[0].Number != 2 || got[1].Number != 3 {
+				t.Fatalf("unread queue after stale acknowledgement: %d items", len(got))
+			}
+			f.call("hub", "GET", "queue?after=3&wait=0s"+g, nil, 200)
+			if len(f.read(0)) != 0 {
+				t.Fatal("offer was not acknowledged")
+			}
+		})
+	}
 }
 
 func TestCursorAndDuplicateIDsAcrossRestart(t *testing.T) {
@@ -643,6 +828,7 @@ func TestRepeatedPostTable(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "file":
+				f.checkQueue(tc.first.to, 0, 1, first)
 				f.checkQueue(tc.first.to, 1, 0, nil)
 			}
 

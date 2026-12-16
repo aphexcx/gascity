@@ -121,6 +121,7 @@ const (
 	DeferredRoutedToMetadataKey          = "gc.deferred_routed_to"
 	DeferredTypeMetadataKey              = "gc.deferred_type"
 	DetachedMetadataKey                  = "gc.detached"
+	DispatchAtMetadataKey                = "gc.dispatch_at"
 	DrainContextMetadataKey              = "gc.drain_context"
 	DrainContinuationGroupMetadataKey    = "gc.drain_continuation_group"
 	DrainControlIDMetadataKey            = "gc.drain_control_id"
@@ -243,6 +244,7 @@ const (
 	StartFailedAtMetadataKey            = "gc.start_failed_at"
 	StartFailureMetadataKey             = "gc.start_failure"
 	StartFailuresMetadataKey            = "gc.start_failures"
+	StartPendingSinceMetadataKey        = "gc.start_pending_since"
 	SessionIDMetadataKey                = "gc.session_id"
 	// SessionIDCamelMetadataKey is the camelCase variant some bead writers stamp
 	// alongside the snake_case SessionIDMetadataKey; both are read when resolving a
@@ -491,6 +493,7 @@ var KnownMetadataKeys = []string{
 	DeferredRoutedToMetadataKey,
 	DeferredTypeMetadataKey,
 	DetachedMetadataKey,
+	DispatchAtMetadataKey,
 	DrainContextMetadataKey,
 	DrainContinuationGroupMetadataKey,
 	DrainControlIDMetadataKey,
@@ -598,6 +601,7 @@ var KnownMetadataKeys = []string{
 	StartFailedAtMetadataKey,
 	StartFailureMetadataKey,
 	StartFailuresMetadataKey,
+	StartPendingSinceMetadataKey,
 	SessionNameMetadataKey,
 	SessionNameCamelMetadataKey,
 	SourceBeadIDMetadataKey,

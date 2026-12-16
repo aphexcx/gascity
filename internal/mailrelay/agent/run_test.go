@@ -113,8 +113,9 @@ func TestRememberedMailIsSkippedAfterRestart(t *testing.T) {
 		if err := Run(ctx, alpha.settings, alpha.deps(rel.transport(), city.transport())); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := os.Stat(filepath.Join(alpha.settings.StateDir, placeFile)); !os.IsNotExist(err) {
-			t.Fatalf("the first run saved the place: %v", err)
+		var saved placeRecord
+		if ok, err := readJSON(filepath.Join(alpha.settings.StateDir, placeFile), &saved); err != nil || !ok || saved.Place != 0 || saved.Generation != "scripted" {
+			t.Fatalf("expected the generation without an acknowledgement, got %+v: %v", saved, err)
 		}
 		if _, err := os.Stat(filepath.Join(alpha.settings.StateDir, seenFile)); err != nil {
 			t.Fatalf("the first run did not remember the mail: %v", err)
@@ -532,9 +533,77 @@ func TestPeerPinnedWhileRunningIsAccepted(t *testing.T) {
 	})
 }
 
-// A place above the relay's highest number, as after the relay lost its
-// store, starts over from zero instead of waiting for the relay's counter to
-// pass it and delete mail unread.
+func TestRetryAsideBeforeRelayPublication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		city := newSessionCity(t, "reader")
+		s := alpha.settings
+		dir := filepath.Join(s.StateDir, "set-aside")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pending := heldMail{Owner: placeOwner{City: s.City, Relay: s.RelayURL}, Accepted: time.Now()}
+		pending.Delivery.Number = 1
+		pending.Delivery.Envelope = seal(t, hub, alpha, "pending", time.Now(), mailTo("reader"))
+		if err := writeJSON(filepath.Join(dir, "pending.json"), pending); err != nil {
+			t.Fatal(err)
+		}
+		deps := alpha.deps(roundTripFunc(problemWith(503, "unavailable", "")), city.transport())
+		deps.Sleep = sleepContext
+		run := start(t, s, deps)
+		synctest.Wait()
+		<-time.After(time.Hour)
+		synctest.Wait()
+		run.stop(t)
+		if len(city.inbox("reader")) != 1 || len(alpha.log.lines("filed-late ")) != 1 || len(alpha.log.lines("publish-failed ")) == 0 {
+			t.Fatal("local recovery stalled during relay publication outage")
+		}
+	})
+}
+
+func TestHealthShowsBothFailures(t *testing.T) {
+	b := newBoard("alpha", 0)
+	b.update(func(s *Status) { s.SetAside = 1 })
+	b.degrade("relay: offline")
+	if got := b.snapshot().Degraded; !strings.Contains(got, "relay: offline") || !strings.Contains(got, "set aside") {
+		t.Fatalf("incomplete health warning: %q", got)
+	}
+}
+
+func TestHourlyRetryDuringHeldRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		alpha.settings.Wait, alpha.settings.RequestLimit = 2*time.Hour, 3*time.Hour
+		rel := newScriptedRelay()
+		clock := newTestClock()
+		rel.add(1, seal(t, hub, alpha, "delayed", clock.Now(), mailTo("twin")))
+		ambiguous, fixed := newSessionCity(t, "twin", "twin"), newSessionCity(t, "twin")
+		var resolved atomic.Bool
+		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if resolved.Load() {
+				return fixed.transport().RoundTrip(req)
+			}
+			return ambiguous.transport().RoundTrip(req)
+		})
+		run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), api)))
+		rel.recorder.await(t, "set-aside acknowledgement", func() bool {
+			return slices.Contains(rel.recorder.reads(), 1) || clock.elapsed() > 6*time.Minute
+		})
+		if !slices.Contains(rel.recorder.reads(), 1) {
+			t.Fatal("intake never advanced")
+		}
+		synctest.Wait()
+		resolved.Store(true)
+		<-time.After(time.Hour)
+		synctest.Wait()
+		run.stop(t)
+		if len(fixed.inbox("twin")) != 1 || len(alpha.log.lines("filed-late ")) != 1 {
+			t.Fatal("mail was not filed in the background")
+		}
+	})
+}
+
+// A place above the relay's highest number starts over from zero.
 func TestPlaceAboveRelayCounterStartsOver(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)
@@ -542,7 +611,7 @@ func TestPlaceAboveRelayCounterStartsOver(t *testing.T) {
 		if err := os.MkdirAll(alpha.settings.StateDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(alpha.settings.StateDir, placeFile), []byte(`{"place":10,"city":"alpha","relay":"`+relayBase+`"}`), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(alpha.settings.StateDir, placeFile), []byte(`{"place":10,"city":"alpha","generation":"scripted","relay":"`+relayBase+`"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		rel := newScriptedRelay()

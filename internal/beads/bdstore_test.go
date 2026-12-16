@@ -81,6 +81,43 @@ func TestBdStoreDirHandlesNilReceiver(t *testing.T) {
 
 // --- Create ---
 
+func TestBdStoreCreateLargeDescription(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure=%t", fail), func(t *testing.T) {
+			body := strings.Repeat("x", 131071) + "\n"
+			var path string
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				for i, arg := range args {
+					if len(arg) >= 131072 {
+						t.Fatal("description exceeded the Linux per-argument limit")
+					}
+					if arg == "--body-file" && i+1 < len(args) {
+						path = args[i+1]
+					}
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != body {
+					t.Fatalf("body file: length %d, error %v", len(data), err)
+				}
+				if fi, err := os.Stat(path); err != nil || fi.Mode().Perm()&0o077 != 0 {
+					t.Fatalf("body file is not private: %v, %v", fi, err)
+				}
+				if fail {
+					return nil, errors.New("create refused")
+				}
+				return []byte(`{"id":"t-1","title":"subject","issue_type":"message"}`), nil
+			})
+			_, err := store.Create(beads.Bead{Type: "message", Title: "subject", Description: body})
+			if (err != nil) != fail {
+				t.Fatalf("create error = %v, want failure %t", err, fail)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("body file left after create: %v", err)
+			}
+		})
+	}
+}
+
 func TestBdStoreCreate(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte

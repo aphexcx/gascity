@@ -153,6 +153,40 @@ func TestSendReportsRelayRefusal(t *testing.T) {
 	}
 }
 
+func TestSendBoundsStoreBodyBeforePost(t *testing.T) {
+	hub, _, rel := sendPair(t)
+	m := outgoing()
+	m.Body = strings.Repeat("x", 131072)
+	if id, err := Send(t.Context(), hub.settings, hub.deps(rel.transport, nil), m); err == nil || id != "" || !strings.Contains(err.Error(), "131071") {
+		t.Fatalf("got id=%q, err=%v, want store limit refusal", id, err)
+	}
+	if n := len(rel.recorder.matching("POST", "/envelopes")); n != 0 {
+		t.Fatalf("%d oversize posts", n)
+	}
+	m.Body = m.Body[:131071]
+	if _, err := Send(t.Context(), hub.settings, hub.deps(rel.transport, nil), m); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSendDistinguishesPostLimits(t *testing.T) {
+	hub, _, rel := sendPair(t)
+	for _, limit := range []string{"queue", "rate"} {
+		transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodPost {
+				return rel.transport.RoundTrip(r)
+			}
+			resp := problem(r, 429, "limit")
+			resp.Header.Set("X-GC-Relay-Limit", limit)
+			return resp, nil
+		})
+		_, err := Send(t.Context(), hub.settings, hub.deps(transport, nil), outgoing())
+		if err == nil || !strings.Contains(err.Error(), "429") || !strings.Contains(err.Error(), limit) {
+			t.Errorf("missing %s refusal: %v", limit, err)
+		}
+	}
+}
+
 func TestSendGivesEachEnvelopeAFreshID(t *testing.T) {
 	hub, _, rel := sendPair(t)
 	first, err := Send(context.Background(), hub.settings, hub.deps(rel.transport, nil), outgoing())

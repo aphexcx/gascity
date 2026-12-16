@@ -19,7 +19,7 @@ type InboundDeliveryStatus string
 
 const (
 	// InboundDeliveryDelivered means every notified member took the COMPLETE
-	// payload into its terminal. See [InboundDelivery] for the precise (and
+	// payload into its terminal or durable session hold. See [InboundDelivery] for the precise (and
 	// deliberately narrow) meaning of "took".
 	InboundDeliveryDelivered InboundDeliveryStatus = "delivered"
 	// InboundDeliveryNoRoute means the fan-out had nobody to notify. This is a
@@ -94,7 +94,7 @@ type InboundDeliveryMember struct {
 }
 
 // InboundDelivery is gc's delivery receipt for one inbound message: evidence
-// about what actually reached agent terminals, returned synchronously on the
+// about what reached agent terminals or durable session holds, returned on the
 // inbound response.
 //
 // WHY THIS EXISTS. Until 2026-08-28 the inbound 200 meant only "gc accepted
@@ -104,8 +104,8 @@ type InboundDeliveryMember struct {
 // adapter-side signal said success (pc_2e2378b9918e). A consumer gating a
 // dedup claim on that 200 was gating on nothing.
 //
-// WHAT "delivered" MEANS — read this before trusting it. It means the runtime
-// accepted the COMPLETE payload for that session. On the tmux runtime that is
+// WHAT "delivered" MEANS — read this before trusting it. The runtime or
+// the session's durable hold accepted the COMPLETE payload. On tmux that is
 // a strong claim: the payload goes in as ONE bracketed paste, so it cannot
 // have been split into per-keystroke Enters, which is the truncation mechanism
 // above.

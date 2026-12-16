@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -422,6 +423,56 @@ func TestDoorLabelsMailWithThisCity(t *testing.T) {
 	}
 }
 
+func TestDoorSendRefusalOrder(t *testing.T) {
+	pins := t.TempDir()
+	for _, tc := range []struct {
+		name, from, to, dir string
+		status              int
+		reason, detail      string
+	}{
+		{"peer", "writer", "reader", pins, 404, "not-a-peer", "beta is not a peer"},
+		{"pins", "writer", "reader", filepath.Join(pins, "missing"), 500, "not-sent", "peers folder"},
+		{"sender length", strings.Repeat("w", 65536), "reader", pins, 422, "unfit", "over 65535 bytes"},
+		{"recipient length", "writer", strings.Repeat("r", 65536), pins, 422, "unfit", "over 65535 bytes"},
+		{"sender control", "w\x1briter", "reader", pins, 422, "unfit", "control character"},
+		{"relay limit", "writer", "reader", pins, 422, "too-large", "relay's limit"},
+	} {
+		for _, fault := range []struct{ name, subject, body string }{
+			{"subject NUL", "s\x00", ""}, {"body NUL", "s", "\x00"}, {"store limit", "s", strings.Repeat("x", 131072)},
+		} {
+			// The relay limit and sender control already preceded the store limit.
+			if fault.name == "store limit" && (tc.name == "sender control" || tc.name == "relay limit") {
+				continue
+			}
+			t.Run(tc.name+"/"+fault.name, func(t *testing.T) {
+				var lines strings.Builder
+				dr := door{
+					token:  []byte("test-token"),
+					sender: &sender{s: Settings{PeersDir: tc.dir}},
+					log:    eventLog{l: log.New(&lines, "", 0), now: time.Now},
+				}
+				var in api.MailSendInput
+				in.Body.From, in.Body.To = tc.from, tc.to
+				in.Body.Subject, in.Body.Body = fault.subject, fault.body
+				if tc.reason == "too-large" {
+					in.Body.Body += strings.Repeat("x", envelope.MaxMailSize)
+				}
+				body, err := json.Marshal(in.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/v0/city/beta/mail", strings.NewReader(string(body)))
+				req.Header.Set("Authorization", "Bearer test-token")
+				rec := httptest.NewRecorder()
+				dr.ServeHTTP(rec, req)
+				if rec.Code != tc.status || !strings.Contains(lines.String(), "reason="+tc.reason+" ") || !strings.Contains(rec.Body.String(), tc.detail) {
+					t.Fatalf("got %d %.200s %s, want %d %s (%s)", rec.Code, rec.Body.String(), lines.String(), tc.status, tc.reason, tc.detail)
+				}
+			})
+		}
+	}
+}
+
 // A5: a mail to a city that is not a pinned peer is refused before any
 // request leaves the machine.
 func TestDoorSendsOnlyToPinnedPeers(t *testing.T) {
@@ -486,6 +537,7 @@ func TestDoorRefusesWhatGCMailSendDoesNotWrite(t *testing.T) {
 		{"not JSON", `from=writer`, http.StatusBadRequest, "JSON"},
 		{"no recipient", `{"from":"writer","to":" ","subject":"Question"}`, http.StatusUnprocessableEntity, "recipient"},
 		{"blank subject", `{"from":"writer","to":"reader","subject":" "}`, http.StatusUnprocessableEntity, "the subject is blank"},
+		{"store argument too large", `{"from":"writer","to":"reader","subject":"s","body":"` + strings.Repeat("x", 131072) + `"}`, http.StatusUnprocessableEntity, "131071"},
 		{"control in sender", `{"from":"wri\u001bter","to":"reader","subject":"Question"}`, http.StatusUnprocessableEntity, "control character"},
 		{"long sender", `{"from":"` + strings.Repeat("w", 70000) + `","to":"reader","subject":"Question"}`, http.StatusUnprocessableEntity, "over 65535 bytes"},
 		{"long recipient", `{"from":"writer","to":"` + strings.Repeat("r", 70000) + `","subject":"Question"}`, http.StatusUnprocessableEntity, "over 65535 bytes"},
@@ -910,8 +962,14 @@ func TestDoorTellsABrokenReadFromAnUnknownField(t *testing.T) {
 	}
 }
 
-// A peer segment that is no relay city id is cut to the logged length in the
-// log line and in the 404's detail, not echoed whole.
+func TestDoorClipsAtRuneBoundary(t *testing.T) {
+	prefix := strings.Repeat("x", maxLoggedPath-1)
+	if got := clipped(prefix + "界"); got != prefix {
+		t.Fatalf("clipped peer %q, want %q", got, prefix)
+	}
+}
+
+// An invalid peer is clipped in both the log and the 404 detail.
 func TestDoorCutsAnInvalidPeerToTheLoggedLength(t *testing.T) {
 	w := newDoorWorld(t, nil)
 	peer := strings.Repeat("x", 4*maxLoggedPath)
@@ -936,6 +994,7 @@ func TestDoorTakesOneJSONObject(t *testing.T) {
 		{"a second object", doorMail + doorMail, http.StatusBadRequest, "not the JSON gc mail send writes"},
 		{"bytes after the object", doorMail + "x", http.StatusBadRequest, "not the JSON gc mail send writes"},
 		{"an array", `[]`, http.StatusUnprocessableEntity, "not a JSON object"},
+		{"null", ` null `, http.StatusUnprocessableEntity, "not a JSON object"},
 		{"a string", `"mail"`, http.StatusUnprocessableEntity, "not a JSON object"},
 	} {
 		status, detail := w.door.call(t, http.MethodPost, "/v0/city/alpha/mail", w.door.bearer(), tc.body)

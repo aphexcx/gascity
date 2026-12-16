@@ -80,6 +80,18 @@ func TestMetricsOptOutVarsAreLeakVectors(t *testing.T) {
 	}
 }
 
+// TestProviderProbePathIsLeakVector pins GC_PROVIDER_PROBE_PATH into
+// LeakVectorVars. The provider readiness check walks the folders it names
+// after its fixed list, so an operator's exported value would reach the
+// readiness tests: a fixed-list assertion would see the named folders, and a
+// test that expects a provider to be missing could find and run a real
+// program there.
+func TestProviderProbePathIsLeakVector(t *testing.T) {
+	if !slices.Contains(testenv.LeakVectorVars, "GC_PROVIDER_PROBE_PATH") {
+		t.Error("GC_PROVIDER_PROBE_PATH missing from LeakVectorVars; an ambient value would add folders to the readiness walk under test")
+	}
+}
+
 // TestInitPassthroughPreservesNamed verifies that GC_TESTENV_PASSTHROUGH
 // preserves the named leak-vector vars, scrubs the rest, and unsets itself.
 func TestInitPassthroughPreservesNamed(t *testing.T) {
