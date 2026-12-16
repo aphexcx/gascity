@@ -305,4 +305,27 @@ func TestNativeAssigneesCanonicalWispPrecedenceAndOrderAgainstRealDolt(t *testin
 		}
 		assertBeadIDsForTest(t, gotOne, "page-mol-new")
 	})
+
+	t.Run("preserves_distinct_updated_at_for_conflicting_creation_order", func(t *testing.T) {
+		updatedOld := now.Add(2 * time.Hour)
+		if _, err := db.Exec("UPDATE wisps SET updated_at=? WHERE id=?", updatedOld, "page-mol-old"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.List(ListQuery{
+			Status:    "in_progress",
+			Type:      "molecule",
+			TierMode:  TierBoth,
+			Assignees: []string{"session-alias", "session-id"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertBeadIDsForTest(t, got, "page-mol-new", "page-mol-old")
+		if !got[0].UpdatedAt.Equal(now.Add(-time.Hour)) {
+			t.Fatalf("page-mol-new UpdatedAt = %s, want %s", got[0].UpdatedAt, now.Add(-time.Hour))
+		}
+		if !got[1].UpdatedAt.Equal(updatedOld) {
+			t.Fatalf("page-mol-old UpdatedAt = %s, want %s", got[1].UpdatedAt, updatedOld)
+		}
+	})
 }

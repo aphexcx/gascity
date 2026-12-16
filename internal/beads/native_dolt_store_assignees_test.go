@@ -547,3 +547,65 @@ func TestNativeDoltStoreListAssigneesResolvesCanonicalWispBeforeFilter(t *testin
 		}
 	})
 }
+
+func TestNativeDoltStorePreservesUpdatedAt(t *testing.T) {
+	createdA := time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC)
+	updatedA := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	createdB := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	updatedB := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+
+	corpus := []*beadslib.Issue{
+		{
+			ID: "mol-a", Title: "root A", Status: beadslib.StatusInProgress,
+			IssueType: beadslib.IssueType("molecule"), Assignee: "session-alias",
+			Priority: 2, CreatedAt: createdA, UpdatedAt: updatedA, Ephemeral: true,
+		},
+		{
+			ID: "mol-b", Title: "root B", Status: beadslib.StatusInProgress,
+			IssueType: beadslib.IssueType("molecule"), Assignee: "session-id",
+			Priority: 2, CreatedAt: createdB, UpdatedAt: updatedB, Ephemeral: true,
+		},
+	}
+
+	converted, err := beadFromNativeIssue(corpus[0])
+	if err != nil {
+		t.Fatalf("beadFromNativeIssue: %v", err)
+	}
+	if !converted.UpdatedAt.Equal(updatedA) {
+		t.Fatalf("beadFromNativeIssue UpdatedAt = %s, want %s", converted.UpdatedAt, updatedA)
+	}
+
+	store := newNativeDoltStoreForTest(&nativeDoltStorageSpy{
+		searchIssues: func(_ context.Context, _ string, filter beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+			if filter.SkipWisps {
+				return nil, nil
+			}
+			return filterNativeIssuesForTest(corpus, filter), nil
+		},
+	})
+
+	gotGet, err := store.Get("mol-a")
+	if err != nil {
+		t.Fatalf("Get(mol-a): %v", err)
+	}
+	if !gotGet.UpdatedAt.Equal(updatedA) {
+		t.Fatalf("Get(mol-a) UpdatedAt = %s, want %s", gotGet.UpdatedAt, updatedA)
+	}
+
+	gotList, err := store.List(ListQuery{
+		Status:    "in_progress",
+		Type:      "molecule",
+		TierMode:  TierBoth,
+		Assignees: []string{"session-alias", "session-id"},
+	})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	assertBeadIDsForTest(t, gotList, "mol-b", "mol-a")
+	if !gotList[0].UpdatedAt.Equal(updatedB) {
+		t.Fatalf("List[0] (mol-b) UpdatedAt = %s, want %s", gotList[0].UpdatedAt, updatedB)
+	}
+	if !gotList[1].UpdatedAt.Equal(updatedA) {
+		t.Fatalf("List[1] (mol-a) UpdatedAt = %s, want %s", gotList[1].UpdatedAt, updatedA)
+	}
+}
