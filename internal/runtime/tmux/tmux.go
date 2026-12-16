@@ -2911,12 +2911,20 @@ func (t *Tmux) pendingPromptRecheck(session string) func(target string) error {
 
 // nudgeStartupSession sends the initial startup prompt. Copilot startup
 // prompts use provider-safe paste chunks so its TUI keeps the text inline.
-// Like NudgeSession it owes its caller the retry signal, not evidence. The
-// startup path passes no look for a permission prompt (noPendingPrompt nil).
+// Like NudgeSession it owes its caller the retry signal, not evidence.
+//
+// Startup and relaunch take the looks for a permission prompt every live nudge
+// takes (pendingPromptRecheck, #2892). Upstream passes no look here, and this
+// fork adds Enters to the route: the proof's re-send, the recheck of a paste
+// that stayed in the line, and the recovery of an earlier paste. A session
+// that starts or is relaunched into a permission request (a restored
+// conversation that stopped at one, a hook's tool call) would have had it
+// approved by the startup prompt's Enter. A look's refusal is returned as it
+// is; sendStartupNudgeWithRetry retries it on its ladder.
 func (t *Tmux) nudgeStartupSession(session, message, deliveryID string) error {
 	delivery, err := t.deliverNudge(session, message, deliveryID, func(target, text string, timeout time.Duration) (int, error) {
 		return t.sendStartupKeysLiteralWithRetry(target, text, t.providerEnv(target), timeout)
-	}, nil)
+	}, t.pendingPromptRecheck(session))
 	if err != nil {
 		return err
 	}

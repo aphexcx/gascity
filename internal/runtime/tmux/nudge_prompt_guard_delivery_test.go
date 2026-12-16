@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -218,7 +219,11 @@ func TestNudgeDeliveryDeliversWhenNoPromptAppears(t *testing.T) {
 	})
 }
 
-// The unguarded seam the startup prompt uses takes no look at all.
+// A delivery that is given no look takes none. Only tests call the delivery
+// that way now. The startup prompt once went through this unguarded seam, and
+// so was typed into a permission prompt that was already on screen; it takes
+// the looks every live nudge takes (the "startup" cases of
+// TestNudgeDeliveryNeverTypesIntoAPermissionPrompt).
 func TestNudgeDeliveryWithoutALookTakesNone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tm, pane := newPromptGuardedPane(t)
@@ -1579,6 +1584,10 @@ func TestNudgeDeliveryNeverTypesIntoAPermissionPrompt(t *testing.T) {
 	// A refused re-send that can leave no retry receipt ends unresolved, so
 	// its retry never pastes a second copy on a line the first Enter emptied.
 	t.Run("a refused re-send that can hold no receipt", checkRefusedReSendWithNoReceiptEndsUnresolved)
+
+	// Startup and relaunch nudges take the same looks.
+	t.Run("startup", checkStartupNeverTypesIntoAPermissionPrompt)
+	t.Run("startup ladder", checkStartupLookRefusalIsRetriedAndNeverFailsTheStart)
 }
 
 // busyRedraw is a pane's answer to a delivery's first Enter: a busy redraw
@@ -2045,6 +2054,223 @@ func checkRefusedReSendWithNoReceiptEndsUnresolved(t *testing.T) {
 			d, err = deliver()
 			if err != nil || pane.pasted || pane.enters != 1 || d.UnconfirmedSubmitError(t.Name()) != nil {
 				t.Fatalf("retry = %+v, %v, pasted=%t enters=%d, want the message acknowledged with nothing typed", d, err, pane.pasted, pane.enters)
+			}
+		})
+	})
+}
+
+// Startup and relaunch nudges take the looks for a permission prompt (#2892)
+// that every live nudge takes. Upstream passes no look on this route, and the
+// fork adds Enters to it: the proof's re-send, the recheck of a paste that
+// stayed in the input line, and the recovery of an earlier paste. These tests
+// drive the startup entry point (nudgeStartupSession, the function
+// tmuxStartOps.sendKeys calls for a fresh start and for a relaunch) on the
+// pane model the live cases use.
+
+const startupPromptText = "startup prompt"
+
+// newStartupPane is a keyRecordingPane on which the startup path's real paste
+// (load-buffer, paste-buffer) puts text into the input line.
+func newStartupPane(t *testing.T) (*Tmux, *keyRecordingPane) {
+	t.Helper()
+	tm, pane := newKeyRecordingPane(t)
+	pane.onPaste = func() { pane.draft, pane.pasted = startupPromptText, true }
+	return tm, pane
+}
+
+// keysAfterThePaste returns the recorded commands that put a key into the
+// pane, without the startup paste itself.
+func keysAfterThePaste(pane *keyRecordingPane) []string {
+	var keys []string
+	for _, key := range pane.keys {
+		if !strings.Contains(key, "paste-buffer") {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+func checkStartupNeverTypesIntoAPermissionPrompt(t *testing.T) {
+	startup := func(t *testing.T, tm *Tmux) error {
+		t.Helper()
+		return tm.nudgeStartupSession(t.Name(), startupPromptText, "startup")
+	}
+
+	// The guarded-pane cases of the live delivery, through the startup entry
+	// point.
+	t.Run("prompt up at the first look", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newStartupPane(t)
+			pane.promptFromLook = 1
+
+			err := startup(t, tm)
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("startup nudge = %v, want runtime.ErrPendingInteraction", err)
+			}
+			if pane.pasted || len(pane.keys) != 0 || pane.enters != 0 {
+				t.Fatalf("pasted=%t keys=%q enters=%d, want nothing typed", pane.pasted, pane.keys, pane.enters)
+			}
+		})
+	})
+
+	t.Run("prompt comes up after the paste", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newStartupPane(t)
+			pane.promptAfterPaste = true
+
+			err := startup(t, tm)
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("startup nudge = %v, want runtime.ErrPendingInteraction", err)
+			}
+			if !pane.pasted || len(keysAfterThePaste(pane)) != 0 || pane.enters != 0 || pane.draft != startupPromptText {
+				t.Fatalf("pasted=%t keys=%q enters=%d draft=%q, want the paste kept and no key after it",
+					pane.pasted, pane.keys, pane.enters, pane.draft)
+			}
+		})
+	})
+
+	t.Run("the look before Enter cannot read the pane", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newStartupPane(t)
+			pane.lookErr = errors.New("capture-pane: timed out")
+			pane.lookErrAfterPaste = true
+
+			err := startup(t, tm)
+			if !errors.Is(err, errPromptLookFailed) || !errors.Is(err, pane.lookErr) {
+				t.Fatalf("startup nudge = %v, want the failed look", err)
+			}
+			if !pane.pasted || len(keysAfterThePaste(pane)) != 0 || pane.enters != 0 {
+				t.Fatalf("pasted=%t keys=%q enters=%d, want the paste kept and no key after it", pane.pasted, pane.keys, pane.enters)
+			}
+		})
+	})
+
+	t.Run("no prompt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newStartupPane(t)
+
+			if err := startup(t, tm); err != nil {
+				t.Fatalf("startup nudge = %v, want it delivered", err)
+			}
+			if !slices.Equal(pane.submitted, []string{startupPromptText}) || pane.looks < 3 {
+				t.Fatalf("submitted %q, looks = %d, want the prompt submitted after at least 3 looks (under the lock, before the paste, before the submit)",
+					pane.submitted, pane.looks)
+			}
+		})
+	})
+
+	// The gate's sequence. A startup nudge reaches a pane that is busy and
+	// swallows the first Enter, so the paste stays in the input line and the
+	// submit proof owes a re-send. The turn then ends at a permission prompt.
+	// The re-send, and the recheck after it, get their looks: no Enter is
+	// sent, and the startup prompt stays in the line. Once the prompt is
+	// answered the startup retry submits the kept paste, once.
+	t.Run("busy pane, the first Enter leaves the draft, the prompt comes up before the proof's re-send", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newStartupPane(t)
+			pane.busy, pane.loseEnter = true, true
+			raised, keys := false, 0
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				out, err := pane.exec(args)
+				if !raised && pane.enters == 1 {
+					// The first Enter is out and was swallowed. The turn ends
+					// at a permission prompt, on screen from the next look on.
+					raised = true
+					pane.busy, pane.loseEnter = false, false
+					pane.promptFromLook = pane.looks + 1
+					keys = len(pane.keys)
+				}
+				return out, err
+			}}
+
+			err := startup(t, tm)
+			if !raised {
+				t.Fatalf("the first Enter never went out: %v", err)
+			}
+			if len(pane.keys) != keys || pane.enters != 1 || len(pane.submitted) != 0 || pane.draft != startupPromptText {
+				t.Fatalf("keys=%q (had %d) enters=%d submitted=%q draft=%q, want no key once the prompt is up and the paste kept",
+					pane.keys, keys, pane.enters, pane.submitted, pane.draft)
+			}
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("startup nudge = %v, want runtime.ErrPendingInteraction", err)
+			}
+
+			pane.promptFromLook, pane.pasted = 0, false // the prompt is answered
+			if err := startup(t, tm); err != nil {
+				t.Fatalf("startup retry with the prompt gone = %v, want the kept paste submitted", err)
+			}
+			if pane.pasted || !slices.Equal(pane.submitted, []string{startupPromptText}) {
+				t.Fatalf("pasted=%t submitted=%q, want the kept paste submitted once and never pasted again", pane.pasted, pane.submitted)
+			}
+		})
+	})
+
+	// The same route with an earlier paste of a nudge's own in the input
+	// line, old enough to recover: the startup nudge would submit it before
+	// its own paste. The prompt comes up after the look under the nudge lock
+	// and before the recovery's Enter: no key is sent and the earlier paste
+	// stays held.
+	t.Run("an earlier owned paste enters the recovery, the prompt comes up before its Enter", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newStartupPane(t)
+			const earlier = "an earlier reminder"
+			stageOwnEarlierPaste(t, tm, pane, earlier)
+
+			pane.promptFromLook = pane.looks + 2 // the look under the lock still sees no prompt
+			err := startup(t, tm)
+			if pane.pasted || len(pane.keys) != 0 || pane.enters != 0 || len(pane.submitted) != 0 || pane.draft != earlier {
+				t.Fatalf("pasted=%t keys=%q enters=%d submitted=%q draft=%q, want no key sent and the earlier paste kept",
+					pane.pasted, pane.keys, pane.enters, pane.submitted, pane.draft)
+			}
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("startup nudge = %v, want runtime.ErrPendingInteraction", err)
+			}
+		})
+	})
+}
+
+// The startup ladder retries a look's refusal like a deferral, and a prompt
+// that outlasts the ladder is a warning with a diagnostic, not a failed start:
+// the session is alive and waiting on a person, and nothing was typed into its
+// prompt.
+func checkStartupLookRefusalIsRetriedAndNeverFailsTheStart(t *testing.T) {
+	t.Run("the prompt is answered within the ladder", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newStartupPane(t)
+			pane.promptFromLook = 1
+			sends := 0
+			err := sendStartupNudgeWithRetry(t.Context(), func() error {
+				if sends++; sends == 2 {
+					pane.promptFromLook = 0 // answered before the second attempt
+				}
+				return tm.nudgeStartupSession(t.Name(), startupPromptText, "startup")
+			}, time.Sleep, func() (bool, error) { return pane.busy, nil })
+			if err != nil || sends != 2 || !slices.Equal(pane.submitted, []string{startupPromptText}) {
+				t.Fatalf("ladder = %v after %d sends, submitted %q, want the prompt delivered once on the second attempt", err, sends, pane.submitted)
+			}
+		})
+	})
+
+	t.Run("the prompt outlasts the ladder", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, pane := newStartupPane(t)
+			pane.promptFromLook = 1
+			startup := newTmuxStartOps(tm, "", 0, runtime.Config{}, true)
+			ops := &fakeStartOps{hasSessionResult: true}
+			ops.sendKeysHook = func() {
+				call := ops.calls[len(ops.calls)-1]
+				ops.sendKeysErr = startup.sendKeys(call.name, call.command)
+			}
+			ops.releaseNudgeHook = startup.releaseNudge
+			cfg := runtime.Config{Command: "claude", ReadyPromptPrefix: "❯", Nudge: startupPromptText}
+
+			if err := doStartSession(context.Background(), ops, t.Name(), cfg, DefaultConfig().SetupTimeout); err != nil {
+				t.Fatalf("start = %v, want the session started with the nudge left unresolved", err)
+			}
+			callsByMethod(t, ops, "sendKeys", 1+len(startupNudgeRetryBackoffs))
+			callsByMethod(t, ops, "recordUnconfirmedNudge", 1)
+			if pane.pasted || len(pane.keys) != 0 || pane.enters != 0 {
+				t.Fatalf("pasted=%t keys=%q enters=%d, want nothing typed into the prompt", pane.pasted, pane.keys, pane.enters)
 			}
 		})
 	})

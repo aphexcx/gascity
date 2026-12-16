@@ -1850,7 +1850,13 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 			// preserved draft also leaves the session alive with a diagnostic;
 			// killing it would destroy the input we deliberately retained.
 			// Other errors still fail the start.
-			if !errors.Is(err, ErrNudgeSubmitUnconfirmed) && !errors.Is(err, ErrNudgeSubmitDeliveredUnobserved) && !errors.Is(err, ErrNudgeDraftDeferred) && !errors.Is(err, runtime.ErrNudgeDraftOwnershipLost) {
+			//
+			// A look that refused the nudge (a permission prompt on screen,
+			// or a pane the look could not read, #2892) is the same
+			// warning-not-failure case: the session is alive and waiting on
+			// a person, nothing was typed into the prompt, and failing the
+			// start would tear down the very session that asked.
+			if !errors.Is(err, ErrNudgeSubmitUnconfirmed) && !errors.Is(err, ErrNudgeSubmitDeliveredUnobserved) && !errors.Is(err, ErrNudgeDraftDeferred) && !errors.Is(err, runtime.ErrNudgeDraftOwnershipLost) && !isLookRefusal(err) {
 				return fmt.Errorf("sending startup nudge: %w", err)
 			}
 			// The stderr warning alone is not a durable record (Layer 0
@@ -1874,7 +1880,8 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 }
 
 // startupNudgeRetryBackoffs are the delays between resend attempts when the
-// startup nudge comes back ErrNudgeSubmitUnconfirmed or ErrNudgeDraftDeferred.
+// startup nudge comes back ErrNudgeSubmitUnconfirmed or ErrNudgeDraftDeferred,
+// or was refused by a look for a permission prompt.
 // Proven empirically: a submit injected right after readiness (~0.3s into a booting
 // claude TUI) sits unconfirmed, while the same injection ~6s later lands —
 // readiness detection and the TUI actually accepting input are not the same
@@ -1974,7 +1981,12 @@ func sendStartupNudgeWithRetry(ctx context.Context, send func() error, sleep fun
 		if unconfirmed {
 			landed = err
 		}
-		if !unconfirmed && !errors.Is(err, ErrNudgeDraftDeferred) {
+		// A look that refused the nudge (a permission prompt, or a pane the
+		// look could not read) sent no key from that look on. It is retried
+		// like a deferral: the prompt may be answered within the ladder, and
+		// the retry finds its own paste, if one landed, and sends only what
+		// is still owed.
+		if !unconfirmed && !errors.Is(err, ErrNudgeDraftDeferred) && !isLookRefusal(err) {
 			return err
 		}
 		if attempt >= len(startupNudgeRetryBackoffs) {
