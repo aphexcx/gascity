@@ -3102,6 +3102,55 @@ func TestSendDedupedSuppressesAcrossRoutesToOneMailbox(t *testing.T) {
 	}
 }
 
+func TestSendDedupedSuppressesAcrossRoutesWhenSessionInProgress(t *testing.T) {
+	store := beads.NewMemStore()
+	p := New(store)
+
+	sessionBead, err := store.Create(beads.Bead{
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"alias":        "sky",
+			"session_name": "runtime-sky",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+	inProgress := "in_progress"
+	if err := store.Update(sessionBead.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatalf("Update(in_progress): %v", err)
+	}
+
+	const key = "dedup-in-progress:sky"
+	first, suppressed, err := p.SendDeduped("controller", sessionBead.ID, "notice", "body", key)
+	if err != nil {
+		t.Fatalf("SendDeduped to session id: %v", err)
+	}
+	if suppressed {
+		t.Fatal("first send suppressed; want sent")
+	}
+
+	second, suppressed, err := p.SendDeduped("controller", "sky", "notice", "body", key)
+	if err != nil {
+		t.Fatalf("SendDeduped to alias: %v", err)
+	}
+	if !suppressed {
+		t.Fatalf("send to alias sky not suppressed for in_progress session %s; created duplicate %s alongside %s", sessionBead.ID, second.ID, first.ID)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("suppressed send returned %q; want %q", second.ID, first.ID)
+	}
+
+	inbox, err := p.Inbox("sky")
+	if err != nil {
+		t.Fatalf("Inbox(sky): %v", err)
+	}
+	if got := len(inbox); got != 1 {
+		t.Fatalf("inbox has %d messages; want 1", got)
+	}
+}
+
 func TestSendDedupedRequiresKey(t *testing.T) {
 	p := New(beads.NewMemStore())
 	if _, _, err := p.SendDeduped("controller", "mayor", "s", "b", "  "); err == nil {

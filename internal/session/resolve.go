@@ -199,28 +199,118 @@ func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, ke
 		return nil, err
 	}
 
+	if len(typed) == 0 && len(empty) == 0 {
+		return nil, nil
+	}
+
+	// Resolve canonical ownership for every candidate ID before accepting or
+	// repairing it. Narrowing physical reads by type/label can otherwise
+	// surface a durable record shadowed by a different-type wisp with the same
+	// ID, causing read paths to return the shadowed ID or repair paths to
+	// overwrite the canonical wisp's type.
 	seen := make(map[string]struct{}, len(typed)+len(empty))
-	out := make([]beads.Bead, 0, len(typed)+len(empty))
-	appendMatches := func(items []beads.Bead) {
+	canonicalByID := make(map[string]beads.Bead, len(typed)+len(empty))
+	typedCanonical := make([]beads.Bead, 0, len(typed))
+	emptyCanonical := make([]beads.Bead, 0, len(empty))
+	replacedAny := false
+	collectCanonical := func(items []beads.Bead, dst *[]beads.Bead) error {
 		for _, b := range items {
 			if _, dup := seen[b.ID]; dup {
 				continue
 			}
-			if !IsSessionBeadOrRepairable(b) {
+			seen[b.ID] = struct{}{}
+			canonical, err := store.Get(b.ID)
+			if err != nil {
+				if errors.Is(err, beads.ErrNotFound) {
+					continue
+				}
+				return err
+			}
+			if canonical.ID != b.ID {
 				continue
 			}
-			if repair {
-				RepairEmptyType(store, &b)
-			} else {
-				normalizeEmptyType(&b)
+			if !IsSessionBeadOrRepairable(canonical) || !base.Matches(canonical) {
+				continue
 			}
-			seen[b.ID] = struct{}{}
-			out = append(out, b)
+			if canonical.Type != b.Type || canonical.Ephemeral != b.Ephemeral || canonical.NoHistory != b.NoHistory || !canonical.CreatedAt.Equal(b.CreatedAt) {
+				replacedAny = true
+			}
+			canonicalByID[canonical.ID] = canonical
+			*dst = append(*dst, canonical)
+		}
+		return nil
+	}
+	if err := collectCanonical(typed, &typedCanonical); err != nil {
+		return nil, err
+	}
+	if err := collectCanonical(empty, &emptyCanonical); err != nil {
+		return nil, err
+	}
+
+	var ordered []beads.Bead
+	needsBackendOrder := (len(typedCanonical) > 0 && len(emptyCanonical) > 0) ||
+		(len(canonicalByID) > 1 && replacedAny)
+	switch {
+	case !needsBackendOrder && len(typedCanonical) == 0:
+		ordered = emptyCanonical
+	case !needsBackendOrder && len(emptyCanonical) == 0:
+		ordered = typedCanonical
+	default:
+		// Both typed and repairable records matched (or a multi-row candidate
+		// set had a cross-tier replacement). Re-query only those matched IDs
+		// without a type split so mixed holders preserve the backing store's
+		// own ordering before any repair runs.
+		ids := make([]string, 0, len(typedCanonical)+len(emptyCanonical))
+		for _, b := range typedCanonical {
+			ids = append(ids, b.ID)
+		}
+		for _, b := range emptyCanonical {
+			ids = append(ids, b.ID)
+		}
+		orderedQuery := base
+		orderedQuery.IDs = ids
+		orderedQuery.Type = ""
+		orderedQuery.EmptyType = false
+		orderedQuery.Label = ""
+		rows, err := store.List(orderedQuery)
+		if err != nil {
+			return nil, err
+		}
+		emitted := make(map[string]struct{}, len(canonicalByID))
+		ordered = make([]beads.Bead, 0, len(canonicalByID))
+		for _, b := range rows {
+			canonical, ok := canonicalByID[b.ID]
+			if !ok {
+				continue
+			}
+			if _, dup := emitted[canonical.ID]; dup {
+				continue
+			}
+			emitted[canonical.ID] = struct{}{}
+			ordered = append(ordered, canonical)
+		}
+		for _, b := range typedCanonical {
+			if _, dup := emitted[b.ID]; !dup {
+				emitted[b.ID] = struct{}{}
+				ordered = append(ordered, b)
+			}
+		}
+		for _, b := range emptyCanonical {
+			if _, dup := emitted[b.ID]; !dup {
+				emitted[b.ID] = struct{}{}
+				ordered = append(ordered, b)
+			}
 		}
 	}
-	appendMatches(typed)
-	appendMatches(empty)
-	return out, nil
+
+	for i := range ordered {
+		if repair {
+			RepairEmptyType(store, &ordered[i])
+		} else {
+			normalizeEmptyType(&ordered[i])
+		}
+	}
+	return ordered, nil
 }
 
 func filterOutAliasMatches(in []beads.Bead, identifier string) []beads.Bead {

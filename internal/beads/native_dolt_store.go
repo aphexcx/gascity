@@ -2920,6 +2920,7 @@ func nativeIssueFilterFromListQuery(query ListQuery) beadslib.IssueFilter {
 		sortBy, sortDesc = "created", true // flip the DESC default
 	}
 	filter := beadslib.IssueFilter{
+		IDs:                 query.IDs,
 		Limit:               nativeCreatedLimitPushdown(query),
 		SortBy:              sortBy,
 		SortDesc:            sortDesc,

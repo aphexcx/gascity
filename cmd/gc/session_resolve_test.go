@@ -1239,3 +1239,43 @@ func TestResolveSessionIDMaterializingNamed_NilStderrDoesNotPanic(t *testing.T) 
 		t.Fatalf("got %q, want canonical %q", id, canonical.ID)
 	}
 }
+
+func TestFindSessionNameByTemplate_RepairableFirstStableAcrossCalls(t *testing.T) {
+	store := beads.NewMemStore()
+	repairable, err := store.Create(beads.Bead{
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"template":     "frontend/worker",
+			"session_name": "custom-a",
+			"state":        "active",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create(repairable): %v", err)
+	}
+	empty := ""
+	if err := store.Update(repairable.ID, beads.UpdateOpts{Type: &empty}); err != nil {
+		t.Fatalf("Update(empty type): %v", err)
+	}
+	if _, err := store.Create(beads.Bead{
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"template":     "frontend/worker",
+			"session_name": "custom-b",
+			"state":        "asleep",
+		},
+	}); err != nil {
+		t.Fatalf("Create(typed): %v", err)
+	}
+
+	first := findSessionNameByTemplate(store, "frontend/worker")
+	second := findSessionNameByTemplate(store, "frontend/worker")
+	if first != "custom-a" {
+		t.Fatalf("first findSessionNameByTemplate(frontend/worker) = %q, want custom-a", first)
+	}
+	if second != "custom-a" {
+		t.Fatalf("second findSessionNameByTemplate(frontend/worker) = %q, want custom-a", second)
+	}
+}

@@ -132,12 +132,8 @@ func (s *Store) mailboxMatches(selector string, closed bool) ([]beads.Bead, erro
 // filter loosely, and a loose answer here delivers someone else's mail.
 func mailboxMatchesByMetadata(store beads.Store, key, selector, status string) ([]beads.Bead, error) {
 	base := beads.ListQuery{
+		Status:   status,
 		TierMode: beads.TierBoth,
-	}
-	if status != "" {
-		base.Status = status
-	} else {
-		base.Status = "open"
 	}
 	items, err := listSessionBeadsByTypedMetadata(store, base, key, selector, true)
 	if err != nil {

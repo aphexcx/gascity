@@ -644,7 +644,6 @@ func namedSessionCandidateIsSelf(b beads.Bead, spec NamedSessionSpec) bool {
 
 func listConfiguredNamedSessionBeadsByMetadata(store beads.Store, key, value string) ([]beads.Bead, error) {
 	return listSessionBeadsByTypedMetadata(store, beads.ListQuery{
-		Status:   "open",
 		TierMode: beads.TierBoth,
 	}, key, value, true)
 }

@@ -188,6 +188,28 @@ func TestNativeDoltStoreListExactOpenAndEmptyTypeFilter(t *testing.T) {
 			t.Fatalf("filter.ExcludeStatus = %v, want [closed in_progress]", f.ExcludeStatus)
 		}
 	})
+
+	t.Run("ids_filter_pushes_down_to_backing_search_for_mixed_order_resolution", func(t *testing.T) {
+		captured = nil
+		got, err := store.List(ListQuery{
+			IDs:      []string{"gc-wisp-1", "gc-empty-wisp"},
+			TierMode: TierBoth,
+			Metadata: map[string]string{"session_name": "overseer"},
+		})
+		if err != nil {
+			t.Fatalf("List(IDs): %v", err)
+		}
+		if len(captured) != 1 {
+			t.Fatalf("SearchIssues calls = %d, want 1", len(captured))
+		}
+		f := captured[0]
+		if len(f.IDs) != 2 || f.IDs[0] != "gc-wisp-1" || f.IDs[1] != "gc-empty-wisp" {
+			t.Fatalf("filter.IDs = %v, want [gc-wisp-1 gc-empty-wisp]", f.IDs)
+		}
+		if len(got) != 2 || got[0].ID != "gc-wisp-1" || got[1].ID != "gc-empty-wisp" {
+			t.Fatalf("got = %+v, want [gc-wisp-1, gc-empty-wisp]", got)
+		}
+	})
 }
 
 func TestSQLiteListSQLEmptyType(t *testing.T) {

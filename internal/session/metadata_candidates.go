@@ -64,13 +64,10 @@ func exactMetadataSessionCandidates(store beads.Store, includeClosed bool, statu
 		base := beads.ListQuery{
 			TierMode: beads.TierBoth,
 		}
-		switch {
-		case status != "":
+		if status != "" {
 			base.Status = status
-		case includeClosed:
-			base.IncludeClosed = true
-		default:
-			base.Status = "open"
+		} else {
+			base.IncludeClosed = includeClosed
 		}
 		items, err := listSessionBeadsByTypedMetadata(store, base, key, value, true)
 		if err != nil {
