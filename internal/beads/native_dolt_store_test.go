@@ -3326,6 +3326,12 @@ func cloneNativeIssueForTest(issue *beadslib.Issue) *beadslib.Issue {
 func filterNativeIssuesForTest(issues []*beadslib.Issue, filter beadslib.IssueFilter) []*beadslib.Issue {
 	filtered := make([]*beadslib.Issue, 0, len(issues))
 	for _, issue := range issues {
+		if len(filter.IDs) > 0 && !slices.Contains(filter.IDs, issue.ID) {
+			continue
+		}
+		if filter.SkipWisps && issue.Ephemeral {
+			continue
+		}
 		if filter.Status != nil && issue.Status != *filter.Status {
 			continue
 		}

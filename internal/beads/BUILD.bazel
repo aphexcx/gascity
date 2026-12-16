@@ -126,6 +126,7 @@ go_test(
         "metadata_path_page_test.go",
         "metadata_path_providers_test.go",
         "namespace_census_test.go",
+        "native_dolt_store_assignees_test.go",
         "native_dolt_store_close_retry_test.go",
         "native_dolt_store_conditional_retry_test.go",
         "native_dolt_store_conformance_test.go",

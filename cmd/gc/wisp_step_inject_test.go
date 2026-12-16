@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	beadslib "github.com/steveyegge/beads"
 )
 
 func TestResolveActiveWispStep_NoStore(t *testing.T) {
@@ -433,4 +439,187 @@ func TestResolveActiveWispStepKeepsTheLegacyFallbackOnWork(t *testing.T) {
 	if b.ID != legacy.ID {
 		t.Errorf("got bead ID %q, want the work-store bead %q", b.ID, legacy.ID)
 	}
+}
+
+type wispStepNativeStorage struct {
+	beads.NativeStorage
+	issues []*beadslib.Issue
+}
+
+func (s *wispStepNativeStorage) SearchIssues(_ context.Context, _ string, f beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+	var out []*beadslib.Issue
+	for _, row := range s.issues {
+		if f.SkipWisps && row.Ephemeral {
+			continue
+		}
+		if f.Ephemeral != nil && row.Ephemeral != *f.Ephemeral {
+			continue
+		}
+		if len(f.IDs) > 0 && !slices.Contains(f.IDs, row.ID) {
+			continue
+		}
+		if f.IssueType != nil && row.IssueType != *f.IssueType {
+			continue
+		}
+		if f.Status != nil && row.Status != *f.Status {
+			continue
+		}
+		if len(f.ExcludeStatus) > 0 && slices.Contains(f.ExcludeStatus, row.Status) {
+			continue
+		}
+		if f.Assignee != nil && row.Assignee != *f.Assignee {
+			continue
+		}
+		if f.ParentID != nil && !slices.ContainsFunc(row.Dependencies, func(d *beadslib.Dependency) bool {
+			return d.Type == beadslib.DepParentChild && d.DependsOnID == *f.ParentID
+		}) {
+			continue
+		}
+		cp := *row
+		out = append(out, &cp)
+	}
+	slices.SortFunc(out, func(a, b *beadslib.Issue) int {
+		if a.Priority != b.Priority {
+			if a.Priority < b.Priority {
+				return -1
+			}
+			return 1
+		}
+		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if f.Limit > 0 && len(out) > f.Limit {
+		out = out[:f.Limit]
+	}
+	return out, nil
+}
+
+func makeNativeRootAndStep(rootID, rootType, assignee string, priority int, createdAt, updatedAt time.Time, stepID string) []*beadslib.Issue {
+	return []*beadslib.Issue{
+		{
+			ID:        rootID,
+			Title:     "Root " + rootID,
+			Status:    beadslib.StatusInProgress,
+			IssueType: beadslib.IssueType(rootType),
+			Assignee:  assignee,
+			Priority:  priority,
+			CreatedAt: createdAt,
+			UpdatedAt: updatedAt,
+			Ephemeral: true,
+		},
+		{
+			ID:          stepID,
+			Title:       "Step " + stepID,
+			Description: "Active step for " + rootID,
+			Status:      beadslib.StatusInProgress,
+			IssueType:   beadslib.IssueType("step"),
+			Assignee:    assignee,
+			Priority:    priority,
+			CreatedAt:   updatedAt,
+			UpdatedAt:   updatedAt,
+			Ephemeral:   true,
+			Dependencies: []*beadslib.Dependency{
+				{
+					IssueID:     stepID,
+					DependsOnID: rootID,
+					Type:        beadslib.DepParentChild,
+				},
+			},
+		},
+	}
+}
+
+func TestResolveActiveWispStep_ConflictingCreatedAndUpdatedOrderOnNativeStore(t *testing.T) {
+	t0900 := time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC)
+	t1000 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	t1200 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	for _, rootType := range []string{"molecule", "wisp"} {
+		t.Run(rootType, func(t *testing.T) {
+			var issues []*beadslib.Issue
+			// Root A: assigned to alias, created earlier (09:00), updated later (12:00).
+			issues = append(issues, makeNativeRootAndStep("root-a", rootType, "session-alias", 2, t0900, t1200, "step-a")...)
+			// Root B: assigned to session ID, created later (10:00), updated earlier (10:00).
+			issues = append(issues, makeNativeRootAndStep("root-b", rootType, "session-id", 2, t1000, t1000, "step-b")...)
+
+			store := beads.NewNativeDoltStoreWithStorage(&wispStepNativeStorage{issues: issues}, "test")
+
+			for _, assignees := range [][]string{
+				{"session-alias", "session-id"},
+				{"session-id", "session-alias"},
+			} {
+				got, err := resolveActiveWispStep(store, store, assignees)
+				if err != nil {
+					t.Fatalf("resolveActiveWispStep(%v): %v", assignees, err)
+				}
+				if got == nil {
+					t.Fatalf("resolveActiveWispStep(%v) = nil, want step-a", assignees)
+				}
+				if got.ID != "step-a" {
+					t.Fatalf("resolveActiveWispStep(%v) = %q, want %q (most recently updated root)", assignees, got.ID, "step-a")
+				}
+			}
+		})
+	}
+}
+
+func TestResolveActiveWispStep_MoreThanFiveRootsDoesNotDropMostRecentlyUpdated(t *testing.T) {
+	base := time.Date(2026, 7, 1, 9, 0, 0, 0, time.UTC)
+	latestUpdate := time.Date(2026, 7, 1, 18, 0, 0, 0, time.UTC)
+
+	for _, rootType := range []string{"molecule", "wisp"} {
+		t.Run(rootType+"_equal_priority", func(t *testing.T) {
+			var issues []*beadslib.Issue
+			// Oldest created (6th in native default order) but most recently updated.
+			issues = append(issues, makeNativeRootAndStep("root-newest-updated", rootType, "session-alias", 2, base, latestUpdate, "step-newest-updated")...)
+			// Five newer-created roots with older UpdatedAt that would fill a 5-row cap.
+			for i := 1; i <= 5; i++ {
+				ts := base.Add(time.Duration(i) * time.Hour)
+				issues = append(issues, makeNativeRootAndStep(
+					fmt.Sprintf("root-newer-%d", i), rootType, "session-id", 2, ts, ts, fmt.Sprintf("step-newer-%d", i),
+				)...)
+			}
+
+			store := beads.NewNativeDoltStoreWithStorage(&wispStepNativeStorage{issues: issues}, "test")
+
+			for _, assignees := range [][]string{
+				{"session-alias", "session-id"},
+				{"session-id", "session-alias"},
+			} {
+				got, err := resolveActiveWispStep(store, store, assignees)
+				if err != nil {
+					t.Fatalf("resolveActiveWispStep(%v): %v", assignees, err)
+				}
+				if got == nil {
+					t.Fatalf("resolveActiveWispStep(%v) = nil, want step-newest-updated", assignees)
+				}
+				if got.ID != "step-newest-updated" {
+					t.Fatalf("resolveActiveWispStep(%v) = %q, want %q (5-result cap must not drop most recently updated root)", assignees, got.ID, "step-newest-updated")
+				}
+			}
+		})
+	}
+
+	t.Run("lower_priority_behind_five_higher_priority_roots", func(t *testing.T) {
+		var issues []*beadslib.Issue
+		// Priority 3 places this root behind five Priority 2 roots in native default order.
+		issues = append(issues, makeNativeRootAndStep("root-p3-newest-updated", "molecule", "session-alias", 3, base.Add(6*time.Hour), latestUpdate, "step-p3-newest-updated")...)
+		for i := 1; i <= 5; i++ {
+			ts := base.Add(time.Duration(i) * time.Hour)
+			issues = append(issues, makeNativeRootAndStep(
+				fmt.Sprintf("root-p2-%d", i), "molecule", "session-id", 2, ts, ts, fmt.Sprintf("step-p2-%d", i),
+			)...)
+		}
+
+		store := beads.NewNativeDoltStoreWithStorage(&wispStepNativeStorage{issues: issues}, "test")
+		got, err := resolveActiveWispStep(store, store, []string{"session-alias", "session-id"})
+		if err != nil {
+			t.Fatalf("resolveActiveWispStep: %v", err)
+		}
+		if got == nil || got.ID != "step-p3-newest-updated" {
+			t.Fatalf("resolveActiveWispStep = %v, want step-p3-newest-updated", got)
+		}
+	})
 }

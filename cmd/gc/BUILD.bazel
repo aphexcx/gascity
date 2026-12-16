@@ -975,6 +975,7 @@ go_test(
         "cmd_internal_project_mcp_test.go",
         "cmd_lint_test.go",
         "cmd_login_test.go",
+        "cmd_mail_check_batch_test.go",
         "cmd_mail_notify_test.go",
         "cmd_mail_test.go",
         "cmd_maintenance_owner_backfill_test.go",
