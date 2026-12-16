@@ -61,23 +61,25 @@ func exactMetadataSessionCandidates(store beads.Store, includeClosed bool, statu
 			continue
 		}
 		seenQueries[queryKey] = true
-		query := beads.ListQuery{
-			Metadata: map[string]string{key: value},
+		base := beads.ListQuery{
+			TierMode: beads.TierBoth,
 		}
-		if status != "" {
-			query.Status = status
-		} else {
-			query.IncludeClosed = includeClosed
+		switch {
+		case status != "":
+			base.Status = status
+		case includeClosed:
+			base.IncludeClosed = true
+		default:
+			base.Status = "open"
 		}
-		items, err := store.List(query)
+		items, err := listSessionBeadsByTypedMetadata(store, base, key, value, true)
 		if err != nil {
 			return nil, err
 		}
 		for _, b := range items {
-			if seenBeads[b.ID] || !IsSessionBeadOrRepairable(b) {
+			if seenBeads[b.ID] {
 				continue
 			}
-			RepairEmptyType(store, &b)
 			seenBeads[b.ID] = true
 			candidates = append(candidates, b)
 		}

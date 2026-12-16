@@ -1703,7 +1703,7 @@ func TestReplyAgainstBdStoreValidatesTitle(t *testing.T) {
 			return []byte(`[{"id":"bd-Hello","title":"Hello","status":"open","issue_type":"message","assignee":"bob","from":"alice","created_at":"2026-04-24T00:00:00Z","labels":["thread:t1"]}]`), nil
 		case "update":
 			return []byte(`{}`), nil
-		case "list":
+		case "list", "query":
 			return []byte(`[]`), nil
 		}
 		return nil, errors.New("unexpected bd subcommand: " + args[0])

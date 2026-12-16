@@ -1327,7 +1327,9 @@ func sqliteListSQL(q ListQuery, projection string) (string, []any) {
 	} else if !q.IncludeClosed {
 		where = append(where, "b.status <> 'closed'")
 	}
-	if q.Type != "" {
+	if q.EmptyType {
+		where = append(where, "b.issue_type=''")
+	} else if q.Type != "" {
 		where = append(where, "b.issue_type=?")
 		args = append(args, q.Type)
 	}

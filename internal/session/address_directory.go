@@ -131,23 +131,20 @@ func (s *Store) mailboxMatches(selector string, closed bool) ([]beads.Bead, erro
 // rows it returns is not redundant: a backing store may answer a metadata
 // filter loosely, and a loose answer here delivers someone else's mail.
 func mailboxMatchesByMetadata(store beads.Store, key, selector, status string) ([]beads.Bead, error) {
-	query := beads.ListQuery{
-		Metadata: map[string]string{key: selector},
+	base := beads.ListQuery{
 		TierMode: beads.TierBoth,
 	}
 	if status != "" {
-		query.Status = status
+		base.Status = status
+	} else {
+		base.Status = "open"
 	}
-	items, err := store.List(query)
+	items, err := listSessionBeadsByTypedMetadata(store, base, key, selector, true)
 	if err != nil {
 		return nil, err
 	}
 	matches := make([]beads.Bead, 0, len(items))
 	for _, b := range items {
-		if !IsSessionBeadOrRepairable(b) {
-			continue
-		}
-		RepairEmptyType(store, &b)
 		if !mailboxStatusMatches(b, status == "closed") {
 			continue
 		}

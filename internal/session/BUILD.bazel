@@ -140,6 +140,7 @@ go_test(
         "productmetrics_child_env_test.go",
         "provider_resolution_test.go",
         "resolve_test.go",
+        "resolve_typed_lookup_test.go",
         "restart_cleanup_test.go",
         "restart_delivery_test.go",
         "sleep_reason_test.go",

@@ -147,32 +147,79 @@ func resolveSessionID(store beads.Store, identifier string, allowClosed bool) (s
 }
 
 func listSessionBeadsByMetadata(store beads.Store, key, value string, allowClosed bool) ([]beads.Bead, error) {
-	key = strings.TrimSpace(key)
-	value = strings.TrimSpace(value)
-	if key == "" || value == "" {
-		return nil, nil
-	}
-	query := beads.ListQuery{
-		Metadata:      map[string]string{key: value},
+	base := beads.ListQuery{
 		IncludeClosed: allowClosed,
+		TierMode:      beads.TierBoth,
 	}
 	if !allowClosed {
 		// Session bead status is open/closed; richer lifecycle states live in
 		// metadata. Treat any other raw status as invalid for live resolution.
-		query.Status = "open"
+		base.Status = "open"
 	}
-	raw, err := store.List(query)
+	return listSessionBeadsByTypedMetadata(store, base, key, value, false)
+}
+
+// listSessionBeadsByTypedMetadata queries session beads matching metadata
+// key=value in two narrowed legs across both tiers:
+//  1. typed session records (Type: BeadType)
+//  2. empty-type records carrying the gc:session label (EmptyType: true, Label: LabelSession)
+//
+// Both legs are always queried and unioned (deduped by bead ID) before returning
+// so duplicate/ambiguity checks, dual alias/session_name demotion, and empty-type
+// normalization/repair keep identical semantics while avoiding full open scans.
+func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, key, value string, repair bool) ([]beads.Bead, error) {
+	key = strings.TrimSpace(key)
+	value = strings.TrimSpace(value)
+	if store == nil || key == "" || value == "" {
+		return nil, nil
+	}
+	base.Metadata = map[string]string{key: value}
+	if base.TierMode == beads.TierIssues {
+		base.TierMode = beads.TierBoth
+	}
+	if base.Status == "open" {
+		base.ExactStatus = true
+	}
+
+	typedQuery := base
+	typedQuery.Type = BeadType
+	typedQuery.EmptyType = false
+	typedQuery.Label = ""
+	typed, err := store.List(typedQuery)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]beads.Bead, 0, len(raw))
-	for _, b := range raw {
-		if !IsSessionBeadOrRepairable(b) {
-			continue
-		}
-		normalizeEmptyType(&b)
-		out = append(out, b)
+
+	emptyQuery := base
+	emptyQuery.Type = ""
+	emptyQuery.EmptyType = true
+	emptyQuery.Label = LabelSession
+	empty, err := store.List(emptyQuery)
+	if err != nil {
+		return nil, err
 	}
+
+	seen := make(map[string]struct{}, len(typed)+len(empty))
+	out := make([]beads.Bead, 0, len(typed)+len(empty))
+	appendMatches := func(items []beads.Bead) {
+		for _, b := range items {
+			if _, dup := seen[b.ID]; dup {
+				continue
+			}
+			if !IsSessionBeadOrRepairable(b) {
+				continue
+			}
+			if repair {
+				RepairEmptyType(store, &b)
+			} else {
+				normalizeEmptyType(&b)
+			}
+			seen[b.ID] = struct{}{}
+			out = append(out, b)
+		}
+	}
+	appendMatches(typed)
+	appendMatches(empty)
 	return out, nil
 }
 

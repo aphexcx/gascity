@@ -841,12 +841,15 @@ func TestResolveSessionID_BoundedListCalls(t *testing.T) {
 	if len(store.listCalls) == 0 {
 		t.Fatalf("expected at least one List call")
 	}
-	if len(store.listCalls) != 2 {
-		t.Fatalf("List calls = %d, want 2", len(store.listCalls))
+	if len(store.listCalls) != 4 {
+		t.Fatalf("List calls = %d, want 4 (typed + empty-type legs for session_name, then alias)", len(store.listCalls))
 	}
 	for i, q := range store.listCalls {
 		if len(q.Metadata) == 0 {
 			t.Fatalf("List call #%d has no metadata filter (would scan all beads): %+v", i, q)
+		}
+		if q.Type != session.BeadType && (!q.EmptyType || q.Label != session.LabelSession) {
+			t.Fatalf("List call #%d does not narrow to typed or empty-type session records: %+v", i, q)
 		}
 	}
 }
