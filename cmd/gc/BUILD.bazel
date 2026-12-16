@@ -777,6 +777,7 @@ go_test(
         "beads_blocked_repair_test.go",
         "beads_doltlite_binding_test.go",
         "beads_endpoint_provider_owned_test.go",
+        "beads_linked_library_fixtures_test.go",
         "beads_native_standdown_fs_pressure_test.go",
         "beads_native_standdown_test.go",
         "beads_preflight_checker_test.go",

@@ -22,10 +22,10 @@ package beads
 // ask; the drift test goes with them.
 const (
 	// SchemaCursorMain is schema.LatestVersion() for the pinned library.
-	SchemaCursorMain = 73
+	SchemaCursorMain = 78
 	// SchemaCursorIgnored is schema.LatestIgnoredVersion() for the pinned
 	// library.
-	SchemaCursorIgnored = 29
+	SchemaCursorIgnored = 34
 )
 
 // PinnedSchemaCursors returns the pair a proxied database must already be at
@@ -48,4 +48,4 @@ func PinnedSchemaCursors() (main, ignored int) {
 // whenever build info cannot name the linked library (a source or Bazel build
 // without module info, or a replaced module). TestPinnedLibraryVersionMatchesGoMod
 // keeps it equal to go.mod.
-const PinnedLibraryVersion = "v1.3.2"
+const PinnedLibraryVersion = "v1.4.0"

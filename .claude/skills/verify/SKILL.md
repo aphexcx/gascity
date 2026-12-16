@@ -5,7 +5,7 @@ description: "Check a change before committing and verify the pull request's hea
 
 # Verify a change
 
-Run the fenced commands from the repository root. The [Makefile](../../../Makefile) selects Go 1.26.11 from [go.mod](../../../go.mod) and may download the toolchain. On macOS it discovers ICU and sets the CGO include and linker flags. Raw `go test` and `go build` bypass that setup. Use the Make targets below as the commands of record.
+Run the fenced commands from the repository root. The [Makefile](../../../Makefile) selects Go 1.27.3 from [go.mod](../../../go.mod) and may download the toolchain. On macOS it discovers ICU and sets the CGO include and linker flags. Raw `go test` and `go build` bypass that setup. Use the Make targets below as the commands of record.
 
 ## Before committing
 

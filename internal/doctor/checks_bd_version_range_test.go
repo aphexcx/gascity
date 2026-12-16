@@ -25,7 +25,7 @@ func TestBDVersionRangeCheck(t *testing.T) {
 			name:        "bd 1.4 in range",
 			report:      BDVersionRangeReport{Version: "1.4.0", Parsed: true, Supported: true, Series: "1.4"},
 			wantStatus:  StatusOK,
-			wantMessage: "bd 1.4.0 (supported; uses the bd CLI for all stores)",
+			wantMessage: "bd 1.4.0 (supported)",
 		},
 		{
 			name: "bd 1.5 out of range",

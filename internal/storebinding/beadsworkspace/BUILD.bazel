@@ -32,6 +32,7 @@ go_test(
     embed = [":beadsworkspace"],
     deps = [
         "//internal/beads",
+        "//internal/beads/beadstest",
         "//internal/config",
         "//internal/coordclass",
         "//internal/shellquote",

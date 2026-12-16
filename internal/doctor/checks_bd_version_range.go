@@ -60,9 +60,6 @@ func (c *BDVersionRangeCheck) Run(_ *CheckContext) *CheckResult {
 		r.Status = StatusError
 		r.Message = rep.Message
 		r.FixHint = rep.FixHint
-	case rep.Series == "1.4":
-		r.Status = StatusOK
-		r.Message = fmt.Sprintf("bd %s (supported; uses the bd CLI for all stores)", rep.Version)
 	default:
 		r.Status = StatusOK
 		r.Message = fmt.Sprintf("bd %s (supported)", rep.Version)

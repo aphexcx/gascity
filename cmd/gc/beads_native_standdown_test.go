@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/coordclass"
@@ -795,8 +796,9 @@ func TestControllerStandDownCheckerReadsNativeScopesOverTheirOwnHandles(t *testi
 		t.Cleanup(func() { _ = store.CloseStore() })
 		return store
 	}
-	heldAhead, heldCurrent, heldIgnoredAhead := open("rig-ahead", 74, 26), open("rig-current", 66, 26), open("rig-ignored", 66, 31)
-	bindingAhead, bindingCurrent, bindingIgnoredAhead := open("ahead", 74, 31), open("current", 66, 26), open("ignored", 66, 31)
+	aheadMain, aheadIgnored := aheadSchemaCursors()
+	heldAhead, heldCurrent, heldIgnoredAhead := open("rig-ahead", aheadMain, 26), open("rig-current", 66, 26), open("rig-ignored", 66, aheadIgnored)
+	bindingAhead, bindingCurrent, bindingIgnoredAhead := open("ahead", aheadMain, aheadIgnored), open("current", 66, 26), open("ignored", 66, aheadIgnored)
 	probes := 0
 	preflight := contract.PreflightChecker{
 		DatabaseSchemaCursors: func(string) (int, int, bool, error) { probes++; return 66, 26, true, nil },
@@ -921,10 +923,10 @@ func TestControllerStateNativeStandDownReadsAHeldStoreOverItsOwnHandle(t *testin
 		t.Fatal("a store at the library's schema stood down")
 	}
 
-	cursors.set(74, 31) // bd migrate schema, run against the hosted endpoint
+	cursors.set(aheadSchemaCursors()) // bd migrate schema, run against the hosted endpoint
 	monitor.tick()
 	if !beads.NativeDoltStoreStoodDown(nativeCity) {
-		t.Fatal("the held store kept serving natively over a store at v74")
+		t.Fatal("the held store kept serving natively over a store ahead of the library")
 	}
 	if rec, ok := beads.NativeStandDownFor(cityDir); !ok || rec.Gate != string(contract.PreflightCheckSchemaCompat) {
 		t.Fatalf("latch = %+v %v, want schema_compat", rec, ok)
@@ -946,7 +948,8 @@ func TestControllerStateNativeStandDownReadsAHeldStoreOverItsOwnHandle(t *testin
 func TestControllerStateNativeStandDownFencesABindingOnlyCityEngine(t *testing.T) {
 	cityDir := t.TempDir()
 	bindingRoot := filepath.Join(t.TempDir(), "infra")
-	engine := beads.NewNativeDoltStoreForScopeForTest(bindingRoot, newCursorStorage(t, 74, 31), testBindingRefusal)
+	aheadMain, aheadIgnored := aheadSchemaCursors()
+	engine := beads.NewNativeDoltStoreForScopeForTest(bindingRoot, newCursorStorage(t, aheadMain, aheadIgnored), testBindingRefusal)
 	t.Cleanup(func() { _ = engine.CloseStore() })
 	routes := &storageRoutes{stores: map[coordclass.Class]beads.Store{}, binding: "infra"}
 	for _, class := range coordclass.Classes() {
@@ -979,7 +982,7 @@ func TestControllerStateNativeStandDownFencesABindingOnlyCityEngine(t *testing.T
 	monitor.tick()
 
 	if !beads.NativeDoltStoreStoodDown(engine) {
-		t.Fatal("the binding engine kept serving natively over a store at v74")
+		t.Fatal("the binding engine kept serving natively over a store ahead of the library")
 	}
 	if rec, ok := beads.NativeStandDownFor(bindingRoot); !ok || rec.Gate != string(contract.PreflightCheckSchemaCompat) {
 		t.Fatalf("latch = %+v %v, want schema_compat", rec, ok)
@@ -1166,7 +1169,7 @@ func TestNativeStandDownMonitorSeesANewerBdEarlierOnTheWorkspacePath(t *testing.
 
 	// bd_series reads `bd version` from the bd a bd subprocess runs: the pin
 	// its environment carries.
-	versions := map[string]string{olderBd: "bd version 1.3.4", newerBd: "bd version 1.4.0"}
+	versions := map[string]string{olderBd: "bd version 1.3.4", newerBd: "bd version " + beadstest.NewerSeriesBDVersion()}
 	var versionReadFrom []string
 	ceilingMain, ceilingIgnored := beads.PinnedSchemaCursors()
 	checker := contract.PreflightChecker{
@@ -1209,7 +1212,7 @@ func TestNativeStandDownMonitorSeesANewerBdEarlierOnTheWorkspacePath(t *testing.
 		t.Fatalf("baseline tick: fenced=%v, bd version read from %q; want the older bd read and the store kept native", beads.NativeDoltStoreStoodDown(store), versionReadFrom)
 	}
 
-	writeTestBd(t, newerBd, "#!/bin/sh\necho bd version 1.4.0\n", at) // installed earlier on the workspace PATH
+	writeTestBd(t, newerBd, "#!/bin/sh\necho bd version "+beadstest.NewerSeriesBDVersion()+"\n", at) // installed earlier on the workspace PATH
 	newerResolved, err := filepath.EvalSymlinks(newerBd)
 	if err != nil {
 		t.Fatal(err)
@@ -1438,9 +1441,9 @@ func newServeBindingFixture(t *testing.T, cityPath string, busy func(list int) b
 	return f
 }
 
-// migrateBinding moves the store behind the binding's engine to bd 1.4's
-// schema (v74/v31), as `bd migrate schema` does.
-func (f *serveBindingFixture) migrateBinding() { f.cursors.set(74, 31) }
+// migrateBinding moves the store behind the binding's engine ahead of the
+// linked library on both lanes, as `bd migrate schema` by a newer bd does.
+func (f *serveBindingFixture) migrateBinding() { f.cursors.set(aheadSchemaCursors()) }
 
 // assertStoodDownByTheGuard checks that the serve guard latched the engine on
 // schema_compat and logged the binding's stand-down, and that it wrote no
@@ -1794,7 +1797,8 @@ func TestCmdNudgePollStandsDownAWorkStoreMigratedMidRun(t *testing.T) {
 	f.running = func(int) bool { return !drained }
 	f.deliver = func(attempt int) bool {
 		if attempt == 1 {
-			f.cursors.set(74, 26) // bd migrate schema moves the main lane; the nudge stays due
+			aheadMain, _ := aheadSchemaCursors()
+			f.cursors.set(aheadMain, 26) // bd migrate schema moves the main lane; the nudge stays due
 			return false
 		}
 		f.drainQueue(t)
@@ -1925,7 +1929,8 @@ func TestPollStandDownGuardFencesARelocatedBindingWithoutReopening(t *testing.T)
 	if beads.NativeDoltStoreStoodDown(engine) {
 		t.Fatal("an engine at the library's schema stood down")
 	}
-	cursors.set(66, 31) // a bd 1.4 peer migrated the binding's ignored lane
+	_, aheadIgnored := aheadSchemaCursors()
+	cursors.set(66, aheadIgnored) // a newer bd peer migrated the binding's ignored lane
 	guard.tick()
 	if !beads.NativeDoltStoreStoodDown(engine) {
 		t.Fatal("the binding engine kept serving natively over a store whose ignored lane is at v31")

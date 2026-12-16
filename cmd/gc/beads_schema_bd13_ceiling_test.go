@@ -1,6 +1,20 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beads"
+)
+
+// What a bd 1.3.x knows is the bd 1.3 series' own schema, not the linked
+// library's. Once gc links the 1.4 series library its cursor is past every bd
+// 1.3.x, so judging "ahead of bd 1.3" against it would read a store bd 1.4
+// migrated as current under bd 1.3.x.
+func TestBD13SchemaCeilingIsNotTheLinkedLibrarys(t *testing.T) {
+	if libraryMain, _ := beads.PinnedSchemaCursors(); bd13SchemaMain >= libraryMain {
+		t.Fatalf("bd13SchemaMain = %d, linked library main cursor = %d; this check exists for a library past the bd 1.3 series", bd13SchemaMain, libraryMain)
+	}
+}
 
 // A bd 1.3.x refusing a store bd 1.4 migrated is the store-ahead case, for the
 // beads fork's 1.4 (v78 against the fork's 1.3.1, v73) as for upstream's (v74

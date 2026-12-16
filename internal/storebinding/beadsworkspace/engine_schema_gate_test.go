@@ -16,6 +16,7 @@ import (
 	beadsschema "github.com/steveyegge/beads/schema"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
@@ -98,12 +99,13 @@ func TestOpenEngineRefusesWhenBDIgnoreSchemaSkewIsSet(t *testing.T) {
 
 func TestOpenEngineRefusesWhenBdIsANewerSeries(t *testing.T) {
 	t.Setenv(beads.BDIgnoreSchemaSkewEnv, "")
-	opened := stubWorkspaceGate(t, func() (string, error) { return "bd version 1.4.0 (Homebrew)", nil }, func() error { return nil })
+	newer := beadstest.NewerSeriesBDVersion()
+	opened := stubWorkspaceGate(t, func() (string, error) { return "bd version " + newer + " (Homebrew)", nil }, func() error { return nil })
 	opener, spec, classes := provisionedWorkspace(t)
 	_, _, err := opener.OpenEngine(spec, classes)
-	assertWorkspaceSchemaRefusal(t, err, "bd 1.4.x")
+	assertWorkspaceSchemaRefusal(t, err, "bd "+beadstest.NewerSeriesBDSeries()+".x")
 	if *opened {
-		t.Fatal("the library open ran with bd 1.4 on PATH")
+		t.Fatalf("the library open ran with bd %s on PATH", newer)
 	}
 }
 
@@ -340,14 +342,16 @@ func TestOpenWorkspaceRefusesAStoreAheadOnEitherLaneAndClosesTheEngine(t *testin
 	t.Cleanup(func() { workspaceBDVersion, workspaceOpenNativeStore = origVersion, origOpen })
 	workspaceBDVersion = func() (string, error) { return "bd version 1.3.4", nil }
 
+	libraryMain, libraryIgnored := beads.PinnedSchemaCursors()
+	aheadMain, aheadIgnored := beadstest.AheadSchemaCursors()
 	for _, tc := range []struct {
 		name          string
 		main, ignored int64
 		refused       bool
 	}{
-		{name: "ignored lane ahead", main: 66, ignored: 31, refused: true},
-		{name: "main lane ahead", main: 74, ignored: 26, refused: true},
-		{name: "at the library's schema", main: 66, ignored: 26},
+		{name: "ignored lane ahead", main: int64(libraryMain), ignored: int64(aheadIgnored), refused: true},
+		{name: "main lane ahead", main: int64(aheadMain), ignored: int64(libraryIgnored), refused: true},
+		{name: "at the library's schema", main: int64(libraryMain), ignored: int64(libraryIgnored)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var opened *beads.NativeDoltStore
