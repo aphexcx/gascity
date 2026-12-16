@@ -143,6 +143,121 @@ func TestClaimDueBatchKeepsRetryPayloadStable(t *testing.T) {
 	}
 }
 
+// TestClaimFreshBatchLeavesAttemptedItemsAlone pins the claim of a consumer
+// that hands text over without reading the pane (the text drains). An item
+// that carries a delivery attempt may have its text in the pane already, so
+// such a consumer claims nothing while one is pending for its target: neither
+// that item, due or in backoff, nor a fresh item waiting behind it. Other
+// targets' attempted items do not hold it, and with none pending it claims
+// what ClaimDueBatch claims.
+func TestClaimFreshBatchLeavesAttemptedItemsAlone(t *testing.T) {
+	now := time.Unix(100, 0)
+	old := now.Add(-time.Second)
+	future := now.Add(time.Minute)
+	match := func(item Item) bool { return item.Agent == "target" }
+	for _, tt := range []struct {
+		name  string
+		state State
+		want  []string
+	}{
+		{"attempted item that is due", State{Pending: []Item{
+			{ID: "attempted", Agent: "target", LastAttemptAt: old},
+		}}, nil},
+		{"attempted item in backoff", State{Pending: []Item{
+			{ID: "attempted", Agent: "target", LastAttemptAt: old, DeliverAfter: future},
+		}}, nil},
+		{"fresh item behind an attempted one", State{Pending: []Item{
+			{ID: "attempted", Agent: "target", LastAttemptAt: old, CreatedAt: now},
+			{ID: "fresh", Agent: "target", CreatedAt: old},
+		}}, nil},
+		{"another target's attempted item", State{Pending: []Item{
+			{ID: "theirs", Agent: "other", LastAttemptAt: old},
+			{ID: "fresh", Agent: "target"},
+		}}, []string{"fresh"}},
+		{"fresh items only", State{Pending: []Item{
+			{ID: "later", Agent: "target", CreatedAt: now},
+			{ID: "earlier", Agent: "target", CreatedAt: old},
+			{ID: "future", Agent: "target", DeliverAfter: future},
+		}}, []string{"earlier", "later"}},
+		{"item in flight", State{
+			Pending:  []Item{{ID: "fresh", Agent: "target"}},
+			InFlight: []Item{{ID: "claimed", Agent: "target", LastAttemptAt: old}},
+		}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := append([]Item(nil), tt.state.Pending...)
+			inFlight := len(tt.state.InFlight)
+			claimed := ClaimFreshBatch(&tt.state, now, time.Minute, match)
+			var ids []string
+			for _, item := range claimed {
+				ids = append(ids, item.ID)
+			}
+			if !slices.Equal(ids, tt.want) {
+				t.Fatalf("claimed=%v want=%v; state=%+v", ids, tt.want, tt.state)
+			}
+			if tt.want == nil && (!slices.Equal(tt.state.Pending, before) || len(tt.state.InFlight) != inFlight) {
+				t.Fatalf("a claim of nothing changed the queue: pending=%+v (was %+v) inFlight=%+v", tt.state.Pending, before, tt.state.InFlight)
+			}
+		})
+	}
+}
+
+// TestClaimFreshBatchLeavesNoAttemptStamp pins that the text drains' claim
+// stamps no delivery attempt: the consumer pastes nothing, so a claim it never
+// acknowledged (a hook stopped at its timeout) must not make the item look
+// like one a tmux delivery was attempted for. Once the lease is back, the
+// next such claim takes the item again. A first attempt recorded earlier by a
+// deferral that typed nothing is kept.
+func TestClaimFreshBatchLeavesNoAttemptStamp(t *testing.T) {
+	now := time.Unix(100, 0)
+	deferred := now.Add(-time.Hour)
+	match := func(item Item) bool { return item.Agent == "target" }
+	state := State{Pending: []Item{
+		{ID: "fresh", Agent: "target", CreatedAt: now},
+		{ID: "deferred-once", Agent: "target", CreatedAt: now.Add(time.Second), FirstAttemptAt: deferred},
+	}}
+
+	claimed := ClaimFreshBatch(&state, now, time.Minute, match)
+	if len(claimed) != 2 || len(state.InFlight) != 2 || len(state.Pending) != 0 {
+		t.Fatalf("claimed=%+v inFlight=%+v pending=%+v, want both items claimed", claimed, state.InFlight, state.Pending)
+	}
+	for _, items := range [][]Item{claimed, state.InFlight} {
+		for _, item := range items {
+			want := time.Time{}
+			if item.ID == "deferred-once" {
+				want = deferred
+			}
+			if !item.LastAttemptAt.IsZero() || !item.FirstAttemptAt.Equal(want) {
+				t.Fatalf("item %s: first attempt %v, last attempt %v, want first %v and no last attempt", item.ID, item.FirstAttemptAt, item.LastAttemptAt, want)
+			}
+			if item.ClaimedAt.IsZero() || item.LeaseUntil.IsZero() || item.ReservationID == "" {
+				t.Fatalf("item %s is not leased: %+v", item.ID, item)
+			}
+		}
+	}
+
+	// The claim is never acknowledged and its lease runs out: the items go
+	// back to pending as they are, and the next claim takes them again.
+	for _, item := range state.InFlight {
+		item.ClaimedAt, item.LeaseUntil = time.Time{}, time.Time{}
+		state.Pending = append(state.Pending, item)
+	}
+	state.InFlight = nil
+	if again := ClaimFreshBatch(&state, now.Add(time.Hour), time.Minute, match); len(again) != 2 {
+		t.Fatalf("second claim = %+v, want the two items handed out again", again)
+	}
+
+	// The poller's claim does stamp, and that stamp holds the text drains off.
+	state = State{Pending: []Item{{ID: "fresh", Agent: "target"}}}
+	if got := ClaimDueBatch(&state, now, time.Minute, match); len(got) != 1 || got[0].LastAttemptAt.IsZero() {
+		t.Fatalf("ClaimDueBatch = %+v, want one stamped item", got)
+	}
+	state.Pending, state.InFlight = state.InFlight, nil
+	if got := ClaimFreshBatch(&state, now.Add(time.Hour), time.Minute, match); got != nil {
+		t.Fatalf("ClaimFreshBatch after a poller's claim = %+v, want nothing", got)
+	}
+}
+
 // TestWithState_TimesOutInsteadOfBlockingForever guards ga-2kzci3 FR1/FR2:
 // WithState itself -- not just the withStateBounded helper it wraps -- must
 // give a caller that cannot acquire the queue lock within its default budget

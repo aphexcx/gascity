@@ -260,6 +260,10 @@ const (
 	// canonical case being a session (or tmux server) that no longer exists,
 	// which runtimes surface as a successful no-op rather than an error.
 	NudgeUndeliveredSessionNotLive NudgeUndeliveredReason = "session_not_live"
+	// NudgeUndeliveredPendingInteraction means the session is waiting on a
+	// pending interaction such as a tool permission prompt. Typing into it
+	// would answer the prompt, so the nudge waits until it is resolved.
+	NudgeUndeliveredPendingInteraction NudgeUndeliveredReason = "pending_interaction"
 )
 
 // NudgeWakePolicy controls whether a nudge may wake a stopped session.

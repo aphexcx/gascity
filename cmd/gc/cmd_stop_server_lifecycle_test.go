@@ -317,6 +317,16 @@ func TestCmdStopReportsUnownedSessions(t *testing.T) {
 				if sp.CountCalls("Stop", "removed-gc-9") != 1 || sp.IsRunning("removed-gc-9") || sp.IsRunning("worker") {
 					t.Error("owned or configured session was not stopped once")
 				}
+				// The configured worker's runtime names a session bead that no
+				// longer exists. The stop says so once, and of no other session.
+				missing := "gc stop: session worker: its session bead is missing; judged by the runtime's ownership record"
+				wantMissing := 1
+				if tc.emptyConfig {
+					wantMissing = 0
+				}
+				if got := strings.Count(stderr.String(), missing); got != wantMissing || strings.Count(stderr.String(), "its session bead is missing") != wantMissing {
+					t.Errorf("stderr names a missing session bead for the worker %d times, want %d, and for no other session", got, wantMissing)
+				}
 				if sp.CountCalls("Stop", "foreign-runtime") != 0 || !sp.IsRunning("foreign-runtime") || strings.Contains(stderr.String(), "foreign-runtime") {
 					t.Error("foreign session was stopped or named")
 				}

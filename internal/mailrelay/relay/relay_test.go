@@ -324,6 +324,56 @@ func TestQueueShareAndRate(t *testing.T) {
 	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "over"), 204)
 }
 
+func TestQueueShareAcrossPairs(t *testing.T) {
+	for _, tc := range []struct {
+		name, pairs, from, to string
+		limit                 int
+		others                []string
+	}{
+		{"one peer", "alpha beta\n", "alpha", "beta", 64, []string{"hub"}},
+		{"reverse", "alpha beta\n", "beta", "alpha", 64, []string{"hub"}},
+		{"two peers", "alpha beta\nbeta gamma\n", "alpha", "beta", 64, []string{"gamma", "hub"}},
+		{"to hub", "", "alpha", "hub", 64, []string{"beta"}},
+		{"from hub", "", "hub", "alpha", 1024, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha", "beta")
+			f.addKey("gamma")
+			if tc.pairs != "" {
+				f.writePairs(tc.pairs)
+			}
+			f.open()
+
+			// Seed the queue counter and sender index up to the last free
+			// slot. Exercise both sides of the limit through the HTTP handler.
+			db := f.server.store.db
+			if _, err := db.Exec("INSERT INTO queues VALUES(?,?)", tc.to, tc.limit-1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`WITH RECURSIVE numbers(n) AS (
+ VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n < ?
+) INSERT INTO queue_senders SELECT ?, n, ? FROM numbers`, tc.limit-1, tc.to, tc.from); err != nil {
+				t.Fatal(err)
+			}
+			last := f.letter(tc.from, tc.to, "last")
+			f.call(tc.from, "POST", "envelopes", last, 204)
+			// A retry still succeeds. A full share precedes the ID length check.
+			f.call(tc.from, "POST", "envelopes", last, 204)
+			path := "/v1/city/" + tc.from + "/envelopes"
+			for _, id := range []string{"over", strings.Repeat("x", 129)} {
+				wire := f.letter(tc.from, tc.to, id)
+				w := f.request("POST", path, wire, f.token(tc.from, "POST", path, wire))
+				if w.Code != 429 || w.Header().Get(LimitHeader) != "queue" {
+					t.Errorf("post with %d-byte ID: got %d %v, want 429 queue", len(id), w.Code, w.Header())
+				}
+			}
+			for _, other := range tc.others {
+				f.call(other, "POST", "envelopes", f.letter(other, tc.to, other), 204)
+			}
+		})
+	}
+}
+
 func TestGenerationSurvivesRestartAndRejectsStalePlace(t *testing.T) {
 	f := newFixture(t)
 	generation := func() string {

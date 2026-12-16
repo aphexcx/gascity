@@ -344,6 +344,18 @@ type NativeDoltStore struct {
 	// in-flight reconnect's post-reopen re-check discards its fresh handle instead
 	// of installing it after the store is permanently closed.
 	closed bool
+	// standDownErr is the native stand-down fence (native_standdown.go). Once
+	// set, under mu, every operation fails with it without touching storage and
+	// no reconnect installs a fresh handle. It is never cleared.
+	standDownErr error
+	// standDownRefusal, set at open by WithNativeStandDownRefusal, builds the
+	// refusal of a store that has no bd CLI fallback (a storage binding's
+	// engine); the fence error carries it.
+	standDownRefusal func(NativeStandDown) error
+	// scopeRoot is the canonical scope directory the store was opened for,
+	// empty for a store built directly from a storage value. It keys the
+	// stand-down registry.
+	scopeRoot string
 	// readRetryBudgetOverride, when non-zero, replaces nativeReadRetryBudget as the
 	// single wall-clock bound on a read's whole reconnect-and-retry chain. Only
 	// tests set it (to exercise budget exhaustion without a real 90s wait).
@@ -412,6 +424,7 @@ var (
 	_ StorageGraphApplyStore        = (*NativeDoltStore)(nil)
 	_ EphemeralGraphApplyStore      = (*NativeDoltStore)(nil)
 	_ conditionalWritesModeCarrier  = (*NativeDoltStore)(nil)
+	_ conditionalWritesLiveness     = (*NativeDoltStore)(nil)
 	_ ForeignIDCreator              = (*NativeDoltStore)(nil)
 )
 
@@ -458,6 +471,7 @@ func newNativeDoltStoreAtWithCredentialCommand(parent context.Context, scopeRoot
 	for _, opt := range opts {
 		opt(store)
 	}
+	store.bindScope(scopeRoot)
 	return store, nil
 }
 
@@ -473,6 +487,7 @@ func newNativeDoltStoreAtWithoutAmbientEnv(parent context.Context, scopeRoot, cr
 	for _, opt := range opts {
 		opt(store)
 	}
+	store.bindScope(scopeRoot)
 	return store, nil
 }
 
@@ -556,6 +571,11 @@ func (s *NativeDoltStore) acquireStorage() (beadslib.Storage, func(), error) {
 		return nil, nil, fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
 	}
 	s.mu.RLock()
+	if s.standDownErr != nil {
+		err := s.standDownErr
+		s.mu.RUnlock()
+		return nil, nil, err
+	}
 	if s.closed || s.storage == nil {
 		s.mu.RUnlock()
 		return nil, nil, fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
@@ -571,6 +591,11 @@ func (s *NativeDoltStore) acquireStorageGen() (beadslib.Storage, uint64, func(),
 		return nil, 0, nil, fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
 	}
 	s.mu.RLock()
+	if s.standDownErr != nil {
+		err := s.standDownErr
+		s.mu.RUnlock()
+		return nil, 0, nil, err
+	}
 	if s.closed || s.storage == nil {
 		s.mu.RUnlock()
 		return nil, 0, nil, fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
@@ -675,6 +700,11 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 		if ctxErr := nativeReadContextError(ctx); ctxErr != nil {
 			return nativeReadRetryBudgetError(ctxErr, opErr)
 		}
+		if IsSchemaSkewError(opErr) {
+			// The store moved ahead of the linked library under this handle.
+			// Terminal: stand the scope down, never retry or reconnect.
+			return s.standDownOnSchemaSkew(opErr)
+		}
 		reopen, closed := s.reopenState()
 		if closed {
 			return fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
@@ -683,6 +713,11 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 			return opErr
 		}
 		if rcErr := s.reconnect(ctx, gen); rcErr != nil {
+			if errors.Is(rcErr, ErrNativeStoodDown) {
+				// Schema skew on the reopen, or a stand-down that landed
+				// while we waited: terminal, never retried.
+				return rcErr
+			}
 			reconnectErr := fmt.Errorf("native Dolt reconnect after transient read error (%w): %w", opErr, rcErr)
 			// A reconnect that itself fails transiently (server mid-restart) is
 			// worth another pass while the budget remains; a non-transient
@@ -812,8 +847,12 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 	closed := s.closed
 	old := s.storage
 	reopen := s.reopen
+	standDownErr := s.standDownErr
 	s.mu.RUnlock()
 
+	if standDownErr != nil {
+		return standDownErr
+	}
 	if closed || reopen == nil {
 		return fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
 	}
@@ -827,6 +866,12 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 	fresh, err := reopen(ctx)
 	if err != nil {
 		closeStorageQuietly(fresh)
+		if IsSchemaSkewError(err) {
+			// The library's forward-drift guard refused the reopen: someone
+			// migrated the store ahead of the linked library while it was
+			// open. Terminal; the old handle must not take another write.
+			return s.standDownOnSchemaSkew(err)
+		}
 		return err
 	}
 	if fresh == nil {
@@ -841,6 +886,12 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 		s.mu.Unlock()
 		closeStorageQuietly(fresh)
 		return fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
+	}
+	if s.standDownErr != nil {
+		err := s.standDownErr
+		s.mu.Unlock()
+		closeStorageQuietly(fresh)
+		return err
 	}
 	if s.generation != observedGen {
 		s.mu.Unlock()
@@ -885,6 +936,7 @@ func (s *NativeDoltStore) CloseStore() error {
 	}
 	s.closed = true
 	s.mu.Unlock()
+	unregisterNativeStore(s)
 
 	// Phase 2 — serialize the teardown with any in-flight reconnect,
 	// then advance generation + drop the storage handle + drop the reopen hook
@@ -1787,7 +1839,7 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 			// Applying the full predicate would re-block both of those. Only
 			// the closed-and-blocked case — invisible to the store's own
 			// check — may override that verdict.
-			if string(dep.Status) == "closed" && depMetadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeBlocked {
+			if string(dep.Status) == "closed" && ReadinessWorkOutcome(depMetadata) == beadmeta.WorkOutcomeBlocked {
 				blocked = true
 				break
 			}
@@ -1865,7 +1917,7 @@ func filterReadyByWorkOutcomeBatched(ctx context.Context, batch nativeDependency
 			malformed[b.ID] = err
 			continue
 		}
-		vetoes[b.ID] = string(b.Status) == "closed" && metadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeBlocked
+		vetoes[b.ID] = string(b.Status) == "closed" && ReadinessWorkOutcome(metadata) == beadmeta.WorkOutcomeBlocked
 	}
 	result := make([]Bead, 0, len(candidates))
 	for _, c := range candidates {

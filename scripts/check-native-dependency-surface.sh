@@ -27,6 +27,12 @@ max_modules="${GC_NATIVE_DEP_MAX_MODULES:-741}"
 # grows the binary ~90KB/day, so 180,000,000 gives ~88 days of headroom.
 # Re-baseline with fresh measurement + growth-rate evidence, not an
 # arbitrary bump, when this next fails.
+#
+# Re-baselined 2026-10-05 (lane split151, #7074). Same build command:
+# origin/main bf395c1fe4 measured 179,875,091 bytes and the split-storage
+# clear adds ~156KB (180,031,776). Growth since the 2026-08-29 measurement
+# is 7.78MB over 37 days, ~210KB/day, so 190,000,000 gives ~48 days of
+# headroom from main's measurement.
 # Fork rebaseline 2026-10-31: Linux/amd64 CI measures 180,015,848 bytes.
 # PR #76 (045a366c664f) crosses the old cap: matching Go 1.26.6 cross-builds
 # measure 179,827,358 at its parent and 180,011,984 after (+184,626).
