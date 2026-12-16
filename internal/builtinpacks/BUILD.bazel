@@ -47,6 +47,7 @@ go_test(
         "//internal/fsys",
         "//internal/fsys/fsystest",
         "//internal/testenv",
+        "@com_github_burntsushi_toml//:toml",
     ],
 )
 

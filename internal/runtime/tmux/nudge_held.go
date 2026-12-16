@@ -109,26 +109,51 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 // retryRetainedPaste records a timestamped rendering whose departure could
 // not be verified. An empty status means no retry receipt was established.
 // Fence the owner's retry before waiting because Enter can still land.
-func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix string) (runtime.NudgeSubmit, error) {
+//
+// The rendering was either read still in the input line after submit
+// verification, or it could not be read at all (hidden): after a submit that
+// an idle pane answered by turning busy, a redraw drew over the input line.
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892). It is taken three times: beside the retained mark, after the wait
+// and immediately before the read of the input line that can acknowledge the
+// message, and immediately before the one Enter this recheck may send. The
+// reads after that Enter take no look: an Enter that was sent makes an emptied
+// line evidence of a submit. A refused look sends no key and is returned as it
+// is: a prompt it found ends the delivery as a pending interaction
+// (deliverNudge).
+//
+// receiptFirst says the mark is owed as a retry receipt: a submit key of this
+// delivery may still take, and without the receipt its owner's retry would
+// find an empty line and paste a second copy. That is so for a hidden paste,
+// and for a paste read in the line when the delivery has a retry owner and a
+// submit key of its own went out (an Enter can be taken late, after the last
+// read that showed the paste). The mark then comes first and the look after
+// it. Recording it reads nothing from the line and sends no key, so a prompt
+// cannot mislead it.
+//
+// Otherwise the first look comes before the mark, and refused it records
+// none: nobody would read a receipt, and the mark would only hand the paste to
+// the next delivery as "last seen in the line" while a prompt hides the line.
+// That paste keeps its place behind the prompt and the retry finds it there.
+//
+// Refused after the mark, the paste keeps its mark, which the next delivery
+// reads only after a look of its own (recoveredNudgeStatus).
+func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix string, receiptFirst bool, look func() error) (runtime.NudgeSubmit, error) {
 	digest := runtime.NudgePayloadDigest(message)
-	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
-	if err != nil {
-		return "", fmt.Errorf("reading retained paste shape: %w", err)
+	var lookBeforeMark func() error
+	if !receiptFirst {
+		lookBeforeMark = look
 	}
-	shape = strings.TrimSpace(shape)
-	if _, owned := ownedPasteShape(digest, shape, draft); !owned || strings.HasSuffix(shape, ":") {
-		return "", nil
+	if recorded, err := t.recordRetainedPaste(target, digest, id, draft, lookBeforeMark); err != nil || !recorded {
+		return "", err
 	}
-	pane := exactPaneTarget(target)
-	mark := shellquote.Join([]string{"set-option", "-p", "-t", pane, retainedNudgeOption(id), shape})
-	condition := fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s:%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}}",
-		nudgeDraftShapeOption, shape, nudgeDraftIdentityOption, digest, id, nudgeDraftPayloadOption, digest)
-	out, err := t.run("if-shell", "-F", "-t", pane, condition, mark, "display-message -p draft-ownership-changed")
-	if err != nil {
-		return "", fmt.Errorf("recording retained paste: %w", err)
-	}
-	if strings.TrimSpace(out) != "" {
-		return "", nil
+	if look != nil && receiptFirst {
+		// The receipt is in. A prompt that is already up ends the recheck
+		// here, before its wait: nothing was read and no key is sent.
+		if err := look(); err != nil {
+			return runtime.NudgeSubmitUnconfirmed, err
+		}
 	}
 
 	// A one-shot caller may never come back. Give the pane one chance to
@@ -136,6 +161,16 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 	time.Sleep(submitDraftRecoveryBackoff)
 	if _, err := t.nudgeDraftOwnershipHook(session, target, false); err != nil {
 		return runtime.NudgeSubmitUnconfirmed, err
+	}
+	// The read below settles the delivery: a line read empty counts as a late
+	// Enter and acknowledges the message. A prompt that came up during the
+	// wait is drawn in place of the input line, so the look is taken again
+	// immediately before that read. The receipt stands, so a refusal reports
+	// the submit unconfirmed.
+	if look != nil {
+		if err := look(); err != nil {
+			return runtime.NudgeSubmitUnconfirmed, err
+		}
 	}
 	read := func(content string) composerReading { return readNudgeComposer(content, prefix, true) }
 	before, err := t.observeOwnedPaste(target, digest, draft, read)
@@ -148,7 +183,7 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 	if before.busy {
 		return runtime.NudgeSubmitNotSubmitted, nil
 	}
-	if err := t.submitOwnedPaste(session, target, digest, id); err != nil {
+	if err := t.submitOwnedPaste(session, target, digest, id, look); err != nil {
 		return runtime.NudgeSubmitNotSubmitted, err
 	}
 	t.WakePaneIfDetached(session)
@@ -166,6 +201,40 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 	return runtime.NudgeSubmitUnverified, nil
 }
 
+// recordRetainedPaste records the retained mark of the paste whose recorded
+// rendering is draft, under the retry identity id. It reports whether the mark
+// is in. It is not when the pane's recorded shape is not that rendering of this
+// payload, or when the paste's shape, retry owner or payload mark changed or a
+// client is attached: the mark is set by one tmux command that checks all four.
+//
+// It reads nothing from the input line and sends no key. look, when set, is
+// taken once the shape is known to be the paste's and before the mark; its
+// refusal is returned as it is and records nothing.
+func (t *Tmux) recordRetainedPaste(target, digest, id, draft string, look func() error) (bool, error) {
+	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
+	if err != nil {
+		return false, fmt.Errorf("reading retained paste shape: %w", err)
+	}
+	shape = strings.TrimSpace(shape)
+	if _, owned := ownedPasteShape(digest, shape, draft); !owned || strings.HasSuffix(shape, ":") {
+		return false, nil
+	}
+	if look != nil {
+		if err := look(); err != nil {
+			return false, err
+		}
+	}
+	pane := exactPaneTarget(target)
+	mark := shellquote.Join([]string{"set-option", "-p", "-t", pane, retainedNudgeOption(id), shape})
+	condition := fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s:%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}}",
+		nudgeDraftShapeOption, shape, nudgeDraftIdentityOption, digest, id, nudgeDraftPayloadOption, digest)
+	out, err := t.run("if-shell", "-F", "-t", pane, condition, mark, "display-message -p draft-ownership-changed")
+	if err != nil {
+		return false, fmt.Errorf("recording retained paste: %w", err)
+	}
+	return strings.TrimSpace(out) == "", nil
+}
+
 func (t *Tmux) observeOwnedPaste(target, digest, draft string, read func(string) composerReading) (paneSubmitObservation, error) {
 	lines, err := t.captureOwnedNudgeDraftInput(target, digest, true)
 	if err != nil {
@@ -180,7 +249,17 @@ func (t *Tmux) observeOwnedPaste(target, digest, draft string, read func(string)
 	return paneSubmitObservation{busy: paneContainsBusyIndicator(visible), drafted: current.draft != ""}, nil
 }
 
-func (t *Tmux) submitOwnedPaste(session, target, digest, id string) error {
+// submitOwnedPaste sends the submit keys for an owned paste that is still in
+// the input line, once the paste's retry owner is confirmed unchanged.
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892). Enter on a permission prompt picks its highlighted option, so these
+// keys get the look every other submit of the delivery gets: after the read of
+// the retry owner, which can block on the reservation callback, and
+// immediately before each key (sendOwnedNudgeDraftSubmitSequence). A look that
+// finds a prompt, or cannot read the pane, returns its refusal and sends no
+// further key.
+func (t *Tmux) submitOwnedPaste(session, target, digest, id string, look func() error) error {
 	owner, known, err := t.nudgeDraftIdentity(session, target, digest)
 	if err != nil {
 		return err
@@ -188,14 +267,20 @@ func (t *Tmux) submitOwnedPaste(session, target, digest, id string) error {
 	if !known || owner != id {
 		return fmt.Errorf("%w: paste retry owner changed", runtime.ErrNudgeDraftUnowned)
 	}
-	_, err = t.sendOwnedNudgeDraftSubmitSequence(target, digest, t.nudgeSubmitKeySequence(target), true)
+	keys := t.nudgeSubmitKeySequence(target)
+	_, err = t.sendOwnedNudgeDraftSubmitSequence(target, digest, keys, true, look)
 	return err
 }
 
 // recoverEarlierNudgePaste submits a proven earlier paste once its age and retry
 // reservation permit recovery. Activity with the paste still visible is a hold,
 // not an acknowledgement, and recoverStagedDraft checks before every Enter.
-func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, requestedID string, claude bool, read func(string) composerReading) (bool, time.Time, error) {
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892). It is taken immediately before each Enter this recovery sends: a
+// look that finds a prompt, or cannot read the pane, sends no key, and the
+// paste stays held with the refusal as the reason.
+func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, requestedID string, claude bool, read func(string) composerReading, look func() error) (bool, time.Time, error) {
 	stored, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftPayloadOption)
 	if err != nil {
 		return false, time.Time{}, fmt.Errorf("%w: reading paste ownership: %w", ErrNudgeDraftDeferred, err)
@@ -292,7 +377,7 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 		return obs, err
 	}
 	send := func() error {
-		observeErr = t.submitOwnedPaste(session, target, digest, id)
+		observeErr = t.submitOwnedPaste(session, target, digest, id, look)
 		return observeErr
 	}
 	outcome := recoverStagedDraft(send, func() { t.WakePaneIfDetached(session) }, observe, time.Sleep)

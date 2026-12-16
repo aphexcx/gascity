@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "next_id": 216,
+  "next_id": 219,
   "permanent_ids": [
     {
       "name": "help",
@@ -79,6 +79,21 @@
       "classification": "agent-add",
       "owner": "immediate",
       "id": 5
+    },
+    {
+      "path": "gc agent is-foreign",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": false,
+      "effective_hidden": false,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
+      "recording_policy": "recordable",
+      "mode": "standard",
+      "notice_policy": "eligible",
+      "classification": "agent-is-foreign",
+      "owner": "immediate",
+      "id": 211
     },
     {
       "path": "gc agent list",
@@ -1107,7 +1122,7 @@
       "notice_policy": "eligible",
       "classification": "dispatch-status",
       "owner": "immediate",
-      "id": 213
+      "id": 216
     },
     {
       "path": "gc dispatch tick",
@@ -1122,7 +1137,7 @@
       "notice_policy": "eligible",
       "classification": "dispatch-tick",
       "owner": "immediate",
-      "id": 214
+      "id": 217
     },
     {
       "path": "gc doctor",
@@ -1621,7 +1636,7 @@
       "notice_policy": "eligible",
       "classification": "extmsg-bindings",
       "owner": "immediate",
-      "id": 211
+      "id": 214
     },
     {
       "path": "gc extmsg handoff",
@@ -2414,7 +2429,7 @@
       "notice_policy": "eligible",
       "classification": "mail-notify",
       "owner": "immediate",
-      "id": 212
+      "id": 215
     },
     {
       "path": "gc mail peek",
@@ -2535,7 +2550,7 @@
       "notice_policy": "eligible",
       "classification": "maintenance-owner-backfill",
       "owner": "immediate",
-      "id": 209
+      "id": 212
     },
     {
       "path": "gc maintenance status",
@@ -2764,7 +2779,7 @@
       "notice_policy": "eligible",
       "classification": "nudge-replay",
       "owner": "immediate",
-      "id": 210
+      "id": 213
     },
     {
       "path": "gc nudge status",
@@ -3766,7 +3781,7 @@
       "notice_policy": "eligible",
       "classification": "session-hold",
       "owner": "immediate",
-      "id": 215
+      "id": 218
     },
     {
       "path": "gc session kill",
@@ -4207,6 +4222,21 @@
       "classification": "storage-recover-stranded",
       "owner": "immediate",
       "id": 201
+    },
+    {
+      "path": "gc storage repair-sequence",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": false,
+      "effective_hidden": false,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
+      "recording_policy": "recordable",
+      "mode": "standard",
+      "notice_policy": "eligible",
+      "classification": "storage-repair-sequence",
+      "owner": "immediate",
+      "id": 209
     },
     {
       "path": "gc storage status",
@@ -4860,5 +4890,11 @@
       "exclusion": "private-completion"
     }
   ],
-  "tombstones": []
+  "tombstones": [
+    {
+      "name": "runtime-workdir-export",
+      "id": 210,
+      "wire": "runtime-workdir-export"
+    }
+  ]
 }

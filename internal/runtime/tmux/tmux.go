@@ -329,6 +329,31 @@ func validateSessionName(name string) error {
 	return nil
 }
 
+// sessionTarget returns the exact target-session form of a bare session name.
+// tmux resolves a bare -t name by unique prefix, so once "worker-1" has exited
+// "-t worker-1" names a live "worker-10"; the "=" prefix disables that. Pane
+// ids ("%5") and already-qualified targets pass through unchanged. Any other
+// target (a "name:window.pane" one) has its session component made exact too
+// (exactTarget).
+func sessionTarget(name string) string {
+	if !validSessionNameRe.MatchString(name) {
+		return exactTarget(name)
+	}
+	return "=" + name
+}
+
+// paneTarget is [sessionTarget] for commands whose -t is a target-window or
+// target-pane. The trailing ":" is required: tmux 3.4 still prefix-matches
+// "=name" in that position, and only "=name:" is exact. Any other target
+// keeps its window and pane selectors and has its session component made
+// exact, colon included (exactPaneTarget).
+func paneTarget(name string) string {
+	if !validSessionNameRe.MatchString(name) {
+		return exactPaneTarget(name)
+	}
+	return "=" + name + ":"
+}
+
 // executor runs tmux subprocess commands.
 // Abstracted for unit testing of argument construction (socket flags, etc.).
 type executor interface {
@@ -782,7 +807,7 @@ func (t *Tmux) markSessionEnvRemoved(session string, keys []string) error {
 		}
 	}
 	for _, k := range keys {
-		if _, err := t.run("set-environment", "-t", exactTarget(session), "-r", k); err != nil {
+		if _, err := t.run("set-environment", "-t", sessionTarget(session), "-r", k); err != nil {
 			if alive, probeErr := t.HasSession(session); probeErr == nil && !alive {
 				return nil
 			}
@@ -921,7 +946,7 @@ func (t *Tmux) EnsureSessionFresh(name, workDir string) error {
 
 // KillSession terminates a tmux session.
 func (t *Tmux) KillSession(name string) error {
-	_, err := t.run("kill-session", "-t", exactTarget(name))
+	_, err := t.run("kill-session", "-t", sessionTarget(name))
 	return err
 }
 
@@ -1664,11 +1689,11 @@ func (t *Tmux) ListSessionIDs() (map[string]string, error) {
 // a copy-mode guard must never abort delivery on a pane that simply is not in
 // a mode.
 func (t *Tmux) cancelCopyModeIfParked(session string) {
-	inMode, err := t.run("display-message", "-t", exactPaneTarget(session), "-p", "#{pane_in_mode}")
+	inMode, err := t.run("display-message", "-t", paneTarget(session), "-p", "#{pane_in_mode}")
 	if err != nil || strings.TrimSpace(inMode) != "1" {
 		return
 	}
-	_, _ = t.run("send-keys", "-t", exactPaneTarget(session), "-X", "cancel")
+	_, _ = t.run("send-keys", "-t", paneTarget(session), "-X", "cancel")
 }
 
 // SendKeys sends keystrokes to a session and presses Enter.
@@ -1691,7 +1716,7 @@ func (t *Tmux) SendKeysDebounced(session, keys string, debounceMs int) error {
 	// agent that never actually responds. See discountPokeActivity.
 	t.recordPoke(session)
 	// Send text using literal mode (-l) to handle special chars
-	if _, err := t.run("send-keys", "-t", exactPaneTarget(session), "-l", keys); err != nil {
+	if _, err := t.run("send-keys", "-t", paneTarget(session), "-l", keys); err != nil {
 		return err
 	}
 	// Wait for paste to be processed
@@ -1699,13 +1724,13 @@ func (t *Tmux) SendKeysDebounced(session, keys string, debounceMs int) error {
 		time.Sleep(time.Duration(debounceMs) * time.Millisecond)
 	}
 	// Send Enter separately - more reliable than appending to send-keys
-	_, err := t.run("send-keys", "-t", exactPaneTarget(session), "Enter")
+	_, err := t.run("send-keys", "-t", paneTarget(session), "Enter")
 	return err
 }
 
 // SendKeysRaw sends keystrokes without adding Enter.
 func (t *Tmux) SendKeysRaw(session, keys string) error {
-	_, err := t.run("send-keys", "-t", exactPaneTarget(session), keys)
+	_, err := t.run("send-keys", "-t", paneTarget(session), keys)
 	return err
 }
 
@@ -1715,7 +1740,7 @@ func (t *Tmux) SendKeysRaw(session, keys string) error {
 // The delay parameter controls how long to wait after clearing before sending (ms).
 func (t *Tmux) SendKeysReplace(session, keys string, clearDelayMs int) error {
 	// Send Ctrl-U to clear any pending input on the line
-	if _, err := t.run("send-keys", "-t", exactPaneTarget(session), "C-u"); err != nil {
+	if _, err := t.run("send-keys", "-t", paneTarget(session), "C-u"); err != nil {
 		return err
 	}
 
@@ -1780,8 +1805,36 @@ func releaseNudgeLock(session string) {
 
 // IsSessionAttached returns true if the session has any clients attached.
 func (t *Tmux) IsSessionAttached(target string) bool {
-	attached, err := t.run("display-message", "-t", exactPaneTarget(target), "-p", "#{session_attached}")
+	attached, err := t.run("display-message", "-t", paneTarget(target), "-p", "#{session_attached}")
 	return err == nil && attached == "1"
+}
+
+// SessionAttachedWithError reports whether any client is attached to target,
+// and returns an error when tmux cannot tell, so a caller that must not touch
+// a session a human may be typing in can fail closed instead of reading a
+// failed probe as detached. A blank target is an error without a probe:
+// display-message with an empty -t answers for the current session.
+func (t *Tmux) SessionAttachedWithError(target string) (bool, error) {
+	if strings.TrimSpace(target) == "" {
+		return false, fmt.Errorf("probing attachment of session %q: %w", target, runtime.ErrSessionNotFound)
+	}
+	out, err := t.run("display-message", "-t", paneTarget(target), "-p", "#{session_name}|#{session_attached}")
+	if err != nil {
+		return false, fmt.Errorf("probing attachment of session %q: %w: %w", target, runtime.ErrRuntimeUnavailable, err)
+	}
+	out = strings.TrimSpace(out)
+	i := strings.LastIndex(out, "|")
+	if i <= 0 {
+		return false, fmt.Errorf("probing attachment of session %q: unexpected answer %q: %w", target, out, runtime.ErrRuntimeUnavailable)
+	}
+	if echoed := out[:i]; validSessionNameRe.MatchString(target) && echoed != target {
+		return false, fmt.Errorf("probing attachment of session %q: probe answered for session %q: %w", target, echoed, runtime.ErrRuntimeUnavailable)
+	}
+	clients, err := strconv.ParseUint(strings.TrimSpace(out[i+1:]), 10, 64)
+	if err != nil {
+		return false, fmt.Errorf("probing attachment of session %q: parsing attached client count: %w: %w", target, runtime.ErrRuntimeUnavailable, err)
+	}
+	return clients > 0, nil
 }
 
 // WakePane triggers a SIGWINCH in a pane by resizing it slightly then restoring.
@@ -2115,6 +2168,11 @@ const (
 // non-nil error when none of the payload could be written, a short
 // unconfirmed paste together with the error when the client accepted part
 // of it before failing, and a whole paste otherwise.
+//
+// Only Gemini sessions get a hidden attach client
+// (requiresHiddenAttachedInterrupt), so this path takes no look for a
+// permission prompt between the text and Enter; it must gain NudgeSession's
+// (#2892) before it serves a Claude session.
 func (t *Tmux) sendHiddenAttachedText(target, text string) (used bool, delivery runtime.NudgeDelivery, err error) {
 	client := t.hiddenAttachClient(target)
 	if client == nil {
@@ -2286,7 +2344,7 @@ func (t *Tmux) pasteLiteralText(target, text string) (int, error) {
 	// raw-mode TUI with the mode enabled, the payload arrives as
 	// ESC[200~ ... ESC[201~; against a pane that never requested the mode
 	// tmux omits the markers, so this is safe for non-TUI panes too.
-	if _, err := t.run("paste-buffer", "-p", "-d", "-b", bufferName, "-t", exactPaneTarget(target)); err != nil {
+	if _, err := t.run("paste-buffer", "-p", "-d", "-b", bufferName, "-t", paneTarget(target)); err != nil {
 		return 0, fmt.Errorf("pasting tmux buffer: %w", err)
 	}
 	loaded = false
@@ -2480,6 +2538,11 @@ func submitEnterAndConfirm(sendSubmit func() error, wake func(), busy func() (bo
 			}
 		}
 		if err := sendSubmit(); err != nil {
+			if isLookRefusal(err) {
+				// Never re-send into a permission prompt, or into a pane a
+				// look could not read.
+				return runtime.NudgeSubmitUnconfirmed, err
+			}
 			lastErr = err
 			continue
 		}
@@ -2731,12 +2794,23 @@ const nudgeSubmitKeySettle = 100 * time.Millisecond
 // nudgeSubmitKeySettle between keys. Returns the first error encountered;
 // remaining keys are not sent after an error, matching sendEnter's previous
 // single-key contract (the caller decides how to react to a failed submit).
-func (t *Tmux) sendNudgeSubmitSequence(target string, keys []string) error {
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892). It is taken immediately before each key, the later keys of a
+// multi-key sequence included: a prompt can come up during the settle pause,
+// and Enter on one picks its highlighted option. A refused look is returned as
+// it is and no further key is sent.
+func (t *Tmux) sendNudgeSubmitSequence(target string, keys []string, look func() error) error {
 	for i, key := range keys {
 		if i > 0 {
 			time.Sleep(nudgeSubmitKeySettle)
 		}
-		if _, err := t.run("send-keys", "-t", exactPaneTarget(target), key); err != nil {
+		if look != nil {
+			if err := look(); err != nil {
+				return err
+			}
+		}
+		if _, err := t.run("send-keys", "-t", paneTarget(target), key); err != nil {
 			return err
 		}
 	}
@@ -2765,6 +2839,11 @@ func (t *Tmux) sendNudgeSubmitSequence(target string, keys []string) error {
 // nudgeSessionDelivery (via [Provider.NudgeDelivered]), where the same outcome
 // is a delivered payload whose submit is unconfirmed — not a failure. See
 // unconfirmedSubmitError for why the two must not be conflated.
+// It never types into a pending permission prompt: under the lock it checks
+// the pane before the first key, again immediately before the paste, and
+// again immediately before every submit key, and returns an error wrapping
+// runtime.ErrPendingInteraction when a prompt is showing, or the capture error
+// when a check cannot read the pane (#2892).
 func (t *Tmux) NudgeSession(session, message string) error {
 	delivery, err := t.nudgeSessionDelivery(session, message)
 	if err != nil {
@@ -2807,20 +2886,45 @@ func unconfirmedSubmitError(session string, d runtime.NudgeDelivery) error {
 //     submit because its rendering could not be matched to the payload.
 //
 // The error return is for the send failing BEFORE anything landed (lock
-// timeout, paste rejected, session gone). A zero delivery accompanies every
-// error; once the paste is in the pane there is no error to return, only
-// evidence.
+// timeout, paste rejected, session gone, a pending permission prompt). A zero
+// delivery accompanies every such error; once the paste is in the pane the
+// evidence rides along with whatever error is returned.
 func (t *Tmux) nudgeSessionDelivery(session, message string) (runtime.NudgeDelivery, error) {
-	return t.nudgeSessionDeliveryWith(session, message, t.sendKeysLiteralWithRetry)
+	return t.nudgeSessionDeliveryGuarded(session, message, "", t.sendKeysLiteralWithRetry)
+}
+
+// pendingPromptRecheck returns NudgeSession's under-the-lock look for a
+// permission prompt. A capture that fails refuses the nudge as a prompt on
+// screen does, the way NudgeNow's first check refuses a pane it cannot read:
+// what the look cannot see may be a prompt, and Enter on one approves the tool
+// call. The capture error stays wrapped, so a session that is gone is still
+// recognized as gone.
+func (t *Tmux) pendingPromptRecheck(session string) func(target string) error {
+	return func(target string) error {
+		err := t.checkNoApprovalPromptIn(session, target)
+		if err == nil || errors.Is(err, runtime.ErrPendingInteraction) {
+			return err
+		}
+		return fmt.Errorf("%w in session %q before sending keys: %w", errPromptLookFailed, session, err)
+	}
 }
 
 // nudgeStartupSession sends the initial startup prompt. Copilot startup
 // prompts use provider-safe paste chunks so its TUI keeps the text inline.
 // Like NudgeSession it owes its caller the retry signal, not evidence.
+//
+// Startup and relaunch take the looks for a permission prompt every live nudge
+// takes (pendingPromptRecheck, #2892). Upstream passes no look here, and this
+// fork adds Enters to the route: the proof's re-send, the recheck of a paste
+// that stayed in the line, and the recovery of an earlier paste. A session
+// that starts or is relaunched into a permission request (a restored
+// conversation that stopped at one, a hook's tool call) would have had it
+// approved by the startup prompt's Enter. A look's refusal is returned as it
+// is; sendStartupNudgeWithRetry retries it on its ladder.
 func (t *Tmux) nudgeStartupSession(session, message, deliveryID string) error {
 	delivery, err := t.deliverNudge(session, message, deliveryID, func(target, text string, timeout time.Duration) (int, error) {
 		return t.sendStartupKeysLiteralWithRetry(target, text, t.providerEnv(target), timeout)
-	})
+	}, t.pendingPromptRecheck(session))
 	if err != nil {
 		return err
 	}
@@ -2834,7 +2938,17 @@ func (t *Tmux) nudgeSessionDeliveryWith(session, message string, sendText func(s
 }
 
 func (t *Tmux) nudgeSessionDeliveryWithIdentity(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error)) (runtime.NudgeDelivery, error) {
-	delivery, err := t.deliverNudge(session, message, deliveryID, sendText)
+	return nudgeDeliveryAfterRender(t.deliverNudge(session, message, deliveryID, sendText, nil))
+}
+
+// nudgeSessionDeliveryGuarded is nudgeSessionDeliveryWithIdentity with
+// NudgeSession's looks for a pending permission prompt (#2892): the delivery
+// every live nudge goes through.
+func (t *Tmux) nudgeSessionDeliveryGuarded(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error)) (runtime.NudgeDelivery, error) {
+	return nudgeDeliveryAfterRender(t.deliverNudge(session, message, deliveryID, sendText, t.pendingPromptRecheck(session)))
+}
+
+func nudgeDeliveryAfterRender(delivery runtime.NudgeDelivery, err error) (runtime.NudgeDelivery, error) {
 	if errors.Is(err, errNudgeAwaitingRender) {
 		return delivery, nil // The paste landed. Its receipt carries the unconfirmed submit.
 	}
@@ -2845,7 +2959,62 @@ func (t *Tmux) nudgeSessionDeliveryWithIdentity(session, message, deliveryID str
 // transition as evidence until it has actually attempted a submit.
 var errNudgeAwaitingRender = fmt.Errorf("%w: paste not rendered, submit not attempted", ErrNudgeDraftDeferred)
 
-func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error)) (delivery runtime.NudgeDelivery, deliveryErr error) {
+// errPromptLookFailed marks a look for a permission prompt that could not read
+// the pane.
+var errPromptLookFailed = errors.New("could not check for a pending permission prompt")
+
+// isLookRefusal reports whether err is a look's refusal of a nudge: a
+// permission prompt on screen, or a pane the look could not read.
+func isLookRefusal(err error) bool {
+	return errors.Is(err, runtime.ErrPendingInteraction) || errors.Is(err, errPromptLookFailed)
+}
+
+// nudgePromptGuard takes a nudge's looks for a permission prompt (#2892):
+// under the nudge lock before the first key, immediately before the paste, and
+// immediately before every submit key. A look that finds a prompt, or cannot
+// read the pane, aborts the nudge with no further keys sent: text typed into a
+// prompt is read as menu input, and Enter picks its highlighted option.
+//
+// "Immediately before" is meant literally: nothing that can block runs between
+// a look and its key. The reads of the paste's ownership and of the retry
+// reservation (a tmux option, and a callback that can read the whole persisted
+// queue) come before the look, and each key of a multi-key submit gets a look
+// of its own (see key).
+type nudgePromptGuard struct {
+	session, target string
+	// look returns a refusal (see isLookRefusal) when a prompt is on screen
+	// or the pane cannot be read. Nil skips the looks.
+	look func(target string) error
+	// submitKeysPassed counts the submit keys the looks let through.
+	submitKeysPassed int
+}
+
+// check takes one look.
+func (g *nudgePromptGuard) check() error {
+	if g.look == nil {
+		return nil
+	}
+	return g.look(g.target)
+}
+
+// key takes the look that goes immediately before one submit key. The key
+// senders call it once per key (sendNudgeSubmitSequence,
+// sendOwnedNudgeDraftSubmitSequence), after every ownership and reservation
+// read of that submit.
+func (g *nudgePromptGuard) key() error {
+	if err := g.check(); err != nil {
+		return err
+	}
+	g.submitKeysPassed++
+	return nil
+}
+
+// noPendingPrompt, when set, is checked under the nudge lock before the first
+// key, immediately before the paste, and immediately before every submit key,
+// the Enters that submit an earlier paste of the nudge's own included
+// (recoverEarlierNudgePaste); its error aborts the nudge with no further keys
+// sent.
+func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error) (delivery runtime.NudgeDelivery, deliveryErr error) {
 	// Serialize nudges to this session to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
 	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
@@ -2860,7 +3029,13 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
 		target = agentPane
 	}
-	status, err := t.recoveredNudgeStatus(session, target, deliveryID)
+	// The looks for a pending permission prompt. The first of the delivery
+	// is taken below, once the pane is awake. The receipt read here takes one
+	// of its own before it reads the input line: under a prompt that read is
+	// not of the input line, and its refusal ends the nudge as the first
+	// look's does, with nothing typed and nothing acknowledged.
+	prompt := &nudgePromptGuard{session: session, target: target, look: noPendingPrompt}
+	status, err := t.recoveredNudgeStatus(session, target, deliveryID, prompt.check)
 	if err != nil {
 		return runtime.NudgeDelivery{}, err
 	} else if status != "" && status != runtime.NudgeSubmitNotSubmitted {
@@ -2901,6 +3076,13 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	verifySubmit := false
 	guardOwnedDraft := false
 	ownershipLost := false
+	// receiptRecorded says this delivery left its retry receipt, the retained
+	// mark its owner's next delivery reads against the paste's mark.
+	receiptRecorded := false
+	// unresolvedBehindLook says a look refused a re-send of this delivery and
+	// it could hold no retry receipt: it ended unresolved with the refusing
+	// screen still up (see lookRefused).
+	unresolvedBehindLook := false
 	var prefix string
 	defer func() {
 		if !delivered {
@@ -2934,7 +3116,26 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		}
 		canClear := !waitForRender || renderingRecorded
 		clearProvenance := canClear && submitted
-		if canClear && verifySubmit && !submitted {
+		// A delivery that a look ended as a pending interaction leaves its
+		// paste in the input line behind the prompt. The prompt is drawn in
+		// place of the line, so the read below would not be of the line: read
+		// as empty, it would retire the marks of a paste that is still there,
+		// and the retry would meet that paste as text nobody owns. The marks
+		// stay as they are.
+		//
+		// A delivery that left its retry receipt and ends with the submit
+		// unconfirmed is settled by its owner's next delivery, which reads the
+		// receipt against the paste's mark after a look of its own: an empty
+		// line then acknowledges the message. The read below would retire
+		// that mark on the same empty line, and the retry would end as lost
+		// ownership, a dead letter for a message that was submitted. The mark
+		// stays for the retry.
+		//
+		// A delivery that ended unresolved behind a refused look has the
+		// refusing screen still up, and that read would not be of the line
+		// either. Its marks stay as they are too.
+		awaitsReceipt := receiptRecorded && delivery.Submit == runtime.NudgeSubmitUnconfirmed
+		if canClear && verifySubmit && !submitted && !awaitsReceipt && !unresolvedBehindLook && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
 			content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 			if err == nil {
 				reading := readNudgeComposer(content, t.resolveIdlePromptPrefix(session), waitForRender)
@@ -2959,6 +3160,12 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// render/input loop so the paste is actually consumed. The post-send wake
 	// below remains for the submit Enter.
 	t.WakePaneIfDetached(session)
+
+	// A permission prompt may have appeared since the caller last looked
+	// (the lock wait alone can take seconds): nothing may be typed into it.
+	if err := prompt.check(); err != nil {
+		return runtime.NudgeDelivery{}, err
+	}
 
 	// Capture the baseline before the paste: a running turn may briefly lose
 	// its busy indicator at a tool boundary while the new input is staged.
@@ -2986,7 +3193,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q composer is unreadable", ErrNudgeDraftDeferred, target)
 		}
 		if draft != "" && !t.cfg.DisableOpaquePasteRecovery {
-			recovered, since, err := t.recoverEarlierNudgePaste(session, target, draft, message, deliveryID, waitForRender, read)
+			recovered, since, err := t.recoverEarlierNudgePaste(session, target, draft, message, deliveryID, waitForRender, read, prompt.check)
 			if !since.IsZero() {
 				heldState, heldSince = "own_paste", since
 			}
@@ -2994,7 +3201,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				return runtime.NudgeDelivery{}, err
 			}
 			if recovered {
-				if status, err := t.recoveredNudgeStatus(session, target, deliveryID); err != nil {
+				if status, err := t.recoveredNudgeStatus(session, target, deliveryID, prompt.check); err != nil {
 					return runtime.NudgeDelivery{}, err
 				} else if status != "" {
 					return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: status}, nil
@@ -3128,23 +3335,25 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// unverified delivery may still be staged; C-u would erase it. A matching
 	// draft gets a submit-only retry; other nonempty drafts defer the nudge.
 	// Other families retain their replacement behavior on detached panes.
-	if !verifySubmit && !t.IsSessionAttached(session) {
-		if _, err := t.run("send-keys", "-t", exactPaneTarget(target), "C-u"); err != nil {
+	//
+	// Skip the clear when a client is attached, or when the probe cannot
+	// tell: a human may be mid-keystroke, and silently wiping their
+	// in-progress input is worse than the concatenation this clear otherwise
+	// prevents (#5192).
+	if attached, err := t.SessionAttachedWithError(session); !verifySubmit && err == nil && !attached {
+		if err := t.clearInputBeforePaste(session, target); err != nil {
 			return runtime.NudgeDelivery{}, err
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 
 	// 1.5. Dismiss Claude Code's post-turn feedback survey if it is parked on
-	// the pane (ga-zg7fjq). A draft may still be on the line. The survey's
-	// onDigit handler
-	// only fires on a single-character input value, so a digit landing on
-	// top of other content silently corrupts the draft instead of
-	// dismissing anything. A parked survey reads idle to WaitForIdle (no
+	// the pane (ga-zg7fjq). A parked survey reads idle to WaitForIdle (no
 	// busy indicator, composer prefix still matches), so this cannot be
 	// gated on an idle-wait failure the way DismissModelSwitchModalIfPresent
 	// is in Provider.Nudge -- it must run unconditionally, here.
-	t.DismissFeedbackSurveyModalIfPresent(session)
+	if err := t.DismissFeedbackSurveyModalIfPresent(session); err != nil {
+		return runtime.NudgeDelivery{}, fmt.Errorf("dismissing feedback survey before nudge: %w", err)
+	}
 
 	// 2. Send the text as one bracketed paste, with retry on transient errors;
 	// the byte count feeds the delivery receipt (gp-2rq).
@@ -3153,6 +3362,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// retries enter here; they may repeat the submit, never the paste.
 		payloadBytes = len(message)
 	} else {
+		// The reservation read and the staging of the paste's provenance come
+		// first: the reservation callback can read the whole persisted queue,
+		// and the staging runs several tmux commands. The look for a
+		// permission prompt is taken after them, immediately before the paste
+		// (see below).
 		if verifySubmit && deliveryID != "" && t.cfg.NudgeReservationInvalidated != nil {
 			pending, err := t.cfg.NudgeReservationInvalidated(session, deliveryID)
 			if err != nil {
@@ -3177,6 +3391,19 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				provenancePane = pane
 				guardOwnedDraft = true
 			}
+		}
+		// A last look for a permission prompt, immediately before the paste:
+		// the composer reads, the survey check, the reservation read and the
+		// staging above take time, and a paste into a prompt is read as menu
+		// input. A refusal retires the mark staged above, so no mark stands
+		// for a paste that was never sent.
+		if err := prompt.check(); err != nil {
+			if provenancePane != "" {
+				if clearErr := t.clearNudgeDraftProvenance(provenancePane, runtime.NudgePayloadDigest(message)); clearErr != nil {
+					log.Printf("tmux nudge: retiring the staged mark of a paste a look refused for %q: %v", target, clearErr)
+				}
+			}
+			return runtime.NudgeDelivery{}, err
 		}
 		written, err := sendText(target, message, t.cfg.NudgeReadyTimeout)
 		if err != nil {
@@ -3213,8 +3440,17 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// Escape as a semantic control key in some busy states, so default submit
 	// must not synthesize it for them.
 	if t.shouldSendEscapeBeforeEnter(target) {
+		// Escape is a key of the nudge like the submit keys, and on a
+		// permission prompt it dismisses the request: it gets its look too,
+		// immediately before it. A refusal ends the delivery the way the look
+		// before the first submit key ends it: the paste is in the input line,
+		// not submitted, and no further key is sent.
+		if err := prompt.check(); err != nil {
+			delivered = true
+			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, err
+		}
 		// See: https://github.com/anthropics/gastown/issues/307
-		_, _ = t.run("send-keys", "-t", exactPaneTarget(target), "Escape")
+		_, _ = t.run("send-keys", "-t", paneTarget(target), "Escape")
 		time.Sleep(100 * time.Millisecond)
 	}
 
@@ -3246,6 +3482,18 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// without a table entry has. Adding a multi-key entry for a family that is
 	// not submit-verify eligible would need that gap closed first.
 	requireDetached := resumeDraft
+	// ownSubmitKeySent says a submit key of this delivery went out to its own
+	// paste. A look that let a submit through does not say so: the send after
+	// it can fail.
+	ownSubmitKeySent := false
+	// Every submit key is preceded by a look for a permission prompt: Enter on
+	// one picks its highlighted option. The order inside a submit is fixed:
+	// first the reads that can block (the paste's retry owner, and through it
+	// the reservation callback, which can read the whole persisted queue), then
+	// for each key the look and, with nothing between them, the key
+	// (prompt.key, taken by the key senders). A prompt that comes up during the
+	// ownership reads, or between two keys of a multi-key submit, therefore
+	// gets no key.
 	sendSubmit := func() error {
 		if verifySubmit && t.cfg.NudgeReservationInvalidated != nil {
 			if _, _, err := t.nudgeDraftIdentity(session, target, runtime.NudgePayloadDigest(message)); err != nil {
@@ -3256,11 +3504,75 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			if ownershipLost {
 				return ErrNudgeDraftDeferred
 			}
-			_, err := t.sendNudgeDraftSubmitSequence(target, message, submitKeys, requireDetached)
+			sent, err := t.sendNudgeDraftSubmitSequence(target, message, submitKeys, requireDetached, prompt.key)
+			ownSubmitKeySent = ownSubmitKeySent || sent
 			ownershipLost = errors.Is(err, ErrNudgeDraftDeferred)
 			return err
 		}
-		return t.sendNudgeSubmitSequence(target, submitKeys)
+		return t.sendNudgeSubmitSequence(target, submitKeys, prompt.key)
+	}
+	// lookRefused is what the nudge reports once a look has refused a submit.
+	// The paste is in the input line either way. Before the first submit it
+	// stays there unsent and the refusal stands beside that evidence; a
+	// retry finds the owned draft and sends the submit only. Before a
+	// re-send, the first submit may already have delivered the message, so
+	// the re-sends stop and the submit is reported unconfirmed.
+	//
+	// A retry owner whose submit key went out gets the retry receipt here (the
+	// retained mark, as the recheck below records it): without it, a retry
+	// after a submit that took finds an empty line and pastes the message a
+	// second time. Recording it reads nothing from the line and sends no key.
+	// With the receipt in, a prompt the look found stands beside the evidence
+	// as it does before the first submit: the caller waits for the prompt to
+	// be answered instead of counting a failed attempt, and the delivery's
+	// closing read is not taken under the prompt, where it could retire the
+	// paste's mark that the receipt is read against. The owner's next delivery
+	// settles the receipt after a look of its own (recoveredNudgeStatus): an
+	// empty line acknowledges the message, the unchanged paste gets one Enter,
+	// other text ends as lost ownership with that text kept.
+	//
+	// A retry owner on a Claude pane whose submit key went out and who can hold
+	// no receipt (a client attached, the paste's marks changed, no reusable
+	// rendering, recovery disabled, the mark not written) must not end
+	// unconfirmed with nothing beside it: its retry would find an empty line
+	// after a submit that took and paste the message a second time. That
+	// delivery ends unresolved, as lost ownership: the submit may have taken,
+	// nothing on the pane can settle it, and automatic replay stops. It leaves
+	// the unresolved mark under its identity, so a retry that comes anyway is
+	// answered the same way before anything is read or typed
+	// (recoveredNudgeStatus), and it takes no closing read under the prompt.
+	//
+	// The other refused re-sends keep their ending, unconfirmed with no error:
+	// a delivery with no retry owner, a family with no retry receipts, and a
+	// look that could not read the pane after the receipt was recorded.
+	lookRefused := func(err error) (runtime.NudgeDelivery, error) {
+		if prompt.submitKeysPassed == 0 {
+			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, err
+		}
+		digest := runtime.NudgePayloadDigest(message)
+		unconfirmed := runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitUnconfirmed}
+		receipt := false
+		if ownSubmitKeySent && deliveryID != "" && guardOwnedDraft && waitForRender && renderingRecorded && !ownershipLost && !t.cfg.DisableOpaquePasteRecovery {
+			recorded, markErr := t.recordRetainedPaste(target, digest, deliveryID, rendering.draft, nil)
+			if markErr != nil {
+				log.Printf("tmux nudge: recording the retry receipt for %q after a refused re-send: %v", target, markErr)
+			}
+			receipt = recorded
+			receiptRecorded = receiptRecorded || recorded
+		}
+		log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; submit not re-sent, retry receipt recorded=%t: %v", target, digest, receipt, err)
+		if receipt && errors.Is(err, runtime.ErrPendingInteraction) {
+			return unconfirmed, err
+		}
+		if !receipt && ownSubmitKeySent && deliveryID != "" && waitForRender {
+			if _, markErr := t.run("set-option", "-p", "-t", exactPaneTarget(target), recoveredNudgeOption(deliveryID), unresolvedNudgePayload(digest)); markErr != nil {
+				log.Printf("tmux nudge: recording the unresolved submit of %q: %v", target, markErr)
+			}
+			log.Printf("tmux nudge: target=%q digest=%s reason=submit_unresolved; a submit key went out, a look refused the re-send and no retry receipt could be recorded; automatic replay stopped", target, digest)
+			unresolvedBehindLook = true
+			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitOwnershipLost}, nil
+		}
+		return unconfirmed, nil
 	}
 	wake := func() { t.WakePaneIfDetached(session) }
 	// From here on the paste is in the pane, whatever happens to the submit
@@ -3326,6 +3638,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		}
 		submit, err := submitEnterAndConfirm(sendSubmit, wake, busy, time.Sleep)
 		submitted = submit == runtime.NudgeSubmitConfirmed
+		if isLookRefusal(err) {
+			return lookRefused(err)
+		}
 		if errors.Is(err, ErrNudgeDraftDeferred) {
 			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitOwnershipLost}, nil
 		}
@@ -3377,7 +3692,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				if waitForRender {
 					drained = renderingRecorded && t.claudeComposerDrained(target, lines, message, prefix, rendering)
 				} else {
-					drained = paneShowsDrainedComposer(lines, message)
+					drained = paneShowsDrainedComposer(lines)
 				}
 			}
 			if drained {
@@ -3413,8 +3728,45 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			recheckBusy := submitted && deliveryID != "" && proof == nudgeSubmitUnreadable
 			if proof == nudgeSubmitStillInLine || recheckBusy {
 				submitted = false
+				// A look that refused a re-send above stopped the re-sends of
+				// this delivery (see lookRefused). The recheck below is not one
+				// of them: it may press Enter once more only after a look of
+				// its own, taken immediately before that key, and only on the
+				// unchanged owned paste of a detached, idle pane. With the
+				// prompt still up it sends nothing. It records the retry
+				// receipt first where one is owed: for a paste the redraw
+				// hid, and for a paste read in the line by a retry owner
+				// whose submit key went out, since that Enter can still take
+				// after the last read (see retryRetainedPaste). A delivery
+				// with no retry owner, or none of whose submit keys went out,
+				// records nothing with the prompt up.
 				if !t.cfg.DisableOpaquePasteRecovery && !ownershipLost && rendering.draft == recordedDraft {
-					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix)
+					hidden := proof == nudgeSubmitUnreadable
+					receiptFirst := hidden || (deliveryID != "" && ownSubmitKeySent)
+					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix, receiptFirst, prompt.check)
+					// Any status says the receipt is in (retryRetainedPaste).
+					receiptRecorded = receiptRecorded || status != ""
+					if errors.Is(retryErr, runtime.ErrPendingInteraction) {
+						// A look of the recheck found a permission prompt. The
+						// delivery ends the way the look before the first
+						// submit ends it (lookRefused): the refusal stands
+						// beside the evidence of a landed paste. A caller then
+						// waits for the prompt to be answered (the queue
+						// releases the nudge with its delay) instead of
+						// counting a failed attempt against a nudge that only
+						// met a prompt.
+						//
+						// A paste that was read in the line is reported not
+						// submitted. A hidden paste was never read: its submit
+						// may have taken, so it is reported unconfirmed, and
+						// the owner's retry settles it against the receipt.
+						refused := runtime.NudgeSubmitNotSubmitted
+						if hidden && status != runtime.NudgeSubmitNotSubmitted {
+							refused = runtime.NudgeSubmitUnconfirmed
+						}
+						log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; submit=%s and a permission prompt is up, no key sent: %v", target, runtime.NudgePayloadDigest(message), refused, retryErr)
+						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: refused}, retryErr
+					}
 					if retryErr != nil {
 						log.Printf("tmux nudge: rechecking retained paste for %q: %v", target, retryErr)
 					}
@@ -3463,6 +3815,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			time.Sleep(submitReEnterBackoff)
 		}
 		if err := sendSubmit(); err != nil {
+			if isLookRefusal(err) {
+				return lookRefused(err)
+			}
 			lastErr = err
 			continue
 		}
@@ -3540,7 +3895,7 @@ func (t *Tmux) NudgePane(pane, message string) error {
 
 	// 3. See NudgeSession for why Escape is provider-specific.
 	if t.shouldSendEscapeBeforeEnter(pane) {
-		_, _ = t.run("send-keys", "-t", exactPaneTarget(pane), "Escape")
+		_, _ = t.run("send-keys", "-t", paneTarget(pane), "Escape")
 		time.Sleep(100 * time.Millisecond)
 	}
 
@@ -3556,7 +3911,7 @@ func (t *Tmux) NudgePane(pane, message string) error {
 		if attempt > 0 {
 			time.Sleep(200 * time.Millisecond)
 		}
-		if err := t.sendNudgeSubmitSequence(pane, submitKeys); err != nil {
+		if err := t.sendNudgeSubmitSequence(pane, submitKeys, nil); err != nil {
 			lastErr = err
 			continue
 		}
@@ -3639,7 +3994,7 @@ func (t *Tmux) DismissKnownDialogs(ctx context.Context, sess string, timeout tim
 		func(lines int) (string, error) { return t.CapturePane(sess, lines) },
 		func(keys ...string) error {
 			for _, k := range keys {
-				if _, err := t.run("send-keys", "-t", exactPaneTarget(sess), k); err != nil {
+				if _, err := t.run("send-keys", "-t", paneTarget(sess), k); err != nil {
 					return err
 				}
 			}
@@ -3688,7 +4043,7 @@ func (t *Tmux) DismissModelSwitchModalIfPresent(session string) {
 	_, _ = dismissModelSwitchModal(content,
 		func(keys ...string) error {
 			for _, k := range keys {
-				if _, err := t.run("send-keys", "-t", exactPaneTarget(target), k); err != nil {
+				if _, err := t.run("send-keys", "-t", paneTarget(target), k); err != nil {
 					return err
 				}
 			}
@@ -3698,82 +4053,144 @@ func (t *Tmux) DismissModelSwitchModalIfPresent(session string) {
 	)
 }
 
-// feedbackSurveyDismissConfirmDelay lets the "0" keystroke register in the
-// composer before Enter confirms it, so Enter does not race the digit.
-const feedbackSurveyDismissConfirmDelay = 150 * time.Millisecond
+const (
+	feedbackSurveyMountGuard        = 600 * time.Millisecond
+	feedbackSurveyDigitPollInterval = 100 * time.Millisecond
+	feedbackSurveyDigitDeadline     = time.Second
+)
 
-// dismissFeedbackSurveyModal dismisses Claude Code's post-turn feedback
-// survey (ga-zg7fjq) by sending "0" (Dismiss) then Enter. Enter resolves to
-// the bundle's chat:submit action, which fires the survey's onDigit handler
-// immediately instead of waiting out its 400ms debounce -- see
-// runtime.ContainsFeedbackSurveyModal for the bundle-verified mechanism this
-// mirrors. It is a no-op unless the matcher fires, so it never sends stray
-// keystrokes into ordinary working panes. Side effects are injected so the
-// decision is unit-testable without a live tmux server. Returns whether the
-// modal was present (i.e. a dismiss was attempted).
-func dismissFeedbackSurveyModal(content string, sendKeys func(keys ...string) error, sleep func(time.Duration)) (bool, error) {
-	if !runtime.ContainsFeedbackSurveyModal(content) {
-		return false, nil
+var errFeedbackSurveyDigitUnresolved = errors.New("feedback survey dismiss digit sent but the composer was left unreadable or holding other input")
+
+func dismissFeedbackSurveyModal(capture func() (string, error), attached func() bool, sendKeys func(keys ...string) error, sleep func(time.Duration)) error {
+	if attached() {
+		return nil
 	}
-	if draft, observed := nudgeComposer(content, DefaultReadyPromptPrefix); !observed || draft != "" {
-		log.Printf("tmux feedback survey: skipping dismissal because composer is nonempty or unreadable")
-		return false, nil
+	sleep(feedbackSurveyMountGuard)
+	content, err := capture()
+	if err != nil || !runtime.ContainsFeedbackSurveyModal(content) {
+		return nil
+	}
+	if composer, observed := feedbackSurveyComposer(content); !observed || composer != "" {
+		return nil
+	}
+	if attached() {
+		return nil
 	}
 	if err := sendKeys("0"); err != nil {
-		return true, err
+		return err
 	}
-	sleep(feedbackSurveyDismissConfirmDelay)
-	return true, sendKeys("Enter")
+	composer, surveyGone, err := awaitFeedbackSurveyDigit(capture, sleep)
+	switch {
+	case err != nil:
+		return err
+	case composer == "0", composer == "" && !surveyGone:
+		if attached() {
+			return errFeedbackSurveyDigitUnresolved
+		}
+		return sendKeys("C-u")
+	case composer != "":
+		return errFeedbackSurveyDigitUnresolved
+	}
+	return nil
+}
+
+func awaitFeedbackSurveyDigit(capture func() (string, error), sleep func(time.Duration)) (string, bool, error) {
+	var composer string
+	var observed, surveyGone bool
+	for waited := time.Duration(0); waited < feedbackSurveyDigitDeadline; waited += feedbackSurveyDigitPollInterval {
+		sleep(feedbackSurveyDigitPollInterval)
+		content, err := capture()
+		if err != nil {
+			return "", false, err
+		}
+		composer, observed = feedbackSurveyComposer(content)
+		surveyGone = !runtime.ContainsFeedbackSurveyModal(content)
+		if observed && surveyGone {
+			break
+		}
+	}
+	if !observed {
+		return "", false, errFeedbackSurveyDigitUnresolved
+	}
+	return composer, surveyGone, nil
+}
+
+func feedbackSurveyComposer(content string) (string, bool) {
+	lines := strings.Split(content, "\n")
+	remainder, observed := lastComposerRemainder(lines, DefaultReadyPromptPrefix)
+	if !observed {
+		return "", false
+	}
+	rows := []string{strings.TrimSpace(strings.TrimRight(strings.TrimSpace(remainder), "│┃"))}
+	promptRow := -1
+	for i, line := range lines {
+		if matchesPromptPrefix(line, DefaultReadyPromptPrefix) {
+			promptRow = i
+		}
+	}
+	for _, line := range lines[promptRow+1:] {
+		trimmed := strings.TrimSpace(strings.ReplaceAll(line, "\u00a0", " "))
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "│") && !strings.HasPrefix(trimmed, "┃") {
+			break
+		}
+		rows = append(rows, strings.TrimSpace(strings.Trim(trimmed, "│┃")))
+	}
+	return strings.TrimSpace(strings.Join(rows, "\n")), true
 }
 
 // DismissFeedbackSurveyModalIfPresent clears Claude Code's post-turn
 // feedback survey (ga-zg7fjq) on the session's agent pane so a pending nudge
 // is not corrupted by, or silently swallowed into, the survey's
-// single-digit input handler. No-op when the survey is absent; nonempty or
-// unreadable composers are left untouched with a logged skip. A parked
-// survey reads idle to WaitForIdle, so callers must not gate this on an
-// idle-wait failure branch -- see the unconditional call from NudgeSession.
-// Best-effort: capture/send failures are logged (the caller retries on the
-// next wake).
-func (t *Tmux) DismissFeedbackSurveyModalIfPresent(session string) {
+// single-digit input handler. No-op when the survey is absent. It stops
+// keying as soon as a client is attached or attachment cannot be determined,
+// checked before each keystroke, since the dismiss digit and its cleanup
+// would land in a human's composer. A parked survey
+// reads idle to WaitForIdle, so callers must not gate this on an idle-wait
+// failure branch -- see the unconditional call from NudgeSession. When the
+// survey is present it blocks for the survey's mount window plus up to a
+// second while the dismiss digit is consumed. Failures to read the pane
+// before the digit is typed are swallowed, since nothing has been keyed and
+// the nudge can still be delivered. A returned error means the digit was
+// typed and its fate could not be confirmed, so the caller must not paste on
+// top of it.
+func (t *Tmux) DismissFeedbackSurveyModalIfPresent(session string) error {
 	target := session
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
 		target = agentPane
 	}
 	sendKeys := func(keys ...string) error {
 		for _, k := range keys {
-			if _, err := t.run("send-keys", "-t", exactPaneTarget(target), k); err != nil {
+			if _, err := t.run("send-keys", "-t", paneTarget(target), k); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 
-	content, err := t.CapturePaneWithAttributes(target, promptObservationLines)
-	if err != nil {
-		log.Printf("tmux feedback survey: skipping dismissal for %q: %v", target, err)
-		return
+	capture := func() (string, error) {
+		return t.CaptureVisiblePane(target)
 	}
-	present, err := dismissFeedbackSurveyModal(content, sendKeys, time.Sleep)
-	if err != nil {
-		log.Printf("tmux feedback survey: dismissing %q: %v", target, err)
-		return
+	attached := func() bool {
+		// Fail closed: an unreadable or empty probe reads as attached.
+		out, err := t.run("display-message", "-t", paneTarget(session), "-p", "#{session_name}|#{session_attached}")
+		if err != nil {
+			return true
+		}
+		out = strings.TrimSpace(out)
+		i := strings.LastIndex(out, "|")
+		if i <= 0 {
+			return true
+		}
+		return out[i+1:] != "0"
 	}
-	if !present {
-		return
+	content, err := capture()
+	if err != nil || !runtime.ContainsFeedbackSurveyModal(content) {
+		return nil
 	}
-
-	// The survey can occasionally eat the first digit (e.g. a keystroke lost
-	// to a slow-to-wake detached pane); re-check and retry the dismiss pair
-	// once before giving up for this call.
-	content, err = t.CapturePaneWithAttributes(target, promptObservationLines)
-	if err != nil {
-		log.Printf("tmux feedback survey: skipping dismissal retry for %q: %v", target, err)
-		return
-	}
-	if _, err := dismissFeedbackSurveyModal(content, sendKeys, time.Sleep); err != nil {
-		log.Printf("tmux feedback survey: retrying dismissal for %q: %v", target, err)
-	}
+	return dismissFeedbackSurveyModal(capture, attached, sendKeys, time.Sleep)
 }
 
 // GetPaneCommand returns the current command running in a pane.
@@ -3783,7 +4200,7 @@ func (t *Tmux) GetPaneCommand(session string) (string, error) {
 	// regardless of tmux's base-index setting. The literal :0.0 fails
 	// when base-index is 1 (a common tmux.conf setting), causing tmux
 	// to resolve against the active window instead.
-	out, err := t.run("display-message", "-t", exactTarget(session)+":^.0", "-p", "#{pane_current_command}")
+	out, err := t.run("display-message", "-t", primaryPaneTarget(session), "-p", "#{pane_current_command}")
 	if err != nil {
 		return "", err
 	}
@@ -3808,7 +4225,7 @@ func (t *Tmux) FindAgentPane(session string) (string, error) {
 	// List all panes across all windows (-s) with ID, command, and PID.
 	// Without -s, list-panes only shows the active window's panes, missing
 	// agent panes in other windows.
-	out, err := t.run("list-panes", "-s", "-t", exactPaneTarget(session), "-F", "#{pane_id}\t#{pane_current_command}\t#{pane_pid}")
+	out, err := t.run("list-panes", "-s", "-t", paneTarget(session), "-F", "#{pane_id}\t#{pane_current_command}\t#{pane_pid}")
 	if err != nil {
 		return "", err
 	}
@@ -3862,7 +4279,7 @@ func (t *Tmux) FindAgentPane(session string) (string, error) {
 // Targets first window (:^.0) to be consistent with GetPaneCommand,
 // GetPanePID, and GetPaneWorkDir.
 func (t *Tmux) GetPaneID(session string) (string, error) {
-	out, err := t.run("display-message", "-t", exactTarget(session)+":^.0", "-p", "#{pane_id}")
+	out, err := t.run("display-message", "-t", primaryPaneTarget(session), "-p", "#{pane_id}")
 	if err != nil {
 		return "", err
 	}
@@ -3877,7 +4294,7 @@ func (t *Tmux) GetPaneID(session string) (string, error) {
 // Targets first window (:^.0) to avoid returning the active pane's
 // working directory in multi-pane sessions.
 func (t *Tmux) GetPaneWorkDir(session string) (string, error) {
-	out, err := t.run("display-message", "-t", exactTarget(session)+":^.0", "-p", "#{pane_current_path}")
+	out, err := t.run("display-message", "-t", primaryPaneTarget(session), "-p", "#{pane_current_path}")
 	if err != nil {
 		return "", err
 	}
@@ -3905,7 +4322,12 @@ func (t *Tmux) GetPanePID(target string) (string, error) {
 	return result, nil
 }
 
+// primaryPaneTarget targets a session's first pane (":^.0", independent of
+// base-index) by exact session name. Pane ids pass through unchanged.
 func primaryPaneTarget(target string) string {
+	if validSessionNameRe.MatchString(target) {
+		return paneTarget(target) + "^.0"
+	}
 	if strings.HasPrefix(target, "%") {
 		return target
 	}
@@ -3977,11 +4399,7 @@ func (t *Tmux) IsPaneDead(target string) (bool, error) {
 // not dead or tmux cannot report them, so callers can record whatever is
 // available without failing.
 func (t *Tmux) PaneDeadInfo(session string) (status, signal string) {
-	target := session
-	if !strings.HasPrefix(session, "%") {
-		target = session + ":^.0"
-	}
-	out, err := t.run("display-message", "-t", exactPaneTarget(target), "-p", "#{pane_dead_status}|#{pane_dead_signal}")
+	out, err := t.run("display-message", "-t", primaryPaneTarget(session), "-p", "#{pane_dead_status}|#{pane_dead_signal}")
 	if err != nil {
 		return "", ""
 	}
@@ -3994,7 +4412,7 @@ func (t *Tmux) PaneDeadInfo(session string) (status, signal string) {
 }
 
 func (t *Tmux) sessionPanesDead(session string) (bool, error) {
-	out, err := t.run("list-panes", "-s", "-t", exactPaneTarget(session), "-F", "#{pane_dead}")
+	out, err := t.run("list-panes", "-s", "-t", paneTarget(session), "-F", "#{pane_dead}")
 	if err != nil {
 		return false, err
 	}
@@ -4382,7 +4800,7 @@ func (t *Tmux) FindSessionByWorkDir(targetDir string, processNames []string) ([]
 
 // CapturePane captures the visible content of a pane.
 func (t *Tmux) CapturePane(session string, lines int) (string, error) {
-	content, err := t.run("capture-pane", "-p", "-t", exactPaneTarget(session), "-S", fmt.Sprintf("-%d", lines))
+	content, err := t.run("capture-pane", "-p", "-t", paneTarget(session), "-S", fmt.Sprintf("-%d", lines))
 	return content, err
 }
 
@@ -4397,6 +4815,12 @@ func (t *Tmux) CapturePaneWithAttributes(session string, lines int) (string, err
 	return t.run("capture-pane", "-p", "-e", "-t", exactPaneTarget(session), "-S", start)
 }
 
+// CaptureVisiblePane captures only the current visible screen of a pane, with
+// no scrollback history, so a dialog left in scrollback cannot match.
+func (t *Tmux) CaptureVisiblePane(session string) (string, error) {
+	return t.run("capture-pane", "-p", "-t", paneTarget(session))
+}
+
 // CapturePaneJoined captures the visible content of a pane with wrapped lines
 // rejoined (-J).
 //
@@ -4407,12 +4831,12 @@ func (t *Tmux) CapturePaneWithAttributes(session string, lines int) (string, err
 // text for a known string want this variant; callers that reason about the
 // visible layout want the plain one.
 func (t *Tmux) CapturePaneJoined(session string, lines int) (string, error) {
-	return t.run("capture-pane", "-p", "-J", "-t", exactPaneTarget(session), "-S", fmt.Sprintf("-%d", lines))
+	return t.run("capture-pane", "-p", "-J", "-t", paneTarget(session), "-S", fmt.Sprintf("-%d", lines))
 }
 
 // CapturePaneAll captures all scrollback history.
 func (t *Tmux) CapturePaneAll(session string) (string, error) {
-	return t.run("capture-pane", "-p", "-t", exactPaneTarget(session), "-S", "-")
+	return t.run("capture-pane", "-p", "-t", paneTarget(session), "-S", "-")
 }
 
 // CapturePaneLines captures the last N lines of a pane as a slice.
@@ -4448,7 +4872,7 @@ func (t *Tmux) SelectWindow(session string, index int) error {
 // world-readable via /proc/<pid>/cmdline. The resulting session environment is
 // identical either way.
 func (t *Tmux) SetEnvironment(session, key, value string) error {
-	args := []string{"set-environment", "-t", exactTarget(session), key, value}
+	args := []string{"set-environment", "-t", sessionTarget(session), key, value}
 	if !runtime.ArgvSecretEnvValue(key, value) {
 		_, err := t.run(args...)
 		return err
@@ -4458,15 +4882,27 @@ func (t *Tmux) SetEnvironment(session, key, value string) error {
 
 // RemoveEnvironment removes an environment variable from the session.
 func (t *Tmux) RemoveEnvironment(session, key string) error {
-	_, err := t.run("set-environment", "-t", exactTarget(session), "-u", key)
+	_, err := t.run("set-environment", "-t", sessionTarget(session), "-u", key)
 	return err
 }
 
-// GetEnvironment gets an environment variable from the session.
+// errEnvUnset reports that the session answered but does not have the key:
+// tmux says "unknown variable" for a key it never had and prints "-KEY" for
+// one marked for removal.
+var errEnvUnset = errors.New("environment variable not set")
+
+// GetEnvironment gets an environment variable from the session. A key the
+// session does not have is an error wrapping errEnvUnset.
 func (t *Tmux) GetEnvironment(session, key string) (string, error) {
-	out, err := t.run("show-environment", "-t", exactTarget(session), key)
+	out, err := t.run("show-environment", "-t", sessionTarget(session), key)
 	if err != nil {
+		if strings.Contains(err.Error(), "unknown variable") {
+			return "", fmt.Errorf("%w: %s", errEnvUnset, key)
+		}
 		return "", err
+	}
+	if out == "-"+key {
+		return "", fmt.Errorf("%w: %s", errEnvUnset, key)
 	}
 	// Output format: KEY=value
 	parts := strings.SplitN(out, "=", 2)
@@ -4478,7 +4914,7 @@ func (t *Tmux) GetEnvironment(session, key string) (string, error) {
 
 // GetAllEnvironment returns all environment variables for a session.
 func (t *Tmux) GetAllEnvironment(session string) (map[string]string, error) {
-	out, err := t.run("show-environment", "-t", exactTarget(session))
+	out, err := t.run("show-environment", "-t", sessionTarget(session))
 	if err != nil {
 		return nil, err
 	}
@@ -4503,7 +4939,7 @@ func (t *Tmux) RenameSession(oldName, newName string) error {
 	if err := validateSessionName(newName); err != nil {
 		return err
 	}
-	_, err := t.run("rename-session", "-t", exactTarget(oldName), newName)
+	_, err := t.run("rename-session", "-t", sessionTarget(oldName), newName)
 	return err
 }
 
@@ -4907,6 +5343,13 @@ func (t *Tmux) snapshotPaneIdleWithPrefix(session, promptPrefix string) (bool, e
 		return false, nil
 	}
 
+	// A permission prompt is not an idle boundary even though its highlighted
+	// option ("❯ 1. Yes") matches the ready-prompt prefix: text delivered now
+	// would answer the prompt instead of reaching the composer (#2892).
+	if parseApprovalPrompt(strings.Join(lines, "\n")) != nil {
+		return false, nil
+	}
+
 	// Scan captured lines for the prompt prefix.
 	// Claude Code renders a status bar below the prompt line,
 	// so the prompt may not be the last non-empty line.
@@ -5221,28 +5664,25 @@ func paneContainsBusyIndicator(lines []string) bool {
 // agent consumed it. Earlier lines that also start with the prompt prefix are
 // scrollback transcript entries, not the live composer, and are ignored.
 //
-// It returns false when the composer still holds sent: the first non-empty
-// line of sent (compared on its first 40 runes, trimmed) is still present in
-// what remains after stripping the prompt prefix. That is the ga-bwm case --
-// the message is sitting drafted-but-unsubmitted -- and callers must keep
-// treating it as unconfirmed and retry. It returns true otherwise: the
-// composer is bare (or holds different, newer text), so the prior submit
-// drained it and only the busy-state OBSERVATION failed. When no line
-// matches the prompt prefix at all, the composer cannot be observed, so this
-// conservatively returns false rather than claiming delivery is proven.
-func paneShowsDrainedComposer(lines []string, sent string) bool {
-	if paneShowsStagedDraft(lines, stagedDraftMarker{promptPrefix: DefaultReadyPromptPrefix, marker: "[Pasted text #"}) {
-		return false
+// It returns true only when the composer is bare: the prior submit drained it
+// and only the busy-state OBSERVATION failed. Any text left in the composer
+// means the submit is in doubt, and callers must keep treating it as
+// unconfirmed and retry. That covers the sent message sitting
+// drafted-but-unsubmitted (ga-bwm), and a merged draft that starts with
+// something else: when Claude restores an interrupted prompt and the message
+// is pasted behind it, the composer starts with the OLD prompt, so looking for
+// the sent text there reported an unsent draft as delivered. Where Claude
+// Code's framed input box is on screen, its wrapped rows count too. Dim text
+// (Claude's placeholder) must already be removed (see captureInputLines).
+// When no line matches the prompt prefix at all, the composer cannot be
+// observed, so this conservatively returns false rather than claiming
+// delivery is proven.
+func paneShowsDrainedComposer(lines []string) bool {
+	if in, ok := readClaudeInput(lines); ok {
+		return in.empty()
 	}
 	remainder, observed := lastComposerRemainder(lines, DefaultReadyPromptPrefix)
-	if !observed {
-		return false
-	}
-	draft := firstNRunes(strings.TrimSpace(firstNonEmptyLine(sent)), 40)
-	if draft != "" && strings.Contains(remainder, draft) {
-		return false
-	}
-	return true
+	return observed && strings.TrimSpace(remainder) == ""
 }
 
 // lastComposerRemainder returns the text after the ready-prompt prefix on the
@@ -5513,7 +5953,7 @@ func (t *Tmux) RespawnPane(pane, command string) error {
 // in the specified working directory. Use this when the pane's current working
 // directory may have been deleted.
 func (t *Tmux) RespawnPaneWithWorkDir(pane, workDir, command string) error {
-	args := []string{"respawn-pane", "-k", "-t", exactPaneTarget(pane)}
+	args := []string{"respawn-pane", "-k", "-t", paneTarget(pane)}
 	if workDir != "" {
 		args = append(args, "-c", workDir)
 	}
@@ -5525,7 +5965,7 @@ func (t *Tmux) RespawnPaneWithWorkDir(pane, workDir, command string) error {
 // This resets copy-mode display from [0/N] to [0/0].
 // The pane parameter should be a pane ID (e.g., "%0") or session:window.pane format.
 func (t *Tmux) ClearHistory(pane string) error {
-	_, err := t.run("clear-history", "-t", exactPaneTarget(pane))
+	_, err := t.run("clear-history", "-t", paneTarget(pane))
 	return err
 }
 
@@ -5830,7 +6270,7 @@ func (t *Tmux) SetAgentsBinding(_ string) error {
 // GetSessionCreatedUnix returns the Unix timestamp when a session was created.
 // Returns 0 if the session doesn't exist or can't be queried.
 func (t *Tmux) GetSessionCreatedUnix(session string) (int64, error) {
-	out, err := t.run("display-message", "-t", exactPaneTarget(session), "-p", "#{session_created}")
+	out, err := t.run("display-message", "-t", paneTarget(session), "-p", "#{session_created}")
 	if err != nil {
 		return 0, err
 	}

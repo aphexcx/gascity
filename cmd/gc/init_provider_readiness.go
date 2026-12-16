@@ -50,6 +50,15 @@ func finalizeInit(cityPath string, stdout, stderr io.Writer, opts initFinalizeOp
 		fmt.Fprintf(stderr, "%s: recording provider-owned beads scope: %v\n", opts.commandName, err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// Check the running supervisor before the slow dependency and readiness
+	// work: a supervisor from a different gc installation would run this
+	// city with the wrong binary.
+	if !opts.noStart {
+		if proceed, _ := checkSupervisorBinaryBeforeRegister(opts.commandName, stderr, true); !proceed {
+			fmt.Fprintf(stderr, "%s: city created at %s but not registered; after fixing the supervisor, run 'gc start' there\n", opts.commandName, cityPath) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+	}
 
 	// Check hard binary dependencies before handing off to the supervisor.
 	// Without this, missing deps (tmux, git, dolt, bd) cause the supervisor
@@ -541,23 +550,84 @@ var initLookPath = exec.LookPath
 
 var initRunVersionCommandContext = exec.CommandContext
 
-var initRunVersionTimeout = 2 * time.Second
+// initProbeAttemptTimeouts bounds each attempt of a local CLI probe
+// ("dolt config --get", "<binary> version"). These commands normally finish
+// in milliseconds, but on a heavily loaded host process startup alone can
+// exceed a few seconds. A probe whose attempt hits its deadline is retried
+// with the next, longer budget; a probe that exits on its own (success or
+// failure) is never retried, so real errors surface immediately.
+var initProbeAttemptTimeouts = []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second}
 
-var initRunDoltConfigGet = func(key string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), initRunVersionTimeout)
-	defer cancel()
+// initProbeRetryBackoff is the pause between timed-out probe attempts.
+var initProbeRetryBackoff = 500 * time.Millisecond
 
-	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, "dolt", "config", "--global", "--get", key)
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return "", fmt.Errorf("dolt config probe timed out after %s", initRunVersionTimeout)
+// initDoltIdentityProbeTotal caps the time all Dolt identity probes of one
+// preflight (user.name and user.email) may take together, so a hung dolt
+// stops startup with an error instead of stalling it for minutes.
+var initDoltIdentityProbeTotal = 60 * time.Second
+
+// initProbeWaitDelay bounds how long a probe waits for its output pipes
+// after the process is killed, in case a grandchild still holds them.
+const initProbeWaitDelay = time.Second
+
+// initProbeNotice receives the one-line notice printed before each retry
+// of a slow probe. Overridable for tests.
+var initProbeNotice io.Writer = os.Stderr
+
+// errInitProbeTimedOut marks a probe that exhausted its attempt budgets or
+// the caller's overall deadline.
+var errInitProbeTimedOut = errors.New("probe timed out")
+
+// runInitProbeWithRetry runs attempt with each budget in
+// initProbeAttemptTimeouts, bounded by parent's deadline, until an attempt
+// completes before its own deadline. Each retry prints a one-line notice to
+// initProbeNotice. It returns the first attempt's result that did not time
+// out, or an error wrapping errInitProbeTimedOut naming the probe and the
+// time spent.
+func runInitProbeWithRetry(parent context.Context, name string, attempt func(ctx context.Context) error) error {
+	start := time.Now()
+	budgets := initProbeAttemptTimeouts
+	for i, budget := range budgets {
+		if parent.Err() != nil {
+			break
+		}
+		if i > 0 {
+			fmt.Fprintf(initProbeNotice, "%s probe slow, retrying (attempt %d, %s)\n", name, i+1, budget) //nolint:errcheck // best-effort notice
+		}
+		ctx, cancel := context.WithTimeout(parent, budget)
+		err := attempt(ctx)
+		timedOut := ctx.Err() != nil
+		cancel()
+		if !timedOut {
+			return err
+		}
+		if i < len(budgets)-1 && initProbeRetryBackoff > 0 {
+			select {
+			case <-parent.Done():
+			case <-time.After(initProbeRetryBackoff):
+			}
+		}
 	}
-	value := strings.TrimSpace(stdout.String())
+	return fmt.Errorf("%s %w after %s", name, errInitProbeTimedOut, time.Since(start).Round(time.Millisecond))
+}
+
+var initRunDoltConfigGet = func(ctx context.Context, key string) (string, error) {
+	var value, stderrText string
+	err := runInitProbeWithRetry(ctx, "dolt identity", func(ctx context.Context) error {
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, "dolt", "config", "--global", "--get", key)
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		cmd.WaitDelay = initProbeWaitDelay
+		runErr := cmd.Run()
+		value = strings.TrimSpace(stdout.String())
+		stderrText = strings.TrimSpace(stderr.String())
+		return runErr
+	})
+	if errors.Is(err, errInitProbeTimedOut) {
+		return "", err
+	}
 	if err != nil {
-		stderrText := strings.TrimSpace(stderr.String())
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && value == "" && stderrText == "" {
 			return "", errDoltConfigKeyMissing
@@ -570,16 +640,18 @@ var initRunDoltConfigGet = func(key string) (string, error) {
 	return value, nil
 }
 
-// initRunVersion runs "<binary> version" and returns the first line.
-// Tests can override this.
-var initRunVersion = func(binary string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), initRunVersionTimeout)
-	defer cancel()
-
-	out, err := initRunVersionCommandContext(ctx, binary, "version").Output()
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return "", fmt.Errorf("%s version probe timed out after %s", binary, initRunVersionTimeout)
-	}
+// initRunVersion runs "<binary> version", with flags after the verb, and
+// returns the first line. bd's reads pass bdVersionTextFlag
+// (readBDVersionLine). Tests can override this.
+var initRunVersion = func(binary string, flags ...string) (string, error) {
+	var out []byte
+	err := runInitProbeWithRetry(context.Background(), binary+" version", func(ctx context.Context) error {
+		cmd := initRunVersionCommandContext(ctx, binary, append([]string{"version"}, flags...)...)
+		cmd.WaitDelay = initProbeWaitDelay
+		var runErr error
+		out, runErr = cmd.Output()
+		return runErr
+	})
 	if err != nil {
 		return "", err
 	}
@@ -590,10 +662,14 @@ var initRunVersion = func(binary string) (string, error) {
 // Minimum versions for beads-provider binaries.
 const (
 	doltMinVersion = doltversion.ManagedMin // sql-server features used by gc-beads-bd
-	bdMinVersion   = "1.0.4"                // BdStore shell-out interface, including bd create --id
+	// bdMinVersion is the bottom of the supported bd range
+	// (bd_version_range.go) for every scope, the minimum-supported bd that
+	// deps.env BD_PREV_VERSION pins; the range's ceiling is
+	// bdSupportedMaxExclusive.
+	bdMinVersion = "1.3.0"
 	// Fresh provider-owned scopes use bd's persisted ownership and transport
-	// contract, introduced with the 1.3 release candidate. Existing ready
-	// stores retain the established compatibility floor.
+	// contract, introduced with the 1.3 release. Since the v1.5.2 bridge it
+	// equals bdMinVersion, which every scope already requires.
 	bdFreshProviderMinVersion = "1.3.0"
 )
 
@@ -604,20 +680,57 @@ const (
 // sees the actual error.
 func checkHardDependencies(cityPath string) []missingDep {
 	type dep struct {
-		name        string
-		installHint string
-		minVersion  string      // empty = no version check
-		condition   func() bool // if non-nil, only checked when true
-		available   func() bool // if non-nil, custom availability probe
+		name                string
+		executable          string // looked up and asked for its version; empty = name
+		installHint         string
+		minVersion          string      // empty = no version check
+		maxVersionExclusive string      // empty = no ceiling
+		condition           func() bool // if non-nil, only checked when true
+		available           func() bool // if non-nil, custom availability probe
 	}
 
 	needsBd := initNeedsBdTooling(cityPath)
-	bdRequiredVersion := bdMinVersion
-	if pending, err := providerScopeOwnershipHasInitializingEntry(cityPath); err != nil || pending {
-		// A corrupt journal must not silently lower the dependency floor to
-		// legacy compatibility. Normal ownership admission will surface the
-		// journal error before lifecycle work begins.
-		bdRequiredVersion = bdFreshProviderMinVersion
+	// The bd the city's stores run: its workspace pin, else bd on PATH.
+	bdBinary := "bd"
+	if needsBd {
+		bdBinary = cityBDBinary(cityPath)
+	}
+	// Each `<binary> version` runs at most once per check, failure included:
+	// bd's verdict also picks the Dolt floor below, and a hung bd must not pay
+	// the probe's retry budget twice. The city's bd goes through
+	// cachedBDVersion, so gc start's store schema probe reuses this read. A bd
+	// whose version cannot be read is allowed, like an unrecognized one, with
+	// one warning per binary.
+	type versionRead struct {
+		line string
+		err  error
+	}
+	versionReads := map[string]versionRead{}
+	readVersion := func(name, binary string) (string, error) {
+		if r, ok := versionReads[binary]; ok {
+			return r.line, r.err
+		}
+		var r versionRead
+		if needsBd && binary == bdBinary {
+			v, err := cachedBDVersion(binary)
+			r = versionRead{line: v.Raw, err: err}
+			if err != nil && bdVersionUnreadableFirstReport(binary) {
+				bdVersionGuardWarn(bdVersionUnreadableMessage(err))
+			}
+		} else {
+			r.line, r.err = readDepVersionLine(name, binary)
+		}
+		versionReads[binary] = r
+		return r.line, r.err
+	}
+	doltRequiredVersion := doltMinVersion
+	if needsBd {
+		if _, err := initLookPath(bdBinary); err == nil {
+			if line, err := readVersion("bd", bdBinary); err == nil && bdNeedsDolt26(classifyBDVersionLine(line)) &&
+				compareVersions(doltRequiredVersion, bd14DoltMinVersion) < 0 {
+				doltRequiredVersion = bd14DoltMinVersion
+			}
+		}
 	}
 
 	deps := []dep{
@@ -636,14 +749,16 @@ func checkHardDependencies(cityPath string) []missingDep {
 		{
 			name:        "dolt",
 			installHint: "https://github.com/dolthub/dolt/releases",
-			minVersion:  doltMinVersion,
+			minVersion:  doltRequiredVersion,
 			condition:   func() bool { return needsBd },
 		},
 		{
-			name:        "bd",
-			installHint: "https://github.com/gastownhall/beads/releases",
-			minVersion:  bdRequiredVersion,
-			condition:   func() bool { return needsBd },
+			name:                "bd",
+			executable:          bdBinary,
+			installHint:         "https://github.com/gastownhall/beads/releases",
+			minVersion:          bdMinVersion,
+			maxVersionExclusive: bdSupportedMaxExclusive,
+			condition:           func() bool { return needsBd },
 		},
 		{
 			name:        "flock",
@@ -682,7 +797,11 @@ func checkHardDependencies(cityPath string) []missingDep {
 			}
 			continue
 		}
-		if _, err := initLookPath(d.name); err != nil {
+		executable := d.name
+		if d.executable != "" {
+			executable = d.executable
+		}
+		if _, err := initLookPath(executable); err != nil {
 			missing = append(missing, missingDep{
 				name:        d.name,
 				installHint: d.installHint,
@@ -690,12 +809,37 @@ func checkHardDependencies(cityPath string) []missingDep {
 			continue
 		}
 		if d.minVersion != "" {
-			if ver, ok := depMeetsMinVersion(d.name, d.minVersion); ver != "" && !ok {
+			line, err := readVersion(d.name, executable)
+			if err != nil {
+				continue
+			}
+			ver, ok, reason := depVersionInRange(d.name, line, d.minVersion, d.maxVersionExclusive)
+			if ver == "" || ok {
+				continue
+			}
+			if d.maxVersionExclusive == "" {
 				missing = append(missing, missingDep{
-					name:        fmt.Sprintf("%s (found v%s, need v%s+)", d.name, ver, d.minVersion),
+					name:        fmt.Sprintf("%s (found v%s, %s)", d.name, ver, reason),
 					installHint: d.installHint,
 				})
+				continue
 			}
+			if d.name == "bd" && bdVersionGuardWarnOnly() {
+				// The warning carries no fix hint, so it names a pinned bd
+				// itself: the operator's own `bd version` may report a
+				// different bd from PATH.
+				bdVersionGuardWarn(fmt.Sprintf("bd v%s%s is outside the supported range (%s); continuing because %s",
+					ver, bdPinnedAt(bdBinary), reason, bdVersionGuardOverrideText()))
+				continue
+			}
+			installHint := d.installHint
+			if d.name == "bd" {
+				installHint = bdOutOfRangeFixHint(bdBinary)
+			}
+			missing = append(missing, missingDep{
+				name:        fmt.Sprintf("%s (found v%s; %s)", d.name, ver, reason),
+				installHint: installHint,
+			})
 		}
 	}
 	return missing
@@ -723,8 +867,10 @@ func checkDoltAuthorIdentity(cityPath string) doltAuthorIdentityStatus {
 		return doltAuthorIdentityStatus{}
 	}
 	var status doltAuthorIdentityStatus
+	ctx, cancel := context.WithTimeout(context.Background(), initDoltIdentityProbeTotal)
+	defer cancel()
 	for _, key := range []string{"user.name", "user.email"} {
-		value, err := initRunDoltConfigGet(key)
+		value, err := initRunDoltConfigGet(ctx, key)
 		value = strings.TrimSpace(value)
 		if errors.Is(err, errDoltConfigKeyMissing) && value == "" {
 			status.missingKeys = append(status.missingKeys, key)
@@ -884,26 +1030,31 @@ func initConfigForBdTooling(cityPath string) (*config.City, bool) {
 	return cfg, true
 }
 
-func depMeetsMinVersion(binary, minVersion string) (string, bool) {
-	line, err := initRunVersion(binary)
-	if err != nil {
-		return "", true
-	}
+// depVersionInRange checks one `<binary> version` line against a floor and an
+// optional exclusive ceiling. found is empty when the version could not be
+// parsed, which never refuses. reason explains a refusal.
+func depVersionInRange(binary, line, minVersion, maxExclusive string) (found string, ok bool, reason string) {
 	if binary == "dolt" {
 		info, err := doltversion.CheckFinalMinimum(line, minVersion)
 		if errors.Is(err, doltversion.ErrPreRelease) || errors.Is(err, doltversion.ErrBelowMinimum) {
-			return info.Raw, false
+			return info.Raw, false, fmt.Sprintf("need v%s+", minVersion)
 		}
 		if err != nil {
-			return "", true
+			return "", true, ""
 		}
-		return info.Raw, true
+		return info.Raw, true, ""
 	}
-	ver := parseDepVersionLine(line)
-	if ver == "" {
-		return "", true
+	v := classifyVersionLineInRange(line, minVersion, maxExclusive)
+	if !v.Parsed {
+		return "", true, ""
 	}
-	return ver, compareVersions(ver, minVersion) >= 0
+	if v.Supported() {
+		return v.Version, true, ""
+	}
+	if maxExclusive == "" {
+		return v.Version, false, fmt.Sprintf("need v%s+", minVersion)
+	}
+	return v.Version, false, supportedRangeText(binary, minVersion, maxExclusive)
 }
 
 func parseDepVersionLine(line string) string {

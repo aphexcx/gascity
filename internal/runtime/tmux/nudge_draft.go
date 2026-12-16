@@ -360,16 +360,34 @@ func (t *Tmux) clearNudgeDraftProvenance(target, digest string) error {
 
 // sendNudgeDraftSubmitSequence checks ownership in the same tmux command that
 // sends each key, so an attachment during the debounce cannot reuse an old read.
-func (t *Tmux) sendNudgeDraftSubmitSequence(target, message string, keys []string, requireDetached bool) (bool, error) {
-	return t.sendOwnedNudgeDraftSubmitSequence(target, runtime.NudgePayloadDigest(message), keys, requireDetached)
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892), taken immediately before each key (see
+// sendOwnedNudgeDraftSubmitSequence).
+func (t *Tmux) sendNudgeDraftSubmitSequence(target, message string, keys []string, requireDetached bool, look func() error) (bool, error) {
+	return t.sendOwnedNudgeDraftSubmitSequence(target, runtime.NudgePayloadDigest(message), keys, requireDetached, look)
 }
 
-func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []string, requireDetached bool) (bool, error) {
+// sendOwnedNudgeDraftSubmitSequence sends the submit keys for the paste of
+// digest, each in one tmux command with its ownership check. It reports
+// whether any key went out.
+//
+// look, when set, is taken immediately before each of those commands, the
+// later keys of a multi-key sequence included: a permission prompt can come up
+// during the settle pause between two keys, and Enter on one picks its
+// highlighted option. A refused look is returned as it is, with no further key
+// sent.
+func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []string, requireDetached bool, look func() error) (bool, error) {
 	condition := nudgeDraftDigestCondition(digest, requireDetached)
 	sent := false
 	for i, key := range keys {
 		if i > 0 {
 			time.Sleep(nudgeSubmitKeySettle)
+		}
+		if look != nil {
+			if err := look(); err != nil {
+				return sent, err
+			}
 		}
 		out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target), condition,
 			shellquote.Join([]string{"send-keys", "-t", exactPaneTarget(target), key}),

@@ -438,6 +438,15 @@ func TestRealDoltTwoClonesPullCLI(t *testing.T) {
 	cliSQL := func(db, q string) string {
 		return strings.TrimSpace(runDoltForCompactTest(t, doltPath, filepath.Join(dataDir, db), "sql", "-r", "csv", "-q", q))
 	}
+	// dolt's CLI prints is_merging as true or false on 2.1.7 and as 1 or 0 on
+	// 2.6.0 and 2.7.7. The pull script takes either form (commands/pull/run.sh,
+	// "true|1"), and so do these.
+	merging := func(got string) bool {
+		return strings.HasSuffix(got, "\ntrue") || strings.HasSuffix(got, "\n1")
+	}
+	notMerging := func(got string) bool {
+		return strings.HasSuffix(got, "\nfalse") || strings.HasSuffix(got, "\n0")
+	}
 	// Port 1 is never a listening dolt server: the script takes the CLI path.
 	const noServer = 1
 
@@ -453,7 +462,7 @@ func TestRealDoltTwoClonesPullCLI(t *testing.T) {
 		if got := cliSQL(bj, rowQuery); got != citadelRow {
 			t.Fatalf("jadegate row = %q, want citadel's %q", got, citadelRow)
 		}
-		if got := cliSQL(bj, "SELECT is_merging FROM dolt_merge_status"); !strings.HasSuffix(got, "\nfalse") {
+		if got := cliSQL(bj, "SELECT is_merging FROM dolt_merge_status"); !notMerging(got) {
 			t.Fatalf("merge still in progress: %q", got)
 		}
 		if got := cliSQL(bj, "SELECT COUNT(*) FROM dolt_status"); !strings.HasSuffix(got, "\n0") {
@@ -474,7 +483,7 @@ func TestRealDoltTwoClonesPullCLI(t *testing.T) {
 		if !strings.Contains(out, rj+": ERROR: pull failed: 1 conflict(s) in issues need manual resolution; nothing was written") {
 			t.Errorf("output missing the manual-resolution error:\n%s", out)
 		}
-		if got := cliSQL(rj, "SELECT is_merging FROM dolt_merge_status"); !strings.HasSuffix(got, "\nfalse") {
+		if got := cliSQL(rj, "SELECT is_merging FROM dolt_merge_status"); !notMerging(got) {
 			t.Fatalf("refused merge left in progress: %q", got)
 		}
 		if got := cliSQL(rj, "SELECT COUNT(*) FROM dolt_conflicts"); !strings.HasSuffix(got, "\n0") {
@@ -499,7 +508,7 @@ func TestRealDoltTwoClonesPullCLI(t *testing.T) {
 		if pullOut, err := pull.CombinedOutput(); err == nil {
 			t.Fatalf("fixture: the manual pull should have conflicted:\n%s", pullOut)
 		}
-		if got := cliSQL(ej, "SELECT is_merging FROM dolt_merge_status"); !strings.HasSuffix(got, "\ntrue") {
+		if got := cliSQL(ej, "SELECT is_merging FROM dolt_merge_status"); !merging(got) {
 			t.Fatalf("fixture: no merge in progress: %q", got)
 		}
 		conflictsBefore := cliSQL(ej, "SELECT COUNT(*) FROM dolt_conflicts")
@@ -511,7 +520,7 @@ func TestRealDoltTwoClonesPullCLI(t *testing.T) {
 		if !strings.Contains(out, ej+": ERROR: a merge is already in progress; resolve it or abort it (dolt merge --abort) before pulling; nothing was done") {
 			t.Fatalf("output missing the refusal:\n%s", out)
 		}
-		if got := cliSQL(ej, "SELECT is_merging FROM dolt_merge_status"); !strings.HasSuffix(got, "\ntrue") {
+		if got := cliSQL(ej, "SELECT is_merging FROM dolt_merge_status"); !merging(got) {
 			t.Fatalf("the existing merge was aborted: %q", got)
 		}
 		if got := cliSQL(ej, "SELECT COUNT(*) FROM dolt_conflicts"); got != conflictsBefore {
