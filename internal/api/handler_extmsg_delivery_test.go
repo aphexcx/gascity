@@ -12,8 +12,49 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/extmsg"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
+
+func TestExtmsgNotifyMembersSessionHoldAcceptsAndKeepsPaste(t *testing.T) {
+	fs, srv, ref := notifyDeliveryFixture(t)
+	fs.cityPath = t.TempDir()
+	ctx := context.Background()
+	members, err := fs.extmsgSvc.Transcript.ListMemberships(ctx, extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}, ref)
+	if err != nil || len(members) != 2 {
+		t.Fatalf("members = %+v, %v", members, err)
+	}
+	id := members[0].SessionID
+	if err := nudgequeue.SetSessionHold(fs.CityPath(), id, "offline", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	out, err := srv.extmsgNotifyMembers(ctx, extmsgNotifyBroadcast{
+		Conversation: ref, ActorDisplay: "Sender", ActorKind: "human", Text: "delayed message", ProviderMessageID: "example",
+	})
+	if err != nil || len(out) != 2 || extmsg.SummarizeInboundDelivery("test", out).Status != extmsg.InboundDeliveryDelivered {
+		t.Fatalf("receipt = %+v, %v", out, err)
+	}
+	state, err := nudgequeue.LoadState(fs.CityPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := state.SessionHolds[id].Pending
+	if len(items) != 1 || !strings.Contains(items[0].Message, "delayed message") || items[0].Source != ref.Provider || items[0].Key == "" {
+		t.Fatalf("held paste = %+v", items)
+	}
+	nudges := 0
+	for _, call := range fs.sp.Calls {
+		if call.Method == "Nudge" {
+			nudges++
+		}
+	}
+	if nudges != 1 {
+		t.Fatalf("live nudges = %d, want only the other member", nudges)
+	}
+	if len(state.Deliveries) != 0 {
+		t.Fatalf("held and outbound notifications cannot be recovered as live inbound pastes: %+v", state.Deliveries)
+	}
+}
 
 func TestExtmsgNotifyMembersExcludesOrphanAfterBind(t *testing.T) {
 	ctx := context.Background()
@@ -93,6 +134,33 @@ func notifyDeliveryFixture(t *testing.T) (*fakeState, *Server, extmsg.Conversati
 		}
 	}
 	return fs, srv, ref
+}
+
+func TestDeliveredInboundPasteKeptForHold(t *testing.T) {
+	fs, srv, ref := notifyDeliveryFixture(t)
+	msg := extmsg.ExternalInboundMessage{Conversation: ref, ProviderMessageID: "example-message", Text: "example paste"}
+	receipt := srv.extmsgNotifyInboundWithReceipt(t.Context(), msg, extmsg.NextInboundReceiptID())
+	if receipt.Status != extmsg.InboundDeliveryDelivered || len(receipt.Members) != 2 {
+		t.Fatalf("inbound receipt: %+v", receipt)
+	}
+	state, err := nudgequeue.LoadState(fs.CityPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Deliveries) != len(receipt.Members) {
+		t.Fatalf("got %d paste records for %d recipients", len(state.Deliveries), len(receipt.Members))
+	}
+	for _, member := range receipt.Members {
+		found := false
+		for _, d := range state.Deliveries {
+			if d.SessionID == member.SessionID && d.Outcome == "delivered" && runtime.NudgePayloadDigest(d.Message) == member.Digest {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("no recoverable copy of the rendered paste for %s", member.SessionID)
+		}
+	}
 }
 
 // TestExtmsgNotifyMembersReceiptMatchesWhatWasActuallySent is the core

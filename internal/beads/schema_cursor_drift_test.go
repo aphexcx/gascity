@@ -9,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"golang.org/x/mod/modfile"
 )
 
 // The two migration directories beads embeds, and the suffix its own loader
@@ -108,4 +109,43 @@ func latestMigration(t *testing.T, dir string) int {
 		t.Fatalf("no %s migrations under %s; the pin would silently read as 0", migrationSuffix, dir)
 	}
 	return latest
+}
+
+// TestPinnedLibraryVersionMatchesGoMod keeps the bd_series fallback honest:
+// the native gate compares bd's release series against this constant whenever
+// build info cannot name the linked library (a source build or a replaced
+// module), so a beads bump that forgets it would let a newer-series bd through.
+//
+// The comparison is against go.mod's require line, not the effective module.
+// This fork links a replacement of the beads module, and the replacement's
+// pseudo-version (v0.59.1-...) names no release series: taken as the constant it
+// would parse as series 0.59, every bd 1.3.x would read as "a newer series",
+// and the native store would stand down for the very bd it is built from. The
+// require line carries the release series the replacement is cut from, which is
+// the only thing bd_series compares.
+func TestPinnedLibraryVersionMatchesGoMod(t *testing.T) {
+	if got, want := beads.PinnedLibraryVersion, requiredBeadsVersion(t); got != want {
+		t.Fatalf("beads.PinnedLibraryVersion = %q, but go.mod requires %s %q; update internal/beads/schema_cursor.go", got, beadstest.PinnedBeadsModulePath, want)
+	}
+}
+
+// requiredBeadsVersion reads the version on go.mod's require line for the beads
+// module, without following a replace directive.
+func requiredBeadsVersion(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(beadstest.RepositoryRoot(t), "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	f, err := modfile.Parse("go.mod", data, nil)
+	if err != nil {
+		t.Fatalf("parse go.mod: %v", err)
+	}
+	for _, req := range f.Require {
+		if req.Mod.Path == beadstest.PinnedBeadsModulePath {
+			return req.Mod.Version
+		}
+	}
+	t.Fatalf("go.mod does not require %s", beadstest.PinnedBeadsModulePath)
+	return ""
 }

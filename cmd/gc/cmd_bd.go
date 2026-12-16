@@ -779,7 +779,11 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	env = workQueryEnvForDir(env, target.ScopeRoot)
-	env = ownClaimCloseEnv(env, bdArgs, guardBeads, os.Getenv)
+	// A session closing work it claimed closes it under the identity the claim
+	// recorded, so bd's assignee check passes without --force.
+	if actor := closeActorForOwnClaim(bdArgs, guardBeads, os.Getenv, hookClaimEnvValue(env, "BEADS_ACTOR")); actor != "" {
+		env = withEnvValue(env, "BEADS_ACTOR", actor)
+	}
 
 	if !stampOwner {
 		code := runBdSubprocess(bdPath, bdArgs, cityPath, target, env, stdout, stderr)
@@ -1041,24 +1045,38 @@ func bdMutationWriteIDs(args []string) (ids []string, ok bool, ambiguous bool) {
 		return nil, false, false
 	}
 
-	// valueFlags is the complete set of flags that consume the next argument as
-	// their value for this subcommand, in both long and short form.
-	// Sourced from `bd <sub> --help` (bd 1.3.1, 2026-09-29).
-	valueFlags := bdSubcmdValueFlags(sub)
-
-	// boolFlags is the complete set of boolean (no-value) flags. Unknown flags
-	// not in either set trigger ambiguous=true.
-	boolFlags := bdSubcmdBoolFlags(sub)
+	// The flag sets are the complete value-consuming and boolean (no-value)
+	// flags for this subcommand, in both long and short form, sourced from
+	// `bd <sub> --help` (bd 1.3.2, 2026-10-24). Unknown flags not in either set
+	// make the scan ambiguous. heartbeat has no manifest of its own; it takes
+	// the global flag sets.
+	valueFlags, boolFlags := bdSubcmdValueFlags(sub), bdSubcmdBoolFlags(sub)
 	if valueFlags == nil {
 		valueFlags = bdflags.GlobalValueFlags()
 	}
 	if boolFlags == nil {
 		boolFlags = bdflags.GlobalBoolFlags()
 	}
+	ids, ambiguous = bdScanPositionalIDs(args[1:], valueFlags, boolFlags, nil)
+	if ambiguous {
+		return nil, true, true
+	}
+	return ids, true, false
+}
 
+// bdScanPositionalIDs is the fail-closed argv scan behind bdMutationWriteIDs
+// and bdByIDReadSubjects: it returns the positional tokens of rest — the argv
+// AFTER the subcommand — as the bead ids the invocation addresses.
+//
+// valueFlags and boolFlags are the subcommand's complete flag manifest. A flag
+// in neither set might consume the next token, which would then be read as a
+// bead id, so the scan stops and reports ambiguous instead of guessing.
+// idValueFlags names the value flags whose value is itself an addressed id
+// (`show --id <id>`); nil means no flag value is ever a subject.
+func bdScanPositionalIDs(rest []string, valueFlags, boolFlags, idValueFlags map[string]bool) (ids []string, ambiguous bool) {
 	positional := false // true after "--"
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
 		if positional {
 			if arg != "" {
 				ids = append(ids, arg)
@@ -1078,7 +1096,10 @@ func bdMutationWriteIDs(args []string) (ids []string, ok bool, ambiguous bool) {
 		}
 		// Flag token.
 		// --flag=value form: value is embedded, no next-arg consumed.
-		if strings.Contains(arg, "=") {
+		if name, value, inline := strings.Cut(arg, "="); inline {
+			if idValueFlags[name] && value != "" {
+				ids = append(ids, value)
+			}
 			continue
 		}
 		// Strip leading dashes to get the flag name for lookup.
@@ -1088,8 +1109,12 @@ func bdMutationWriteIDs(args []string) (ids []string, ok bool, ambiguous bool) {
 		shortForm := "-" + flagName // only meaningful when flagName is 1 char
 
 		if valueFlags[longForm] || (len(flagName) == 1 && valueFlags[shortForm]) {
-			// Known value-consuming flag: skip its value argument.
+			// Known value-consuming flag: skip its value argument, unless the
+			// value is itself an addressed id.
 			i++
+			if idValueFlags[arg] && i < len(rest) && rest[i] != "" {
+				ids = append(ids, rest[i])
+			}
 			continue
 		}
 		if boolFlags[longForm] || (len(flagName) == 1 && boolFlags[shortForm]) {
@@ -1098,9 +1123,9 @@ func bdMutationWriteIDs(args []string) (ids []string, ok bool, ambiguous bool) {
 		}
 		// Unknown flag. It might consume a value argument that looks like a
 		// bead ID. Fail-closed: report ambiguity so the caller can reject.
-		return nil, true, true
+		return nil, true
 	}
-	return ids, true, false
+	return ids, false
 }
 
 // bdCommandFirstArgs projects leading global flags after the command and expands
@@ -1143,47 +1168,6 @@ func bdCommandFirstArgs(args []string) []string {
 		}
 	}
 	return out
-}
-
-// ownClaimCloseEnv aligns a close with the durable identity recorded by claim.
-// Only the session bead ID and the child's effective actor are own identities:
-// a session name or alias alone may name a pool slot's previous occupant.
-func ownClaimCloseEnv(env, args []string, targets map[string]beads.Bead, getenv func(string) string) []string {
-	args = bdCommandFirstArgs(args)
-	ids, isClose := workRecordCloseTargets(args)
-	sessionID := strings.TrimSpace(getenv("GC_SESSION_ID"))
-	if !isClose || sessionID == "" {
-		return env
-	}
-	explicitActor := false
-	bdCommandFlagTokens(args, args[0], func(_ int, name, _ string, _ bool) {
-		if name == "--actor" {
-			explicitActor = true
-		}
-	})
-	if explicitActor {
-		return env
-	}
-	effectiveActor := hookClaimEnvValue(env, "BEADS_ACTOR")
-	actor := ""
-	for _, id := range ids {
-		bead, ok := targets[id]
-		if !ok {
-			return env // let bd decide when a target could not be read
-		}
-		assignee := strings.TrimSpace(bead.Assignee)
-		if assignee == "" {
-			continue
-		}
-		if (assignee != sessionID && assignee != effectiveActor) || (actor != "" && actor != assignee) {
-			return env
-		}
-		actor = assignee
-	}
-	if actor == "" || actor == effectiveActor {
-		return env
-	}
-	return append(removeEnvKey(env, "BEADS_ACTOR"), "BEADS_ACTOR="+actor)
 }
 
 // bdSubcmdValueFlags returns the set of value-consuming flag names (in

@@ -258,7 +258,11 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 	if bp.poolStartDeferredTriggers.contains(info.TriggerBeadID, info.TriggerBeadStoreRef) {
 		return false
 	}
-	if sessionBeadHasAssignedWorkByAnyIdentityInfo(bp.assignedWorkBeads, info) {
+	// Both matches refuse reuse: the by-any-identity match covers a rebinding
+	// pool-slot alias and alias history, and the config-aware match covers a
+	// stable pool alias and the configured named-session fallback.
+	if sessionBeadHasAssignedWorkByAnyIdentityInfo(bp.assignedWorkBeads, info) ||
+		sessionBeadHasAssignedWorkInfo(bp.assignedWorkBeads, info, reuseTemplateConfig(bp)) {
 		return false
 	}
 	if used != nil && used[info.ID] {

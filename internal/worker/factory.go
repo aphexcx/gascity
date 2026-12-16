@@ -288,6 +288,17 @@ func (f *Factory) HandleForTarget(target string, processNames []string) (Handle,
 	return f.RuntimeHandle(target, providerName, "", processNames)
 }
 
+// RouteTransportForInfo resolves info's effective transport through the
+// factory's session manager (including legacy MCP metadata and live provider
+// transport detection) and registers an ACP route on the provider when needed.
+// It makes no bead store calls.
+func (f *Factory) RouteTransportForInfo(info sessionpkg.Info) string {
+	if f == nil || f.manager == nil {
+		return ""
+	}
+	return f.manager.RouteTransportForInfo(info)
+}
+
 // RuntimeHandle constructs a runtime-only worker handle using the factory's
 // configured provider and recorder.
 func (f *Factory) RuntimeHandle(sessionName, providerName, transport string, processNames []string) (Handle, error) {

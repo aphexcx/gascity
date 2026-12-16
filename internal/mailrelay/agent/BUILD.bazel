@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "agent",
     srcs = [
+        "aside.go",
         "content.go",
         "door.go",
         "filing.go",
@@ -22,6 +23,7 @@ go_library(
     deps = [
         "//internal/api/genclient",
         "//internal/clientauth",
+        "//internal/mail",
         "//internal/mailrelay/envelope",
         "//internal/mailrelay/relay",
         "//internal/supervisor",

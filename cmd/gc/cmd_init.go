@@ -315,6 +315,22 @@ func initAlreadyInitialized(stderr io.Writer) int {
 	return initExitAlreadyInitialized
 }
 
+// errInitAlreadyInitialized is returned by a check that runs before doInit
+// when it finds a folder doInit refuses as already initialized; the caller
+// answers it with initAlreadyInitialized.
+var errInitAlreadyInitialized = errors.New("already initialized")
+
+// initRefusesExistingCityFS reports whether doInit refuses cityPath as
+// already initialized: it holds the runtime scaffold, or a city.toml that
+// wiz cannot bootstrap a runtime scaffold around.
+func initRefusesExistingCityFS(fs fsys.FS, cityPath string, wiz wizardConfig) bool {
+	if cityHasScaffoldFS(fs, cityPath) {
+		return true
+	}
+	_, err := fs.Stat(filepath.Join(cityPath, citylayout.CityConfigFile))
+	return err == nil && !canBootstrapExistingCity(wiz)
+}
+
 func newInitCmd(stdout, stderr io.Writer) *cobra.Command {
 	var fileFlag string
 	var fromFlag string
@@ -416,10 +432,11 @@ committed workspace — e.g. from a bootstrap.sh shipped in the repo).`,
 	cmd.Flags().StringVar(&doltUserFlag, "dolt-user", "", "external/hosted Dolt user (or "+envDoltUser+"); optional")
 	cmd.Flags().StringVar(&doltDatabaseFlag, "dolt-database", "", "hosted beads project database, e.g. bd_prj_… (or "+envDoltDatabase+"); required with --dolt-host")
 	cmd.Flags().StringVar(&doltProjectIDFlag, "dolt-project-id", "", "authoritative beads project_id for the identity handshake (or "+envBeadsProjectID+"); derived from a bd_<id> --dolt-database when omitted")
-	cmd.Flags().StringVar(&beadsTransportFlag, "beads-transport", "", "beads transport selector: direct or proxied (or "+envBeadsTransport+"); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every fresh provider-owned init requires bd >= 1.3.0, selector or not; only the legacy --dolt-host alias given without a selector stays on the 1.0.4 floor")
+	cmd.Flags().StringVar(&beadsTransportFlag, "beads-transport", "", "beads transport selector: direct or proxied (or "+envBeadsTransport+"); give with --beads-target. Default proxied: bd owns the Dolt process, any bd read restarts it, and gc stop stops it. direct is the escape hatch and is also bd-owned (bd init --server), not the legacy gc-managed server. Every init that uses bd requires bd >= "+bdSupportedMin+" and < "+bdSupportedMaxExclusive+", selector or not")
 	cmd.Flags().StringVar(&beadsTargetFlag, "beads-target", "", "beads target selector: local or external (or "+envBeadsTarget+"); give with --beads-transport. Default local. external requires --dolt-host, --dolt-port and --dolt-database (or "+envDoltHost+"/"+envDoltPort+"/"+envDoltDatabase+"); bd resolves the project_id itself, so --dolt-project-id is not needed with a selector")
 	cmd.Flags().BoolVar(&skipProviderReadiness, "skip-provider-readiness", false, "skip provider login/readiness checks during init and continue startup")
 	cmd.Flags().BoolVar(&noStart, "no-start", false, "initialize files and imports without registering or starting the city")
+	cmd.Flags().BoolVar(&allowSupervisorMismatch, allowSupervisorMismatchFlag, false, "register the city even when the running supervisor is a different gc installation than this binary")
 	cmd.Flags().BoolVar(&preserveExisting, "preserve-existing", false, "keep any pre-authored pack.toml, city.toml, or agent prompt files instead of overwriting them")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSON summary")
 	cmd.Flags().BoolVar(&assumeYesForSupervisorCycle, "yes", false, "bypass the cross-city supervisor cycle confirmation prompt (warning is still printed for the audit trail)")
@@ -556,7 +573,10 @@ func cmdInitWithPreparedWizardInternal(args []string, prepared wizardConfig, pre
 	default:
 		wiz = defaultWizardConfig()
 	}
-	if err := preflightInitSelectedProviders(wiz, skipProviderReadiness); err != nil {
+	if err := preflightInitSelectedProviders(cityPath, wiz, skipProviderReadiness); err != nil {
+		if errors.Is(err, errInitAlreadyInitialized) {
+			return initAlreadyInitialized(stderr)
+		}
 		fmt.Fprintf(stderr, "gc init: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -758,19 +778,45 @@ func stringInSlice(value string, items []string) bool {
 	return false
 }
 
-func preflightInitSelectedProviders(wiz wizardConfig, skip bool) error {
+func preflightInitSelectedProviders(cityPath string, wiz wizardConfig, skip bool) error {
 	providers := wizardProviders(wiz)
 	if skip || len(providers) == 0 {
 		return nil
+	}
+	existingCity := initRefusesExistingCityFS(fsys.OSFS{}, cityPath, wiz)
+	// A GC_PROVIDER_PROBE_PATH entry holding ".." is left out of the walk, so
+	// readiness may miss a program it names. On a folder doInit refuses as
+	// already initialized, that miss must not replace the refusal: answer the
+	// refusal here. Every other request asks readiness first. A folder gc init
+	// can resume never reaches here; it resumes before the preflight.
+	if existingCity && api.ProviderProbeDropsParentEntry() {
+		return errInitAlreadyInitialized
 	}
 	items, err := initProbeProvidersReadiness(context.Background(), providers, true)
 	if err != nil {
 		return fmt.Errorf("checking provider readiness: %w", err)
 	}
+	// A folder named in GC_PROVIDER_PROBE_PATH can let readiness find a
+	// program that the finish's provider resolution, like a session's start,
+	// looks for on PATH and does not find. Then resolve each ready provider
+	// here the way the finish will, so gc init refuses it before it writes
+	// the city; a named folder the fixed list already walks counts too, and
+	// so does an entry the walk drops. With no named folder the preflight is
+	// readiness alone, and on a folder doInit refuses as already initialized
+	// it is readiness alone too, so that refusal is not masked by the lookup.
+	resolveReady := api.ProviderProbeUsesNamedDirs() && !existingCity
 	var blockers []string
 	for _, provider := range providers {
 		item, ok := items[provider]
-		if !ok || item.Status == api.ProbeStatusConfigured {
+		if !ok {
+			continue
+		}
+		if item.Status == api.ProbeStatusConfigured {
+			if resolveReady {
+				if err := resolveInitSelectedProvider(provider); err != nil {
+					blockers = append(blockers, fmt.Sprintf("%s: %v", item.DisplayName, err))
+				}
+			}
 			continue
 		}
 		blockers = append(blockers, fmt.Sprintf("%s: %s", item.DisplayName, providerStatusSummary(item.Status)))
@@ -779,6 +825,15 @@ func preflightInitSelectedProviders(wiz wizardConfig, skip bool) error {
 		return nil
 	}
 	return fmt.Errorf("provider readiness preflight failed: %s", strings.Join(blockers, "; "))
+}
+
+// resolveInitSelectedProvider resolves a provider the wizard selected the way
+// finalizeInit's collectInitProviderTargets will: through the builtin alias
+// the scaffold writes for it, with initLookPath.
+func resolveInitSelectedProvider(provider string) error {
+	catalog := map[string]config.ProviderSpec{provider: config.BuiltinProviderAlias(provider)}
+	_, err := config.ResolveProvider(&config.Agent{Provider: provider}, &config.Workspace{}, catalog, initLookPath)
+	return err
 }
 
 func normalizeBootstrapProfile(profile string) (string, error) {
@@ -1361,13 +1416,10 @@ func warnEmptyTemplateMissingBootstrapProfile(wiz wizardConfig, stderr io.Writer
 func doInit(fs fsys.FS, cityPath string, wiz wizardConfig, nameOverride string, stdout, stderr io.Writer, preserveExisting bool) int {
 	warnEmptyTemplateMissingBootstrapProfile(wiz, stderr)
 	tomlPath := filepath.Join(cityPath, citylayout.CityConfigFile)
-	if cityHasScaffoldFS(fs, cityPath) {
+	if initRefusesExistingCityFS(fs, cityPath, wiz) {
 		return initAlreadyInitialized(stderr)
 	}
 	if _, err := fs.Stat(tomlPath); err == nil {
-		if !canBootstrapExistingCity(wiz) {
-			return initAlreadyInitialized(stderr)
-		}
 		if err := ensureCityScaffoldFS(fs, cityPath); err != nil {
 			fmt.Fprintf(stderr, "gc init: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1

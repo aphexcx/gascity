@@ -14,6 +14,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -135,6 +136,7 @@ func (s *Server) extmsgSessionHandleForResolvedID(resolvedID, fallback string) s
 // message; on the outbound broadcast path from the publish receipt and the
 // publish request's reply target.
 type extmsgNotifyBroadcast struct {
+	InboundAt         time.Time // zero for outbound peer notifications
 	Conversation      extmsg.ConversationRef
 	ActorDisplay      string
 	ActorKind         string
@@ -252,6 +254,27 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			ExpectedBytes: len(nudge),
 			Digest:        runtime.NudgePayloadDigest(nudge),
 		}
+		// For a held session the durable queue is the receiving endpoint.
+		// Only a committed full copy lets the adapter finish this delivery.
+		item := nudgequeue.HeldDelivery{
+			SessionID: resolvedID, Source: conv.Provider, Message: nudge, CreatedAt: time.Now().UTC(),
+			Key: extmsg.InboundMessageKey(conv, b.ProviderMessageID),
+		}
+		if !b.InboundAt.IsZero() {
+			item.CreatedAt = b.InboundAt
+		}
+		held, err := nudgequeue.HoldDelivery(s.state.CityPath(), item)
+		if err != nil {
+			outcome.Status, outcome.Error = extmsg.InboundDeliveryFailed, err.Error()
+			log.Printf("extmsg: checking session hold for %s: %v", resolvedID, err)
+			record(outcome)
+			return
+		}
+		if held {
+			outcome.Status, outcome.DeliveredBytes = extmsg.InboundDeliveryDelivered, len(nudge)
+			record(outcome)
+			return
+		}
 		result, err := s.sendBackgroundMessageToSession(ctx, store, resolvedID, nudge)
 		// One decision point. Every fact the send path produced goes in —
 		// the error, the runtime's delivered flag, its byte count, its submit
@@ -274,6 +297,15 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		outcome.Error = verdict.Reason
 		if verdict.Status != extmsg.InboundDeliveryDelivered {
 			log.Printf("extmsg: notify %s %s (%d/%d bytes): %s", sessionSelector, verdict.Status, verdict.DeliveredBytes, len(nudge), verdict.Reason)
+		} else if !b.InboundAt.IsZero() {
+			item.DeliveredAt, item.Outcome = time.Now().UTC(), string(verdict.Status)
+			if err := nudgequeue.WithState(s.state.CityPath(), func(state *nudgequeue.State) error {
+				state.RecordDelivery(item)
+				return nil
+			}); err != nil {
+				// The paste already landed. A retry by the adapter would duplicate it.
+				log.Printf("extmsg: recording delivered paste for session %s: %v", resolvedID, err)
+			}
 		}
 		if verdict.NotSubmitted {
 			// The paste holds the session's input line, and every later
@@ -596,6 +628,7 @@ func (s *Server) extmsgNotifyInboundMembers(ctx context.Context, msg extmsg.Exte
 		actorKind = "human"
 	}
 	return s.extmsgNotifyMembers(ctx, extmsgNotifyBroadcast{
+		InboundAt:         time.Now().UTC(),
 		Conversation:      msg.Conversation,
 		ActorDisplay:      msg.Actor.DisplayName,
 		ActorKind:         actorKind,

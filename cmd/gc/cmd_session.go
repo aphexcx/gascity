@@ -67,6 +67,7 @@ continuity.`,
 		newSessionPruneCmd(stdout, stderr),
 		newSessionPeekCmd(stdout, stderr),
 		newSessionKillCmd(stdout, stderr),
+		newSessionHoldCmd(stdout, stderr),
 		newSessionNudgeCmd(stdout, stderr),
 		newSessionLogsCmd(stdout, stderr),
 		newSessionWakeCmd(stdout, stderr),
@@ -771,10 +772,12 @@ func routeSessionList(cityPath string, stateFilter, templateFilter string, c *ap
 		func() error {
 			var err error
 			cr, err = c.ListSessions(stateFilter, templateFilter, true)
+			holds := sessionHoldReasons(cityPath, stderr)
 			// Request the pane observation for parked-menu status; list output
 			// does not expose the pane contents collected for that observation.
 			for i := range cr.Body {
 				cr.Body[i].LastOutput = ""
+				cr.Body[i].Reason = withSessionHoldReason(cr.Body[i].Reason, holds[cr.Body[i].ID])
 			}
 			return err
 		},
@@ -1040,8 +1043,9 @@ func doSessionListFallback(cityPath, stateFilter, templateFilter string, jsonOut
 			}
 		}
 	}
+	holds := sessionHoldReasons(cityPath, stderr)
 	if jsonOutput {
-		return writeSessionListJSONWithMenus(sessions, stateFilter, templateFilter, menus, stdout, stderr)
+		return writeSessionListJSONWithMenus(sessions, stateFilter, templateFilter, menus, holds, stdout, stderr)
 	}
 
 	// Build the per-session reason-projection index from the one snapshot (no
@@ -1094,6 +1098,7 @@ func doSessionListFallback(cityPath, stateFilter, templateFilter string, jsonOut
 		if menus[s.ID] != "" {
 			state, reason = session.DisplayWithStartupMenu(s, reason, menus[s.ID])
 		}
+		reason = withSessionHoldReason(reason, holds[s.ID])
 		target := sessionListTarget(s)
 		title := sessionListTitle(s)
 		workDir := sessionListWorkDir(s)
@@ -1165,12 +1170,12 @@ type sessionListSummary struct {
 	Closed    int `json:"closed"`
 }
 
-func writeSessionListJSONWithMenus(sessions []session.Info, stateFilter, templateFilter string, menus map[string]string, stdout, stderr io.Writer) int {
+func writeSessionListJSONWithMenus(sessions []session.Info, stateFilter, templateFilter string, menus, holds map[string]string, stdout, stderr io.Writer) int {
 	rows := sessionListJSONRows(sessions)
 	summary := summarizeSessionList(rows)
 	for i, info := range sessions {
 		state, reason := session.DisplayWithStartupMenu(info, "", menus[info.ID])
-		rows[i].State, rows[i].Reason = session.State(state), reason
+		rows[i].State, rows[i].Reason = session.State(state), withSessionHoldReason(reason, holds[info.ID])
 	}
 	result := sessionListJSON{
 		SchemaVersion: "1",
@@ -2577,7 +2582,7 @@ func sessionKillRuntimeAlreadyInactive(info session.Info, sp runtime.Provider) b
 
 // newSessionNudgeCmd creates the "gc session nudge <id-or-alias> <message>" command.
 func newSessionNudgeCmd(stdout, stderr io.Writer) *cobra.Command {
-	var delivery string
+	var delivery, dedupeKey, orderKey string
 	var jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "nudge <id-or-alias> <message...>",
@@ -2596,7 +2601,7 @@ joined automatically.`,
 				fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 				return errExit
 			}
-			if cmdSessionNudge(args, mode, jsonOutput, stdout, stderr) != 0 {
+			if cmdSessionNudgeWithKeys(args, mode, jsonOutput, stdout, stderr, dedupeKey, orderKey) != 0 {
 				return errExit
 			}
 			return nil
@@ -2604,6 +2609,9 @@ joined automatically.`,
 		ValidArgsFunction: completeSessionIDs,
 	}
 	cmd.Flags().StringVar(&delivery, "delivery", string(nudgeDeliveryWaitIdle), "delivery mode: immediate, wait-idle, or queue")
+	cmd.Flags().StringVar(&dedupeKey, "dedupe-key", "", "Keep only the latest nudge with this key in a session hold replay")
+	cmd.Flags().StringVar(&orderKey, "order-key", "", "Identify a routed order for session hold replay")
+	cmd.MarkFlagsMutuallyExclusive("dedupe-key", "order-key")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "JSON output")
 	return cmd
 }
@@ -2735,6 +2743,10 @@ type sessionNudgeJSON struct {
 
 // cmdSessionNudge is the CLI entry point for "gc session nudge".
 func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
+	return cmdSessionNudgeWithKeys(args, delivery, jsonOutput, stdout, stderr, "", "")
+}
+
+func cmdSessionNudgeWithKeys(args []string, delivery nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer, dedupeKey, orderKey string) int {
 	target := args[0]
 	message := strings.Join(args[1:], " ")
 
@@ -2742,6 +2754,10 @@ func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, jsonOutput bool,
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	targetInfo.holdKey = dedupeKey
+	if orderKey != "" {
+		targetInfo.holdSource, targetInfo.holdKey = "order", orderKey
 	}
 	return deliverSessionNudge(targetInfo, message, delivery, jsonOutput, stdout, stderr)
 }

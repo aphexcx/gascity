@@ -19,6 +19,11 @@ API projects over.
 - **<a href="https://raw.githubusercontent.com/gastownhall/gascity/main/docs/reference/schema/events.json" target="_blank" rel="noopener">events.json</a>** —
   the `gc events` JSONL line schema. It references DTO components in
   `openapi.json`, so the API remains the source of truth.
+- **The running supervisor** serves the spec for its own version at
+  `GET /openapi.json` and `GET /openapi.yaml` (OpenAPI 3.1), with OpenAPI 3.0
+  downgrades at `/openapi-3.0.json` and `/openapi-3.0.yaml`, and an interactive
+  reference page at `/docs`. The page's viewer loads from `unpkg.com`, so the
+  browser needs internet access.
 
 ## Reach the API
 
@@ -101,31 +106,70 @@ The spec is the full reference. A brief summary of the surfaces:
 - **Cities.** `GET /v0/cities`, `POST /v0/city`,
   `GET /v0/city/{cityName}`, `GET /v0/city/{cityName}/status`,
   `GET /v0/city/{cityName}/readiness`,
-  `POST /v0/city/{cityName}/stop`.
+  `PATCH /v0/city/{cityName}` (suspend or resume).
 - **Health & readiness.** `GET /health`, `GET /v0/readiness`,
   `GET /v0/provider-readiness`.
-- **Agents.** `GET/POST/DELETE` under `/v0/city/{cityName}/agents`
-  plus SSE `/v0/city/{cityName}/agents/{agent}/output/stream`.
+- **Agents.** `GET/POST` under `/v0/city/{cityName}/agents`, plus
+  `GET/PATCH/DELETE` on `/v0/city/{cityName}/agent/{base}` and SSE
+  `/v0/city/{cityName}/agent/{base}/output/stream`.
 - **Beads (work units).** CRUD under `/v0/city/{cityName}/beads`,
   query + hook operations, dependencies, labels.
 - **Sessions.** CRUD under `/v0/city/{cityName}/sessions`, submit,
   prompt, resume, interaction response, transcript, SSE stream.
-- **Connected-client external messaging.** `POST /v0/extmsg/clients`
-  registers an external LLM client and returns a bearer token.
-  `POST /v0/extmsg/inbound` (with `provider: "llm-client"`) delivers an
-  inbound turn from the registered client to a city session.
-  `GET /v0/extmsg/{provider}/{account_id}/{conversation_id}/subscribe`
-  opens a long-lived SSE reply stream for that conversation.
-  See [Connect an external LLM client](/guides/connected-clients) for
-  the full integration guide including the SSE error catalog.
-- **Mail, convoys, orders, formulas, participants,
-  transcripts, adapters.** External messaging and orchestration
+- **External messaging.** `POST /v0/city/{cityName}/extmsg/adapters`
+  registers a client's callback URL for a provider/account,
+  `POST /v0/city/{cityName}/extmsg/inbound` delivers a turn to the
+  routed agent, and `POST /v0/city/{cityName}/extmsg/outbound`
+  publishes an agent's reply to the client's callback.
+  `POST /v0/city/{cityName}/extmsg/bind`,
+  `POST /v0/city/{cityName}/extmsg/unbind`, and
+  `GET /v0/city/{cityName}/extmsg/bindings` manage routing;
+  `/v0/city/{cityName}/extmsg/groups` and
+  `/v0/city/{cityName}/extmsg/participants` manage shared
+  conversations with several agents;
+  `GET /v0/city/{cityName}/extmsg/transcript` lists a conversation's
+  history. See [Connect an external client](/guides/connected-clients)
+  for a working end-to-end integration.
+- **Mail, convoys, orders, formulas.** Messaging and orchestration
   surfaces; see the spec for per-operation shapes.
 - **Events.** `GET /v0/events` + `GET /v0/events/stream` at
   supervisor scope, and `GET /v0/city/{cityName}/events` +
   `GET /v0/city/{cityName}/events/stream` at city scope.
 - **Config & packs.** Per-city config and pack metadata under
   `/v0/city/{cityName}/config` and `/v0/city/{cityName}/packs`.
+
+### Where the provider checks look
+
+The readiness routes, `gc init` and `gc doctor` decide whether a provider's
+program is installed by walking a fixed list of folders, not the process's
+`PATH`: the home's `.local/bin` and `bin`, the system folders, the tool
+folders that exist under the home, then the platform's package-manager
+folders. To add folders to that walk, set `GC_PROVIDER_PROBE_PATH` in the
+environment of the gc process (the supervisor, or the `gc` command) to a list
+in the platform's `PATH` form. Only absolute folders count; empty and
+relative entries and repeats are dropped, and so is an entry holding a `..`
+element, because after a linked folder the file system can resolve that `..`
+to another folder than the entry reads as. The named folders come after the
+fixed list, so a program the fixed list finds is never replaced by one in a
+named folder. The Claude and GitHub checks run their program with the same
+list as its `PATH`, named folders last. The ZCode check runs the `node` it
+finds (or `ZCODE_NODE_BIN`) with the gc process's own environment, so that
+`node` gets the process's `PATH`, not this list. Unset or empty, the walk is
+the fixed list alone.
+
+A session starts a provider's program from the gc process's `PATH`, not
+from this walk. So when the variable names any absolute folder, even one
+the fixed list already walks or one the walk drops for holding `..`,
+`gc init` run from its wizard or with a provider flag, and without
+`--skip-provider-readiness`, also looks each ready provider up on `PATH`,
+as its finish does, and refuses one it cannot find there before it writes
+the city. When the variable holds an entry the walk drops for `..`,
+readiness may miss a program that entry names, so `gc init` refuses a
+target that is already initialized as such before it checks readiness; a
+target holding a whole city resumes instead, and an interactive wizard that
+finds no configured coding agent stops before either. `gc init --file` and
+`--from` write the city first, and only their finish does that lookup,
+after.
 
 ## External-conversation bindings
 
@@ -237,6 +281,17 @@ An aggregate `held` means no member accepted a complete copy; inspect `members`
 for individual outcomes. A `pending` receipt may already have delivered input,
 so never automatically re-post it. When `pending` also has `terminal: true`,
 stop polling and request operator attention.
+
+## Agent counts
+
+Several endpoints report an agent count, and each counts something different:
+
+| Endpoint | Field | What it counts |
+|----------|-------|----------------|
+| `GET /v0/city/{cityName}` | `agent_count` | Agent entries in the city's composed config: a rig-scoped agent once per rig, a pool once. |
+| `GET /v0/city/{cityName}/status` | `agents.total`, and `agent_count` (deprecated, the same number) | Agent rows after pool expansion: every slot of a bounded pool (`max_active_sessions` of them), and the running or recorded sessions of an unlimited pool. |
+| `GET /v0/city/{cityName}/agents` | `total` (no `agent_count`) | The rows returned after the `rig`, `pool` and `running` filters: every slot of a bounded pool, and the running sessions of an unlimited pool. |
+| `GET /v0/city/{cityName}/rigs`, `GET /v0/city/{cityName}/rig/{name}` | `agent_count` on each rig | That rig's agent rows: every slot of a bounded pool, and the running sessions of an unlimited pool. |
 
 ## Request and response headers
 

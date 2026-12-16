@@ -28,6 +28,7 @@ type recoveryPane struct {
 	afterEnter      func()
 	width           int
 	attached        bool
+	keepOnInterrupt bool
 }
 
 var (
@@ -81,6 +82,14 @@ func (p *recoveryPane) render() string {
 }
 
 func (p *recoveryPane) exec(args []string) (string, error) {
+	if i := slices.Index(args, ";"); i >= 0 {
+		before, err := p.exec(args[:i])
+		if err != nil {
+			return "", err
+		}
+		after, err := p.exec(args[i+1:])
+		return strings.TrimSpace(before + "\n" + after), err
+	}
 	if i := slices.Index(args, "if-shell"); i >= 0 {
 		r := args[i+1:]
 		condition, command := r[3], r[4]
@@ -133,6 +142,11 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 			return strconv.Itoa(p.width), nil
 		}
 		return "120", nil
+	case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_id}"):
+		format := strings.ReplaceAll(args[len(args)-1], "#{pane_id}", "%0")
+		return recoveryFormatValue.ReplaceAllStringFunc(format, func(field string) string {
+			return p.options[recoveryFormatValue.FindStringSubmatch(field)[1]]
+		}), nil
 	case slices.Contains(args, "show-hooks"):
 		return args[len(args)-1] + `[0] set-option -p -t "%0" @gc-nudge-draft-payload ''`, nil
 	case slices.Contains(args, "show-options"):
@@ -147,6 +161,11 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		if p.onPaste != nil {
 			p.onPaste()
 		}
+	case slices.Contains(args, "send-keys") && args[len(args)-1] == "C-c" && p.busy && p.keepOnInterrupt:
+		p.busy = false
+	case slices.Contains(args, "respawn-pane"), slices.Contains(args, "send-keys") && args[len(args)-1] == "C-c":
+		// The line disappears without a submit. Pane options survive both.
+		p.draft, p.busy = "", false
 	case slices.Contains(args, "send-keys") && args[len(args)-1] == "Enter":
 		p.enter()
 	}
@@ -208,6 +227,12 @@ func TestNudgeRecoveryRequiresExactObservedPlaceholder(t *testing.T) {
 }
 
 func TestNudgeRecoveryInlineAndPending(t *testing.T) {
+	t.Run("queued reminder during a busy redraw", checkQueuedPasteRedraw)
+	t.Run("retained paste without another caller", checkRetainedPasteNoLaterCaller)
+	t.Run("recover retained paste before next delivery", checkRetainedPasteTiming)
+	t.Run("recheck retained input", checkRetainedPasteInput)
+	t.Run("pane reset", checkRetainedPasteReset)
+	t.Run("verified clear of the input box", checkClearRetiresAQueuedNudgesPaste)
 	t.Run("observed boxed indentation survives recovery reads", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			tm, pane := newRecoveryPane(t)
@@ -226,7 +251,7 @@ func TestNudgeRecoveryInlineAndPending(t *testing.T) {
 			}
 			pane.agePaste(t, time.Minute)
 			pane.options[recoveredNudgeOption("owner")] = "pending:" + runtime.NudgePayloadDigest(message)
-			if status, err := tm.recoveredNudgeStatus(t.Name(), "%0", "owner"); err != nil || status != "" {
+			if status, err := tm.recoveredNudgeStatus(t.Name(), "%0", "owner", nil); err != nil || status != runtime.NudgeSubmitNotSubmitted {
 				t.Errorf("pending receipt rejected the unchanged paste: %q, %v", status, err)
 			}
 			pane.loseEnter = false
@@ -1431,6 +1456,325 @@ func TestNudgeCodexCapturedComposers(t *testing.T) {
 				if err != nil || d.Submit != runtime.NudgeSubmitConfirmed || pane.enters != 1 ||
 					!slices.Equal(pane.submitted, []string{message}) {
 					t.Fatalf("delivery=%+v err=%v Enters=%d submissions=%q", d, err, pane.enters, pane.submitted)
+				}
+			})
+		})
+	}
+}
+
+func checkQueuedPasteRedraw(t *testing.T) {
+	const message = "<system-reminder>\nDeferred reminder\n\n- [mail] New notice\n\nAfter this turn.\n</system-reminder>\n"
+	const paste = "[Pasted text #1 +7 lines]"
+	for _, scenario := range []string{"lost Enter", "late Enter", "still obscured"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, p := newRecoveryPane(t)
+				p.loseEnter = true
+				var redraw time.Time
+				tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+					out, err := p.exec(args)
+					if p.enters == 1 && redraw.IsZero() {
+						redraw = time.Now()
+						p.loseEnter = false
+					}
+					if !redraw.IsZero() && out == p.render() {
+						// A busy indicator replaces the whole composer for one redraw.
+						if scenario == "still obscured" || time.Since(redraw) < 450*time.Millisecond {
+							return "esc to interrupt", nil
+						}
+						if scenario == "late Enter" && p.draft == paste {
+							p.submitted, p.draft = []string{paste}, ""
+							return p.render(), nil
+						}
+					}
+					return out, err
+				}}
+				d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(paste))
+				if scenario == "still obscured" {
+					if d.Submit != runtime.NudgeSubmitUnconfirmed || p.enters != 1 || p.draft != paste {
+						t.Fatalf("obscured: delivery=%+v err=%v keys=%d draft=%q", d, err, p.enters, p.draft)
+					}
+					tm.exec = &fakeExecutor{fn: p.exec}
+					d, err = tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", func(string, string, time.Duration) (int, error) {
+						t.Fatal("retry pasted the reminder again")
+						return 0, nil
+					})
+				}
+				if err != nil || d.UnconfirmedSubmitError(t.Name()) != nil || !slices.Equal(p.submitted, []string{paste}) || (scenario == "late Enter" && p.enters != 1) {
+					t.Fatalf("delivery=%+v err=%v keys=%d submitted=%q draft=%q", d, err, p.enters, p.submitted, p.draft)
+				}
+				if _, err := tm.nudgeSessionDeliveryWith(t.Name(), "next", p.paste("")); err != nil || !slices.Equal(p.submitted, []string{paste, "next"}) {
+					t.Fatalf("following delivery: err=%v submitted=%q", err, p.submitted)
+				}
+			})
+		})
+	}
+}
+
+func checkRetainedPasteNoLaterCaller(t *testing.T) {
+	for _, scenario := range []string{"idle", "late Enter", "edited", "attached"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, p := newRecoveryPane(t)
+				p.busy, p.loseEnter = true, true
+				start := time.Now()
+				changed := false
+				tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+					if !changed && time.Since(start) >= 5*time.Second {
+						changed = true
+						p.busy, p.loseEnter = false, false
+						switch scenario {
+						case "late Enter":
+							p.submitted, p.draft = []string{p.draft}, ""
+						case "edited":
+							p.draft = "typed text"
+						case "attached":
+							p.attached = true
+						}
+					}
+					return p.exec(args)
+				}}
+				d, err := tm.nudgeSessionDeliveryWith(t.Name(), "plain reminder", p.paste(""))
+				t.Logf("elapsed=%v verdict=%v keys=%d", time.Since(start), d.Submit, p.enters)
+				if !changed || err != nil || time.Since(start) > 7*time.Second {
+					t.Fatalf("recheck=%v delivery=%+v err=%v", changed, d, err)
+				}
+				if scenario == "idle" || scenario == "late Enter" {
+					if !slices.Equal(p.submitted, []string{"plain reminder"}) || d.UnconfirmedSubmitError(t.Name()) != nil {
+						t.Fatalf("delivery=%+v submitted=%q", d, p.submitted)
+					}
+				} else if len(p.submitted) != 0 || d.Submit != runtime.NudgeSubmitNotSubmitted || (scenario == "edited" && p.draft != "typed text") {
+					t.Fatalf("delivery=%+v submitted=%q draft=%q", d, p.submitted, p.draft)
+				}
+				if scenario != "idle" && p.enters != 2 {
+					t.Fatalf("unexpected retry after input changed: %d keys", p.enters)
+				}
+			})
+		})
+	}
+}
+
+func checkRetainedPasteTiming(t *testing.T) {
+	for _, tc := range []struct{ name, id, text, rendered string }{
+		{"inbound", "", "incoming\nmessage\nbody", "[Pasted text #1 +2 lines]"},
+		{"plain", "", "plain reminder", ""},
+		{"queued", "queue-a", "queued reminder", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, p := newRecoveryPane(t)
+				p.busy, p.loseEnter = true, true
+				start := time.Now()
+				first, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), tc.text, tc.id, p.paste(tc.rendered))
+				if err != nil || first.Submit != runtime.NudgeSubmitNotSubmitted || p.draft == "" {
+					t.Fatalf("staging delivery=%+v err=%v draft=%q", first, err, p.draft)
+				}
+				proved := time.Now()
+				prior := p.draft
+				p.busy, p.loseEnter = false, false
+				t.Logf("proof=%v keys=%d reservation=%v own=%v", proved.Sub(start), p.enters, tm.cfg.NudgeReservationAge, tm.cfg.NudgeOwnPasteAge)
+				var recovered time.Time
+				p.afterEnter = func() {
+					if len(p.submitted) == 1 {
+						recovered = time.Now()
+					}
+				}
+				next, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), "next", "queue-b", p.paste(""))
+				if err != nil || !next.Landed() {
+					t.Fatalf("next delivery=%+v err=%v submissions=%q", next, err, p.submitted)
+				}
+				t.Logf("first submit since paste=%v since proof=%v order=%q", recovered.Sub(start), recovered.Sub(proved), p.submitted)
+				if !slices.Equal(p.submitted, []string{prior, "next"}) || recovered.Sub(proved) > 5*time.Second {
+					t.Errorf("held paste did not resume promptly in order")
+				}
+				if tc.id != "" {
+					retry, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), tc.text, tc.id, func(string, string, time.Duration) (int, error) {
+						t.Fatal("late owner pasted its recovered message again")
+						return 0, nil
+					})
+					if err != nil || retry.Submit != runtime.NudgeSubmitConfirmed || len(p.submitted) != 2 {
+						t.Fatalf("late owner delivery=%+v err=%v submitted=%q", retry, err, p.submitted)
+					}
+				}
+			})
+		})
+	}
+}
+
+func checkRetainedPasteReset(t *testing.T) {
+	const message = "queued reminder"
+	t.Run("interrupt during recheck", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tm, p := newRecoveryPane(t)
+			p.busy, p.loseEnter = true, true
+			interrupted := false
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				out, err := p.exec(args)
+				if !interrupted && p.options[retainedNudgeOption("owner")] != "" {
+					interrupted = true
+					if err := (&Provider{tm: tm}).Interrupt(t.Name()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return out, err
+			}}
+			first, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
+			if !interrupted || err != nil || first.Submit != runtime.NudgeSubmitNotSubmitted || p.draft != "" {
+				t.Fatalf("interrupted=%v submit=%s err=%v draft=%q", interrupted, first.Submit, err, p.draft)
+			}
+			p.loseEnter = false
+			retry, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
+			if err != nil || !retry.Landed() || !slices.Equal(p.submitted, []string{message}) {
+				t.Fatalf("retry=%s err=%v submitted=%q", retry.Submit, err, p.submitted)
+			}
+		})
+	})
+	for _, tc := range []struct {
+		name                                     string
+		interrupt, nextFirst, lateEnter, pending bool
+		midTurn, retype                          bool
+		resetAfterRead                           string
+	}{
+		{name: "relaunch"},
+		{name: "relaunch before another delivery", nextFirst: true},
+		{name: "relaunch during pending recovery", pending: true},
+		{name: "interrupt", interrupt: true},
+		{name: "interrupt mid turn", interrupt: true, midTurn: true},
+		{name: "interrupt then retype same text", interrupt: true, retype: true},
+		{name: "interrupt before another delivery", interrupt: true, nextFirst: true},
+		{name: "late Enter before relaunch", lateEnter: true},
+		{name: "late Enter before interrupt", interrupt: true, lateEnter: true},
+		{name: "relaunch while reading receipt", resetAfterRead: retainedNudgeOption("owner")},
+		{name: "relaunch after reading draft", resetAfterRead: nudgeDraftShapeOption},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, p := newRecoveryPane(t)
+				p.busy, p.loseEnter = true, true
+				first, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
+				if err != nil || first.Submit != runtime.NudgeSubmitNotSubmitted || p.draft != message {
+					t.Fatalf("staging delivery=%+v err=%v draft=%q", first, err, p.draft)
+				}
+				p.loseEnter = false
+				wantPastes := 1
+				wantDraft := ""
+				if tc.midTurn {
+					p.keepOnInterrupt = true
+					wantDraft, wantPastes = message, 0
+				}
+				if tc.pending {
+					p.options[recoveredNudgeOption("owner")] = "pending:" + runtime.NudgePayloadDigest(message)
+				}
+				if tc.lateEnter {
+					p.enter()
+					wantPastes = 0
+				}
+				switch {
+				case tc.resetAfterRead != "":
+					tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+						out, err := p.exec(args)
+						if slices.Contains(args, "show-options") && args[len(args)-1] == tc.resetAfterRead {
+							tm.exec = &fakeExecutor{fn: p.exec}
+							if err := tm.RespawnPane(t.Name(), "agent"); err != nil {
+								t.Fatal(err)
+							}
+						}
+						return out, err
+					}}
+				case tc.interrupt:
+					p.busy = tc.midTurn
+					err = (&Provider{tm: tm}).Interrupt(t.Name())
+				default:
+					err = tm.RespawnPaneWithWorkDir(t.Name(), "/work", "agent")
+				}
+				if err != nil || (tc.resetAfterRead == "" && (p.draft != wantDraft || p.busy)) {
+					t.Fatalf("reset err=%v draft=%q", err, p.draft)
+				}
+				if tc.retype {
+					p.draft = message
+					keys := p.enters
+					_, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
+					if !errors.Is(err, ErrNudgeDraftDeferred) || p.enters != keys || p.draft != message || len(p.submitted) != 0 {
+						t.Fatalf("retry on retyped input err=%v enters=%d draft=%q submitted=%q", err, p.enters-keys, p.draft, p.submitted)
+					}
+					return
+				}
+				want := []string{message}
+				if tc.nextFirst {
+					next, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), "next", "other", p.paste(""))
+					if err != nil || !next.Landed() || !slices.Equal(p.submitted, []string{"next"}) {
+						t.Fatalf("next delivery=%+v err=%v submitted=%q", next, err, p.submitted)
+					}
+					want = []string{"next", message}
+				}
+				pastes := 0
+				retry, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", func(target, text string, delay time.Duration) (int, error) {
+					pastes++
+					return p.paste("")(target, text, delay)
+				})
+				if err != nil || !retry.Landed() || retry.UnconfirmedSubmitError(t.Name()) != nil || pastes != wantPastes || !slices.Equal(p.submitted, want) {
+					t.Fatalf("retry=%s err=%v pastes=%d want=%d submitted=%q want=%q", retry.Submit, err, pastes, wantPastes, p.submitted, want)
+				}
+				if tc.midTurn {
+					p.busy = false
+					next, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), "next", "other", p.paste(""))
+					if err != nil || !next.Landed() || !slices.Equal(p.submitted, []string{message, "next"}) {
+						t.Fatalf("next delivery=%+v err=%v submitted=%q", next, err, p.submitted)
+					}
+				}
+			})
+		})
+	}
+}
+
+func checkRetainedPasteInput(t *testing.T) {
+	for _, scenario := range []string{"late Enter", "late Enter during owner retry", "edited", "attached", "busy"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, p := newRecoveryPane(t)
+				p.busy, p.loseEnter = true, true
+				const message = "queued reminder"
+				d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(""))
+				if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted {
+					t.Fatalf("staging delivery=%+v err=%v", d, err)
+				}
+				keys := p.enters
+				p.loseEnter, p.busy = false, scenario == "busy"
+				noPaste := func(string, string, time.Duration) (int, error) {
+					t.Fatal("unexpected second paste")
+					return 0, nil
+				}
+				switch scenario {
+				case "late Enter", "late Enter during owner retry":
+					land := func() {
+						p.submitted = append(p.submitted, p.draft)
+						p.draft = ""
+					}
+					if scenario == "late Enter" {
+						land()
+					} else {
+						tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+							out, err := p.exec(args)
+							if slices.Contains(args, "capture-pane") && p.draft != "" {
+								land()
+							}
+							return out, err
+						}}
+					}
+					d, err = tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", noPaste)
+					if err != nil || !d.Landed() || p.enters != keys || !slices.Equal(p.submitted, []string{message}) {
+						t.Fatalf("late submit delivery=%+v err=%v keys=%d submitted=%q", d, err, p.enters, p.submitted)
+					}
+					return
+				case "edited":
+					p.draft += " plus typed text"
+				case "attached":
+					p.attached = true
+				}
+				draft := p.draft
+				d, err = tm.nudgeSessionDeliveryWith(t.Name(), "next", noPaste)
+				if !errors.Is(err, ErrNudgeDraftDeferred) || d.Landed() || p.enters != keys || p.draft != draft {
+					t.Fatalf("delivery=%+v err=%v keys=%d draft=%q", d, err, p.enters, p.draft)
 				}
 			})
 		})

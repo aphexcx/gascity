@@ -34,6 +34,9 @@ func TestEndToEndBothWays(t *testing.T) {
 		return len(rel.recorder.matching("PUT", "/key")) == 2 && askedBy(rel.recorder, "hub") && askedBy(rel.recorder, "alpha")
 	})
 
+	if _, err := hubDoor.gc(t, "alpha").SendMail(api.MailSendRequest{From: "hub/writer", To: "reader", Subject: subjectSentinel, Body: "line\x00two"}); err == nil || !strings.Contains(err.Error(), "NUL") {
+		t.Fatalf("expected NUL refusal before the good mail, got %v", err)
+	}
 	sent, err := hubDoor.gc(t, "alpha").SendMail(api.MailSendRequest{From: "hub/writer", To: "reader", Subject: subjectSentinel, Body: bodySentinel})
 	if err != nil {
 		t.Fatal(err)

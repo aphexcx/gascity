@@ -35,7 +35,9 @@ var (
 	// to the same source at another commit. HTTP: 409.
 	ErrImportExists = errors.New("import already exists")
 	// ErrVersionResolveFailed means version/HEAD resolution for a git-backed
-	// source failed. HTTP: 502 (upstream git probe) or 400 depending on caller.
+	// source failed, including a registry-published pack whose constraint no
+	// release satisfies or whose fetched content does not match the release
+	// content hash. HTTP: 502 (upstream git probe) or 400 depending on caller.
 	ErrVersionResolveFailed = errors.New("import version resolution failed")
 	// ErrInstallFailed means a local step of the install failed: reading the
 	// import graph, the pre-write cache check, or a manifest or lockfile write
@@ -66,6 +68,10 @@ type AddResult struct {
 	// AlreadyInstalled reports that the name was already bound to the same
 	// source at the same commit; nothing was written.
 	AlreadyInstalled bool
+	// RegistryRelease names the registry release the import was locked to
+	// (for example "main:gascity 0.1.6"); empty when the lock entry is not a
+	// registry release.
+	RegistryRelease string
 }
 
 // RemoveResult reports the binding RemoveImport deleted.
@@ -129,6 +135,27 @@ type Deps struct {
 	ResolveVersion    func(cityRoot, source, constraint string) (packman.ResolvedVersion, error)
 	DefaultConstraint func(version string) (string, error)
 	ResolveHeadCommit func(cityRoot, source string) (string, error)
+
+	// ResolveRegistryRelease and RegistryReleaseLabel mirror the packman
+	// registry seams: the newest release that defaults an add's constraint
+	// for a registry-published source, and the label of the release a lock
+	// entry names. Leave nil to use the packman defaults.
+	ResolveRegistryRelease func(source, constraint string) (release packman.RegistryRelease, ok bool, unavailable error, err error)
+	RegistryReleaseLabel   func(source string, locked packman.LockedPack) string
+}
+
+func (d Deps) resolveRegistryRelease() func(string, string) (packman.RegistryRelease, bool, error, error) {
+	if d.ResolveRegistryRelease != nil {
+		return d.ResolveRegistryRelease
+	}
+	return packman.ResolveRegistryRelease
+}
+
+func (d Deps) registryReleaseLabel() func(string, packman.LockedPack) string {
+	if d.RegistryReleaseLabel != nil {
+		return d.RegistryReleaseLabel
+	}
+	return packman.RegistryReleaseLabel
 }
 
 func (d Deps) syncLock() func(string, map[string]config.Import, packman.InstallMode) (*packman.Lockfile, error) {
@@ -175,6 +202,15 @@ func (d Deps) resolveHeadCommit() func(string, string) (string, error) {
 }
 
 func (d Deps) defaultImportVersionForSource(cityRoot, source string) (string, error) {
+	// A registry-published pack defaults to its newest release, never to a
+	// repository tag that may belong to no pack.
+	release, ok, _, err := d.resolveRegistryRelease()(source, "")
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return d.defaultConstraint()(release.Version)
+	}
 	resolved, err := d.resolveVersion()(cityRoot, source, "")
 	if err == nil {
 		return d.defaultConstraint()(resolved.Version)
@@ -332,6 +368,9 @@ func addImportLocked(fs fsys.FS, cityPath, source, nameOverride, versionConstrai
 	}
 	lock, err := deps.syncLock()(cityPath, allImports, packman.InstallResolveIfNeeded)
 	if err != nil {
+		if errors.Is(err, packman.ErrRegistryRelease) {
+			return nil, fmt.Errorf("%w: %w", ErrVersionResolveFailed, err)
+		}
 		return nil, fmt.Errorf("%w: %w", ErrFetchFailed, err)
 	}
 	if err := deps.checkOtherPacks(cityPath, imp, standing, oldLock, lock); err != nil {
@@ -363,12 +402,16 @@ func addImportLocked(fs fsys.FS, cityPath, source, nameOverride, versionConstrai
 	if err := commitStaged(fs, cityPath, staged.Pending()); err != nil {
 		return nil, err
 	}
-	return &AddResult{
+	result := &AddResult{
 		Name:      name,
 		Source:    source,
 		Version:   version,
 		GitBacked: gitBacked,
-	}, nil
+	}
+	if locked, ok := lock.Packs[source]; ok && gitBacked {
+		result.RegistryRelease = deps.registryReleaseLabel()(source, locked)
+	}
+	return result, nil
 }
 
 // RemoveImport deletes the binding name from its owning scope (rig, root pack,

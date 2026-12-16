@@ -15,6 +15,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/bootstrap"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/packman"
@@ -57,10 +58,10 @@ func stubInitDependencyChecks(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
-			return "bd version " + bdFreshProviderMinVersion, nil
+			return "bd version " + bdMinVersion, nil
 		case "dolt":
 			return "dolt version " + doltMinVersion, nil
 		default:
@@ -73,7 +74,7 @@ func stubInitDependencyChecks(t *testing.T) {
 func stubInitDoltAuthorIdentity(t *testing.T, values map[string]string) {
 	t.Helper()
 	old := initRunDoltConfigGet
-	initRunDoltConfigGet = func(key string) (string, error) {
+	initRunDoltConfigGet = func(_ context.Context, key string) (string, error) {
 		value := strings.TrimSpace(values[key])
 		if value == "" {
 			return "", errDoltConfigKeyMissing
@@ -708,7 +709,7 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderScope(t *testing.T) 
 	initLookPath = func(string) (string, error) { return "/usr/bin/tool", nil }
 	t.Cleanup(func() { initLookPath = oldLookPath })
 	oldVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		if binary == "bd" {
 			return "bd version 1.2.1", nil
 		}
@@ -719,18 +720,20 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderScope(t *testing.T) 
 	}
 	t.Cleanup(func() { initRunVersion = oldVersion })
 	missing := checkHardDependencies(city)
-	if len(missing) != 1 || !strings.Contains(missing[0].name, bdFreshProviderMinVersion) {
-		t.Fatalf("pending provider dependencies = %#v, want bd %s floor", missing, bdFreshProviderMinVersion)
+	if len(missing) != 1 || !strings.Contains(missing[0].name, bdMinVersion) {
+		t.Fatalf("pending provider dependencies = %#v, want bd %s floor", missing, bdMinVersion)
 	}
 }
 
+// The v1.5.2 bridge applies the 1.3.0 floor to every scope: a ready city no
+// longer keeps the 1.0.4 compatibility floor that v1.5.1 allowed.
 func TestCheckHardDependenciesRequiresBd13ForPendingProviderRig(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		pendingRig     bool
 		wantFreshFloor bool
 	}{
-		{name: "ready city retains compatibility floor", wantFreshFloor: false},
+		{name: "ready city also requires the supported floor", wantFreshFloor: true},
 		{name: "ready city with pending rig requires provider floor", pendingRig: true, wantFreshFloor: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -760,7 +763,7 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderRig(t *testing.T) {
 			initLookPath = func(string) (string, error) { return "/usr/bin/tool", nil }
 			t.Cleanup(func() { initLookPath = oldLookPath })
 			oldVersion := initRunVersion
-			initRunVersion = func(binary string) (string, error) {
+			initRunVersion = func(binary string, _ ...string) (string, error) {
 				if binary == "bd" {
 					return "bd version 1.2.2", nil
 				}
@@ -773,7 +776,7 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderRig(t *testing.T) {
 			missing := checkHardDependencies(city)
 			gotFreshFloor := false
 			for _, dep := range missing {
-				gotFreshFloor = gotFreshFloor || strings.Contains(dep.name, bdFreshProviderMinVersion)
+				gotFreshFloor = gotFreshFloor || strings.Contains(dep.name, bdMinVersion)
 			}
 			if gotFreshFloor != tc.wantFreshFloor {
 				t.Fatalf("pending rig=%t dependencies=%#v, fresh floor=%t want %t", tc.pendingRig, missing, gotFreshFloor, tc.wantFreshFloor)
@@ -783,15 +786,12 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderRig(t *testing.T) {
 }
 
 func TestFreshProviderBd13FloorAcceptsReleaseCandidateAndRelease(t *testing.T) {
-	old := initRunVersion
-	t.Cleanup(func() { initRunVersion = old })
 	for _, tt := range []struct {
 		version string
 		want    bool
 	}{{"1.2.2", false}, {"1.3.0-rc.1", true}, {"1.3.0", true}} {
 		t.Run(tt.version, func(t *testing.T) {
-			initRunVersion = func(string) (string, error) { return "bd version " + tt.version, nil }
-			_, got := depMeetsMinVersion("bd", bdFreshProviderMinVersion)
+			got := classifyBDVersionLine("bd version " + tt.version).Supported()
 			if got != tt.want {
 				t.Fatalf("bd %s accepted=%t, want %t", tt.version, got, tt.want)
 			}
@@ -1054,6 +1054,427 @@ func TestNormalizeInitProviderAcceptsPiWithoutSkip(t *testing.T) {
 	}
 }
 
+// TestCmdInitRefusesNamedFolderProviderBeforeWritingCity covers a provider
+// whose program the readiness check finds in a folder GC_PROVIDER_PROBE_PATH
+// names, while the PATH lookup the finish resolves providers with (and a
+// session's start uses) cannot find it. gc init must refuse that provider at
+// its readiness preflight, before it writes the city, not write the city and
+// then fail at the finish.
+func TestCmdInitRefusesNamedFolderProviderBeforeWritingCity(t *testing.T) {
+	stubCodexReadyOnlyInNamedProbeFolder(t)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--default-provider", "codex", "--no-start", cityPath}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("gc init = 0, want a refusal; stdout=%s", stdout.String())
+	}
+	if strings.Contains(stderr.String(), "city created") {
+		t.Fatalf("stderr = %q: gc init wrote the city and then failed; want the refusal before it writes", stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat city.toml: err = %v, want not-exist (no city written); stderr=%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "provider readiness preflight failed") || !strings.Contains(stderr.String(), "codex") {
+		t.Fatalf("stderr = %q, want the readiness preflight to refuse codex", stderr.String())
+	}
+}
+
+// TestCmdInitAlreadyInitializedBeforeNamedFolderLookup holds the order of gc
+// init's refusals on a folder that already holds a city.toml: the "already
+// initialized" refusal (exit 2) comes before the PATH lookup a named probe
+// folder adds to the readiness preflight. A provider found only in a
+// GC_PROVIDER_PROBE_PATH folder must not turn that conflict into a readiness
+// failure (exit 1), and nothing is written.
+func TestCmdInitAlreadyInitializedBeforeNamedFolderLookup(t *testing.T) {
+	stubCodexReadyOnlyInNamedProbeFolder(t)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	cityToml := []byte("[workspace]\nname = \"bright-lights\"\n")
+	if err := os.WriteFile(tomlPath, cityToml, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--default-provider", "codex", "--no-start", cityPath}, &stdout, &stderr)
+	if code != initExitAlreadyInitialized {
+		t.Fatalf("gc init = %d, want %d (already initialized); stderr=%s", code, initExitAlreadyInitialized, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "gc init: already initialized") {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), "gc init: already initialized")
+	}
+	got, err := os.ReadFile(tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, cityToml) {
+		t.Fatalf("city.toml = %q, want it untouched %q", got, cityToml)
+	}
+	entries, err := os.ReadDir(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("city folder holds %d entries, want only city.toml (nothing written)", len(entries))
+	}
+}
+
+// TestCmdInitRefusesProviderInNamedFixedFolderBeforeWritingCity covers a
+// GC_PROVIDER_PROBE_PATH that names a folder the fixed list already walks,
+// the home's .local/bin, which holds codex while PATH lacks it. The walk is
+// unchanged by the repeat, but codex is no more launchable for it: gc init
+// must still look codex up on PATH and refuse it before it writes the city,
+// not write the city and then fail at the finish.
+func TestCmdInitRefusesProviderInNamedFixedFolderBeforeWritingCity(t *testing.T) {
+	stubCodexReadyOffPATH(t, func(homeDir string) string {
+		return filepath.Join(homeDir, ".local", "bin")
+	})
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--default-provider", "codex", "--no-start", cityPath}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("gc init = 0, want a refusal; stdout=%s", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat city.toml: err = %v, want not-exist (no city written); stderr=%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "provider readiness preflight failed") || !strings.Contains(stderr.String(), "codex") {
+		t.Fatalf("stderr = %q, want the readiness preflight to refuse codex", stderr.String())
+	}
+}
+
+// stubCodexReadyOnlyInNamedProbeFolder sets up a provider, codex, that the
+// readiness check finds in a folder GC_PROVIDER_PROBE_PATH names, outside
+// the fixed list, while the PATH lookup the finish resolves providers with
+// finds every dependency but not codex. See stubCodexReadyOffPATH.
+func stubCodexReadyOnlyInNamedProbeFolder(t *testing.T) {
+	t.Helper()
+	namedDir := t.TempDir()
+	stubCodexReadyOffPATH(t, func(string) string { return namedDir })
+}
+
+// stubCodexReadyOffPATH sets up a provider, codex, with a ChatGPT sign-in
+// and its program in the folder programDir names for the test's home. It
+// names that folder in GC_PROVIDER_PROBE_PATH and runs the real readiness
+// probe (TestMain stubs it as always ready), so readiness reads these
+// fixtures; on a host whose fixed probe list holds a codex of its own, the
+// walk finds that one first, and only the sign-in is the fixture's. The PATH
+// lookup the finish resolves providers with finds every dependency but not
+// codex. It also fails the test if gc init registers a city with the
+// supervisor. It returns the test's home.
+func stubCodexReadyOffPATH(t *testing.T, programDir func(homeDir string) string) string {
+	t.Helper()
+	configureIsolatedRuntimeEnv(t)
+	disableBootstrapForTests(t)
+	stubInitRemoteImports(t)
+	stubInitDependencyChecks(t)
+	// The PATH lookup finds every dependency but not codex.
+	// stubInitDependencyChecks restores the real lookup at cleanup.
+	dependencyLookPath := initLookPath
+	initLookPath = func(name string) (string, error) {
+		if name == "codex" {
+			return "", exec.ErrNotFound
+		}
+		return dependencyLookPath(name)
+	}
+
+	homeDir := t.TempDir()
+	codexDir := filepath.Join(homeDir, ".codex")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"auth_mode":"chatgpt","tokens":{"access_token":"test-token"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", homeDir)
+	namedDir := programDir(homeDir)
+	if err := os.MkdirAll(namedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(namedDir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_PROVIDER_PROBE_PATH", namedDir)
+
+	oldProbe := initProbeProvidersReadiness
+	initProbeProvidersReadiness = api.ProbeProviders
+	t.Cleanup(func() { initProbeProvidersReadiness = oldProbe })
+	items, err := api.ProbeProviders(context.Background(), []string{"codex"}, true)
+	if err != nil {
+		t.Fatalf("probe codex: %v", err)
+	}
+	if got := items["codex"].Status; got != api.ProbeStatusConfigured {
+		t.Fatalf("fixture: real readiness reports codex %q (%s), want %q", got, items["codex"].Detail, api.ProbeStatusConfigured)
+	}
+
+	oldRegister := registerCityWithSupervisorTestHook
+	registerCityWithSupervisorTestHook = func(_ string, _ string, _ io.Writer, _ io.Writer) (bool, int) {
+		t.Fatal("registerCityWithSupervisor should not run")
+		return true, 0
+	}
+	t.Cleanup(func() { registerCityWithSupervisorTestHook = oldRegister })
+	return homeDir
+}
+
+// namedProbeParentEntry builds a GC_PROVIDER_PROBE_PATH entry D/lib/../bin
+// for fresh ordinary folders D/lib and D/bin, outside the fixed probe list,
+// and returns it with D/bin. It is built by hand: filepath.Join would clean
+// the ".." away.
+func namedProbeParentEntry(t *testing.T) (entry, binDir string) {
+	t.Helper()
+	root := t.TempDir()
+	binDir = filepath.Join(root, "bin")
+	for _, dir := range []string{filepath.Join(root, "lib"), binDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return strings.Join([]string{root, "lib", "..", "bin"}, string(os.PathSeparator)), binDir
+}
+
+// TestCmdInitAlreadyInitializedWhenNamedParentEntryIsDropped runs the Codex
+// gate's sequence for a GC_PROVIDER_PROBE_PATH entry holding "..": a
+// signed-in codex only in D/bin, outside the fixed list (pinned so the
+// host's own programs stay out), the variable set to D/lib/../bin, and a
+// target gc init refuses as already initialized. The walk drops that entry,
+// so readiness finds no codex; that answer must not replace the "already
+// initialized" refusal (exit 2) with a readiness failure (exit 1), and
+// nothing is written.
+func TestCmdInitAlreadyInitializedWhenNamedParentEntryIsDropped(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		seed func(t *testing.T, cityPath string)
+	}{
+		{
+			name: "a folder holding only city.toml",
+			seed: func(t *testing.T, cityPath string) {
+				if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "a runtime scaffold without city.toml",
+			seed: func(t *testing.T, cityPath string) {
+				for _, dir := range []string{"cache", "runtime"} {
+					if err := os.MkdirAll(filepath.Join(cityPath, citylayout.RuntimeRoot, dir), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(cityPath, citylayout.RuntimeRoot, "events.jsonl"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Cleanup(api.SetProviderProbeFixedListForTest(filepath.Join(t.TempDir(), "empty-path"), "test"))
+			entry, binDir := namedProbeParentEntry(t)
+			stubCodexReadyOffPATH(t, func(string) string { return binDir })
+			t.Setenv("GC_PROVIDER_PROBE_PATH", entry)
+
+			cityPath := filepath.Join(t.TempDir(), "bright-lights")
+			if err := os.MkdirAll(cityPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tt.seed(t, cityPath)
+			before := treeSnapshot(t, cityPath)
+
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"init", "--default-provider", "codex", "--no-start", cityPath}, &stdout, &stderr)
+			if code != initExitAlreadyInitialized {
+				t.Fatalf("gc init = %d, want %d (already initialized); stderr=%s", code, initExitAlreadyInitialized, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "gc init: already initialized") {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), "gc init: already initialized")
+			}
+			if after := treeSnapshot(t, cityPath); after != before {
+				t.Fatalf("city folder changed:\nbefore:\n%s\nafter:\n%s", before, after)
+			}
+		})
+	}
+}
+
+// TestCmdInitReadinessRefusalFirstWithoutProbePath holds the base's order of
+// gc init's refusals with GC_PROVIDER_PROBE_PATH unset: on a folder holding
+// only city.toml, a selected codex installed in the home's .local/bin but not
+// signed in is refused by the readiness preflight (exit 1), not as already
+// initialized. Only a probe-path entry the walk drops for ".." puts the
+// "already initialized" refusal first.
+func TestCmdInitReadinessRefusalFirstWithoutProbePath(t *testing.T) {
+	homeDir := stubCodexReadyOffPATH(t, func(homeDir string) string {
+		return filepath.Join(homeDir, ".local", "bin")
+	})
+	if err := os.Remove(filepath.Join(homeDir, ".codex", "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	unsetTestEnv(t, "GC_PROVIDER_PROBE_PATH")
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := treeSnapshot(t, cityPath)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--default-provider", "codex", "--no-start", cityPath}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("gc init = %d, want 1 (the readiness refusal); stderr=%s", code, stderr.String())
+	}
+	if want := "provider readiness preflight failed: Codex: needs authentication"; !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+	}
+	if after := treeSnapshot(t, cityPath); after != before {
+		t.Fatalf("city folder changed:\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+}
+
+// treeSnapshot lists every path under root with its file contents, one per
+// line, so a test can see that a command wrote nothing there.
+func treeSnapshot(t *testing.T, root string) string {
+	t.Helper()
+	var b strings.Builder
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		content, err := os.ReadFile(path)
+		if err != nil && !d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&b, "%s %v %q\n", rel, d.IsDir(), content)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+// TestCmdInitRefusesFixedFolderProviderWhenNamedParentEntryIsDropped runs
+// the Codex gate's sequence for a GC_PROVIDER_PROBE_PATH whose only entry,
+// D/lib/../bin, the walk drops: signed-in Claude and Codex in a folder of
+// the fixed list, the home's .local/bin, with only Claude on PATH. The entry
+// is kept out of the probe search, but gc init must still look each ready
+// provider up on PATH and refuse Codex before it writes the city.
+func TestCmdInitRefusesFixedFolderProviderWhenNamedParentEntryIsDropped(t *testing.T) {
+	homeDir := stubCodexReadyOffPATH(t, func(homeDir string) string {
+		return filepath.Join(homeDir, ".local", "bin")
+	})
+	claudeStatus := `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}`
+	if err := os.WriteFile(filepath.Join(homeDir, ".local", "bin", "claude"), []byte("#!/bin/sh\nprintf '%s\\n' '"+claudeStatus+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := namedProbeParentEntry(t)
+	t.Setenv("GC_PROVIDER_PROBE_PATH", entry)
+	items, err := api.ProbeProviders(context.Background(), []string{"claude", "codex"}, true)
+	if err != nil {
+		t.Fatalf("probe providers: %v", err)
+	}
+	for _, provider := range []string{"claude", "codex"} {
+		if got := items[provider].Status; got != api.ProbeStatusConfigured {
+			t.Fatalf("fixture: real readiness reports %s %q (%s), want %q", provider, got, items[provider].Detail, api.ProbeStatusConfigured)
+		}
+	}
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"init", "--template", "minimal", "--providers", "claude,codex", "--default-provider", "claude", "--no-start", cityPath}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("gc init = 0, want a refusal of codex; stdout=%s", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat city.toml: err = %v, want not-exist (no city written); stderr=%s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "provider readiness preflight failed") || !strings.Contains(stderr.String(), "Codex") || strings.Contains(stderr.String(), "Claude") {
+		t.Fatalf("stderr = %q, want the readiness preflight to refuse Codex alone", stderr.String())
+	}
+}
+
+// TestPreflightInitSelectedProvidersResolvesOnlyWithNamedFolders pins when
+// the preflight resolves a ready provider on PATH: whenever
+// GC_PROVIDER_PROBE_PATH names an absolute folder, including one the fixed
+// list already walks and one holding "..", which the walk drops. Unset,
+// empty, or naming only empty and relative entries, the preflight is
+// today's: it asks readiness alone and never looks the provider up.
+func TestPreflightInitSelectedProvidersResolvesOnlyWithNamedFolders(t *testing.T) {
+	homeDir := t.TempDir()
+	parentEntry := strings.Join([]string{t.TempDir(), "..", "bin"}, string(os.PathSeparator))
+	tests := []struct {
+		name    string
+		set     bool
+		value   string
+		wantErr bool
+	}{
+		{name: "unset"},
+		{name: "empty", set: true, value: ""},
+		{name: "only empty and relative entries", set: true, value: strings.Join([]string{"relative/bin", "", "."}, string(os.PathListSeparator))},
+		{name: "only an entry holding .. the walk drops", set: true, value: parentEntry, wantErr: true},
+		{name: "an absolute folder", set: true, value: t.TempDir(), wantErr: true},
+		{name: "a folder the fixed list already walks", set: true, value: filepath.Join(homeDir, ".local", "bin"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HOME", homeDir)
+			if tt.set {
+				t.Setenv("GC_PROVIDER_PROBE_PATH", tt.value)
+			} else {
+				unsetTestEnv(t, "GC_PROVIDER_PROBE_PATH")
+			}
+
+			oldProbe := initProbeProvidersReadiness
+			initProbeProvidersReadiness = func(_ context.Context, _ []string, _ bool) (map[string]api.ReadinessItem, error) {
+				return map[string]api.ReadinessItem{
+					"codex": {
+						Name:        "codex",
+						Kind:        api.ProbeKindProvider,
+						DisplayName: "Codex CLI",
+						Status:      api.ProbeStatusConfigured,
+					},
+				}, nil
+			}
+			t.Cleanup(func() { initProbeProvidersReadiness = oldProbe })
+
+			var lookedUp []string
+			oldLookPath := initLookPath
+			initLookPath = func(name string) (string, error) {
+				lookedUp = append(lookedUp, name)
+				return "", exec.ErrNotFound
+			}
+			t.Cleanup(func() { initLookPath = oldLookPath })
+
+			err := preflightInitSelectedProviders(t.TempDir(), wizardConfig{provider: "codex"}, false)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("preflightInitSelectedProviders = nil, want a refusal of a ready provider PATH cannot find")
+				}
+				if !strings.Contains(err.Error(), "Codex CLI") {
+					t.Fatalf("error = %q, want it to name Codex CLI", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("preflightInitSelectedProviders = %v, want nil (today's preflight)", err)
+			}
+			if len(lookedUp) != 0 {
+				t.Fatalf("initLookPath looked up %v, want no lookup (today's preflight)", lookedUp)
+			}
+		})
+	}
+}
+
 func TestCmdInitNoStartSkipsSupervisorRegistration(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_DOLT", "skip")
@@ -1110,8 +1531,7 @@ func TestShellQuotePathForOSWindows(t *testing.T) {
 
 func TestInitRunVersionTimesOutHungVersionCommand(t *testing.T) {
 	oldCommandContext := initRunVersionCommandContext
-	oldTimeout := initRunVersionTimeout
-	initRunVersionTimeout = 50 * time.Millisecond
+	stubInitProbeBudgets(t, []time.Duration{50 * time.Millisecond, 50 * time.Millisecond})
 	initRunVersionCommandContext = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=TestHelperProcessInitRunVersionHang", "--")
 		cmd.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1")
@@ -1119,7 +1539,6 @@ func TestInitRunVersionTimesOutHungVersionCommand(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		initRunVersionCommandContext = oldCommandContext
-		initRunVersionTimeout = oldTimeout
 	})
 
 	start := time.Now()
@@ -1130,8 +1549,192 @@ func TestInitRunVersionTimesOutHungVersionCommand(t *testing.T) {
 	if line != "" {
 		t.Fatalf("initRunVersion line = %q, want empty on timeout", line)
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+	if !errors.Is(err, errInitProbeTimedOut) {
+		t.Fatalf("initRunVersion error = %v, want errInitProbeTimedOut", err)
+	}
+	if !strings.Contains(err.Error(), "hung-binary version probe timed out after") {
+		t.Fatalf("initRunVersion error = %q, want probe name and attempt count", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("initRunVersion elapsed = %v, want timeout-bound execution", elapsed)
+	}
+}
+
+func stubInitProbeBudgets(t *testing.T, budgets []time.Duration) {
+	t.Helper()
+	oldBudgets := initProbeAttemptTimeouts
+	oldBackoff := initProbeRetryBackoff
+	initProbeAttemptTimeouts = budgets
+	initProbeRetryBackoff = 0
+	oldNotice := initProbeNotice
+	initProbeNotice = io.Discard
+	t.Cleanup(func() {
+		initProbeAttemptTimeouts = oldBudgets
+		initProbeRetryBackoff = oldBackoff
+		initProbeNotice = oldNotice
+	})
+}
+
+func TestRunInitProbeWithRetryPrintsNoticeOnEachSlowRetry(t *testing.T) {
+	stubInitProbeBudgets(t, []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, time.Second})
+	var notices bytes.Buffer
+	initProbeNotice = &notices
+
+	attempts := 0
+	err := runInitProbeWithRetry(context.Background(), "dolt identity", func(ctx context.Context) error {
+		attempts++
+		if attempts < 3 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runInitProbeWithRetry error = %v", err)
+	}
+	want := "dolt identity probe slow, retrying (attempt 2, 20ms)\n" +
+		"dolt identity probe slow, retrying (attempt 3, 1s)\n"
+	if notices.String() != want {
+		t.Fatalf("notices = %q, want %q", notices.String(), want)
+	}
+}
+
+func TestRunInitProbeWithRetryStopsAtParentDeadline(t *testing.T) {
+	stubInitProbeBudgets(t, []time.Duration{time.Hour, time.Hour, time.Hour})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	attempts := 0
+	err := runInitProbeWithRetry(ctx, "dolt identity", func(ctx context.Context) error {
+		attempts++
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if !errors.Is(err, errInitProbeTimedOut) {
+		t.Fatalf("error = %v, want errInitProbeTimedOut", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1 (the overall deadline ends the probe)", attempts)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("elapsed = %v, want bounded by the parent deadline", elapsed)
+	}
+}
+
+// A hung dolt must not stall the identity preflight beyond the shared cap:
+// both keys together stay within initDoltIdentityProbeTotal.
+func TestCheckDoltAuthorIdentityCapsTotalProbeTime(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	stubInitDependencyChecks(t)
+	stubInitProbeBudgets(t, []time.Duration{time.Hour})
+	oldTotal := initDoltIdentityProbeTotal
+	initDoltIdentityProbeTotal = 150 * time.Millisecond
+	t.Cleanup(func() { initDoltIdentityProbeTotal = oldTotal })
+
+	old := initRunDoltConfigGet
+	initRunDoltConfigGet = func(ctx context.Context, _ string) (string, error) {
+		return "", runInitProbeWithRetry(ctx, "dolt identity", func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	}
+	t.Cleanup(func() { initRunDoltConfigGet = old })
+
+	start := time.Now()
+	status := checkDoltAuthorIdentity(t.TempDir())
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("identity preflight took %v, want it capped near %v", elapsed, initDoltIdentityProbeTotal)
+	}
+	if len(status.probeErrors) != 2 {
+		t.Fatalf("probe errors = %#v, want both keys reported as timed out", status.probeErrors)
+	}
+}
+
+func TestRunInitProbeWithRetryRetriesOnlyTimedOutAttempts(t *testing.T) {
+	stubInitProbeBudgets(t, []time.Duration{20 * time.Millisecond, 20 * time.Millisecond, time.Second})
+
+	attempts := 0
+	err := runInitProbeWithRetry(context.Background(), "slow probe", func(ctx context.Context) error {
+		attempts++
+		if attempts < 3 {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runInitProbeWithRetry error = %v, want success on third attempt", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+}
+
+func TestRunInitProbeWithRetryDoesNotRetryRealFailures(t *testing.T) {
+	stubInitProbeBudgets(t, []time.Duration{time.Second, time.Second})
+
+	attempts := 0
+	realErr := errors.New("exit status 2")
+	err := runInitProbeWithRetry(context.Background(), "broken probe", func(context.Context) error {
+		attempts++
+		return realErr
+	})
+	if !errors.Is(err, realErr) {
+		t.Fatalf("runInitProbeWithRetry error = %v, want the attempt's own error", err)
+	}
+	if errors.Is(err, errInitProbeTimedOut) {
+		t.Fatalf("runInitProbeWithRetry error = %v, must not be reported as a timeout", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1 (real failures are not retried)", attempts)
+	}
+}
+
+func TestInitRunDoltConfigGetRetriesSlowProbeOnLoadedHost(t *testing.T) {
+	stubInitProbeBudgets(t, []time.Duration{300 * time.Millisecond, 10 * time.Second})
+	binDir := t.TempDir()
+	marker := filepath.Join(binDir, "first-call-done")
+	doltPath := filepath.Join(binDir, "dolt")
+	script := "#!/bin/sh\n" +
+		"if [ ! -e " + shellQuotePOSIXPath(marker) + " ]; then\n" +
+		"  : > " + shellQuotePOSIXPath(marker) + "\n" +
+		"  exec sleep 30\n" +
+		"fi\n" +
+		"echo 'Test User'\n"
+	if err := os.WriteFile(doltPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	value, err := initRunDoltConfigGet(context.Background(), "user.name")
+	if err != nil {
+		t.Fatalf("initRunDoltConfigGet error = %v, want success after retry", err)
+	}
+	if value != "Test User" {
+		t.Fatalf("value = %q, want %q", value, "Test User")
+	}
+}
+
+func TestInitRunDoltConfigGetReportsTimeoutAfterAllAttempts(t *testing.T) {
+	stubInitProbeBudgets(t, []time.Duration{100 * time.Millisecond, 100 * time.Millisecond})
+	binDir := t.TempDir()
+	doltPath := filepath.Join(binDir, "dolt")
+	if err := os.WriteFile(doltPath, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	_, err := initRunDoltConfigGet(context.Background(), "user.name")
+	if !errors.Is(err, errInitProbeTimedOut) {
+		t.Fatalf("initRunDoltConfigGet error = %v, want errInitProbeTimedOut", err)
+	}
+	if errors.Is(err, errDoltConfigKeyMissing) {
+		t.Fatalf("initRunDoltConfigGet error = %v, timeout must not read as missing key", err)
+	}
+	if !strings.Contains(err.Error(), "dolt identity probe timed out after") {
+		t.Fatalf("initRunDoltConfigGet error = %q, want attempt detail", err)
 	}
 }
 
@@ -1187,7 +1790,7 @@ func TestCheckHardDependenciesTreatsExecGcBeadsBdAsBdContract(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1223,7 +1826,7 @@ func TestCheckHardDependenciesRequiresBoundedRunnerForBdContract(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1259,7 +1862,7 @@ func TestCheckHardDependenciesAcceptsPythonFallbackForBdContract(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1286,7 +1889,7 @@ func TestCheckHardDependenciesRejectsBdBelowExplicitIDSupport(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version 1.0.3", nil
@@ -1304,7 +1907,7 @@ func TestCheckHardDependenciesRejectsBdBelowExplicitIDSupport(t *testing.T) {
 	if len(missing) != 1 {
 		t.Fatalf("missing deps = %#v, want only bd version rejection", missing)
 	}
-	for _, want := range []string{"bd", "1.0.3", "1.0.4"} {
+	for _, want := range []string{"bd", "1.0.3", bdMinVersion} {
 		if !strings.Contains(missing[0].name, want) {
 			t.Fatalf("missing dep = %#v, want %q", missing[0], want)
 		}
@@ -1321,7 +1924,7 @@ func TestCheckHardDependenciesRejectsDoltPreReleaseAtFloor(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "dolt":
 			return "dolt version 2.0.7-rc1", nil
@@ -1377,7 +1980,7 @@ prefix = "fe"
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1436,7 +2039,7 @@ path = "frontend"
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1652,7 +2255,7 @@ func TestDoStartForegroundReportsHardDependenciesBeforeDoltIdentity(t *testing.T
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version " + bdMinVersion, nil
@@ -1665,7 +2268,7 @@ func TestDoStartForegroundReportsHardDependenciesBeforeDoltIdentity(t *testing.T
 	t.Cleanup(func() { initRunVersion = oldRunVersion })
 
 	oldDoltConfigGet := initRunDoltConfigGet
-	initRunDoltConfigGet = func(string) (string, error) {
+	initRunDoltConfigGet = func(context.Context, string) (string, error) {
 		t.Fatal("Dolt identity should not be probed before hard dependency failures are reported")
 		return "", nil
 	}
@@ -1700,7 +2303,7 @@ func TestCheckDoltAuthorIdentitySkipsWhenGCDoltSkip(t *testing.T) {
 	stubInitDependencyChecks(t)
 
 	old := initRunDoltConfigGet
-	initRunDoltConfigGet = func(string) (string, error) {
+	initRunDoltConfigGet = func(context.Context, string) (string, error) {
 		t.Fatal("Dolt identity should not be probed when GC_DOLT=skip")
 		return "", nil
 	}
@@ -1748,7 +2351,7 @@ func TestCheckDoltAuthorIdentitySkipsWhenDoltMissing(t *testing.T) {
 	t.Cleanup(func() { initLookPath = oldLookPath })
 
 	old := initRunDoltConfigGet
-	initRunDoltConfigGet = func(string) (string, error) {
+	initRunDoltConfigGet = func(context.Context, string) (string, error) {
 		t.Fatal("Dolt identity should not be probed when dolt is not on PATH")
 		return "", nil
 	}
@@ -1789,7 +2392,7 @@ dolt_port = "3307"
 	}
 
 	old := initRunDoltConfigGet
-	initRunDoltConfigGet = func(string) (string, error) {
+	initRunDoltConfigGet = func(context.Context, string) (string, error) {
 		t.Fatal("rig-only external Dolt should not require local identity")
 		return "", nil
 	}
@@ -1819,7 +2422,7 @@ port = 3307
 	}
 
 	old := initRunDoltConfigGet
-	initRunDoltConfigGet = func(string) (string, error) {
+	initRunDoltConfigGet = func(context.Context, string) (string, error) {
 		t.Fatal("city external Dolt should not require local identity")
 		return "", nil
 	}
@@ -1856,7 +2459,7 @@ dolt.auto-start: false
 	writeOpaqueBindingScopeFixture(t, cityDir)
 
 	old := initRunDoltConfigGet
-	initRunDoltConfigGet = func(string) (string, error) {
+	initRunDoltConfigGet = func(context.Context, string) (string, error) {
 		t.Fatal("a city gc does not serve must not require a local Dolt identity")
 		return "", nil
 	}
@@ -1911,7 +2514,7 @@ func TestCheckDoltAuthorIdentityReportsProbeErrorsSeparately(t *testing.T) {
 	stubInitDependencyChecks(t)
 
 	old := initRunDoltConfigGet
-	initRunDoltConfigGet = func(key string) (string, error) {
+	initRunDoltConfigGet = func(_ context.Context, key string) (string, error) {
 		if key == "user.name" {
 			return "", fmt.Errorf("dolt config probe timed out after 2s")
 		}
@@ -1951,7 +2554,7 @@ func TestInitRunDoltConfigGetReportsExitStderrAsProbeError(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	value, err := initRunDoltConfigGet("user.name")
+	value, err := initRunDoltConfigGet(context.Background(), "user.name")
 	if value != "" {
 		t.Fatalf("value = %q, want empty", value)
 	}
@@ -1974,7 +2577,7 @@ func TestInitRunDoltConfigGetTreatsSilentEmptyExitAsMissingKey(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	value, err := initRunDoltConfigGet("user.name")
+	value, err := initRunDoltConfigGet(context.Background(), "user.name")
 	if value != "" {
 		t.Fatalf("value = %q, want empty", value)
 	}
@@ -2182,4 +2785,53 @@ func TestCmdInitResumePreservesPreparedExternalSelector(t *testing.T) {
 			t.Fatalf("conflicting selector invoked provider: %v", err)
 		}
 	})
+}
+
+// TestInstallInitRemoteImportsGascityTemplateNeedsNoNetwork is the ga-73eoo
+// regression test. A real install of the default (gascity) template's remote
+// imports — core, the gascity pack and its gascity/roles default rig import —
+// is served entirely from the binary's embedded packs. git is replaced by a
+// stub that fails every invocation, so the clone gascity/roles used to take
+// fails this test instead of reaching github.com.
+func TestInstallInitRemoteImportsGascityTemplateNeedsNoNetwork(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_DOLT", "skip")
+	configureIsolatedRuntimeEnv(t)
+	disableBootstrapForTests(t)
+	stubInitDependencyChecks(t)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	var initStdout, initStderr bytes.Buffer
+	if code := doInit(fsys.OSFS{}, cityPath, defaultWizardConfig(), "", &initStdout, &initStderr, false); code != 0 {
+		t.Fatalf("doInit = %d, want 0: %s", code, initStderr.String())
+	}
+
+	binDir := t.TempDir()
+	stub := "#!/bin/sh\necho \"git $*: the default template must install without git\" >&2\nexit 97\n"
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if err := installInitRemoteImports(cityPath); err != nil {
+		t.Fatalf("installInitRemoteImports: %v", err)
+	}
+	lock, err := packman.ReadLockfile(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("reading packs.lock: %v", err)
+	}
+	roles, ok := lock.Packs[config.PublicGascityRolesPackSource]
+	if !ok {
+		t.Fatalf("packs.lock = %v, want the gascity/roles default rig import", lock.Packs)
+	}
+	if want := strings.TrimPrefix(config.PublicGascityPackVersion, "sha:"); roles.Commit != want {
+		t.Fatalf("roles locked at %q, want the gascity pin %q", roles.Commit, want)
+	}
+	cachePath, err := packman.RepoCachePath(config.PublicGascityRolesPackSource, roles.Commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cachePath, "gascity", "roles", "pack.toml")); err != nil {
+		t.Fatalf("roles pack not materialized from embedded content: %v", err)
+	}
 }

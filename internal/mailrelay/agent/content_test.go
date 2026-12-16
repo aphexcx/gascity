@@ -29,6 +29,8 @@ func unfitMail() []struct {
 		{"blank subject", subject(" \t "), "blank"},
 		{"subject starts with a dash", subject("-1 from me"), "dash"},
 		{"subject is an option", subject("--help"), "dash"},
+		{"subject with NUL", subject("status\x00update"), "NUL"},
+		{"body with NUL", func(m *envelope.Mail) { m.Body = "line one\x00line two" }, "NUL"},
 		{"subject over 500 bytes", subject(strings.Repeat("s", 501)), "500 bytes"},
 		{"subject over 500 bytes in fewer characters", subject(strings.Repeat("é", 251)), "500 bytes"},
 		{"subject not UTF-8", subject("caf\xe9"), "UTF-8"},

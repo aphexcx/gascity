@@ -81,6 +81,43 @@ func TestBdStoreDirHandlesNilReceiver(t *testing.T) {
 
 // --- Create ---
 
+func TestBdStoreCreateLargeDescription(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure=%t", fail), func(t *testing.T) {
+			body := strings.Repeat("x", 131071) + "\n"
+			var path string
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				for i, arg := range args {
+					if len(arg) >= 131072 {
+						t.Fatal("description exceeded the Linux per-argument limit")
+					}
+					if arg == "--body-file" && i+1 < len(args) {
+						path = args[i+1]
+					}
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != body {
+					t.Fatalf("body file: length %d, error %v", len(data), err)
+				}
+				if fi, err := os.Stat(path); err != nil || fi.Mode().Perm()&0o077 != 0 {
+					t.Fatalf("body file is not private: %v, %v", fi, err)
+				}
+				if fail {
+					return nil, errors.New("create refused")
+				}
+				return []byte(`{"id":"t-1","title":"subject","issue_type":"message"}`), nil
+			})
+			_, err := store.Create(beads.Bead{Type: "message", Title: "subject", Description: body})
+			if (err != nil) != fail {
+				t.Fatalf("create error = %v, want failure %t", err, fail)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("body file left after create: %v", err)
+			}
+		})
+	}
+}
+
 func TestBdStoreCreate(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
@@ -2728,6 +2765,40 @@ func TestBdStoreReadyKeepsDependentWhenBlockerClosedWithNoWorkOutcome(t *testing
 	}
 	if len(got) != 1 || got[0].ID != "bd-dependent" {
 		t.Fatalf("Ready() = %+v, want [bd-dependent]: a blocker closed with no gc.work_outcome must still satisfy the dependency", got)
+	}
+}
+
+// TestBdStoreReadyKeepsDependentWhenBlockerStepPassedDespiteWorkOutcomeBlocked
+// is the shape that stalled real builds: a graph.v2 step closed with the
+// control-plane result gc.outcome=pass, which dispatch advances on, while its
+// worker recorded gc.work_outcome=blocked (a plan review that found required
+// changes). Vetoing the dependent here leaves the workflow waiting on work the
+// controller never counts as demand.
+func TestBdStoreReadyKeepsDependentWhenBlockerStepPassedDespiteWorkOutcomeBlocked(t *testing.T) {
+	runner, _ := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.step_ref":"review","gc.outcome":"pass","gc.work_outcome":"blocked"}`)
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dependent" {
+		t.Fatalf("Ready() = %+v, want [bd-dependent]: a blocker whose step passed must satisfy the dependency whatever its gc.work_outcome", got)
+	}
+}
+
+// TestBdStoreReadyExcludesDependentWhenWorkBeadPassedWithWorkOutcomeBlocked
+// pins the default worker path: core mol-do-work stamps gc.outcome=pass on the
+// work bead itself (no gc.step_ref) even when the work is blocked, so the pass
+// must not release the blocked work's dependents.
+func TestBdStoreReadyExcludesDependentWhenWorkBeadPassedWithWorkOutcomeBlocked(t *testing.T) {
+	runner, _ := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.outcome":"pass","gc.work_outcome":"blocked"}`)
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: a non-step work bead closed with gc.outcome=pass and gc.work_outcome=blocked must not satisfy its dependent", got)
 	}
 }
 
