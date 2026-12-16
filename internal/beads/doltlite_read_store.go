@@ -1300,7 +1300,9 @@ func (s *DoltliteReadStore) buildDoltliteTableQuery(query ListQuery, tables dolt
 		where = append(where, "i.status = ?")
 		args = append(args, query.Status)
 	}
-	if query.Type != "" {
+	if query.EmptyType {
+		where = append(where, "i.issue_type = ''")
+	} else if query.Type != "" {
 		where = append(where, "i.issue_type = ?")
 		args = append(args, query.Type)
 	}

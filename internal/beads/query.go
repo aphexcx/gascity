@@ -97,8 +97,17 @@ func TierModeFromOpts(opts []QueryOpt) TierMode {
 // is rejected unless AllowScan is true.
 type ListQuery struct {
 	Status string
-	Type   string
-	Label  string
+	// ExactStatus tells stores that normalize multiple backend statuses onto
+	// "open" (such as NativeDoltStore) to push down a literal status equality
+	// predicate instead of widening "open" into a NOT IN exclusion list.
+	// Callers whose bead class uses literal open/closed statuses set this to
+	// enable composite (status, issue_type) index seeks.
+	ExactStatus bool
+	Type        string
+	// EmptyType restricts results to beads whose Type is empty ("").
+	// It is mutually exclusive with Type; call Validate to enforce that contract.
+	EmptyType bool
+	Label     string
 	// ExcludeLabels rejects a row carrying any of these labels.
 	ExcludeLabels []string
 	Assignee      string
@@ -186,6 +195,9 @@ type SeekBoundary struct {
 
 // Validate returns an error when the query contains contradictory selectors.
 func (q ListQuery) Validate() error {
+	if q.Type != "" && q.EmptyType {
+		return errors.New("ListQuery: Type and EmptyType are mutually exclusive")
+	}
 	if q.Assignee != "" && len(q.Assignees) > 0 {
 		return errors.New("ListQuery: Assignee and Assignees are mutually exclusive")
 	}
@@ -220,6 +232,7 @@ func readyQueryFromArgs(queries []ReadyQuery) ReadyQuery {
 func (q ListQuery) HasFilter() bool {
 	return q.Status != "" ||
 		q.Type != "" ||
+		q.EmptyType ||
 		q.Label != "" ||
 		q.Assignee != "" ||
 		len(q.Assignees) > 0 ||
@@ -260,6 +273,9 @@ func (q ListQuery) Matches(b Bead) bool {
 			return false
 		}
 	} else if !q.IncludeClosed && b.Status == "closed" {
+		return false
+	}
+	if q.EmptyType && b.Type != "" {
 		return false
 	}
 	if q.Type != "" && b.Type != q.Type {

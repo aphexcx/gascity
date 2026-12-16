@@ -81,12 +81,15 @@ func TestResolveConfiguredNamedSessionID_BoundedListCalls(t *testing.T) {
 	if len(store.listCalls) == 0 {
 		t.Fatalf("expected at least one List call")
 	}
-	if len(store.listCalls) != 1 {
-		t.Fatalf("List calls = %d, want 1 canonical lookup", len(store.listCalls))
+	if len(store.listCalls) != 2 {
+		t.Fatalf("List calls = %d, want 2 (typed + empty-type legs for canonical lookup)", len(store.listCalls))
 	}
 	for i, q := range store.listCalls {
 		if len(q.Metadata) == 0 {
 			t.Fatalf("List call #%d has no metadata filter (would scan all beads): %+v", i, q)
+		}
+		if q.Type != session.BeadType && (!q.EmptyType || q.Label != session.LabelSession) {
+			t.Fatalf("List call #%d does not narrow to typed or empty-type session records: %+v", i, q)
 		}
 	}
 }
@@ -137,12 +140,15 @@ func TestResolveConfiguredNamedSessionID_BoundedConflictListCalls(t *testing.T) 
 	if len(store.listCalls) == 0 {
 		t.Fatalf("expected at least one List call")
 	}
-	if len(store.listCalls) > 4 {
+	if len(store.listCalls) > 8 {
 		t.Fatalf("List calls = %d, want bounded small constant without duplicate session_name lookup", len(store.listCalls))
 	}
 	for i, q := range store.listCalls {
 		if len(q.Metadata) == 0 {
 			t.Fatalf("List call #%d has no metadata filter (would scan all beads): %+v", i, q)
+		}
+		if q.Type != session.BeadType && (!q.EmptyType || q.Label != session.LabelSession) {
+			t.Fatalf("List call #%d does not narrow to typed or empty-type session records: %+v", i, q)
 		}
 	}
 }
@@ -1231,5 +1237,45 @@ func TestResolveSessionIDMaterializingNamed_NilStderrDoesNotPanic(t *testing.T) 
 	}
 	if id != canonical.ID {
 		t.Fatalf("got %q, want canonical %q", id, canonical.ID)
+	}
+}
+
+func TestFindSessionNameByTemplate_RepairableFirstStableAcrossCalls(t *testing.T) {
+	store := beads.NewMemStore()
+	repairable, err := store.Create(beads.Bead{
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"template":     "frontend/worker",
+			"session_name": "custom-a",
+			"state":        "active",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create(repairable): %v", err)
+	}
+	empty := ""
+	if err := store.Update(repairable.ID, beads.UpdateOpts{Type: &empty}); err != nil {
+		t.Fatalf("Update(empty type): %v", err)
+	}
+	if _, err := store.Create(beads.Bead{
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"template":     "frontend/worker",
+			"session_name": "custom-b",
+			"state":        "asleep",
+		},
+	}); err != nil {
+		t.Fatalf("Create(typed): %v", err)
+	}
+
+	first := findSessionNameByTemplate(store, "frontend/worker")
+	second := findSessionNameByTemplate(store, "frontend/worker")
+	if first != "custom-a" {
+		t.Fatalf("first findSessionNameByTemplate(frontend/worker) = %q, want custom-a", first)
+	}
+	if second != "custom-a" {
+		t.Fatalf("second findSessionNameByTemplate(frontend/worker) = %q, want custom-a", second)
 	}
 }

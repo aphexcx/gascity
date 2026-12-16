@@ -142,6 +142,7 @@ go_test(
         "native_dolt_store_ready_projection_internal_test.go",
         "native_dolt_store_ready_statuses_test.go",
         "native_dolt_store_reconnect_test.go",
+        "native_dolt_store_session_query_test.go",
         "native_dolt_store_test.go",
         "native_dolt_store_update_retry_test.go",
         "native_list_queue_test.go",
