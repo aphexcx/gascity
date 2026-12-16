@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -331,6 +332,11 @@ func (t *Tmux) noClientAttached(session string) error {
 // cannot tell, it sends no keys and returns an error wrapping
 // runtime.ErrInputClearSkipped; it checks before every key it sends. Other
 // providers return runtime.ErrInteractionUnsupported.
+//
+// When the text it clears is a nudge's own unsubmitted paste, the paste's
+// marks and retry receipts are retired with it (see settleClearedPaste). Both
+// callers come through here: StopTurn, and the replacement input of
+// interrupt_now.
 func (t *Tmux) ClearInput(ctx context.Context, session string, restoreWindow time.Duration) error {
 	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
 		return fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", session)
@@ -358,7 +364,36 @@ func (t *Tmux) ClearInput(ctx context.Context, session string, restoreWindow tim
 			return fmt.Errorf("reading input box: %w", err)
 		}
 		if ok && !in.empty() {
-			return t.emptyInput(target, in, mayType)
+			// The text about to be deleted may be a nudge's own paste that
+			// was never submitted, with a retry receipt waiting for its owner
+			// (a queued nudge pasted into a busy pane). The clear below knows
+			// nothing of that receipt, and the owner's retry would read the
+			// emptied line as an Enter that took and acknowledge a message
+			// that was erased. So the paste is read before the clear and
+			// retired after it, the way an interrupt that discards the input
+			// line retires it (resetPaneInput): the retry then delivers the
+			// message.
+			paste, owned, snapErr := t.snapshotOwnedPaste(session, target)
+			if snapErr != nil {
+				return fmt.Errorf("reading the input box's paste marks before clearing it: %w", snapErr)
+			}
+			// keysSent says the clear typed into the input box. A clear that
+			// a client's attachment stopped before its first key left the
+			// paste as it was, marks included.
+			keysSent := false
+			clearErr := t.emptyInput(target, in, func() error {
+				if err := mayType(); err != nil {
+					return err
+				}
+				keysSent = true
+				return nil
+			})
+			if owned && keysSent {
+				if err := t.settleClearedPaste(session, paste); err != nil {
+					return errors.Join(clearErr, fmt.Errorf("retiring the cleared paste's retry receipt: %w", err))
+				}
+			}
+			return clearErr
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {

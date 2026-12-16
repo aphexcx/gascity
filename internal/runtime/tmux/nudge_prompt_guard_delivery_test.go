@@ -11,7 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // The looks for a permission prompt (#2892) inside the delivery every live
@@ -2271,6 +2273,136 @@ func checkStartupLookRefusalIsRetriedAndNeverFailsTheStart(t *testing.T) {
 			callsByMethod(t, ops, "recordUnconfirmedNudge", 1)
 			if pane.pasted || len(pane.keys) != 0 || pane.enters != 0 {
 				t.Fatalf("pasted=%t keys=%q enters=%d, want nothing typed into the prompt", pane.pasted, pane.keys, pane.enters)
+			}
+		})
+	})
+}
+
+// runningPaneProvider is the tmux provider on a test's fake pane, with the
+// liveness probe answered as running: the probe reads a session cache that no
+// fake pane backs.
+type runningPaneProvider struct{ *Provider }
+
+func (runningPaneProvider) IsRunning(string) bool { return true }
+
+// newClearablePane is a keyRecordingPane on which the verified clear of the
+// input box works as on Claude Code: the box is framed by full-width rules, so
+// the clear can read it, Ctrl-U Ctrl-K deletes its text, and the clear's probe
+// for an attached client is answered. clears counts the presses.
+func newClearablePane(t *testing.T) (tm *Tmux, pane *keyRecordingPane, clears *int) {
+	t.Helper()
+	tm, pane = newKeyRecordingPane(t)
+	clears = new(int)
+	tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+		if slices.Contains(args, "send-keys") && args[len(args)-1] == "C-k" {
+			*clears++
+			pane.draft = ""
+		}
+		if slices.Contains(args, "display-message") && args[len(args)-1] == "#{session_name}|#{session_attached}" {
+			// The clear's probe for an attached client.
+			if pane.attached {
+				return t.Name() + "|1", nil
+			}
+			return t.Name() + "|0", nil
+		}
+		out, err := pane.exec(args)
+		return strings.ReplaceAll(out, "────", strings.Repeat("─", 40)), err
+	}}
+	return tm, pane, clears
+}
+
+// Stopping a turn clears Claude Code's input box, because Claude puts an
+// interrupted prompt back into it. The box can also hold a queued nudge's
+// paste that was never submitted, with a retry receipt waiting for the
+// nudge's owner. The clear deletes that paste, and it must retire the receipt
+// with it: left in place, the owner's retry reads the emptied line as an Enter
+// that took and acknowledges a message that was erased.
+//
+// The test goes through Manager.StopTurn, the provider's real interrupt and
+// its real verified clear. Ctrl-C stops the turn and keeps the draft (so the
+// interrupt leaves the receipt alone), the clear removes the draft, and the
+// retry under the original delivery identity delivers the nudge: pasted once
+// and submitted once.
+func checkClearRetiresAQueuedNudgesPaste(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// clear runs the clear the way one of its two callers does.
+		clear func(t *testing.T, tm *Tmux)
+	}{
+		{"Manager.StopTurn", func(t *testing.T, tm *Tmux) {
+			store := beads.NewMemStore()
+			b, err := store.Create(beads.Bead{Type: "session", Metadata: map[string]string{
+				"session_name": t.Name(), "state": string(session.StateActive), "provider": "claude",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := session.NewManagerWithOptions(store, runningPaneProvider{&Provider{tm: tm}}).StopTurn(b.ID); err != nil {
+				t.Fatalf("StopTurn: %v", err)
+			}
+		}},
+		// The replacement input of interrupt_now interrupts and then clears
+		// through the same two provider calls.
+		{"the provider's interrupt and clear, as interrupt_now runs them", func(t *testing.T, tm *Tmux) {
+			sp := &Provider{tm: tm}
+			if err := sp.Interrupt(t.Name()); err != nil {
+				t.Fatalf("Interrupt: %v", err)
+			}
+			if err := sp.ClearInput(context.Background(), t.Name(), 2*time.Second); err != nil {
+				t.Fatalf("ClearInput: %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const owner = "queued-delivery"
+				tm, pane, clears := newClearablePane(t)
+				stageRetainedPaste(t, tm, pane, guardedNudgeMessage, owner)
+				if pane.options[retainedNudgeOption(owner)] == "" {
+					t.Fatal("no retry receipt staged")
+				}
+				pane.busy, pane.keepOnInterrupt = true, true
+
+				tc.clear(t, tm)
+				if pane.busy || *clears == 0 || pane.draft != "" {
+					t.Fatalf("after the stop: busy=%t clears=%d draft=%q, want the turn stopped and the input box cleared", pane.busy, *clears, pane.draft)
+				}
+				if len(pane.submitted) != 0 {
+					t.Fatalf("the stop submitted %q", pane.submitted)
+				}
+
+				// The owner's retry, under the original delivery identity.
+				pane.pasted, pane.enters, pane.keys = false, 0, nil
+				d, err := tm.deliverNudge(t.Name(), guardedNudgeMessage, owner, pane.paste(), tm.pendingPromptRecheck(t.Name()))
+				if !slices.Equal(pane.submitted, []string{guardedNudgeMessage}) || !pane.pasted {
+					t.Fatalf("retry after the clear: delivery = %+v, %v, pasted=%t submitted=%q, want the erased nudge delivered once (not acknowledged unsent)",
+						d, err, pane.pasted, pane.submitted)
+				}
+				if err != nil || d.Submit != runtime.NudgeSubmitConfirmed {
+					t.Fatalf("retry after the clear: delivery = %+v, %v, want a confirmed submit", d, err)
+				}
+			})
+		})
+	}
+
+	// A clear that a client's attachment stops before its first key leaves
+	// the paste and its receipt as they were.
+	t.Run("a clear that types nothing keeps the receipt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const owner = "queued-delivery"
+			tm, pane, clears := newClearablePane(t)
+			stageRetainedPaste(t, tm, pane, guardedNudgeMessage, owner)
+			receipt := pane.options[retainedNudgeOption(owner)]
+			payload := pane.options[nudgeDraftPayloadOption]
+			pane.attached = true
+
+			err := (&Provider{tm: tm}).ClearInput(context.Background(), t.Name(), 2*time.Second)
+			if !errors.Is(err, runtime.ErrInputClearSkipped) {
+				t.Fatalf("ClearInput with a client attached = %v, want runtime.ErrInputClearSkipped", err)
+			}
+			if *clears != 0 || pane.draft != guardedNudgeMessage ||
+				pane.options[retainedNudgeOption(owner)] != receipt || pane.options[nudgeDraftPayloadOption] != payload {
+				t.Fatalf("clears=%d draft=%q marks=%v, want nothing typed and the paste's marks kept", *clears, pane.draft, pane.options)
 			}
 		})
 	})

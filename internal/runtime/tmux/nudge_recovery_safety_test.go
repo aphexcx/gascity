@@ -232,6 +232,7 @@ func TestNudgeRecoveryInlineAndPending(t *testing.T) {
 	t.Run("recover retained paste before next delivery", checkRetainedPasteTiming)
 	t.Run("recheck retained input", checkRetainedPasteInput)
 	t.Run("pane reset", checkRetainedPasteReset)
+	t.Run("verified clear of the input box", checkClearRetiresAQueuedNudgesPaste)
 	t.Run("observed boxed indentation survives recovery reads", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			tm, pane := newRecoveryPane(t)

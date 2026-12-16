@@ -38,62 +38,129 @@ func resetNudgePayload(digest, id string) string {
 	return "reset:" + digest + ":" + runtime.NudgePayloadDigest(id)
 }
 
-// resetPaneInput snapshots the composer and runs the reset in one tmux command
-// list. An already empty line could mean a late Enter won the race. Only retire
-// a retained paste that was still visible when the reset discarded the line.
-func (t *Tmux) resetPaneInput(target string, action ...string) error {
-	pane := exactPaneTarget(target)
-	format := fmt.Sprintf("#{pane_id}\t#{%s}\t#{%s}\t#{%s}", nudgeDraftGenerationOption, nudgeDraftShapeOption, nudgeDraftIdentityOption)
-	args := []string{
-		"capture-pane", "-p", "-e", "-J", "-t", pane, "-S", fmt.Sprintf("-%d", promptObservationLines), ";",
-		"display-message", "-p", "-t", pane, format, ";",
-	}
-	out, err := t.run(append(args, action...)...)
-	if err != nil {
-		return err
-	}
+// ownedPaste is a nudge's paste as one tmux command list showed it: still in
+// the input line, with the marks that make it the nudge's own.
+type ownedPaste struct {
+	pane, generation, shape, digest, id string
+	// draft is the paste's text as the input line showed it.
+	draft string
+}
+
+// readOwnedPaste reads the snapshot a command list printed: a capture of the
+// pane, then one line with the pane's id and the paste's generation, shape and
+// retry identity. It reports false when the input line does not show a paste
+// those marks prove to be a nudge's own. prefix resolves the pane's prompt
+// prefix; it is asked only once the marks name a paste.
+func readOwnedPaste(out string, prefix func() string) (ownedPaste, bool) {
 	last := strings.LastIndexByte(out, '\n')
 	if last < 0 {
-		return nil
+		return ownedPaste{}, false
 	}
 	fields := strings.SplitN(out[last+1:], "\t", 4)
 	if len(fields) != 4 || fields[1] == "" {
-		return nil
+		return ownedPaste{}, false
 	}
 	pane, generation, shape := fields[0], fields[1], fields[2]
 	digest, id, ok := strings.Cut(fields[3], ":")
 	if !ok || strings.HasSuffix(shape, ":") {
-		return nil
+		return ownedPaste{}, false
 	}
-	prefix := t.resolveIdlePromptPrefix(target)
-	line := readNudgeComposer(out[:last], prefix, true)
+	line := readNudgeComposer(out[:last], prefix(), true)
 	if _, owned := ownedPasteShape(digest, shape, line.draft); !line.observed || line.draft == "" || !owned {
+		return ownedPaste{}, false
+	}
+	return ownedPaste{pane: pane, generation: generation, shape: shape, digest: digest, id: id, draft: line.draft}, true
+}
+
+// ownedPasteSnapshotArgs is the head of a tmux command list that prints what
+// readOwnedPaste reads. Commands appended after it run in the same list, so
+// nothing can change the input line between the snapshot and those commands.
+func ownedPasteSnapshotArgs(pane string) []string {
+	format := fmt.Sprintf("#{pane_id}\t#{%s}\t#{%s}\t#{%s}", nudgeDraftGenerationOption, nudgeDraftShapeOption, nudgeDraftIdentityOption)
+	return []string{
+		"capture-pane", "-p", "-e", "-J", "-t", pane, "-S", fmt.Sprintf("-%d", promptObservationLines), ";",
+		"display-message", "-p", "-t", pane, format, ";",
+	}
+}
+
+// retireDiscardedPaste records that the input line holding paste was discarded
+// without a submit: the paste's mark becomes a reset, and its retry receipts
+// are cleared, so its owner's retry delivers the message instead of reading
+// the emptied line as an Enter that took.
+//
+// A newer paste, attachment or completed recovery must win. The reset
+// value cannot authorize Enter, but tells an in-flight recheck to retry.
+func (t *Tmux) retireDiscardedPaste(paste ownedPaste) error {
+	pane, digest, id := paste.pane, paste.digest, paste.id
+	retained, recovered := retainedNudgeOption(id), recoveredNudgeOption(id)
+	condition := fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{||:#{==:#{%s},},#{==:#{%s},pending:%s}}}}}",
+		nudgeDraftGenerationOption, paste.generation, nudgeDraftPayloadOption, digest, retained, paste.shape, recovered, recovered, digest)
+	set := func(option, value string) string {
+		return shellquote.Join([]string{"set-option", "-p", "-t", pane, option, value})
+	}
+	_, err := t.run("if-shell", "-F", "-t", pane, condition,
+		set(nudgeDraftPayloadOption, resetNudgePayload(digest, id))+" ; "+set(retained, "")+" ; "+set(recovered, ""))
+	return err
+}
+
+// resetPaneInput snapshots the composer and runs the reset in one tmux command
+// list. An already empty line could mean a late Enter won the race. Only retire
+// a retained paste that was still visible when the reset discarded the line.
+func (t *Tmux) resetPaneInput(target string, action ...string) error {
+	out, err := t.run(append(ownedPasteSnapshotArgs(exactPaneTarget(target)), action...)...)
+	if err != nil {
+		return err
+	}
+	var prefix string
+	paste, ok := readOwnedPaste(out, func() string {
+		prefix = t.resolveIdlePromptPrefix(target)
+		return prefix
+	})
+	if !ok {
 		return nil
 	}
 	// Ctrl-C can stop a turn without clearing the composer. Read the same
 	// pane after the key and leave the original retry proof intact only for
 	// the unchanged rendering. A respawn cannot preserve the input line.
 	if len(action) > 0 && action[0] == "send-keys" {
-		content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", pane, "-S", fmt.Sprintf("-%d", promptObservationLines))
+		content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", paste.pane, "-S", fmt.Sprintf("-%d", promptObservationLines))
 		if err != nil {
 			return fmt.Errorf("checking draft after interrupt: %w", err)
 		}
-		if after := readNudgeComposer(content, prefix, true); after.observed && after.draft == line.draft {
+		if after := readNudgeComposer(content, prefix, true); after.observed && after.draft == paste.draft {
 			return nil
 		}
 	}
+	return t.retireDiscardedPaste(paste)
+}
 
-	// A newer paste, attachment or completed recovery must win. The reset
-	// value cannot authorize Enter, but tells an in-flight recheck to retry.
-	retained, recovered := retainedNudgeOption(id), recoveredNudgeOption(id)
-	condition := fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{||:#{==:#{%s},},#{==:#{%s},pending:%s}}}}}",
-		nudgeDraftGenerationOption, generation, nudgeDraftPayloadOption, digest, retained, shape, recovered, recovered, digest)
-	set := func(option, value string) string {
-		return shellquote.Join([]string{"set-option", "-p", "-t", pane, option, value})
+// snapshotOwnedPaste reads, in one tmux command list, whether target's input
+// line holds a nudge's own paste, before a clear of the input line (ClearInput)
+// deletes it. session names the session the prompt prefix is resolved for.
+func (t *Tmux) snapshotOwnedPaste(session, target string) (ownedPaste, bool, error) {
+	args := ownedPasteSnapshotArgs(exactPaneTarget(target))
+	out, err := t.run(args[:len(args)-1]...)
+	if err != nil {
+		return ownedPaste{}, false, err
 	}
-	_, err = t.run("if-shell", "-F", "-t", pane, condition,
-		set(nudgeDraftPayloadOption, resetNudgePayload(digest, id))+" ; "+set(retained, "")+" ; "+set(recovered, ""))
-	return err
+	paste, ok := readOwnedPaste(out, func() string { return t.resolveIdlePromptPrefix(session) })
+	return paste, ok, nil
+}
+
+// settleClearedPaste runs after a clear of the input line sent keys that may
+// have deleted paste. The paste keeps its marks only when the line is read and
+// still shows it unchanged. Otherwise the paste is retired like one an
+// interrupt discarded: a clear that removed it, or any part of it, or left a
+// line that cannot be read, must not leave a retry receipt that reads the
+// emptied line as a submit that took.
+func (t *Tmux) settleClearedPaste(session string, paste ownedPaste) error {
+	content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", paste.pane, "-S", fmt.Sprintf("-%d", promptObservationLines))
+	if err == nil {
+		if after := readNudgeComposer(content, t.resolveIdlePromptPrefix(session), true); after.observed && after.draft == paste.draft {
+			return nil
+		}
+	}
+	return errors.Join(err, t.retireDiscardedPaste(paste))
 }
 
 // ReleaseNudgeReservation retires only the named caller's reservation. It never
