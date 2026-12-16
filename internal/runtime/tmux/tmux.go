@@ -2860,9 +2860,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
 		target = agentPane
 	}
-	if status, err := t.recoveredNudgeStatus(session, target, deliveryID); err != nil {
+	status, err := t.recoveredNudgeStatus(session, target, deliveryID)
+	if err != nil {
 		return runtime.NudgeDelivery{}, err
-	} else if status != "" {
+	} else if status != "" && status != runtime.NudgeSubmitNotSubmitted {
 		return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: status}, nil
 	}
 	heldDraft, heldState := "", "unowned_draft"
@@ -2911,7 +2912,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		if guardOwnedDraft && !submitted && delivery.Submit != runtime.NudgeSubmitOwnershipLost {
 			stored, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftPayloadOption)
 			digest := runtime.NudgePayloadDigest(message)
-			if ownershipLost || err != nil || (strings.TrimSpace(stored) != digest && strings.TrimSpace(stored) != "pending:"+digest && strings.TrimSpace(stored) != "attached:"+digest) {
+			stored = strings.TrimSpace(stored)
+			if err == nil && stored == resetNudgePayload(digest, deliveryID) {
+				delivery.Submit = runtime.NudgeSubmitNotSubmitted
+			} else if ownershipLost || err != nil || (stored != digest && stored != "pending:"+digest && stored != "attached:"+digest) {
 				log.Printf("tmux nudge: cannot retain draft ownership for %q: %v", target, err)
 				delivery.Submit = runtime.NudgeSubmitOwnershipLost
 				deliveryErr = nil
@@ -3083,6 +3087,17 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 		}
 		if draft == "" {
+			if status == runtime.NudgeSubmitNotSubmitted {
+				// The pending receipt just showed this owner's intact paste.
+				// Only an observed reset can rule out a late Enter between reads.
+				stored, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftPayloadOption)
+				if err != nil {
+					return runtime.NudgeDelivery{}, fmt.Errorf("checking for a reset during nudge retry: %w", err)
+				}
+				if strings.TrimSpace(stored) != resetNudgePayload(runtime.NudgePayloadDigest(message), deliveryID) {
+					return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitUnverified}, nil
+				}
+			}
 			if waitForRender {
 				if held, err := t.holdForUnseenNudgePaste(target, time.Now()); err != nil {
 					return runtime.NudgeDelivery{Held: held}, err
@@ -3379,8 +3394,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// error comes from the one translation (unconfirmedSubmitError).
 		if waitForRender && renderingRecorded {
 			recordedDraft := rendering.draft
-			stillInLine := func() bool {
-				return !ownershipLost && t.nudgeDraftStillInLine(target, message, prefix, &rendering, requireDetached)
+			observe := func() nudgeSubmitProof {
+				if ownershipLost {
+					return nudgeSubmitLeftLine
+				}
+				return t.observeNudgeSubmit(target, message, prefix, &rendering, requireDetached)
 			}
 			resend := func() error {
 				if rendering.draft != recordedDraft {
@@ -3388,8 +3406,35 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				}
 				return sendSubmit()
 			}
-			if proveNudgeSubmit(resend, wake, stillInLine, time.Sleep) == nudgeSubmitStillInLine {
+			proof := proveNudgeSubmit(resend, wake, observe, time.Sleep)
+			// A busy transition can be a redraw that temporarily hides the
+			// composer. Only a retry owner can use a retained receipt to
+			// resolve that ambiguity without risking another paste.
+			recheckBusy := submitted && deliveryID != "" && proof == nudgeSubmitUnreadable
+			if proof == nudgeSubmitStillInLine || recheckBusy {
 				submitted = false
+				if !t.cfg.DisableOpaquePasteRecovery && !ownershipLost && rendering.draft == recordedDraft {
+					status, retryErr := t.retryRetainedPaste(session, target, message, deliveryID, recordedDraft, prefix)
+					if retryErr != nil {
+						log.Printf("tmux nudge: rechecking retained paste for %q: %v", target, retryErr)
+					}
+					switch status {
+					case runtime.NudgeSubmitNotSubmitted:
+						proof = nudgeSubmitStillInLine
+					case runtime.NudgeSubmitUnconfirmed:
+						if proof == nudgeSubmitUnreadable {
+							return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: status}, nil
+						}
+					case runtime.NudgeSubmitConfirmed, runtime.NudgeSubmitUnverified:
+						submitted = status == runtime.NudgeSubmitConfirmed
+						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: status}, nil
+					}
+				}
+				if proof == nudgeSubmitUnreadable {
+					// Without a retained receipt, retrying after a late Enter
+					// could paste the same reminder a second time.
+					return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitOwnershipLost}, nil
+				}
 				log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the paste is still in the input line after submit verification", target, runtime.NudgePayloadDigest(message))
 				var recordErr error
 				if rendering.draft != recordedDraft {
@@ -5461,8 +5506,7 @@ func (t *Tmux) SetMailClickBinding(_ string) error {
 // This is used for "hot reload" of agent sessions - instantly restart in place.
 // The pane parameter should be a pane ID (e.g., "%0") or session:window.pane format.
 func (t *Tmux) RespawnPane(pane, command string) error {
-	_, err := t.run("respawn-pane", "-k", "-t", exactPaneTarget(pane), t.wrapPaneCommand(command))
-	return err
+	return t.RespawnPaneWithWorkDir(pane, "", command)
 }
 
 // RespawnPaneWithWorkDir kills all processes in a pane and starts a new command
@@ -5474,8 +5518,7 @@ func (t *Tmux) RespawnPaneWithWorkDir(pane, workDir, command string) error {
 		args = append(args, "-c", workDir)
 	}
 	args = append(args, t.wrapPaneCommand(command))
-	_, err := t.run(args...)
-	return err
+	return t.resetPaneInput(pane, args...)
 }
 
 // ClearHistory clears the scrollback history buffer for a pane.

@@ -71,3 +71,32 @@ func TestListFromInfosMatchesListFullFromBeads(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterInfosAliasFilter(t *testing.T) {
+	infos := []Info{
+		infoFromPersistedBead(beads.Bead{
+			ID: "s1", Type: BeadType, Status: "open", Labels: []string{LabelSession},
+			Metadata: map[string]string{"state": "active", "template": "mayor", "alias": "mayor", "session_name": "s-mayor"},
+		}),
+		infoFromPersistedBead(beads.Bead{
+			ID: "s2", Type: BeadType, Status: "open", Labels: []string{LabelSession},
+			Metadata: map[string]string{"state": "active", "template": "worker", "alias": "worker-1", "session_name": "s-worker-1"},
+		}),
+		infoFromPersistedBead(beads.Bead{
+			ID: "s3", Type: BeadType, Status: "closed", Labels: []string{LabelSession},
+			Metadata: map[string]string{"state": "active", "template": "mayor", "alias": "mayor", "session_name": "s-mayor-old"},
+		}),
+	}
+
+	got := FilterInfos(infos, "active", "", "mayor")
+	if len(got) != 1 || got[0].ID != "s1" {
+		t.Fatalf("FilterInfos(active, '', mayor) = %+v, want [s1]", got)
+	}
+	if got[0].State != StateActive {
+		t.Fatalf("FilterInfos must preserve persisted state without runtime overlay: got %q", got[0].State)
+	}
+	gotEmpty := FilterInfos(infos, "active", "", "missing")
+	if len(gotEmpty) != 0 {
+		t.Fatalf("FilterInfos(active, '', missing) = %+v, want empty", gotEmpty)
+	}
+}

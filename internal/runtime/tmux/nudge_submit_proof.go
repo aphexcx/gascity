@@ -38,59 +38,56 @@ var errNudgeRenderingUnrecognized = errors.New("pasted composer does not match t
 type nudgeSubmitProof int
 
 const (
-	// nudgeSubmitLeftLine: the nudge's own paste is no longer read in the
-	// input line. The line emptied, changed, or could not be read.
+	// The line emptied, changed, or is no longer ours to inspect.
 	nudgeSubmitLeftLine nudgeSubmitProof = iota
-	// nudgeSubmitStillInLine: the nudge's own paste was read unchanged in the
-	// input line after a second submit.
+	// The same owned paste is still visible.
 	nudgeSubmitStillInLine
+	// A failed capture or a redraw hid the composer. Neither a second
+	// Enter nor an acknowledgement is justified by this observation.
+	nudgeSubmitUnreadable
 )
 
 // proveNudgeSubmit reads the input line after the submit instead of trusting
-// the keypress. While stillInLine reports the nudge's own unchanged paste, it
+// the keypress. While observe reports the nudge's own unchanged paste, it
 // waits out one bounded round, sends the submit once more, and waits out a
 // second round. A paste that outlives both is not submitted.
 //
 // The second submit is safe to send for the same reason it is needed: the
 // paste is still in the line, so the first submit did not take, and a submit
-// that reaches an emptied line is a no-op. stillInLine must report false for
-// anything but the unchanged paste, so text another hand added after the
-// paste is never submitted from here.
+// that reaches an emptied line is a no-op. An unreadable composer goes
+// directly to the guarded recovery path without a proof Enter.
 //
 // All side effects are injected so the decision logic is unit-testable without
 // a live tmux server.
-func proveNudgeSubmit(sendSubmit func() error, wake func(), stillInLine func() bool, sleep func(time.Duration)) nudgeSubmitProof {
-	leftWithinBound := func() bool {
+func proveNudgeSubmit(sendSubmit func() error, wake func(), observe func() nudgeSubmitProof, sleep func(time.Duration)) nudgeSubmitProof {
+	watch := func() nudgeSubmitProof {
 		for poll := 0; poll < submitProofPolls; poll++ {
 			if poll > 0 {
 				sleep(submitProofPollInterval)
 			}
-			if !stillInLine() {
-				return true
+			if proof := observe(); proof != nudgeSubmitStillInLine {
+				return proof
 			}
 		}
-		return false
+		return nudgeSubmitStillInLine
 	}
-	if leftWithinBound() {
-		return nudgeSubmitLeftLine
+	if proof := watch(); proof != nudgeSubmitStillInLine {
+		return proof
 	}
 	if err := sendSubmit(); err != nil {
 		return nudgeSubmitStillInLine
 	}
 	wake()
-	if leftWithinBound() {
-		return nudgeSubmitLeftLine
-	}
-	return nudgeSubmitStillInLine
+	return watch()
 }
 
-// nudgeDraftStillInLine checks ownership and captures the composer in one
+// observeNudgeSubmit checks ownership and captures the composer in one
 // tmux command. It reports whether the recorded paste is still visible and
 // updates rendering when the same inline paste reflows. The caller uses
 // that change to suppress a proof Enter and retain the new recovery shape.
-func (t *Tmux) nudgeDraftStillInLine(target, message, prefix string, rendering *nudgeRendering, requireDetached bool) bool {
+func (t *Tmux) observeNudgeSubmit(target, message, prefix string, rendering *nudgeRendering, requireDetached bool) nudgeSubmitProof {
 	if rendering.draft == "" {
-		return false
+		return nudgeSubmitLeftLine
 	}
 	content, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target),
 		nudgeDraftDigestCondition(runtime.NudgePayloadDigest(message), requireDetached),
@@ -98,31 +95,34 @@ func (t *Tmux) nudgeDraftStillInLine(target, message, prefix string, rendering *
 		"display-message -p draft-ownership-changed")
 	if err != nil {
 		log.Printf("tmux nudge: cannot read the input line of %q after the submit: %v", target, err)
-		return false
+		return nudgeSubmitUnreadable
 	}
 	if strings.TrimSpace(content) == "draft-ownership-changed" {
-		return false
+		return nudgeSubmitLeftLine
 	}
 	reading := readNudgeComposer(content, prefix, true)
-	if !reading.observed || reading.draft == "" {
-		return false
+	if !reading.observed {
+		return nudgeSubmitUnreadable
+	}
+	if reading.draft == "" {
+		return nudgeSubmitLeftLine
 	}
 	if reading.draft == rendering.draft {
-		return true
+		return nudgeSubmitStillInLine
 	}
 	// A resize can move an inline paste into or out of a clipped viewport.
 	// A changed rendering is evidence of retained input, never authority
 	// for another Enter. Collapsed placeholders keep their original proof.
 	if claudeCollapsedPaste.MatchString(rendering.draft) {
-		return false
+		return nudgeSubmitLeftLine
 	}
 	clipped, err := t.matchPastedComposer(context.Background(), target, reading, message, prefix, true)
 	if err != nil {
 		if !errors.Is(err, errNudgeRenderingUnrecognized) {
 			log.Printf("tmux nudge: cannot recheck the viewport of %q after the submit: %v", target, err)
 		}
-		return false
+		return nudgeSubmitLeftLine
 	}
 	*rendering = nudgeRendering{draft: reading.draft, clipped: clipped}
-	return true
+	return nudgeSubmitStillInLine
 }

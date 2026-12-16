@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,13 @@ var (
 	liveEnv   *helpers.Env
 	liveSetup providerSetup
 )
+
+// antigravityTokenFiles are the sign-in files a source home may hold under
+// .gemini/antigravity-cli: agy 1.5.30 signs in to the unified file, older agy
+// to the other. A staged home is signed in when either one landed. The
+// antigravity-oauth-token-unified-session file agy writes beside the unified
+// file is not a token and is not staged.
+var antigravityTokenFiles = []string{"antigravity-oauth-token-unified", "antigravity-oauth-token"}
 
 const (
 	defaultOpenCodeGeminiModel = "google/gemini-2.5-flash"
@@ -347,7 +355,7 @@ func stageAntigravityHomeSource(sourceHome, gcHome string) error {
 	}
 	srcCLI := filepath.Join(sourceHome, ".gemini", "antigravity-cli")
 	dstCLI := filepath.Join(gcHome, ".gemini", "antigravity-cli")
-	for _, name := range []string{"antigravity-oauth-token", "settings.json", "installation_id", "keybindings.json"} {
+	for _, name := range slices.Concat(antigravityTokenFiles, []string{"settings.json", "installation_id", "keybindings.json"}) {
 		if err := copyFileIfExists(filepath.Join(srcCLI, name), filepath.Join(dstCLI, name), 0o600); err != nil {
 			return err
 		}
@@ -365,10 +373,14 @@ func stageAntigravityHomeSource(sourceHome, gcHome string) error {
 	if err := os.MkdirAll(filepath.Join(dstCLI, "brain"), 0o755); err != nil {
 		return err
 	}
-	if !fileExists(filepath.Join(dstCLI, "antigravity-oauth-token")) {
-		return fmt.Errorf("missing %s", filepath.Join(srcCLI, "antigravity-oauth-token"))
+	missing := make([]string, 0, len(antigravityTokenFiles))
+	for _, name := range antigravityTokenFiles {
+		if fileExists(filepath.Join(dstCLI, name)) {
+			return nil
+		}
+		missing = append(missing, filepath.Join(srcCLI, name))
 	}
-	return nil
+	return fmt.Errorf("missing %s", strings.Join(missing, " and "))
 }
 
 func stageAntigravityOnboarding(srcCLI, gcHome string) error {

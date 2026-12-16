@@ -41,9 +41,12 @@ func TestProveNudgeSubmit(t *testing.T) {
 			got := proveNudgeSubmit(
 				func() error { sends++; return tc.sendErr },
 				func() { wakes++ },
-				func() bool {
+				func() nudgeSubmitProof {
 					reads++
-					return tc.sittingReads == forever || reads <= tc.sittingReads
+					if tc.sittingReads == forever || reads <= tc.sittingReads {
+						return nudgeSubmitStillInLine
+					}
+					return nudgeSubmitLeftLine
 				},
 				func(d time.Duration) { slept += d },
 			)
@@ -102,7 +105,7 @@ func TestNudgeRunningTurnProvesTheSubmit(t *testing.T) {
 			if p.options[nudgeDraftPayloadOption] != runtime.NudgePayloadDigest(message) {
 				t.Fatalf("a paste left in the line lost its ownership mark: %v", p.options)
 			}
-			if elapsed := time.Since(start); elapsed > 5*time.Second {
+			if elapsed := time.Since(start); elapsed > 5*time.Second+submitDraftRecoveryBackoff {
 				t.Fatalf("the proof took %s", elapsed)
 			}
 		})
@@ -129,8 +132,8 @@ func TestNudgeRunningTurnProvesTheSubmit(t *testing.T) {
 	})
 }
 
-// An idle pane gets the watched submits first; a paste that survives them and
-// one more submit is not submitted, and the caller is told so.
+// An idle pane gets the watched submits, the proof Enter, and one detached
+// retry. A paste that survives all three stages is reported to the caller.
 func TestNudgeIdlePanePasteLeftInLineFailsLoudly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tm, p := newRecoveryPane(t)
@@ -141,7 +144,7 @@ func TestNudgeIdlePanePasteLeftInLineFailsLoudly(t *testing.T) {
 		if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted {
 			t.Fatalf("delivery=%+v err=%v", d, err)
 		}
-		if p.enters != submitEnterMaxSends+1 || p.draft != placeholder {
+		if p.enters != submitEnterMaxSends+2 || p.draft != placeholder {
 			t.Fatalf("Enters=%d draft=%q", p.enters, p.draft)
 		}
 		// Callers without an evidence channel get an error, and it is still

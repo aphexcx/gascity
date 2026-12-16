@@ -42,7 +42,7 @@ func TestNudgeSubmitsItsOwnLonePlaceholderWhateverItsLineCount(t *testing.T) {
 			tm, p := newRecoveryPane(t)
 			p.loseEnter = true
 			d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "owner", p.paste(placeholder))
-			if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted || p.enters != submitEnterMaxSends+1 || p.draft != placeholder {
+			if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted || p.enters != submitEnterMaxSends+2 || p.draft != placeholder {
 				t.Fatalf("lost Enter: delivery=%+v err=%v Enters=%d draft=%q", d, err, p.enters, p.draft)
 			}
 			p.loseEnter = false

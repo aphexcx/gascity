@@ -136,7 +136,9 @@ folders that exist under the home, then the platform's package-manager
 folders. To add folders to that walk, set `GC_PROVIDER_PROBE_PATH` in the
 environment of the gc process (the supervisor, or the `gc` command) to a list
 in the platform's `PATH` form. Only absolute folders count; empty and
-relative entries and repeats are dropped. The named folders come after the
+relative entries and repeats are dropped, and so is an entry holding a `..`
+element, because after a linked folder the file system can resolve that `..`
+to another folder than the entry reads as. The named folders come after the
 fixed list, so a program the fixed list finds is never replaced by one in a
 named folder. The Claude and GitHub checks run their program with the same
 list as its `PATH`, named folders last. The ZCode check runs the `node` it
@@ -145,12 +147,18 @@ finds (or `ZCODE_NODE_BIN`) with the gc process's own environment, so that
 the fixed list alone.
 
 A session starts a provider's program from the gc process's `PATH`, not
-from this walk. So when the variable adds a folder to the walk, `gc init`
-run from its wizard or with a provider flag, and without
+from this walk. So when the variable names any absolute folder, even one
+the fixed list already walks or one the walk drops for holding `..`,
+`gc init` run from its wizard or with a provider flag, and without
 `--skip-provider-readiness`, also looks each ready provider up on `PATH`,
 as its finish does, and refuses one it cannot find there before it writes
-the city. `gc init --file` and `--from` write the city first, and only
-their finish does that lookup, after.
+the city. When the variable holds an entry the walk drops for `..`,
+readiness may miss a program that entry names, so `gc init` refuses a
+target that is already initialized as such before it checks readiness; a
+target holding a whole city resumes instead, and an interactive wizard that
+finds no configured coding agent stops before either. `gc init --file` and
+`--from` write the city first, and only their finish does that lookup,
+after.
 
 ## External-conversation bindings
 

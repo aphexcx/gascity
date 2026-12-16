@@ -2,8 +2,10 @@ package herdr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -155,6 +157,51 @@ func TestRunPreStartPassesEnv(t *testing.T) {
 	}
 	if string(got) != "sentinel" {
 		t.Errorf("GC_TEST_TOKEN = %q, want %q", got, "sentinel")
+	}
+}
+
+func TestRunPreStartPending(t *testing.T) {
+	for _, code := range []int{1, 74, 75, 76} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			p := newTestProvider(t, 10*time.Second)
+			dir := t.TempDir()
+			cfg := runtime.Config{
+				Env:      map[string]string{"GC_DIR": dir},
+				PreStart: []string{fmt.Sprintf("exit %d", code), "touch unexpected"},
+			}
+			err := p.runPreStart(t.Context(), cfg)
+			if err == nil || errors.Is(err, runtime.ErrPreStartPending) != (code == 75) {
+				t.Fatalf("exit %d: pre_start = %v", code, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "unexpected")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("command after failure: stat = %v", err)
+			}
+			if code == 75 {
+				err = p.runSetupCommand(t.Context(), cfg.PreStart[0], cfg.Env)
+				if err == nil || errors.Is(err, runtime.ErrPreStartPending) {
+					t.Fatalf("ordinary setup exit 75 = %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRunPreStartDeadlineIsNeverPending(t *testing.T) {
+	for _, trap := range []bool{false, true} {
+		cmd := "sleep 30"
+		if trap {
+			cmd = "trap 'exit 75' INT TERM; " + cmd
+		}
+		p := newTestProvider(t, time.Second)
+		cfg := runtime.Config{PreStart: []string{cmd}}
+		err := p.runPreStart(t.Context(), cfg)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, runtime.ErrPreStartPending) {
+			t.Fatalf("trap=%t: want deadline failure, got %v", trap, err)
+		}
+		var exit *exec.ExitError
+		if trap && (!errors.As(err, &exit) || exit.ExitCode() != 75) {
+			t.Fatalf("expected trap to exit 75, got %v", err)
+		}
 	}
 }
 
