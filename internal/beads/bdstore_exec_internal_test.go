@@ -16,8 +16,8 @@ import (
 
 	"github.com/gastownhall/gascity/internal/cacheexec"
 	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
-	otellog "go.opentelemetry.io/otel/log"
-	otellogglobal "go.opentelemetry.io/otel/log/global"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 )
 
@@ -348,11 +348,11 @@ func installBeadsRecordingLogExporter(t *testing.T) *beadsRecordingLogExporter {
 	t.Helper()
 	exp := &beadsRecordingLogExporter{}
 	provider := sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(exp)))
-	prev := otellogglobal.GetLoggerProvider()
-	otellogglobal.SetLoggerProvider(provider)
+	prev := otel.GetLoggerProvider()
+	otel.SetLoggerProvider(provider)
 	t.Cleanup(func() {
 		_ = provider.Shutdown(context.Background())
-		otellogglobal.SetLoggerProvider(prev)
+		otel.SetLoggerProvider(prev)
 	})
 	return exp
 }
@@ -411,16 +411,16 @@ func (e *beadsRecordingLogExporter) countByBody(body string) int {
 	return count
 }
 
-func beadsRecordAttrs(rec sdklog.Record) map[string]otellog.Value {
-	attrs := make(map[string]otellog.Value)
-	rec.WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+func beadsRecordAttrs(rec sdklog.Record) map[string]attribute.Value {
+	attrs := make(map[string]attribute.Value)
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	return attrs
 }
 
-func beadsLogValueStringSlice(value otellog.Value) []string {
+func beadsLogValueStringSlice(value attribute.Value) []string {
 	values := value.AsSlice()
 	out := make([]string, 0, len(values))
 	for _, item := range values {

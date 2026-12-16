@@ -37,6 +37,9 @@ const (
 )
 
 // Config describes one relay. All processes serving it must share the same store.
+// The optional allowed-pairs file in KeysDir lists additional city pairs,
+// two whitespace-separated city IDs per line. Replace it atomically. Open
+// and each trust reload read it alongside the signing keys.
 type Config struct {
 	Hub, KeysDir, StorePath string
 	MaxWait, ReloadInterval time.Duration
@@ -58,11 +61,12 @@ func DefaultConfig() Config {
 	return Config{MaxWait: 25 * time.Second, ReloadInterval: time.Minute, PostsPerMinute: 60}
 }
 
-// trust is the key set sign-in checks against: pinned keys and registry keys
-// together. It is immutable once published.
+// trust holds the signing keys and pair permissions for a request.
+// It is immutable once published.
 type trust struct {
 	keys     cityKeys
 	verifier *envelope.GrantVerifier
+	pairs    map[cityPair]bool
 }
 
 // Server is a relay HTTP handler. Close it after its HTTP and maintenance callers exit.
@@ -78,7 +82,7 @@ type Server struct {
 	// Evidence that this process offered a batch must not survive a restore.
 	offered map[string]int64
 
-	// keyMu serializes rebuilds of the key set. pinned and fromRegistry are
+	// keyMu serializes trust reloads. pinned and fromRegistry are
 	// the keys from each source that the published set was built from.
 	// missing holds pins absent from the immediately preceding valid scan.
 	keyMu        sync.Mutex
@@ -121,6 +125,7 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 		return nil, errors.Join(fmt.Errorf("hub city %q has no pinned signing key in the keys directory", cfg.Hub), st.db.Close())
 	}
 	s.copyRegistry(context.Background(), true)
+	s.setPairs(s.loadPairs())
 	if err := st.sweep(context.Background(), s.now()); err != nil {
 		return nil, errors.Join(err, st.db.Close())
 	}
@@ -133,8 +138,6 @@ func (s *Server) Close() error { return s.store.db.Close() }
 // reloadKeys requires two consecutive valid scans to retire each pin.
 // During an unconfirmed absence only confirmed removals may take effect.
 func (s *Server) reloadKeys() error {
-	s.keyMu.Lock()
-	defer s.keyMu.Unlock()
 	previous := s.missing
 	s.missing = nil
 	pinned, err := s.pins.read(context.Background())
@@ -171,7 +174,7 @@ func (s *Server) reloadKeys() error {
 	return nil
 }
 
-// refreshKeys reports whether it is safe to admit new registry keys.
+// refreshKeys reports whether it is safe to admit new registry keys and pairs.
 func (s *Server) refreshKeys() bool {
 	err := s.reloadKeys()
 	if err == nil {
@@ -203,7 +206,7 @@ func (s *Server) maintain(ctx context.Context, reload, sweep <-chan time.Time) {
 		case <-ctx.Done():
 			return
 		case <-reload:
-			s.copyRegistry(ctx, s.refreshKeys())
+			s.refreshTrust(ctx)
 		case <-sweep:
 			if err := s.store.sweep(ctx, s.now()); err != nil && ctx.Err() == nil {
 				s.logger.Print("store sweep failed")
@@ -330,7 +333,8 @@ func (s *Server) authorize(r *http.Request, body []byte) (string, string, reply)
 }
 
 func (s *Server) pair(set *trust, caller, peer string) bool {
-	return caller != peer && (caller == s.config.Hub || peer == s.config.Hub) && set.keys[peer] != nil
+	return caller != peer && set.keys[caller] != nil && set.keys[peer] != nil &&
+		(caller == s.config.Hub || peer == s.config.Hub || set.pairs[unorderedPair(caller, peer)])
 }
 
 func dbReply(err error) reply {

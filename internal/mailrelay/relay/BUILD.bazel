@@ -4,6 +4,7 @@ go_library(
     name = "relay",
     srcs = [
         "keyset.go",
+        "pairs.go",
         "registry.go",
         "server.go",
         "signingkey.go",
@@ -22,6 +23,7 @@ go_library(
 go_test(
     name = "relay_test",
     srcs = [
+        "pairs_test.go",
         "registry_test.go",
         "relay_test.go",
         "signingkey_test.go",

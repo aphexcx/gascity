@@ -57,6 +57,27 @@ version_no_v="${version#v}"
 platform_tuple="${os}_${arch}"
 expected_sha=""
 case "${version}:${platform_tuple}" in
+  # bd bridge gate (gc v1.5.2): the 1.3.x control and the 1.4.0 candidate.
+  v1.4.0-rc.4:linux_amd64) expected_sha="d4b7634583c533d88f23a56b155bda53b9fe0d975973cd278c1d7ea9863478e6" ;;
+  v1.4.0-rc.4:linux_arm64) expected_sha="78785a5b7a34f3f34631c2cd6b5b03296a0dbbe231864a51f58591ae45a5389f" ;;
+  v1.4.0-rc.4:darwin_arm64) expected_sha="1948043516832458f8cb06203acde618a7966c0f61176b2d4352e5b3dd5c3365" ;;
+  v1.4.0-rc.4:darwin_amd64) expected_sha="0334fe07603d0a0093f51b5f24e1c8d6519e4339190ea50d08e365a470b11072" ;;
+  v1.3.4:linux_amd64) expected_sha="175c26904bde3ff9168d2282ff6b56f17b17f60c22fa5acb3dacc9fb3465303a" ;;
+  v1.3.4:linux_arm64) expected_sha="f4ee6eb3ec79bb2d7eb9d717c73efbcb6fa763cc70f726b4d055b72afdd68ad5" ;;
+  v1.3.4:darwin_arm64) expected_sha="b08a9c15bff80c42235f32946f94a6566a7d90944fe8afe45f3fd2f350596cdb" ;;
+  v1.3.4:darwin_amd64) expected_sha="05e713a2da8eeaba40b924184735d9a34d2da8669e4d3ac50cc716605ba10640" ;;
+  v1.3.2:linux_amd64) expected_sha="c6ea3281f6ff82628351b2d0967c9eb85862c8a0ec0ebc24e63e645c8b02462e" ;;
+  v1.3.2:linux_arm64) expected_sha="39b34a1246b7216031a98ae838c785a7dbba29cf9f50f109114ac462a4b85e7c" ;;
+  v1.3.2:darwin_arm64) expected_sha="b29b44499d11944bb5cecdd60b49eaf1481f4c3fe031ab45a2df1a36dadb8445" ;;
+  v1.3.2:darwin_amd64) expected_sha="255ac728729fdf431c3dd0d23ac03cce6d51998cc88a883ec8bc7be9323b0b05" ;;
+  v1.3.2-rc.3:linux_amd64) expected_sha="e0ab135b4acc1cf843fb7c2e88a109c53896d759d1bc7b04ae26e76ba5905eeb" ;;
+  v1.3.2-rc.3:linux_arm64) expected_sha="c5dc985914abffa438c3dfaf047174145522d94f0e78813226db2b8adc608c41" ;;
+  v1.3.2-rc.3:darwin_arm64) expected_sha="d7ad247910918b528fab968ac350ac925ac59866e71a5bce99a5d8708796fa4a" ;;
+  v1.3.2-rc.3:darwin_amd64) expected_sha="7290712a24a3a2b668d905378623dbe9aadc7bf7cdd6a21128dc29a3b99a9e26" ;;
+  v1.3.2-rc.2:linux_amd64) expected_sha="08b4150541f58743a27ff7186ed0c38d18d01f047dc168f0c787a17bb8c0aab7" ;;
+  v1.3.2-rc.2:linux_arm64) expected_sha="cc659f056962887e5f5f809d81e118728ad4727c39f77e2a5f9a075971477605" ;;
+  v1.3.2-rc.2:darwin_arm64) expected_sha="ca4bfca48a1926d50679ed8a702f8fa6affb1ac86f2653727cdb455ad62e4ed1" ;;
+  v1.3.2-rc.2:darwin_amd64) expected_sha="7ee10b41017737d49dd297b5586b38684a022435265aa6ddf0288031ec0278a5" ;;
   v1.3.1:linux_amd64) expected_sha="3219443a9734b89b93fb16ee8d65844759fa1b3cd3cf139c606b7353cfb0715c" ;;
   v1.3.1:linux_arm64) expected_sha="c3b32c71a6c0cd6358a12c28272b17e6818db991da192f87df52339c222e423a" ;;
   v1.3.1:darwin_arm64) expected_sha="508ba807996e2b9c992c538a6f405f2fc7d2e16cf8b4e5b0d1bf9fe860367007" ;;

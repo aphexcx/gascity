@@ -195,6 +195,7 @@ func (c *syncFakeClock) Advance(d time.Duration) {
 // final dead-session exit observation.
 func TestCmdNudgePollIdleTicksZeroStoreCalls(t *testing.T) {
 	clearGCEnv(t)
+	markNudgePollCityRunningForTest(t)
 	disableManagedDoltRecoveryForTest(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
@@ -304,6 +305,7 @@ func TestCmdNudgePollIdleTicksZeroStoreCalls(t *testing.T) {
 // observe and delivery coalesce to at most one session-store read per tick.
 func TestCmdNudgePollMeasureDueWorkTickStoreCalls(t *testing.T) {
 	clearGCEnv(t)
+	markNudgePollCityRunningForTest(t)
 	disableManagedDoltRecoveryForTest(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
@@ -443,6 +445,7 @@ func TestCmdNudgePollMeasureDueWorkTickStoreCalls(t *testing.T) {
 //     to the configured 2s interval.
 func TestCmdNudgePollSlowStoreBackoffRecoveryAndQueueWake(t *testing.T) {
 	clearGCEnv(t)
+	markNudgePollCityRunningForTest(t)
 	disableManagedDoltRecoveryForTest(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
@@ -634,6 +637,7 @@ func TestCmdNudgePollSlowStoreBackoffRecoveryAndQueueWake(t *testing.T) {
 // before the backoff timer expires.
 func TestCmdNudgePollRealQueueFileWakeDuringBackoff(t *testing.T) {
 	clearGCEnv(t)
+	markNudgePollCityRunningForTest(t)
 	disableManagedDoltRecoveryForTest(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
@@ -794,6 +798,7 @@ func TestCmdNudgePollRealQueueFileWakeDuringBackoff(t *testing.T) {
 // must stay spaced by at least the configured poll interval.
 func TestCmdNudgePollRefusedDeliveryDoesNotSelfWake(t *testing.T) {
 	clearGCEnv(t)
+	markNudgePollCityRunningForTest(t)
 	disableManagedDoltRecoveryForTest(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
@@ -971,6 +976,7 @@ func TestCmdNudgePollRefusedDeliveryDoesNotSelfWake(t *testing.T) {
 // poller's wall-clock liveness check and keep a dead session's poller alive.
 func TestCmdNudgePollExitsWhenSessionDiesUnderContinuousQueueTraffic(t *testing.T) {
 	clearGCEnv(t)
+	markNudgePollCityRunningForTest(t)
 	disableManagedDoltRecoveryForTest(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
@@ -1089,6 +1095,7 @@ func TestCmdNudgePollExitsWhenSessionDiesUnderContinuousQueueTraffic(t *testing.
 // work is still cut short immediately when a due nudge arrives.
 func TestCmdNudgePollQueueNotificationCutsShortFutureWorkWait(t *testing.T) {
 	clearGCEnv(t)
+	markNudgePollCityRunningForTest(t)
 	disableManagedDoltRecoveryForTest(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
@@ -1323,6 +1330,7 @@ func TestWaitNudgePollSleepCatchesWriteBeforeSleepEntry(t *testing.T) {
 // against the post-observation clock rather than adding observation time on top.
 func TestCmdNudgePollFutureDeadlineAccountsForObservationTime(t *testing.T) {
 	clearGCEnv(t)
+	markNudgePollCityRunningForTest(t)
 	disableManagedDoltRecoveryForTest(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")

@@ -91,7 +91,7 @@ func TestStartupContentRuntimeReuse(t *testing.T) {
 			if result.err != nil {
 				t.Fatal(result.err)
 			}
-			if !commitStartResultTraced(result, front, clock.Real{}, events.Discard, 1, f.stdout, f.stderr, nil) {
+			if commitStartResultTraced(result, front, clock.Real{}, events.Discard, 1, f.stdout, f.stderr, nil) != startCommitSucceeded {
 				t.Fatal("reused runtime did not commit")
 			}
 			got, err := front.Get(f.beadID)

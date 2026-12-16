@@ -385,6 +385,66 @@ func ClaimDueBatch(state *State, now time.Time, lease time.Duration, match func(
 	return claimed
 }
 
+// ClaimFreshBatch is ClaimDueBatch for a consumer that hands a nudge's text to
+// the agent without reading the pane: the text drains (gc nudge drain, with
+// and without --inject). It claims only a batch no delivery has been attempted
+// for.
+//
+// An item whose LastAttemptAt is set has been claimed before, or was queued
+// after a live attempt pasted it. A delivery through tmux may have left its
+// text in the input line, unsent or submitted, with the marks that say whose
+// it is. Only a consumer that reads the pane under the item's delivery
+// identity can settle that: it submits the waiting paste, or acknowledges a
+// line the earlier Enter emptied. A text drain that claimed the item would
+// hand the text over a second time and acknowledge it, and leave the paste
+// in the line with no owner.
+//
+// While such an item is pending for the target nothing is claimed, the hold
+// ClaimDueBatch gives a retry that is still in backoff: the attempted batch
+// keeps its turn before fresh items, and the two keep their order.
+//
+// The claim itself leaves no attempt stamp. ClaimDueBatch stamps the batch
+// before any delivery side effect because a process can exit after pasting;
+// this consumer pastes nothing. Without the stamp, a drain that is stopped
+// between its claim and its acknowledgement (a hook at its timeout) leaves a
+// fresh item once its lease runs out, and the next drain hands it over: a
+// stamped one would wait for the poller, with every fresh item behind it, on
+// the word of a tmux attempt that was never made. A failure the drain records
+// (a write error) still counts an attempt and stamps it.
+func ClaimFreshBatch(state *State, now time.Time, lease time.Duration, match func(Item) bool) []Item {
+	// first keeps what each pending item had as its first attempt: a deferral
+	// that typed nothing can have set it without a last attempt.
+	first := make(map[string]time.Time)
+	for _, item := range state.Pending {
+		if !match(item) {
+			continue
+		}
+		if !item.LastAttemptAt.IsZero() {
+			return nil
+		}
+		first[item.ID] = item.FirstAttemptAt
+	}
+	claimed := ClaimDueBatch(state, now, lease, match)
+	// Every item claimed here had no last attempt (checked above), so the
+	// stamps ClaimDueBatch put on it are this claim's own: take them back.
+	unstamp := func(item *Item) {
+		if before, ok := first[item.ID]; ok {
+			item.FirstAttemptAt, item.LastAttemptAt = before, time.Time{}
+		}
+	}
+	ids := make(map[string]bool, len(claimed))
+	for i := range claimed {
+		unstamp(&claimed[i])
+		ids[claimed[i].ID] = true
+	}
+	for i := range state.InFlight {
+		if ids[state.InFlight[i].ID] {
+			unstamp(&state.InFlight[i])
+		}
+	}
+	return claimed
+}
+
 // defaultLockWaitTimeout bounds how long WithState waits to acquire the
 // queue's exclusive flock before giving up with a descriptive error
 // (ga-2kzci3 FR1/FR2). Set to 4x nudgeEnqueueMaintenanceBudget (cmd/gc,
