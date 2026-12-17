@@ -268,7 +268,12 @@ func (s *Server) humaHandleExtMsgOutboundReceipt(_ context.Context, input *ExtMs
 	if err != nil {
 		return nil, apierr.Internal.Msg(err.Error())
 	}
-	return &ExtMsgOutboundReceiptOutput{Body: *receipt, CacheControl: "no-store"}, nil
+	out := &ExtMsgOutboundReceiptOutput{CacheControl: "no-store"}
+	out.Body.IdempotencyKey = input.IdempotencyKey
+	out.Body.Delivered = receipt.Delivered
+	out.Body.MessageID = receipt.MessageID
+	out.Body.FailureKind = receipt.FailureKind
+	return out, nil
 }
 
 // --- Bindings ---

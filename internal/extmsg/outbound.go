@@ -180,6 +180,9 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 			return nil, fmt.Errorf("reserving outbound send: %w", err)
 		}
 		if replay != nil {
+			if replay.Conversation == (ConversationRef{}) {
+				replay.Conversation = req.Conversation
+			}
 			return &OutboundResult{Receipt: *replay, Replayed: true}, nil
 		}
 		reservation = id
@@ -195,6 +198,9 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	}
 	if err != nil || receipt == nil {
 		receipt = unknownPublish(req.Conversation, req.IdempotencyKey)
+	}
+	if receipt.Conversation == (ConversationRef{}) {
+		receipt.Conversation = req.Conversation
 	}
 	if reservation != "" {
 		receipt.IdempotencyKey = req.IdempotencyKey

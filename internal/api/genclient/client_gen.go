@@ -2047,6 +2047,15 @@ type ExtMsgOutboundInputBody struct {
 	Text *string `json:"text,omitempty"`
 }
 
+// ExtMsgOutboundReceiptOutputBody defines model for ExtMsgOutboundReceiptOutputBody.
+type ExtMsgOutboundReceiptOutputBody struct {
+	// Delivered True for acceptance, false for refusal, null for an unknown outcome. Never repost on null.
+	Delivered      *bool  `json:"Delivered"`
+	FailureKind    string `json:"FailureKind"`
+	IdempotencyKey string `json:"IdempotencyKey"`
+	MessageID      string `json:"MessageID"`
+}
+
 // ExtMsgParticipantRemoveInputBody defines model for ExtMsgParticipantRemoveInputBody.
 type ExtMsgParticipantRemoveInputBody struct {
 	// GroupId Group ID.
@@ -36570,7 +36579,7 @@ func (r PostV0CityByCityNameExtmsgOutboundResponse) StatusCode() int {
 type GetV0CityByCityNameExtmsgOutboundReceiptResponse struct {
 	Body                      []byte
 	HTTPResponse              *http.Response
-	JSON200                   *PublishReceipt
+	JSON200                   *ExtMsgOutboundReceiptOutputBody
 	ApplicationproblemJSON404 *ErrorModel
 	ApplicationproblemJSON422 *ErrorModel
 	ApplicationproblemJSON500 *ErrorModel
@@ -44827,7 +44836,7 @@ func ParseGetV0CityByCityNameExtmsgOutboundReceiptResponse(rsp *http.Response) (
 
 	switch {
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest PublishReceipt
+		var dest ExtMsgOutboundReceiptOutputBody
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

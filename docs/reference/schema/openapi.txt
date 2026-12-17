@@ -3313,6 +3313,34 @@
         ],
         "type": "object"
       },
+      "ExtMsgOutboundReceiptOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "Delivered": {
+            "description": "True for acceptance, false for refusal, null for an unknown outcome. Never repost on null.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "FailureKind": {
+            "type": "string"
+          },
+          "IdempotencyKey": {
+            "type": "string"
+          },
+          "MessageID": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "IdempotencyKey",
+          "Delivered",
+          "MessageID",
+          "FailureKind"
+        ],
+        "type": "object"
+      },
       "ExtMsgParticipantRemoveInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -35776,7 +35804,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PublishReceipt"
+                  "$ref": "#/components/schemas/ExtMsgOutboundReceiptOutputBody"
                 }
               }
             },

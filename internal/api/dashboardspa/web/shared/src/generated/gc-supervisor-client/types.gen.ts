@@ -1189,6 +1189,16 @@ export type ExtMsgOutboundInputBody = {
     text?: string;
 };
 
+export type ExtMsgOutboundReceiptOutputBody = {
+    /**
+     * True for acceptance, false for refusal, null for an unknown outcome. Never repost on null.
+     */
+    Delivered: boolean | null;
+    FailureKind: string;
+    IdempotencyKey: string;
+    MessageID: string;
+};
+
 export type ExtMsgParticipantRemoveInputBody = {
     /**
      * Group ID.
@@ -13574,7 +13584,7 @@ export type GetV0CityByCityNameExtmsgOutboundReceiptResponses = {
     /**
      * OK
      */
-    200: PublishReceipt;
+    200: ExtMsgOutboundReceiptOutputBody;
 };
 
 export type GetV0CityByCityNameExtmsgOutboundReceiptResponse = GetV0CityByCityNameExtmsgOutboundReceiptResponses[keyof GetV0CityByCityNameExtmsgOutboundReceiptResponses];

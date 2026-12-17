@@ -564,6 +564,13 @@ export const zExtMsgOutboundInputBody = z.object({
     text: z.string().optional()
 });
 
+export const zExtMsgOutboundReceiptOutputBody = z.object({
+    Delivered: z.boolean().nullable(),
+    FailureKind: z.string(),
+    IdempotencyKey: z.string(),
+    MessageID: z.string()
+});
+
 export const zExtMsgParticipantRemoveInputBody = z.object({
     group_id: z.string().min(1),
     handle: z.string().min(1)
@@ -8683,7 +8690,7 @@ export const zGetV0CityByCityNameExtmsgOutboundReceiptQuery = z.object({
 /**
  * OK
  */
-export const zGetV0CityByCityNameExtmsgOutboundReceiptResponse = zPublishReceipt;
+export const zGetV0CityByCityNameExtmsgOutboundReceiptResponse = zExtMsgOutboundReceiptOutputBody;
 
 export const zDeleteV0CityByCityNameExtmsgParticipantsBody = zExtMsgParticipantRemoveInputBody;
 
