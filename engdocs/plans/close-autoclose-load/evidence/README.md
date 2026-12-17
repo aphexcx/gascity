@@ -21,6 +21,47 @@ records, in `assets/records/gf-gcms-close-autoclose-load/` (`before-r1.json`
 and `after-r1.json` for this table). This README is where their numbers are
 summarised.
 
+## Round 2 re-run
+
+After the round 2 fixes (exact-id reads through `bd list --id`, an autoclose
+queue that never drops a pass), the same comparison ran again on
+2026-12-17. "Before" is integration at `95dd317dc5` again. "After" is
+`1a3a5af565`. This time each side ran on its own fresh copy of the same
+prepared store, so neither run saw the other's 300 closed beads.
+
+| Over the same 10-minute window, 300 closes, one every 2 s | before | after |
+| --- | ---: | ---: |
+| bd processes gc started, per second | **5.55** | **4.59** |
+| dolt sql-server CPU, average cores | **1.74** | **0.38** |
+| dolt sql-server CPU, seconds | 1,045 | 227 |
+| `bd list` processes (the source-bead scan plus one `list --parent` per close) | 600 | 314 |
+| Most bd children of the controller at once (sampled every 100 ms) | 4 | 2 |
+
+Round 2 reproduces round 1 to within 2 percent on every row. The round 2
+changes do not move the close path at this rate. The queue went quiet about a
+second after the window, far short of the 1,024-pass size where it reports a
+backlog, and the exact-id reads serve session lookups, not closes.
+
+One difference in the after run: a single slow `bd show` (4.1 s) made the
+driver miss one 2 s tick, so the 300th close started 9 ms after the window
+closed. Its 9 bd processes landed in the tail. Counting the window and the
+tail together for all 300 closes, before started 3,330 bd processes
+(11.1 per close) and used 1,047 dolt CPU seconds. After started 2,760
+(9.2 per close) and used 228.
+
+Host load (1-minute average) was 21 at the start of before and 29 at the
+start of after, falling to 16 and 13 at their ends. The store and its sizes
+match round 1. The raw captures and the exact set-up commands are in the
+same records folder: `before-r2.json`, `after-r2.json` and `setup-r2.md`.
+
+A check of the read itself, on a separate copy of the store: `bd list --json
+--all --include-infra --include-gates --include-templates --limit 0 --id ...`
+was given an open issue, a closed issue, a wisp, a prefix of the open issue's
+id, and an id that does not exist. It returned exactly the three rows, in
+bd's own order, and nothing for the prefix or the missing id. It did not
+create or change `.beads/last-touched`. One `bd show` of the open issue then
+wrote that file.
+
 On a bd-backed store one source-bead scan is two bd processes. The first is
 `bd list` with a metadata filter over the issue tier. The second is
 `bd query ephemeral=true --limit 0`, which returns every live wisp (39,336 here)
