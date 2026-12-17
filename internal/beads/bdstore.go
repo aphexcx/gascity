@@ -2906,13 +2906,16 @@ func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
 }
 
 const (
-	bdShowIDBatchChunk  = 100
+	// bdListIDBatchChunk bounds the ids one exact-ID bd list names. They
+	// travel comma-joined in one argument: 1,000 ids of up to 30 characters
+	// is about 31 KB, far below the 128 KiB per-argument limit on Linux.
+	bdListIDBatchChunk  = 1000
 	bdQueryIDBatchChunk = 50
 )
 
 // isIDOnlyExactListQuery reports whether query is a closed-inclusive exact-ID
-// batch lookup with no other filters, which can be served via `bd show` and
-// ID-scoped `bd query` instead of scanning the full ledger.
+// batch lookup with no other filters, which can be served via bd list's exact
+// --id filter and an ID-scoped bd query instead of scanning the full ledger.
 func isIDOnlyExactListQuery(query ListQuery) bool {
 	if len(query.IDs) == 0 || !query.IncludeClosed {
 		return false
@@ -2972,29 +2975,31 @@ func (s *BdStore) listByIDs(query ListQuery) ([]Bead, error) {
 	}
 }
 
+// listDurableByIDs reads ids through bd list's exact --id filter, one
+// id IN (...) read per batch. An id the read does not return is absent, and a
+// failed read is an error, never a shorter answer: ownership checks built on
+// this read must not mistake a read failure for a released holder. It never
+// uses bd show, which records the shown id in .beads/last-touched and so moves
+// the default target of a later interactive bd close or bd update.
+//
+// Rows keep bd list's default order (priority, then newest first), the order a
+// metadata bd list over the same rows answers in. Rows from several batches are
+// merged back into that order.
 func (s *BdStore) listDurableByIDs(query ListQuery, ids []string) ([]Bead, error) {
 	var (
 		result   []Bead
 		parseErr error
+		batches  int
 	)
-	fetch := func(chunk []string) error {
-		args := make([]string, 0, len(chunk)+2)
-		args = append(args, "show", "--json")
-		args = append(args, chunk...)
-		out, err := s.runBDTransientRead(args...)
+	for start := 0; start < len(ids); start += bdListIDBatchChunk {
+		end := min(start+bdListIDBatchChunk, len(ids))
+		out, err := s.runBDTransientRead("list", "--json", "--all",
+			"--include-infra", "--include-gates", "--include-templates",
+			"--limit", "0", "--id", strings.Join(ids[start:end], ","))
 		if err != nil {
-			if isBdBeadNotFound(err) {
-				if len(chunk) > 1 && !strings.Contains(strings.ToLower(err.Error()), "no issues found") {
-					for _, id := range chunk {
-						if singleErr := s.appendDurableByID(&result, &parseErr, id); singleErr != nil {
-							return singleErr
-						}
-					}
-				}
-				return nil
-			}
-			return fmt.Errorf("bd show: %w", err)
+			return nil, fmt.Errorf("bd list --id: %w", err)
 		}
+		batches++
 		issues, pErr := parseIssuesTolerant(extractJSON(out))
 		s.noteServerRows(len(issues))
 		chunkBeads := make([]Bead, len(issues))
@@ -3006,44 +3011,35 @@ func (s *BdStore) listDurableByIDs(query ListQuery, ids []string) ([]Bead, error
 		if pErr != nil {
 			parseErr = errors.Join(parseErr, pErr)
 		}
-		return nil
 	}
-	for start := 0; start < len(ids); start += bdShowIDBatchChunk {
-		end := min(start+bdShowIDBatchChunk, len(ids))
-		if err := fetch(ids[start:end]); err != nil {
-			return nil, err
-		}
+	result = firstBeadPerID(result)
+	if batches > 1 {
+		// bd list's default order is the backing default order the native
+		// store restores the same way.
+		sortBeadsNativeDefaultOrder(result)
 	}
 	filtered := applyListQuery(result, query)
 	if parseErr != nil {
 		if len(filtered) == 0 {
-			return nil, fmt.Errorf("bd show: %w", parseErr)
+			return nil, fmt.Errorf("bd list --id: %w", parseErr)
 		}
-		return filtered, &PartialResultError{Op: "bd show", Err: parseErr}
+		return filtered, &PartialResultError{Op: "bd list --id", Err: parseErr}
 	}
 	return filtered, nil
 }
 
-func (s *BdStore) appendDurableByID(result *[]Bead, parseErr *error, id string) error {
-	out, err := s.runBDTransientRead("show", "--json", id)
-	if err != nil {
-		if isBdBeadNotFound(err) {
-			return nil
+// firstBeadPerID drops every row after the first for each id, in place.
+func firstBeadPerID(rows []Bead) []Bead {
+	seen := make(map[string]struct{}, len(rows))
+	kept := rows[:0]
+	for _, b := range rows {
+		if _, dup := seen[b.ID]; dup {
+			continue
 		}
-		return fmt.Errorf("bd show: %w", err)
+		seen[b.ID] = struct{}{}
+		kept = append(kept, b)
 	}
-	issues, pErr := parseIssuesTolerant(extractJSON(out))
-	s.noteServerRows(len(issues))
-	chunkBeads := make([]Bead, len(issues))
-	for i := range issues {
-		chunkBeads[i] = issues[i].toBead()
-	}
-	s.noteInlineDependencyProjection(issues, chunkBeads)
-	*result = append(*result, chunkBeads...)
-	if pErr != nil {
-		*parseErr = errors.Join(*parseErr, pErr)
-	}
-	return nil
+	return kept
 }
 
 func (s *BdStore) listEphemeralByIDs(query ListQuery, ids []string) ([]Bead, error) {
@@ -3068,7 +3064,10 @@ func (s *BdStore) listEphemeralByIDs(query ListQuery, ids []string) ([]Bead, err
 		}
 		out, err := s.runBDTransientRead("query", "--json", expr, "--all", "--limit", limitArg)
 		if err != nil {
-			if isBdQueryUnsupported(err) || isBdBeadNotFound(err) {
+			// The same carve-out as listEphemeral: a bd without query has no
+			// wisp tier to read. Every other failure is an error, never an
+			// empty answer.
+			if isBdQueryUnsupported(err) {
 				continue
 			}
 			return nil, fmt.Errorf("bd query (wisps): %w", err)

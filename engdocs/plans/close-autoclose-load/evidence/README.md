@@ -16,7 +16,10 @@ One load comparison of the controller's `bead.closed` path, run on one Mac on
 | `bd query ephemeral=true --limit 0` (every live wisp) | 301 | 16 |
 | Most bd children of the controller at once (sampled every 100 ms) | 4 | 2 |
 
-Raw results: [`before.json`](before.json), [`after.json`](after.json).
+The raw captures are not kept in the repository. They live in the city's
+records, in `assets/records/gf-gcms-close-autoclose-load/` (`before-r1.json`
+and `after-r1.json` for this table). This README is where their numbers are
+summarised.
 
 On a bd-backed store one source-bead scan is two bd processes. The first is
 `bd list` with a metadata filter over the issue tier. The second is

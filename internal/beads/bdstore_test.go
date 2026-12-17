@@ -5600,15 +5600,35 @@ func TestBdStoreReclaimStaleReportsNothingReclaimed(t *testing.T) {
 	}
 }
 
-func TestBdStoreListByIDsUsesShowAndIDScopedWispQuery(t *testing.T) {
-	t.Run("single_id_prefers_ephemeral_and_skips_bd_list", func(t *testing.T) {
+// exactIDListPrefix is the bd invocation BdStore uses for a closed-inclusive
+// exact-ID read, up to the comma-joined ids.
+const exactIDListPrefix = "bd list --json --all --include-infra --include-gates --include-templates --limit 0 --id "
+
+// exactIDListRequestedIDs returns the ids one exact-ID bd list call asked for.
+func exactIDListRequestedIDs(t *testing.T, args []string) []string {
+	t.Helper()
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--id" {
+			return strings.Split(args[i+1], ",")
+		}
+	}
+	t.Fatalf("bd list call without --id: %v", args)
+	return nil
+}
+
+// TestBdStoreListByIDsReadsExactIDListNeverShow pins the exact-ID read road:
+// one bd list --id filter per batch for the issue tier, an ID-scoped bd query
+// for the wisp tier, and never bd show, which updates .beads/last-touched and
+// so moves the default target of an interactive `bd close` (gate r1 MAJOR 2).
+func TestBdStoreListByIDsReadsExactIDListNeverShow(t *testing.T) {
+	t.Run("single_id_prefers_ephemeral", func(t *testing.T) {
 		var calls []string
 		runner := func(_, name string, args ...string) ([]byte, error) {
 			cmd := name + " " + strings.Join(args, " ")
 			calls = append(calls, cmd)
 			switch args[0] {
-			case "show":
-				return []byte(`[{"id":"bd-1","title":"durable task","status":"open","issue_type":"task"},{"id":"bd-10","title":"substring collision","status":"open","issue_type":"task"}]`), nil
+			case "list":
+				return []byte(`[{"id":"bd-1","title":"durable task","status":"open","issue_type":"task"}]`), nil
 			case "query":
 				return []byte(`[{"id":"bd-1","title":"ephemeral session","status":"open","issue_type":"session","ephemeral":true}]`), nil
 			default:
@@ -5630,7 +5650,7 @@ func TestBdStoreListByIDsUsesShowAndIDScopedWispQuery(t *testing.T) {
 			t.Fatalf("List(IDs=[bd-1]) = %+v, want single ephemeral session bd-1", got)
 		}
 		wantCalls := []string{
-			"bd show --json bd-1",
+			exactIDListPrefix + "bd-1",
 			"bd query --json ephemeral=true AND id=bd-1 --all --limit 1",
 		}
 		if strings.Join(calls, "\n") != strings.Join(wantCalls, "\n") {
@@ -5638,21 +5658,14 @@ func TestBdStoreListByIDsUsesShowAndIDScopedWispQuery(t *testing.T) {
 		}
 	})
 
-	t.Run("multi_id_or_query_and_single_id_durable_fallback", func(t *testing.T) {
+	t.Run("multi_id_one_list_call_and_one_wisp_query", func(t *testing.T) {
 		var calls []string
 		runner := func(_, name string, args ...string) ([]byte, error) {
 			cmd := name + " " + strings.Join(args, " ")
 			calls = append(calls, cmd)
 			switch args[0] {
-			case "show":
-				ids := args[2:]
-				if len(ids) == 2 {
-					return nil, errors.New("issue not found: bd-wisp-only")
-				}
-				if ids[0] == "bd-durable-only" {
-					return []byte(`[{"id":"bd-durable-only","title":"durable","status":"closed","issue_type":"session"}]`), nil
-				}
-				return nil, errors.New("issue not found")
+			case "list":
+				return []byte(`[{"id":"bd-durable-only","title":"durable","status":"closed","issue_type":"session"}]`), nil
 			case "query":
 				return []byte(`[{"id":"bd-wisp-only","title":"wisp","status":"open","issue_type":"session","ephemeral":true}]`), nil
 			default:
@@ -5673,18 +5686,179 @@ func TestBdStoreListByIDsUsesShowAndIDScopedWispQuery(t *testing.T) {
 		if len(got) != 2 {
 			t.Fatalf("List(multi IDs) = %+v, want 2 rows", got)
 		}
-		wantQuery := "bd query --json ephemeral=true AND (id=bd-durable-only OR id=bd-wisp-only) --all --limit 0"
-		foundQuery := false
-		for _, c := range calls {
-			if strings.HasPrefix(c, "bd list ") {
-				t.Fatalf("unexpected full bd list call: %v", calls)
-			}
-			if c == wantQuery {
-				foundQuery = true
-			}
+		wantCalls := []string{
+			exactIDListPrefix + "bd-durable-only,bd-wisp-only",
+			"bd query --json ephemeral=true AND (id=bd-durable-only OR id=bd-wisp-only) --all --limit 0",
 		}
-		if !foundQuery {
-			t.Fatalf("calls = %v, want %q", calls, wantQuery)
+		if strings.Join(calls, "\n") != strings.Join(wantCalls, "\n") {
+			t.Fatalf("calls =\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(wantCalls, "\n"))
 		}
 	})
+}
+
+// TestBdStoreListByIDsFailsClosedOnListError pins that a failed exact-ID read
+// is an error, never an answer: an issue-tier read that fails is not retried
+// id by id and read as "those ids are absent" (gate r1 MAJOR 1). Ownership
+// checks built on this read would otherwise release a name a live holder owns.
+func TestBdStoreListByIDsFailsClosedOnListError(t *testing.T) {
+	for _, listErr := range []error{
+		errors.New("dolt: connection refused"),
+		errors.New("issue not found: bd-live"),
+	} {
+		t.Run(listErr.Error(), func(t *testing.T) {
+			var calls []string
+			runner := func(_, name string, args ...string) ([]byte, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				calls = append(calls, cmd)
+				switch args[0] {
+				case "list":
+					return nil, listErr
+				default:
+					return nil, fmt.Errorf("unexpected command %q", cmd)
+				}
+			}
+			store := beads.NewBdStore("/city", runner)
+			got, err := store.List(beads.ListQuery{
+				IDs:           []string{"bd-closed", "bd-live"},
+				IncludeClosed: true,
+				Live:          true,
+			})
+			if err == nil {
+				t.Fatalf("List = %+v, nil error; want the failed read reported", got)
+			}
+			if len(got) != 0 {
+				t.Fatalf("List rows = %+v, want none alongside the error", got)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("calls = %v, want the one failed bd list and no per-id retries", calls)
+			}
+		})
+	}
+}
+
+// TestBdStoreListByIDsDedupesReturnedRows pins one row per id even when bd
+// answers an id twice (gate r1 MINOR 9).
+func TestBdStoreListByIDsDedupesReturnedRows(t *testing.T) {
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		if args[0] != "list" {
+			return nil, fmt.Errorf("unexpected command %v", args)
+		}
+		return []byte(`[{"id":"bd-abcde","title":"x","status":"open","issue_type":"task"},{"id":"bd-abcde","title":"x","status":"open","issue_type":"task"}]`), nil
+	}
+	store := beads.NewBdStore("/city", runner)
+	got, err := store.List(beads.ListQuery{
+		IDs:           []string{"bd-abcd", "bd-abcde"},
+		IncludeClosed: true,
+		TierMode:      beads.TierIssues,
+		Live:          true,
+	})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-abcde" {
+		t.Fatalf("List = %+v, want bd-abcde once", got)
+	}
+}
+
+// TestBdStoreListByIDsKeepsBdListOrder pins that an exact-ID read answers in
+// bd list's own order (priority, then newest first), the order a metadata
+// bd list over the same rows gives, never the order the ids were asked in
+// (gate r1 MAJOR 3). Across several batches the merged rows are put back into
+// that order.
+func TestBdStoreListByIDsKeepsBdListOrder(t *testing.T) {
+	base := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	t.Run("one_batch_keeps_bd_order", func(t *testing.T) {
+		runner := func(_, _ string, args ...string) ([]byte, error) {
+			if args[0] != "list" {
+				return nil, fmt.Errorf("unexpected command %v", args)
+			}
+			return []byte(`[{"id":"bd-newer","title":"n","status":"open","issue_type":"session","priority":2,"created_at":"2026-12-17T10:00:00Z"},{"id":"bd-older","title":"o","status":"open","priority":2,"created_at":"2026-12-17T09:00:00Z","labels":["gc:session"]}]`), nil
+		}
+		store := beads.NewBdStore("/city", runner)
+		got, err := store.List(beads.ListQuery{
+			IDs:           []string{"bd-older", "bd-newer"},
+			IncludeClosed: true,
+			Live:          true,
+		})
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(got) != 2 || got[0].ID != "bd-newer" || got[1].ID != "bd-older" {
+			t.Fatalf("List order = %+v, want [bd-newer bd-older] as bd list answered", got)
+		}
+	})
+
+	t.Run("several_batches_restore_bd_order", func(t *testing.T) {
+		const n = 2100
+		ids := make([]string, n)
+		rows := make(map[string]map[string]any, n)
+		for i := range n {
+			id := fmt.Sprintf("bd-%04d", i)
+			ids[i] = id
+			rows[id] = map[string]any{
+				"id":         id,
+				"title":      id,
+				"status":     "closed",
+				"issue_type": "session",
+				"priority":   2,
+				"created_at": base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339),
+			}
+		}
+		var listCalls int
+		runner := func(_, _ string, args ...string) ([]byte, error) {
+			if args[0] != "list" {
+				return nil, fmt.Errorf("unexpected command %v", args)
+			}
+			listCalls++
+			asked := exactIDListRequestedIDs(t, args)
+			out := make([]map[string]any, 0, len(asked))
+			// bd's default order within one call: newest first.
+			for i := len(asked) - 1; i >= 0; i-- {
+				out = append(out, rows[asked[i]])
+			}
+			return json.Marshal(out)
+		}
+		store := beads.NewBdStore("/city", runner)
+		got, err := store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, Live: true})
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if listCalls < 2 {
+			t.Fatalf("bd list calls = %d, want the ids read in several batches", listCalls)
+		}
+		if len(got) != n {
+			t.Fatalf("List rows = %d, want %d", len(got), n)
+		}
+		for i, b := range got {
+			if want := ids[n-1-i]; b.ID != want {
+				t.Fatalf("row %d = %s, want %s (newest first across every batch)", i, b.ID, want)
+			}
+		}
+	})
+}
+
+// TestBdStoreListByIDsFailsClosedOnWispQueryError pins that a failed wisp-tier
+// read of an exact-ID lookup reports the failure: a holder that lives only in
+// the wisp tier must not read as absent because its read failed.
+func TestBdStoreListByIDsFailsClosedOnWispQueryError(t *testing.T) {
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "list":
+			return []byte(`[]`), nil
+		case "query":
+			return nil, errors.New("issue not found: bd-wisp-holder")
+		default:
+			return nil, fmt.Errorf("unexpected command %v", args)
+		}
+	}
+	store := beads.NewBdStore("/city", runner)
+	got, err := store.List(beads.ListQuery{
+		IDs:           []string{"bd-wisp-holder"},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+		Live:          true,
+	})
+	if err == nil {
+		t.Fatalf("List = %+v, nil error; want the failed wisp read reported", got)
+	}
 }

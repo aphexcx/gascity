@@ -13,24 +13,31 @@ import (
 // of closes from becoming a burst of bd processes.
 const beadCloseAutocloseWorkers = 2
 
-// beadCloseAutocloseQueueCap bounds the passes waiting for a worker. A close
-// that finds the queue full is reported on stderr and its pass is skipped.
-const beadCloseAutocloseQueueCap = 1024
+// beadCloseAutocloseBacklogReport is the first backlog size the queue reports
+// on stderr. It reports again each time the backlog doubles past that.
+const beadCloseAutocloseBacklogReport = 1024
 
 // beadCloseAutocloseQueue runs every autoclose pass the controller dispatches.
-var beadCloseAutocloseQueue = newBoundedTaskQueue(beadCloseAutocloseWorkers, beadCloseAutocloseQueueCap, os.Stderr)
+var beadCloseAutocloseQueue = newBoundedTaskQueue(beadCloseAutocloseWorkers, beadCloseAutocloseBacklogReport, os.Stderr)
 
 // boundedTaskQueue runs submitted tasks in FIFO order on at most a fixed
-// number of goroutines. Workers start when a task arrives and exit as soon as
-// the queue is empty, so an idle queue holds no goroutines and needs no
-// shutdown.
+// number of goroutines. It bounds concurrency, never the backlog: every
+// submitted task runs. An autoclose pass is the only dispatch of its bead.closed
+// event, and the sweep that backs it up skips stepless workflow roots, so a
+// dropped pass could leave a root open for good. Workers start when a task
+// arrives and exit as soon as the queue is empty, so an idle queue holds no
+// goroutines and needs no shutdown.
 type boundedTaskQueue struct {
-	mu       sync.Mutex
-	pending  []boundedTask
-	running  int
-	workers  int
-	capacity int
-	stderr   io.Writer
+	mu      sync.Mutex
+	pending []boundedTask
+	running int
+	workers int
+	// reportAt is the first backlog size reported on stderr; nextReport is
+	// the next one, doubled after each report and reset once the backlog
+	// drains.
+	reportAt   int
+	nextReport int
+	stderr     io.Writer
 }
 
 type boundedTask struct {
@@ -38,33 +45,39 @@ type boundedTask struct {
 	fn    func()
 }
 
-func newBoundedTaskQueue(workers, capacity int, stderr io.Writer) *boundedTaskQueue {
+func newBoundedTaskQueue(workers, reportAt int, stderr io.Writer) *boundedTaskQueue {
+	reportAt = max(reportAt, 1)
 	return &boundedTaskQueue{
-		workers:  max(workers, 1),
-		capacity: max(capacity, 1),
-		stderr:   stderr,
+		workers:    max(workers, 1),
+		reportAt:   reportAt,
+		nextReport: reportAt,
+		stderr:     stderr,
 	}
 }
 
-// Submit queues fn and reports whether it was accepted. A full queue refuses
-// the task and says so on stderr, naming label.
-func (q *boundedTaskQueue) Submit(label string, fn func()) bool {
+// Submit queues fn behind every task already waiting. It never refuses a
+// task. A backlog that reaches the report size, and each doubling past it, is
+// reported on stderr, naming label.
+func (q *boundedTaskQueue) Submit(label string, fn func()) {
 	q.mu.Lock()
-	if len(q.pending) >= q.capacity {
-		q.mu.Unlock()
-		fmt.Fprintf(q.stderr, "autoclose: queue full (%d waiting); skipped the pass for %s\n", q.capacity, label) //nolint:errcheck // best-effort stderr
-		return false
-	}
 	q.pending = append(q.pending, boundedTask{label: label, fn: fn})
+	waiting := len(q.pending)
+	report := waiting >= q.nextReport
+	if report {
+		q.nextReport = waiting * 2
+	}
+	stderr := q.stderr
 	startWorker := q.running < q.workers
 	if startWorker {
 		q.running++
 	}
 	q.mu.Unlock()
+	if report {
+		fmt.Fprintf(stderr, "autoclose: %d passes waiting for %d workers (latest: %s); none are dropped\n", waiting, q.workers, label) //nolint:errcheck // best-effort stderr
+	}
 	if startWorker {
 		go q.work()
 	}
-	return true
 }
 
 func (q *boundedTaskQueue) work() {
@@ -72,6 +85,7 @@ func (q *boundedTaskQueue) work() {
 		q.mu.Lock()
 		if len(q.pending) == 0 {
 			q.running--
+			q.nextReport = q.reportAt
 			q.mu.Unlock()
 			return
 		}

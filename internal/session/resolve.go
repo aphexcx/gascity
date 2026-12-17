@@ -13,6 +13,10 @@ import (
 var (
 	ErrSessionNotFound = errors.New("session not found")
 	ErrAmbiguous       = errors.New("ambiguous session identifier")
+	// ErrSessionLookupIncomplete reports a metadata lookup whose ownership
+	// re-read did not return every candidate it found. The lookup fails
+	// closed: an unread holder is never treated as absent.
+	ErrSessionLookupIncomplete = errors.New("session lookup incomplete")
 )
 
 // ResolveSessionID resolves a user-provided identifier to a bead ID.
@@ -168,8 +172,14 @@ func listSessionBeadsByMetadata(store beads.Store, key, value string, allowClose
 // repair between the two legs cannot drop a holder from both queries. Any
 // candidate IDs are then re-read in one batched live ID-scoped List so
 // canonical ownership uses the exact same freshness and cross-tier precedence
-// as List itself (never a stale cache Get or single-tier Get) while preserving
-// backend ordering.
+// as List itself (never a stale cache Get or single-tier Get).
+//
+// The answer is in the re-read's order: the store's own list order over the
+// union of both legs, which is the order one metadata List over the same rows
+// gives, never the order the legs were read in. Every candidate must come back
+// from the re-read; a candidate it omits is a read that did not finish, so the
+// lookup fails with ErrSessionLookupIncomplete rather than treating that holder
+// as gone.
 func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, key, value string, repair bool) ([]beads.Bead, error) {
 	key = strings.TrimSpace(key)
 	value = strings.TrimSpace(value)
@@ -238,14 +248,35 @@ func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, ke
 	if err != nil {
 		return nil, err
 	}
+	returned := make(map[string]struct{}, len(owners))
 	matched := make([]beads.Bead, 0, len(owners))
 	for _, b := range owners {
-		if _, ok := candidateIDs[b.ID]; !ok || !base.Matches(b) {
+		if _, ok := candidateIDs[b.ID]; !ok {
+			continue
+		}
+		returned[b.ID] = struct{}{}
+		if !base.Matches(b) {
 			continue
 		}
 		matched = append(matched, b)
 	}
+	if missing := unreadSessionCandidates(ids, returned); len(missing) > 0 {
+		return nil, fmt.Errorf("session lookup %s=%q: ownership re-read did not return candidate(s) %s: %w",
+			key, value, strings.Join(missing, ", "), ErrSessionLookupIncomplete)
+	}
 	return finishSessionMetadataMatches(store, matched, repair), nil
+}
+
+// unreadSessionCandidates lists, in candidate order, the ids the ownership
+// re-read did not return.
+func unreadSessionCandidates(ids []string, returned map[string]struct{}) []string {
+	var missing []string
+	for _, id := range ids {
+		if _, ok := returned[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	return missing
 }
 
 func finishSessionMetadataMatches(store beads.Store, rows []beads.Bead, repair bool) []beads.Bead {

@@ -757,7 +757,7 @@ func maintenanceStartupLine(interval time.Duration, active bool) string {
 
 // beadCloseAutocloseDispatch controls how convoy/wisp/molecule autoclose are
 // dispatched after a bead.closed event for beadID. Default queues the pass on
-// beadCloseAutocloseQueue (best-effort, non-blocking, at most
+// beadCloseAutocloseQueue (non-blocking, never dropped, at most
 // beadCloseAutocloseWorkers passes at once). Tests swap to a synchronous call
 // for deterministic assertions.
 var beadCloseAutocloseDispatch = func(beadID string, fn func()) {

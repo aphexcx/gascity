@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 )
@@ -135,13 +136,11 @@ func drainAutocloseQueue(t *testing.T) {
 		close(together)
 	}()
 	for range beadCloseAutocloseWorkers {
-		if !beadCloseAutocloseQueue.Submit("drain barrier", func() {
+		beadCloseAutocloseQueue.Submit("drain barrier", func() {
 			arrived.Done()
 			<-together
 			finished.Done()
-		}) {
-			t.Fatal("autoclose queue refused a drain barrier")
-		}
+		})
 	}
 	waitGroupOrFail(t, &finished, "the autoclose queue to drain")
 }
@@ -170,7 +169,7 @@ func TestBoundedTaskQueueRunsInOrderOnCappedWorkers(t *testing.T) {
 	var done sync.WaitGroup
 	for i := range 8 {
 		done.Add(1)
-		if !q.Submit(fmt.Sprintf("task %d", i), func() {
+		q.Submit(fmt.Sprintf("task %d", i), func() {
 			defer done.Done()
 			n := inflight.Add(1)
 			defer inflight.Add(-1)
@@ -180,9 +179,7 @@ func TestBoundedTaskQueueRunsInOrderOnCappedWorkers(t *testing.T) {
 			mu.Lock()
 			order = append(order, i)
 			mu.Unlock()
-		}) {
-			t.Fatalf("Submit(task %d) refused with room in the queue", i)
-		}
+		})
 	}
 	waitGroupOrFail(t, &done, "the queued tasks")
 	if got := maxSeen.Load(); got != 1 {
@@ -195,31 +192,38 @@ func TestBoundedTaskQueueRunsInOrderOnCappedWorkers(t *testing.T) {
 	}
 }
 
-// TestBoundedTaskQueueRefusesAndReportsWhenFull pins the overflow contract: a
-// task submitted while the queue holds capacity waiting tasks is refused, the
-// refusal names the task on stderr, and the accepted tasks still run.
-func TestBoundedTaskQueueRefusesAndReportsWhenFull(t *testing.T) {
+// TestBoundedTaskQueueKeepsBacklogAndReportsGrowth pins the backlog contract:
+// the queue caps how many tasks run at once, never how many wait. A task that
+// arrives behind a long backlog is kept and runs; the backlog is reported on
+// stderr when it reaches the report size and again each time it doubles.
+func TestBoundedTaskQueueKeepsBacklogAndReportsGrowth(t *testing.T) {
 	var stderr bytes.Buffer
-	q := newBoundedTaskQueue(1, 1, &stderr)
+	q := newBoundedTaskQueue(1, 2, &stderr)
 	block := make(chan struct{})
 	started := make(chan struct{})
+	const backlog = 9
 	var ran sync.WaitGroup
-	ran.Add(2)
-	if !q.Submit("first", func() { close(started); <-block; ran.Done() }) {
-		t.Fatal("Submit(first) refused on an empty queue")
+	ran.Add(1 + backlog)
+	q.Submit("first", func() { close(started); <-block; ran.Done() })
+	<-started // the only worker holds "first"; everything after it waits
+	for i := range backlog {
+		q.Submit(fmt.Sprintf("task %d", i), ran.Done)
 	}
-	<-started // the worker took "first"; the queue is empty again
-	if !q.Submit("second", ran.Done) {
-		t.Fatal("Submit(second) refused with one free slot")
+	q.mu.Lock()
+	waiting := len(q.pending)
+	q.mu.Unlock()
+	if waiting != backlog {
+		t.Fatalf("waiting = %d, want all %d kept", waiting, backlog)
 	}
-	if q.Submit("third", func() { t.Error("the refused task ran") }) {
-		t.Fatal("Submit(third) accepted past capacity")
+	reports := strings.Count(stderr.String(), "passes waiting")
+	if reports != 3 { // at 2, 4 and 8 waiting
+		t.Fatalf("stderr = %q, want the backlog reported at 2, 4 and 8 waiting", stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "skipped the pass for third") {
-		t.Fatalf("stderr = %q, want the refusal to name the skipped task", stderr.String())
+	if !strings.Contains(stderr.String(), "8 passes waiting") || strings.Contains(stderr.String(), "skipped") {
+		t.Fatalf("stderr = %q, want the size reported and nothing skipped", stderr.String())
 	}
 	close(block)
-	waitGroupOrFail(t, &ran, "the two accepted tasks")
+	waitGroupOrFail(t, &ran, "every queued task")
 }
 
 // TestBoundedTaskQueueWorkersExitWhenIdle pins that an idle queue holds no
@@ -244,4 +248,107 @@ func TestBoundedTaskQueueWorkersExitWhenIdle(t *testing.T) {
 			t.Fatalf("after drain running=%d waiting=%d, want 0 and 0", running, waiting)
 		}
 	})
+}
+
+// TestApplyBeadEventToStoresKeepsAutocloseBehindABacklog is the gate r1 MAJOR 4
+// sequence: with both workers busy and a full report-size backlog waiting, the
+// next close is the sole item tracked by a synthetic input convoy for a
+// stepless graph.v2 root. Its pass is kept and runs once the backlog drains,
+// and closes the root. The periodic sweep never closes a stepless root, so a
+// dropped pass would leave it open for good.
+func TestApplyBeadEventToStoresKeepsAutocloseBehindABacklog(t *testing.T) {
+	drainAutocloseQueue(t)
+	q := beadCloseAutocloseQueue
+	var reported bytes.Buffer
+	q.mu.Lock()
+	prevStderr := q.stderr
+	q.stderr = &reported
+	q.mu.Unlock()
+	t.Cleanup(func() {
+		q.mu.Lock()
+		q.stderr = prevStderr
+		q.mu.Unlock()
+	})
+
+	store := beads.NewMemStore()
+	issue, err := store.Create(beads.Bead{Title: "work issue", Type: "task"})
+	if err != nil {
+		t.Fatalf("Create(issue): %v", err)
+	}
+	convoy, err := store.Create(beads.Bead{
+		Title:    "synthetic input convoy",
+		Type:     "convoy",
+		Metadata: map[string]string{beadmeta.SyntheticMetadataKey: "true"},
+	})
+	if err != nil {
+		t.Fatalf("Create(convoy): %v", err)
+	}
+	if err := store.DepAdd(convoy.ID, issue.ID, "tracks"); err != nil {
+		t.Fatalf("DepAdd(tracks): %v", err)
+	}
+	root, err := store.Create(beads.Bead{
+		Title: "mol-focus-review",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:            "workflow",
+			beadmeta.FormulaContractMetadataKey: "graph.v2",
+			beadmeta.InputConvoyIDMetadataKey:   convoy.ID,
+			"gc.var.issue":                      issue.ID,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create(root): %v", err)
+	}
+	if err := store.Close(issue.ID); err != nil {
+		t.Fatalf("Close(issue): %v", err)
+	}
+	cs := &controllerState{
+		beadStores: map[string]beads.Store{"test": store},
+		pokeCh:     make(chan struct{}, 1),
+	}
+
+	// Hold every worker, then queue a full report-size backlog behind them.
+	hold := make(chan struct{})
+	var released sync.Once
+	release := func() { released.Do(func() { close(hold) }) }
+	t.Cleanup(release)
+	var holding sync.WaitGroup
+	holding.Add(beadCloseAutocloseWorkers)
+	for range beadCloseAutocloseWorkers {
+		q.Submit("held pass", func() { holding.Done(); <-hold })
+	}
+	waitGroupOrFail(t, &holding, "every worker to hold a pass")
+	for range beadCloseAutocloseBacklogReport {
+		q.Submit("backlog pass", func() {})
+	}
+
+	payload, err := json.Marshal(beads.Bead{ID: issue.ID, Title: "work issue", Status: "closed", Type: "task"})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	cs.applyBeadEventToStores(events.Event{
+		Type:    events.BeadClosed,
+		Actor:   "agent",
+		Subject: issue.ID,
+		Payload: payload,
+	})
+	q.mu.Lock()
+	waiting := len(q.pending)
+	q.mu.Unlock()
+	if waiting != beadCloseAutocloseBacklogReport+1 {
+		t.Fatalf("waiting = %d, want the backlog plus the new close (%d)", waiting, beadCloseAutocloseBacklogReport+1)
+	}
+
+	release()
+	drainAutocloseQueue(t)
+	got, err := store.Get(root.ID)
+	if err != nil {
+		t.Fatalf("Get(root): %v", err)
+	}
+	if got.Status != "closed" {
+		t.Fatalf("stepless graph.v2 root status = %q, want closed by the pass queued behind the backlog", got.Status)
+	}
+	if !strings.Contains(reported.String(), "passes waiting") {
+		t.Fatalf("queue stderr = %q, want the backlog reported", reported.String())
+	}
 }

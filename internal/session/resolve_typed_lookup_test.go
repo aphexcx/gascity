@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -1033,21 +1035,18 @@ func (f *fakeBdCLIState) run(_, _ string, args ...string) ([]byte, error) {
 	}
 	switch args[0] {
 	case "show":
-		var wantIDs []string
+		// Get's road (one id). The metadata lookups' ownership re-read must
+		// never come here: bd show records the shown id in
+		// .beads/last-touched.
+		var out []beads.Bead
 		for _, a := range args[1:] {
 			if strings.HasPrefix(a, "-") {
 				continue
 			}
-			wantIDs = append(wantIDs, a)
-		}
-		wantSet := make(map[string]bool, len(wantIDs))
-		for _, id := range wantIDs {
-			wantSet[id] = true
-		}
-		var out []beads.Bead
-		for _, b := range f.durable {
-			if wantSet[b.ID] {
-				out = append(out, b)
+			for _, b := range f.durable {
+				if b.ID == a {
+					out = append(out, b)
+				}
 			}
 		}
 		if len(out) == 0 {
@@ -1058,9 +1057,16 @@ func (f *fakeBdCLIState) run(_, _ string, args ...string) ([]byte, error) {
 		var typeFilter, labelFilter, statusFilter string
 		includeAll := false
 		metaFilter := map[string]string{}
+		var idFilter map[string]bool
 		for i := 1; i < len(args); i++ {
 			a := args[i]
 			switch {
+			case a == "--id" && i+1 < len(args):
+				i++
+				idFilter = map[string]bool{}
+				for _, id := range strings.Split(args[i], ",") {
+					idFilter[id] = true
+				}
 			case a == "--all":
 				includeAll = true
 			case strings.HasPrefix(a, "--type="):
@@ -1078,6 +1084,9 @@ func (f *fakeBdCLIState) run(_, _ string, args ...string) ([]byte, error) {
 		}
 		out := make([]beads.Bead, 0)
 		for _, b := range f.durable {
+			if idFilter != nil && !idFilter[b.ID] {
+				continue
+			}
 			if !includeAll && statusFilter == "" && b.Status == "closed" {
 				continue
 			}
@@ -1095,6 +1104,7 @@ func (f *fakeBdCLIState) run(_, _ string, args ...string) ([]byte, error) {
 			}
 			out = append(out, b)
 		}
+		sortFakeBdListDefaultOrder(out)
 		return json.Marshal(out)
 	case "query":
 		var expr string
@@ -1129,6 +1139,27 @@ func (f *fakeBdCLIState) run(_, _ string, args ...string) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("unexpected bd command: %v", args)
 	}
+}
+
+// sortFakeBdListDefaultOrder puts rows into bd list's default order:
+// priority (unset as 2), then newest first, then id.
+func sortFakeBdListDefaultOrder(rows []beads.Bead) {
+	priority := func(b beads.Bead) int {
+		if b.Priority == nil {
+			return 2
+		}
+		return *b.Priority
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if pa, pb := priority(a), priority(b); pa != pb {
+			return pa < pb
+		}
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.After(b.CreatedAt)
+		}
+		return a.ID < b.ID
+	})
 }
 
 func beadSliceHasLabel(labels []string, want string) bool {
@@ -1367,4 +1398,139 @@ func TestEnsureSessionNameAvailable_BatchesHistoricalHolderOwnershipReads(t *tes
 	if len(spy.listCalls) > 15 {
 		t.Fatalf("List calls = %d, want small bounded constant (<= 15)", len(spy.listCalls))
 	}
+}
+
+// TestResolveSession_BdStoreKeepsBdListOrderAcrossTypedAndEmptyTypeLegs is the
+// gate r1 MAJOR 3 sequence: two open, equal-priority sessions for one template
+// with different runtime names and no agent_name or pool metadata, the newer
+// typed and the older empty-type with gc:session. One metadata bd list answers
+// newest first, so the base picked the newer record; the two-leg lookup must
+// answer in that same order on every call, before and after the older record's
+// type is repaired.
+func TestResolveSession_BdStoreKeepsBdListOrderAcrossTypedAndEmptyTypeLegs(t *testing.T) {
+	older := beads.Bead{
+		ID:        "bd-older",
+		Title:     "older empty-type session",
+		Status:    "open",
+		CreatedAt: time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC),
+		Labels:    []string{session.LabelSession},
+		Metadata:  map[string]string{"template": "frontend/worker", "session_name": "frontend-worker-old"},
+	}
+	newer := beads.Bead{
+		ID:        "bd-newer",
+		Title:     "newer typed session",
+		Status:    "open",
+		Type:      session.BeadType,
+		CreatedAt: time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC),
+		Labels:    []string{session.LabelSession},
+		Metadata:  map[string]string{"template": "frontend/worker", "session_name": "frontend-worker-new"},
+	}
+	cli := &fakeBdCLIState{durable: []beads.Bead{older, newer}}
+	store := beads.NewBdStore(t.TempDir(), cli.run)
+
+	for call := 1; call <= 2; call++ {
+		got, err := session.ExactMetadataSessionCandidates(store, false, map[string]string{"template": "frontend/worker"})
+		if err != nil {
+			t.Fatalf("call %d: ExactMetadataSessionCandidates: %v", call, err)
+		}
+		if len(got) != 2 || got[0].ID != newer.ID || got[1].ID != older.ID {
+			ids := make([]string, len(got))
+			for i, b := range got {
+				ids[i] = b.ID
+			}
+			t.Fatalf("call %d: candidate order = %v, want [%s %s] (bd list's newest-first order)", call, ids, newer.ID, older.ID)
+		}
+		if call == 1 {
+			// Apply the repair the first call issued, as bd would.
+			for i := range cli.durable {
+				if cli.durable[i].ID == older.ID {
+					cli.durable[i].Type = session.BeadType
+				}
+			}
+		}
+	}
+	for _, c := range cli.calls {
+		if c[0] == "show" {
+			t.Fatalf("lookup ran bd show (moves .beads/last-touched): %v", c)
+		}
+	}
+}
+
+// omitOnIDReadStore drops omitID from every exact-ID List, as an incomplete
+// ownership read would, while the metadata candidate reads still see it.
+type omitOnIDReadStore struct {
+	beads.Store
+	omitID string
+}
+
+func (s *omitOnIDReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	if err != nil || len(q.IDs) == 0 {
+		return rows, err
+	}
+	kept := rows[:0]
+	for _, b := range rows {
+		if b.ID != s.omitID {
+			kept = append(kept, b)
+		}
+	}
+	return kept, nil
+}
+
+// TestSessionOwnershipFailsClosedWhenReReadOmitsCandidate is gate r1 MAJOR 1:
+// a candidate the metadata reads found and the ownership re-read did not return
+// is never taken as absent. The lookup fails instead, so a live holder's name
+// is never released by an incomplete read.
+func TestSessionOwnershipFailsClosedWhenReReadOmitsCandidate(t *testing.T) {
+	t.Run("sole_live_holder_omitted", func(t *testing.T) {
+		inner := beads.NewMemStore()
+		live, err := inner.Create(beads.Bead{
+			Type:     session.BeadType,
+			Labels:   []string{session.LabelSession},
+			Metadata: map[string]string{"session_name": "worker"},
+		})
+		if err != nil {
+			t.Fatalf("Create(live): %v", err)
+		}
+		store := &omitOnIDReadStore{Store: inner, omitID: live.ID}
+
+		if err := session.EnsureSessionNameAvailableWithConfigForOwner(store, nil, "worker", "", ""); !errors.Is(err, session.ErrSessionLookupIncomplete) {
+			t.Fatalf("EnsureSessionNameAvailable(worker) err = %v, want ErrSessionLookupIncomplete while the live holder's read is missing", err)
+		}
+		if id, err := session.ResolveSessionID(store, "worker"); !errors.Is(err, session.ErrSessionLookupIncomplete) {
+			t.Fatalf("ResolveSessionID(worker) = (%q, %v), want ErrSessionLookupIncomplete, not a result or not-found", id, err)
+		}
+	})
+
+	t.Run("live_holder_omitted_closed_holder_returned", func(t *testing.T) {
+		inner := beads.NewMemStore()
+		closed, err := inner.Create(beads.Bead{
+			Type:     session.BeadType,
+			Labels:   []string{session.LabelSession},
+			Metadata: map[string]string{"session_name": "worker", "manual_session": "true"},
+		})
+		if err != nil {
+			t.Fatalf("Create(closed): %v", err)
+		}
+		if err := inner.Close(closed.ID); err != nil {
+			t.Fatalf("Close(closed): %v", err)
+		}
+		live, err := inner.Create(beads.Bead{
+			Type:     session.BeadType,
+			Labels:   []string{session.LabelSession},
+			Metadata: map[string]string{"session_name": "worker"},
+		})
+		if err != nil {
+			t.Fatalf("Create(live): %v", err)
+		}
+		store := &omitOnIDReadStore{Store: inner, omitID: live.ID}
+
+		err = session.EnsureSessionNameAvailableWithConfigForOwner(store, nil, "worker", "", "")
+		if !errors.Is(err, session.ErrSessionLookupIncomplete) {
+			t.Fatalf("EnsureSessionNameAvailable(worker) err = %v, want ErrSessionLookupIncomplete", err)
+		}
+		if !strings.Contains(err.Error(), live.ID) {
+			t.Fatalf("EnsureSessionNameAvailable(worker) err = %v, want it to name the unread holder %s", err, live.ID)
+		}
+	})
 }
