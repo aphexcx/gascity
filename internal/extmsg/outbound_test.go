@@ -81,6 +81,57 @@ func newOutboundTestRig(t *testing.T) (Services, *stubAdapter, *[]capturedEvent,
 	return fabric, adapter, &captured, deps
 }
 
+type pausedReceiptStore struct {
+	beads.Store
+	resume <-chan struct{}
+}
+
+func (s *pausedReceiptStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	<-s.resume
+	return rows, err
+}
+
+func TestOutboundReservationAcrossStoreReload(t *testing.T) {
+	for _, prior := range []string{"absent", "refused"} {
+		t.Run(prior, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store := beads.NewMemStore()
+				req := PublishRequest{SessionID: "sender", IdempotencyKey: "reload", Text: "hello"}
+				if prior == "refused" {
+					svc := NewServices(store)
+					id, _, err := svc.outbound.reserve(t.Context(), req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					svc.outbound.finish(id, *refusedPublish(req, PublishFailureAuth))
+				}
+
+				resume := make(chan struct{})
+				var ids [2]string
+				for i := range ids {
+					svc := NewServices(&pausedReceiptStore{Store: store, resume: resume})
+					go func() {
+						id, replay, err := svc.outbound.reserve(t.Context(), req)
+						if err != nil || (id == "" && (replay == nil || replay.Delivered != nil)) {
+							t.Errorf("reservation %d: id=%q replay=%+v err=%v", i, id, replay, err)
+						}
+						ids[i] = id
+					}()
+				}
+				// Both requests are now blocked, either holding a snapshot of
+				// the same row or waiting for the other wrapper's reservation.
+				synctest.Wait()
+				close(resume)
+				synctest.Wait()
+				if (ids[0] == "") == (ids[1] == "") {
+					t.Fatalf("want exactly one publish reservation, got %q", ids)
+				}
+			})
+		})
+	}
+}
+
 func TestOutboundReservationIsNotReadyWork(t *testing.T) {
 	store := beads.NewMemStore()
 	svc := NewServices(store)
@@ -105,7 +156,7 @@ func TestHandleOutboundRefusalCanRetryButUncertainPostCannot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport := &recordingTransport{reply: `{"delivered":false,"failure_kind":"auth"}`}
+	transport := &recordingTransport{reply: `{"delivered":false,"failure_kind":"auth","conversation":{"conversation_id":"other"}}`}
 	adapter := NewHTTPAdapter("test", "http://local.invalid", AdapterCapabilities{})
 	adapter.client.Transport = transport
 	deps.Registry.Register(AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, adapter)
@@ -121,7 +172,9 @@ func TestHandleOutboundRefusalCanRetryButUncertainPostCannot(t *testing.T) {
 	if r := send(); r.Delivered == nil || r.Accepted() || r.FailureKind != PublishFailureAuth {
 		t.Fatalf("auth refusal = %+v, want false", r)
 	}
-	if r, err := fabric.OutboundReceipt("sender", "key"); err != nil || r.Delivered == nil || r.Accepted() {
+	want := ref
+	want.ConversationID = "other"
+	if r, err := fabric.OutboundReceipt("sender", "key"); err != nil || r.Delivered == nil || r.Accepted() || r.Conversation != want {
 		t.Fatalf("stored refusal = %+v, %v", r, err)
 	}
 	// Some adapters report a timeout on their own provider POST as transient.

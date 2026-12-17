@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -122,6 +123,19 @@ func (p *proxyProcessInstance) Status() Status {
 	return out
 }
 
+// ReverseProxy closes the body before copying trailers. The transport can
+// populate even undeclared trailers at EOF, after ModifyResponse has run.
+type proxyResponseBody struct {
+	io.ReadCloser
+	response *http.Response
+}
+
+func (b proxyResponseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.response.Trailer.Del(proxyNotForwardedHeader)
+	return err
+}
+
 func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request, subpath string) bool {
 	p.mu.Lock()
 	ready := !p.closed && p.cmd != nil && p.status.LocalState == "ready"
@@ -141,6 +155,10 @@ func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request
 		ModifyResponse: func(resp *http.Response) error {
 			// Only this proxy can attest that a request was never forwarded.
 			resp.Header.Del(proxyNotForwardedHeader)
+			resp.Trailer.Del(proxyNotForwardedHeader)
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				resp.Body = proxyResponseBody{ReadCloser: resp.Body, response: resp}
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {

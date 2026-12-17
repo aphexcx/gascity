@@ -1,6 +1,7 @@
 package workspacesvc
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -104,6 +105,52 @@ func setHelperPassthrough(t *testing.T) {
 	prev := extraHelperEnv
 	extraHelperEnv = []string{"GC_TESTENV_PASSTHROUGH=" + helperPassthroughForTests}
 	t.Cleanup(func() { extraHelperEnv = prev })
+}
+
+func TestProxyProcessStripsUpstreamMarker(t *testing.T) {
+	for _, declared := range []bool{true, false} {
+		t.Run(strconv.FormatBool(declared), func(t *testing.T) {
+			p := &proxyProcessInstance{cmd: &exec.Cmd{}, status: Status{LocalState: "ready"}}
+			p.transport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+				client, server := net.Pipe()
+				go func() {
+					defer server.Close() //nolint:errcheck // best-effort pipe cleanup
+					req, err := http.ReadRequest(bufio.NewReader(server))
+					if err != nil {
+						t.Errorf("reading publish: %v", err)
+						return
+					}
+					_ = req.Body.Close()
+					trailers := "X-Trace"
+					if declared {
+						trailers += ", " + proxyNotForwardedHeader
+					}
+					_, err = fmt.Fprintf(server, "HTTP/1.1 503 Unavailable\r\nTransfer-Encoding: chunked\r\n"+
+						"Trailer: %s\r\n%s: true\r\n\r\n0\r\n%s: true\r\nX-Trace: kept\r\n\r\n",
+						trailers, proxyNotForwardedHeader, proxyNotForwardedHeader)
+					if err != nil {
+						t.Errorf("writing response: %v", err)
+					}
+				}()
+				return client, nil
+			}}
+			defer p.transport.CloseIdleConnections()
+			rec := httptest.NewRecorder()
+			p.HandleHTTP(rec, httptest.NewRequest(http.MethodPost, "/publish", nil), "/publish")
+			resp := rec.Result()
+			if err := resp.Body.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusServiceUnavailable || resp.Trailer.Get("X-Trace") != "kept" {
+				t.Fatalf("lost upstream response: HTTP %d trailers %v", resp.StatusCode, resp.Trailer)
+			}
+			// The loopback transport observes the live header map after ServeHTTP.
+			if rec.Header().Get(proxyNotForwardedHeader) != "" || resp.Header.Get(proxyNotForwardedHeader) != "" ||
+				resp.Trailer.Get(proxyNotForwardedHeader) != "" {
+				t.Fatalf("upstream marker exposed: headers %v trailers %v", rec.Header(), resp.Trailer)
+			}
+		})
+	}
 }
 
 func TestProxyProcessMarksUnforwardedRequest(t *testing.T) {

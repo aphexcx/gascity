@@ -975,6 +975,7 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 
 	// Swap under short critical section.
 	var oldCityStore beads.Store
+	var oldExtSvc *extmsg.Services
 	var oldRigStores map[string]beads.Store
 	cs.mu.Lock()
 	cs.cfg = cfg
@@ -993,12 +994,15 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 		cs.storeMetadataSignature = storeSignature
 	}
 	if extSvc != nil {
+		oldExtSvc = cs.extmsgSvc
 		cs.extmsgSvc = extSvc
 	}
 	// Keep prior non-nil store/provider if reopen fails.
 	cs.mu.Unlock()
 	if cityStore != nil && oldCityStore != nil && oldCityStore != cityStore {
-		scheduleCloseBeadStoreHandle("city bead store", oldCityStore)
+		oldExtSvc.RetireOutbound(func() {
+			scheduleCloseBeadStoreHandle("city bead store", oldCityStore)
+		})
 	}
 	scheduleCloseReplacedBeadStoreHandles(oldRigStores, stores)
 }

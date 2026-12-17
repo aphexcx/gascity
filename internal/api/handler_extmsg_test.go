@@ -81,7 +81,7 @@ func (s *outboundFaultStore) SetMetadata(id, key, value string) error {
 	return s.Store.SetMetadata(id, key, value)
 }
 
-func outboundFixture(t *testing.T) (*outboundFaultStore, func(extmsg.TransportAdapter) *httptest.ResponseRecorder) {
+func outboundFixture(t *testing.T, key string) (*outboundFaultStore, func(extmsg.TransportAdapter) *httptest.ResponseRecorder) {
 	t.Helper()
 	fs, srv, services, ref := newExtMsgAgentBindingFixture(t)
 	store := &outboundFaultStore{Store: fs.cityBeadStore}
@@ -92,12 +92,35 @@ func outboundFixture(t *testing.T) (*outboundFaultStore, func(extmsg.TransportAd
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := map[string]any{"session_id": source.ID, "conversation": conversationBody(ref), "text": "hello", "idempotency_key": "retry"}
+	body := map[string]any{"session_id": source.ID, "conversation": conversationBody(ref), "text": "hello", "idempotency_key": key}
 	return store, func(adapter extmsg.TransportAdapter) *httptest.ResponseRecorder {
 		fs.adapterReg.Register(extmsg.AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, adapter)
 		rec := postExtMsg(t, fs, srv, "/extmsg/outbound", body)
 		srv.waitForBackground()
 		return rec
+	}
+}
+
+func TestExtMsgOutboundCallbackPrivacy(t *testing.T) {
+	const password = "dummy-callback-password"
+	const callback = "https://dummy-user:" + password + "@private.invalid:bad/path?dummy-query"
+	for _, key := range []string{"", "retry"} {
+		t.Run("key="+key, func(t *testing.T) {
+			_, send := outboundFixture(t, key)
+			var logs bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(previous) })
+			rec := send(extmsg.NewHTTPAdapter("test", callback, extmsg.AdapterCapabilities{}))
+			if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), `"code":"validation-failed"`) {
+				t.Errorf("expected validation refusal, got HTTP %d", rec.Code)
+			}
+			for _, part := range []string{password, "dummy-user", "private.invalid", "dummy-query"} {
+				if strings.Contains(rec.Body.String(), part) || strings.Contains(logs.String(), part) {
+					t.Fatal("callback details exposed in response or log")
+				}
+			}
+		})
 	}
 }
 
@@ -109,12 +132,12 @@ func TestExtMsgOutboundPreDispatchRefusal(t *testing.T) {
 	}{
 		{"malformed", "http://[::1", "", http.StatusUnprocessableEntity, 0},
 		{"scheme", "ftp://local.invalid", "transient", http.StatusOK, 0},
-		{"no callback with store down", "", "unsupported", http.StatusOK, 0},
+		{"no callback with store down", "", "", http.StatusServiceUnavailable, 0},
 		{"local proxy unavailable", local, "transient", http.StatusOK, http.StatusServiceUnavailable},
 		{"local proxy dial refused", local, "transient", http.StatusOK, http.StatusBadGateway},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store, send := outboundFixture(t)
+			store, send := outboundFixture(t, "retry")
 			if tc.callback == "" {
 				store.fail = "lookup"
 			}
@@ -138,10 +161,39 @@ func TestExtMsgOutboundPreDispatchRefusal(t *testing.T) {
 	}
 }
 
+func TestExtMsgOutboundDisabledCallbackLookupFailure(t *testing.T) {
+	for _, prior := range []string{"accepted", "unknown"} {
+		t.Run(prior, func(t *testing.T) {
+			store, send := outboundFixture(t, "retry")
+			var adapter extmsg.TransportAdapter = &testExtMsgAdapter{}
+			want := `"Delivered":true`
+			if prior == "unknown" {
+				adapter = extmsg.NewHTTPAdapter("test", "http://localhost/v0/city/test/svc/bridge", extmsg.AdapterCapabilities{}).
+					WithLocalTransport("test", loopbackTransport{h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.WriteHeader(http.StatusServiceUnavailable)
+					})})
+				want = `"Delivered":null`
+			}
+			if rec := send(adapter); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+				t.Fatalf("initial send: HTTP %d %s", rec.Code, rec.Body)
+			}
+			store.fail = "lookup"
+			disabled := extmsg.NewHTTPAdapter("test", "", extmsg.AdapterCapabilities{})
+			if rec := send(disabled); rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), `"Delivered":false`) {
+				t.Fatalf("lost prior delivery evidence: HTTP %d %s", rec.Code, rec.Body)
+			}
+			store.fail = ""
+			if rec := send(disabled); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), want) {
+				t.Fatalf("replay: HTTP %d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+}
+
 func TestExtMsgOutboundReservationFault(t *testing.T) {
 	for _, op := range []string{"lookup", "decode", "create", "claim"} {
 		t.Run(op, func(t *testing.T) {
-			store, send := outboundFixture(t)
+			store, send := outboundFixture(t, "retry")
 			if op == "claim" {
 				refused := send(extmsg.NewHTTPAdapter("test", "", extmsg.AdapterCapabilities{}))
 				if refused.Code != http.StatusOK || !strings.Contains(refused.Body.String(), `"Delivered":false`) {
@@ -162,7 +214,7 @@ func TestExtMsgOutboundReservationFault(t *testing.T) {
 }
 
 func TestExtMsgOutboundUpstreamUnavailable(t *testing.T) {
-	_, send := outboundFixture(t)
+	_, send := outboundFixture(t, "retry")
 	adapter := extmsg.NewHTTPAdapter("test", "http://localhost/v0/city/test/svc/bridge", extmsg.AdapterCapabilities{}).
 		WithLocalTransport("test", loopbackTransport{h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)

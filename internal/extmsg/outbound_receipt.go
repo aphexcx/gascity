@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
@@ -15,8 +16,57 @@ import (
 // fresh one. Only the digest of the key and request need to be persisted.
 type outboundReceipts struct {
 	store beads.Store
-	locks *bindingLockPool
+
+	mu        sync.Mutex
+	active    int
+	onDrained func()
 }
+
+// RetireOutbound stops new keyed sends on this generation of services and
+// calls onDrained once all outstanding sends have settled. The store owner
+// calls this once when replacing the handle. Reload never waits for network I/O.
+func (s *Services) RetireOutbound(onDrained func()) {
+	if s == nil || s.outbound == nil {
+		onDrained()
+		return
+	}
+	r := s.outbound
+	r.mu.Lock()
+	r.onDrained = onDrained
+	idle := r.active == 0
+	r.mu.Unlock()
+	if idle {
+		onDrained()
+	}
+}
+
+func (s *outboundReceipts) acquire() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.onDrained != nil {
+		return false
+	}
+	s.active++
+	return true
+}
+
+func (s *outboundReceipts) release() {
+	s.mu.Lock()
+	s.active--
+	idle, onDrained := s.active == 0, s.onDrained
+	s.mu.Unlock()
+	if idle && onDrained != nil {
+		onDrained()
+	}
+}
+
+// Reload can open another handle on the same store. Serialize by the stable
+// receipt label across handles, even if two cities happen to use the same
+// session and key. Entries disappear when the last waiter leaves.
+var outboundReservationLocks = newBindingLockPool()
 
 func unknownPublish(ref ConversationRef, key string) *PublishReceipt {
 	return &PublishReceipt{Conversation: ref, FailureKind: PublishFailureUnknown, IdempotencyKey: key}
@@ -70,7 +120,7 @@ func (s *outboundReceipts) reserve(ctx context.Context, req PublishRequest) (id 
 		return "", nil, fmt.Errorf("encoding outbound request: %w", err)
 	}
 	digest := hashJoin(string(body))
-	err = withLockKey(ctx, s.locks, label, func() error {
+	err = withLockKey(ctx, outboundReservationLocks, label, func() error {
 		row, prior, err := s.lookup(label, req.IdempotencyKey)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrOutboundStore, err)
