@@ -113,9 +113,9 @@ func (s *Store) run(stdinData []byte, args ...string) (string, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, s.script, args...)
-	// WaitDelay ensures Go forcibly closes I/O pipes after the context
-	// expires, even if grandchild processes still hold them open.
-	cmd.WaitDelay = 2 * time.Second
+	// The script runs bd, and bd runs the store query: a timeout kills the
+	// script's whole process group, not the script alone.
+	beads.KillTreeOnCancel(cmd)
 
 	cmd.Env = execProcessEnv(s.env)
 
@@ -384,7 +384,7 @@ func (s *Store) List(query beads.ListQuery) ([]beads.Bead, error) {
 		// SeekAfter (like CreatedBefore) is applied Go-side after the script
 		// returns, so a script-side limit would cut rows before the boundary
 		// filter runs and silently skip page rows.
-		if query.Limit > 0 && query.CreatedBefore.IsZero() && query.SeekAfter == nil && len(query.ExcludeLabels) == 0 && query.Sort != beads.SortCreatedDescIDAsc {
+		if query.Limit > 0 && !query.EmptyType && query.CreatedBefore.IsZero() && query.SeekAfter == nil && len(query.ExcludeLabels) == 0 && query.Sort != beads.SortCreatedDescIDAsc {
 			args = append(args, "--limit="+strconv.Itoa(query.Limit))
 		}
 		out, err = s.run(nil, args...)

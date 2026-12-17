@@ -139,12 +139,8 @@ func execCommandRunner(parent context.Context, env map[string]string, withoutAmb
 		}
 
 		cmd := exec.CommandContext(ctx, execName, args...)
-		cmd.WaitDelay = 2 * time.Second
-		prepareCommandForTimeout(cmd)
+		KillTreeOnCancel(cmd)
 		cmd.Dir = dir
-		cmd.Cancel = func() error {
-			return killCommandTree(cmd)
-		}
 		overrides := env
 		if withoutAmbientBeads {
 			baseEnv = envWithoutPrefix(baseEnv, beadsEnvPrefix)
@@ -716,13 +712,17 @@ func (s *BdStore) Purge(beadsDir string, dryRun bool) (PurgeResult, error) {
 	return PurgeResult{Purged: purged}, nil
 }
 
-// execPurge runs bd purge via exec.CommandContext with a 60-second timeout.
+// bdPurgeTimeout bounds one bd purge run.
+var bdPurgeTimeout = 60 * time.Second
+
+// execPurge runs bd purge via exec.CommandContext under bdPurgeTimeout.
 func execPurge(dir string, env, args []string) ([]byte, error) {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), bdPurgeTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "bd", args...)
+	KillTreeOnCancel(cmd)
 	cmd.Dir = dir
 	cmd.Env = env
 	cacheexec.GuardCachedExecCommand(ctx, cmd)
@@ -743,7 +743,7 @@ func execPurge(dir string, env, args []string) ([]byte, error) {
 	}
 	TraceBDCall("go:bdstore.execPurge", dir, args, start, traceExit, err)
 	if ctx.Err() == context.DeadlineExceeded {
-		return nil, fmt.Errorf("timed out after 60s")
+		return nil, fmt.Errorf("timed out after %s", bdPurgeTimeout)
 	}
 	if err != nil {
 		errMsg := strings.TrimSpace(stderr.String())
@@ -2893,6 +2893,9 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 // listByTier runs the query against bd. It is the body List wraps, so the
 // empty-result notice has exactly one place to sit across all three tier modes.
 func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
+	if isIDOnlyExactListQuery(query) {
+		return s.listByIDs(query)
+	}
 	switch query.TierMode {
 	case TierWisps:
 		return s.listWispsTier(query)
@@ -2900,6 +2903,197 @@ func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
 		return s.listBothTiers(query)
 	}
 	return s.listViaBDList(query)
+}
+
+const (
+	// bdListIDBatchChunk bounds the ids one exact-ID bd list names. They
+	// travel comma-joined in one argument: 1,000 ids of up to 30 characters
+	// is about 31 KB, far below the 128 KiB per-argument limit on Linux.
+	bdListIDBatchChunk  = 1000
+	bdQueryIDBatchChunk = 50
+)
+
+// isIDOnlyExactListQuery reports whether query is a closed-inclusive exact-ID
+// batch lookup with no other filters, which can be served via bd list's exact
+// --id filter and an ID-scoped bd query instead of scanning the full ledger.
+func isIDOnlyExactListQuery(query ListQuery) bool {
+	if len(query.IDs) == 0 || !query.IncludeClosed {
+		return false
+	}
+	if query.Status != "" || query.Type != "" || query.EmptyType || query.Label != "" ||
+		len(query.ExcludeLabels) > 0 || query.Assignee != "" || len(query.Assignees) > 0 ||
+		query.ParentID != "" || len(query.ParentIDs) > 0 || len(query.Metadata) > 0 ||
+		!query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() || query.SeekAfter != nil {
+		return false
+	}
+	for _, id := range query.IDs {
+		if id == "" || strings.HasPrefix(id, "-") || !isBareBdQueryValue(id) {
+			return false
+		}
+	}
+	return true
+}
+
+func uniqueBdQueryIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func (s *BdStore) listByIDs(query ListQuery) ([]Bead, error) {
+	ids := uniqueBdQueryIDs(query.IDs)
+	switch query.TierMode {
+	case TierWisps:
+		listQ := query
+		listQ.TierMode = TierWisps
+		listResult, listErr := s.listDurableByIDs(listQ, ids)
+
+		ephemeralQ := query
+		ephemeralQ.TierMode = TierWisps
+		ephemeralResult, ephemeralErr := s.listEphemeralByIDs(ephemeralQ, ids)
+
+		return mergeListTierResults(query, "bd list wisps tier", listResult, listErr, ephemeralResult, ephemeralErr)
+	case TierBoth:
+		listQ := query
+		listQ.TierMode = TierBoth
+		listResult, listErr := s.listDurableByIDs(listQ, ids)
+
+		ephemeralQ := query
+		ephemeralQ.TierMode = TierWisps
+		ephemeralResult, ephemeralErr := s.listEphemeralByIDs(ephemeralQ, ids)
+
+		return mergeListTierResults(query, "bd list both tiers", listResult, listErr, ephemeralResult, ephemeralErr)
+	default:
+		return s.listDurableByIDs(query, ids)
+	}
+}
+
+// listDurableByIDs reads ids through bd list's exact --id filter, one
+// id IN (...) read per batch. An id the read does not return is absent, and a
+// failed read is an error, never a shorter answer: ownership checks built on
+// this read must not mistake a read failure for a released holder. It never
+// uses bd show, which records the shown id in .beads/last-touched and so moves
+// the default target of a later interactive bd close or bd update.
+//
+// Rows keep bd list's default order (priority, then newest first), the order a
+// metadata bd list over the same rows answers in. Rows from several batches are
+// merged back into that order.
+func (s *BdStore) listDurableByIDs(query ListQuery, ids []string) ([]Bead, error) {
+	var (
+		result   []Bead
+		parseErr error
+		batches  int
+	)
+	for start := 0; start < len(ids); start += bdListIDBatchChunk {
+		end := min(start+bdListIDBatchChunk, len(ids))
+		out, err := s.runBDTransientRead("list", "--json", "--all",
+			"--include-infra", "--include-gates", "--include-templates",
+			"--limit", "0", "--id", strings.Join(ids[start:end], ","))
+		if err != nil {
+			return nil, fmt.Errorf("bd list --id: %w", err)
+		}
+		batches++
+		issues, pErr := parseIssuesTolerant(extractJSON(out))
+		s.noteServerRows(len(issues))
+		chunkBeads := make([]Bead, len(issues))
+		for i := range issues {
+			chunkBeads[i] = issues[i].toBead()
+		}
+		s.noteInlineDependencyProjection(issues, chunkBeads)
+		result = append(result, chunkBeads...)
+		if pErr != nil {
+			parseErr = errors.Join(parseErr, pErr)
+		}
+	}
+	result = firstBeadPerID(result)
+	if batches > 1 {
+		// bd list's default order is the backing default order the native
+		// store restores the same way.
+		sortBeadsNativeDefaultOrder(result)
+	}
+	filtered := applyListQuery(result, query)
+	if parseErr != nil {
+		if len(filtered) == 0 {
+			return nil, fmt.Errorf("bd list --id: %w", parseErr)
+		}
+		return filtered, &PartialResultError{Op: "bd list --id", Err: parseErr}
+	}
+	return filtered, nil
+}
+
+// firstBeadPerID drops every row after the first for each id, in place.
+func firstBeadPerID(rows []Bead) []Bead {
+	seen := make(map[string]struct{}, len(rows))
+	kept := rows[:0]
+	for _, b := range rows {
+		if _, dup := seen[b.ID]; dup {
+			continue
+		}
+		seen[b.ID] = struct{}{}
+		kept = append(kept, b)
+	}
+	return kept
+}
+
+func (s *BdStore) listEphemeralByIDs(query ListQuery, ids []string) ([]Bead, error) {
+	var (
+		result   []Bead
+		parseErr error
+	)
+	for start := 0; start < len(ids); start += bdQueryIDBatchChunk {
+		end := min(start+bdQueryIDBatchChunk, len(ids))
+		chunk := ids[start:end]
+		var expr, limitArg string
+		if len(chunk) == 1 {
+			expr = "ephemeral=true AND id=" + chunk[0]
+			limitArg = "1"
+		} else {
+			parts := make([]string, len(chunk))
+			for i, id := range chunk {
+				parts[i] = "id=" + id
+			}
+			expr = "ephemeral=true AND (" + strings.Join(parts, " OR ") + ")"
+			limitArg = "0"
+		}
+		out, err := s.runBDTransientRead("query", "--json", expr, "--all", "--limit", limitArg)
+		if err != nil {
+			// The same carve-out as listEphemeral: a bd without query has no
+			// wisp tier to read. Every other failure is an error, never an
+			// empty answer.
+			if isBdQueryUnsupported(err) {
+				continue
+			}
+			return nil, fmt.Errorf("bd query (wisps): %w", err)
+		}
+		issues, pErr := parseIssuesTolerant(extractJSON(out))
+		s.noteServerRows(len(issues))
+		chunkBeads := make([]Bead, len(issues))
+		for i := range issues {
+			chunkBeads[i] = issues[i].toBead()
+			chunkBeads[i].Ephemeral = true
+			chunkBeads[i].NoHistory = false
+		}
+		s.noteInlineDependencyProjection(issues, chunkBeads)
+		result = append(result, chunkBeads...)
+		if pErr != nil {
+			parseErr = errors.Join(parseErr, pErr)
+		}
+	}
+	filtered := applyListQuery(result, query)
+	if parseErr != nil {
+		if len(filtered) > 0 {
+			return filtered, &PartialResultError{Op: "bd query", Err: parseErr}
+		}
+		return filtered, fmt.Errorf("bd query: %w", parseErr)
+	}
+	return filtered, nil
 }
 
 func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
@@ -2990,7 +3184,7 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.Sort == SortCreatedAsc || serverQuery.Sort == SortCreatedDescIDAsc || len(serverQuery.ExcludeLabels) > 0 || clientFilteredAssignees {
 		return true
 	}
-	if len(serverQuery.Metadata) > 0 || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
+	if len(serverQuery.Metadata) > 0 || serverQuery.EmptyType || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
 		return true
 	}
 	// bd list exposes no compound (created_at, id) seek flag; the boundary is
@@ -3201,6 +3395,7 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 		query.CreatedBefore.IsZero() &&
 		query.UpdatedBefore.IsZero() &&
 		len(query.Metadata) == 0 &&
+		!query.EmptyType &&
 		query.SeekAfter == nil
 }
 

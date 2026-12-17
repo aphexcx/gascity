@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "processgrouptest",
-    srcs = ["testproc.go"],
+    srcs = [
+        "pidexit_unix.go",
+        "testproc.go",
+    ],
     importpath = "github.com/gastownhall/gascity/internal/processgroup/processgrouptest",
     visibility = ["//:__subpackages__"],
 )

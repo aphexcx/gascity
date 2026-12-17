@@ -3000,6 +3000,7 @@ func nativeIssueFilterFromListQuery(query ListQuery) beadslib.IssueFilter {
 		sortBy, sortDesc = "created", true // flip the DESC default
 	}
 	filter := beadslib.IssueFilter{
+		IDs:                 query.IDs,
 		Limit:               nativeCreatedLimitPushdown(query),
 		SortBy:              sortBy,
 		SortDesc:            sortDesc,
@@ -3024,7 +3025,7 @@ func nativeIssueFilterFromListQuery(query ListQuery) beadslib.IssueFilter {
 		filter.Ephemeral = &ephemeral
 	}
 	if query.Status != "" {
-		if query.Status == "open" {
+		if query.Status == "open" && !query.ExactStatus {
 			filter.ExcludeStatus = []beadslib.Status{beadslib.StatusClosed, beadslib.StatusInProgress}
 		} else {
 			status := beadslib.Status(query.Status)
@@ -3033,7 +3034,10 @@ func nativeIssueFilterFromListQuery(query ListQuery) beadslib.IssueFilter {
 	} else if !query.IncludeClosed {
 		filter.ExcludeStatus = []beadslib.Status{beadslib.StatusClosed}
 	}
-	if query.Type != "" {
+	if query.EmptyType {
+		emptyType := beadslib.IssueType("")
+		filter.IssueType = &emptyType
+	} else if query.Type != "" {
 		issueType := beadslib.IssueType(query.Type)
 		filter.IssueType = &issueType
 	}
