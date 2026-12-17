@@ -106,15 +106,16 @@ type Server struct {
 	pinned       cityKeys
 	fromRegistry cityKeys
 	missing      map[string]bool
-	// pairsAt is where the allowed-pairs file is read. listedPairs is the
-	// list of the last copy that was not bad; a bad copy keeps it.
-	pairsAt     pairsLocation
-	listedPairs map[cityPair]bool
+	// pairsAt is where the allowed-pairs file is read.
+	pairsAt pairsLocation
 	// pairsLogged and heldLogged are the state of the allowed-pairs file and
 	// the held pairs that the last pair line logged; a good copy in the same
 	// state that changes nothing is silent.
 	pairsLogged pairsFile
 	heldLogged  map[cityPair]bool
+	// pending holds the lines a reload logs about its reads until
+	// publishStaged puts the set they report in force.
+	pending []string
 	// published, when set, sees every trust set as it is published. Tests
 	// use it to check each snapshot a reload makes.
 	published func(*trust)
@@ -224,8 +225,15 @@ func (s *Server) refreshKeys() bool {
 	if errors.As(err, &notWhole) {
 		reason = notWhole.reason
 	}
-	s.logger.Printf("trusted key reload failed; only removals allowed reason=%q", reason)
+	s.logAfterPublish("trusted key reload failed; only removals allowed reason=%q", reason)
 	return false
+}
+
+// logAfterPublish holds one line about a reload's reads until publishStaged
+// has put the set it reports in force, so a log write that stalls never
+// reports a change the relay has not made. The caller holds keyMu after Open.
+func (s *Server) logAfterPublish(format string, args ...any) {
+	s.pending = append(s.pending, fmt.Sprintf(format, args...))
 }
 
 // Maintain refreshes trust and removes expired records until ctx ends.

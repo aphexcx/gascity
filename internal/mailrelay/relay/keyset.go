@@ -114,13 +114,13 @@ func (s *Server) readRegistry(ctx context.Context) (cityKeys, error) {
 // copyRegistry applies one copy of the registry's list, as readRegistry
 // returned it in listed and err. A good copy stages the registry keys as one
 // whole; a bad copy, or an empty list unless empty lists are allowed, changes
-// nothing. Either way it logs one line, never a key. Registry keys are kept
-// without the cities they lost to a pin, so removing a pin uncovers nothing
-// from an old copy: the city comes from the registry only through a newer
-// good copy, normally the one in the interval whose whole read shows the pin
-// gone. It reports whether the copy was whole: true with no registry address
-// set, false when the registry keys in force may hold a key the registry no
-// longer lists.
+// nothing. Either way it logs one line, never a key, once the set it reports
+// is published (logAfterPublish). Registry keys are kept without the cities
+// they lost to a pin, so removing a pin uncovers nothing from an old copy:
+// the city comes from the registry only through a newer good copy, normally
+// the one in the interval whose whole read shows the pin gone. It reports
+// whether the copy was whole: true with no registry address set, false when
+// the registry keys in force may hold a key the registry no longer lists.
 func (s *Server) copyRegistry(ctx context.Context, listed cityKeys, err error, admit bool) bool {
 	if s.registry == nil {
 		return true
@@ -155,7 +155,7 @@ func (s *Server) copyRegistry(ctx context.Context, listed cityKeys, err error, a
 		return false
 	}
 	s.stageKeys(set, s.pinned, next)
-	s.logger.Printf("registry copy good entries=%d pinned=%d added=%d removed=%d changed=%d", len(listed), leftOut, added, removed, changed)
+	s.logAfterPublish("registry copy good entries=%d pinned=%d added=%d removed=%d changed=%d", len(listed), leftOut, added, removed, changed)
 	return true
 }
 
@@ -165,7 +165,7 @@ func (s *Server) logBadCopy(err error) {
 	if errors.As(err, &bad) {
 		reason, entries = bad.reason, bad.entries
 	}
-	s.logger.Printf("registry copy bad entries=%d kept=%d reason=%q", entries, len(s.fromRegistry), reason)
+	s.logAfterPublish("registry copy bad entries=%d kept=%d reason=%q", entries, len(s.fromRegistry), reason)
 }
 
 // countChanges compares the registry keys in force before and after a copy.

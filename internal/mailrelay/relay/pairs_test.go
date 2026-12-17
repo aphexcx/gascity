@@ -137,9 +137,10 @@ func TestAllowedPairsDuringReload(t *testing.T) {
 	f.call("alpha", "GET", "keys/beta", nil, 403)
 }
 
-// A listed pair stays open while a reload changes one of its keys. A post
-// that arrives while the reload reads the registry passes on the keys in
-// force, and a post after the reload passes on the new ones.
+// A listed pair stays open while a reload changes one of its keys, and the
+// key changes in one step. While the reload reads the registry the keys in
+// force pass: gamma's old key signs in and its new key does not. After the
+// reload gamma's new key signs in and its old key is refused.
 func TestAllowedPairsOpenWhileAKeyChanges(t *testing.T) {
 	f := relayFixture(t, "hub", "alpha", "beta")
 	f.addKey("gamma")
@@ -152,20 +153,60 @@ func TestAllowedPairsOpenWhileAKeyChanges(t *testing.T) {
 	f.call("beta", "POST", "envelopes", f.letter("beta", "gamma", "before"), 204)
 
 	// gamma's pin is rotated; beta's is untouched.
+	oldKey := f.sign["gamma"]
 	f.addKey("gamma")
-	path := "/v1/city/beta/envelopes"
-	wire := f.letter("beta", "gamma", "during")
-	tok := f.token("beta", "POST", path, wire)
-	during := make(chan int, 1)
+	newKey := f.sign["gamma"]
+	type post struct {
+		name, path string
+		wire       []byte
+		tok        string
+		want       int
+	}
+	// postAs prepares from's post to to, signed with key, and the answer
+	// it should get.
+	postAs := func(key ed25519.PrivateKey, from, to, name string, want int) post {
+		saved := f.sign[from]
+		f.sign[from] = key
+		defer func() { f.sign[from] = saved }()
+		path := "/v1/city/" + from + "/envelopes"
+		wire := f.letter(from, to, name)
+		return post{name: name, path: path, wire: wire, tok: f.token(from, "POST", path, wire), want: want}
+	}
+	send := func(posts []post) []int {
+		codes := make([]int, len(posts))
+		for i, p := range posts {
+			codes[i] = f.request("POST", p.path, p.wire, p.tok).Code
+		}
+		return codes
+	}
+	check := func(when string, posts []post, codes []int) {
+		t.Helper()
+		for i, p := range posts {
+			if codes[i] != p.want {
+				t.Errorf("%s, %s: got %d, want %d", when, p.name, codes[i], p.want)
+			}
+		}
+	}
+
+	during := []post{
+		postAs(f.sign["beta"], "beta", "gamma", "beta to gamma", 204),
+		postAs(oldKey, "gamma", "beta", "gamma's old key", 204),
+		postAs(newKey, "gamma", "beta", "gamma's new key", 401),
+	}
+	answers := make(chan []int, 1)
 	reg.set(func(w http.ResponseWriter, _ *http.Request) {
-		during <- f.request("POST", path, wire, tok).Code
+		answers <- send(during)
 		_, _ = io.WriteString(w, list(f.entry("beta", "beta")))
 	})
 	tick(t, f.server, 1)
-	if code := <-during; code != 204 {
-		t.Fatalf("beta's post to gamma while the reload read the registry: got %d, want 204", code)
+	check("while the reload read the registry", during, <-answers)
+
+	after := []post{
+		postAs(f.sign["beta"], "beta", "gamma", "beta to gamma after", 204),
+		postAs(newKey, "gamma", "beta", "gamma's new key after", 204),
+		postAs(oldKey, "gamma", "beta", "gamma's old key after", 401),
 	}
-	f.call("beta", "POST", "envelopes", f.letter("beta", "gamma", "after"), 204)
+	check("after the reload", after, send(after))
 }
 
 // A pair listed while one of its cities holds no key cannot pass, so the pair
@@ -196,6 +237,121 @@ func TestAllowedPairsHoldAPairListedAheadOfItsKey(t *testing.T) {
 	logLines(t, f.tickLog(), "registry copy good entries=1 pinned=1 added=0 removed=1 changed=0",
 		"allowed pairs copy good listed=1 added=0 removed=1 held=1")
 	f.call("gamma", "POST", "envelopes", f.letter("gamma", "beta", "gone"), 403)
+}
+
+// A bad copy changes nothing in force: it never opens a pair that is held,
+// whatever holds it, also on a reload whose reads are whole and whose keys
+// would let the pair pass. Only a good copy read on a whole reload opens it.
+func TestAllowedPairsBadCopyOpensNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// hold opens a relay where alpha beta is listed and held, and returns
+		// what makes the next reload whole with both cities holding a key.
+		hold func(t *testing.T) (*fixture, func())
+	}{
+		{"held by a pin scan that is not whole", func(t *testing.T) (*fixture, func()) {
+			f := relayFixture(t, "hub", "alpha", "beta")
+			f.addKey("gamma")
+			f.open()
+			f.unpin("gamma")
+			f.writePairs("alpha beta\n")
+			logLines(t, f.tickLog(), notWhole("1 pinned key files missing since the last good read"),
+				"allowed pairs copy good listed=1 added=0 removed=0 held=1")
+			// The next scan confirms gamma's absence, so it is whole.
+			return f, func() {}
+		}},
+		{"held by a failed registry copy", func(t *testing.T) (*fixture, func()) {
+			f, reg := registryFixture(t, nil)
+			reg.reply(503, "")
+			f.writePairs("alpha beta\n")
+			logLines(t, f.tickLog(), `registry copy bad entries=0 kept=1 reason="status 503"`,
+				"allowed pairs copy good listed=1 added=0 removed=0 held=1")
+			return f, func() { reg.reply(200, list(f.entry("beta", "beta"))) }
+		}},
+		{"held for a city with no key", func(t *testing.T) (*fixture, func()) {
+			f := relayFixture(t, "hub", "alpha")
+			f.open()
+			f.writePairs("alpha beta\n")
+			oneLine(t, f.tickLog(), "allowed pairs copy good listed=1 added=0 removed=0 held=1")
+			return f, func() { f.writePin("beta", publicKey(f.sign["beta"])) }
+		}},
+		{"held since a city lost its key", func(t *testing.T) (*fixture, func()) {
+			f, reg := registryFixture(t, nil)
+			f.writePairs("alpha beta\n")
+			tick(t, f.server, 1)
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "beta", "open"), 204)
+			reg.reply(200, list(f.entry("alpha", "alpha")))
+			logLines(t, f.tickLog(), "registry copy good entries=1 pinned=1 added=0 removed=1 changed=0",
+				"allowed pairs copy good listed=1 added=0 removed=1 held=1")
+			return f, func() { reg.reply(200, list(f.entry("beta", "beta"))) }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, whole := tc.hold(t)
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "beta", "held"), 403)
+
+			whole()
+			f.writePairs("invalid\n")
+			oneLine(t, pairsLine(t, f.tickLog())+"\n", `allowed pairs copy bad kept=0 reason="line 1: want two city ids"`)
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "beta", "bad-copy"), 403)
+			f.call("alpha", "GET", "keys/beta", nil, 403)
+
+			f.writePairs("alpha beta\n")
+			oneLine(t, pairsLine(t, f.tickLog())+"\n", "allowed pairs copy good listed=1 added=1 removed=0 held=0")
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "beta", "good-copy"), 204)
+		})
+	}
+}
+
+// logCheck is a log destination that hands each line to check as it is written.
+type logCheck func(line string)
+
+func (c logCheck) Write(p []byte) (int, error) {
+	c(string(p))
+	return len(p), nil
+}
+
+// Each line a reload logs about a copy is written after the trust set it
+// reports is in force: a log write that stalls never shows a key or a pair
+// removed while it still passes, or added while it does not.
+func TestReloadLogsAfterPublishing(t *testing.T) {
+	f := relayFixture(t, "hub", "alpha")
+	reg := newStandIn(t)
+	reg.reply(200, list(f.entry("beta", "beta")))
+	f.cfg.RegistryURL = registryAddress
+	f.cfg.RegistryTransport = reg
+	f.writePairs("alpha beta\n")
+	var checked int
+	s, err := Open(f.cfg, logCheck(func(line string) {
+		if f.server == nil {
+			return // Open's lines; Open publishes before it returns.
+		}
+		set := f.server.trusted.Load()
+		inForce := map[string]bool{
+			"registry": set.keys["beta"] != nil,
+			"allowed":  set.pairs[unorderedPair("alpha", "beta")],
+		}
+		for source, present := range inForce {
+			if !strings.Contains(line, source) {
+				continue
+			}
+			checked++
+			if (strings.Contains(line, " added=1") && !present) || (strings.Contains(line, " removed=1") && present) {
+				t.Errorf("logged before the set it reports was in force: %q", line)
+			}
+		}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.server = s
+	reg.reply(200, list(f.entry("alpha", "alpha")))
+	tick(t, f.server, 1)
+	reg.reply(200, list(f.entry("beta", "beta")))
+	tick(t, f.server, 1)
+	if checked != 4 {
+		t.Fatalf("checked %d registry and pair lines, want 4", checked)
+	}
 }
 
 func TestAllowedPairsRequireTrustedFile(t *testing.T) {
@@ -267,31 +423,36 @@ var keyMoves = []keyMove{
 // TestAllowedPairsReloadWindows samples every trust set two reloads publish,
 // for each way the two cities of a pair can change keys while the pair stays
 // listed, is added or is removed, with the registry copy good or failing on
-// the first reload. The second reload confirms a pin's removal, which the
-// first only sees as a first absence. On each reload:
+// the first reload, and the list good or a bad copy on the second. The second
+// reload confirms a pin's removal, which the first only sees as a first
+// absence. On each reload:
 //   - a pair that passes in a sample passes, on the same two keys, in the set
 //     before the reload or in the set after it;
 //   - a pair that passes both before and after the reload passes in every
 //     sample that holds, for its two cities, the keys of the set before or
 //     the keys of the set after;
-//   - on a reload whose reads are not whole, no pair the list governs passes
-//     in a sample unless it passed before the reload.
+//   - on a reload whose reads are not whole, or whose list copy is bad, no
+//     pair the list governs passes in a sample unless it passed before the
+//     reload.
 func TestAllowedPairsReloadWindows(t *testing.T) {
+	type variant struct {
+		name string
+		on   bool
+	}
 	for _, change := range []struct{ name, before, after string }{
 		{"pair kept", "beta gamma\n", "beta gamma\n"},
 		{"pair added", "", "beta gamma\n"},
 		{"pair removed", "beta gamma\n", ""},
 	} {
-		for _, registry := range []struct {
-			name  string
-			fails bool
-		}{{"registry good", false}, {"registry failing", true}} {
-			for _, beta := range keyMoves {
-				for _, gamma := range keyMoves {
-					t.Run(change.name+"/"+registry.name+"/beta "+beta.name+"/gamma "+gamma.name, func(t *testing.T) {
-						t.Parallel()
-						checkReloadSnapshots(t, change.before, change.after, map[string]keyMove{"beta": beta, "gamma": gamma}, registry.fails)
-					})
+		for _, registry := range []variant{{"registry good", false}, {"registry failing", true}} {
+			for _, spoil := range []variant{{"list good", false}, {"list bad on reload 2", true}} {
+				for _, beta := range keyMoves {
+					for _, gamma := range keyMoves {
+						t.Run(change.name+"/"+registry.name+"/"+spoil.name+"/beta "+beta.name+"/gamma "+gamma.name, func(t *testing.T) {
+							t.Parallel()
+							checkReloadSnapshots(t, change.before, change.after, map[string]keyMove{"beta": beta, "gamma": gamma}, registry.on, spoil.on)
+						})
+					}
 				}
 			}
 		}
@@ -300,8 +461,9 @@ func TestAllowedPairsReloadWindows(t *testing.T) {
 
 // checkReloadSnapshots moves the keys and the list from their state before to
 // their state after, then runs two reloads and checks every trust set each
-// publishes. With registryFails the first reload's registry copy fails.
-func checkReloadSnapshots(t *testing.T, pairsBefore, pairsAfter string, moves map[string]keyMove, registryFails bool) {
+// publishes. With registryFails the first reload's registry copy fails; with
+// spoilSecond the second reload reads a bad copy of the list.
+func checkReloadSnapshots(t *testing.T, pairsBefore, pairsAfter string, moves map[string]keyMove, registryFails, spoilSecond bool) {
 	f := relayFixture(t, "hub", "alpha")
 	newKey := func() string {
 		pub, _, err := ed25519.GenerateKey(rand.Reader)
@@ -364,14 +526,19 @@ func checkReloadSnapshots(t *testing.T, pairsBefore, pairsAfter string, moves ma
 		} else {
 			reg.reply(200, registryAfter)
 		}
-		checkSnapshots(t, f.server, reload, whole)
+		badCopy := reload == 2 && spoilSecond
+		if badCopy {
+			f.writePairs("invalid\n")
+		}
+		checkSnapshots(t, f.server, reload, whole, badCopy)
 	}
 }
 
 // checkSnapshots runs one reload of s and checks every trust set it publishes
 // against the sets in force before and after it. whole says whether the
-// reload's pin scan and registry copy are both whole.
-func checkSnapshots(t *testing.T, s *Server, reload int, whole bool) {
+// reload's pin scan and registry copy are both whole; badCopy, whether it
+// reads a bad copy of the list.
+func checkSnapshots(t *testing.T, s *Server, reload int, whole, badCopy bool) {
 	t.Helper()
 	var mu sync.Mutex
 	var samples []*trust
@@ -406,8 +573,12 @@ func checkSnapshots(t *testing.T, s *Server, reload int, whole bool) {
 				if !passes && passedBefore && passesAfter && (onBefore || onAfter) {
 					t.Errorf("reload %d, snapshot %d of %d: %s is withheld from %s, which passes before and after the reload, on the keys of one of those sets", reload, i+1, len(samples), a, b)
 				}
-				if passes && !whole && a != s.config.Hub && b != s.config.Hub && !passedBefore {
+				opened := passes && a != s.config.Hub && b != s.config.Hub && !passedBefore
+				if opened && !whole {
 					t.Errorf("reload %d, snapshot %d of %d: %s reaches %s after a reload whose reads were not whole, and did not before it", reload, i+1, len(samples), a, b)
+				}
+				if opened && badCopy {
+					t.Errorf("reload %d, snapshot %d of %d: %s reaches %s after a reload that read a bad copy of the list, and did not before it", reload, i+1, len(samples), a, b)
 				}
 			}
 		}

@@ -170,8 +170,9 @@ func (s *Server) setPairs(pairs map[cityPair]bool) {
 // publishStaged publishes the staged key set with those of pairs whose two
 // cities both hold a key in it: the pairs in force are the pairs that can
 // pass. A listed pair with a city that holds no key is held, so it starts
-// passing only on a reload that may open a new pair. After Open the caller
-// holds keyMu.
+// passing only on a reload that may open a new pair. Then it writes the
+// lines the reload held back about its reads. After Open the caller holds
+// keyMu.
 func (s *Server) publishStaged(pairs map[cityPair]bool) {
 	set := *s.staged
 	set.pairs = make(map[cityPair]bool, len(pairs))
@@ -181,6 +182,10 @@ func (s *Server) publishStaged(pairs map[cityPair]bool) {
 		}
 	}
 	s.publish(&set)
+	for _, line := range s.pending {
+		s.logger.Print(line)
+	}
+	s.pending = nil
 }
 
 // openPairs publishes Open's keys with the list read at Open. Open's reads
@@ -190,7 +195,6 @@ func (s *Server) publishStaged(pairs map[cityPair]bool) {
 func (s *Server) openPairs() {
 	s.pairsLogged = pairsMissing
 	copied := readPairs(s.pairsAt)
-	s.listedPairs = copied.pairs
 	s.publishStaged(copied.pairs)
 	s.logPairs(copied, nil)
 }
@@ -202,24 +206,24 @@ func (s *Server) openPairs() {
 // one, and none is refused a listed pair whose two cities already hold their
 // new keys. The registry is read before the pins so that the pins published
 // are the freshest the reload can see; the pins still decide which registry
-// keys count. A bad copy keeps the last good copy's list.
+// keys count.
 //
 // Only pairs that can pass are in force. A pair that could not pass before
-// the reload starts passing only when the pin scan and the registry copy were
-// both whole: a read that is not whole may retain a retiring key, and no new
-// pair may join a key whose absence is unconfirmed. Otherwise such a pair is
-// held, also when the fault is in another city's pin or in the registry, and
-// also when it was listed before one of its cities held a key, until a
-// reload whose reads are whole.
+// the reload starts passing only on a good copy of the list read on a reload
+// whose pin scan and registry copy were both whole: a read that is not whole
+// may retain a retiring key, no new pair may join a key whose absence is
+// unconfirmed, and a bad copy changes nothing in force. Otherwise such a
+// pair is held, also when the fault is in another city's pin or in the
+// registry, and also when it was listed before one of its cities held a key.
 func (s *Server) refreshTrust(ctx context.Context) {
 	s.keyMu.Lock()
 	defer s.keyMu.Unlock()
 	current := s.trusted.Load().pairs
 	copied := readPairs(s.pairsAt)
-	if copied.file != pairsBad {
-		s.listedPairs = copied.pairs
+	next := copied.pairs
+	if copied.file == pairsBad {
+		next = current
 	}
-	next := s.listedPairs
 	kept := maps.Clone(current)
 	maps.DeleteFunc(kept, func(pair cityPair, _ bool) bool { return !next[pair] })
 	if len(kept) < len(current) {
