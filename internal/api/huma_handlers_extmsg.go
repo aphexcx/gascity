@@ -229,7 +229,7 @@ func (s *Server) humaHandleExtMsgOutbound(ctx context.Context, input *ExtMsgOutb
 	if err != nil {
 		return nil, apierr.ValidationFailed.Msg(err.Error())
 	}
-	if result != nil && result.Receipt.Delivered {
+	if result != nil && !result.Replayed && result.Receipt.Accepted() {
 		notifyConversation := input.Body.Conversation
 		if result.Receipt.Conversation != (extmsg.ConversationRef{}) {
 			notifyConversation = result.Receipt.Conversation
@@ -256,6 +256,19 @@ func (s *Server) humaHandleExtMsgOutbound(ctx context.Context, input *ExtMsgOutb
 		out.Body = *result
 	}
 	return out, nil
+}
+
+// humaHandleExtMsgOutboundReceipt reads an existing attempt without publishing.
+func (s *Server) humaHandleExtMsgOutboundReceipt(_ context.Context, input *ExtMsgOutboundReceiptInput) (*ExtMsgOutboundReceiptOutput, error) {
+	svc, err := s.humaExtmsgServices()
+	if err != nil {
+		return nil, err
+	}
+	receipt, err := svc.OutboundReceipt(input.SessionID, input.IdempotencyKey)
+	if err != nil {
+		return nil, apierr.Internal.Msg(err.Error())
+	}
+	return &ExtMsgOutboundReceiptOutput{Body: *receipt, CacheControl: "no-store"}, nil
 }
 
 // --- Bindings ---

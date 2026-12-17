@@ -21,6 +21,7 @@ go_library(
         "labels.go",
         "live_session.go",
         "outbound.go",
+        "outbound_receipt.go",
         "safe_error.go",
         "services.go",
         "system_reminder.go",

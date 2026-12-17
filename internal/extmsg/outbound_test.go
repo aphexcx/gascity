@@ -27,7 +27,7 @@ func newStubAdapter(name string, ref ConversationRef) *stubAdapter {
 		receipt: PublishReceipt{
 			MessageID:    "ext-msg-1",
 			Conversation: ref,
-			Delivered:    true,
+			Delivered:    new(true),
 		},
 	}
 }
@@ -79,6 +79,60 @@ func newOutboundTestRig(t *testing.T) (Services, *stubAdapter, *[]capturedEvent,
 	return fabric, adapter, &captured, deps
 }
 
+func TestOutboundReservationIsNotReadyWork(t *testing.T) {
+	store := beads.NewMemStore()
+	svc := NewServices(store)
+	req := PublishRequest{SessionID: "sender", IdempotencyKey: "key", Text: "hello"}
+	id, _, err := svc.outbound.reserve(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, err := store.Ready()
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("receipt %s appeared as work: %v, %v", id, ready, err)
+	}
+}
+
+func TestHandleOutboundRefusalCanRetryButUncertainPostCannot(t *testing.T) {
+	freezeTestClock(t)
+	fabric, _, captured, deps := newOutboundTestRig(t)
+	ref := testConversationRef()
+	_, err := fabric.Bindings.Bind(t.Context(), testControllerCaller(), BindInput{
+		Conversation: ref, SessionID: "sender", Now: testNow(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &recordingTransport{reply: `{"delivered":false,"failure_kind":"auth"}`}
+	adapter := NewHTTPAdapter("test", "http://local.invalid", AdapterCapabilities{})
+	adapter.client.Transport = transport
+	deps.Registry.Register(AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, adapter)
+	req := OutboundRequest{SessionID: "sender", Conversation: ref, Text: "hello", IdempotencyKey: "key"}
+	send := func() PublishReceipt {
+		t.Helper()
+		result, err := HandleOutbound(t.Context(), deps, testControllerCaller(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Receipt
+	}
+	if r := send(); r.Delivered == nil || r.Accepted() || r.FailureKind != PublishFailureAuth {
+		t.Fatalf("auth refusal = %+v, want false", r)
+	}
+	if r, err := fabric.OutboundReceipt("sender", "key"); err != nil || r.Delivered == nil || r.Accepted() {
+		t.Fatalf("stored refusal = %+v, %v", r, err)
+	}
+	// Some adapters report a timeout on their own provider POST as transient.
+	transport.reply = `{"delivered":false,"failure_kind":"transient"}`
+	if r := send(); r.Delivered != nil || r.FailureKind != PublishFailureUnknown {
+		t.Fatalf("unconfirmed send = %+v, want unknown", r)
+	}
+	transport.reply = `{"delivered":true,"message_id":"duplicate"}`
+	if r := send(); r.Delivered != nil || len(transport.seen()) != 2 || len(*captured) != 0 {
+		t.Fatalf("ambiguous retry = %+v, attempts=%d events=%d", r, len(transport.seen()), len(*captured))
+	}
+}
+
 func TestHandleOutbound_BindingPathUnchanged(t *testing.T) {
 	freezeTestClock(t)
 	fabric, adapter, captured, deps := newOutboundTestRig(t)
@@ -101,7 +155,7 @@ func TestHandleOutbound_BindingPathUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleOutbound: %v", err)
 	}
-	if !result.Receipt.Delivered {
+	if !result.Receipt.Accepted() {
 		t.Fatalf("Receipt.Delivered = false, want true")
 	}
 	if len(adapter.publishs) != 1 {
@@ -159,7 +213,7 @@ func TestHandleOutbound_RoomBoundParticipantPublishes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleOutbound: %v", err)
 	}
-	if !result.Receipt.Delivered {
+	if !result.Receipt.Accepted() {
 		t.Fatalf("Receipt.Delivered = false, want true")
 	}
 	if len(adapter.publishs) != 1 {

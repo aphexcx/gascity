@@ -11,6 +11,29 @@ import (
 	"time"
 )
 
+type publishTimeoutTransport struct{}
+
+func (publishTimeoutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	_, err := io.Copy(io.Discard, r.Body)
+	closeErr := r.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return nil, context.DeadlineExceeded
+}
+
+func TestHTTPAdapterPublishUncertainDelivery(t *testing.T) {
+	adapter := NewHTTPAdapter("test", "http://local.invalid", AdapterCapabilities{})
+	adapter.client.Transport = publishTimeoutTransport{}
+	receipt, err := adapter.Publish(t.Context(), PublishRequest{IdempotencyKey: "attempt"})
+	if err != nil || receipt.FailureKind != "unknown" {
+		t.Fatalf("deadline after dispatch: receipt=%+v, err=%v", receipt, err)
+	}
+}
+
 // TestHTTPAdapterPublishSetsCSRFHeader pins that HTTPAdapter.Publish sets
 // X-GC-Request on the outbound request. When an adapter registers a
 // callback URL pointing at gc's own /svc/<service>/publish proxy
@@ -45,7 +68,7 @@ func TestHTTPAdapterPublishSetsCSRFHeader(t *testing.T) {
 				ConversationID: "C123",
 				Kind:           ConversationRoom,
 			},
-			Delivered: true,
+			Delivered: new(true),
 		})
 	}))
 	defer server.Close()
@@ -62,7 +85,7 @@ func TestHTTPAdapterPublishSetsCSRFHeader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
-	if !receipt.Delivered {
+	if !receipt.Accepted() {
 		t.Fatalf("expected Delivered=true, got receipt=%+v", receipt)
 	}
 	select {

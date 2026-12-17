@@ -42,12 +42,102 @@ func (a *testExtMsgAdapter) Publish(_ context.Context, req extmsg.PublishRequest
 	return &extmsg.PublishReceipt{
 		MessageID:    "discord-msg-1",
 		Conversation: conversation,
-		Delivered:    true,
+		Delivered:    new(true),
 	}, nil
 }
 
 func (a *testExtMsgAdapter) EnsureChildConversation(context.Context, extmsg.ConversationRef, string) (*extmsg.ConversationRef, error) {
 	panic("unexpected EnsureChildConversation call")
+}
+
+type latePublishAdapter struct {
+	testExtMsgAdapter
+	afterPost func(context.Context)
+	err       error
+}
+
+func (a *latePublishAdapter) Publish(ctx context.Context, req extmsg.PublishRequest) (*extmsg.PublishReceipt, error) {
+	receipt, err := a.testExtMsgAdapter.Publish(ctx, req)
+	if len(a.publishCalls) == 1 && a.afterPost != nil {
+		a.afterPost(ctx)
+	}
+	if a.err != nil {
+		return nil, a.err
+	}
+	return receipt, err
+}
+
+func TestExtMsgOutboundLateReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"accepted after client disconnect", nil, "true"},
+		{"adapter deadline after post", context.DeadlineExceeded, "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, srv, services, ref := newExtMsgAgentBindingFixture(t)
+			source := createTestSession(t, fs.cityBeadStore, fs.sp, "Publisher")
+			_, err := services.Bindings.Bind(t.Context(), extmsg.Caller{Kind: extmsg.CallerController, ID: "test"},
+				extmsg.BindInput{Conversation: ref, SessionID: source.ID, Now: time.Now()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			adapter := &latePublishAdapter{err: tc.err}
+			fs.adapterReg.Register(extmsg.AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, adapter)
+			const path = "/extmsg/outbound"
+			const key = "unique&key/+"
+			body := map[string]any{"session_id": source.ID, "conversation": conversationBody(ref), "text": "hello", "idempotency_key": key}
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(rec *httptest.ResponseRecorder, want string) {
+				t.Helper()
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"Delivered":`+want) ||
+					!strings.Contains(rec.Body.String(), `"IdempotencyKey":`) {
+					t.Fatalf("want keyed Delivered=%s, got %d %s", want, rec.Code, rec.Body)
+				}
+			}
+			lookup := func(sessionID, want string) {
+				t.Helper()
+				url := cityURL(fs, path+"/receipt?session_id="+sessionID+"&idempotency_key=unique%26key%2F%2B")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, url, nil))
+				check(rec, want)
+				if want == "true" && !strings.Contains(rec.Body.String(), `"MessageID":"discord-msg-1"`) {
+					t.Fatalf("lost adapter timestamp: %s", rec.Body)
+				}
+			}
+			ctx, disconnect := context.WithCancel(t.Context())
+			defer disconnect()
+			adapter.afterPost = func(adapterCtx context.Context) {
+				disconnect()
+				if adapterCtx.Err() != nil {
+					t.Error("client disconnect canceled an already dispatched publish")
+				}
+				lookup(source.ID, "null")
+				check(postExtMsg(t, fs, srv, path, body), "null")
+			}
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, newPostRequest(cityURL(fs, path), bytes.NewReader(raw)).WithContext(ctx))
+			check(rec, tc.want)
+			// Rebuild the service to prove a fresh instance sees the same reservation.
+			srv.waitForBackground()
+			*services = extmsg.NewServices(fs.cityBeadStore)
+			lookup(source.ID, tc.want)
+			lookup("unrelated", "null")
+			check(postExtMsg(t, fs, srv, path, body), tc.want)
+			body["text"] = "another message"
+			if got := postExtMsg(t, fs, srv, path, body); got.Code < 400 || got.Code >= 500 {
+				t.Fatalf("key reused with different text: %d %s", got.Code, got.Body)
+			}
+			if len(adapter.publishCalls) != 1 {
+				t.Fatalf("adapter posts = %d, want one", len(adapter.publishCalls))
+			}
+		})
+	}
 }
 
 func TestHandleExtMsgOutboundNotifiesPeerMembersAndMaterializesNamedSessions(t *testing.T) {

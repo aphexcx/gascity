@@ -3375,12 +3375,17 @@ type ProviderUpdateInputBody struct {
 
 // PublishReceipt defines model for PublishReceipt.
 type PublishReceipt struct {
-	Conversation ConversationRef    `json:"Conversation"`
-	Delivered    bool               `json:"Delivered"`
-	FailureKind  string             `json:"FailureKind"`
-	MessageID    string             `json:"MessageID"`
-	Metadata     *map[string]string `json:"Metadata,omitempty"`
-	RetryAfter   int64              `json:"RetryAfter"`
+	Conversation ConversationRef `json:"Conversation"`
+
+	// Delivered True for acceptance, false for a refusal, null when delivery is unknown. Never repost on null.
+	Delivered   *bool  `json:"Delivered"`
+	FailureKind string `json:"FailureKind"`
+
+	// IdempotencyKey Caller key for the outbound receipt lookup.
+	IdempotencyKey *string            `json:"IdempotencyKey,omitempty"`
+	MessageID      string             `json:"MessageID"`
+	Metadata       *map[string]string `json:"Metadata,omitempty"`
+	RetryAfter     int64              `json:"RetryAfter"`
 }
 
 // ReadinessItem defines model for ReadinessItem.
@@ -9904,6 +9909,15 @@ type PostV0CityByCityNameExtmsgInboundParams struct {
 type PostV0CityByCityNameExtmsgOutboundParams struct {
 	// XGCRequest Anti-CSRF header required on mutation requests. Any non-empty value is accepted; the header's presence is what the server checks.
 	XGCRequest string `json:"X-GC-Request"`
+}
+
+// GetV0CityByCityNameExtmsgOutboundReceiptParams defines parameters for GetV0CityByCityNameExtmsgOutboundReceipt.
+type GetV0CityByCityNameExtmsgOutboundReceiptParams struct {
+	// SessionId Session ID used on the outbound request.
+	SessionId string `form:"session_id" json:"session_id"`
+
+	// IdempotencyKey Original outbound idempotency key.
+	IdempotencyKey string `form:"idempotency_key" json:"idempotency_key"`
 }
 
 // DeleteV0CityByCityNameExtmsgParticipantsParams defines parameters for DeleteV0CityByCityNameExtmsgParticipants.
@@ -20828,6 +20842,9 @@ type ClientInterface interface {
 
 	PostV0CityByCityNameExtmsgOutbound(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgOutboundParams, body PostV0CityByCityNameExtmsgOutboundJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetV0CityByCityNameExtmsgOutboundReceipt request
+	GetV0CityByCityNameExtmsgOutboundReceipt(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// DeleteV0CityByCityNameExtmsgParticipantsWithBody request with any body
 	DeleteV0CityByCityNameExtmsgParticipantsWithBody(ctx context.Context, cityName string, params *DeleteV0CityByCityNameExtmsgParticipantsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -22103,6 +22120,18 @@ func (c *Client) PostV0CityByCityNameExtmsgOutboundWithBody(ctx context.Context,
 
 func (c *Client) PostV0CityByCityNameExtmsgOutbound(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgOutboundParams, body PostV0CityByCityNameExtmsgOutboundJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPostV0CityByCityNameExtmsgOutboundRequest(c.Server, cityName, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GetV0CityByCityNameExtmsgOutboundReceipt(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetV0CityByCityNameExtmsgOutboundReceiptRequest(c.Server, cityName, params)
 	if err != nil {
 		return nil, err
 	}
@@ -27384,6 +27413,70 @@ func NewPostV0CityByCityNameExtmsgOutboundRequestWithBody(server string, cityNam
 
 		req.Header.Set("X-GC-Request", headerParam0)
 
+	}
+
+	return req, nil
+}
+
+// NewGetV0CityByCityNameExtmsgOutboundReceiptRequest generates requests for GetV0CityByCityNameExtmsgOutboundReceipt
+func NewGetV0CityByCityNameExtmsgOutboundReceiptRequest(server string, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "cityName", cityName, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v0/city/%s/extmsg/outbound/receipt", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		queryValues := queryURL.Query()
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "session_id", params.SessionId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "idempotency_key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		queryURL.RawQuery = queryValues.Encode()
+	}
+
+	req, err := http.NewRequest("GET", queryURL.String(), nil)
+	if err != nil {
+		return nil, err
 	}
 
 	return req, nil
@@ -34562,6 +34655,9 @@ type ClientWithResponsesInterface interface {
 
 	PostV0CityByCityNameExtmsgOutboundWithResponse(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgOutboundParams, body PostV0CityByCityNameExtmsgOutboundJSONRequestBody, reqEditors ...RequestEditorFn) (*PostV0CityByCityNameExtmsgOutboundResponse, error)
 
+	// GetV0CityByCityNameExtmsgOutboundReceiptWithResponse request
+	GetV0CityByCityNameExtmsgOutboundReceiptWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgOutboundReceiptResponse, error)
+
 	// DeleteV0CityByCityNameExtmsgParticipantsWithBodyWithResponse request with any body
 	DeleteV0CityByCityNameExtmsgParticipantsWithBodyWithResponse(ctx context.Context, cityName string, params *DeleteV0CityByCityNameExtmsgParticipantsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*DeleteV0CityByCityNameExtmsgParticipantsResponse, error)
 
@@ -36465,6 +36561,32 @@ func (r PostV0CityByCityNameExtmsgOutboundResponse) Status() string {
 
 // StatusCode returns HTTPResponse.StatusCode
 func (r PostV0CityByCityNameExtmsgOutboundResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+type GetV0CityByCityNameExtmsgOutboundReceiptResponse struct {
+	Body                      []byte
+	HTTPResponse              *http.Response
+	JSON200                   *PublishReceipt
+	ApplicationproblemJSON404 *ErrorModel
+	ApplicationproblemJSON422 *ErrorModel
+	ApplicationproblemJSON500 *ErrorModel
+	ApplicationproblemJSON503 *ErrorModel
+}
+
+// Status returns HTTPResponse.Status
+func (r GetV0CityByCityNameExtmsgOutboundReceiptResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetV0CityByCityNameExtmsgOutboundReceiptResponse) StatusCode() int {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.StatusCode
 	}
@@ -40059,6 +40181,15 @@ func (c *ClientWithResponses) PostV0CityByCityNameExtmsgOutboundWithResponse(ctx
 		return nil, err
 	}
 	return ParsePostV0CityByCityNameExtmsgOutboundResponse(rsp)
+}
+
+// GetV0CityByCityNameExtmsgOutboundReceiptWithResponse request returning *GetV0CityByCityNameExtmsgOutboundReceiptResponse
+func (c *ClientWithResponses) GetV0CityByCityNameExtmsgOutboundReceiptWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgOutboundReceiptResponse, error) {
+	rsp, err := c.GetV0CityByCityNameExtmsgOutboundReceipt(ctx, cityName, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetV0CityByCityNameExtmsgOutboundReceiptResponse(rsp)
 }
 
 // DeleteV0CityByCityNameExtmsgParticipantsWithBodyWithResponse request with arbitrary body returning *DeleteV0CityByCityNameExtmsgParticipantsResponse
@@ -44647,6 +44778,60 @@ func ParsePostV0CityByCityNameExtmsgOutboundResponse(rsp *http.Response) (*PostV
 			return nil, err
 		}
 		response.ApplicationproblemJSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetV0CityByCityNameExtmsgOutboundReceiptResponse parses an HTTP response from a GetV0CityByCityNameExtmsgOutboundReceiptWithResponse call
+func ParseGetV0CityByCityNameExtmsgOutboundReceiptResponse(rsp *http.Response) (*GetV0CityByCityNameExtmsgOutboundReceiptResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetV0CityByCityNameExtmsgOutboundReceiptResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PublishReceipt
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
 		var dest ErrorModel

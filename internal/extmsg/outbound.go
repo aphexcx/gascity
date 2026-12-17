@@ -31,6 +31,7 @@ type OutboundRequest struct {
 // OutboundResult captures the outcome of a publish operation.
 type OutboundResult struct {
 	Receipt         PublishReceipt
+	Replayed        bool                          `json:"-"`
 	DeliveryContext *DeliveryContextRecord        `json:"DeliveryContext,omitempty"`
 	TranscriptEntry *ConversationTranscriptRecord `json:"TranscriptEntry,omitempty"`
 }
@@ -164,22 +165,46 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	// surface and PublishRequest is the gc-to-adapter wire contract; any
 	// future divergence (e.g. an internal-only OutboundRequest field)
 	// must not silently leak onto the wire.
-	receipt, err := adapter.Publish(ctx, PublishRequest{ //nolint:staticcheck // S1016: field-by-field copy is intentional, not a struct conversion — see comment above
+	publish := PublishRequest{ //nolint:staticcheck // S1016: field-by-field copy is intentional, not a struct conversion — see comment above
 		SessionID:        req.SessionID,
 		Conversation:     req.Conversation,
 		Text:             req.Text,
 		ReplyToMessageID: req.ReplyToMessageID,
 		IdempotencyKey:   req.IdempotencyKey,
 		Metadata:         req.Metadata,
-	})
-	if err != nil {
+	}
+	var reservation string
+	if req.IdempotencyKey != "" {
+		id, replay, err := deps.Services.outbound.reserve(ctx, publish)
+		if err != nil {
+			return nil, fmt.Errorf("reserving outbound send: %w", err)
+		}
+		if replay != nil {
+			return &OutboundResult{Receipt: *replay, Replayed: true}, nil
+		}
+		reservation = id
+		// The client may time out while the adapter is posting. Keep the
+		// bounded attempt alive to collect its reply for the next lookup.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
+		defer cancel()
+	}
+	receipt, err := adapter.Publish(ctx, publish)
+	if err != nil && reservation == "" {
 		return nil, fmt.Errorf("adapter publish: %w", err)
+	}
+	if err != nil || receipt == nil {
+		receipt = unknownPublish(req.Conversation, req.IdempotencyKey)
+	}
+	if reservation != "" {
+		receipt.IdempotencyKey = req.IdempotencyKey
+		deps.Services.outbound.finish(reservation, *receipt)
 	}
 
 	result := &OutboundResult{Receipt: *receipt}
 
 	// If the publish was not delivered, return the receipt without recording.
-	if !receipt.Delivered {
+	if !receipt.Accepted() {
 		return result, nil
 	}
 

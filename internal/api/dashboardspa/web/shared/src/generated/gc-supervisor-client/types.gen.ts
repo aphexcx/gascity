@@ -2697,8 +2697,15 @@ export type ProviderUpdateInputBody = {
 
 export type PublishReceipt = {
     Conversation: ConversationRef;
-    Delivered: boolean;
+    /**
+     * True for acceptance, false for a refusal, null when delivery is unknown. Never repost on null.
+     */
+    Delivered: boolean | null;
     FailureKind: string;
+    /**
+     * Caller key for the outbound receipt lookup.
+     */
+    IdempotencyKey?: string;
     MessageID: string;
     Metadata?: {
         [key: string]: string;
@@ -13520,6 +13527,57 @@ export type PostV0CityByCityNameExtmsgOutboundResponses = {
 };
 
 export type PostV0CityByCityNameExtmsgOutboundResponse = PostV0CityByCityNameExtmsgOutboundResponses[keyof PostV0CityByCityNameExtmsgOutboundResponses];
+
+export type GetV0CityByCityNameExtmsgOutboundReceiptData = {
+    body?: never;
+    path: {
+        /**
+         * City name.
+         */
+        cityName: string;
+    };
+    query: {
+        /**
+         * Session ID used on the outbound request.
+         */
+        session_id: string;
+        /**
+         * Original outbound idempotency key.
+         */
+        idempotency_key: string;
+    };
+    url: '/v0/city/{cityName}/extmsg/outbound/receipt';
+};
+
+export type GetV0CityByCityNameExtmsgOutboundReceiptErrors = {
+    /**
+     * Not Found
+     */
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
+};
+
+export type GetV0CityByCityNameExtmsgOutboundReceiptError = GetV0CityByCityNameExtmsgOutboundReceiptErrors[keyof GetV0CityByCityNameExtmsgOutboundReceiptErrors];
+
+export type GetV0CityByCityNameExtmsgOutboundReceiptResponses = {
+    /**
+     * OK
+     */
+    200: PublishReceipt;
+};
+
+export type GetV0CityByCityNameExtmsgOutboundReceiptResponse = GetV0CityByCityNameExtmsgOutboundReceiptResponses[keyof GetV0CityByCityNameExtmsgOutboundReceiptResponses];
 
 export type DeleteV0CityByCityNameExtmsgParticipantsData = {
     body: ExtMsgParticipantRemoveInputBody;
