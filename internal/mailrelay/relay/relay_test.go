@@ -328,13 +328,16 @@ func TestQueueShareAcrossPairs(t *testing.T) {
 	for _, tc := range []struct {
 		name, pairs, from, to string
 		limit                 int
-		others                []string
+		// others still post to the recipient; elsewhere still takes the
+		// sender's mail, since a share is held at one recipient.
+		others, elsewhere []string
 	}{
-		{"one peer", "alpha beta\n", "alpha", "beta", 64, []string{"hub"}},
-		{"reverse", "alpha beta\n", "beta", "alpha", 64, []string{"hub"}},
-		{"two peers", "alpha beta\nbeta gamma\n", "alpha", "beta", 64, []string{"gamma", "hub"}},
-		{"to hub", "", "alpha", "hub", 64, []string{"beta"}},
-		{"from hub", "", "hub", "alpha", 1024, nil},
+		{"one peer", "alpha beta\n", "alpha", "beta", 64, []string{"hub"}, []string{"hub"}},
+		{"reverse", "alpha beta\n", "beta", "alpha", 64, []string{"hub"}, []string{"hub"}},
+		{"two peers", "alpha beta\nbeta gamma\n", "alpha", "beta", 64, []string{"gamma", "hub"}, []string{"hub"}},
+		{"two recipients", "alpha beta\nalpha gamma\n", "alpha", "beta", 64, []string{"hub"}, []string{"gamma", "hub"}},
+		{"to hub", "", "alpha", "hub", 64, []string{"beta"}, nil},
+		{"from hub", "", "hub", "alpha", 1024, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := relayFixture(t, "hub", "alpha", "beta")
@@ -370,8 +373,67 @@ func TestQueueShareAcrossPairs(t *testing.T) {
 			for _, other := range tc.others {
 				f.call(other, "POST", "envelopes", f.letter(other, tc.to, other), 204)
 			}
+			for _, recipient := range tc.elsewhere {
+				f.call(tc.from, "POST", "envelopes", f.letter(tc.from, recipient, "to-"+recipient), 204)
+			}
 		})
 	}
+}
+
+// postUntilRefused posts new mail from one city to another until the relay
+// refuses one, and returns how many it took and the refusal.
+func (f *fixture) postUntilRefused(from, to string) (int, *httptest.ResponseRecorder) {
+	f.t.Helper()
+	path := "/v1/city/" + from + "/envelopes"
+	for n := 0; n <= queueCapacity; n++ {
+		wire := f.letter(from, to, fmt.Sprintf("%s-%s-%d", from, to, n))
+		if w := f.request("POST", path, wire, f.token(from, "POST", path, wire)); w.Code != 204 {
+			return n, w
+		}
+	}
+	f.t.Fatalf("%s posted more than %d to %s", from, queueCapacity, to)
+	return 0, nil
+}
+
+// Mail from listed peers fills at most half of a city's queue, so the hub
+// keeps the other half however many listed peers fill their shares. Sixteen
+// full shares would otherwise take the whole queue.
+func TestQueueKeepsRoomForTheHub(t *testing.T) {
+	f := relayFixture(t, "hub", "alpha", "beta")
+	var pairs strings.Builder
+	peers := make([]string, 16)
+	for i := range peers {
+		peers[i] = fmt.Sprintf("peer%02d", i+1)
+		f.addKey(peers[i])
+		fmt.Fprintf(&pairs, "%s beta\n", peers[i])
+	}
+	f.writePairs(pairs.String())
+	f.open()
+	now := time.Now()
+	f.server.now = func() time.Time { return now }
+	f.server.config.PostsPerMinute = 4 * queueCapacity
+
+	held := 0
+	for _, peer := range peers {
+		n, refusal := f.postUntilRefused(peer, "beta")
+		if refusal.Code != 429 || refusal.Header().Get(LimitHeader) != "queue" {
+			t.Fatalf("%s's refusal: got %d %v, want 429 queue", peer, refusal.Code, refusal.Header())
+		}
+		if n > 64 {
+			t.Fatalf("%s holds %d of beta's queue, more than its share", peer, n)
+		}
+		held += n
+	}
+	if held > queueCapacity/2 {
+		t.Fatalf("listed peers hold %d of beta's %d slots, more than half", held, queueCapacity)
+	}
+	n, refusal := f.postUntilRefused("hub", "beta")
+	if n+held != queueCapacity || refusal.Code != 429 || refusal.Header().Get(LimitHeader) != "queue" {
+		t.Fatalf("the hub posted %d after the peers' %d, then got %d %v; want the queue's last %d, then 429 queue",
+			n, held, refusal.Code, refusal.Header(), queueCapacity-held)
+	}
+	// The peers' half is per recipient: a peer still reaches the hub.
+	f.call("peer16", "POST", "envelopes", f.letter("peer16", "hub", "to-hub"), 204)
 }
 
 func TestGenerationSurvivesRestartAndRejectsStalePlace(t *testing.T) {

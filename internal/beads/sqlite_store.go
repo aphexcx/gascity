@@ -1410,6 +1410,16 @@ func sqliteListSQL(q ListQuery, projection string) (string, []any) {
 		where = append(where, residual("b.assignee")+"=?")
 		args = append(args, q.Assignee)
 	}
+	if len(q.Assignees) > 0 {
+		placeholders := make([]string, len(q.Assignees))
+		for i, assignee := range q.Assignees {
+			placeholders[i] = "?"
+			args = append(args, assignee)
+		}
+		// assignee IN (...) drives off idx_beads_assignee instead of scanning all rows
+		// when no selective metadata filter is present, and stays residual otherwise.
+		where = append(where, residual("b.assignee")+" IN ("+strings.Join(placeholders, ",")+")")
+	}
 	if q.ParentID != "" {
 		where = append(where, "b.parent_id=?")
 		args = append(args, q.ParentID)
