@@ -19,7 +19,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +50,9 @@ type Config struct {
 	Hub, KeysDir, StorePath string
 	// AllowedPairs is the allowed-pairs file's path. Empty means the file
 	// allowed-pairs in KeysDir. A path of its own lets a deploy keep the list
-	// writable while the keys directory stays read-only.
+	// writable while the keys directory stays read-only. Either path is used
+	// as given, so the system resolves its links before any ".."; a path
+	// that ends in a separator names no file and is a bad copy.
 	AllowedPairs            string
 	MaxWait, ReloadInterval time.Duration
 	PostsPerMinute          int
@@ -93,18 +94,27 @@ type Server struct {
 	// Evidence that this process offered a batch must not survive a restore.
 	offered map[string]int64
 
-	// keyMu serializes trust reloads. pinned and fromRegistry are
-	// the keys from each source that the published set was built from.
-	// missing holds pins absent from the immediately preceding valid scan.
+	// keyMu serializes trust reloads. staged is the key set built from
+	// pinned and fromRegistry, the keys from each source: a reload stages
+	// its keys and publishes staged with its pairs when it ends, so between
+	// reloads staged holds the keys in force. missing holds pins absent
+	// from the immediately preceding valid scan.
 	keyMu        sync.Mutex
 	pins         keySource
 	registry     keySource // nil when no registry address is set
+	staged       *trust
 	pinned       cityKeys
 	fromRegistry cityKeys
 	missing      map[string]bool
-	// pairsLogged is the state of the allowed-pairs file that the last pair
-	// line logged; a copy in the same state that changes nothing is silent.
+	// pairsAt is where the allowed-pairs file is read. listedPairs is the
+	// list of the last copy that was not bad; a bad copy keeps it.
+	pairsAt     pairsLocation
+	listedPairs map[cityPair]bool
+	// pairsLogged and heldLogged are the state of the allowed-pairs file and
+	// the held pairs that the last pair line logged; a good copy in the same
+	// state that changes nothing is silent.
 	pairsLogged pairsFile
+	heldLogged  map[cityPair]bool
 	// published, when set, sees every trust set as it is published. Tests
 	// use it to check each snapshot a reload makes.
 	published func(*trust)
@@ -120,8 +130,9 @@ func (s *Server) publish(set *trust) {
 }
 
 // Open validates settings, opens the durable store and loads the initial
-// trusted keys. The hub must have a pinned key. With a registry address set it
-// copies the registry once; a bad copy leaves the relay on pinned keys.
+// trusted keys. The hub must have a pinned key, which is checked before any
+// registry request. With a registry address set it copies the registry once;
+// a bad copy leaves the relay on pinned keys.
 func Open(cfg Config, out io.Writer) (*Server, error) {
 	switch {
 	case !envelope.ValidCityID(cfg.Hub):
@@ -135,14 +146,11 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.AllowedPairs == "" {
-		cfg.AllowedPairs = filepath.Join(cfg.KeysDir, pairsFileName)
-	}
 	st, err := openStore(cfg.StorePath)
 	if err != nil {
 		return nil, fmt.Errorf("open relay store: %w", err)
 	}
-	s := &Server{config: cfg, store: st, now: time.Now, logger: log.New(out, "", log.LstdFlags|log.LUTC), waiting: make(map[string]chan struct{}), pins: keysDirectory(cfg.KeysDir)}
+	s := &Server{config: cfg, store: st, now: time.Now, logger: log.New(out, "", log.LstdFlags|log.LUTC), waiting: make(map[string]chan struct{}), pins: keysDirectory(cfg.KeysDir), pairsAt: pairsLocationOf(cfg)}
 	s.offered = make(map[string]int64)
 	if registry != nil {
 		s.registry = registry
@@ -153,7 +161,8 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 	if s.pinned[cfg.Hub] == nil {
 		return nil, errors.Join(fmt.Errorf("hub city %q has no pinned signing key in the keys directory", cfg.Hub), st.db.Close())
 	}
-	s.copyRegistry(context.Background(), true)
+	listed, readErr := s.readRegistry(context.Background())
+	s.copyRegistry(context.Background(), listed, readErr, true)
 	s.openPairs()
 	if err := st.sweep(context.Background(), s.now()); err != nil {
 		return nil, errors.Join(err, st.db.Close())
@@ -195,11 +204,11 @@ func (s *Server) reloadKeys() error {
 		if err != nil {
 			return &pinReadError{reason: "verifier refused the retained keys", err: err}
 		}
-		s.swapKeys(set, kept, s.fromRegistry)
+		s.stageKeys(set, kept, s.fromRegistry)
 		s.missing = missing
 		return &pinReadError{reason: fmt.Sprintf("%d pinned key files missing since the last good read", len(missing))}
 	}
-	s.swapKeys(set, pinned, registry)
+	s.stageKeys(set, pinned, registry)
 	return nil
 }
 
@@ -229,7 +238,7 @@ func (s *Server) Maintain(ctx context.Context) {
 }
 
 // maintain does Maintain's work on the given clock. Each reload tick re-reads
-// the pinned keys before copying the registry.
+// the pair list, the registry and the pinned keys (refreshTrust).
 func (s *Server) maintain(ctx context.Context, reload, sweep <-chan time.Time) {
 	for {
 		select {

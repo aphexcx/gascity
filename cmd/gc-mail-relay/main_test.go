@@ -81,13 +81,14 @@ func TestServeReadsRegistrySettingsFromEnvironment(t *testing.T) {
 	}
 }
 
-// serveLog runs the serve verb like serve and returns what it wrote to
-// standard error, and its error.
+// serveLog runs the serve verb like serve, with no registry address whatever
+// the environment says, and returns what it wrote to standard error, and its
+// error.
 func serveLog(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	var stderr strings.Builder
 	cmd := newCommand()
-	cmd.SetArgs(append([]string{"serve", "--hub", "hub", "--listen", "no-port", "--store", filepath.Join(t.TempDir(), "relay.db")}, args...))
+	cmd.SetArgs(append([]string{"serve", "--hub", "hub", "--listen", "no-port", "--store", filepath.Join(t.TempDir(), "relay.db"), "--registry-url", ""}, args...))
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(&stderr)
 	err := cmd.Execute()
@@ -102,12 +103,23 @@ func TestServeReadsAllowedPairsPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	const want = "allowed pairs copy good listed=1 added=1 removed=0 held=0"
-	if log, err := serveLog(t, "--keys-dir", keysDir(t, "hub"), "--allowed-pairs", pairs); err == nil || !strings.Contains(log, want) {
+	if log, err := serveLog(t, "--keys-dir", keysDir(t, "hub", "alpha", "beta"), "--allowed-pairs", pairs); err == nil || !strings.Contains(log, want) {
 		t.Fatalf("--allowed-pairs was not read: err %v, log %q", err, log)
 	}
 	t.Setenv("GC_MAIL_RELAY_ALLOWED_PAIRS", pairs)
-	if log, err := serveLog(t, "--keys-dir", keysDir(t, "hub")); err == nil || !strings.Contains(log, want) {
+	if log, err := serveLog(t, "--keys-dir", keysDir(t, "hub", "alpha", "beta")); err == nil || !strings.Contains(log, want) {
 		t.Fatalf("GC_MAIL_RELAY_ALLOWED_PAIRS was not read: err %v, log %q", err, log)
+	}
+}
+
+// serveLog reads no registry, also in a shell that exports the registry's
+// address, so a test that uses it never calls a real registry.
+func TestServeLogReadsNoRegistry(t *testing.T) {
+	// The relay refuses this address before any request: a run that took it
+	// from the environment stops with a registry error, not at the listener.
+	t.Setenv("GC_MAIL_RELAY_REGISTRY_URL", "http://registry.test/v1/cities")
+	if log, err := serveLog(t, "--keys-dir", keysDir(t, "hub")); err == nil || strings.Contains(err.Error(), "registry") {
+		t.Fatalf("serveLog took the registry address from the environment: err %v, log %q", err, log)
 	}
 }
 
