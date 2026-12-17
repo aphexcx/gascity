@@ -1,6 +1,7 @@
 package extmsg
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,17 @@ type OutboundResult struct {
 	Replayed        bool                          `json:"-"`
 	DeliveryContext *DeliveryContextRecord        `json:"DeliveryContext,omitempty"`
 	TranscriptEntry *ConversationTranscriptRecord `json:"TranscriptEntry,omitempty"`
+}
+
+// Adapters may report just the destination fields that changed.
+func (r *PublishReceipt) completeConversation(original ConversationRef) {
+	c := &r.Conversation
+	c.ScopeID = cmp.Or(c.ScopeID, original.ScopeID)
+	c.Provider = cmp.Or(c.Provider, original.Provider)
+	c.AccountID = cmp.Or(c.AccountID, original.AccountID)
+	c.ConversationID = cmp.Or(c.ConversationID, original.ConversationID)
+	c.ParentConversationID = cmp.Or(c.ParentConversationID, original.ParentConversationID)
+	c.Kind = cmp.Or(c.Kind, original.Kind)
 }
 
 // OutboundDeps bundles the dependencies for outbound processing.
@@ -71,6 +83,13 @@ type OutboundDeps struct {
 func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req OutboundRequest) (*OutboundResult, error) {
 	if deps.Registry == nil {
 		return nil, errors.New("adapter registry is nil")
+	}
+	if req.IdempotencyKey != "" {
+		// The reservation and its settlement must use the same live handle.
+		if !deps.Services.outbound.acquire() {
+			return nil, ErrOutboundStore
+		}
+		defer deps.Services.outbound.release()
 	}
 
 	// Step 1: Resolve binding.
@@ -178,19 +197,11 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	if req.IdempotencyKey != "" {
 		id, replay, err := deps.Services.outbound.reserve(ctx, publish)
 		if err != nil {
-			// Check reservations first so a disabled callback cannot hide a
-			// previous delivery. A local refusal needs no working store.
-			if a, ok := adapter.(*HTTPAdapter); ok && errors.Is(err, ErrOutboundStore) {
-				if refusal := a.publishRefusal(publish); refusal != nil {
-					return &OutboundResult{Receipt: *refusal}, nil
-				}
-			}
+			// A disabled callback says nothing about a previous attempt.
 			return nil, fmt.Errorf("reserving outbound send: %w", err)
 		}
 		if replay != nil {
-			if replay.Conversation == (ConversationRef{}) {
-				replay.Conversation = req.Conversation
-			}
+			replay.completeConversation(req.Conversation)
 			return &OutboundResult{Receipt: *replay, Replayed: true}, nil
 		}
 		reservation = id
@@ -210,9 +221,7 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	if err != nil || receipt == nil {
 		receipt = unknownPublish(req.Conversation, req.IdempotencyKey)
 	}
-	if receipt.Conversation == (ConversationRef{}) {
-		receipt.Conversation = req.Conversation
-	}
+	receipt.completeConversation(req.Conversation)
 	if reservation != "" {
 		receipt.IdempotencyKey = req.IdempotencyKey
 		deps.Services.outbound.finish(reservation, *receipt)

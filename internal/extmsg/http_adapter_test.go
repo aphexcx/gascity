@@ -25,6 +25,19 @@ func (publishTimeoutTransport) RoundTrip(r *http.Request) (*http.Response, error
 	return nil, context.DeadlineExceeded
 }
 
+func TestHTTPAdapterChildCallbackPrivacy(t *testing.T) {
+	for _, host := range []string{"private.invalid:bad", "private.invalid"} {
+		t.Run(host, func(t *testing.T) {
+			adapter := NewHTTPAdapter("test", "https://"+host+"/path?dummy-query", AdapterCapabilities{})
+			adapter.client.Transport = publishTimeoutTransport{}
+			_, err := adapter.EnsureChildConversation(t.Context(), ConversationRef{}, "test")
+			if err == nil || strings.Contains(err.Error(), "private.invalid") || strings.Contains(err.Error(), "dummy-query") {
+				t.Fatal("expected sanitized child callback error")
+			}
+		})
+	}
+}
+
 func TestHTTPAdapterPublishUncertainDelivery(t *testing.T) {
 	adapter := NewHTTPAdapter("test", "http://local.invalid", AdapterCapabilities{})
 	adapter.client.Transport = publishTimeoutTransport{}
@@ -41,12 +54,16 @@ func TestHTTPAdapterUnknownPreservesReceipt(t *testing.T) {
 		"message_id":"m1","conversation":{"conversation_id":"thread"},
 		"metadata":{"error":"provider timed out"}
 	}`}
-	r, err := adapter.Publish(t.Context(), PublishRequest{IdempotencyKey: "attempt"})
+	ref := testConversationRef()
+	ref.ParentConversationID = "parent"
+	ref.Kind = ConversationThread
+	r, err := adapter.Publish(t.Context(), PublishRequest{Conversation: ref, IdempotencyKey: "attempt"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	ref.ConversationID = "thread"
 	if r.Delivered != nil || r.FailureKind != PublishFailureUnknown || r.IdempotencyKey != "attempt" ||
-		r.RetryAfter != 3*time.Second || r.MessageID != "m1" || r.Conversation.ConversationID != "thread" ||
+		r.RetryAfter != 3*time.Second || r.MessageID != "m1" || r.Conversation != ref ||
 		r.Metadata["error"] != "provider timed out" {
 		t.Fatalf("lost transient receipt fields: %+v", r)
 	}

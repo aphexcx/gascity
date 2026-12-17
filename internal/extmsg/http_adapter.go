@@ -135,8 +135,8 @@ func (a *HTTPAdapter) VerifyAndNormalizeInbound(_ context.Context, _ InboundPayl
 
 // Publish forwards a publish request to the adapter's callback URL.
 func (a *HTTPAdapter) Publish(ctx context.Context, req PublishRequest) (*PublishReceipt, error) {
-	if refusal := a.publishRefusal(req); refusal != nil {
-		return refusal, nil
+	if a.callbackURL == "" {
+		return refusedPublish(req, PublishFailureUnsupported), nil
 	}
 
 	body, err := json.Marshal(req)
@@ -146,7 +146,8 @@ func (a *HTTPAdapter) Publish(ctx context.Context, req PublishRequest) (*Publish
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.callbackURL+"/publish", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("%w: creating HTTP request: %w", errInvalidCallback, err)
+		// net/url errors can include the entire callback, including credentials.
+		return nil, fmt.Errorf("%w for adapter %q", errInvalidCallback, a.name)
 	}
 	if u := httpReq.URL; (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return refusedPublish(req, PublishFailureTransient), nil
@@ -199,22 +200,13 @@ func (a *HTTPAdapter) Publish(ctx context.Context, req PublishRequest) (*Publish
 	// A provider-side transport timeout can arrive as an adapter's
 	// transient failure. It does not establish that the post was refused.
 	receipt := wire.toPublishReceipt()
+	receipt.completeConversation(req.Conversation)
 	if receipt.Delivered == nil || (!receipt.Accepted() && (receipt.FailureKind == PublishFailureTransient || receipt.FailureKind == PublishFailureUnknown)) {
 		receipt.Delivered = nil
 		receipt.FailureKind = PublishFailureUnknown
 		receipt.IdempotencyKey = req.IdempotencyKey
-		if receipt.Conversation == (ConversationRef{}) {
-			receipt.Conversation = req.Conversation
-		}
 	}
 	return receipt, nil
-}
-
-func (a *HTTPAdapter) publishRefusal(req PublishRequest) *PublishReceipt {
-	if a.callbackURL == "" {
-		return refusedPublish(req, PublishFailureUnsupported)
-	}
-	return nil
 }
 
 func refusedPublish(req PublishRequest, kind PublishFailureKind) *PublishReceipt {
@@ -269,14 +261,14 @@ func (a *HTTPAdapter) EnsureChildConversation(ctx context.Context, ref Conversat
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.callbackURL+"/child-conversation", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("creating HTTP request: %w", err)
+		return nil, newSafeOperationError("creating child conversation request", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set(csrfHeaderName, "true")
 
 	resp, err := a.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("HTTP request failed: %w", err)
+		return nil, newSafeOperationError("sending child conversation request", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
 

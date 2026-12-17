@@ -20,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/configedit"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/rollout/gate"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -2347,6 +2348,61 @@ func waitForCloseStoreSpy(t *testing.T, store *closeStoreSpy) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("CloseStore calls = %d, want 1", store.closeCount())
+}
+
+func (s *closeStoreSpy) SetMetadata(id, key, value string) error {
+	if s.closeCount() > 0 {
+		return beads.ErrStoreClosed
+	}
+	return s.Store.SetMetadata(id, key, value)
+}
+
+type reloadingPublisher struct {
+	extmsg.TransportAdapter
+	reload func()
+}
+
+func (p reloadingPublisher) Publish(_ context.Context, req extmsg.PublishRequest) (*extmsg.PublishReceipt, error) {
+	p.reload()
+	return &extmsg.PublishReceipt{Conversation: req.Conversation, Delivered: new(true), MessageID: "confirmed"}, nil
+}
+
+func TestControllerStateReloadDuringOutboundPublish(t *testing.T) {
+	// Expire the ordinary close grace period before the adapter answers.
+	setControllerStateStoreCloseDelayForTest(t, 0)
+	backing := beads.NewMemStore()
+	old := &closeStoreSpy{Store: backing}
+	prevOpen := newControllerStateOpenCityStore
+	t.Cleanup(func() { newControllerStateOpenCityStore = prevOpen })
+	newControllerStateOpenCityStore = func(string, gate.Mode) (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{Store: backing}, nil
+	}
+	cs := &controllerState{
+		cfg: &config.City{}, cityPath: t.TempDir(), cityBeadStore: old,
+		extmsgSvc: newCityExtMsgServices(nil, old, nil, "", nil),
+	}
+	svc := cs.ExtMsgServices()
+	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}
+	ref := extmsg.ConversationRef{ScopeID: "city", Provider: "test", AccountID: "acct", ConversationID: "room", Kind: extmsg.ConversationRoom}
+	if _, err := svc.Bindings.Bind(t.Context(), caller, extmsg.BindInput{Conversation: ref, SessionID: "sender", Now: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	reg := extmsg.NewAdapterRegistry()
+	reg.Register(extmsg.AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, reloadingPublisher{reload: func() {
+		cs.update(&config.City{}, runtime.NewFake())
+	}})
+	req := extmsg.OutboundRequest{SessionID: "sender", Conversation: ref, Text: "hello", IdempotencyKey: "reload"}
+	result, err := extmsg.HandleOutbound(t.Context(), extmsg.OutboundDeps{Services: *svc, Registry: reg}, caller, req)
+	if err != nil || !result.Receipt.Accepted() {
+		t.Fatalf("publish: %+v, %v", result, err)
+	}
+	receipt, err := cs.ExtMsgServices().OutboundReceipt(req.SessionID, req.IdempotencyKey)
+	if err != nil || !receipt.Accepted() || receipt.MessageID != "confirmed" {
+		t.Fatalf("receipt after reload: %+v, %v", receipt, err)
+	}
+	if got := old.closeCount(); got != 1 {
+		t.Fatalf("old handle closed %d times, want once after settlement", got)
+	}
 }
 
 func TestControllerStateUpdateClosesReplacedCityStore(t *testing.T) {

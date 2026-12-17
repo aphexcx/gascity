@@ -44,7 +44,7 @@ func newServicesWithSessionDirectory(store beads.Store, sessions session.Address
 		Delivery:   delivery,
 		Groups:     newGroupServiceWithSessionDirectory(store, sessions, locks, transcript),
 		Transcript: transcript,
-		outbound:   &outboundReceipts{store: store, locks: locks},
+		outbound:   &outboundReceipts{store: store},
 	}
 }
 
