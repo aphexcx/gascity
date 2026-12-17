@@ -786,7 +786,9 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if !stampOwner {
-		return runBdSubprocess(bdPath, bdArgs, cityPath, target, env, stdout, stderr)
+		code := runBdSubprocess(bdPath, bdArgs, cityPath, target, env, stdout, stderr)
+		maybePrintBdReopenRoutedLine(code, bdArgs, cfg, cityPath, target, guardStore, guardBeads, stdout)
+		return code
 	}
 	// The owner label travels IN the create (bdCreateOwnerLabel for a single
 	// create; bdCreateBatchWithOwner rewrites a --graph plan's nodes or a

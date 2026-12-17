@@ -77,6 +77,8 @@ func newSlingCmd(stdout, stderr io.Writer) *cobra.Command {
 	var scopeKind string
 	var scopeRef string
 	var jsonOutput bool
+	var waitFlag bool
+	var noWait bool
 	cmd := &cobra.Command{
 		Use:   "sling [target] <bead-or-formula-or-text>",
 		Short: "Route work to a session config or agent",
@@ -141,6 +143,7 @@ Examples:
 			if scopeKind != "" && scopeKind != "city" && scopeKind != "rig" {
 				return argError("gc sling: --scope-kind must be city or rig")
 			}
+			defer setSlingConfirmFlags(waitFlag, noWait)()
 			var code int
 			switch {
 			case allowImplicit:
@@ -170,6 +173,9 @@ Examples:
 	cmd.Flags().StringVar(&scopeKind, "scope-kind", "", "logical workflow scope kind for formulas v2 launches")
 	cmd.Flags().StringVar(&scopeRef, "scope-ref", "", "logical workflow scope ref for formulas v2 launches")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output dispatch result in JSON format")
+	cmd.Flags().BoolVar(&waitFlag, "wait", false, "wait for a live session to claim the routed bead (local dispatch only; remote cities print the far city's answer as today)")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "return immediately after routing without waiting for a claim (local dispatch only; remote cities print the far city's answer as today)")
+	cmd.MarkFlagsMutuallyExclusive("wait", "no-wait")
 	cmd.MarkFlagsMutuallyExclusive("formula", "on")
 	cmd.MarkFlagsMutuallyExclusive("no-formula", "formula")
 	cmd.MarkFlagsMutuallyExclusive("no-formula", "on")
@@ -733,7 +739,7 @@ func canInferSlingDefaultTargetFromBead(cfg *config.City, beadOrFormula string) 
 func populateSlingDepsCallbacks(deps *slingDeps) {
 	deps.Resolver = cliAgentResolver{}
 	deps.Branches = cliBranchResolver{}
-	deps.Notify = &cliNotifier{}
+	deps.Notify = &cliNotifier{pokeErr: new(error)}
 	deps.DirectSessionResolver = cliDirectSessionResolver
 	if deps.SessionLookup == nil {
 		deps.SessionLookup = func(identifier string) (session.Info, error) {
@@ -796,10 +802,12 @@ func (cliBranchResolver) DefaultBranch(dir string) string {
 }
 
 // cliNotifier implements sling.Notifier using IPC.
-type cliNotifier struct{}
+type cliNotifier struct {
+	pokeErr *error
+}
 
-func (cliNotifier) PokeController(cityPath string) {
-	_ = slingPokeController(cityPath)
+func (n cliNotifier) PokeController(cityPath string) {
+	recordSlingPokeErr(n.pokeErr, slingPokeController(cityPath))
 }
 
 func (cliNotifier) PokeControlDispatch(cityPath string) {
@@ -995,6 +1003,11 @@ func doSling(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, stderr
 		return 1
 	}
 
+	confirmPre, confirmCode, confirmStopped := slingConfirmPreRoute(opts, deps, querier, false, stdout, stdout, stderr)
+	if confirmStopped {
+		return confirmCode
+	}
+
 	// Use the legacy DoSling when a custom querier is provided (tests).
 	// The intent API uses deps.Store as the querier; tests may inject
 	// a different querier with pre-seeded beads.
@@ -1017,13 +1030,18 @@ func doSling(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, stderr
 		fmt.Fprintln(stderr, err) //nolint:errcheck
 		return 1
 	}
-	printSlingResult(result, stdout, stderr)
+	if !confirmPre.active {
+		printSlingResult(result, stdout, stderr)
+	}
 	// Dry-run: display the CLI preview using the domain result.
 	if result.DryRun {
 		return dryRunSingle(opts, deps, querier, stdout, stderr)
 	}
 	if result.NudgeAgent != nil {
 		doSlingNudge(result.NudgeAgent, deps.CityName, deps.CityPath, deps.Cfg, deps.SP, deps.Store, stdout, stderr)
+	}
+	if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, false, "", stdout, stdout, stderr); handled {
+		return code
 	}
 	return 0
 }
@@ -1040,6 +1058,11 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 		fmt.Fprintln(stderr, newErr) //nolint:errcheck
 		return 1
 	}
+	confirmPre, confirmCode, confirmStopped := slingConfirmPreRoute(opts, deps, querier, jsonOutput, humanStdout, jsonStdout, stderr)
+	if confirmStopped {
+		return confirmCode
+	}
+
 	// The same entry point POST /sling uses, so the two cannot drift.
 	result, err := sl.Dispatch(context.Background(), opts, querier)
 	// Print warnings before error check so they're visible on failure.
@@ -1049,7 +1072,7 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 	if !jsonOutput {
 		if len(result.Children) > 0 {
 			printBatchSlingResult(result, humanStdout, stderr)
-		} else if err == nil {
+		} else if err == nil && !confirmPre.active {
 			printSlingResult(result, humanStdout, stderr)
 		}
 	}
@@ -1112,6 +1135,9 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 	// Success only (never dry-run or error): surface a dashboard deep link
 	// when one resolves. Resolution failure degrades silently to no link.
 	dashboardURL, dashboardRunsList := slingDashboardURLHook(deps.CityPath, result)
+	if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, jsonOutput, dashboardURL, humanStdout, jsonStdout, stderr); handled {
+		return code
+	}
 	if jsonOutput {
 		return writeSlingJSONResult(result, dashboardURL, jsonStdout, stderr)
 	}
@@ -1153,6 +1179,7 @@ type slingJSONResult struct {
 	DashboardURL  string                 `json:"dashboard_url,omitempty"`
 	Warnings      []string               `json:"warnings,omitempty"`
 	Batch         *slingJSONBatchSummary `json:"batch,omitempty"`
+	Claim         *slingJSONClaim        `json:"claim,omitempty"`
 }
 
 type slingJSONBatchSummary struct {
