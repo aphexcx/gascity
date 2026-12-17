@@ -77,8 +77,8 @@ func TestOwnClaimCloseEnv(t *testing.T) {
 			{"no session", sessionID, "", sessionName, []string{"close", "hw-tdb8s"}},
 			{"unread target", sessionID, sessionID, sessionName, []string{"close", "hw-unknown"}},
 			{"non-close update", sessionID, sessionID, sessionName, []string{"update", "hw-tdb8s", "--status=open"}},
-			{"explicit actor is preserved", sessionID, sessionID, sessionName, []string{"close", "hw-tdb8s", "--actor", "operator"}},
-			{"leading explicit actor is preserved", sessionID, sessionID, sessionName, []string{"--actor=operator", "close", "hw-tdb8s"}},
+			// An explicit --actor needs no row here: bd ranks the flag above
+			// BEADS_ACTOR, so the environment value does not reach its check.
 			{"actor-looking reason is not a flag", sessionID, sessionID, sessionID, []string{"close", "hw-tdb8s", "--reason", "--actor=operator"}},
 			{"mixed owners keep refusal", sessionID, sessionID, sessionName, []string{"close", "hw-tdb8s", "hw-other"}},
 			{"shared alias is not an identity", "shared-slot", sessionID, sessionName, []string{"close", "hw-tdb8s"}},
@@ -90,7 +90,12 @@ func TestOwnClaimCloseEnv(t *testing.T) {
 					"hw-tdb8s": {ID: "hw-tdb8s", Assignee: tc.assignee},
 					"hw-other": {ID: "hw-other", Assignee: "ci-wisp-other"},
 				}
-				got := ownClaimCloseEnv(env, tc.args, targets, func(key string) string { return identities[key] })
+				// doBd's own two steps: the actor from closeActorForOwnClaim,
+				// written over every prior BEADS_ACTOR entry.
+				got := env
+				if actor := closeActorForOwnClaim(tc.args, targets, func(key string) string { return identities[key] }, hookClaimEnvValue(env, "BEADS_ACTOR")); actor != "" {
+					got = withEnvValue(env, "BEADS_ACTOR", actor)
+				}
 				if actor := hookClaimEnvValue(got, "BEADS_ACTOR"); actor != tc.wantActor {
 					t.Fatalf("close actor = %q, want %q", actor, tc.wantActor)
 				}
@@ -1460,11 +1465,12 @@ func TestBdRigWorktreeStoreConsistentAcrossRawBdGcBdAndProviderStore(t *testing.
 
 	// Database identity is authoritative for this direct fixture. Keep the
 	// optional bd-context cross-check strict and fast without replacing the real
-	// raw bd and gc bd processes exercised below.
+	// raw bd and gc bd processes exercised below. The preflight's bd reads see
+	// no bd installed: the one bd failure the native-store promotion accepts.
 	originalRunner := beadsExecCommandRunnerWithEnv
 	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner {
 		return func(string, string, ...string) ([]byte, error) {
-			return nil, errors.New("bd context unavailable in direct-Dolt fixture")
+			return nil, &exec.Error{Name: "bd", Err: exec.ErrNotFound}
 		}
 	}
 	t.Cleanup(func() { beadsExecCommandRunnerWithEnv = originalRunner })

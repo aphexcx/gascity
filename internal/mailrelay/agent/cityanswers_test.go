@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -41,6 +44,9 @@ func storeOutage(t *testing.T, outage time.Duration) {
 	}
 	if outage > 0 && clock.elapsed() < outage {
 		t.Fatalf("the place passed the mail %s into an outage of %s", clock.elapsed(), outage)
+	}
+	if lines := alpha.log.lines("set-aside "); len(lines) != 0 {
+		t.Fatalf("outage set mail aside: %q", lines)
 	}
 }
 
@@ -92,14 +98,133 @@ func TestMailToAmbiguousRecipientIsTriedAgain(t *testing.T) {
 	city.addSession("twin")
 	city.addSession("twin")
 	rel.add(1, seal(t, hub, alpha, "twin-1", clock.Now(), mailTo("twin")))
-	run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), city.transport())))
-	rel.recorder.await(t, "ten minutes of answers, or a drop", func() bool {
-		return clock.elapsed() >= 10*time.Minute || len(alpha.log.lines("drop ")) > 0
-	})
-	run.stop(t)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	clock.onSleep = func(elapsed time.Duration) {
+		if elapsed >= 2*time.Minute {
+			stop()
+		}
+	}
+	if err := Run(ctx, alpha.settings, clock.use(alpha.deps(rel.transport(), city.transport()))); err != nil {
+		t.Fatal(err)
+	}
 	assertKeptAtRelay(t, alpha, rel, city.posts())
 	if lines := alpha.log.lines("file-failed "); len(lines) == 0 || !strings.Contains(lines[0], "status=400") {
 		t.Fatalf("file-failed lines %q", lines)
+	}
+	// The same position in a restored queue can hold a different mail.
+	// Its time checks and hold must be independent of the previous one.
+	clock.onSleep = nil
+	if err := clock.Sleep(t.Context(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	restored := newScriptedRelay()
+	restored.add(1, seal(t, hub, alpha, "new", clock.Now(), mailTo("reader")))
+	again := start(t, alpha.settings, clock.use(alpha.deps(restored.transport(), city.transport())))
+	restored.recorder.await(t, "replacement filed", func() bool { return slices.Contains(restored.recorder.reads(), 1) })
+	again.stop(t)
+	if len(city.inbox("reader")) != 1 {
+		t.Fatal("replacement inherited a previous mail's hold")
+	}
+}
+
+func TestLegacyOversizeMailIsKept(t *testing.T) {
+	for _, code := range []int{400, 413, 422} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			hub, alpha := pair(t)
+			alpha.settings.Socket = shortSocket(t)
+			rel, clock := newScriptedRelay(), newTestClock()
+			m := mailTo("reader")
+			m.Body = strings.Repeat("x", 131072)
+			rel.add(1, seal(t, hub, alpha, "large", clock.Now(), m))
+			reject := problemWith(code, "validation-failed", "mail exceeds the store's argument size limit")
+			run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), roundTripFunc(reject))))
+			rel.recorder.await(t, "sealed copy retained or refusal", func() bool {
+				return slices.Contains(rel.recorder.reads(), 1) || clock.elapsed() > 6*time.Minute
+			})
+			s := health(t, alpha.settings.Socket)
+			run.stop(t)
+			if len(alpha.log.lines("drop ")) != 0 || s.SetAside != 1 || !strings.Contains(s.Degraded, "set aside") {
+				t.Fatalf("lost mail on size failure: place=%d saved=%d degraded=%q", s.Place, s.SetAside, s.Degraded)
+			}
+		})
+	}
+}
+
+func TestAmbiguousMailSetAsideThenFiled(t *testing.T) {
+	hub, alpha := pair(t)
+	alpha.settings.Socket = shortSocket(t)
+	rel := newScriptedRelay()
+	clock := newTestClock()
+	city := newSessionCity(t, "reader", "twin", "twin")
+	wire := seal(t, hub, alpha, "held", clock.Now(), mailTo("twin"))
+	rel.add(1, wire)
+	rel.add(2, seal(t, hub, alpha, "later", clock.Now(), mailTo("reader")))
+	// Measure the filing, before the next read's one-second floor.
+	filed := make(chan time.Duration, 1)
+	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("Idempotency-Key") == filingKey("hub", "held") && clock.elapsed() >= 5*time.Minute {
+			t.Error("filing retry started at or past the deadline")
+		}
+		resp, err := city.transport().RoundTrip(req)
+		if err == nil && resp.StatusCode == http.StatusCreated {
+			select {
+			case filed <- clock.elapsed():
+			default:
+			}
+		}
+		return resp, err
+	})
+	run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), api)))
+	rel.recorder.await(t, "both places or the bound", func() bool {
+		return slices.Contains(rel.recorder.reads(), 2) || clock.elapsed() > 5*time.Minute
+	})
+	select {
+	case got := <-filed:
+		if got != 5*time.Minute || len(city.inbox("reader")) != 1 {
+			t.Fatalf("after %s, filed %d following mails", got, len(city.inbox("reader")))
+		}
+	default:
+		t.Fatalf("no following mail after %s", clock.elapsed())
+	}
+	if s := health(t, alpha.settings.Socket); !strings.Contains(s.Degraded, "set aside") || s.Place != 2 {
+		t.Fatalf("health with a held mail: %+v", s)
+	}
+	run.stop(t)
+	lines := alpha.log.lines("set-aside ")
+	if len(lines) != 1 || !strings.Contains(lines[0], "number=1") {
+		t.Fatalf("set-aside log: %q", lines)
+	}
+	for _, private := range []string{subjectSentinel, bodySentinel, "twin"} {
+		if strings.Contains(lines[0], private) {
+			t.Fatalf("log disclosed mail: %q", lines)
+		}
+	}
+	files, err := filepath.Glob(filepath.Join(alpha.settings.StateDir, "set-aside", "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("set-aside files: %v, %v", files, err)
+	}
+	b, err := os.ReadFile(files[0])
+	if err != nil || strings.Contains(string(b), bodySentinel) || strings.Contains(string(b), "twin") {
+		t.Fatalf("set-aside mail unreadable or stored as plaintext: %v", err)
+	}
+	// The agent was away longer than the wire acceptance window. A mail
+	// already accepted must still be recoverable from the sealed copy.
+	if err := clock.Sleep(t.Context(), 31*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	recovered := newSessionCity(t, "reader", "twin")
+	again := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), recovered.transport())))
+	alpha.log.await(t, "filed-late ")
+	if n := len(recovered.inbox("twin")); n != 1 {
+		t.Fatalf("filed %d held mails after recovery", n)
+	}
+	if s := health(t, alpha.settings.Socket); s.Degraded != "" {
+		t.Fatalf("still degraded: %q", s.Degraded)
+	}
+	again.stop(t)
+	if _, err := os.Stat(files[0]); !os.IsNotExist(err) {
+		t.Fatalf("held mail still pending: %v", err)
 	}
 }
 
@@ -139,15 +264,13 @@ func TestStoreAbsentAnswersAreTriedAgain(t *testing.T) {
 	}
 }
 
-// Only an answer that puts the fault in the mail passes it: too large, or
-// malformed. Any other refusal is asked again.
+// Malformed mail passes. Unclassified refusals remain at the relay.
 func TestOnlyAMailFaultPassesTheMail(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		answer func(*http.Request) (*http.Response, error)
 		passed bool
 	}{
-		{"413 too large", problemWith(http.StatusRequestEntityTooLarge, "request-too-large", "request body too large"), true},
 		{"422 malformed", problemWith(http.StatusUnprocessableEntity, "validation-failed", "validation failed"), true},
 		{"400 without a recipient fault", problemWith(http.StatusBadRequest, "invalid-request", "something else"), false},
 		{"405", problemWith(http.StatusMethodNotAllowed, "method-not-allowed", ""), false},

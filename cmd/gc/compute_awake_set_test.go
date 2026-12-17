@@ -462,6 +462,111 @@ func TestNamedOnDemand_WorkQueryWakesIdleAsleepSession(t *testing.T) {
 	assertReason(t, result, "hello-world--refinery", "work-query")
 }
 
+// TestNamedOnDemand_RoutedDemandWakesDrainedSession pins that a drained
+// on-demand named session with live routed-but-unassigned demand wakes.
+// Before the fix, the on_demand branch gated desired[sn] = reason on
+// !bead.Drained for every reason including "routed-demand", silently
+// discarding the demand and stranding routed work until an unrelated wake
+// touched the session.
+func TestNamedOnDemand_RoutedDemandWakesDrainedSession(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:                   []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:            []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:             []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		NamedSessionRoutedDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                      now,
+	})
+	assertAwake(t, result, "hello-world--refinery")
+	assertReason(t, result, "hello-world--refinery", "routed-demand")
+}
+
+// TestNamedOnDemand_DrainedSessionWithReadyAssignedWorkWakes pins that
+// assignee-direct demand still wakes a drained on-demand named session: ready
+// assigned work reaches it through the assigned-work pass, which is not gated
+// on Drained, so named-demand needs no drained exemption of its own.
+func TestNamedOnDemand_DrainedSessionWithReadyAssignedWorkWakes(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:             []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:      []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:       []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		WorkBeads:          []AwakeWorkBead{{ID: "w-1", Assignee: "hello-world/refinery", Status: "open", Ready: true}},
+		NamedSessionDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                now,
+	})
+	assertAwake(t, result, "hello-world--refinery")
+	assertReason(t, result, "hello-world--refinery", "assigned-work")
+}
+
+// TestNamedOnDemand_NamedDemandDoesNotWakeDrainedSessionWithBlockedWork is the
+// loop guard: NamedSessionDemand does not filter blocked in_progress work, so
+// exempting named-demand from the Drained gate would re-wake a session that
+// drain-acked on blocked work every tick. A drained session whose only
+// assigned work is blocked must stay asleep.
+func TestNamedOnDemand_NamedDemandDoesNotWakeDrainedSessionWithBlockedWork(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:             []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:      []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:       []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		WorkBeads:          []AwakeWorkBead{{ID: "w-1", Assignee: "hello-world/refinery", Status: "in_progress", Blocked: true}},
+		NamedSessionDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                now,
+	})
+	assertAsleep(t, result, "hello-world--refinery")
+}
+
+// TestNamedOnDemand_RoutedDemandWakesDrainedSessionDespiteBlockedNamedDemand
+// pins the combined case: named-demand from blocked in_progress work wins the
+// reason switch, but on a drained holder it must not mask live routed demand.
+func TestNamedOnDemand_RoutedDemandWakesDrainedSessionDespiteBlockedNamedDemand(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:                   []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:            []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:             []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		WorkBeads:                []AwakeWorkBead{{ID: "w-1", Assignee: "hello-world/refinery", Status: "in_progress", Blocked: true}},
+		NamedSessionDemand:       map[string]bool{"hello-world/refinery": true},
+		NamedSessionRoutedDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                      now,
+	})
+	assertAwake(t, result, "hello-world--refinery")
+	assertReason(t, result, "hello-world--refinery", "routed-demand")
+}
+
+// TestNamedOnDemand_RoutedDemandLabelsAsleepHolderDespiteBlockedNamedDemand
+// pins the same combined case on a holder that is asleep but not drained (the
+// idle latch): the reason must still read routed-demand, because the
+// reconciler's sleep-suppression override keys off that label. A named-demand
+// label from blocked work leaves the latched holder asleep while alias
+// suppression keeps the standby at zero.
+func TestNamedOnDemand_RoutedDemandLabelsAsleepHolderDespiteBlockedNamedDemand(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:                   []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:            []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:             []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "asleep", NamedIdentity: "hello-world/refinery"}},
+		WorkBeads:                []AwakeWorkBead{{ID: "w-1", Assignee: "hello-world/refinery", Status: "in_progress", Blocked: true}},
+		NamedSessionDemand:       map[string]bool{"hello-world/refinery": true},
+		NamedSessionRoutedDemand: map[string]bool{"hello-world/refinery": true},
+		Now:                      now,
+	})
+	assertAwake(t, result, "hello-world--refinery")
+	assertReason(t, result, "hello-world--refinery", "routed-demand")
+}
+
+// TestNamedOnDemand_WorkQueryDoesNotWakeDrainedSession is the negative
+// regression guard for the scope boundary: "work-query" is deliberately not
+// exempted from the Drained gate because it lacks NamedSessionRoutedDemand's
+// UsesCanonicalSingletonPoolIdentity() scoping, and widening it risks a
+// herd-wake on multi-instance pools.
+func TestNamedOnDemand_WorkQueryDoesNotWakeDrainedSession(t *testing.T) {
+	result := ComputeAwakeSet(AwakeInput{
+		Agents:            []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
+		NamedSessions:     []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
+		SessionBeads:      []AwakeSessionBead{{ID: "mc-1", SessionName: "hello-world--refinery", Template: "hello-world/refinery", State: "drained", Drained: true, NamedIdentity: "hello-world/refinery"}},
+		NamedSessionWorkQ: map[string]bool{"hello-world/refinery": true},
+		Now:               now,
+	})
+	assertAsleep(t, result, "hello-world--refinery")
+}
+
 func TestNamedOnDemand_PendingCreateWakesWithoutDemand(t *testing.T) {
 	result := ComputeAwakeSet(AwakeInput{
 		Agents:        []AwakeAgent{{QualifiedName: "hello-world/refinery"}},

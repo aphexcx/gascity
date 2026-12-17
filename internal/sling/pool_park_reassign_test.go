@@ -25,6 +25,7 @@ func TestReassignReleasesPoolPark(t *testing.T) {
 		beadmeta.ParkFailuresMetadataKey:      "5",
 		beadmeta.ParkMailFailedMetadataKey:    "2026-09-14T12:00:00Z",
 		beadmeta.StartFailuresMetadataKey:     "2",
+		beadmeta.StartPendingSinceMetadataKey: "2026-09-14T11:30:00Z",
 		beadmeta.StartFailedAtMetadataKey:     "2026-09-14T11:59:00Z",
 		beadmeta.StartFailureMetadataKey:      "fatal: two branches match",
 		beadmeta.StartBackoffUntilMetadataKey: "2026-09-14T12:05:00Z",
@@ -54,8 +55,8 @@ func TestReassignReleasesPoolPark(t *testing.T) {
 	if got.Metadata["gc.keep"] != "yes" {
 		t.Errorf("unrelated metadata was touched: %v", got.Metadata)
 	}
-	if len(ParkReleaseMetadataKeys) != 8 {
-		t.Fatalf("ParkReleaseMetadataKeys = %v, want the four park keys and the four counter keys", ParkReleaseMetadataKeys)
+	if len(ParkReleaseMetadataKeys) != 9 || got.Metadata[beadmeta.StartPendingSinceMetadataKey] != "" {
+		t.Fatalf("ParkReleaseMetadataKeys = %v, want all park, failure and pending keys cleared", ParkReleaseMetadataKeys)
 	}
 
 	// The re-dispatch of a parked bead to the pool it is ALREADY routed to is

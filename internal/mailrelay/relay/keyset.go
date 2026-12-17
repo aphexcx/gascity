@@ -79,8 +79,11 @@ func (s *Server) keySet(pinned, registry cityKeys) (*trust, error) {
 }
 
 // swapKeys swaps in set, built from pinned and registry, for every request
-// that follows. The caller holds keyMu.
+// that follows. After Open the caller holds keyMu.
 func (s *Server) swapKeys(set *trust, pinned, registry cityKeys) {
+	if current := s.trusted.Load(); current != nil {
+		set.pairs = current.pairs
+	}
 	s.trusted.Store(set)
 	s.pinned, s.fromRegistry = pinned, registry
 }
@@ -104,12 +107,10 @@ func (s *Server) unpinned(listed, pinned cityKeys) (cityKeys, int) {
 // pin uncovers nothing from an old copy: the city comes from the registry only
 // through a newer good copy, normally the one in the interval whose whole read
 // shows the pin gone.
-func (s *Server) copyRegistry(ctx context.Context) {
+func (s *Server) copyRegistry(ctx context.Context, admit bool) {
 	if s.registry == nil {
 		return
 	}
-	s.keyMu.Lock()
-	defer s.keyMu.Unlock()
 	listed, err := s.registry.read(ctx)
 	switch {
 	case err != nil && ctx.Err() != nil:
@@ -122,6 +123,18 @@ func (s *Server) copyRegistry(ctx context.Context) {
 		return
 	}
 	next, leftOut := s.unpinned(listed, s.pinned)
+	if !admit {
+		// A changed key revokes the old one. Until the pins read whole,
+		// neither its replacement nor any new city may sign in.
+		for city, key := range next {
+			if !bytes.Equal(s.fromRegistry[city], key) {
+				delete(next, city)
+			}
+		}
+		if len(next) == len(s.fromRegistry) {
+			return
+		}
+	}
 	added, removed, changed := countChanges(s.fromRegistry, next)
 	set, err := s.keySet(s.pinned, next)
 	if err != nil {

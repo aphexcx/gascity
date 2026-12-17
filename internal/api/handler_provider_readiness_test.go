@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -403,6 +404,21 @@ func TestClaudeProbeCommandEnvForwardsConfigDirAndOAuthToken(t *testing.T) {
 	if !slices.Contains(env, "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat-test") {
 		t.Fatalf("claudeProbeCommandEnv missing CLAUDE_CODE_OAUTH_TOKEN forwarding: %v", env)
 	}
+}
+
+func TestClaudeProbeCommandEnvForwardsGatewayLogin(t *testing.T) {
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example/api")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "gateway-token")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-api-test")
+
+	env := claudeProbeCommandEnv()
+	for _, want := range []string{"ANTHROPIC_BASE_URL=https://gateway.example/api", "ANTHROPIC_AUTH_TOKEN=gateway-token"} {
+		if !slices.Contains(env, want) {
+			t.Fatalf("claudeProbeCommandEnv missing %s: %v", want, env)
+		}
+	}
+	// API-key auth stays unsupported for onboarding, so the key is not forwarded.
+	assertEnvOmitsPrefix(t, env, "ANTHROPIC_API_KEY=")
 }
 
 func TestClaudeProbeCommandEnvOmitsUnsetValues(t *testing.T) {
@@ -1170,6 +1186,454 @@ func TestHandleProviderReadinessReturnsNeedsAuthForAntigravityWithoutToken(t *te
 	assertProviderStatus(t, h, state, "/provider-readiness?providers=antigravity&fresh=1", "antigravity", probeStatusNeedsAuth)
 }
 
+func TestHandleProviderReadinessAntigravityTokenFiles(t *testing.T) {
+	const (
+		unified = "antigravity-oauth-token-unified"
+		legacy  = "antigravity-oauth-token"
+		session = "antigravity-oauth-token-unified-session"
+		// tokenValue and sessionValue are file contents the detail must
+		// never carry.
+		tokenValue   = "ya29.test-access-token"
+		sessionValue = "test-session-state"
+	)
+	// legacyNameRE matches the legacy file name only where it is not the
+	// prefix of the unified or session names.
+	legacyNameRE := regexp.MustCompile(`antigravity-oauth-token($|[^-])`)
+
+	tests := []struct {
+		name       string
+		files      map[string]string
+		dirs       []string
+		wantStatus string
+		// wantBothNames requires the detail to name the unified and the
+		// legacy token files.
+		wantBothNames bool
+	}{
+		{
+			name:       "unified file only",
+			files:      map[string]string{unified: tokenValue},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "legacy file only",
+			files:      map[string]string{legacy: tokenValue},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "unified empty and legacy set",
+			files:      map[string]string{unified: "", legacy: tokenValue},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "unified set and legacy empty",
+			files:      map[string]string{unified: tokenValue, legacy: " \n"},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:          "neither file",
+			wantStatus:    probeStatusNeedsAuth,
+			wantBothNames: true,
+		},
+		{
+			name:          "unified empty and no legacy",
+			files:         map[string]string{unified: "  \n"},
+			wantStatus:    probeStatusNeedsAuth,
+			wantBothNames: true,
+		},
+		{
+			name:          "session file alone",
+			files:         map[string]string{session: sessionValue},
+			wantStatus:    probeStatusNeedsAuth,
+			wantBothNames: true,
+		},
+		{
+			name:       "unified unreadable and legacy set",
+			files:      map[string]string{legacy: tokenValue},
+			dirs:       []string{unified},
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "unified unreadable and no legacy",
+			dirs:       []string{unified},
+			wantStatus: probeStatusProbeError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			binDir := filepath.Join(homeDir, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatalf("mkdir bin: %v", err)
+			}
+			writeExecutable(t, binDir, "agy", "#!/bin/sh\nexit 0\n")
+
+			cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+			if err := os.MkdirAll(cliDir, 0o755); err != nil {
+				t.Fatalf("mkdir antigravity dir: %v", err)
+			}
+			for name, content := range tt.files {
+				if err := os.WriteFile(filepath.Join(cliDir, name), []byte(content), 0o600); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			for _, name := range tt.dirs {
+				if err := os.MkdirAll(filepath.Join(cliDir, name), 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", name, err)
+				}
+			}
+
+			t.Setenv("HOME", homeDir)
+			originalPathEnv := providerProbePathEnv
+			providerProbePathEnv = binDir
+			defer func() {
+				providerProbePathEnv = originalPathEnv
+			}()
+
+			state := newFakeState(t)
+			h := newTestCityHandler(t, state)
+			got := providerReadinessFor(t, h, state, "/provider-readiness?providers=antigravity&fresh=1", "antigravity")
+			if got.Status != tt.wantStatus {
+				t.Fatalf("antigravity status = %q (detail %q), want %q", got.Status, got.Detail, tt.wantStatus)
+			}
+			if tt.wantBothNames {
+				if !strings.Contains(got.Detail, unified) {
+					t.Errorf("antigravity detail = %q, want it to name %s", got.Detail, unified)
+				}
+				if !legacyNameRE.MatchString(got.Detail) {
+					t.Errorf("antigravity detail = %q, want it to name %s", got.Detail, legacy)
+				}
+			}
+			if strings.Contains(got.Detail, session) {
+				t.Errorf("antigravity detail = %q, must not name %s", got.Detail, session)
+			}
+			if strings.Contains(got.Detail, tokenValue) || strings.Contains(got.Detail, sessionValue) {
+				t.Errorf("antigravity detail = %q leaks token file content", got.Detail)
+			}
+		})
+	}
+}
+
+// TestHandleProviderReadinessAntigravityInNamedProbeFolder covers an agy
+// that sits only in a folder named by GC_PROVIDER_PROBE_PATH, outside every
+// folder of the fixed probe list.
+func TestHandleProviderReadinessAntigravityInNamedProbeFolder(t *testing.T) {
+	tests := []struct {
+		name string
+		// named sets GC_PROVIDER_PROBE_PATH to the folder holding agy;
+		// otherwise the variable is unset.
+		named      bool
+		tokenFile  string
+		wantStatus string
+	}{
+		{
+			name:       "named folder without a token",
+			named:      true,
+			wantStatus: probeStatusNeedsAuth,
+		},
+		{
+			name:       "named folder with the unified token file",
+			named:      true,
+			tokenFile:  "antigravity-oauth-token-unified",
+			wantStatus: probeStatusConfigured,
+		},
+		{
+			name:       "variable unset",
+			tokenFile:  "antigravity-oauth-token-unified",
+			wantStatus: probeStatusNotInstalled,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			namedDir := filepath.Join(t.TempDir(), "agy-folder")
+			if err := os.MkdirAll(namedDir, 0o755); err != nil {
+				t.Fatalf("mkdir named folder: %v", err)
+			}
+			writeExecutable(t, namedDir, "agy", "#!/bin/sh\nexit 0\n")
+
+			if tt.tokenFile != "" {
+				cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+				if err := os.MkdirAll(cliDir, 0o755); err != nil {
+					t.Fatalf("mkdir antigravity dir: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(cliDir, tt.tokenFile), []byte("ya29.test-access-token\n"), 0o600); err != nil {
+					t.Fatalf("write %s: %v", tt.tokenFile, err)
+				}
+			}
+
+			t.Setenv("HOME", homeDir)
+			useFixedProviderProbeList(t, filepath.Join(homeDir, "empty-path"), "test")
+			if tt.named {
+				t.Setenv("GC_PROVIDER_PROBE_PATH", namedDir)
+			} else {
+				unsetEnvForTest(t, "GC_PROVIDER_PROBE_PATH")
+			}
+
+			state := newFakeState(t)
+			h := newTestCityHandler(t, state)
+			got := providerReadinessFor(t, h, state, "/provider-readiness?providers=antigravity&fresh=1", "antigravity")
+			if got.Status != tt.wantStatus {
+				t.Fatalf("antigravity status = %q (detail %q), want %q", got.Status, got.Detail, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestFindProbeBinaryPrefersFixedListOverNamedFolder(t *testing.T) {
+	homeDir := t.TempDir()
+	userBin := filepath.Join(homeDir, ".local", "bin")
+	namedDir := filepath.Join(t.TempDir(), "named")
+	for _, dir := range []string{userBin, namedDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		writeExecutable(t, dir, "agy", "#!/bin/sh\nexit 0\n")
+	}
+
+	useFixedProviderProbeList(t, filepath.Join(homeDir, "empty-path"), "test")
+	t.Setenv("GC_PROVIDER_PROBE_PATH", namedDir)
+
+	got, ok := findProbeBinary("agy", homeDir)
+	if !ok {
+		t.Fatal("findProbeBinary did not find agy")
+	}
+	if want := filepath.Join(userBin, "agy"); got != want {
+		t.Fatalf("findProbeBinary = %q, want the home's %q", got, want)
+	}
+
+	// With the home's copy gone, the named folder's copy is the one found.
+	if err := os.Remove(filepath.Join(userBin, "agy")); err != nil {
+		t.Fatalf("remove home agy: %v", err)
+	}
+	got, ok = findProbeBinary("agy", homeDir)
+	if !ok {
+		t.Fatal("findProbeBinary did not find agy in the named folder")
+	}
+	if want := filepath.Join(namedDir, "agy"); got != want {
+		t.Fatalf("findProbeBinary = %q, want the named folder's %q", got, want)
+	}
+}
+
+func TestProviderProbeSearchDirsAppendsNamedFoldersLast(t *testing.T) {
+	homeDir := t.TempDir()
+	first := filepath.Join(t.TempDir(), "first")
+	second := filepath.Join(t.TempDir(), "second")
+	sep := string(os.PathListSeparator)
+	t.Setenv("GC_PROVIDER_PROBE_PATH", strings.Join([]string{
+		"relative/bin",
+		"",
+		first,
+		"  ",
+		second,
+		first,
+		"/usr/bin",
+		first + string(os.PathSeparator),
+		".",
+	}, sep))
+
+	got := providerProbeSearchDirs(homeDir, "linux", "/usr/local/bin:/usr/bin:/bin")
+	want := []string{
+		filepath.Join(homeDir, ".local", "bin"),
+		filepath.Join(homeDir, "bin"),
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+		"/snap/bin",
+		"/home/linuxbrew/.linuxbrew/bin",
+		"/home/linuxbrew/.linuxbrew/sbin",
+		first,
+		second,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("providerProbeSearchDirs = %v, want %v", got, want)
+	}
+}
+
+func TestProviderProbeSearchDirsUnchangedWithoutNamedFolders(t *testing.T) {
+	homeDir := t.TempDir()
+	const basePath = "/usr/local/bin:/usr/bin:/bin"
+	want := providerProbeExpandDirs(homeDir, "linux", basePath)
+
+	for _, tt := range []struct {
+		name  string
+		value string
+		unset bool
+	}{
+		{name: "unset", unset: true},
+		{name: "empty", value: ""},
+		{name: "only relative and empty entries", value: strings.Join([]string{"", "relative/bin", " ", "."}, string(os.PathListSeparator))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.unset {
+				unsetEnvForTest(t, "GC_PROVIDER_PROBE_PATH")
+			} else {
+				t.Setenv("GC_PROVIDER_PROBE_PATH", tt.value)
+			}
+			got := providerProbeSearchDirs(homeDir, "linux", basePath)
+			if !slices.Equal(got, want) {
+				t.Fatalf("providerProbeSearchDirs = %v, want the fixed list %v", got, want)
+			}
+		})
+	}
+}
+
+// TestProviderProbeUsesNamedDirsWhenTheVariableNamesAFolder pins that the
+// named folders count as used whenever the variable names an absolute
+// folder, whether or not the fixed list already walks it and whether or not
+// the walk keeps it. gc init's PATH lookup hangs on this answer, so it must
+// not depend on which entries the walk drops (repeats, or entries holding
+// ".."): a program the fixed list finds in a folder PATH lacks is as
+// unlaunchable as one only a named folder finds. Only a variable of empty and
+// relative entries leaves gc init's preflight as it is.
+func TestProviderProbeUsesNamedDirsWhenTheVariableNamesAFolder(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	useFixedProviderProbeList(t, "/usr/local/bin:/usr/bin:/bin", "linux")
+	sep := string(os.PathListSeparator)
+	newDir := filepath.Join(t.TempDir(), "named")
+	parentEntry := strings.Join([]string{newDir, "..", "bin"}, string(os.PathSeparator))
+
+	for _, tt := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "only empty and relative entries", value: strings.Join([]string{"", "relative/bin", " ", "."}, sep)},
+		{name: "only an entry holding .. the walk drops", value: parentEntry, want: true},
+		{name: "a system folder of the fixed list", value: "/usr/bin", want: true},
+		{name: "the home's folder of the fixed list", value: filepath.Join(homeDir, ".local", "bin"), want: true},
+		{name: "a folder the fixed list lacks", value: newDir, want: true},
+		{name: "a fixed folder then a new one", value: "/usr/bin" + sep + newDir, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GC_PROVIDER_PROBE_PATH", tt.value)
+			if got := ProviderProbeUsesNamedDirs(); got != tt.want {
+				t.Fatalf("ProviderProbeUsesNamedDirs() with %q = %v, want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestNamedProbeEntryWithParentAfterLinkIsDropped covers a
+// GC_PROVIDER_PROBE_PATH entry that holds ".." after a linked folder. The
+// file system takes that ".." from the link's target, while cleaning the
+// entry as text takes it from the link's own folder, so the two name
+// different folders. With a program of one name in each, the readiness walk
+// must find and hand a probe neither of them: the entry is dropped from the
+// lookup and from the PATH a probe's program runs with, though it still
+// turns on gc init's launch check. The other entries of the variable keep
+// working, still after the fixed list.
+func TestNamedProbeEntryWithParentAfterLinkIsDropped(t *testing.T) {
+	root := t.TempDir()
+	linkTarget := filepath.Join(root, "releases", "v2", "lib")
+	meantDir := filepath.Join(root, "releases", "v2", "bin")
+	textDir := filepath.Join(root, "bin")
+	for _, dir := range []string{linkTarget, meantDir, textDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	writeExecutable(t, meantDir, "agy", "#!/bin/sh\nexit 0\n")
+	writeExecutable(t, textDir, "agy", "#!/bin/sh\nexit 0\n")
+	link := filepath.Join(root, "current")
+	if err := os.Symlink(linkTarget, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	// Built by hand: filepath.Join would clean the ".." away.
+	entry := strings.Join([]string{link, "..", "bin"}, string(os.PathSeparator))
+
+	// Precondition: the file system resolves the entry to the release's bin,
+	// and cleaning it as text gives the other folder.
+	gotResolved, err := filepath.EvalSymlinks(entry)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", entry, err)
+	}
+	wantResolved, err := filepath.EvalSymlinks(meantDir)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", meantDir, err)
+	}
+	if gotResolved != wantResolved || filepath.Clean(entry) != textDir {
+		t.Fatalf("fixture: %s resolves to %s and cleans to %s; want %s and %s", entry, gotResolved, filepath.Clean(entry), wantResolved, textDir)
+	}
+
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	useFixedProviderProbeList(t, filepath.Join(homeDir, "empty-path"), "test")
+	t.Setenv("GC_PROVIDER_PROBE_PATH", entry)
+
+	if got, ok := findProbeBinary("agy", homeDir); ok {
+		t.Fatalf("findProbeBinary = %q, want no program: the entry %q is dropped", got, entry)
+	}
+	dirs := providerProbeSearchDirs(homeDir, providerProbeGOOS, providerProbePathEnv)
+	if slices.Contains(dirs, textDir) || slices.Contains(dirs, entry) {
+		t.Fatalf("providerProbeSearchDirs = %v, want neither %q nor %q", dirs, textDir, entry)
+	}
+	fixedPath := "PATH=" + strings.Join(providerProbeExpandDirs(homeDir, providerProbeGOOS, providerProbePathEnv), string(os.PathListSeparator))
+	if env := probeCommandEnv(homeDir); !slices.Contains(env, fixedPath) {
+		t.Fatalf("probeCommandEnv = %v, want the fixed list alone as %q", env, fixedPath)
+	}
+	if !ProviderProbeUsesNamedDirs() {
+		t.Fatal("ProviderProbeUsesNamedDirs() = false, want true: the entry is kept out of the walk, not out of gc init's launch check")
+	}
+
+	// The variable's other entries are unchanged: the release's bin, named
+	// plainly after the dropped entry, is walked and its program found.
+	t.Setenv("GC_PROVIDER_PROBE_PATH", entry+string(os.PathListSeparator)+meantDir)
+	got, ok := findProbeBinary("agy", homeDir)
+	if want := filepath.Join(meantDir, "agy"); !ok || got != want {
+		t.Fatalf("findProbeBinary = %q, %v; want %q, true", got, ok, want)
+	}
+}
+
+func TestProbeCommandEnvEndsPathWithNamedFolders(t *testing.T) {
+	homeDir := t.TempDir()
+	namedDir := filepath.Join(t.TempDir(), "named")
+	useFixedProviderProbeList(t, "/usr/local/bin:/usr/bin:/bin", "linux")
+	t.Setenv("GC_PROVIDER_PROBE_PATH", namedDir)
+
+	env := probeCommandEnv(homeDir)
+	wantPath := "PATH=" + strings.Join([]string{
+		filepath.Join(homeDir, ".local", "bin"),
+		filepath.Join(homeDir, "bin"),
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+		"/snap/bin",
+		"/home/linuxbrew/.linuxbrew/bin",
+		"/home/linuxbrew/.linuxbrew/sbin",
+		namedDir,
+	}, string(os.PathListSeparator))
+	if !slices.Contains(env, wantPath) {
+		t.Fatalf("probeCommandEnv missing PATH %q in %v", wantPath, env)
+	}
+}
+
+// useFixedProviderProbeList pins the probe's base PATH and platform for one
+// test and restores both when it ends.
+func useFixedProviderProbeList(t *testing.T, pathEnv, goos string) {
+	t.Helper()
+	originalPathEnv := providerProbePathEnv
+	originalGOOS := providerProbeGOOS
+	providerProbePathEnv = pathEnv
+	providerProbeGOOS = goos
+	t.Cleanup(func() {
+		providerProbePathEnv = originalPathEnv
+		providerProbeGOOS = originalGOOS
+	})
+}
+
+// unsetEnvForTest unsets key for one test and restores its value when the
+// test ends.
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("unset %s: %v", key, err)
+	}
+}
+
 func TestHandleProviderReadinessReturnsInvalidConfigurationForUnsupportedAuthModes(t *testing.T) {
 	homeDir := t.TempDir()
 	binDir := filepath.Join(homeDir, "bin")
@@ -1644,6 +2108,27 @@ func assertProviderStatus(t *testing.T, h http.Handler, state State, path, provi
 	if got := resp.Providers[provider].Status; got != want {
 		t.Fatalf("%s status = %q, want %q", provider, got, want)
 	}
+}
+
+func providerReadinessFor(t *testing.T, h http.Handler, state State, path, provider string) providerReadiness {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, cityURL(state, path), nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d (body: %s)", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	var resp providerReadinessResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	got, ok := resp.Providers[provider]
+	if !ok {
+		t.Fatalf("response has no %s entry (body: %s)", provider, rec.Body.String())
+	}
+	return got
 }
 
 func assertGitHubCLIReadinessStatus(t *testing.T, h http.Handler, state State, want string) {

@@ -245,6 +245,7 @@ const (
 	StartFailedAtMetadataKey            = "gc.start_failed_at"
 	StartFailureMetadataKey             = "gc.start_failure"
 	StartFailuresMetadataKey            = "gc.start_failures"
+	StartPendingSinceMetadataKey        = "gc.start_pending_since"
 	SessionIDMetadataKey                = "gc.session_id"
 	// SessionIDCamelMetadataKey is the camelCase variant some bead writers stamp
 	// alongside the snake_case SessionIDMetadataKey; both are read when resolving a
@@ -602,6 +603,7 @@ var KnownMetadataKeys = []string{
 	StartFailedAtMetadataKey,
 	StartFailureMetadataKey,
 	StartFailuresMetadataKey,
+	StartPendingSinceMetadataKey,
 	SessionNameMetadataKey,
 	SessionNameCamelMetadataKey,
 	SourceBeadIDMetadataKey,

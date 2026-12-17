@@ -749,11 +749,20 @@ func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, in
 	}
 
 	if inject {
-		if len(messages) > 0 {
-			injectOut, injectedMessages := prepareMailCheckInjectWithConfirm(messages)
-			if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", injectOut); err != nil {
+		out, injectedMessages, afterWrite := prepareMailCheckInjection(target, hookFormat, messages)
+		if out != "" && out == formatInjectOutput(messages) {
+			// hook_text left the plain unread block: [dispatch] confirm may
+			// reorder it. With confirm off this returns the same block and
+			// preview set.
+			out, injectedMessages = prepareMailCheckInjectWithConfirm(messages)
+		}
+		if out != "" {
+			if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", out); err != nil {
 				fmt.Fprintf(stderr, "gc mail check: writing hook output: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 0
+			}
+			if afterWrite != nil {
+				afterWrite()
 			}
 			recordHookMailAckCandidates(injectedMessages)
 			archiveInjectedAutoHandoffMessages(mp, injectedMessages, stderr)
@@ -2084,6 +2093,7 @@ func doMailSendWithConfirm(mp mail.Provider, rec events.Recorder, validRecipient
 		Message: to,
 		Payload: mailEventPayload(&m),
 	})
+	// escalate.sh's send timeout reads this line as proof the mail was written, so it precedes the nudge.
 	if !jsonOut {
 		fmt.Fprintf(stdout, "Sent message %s to %s\n", m.ID, to) //nolint:errcheck // best-effort stdout
 	}

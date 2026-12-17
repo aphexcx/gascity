@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/api/genclient"
 	"github.com/gastownhall/gascity/internal/clientauth"
@@ -286,7 +287,11 @@ func (dr *door) refuse(w http.ResponseWriter, peer string, refusal doorRefusal) 
 // carries of it.
 func clipped(s string) string {
 	if len(s) > maxLoggedPath {
-		return s[:maxLoggedPath]
+		end := maxLoggedPath
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		return s[:end]
 	}
 	return s
 }
@@ -319,7 +324,8 @@ func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInp
 	body := &bodyReader{r: http.MaxBytesReader(w, r.Body, maxDoorBody)}
 	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
-	err := dec.Decode(&in)
+	object := &in
+	err := dec.Decode(&object)
 	if err == nil {
 		if _, next := dec.Token(); !errors.Is(next, io.EOF) {
 			err = errAfterObject
@@ -341,7 +347,7 @@ func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInp
 		return in, &doorRefusal{status: http.StatusBadRequest, reason: "broken-read", detail: "the request body could not be read"}
 	case errors.Is(err, errAfterObject), errors.As(err, &syntax), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return in, &doorRefusal{status: http.StatusBadRequest, reason: "not-json", detail: "the request body is not the JSON gc mail send writes"}
-	case errors.As(err, &mistyped) && mistyped.Field == "":
+	case object == nil, errors.As(err, &mistyped) && mistyped.Field == "":
 		return in, unprocessable("mistyped", "the request body is not a JSON object, as gc mail send writes", "")
 	case errors.As(err, &mistyped):
 		return in, unprocessable("mistyped", "the field "+mistyped.Field+" is not what gc mail send writes", "")
