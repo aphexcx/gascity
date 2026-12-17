@@ -1,6 +1,7 @@
 package extmsg
 
 import (
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -37,6 +38,9 @@ type InboundTurn struct {
 type storedInboundReceipt struct {
 	InboundReceiptStatus
 	Unrouted string `json:"unrouted,omitempty"`
+	// After Route the token still identifies a live owner, but can no
+	// longer authorize replay: a pane may already have received the paste.
+	Routed string `json:"routed,omitempty"`
 }
 
 // A duplicate in this process must keep its original place in the queue,
@@ -111,10 +115,14 @@ func (s *InboundReceiptStore) Admit(root, city string, msg ExternalInboundMessag
 	return st, turn, nil
 }
 
+func (st storedInboundReceipt) live() bool {
+	_, live := liveInboundAttempts.Load(cmp.Or(st.Unrouted, st.Routed))
+	return live
+}
+
 func (st storedInboundReceipt) retryable() bool {
 	if st.State == InboundReceiptPending {
-		_, live := liveInboundAttempts.Load(st.Unrouted)
-		return st.Unrouted != "" && !live
+		return st.Unrouted != "" && !st.live()
 	}
 	d := st.Delivery
 	if d == nil {
@@ -174,7 +182,11 @@ func (t *InboundTurn) save(expires sql.NullInt64) error {
 		return err
 	}
 	defer closeInboundReceipts(db)
-	data, err := json.Marshal(t.status)
+	st := storedInboundReceipt{InboundReceiptStatus: t.status}
+	if st.State == InboundReceiptPending {
+		st.Routed = t.attempt
+	}
+	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
@@ -207,16 +219,26 @@ func (s *InboundReceiptStore) ReadReceipt(root, city, key, id string) (InboundRe
 		return InboundReceiptStatus{}, err
 	}
 	defer closeInboundReceipts(db)
+	// Hold the SQLite read lock through the liveness check. Otherwise
+	// Conclude and Finish could retire a token just after we read pending.
+	tx, err := db.Begin()
+	if err != nil {
+		return InboundReceiptStatus{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck // read-only transaction
 	now := s.now().UnixNano()
 	var row *sql.Row
 	if key != "" {
 		hash := sha256.Sum256([]byte(key))
-		row = db.QueryRow("SELECT status FROM receipt WHERE city=? AND message=? AND (expires IS NULL OR expires>=?)", city, hash[:], now)
+		row = tx.QueryRow("SELECT status FROM receipt WHERE city=? AND message=? AND (expires IS NULL OR expires>=?)", city, hash[:], now)
 		id = ""
 	} else {
-		row = db.QueryRow("SELECT status FROM receipt WHERE city=? AND id=? AND (expires IS NULL OR expires>=?)", city, id, now)
+		row = tx.QueryRow("SELECT status FROM receipt WHERE city=? AND id=? AND (expires IS NULL OR expires>=?)", city, id, now)
 	}
 	st, err := scanReceipt(row, id)
+	if err == nil && st.State == InboundReceiptPending && !st.live() {
+		return InboundReceiptStatus{ReceiptID: st.ReceiptID, State: InboundReceiptUnknown}, nil
+	}
 	return st.InboundReceiptStatus, err
 }
 
