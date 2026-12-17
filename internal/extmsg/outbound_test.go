@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
@@ -131,6 +133,40 @@ func TestHandleOutboundRefusalCanRetryButUncertainPostCannot(t *testing.T) {
 	if r := send(); r.Delivered != nil || len(transport.seen()) != 2 || len(*captured) != 0 {
 		t.Fatalf("ambiguous retry = %+v, attempts=%d events=%d", r, len(transport.seen()), len(*captured))
 	}
+}
+
+type slowSettlementStore struct{ beads.Store }
+
+func (s slowSettlementStore) SetMetadata(id, key, value string) error {
+	if key == "receipt" && value != "" {
+		// The adapter has confirmed the post. Let its deadline expire while
+		// the receipt is being saved, before either history write starts.
+		<-time.After(publishTimeout + time.Second)
+	}
+	return s.Store.SetMetadata(id, key, value)
+}
+
+func TestOutboundHistoryAfterPublishDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fabric, _, _, deps := newOutboundTestRig(t)
+		fabric.outbound.store = slowSettlementStore{fabric.outbound.store}
+		ref := testConversationRef()
+		_, err := fabric.Bindings.Bind(t.Context(), testControllerCaller(), BindInput{
+			Conversation: ref, SessionID: "sender", Now: time.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := HandleOutbound(t.Context(), deps, testControllerCaller(), OutboundRequest{
+			SessionID: "sender", Conversation: ref, Text: "hello", IdempotencyKey: "late",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.Receipt.Accepted() || result.DeliveryContext == nil || result.TranscriptEntry == nil {
+			t.Fatalf("missing history for confirmed post: %+v", result)
+		}
+	})
 }
 
 func TestHandleOutbound_BindingPathUnchanged(t *testing.T) {

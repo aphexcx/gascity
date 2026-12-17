@@ -174,9 +174,17 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 		Metadata:         req.Metadata,
 	}
 	var reservation string
+	publishCtx := ctx
 	if req.IdempotencyKey != "" {
 		id, replay, err := deps.Services.outbound.reserve(ctx, publish)
 		if err != nil {
+			// Check reservations first so a disabled callback cannot hide a
+			// previous delivery. A local refusal needs no working store.
+			if a, ok := adapter.(*HTTPAdapter); ok && errors.Is(err, ErrOutboundStore) {
+				if refusal := a.publishRefusal(publish); refusal != nil {
+					return &OutboundResult{Receipt: *refusal}, nil
+				}
+			}
 			return nil, fmt.Errorf("reserving outbound send: %w", err)
 		}
 		if replay != nil {
@@ -189,11 +197,14 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 		// The client may time out while the adapter is posting. Keep the
 		// bounded attempt alive to collect its reply for the next lookup.
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
+		publishCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
 		defer cancel()
 	}
-	receipt, err := adapter.Publish(ctx, publish)
-	if err != nil && reservation == "" {
+	receipt, err := adapter.Publish(publishCtx, publish)
+	if err != nil && (reservation == "" || errors.Is(err, errInvalidCallback)) {
+		if reservation != "" {
+			deps.Services.outbound.finish(reservation, *refusedPublish(publish, PublishFailurePermanent))
+		}
 		return nil, fmt.Errorf("adapter publish: %w", err)
 	}
 	if err != nil || receipt == nil {
@@ -212,6 +223,14 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	// If the publish was not delivered, return the receipt without recording.
 	if !receipt.Accepted() {
 		return result, nil
+	}
+
+	// The adapter and receipt write may have consumed the entire publish
+	// budget. Give a confirmed keyed send its own window to record history.
+	if reservation != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
+		defer cancel()
 	}
 
 	// Step 5: Record delivery context (session-binding path only).

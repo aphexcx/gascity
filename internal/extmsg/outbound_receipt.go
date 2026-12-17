@@ -30,7 +30,7 @@ func outboundLabel(sessionID, key string) string {
 // invoking an adapter or reading the transcript. Absence is not a refusal.
 func (s Services) OutboundReceipt(sessionID, key string) (*PublishReceipt, error) {
 	if s.outbound == nil {
-		return nil, errors.New("outbound receipts unavailable")
+		return nil, ErrOutboundStore
 	}
 	_, receipt, err := s.outbound.lookup(outboundLabel(sessionID, key), key)
 	return receipt, err
@@ -62,7 +62,7 @@ func (s *outboundReceipts) lookup(label, key string) (beads.Bead, *PublishReceip
 // dispatch. Only a definitive refusal permits another attempt.
 func (s *outboundReceipts) reserve(ctx context.Context, req PublishRequest) (id string, replay *PublishReceipt, err error) {
 	if s == nil {
-		return "", nil, errors.New("outbound receipts unavailable")
+		return "", nil, ErrOutboundStore
 	}
 	label := outboundLabel(req.SessionID, req.IdempotencyKey)
 	body, err := json.Marshal(req)
@@ -73,7 +73,7 @@ func (s *outboundReceipts) reserve(ctx context.Context, req PublishRequest) (id 
 	err = withLockKey(ctx, s.locks, label, func() error {
 		row, prior, err := s.lookup(label, req.IdempotencyKey)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrOutboundStore, err)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -87,7 +87,10 @@ func (s *outboundReceipts) reserve(ctx context.Context, req PublishRequest) (id 
 				return nil
 			}
 			id = row.ID
-			return s.store.SetMetadata(id, "receipt", "")
+			if err := s.store.SetMetadata(id, "receipt", ""); err != nil {
+				return fmt.Errorf("%w: claiming outbound retry: %w", ErrOutboundStore, err)
+			}
+			return nil
 		}
 		// Like transcript entries, receipts are durable history and must
 		// stay out of the work queue.
@@ -98,10 +101,10 @@ func (s *outboundReceipts) reserve(ctx context.Context, req PublishRequest) (id 
 			Metadata: map[string]string{"request_hash": digest},
 		})
 		if err != nil {
-			return fmt.Errorf("creating outbound reservation: %w", err)
+			return fmt.Errorf("%w: creating outbound reservation: %w", ErrOutboundStore, err)
 		}
 		if row.ID == "" {
-			return errors.New("outbound reservation has no ID")
+			return fmt.Errorf("%w: outbound reservation has no ID", ErrOutboundStore)
 		}
 		id = row.ID
 		return nil

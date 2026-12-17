@@ -34,6 +34,24 @@ func TestHTTPAdapterPublishUncertainDelivery(t *testing.T) {
 	}
 }
 
+func TestHTTPAdapterUnknownPreservesReceipt(t *testing.T) {
+	adapter := NewHTTPAdapter("test", "http://local.invalid", AdapterCapabilities{})
+	adapter.client.Transport = &recordingTransport{reply: `{
+		"delivered":false,"failure_kind":"transient","retry_after":3000000000,
+		"message_id":"m1","conversation":{"conversation_id":"thread"},
+		"metadata":{"error":"provider timed out"}
+	}`}
+	r, err := adapter.Publish(t.Context(), PublishRequest{IdempotencyKey: "attempt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Delivered != nil || r.FailureKind != PublishFailureUnknown || r.IdempotencyKey != "attempt" ||
+		r.RetryAfter != 3*time.Second || r.MessageID != "m1" || r.Conversation.ConversationID != "thread" ||
+		r.Metadata["error"] != "provider timed out" {
+		t.Fatalf("lost transient receipt fields: %+v", r)
+	}
+}
+
 // TestHTTPAdapterPublishSetsCSRFHeader pins that HTTPAdapter.Publish sets
 // X-GC-Request on the outbound request. When an adapter registers a
 // callback URL pointing at gc's own /svc/<service>/publish proxy

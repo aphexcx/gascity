@@ -227,6 +227,9 @@ func (s *Server) humaHandleExtMsgOutbound(ctx context.Context, input *ExtMsgOutb
 		IdempotencyKey:   input.Body.IdempotencyKey,
 	})
 	if err != nil {
+		if errors.Is(err, extmsg.ErrOutboundStore) {
+			return nil, apierr.ServiceUnavailable.Msg(err.Error())
+		}
 		return nil, apierr.ValidationFailed.Msg(err.Error())
 	}
 	if result != nil && !result.Replayed && result.Receipt.Accepted() {
