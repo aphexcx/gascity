@@ -5599,3 +5599,92 @@ func TestBdStoreReclaimStaleReportsNothingReclaimed(t *testing.T) {
 		t.Fatalf("ReclaimStale reclaimed = true, want false; previousOwner=%q", previousOwner)
 	}
 }
+
+func TestBdStoreListByIDsUsesShowAndIDScopedWispQuery(t *testing.T) {
+	t.Run("single_id_prefers_ephemeral_and_skips_bd_list", func(t *testing.T) {
+		var calls []string
+		runner := func(_, name string, args ...string) ([]byte, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			calls = append(calls, cmd)
+			switch args[0] {
+			case "show":
+				return []byte(`[{"id":"bd-1","title":"durable task","status":"open","issue_type":"task"},{"id":"bd-10","title":"substring collision","status":"open","issue_type":"task"}]`), nil
+			case "query":
+				return []byte(`[{"id":"bd-1","title":"ephemeral session","status":"open","issue_type":"session","ephemeral":true}]`), nil
+			default:
+				return nil, fmt.Errorf("unexpected command %q", cmd)
+			}
+		}
+
+		store := beads.NewBdStore("/city", runner)
+		got, err := store.List(beads.ListQuery{
+			IDs:           []string{"bd-1"},
+			IncludeClosed: true,
+			TierMode:      beads.TierBoth,
+			Live:          true,
+		})
+		if err != nil {
+			t.Fatalf("List(IDs=[bd-1]): %v", err)
+		}
+		if len(got) != 1 || got[0].ID != "bd-1" || got[0].Type != "session" || !got[0].Ephemeral {
+			t.Fatalf("List(IDs=[bd-1]) = %+v, want single ephemeral session bd-1", got)
+		}
+		wantCalls := []string{
+			"bd show --json bd-1",
+			"bd query --json ephemeral=true AND id=bd-1 --all --limit 1",
+		}
+		if strings.Join(calls, "\n") != strings.Join(wantCalls, "\n") {
+			t.Fatalf("calls =\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(wantCalls, "\n"))
+		}
+	})
+
+	t.Run("multi_id_or_query_and_single_id_durable_fallback", func(t *testing.T) {
+		var calls []string
+		runner := func(_, name string, args ...string) ([]byte, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			calls = append(calls, cmd)
+			switch args[0] {
+			case "show":
+				ids := args[2:]
+				if len(ids) == 2 {
+					return nil, errors.New("issue not found: bd-wisp-only")
+				}
+				if ids[0] == "bd-durable-only" {
+					return []byte(`[{"id":"bd-durable-only","title":"durable","status":"closed","issue_type":"session"}]`), nil
+				}
+				return nil, errors.New("issue not found")
+			case "query":
+				return []byte(`[{"id":"bd-wisp-only","title":"wisp","status":"open","issue_type":"session","ephemeral":true}]`), nil
+			default:
+				return nil, fmt.Errorf("unexpected command %q", cmd)
+			}
+		}
+
+		store := beads.NewBdStore("/city", runner)
+		got, err := store.List(beads.ListQuery{
+			IDs:           []string{"bd-durable-only", "bd-wisp-only"},
+			IncludeClosed: true,
+			TierMode:      beads.TierBoth,
+			Live:          true,
+		})
+		if err != nil {
+			t.Fatalf("List(multi IDs): %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("List(multi IDs) = %+v, want 2 rows", got)
+		}
+		wantQuery := "bd query --json ephemeral=true AND (id=bd-durable-only OR id=bd-wisp-only) --all --limit 0"
+		foundQuery := false
+		for _, c := range calls {
+			if strings.HasPrefix(c, "bd list ") {
+				t.Fatalf("unexpected full bd list call: %v", calls)
+			}
+			if c == wantQuery {
+				foundQuery = true
+			}
+		}
+		if !foundQuery {
+			t.Fatalf("calls = %v, want %q", calls, wantQuery)
+		}
+	})
+}

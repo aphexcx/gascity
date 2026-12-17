@@ -2950,7 +2950,11 @@ func (s *nativeDoltMemStorage) SearchIssues(_ context.Context, _ string, filter 
 	}
 	query := ListQuery{IncludeClosed: true, TierMode: TierBoth, IDs: filter.IDs, Metadata: filter.MetadataFields}
 	if filter.IssueType != nil {
-		query.Type = string(*filter.IssueType)
+		if *filter.IssueType == "" {
+			query.EmptyType = true
+		} else {
+			query.Type = string(*filter.IssueType)
+		}
 	}
 	if filter.CreatedBefore != nil {
 		query.CreatedBefore = *filter.CreatedBefore
@@ -3333,6 +3337,9 @@ func filterNativeIssuesForTest(issues []*beadslib.Issue, filter beadslib.IssueFi
 			continue
 		}
 		if filter.Status != nil && issue.Status != *filter.Status {
+			continue
+		}
+		if filter.IssueType != nil && issue.IssueType != *filter.IssueType {
 			continue
 		}
 		if len(filter.Statuses) > 0 && !slices.Contains(filter.Statuses, issue.Status) {

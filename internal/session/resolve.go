@@ -147,33 +147,126 @@ func resolveSessionID(store beads.Store, identifier string, allowClosed bool) (s
 }
 
 func listSessionBeadsByMetadata(store beads.Store, key, value string, allowClosed bool) ([]beads.Bead, error) {
-	key = strings.TrimSpace(key)
-	value = strings.TrimSpace(value)
-	if key == "" || value == "" {
-		return nil, nil
-	}
-	query := beads.ListQuery{
-		Metadata:      map[string]string{key: value},
+	base := beads.ListQuery{
 		IncludeClosed: allowClosed,
+		TierMode:      beads.TierBoth,
 	}
 	if !allowClosed {
 		// Session bead status is open/closed; richer lifecycle states live in
 		// metadata. Treat any other raw status as invalid for live resolution.
-		query.Status = "open"
+		base.Status = "open"
 	}
-	raw, err := store.List(query)
+	return listSessionBeadsByTypedMetadata(store, base, key, value, false)
+}
+
+// listSessionBeadsByTypedMetadata queries session beads matching metadata
+// key=value in two narrowed legs across both tiers:
+//  1. empty-type records carrying the gc:session label (EmptyType: true, Label: LabelSession)
+//  2. typed session records (Type: BeadType)
+//
+// Reading empty-type rows before typed rows ensures a concurrent "" -> "session"
+// repair between the two legs cannot drop a holder from both queries. Any
+// candidate IDs are then re-read in one batched live ID-scoped List so
+// canonical ownership uses the exact same freshness and cross-tier precedence
+// as List itself (never a stale cache Get or single-tier Get) while preserving
+// backend ordering.
+func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, key, value string, repair bool) ([]beads.Bead, error) {
+	key = strings.TrimSpace(key)
+	value = strings.TrimSpace(value)
+	if store == nil || key == "" || value == "" {
+		return nil, nil
+	}
+	base.Metadata = map[string]string{key: value}
+	if base.TierMode == beads.TierIssues {
+		base.TierMode = beads.TierBoth
+	}
+	if base.Status == "open" {
+		base.ExactStatus = true
+	}
+
+	if !base.Live && !base.IncludesClosed() {
+		if cached, ok := store.(cachedListStore); ok {
+			if rows, hit := cached.CachedList(base); hit {
+				return finishSessionMetadataMatches(store, rows, repair), nil
+			}
+		}
+	}
+
+	emptyQuery := base
+	emptyQuery.Type = ""
+	emptyQuery.EmptyType = true
+	emptyQuery.Label = LabelSession
+	empty, err := store.List(emptyQuery)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]beads.Bead, 0, len(raw))
-	for _, b := range raw {
-		if !IsSessionBeadOrRepairable(b) {
+
+	typedQuery := base
+	typedQuery.Type = BeadType
+	typedQuery.EmptyType = false
+	typedQuery.Label = ""
+	typed, err := store.List(typedQuery)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(empty) == 0 && len(typed) == 0 {
+		return nil, nil
+	}
+
+	candidateIDs := make(map[string]struct{}, len(empty)+len(typed))
+	ids := make([]string, 0, len(empty)+len(typed))
+	for _, group := range [][]beads.Bead{empty, typed} {
+		for _, b := range group {
+			if _, dup := candidateIDs[b.ID]; dup {
+				continue
+			}
+			candidateIDs[b.ID] = struct{}{}
+			ids = append(ids, b.ID)
+		}
+	}
+
+	ownerQuery := beads.ListQuery{
+		IDs:              ids,
+		IncludeClosed:    true,
+		TierMode:         base.TierMode,
+		Live:             true,
+		Sort:             base.Sort,
+		SkipDependencies: base.SkipDependencies,
+	}
+	owners, err := beads.HandlesFor(store).Live.List(ownerQuery)
+	if err != nil {
+		return nil, err
+	}
+	matched := make([]beads.Bead, 0, len(owners))
+	for _, b := range owners {
+		if _, ok := candidateIDs[b.ID]; !ok || !base.Matches(b) {
 			continue
 		}
-		normalizeEmptyType(&b)
+		matched = append(matched, b)
+	}
+	return finishSessionMetadataMatches(store, matched, repair), nil
+}
+
+func finishSessionMetadataMatches(store beads.Store, rows []beads.Bead, repair bool) []beads.Bead {
+	if len(rows) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rows))
+	out := make([]beads.Bead, 0, len(rows))
+	for _, b := range rows {
+		if _, dup := seen[b.ID]; dup || !IsSessionBeadOrRepairable(b) {
+			continue
+		}
+		seen[b.ID] = struct{}{}
+		if repair {
+			RepairEmptyType(store, &b)
+		} else {
+			normalizeEmptyType(&b)
+		}
 		out = append(out, b)
 	}
-	return out, nil
+	return out
 }
 
 func filterOutAliasMatches(in []beads.Bead, identifier string) []beads.Bead {

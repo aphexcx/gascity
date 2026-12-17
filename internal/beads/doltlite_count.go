@@ -138,7 +138,7 @@ func (s *DoltliteReadStore) countDurableWisps(ctx context.Context, query ListQue
 
 // doltliteCountSupported reports whether Count can answer query exactly.
 func doltliteCountSupported(query ListQuery) bool {
-	if len(query.Metadata) > 0 || len(query.ExcludeLabels) > 0 {
+	if len(query.Metadata) > 0 || len(query.ExcludeLabels) > 0 || len(query.IDs) > 0 {
 		return false
 	}
 	if query.TierMode != TierIssues {
@@ -179,7 +179,9 @@ func doltliteCountWhere(query ListQuery, tables doltliteTableSet) ([]string, []a
 		where = append(where, "i.status = ?")
 		args = append(args, query.Status)
 	}
-	if query.Type != "" {
+	if query.EmptyType {
+		where = append(where, "(i.issue_type = '' OR i.issue_type IS NULL)")
+	} else if query.Type != "" {
 		where = append(where, "i.issue_type = ?")
 		args = append(args, query.Type)
 	}

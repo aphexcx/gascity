@@ -159,3 +159,94 @@ func TestDoltliteMetadataLedgerPagesResolveCanonicalCollisionsBeforeLimit(t *tes
 		}
 	}
 }
+
+func TestDoltliteEmptyTypeMatchesNullIssueTypeAndIDsFilter(t *testing.T) {
+	store, closeStore := newTestDoltliteReadStore(t)
+	defer closeStore()
+	writer := openTestDoltliteWriter(t, store.db)
+	defer writer.Close() //nolint:errcheck
+
+	insertTestDoltliteIssue(t, writer, "issues", "labels", "dependencies", testDoltliteIssue{
+		ID:        "null-issue-1",
+		Title:     "legacy null issue",
+		IssueType: "task",
+		Status:    "open",
+		Labels:    []string{"gc:session"},
+		Metadata:  map[string]string{"session_name": "null-legacy"},
+	})
+	insertTestDoltliteIssue(t, writer, "wisps", "wisp_labels", "wisp_dependencies", testDoltliteIssue{
+		ID:        "null-wisp-1",
+		Title:     "legacy null wisp",
+		IssueType: "task",
+		Status:    "open",
+		Ephemeral: true,
+		Labels:    []string{"gc:session"},
+		Metadata:  map[string]string{"session_name": "null-wisp"},
+	})
+	insertTestDoltliteIssue(t, writer, "issues", "labels", "dependencies", testDoltliteIssue{
+		ID:        "other-issue-1",
+		Title:     "unrelated issue",
+		IssueType: "task",
+		Status:    "open",
+		Metadata:  map[string]string{"session_name": "other"},
+	})
+	if _, err := writer.Exec("UPDATE issues SET issue_type=NULL WHERE id='null-issue-1'"); err != nil {
+		t.Fatalf("UPDATE issues NULL: %v", err)
+	}
+	if _, err := writer.Exec("UPDATE wisps SET issue_type=NULL WHERE id='null-wisp-1'"); err != nil {
+		t.Fatalf("UPDATE wisps NULL: %v", err)
+	}
+
+	gotIssue, err := store.List(ListQuery{
+		Status:    "open",
+		EmptyType: true,
+		Label:     "gc:session",
+		TierMode:  TierBoth,
+		Metadata:  map[string]string{"session_name": "null-legacy"},
+	})
+	if err != nil {
+		t.Fatalf("List(EmptyType, null-legacy): %v", err)
+	}
+	if len(gotIssue) != 1 || gotIssue[0].ID != "null-issue-1" {
+		t.Fatalf("List(EmptyType, null-legacy) = %+v, want [null-issue-1]", gotIssue)
+	}
+
+	gotWisp, err := store.List(ListQuery{
+		Status:    "open",
+		EmptyType: true,
+		Label:     "gc:session",
+		TierMode:  TierBoth,
+		Metadata:  map[string]string{"session_name": "null-wisp"},
+	})
+	if err != nil {
+		t.Fatalf("List(EmptyType, null-wisp): %v", err)
+	}
+	if len(gotWisp) != 1 || gotWisp[0].ID != "null-wisp-1" {
+		t.Fatalf("List(EmptyType, null-wisp) = %+v, want [null-wisp-1]", gotWisp)
+	}
+
+	count, err := store.Count(context.Background(), ListQuery{
+		Status:    "open",
+		EmptyType: true,
+		Label:     "gc:session",
+		TierMode:  TierIssues,
+	})
+	if err != nil {
+		t.Fatalf("Count(EmptyType): %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("Count(EmptyType) = %d, want 1 (NULL issue_type included)", count)
+	}
+
+	byID, err := store.List(ListQuery{
+		IDs:           []string{"null-issue-1"},
+		IncludeClosed: true,
+		TierMode:      TierBoth,
+	})
+	if err != nil {
+		t.Fatalf("List(IDs): %v", err)
+	}
+	if len(byID) != 1 || byID[0].ID != "null-issue-1" {
+		t.Fatalf("List(IDs=[null-issue-1]) = %+v, want only [null-issue-1]", byID)
+	}
+}
