@@ -1077,6 +1077,10 @@ func cmdMailSendByTicket(args []string, notify bool, from, ticketID, subject, me
 		fmt.Fprintf(stderr, "gc mail send: %v\n", err) //nolint:errcheck
 		return 1
 	}
+	if !mailConfirmEnabledForConfig(cfg) {
+		writeMailConfirmRefusal("gc mail send", "not sent: --ticket needs [dispatch] confirm on", jsonOut, stdout, stderr)
+		return 1
+	}
 	cityStore, err := openStoreAtForCity(cityPath, cityPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc mail send: %v\n", err) //nolint:errcheck

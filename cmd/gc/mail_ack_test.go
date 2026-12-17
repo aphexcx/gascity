@@ -827,3 +827,121 @@ func TestMailSendNotifyExit4StampsTicketAndEndedReader(t *testing.T) {
 		}
 	})
 }
+
+func TestMailSendTicketRefusedWithDispatchConfirmOff(t *testing.T) {
+	const refusal = "not sent: --ticket needs [dispatch] confirm on"
+	for _, tc := range []struct {
+		name         string
+		dispatchTOML string
+	}{
+		{name: "dispatch_table_absent"},
+		{name: "confirm_set_off", dispatchTOML: "\n[dispatch]\nconfirm = \"off\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, store := setupMailAckTestCity(t, false, "mayor", "worker")
+			if tc.dispatchTOML != "" {
+				tomlPath := filepath.Join(cityPath, "city.toml")
+				data, err := os.ReadFile(tomlPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(tomlPath, append(data, tc.dispatchTOML...), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mayorSess := createTestSessionBead(t, store, "mayor", "mayor", "active", "1", "")
+			heldTicket, err := store.Create(beads.Bead{Title: "held work", Type: "task"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			workerSess := createTestSessionBead(t, store, "worker", "worker", "active", "4", heldTicket.ID)
+			inProg := "in_progress"
+			if err := store.Update(heldTicket.ID, beads.UpdateOpts{
+				Status:   &inProg,
+				Assignee: &workerSess.ID,
+				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: workerSess.ID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("GC_SESSION_ID", mayorSess.ID)
+			t.Setenv("GC_ALIAS", "mayor")
+			t.Setenv("GC_AGENT", "mayor")
+
+			mailState := func() (stored, holderInbox int) {
+				t.Helper()
+				s, err := openCityStoreAt(cityPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = closeBeadStoreHandle(s) }()
+				msgs, err := s.List(beads.ListQuery{Type: "message", IncludeClosed: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				inbox, err := beadmail.New(s).Inbox("worker")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(msgs), len(inbox)
+			}
+			storedBefore, inboxBefore := mailState()
+			if inboxBefore != 0 {
+				t.Fatalf("holder inbox before sends = %d, want 0", inboxBefore)
+			}
+			sendTicket := []string{"mail", "send", "--ticket", heldTicket.ID, "-s", "ticket ruling", "-m", "for holder"}
+
+			// (a) text form: refused on stderr, exit 1, nothing stored.
+			var stdout, stderr bytes.Buffer
+			root := newRootCmd(&stdout, &stderr)
+			root.SetArgs(sendTicket)
+			if got := commandExitCode(root.Execute()); got != 1 {
+				t.Fatalf("gc mail send --ticket (confirm off) exit = %d, want 1; stdout=%q stderr=%q", got, stdout.String(), stderr.String())
+			}
+			if want := "gc mail send: " + refusal + "\n"; !strings.HasSuffix(stderr.String(), want) {
+				t.Fatalf("stderr = %q, want it to end with %q", stderr.String(), want)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want empty", stdout.String())
+			}
+			if stored, inbox := mailState(); stored != storedBefore || inbox != 0 {
+				t.Fatalf("after text refusal: %d mail beads (want %d), holder inbox %d (want 0)", stored, storedBefore, inbox)
+			}
+
+			// (a) --json form: the same refusal as a JSON error, exit 1, nothing stored.
+			stdout.Reset()
+			stderr.Reset()
+			root = newRootCmd(&stdout, &stderr)
+			root.SetArgs(append(append([]string{}, sendTicket...), "--json"))
+			if got := commandExitCode(root.Execute()); got != 1 {
+				t.Fatalf("gc mail send --ticket --json (confirm off) exit = %d, want 1; stdout=%q stderr=%q", got, stdout.String(), stderr.String())
+			}
+			var res cliJSONErrorOutput
+			if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &res); err != nil {
+				t.Fatalf("unmarshal JSON stdout %q: %v", stdout.String(), err)
+			}
+			wantRes := cliJSONErrorOutput{SchemaVersion: "1", OK: false, Error: cliJSONError{Code: "mail_not_sent", Message: refusal, ExitCode: 1}}
+			if res != wantRes {
+				t.Fatalf("JSON refusal = %+v, want %+v", res, wantRes)
+			}
+			if stored, inbox := mailState(); stored != storedBefore || inbox != 0 {
+				t.Fatalf("after JSON refusal: %d mail beads (want %d), holder inbox %d (want 0)", stored, storedBefore, inbox)
+			}
+
+			// (b) a send without --ticket to the holder's own address is unchanged.
+			stdout.Reset()
+			stderr.Reset()
+			root = newRootCmd(&stdout, &stderr)
+			root.SetArgs([]string{"mail", "send", "worker", "-s", "plain ruling", "-m", "for holder"})
+			if err := root.Execute(); err != nil {
+				t.Fatalf("gc mail send worker (confirm off) failed: %v; stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+			}
+			if !strings.HasPrefix(stdout.String(), "Sent message ") {
+				t.Fatalf("stdout = %q, want 'Sent message ...'", stdout.String())
+			}
+			if stored, inbox := mailState(); stored != storedBefore+1 || inbox != 1 {
+				t.Fatalf("after plain send: %d mail beads (want %d), holder inbox %d (want 1)", stored, storedBefore+1, inbox)
+			}
+		})
+	}
+}
