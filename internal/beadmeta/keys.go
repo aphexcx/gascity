@@ -442,6 +442,12 @@ const (
 
 	// MergeStrategyMetadataKey records the merge strategy chosen for a slung bead.
 	MergeStrategyMetadataKey = "merge_strategy"
+
+	// SourceWorkflowIDMetadataKey points a source bead at the graph workflow
+	// root launched from it. Every launch that records gc.source_bead_id on a
+	// root stamps it on that source, and it is cleared only once the
+	// workflow is closed. Distinct from WorkflowIDMetadataKey ("gc.workflow_id").
+	SourceWorkflowIDMetadataKey = "workflow_id"
 )
 
 // OptionMetadataPrefix is the dynamic non-"gc."-prefixed key prefix under

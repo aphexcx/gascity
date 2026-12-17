@@ -756,10 +756,13 @@ func maintenanceStartupLine(interval time.Duration, active bool) string {
 }
 
 // beadCloseAutocloseDispatch controls how convoy/wisp/molecule autoclose are
-// dispatched after a bead.closed event. Default launches a background goroutine
-// (best-effort, non-blocking). Tests swap to a synchronous call for
-// deterministic assertions.
-var beadCloseAutocloseDispatch = func(fn func()) { go fn() }
+// dispatched after a bead.closed event for beadID. Default queues the pass on
+// beadCloseAutocloseQueue (best-effort, non-blocking, at most
+// beadCloseAutocloseWorkers passes at once). Tests swap to a synchronous call
+// for deterministic assertions.
+var beadCloseAutocloseDispatch = func(beadID string, fn func()) {
+	beadCloseAutocloseQueue.Submit("bead "+beadID, fn)
+}
 
 func (cs *controllerState) applyBeadEventToStores(evt events.Event) {
 	if len(evt.Payload) == 0 {
@@ -846,7 +849,7 @@ func (cs *controllerState) runBeadCloseAutoclose(beadID string, store beads.Stor
 	// co-residence with the closed bead. On a single-store city GraphBeadStore()
 	// returns the same store, so this is identity today.
 	graphStore := cs.GraphBeadStore()
-	beadCloseAutocloseDispatch(func() {
+	beadCloseAutocloseDispatch(beadID, func() {
 		doConvoyAutocloseWith(store, identity, rec, beadID, os.Stderr, os.Stderr)
 		doWispAutocloseWith(store, identity, beadID, os.Stderr, graphStore)
 		doMoleculeAutocloseWith(store, identity, storeRef, rec, beadID, os.Stderr, graphStore)

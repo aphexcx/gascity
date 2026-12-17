@@ -113,9 +113,9 @@ func (s *Store) run(stdinData []byte, args ...string) (string, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, s.script, args...)
-	// WaitDelay ensures Go forcibly closes I/O pipes after the context
-	// expires, even if grandchild processes still hold them open.
-	cmd.WaitDelay = 2 * time.Second
+	// The script runs bd, and bd runs the store query: a timeout kills the
+	// script's whole process group, not the script alone.
+	beads.KillTreeOnCancel(cmd)
 
 	cmd.Env = execProcessEnv(s.env)
 

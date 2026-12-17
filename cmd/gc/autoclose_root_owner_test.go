@@ -93,7 +93,7 @@ func TestRootAutocloseRefreshesOwnerBeforeWriting(t *testing.T) {
 // The closing bead's owner must not authorize closing a differently owned root.
 func TestRootAutocloseOwnerFromController(t *testing.T) {
 	previous := beadCloseAutocloseDispatch
-	beadCloseAutocloseDispatch = func(fn func()) { fn() }
+	beadCloseAutocloseDispatch = func(_ string, fn func()) { fn() }
 	t.Cleanup(func() { beadCloseAutocloseDispatch = previous })
 
 	for _, kind := range []string{"molecule", "wisp"} {

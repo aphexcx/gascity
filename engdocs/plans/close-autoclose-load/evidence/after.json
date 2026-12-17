@@ -1,0 +1,23 @@
+{
+  "label": "after",
+  "closes": 300,
+  "source_closes": 15,
+  "interval_seconds": 2,
+  "window_seconds": 600,
+  "bd_starts_in_window": 2760,
+  "bd_starts_per_second": 4.6,
+  "bd_starts_by_verb": {
+    "close": 300,
+    "dep": 600,
+    "list": 315,
+    "query": 330,
+    "show": 1215
+  },
+  "dolt_cpu_seconds": 229.73000000000002,
+  "dolt_cores_average": 0.38288333333333335,
+  "max_bd_concurrent_sampled": 2,
+  "tail_seconds_until_quiet": -0.850225,
+  "bd_starts_in_tail": 0,
+  "dolt_cpu_seconds_in_tail": 0.01999999999998181,
+  "prime_seconds": 6.907005333
+}

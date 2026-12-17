@@ -139,12 +139,8 @@ func execCommandRunner(parent context.Context, env map[string]string, withoutAmb
 		}
 
 		cmd := exec.CommandContext(ctx, execName, args...)
-		cmd.WaitDelay = 2 * time.Second
-		prepareCommandForTimeout(cmd)
+		KillTreeOnCancel(cmd)
 		cmd.Dir = dir
-		cmd.Cancel = func() error {
-			return killCommandTree(cmd)
-		}
 		overrides := env
 		if withoutAmbientBeads {
 			baseEnv = envWithoutPrefix(baseEnv, beadsEnvPrefix)
@@ -716,13 +712,17 @@ func (s *BdStore) Purge(beadsDir string, dryRun bool) (PurgeResult, error) {
 	return PurgeResult{Purged: purged}, nil
 }
 
-// execPurge runs bd purge via exec.CommandContext with a 60-second timeout.
+// bdPurgeTimeout bounds one bd purge run.
+var bdPurgeTimeout = 60 * time.Second
+
+// execPurge runs bd purge via exec.CommandContext under bdPurgeTimeout.
 func execPurge(dir string, env, args []string) ([]byte, error) {
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), bdPurgeTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "bd", args...)
+	KillTreeOnCancel(cmd)
 	cmd.Dir = dir
 	cmd.Env = env
 	cacheexec.GuardCachedExecCommand(ctx, cmd)
@@ -743,7 +743,7 @@ func execPurge(dir string, env, args []string) ([]byte, error) {
 	}
 	TraceBDCall("go:bdstore.execPurge", dir, args, start, traceExit, err)
 	if ctx.Err() == context.DeadlineExceeded {
-		return nil, fmt.Errorf("timed out after 60s")
+		return nil, fmt.Errorf("timed out after %s", bdPurgeTimeout)
 	}
 	if err != nil {
 		errMsg := strings.TrimSpace(stderr.String())

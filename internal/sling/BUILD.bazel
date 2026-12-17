@@ -55,6 +55,7 @@ go_test(
         "sling_sweep_test.go",
         "sling_test.go",
         "source_workflow_graph_leg_test.go",
+        "source_workflow_marker_test.go",
         "source_workflow_supersede_test.go",
         "testenv_import_test.go",
         "zz_boolptr_test.go",

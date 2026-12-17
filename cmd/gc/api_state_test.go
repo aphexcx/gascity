@@ -4602,7 +4602,7 @@ func TestControllerStateSuspendRestoresSymlinkedAgentTomlTargetWhenRefreshFails(
 // the in-process path, without spawning a gc subprocess.
 func TestApplyBeadEventToStoresTriggersConvoyAutoclose(t *testing.T) {
 	prev := beadCloseAutocloseDispatch
-	beadCloseAutocloseDispatch = func(fn func()) { fn() } // synchronous in tests
+	beadCloseAutocloseDispatch = func(_ string, fn func()) { fn() } // synchronous in tests
 	t.Cleanup(func() { beadCloseAutocloseDispatch = prev })
 
 	backing := beads.NewMemStore()
@@ -4678,7 +4678,7 @@ func TestApplyBeadEventToStoresTriggersConvoyAutoclose(t *testing.T) {
 // still does its job on a migrated city.
 func TestBeadEventStoresResolveRelocatedClassPrefixes(t *testing.T) {
 	prev := beadCloseAutocloseDispatch
-	beadCloseAutocloseDispatch = func(fn func()) { fn() } // synchronous in tests
+	beadCloseAutocloseDispatch = func(_ string, fn func()) { fn() } // synchronous in tests
 	t.Cleanup(func() { beadCloseAutocloseDispatch = prev })
 
 	// Distinct prefixes are the point: they make the owning store resolvable by

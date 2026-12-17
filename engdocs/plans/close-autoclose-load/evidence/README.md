@@ -1,0 +1,94 @@
+# Bead-close autoclose load: before and after
+
+One load comparison of the controller's `bead.closed` path, run on one Mac on
+2026-12-17 against a copy of a city store. "Before" is integration at
+`95dd317dc5`. "After" is this branch: the bounded autoclose queue, the
+`workflow_id` gate on the `gc.source_bead_id` scan, and the process-tree kill.
+
+## Result
+
+| Over the same 10-minute window, 300 closes, one every 2 s | before | after |
+| --- | ---: | ---: |
+| bd processes gc started, per second | **5.55** | **4.60** |
+| dolt sql-server CPU, average cores | **1.71** | **0.38** |
+| dolt sql-server CPU, seconds | 1,025 | 230 |
+| `bd list --metadata-field gc.source_bead_id=...` scans | 300 | 15 |
+| `bd query ephemeral=true --limit 0` (every live wisp) | 301 | 16 |
+| Most bd children of the controller at once (sampled every 100 ms) | 4 | 2 |
+
+Raw results: [`before.json`](before.json), [`after.json`](after.json).
+
+On a bd-backed store one source-bead scan is two bd processes. The first is
+`bd list` with a metadata filter over the issue tier. The second is
+`bd query ephemeral=true --limit 0`, which returns every live wisp (39,336 here)
+for Go to filter. Before, every close ran both. After, only the 15 closes whose
+bead carried `workflow_id` ran them. The other 285 closes skipped both.
+
+Dolt's CPU fell by 78 percent. The bd process rate fell less, by 17 percent,
+because each close still starts about eight other bd processes. Those are the
+same in both runs (see "Not changed" below).
+
+## Method
+
+**The store.** The issue tier is a real store's committed data: 28,707 issues
+(19,904 open) and 121,567 labels. It was cloned at depth 1 from that store's
+file backup into a scratch directory, and its remote was removed before
+anything ran. The clone only read the backup. No live store was opened or
+written. Wisps are dolt-ignored tables, so backups do not carry them. bd
+recreated the empty wisp tables on first open, and they were filled with
+synthetic rows made from the issue rows:
+
+- 39,336 open wisps, typed `message`. A busy city's open wisp tier is mostly
+  unread mail.
+- 75,492 closed wisps, typed `task`.
+- 486,268 wisp labels.
+
+These are the sizes a production city measured on 2026-12-16 (39,276 open
+wisps and 72,579 closed). The store was served by its own `dolt sql-server` on
+a loopback port, and every process ran with a scrubbed environment naming only
+that server.
+
+**The driver.**
+[`close_rate_harness_test.go.txt`](close_rate_harness_test.go.txt) is a
+build-tagged (`closeload`) test in `cmd/gc`. The same file was compiled against
+the base and the head. It:
+
+1. Wraps a `BdStore` on the copy in a primed `CachingStore`, as the supervisor
+   does.
+2. Creates 300 task beads before the window opens. Every 20th one carries
+   `workflow_id`, as a bead with a graph workflow launched from it does.
+3. Closes one bead every 2 s through `bd close`, and hands each close to
+   `controllerState.applyBeadEventToStores` as a `bead.closed` event. That is
+   the code the supervisor runs for every close.
+
+Two things were measured over exactly 300 × 2 s:
+
+- bd processes, counted from gc's own `GC_BD_TRACE` start lines.
+- dolt CPU, the `ps` CPU time delta of the scratch `dolt sql-server`.
+
+After the window, the driver waited for 20 s without a new bd process. Neither
+run had work still running after the window: before 1 bd process, after 0.
+
+**Host.** The Mac also served its own city throughout, with 1-minute load
+averages of 15 to 22 on 32 cores. Before ran 17:35 to 17:47Z, after 17:48 to
+17:59Z. Dolt CPU seconds count the server's own work, so host load moves them
+far less than it would move wall time.
+
+**Close rate.** One close every 2 s is a busy minute for a city, not its
+average. A store that measured 2 to 19 closes per 10 minutes pays the same cost
+per close, spread more thinly. On a 4-vCPU host, a scan that took about 1 s on
+this Mac takes several, which is where the unbounded fan-out used to pile up.
+
+## Not changed by this branch (the remaining per-close cost)
+
+Each close still starts these bd processes, from wisp and convoy autoclose and
+the cache, in both builds:
+
+- 4 × `bd show`
+- 2 × `bd dep list --direction=up`
+- 1 × `bd query ephemeral=true AND parent=<id>`
+- 1 × `bd list --parent <id>`
+
+They are indexed reads, cheap against dolt next to the scan, but they make up
+most of the 4.6 bd processes per second that remain. They are the next place to
+cut.
