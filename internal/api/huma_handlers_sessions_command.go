@@ -103,6 +103,12 @@ func (s *Server) humaHandleSessionCreate(ctx context.Context, input *SessionCrea
 		return nil, apierr.Internal.Msg(err.Error())
 	}
 	agentCfg := createCtx.Agent
+	// The controller's reconciler never starts a demand-only singleton's
+	// session on request, so refuse up front instead of returning 202 for a
+	// bead that would sit start-pending forever (#6858).
+	if msg := demandOnlySingletonCreateRefusal(cfg, agentCfg); msg != "" {
+		return nil, apierr.DemandOnlySingleton.Msg(msg)
+	}
 	alias = createCtx.Alias
 	explicitName := createCtx.ExplicitName
 	workDirQualifiedName := createCtx.Identity
@@ -693,6 +699,9 @@ func (s *Server) humaHandleSessionSubmit(ctx context.Context, input *SessionSubm
 		// synchronous message twin) instead of a 500 from humaStoreError.
 		return nil, humaResolveError(err)
 	}
+	if err := s.rejectPendingInteraction(ctx, store.Store, input.ID); err != nil {
+		return nil, err
+	}
 
 	intent := input.Body.Intent
 	if intent == "" {
@@ -749,6 +758,9 @@ func (s *Server) humaHandleSessionMessage(ctx context.Context, input *SessionMes
 		// helper so they surface as 409 (matching /stop, /respond, and the
 		// synchronous message twin) instead of a 500 from humaStoreError.
 		return nil, humaResolveError(err)
+	}
+	if err := s.rejectPendingInteraction(ctx, store.Store, input.ID); err != nil {
+		return nil, err
 	}
 
 	reqID, reqIDErr := newRequestID()
@@ -1017,7 +1029,6 @@ func (s *Server) humaHandleSessionWake(ctx context.Context, input *SessionIDInpu
 	if err != nil {
 		return nil, humaResolveError(err)
 	}
-
 	res, err := session.NewStore(store).WakeSession(id, time.Now().UTC(), session.WakeOpts{RejectClosed: true})
 	if err != nil {
 		if errors.Is(err, session.ErrNotSessionBead) {
@@ -1045,6 +1056,11 @@ func (s *Server) humaHandleSessionWake(ctx context.Context, input *SessionIDInpu
 	sessionName := res.Info.SessionNameMetadata
 	if sessionName != "" {
 		s.state.ClearCrashHistory(sessionName)
+	}
+	// The wake is recorded; refuse to report success for a session only pool
+	// demand can start, and do not start it here (#6858).
+	if msg := demandOnlySingletonWakeRefusal(s.state.Config(), res.Info); msg != "" {
+		return nil, apierr.DemandOnlySingleton.Msg(msg)
 	}
 	if s.controllerRunning() {
 		s.state.Poke()

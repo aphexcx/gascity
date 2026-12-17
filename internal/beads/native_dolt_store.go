@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -343,6 +344,18 @@ type NativeDoltStore struct {
 	// in-flight reconnect's post-reopen re-check discards its fresh handle instead
 	// of installing it after the store is permanently closed.
 	closed bool
+	// standDownErr is the native stand-down fence (native_standdown.go). Once
+	// set, under mu, every operation fails with it without touching storage and
+	// no reconnect installs a fresh handle. It is never cleared.
+	standDownErr error
+	// standDownRefusal, set at open by WithNativeStandDownRefusal, builds the
+	// refusal of a store that has no bd CLI fallback (a storage binding's
+	// engine); the fence error carries it.
+	standDownRefusal func(NativeStandDown) error
+	// scopeRoot is the canonical scope directory the store was opened for,
+	// empty for a store built directly from a storage value. It keys the
+	// stand-down registry.
+	scopeRoot string
 	// readRetryBudgetOverride, when non-zero, replaces nativeReadRetryBudget as the
 	// single wall-clock bound on a read's whole reconnect-and-retry chain. Only
 	// tests set it (to exercise budget exhaustion without a real 90s wait).
@@ -411,6 +424,7 @@ var (
 	_ StorageGraphApplyStore        = (*NativeDoltStore)(nil)
 	_ EphemeralGraphApplyStore      = (*NativeDoltStore)(nil)
 	_ conditionalWritesModeCarrier  = (*NativeDoltStore)(nil)
+	_ conditionalWritesLiveness     = (*NativeDoltStore)(nil)
 	_ ForeignIDCreator              = (*NativeDoltStore)(nil)
 )
 
@@ -457,6 +471,7 @@ func newNativeDoltStoreAtWithCredentialCommand(parent context.Context, scopeRoot
 	for _, opt := range opts {
 		opt(store)
 	}
+	store.bindScope(scopeRoot)
 	return store, nil
 }
 
@@ -472,6 +487,7 @@ func newNativeDoltStoreAtWithoutAmbientEnv(parent context.Context, scopeRoot, cr
 	for _, opt := range opts {
 		opt(store)
 	}
+	store.bindScope(scopeRoot)
 	return store, nil
 }
 
@@ -555,6 +571,11 @@ func (s *NativeDoltStore) acquireStorage() (beadslib.Storage, func(), error) {
 		return nil, nil, fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
 	}
 	s.mu.RLock()
+	if s.standDownErr != nil {
+		err := s.standDownErr
+		s.mu.RUnlock()
+		return nil, nil, err
+	}
 	if s.closed || s.storage == nil {
 		s.mu.RUnlock()
 		return nil, nil, fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
@@ -570,6 +591,11 @@ func (s *NativeDoltStore) acquireStorageGen() (beadslib.Storage, uint64, func(),
 		return nil, 0, nil, fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
 	}
 	s.mu.RLock()
+	if s.standDownErr != nil {
+		err := s.standDownErr
+		s.mu.RUnlock()
+		return nil, 0, nil, err
+	}
 	if s.closed || s.storage == nil {
 		s.mu.RUnlock()
 		return nil, 0, nil, fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
@@ -674,6 +700,11 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 		if ctxErr := nativeReadContextError(ctx); ctxErr != nil {
 			return nativeReadRetryBudgetError(ctxErr, opErr)
 		}
+		if IsSchemaSkewError(opErr) {
+			// The store moved ahead of the linked library under this handle.
+			// Terminal: stand the scope down, never retry or reconnect.
+			return s.standDownOnSchemaSkew(opErr)
+		}
 		reopen, closed := s.reopenState()
 		if closed {
 			return fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
@@ -682,6 +713,11 @@ func (s *NativeDoltStore) withReadRetryQueue(parent, queueContext context.Contex
 			return opErr
 		}
 		if rcErr := s.reconnect(ctx, gen); rcErr != nil {
+			if errors.Is(rcErr, ErrNativeStoodDown) {
+				// Schema skew on the reopen, or a stand-down that landed
+				// while we waited: terminal, never retried.
+				return rcErr
+			}
 			reconnectErr := fmt.Errorf("native Dolt reconnect after transient read error (%w): %w", opErr, rcErr)
 			// A reconnect that itself fails transiently (server mid-restart) is
 			// worth another pass while the budget remains; a non-transient
@@ -811,8 +847,12 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 	closed := s.closed
 	old := s.storage
 	reopen := s.reopen
+	standDownErr := s.standDownErr
 	s.mu.RUnlock()
 
+	if standDownErr != nil {
+		return standDownErr
+	}
 	if closed || reopen == nil {
 		return fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
 	}
@@ -826,6 +866,12 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 	fresh, err := reopen(ctx)
 	if err != nil {
 		closeStorageQuietly(fresh)
+		if IsSchemaSkewError(err) {
+			// The library's forward-drift guard refused the reopen: someone
+			// migrated the store ahead of the linked library while it was
+			// open. Terminal; the old handle must not take another write.
+			return s.standDownOnSchemaSkew(err)
+		}
 		return err
 	}
 	if fresh == nil {
@@ -840,6 +886,12 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 		s.mu.Unlock()
 		closeStorageQuietly(fresh)
 		return fmt.Errorf("native Dolt store: %w", ErrStoreClosed)
+	}
+	if s.standDownErr != nil {
+		err := s.standDownErr
+		s.mu.Unlock()
+		closeStorageQuietly(fresh)
+		return err
 	}
 	if s.generation != observedGen {
 		s.mu.Unlock()
@@ -884,6 +936,7 @@ func (s *NativeDoltStore) CloseStore() error {
 	}
 	s.closed = true
 	s.mu.Unlock()
+	unregisterNativeStore(s)
 
 	// Phase 2 — serialize the teardown with any in-flight reconnect,
 	// then advance generation + drop the storage handle + drop the reopen hook
@@ -1490,10 +1543,35 @@ func (s *NativeDoltStore) ListWithQueueContext(queueContext context.Context, que
 	err := s.withReadRetryQueue(context.Background(), queueContext, "list", func(ctx context.Context, storage beadslib.Storage) error {
 		decodeErr = nil
 		filter := nativeIssueFilterFromListQuery(query)
+		if assignees := nativeAssigneePushdown(query); len(assignees) > 0 {
+			issues, err := listNativeAssigneesCanonical(ctx, storage, filter, assignees, s.noteRows)
+			if err != nil {
+				return err
+			}
+			rows := make([]Bead, 0, len(issues))
+			for _, issue := range issues {
+				bead, err := beadFromNativeIssue(issue)
+				if err != nil {
+					if isNativeIssueMetadataParseError(err) {
+						if query.Sort == SortCreatedDescIDAsc {
+							decodeErr = errors.Join(decodeErr, &RowDecodeError{ID: issue.ID, Err: err})
+						}
+						continue
+					}
+					return err
+				}
+				rows = append(rows, bead)
+			}
+			if query.Sort == SortDefault {
+				sortBeadsNativeDefaultOrder(rows)
+			}
+			out = ApplyListQuery(rows, query)
+			return nil
+		}
 		exactPages := query.Sort == SortCreatedDescIDAsc && filter.Limit > 0
 		var rows []Bead
 		for {
-			issues, err := storage.SearchIssues(ctx, "", filter)
+			issues, err := nativeListIssues(ctx, storage, query, filter)
 			if err != nil {
 				return err
 			}
@@ -1761,7 +1839,7 @@ func (s *NativeDoltStore) filterReadyByWorkOutcome(ctx context.Context, storage 
 			// Applying the full predicate would re-block both of those. Only
 			// the closed-and-blocked case — invisible to the store's own
 			// check — may override that verdict.
-			if string(dep.Status) == "closed" && depMetadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeBlocked {
+			if string(dep.Status) == "closed" && ReadinessWorkOutcome(depMetadata) == beadmeta.WorkOutcomeBlocked {
 				blocked = true
 				break
 			}
@@ -1839,7 +1917,7 @@ func filterReadyByWorkOutcomeBatched(ctx context.Context, batch nativeDependency
 			malformed[b.ID] = err
 			continue
 		}
-		vetoes[b.ID] = string(b.Status) == "closed" && metadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeBlocked
+		vetoes[b.ID] = string(b.Status) == "closed" && ReadinessWorkOutcome(metadata) == beadmeta.WorkOutcomeBlocked
 	}
 	result := make([]Bead, 0, len(candidates))
 	for _, c := range candidates {
@@ -2745,6 +2823,7 @@ func nativeIssueFromBead(b Bead) (*beadslib.Issue, error) {
 		Assignee:    b.Assignee,
 		Sender:      b.From,
 		CreatedAt:   b.CreatedAt,
+		UpdatedAt:   b.UpdatedAt,
 		Labels:      append([]string(nil), b.Labels...),
 		Ephemeral:   b.Ephemeral,
 		NoHistory:   b.NoHistory,
@@ -2807,6 +2886,7 @@ func beadFromNativeIssue(issue *beadslib.Issue) (Bead, error) {
 		Type:                 string(issue.IssueType),
 		Priority:             nativePriorityFromIssue(issue),
 		CreatedAt:            issue.CreatedAt,
+		UpdatedAt:            issue.UpdatedAt,
 		Assignee:             issue.Assignee,
 		From:                 issue.Sender,
 		Description:          issue.Description,
@@ -2967,6 +3047,155 @@ func nativeIssueFilterFromListQuery(query ListQuery) beadslib.IssueFilter {
 		filter.ParentID = &query.ParentID
 	}
 	return filter
+}
+
+// listNativeAssigneesCanonical pushes each resolved assignee into the backing
+// search and resolves canonical cross-table copies before returning the merged
+// issue set. Filtering physical tables by assignee can hide a canonical wisp
+// whose assignee differs from a stale durable copy sharing the same ID; probing
+// only the durable leg for non-empty assignee hits and re-reading those IDs
+// without the assignee predicate restores wisp precedence before ApplyListQuery
+// filters, without scanning unrelated recipients' rows.
+func listNativeAssigneesCanonical(
+	ctx context.Context,
+	storage beadslib.Storage,
+	filter beadslib.IssueFilter,
+	assignees []string,
+	noteRows func(int),
+) ([]*beadslib.Issue, error) {
+	byID := make(map[string]*beadslib.Issue)
+	order := make([]string, 0)
+	durableSet := make(map[string]struct{})
+	var durableIDs []string
+
+	for _, assignee := range assignees {
+		legFilter := filter
+		a := assignee
+		legFilter.Assignee = &a
+		issues, err := storage.SearchIssues(ctx, "", legFilter)
+		if err != nil {
+			return nil, err
+		}
+		if noteRows != nil {
+			noteRows(len(issues))
+		}
+		if len(issues) == 0 {
+			continue
+		}
+		legIDs := make(map[string]struct{}, len(issues))
+		for _, issue := range issues {
+			if issue == nil {
+				continue
+			}
+			legIDs[issue.ID] = struct{}{}
+			if _, seen := byID[issue.ID]; !seen {
+				order = append(order, issue.ID)
+			}
+			byID[issue.ID] = issue
+		}
+		if !legFilter.SkipWisps {
+			durableFilter := legFilter
+			durableFilter.SkipWisps = true
+			durableFilter.SkipLabels = true
+			durableFilter.IncludeDependencies = false
+			durableFilter.Lite = true
+			durable, err := storage.SearchIssues(ctx, "", durableFilter)
+			if err != nil {
+				return nil, fmt.Errorf("checking native durable assignee candidates: %w", err)
+			}
+			for _, issue := range durable {
+				if issue == nil {
+					continue
+				}
+				if _, ok := legIDs[issue.ID]; !ok {
+					continue
+				}
+				if _, already := durableSet[issue.ID]; already {
+					continue
+				}
+				durableSet[issue.ID] = struct{}{}
+				durableIDs = append(durableIDs, issue.ID)
+			}
+		}
+	}
+
+	if len(durableIDs) > 0 {
+		resolved := make(map[string]*beadslib.Issue, len(durableIDs))
+		for start := 0; start < len(durableIDs); start += 1000 {
+			batch := durableIDs[start:min(start+1000, len(durableIDs))]
+			rows, err := storage.SearchIssues(ctx, "", beadslib.IssueFilter{
+				IDs:                 batch,
+				Limit:               len(batch),
+				IncludeDependencies: filter.IncludeDependencies,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("resolving canonical native assignee rows: %w", err)
+			}
+			for _, issue := range rows {
+				if issue == nil {
+					continue
+				}
+				if _, want := durableSet[issue.ID]; want {
+					resolved[issue.ID] = issue
+				}
+			}
+		}
+		for _, id := range durableIDs {
+			if canonical, ok := resolved[id]; ok {
+				byID[id] = canonical
+			} else {
+				delete(byID, id)
+			}
+		}
+	}
+
+	merged := make([]*beadslib.Issue, 0, len(byID))
+	for _, id := range order {
+		if issue, ok := byID[id]; ok {
+			merged = append(merged, issue)
+		}
+	}
+	return merged, nil
+}
+
+// sortBeadsNativeDefaultOrder restores the backing store's default ordering
+// (priority ASC with unset priority treated as P2, created_at DESC, id ASC)
+// over merged per-assignee results before ApplyListQuery cuts any limit.
+func sortBeadsNativeDefaultOrder(items []Bead) {
+	sort.Slice(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		pa, pb := readySortPriority(a), readySortPriority(b)
+		if pa != pb {
+			return pa < pb
+		}
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.After(b.CreatedAt)
+		}
+		return a.ID < b.ID
+	})
+}
+
+// nativeAssigneePushdown returns the deduplicated non-empty assignees to push
+// into beadslib.IssueFilter.Assignee when query filters by plural Assignees
+// without a singular Assignee. Any empty string in query.Assignees disables
+// pushdown so unassigned-row matches stay exact.
+func nativeAssigneePushdown(query ListQuery) []string {
+	if query.Assignee != "" || len(query.Assignees) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(query.Assignees))
+	seen := make(map[string]struct{}, len(query.Assignees))
+	for _, assignee := range query.Assignees {
+		if assignee == "" {
+			return nil
+		}
+		if _, ok := seen[assignee]; ok {
+			continue
+		}
+		seen[assignee] = struct{}{}
+		out = append(out, assignee)
+	}
+	return out
 }
 
 func nativeStoreError(id string, err error) error {
