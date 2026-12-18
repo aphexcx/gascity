@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -13,15 +14,25 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-// runSessionNudge opens the city once (its config, its store and its session
-// provider) and runs one gc session nudge against it.
+// runSessionNudge runs one gc session nudge. It loads the city config and
+// opens the store once, resolves the target with one read of its session bead,
+// and delivers it.
+//
+// Its session providers are built from what the call already holds, never from
+// a listing of every session (newSessionProvider's snapshot, a
+// bd list --label=gc:session --limit 0 plus a wisp scan on a bd store, and a
+// second config load). The resolve provider is built from the config alone: it
+// only reads the live runtime id of a configured named session, whose route
+// the config gives. The delivery provider is built from a snapshot of the
+// resolved session alone, which routes that session exactly as the full
+// snapshot would; the mail-wake path builds its provider the same way.
 func runSessionNudge(identifier, message string, mode nudgeDeliveryMode, jsonOutput bool, holdSource, holdKey string, stdout, stderr io.Writer) int {
 	cityPath, err := resolveCity()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	cfg, err := loadCityConfig(cityPath)
+	cfg, err := loadCityConfig(cityPath, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -31,27 +42,24 @@ func runSessionNudge(identifier, message string, mode nudgeDeliveryMode, jsonOut
 		fmt.Fprintf(stderr, "gc session nudge: opening the nudge store for %q: %v\n", identifier, err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	sp, err := newSessionProvider()
+	providerCtx := sessionProviderContextForCity(cfg, cityPath, os.Getenv("GC_SESSION"))
+	resolveSP, err := newSessionProviderFromContext(providerCtx, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc session nudge: constructing session provider: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	target, err := resolveSessionNudgeTarget(cityPath, cfg, cliSessionStore(store.Store, cfg, cityPath), identifier, resolveSP)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	return sessionNudgeInCity(cityPath, cfg, store.Store, sp, identifier, message, mode, jsonOutput, holdSource, holdKey, stdout, stderr)
-}
-
-// sessionNudgeInCity resolves and delivers one gc session nudge against an
-// open city store and session provider. The target is resolved once and keeps
-// its session record, so the delivery reads the session store no further; the
-// fences it passes on the way (the session hold, the generation fence, the
-// pending-prompt look and the paste checks) still read live state.
-func sessionNudgeInCity(cityPath string, cfg *config.City, store beads.Store, sp runtime.Provider, identifier, message string, mode nudgeDeliveryMode, jsonOutput bool, holdSource, holdKey string, stdout, stderr io.Writer) int {
-	target, err := resolveSessionNudgeTarget(cityPath, cfg, cliSessionStore(store, cfg, cityPath), identifier, sp)
+	sp, err := newSessionProviderFromContext(providerCtx, newSessionBeadSnapshotFromInfos([]session.Info{*target.resolvedSession}))
 	if err != nil {
-		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc session nudge: constructing session provider: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
 	target.holdSource, target.holdKey = holdSource, holdKey
-	return deliverSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, stdout, stderr)
+	return deliverSessionNudgeWithWorker(target, store.Store, sp, message, mode, jsonOutput, stdout, stderr)
 }
 
 // resolveSessionNudgeTarget resolves the target of one gc session nudge, reading
@@ -107,9 +115,10 @@ func resolveSessionNudgeRecord(cityPath string, cfg *config.City, sessStore bead
 	} else if ok {
 		return info, nil
 	}
+	// No provider is handed on: a configured named session that has no bead is
+	// materialized with the provider that road builds for itself, as before.
 	sessionID, err := resolveSessionIDWithOptions(cityPath, cfg, sessStore, identifier, namedSessionResolveOptions{
 		materialize:    true,
-		provider:       sp,
 		exactIDChecked: true,
 	})
 	if err != nil {

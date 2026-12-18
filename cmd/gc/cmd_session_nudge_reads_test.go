@@ -170,10 +170,16 @@ func setupRunningNamedNudgeSession(t *testing.T, provider string, managed bool) 
 	}
 }
 
+// nudge runs one gc session nudge's resolve and delivery against store, with
+// the fake runtime as both of runSessionNudge's providers.
 func (r runningNamedNudgeSession) nudge(t *testing.T, store beads.Store, identifier string, mode nudgeDeliveryMode) (int, string, string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	code := sessionNudgeInCity(r.cityDir, r.cfg, store, r.sp, identifier, "hello from the watcher", mode, false, "", "", &stdout, &stderr)
+	target, err := resolveSessionNudgeTarget(r.cityDir, r.cfg, cliSessionStore(store, r.cfg, r.cityDir), identifier, r.sp)
+	if err != nil {
+		return 1, "", "gc session nudge: " + err.Error()
+	}
+	code := deliverSessionNudgeWithWorker(target, store, r.sp, "hello from the watcher", mode, false, &stdout, &stderr)
 	return code, stdout.String(), stderr.String()
 }
 
@@ -236,6 +242,60 @@ func TestSessionNudgeReadsSessionBeadOnce(t *testing.T) {
 			}
 			if tc.want != "" && !strings.Contains(stdout, tc.want) {
 				t.Fatalf("stdout = %q, want %q", stdout, tc.want)
+			}
+			assertSessionNudgeReadsOnlyTheSessionBead(t, counting, identifier, r.sessionID)
+		})
+	}
+}
+
+// The command itself opens the city store once and builds its session
+// providers from the config and the resolved session record: it never lists
+// every session to route the provider (the listing that costs a
+// bd list --label=gc:session --limit 0 and a wisp scan on a box).
+func TestRunSessionNudgeOpensTheStoreOnceAndListsNoSessions(t *testing.T) {
+	for _, byID := range []bool{false, true} {
+		name := "alias"
+		if byID {
+			name = "id"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := setupRunningNamedNudgeSession(t, "", true)
+			identifier := "mayor"
+			if byID {
+				identifier = r.sessionID
+			}
+			counting := &nudgeReadCountingStore{}
+			opens := 0
+			prevOpen := openNudgeWorkStore
+			openNudgeWorkStore = func(storePath, cityPath string) (beads.Store, error) {
+				opens++
+				store, err := prevOpen(storePath, cityPath)
+				if err != nil {
+					return nil, err
+				}
+				counting.Store = store
+				return counting, nil
+			}
+			t.Cleanup(func() { openNudgeWorkStore = prevOpen })
+			prevBuild := buildSessionProviderByName
+			buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+				return r.sp, nil
+			}
+			t.Cleanup(func() { buildSessionProviderByName = prevBuild })
+			prevSnapshot := openSessionProviderStore
+			openSessionProviderStore = func(string) (beads.Store, error) {
+				t.Errorf("gc session nudge opened a store to list every session for its provider")
+				return nil, fmt.Errorf("no session listing in gc session nudge")
+			}
+			t.Cleanup(func() { openSessionProviderStore = prevSnapshot })
+
+			var stdout, stderr bytes.Buffer
+			code := runSessionNudge(identifier, "hello from the watcher", nudgeDeliveryImmediate, false, "", "", &stdout, &stderr)
+			if code != 0 || !strings.Contains(stdout.String(), "Nudged mayor") {
+				t.Fatalf("runSessionNudge(%s) = %d; stdout=%q stderr=%q", identifier, code, stdout.String(), stderr.String())
+			}
+			if opens != 1 {
+				t.Fatalf("store opens = %d, want 1", opens)
 			}
 			assertSessionNudgeReadsOnlyTheSessionBead(t, counting, identifier, r.sessionID)
 		})
