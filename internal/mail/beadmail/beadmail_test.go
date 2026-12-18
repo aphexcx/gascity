@@ -3239,9 +3239,13 @@ func TestSendDedupedSuppressesAcrossRoutesOnBdStoreIDCollision(t *testing.T) {
 			var typeFilter, labelFilter, statusFilter string
 			includeAll := false
 			metaFilter := map[string]string{}
+			var ids []string
 			for i := 1; i < len(args); i++ {
 				a := args[i]
 				switch {
+				case a == "--id" && i+1 < len(args):
+					i++
+					ids = strings.Split(args[i], ",")
 				case a == "--all":
 					includeAll = true
 				case strings.HasPrefix(a, "--type="):
@@ -3258,7 +3262,16 @@ func TestSendDedupedSuppressesAcrossRoutesOnBdStoreIDCollision(t *testing.T) {
 				}
 			}
 			out := make([]beads.Bead, 0)
-			for _, b := range durable {
+			rows := durable
+			if slices.Contains(args, "--include-infra") {
+				// bd prefers matching wisps over durable rows with the same ID.
+				rows = slices.Concat(ephemeral, durable)
+			}
+			seen := make(map[string]bool)
+			for _, b := range rows {
+				if seen[b.ID] || (len(ids) > 0 && !slices.Contains(ids, b.ID)) {
+					continue
+				}
 				if !includeAll && statusFilter == "" && b.Status == "closed" {
 					continue
 				}
@@ -3280,6 +3293,7 @@ func TestSendDedupedSuppressesAcrossRoutesOnBdStoreIDCollision(t *testing.T) {
 				}
 				if ok {
 					out = append(out, b)
+					seen[b.ID] = true
 				}
 			}
 			return json.Marshal(out)
