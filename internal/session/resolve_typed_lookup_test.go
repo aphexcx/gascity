@@ -1083,6 +1083,16 @@ func (f *fakeBdCLIState) run(_, _ string, args ...string) ([]byte, error) {
 			}
 		}
 		out := make([]beads.Bead, 0)
+		// bd list --include-infra applies the ID predicate to both planes
+		// and prefers a wisp when the same ID is present in both.
+		if idFilter != nil {
+			for _, b := range f.ephemeral {
+				if idFilter[b.ID] {
+					out = append(out, b)
+					delete(idFilter, b.ID)
+				}
+			}
+		}
 		for _, b := range f.durable {
 			if idFilter != nil && !idFilter[b.ID] {
 				continue
@@ -1349,6 +1359,58 @@ func TestResolveSession_ConcurrentEmptyTypeRepairBetweenLegsNotMissed(t *testing
 			t.Fatalf("ResolveSessionID(raced-name) = %q, want %q", id, target.ID)
 		}
 	})
+}
+
+type historicalSessionStore struct {
+	beads.Store
+	candidates []beads.Bead
+	reads      int
+	failAfter  int
+}
+
+func (s *historicalSessionStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if len(q.IDs) == 0 {
+		if q.Type == session.BeadType {
+			return s.candidates, nil
+		}
+		return nil, nil
+	}
+	s.reads++
+	if len(q.IDs) >= 32766 || !q.Live || !q.IncludeClosed || q.TierMode != beads.TierBoth {
+		return nil, fmt.Errorf("invalid ownership read of %d IDs (live=%v, closed=%v, tier=%v)", len(q.IDs), q.Live, q.IncludeClosed, q.TierMode)
+	}
+	if s.failAfter > 0 && s.reads > s.failAfter {
+		return nil, errors.New("later batch failed")
+	}
+	owners := make([]beads.Bead, len(q.IDs))
+	for i, id := range q.IDs {
+		// The two remaining holders straddle the batch boundary.
+		owners[i].ID = id
+		if id == s.candidates[0].ID {
+			owners[i] = s.candidates[0]
+		}
+		if last := s.candidates[len(s.candidates)-1]; id == last.ID {
+			owners[i] = last
+		}
+	}
+	return owners, nil
+}
+
+func TestSessionOwnershipBatchesAboveSQLiteVariableLimit(t *testing.T) {
+	filter := map[string]string{"template": "historical"}
+	store := &historicalSessionStore{Store: beads.NewMemStore(), candidates: make([]beads.Bead, 32767)}
+	for i := range store.candidates {
+		store.candidates[i] = beads.Bead{ID: fmt.Sprintf("bd-%d", i), Type: session.BeadType, Status: "closed", Metadata: filter}
+	}
+	store.candidates[len(store.candidates)-1].CreatedAt = time.Unix(100, 0)
+	got, err := session.ExactMetadataSessionCandidates(store, true, filter)
+	if err != nil || len(got) != 2 || got[0].ID != "bd-32766" || got[1].ID != "bd-0" || store.reads < 2 {
+		t.Fatalf("ownership reads=%d, matches=%d, err=%v, want both holders newest first", store.reads, len(got), err)
+	}
+	store.reads, store.failAfter = 0, 1
+	if got, err := session.ExactMetadataSessionCandidates(store, true, filter); err == nil || !strings.Contains(err.Error(), "later batch failed") || len(got) != 0 {
+		t.Fatalf("matches=%d, err=%v, want later batch failure and no partial answer", len(got), err)
+	}
 }
 
 type listAndGetCountingStore struct {
