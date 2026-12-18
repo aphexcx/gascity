@@ -75,6 +75,13 @@ func preflightBDVersionReaderCached(run beads.CommandRunner, cityPath string, bi
 	}
 }
 
+// workspaceBindingBDVersion is preflightBDVersionReader for a beads-workspace
+// binding's city: the bd its series check judges is the bd the city's native
+// schema gate and stand-down monitor judge.
+func workspaceBindingBDVersion(cityRoot string) (string, error) {
+	return preflightBDVersionReader(cityRoot)()
+}
+
 func preflightBDVersionReaderWith(run beads.CommandRunner, dir string) func() (string, error) {
 	return func() (string, error) {
 		out, err := run(dir, "bd", "version")

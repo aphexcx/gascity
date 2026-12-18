@@ -94,10 +94,19 @@ func (p *workspaceProvider) OpenEngine(spec storebinding.BindingSpec, classes st
 // id-shaped lookup of the namespace it actually sits in. The fence rides on
 // the store rather than the open, so the credential path's reopen keeps it.
 func (p *workspaceProvider) openWorkspace(spec storebinding.BindingSpec, classes storebinding.ClassSet) (workspaceEngine, error) {
-	if err := p.refuseMigratingBackend(spec); err != nil {
+	// The refusals every workspace has always met come first, so a workspace
+	// refused for one of them is told that reason, whatever its backend: an
+	// environment that disables the library's schema guard, a bd whose series
+	// is not the library's, and a bd migration consent the library would act
+	// on. Then the backend gate, which only this library needs. None of them
+	// opens anything.
+	if err := p.refuseUnsupportedSchema(); err != nil {
 		return nil, err
 	}
-	if err := p.refuseUnsupportedSchema(); err != nil {
+	if err := beads.RefuseNativeOpenUnderMigrateConsent(); err != nil {
+		return nil, err
+	}
+	if err := p.refuseMigratingBackend(spec); err != nil {
 		return nil, err
 	}
 	engine, err := p.openWorkspaceLibrary(spec, classes)
@@ -107,7 +116,7 @@ func (p *workspaceProvider) openWorkspace(spec storebinding.BindingSpec, classes
 	if err != nil {
 		return engine, err
 	}
-	if err := p.refuseSchemaAhead(engine); err != nil {
+	if err := p.refuseSchemaMismatch(engine); err != nil {
 		if closeErr := engine.CloseStore(); closeErr != nil {
 			return nil, errors.Join(err, fmt.Errorf("closing the refused workspace of binding %q: %w", p.spec.Name, closeErr))
 		}
@@ -117,21 +126,36 @@ func (p *workspaceProvider) openWorkspace(spec storebinding.BindingSpec, classes
 }
 
 // ErrWorkspaceSchemaUnsupported reports a workspace this build's linked beads
-// library must not open: the store is on a newer beads schema, bd on PATH is a
-// newer release series, reports a version whose series cannot be confirmed or
-// cannot report its version at all, or BD_IGNORE_SCHEMA_SKEW has disabled the
-// library's forward-drift guard. The binding has no bd-CLI engine to fall back
-// to, so the only safe answer is to refuse and name the way out.
+// library must not open: the store is on another beads schema, the city's bd
+// is a newer or an older release series, reports a version whose series cannot
+// be confirmed or cannot report its version at all, or BD_IGNORE_SCHEMA_SKEW
+// has disabled the library's forward-drift guard. The binding has no bd-CLI
+// engine to fall back to, so the only safe answer is to refuse and name the
+// way out.
 var ErrWorkspaceSchemaUnsupported = errors.New("beads workspace schema is not supported by the linked beads library")
 
-// workspaceBDVersion reads the first line of `bd version` from PATH. A
-// library-only workspace may have no bd at all, so a bd that is not found
-// (contract.IsBDAbsentError) decides nothing; any other error leaves bd's
+// workspaceBDVersion reads the first line of `bd version` from PATH. It is the
+// reader of a provider built without the city's own (ProviderFactory.BDVersion
+// unset). A library-only workspace may have no bd at all, so a bd that is not
+// found (contract.IsBDAbsentError) decides nothing; any other error leaves bd's
 // release series unconfirmed. Overridable in tests.
 var workspaceBDVersion = func() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return beads.ReadBDVersionLine(ctx)
+}
+
+// readBDVersion reads `bd version` for this binding's city: through the
+// city's own reader when the factory was given one, so the bd judged here is
+// the bd the city's commands and its stand-down monitor run (its BD_BIN pin
+// and workspace PATH), else from the process PATH.
+func (p *workspaceProvider) readBDVersion() (line string, source string, err error) {
+	if p.bdVersion != nil {
+		line, err = p.bdVersion()
+		return line, "the bd this city runs", err
+	}
+	line, err = workspaceBDVersion()
+	return line, "bd on PATH", err
 }
 
 // workspaceOpenNativeStore is the library open for a workspace with no
@@ -147,31 +171,31 @@ var workspaceOpenHostedStore = beads.OpenNativeDoltStoreAtWithoutAmbientEnvWithC
 // makes) to this binding, which has no fallback engine. A bd that runs but
 // reports a version whose series cannot be confirmed (a development build, a
 // Homebrew --HEAD build) is refused like a newer series: ClassifyBDSeries's
-// Known=false is never compatible. So is a bd on PATH that cannot report its
-// version at all (a non-zero exit, a timeout, a file that cannot be executed):
-// it is installed, and it may be a newer series that other processes run
-// against this workspace. Only a bd that is not found decides nothing
+// Known=false is never compatible. So is a bd that cannot report its version
+// at all (a non-zero exit, a timeout, a file that cannot be executed): it is
+// installed, and it may be a newer series that other processes run against
+// this workspace. Only a bd that is not found decides nothing
 // (contract.IsBDAbsentError, the factory's rule too), since a library-only
 // workspace may have no bd at all.
 func (p *workspaceProvider) refuseUnsupportedSchema() error {
 	if beads.BDIgnoreSchemaSkewSet() {
 		return p.schemaRefusal(beads.BDIgnoreSchemaSkewEnv + " is set, which disables the library's schema guard")
 	}
-	line, err := workspaceBDVersion()
+	line, source, err := p.readBDVersion()
 	if err != nil {
 		if contract.IsBDAbsentError(err) {
 			return nil
 		}
-		return p.schemaRefusal(fmt.Sprintf("bd on PATH could not report its version (%v), so its release series cannot be confirmed, and an unconfirmed series is never treated as compatible; fix that bd or remove it from PATH", err))
+		return p.schemaRefusal(fmt.Sprintf("%s could not report its version (%v), so its release series cannot be confirmed, and an unconfirmed series is never treated as compatible; fix that bd or remove it", source, err))
 	}
 	verdict := contract.ClassifyBDSeries(line, beads.PinnedLibraryVersion)
 	switch {
 	case !verdict.Known:
-		return p.schemaRefusal(fmt.Sprintf("bd on PATH reports a version whose release series cannot be confirmed (%q), and an unconfirmed series is never treated as compatible", line))
+		return p.schemaRefusal(fmt.Sprintf("%s reports a version whose release series cannot be confirmed (%q), and an unconfirmed series is never treated as compatible", source, line))
 	case verdict.Newer:
-		return p.schemaRefusal(fmt.Sprintf("bd %s.x on PATH is a newer release series whose stores this library must not open", verdict.BDSeries))
+		return p.schemaRefusal(fmt.Sprintf("%s is bd %s.x, a newer release series whose stores this library must not open", source, verdict.BDSeries))
 	case verdict.Older:
-		return p.schemaRefusal(fmt.Sprintf("bd %s.x on PATH is an older release series, which refuses a store at this library's schema", verdict.BDSeries))
+		return p.schemaRefusal(fmt.Sprintf("%s is bd %s.x, an older release series, which refuses a store at this library's schema", source, verdict.BDSeries))
 	}
 	return nil
 }
@@ -180,15 +204,18 @@ func (p *workspaceProvider) refuseUnsupportedSchema() error {
 // schema cursors.
 const workspaceSchemaReadTimeout = 5 * time.Second
 
-// refuseSchemaAhead applies the gate's post-open half (schema_compat, the same
-// decision the factory makes for a city or rig scope) to the opened engine: it
-// reads both cursor lanes over the engine's own handle and refuses a store
-// ahead of the linked library on either. The library's own forward-drift guard
-// reads only the main lane, and a bd 1.4 may have applied ignored-lane
-// migrations on its own. An engine whose cursors cannot be read (an embedded
-// engine has no SQL handle) decides nothing, as an unreadable bd version does;
-// a running controller's stand-down monitor reads it again on every tick.
-func (p *workspaceProvider) refuseSchemaAhead(engine workspaceEngine) error {
+// refuseSchemaMismatch applies the gate's post-open half (schema_compat, the
+// same decision the factory makes for a city or rig scope) to the opened
+// engine: it reads both cursor lanes over the engine's own handle and refuses
+// a store that is not exactly at the linked library's cursors, naming the
+// direction of each lane that is off. A gateway open migrates nothing, so a
+// store behind the library reaches this read unchanged; a store ahead of it
+// may have taken ignored-lane migrations from a newer bd, which the library's
+// own forward-drift guard (main lane only) does not see. An engine whose
+// cursors cannot be read (an embedded engine has no SQL handle) decides
+// nothing, as an unreadable bd version does; a running controller's
+// stand-down monitor reads it again on every tick.
+func (p *workspaceProvider) refuseSchemaMismatch(engine workspaceEngine) error {
 	native, ok := engine.(*beads.NativeDoltStore)
 	if !ok {
 		return nil
@@ -199,22 +226,21 @@ func (p *workspaceProvider) refuseSchemaAhead(engine workspaceEngine) error {
 	if err != nil {
 		return nil
 	}
-	ceilingMain, ceilingIgnored := beads.PinnedSchemaCursors()
-	result := contract.PreflightChecker{
-		DatabaseSchemaCursors: func(string) (int, int, bool, error) { return cursorMain, cursorIgnored, true, nil },
-		SchemaCeilingMain:     ceilingMain,
-		SchemaCeilingIgnored:  ceilingIgnored,
-	}.CheckSchemaCompat(p.root)
-	if result.State != contract.PreflightCheckFail {
+	mismatch := beads.CheckNativeSchemaCursors(p.root, cursorMain, cursorIgnored)
+	if mismatch == nil {
 		return nil
 	}
-	return p.schemaRefusal(fmt.Sprintf("this workspace's store is ahead of it (its schema cursors read main v%d, ignored v%d; the library's are v%d, v%d)",
-		cursorMain, cursorIgnored, ceilingMain, ceilingIgnored))
+	var detail *beads.NativeSchemaMismatchError
+	if !errors.As(mismatch, &detail) {
+		return p.schemaRefusal(mismatch.Error())
+	}
+	return p.schemaRefusal(fmt.Sprintf("this workspace's store is %s it (its schema cursors read main v%d, ignored v%d; the library's are v%d, v%d)",
+		detail.Direction(), cursorMain, cursorIgnored, detail.LibraryMain, detail.LibraryIgnored))
 }
 
 func (p *workspaceProvider) schemaRefusal(cause string) error {
-	return fmt.Errorf("%w: storage binding %q uses the linked beads library (schema v%d); %s. Move the binding to the bd provider or use gc >= 1.6",
-		ErrWorkspaceSchemaUnsupported, p.spec.Name, beads.SchemaCursorMain, cause)
+	return fmt.Errorf("%w: storage binding %q uses the linked beads library (schema v%d); %s. %s",
+		ErrWorkspaceSchemaUnsupported, p.spec.Name, beads.SchemaCursorMain, cause, workspaceRecoveryAdvice)
 }
 
 // standDownRefusal is the error every operation on this binding's engine
