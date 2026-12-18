@@ -25,6 +25,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/orders"
 	"github.com/gastownhall/gascity/internal/rollout/gate"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -4318,6 +4319,116 @@ func TestControlDispatcherOnlyConfig_IncludesRigScopedDispatchers(t *testing.T) 
 	}
 	if filtered.Agents[1].QualifiedName() != "gascity/control-dispatcher" {
 		t.Fatalf("filtered rig dispatcher = %q, want gascity/control-dispatcher", filtered.Agents[1].QualifiedName())
+	}
+}
+
+func canonicalPoolRuntime(t *testing.T, cfg *config.City, store beads.Store) (*CityRuntime, *runtime.Fake, *mail.Fake) {
+	t.Helper()
+	dir, sp, mailbox := t.TempDir(), runtime.NewFake(), mail.NewFake()
+	cr := &CityRuntime{
+		cityPath: dir, cityName: cfg.Workspace.Name, cfg: cfg, sp: sp,
+		dops: newDrainOps(sp), rec: events.Discard, sessionDrains: newDrainTracker(),
+		stdout: io.Discard, stderr: io.Discard,
+		buildFnWithSessionBeads: supervisorBuildAgentsFnWithSessionBeads(dir, cfg.Workspace.Name, io.Discard),
+	}
+	cr.setControllerState(&controllerState{
+		cfg: cfg, sp: sp, cityBeadStore: store, eventProv: events.NewFake(),
+		cityName: cfg.Workspace.Name, cityPath: dir, cityMailProv: mailbox,
+	})
+	return cr, sp, mailbox
+}
+
+func TestCanonicalPoolRoutedDispatcherBound(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Session:   config.SessionConfig{Provider: "fake", ParkAlertTo: "operator"},
+		Rigs:      []config.Rig{{Name: "fixture", Path: t.TempDir()}},
+		Agents: []config.Agent{{
+			Name: config.ControlDispatcherAgentName, BindingName: "core", Dir: "fixture",
+			StartCommand:      config.ControlDispatcherStartCommandFor("{{.Agent}}"),
+			MaxActiveSessions: intPtr(1),
+		}},
+	}
+	store, rig := beads.NewMemStore(), beads.NewMemStore()
+	const name = "s-dispatch"
+	if _, err := rig.Create(beads.Bead{
+		Title: "waiting", Type: "task", Status: "open",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:         beadmeta.KindWorkflowFinalize,
+			beadmeta.RoutedToMetadataKey:     "fixture/core.control-dispatcher",
+			beadmeta.RootStoreRefMetadataKey: "rig:fixture",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cr, sp, mailbox := canonicalPoolRuntime(t, cfg, store)
+	cr.cs.beadStores = map[string]beads.Store{"fixture": rig}
+	var log bytes.Buffer
+	cr.stderr = &log
+	cr.buildFnWithSessionBeads = supervisorBuildAgentsFnWithSessionBeads(cr.cityPath, cr.cityName, &log)
+	// Each replacement has the same canonical name. The unclaimed ticket
+	// must carry its budget across holders and into the main builder.
+	for tick := 1; tick <= 4; tick++ {
+		holder := seedCanonicalPoolHolder(t, store, cfg.Agents[0].QualifiedName(), "asleep", "drained", "")
+		if err := store.SetMetadata(holder.ID, "session_name", name); err != nil {
+			t.Fatal(err)
+		}
+		cr.controlDispatcherTick(t.Context())
+		if !cr.waitForAsyncStarts() {
+			t.Fatal("dispatcher starts did not settle")
+		}
+		if got := sp.CountCalls("Start", name); got != min(tick, 3) {
+			t.Fatalf("dispatcher tick %d: got %d starts, want %d: %s", tick, got, min(tick, 3), log.String())
+		}
+		if tick <= 3 {
+			if err := sp.Stop(name); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(holder.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if msgs, err := mailbox.Inbox("operator"); err != nil || len(msgs) != 1 {
+		t.Fatalf("dispatcher sent %d alerts, want 1 (err %v)", len(msgs), err)
+	}
+	if ds := cr.buildDesiredState(cr.loadSessionBeadSnapshot(), nil); ds.State[name].routedPoolWakeID != "" {
+		t.Fatal("main builder did not share the dispatcher's exhausted start budget")
+	}
+}
+
+func TestCanonicalPoolRoutedControllerGuards(t *testing.T) {
+	// Sync can project the selected template back onto the row before
+	// ComputeAwakeSet runs. Check the original holder through the whole tick.
+	for _, tc := range []struct {
+		name, key, value string
+		wantStarts       int
+	}{
+		{"eligible", "", "", 1},
+		{"dependency only", "dependency_only", "true", 0},
+		{"bare identity", sessionpkg.NamedSessionIdentityMetadata, "named", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, store, holder := canonicalPoolFixture(t, "asleep", "drained", "")
+			if tc.key != "" {
+				if err := store.SetMetadata(holder.ID, tc.key, tc.value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
+			cr, sp, _ := canonicalPoolRuntime(t, cfg, store)
+			var dirty atomic.Bool
+			lastProvider := ""
+			running := make(map[string]bool)
+			cr.tick(t.Context(), &dirty, &lastProvider, cr.cityPath, &running, "poke")
+			if !cr.waitForAsyncStarts() {
+				t.Fatal("controller starts did not settle")
+			}
+			if got := sp.CountCalls("Start", holder.Metadata["session_name"]); got != tc.wantStarts {
+				t.Fatalf("first tick started original holder %d times, want %d", got, tc.wantStarts)
+			}
+		})
 	}
 }
 
