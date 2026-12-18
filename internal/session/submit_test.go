@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -2104,4 +2106,95 @@ func TestRespondReportsUnavailableActionAsMismatch(t *testing.T) {
 	if !errors.Is(err, ErrInteractionMismatch) {
 		t.Fatalf("Respond error = %v, want ErrInteractionMismatch", err)
 	}
+}
+
+// sessionSubmitPollerReapLimit is the safety deadline for the starter's
+// background waiter to reap an exited poller. Reaping normally takes
+// microseconds.
+const sessionSubmitPollerReapLimit = 10 * time.Second
+
+// useSessionSubmitPollerStubForTest points ensureSessionSubmitPoller at a
+// shell script with the given body, so the test controls when the "poller"
+// exits.
+func useSessionSubmitPollerStubForTest(t *testing.T, body string) {
+	t.Helper()
+	stub := filepath.Join(t.TempDir(), "submit-poller-stub")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatalf("WriteFile(stub): %v", err)
+	}
+	orig := sessionSubmitPollerExecutable
+	sessionSubmitPollerExecutable = func() (string, error) { return stub, nil }
+	t.Cleanup(func() { sessionSubmitPollerExecutable = orig })
+}
+
+func readSessionSubmitPollerPIDForTest(t *testing.T, pidPath string) int {
+	t.Helper()
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", pidPath, err)
+	}
+	var pid int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); err != nil || pid <= 1 {
+		t.Fatalf("pid file %s holds %q, want a pid", pidPath, data)
+	}
+	return pid
+}
+
+// TestEnsureSessionSubmitPollerReapsPollerThatExitsAfterCallerReturns pins
+// gf-x76j: the session manager runs inside the supervisor (API submit,
+// controller-deferred messages, restart delivery), so a poller it starts and
+// never waits on stays a zombie under the supervisor once it exits.
+func TestEnsureSessionSubmitPollerReapsPollerThatExitsAfterCallerReturns(t *testing.T) {
+	useSessionSubmitPollerStubForTest(t, "exit 0\n")
+	cityPath := t.TempDir()
+
+	if err := ensureSessionSubmitPoller(cityPath, "agent", "s-test"); err != nil {
+		t.Fatalf("ensureSessionSubmitPoller: %v", err)
+	}
+	pid := readSessionSubmitPollerPIDForTest(t, sessionSubmitPollerPIDPath(cityPath, "s-test", "agent"))
+
+	processgrouptest.RequireReaped(t, pid, sessionSubmitPollerReapLimit)
+}
+
+func TestEnsureSessionSubmitPollerReapsPollerKilledAfterPIDWriteFails(t *testing.T) {
+	useSessionSubmitPollerStubForTest(t, "exec sleep 60\n")
+	cityPath := t.TempDir()
+	// A non-empty directory where the pid file belongs makes the atomic
+	// rename fail after the poller has started, so ensureSessionSubmitPoller
+	// kills the poller it can no longer track.
+	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "agent")
+	if err := os.MkdirAll(pidPath, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", pidPath, err)
+	}
+	if err := os.WriteFile(filepath.Join(pidPath, "occupied"), nil, 0o644); err != nil {
+		t.Fatalf("WriteFile(occupied): %v", err)
+	}
+	baseline, err := processgrouptest.ZombieChildren()
+	if err != nil {
+		t.Fatalf("ZombieChildren: %v", err)
+	}
+
+	if err := ensureSessionSubmitPoller(cityPath, "agent", "s-test"); err == nil {
+		t.Fatal("ensureSessionSubmitPoller with an unwritable pid file error = nil, want write error")
+	}
+
+	processgrouptest.RequireNoNewZombieChildren(t, baseline, sessionSubmitPollerReapLimit)
+}
+
+func TestEnsureSessionSubmitPollerLeavesRunningPollerRunning(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "ready")
+	useSessionSubmitPollerStubForTest(t, ": > '"+ready+"'\nexec sleep 60\n")
+	cityPath := t.TempDir()
+
+	if err := ensureSessionSubmitPoller(cityPath, "agent", "s-test"); err != nil {
+		t.Fatalf("ensureSessionSubmitPoller: %v", err)
+	}
+	pid := readSessionSubmitPollerPIDForTest(t, sessionSubmitPollerPIDPath(cityPath, "s-test", "agent"))
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		processgrouptest.RequireReaped(t, pid, sessionSubmitPollerReapLimit)
+	})
+	processgrouptest.WaitForFile(t, ready, sessionSubmitPollerReapLimit)
+
+	processgrouptest.RequireRunning(t, pid)
 }

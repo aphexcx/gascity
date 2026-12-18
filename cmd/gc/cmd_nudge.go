@@ -31,6 +31,7 @@ import (
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/tmux"
 	"github.com/gastownhall/gascity/internal/session"
@@ -2759,13 +2760,17 @@ func terminalizeBlockedQueuedNudges(cityPath string, blocked map[string][]queued
 	return nil
 }
 
+// nudgePollerExecutable resolves the binary ensureNudgePoller runs as the
+// `gc nudge poll` sidecar. Tests point it at a stub.
+var nudgePollerExecutable = os.Executable
+
 func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 	pidPath := nudgePollerPIDPath(cityPath, sessionName, agentName)
 	return withNudgePollerPIDLock(pidPath, func() error {
 		if running, _ := existingPollerPID(pidPath, cityPath, sessionName, agentName); running {
 			return nil
 		}
-		exe, err := os.Executable()
+		exe, err := nudgePollerExecutable()
 		if err != nil {
 			return err
 		}
@@ -2775,15 +2780,17 @@ func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 		cmd.Stderr = io.Discard
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		disableProductMetricsForChild(cmd)
-		if err := cmd.Start(); err != nil {
+		// The poller outlives this call. StartDetached still waits on it, so a
+		// long-running caller (the supervisor's mail notify) reaps it when it
+		// exits instead of keeping it as a zombie.
+		if err := processgroup.StartDetached(cmd); err != nil {
 			return err
 		}
 		if err := writeNudgePollerPID(pidPath, cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Process.Release()
 			return err
 		}
-		return cmd.Process.Release()
+		return nil
 	})
 }
 

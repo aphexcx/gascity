@@ -27,6 +27,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 // client runs `herdr` CLI verbs against a named herdr session and decodes the
@@ -983,10 +985,11 @@ func (c *client) startServer() error {
 	// stranded ephemeral pool spawns in $HOME (unprimed, re-prompted for trust).
 	// Empty cityRoot (city-less construction) leaves cwd inherited, as before.
 	cmd.Dir = c.cityRoot
-	if err := cmd.Start(); err != nil {
+	// herdr owns the daemon's lifetime; StartDetached only waits on it so the
+	// controller reaps it when it exits instead of keeping it as a zombie.
+	if err := processgroup.StartDetached(cmd); err != nil {
 		return fmt.Errorf("herdr server start: %w", err)
 	}
-	_ = cmd.Process.Release() // detach; herdr owns the daemon lifetime
 	for i := 0; i < 40; i++ {
 		if c.serverAlive() {
 			return nil
