@@ -62,23 +62,26 @@ func assertBackendRefusal(t *testing.T, store beads.Store, closer interface{ Clo
 	if strings.Contains(msg, "\n") {
 		t.Fatalf("refusal spans lines: %q", msg)
 	}
-	for _, want := range append([]string{`storage binding "infra"`, "Move the binding to the bd provider"}, wantInMsg...) {
+	for _, want := range append([]string{`storage binding "infra"`, workspaceRecoveryAdvice}, wantInMsg...) {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("refusal %q does not contain %q", msg, want)
 		}
 	}
+	assertNoUnavailableProviderAdvice(t, err)
 }
 
 // Gate finding 2 on the workspace path, and the ruling's refusal: a city
 // served from an embedded workspace an earlier gc made (schema 73/29), gc
-// replaced alone, bd 1.3.1 kept, no consent set. The library would refuse or
-// migrate it, and a mixed-lane workspace it would migrate with no consent at
-// all (gate finding 1), so the binding is refused before any open, in one line
-// that names the binding, the workspace, the mode and the library's schema,
-// and nothing in the workspace changes.
+// replaced, no consent set. The library would refuse or migrate it, and a
+// mixed-lane workspace it would migrate with no consent at all (gate finding
+// 1), so the binding is refused before any open, in one line that names the
+// binding, the workspace, the mode and the library's schema, and nothing in
+// the workspace changes. The bd beside it is the library's own series: with
+// the earlier bd 1.3.1 kept, the older-series refusal comes first
+// (TestOpenEngineKeepsTheExistingRefusalsAheadOfTheBackendGate).
 func TestOpenEngineRefusesAnEmbeddedWorkspaceBeforeTheLibraryOpensIt(t *testing.T) {
 	forbidLibraryOpens(t)
-	stubWorkspaceGate(t, func() (string, error) { return "bd version 1.3.1 (43ba1e2eb: 43ba1e2ebfb3)", nil }, func() error { return nil })
+	stubWorkspaceGate(t, func() (string, error) { return "bd version " + beadstest.LinkedSeriesBDVersion(), nil }, func() error { return nil })
 	city, provider, spec := cityWithProvider(t)
 	root := workspaceWithConfig(t, city, "{}\n")
 	classes, err := workspaceClasses()
@@ -150,14 +153,13 @@ func TestOpenEngineRefusesAWorkspaceOnAnotherBackend(t *testing.T) {
 }
 
 // A hosted binding is admitted only when the library would open it as a
-// gateway: server mode, and no fixed server user (the library then connects
-// as that user, not as the gateway identity, and migrates).
+// gateway, which is whenever it opens it in server mode: a configuration it
+// opens in embedded mode is refused.
 func TestOpenEngineRefusesAHostedBindingTheLibraryWouldNotOpenAsAGateway(t *testing.T) {
 	for _, tc := range []struct {
 		name, config, want string
 	}{
 		{name: "embedded", config: "{}\n", want: "it is a hosted binding, but its configuration"},
-		{name: "fixed server user", config: `{"backend":"dolt","dolt_mode":"server","dolt_server_user":"root"}`, want: `fixes dolt_server_user "root"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forbidLibraryOpens(t)
@@ -200,7 +202,7 @@ func TestOpenEngineRefusesWhenBdIsAnOlderSeries(t *testing.T) {
 	if store != nil || closer != nil {
 		t.Fatal("a refused workspace returned a store or closer")
 	}
-	assertWorkspaceSchemaRefusal(t, err, "bd "+strings.TrimSuffix(older, ".0")+".x on PATH is an older release series")
+	assertWorkspaceSchemaRefusal(t, err, "bd on PATH is bd "+strings.TrimSuffix(older, ".0")+".x, an older release series")
 	if *opened {
 		t.Fatal("the library was opened beside an older-series bd")
 	}

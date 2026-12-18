@@ -23,6 +23,7 @@ go_test(
     name = "beadsworkspace_test",
     srcs = [
         "engine_backend_gate_test.go",
+        "engine_followup_gate_test.go",
         "engine_schema_gate_test.go",
         "provider_test.go",
         "testenv_import_test.go",
