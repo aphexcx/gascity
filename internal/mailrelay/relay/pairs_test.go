@@ -1116,13 +1116,21 @@ func TestAllowedPairsListMatchesThePinScan(t *testing.T) {
 	// only in its answer to Open, passes on no pair the list stopped naming
 	// during that read, nor on one it named only after the answer. A pair
 	// named only after the answer is held, and opens on the next reload,
-	// which reads it listed before and after its reads of the keys.
+	// which reads it listed before and after its reads of the keys. A list
+	// spoiled during that read opens nothing, and Open's pair line reports
+	// the bad copy it read last. Beta holds its registry key throughout, so
+	// each refusal is the pair's 403, never a sign-in 401.
 	for _, order := range []struct {
 		name, start, change    string
 		answerFirst, opensNext bool
+		openLine               string // Open's one pair line, when the case checks it
 	}{
 		{name: "list emptied, then beta registered, during Open's registry read", start: "alpha beta\n"},
 		{name: "beta registered, then the pair listed, during Open's registry read", change: "alpha beta\n", answerFirst: true, opensNext: true},
+		{
+			name: "list spoiled, then beta registered, during Open's registry read", start: "alpha beta\n", change: "invalid\n",
+			openLine: `allowed pairs copy bad kept=0 reason="line 1: want two city ids"`,
+		},
 	} {
 		for _, own := range []bool{false, true} {
 			where := "default list"
@@ -1156,12 +1164,20 @@ func TestAllowedPairsListMatchesThePinScan(t *testing.T) {
 				if n := reg.total(); n != 1 {
 					t.Fatalf("Open made %d registry requests, want 1", n)
 				}
+				if order.openLine != "" {
+					pairLinesAre(t, f.logFrom(0), order.openLine)
+				}
+				forbidden := func(when string) {
+					t.Helper()
+					f.call("beta", "POST", "envelopes", f.letter("beta", "alpha", when), 403)
+					f.call("beta", "GET", "keys/alpha", nil, 403)
+				}
 				reg.reply(200, answer)
 				f.call("alpha", "PUT", "key", f.statement("alpha", "alpha", 1), 204)
-				refused(f, "after Open")
+				forbidden("after Open")
 				tick(t, f.server, 1)
 				if !order.opensNext {
-					refused(f, "after a reload")
+					forbidden("after a reload")
 					return
 				}
 				f.call("beta", "POST", "envelopes", f.letter("beta", "alpha", "after a reload"), 204)
