@@ -797,11 +797,12 @@ func TestControllerStandDownCheckerReadsNativeScopesOverTheirOwnHandles(t *testi
 		return store
 	}
 	aheadMain, aheadIgnored := aheadSchemaCursors()
-	heldAhead, heldCurrent, heldIgnoredAhead := open("rig-ahead", aheadMain, 26), open("rig-current", 66, 26), open("rig-ignored", 66, aheadIgnored)
-	bindingAhead, bindingCurrent, bindingIgnoredAhead := open("ahead", aheadMain, aheadIgnored), open("current", 66, 26), open("ignored", 66, aheadIgnored)
+	libMain, libIgnored := librarySchemaCursors()
+	heldAhead, heldCurrent, heldIgnoredAhead := open("rig-ahead", aheadMain, libIgnored), open("rig-current", libMain, libIgnored), open("rig-ignored", libMain, aheadIgnored)
+	bindingAhead, bindingCurrent, bindingIgnoredAhead := open("ahead", aheadMain, aheadIgnored), open("current", libMain, libIgnored), open("ignored", libMain, aheadIgnored)
 	probes := 0
 	preflight := contract.PreflightChecker{
-		DatabaseSchemaCursors: func(string) (int, int, bool, error) { probes++; return 66, 26, true, nil },
+		DatabaseSchemaCursors: func(string) (int, int, bool, error) { probes++; return int(libMain), int(libIgnored), true, nil },
 		SchemaCeilingMain:     beads.SchemaCursorMain,
 		SchemaCeilingIgnored:  beads.SchemaCursorIgnored,
 	}
@@ -884,7 +885,7 @@ func TestControllerStateNativeStandDownReadsAHeldStoreOverItsOwnHandle(t *testin
 	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n\n[beads]\nprovider = \"file\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cursors := &liveCursors{main: 66, ignored: 26}
+	cursors := liveCursorsAtLibrary()
 	nativeCity := beads.NewNativeDoltStoreForScopeForTest(cityDir, newLiveCursorStorage(t, cursors))
 	t.Cleanup(func() { _ = nativeCity.CloseStore() })
 
@@ -1417,7 +1418,7 @@ type serveBindingFixture struct {
 
 func newServeBindingFixture(t *testing.T, cityPath string, busy func(list int) bool) *serveBindingFixture {
 	t.Helper()
-	f := &serveBindingFixture{cursors: &liveCursors{main: 66, ignored: 26}}
+	f := &serveBindingFixture{cursors: liveCursorsAtLibrary()}
 	f.engine = beads.NewNativeDoltStoreForScopeForTest(filepath.Join(t.TempDir(), "infra"), newLiveCursorStorage(t, f.cursors), testBindingRefusal)
 	t.Cleanup(func() { _ = f.engine.CloseStore() })
 	seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(f.engine).withCLIEmission(cityPath))
@@ -1619,7 +1620,8 @@ func TestServeStandDownGuardOpensNoBindingOfItsOwn(t *testing.T) {
 		t.Fatalf("the guard created %d memo slot(s); it must only inspect routes the process resolved", entries)
 	}
 
-	engine := beads.NewNativeDoltStoreForScopeForTest(filepath.Join(t.TempDir(), "infra"), newCursorStorage(t, 66, 26), testBindingRefusal)
+	libMain, libIgnored := librarySchemaCursors()
+	engine := beads.NewNativeDoltStoreForScopeForTest(filepath.Join(t.TempDir(), "infra"), newCursorStorage(t, libMain, libIgnored), testBindingRefusal)
 	t.Cleanup(func() { _ = engine.CloseStore() })
 	entry := cliStorageRoutesEntryFor(filepath.Clean(cityPath))
 	if got := heldCLIStorageRoutes(cityPath); got != nil {
@@ -1687,7 +1689,7 @@ func newNudgePollFixture(t *testing.T, due bool) *nudgePollFixture {
 	resetCLIStorageRoutes(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
-	f := &nudgePollFixture{cityDir: t.TempDir(), cursors: &liveCursors{main: 66, ignored: 26}}
+	f := &nudgePollFixture{cityDir: t.TempDir(), cursors: liveCursorsAtLibrary()}
 	writeNamedSessionCityTOML(t, f.cityDir)
 	t.Setenv("GC_CITY", f.cityDir)
 	store, err := openCityStoreAt(f.cityDir)
@@ -1818,7 +1820,8 @@ func TestCmdNudgePollStandsDownAWorkStoreMigratedMidRun(t *testing.T) {
 	f.deliver = func(attempt int) bool {
 		if attempt == 1 {
 			aheadMain, _ := aheadSchemaCursors()
-			f.cursors.set(aheadMain, 26) // bd migrate schema moves the main lane; the nudge stays due
+			_, libIgnored := librarySchemaCursors()
+			f.cursors.set(aheadMain, libIgnored) // bd migrate schema moves the main lane; the nudge stays due
 			return false
 		}
 		f.drainQueue(t)
@@ -1922,7 +1925,7 @@ func TestCmdNudgePollChecksNothingOnIdleTicks(t *testing.T) {
 // would hand back the same memoized engine.
 func TestPollStandDownGuardFencesARelocatedBindingWithoutReopening(t *testing.T) {
 	cityPath := t.TempDir()
-	cursors := &liveCursors{main: 66, ignored: 26}
+	cursors := liveCursorsAtLibrary()
 	engine := beads.NewNativeDoltStoreForScopeForTest(filepath.Join(t.TempDir(), "infra"), newLiveCursorStorage(t, cursors), testBindingRefusal)
 	t.Cleanup(func() { _ = engine.CloseStore() })
 	seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(engine).withCLIEmission(cityPath))
@@ -1950,10 +1953,11 @@ func TestPollStandDownGuardFencesARelocatedBindingWithoutReopening(t *testing.T)
 		t.Fatal("an engine at the library's schema stood down")
 	}
 	_, aheadIgnored := aheadSchemaCursors()
-	cursors.set(66, aheadIgnored) // a newer bd peer migrated the binding's ignored lane
+	libMain, _ := librarySchemaCursors()
+	cursors.set(libMain, aheadIgnored) // a newer bd peer migrated the binding's ignored lane
 	guard.tick()
 	if !beads.NativeDoltStoreStoodDown(engine) {
-		t.Fatal("the binding engine kept serving natively over a store whose ignored lane is at v31")
+		t.Fatal("the binding engine kept serving natively over a store whose ignored lane is ahead of the library")
 	}
 	if _, err := stores.nudges.Create(beads.Bead{Title: "x", Type: nudgeBeadType}); !errors.Is(err, errTestBindingRefusal) {
 		t.Fatalf("a nudge write through the fenced engine = %v, want the binding's refusal", err)
