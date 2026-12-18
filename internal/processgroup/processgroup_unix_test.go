@@ -3,6 +3,7 @@
 package processgroup
 
 import (
+	"errors"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -11,6 +12,35 @@ import (
 
 	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
 )
+
+func TestFinishDetachedStartOrdersRegistrationBeforeWait(t *testing.T) {
+	writeErr := errors.New("write pid")
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"registered", nil, "register wait"},
+		{"failed", writeErr, "register kill wait"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			err := finishDetachedStart(42, func(pid int) error {
+				if pid != 42 {
+					t.Fatalf("register pid = %d, want 42", pid)
+				}
+				calls = append(calls, "register")
+				return tc.err
+			}, func() error {
+				calls = append(calls, "kill")
+				return nil
+			}, func() { calls = append(calls, "wait") })
+			if !errors.Is(err, tc.err) || strings.Join(calls, " ") != tc.want {
+				t.Fatalf("got %v, %v, want %s, %v", calls, err, tc.want, tc.err)
+			}
+		})
+	}
+}
 
 func TestTerminateEscalatesToSIGKILL(t *testing.T) {
 	killed := false

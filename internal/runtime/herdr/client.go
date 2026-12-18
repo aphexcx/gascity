@@ -987,7 +987,7 @@ func (c *client) startServer() error {
 	cmd.Dir = c.cityRoot
 	// herdr owns the daemon's lifetime; StartDetached only waits on it so the
 	// controller reaps it when it exits instead of keeping it as a zombie.
-	if err := processgroup.StartDetached(cmd); err != nil {
+	if err := processgroup.StartDetached(cmd, nil); err != nil {
 		return fmt.Errorf("herdr server start: %w", err)
 	}
 	for i := 0; i < 40; i++ {

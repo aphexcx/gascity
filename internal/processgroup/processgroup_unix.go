@@ -61,14 +61,28 @@ func StartCommandInNewGroup(cmd *exec.Cmd) {
 // In a short-lived command the goroutine ends with the process and the child
 // passes to init, as before.
 //
-// The caller may read cmd.Process.Pid and call cmd.Process.Kill; the
-// goroutine reaps a killed child too. The caller must not call cmd.Wait
-// itself. The child's exit status is discarded, as Release discarded it.
-func StartDetached(cmd *exec.Cmd) error {
+// If register is non-nil it records the child's PID. A registration error
+// kills the child and is returned to the caller. The caller must not wait
+// on or signal the child after StartDetached returns. Exit status is discarded.
+func StartDetached(cmd *exec.Cmd, register func(int) error) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	go func() { _ = cmd.Wait() }()
+	return finishDetachedStart(cmd.Process.Pid, register, cmd.Process.Kill, func() {
+		go func() { _ = cmd.Wait() }()
+	})
+}
+
+func finishDetachedStart(pid int, register func(int) error, kill func() error, startWait func()) error {
+	// Until Wait can reap the child, even an immediate exit pins its PID.
+	// On Darwin, Kill racing Wait could otherwise signal a reused PID.
+	defer startWait()
+	if register == nil {
+		return nil
+	}
+	if err := register(pid); err != nil {
+		return killDirect(kill, err)
+	}
 	return nil
 }
 
@@ -101,12 +115,12 @@ func TerminateCommand(cmd *exec.Cmd, knownPGID int, timeout time.Duration, opts 
 			if errors.Is(err, syscall.ESRCH) {
 				return nil
 			}
-			return killDirect(cmd.Process, fmt.Errorf("resolve process group for pid %d: %w", cmd.Process.Pid, err))
+			return killDirect(cmd.Process.Kill, fmt.Errorf("resolve process group for pid %d: %w", cmd.Process.Pid, err))
 		}
 		pgid = resolved
 	}
 	if err := Terminate(pgid, timeout, opts); err != nil {
-		return killDirect(cmd.Process, fmt.Errorf("terminate process group %d: %w", pgid, err))
+		return killDirect(cmd.Process.Kill, fmt.Errorf("terminate process group %d: %w", pgid, err))
 	}
 	return nil
 }
@@ -132,8 +146,8 @@ func alive(pgid int, opts Options) bool {
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
-func killDirect(process *os.Process, cause error) error {
-	if err := process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+func killDirect(kill func() error, cause error) error {
+	if err := kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		if cause != nil {
 			return fmt.Errorf("%w; direct kill failed: %w", cause, err)
 		}

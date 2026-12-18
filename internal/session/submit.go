@@ -732,6 +732,10 @@ var (
 )
 
 func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
+	return ensureSessionSubmitPollerWithPIDWriter(cityPath, agentName, sessionName, writeSessionSubmitPollerPID)
+}
+
+func ensureSessionSubmitPollerWithPIDWriter(cityPath, agentName, sessionName string, writePID func(string, int) error) error {
 	pidPath := sessionSubmitPollerPIDPath(cityPath, sessionName, agentName)
 	return withSessionSubmitPollerPIDLock(pidPath, func() error {
 		if running, _ := existingSessionSubmitPollerPID(pidPath, cityPath, sessionName, agentName); running {
@@ -754,17 +758,9 @@ func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		// The poller outlives this call. StartDetached still waits on it, so a
-		// long-running caller (the supervisor's session manager) reaps it when
-		// it exits instead of keeping it as a zombie.
-		if err := processgroup.StartDetached(cmd); err != nil {
-			return err
-		}
-		if err := writeSessionSubmitPollerPID(pidPath, cmd.Process.Pid); err != nil {
-			_ = cmd.Process.Kill()
-			return err
-		}
-		return nil
+		return processgroup.StartDetached(cmd, func(pid int) error {
+			return writePID(pidPath, pid)
+		})
 	})
 }
 

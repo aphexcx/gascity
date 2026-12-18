@@ -1,4 +1,4 @@
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "processgrouptest",
@@ -8,6 +8,16 @@ go_library(
     ],
     importpath = "github.com/gastownhall/gascity/internal/processgroup/processgrouptest",
     visibility = ["//:__subpackages__"],
+)
+
+go_test(
+    name = "processgrouptest_test",
+    srcs = [
+        "pidexit_unix_test.go",
+        "testenv_import_test.go",
+    ],
+    embed = [":processgrouptest"],
+    deps = ["//internal/testenv"],
 )
 
 # --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
