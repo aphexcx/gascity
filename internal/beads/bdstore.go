@@ -2630,8 +2630,16 @@ func isBdAmbiguousWriteError(err error) bool {
 }
 
 // Ping verifies the bd binary is accessible by running a no-op command.
+//
+// It runs under bd's strict --readonly, the one mode in which bd changes
+// nothing: a bd 1.3.2 or later runs its upgrade maintenance (version tracking,
+// and auto-migration on a version bump, which opens a writable store) for
+// every other command, classified reads included, so a plain `bd list` from a
+// newly installed bd 1.4 could migrate a store's clone-local lane without
+// consent. A diagnostic read (gc doctor's beads-store row, which is often the
+// first database command on a host) must leave the store as it found it.
 func (s *BdStore) Ping() error {
-	_, err := s.runner(s.dir, "bd", "list", "--json", "--limit", "0")
+	_, err := s.runner(s.dir, "bd", "--readonly", "list", "--json", "--limit", "0")
 	if err != nil {
 		return fmt.Errorf("bd store ping: %w", err)
 	}
