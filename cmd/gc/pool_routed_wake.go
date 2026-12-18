@@ -19,9 +19,9 @@ type poolRoute struct {
 	work     storeScopedBeadKey
 }
 
-// Alert on the third consecutive name collision. Allow three cold runtime
-// starts per unclaimed route, even across replacement holders. Selecting
-// a holder that cannot start this tick costs nothing.
+// Alert on the third consecutive name collision or when refusing another
+// cold start after three unclaimed starts, even across replacement holders.
+// Selecting a holder that cannot start this tick costs nothing.
 const poolSlotRetryLimit = 3
 
 type poolSlotRetry struct {
@@ -165,7 +165,10 @@ func (bp *agentBuildParams) routedPoolSleeper(a *config.Agent, now time.Time, us
 		return session.Info{}, false
 	}
 	info, ok := bp.sessionBeads.FindInfoByID(holder.ID)
+	// Check the original row before sync projects the selected template's
+	// identity and dependency flags onto it.
 	if !ok || !isPoolManagedSessionInfo(info) || !routedPoolSleepFreeable(info) ||
+		info.DependencyOnly || strings.TrimSpace(info.ConfiguredNamedIdentity) != "" ||
 		strings.TrimSpace(info.SessionNameMetadata) == "" || info.SleepIntent != "" ||
 		info.WaitHold != "" || metadataTimeInFuture(info.HeldUntil, now) || metadataTimeInFuture(info.QuarantinedUntil, now) ||
 		staleNonExpandingPoolSessionBeadInfo(a, info) || !poolSessionReusable(bp, a, template, info, used, true) {

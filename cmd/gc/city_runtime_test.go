@@ -4321,6 +4321,50 @@ func TestControlDispatcherOnlyConfig_IncludesRigScopedDispatchers(t *testing.T) 
 	}
 }
 
+func TestCanonicalPoolRoutedControllerGuards(t *testing.T) {
+	// Sync can project the selected template back onto the row before
+	// ComputeAwakeSet runs. Check the original holder through the whole tick.
+	for _, tc := range []struct {
+		name, key, value string
+		wantStarts       int
+	}{
+		{"eligible", "", "", 1},
+		{"dependency only", "dependency_only", "true", 0},
+		{"bare identity", sessionpkg.NamedSessionIdentityMetadata, "named", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, store, holder := canonicalPoolFixture(t, "asleep", "drained", "")
+			if tc.key != "" {
+				if err := store.SetMetadata(holder.ID, tc.key, tc.value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
+			dir, sp := t.TempDir(), runtime.NewFake()
+			cr := &CityRuntime{
+				cityPath: dir, cityName: cfg.Workspace.Name, cfg: cfg, sp: sp,
+				dops: newDrainOps(sp), rec: events.Discard, sessionDrains: newDrainTracker(),
+				stdout: io.Discard, stderr: io.Discard,
+				buildFnWithSessionBeads: supervisorBuildAgentsFnWithSessionBeads(dir, cfg.Workspace.Name, io.Discard),
+			}
+			cr.setControllerState(&controllerState{
+				cfg: cfg, sp: sp, cityBeadStore: store, eventProv: events.NewFake(),
+				cityName: cfg.Workspace.Name, cityPath: dir,
+			})
+			var dirty atomic.Bool
+			lastProvider := ""
+			running := make(map[string]bool)
+			cr.tick(t.Context(), &dirty, &lastProvider, dir, &running, "poke")
+			if !cr.waitForAsyncStarts() {
+				t.Fatal("controller starts did not settle")
+			}
+			if got := sp.CountCalls("Start", holder.Metadata["session_name"]); got != tc.wantStarts {
+				t.Fatalf("first tick started original holder %d times, want %d", got, tc.wantStarts)
+			}
+		})
+	}
+}
+
 func TestControlDispatcherTickRepairsRigRouteAndRestartsRuntimeMissingDispatcher(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv(fsPressureThresholdEnv, "100")
