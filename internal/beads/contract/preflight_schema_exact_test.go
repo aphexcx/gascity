@@ -2,6 +2,7 @@ package contract
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -185,5 +186,63 @@ func TestPreflightNeverAdmitsANativeOpenOnADeferredSchema(t *testing.T) {
 	}
 	if result.NativeStoreEligible || result.NativeEligibleViaIdentityFallback {
 		t.Fatalf("the unreachable-context promotion admitted a deferred schema (verdict %s)", result.Verdict)
+	}
+}
+
+// Round-2 finding 7 at the preflight: a schema_compat FAIL says which way the
+// store is off, so the stand-down that records it can keep the direction.
+func TestSchemaCheckBehindNamesOnlyAStoreBehindTheLibrary(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		main, ignored int
+		behind        bool
+	}{
+		{name: "pulled main (ignored lane behind)", main: forkLibraryMain, ignored: 29, behind: true},
+		{name: "bd 1.3.1 store", main: 73, ignored: 29, behind: true},
+		{name: "ignored lane ahead", main: forkLibraryMain, ignored: forkLibraryIgnored + 1},
+		{name: "main ahead, ignored behind", main: forkLibraryMain + 1, ignored: 29},
+		{name: "at the library's schema", main: forkLibraryMain, ignored: forkLibraryIgnored},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := forkLibraryChecker(forkBD14Version, cursorsAt(tc.main, tc.ignored)).CheckSchemaCompat("/city")
+			if got := SchemaCheckBehind(result); got != tc.behind {
+				t.Fatalf("SchemaCheckBehind(%+v) = %v, want %v", result, got, tc.behind)
+			}
+		})
+	}
+}
+
+// Round-2 finding 5 at the preflight: an external endpoint whose root probe
+// is denied, so neither identity nor cursors can be read. A gateway open of
+// it is admitted (it migrates nothing; its opener verifies the cursors over
+// the gateway connection), and the admission is a deferral, never an outright
+// proof: it cannot restore a stood-down scope or carry the G1 exception. Any
+// other open stays on the bd CLI as the deliberate fallback it is.
+func TestPreflightAdmitsOnlyAGatewayOpenOfAnUnreadableExternalEndpoint(t *testing.T) {
+	denied := errors.New("Error 1045 (28000): Access denied for user 'root'")
+	for _, gateway := range []bool{true, false} {
+		t.Run(fmt.Sprintf("gateway=%v", gateway), func(t *testing.T) {
+			checker := forkLibraryChecker(forkBD14Version, func(string) (int, int, bool, error) { return 0, 0, false, denied })
+			checker.DatabaseProjectID = func(string) (string, bool, error) { return "", false, denied }
+			checker.DeferIdentityToNativeOpen = func(string) bool { return true }
+			checker.NativeOpenIsGateway = func(string) bool { return gateway }
+			result, err := checker.Check("/city")
+			if err != nil {
+				t.Fatalf("Check() error = %v", err)
+			}
+			schema := findPreflightCheck(t, result, PreflightCheckSchemaCompat)
+			if gateway {
+				assertCheckState(t, result, PreflightCheckSchemaCompat, PreflightCheckPass)
+				assertPreflightVerdict(t, result, PreflightVerdictEligible, true)
+				if !SchemaCheckDeferred(schema) || SchemaCheckDeferredToBdCLI(schema) {
+					t.Fatalf("gateway admission %+v must be a deferral, not a proof and not the bd CLI fallback", schema)
+				}
+				return
+			}
+			assertCheckState(t, result, PreflightCheckSchemaCompat, PreflightCheckWarn)
+			if result.NativeStoreEligible || !SchemaCheckDeferredToBdCLI(schema) {
+				t.Fatalf("non-gateway result %+v, want the deliberate bd CLI fallback", result)
+			}
+		})
 	}
 }

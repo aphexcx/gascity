@@ -238,7 +238,7 @@ func withWithheldBeadsEnvLocked() (func(), error) {
 // the selected scoped values are projected, and both restorations happen
 // before the lock is released.
 func openNativeStorageWithoutAmbientEnvWithCredentialCommand(ctx context.Context, scopeRoot, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
-	if err := refuseNativeOpenUnderMigrateConsent(); err != nil {
+	if err := RefuseNativeOpenUnderMigrateConsent(); err != nil {
 		return nil, "", err
 	}
 	nativeDoltOpenEnvMu.Lock()
@@ -529,7 +529,7 @@ func openNativeStorage(ctx context.Context, scopeRoot string, env map[string]str
 }
 
 func openNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
-	if err := refuseNativeOpenUnderMigrateConsent(); err != nil {
+	if err := RefuseNativeOpenUnderMigrateConsent(); err != nil {
 		return nil, "", err
 	}
 	restoreEnv, err := withNativeDoltOpenEnvAndCredentialCommand(env, credentialCommand)

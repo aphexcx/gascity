@@ -30,14 +30,26 @@ type NativeSchemaMismatchError struct {
 	LibraryMain, LibraryIgnored int
 }
 
+// Ahead reports whether either of the store's lanes is ahead of the linked
+// library's: the store has moved past what this library may write, which is
+// the drift that matters most when one lane is ahead and the other behind.
+func (e *NativeSchemaMismatchError) Ahead() bool {
+	return e.Main > e.LibraryMain || e.Ignored > e.LibraryIgnored
+}
+
+// Direction is "ahead of" when Ahead, else "behind": how the store's schema
+// stands to the library's, for a sentence that names it.
+func (e *NativeSchemaMismatchError) Direction() string {
+	if e.Ahead() {
+		return "ahead of"
+	}
+	return "behind"
+}
+
 // Error names the store, both schemas and what gc does instead.
 func (e *NativeSchemaMismatchError) Error() string {
-	direction := "behind"
-	if e.Main > e.LibraryMain || e.Ignored > e.LibraryIgnored {
-		direction = "ahead of"
-	}
 	return fmt.Sprintf("beads store at %s is at schema v%d (ignored lane v%d), %s this gc's linked beads library (v%d, ignored lane v%d); gc does not open it with the library, which would migrate a store behind it one-way at the open, and serves it through the bd CLI",
-		e.Scope, e.Main, e.Ignored, direction, e.LibraryMain, e.LibraryIgnored)
+		e.Scope, e.Main, e.Ignored, e.Direction(), e.LibraryMain, e.LibraryIgnored)
 }
 
 // CheckNativeSchemaCursors returns nil when a store's cursors are exactly the
@@ -75,9 +87,17 @@ func nativeSchemaRefusal(err error) bool {
 // standDownOnSchemaRefusal latches the scope when a reconnect's open is
 // refused for a store no longer at the library's schema, and fences this store
 // as standDownOnSchemaSkew does. The factory's next open of the scope runs the
-// preflight, whose schema_compat check keeps it on the bd CLI.
+// preflight, whose schema_compat check keeps it on the bd CLI. The record
+// keeps the drift's direction: a store ahead of the library is the
+// schema_compat gate (ErrNativeSchemaSkew), and a store behind it, which the
+// library's consent refusal always is, is BeadsGateSchemaBehind.
 func (s *NativeDoltStore) standDownOnSchemaRefusal(cause error) error {
-	record, _ := standDownNativeScope(s.scopeRoot, string(contract.PreflightCheckSchemaCompat), cause.Error(), cause)
+	gate := BeadsGateSchemaBehind
+	var mismatch *NativeSchemaMismatchError
+	if errors.As(cause, &mismatch) && mismatch.Ahead() {
+		gate = string(contract.PreflightCheckSchemaCompat)
+	}
+	record, _ := standDownNativeScope(s.scopeRoot, gate, cause.Error(), cause)
 	s.fence(record, cause)
 	return s.fenceError()
 }

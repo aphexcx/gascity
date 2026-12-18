@@ -208,12 +208,14 @@ func TestNativeReconnectRefusedByTheCursorReadStandsTheScopeDown(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("Get took %v; a terminal refusal must not spin the retry budget", elapsed)
 	}
+	// Round-2 finding 7: the store is behind the library (78/29), and its
+	// record says so; it is not the skew of a store ahead.
 	rec, ok := NativeStandDownFor(scope)
-	if !ok || rec.Gate != string(contract.PreflightCheckSchemaCompat) {
-		t.Fatalf("latch = %+v, %v; want gate %q", rec, ok, contract.PreflightCheckSchemaCompat)
+	if !ok || rec.Gate != BeadsGateSchemaBehind {
+		t.Fatalf("latch = %+v, %v; want gate %q", rec, ok, BeadsGateSchemaBehind)
 	}
-	if _, err := store.Create(Bead{Title: "x", Type: "task"}); !errors.Is(err, ErrNativeStoodDown) {
-		t.Fatalf("Create after the refusal = %v, want ErrNativeStoodDown", err)
+	if _, err := store.Create(Bead{Title: "x", Type: "task"}); !errors.Is(err, ErrNativeStoodDown) || errors.Is(err, ErrNativeSchemaSkew) {
+		t.Fatalf("Create after the refusal = %v, want ErrNativeStoodDown and not ErrNativeSchemaSkew", err)
 	}
 	if creates.Load() != 0 {
 		t.Fatal("a write reached the native handle after the reopen was refused")
@@ -249,4 +251,143 @@ func TestOpenStoreNamesTheStoreWhenNoBdCanServeAnUnreadStore(t *testing.T) {
 			t.Fatalf("refusal %q does not contain %q", err.Error(), want)
 		}
 	}
+}
+
+// Round-2 finding 7 at the reconnect, both directions: a reopen refused for a
+// store behind the library (the cursor read's mismatch, or the library's own
+// consent refusal) records schema_behind; one ahead records schema_compat and
+// fences with ErrNativeSchemaSkew.
+func TestNativeReconnectRefusalRecordsTheDirectionOfSchemaDrift(t *testing.T) {
+	libraryMain, libraryIgnored := PinnedSchemaCursors()
+	for _, tc := range []struct {
+		name  string
+		cause func(scope string) error
+		gate  string
+		skew  bool
+	}{
+		{name: "behind on the ignored lane", cause: func(scope string) error { return CheckNativeSchemaCursors(scope, libraryMain, libraryIgnored-5) }, gate: BeadsGateSchemaBehind},
+		{name: "the library's consent refusal", cause: func(string) error { return &beadslib.MigrateConsentError{} }, gate: BeadsGateSchemaBehind},
+		{name: "ahead on the ignored lane", cause: func(scope string) error { return CheckNativeSchemaCursors(scope, libraryMain, libraryIgnored+1) }, gate: string(contract.PreflightCheckSchemaCompat), skew: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := filepath.Join(t.TempDir(), "city")
+			store := nativeStoreAtScopeForTest(t, scope, deadSearchStorage(errors.New("begin read tx: dial tcp 127.0.0.1:58216: connection refused")))
+			store.readRetryBudgetOverride = 5 * time.Second
+			store.reopen = func(context.Context) (beadslib.Storage, error) { return nil, tc.cause(scope) }
+			if _, err := store.Get("gc-1"); err == nil {
+				t.Fatal("Get succeeded on a store whose reopen was refused")
+			}
+			rec, ok := NativeStandDownFor(scope)
+			if !ok || rec.Gate != tc.gate {
+				t.Fatalf("latch = %+v, %v; want gate %q", rec, ok, tc.gate)
+			}
+			_, err := store.Create(Bead{Title: "x", Type: "task"})
+			if !errors.Is(err, ErrNativeStoodDown) || errors.Is(err, ErrNativeSchemaSkew) != tc.skew {
+				t.Fatalf("Create = %v; want ErrNativeStoodDown, matching ErrNativeSchemaSkew only for a store ahead (%v)", err, tc.skew)
+			}
+		})
+	}
+}
+
+// externalScopeChecker is forkScopeChecker for a direct external endpoint
+// whose root/plaintext SQL probe is denied (a gateway that authenticates only
+// through its credential command): neither identity nor cursors can be read
+// over gc's own probe, and both checks defer to the native open.
+func externalScopeChecker(scope string, gateway bool) contract.PreflightChecker {
+	checker := forkScopeChecker(scope, "bd version 1.4.0 (1d8f5523d: 1d8f5523dfdf)", 0, 0)
+	denied := errors.New("Error 1045 (28000): Access denied for user 'root'")
+	checker.DatabaseProjectID = func(string) (string, bool, error) { return "", false, denied }
+	checker.DatabaseSchemaCursors = func(string) (int, int, bool, error) { return 0, 0, false, denied }
+	checker.DeferIdentityToNativeOpen = func(string) bool { return true }
+	checker.NativeOpenIsGateway = func(string) bool { return gateway }
+	return checker
+}
+
+// depMetadataStore is a native store stand-in that carries the edge-payload
+// read the infrastructure migration needs (beads.DepMetadataReader).
+type depMetadataStore struct{ *MemStore }
+
+func (depMetadataStore) DepMetadata(string, string) (string, bool, error) { return "", false, nil }
+
+// Round-2 finding 5 on PR 210: a direct external city work store at the
+// library's schema behind a gateway whose credential command succeeds while
+// the unauthenticated SQL probe is denied. The preflight admits the native
+// open (a gateway open migrates nothing, and its opener verifies the cursors
+// over that connection), so the scope is served by the native store, which
+// carries dependency metadata, rather than by the bd CLI, which cannot: the
+// infrastructure migration's edge-payload read works again. An endpoint whose
+// open is not a gateway's stays on the bd CLI, as the expected fallback.
+func TestOpenStoreServesAGatewayEndpointGcCannotProbeNatively(t *testing.T) {
+	t.Setenv(nativeForceFallbackEnv, "")
+	t.Setenv(BDIgnoreSchemaSkewEnv, "")
+	t.Setenv("BD_ALLOW_MIGRATE", "")
+	t.Setenv("BD_ALLOW_REMOTE_MIGRATE", "")
+
+	t.Run("gateway open", func(t *testing.T) {
+		scope := t.TempDir()
+		native := depMetadataStore{NewMemStore()}
+		opened := false
+		result, err := OpenStoreAtForCity(context.Background(), StoreOpenOptions{
+			ScopeRoot:        scope,
+			Provider:         "bd",
+			PreflightChecker: externalScopeChecker(scope, true),
+			OpenBdStore:      func() (Store, error) { t.Fatal("a gateway endpoint fell back to the bd CLI"); return nil, nil },
+			OpenNativeStore:  func() (Store, error) { opened = true; return native, nil },
+		})
+		if err != nil {
+			t.Fatalf("OpenStoreAtForCity: %v", err)
+		}
+		if !opened || result.Diagnostic.Store != storeNameNativeDoltStore {
+			t.Fatalf("store = %T diagnostic = %+v, want the native store", result.Store, result.Diagnostic)
+		}
+		if _, ok := result.Store.(DepMetadataReader); !ok {
+			t.Fatalf("store %T cannot read dependency metadata; the infrastructure migration would refuse", result.Store)
+		}
+	})
+
+	t.Run("gateway open finds the store off the library's schema", func(t *testing.T) {
+		scope := t.TempDir()
+		bd := NewMemStore()
+		libraryMain, libraryIgnored := PinnedSchemaCursors()
+		result, err := OpenStoreAtForCity(context.Background(), StoreOpenOptions{
+			ScopeRoot:        scope,
+			Provider:         "bd",
+			PreflightChecker: externalScopeChecker(scope, true),
+			OpenBdStore:      func() (Store, error) { return bd, nil },
+			OpenNativeStore: func() (Store, error) {
+				return nil, CheckNativeSchemaCursors(scope, libraryMain, libraryIgnored-5)
+			},
+		})
+		if err != nil {
+			t.Fatalf("OpenStoreAtForCity: %v", err)
+		}
+		if result.Store != Store(bd) || !result.Diagnostic.ExpectedFallback || result.Diagnostic.PreflightGate != string(contract.PreflightCheckSchemaCompat) {
+			t.Fatalf("store=%T diagnostic=%+v, want the expected schema_compat fallback", result.Store, result.Diagnostic)
+		}
+	})
+
+	// Round-2 finding 9: the deliberate bd CLI selection for an endpoint gc
+	// can neither read nor open as a gateway is the expected fallback, which
+	// doctor reports as healthy, not a fault to repair and restart.
+	t.Run("no gateway", func(t *testing.T) {
+		scope := t.TempDir()
+		bd := NewMemStore()
+		result, err := OpenStoreAtForCity(context.Background(), StoreOpenOptions{
+			ScopeRoot:        scope,
+			Provider:         "bd",
+			PreflightChecker: externalScopeChecker(scope, false),
+			OpenBdStore:      func() (Store, error) { return bd, nil },
+			OpenNativeStore:  noNativeOpen(t),
+		})
+		if err != nil {
+			t.Fatalf("OpenStoreAtForCity: %v", err)
+		}
+		diag := result.Diagnostic
+		if result.Store != Store(bd) || diag.PreflightGate != string(contract.PreflightCheckSchemaCompat) || !diag.ExpectedFallback {
+			t.Fatalf("store=%T diagnostic=%+v, want the bd store as the expected schema_compat fallback", result.Store, diag)
+		}
+		if !strings.Contains(diag.PreflightReason, "could not be read on this external endpoint") {
+			t.Fatalf("reason = %q, want the external endpoint named", diag.PreflightReason)
+		}
+	})
 }

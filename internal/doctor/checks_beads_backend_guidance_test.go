@@ -71,3 +71,48 @@ func TestBeadsStoreCheck_ThisBuildsSchemaFallbacksAreOK(t *testing.T) {
 		})
 	}
 }
+
+// Round-2 finding 10 on PR 210: on a city with bd 1.3.1 for its work store and
+// its infrastructure classes relocated to SQLite, the version-range row speaks
+// only for the stores bd admission decides, never for every store.
+func TestBDVersionRangeNoteSpeaksOnlyForStoresUnderBdAdmission(t *testing.T) {
+	row := NewBDVersionRangeCheck(func() (BDVersionRangeReport, error) {
+		return BDVersionRangeReport{Version: "1.3.1", Parsed: true, Supported: true, Series: "1.3"}, nil
+	}).Run(&CheckContext{})
+	if row.Status != StatusOK {
+		t.Fatalf("bd-version-range = %d %q, want OK", row.Status, row.Message)
+	}
+	if strings.Contains(row.Message, "every store") {
+		t.Fatalf("message %q claims every store; a sqlite-beads binding never runs bd", row.Message)
+	}
+	for _, want := range []string{"bd-provider city and rig stores through the bd CLI", "refuses a beads-workspace binding"} {
+		if !strings.Contains(row.Message, want) {
+			t.Fatalf("message %q does not contain %q", row.Message, want)
+		}
+	}
+}
+
+// Round-2 finding 9 on PR 210: an external endpoint gc can neither read nor
+// open as a gateway runs on the bd CLI by design; the factory marks it the
+// expected fallback, and the beads-store row shows it healthy with no repair
+// hint.
+func TestBeadsStoreCheck_TheDeliberateExternalFallbackIsOK(t *testing.T) {
+	dir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"file\"\n")
+	spy := &spyPingStore{pingFunc: func() error { return nil }}
+	reason := "database schema could not be read on this external endpoint, and the linked beads library would migrate a store behind it on open, so gc does not open it natively; gc uses the bd CLI"
+	c := NewBeadsStoreCheck(dir, func(_ string) (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{
+			Store: spy,
+			Diagnostic: beads.BeadsDiagnostic{
+				Store:            beads.BeadsStoreNameBdStore,
+				PreflightGate:    "schema_compat",
+				PreflightReason:  reason,
+				ExpectedFallback: true,
+			},
+		}, nil
+	})
+	r := c.Run(&CheckContext{})
+	if r.Status != StatusOK || r.FixHint != "" {
+		t.Fatalf("beads-store = %d %q (fix %q), want OK with no repair hint", r.Status, r.Message, r.FixHint)
+	}
+}
