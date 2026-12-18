@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/storebinding/beadsworkspace"
 )
@@ -40,6 +41,13 @@ func provisionEmbeddedWorkspaceConfig(t *testing.T, cityPath string) string {
 func TestStorageGateRefusesAnEmbeddedWorkspaceBindingInOneLine(t *testing.T) {
 	cityPath := t.TempDir()
 	stubInfraMigrationSource(t)
+	// The city's bd is the linked library's own series, so the backend gate is
+	// the refusal this workspace meets: a bd of another series, or one that
+	// cannot report its version, is refused first.
+	linkedBD := filepath.Join(t.TempDir(), "bin", "bd")
+	writeFakeBdVersionScript(t, linkedBD, "bd version "+strings.TrimPrefix(beads.PinnedLibraryVersion, "v"))
+	t.Setenv("PATH", filepath.Dir(linkedBD)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BD_BIN", "")
 	root := provisionEmbeddedWorkspaceConfig(t, cityPath)
 
 	var stderr bytes.Buffer
@@ -55,7 +63,7 @@ func TestStorageGateRefusesAnEmbeddedWorkspaceBindingInOneLine(t *testing.T) {
 	if strings.Contains(msg, "\n") {
 		t.Fatalf("the refusal spans lines: %q", msg)
 	}
-	for _, want := range []string{`binding "infra"`, root, "embedded mode with no gateway credential", "Move the binding to the bd provider"} {
+	for _, want := range []string{`binding "infra"`, root, "embedded mode with no gateway credential", "keep running the previous gc"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("the refusal %q does not contain %q", msg, want)
 		}

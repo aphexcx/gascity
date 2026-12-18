@@ -510,7 +510,7 @@ func TestBDVersionRangeDoctorReport(t *testing.T) {
 		wantStatus doctor.CheckStatus
 		wantMsg    string
 	}{
-		{name: "bd 1.3 ok", line: "bd version 1.3.4", wantStatus: doctor.StatusOK, wantMsg: "bd 1.3.4 (supported; an older release series than this gc's linked beads library v1.4.0, so gc serves every store through the bd CLI)"},
+		{name: "bd 1.3 ok", line: "bd version 1.3.4", wantStatus: doctor.StatusOK, wantMsg: "bd 1.3.4 (supported; an older release series than this gc's linked beads library v1.4.0, so gc serves its bd-provider city and rig stores through the bd CLI and refuses a beads-workspace binding)"},
 		{name: "bd 1.4 ok", line: "bd version 1.4.0-rc.4 (Build: x)", wantStatus: doctor.StatusOK, wantMsg: "bd 1.4.0-rc.4 (supported)"},
 		{name: "bd 1.5 error", line: "bd version 1.5.0", wantStatus: doctor.StatusError, wantMsg: "v1.5.0"},
 		{name: "bd 1.2 error", line: "bd version 1.2.2", wantStatus: doctor.StatusError, wantMsg: "v1.2.2"},
