@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +20,7 @@ import (
 
 // procStatusDir is where ProcessState and ZombieChildren read process state.
 // Where it is absent (darwin, the BSDs) they ask ps(1) instead.
-const procStatusDir = "/proc"
+var procStatusDir = "/proc"
 
 // psTimeout bounds each ps(1) call so a hung ps cannot hang a test.
 const psTimeout = 5 * time.Second
@@ -275,37 +274,18 @@ func RequireProcessGoneFromPIDFile(t *testing.T, path string, limit time.Duratio
 	}
 	deadline := time.NewTimer(limit)
 	defer deadline.Stop()
-	tick := time.NewTicker(20 * time.Millisecond)
+	tick := time.NewTicker(reapPollPeriod)
 	defer tick.Stop()
 	for {
-		err := syscall.Kill(pid, 0)
-		if errors.Is(err, syscall.ESRCH) {
+		state, exists, err := ProcessState(pid)
+		if err == nil && (!exists || state == "Z" || state == "X" || state == "x") {
 			return
-		}
-		// Signal 0 still succeeds for an orphan whose new parent hasn't
-		// reaped it. An unreadable stat file isn't proof of exit.
-		if runtime.GOOS == "linux" && err == nil {
-			stat, readErr := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-			if readErr == nil && linuxProcessExited(string(stat)) {
-				return
-			}
 		}
 		select {
 		case <-tick.C:
 		case <-deadline.C:
 			_ = syscall.Kill(pid, syscall.SIGKILL)
-			t.Fatalf("child process %d (from %s) still running %s after its caller's timeout (last signal-0 probe: %v)", pid, path, limit, err)
+			t.Fatalf("child process %d (from %s) still running %s after its caller's timeout (last state %q, read error %v)", pid, path, limit, state, err)
 		}
 	}
-}
-
-// linuxProcessExited checks the state following /proc/<pid>/stat's comm
-// field. The command itself can contain spaces and closing parentheses.
-func linuxProcessExited(stat string) bool {
-	end := strings.LastIndexByte(stat, ')')
-	if end < 0 {
-		return false
-	}
-	fields := strings.Fields(stat[end+1:])
-	return len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X" || fields[0] == "x")
 }

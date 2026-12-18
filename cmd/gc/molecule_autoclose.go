@@ -126,14 +126,18 @@ func autocloseStoreRef(storeRoot, cityPath string) string {
 // source-bead reverse scan and the root walk run on the graph store. It is a
 // required parameter for the reason given on doWispAutocloseWith.
 func doMoleculeAutocloseWith(store beads.Store, identity, storeRef string, rec events.Recorder, beadID string, stdout io.Writer, graphClassStore beads.GraphStore) {
+	bead, err := store.Get(beadID)
+	if err != nil {
+		return
+	}
+	autocloseMoleculesForBead(store, identity, storeRef, rec, bead, stdout, graphClassStore)
+}
+
+func autocloseMoleculesForBead(store beads.Store, identity, storeRef string, rec events.Recorder, bead beads.Bead, stdout io.Writer, graphClassStore beads.GraphStore) {
 	// Unwrapped for internal use; see doWispAutocloseWith.
 	graphStore := graphClassStore.Store
 	if graphStore == nil {
 		graphStore = store
-	}
-	bead, err := store.Get(beadID)
-	if err != nil {
-		return
 	}
 
 	// Source-bead trigger: when a graph workflow's work bead
@@ -148,7 +152,7 @@ func doMoleculeAutocloseWith(store beads.Store, identity, storeRef string, rec e
 	// workflow_id that launch stamps can be such a source, so every other close
 	// (order runs, mail, sessions, steps) skips the scan of every live bead.
 	if sourceworkflow.HasLaunchedWorkflow(bead) {
-		autocloseRootsForSourceBead(graphStore, identity, storeRef, rec, beadID, stdout)
+		autocloseRootsForSourceBead(graphStore, identity, storeRef, rec, bead.ID, stdout)
 	}
 
 	rootID := strings.TrimSpace(bead.Metadata[beadmeta.RootBeadIDMetadataKey])
