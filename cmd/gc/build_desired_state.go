@@ -1151,6 +1151,7 @@ func buildDesiredStateWithSessionBeadsAt(
 			if agentInSuspendedRig(cityPath, cfgAgent, cfg.Rigs, suspendedRigPaths) {
 				continue
 			}
+			bp.reportRoutedPoolWait(cfgAgent, poolState, scaleCheckDemandByTemplate[poolState.Template], stderr)
 			realizePoolDesiredSessionsAt(bp, cfgAgent, poolState, poolDecisionTime, desired, stderr)
 		}
 	} else {
@@ -3762,10 +3763,10 @@ func realizePoolDesiredSessionsAt(
 			tp.PoolSlot = poolSlot
 			_, tp.cityPoolDemandSelected = bp.cityPoolRigDemand[qualifiedName]
 			if route, ok := bp.canonicalPoolRoute(cfgAgent, item.request); ok {
-				if isPoolSessionSlotFreeableInfo(sbInfo) {
+				if item.request.SessionBeadID == "" && isPoolSessionSlotFreeableInfo(sbInfo) {
 					tp.routedPoolWakeID = sbInfo.ID
 				}
-				if tp.routedPoolWakeID != "" || item.plan != nil {
+				if tp.routedPoolWakeID != "" || item.plan != nil || item.request.SessionBeadID == sbInfo.ID {
 					bp.observePoolSlot(route, sbInfo.ID, false)
 					tp.routedPoolRetry = bp.poolHistory[route]
 				}
