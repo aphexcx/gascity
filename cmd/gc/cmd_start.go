@@ -43,6 +43,7 @@ func standaloneBuildAgentsFnWithSessionBeads(
 	stderr io.Writer,
 ) func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
 	var refusals claimRefusalLog
+	history := make(poolSlotHistory)
 	return func(
 		c *config.City,
 		currentSP runtime.Provider,
@@ -64,6 +65,7 @@ func standaloneBuildAgentsFnWithSessionBeads(
 			trace,
 			stderr,
 			&refusals,
+			history,
 		)
 	}
 }

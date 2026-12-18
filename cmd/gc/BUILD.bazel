@@ -367,6 +367,7 @@ go_library(
         "pool_desired_state.go",
         "pool_detached_orphan_sweep.go",
         "pool_orphan_foreign_identity.go",
+        "pool_routed_wake.go",
         "pool_session_name.go",
         "pool_slot_workdir.go",
         "pool_start_backoff.go",

@@ -30,6 +30,7 @@ type AwakeInput struct {
 	WorkBeads                []AwakeWorkBead    // in_progress assigned work plus ready open assigned work
 	ScaleCheckCounts         map[string]int     // agent template → scale_check count
 	CityPoolDemandSessions   map[string]bool    // concrete sessions selected by the rig-aware pool planner
+	RoutedPoolWakeIDs        map[string]bool    // sleeping canonical holders selected for an unassigned routed ticket
 	CityPoolDemandTemplates  map[string]bool    // eligible city pools whose demand read this tick is complete; their scaled wake goes only to CityPoolDemandSessions
 	NamedSessionDemand       map[string]bool    // named-session identity → routed/assigned work demand
 	NamedSessionRoutedDemand map[string]bool    // named-session identity → pre-suppression routed demand on backing template (wake-only, see DesiredStateResult.NamedSessionRoutedDemand)
@@ -243,6 +244,16 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 				}
 			} else {
 				desired[ns.Identity] = reason
+			}
+		}
+	}
+
+	for _, bead := range input.SessionBeads {
+		if input.RoutedPoolWakeIDs[bead.ID] && !bead.ManualSession && !bead.ConfiguredNamedSession &&
+			bead.NamedIdentity == "" && !bead.DependencyOnly && !minActiveHardBlocked(bead, input.Now) &&
+			(bead.State == "asleep" || bead.Drained) {
+			if agent, ok := lookupAgent(bead.Template); ok && !agent.Suspended {
+				desired[bead.SessionName] = "routed-demand"
 			}
 		}
 	}

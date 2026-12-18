@@ -1,0 +1,140 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/session"
+)
+
+type poolRoute struct {
+	template string
+	work     storeScopedBeadKey
+}
+
+// Allow a stop and its finalization to straddle two passes. A third
+// obstruction is persistent. Likewise, never grant a fourth cold start
+// to the same unclaimed route, even if the previous holder was retired.
+const poolSlotRetryLimit = 3
+
+type poolSlotRetry struct {
+	holder         string
+	stalls, starts int
+	alerted        bool
+}
+
+// One city's serial demand builder owns the history. Keep the budget through
+// a live interlude until the ticket is claimed, withdrawn or rerouted.
+type poolSlotHistory map[poolRoute]*poolSlotRetry
+
+type poolSlotAlert struct {
+	route  poolRoute
+	holder string
+}
+
+func (bp *agentBuildParams) indexPoolRoutes(work []beads.Bead, refs []string, partial bool) {
+	bp.poolRoutes = make(map[poolRoute]bool)
+	for i, b := range work {
+		template := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+		if b.Status != "open" || b.Assignee != "" || template == "" || i >= len(refs) {
+			continue
+		}
+		key := storeScopedBeadKey{StoreRef: normalizeDemandStoreRef(refs[i]), ID: b.ID}
+		bp.poolRoutes[poolRoute{template, key}] = true
+	}
+	if !partial {
+		for route := range bp.poolHistory {
+			if !bp.poolRoutes[route] {
+				delete(bp.poolHistory, route)
+			}
+		}
+	}
+}
+
+func (bp *agentBuildParams) canonicalPoolRoute(a *config.Agent, req SessionRequest) (poolRoute, bool) {
+	if !a.UsesCanonicalSingletonPoolIdentity() || a.Suspended || req.Tier != "new" || req.SessionBeadID != "" || req.WorkBeadID == "" {
+		return poolRoute{}, false
+	}
+	key := storeScopedBeadKey{StoreRef: normalizeDemandStoreRef(req.WorkStoreRef), ID: req.WorkBeadID}
+	route := poolRoute{a.QualifiedName(), key}
+	return route, bp.poolRoutes[route]
+}
+
+func (bp *agentBuildParams) observePoolSlot(route poolRoute, holder string, stalled bool) {
+	if bp.poolHistory == nil {
+		return
+	}
+	retry := bp.poolHistory[route]
+	if retry == nil {
+		retry = &poolSlotRetry{}
+		bp.poolHistory[route] = retry
+	}
+	retry.holder = holder
+	if !stalled {
+		retry.stalls = 0
+		retry.starts++
+		return
+	}
+	retry.stalls++
+	if !retry.alerted && (retry.stalls >= poolSlotRetryLimit || retry.starts >= poolSlotRetryLimit) {
+		bp.poolSlotAlerts = append(bp.poolSlotAlerts, poolSlotAlert{route, retry.holder})
+		retry.alerted = true
+	}
+}
+
+func (r DesiredStateResult) sendPoolSlotAlerts(provider mail.Provider, to string, stderr io.Writer) {
+	for _, alert := range r.poolSlotAlerts {
+		route := alert.route
+		subject := fmt.Sprintf("Pool %s stalled on %s", route.template, route.work.ID)
+		body := fmt.Sprintf("Pool %s cannot serve ticket %s (%s). Holding session %s. Check the session hold, drain and claim diagnostics.", route.template, route.work.ID, route.work.StoreRef, alert.holder)
+		if provider == nil || strings.TrimSpace(to) == "" {
+			fmt.Fprintf(stderr, "%s: %s (no mail provider or [session] park_alert_to)\n", subject, body) //nolint:errcheck
+			continue
+		}
+		if _, err := provider.Send(workStartMailSender, to, subject, body); err != nil {
+			fmt.Fprintf(stderr, "%s: alert to %s failed: %v\n", subject, to, err) //nolint:errcheck
+		}
+	}
+}
+
+// A terminal drain can retain an older sleep reason. A deliberate hold
+// on that row still wins, just as it does on the asleep projection.
+func routedPoolSleepFreeable(info session.Info) bool {
+	if info.MetadataState == string(session.StateDrained) && strings.TrimSpace(info.SleepReason) != "" {
+		info.MetadataState = string(session.StateAsleep)
+	}
+	return isPoolSessionSlotFreeableInfo(info)
+}
+
+// Only reclaim the pool's own stopped holder. Never adopt a foreign store's
+// occupant, choose between competing holders, or bypass normal ownership gates.
+func (bp *agentBuildParams) routedPoolSleeper(a *config.Agent, now time.Time, used map[string]bool) (session.Info, bool) {
+	template := a.QualifiedName()
+	var holder session.Info
+	for _, info := range freshPoolOccupancyInfos(bp) {
+		if isFailedCreateSessionInfo(info) || !infoIdentifiesAsCanonical(info, template) {
+			continue
+		}
+		if holder.ID != "" {
+			return session.Info{}, false
+		}
+		holder = info
+	}
+	if holder.ID == "" {
+		return session.Info{}, false
+	}
+	info, ok := bp.sessionBeads.FindInfoByID(holder.ID)
+	if !ok || !isPoolManagedSessionInfo(info) || !routedPoolSleepFreeable(info) ||
+		strings.TrimSpace(info.SessionNameMetadata) == "" || info.SleepIntent != "" ||
+		info.WaitHold != "" || metadataTimeInFuture(info.HeldUntil, now) || metadataTimeInFuture(info.QuarantinedUntil, now) ||
+		staleNonExpandingPoolSessionBeadInfo(a, info) || !poolSessionReusable(bp, a, template, info, used, true) {
+		return session.Info{}, false
+	}
+	return info, true
+}
