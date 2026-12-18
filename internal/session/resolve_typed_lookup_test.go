@@ -1411,6 +1411,23 @@ func TestSessionOwnershipBatchesAboveSQLiteVariableLimit(t *testing.T) {
 	if got, err := session.ExactMetadataSessionCandidates(store, true, filter); err == nil || !strings.Contains(err.Error(), "later batch failed") || len(got) != 0 {
 		t.Fatalf("matches=%d, err=%v, want later batch failure and no partial answer", len(got), err)
 	}
+
+	// This store returns owners in request order, regardless of priority.
+	// Only the merged result uses bd's default ordering.
+	for _, tc := range []struct {
+		count int
+		first string
+	}{
+		{30000, "bd-0"},
+		{30001, "bd-30000"},
+	} {
+		boundary := &historicalSessionStore{Store: store.Store, candidates: store.candidates[:tc.count]}
+		boundary.candidates[tc.count-1].Priority = new(1)
+		got, err := session.ExactMetadataSessionCandidates(boundary, true, filter)
+		if err != nil || len(got) != 2 || got[0].ID != tc.first {
+			t.Errorf("%d candidates: got %d matches, err=%v, want %s first", tc.count, len(got), err, tc.first)
+		}
+	}
 }
 
 type listAndGetCountingStore struct {
