@@ -19,6 +19,7 @@ go_library(
     deps = [
         "//internal/cacheexec",
         "//internal/execgrace",
+        "//internal/processgroup",
         "//internal/runtime",
         "//internal/runtime/cachevalidation",
         "//internal/runtime/lanectx",
