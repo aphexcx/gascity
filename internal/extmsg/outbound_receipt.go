@@ -33,21 +33,35 @@ func (s Services) OutboundReceipt(sessionID, key string) (*PublishReceipt, error
 		return nil, ErrOutboundStore
 	}
 	_, receipt, err := s.outbound.lookup(outboundLabel(sessionID, key), key)
+	if err == nil && receipt == nil {
+		return unknownPublish(ConversationRef{}, key), nil
+	}
 	return receipt, err
 }
 
+// lookup returns a nil receipt for a missing or expired reservation. Keep
+// the expired row so reserve can retire its label under the per-key lock.
 func (s *outboundReceipts) lookup(label, key string) (beads.Bead, *PublishReceipt, error) {
 	rows, err := s.store.List(beads.ListQuery{Label: label, Live: true, IncludeClosed: true, SkipDependencies: true})
 	if err != nil {
 		return beads.Bead{}, nil, fmt.Errorf("looking up outbound receipt: %w", err)
 	}
 	if len(rows) == 0 {
-		return beads.Bead{}, unknownPublish(ConversationRef{}, key), nil
+		return beads.Bead{}, nil, nil
 	}
 	if len(rows) != 1 || !hasLabel(rows[0], "gc:extmsg-outbound") {
 		return beads.Bead{}, nil, fmt.Errorf("%w: ambiguous outbound receipt", ErrInvariantViolation)
 	}
 	row := rows[0]
+	// The store stamps both reservation and settlement writes. A retry
+	// after a definitive refusal starts a new window, but reads never do.
+	stamp := row.UpdatedAt
+	if stamp.IsZero() {
+		stamp = row.CreatedAt
+	}
+	if timeNow().Sub(stamp) >= outboundRetryWindow {
+		return row, nil, nil
+	}
 	receipt := unknownPublish(ConversationRef{}, key)
 	if raw := row.Metadata["receipt"]; raw != "" {
 		if err := json.Unmarshal([]byte(raw), receipt); err != nil {
@@ -59,7 +73,8 @@ func (s *outboundReceipts) lookup(label, key string) (beads.Bead, *PublishReceip
 
 // reserve serializes the decision, never the network call. A missing receipt
 // on an existing reservation covers both in-flight sends and crashes after
-// dispatch. Only a definitive refusal permits another attempt.
+// dispatch. Within the retry window only a definitive refusal permits
+// another attempt.
 func (s *outboundReceipts) reserve(ctx context.Context, req PublishRequest) (id string, replay *PublishReceipt, err error) {
 	if s == nil {
 		return "", nil, ErrOutboundStore
@@ -78,7 +93,7 @@ func (s *outboundReceipts) reserve(ctx context.Context, req PublishRequest) (id 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if row.ID != "" {
+		if prior != nil {
 			if row.Metadata["request_hash"] != digest {
 				return errors.New("outbound idempotency key reused with different request")
 			}
@@ -91,6 +106,13 @@ func (s *outboundReceipts) reserve(ctx context.Context, req PublishRequest) (id 
 				return fmt.Errorf("%w: claiming outbound retry: %w", ErrOutboundStore, err)
 			}
 			return nil
+		}
+		if row.ID != "" {
+			// Give the next attempt its own ID so a late finish on the
+			// expired reservation cannot overwrite the new receipt.
+			if err := s.store.Update(row.ID, beads.UpdateOpts{RemoveLabels: []string{label}}); err != nil {
+				return fmt.Errorf("%w: retiring outbound reservation: %w", ErrOutboundStore, err)
+			}
 		}
 		// Like transcript entries, receipts are durable history and must
 		// stay out of the work queue.

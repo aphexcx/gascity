@@ -135,6 +135,103 @@ func TestHandleOutboundRefusalCanRetryButUncertainPostCannot(t *testing.T) {
 	}
 }
 
+func outboundRetryRig(t *testing.T, reply string) (Services, *recordingTransport, func() *OutboundResult) {
+	t.Helper()
+	fabric, _, _, deps := newOutboundTestRig(t)
+	ref := testConversationRef()
+	_, err := fabric.Bindings.Bind(t.Context(), testControllerCaller(), BindInput{
+		Conversation: ref, SessionID: "sender", Now: time.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &recordingTransport{reply: reply}
+	adapter := NewHTTPAdapter("test", "http://local.invalid", AdapterCapabilities{})
+	adapter.client.Transport = transport
+	deps.Registry.Register(AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, adapter)
+	req := OutboundRequest{SessionID: "sender", Conversation: ref, Text: "Done.", IdempotencyKey: "key"}
+	return fabric, transport, func() *OutboundResult {
+		t.Helper()
+		result, err := HandleOutbound(t.Context(), deps, testControllerCaller(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+}
+
+func TestOutboundAcceptedReceiptExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fabric, transport, send := outboundRetryRig(t, `{"delivered":true,"message_id":"first"}`)
+		if first := send(); !first.Receipt.Accepted() || first.Receipt.MessageID != "first" || first.TranscriptEntry == nil {
+			t.Fatalf("first send = %+v", first)
+		}
+		transport.reply = `{"delivered":true,"message_id":"second"}`
+		<-time.After(119 * time.Second)
+		retry := send()
+		if !retry.Replayed || !retry.Receipt.Accepted() || retry.Receipt.MessageID != "first" || retry.TranscriptEntry != nil || len(transport.seen()) != 1 {
+			t.Fatalf("retry = %+v, posts = %d", retry, len(transport.seen()))
+		}
+		// Reading a receipt must not extend its lifetime.
+		<-time.After(time.Second)
+		if r, err := fabric.OutboundReceipt("sender", "key"); err != nil || r.Delivered != nil || r.FailureKind != PublishFailureUnknown {
+			t.Errorf("expired lookup = %+v, %v, want unknown", r, err)
+		}
+		<-time.After(time.Second)
+		next := send()
+		if next.Replayed || !next.Receipt.Accepted() || next.Receipt.MessageID != "second" || len(transport.seen()) != 2 {
+			t.Fatalf("later send = %+v, posts = %d", next, len(transport.seen()))
+		}
+		if next.TranscriptEntry == nil || next.TranscriptEntry.ProviderMessageID != "second" {
+			t.Fatalf("later transcript = %+v", next.TranscriptEntry)
+		}
+		if r, err := fabric.OutboundReceipt("sender", "key"); err != nil || r.MessageID != "second" {
+			t.Fatalf("new lookup = %+v, %v", r, err)
+		}
+	})
+}
+
+func TestOutboundTransientReceiptExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, transport, send := outboundRetryRig(t, `{"delivered":false,"failure_kind":"transient"}`)
+		if r := send().Receipt; r.Delivered != nil || r.FailureKind != PublishFailureUnknown {
+			t.Fatalf("transient receipt = %+v, want unknown", r)
+		}
+		transport.reply = `{"delivered":true,"message_id":"recovered"}`
+		<-time.After(time.Minute)
+		retry := send()
+		if !retry.Replayed || retry.Receipt.Delivered != nil || retry.Receipt.FailureKind != PublishFailureUnknown || len(transport.seen()) != 1 {
+			t.Fatalf("retry = %+v, posts = %d", retry, len(transport.seen()))
+		}
+		<-time.After(time.Minute)
+		next := send()
+		if next.Replayed || !next.Receipt.Accepted() || next.Receipt.MessageID != "recovered" || len(transport.seen()) != 2 {
+			t.Fatalf("retry at expiry = %+v, posts = %d", next, len(transport.seen()))
+		}
+	})
+}
+
+func TestOutboundLateSettlementAfterExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := NewServices(beads.NewMemStore())
+		req := PublishRequest{SessionID: "sender", IdempotencyKey: "key", Text: "Done."}
+		first, _, err := svc.outbound.reserve(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-time.After(3 * time.Minute)
+		next, replay, err := svc.outbound.reserve(t.Context(), req)
+		if err != nil || replay != nil || next == "" {
+			t.Fatalf("new reservation = %q, replay = %+v, err = %v", next, replay, err)
+		}
+		svc.outbound.finish(next, PublishReceipt{Delivered: new(true), MessageID: "second"})
+		svc.outbound.finish(first, PublishReceipt{Delivered: new(true), MessageID: "first"})
+		if r, err := svc.OutboundReceipt(req.SessionID, req.IdempotencyKey); err != nil || r.MessageID != "second" {
+			t.Fatalf("late settlement replaced the new receipt: %+v, %v", r, err)
+		}
+	})
+}
+
 type slowSettlementStore struct{ beads.Store }
 
 func (s slowSettlementStore) SetMetadata(id, key, value string) error {

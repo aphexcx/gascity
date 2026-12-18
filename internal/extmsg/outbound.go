@@ -18,6 +18,11 @@ import (
 // must populate PublishRequest.SessionID directly.
 const MetadataKeySourceSessionID = "source_session_id"
 
+// outboundRetryWindow matches the Slack adapter's publishDedupTTL. Two
+// minutes covers a retry after the client's 30s timeout without suppressing
+// an intentional identical reply later in the same conversation.
+const outboundRetryWindow = 2 * time.Minute
+
 // OutboundRequest specifies what to publish to an external conversation.
 type OutboundRequest struct {
 	SessionID        string
