@@ -3,27 +3,25 @@
 package processgrouptest
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"slices"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
-// procStatusDir is where ProcessState and ZombieChildren read process state.
-// Where it is absent (darwin, the BSDs) they ask ps(1) instead.
+// Where /proc is absent (Darwin, the BSDs), ProcessState asks ps(1).
 const procStatusDir = "/proc"
 
 // psTimeout bounds each ps(1) call so a hung ps cannot hang a test.
-const psTimeout = 5 * time.Second
+const psTimeout = 10 * time.Second
 
 // reapPollPeriod is how often the Require helpers re-read the process table.
 const reapPollPeriod = 20 * time.Millisecond
@@ -38,85 +36,71 @@ const reapPollPeriod = 20 * time.Millisecond
 // ps(1) elsewhere. Neither looks at /proc/<pid>/task, which gVisor does not
 // provide for a zombie.
 func ProcessState(pid int) (state string, exists bool, err error) {
-	if procAvailable() {
-		fields, err := readProcStatus(pid)
+	if _, err := os.Stat(procStatusDir + "/self/status"); err == nil {
+		data, err := os.ReadFile(procStatusDir + "/" + strconv.Itoa(pid) + "/status")
 		if errors.Is(err, os.ErrNotExist) {
 			return "", false, nil
 		}
 		if err != nil {
 			return "", false, err
 		}
-		return fields.state, true, nil
+		for line := range strings.Lines(string(data)) {
+			if value, ok := strings.CutPrefix(line, "State:"); ok {
+				if value = strings.TrimSpace(value); value != "" {
+					return value[:1], true, nil
+				}
+				break
+			}
+		}
+		return "", false, fmt.Errorf("pid %d: missing or empty State line", pid)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false, err
 	}
+
+	// Include ourselves so even a missing child must yield successful,
+	// nonempty output. A timeout or any other ps error is never absence.
+	self := os.Getpid()
 	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
-	text := strings.TrimSpace(string(out))
-	var exitErr *exec.ExitError
-	if text == "" && errors.As(err, &exitErr) {
-		// ps exits non-zero with no output when no process has this pid.
-		return "", false, nil
+	pids := fmt.Sprintf("%d,%d", pid, self)
+	out, err := exec.CommandContext(ctx, "ps", "-o", "pid=,stat=", "-p", pids).Output()
+	if ctx.Err() != nil {
+		return "", false, fmt.Errorf("ps for pid %d: %w", pid, ctx.Err())
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("ps -o stat= -p %d: %w", pid, err)
+		return "", false, fmt.Errorf("ps for pid %d: %w", pid, err)
 	}
-	return text[:1], true, nil
+	return parsePSState(out, pid, self)
 }
 
-// ZombieChildren returns the pids of this process's children that have
-// exited and have not been reaped.
-func ZombieChildren() ([]int, error) {
-	self := os.Getpid()
-	if procAvailable() {
-		entries, err := os.ReadDir(procStatusDir)
-		if err != nil {
-			return nil, err
+func parsePSState(out []byte, pid, self int) (string, bool, error) {
+	var state string
+	var sawSelf bool
+	for line := range strings.Lines(string(out)) {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return "", false, fmt.Errorf("malformed ps row %q", line)
 		}
-		var zombies []int
-		for _, entry := range entries {
-			pid, err := strconv.Atoi(entry.Name())
-			if err != nil {
-				continue
-			}
-			fields, err := readProcStatus(pid)
-			if err != nil {
-				// The process exited between ReadDir and the read.
-				continue
-			}
-			if fields.ppid == self && fields.state == "Z" {
-				zombies = append(zombies, pid)
-			}
+		id, err := strconv.Atoi(fields[0])
+		if err != nil || (id != self && id != pid) {
+			return "", false, fmt.Errorf("unexpected ps pid %q", fields[0])
 		}
-		return zombies, nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), psTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-A", "-o", "pid=,ppid=,stat=").Output()
-	if err != nil {
-		return nil, fmt.Errorf("ps -A -o pid=,ppid=,stat=: %w", err)
-	}
-	var zombies []int
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) < 3 {
-			continue
+		if id == self {
+			sawSelf = true
 		}
-		pid, pidErr := strconv.Atoi(fields[0])
-		ppid, ppidErr := strconv.Atoi(fields[1])
-		if pidErr != nil || ppidErr != nil {
-			continue
-		}
-		if ppid == self && strings.HasPrefix(fields[2], "Z") {
-			zombies = append(zombies, pid)
+		if id == pid {
+			state = fields[1][:1]
 		}
 	}
-	return zombies, scanner.Err()
+	if !sawSelf {
+		return "", false, fmt.Errorf("ps omitted control pid %d", self)
+	}
+	return state, state != "", nil
 }
 
 // RequireReaped fails the test unless pid leaves the process table, zombie
-// included, within limit. A process still running at the limit is killed
-// before the test fails, so a failing run does not leak it.
+// included, within limit. The fixture owns cleanup because a PID alone
+// cannot identify a child after its waiter has begun.
 //
 // It polls because reaping is a kernel-side transition that a background
 // waiter does not report to the test.
@@ -134,9 +118,6 @@ func RequireReaped(t *testing.T, pid int, limit time.Duration) {
 		select {
 		case <-tick.C:
 		case <-deadline.C:
-			if exists && state != "Z" {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-			}
 			t.Fatalf("pid %d not reaped within %s: last state %q, exists %t, read error %v", pid, limit, state, exists, err)
 		}
 	}
@@ -178,82 +159,40 @@ func WaitForFile(t *testing.T, path string, limit time.Duration) {
 	}
 }
 
-// RequireNoNewZombieChildren fails the test unless every zombie child of
-// this process that is not in baseline is reaped within limit. Take baseline
-// with ZombieChildren before the code under test starts its child.
-func RequireNoNewZombieChildren(t *testing.T, baseline []int, limit time.Duration) {
+// BlockingScript returns an executable, its readiness marker and a release
+// function. Only the test holds the FIFO open for writing, so closing it
+// releases this particular child without signaling a possibly reused PID.
+func BlockingScript(t *testing.T) (path, ready string, release func()) {
 	t.Helper()
-	deadline := time.NewTimer(limit)
-	defer deadline.Stop()
-	tick := time.NewTicker(reapPollPeriod)
-	defer tick.Stop()
-	for {
-		zombies, err := ZombieChildren()
-		var fresh []int
-		for _, pid := range zombies {
-			if !slices.Contains(baseline, pid) {
-				fresh = append(fresh, pid)
-			}
-		}
-		if err == nil && len(fresh) == 0 {
-			return
-		}
-		select {
-		case <-tick.C:
-		case <-deadline.C:
-			t.Fatalf("zombie children of pid %d not reaped within %s: %v (baseline %v, read error %v)", os.Getpid(), limit, fresh, baseline, err)
-		}
+	path = filepath.Join(t.TempDir(), "poller")
+	const script = `#!/bin/sh
+exec 3<"$0.fifo" || exit 1
+: > "$0.ready" || exit 1
+read -r line <&3
+exit 0
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
 	}
-}
-
-type procStatusFields struct {
-	state string
-	ppid  int
-}
-
-func procAvailable() bool {
-	_, err := os.Stat(procStatusDir + "/self/status")
-	return err == nil
-}
-
-// readProcStatus reads the State and PPid lines of /proc/<pid>/status.
-func readProcStatus(pid int) (procStatusFields, error) {
-	data, err := os.ReadFile(procStatusDir + "/" + strconv.Itoa(pid) + "/status")
+	fifo := path + ".fifo"
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hold, err := os.OpenFile(fifo, os.O_RDWR, 0)
 	if err != nil {
-		return procStatusFields{}, err
+		t.Fatal(err)
 	}
-	var fields procStatusFields
-	var sawState, sawPPid bool
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	for scanner.Scan() {
-		key, value, ok := strings.Cut(scanner.Text(), ":")
-		if !ok {
-			continue
+	release = sync.OnceFunc(func() {
+		// A late starter must fail its open instead of waiting for a writer.
+		if err := os.Remove(fifo); err != nil {
+			t.Error(err)
 		}
-		value = strings.TrimSpace(value)
-		switch key {
-		case "State":
-			if value == "" {
-				return procStatusFields{}, fmt.Errorf("pid %d: empty State line", pid)
-			}
-			fields.state = value[:1]
-			sawState = true
-		case "PPid":
-			ppid, err := strconv.Atoi(value)
-			if err != nil {
-				return procStatusFields{}, fmt.Errorf("pid %d: PPid %q: %w", pid, value, err)
-			}
-			fields.ppid = ppid
-			sawPPid = true
+		if err := hold.Close(); err != nil {
+			t.Error(err)
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return procStatusFields{}, err
-	}
-	if !sawState || !sawPPid {
-		return procStatusFields{}, fmt.Errorf("pid %d: status lacks State or PPid", pid)
-	}
-	return fields, nil
+	})
+	t.Cleanup(release)
+	return path, path + ".ready", release
 }
 
 // RequireProcessGoneFromPIDFile reads the pid a test subprocess recorded at

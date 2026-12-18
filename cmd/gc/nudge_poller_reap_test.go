@@ -1,11 +1,11 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -24,17 +24,14 @@ import (
 // waiter to reap an exited poller. Reaping normally takes microseconds.
 const nudgePollerReapLimit = 10 * time.Second
 
-// useNudgePollerStubForTest points ensureNudgePoller at a shell script with
-// the given body, so the test controls when the "poller" exits.
-func useNudgePollerStubForTest(t *testing.T, body string) {
+// useNudgePollerStubForTest installs a poller that exits when the test releases it.
+func useNudgePollerStubForTest(t *testing.T) (ready string, release func()) {
 	t.Helper()
-	stub := filepath.Join(t.TempDir(), "nudge-poller-stub")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
-		t.Fatalf("WriteFile(stub): %v", err)
-	}
+	stub, ready, release := processgrouptest.BlockingScript(t)
 	orig := nudgePollerExecutable
 	nudgePollerExecutable = func() (string, error) { return stub, nil }
 	t.Cleanup(func() { nudgePollerExecutable = orig })
+	return ready, release
 }
 
 func readNudgePollerPIDForTest(t *testing.T, pidPath string) int {
@@ -51,7 +48,7 @@ func readNudgePollerPIDForTest(t *testing.T, pidPath string) int {
 }
 
 func TestEnsureNudgePollerReapsPollerThatExitsAfterCallerReturns(t *testing.T) {
-	useNudgePollerStubForTest(t, "exit 0\n")
+	ready, release := useNudgePollerStubForTest(t)
 	cityPath := t.TempDir()
 
 	if err := ensureNudgePoller(cityPath, "worker", "session-worker"); err != nil {
@@ -59,11 +56,13 @@ func TestEnsureNudgePollerReapsPollerThatExitsAfterCallerReturns(t *testing.T) {
 	}
 	pid := readNudgePollerPIDForTest(t, nudgePollerPIDPath(cityPath, "session-worker", "worker"))
 
+	processgrouptest.WaitForFile(t, ready, nudgePollerReapLimit)
+	release()
 	processgrouptest.RequireReaped(t, pid, nudgePollerReapLimit)
 }
 
 func TestEnsureNudgePollerReapsPollerKilledAfterPIDWriteFails(t *testing.T) {
-	useNudgePollerStubForTest(t, "exec sleep 60\n")
+	useNudgePollerStubForTest(t)
 	cityPath := t.TempDir()
 	// A non-empty directory where the pid file belongs makes the atomic
 	// rename fail after the poller has started, so ensureNudgePoller kills
@@ -75,32 +74,30 @@ func TestEnsureNudgePollerReapsPollerKilledAfterPIDWriteFails(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(pidPath, "occupied"), nil, 0o644); err != nil {
 		t.Fatalf("WriteFile(occupied): %v", err)
 	}
-	baseline, err := processgrouptest.ZombieChildren()
-	if err != nil {
-		t.Fatalf("ZombieChildren: %v", err)
+	var pid int
+	var writeErr error
+	err := ensureNudgePollerWithPIDWriter(cityPath, "worker", "session-worker", func(path string, child int) error {
+		pid = child
+		writeErr = writeNudgePollerPID(path, child)
+		return writeErr
+	})
+	if pid <= 1 || writeErr == nil || !errors.Is(err, writeErr) || !strings.Contains(err.Error(), "write nudge poller pid: renaming temp file") {
+		t.Fatalf("pid %d, error %v, want the poller PID and its failed rename (%v)", pid, err, writeErr)
 	}
-
-	if err := ensureNudgePoller(cityPath, "worker", "session-worker"); err == nil {
-		t.Fatal("ensureNudgePoller with an unwritable pid file error = nil, want write error")
-	}
-
-	processgrouptest.RequireNoNewZombieChildren(t, baseline, nudgePollerReapLimit)
+	processgrouptest.RequireReaped(t, pid, nudgePollerReapLimit)
 }
 
 func TestEnsureNudgePollerLeavesRunningPollerRunning(t *testing.T) {
-	ready := filepath.Join(t.TempDir(), "ready")
-	useNudgePollerStubForTest(t, ": > '"+ready+"'\nexec sleep 60\n")
+	ready, release := useNudgePollerStubForTest(t)
 	cityPath := t.TempDir()
 
 	if err := ensureNudgePoller(cityPath, "worker", "session-worker"); err != nil {
 		t.Fatalf("ensureNudgePoller: %v", err)
 	}
 	pid := readNudgePollerPIDForTest(t, nudgePollerPIDPath(cityPath, "session-worker", "worker"))
-	t.Cleanup(func() {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
-		processgrouptest.RequireReaped(t, pid, nudgePollerReapLimit)
-	})
 	processgrouptest.WaitForFile(t, ready, nudgePollerReapLimit)
 
 	processgrouptest.RequireRunning(t, pid)
+	release()
+	processgrouptest.RequireReaped(t, pid, nudgePollerReapLimit)
 }
