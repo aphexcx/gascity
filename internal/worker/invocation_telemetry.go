@@ -345,15 +345,51 @@ func InvocationUsageFamily(provider string) (family string, supported bool) {
 	return family, supported
 }
 
-// discoverInvocationTranscriptViaManager resolves the transcript through
-// Manager.TranscriptPath — safe for families whose route there is cheap
-// (claude keyed lookup). Errors are swallowed.
-func discoverInvocationTranscriptViaManager(h *SessionHandle, id string, _ time.Time, _ map[string]string) string {
+// discoverInvocationTranscriptViaManager resolves the transcript through the
+// session manager — safe for families whose route there is cheap (claude keyed
+// lookup). A keyed session takes keyedUsageTranscript's rule; a keyless one
+// keeps Manager.TranscriptPath. Errors are swallowed.
+func discoverInvocationTranscriptViaManager(h *SessionHandle, id string, _ time.Time, meta map[string]string) string {
+	if path, keyed, err := keyedUsageTranscript(h.manager, id, meta, h.adapter.SearchPaths); keyed {
+		if err != nil {
+			return ""
+		}
+		return path
+	}
 	path, err := h.manager.TranscriptPath(id, h.adapter.SearchPaths)
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(path)
+}
+
+// keyedUsageTranscript applies the billing rule shared by the two lanes that
+// run while a claude session is awake — the prompt-op seam and the live sweep
+// (DiscoverSweepTranscript). Both lanes advance ONE persisted cursor, so they
+// must read the same file. A session that carries a provider session key is
+// billed only from the transcript that key names.
+//
+// Without this rule a restart into a fresh conversation splits the lanes: gc
+// stamps the new session_key before the provider writes that conversation's
+// transcript, and in that gap the manager's workdir fallback resolves the
+// newest transcript on disk, which is the conversation just left (or an earlier
+// session's, in a reused worktree). The live lane memoizes that path for the
+// whole awake epoch while the seam reads the new keyed file, so each lane keeps
+// finding a cursor its own file does not hold. usagesSinceCursor then folds the
+// whole window and every live pass appends the previous conversation's facts
+// again — duplicate rows in the sink file, collapsed only by readers that dedup
+// by IdempotencyKey.
+//
+// keyed reports whether the rule applied. A keyed miss returns "" with a nil
+// error: the transcript is not written yet and the caller retries later.
+// Keyless sessions return keyed=false and keep the manager's classified
+// workdir resolution.
+func keyedUsageTranscript(m *sessionpkg.Manager, id string, meta map[string]string, searchPaths []string) (path string, keyed bool, err error) {
+	if strings.TrimSpace(meta["session_key"]) == "" {
+		return "", false, nil
+	}
+	path, err = m.KeyedTranscriptPath(id, searchPaths)
+	return strings.TrimSpace(path), true, err
 }
 
 // discoverCodexInvocationTranscript resolves a codex rollout. Identity
@@ -429,7 +465,9 @@ func usagesAfterCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 // has scrolled out of the window it also returns all window entries: read-time
 // IdempotencyKey dedup (usage.ReadFacts) collapses any overlap with
 // already-recorded facts, so recovering the whole bounded tail cannot
-// double-count.
+// double-count in gc costs. The overlap is still appended to the sink as
+// duplicate rows that raw readers of the file count, which is why the lanes
+// sharing this cursor must read one file (keyedUsageTranscript).
 //
 // That dedup covers the fact sink ONLY. sweepResolvedTranscript also emits OTel
 // counters (RecordInvocationTokens, RecordInvocationCostEstimate) for every
@@ -589,7 +627,14 @@ func (f *Factory) SweepSessionModelUsage(ctx context.Context, id string, meta ma
 // DiscoverSweepTranscript resolves the transcript path for a model-usage
 // sweep without reading it. It preserves the same bounded keyed and keyless
 // discovery rules as SweepSessionModelUsage so callers can safely memoize a
-// stable rollout path across repeated incremental sweeps.
+// stable rollout path across repeated incremental sweeps — with one difference
+// for a keyed claude session: it resolves only the transcript the session key
+// names (keyedUsageTranscript), the same file the prompt-op seam reads, and a
+// miss is unsettled until that transcript exists. A memoized path is swept
+// again on every live pass against the cursor the seam also advances, so it
+// must never be another conversation's file. SweepSessionModelUsage, the
+// one-shot terminal lane, keeps the manager's classified resolution: it must
+// settle the closed interval, and its miss classification is unchanged here.
 //
 // settled classifies a miss with the same meaning SweepSessionModelUsage gives
 // it, so a caller that memoizes discovery can distinguish the two kinds: true
@@ -610,6 +655,16 @@ func (f *Factory) DiscoverSweepTranscript(id string, meta map[string]string, now
 	family := invocationUsageFamily(sessionpkg.ProviderFamilyFromMetadata(meta, ""))
 	if _, ok := invocationUsageSpecs[family]; !ok {
 		return "", true
+	}
+	if family == "claude" {
+		if path, keyed, err := keyedUsageTranscript(f.manager, id, meta, f.searchPaths); keyed {
+			if err != nil || path == "" {
+				slog.Debug("model-usage sweep: keyed claude transcript not resolved yet; will retry",
+					slog.String("session_id", id), slog.Any("error", err))
+				return "", false
+			}
+			return path, true
+		}
 	}
 	path, scanClean, emptyIsPermanent := f.discoverSweepTranscript(family, id, meta, now)
 	keyless := strings.TrimSpace(meta["session_key"]) == ""
