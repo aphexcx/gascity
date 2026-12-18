@@ -45,7 +45,8 @@ const (
 // The optional allowed-pairs file lists the city pairs, besides the hub's, that
 // may exchange mail and keys: two whitespace-separated city IDs per line, in
 // either order, and lines starting with # are comments. Replace it atomically.
-// Open and each trust reload read it alongside the signing keys.
+// Open and each trust reload read it just before and just after the pinned
+// signing keys, and a pair opens only when both reads list it.
 type Config struct {
 	Hub, KeysDir, StorePath string
 	// AllowedPairs is the allowed-pairs file's path. Empty means the file
@@ -156,15 +157,19 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 	if registry != nil {
 		s.registry = registry
 	}
+	// The list is read on both sides of the pin scan, before the slow
+	// registry read, so the pairs that open match the pins (openPairs).
+	pairsBefore := readPairs(s.pairsAt)
 	if err := s.reloadKeys(); err != nil {
 		return nil, errors.Join(err, st.db.Close())
 	}
+	pairsAfter := readPairs(s.pairsAt)
 	if s.pinned[cfg.Hub] == nil {
 		return nil, errors.Join(fmt.Errorf("hub city %q has no pinned signing key in the keys directory", cfg.Hub), st.db.Close())
 	}
 	listed, readErr := s.readRegistry(context.Background())
 	s.copyRegistry(context.Background(), listed, readErr, true)
-	s.openPairs()
+	s.openPairs(pairsBefore, pairsAfter)
 	if err := st.sweep(context.Background(), s.now()); err != nil {
 		return nil, errors.Join(err, st.db.Close())
 	}
@@ -246,7 +251,8 @@ func (s *Server) Maintain(ctx context.Context) {
 }
 
 // maintain does Maintain's work on the given clock. Each reload tick re-reads
-// the pair list, the registry and the pinned keys (refreshTrust).
+// the pair list, the registry, the pinned keys and the pair list again
+// (refreshTrust).
 func (s *Server) maintain(ctx context.Context, reload, sweep <-chan time.Time) {
 	for {
 		select {
