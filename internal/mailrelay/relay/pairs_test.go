@@ -2,13 +2,17 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1172,12 +1176,13 @@ func TestAllowedPairsListMatchesThePinScan(t *testing.T) {
 // list it, so a pair listed during the read is held until the next reload.
 // A good copy closes the pairs it drops, whichever read it is, and a bad copy
 // on either read opens and closes nothing. The pair line reports the copy
-// read after the pins.
+// read after the pins, after the line of a bad first copy that kept a pair
+// from opening.
 func TestAllowedPairsListChangedDuringTheRegistryRead(t *testing.T) {
 	const spoiled = `allowed pairs copy bad kept=1 reason="line 1: want two city ids"`
 	type state struct {
 		open, shut []string // alpha's peers that pass and that are refused
-		line       string   // the reload's pair line
+		line       string   // the reload's pair lines, one per line
 	}
 	for _, tc := range []struct {
 		name, before, during string
@@ -1203,7 +1208,7 @@ func TestAllowedPairsListChangedDuringTheRegistryRead(t *testing.T) {
 		},
 		{
 			name: "the list repaired", before: "invalid\n", during: "alpha beta\nalpha gamma\n",
-			after: state{[]string{"beta"}, []string{"gamma"}, "allowed pairs copy good listed=2 added=0 removed=0 held=1"},
+			after: state{[]string{"beta"}, []string{"gamma"}, spoiled + "\nallowed pairs copy good listed=2 added=0 removed=0 held=1"},
 			next:  state{[]string{"beta", "gamma"}, nil, "allowed pairs copy good listed=2 added=1 removed=0 held=0"},
 		},
 	} {
@@ -1219,7 +1224,7 @@ func TestAllowedPairsListChangedDuringTheRegistryRead(t *testing.T) {
 			f.open()
 			check := func(reload string, want state) {
 				t.Helper()
-				oneLine(t, pairsLine(t, f.tickLog())+"\n", want.line)
+				pairLinesAre(t, f.tickLog(), strings.Split(want.line, "\n")...)
 				for _, peer := range want.open {
 					f.call("alpha", "POST", "envelopes", f.letter("alpha", peer, reload+"-"+peer), 204)
 				}
@@ -1239,5 +1244,510 @@ func TestAllowedPairsListChangedDuringTheRegistryRead(t *testing.T) {
 			reg.reply(200, registry)
 			check("next", tc.next)
 		})
+	}
+}
+
+// pairLinesAre fails unless the log lines of text about the pair list are
+// exactly len(want), and line i holds want[i].
+func pairLinesAre(t *testing.T, text string, want ...string) {
+	t.Helper()
+	var found []string
+	for line := range strings.SplitSeq(text, "\n") {
+		if strings.Contains(line, "allowed pairs") {
+			found = append(found, line)
+		}
+	}
+	if len(found) != len(want) {
+		t.Fatalf("want %d pair-list lines holding %q, got %q", len(want), want, text)
+	}
+	for i := range want {
+		if !strings.Contains(found[i], want[i]) {
+			t.Fatalf("pair-list line %d: want %q, got %q", i+1, want[i], found[i])
+		}
+	}
+}
+
+// unpinnedRow is a registry row for city under a key of its own that no test
+// signs with, so the registry's answer is never empty.
+func unpinnedRow(t *testing.T, city string) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return row(city, base64.StdEncoding.EncodeToString(pub))
+}
+
+// seamPins is a pinned key source that calls before and after around each
+// read of the source it wraps.
+type seamPins struct {
+	keySource
+	before, after func()
+}
+
+func (p seamPins) read(ctx context.Context) (cityKeys, error) {
+	p.before()
+	defer p.after()
+	return p.keySource.read(ctx)
+}
+
+// When the copies of the list that Open or a reload reads differ in kind, a
+// good copy beside a bad one, each earlier copy of the other kind that
+// changed what is in force writes a line of its own, after the publish and
+// before the line of the copy read last: a bad copy that kept from opening a
+// pair every good copy lists, with its reason, and a good copy that closed a
+// pair. An earlier copy that changed nothing in force writes no line.
+func TestAllowedPairsLineForEachKindOfCopy(t *testing.T) {
+	const bad = `allowed pairs copy bad kept=%d reason="line 1: want two city ids"`
+	for _, tc := range []struct {
+		name string
+		// atOpen is the list Open reads, with alpha, beta and gamma pinned,
+		// or gamma pinned only after Open when gammaLate.
+		atOpen    string
+		gammaLate bool
+		// first is the list at the reload's first read, and during the list
+		// that the reload's registry read leaves.
+		first, during string
+		lines         []string // the reload's pair lines
+		open, shut    []string // alpha's peers that pass and that are refused after it
+	}{
+		{
+			name: "a bad copy repaired, its held pair logged before", atOpen: "alpha beta\nalpha gamma\n", gammaLate: true,
+			first: "invalid\n", during: "alpha beta\nalpha gamma\n",
+			lines: []string{fmt.Sprintf(bad, 1)}, open: []string{"beta"}, shut: []string{"gamma"},
+		},
+		{
+			name: "a bad copy repaired, no pair kept from opening", atOpen: "alpha beta\n",
+			first: "invalid\n", during: "alpha beta\n",
+			open: []string{"beta"}, shut: []string{"gamma"},
+		},
+		{
+			name: "a good copy closes a pair, then the list spoiled", atOpen: "alpha beta\nalpha gamma\n",
+			first: "alpha beta\n", during: "invalid\n",
+			lines: []string{"allowed pairs copy good listed=1 added=0 removed=1 held=0", fmt.Sprintf(bad, 1)},
+			open:  []string{"beta"}, shut: []string{"gamma"},
+		},
+		{
+			name: "the list emptied, then spoiled", atOpen: "alpha beta\n",
+			first: "", during: "invalid\n",
+			lines: []string{`allowed pairs copy none file="empty" removed=1`, fmt.Sprintf(bad, 0)},
+			shut:  []string{"beta", "gamma"},
+		},
+		{
+			name: "a good copy that closes nothing, then the list spoiled", atOpen: "alpha beta\n",
+			first: "alpha beta\nalpha gamma\n", during: "invalid\n",
+			lines: []string{fmt.Sprintf(bad, 1)}, open: []string{"beta"}, shut: []string{"gamma"},
+		},
+	} {
+		t.Run("reload/"+tc.name, func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha", "beta")
+			f.addKey("gamma")
+			if tc.gammaLate {
+				f.unpin("gamma")
+			}
+			reg := newStandIn(t)
+			answer := list(unpinnedRow(t, "delta"))
+			reg.reply(200, answer)
+			f.cfg.RegistryURL = registryAddress
+			f.cfg.RegistryTransport = reg
+			path := f.writePairs(tc.atOpen)
+			f.open()
+			if tc.gammaLate {
+				f.writePin("gamma", publicKey(f.sign["gamma"]))
+			}
+			f.writePairs(tc.first)
+			reg.set(func(w http.ResponseWriter, _ *http.Request) {
+				if err := os.WriteFile(path, []byte(tc.during), 0o600); err != nil {
+					t.Error(err)
+				}
+				_, _ = io.WriteString(w, answer)
+			})
+			pairLinesAre(t, f.tickLog(), tc.lines...)
+			for _, peer := range tc.open {
+				f.call("alpha", "POST", "envelopes", f.letter("alpha", peer, "open-"+peer), 204)
+			}
+			for _, peer := range tc.shut {
+				f.call("alpha", "POST", "envelopes", f.letter("alpha", peer, "shut-"+peer), 403)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		// atOpen is the list before Open; at holds the list each of Open's
+		// gaps leaves: before or after its pin scan, or while it asks the
+		// registry.
+		atOpen string
+		at     map[readGap]string
+		lines  []string // Open's pair lines
+	}{
+		{
+			name: "a bad first copy repaired before the pin scan", atOpen: "invalid\n",
+			at:    map[readGap]string{gapBeforePins: "alpha beta\n"},
+			lines: []string{fmt.Sprintf(bad, 0), "allowed pairs copy good listed=1 added=0 removed=0 held=1"},
+		},
+		{
+			name: "the list spoiled after the pin scan and repaired while the registry is asked", atOpen: "alpha beta\n",
+			at:    map[readGap]string{gapAfterPins: "invalid\n", gapRegistryAsked: "alpha beta\n"},
+			lines: []string{fmt.Sprintf(bad, 0), "allowed pairs copy good listed=1 added=0 removed=0 held=1"},
+		},
+		{
+			name: "the list spoiled while the registry is asked", atOpen: "alpha beta\n",
+			at:    map[readGap]string{gapRegistryAsked: "invalid\n"},
+			lines: []string{fmt.Sprintf(bad, 0)},
+		},
+	} {
+		t.Run("Open/"+tc.name, func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha", "beta")
+			path := f.writePairs(tc.atOpen)
+			leave := func(gap readGap) {
+				if text, ok := tc.at[gap]; ok {
+					if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			reg := newStandIn(t)
+			answer := list(unpinnedRow(t, "delta"))
+			reg.set(func(w http.ResponseWriter, _ *http.Request) {
+				leave(gapRegistryAsked)
+				_, _ = io.WriteString(w, answer)
+			})
+			f.cfg.RegistryURL = registryAddress
+			f.cfg.RegistryTransport = reg
+			s, err := openServer(f.cfg, &f.log, seamPins{
+				keySource: keysDirectory(f.cfg.KeysDir),
+				before:    func() { leave(gapBeforePins) },
+				after:     func() { leave(gapAfterPins) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.server = s
+			pairLinesAre(t, f.logFrom(0), tc.lines...)
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "beta", "after Open"), 403)
+		})
+	}
+}
+
+// world is the state of a relay's inputs that decides whether beta may reach
+// alpha, with hub and alpha pinned throughout: whether the list names alpha
+// beta, whether beta is pinned, and whether the registry lists beta.
+type world struct{ listed, pinned, registered bool }
+
+// permits says whether inputs held in state w let beta reach alpha.
+func (w world) permits() bool { return w.listed && (w.pinned || w.registered) }
+
+func (w world) String() string {
+	words := []string{"unlisted", "unpinned", "unregistered"}
+	if w.listed {
+		words[0] = "listed"
+	}
+	if w.pinned {
+		words[1] = "pinned"
+	}
+	if w.registered {
+		words[2] = "registered"
+	}
+	return strings.Join(words, " ")
+}
+
+// inputChange is one atomic change of a relay's inputs, as an operator or
+// the registry makes it.
+type inputChange string
+
+const (
+	// changeList replaces the list file in one rename: alpha beta, or no pair.
+	changeList inputChange = "the list"
+	// changePin writes beta's pin in one rename, or removes it.
+	changePin inputChange = "beta's pin"
+	// changeRow adds beta's row to the registry's answer, or drops it.
+	changeRow inputChange = "beta's registry row"
+	// changeSwitch points the keys directory link, in one rename, at a new
+	// release whose list and beta's pin are both the other way: a change of
+	// the list and the pins at once, so only for the keys directory's own list.
+	changeSwitch inputChange = "the keys directory link"
+)
+
+// readGap is a moment between two reads of Open or a reload where a seam
+// changes the inputs: the pinned key source just before or just after the
+// pin scan, and the stand-in registry before or after it fixes its answer.
+type readGap string
+
+const (
+	gapBeforePins       readGap = "before the pin scan"
+	gapAfterPins        readGap = "after the pin scan"
+	gapRegistryAsked    readGap = "while the registry is asked"
+	gapRegistryAnswered readGap = "after the registry answers"
+)
+
+// inputs are a relay's keys directory, list and registry answer, changed only
+// through apply so that seen holds every state they were in.
+type inputs struct {
+	f        *fixture
+	keysDir  string // the keys directory as the relay names it
+	releases string // the folder of the link's releases; empty for a plain keys directory
+	list     string // the list file's path
+	delta    string // a registry row in every answer, so none is empty
+	release  int
+	now      world
+	seen     []world
+	// at holds the changes due at each gap, in order. Each runs once.
+	at map[readGap][]inputChange
+}
+
+// newInputs prepares an unopened relay whose inputs start in state start and
+// that copies the stand-in registry. With own, the list is a file of its own
+// beside a plain keys directory; otherwise it is the keys directory's own
+// file, and the keys directory is a link to a release.
+func newInputs(t *testing.T, own bool, start world) *inputs {
+	t.Helper()
+	f := relayFixture(t, "hub", "alpha")
+	in := &inputs{f: f, now: start, seen: []world{start}, delta: unpinnedRow(t, "delta"), at: make(map[readGap][]inputChange)}
+	if own {
+		in.keysDir = f.cfg.KeysDir
+		in.list = filepath.Join(t.TempDir(), "pairs")
+		f.cfg.AllowedPairs = in.list
+		in.writeList()
+		in.writePin()
+	} else {
+		in.releases = t.TempDir()
+		in.keysDir = filepath.Join(in.releases, "current")
+		in.list = filepath.Join(in.keysDir, "allowed-pairs")
+		f.cfg.KeysDir = in.keysDir
+		in.switchRelease()
+	}
+	reg := newStandIn(t)
+	reg.set(func(w http.ResponseWriter, _ *http.Request) {
+		in.fire(gapRegistryAsked)
+		answer := in.answer()
+		in.fire(gapRegistryAnswered)
+		_, _ = io.WriteString(w, answer)
+	})
+	f.cfg.RegistryURL = registryAddress
+	f.cfg.RegistryTransport = reg
+	return in
+}
+
+// open opens the relay with its seams in place: its pinned key source makes
+// the changes due before and after each pin scan.
+func (in *inputs) open() {
+	in.f.t.Helper()
+	s, err := openServer(in.f.cfg, &in.f.log, seamPins{
+		keySource: keysDirectory(in.f.cfg.KeysDir),
+		before:    func() { in.fire(gapBeforePins) },
+		after:     func() { in.fire(gapAfterPins) },
+	})
+	if err != nil {
+		in.f.t.Fatal(err)
+	}
+	in.f.server = s
+}
+
+// fire makes the changes due at gap. It runs inside Open or a reload, off the
+// test goroutine for a reload, so its helpers report with Error.
+func (in *inputs) fire(gap readGap) {
+	for _, change := range in.at[gap] {
+		in.apply(change)
+	}
+	delete(in.at, gap)
+}
+
+func (in *inputs) apply(change inputChange) {
+	switch change {
+	case changeList:
+		in.now.listed = !in.now.listed
+		in.writeList()
+	case changePin:
+		in.now.pinned = !in.now.pinned
+		in.writePin()
+	case changeRow:
+		in.now.registered = !in.now.registered
+	case changeSwitch:
+		if in.releases == "" {
+			in.f.t.Error("the keys directory is not a link")
+			return
+		}
+		in.now.listed, in.now.pinned = !in.now.listed, !in.now.pinned
+		in.switchRelease()
+	}
+	in.seen = append(in.seen, in.now)
+}
+
+// replace writes text to path in one rename, as an operator's deploy would.
+func (in *inputs) replace(path, text string) {
+	if err := os.WriteFile(path+".next", []byte(text), 0o600); err != nil {
+		in.f.t.Error(err)
+		return
+	}
+	if err := os.Rename(path+".next", path); err != nil {
+		in.f.t.Error(err)
+	}
+}
+
+func (in *inputs) listText() string {
+	if in.now.listed {
+		return "alpha beta\n"
+	}
+	return ""
+}
+
+func (in *inputs) writeList() { in.replace(in.list, in.listText()) }
+
+func (in *inputs) writePin() {
+	pin := filepath.Join(in.keysDir, "beta.pub")
+	if in.now.pinned {
+		in.replace(pin, publicKey(in.f.sign["beta"]))
+		return
+	}
+	if err := os.Remove(pin); err != nil && !errors.Is(err, os.ErrNotExist) {
+		in.f.t.Error(err)
+	}
+}
+
+// switchRelease writes a release with hub's and alpha's pins, and beta's pin
+// and the list as now says, then points the keys directory link at it in one
+// rename.
+func (in *inputs) switchRelease() {
+	in.release++
+	dir := filepath.Join(in.releases, fmt.Sprintf("release-%d", in.release))
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		in.f.t.Error(err)
+		return
+	}
+	files := map[string]string{"allowed-pairs": in.listText()}
+	for _, city := range []string{"hub", "alpha", "beta"} {
+		if city != "beta" || in.now.pinned {
+			files[city+".pub"] = publicKey(in.f.sign[city])
+		}
+	}
+	for name, text := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			in.f.t.Error(err)
+		}
+	}
+	if err := os.Symlink(dir, in.keysDir+".next"); err != nil {
+		in.f.t.Error(err)
+		return
+	}
+	if err := os.Rename(in.keysDir+".next", in.keysDir); err != nil {
+		in.f.t.Error(err)
+	}
+}
+
+func (in *inputs) answer() string {
+	rows := []string{in.delta}
+	if in.now.registered {
+		rows = append(rows, in.f.entry("beta", "beta"))
+	}
+	return list(rows...)
+}
+
+// inputStep is one change made at one gap between the reads.
+type inputStep struct {
+	change inputChange
+	gap    readGap
+}
+
+// TestAllowedPairsChangesDuringTheReads makes each change of the relay's
+// inputs, and each ordered pair of changes, at each gap between the reads of
+// Open and of a reload: the list, beta's pin, beta's registry row and, when
+// the list is the keys directory's own, the keys directory link switched to a
+// release with the list and beta's pin both the other way. Afterwards beta
+// may reach alpha only if one state the inputs were in during the reads
+// permits it: the list names the pair, and beta holds a pin or a registry row.
+//
+// One pair of changes falls outside that (nextPairs): the keys directory
+// switched before the pin scan and back after it, which gives the pins of one
+// release and both copies of the list of another. For it the pair must close
+// by the reload that confirms beta's pin is gone, two reloads later.
+func TestAllowedPairsChangesDuringTheReads(t *testing.T) {
+	var starts []world
+	for _, listed := range []bool{false, true} {
+		for _, pinned := range []bool{false, true} {
+			for _, registered := range []bool{false, true} {
+				// A start that permits the pair permits whatever follows.
+				if w := (world{listed, pinned, registered}); !w.permits() {
+					starts = append(starts, w)
+				}
+			}
+		}
+	}
+	for _, mode := range []struct {
+		name string
+		open bool
+		// gaps are the gaps between the reads, in the order they come.
+		gaps []readGap
+	}{
+		// Open reads the list, the pins, the list, the registry, the list.
+		{"Open", true, []readGap{gapBeforePins, gapAfterPins, gapRegistryAsked, gapRegistryAnswered}},
+		// A reload reads the list, the registry, the pins, the list.
+		{"reload", false, []readGap{gapRegistryAsked, gapBeforePins, gapAfterPins}},
+	} {
+		for _, form := range []struct {
+			name    string
+			own     bool
+			changes []inputChange
+		}{
+			{"default list", false, []inputChange{changeList, changePin, changeRow, changeSwitch}},
+			{"own list", true, []inputChange{changeList, changePin, changeRow}},
+		} {
+			var sequences [][]inputStep
+			for i, first := range mode.gaps {
+				for _, a := range form.changes {
+					sequences = append(sequences, []inputStep{{a, first}})
+					for _, second := range mode.gaps[i:] {
+						for _, b := range form.changes {
+							sequences = append(sequences, []inputStep{{a, first}, {b, second}})
+						}
+					}
+				}
+			}
+			for _, start := range starts {
+				for _, steps := range sequences {
+					words := make([]string, len(steps))
+					for i, step := range steps {
+						words[i] = string(step.change) + " " + string(step.gap)
+					}
+					switchedAround := len(steps) == 2 && steps[0].change == changeSwitch && steps[1].change == changeSwitch &&
+						slices.Index(mode.gaps, steps[0].gap) < slices.Index(mode.gaps, gapAfterPins) && steps[1].gap == gapAfterPins
+					t.Run(mode.name+"/"+form.name+"/from "+start.String()+"/"+strings.Join(words, ", then "), func(t *testing.T) {
+						t.Parallel()
+						in := newInputs(t, form.own, start)
+						schedule := func() {
+							for _, step := range steps {
+								in.at[step.gap] = append(in.at[step.gap], step.change)
+							}
+						}
+						if mode.open {
+							schedule()
+						}
+						in.open()
+						if !mode.open {
+							schedule()
+							tick(t, in.f.server, 1)
+						}
+						if len(in.at) != 0 {
+							t.Fatalf("changes never made: %v", in.at)
+						}
+						reaches := func() bool { return in.f.server.pair(in.f.server.trusted.Load(), "beta", "alpha") }
+						if !reaches() || slices.ContainsFunc(in.seen, world.permits) {
+							return
+						}
+						seen := make([]string, len(in.seen))
+						for i, w := range in.seen {
+							seen[i] = w.String()
+						}
+						if !switchedAround {
+							t.Fatalf("beta reaches alpha after %s, though no state of its inputs during the reads permits it: %s", mode.name, strings.Join(seen, ", then "))
+						}
+						tick(t, in.f.server, 2)
+						if reaches() {
+							t.Fatalf("beta still reaches alpha two reloads after %s whose inputs went %s", mode.name, strings.Join(seen, ", then "))
+						}
+					})
+				}
+			}
+		}
 	}
 }
