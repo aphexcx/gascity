@@ -19,7 +19,7 @@ func TestBDVersionRangeCheck(t *testing.T) {
 			name:        "bd 1.3 in range",
 			report:      BDVersionRangeReport{Version: "1.3.4", Parsed: true, Supported: true, Series: "1.3"},
 			wantStatus:  StatusOK,
-			wantMessage: "bd 1.3.4 (supported)",
+			wantMessage: "bd 1.3.4 (supported; an older release series than this gc's linked beads library v1.4.0, so gc serves every store through the bd CLI)",
 		},
 		{
 			name:        "bd 1.4 in range",

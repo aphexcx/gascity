@@ -1,6 +1,11 @@
 package doctor
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/contract"
+)
 
 // BDVersionRangeReport is the caller's verdict on the bd binary the city runs
 // (its workspace pin, else bd on PATH). The version policy (the supported
@@ -63,8 +68,29 @@ func (c *BDVersionRangeCheck) Run(_ *CheckContext) *CheckResult {
 	default:
 		r.Status = StatusOK
 		r.Message = fmt.Sprintf("bd %s (supported)", rep.Version)
+		if note := bdSeriesBackendNote(rep.Version); note != "" {
+			r.Message = fmt.Sprintf("bd %s (supported; %s)", rep.Version, note)
+		}
 	}
 	return r
+}
+
+// bdSeriesBackendNote states which store serves the city's scopes beside this
+// bd, from the same decision the native store's bd_series gate makes: a bd of
+// another release series than the linked beads library keeps every scope on
+// the bd CLI. It is empty for the library's own series, where the beads-store
+// row reports the selection per scope.
+func bdSeriesBackendNote(version string) string {
+	verdict := contract.ClassifyBDSeries(version, beads.PinnedLibraryVersion)
+	switch {
+	case !verdict.Known:
+		return ""
+	case verdict.Older:
+		return fmt.Sprintf("an older release series than this gc's linked beads library v%s, so gc serves every store through the bd CLI", verdict.LibraryVersion)
+	case verdict.Newer:
+		return fmt.Sprintf("a newer release series than this gc's linked beads library v%s, so gc serves every store through the bd CLI", verdict.LibraryVersion)
+	}
+	return ""
 }
 
 // CanFix returns false: gc never installs or changes bd.
