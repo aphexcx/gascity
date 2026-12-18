@@ -25,10 +25,12 @@ type poolRoute struct {
 const poolSlotRetryLimit = 3
 
 type poolSlotRetry struct {
-	holder  string
-	stalls  int
-	starts  atomic.Int32
-	alerted bool
+	holder       string
+	retryToken   string
+	stalls       int
+	starts       atomic.Int32
+	alerted      bool
+	loggedNoMail bool
 }
 
 // The serial demand builder owns the map and collision state. An async
@@ -38,11 +40,31 @@ type poolSlotRetry struct {
 type poolSlotHistory map[poolRoute]*poolSlotRetry
 
 type poolSlotAlert struct {
-	route  poolRoute
-	holder string
+	route poolRoute
+	retry *poolSlotRetry
+}
+
+// An explicit retry replaces the start counter, even after a sweep. In-flight
+// starts keep the old counter. The route's collision and delivery history stay.
+func (h poolSlotHistory) rearm(route poolRoute, token string) {
+	old := h[route]
+	if token == "" || (old != nil && old.retryToken == token) {
+		return
+	}
+	next := &poolSlotRetry{retryToken: token}
+	if old != nil {
+		next.holder, next.stalls = old.holder, old.stalls
+		next.alerted, next.loggedNoMail = old.alerted, old.loggedNoMail
+	}
+	h[route] = next
 }
 
 func (bp *agentBuildParams) indexPoolRoutes(work []beads.Bead, refs []string, partial bool) {
+	// A targeted dispatcher tick or one-shot build cannot enforce a start
+	// bound. Leave routed sleeper selection to the stateful controller.
+	if bp.poolHistory == nil {
+		return
+	}
 	bp.poolRoutes = make(map[poolRoute]bool)
 	for i, b := range work {
 		template := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
@@ -50,7 +72,9 @@ func (bp *agentBuildParams) indexPoolRoutes(work []beads.Bead, refs []string, pa
 			continue
 		}
 		key := storeScopedBeadKey{StoreRef: normalizeDemandStoreRef(refs[i]), ID: b.ID}
-		bp.poolRoutes[poolRoute{template, key}] = true
+		route := poolRoute{template, key}
+		bp.poolRoutes[route] = true
+		bp.poolHistory.rearm(route, strings.TrimSpace(b.Metadata[beadmeta.PoolRetryMetadataKey]))
 	}
 	if !partial {
 		for route := range bp.poolHistory {
@@ -73,9 +97,6 @@ func (bp *agentBuildParams) canonicalPoolRoute(a *config.Agent, req SessionReque
 // observePoolSlot tracks consecutive obstructions. Selection clears the
 // streak, but only a cold start reported by the worker spends a retry.
 func (bp *agentBuildParams) observePoolSlot(route poolRoute, holder string, stalled bool) {
-	if bp.poolHistory == nil {
-		return
-	}
 	retry := bp.poolHistory[route]
 	if retry == nil {
 		retry = &poolSlotRetry{}
@@ -88,23 +109,32 @@ func (bp *agentBuildParams) observePoolSlot(route poolRoute, holder string, stal
 	}
 	retry.stalls++
 	if !retry.alerted && (retry.stalls >= poolSlotRetryLimit || retry.starts.Load() >= poolSlotRetryLimit) {
-		bp.poolSlotAlerts = append(bp.poolSlotAlerts, poolSlotAlert{route, retry.holder})
-		retry.alerted = true
+		bp.poolSlotAlerts = append(bp.poolSlotAlerts, poolSlotAlert{route, retry})
 	}
 }
 
 func (r DesiredStateResult) sendPoolSlotAlerts(provider mail.Provider, to string, stderr io.Writer) {
 	for _, alert := range r.poolSlotAlerts {
-		route := alert.route
+		route, retry := alert.route, alert.retry
+		if retry.alerted {
+			continue
+		}
 		subject := fmt.Sprintf("Pool %s stalled on %s", route.template, route.work.ID)
-		body := fmt.Sprintf("Pool %s cannot serve ticket %s (%s). Holding session %s. Check the session hold, drain and claim diagnostics.", route.template, route.work.ID, route.work.StoreRef, alert.holder)
+		body := fmt.Sprintf("Pool %s cannot serve ticket %s (%s). Last session %s. Check the session hold, drain and claim diagnostics. "+
+			"After repair, set %s to a new non-empty value on this ticket to retry without restarting the controller.",
+			route.template, route.work.ID, route.work.StoreRef, retry.holder, beadmeta.PoolRetryMetadataKey)
 		if provider == nil || strings.TrimSpace(to) == "" {
-			fmt.Fprintf(stderr, "%s: %s (no mail provider or [session] park_alert_to)\n", subject, body) //nolint:errcheck
+			if !retry.loggedNoMail {
+				fmt.Fprintf(stderr, "%s: %s (no mail provider or [session] park_alert_to)\n", subject, body) //nolint:errcheck
+				retry.loggedNoMail = true
+			}
 			continue
 		}
 		if _, err := provider.Send(workStartMailSender, to, subject, body); err != nil {
 			fmt.Fprintf(stderr, "%s: alert to %s failed: %v\n", subject, to, err) //nolint:errcheck
+			continue
 		}
+		retry.alerted = true
 	}
 }
 
