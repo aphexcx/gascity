@@ -1146,13 +1146,30 @@ func TestBdFingerprinterLooksUpAnUnpinnedBdOnEveryTickWithoutLoadingConfig(t *te
 // A configured workspace.env PATH selects bd by being searched, and every bd
 // subprocess's environment searches it afresh (applyWorkspacePinnedBdBinary).
 // The monitor searches it on every tick too, rather than keeping the
-// executable the search found when the selection was decided: a newer bd
-// installed in an earlier directory of that PATH, with the older one left in
-// place and the config untouched, changes the fingerprint on the next tick,
-// and the bd_series check that follows, reading the bd a subprocess now runs,
-// stands the store down. The store's schema has not moved, so only bd_series
-// can see this.
+// executable the search found when the selection was decided: a bd of another
+// release series installed in an earlier directory of that PATH, with the
+// first one left in place and the config untouched, changes the fingerprint on
+// the next tick, and the bd_series check that follows, reading the bd a
+// subprocess now runs, stands the store down. The store's schema has not
+// moved, so only bd_series can see this.
 func TestNativeStandDownMonitorSeesANewerBdEarlierOnTheWorkspacePath(t *testing.T) {
+	assertStandDownOnABdInstalledEarlierOnTheWorkspacePath(t, beadstest.NewerSeriesBDVersion())
+}
+
+// Gate finding 5 on PR 210: the store is at the library's schema and served
+// natively beside a bd of the library's series, then the workspace PATH moves
+// to an older bd (1.3.x for the fork's 1.4 library). That bd refuses the
+// store's schema, so the native store must stand down rather than keep
+// writing a store the agents' bd cannot read.
+func TestNativeStandDownMonitorSeesAnOlderBdEarlierOnTheWorkspacePath(t *testing.T) {
+	assertStandDownOnABdInstalledEarlierOnTheWorkspacePath(t, beadstest.OlderSeriesBDVersion())
+}
+
+func assertStandDownOnABdInstalledEarlierOnTheWorkspacePath(t *testing.T, laterVersion string) {
+	t.Helper()
+	if laterVersion == "" {
+		t.Fatalf("no bd version of another series than the linked library %s", beads.PinnedLibraryVersion)
+	}
 	root := t.TempDir()
 	city := filepath.Join(root, "city")
 	newerDir, olderDir := filepath.Join(root, "opt-new-bin"), filepath.Join(root, "opt-old-bin")
@@ -1165,11 +1182,14 @@ func TestNativeStandDownMonitorSeesANewerBdEarlierOnTheWorkspacePath(t *testing.
 	t.Setenv("PATH", t.TempDir()) // only the workspace PATH may answer
 	at := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	olderBd, newerBd := filepath.Join(olderDir, "bd"), filepath.Join(newerDir, "bd")
-	writeTestBd(t, olderBd, "#!/bin/sh\necho bd version 1.3.4\n", at)
+	// The bd first installed is the library's own series: the one pairing the
+	// native store serves beside.
+	firstVersion := "bd version " + beadstest.LinkedSeriesBDVersion()
+	writeTestBd(t, olderBd, "#!/bin/sh\necho "+firstVersion+"\n", at)
 
 	// bd_series reads `bd version` from the bd a bd subprocess runs: the pin
 	// its environment carries.
-	versions := map[string]string{olderBd: "bd version 1.3.4", newerBd: "bd version " + beadstest.NewerSeriesBDVersion()}
+	versions := map[string]string{olderBd: firstVersion, newerBd: "bd version " + laterVersion}
 	var versionReadFrom []string
 	ceilingMain, ceilingIgnored := beads.PinnedSchemaCursors()
 	checker := contract.PreflightChecker{
@@ -1209,20 +1229,20 @@ func TestNativeStandDownMonitorSeesANewerBdEarlierOnTheWorkspacePath(t *testing.
 
 	h.monitor.tick()
 	if beads.NativeDoltStoreStoodDown(store) || !slices.Equal(versionReadFrom, []string{olderBd}) {
-		t.Fatalf("baseline tick: fenced=%v, bd version read from %q; want the older bd read and the store kept native", beads.NativeDoltStoreStoodDown(store), versionReadFrom)
+		t.Fatalf("baseline tick: fenced=%v, bd version read from %q; want the first bd read and the store kept native", beads.NativeDoltStoreStoodDown(store), versionReadFrom)
 	}
 
-	writeTestBd(t, newerBd, "#!/bin/sh\necho bd version "+beadstest.NewerSeriesBDVersion()+"\n", at) // installed earlier on the workspace PATH
+	writeTestBd(t, newerBd, "#!/bin/sh\necho bd version "+laterVersion+"\n", at) // installed earlier on the workspace PATH
 	newerResolved, err := filepath.EvalSymlinks(newerBd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.monitor.tick()
 	if len(fingerprints) != 2 || fingerprints[1] == fingerprints[0] || !strings.HasPrefix(fingerprints[1], newerResolved+"|") {
-		t.Fatalf("fingerprints = %q, want the second to name the newer bd %s", fingerprints, newerResolved)
+		t.Fatalf("fingerprints = %q, want the second to name the later bd %s", fingerprints, newerResolved)
 	}
 	if !slices.Equal(versionReadFrom, []string{olderBd, newerBd}) {
-		t.Fatalf("bd version read from %q, want the older bd, then the newer one a subprocess now runs", versionReadFrom)
+		t.Fatalf("bd version read from %q, want the first bd, then the later one a subprocess now runs", versionReadFrom)
 	}
 	if rec, ok := beads.NativeStandDownFor(beads.NativeDoltStoreScope(store)); !ok || rec.Gate != string(contract.PreflightCheckBDSeries) || !beads.NativeDoltStoreStoodDown(store) {
 		t.Fatalf("latch = %+v %v, fenced=%v; want the store stood down on bd_series", rec, ok, beads.NativeDoltStoreStoodDown(store))

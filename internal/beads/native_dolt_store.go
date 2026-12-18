@@ -877,6 +877,12 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 			// open. Terminal; the old handle must not take another write.
 			return s.standDownOnSchemaSkew(err)
 		}
+		if nativeSchemaRefusal(err) {
+			// The reopen's own cursor read (or the library's consent gate)
+			// found the store no longer at the library's schema. Terminal for
+			// the same reason: the store behind this handle has changed.
+			return s.standDownOnSchemaRefusal(err)
+		}
 		return err
 	}
 	if fresh == nil {

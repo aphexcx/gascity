@@ -38,3 +38,32 @@ func TestAheadSchemaCursorsArePastTheLinkedLibrary(t *testing.T) {
 		t.Fatalf("AheadSchemaCursors() = %d, %d, want %d, %d", main, ignored, libMain+1, libIgnored+1)
 	}
 }
+
+func TestPreviousSeriesVersion(t *testing.T) {
+	for in, want := range map[string]string{
+		"v1.4.0":      "1.3.0",
+		"1.3.2":       "1.2.0",
+		"v1.4.0-rc.4": "1.3.0",
+		"v1.10.3":     "1.9.0",
+		"v2.0.0":      "",
+		"dev":         "",
+		"":            "",
+	} {
+		if got := previousSeriesVersion(in); got != want {
+			t.Errorf("previousSeriesVersion(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The fixtures mean what bd_series decides: the library's own series, and an
+// older one.
+func TestLinkedAndOlderSeriesBDVersionsClassifyAsTheirNames(t *testing.T) {
+	linked := contract.ClassifyBDSeries("bd version "+LinkedSeriesBDVersion(), beads.PinnedLibraryVersion)
+	if !linked.Known || linked.Newer || linked.Older {
+		t.Fatalf("ClassifyBDSeries(%q) = %+v, want the library's own series", LinkedSeriesBDVersion(), linked)
+	}
+	older := contract.ClassifyBDSeries("bd version "+OlderSeriesBDVersion(), beads.PinnedLibraryVersion)
+	if !older.Known || !older.Older {
+		t.Fatalf("ClassifyBDSeries(%q) = %+v, want an older series", OlderSeriesBDVersion(), older)
+	}
+}

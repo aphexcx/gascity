@@ -47,7 +47,7 @@ func TestPreflightBDSeriesGate(t *testing.T) {
 	}{
 		{name: "same series release", line: "bd version 1.3.2 (Homebrew)", want: PreflightCheckPass, wantVerdict: PreflightVerdictEligible},
 		{name: "same series newer patch", line: "bd version 1.3.4 (Homebrew)", want: PreflightCheckPass, wantVerdict: PreflightVerdictEligible},
-		{name: "older series is not this gate's business", line: "bd version 1.2.2 (abc)", want: PreflightCheckPass, wantVerdict: PreflightVerdictEligible},
+		{name: "older series", line: "bd version 1.2.2 (abc)", want: PreflightCheckFail, wantInSumm: "bd 1.2.x is an older release series than this gc's linked beads library v1.3.2", wantVerdict: PreflightVerdictBlocked},
 		{name: "bd 1.4 release candidate", line: "bd version 1.4.0-rc.4 (Build: release/1.4.0@7c0e969e2)", want: PreflightCheckFail, wantInSumm: "bd 1.4.x is a newer release series than this gc's linked beads library v1.3.2", wantVerdict: PreflightVerdictBlocked},
 		{name: "bd 1.4 GA", line: "bd version 1.4.0 (Homebrew)", want: PreflightCheckFail, wantInSumm: "gc uses the bd CLI for this scope", wantVerdict: PreflightVerdictBlocked},
 		{name: "bd 2.0", line: "bd version 2.0.0", want: PreflightCheckFail, wantInSumm: "bd 2.0.x", wantVerdict: PreflightVerdictBlocked},
@@ -135,11 +135,12 @@ func TestPreflightSchemaCompatGate(t *testing.T) {
 		{name: "equal", cursors: cursorsAt(66, 26), want: PreflightCheckPass},
 		{name: "main ahead", cursors: cursorsAt(74, 31), want: PreflightCheckFail, wantInSumm: "database main-lane schema is v74, ahead of the linked beads library's v66 (schema skew); gc uses the bd CLI"},
 		{name: "ignored ahead only", cursors: cursorsAt(66, 31), want: PreflightCheckFail, wantInSumm: "database ignored-lane schema is v31, ahead of the linked beads library's v26"},
-		{name: "behind is not gated", cursors: cursorsAt(60, 20), want: PreflightCheckPass},
-		{name: "fresh database", cursors: cursorsAt(0, 0), want: PreflightCheckPass},
+		{name: "main behind", cursors: cursorsAt(60, 20), want: PreflightCheckFail, wantInSumm: "database main-lane schema is v60, behind the linked beads library's v66"},
+		{name: "ignored behind only", cursors: cursorsAt(66, 20), want: PreflightCheckFail, wantInSumm: "database ignored-lane schema is v20, behind the linked beads library's v26"},
+		{name: "fresh database", cursors: cursorsAt(0, 0), want: PreflightCheckFail, wantInSumm: "database main-lane schema is v0, behind"},
 		{name: "unreadable", cursors: func(string) (int, int, bool, error) { return 0, 0, false, errors.New("dial: refused") }, want: PreflightCheckWarn, wantInSumm: "could not be confirmed"},
 		{name: "not readable without error", cursors: func(string) (int, int, bool, error) { return 0, 0, false, nil }, want: PreflightCheckWarn, wantInSumm: "could not be confirmed"},
-		{name: "external endpoint deferred", cursors: func(string) (int, int, bool, error) { return 0, 0, false, errors.New("access denied") }, deferID: true, want: PreflightCheckPass, wantInSumm: "deferred to native-open verification"},
+		{name: "external endpoint deferred", cursors: func(string) (int, int, bool, error) { return 0, 0, false, errors.New("access denied") }, deferID: true, want: PreflightCheckWarn, wantInSumm: "gc does not open it natively"},
 		{name: "nil reader", cursors: nil, want: PreflightCheckWarn, wantInSumm: "not configured"},
 	}
 	for _, tt := range tests {
@@ -217,13 +218,16 @@ func TestClassifyBDSeries(t *testing.T) {
 		bd, lib   string
 		known     bool
 		newer     bool
+		older     bool
 		bdSeries  string
 		libSeries string
 	}{
 		{bd: "bd version 1.3.4 (Homebrew)", lib: "v1.3.2", known: true, newer: false, bdSeries: "1.3", libSeries: "1.3"},
 		{bd: "1.4.0-rc.4 (Build: release/1.4.0@7c0e969e2)", lib: "v1.3.2", known: true, newer: true, bdSeries: "1.4", libSeries: "1.3"},
 		{bd: "bd version 1.4.0", lib: "1.3.3-0.20261001000000-abcdefabcdef", known: true, newer: true, bdSeries: "1.4", libSeries: "1.3"},
-		{bd: "bd version 1.2.2 (x)", lib: "v1.3.2", known: true, newer: false, bdSeries: "1.2", libSeries: "1.3"},
+		{bd: "bd version 1.2.2 (x)", lib: "v1.3.2", known: true, newer: false, older: true, bdSeries: "1.2", libSeries: "1.3"},
+		{bd: "bd version 1.3.1 (43ba1e2eb: 43ba1e2ebfb3)", lib: "v1.4.0", known: true, older: true, bdSeries: "1.3", libSeries: "1.4"},
+		{bd: "bd version 1.4.0 (1d8f5523d: 1d8f5523dfdf)", lib: "v1.4.0", known: true, bdSeries: "1.4", libSeries: "1.4"},
 		{bd: "bd version 2.0.0", lib: "v1.3.2", known: true, newer: true, bdSeries: "2.0", libSeries: "1.3"},
 		{bd: "bd version dev", lib: "v1.3.2", known: false},
 		{bd: "", lib: "v1.3.2", known: false},
@@ -231,8 +235,8 @@ func TestClassifyBDSeries(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got := ClassifyBDSeries(tt.bd, tt.lib)
-		if got.Known != tt.known || got.Newer != tt.newer {
-			t.Errorf("ClassifyBDSeries(%q, %q) = %+v, want known=%v newer=%v", tt.bd, tt.lib, got, tt.known, tt.newer)
+		if got.Known != tt.known || got.Newer != tt.newer || got.Older != tt.older {
+			t.Errorf("ClassifyBDSeries(%q, %q) = %+v, want known=%v newer=%v older=%v", tt.bd, tt.lib, got, tt.known, tt.newer, tt.older)
 			continue
 		}
 		if tt.known && (got.BDSeries != tt.bdSeries || got.LibrarySeries != tt.libSeries) {
@@ -388,7 +392,8 @@ func TestCheckSchemaCompatMatchesPreflight(t *testing.T) {
 		{name: "equal", main: 66, ignored: 26, want: PreflightCheckPass},
 		{name: "main ahead", main: 74, ignored: 26, want: PreflightCheckFail},
 		{name: "ignored ahead", main: 66, ignored: 31, want: PreflightCheckFail},
-		{name: "behind", main: 60, ignored: 20, want: PreflightCheckPass},
+		{name: "behind", main: 60, ignored: 20, want: PreflightCheckFail},
+		{name: "ignored behind", main: 66, ignored: 20, want: PreflightCheckFail},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checker := schemaGateChecker("", cursorsAt(tc.main, tc.ignored))
