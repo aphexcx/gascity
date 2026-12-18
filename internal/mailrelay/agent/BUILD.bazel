@@ -39,6 +39,7 @@ go_test(
         "content_test.go",
         "door_test.go",
         "e2e_test.go",
+        "files_test.go",
         "fixture_test.go",
         "keys_test.go",
         "outage_fixture_test.go",

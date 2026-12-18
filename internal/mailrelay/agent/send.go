@@ -34,9 +34,11 @@ var errUnfitMail = errors.New("refusing the mail")
 var errUnconfirmed = errors.New("the relay did not confirm the mail")
 
 // Outgoing is one mail to send. To is a peer's city id, a slash and an
-// address in that city; From is the sender's address in this city.
+// address in that city; From is the sender's address in this city. Files
+// are the paths of files the mail carries.
 type Outgoing struct {
 	To, From, Subject, Body string
+	Files                   []string
 }
 
 // Send seals one mail to the peer's newest key and posts it to the relay.
