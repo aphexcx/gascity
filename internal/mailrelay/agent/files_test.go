@@ -696,3 +696,100 @@ func TestSetAsideMailFilesItsFilesLate(t *testing.T) {
 		t.Fatalf("logged %d saved lines, want 1: %q", len(saved), saved)
 	}
 }
+
+// filesUnder returns every file under root, by its path from root.
+func filesUnder(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && path == root {
+				return filepath.SkipDir
+			}
+			return err
+		}
+		if !d.IsDir() {
+			rel, _ := filepath.Rel(root, path)
+			out = append(out, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A mail the city refuses for good keeps none of the files its try saved,
+// and a later mail under the same id is filed naming only its own files,
+// with no file of the refused mail beside them (read 1's sequence).
+func TestRefusedMailLeavesNoFilesAndASameIDMailFilesOnlyItsOwn(t *testing.T) {
+	hub, alpha := pair(t)
+	city := newSessionCity(t, "reader")
+	rel := newScriptedRelay()
+	a := attach("a.txt", []byte("file A"))
+	b := attach("b.txt", []byte("file-B-secret"))
+	refused := mailTo("nobody")
+	refused.Body = carryFiles(refused.Body, "m-dup", []attachment{a, b})
+	filed := mailTo("reader")
+	filed.Body = carryFiles(filed.Body, "m-dup", []attachment{a})
+	rel.add(1, seal(t, hub, alpha, "m-dup", time.Now(), refused))
+	rel.add(2, seal(t, hub, alpha, "m-dup", time.Now(), filed))
+	run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
+	city.recorder.await(t, "alpha to file the second mail", func() bool { return len(city.inbox("reader")) == 1 })
+	run.stop(t)
+	if n := countDrops(alpha.log, "m-dup", "refused"); n != 1 {
+		t.Fatalf("dropped the refused mail %d times: %q", n, alpha.log.lines("drop "))
+	}
+	root := filepath.Join(alpha.settings.StateDir, filesDir)
+	want := filepath.Join(root, "hub", mailFolder("m-dup"), "1", "a.txt")
+	got := savedFiles(t, city.inbox("reader")[0].Body)
+	if len(got) != 1 || got[0].path != want {
+		t.Fatalf("the filed mail names %+v, want only %s", got, want)
+	}
+	if left := filesUnder(t, root); len(left) != 1 || filepath.Join(root, left[0]) != want {
+		t.Fatalf("files on disk: %q, want only the filed mail's a.txt", left)
+	}
+}
+
+// The folder a mail's files were saved in is used again only when it holds
+// exactly those files and nothing else: an extra numbered folder, an extra
+// file in a numbered folder or an extra entry beside them is other content.
+func TestSavedFolderIsReusedOnlyForExactlyTheSameFiles(t *testing.T) {
+	files := []attachment{attach("a.txt", []byte("A")), attach("b.txt", []byte("B"))}
+	for _, tc := range []struct {
+		name  string
+		extra func(t *testing.T, mailDir string)
+	}{
+		{"nothing more", func(*testing.T, string) {}},
+		{"an extra numbered folder", func(t *testing.T, mailDir string) {
+			if err := os.Mkdir(filepath.Join(mailDir, "3"), privateDirMode); err != nil {
+				t.Fatal(err)
+			}
+			putFile(t, filepath.Join(mailDir, "3"), "c.txt", []byte("C"))
+		}},
+		{"an extra file in a numbered folder", func(t *testing.T, mailDir string) {
+			putFile(t, filepath.Join(mailDir, "2"), "c.txt", []byte("C"))
+		}},
+		{"an extra entry beside the numbered folders", func(t *testing.T, mailDir string) {
+			putFile(t, mailDir, "notes", []byte("C"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if _, fresh, refusal, err := saveFiles(root, "hub", "M1", files); err != nil || !fresh || refusal != nil {
+				t.Fatalf("first save: fresh %v, refusal %+v, %v", fresh, refusal, err)
+			}
+			tc.extra(t, filepath.Join(root, "hub", mailFolder("M1")))
+			paths, fresh, refusal, err := saveFiles(root, "hub", "M1", files)
+			switch {
+			case err != nil || fresh:
+				t.Fatalf("second save: fresh %v, %v", fresh, err)
+			case tc.name == "nothing more" && (refusal != nil || len(paths) != len(files)):
+				t.Fatalf("the same files were not used again: %+v", refusal)
+			case tc.name != "nothing more" && (refusal == nil || refusal.code != "conflict"):
+				t.Fatalf("a folder with %s was used again: %q, %+v", tc.name, paths, refusal)
+			}
+		})
+	}
+}

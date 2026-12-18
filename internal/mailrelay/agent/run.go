@@ -466,7 +466,8 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		r.log.printf("skip number=%d id=%q from=%s reason=seen", dl.Number, label.ID, label.From)
 		return r.advance(dl.Number)
 	}
-	if m, err = r.unpack(dl.Number, label, m); err != nil {
+	m, fresh, err := r.unpack(dl.Number, label, m)
+	if err != nil {
 		return false, err
 	}
 	fileCtx := ctx
@@ -502,8 +503,10 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		if err := r.in.remember(key, now); err != nil {
 			return false, err
 		}
+		r.removeFresh(dl.Number, label, fresh)
 		return r.advance(dl.Number)
 	case filingRefused:
+		r.removeFresh(dl.Number, label, fresh)
 		return r.drop(dl, label, "refused", res.detail)
 	case filingAmbiguous, filingTooLarge:
 		reason := "ambiguous-recipient"

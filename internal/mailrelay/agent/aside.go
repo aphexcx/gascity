@@ -171,7 +171,9 @@ func (r *receiver) retryOne(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	if m, err = r.unpack(held.Delivery.Number, label, m); err != nil {
+	// A set-aside mail is never refused for good here: a folder this try
+	// saves stays for the next try, which uses it again.
+	if m, _, err = r.unpack(held.Delivery.Number, label, m); err != nil {
 		return err
 	}
 	key := filingKey(label.From, label.ID)

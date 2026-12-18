@@ -354,16 +354,18 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 		return nil, false, nil, fmt.Errorf("making the files folder: %w", err)
 	}
 	mailDir := filepath.Join(cityDir, mailFolder(id))
+	names := make([]string, len(files))
 	rel := make([]string, len(files))
 	paths = make([]string, len(files))
 	for i, f := range files {
-		rel[i] = filepath.Join(strconv.Itoa(i+1), savedName(f.name))
+		names[i] = savedName(f.name)
+		rel[i] = filepath.Join(strconv.Itoa(i+1), names[i])
 		paths[i] = filepath.Join(mailDir, rel[i])
 	}
 	info, err := os.Lstat(mailDir)
 	switch {
 	case err == nil:
-		if info.IsDir() && sameFiles(mailDir, rel, files) {
+		if info.IsDir() && sameFiles(mailDir, names, files) {
 			return paths, false, nil, nil
 		}
 		return nil, false, &filesRefusal{code: "conflict", sentence: "files were saved earlier under this mail's id with other content"}, nil
@@ -427,17 +429,33 @@ func writeReceived(dir, rel string, data []byte) (err error) {
 	return nil
 }
 
-// sameFiles reports whether mailDir holds each file, a regular file with
-// the same bytes, at its path.
-func sameFiles(mailDir string, rel []string, files []attachment) bool {
-	for i, f := range files {
-		path := filepath.Join(mailDir, rel[i])
+// sameFiles reports whether mailDir holds exactly the files and nothing
+// else: the numbered folders 1 to n, each holding only its file under its
+// saved name in names, a regular file with the same bytes.
+func sameFiles(mailDir string, names []string, files []attachment) bool {
+	entries, err := os.ReadDir(mailDir)
+	if err != nil || len(entries) != len(files) {
+		return false
+	}
+	// A folder's entries have distinct names, so n distinct numbers from 1
+	// to n are each of them once.
+	for _, e := range entries {
+		n, err := strconv.Atoi(e.Name())
+		if err != nil || n < 1 || n > len(files) || strconv.Itoa(n) != e.Name() || !e.IsDir() {
+			return false
+		}
+		sub := filepath.Join(mailDir, e.Name())
+		inner, err := os.ReadDir(sub)
+		if err != nil || len(inner) != 1 || inner[0].Name() != names[n-1] || !inner[0].Type().IsRegular() {
+			return false
+		}
+		path := filepath.Join(sub, names[n-1])
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(f.data)) {
+		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(files[n-1].data)) {
 			return false
 		}
 		data, err := os.ReadFile(path)
-		if err != nil || !bytes.Equal(data, f.data) {
+		if err != nil || !bytes.Equal(data, files[n-1].data) {
 			return false
 		}
 	}
@@ -489,12 +507,13 @@ func paragraphBreak(text string) string {
 // unpack saves the files a received mail carries and returns the mail to
 // file: its body names each saved file's path, size and sha256 in place of
 // the files block, or says in one sentence why none was saved. A mail
-// without a block is returned as it came. An error means the files could
-// not be written; the mail is tried again.
-func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (envelope.Mail, error) {
+// without a block is returned as it came. folder is the mail's files folder
+// when this call wrote it, and empty otherwise. An error means the files
+// could not be written; the mail is tried again.
+func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (_ envelope.Mail, folder string, _ error) {
 	text, block, found := splitFiles(m.Body, label.ID)
 	if !found {
-		return m, nil
+		return m, "", nil
 	}
 	files, refusal := parseFiles(block, label.ID)
 	var paths []string
@@ -502,13 +521,16 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 	if refusal == nil {
 		root, err := filepath.Abs(filepath.Join(r.s.StateDir, filesDir))
 		if err != nil {
-			return envelope.Mail{}, fmt.Errorf("finding the files folder: %w", err)
+			return envelope.Mail{}, "", fmt.Errorf("finding the files folder: %w", err)
 		}
 		r.filesMu.Lock()
 		paths, fresh, refusal, err = saveFiles(root, label.From, label.ID, files)
 		r.filesMu.Unlock()
 		if err != nil {
-			return envelope.Mail{}, err
+			return envelope.Mail{}, "", err
+		}
+		if fresh {
+			folder = filepath.Join(root, label.From, mailFolder(label.ID))
 		}
 	}
 	if refusal != nil {
@@ -519,7 +541,7 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 		r.log.printf("%s", line)
 		r.status.fault(Fault{At: r.d.Now(), Kind: "files-refused", Number: number, From: label.From, ID: label.ID, Detail: refusal.code})
 		m.Body = refusedBody(text, refusal)
-		return m, nil
+		return m, "", nil
 	}
 	if fresh {
 		for _, f := range files {
@@ -527,5 +549,23 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 		}
 	}
 	m.Body = deliveredBody(text, paths, files)
-	return m, nil
+	return m, folder, nil
+}
+
+// removeFresh removes the files folder one try of a mail saved, once the
+// city has refused that mail for good, so no saved file is left that no
+// filed mail names. It is given only a folder that same try wrote, never
+// one an earlier try or another mail saved.
+func (r *receiver) removeFresh(number int64, label envelope.Label, folder string) {
+	if folder == "" {
+		return
+	}
+	r.filesMu.Lock()
+	err := os.RemoveAll(folder)
+	r.filesMu.Unlock()
+	if err != nil {
+		r.log.printf("files-remove-failed number=%d id=%q from=%s error=%q", number, label.ID, label.From, err.Error())
+		return
+	}
+	r.log.printf("files-removed number=%d id=%q from=%s", number, label.ID, label.From)
 }
