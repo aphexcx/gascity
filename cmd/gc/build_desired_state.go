@@ -3767,6 +3767,7 @@ func realizePoolDesiredSessionsAt(
 				}
 				if tp.routedPoolWakeID != "" || item.plan != nil {
 					bp.observePoolSlot(route, sbInfo.ID, false)
+					tp.routedPoolRetry = bp.poolHistory[route]
 				}
 			}
 			if usesTransientPoolSlotIdentity(cfgAgent) {
@@ -4836,12 +4837,12 @@ func selectOrPlanPoolSessionBead(
 		return info, slot, nil, err
 	}
 	route, routed := bp.canonicalPoolRoute(cfgAgent, request)
-	if retry := bp.poolHistory[route]; routed && retry != nil && retry.starts >= poolSlotRetryLimit {
+	if retry := bp.poolHistory[route]; routed && retry != nil && retry.starts.Load() >= poolSlotRetryLimit {
 		// A live holder can still finish claiming. Only suppress another
 		// cold start, including a replacement for a retired holder.
 		if holder, ok := bp.sessionBeads.FindInfoByID(retry.holder); !ok || !poolSessionIsLiveInfo(holder) {
 			bp.observePoolSlot(route, retry.holder, true)
-			return session.Info{}, 0, nil, fmt.Errorf("pool %q session %s failed to claim %s after %d starts", template, retry.holder, request.WorkBeadID, retry.starts)
+			return session.Info{}, 0, nil, fmt.Errorf("pool %q session %s failed to claim %s after %d cold runtime starts", template, retry.holder, request.WorkBeadID, retry.starts.Load())
 		}
 	}
 	if canonical, ok := findReusableCanonicalNonExpandingPoolSessionInfoForRequest(bp, cfgAgent, template, request, decisionTime, used); ok {

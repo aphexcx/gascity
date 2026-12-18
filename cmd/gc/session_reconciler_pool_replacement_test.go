@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -422,22 +423,27 @@ func canonicalPoolFixture(t *testing.T, state, reason, blocker string) (*config.
 		}},
 	}
 	store := beads.NewMemStore()
+	return cfg, store, seedCanonicalPoolHolder(t, store, "lane", state, reason, blocker)
+}
+
+func seedCanonicalPoolHolder(t *testing.T, store beads.Store, name, state, reason, blocker string) beads.Bead {
+	t.Helper()
 	metadata := map[string]string{
-		"template": "lane", "agent_name": "lane", "alias": "lane",
-		"session_name": "s-lane", "pool_managed": "true",
+		"template": name, "agent_name": name, "alias": name,
+		"session_name": "s-" + name, "pool_managed": "true",
 		"state": state, "sleep_reason": reason, "slept_at": "2026-03-08T11:00:00Z",
 	}
 	if blocker != "" {
 		metadata[blocker] = "2099-01-01T00:00:00Z"
 	}
 	holder, err := store.Create(beads.Bead{
-		Title: "lane", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "template:lane", "agent:lane"},
+		Title: name, Type: sessionBeadType, Labels: []string{sessionBeadLabel, "template:" + name, "agent:" + name},
 		Metadata: metadata,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return cfg, store, holder
+	return holder
 }
 
 func TestCanonicalPoolRoutedWake(t *testing.T) {
@@ -483,7 +489,147 @@ func TestCanonicalPoolRoutedWake(t *testing.T) {
 	}
 }
 
+// Each tick rebuilds demand with the same route history and reconciles the
+// resulting sessions, including any holders created or rebound by the build.
+func canonicalPoolTicks(t *testing.T, cfg *config.City, store beads.Store, dops drainOps) func(runtime.Provider, int, ...startExecutionOption) int {
+	t.Helper()
+	var log bytes.Buffer
+	build := standaloneBuildAgentsFnWithSessionBeads(cfg.Workspace.Name, t.TempDir(), time.Time{}, &log)
+	mailbox := mail.NewFake()
+	dt := newDrainTracker()
+	tick := 0
+	return func(sp runtime.Provider, wantMail int, opts ...startExecutionOption) int {
+		t.Helper()
+		tick++
+		snapshot, err := loadSessionBeadSnapshot(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds := build(cfg, sp, store, nil, snapshot, nil)
+		ds.sendPoolSlotAlerts(mailbox, cfg.Session.ParkAlertTo, &log)
+		msgs, err := mailbox.Inbox(cfg.Session.ParkAlertTo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(msgs) != wantMail || (wantMail == 0 && strings.Contains(log.String(), "failed to claim")) {
+			t.Fatalf("tick %d: got %d alerts, want %d: %s", tick, len(msgs), wantMail, log.String())
+		}
+		rows, err := loadSessionBeads(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts = append(opts, withStartStabilityWaiter(immediateStartStabilityWaiter),
+			withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter))
+		return reconcileSessionBeads(t.Context(), rows, ds.State, configuredSessionNamesWithSnapshot(cfg, cfg.Workspace.Name, snapshot),
+			cfg, sp, store, dops, ds.AssignedWorkBeads, nil, dt, ds.PoolDesiredCounts, false, nil,
+			cfg.Workspace.Name, nil, &clock.Fake{Time: time.Now()}, events.Discard, 0, 0, io.Discard, io.Discard, opts...)
+	}
+}
+
+func TestCanonicalPoolRoutedDeferredStart(t *testing.T) {
+	const budget = config.DefaultMaxWakesPerTick
+	for _, tc := range []struct {
+		name  string
+		lanes int
+		hold  bool
+	}{
+		{"wake budget", 3*budget + 1, false},
+		{"in-flight limit", budget + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, store, _ := canonicalPoolFixture(t, "asleep", "drained", "")
+			for i := 2; i <= tc.lanes; i++ {
+				a := cfg.Agents[0]
+				a.Name = fmt.Sprintf("lane%02d", i)
+				cfg.Agents = append(cfg.Agents, a)
+				seedCanonicalPoolHolder(t, store, a.Name, "asleep", "drained", "")
+			}
+			for _, a := range cfg.Agents {
+				createRoutedReadyBeadForReplacement(t, store, a.Name, "waiting")
+			}
+			tick := canonicalPoolTicks(t, cfg, store, newFakeDrainOps())
+			sp := newGatedStartProvider()
+			if tc.hold {
+				tracker := &asyncStartTracker{}
+				opts := []startExecutionOption{withAsyncStartExecution(), withAsyncStartLimiter(newAsyncStartLimiter(budget)), withAsyncStartTracker(tracker)}
+				if got := tick(sp, 0, opts...); got != budget {
+					t.Fatalf("first tick scheduled %d starts, want %d", got, budget)
+				}
+				held := sp.waitForStarts(t, budget)
+				for i := 2; i <= 3; i++ {
+					if got := tick(sp, 0, opts...); got != 0 {
+						t.Fatalf("tick %d scheduled %d starts with the limiter full", i, got)
+					}
+				}
+				for _, name := range held {
+					sp.release(name)
+				}
+				if !tracker.wait(hangBudget) {
+					t.Fatal("held starts did not finish")
+				}
+			} else {
+				for i := 1; i <= 3; i++ {
+					if got := tick(sp.Fake, 0); got != budget {
+						t.Fatalf("tick %d started %d sessions, want %d", i, got, budget)
+					}
+				}
+			}
+			if got := tick(sp.Fake, 0); got != 1 {
+				t.Fatalf("first free tick started %d sessions, want the deferred holder", got)
+			}
+			for _, a := range cfg.Agents {
+				name := "s-" + a.Name
+				if got := sp.CountCalls("Start", name); got != 1 || !sp.IsRunning(name) {
+					t.Errorf("%s: got %d starts, want one running holder", name, got)
+				}
+			}
+		})
+	}
+}
+
 func TestCanonicalPoolRoutedStall(t *testing.T) {
+	t.Run("repeated drain without claim", func(t *testing.T) {
+		cfg, store, _ := canonicalPoolFixture(t, "asleep", "drained", "")
+		createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
+		sp, dops := runtime.NewFake(), newFakeDrainOps()
+		tick := canonicalPoolTicks(t, cfg, store, dops)
+		for i := 1; i <= 3; i++ {
+			tick(sp, 0)
+			names, err := sp.ListRunning("")
+			if err != nil || len(names) != 1 {
+				t.Fatalf("start %d: running = %v, err = %v", i, names, err)
+			}
+			if err := dops.setDrainAck(names[0]); err != nil {
+				t.Fatal(err)
+			}
+			stops := &asyncStartTracker{}
+			tick(sp, 0, withAsyncDrainAckStopTracker(stops))
+			if !stops.wait(hangBudget) || sp.IsRunning(names[0]) {
+				t.Fatalf("start %d: %s did not drain", i, names[0])
+			}
+			// The retiring holder still owns the name on this pass. Its
+			// third unclaimed start exhausts the route even after replacement.
+			wantMail := 0
+			if i == 3 {
+				wantMail = 1
+			}
+			tick(sp, wantMail)
+		}
+		for range 3 {
+			if got := tick(sp, 1); got != 0 {
+				t.Fatalf("scheduled %d more starts after three unclaimed drains", got)
+			}
+		}
+		var starts int
+		for _, call := range sp.SnapshotCalls() {
+			if call.Method == "Start" {
+				starts++
+			}
+		}
+		if starts != 3 {
+			t.Fatalf("got %d runtime starts, want 3", starts)
+		}
+	})
 	for _, tc := range []struct {
 		name      string
 		heldTicks int
@@ -491,7 +637,6 @@ func TestCanonicalPoolRoutedStall(t *testing.T) {
 	}{
 		{"held past bound", 6, 1},
 		{"clears before bound", 2, 0},
-		{"repeated drain without claim", 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, store, holder := canonicalPoolFixture(t, "asleep", "drained", "")
@@ -525,7 +670,7 @@ func TestCanonicalPoolRoutedStall(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := tc.wantMail
-				if tick < 3 || (tc.heldTicks == 0 && tick == 3) {
+				if tick < 3 {
 					want = 0
 				}
 				if len(msgs) != want {

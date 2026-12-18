@@ -2417,7 +2417,11 @@ func startPreparedStartCandidate(
 	if err != nil {
 		return true, err
 	}
-	return handle.StartResolvedWithPreparation(ctx, item.cfg.Command, item.cfg, prepare)
+	started, err := handle.StartResolvedWithPreparation(ctx, item.cfg.Command, item.cfg, prepare)
+	if retry := item.candidate.tp.routedPoolRetry; started && retry != nil {
+		retry.starts.Add(1)
+	}
+	return started, err
 }
 
 func runtimeObservationLive(obs worker.LiveObservation) bool {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -18,19 +19,22 @@ type poolRoute struct {
 	work     storeScopedBeadKey
 }
 
-// Allow a stop and its finalization to straddle two passes. A third
-// obstruction is persistent. Likewise, never grant a fourth cold start
-// to the same unclaimed route, even if the previous holder was retired.
+// Alert on the third consecutive name collision. Allow three cold runtime
+// starts per unclaimed route, even across replacement holders. Selecting
+// a holder that cannot start this tick costs nothing.
 const poolSlotRetryLimit = 3
 
 type poolSlotRetry struct {
-	holder         string
-	stalls, starts int
-	alerted        bool
+	holder  string
+	stalls  int
+	starts  atomic.Int32
+	alerted bool
 }
 
-// One city's serial demand builder owns the history. Keep the budget through
-// a live interlude until the ticket is claimed, withdrawn or rerouted.
+// The serial demand builder owns the map and collision state. An async
+// reconciler only increments the start counter on the entry it received.
+// Removing a claimed, withdrawn or rerouted ticket detaches any late result
+// from a future route, while a live interlude preserves the count.
 type poolSlotHistory map[poolRoute]*poolSlotRetry
 
 type poolSlotAlert struct {
@@ -66,6 +70,8 @@ func (bp *agentBuildParams) canonicalPoolRoute(a *config.Agent, req SessionReque
 	return route, bp.poolRoutes[route]
 }
 
+// observePoolSlot tracks consecutive obstructions. Selection clears the
+// streak, but only a cold start reported by the worker spends a retry.
 func (bp *agentBuildParams) observePoolSlot(route poolRoute, holder string, stalled bool) {
 	if bp.poolHistory == nil {
 		return
@@ -78,11 +84,10 @@ func (bp *agentBuildParams) observePoolSlot(route poolRoute, holder string, stal
 	retry.holder = holder
 	if !stalled {
 		retry.stalls = 0
-		retry.starts++
 		return
 	}
 	retry.stalls++
-	if !retry.alerted && (retry.stalls >= poolSlotRetryLimit || retry.starts >= poolSlotRetryLimit) {
+	if !retry.alerted && (retry.stalls >= poolSlotRetryLimit || retry.starts.Load() >= poolSlotRetryLimit) {
 		bp.poolSlotAlerts = append(bp.poolSlotAlerts, poolSlotAlert{route, retry.holder})
 		retry.alerted = true
 	}
