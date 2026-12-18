@@ -402,6 +402,17 @@ func SortBeads(items []Bead, order SortOrder) {
 	sortBeadsForQuery(items, order)
 }
 
+// SortMergedList restores the order of a list assembled from multiple
+// batches. Without an explicit sort, use bd's default priority and newest
+// first ordering so that batching doesn't give earlier batches precedence.
+func SortMergedList(items []Bead, order SortOrder) {
+	if order == SortDefault {
+		sortBeadsNativeDefaultOrder(items)
+		return
+	}
+	sortBeadsForQuery(items, order)
+}
+
 // SortBeadsReadyOrder sorts ready results into the canonical
 // (priority, created_at, id) ascending order used by the SQL-backed ready
 // readers, matching CachedReady's own ordering (#3208). Callers that assemble

@@ -226,6 +226,27 @@ func TestBoundedTaskQueueKeepsBacklogAndReportsGrowth(t *testing.T) {
 	waitGroupOrFail(t, &ran, "every queued task")
 }
 
+func TestBoundedTaskQueueReportsNextBacklogWhileLastTaskRuns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var stderr bytes.Buffer
+		q := newBoundedTaskQueue(1, 2, &stderr)
+		first, last := make(chan struct{}), make(chan struct{})
+		q.Submit("running", func() { <-first })
+		synctest.Wait()
+		q.Submit("waiting", func() {})
+		q.Submit("last of first backlog", func() { <-last })
+		close(first)
+		synctest.Wait() // The last task is running and nothing is waiting.
+		q.Submit("waiting again", func() {})
+		q.Submit("second backlog", func() {})
+		close(last)
+		synctest.Wait()
+		if strings.Count(stderr.String(), "2 passes waiting") != 2 || !strings.Contains(stderr.String(), "second backlog") {
+			t.Fatalf("stderr = %q, want the first warning for each backlog", stderr.String())
+		}
+	})
+}
+
 // TestBoundedTaskQueueWorkersExitWhenIdle pins that an idle queue holds no
 // goroutines: workers start on demand and leave once the queue drains, so the
 // controller's queue needs no shutdown.
@@ -350,5 +371,55 @@ func TestApplyBeadEventToStoresKeepsAutocloseBehindABacklog(t *testing.T) {
 	}
 	if !strings.Contains(reported.String(), "passes waiting") {
 		t.Fatalf("queue stderr = %q, want the backlog reported", reported.String())
+	}
+}
+
+func TestDelayedAutoclosePreservesWorkAttachedAfterReopen(t *testing.T) {
+	store := beads.NewMemStore()
+	work, err := store.Create(beads.Bead{Title: "work", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(work.ID); err != nil {
+		t.Fatal(err)
+	}
+	var pending func()
+	prev := beadCloseAutocloseDispatch
+	beadCloseAutocloseDispatch = func(_ string, fn func()) { pending = fn }
+	t.Cleanup(func() { beadCloseAutocloseDispatch = prev })
+	cs := &controllerState{beadStores: map[string]beads.Store{"test": store}}
+	cs.runBeadCloseAutoclose(work.ID, store, "")
+	if pending == nil {
+		t.Fatal("close was not dispatched")
+	}
+
+	open := "open"
+	if err := store.Update(work.ID, beads.UpdateOpts{Status: &open}); err != nil {
+		t.Fatal(err)
+	}
+	attached, err := store.Create(beads.Bead{Title: "new attachment", Type: "molecule", ParentID: work.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := store.Create(beads.Bead{
+		Title: "new stepless workflow",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+			beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+			beadmeta.SourceBeadIDMetadataKey:    work.ID,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMetadata(work.ID, beadmeta.SourceWorkflowIDMetadataKey, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	pending()
+	for _, b := range []beads.Bead{attached, root} {
+		if got, err := store.Get(b.ID); err != nil || got.Status != open {
+			t.Errorf("%s after delayed close: status=%q, err=%v, want open", b.Title, got.Status, err)
+		}
 	}
 }

@@ -19,6 +19,23 @@ func envValues(env []string, key string) []string {
 	return out
 }
 
+func TestExecEnvForBdExactIDsIgnoreDirectoryLabels(t *testing.T) {
+	const key = "BD_DIRECTORY_LABELS"
+	base := []string{key + `={"city":"restricted"}`}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"list", "--json", "--id", "bd-1,bd-2"}, "{}"},
+		{[]string{"list", "--json", "--limit", "0"}, `{"city":"restricted"}`},
+	} {
+		got := execEnvFor("bd", base, nil, tc.args...)
+		if vals := envValues(got, key); len(vals) != 1 || vals[0] != tc.want {
+			t.Errorf("bd %v: %s = %v, want [%s]", tc.args, key, vals, tc.want)
+		}
+	}
+}
+
 func TestExecEnvForBd_InjectsAutoBackupOptOut(t *testing.T) {
 	// Every bd subprocess spawned through the runner must carry the
 	// auto-backup opt-out (ga-yfbs28): bd's PersistentPostRun backup_export
