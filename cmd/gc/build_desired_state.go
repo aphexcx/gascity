@@ -179,6 +179,7 @@ type DesiredStateResult struct {
 	// each entry into one event, so a gap that otherwise only stalls work
 	// silently is countable on the event bus. Empty on a healthy city.
 	ControlDispatcherScopeGaps []ControlDispatcherScopeGap
+	poolSlotAlerts             []poolSlotAlert
 }
 
 // ControlDispatcherScopeGap names one scope — the city, or one rig — that owns
@@ -545,6 +546,7 @@ func buildDesiredStateWithSessionBeadsAt(
 	trace *sessionReconcilerTraceCycle,
 	stderr io.Writer,
 	refusals *claimRefusalLog,
+	history ...poolSlotHistory,
 ) DesiredStateResult {
 	citySt, _ := loadSuspensionState(fsys.OSFS{}, cityPath)
 	if effectiveCitySuspended(cfg, citySt) {
@@ -1131,6 +1133,10 @@ func buildDesiredStateWithSessionBeadsAt(
 		startDeferral.filterWithRefs(assignedWorkBeads, assignedWorkStoreRefs, true)
 		poolOwnedWorkBeads, poolWorkBeads, poolWorkStoreRefs := poolDemandAssignedWork(cfg, cityPath, store, sessionBeads.OpenInfos(), assignedWorkBeads, assignedWorkStoreRefs, startDeferral.deferred)
 		bp.assignedWorkBeads = poolOwnedWorkBeads
+		if len(history) > 0 {
+			bp.poolHistory = history[0]
+		}
+		bp.indexPoolRoutes(unassignedRoutedBeads, unassignedRoutedStoreRefs, unassignedRoutedPartial)
 		bp.poolStartDeferredTriggers = startDeferral.deferred
 		bp.poolScaleCheckPartialTemplates = poolScaleCheckPartialTemplates
 		bp.providerHealthSnapshot = loadProviderHealthSnapshot(cityPath)
@@ -1384,6 +1390,7 @@ func buildDesiredStateWithSessionBeadsAt(
 		SessionOccupancyInfos:              sessionOccupancyInfos,
 		BeaconTime:                         beaconTime,
 		ControlDispatcherScopeGaps:         controlDispatcherScopeGaps,
+		poolSlotAlerts:                     bp.poolSlotAlerts,
 	}
 }
 
@@ -3592,6 +3599,14 @@ func realizePoolDesiredSessionsAt(
 					// debug-level: fires every tick during a red episode; not operator noise
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (provider red, fresh create blocked)\n", qualifiedName, err) //nolint:errcheck
 				case errors.Is(err, errPoolSessionNameUnavailable):
+					if route, ok := bp.canonicalPoolRoute(cfgAgent, request); ok {
+						for _, occupant := range freshPoolOccupancyInfos(bp) {
+							if !isFailedCreateSessionInfo(occupant) && infoIdentifiesAsCanonical(occupant, qualifiedName) {
+								bp.observePoolSlot(route, occupant.ID, true)
+								break
+							}
+						}
+					}
 					// The slot's runtime name is a function of its identity, so
 					// it cannot be worked around by minting another one — that
 					// is exactly the leak this replaced. The holder is named in
@@ -3746,6 +3761,15 @@ func realizePoolDesiredSessionsAt(
 			tp.InstanceName = qualifiedInstance
 			tp.PoolSlot = poolSlot
 			_, tp.cityPoolDemandSelected = bp.cityPoolRigDemand[qualifiedName]
+			if route, ok := bp.canonicalPoolRoute(cfgAgent, item.request); ok {
+				if isPoolSessionSlotFreeableInfo(sbInfo) {
+					tp.routedPoolWakeID = sbInfo.ID
+				}
+				if tp.routedPoolWakeID != "" || item.plan != nil {
+					bp.observePoolSlot(route, sbInfo.ID, false)
+					tp.routedPoolRetry = bp.poolHistory[route]
+				}
+			}
 			if usesTransientPoolSlotIdentity(cfgAgent) {
 				clearPoolTemplateRuntimeIdentity(&tp)
 			} else {
@@ -4812,6 +4836,15 @@ func selectOrPlanPoolSessionBead(
 		info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, *preferred)
 		return info, slot, nil, err
 	}
+	route, routed := bp.canonicalPoolRoute(cfgAgent, request)
+	if retry := bp.poolHistory[route]; routed && retry != nil && retry.starts.Load() >= poolSlotRetryLimit {
+		// A live holder can still finish claiming. Only suppress another
+		// cold start, including a replacement for a retired holder.
+		if holder, ok := bp.sessionBeads.FindInfoByID(retry.holder); !ok || !poolSessionIsLiveInfo(holder) {
+			bp.observePoolSlot(route, retry.holder, true)
+			return session.Info{}, 0, nil, fmt.Errorf("pool %q session %s failed to claim %s after %d cold runtime starts", template, retry.holder, request.WorkBeadID, retry.starts.Load())
+		}
+	}
 	if canonical, ok := findReusableCanonicalNonExpandingPoolSessionInfoForRequest(bp, cfgAgent, template, request, decisionTime, used); ok {
 		slot := claimDesiredPoolSlotInfo(bp.city, cfgAgent, canonical, usedSlots)
 		info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, canonical)
@@ -4835,6 +4868,12 @@ func selectOrPlanPoolSessionBead(
 	}
 	if !bp.hasCompleteSessionSnapshot() {
 		return session.Info{}, 0, nil, errPoolSessionCreatePartial
+	}
+	if routed {
+		if holder, ok := bp.routedPoolSleeper(cfgAgent, decisionTime, used); ok {
+			info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, holder)
+			return info, 0, nil, err
+		}
 	}
 	slot, err := claimFreshPoolSlotWithPreference(bp, cfgAgent, usedSlots, request.PreferredSlot)
 	if err != nil {

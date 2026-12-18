@@ -4064,6 +4064,14 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	)
 	awakeInput.DeferredTriggers = reconcileOpts.poolStartDeferredTriggers
 	awakeInput.CityPoolDemandSessions = selectedCityPoolDemandSessions(desiredState)
+	for _, tp := range desiredState {
+		if tp.routedPoolWakeID != "" {
+			if awakeInput.RoutedPoolWakeIDs == nil {
+				awakeInput.RoutedPoolWakeIDs = make(map[string]bool)
+			}
+			awakeInput.RoutedPoolWakeIDs[tp.routedPoolWakeID] = true
+		}
+	}
 	awakeDecisions := ComputeAwakeSet(awakeInput)
 	wakeEvals := awakeSetToWakeEvals(awakeDecisions, awakeInput.SessionBeads)
 

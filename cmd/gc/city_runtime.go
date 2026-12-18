@@ -4005,6 +4005,10 @@ func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trac
 	// This keeps the event one-for-one with the stderr line the same build
 	// printed.
 	emitControlDispatcherScopeGapEvents(cr.rec, cr.cityName, result.ControlDispatcherScopeGaps, time.Now())
+	if len(result.poolSlotAlerts) > 0 {
+		policy := cr.workStartFailurePolicy(nil, nil)
+		result.sendPoolSlotAlerts(policy.mail, policy.alertTo, cr.stderr)
+	}
 	return result
 }
 
