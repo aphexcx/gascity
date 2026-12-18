@@ -284,7 +284,8 @@ func isClosedProductionTLSConfig(config *tls.Config) bool {
 	if config == nil {
 		return false
 	}
-	return config.Rand == nil && config.Time == nil &&
+	randConfigured := config.Rand != nil //nolint:staticcheck // SA1019: this read refuses a config that sets the deprecated Rand; production leaves it nil.
+	return !randConfigured && config.Time == nil &&
 		config.Certificates == nil &&
 		config.GetCertificate == nil && config.GetClientCertificate == nil && config.GetConfigForClient == nil &&
 		config.VerifyPeerCertificate == nil && config.VerifyConnection == nil &&
