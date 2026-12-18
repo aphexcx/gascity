@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
@@ -65,18 +66,25 @@ func (c pairsCopy) keep(inForce map[cityPair]bool) map[cityPair]bool {
 }
 
 // nextPairs returns the pairs that Open or a reload puts in force, from
-// inForce, the pairs in force before it, and the two copies of the list it
-// read just before and just after its pin scan. Each good copy closes the
-// pairs it drops. When the reads of the keys were whole, the pairs both
-// copies list open, provided neither copy is bad: a bad copy on either read
-// opens nothing. A pair thus opens only when the list named it on both sides
-// of the pin scan, so a keys directory that changes during the reads never
-// joins a pin of one state to a pair of another.
-func nextPairs(inForce map[cityPair]bool, before, after pairsCopy, whole bool) map[cityPair]bool {
-	if whole && before.file != pairsBad && after.file != pairsBad {
-		return after.keep(before.pairs)
+// inForce, the pairs in force before it, and the copies of the list it read,
+// in the order read: the first before any read of the keys, the last after
+// every read of the keys, pinned and registry, and any between them after
+// one of those reads. Each good copy closes the pairs it drops. When the
+// reads of the keys were whole, the pairs every copy lists open, provided no
+// copy is bad: a bad copy on any read opens nothing. A pair thus opens only
+// when the list named it before and after every read of the keys, so a list
+// or keys directory that changes during the reads never joins a key of one
+// state to a pair of another.
+func nextPairs(inForce map[cityPair]bool, whole bool, first pairsCopy, later ...pairsCopy) map[cityPair]bool {
+	copies := append([]pairsCopy{first}, later...)
+	next := inForce
+	if whole && !slices.ContainsFunc(copies, func(c pairsCopy) bool { return c.file == pairsBad }) {
+		next = first.pairs
 	}
-	return after.keep(before.keep(inForce))
+	for _, c := range copies {
+		next = c.keep(next)
+	}
+	return next
 }
 
 // pairsLocation is where the allowed-pairs file is read: a directory as the
@@ -214,16 +222,17 @@ func (s *Server) publishStaged(pairs map[cityPair]bool) {
 	s.pending = nil
 }
 
-// openPairs publishes Open's keys with the pairs of the two copies of the
-// list Open read just before and just after its pin scan. Open's reads of
-// the keys are whole and hold no retired key, so every pair both copies list
+// openPairs publishes Open's keys with the pairs of the three copies of the
+// list Open read: just before its pin scan, just after it, and after its
+// registry copy, which Open reads after the pins. Open's reads of the keys
+// are whole and hold no retired key, so every pair all three copies list
 // whose two cities hold a key opens (nextPairs). A bad copy opens nothing.
-// The line reports the copy read after the pins. A relay that finds no file
-// logs nothing, as a relay before the list did.
-func (s *Server) openPairs(before, after pairsCopy) {
+// The line reports the copy read last, after the registry. A relay that
+// finds no file logs nothing, as a relay before the list did.
+func (s *Server) openPairs(beforePins, afterPins, afterRegistry pairsCopy) {
 	s.pairsLogged = pairsMissing
-	s.publishStaged(nextPairs(nil, before, after, true))
-	s.logPairs(after, nil)
+	s.publishStaged(nextPairs(nil, true, beforePins, afterPins, afterRegistry))
+	s.logPairs(afterRegistry, nil)
 }
 
 // refreshTrust re-reads the pair list, the registry, the pinned keys and the
@@ -259,7 +268,7 @@ func (s *Server) refreshTrust(ctx context.Context) {
 	pinsWhole := s.refreshKeys()
 	after := readPairs(s.pairsAt)
 	registryWhole := s.copyRegistry(ctx, listed, readErr, pinsWhole)
-	s.publishStaged(nextPairs(current, before, after, pinsWhole && registryWhole))
+	s.publishStaged(nextPairs(current, pinsWhole && registryWhole, before, after))
 	s.logPairs(after, current)
 }
 

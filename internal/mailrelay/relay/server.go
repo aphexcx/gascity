@@ -45,8 +45,10 @@ const (
 // The optional allowed-pairs file lists the city pairs, besides the hub's, that
 // may exchange mail and keys: two whitespace-separated city IDs per line, in
 // either order, and lines starting with # are comments. Replace it atomically.
-// Open and each trust reload read it just before and just after the pinned
-// signing keys, and a pair opens only when both reads list it.
+// Open and each trust reload read it before they read any signing key and
+// again after they have read them all, pinned and registry; Open, which
+// copies the registry after the pins, also reads it between the two. A pair
+// opens only when every read lists it.
 type Config struct {
 	Hub, KeysDir, StorePath string
 	// AllowedPairs is the allowed-pairs file's path. Empty means the file
@@ -157,19 +159,21 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 	if registry != nil {
 		s.registry = registry
 	}
-	// The list is read on both sides of the pin scan, before the slow
-	// registry read, so the pairs that open match the pins (openPairs).
+	// The list is read on both sides of the pin scan and again after the
+	// registry copy, so the pairs that open match the pins and the registry
+	// keys (openPairs). The hub check needs only the pins, so it refuses to
+	// start before any registry request.
 	pairsBefore := readPairs(s.pairsAt)
 	if err := s.reloadKeys(); err != nil {
 		return nil, errors.Join(err, st.db.Close())
 	}
-	pairsAfter := readPairs(s.pairsAt)
+	pairsAfterPins := readPairs(s.pairsAt)
 	if s.pinned[cfg.Hub] == nil {
 		return nil, errors.Join(fmt.Errorf("hub city %q has no pinned signing key in the keys directory", cfg.Hub), st.db.Close())
 	}
 	listed, readErr := s.readRegistry(context.Background())
 	s.copyRegistry(context.Background(), listed, readErr, true)
-	s.openPairs(pairsBefore, pairsAfter)
+	s.openPairs(pairsBefore, pairsAfterPins, readPairs(s.pairsAt))
 	if err := st.sweep(context.Background(), s.now()); err != nil {
 		return nil, errors.Join(err, st.db.Close())
 	}
