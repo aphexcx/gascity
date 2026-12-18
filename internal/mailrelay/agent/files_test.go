@@ -5,13 +5,24 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
 )
 
 // fileEntry matches one line the receiving agent adds to a delivered body
@@ -134,5 +145,554 @@ func TestFilesRideARelayMail(t *testing.T) {
 				t.Fatalf("the relay store holds %.24q of a file in the clear", secret)
 			}
 		}
+	}
+
+	// The log names each saved file by its name, size and sha256, and
+	// carries no path, no file byte and no body.
+	lines := alpha.log.lines("saved ")
+	if len(lines) != len(files) {
+		t.Fatalf("alpha logged %d saved lines, want %d: %q", len(lines), len(files), lines)
+	}
+	for i, f := range files {
+		want := fmt.Sprintf("file=%q size=%d sha256=%s", f.name, len(f.data), sha256Hex(f.data))
+		if !strings.Contains(lines[i], want) || !strings.Contains(lines[i], fmt.Sprintf("id=%q from=hub", id)) {
+			t.Fatalf("saved line %q lacks %q", lines[i], want)
+		}
+	}
+	for _, city := range []*cityFixture{hub, alpha} {
+		log := city.log.String()
+		for _, secret := range []string{string(text), bodySentinel, subjectSentinel, alpha.settings.StateDir, src} {
+			if strings.Contains(log, secret) {
+				t.Fatalf("%s log carries %.32q", city.id, secret)
+			}
+		}
+	}
+}
+
+// attach is a file as a sender's agent carries it.
+func attach(name string, data []byte) attachment {
+	return attachment{name: name, size: len(data), sum: sha256.Sum256(data), data: data}
+}
+
+// receive has alpha take each sealed mail from hub, in order, through a
+// scripted relay, and returns what it filed for reader.
+func receive(t *testing.T, hub, alpha *cityFixture, mails ...envelope.Mail) []mail.Message {
+	t.Helper()
+	rel := newScriptedRelay()
+	city := newCityAPI(t, "alpha", "reader")
+	for i, m := range mails {
+		rel.add(int64(i+1), seal(t, hub, alpha, m.ID, time.Now(), m))
+	}
+	run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
+	city.recorder.await(t, "alpha to file every mail", func() bool { return len(city.inbox("reader")) == len(mails) })
+	run.stop(t)
+	return city.inbox("reader")
+}
+
+// filesMail is a mail from hub's writer to alpha's reader with body.
+func filesMail(id, body string) envelope.Mail {
+	return envelope.Mail{From: "writer", To: "reader", Subject: subjectSentinel, Body: body, ID: id}
+}
+
+// A file whose bytes do not match the sha256 its block states refuses the
+// mail's files, all of them: none is saved, the body is filed with one
+// sentence saying so, and the log names the file by name, size and the
+// sha256 it stated.
+func TestFilesWithAShaMismatchAreAllRefused(t *testing.T) {
+	hub, alpha := pair(t)
+	good := attach("good.txt", []byte("good file sentinel\n"))
+	bad := attach("bad.bin", []byte{0, 1, 2, 3, 4, 5})
+	stated := sha256.Sum256([]byte("other bytes"))
+	body := carryFiles(bodySentinel, "m1", []attachment{good, bad})
+	body = strings.Replace(body, hex.EncodeToString(bad.sum[:]), hex.EncodeToString(stated[:]), 1)
+
+	got := receive(t, hub, alpha, filesMail("m1", body))[0]
+	want := bodySentinel + "\n\nThe mail relay agent refused this mail's files: \"bad.bin\" did not match its sha256; no file was saved.\n"
+	if got.Body != want {
+		t.Fatalf("filed body %q, want %q", got.Body, want)
+	}
+	if _, err := os.Stat(filepath.Join(alpha.settings.StateDir, filesDir)); !os.IsNotExist(err) {
+		t.Fatalf("a refused mail made the files folder: %v", err)
+	}
+	refused := alpha.log.lines("files-refused ")
+	if len(refused) != 1 || !strings.Contains(refused[0], fmt.Sprintf(`reason=sha256-mismatch file="bad.bin" size=6 sha256=%x`, stated)) {
+		t.Fatalf("files-refused log: %q", refused)
+	}
+	if saved := alpha.log.lines("saved "); len(saved) != 0 {
+		t.Fatalf("alpha logged saved files: %q", saved)
+	}
+}
+
+// refusedSend sends one mail with files from hub and returns the refusal;
+// the relay must see no request and hub's state folder must not be made.
+func refusedSend(t *testing.T, hub *cityFixture, body string, paths []string) error {
+	t.Helper()
+	rel := newScriptedRelay()
+	_, err := Send(context.Background(), hub.settings, hub.deps(rel.transport(), nil),
+		Outgoing{To: "alpha/reader", From: "writer", Subject: subjectSentinel, Body: body, Files: paths})
+	if err == nil {
+		t.Fatal("the send went through")
+	}
+	if !errors.Is(err, errUnfitMail) || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("refusal %q is not one sentence refusing the mail", err)
+	}
+	if reqs := rel.recorder.all(); len(reqs) != 0 {
+		t.Fatalf("the relay saw %d requests for a refused mail", len(reqs))
+	}
+	if _, statErr := os.Stat(hub.settings.StateDir); !os.IsNotExist(statErr) {
+		t.Fatalf("a refused mail made the state folder: %v", statErr)
+	}
+	return err
+}
+
+// A file over the bound refuses the mail before any request. The sentence
+// says what does fit, and that larger files are not carried yet; the room
+// it names is exact for one file.
+func TestFilesOverTheBoundAreRefusedBeforeAnyRequest(t *testing.T) {
+	hub, _ := pair(t)
+	src := t.TempDir()
+	big := putFile(t, src, "release.tar", bytes.Repeat([]byte{7}, 100*1024))
+	err := refusedSend(t, hub, bodySentinel, []string{big})
+	room := regexp.MustCompile(`room for about (\d+) bytes of files`).FindStringSubmatch(err.Error())
+	if room == nil || !strings.Contains(err.Error(), "its files come to 102400 bytes") || !strings.HasSuffix(err.Error(), "larger files are not carried yet") {
+		t.Fatalf("refusal %q does not say what fits and that larger files are not carried", err)
+	}
+	fit, _ := strconv.Atoi(room[1])
+	if fit < 90*1024 {
+		t.Fatalf("with a short body only %d bytes of files fit", fit)
+	}
+	id := strings.Repeat("I", 26)
+	for _, n := range []int{fit, fit + 1} {
+		path := putFile(t, t.TempDir(), "release.tar", bytes.Repeat([]byte{7}, n))
+		body, err := withFiles(bodySentinel, id, []string{path})
+		switch {
+		case n == fit && (err != nil || len(body) > maxStoreBody):
+			t.Fatalf("%d bytes, the room the refusal names, did not fit: %v, %d bytes", n, err, len(body))
+		case n > fit && err == nil:
+			t.Fatalf("%d bytes fit, past the room the refusal names", n)
+		}
+	}
+}
+
+// Each file that cannot go refuses the whole mail in one sentence, before
+// any request.
+func TestSendRefusesUnfitFiles(t *testing.T) {
+	hub, _ := pair(t)
+	src := t.TempDir()
+	ok := putFile(t, src, "ok.txt", []byte("ok"))
+	other := t.TempDir()
+	cases := []struct {
+		name  string
+		paths []string
+		want  string
+	}{
+		{"missing", []string{ok, filepath.Join(src, "missing.txt")}, "cannot read the file"},
+		{"a folder", []string{ok, other}, "is not a regular file"},
+		{"a control character", []string{putFile(t, src, "bad\x01name", []byte("x"))}, "control character"},
+		{"a backslash", []string{putFile(t, src, `a\b`, []byte("x"))}, "slash or a backslash"},
+		{"two equal names", []string{ok, putFile(t, other, "ok.txt", []byte("other"))}, `two of its files are named "ok.txt"`},
+		{"seventeen files", slices.Repeat([]string{ok}, maxFiles+1), "carries at most 16"},
+	}
+	if os.Geteuid() != 0 {
+		locked := putFile(t, src, "locked.txt", []byte("x"))
+		if err := os.Chmod(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		cases = append(cases, struct {
+			name  string
+			paths []string
+			want  string
+		}{"unreadable", []string{locked}, "permission denied"})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := refusedSend(t, hub, bodySentinel, tc.paths); !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("refusal %q does not say %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// Names from the far side are never paths. Each file lands in a numbered
+// folder of its own inside its mail's folder, under its last name element
+// or "file" when that is unfit; nothing is written elsewhere and an earlier
+// mail's file of the same name is left as it was.
+func TestHostileFileNamesAreSavedSafely(t *testing.T) {
+	hub, alpha := pair(t)
+	first := attach("notes.txt", []byte("first notes"))
+	hostile := []attachment{
+		attach("../escape", []byte("1")),
+		attach("/abs/name", []byte("2")),
+		attach(`dir\inner`, []byte("3")),
+		attach("..", []byte("4")),
+		attach("ctl\x1bname", []byte("5")),
+		attach("notes.txt", []byte("second notes")),
+		attach("notes.txt", []byte("third notes")),
+		attach(strings.Repeat("n", 300), []byte("8")),
+	}
+	saved := []string{"escape", "name", "inner", "file", "file", "notes.txt", "notes.txt", "file"}
+	got := receive(t, hub, alpha,
+		filesMail("m1", carryFiles("first", "m1", []attachment{first})),
+		filesMail("m2", carryFiles("second", "m2", hostile)))
+
+	root := filepath.Join(alpha.settings.StateDir, filesDir)
+	firstFiles := savedFiles(t, got[0].Body)
+	if len(firstFiles) != 1 || firstFiles[0].path != filepath.Join(root, "hub", "m1", "1", "notes.txt") {
+		t.Fatalf("first mail's files: %+v", firstFiles)
+	}
+	files := savedFiles(t, got[1].Body)
+	if len(files) != len(hostile) {
+		t.Fatalf("the second mail names %d files, want %d: %q", len(files), len(hostile), got[1].Body)
+	}
+	for i, f := range files {
+		if want := filepath.Join(root, "hub", "m2", strconv.Itoa(i+1), saved[i]); f.path != want {
+			t.Fatalf("file %d saved at %s, want %s", i, f.path, want)
+		}
+		if data, err := os.ReadFile(f.path); err != nil || !bytes.Equal(data, hostile[i].data) {
+			t.Fatalf("file %d at %s: %q, %v", i, f.path, data, err)
+		}
+	}
+	if data, err := os.ReadFile(firstFiles[0].path); err != nil || string(data) != "first notes" {
+		t.Fatalf("the earlier mail's notes.txt now holds %q, %v", data, err)
+	}
+	// Every file under the files folder sits at hub/<mail>/<n>/<name>, owner
+	// only, and no folder is open to group or others.
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		switch {
+		case d.IsDir() && info.Mode().Perm() != privateDirMode:
+			t.Errorf("folder %s has mode %#o", rel, info.Mode().Perm())
+		case !d.IsDir() && (!info.Mode().IsRegular() || info.Mode().Perm() != privateFileMode || len(strings.Split(rel, string(filepath.Separator))) != 4):
+			t.Errorf("file %s has mode %s", rel, info.Mode())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, outside := range []string{filepath.Join(root, "hub", "escape"), filepath.Join(root, "escape"), filepath.Join(alpha.settings.StateDir, "escape")} {
+		if _, err := os.Lstat(outside); !os.IsNotExist(err) {
+			t.Fatalf("%s exists: %v", outside, err)
+		}
+	}
+}
+
+// An older agent opens the mail as it always has: the body passes its text
+// rules, fits its store, and carries the text, a sentence saying what follows
+// and each file in base64 after its size, sha256 and name, which decode by
+// hand to the files sent.
+func TestOlderPeerFilesTheBlockAsText(t *testing.T) {
+	hub, alpha := pair(t)
+	rel := newRelayFixture(t, map[string]ed25519.PublicKey{"hub": hub.public(), "alpha": alpha.public()})
+	run := start(t, alpha.settings, alpha.deps(rel.transport, newCityAPI(t, "alpha", "reader").transport()))
+	rel.recorder.await(t, "alpha to publish its key", func() bool { return len(rel.recorder.matching("PUT", "/key")) == 1 })
+	src := t.TempDir()
+	sent := map[string][]byte{"a.txt": []byte("text file\n"), "b.bin": bytes.Repeat([]byte{0, 255, 9}, 400)}
+	id, err := Send(context.Background(), hub.settings, hub.deps(rel.transport, nil), Outgoing{
+		To: "alpha/reader", From: "writer", Subject: subjectSentinel, Body: bodySentinel,
+		Files: []string{putFile(t, src, "a.txt", sent["a.txt"]), putFile(t, src, "b.bin", sent["b.bin"])},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.stop(t)
+	posts := rel.recorder.matching("POST", "/envelopes")
+	if len(posts) != 1 {
+		t.Fatalf("hub posted %d envelopes", len(posts))
+	}
+	env, err := envelope.ParseEnvelope(posts[0].body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring, err := loadKeyRing(alpha.settings.EncryptionKeysDir, "alpha", alpha.public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := envelope.Open(env, "alpha", ring.private, "hub", hub.public(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rule, bad := unfitText(m); bad || len(m.Body) > maxStoreBody {
+		t.Fatalf("an older agent could not file the body: rule %q, %d bytes", rule.name, len(m.Body))
+	}
+	head := bodySentinel + "\n-----BEGIN GC-MAIL-RELAY FILES " + id + "-----\nThis mail carries 2 files."
+	if !strings.HasPrefix(m.Body, head) || !strings.Contains(m.Body, "base64 -d") || !strings.HasSuffix(m.Body, "-----END GC-MAIL-RELAY FILES "+id+"-----\n") {
+		t.Fatalf("the body an older agent files: %.400q", m.Body)
+	}
+	// Decode by hand, the way a reader would.
+	found := map[string][]byte{}
+	lines := strings.Split(m.Body, "\n")
+	for i, line := range lines {
+		fields := strings.SplitN(line, " ", 4)
+		if fields[0] != "file" || len(fields) != 4 {
+			continue
+		}
+		var b64 strings.Builder
+		for _, more := range lines[i+1:] {
+			if strings.HasPrefix(more, "file ") || strings.HasPrefix(more, "-----END") {
+				break
+			}
+			b64.WriteString(more)
+		}
+		data, err := base64.StdEncoding.DecodeString(b64.String())
+		if err != nil || strconv.Itoa(len(data)) != fields[1] || sha256Hex(data) != fields[2] {
+			t.Fatalf("file %s does not decode to its size and sha256: %v", fields[3], err)
+		}
+		found[fields[3]] = data
+	}
+	if len(found) != len(sent) {
+		t.Fatalf("decoded %d files, want %d", len(found), len(sent))
+	}
+	for name, data := range sent {
+		if !bytes.Equal(found[name], data) {
+			t.Fatalf("%s decodes to other bytes", name)
+		}
+	}
+}
+
+// A files block quoted from another mail carries that mail's id and is
+// filed as text; nothing is saved.
+func TestAQuotedFilesBlockStaysText(t *testing.T) {
+	hub, alpha := pair(t)
+	quoted := carryFiles("you sent:", "EARLIERMAIL", []attachment{attach("x.txt", []byte("x"))})
+	got := receive(t, hub, alpha, filesMail("m1", quoted))[0]
+	if got.Body != quoted {
+		t.Fatalf("filed %q, want the body as sent", got.Body)
+	}
+	if _, err := os.Stat(filepath.Join(alpha.settings.StateDir, filesDir)); !os.IsNotExist(err) {
+		t.Fatalf("a quoted block made the files folder: %v", err)
+	}
+}
+
+// A mail whose filing is tried again finds its files saved by the first
+// try: the folder is used again, the same body is filed once, and each file
+// is logged as saved once.
+func TestReceivedFilesSurviveAFilingRetry(t *testing.T) {
+	hub, alpha := pair(t)
+	rel := newScriptedRelay()
+	city := newCityAPI(t, "alpha", "reader")
+	files := []attachment{attach("one.txt", []byte("one")), attach("two.bin", []byte{2, 0, 2})}
+	m := filesMail("m1", carryFiles(bodySentinel, "m1", files))
+	rel.add(1, seal(t, hub, alpha, "m1", time.Now(), m))
+	var failed atomic.Bool
+	api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost && failed.CompareAndSwap(false, true) {
+			return nil, errors.New("connection reset by peer")
+		}
+		return city.transport().RoundTrip(req)
+	})
+	run := start(t, alpha.settings, alpha.deps(rel.transport(), api))
+	city.recorder.await(t, "alpha to file the mail", func() bool { return len(city.inbox("reader")) == 1 })
+	run.stop(t)
+	if n := len(alpha.log.lines("file-failed ")); n == 0 {
+		t.Fatal("the first filing did not fail")
+	}
+	got := savedFiles(t, city.inbox("reader")[0].Body)
+	if len(got) != len(files) {
+		t.Fatalf("filed body names %d files", len(got))
+	}
+	for i, f := range got {
+		if data, err := os.ReadFile(f.path); err != nil || !bytes.Equal(data, files[i].data) {
+			t.Fatalf("file %d: %q, %v", i, data, err)
+		}
+	}
+	if saved := alpha.log.lines("saved "); len(saved) != len(files) {
+		t.Fatalf("logged %d saved lines over two tries, want %d", len(saved), len(files))
+	}
+	left, _ := filepath.Glob(filepath.Join(alpha.settings.StateDir, filesDir, "hub", partialPrefix+"*"))
+	if len(left) != 0 {
+		t.Fatalf("unfinished folders left: %q", left)
+	}
+}
+
+// The block a sender writes reads back to the same files, and the length
+// the sender counts before reading any file is the length it writes.
+func TestFilesBlockRoundTrip(t *testing.T) {
+	id := "ROUNDTRIP"
+	var files []attachment
+	for i, n := range []int{0, 1, 56, 57, 58, 114, 1000} {
+		files = append(files, attach(fmt.Sprintf("f%d name.txt", i), bytes.Repeat([]byte{byte(i + 1)}, n)))
+	}
+	for _, text := range []string{"", "body", "body\n"} {
+		body := carryFiles(text, id, files)
+		sized := make([]attachment, len(files))
+		want := 0
+		for i, f := range files {
+			sized[i] = attachment{name: f.name, size: f.size}
+			want += encodedLen(f.size)
+		}
+		if got := len(carryFiles(text, id, sized)) + want; got != len(body) {
+			t.Fatalf("counted %d bytes, wrote %d", got, len(body))
+		}
+		gotText, block, found := splitFiles(body, id)
+		if !found || gotText != text {
+			t.Fatalf("split %q, %v", gotText, found)
+		}
+		back, refusal := parseFiles(block, id)
+		if refusal != nil || len(back) != len(files) {
+			t.Fatalf("parsed %d files, %+v", len(back), refusal)
+		}
+		for i := range files {
+			if back[i].name != files[i].name || !bytes.Equal(back[i].data, files[i].data) {
+				t.Fatalf("file %d came back as %q", i, back[i].name)
+			}
+		}
+	}
+}
+
+// A block that does not read cleanly refuses every file.
+func TestParseFilesRefusesBadBlocks(t *testing.T) {
+	id := "BLOCK"
+	one := attach("a.txt", []byte("hello"))
+	good := carryFiles("", id, []attachment{one})
+	_, block, _ := splitFiles(good, id)
+	sum := hex.EncodeToString(one.sum[:])
+	many := make([]attachment, maxFiles+1)
+	for i := range many {
+		many[i] = attach(fmt.Sprintf("f%d", i), []byte{byte(i)})
+	}
+	_, manyBlock, _ := splitFiles(carryFiles("", id, many), id)
+	for _, tc := range []struct {
+		name, block, code string
+	}{
+		{"no file", strings.Replace(block, "file 5 "+sum+" a.txt\naGVsbG8=\n", "", 1), "malformed"},
+		{"no sentence", strings.Replace(block, "This mail carries 1 file.", "file 5 "+sum+" b.txt", 1), "malformed"},
+		{"a size with a leading zero", strings.Replace(block, "file 5 ", "file 05 ", 1), "malformed"},
+		{"a negative size", strings.Replace(block, "file 5 ", "file -5 ", 1), "malformed"},
+		{"an upper-case sha256", strings.Replace(block, sum, strings.ToUpper(sum), 1), "malformed"},
+		{"a short sha256", strings.Replace(block, sum, sum[:62], 1), "malformed"},
+		{"bad base64", strings.Replace(block, "aGVsbG8=", "aGVsbG8", 1), "malformed"},
+		{"another id at the end", strings.Replace(block, "END GC-MAIL-RELAY FILES "+id, "END GC-MAIL-RELAY FILES OTHER", 1), "malformed"},
+		{"the wrong size", strings.Replace(block, "file 5 ", "file 4 ", 1), "size-mismatch"},
+		{"the wrong sha256", strings.Replace(block, sum, strings.Repeat("0", 64), 1), "sha256-mismatch"},
+		{"seventeen files", manyBlock, "too-many"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.block == block {
+				t.Fatal("the case changed nothing")
+			}
+			files, refusal := parseFiles(tc.block, id)
+			if refusal == nil || refusal.code != tc.code || files != nil {
+				t.Fatalf("parsed %d files, refusal %+v, want %s", len(files), refusal, tc.code)
+			}
+		})
+	}
+	// A body that ends with this mail's end marker but has no start is a
+	// malformed block, not text.
+	body := "text\n" + filesEnd + id + markerTail + "\n"
+	text, broken, found := splitFiles(body, id)
+	if !found || text != body {
+		t.Fatalf("split %q, %v", text, found)
+	}
+	if _, refusal := parseFiles(broken, id); refusal == nil || refusal.code != "malformed" {
+		t.Fatalf("refusal %+v", refusal)
+	}
+}
+
+func TestSavedNameAndMailFolder(t *testing.T) {
+	for name, want := range map[string]string{
+		"notes.txt": "notes.txt", "../up": "up", "/abs/path": "path", `win\dir\f`: "f", "..": "file",
+		".": "file", "": "file", "dir/": "file", "a\x00b": "file", "\u2028": "file", "\xff": "file",
+		strings.Repeat("x", 255): strings.Repeat("x", 255), strings.Repeat("x", 256): "file", "résumé v2.pdf": "résumé v2.pdf",
+	} {
+		if got := savedName(name); got != want {
+			t.Errorf("savedName(%q) = %q, want %q", name, got, want)
+		}
+	}
+	for id, plain := range map[string]bool{
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZ": true, "m1": true, strings.Repeat("a", 64): true,
+		strings.Repeat("a", 65): false, "m-1": false, "../x": false, "a/b": false, ".": false, "": false,
+	} {
+		got := mailFolder(id)
+		if plain != (got == id) || !plain && (!strings.HasPrefix(got, "id-") || len(got) != 35) {
+			t.Errorf("mailFolder(%q) = %q", id, got)
+		}
+	}
+}
+
+// Saving a received file never opens a file or folder that is already
+// there, a link included, so nothing outside a fresh folder is written.
+func TestWriteReceivedNeverOpensAnExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	elsewhere := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "1"), privateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	kept := putFile(t, filepath.Join(dir, "1"), "name", []byte("kept"))
+	if err := os.Symlink(elsewhere, filepath.Join(dir, "2")); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{filepath.Join("1", "name"), filepath.Join("2", "name")} {
+		if err := writeReceived(dir, rel, []byte("new")); err == nil {
+			t.Fatalf("wrote %s over what was there", rel)
+		}
+	}
+	if data, err := os.ReadFile(kept); err != nil || string(data) != "kept" {
+		t.Fatalf("the existing file now holds %q, %v", data, err)
+	}
+	if entries, err := os.ReadDir(elsewhere); err != nil || len(entries) != 0 {
+		t.Fatalf("wrote through the link: %v, %v", entries, err)
+	}
+	// With the numbered folder new, the file itself must be new too.
+	sub := filepath.Join(dir, "3")
+	if err := os.Mkdir(sub, privateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(kept, filepath.Join(sub, "name")); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(sub, "name"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFileMode)
+	if err == nil {
+		_ = f.Close()
+		t.Fatal("O_EXCL opened through a link")
+	}
+}
+
+// A mail set aside for an ambiguous recipient keeps its files: the late
+// filing finds the folder the first try saved and files the same paths.
+func TestSetAsideMailFilesItsFilesLate(t *testing.T) {
+	hub, alpha := pair(t)
+	rel := newScriptedRelay()
+	clock := newTestClock()
+	city := newSessionCity(t, "reader", "twin", "twin")
+	late := attach("late.txt", []byte("late file sentinel"))
+	held := mailTo("twin")
+	held.Body = carryFiles(held.Body, "held", []attachment{late})
+	rel.add(1, seal(t, hub, alpha, "held", clock.Now(), held))
+	rel.add(2, seal(t, hub, alpha, "later", clock.Now(), mailTo("reader")))
+	run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), city.transport())))
+	rel.recorder.await(t, "the held mail to be set aside", func() bool {
+		return slices.Contains(rel.recorder.reads(), 2) || clock.elapsed() > 6*time.Minute
+	})
+	run.stop(t)
+	if lines := alpha.log.lines("set-aside "); len(lines) != 1 {
+		t.Fatalf("set-aside log: %q", lines)
+	}
+
+	recovered := newSessionCity(t, "reader", "twin")
+	again := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), recovered.transport())))
+	alpha.log.await(t, "filed-late ")
+	again.stop(t)
+	inbox := recovered.inbox("twin")
+	if len(inbox) != 1 {
+		t.Fatalf("filed %d held mails", len(inbox))
+	}
+	got := savedFiles(t, inbox[0].Body)
+	want := filepath.Join(alpha.settings.StateDir, filesDir, "hub", "held", "1", "late.txt")
+	if len(got) != 1 || got[0].path != want || got[0].sha256 != hex.EncodeToString(late.sum[:]) {
+		t.Fatalf("the late filing names %+v, want %s", got, want)
+	}
+	if data, err := os.ReadFile(want); err != nil || !bytes.Equal(data, late.data) {
+		t.Fatalf("%s holds %q, %v", want, data, err)
+	}
+	if saved := alpha.log.lines("saved "); len(saved) != 1 {
+		t.Fatalf("logged %d saved lines, want 1: %q", len(saved), saved)
 	}
 }

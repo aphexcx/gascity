@@ -1,0 +1,531 @@
+package agent
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
+)
+
+// Files ride a relay mail at the end of its sealed body, as a text block
+// bound to the mail's id:
+//
+//	-----BEGIN GC-MAIL-RELAY FILES <id>-----
+//	<one sentence for a receiver that does not save files>
+//	file <size> <sha256> <name>
+//	<base64, 76-character lines>
+//	-----END GC-MAIL-RELAY FILES <id>-----
+//
+// The signature and the seal cover the block like the rest of the body, so
+// the relay sees only the sealed length. An agent that takes files saves each
+// one and files the body with their paths instead of the block; an older
+// agent files the block as text, which a reader can decode by hand. The
+// sender picks the id at random when it seals, so no body text can name a
+// live block, and a block quoted from another mail stays text.
+const (
+	filesBegin = "-----BEGIN GC-MAIL-RELAY FILES "
+	filesEnd   = "-----END GC-MAIL-RELAY FILES "
+	markerTail = "-----"
+	fileLine   = "file "
+	// base64Width is the length of a full base64 line in a files block.
+	base64Width = 76
+	// maxFiles bounds how many files one mail carries.
+	maxFiles = 16
+	// maxFileName bounds a file name in bytes, the usual name limit of a
+	// file system.
+	maxFileName = 255
+	// filesDir is the folder under the state folder where received files land.
+	filesDir = "files"
+	// partialPrefix names a mail's folder while its files are written.
+	partialPrefix = ".partial-"
+	// unnamedFile is the saved name of a file whose sent name is unfit.
+	unnamedFile = "file"
+)
+
+// attachment is one file a mail carries. size is the length the block
+// states; it equals len(data) once the file is read.
+type attachment struct {
+	name string
+	size int
+	sum  [sha256.Size]byte
+	data []byte
+}
+
+// filesRefusal is why the receiving agent saved none of a mail's files. code
+// goes to the log, sentence to the delivered body; file names the file the
+// refusal is about, when there is one.
+type filesRefusal struct {
+	code, sentence string
+	file           *attachment
+	declaredSum    string
+}
+
+// nameFault returns why a file name may not travel or be saved as given, or
+// "" when it may.
+func nameFault(name string) string {
+	switch {
+	case name == "":
+		return "it is empty"
+	case name == "." || name == "..":
+		return "it names a folder"
+	case len(name) > maxFileName:
+		return fmt.Sprintf("it is over %d bytes", maxFileName)
+	case !utf8.ValidString(name):
+		return "it is not UTF-8"
+	case strings.ContainsFunc(name, controlCharacter):
+		return "it holds a control character"
+	case strings.ContainsAny(name, `/\`):
+		return "it holds a slash or a backslash"
+	}
+	return ""
+}
+
+// encodedLen is the length of n bytes in a files block: base64 in lines of
+// base64Width characters, each ending in a newline.
+func encodedLen(n int) int {
+	b := base64.StdEncoding.EncodedLen(n)
+	return b + (b+base64Width-1)/base64Width
+}
+
+// fileCount names a count of files in a sentence.
+func fileCount(n int) string {
+	if n == 1 {
+		return "1 file"
+	}
+	return strconv.Itoa(n) + " files"
+}
+
+// carryFiles returns the body text followed by the files block for the mail
+// id. Each attachment's base64 is written from its data; the "file" line
+// states its size.
+func carryFiles(text, id string, files []attachment) string {
+	var b strings.Builder
+	b.WriteString(text)
+	b.WriteString("\n")
+	b.WriteString(filesBegin + id + markerTail + "\n")
+	fmt.Fprintf(&b, "This mail carries %s. The mail relay agent that received it did not save them, so each follows in base64 after a line with its size, sha256 and name: decode it with base64 -d and check the sha256.\n", fileCount(len(files)))
+	for _, f := range files {
+		fmt.Fprintf(&b, "%s%d %x %s\n", fileLine, f.size, f.sum, f.name)
+		enc := base64.StdEncoding.EncodeToString(f.data)
+		for len(enc) > 0 {
+			n := min(base64Width, len(enc))
+			b.WriteString(enc[:n])
+			b.WriteString("\n")
+			enc = enc[n:]
+		}
+	}
+	b.WriteString(filesEnd + id + markerTail + "\n")
+	return b.String()
+}
+
+// withFiles returns the body to seal for the mail id: the text alone, or the
+// text followed by the files at paths. It checks every file before it reads
+// one, and refuses the whole mail in one sentence when any file cannot go.
+func withFiles(text, id string, paths []string) (string, error) {
+	if len(paths) == 0 {
+		return text, nil
+	}
+	if len(paths) > maxFiles {
+		return "", fmt.Errorf("%w: it names %d files and a relay mail carries at most %d", errUnfitMail, len(paths), maxFiles)
+	}
+	files := make([]attachment, len(paths))
+	names := make(map[string]bool, len(paths))
+	total := 0
+	for i, path := range paths {
+		name := filepath.Base(path)
+		if fault := nameFault(name); fault != "" {
+			return "", fmt.Errorf("%w: the file name %q is unfit to send: %s", errUnfitMail, name, fault)
+		}
+		if names[name] {
+			return "", fmt.Errorf("%w: two of its files are named %q", errUnfitMail, name)
+		}
+		names[name] = true
+		info, err := os.Stat(path)
+		if err != nil {
+			return "", fileReadRefusal(path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%w: %q is not a regular file", errUnfitMail, path)
+		}
+		files[i] = attachment{name: name, size: int(info.Size())}
+		total += files[i].size
+	}
+	// The block without any file's bytes: what the body and names take.
+	overhead := len(carryFiles(text, id, files))
+	need := overhead
+	for _, f := range files {
+		need += encodedLen(f.size)
+	}
+	if need > maxStoreBody {
+		return "", filesOverBound(total, overhead)
+	}
+	for i, path := range paths {
+		data, err := readFileOf(path, files[i].size)
+		if err != nil {
+			return "", err
+		}
+		files[i].data, files[i].sum = data, sha256.Sum256(data)
+	}
+	return carryFiles(text, id, files), nil
+}
+
+// filesOverBound refuses files that do not fit, saying what does.
+func filesOverBound(total, overhead int) error {
+	fit := 0
+	if room := maxStoreBody - overhead; room > 0 {
+		// The largest n whose base64 lines fit the room.
+		lo, hi := 0, room
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if encodedLen(mid) <= room {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		fit = lo
+	}
+	return fmt.Errorf("%w: its files come to %d bytes and, with this body, a relay mail has room for about %d bytes of files (files travel in base64 inside the %d-byte body limit); larger files are not carried yet",
+		errUnfitMail, total, fit, maxStoreBody)
+}
+
+// readFileOf reads the regular file at path, which must still be size bytes.
+func readFileOf(path string, size int) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fileReadRefusal(path, err)
+	}
+	defer f.Close() //nolint:errcheck // Read-only file.
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fileReadRefusal(path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %q is not a regular file", errUnfitMail, path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(size)+1))
+	if err != nil {
+		return nil, fileReadRefusal(path, err)
+	}
+	if len(data) != size {
+		return nil, fmt.Errorf("%w: the file %q changed while it was read", errUnfitMail, path)
+	}
+	return data, nil
+}
+
+// fileReadRefusal names the file and the reason, without repeating the path
+// an os error carries.
+func fileReadRefusal(path string, err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	return fmt.Errorf("%w: cannot read the file %q: %w", errUnfitMail, path, err)
+}
+
+// splitFiles finds the files block a body ends with for the mail id. It
+// returns the text before the block, the block, and whether the body ends
+// with this mail's block at all.
+func splitFiles(body, id string) (text, block string, found bool) {
+	end := "\n" + filesEnd + id + markerTail + "\n"
+	if !strings.HasSuffix(body, end) {
+		return body, "", false
+	}
+	i := strings.LastIndex(body, "\n"+filesBegin+id+markerTail+"\n")
+	if i < 0 {
+		return body, "", true
+	}
+	return body[:i], body[i+1:], true
+}
+
+// parseFiles reads a files block for the mail id. It checks each file's
+// size and sha256 against its bytes, and refuses all of them if any check
+// fails.
+func parseFiles(block, id string) ([]attachment, *filesRefusal) {
+	malformed := &filesRefusal{code: "malformed", sentence: "its files block is malformed"}
+	lines := strings.Split(block, "\n")
+	if len(lines) < 4 || lines[len(lines)-1] != "" {
+		return nil, malformed
+	}
+	lines = lines[:len(lines)-1]
+	if lines[0] != filesBegin+id+markerTail || lines[len(lines)-1] != filesEnd+id+markerTail || strings.HasPrefix(lines[1], fileLine) {
+		return nil, malformed
+	}
+	var files []attachment
+	for rest := lines[2 : len(lines)-1]; len(rest) > 0; {
+		f, declared, ok := parseFileLine(rest[0])
+		if !ok {
+			return nil, malformed
+		}
+		if len(files) == maxFiles {
+			return nil, &filesRefusal{code: "too-many", sentence: fmt.Sprintf("it carries more than %d files", maxFiles)}
+		}
+		n := 1
+		for n < len(rest) && !strings.HasPrefix(rest[n], fileLine) {
+			n++
+		}
+		data, err := base64.StdEncoding.Strict().DecodeString(strings.Join(rest[1:n], ""))
+		rest = rest[n:]
+		if err != nil {
+			return nil, malformed
+		}
+		f.data = data
+		if len(data) != f.size {
+			return nil, &filesRefusal{code: "size-mismatch", sentence: fmt.Sprintf("%q is not the size it states", f.name), file: &f, declaredSum: declared}
+		}
+		if sha256.Sum256(data) != f.sum {
+			return nil, &filesRefusal{code: "sha256-mismatch", sentence: fmt.Sprintf("%q did not match its sha256", f.name), file: &f, declaredSum: declared}
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		return nil, malformed
+	}
+	return files, nil
+}
+
+// parseFileLine reads "file <size> <sha256> <name>".
+func parseFileLine(line string) (attachment, string, bool) {
+	fields := strings.SplitN(strings.TrimPrefix(line, fileLine), " ", 3)
+	if !strings.HasPrefix(line, fileLine) || len(fields) != 3 {
+		return attachment{}, "", false
+	}
+	size, err := strconv.Atoi(fields[0])
+	if err != nil || size < 0 || strconv.Itoa(size) != fields[0] {
+		return attachment{}, "", false
+	}
+	sum, err := hex.DecodeString(fields[1])
+	if err != nil || len(sum) != sha256.Size || strings.ToLower(fields[1]) != fields[1] {
+		return attachment{}, "", false
+	}
+	f := attachment{name: fields[2], size: size}
+	copy(f.sum[:], sum)
+	return f, fields[1], true
+}
+
+// savedName is the name a received file is saved under: the last element of
+// its sent name, or unnamedFile when that is unfit. Each file has a folder
+// of its own, so no two names in one mail meet.
+func savedName(name string) string {
+	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
+		name = name[i+1:]
+	}
+	if nameFault(name) != "" {
+		return unnamedFile
+	}
+	return name
+}
+
+// mailFolder is the folder name of a mail's files: its id when that is a
+// plain word, or a digest of the id.
+func mailFolder(id string) string {
+	plain := len(id) <= 64
+	for i := 0; plain && i < len(id); i++ {
+		c := id[i]
+		plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+	}
+	if plain && id != "" {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return "id-" + hex.EncodeToString(sum[:16])
+}
+
+// saveFiles writes a mail's files under root/<sender city>/<mail folder>,
+// each as <n>/<name>, and returns their paths. The folder is written whole
+// under a temporary name and then renamed into place, so it holds every
+// file or does not exist. A folder already there from an earlier try of
+// the same mail is used again if it holds the same files; other content
+// refuses the files. fresh reports whether this call wrote them.
+func saveFiles(root, senderCity, id string, files []attachment) (paths []string, fresh bool, refusal *filesRefusal, err error) {
+	cityDir := filepath.Join(root, senderCity)
+	if err := os.MkdirAll(cityDir, privateDirMode); err != nil {
+		return nil, false, nil, fmt.Errorf("making the files folder: %w", err)
+	}
+	mailDir := filepath.Join(cityDir, mailFolder(id))
+	rel := make([]string, len(files))
+	paths = make([]string, len(files))
+	for i, f := range files {
+		rel[i] = filepath.Join(strconv.Itoa(i+1), savedName(f.name))
+		paths[i] = filepath.Join(mailDir, rel[i])
+	}
+	info, err := os.Lstat(mailDir)
+	switch {
+	case err == nil:
+		if info.IsDir() && sameFiles(mailDir, rel, files) {
+			return paths, false, nil, nil
+		}
+		return nil, false, &filesRefusal{code: "conflict", sentence: "files were saved earlier under this mail's id with other content"}, nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return nil, false, nil, fmt.Errorf("reading the files folder: %w", err)
+	}
+	if err := removePartials(cityDir); err != nil {
+		return nil, false, nil, err
+	}
+	tmp, err := os.MkdirTemp(cityDir, partialPrefix)
+	if err != nil {
+		return nil, false, nil, fmt.Errorf("making the files folder: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(tmp)
+		}
+	}()
+	for i, f := range files {
+		if err = writeReceived(tmp, rel[i], f.data); err != nil {
+			return nil, false, nil, err
+		}
+	}
+	if err = syncDir(tmp); err != nil {
+		return nil, false, nil, fmt.Errorf("saving received files: %w", err)
+	}
+	if err = os.Rename(tmp, mailDir); err != nil {
+		return nil, false, nil, fmt.Errorf("saving received files: %w", err)
+	}
+	if err = syncDir(cityDir); err != nil {
+		return nil, false, nil, fmt.Errorf("saving received files: %w", err)
+	}
+	return paths, true, nil, nil
+}
+
+// writeReceived creates dir/rel, a numbered folder and a new file in it,
+// and never opens an existing file.
+func writeReceived(dir, rel string, data []byte) (err error) {
+	sub := filepath.Join(dir, filepath.Dir(rel))
+	if err := os.Mkdir(sub, privateDirMode); err != nil {
+		return fmt.Errorf("saving a received file: %w", err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, rel), os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFileMode)
+	if err != nil {
+		return fmt.Errorf("saving a received file: %w", err)
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = fmt.Errorf("saving a received file: %w", cerr)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		return fmt.Errorf("saving a received file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("saving a received file: %w", err)
+	}
+	if err := syncDir(sub); err != nil {
+		return fmt.Errorf("saving a received file: %w", err)
+	}
+	return nil
+}
+
+// sameFiles reports whether mailDir holds each file, a regular file with
+// the same bytes, at its path.
+func sameFiles(mailDir string, rel []string, files []attachment) bool {
+	for i, f := range files {
+		path := filepath.Join(mailDir, rel[i])
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(f.data)) {
+			return false
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(data, f.data) {
+			return false
+		}
+	}
+	return true
+}
+
+// removePartials removes folders a stopped save left behind. Saves are one
+// at a time, so none of them is being written.
+func removePartials(cityDir string) error {
+	left, err := filepath.Glob(filepath.Join(cityDir, partialPrefix+"*"))
+	if err != nil {
+		return fmt.Errorf("reading the files folder: %w", err)
+	}
+	for _, dir := range left {
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("removing an unfinished files folder: %w", err)
+		}
+	}
+	return nil
+}
+
+// deliveredBody is the text followed by a list of the saved files.
+func deliveredBody(text string, paths []string, files []attachment) string {
+	var b strings.Builder
+	b.WriteString(paragraphBreak(text))
+	fmt.Fprintf(&b, "Files (%d), saved by the mail relay agent:\n", len(files))
+	for i, f := range files {
+		fmt.Fprintf(&b, "- %s (%d bytes, sha256 %x)\n", paths[i], len(f.data), f.sum)
+	}
+	return b.String()
+}
+
+// refusedBody is the text followed by the one sentence of the refusal.
+func refusedBody(text string, r *filesRefusal) string {
+	return paragraphBreak(text) + "The mail relay agent refused this mail's files: " + r.sentence + "; no file was saved.\n"
+}
+
+// paragraphBreak ends non-empty text with a blank line.
+func paragraphBreak(text string) string {
+	switch {
+	case text == "":
+		return ""
+	case strings.HasSuffix(text, "\n"):
+		return text + "\n"
+	}
+	return text + "\n\n"
+}
+
+// unpack saves the files a received mail carries and returns the mail to
+// file: its body names each saved file's path, size and sha256 in place of
+// the files block, or says in one sentence why none was saved. A mail
+// without a block is returned as it came. An error means the files could
+// not be written; the mail is tried again.
+func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (envelope.Mail, error) {
+	text, block, found := splitFiles(m.Body, label.ID)
+	if !found {
+		return m, nil
+	}
+	files, refusal := parseFiles(block, label.ID)
+	var paths []string
+	fresh := false
+	if refusal == nil {
+		root, err := filepath.Abs(filepath.Join(r.s.StateDir, filesDir))
+		if err != nil {
+			return envelope.Mail{}, fmt.Errorf("finding the files folder: %w", err)
+		}
+		r.filesMu.Lock()
+		paths, fresh, refusal, err = saveFiles(root, label.From, label.ID, files)
+		r.filesMu.Unlock()
+		if err != nil {
+			return envelope.Mail{}, err
+		}
+	}
+	if refusal != nil {
+		line := fmt.Sprintf("files-refused number=%d id=%q from=%s reason=%s", number, label.ID, label.From, refusal.code)
+		if f := refusal.file; f != nil {
+			line += fmt.Sprintf(" file=%q size=%d sha256=%s", f.name, f.size, refusal.declaredSum)
+		}
+		r.log.printf("%s", line)
+		r.status.fault(Fault{At: r.d.Now(), Kind: "files-refused", Number: number, From: label.From, ID: label.ID, Detail: refusal.code})
+		m.Body = refusedBody(text, refusal)
+		return m, nil
+	}
+	if fresh {
+		for _, f := range files {
+			r.log.printf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", number, label.ID, label.From, f.name, len(f.data), f.sum)
+		}
+	}
+	m.Body = deliveredBody(text, paths, files)
+	return m, nil
+}

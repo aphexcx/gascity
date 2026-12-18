@@ -59,12 +59,22 @@ mail sealed to it still opens. keygen contacts nobody.`,
 
 func newSendCommand(getenv func(string) string) *cobra.Command {
 	var from, subject, message string
+	var files []string
 	cmd := &cobra.Command{
 		Use:   "send <city>/<address>",
 		Short: "Seal a mail to a peer city and post it to the relay",
 		Long: `Seal a mail to a peer city's newest key and post it to the relay. The peer's
 key statement must verify under the peer's pinned signing key and must not be
-older than the newest one seen. Prints the mail's id.`,
+older than the newest one seen. Prints the mail's id.
+
+Each --file rides inside the sealed mail with its name, size and sha256. The
+receiving agent checks each sha256, saves the files in its state folder and
+files the mail with each file's path, size and sha256 in place of the files;
+an older receiving agent files them in base64 under the body instead. A mail
+carries at most 16 files, and the body with its files in base64 fits 131071
+bytes: about 94 KiB of files with an empty body. A file that does not fit,
+cannot be read, is not a regular file or has an unfit name refuses the whole
+mail before anything is sent.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := resolveSettings(cmd, getenv)
@@ -74,7 +84,7 @@ older than the newest one seen. Prints the mail's id.`,
 			if from == "" {
 				from = defaultSender(getenv)
 			}
-			id, err := agent.Send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{To: args[0], From: from, Subject: subject, Body: message})
+			id, err := agent.Send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{To: args[0], From: from, Subject: subject, Body: message, Files: files})
 			if err != nil {
 				return err
 			}
@@ -86,6 +96,7 @@ older than the newest one seen. Prints the mail's id.`,
 	cmd.Flags().StringVar(&from, "from", "", `sender address in this city (default: $GC_ALIAS, $GC_AGENT, $GC_SESSION_ID, or "human")`)
 	cmd.Flags().StringVarP(&subject, "subject", "s", "", "subject line (required)")
 	cmd.Flags().StringVarP(&message, "message", "m", "", "body text")
+	cmd.Flags().StringArrayVar(&files, "file", nil, "a file the mail carries; repeat for more")
 	return cmd
 }
 

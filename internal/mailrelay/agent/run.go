@@ -105,6 +105,7 @@ func (e eventLog) printf(format string, args ...any) {
 // receiver is one run of the agent's loop.
 type receiver struct {
 	asideMu sync.Mutex // serializes changes to the set-aside directory and health count
+	filesMu sync.Mutex // serializes saving received files
 	s       Settings
 	d       Deps
 	relay   *relayClient
@@ -464,6 +465,9 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	if r.in.hasSeen(key, now) {
 		r.log.printf("skip number=%d id=%q from=%s reason=seen", dl.Number, label.ID, label.From)
 		return r.advance(dl.Number)
+	}
+	if m, err = r.unpack(dl.Number, label, m); err != nil {
+		return false, err
 	}
 	fileCtx := ctx
 	if h := r.in.hold; h.matches(dl) {
