@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -15,12 +16,20 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-// sessionNudgeStoreReadBudget is the number of store reads one gc session
-// nudge may make against a running target, by alias or by session id, on
-// every delivery road: the session bead, read once. On a bd-backed box every
+// sessionNudgeExpectedReads is every store read one gc session nudge may make
+// against a running target, on every delivery road (gf-zqxj): the exact-id
+// probe of the identifier, which finds the bead outright when the identifier
+// is a session id and keeps an exact id ahead of any configured name spelled
+// the same, and, for a configured named target, the one Get of the bead its
+// live runtime names. Nothing is listed or scanned. On a bd-backed box every
 // store read is a bd process of one to four seconds, and the call used to make
-// 13 to 16 of them before it touched the pane (gf-zqxj).
-const sessionNudgeStoreReadBudget = 1
+// 13 to 16 of them before it touched the pane.
+func sessionNudgeExpectedReads(identifier, sessionID string) []string {
+	if identifier == sessionID {
+		return []string{"Get(" + sessionID + ")"}
+	}
+	return []string{"Get(" + identifier + ")", "Get(" + sessionID + ")"}
+}
 
 // nudgeReadCountingStore records every read made through it. Writes pass
 // through uncounted: the budget is about look-ups, and the write paths (the
@@ -186,17 +195,13 @@ func fakeTypedInto(sp *runtime.Fake) bool {
 	return false
 }
 
-func assertSessionNudgeReadsSessionBeadOnce(t *testing.T, counting *nudgeReadCountingStore, sessionID string) {
+func assertSessionNudgeReadsOnlyTheSessionBead(t *testing.T, counting *nudgeReadCountingStore, identifier, sessionID string) {
 	t.Helper()
 	reads := counting.snapshot()
-	if len(reads) > sessionNudgeStoreReadBudget {
-		t.Fatalf("one gc session nudge made %d store reads, budget %d (each is a bd process on a box):\n  %s",
-			len(reads), sessionNudgeStoreReadBudget, strings.Join(reads, "\n  "))
-	}
-	for _, read := range reads {
-		if read != "Get("+sessionID+")" {
-			t.Fatalf("store read %q, want only the session bead Get(%s); reads:\n  %s", read, sessionID, strings.Join(reads, "\n  "))
-		}
+	want := sessionNudgeExpectedReads(identifier, sessionID)
+	if strings.Join(reads, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("one gc session nudge to %q made %d store reads, want exactly %d (each is a bd process on a box):\n  got:  %s\n  want: %s",
+			identifier, len(reads), len(want), strings.Join(reads, "\n        "), strings.Join(want, "\n        "))
 	}
 }
 
@@ -232,14 +237,14 @@ func TestSessionNudgeReadsSessionBeadOnce(t *testing.T) {
 			if tc.want != "" && !strings.Contains(stdout, tc.want) {
 				t.Fatalf("stdout = %q, want %q", stdout, tc.want)
 			}
-			assertSessionNudgeReadsSessionBeadOnce(t, counting, r.sessionID)
+			assertSessionNudgeReadsOnlyTheSessionBead(t, counting, identifier, r.sessionID)
 		})
 	}
 }
 
 // A pane waiting on a permission prompt is the mid-prompt case: the immediate
 // nudge is refused without typing and the wait-idle nudge is queued behind the
-// prompt, both after the one session read.
+// prompt, both after the same reads as a delivered nudge.
 func TestSessionNudgePendingPromptReadsSessionBeadOnce(t *testing.T) {
 	for _, mode := range []nudgeDeliveryMode{nudgeDeliveryImmediate, nudgeDeliveryWaitIdle} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -264,7 +269,7 @@ func TestSessionNudgePendingPromptReadsSessionBeadOnce(t *testing.T) {
 					t.Fatalf("wait-idle nudge = %d, want 0 and queued; stdout=%q stderr=%q", code, stdout, stderr)
 				}
 			}
-			assertSessionNudgeReadsSessionBeadOnce(t, counting, r.sessionID)
+			assertSessionNudgeReadsOnlyTheSessionBead(t, counting, "mayor", r.sessionID)
 		})
 	}
 }
@@ -431,6 +436,54 @@ func TestResolveSessionNudgeTargetFallsBackWhenLiveRuntimeIsNotCanonical(t *test
 			}
 			if target.resolvedSession == nil || target.resolvedSession.ID != r.sessionID {
 				t.Fatalf("resolvedSession = %+v, want the canonical bead's record", target.resolvedSession)
+			}
+		})
+	}
+}
+
+// An identifier that is an exact session id resolves to that session even when
+// a configured named session matches the same string and its runtime is live:
+// the exact id keeps the precedence it has in every other resolution, so the
+// live-runtime road can never redirect a nudge meant for that id.
+func TestResolveSessionNudgeTargetExactIDBeatsLiveConfiguredName(t *testing.T) {
+	r := setupRunningNamedNudgeSession(t, "", true)
+	canonical, err := r.store.Get(r.sessionID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", r.sessionID, err)
+	}
+	mem := beads.NewMemStore()
+	mem.HonorExplicitIDs = true
+	if _, err := mem.Create(canonical); err != nil {
+		t.Fatalf("Create(canonical): %v", err)
+	}
+	identifiers := []string{"mayor"}
+	if r.sessionName != "mayor" {
+		identifiers = append(identifiers, r.sessionName)
+	}
+	for _, identifier := range identifiers {
+		t.Run(identifier, func(t *testing.T) {
+			if spec, ok, err := findNamedSessionSpecForTarget(r.cfg, config.EffectiveCityName(r.cfg, filepath.Base(r.cityDir)), identifier); err != nil || !ok {
+				t.Fatalf("%q does not name the configured session (ok %v, err %v): the collision is not set up", identifier, ok, err)
+			} else if spec.SessionName != r.sessionName {
+				t.Fatalf("spec runtime name %q, want %q", spec.SessionName, r.sessionName)
+			}
+			if _, err := mem.Get(identifier); err != nil {
+				if _, err := mem.Create(beads.Bead{
+					ID:       identifier,
+					Title:    "a manual session whose id is " + identifier,
+					Type:     session.BeadType,
+					Labels:   []string{session.LabelSession},
+					Metadata: map[string]string{"session_name": "manual-a", "template": "mayor"},
+				}); err != nil {
+					t.Fatalf("Create(%s): %v", identifier, err)
+				}
+			}
+			target, err := resolveSessionNudgeTarget(r.cityDir, r.cfg, mem, identifier, r.sp)
+			if err != nil {
+				t.Fatalf("resolveSessionNudgeTarget(%q): %v", identifier, err)
+			}
+			if target.sessionID != identifier {
+				t.Fatalf("resolved session %q, want the session whose id is %q (the live configured session is %q)", target.sessionID, identifier, r.sessionID)
 			}
 		})
 	}

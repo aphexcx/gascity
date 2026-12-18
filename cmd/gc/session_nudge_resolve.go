@@ -54,9 +54,9 @@ func sessionNudgeInCity(cityPath string, cfg *config.City, store beads.Store, sp
 	return deliverSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, stdout, stderr)
 }
 
-// resolveSessionNudgeTarget resolves the target of one gc session nudge with a
-// single read of its session bead and keeps that record on the target for the
-// rest of the call (nudgeTarget.resolvedSession).
+// resolveSessionNudgeTarget resolves the target of one gc session nudge, reading
+// its session bead once, and keeps that record on the target for the rest of
+// the call (nudgeTarget.resolvedSession).
 func resolveSessionNudgeTarget(cityPath string, cfg *config.City, sessStore beads.Store, identifier string, sp runtime.Provider) (nudgeTarget, error) {
 	info, err := resolveSessionNudgeRecord(cityPath, cfg, sessStore, identifier, sp)
 	if err != nil {
@@ -70,19 +70,23 @@ func resolveSessionNudgeTarget(cityPath string, cfg *config.City, sessStore bead
 	return target, nil
 }
 
-// resolveSessionNudgeRecord finds the session record an identifier names:
+// resolveSessionNudgeRecord finds the session record an identifier names, in
+// the precedence every session resolution uses:
 //
-//  1. a configured named session whose runtime is live: the runtime's
+//  1. an exact session bead id: one read, which is also the record. It comes
+//     first so no configured name spelled like an id (a runtime name may look
+//     like one) can redirect a nudge meant for that session;
+//  2. a configured named session whose runtime is live: the runtime's
 //     GC_SESSION_ID names the bead, read once and accepted only when it is the
 //     canonical holder (liveConfiguredNamedSessionRecord);
-//  2. an exact session bead id: read once;
 //  3. anything else: the full resolution of resolveSessionIDWithOptions,
 //     materializing a configured named session that has no bead, then one read
 //     of the bead it names.
 //
-// Steps 1 and 2 never scan the store. Step 3 keeps every rule it had: it is the
-// road of a stopped named session (which the nudge wakes) and of an alias of a
-// session that is not a configured named one.
+// Steps 1 and 2 never scan the store: a running named target costs two reads
+// (the exact-id probe and its bead), a session id one. Step 3 keeps every rule
+// it had: it is the road of a stopped named session (which the nudge wakes) and
+// of an alias of a session that is not a configured named one.
 func resolveSessionNudgeRecord(cityPath string, cfg *config.City, sessStore beads.Store, identifier string, sp runtime.Provider) (session.Info, error) {
 	if sessStore == nil {
 		return session.Info{}, session.ErrSessionNotFound
@@ -91,17 +95,17 @@ func resolveSessionNudgeRecord(cityPath string, cfg *config.City, sessStore bead
 		// A template: target names a template to start fresh, never a session.
 		return session.Info{}, session.ErrSessionNotFound
 	}
-	if info, ok, err := liveConfiguredNamedSessionRecord(cityPath, cfg, sessStore, identifier, sp); err != nil {
-		return session.Info{}, err
-	} else if ok {
-		return info, nil
-	}
 	info, _, err := session.ResolveSessionRecordByExactID(sessStore, identifier)
 	if err == nil {
 		return info, nil
 	}
 	if !errors.Is(err, session.ErrSessionNotFound) {
 		return session.Info{}, err
+	}
+	if info, ok, err := liveConfiguredNamedSessionRecord(cityPath, cfg, sessStore, identifier, sp); err != nil {
+		return session.Info{}, err
+	} else if ok {
+		return info, nil
 	}
 	sessionID, err := resolveSessionIDWithOptions(cityPath, cfg, sessStore, identifier, namedSessionResolveOptions{
 		materialize:    true,
