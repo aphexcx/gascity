@@ -60,8 +60,8 @@ func (h poolSlotHistory) rearm(route poolRoute, token string) {
 }
 
 func (bp *agentBuildParams) indexPoolRoutes(work []beads.Bead, refs []string, partial bool) {
-	// A targeted dispatcher tick or one-shot build cannot enforce a start
-	// bound. Leave routed sleeper selection to the stateful controller.
+	// One-shot builds cannot enforce a start bound. Leave routed sleeper
+	// selection to the stateful controller.
 	if bp.poolHistory == nil {
 		return
 	}

@@ -3707,21 +3707,20 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 	cr.ensureManagedDoltPublishedForTick()
 
 	sessionBeads := cr.loadSessionBeadSnapshot()
-	tickTime := time.Now()
-	wfcResult := buildDesiredStateWithSessionBeadsAt(
-		cr.cityName,
-		cr.cityPath,
-		tickTime,
-		tickTime,
-		filteredCfg,
-		cr.sp,
-		sessionsStore.Store,
-		unwrapWorkStores(cr.workBeadStores()),
-		sessionBeads,
-		nil,
-		cr.stderr,
-		&cr.claimRefusals,
-	)
+	rigStores := unwrapWorkStores(cr.workBeadStores())
+	var wfcResult DesiredStateResult
+	if cr.buildFnWithSessionBeads != nil {
+		// Both ticks run serially. Filter the agents but use the same
+		// builder so a routed ticket has one start budget and one alert.
+		wfcResult = cr.buildFnWithSessionBeads(filteredCfg, cr.sp, sessionsStore.Store, rigStores, sessionBeads, nil)
+		cr.deliverPoolSlotAlerts(wfcResult)
+	} else {
+		tickTime := time.Now()
+		wfcResult = buildDesiredStateWithSessionBeadsAt(
+			cr.cityName, cr.cityPath, tickTime, tickTime, filteredCfg, cr.sp,
+			sessionsStore.Store, rigStores, sessionBeads, nil, cr.stderr, &cr.claimRefusals,
+		)
+	}
 	desiredState := wfcResult.State
 	cfgNames := configuredSessionNamesWithSnapshot(filteredCfg, cr.cityName, sessionBeads)
 	_, updated := syncSessionBeadsWithSnapshotAndRigStores(
@@ -4005,11 +4004,15 @@ func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trac
 	// This keeps the event one-for-one with the stderr line the same build
 	// printed.
 	emitControlDispatcherScopeGapEvents(cr.rec, cr.cityName, result.ControlDispatcherScopeGaps, time.Now())
+	cr.deliverPoolSlotAlerts(result)
+	return result
+}
+
+func (cr *CityRuntime) deliverPoolSlotAlerts(result DesiredStateResult) {
 	if len(result.poolSlotAlerts) > 0 {
 		policy := cr.workStartFailurePolicy(nil, nil)
 		result.sendPoolSlotAlerts(policy.mail, policy.alertTo, cr.stderr)
 	}
-	return result
 }
 
 // refreshDesiredState re-applies the session-bead overlay to an already-built

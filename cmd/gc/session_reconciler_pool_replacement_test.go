@@ -447,8 +447,8 @@ func seedCanonicalPoolHolder(t *testing.T, store beads.Store, name, state, reaso
 }
 
 func TestCanonicalPoolRoutedWakeRequiresHistory(t *testing.T) {
-	// Like a targeted dispatcher tick, this build has no persistent start
-	// counter. It must leave the sleeping holder to the regular controller.
+	// A one-shot build has no persistent start counter. It must leave the
+	// sleeping holder to the controller.
 	cfg, store, holder := canonicalPoolFixture(t, "asleep", "drained", "")
 	createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
 	ds := buildDesiredState("trace-town", t.TempDir(), now, cfg, runtime.NewFake(), store, io.Discard)
