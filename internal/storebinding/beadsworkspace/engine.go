@@ -7,8 +7,9 @@ package beadsworkspace
 // omission. This opens a workspace directory through the linked beads library;
 // the library reads the workspace's own configuration and serves it with
 // whichever backend that configuration names. Nothing in this file branches on
-// the answer, so a workspace served by a backend the linked library gains
-// later needs no edit here.
+// the answer. What it may be handed is decided before the open, in
+// engine_backend_gate.go: this build's library migrates a workspace behind it
+// at the open, so only a workspace it opens as a hosted gateway is admitted.
 
 import (
 	"context"
@@ -93,6 +94,9 @@ func (p *workspaceProvider) OpenEngine(spec storebinding.BindingSpec, classes st
 // id-shaped lookup of the namespace it actually sits in. The fence rides on
 // the store rather than the open, so the credential path's reopen keeps it.
 func (p *workspaceProvider) openWorkspace(spec storebinding.BindingSpec, classes storebinding.ClassSet) (workspaceEngine, error) {
+	if err := p.refuseMigratingBackend(spec); err != nil {
+		return nil, err
+	}
 	if err := p.refuseUnsupportedSchema(); err != nil {
 		return nil, err
 	}
@@ -134,6 +138,10 @@ var workspaceBDVersion = func() (string, error) {
 // credential bridge. Overridable in tests.
 var workspaceOpenNativeStore = beads.OpenNativeDoltStoreAtWithoutAmbientEnv
 
+// workspaceOpenHostedStore is the library open for a hosted workspace, through
+// its credential bridge. Overridable in tests.
+var workspaceOpenHostedStore = beads.OpenNativeDoltStoreAtWithoutAmbientEnvWithCredentialCommand
+
 // refuseUnsupportedSchema applies the native schema gate's pre-open half
 // (contract.ClassifyBDSeries, the same decision the factory's bd_series check
 // makes) to this binding, which has no fallback engine. A bd that runs but
@@ -162,6 +170,8 @@ func (p *workspaceProvider) refuseUnsupportedSchema() error {
 		return p.schemaRefusal(fmt.Sprintf("bd on PATH reports a version whose release series cannot be confirmed (%q), and an unconfirmed series is never treated as compatible", line))
 	case verdict.Newer:
 		return p.schemaRefusal(fmt.Sprintf("bd %s.x on PATH is a newer release series whose stores this library must not open", verdict.BDSeries))
+	case verdict.Older:
+		return p.schemaRefusal(fmt.Sprintf("bd %s.x on PATH is an older release series, which refuses a store at this library's schema", verdict.BDSeries))
 	}
 	return nil
 }
@@ -244,7 +254,7 @@ func (p *workspaceProvider) openWorkspaceLibrary(spec storebinding.BindingSpec, 
 	reopen := func(ctx context.Context) (beads.NativeStorage, error) {
 		return beads.OpenNativeStorageAtWithoutAmbientEnvWithCredentialCommand(ctx, p.root, command)
 	}
-	return beads.OpenNativeDoltStoreAtWithoutAmbientEnvWithCredentialCommand(
+	return workspaceOpenHostedStore(
 		context.Background(), p.root, command, beads.WithNativeReopen(reopen), fence, refuse)
 }
 
