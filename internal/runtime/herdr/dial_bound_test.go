@@ -38,7 +38,7 @@ func TestDialSocketBoundsTheConnect(t *testing.T) {
 		t.Helper()
 		c := &client{
 			session:  "gc-test",
-			sockPath: filepath.Join(t.TempDir(), "herdr.sock"),
+			sockPath: filepath.Join(shortSocketDir(t), "herdr.sock"),
 			dialUnix: func(dctx context.Context, _ string) (net.Conn, error) {
 				return nil, dial(dctx)
 			},
