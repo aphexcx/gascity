@@ -180,6 +180,7 @@ type DesiredStateResult struct {
 	// silently is countable on the event bus. Empty on a healthy city.
 	ControlDispatcherScopeGaps []ControlDispatcherScopeGap
 	poolSlotAlerts             []poolSlotAlert
+	refusedPoolCreates         refusedPoolCreates
 }
 
 // ControlDispatcherScopeGap names one scope — the city, or one rig — that owns
@@ -1392,6 +1393,7 @@ func buildDesiredStateWithSessionBeadsAt(
 		BeaconTime:                         beaconTime,
 		ControlDispatcherScopeGaps:         controlDispatcherScopeGaps,
 		poolSlotAlerts:                     bp.poolSlotAlerts,
+		refusedPoolCreates:                 bp.refusedPoolCreates,
 	}
 }
 
@@ -4809,11 +4811,8 @@ func selectOrPlanPoolSessionBead(
 	// starts. Check that route before accepting the preferred session.
 	route, routed := bp.canonicalPoolRoute(cfgAgent, request)
 	if retry := bp.poolHistory[route]; routed && retry != nil && retry.starts.Load() >= poolSlotRetryLimit {
-		// A live holder can still finish claiming. Only suppress another
-		// cold start, including a replacement for a retired holder.
-		if holder, ok := bp.sessionBeads.FindInfoByID(retry.holder); !ok || !poolSessionIsLiveInfo(holder) {
-			bp.observePoolSlot(route, retry.holder, true)
-			return session.Info{}, 0, nil, fmt.Errorf("pool %q session %s failed to claim %s after %d cold runtime starts", template, retry.holder, request.WorkBeadID, retry.starts.Load())
+		if err := bp.checkSpentPoolRoute(cfgAgent, route, retry, preferred); err != nil {
+			return session.Info{}, 0, nil, err
 		}
 	}
 	// Resume tier: reuse the session that has in-progress work assigned.

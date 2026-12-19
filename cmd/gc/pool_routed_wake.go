@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -110,11 +112,68 @@ func (bp *agentBuildParams) canonicalPoolRoute(a *config.Agent, req SessionReque
 		// demand. The request already carries the new ticket and store,
 		// while the session snapshot can still name the previous trigger.
 		info, ok := bp.sessionBeads.FindInfoByID(req.SessionBeadID)
-		if !ok || !poolSessionConsumesNewDemandInfo(info) {
+		// A drain removes demand, but cannot exempt an already allocated
+		// create that still carries its claim from the start limit.
+		drainedClaim := isDrainedSessionInfo(info) && info.PendingCreateClaim
+		if !ok || (!poolSessionConsumesNewDemandInfo(info) && !drainedClaim) {
 			return poolRoute{}, false
 		}
 	}
 	return route, bp.poolRoutes[route]
+}
+
+// A pending state alone says nothing about whether the holder can still
+// finish claiming. Only the same running holder may use a spent route.
+func (bp *agentBuildParams) checkSpentPoolRoute(a *config.Agent, route poolRoute, retry *poolSlotRetry, preferred *session.Info) error {
+	holder, ok := bp.sessionBeads.FindInfoByID(retry.holder)
+	if ok && poolSessionIsLiveInfo(holder) && (preferred == nil || preferred.ID == holder.ID) {
+		running, err := poolSessionBeadRuntimeRunningInfo(holder, bp.sp, config.AgentProcessNames(bp.city, *a, bp.lookPath))
+		if err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
+			return fmt.Errorf("checking runtime of pool %q session %s: %w", route.template, holder.ID, err)
+		}
+		if err == nil && running {
+			return nil
+		}
+	}
+	bp.observePoolSlot(route, retry.holder, true)
+	if preferred != nil && preferred.PendingCreateClaim && pendingCreateQueuedOrCreatingState(preferred.MetadataState) &&
+		strings.TrimSpace(preferred.LastWokeAt) == "" && !bp.poolScaleCheckPartialTemplates[route.template] &&
+		!sessionBeadHasAssignedWorkByAnyIdentityInfo(bp.assignedWorkBeads, *preferred) {
+		if bp.refusedPoolCreates == nil {
+			bp.refusedPoolCreates = make(refusedPoolCreates)
+		}
+		bp.refusedPoolCreates[preferred.ID] = poolCreateFromInfo(*preferred)
+	}
+	return fmt.Errorf("pool %q session %s failed to claim %s after %d cold runtime starts", route.template, retry.holder, route.work.ID, retry.starts.Load())
+}
+
+// Refresh can rebind a queued session or begin a new create episode
+// without changing the runtime generation. Refuse only the observed one.
+type refusedPoolCreates map[string]poolCreate
+
+type poolCreate struct {
+	lease     session.PendingCreateLease
+	startedAt string
+	trigger   storeScopedBeadKey
+}
+
+func poolCreateFromInfo(info session.Info) poolCreate {
+	return poolCreate{
+		lease:     session.LeaseFromInfo(info),
+		startedAt: info.PendingCreateStartedAt,
+		trigger:   storeScopedBeadKey{StoreRef: info.TriggerBeadStoreRef, ID: info.TriggerBeadID},
+	}
+}
+
+func (r refusedPoolCreates) matches(info session.Info) bool {
+	create, ok := r[info.ID]
+	return ok && create == poolCreateFromInfo(info) && strings.TrimSpace(info.LastWokeAt) == ""
+}
+
+func withRefusedPoolCreates(refused refusedPoolCreates) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.refusedPoolCreates = refused
+	}
 }
 
 // A concrete resume reserves the only seat even when the assignment is
