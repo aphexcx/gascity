@@ -113,7 +113,7 @@ func TestServeFollowListsAgainAfterAnEventWake(t *testing.T) {
 	dropControlReadySnapshotOnCleanup(t, cityDir)
 	// No sweep fires: the second drain happens only because the event woke the
 	// loop.
-	setServeFollowTimings(t, time.Hour, time.Hour, 0)
+	setServeFollowTimings(t, time.Hour, time.Hour)
 	prevList, prevControl, prevProvider := workflowServeList, controlDispatcherServe, workflowServeOpenEventsProvider
 	t.Cleanup(func() {
 		workflowServeList, controlDispatcherServe, workflowServeOpenEventsProvider = prevList, prevControl, prevProvider

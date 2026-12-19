@@ -245,7 +245,7 @@ func TestServeDrainKeepsItsConfigWhileCityTomlIsBroken(t *testing.T) {
 // the edited config and dispatched that bead.
 func TestServeFollowPicksUpACityTomlEditWhileItServes(t *testing.T) {
 	cityPath, _ := writeServeConfigCity(t)
-	setServeFollowTimings(t, 20*time.Millisecond, 20*time.Millisecond, 0)
+	setServeFollowTimings(t, 20*time.Millisecond, 20*time.Millisecond)
 	prevControl, prevProvider := controlDispatcherServe, workflowServeOpenEventsProvider
 	t.Cleanup(func() { controlDispatcherServe, workflowServeOpenEventsProvider = prevControl, prevProvider })
 	ep := newTestProvider(t, t.TempDir())
