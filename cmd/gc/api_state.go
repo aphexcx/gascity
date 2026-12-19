@@ -106,10 +106,14 @@ type controllerState struct {
 	adapterReg             *extmsg.AdapterRegistry
 	maintenanceLoop        *supervisor.StoreMaintenanceLoop // nil when [maintenance.dolt] enabled=false
 	updateMu               sync.Mutex                       // serializes rebuild+swap so stale reloads cannot overtake newer mutations
-	// publishMu serializes a reload's revision check and swap with the entire
-	// API edit, from the rollback snapshot through validation and any restore.
-	// Otherwise a reload of the previous revision can cache an unvalidated
-	// patch from disk. Lock order: publishMu, editor, updateMu, mu.
+	// Queue API writers before taking a rollback snapshot or publishMu.
+	// A pack fetch can take minutes, and an edit waiting behind it must
+	// leave the controller free to publish. Lock order: configWriteMu,
+	// publishMu, editor, updateMu, mu.
+	configWriteMu sync.Mutex
+	// publishMu serializes a reload's revision check and swap with edits
+	// that need validation and rollback. Otherwise a reload of the previous
+	// revision can cache an unvalidated patch from disk.
 	publishMu           sync.Mutex
 	beadEventStartSeq   uint64
 	beadEventStartSeqOK bool // false when LatestSeq errored at construction; 0+true = genuinely empty log
@@ -1085,34 +1089,25 @@ func storePointerKey(store beads.Store) (uintptr, bool) {
 	return value.Pointer(), true
 }
 
-func (cs *controllerState) updateFromRuntime(cfg *config.City, sp runtime.Provider, revision string) {
+// updateFromRuntime reports whether the candidate was published.
+func (cs *controllerState) updateFromRuntime(cfg *config.City, sp runtime.Provider, revision string) bool {
 	cs.publishMu.Lock()
 	defer cs.publishMu.Unlock()
 	if cs.configMutationPending.Load() {
 		matchesPending, stale := cs.runtimeUpdateStatusForPendingMutation(revision)
-		if stale {
-			return
-		}
-		if matchesPending {
-			if cs.runtimeUpdateDropsPendingRigs(cfg) {
-				return
-			}
-			if cs.runtimeUpdateCanReuseCurrentStores(cfg) {
-				cs.updateConfigAndProviderOnly(cfg, sp)
-				cs.clearConfigMutationPending()
-				return
-			}
+		if stale || (matchesPending && cs.runtimeUpdateDropsPendingRigs(cfg)) {
+			return false
 		}
 	} else if cs.runtimeUpdateRevisionIsStale(revision) {
-		return
+		return false
 	}
 	if cs.runtimeUpdateCanReuseCurrentStores(cfg) {
 		cs.updateConfigAndProviderOnly(cfg, sp)
-		cs.clearConfigMutationPending()
-		return
+	} else {
+		cs.update(cfg, sp)
 	}
-	cs.update(cfg, sp)
 	cs.clearConfigMutationPending()
+	return true
 }
 
 func (cs *controllerState) updateConfigAndProviderOnly(cfg *config.City, sp runtime.Provider) {
@@ -1848,16 +1843,12 @@ func (cs *controllerState) DisableOrder(name, rig string) error {
 	})
 }
 
-// SerializeConfigWrite runs fn under the same per-city mutation lock the
-// configedit.Editor uses for agent/rig/provider/formula edits. The HTTP pack
-// import add/remove handlers write pack.toml, packs.lock, and sometimes
-// city.toml outside the Editor callback shape, so routing them through this
-// shared lock keeps concurrent config writers from interleaving and losing an
-// update or desyncing the manifest and lockfile. Take publishMu before the
-// editor lock, as ordinary edits do. The callback must not reacquire either.
+// SerializeConfigWrite serializes pack imports with other API writes. Pack
+// resolution and lock sync can wait on Git, so keep publishMu free throughout
+// the callback. The callback must not start another config write.
 func (cs *controllerState) SerializeConfigWrite(fn func() error) error {
-	cs.publishMu.Lock()
-	defer cs.publishMu.Unlock()
+	cs.configWriteMu.Lock()
+	defer cs.configWriteMu.Unlock()
 	return cs.editor.Do(fn)
 }
 
@@ -2118,9 +2109,9 @@ func realPathForContainment(target string) (string, error) {
 // rolls back through Provision's own topology snapshot (mutateAndPoke returns
 // the mutate error without touching its config snapshot), while a post-write
 // refresh failure rolls back through mutateAndPoke's config snapshot. The two
-// restore layers never overlap. The whole handshake runs under
-// SerializeConfigWrite so a concurrent config edit cannot interleave with
-// Provision's read-modify-append of city.toml.
+// restore layers never overlap. The whole handshake runs under configWriteMu
+// so a concurrent config edit cannot interleave with Provision's read-modify-
+// append of city.toml.
 func (cs *controllerState) CreateRig(r config.Rig) error {
 	rigPath := strings.TrimSpace(r.Path)
 	if rigPath == "" {
@@ -2486,7 +2477,7 @@ func (cs *controllerState) sweepOrphanRigProvisions(ctx context.Context) error {
 }
 
 // provisionRigLocked runs the config-write half of a rig add under the per-city
-// guard (SerializeConfigWrite → mutateAndPokeLocked). r.Path must already be
+// guard (mutateAndPoke → editor.Do). r.Path must already be
 // absolute. onStep, when non-nil, wires rig.Deps.OnStep so the caller can
 // project provisioning progress onto events; nil onStep produces the exact
 // git-blind behavior CreateRig has always had. It returns the provisioned rig.
@@ -2505,8 +2496,8 @@ func (cs *controllerState) provisionRigLocked(r config.Rig, onStep func(step, de
 	}
 
 	var provisionedRig config.Rig
-	if err := cs.SerializeConfigWrite(func() error {
-		return cs.mutateAndPokeLocked(func() error {
+	if err := cs.mutateAndPoke(func() error {
+		return cs.editor.Do(func() error {
 			var err error
 			provisionedRig, err = cs.provisionRigWrite(r, depOnStep)
 			return err
@@ -2545,7 +2536,7 @@ func rigConfigHasRigNamed(cfg *config.City, name string) bool {
 }
 
 // provisionRigWrite performs the config-mutating half of a git_url rig add. It
-// MUST run inside cs.SerializeConfigWrite → cs.mutateAndPokeLocked (the per-city write
+// MUST run inside cs.mutateAndPoke → cs.editor.Do (the per-city write
 // lock plus refresh/poke): it loads the raw for-edit config, re-asserts the
 // duplicate-name guard authoritatively under the lock, registers the city dolt
 // config for the beads-init path, and runs rig.Provision. A best-effort
@@ -2954,13 +2945,11 @@ func (s *configMutationSnapshot) restore() error {
 }
 
 func (cs *controllerState) mutateAndPoke(mutate func() error) error {
+	cs.configWriteMu.Lock()
+	defer cs.configWriteMu.Unlock()
 	cs.publishMu.Lock()
 	defer cs.publishMu.Unlock()
-	return cs.mutateAndPokeLocked(mutate)
-}
 
-// mutateAndPokeLocked requires publishMu, taken before any editor lock.
-func (cs *controllerState) mutateAndPokeLocked(mutate func() error) error {
 	var snapshot *configMutationSnapshot
 	if cs.cityPath != "" {
 		var err error

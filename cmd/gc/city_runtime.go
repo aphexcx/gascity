@@ -1678,6 +1678,12 @@ func (cr *CityRuntime) reloadChangesCityOrdersOnly(result *reloadResult) bool {
 		result.RevisionNoCityOrders == cr.configRevNoCityOrders
 }
 
+// refreshStoreMetadata reports only a completed refresh. A newer API edit
+// can supersede the reload candidate while the orders are being rescanned.
+func (cr *CityRuntime) refreshStoreMetadata(cfg *config.City, revision string) bool {
+	return cr.cs != nil && cr.cs.storeMetadataChanged(cfg) && cr.cs.updateFromRuntime(cfg, cr.sp, revision)
+}
+
 // applyCityOrdersOnlyReload applies a save that changed only the city's own
 // orders/ folder. It runs what a same-revision reload runs, the order rescan
 // on the running configuration (carrying last-run times and the rotation
@@ -1708,8 +1714,7 @@ func (cr *CityRuntime) applyCityOrdersOnlyReload(
 		}
 	}
 	message := fmt.Sprintf("Orders reloaded: %s (config rev %s)", orderSummary, shortRev(result.Revision))
-	if cr.cs != nil && cr.cs.storeMetadataChanged(cr.cfg) {
-		cr.cs.updateFromRuntime(cr.cfg, cr.sp, result.Revision)
+	if cr.refreshStoreMetadata(cr.cfg, result.Revision) {
 		message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))
 	}
 	cr.serviceStateMu.Lock()
@@ -2270,8 +2275,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 				Warnings: warnings,
 			}
 		}
-		if cr.cs != nil && cr.cs.storeMetadataChanged(result.Cfg) {
-			cr.cs.updateFromRuntime(result.Cfg, cr.sp, result.Revision)
+		if cr.refreshStoreMetadata(result.Cfg, result.Revision) {
 			message := fmt.Sprintf("Config reloaded: bead store metadata changed (rev %s)", shortRev(result.Revision))
 			if ordersChanged {
 				message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))

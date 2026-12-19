@@ -1538,6 +1538,7 @@ type recordingOrderDispatcher struct {
 	called      atomic.Bool
 	calls       atomic.Int32
 	onDispatch  func(context.Context, string, time.Time)
+	onDrain     func()
 	drainCalls  int
 	drainCtxErr error
 }
@@ -1553,6 +1554,9 @@ func (r *recordingOrderDispatcher) dispatch(ctx context.Context, cityRoot string
 func (r *recordingOrderDispatcher) drain(ctx context.Context) bool {
 	r.drainCalls++
 	r.drainCtxErr = ctx.Err()
+	if r.onDrain != nil {
+		r.onDrain()
+	}
 	return true
 }
 
@@ -5992,6 +5996,51 @@ func TestCityRuntimeReloadFirstOrderSaveWithoutBootPairIsFull(t *testing.T) {
 	}
 	if got := f.order("alpha"); got == nil || got.Interval != "7m" {
 		t.Fatalf("dispatcher alpha = %+v, want the edited interval 7m", got)
+	}
+}
+
+func TestCityRuntimeStaleMetadataRefreshPreservesPendingEdit(t *testing.T) {
+	for _, kind := range []string{"same revision", "orders only"} {
+		t.Run(kind, func(t *testing.T) {
+			f := buildOrderOnlyReloadFixture(t, orderOnlyReloadSeedFromLoad)
+			cr := f.cr
+			cs := newControllerState(t.Context(), cr.cfg, cr.sp, events.NewFake(), cr.cityName, f.cityPath)
+			cr.setControllerState(cs)
+			if kind == "orders only" {
+				f.writeOrder("alpha", "7m")
+			} else {
+				// Force a rescan without changing the config revision.
+				cr.orderSetSignature = ""
+			}
+			candidate := f.diskRevision()
+			var pending *config.City
+			var revision string
+			// Both reload paths drain the outgoing dispatcher after loading
+			// the candidate and before checking the store metadata.
+			cr.od = &recordingOrderDispatcher{onDrain: func() {
+				if err := cs.CreateProvider("local", config.ProviderSpec{Command: "bash"}); err != nil {
+					t.Fatal(err)
+				}
+				pending, revision = cs.Config(), cs.pendingConfigRevision()
+				writeBackendMetadata(t, f.cityPath, `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq"}`)
+				if !cs.storeMetadataChanged(cr.cfg) {
+					t.Fatal("expected a store metadata refresh")
+				}
+			}}
+			reply := f.reload()
+			if reply.Outcome != reloadOutcomeApplied || reply.Revision != candidate || f.lifecycleCalls != 0 {
+				t.Fatalf("expected order rescan at %q, got %+v, lifecycle calls %d", candidate, reply, f.lifecycleCalls)
+			}
+			if revision == "" || revision == candidate {
+				t.Fatal("a newer edit was not staged during the reload")
+			}
+			if cs.Config() != pending || !cs.configMutationPending.Load() || cs.pendingConfigRevision() != revision {
+				t.Fatal("stale metadata refresh displaced the pending edit")
+			}
+			if strings.Contains(reply.Message, "bead store metadata changed") {
+				t.Fatalf("reported an unapplied metadata refresh: %s", reply.Message)
+			}
+		})
 	}
 }
 
