@@ -277,6 +277,82 @@ func TestFilesOverTheBoundAreRefusedBeforeAnyRequest(t *testing.T) {
 	}
 }
 
+// sizedFile makes the file at path size zero bytes long and returns path.
+func sizedFile(t *testing.T, path string, size int) string {
+	t.Helper()
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, int64(size)); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// roomNamed returns the room for files a refusal names, which must be below
+// the total it refused.
+func roomNamed(t *testing.T, err error, total int) int {
+	t.Helper()
+	m := regexp.MustCompile(`its files come to (\d+) bytes and.* has room for about (\d+) bytes of files`).FindStringSubmatch(err.Error())
+	if m == nil || m[1] != strconv.Itoa(total) {
+		t.Fatalf("refusal %q does not name %d bytes of files and the room for them", err, total)
+	}
+	room, _ := strconv.Atoi(m[2])
+	if room >= total {
+		t.Fatalf("the refusal of %d bytes of files names room for %d", total, room)
+	}
+	return room
+}
+
+// The room a refusal names really fits, with this body and this many files:
+// files whose sizes add up to it fit however that total is split among
+// them, and it is below the total refused. For one file it is the most that
+// fits (read 7's two cases: one file of 10 MiB, two files of 50 KiB).
+func TestTheRoomARefusalNamesFitsHoweverItIsSplit(t *testing.T) {
+	hub, _ := pair(t)
+	id := strings.Repeat("I", 26)
+	t.Run("one file of 10 MiB with no body", func(t *testing.T) {
+		src := t.TempDir()
+		err := refusedSend(t, hub, "", []string{sizedFile(t, filepath.Join(src, "big.bin"), 10<<20)})
+		room := roomNamed(t, err, 10<<20)
+		path := filepath.Join(t.TempDir(), "big.bin")
+		for _, n := range []int{room, room + 1} {
+			body, err := withFiles("", id, []string{sizedFile(t, path, n)})
+			switch {
+			case n == room && (err != nil || len(body) > maxStoreBody):
+				t.Fatalf("%d bytes, the room the refusal names, did not fit: %v, %d bytes", n, err, len(body))
+			case n > room && err == nil:
+				t.Fatalf("%d bytes fit, past the room the refusal names", n)
+			}
+		}
+	})
+	t.Run("two files of 50 KiB", func(t *testing.T) {
+		src := t.TempDir()
+		err := refusedSend(t, hub, bodySentinel, []string{
+			sizedFile(t, filepath.Join(src, "a.bin"), 50<<10), sizedFile(t, filepath.Join(src, "b.bin"), 50<<10),
+		})
+		room := roomNamed(t, err, 100<<10)
+		if !strings.Contains(err.Error(), "with this body and 2 files, a relay mail has room") {
+			t.Errorf("refusal %q does not say the room is for this many files", err)
+		}
+		// read 7's split, then the first and last few hundred splits and
+		// those around the middle: every remainder of a base64 group and of
+		// a line, for each file.
+		splits := []int{10001}
+		for i := 0; i <= 300; i++ {
+			splits = append(splits, i, room/2-150+i, room-i)
+		}
+		dir := t.TempDir()
+		a, b := filepath.Join(dir, "a.bin"), filepath.Join(dir, "b.bin")
+		for _, n := range splits {
+			body, err := withFiles(bodySentinel, id, []string{sizedFile(t, a, n), sizedFile(t, b, room-n)})
+			if err != nil || len(body) > maxStoreBody {
+				t.Fatalf("files of %d and %d bytes, the %d bytes of room the refusal names, did not fit: %v", n, room-n, room, err)
+			}
+		}
+	})
+}
+
 // Each file that cannot go refuses the whole mail in one sentence, before
 // any request.
 func TestSendRefusesUnfitFiles(t *testing.T) {

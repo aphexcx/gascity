@@ -190,13 +190,12 @@ func withFiles(text, id string, paths []string) (string, error) {
 	}
 	// The block without any file's bytes: what the body and names take,
 	// and the room each file keeps for the receiver's line.
-	overhead := len(carryFiles(text, id, files)) + len(files)*fileRewriteRoom
-	need := overhead
+	need := len(carryFiles(text, id, files)) + len(files)*fileRewriteRoom
 	for _, f := range files {
 		need += encodedLen(f.size)
 	}
 	if need > maxStoreBody {
-		return "", filesOverBound(total, overhead)
+		return "", filesOverBound(text, id, files, total)
 	}
 	for i, path := range paths {
 		data, err := readFileOf(path, files[i].size)
@@ -208,24 +207,48 @@ func withFiles(text, id string, paths []string) (string, error) {
 	return carryFiles(text, id, files), nil
 }
 
-// filesOverBound refuses files that do not fit, saying what does.
-func filesOverBound(total, overhead int) error {
-	fit := 0
-	if room := maxStoreBody - overhead; room > 0 {
-		// The largest n whose base64 lines fit the room.
-		lo, hi := 0, room
-		for lo < hi {
-			mid := (lo + hi + 1) / 2
-			if encodedLen(mid) <= room {
-				lo = mid
-			} else {
-				hi = mid - 1
-			}
-		}
-		fit = lo
+// filesOverBound refuses files that do not fit, naming the room that does:
+// with this body, these names and this many files, files whose sizes add up
+// to the room fit however that total is split among them. The refused files
+// did not fit, so the room is below their total (0 when they are empty and
+// the body alone leaves no room). For one file the room is exact; for more
+// it may be a few bytes short of what one split of them could take.
+func filesOverBound(text, id string, files []attachment, total int) error {
+	n := len(files)
+	unsized := make([]attachment, n)
+	for i, f := range files {
+		unsized[i] = attachment{name: f.name}
 	}
-	return fmt.Errorf("%w: its files come to %d bytes and, with this body, a relay mail has room for about %d bytes of files (files travel in base64 inside the %d-byte body limit); larger files are not carried yet",
-		errUnfitMail, total, fit, maxStoreBody)
+	// What the body, the names and each file's room for the receiver's line
+	// take: the block with every size and every base64 line left out.
+	fixed := len(carryFiles(text, id, unsized)) - n*len("0") + n*fileRewriteRoom
+	fits := func(room int) bool {
+		return fixed+n*len(strconv.Itoa(room))+mostEncodedLen(room, n) <= maxStoreBody
+	}
+	// fits only turns false as the room grows: the largest room it holds
+	// for, or 0 when the body and names leave none.
+	fit, hi := 0, maxStoreBody
+	for fit < hi {
+		mid := (fit + hi + 1) / 2
+		if fits(mid) {
+			fit = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return fmt.Errorf("%w: its files come to %d bytes and, with this body and %s, a relay mail has room for about %d bytes of files (files travel in base64 inside the %d-byte body limit); larger files are not carried yet",
+		errUnfitMail, total, fileCount(n), fit, maxStoreBody)
+}
+
+// mostEncodedLen is at least the length in a files block of n files whose
+// sizes add up to total, however total is split among them, and exactly
+// encodedLen(total) for one file. A file of s bytes takes 4q base64
+// characters, q being s/3 rounded up, and q/19 newlines rounded up, since
+// a full line of 76 characters is 19 groups of 4. A split adds at most 2/3
+// of a group and 18/19 of a newline per file.
+func mostEncodedLen(total, n int) int {
+	groups := (total + 2*n) / 3
+	return 4*groups + (groups+18*n)/19
 }
 
 // readFileOf reads the regular file at path, which must still be size bytes.
