@@ -18,8 +18,11 @@ import (
 // recoveryPane models the pane's conditional option writes as well as its input.
 // It keeps rejected ownership checks from accidentally passing a recovery test.
 type recoveryPane struct {
-	options         map[string]string
-	draft           string
+	options map[string]string
+	draft   string
+	// hint, when set, is drawn in the input box while it is empty and the
+	// pane idle, as Claude Code draws its placeholder or prompt suggestion.
+	hint            string
 	busy, loseEnter bool
 	failConfirm     bool
 	submitted       []string
@@ -74,7 +77,11 @@ func (p *recoveryPane) enter() {
 }
 
 func (p *recoveryPane) render() string {
-	pane := "────\n❯ " + strings.ReplaceAll(p.draft, "\n", "\n  ") + "\n────"
+	input := strings.ReplaceAll(p.draft, "\n", "\n  ")
+	if p.draft == "" && !p.busy {
+		input = p.hint
+	}
+	pane := "────\n❯ " + input + "\n────"
 	if p.busy {
 		pane = "esc to interrupt\n" + pane
 	}

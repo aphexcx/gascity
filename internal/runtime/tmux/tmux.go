@@ -5672,8 +5672,9 @@ func paneContainsBusyIndicator(lines []string) bool {
 // something else: when Claude restores an interrupted prompt and the message
 // is pasted behind it, the composer starts with the OLD prompt, so looking for
 // the sent text there reported an unsent draft as delivered. Where Claude
-// Code's framed input box is on screen, its wrapped rows count too. Dim text
-// (Claude's placeholder) must already be removed (see captureInputLines).
+// Code's framed input box is on screen, its wrapped rows count too. Hint text
+// (Claude's placeholder or suggestion) must already be removed (see
+// captureInputLines).
 // When no line matches the prompt prefix at all, the composer cannot be
 // observed, so this conservatively returns false rather than claiming
 // delivery is proven.
