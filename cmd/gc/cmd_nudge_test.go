@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -6135,16 +6136,29 @@ func TestReapStaleNudgePollersKeepsLivePID(t *testing.T) {
 func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	cityPath := t.TempDir()
 	pidPath := nudgePollerPIDPath(cityPath, "sess-worker", "session-id")
-	lockPath := pidPath + ".lock"
+	legacyLockPath := pidPath + ".lock"
 	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", deadPID(t))), 0o644); err != nil {
 		t.Fatalf("WriteFile(pid): %v", err)
 	}
-	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+	if err := os.WriteFile(legacyLockPath, nil, 0o600); err != nil {
 		t.Fatalf("WriteFile(lock): %v", err)
 	}
+
+	// An actively flocked legacy .pid.lock (e.g. held by an older binary) must
+	// not be unlinked while locked.
+	heldLegacyLock := nudgePollerPIDPath(cityPath, "sess-held", "held-id") + ".lock"
+	heldFile, err := os.OpenFile(heldLegacyLock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile(held lock): %v", err)
+	}
+	defer heldFile.Close() //nolint:errcheck
+	if err := syscall.Flock(int(heldFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("Flock(held lock): %v", err)
+	}
+	defer syscall.Flock(int(heldFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
 
 	if err := reapStaleNudgePollers(cityPath); err != nil {
 		t.Fatalf("reapStaleNudgePollers: %v", err)
@@ -6153,11 +6167,17 @@ func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dead pid file still exists after reap: %v", err)
 	}
-	// The .pid.lock is the stable per-key flock mutex inode. The reaper must
-	// leave it in place: removing it under flock races concurrent acquirers
-	// and can break mutual exclusion (double-spawn). Assert it survives.
-	if _, err := os.Stat(lockPath); err != nil {
-		t.Fatalf("lock file was removed by reap (must remain stable): %v", err)
+	// The orphaned legacy .pid.lock for the dead PID is pruned, while the
+	// directory-level pollers.lock inode remains permanently stable and any
+	// actively flocked legacy lock survives.
+	if _, err := os.Stat(legacyLockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale legacy .pid.lock survived reap: %v", err)
+	}
+	if _, err := os.Stat(nudgePollersLockPath(filepath.Dir(pidPath))); err != nil {
+		t.Fatalf("directory pollers.lock missing after reap: %v", err)
+	}
+	if _, err := os.Stat(heldLegacyLock); err != nil {
+		t.Fatalf("actively flocked legacy .pid.lock was removed by reap: %v", err)
 	}
 }
 

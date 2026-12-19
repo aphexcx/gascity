@@ -197,6 +197,7 @@ go_library(
         "context_inject.go",
         "control_dispatcher_scope_gap_event.go",
         "controller.go",
+        "controller_runtime_liveness.go",
         "controller_stop_client.go",
         "convergence_store.go",
         "convergence_tick.go",

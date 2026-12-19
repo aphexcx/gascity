@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/cacheexec"
@@ -29,12 +30,13 @@ import (
 
 // Provider adapts [Tmux] to the [runtime.Provider] interface.
 type Provider struct {
-	cacheCity string
-	tm        *Tmux
-	cfg       Config
-	cache     *StateCache
-	mu        sync.Mutex
-	workDirs  map[string]string // session name → workDir (for CopyTo)
+	cacheCity      string
+	tm             *Tmux
+	cfg            Config
+	cache          *StateCache
+	metaGeneration atomic.Uint64
+	mu             sync.Mutex
+	workDirs       map[string]string // session name → workDir (for CopyTo)
 }
 
 var instanceTokenReader = rand.Reader
@@ -734,9 +736,23 @@ func (p *Provider) NudgeDelivered(name string, content []runtime.ContentBlock) (
 	return delivery, err
 }
 
+// SessionPaneIdentity returns a cached fingerprint combining the live pane
+// PIDs of name with the provider's local metadata mutation generation.
+func (p *Provider) SessionPaneIdentity(name string) (string, bool) {
+	paneID, ok := p.cache.SessionPaneIdentity(name)
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprintf("%s#%d", paneID, p.metaGeneration.Load()), true
+}
+
 // SetMeta stores a key-value pair in the named session's tmux environment.
 func (p *Provider) SetMeta(name, key, value string) error {
-	return p.tm.SetEnvironment(name, key, value)
+	err := p.tm.SetEnvironment(name, key, value)
+	if err == nil {
+		p.metaGeneration.Add(1)
+	}
+	return err
 }
 
 // GetMeta retrieves a value from the named session's tmux environment.
@@ -760,7 +776,11 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 
 // RemoveMeta removes a key from the named session's tmux environment.
 func (p *Provider) RemoveMeta(name, key string) error {
-	return p.tm.RemoveEnvironment(name, key)
+	err := p.tm.RemoveEnvironment(name, key)
+	if err == nil {
+		p.metaGeneration.Add(1)
+	}
+	return err
 }
 
 // Peek captures the last N lines of output from the named session.

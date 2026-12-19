@@ -262,6 +262,15 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	return p.route(name).ProcessAlive(name, processNames)
 }
 
+// SessionPaneIdentity delegates to the routed backend when it exposes a
+// cached pane fingerprint (for example tmux.Provider).
+func (p *Provider) SessionPaneIdentity(name string) (string, bool) {
+	if idProv, ok := p.route(name).(interface{ SessionPaneIdentity(string) (string, bool) }); ok {
+		return idProv.SessionPaneIdentity(name)
+	}
+	return "", false
+}
+
 // ObserveLiveness delegates to the routed backend through runtime.ObserveLiveness
 // so the backend's native LivenessObserver fast-path is preserved — e.g. herdr's
 // agent-status liveness. Without this, wrapping a LivenessObserver backend in an
