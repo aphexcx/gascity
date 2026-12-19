@@ -134,11 +134,21 @@ func eventTestProvider(t *testing.T, sock string) *Provider {
 }
 
 func TestFakeHerdrServerLongTMPDIR(t *testing.T) {
-	t.Setenv("TMPDIR", longSocketDir(t))
-	_, sock := newFakeHerdrServer(t)
-	if !eventTestProvider(t, sock).c.serverAlive() {
-		t.Fatalf("could not dial fake event server at %q", sock)
-	}
+	dir := longSocketDir(t)
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("GOTMPDIR", dir)
+
+	// longSocketDir already fixed the parent's t.TempDir root. A fresh T
+	// picks up the long path for both t.TempDir and os.TempDir.
+	t.Run("listen and dial", func(t *testing.T) {
+		_, sock := newFakeHerdrServer(t)
+		if len(sock) > macOSSocketPathLimit {
+			t.Fatalf("fake event socket %q exceeds %d bytes", sock, macOSSocketPathLimit)
+		}
+		if !eventTestProvider(t, sock).c.serverAlive() {
+			t.Fatalf("could not dial fake event server at %q", sock)
+		}
+	})
 }
 
 func recvEvent(t *testing.T, ch <-chan runtime.SessionEvent, timeout time.Duration) runtime.SessionEvent {
