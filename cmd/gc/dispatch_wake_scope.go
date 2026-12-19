@@ -26,6 +26,29 @@ type workflowWakeScope struct {
 	owners map[string]bool
 }
 
+// workflowWakeRig keeps rigForDir's redirect handling, but a parent listed
+// first must not claim a nested rig's store. Prefer the deepest matching root.
+func workflowWakeRig(cfg *config.City, cityPath, scopeRoot string) (config.Rig, bool) {
+	rig, ok := rigForDir(cfg, cityPath, scopeRoot)
+	if !ok {
+		return rig, false
+	}
+	root := resolveStoreScopeRoot(cityPath, rig.Path)
+	if root == scopeRoot {
+		return rig, true
+	}
+	for _, candidate := range cfg.Rigs {
+		if strings.TrimSpace(candidate.Path) == "" {
+			continue
+		}
+		path := resolveStoreScopeRoot(cityPath, candidate.Path)
+		if len(path) > len(root) && pathWithinScope(scopeRoot, path) {
+			rig, root = candidate, path
+		}
+	}
+	return rig, true
+}
+
 // newWorkflowWakeScope builds the wake scope of a dispatcher whose work query
 // is workQuery and whose ledger is the store at storePath.
 //
@@ -44,9 +67,11 @@ func newWorkflowWakeScope(cityPath, storePath, workQuery string, cfg *config.Cit
 	}
 	scopeRoot := resolveStoreScopeRoot(cityPath, storePath)
 	var own []string
-	if rig, ok := rigForDir(cfg, cityPath, scopeRoot); ok {
+	if rig, ok := workflowWakeRig(cfg, cityPath, scopeRoot); ok {
 		scopeRoot = resolveStoreScopeRoot(cityPath, rig.Path)
 		own = append(own, rig.EffectivePrefix())
+	} else if samePath(scopeRoot, cityPath) {
+		own = append(own, config.EffectiveHQPrefix(cfg))
 	}
 	own = append(own, issuePrefixForScope(scopeRoot, cityPath, cfg))
 

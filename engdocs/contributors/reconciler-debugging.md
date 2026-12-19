@@ -29,6 +29,9 @@ dispatcher's session has `GC_WORKFLOW_TRACE_VERBOSE=1`. A rig's dispatcher wakes
 only for bead events of the ledgers it reads (its own store and the graph
 binding); the `serve wake-scope` line it writes at start names the id prefixes
 it wakes for, or says `unscoped` when it wakes for every bead event.
+If a rig adopts a prefix that `--follow` marked as foreign at startup, its
+bead events won't wake the dispatcher until it restarts, but the periodic
+sweep still finds the work within five seconds.
 
 ## Fast Incident Workflow
 
