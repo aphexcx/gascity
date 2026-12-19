@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -262,6 +264,7 @@ func TestExtMsgClientRoutesToSupervisor(t *testing.T) {
 		// process (inProcessMailClient's transport: no listener): the handoff
 		// and the bindings list must arrive there with their output unchanged.
 		var served []string
+		var listQuery url.Values
 		var handoff struct {
 			AgentName string `json:"agent_name"`
 			Replace   bool   `json:"replace"`
@@ -291,6 +294,13 @@ func TestExtMsgClientRoutesToSupervisor(t *testing.T) {
 					t.Errorf("encoding bind reply: %v", err)
 				}
 			case r.Method == http.MethodGet && r.URL.Path == "/v0/city/beta/extmsg/bindings":
+				// The real handler answers 400 unless exactly one of a
+				// session or a conversation filters the list.
+				listQuery = r.URL.Query()
+				if (listQuery.Get("session_id") != "") == (listQuery.Get("conversation_id") != "") {
+					http.Error(w, `{"title":"use session_id or conversation query fields, exclusively","status":400}`, http.StatusBadRequest)
+					return
+				}
 				if _, err := w.Write([]byte(`{"items":[],"total":0}`)); err != nil {
 					t.Errorf("writing bindings reply: %v", err)
 				}
@@ -318,13 +328,23 @@ func TestExtMsgClientRoutesToSupervisor(t *testing.T) {
 		if want := "handed off slack/room -> agent helper (binding bind-1, generation 2)\n"; out != want {
 			t.Fatalf("handoff stdout = %q, want %q", out, want)
 		}
-		if out := run("bindings", "--json"); out != "[]\n" {
+		if out := run("bindings", "--provider", "slack", "--conversation-id", "room", "--scope-id", "beta", "--kind", "room", "--json"); out != "[]\n" {
 			t.Fatalf("bindings stdout = %q, want %q", out, "[]\n")
 		}
 
 		wantServed := []string{"POST /v0/city/beta/extmsg/bind", "GET /v0/city/beta/extmsg/bindings"}
 		if len(served) != len(wantServed) || served[0] != wantServed[0] || served[1] != wantServed[1] {
 			t.Fatalf("stand-in served %q, want %q", served, wantServed)
+		}
+		wantQuery := url.Values{
+			"scope_id":        {"beta"},
+			"provider":        {"slack"},
+			"account_id":      {"default"},
+			"conversation_id": {"room"},
+			"kind":            {"room"},
+		}
+		if listQuery.Encode() != wantQuery.Encode() {
+			t.Fatalf("bindings query = %q, want %q", listQuery.Encode(), wantQuery.Encode())
 		}
 		if handoff.AgentName != "helper" || !handoff.Replace {
 			t.Fatalf("handoff body = %+v, want agent helper with replace", handoff)
@@ -384,4 +404,212 @@ func TestExtMsgClientRoutesToSupervisor(t *testing.T) {
 			t.Fatalf("extMsgClient returned supervisor sentinel, want standalone client (no regression)")
 		}
 	})
+}
+
+// extMsgStandInRequest is one request an extmsg stand-in API served: its
+// method and path, and the conversation scope it carried (the bind and unbind
+// bodies' conversation, the bindings list's scope_id query).
+type extMsgStandInRequest struct {
+	Method, Path, ScopeID string
+}
+
+// extMsgStandInHandler serves the city-scoped extmsg routes (bind, unbind,
+// bindings) for any city name and records each request in served.
+func extMsgStandInHandler(t *testing.T, served *[]extMsgStandInRequest) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !strings.HasPrefix(r.URL.Path, "/v0/city/") {
+			http.NotFound(w, r)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/extmsg/bind"):
+			var body struct {
+				Conversation extmsg.ConversationRef `json:"conversation"`
+				AgentName    string                 `json:"agent_name"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decoding bind body: %v", err)
+			}
+			*served = append(*served, extMsgStandInRequest{r.Method, r.URL.Path, body.Conversation.ScopeID})
+			if err := json.NewEncoder(w).Encode(extmsg.SessionBindingRecord{
+				ID:                "bind-1",
+				Conversation:      body.Conversation,
+				AgentName:         body.AgentName,
+				Status:            extmsg.BindingActive,
+				BoundAt:           time.Now().UTC(),
+				BindingGeneration: 2,
+			}); err != nil {
+				t.Errorf("encoding bind reply: %v", err)
+			}
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/extmsg/unbind"):
+			var body struct {
+				Conversation *extmsg.ConversationRef `json:"conversation"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decoding unbind body: %v", err)
+			}
+			scope := ""
+			if body.Conversation != nil {
+				scope = body.Conversation.ScopeID
+			}
+			*served = append(*served, extMsgStandInRequest{r.Method, r.URL.Path, scope})
+			if _, err := w.Write([]byte(`{"unbound":[]}`)); err != nil {
+				t.Errorf("writing unbind reply: %v", err)
+			}
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/extmsg/bindings"):
+			*served = append(*served, extMsgStandInRequest{r.Method, r.URL.Path, r.URL.Query().Get("scope_id")})
+			if _, err := w.Write([]byte(`{"items":[],"total":0}`)); err != nil {
+				t.Errorf("writing bindings reply: %v", err)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// TestExtMsgDefaultScopeIsTheAddressedCity pins the conversation scope the
+// extmsg verbs use when --scope-id is omitted: the city the API client
+// addresses. Bridges run under that same name (GC_CITY, the {cityName} of
+// their /v0/city/{cityName}/ routes) and stamp it as the scope of inbound
+// conversations by default, and the scope is part of a binding's identity.
+// The supervisor addresses a city by its registered name, which may be an
+// alias of the on-disk workspace name; a handoff written under the on-disk
+// name would land on a separate binding that inbound delivery never reads.
+// A city whose registered name equals its workspace name, and a city with
+// its own [api] port, keep the scope they had.
+func TestExtMsgDefaultScopeIsTheAddressedCity(t *testing.T) {
+	origAlive, origSup, origCity := apiRouteControllerAliveHook, apiRouteSupervisorClientHook, cityFlag
+	t.Cleanup(func() {
+		apiRouteControllerAliveHook, apiRouteSupervisorClientHook, cityFlag = origAlive, origSup, origCity
+	})
+
+	// The supervisor stand-in addresses its city as beta, the name the city
+	// is registered under (inProcessMailClient: in process, no listener).
+	cases := []struct {
+		name          string
+		workspaceName string // the city's on-disk name; the supervisor addresses beta
+		apiPort       bool   // a standalone [api] port: the standalone client, not the supervisor's
+		wantScope     string
+	}{
+		{name: "registered-alias-differs-from-workspace-name", workspaceName: "alpha", wantScope: "beta"},
+		{name: "registered-name-equals-workspace-name", workspaceName: "beta", wantScope: "beta"},
+		{name: "standalone-api-port", workspaceName: "alpha", apiPort: true, wantScope: "alpha"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_NO_API", "")
+			var served []extMsgStandInRequest
+			supervisor := inProcessMailClient(t, extMsgStandInHandler(t, &served))
+			apiRouteControllerAliveHook = func(string) int { return 4242 }
+			apiRouteSupervisorClientHook = func(string) *api.Client { return supervisor }
+			cityTOML := "[workspace]\nname = \"" + tc.workspaceName + "\"\n"
+			if tc.apiPort {
+				cityTOML += "[api]\nport = 8080\n"
+			}
+			cityFlag = writeCityTOMLForRoute(t, t.TempDir(), cityTOML)
+
+			// The verbs' own composition: the client, then the conversation
+			// built from what extMsgClient returned.
+			var stderr bytes.Buffer
+			c, defaultScopeSource, ok := extMsgClient("handoff", &stderr)
+			if !ok {
+				t.Fatalf("extMsgClient refused: %q", stderr.String())
+			}
+			if (c == supervisor) == tc.apiPort {
+				t.Fatalf("extMsgClient reached the supervisor client = %v, want %v", c == supervisor, !tc.apiPort)
+			}
+			ref, err := (&extMsgConversationFlags{provider: "slack", conversationID: "room", kind: "room"}).conversationRef(defaultScopeSource)
+			if err != nil {
+				t.Fatalf("conversationRef: %v", err)
+			}
+			if ref.ScopeID != tc.wantScope {
+				t.Fatalf("default scope = %q, want %q", ref.ScopeID, tc.wantScope)
+			}
+			if tc.apiPort {
+				return // the standalone client needs a live listener; the scope is pinned above
+			}
+
+			run := func(args ...string) {
+				t.Helper()
+				var stdout, stderr bytes.Buffer
+				cmd := newExtMsgCmd(&stdout, &stderr)
+				cmd.SetArgs(args)
+				if err := cmd.Execute(); err != nil {
+					t.Fatalf("gc extmsg %v: %v; stderr=%q", args, err, stderr.String())
+				}
+			}
+			conversation := []string{"--provider", "slack", "--conversation-id", "room", "--kind", "room"}
+			run(append([]string{"handoff", "--to", "helper"}, conversation...)...)
+			run(append([]string{"bindings", "--json"}, conversation...)...)
+			run(append([]string{"unbind", "--json"}, conversation...)...)
+			run(append([]string{"handoff", "--to", "helper", "--scope-id", "gamma"}, conversation...)...)
+
+			want := []extMsgStandInRequest{
+				{http.MethodPost, "/v0/city/beta/extmsg/bind", tc.wantScope},
+				{http.MethodGet, "/v0/city/beta/extmsg/bindings", tc.wantScope},
+				{http.MethodPost, "/v0/city/beta/extmsg/unbind", tc.wantScope},
+				{http.MethodPost, "/v0/city/beta/extmsg/bind", "gamma"}, // an explicit --scope-id still wins
+			}
+			if len(served) != len(want) {
+				t.Fatalf("stand-in served %+v, want %+v", served, want)
+			}
+			for i := range want {
+				if served[i] != want[i] {
+					t.Fatalf("request %d = %+v, want %+v (all served: %+v)", i, served[i], want[i], served)
+				}
+			}
+		})
+	}
+}
+
+// TestSupervisorFallthroughProbesControllerOnce pins one controller-socket
+// probe per supervisorFallthroughAPIClient resolution, with the refusal
+// reason read from that probe. A socket that accepts and never answers costs
+// a full ping deadline per probe, so probing again for the supervisor
+// fall-through and again for the reason multiplied the wait before a verb
+// with no local fallback could print its refusal.
+func TestSupervisorFallthroughProbesControllerOnce(t *testing.T) {
+	sentinel := api.NewClient("http://supervisor.sentinel:1")
+	origAlive, origSup := apiRouteControllerAliveHook, apiRouteSupervisorClientHook
+	t.Cleanup(func() {
+		apiRouteControllerAliveHook, apiRouteSupervisorClientHook = origAlive, origSup
+	})
+
+	cases := []struct {
+		name       string
+		noAPI      string
+		alivePID   int
+		supervisor *api.Client
+		cityTOML   string
+		wantClient bool
+		wantReason string
+		wantProbes int
+	}{
+		{name: "alive-no-api-port-routes-to-supervisor", alivePID: 4242, supervisor: sentinel, wantClient: true, wantProbes: 1},
+		{name: "alive-api-port-routes-to-standalone", alivePID: 4242, supervisor: sentinel, cityTOML: "[api]\nport = 8080\n", wantClient: true, wantProbes: 1},
+		{name: "nothing-running-refuses", wantReason: "controller-down", wantProbes: 1},
+		{name: "alive-non-loopback-bind-refuses", alivePID: 4242, cityTOML: "[api]\nport = 8080\nbind = \"0.0.0.0\"\n", wantReason: "non-loopback-bind", wantProbes: 1},
+		{name: "escape-hatch-never-probes", noAPI: "1", alivePID: 4242, supervisor: sentinel, wantReason: "escape-hatch", wantProbes: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_NO_API", tc.noAPI)
+			probes := 0
+			apiRouteControllerAliveHook = func(string) int {
+				probes++
+				return tc.alivePID
+			}
+			apiRouteSupervisorClientHook = func(string) *api.Client { return tc.supervisor }
+			dir := writeCityTOMLForRoute(t, t.TempDir(), "[workspace]\nname = \"alpha\"\n"+tc.cityTOML)
+			c, reason := supervisorFallthroughAPIClient(dir)
+			if (c != nil) != tc.wantClient || reason != tc.wantReason {
+				t.Fatalf("supervisorFallthroughAPIClient = (%p, %q), want client=%v reason=%q", c, reason, tc.wantClient, tc.wantReason)
+			}
+			if probes != tc.wantProbes {
+				t.Fatalf("controller socket probed %d times, want %d", probes, tc.wantProbes)
+			}
+		})
+	}
 }

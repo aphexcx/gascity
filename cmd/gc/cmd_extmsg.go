@@ -4,13 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/api"
-	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/extmsg"
-	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/spf13/cobra"
 )
 
@@ -61,8 +58,9 @@ func addExtMsgConversationFlags(cmd *cobra.Command, f *extMsgConversationFlags) 
 }
 
 // conversationRef materializes the flags into a ConversationRef, defaulting
-// the scope to the city name (the convention bridges stamp on inbound).
-func (f *extMsgConversationFlags) conversationRef(cityPath string) (extmsg.ConversationRef, error) {
+// the scope to defaultScope: the city the API client addresses, the name
+// bridges run under and stamp on inbound (see extMsgClient).
+func (f *extMsgConversationFlags) conversationRef(defaultScope string) (extmsg.ConversationRef, error) {
 	if strings.TrimSpace(f.provider) == "" {
 		return extmsg.ConversationRef{}, fmt.Errorf("--provider is required")
 	}
@@ -71,11 +69,7 @@ func (f *extMsgConversationFlags) conversationRef(cityPath string) (extmsg.Conve
 	}
 	scope := strings.TrimSpace(f.scopeID)
 	if scope == "" {
-		cfg, _, err := config.LoadWithIncludesOptions(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), skipRevisionSnapshot)
-		if err != nil {
-			return extmsg.ConversationRef{}, fmt.Errorf("resolving default scope from city config: %w", err)
-		}
-		scope = loadedCityName(cfg, cityPath)
+		scope = defaultScope
 	}
 	return extmsg.ConversationRef{
 		ScopeID:              scope,
@@ -89,22 +83,26 @@ func (f *extMsgConversationFlags) conversationRef(cityPath string) (extmsg.Conve
 
 // conversationRefIfSet returns nil when no conversation flags were given,
 // letting unbind filter purely by session/agent.
-func (f *extMsgConversationFlags) conversationRefIfSet(cityPath string) (*extmsg.ConversationRef, error) {
+func (f *extMsgConversationFlags) conversationRefIfSet(defaultScope string) (*extmsg.ConversationRef, error) {
 	if strings.TrimSpace(f.provider) == "" && strings.TrimSpace(f.conversationID) == "" {
 		return nil, nil
 	}
-	ref, err := f.conversationRef(cityPath)
+	ref, err := f.conversationRef(defaultScope)
 	if err != nil {
 		return nil, err
 	}
 	return &ref, nil
 }
 
-// extMsgClient resolves the city and returns its API client, failing with
-// a uniform message, naming the reason, when the API is unavailable. The
-// verbs have no local fallback, so the client comes from
-// supervisorFallthroughAPIClient: a supervisor-managed city with no
-// standalone [api] port reaches the supervisor's city-scoped API.
+// extMsgClient resolves the city and returns its API client and the
+// conversations' default scope, failing with a uniform message, naming the
+// reason, when the API is unavailable. The verbs have no local fallback, so
+// the client comes from supervisorFallthroughAPIClient: a supervisor-managed
+// city with no standalone [api] port reaches the supervisor's city-scoped
+// API. The default scope is the city that client addresses: the supervisor
+// addresses a city by its registered name, which may be an alias of the
+// on-disk workspace name, and bridges run under and stamp that same name, so
+// a scope taken from city.toml would write a binding inbound never reads.
 func extMsgClient(verb string, stderr io.Writer) (*api.Client, string, bool) {
 	cityPath, err := resolveCity()
 	if err != nil {
@@ -116,7 +114,7 @@ func extMsgClient(verb string, stderr io.Writer) (*api.Client, string, bool) {
 		fmt.Fprintf(stderr, "gc extmsg %s: requires the city API server (no local fallback for conversation bindings; reason=%s)\n", verb, reason) //nolint:errcheck // best-effort stderr
 		return nil, "", false
 	}
-	return c, cityPath, true
+	return c, c.CityName(), true
 }
 
 func extMsgReportBindError(verb string, c *api.Client, err error, stderr io.Writer) int {
@@ -219,11 +217,11 @@ func cmdExtMsgBind(conv extMsgConversationFlags, agentName, sessionID string, re
 		fmt.Fprintf(stderr, "gc extmsg %s: --agent and --session are mutually exclusive\n", verb) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	c, cityPath, ok := extMsgClient(verb, stderr)
+	c, defaultScope, ok := extMsgClient(verb, stderr)
 	if !ok {
 		return 1
 	}
-	ref, err := conv.conversationRef(cityPath)
+	ref, err := conv.conversationRef(defaultScope)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc extmsg %s: %v\n", verb, err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -286,11 +284,11 @@ For a default route, the expected caller is extmsg-default-route.`,
 func cmdExtMsgUnbind(conv extMsgConversationFlags, input extmsg.UnbindInput, jsonOutput bool, stdout, stderr io.Writer) int {
 	input.AgentName = strings.TrimSpace(input.AgentName)
 	input.SessionID = strings.TrimSpace(input.SessionID)
-	c, cityPath, ok := extMsgClient("unbind", stderr)
+	c, defaultScope, ok := extMsgClient("unbind", stderr)
 	if !ok {
 		return 1
 	}
-	ref, err := conv.conversationRefIfSet(cityPath)
+	ref, err := conv.conversationRefIfSet(defaultScope)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc extmsg unbind: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -337,11 +335,11 @@ func newExtMsgBindingsCmd(stdout, stderr io.Writer) *cobra.Command {
 include caller.kind, caller.id, and created_at for conditional unbinds.`,
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			c, cityPath, ok := extMsgClient("bindings", stderr)
+			c, defaultScope, ok := extMsgClient("bindings", stderr)
 			if !ok {
 				return errExit
 			}
-			ref, err := conv.conversationRefIfSet(cityPath)
+			ref, err := conv.conversationRefIfSet(defaultScope)
 			if err == nil {
 				var records []extmsg.SessionBindingRecord
 				records, err = c.ListExtMsgBindings(ref, sessionID)
