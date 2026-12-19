@@ -369,8 +369,14 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 	info, err := os.Lstat(mailDir)
 	switch {
 	case err == nil:
-		if info.IsDir() && sameFiles(mailDir, names, files) {
-			return paths, false, nil, nil
+		if info.IsDir() {
+			same, err := sameFiles(mailDir, names, files)
+			if err != nil {
+				return nil, false, nil, err
+			}
+			if same {
+				return paths, false, nil, nil
+			}
 		}
 		return nil, false, &filesRefusal{code: "conflict", sentence: "files were saved earlier under this mail's id with other content"}, nil
 	case !errors.Is(err, fs.ErrNotExist):
@@ -435,35 +441,49 @@ func writeReceived(dir, rel string, data []byte) (err error) {
 
 // sameFiles reports whether mailDir holds exactly the files and nothing
 // else: the numbered folders 1 to n, each holding only its file under its
-// saved name in names, a regular file with the same bytes.
-func sameFiles(mailDir string, names []string, files []attachment) bool {
+// saved name in names, a regular file with the same bytes. An error means
+// mailDir could not be read, which says nothing of its content: the mail is
+// tried again, and only content that really differs refuses its files.
+func sameFiles(mailDir string, names []string, files []attachment) (bool, error) {
 	entries, err := os.ReadDir(mailDir)
-	if err != nil || len(entries) != len(files) {
-		return false
+	if err != nil {
+		return false, fmt.Errorf("reading the files folder: %w", err)
+	}
+	if len(entries) != len(files) {
+		return false, nil
 	}
 	// A folder's entries have distinct names, so n distinct numbers from 1
 	// to n are each of them once.
 	for _, e := range entries {
 		n, err := strconv.Atoi(e.Name())
 		if err != nil || n < 1 || n > len(files) || strconv.Itoa(n) != e.Name() || !e.IsDir() {
-			return false
+			return false, nil
 		}
 		sub := filepath.Join(mailDir, e.Name())
 		inner, err := os.ReadDir(sub)
-		if err != nil || len(inner) != 1 || inner[0].Name() != names[n-1] || !inner[0].Type().IsRegular() {
-			return false
+		if err != nil {
+			return false, fmt.Errorf("reading a saved file's folder: %w", err)
+		}
+		if len(inner) != 1 || inner[0].Name() != names[n-1] || !inner[0].Type().IsRegular() {
+			return false, nil
 		}
 		path := filepath.Join(sub, names[n-1])
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(files[n-1].data)) {
-			return false
+		if err != nil {
+			return false, fmt.Errorf("reading a saved file: %w", err)
+		}
+		if !info.Mode().IsRegular() || info.Size() != int64(len(files[n-1].data)) {
+			return false, nil
 		}
 		data, err := os.ReadFile(path)
-		if err != nil || !bytes.Equal(data, files[n-1].data) {
-			return false
+		if err != nil {
+			return false, fmt.Errorf("reading a saved file: %w", err)
+		}
+		if !bytes.Equal(data, files[n-1].data) {
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 // removePartials removes the unfinished folders a stopped save left in

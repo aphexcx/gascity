@@ -1000,3 +1000,83 @@ func TestAMailWhoseFilesCannotBeSavedIsSetAside(t *testing.T) {
 		t.Fatalf("the sealed copy stayed after the late filing: %q", sealed)
 	}
 }
+
+// awaitAny returns the first log line that starts with one of the prefixes,
+// waking on each write until one does.
+func awaitAny(t testing.TB, b *syncBuffer, prefixes ...string) string {
+	t.Helper()
+	deadline := time.After(testTimeout)
+	for {
+		for _, prefix := range prefixes {
+			if lines := b.lines(prefix); len(lines) > 0 {
+				return lines[0]
+			}
+		}
+		b.mu.Lock()
+		written := b.signal()
+		b.mu.Unlock()
+		select {
+		case <-written:
+		case <-deadline:
+			t.Fatalf("timed out waiting for a log line starting with one of %q", prefixes)
+		}
+	}
+}
+
+// A set-aside mail whose saved file the agent cannot read for a moment is
+// not refused: the late filing fails and the sealed copy stays, and once the
+// file reads again the mail is filed naming it (G3's sequence).
+func TestAnUnreadableSavedFileIsRetriedNotRefused(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file of any mode")
+	}
+	hub, alpha := pair(t)
+	rel := newScriptedRelay()
+	clock := newTestClock()
+	city := newSessionCity(t, "reader", "twin", "twin")
+	late := attach("late.txt", []byte("late file sentinel"))
+	held := mailTo("twin")
+	held.Body = carryFiles(held.Body, "HELD", []attachment{late})
+	rel.add(1, seal(t, hub, alpha, "HELD", clock.Now(), held))
+	run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), city.transport())))
+	rel.recorder.await(t, "the held mail to be set aside", func() bool {
+		return slices.Contains(rel.recorder.reads(), 1) || clock.elapsed() > 6*time.Minute
+	})
+	run.stop(t)
+	if sealed := sealedCopies(t, alpha); len(sealed) != 1 {
+		t.Fatalf("sealed copies: %q; set-aside log %q", sealed, alpha.log.lines("set-aside "))
+	}
+	saved := filepath.Join(alpha.settings.StateDir, filesDir, "hub", mailFolder("HELD"), "1", "late.txt")
+	if err := os.Chmod(saved, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(saved, privateFileMode) })
+
+	recovered := newSessionCity(t, "reader", "twin")
+	again := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), recovered.transport())))
+	awaitAny(t, alpha.log, "set-aside-retry-failed ", "filed-late ")
+	again.stop(t)
+	if inbox := recovered.inbox("twin"); len(inbox) != 0 {
+		t.Fatalf("filed while its saved file could not be read: %q", inbox[0].Body)
+	}
+	if sealed := sealedCopies(t, alpha); len(sealed) != 1 {
+		t.Fatalf("the sealed copy was not kept: %q", sealed)
+	}
+
+	if err := os.Chmod(saved, privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	last := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), recovered.transport())))
+	alpha.log.await(t, "filed-late ")
+	last.stop(t)
+	inbox := recovered.inbox("twin")
+	if len(inbox) != 1 {
+		t.Fatalf("filed %d held mails", len(inbox))
+	}
+	if got := savedFiles(t, inbox[0].Body); len(got) != 1 || got[0].path != saved || got[0].sha256 != sha256Hex(late.data) {
+		t.Fatalf("the late filing names %+v, want %s: %q", got, saved, inbox[0].Body)
+	}
+	if sealed := sealedCopies(t, alpha); len(sealed) != 0 {
+		t.Fatalf("the sealed copy stayed after the late filing: %q", sealed)
+	}
+}
