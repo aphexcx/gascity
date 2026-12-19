@@ -8,7 +8,7 @@ import (
 
 // testForkBD14Build is the bd 1.4 build the gc command names for this fork
 // (BeadsSchemaMigrationReport.BD14Build).
-const testForkBD14Build = "bd 1.4.0 built from aphexcx/beads 1d8f5523dfdf (schema v78)"
+const testForkBD14Build = "bd 1.4.0 built from aphexcx/beads 4b7a02d019de (schema v78)"
 
 func runSchemaMigrationCheck(rep BeadsSchemaMigrationReport, err error) *CheckResult {
 	return NewBeadsSchemaMigrationCheck(func() (BeadsSchemaMigrationReport, error) { return rep, err }).Run(&CheckContext{})

@@ -91,9 +91,9 @@ func TestBDUnsupportedMessageNamesFoundVersionAndRange(t *testing.T) {
 func TestBDOutOfRangeHintNamesTheForkBuilds(t *testing.T) {
 	const pin = "/opt/bd-1.5/bd"
 	for binary, want := range map[string]string{
-		"bd": "install " + wantForkBD13Build + " or " + wantForkBD14Build + ", or upgrade Gas City",
+		"bd": "install " + wantForkBD13Build + " or " + bd14ForkBuild + ", or upgrade Gas City",
 		pin: "this city runs its pinned bd " + pin + " (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin " +
-			wantForkBD13Build + " or " + wantForkBD14Build + " instead, or upgrade Gas City",
+			wantForkBD13Build + " or " + bd14ForkBuild + " instead, or upgrade Gas City",
 	} {
 		got := bdOutOfRangeFixHint(binary)
 		if got != want {
@@ -164,7 +164,7 @@ func TestCheckHardDependenciesRefusesBdAtOrAboveCeiling(t *testing.T) {
 			if missing[0].name != want {
 				t.Fatalf("missing[0].name = %q, want %q", missing[0].name, want)
 			}
-			if !strings.Contains(missing[0].installHint, "install "+wantForkBD13Build+" or "+wantForkBD14Build) {
+			if !strings.Contains(missing[0].installHint, "install "+wantForkBD13Build+" or "+bd14ForkBuild) {
 				t.Fatalf("installHint = %q, want the supported builds hint", missing[0].installHint)
 			}
 		})

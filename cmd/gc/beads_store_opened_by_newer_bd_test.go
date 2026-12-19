@@ -157,7 +157,7 @@ func TestBeadsSchemaMigrationDoctorReportOpenedByNewerBD(t *testing.T) {
 		t.Fatalf("status = %v, want error: %+v", res.Status, res)
 	}
 	// It names the fork's bd 1.4 build that the store needs.
-	if want := "cannot open it: the store needs bd >= 1.4; that bd is " + wantForkBD14Build; !strings.HasSuffix(res.Message, want) || strings.Contains(res.Message, "v0") {
+	if want := "cannot open it: the store needs bd >= 1.4; that bd is " + bd14ForkBuild; !strings.HasSuffix(res.Message, want) || strings.Contains(res.Message, "v0") {
 		t.Fatalf("message = %q, want it to end with %q", res.Message, want)
 	}
 	if !strings.Contains(res.FixHint, storeAheadRemedy) {

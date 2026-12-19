@@ -589,8 +589,9 @@ const bdWayBackBuild = "bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v
 // v1.4.0 (aphexcx/beads integrated-v1.3.1), whose top main migration is
 // bd14SchemaMain. aphexcx/beads releases no bd, and upstream's bd 1.4.x knows
 // schema v74 only, older than this fork's v78 stores. It moves with each
-// beads upmerge, together with bd14SchemaMain.
-const bd14ForkBuild = "bd 1.4.0 built from aphexcx/beads 1d8f5523dfdf (schema v78)"
+// beads upmerge, together with bd14SchemaMain:
+// TestBD14ForkBuildIsTheLinkedBeadsBuild keeps it the build go.mod links.
+const bd14ForkBuild = "bd 1.4.0 built from aphexcx/beads 4b7a02d019de (schema v78)"
 
 // bd13SchemaMain is the newest main schema cursor a supported bd 1.3.x knows:
 // the beads fork's 1.3.1 line is at v73 (upstream's 1.3.x stops at v66). A

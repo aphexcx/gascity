@@ -324,7 +324,7 @@ func TestReconcileCitiesStoreAheadLogAsksAPinnedCityForANewPin(t *testing.T) {
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
 	log := stderr.String()
 	want := "the city's bd (" + pinned + ") must not be used on it: store needs bd >= 1.4; this city runs its pinned bd " + pinned +
-		" (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin " + wantForkBD14Build + " instead" +
+		" (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin " + bd14ForkBuild + " instead" +
 		" (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores. Run `gc start"
 	if !strings.Contains(log, want) || strings.Contains(log, "install bd 1.4.x") {
 		t.Fatalf("first store-ahead log must ask the pinned city for a new pin:\n%s", log)

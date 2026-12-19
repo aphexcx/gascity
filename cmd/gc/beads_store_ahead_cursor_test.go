@@ -13,8 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/mod/module"
+
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
@@ -313,7 +316,7 @@ func TestSchemaGuidanceRunsTheCitysPinnedBd(t *testing.T) {
 		supervisorStoreAheadApplies = func(string) bool { return true }
 		t.Cleanup(func() { supervisorStoreAheadApplies = oldApplies })
 		remedy := "store needs bd >= 1.4; this city runs its pinned bd " + pinned +
-			" (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin " + wantForkBD14Build + " instead" +
+			" (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin " + bd14ForkBuild + " instead" +
 			" (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores"
 
 		var stderr bytes.Buffer
@@ -348,7 +351,7 @@ func TestStoreAheadGuidanceAsksAPinnedCityForANewPin(t *testing.T) {
 		{Kind: "rig", Name: "backend", Root: "/srv/rigs/backend", CityPath: "/srv/city", State: schemaAhead, OpenedByNewerBD: true, BDBinary: pin},
 	})
 	for _, want := range []string{
-		"\nstore needs bd >= 1.4; this city runs its pinned bd /opt/bd-1.3/bd (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin " + wantForkBD14Build + " instead (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores.\n",
+		"\nstore needs bd >= 1.4; this city runs its pinned bd /opt/bd-1.3/bd (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin " + bd14ForkBuild + " instead (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores.\n",
 		"\nstore needs a newer bd than bd 1.3.4; this city runs its pinned bd /opt/bd-1.3/bd (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin the bd release that migrated it instead.\n",
 	} {
 		if strings.Count(text, want) != 1 {
@@ -528,7 +531,7 @@ func TestStoreAheadOfForkBD13AtForkBD14SchemaNeedsBD14(t *testing.T) {
 		wantDoctor   string
 		notText      string
 	}{
-		{"a store bd 1.4.0 migrated", 78, storeAheadRemedy, "the store needs bd >= 1.4; that bd is " + wantForkBD14Build, "a newer bd than bd 1.3.1"},
+		{"a store bd 1.4.0 migrated", 78, storeAheadRemedy, "the store needs bd >= 1.4; that bd is " + bd14ForkBuild, "a newer bd than bd 1.3.1"},
 		{"a store past bd 1.4.0's schema", 79, "store needs a newer bd than bd 1.3.1; install the bd release that migrated it", "the store needs a newer bd than bd 1.3.1", "needs bd >= 1.4"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -548,13 +551,29 @@ func TestStoreAheadOfForkBD13AtForkBD14SchemaNeedsBD14(t *testing.T) {
 	}
 }
 
-// This fork's own bd builds, as gc's advice names them. aphexcx/beads has no
-// release of either, so the bd a release channel installs (brew install
-// beads) is upstream's, which cannot open this fork's stores.
-const (
-	wantForkBD13Build = "bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73)"
-	wantForkBD14Build = "bd 1.4.0 built from aphexcx/beads 1d8f5523dfdf (schema v78)"
-)
+// This fork's own bd 1.3 build, as gc's advice names it. aphexcx/beads has
+// no release of it, nor of the fork's bd 1.4 build, so the bd a release
+// channel installs (brew install beads) is upstream's, which cannot open this
+// fork's stores. Tests name the bd 1.4 build by bd14ForkBuild itself, which
+// TestBD14ForkBuildIsTheLinkedBeadsBuild holds to the build gc links.
+const wantForkBD13Build = "bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73)"
+
+// The fork's bd 1.4 build the advice installs or pins is the beads build gc
+// links: the commit of go.mod's beads replacement, at the linked library's
+// release and main schema cursor. A beads upmerge that moves the pin fails
+// here until the advice names the new build. A fork test.
+func TestBD14ForkBuildIsTheLinkedBeadsBuild(t *testing.T) {
+	pin := beadstest.PinnedBeadsVersion(t)
+	commit, err := module.PseudoVersionRev(pin)
+	if err != nil {
+		t.Fatalf("go.mod's beads replacement %q names no commit: %v", pin, err)
+	}
+	mainCursor, _ := beads.PinnedSchemaCursors()
+	want := fmt.Sprintf("bd %s built from aphexcx/beads %s (schema v%d)", beadstest.LinkedSeriesBDVersion(), commit, mainCursor)
+	if bd14ForkBuild != want {
+		t.Fatalf("bd14ForkBuild = %q, want %q: go.mod links beads %s", bd14ForkBuild, want, pin)
+	}
+}
 
 // The store-ahead remedy keeps the words the release notes and the bridge
 // gate quote (storeAheadRemedy, "install bd 1.4.x"), and names this fork's bd
@@ -562,10 +581,10 @@ const (
 // which knows v74 and cannot open the fork's v78 stores. The build's schema
 // moves with bd14SchemaMain. A fork test.
 func TestStoreAheadRemedyNamesTheForkBD14Build(t *testing.T) {
-	if want := fmt.Sprintf("(schema v%d)", bd14SchemaMain); !strings.HasSuffix(wantForkBD14Build, want) {
-		t.Fatalf("the fork's bd 1.4 build %q must be at bd14SchemaMain %s", wantForkBD14Build, want)
+	if want := fmt.Sprintf("(schema v%d)", bd14SchemaMain); !strings.HasSuffix(bd14ForkBuild, want) {
+		t.Fatalf("the fork's bd 1.4 build %q must be at bd14SchemaMain %s", bd14ForkBuild, want)
 	}
-	want := storeAheadRemedy + ". That bd is " + wantForkBD14Build + "; a released bd 1.4.x cannot open these stores"
+	want := storeAheadRemedy + ". That bd is " + bd14ForkBuild + "; a released bd 1.4.x cannot open these stores"
 	if got := storeAheadOfBD13Remedy("bd"); got != want {
 		t.Fatalf("storeAheadOfBD13Remedy(bd) =\n  %q\nwant\n  %q", got, want)
 	}
@@ -592,9 +611,9 @@ func TestStoreAheadOfUpstreamBD14NamesTheForkBuild(t *testing.T) {
 	for _, tt := range []struct {
 		name, version, binary, wantRemedy string
 	}{
-		{"bd on PATH", "1.4.0", "bd", "store needs " + wantForkBD14Build + "; install it"},
-		{"a prerelease", "1.4.0-rc.4", "bd", "store needs " + wantForkBD14Build + "; install it"},
-		{"the city's pin", "1.4.0", pin, "store needs " + wantForkBD14Build + "; this city runs its pinned bd " + pin +
+		{"bd on PATH", "1.4.0", "bd", "store needs " + bd14ForkBuild + "; install it"},
+		{"a prerelease", "1.4.0-rc.4", "bd", "store needs " + bd14ForkBuild + "; install it"},
+		{"the city's pin", "1.4.0", pin, "store needs " + bd14ForkBuild + "; this city runs its pinned bd " + pin +
 			" (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin it instead"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -610,7 +629,7 @@ func TestStoreAheadOfUpstreamBD14NamesTheForkBuild(t *testing.T) {
 			}
 			rep := beadsSchemaMigrationReport("/srv/city", res)
 			r := doctor.NewBeadsSchemaMigrationCheck(func() (doctor.BeadsSchemaMigrationReport, error) { return rep, nil }).Run(&doctor.CheckContext{})
-			if want := "newer than bd " + tt.version + " knows (v74): the store needs " + wantForkBD14Build; r.Status != doctor.StatusError || !strings.HasSuffix(r.Message, want) {
+			if want := "newer than bd " + tt.version + " knows (v74): the store needs " + bd14ForkBuild; r.Status != doctor.StatusError || !strings.HasSuffix(r.Message, want) {
 				t.Fatalf("doctor = %v %q, want it to end with %q", r.Status, r.Message, want)
 			}
 		})

@@ -434,7 +434,7 @@ func TestProbeCitySchemaStatesFindsAStoreAheadOfThePinnedBd13(t *testing.T) {
 	}
 	text := migrationGuidanceText(cityPath, res.BDVersion, res.Scopes)
 	// The remedy's pin names the fork's bd 1.4.0 build, not the bd on PATH.
-	if !strings.Contains(text, "schema v74, bd 1.3.4 knows up to v66") || strings.Contains(strings.ReplaceAll(text, wantForkBD14Build, ""), "1.4.0") {
+	if !strings.Contains(text, "schema v74, bd 1.3.4 knows up to v66") || strings.Contains(strings.ReplaceAll(text, bd14ForkBuild, ""), "1.4.0") {
 		t.Fatalf("guidance must name the pinned bd 1.3.4, not the bd 1.4.0 on PATH:\n%s", text)
 	}
 }
