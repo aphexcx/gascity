@@ -69,10 +69,9 @@ func TestProbeCitySchemaStatesBd13ReadsProxiedSchemaCursor(t *testing.T) {
 	if got := strings.Join(states, ","); got != "city=ahead,frontend=current,backend=current" {
 		t.Fatalf("states = %s", got)
 	}
-	// What bd 1.3 knows is the linked library's pinned main-lane cursor.
-	bd13Main, _ := beads.PinnedSchemaCursors()
-	if c := res.Scopes[0]; c.DBMain != 74 || c.BinaryMain != bd13Main || c.OpenedByNewerBD {
-		t.Fatalf("city = %+v, want v74 vs v%d", c, bd13Main)
+	// What bd 1.3 knows is the bd 1.3 series' schema, not the linked library's.
+	if c := res.Scopes[0]; c.DBMain != 74 || c.BinaryMain != bd13SchemaMain || c.OpenedByNewerBD {
+		t.Fatalf("city = %+v, want v74 vs v%d", c, bd13SchemaMain)
 	}
 	// --json=false pins bd's CSV output: a scope's bd config (`json: true`)
 	// or BD_JSON in the environment would otherwise turn it into JSON.

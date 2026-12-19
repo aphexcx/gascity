@@ -244,7 +244,7 @@ func TestHandleOutbound_UsesCacheWithoutBackingList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleOutbound(active): %v", err)
 	}
-	if !result.Receipt.Delivered {
+	if !result.Receipt.Accepted() {
 		t.Fatalf("Receipt.Delivered = false, want true")
 	}
 	if result.DeliveryContext == nil || result.DeliveryContext.BindingGeneration != binding.BindingGeneration {

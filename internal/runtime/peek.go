@@ -2,9 +2,9 @@ package runtime
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 )
 
 // PeekView separates an input suggestion from a terminal capture. Text is the
@@ -21,67 +21,118 @@ func stripTerminalSGR(text string) string {
 	return terminalSGR.ReplaceAllString(text, "")
 }
 
+// terminalTextAndFaint returns the text of a capture taken with escapes
+// (capture-pane -e) and, per byte, whether it is drawn as a hint: faint, or
+// the whole input of the framed composer drawn in a hint style (see
+// markComposerHint). Every escape sequence is zero-width: SGR styles the text
+// after it, and the others (an OSC 8 hyperlink, any other CSI) are dropped.
 func terminalTextAndFaint(capture string) (string, []bool) {
 	var plain strings.Builder
-	var faint, inverse []bool
-	dim, reversed, pos := false, false, 0
+	var faint, inverse, grey []bool
+	var style sgrStyle
 	appendText := func(text string) {
 		plain.WriteString(text)
 		for range len(text) {
-			faint = append(faint, dim)
-			inverse = append(inverse, reversed)
+			faint = append(faint, style.faint)
+			inverse = append(inverse, style.inverse)
+			grey = append(grey, style.grey)
 		}
 	}
-	for _, match := range terminalSGR.FindAllStringIndex(capture, -1) {
-		appendText(capture[pos:match[0]])
-		dim, reversed = sgrAttributes(capture[match[0]+2:match[1]-1], dim, reversed)
-		pos = match[1]
+	for len(capture) > 0 {
+		esc := strings.IndexByte(capture, 0x1b)
+		if esc < 0 {
+			appendText(capture)
+			break
+		}
+		appendText(capture[:esc])
+		size, parameters, sgr := terminalEscape(capture[esc:])
+		if sgr {
+			style = style.apply(parameters)
+		}
+		capture = capture[esc+size:]
 	}
-	appendText(capture[pos:])
 	text := plain.String()
-	markPlaceholderCursor(text, faint, inverse)
+	markComposerHint(text, faint, inverse, grey)
 	return text, faint
 }
 
-// markPlaceholderCursor restores the faint attribute obscured by Claude's
-// inverse cursor on an empty placeholder. Its renderer hides placeholders when
-// input is nonempty and renders inline completions only at the end of input.
-// Require one inverse character followed entirely by faint text in the final
-// framed composer; inverse output or a cursor within a typed draft stays input.
-func markPlaceholderCursor(text string, faint, inverse []bool) {
+// terminalEscape measures the escape sequence that s starts with. It reports
+// the parameters when the sequence is SGR. An unterminated sequence runs to
+// the end of s.
+func terminalEscape(s string) (size int, parameters string, sgr bool) {
+	if len(s) < 2 {
+		return len(s), "", false
+	}
+	switch s[1] {
+	case '[': // CSI: parameter and intermediate bytes, then a final byte.
+		end := 2
+		for end < len(s) && (s[end] < 0x40 || s[end] > 0x7e) {
+			end++
+		}
+		if end == len(s) {
+			return len(s), "", false
+		}
+		parameters = s[2:end]
+		return end + 1, parameters, s[end] == 'm' && strings.Trim(parameters, "0123456789;:") == ""
+	case ']': // OSC: ends with BEL or ST (ESC \).
+		for end := 2; end < len(s); end++ {
+			if s[end] == 0x07 {
+				return end + 1, "", false
+			}
+			if s[end] == 0x1b && end+1 < len(s) && s[end+1] == '\\' {
+				return end + 2, "", false
+			}
+		}
+		return len(s), "", false
+	default:
+		return 2, "", false
+	}
+}
+
+// markComposerHint marks the hint Claude Code draws in an empty input box as
+// faint, whatever style draws it. Claude Code draws its placeholder and its
+// prompt suggestion only while the input is empty, faint on some themes and
+// versions and in a grey foreground on others (2.1.353: 38;5;240 for a
+// suggestion, 38;2;95;95;95 or 90 for the placeholder of a light theme), and
+// draws typed input in the default foreground. So the input of the final
+// framed composer is a hint when every visible character of it is faint or
+// grey and not inverse, but for an inverse cursor over its first character.
+// Typed text, a typed token Claude highlights in color, a collapsed paste and
+// a cursor within a typed draft all stay input.
+func markComposerHint(text string, faint, inverse, grey []bool) {
 	start, end, ok := framedComposerBounds(text)
 	if !ok {
 		return
 	}
-	start += len(text[start:end]) - len(strings.TrimLeft(text[start:end], " \t\u00a0"))
-	if start == end || !inverse[start] || faint[start] {
-		return
-	}
-	first, size := utf8.DecodeRuneInString(text[start:end])
-	if unicode.IsSpace(first) {
-		return
-	}
-	hasSuggestion := false
-	for offset, char := range text[start+size : end] {
+	first, hint := -1, false
+	for offset, char := range text[start:end] {
 		if unicode.IsSpace(char) {
 			continue
 		}
-		i := start + size + offset
-		if !faint[i] || inverse[i] {
+		i := start + offset
+		if first < 0 {
+			first = i
+			if inverse[i] && !faint[i] {
+				continue
+			}
+		}
+		if !faint[i] && !grey[i] || inverse[i] {
 			return
 		}
-		hasSuggestion = true
+		hint = true
 	}
-	if hasSuggestion {
-		for i := start; i < start+size; i++ {
-			faint[i] = true
-		}
+	if !hint {
+		return
+	}
+	for i := first; i < end; i++ {
+		faint[i] = true
 	}
 }
 
-// ComposerInputText removes SGR styling and faint suggestion text for input
-// inspection. Callers must locate the live composer in the result; this is not
-// a transcript renderer, since faint output outside the composer is omitted too.
+// ComposerInputText removes terminal escapes and hint text (faint text, and a
+// hint in the composer: see markComposerHint) for input inspection. Callers
+// must locate the live composer in the result; this is not a transcript
+// renderer, since faint output outside the composer is omitted too.
 func ComposerInputText(capture string) string {
 	text, faint := terminalTextAndFaint(capture)
 	var input strings.Builder
@@ -94,10 +145,11 @@ func ComposerInputText(capture string) string {
 }
 
 // RenderPeek labels faint text in the final framed Claude input box. Faint
-// output elsewhere remains ordinary text. Grey foreground alone is not a
-// suggestion: the prompt marker and status text also use grey. An inverse
-// cursor over the first character of an otherwise faint placeholder belongs
-// to that suggestion too.
+// output elsewhere remains ordinary text. Grey foreground is a suggestion only
+// as the whole input of that box (markComposerHint): the prompt marker,
+// borders and status text also use grey. An inverse cursor over the first
+// character of an otherwise faint or grey placeholder belongs to that
+// suggestion too.
 func RenderPeek(capture string) PeekView {
 	text, faint := terminalTextAndFaint(capture)
 	view := PeekView{Text: text, Output: text}
@@ -168,31 +220,92 @@ func framedComposerBounds(text string) (start, end int, ok bool) {
 	return starts[top+1] + len(lines[top+1]) - len(rest), starts[bottom], true
 }
 
-func sgrAttributes(parameters string, faint, inverse bool) (bool, bool) {
+// sgrStyle is the part of a terminal's text style that tells a hint from
+// input: the faint and inverse attributes, and whether the foreground is grey.
+type sgrStyle struct {
+	faint, inverse, grey bool
+}
+
+// apply returns the style after the SGR parameters.
+func (s sgrStyle) apply(parameters string) sgrStyle {
 	parts := strings.Split(parameters, ";")
 	for i := 0; i < len(parts); i++ {
 		switch parts[i] {
 		case "", "0":
-			faint, inverse = false, false
+			s = sgrStyle{}
 		case "2":
-			faint = true
+			s.faint = true
 		case "22":
-			faint = false
+			s.faint = false
 		case "7":
-			inverse = true
+			s.inverse = true
 		case "27":
-			inverse = false
-		case "38", "48", "58":
+			s.inverse = false
+		case "39":
+			s.grey = false
+		case "90":
+			s.grey = true
+		case "38":
+			var consumed int
+			s.grey, consumed = extendedColorIsGrey(parts[i+1:])
+			i += consumed
+		case "48", "58":
 			// Extended-color payloads are not independent SGR attributes.
-			if i+1 < len(parts) {
-				switch parts[i+1] {
-				case "5":
-					i += 2
-				case "2":
-					i += 4
-				}
+			_, consumed := extendedColorIsGrey(parts[i+1:])
+			i += consumed
+		default:
+			if n, err := strconv.Atoi(parts[i]); err == nil && (30 <= n && n <= 37 || 91 <= n && n <= 97) {
+				s.grey = false
 			}
 		}
 	}
-	return faint, inverse
+	return s
+}
+
+// Grey levels: an equal-channel color between these bounds is grey. Darker
+// and lighter ones are the black and white a theme may draw ordinary text in.
+const (
+	minGreyLevel = 32
+	maxGreyLevel = 223
+)
+
+// extendedColorIsGrey reads the payload after 38, 48 or 58 (5;n or 2;r;g;b)
+// and reports whether that color is a grey, and how many parameters it took.
+// A grey is bright black, the grey diagonal of the 256-color cube, a grey of
+// its ramp, or an RGB color with equal channels, each between minGreyLevel
+// and maxGreyLevel.
+func extendedColorIsGrey(payload []string) (bool, int) {
+	if len(payload) == 0 {
+		return false, 0
+	}
+	isGreyLevel := func(level int) bool { return minGreyLevel <= level && level <= maxGreyLevel }
+	switch payload[0] {
+	case "5":
+		if len(payload) < 2 {
+			return false, len(payload)
+		}
+		n, err := strconv.Atoi(payload[1])
+		if err != nil {
+			return false, 2
+		}
+		switch {
+		case n == 8: // bright black
+			return true, 2
+		case 16 <= n && n <= 231 && (n-16)%43 == 0: // the cube's grey diagonal
+			step := (n - 16) / 43
+			return step > 0 && isGreyLevel(55+40*step), 2
+		case 232 <= n && n <= 255: // the grey ramp
+			return isGreyLevel(8 + 10*(n-232)), 2
+		}
+		return false, 2
+	case "2":
+		if len(payload) < 4 {
+			return false, len(payload)
+		}
+		r, errR := strconv.Atoi(payload[1])
+		g, errG := strconv.Atoi(payload[2])
+		b, errB := strconv.Atoi(payload[3])
+		return errR == nil && errG == nil && errB == nil && r == g && g == b && isGreyLevel(r), 4
+	}
+	return false, 0
 }

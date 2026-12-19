@@ -52,8 +52,9 @@ func defaultPricingRegistry() *pricing.Registry {
 // Coverage is per transcript provider family, driven by the
 // invocationUsageSpecs registry, with per-family discovery bounds:
 //
-//   - claude: Manager.TranscriptPath (session-key stat or ambiguity-guarded
-//     project-slug listing — cheap) + the Claude JSONL tail extractor.
+//   - claude: keyedUsageTranscript uses Manager.KeyedTranscriptPath when a
+//     session_key exists. Only keyless sessions use Manager.TranscriptPath
+//     and its ambiguity-guarded workdir lookup.
 //   - codex: identity-first. When the session bead carries a session_key
 //     (captured from the codex hook; codex rollout filenames end in the
 //     same uuid), the rollout is resolved by that suffix via
@@ -167,7 +168,15 @@ func (h *SessionHandle) recordInvocationTelemetry(ctx context.Context) {
 			slog.String("session_id", id), slog.String("provider", providerFamily))
 		return
 	}
-	pending := usagesAfterCursor(usages, cursor)
+	// A keyed Claude transcript belongs to this conversation. Its first
+	// prompt may see several responses before any sweep, with either no
+	// cursor or the previous conversation's cursor. Fold the same batch a
+	// sweep would, since advancing past it makes the skipped rows unreachable.
+	fold := usagesAfterCursor
+	if providerFamily == "claude" && strings.TrimSpace(pr.Metadata["session_key"]) != "" {
+		fold = usagesSinceCursor
+	}
+	pending := fold(usages, cursor)
 	if len(pending) == 0 {
 		slog.Debug("invocation telemetry: no new invocations since cursor; skipping",
 			slog.String("session_id", id), slog.String("provider", providerFamily))
@@ -279,9 +288,9 @@ func modelUsageFact(u sessionlog.TailUsage, meta map[string]string, beadID, sess
 // extract is then never called) when its family's attribution bound finds
 // no transcript — but the strength of that bound varies by family. The
 // codex route is identity-bound (session_key matched against the rollout
-// filename uuid) or wake-window+cwd bounded, and the claude route is
-// session-keyed with an ambiguity-guarded same-workdir fallback. All errors
-// are swallowed so telemetry never affects operations.
+// filename uuid) or wake-window+cwd bounded. Claude uses keyedUsageTranscript
+// exclusively when keyed. Only a keyless session can fall back to the
+// ambiguity-guarded workdir lookup. Discovery failures skip telemetry.
 type invocationUsageSpec struct {
 	discover func(h *SessionHandle, id string, createdAt time.Time, meta map[string]string) string
 	extract  func(a SessionLogAdapter, path, cursorID string) ([]sessionlog.TailUsage, error)
@@ -345,15 +354,50 @@ func InvocationUsageFamily(provider string) (family string, supported bool) {
 	return family, supported
 }
 
-// discoverInvocationTranscriptViaManager resolves the transcript through
-// Manager.TranscriptPath — safe for families whose route there is cheap
-// (claude keyed lookup). Errors are swallowed.
-func discoverInvocationTranscriptViaManager(h *SessionHandle, id string, _ time.Time, _ map[string]string) string {
+// discoverInvocationTranscriptViaManager resolves the transcript through the
+// session manager — safe for families whose route there is cheap (claude keyed
+// lookup). A keyed session takes keyedUsageTranscript's rule; a keyless one
+// keeps Manager.TranscriptPath. Errors are swallowed.
+func discoverInvocationTranscriptViaManager(h *SessionHandle, id string, _ time.Time, meta map[string]string) string {
+	if path, keyed, err := keyedUsageTranscript(h.manager, id, meta, h.adapter.SearchPaths); keyed {
+		if err != nil {
+			return ""
+		}
+		return path
+	}
 	path, err := h.manager.TranscriptPath(id, h.adapter.SearchPaths)
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(path)
+}
+
+// keyedUsageTranscript applies the billing rule shared by Claude prompt
+// operations and both live and terminal sweeps. They advance one cursor, so they
+// must read the same file. A session that carries a provider session key is
+// billed only from the transcript that key names.
+//
+// Without this rule a restart into a fresh conversation splits the lanes: gc
+// stamps the new session_key before the provider writes that conversation's
+// transcript, and in that gap the manager's workdir fallback resolves the
+// newest transcript on disk, which is the conversation just left (or an earlier
+// session's, in a reused worktree). The live lane memoizes that path for the
+// whole awake epoch while the seam reads the new keyed file, so each lane keeps
+// finding a cursor its own file does not hold. usagesSinceCursor then folds the
+// whole window and every live pass appends the previous conversation's facts
+// again — duplicate rows in the sink file, collapsed only by readers that dedup
+// by IdempotencyKey.
+//
+// keyed reports whether the rule applied. A keyed miss returns "" with a nil
+// error: the transcript is not written yet and the caller retries later.
+// Keyless sessions return keyed=false and keep the manager's classified
+// workdir resolution.
+func keyedUsageTranscript(m *sessionpkg.Manager, id string, meta map[string]string, searchPaths []string) (path string, keyed bool, err error) {
+	if strings.TrimSpace(meta["session_key"]) == "" {
+		return "", false, nil
+	}
+	path, err = m.KeyedTranscriptPath(id, searchPaths)
+	return strings.TrimSpace(path), true, err
 }
 
 // discoverCodexInvocationTranscript resolves a codex rollout. Identity
@@ -420,16 +464,16 @@ func usagesAfterCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 	return usages[len(usages)-1:]
 }
 
-// usagesSinceCursor is the end-of-interval sweep's fold: it returns every window
-// entry strictly after the cursor identity. Unlike usagesAfterCursor (the
-// prompt-op seam's conservative newest-only fallback), when the cursor is empty
-// it returns ALL window entries — the sweep's whole job is to recover the
-// interval's trailing invocations that the prompt-op seam never recorded,
-// bounded only by the extractor's tail window. When the cursor is present but
+// usagesSinceCursor is shared by sweeps and keyed Claude prompt operations.
+// It returns every window entry after the cursor, or the whole extracted
+// burst when the cursor is empty or belongs to a previous conversation.
+// When the cursor is present but
 // has scrolled out of the window it also returns all window entries: read-time
 // IdempotencyKey dedup (usage.ReadFacts) collapses any overlap with
 // already-recorded facts, so recovering the whole bounded tail cannot
-// double-count.
+// double-count in gc costs. The overlap is still appended to the sink as
+// duplicate rows that raw readers of the file count, which is why the lanes
+// sharing this cursor must read one file (keyedUsageTranscript).
 //
 // That dedup covers the fact sink ONLY. sweepResolvedTranscript also emits OTel
 // counters (RecordInvocationTokens, RecordInvocationCostEstimate) for every
@@ -473,7 +517,7 @@ func usagesSinceCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 // miss is ambiguity/out-of-window/TZ, which no retry resolves; or a keyless claude
 // session whose transcript lookup refused an ambiguous shared workdir, which no
 // retry resolves either while the pool shares that directory); false when the
-// miss is transient (a keyed codex rollout not discovered yet, a keyless codex
+// miss is transient (a keyed transcript not discovered yet, a keyless codex
 // scan clouded by a transient IO fault, a keyless claude transcript lookup that
 // failed to read the store, a keyless claude session that is UNAMBIGUOUS but whose
 // transcript is not on disk yet, an extraction error, or a sink Record
@@ -535,61 +579,16 @@ func (f *Factory) SweepSessionModelUsage(ctx context.Context, id string, meta ma
 	if sink == nil || sink == usage.Discard {
 		return 0, true, nil
 	}
-	// Canonical builtin_ancestor → provider_kind → provider ladder, normalized to
-	// a registered family bucket — the metadata twin of invocationUsageFamilyFromInfo,
-	// so the sweep and the prompt-op seam never disagree on family.
-	family := invocationUsageFamily(sessionpkg.ProviderFamilyFromMetadata(meta, ""))
-	if _, ok := invocationUsageSpecs[family]; !ok {
-		// Permanent: an unregistered family will never gain an extractor by retrying.
-		slog.Debug("model-usage sweep: unregistered provider family; skipping",
-			slog.String("session_id", id), slog.String("provider", strings.TrimSpace(meta["provider"])))
-		return 0, true, nil
-	}
-	path, scanClean, emptyIsPermanent := f.discoverSweepTranscript(family, id, meta, now)
-	keyless := strings.TrimSpace(meta["session_key"]) == ""
-	keylessCodex := family == "codex" && keyless
-	keylessClaude := family == "claude" && keyless
-	if (keylessCodex || keylessClaude) && !scanClean {
-		// The (cwd, wake-window) fallback hit a transient IO fault (a non-ENOENT
-		// readdir or a cwd-probe open failure — EMFILE/ESTALE). That clouds the whole
-		// scan whether or not a path was found: an empty result may have hidden the
-		// only rollout, and a lone hit may have hidden a second same-cwd, in-window
-		// rollout that would make it ambiguous. Either way the result is
-		// non-definitive, so record nothing and leave the interval unsettled for a
-		// later, unclouded tick; the recently-closed sweep window bounds the retries.
-		// The claude case is the same shape: a TranscriptPath store-read error is
-		// non-definitive, unlike its shared-workdir ambiguity refusal, which returns
-		// an empty path with a nil error and settles as a clean miss below.
-		slog.Debug("model-usage sweep: keyless transcript scan was non-definitive; will retry",
-			slog.String("session_id", id), slog.String("provider", family))
-		return 0, false, nil
-	}
+	path, settled := f.DiscoverSweepTranscript(id, meta, now)
 	if path == "" {
-		if (keylessCodex || keylessClaude) && emptyIsPermanent {
-			// Clean, PERMANENT miss: the keyless codex workdir fallback found nothing
-			// (ambiguity / out-of-window / TZ), or the claude lookup REFUSED a shared
-			// workdir it cannot disambiguate. Neither is resolved by a retry, so settle
-			// so compute can commit and the recently-closed window is not re-swept
-			// every tick. (A keyed miss below stays transient, and so does a keyless
-			// claude session that is unambiguous but whose transcript is merely not
-			// written yet: both may simply not be flushed.)
-			slog.Debug("model-usage sweep: keyless transcript miss is permanent; settling",
-				slog.String("session_id", id), slog.String("provider", family))
-			return 0, true, nil
-		}
-		// Transient: the rollout may not be flushed yet at interval end, so leave the
-		// interval unsettled for a retry on a later tick.
-		slog.Debug("model-usage sweep: no transcript discovered; will retry",
-			slog.String("session_id", id), slog.String("provider", family))
-		return 0, false, nil
+		return 0, settled, nil
 	}
-	return f.sweepResolvedTranscript(ctx, family, id, meta, path, now)
+	return f.SweepSessionModelUsageAtPath(ctx, id, meta, path, now)
 }
 
-// DiscoverSweepTranscript resolves the transcript path for a model-usage
-// sweep without reading it. It preserves the same bounded keyed and keyless
-// discovery rules as SweepSessionModelUsage so callers can safely memoize a
-// stable rollout path across repeated incremental sweeps.
+// DiscoverSweepTranscript resolves the transcript for both live and terminal
+// sweeps. A keyed Claude session waits for the file named by its key, even
+// after the interval ends. A workdir match may belong to another conversation.
 //
 // settled classifies a miss with the same meaning SweepSessionModelUsage gives
 // it, so a caller that memoizes discovery can distinguish the two kinds: true
@@ -609,21 +608,31 @@ func (f *Factory) DiscoverSweepTranscript(id string, meta map[string]string, now
 	}
 	family := invocationUsageFamily(sessionpkg.ProviderFamilyFromMetadata(meta, ""))
 	if _, ok := invocationUsageSpecs[family]; !ok {
+		slog.Debug("model-usage sweep: unregistered provider family; skipping",
+			slog.String("session_id", id), slog.String("provider", strings.TrimSpace(meta["provider"])))
 		return "", true
 	}
+	if family == "claude" {
+		if path, keyed, err := keyedUsageTranscript(f.manager, id, meta, f.searchPaths); keyed {
+			if err != nil || path == "" {
+				slog.Debug("model-usage sweep: keyed claude transcript not resolved yet; will retry",
+					slog.String("session_id", id), slog.Any("error", err))
+				return "", false
+			}
+			return path, true
+		}
+	}
 	path, scanClean, emptyIsPermanent := f.discoverSweepTranscript(family, id, meta, now)
-	keyless := strings.TrimSpace(meta["session_key"]) == ""
-	keylessCodex := family == "codex" && keyless
-	keylessClaude := family == "claude" && keyless
-	if (keylessCodex || keylessClaude) && !scanClean {
+	if !scanClean {
+		// An I/O error can hide a second candidate even if one was found.
+		slog.Debug("model-usage sweep: transcript scan was non-definitive; will retry",
+			slog.String("session_id", id), slog.String("provider", family))
 		return "", false
 	}
 	if path == "" {
-		// Match SweepSessionModelUsage settle: only a clean keyless miss that no retry
-		// can resolve (codex out-of-window/ambiguity, or the claude shared-workdir
-		// ambiguity refusal) memoizes as settled. A claude transcript that is merely
-		// not written yet stays unsettled so the live lane rediscovers it.
-		return "", (keylessCodex || keylessClaude) && emptyIsPermanent
+		slog.Debug("model-usage sweep: no transcript discovered",
+			slog.String("session_id", id), slog.String("provider", family), slog.Bool("settled", emptyIsPermanent))
+		return "", emptyIsPermanent
 	}
 	return path, true
 }
@@ -726,8 +735,8 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 	return emitted, err == nil, err
 }
 
-// discoverSweepTranscript resolves the transcript for the end-of-interval model
-// sweep: claude through the manager's keyed lookup, codex through the captured
+// discoverSweepTranscript handles keyless Claude through the manager's
+// classified workdir lookup and Codex through the captured
 // session_key matched against the rollout filename suffix. The codex lookup is
 // bounded to the awake interval's day window via
 // sessionlog.FindCodexSessionFileByID(notBefore=awake_started_at,

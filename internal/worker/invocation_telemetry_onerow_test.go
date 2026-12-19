@@ -1,0 +1,398 @@
+package worker
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/sessionlog"
+	"github.com/gastownhall/gascity/internal/usage"
+)
+
+// The tests in this file pin "one model request is one row in usage.jsonl".
+// They count RAW rows in the sink file, never usage.ReadFacts: ReadFacts
+// collapses repeats by IdempotencyKey, so it cannot see a duplicate row, and
+// every other reader of the file counts each row it finds.
+
+// oneRowFixture is a started keyed claude session whose prompt-op seam and
+// live-lane sweep both write to one LocalSink, the shape of an awake named
+// session that receives prompt ops while the controller sweeps it.
+type oneRowFixture struct {
+	factory  *Factory
+	handle   *SessionHandle
+	store    beads.Store
+	id       string
+	slugDir  string
+	sinkPath string
+	live     liveLaneSim
+}
+
+func newOneRowFixture(t *testing.T) *oneRowFixture {
+	t.Helper()
+	searchBase := t.TempDir()
+	workDir := t.TempDir()
+	sinkPath := filepath.Join(t.TempDir(), "usage.jsonl")
+
+	store := beads.NewMemStore()
+	factory, err := NewFactory(FactoryConfig{
+		Store:       store,
+		Provider:    runtime.NewFake(),
+		SearchPaths: []string{searchBase},
+		UsageSink:   usage.NewLocalSink(sinkPath),
+		// The keyed start's stale-key probe has nothing to detect on the fake runtime.
+		StaleKeyDetectionWaiter: func(context.Context, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewFactory: %v", err)
+	}
+	h, err := factory.Session(SessionSpec{
+		Profile:  ProfileClaudeTmuxCLI,
+		Template: "probe",
+		Title:    "Probe",
+		Command:  "claude",
+		WorkDir:  workDir,
+		Provider: "claude",
+		// Generate & Pass: the session gets a provider session key at create,
+		// the way gc launches claude with --session-id.
+		Resume:   sessionpkg.ProviderResume{ResumeFlag: "--resume", ResumeStyle: "flag", SessionIDFlag: "--session-id"},
+		Metadata: map[string]string{"agent_name": "probe"},
+	})
+	if err != nil {
+		t.Fatalf("Session: %v", err)
+	}
+	if err := h.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if b, err := store.Get(h.sessionID); err != nil || b.Metadata["session_key"] == "" {
+		t.Fatalf("fixture session must carry a session_key (err=%v)", err)
+	}
+	slugDir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+	if err := os.MkdirAll(slugDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", slugDir, err)
+	}
+	fx := &oneRowFixture{
+		factory:  factory,
+		handle:   h,
+		store:    store,
+		id:       h.sessionID,
+		slugDir:  slugDir,
+		sinkPath: sinkPath,
+	}
+	fx.live = liveLaneSim{factory: factory, store: store, id: h.sessionID}
+	return fx
+}
+
+// sessionKey returns the provider session key the bead carries now.
+func (fx *oneRowFixture) sessionKey(t *testing.T) string {
+	t.Helper()
+	b, err := fx.store.Get(fx.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.Metadata["session_key"]
+}
+
+// transcript returns the path of the transcript a provider session key names.
+func (fx *oneRowFixture) transcript(key string) string {
+	return filepath.Join(fx.slugDir, key+".jsonl")
+}
+
+// rotateConversation stamps a new provider session key on the bead, as a
+// restart into a fresh conversation does, BEFORE the provider has written that
+// conversation's transcript.
+func (fx *oneRowFixture) rotateConversation(t *testing.T, newKey string) {
+	t.Helper()
+	if err := fx.store.SetMetadata(fx.id, "session_key", newKey); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// promptOp runs one prompt operation; its return path records the
+// prompt-op seam's model usage.
+func (fx *oneRowFixture) promptOp(t *testing.T) {
+	t.Helper()
+	if _, err := fx.handle.Message(context.Background(), MessageRequest{Text: "next"}); err != nil {
+		t.Fatalf("Message: %v", err)
+	}
+}
+
+// liveLaneSim drives the controller's live model-usage lane the way
+// cmd/gc's sweepLiveSessionModelUsage does: it resolves the transcript once per
+// conversation (memo keyed by the bead's session_key), keeps that path until
+// the key changes, and sweeps the memoized path on every pass. An unresolved
+// discovery leaves the memo empty so a later pass rediscovers.
+type liveLaneSim struct {
+	factory *Factory
+	store   beads.Store
+	id      string
+	memoKey string
+	path    string
+}
+
+func (l *liveLaneSim) pass(t *testing.T) {
+	t.Helper()
+	b, err := l.store.Get(l.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key := b.Metadata["session_key"]; key != l.memoKey {
+		l.memoKey, l.path = key, ""
+	}
+	now := time.Now().UTC()
+	if l.path == "" {
+		l.path, _ = l.factory.DiscoverSweepTranscript(l.id, b.Metadata, now)
+	}
+	if l.path == "" {
+		return
+	}
+	if _, _, err := l.factory.SweepSessionModelUsageAtPath(context.Background(), l.id, b.Metadata, l.path, now); err != nil {
+		t.Fatalf("SweepSessionModelUsageAtPath: %v", err)
+	}
+}
+
+// rawModelRows reads the sink file line by line and returns the model rows per
+// IdempotencyKey plus the total model-row count, counting every physical row.
+func rawModelRows(t *testing.T, sinkPath string) (perKey map[string]int, total int) {
+	t.Helper()
+	perKey = make(map[string]int)
+	file, err := os.Open(sinkPath)
+	if os.IsNotExist(err) {
+		return perKey, 0
+	}
+	if err != nil {
+		t.Fatalf("open %s: %v", sinkPath, err)
+	}
+	defer file.Close() //nolint:errcheck // read-only test handle
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for scanner.Scan() {
+		var f usage.Fact
+		if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
+			t.Fatalf("malformed sink row %q: %v", scanner.Text(), err)
+		}
+		if f.Kind != usage.KindModel {
+			continue
+		}
+		perKey[f.IdempotencyKey]++
+		total++
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan %s: %v", sinkPath, err)
+	}
+	return perKey, total
+}
+
+// assertOneRowPerRequest fails when the sink holds any request more than once
+// or a row count other than want.
+func assertOneRowPerRequest(t *testing.T, sinkPath string, want int) {
+	t.Helper()
+	perKey, total := rawModelRows(t, sinkPath)
+	for key, n := range perKey {
+		if n != 1 {
+			t.Errorf("idempotency_key %s written %d times, want 1", key, n)
+		}
+	}
+	if total != want || len(perKey) != want {
+		t.Fatalf("usage.jsonl holds %d model rows for %d requests, want %d rows for %d requests", total, len(perKey), want, want)
+	}
+}
+
+// TestUsageLogRescanAfterConversationRotationWritesNoRow is the regression for
+// the named session's ~3.8 rows per request. A restart into a fresh
+// conversation stamps the new session_key before the provider writes that
+// conversation's transcript. The live lane resolved the transcript in that gap,
+// got the workdir's newest file — the PREVIOUS conversation — and kept it for
+// the whole awake epoch. The prompt-op seam meanwhile resolved the new keyed
+// transcript and moved the shared cursor into it. Every live pass then found a
+// cursor that its pinned file did not contain, re-swept that whole
+// already-recorded file, and moved the cursor back, so the next prompt op found
+// a foreign cursor too: each alternation re-wrote every request of the previous
+// conversation.
+func TestUsageLogRescanAfterConversationRotationWritesNoRow(t *testing.T) {
+	fx := newOneRowFixture(t)
+	first := fx.sessionKey(t)
+	writeWorkerTestJSONL(t, fx.transcript(first), []map[string]any{
+		usageEntryWithMessageID("a1", "msg-a1", 100, 10, 0, 0),
+		usageEntryWithMessageID("a2", "msg-a2", 100, 20, 0, 0),
+		usageEntryWithMessageID("a3", "msg-a3", 100, 30, 0, 0),
+	})
+	fx.live.pass(t)
+	assertOneRowPerRequest(t, fx.sinkPath, 3)
+
+	// Restart into a fresh conversation; its transcript does not exist yet.
+	second := "22222222-2222-4222-8222-222222222222"
+	fx.rotateConversation(t, second)
+	fx.live.pass(t)
+
+	// The new conversation's first response lands and a prompt op runs.
+	writeWorkerTestJSONL(t, fx.transcript(second), []map[string]any{
+		usageEntryWithMessageID("b1", "msg-b1", 100, 40, 0, 0),
+	})
+	fx.promptOp(t)
+	fx.live.pass(t)
+
+	writeWorkerTestJSONL(t, fx.transcript(second), []map[string]any{
+		usageEntryWithMessageID("b1", "msg-b1", 100, 40, 0, 0),
+		usageEntryWithMessageID("b2", "msg-b2", 100, 50, 0, 0),
+	})
+	fx.promptOp(t)
+	fx.live.pass(t)
+
+	writeWorkerTestJSONL(t, fx.transcript(second), []map[string]any{
+		usageEntryWithMessageID("b1", "msg-b1", 100, 40, 0, 0),
+		usageEntryWithMessageID("b2", "msg-b2", 100, 50, 0, 0),
+		usageEntryWithMessageID("b3", "msg-b3", 100, 60, 0, 0),
+	})
+	fx.live.pass(t)
+	fx.promptOp(t)
+
+	// a1..a3 and b1..b3: six requests, six rows.
+	assertOneRowPerRequest(t, fx.sinkPath, 6)
+}
+
+func TestPromptOpKeyedClaudeFirstBurst(t *testing.T) {
+	for _, scenario := range []string{"fresh", "rotated"} {
+		t.Run(scenario, func(t *testing.T) {
+			fx := newOneRowFixture(t)
+			want := 3
+			if scenario == "rotated" {
+				writeWorkerTestJSONL(t, fx.transcript(fx.sessionKey(t)), []map[string]any{
+					usageEntryWithMessageID("old", "msg-old", 100, 10, 0, 0),
+				})
+				fx.promptOp(t)
+				fx.rotateConversation(t, "22222222-2222-4222-8222-222222222222")
+				want++
+			}
+			writeWorkerTestJSONL(t, fx.transcript(fx.sessionKey(t)), []map[string]any{
+				usageEntryWithMessageID("a", "msg-a", 100, 10, 0, 0),
+				usageEntryWithMessageID("b", "msg-b", 100, 20, 0, 0),
+				usageEntryWithMessageID("c", "msg-c", 100, 30, 0, 0),
+			})
+			fx.promptOp(t)
+			fx.live.pass(t)
+			assertOneRowPerRequest(t, fx.sinkPath, want)
+		})
+	}
+}
+
+// TestUsageLogResponseSplitAcrossContentBlocksWritesOneRow pins that one API
+// response, which Claude writes as one transcript entry per content block (all
+// sharing message.id), is one row — including when its blocks straddle a live
+// pass and a prompt op.
+func TestUsageLogResponseSplitAcrossContentBlocksWritesOneRow(t *testing.T) {
+	fx := newOneRowFixture(t)
+	key := fx.sessionKey(t)
+	writeWorkerTestJSONL(t, fx.transcript(key), []map[string]any{
+		usageEntryWithMessageID("u1-text", "msg-1", 100, 50, 0, 0),
+		usageEntryWithMessageID("u1-tool", "msg-1", 100, 50, 0, 0),
+	})
+	fx.live.pass(t)
+	writeWorkerTestJSONL(t, fx.transcript(key), []map[string]any{
+		usageEntryWithMessageID("u1-text", "msg-1", 100, 50, 0, 0),
+		usageEntryWithMessageID("u1-tool", "msg-1", 100, 50, 0, 0),
+		usageEntryWithMessageID("u1-tool2", "msg-1", 100, 50, 0, 0),
+	})
+	fx.promptOp(t)
+	fx.live.pass(t)
+
+	assertOneRowPerRequest(t, fx.sinkPath, 1)
+}
+
+// TestUsageLogTwoRequestsWriteTwoRows pins that the one-row rule does not merge
+// distinct requests: two responses are two rows with two keys.
+func TestUsageLogTwoRequestsWriteTwoRows(t *testing.T) {
+	fx := newOneRowFixture(t)
+	key := fx.sessionKey(t)
+	writeWorkerTestJSONL(t, fx.transcript(key), []map[string]any{
+		usageEntryWithMessageID("u1", "msg-1", 100, 50, 0, 0),
+	})
+	fx.promptOp(t)
+	writeWorkerTestJSONL(t, fx.transcript(key), []map[string]any{
+		usageEntryWithMessageID("u1", "msg-1", 100, 50, 0, 0),
+		usageEntryWithMessageID("u2", "msg-2", 200, 60, 0, 0),
+	})
+	fx.live.pass(t)
+	fx.promptOp(t)
+	fx.live.pass(t)
+
+	assertOneRowPerRequest(t, fx.sinkPath, 2)
+}
+
+// TestDiscoverSweepTranscriptKeyedClaudeWaitsForItsOwnTranscript pins the live
+// lane's resolution rule: a session that carries a provider session key is
+// billed only from the transcript that key names. Before that transcript
+// exists, discovery reports an unsettled miss (retry later) instead of the
+// workdir's newest transcript, which belongs to another conversation.
+func TestDiscoverSweepTranscriptKeyedClaudeWaitsForItsOwnTranscript(t *testing.T) {
+	fx := newOneRowFixture(t)
+	other := fx.transcript("11111111-1111-4111-8111-111111111111")
+	writeWorkerTestJSONL(t, other, []map[string]any{
+		usageEntryWithMessageID("x1", "msg-x1", 100, 10, 0, 0),
+	})
+	b, err := fx.store.Get(fx.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Metadata["session_key"] == "" {
+		t.Fatal("fixture session must carry a session_key")
+	}
+
+	path, settled := fx.factory.DiscoverSweepTranscript(fx.id, b.Metadata, time.Now().UTC())
+	if path != "" {
+		t.Fatalf("DiscoverSweepTranscript = %q, want \"\" until the session's own keyed transcript exists", path)
+	}
+	if settled {
+		t.Fatal("a keyed transcript that is not written yet must be an unsettled miss so the live lane retries")
+	}
+	emitted, settled, err := fx.factory.SweepSessionModelUsage(t.Context(), fx.id, b.Metadata, time.Now().UTC())
+	if err != nil || settled || emitted != 0 {
+		t.Errorf("terminal sweep before flush = (%d, %v, %v), want (0, false, nil)", emitted, settled, err)
+	}
+	assertOneRowPerRequest(t, fx.sinkPath, 0)
+
+	own := fx.transcript(b.Metadata["session_key"])
+	writeWorkerTestJSONL(t, own, []map[string]any{
+		usageEntryWithMessageID("y1", "msg-y1", 100, 10, 0, 0),
+	})
+	path, settled = fx.factory.DiscoverSweepTranscript(fx.id, b.Metadata, time.Now().UTC())
+	if path != own || !settled {
+		t.Fatalf("DiscoverSweepTranscript = (%q, %v), want (%q, true) once the keyed transcript exists", path, settled, own)
+	}
+	emitted, settled, err = fx.factory.SweepSessionModelUsage(t.Context(), fx.id, b.Metadata, time.Now().UTC())
+	if err != nil || !settled || emitted != 1 {
+		t.Fatalf("terminal sweep after flush = (%d, %v, %v), want (1, true, nil)", emitted, settled, err)
+	}
+	assertOneRowPerRequest(t, fx.sinkPath, 1)
+}
+
+// TestPromptOpKeyedClaudeDoesNotBillAnotherConversation pins the prompt-op
+// seam's half of the rule: before a keyed session's own transcript exists, a
+// prompt op bills nothing, rather than the newest entry of whatever other
+// transcript shares the workdir.
+func TestPromptOpKeyedClaudeDoesNotBillAnotherConversation(t *testing.T) {
+	fx := newOneRowFixture(t)
+	writeWorkerTestJSONL(t, fx.transcript("11111111-1111-4111-8111-111111111111"), []map[string]any{
+		usageEntryWithMessageID("x1", "msg-x1", 100, 10, 0, 0),
+		usageEntryWithMessageID("x2", "msg-x2", 100, 20, 0, 0),
+	})
+
+	fx.promptOp(t)
+
+	if _, total := rawModelRows(t, fx.sinkPath); total != 0 {
+		t.Fatalf("prompt op wrote %d model rows from another conversation's transcript, want 0", total)
+	}
+	b, err := fx.store.Get(fx.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Metadata[sessionpkg.MetadataKeyInvocationUsageCursor]; got != "" {
+		t.Fatalf("invocation_usage_cursor = %q, want unset: no entry of this session's transcript was recorded", got)
+	}
+}

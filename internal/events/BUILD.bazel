@@ -80,6 +80,7 @@ go_test(
         "testenv_import_test.go",
         "type_naming_test.go",
         "watch_backfill_test.go",
+        "watcher_idle_poll_unix_test.go",
     ],
     embed = [":events"],
     deps = [

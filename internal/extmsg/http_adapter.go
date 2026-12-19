@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,10 @@ import (
 // cycle on internal/api.
 const csrfHeaderName = "X-GC-Request"
 
+const publishTimeout = 30 * time.Second
+
+var errInvalidCallback = errors.New("invalid publish callback")
+
 // HTTPAdapter implements TransportAdapter by forwarding publish requests
 // to an external HTTP service at callbackURL. Used for out-of-process
 // adapters that register via the API.
@@ -31,6 +36,7 @@ type HTTPAdapter struct {
 	replyInstructions string
 	envelopeFormat    string
 	client            *http.Client
+	localProxy        bool
 }
 
 // NewHTTPAdapter creates an HTTPAdapter that forwards to callbackURL.
@@ -40,7 +46,7 @@ func NewHTTPAdapter(name, callbackURL string, caps AdapterCapabilities) *HTTPAda
 		callbackURL:  callbackURL,
 		capabilities: caps,
 		client: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: publishTimeout,
 		},
 	}
 }
@@ -54,6 +60,7 @@ func NewHTTPAdapter(name, callbackURL string, caps AdapterCapabilities) *HTTPAda
 // Any other callback, or a nil rt, keeps the network client.
 func (a *HTTPAdapter) WithLocalTransport(cityName string, rt http.RoundTripper) *HTTPAdapter {
 	if rt != nil && namesOwnServicePath(a.callbackURL, cityName) {
+		a.localProxy = true
 		a.client = &http.Client{Timeout: a.client.Timeout, Transport: rt, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}}
@@ -128,12 +135,8 @@ func (a *HTTPAdapter) VerifyAndNormalizeInbound(_ context.Context, _ InboundPayl
 
 // Publish forwards a publish request to the adapter's callback URL.
 func (a *HTTPAdapter) Publish(ctx context.Context, req PublishRequest) (*PublishReceipt, error) {
-	if a.callbackURL == "" {
-		return &PublishReceipt{
-			Conversation: req.Conversation,
-			Delivered:    false,
-			FailureKind:  PublishFailureUnsupported,
-		}, nil
+	if refusal := a.publishRefusal(req); refusal != nil {
+		return refusal, nil
 	}
 
 	body, err := json.Marshal(req)
@@ -143,7 +146,10 @@ func (a *HTTPAdapter) Publish(ctx context.Context, req PublishRequest) (*Publish
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.callbackURL+"/publish", bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("creating HTTP request: %w", err)
+		return nil, fmt.Errorf("%w: creating HTTP request: %w", errInvalidCallback, err)
+	}
+	if u := httpReq.URL; (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return refusedPublish(req, PublishFailureTransient), nil
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	// See csrfHeaderName above for why this is required on outbound
@@ -152,23 +158,24 @@ func (a *HTTPAdapter) Publish(ctx context.Context, req PublishRequest) (*Publish
 
 	resp, err := a.client.Do(httpReq)
 	if err != nil {
-		return &PublishReceipt{
-			Conversation: req.Conversation,
-			Delivered:    false,
-			FailureKind:  PublishFailureTransient,
-		}, nil
+		// A response timeout or a dropped connection can follow a successful
+		// post. Only a dial failure establishes that dispatch never happened.
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Op != "dial" {
+			return unknownPublish(req.Conversation, req.IdempotencyKey), nil
+		}
+		return refusedPublish(req, PublishFailureTransient), nil
 	}
 	defer resp.Body.Close() //nolint:errcheck
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return &PublishReceipt{
-			Conversation: req.Conversation,
-			Delivered:    false,
-			FailureKind:  PublishFailureTransient,
-		}, nil
+	if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500 {
+		// The workspace proxy marks local readiness and dial failures,
+		// stripping this header from responses it forwards from upstream.
+		if a.localProxy && resp.Header.Get("X-GC-Proxy-Not-Forwarded") == "true" {
+			return refusedPublish(req, PublishFailureTransient), nil
+		}
+		return unknownPublish(req.Conversation, req.IdempotencyKey), nil
 	}
-
 	if resp.StatusCode >= 400 {
 		kind := PublishFailureTransient
 		switch {
@@ -181,23 +188,37 @@ func (a *HTTPAdapter) Publish(ctx context.Context, req PublishRequest) (*Publish
 		case resp.StatusCode >= 400 && resp.StatusCode < 500:
 			kind = PublishFailurePermanent
 		}
-		return &PublishReceipt{
-			Conversation: req.Conversation,
-			Delivered:    false,
-			FailureKind:  kind,
-		}, nil
+		return refusedPublish(req, kind), nil
 	}
 
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var wire wirePublishReceipt
-	if err := json.Unmarshal(respBody, &wire); err != nil {
-		// Malformed 2xx body — cannot confirm delivery.
-		return &PublishReceipt{
-			Conversation: req.Conversation,
-			Delivered:    false,
-			FailureKind:  PublishFailureTransient,
-		}, nil
+	if err != nil || json.Unmarshal(respBody, &wire) != nil {
+		return unknownPublish(req.Conversation, req.IdempotencyKey), nil
 	}
-	return wire.toPublishReceipt(), nil
+	// A provider-side transport timeout can arrive as an adapter's
+	// transient failure. It does not establish that the post was refused.
+	receipt := wire.toPublishReceipt()
+	if receipt.Delivered == nil || (!receipt.Accepted() && (receipt.FailureKind == PublishFailureTransient || receipt.FailureKind == PublishFailureUnknown)) {
+		receipt.Delivered = nil
+		receipt.FailureKind = PublishFailureUnknown
+		receipt.IdempotencyKey = req.IdempotencyKey
+		if receipt.Conversation == (ConversationRef{}) {
+			receipt.Conversation = req.Conversation
+		}
+	}
+	return receipt, nil
+}
+
+func (a *HTTPAdapter) publishRefusal(req PublishRequest) *PublishReceipt {
+	if a.callbackURL == "" {
+		return refusedPublish(req, PublishFailureUnsupported)
+	}
+	return nil
+}
+
+func refusedPublish(req PublishRequest, kind PublishFailureKind) *PublishReceipt {
+	return &PublishReceipt{Conversation: req.Conversation, Delivered: new(false), FailureKind: kind, IdempotencyKey: req.IdempotencyKey}
 }
 
 // wirePublishReceipt mirrors PublishReceipt with the snake_case json tags
@@ -214,7 +235,7 @@ func (a *HTTPAdapter) Publish(ctx context.Context, req PublishRequest) (*Publish
 type wirePublishReceipt struct {
 	MessageID    string             `json:"message_id,omitempty"`
 	Conversation ConversationRef    `json:"conversation"`
-	Delivered    bool               `json:"delivered"`
+	Delivered    *bool              `json:"delivered"`
 	FailureKind  PublishFailureKind `json:"failure_kind,omitempty"`
 	RetryAfter   time.Duration      `json:"retry_after,omitempty"`
 	Metadata     map[string]string  `json:"metadata,omitempty"`

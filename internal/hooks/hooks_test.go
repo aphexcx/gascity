@@ -166,6 +166,9 @@ func TestInstallClaude(t *testing.T) {
 	if !strings.Contains(s, `"awaySummaryEnabled": false`) {
 		t.Error("claude settings should disable awaySummaryEnabled to prevent idle stalls (gh-1962)")
 	}
+	if !strings.Contains(s, `"promptSuggestionEnabled": false`) {
+		t.Error("claude settings should disable promptSuggestionEnabled: an idle session's suggestion fills the input box a nudge types into")
+	}
 	if !strings.Contains(s, `$HOME/go/bin`) {
 		t.Error("claude hook commands should include PATH export")
 	}
@@ -198,6 +201,44 @@ func TestInstallClaudeUpgradesStaleGeneratedFile(t *testing.T) {
 	}
 	if string(runtimeData) != string(hookData) {
 		t.Fatalf("runtime Claude settings should mirror upgraded hook settings:\n%s", string(runtimeData))
+	}
+}
+
+// A city whose generated settings predate promptSuggestionEnabled gets the
+// key at its next install, and a city that turned suggestions on keeps them:
+// gc's default only fills a key the city has not set.
+func TestInstallClaudeTurnsPromptSuggestionsOffUnlessCitySetsThem(t *testing.T) {
+	current, err := readEmbedded("config/claude.json")
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
+	previous := strings.Replace(string(current), "  \"promptSuggestionEnabled\": false,\n", "", 1)
+	if previous == string(current) {
+		t.Fatal("previous fixture did not diverge from current embedded config — check the key's line")
+	}
+	for _, tc := range []struct {
+		name, settings string
+		want           bool
+	}{
+		{"generated before the key", previous, false},
+		{"city turned suggestions on", strings.Replace(previous, "\"awaySummaryEnabled\": false,", "\"awaySummaryEnabled\": false,\n  \"promptSuggestionEnabled\": true,", 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := fsys.NewFake()
+			fs.Files["/city/.gc/settings.json"] = []byte(tc.settings)
+			if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			var got struct {
+				PromptSuggestionEnabled *bool `json:"promptSuggestionEnabled"`
+			}
+			if err := json.Unmarshal(fs.Files["/city/.gc/settings.json"], &got); err != nil {
+				t.Fatalf("parsing installed settings: %v", err)
+			}
+			if got.PromptSuggestionEnabled == nil || *got.PromptSuggestionEnabled != tc.want {
+				t.Fatalf("promptSuggestionEnabled = %v, want %v:\n%s", got.PromptSuggestionEnabled, tc.want, fs.Files["/city/.gc/settings.json"])
+			}
+		})
 	}
 }
 

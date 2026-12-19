@@ -214,6 +214,22 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 		return opts.openBdFallback(provider, diag)
 	}
 
+	// BD_ALLOW_MIGRATE or BD_ALLOW_REMOTE_MIGRATE in gc's own environment
+	// would let the linked beads 1.4 library migrate a store behind it,
+	// one-way, at the native open (migrate_consent_env.go). Refuse native
+	// before preflight runs. The variable is not scrubbed: it is the
+	// operator's consent to the bd CLI.
+	if reason, set := MigrateConsentEnvSet(); set {
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       BeadsGateMigrateConsentEnv,
+			PreflightReason:     reason + "; the linked beads library would migrate a store behind it one-way on a native open, so the native store is not used (unset it to restore native eligibility)",
+		}
+		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
+	}
+
 	result, err := opts.PreflightChecker.Check(opts.ScopeRoot)
 	if err != nil {
 		diag := BeadsDiagnostic{
@@ -287,6 +303,21 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 		logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
 		return opts.openBdFallback(provider, diag)
 	}
+	if err != nil && nativeSchemaRefusal(err) {
+		// The store is not at the linked library's schema: gc's own cursor
+		// read refused it before the library saw it, or the library refused to
+		// migrate it without bd's consent. Either way nothing was written, and
+		// the bd CLI is the store this release serves it with.
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       string(contract.PreflightCheckSchemaCompat),
+			PreflightReason:     err.Error(),
+			ExpectedFallback:    true,
+		}
+		logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
+	}
 	if err != nil {
 		diag := BeadsDiagnostic{
 			Store:               storeNameBdStore,
@@ -314,6 +345,13 @@ func (opts StoreOpenOptions) openBdFallback(provider string, diag BeadsDiagnosti
 	}
 	diag.Store = storeNameBdStore
 	store, err := callStoreOpen("bd store", opts.OpenBdStore)
+	if err != nil {
+		// The bd CLI is the store this open fell back to, so a bd that cannot
+		// be opened leaves the scope with none: say which store, why the
+		// library does not serve it, and what bd reported.
+		err = fmt.Errorf("beads store at %s: gc does not serve it with the linked beads library (%s: %s), and the bd CLI that serves it instead could not be opened: %w",
+			opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason, err)
+	}
 	return opts.stampedResult(StoreOpenResult{Store: store, Diagnostic: diag}, err)
 }
 

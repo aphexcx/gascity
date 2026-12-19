@@ -84,12 +84,10 @@ func ExtractTailUsage(path string) ([]TailUsage, error) {
 // the fixed window — in steady state the first window contains it and the cost
 // is unchanged — so the bill lands on backlogged sessions and on the first pass
 // after a deploy. Raising this constant raises that worst case on both
-// synchronous lanes, but only one of them can recover anything for it: the
-// sweep folds the whole window through worker.usagesSinceCursor, while the
-// prompt-op seam folds through worker.usagesAfterCursor, which falls back to
-// the newest entry alone when the cursor is not in the window. A cap hit on
-// that lane therefore spends the full growth cost to return exactly what the
-// first tailChunkSize window already held.
+// synchronous lanes. Sweeps and keyed Claude prompt operations fold the whole
+// window through worker.usagesSinceCursor on a cursor miss. Keyless Claude
+// prompt operations take only the newest entry on a miss because the workdir
+// lookup can also find historical transcripts.
 //
 // Reads and parses are not the whole bill. The window also fixes the size of
 // the pending batch each caller hands to usage.Sink, and every pending entry

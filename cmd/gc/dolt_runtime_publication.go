@@ -38,7 +38,7 @@ func writeDoltRuntimeStateFile(path string, state doltRuntimeState) error {
 		return err
 	}
 	data = append(data, '\n')
-	return fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o644)
+	return fsys.WriteFileIfContentOrModeChangedAtomic(fsys.OSFS{}, path, data, 0o644)
 }
 
 func removeDoltRuntimeStateFile(path string) error {

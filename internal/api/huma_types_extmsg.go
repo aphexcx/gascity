@@ -65,6 +65,24 @@ type ExtMsgOutboundOutput struct {
 	Body extmsg.OutboundResult
 }
 
+// ExtMsgOutboundReceiptInput identifies a send by its original session and key.
+type ExtMsgOutboundReceiptInput struct {
+	CityScope
+	SessionID      string `query:"session_id" required:"true" minLength:"1" doc:"Session ID used on the outbound request."`
+	IdempotencyKey string `query:"idempotency_key" required:"true" minLength:"1" doc:"Original outbound idempotency key."`
+}
+
+// ExtMsgOutboundReceiptOutput reports null delivery for absent or unsettled sends.
+type ExtMsgOutboundReceiptOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         struct {
+		IdempotencyKey string
+		Delivered      *bool `nullable:"true" doc:"True for acceptance, false for refusal, null for an unknown outcome. Never repost on null."`
+		MessageID      string
+		FailureKind    extmsg.PublishFailureKind
+	}
+}
+
 // ExtMsgBindingListInput is the Huma input for GET /v0/city/{cityName}/extmsg/bindings.
 type ExtMsgBindingListInput struct {
 	CityScope

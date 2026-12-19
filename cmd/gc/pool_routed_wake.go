@@ -30,20 +30,22 @@ type poolSlotRetry struct {
 	retryToken string
 	stalls     int
 	starts     atomic.Int32
-	delivery   poolSlotDelivery
+	// A late start ends the stall even if its budget has been rearmed.
+	// Share this signal across budgets for the lifetime of the route.
+	started  *atomic.Bool
+	delivery poolSlotDelivery
 }
 
 // One stall lasts until an accepted start. A changed token alone cannot
 // distinguish a repaired lane from a holder that is still blocked.
 type poolSlotDelivery struct {
-	afterStarts  int32
 	key          string
 	delivered    bool
 	loggedNoMail bool
 }
 
 // The serial demand builder owns the map and collision state. An async
-// reconciler only increments the start counter on the entry it received.
+// reconciler signals a start and charges the budget it received.
 // Removing a claimed, withdrawn or rerouted ticket detaches any late result
 // from a future route, while a live interlude preserves the count.
 type poolSlotHistory map[poolRoute]*poolSlotRetry
@@ -61,15 +63,14 @@ func (h poolSlotHistory) rearm(route poolRoute, token string) {
 	if token == "" || (old != nil && old.retryToken == token) {
 		return
 	}
-	next := &poolSlotRetry{retryToken: token}
-	if old != nil {
-		next.holder, next.stalls = old.holder, old.stalls
-		if old.starts.Load() == old.delivery.afterStarts {
-			next.delivery = old.delivery
-			next.delivery.afterStarts = 0
-		}
+	if old == nil {
+		h[route] = &poolSlotRetry{retryToken: token, started: new(atomic.Bool)}
+		return
 	}
-	h[route] = next
+	h[route] = &poolSlotRetry{
+		retryToken: token, holder: old.holder, stalls: old.stalls,
+		started: old.started, delivery: old.delivery,
+	}
 }
 
 func (bp *agentBuildParams) indexPoolRoutes(work []beads.Bead, refs []string, partial bool) {
@@ -105,11 +106,11 @@ func (bp *agentBuildParams) canonicalPoolRoute(a *config.Agent, req SessionReque
 	key := storeScopedBeadKey{StoreRef: normalizeDemandStoreRef(req.WorkStoreRef), ID: req.WorkBeadID}
 	route := poolRoute{a.QualifiedName(), key}
 	if req.SessionBeadID != "" {
-		// A deferred create returns as a concrete request. Use the original
-		// binding, before this build can rebind it to different demand.
+		// The allocator can rebind a deferred create when its ticket leaves
+		// demand. The request already carries the new ticket and store,
+		// while the session snapshot can still name the previous trigger.
 		info, ok := bp.sessionBeads.FindInfoByID(req.SessionBeadID)
-		if !ok || !poolSessionConsumesNewDemandInfo(info) || info.TriggerBeadID != key.ID ||
-			normalizeDemandStoreRef(info.TriggerBeadStoreRef) != key.StoreRef {
+		if !ok || !poolSessionConsumesNewDemandInfo(info) {
 			return poolRoute{}, false
 		}
 	}
@@ -145,21 +146,24 @@ func (bp *agentBuildParams) reportRoutedPoolWait(a *config.Agent, state PoolDesi
 func (bp *agentBuildParams) observePoolSlot(route poolRoute, holder string, stalled bool) {
 	retry := bp.poolHistory[route]
 	if retry == nil {
-		retry = &poolSlotRetry{}
+		retry = &poolSlotRetry{started: new(atomic.Bool)}
 		bp.poolHistory[route] = retry
 	}
 	retry.holder = holder
+	// The worker signals before incrementing. Read in reverse order so
+	// a start counted here cannot reset this alert on the next build.
+	starts := retry.starts.Load()
+	if retry.started.Swap(false) {
+		retry.stalls = 0
+		retry.delivery = poolSlotDelivery{}
+	}
 	if !stalled {
 		retry.stalls = 0
 		return
 	}
 	retry.stalls++
-	starts := retry.starts.Load()
 	if retry.stalls < poolSlotRetryLimit && starts < poolSlotRetryLimit {
 		return
-	}
-	if retry.delivery.afterStarts != starts {
-		retry.delivery = poolSlotDelivery{afterStarts: starts}
 	}
 	if !retry.delivery.delivered {
 		bp.poolSlotAlerts = append(bp.poolSlotAlerts, poolSlotAlert{route, retry})
@@ -192,7 +196,7 @@ func (r DesiredStateResult) sendPoolSlotAlerts(provider mail.Provider, to string
 			if delivery.key == "" {
 				delivery.key = "pool-stall:" + rand.Text()
 			}
-			_, _, err = sender.SendDeduped(workStartMailSender, to, subject, body, delivery.key)
+			_, _, err = sender.SendDedupedIncludingArchived(workStartMailSender, to, subject, body, delivery.key)
 		} else {
 			_, err = provider.Send(workStartMailSender, to, subject, body)
 		}

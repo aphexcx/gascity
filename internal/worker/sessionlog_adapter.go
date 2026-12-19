@@ -347,8 +347,15 @@ func (a SessionLogAdapter) LoadHistory(req LoadRequest) (*HistorySnapshot, error
 		// Pair tool_result blocks whose tool_use is off the current page against
 		// the full session (already read above — no extra I/O), so paginated
 		// structured pages keep typed command/diff/read/task results instead of
-		// degrading to plain text at page boundaries.
-		contextEntries = normalizeHistoryEntries(req.Provider, path, fullSession.ID, fullSession.Messages)
+		// degrading to plain text at page boundaries. Normalize only off-page
+		// entries that reference an unresolved on-page tool_result ID so large
+		// transcripts do not pay O(full_history) normalization on every page read.
+		if missing := unresolvedOnPageToolResultIDs(entries); len(missing) > 0 {
+			matching := filterEntriesReferencingToolIDs(fullSession.Messages, missing)
+			if len(matching) > 0 {
+				contextEntries = normalizeHistoryEntries(req.Provider, path, fullSession.ID, matching)
+			}
+		}
 	}
 	entries = attachStructuredToolDataWithContext(entries, contextEntries)
 	if beforeID == "" {
@@ -430,6 +437,64 @@ func normalizeHistoryEntries(provider, path, sessionID string, messages []*sessi
 		entries = append(entries, normalizeEntry(provider, path, sessionID, idx, entry))
 	}
 	return entries
+}
+
+func unresolvedOnPageToolResultIDs(entries []HistoryEntry) [][]byte {
+	onPageUses := make(map[string]struct{})
+	for i := range entries {
+		for j := range entries[i].Blocks {
+			b := &entries[i].Blocks[j]
+			if b.Kind == BlockKindToolUse && strings.TrimSpace(b.ToolUseID) != "" {
+				onPageUses[b.ToolUseID] = struct{}{}
+			}
+		}
+	}
+	var missing [][]byte
+	seen := make(map[string]struct{})
+	for i := range entries {
+		for j := range entries[i].Blocks {
+			b := &entries[i].Blocks[j]
+			if b.Kind != BlockKindToolResult {
+				continue
+			}
+			id := strings.TrimSpace(b.ToolUseID)
+			if id == "" {
+				continue
+			}
+			if _, ok := onPageUses[id]; ok {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			missing = append(missing, []byte(id))
+		}
+	}
+	return missing
+}
+
+func filterEntriesReferencingToolIDs(messages []*sessionlog.Entry, ids [][]byte) []*sessionlog.Entry {
+	var out []*sessionlog.Entry
+	for _, msg := range messages {
+		if msg == nil {
+			continue
+		}
+		haystack := msg.Message
+		if len(haystack) == 0 {
+			haystack = msg.Raw
+		}
+		if len(haystack) == 0 {
+			continue
+		}
+		for _, id := range ids {
+			if bytes.Contains(haystack, id) {
+				out = append(out, msg)
+				break
+			}
+		}
+	}
+	return out
 }
 
 func transcriptGlobalFacts(messages []*sessionlog.Entry) (int, string, []string) {

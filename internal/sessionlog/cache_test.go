@@ -1,0 +1,459 @@
+package sessionlog
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func appendLine(t *testing.T, path, line string) int64 {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open for append: %v", err)
+	}
+	n, err := f.WriteString(line)
+	if closeErr := f.Close(); closeErr != nil && err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatalf("append write: %v", err)
+	}
+	return int64(n)
+}
+
+func makeMsgLine(uuid, parentUUID, role, content, ts string) string {
+	return fmt.Sprintf(
+		`{"uuid":%q,"parentUuid":%q,"type":%q,"message":{"role":%q,"content":%q},"timestamp":%q}`+"\n",
+		uuid, parentUUID, role, role, content, ts,
+	)
+}
+
+func TestTranscriptCacheHitAndIncrementalAppend(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-inc.jsonl")
+
+	l1 := makeMsgLine("m1", "", "user", "hello", "2026-06-01T10:00:00Z")
+	l2 := makeMsgLine("m2", "m1", "assistant", "world", "2026-06-01T10:00:01Z")
+	if err := os.WriteFile(path, []byte(l1+l2), 0o600); err != nil {
+		t.Fatalf("write initial file: %v", err)
+	}
+
+	s1, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("first ReadFile: %v", err)
+	}
+	if len(s1.Messages) != 2 {
+		t.Fatalf("first read len = %d, want 2", len(s1.Messages))
+	}
+	st1 := snapshotTranscriptCacheStatsForTest()
+	if st1.FullReads != 1 || st1.Hits != 0 || st1.IncrementalReads != 0 {
+		t.Fatalf("after first read stats = %+v, want full=1 hit=0 inc=0", st1)
+	}
+
+	// Second read with unchanged file must hit the cache and read 0 new bytes.
+	s2, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("second ReadFile: %v", err)
+	}
+	if len(s2.Messages) != 2 || s2.Messages[1].UUID != "m2" {
+		t.Fatalf("second read messages mismatch: %d", len(s2.Messages))
+	}
+	st2 := snapshotTranscriptCacheStatsForTest()
+	if st2.Hits != 1 || st2.FullReads != 1 || st2.IncrementalReads != 0 || st2.BytesRead != st1.BytesRead {
+		t.Fatalf("after unchanged read stats = %+v, want hits=1 full=1 inc=0 bytes=%d", st2, st1.BytesRead)
+	}
+
+	// Append a third message and verify incremental read consumes only the delta.
+	l3 := makeMsgLine("m3", "m2", "user", "appended turn", "2026-06-01T10:00:02Z")
+	added := appendLine(t, path, l3)
+
+	s3, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("third ReadFile after append: %v", err)
+	}
+	if len(s3.Messages) != 3 || s3.Messages[2].UUID != "m3" {
+		t.Fatalf("after append len = %d, last=%v", len(s3.Messages), s3.Messages[len(s3.Messages)-1].UUID)
+	}
+	st3 := snapshotTranscriptCacheStatsForTest()
+	if st3.FullReads != 1 || st3.IncrementalReads != 1 {
+		t.Fatalf("after append stats = %+v, want full=1 inc=1", st3)
+	}
+	if deltaBytes := st3.BytesRead - st2.BytesRead; deltaBytes != added {
+		t.Fatalf("incremental BytesRead delta = %d, want %d", deltaBytes, added)
+	}
+}
+
+func TestTranscriptCacheTornTailRecoversOnFlush(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-torn.jsonl")
+
+	l1 := makeMsgLine("m1", "", "user", "first", "2026-06-01T10:00:00Z")
+	l2Full := makeMsgLine("m2", "m1", "assistant", "completed after flush", "2026-06-01T10:00:01Z")
+	split := len(l2Full) / 2
+	if err := os.WriteFile(path, []byte(l1+l2Full[:split]), 0o600); err != nil {
+		t.Fatalf("write torn file: %v", err)
+	}
+
+	s1, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("ReadFile with torn tail: %v", err)
+	}
+	if len(s1.Messages) != 1 {
+		t.Fatalf("torn read len = %d, want 1", len(s1.Messages))
+	}
+	if !s1.Diagnostics.MalformedTail || s1.Diagnostics.MalformedLineCount != 1 {
+		t.Fatalf("torn diagnostics = %+v, want MalformedTail=true MalformedLineCount=1", s1.Diagnostics)
+	}
+
+	// Finish flushing the line.
+	appendLine(t, path, l2Full[split:])
+
+	s2, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("ReadFile after flush: %v", err)
+	}
+	if len(s2.Messages) != 2 || s2.Messages[1].UUID != "m2" {
+		t.Fatalf("flushed read len = %d, want 2", len(s2.Messages))
+	}
+	if s2.Diagnostics.MalformedTail || s2.Diagnostics.MalformedLineCount != 0 {
+		t.Fatalf("flushed diagnostics = %+v, want clean", s2.Diagnostics)
+	}
+	st := snapshotTranscriptCacheStatsForTest()
+	if st.FullReads != 1 || st.IncrementalReads != 1 {
+		t.Fatalf("stats = %+v, want full=1 inc=1", st)
+	}
+}
+
+func TestTranscriptCacheInvalidatesOnTruncate(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-trunc.jsonl")
+
+	l1 := makeMsgLine("m1", "", "user", "one", "2026-06-01T10:00:00Z")
+	l2 := makeMsgLine("m2", "m1", "assistant", "two", "2026-06-01T10:00:01Z")
+	l3 := makeMsgLine("m3", "m2", "user", "three", "2026-06-01T10:00:02Z")
+	if err := os.WriteFile(path, []byte(l1+l2+l3), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	s1, err := ReadFile(path, 0)
+	if err != nil || len(s1.Messages) != 3 {
+		t.Fatalf("initial read: len=%d err=%v", len(s1.Messages), err)
+	}
+
+	// Truncate back to just l1.
+	if err := os.WriteFile(path, []byte(l1), 0o600); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	s2, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("read after truncate: %v", err)
+	}
+	if len(s2.Messages) != 1 || s2.Messages[0].UUID != "m1" {
+		t.Fatalf("after truncate len = %d, want 1", len(s2.Messages))
+	}
+	st := snapshotTranscriptCacheStatsForTest()
+	if st.FullReads != 2 {
+		t.Fatalf("after truncate FullReads = %d, want 2", st.FullReads)
+	}
+}
+
+func TestTranscriptCacheInvalidatesOnAtomicRotate(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-rotate.jsonl")
+
+	l1 := makeMsgLine("m1", "", "user", "old session content", "2026-06-01T10:00:00Z")
+	if err := os.WriteFile(path, []byte(l1), 0o600); err != nil {
+		t.Fatalf("write old: %v", err)
+	}
+	s1, err := ReadFile(path, 0)
+	if err != nil || len(s1.Messages) != 1 || s1.Messages[0].UUID != "m1" {
+		t.Fatalf("initial read failed: %+v err=%v", s1, err)
+	}
+
+	// Replace atomically with a new inode whose size is larger than the old file.
+	tmp := filepath.Join(dir, "session-rotate.jsonl.new")
+	n1 := makeMsgLine("n1", "", "user", "rotated session line one", "2026-06-01T11:00:00Z")
+	n2 := makeMsgLine("n2", "n1", "assistant", "rotated session line two", "2026-06-01T11:00:01Z")
+	if err := os.WriteFile(tmp, []byte(n1+n2), 0o600); err != nil {
+		t.Fatalf("write tmp: %v", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+
+	s2, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("read after rotate: %v", err)
+	}
+	if len(s2.Messages) != 2 || s2.Messages[0].UUID != "n1" || s2.Messages[1].UUID != "n2" {
+		t.Fatalf("after rotate messages = %d first=%q, want n1..n2", len(s2.Messages), s2.Messages[0].UUID)
+	}
+	st := snapshotTranscriptCacheStatsForTest()
+	if st.FullReads != 2 || st.IncrementalReads != 0 {
+		t.Fatalf("after rotate stats = %+v, want full=2 inc=0", st)
+	}
+}
+
+func TestTranscriptCacheInvalidatesOnSameSizeRewrite(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-rewrite.jsonl")
+
+	l1 := makeMsgLine("m1", "", "user", "aaaa", "2026-06-01T10:00:00Z")
+	if err := os.WriteFile(path, []byte(l1), 0o600); err != nil {
+		t.Fatalf("write initial: %v", err)
+	}
+	fixedTime := time.Date(2026, 6, 1, 10, 0, 5, 0, time.UTC)
+	if err := os.Chtimes(path, fixedTime, fixedTime); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+
+	s1, err := ReadFile(path, 0)
+	if err != nil || len(s1.Messages) != 1 || s1.Messages[0].TextContent() != "aaaa" {
+		t.Fatalf("initial read mismatch: err=%v", err)
+	}
+
+	// Overwrite in place with identical size AND identical mtime but different bytes.
+	l2 := makeMsgLine("m1", "", "user", "zzzz", "2026-06-01T10:00:00Z")
+	if len(l2) != len(l1) {
+		t.Fatalf("test setup: len(l1)=%d != len(l2)=%d", len(l1), len(l2))
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open in-place: %v", err)
+	}
+	if _, err := f.WriteAt([]byte(l2), 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("writeAt: %v", err)
+	}
+	_ = f.Close()
+	if err := os.Chtimes(path, fixedTime, fixedTime); err != nil {
+		t.Fatalf("restore chtimes: %v", err)
+	}
+
+	s2, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("read after same-size rewrite: %v", err)
+	}
+	if len(s2.Messages) != 1 || s2.Messages[0].TextContent() != "zzzz" {
+		t.Fatalf("same-size rewrite returned stale content %q, want zzzz", s2.Messages[0].TextContent())
+	}
+}
+
+func TestTranscriptCacheForkAndCompactBoundaryFallback(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-fork.jsonl")
+
+	l1 := makeMsgLine("m1", "", "user", "root", "2026-06-01T10:00:00Z")
+	l2 := makeMsgLine("m2", "m1", "assistant", "branch A", "2026-06-01T10:00:01Z")
+	if err := os.WriteFile(path, []byte(l1+l2), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := ReadFile(path, 0); err != nil {
+		t.Fatalf("initial read: %v", err)
+	}
+
+	// Append a sibling fork from m1 with newer timestamp, then a compact boundary.
+	l3 := makeMsgLine("m3", "m1", "assistant", "branch B", "2026-06-01T10:00:05Z")
+	cb := `{"uuid":"cb1","parentUuid":"","logicalParentUuid":"m3","type":"system","subtype":"compact_boundary","message":{"role":"system","content":"Compacted"},"timestamp":"2026-06-01T10:00:06Z"}` + "\n"
+	l4 := makeMsgLine("m4", "cb1", "user", "after compact", "2026-06-01T10:00:07Z")
+	appendLine(t, path, l3+cb+l4)
+
+	cachedSess, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("cached ReadFile after fork: %v", err)
+	}
+
+	// Compare against a clean cold read.
+	resetTranscriptCacheForTest()
+	freshSess, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("fresh ReadFile: %v", err)
+	}
+	if !cachedSess.HasBranches || cachedSess.HasBranches != freshSess.HasBranches {
+		t.Fatalf("HasBranches cached=%v fresh=%v, want true", cachedSess.HasBranches, freshSess.HasBranches)
+	}
+	if len(cachedSess.Messages) != len(freshSess.Messages) {
+		t.Fatalf("len cached=%d fresh=%d", len(cachedSess.Messages), len(freshSess.Messages))
+	}
+	for i := range freshSess.Messages {
+		if cachedSess.Messages[i].UUID != freshSess.Messages[i].UUID {
+			t.Fatalf("msg[%d] cached=%q fresh=%q", i, cachedSess.Messages[i].UUID, freshSess.Messages[i].UUID)
+		}
+	}
+}
+
+func TestTranscriptCacheMutationIsolation(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-iso.jsonl")
+
+	l1 := `{"uuid":"m1","parentUuid":"","type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"Bash"}]},"timestamp":"2026-06-01T10:00:00Z"}` + "\n"
+	if err := os.WriteFile(path, []byte(l1), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	s1, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	if len(s1.Messages) != 1 || !s1.OrphanedToolUseIDs["tool-1"] {
+		t.Fatalf("unexpected first session: len=%d orphaned=%v", len(s1.Messages), s1.OrphanedToolUseIDs)
+	}
+
+	// Mutate caller's slice and map.
+	s1.Messages[0] = nil
+	delete(s1.OrphanedToolUseIDs, "tool-1")
+	s1.OrphanedToolUseIDs["bogus"] = true
+
+	s2, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	if len(s2.Messages) != 1 || s2.Messages[0] == nil || s2.Messages[0].UUID != "m1" {
+		t.Fatalf("cached messages corrupted by caller mutation")
+	}
+	if !s2.OrphanedToolUseIDs["tool-1"] || s2.OrphanedToolUseIDs["bogus"] {
+		t.Fatalf("cached OrphanedToolUseIDs corrupted: %v", s2.OrphanedToolUseIDs)
+	}
+}
+
+func TestTranscriptCacheSmallFileGrowth(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-small.jsonl")
+
+	// Start with a file strictly smaller than sampleBytes (64 bytes).
+	tiny := `{"uuid":"u1","type":"user"}` + "\n"
+	if len(tiny) >= sampleBytes {
+		t.Fatalf("expected tiny line < %d bytes, got %d", sampleBytes, len(tiny))
+	}
+	if err := os.WriteFile(path, []byte(tiny), 0o600); err != nil {
+		t.Fatalf("write tiny: %v", err)
+	}
+	if _, err := ReadFile(path, 0); err != nil {
+		t.Fatalf("read tiny: %v", err)
+	}
+
+	// Grow past 64 bytes via incremental append.
+	appendLine(t, path, makeMsgLine("u2", "u1", "assistant", "now well past sixty-four bytes of transcript", "2026-06-01T10:00:01Z"))
+	s2, err := ReadFile(path, 0)
+	if err != nil || len(s2.Messages) != 2 {
+		t.Fatalf("read after grow: len=%d err=%v", len(s2.Messages), err)
+	}
+
+	// Unchanged read after growing past 64 bytes MUST hit cache.
+	stBefore := snapshotTranscriptCacheStatsForTest()
+	s3, err := ReadFile(path, 0)
+	if err != nil || len(s3.Messages) != 2 {
+		t.Fatalf("read unchanged after grow: len=%d err=%v", len(s3.Messages), err)
+	}
+	stAfter := snapshotTranscriptCacheStatsForTest()
+	if stAfter.Hits != stBefore.Hits+1 {
+		t.Fatalf("expected cache hit after small-file growth, stats before=%+v after=%+v", stBefore, stAfter)
+	}
+}
+
+func TestTranscriptCacheLRUEviction(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+
+	total := transcriptCacheMaxEntries + 4
+	for i := 0; i < total; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("session-%02d.jsonl", i))
+		line := makeMsgLine("m1", "", "user", fmt.Sprintf("msg %d", i), "2026-06-01T10:00:00Z")
+		if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		if _, err := ReadFile(p, 0); err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+	}
+
+	defaultTranscriptCache.mu.Lock()
+	slotCount := len(defaultTranscriptCache.slots)
+	defaultTranscriptCache.mu.Unlock()
+	if slotCount > transcriptCacheMaxEntries {
+		t.Fatalf("cache slots = %d, exceeds max %d", slotCount, transcriptCacheMaxEntries)
+	}
+}
+
+func TestTranscriptCacheConcurrentReadsAndAppends(t *testing.T) {
+	resetTranscriptCacheForTest()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-race.jsonl")
+
+	l1 := makeMsgLine("m0", "", "user", "seed", "2026-06-01T10:00:00Z")
+	if err := os.WriteFile(path, []byte(l1), 0o600); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+
+	// Writer appends 20 messages sequentially.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		parent := "m0"
+		for i := 1; i <= 20; i++ {
+			id := fmt.Sprintf("m%d", i)
+			ts := time.Date(2026, 6, 1, 10, 0, i, 0, time.UTC).Format(time.RFC3339)
+			line := makeMsgLine(id, parent, "assistant", fmt.Sprintf("turn %d", i), ts)
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			_, wErr := f.WriteString(line)
+			_ = f.Close()
+			if wErr != nil {
+				errCh <- wErr
+				return
+			}
+			parent = id
+		}
+	}()
+
+	// Concurrent readers exercise ReadFile and ReadFileRaw simultaneously.
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(raw bool) {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				var err error
+				if raw {
+					_, err = ReadFileRaw(path, 0)
+				} else {
+					_, err = ReadFile(path, 1)
+				}
+				if err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(r%2 == 0)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent error: %v", err)
+	}
+
+	final, err := ReadFile(path, 0)
+	if err != nil {
+		t.Fatalf("final read: %v", err)
+	}
+	if len(final.Messages) != 21 {
+		t.Fatalf("final len = %d, want 21", len(final.Messages))
+	}
+}
