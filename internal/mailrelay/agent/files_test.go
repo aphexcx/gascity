@@ -917,3 +917,86 @@ func TestAGlobCharacterInTheStateFolderReachesNoSibling(t *testing.T) {
 		t.Fatalf("the sibling's unfinished folder was removed: %v", err)
 	}
 }
+
+// sealedCopies returns the sealed copies of the mails a city set aside.
+func sealedCopies(t *testing.T, alpha *cityFixture) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(alpha.settings.StateDir, "set-aside"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+// A mail whose files cannot be saved does not stop the mail after it: it is
+// held and, at the hold limit, set aside with its sealed copy kept, and the
+// plain mail after it is filed. The set-aside retry tries the save again,
+// and files the mail with its file once the save can be made (G2's
+// sequence).
+func TestAMailWhoseFilesCannotBeSavedIsSetAside(t *testing.T) {
+	hub, alpha := pair(t)
+	if err := os.MkdirAll(alpha.settings.StateDir, privateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	// A plain file where the files folder belongs: no file can be saved.
+	blocker := putFile(t, alpha.settings.StateDir, filesDir, []byte("not a folder"))
+	rel := newScriptedRelay()
+	clock := newTestClock()
+	city := newCityAPI(t, "alpha", "reader")
+	carried := attach("kept.txt", []byte("kept file sentinel"))
+	withFile := mailTo("reader")
+	withFile.Body = carryFiles(withFile.Body, "M1", []attachment{carried})
+	rel.add(1, seal(t, hub, alpha, "M1", clock.Now(), withFile))
+	rel.add(2, seal(t, hub, alpha, "M2", clock.Now(), mailTo("reader")))
+	run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), city.transport())))
+	rel.recorder.await(t, "the place to pass both mails", func() bool {
+		return slices.Contains(rel.recorder.reads(), 2) || clock.elapsed() > 6*time.Minute
+	})
+	run.stop(t)
+	if inbox := city.inbox("reader"); len(inbox) != 1 || inbox[0].Body != bodySentinel {
+		t.Fatalf("filed %d mails, want only the plain mail; %d state-failed lines", len(inbox), len(alpha.log.lines("state-failed ")))
+	}
+	aside := alpha.log.lines("set-aside ")
+	if len(aside) != 1 || !strings.Contains(aside[0], `id="M1"`) || !strings.Contains(aside[0], "reason=files-not-saved") {
+		t.Fatalf("set-aside log: %q", aside)
+	}
+	if sealed := sealedCopies(t, alpha); len(sealed) != 1 {
+		t.Fatalf("sealed copies kept: %q", sealed)
+	}
+
+	// The set-aside retry tries the save again; while it still cannot be
+	// made, the sealed copy stays.
+	again := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), city.transport())))
+	alpha.log.await(t, "set-aside-retry-failed ")
+	again.stop(t)
+	if sealed := sealedCopies(t, alpha); len(sealed) != 1 || len(city.inbox("reader")) != 1 {
+		t.Fatalf("after a failed retry: sealed copies %q, %d mails filed", sealed, len(city.inbox("reader")))
+	}
+
+	// Once the files can be saved, the late filing saves and names them.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	last := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), city.transport())))
+	alpha.log.await(t, "filed-late ")
+	last.stop(t)
+	var named []savedFile
+	for _, m := range city.inbox("reader") {
+		named = append(named, savedFiles(t, m.Body)...)
+	}
+	if len(named) != 1 || named[0].sha256 != sha256Hex(carried.data) {
+		t.Fatalf("the late filing names %+v", named)
+	}
+	if data, err := os.ReadFile(named[0].path); err != nil || !bytes.Equal(data, carried.data) {
+		t.Fatalf("%s holds %q, %v", named[0].path, data, err)
+	}
+	if sealed := sealedCopies(t, alpha); len(sealed) != 0 {
+		t.Fatalf("the sealed copy stayed after the late filing: %q", sealed)
+	}
+}

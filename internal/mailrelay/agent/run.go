@@ -468,7 +468,7 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	}
 	m, fresh, err := r.unpack(dl.Number, label, m)
 	if err != nil {
-		return false, err
+		return r.holdUnsaved(ctx, dl, label, now, err)
 	}
 	fileCtx := ctx
 	if h := r.in.hold; h.matches(dl) {
@@ -522,6 +522,22 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	}
 	r.log.printf("file-failed number=%d id=%q from=%s %s", dl.Number, label.ID, label.From, res.detail)
 	r.status.degrade("city API: mail not filed (" + res.detail + ")")
+	return false, nil
+}
+
+// holdUnsaved holds a mail whose files could not be saved, as a refusal of
+// one mail by the city is held, so the mails after it are not stopped: at
+// the hold limit the mail is set aside with its sealed copy, and the
+// set-aside retry tries the save again.
+func (r *receiver) holdUnsaved(ctx context.Context, dl relay.Delivery, label envelope.Label, now time.Time, saveErr error) (bool, error) {
+	r.log.printf("files-failed number=%d id=%q from=%s error=%q", dl.Number, label.ID, label.From, saveErr.Error())
+	if err := r.in.startHold(dl, now, holdFilesNotSaved); err != nil {
+		return false, err
+	}
+	if h := r.in.hold; h.matches(dl) && ctx.Err() == nil && !r.d.Now().Before(h.Since.Add(holdLimit)) {
+		return r.setAside(dl, label)
+	}
+	r.status.degrade("files: " + saveErr.Error())
 	return false, nil
 }
 

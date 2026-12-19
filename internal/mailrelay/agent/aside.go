@@ -17,6 +17,10 @@ import (
 
 const holdLimit = 5 * time.Minute
 
+// holdFilesNotSaved is the hold reason of a mail whose files could not be
+// saved.
+const holdFilesNotSaved = "files-not-saved"
+
 // A restart during a refusal must not give the same mail another five minutes.
 type filingHold struct {
 	Number int64             `json:"number"`
