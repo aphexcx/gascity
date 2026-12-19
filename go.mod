@@ -263,4 +263,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace github.com/steveyegge/beads => github.com/aphexcx/beads v0.59.1-0.20261216110308-1d8f5523dfdf
+replace github.com/steveyegge/beads => github.com/aphexcx/beads v0.59.1-0.20261219144507-4b7a02d019de

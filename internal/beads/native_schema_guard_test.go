@@ -23,7 +23,7 @@ import (
 // compares against the pinned version) at the pinned cursors.
 func forkScopeChecker(scope, bdLine string, main, ignored int) contract.PreflightChecker {
 	checker := factoryPreflightChecker(scope, factoryPreflightDoltMetadata(), contract.PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.4.0"})
-	checker.BeadsLibraryVersion = "v0.59.1-0.20261216110308-1d8f5523dfdf"
+	checker.BeadsLibraryVersion = "v0.59.1-0.20261219144507-4b7a02d019de"
 	checker.BeadsLibraryReplaced = true
 	checker.PinnedBeadsLibraryVersion = PinnedLibraryVersion
 	checker.BDVersion = func() (string, error) { return bdLine, nil }
@@ -135,7 +135,7 @@ func TestOpenStoreReadsTheLibrarysSchemaRefusalsAsTheExpectedFallback(t *testing
 			result, err := OpenStoreAtForCity(context.Background(), StoreOpenOptions{
 				ScopeRoot:        scope,
 				Provider:         "bd",
-				PreflightChecker: forkScopeChecker(scope, "bd version 1.4.0 (1d8f5523d: 1d8f5523dfdf)", 78, 34),
+				PreflightChecker: forkScopeChecker(scope, "bd version 1.4.0 (4b7a02d01: 4b7a02d019de)", 78, 34),
 				OpenBdStore:      func() (Store, error) { return bd, nil },
 				OpenNativeStore:  func() (Store, error) { return nil, tc.err },
 			})
