@@ -1140,10 +1140,10 @@ func backupCopyFor(s scopeSchemaState) (dir, name, note string) {
 // its pin: every scope of one probe ran the city's bd (BDBinary).
 //
 // restore is every store to restore: the pending ones the guidance lists and
-// those bd 1.4 already migrated (migrated), which bd 1.3.x refuses as well, so
-// a half-migrated city restores them too; step 1 stops the Dolt server bd runs
-// for each, and step 3 names the migrated ones gc found. A store gc could not
-// read is in neither list, so step 3 also says it in words.
+// those bd 1.4 already migrated (migrated), on which bd 1.3.x must not be used
+// either, so a half-migrated city restores them too; step 1 stops the Dolt
+// server bd runs for each, and step 3 names the migrated ones gc found. A
+// store gc could not read is in neither list, so step 3 also says it in words.
 func writeWayBackToBD13(line guidanceLine, city string, restore, migrated []scopeSchemaState) {
 	install := "Install " + bdWayBackBuild + "."
 	if filepath.IsAbs(restore[0].BDBinary) {
@@ -1160,10 +1160,9 @@ func writeWayBackToBD13(line guidanceLine, city string, restore, migrated []scop
 	writeStopStep(line, city, restore, "restoring")
 	line("  2. %s", install)
 	line("  3. Restore every store listed from that backup, and every other store of this")
-	if len(migrated) == 0 {
-		line("     city that bd 1.4 has migrated: bd 1.3.x refuses those too.")
-	} else {
-		line("     city that bd 1.4 has migrated: bd 1.3.x refuses those too. gc found these:")
+	line("     city that bd 1.4 has migrated: bd 1.3.x must not be used on those either.")
+	if len(migrated) > 0 {
+		line("     gc found these:")
 		for _, s := range migrated {
 			line("       %s", scopeRow(s))
 		}

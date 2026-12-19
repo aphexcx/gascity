@@ -638,7 +638,8 @@ func TestStoreAheadOfUpstreamBD14NamesTheForkBuild(t *testing.T) {
 
 // The ahead text never claims bd 1.3.x refuses a migrated store (bd 1.3.x
 // can open a migrated proxied store); it tells the operator never to use it
-// and that the way back is the backup.
+// and that the way back is the backup. Step 3 of the way back to bd 1.3.x
+// says the same of the stores bd 1.4 migrated, whether or not gc found one.
 func TestStoreAheadGuidanceNeverPromisesARefusal(t *testing.T) {
 	text := migrationGuidanceText("/srv/city", "1.3.4", aheadCityProbe("/srv/city").Scopes)
 	if strings.Contains(text, "cannot use these stores") || strings.Contains(text, "refuses every read and write") {
@@ -646,6 +647,28 @@ func TestStoreAheadGuidanceNeverPromisesARefusal(t *testing.T) {
 	}
 	if !strings.Contains(text, "Do not use bd 1.3.4 on these stores") || !strings.Contains(text, "restore") {
 		t.Fatalf("guidance must forbid bd 1.3.x and point at the backup:\n%s", text)
+	}
+
+	pendingRig := scopeSchemaState{Kind: "rig", Name: "frontend", Root: "/srv/rigs/frontend", CityPath: "/srv/city", State: schemaPending, DBMain: 73, BinaryMain: 78, Remedy: remedyPlain, BDBinary: "bd"}
+	for _, tt := range []struct {
+		name   string
+		scopes []scopeSchemaState
+	}{
+		{"no migrated store found", []scopeSchemaState{pendingRig}},
+		{"a migrated store found", []scopeSchemaState{
+			{Kind: "city", Root: "/srv/city", CityPath: "/srv/city", State: schemaCurrent, BDBinary: "bd"},
+			pendingRig,
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, wayBack, ok := strings.Cut(migrationGuidanceText("/srv/city", "1.4.0", tt.scopes), "To stay on bd 1.3.x instead:")
+			if !ok {
+				t.Fatal("guidance has no way back to bd 1.3.x")
+			}
+			if strings.Contains(wayBack, "bd 1.3.x refuses") || !strings.Contains(wayBack, "has migrated: bd 1.3.x must not be used on those either.\n") {
+				t.Fatalf("way back must forbid bd 1.3.x on the stores bd 1.4 migrated, not promise a refusal:\n%s", wayBack)
+			}
+		})
 	}
 }
 
