@@ -66,6 +66,8 @@ func newWorkflowWakeScope(cityPath, storePath, workQuery string, cfg *config.Cit
 	}
 	scopeRoot := resolveStoreScopeRoot(cityPath, storePath)
 	var own []string
+	// A rig rooted at or above the city directory takes precedence over the
+	// city branch when choosing the configured prefix.
 	if rig, ok := workflowWakeRig(cfg, cityPath, scopeRoot); ok {
 		scopeRoot = resolveStoreScopeRoot(cityPath, rig.Path)
 		own = append(own, rig.EffectivePrefix())
