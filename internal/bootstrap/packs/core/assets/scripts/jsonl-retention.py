@@ -1,4 +1,5 @@
 """Bound the private, writer-owned local Git archive. Never force a push."""
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -60,7 +61,7 @@ def retain(apply):
         commits.append((oid, tree, subject, match))
     newest, previous = commits[:2]
     scopes = snapshot(newest[1])
-    if scopes != snapshot(previous[1]) or any(int(c[3][2]) != len(scopes) for c in commits[:2]):
+    if scopes != snapshot(previous[1]) or any(int(c[3][2]) != len(scopes) for c in commits):
         return
     # Exclude the two retained trees, including shared blobs. Packed disk
     # sizes are estimates. Normal Git GC retains its concurrent-writer grace.
@@ -72,7 +73,8 @@ def retain(apply):
         git("fsck", "--no-reflogs", "--no-dangling")
         parent = git("commit-tree", previous[1], "-m", previous[2])
         tip = git("commit-tree", newest[1], "-p", parent, "-m", newest[2])
-        if git("rev-parse", tip + "^{tree}") != newest[1] or git("remote"):
+        if (git("rev-parse", tip + "^{tree}") != newest[1]
+                or git("rev-parse", tip + "^^{tree}") != previous[1] or git("remote")):
             raise ValueError
         # One compare-and-swap. Never reset the worktree or delete objects
         # ourselves. A failure before this point leaves HEAD untouched.
@@ -89,6 +91,17 @@ def retain(apply):
 
 if __name__ == "__main__":
     try:
-        retain(sys.argv[1:] == ["--apply"])
+        apply = sys.argv[1:] == ["--apply"]
+        if apply:
+            # Only the writer may apply. Require its inherited lock and
+            # receipt directory before even constructing replacement commits.
+            receipts = Path(os.environ.get("GC_RETENTION_RECEIPTS", ""))
+            if (os.environ.get("GC_RETENTION_APPLY") != "1" or not receipts.is_absolute()
+                    or receipts.is_symlink() or not receipts.is_dir()
+                    or Path.cwd().name != "jsonl-archive"
+                    or not os.path.samestat(os.fstat(8), Path.cwd().parent.stat())):
+                raise ValueError
+            fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        retain(apply)
     except (OSError, ValueError, subprocess.CalledProcessError):
         sys.exit("jsonl retention stopped: archive could not be verified")
