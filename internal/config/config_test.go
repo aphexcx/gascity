@@ -4418,6 +4418,45 @@ name = "mayor"
 	}
 }
 
+// --- MaxWakesPerTick tests ---
+
+// TestDaemonMaxWakesPerTickDefault pins the per-tick wake budget a city gets
+// when [daemon].max_wakes_per_tick is unset or non-positive, and keeps the
+// schema default in the field's jsonschema tag on the same value.
+func TestDaemonMaxWakesPerTickDefault(t *testing.T) {
+	const want = 12
+	if DefaultMaxWakesPerTick != want {
+		t.Errorf("DefaultMaxWakesPerTick = %d, want %d", DefaultMaxWakesPerTick, want)
+	}
+
+	for _, tc := range []struct {
+		name string
+		set  *int
+		want int
+	}{
+		{name: "unset", set: nil, want: want},
+		{name: "zero", set: ptrInt(0), want: want},
+		{name: "negative", set: ptrInt(-3), want: want},
+		{name: "explicit", set: ptrInt(7), want: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := DaemonConfig{MaxWakesPerTick: tc.set}
+			if got := d.MaxWakesPerTickOrDefault(); got != tc.want {
+				t.Errorf("MaxWakesPerTickOrDefault() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+
+	field, ok := reflect.TypeOf(DaemonConfig{}).FieldByName("MaxWakesPerTick")
+	if !ok {
+		t.Fatal("DaemonConfig.MaxWakesPerTick field not found")
+	}
+	wantTag := fmt.Sprintf("default=%d", want)
+	if tag := field.Tag.Get("jsonschema"); !strings.Contains(","+tag+",", ","+wantTag+",") {
+		t.Errorf("MaxWakesPerTick jsonschema tag = %q, want it to contain %q", tag, wantTag)
+	}
+}
+
 // --- ProbeConcurrency tests ---
 
 func TestDaemonProbeConcurrencyDefault(t *testing.T) {

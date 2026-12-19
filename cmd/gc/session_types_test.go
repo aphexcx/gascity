@@ -113,8 +113,8 @@ func TestReconcilerDefaults(t *testing.T) {
 	if stabilityThreshold != 30*time.Second {
 		t.Errorf("stabilityThreshold = %v, want 30s", stabilityThreshold)
 	}
-	if defaultMaxWakesPerTick != 5 {
-		t.Errorf("defaultMaxWakesPerTick = %d, want 5", defaultMaxWakesPerTick)
+	if defaultMaxWakesPerTick != 12 {
+		t.Errorf("defaultMaxWakesPerTick = %d, want 12", defaultMaxWakesPerTick)
 	}
 	if defaultTickBudget != 5*time.Second {
 		t.Errorf("defaultTickBudget = %v, want 5s", defaultTickBudget)
