@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/extmsg"
 )
 
 // writeCityTOMLForRoute writes a minimal city.toml into dir and returns dir.
@@ -60,8 +65,9 @@ func TestStandaloneControllerClient(t *testing.T) {
 // socket is down, and nil under the GC_NO_API escape hatch. The supervisor
 // fall-through for a managed city with no [api] port is scoped to the
 // supervisorFallthroughAPIClient callers — see
-// TestMaintenanceAPIClientRoutesToSupervisor and
-// TestCityStatusAPIClientRoutesToSupervisor. (gascity ga-tp7)
+// TestMaintenanceAPIClientRoutesToSupervisor,
+// TestCityStatusAPIClientRoutesToSupervisor and
+// TestExtMsgClientRoutesToSupervisor. (gascity ga-tp7)
 func TestAPIClientRouting(t *testing.T) {
 	sentinel := api.NewClient("http://supervisor.sentinel:1")
 
@@ -218,6 +224,164 @@ func TestCityStatusAPIClientRoutesToSupervisor(t *testing.T) {
 		}
 		if reason != "controller-down" {
 			t.Fatalf("cityStatusAPIClient reason = %q, want \"controller-down\"", reason)
+		}
+	})
+}
+
+// TestExtMsgClientRoutesToSupervisor covers the client the extmsg verbs
+// (bind, handoff, unbind, bindings) resolve. Conversation bindings have no
+// local fallback, so a supervisor-managed city (alive controller socket, no
+// standalone [api] port) must reach the supervisor's city-scoped API, where
+// plain apiClient returns nil and every verb used to refuse before sending
+// anything. GC_NO_API still refuses, and the refusal line names the reason;
+// a configured [api] port still routes to the standalone controller.
+func TestExtMsgClientRoutesToSupervisor(t *testing.T) {
+	sentinel := api.NewClient("http://supervisor.sentinel:1")
+	origAlive, origSup, origCity := apiRouteControllerAliveHook, apiRouteSupervisorClientHook, cityFlag
+	t.Cleanup(func() {
+		apiRouteControllerAliveHook, apiRouteSupervisorClientHook, cityFlag = origAlive, origSup, origCity
+	})
+
+	t.Run("alive-no-api-port-routes-to-supervisor", func(t *testing.T) {
+		t.Setenv("GC_NO_API", "")
+		apiRouteControllerAliveHook = func(string) int { return 4242 }
+		apiRouteSupervisorClientHook = func(string) *api.Client { return sentinel }
+		cityFlag = writeCityTOMLForRoute(t, t.TempDir(), "name = \"t\"\n")
+		var stderr bytes.Buffer
+		c, _, ok := extMsgClient("bindings", &stderr)
+		if !ok || c != sentinel {
+			t.Fatalf("extMsgClient = (%p, ok=%v), want supervisor sentinel %p; stderr=%q", c, ok, sentinel, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("extMsgClient stderr = %q, want empty", stderr.String())
+		}
+	})
+
+	t.Run("verbs-reach-supervisor-stand-in", func(t *testing.T) {
+		// A stand-in supervisor serving the city-scoped extmsg routes in
+		// process (inProcessMailClient's transport: no listener): the handoff
+		// and the bindings list must arrive there with their output unchanged.
+		var served []string
+		var handoff struct {
+			AgentName string `json:"agent_name"`
+			Replace   bool   `json:"replace"`
+		}
+		supervisor := inProcessMailClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			served = append(served, r.Method+" "+r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v0/city/beta/extmsg/bind":
+				var body struct {
+					Conversation extmsg.ConversationRef `json:"conversation"`
+					AgentName    string                 `json:"agent_name"`
+					Replace      bool                   `json:"replace"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decoding bind body: %v", err)
+				}
+				handoff.AgentName, handoff.Replace = body.AgentName, body.Replace
+				if err := json.NewEncoder(w).Encode(extmsg.SessionBindingRecord{
+					ID:                "bind-1",
+					Conversation:      body.Conversation,
+					AgentName:         body.AgentName,
+					Status:            extmsg.BindingActive,
+					BoundAt:           time.Now().UTC(),
+					BindingGeneration: 2,
+				}); err != nil {
+					t.Errorf("encoding bind reply: %v", err)
+				}
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/city/beta/extmsg/bindings":
+				if _, err := w.Write([]byte(`{"items":[],"total":0}`)); err != nil {
+					t.Errorf("writing bindings reply: %v", err)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+
+		t.Setenv("GC_NO_API", "")
+		apiRouteControllerAliveHook = func(string) int { return 4242 }
+		apiRouteSupervisorClientHook = func(string) *api.Client { return supervisor }
+		cityFlag = writeCityTOMLForRoute(t, t.TempDir(), "name = \"beta\"\n")
+		run := func(args ...string) string {
+			t.Helper()
+			var stdout, stderr bytes.Buffer
+			cmd := newExtMsgCmd(&stdout, &stderr)
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("gc extmsg %v: %v; stderr=%q", args, err, stderr.String())
+			}
+			return stdout.String()
+		}
+
+		out := run("handoff", "--provider", "slack", "--conversation-id", "room", "--scope-id", "beta", "--kind", "room", "--to", "helper")
+		if want := "handed off slack/room -> agent helper (binding bind-1, generation 2)\n"; out != want {
+			t.Fatalf("handoff stdout = %q, want %q", out, want)
+		}
+		if out := run("bindings", "--json"); out != "[]\n" {
+			t.Fatalf("bindings stdout = %q, want %q", out, "[]\n")
+		}
+
+		wantServed := []string{"POST /v0/city/beta/extmsg/bind", "GET /v0/city/beta/extmsg/bindings"}
+		if len(served) != len(wantServed) || served[0] != wantServed[0] || served[1] != wantServed[1] {
+			t.Fatalf("stand-in served %q, want %q", served, wantServed)
+		}
+		if handoff.AgentName != "helper" || !handoff.Replace {
+			t.Fatalf("handoff body = %+v, want agent helper with replace", handoff)
+		}
+	})
+
+	t.Run("escape-hatch-refuses-with-reason", func(t *testing.T) {
+		t.Setenv("GC_NO_API", "1")
+		supervisorCalls := 0
+		apiRouteControllerAliveHook = func(string) int { return 4242 }
+		apiRouteSupervisorClientHook = func(string) *api.Client {
+			supervisorCalls++
+			return sentinel
+		}
+		cityFlag = writeCityTOMLForRoute(t, t.TempDir(), "name = \"t\"\n")
+		var stderr bytes.Buffer
+		c, _, ok := extMsgClient("handoff", &stderr)
+		if ok || c != nil {
+			t.Fatalf("extMsgClient = (%p, ok=%v), want refusal under GC_NO_API", c, ok)
+		}
+		if supervisorCalls != 0 {
+			t.Fatalf("supervisor client resolved %d times under GC_NO_API, want 0", supervisorCalls)
+		}
+		want := "gc extmsg handoff: requires the city API server (no local fallback for conversation bindings; reason=escape-hatch)\n"
+		if stderr.String() != want {
+			t.Fatalf("refusal = %q, want %q", stderr.String(), want)
+		}
+	})
+
+	t.Run("nothing-running-refuses-with-reason", func(t *testing.T) {
+		t.Setenv("GC_NO_API", "")
+		apiRouteControllerAliveHook = func(string) int { return 0 }
+		apiRouteSupervisorClientHook = func(string) *api.Client { return nil }
+		cityFlag = writeCityTOMLForRoute(t, t.TempDir(), "name = \"t\"\n")
+		var stderr bytes.Buffer
+		c, _, ok := extMsgClient("bindings", &stderr)
+		if ok || c != nil {
+			t.Fatalf("extMsgClient = (%p, ok=%v), want refusal when nothing is running", c, ok)
+		}
+		want := "gc extmsg bindings: requires the city API server (no local fallback for conversation bindings; reason=controller-down)\n"
+		if stderr.String() != want {
+			t.Fatalf("refusal = %q, want %q", stderr.String(), want)
+		}
+	})
+
+	t.Run("api-port-routes-to-standalone", func(t *testing.T) {
+		t.Setenv("GC_NO_API", "")
+		apiRouteControllerAliveHook = func(string) int { return 4242 }
+		apiRouteSupervisorClientHook = func(string) *api.Client { return sentinel }
+		cityFlag = writeCityTOMLForRoute(t, t.TempDir(), "name = \"t\"\n[api]\nport = 8080\n")
+		var stderr bytes.Buffer
+		c, _, ok := extMsgClient("bind", &stderr)
+		if !ok || c == nil {
+			t.Fatalf("extMsgClient = (%p, ok=%v), want standalone client; stderr=%q", c, ok, stderr.String())
+		}
+		if c == sentinel {
+			t.Fatalf("extMsgClient returned supervisor sentinel, want standalone client (no regression)")
 		}
 	})
 }

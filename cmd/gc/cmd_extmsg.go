@@ -101,16 +101,19 @@ func (f *extMsgConversationFlags) conversationRefIfSet(cityPath string) (*extmsg
 }
 
 // extMsgClient resolves the city and returns its API client, failing with
-// a uniform message when the API is unavailable.
+// a uniform message, naming the reason, when the API is unavailable. The
+// verbs have no local fallback, so the client comes from
+// supervisorFallthroughAPIClient: a supervisor-managed city with no
+// standalone [api] port reaches the supervisor's city-scoped API.
 func extMsgClient(verb string, stderr io.Writer) (*api.Client, string, bool) {
 	cityPath, err := resolveCity()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc extmsg %s: %v\n", verb, err) //nolint:errcheck // best-effort stderr
 		return nil, "", false
 	}
-	c := apiClient(cityPath)
+	c, reason := supervisorFallthroughAPIClient(cityPath)
 	if c == nil {
-		fmt.Fprintf(stderr, "gc extmsg %s: requires the city API server (no local fallback for conversation bindings)\n", verb) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc extmsg %s: requires the city API server (no local fallback for conversation bindings; reason=%s)\n", verb, reason) //nolint:errcheck // best-effort stderr
 		return nil, "", false
 	}
 	return c, cityPath, true
