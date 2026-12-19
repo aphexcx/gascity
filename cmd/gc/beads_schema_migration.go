@@ -232,8 +232,7 @@ func isStoreAheadOfBD13Refusal(text string) bool {
 	if r.OpenedByNewerBD {
 		return true
 	}
-	bd13Main, _ := beads.PinnedSchemaCursors()
-	return r.BinaryVersion <= bd13Main && r.DBVersion > bd13Main
+	return r.BinaryVersion <= bd13SchemaMain && r.DBVersion > bd13SchemaMain
 }
 
 // scopeSchemaState is one scope's probe result.
@@ -575,6 +574,13 @@ const bd14SchemaMain = 78
 // v66 only, older than any store of this fork.
 const bdWayBackBuild = "bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73)"
 
+// bd13SchemaMain is the newest main schema cursor a supported bd 1.3.x knows:
+// the beads fork's 1.3.1 line is at v73 (upstream's 1.3.x stops at v66). A
+// store past it was migrated by a bd 1.4. It is not the linked library's
+// cursor (beads.PinnedSchemaCursors), which is past every bd 1.3.x once gc
+// links the 1.4 series.
+const bd13SchemaMain = 73
+
 // schemaProbeCursorRead reads a scope's schema cursor through gc's normal bd
 // runner, bound to ctx: `bd sql --csv` with one SELECT, which bd runs as a
 // read. The probe
@@ -744,16 +750,15 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 		if readErr == nil {
 			st.State = schemaCurrent
 			if cursorRead {
-				bd13Main, _ := beads.PinnedSchemaCursors()
 				cursor, ok := parseSchemaCursorCSV(out)
 				switch {
 				case !ok:
 					st.State = schemaUnverified
 					st.Detail = schemaProbeDetail("unreadable schema cursor: " + string(out))
-				case cursor > bd13Main:
+				case cursor > bd13SchemaMain:
 					st.State = schemaAhead
 					st.DBMain = cursor
-					st.BinaryMain = bd13Main
+					st.BinaryMain = bd13SchemaMain
 				}
 			}
 			res.Scopes[i] = st

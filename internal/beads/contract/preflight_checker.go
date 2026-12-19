@@ -93,7 +93,7 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 		c.checkIdentityMatch(scope, metadata),
 		c.checkVersionCompat(bdCtx, bdCtxErr),
 		bdSeries,
-		c.checkSchemaCompat(scope),
+		c.admissionSchemaCompat(scope),
 		c.checkContractShape(metadata),
 	}
 	verdict := preflightVerdictForChecks(checks)

@@ -486,7 +486,9 @@ func TestOpenEngineSelectsCredentialBridgeOnlyForExactHostedBinding(t *testing.T
 				t.Fatalf("resolving workspace: %v", err)
 			}
 			provisionWorkspaceConfig(t, root)
-			if err := os.WriteFile(workspaceConfigPath(root), []byte(`{"backend":"selector-test"}`), 0o600); err != nil {
+			// A server-mode workspace with no fixed server user: the one
+			// configuration a hosted gateway binding is admitted with.
+			if err := os.WriteFile(workspaceConfigPath(root), []byte(`{"backend":"dolt","dolt_mode":"server"}`), 0o600); err != nil {
 				t.Fatalf("writing workspace selector fixture: %v", err)
 			}
 			classes, err := workspaceClasses()
@@ -520,6 +522,11 @@ func TestOpenEngineSelectsCredentialBridgeOnlyForExactHostedBinding(t *testing.T
 			}
 			if errors.Is(openErr, selectorErr) {
 				t.Fatalf("non-hosted selector reached the credential bridge: %v", openErr)
+			}
+			// With no gateway credential the linked library would migrate a
+			// workspace behind it, so this build refuses it before any open.
+			if !errors.Is(openErr, ErrWorkspaceBackendRefused) {
+				t.Fatalf("non-hosted selector open = %v, want %v", openErr, ErrWorkspaceBackendRefused)
 			}
 		})
 	}
