@@ -11,40 +11,30 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-// ReadCursorsOverConn is the exported half of the probe's cursor read, with the
-// probe's queries and existence-probe ordering, over a connection the caller
-// owns.
-func TestReadCursorsOverConnReadsBothLanes(t *testing.T) {
-	fake := &fakeProbeConnector{cursors: map[string]int64{mainCursorQuery: 74, ignoredCursorQuery: 31}}
-	db := sql.OpenDB(fake)
-	defer db.Close() //nolint:errcheck // test handle
-	conn, err := db.Conn(context.Background())
+// The probe's session reads both cursors without an information_schema
+// existence probe. Dolt answers information_schema.tables by materializing the
+// whole catalog, so on a server holding many databases each probe paid that
+// scan twice; the session's connection is private and closed before the probe
+// returns, so nothing is left for a failed read to poison.
+func TestProbeSessionSendsNoInformationSchemaStatement(t *testing.T) {
+	fake := &fakeProbeConnector{
+		both:    []int64{66, 26},
+		cursors: map[string]int64{mainCursorQuery: 66, ignoredCursorQuery: 26},
+	}
+	cursors, err := readCursorsOver(context.Background(), fake)
 	if err != nil {
-		t.Fatalf("db.Conn: %v", err)
+		t.Fatalf("readCursorsOver: %v", err)
 	}
-	defer conn.Close() //nolint:errcheck // test handle
-
-	cursors, err := ReadCursorsOverConn(context.Background(), conn)
-	if err != nil {
-		t.Fatalf("ReadCursorsOverConn: %v", err)
+	if cursors != (Cursors{Main: 66, Ignored: 26}) {
+		t.Fatalf("cursors = %v, want main=66 ignored=26", cursors)
 	}
-	if cursors != (Cursors{Main: 74, Ignored: 31}) {
-		t.Fatalf("cursors = %v, want main=74 ignored=31", cursors)
+	for _, statement := range fake.asked() {
+		if strings.Contains(strings.ToLower(statement), "information_schema") {
+			t.Fatalf("the probe session sent %q; statements = %q", statement, fake.asked())
+		}
 	}
-}
-
-func TestReadCursorsOverConnSurfacesReadErrors(t *testing.T) {
-	fake := &fakeProbeConnector{queryErr: errors.New("Error 1105: boom")}
-	db := sql.OpenDB(fake)
-	defer db.Close() //nolint:errcheck // test handle
-	conn, err := db.Conn(context.Background())
-	if err != nil {
-		t.Fatalf("db.Conn: %v", err)
-	}
-	defer conn.Close() //nolint:errcheck // test handle
-
-	if _, err := ReadCursorsOverConn(context.Background(), conn); err == nil {
-		t.Fatal("ReadCursorsOverConn reported success for a failing read")
+	if asked := fake.asked(); !reflect.DeepEqual(asked, []string{bothCursorsQuery}) {
+		t.Fatalf("statements = %q, want only the one-round-trip read", asked)
 	}
 }
 
