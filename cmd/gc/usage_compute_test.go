@@ -352,6 +352,11 @@ func kindCount(facts []usage.Fact, kind usage.Kind) int {
 // silently pass even if a tick re-recorded work the cursor should have skipped.
 func rawSinkModelFactCount(t *testing.T, path string) int {
 	t.Helper()
+	return rawSinkFactCount(t, path, usage.KindModel)
+}
+
+func rawSinkFactCount(t *testing.T, path string, kind usage.Kind) int {
+	t.Helper()
 	body, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0
@@ -368,7 +373,7 @@ func rawSinkModelFactCount(t *testing.T, path string) int {
 		if err := json.Unmarshal([]byte(line), &f); err != nil {
 			t.Fatalf("malformed usage fact %q: %v", line, err)
 		}
-		if f.Kind == usage.KindModel {
+		if f.Kind == kind {
 			n++
 		}
 	}
@@ -945,20 +950,18 @@ func TestEmitDueComputeFactsRetriesUnsettledModelSweep(t *testing.T) {
 	cr := &CityRuntime{cs: cs, cfg: cfg, sp: runtime.NewFake(), cityName: "demo", cityPath: cityPath, stderr: io.Discard}
 	info := session.Info{ID: b.ID, MetadataState: "asleep", AwakeStartedAt: start.Format(time.RFC3339)}
 
-	// Tick 1: the rollout is not on disk yet → the sweep misses (transient). The
-	// compute fact still records, but neither the compute marker nor the sweep
-	// marker is stamped, so the interval stays open for retry.
+	// The rollout has not flushed. Record compute and leave the interval open.
 	cr.emitDueComputeFacts(context.Background(), []session.Info{info}, false)
-	facts1, _, err := usage.ReadFacts(sinkPath)
-	if err != nil {
-		t.Fatalf("ReadFacts (tick 1): %v", err)
+	checkRows := func(stage string, wantModel int) {
+		t.Helper()
+		if got := rawSinkFactCount(t, sinkPath, usage.KindCompute); got != 1 {
+			t.Errorf("%s: got %d raw compute rows, want 1", stage, got)
+		}
+		if got := rawSinkModelFactCount(t, sinkPath); got != wantModel {
+			t.Errorf("%s: got %d raw model rows, want %d", stage, got, wantModel)
+		}
 	}
-	if kindCount(facts1, usage.KindCompute) != 1 {
-		t.Fatalf("tick 1 compute facts = %d, want 1 (compute is never delayed by a pending sweep)", kindCount(facts1, usage.KindCompute))
-	}
-	if kindCount(facts1, usage.KindModel) != 0 {
-		t.Fatalf("tick 1 model facts = %d, want 0 (rollout not flushed yet)", kindCount(facts1, usage.KindModel))
-	}
+	checkRows("initial miss", 0)
 	afterTick1, err := store.Get(b.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -970,46 +973,44 @@ func TestEmitDueComputeFactsRetriesUnsettledModelSweep(t *testing.T) {
 		t.Fatal("tick 1 must leave the sweep marker unset (the sweep did not settle)")
 	}
 
-	// The transcript is flushed to disk between ticks.
+	// A new controller must also skip the recorded compute row before the flush.
+	cr = &CityRuntime{cs: cs, cfg: cfg, sp: runtime.NewFake(), cityName: "demo", cityPath: cityPath, stderr: io.Discard}
+	cr.emitDueComputeFacts(context.Background(), []session.Info{info}, false)
+	checkRows("still pending", 0)
+
 	writeCodexRolloutForSweep(t, codexRoot, workDir, [][3]int{
 		{150, 100, 50},
 		{450, 200, 100},
 	})
 
-	// Tick 2: the interval is still a candidate → the sweep retries, discovers the
-	// rollout, and recovers the model facts. No duplicate compute fact.
+	// The retry discovers the rollout and recovers the model facts.
 	cr.emitDueComputeFacts(context.Background(), []session.Info{info}, false)
-	facts2, _, err := usage.ReadFacts(sinkPath)
-	if err != nil {
-		t.Fatalf("ReadFacts (tick 2): %v", err)
-	}
-	if got := kindCount(facts2, usage.KindCompute); got != 1 {
-		t.Fatalf("tick 2 compute facts = %d, want 1 (the re-recorded compute fact dedups by IdempotencyKey)", got)
-	}
-	if got := kindCount(facts2, usage.KindModel); got != 2 {
-		t.Fatalf("tick 2 model facts = %d, want 2 (recovered on retry): %+v", got, facts2)
-	}
-	afterTick2, err := store.Get(b.ID)
+	checkRows("settled", 2)
+	afterFlush, err := store.Get(b.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	awake := start.Format(time.RFC3339)
-	if afterTick2.Metadata[usageComputeEmittedAtKey] != awake {
-		t.Fatalf("tick 2 must commit the interval (usage_compute_emitted_at=%q), got %q", awake, afterTick2.Metadata[usageComputeEmittedAtKey])
+	if afterFlush.Metadata[usageComputeEmittedAtKey] != awake {
+		t.Fatalf("retry must commit the interval (usage_compute_emitted_at=%q), got %q", awake, afterFlush.Metadata[usageComputeEmittedAtKey])
 	}
-	if afterTick2.Metadata[usageModelSweptAtKey] != awake {
-		t.Fatalf("tick 2 must stamp the sweep marker (%q), got %q", awake, afterTick2.Metadata[usageModelSweptAtKey])
+	if afterFlush.Metadata[usageModelSweptAtKey] != awake {
+		t.Fatalf("retry must stamp the sweep marker (%q), got %q", awake, afterFlush.Metadata[usageModelSweptAtKey])
 	}
 
-	// Tick 3: both markers set → no re-Get work, no new facts.
+	// Both markers set → no re-Get work, no new facts.
 	info.UsageComputeEmittedAt = awake // reflects the committed interval on the snapshot
 	cr.emitDueComputeFacts(context.Background(), []session.Info{info}, false)
-	facts3, _, err := usage.ReadFacts(sinkPath)
-	if err != nil {
-		t.Fatalf("ReadFacts (tick 3): %v", err)
+	checkRows("already committed", 2)
+
+	// The pending write from the previous interval cannot suppress a new one.
+	info.AwakeStartedAt = start.Add(time.Second).Format(time.RFC3339)
+	if err := store.SetMetadata(b.ID, "awake_started_at", info.AwakeStartedAt); err != nil {
+		t.Fatal(err)
 	}
-	if kindCount(facts3, usage.KindCompute) != 1 || kindCount(facts3, usage.KindModel) != 2 {
-		t.Fatalf("tick 3 changed counts: compute=%d model=%d, want 1/2", kindCount(facts3, usage.KindCompute), kindCount(facts3, usage.KindModel))
+	cr.emitDueComputeFacts(t.Context(), []session.Info{info}, false)
+	if got := rawSinkFactCount(t, sinkPath, usage.KindCompute); got != 2 {
+		t.Fatalf("got %d raw compute rows across two intervals, want 2", got)
 	}
 }
 

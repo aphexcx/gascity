@@ -257,6 +257,31 @@ func TestUsageLogRescanAfterConversationRotationWritesNoRow(t *testing.T) {
 	assertOneRowPerRequest(t, fx.sinkPath, 6)
 }
 
+func TestPromptOpKeyedClaudeFirstBurst(t *testing.T) {
+	for _, scenario := range []string{"fresh", "rotated"} {
+		t.Run(scenario, func(t *testing.T) {
+			fx := newOneRowFixture(t)
+			want := 3
+			if scenario == "rotated" {
+				writeWorkerTestJSONL(t, fx.transcript(fx.sessionKey(t)), []map[string]any{
+					usageEntryWithMessageID("old", "msg-old", 100, 10, 0, 0),
+				})
+				fx.promptOp(t)
+				fx.rotateConversation(t, "22222222-2222-4222-8222-222222222222")
+				want++
+			}
+			writeWorkerTestJSONL(t, fx.transcript(fx.sessionKey(t)), []map[string]any{
+				usageEntryWithMessageID("a", "msg-a", 100, 10, 0, 0),
+				usageEntryWithMessageID("b", "msg-b", 100, 20, 0, 0),
+				usageEntryWithMessageID("c", "msg-c", 100, 30, 0, 0),
+			})
+			fx.promptOp(t)
+			fx.live.pass(t)
+			assertOneRowPerRequest(t, fx.sinkPath, want)
+		})
+	}
+}
+
 // TestUsageLogResponseSplitAcrossContentBlocksWritesOneRow pins that one API
 // response, which Claude writes as one transcript entry per content block (all
 // sharing message.id), is one row — including when its blocks straddle a live
@@ -326,6 +351,11 @@ func TestDiscoverSweepTranscriptKeyedClaudeWaitsForItsOwnTranscript(t *testing.T
 	if settled {
 		t.Fatal("a keyed transcript that is not written yet must be an unsettled miss so the live lane retries")
 	}
+	emitted, settled, err := fx.factory.SweepSessionModelUsage(t.Context(), fx.id, b.Metadata, time.Now().UTC())
+	if err != nil || settled || emitted != 0 {
+		t.Errorf("terminal sweep before flush = (%d, %v, %v), want (0, false, nil)", emitted, settled, err)
+	}
+	assertOneRowPerRequest(t, fx.sinkPath, 0)
 
 	own := fx.transcript(b.Metadata["session_key"])
 	writeWorkerTestJSONL(t, own, []map[string]any{
@@ -335,6 +365,11 @@ func TestDiscoverSweepTranscriptKeyedClaudeWaitsForItsOwnTranscript(t *testing.T
 	if path != own || !settled {
 		t.Fatalf("DiscoverSweepTranscript = (%q, %v), want (%q, true) once the keyed transcript exists", path, settled, own)
 	}
+	emitted, settled, err = fx.factory.SweepSessionModelUsage(t.Context(), fx.id, b.Metadata, time.Now().UTC())
+	if err != nil || !settled || emitted != 1 {
+		t.Fatalf("terminal sweep after flush = (%d, %v, %v), want (1, true, nil)", emitted, settled, err)
+	}
+	assertOneRowPerRequest(t, fx.sinkPath, 1)
 }
 
 // TestPromptOpKeyedClaudeDoesNotBillAnotherConversation pins the prompt-op

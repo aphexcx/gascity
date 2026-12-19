@@ -13,11 +13,14 @@ import (
 	"github.com/gastownhall/gascity/internal/worker"
 )
 
-// usageComputeEmittedAtKey marks the awake interval (by its awake_started_at
-// value) whose compute Fact has already been recorded, so a later tick does
-// not re-emit it. A new awake interval has a new awake_started_at, so emission
-// across intervals is allowed.
+// usageComputeEmittedAtKey closes an awake interval to further snapshot Gets
+// once compute has been recorded and the model sweep has settled.
 const usageComputeEmittedAtKey = "usage_compute_emitted_at"
+
+// usageComputePendingAtKey remembers a successful compute write while the
+// model sweep still needs retries. Only the current awake_started_at matches,
+// so neither a later wake nor a controller restart needs an explicit reset.
+const usageComputePendingAtKey = "usage_compute_pending_at"
 
 // usageModelSweptAtKey marks the awake interval (by its awake_started_at value)
 // whose model-usage sweep has settled — recorded independently of the compute
@@ -77,13 +80,8 @@ func isLiveModelSweepState(state string) bool {
 // when the interval was already recorded. Sink and marker write failures are
 // reported through logf (when non-nil) rather than dropped silently.
 //
-// commit governs the interval-accounting side effects, decoupled from the fact
-// write so the model-usage sweep can retry across ticks: when commit is true the
-// usage_compute_emitted_at marker is stamped (closing the interval to further
-// Gets); when false the fact is still recorded but the interval stays open, so a
-// caller that has not yet settled the model sweep leaves the session a candidate
-// for the next tick. Re-recording the fact on a later tick is collapsed by
-// ComputeIdempotencyKey at read time.
+// commit closes the interval to further Gets. While the model sweep is
+// pending, remember the compute write separately so each retry can skip it.
 //
 // SessionID is stamped from bead.ID so compute facts carry the same session
 // bead join key as model facts.
@@ -109,6 +107,17 @@ func emitComputeFactForBead(ctx context.Context, sink usage.Sink, store beads.St
 	}
 	if strings.TrimSpace(meta[usageComputeEmittedAtKey]) == startRaw {
 		return false // already emitted this interval
+	}
+	mark := func(key string) {
+		if err := store.SetMetadata(bead.ID, key, startRaw); err != nil && logf != nil {
+			logf("usage: marking %s for session %s failed; may retry: %v", key, bead.ID, err)
+		}
+	}
+	if strings.TrimSpace(meta[usageComputePendingAtKey]) == startRaw {
+		if commit {
+			mark(usageComputeEmittedAtKey)
+		}
+		return false
 	}
 	startedAt, err := time.Parse(time.RFC3339, startRaw)
 	if err != nil {
@@ -158,19 +167,10 @@ func emitComputeFactForBead(ctx context.Context, sink usage.Sink, store beads.St
 		}
 		return false
 	}
-	if !commit {
-		// The fact is durably recorded, but the interval is intentionally left open
-		// (marker unset) so the model-usage sweep retries on a later tick. The
-		// re-recorded fact is collapsed by IdempotencyKey.
-		return true
-	}
-	// Single-key marker → atomic on every store impl.
-	if err := store.SetMetadata(bead.ID, usageComputeEmittedAtKey, startRaw); err != nil {
-		// The fact is durably recorded; a missed marker only risks a re-emit that
-		// IdempotencyKey collapses at read time. Still surface it.
-		if logf != nil {
-			logf("usage: marking compute fact emitted for session %s failed; may re-emit (deduped by idempotency key): %v", bead.ID, err)
-		}
+	if commit {
+		mark(usageComputeEmittedAtKey)
+	} else {
+		mark(usageComputePendingAtKey)
 	}
 	return true
 }
@@ -325,11 +325,8 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 				}
 			}
 		}
-		// Commit the interval (stamp usage_compute_emitted_at) only once the sweep
-		// has settled — an unsettled sweep leaves the interval a
-		// candidate so both lanes retry next tick. The compute fact itself is always
-		// recorded (idempotent), so wall-time accounting is never delayed by a pending
-		// sweep.
+		// Record compute immediately. Close the interval to future Gets only
+		// when the model sweep has also settled.
 		emitComputeFactForBead(ctx, sink, store, b, runtimeKind, cr.cityName, now, logf, sweepSettled)
 	}
 	for _, info := range sessions {
