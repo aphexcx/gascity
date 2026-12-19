@@ -25,6 +25,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/cacheexec"
 	"github.com/gastownhall/gascity/internal/federation"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/telemetry"
 )
 
@@ -156,7 +157,7 @@ func execCommandRunner(parent context.Context, env map[string]string, withoutAmb
 		cacheexec.GuardCachedExecCommand(ctx, cmd)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
-		out, err := cmd.Output()
+		out, err := processgroup.OutputCommand(ctx, cmd)
 
 		recordBDExecTelemetry(name, dir, args, start, out, stderr.String(), err)
 
@@ -732,7 +733,7 @@ func execPurge(dir string, env, args []string) ([]byte, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	err := cmd.Run()
+	err := processgroup.RunCommand(ctx, cmd)
 	traceExit := 0
 	if err != nil {
 		var exitErr *exec.ExitError

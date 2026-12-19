@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"golang.org/x/sync/singleflight"
 )
@@ -640,7 +641,7 @@ func fetchProcessSnapshot(ctx context.Context) (processSnapshot, error) {
 	if goruntime.GOOS == "darwin" {
 		return fetchDarwinProcessSnapshot(ctx)
 	}
-	out, err := exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...).Output()
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...))
 	if err != nil {
 		return processSnapshot{}, fmt.Errorf("fetching process snapshot: %w", err)
 	}
@@ -648,11 +649,11 @@ func fetchProcessSnapshot(ctx context.Context) (processSnapshot, error) {
 }
 
 func fetchDarwinProcessSnapshot(ctx context.Context) (processSnapshot, error) {
-	argsOut, err := exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...).Output()
+	argsOut, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...))
 	if err != nil {
 		return processSnapshot{}, fmt.Errorf("fetching Darwin process args snapshot: %w", err)
 	}
-	commOut, err := exec.CommandContext(ctx, "ps", darwinCommandSnapshotPSArgs()...).Output()
+	commOut, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", darwinCommandSnapshotPSArgs()...))
 	if err != nil {
 		return processSnapshot{}, fmt.Errorf("fetching Darwin process command snapshot: %w", err)
 	}

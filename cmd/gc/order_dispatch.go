@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -178,13 +177,13 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	var cleanupMu sync.Mutex
 	var cleanupErr error
 	var cleanupOnce sync.Once
-	startedPGID := 0
 	canceled := false
 	cleanupProcess := func() error {
 		cleanupOnce.Do(func() {
-			cleanupMu.Lock()
-			pgid := startedPGID
-			cleanupMu.Unlock()
+			pgid := 0
+			if cmd.Process != nil {
+				pgid = cmd.Process.Pid
+			}
 			err := cancelShellExecProcessGroup(cmd, pgid)
 			cleanupMu.Lock()
 			cleanupErr = err
@@ -203,17 +202,7 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	}
 	cmd.WaitDelay = shellExecPostCancelWaitDelay
 
-	if err := cmd.Start(); err != nil {
-		return output.Bytes(), err
-	}
-	cleanupMu.Lock()
-	startedPGID = cmd.Process.Pid
-	if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
-		startedPGID = pgid
-	}
-	cleanupMu.Unlock()
-
-	err := cmd.Wait()
+	err := processgroup.RunCommand(ctx, cmd)
 	cleanupMu.Lock()
 	wasCanceled := canceled
 	cleanupMu.Unlock()
