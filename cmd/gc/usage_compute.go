@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -235,6 +237,10 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 	if store == nil {
 		return
 	}
+	// A steady-state tick can inherit the controller's lifetime context.
+	// Bound the whole usage pass, preserving any earlier caller deadline.
+	ctx, cancel := context.WithTimeout(ctx, defaultTickBudget)
+	defer cancel()
 	runtimeKind := ""
 	if cr.cfg != nil {
 		runtimeKind = cr.cfg.Session.Provider
@@ -276,6 +282,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 	}
 	now := time.Now().UTC()
 	liveLane := !bootReconcile
+	cr.retireSweepMemos(ctx, sessions, store, now, modelSweepFactory, logf)
 	processSessionBead := func(b beads.Bead) {
 		if b.Metadata == nil {
 			return
@@ -326,8 +333,15 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		}
 		// Record compute immediately. Close the interval to future Gets only
 		// when the model sweep has also settled.
+		if ctx.Err() != nil {
+			return
+		}
 		recorded := emitComputeFactForBead(ctx, sink, store, b, runtimeKind, cr.cityName, now, logf, sweepSettled)
-		if sweepSettled || sweepErr != nil {
+		if sweepSettled {
+			cr.liveSweepMemos.Delete(b.ID)
+			return
+		}
+		if sweepErr != nil {
 			return
 		}
 		if !recorded && strings.TrimSpace(b.Metadata[usageComputePendingAtKey]) != awakeStart {
@@ -340,6 +354,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		if key != "" && family == "claude" {
 			memo := cr.liveSweepMemoFor(b.ID, awakeStart, key)
 			memo.terminalRetryAt = now.Add(liveModelSweepMinInterval)
+			memo.terminalMeta = maps.Clone(b.Metadata)
 			cr.storeLiveSweepMemo(b.ID, memo)
 		}
 	}
@@ -368,6 +383,52 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 	}
 }
 
+// retireSweepMemos drops departed sessions and gives a backed-off conversation
+// one last lookup before a replacement can overwrite its memo. A partial open
+// snapshot alone is insufficient evidence that a pending session closed.
+func (cr *CityRuntime) retireSweepMemos(ctx context.Context, sessions []session.Info, store beads.Store, now time.Time, factory func() *worker.Factory, logf func(string, ...any)) {
+	var open map[string]string
+	cr.liveSweepMemos.Range(func(key, value any) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if open == nil {
+			open = make(map[string]string, len(sessions))
+			for _, info := range sessions {
+				open[info.ID] = strings.TrimSpace(info.SessionKey)
+			}
+		}
+		id, _ := key.(string)
+		memo, _ := value.(liveSweepMemo)
+		current, present := open[id]
+		// The live lane validates its key against the fresh bead itself.
+		if present && (memo.terminalMeta == nil || current == memo.sessionKey) {
+			return true
+		}
+		if memo.terminalMeta != nil {
+			b, err := store.Get(id)
+			if err != nil && !errors.Is(err, beads.ErrNotFound) {
+				logf("usage: checking retired session %s failed: %v", id, err)
+				return true
+			}
+			if err == nil && b.Status != "closed" && strings.TrimSpace(b.Metadata["session_key"]) == memo.sessionKey {
+				return true
+			}
+			meta := maps.Clone(memo.terminalMeta)
+			if err := factory().SweepRetiredClaudeUsage(ctx, id, meta, now); err != nil {
+				if ctx.Err() != nil {
+					memo.terminalMeta = meta
+					cr.storeLiveSweepMemo(id, memo)
+					return false
+				}
+				logf("usage: final model-usage sweep for session %s failed: %v", id, err)
+			}
+		}
+		cr.liveSweepMemos.Delete(id)
+		return true
+	})
+}
+
 // liveSweepMemo holds one interval's live sweep state and terminal retry time for
 // the process lifetime because the worker factory is rebuilt every tick.
 //
@@ -381,6 +442,9 @@ type liveSweepMemo struct {
 	sessionKey string
 	// Separate from the live throttle so the first terminal sweep always runs.
 	terminalRetryAt time.Time
+	// Only unresolved terminal lookups need the original key, workdir, run
+	// attribution and cursor after a rotation or close.
+	terminalMeta map[string]string
 	// path is the resolved transcript, empty until discovery succeeds.
 	path string
 	// settledMiss records a DEFINITIVE discovery miss — there is nothing to find
@@ -445,6 +509,10 @@ func (cr *CityRuntime) sweepLiveSessionModelUsage(
 		return
 	}
 	if _, _, err := factory.SweepSessionModelUsageAtPath(ctx, b.ID, b.Metadata, memo.path, now); err != nil {
+		if ctx.Err() != nil {
+			memo.nextSweepAt = time.Time{}
+			cr.storeLiveSweepMemo(b.ID, memo)
+		}
 		logf("usage: live model-usage sweep for session %s failed; will retry: %v", b.ID, err)
 	}
 }
