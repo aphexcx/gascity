@@ -25,10 +25,11 @@ type agentBuildParams struct {
 
 	// Each key denotes a city-wide default probe. During a partial tick its
 	// value maps confirmed ticket IDs to their successfully read store refs.
-	cityPoolRigDemand map[string]map[string]string
-	poolRoutes        map[poolRoute]bool
-	poolHistory       poolSlotHistory
-	poolSlotAlerts    []poolSlotAlert
+	cityPoolRigDemand  map[string]map[string]string
+	poolRoutes         map[poolRoute]bool
+	poolHistory        poolSlotHistory
+	poolSlotAlerts     []poolSlotAlert
+	refusedPoolCreates refusedPoolCreates
 
 	city      *config.City
 	cityName  string

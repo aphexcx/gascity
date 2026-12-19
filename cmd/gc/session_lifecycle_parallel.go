@@ -384,6 +384,7 @@ type startExecutionOptions struct {
 	deferSessionClosesOnBoot  bool
 	readyAssignedFlags        []bool
 	poolStartDeferredTriggers workStartDeferrals
+	refusedPoolCreates        refusedPoolCreates
 	assignedWorkStoreRefs     []string
 	// cityPoolDemandTemplates is DesiredStateResult.cityPoolDemandTemplates for
 	// the snapshot this pass reconciles. Nil rules no pool's scaled wake.

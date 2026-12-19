@@ -2033,7 +2033,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				if cfg != nil {
 					startupTimeout = cfg.Session.StartupTimeoutDuration()
 				}
-				if pendingCreateLeaseExpiredForRollbackInfo(info, clk, startupTimeout) {
+				// A refused create has left the queue. It no longer needs the
+				// never-started grace period, but all rollback fences still apply.
+				refused := reconcileOpts.refusedPoolCreates.matches(info)
+				if refused || pendingCreateLeaseExpiredForRollbackInfo(info, clk, startupTimeout) {
 					template := normalizedSessionTemplateInfo(info, cfg)
 					if template == "" {
 						template = info.Template
@@ -2066,7 +2069,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// Fold the rollback's mirrored metadata onto the snapshot (Step 6d
 					// write-returns-Info; no Closed change — store-only close).
 					// Pre-pass-masked (STEP6-PREPASS-AUDIT group 2).
-					tick.apply(id, attemptRollbackPendingCreate(infoByID[id], template, name, "pending_create_lease_expired", "lease expired and no live runtime", clearClaim))
+					action, detail := "pending_create_lease_expired", "lease expired and no live runtime"
+					if refused {
+						action, detail = "pool_start_limit", "routed start limit reached and no live runtime"
+					}
+					tick.apply(id, attemptRollbackPendingCreate(infoByID[id], template, name, action, detail, clearClaim))
 					continue
 				}
 			}
