@@ -280,6 +280,7 @@ go_test(
         "client_waits_test.go",
         "component_versions_test.go",
         "convoy_event_stream_test.go",
+        "convoy_sql_schema_test.go",
         "convoy_sql_test.go",
         "cors_test.go",
         "cursor_token_test.go",
