@@ -399,13 +399,13 @@ func TestProbeCitySchemaStatesFollowsThePinnedBD(t *testing.T) {
 			for _, want := range []string{
 				"gc: bd 1.4.0 (the city's pinned " + p.pinBD + ") is installed, and these beads stores still use the bd 1.3 schema.\n",
 				"schema v66 -> v74   " + wantCommand + "\n",
-				"  2. Point the city's bd pin at bd 1.3.4.\n",
+				"  2. Point the city's bd pin at bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73).\n",
 			} {
 				if !strings.Contains(text, want) {
 					t.Errorf("guidance missing %q:\n%s", want, text)
 				}
 			}
-			for _, bare := range []string{".beads bd migrate schema", ".beads bd dolt stop", "Install bd 1.3.4"} {
+			for _, bare := range []string{".beads bd migrate schema", ".beads bd dolt stop", "Install bd 1.3.1"} {
 				if strings.Contains(text, bare) {
 					t.Errorf("guidance names the bd on PATH (%q), not the city's pin:\n%s", bare, text)
 				}
@@ -947,7 +947,7 @@ cannot replace a proxy that bd 1.4 started (it times out after 15s).
 
   1. gc stop /srv/city
      If a supervisor manages the city, also run ` + "`gc supervisor stop`" + ` (it stops every city it manages).
-  2. Install bd 1.3.4.
+  2. Install bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73).
   3. Restore every store listed from that backup.
   4. gc start /srv/city
 `
@@ -1019,7 +1019,7 @@ cannot replace a proxy that bd 1.4 started (it times out after 15s).
      ("dolt server is not running" from bd means it is already stopped):
        cd /srv/rigs/backend && BEADS_DIR=/srv/rigs/backend/.beads /opt/bd-1.4/bd dolt stop
      Make sure no dolt sql-server is still running for these stores before restoring.
-  2. Point the city's bd pin at bd 1.3.4.
+  2. Point the city's bd pin at bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73).
   3. Restore every store listed from that backup.
   4. gc start /srv/city
 `
@@ -1757,7 +1757,7 @@ func TestRefuseStartForPendingMigrationNamesThePinnedBD(t *testing.T) {
 	prose := strings.Join(strings.Fields(text), " ")
 	for _, want := range []string{
 		"gc: bd 1.4.0 (the city's pinned " + p.pinBD + ") is installed",
-		"1. gc stop " + cityPath + " If a supervisor manages the city, also run `gc supervisor stop` (it stops every city it manages). 2. Point the city's bd pin at bd 1.3.4. 3. Restore every store listed from that backup.",
+		"1. gc stop " + cityPath + " If a supervisor manages the city, also run `gc supervisor stop` (it stops every city it manages). 2. Point the city's bd pin at bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73). 3. Restore every store listed from that backup.",
 	} {
 		if !strings.Contains(prose, want) {
 			t.Errorf("guidance missing %q:\n%s", want, text)
@@ -1778,8 +1778,8 @@ func TestRefuseStartForPendingMigrationNamesThePinnedBD(t *testing.T) {
 // server bd runs for a bd-served store) while bd 1.4 is still installed,
 // because until `gc stop` a running city or the supervisor's re-check reopens
 // the stores with bd 1.4 (at once when the bd binary changes), and a bd 1.3
-// cannot replace a proxy bd 1.4 started. bd 1.3.4 goes in before the restore,
-// and the city starts last.
+// cannot replace a proxy bd 1.4 started. The fork's bd 1.3.1 goes in before
+// the restore, and the city starts last.
 func TestRenderMigrationGuidanceWayBackToBD13NeedsAnEarlierBackup(t *testing.T) {
 	const why = `To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4
 installed, against this city at all. bd 1.3.x may refuse a store that any bd
@@ -1799,13 +1799,13 @@ cannot replace a proxy that bd 1.4 started (it times out after 15s).
 	}{
 		{"bd on PATH", "bd", why + `       cd /srv/rigs/served && BEADS_DIR=/srv/rigs/served/.beads bd dolt stop
      Make sure no dolt sql-server is still running for these stores before restoring.
-  2. Install bd 1.3.4.
+  2. Install bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73).
   3. Restore every store listed from that backup.
   4. gc start /srv/city
 `},
 		{"the city's pinned bd", "/opt/beads/1.4.0/bd", why + `       cd /srv/rigs/served && BEADS_DIR=/srv/rigs/served/.beads /opt/beads/1.4.0/bd dolt stop
      Make sure no dolt sql-server is still running for these stores before restoring.
-  2. Point the city's bd pin at bd 1.3.4.
+  2. Point the city's bd pin at bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73).
   3. Restore every store listed from that backup.
   4. gc start /srv/city
 `},
