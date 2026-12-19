@@ -288,7 +288,7 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string, look func() erro
 		if err != nil {
 			return "", fmt.Errorf("observing pending recovery: %w", err)
 		}
-		reading := readNudgeComposer(content, t.resolveIdlePromptPrefix(session), t.submitVerifyFamily(target) == "claude")
+		reading := t.readPaneComposer(target, content, t.resolveIdlePromptPrefix(session), t.submitVerifyFamily(target) == "claude")
 		draft, observed := reading.draft, reading.observed
 		if !observed {
 			return "", fmt.Errorf("%w: pending recovery composer is unreadable", ErrNudgeDraftDeferred)

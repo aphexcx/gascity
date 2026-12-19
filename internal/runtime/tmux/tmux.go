@@ -3138,7 +3138,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		if canClear && verifySubmit && !submitted && !awaitsReceipt && !unresolvedBehindLook && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
 			content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 			if err == nil {
-				reading := readNudgeComposer(content, t.resolveIdlePromptPrefix(session), waitForRender)
+				reading := t.readPaneComposer(target, content, t.resolveIdlePromptPrefix(session), waitForRender)
 				clearProvenance = reading.observed && reading.draft == ""
 			} else {
 				log.Printf("tmux nudge: checking completed paste for %q: %v", target, err)
@@ -3184,7 +3184,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		if marker, ok := t.stagedDraftMarkerFor(target); ok {
 			prefix = marker.promptPrefix
 		}
-		read := func(content string) composerReading { return readNudgeComposer(content, prefix, waitForRender) }
+		read := func(content string) composerReading {
+			return t.readPaneComposer(target, content, prefix, waitForRender)
+		}
 		reading := read(content)
 		draft, observed := reading.draft, reading.observed
 		heldDraft = draft

@@ -3,6 +3,7 @@ package tmux
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -26,6 +27,8 @@ var claudeInputHints = []struct {
 	{"placeholder in bright black", "\x1b[90mTry \"fix typecheck errors\"\x1b[39m"},
 	{"grey suggestion under the cursor", "\x1b[7mf\x1b[27;38;5;240mix the failing test\x1b[39m"},
 	{"faint suggestion", "\x1b[2mTry \"how does <filepath> work?\"\x1b[22m"},
+	{"colon suggestion", "\x1b[38:5:240myes check status\x1b[39m"},
+	{"colon placeholder", "\x1b[38:2::95:95:95mTry \"fix lint errors\"\x1b[39m"},
 }
 
 // claudeInputDrafts are input boxes that hold typed input. Each must stay a
@@ -42,6 +45,11 @@ var claudeInputDrafts = []struct {
 	{"typed in black", "\x1b[38;2;0;0;0mdark text\x1b[39m", "dark text"},
 	{"typed in white", "\x1b[38;5;231mlight text\x1b[39m", "light text"},
 	{"cursor at the start of a draft", "\x1b[7mt\x1b[27myped", "typed"},
+	{"extra space before hint", " \x1b[38;5;240mtext\x1b[39m", "text"},
+	{"grey with typed space", "\x1b[38;5;240mtext\x1b[39;7m \x1b[27m", "text"},
+	{"mixed faint and grey", "\x1b[2;38;5;240mtext\x1b[0m", "text"},
+	{"different grey", "\x1b[38;5;246mordinary grey\x1b[39m", "ordinary grey"},
+	{"blue after grey", "\x1b[90m\x1b[38:2::76:76:238m/compact\x1b[39m", "/compact"},
 }
 
 // claudeInputBox draws input in a Claude Code input box the way 2.1.353 does:
@@ -57,13 +65,54 @@ func claudeInputBox(input string) string {
 	}, "\n")
 }
 
+// captureAtPrompt models an idle pane with its caret on the first input cell.
+func captureAtPrompt(args []string, screen string) string {
+	if slices.Contains(args, "#{cursor_x} #{cursor_y}") {
+		for y, line := range strings.Split(screen, "\n") {
+			if strings.ContainsAny(line, "❯›") {
+				return "2 " + strconv.Itoa(y) + "\n" + screen
+			}
+		}
+	}
+	return screen
+}
+
+func paneAtPrompt(screen string) *Tmux {
+	tm := NewTmux()
+	tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+		return captureAtPrompt(args, screen), nil
+	}}
+	return tm
+}
+
 // TestNudgeComposerReadsHintAsEmpty: the input reader of a nudge's delivery
 // takes a hint for an empty input box, whatever style draws it, and keeps
 // typed input as a draft whatever color it has.
 func TestNudgeComposerReadsHintAsEmpty(t *testing.T) {
+	const hint = "\x1b[38;5;240myes check status\x1b[39m"
+	for _, tc := range []struct {
+		name, physical string
+		empty          bool
+	}{
+		{"history and right padding", hint, true},
+		{"changed text", "\x1b[38;5;240mother text\x1b[39m", false},
+		{"changed style", "yes check status", false},
+		{"joined wrap", "\x1b[38;5;240myes check\n  status\x1b[39m", false},
+		{"incomplete", "\x1b[38;5;240", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := paneAtPrompt(claudeInputBox(tc.physical))
+			joined := "history\n" + claudeInputBox(hint+"    ")
+			r := tm.readPaneComposer("%0", joined, DefaultReadyPromptPrefix, true)
+			if (r.observed && r.draft == "") != tc.empty {
+				t.Fatalf("observed=%v draft=%q, want empty=%v", r.observed, r.draft, tc.empty)
+			}
+		})
+	}
 	for _, tc := range claudeInputHints {
 		t.Run(tc.name, func(t *testing.T) {
-			reading := readNudgeComposer(claudeInputBox(tc.hint), DefaultReadyPromptPrefix, true)
+			screen := claudeInputBox(tc.hint)
+			reading := paneAtPrompt(screen).readPaneComposer("%0", screen, DefaultReadyPromptPrefix, true)
 			if !reading.observed || reading.draft != "" {
 				t.Fatalf("reading = (%q, observed %v), want an empty input box", reading.draft, reading.observed)
 			}
@@ -71,7 +120,8 @@ func TestNudgeComposerReadsHintAsEmpty(t *testing.T) {
 	}
 	for _, tc := range claudeInputDrafts {
 		t.Run(tc.name, func(t *testing.T) {
-			reading := readNudgeComposer(claudeInputBox(tc.input), DefaultReadyPromptPrefix, true)
+			screen := claudeInputBox(tc.input)
+			reading := paneAtPrompt(screen).readPaneComposer("%0", screen, DefaultReadyPromptPrefix, true)
 			if !reading.observed || reading.draft != tc.draft {
 				t.Fatalf("reading = (%q, observed %v), want draft %q", reading.draft, reading.observed, tc.draft)
 			}
@@ -83,7 +133,11 @@ func TestNudgeComposerReadsHintAsEmpty(t *testing.T) {
 // (captureInputLines) agrees with the delivery's reading.
 func TestClaudeInputReadsHintAsEmpty(t *testing.T) {
 	read := func(input string) (claudeInput, bool) {
-		return readClaudeInput(strings.Split(runtime.ComposerInputText(claudeInputBox(input)), "\n"))
+		in, found, err := paneAtPrompt(claudeInputBox(input)).readInput("%0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in, found
 	}
 	for _, tc := range claudeInputHints {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,4 +209,105 @@ func TestNudgeHoldsTypedDraftBesideHintReading(t *testing.T) {
 			t.Fatalf("typed draft: delivery = %+v, err = %v, enters = %d; want it held", d, err, pane.enters)
 		}
 	})
+}
+
+// Keep the editable buffer independent of the screen. A failed submission
+// check after a paste is too late to protect what was already in the buffer.
+func TestNudgeProtectsStyledDrafts(t *testing.T) {
+	const (
+		grey  = "\x1b[38;5;240myes check status\x1b[39m"
+		token = "[Pasted text #1 +4 lines]"
+	)
+	type sample struct {
+		name, draft, screen, cursor string
+	}
+	cases := []sample{
+		{"default", "mine", "\x1b[39mmine", "6 2"},
+		{"faint", "mine", "\x1b[2mmine\x1b[22m", "6 2"},
+		{"grey240", "mine", "\x1b[38;5;240mmine\x1b[39m", "6 2"},
+		{"grey246", "mine", "\x1b[38;5;246mmine\x1b[39m", "6 2"},
+		{"ansi90", "mine", "\x1b[90mmine\x1b[39m", "6 2"},
+		{"index8", "mine", "\x1b[38;5;8mmine\x1b[39m", "6 2"},
+		{"cube", "mine", "\x1b[38;5;59mmine\x1b[39m", "6 2"},
+		{"rgb", "mine", "\x1b[38;2;95;95;95mmine\x1b[39m", "6 2"},
+		{"mixed faint and grey", "mine", "\x1b[2mmi\x1b[22;90mne\x1b[39m", "2 2"},
+		{"inverse first", "mine", "\x1b[7mm\x1b[27;90mine\x1b[39m", "2 2"},
+		{"inverse interior", "mine", "\x1b[90mm\x1b[7mi\x1b[27mne\x1b[39m", "3 2"},
+		{"inverse end", "mine", "\x1b[90mmine\x1b[39;7m \x1b[27m", "6 2"},
+		{"wrapped", "my\ntext", "\x1b[90mmy\x1b[39m\n  \x1b[90mtext\x1b[39m", "2 2"},
+		{"collapsed", token, token, "2 2"},
+		{"grey collapsed", token, "\x1b[90m" + token + "\x1b[39m", "2 2"},
+		{"collapsed in suggestion color", token, "\x1b[38;5;240m" + token + "\x1b[39m", "2 2"},
+		{"before", "mine", "mine\x1b[90m suggestion\x1b[39m", "6 2"},
+		{"after", "mine", "\x1b[90msuggestion\x1b[39m mine", "6 2"},
+		{"another row", "mine", grey + "\n  mine", "2 2"},
+		{"blue", "/compact", "\x1b[38;2;76;76;238m/compact\x1b[39m", "10 2"},
+		{"hyperlink", "mine", "\x1b]8;;https://example.org\x1b\\mine\x1b]8;;\x1b\\", "6 2"},
+		{"colon blue", "/compact", "\x1b[90m\x1b[38:2::76:76:238m/compact\x1b[39m", "2 2"},
+		{"partial OSC", "mine", "\x1b]8;;broken mine", "6 2"},
+		{"partial CSI", "mine", "\x1b[38;5;240", "6 2"},
+		{"caret at end", "yes check status", grey, "18 2"},
+		{"caret on other row", "yes check status", grey, "2 1"},
+		{"missing caret", "yes check status", grey, ""},
+		{"unknown inverse faint", "mine", "\x1b[7mm\x1b[0;2mine\x1b[0m", ""},
+		{"known words in grey", "Try a different task", "\x1b[7mT\x1b[27;90mry a different task\x1b[0m", ""},
+		{"lone suggestion", "", grey, "2 2"},
+		{"empty", "", "", "2 2"},
+	}
+	for _, hint := range busyComposerHints {
+		cases = append(cases, sample{name: runtime.NudgePayloadDigest(hint)[:8], screen: hint})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, pane := newRecoveryPane(t)
+				pane.draft = tc.draft
+				busy := slices.Contains(busyComposerHints, tc.screen)
+				pane.busy = busy
+				pastes := 0
+				tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+					if pastes == 0 && slices.Contains(args, "capture-pane") {
+						screen := claudeInputBox(tc.screen)
+						if busy {
+							screen = strings.Replace(pane.render(), "❯ ", tc.screen, 1)
+						}
+						if slices.Contains(args, "#{cursor_x} #{cursor_y}") {
+							return tc.cursor + "\n" + screen, nil
+						}
+						return screen, nil
+					}
+					return pane.exec(args)
+				}}
+				const message = "next"
+				d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, func(_, text string, _ time.Duration) (int, error) {
+					pastes++
+					caret := len(pane.draft)
+					if col, row, ok := strings.Cut(tc.cursor, " "); ok && row == "2" {
+						x, err := strconv.Atoi(col)
+						if err != nil {
+							t.Fatal(err)
+						}
+						caret = min(x-2, caret)
+					}
+					pane.draft = pane.draft[:caret] + text + pane.draft[caret:]
+					return len(text), nil
+				})
+				if tc.draft == "" {
+					if busy && (!d.Delivered || d.Submit != runtime.NudgeSubmitUnverified) {
+						t.Fatalf("busy hint: delivery=%+v err=%v, want delivered/unverified", d, err)
+					}
+					if err != nil || !d.Landed() || d.Held != nil || pastes != 1 || pane.enters != 1 || !slices.Equal(pane.submitted, []string{message}) {
+						t.Fatalf("delivery=%+v err=%v pastes=%d enters=%d submitted=%q", d, err, pastes, pane.enters, pane.submitted)
+					}
+					return
+				}
+				if !errors.Is(err, ErrNudgeDraftDeferred) || d.Held == nil || d.Landed() || pastes != 0 || pane.enters != 0 || pane.draft != tc.draft {
+					t.Fatalf("delivery=%+v err=%v pastes=%d enters=%d buffer=%q, want %q untouched", d, err, pastes, pane.enters, pane.draft, tc.draft)
+				}
+				if strings.HasPrefix(tc.name, "partial") && d.Held.State != "unreadable_composer" {
+					t.Fatalf("held as %q, want unreadable_composer", d.Held.State)
+				}
+			})
+		})
+	}
 }

@@ -172,7 +172,7 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 			return runtime.NudgeSubmitUnconfirmed, err
 		}
 	}
-	read := func(content string) composerReading { return readNudgeComposer(content, prefix, true) }
+	read := func(content string) composerReading { return t.readPaneComposer(target, content, prefix, true) }
 	before, err := t.observeOwnedPaste(target, digest, draft, read)
 	if err != nil {
 		return runtime.NudgeSubmitUnconfirmed, err
