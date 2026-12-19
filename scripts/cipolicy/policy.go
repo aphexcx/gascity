@@ -85,7 +85,9 @@ const (
 	// Python unit tests before upstream's frozen-registry pin check. This
 	// digest covers the merged workflow; no trigger or permission changes
 	// accompany it.
-	expectedCIExecutionHash     = "09d1227f972e11a86f8efef38ad04703b0a21ff499c9db047cefcb81c6279042"
+	// Preflight also compiles acceptance_c tests in both static scopes.
+	// The compile-only step runs no test binaries and needs no secrets.
+	expectedCIExecutionHash     = "7185953077b4544627069e83a7dccc0476b318c7377745cf2c9b0e286dcadc65"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (v1.5.0 Tier C
 	// first-run drain) the tier-c job's -run selector gained
