@@ -289,6 +289,29 @@ func TestWorkflowWakeScopeDropsOnlyBeadsOfLedgersTheDispatcherDoesNotRead(t *tes
 	}
 }
 
+func TestWorkflowWakeScopePrefersNestedRigOverParentListedFirst(t *testing.T) {
+	cityPath := t.TempDir()
+	nested := filepath.Join("outer", "nested")
+	storePath := filepath.Join(cityPath, nested)
+	if err := os.MkdirAll(filepath.Join(storePath, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{Rigs: []config.Rig{
+		{Name: "outer", Path: "outer", Prefix: "out"},
+		{Name: "nested", Path: nested, Prefix: "in"},
+	}}
+	agent := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "nested"}
+	for _, dir := range []string{storePath, filepath.Join(storePath, "subdir")} {
+		scope := newWorkflowWakeScope(cityPath, dir, workflowServeControlReadyQuery(agent), cfg)
+		if scope.excludes(events.Event{Type: events.BeadCreated, Subject: "in-1"}) {
+			t.Errorf("%s: nested rig's own event dropped, got %s", dir, scope)
+		}
+		if !scope.excludes(events.Event{Type: events.BeadCreated, Subject: "out-1"}) {
+			t.Errorf("%s: nested rig woke for its parent, got %s", dir, scope)
+		}
+	}
+}
+
 // A dispatcher on the city store treats the city's ids as its own, and the
 // rigs' ids as foreign.
 func TestWorkflowWakeScopeOfACityDispatcherOwnsTheCityPrefix(t *testing.T) {
