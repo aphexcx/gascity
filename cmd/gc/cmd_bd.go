@@ -155,16 +155,18 @@ claim keeps bd's normal refusal. An explicit --actor is honored and its
 value does not select the bead store.
 
 A work bead records gc.work_outcome before closing: shipped, ran, no-op,
-blocked, or abandoned. For shipped code, set gc.work_commit to the commit
-and gc.work_branch to a branch containing it. For a non-git deliverable,
-set gc.work_commit to its absolute artifact path (starting with /); no
-branch is required and git reachability is not checked. The path records
-the deliverable; the gate does not check whether it exists on this host.
-Use ran for a completed operational run that intentionally produces no
-code or artifact, and describe its result in --reason. Use no-op when no
-work was needed. Keep gc.outcome=pass|fail as the separate run/step result.
-The work-record gate warns by default; GC_WORK_RECORD_ENFORCE=1 blocks
-invalid records. It also validates atomic update --status=closed calls.
+blocked, abandoned, or staged. For shipped code, set gc.work_commit to the
+commit and gc.work_branch to a branch containing it. For a non-git
+deliverable, set gc.work_commit to its absolute artifact path (starting
+with /); no branch is required and git reachability is not checked. The
+path records the deliverable; the gate does not check whether it exists on
+this host. Use ran for a completed operational run that intentionally
+produces no code or artifact, and describe its result in --reason. Use
+staged for finished work handed back for a read; like ran, it needs no
+commit and no path. Use no-op when no work was needed. Keep
+gc.outcome=pass|fail as the separate run/step result. The work-record gate
+warns by default; GC_WORK_RECORD_ENFORCE=1 blocks invalid records. It also
+validates atomic update --status=closed calls.
 
 gc bd forces BD_EXPORT_AUTO=false to prevent bd's git auto-export hook
 from wedging the wrapper after printing command output. If you need

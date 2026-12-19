@@ -4,8 +4,10 @@
 //
 // The bead must carry a typed gc.work_outcome, and a "shipped" outcome must
 // point at a commit reachable on gc.work_branch or an absolute artifact path.
-// A "ran" outcome records an operational run without a deliverable. A shipped
-// close without a delivery record is a machine-checkable violation.
+// A "ran" outcome records an operational run without a deliverable, and a
+// "staged" outcome records finished work handed back for a read; like "ran" it
+// needs no commit and no path. A shipped close without a delivery record is a
+// machine-checkable violation.
 //
 // The contract ships warn-only by default — violations are logged but the close
 // proceeds — so existing open beads migrate without breakage. Set
@@ -61,7 +63,7 @@ func EnforceEnabled() bool {
 func ValidOutcome(v string) bool {
 	switch v {
 	case beadmeta.WorkOutcomeShipped, beadmeta.WorkOutcomeRan, beadmeta.WorkOutcomeNoOp,
-		beadmeta.WorkOutcomeBlocked, beadmeta.WorkOutcomeAbandoned:
+		beadmeta.WorkOutcomeBlocked, beadmeta.WorkOutcomeAbandoned, beadmeta.WorkOutcomeStaged:
 		return true
 	default:
 		return false
@@ -92,14 +94,14 @@ func Gated(bead beads.Bead) bool {
 func ValidateOnClose(bead beads.Bead, commitReachable func(commit, branch string) bool) []string {
 	outcome := strings.TrimSpace(bead.Metadata[beadmeta.WorkOutcomeMetadataKey])
 	if outcome == "" {
-		return []string{fmt.Sprintf("missing %s (want one of shipped|ran|no-op|blocked|abandoned)", beadmeta.WorkOutcomeMetadataKey)}
+		return []string{fmt.Sprintf("missing %s (want one of shipped|ran|no-op|blocked|abandoned|staged)", beadmeta.WorkOutcomeMetadataKey)}
 	}
 	if !ValidOutcome(outcome) {
-		return []string{fmt.Sprintf("invalid %s=%q (want one of shipped|ran|no-op|blocked|abandoned)", beadmeta.WorkOutcomeMetadataKey, outcome)}
+		return []string{fmt.Sprintf("invalid %s=%q (want one of shipped|ran|no-op|blocked|abandoned|staged)", beadmeta.WorkOutcomeMetadataKey, outcome)}
 	}
 	if outcome != beadmeta.WorkOutcomeShipped {
-		// ran / no-op / blocked / abandoned carry their result in the close-reason; no
-		// commit artifact is required.
+		// ran / no-op / blocked / abandoned / staged carry their result in the
+		// close-reason; no commit artifact is required.
 		return nil
 	}
 	commit := strings.TrimSpace(bead.Metadata[beadmeta.WorkCommitMetadataKey])

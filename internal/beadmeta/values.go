@@ -71,14 +71,16 @@ const (
 // close disposition (ADR-0009). Deliberately disjoint from the control-plane
 // OutcomeMetadataKey vocabulary above so the two never collide on one key. Only
 // WorkOutcomeShipped carries a commit or absolute artifact path. WorkOutcomeRan
-// records an operational run with no deliverable. Validation belongs to
-// internal/workrecord, not this vocabulary.
+// records an operational run with no deliverable. WorkOutcomeStaged records
+// finished work handed back for a read; like WorkOutcomeRan it needs no commit
+// and no path. Validation belongs to internal/workrecord, not this vocabulary.
 const (
 	WorkOutcomeShipped   = "shipped"
 	WorkOutcomeRan       = "ran"
 	WorkOutcomeNoOp      = "no-op"
 	WorkOutcomeBlocked   = "blocked"
 	WorkOutcomeAbandoned = "abandoned"
+	WorkOutcomeStaged    = "staged"
 )
 
 // Failure-class vocabulary, shared by FailureClassMetadataKey

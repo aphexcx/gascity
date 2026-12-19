@@ -1,8 +1,10 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +18,14 @@ func alwaysReachable(string, string) bool { return true }
 func neverReachable(string, string) bool  { return false }
 
 func TestValidateWorkRecordOnClose(t *testing.T) {
+	// askedOracle records every question put to unaskedOracle, which answers
+	// never. The staged rows hand it in, and the table's end asserts it was
+	// never asked: staged requires nothing more, so no git probe runs.
+	var askedOracle []string
+	unaskedOracle := func(commit, branch string) bool {
+		askedOracle = append(askedOracle, commit+" on "+branch)
+		return false
+	}
 	tests := []struct {
 		name      string
 		meta      map[string]string
@@ -30,7 +40,7 @@ func TestValidateWorkRecordOnClose(t *testing.T) {
 			name: "absolute artifact passes without a branch",
 			meta: map[string]string{
 				beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped,
-				beadmeta.WorkCommitMetadataKey:  "/Users/tailor512/city/assets/ops/mayor-tools/tool.sh",
+				beadmeta.WorkCommitMetadataKey:  "/city/assets/tool.sh",
 			},
 		},
 		{
@@ -108,6 +118,48 @@ func TestValidateWorkRecordOnClose(t *testing.T) {
 			meta:     map[string]string{beadmeta.WorkOutcomeMetadataKey: "done"},
 			wantViol: "invalid",
 		},
+		{
+			name:      "staged passes without a commit",
+			meta:      map[string]string{beadmeta.WorkOutcomeMetadataKey: "staged"},
+			reachable: unaskedOracle,
+		},
+		{
+			name: "staged passes with an absolute path",
+			meta: map[string]string{
+				beadmeta.WorkOutcomeMetadataKey: "staged",
+				beadmeta.WorkCommitMetadataKey:  "/city/artifact.txt",
+			},
+			reachable: unaskedOracle,
+		},
+		{
+			name: "staged passes with a commit id and a stamped branch without asking the oracle",
+			meta: map[string]string{
+				beadmeta.WorkOutcomeMetadataKey: "staged",
+				beadmeta.WorkCommitMetadataKey:  "abc123",
+				beadmeta.WorkBranchMetadataKey:  "bd-x",
+			},
+			reachable: unaskedOracle,
+		},
+		{
+			name:     "missing outcome message names staged last",
+			meta:     map[string]string{},
+			wantViol: "missing " + beadmeta.WorkOutcomeMetadataKey + " (want one of shipped|ran|no-op|blocked|abandoned|staged)",
+		},
+		{
+			name:     "invalid outcome message names staged last",
+			meta:     map[string]string{beadmeta.WorkOutcomeMetadataKey: "done"},
+			wantViol: "invalid " + beadmeta.WorkOutcomeMetadataKey + `="done" (want one of shipped|ran|no-op|blocked|abandoned|staged)`,
+		},
+		{
+			name:     "prepared is not an outcome word",
+			meta:     map[string]string{beadmeta.WorkOutcomeMetadataKey: "prepared"},
+			wantViol: "invalid " + beadmeta.WorkOutcomeMetadataKey + `="prepared"`,
+		},
+		{
+			name:     "a capitalized Staged is not an outcome word",
+			meta:     map[string]string{beadmeta.WorkOutcomeMetadataKey: "Staged"},
+			wantViol: "invalid " + beadmeta.WorkOutcomeMetadataKey + `="Staged"`,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -131,6 +183,9 @@ func TestValidateWorkRecordOnClose(t *testing.T) {
 				t.Fatalf("violation %q does not contain %q", joined, tc.wantViol)
 			}
 		})
+	}
+	if len(askedOracle) != 0 {
+		t.Fatalf("a staged close asked the reachability oracle %v; staged requires nothing more, as ran", askedOracle)
 	}
 }
 
@@ -178,6 +233,18 @@ func TestValidWorkOutcome(t *testing.T) {
 			t.Errorf("validWorkOutcome(%q) = true, want false", v)
 		}
 	}
+	t.Run("staged is an outcome word", func(t *testing.T) {
+		if !validWorkOutcome("staged") {
+			t.Errorf("validWorkOutcome(%q) = false, want true", "staged")
+		}
+	})
+	t.Run("a capitalized Staged and prepared are not outcome words", func(t *testing.T) {
+		for _, v := range []string{"Staged", "prepared"} {
+			if validWorkOutcome(v) {
+				t.Errorf("validWorkOutcome(%q) = true, want false", v)
+			}
+		}
+	})
 }
 
 func TestWorkRecordCloseTargets(t *testing.T) {
@@ -233,6 +300,9 @@ func TestEvaluateWorkRecordCloseGate(t *testing.T) {
 		{ID: "wr-atomic-noop", Type: "task", Status: "in_progress", Metadata: map[string]string{}},
 		{ID: "wr-missing", Type: "task", Status: "in_progress", Metadata: map[string]string{}},
 		{ID: "wr-control", Type: "task", Status: "in_progress", Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}},
+		{ID: "wr-staged", Type: "task", Status: "in_progress", Metadata: map[string]string{beadmeta.WorkOutcomeMetadataKey: "staged"}},
+		{ID: "wr-staged-path", Type: "task", Status: "in_progress", Metadata: map[string]string{beadmeta.WorkOutcomeMetadataKey: "staged", beadmeta.WorkCommitMetadataKey: "/city/report.txt"}},
+		{ID: "wr-staged-commit", Type: "task", Status: "in_progress", Metadata: map[string]string{beadmeta.WorkOutcomeMetadataKey: "staged", beadmeta.WorkCommitMetadataKey: "abc123", beadmeta.WorkBranchMetadataKey: "bd-x"}},
 	}
 	newStore := func() beads.Store { return beads.NewMemStoreFrom(1, beadsList, nil) }
 
@@ -361,6 +431,12 @@ func TestEvaluateWorkRecordCloseGate(t *testing.T) {
 			true,
 			"missing " + beadmeta.WorkOutcomeMetadataKey,
 		},
+		{"staged close passes without warnings", []string{"close", "wr-staged"}, true, false, ""},
+		{"staged close passes silently by default", []string{"close", "wr-staged"}, false, false, ""},
+		{"staged close with an absolute path passes without warnings", []string{"close", "wr-staged-path"}, true, false, ""},
+		{"staged close with a commit id passes without a probe", []string{"close", "wr-staged-commit"}, true, false, ""},
+		{"atomic staged close passes without warnings", []string{"update", "wr-missing", "--set-metadata", "gc.work_outcome=staged", "--status=closed"}, true, false, ""},
+		{"atomic staged close passes silently by default", []string{"update", "wr-missing", "--set-metadata", "gc.work_outcome=staged", "--status=closed"}, false, false, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -482,4 +558,58 @@ func TestWorkRecordEnforceEnabled(t *testing.T) {
 			t.Errorf("workRecordEnforceEnabled(%q) = true, want false", v)
 		}
 	}
+}
+
+// TestBdHelpNamesEveryWorkOutcome pins the help of gc bd to the close gate's
+// vocabulary. A worker reads gc help bd to learn which gc.work_outcome words a
+// close takes, so the help's list must be the gate's own list, in the gate's
+// order, and every word in it one the gate takes.
+func TestBdHelpNamesEveryWorkOutcome(t *testing.T) {
+	gateWords := workOutcomeWordsFromGateMessage(t)
+	for _, word := range gateWords {
+		if !validWorkOutcome(word) {
+			t.Errorf("the gate's message lists %q, a word validWorkOutcome refuses", word)
+		}
+	}
+	helpWords := workOutcomeWordsFromBdHelp(t)
+	if !slices.Equal(helpWords, gateWords) {
+		t.Errorf("gc help bd lists outcome words %q, want the gate's list %q", helpWords, gateWords)
+	}
+	if !slices.Contains(helpWords, "staged") {
+		t.Errorf("gc help bd lists outcome words %q, want staged among them", helpWords)
+	}
+}
+
+// workOutcomeWordsFromGateMessage returns the words the gate's missing-outcome
+// message lists in its "(want one of a|b|c)" tail.
+func workOutcomeWordsFromGateMessage(t *testing.T) []string {
+	t.Helper()
+	violations := validateWorkRecordOnClose(beads.Bead{ID: "wr-help", Type: "task"}, neverReachable)
+	if len(violations) != 1 {
+		t.Fatalf("a close with no outcome gave %d violations %q, want one", len(violations), violations)
+	}
+	_, tail, found := strings.Cut(violations[0], "(want one of ")
+	list, _, closed := strings.Cut(tail, ")")
+	if !found || !closed {
+		t.Fatalf("gate message %q has no (want one of ...) list", violations[0])
+	}
+	return strings.Split(list, "|")
+}
+
+// workOutcomeWordsFromBdHelp returns the words the help of gc bd lists in its
+// sentence "A work bead records gc.work_outcome before closing: a, b, or c."
+func workOutcomeWordsFromBdHelp(t *testing.T) []string {
+	t.Helper()
+	long := strings.Join(strings.Fields(newBdCmd(io.Discard, io.Discard).Long), " ")
+	const lead = "A work bead records " + beadmeta.WorkOutcomeMetadataKey + " before closing: "
+	_, rest, found := strings.Cut(long, lead)
+	sentence, _, ended := strings.Cut(rest, ".")
+	if !found || !ended {
+		t.Fatalf("gc help bd has no sentence %q...: %q", lead, long)
+	}
+	var words []string
+	for _, word := range strings.Split(sentence, ",") {
+		words = append(words, strings.TrimPrefix(strings.TrimSpace(word), "or "))
+	}
+	return words
 }
