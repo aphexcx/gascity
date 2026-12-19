@@ -4,6 +4,7 @@ go_library(
     name = "hooks",
     srcs = [
         "codex_trust.go",
+        "codex_trust_listing.go",
         "hooks.go",
         "preserve.go",
     ],
