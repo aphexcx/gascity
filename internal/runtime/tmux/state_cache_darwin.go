@@ -99,6 +99,9 @@ func fetchProcessSnapshotForPanes(ctx context.Context, panePIDs []string) (proce
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return processSnapshot{}, fmt.Errorf("reading Darwin process arguments: %w", err)
+	}
 	return newProcessSnapshot(processes), nil
 }
 

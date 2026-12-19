@@ -6188,10 +6188,9 @@ func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	if !os.SameFile(sharedBefore, sharedAfter) {
 		t.Fatal("shared lock file inode changed across reap (must remain stable)")
 	}
-	// The orphaned legacy .pid.lock for the dead PID is pruned, while any
-	// actively flocked legacy lock survives.
-	if _, err := os.Stat(legacyLockPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale legacy .pid.lock survived reap: %v", err)
+	// An unlocked legacy file can still have a waiter between open and flock.
+	if _, err := os.Stat(legacyLockPath); err != nil {
+		t.Fatalf("legacy .pid.lock removed during reap: %v", err)
 	}
 	if _, err := os.Stat(heldLegacyLock); err != nil {
 		t.Fatalf("actively flocked legacy .pid.lock was removed by reap: %v", err)

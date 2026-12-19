@@ -4718,8 +4718,9 @@ func processMatchesNames(pid string, names []string) bool {
 	}
 
 	// Use ps to get the command name (COMM column gives the executable name)
-	cmd := exec.Command("ps", "-p", pid, "-o", "comm=")
-	out, err := cmd.Output()
+	ctx, cancel := context.WithTimeout(context.Background(), tmuxSubprocessTimeout)
+	defer cancel()
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", "-p", pid, "-o", "comm="))
 	if err != nil {
 		return false
 	}
@@ -4728,8 +4729,7 @@ func processMatchesNames(pid string, names []string) bool {
 	// Fall back to argv[0] from the full command line. This catches wrapper
 	// scripts launched as "/path/to/codex" where COMM may report "bash" or
 	// another interpreter instead of the provider name.
-	cmd = exec.Command("ps", "-p", pid, "-o", "args=")
-	out, err = cmd.Output()
+	out, err = processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", "-p", pid, "-o", "args="))
 	if err != nil {
 		return false
 	}
@@ -4740,12 +4740,13 @@ func processMatchesNames(pid string, names []string) bool {
 // matching any of the given names. Recursively traverses the process tree up to maxDepth.
 // Used when the pane command is a shell (bash, zsh) that launched an agent.
 func hasDescendantWithNames(pid string, names []string, depth int) bool {
-	if len(names) == 0 || depth > maxProcessDescendantDepth {
+	if len(names) == 0 || depth >= maxProcessDescendantDepth {
 		return false
 	}
 	// Use pgrep to find child processes.
-	cmd := exec.Command("pgrep", "-P", pid)
-	out, err := cmd.Output()
+	ctx, cancel := context.WithTimeout(context.Background(), tmuxSubprocessTimeout)
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "pgrep", "-P", pid))
+	cancel()
 	if err != nil {
 		return false
 	}

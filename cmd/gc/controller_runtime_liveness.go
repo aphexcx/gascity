@@ -19,7 +19,8 @@ const (
 	controllerRuntimeLivenessUnavailableTTL = 2 * time.Second
 	controllerRuntimeLivenessDialTimeout    = 500 * time.Millisecond
 	controllerRuntimeLivenessWriteTimeout   = 500 * time.Millisecond
-	controllerRuntimeLivenessReadTimeout    = 2 * time.Second
+	// Allow a full three-second tmux refresh plus socket overhead.
+	controllerRuntimeLivenessReadTimeout = 3500 * time.Millisecond
 )
 
 type controllerRuntimeLivenessRequest struct {
@@ -339,7 +340,8 @@ func (p *controllerRuntimeLivenessProvider) query(req controllerRuntimeLivenessR
 	)
 	if err != nil {
 		var cmdErr controllerCommandError
-		if errors.As(err, &cmdErr) && cmdErr.unavailable {
+		var netErr net.Error
+		if (errors.As(err, &cmdErr) && cmdErr.unavailable) || (errors.As(err, &netErr) && netErr.Timeout()) {
 			p.unavailableUntil.Store(time.Now().Add(controllerRuntimeLivenessUnavailableTTL).UnixNano())
 		}
 		return controllerRuntimeLivenessReply{}, false

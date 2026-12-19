@@ -671,6 +671,13 @@ func holdPath(cityPath string) string {
 	return citylayout.RuntimePath(cityPath, "nudges", "holds.json")
 }
 
+// CheckHolds verifies that a due-work probe can read the holds snapshot.
+// A claim still checks the current holds under the queue lock.
+func CheckHolds(cityPath string) error {
+	_, err := loadHolds(cityPath, &holdState{})
+	return err
+}
+
 func loadHolds(cityPath string, state *holdState) ([]byte, error) {
 	data, err := os.ReadFile(holdPath(cityPath))
 	if errors.Is(err, os.ErrNotExist) {
