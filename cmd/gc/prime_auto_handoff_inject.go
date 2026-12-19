@@ -26,14 +26,14 @@ func primeHookContextSuffix(cityPath string, hookMode bool, hookContext primeHoo
 	if !hookMode {
 		return primeHookContextInjection{}
 	}
-	// Full active-step reminder at prime, never a once-per-step marker: the
-	// UserPromptSubmit hook owns the marker (wisp_step_inject_once.go).
-	injection := primeHookContextInjection{text: wispStepInjectionAtSessionStart(cityPath)}
+	// Full active-step reminder at prime; when hook_text="new" is active on
+	// Claude SessionStart, tag and seed .step.json (inject_shown_step.go).
+	injection := preparePrimeStepInjection(cityPath, hookContext, consumeHandoff)
 	if primeHookSessionStart(hookContext) {
 		autoHandoff, autoHandoffIDs := sessionStartAutoHandoffInjection(stderr)
 		injection.text += autoHandoff.text
 		if consumeHandoff {
-			injection.afterDelivery = autoHandoff.afterDelivery
+			injection.afterDelivery = chainHookAfterDelivery(injection.afterDelivery, autoHandoff.afterDelivery)
 		}
 		// dip-bj7pgj: an autonomous/promptless restart runs this SessionStart
 		// hook but never the UserPromptSubmit mail hook, so also surface ordinary
