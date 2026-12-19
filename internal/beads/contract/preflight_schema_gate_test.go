@@ -227,7 +227,7 @@ func TestClassifyBDSeries(t *testing.T) {
 		{bd: "bd version 1.4.0", lib: "1.3.3-0.20261001000000-abcdefabcdef", known: true, newer: true, bdSeries: "1.4", libSeries: "1.3"},
 		{bd: "bd version 1.2.2 (x)", lib: "v1.3.2", known: true, newer: false, older: true, bdSeries: "1.2", libSeries: "1.3"},
 		{bd: "bd version 1.3.1 (43ba1e2eb: 43ba1e2ebfb3)", lib: "v1.4.0", known: true, older: true, bdSeries: "1.3", libSeries: "1.4"},
-		{bd: "bd version 1.4.0 (1d8f5523d: 1d8f5523dfdf)", lib: "v1.4.0", known: true, bdSeries: "1.4", libSeries: "1.4"},
+		{bd: "bd version 1.4.0 (4b7a02d01: 4b7a02d019de)", lib: "v1.4.0", known: true, bdSeries: "1.4", libSeries: "1.4"},
 		{bd: "bd version 2.0.0", lib: "v1.3.2", known: true, newer: true, bdSeries: "2.0", libSeries: "1.3"},
 		{bd: "bd version dev", lib: "v1.3.2", known: false},
 		{bd: "", lib: "v1.3.2", known: false},

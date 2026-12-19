@@ -20,7 +20,7 @@ const (
 	// forkBD13Version and forkBD14Version are what the fork's bd binaries
 	// print for `bd version`.
 	forkBD13Version = "bd version 1.3.1 (43ba1e2eb: 43ba1e2ebfb3)"
-	forkBD14Version = "bd version 1.4.0 (1d8f5523d: 1d8f5523dfdf)"
+	forkBD14Version = "bd version 1.4.0 (4b7a02d01: 4b7a02d019de)"
 )
 
 // forkLibraryChecker is the preflight a gc of this build runs: the library is
@@ -28,7 +28,7 @@ const (
 // compare release strings and bd_series compares against the pinned version.
 func forkLibraryChecker(bdVersionLine string, cursors func(string) (int, int, bool, error)) PreflightChecker {
 	checker := schemaGateChecker(bdVersionLine, cursors)
-	checker.BeadsLibraryVersion = "v0.59.1-0.20261216110308-1d8f5523dfdf"
+	checker.BeadsLibraryVersion = "v0.59.1-0.20261219144507-4b7a02d019de"
 	checker.BeadsLibraryReplaced = true
 	checker.PinnedBeadsLibraryVersion = forkLibraryVersion
 	checker.SchemaCeilingMain = forkLibraryMain
