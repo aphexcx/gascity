@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // fixtureLifetimeSeconds bounds every fixture process these tests spawn.
@@ -21,6 +23,8 @@ import (
 // (gas-px0). The bound is far longer than any assertion here waits, so it can
 // never mask a real reap failure, and short enough to self-clear.
 const fixtureLifetimeSeconds = 300
+
+const watchdogLimit = 60 * time.Second
 
 // reapFixture builds a repo-shaped environment for driving
 // scripts/test-go-test-shard with a fake `go` whose run phase is scripted by
@@ -95,6 +99,9 @@ esac
 `, tmpDir, runBody)
 
 	writeExecutable(t, filepath.Join(binDir, "go"), fakeGo)
+	// The fake go never links ICU. Keep the Darwin path probe from running
+	// the host's Homebrew before the fixture can report its PID.
+	writeExecutable(t, filepath.Join(binDir, "brew"), "#!/bin/sh\nexit 1\n")
 
 	return &reapFixture{repoRoot: root, binDir: binDir, homeDir: homeDir, tmpDir: tmpDir}
 }
@@ -149,6 +156,15 @@ func waitWithin(t *testing.T, cmd *exec.Cmd, within time.Duration) error {
 		t.Fatalf("runner did not exit within %s", within)
 		return nil
 	}
+}
+
+// Allow startup up to the watchdog test's outer limit. On a tighter package
+// deadline, reserve half the remaining time for termination and reaping.
+func reapStartupBudget(t *testing.T) time.Duration {
+	if deadline, ok := t.Deadline(); ok {
+		return min(watchdogLimit, max(testutil.ExecRaceTimeout, time.Until(deadline)/2))
+	}
+	return watchdogLimit
 }
 
 // waitForPIDFile blocks until the scripted run body has recorded the PID of
@@ -208,7 +224,7 @@ exec sleep %d
 `, pidFile, fixtureLifetimeSeconds))
 
 	cmd := fixture.start(t)
-	descendant := waitForPIDFile(t, pidFile, 30*time.Second)
+	descendant := waitForPIDFile(t, pidFile, reapStartupBudget(t))
 
 	// Kill only the runner, the way a dead driver, a closed session, or a
 	// killed parent chain does. Its descendants must not survive it.
@@ -246,7 +262,7 @@ func TestGoTestShardWatchdogKillsARunThatDefeatsGoTimeout(t *testing.T) {
 		"GO_TEST_TIMEOUT=2s",
 		"GO_TEST_WATCHDOG_GRACE=2s",
 	)
-	wedged := waitForPIDFile(t, pidFile, 30*time.Second)
+	wedged := waitForPIDFile(t, pidFile, reapStartupBudget(t))
 
 	err := waitWithin(t, cmd, 90*time.Second)
 	elapsed := time.Since(start)
@@ -257,7 +273,7 @@ func TestGoTestShardWatchdogKillsARunThatDefeatsGoTimeout(t *testing.T) {
 	if !errors.As(err, &exitErr) {
 		t.Fatalf("wait runner: %v\n%s", err, fixture.output())
 	}
-	if elapsed > 60*time.Second {
+	if elapsed > watchdogLimit {
 		t.Fatalf("watchdog took %s to fire with a 2s timeout and 2s grace", elapsed)
 	}
 	if out := fixture.output(); !strings.Contains(out, "watchdog") {
