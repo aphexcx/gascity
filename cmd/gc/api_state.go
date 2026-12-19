@@ -477,7 +477,13 @@ func (cs *controllerState) openRigStore(provider, rigName, rigPath, prefix strin
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native rig store env %s: %w", scopeRoot, rerr)
 				}
+				if err := requireNativeSchemaAtLibrary(cs.cityPath, scopeRoot); err != nil {
+					return nil, err
+				}
 				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
+			}
+			if err := requireNativeSchemaAtLibrary(cs.cityPath, scopeRoot); err != nil {
+				return nil, err
 			}
 			return beads.OpenNativeDoltStoreAt(context.Background(), scopeRoot, env, beads.WithNativeReopen(reopen))
 		},

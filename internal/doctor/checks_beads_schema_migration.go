@@ -160,7 +160,9 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		}
 	default:
 		r.Status = StatusOK
-		r.Message = fmt.Sprintf("bd %s: all %d beads stores use the bd 1.4 schema (gc uses the bd CLI for them)", rep.BDVersion, len(current))
+		// Which store serves each scope (the linked library or the bd CLI) is
+		// the beads-store row's to report; this row speaks to the schema only.
+		r.Message = fmt.Sprintf("bd %s: all %d beads stores use the bd 1.4 schema", rep.BDVersion, len(current))
 	}
 	return r
 }

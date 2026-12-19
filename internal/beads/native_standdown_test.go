@@ -520,7 +520,10 @@ func TestOpenStoreAtForCityStoodDownScopeNeedsBothChecksToPassOutright(t *testin
 // A deferred schema_compat PASS (an external endpoint whose cursors gc could
 // not read) proves nothing about the store. A scope latched for an
 // ignored-lane skew, which the library's main-lane drift guard does not
-// catch, stays on the bd CLI when the reopen's cursor read fails.
+// catch, stays on the bd CLI when the reopen's cursor read fails. With the
+// beads 1.4 library the preflight itself no longer admits a native open on a
+// deferral (the library would migrate a store behind it at the open), so the
+// refusal now comes from schema_compat, and the latch stays set.
 func TestOpenStoreAtForCityStoodDownScopeStaysOnBdCLIOnADeferredSchemaPass(t *testing.T) {
 	t.Setenv(nativeForceFallbackEnv, "")
 	t.Setenv(BDIgnoreSchemaSkewEnv, "")
@@ -533,12 +536,11 @@ func TestOpenStoreAtForCityStoodDownScopeStaysOnBdCLIOnADeferredSchemaPass(t *te
 	if err != nil {
 		t.Fatalf("Check: %v", err)
 	}
-	deferred := false
-	for _, check := range precheck.Checks {
-		deferred = deferred || contract.SchemaCheckDeferred(check)
+	if single := checker.CheckSchemaCompat(scope); !contract.SchemaCheckDeferred(single) {
+		t.Fatalf("fixture schema_compat = %s %q; the test needs an endpoint whose schema check defers", single.State, single.Summary)
 	}
-	if !precheck.NativeStoreEligible || !deferred {
-		t.Fatalf("fixture verdict eligible=%v deferredSchema=%v; the test needs an eligible verdict resting on a deferred schema PASS", precheck.NativeStoreEligible, deferred)
+	if precheck.NativeStoreEligible {
+		t.Fatalf("preflight admitted a native open on a deferred schema (verdict %s)", precheck.Verdict)
 	}
 	bd := NewMemStore()
 	result, err := OpenStoreAtForCity(context.Background(), StoreOpenOptions{
@@ -554,8 +556,8 @@ func TestOpenStoreAtForCityStoodDownScopeStaysOnBdCLIOnADeferredSchemaPass(t *te
 	if err != nil {
 		t.Fatalf("OpenStoreAtForCity: %v", err)
 	}
-	if result.Store != Store(bd) || result.Diagnostic.PreflightGate != BeadsGateNativeStoodDown {
-		t.Fatalf("store=%T gate=%q, want the bd store under %q", result.Store, result.Diagnostic.PreflightGate, BeadsGateNativeStoodDown)
+	if result.Store != Store(bd) || result.Diagnostic.PreflightGate != string(contract.PreflightCheckSchemaCompat) {
+		t.Fatalf("store=%T gate=%q, want the bd store under %q", result.Store, result.Diagnostic.PreflightGate, contract.PreflightCheckSchemaCompat)
 	}
 	if _, ok := NativeStandDownFor(scope); !ok {
 		t.Fatal("a deferred schema PASS cleared the stand-down latch")
