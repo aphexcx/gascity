@@ -850,8 +850,15 @@ func (cs *controllerState) runBeadCloseAutoclose(beadID string, store beads.Stor
 	// returns the same store, so this is identity today.
 	graphStore := cs.GraphBeadStore()
 	beadCloseAutocloseDispatch(beadID, func() {
+		// A close can wait behind other passes while the source reopens and
+		// acquires new attachments. Reuse the wisp pass's live parent read
+		// to validate the event before any of the three passes can act.
+		source, err := beads.HandlesFor(store).Live.Get(beadID)
+		if err != nil || source.Status != "closed" {
+			return
+		}
 		doConvoyAutocloseWith(store, identity, rec, beadID, os.Stderr, os.Stderr)
-		doWispAutocloseWith(store, identity, beadID, os.Stderr, graphStore)
+		autocloseWispAttachments(store, identity, source, os.Stderr, graphStore)
 		doMoleculeAutocloseWith(store, identity, storeRef, rec, beadID, os.Stderr, graphStore)
 	})
 }

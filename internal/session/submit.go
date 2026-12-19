@@ -19,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/sessionlog"
 )
@@ -753,15 +754,17 @@ func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
+		// The poller outlives this call. StartDetached still waits on it, so a
+		// long-running caller (the supervisor's session manager) reaps it when
+		// it exits instead of keeping it as a zombie.
+		if err := processgroup.StartDetached(cmd); err != nil {
 			return err
 		}
 		if err := writeSessionSubmitPollerPID(pidPath, cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Process.Release()
 			return err
 		}
-		return cmd.Process.Release()
+		return nil
 	})
 }
 
