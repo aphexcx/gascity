@@ -509,7 +509,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	}
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
 
-	state, previousHolds, err := loadState(cityPath)
+	state, previousQueue, previousHolds, err := loadState(cityPath)
 	if err != nil {
 		return err
 	}
@@ -542,12 +542,15 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 			state.DraftHolds[key] = hold
 		}
 	}
-	data, err := json.MarshalIndent(state, "", "  ")
+	data, err := json.Marshal(state)
 	if err != nil {
 		return fmt.Errorf("marshal nudge queue: %w", err)
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("write nudge queue: %w", err)
+	data = append(data, '\n')
+	if !bytes.Equal(data, previousQueue) {
+		if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), data, 0o644); err != nil {
+			return fmt.Errorf("write nudge queue: %w", err)
+		}
 	}
 	// Persist any expiry changes before lifting a hold. A failed hold
 	// write leaves the previous pending prefix and its replay marker intact.
@@ -593,7 +596,7 @@ func (state *State) archiveReceipts(dir string) error {
 		return fmt.Errorf("creating receipt archive: %w", err)
 	}
 	path := filepath.Join(dir, fmt.Sprintf("%x.json", sha256.Sum256(data)))
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o600); err != nil {
+	if err := fsys.WriteFileIfContentOrModeChangedAtomic(fsys.OSFS{}, path, data, 0o600); err != nil {
 		return fmt.Errorf("archiving delivery receipts: %w", err)
 	}
 	state.Deliveries = active
@@ -602,36 +605,36 @@ func (state *State) archiveReceipts(dir string) error {
 
 // LoadState reads both snapshots without taking the writer lock.
 func LoadState(cityPath string) (State, error) {
-	state, _, err := loadState(cityPath)
+	state, _, _, err := loadState(cityPath)
 	return state, err
 }
 
-func loadState(cityPath string) (State, []byte, error) {
-	state, err := loadQueue(cityPath)
+func loadState(cityPath string) (State, []byte, []byte, error) {
+	state, queueData, err := loadQueue(cityPath)
 	if err != nil {
-		return State{}, nil, err
+		return State{}, nil, nil, err
 	}
-	data, err := loadHolds(cityPath, &state.holdState)
+	holdData, err := loadHolds(cityPath, &state.holdState)
 	if err != nil {
-		return State{}, nil, err
+		return State{}, nil, nil, err
 	}
-	return state, data, nil
+	return state, queueData, holdData, nil
 }
 
-func loadQueue(cityPath string) (State, error) {
+func loadQueue(cityPath string) (State, []byte, error) {
 	data, err := os.ReadFile(StatePath(cityPath))
 	if errors.Is(err, os.ErrNotExist) {
-		return State{}, nil
+		return State{}, nil, nil
 	}
 	if err != nil {
-		return State{}, fmt.Errorf("read nudge queue: %w", err)
+		return State{}, nil, fmt.Errorf("read nudge queue: %w", err)
 	}
 	if len(data) == 0 {
-		return State{}, nil
+		return State{}, data, nil
 	}
 	var state State
 	if err := json.Unmarshal(data, &state); err != nil {
-		return State{}, fmt.Errorf("parse nudge queue: %w", err)
+		return State{}, nil, fmt.Errorf("parse nudge queue: %w", err)
 	}
 	for _, items := range [][]Item{state.Pending, state.InFlight} {
 		for i := range items {
@@ -646,7 +649,7 @@ func loadQueue(cityPath string) (State, error) {
 		}
 	}
 	SortState(&state)
-	return state, nil
+	return state, data, nil
 }
 
 // StatePath returns the persisted queue state path for a city.

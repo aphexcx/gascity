@@ -4286,7 +4286,7 @@ func existingPollerPID(pidPath, cityPath, sessionName, agentName string) (bool, 
 
 func writeNudgePollerPID(pidPath string, pid int) error {
 	data := []byte(fmt.Sprintf("%d\n", pid))
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, pidPath, data, 0o644); err != nil {
+	if err := fsys.WriteFileIfContentOrModeChangedAtomic(fsys.OSFS{}, pidPath, data, 0o644); err != nil {
 		return fmt.Errorf("write nudge poller pid: %w", err)
 	}
 	return nil
