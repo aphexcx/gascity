@@ -237,7 +237,7 @@ func withWithheldBeadsEnvLocked() (func(), error) {
 // the selected scoped values are projected, and both restorations happen
 // before the lock is released.
 func openNativeStorageWithoutAmbientEnvWithCredentialCommand(ctx context.Context, scopeRoot, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
-	if err := refuseNativeOpenUnderMigrateConsent(); err != nil {
+	if err := RefuseNativeOpenUnderMigrateConsent(); err != nil {
 		return nil, "", err
 	}
 	nativeDoltOpenEnvMu.Lock()
@@ -457,6 +457,17 @@ func OpenNativeDoltStoreAt(ctx context.Context, scopeRoot string, env map[string
 	return newNativeDoltStoreAt(ctx, scopeRoot, env, opts...)
 }
 
+// OpenNativeDoltStoreAtWithCredentialCommand is OpenNativeDoltStoreAt that
+// also projects credentialCommand as BEADS_DOLT_CREDENTIAL_COMMAND for the
+// open, under the same lock as env. The scoped projection does not carry that
+// key, so without this the linked library runs the ambient command, or none
+// and signs in with the static user. A caller that admitted the open on the
+// command it selected passes that command here; an empty one projects nothing
+// for the key, exactly as OpenNativeDoltStoreAt.
+func OpenNativeDoltStoreAtWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string, opts ...NativeDoltStoreOption) (*NativeDoltStore, error) {
+	return newNativeDoltStoreAtWithCredentialCommand(ctx, scopeRoot, env, credentialCommand, opts...)
+}
+
 func newNativeDoltStoreAt(parent context.Context, scopeRoot string, env map[string]string, opts ...NativeDoltStoreOption) (*NativeDoltStore, error) {
 	return newNativeDoltStoreAtWithCredentialCommand(parent, scopeRoot, env, "", opts...)
 }
@@ -502,6 +513,14 @@ func OpenNativeStorage(ctx context.Context, scopeRoot string, env map[string]str
 	return storage, err
 }
 
+// OpenNativeStorageWithCredentialCommand is OpenNativeStorage that projects
+// credentialCommand as OpenNativeDoltStoreAtWithCredentialCommand does, for a
+// reopen admitted on that command.
+func OpenNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string) (NativeStorage, error) {
+	storage, _, err := openNativeStorageWithCredentialCommand(ctx, scopeRoot, env, credentialCommand, false)
+	return storage, err
+}
+
 // OpenNativeStorageAtWithoutAmbientEnvWithCredentialCommand opens native
 // storage with the ambient BEADS_ namespace withheld and the selected
 // credential command projected for this one open. It is intended for a
@@ -528,7 +547,7 @@ func openNativeStorage(ctx context.Context, scopeRoot string, env map[string]str
 }
 
 func openNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
-	if err := refuseNativeOpenUnderMigrateConsent(); err != nil {
+	if err := RefuseNativeOpenUnderMigrateConsent(); err != nil {
 		return nil, "", err
 	}
 	restoreEnv, err := withNativeDoltOpenEnvAndCredentialCommand(env, credentialCommand)

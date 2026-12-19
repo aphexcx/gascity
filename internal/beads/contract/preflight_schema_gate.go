@@ -174,11 +174,38 @@ const (
 	schemaDeferredSummary   = "database schema deferred to native-open verification (external endpoint)"
 )
 
-// SchemaCheckDeferred reports whether a schema_compat result is the deferred
-// PASS of an external endpoint whose cursors gc could not read: no proof was
-// made, the library's open-time drift check is the gate.
+// schemaDriftDiagnostic is the AdditionalDiagnostics key a schema_compat FAIL
+// carries when the store is behind the linked library rather than ahead of it,
+// so a caller that records the failure (the stand-down monitor) keeps its
+// direction without reading the summary.
+const (
+	schemaDriftDiagnostic = "schema_drift"
+	schemaDriftBehind     = "behind"
+)
+
+// SchemaCheckBehind reports whether a schema_compat result is a FAIL for a
+// store BEHIND the linked library (no lane ahead of it): the library would
+// migrate it at an open, which is not the schema skew of a store ahead of it.
+func SchemaCheckBehind(result PreflightCheckResult) bool {
+	if result.ID != PreflightCheckSchemaCompat || result.State != PreflightCheckFail {
+		return false
+	}
+	for _, field := range result.Details.AdditionalDiagnostics {
+		if field.Key == schemaDriftDiagnostic && field.Value == schemaDriftBehind {
+			return true
+		}
+	}
+	return false
+}
+
+// SchemaCheckDeferred reports whether a schema_compat result is a deferred
+// PASS of an external endpoint whose cursors gc could not read: the
+// stand-down re-check's deferral, or the admission of a gateway open whose
+// cursors are verified over that open's own connection. Either way no proof
+// was made over gc's own SQL probe.
 func SchemaCheckDeferred(result PreflightCheckResult) bool {
-	return result.ID == PreflightCheckSchemaCompat && result.State == PreflightCheckPass && result.Summary == schemaDeferredSummary
+	return result.ID == PreflightCheckSchemaCompat && result.State == PreflightCheckPass &&
+		(result.Summary == schemaDeferredSummary || result.Summary == schemaGatewayDeferredSummary)
 }
 
 // CheckBDSeries runs the bd_series check on its own: FAIL when the bd CLI is a
@@ -277,6 +304,7 @@ func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
 				fmt.Sprintf("database %s-lane schema is v%d, ahead of the linked beads library's v%d (schema skew); gc uses the bd CLI", lane.name, lane.current, lane.ceiling),
 				details)
 		}
+		details.AdditionalDiagnostics = append(details.AdditionalDiagnostics, PreflightDetailField{Key: schemaDriftDiagnostic, Value: schemaDriftBehind})
 		return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckFail,
 			fmt.Sprintf("database %s-lane schema is v%d, behind the linked beads library's v%d: the library would migrate it one-way on open, so gc uses the bd CLI (to serve it natively, back it up and migrate it with `bd migrate schema` from a bd of the library's release series)", lane.name, lane.current, lane.ceiling),
 			details)
@@ -285,17 +313,37 @@ func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
 }
 
 // schemaDeferredAdmissionSummary is the schema_compat WARN Check records in
-// place of a deferred PASS.
+// place of a deferred PASS for an endpoint whose open is not a gateway's. It
+// is the deliberate bd CLI selection for such an endpoint, not a fault
+// (SchemaCheckDeferredToBdCLI).
 const schemaDeferredAdmissionSummary = "database schema could not be read on this external endpoint, and the linked beads library would migrate a store behind it on open, so gc does not open it natively; gc uses the bd CLI"
+
+// schemaGatewayDeferredSummary is the schema_compat PASS Check records for an
+// external endpoint whose cursors gc could not read but whose native open
+// authenticates as a gateway, which never migrates: the open is admitted, and
+// its opener verifies both cursors over the open's own connection.
+const schemaGatewayDeferredSummary = "database schema could not be read on this external endpoint; its native open authenticates as a gateway, which never migrates, and gc reads both schema cursors over that connection before serving it"
+
+// SchemaCheckDeferredToBdCLI reports whether a schema_compat result is the
+// admission WARN of an external endpoint gc could not read and does not open
+// as a gateway: the bd CLI is this release's deliberate store for it.
+func SchemaCheckDeferredToBdCLI(result PreflightCheckResult) bool {
+	return result.ID == PreflightCheckSchemaCompat && result.State == PreflightCheckWarn && result.Summary == schemaDeferredAdmissionSummary
+}
 
 // admissionSchemaCompat is checkSchemaCompat as the gate of a native open. A
 // deferred PASS proves nothing about the store's cursors, and the linked
-// library migrates a store behind it at the open itself, so the open is not
-// admitted on it: the deferral becomes a WARN, which no promotion overrides.
+// library migrates a store behind it at an ordinary open, so the open is
+// admitted on it only when it is a gateway open (NativeOpenIsGateway), which
+// migrates nothing and whose opener verifies the cursors over its own
+// connection. Any other deferral becomes a WARN, which no promotion overrides.
 func (c PreflightChecker) admissionSchemaCompat(scope string) PreflightCheckResult {
 	result := c.checkSchemaCompat(scope)
-	if SchemaCheckDeferred(result) {
-		return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckWarn, schemaDeferredAdmissionSummary, result.Details)
+	if !SchemaCheckDeferred(result) {
+		return result
 	}
-	return result
+	if c.NativeOpenIsGateway != nil && c.NativeOpenIsGateway(scope) {
+		return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckPass, schemaGatewayDeferredSummary, result.Details)
+	}
+	return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckWarn, schemaDeferredAdmissionSummary, result.Details)
 }
