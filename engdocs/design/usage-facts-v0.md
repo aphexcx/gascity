@@ -126,7 +126,9 @@ out-of-process sink (JSON `UsageFact` over stdin) for anyone who wants to forwar
 facts to their own aggregator. Constructed once in `newControllerState`
 (`api_state.go:86`), threaded via `worker.FactoryConfig` to the seams.
 
-**Durability — a transactional outbox, not an in-memory buffer.** An in-memory
+**Proposed transactional outbox.** The shipped reconcile scan uses three
+interval markers (see [v0 implementation status](#v0-implementation-status)).
+The original proposal below describes a stronger durability guarantee. An in-memory
 channel is not an outbox: the compute trigger clear (`clearLastWokeAt`, a
 synchronous-durable write, `session_reconcile.go:615`) happens before any async
 flush, so a crash in between loses the fact permanently and idempotency can't
@@ -200,17 +202,25 @@ yet settled.
   yet read `gc.current_run_id`, so cost facts still roll up per-session until a
   reader that consumes the recorded value lands (tracked as follow-up ga-2m8abf;
   see open question 1).
-- **Compute facts emit from a reconcile scan, not a transactional outbox.** The
-  reconcile tick scans the open session-bead snapshot it already loaded, emits a
-  fact for any bead in a terminal state lacking its
-  `usage_compute_emitted_at:<epoch>` marker, then writes the marker. This is
-  at-least-once: a crash between the durable sink append and the marker write
-  re-emits next tick, and `IdempotencyKey` collapses the duplicate at read time
-  (fix double-count, not under-count). The scan only sees the open set, so a
-  session closed directly from active without first reaching an open terminal
-  state (asleep/drained/archived/suspended/quarantined) is a known under-count.
-  The single-key marker sidesteps open question 3 (`beads.Tx` validation across
-  store impls).
+- **The reconcile tick accounts for terminal intervals.** It checks the open
+  session snapshot against three bead markers. Each stores the interval's
+  `awake_started_at` value, so a later wake ignores earlier markers.
+
+  | Marker | Effect when it matches the current interval |
+  | --- | --- |
+  | `usage_model_swept_at` | The model sweep settled. A compute retry skips that sweep. |
+  | `usage_compute_pending_at` | The sink accepted compute while the model sweep was pending. Retries skip the compute append, even after a restart. |
+  | `usage_compute_emitted_at` | Compute succeeded and the sweep settled. The snapshot filter skips the session before fetching its bead. |
+
+  A missing keyed Claude transcript keeps the interval open. The first terminal
+  lookup runs immediately. After recording compute, the process waits at least
+  30 seconds between unresolved lookups for that interval and key. A late file
+  can still settle the sweep and promote pending compute to emitted.
+
+  The sink append and marker write are separate. A crash or failed marker
+  write can replay a row. Readers collapse duplicates by `IdempotencyKey`.
+  The scan can miss a session closed directly from active before it reaches
+  an open terminal state (asleep, drained, archived, suspended or quarantined).
 - **The awake epoch is `awake_started_at` at nanosecond precision**, stamped
   fresh on every confirmed start/wake — both create-time `ConfirmStartedPatch`
   and the controller's `CommitStartedPatch` wake path — rather than a separate

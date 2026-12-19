@@ -157,7 +157,7 @@ func (h *SessionHandle) recordInvocationTelemetry(ctx context.Context) {
 	// window must reach, so invocations appended since the last pass are not
 	// lost to the fixed tail window.
 	cursor := strings.TrimSpace(pr.Metadata[sessionpkg.MetadataKeyInvocationUsageCursor])
-	usages, err := spec.extract(h.adapter, path, cursor)
+	usages, err := h.adapter.sessionInvocationUsage(providerFamily, path, cursor, pr.Metadata)
 	if err != nil {
 		slog.Debug("invocation telemetry: usage extraction failed; skipping",
 			slog.String("session_id", id), slog.String("provider", providerFamily), slog.Any("error", err))
@@ -173,7 +173,7 @@ func (h *SessionHandle) recordInvocationTelemetry(ctx context.Context) {
 	// cursor or the previous conversation's cursor. Fold the same batch a
 	// sweep would, since advancing past it makes the skipped rows unreachable.
 	fold := usagesAfterCursor
-	if providerFamily == "claude" && strings.TrimSpace(pr.Metadata["session_key"]) != "" {
+	if keyedClaudeUsage(providerFamily, pr.Metadata) {
 		fold = usagesSinceCursor
 	}
 	pending := fold(usages, cursor)
@@ -294,6 +294,19 @@ func modelUsageFact(u sessionlog.TailUsage, meta map[string]string, beadID, sess
 type invocationUsageSpec struct {
 	discover func(h *SessionHandle, id string, createdAt time.Time, meta map[string]string) string
 	extract  func(a SessionLogAdapter, path, cursorID string) ([]sessionlog.TailUsage, error)
+}
+
+func keyedClaudeUsage(family string, meta map[string]string) bool {
+	return family == "claude" && strings.TrimSpace(meta["session_key"]) != ""
+}
+
+// Both readers advance the same cursor. On first sight of a keyed Claude
+// transcript, either must reach back to the start of the bounded batch.
+func (a SessionLogAdapter) sessionInvocationUsage(family, path, cursor string, meta map[string]string) ([]sessionlog.TailUsage, error) {
+	if cursor == "" && keyedClaudeUsage(family, meta) {
+		return sessionlog.ExtractInitialUsageFromSearchPaths(a.SearchPaths, path)
+	}
+	return a.InvocationUsage(family, path, cursor)
 }
 
 // codexInvocationDiscoveryWindow bounds how far after the wake anchor a
@@ -530,7 +543,7 @@ func usagesSinceCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 // Coverage ceiling, per transcript family — the two families differ, and the
 // difference is deliberate:
 //
-//   - claude: cursor-bounded growth, capped at 16MB — once a cursor exists.
+//   - claude: cursor-bounded growth, capped at 16MB.
 //     SessionLogAdapter.TailUsage routes to sessionlog.ExtractTailUsageSince,
 //     whose window doubles from the 64KB tail until the persisted cursor is
 //     in view, the whole file is in view, or the growth cap is reached — so a
@@ -538,17 +551,9 @@ func usagesSinceCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 //     only its final few invocations. Only entries older than that capped
 //     window are lost, and the extractor logs the path, window, and cursor
 //     when it drops them.
-//     Before a cursor exists none of that applies. PersistInvocationUsageCursor
-//     no-ops on an empty value, so the cursor stays unset until some seam
-//     records an invocation; until then ExtractTailUsageSince short-circuits to
-//     one fixed tailChunkSize (64KB) read, never entering the growth loop and
-//     so never emitting the cap log. That first pass is the pre-change
-//     behavior — everything older than 64KB is dropped silently — and the
-//     cursor it then persists becomes the growth loop's stop condition, so no
-//     later pass reaches back across the gap. Both sweep lanes take this path:
-//     SweepSessionModelUsage and SweepSessionModelUsageAtPath share
-//     sweepResolvedTranscript, which reads the cursor from session-bead
-//     metadata.
+//     Before a cursor exists, a keyed session reads up to the same cap
+//     in one pass. A keyless session keeps the fixed 64KB tail because
+//     the workdir lookup can return a historical transcript.
 //   - codex: still the fixed 64KB tail, and still silently lossy.
 //     SessionLogAdapter.CodexTailUsage accepts the cursor and discards it, so a
 //     very long autonomous interval recovers only its final few invocations and
@@ -670,7 +675,7 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 	// window must reach, so a sweep that falls more than one window behind
 	// still recovers the whole backlog instead of the tail's last few entries.
 	cursor := strings.TrimSpace(meta[sessionpkg.MetadataKeyInvocationUsageCursor])
-	usages, extractErr := f.Adapter().InvocationUsage(family, path, cursor)
+	usages, extractErr := f.Adapter().sessionInvocationUsage(family, path, cursor, meta)
 	if extractErr != nil {
 		// Transient: a torn mid-write tail can fail the parse; retry on a later tick.
 		slog.Debug("model-usage sweep: usage extraction failed; will retry",

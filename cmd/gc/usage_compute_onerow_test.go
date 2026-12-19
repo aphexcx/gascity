@@ -9,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sessionlog"
+	"github.com/gastownhall/gascity/internal/usage"
 )
 
 // writeClaudeUsageTranscript writes a claude transcript holding one
@@ -37,6 +38,58 @@ func writeClaudeUsageTranscript(t *testing.T, path string, messageIDs ...string)
 	}
 	if err := os.WriteFile(path, body, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A missing keyed transcript can stay absent for the whole terminal interval.
+// Skip even the bead Get between attempts, but recover a late flush.
+func TestEmitDueComputeFactsBacksOffTerminalTranscriptMiss(t *testing.T) {
+	root := t.TempDir()
+	meta := map[string]string{
+		"state":            "asleep",
+		"session_name":     "claude-terminal",
+		"awake_started_at": liveSweepStart().Format(time.RFC3339),
+		"work_dir":         t.TempDir(),
+		"provider":         "claude",
+		"session_key":      "11111111-1111-4111-8111-111111111111",
+	}
+	h := newLiveSweepHarness(t, root, meta)
+	h.info.SessionKey = meta["session_key"]
+	store := &getCountingStore{Store: h.store}
+	h.cr.cs.cityBeadStore = store
+	h.tick()
+	store.reset()
+	h.tick()
+	if got := store.count(); got != 0 {
+		t.Errorf("immediate retry made %d Gets, want 0", got)
+	}
+
+	// A new key invalidates the delay, even in the same awake interval.
+	h.info.SessionKey = "22222222-2222-4222-8222-222222222222"
+	if err := h.store.SetMetadata(h.beadID, "session_key", h.info.SessionKey); err != nil {
+		t.Fatal(err)
+	}
+	store.reset()
+	h.tick()
+	if store.count() == 0 {
+		t.Fatal("the old conversation suppressed the new key's first lookup")
+	}
+	writeClaudeUsageTranscript(t, filepath.Join(root, sessionlog.ProjectSlug(meta["work_dir"]), h.info.SessionKey+".jsonl"), "msg-late")
+	h.meta["session_key"] = h.info.SessionKey
+	h.expireSweepThrottle()
+	h.tick()
+	if got := h.cursor(t); got != "msg-late" {
+		t.Errorf("cursor after late flush = %q, want msg-late", got)
+	}
+	if got := rawSinkFactCount(t, h.sinkPath, usage.KindCompute); got != 1 {
+		t.Errorf("got %d compute rows across retries, want 1", got)
+	}
+	b, err := h.store.Get(h.beadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Metadata[usageComputeEmittedAtKey] != h.info.AwakeStartedAt {
+		t.Fatal("late flush did not close the interval")
 	}
 }
 
