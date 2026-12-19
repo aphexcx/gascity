@@ -23,10 +23,9 @@
 #
 # Self-test: scripts/harness_reap_test.go (run by go test ./scripts).
 
-# PID of the supervised run's process-group leader, published so a caller's
-# signal trap can tear the group down. Empty when no run is in flight.
-# shellcheck disable=SC2034  # read by the sourcing entrypoints' signal traps
+# Publish both groups for the caller's signal and exit traps.
 gc_harness_supervised_pgid=""
+gc_harness_watchdog_pgid=""
 
 # gc_harness_duration_seconds converts a Go-style duration of the form
 # <n>[s|m|h] (a bare <n> is seconds) to whole seconds on stdout. It fails on
@@ -98,14 +97,25 @@ gc_harness_watchdog() {
   gc_harness_signal_group "$pgid" KILL
 }
 
+# Disarm the watchdog and its sleep before draining the product group. The
+# leader may have exited while a descendant it spawned is still running.
+gc_harness_stop_supervised() {
+  if [[ -n "$gc_harness_watchdog_pgid" ]]; then
+    gc_harness_signal_group "$gc_harness_watchdog_pgid" KILL
+    wait "$gc_harness_watchdog_pgid" 2>/dev/null || true
+    gc_harness_watchdog_pgid=""
+  fi
+  gc_harness_terminate_group "$gc_harness_supervised_pgid"
+  gc_harness_supervised_pgid=""
+}
+
 # gc_harness_run_supervised runs a command in its own process group under a
 # watchdog and returns the command's exit status.
 #
 #   gc_harness_run_supervised <label> <deadline-seconds|""> <quit-grace> -- cmd...
 #
 # An empty deadline runs without a watchdog. The caller is expected to trap
-# INT/TERM/EXIT and call gc_harness_terminate_group "$gc_harness_supervised_pgid"
-# so a signal to the runner tears down the run rather than orphaning it.
+# INT/TERM/HUP/EXIT and call gc_harness_stop_supervised to tear down both groups.
 gc_harness_run_supervised() {
   local label="${1}" deadline="${2}" quit_grace="${3}"
   shift 3
@@ -121,11 +131,10 @@ gc_harness_run_supervised() {
   esac
   set -m
   "$@" &
-  local job_pgid=$!
+  gc_harness_supervised_pgid=$!
   if (( monitor_was_on == 0 )); then
     set +m
   fi
-  gc_harness_supervised_pgid="$job_pgid"
 
   # The watchdog gets a process group of its own, for two separate reasons.
   # It must not be inside the supervised group, or its own first signal would
@@ -136,27 +145,18 @@ gc_harness_run_supervised() {
   # caller's stdout pipe, which keeps the caller's read blocked for the full
   # remaining budget. That is the very failure this file exists to prevent,
   # reintroduced one level up.
-  local watchdog_pgid=""
   if [[ -n "$deadline" ]]; then
     set -m
-    gc_harness_watchdog "$job_pgid" "$deadline" "$quit_grace" "$label" &
-    watchdog_pgid=$!
+    gc_harness_watchdog "$gc_harness_supervised_pgid" "$deadline" "$quit_grace" "$label" &
+    gc_harness_watchdog_pgid=$!
     if (( monitor_was_on == 0 )); then
       set +m
     fi
   fi
 
   local status=0
-  wait "$job_pgid" || status=$?
-
-  if [[ -n "$watchdog_pgid" ]]; then
-    gc_harness_signal_group "$watchdog_pgid" KILL
-    wait "$watchdog_pgid" 2>/dev/null || true
-  fi
-  # The group leader can exit while a descendant it spawned is still running;
-  # that descendant is the orphan this whole file exists to prevent.
-  gc_harness_terminate_group "$job_pgid"
-  gc_harness_supervised_pgid=""
+  wait "$gc_harness_supervised_pgid" || status=$?
+  gc_harness_stop_supervised
   return "$status"
 }
 

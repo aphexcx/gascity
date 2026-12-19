@@ -137,8 +137,10 @@ func (f *reapFixture) start(t *testing.T, extraEnv ...string) *exec.Cmd {
 	}
 	t.Cleanup(func() {
 		// Never leave the runner or its tree behind, whatever the assertions did.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
+		if cmd.ProcessState == nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Wait()
+		}
 	})
 	return cmd
 }
@@ -153,6 +155,9 @@ func waitWithin(t *testing.T, cmd *exec.Cmd, within time.Duration) error {
 	case err := <-done:
 		return err
 	case <-time.After(within):
+		// Finish the outstanding Wait before cleanup can try to reap again.
+		_ = cmd.Process.Kill()
+		<-done
 		t.Fatalf("runner did not exit within %s", within)
 		return nil
 	}
@@ -186,9 +191,9 @@ func waitForPIDFile(t *testing.T, path string, within time.Duration) int {
 	return 0
 }
 
-// processGone reports whether pid has left the process table, polling until
-// within elapses. A zombie awaiting init's reap still answers to signal 0, so
-// this tolerates a short settle window rather than sampling once.
+// processGone waits up to within for a PID (or a negative process group ID)
+// to leave the process table. A zombie awaiting init's reap still answers
+// to signal 0, so allow a short settle window.
 func processGone(pid int, within time.Duration) bool {
 	deadline := time.Now().Add(within)
 	for time.Now().Before(deadline) {
@@ -223,8 +228,36 @@ echo $$ > %q
 exec sleep %d
 `, pidFile, fixtureLifetimeSeconds))
 
-	cmd := fixture.start(t)
-	descendant := waitForPIDFile(t, pidFile, reapStartupBudget(t))
+	// Observe the watchdog's sleep (1m timeout + 1m grace) before signaling.
+	// The product can publish its PID before the runner launches the watchdog.
+	watchdogFile := filepath.Join(pidDir, "watchdog-sleep.pid")
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(fixture.binDir, "sleep"), fmt.Sprintf(`#!/bin/sh
+if [ "$1" = 120 ]; then echo $$ > %q; fi
+exec %q "$@"
+`, watchdogFile, sleep))
+
+	cmd := fixture.start(t, "GO_TEST_WATCHDOG_GRACE=1m")
+	deadline := time.Now().Add(reapStartupBudget(t))
+	waitForGroup := func(path string) int {
+		t.Helper()
+		pid := waitForPIDFile(t, path, time.Until(deadline))
+		pgid, err := syscall.Getpgid(pid)
+		if err != nil || pgid <= 1 || pgid == syscall.Getpgrp() {
+			t.Fatalf("fixture PID %d has invalid process group %d: %v", pid, pgid, err)
+		}
+		t.Cleanup(func() {
+			if t.Failed() {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}
+		})
+		return pgid
+	}
+	product := waitForGroup(pidFile)
+	watchdog := waitForGroup(watchdogFile)
 
 	// Kill only the runner, the way a dead driver, a closed session, or a
 	// killed parent chain does. Its descendants must not survive it.
@@ -232,8 +265,14 @@ exec sleep %d
 		t.Fatalf("signal runner: %v", err)
 	}
 
-	if !processGone(descendant, 20*time.Second) {
-		t.Fatalf("descendant pid %d survived the runner's termination: the shard runner orphaned its test process tree", descendant)
+	if err := waitWithin(t, cmd, 20*time.Second); err == nil {
+		t.Fatal("runner exited successfully after SIGTERM")
+	}
+	if !processGone(-product, 20*time.Second) {
+		t.Errorf("test process group %d survived the runner's termination", product)
+	}
+	if !processGone(-watchdog, 20*time.Second) {
+		t.Errorf("watchdog process group %d survived the runner's termination", watchdog)
 	}
 }
 
@@ -257,24 +296,21 @@ func TestGoTestShardWatchdogKillsARunThatDefeatsGoTimeout(t *testing.T) {
     while [ "$(date +%%s)" -lt "$end" ] ; do sleep 1 ; done
 `, pidFile, fixtureLifetimeSeconds))
 
-	start := time.Now()
 	cmd := fixture.start(t,
 		"GO_TEST_TIMEOUT=2s",
 		"GO_TEST_WATCHDOG_GRACE=2s",
 	)
 	wedged := waitForPIDFile(t, pidFile, reapStartupBudget(t))
 
-	err := waitWithin(t, cmd, 90*time.Second)
-	elapsed := time.Since(start)
+	// Only the wedged run spends the watchdog budget. The runner's metadata
+	// probes and test enumeration have their own startup deadline above.
+	err := waitWithin(t, cmd, watchdogLimit)
 	if err == nil {
 		t.Fatalf("runner exited 0; a watchdog kill must be a failure.\n%s", fixture.output())
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) {
 		t.Fatalf("wait runner: %v\n%s", err, fixture.output())
-	}
-	if elapsed > watchdogLimit {
-		t.Fatalf("watchdog took %s to fire with a 2s timeout and 2s grace", elapsed)
 	}
 	if out := fixture.output(); !strings.Contains(out, "watchdog") {
 		t.Fatalf("runner gave no watchdog diagnostic; output:\n%s", out)
