@@ -480,32 +480,26 @@ func healExpiredTimersInfo(info sessionpkg.Info, sessFront *sessionpkg.Store, cl
 	return info
 }
 
-// checkStability detects dead sessions that still have last_woke_at. Provider
-// rate-limit screens are retried until the hold metadata persists; ordinary
-// crash wake failures are counted only inside stabilityThreshold.
-//
-// Production callers must run checkRateLimitStability before healState and
-// pass nil here after healing. That ordering preserves continuation metadata
-// for provider rate-limit screens while still letting crash recovery clear
-// stale continuation identity after advisory state has been healed.
-// Edge-triggered: clears last_woke_at after recording so the same crash
-// is counted exactly once. Drain-aware: draining sessions died by request,
-// not by crash.
-//
-// Returns (info, true) when a stability event was recorded, where info is the
-// snapshot advanced by every write on that path (front-door migration Step 6d,
-// write-returns-Info, STEP6-PREPASS-AUDIT group 2). Returns (info, false)
-// otherwise with the input Info unchanged (no write occurred).
-func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, clk clock.Clock, peek func(lines int) (string, error)) (sessionpkg.Info, bool) {
-	if next, handled, err := checkRateLimitStability(info, cfg, alive, dt, sessFront, clk, peek); handled || err != nil {
-		return next, true
+// checkSessionExit applies the post-heal decision once. The provider screen
+// has already been checked before healing, while its metadata was intact.
+func checkSessionExit(info sessionpkg.Info, cfg *config.City, facts sessionpkg.ExitFacts, sessFront *sessionpkg.Store, clk clock.Clock) (sessionpkg.Info, sessionpkg.ExitOutcome) {
+	exit := sessionpkg.DecideSessionExit(facts)
+	switch exit {
+	case sessionpkg.ExitRapidCrash:
+		info = recordWakeFailure(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg), false)
+		info = clearLastWokeAt(info, sessFront)
+	case sessionpkg.ExitChurn:
+		info = recordChurn(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg))
+		info = clearLastWokeAt(info, sessFront)
+	case sessionpkg.ExitProductiveDeath:
+		info = clearChurn(info, sessFront)
+	case sessionpkg.ExitNone:
+		// Consume the old wake once, without disturbing a live start lease.
+		if !facts.Alive && facts.WokeBeforeControllerStart && !facts.PendingCreateStartInFlight {
+			info = clearLastWokeAt(info, sessFront)
+		}
 	}
-	if sessionpkg.DecideSessionExit(sessionExitFactsInfo(info, cfg, alive, dt, clk)) != sessionpkg.ExitRapidCrash {
-		return info, false
-	}
-	info = recordWakeFailure(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg), false)
-	info = clearLastWokeAt(info, sessFront)
-	return info, true
+	return info, exit
 }
 
 // checkRateLimitStability runs the provider-screen lane of the
@@ -524,7 +518,7 @@ func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drai
 // On every path that writes nothing (no-hit or persist error) the input Info is
 // returned unchanged.
 func checkRateLimitStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, clk clock.Clock, peek func(lines int) (string, error)) (sessionpkg.Info, bool, error) {
-	facts := sessionExitFactsInfo(info, cfg, alive, dt, clk)
+	facts := sessionExitFactsInfo(info, cfg, alive, dt, clk, time.Time{})
 	facts.ScreenAvailable = peek != nil
 	dec := sessionpkg.DecideSessionExit(facts)
 	for dec == sessionpkg.ExitGatherScreen {
@@ -557,16 +551,22 @@ func checkRateLimitStability(info sessionpkg.Info, cfg *config.City, alive bool,
 // decider from the typed exit-decision mirrors. Info applies the identical
 // TrimSpace=="true" for PendingCreateClaim, and its SleepReason/LastWokeAt fields
 // are verbatim raw mirrors. The provider-screen fact is gathered on demand by
-// checkStability when the decider asks for it.
-func sessionExitFactsInfo(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, clk clock.Clock) sessionpkg.ExitFacts {
+// checkRateLimitStability before state healing.
+func sessionExitFactsInfo(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, clk clock.Clock, controllerStartedAt time.Time) sessionpkg.ExitFacts {
 	var startupTimeout time.Duration
 	subprocess := false
 	if cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 		subprocess = cfg.Session.Provider == "subprocess"
 	}
+	var wokeBeforeStart bool
+	if !alive && !controllerStartedAt.IsZero() && info.LastWokeAt != "" {
+		woke, err := time.Parse(time.RFC3339, info.LastWokeAt)
+		wokeBeforeStart = err == nil && woke.Before(controllerStartedAt)
+	}
 	return sessionpkg.ExitFacts{
 		Alive:                      alive,
+		WokeBeforeControllerStart:  wokeBeforeStart,
 		SubprocessProvider:         subprocess,
 		DrainPending:               dt != nil && dt.get(info.ID) != nil,
 		PendingCreateClaim:         info.PendingCreateClaim,
@@ -691,7 +691,7 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 	// treats the next wake as a first start (--session-id) rather than a
 	// resume (--resume) of a conversation that no longer exists.
 	//
-	// checkStability runs after healState, and healState may already have
+	// checkSessionExit runs after healState, and healState may already have
 	// cleared session_key for an unexpected death before recordWakeFailure
 	// runs. Clear started_config_hash whenever either field is set so the
 	// recovery remains correct in that call order and for any skewed state
@@ -754,34 +754,6 @@ func clearWakeFailures(info sessionpkg.Info, sessFront *sessionpkg.Store) sessio
 		return info
 	}
 	return next
-}
-
-// checkChurn detects repeated non-productive wake→die cycles (context
-// exhaustion death spirals). Unlike checkStability which catches rapid
-// crashes (< stabilityThreshold), this catches sessions that survive past
-// the stability threshold but die before being productive.
-//
-// Returns (info, churned): churned=true if a churn event was recorded (caller
-// should skip further processing for this session), and info is the snapshot
-// advanced by every write on either exit path (front-door migration Step 6d,
-// write-returns-Info, STEP6-PREPASS-AUDIT group 5). The default (rapid-crash)
-// path writes nothing and returns the input Info unchanged.
-func checkChurn(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, clk clock.Clock) (sessionpkg.Info, bool) {
-	switch sessionpkg.DecideSessionExit(sessionExitFactsInfo(info, cfg, alive, dt, clk)) {
-	case sessionpkg.ExitChurn:
-		info = recordChurn(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg))
-		// Clear last_woke_at so this death is not re-counted next tick
-		// (edge-triggered, same pattern as checkStability).
-		info = clearLastWokeAt(info, sessFront)
-		return info, true
-	case sessionpkg.ExitProductiveDeath:
-		// Session was productive — clear any stale churn count so it
-		// doesn't carry over and cause premature quarantine next time.
-		return clearChurn(info, sessFront), false
-	default:
-		// Rapid crashes belong to checkStability, which ran first.
-		return info, false
-	}
 }
 
 func isDeliberateSleepReason(reason string) bool {

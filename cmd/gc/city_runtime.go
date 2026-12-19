@@ -101,6 +101,9 @@ var orderRescanInterval = time.Minute
 // across runController and controllerLoop. A machine-wide supervisor can
 // instantiate multiple CityRuntimes — one per registered city.
 type CityRuntime struct {
+	// Fixed across ticks so a restart's downtime is never charged to a session.
+	controllerStartedAt time.Time
+
 	// Shared by this city's nudge backstops and targeted demand tick.
 	claimRefusals claimRefusalLog
 
@@ -554,6 +557,7 @@ func (cr *CityRuntime) crashTrack() crashTracker {
 // the per-city main loop — it watches config, reconciles agents, runs
 // wisp GC, and dispatches orders.
 func (cr *CityRuntime) run(ctx context.Context) {
+	cr.controllerStartedAt = time.Now()
 	// Reaching run() means every init-failure/discard point is behind us:
 	// this runtime is the live owner of the city, so its shutdown() is the
 	// one allowed to tear the provider's shared server down.
@@ -2974,6 +2978,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 	})
 	phaseStart = time.Now()
 	reconcileStartOptions := []startExecutionOption{
+		withControllerStartedAt(cr.controllerStartedAt),
 		withWorkStartFailurePolicy(cr.workStartFailurePolicy(store, rigStores)),
 		withAsyncStartExecution(),
 		withAsyncStartFollowUp(cr.requestAsyncStartFollowUpTick),
@@ -3532,8 +3537,8 @@ func sweepUndesiredPoolSessionBeads(
 		//
 		// The guard must only match the post-create window, not crash/
 		// churn/start-failure paths that ALSO clear last_woke_at
-		// (checkStability, checkChurn, and the start-failure branch in
-		// session_lifecycle_parallel.go all clear last_woke_at on beads
+		// (checkSessionExit and the start-failure branch in
+		// session_lifecycle_parallel.go both clear last_woke_at on beads
 		// that may already be state=active). We distinguish by the
 		// per-start marker creation_complete_at, written atomically with
 		// the state transition by CommitStartedPatch / ConfirmStartedPatch
