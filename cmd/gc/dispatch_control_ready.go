@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"strings"
@@ -60,13 +59,18 @@ const controlReadyExcludeType = "epic"
 // truncation is at least observable.
 const controlReadyFallbackLimit = 5000
 
-// controlReadyCacheTTL bounds how long a primed control-ready snapshot is
-// reused before the next tick re-primes it. A fresh CachingStore is built
-// per drain invocation's first tick and reused for every ready bead
-// processed in that invocation without any further bd calls; the TTL just
-// caps how stale that snapshot can get across invocations (e.g. across the
-// --follow loop's wake cycles) without needing a persistent, event-fed cache
-// for the life of the process.
+// controlReadyCacheTTL bounds how long a primed control-ready snapshot answers
+// a drain's listing before the next listing primes it again.
+//
+// A snapshot is dropped sooner when it is known to be stale: when the drain has
+// just processed a control bead (its own writes changed the ledger), and when a
+// bead event from a ledger the dispatcher reads woke the --follow loop
+// (invalidateControlReadyCache). The TTL bounds how late the loop sees a change
+// that publishes no event, such as a raw bd write closing a step bead.
+//
+// It stays shorter than the --follow loop's backoff cap
+// (workflowServeMaxIdleSleep): every sweep at the cap reads the ledgers again,
+// so a change that publishes no event is dispatched by the next capped sweep.
 const controlReadyCacheTTL = 3 * time.Second
 
 // parsedControlReadyQuery holds the values workflowServeControlReadyQueryForBeads
@@ -414,6 +418,15 @@ var controlReadyCacheRegistry = struct {
 	byDir map[string]*controlReadyCacheEntry
 }{byDir: make(map[string]*controlReadyCacheEntry)}
 
+// invalidateControlReadyCache drops the primed snapshot for dir, so the next
+// listing for dir reads its ledgers again instead of answering from a snapshot
+// taken before a change the caller knows about.
+func invalidateControlReadyCache(dir string) {
+	controlReadyCacheRegistry.mu.Lock()
+	delete(controlReadyCacheRegistry.byDir, dir)
+	controlReadyCacheRegistry.mu.Unlock()
+}
+
 // controlReadyCacheEntry holds a primed snapshot per leg for one scope dir.
 // Its backing stores are closed when controlReadyCachesFor returns, once every
 // leg has primed, so an entry is a set of CLOSED-backing snapshots: it
@@ -592,11 +605,10 @@ func tryControlReadyFromCacheOrFallback(workQuery, dir string, env map[string]st
 	}
 
 	cityPath := cityForStoreDir(dir)
-	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	envList := mergeRuntimeEnv(os.Environ(), env)
 
 	if !parsed.includeEphemeral {
-		if caches := controlReadyCachesFor(dir, cityPath, cfg); len(caches) > 0 {
+		if caches := controlReadyCachesFor(dir, cityPath, workflowServeCityConfig(cityPath)); len(caches) > 0 {
 			if ready, ok := cachedControlReadyUnion(caches); ok {
 				return beadsToHookBeads(evaluateControlReady(ready, parsed, envList)), true, nil
 			}

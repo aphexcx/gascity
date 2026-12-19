@@ -30,6 +30,14 @@ only for bead events of the ledgers it reads (its own store and the graph
 binding); the `serve wake-scope` line it writes at start names the id prefixes
 it wakes for, or says `unscoped` when it wakes for every bead event.
 
+A serving dispatcher reads the city config once, and again only when a file it
+came from changes (city.toml, the city's pack.toml and fragments, an imported
+pack's pack.toml, packs.lock or `.gc/site.toml`). A config that fails to load
+is written once as `serve config-load-error`, and the dispatcher keeps the
+config it had. Its ready queue answers from a snapshot that it reads again after
+each cycle that dispatched a bead, after each bead event that woke it, and once
+the snapshot is 3 s old, so every sweep at the 5 s backoff cap reads the ledgers.
+
 ## Fast Incident Workflow
 
 From the city root, start detail tracing on the exact normalized template:
