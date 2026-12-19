@@ -4528,13 +4528,40 @@ func TestCanonicalPoolRoutedRestallAfterRetry(t *testing.T) {
 	}
 }
 
-func TestCanonicalPoolRoutedDeferredCreateBound(t *testing.T) {
-	t.Run("original ticket", func(t *testing.T) { checkDeferredCreateBound(t, false) })
-	t.Run("rebound before first start", func(t *testing.T) { checkDeferredCreateBound(t, true) })
+func TestCanonicalPoolRoutedPendingAtStartLimit(t *testing.T) {
+	cfg, store, pending := canonicalPoolFixture(t, "creating", "", "")
+	pending.Metadata[beadmeta.TriggerBeadIDMetadataKey] = "withdrawn"
+	snapshot := newSessionBeadSnapshot([]beads.Bead{pending})
+	preferred, ok := snapshot.FindInfoByID(pending.ID)
+	if !ok {
+		t.Fatal("missing pending session")
+	}
+	route := poolRoute{template: "lane", work: storeScopedBeadKey{ID: "waiting", StoreRef: "city"}}
+	bp := &agentBuildParams{
+		city: cfg, beadStore: store, sessionBeads: snapshot,
+		poolRoutes: map[poolRoute]bool{route: true}, poolHistory: make(poolSlotHistory),
+	}
+	// The old holder is gone. Rebinding a pending create to its ticket
+	// must respect the same budget and delivered alert as a fresh request.
+	bp.observePoolSlot(route, "retired", false)
+	retry := bp.poolHistory[route]
+	retry.starts.Store(poolSlotRetryLimit)
+	retry.delivery.delivered = true
+	req := SessionRequest{
+		Tier: "new", SessionBeadID: pending.ID,
+		WorkBeadID: route.work.ID, WorkStoreRef: route.work.StoreRef,
+	}
+	got, _, plan, err := selectOrPlanPoolSessionBead(bp, &cfg.Agents[0], route.template, &preferred,
+		req, time.Time{}, map[string]bool{}, map[int]bool{})
+	if err == nil || !strings.Contains(err.Error(), "failed to claim waiting") || got.ID != "" || plan != nil {
+		t.Fatalf("spent route selected %q, plan %v, err %v, want start-limit refusal", got.ID, plan, err)
+	}
+	if len(bp.poolSlotAlerts) != 0 {
+		t.Fatal("already delivered stall alert queued again")
+	}
 }
 
-func checkDeferredCreateBound(t *testing.T, rebind bool) {
-	t.Helper()
+func TestCanonicalPoolRoutedDeferredCreateBound(t *testing.T) {
 	const lanes = config.DefaultMaxWakesPerTick + 3
 	cfg := &config.City{
 		Workspace: config.Workspace{Name: "test-city"},
@@ -4547,45 +4574,62 @@ func checkDeferredCreateBound(t *testing.T, rebind bool) {
 			Name: name, StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(1),
 		})
 		createRoutedReadyBeadForReplacement(t, store, name, "waiting")
-		if rebind {
-			createRoutedReadyBeadForReplacement(t, store, name, "next")
-		}
 	}
 	cr, sp, mailbox := canonicalPoolRuntime(t, cfg, store)
+	// Creation and starting have separate budgets. Create every record
+	// before the first tick so fair-share rotation cannot change which
+	// cases are available when the default wake limit defers three.
+	cfg.Daemon.MaxWakesPerTick = intPtr(lanes)
+	planned := cr.buildDesiredState(cr.loadSessionBeadSnapshot(), nil)
+	cfg.Daemon.MaxWakesPerTick = nil
 	tick := unclaimedPoolTick(t, cr, sp, store)
 	starts := make(map[string]int)
-	for pass := 1; pass <= 8; pass++ {
+	for _, lane := range tick() {
+		starts[lane]++
+	}
+	sessions, err := loadSessionBeads(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deferred []beads.Bead
+	for _, b := range sessions {
+		if starts[b.Metadata["template"]] == 0 {
+			deferred = append(deferred, b)
+		}
+	}
+	if len(deferred) != 3 {
+		t.Fatalf("got %d deferred creates after first tick, want 3", len(deferred))
+	}
+	// Leave one on its original ticket, rebind one before its first
+	// start, and give the third a budget spent by a retired holder.
+	rebound, spent := deferred[1], deferred[2]
+	if err := store.Close(rebound.Metadata[beadmeta.TriggerBeadIDMetadataKey]); err != nil {
+		t.Fatal(err)
+	}
+	createRoutedReadyBeadForReplacement(t, store, rebound.Metadata["template"], "next")
+	retry := planned.State[spent.Metadata["session_name"]].routedPoolRetry
+	if retry == nil {
+		t.Fatal("missing routed start history for deferred create")
+	}
+	retry.holder = "retired"
+	retry.starts.Store(poolSlotRetryLimit)
+	retry.delivery.delivered = true
+	for range 7 {
 		for _, lane := range tick() {
 			starts[lane]++
 		}
-		if rebind && pass == 3 {
-			// Withdraw the actual trigger of each unstarted record. The next
-			// build must charge its first start to the replacement ticket.
-			sessions, err := loadSessionBeads(store)
-			if err != nil {
-				t.Fatal(err)
-			}
-			closed := 0
-			for _, b := range sessions {
-				if starts[b.Metadata["template"]] == 0 {
-					if err := store.Close(b.Metadata[beadmeta.TriggerBeadIDMetadataKey]); err != nil {
-						t.Fatal(err)
-					}
-					closed++
-				}
-			}
-			if closed == 0 {
-				t.Fatal("no deferred creates to rebind")
-			}
-		}
 	}
 	for _, a := range cfg.Agents {
-		if got := starts[a.Name]; got != 3 {
-			t.Errorf("%s: got %d starts, want 3 including deferred creates", a.Name, got)
+		want := poolSlotRetryLimit
+		if a.Name == spent.Metadata["template"] {
+			want = 0
+		}
+		if got := starts[a.Name]; got != want {
+			t.Errorf("%s: got %d starts, want %d including deferred creates", a.Name, got, want)
 		}
 	}
-	if msgs, err := mailbox.Inbox(cfg.Session.ParkAlertTo); err != nil || len(msgs) != lanes {
-		t.Fatalf("got %d alerts, want one per lane (err %v)", len(msgs), err)
+	if msgs, err := mailbox.Inbox(cfg.Session.ParkAlertTo); err != nil || len(msgs) != lanes-1 {
+		t.Fatalf("got %d alerts, want one per newly stalled lane (err %v)", len(msgs), err)
 	}
 }
 

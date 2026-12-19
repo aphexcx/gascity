@@ -4805,6 +4805,17 @@ func selectOrPlanPoolSessionBead(
 	if cfgAgent == nil {
 		return session.Info{}, 0, nil, fmt.Errorf("pool template %q has no configured agent", template)
 	}
+	// A pending create can rebind to a ticket that already spent its
+	// starts. Check that route before accepting the preferred session.
+	route, routed := bp.canonicalPoolRoute(cfgAgent, request)
+	if retry := bp.poolHistory[route]; routed && retry != nil && retry.starts.Load() >= poolSlotRetryLimit {
+		// A live holder can still finish claiming. Only suppress another
+		// cold start, including a replacement for a retired holder.
+		if holder, ok := bp.sessionBeads.FindInfoByID(retry.holder); !ok || !poolSessionIsLiveInfo(holder) {
+			bp.observePoolSlot(route, retry.holder, true)
+			return session.Info{}, 0, nil, fmt.Errorf("pool %q session %s failed to claim %s after %d cold runtime starts", template, retry.holder, request.WorkBeadID, retry.starts.Load())
+		}
+	}
 	// Resume tier: reuse the session that has in-progress work assigned.
 	if preferred != nil && request.Tier != "resume" && !bp.poolSessionMatchesTriggerRig(template, *preferred, request) {
 		preferred = nil
@@ -4836,15 +4847,6 @@ func selectOrPlanPoolSessionBead(
 		}
 		info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, *preferred)
 		return info, slot, nil, err
-	}
-	route, routed := bp.canonicalPoolRoute(cfgAgent, request)
-	if retry := bp.poolHistory[route]; routed && retry != nil && retry.starts.Load() >= poolSlotRetryLimit {
-		// A live holder can still finish claiming. Only suppress another
-		// cold start, including a replacement for a retired holder.
-		if holder, ok := bp.sessionBeads.FindInfoByID(retry.holder); !ok || !poolSessionIsLiveInfo(holder) {
-			bp.observePoolSlot(route, retry.holder, true)
-			return session.Info{}, 0, nil, fmt.Errorf("pool %q session %s failed to claim %s after %d cold runtime starts", template, retry.holder, request.WorkBeadID, retry.starts.Load())
-		}
 	}
 	if canonical, ok := findReusableCanonicalNonExpandingPoolSessionInfoForRequest(bp, cfgAgent, template, request, decisionTime, used); ok {
 		slot := claimDesiredPoolSlotInfo(bp.city, cfgAgent, canonical, usedSlots)
