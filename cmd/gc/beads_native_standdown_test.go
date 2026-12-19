@@ -48,6 +48,9 @@ type fakeStandDownChecker struct {
 	schemaSeen    []string
 	inFlight      int
 	maxInFlight   int
+	// schemaResults, when it holds a scope, is that scope's schema_compat
+	// result as given (a real checker's FAIL, with its diagnostics).
+	schemaResults map[string]contract.PreflightCheckResult
 }
 
 func (f *fakeStandDownChecker) CheckBDSeries() contract.PreflightCheckResult {
@@ -87,6 +90,9 @@ func (f *fakeStandDownChecker) CheckSchemaCompat(scope string) contract.Prefligh
 	f.schemaSeen = append(f.schemaSeen, filepath.Clean(scope))
 	if f.deferred[filepath.Clean(scope)] {
 		return contract.PreflightCheckResult{ID: contract.PreflightCheckSchemaCompat, State: contract.PreflightCheckPass, Summary: "database schema deferred to native-open verification (external endpoint)"}
+	}
+	if result, ok := f.schemaResults[filepath.Clean(scope)]; ok {
+		return result
 	}
 	state := f.schema[filepath.Clean(scope)]
 	if state == "" {

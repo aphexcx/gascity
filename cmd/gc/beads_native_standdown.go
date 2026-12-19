@@ -428,7 +428,11 @@ func (m *nativeStandDownMonitor) check(live []string, checker nativeStandDownChe
 		}
 		delete(m.deferred, scopes[i])
 		if result.State == contract.PreflightCheckFail {
-			beads.StandDownNativeScope(scopes[i], string(result.ID), result.Summary)
+			gate := string(result.ID)
+			if contract.SchemaCheckBehind(result) {
+				gate = beads.BeadsGateSchemaBehind
+			}
+			beads.StandDownNativeScope(scopes[i], gate, result.Summary)
 		}
 	}
 }

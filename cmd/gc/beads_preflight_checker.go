@@ -27,6 +27,10 @@ func newBeadsPreflightChecker(cityPath, provider string) contract.PreflightCheck
 		BDContext:                 preflightBDContextReader(cityPath),
 		DatabaseProjectID:         preflightDatabaseProjectIDReader(cityPath),
 		DeferIdentityToNativeOpen: preflightIdentityDeferredReader(cityPath),
+		// An external endpoint gc cannot read is opened natively only through
+		// a gateway, which never migrates; its opener verifies the cursors
+		// over the gateway connection (openNativeDoltStoreAtLibrarySchema).
+		NativeOpenIsGateway: preflightNativeOpenIsGatewayReader(cityPath),
 		// The bridge native schema gate (bd_series, schema_compat): never open
 		// a store with the linked library when bd is a newer release series or
 		// the store is ahead of the library.
@@ -71,6 +75,13 @@ func preflightBDVersionReaderCached(run beads.CommandRunner, cityPath string, bi
 	}
 }
 
+// workspaceBindingBDVersion is preflightBDVersionReader for a beads-workspace
+// binding's city: the bd its series check judges is the bd the city's native
+// schema gate and stand-down monitor judge.
+func workspaceBindingBDVersion(cityRoot string) (string, error) {
+	return preflightBDVersionReader(cityRoot)()
+}
+
 func preflightBDVersionReaderWith(run beads.CommandRunner, dir string) func() (string, error) {
 	return func() (string, error) {
 		out, err := run(dir, "bd", "version")
@@ -89,6 +100,16 @@ func preflightBDVersionReaderWith(run beads.CommandRunner, dir string) func() (s
 // reader. It never dials a proxied scope (bd owns that data port) and reports
 // ok=false for a scope whose config is not gc's to resolve.
 func preflightDatabaseSchemaCursorsReader(cityPath string) func(scope string) (int, int, bool, error) {
+	read := preflightDatabaseSchemaCursorsContextReader(cityPath)
+	return func(scope string) (int, int, bool, error) {
+		return read(context.Background(), scope)
+	}
+}
+
+// preflightDatabaseSchemaCursorsContextReader is
+// preflightDatabaseSchemaCursorsReader under a caller's context: each read is
+// bounded by schemaCursorReadTimeout and by ctx, whichever ends first.
+func preflightDatabaseSchemaCursorsContextReader(cityPath string) func(ctx context.Context, scope string) (int, int, bool, error) {
 	return preflightDatabaseSchemaCursorsReaderWith(
 		func(scope string) (contract.DoltConnectionTarget, bool, error) {
 			return canonicalScopeDoltTarget(cityPath, scope)
@@ -100,8 +121,8 @@ func preflightDatabaseSchemaCursorsReader(cityPath string) func(scope string) (i
 func preflightDatabaseSchemaCursorsReaderWith(
 	resolve func(scope string) (contract.DoltConnectionTarget, bool, error),
 	open func(contract.DoltConnectionTarget) (*sql.DB, error),
-) func(scope string) (int, int, bool, error) {
-	return func(scope string) (int, int, bool, error) {
+) func(ctx context.Context, scope string) (int, int, bool, error) {
+	return func(parent context.Context, scope string) (int, int, bool, error) {
 		target, ok, err := resolve(scope)
 		if err != nil || !ok {
 			return 0, 0, false, err
@@ -115,7 +136,7 @@ func preflightDatabaseSchemaCursorsReaderWith(
 		if err != nil {
 			return 0, 0, false, err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), schemaCursorReadTimeout)
+		ctx, cancel := context.WithTimeout(parent, schemaCursorReadTimeout)
 		defer cancel()
 		conn, err := db.Conn(ctx)
 		if err != nil {
