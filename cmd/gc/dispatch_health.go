@@ -12,6 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -80,7 +81,9 @@ type dispatchScanOptions struct {
 	SkippedScopes    []string
 	SessionStore     beads.Store
 	MailStore        beads.Store
+	Events           events.Recorder
 	SessionIdleProbe func(sessionpkg.Info) (idle bool, known bool)
+	MailPasteFunc    dispatchMailPasteFunc
 }
 
 func dispatchHealthPath(cityPath string) string {
@@ -271,7 +274,7 @@ func appendDispatchMailHealthItems(
 		if strings.TrimSpace(m.Metadata["mail.notify"]) != "true" {
 			continue
 		}
-		if strings.TrimSpace(m.Metadata["mail.ack_at"]) != "" || strings.TrimSpace(m.Metadata["mail.returned_at"]) != "" {
+		if strings.TrimSpace(m.Metadata["mail.returned_at"]) != "" {
 			continue
 		}
 		readerKey := strings.TrimSpace(m.Metadata["mail.reader_session"])
@@ -279,10 +282,10 @@ func appendDispatchMailHealthItems(
 			readerKey = strings.TrimSpace(m.Assignee)
 		}
 		sess, found := findDispatchSession(sessions, readerKey)
-		sentAt := m.CreatedAt.UTC()
-		if sentAt.IsZero() {
-			sentAt = m.UpdatedAt.UTC()
+		if mailIsCurrentlyAcked(m, sess, found) {
+			continue
 		}
+		sentAt := mailSentTime(m)
 		ageSeconds := dispatchAgeSeconds(now, sentAt)
 		age := time.Duration(ageSeconds) * time.Second
 
@@ -333,8 +336,17 @@ func appendDispatchMailHealthItems(
 
 		if age >= claimBound {
 			reason := "mail_unacked"
-			if !found || !dispatchSessionIsLive(sess) {
+			action := "check reader session"
+			switch {
+			case !found || !dispatchSessionIsLive(sess):
 				reason = string(dispatchReasonHolderGone)
+			case strings.EqualFold(strings.TrimSpace(sess.Transport), config.SessionTransportACP):
+				reason = "acp_no_paste"
+			case !dispatchSessionEligibleForMailPaste(sess, opts.Cfg):
+				reason = "no_pane_probe"
+			case mailHasAttemptForIncarnation(m.Metadata, sess.ID, incarnation, "paste"):
+				reason = "idle_unacked"
+				action = "pasted"
 			}
 			health.OverdueCount++
 			health.Items = append(health.Items, dispatchHealthItem{
@@ -347,7 +359,7 @@ func appendDispatchMailHealthItems(
 				Incarnation:  incarnation,
 				AgeSeconds:   ageSeconds,
 				BoundSeconds: int64(claimBound.Seconds()),
-				Action:       "check reader session",
+				Action:       action,
 			})
 		}
 	}
