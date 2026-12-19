@@ -2789,7 +2789,7 @@ var nudgePollerExecutable = os.Executable
 
 func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 	pidPath := nudgePollerPIDPath(cityPath, sessionName, agentName)
-	return withNudgePollerPIDLock(pidPath, func() error {
+	return nudgepoller.WithPIDLock(pidPath, func() error {
 		if running, _ := existingPollerPID(pidPath, cityPath, sessionName, agentName); running {
 			return nil
 		}
@@ -4196,7 +4196,7 @@ func reapStaleNudgePollers(cityPath string) error {
 	} else if err != nil {
 		return fmt.Errorf("reading nudge pollers dir: %w", err)
 	}
-	return withNudgePollersDirLock(pollersDir, func() error {
+	return nudgepoller.WithDirLock(pollersDir, func() error {
 		entries, err := os.ReadDir(pollersDir)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -4299,7 +4299,7 @@ func acquireNudgePollerLease(cityPath, sessionName, agentName string) (func(), e
 			_ = os.Remove(pidPath)
 		}
 	}
-	err := withNudgePollerPIDLock(pidPath, func() error {
+	err := nudgepoller.WithPIDLock(pidPath, func() error {
 		current, err := os.ReadFile(pidPath)
 		switch {
 		case err == nil && strings.TrimSpace(string(current)) == strings.TrimSpace(string(pid)):
@@ -4350,31 +4350,4 @@ func writeNudgePollerPID(pidPath string, pid int) error {
 		return fmt.Errorf("write nudge poller pid: %w", err)
 	}
 	return nil
-}
-
-const nudgePollersLockFileName = "pollers.lock"
-
-func nudgePollersLockPath(pollersDir string) string {
-	return filepath.Join(pollersDir, nudgePollersLockFileName)
-}
-
-func withNudgePollerPIDLock(pidPath string, fn func() error) error {
-	return withNudgePollersDirLock(filepath.Dir(pidPath), fn)
-}
-
-func withNudgePollersDirLock(pollersDir string, fn func() error) error {
-	if err := os.MkdirAll(pollersDir, 0o755); err != nil {
-		return fmt.Errorf("creating nudge poller dir: %w", err)
-	}
-	lockPath := nudgePollersLockPath(pollersDir)
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("opening nudge poller lock: %w", err)
-	}
-	defer lockFile.Close() //nolint:errcheck
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking nudge poller: %w", err)
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
-	return fn()
 }

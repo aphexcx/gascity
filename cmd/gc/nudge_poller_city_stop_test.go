@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -75,6 +76,15 @@ func TestStopCityNudgePollersTerminatesLivePollerAndKeepsQueuedNudges(t *testing
 		t.Fatalf("seeding queue: %v", err)
 	}
 
+	sharedLockPath := nudgepoller.LockPath(filepath.Dir(pidPath))
+	if err := nudgepoller.WithDirLock(filepath.Dir(pidPath), func() error { return nil }); err != nil {
+		t.Fatalf("WithDirLock(seed): %v", err)
+	}
+	sharedBefore, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("Stat(shared lock before stop): %v", err)
+	}
+
 	if err := stopCityNudgePollers(cityPath); err != nil {
 		t.Fatalf("stopCityNudgePollers: %v", err)
 	}
@@ -83,8 +93,12 @@ func TestStopCityNudgePollersTerminatesLivePollerAndKeepsQueuedNudges(t *testing
 	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("poller PID file after stop: stat err = %v, want it removed", err)
 	}
-	if _, err := os.Stat(nudgePollersLockPath(filepath.Dir(pidPath))); err != nil {
+	sharedAfter, err := os.Stat(sharedLockPath)
+	if err != nil {
 		t.Fatalf("poller directory lock file after stop: %v, want the stable lock inode kept", err)
+	}
+	if !os.SameFile(sharedBefore, sharedAfter) {
+		t.Fatal("poller directory lock inode changed across stop (must remain stable)")
 	}
 	if _, err := os.Stat(pidPath + ".lock"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("per-key .pid.lock file after stop: stat err = %v, want no per-key lock created", err)

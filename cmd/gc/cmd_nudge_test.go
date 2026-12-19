@@ -6136,9 +6136,20 @@ func TestReapStaleNudgePollersKeepsLivePID(t *testing.T) {
 func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	cityPath := t.TempDir()
 	pidPath := nudgePollerPIDPath(cityPath, "sess-worker", "session-id")
+	pollersDir := filepath.Dir(pidPath)
+	sharedLockPath := nudgepoller.LockPath(pollersDir)
 	legacyLockPath := pidPath + ".lock"
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
+	if err := os.MkdirAll(pollersDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
+	}
+	// Establish the shared directory-level flock inode before reaping so we
+	// verify the reaper keeps the exact same inode across sweeps.
+	if err := nudgepoller.WithDirLock(pollersDir, func() error { return nil }); err != nil {
+		t.Fatalf("WithDirLock(seed): %v", err)
+	}
+	sharedBefore, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("Stat(shared lock before reap): %v", err)
 	}
 	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", deadPID(t))), 0o644); err != nil {
 		t.Fatalf("WriteFile(pid): %v", err)
@@ -6167,14 +6178,20 @@ func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dead pid file still exists after reap: %v", err)
 	}
-	// The orphaned legacy .pid.lock for the dead PID is pruned, while the
-	// directory-level pollers.lock inode remains permanently stable and any
+	// The shared pollers.lock is the stable flock mutex inode used across
+	// packages. The reaper must leave that inode in place: removing it under
+	// flock races concurrent acquirers and can break mutual exclusion.
+	sharedAfter, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("shared lock file was removed by reap (must remain stable): %v", err)
+	}
+	if !os.SameFile(sharedBefore, sharedAfter) {
+		t.Fatal("shared lock file inode changed across reap (must remain stable)")
+	}
+	// The orphaned legacy .pid.lock for the dead PID is pruned, while any
 	// actively flocked legacy lock survives.
 	if _, err := os.Stat(legacyLockPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale legacy .pid.lock survived reap: %v", err)
-	}
-	if _, err := os.Stat(nudgePollersLockPath(filepath.Dir(pidPath))); err != nil {
-		t.Fatalf("directory pollers.lock missing after reap: %v", err)
 	}
 	if _, err := os.Stat(heldLegacyLock); err != nil {
 		t.Fatalf("actively flocked legacy .pid.lock was removed by reap: %v", err)
@@ -6190,7 +6207,11 @@ func TestReapStaleNudgePollersMissingDirNoOp(t *testing.T) {
 
 func startPollerLikeProcess(t *testing.T, cityPath, agentName string) *exec.Cmd {
 	t.Helper()
-	const sessionName = "sess-worker"
+	return startPollerLikeProcessForSession(t, cityPath, "sess-worker", agentName)
+}
+
+func startPollerLikeProcessForSession(t *testing.T, cityPath, sessionName, agentName string) *exec.Cmd {
+	t.Helper()
 	scriptPath := filepath.Join(t.TempDir(), "gc-fake")
 	if err := os.WriteFile(scriptPath, []byte("#!/bin/bash\nread _hold\n"), 0o755); err != nil {
 		t.Fatalf("WriteFile(fake poller): %v", err)

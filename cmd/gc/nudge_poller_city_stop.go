@@ -95,7 +95,7 @@ func stopCityNudgePollers(cityPath string) error {
 // one is being stopped. Once the poller is gone its PID file is removed; the
 // directory-level pollers.lock inode stays, as in reapStaleNudgePollers.
 func stopCityNudgePoller(cityPath, pidPath string) error {
-	return withNudgePollerPIDLock(pidPath, func() error {
+	return nudgepoller.WithPIDLock(pidPath, func() error {
 		data, err := os.ReadFile(pidPath)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
