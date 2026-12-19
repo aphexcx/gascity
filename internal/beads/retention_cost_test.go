@@ -38,8 +38,14 @@ func retentionFixtures() map[string]retentionFixture {
 				beads.Bead
 				IssueType string `json:"issue_type"`
 			}
-			fetched := 0
+			fetched, largest := 0, 0
 			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] == "sql" {
+					start := fetched
+					page, err := beadstest.RetentionPage(rows, &fetched, args)
+					largest = max(largest, fetched-start)
+					return page, err
+				}
 				if args[0] == "query" {
 					return []byte("[]"), nil
 				}
@@ -61,7 +67,7 @@ func retentionFixtures() map[string]retentionFixture {
 				fetched += len(selected)
 				return json.Marshal(selected)
 			})
-			return store, func() (int, int) { return fetched, 0 }
+			return store, func() (int, int) { return fetched, largest }
 		},
 		"memory": func(_ *testing.T, rows []beads.Bead) (beads.Store, func() (int, int)) {
 			s := &retentionScanCounter{Store: beads.NewMemStoreFrom(len(rows), rows, nil), size: len(rows)}
@@ -172,6 +178,9 @@ func TestRetentionBackingCostAcrossStores(t *testing.T) {
 					}
 					fetched, largest := cost()
 					bound := shape.n
+					if name == "bd" && (largest <= 0 || largest > 256) {
+						t.Errorf("bd backing page=%d", largest)
+					}
 					if name == "native" {
 						bound *= 2
 						if largest > 1000 {

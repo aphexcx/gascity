@@ -3464,14 +3464,7 @@ func closedOrderTrackingCandidates(store beads.Store, now time.Time, policy orde
 
 	cutoff := now.Add(-policy.deleteAfterClose)
 	for _, runs := range byOrder {
-		sort.Slice(runs, func(i, j int) bool {
-			left := orderTrackingClosedReferenceTime(runs[i])
-			right := orderTrackingClosedReferenceTime(runs[j])
-			if left.Equal(right) {
-				return runs[i].ID > runs[j].ID
-			}
-			return left.After(right)
-		})
+		sortClosedRetentionRuns(runs)
 		if len(runs) <= policy.retainLast {
 			continue
 		}
@@ -3572,71 +3565,69 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 		sweep.cut = true
 		return sweep, nil
 	}
-	listStart := time.Now()
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionContext(ctx)
-	sweep.list = time.Since(listStart)
-	if ctx.Err() != nil {
-		// A paged list stopped between pages, or a list that answered after the
-		// stop: either way this store's deletes wait for the next pass's list.
-		// A list that failed on its own is still reported.
-		sweep.cut = true
-		if errors.Is(err, context.Canceled) || warnings.accept(err) {
-			return sweep, nil
-		}
-		return sweep, fmt.Errorf("listing closed order-tracking beads: %w", err)
-	}
-	if !warnings.accept(err) {
-		return sweep, fmt.Errorf("listing closed order-tracking beads: %w", err)
-	}
-
-	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
-
 	cutoff := now.Add(-policy.deleteAfterClose)
 	var retained []string
 	var deleteErr error
-buckets:
-	for _, runs := range byOrder {
-		if sweep.deleted >= limit {
-			break
-		}
-		sort.Slice(runs, func(i, j int) bool {
-			left := orderTrackingClosedReferenceTime(runs[i])
-			right := orderTrackingClosedReferenceTime(runs[j])
-			if left.Equal(right) {
-				return runs[i].ID > runs[j].ID
-			}
-			return left.After(right)
-		})
-		if len(runs) <= policy.retainLast {
-			continue
-		}
-		for _, run := range runs[policy.retainLast:] {
-			if sweep.deleted >= limit {
-				break
-			}
-			if !orderTrackingClosedReferenceTime(run).Before(cutoff) {
-				continue
-			}
-			if ctx.Err() != nil {
-				sweep.cut = true
-				break buckets
-			}
-			if err := deleteWorkflowBead(store, run.ID); err != nil {
-				if warnings.accept(err) {
+	// Keep the newest floor seen for each order across pages. Once a run
+	// has that many newer peers, no later page can put it back in the floor.
+	floors := make(map[string][]orders.OrderRun)
+	reader := orders.NewStore(beads.OrdersStore{Store: store})
+	listStart := time.Now()
+	err := reader.WalkClosedRunsForRetention(ctx, func(page []orders.OrderRun) bool {
+		sweep.list += time.Since(listStart)
+		defer func() { listStart = time.Now() }()
+		for name, runs := range bucketClosedRetentionRuns(page, onlyOrders) {
+			runs = append(runs, floors[name]...)
+			sortClosedRetentionRuns(runs)
+			keep := min(len(runs), policy.retainLast)
+			floors[name] = append(floors[name][:0], runs[:keep]...)
+			for _, run := range runs[keep:] {
+				if !orderTrackingClosedReferenceTime(run).Before(cutoff) {
 					continue
 				}
-				if errors.Is(err, errWorkflowDeleteLiveDescendants) {
-					retained = append(retained, run.ID)
+				if ctx.Err() != nil {
+					return false
+				}
+				if err := deleteWorkflowBead(store, run.ID); err != nil {
+					if warnings.accept(err) {
+						continue
+					}
+					if errors.Is(err, errWorkflowDeleteLiveDescendants) {
+						retained = append(retained, run.ID)
+						continue
+					}
+					deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", run.ID, err))
 					continue
 				}
-				deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", run.ID, err))
-				continue
+				sweep.deleted++
+				if sweep.deleted >= limit {
+					return false
+				}
 			}
-			sweep.deleted++
 		}
-	}
+		return true
+	})
+	sweep.list += time.Since(listStart)
+	sweep.cut = ctx.Err() != nil
 	logRetainedForLiveDescendants(retained)
+	if sweep.cut && errors.Is(err, ctx.Err()) {
+		return sweep, deleteErr
+	}
+	if !warnings.accept(err) {
+		return sweep, errors.Join(deleteErr, fmt.Errorf("listing closed order-tracking beads: %w", err))
+	}
 	return sweep, deleteErr
+}
+
+func sortClosedRetentionRuns(runs []orders.OrderRun) {
+	sort.Slice(runs, func(i, j int) bool {
+		left := orderTrackingClosedReferenceTime(runs[i])
+		right := orderTrackingClosedReferenceTime(runs[j])
+		if left.Equal(right) {
+			return runs[i].ID > runs[j].ID
+		}
+		return left.After(right)
+	})
 }
 
 func orderTrackingRetentionBucket(run orders.OrderRun, onlyOrders map[string]struct{}) (string, bool) {

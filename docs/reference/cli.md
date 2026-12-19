@@ -3412,6 +3412,7 @@ gc order sweep-tracking [order ...] [flags]
 | `--include-wisps` | bool |  | also close stale order-run wisp subtrees with open descendants |
 | `--quiet` | bool |  | suppress success output |
 | `--stale-after` | duration | `10m0s` | minimum age for an open tracking bead to be closed |
+| `--stale-only` | bool |  | close stale runs without reading or pruning closed history |
 
 ## gc pack
 

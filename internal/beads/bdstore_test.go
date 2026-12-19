@@ -2032,6 +2032,44 @@ func stripDoltliteAutoCommitArgs(args []string) []string {
 
 // --- List ---
 
+func TestClosedLabelPagerRequiresDoltSQL(t *testing.T) {
+	for _, metadata := range []string{
+		`{"backend":"doltlite"}`,
+		`{"backend":"dolt","dolt_mode":"embedded","dolt_database":"test"}`,
+		`{"backend":"external"}`,
+	} {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".beads", "metadata.json"), []byte(metadata), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if beads.LiveClosedLabelPager(beads.NewBdStore(dir, nil)) != nil {
+			t.Errorf("unexpected Dolt SQL pager for %s", metadata)
+		}
+	}
+}
+
+func TestBdStoreClosedLabelPageRejectsIncompleteHistory(t *testing.T) {
+	for _, tc := range []struct{ name, payload string }{
+		{"null", "null"},
+		{"invalid date", `[{"id":"b","created_at":"bad"}]`},
+		{"missing creation", `[{"id":"b","labels_json":"[\"tracked\"]"}]`},
+		{"missing label", `[{"id":"b","created_at":"2026-01-01T00:00:00Z","labels_json":"[]"}]`},
+		{"stalled cursor", `[{"id":"a","created_at":"2026-01-01T00:00:00Z","labels_json":"[\"tracked\"]"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, _ ...string) ([]byte, error) {
+				return []byte(tc.payload), nil
+			})
+			if page, err := store.ReadClosedLabelPage("tracked", "a", 10); err == nil || page != nil {
+				t.Fatalf("invalid history page accepted: %v, %v", page, err)
+			}
+		})
+	}
+}
+
 func TestBdStoreList(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte

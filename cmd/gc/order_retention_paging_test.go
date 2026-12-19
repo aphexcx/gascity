@@ -17,6 +17,73 @@ import (
 
 type retentionBoundedStore struct{ beads.Store }
 
+type slowRetentionStore struct {
+	beads.Store
+	rows  []beads.Bead
+	pages int
+}
+
+func (s *slowRetentionStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Status == "closed" && q.Label == labelOrderTracking {
+		return nil, fmt.Errorf("history read with limit %d exceeded budget", q.Limit)
+	}
+	return s.Store.List(q)
+}
+
+func (s *slowRetentionStore) ReadClosedLabelPage(label, after string, limit int) ([]beads.Bead, error) {
+	start := s.pages * limit
+	if label != labelOrderTracking || limit <= 0 || limit > 1000 || start > len(s.rows) ||
+		(start > 0 && after != s.rows[start-1].ID) {
+		return nil, fmt.Errorf("invalid page: %q after %q limit %d", label, after, limit)
+	}
+	s.pages++
+	return s.rows[start:min(start+limit, len(s.rows))], nil
+}
+
+func TestRetentionPrunesWithinOnePageBudget(t *testing.T) {
+	now := time.Date(2026, 1, 21, 0, 0, 0, 0, time.UTC)
+	rows := make([]beads.Bead, 4000)
+	for i := range rows {
+		rows[i] = beads.Bead{
+			ID: fmt.Sprintf("run-%04d", i), Status: "closed", Title: "order:sample",
+			Labels: []string{labelOrderTracking}, CreatedAt: now.Add(-14 * 24 * time.Hour),
+		}
+	}
+	rows[0].UpdatedAt = now
+	store := &slowRetentionStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil), rows: rows}
+	policy := orderTrackingRetentionPolicy{deleteAfterClose: 7 * 24 * time.Hour}
+	scoped := orderTrackingSweepScopedStore{Store: store, label: "city"}
+	deleted, err := sweepClosedOrderTrackingRetentionBounded(scoped, now, policy, nil, 3)
+	if err != nil || deleted != 3 || store.pages != 1 {
+		t.Fatalf("history=%d pages=%d deleted=%d err=%v", len(rows), store.pages, deleted, err)
+	}
+	if _, err := store.Get(rows[0].ID); err != nil {
+		t.Fatalf("recently updated run lost: %v", err)
+	}
+}
+
+func TestRetentionCarriesOrderFloorAcrossPages(t *testing.T) {
+	now := time.Date(2026, 1, 21, 0, 0, 0, 0, time.UTC)
+	rows := make([]beads.Bead, 262)
+	for i := range rows {
+		rows[i] = beads.Bead{
+			ID: fmt.Sprintf("run-%04d", i), Status: "closed", Title: "order:other",
+			Labels: []string{labelOrderTracking}, CreatedAt: now.Add(-14 * 24 * time.Hour),
+		}
+		if i < 8 || i >= 256 {
+			rows[i].Title = "order:sample"
+		}
+	}
+	store := &slowRetentionStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil), rows: rows}
+	policy := orderTrackingRetentionPolicy{deleteAfterClose: 7 * 24 * time.Hour}
+	only := map[string]struct{}{"sample": {}}
+	deleted, err := sweepClosedOrderTrackingRetentionBounded(store, now, policy, only, 100)
+	if err != nil || deleted != 4 || store.pages != 2 {
+		t.Fatalf("pages=%d deleted=%d err=%v", store.pages, deleted, err)
+	}
+	assertSweepBeadStates(t, store, rows, []string{"run-0000", "run-0001", "run-0002", "run-0003"}, nil)
+}
+
 func TestRetentionFallbackDescendantBackingCost(t *testing.T) {
 	type row struct {
 		beads.Bead
