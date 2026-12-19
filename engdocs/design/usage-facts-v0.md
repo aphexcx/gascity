@@ -39,7 +39,7 @@ type UsageFact struct {
 	UpstreamReqID  string // provider response id: Anthropic message.id / OpenAI response.id (model);
 	                       // sessionID+awakeEpoch (compute); CONTENT-HASH for codex (NOT positional codex-event-<idx>).
 	At             int64  // unix millis, stamped by emitter
-	IdempotencyKey string // natural key per kind (below) — gives the sink real dedup
+	IdempotencyKey string // natural key per kind (below) for deduplication on read
 }
 
 // Sink is the write-only extension point, mirroring the events.Recorder split.
@@ -215,12 +215,24 @@ yet settled.
   A missing keyed Claude transcript keeps the interval open. The first terminal
   lookup runs immediately. After recording compute, the process waits at least
   30 seconds between unresolved lookups for that interval and key. A late file
-  can still settle the sweep and promote pending compute to emitted.
+  can still settle the sweep and promote pending compute to emitted. If the
+  key changes or the session closes during that wait, the process makes a
+  final lookup with the saved key, work directory and cursor. It leaves the
+  replacement conversation's cursor untouched. This last lookup depends on
+  in-memory state and can miss a file that arrives after it runs.
 
-  The sink append and marker write are separate. A crash or failed marker
-  write can replay a row. Readers collapse duplicates by `IdempotencyKey`.
+  A sweep checks the tick context between rows. On cancellation it saves the
+  last successful response so the next tick can resume the batch.
   The scan can miss a session closed directly from active before it reaches
   an open terminal state (asleep, drained, archived, suspended or quarantined).
+- **Raw usage rows can repeat.** The log append and the cursor or marker
+  write are separate. A crash, a failed write after the append, or two
+  processes reading the same cursor can replay a whole batch. Advancing the
+  cursor first could lose rows on an append failure. A sink-side key check
+  would need to be atomic with the append across processes. `gc costs` and
+  the dashboard deduplicate by `IdempotencyKey`. Readers of `usage.jsonl`
+  should count only the first row for each nonempty `idempotency_key` and
+  keep every row without a key.
 - **The awake epoch is `awake_started_at` at nanosecond precision**, stamped
   fresh on every confirmed start/wake — both create-time `ConfirmStartedPatch`
   and the controller's `CommitStartedPatch` wake path — rather than a separate
@@ -231,9 +243,8 @@ yet settled.
   per-invocation tail extraction that drives the `gc.agent.*` token instruments
   (`recordInvocationTelemetry`) also builds one model `usage.Fact` per pending
   invocation (`modelUsageFact`) and writes it to the usage sink, keyed on the
-  invocation's provider message id (or transcript entry uuid when none) and
-  deduped by `IdempotencyKey`. It rides the same durable invocation-usage cursor
-  as the metrics, so a reused session bills each invocation once and the final
+  invocation's provider message id (or transcript entry uuid when none).
+  It shares the durable invocation-usage cursor with the metrics. The final
   turn is picked up by the next prompt op (or a cursor-lagging sweep) rather than
   by a finish-defer read of the *prior* turn — the failure mode the emission-seam
   section warns against. Emission is gated on the usage sink, **not** on

@@ -664,12 +664,37 @@ func (f *Factory) SweepSessionModelUsageAtPath(ctx context.Context, id string, m
 	if strings.TrimSpace(path) == "" {
 		return 0, false, nil
 	}
-	return f.sweepResolvedTranscript(ctx, family, id, meta, path, now)
+	return f.sweepResolvedTranscript(ctx, family, id, meta, path, now, f.manager.PersistInvocationUsageCursor)
+}
+
+// SweepRetiredClaudeUsage makes a final exact-key lookup for a terminal
+// conversation no longer in the open snapshot. The caller owns the metadata
+// copy. Advance only that copy on partial progress, since the bead may now
+// belong to a different conversation or no longer exist.
+func (f *Factory) SweepRetiredClaudeUsage(ctx context.Context, id string, meta map[string]string, now time.Time) error {
+	if f == nil || f.usageSink == nil || f.usageSink == usage.Discard || id == "" {
+		return nil
+	}
+	family := invocationUsageFamily(sessionpkg.ProviderFamilyFromMetadata(meta, ""))
+	if !keyedClaudeUsage(family, meta) {
+		return nil
+	}
+	path := sessionpkg.ResolveKeyedTranscriptPath(sessionpkg.Info{
+		ID: id, Provider: family, WorkDir: meta["work_dir"], SessionKey: meta["session_key"],
+	}, f.searchPaths)
+	if path == "" {
+		return nil
+	}
+	_, _, err := f.sweepResolvedTranscript(ctx, family, id, meta, path, now, func(_, cursor string) error {
+		meta[sessionpkg.MetadataKeyInvocationUsageCursor] = cursor
+		return nil
+	})
+	return err
 }
 
 // sweepResolvedTranscript owns the post-discovery model-usage sweep shared by
 // the discovery-driven and already-resolved entry points.
-func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string, meta map[string]string, path string, now time.Time) (emitted int, settled bool, err error) {
+func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string, meta map[string]string, path string, now time.Time, saveCursor func(string, string) error) (emitted int, settled bool, err error) {
 	sink := f.usageSink
 	// Read the cursor BEFORE extracting: it bounds how far back the scan
 	// window must reach, so a sweep that falls more than one window behind
@@ -695,6 +720,11 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 	agentName := sweepAgentName(meta)
 	lastRecorded := ""
 	for _, u := range pending {
+		// A durable sink may sync every row. Stop between rows at the tick
+		// deadline, then checkpoint the successful prefix as for a sink error.
+		if err = ctx.Err(); err != nil {
+			break
+		}
 		cost, priced := registry.Estimate(family, u.Model, pricing.Usage{
 			PromptTokens:        u.InputTokens,
 			CompletionTokens:    u.OutputTokens,
@@ -728,7 +758,7 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 		lastRecorded = usageIdentity(u)
 	}
 	if lastRecorded != "" {
-		if cursorErr := f.manager.PersistInvocationUsageCursor(id, lastRecorded); cursorErr != nil {
+		if cursorErr := saveCursor(id, lastRecorded); cursorErr != nil {
 			slog.Debug("model-usage sweep: persisting invocation usage cursor failed; next sweep may re-record",
 				slog.String("session_id", id), slog.Any("error", cursorErr))
 		}

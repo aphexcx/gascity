@@ -85,10 +85,14 @@ func (c *captureSink) Record(_ context.Context, f usage.Fact) error {
 	return nil
 }
 
-type erroringSink struct{ calls int }
+type erroringSink struct {
+	calls    int
+	deadline time.Time
+}
 
-func (e *erroringSink) Record(context.Context, usage.Fact) error {
+func (e *erroringSink) Record(ctx context.Context, _ usage.Fact) error {
 	e.calls++
+	e.deadline, _ = ctx.Deadline()
 	return errors.New("disk full")
 }
 

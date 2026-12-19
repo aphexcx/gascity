@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -256,6 +257,51 @@ func TestUsageLogRescanAfterConversationRotationWritesNoRow(t *testing.T) {
 
 	// a1..a3 and b1..b3: six requests, six rows.
 	assertOneRowPerRequest(t, fx.sinkPath, 6)
+}
+
+type cancelAfterRecordSink struct {
+	usage.Sink
+	cancel context.CancelFunc
+}
+
+func (s cancelAfterRecordSink) Record(ctx context.Context, fact usage.Fact) error {
+	err := s.Sink.Record(ctx, fact)
+	s.cancel()
+	return err
+}
+
+func TestUsageLogFirstSweepResumesAfterCancellation(t *testing.T) {
+	fx := newOneRowFixture(t)
+	writeWorkerTestJSONL(t, fx.transcript(fx.sessionKey(t)), []map[string]any{
+		usageEntryWithMessageID("a", "msg-a", 100, 10, 0, 0),
+		usageEntryWithMessageID("b", "msg-b", 100, 20, 0, 0),
+		usageEntryWithMessageID("c", "msg-c", 100, 30, 0, 0),
+	})
+	b, err := fx.store.Get(fx.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sink := fx.factory.usageSink
+	fx.factory.usageSink = cancelAfterRecordSink{Sink: sink, cancel: cancel}
+	n, settled, err := fx.factory.SweepSessionModelUsage(ctx, fx.id, b.Metadata, time.Now())
+	if n != 1 || settled || !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted sweep = (%d, %t, %v), want one row, unsettled, canceled", n, settled, err)
+	}
+	b, err = fx.store.Get(fx.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Metadata[sessionpkg.MetadataKeyInvocationUsageCursor]; got != "msg-a" {
+		t.Fatalf("cursor after cancellation = %q, want msg-a", got)
+	}
+	fx.factory.usageSink = sink
+	n, settled, err = fx.factory.SweepSessionModelUsage(t.Context(), fx.id, b.Metadata, time.Now())
+	if n != 2 || !settled || err != nil {
+		t.Fatalf("resumed sweep = (%d, %t, %v), want two rows, settled, nil", n, settled, err)
+	}
+	assertOneRowPerRequest(t, fx.sinkPath, 3)
 }
 
 // TestPromptOpKeyedClaudeFirstBurst pins the shared cursor across both read
