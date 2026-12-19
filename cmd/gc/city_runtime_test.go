@@ -26,6 +26,7 @@ import (
 	"github.com/gastownhall/gascity/internal/executionevent"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/orders"
 	"github.com/gastownhall/gascity/internal/rollout/gate"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -4336,6 +4337,154 @@ func canonicalPoolRuntime(t *testing.T, cfg *config.City, store beads.Store) (*C
 		cityName: cfg.Workspace.Name, cityPath: dir, cityMailProv: mailbox,
 	})
 	return cr, sp, mailbox
+}
+
+// A store deadline can expire after the message has already committed.
+type poolAlertTimeoutStore struct {
+	beads.Store
+	creates int
+}
+
+func (s *poolAlertTimeoutStore) Create(b beads.Bead) (beads.Bead, error) {
+	saved, err := s.Store.Create(b)
+	if err == nil {
+		s.creates++
+		if s.creates == 1 {
+			return beads.Bead{}, context.DeadlineExceeded
+		}
+	}
+	return saved, err
+}
+
+func TestCanonicalPoolRoutedAlertAfterCommitTimeout(t *testing.T) {
+	cfg, store, _ := canonicalPoolFixture(t, "asleep", "user-hold", "")
+	ticket := createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
+	outbox := &poolAlertTimeoutStore{Store: beads.NewMemStore()}
+	provider := beadmail.New(outbox)
+	build := standaloneBuildAgentsFnWithSessionBeads(cfg.Workspace.Name, t.TempDir(), time.Time{}, io.Discard)
+	var log bytes.Buffer
+	sp := runtime.NewFake()
+	for pass := 1; pass <= 5; pass++ {
+		if pass == 4 {
+			// The same obstruction survives an operator retry with no starts.
+			if err := store.SetMetadata(ticket.ID, beadmeta.PoolRetryMetadataKey, "again"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		snapshot, err := loadSessionBeadSnapshot(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds := build(cfg, sp, store, nil, snapshot, nil)
+		ds.sendPoolSlotAlerts(provider, cfg.Session.ParkAlertTo, &log)
+		if got, want := len(ds.poolSlotAlerts) > 0, pass == 3 || pass == 4; got != want {
+			t.Errorf("pass %d: queued alert = %t, want %t", pass, got, want)
+		}
+	}
+	if !strings.Contains(log.String(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("missing timeout diagnostic: %s", log.String())
+	}
+	if msgs, err := provider.Inbox(cfg.Session.ParkAlertTo); err != nil || len(msgs) != 1 || outbox.creates != 1 {
+		t.Fatalf("got %d creates, %d live alerts, want one of each (err %v)", outbox.creates, len(msgs), err)
+	}
+}
+
+// Run the regular controller and leave each successful start asleep, drained
+// without a claim. The dispatcher build between pokes must preserve the count.
+func unclaimedPoolTick(t *testing.T, cr *CityRuntime, sp *runtime.Fake, store *beads.MemStore) func() []string {
+	t.Helper()
+	var dirty atomic.Bool
+	lastProvider := ""
+	running := make(map[string]bool)
+	return func() []string {
+		t.Helper()
+		cr.tick(t.Context(), &dirty, &lastProvider, cr.cityPath, &running, "poke")
+		// The shutdown waiters also disable future starts and stops.
+		cr.asyncStarts.wg.Wait()
+		cr.asyncStops.wg.Wait()
+		sessions, err := loadSessionBeads(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var started []string
+		for _, b := range sessions {
+			name := b.Metadata["session_name"]
+			if !sp.IsRunning(name) {
+				continue
+			}
+			started = append(started, b.Metadata["template"])
+			if err := sp.Stop(name); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SetMetadataBatch(b.ID, map[string]string{
+				"state": "asleep", "sleep_reason": "drained", "slept_at": time.Now().UTC().Format(time.RFC3339),
+				"pending_create_claim": "", "pending_create_started_at": "", "last_woke_at": "",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cr.controlDispatcherTick(t.Context())
+		return started
+	}
+}
+
+func TestCanonicalPoolRoutedRestallAfterRetry(t *testing.T) {
+	cfg, store, _ := canonicalPoolFixture(t, "asleep", "drained", "")
+	ticket := createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
+	cr, sp, _ := canonicalPoolRuntime(t, cfg, store)
+	tick := unclaimedPoolTick(t, cr, sp, store)
+	mailbox := beadmail.New(beads.NewMemStore())
+	for round := 1; round <= 2; round++ {
+		if round == 2 {
+			if err := store.SetMetadata(ticket.ID, beadmeta.PoolRetryMetadataKey, "repaired"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cr.cs.cityMailProv = mail.NewFailFake()
+		for i, want := range []int{1, 1, 1, 0, 0, 0} {
+			if i == 4 { // restore mail after the first refusal
+				cr.cs.cityMailProv = mailbox
+			}
+			if got := len(tick()); got != want {
+				t.Fatalf("round %d tick %d: got %d starts, want %d", round, i+1, got, want)
+			}
+		}
+		if msgs, err := mailbox.Inbox(cfg.Session.ParkAlertTo); err != nil || len(msgs) != round {
+			t.Fatalf("round %d: got %d live alerts, want %d (err %v)", round, len(msgs), round, err)
+		}
+	}
+}
+
+func TestCanonicalPoolRoutedDeferredCreateBound(t *testing.T) {
+	const lanes = config.DefaultMaxWakesPerTick + 3
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Session:   config.SessionConfig{Provider: "fake", ParkAlertTo: "operator"},
+	}
+	store := beads.NewMemStore()
+	for i := range lanes {
+		name := fmt.Sprintf("lane%02d", i+1)
+		cfg.Agents = append(cfg.Agents, config.Agent{
+			Name: name, StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(1),
+		})
+		createRoutedReadyBeadForReplacement(t, store, name, "waiting")
+	}
+	cr, sp, mailbox := canonicalPoolRuntime(t, cfg, store)
+	tick := unclaimedPoolTick(t, cr, sp, store)
+	starts := make(map[string]int)
+	for range 8 {
+		for _, lane := range tick() {
+			starts[lane]++
+		}
+	}
+	for _, a := range cfg.Agents {
+		if got := starts[a.Name]; got != 3 {
+			t.Errorf("%s: got %d starts, want 3 including deferred creates", a.Name, got)
+		}
+	}
+	if msgs, err := mailbox.Inbox(cfg.Session.ParkAlertTo); err != nil || len(msgs) != lanes {
+		t.Fatalf("got %d alerts, want one per lane (err %v)", len(msgs), err)
+	}
 }
 
 func TestCanonicalPoolRoutedDispatcherBound(t *testing.T) {

@@ -216,7 +216,7 @@ const (
 	PackRootMetadataKey                 = "gc.pack_root"
 	PackWorkspaceMetadataKey            = "gc.pack_workspace"
 	PerDispatchModelMetadataKey         = "gc.per_dispatch_model"
-	PoolRetryMetadataKey                = "gc.pool_retry" // operator changes this token to rearm a stalled routed ticket
+	PoolRetryMetadataKey                = "gc.pool_retry" // each changed non-empty value grants three starts, even before refusal
 	RalphStepIDMetadataKey              = "gc.ralph_step_id"
 	ReasoningMetadataKey                = "gc.reasoning"
 	RequiredArtifactMetadataKey         = "gc.required_artifact"

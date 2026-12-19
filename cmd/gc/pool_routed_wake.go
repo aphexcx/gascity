@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"strings"
@@ -25,11 +26,19 @@ type poolRoute struct {
 const poolSlotRetryLimit = 3
 
 type poolSlotRetry struct {
-	holder       string
-	retryToken   string
-	stalls       int
-	starts       atomic.Int32
-	alerted      bool
+	holder     string
+	retryToken string
+	stalls     int
+	starts     atomic.Int32
+	delivery   poolSlotDelivery
+}
+
+// One stall lasts until an accepted start. A changed token alone cannot
+// distinguish a repaired lane from a holder that is still blocked.
+type poolSlotDelivery struct {
+	afterStarts  int32
+	key          string
+	delivered    bool
 	loggedNoMail bool
 }
 
@@ -45,7 +54,8 @@ type poolSlotAlert struct {
 }
 
 // An explicit retry replaces the start counter, even after a sweep. In-flight
-// starts keep the old counter. The route's collision and delivery history stay.
+// starts keep the old counter. Clearing the token leaves the last value in
+// force. Each different non-empty value grants a full budget, even mid-retry.
 func (h poolSlotHistory) rearm(route poolRoute, token string) {
 	old := h[route]
 	if token == "" || (old != nil && old.retryToken == token) {
@@ -54,7 +64,10 @@ func (h poolSlotHistory) rearm(route poolRoute, token string) {
 	next := &poolSlotRetry{retryToken: token}
 	if old != nil {
 		next.holder, next.stalls = old.holder, old.stalls
-		next.alerted, next.loggedNoMail = old.alerted, old.loggedNoMail
+		if old.starts.Load() == old.delivery.afterStarts {
+			next.delivery = old.delivery
+			next.delivery.afterStarts = 0
+		}
 	}
 	h[route] = next
 }
@@ -86,12 +99,45 @@ func (bp *agentBuildParams) indexPoolRoutes(work []beads.Bead, refs []string, pa
 }
 
 func (bp *agentBuildParams) canonicalPoolRoute(a *config.Agent, req SessionRequest) (poolRoute, bool) {
-	if !a.UsesCanonicalSingletonPoolIdentity() || a.Suspended || req.Tier != "new" || req.SessionBeadID != "" || req.WorkBeadID == "" {
+	if !a.UsesCanonicalSingletonPoolIdentity() || a.Suspended || req.Tier != "new" || req.WorkBeadID == "" {
 		return poolRoute{}, false
 	}
 	key := storeScopedBeadKey{StoreRef: normalizeDemandStoreRef(req.WorkStoreRef), ID: req.WorkBeadID}
 	route := poolRoute{a.QualifiedName(), key}
+	if req.SessionBeadID != "" {
+		// A deferred create returns as a concrete request. Use the original
+		// binding, before this build can rebind it to different demand.
+		info, ok := bp.sessionBeads.FindInfoByID(req.SessionBeadID)
+		if !ok || !poolSessionConsumesNewDemandInfo(info) || info.TriggerBeadID != key.ID ||
+			normalizeDemandStoreRef(info.TriggerBeadStoreRef) != key.StoreRef {
+			return poolRoute{}, false
+		}
+	}
 	return route, bp.poolRoutes[route]
+}
+
+// A concrete resume reserves the only seat even when the assignment is
+// blocked. Report the waiting route separately from a runtime name collision.
+func (bp *agentBuildParams) reportRoutedPoolWait(a *config.Agent, state PoolDesiredState, demand scaleCheckDemand, stderr io.Writer) {
+	if !a.UsesCanonicalSingletonPoolIdentity() || len(demand.WorkBeadIDs) == 0 {
+		return
+	}
+	for _, req := range state.Requests {
+		if req.Tier != "resume" || req.WorkBeadID == "" {
+			continue
+		}
+		info, ok := bp.sessionBeads.FindInfoByID(req.SessionBeadID)
+		if !ok || !isPoolManagedSessionInfo(info) || !routedPoolSleepFreeable(info) {
+			continue
+		}
+		for _, id := range demand.WorkBeadIDs {
+			key := storeScopedBeadKey{StoreRef: normalizeDemandStoreRef(demand.StoreRefs[id]), ID: id}
+			if bp.poolRoutes[poolRoute{state.Template, key}] {
+				fmt.Fprintf(stderr, "pool %q: ticket %s waiting, sleeping session %s still owns %s\n", state.Template, id, info.ID, req.WorkBeadID) //nolint:errcheck
+				return
+			}
+		}
+	}
 }
 
 // observePoolSlot tracks consecutive obstructions. Selection clears the
@@ -108,7 +154,14 @@ func (bp *agentBuildParams) observePoolSlot(route poolRoute, holder string, stal
 		return
 	}
 	retry.stalls++
-	if !retry.alerted && (retry.stalls >= poolSlotRetryLimit || retry.starts.Load() >= poolSlotRetryLimit) {
+	starts := retry.starts.Load()
+	if retry.stalls < poolSlotRetryLimit && starts < poolSlotRetryLimit {
+		return
+	}
+	if retry.delivery.afterStarts != starts {
+		retry.delivery = poolSlotDelivery{afterStarts: starts}
+	}
+	if !retry.delivery.delivered {
 		bp.poolSlotAlerts = append(bp.poolSlotAlerts, poolSlotAlert{route, retry})
 	}
 }
@@ -116,25 +169,38 @@ func (bp *agentBuildParams) observePoolSlot(route poolRoute, holder string, stal
 func (r DesiredStateResult) sendPoolSlotAlerts(provider mail.Provider, to string, stderr io.Writer) {
 	for _, alert := range r.poolSlotAlerts {
 		route, retry := alert.route, alert.retry
-		if retry.alerted {
+		delivery := &retry.delivery
+		if delivery.delivered {
 			continue
 		}
 		subject := fmt.Sprintf("Pool %s stalled on %s", route.template, route.work.ID)
 		body := fmt.Sprintf("Pool %s cannot serve ticket %s (%s). Last session %s. Check the session hold, drain and claim diagnostics. "+
-			"After repair, set %s to a new non-empty value on this ticket to retry without restarting the controller.",
+			"After repair, set %s on this ticket. Each different non-empty value allows three more starts, even before the limit. "+
+			"Use a different value each time. Simply clearing the field does not reset it, and editing a later ticket does not release this one.",
 			route.template, route.work.ID, route.work.StoreRef, retry.holder, beadmeta.PoolRetryMetadataKey)
 		if provider == nil || strings.TrimSpace(to) == "" {
-			if !retry.loggedNoMail {
+			if !delivery.loggedNoMail {
 				fmt.Fprintf(stderr, "%s: %s (no mail provider or [session] park_alert_to)\n", subject, body) //nolint:errcheck
-				retry.loggedNoMail = true
+				delivery.loggedNoMail = true
 			}
 			continue
 		}
-		if _, err := provider.Send(workStartMailSender, to, subject, body); err != nil {
+		var err error
+		if sender, ok := provider.(mail.DedupSender); ok {
+			// Keep this key through ambiguous send failures, including a
+			// store commit whose acknowledgement never reached the caller.
+			if delivery.key == "" {
+				delivery.key = "pool-stall:" + rand.Text()
+			}
+			_, _, err = sender.SendDeduped(workStartMailSender, to, subject, body, delivery.key)
+		} else {
+			_, err = provider.Send(workStartMailSender, to, subject, body)
+		}
+		if err != nil {
 			fmt.Fprintf(stderr, "%s: alert to %s failed: %v\n", subject, to, err) //nolint:errcheck
 			continue
 		}
-		retry.alerted = true
+		delivery.delivered = true
 	}
 }
 

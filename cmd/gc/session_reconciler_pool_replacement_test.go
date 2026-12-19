@@ -610,6 +610,38 @@ func TestCanonicalPoolRoutedDeferredStart(t *testing.T) {
 	}
 }
 
+func TestCanonicalPoolRoutedWaitingOnOwner(t *testing.T) {
+	cfg, store, holder := canonicalPoolFixture(t, "asleep", "drained", "")
+	owned, err := store.Create(beads.Bead{
+		Title: "blocked", Type: "task", Status: "open", Assignee: holder.ID,
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "lane"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
+	if err := store.DepAdd(owned.ID, waiting.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	build := standaloneBuildAgentsFnWithSessionBeads(cfg.Workspace.Name, t.TempDir(), time.Time{}, &log)
+	sp := runtime.NewFake()
+	for range 2 {
+		log.Reset()
+		snapshot, err := loadSessionBeadSnapshot(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds := build(cfg, sp, store, nil, snapshot, nil)
+		if ds.State["s-lane"].routedPoolWakeID != "" || len(ds.poolSlotAlerts) > 0 {
+			t.Fatal("assigned sleeping holder must not be reclaimed or treated as a name collision")
+		}
+		if !strings.Contains(log.String(), "still owns "+owned.ID) || !strings.Contains(log.String(), waiting.ID) {
+			t.Fatalf("missing waiting ticket %s and owner assignment %s: %s", waiting.ID, owned.ID, log.String())
+		}
+	}
+}
+
 func TestCanonicalPoolRoutedAlertSurvivesRetry(t *testing.T) {
 	cfg, store, _ := canonicalPoolFixture(t, "asleep", "user-hold", "")
 	ticket := createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
@@ -762,7 +794,7 @@ func TestCanonicalPoolRoutedStall(t *testing.T) {
 					t.Fatalf("pass %d: got %d alerts, want %d", tick, len(msgs), want)
 				}
 				for _, msg := range msgs {
-					for _, field := range []string{"lane", ticket.ID, holder.ID, "gc.pool_retry"} {
+					for _, field := range []string{"lane", ticket.ID, holder.ID, "gc.pool_retry", "three", "before", "clearing"} {
 						if !strings.Contains(msg.Body, field) {
 							t.Errorf("alert missing %q: %s", field, msg.Body)
 						}
