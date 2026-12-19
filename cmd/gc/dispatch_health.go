@@ -407,7 +407,7 @@ func writeDispatchHealth(cityPath string, health dispatchHealth) error {
 		return fmt.Errorf("marshaling dispatch health: %w", err)
 	}
 	data = append(data, '\n')
-	if err := fsys.WriteFileIfChangedAtomic(fsys.OSFS{}, path, data, 0o600); err != nil {
+	if err := fsys.WriteFileIfContentOrModeChangedAtomic(fsys.OSFS{}, path, data, 0o600); err != nil {
 		return fmt.Errorf("writing dispatch health file: %w", err)
 	}
 	return nil

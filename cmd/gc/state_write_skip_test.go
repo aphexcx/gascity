@@ -44,6 +44,7 @@ func TestWriteDispatchHealthSkipsUnchanged(t *testing.T) {
 	if inoAfter != inoBefore {
 		t.Fatalf("writeDispatchHealth replaced unchanged file inode (%d -> %d)", inoBefore, inoAfter)
 	}
+	checkPrivateModeRepair(t, path, func() error { return writeDispatchHealth(cityDir, health) })
 }
 
 func TestSaveDriftRestartHistorySkipsUnchanged(t *testing.T) {
@@ -63,6 +64,24 @@ func TestSaveDriftRestartHistorySkipsUnchanged(t *testing.T) {
 	inoAfter := testFileInode(t, path)
 	if inoAfter != inoBefore {
 		t.Fatalf("saveDriftRestartHistory replaced unchanged file inode (%d -> %d)", inoBefore, inoAfter)
+	}
+	checkPrivateModeRepair(t, path, func() error { return saveDriftRestartHistory(path, attempts) })
+}
+
+func checkPrivateModeRepair(t *testing.T, path string, write func() error) {
+	t.Helper()
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := write(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("unchanged state retained mode %o, want 600", got)
 	}
 }
 

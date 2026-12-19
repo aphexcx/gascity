@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -323,17 +322,9 @@ func (a SessionLogAdapter) LoadHistory(req LoadRequest) (*HistorySnapshot, error
 	if err != nil {
 		return nil, err
 	}
-	fullSession, err := sessionlog.ReadProviderFileRaw(req.Provider, path, 0)
+	session, history, err := sessionlog.ReadProviderHistoryPage(req.Provider, path, req.TailCompactions, beforeID, afterID)
 	if err != nil {
 		return nil, err
-	}
-	session := fullSession
-	paged := req.TailCompactions > 0 || beforeID != "" || afterID != ""
-	if paged {
-		session, err = sessionlog.PageSession(fullSession, req.TailCompactions, beforeID, afterID)
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	info, err := os.Stat(path)
@@ -343,7 +334,7 @@ func (a SessionLogAdapter) LoadHistory(req LoadRequest) (*HistorySnapshot, error
 
 	entries := normalizeHistoryEntries(req.Provider, path, session.ID, session.Messages)
 	contextEntries := entries
-	if paged {
+	if req.TailCompactions > 0 || beforeID != "" || afterID != "" {
 		// Pair tool_result blocks whose tool_use is off the current page against
 		// the full session (already read above — no extra I/O), so paginated
 		// structured pages keep typed command/diff/read/task results instead of
@@ -351,9 +342,9 @@ func (a SessionLogAdapter) LoadHistory(req LoadRequest) (*HistorySnapshot, error
 		// entries that reference an unresolved on-page tool_result ID so large
 		// transcripts do not pay O(full_history) normalization on every page read.
 		if missing := unresolvedOnPageToolResultIDs(entries); len(missing) > 0 {
-			matching := filterEntriesReferencingToolIDs(fullSession.Messages, missing)
+			matching := filterEntriesReferencingToolIDs(history.ToolUses(), missing)
 			if len(matching) > 0 {
-				contextEntries = normalizeHistoryEntries(req.Provider, path, fullSession.ID, matching)
+				contextEntries = normalizeHistoryEntries(req.Provider, path, session.ID, matching)
 			}
 		}
 	}
@@ -369,7 +360,12 @@ func (a SessionLogAdapter) LoadHistory(req LoadRequest) (*HistorySnapshot, error
 			return nil, err
 		}
 	}
-	compactionCount, lastEntryID, pendingIDs := transcriptGlobalFacts(fullSession.Messages)
+	compactionCount := history.Compactions
+	lastEntryID := ""
+	if history.Count > 0 {
+		lastEntryID = firstNonEmpty(history.LastUUID, fmt.Sprintf("derived-%d", history.Count-1))
+	}
+	pendingIDs := pendingInteractionIDs(history.Interactions)
 
 	tailMeta, err := sessionlog.ExtractTailMeta(path)
 	if err != nil {
@@ -383,26 +379,26 @@ func (a SessionLogAdapter) LoadHistory(req LoadRequest) (*HistorySnapshot, error
 		logicalConversationID = firstNonEmpty(strings.TrimSpace(req.GCSessionID), session.ID)
 	}
 
-	openToolUseIDs := sortedKeys(fullSession.OrphanedToolUseIDs)
-	diagnostics := historyDiagnostics(fullSession.Diagnostics)
+	openToolUseIDs := sortedKeys(session.OrphanedToolUseIDs)
+	diagnostics := historyDiagnostics(session.Diagnostics)
 	continuity := Continuity{
 		Status:          ContinuityStatusContinuous,
 		CompactionCount: compactionCount,
-		HasBranches:     fullSession.HasBranches,
+		HasBranches:     session.HasBranches,
 	}
 	if compactionCount > 0 {
 		continuity.Status = ContinuityStatusCompacted
 	}
-	if len(fullSession.Messages) == 0 {
+	if history.Count == 0 {
 		continuity.Status = ContinuityStatusUnknown
 	}
 	if len(diagnostics) > 0 {
 		continuity.Note = diagnostics[0].Message
-		if len(fullSession.Messages) > 0 {
+		if history.Count > 0 {
 			continuity.Status = ContinuityStatusDegraded
 		}
 	}
-	tailDegradedReason := tailDegradedReason(fullSession.Diagnostics)
+	tailDegradedReason := tailDegradedReason(session.Diagnostics)
 
 	return &HistorySnapshot{
 		GCSessionID:           req.GCSessionID,
@@ -439,7 +435,7 @@ func normalizeHistoryEntries(provider, path, sessionID string, messages []*sessi
 	return entries
 }
 
-func unresolvedOnPageToolResultIDs(entries []HistoryEntry) [][]byte {
+func unresolvedOnPageToolResultIDs(entries []HistoryEntry) map[string]bool {
 	onPageUses := make(map[string]struct{})
 	for i := range entries {
 		for j := range entries[i].Blocks {
@@ -449,8 +445,7 @@ func unresolvedOnPageToolResultIDs(entries []HistoryEntry) [][]byte {
 			}
 		}
 	}
-	var missing [][]byte
-	seen := make(map[string]struct{})
+	missing := make(map[string]bool)
 	for i := range entries {
 		for j := range entries[i].Blocks {
 			b := &entries[i].Blocks[j]
@@ -464,31 +459,20 @@ func unresolvedOnPageToolResultIDs(entries []HistoryEntry) [][]byte {
 			if _, ok := onPageUses[id]; ok {
 				continue
 			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			missing = append(missing, []byte(id))
+			missing[id] = true
 		}
 	}
 	return missing
 }
 
-func filterEntriesReferencingToolIDs(messages []*sessionlog.Entry, ids [][]byte) []*sessionlog.Entry {
+func filterEntriesReferencingToolIDs(messages []*sessionlog.Entry, ids map[string]bool) []*sessionlog.Entry {
 	var out []*sessionlog.Entry
 	for _, msg := range messages {
 		if msg == nil {
 			continue
 		}
-		haystack := msg.Message
-		if len(haystack) == 0 {
-			haystack = msg.Raw
-		}
-		if len(haystack) == 0 {
-			continue
-		}
-		for _, id := range ids {
-			if bytes.Contains(haystack, id) {
+		for _, block := range msg.ContentBlocks() {
+			if normalizeBlockKind(block.Type) == BlockKindToolUse && ids[firstNonEmpty(block.ToolUseID, block.ID)] {
 				out = append(out, msg)
 				break
 			}
@@ -497,21 +481,9 @@ func filterEntriesReferencingToolIDs(messages []*sessionlog.Entry, ids [][]byte)
 	return out
 }
 
-func transcriptGlobalFacts(messages []*sessionlog.Entry) (int, string, []string) {
-	compactionCount := 0
-	lastEntryID := ""
+func pendingInteractionIDs(messages []*sessionlog.Entry) []string {
 	pending := make(map[string]bool)
-	for idx, entry := range messages {
-		lastEntryID = normalizedHistoryEntryID(entry, idx)
-		if entry.IsCompactBoundary() {
-			compactionCount++
-		}
-		// Avoid decoding potentially large off-page tool results. Provider
-		// readers normalize interaction records to content blocks with this
-		// discriminator before they reach the worker boundary.
-		if !bytes.Contains(entry.Message, []byte(`"interaction"`)) {
-			continue
-		}
+	for _, entry := range messages {
 		for _, block := range entry.ContentBlocks() {
 			if normalizeBlockKind(block.Type) != BlockKindInteraction {
 				continue
@@ -528,7 +500,7 @@ func transcriptGlobalFacts(messages []*sessionlog.Entry) (int, string, []string)
 			}
 		}
 	}
-	return compactionCount, lastEntryID, sortedKeys(pending)
+	return sortedKeys(pending)
 }
 
 func transcriptPageEntryIDs(beforeEntryID, afterEntryID string) (string, string, error) {

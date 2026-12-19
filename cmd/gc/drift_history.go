@@ -70,7 +70,7 @@ func saveDriftRestartHistory(path string, attempts []time.Time) error {
 	if err != nil {
 		return err
 	}
-	return fsys.WriteFileIfChangedAtomic(fsys.OSFS{}, path, data, 0o600)
+	return fsys.WriteFileIfContentOrModeChangedAtomic(fsys.OSFS{}, path, data, 0o600)
 }
 
 // pruneRestartHistory drops entries older than (now - window) from the

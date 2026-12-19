@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sessionlog"
+	"github.com/gastownhall/gascity/internal/transcriptmeta"
 )
 
 func setupTranscriptBenchSession(tb testing.TB, targetBytes int) (*fakeState, http.Handler, session.Info, string) {
@@ -157,6 +158,31 @@ func TestHandleSessionTranscriptUnchangedAvoidsReparse(t *testing.T) {
 	}
 }
 
+func TestHandleSessionTranscriptStructuredTailSkipsOldPayloads(t *testing.T) {
+	const fileSize = 2 << 20
+	fs, h, info, path := setupTranscriptBenchSession(t, fileSize)
+	url := cityURL(fs, "/session/") + info.ID + "/transcript?format=structured&tail=1"
+	request := func() {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", url, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+	}
+	request()
+	// Invalidate only the answer cache. The parse cache should still
+	// supply the page without copying all the off-page message bodies.
+	appendTranscriptTurn(t, path, "tail-02-03", "last")
+	var before, after goruntime.MemStats
+	goruntime.ReadMemStats(&before)
+	request()
+	goruntime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= fileSize {
+		t.Fatalf("structured tail allocated %d bytes for %d-byte history", allocated, fileSize)
+	}
+}
+
 func TestHandleSessionTranscriptCacheInvalidatesOnAppendRotateTruncate(t *testing.T) {
 	fs, h, info, path := setupTranscriptBenchSession(t, 64*1024)
 	baseURL := cityURL(fs, "/session/") + info.ID + "/transcript"
@@ -256,8 +282,74 @@ func TestHandleSessionTranscriptCacheInvalidatesOnAppendRotateTruncate(t *testin
 	}
 }
 
+func TestTranscriptCacheCountsNestedToolPayloads(t *testing.T) {
+	payload := strings.Repeat("x", 1<<20)
+	messages := []SessionStructuredMessage{{Blocks: []SessionStructuredBlock{
+		{Type: "tool_use", Input: &SessionStructuredToolInput{Command: payload}},
+		{Type: "tool_result", Structured: &SessionStructuredToolResult{Command: payload}},
+	}}}
+	resp := sessionTranscriptGetResponse{StructuredMessages: &messages}
+	if got := estimateTranscriptResponseBytes(resp); got < 2*len(payload) {
+		t.Fatalf("charged %d bytes for %d bytes of nested payloads", got, 2*len(payload))
+	}
+}
+
+func TestHandleSessionTranscriptRetriesSidecar(t *testing.T) {
+	enabled := transcriptmeta.Enabled()
+	transcriptmeta.SetEnabled(true)
+	t.Cleanup(func() { transcriptmeta.SetEnabled(enabled) })
+	fs, h, info, path := setupTranscriptBenchSession(t, 4096)
+	sidecar := path + transcriptmeta.Suffix
+	if err := os.Mkdir(sidecar, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	url := cityURL(fs, "/session/") + info.ID + "/transcript?format=structured"
+	request := func() {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", url, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+	}
+	request()
+	if err := os.Remove(sidecar); err != nil {
+		t.Fatal(err)
+	}
+	request()
+	data, err := os.ReadFile(sidecar)
+	if err != nil || strings.TrimSpace(string(data)) != info.ID {
+		t.Fatalf("second request did not restore session correlation: %q, %v", data, err)
+	}
+}
+
 func BenchmarkSessionTranscript50MB(b *testing.B) {
-	fs, h, info, _ := setupTranscriptBenchSession(b, 50*1024*1024)
+	benchmarkSessionTranscript(b, false)
+}
+
+func BenchmarkSessionTranscript50MBAfterAppend(b *testing.B) {
+	benchmarkSessionTranscript(b, true)
+}
+
+func appendTranscriptTurn(tb testing.TB, path, parent, id string) {
+	tb.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	_, err = fmt.Fprintf(f, `{"uuid":%q,"parentUuid":%q,"type":"user","message":{"role":"user","content":"next"},"timestamp":"2026-06-01T12:03:00Z"}`+"\n", id, parent)
+	if closeErr := f.Close(); closeErr != nil {
+		tb.Fatal(closeErr)
+	}
+	if err != nil {
+		tb.Fatal(err)
+	}
+}
+
+func benchmarkSessionTranscript(b *testing.B, growing bool) {
+	fs, h, info, path := setupTranscriptBenchSession(b, 50*1024*1024)
+	parent := "tail-02-03"
+	turn := 0
 
 	cases := []struct {
 		name  string
@@ -283,6 +375,14 @@ func BenchmarkSessionTranscript50MB(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
+				if growing {
+					b.StopTimer()
+					turn++
+					id := fmt.Sprintf("new-%d", turn)
+					appendTranscriptTurn(b, path, parent, id)
+					parent = id
+					b.StartTimer()
+				}
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, httptest.NewRequest("GET", url, nil))
 				if w.Code != http.StatusOK {

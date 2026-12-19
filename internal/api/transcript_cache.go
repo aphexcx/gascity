@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"container/list"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -206,18 +207,13 @@ func estimateTranscriptResponseBytes(resp sessionTranscriptGetResponse) int {
 		}
 	}
 	if resp.StructuredMessages != nil {
-		for _, sm := range *resp.StructuredMessages {
-			size += len(sm.ID) + len(sm.Role) + len(sm.Provider) + len(sm.Timestamp) + len(sm.Model) + 64
-			if sm.UserPrompt != nil {
-				size += len(sm.UserPrompt.Text) + 32
-			}
-			if sm.SystemEvent != nil {
-				size += len(sm.SystemEvent.Message) + 32
-			}
-			for _, b := range sm.Blocks {
-				size += len(b.Type) + len(b.Text) + len(b.Thinking) + len(b.Signature) + len(b.ID) + len(b.ToolCallID) + len(b.Name) + len(b.Content) + 64
-			}
+		// Include nested tool inputs, results, and provider-specific details
+		// without duplicating the structured schema in the cache.
+		encoded, err := json.Marshal(resp)
+		if err != nil {
+			return apiTranscriptCacheMaxBytes + 1
 		}
+		return len(encoded) + 256
 	}
 	return size
 }
