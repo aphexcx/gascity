@@ -47,6 +47,8 @@ func newWorkflowWakeScope(cityPath, storePath, workQuery string, cfg *config.Cit
 	if rig, ok := rigForDir(cfg, cityPath, scopeRoot); ok {
 		scopeRoot = resolveStoreScopeRoot(cityPath, rig.Path)
 		own = append(own, rig.EffectivePrefix())
+	} else if samePath(scopeRoot, cityPath) {
+		own = append(own, config.EffectiveHQPrefix(cfg))
 	}
 	own = append(own, issuePrefixForScope(scopeRoot, cityPath, cfg))
 

@@ -330,6 +330,43 @@ func TestWorkflowWakeScopeOwnsTheStoresRecordedPrefix(t *testing.T) {
 	}
 }
 
+func TestWorkflowWakeScopeOwnsConfiguredAndRecordedPrefixes(t *testing.T) {
+	for _, tc := range []struct {
+		name, dir, configured, recorded string
+	}{
+		{"city", "", "hq", "hx"},
+		{"rig", "frontend", "fe", "fx"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := writeWakeScopeCity(t)
+			storePath := filepath.Join(cityPath, tc.dir)
+			beadsDir := filepath.Join(storePath, ".beads")
+			if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(beadsDir, "config.yaml"), []byte("issue_prefix: "+tc.recorded+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := loadCityConfig(cityPath, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agent := config.Agent{Name: "control-dispatcher", Dir: tc.dir}
+			scope := newWorkflowWakeScope(cityPath, storePath, workflowServeControlReadyQuery(agent), cfg)
+			for _, prefix := range []string{tc.configured, tc.recorded} {
+				evt := events.Event{Type: events.BeadCreated, Subject: prefix + "-1"}
+				// Unknown prefixes also wake the dispatcher, so check ownership too.
+				if scope.excludes(evt) || !scope.owners[prefix] {
+					t.Errorf("expected %q to wake its dispatcher, got %s", evt.Subject, scope)
+				}
+			}
+			if !scope.excludes(events.Event{Type: events.BeadCreated, Subject: "be-1"}) {
+				t.Errorf("unexpected wake for another rig's bead, got %s", scope)
+			}
+		})
+	}
+}
+
 // Nothing is scoped where the dispatcher's ledgers are not known: a custom
 // work_query may read any store, and a dispatcher with no config has no
 // prefixes to compare.
