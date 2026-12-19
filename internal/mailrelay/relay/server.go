@@ -48,7 +48,11 @@ const (
 // Open and each trust reload read it before they read any signing key and
 // again after they have read them all, pinned and registry; Open, which
 // copies the registry after the pins, also reads it between the two. A pair
-// opens only when every read lists it.
+// opens only when every read lists it, so one change of the list, the keys
+// directory or the registry while the relay reads them opens no pair that
+// neither the state before the change nor the state after it permits. Two
+// changes can: a keys directory that holds the list, switched to another
+// release before the pin scan and back after it.
 type Config struct {
 	Hub, KeysDir, StorePath string
 	// AllowedPairs is the allowed-pairs file's path. Empty means the file
@@ -138,6 +142,12 @@ func (s *Server) publish(set *trust) {
 // registry request. With a registry address set it copies the registry once;
 // a bad copy leaves the relay on pinned keys.
 func Open(cfg Config, out io.Writer) (*Server, error) {
+	return openServer(cfg, out, keysDirectory(cfg.KeysDir))
+}
+
+// openServer is Open with pins as the pinned key source, the keys directory
+// for Open. A test wraps it to change the inputs between Open's reads.
+func openServer(cfg Config, out io.Writer, pins keySource) (*Server, error) {
 	switch {
 	case !envelope.ValidCityID(cfg.Hub):
 		return nil, errors.New("a valid hub city is required")
@@ -154,15 +164,16 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open relay store: %w", err)
 	}
-	s := &Server{config: cfg, store: st, now: time.Now, logger: log.New(out, "", log.LstdFlags|log.LUTC), waiting: make(map[string]chan struct{}), pins: keysDirectory(cfg.KeysDir), pairsAt: pairsLocationOf(cfg)}
+	s := &Server{config: cfg, store: st, now: time.Now, logger: log.New(out, "", log.LstdFlags|log.LUTC), waiting: make(map[string]chan struct{}), pins: pins, pairsAt: pairsLocationOf(cfg)}
 	s.offered = make(map[string]int64)
 	if registry != nil {
 		s.registry = registry
 	}
 	// The list is read on both sides of the pin scan and again after the
-	// registry copy, so the pairs that open match the pins and the registry
-	// keys (openPairs). The hub check needs only the pins, so it refuses to
-	// start before any registry request.
+	// registry copy, so that, for one change of state during the reads, the
+	// pairs that open match the pins and the registry keys (openPairs). The
+	// hub check needs only the pins, so it refuses to start before any
+	// registry request.
 	pairsBefore := readPairs(s.pairsAt)
 	if err := s.reloadKeys(); err != nil {
 		return nil, errors.Join(err, st.db.Close())
