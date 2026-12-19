@@ -65,9 +65,13 @@ func claudeInputBox(input string) string {
 	}, "\n")
 }
 
-// captureAtPrompt models an idle pane with its caret on the first input cell.
-func captureAtPrompt(args []string, screen string) string {
+// captureAtPrompt uses the recorded cursor when supplied. Synthetic panes
+// default to the first input cell of their prompt.
+func captureAtPrompt(args []string, screen string, cursor ...string) string {
 	if slices.Contains(args, "#{cursor_x} #{cursor_y}") {
+		if len(cursor) != 0 {
+			return cursor[0] + "\n" + screen
+		}
 		for y, line := range strings.Split(screen, "\n") {
 			if strings.ContainsAny(line, "❯›") {
 				return "2 " + strconv.Itoa(y) + "\n" + screen
@@ -211,9 +215,48 @@ func TestNudgeHoldsTypedDraftBesideHintReading(t *testing.T) {
 	})
 }
 
+// Only the cursor headers and hint text come from idle panes. Blank rows
+// place each synthetic prompt independently of its measured cursor.
+func testNudgeDeliversOverMeasuredHints(t *testing.T) {
+	for _, tc := range []struct {
+		name, cursor, screen string
+		codex                bool
+	}{
+		{"Claude faint suggestion", "2 20", strings.Repeat("\n", 18) +
+			claudeInputBox("\x1b[2msend the READY once CI passes\x1b[0m"), false},
+		{"Codex faint placeholder", "2 19", strings.Repeat("\n", 19) +
+			"\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  model low · /project", true},
+		{"Claude light suggestion", "2 20", strings.Repeat("\n", 18) +
+			claudeInputBox("\x1b[7mw\x1b[0m\x1b[38;2;95;95;95mrite table-driven tests for countWords\x1b[39m"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, pane := newRecoveryPane(t)
+				probed := false
+				tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+					if tc.codex && slices.Contains(args, "show-environment") && args[len(args)-1] == "GC_PROVIDER" {
+						return "GC_PROVIDER=codex", nil
+					}
+					if pane.draft == "" && !pane.busy && slices.Contains(args, "capture-pane") {
+						probed = probed || slices.Contains(args, "#{cursor_x} #{cursor_y}")
+						return captureAtPrompt(args, tc.screen, tc.cursor), nil
+					}
+					return pane.exec(args)
+				}}
+				const message = "next"
+				d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, pane.paste(""))
+				if !probed || err != nil || !d.Landed() || d.Held != nil || !slices.Equal(pane.submitted, []string{message}) {
+					t.Fatalf("probed=%v delivery=%+v err=%v submitted=%q", probed, d, err, pane.submitted)
+				}
+			})
+		})
+	}
+}
+
 // Keep the editable buffer independent of the screen. A failed submission
 // check after a paste is too late to protect what was already in the buffer.
 func TestNudgeProtectsStyledDrafts(t *testing.T) {
+	t.Run("measured hints", testNudgeDeliversOverMeasuredHints)
 	const (
 		grey  = "\x1b[38;5;240myes check status\x1b[39m"
 		token = "[Pasted text #1 +4 lines]"
@@ -235,6 +278,9 @@ func TestNudgeProtectsStyledDrafts(t *testing.T) {
 		{"inverse interior", "mine", "\x1b[90mm\x1b[7mi\x1b[27mne\x1b[39m", "3 2"},
 		{"inverse end", "mine", "\x1b[90mmine\x1b[39;7m \x1b[27m", "6 2"},
 		{"wrapped", "my\ntext", "\x1b[90mmy\x1b[39m\n  \x1b[90mtext\x1b[39m", "2 2"},
+		{"wrapped suggestion", "yes check\nstatus", "\x1b[38;5;240myes check\n  status\x1b[39m", "2 2"},
+		{"accepted light suggestion", "write tests", "\x1b[7mw\x1b[0mrite tests", "2 2"},
+		{"light suggestion with caret elsewhere", "write tests", "\x1b[7mw\x1b[0;38;2;95;95;95mrite tests\x1b[39m", "3 2"},
 		{"collapsed", token, token, "2 2"},
 		{"grey collapsed", token, "\x1b[90m" + token + "\x1b[39m", "2 2"},
 		{"collapsed in suggestion color", token, "\x1b[38;5;240m" + token + "\x1b[39m", "2 2"},
@@ -252,11 +298,19 @@ func TestNudgeProtectsStyledDrafts(t *testing.T) {
 		{"unknown inverse faint", "mine", "\x1b[7mm\x1b[0;2mine\x1b[0m", ""},
 		{"known words in grey", "Try a different task", "\x1b[7mT\x1b[27;90mry a different task\x1b[0m", ""},
 		{"parked Codex placeholder", "", "› \x1b[2mExplain this codebase\x1b[22m", "0 3"},
+		{"parked Codex other label", "Ask Codex to do anything", "› \x1b[2mAsk Codex to do anything\x1b[22m", "0 3"},
 		{"parked Codex faint draft", "mine", "› \x1b[2mmine\x1b[22m", "0 3"},
 		{"parked Codex grey draft", "mine", "› \x1b[90mmine\x1b[39m", "0 3"},
 		{"parked Codex typed placeholder", "Explain this codebase", "› Explain this codebase", "0 3"},
 		{"Codex cursor on footer", "Explain this codebase", "› \x1b[2mExplain this codebase\x1b[22m", "0 2"},
-		{"lone suggestion", "", grey, "2 2"},
+		// A draft painted exactly like a hint with its caret at the start
+		// gives the reader the same evidence as the empty composer.
+		{"caret at start grey", "", grey, "2 2"},
+		{"caret at start faint", "", "\x1b[2mmine\x1b[22m", "2 2"},
+		{"caret at start bright black placeholder", "", "\x1b[90mTry \"mine\"\x1b[39m", "2 2"},
+		{"caret at start RGB placeholder", "", "\x1b[38;2;95;95;95mTry \"mine\"\x1b[39m", "2 2"},
+		{"caret at start light suggestion", "", "\x1b[7mm\x1b[0;38;2;95;95;95mine\x1b[39m", "2 2"},
+		{"caret at start Codex faint", "", "› \x1b[2mmine\x1b[22m", "2 0"},
 		{"empty", "", "", "2 2"},
 	}
 	for _, hint := range busyComposerHints {
@@ -282,10 +336,7 @@ func TestNudgeProtectsStyledDrafts(t *testing.T) {
 						} else if busy {
 							screen = strings.Replace(pane.render(), "❯ ", tc.screen, 1)
 						}
-						if slices.Contains(args, "#{cursor_x} #{cursor_y}") {
-							return tc.cursor + "\n" + screen, nil
-						}
-						return screen, nil
+						return captureAtPrompt(args, screen, tc.cursor), nil
 					}
 					return pane.exec(args)
 				}}
