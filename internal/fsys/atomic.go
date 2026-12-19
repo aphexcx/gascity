@@ -14,7 +14,9 @@ import (
 	"github.com/gastownhall/gascity/internal/pidutil"
 )
 
-var atomicWriteNonce uint64
+// Seed once to reduce collisions with orphans after PID reuse. Within a
+// process only the counter advances, independent of wall-clock ordering.
+var atomicWriteNonce = time.Now().UnixNano()
 
 // WriteFileAtomic writes data to path atomically using a temp file + rename.
 // The temp file is created in the same directory as path to ensure the rename
@@ -22,7 +24,7 @@ var atomicWriteNonce uint64
 // are enforced on the temp file before the rename so the final path is never
 // visible with a wider mode (no write-then-chmod window).
 func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
-	nonce := time.Now().UnixNano() + int64(atomic.AddUint64(&atomicWriteNonce, 1))
+	nonce := atomic.AddInt64(&atomicWriteNonce, 1)
 	suffix := strconv.Itoa(os.Getpid()) + "." + strconv.FormatInt(nonce, 36)
 	tmp := path + ".tmp." + suffix
 	if err := fs.WriteFile(tmp, data, perm); err != nil {
@@ -49,7 +51,7 @@ func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
 // ignored so a stale-temp cleanup never fails an otherwise successful write.
 //
 // Only siblings of `target` matching the WriteFileAtomic suffix scheme
-// (`<basename>.tmp.<pid>.<unixnano-base36>`) are considered. PIDs that are
+// (`<basename>.tmp.<pid>.<nonce-base36>`) are considered. PIDs that are
 // still alive — including in-progress writers from concurrent calls — are
 // preserved.
 func sweepDeadAtomicOrphans(fs FS, target string) {
@@ -78,7 +80,7 @@ func sweepDeadAtomicOrphans(fs FS, target string) {
 	}
 }
 
-// parseAtomicTempPID parses the `<pid>.<unixnano-base36>` suffix produced by
+// parseAtomicTempPID parses the `<pid>.<nonce-base36>` suffix produced by
 // WriteFileAtomic and returns the PID. Returns ok=false when the input does
 // not match the scheme (e.g., no dot, non-numeric PID).
 func parseAtomicTempPID(suffix string) (int, bool) {

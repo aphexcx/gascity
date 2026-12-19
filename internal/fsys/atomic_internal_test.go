@@ -2,9 +2,61 @@ package fsys
 
 import (
 	"os"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+type pausedRenameFS struct {
+	FS
+	ready  chan string
+	resume chan struct{}
+}
+
+func (f pausedRenameFS) Rename(oldpath, newpath string) error {
+	f.ready <- oldpath
+	<-f.resume
+	return f.FS.Rename(oldpath, newpath)
+}
+
+func TestWriteFileAtomic_OverlappingWritesWithReversedClock(t *testing.T) {
+	const path = "/config"
+	fs := NewFake()
+	first := pausedRenameFS{fs, make(chan string), make(chan struct{})}
+	done := make(chan error)
+
+	// Each bubble starts at the same instant. The first writer samples one
+	// nanosecond later but takes the earlier counter, so their sums coincide.
+	go func() {
+		var err error
+		synctest.Test(t, func(*testing.T) {
+			synctest.Sleep(time.Nanosecond)
+			err = WriteFileAtomic(first, path, []byte("first"), 0o600)
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("first write returned before rename: %v", err)
+	case tmp := <-first.ready:
+		if pid, ok := parseAtomicTempPID(strings.TrimPrefix(tmp, path+".tmp.")); !ok || pid != os.Getpid() {
+			t.Errorf("cannot identify live writer of %q", tmp)
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		if err := WriteFileAtomic(fs, path, []byte("second"), 0o644); err != nil {
+			t.Errorf("second write: %v", err)
+		}
+	})
+	close(first.resume)
+	if err := <-done; err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if len(fs.Files) != 1 || string(fs.Files[path]) != "first" || fs.Modes[path] != 0o600 {
+		t.Errorf("expected only the last rename's contents and mode, got files %q, modes %v", fs.Files, fs.Modes)
+	}
+}
 
 func TestWriteFileIfContentOrModeChangedAtomic_RewritesWhenIdentityChanges(t *testing.T) {
 	fs := &identityChangingFS{data: []byte("#!/bin/sh\n")}
