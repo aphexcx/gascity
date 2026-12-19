@@ -579,6 +579,8 @@ func (t *Tmux) composerInput(target, content string) ([]string, int, error) {
 	if !parked && cursor != "2 "+strconv.Itoa(y) {
 		return lines, -1, nil
 	}
+	// A draft drawn exactly like a hint with the caret back at the first
+	// input cell is indistinguishable from that hint in both captures.
 	lines[row] = string([]rune(lines[row])[:2])
 	return lines, row, nil
 }
