@@ -294,11 +294,8 @@ func TestExtMsgClientRoutesToSupervisor(t *testing.T) {
 					t.Errorf("encoding bind reply: %v", err)
 				}
 			case r.Method == http.MethodGet && r.URL.Path == "/v0/city/beta/extmsg/bindings":
-				// The real handler answers 400 unless exactly one of a
-				// session or a conversation filters the list.
 				listQuery = r.URL.Query()
-				if (listQuery.Get("session_id") != "") == (listQuery.Get("conversation_id") != "") {
-					http.Error(w, `{"title":"use session_id or conversation query fields, exclusively","status":400}`, http.StatusBadRequest)
+				if rejectUnfilteredExtMsgBindingsList(w, listQuery) {
 					return
 				}
 				if _, err := w.Write([]byte(`{"items":[],"total":0}`)); err != nil {
@@ -413,6 +410,17 @@ type extMsgStandInRequest struct {
 	Method, Path, ScopeID string
 }
 
+// rejectUnfilteredExtMsgBindingsList answers 400, as the real bindings
+// handler does, unless exactly one of a session or a conversation filters the
+// list, and reports whether it did.
+func rejectUnfilteredExtMsgBindingsList(w http.ResponseWriter, query url.Values) bool {
+	if (query.Get("session_id") != "") != (query.Get("conversation_id") != "") {
+		return false
+	}
+	http.Error(w, `{"title":"use session_id or conversation query fields, exclusively","status":400}`, http.StatusBadRequest)
+	return true
+}
+
 // extMsgStandInHandler serves the city-scoped extmsg routes (bind, unbind,
 // bindings) for any city name and records each request in served.
 func extMsgStandInHandler(t *testing.T, served *[]extMsgStandInRequest) http.Handler {
@@ -459,6 +467,9 @@ func extMsgStandInHandler(t *testing.T, served *[]extMsgStandInRequest) http.Han
 				t.Errorf("writing unbind reply: %v", err)
 			}
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/extmsg/bindings"):
+			if rejectUnfilteredExtMsgBindingsList(w, r.URL.Query()) {
+				return
+			}
 			*served = append(*served, extMsgStandInRequest{r.Method, r.URL.Path, r.URL.Query().Get("scope_id")})
 			if _, err := w.Write([]byte(`{"items":[],"total":0}`)); err != nil {
 				t.Errorf("writing bindings reply: %v", err)
@@ -578,16 +589,17 @@ func TestSupervisorFallthroughProbesControllerOnce(t *testing.T) {
 	})
 
 	cases := []struct {
-		name       string
-		noAPI      string
-		alivePID   int
-		supervisor *api.Client
-		cityTOML   string
-		wantClient bool
-		wantReason string
-		wantProbes int
+		name           string
+		noAPI          string
+		alivePID       int
+		supervisor     *api.Client
+		cityTOML       string
+		wantClient     bool
+		wantSupervisor bool // the client is the supervisor's, not the standalone controller's
+		wantReason     string
+		wantProbes     int
 	}{
-		{name: "alive-no-api-port-routes-to-supervisor", alivePID: 4242, supervisor: sentinel, wantClient: true, wantProbes: 1},
+		{name: "alive-no-api-port-routes-to-supervisor", alivePID: 4242, supervisor: sentinel, wantClient: true, wantSupervisor: true, wantProbes: 1},
 		{name: "alive-api-port-routes-to-standalone", alivePID: 4242, supervisor: sentinel, cityTOML: "[api]\nport = 8080\n", wantClient: true, wantProbes: 1},
 		{name: "nothing-running-refuses", wantReason: "controller-down", wantProbes: 1},
 		{name: "alive-non-loopback-bind-refuses", alivePID: 4242, cityTOML: "[api]\nport = 8080\nbind = \"0.0.0.0\"\n", wantReason: "non-loopback-bind", wantProbes: 1},
@@ -606,6 +618,9 @@ func TestSupervisorFallthroughProbesControllerOnce(t *testing.T) {
 			c, reason := supervisorFallthroughAPIClient(dir)
 			if (c != nil) != tc.wantClient || reason != tc.wantReason {
 				t.Fatalf("supervisorFallthroughAPIClient = (%p, %q), want client=%v reason=%q", c, reason, tc.wantClient, tc.wantReason)
+			}
+			if tc.wantClient && (c == sentinel) != tc.wantSupervisor {
+				t.Fatalf("supervisorFallthroughAPIClient returned the supervisor client = %v, want %v", c == sentinel, tc.wantSupervisor)
 			}
 			if probes != tc.wantProbes {
 				t.Fatalf("controller socket probed %d times, want %d", probes, tc.wantProbes)
