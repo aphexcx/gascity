@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // The serve config memo keeps a loaded config while every file it came from
@@ -444,5 +445,122 @@ func TestServeConfigIsLoadedAgainWhenARigsOwnPackTomlAppears(t *testing.T) {
 	}
 	if !hasServeConfigProvider(next, "rigprobe") {
 		t.Fatal("the drain after rig alpha's pack.toml appeared does not have the provider that pack declares")
+	}
+}
+
+// settleServeConfigClockAfterFixture pins the memo's clock so that a load
+// counts every file written before this call as settled and every file
+// changed from now on as not. It writes a probe file until the filesystem
+// stamps it later than the newest of paths, then runs the memo one timestamp
+// slack ahead of that stamp. A filesystem whose clock runs in coarse steps
+// stamps the probe and the fixture alike until a step passes, so this waits
+// for that step, not for a fixed time.
+func settleServeConfigClockAfterFixture(t *testing.T, paths ...string) {
+	t.Helper()
+	var newest int64
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctime, ok := fsys.ChangeTimeNanos(info)
+		if !ok {
+			t.Skipf("this platform reports no change time for %s", path)
+		}
+		newest = max(newest, ctime, info.ModTime().UnixNano())
+	}
+	probe := filepath.Join(t.TempDir(), "clock-probe")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		writeServeConfigFile(t, probe, "probe\n")
+		info, err := os.Stat(probe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ctime, _ := fsys.ChangeTimeNanos(info); ctime > newest {
+			settledBy := time.Unix(0, ctime)
+			setServeConfigClock(t, func() time.Time { return settledBy.Add(workflowServeConfigTimestampSlack) })
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the filesystem clock did not pass the fixture's newest stamp (%d) within 10 s", newest)
+		}
+	}
+}
+
+// A city's first load stats only the files every city may come from before it
+// reads anything, so an include fragment is first stat'ed after the load. A
+// symlinked fragment retargeted while that load reads it then points at its
+// new target, which may be long settled, while the config holds what the old
+// target held. Swapping a symlink into place gives the link itself a new change
+// time, so a stamp that keeps the link's own change time shows that the link
+// was retargeted within the slack, and the next drain loads again.
+//
+// Not parallel: loadCityConfigCalls is process-wide.
+func TestServeConfigTrustsNoFirstLoadWhileAnIncludeLinkIsRetargetedMidLoad(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	cityPath := t.TempDir()
+	forgetServeConfigOnCleanup(t, cityPath)
+	cityToml := filepath.Join(cityPath, "city.toml")
+	writeServeConfigFile(t, cityToml, "include = [\"conf/extra.toml\"]\n\n"+serveConfigCityToml)
+	targetB := filepath.Join(cityPath, "conf", "extra-b.toml")
+	writeServeConfigFile(t, targetB, serveConfigProvider("pb"))
+	// The fragment first points at a FIFO, so the test acts while the load
+	// has the fragment open.
+	fifo := filepath.Join(cityPath, "conf", "extra-a.fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatalf("making the FIFO %s: %v", fifo, err)
+	}
+	fragment := filepath.Join(cityPath, "conf", "extra.toml")
+	linkServeConfigFile(t, fragment, fifo)
+	settleServeConfigClockAfterFixture(t, cityToml, targetB, fifo, fragment)
+
+	done := make(chan error, 1)
+	go func() {
+		// Opening a FIFO to write waits for a reader: once it returns, the
+		// load has the fragment open.
+		f, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+		if err != nil {
+			done <- err
+			return
+		}
+		// Retarget the fragment by swapping a new link into place, then hand
+		// the load the old target's content.
+		swap := fragment + ".swap"
+		err = os.Symlink(targetB, swap)
+		if err == nil {
+			err = os.Rename(swap, fragment)
+		}
+		if err != nil {
+			_ = f.Close()
+			done <- err
+			return
+		}
+		_, err = f.WriteString(serveConfigProvider("pa"))
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		done <- err
+	}()
+	t.Cleanup(func() {
+		// A load that never opened the FIFO leaves the writer waiting in its
+		// open; opening the read end releases it.
+		if r, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = r.Close()
+		}
+	})
+
+	loaded := workflowServeCityConfig(cityPath)
+	if err := <-done; err != nil {
+		t.Fatalf("retargeting the fragment while the load read it: %v", err)
+	}
+	if !hasServeConfigProvider(loaded, "pa") {
+		t.Fatal("the first load did not read the fragment's first target")
+	}
+	var next *config.City
+	loads := serveConfigLoadsDuring(func() { next = workflowServeCityConfig(cityPath) })
+	if loads != 1 || !hasServeConfigProvider(next, "pb") {
+		t.Fatalf("the drain after the first load loaded %d times (want 1) and has the retargeted fragment's provider: %t (want true); the config from before the retarget was kept",
+			loads, hasServeConfigProvider(next, "pb"))
 	}
 }

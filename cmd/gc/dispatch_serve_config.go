@@ -60,6 +60,11 @@ type workflowServeConfigEntry struct {
 type configFileStamp struct {
 	// link is the target the path names when it is a symlink, else empty.
 	link string
+	// linkCtime is the symlink's own change time, from the lstat that found it
+	// (0 for a path that is not a symlink, or where the platform has none).
+	// Swapping a new link into place gives it a new one, so it shows a retarget
+	// even when the new target is a file that settled long ago.
+	linkCtime int64
 	// info is the file the path resolves to, nil when it resolves to none. Its
 	// device and inode (os.SameFile), size and modification time are compared.
 	info os.FileInfo
@@ -86,6 +91,7 @@ func statConfigFile(path string) (configFileStamp, error) {
 		if stamp.link, err = os.Readlink(path); err != nil {
 			return configFileStamp{}, err
 		}
+		stamp.linkCtime, _ = fsys.ChangeTimeNanos(info)
 		info, err = os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) {
 			return stamp, nil
@@ -101,7 +107,7 @@ func statConfigFile(path string) (configFileStamp, error) {
 
 // sameAs reports whether two stamps of one path show the same file unchanged.
 func (s configFileStamp) sameAs(o configFileStamp) bool {
-	if s.link != o.link || (s.info == nil) != (o.info == nil) {
+	if s.link != o.link || s.linkCtime != o.linkCtime || (s.info == nil) != (o.info == nil) {
 		return false
 	}
 	if s.info == nil {
@@ -114,8 +120,12 @@ func (s configFileStamp) sameAs(o configFileStamp) bool {
 }
 
 // settledBefore reports whether the file was last written and last changed
-// before t. A path with no file has nothing to settle.
+// before t, and for a symlink whether the link itself was. A path with no file
+// and no link has nothing to settle.
 func (s configFileStamp) settledBefore(t time.Time) bool {
+	if s.linkCtime >= t.UnixNano() {
+		return false
+	}
 	if s.info == nil {
 		return true
 	}
@@ -166,7 +176,8 @@ func (e *workflowServeConfigEntry) restat(cityPath string) (keep bool, before ma
 // was composed from (workflowServeConfigFiles) and returns the same config
 // while every one of them is unchanged: the same file (device and inode) at the
 // same size, modification time and change time, and for a symlink the same
-// target. An edit to any of them, a replace or retarget, a file that appears
+// target through the same link (its own change time unchanged). An edit to any
+// of them, a replace or retarget, a file that appears
 // where there was none, or one that goes away loads the config again, so an
 // edit to city.toml or to an imported pack reaches the next drain without a
 // restart.
