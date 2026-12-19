@@ -65,11 +65,7 @@ func StartCommandInNewGroup(cmd *exec.Cmd) {
 // goroutine reaps a killed child too. The caller must not call cmd.Wait
 // itself. The child's exit status is discarded, as Release discarded it.
 func StartDetached(cmd *exec.Cmd) error {
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	return startDetachedImpl(cmd)
 }
 
 // Terminate sends SIGTERM to pgid, waits for exit, then escalates to SIGKILL.

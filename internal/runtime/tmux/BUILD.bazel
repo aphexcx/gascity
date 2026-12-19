@@ -35,6 +35,7 @@ go_library(
         "//internal/execgrace",
         "//internal/overlay",
         "//internal/processenv",
+        "//internal/processgroup",
         "//internal/runtime",
         "//internal/runtime/cachevalidation",
         "//internal/runtime/lanectx",

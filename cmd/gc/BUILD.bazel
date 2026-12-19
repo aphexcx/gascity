@@ -1627,6 +1627,7 @@ go_test(
         "startup_content_test.go",
         "startup_health_materialization_test.go",
         "startup_health_reconcile_test.go",
+        "state_write_skip_test.go",
         "status_provider_test.go",
         "storage_boot_conditional_writes_test.go",
         "storage_boot_outcome_event_test.go",

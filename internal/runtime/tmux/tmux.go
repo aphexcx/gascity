@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/processenv"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 	"github.com/gastownhall/gascity/internal/sessionlog"
@@ -370,7 +371,7 @@ func (realExecutor) execute(args []string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := processgroup.RunCommand(context.Background(), cmd)
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
@@ -383,7 +384,7 @@ func (realExecutor) executeCtx(ctx context.Context, args []string) (string, erro
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := processgroup.RunCommand(ctx, cmd)
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
