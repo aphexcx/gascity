@@ -27,7 +27,8 @@ const (
 	sessionReconcilerTraceOwnerFilePerm    = 0o600
 	sessionReconcilerTraceLowSpaceMinFree  = 128 << 20
 	sessionReconcilerTraceLowSpaceExitFree = 256 << 20
-	sessionReconcilerTraceMaxTotalBytes    = 1 << 30
+	sessionReconcilerTraceMaxTotalBytes    = 200_000_000
+	sessionReconcilerTraceLegacyBytes      = 1 << 30
 	sessionReconcilerTraceMaxAge           = 7 * 24 * time.Hour
 	sessionReconcilerTracePruneInterval    = 5 * time.Minute
 )
@@ -519,13 +520,29 @@ func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 	}
 	var segments []segmentInfo
 	var totalBytes int64
+	root, err := os.OpenRoot(s.rootDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
 	for _, path := range paths {
-		info, err := os.Stat(path)
+		relative, err := filepath.Rel(s.rootDir, path)
+		if err != nil {
+			return err
+		}
+		matched, err := filepath.Match("segment-[0-9][0-9][0-9][0-9][0-9][0-9].jsonl", filepath.Base(path))
+		if err != nil || !matched {
+			continue
+		}
+		info, err := root.Lstat(relative)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
 			return err
+		}
+		if !info.Mode().IsRegular() {
+			continue
 		}
 		segments = append(segments, segmentInfo{path: path, info: info})
 		totalBytes += info.Size()
@@ -533,6 +550,11 @@ func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 	sort.SliceStable(segments, func(i, j int) bool {
 		return segments[i].info.ModTime().Before(segments[j].info.ModTime())
 	})
+	// Keep the existing seven-day/1 GiB writer policy during preview. A
+	// simulated removal must never lower its actual accounting or vice versa.
+	actual := totalBytes
+	receipts := os.Getenv("GC_RETENTION_RECEIPTS")
+	apply := os.Getenv("GC_RETENTION_APPLY") == "1" && filepath.IsAbs(receipts)
 	for _, seg := range segments {
 		tooOld := now.Sub(seg.info.ModTime()) > sessionReconcilerTraceMaxAge
 		tooLarge := totalBytes > sessionReconcilerTraceMaxTotalBytes
@@ -542,15 +564,51 @@ func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 		if s.currentPath == seg.path {
 			continue
 		}
-		if err := os.Remove(seg.path); err != nil {
+		totalBytes -= seg.info.Size()
+		if !apply && !tooOld && actual <= sessionReconcilerTraceLegacyBytes {
+			if s.stderr != nil {
+				fmt.Fprintf(s.stderr, "would-remove trace %s bytes=%d\n", seg.info.ModTime().UTC().Format(time.RFC3339), seg.info.Size()) //nolint:errcheck
+			}
+			continue
+		}
+		rel, err := filepath.Rel(s.rootDir, seg.path)
+		if err != nil {
+			return err
+		}
+		current, err := root.Lstat(rel)
+		if err != nil || !os.SameFile(seg.info, current) || current.Size() != seg.info.Size() {
+			return fmt.Errorf("trace segment changed before retention")
+		}
+		if err := root.Remove(rel); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
 			return err
 		}
-		totalBytes -= seg.info.Size()
+		actual -= seg.info.Size()
+		line := fmt.Sprintf("removed trace %s bytes=%d\n", seg.info.ModTime().UTC().Format(time.RFC3339), seg.info.Size())
+		if s.stderr != nil {
+			fmt.Fprint(s.stderr, line) //nolint:errcheck
+		}
+		if apply {
+			if err := writeTraceReceipt(receipts, line); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+func writeTraceReceipt(directory, line string) error {
+	f, err := os.CreateTemp(directory, "receipt-")
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(line); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (s *SessionReconcilerTraceStore) maybePruneOldSegments(now time.Time) error {

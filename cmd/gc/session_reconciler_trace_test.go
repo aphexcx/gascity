@@ -22,6 +22,57 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
+func TestTraceRetentionPreview(t *testing.T) {
+	var report bytes.Buffer
+	s := &SessionReconcilerTraceStore{rootDir: t.TempDir(), stderr: &report}
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	dir := filepath.Join(s.rootDir, sessionReconcilerTraceSegments, "2026", "12", "19")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 13 {
+		path := filepath.Join(dir, fmt.Sprintf("segment-%06d.jsonl", i))
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, 16<<20); err != nil {
+			t.Fatal(err)
+		}
+		stamp := now.Add(time.Duration(i-13) * time.Minute)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			s.currentPath = path // protect even on clock skew
+		}
+	}
+	if err := s.pruneOldSegments(now); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(report.String(), "would-remove trace") != 2 ||
+		!strings.Contains(report.String(), "bytes=16777216") || strings.Contains(report.String(), dir) {
+		t.Fatalf("expected two size-only previews, got %q", report.String())
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 13 {
+		t.Fatalf("preview changed inventory: %d, %v", len(entries), err)
+	}
+}
+
+func TestTraceRetentionReceipt(t *testing.T) {
+	dir := t.TempDir()
+	const line = "removed trace 2026-12-19T12:30:00Z bytes=16777216\n"
+	if err := writeTraceReceipt(dir, line); err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "receipt-*"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one receipt, got %d, %v", len(files), err)
+	}
+	if got, err := os.ReadFile(files[0]); err != nil || string(got) != line {
+		t.Fatalf("unexpected receipt %q, %v", got, err)
+	}
+}
+
 func TestTraceDetailScopesIncludesDependencies(t *testing.T) {
 	cfg := &config.City{
 		Agents: []config.Agent{
