@@ -118,6 +118,25 @@ func TestSendVerbRefusesUnfileableSubject(t *testing.T) {
 	}
 }
 
+// The send verb carries each --file; one that cannot go refuses the mail in
+// one line and makes nothing.
+func TestSendVerbRefusesAFolderAsAFile(t *testing.T) {
+	dir, key := cityFiles(t, 0o600)
+	root, out := agentRoot(nil)
+	args := append([]string{"send", "hub/writer", "--subject=files", "--file=" + filepath.Join(dir, "peers")}, settingArgs(dir, key)...)
+	root.SetArgs(append(args, "--relay-url=http://127.0.0.1:1"))
+	err := root.Execute()
+	if err == nil || !strings.Contains(err.Error(), "is not a regular file") || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("send: %v, want one line refusing the folder", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("send printed %q", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "state")); !os.IsNotExist(err) {
+		t.Fatalf("send made its state folder: %v", err)
+	}
+}
+
 // Settings reach keygen from a settings file named in the environment.
 func TestKeygenCommandReadsSettingsFile(t *testing.T) {
 	dir, key := cityFiles(t, 0o600)
