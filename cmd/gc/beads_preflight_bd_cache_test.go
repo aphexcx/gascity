@@ -56,7 +56,7 @@ func TestPreflightBDVersionReaderRunsBdOncePerBinary(t *testing.T) {
 	start := time.Now().Add(-time.Hour)
 	writeFakeBD(t, bin, "bd 1.3.1", start)
 	runner := newCountingRunner("bd version 1.3.1 (abc1234)\n")
-	cache := newBDProbeCache[string]()
+	cache := newBDProbeCache()
 	binary := func() (string, error) { return bin, nil }
 
 	for open := 1; open <= 2; open++ {
@@ -92,7 +92,7 @@ func TestPreflightBDVersionReaderDoesNotKeepAFailedRun(t *testing.T) {
 	writeFakeBD(t, bin, "bd", time.Now().Add(-time.Hour))
 	runner := newCountingRunner("")
 	runner.err = errors.New("signal: killed")
-	cache := newBDProbeCache[string]()
+	cache := newBDProbeCache()
 	binary := func() (string, error) { return bin, nil }
 
 	if _, err := preflightBDVersionReaderCached(runner.run, "/city", binary, cache)(); err == nil {
@@ -111,119 +111,11 @@ func TestPreflightBDVersionReaderDoesNotKeepAFailedRun(t *testing.T) {
 // A city whose bd cannot be found still reports it as not found, without a run.
 func TestPreflightBDVersionReaderReportsAMissingBDWithoutRunning(t *testing.T) {
 	runner := newCountingRunner("bd version 1.3.1\n")
-	read := preflightBDVersionReaderCached(runner.run, "/city", func() (string, error) { return "", errBdNotOnPath }, newBDProbeCache[string]())
+	read := preflightBDVersionReaderCached(runner.run, "/city", func() (string, error) { return "", errBdNotOnPath }, newBDProbeCache())
 	if _, err := read(); !errors.Is(err, contract.ErrBDNotFound) {
 		t.Fatalf("err = %v, want ErrBDNotFound", err)
 	}
 	if got := runner.total(); got != 0 {
 		t.Fatalf("ran bd %d times for a bd that is not there", got)
-	}
-}
-
-const fakeBDContextJSON = `{"backend":"dolt","dolt_mode":"server","bd_version":"1.3.1","schema_version":1}`
-
-// bd context answers from the bd binary and the store's own .beads files, so it
-// is kept per store: a second open of the same store runs nothing, while
-// another store, a changed store file, a changed binary or another provider
-// (which changes the backend gc projects) is read again.
-func TestPreflightBDContextReaderRunsBdOncePerStore(t *testing.T) {
-	city := t.TempDir()
-	rig := filepath.Join(city, "rig")
-	for _, scope := range []string{city, rig} {
-		if err := os.MkdirAll(filepath.Join(scope, ".beads"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(scope, ".beads", "metadata.json"), []byte(`{"backend":"dolt"}`), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	bin := filepath.Join(t.TempDir(), "bd")
-	start := time.Now().Add(-time.Hour)
-	writeFakeBD(t, bin, "bd 1.3.1", start)
-	runner := newCountingRunner(fakeBDContextJSON)
-	cache := newBDProbeCache[contract.PreflightBDContext]()
-	read := func(provider, scope string) contract.PreflightBDContext {
-		t.Helper()
-		got, err := preflightBDContextReaderWith(runner.run, provider, func(string) (string, error) { return bin, nil }, cache)(scope)
-		if err != nil {
-			t.Fatalf("read %s: %v", scope, err)
-		}
-		return got
-	}
-
-	want := contract.PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.3.1", SchemaVersion: 1}
-	if got := read("bd", city); got != want {
-		t.Fatalf("context = %+v, want %+v", got, want)
-	}
-	if got := read("bd", city); got != want {
-		t.Fatalf("second open: context = %+v, want %+v", got, want)
-	}
-	if runner.runs[city] != 1 {
-		t.Fatalf("two opens of one store ran bd context %d times, want 1", runner.runs[city])
-	}
-
-	read("bd", rig)
-	if runner.runs[rig] != 1 {
-		t.Fatalf("another store ran bd context %d times, want 1", runner.runs[rig])
-	}
-
-	metadata := filepath.Join(city, ".beads", "metadata.json")
-	if err := os.WriteFile(metadata, []byte(`{"backend":"dolt","dolt_mode":"server"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(metadata, start.Add(time.Minute), start.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	read("bd", city)
-	if runner.runs[city] != 2 {
-		t.Fatalf("a changed store file: bd context ran %d times in all, want 2", runner.runs[city])
-	}
-
-	writeFakeBD(t, bin, "bd 1.4.0 upgraded", start.Add(2*time.Minute))
-	read("bd", city)
-	if runner.runs[city] != 3 {
-		t.Fatalf("a changed binary: bd context ran %d times in all, want 3", runner.runs[city])
-	}
-
-	read("doltlite", city)
-	if runner.runs[city] != 4 {
-		t.Fatalf("another provider: bd context ran %d times in all, want 4", runner.runs[city])
-	}
-}
-
-// Output that does not parse is an error and is not kept.
-func TestPreflightBDContextReaderDoesNotKeepUnparsableOutput(t *testing.T) {
-	scope := t.TempDir()
-	bin := filepath.Join(t.TempDir(), "bd")
-	writeFakeBD(t, bin, "bd", time.Now().Add(-time.Hour))
-	runner := newCountingRunner("not json")
-	cache := newBDProbeCache[contract.PreflightBDContext]()
-	read := preflightBDContextReaderWith(runner.run, "bd", func(string) (string, error) { return bin, nil }, cache)
-
-	if _, err := read(scope); err == nil {
-		t.Fatal("unparsable bd context output reported success")
-	}
-	runner.out = []byte(fakeBDContextJSON)
-	if got, err := read(scope); err != nil || got.Backend != "dolt" {
-		t.Fatalf("read after bad output = %+v, %v; want the fresh answer", got, err)
-	}
-	if got := runner.total(); got != 2 {
-		t.Fatalf("ran bd context %d times, want 2 (bad output is not kept)", got)
-	}
-}
-
-// A scope whose bd cannot be resolved is still read: there is no binary to key
-// the answer on, so nothing is kept and each open runs bd as before.
-func TestPreflightBDContextReaderRunsEveryTimeWithoutABinaryIdentity(t *testing.T) {
-	scope := t.TempDir()
-	runner := newCountingRunner(fakeBDContextJSON)
-	read := preflightBDContextReaderWith(runner.run, "bd", func(string) (string, error) { return "", errors.New("no bd") }, newBDProbeCache[contract.PreflightBDContext]())
-	for i := 0; i < 2; i++ {
-		if _, err := read(scope); err != nil {
-			t.Fatalf("read: %v", err)
-		}
-	}
-	if got := runner.total(); got != 2 {
-		t.Fatalf("ran bd context %d times, want 2", got)
 	}
 }

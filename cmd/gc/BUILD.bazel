@@ -785,6 +785,7 @@ go_test(
         "beads_native_standdown_fs_pressure_test.go",
         "beads_native_standdown_test.go",
         "beads_preflight_bd_cache_test.go",
+        "beads_preflight_bd_cache_wiring_test.go",
         "beads_preflight_checker_test.go",
         "beads_provider_custom_types_env_test.go",
         "beads_provider_custom_types_test.go",

@@ -24,7 +24,7 @@ func newBeadsPreflightChecker(cityPath, provider string) contract.PreflightCheck
 	return contract.PreflightChecker{
 		FS:                        fsys.OSFS{},
 		Provider:                  provider,
-		BDContext:                 preflightBDContextReader(cityPath, provider),
+		BDContext:                 preflightBDContextReader(cityPath),
 		DatabaseProjectID:         preflightDatabaseProjectIDReader(cityPath),
 		DeferIdentityToNativeOpen: preflightIdentityDeferredReader(cityPath),
 		// The bridge native schema gate (bd_series, schema_compat): never open
@@ -58,7 +58,7 @@ func preflightBDVersionReader(cityPath string) func() (string, error) {
 // the bd resolver and the cache injected. binary resolves the bd the runner
 // would exec; its identity (resolved path, size, mtime) keys the answer, and a
 // bd that cannot be stat'ed is read without being kept.
-func preflightBDVersionReaderCached(run beads.CommandRunner, cityPath string, binary func() (string, error), cache *bdProbeCache[string]) func() (string, error) {
+func preflightBDVersionReaderCached(run beads.CommandRunner, cityPath string, binary func() (string, error), cache *bdProbeCache) func() (string, error) {
 	read := preflightBDVersionReaderWith(run, cityPath)
 	return func() (string, error) {
 		// A bd that does not exist for the city is told apart from one that
@@ -140,37 +140,21 @@ func preflightOpenDoltTarget(target contract.DoltConnectionTarget) (*sql.DB, err
 }
 
 // preflightBDContextReader reads `bd context --json` for a scope through the
-// city runner.
+// city runner, on every call.
 //
-// Every store open builds a fresh checker, so the answer is kept process-wide
-// in preflightBDContexts. The fields gc reads are fixed by the bd binary, the
-// scope's own .beads files and the backend gc projects for the provider, so
-// those key it (see bdProbeContextKey): a process that opens the same store
-// again and again runs bd context once until one of them changes.
-func preflightBDContextReader(cityPath, provider string) func(scope string) (contract.PreflightBDContext, error) {
-	return preflightBDContextReaderWith(
-		func(dir, name string, args ...string) ([]byte, error) {
-			return bdCommandRunnerForCity(cityPath)(dir, name, args...)
-		},
-		provider,
-		func(scope string) (string, error) { return resolveBdBinaryForScope(cityPath, scope) },
-		preflightBDContexts,
-	)
-}
-
-// preflightBDContextReaderWith is preflightBDContextReader with the runner,
-// the per-scope bd resolver and the cache injected. Only an answer that
-// parsed is kept.
-func preflightBDContextReaderWith(run beads.CommandRunner, provider string, binary func(scope string) (string, error), cache *bdProbeCache[contract.PreflightBDContext]) func(scope string) (contract.PreflightBDContext, error) {
+// Unlike bd version, its answer is not kept between opens. It depends on
+// everything the city runner projects into bd's environment for the scope:
+// the bd the runner execs, the city's config and ownership journal, and the
+// city's and the scope's .beads files. A key that left one of them out would
+// serve a stale answer in a long-lived process, and the projection grows with
+// the runner.
+func preflightBDContextReader(cityPath string) func(scope string) (contract.PreflightBDContext, error) {
 	return func(scope string) (contract.PreflightBDContext, error) {
-		path, err := binary(scope)
-		return cache.read(scope, bdProbeContextKey(path, err, provider, scope), func() (contract.PreflightBDContext, error) {
-			out, err := run(scope, "bd", "context", "--json")
-			if err != nil {
-				return contract.PreflightBDContext{}, err
-			}
-			return parsePreflightBDContext(out)
-		})
+		out, err := bdCommandRunnerForCity(cityPath)(scope, "bd", "context", "--json")
+		if err != nil {
+			return contract.PreflightBDContext{}, err
+		}
+		return parsePreflightBDContext(out)
 	}
 }
 
