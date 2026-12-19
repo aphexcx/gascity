@@ -20,6 +20,26 @@ func forgetServeConfigOnCleanup(t *testing.T, cityPath string) {
 	})
 }
 
+// setServeConfigClock fixes the clock the memo reads a load's start from, for
+// one test.
+func setServeConfigClock(t *testing.T, now func() time.Time) {
+	t.Helper()
+	prev := workflowServeConfigNow
+	workflowServeConfigNow = now
+	t.Cleanup(func() { workflowServeConfigNow = prev })
+}
+
+// settleServeConfigClock runs the memo's clock one timestamp slack ahead of the
+// wall clock for one test. A file the test wrote before a load is then older
+// than the slack when the load starts, as a city's files are in a running city,
+// so the test sees a load kept or loaded again by what its files hold, not by
+// how recently it wrote them. A file stamped after the load began is still not
+// trusted.
+func settleServeConfigClock(t *testing.T) {
+	t.Helper()
+	setServeConfigClock(t, func() time.Time { return time.Now().Add(workflowServeConfigTimestampSlack) })
+}
+
 // countServeConfigLoads calls workflowServeCityConfig n times and returns how
 // many full config loads those calls ran.
 //
@@ -97,7 +117,7 @@ func TestServeConfigFilesNameEveryFileTheConfigComesFrom(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loading the city: %v", err)
 	}
-	files := workflowServeConfigFiles(cityPath, cfg, sources)
+	files, _ := workflowServeConfigFiles(cityPath, cfg, sources)
 	for _, want := range []string{
 		filepath.Join(cityPath, "city.toml"),
 		filepath.Join(cityPath, "pack.toml"),
@@ -122,5 +142,66 @@ func TestServeConfigIsLoadedAgainWhenAListedFileAppears(t *testing.T) {
 	writeServeConfigFile(t, filepath.Join(cityPath, "packs.lock"), "schema = 1\n")
 	if loads := countServeConfigLoads(t, cityPath, 2); loads != 1 {
 		t.Fatalf("loads after packs.lock appeared = %d, want 1 (one reload, then kept)", loads)
+	}
+}
+
+// A file written or changed within the timestamp slack of a load's start could
+// change again without its stamp changing, so that load is not kept. Once every
+// file is older than the slack, the next load is kept.
+func TestServeConfigKeepsALoadOnlyOnceItsFilesAreOlderThanTheTimestampSlack(t *testing.T) {
+	cityPath, _ := writeServeConfigCity(t)
+	forgetServeConfigOnCleanup(t, cityPath)
+	// Written last, city.toml is the newest file the config comes from.
+	cityToml := filepath.Join(cityPath, "city.toml")
+	writeServeConfigFile(t, cityToml, serveConfigCityToml)
+	info, err := os.Stat(cityToml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := info.ModTime()
+	if ctime, ok := fsys.ChangeTimeNanos(info); ok && ctime > changed.UnixNano() {
+		changed = time.Unix(0, ctime)
+	}
+
+	setServeConfigClock(t, func() time.Time { return changed.Add(workflowServeConfigTimestampSlack) })
+	if loads := countServeConfigLoads(t, cityPath, 3); loads != 3 {
+		t.Fatalf("loads = %d, want 3: each load began one slack after city.toml changed, which is still inside it", loads)
+	}
+	settled := time.Now().Add(workflowServeConfigTimestampSlack)
+	setServeConfigClock(t, func() time.Time { return settled })
+	if loads := countServeConfigLoads(t, cityPath, 3); loads != 1 {
+		t.Fatalf("loads = %d, want 1: every file is older than the slack, so the first load is kept", loads)
+	}
+}
+
+// A file the config may come from that cannot be stat'ed may have changed. The
+// load is not kept, so every call loads again, and the error is traced once,
+// not once per drain. Once the file can be stat'ed again, a load is kept.
+func TestServeConfigTracesAStatErrorOnceAndLoadsAgainUntilItClears(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	cityPath, rigPath := writeServeConfigRigRootCity(t)
+	forgetServeConfigOnCleanup(t, cityPath)
+	tracePath := filepath.Join(t.TempDir(), "trace.log")
+	t.Setenv("GC_WORKFLOW_TRACE", tracePath)
+	// The load cannot see into the rig's root, finds no pack.toml there and
+	// goes on without one. Whether the rig has a pack.toml is then unknown.
+	if err := os.Chmod(rigPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(rigPath, 0o755) })
+
+	if loads := countServeConfigLoads(t, cityPath, 3); loads != 3 {
+		t.Fatalf("loads while the rig's pack.toml cannot be stat'ed = %d, want 3", loads)
+	}
+	if lines := traceLinesWith(t, tracePath, "serve config-stat-error"); len(lines) != 1 {
+		t.Fatalf("config-stat-error trace lines = %q, want exactly one", lines)
+	}
+	if err := os.Chmod(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if loads := countServeConfigLoads(t, cityPath, 3); loads != 1 {
+		t.Fatalf("loads once the rig's pack.toml can be stat'ed = %d, want 1", loads)
 	}
 }

@@ -18,8 +18,9 @@ import (
 // A control dispatcher's drain reads the city config to open the store its
 // ready cache primes from. These tests drive the drain's listing through the
 // default list path the serve loop uses (nextWorkflowServeBeads) and record the
-// config each prime is handed. They use no helper newer than the change they
-// guard, so the same file runs against the code before it.
+// config each prime is handed. Apart from the settled clock writeServeConfigCity
+// gives the memo (settleServeConfigClock), they use no helper newer than the
+// change they guard.
 
 const serveConfigCityToml = `[workspace]
 name = "serve-config"
@@ -58,9 +59,12 @@ func writeServeConfigFile(t *testing.T, path, content string) {
 
 // writeServeConfigCity writes a city whose config is composed from city.toml,
 // the city's pack.toml and one pack the city imports. It returns the city path
-// and the path of the imported pack's pack.toml.
+// and the path of the imported pack's pack.toml. The memo runs on a settled
+// clock for the test (settleServeConfigClock): the city's files count as
+// written before the test began.
 func writeServeConfigCity(t *testing.T) (cityPath, importedPack string) {
 	t.Helper()
+	settleServeConfigClock(t)
 	configureIsolatedRuntimeEnv(t)
 	cityPath = t.TempDir()
 	importedPack = filepath.Join(cityPath, "assets", "extra", "pack.toml")

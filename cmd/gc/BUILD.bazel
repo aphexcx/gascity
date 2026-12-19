@@ -1137,6 +1137,7 @@ go_test(
         "dispatch_runtime_quiet_retry_test.go",
         "dispatch_runtime_wake_test.go",
         "dispatch_serve_config_memo_test.go",
+        "dispatch_serve_config_stamp_test.go",
         "dispatch_serve_config_test.go",
         "doctor_backlog_depth_ready_error_test.go",
         "doctor_backlog_depth_test.go",

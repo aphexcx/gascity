@@ -31,12 +31,17 @@ binding); the `serve wake-scope` line it writes at start names the id prefixes
 it wakes for, or says `unscoped` when it wakes for every bead event.
 
 A serving dispatcher reads the city config once, and again only when a file it
-came from changes (city.toml, the city's pack.toml and fragments, an imported
-pack's pack.toml, packs.lock or `.gc/site.toml`). A config that fails to load
-is written once as `serve config-load-error`, and the dispatcher keeps the
-config it had. Its ready queue answers from a snapshot that it reads again after
-each cycle that dispatched a bead, after each bead event that woke it, and once
-the snapshot is 3 s old, so every sweep at the 5 s backoff cap reads the ledgers.
+came from changes, appears or goes away (city.toml, the city's pack.toml and
+fragments, an imported pack's pack.toml, the pack.toml in a rig's root,
+packs.lock or `.gc/site.toml`). A change is any new size, modification time,
+change time, device or inode, or symlink target. It also reads the config again
+on the next drain when a file changed during the load or within a second before
+it, or could not be stat'ed. A config that fails to load is written once as
+`serve config-load-error`, and the dispatcher keeps the config it had. A file
+it cannot stat is written once as `serve config-stat-error`. Its ready queue
+answers from a snapshot that it reads again after each cycle that dispatched a
+bead, after each bead event that woke it, and once the snapshot is 3 s old, so
+every sweep at the 5 s backoff cap reads the ledgers.
 
 ## Fast Incident Workflow
 
