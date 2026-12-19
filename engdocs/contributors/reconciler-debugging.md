@@ -21,6 +21,15 @@ still carries that baked-in `GC_WORKFLOW_TRACE` must be restarted or recycled
 after the upgrade so it picks up the watcher-safe default under
 `.gc/runtime/control-dispatcher-trace.log`.
 
+The control-dispatcher trace records wakes, dispatches, errors and state
+transitions. The lines that only describe the loop idling (`serve wait` and
+`serve idle-exit` after a sweep that found nothing, `serve wake-sweep`, and the
+`serve ignore-*` lines for events it did not wake for) are written only when the
+dispatcher's session has `GC_WORKFLOW_TRACE_VERBOSE=1`. A rig's dispatcher wakes
+only for bead events of the ledgers it reads (its own store and the graph
+binding); the `serve wake-scope` line it writes at start names the id prefixes
+it wakes for, or says `unscoped` when it wakes for every bead event.
+
 ## Fast Incident Workflow
 
 From the city root, start detail tracing on the exact normalized template:
