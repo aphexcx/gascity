@@ -134,9 +134,8 @@ func (t *Tmux) readInput(target string) (claudeInput, bool, error) {
 // three ways: -e keeps the escape sequences, so a hint can be told apart from
 // input; -J joins a row tmux wrapped with the row it continues on, so a long
 // draft reads as one line rather than one per pane row; and
-// runtime.ComposerInputText, the reader a nudge's delivery uses too, then
-// removes the escape sequences along with the hint text: Claude's placeholder
-// and prompt suggestion, faint or grey. Ctrl-U cannot delete those.
+// composerInput, the reader a nudge's delivery uses too, removes only a
+// placeholder confirmed by the cursor on the physical screen.
 func (t *Tmux) captureInputLines(target string) ([]string, error) {
 	out, err := t.run("capture-pane", "-p", "-e", "-J", "-t", paneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 	if err != nil {
@@ -145,7 +144,8 @@ func (t *Tmux) captureInputLines(target string) ([]string, error) {
 	if out == "" {
 		return nil, nil
 	}
-	return strings.Split(runtime.ComposerInputText(out), "\n"), nil
+	lines, _, err := t.composerInput(target, out)
+	return lines, err
 }
 
 // inputClearKeys is one clearing press: Ctrl-U then Ctrl-K, sent in one
