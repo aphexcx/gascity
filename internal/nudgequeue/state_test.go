@@ -365,3 +365,36 @@ func TestWithStateBounded_TimesOutInsteadOfBlockingForever(t *testing.T) {
 		t.Fatal("withStateBounded blocked far past its wait timeout while the queue lock was held (unbounded wait regression)")
 	}
 }
+
+func TestLoadQueueOnlySkipsHoldsFile(t *testing.T) {
+	cityPath := t.TempDir()
+	now := time.Date(2026, 12, 19, 6, 0, 0, 0, time.UTC)
+	if err := WithState(cityPath, func(state *State) error {
+		state.Pending = append(state.Pending, Item{
+			ID:           "n-1",
+			Agent:        "worker",
+			Source:       "session",
+			Message:      "hello",
+			CreatedAt:    now,
+			DeliverAfter: now,
+			ExpiresAt:    now.Add(time.Hour),
+		})
+		return nil
+	}); err != nil {
+		t.Fatalf("WithState: %v", err)
+	}
+	if err := os.WriteFile(holdPath(cityPath), []byte("{corrupt holds"), 0o600); err != nil {
+		t.Fatalf("WriteFile(holds): %v", err)
+	}
+
+	if _, err := LoadState(cityPath); err == nil {
+		t.Fatal("LoadState succeeded on corrupt holds.json, want error")
+	}
+	state, err := LoadQueueOnly(cityPath)
+	if err != nil {
+		t.Fatalf("LoadQueueOnly failed despite valid state.json: %v", err)
+	}
+	if len(state.Pending) != 1 || state.Pending[0].ID != "n-1" {
+		t.Fatalf("LoadQueueOnly pending = %+v, want [n-1]", state.Pending)
+	}
+}

@@ -319,7 +319,7 @@ func (s *timedBeadStore) CloseStore() error {
 // and reports whether target has due work now or the earliest future time at
 // which queued work will become due.
 func nudgePollQueueStatus(target nudgeTarget, now time.Time) (hasDue bool, nextDueAt time.Time) {
-	state, err := nudgequeue.LoadState(target.cityPath)
+	state, err := nudgequeue.LoadQueueOnly(target.cityPath)
 	if err != nil {
 		return false, time.Time{}
 	}

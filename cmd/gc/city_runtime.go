@@ -536,6 +536,15 @@ func (cr *CityRuntime) setControllerState(cs *controllerState) {
 	cr.cs = cs
 }
 
+func (cr *CityRuntime) currentRuntimeProvider() runtime.Provider {
+	if cr == nil {
+		return nil
+	}
+	cr.serviceStateMu.RLock()
+	defer cr.serviceStateMu.RUnlock()
+	return cr.sp
+}
+
 // crashTracker returns the crash tracker for API server wiring.
 func (cr *CityRuntime) crashTrack() crashTracker {
 	return cr.ct
@@ -945,6 +954,7 @@ func (cr *CityRuntime) startupReconcile(ctx context.Context) bool {
 	defer installSeatWorkIndex(cr.cityPath, cr.cfg, cr.sessionsBeadStore().Store, cr.rigBeadStores())() // residency:allow — handed to assignedWorkSweepPlan, which plans the legs
 
 	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
+	_ = reapStaleNudgePollers(cr.cityPath)
 	// Reap live runtimes still bound to a closed bead (e.g. a named-session
 	// identity re-minted as a pool slot) so the name's current owner can
 	// rebind it and attach lands on the right runtime.

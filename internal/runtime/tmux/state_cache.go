@@ -7,7 +7,6 @@ import (
 	"log"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strconv"
@@ -15,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"golang.org/x/sync/singleflight"
 )
@@ -156,6 +154,27 @@ func (c *StateCache) ProcessAlive(name string, processNames []string) bool {
 		return true
 	}
 	return c.currentState().processAlive(name, processNames)
+}
+
+// SessionPaneIdentity returns a stable fingerprint of the named session's
+// cached live pane PIDs, or ("", false) when the session is not running.
+func (c *StateCache) SessionPaneIdentity(name string) (string, bool) {
+	state := c.currentState()
+	session, ok := state.Sessions[name]
+	if !ok || !session.Running {
+		return "", false
+	}
+	if len(session.Panes) == 0 {
+		return "", true
+	}
+	if len(session.Panes) == 1 {
+		return session.Panes[0].PID, true
+	}
+	pids := make([]string, len(session.Panes))
+	for i, pane := range session.Panes {
+		pids[i] = pane.PID
+	}
+	return strings.Join(pids, ","), true
 }
 
 func (c *StateCache) currentState() runtimeStateSnapshot {
@@ -448,6 +467,7 @@ func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, err
 		return state, nil
 	}
 
+	var panePIDs []string
 	for _, line := range strings.Split(out, "\n") {
 		parts := strings.SplitN(line, "\t", 4)
 		if len(parts) < 2 || parts[0] == "" {
@@ -469,6 +489,9 @@ func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, err
 		if pane.Command != "" || pane.PID != "" {
 			session.Panes = append(session.Panes, pane)
 		}
+		if pane.PID != "" {
+			panePIDs = append(panePIDs, pane.PID)
+		}
 		state.Sessions[name] = session
 	}
 	// Skipping is the same outcome as failing — process detail unavailable,
@@ -480,7 +503,7 @@ func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, err
 		state.ProcessesAvailable = false
 		return state, nil
 	}
-	processes, err := fetchProcessSnapshot(ctx)
+	processes, err := fetchProcessSnapshotForPanes(ctx, panePIDs)
 	if err != nil {
 		// Degrade, do NOT discard: tmux list-panes above already established
 		// session liveness. The process snapshot is a secondary refinement
@@ -638,26 +661,7 @@ func newProcessSnapshot(processes []processRuntimeState) processSnapshot {
 }
 
 func fetchProcessSnapshot(ctx context.Context) (processSnapshot, error) {
-	if goruntime.GOOS == "darwin" {
-		return fetchDarwinProcessSnapshot(ctx)
-	}
-	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...))
-	if err != nil {
-		return processSnapshot{}, fmt.Errorf("fetching process snapshot: %w", err)
-	}
-	return parseProcessSnapshot(string(out)), nil
-}
-
-func fetchDarwinProcessSnapshot(ctx context.Context) (processSnapshot, error) {
-	argsOut, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...))
-	if err != nil {
-		return processSnapshot{}, fmt.Errorf("fetching Darwin process args snapshot: %w", err)
-	}
-	commOut, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", darwinCommandSnapshotPSArgs()...))
-	if err != nil {
-		return processSnapshot{}, fmt.Errorf("fetching Darwin process command snapshot: %w", err)
-	}
-	return parseDarwinProcessSnapshot(string(argsOut), string(commOut)), nil
+	return fetchProcessSnapshotForPanes(ctx, nil)
 }
 
 // processSnapshotPSArgs returns the platform-appropriate `ps` arguments for
@@ -671,22 +675,6 @@ func processSnapshotPSArgs() []string {
 		return []string{"-eo", "pid=,ppid=,args="}
 	}
 	return []string{"-eo", "pid:10=,ppid:10=,comm:64=,args="}
-}
-
-func darwinCommandSnapshotPSArgs() []string {
-	return []string{"-eo", "pid=,ppid=,comm="}
-}
-
-func parseProcessSnapshot(out string) processSnapshot {
-	processes := make([]processRuntimeState, 0)
-	for _, line := range strings.Split(out, "\n") {
-		process, ok := parseProcessSnapshotLine(line)
-		if !ok {
-			continue
-		}
-		processes = append(processes, process)
-	}
-	return newProcessSnapshot(processes)
 }
 
 func parseDarwinProcessSnapshot(argsOut, commOut string) processSnapshot {
@@ -727,13 +715,6 @@ func parseDarwinProcessSnapshot(argsOut, commOut string) processSnapshot {
 		processes = append(processes, processesByPID[pid])
 	}
 	return newProcessSnapshot(processes)
-}
-
-func parseProcessSnapshotLine(line string) (processRuntimeState, bool) {
-	if goruntime.GOOS == "darwin" {
-		return parseProcessSnapshotLineDarwin(line)
-	}
-	return parseProcessSnapshotLineFixedColumns(line)
 }
 
 func parseProcessSnapshotLineFixedColumns(line string) (processRuntimeState, bool) {

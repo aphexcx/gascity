@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -95,9 +96,12 @@ const (
 	nudgePollPprofAddrEnv = "GC_NUDGE_POLL_PPROF_ADDR"
 
 	// nudgePollFreeOSInterval throttles debug.FreeOSMemory in the poll loop so
-	// transient per-parse garbage is returned to the OS without paying a full
-	// GC + scavenge on every short idle tick.
-	nudgePollFreeOSInterval = 30 * time.Second
+	// idle pollers do not repeatedly discard and re-fault steady-state pages.
+	nudgePollFreeOSInterval = 10 * time.Minute
+
+	// nudgePollFreeOSMinReleasableBytes is the minimum unreleased idle heap
+	// (HeapIdle - HeapReleased) required before invoking debug.FreeOSMemory.
+	nudgePollFreeOSMinReleasableBytes uint64 = 64 << 20
 )
 
 var errNudgeSessionFenceMismatch = errors.New("queued nudge session fence mismatch")
@@ -126,8 +130,26 @@ var (
 	nudgeWithdrawQueuedWaitNudges            = withdrawQueuedWaitNudges
 	nudgePollDeliverQueued                   = tryDeliverQueuedNudgesByPoller
 	nudgeReleaseEndedReservations            = releaseEndedNudgeReservations
+	nudgePollReadMemStats                    = goruntime.ReadMemStats
+	nudgePollFreeOSMemory                    = debug.FreeOSMemory
 	nudgeWarningWriter             io.Writer = os.Stderr
 )
+
+// maybeFreeNudgePollOSMemory returns excess idle heap pages to the OS at most
+// once per nudgePollFreeOSInterval, and only when unreleased idle heap exceeds
+// nudgePollFreeOSMinReleasableBytes. This prevents periodic madvise/re-fault
+// churn in idle pollers while still releasing transient spikes.
+func maybeFreeNudgePollOSMemory(now time.Time, lastFreeOS *time.Time) {
+	if now.Sub(*lastFreeOS) < nudgePollFreeOSInterval {
+		return
+	}
+	*lastFreeOS = now
+	var ms goruntime.MemStats
+	nudgePollReadMemStats(&ms)
+	if ms.HeapIdle > ms.HeapReleased && ms.HeapIdle-ms.HeapReleased > nudgePollFreeOSMinReleasableBytes {
+		nudgePollFreeOSMemory()
+	}
+}
 
 type nudgeDeliveryMode string
 
@@ -981,6 +1003,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 		return 1
 	}
+	observeSP := newControllerRuntimeLivenessProvider(target.cityPath, sp)
 	stores, err := openNudgePollStores(target.cityPath, target.cfg)
 	if err != nil || stores.nudges.Store == nil {
 		fmt.Fprintf(stderr, "gc nudge poll: opening the nudge store for %q: %v\n", target.agentKey(), err) //nolint:errcheck
@@ -1001,19 +1024,14 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 	defer stopQueueWatch()
 
 	var missingSince time.Time
-	var lastFreeOS time.Time
+	lastFreeOS := clk.Now()
 	lastObserveAt := clk.Now()
 	var idleTicksSinceObserve int
 	for {
-		// Each tick that observes a changed beads.json re-parses the whole-file
-		// store, leaving several hundred MB of transient garbage. The soft
-		// memory limit caps live arena, but proactively returning freed pages to
-		// the OS on a throttled cadence keeps steady-state RSS near the live
-		// working set rather than the GC's high-water mark.
-		if now := clk.Now(); now.Sub(lastFreeOS) >= nudgePollFreeOSInterval {
-			debug.FreeOSMemory()
-			lastFreeOS = now
-		}
+		// Return excess idle heap pages to the OS on a coarse cadence and only
+		// when unreleased idle heap exceeds nudgePollFreeOSMinReleasableBytes,
+		// avoiding minor page-fault churn right before reading queue state.
+		maybeFreeNudgePollOSMemory(clk.Now(), &lastFreeOS)
 
 		// Drain any prior wake signal and capture the queue file signature
 		// before inspecting the queue so a write racing with this check leaves
@@ -1063,7 +1081,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		// A due-work tick reads the bead store, and on a stopped city that read
 		// restarts the bd and Dolt servers `gc stop` just retired (#6857). The
 		// check reads no store, so an idle tick stays free of store calls.
-		if nudgePollCityStopped(target, sp) {
+		if nudgePollCityStopped(target, observeSP) {
 			fmt.Fprintf(stderr, "gc nudge poll: city controller and session %q are not running; exiting and leaving queued nudges for the next start\n", target.sessionName) //nolint:errcheck
 			return 0
 		}
@@ -1085,7 +1103,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			observeStore = timedSessStore
 		}
 		storeTimer.BeginTick()
-		obs, err := nudgeObserveTarget(target, observeStore, sp)
+		obs, err := nudgeObserveTarget(target, observeStore, observeSP)
 		lastObserveAt = clk.Now()
 		if err != nil {
 			if saw, maxDur := storeTimer.EndTick(); saw {
@@ -1200,7 +1218,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 // Read-only on purpose: the skip counter must not take the queue flock on
 // every tick.
 func nudgePollTargetHasDueWork(target nudgeTarget, now time.Time) bool {
-	state, err := nudgequeue.LoadState(target.cityPath)
+	state, err := nudgequeue.LoadQueueOnly(target.cityPath)
 	if err != nil {
 		return false
 	}
@@ -1741,6 +1759,11 @@ func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.
 		}
 	}
 	if target.sessionName != "" {
+		if store == nil {
+			if obs, handled, err := tryObserveNudgeTargetViaController(target, sp); handled {
+				return obs, err
+			}
+		}
 		obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
 		if err != nil {
 			return worker.LiveObservation{}, err
@@ -2766,7 +2789,7 @@ var nudgePollerExecutable = os.Executable
 
 func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 	pidPath := nudgePollerPIDPath(cityPath, sessionName, agentName)
-	return withNudgePollerPIDLock(pidPath, func() error {
+	return nudgepoller.WithPIDLock(pidPath, func() error {
 		if running, _ := existingPollerPID(pidPath, cityPath, sessionName, agentName); running {
 			return nil
 		}
@@ -3205,7 +3228,7 @@ func listQueuedNudges(cityPath, agentName string, now time.Time) ([]queuedNudge,
 // mirrored: it depends on the bead store, and treating a not-yet-swept dead
 // letter as still dead is harmless for a liveness check.
 func listQueuedNudgesForTargetSnapshot(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {
-	state, err := nudgequeue.LoadState(cityPath)
+	state, err := nudgequeue.LoadQueueOnly(cityPath)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -4160,66 +4183,103 @@ func nudgePollerPIDPath(cityPath, sessionName, agentName string) string {
 
 // reapStaleNudgePollers removes orphaned nudge poller PID files left behind by
 // pollers that were killed, crashed, or os.Exit'd without running their release
-// closure. A *.pid file is stale when its contents are unparseable or its PID
-// is no longer alive. The sibling .pid.lock file is deliberately NOT removed —
-// it is the stable per-key flock mutex inode and removing it under the lock
-// would race concurrent acquirers (see reapStaleNudgePoller). The work is done
-// under the same per-file lock the lease path uses so a concurrently starting
-// poller is never raced. It is best-effort: a missing pollers directory is a
-// no-op and per-file errors are accumulated and returned without aborting the
-// sweep.
+// closure, and prunes stale legacy per-key .pid.lock files whose sibling .pid
+// is absent and not actively flocked. A *.pid file is stale when its contents
+// are unparseable or its PID is no longer alive. The single directory-level
+// pollers.lock inode is never removed. It is best-effort: a missing pollers
+// directory is a no-op and per-file errors are accumulated and returned
+// without aborting the sweep.
 func reapStaleNudgePollers(cityPath string) error {
 	pollersDir := citylayout.RuntimePath(cityPath, "nudges", "pollers")
-	entries, err := os.ReadDir(pollersDir)
-	if errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(pollersDir); errors.Is(err, os.ErrNotExist) {
 		return nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return fmt.Errorf("reading nudge pollers dir: %w", err)
 	}
-	var errs []error
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pid") {
-			continue
-		}
-		pidPath := filepath.Join(pollersDir, entry.Name())
-		if err := reapStaleNudgePoller(pidPath); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// reapStaleNudgePoller removes pidPath when the PID it names is unparseable or
-// no longer alive. It takes the per-file lock so the liveness check and removal
-// cannot race a poller acquiring the same lease, mirroring exactly what the
-// lease release closure does (which is safe).
-func reapStaleNudgePoller(pidPath string) error {
-	return withNudgePollerPIDLock(pidPath, func() error {
-		data, err := os.ReadFile(pidPath)
+	return nudgepoller.WithDirLock(pollersDir, func() error {
+		entries, err := os.ReadDir(pollersDir)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("read nudge poller pid %q: %w", pidPath, err)
+			return fmt.Errorf("reading nudge pollers dir: %w", err)
 		}
-		pidText := strings.TrimSpace(string(data))
-		var pid int
-		if n, parseErr := fmt.Sscanf(pidText, "%d", &pid); parseErr == nil && n == 1 && pidutil.Alive(pid) {
+		var errs []error
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pid") {
+				continue
+			}
+			pidPath := filepath.Join(pollersDir, entry.Name())
+			if err := reapStaleNudgePollerLocked(pidPath); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		// Prune orphaned legacy <key>.pid.lock files left by older builds whose
+		// sibling .pid is absent (or was just reaped above). Keep any legacy
+		// lock whose sibling .pid is still live or that is currently locked by
+		// an older process. Never remove the directory-level pollers.lock.
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pid.lock") {
+				continue
+			}
+			lockPath := filepath.Join(pollersDir, entry.Name())
+			pidPath := strings.TrimSuffix(lockPath, ".lock")
+			if _, err := os.Stat(pidPath); err == nil {
+				continue
+			} else if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("stat nudge poller pid %q: %w", pidPath, err))
+				continue
+			}
+			if err := pruneOrphanLegacyPollerLock(lockPath); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	})
+}
+
+func reapStaleNudgePollerLocked(pidPath string) error {
+	data, err := os.ReadFile(pidPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read nudge poller pid %q: %w", pidPath, err)
+	}
+	pidText := strings.TrimSpace(string(data))
+	var pid int
+	if n, parseErr := fmt.Sscanf(pidText, "%d", &pid); parseErr == nil && n == 1 && pidutil.Alive(pid) {
+		return nil
+	}
+	if err := os.Remove(pidPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale nudge poller pid %q: %w", pidPath, err)
+	}
+	return nil
+}
+
+// pruneOrphanLegacyPollerLock removes a legacy per-key .pid.lock file only if
+// a non-blocking exclusive flock succeeds, guaranteeing we never unlink a lock
+// inode still held by an older gc binary.
+func pruneOrphanLegacyPollerLock(lockPath string) error {
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("opening legacy nudge poller lock %q: %w", lockPath, err)
+	}
+	defer f.Close() //nolint:errcheck
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return nil
 		}
-		// Remove ONLY the stale .pid. The sibling .pid.lock is intentionally
-		// left in place: it is the stable per-key flock mutex inode. Calling
-		// os.Remove on it while we hold LOCK_EX would let a third concurrent
-		// acquirer create a brand-new lock inode and run its critical section
-		// alongside a blocked acquirer that inherited the now-orphaned inode,
-		// breaking mutual exclusion and double-spawning pollers — exactly what
-		// the lease exists to prevent. Leave the lock inode permanently stable.
-		if err := os.Remove(pidPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove stale nudge poller pid %q: %w", pidPath, err)
-		}
-		return nil
-	})
+		return fmt.Errorf("probing legacy nudge poller lock %q: %w", lockPath, err)
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove legacy nudge poller lock %q: %w", lockPath, err)
+	}
+	return nil
 }
 
 var errNudgePollerRunning = errors.New("nudge poller already running")
@@ -4239,7 +4299,7 @@ func acquireNudgePollerLease(cityPath, sessionName, agentName string) (func(), e
 			_ = os.Remove(pidPath)
 		}
 	}
-	err := withNudgePollerPIDLock(pidPath, func() error {
+	err := nudgepoller.WithPIDLock(pidPath, func() error {
 		current, err := os.ReadFile(pidPath)
 		switch {
 		case err == nil && strings.TrimSpace(string(current)) == strings.TrimSpace(string(pid)):
@@ -4290,21 +4350,4 @@ func writeNudgePollerPID(pidPath string, pid int) error {
 		return fmt.Errorf("write nudge poller pid: %w", err)
 	}
 	return nil
-}
-
-func withNudgePollerPIDLock(pidPath string, fn func() error) error {
-	lockPath := pidPath + ".lock"
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
-		return fmt.Errorf("creating nudge poller dir: %w", err)
-	}
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("opening nudge poller lock: %w", err)
-	}
-	defer lockFile.Close() //nolint:errcheck
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking nudge poller: %w", err)
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
-	return fn()
 }

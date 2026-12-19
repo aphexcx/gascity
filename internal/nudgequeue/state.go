@@ -609,6 +609,14 @@ func LoadState(cityPath string) (State, error) {
 	return state, err
 }
 
+// LoadQueueOnly reads state.json without reading holds.json or taking the
+// writer lock. Callers that only inspect Pending, InFlight, Dead, or
+// DraftHolds can use this to avoid parsing holds.json on every poll tick.
+func LoadQueueOnly(cityPath string) (State, error) {
+	state, _, err := loadQueue(cityPath)
+	return state, err
+}
+
 func loadState(cityPath string) (State, []byte, []byte, error) {
 	state, queueData, err := loadQueue(cityPath)
 	if err != nil {

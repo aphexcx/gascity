@@ -6,17 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/gastownhall/gascity/internal/processgroup"
-	"github.com/gastownhall/gascity/internal/runtime/proctable"
 	"github.com/mattn/go-runewidth"
 	"github.com/rivo/uniseg"
 	"golang.org/x/text/unicode/norm"
@@ -187,34 +183,13 @@ func (t *Tmux) measuredClaudeProcess(ctx context.Context, pane, command string) 
 	if !filepath.IsAbs(root) {
 		return false
 	}
-	// Claude records UTC ps lstart on Darwin and /proc start ticks on Linux.
-	ctx, cancel := context.WithTimeout(ctx, tmuxSubprocessTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "ps", "-t", strings.TrimPrefix(fields[0], "/dev/"), "-o", "pid=,pgid=,tpgid=,lstart=")
-	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
-	processes, err := processgroup.OutputCommand(ctx, cmd)
+	fgProcs, err := foregroundTTYProcesses(ctx, fields[0])
 	if err != nil {
 		return false
 	}
 	found := false
-	for line := range strings.SplitSeq(string(processes), "\n") {
-		process := strings.Fields(line)
-		if len(process) != 8 || process[1] != process[2] {
-			continue
-		}
-		pid, err := strconv.Atoi(process[0])
-		if err != nil || pid <= 1 {
-			continue
-		}
-		start := strings.Join(process[3:], " ")
-		if runtime.GOOS == "linux" {
-			identity, err := proctable.ProcessIdentity(pid)
-			if err != nil {
-				continue
-			}
-			_, start, _ = strings.Cut(identity, ":")
-		}
-		version := claudeSessionVersion(root, pid, fields[3], start)
+	for _, proc := range fgProcs {
+		version := claudeSessionVersion(root, proc.PID, fields[3], proc.Start)
 		if version != "" {
 			if found || version != measuredClaudeVersion {
 				return false
