@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -257,8 +258,11 @@ func TestUsageLogRescanAfterConversationRotationWritesNoRow(t *testing.T) {
 	assertOneRowPerRequest(t, fx.sinkPath, 6)
 }
 
+// TestPromptOpKeyedClaudeFirstBurst pins the shared cursor across both read
+// orders. The first reader must bill even the response outside the 64 KiB
+// tail, and the second must append nothing, including after key rotation.
 func TestPromptOpKeyedClaudeFirstBurst(t *testing.T) {
-	for _, scenario := range []string{"fresh", "rotated"} {
+	for _, scenario := range []string{"fresh", "sweep-first", "rotated"} {
 		t.Run(scenario, func(t *testing.T) {
 			fx := newOneRowFixture(t)
 			want := 3
@@ -272,11 +276,17 @@ func TestPromptOpKeyedClaudeFirstBurst(t *testing.T) {
 			}
 			writeWorkerTestJSONL(t, fx.transcript(fx.sessionKey(t)), []map[string]any{
 				usageEntryWithMessageID("a", "msg-a", 100, 10, 0, 0),
+				{"type": "user", "content": strings.Repeat("x", 64*1024)},
 				usageEntryWithMessageID("b", "msg-b", 100, 20, 0, 0),
 				usageEntryWithMessageID("c", "msg-c", 100, 30, 0, 0),
 			})
-			fx.promptOp(t)
-			fx.live.pass(t)
+			first, second := fx.promptOp, fx.live.pass
+			if scenario == "sweep-first" {
+				first, second = second, first
+			}
+			first(t)
+			assertOneRowPerRequest(t, fx.sinkPath, want)
+			second(t)
 			assertOneRowPerRequest(t, fx.sinkPath, want)
 		})
 	}

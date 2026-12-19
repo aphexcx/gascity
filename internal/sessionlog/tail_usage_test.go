@@ -376,6 +376,9 @@ func TestExtractTailUsageFromSearchPathsRejectsEscapedPath(t *testing.T) {
 	if _, err := ExtractTailUsageFromSearchPaths([]string{root}, outside); err == nil {
 		t.Fatal("ExtractTailUsageFromSearchPaths outside root = nil error, want rejection")
 	}
+	if _, err := ExtractInitialUsageFromSearchPaths([]string{root}, outside); err == nil {
+		t.Fatal("ExtractInitialUsageFromSearchPaths outside root = nil error, want rejection")
+	}
 
 	inside := filepath.Join(root, "session.jsonl")
 	writeTailJSONL(t, inside, []map[string]any{{
@@ -541,6 +544,13 @@ func TestExtractTailUsageSinceStopsAtGrowthCap(t *testing.T) {
 	if len(got) >= entries {
 		t.Errorf("got %d of %d entries; the cap must bound the scan short of the whole file",
 			len(got), entries)
+	}
+	initial, err := extractTailUsageSince(path, "", 128*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(initial) != len(got) || initial[0].MessageID != got[0].MessageID {
+		t.Fatalf("first read returned %d entries, want the same %d capped entries as a cursor miss", len(initial), len(got))
 	}
 }
 

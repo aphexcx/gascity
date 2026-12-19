@@ -237,6 +237,56 @@ func TestEmitComputeFactForBeadSinkErrorIsLogged(t *testing.T) {
 	}
 }
 
+func TestEmitComputeFactForBeadMarkerWriteFailure(t *testing.T) {
+	start := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	awake := start.Format(time.RFC3339)
+	for _, tc := range []struct {
+		key     string
+		pending string
+	}{
+		{usageComputePendingAtKey, ""},
+		{usageComputeEmittedAtKey, ""},
+		{usageComputeEmittedAtKey, awake},
+	} {
+		t.Run(tc.key+"/pending="+tc.pending, func(t *testing.T) {
+			store := beads.NewMemStore()
+			b, err := store.Create(beads.Bead{Title: "session", Metadata: map[string]string{
+				"awake_started_at":       awake,
+				usageComputePendingAtKey: tc.pending,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink := &captureSink{}
+			var logged string
+			logf := func(format string, args ...any) { logged = fmt.Sprintf(format, args...) }
+			emit := func(s beads.Store) bool {
+				return emitComputeFactForBead(t.Context(), sink, s, b, "fake", "demo", start.Add(time.Minute), logf, tc.key == usageComputeEmittedAtKey)
+			}
+			if got := emit(failingSetMetadataStore{Store: store}); got != (tc.pending == "") {
+				t.Fatalf("recorded = %v with pending %q", got, tc.pending)
+			}
+			if !strings.Contains(logged, tc.key) || !strings.Contains(logged, b.ID) || !strings.Contains(logged, "metadata write failed") {
+				t.Fatalf("missing marker failure context in %q", logged)
+			}
+			// A pending compute row survives a failed promotion. Otherwise
+			// the retry can only replay the same idempotency key.
+			emit(store)
+			if tc.pending != "" {
+				if len(sink.facts) != 0 {
+					t.Fatal("retrying the final marker re-recorded pending compute")
+				}
+			} else if len(sink.facts) != 2 || sink.facts[0].IdempotencyKey != sink.facts[1].IdempotencyKey {
+				t.Fatal("unmarked compute must retry with the original idempotency key")
+			}
+			after, err := store.Get(b.ID)
+			if err != nil || after.Metadata[tc.key] != awake {
+				t.Fatalf("retry marker = %q, err = %v", after.Metadata[tc.key], err)
+			}
+		})
+	}
+}
+
 func TestEmitComputeFactForBeadNoOps(t *testing.T) {
 	store := beads.NewMemStore()
 	ctx := context.Background()
@@ -479,6 +529,7 @@ func (h liveSweepHarness) memo() liveSweepMemo {
 func (h liveSweepHarness) expireSweepThrottle() {
 	memo := h.memo()
 	memo.nextSweepAt = time.Time{}
+	memo.terminalRetryAt = time.Time{}
 	h.cr.storeLiveSweepMemo(h.beadID, memo)
 }
 

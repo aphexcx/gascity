@@ -33,7 +33,7 @@ const usageModelSweptAtKey = "usage_model_swept_at"
 
 // liveModelSweepMinInterval floors how often the reconcile tick re-sweeps one
 // awake session's transcript for model usage. The terminal lane is gated by a
-// persisted per-interval marker, so it touches each session once; a live session
+// persisted per-interval marker once its sweep settles. A live session
 // has no such endpoint and is a candidate on EVERY tick, which makes the live
 // lane's cost fleet-proportional AND repeated at the tick cadence — a bounded
 // rollout discovery scan plus a transcript tail read per awake session, on the
@@ -214,9 +214,8 @@ func liveModelSweepCandidate(info session.Info) bool {
 // accounted issues zero Gets. Best-effort: it never blocks or fails the reconcile
 // tick.
 //
-// bootReconcile disables the live lane. The terminal lane's cost is unchanged by
-// boot — it is gated by a persisted per-interval marker, so it fires once per
-// interval whenever the pass runs — but the live lane's transcript discovery and
+// bootReconcile disables the live lane. Terminal intervals still need a pass
+// until their persisted marker matches, but the live lane's transcript discovery and
 // reads are proportional to the awake fleet, and the boot pass covers the whole
 // fleet at once on the synchronous readiness path. Deferring the live lane to the
 // first steady-state tick costs one tick of billing latency and keeps startup off
@@ -312,14 +311,14 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		// instead of being lost. sweepSettled defaults true so a nil factory / no-op
 		// sink never blocks the compute commit.
 		sweepSettled := true
+		var sweepErr error
 		if factory := modelSweepFactory(); factory != nil && awakeStart != "" &&
 			strings.TrimSpace(b.Metadata[usageModelSweptAtKey]) != awakeStart {
-			_, settled, serr := factory.SweepSessionModelUsage(ctx, b.ID, b.Metadata, now)
-			if serr != nil {
-				logf("usage: model-usage sweep for session %s failed; will retry: %v", b.ID, serr)
+			_, sweepSettled, sweepErr = factory.SweepSessionModelUsage(ctx, b.ID, b.Metadata, now)
+			if sweepErr != nil {
+				logf("usage: model-usage sweep for session %s failed; will retry: %v", b.ID, sweepErr)
 			}
-			sweepSettled = settled
-			if settled {
+			if sweepSettled {
 				if merr := store.SetMetadata(b.ID, usageModelSweptAtKey, awakeStart); merr != nil {
 					logf("usage: marking model-usage swept for session %s failed; may re-sweep (deduped by idempotency key): %v", b.ID, merr)
 				}
@@ -327,7 +326,22 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		}
 		// Record compute immediately. Close the interval to future Gets only
 		// when the model sweep has also settled.
-		emitComputeFactForBead(ctx, sink, store, b, runtimeKind, cr.cityName, now, logf, sweepSettled)
+		recorded := emitComputeFactForBead(ctx, sink, store, b, runtimeKind, cr.cityName, now, logf, sweepSettled)
+		if sweepSettled || sweepErr != nil {
+			return
+		}
+		if !recorded && strings.TrimSpace(b.Metadata[usageComputePendingAtKey]) != awakeStart {
+			return // retry a failed compute append on the next tick
+		}
+		// A keyed Claude transcript might never appear. Back off without
+		// declaring the interval settled and losing a late flush.
+		key := strings.TrimSpace(b.Metadata["session_key"])
+		family, _ := worker.InvocationUsageFamily(session.ProviderFamilyFromMetadata(b.Metadata, ""))
+		if key != "" && family == "claude" {
+			memo := cr.liveSweepMemoFor(b.ID, awakeStart, key)
+			memo.terminalRetryAt = now.Add(liveModelSweepMinInterval)
+			cr.storeLiveSweepMemo(b.ID, memo)
+		}
 	}
 	for _, info := range sessions {
 		// A canceled tick (controller shutdown, reconcile deadline) stops here
@@ -336,9 +350,14 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		if ctx.Err() != nil {
 			return
 		}
-		liveCandidate := liveLane && liveModelSweepCandidate(info)
-		if !computeFactGetCandidate(info) && !liveCandidate {
-			continue
+		if !liveLane || !liveModelSweepCandidate(info) {
+			if !computeFactGetCandidate(info) {
+				continue
+			}
+			memo := cr.liveSweepMemoFor(info.ID, strings.TrimSpace(info.AwakeStartedAt), strings.TrimSpace(info.SessionKey))
+			if now.Before(memo.terminalRetryAt) {
+				continue
+			}
 		}
 		b, err := store.Get(info.ID)
 		if err != nil {
@@ -349,7 +368,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 	}
 }
 
-// liveSweepMemo is one awake session's live model-usage sweep state, held for
+// liveSweepMemo holds one interval's live sweep state and terminal retry time for
 // the process lifetime because the worker factory is rebuilt every tick.
 //
 // awakeStart and sessionKey stamp the epoch and conversation the memo describes:
@@ -360,6 +379,8 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 type liveSweepMemo struct {
 	awakeStart string
 	sessionKey string
+	// Separate from the live throttle so the first terminal sweep always runs.
+	terminalRetryAt time.Time
 	// path is the resolved transcript, empty until discovery succeeds.
 	path string
 	// settledMiss records a DEFINITIVE discovery miss — there is nothing to find
