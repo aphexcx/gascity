@@ -354,6 +354,62 @@ func TestReloadLogsAfterPublishing(t *testing.T) {
 	}
 }
 
+// A reload's failure lines also wait for the set they report: on the reload
+// that confirms gamma's pin is gone, the line of a pin scan that is not whole,
+// or of a failed registry copy, is written only once gamma's key no longer
+// signs in.
+func TestReloadFailureLinesLogAfterPublishing(t *testing.T) {
+	for _, tc := range []struct {
+		name, line string
+		// fail makes the reload that confirms gamma's removal fail as named.
+		fail func(f *fixture, reg *standIn)
+	}{
+		{"a pin scan that is not whole", "trusted key reload failed", func(f *fixture, _ *standIn) { f.unpin("delta") }},
+		{"a failed registry copy", "registry copy bad", func(_ *fixture, reg *standIn) { reg.reply(503, "") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha")
+			f.addKey("gamma")
+			f.addKey("delta")
+			reg := newStandIn(t)
+			reg.reply(200, list(f.entry("beta", "beta")))
+			f.cfg.RegistryURL = registryAddress
+			f.cfg.RegistryTransport = reg
+			// confirming and checked are written by the test goroutine only
+			// between reloads, and read by the reload's goroutine.
+			confirming, checked := false, 0
+			s, err := Open(f.cfg, logCheck(func(line string) {
+				if !confirming || !strings.Contains(line, tc.line) {
+					return
+				}
+				checked++
+				if f.server.trusted.Load().keys["gamma"] != nil {
+					t.Errorf("logged while gamma's removed key still signs in: %q", line)
+				}
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.server = s
+			f.unpin("gamma")
+			tick(t, f.server, 1)
+			if f.server.trusted.Load().keys["gamma"] == nil {
+				t.Fatal("gamma's first absence removed its key")
+			}
+
+			tc.fail(f, reg)
+			confirming = true
+			tick(t, f.server, 1)
+			if f.server.trusted.Load().keys["gamma"] != nil {
+				t.Fatal("the second absence kept gamma's key")
+			}
+			if checked != 1 {
+				t.Fatalf("checked %d %q lines, want 1", checked, tc.line)
+			}
+		})
+	}
+}
+
 func TestAllowedPairsRequireTrustedFile(t *testing.T) {
 	f := newFixture(t)
 	path := f.writePairs("alpha beta\n")
@@ -433,7 +489,10 @@ var keyMoves = []keyMove{
 //     the keys of the set after;
 //   - on a reload whose reads are not whole, or whose list copy is bad, no
 //     pair the list governs passes in a sample unless it passed before the
-//     reload.
+//     reload;
+//   - on a reload whose list copy is bad, a pair that passed before the
+//     reload passes in every sample in which its two cities hold a key, a
+//     rotated key included: a bad copy closes nothing.
 func TestAllowedPairsReloadWindows(t *testing.T) {
 	type variant struct {
 		name string
@@ -572,6 +631,9 @@ func checkSnapshots(t *testing.T, s *Server, reload int, whole, badCopy bool) {
 				}
 				if !passes && passedBefore && passesAfter && (onBefore || onAfter) {
 					t.Errorf("reload %d, snapshot %d of %d: %s is withheld from %s, which passes before and after the reload, on the keys of one of those sets", reload, i+1, len(samples), a, b)
+				}
+				if !passes && badCopy && passedBefore && sample.keys[a] != nil && sample.keys[b] != nil {
+					t.Errorf("reload %d, snapshot %d of %d: %s is withheld from %s after a bad copy of the list, though it passed before the reload and both still hold a key", reload, i+1, len(samples), a, b)
 				}
 				opened := passes && a != s.config.Hub && b != s.config.Hub && !passedBefore
 				if opened && !whole {
@@ -898,4 +960,284 @@ func TestAllowedPairsPathResolvedByTheSystem(t *testing.T) {
 		oneLine(t, pairsLine(t, f.tickLog())+"\n", bad)
 		f.call("alpha", "POST", "envelopes", f.letter("alpha", "beta", "after"), 403)
 	})
+}
+
+// A pair opens only when the list read just before the pin scan and the list
+// read just after it both name it. So when the keys directory changes while
+// the relay reads the registry, no pair passes on a pin from one state of the
+// directory and a list line from another: a pair that neither state permits
+// stays refused, at Open and on a reload.
+func TestAllowedPairsListMatchesThePinScan(t *testing.T) {
+	// release writes a keys directory with a pin for each city and the list
+	// text, or no list for "-".
+	release := func(f *fixture, dir, text string, cities ...string) {
+		f.t.Helper()
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			f.t.Fatal(err)
+		}
+		for _, city := range cities {
+			if err := os.WriteFile(filepath.Join(dir, city+".pub"), []byte(publicKey(f.sign[city])), 0o600); err != nil {
+				f.t.Fatal(err)
+			}
+		}
+		if text != "-" {
+			if err := os.WriteFile(filepath.Join(dir, "allowed-pairs"), []byte(text), 0o600); err != nil {
+				f.t.Fatal(err)
+			}
+		}
+	}
+	// relink points the folder link at target, and rewrite replaces the file
+	// at path with text, each in one rename, as an operator's deploy would.
+	// They run inside a registry read, off the test goroutine, so they report
+	// with Error.
+	relink := func(t *testing.T, link, target string) {
+		if err := os.Symlink(target, link+".next"); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Rename(link+".next", link); err != nil {
+			t.Error(err)
+		}
+	}
+	rewrite := func(t *testing.T, path, text string) {
+		if err := os.WriteFile(path+".next", []byte(text), 0o600); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Rename(path+".next", path); err != nil {
+			t.Error(err)
+		}
+	}
+	// refused checks that beta can neither post to alpha nor read alpha's key.
+	refused := func(f *fixture, when string) {
+		f.t.Helper()
+		post, key := "/v1/city/beta/envelopes", "/v1/city/beta/keys/alpha"
+		wire := f.letter("beta", "alpha", when)
+		for name, code := range map[string]int{
+			"post":     f.request("POST", post, wire, f.token("beta", "POST", post, wire)).Code,
+			"key read": f.request("GET", key, nil, f.token("beta", "GET", key, nil)).Code,
+		} {
+			if code != http.StatusUnauthorized && code != http.StatusForbidden {
+				f.t.Errorf("%s: beta's %s for alpha got %d, want 401 or 403", when, name, code)
+			}
+		}
+	}
+	// withRegistry sets f to copy a stand-in registry that lists alpha.
+	withRegistry := func(f *fixture) *standIn {
+		reg := newStandIn(f.t)
+		reg.reply(200, list(f.entry("alpha", "alpha")))
+		f.cfg.RegistryURL = registryAddress
+		f.cfg.RegistryTransport = reg
+		return reg
+	}
+
+	t.Run("keys directory link switched during a reload's registry read", func(t *testing.T) {
+		f := relayFixture(t, "hub", "alpha")
+		root := t.TempDir()
+		one, two, link := filepath.Join(root, "one"), filepath.Join(root, "two"), filepath.Join(root, "current")
+		// The first release lists alpha beta while beta has no pin; the
+		// second pins beta and drops the pair.
+		release(f, one, "alpha beta\n", "hub", "alpha")
+		release(f, two, "-", "hub", "alpha", "beta")
+		if err := os.Symlink(one, link); err != nil {
+			t.Fatal(err)
+		}
+		f.cfg.KeysDir = link
+		reg := withRegistry(f)
+		f.open()
+		f.call("alpha", "PUT", "key", f.statement("alpha", "alpha", 1), 204)
+		refused(f, "before the switch")
+
+		reg.set(func(w http.ResponseWriter, _ *http.Request) {
+			relink(t, link, two)
+			_, _ = io.WriteString(w, list(f.entry("alpha", "alpha")))
+		})
+		logged := f.tickLog()
+		refused(f, "after the switch")
+		oneLine(t, pairsLine(t, logged)+"\n", `allowed pairs copy none file="missing" removed=0`)
+		f.call("beta", "POST", "envelopes", f.letter("beta", "hub", "pinned"), 204)
+	})
+
+	t.Run("own list emptied, then a pin written, during a reload's registry read", func(t *testing.T) {
+		f := relayFixture(t, "hub", "alpha")
+		f.cfg.AllowedPairs = filepath.Join(t.TempDir(), "pairs")
+		if err := os.WriteFile(f.cfg.AllowedPairs, []byte("alpha beta\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		reg := withRegistry(f)
+		f.open()
+		f.call("alpha", "PUT", "key", f.statement("alpha", "alpha", 1), 204)
+		refused(f, "before the change")
+
+		reg.set(func(w http.ResponseWriter, _ *http.Request) {
+			rewrite(t, f.cfg.AllowedPairs, "")
+			if err := os.WriteFile(filepath.Join(f.cfg.KeysDir, "beta.pub"), []byte(publicKey(f.sign["beta"])), 0o600); err != nil {
+				t.Error(err)
+			}
+			_, _ = io.WriteString(w, list(f.entry("alpha", "alpha")))
+		})
+		logged := f.tickLog()
+		refused(f, "after the change")
+		oneLine(t, pairsLine(t, logged)+"\n", `allowed pairs copy none file="empty" removed=0`)
+		f.call("beta", "POST", "envelopes", f.letter("beta", "hub", "pinned"), 204)
+	})
+
+	t.Run("keys directory link switched during Open's registry read", func(t *testing.T) {
+		f := relayFixture(t, "hub", "alpha")
+		root := t.TempDir()
+		one, two, link := filepath.Join(root, "one"), filepath.Join(root, "two"), filepath.Join(root, "current")
+		// The first release pins beta and lists no pair; the second lists
+		// alpha beta and no longer pins beta.
+		release(f, one, "-", "hub", "alpha", "beta")
+		release(f, two, "alpha beta\n", "hub", "alpha")
+		if err := os.Symlink(one, link); err != nil {
+			t.Fatal(err)
+		}
+		f.cfg.KeysDir = link
+		reg := withRegistry(f)
+		reg.set(func(w http.ResponseWriter, _ *http.Request) {
+			relink(t, link, two)
+			_, _ = io.WriteString(w, list(f.entry("alpha", "alpha")))
+		})
+		f.open()
+		reg.reply(200, list(f.entry("alpha", "alpha")))
+		f.call("alpha", "PUT", "key", f.statement("alpha", "alpha", 1), 204)
+		refused(f, "after Open")
+		tick(t, f.server, 1)
+		refused(f, "after a reload")
+	})
+
+	// Open reads the registry after the pins, so it reads the list once more
+	// after the registry: beta, pinned nowhere and listed by the registry
+	// only in its answer to Open, passes on no pair the list stopped naming
+	// during that read, nor on one it named only after the answer. A pair
+	// named only after the answer is held, and opens on the next reload,
+	// which reads it listed before and after its reads of the keys.
+	for _, order := range []struct {
+		name, start, change    string
+		answerFirst, opensNext bool
+	}{
+		{name: "list emptied, then beta registered, during Open's registry read", start: "alpha beta\n"},
+		{name: "beta registered, then the pair listed, during Open's registry read", change: "alpha beta\n", answerFirst: true, opensNext: true},
+	} {
+		for _, own := range []bool{false, true} {
+			where := "default list"
+			if own {
+				where = "own list"
+			}
+			t.Run(order.name+"/"+where, func(t *testing.T) {
+				f := relayFixture(t, "hub", "alpha")
+				path := filepath.Join(f.cfg.KeysDir, "allowed-pairs")
+				if own {
+					path = filepath.Join(t.TempDir(), "pairs")
+					f.cfg.AllowedPairs = path
+				}
+				if err := os.WriteFile(path, []byte(order.start), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				reg := newStandIn(t)
+				f.cfg.RegistryURL = registryAddress
+				f.cfg.RegistryTransport = reg
+				answer := list(f.entry("beta", "beta"))
+				reg.set(func(w http.ResponseWriter, _ *http.Request) {
+					if !order.answerFirst {
+						rewrite(t, path, order.change)
+					}
+					_, _ = io.WriteString(w, answer)
+					if order.answerFirst {
+						rewrite(t, path, order.change)
+					}
+				})
+				f.open()
+				if n := reg.total(); n != 1 {
+					t.Fatalf("Open made %d registry requests, want 1", n)
+				}
+				reg.reply(200, answer)
+				f.call("alpha", "PUT", "key", f.statement("alpha", "alpha", 1), 204)
+				refused(f, "after Open")
+				tick(t, f.server, 1)
+				if !order.opensNext {
+					refused(f, "after a reload")
+					return
+				}
+				f.call("beta", "POST", "envelopes", f.letter("beta", "alpha", "after a reload"), 204)
+				f.call("beta", "GET", "keys/alpha", nil, 200)
+			})
+		}
+	}
+}
+
+// The list may change while a reload reads the registry. A pair opens only
+// when the copies read before and after the pin scan are both good and both
+// list it, so a pair listed during the read is held until the next reload.
+// A good copy closes the pairs it drops, whichever read it is, and a bad copy
+// on either read opens and closes nothing. The pair line reports the copy
+// read after the pins.
+func TestAllowedPairsListChangedDuringTheRegistryRead(t *testing.T) {
+	const spoiled = `allowed pairs copy bad kept=1 reason="line 1: want two city ids"`
+	type state struct {
+		open, shut []string // alpha's peers that pass and that are refused
+		line       string   // the reload's pair line
+	}
+	for _, tc := range []struct {
+		name, before, during string
+		// after is the state after the reload whose registry read sees the
+		// list change; next, after the reload that follows, which reads the
+		// list as the change left it.
+		after, next state
+	}{
+		{
+			name: "a pair listed", before: "alpha beta\n", during: "alpha beta\nalpha gamma\n",
+			after: state{[]string{"beta"}, []string{"gamma"}, "allowed pairs copy good listed=2 added=0 removed=0 held=1"},
+			next:  state{[]string{"beta", "gamma"}, nil, "allowed pairs copy good listed=2 added=1 removed=0 held=0"},
+		},
+		{
+			name: "a pair swapped", before: "alpha beta\n", during: "alpha gamma\n",
+			after: state{nil, []string{"beta", "gamma"}, "allowed pairs copy good listed=1 added=0 removed=1 held=1"},
+			next:  state{[]string{"gamma"}, []string{"beta"}, "allowed pairs copy good listed=1 added=1 removed=0 held=0"},
+		},
+		{
+			name: "the list spoiled", before: "alpha beta\nalpha gamma\n", during: "invalid\n",
+			after: state{[]string{"beta"}, []string{"gamma"}, spoiled},
+			next:  state{[]string{"beta"}, []string{"gamma"}, spoiled},
+		},
+		{
+			name: "the list repaired", before: "invalid\n", during: "alpha beta\nalpha gamma\n",
+			after: state{[]string{"beta"}, []string{"gamma"}, "allowed pairs copy good listed=2 added=0 removed=0 held=1"},
+			next:  state{[]string{"beta", "gamma"}, nil, "allowed pairs copy good listed=2 added=1 removed=0 held=0"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha", "beta")
+			f.addKey("gamma")
+			reg := newStandIn(t)
+			registry := list(f.entry("beta", "beta"))
+			reg.reply(200, registry)
+			f.cfg.RegistryURL = registryAddress
+			f.cfg.RegistryTransport = reg
+			f.writePairs("alpha beta\n")
+			f.open()
+			check := func(reload string, want state) {
+				t.Helper()
+				oneLine(t, pairsLine(t, f.tickLog())+"\n", want.line)
+				for _, peer := range want.open {
+					f.call("alpha", "POST", "envelopes", f.letter("alpha", peer, reload+"-"+peer), 204)
+				}
+				for _, peer := range want.shut {
+					f.call("alpha", "POST", "envelopes", f.letter("alpha", peer, reload+"-"+peer), 403)
+				}
+			}
+
+			f.writePairs(tc.before)
+			reg.set(func(w http.ResponseWriter, _ *http.Request) {
+				if err := os.WriteFile(filepath.Join(f.cfg.KeysDir, "allowed-pairs"), []byte(tc.during), 0o600); err != nil {
+					t.Error(err)
+				}
+				_, _ = io.WriteString(w, registry)
+			})
+			check("during", tc.after)
+			reg.reply(200, registry)
+			check("next", tc.next)
+		})
+	}
 }

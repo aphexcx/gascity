@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
@@ -51,6 +52,39 @@ type pairsCopy struct {
 
 func badCopy(reason string) pairsCopy {
 	return pairsCopy{file: pairsBad, reason: reason}
+}
+
+// keep returns the pairs of inForce that the copy lists. A bad copy changes
+// nothing, so it keeps them all.
+func (c pairsCopy) keep(inForce map[cityPair]bool) map[cityPair]bool {
+	if c.file == pairsBad {
+		return inForce
+	}
+	kept := maps.Clone(inForce)
+	maps.DeleteFunc(kept, func(pair cityPair, _ bool) bool { return !c.pairs[pair] })
+	return kept
+}
+
+// nextPairs returns the pairs that Open or a reload puts in force, from
+// inForce, the pairs in force before it, and the copies of the list it read,
+// in the order read: the first before any read of the keys, the last after
+// every read of the keys, pinned and registry, and any between them after
+// one of those reads. Each good copy closes the pairs it drops. When the
+// reads of the keys were whole, the pairs every copy lists open, provided no
+// copy is bad: a bad copy on any read opens nothing. A pair thus opens only
+// when the list named it before and after every read of the keys, so a list
+// or keys directory that changes during the reads never joins a key of one
+// state to a pair of another.
+func nextPairs(inForce map[cityPair]bool, whole bool, first pairsCopy, later ...pairsCopy) map[cityPair]bool {
+	copies := append([]pairsCopy{first}, later...)
+	next := inForce
+	if whole && !slices.ContainsFunc(copies, func(c pairsCopy) bool { return c.file == pairsBad }) {
+		next = first.pairs
+	}
+	for _, c := range copies {
+		next = c.keep(next)
+	}
+	return next
 }
 
 // pairsLocation is where the allowed-pairs file is read: a directory as the
@@ -160,7 +194,7 @@ func parsePairs(text string) pairsCopy {
 }
 
 // setPairs publishes pairs with the keys in force. A reload uses it to close
-// the pairs its copy drops before it reads any key.
+// the pairs its first copy drops before it reads any key.
 func (s *Server) setPairs(pairs map[cityPair]bool) {
 	set := *s.trusted.Load()
 	set.pairs = pairs
@@ -188,55 +222,54 @@ func (s *Server) publishStaged(pairs map[cityPair]bool) {
 	s.pending = nil
 }
 
-// openPairs publishes Open's keys with the list read at Open. Open's reads
-// of the keys are whole and hold no retired key, so every listed pair whose
-// two cities hold a key opens. A bad copy opens nothing. A relay that finds
-// no file logs nothing, as a relay before the list did.
-func (s *Server) openPairs() {
+// openPairs publishes Open's keys with the pairs of the three copies of the
+// list Open read: just before its pin scan, just after it, and after its
+// registry copy, which Open reads after the pins. Open's reads of the keys
+// are whole and hold no retired key, so every pair all three copies list
+// whose two cities hold a key opens (nextPairs). A bad copy opens nothing.
+// The line reports the copy read last, after the registry. A relay that
+// finds no file logs nothing, as a relay before the list did.
+func (s *Server) openPairs(beforePins, afterPins, afterRegistry pairsCopy) {
 	s.pairsLogged = pairsMissing
-	copied := readPairs(s.pairsAt)
-	s.publishStaged(copied.pairs)
-	s.logPairs(copied, nil)
+	s.publishStaged(nextPairs(nil, true, beforePins, afterPins, afterRegistry))
+	s.logPairs(afterRegistry, nil)
 }
 
-// refreshTrust re-reads the pair list, the registry and the pinned keys, and
-// publishes the new keys and pairs in one step. Pairs the new copy drops
-// close first, before the slow registry read. The keys then change at once,
-// after every read, so no request joins one city's new key to another's old
-// one, and none is refused a listed pair whose two cities already hold their
-// new keys. The registry is read before the pins so that the pins published
-// are the freshest the reload can see; the pins still decide which registry
-// keys count.
+// refreshTrust re-reads the pair list, the registry, the pinned keys and the
+// pair list again, and publishes the new keys and pairs in one step. Pairs
+// the first copy drops close first, before the slow registry read. The keys
+// then change at once, after every read, so no request joins one city's new
+// key to another's old one, and none is refused a listed pair whose two
+// cities already hold their new keys. The registry is read before the pins
+// so that the pins published are the freshest the reload can see; the pins
+// still decide which registry keys count. The list is read again right after
+// the pins, so the pairs are checked against the keys directory the pins
+// were read from: a pair opens only when the list named it on both sides of
+// the pin scan (nextPairs).
 //
 // Only pairs that can pass are in force. A pair that could not pass before
-// the reload starts passing only on a good copy of the list read on a reload
-// whose pin scan and registry copy were both whole: a read that is not whole
-// may retain a retiring key, no new pair may join a key whose absence is
-// unconfirmed, and a bad copy changes nothing in force. Otherwise such a
-// pair is held, also when the fault is in another city's pin or in the
-// registry, and also when it was listed before one of its cities held a key.
+// the reload starts passing only when both copies of the list are good and
+// list it, on a reload whose pin scan and registry copy were both whole: a
+// read that is not whole may retain a retiring key, no new pair may join a
+// key whose absence is unconfirmed, and a bad copy, on either read, changes
+// nothing in force. Otherwise such a pair is held, also when the fault is in
+// another city's pin or in the registry, and also when it was listed before
+// one of its cities held a key. The pair line reports the copy read after
+// the pins.
 func (s *Server) refreshTrust(ctx context.Context) {
 	s.keyMu.Lock()
 	defer s.keyMu.Unlock()
 	current := s.trusted.Load().pairs
-	copied := readPairs(s.pairsAt)
-	next := copied.pairs
-	if copied.file == pairsBad {
-		next = current
-	}
-	kept := maps.Clone(current)
-	maps.DeleteFunc(kept, func(pair cityPair, _ bool) bool { return !next[pair] })
-	if len(kept) < len(current) {
+	before := readPairs(s.pairsAt)
+	if kept := before.keep(current); len(kept) < len(current) {
 		s.setPairs(kept)
 	}
 	listed, readErr := s.readRegistry(ctx)
 	pinsWhole := s.refreshKeys()
+	after := readPairs(s.pairsAt)
 	registryWhole := s.copyRegistry(ctx, listed, readErr, pinsWhole)
-	if pinsWhole && registryWhole {
-		kept = next
-	}
-	s.publishStaged(kept)
-	s.logPairs(copied, current)
+	s.publishStaged(nextPairs(current, pinsWhole && registryWhole, before, after))
+	s.logPairs(after, current)
 }
 
 // logPairs writes one line for a bad copy, and one for a good copy that
