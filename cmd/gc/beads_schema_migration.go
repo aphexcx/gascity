@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/deps"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -85,6 +86,13 @@ const (
 // to pin a bd 1.4.x instead (storeAheadOfBD13Remedy), since installing one
 // on PATH would not change the bd it runs.
 const storeAheadRemedy = "store needs bd >= 1.4; install bd 1.4.x (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores"
+
+// storeAheadBuildNote follows storeAheadRemedy, whose quoted words stay, to
+// name the bd 1.4.x it means.
+//
+// Fork patch: the only released bd 1.4.x is upstream's, which knows schema
+// v74 and cannot open this fork's stores.
+const storeAheadBuildNote = "That bd is " + bd14ForkBuild + "; a released bd 1.4.x cannot open these stores"
 
 // bdPinSources is where cityBDBinary finds a city's bd pin, for the operator
 // text that asks to change it.
@@ -575,6 +583,16 @@ const bd14SchemaMain = 78
 // v66 only, older than any store of this fork.
 const bdWayBackBuild = "bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73)"
 
+// bd14ForkBuild is the bd 1.4 the advice installs or pins for a store at the
+// bd 1.4 schema.
+//
+// Fork patch: the fork's own bd 1.4.0, built from the beads fork's merge of
+// v1.4.0 (aphexcx/beads integrated-v1.3.1), whose top main migration is
+// bd14SchemaMain. aphexcx/beads releases no bd, and upstream's bd 1.4.x knows
+// schema v74 only, older than this fork's v78 stores. It moves with each
+// beads upmerge, together with bd14SchemaMain.
+const bd14ForkBuild = "bd 1.4.0 built from aphexcx/beads 1d8f5523dfdf (schema v78)"
+
 // schemaProbeCursorRead reads a scope's schema cursor through gc's normal bd
 // runner, bound to ctx: `bd sql --csv` with one SELECT, which bd runs as a
 // read. The probe
@@ -926,11 +944,18 @@ func renderMigrationGuidance(w io.Writer, cityPath, bdVersion string, scopes []s
 
 // migrationGuidanceText renders the guidance into a string.
 func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState) string {
-	var pending, ahead, unverified []scopeSchemaState
+	// restore is every store the way back to bd 1.3.x restores, in scope
+	// order: the pending ones, and the ones bd 1.4 already migrated
+	// (migrated: current under the bd 1.4 probe that found a store pending).
+	var pending, ahead, unverified, restore, migrated []scopeSchemaState
 	for _, s := range scopes {
 		switch s.State {
 		case schemaPending:
 			pending = append(pending, s)
+			restore = append(restore, s)
+		case schemaCurrent:
+			migrated = append(migrated, s)
+			restore = append(restore, s)
 		case schemaAhead:
 			ahead = append(ahead, s)
 		case schemaUnverified:
@@ -978,7 +1003,7 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		line("     BD_ALLOW_MIGRATE, and migrate every store listed before starting the city.")
 		line("  4. gc start %s", city)
 		line("")
-		writeWayBackToBD13(line, city, pending)
+		writeWayBackToBD13(line, city, restore, migrated)
 	}
 	if len(ahead) > 0 {
 		if len(pending) > 0 {
@@ -1107,9 +1132,15 @@ func backupCopyFor(s scopeSchemaState) (dir, name, note string) {
 // proxy bd 1.4 started. The fork's bd 1.3.1 (bdWayBackBuild) goes in before
 // the restore, so no bd 1.4 opens a restored store. A city that pins bd moves
 // its pin: every scope of one probe ran the city's bd (BDBinary).
-func writeWayBackToBD13(line guidanceLine, city string, pending []scopeSchemaState) {
+//
+// restore is every store to restore: the pending ones the guidance lists and
+// those bd 1.4 already migrated (migrated), which bd 1.3.x refuses as well, so
+// a half-migrated city restores them too; step 1 stops the Dolt server bd runs
+// for each, and step 3 names the migrated ones gc found. A store gc could not
+// read is in neither list, so step 3 also says it in words.
+func writeWayBackToBD13(line guidanceLine, city string, restore, migrated []scopeSchemaState) {
 	install := "Install " + bdWayBackBuild + "."
-	if filepath.IsAbs(pending[0].BDBinary) {
+	if filepath.IsAbs(restore[0].BDBinary) {
 		install = "Point the city's bd pin at " + bdWayBackBuild + "."
 	}
 	line("To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4")
@@ -1120,30 +1151,62 @@ func writeWayBackToBD13(line guidanceLine, city string, pending []scopeSchemaSta
 	line("re-check (at once when the bd binary changes) reopens the stores, and a bd 1.3")
 	line("cannot replace a proxy that bd 1.4 started (it times out after 15s).")
 	line("")
-	writeStopStep(line, city, pending, "restoring")
+	writeStopStep(line, city, restore, "restoring")
 	line("  2. %s", install)
-	line("  3. Restore every store listed from that backup.")
+	line("  3. Restore every store listed from that backup, and every other store of this")
+	if len(migrated) == 0 {
+		line("     city that bd 1.4 has migrated: bd 1.3.x refuses those too.")
+	} else {
+		line("     city that bd 1.4 has migrated: bd 1.3.x refuses those too. gc found these:")
+		for _, s := range migrated {
+			line("       %s", scopeRow(s))
+		}
+	}
 	line("  4. gc start %s", city)
 }
 
 // storeAheadRemedyFor is the remedy for one ahead scope: a bd 1.4 for a
 // store bd 1.4 migrated (or opened) under an older bd
-// (storeAheadOfBD13Remedy), else a bd newer than the installed one.
+// (storeAheadOfBD13Remedy), the fork's bd 1.4 build for one at its schema
+// under a bd 1.4 that does not know it (storeAheadOfBD14Remedy), else a bd
+// newer than the installed one.
 func storeAheadRemedyFor(bdVersion string, s scopeSchemaState) string {
-	if s.OpenedByNewerBD || s.DBMain <= bd14SchemaMain {
+	switch {
+	case s.OpenedByNewerBD || (s.DBMain <= bd14SchemaMain && bdOlderThan14(bdVersion)):
 		return storeAheadOfBD13Remedy(s.BDBinary)
+	case s.DBMain <= bd14SchemaMain:
+		return storeAheadOfBD14Remedy(s.BDBinary)
 	}
 	return storeAheadOfInstalledRemedy(bdVersion, s.BDBinary)
 }
 
+// bdOlderThan14 reports whether version, the city's bd as the probe read it,
+// is older than the bd 1.4 series. A prerelease counts as its release.
+func bdOlderThan14(version string) bool {
+	return deps.CompareVersions(version, "1.4.0") < 0
+}
+
 // storeAheadOfBD13Remedy is the fix for a store bd 1.4 migrated (or opened)
 // while the city runs bd 1.3.x (binary, the bd the probe ran):
-// storeAheadRemedy, or for a city that pins its bd, a bd 1.4.x pin.
+// storeAheadRemedy and the build it means (storeAheadBuildNote), or for a
+// city that pins its bd, a pin of that build.
 func storeAheadOfBD13Remedy(binary string) string {
 	if !cityPinsBD(binary) {
-		return storeAheadRemedy
+		return storeAheadRemedy + ". " + storeAheadBuildNote
 	}
-	return fmt.Sprintf("store needs bd >= 1.4; %s (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores", bdPinnedFix(binary, "a bd 1.4.x release"))
+	return fmt.Sprintf("store needs bd >= 1.4; %s (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores", bdPinnedFix(binary, bd14ForkBuild))
+}
+
+// storeAheadOfBD14Remedy is the fix for a store at the fork's bd 1.4 schema
+// while the city runs another bd 1.4 (binary, the bd the probe ran), one that
+// knows an older schema (upstream's knows v74): the fork's build, installed
+// or pinned.
+func storeAheadOfBD14Remedy(binary string) string {
+	fix := "install it"
+	if cityPinsBD(binary) {
+		fix = bdPinnedFix(binary, "it")
+	}
+	return "store needs " + bd14ForkBuild + "; " + fix
 }
 
 // storeAheadRemedies is each ahead scope's remedy (storeAheadRemedyFor), once
@@ -1385,7 +1448,7 @@ func reportSchemaScopesUnreadable(w io.Writer, res schemaProbeResult, dryRun boo
 
 // beadsSchemaMigrationReport projects a probe into doctor's report.
 func beadsSchemaMigrationReport(cityPath string, res schemaProbeResult) doctor.BeadsSchemaMigrationReport {
-	rep := doctor.BeadsSchemaMigrationReport{BDVersion: res.BDVersion, Probed: res.Probed, AheadOnly: res.AheadOnly}
+	rep := doctor.BeadsSchemaMigrationReport{BDVersion: res.BDVersion, Probed: res.Probed, AheadOnly: res.AheadOnly, BD14Build: bd14ForkBuild}
 	for _, s := range res.Scopes {
 		sc := doctor.BeadsSchemaScope{
 			Label:           s.Label(),
