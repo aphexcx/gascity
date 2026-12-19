@@ -2356,16 +2356,20 @@ type InboundDelivery struct {
 
 // InboundDeliveryMember defines model for InboundDeliveryMember.
 type InboundDeliveryMember struct {
+	AcknowledgedAt *time.Time `json:"acknowledged_at,omitempty"`
 	DeliveredBytes int64      `json:"delivered_bytes"`
 	Digest         string     `json:"digest"`
 	Error          *string    `json:"error,omitempty"`
 	ExpectedBytes  int64      `json:"expected_bytes"`
 	Held           *NudgeHeld `json:"held,omitempty"`
+	PastedAt       *time.Time `json:"pasted_at,omitempty"`
+	QueuedAt       *time.Time `json:"queued_at,omitempty"`
 	Selector       *string    `json:"selector,omitempty"`
 	SessionId      string     `json:"session_id"`
 
 	// Status One of delivered, no_route, partial, failed, held, pending. When held, nothing landed: retain the message and retry after the composer clears. The held object carries state, since and age_ms. Never automatically redeliver pending.
-	Status string `json:"status"`
+	Status      string     `json:"status"`
+	SubmittedAt *time.Time `json:"submitted_at,omitempty"`
 
 	// Terminal When pending, true means this hold cannot progress automatically. Stop polling, do not redeliver, and require operator attention. This restriction does not apply to held: retain the message and retry after the composer clears.
 	Terminal *bool `json:"terminal,omitempty"`
@@ -2415,6 +2419,7 @@ type InboundReceiptStatus struct {
 	ConcludedAt *time.Time                `json:"concluded_at,omitempty"`
 	Delivery    *InboundDelivery          `json:"delivery,omitempty"`
 	ReceiptId   string                    `json:"receipt_id"`
+	SessionIds  *[]string                 `json:"session_ids,omitempty"`
 	State       InboundReceiptStatusState `json:"state"`
 }
 
@@ -9898,6 +9903,17 @@ type EnsureExtmsgGroupParams struct {
 type PostV0CityByCityNameExtmsgInboundParams struct {
 	// XGCRequest Anti-CSRF header required on mutation requests. Any non-empty value is accepted; the header's presence is what the server checks.
 	XGCRequest string `json:"X-GC-Request"`
+}
+
+// GetV0CityByCityNameExtmsgInboundReceiptsParams defines parameters for GetV0CityByCityNameExtmsgInboundReceipts.
+type GetV0CityByCityNameExtmsgInboundReceiptsParams struct {
+	Provider             string           `form:"provider" json:"provider"`
+	AccountId            string           `form:"account_id" json:"account_id"`
+	ScopeId              string           `form:"scope_id" json:"scope_id"`
+	ConversationId       string           `form:"conversation_id" json:"conversation_id"`
+	ParentConversationId *string          `form:"parent_conversation_id,omitempty" json:"parent_conversation_id,omitempty"`
+	Kind                 ConversationKind `form:"kind" json:"kind"`
+	ProviderMessageId    string           `form:"provider_message_id" json:"provider_message_id"`
 }
 
 // PostV0CityByCityNameExtmsgOutboundParams defines parameters for PostV0CityByCityNameExtmsgOutbound.
@@ -20820,6 +20836,9 @@ type ClientInterface interface {
 
 	PostV0CityByCityNameExtmsgInbound(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgInboundParams, body PostV0CityByCityNameExtmsgInboundJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetV0CityByCityNameExtmsgInboundReceipts request
+	GetV0CityByCityNameExtmsgInboundReceipts(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetV0CityByCityNameExtmsgInboundReceiptsByReceiptId request
 	GetV0CityByCityNameExtmsgInboundReceiptsByReceiptId(ctx context.Context, cityName string, receiptId string, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -22067,6 +22086,18 @@ func (c *Client) PostV0CityByCityNameExtmsgInboundWithBody(ctx context.Context, 
 
 func (c *Client) PostV0CityByCityNameExtmsgInbound(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgInboundParams, body PostV0CityByCityNameExtmsgInboundJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPostV0CityByCityNameExtmsgInboundRequest(c.Server, cityName, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GetV0CityByCityNameExtmsgInboundReceipts(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetV0CityByCityNameExtmsgInboundReceiptsRequest(c.Server, cityName, params)
 	if err != nil {
 		return nil, err
 	}
@@ -27283,6 +27314,134 @@ func NewPostV0CityByCityNameExtmsgInboundRequestWithBody(server string, cityName
 
 		req.Header.Set("X-GC-Request", headerParam0)
 
+	}
+
+	return req, nil
+}
+
+// NewGetV0CityByCityNameExtmsgInboundReceiptsRequest generates requests for GetV0CityByCityNameExtmsgInboundReceipts
+func NewGetV0CityByCityNameExtmsgInboundReceiptsRequest(server string, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "cityName", cityName, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v0/city/%s/extmsg/inbound/receipts", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		queryValues := queryURL.Query()
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "provider", params.Provider, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "account_id", params.AccountId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "scope_id", params.ScopeId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "conversation_id", params.ConversationId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if params.ParentConversationId != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "parent_conversation_id", *params.ParentConversationId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+				return nil, err
+			} else {
+				for k, v := range parsed {
+					for _, v2 := range v {
+						queryValues.Add(k, v2)
+					}
+				}
+			}
+
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "kind", params.Kind, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "provider_message_id", params.ProviderMessageId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		queryURL.RawQuery = queryValues.Encode()
+	}
+
+	req, err := http.NewRequest("GET", queryURL.String(), nil)
+	if err != nil {
+		return nil, err
 	}
 
 	return req, nil
@@ -34554,6 +34713,9 @@ type ClientWithResponsesInterface interface {
 
 	PostV0CityByCityNameExtmsgInboundWithResponse(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgInboundParams, body PostV0CityByCityNameExtmsgInboundJSONRequestBody, reqEditors ...RequestEditorFn) (*PostV0CityByCityNameExtmsgInboundResponse, error)
 
+	// GetV0CityByCityNameExtmsgInboundReceiptsWithResponse request
+	GetV0CityByCityNameExtmsgInboundReceiptsWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgInboundReceiptsResponse, error)
+
 	// GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse request
 	GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse(ctx context.Context, cityName string, receiptId string, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdResponse, error)
 
@@ -36414,6 +36576,29 @@ func (r PostV0CityByCityNameExtmsgInboundResponse) Status() string {
 
 // StatusCode returns HTTPResponse.StatusCode
 func (r PostV0CityByCityNameExtmsgInboundResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+type GetV0CityByCityNameExtmsgInboundReceiptsResponse struct {
+	Body                          []byte
+	HTTPResponse                  *http.Response
+	JSON200                       *InboundReceiptStatus
+	ApplicationproblemJSONDefault *ErrorModel
+}
+
+// Status returns HTTPResponse.Status
+func (r GetV0CityByCityNameExtmsgInboundReceiptsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetV0CityByCityNameExtmsgInboundReceiptsResponse) StatusCode() int {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.StatusCode
 	}
@@ -40033,6 +40218,15 @@ func (c *ClientWithResponses) PostV0CityByCityNameExtmsgInboundWithResponse(ctx 
 		return nil, err
 	}
 	return ParsePostV0CityByCityNameExtmsgInboundResponse(rsp)
+}
+
+// GetV0CityByCityNameExtmsgInboundReceiptsWithResponse request returning *GetV0CityByCityNameExtmsgInboundReceiptsResponse
+func (c *ClientWithResponses) GetV0CityByCityNameExtmsgInboundReceiptsWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgInboundReceiptsResponse, error) {
+	rsp, err := c.GetV0CityByCityNameExtmsgInboundReceipts(ctx, cityName, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetV0CityByCityNameExtmsgInboundReceiptsResponse(rsp)
 }
 
 // GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse request returning *GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdResponse
@@ -44574,6 +44768,39 @@ func ParsePostV0CityByCityNameExtmsgInboundResponse(rsp *http.Response) (*PostV0
 			return nil, err
 		}
 		response.ApplicationproblemJSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetV0CityByCityNameExtmsgInboundReceiptsResponse parses an HTTP response from a GetV0CityByCityNameExtmsgInboundReceiptsWithResponse call
+func ParseGetV0CityByCityNameExtmsgInboundReceiptsResponse(rsp *http.Response) (*GetV0CityByCityNameExtmsgInboundReceiptsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetV0CityByCityNameExtmsgInboundReceiptsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest InboundReceiptStatus
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && true:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSONDefault = &dest
 
 	}
 
