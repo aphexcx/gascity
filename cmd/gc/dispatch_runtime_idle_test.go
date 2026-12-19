@@ -133,7 +133,7 @@ func TestWorkflowServeFollowWakesOnlyForItsOwnRigsBeads(t *testing.T) {
 		return []hookBead{{ID: "fe-stop"}}
 	}, func(string) error { return errServeTestStop })
 
-	agent := config.Agent{Name: "control-dispatcher", Dir: "frontend"}
+	agent := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "frontend"}
 	err := runServeFollowUntilStopped(t, agent, cityPath, filepath.Join(cityPath, "frontend"), workflowServeControlReadyQuery(agent))
 	if !errors.Is(err, errServeTestStop) {
 		t.Fatalf("runWorkflowServeFollow = %v, want the test's stop", err)
@@ -165,7 +165,7 @@ func TestWorkflowServeFollowSweepStillFindsWorkNoEventWoke(t *testing.T) {
 		return errServeTestStop
 	})
 
-	agent := config.Agent{Name: "control-dispatcher", Dir: "frontend"}
+	agent := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "frontend"}
 	err := runServeFollowUntilStopped(t, agent, cityPath, filepath.Join(cityPath, "frontend"), workflowServeControlReadyQuery(agent))
 	if !errors.Is(err, errServeTestStop) {
 		t.Fatalf("runWorkflowServeFollow = %v, want the test's stop", err)
@@ -197,7 +197,7 @@ func TestWorkflowServeFollowTracesAnIdleCycleOnlyWhenVerbose(t *testing.T) {
 				return []hookBead{{ID: "gc-stop"}}
 			}, func(string) error { return errServeTestStop })
 
-			agent := config.Agent{Name: "control-dispatcher"}
+			agent := config.Agent{Name: config.ControlDispatcherAgentName}
 			err := runServeFollowUntilStopped(t, agent, t.TempDir(), t.TempDir(), agent.EffectiveWorkQuery())
 			if !errors.Is(err, errServeTestStop) {
 				t.Fatalf("runWorkflowServeFollow = %v, want the test's stop", err)
@@ -258,7 +258,7 @@ func TestWorkflowWakeScopeDropsOnlyBeadsOfLedgersTheDispatcherDoesNotRead(t *tes
 		t.Fatal(err)
 	}
 	cfg.Rigs = append(cfg.Rigs, config.Rig{Name: "frontend-ops", Path: "frontend-ops", Prefix: "fe-ops"})
-	agent := config.Agent{Name: "control-dispatcher", Dir: "frontend"}
+	agent := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "frontend"}
 	scope := newWorkflowWakeScope(cityPath, filepath.Join(cityPath, "frontend"), workflowServeControlReadyQuery(agent), cfg)
 
 	for _, tc := range []struct {
@@ -320,7 +320,7 @@ func TestWorkflowWakeScopeOfACityDispatcherOwnsTheCityPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agent := config.Agent{Name: "control-dispatcher"}
+	agent := config.Agent{Name: config.ControlDispatcherAgentName}
 	scope := newWorkflowWakeScope(cityPath, cityPath, workflowServeControlReadyQuery(agent), cfg)
 	if scope.excludes(events.Event{Type: events.BeadCreated, Subject: "hq-wisp-x1y2z3"}) {
 		t.Errorf("a city dispatcher dropped a city-store bead event")
@@ -344,7 +344,7 @@ func TestWorkflowWakeScopeOwnsTheStoresRecordedPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agent := config.Agent{Name: "control-dispatcher", Dir: "frontend"}
+	agent := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "frontend"}
 	scope := newWorkflowWakeScope(cityPath, filepath.Join(cityPath, "frontend"), workflowServeControlReadyQuery(agent), cfg)
 	for _, id := range []string{"fx-a1b2c", "fe-a1b2c"} {
 		if scope.excludes(events.Event{Type: events.BeadClosed, Subject: id}) {
@@ -374,7 +374,7 @@ func TestWorkflowWakeScopeOwnsConfiguredAndRecordedPrefixes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			agent := config.Agent{Name: "control-dispatcher", Dir: tc.dir}
+			agent := config.Agent{Name: config.ControlDispatcherAgentName, Dir: tc.dir}
 			scope := newWorkflowWakeScope(cityPath, storePath, workflowServeControlReadyQuery(agent), cfg)
 			for _, prefix := range []string{tc.configured, tc.recorded} {
 				evt := events.Event{Type: events.BeadCreated, Subject: prefix + "-1"}
@@ -402,8 +402,8 @@ func TestWorkflowWakeScopeScopesNothingItCannotName(t *testing.T) {
 	foreign := events.Event{Type: events.BeadUpdated, Subject: "be-a1b2c"}
 	for name, scope := range map[string]workflowWakeScope{
 		"custom work_query": newWorkflowWakeScope(cityPath, filepath.Join(cityPath, "frontend"), "bd ready --json --limit=1", cfg),
-		"no config":         newWorkflowWakeScope(cityPath, filepath.Join(cityPath, "frontend"), workflowServeControlReadyQuery(config.Agent{Name: "control-dispatcher", Dir: "frontend"}), nil),
-		"unreadable city":   workflowServeWakeScope(t.TempDir(), t.TempDir(), workflowServeControlReadyQuery(config.Agent{Name: "control-dispatcher"})),
+		"no config":         newWorkflowWakeScope(cityPath, filepath.Join(cityPath, "frontend"), workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName, Dir: "frontend"}), nil),
+		"unreadable city":   workflowServeWakeScope(t.TempDir(), t.TempDir(), workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName})),
 	} {
 		if scope.excludes(foreign) {
 			t.Errorf("%s: dropped another rig's bead event; an unscoped loop wakes on every bead event", name)
