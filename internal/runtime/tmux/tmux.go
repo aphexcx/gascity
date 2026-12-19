@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/processenv"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 	"github.com/gastownhall/gascity/internal/sessionlog"
@@ -370,7 +371,7 @@ func (realExecutor) execute(args []string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := processgroup.RunCommand(context.Background(), cmd)
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
@@ -383,7 +384,7 @@ func (realExecutor) executeCtx(ctx context.Context, args []string) (string, erro
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := processgroup.RunCommand(ctx, cmd)
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
@@ -5672,8 +5673,9 @@ func paneContainsBusyIndicator(lines []string) bool {
 // something else: when Claude restores an interrupted prompt and the message
 // is pasted behind it, the composer starts with the OLD prompt, so looking for
 // the sent text there reported an unsent draft as delivered. Where Claude
-// Code's framed input box is on screen, its wrapped rows count too. Dim text
-// (Claude's placeholder) must already be removed (see captureInputLines).
+// Code's framed input box is on screen, its wrapped rows count too. Hint text
+// (Claude's placeholder or suggestion) must already be removed (see
+// captureInputLines).
 // When no line matches the prompt prefix at all, the composer cannot be
 // observed, so this conservatively returns false rather than claiming
 // delivery is proven.

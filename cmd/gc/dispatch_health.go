@@ -12,6 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -390,7 +391,8 @@ func collectDispatchWorkStores(cityStore beads.Store, rigStores map[string]beads
 }
 
 // writeDispatchHealth atomically writes the health JSON file via a sibling
-// temp file and os.Rename so readers never observe a partial write.
+// temp file and os.Rename so readers never observe a partial write. When the
+// on-disk bytes already match, the temp file and rename are skipped.
 func writeDispatchHealth(cityPath string, health dispatchHealth) error {
 	path := dispatchHealthPath(cityPath)
 	dir := filepath.Dir(path)
@@ -405,26 +407,8 @@ func writeDispatchHealth(cityPath string, health dispatchHealth) error {
 		return fmt.Errorf("marshaling dispatch health: %w", err)
 	}
 	data = append(data, '\n')
-
-	tmp, err := os.CreateTemp(dir, ".never-silent-health-*.tmp")
-	if err != nil {
-		return fmt.Errorf("creating dispatch health temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpPath) }
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("writing dispatch health temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return fmt.Errorf("closing dispatch health temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		cleanup()
-		return fmt.Errorf("renaming dispatch health file: %w", err)
+	if err := fsys.WriteFileIfChangedAtomic(fsys.OSFS{}, path, data, 0o600); err != nil {
+		return fmt.Errorf("writing dispatch health file: %w", err)
 	}
 	return nil
 }

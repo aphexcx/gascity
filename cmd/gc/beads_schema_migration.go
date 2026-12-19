@@ -232,8 +232,7 @@ func isStoreAheadOfBD13Refusal(text string) bool {
 	if r.OpenedByNewerBD {
 		return true
 	}
-	bd13Main, _ := beads.PinnedSchemaCursors()
-	return r.BinaryVersion <= bd13Main && r.DBVersion > bd13Main
+	return r.BinaryVersion <= bd13SchemaMain && r.DBVersion > bd13SchemaMain
 }
 
 // scopeSchemaState is one scope's probe result.
@@ -559,7 +558,28 @@ const schemaCursorQuery = "SELECT COALESCE(MAX(version), 0) AS schema_cursor FRO
 
 // bd14SchemaMain is the main schema cursor of the bd 1.4 series (beads
 // v1.4.0). A store past it was migrated by a bd newer than 1.4.
-const bd14SchemaMain = 74
+//
+// Fork patch: 78, the top main migration of this fork's bd 1.4.0 (the beads
+// fork's merge of v1.4.0, aphexcx/beads integrated-v1.3.1, migration 0078),
+// where upstream's bd 1.4.0 stops at 74. This number moves again whenever a
+// later beads upmerge moves the fork's top main migration, together with the
+// constant of the same name in internal/doctor.
+const bd14SchemaMain = 78
+
+// bdWayBackBuild is the bd the way back to bd 1.3.x installs or pins.
+//
+// Fork patch: the fork's own bd 1.3.1, built from the aphexcx/beads commit
+// go.mod pins, the last of its bd 1.3 line before the beads fork's v1.4.0
+// merge (schema v73). Upstream's text names its bd 1.3.4, which knows schema
+// v66 only, older than any store of this fork.
+const bdWayBackBuild = "bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73)"
+
+// bd13SchemaMain is the newest main schema cursor a supported bd 1.3.x knows:
+// the beads fork's 1.3.1 line is at v73 (upstream's 1.3.x stops at v66). A
+// store past it was migrated by a bd 1.4. It is not the linked library's
+// cursor (beads.PinnedSchemaCursors), which is past every bd 1.3.x once gc
+// links the 1.4 series.
+const bd13SchemaMain = 73
 
 // schemaProbeCursorRead reads a scope's schema cursor through gc's normal bd
 // runner, bound to ctx: `bd sql --csv` with one SELECT, which bd runs as a
@@ -730,16 +750,15 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 		if readErr == nil {
 			st.State = schemaCurrent
 			if cursorRead {
-				bd13Main, _ := beads.PinnedSchemaCursors()
 				cursor, ok := parseSchemaCursorCSV(out)
 				switch {
 				case !ok:
 					st.State = schemaUnverified
 					st.Detail = schemaProbeDetail("unreadable schema cursor: " + string(out))
-				case cursor > bd13Main:
+				case cursor > bd13SchemaMain:
 					st.State = schemaAhead
 					st.DBMain = cursor
-					st.BinaryMain = bd13Main
+					st.BinaryMain = bd13SchemaMain
 				}
 			}
 			res.Scopes[i] = st
@@ -1090,13 +1109,13 @@ func backupCopyFor(s scopeSchemaState) (dir, name, note string) {
 // bd 1.4 still installed: until `gc stop`, a running city or the supervisor's
 // re-check reopens the stores with bd 1.4 (a changed bd binary makes the
 // supervisor re-check a parked city at once), and a bd 1.3 cannot replace a
-// proxy bd 1.4 started. bd 1.3.4 goes in before the restore, so no bd 1.4
-// opens a restored store. A city that pins bd moves its pin: every scope of
-// one probe ran the city's bd (BDBinary).
+// proxy bd 1.4 started. The fork's bd 1.3.1 (bdWayBackBuild) goes in before
+// the restore, so no bd 1.4 opens a restored store. A city that pins bd moves
+// its pin: every scope of one probe ran the city's bd (BDBinary).
 func writeWayBackToBD13(line guidanceLine, city string, pending []scopeSchemaState) {
-	install := "Install bd 1.3.4."
+	install := "Install " + bdWayBackBuild + "."
 	if filepath.IsAbs(pending[0].BDBinary) {
-		install = "Point the city's bd pin at bd 1.3.4."
+		install = "Point the city's bd pin at " + bdWayBackBuild + "."
 	}
 	line("To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4")
 	line("installed, against this city at all. bd 1.3.x may refuse a store that any bd")

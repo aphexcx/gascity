@@ -7,7 +7,12 @@ import (
 
 // bd14SchemaMain is the main schema cursor of the bd 1.4 series (beads
 // v1.4.0); a store past it needs a bd newer than 1.4.
-const bd14SchemaMain = 74
+//
+// Fork patch: 78, the top main migration of this fork's bd 1.4.0, where
+// upstream's stops at 74. It moves again whenever a later beads upmerge moves
+// the fork's top main migration, together with cmd/gc's constant of the same
+// name.
+const bd14SchemaMain = 78
 
 // BeadsSchemaScope is one bd scope's schema verdict, as the gc command probed
 // it.
@@ -155,7 +160,9 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		}
 	default:
 		r.Status = StatusOK
-		r.Message = fmt.Sprintf("bd %s: all %d beads stores use the bd 1.4 schema (gc uses the bd CLI for them)", rep.BDVersion, len(current))
+		// Which store serves each scope (the linked library or the bd CLI) is
+		// the beads-store row's to report; this row speaks to the schema only.
+		r.Message = fmt.Sprintf("bd %s: all %d beads stores use the bd 1.4 schema", rep.BDVersion, len(current))
 	}
 	return r
 }

@@ -2419,6 +2419,7 @@ func startPreparedStartCandidate(
 	}
 	started, err := handle.StartResolvedWithPreparation(ctx, item.cfg.Command, item.cfg, prepare)
 	if retry := item.candidate.tp.routedPoolRetry; started && retry != nil {
+		retry.started.Store(true)
 		retry.starts.Add(1)
 	}
 	return started, err

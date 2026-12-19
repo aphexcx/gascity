@@ -27,8 +27,15 @@ func TestRenderPeek(t *testing.T) {
 		{"typed", box("Run the checks"), "", "Run the checks"},
 		{"status", "\x1b[2mWorking\x1b[0m\n" + box("typed"), "", "Working"},
 		{"unframed", prompt + "\x1b[2mordinary output\x1b[0m\n", "", "ordinary output"},
-		{"grey typed", box("\x1b[38;5;246mordinary grey\x1b[39m"), "", "ordinary grey"},
+		// Claude Code 2.1.353 draws its prompt suggestion as the whole input
+		// in a grey foreground (38;5;240, read live on 2026-12-19),
+		// and typed input in the default foreground on all six of its themes.
+		{"grey input", box("\x1b[38;5;246mordinary grey\x1b[39m"), "ordinary grey", "❯\u00a0"},
+		{"grey beside typed", box("typed\x1b[38;5;246m grey\x1b[39m"), "", "typed grey"},
 		{"true color", box("\x1b[38;2;2;2;2mtyped RGB\x1b[39m"), "", "typed RGB"},
+		{"near white", box("\x1b[38;5;255mtyped white\x1b[39m"), "", "typed white"},
+		{"RGB grey input", box("\x1b[38;2;95;95;95mTry the next step\x1b[39m"), "Try the next step", "❯\u00a0"},
+		{"hyperlink typed", box("see \x1b]8;;file:///tmp/a\x1b\\a\x1b]8;;\x1b\\ now"), "", "see a now"},
 		{"background color", box("\x1b[48;5;2mtyped indexed\x1b[49m"), "", "typed indexed"},
 		{"reset faint", box("\x1b[2mguess\x1b[22m typed"), "guess", " typed"},
 		{"combined", box("\x1b[0;2;38;5;246mguess\x1b[m"), "guess", "❯\u00a0"},

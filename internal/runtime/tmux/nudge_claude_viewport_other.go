@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 )
 
@@ -24,7 +25,7 @@ func foregroundTTYProcesses(ctx context.Context, ttyPath string) ([]ttyForegroun
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ps", "-t", strings.TrimPrefix(ttyPath, "/dev/"), "-o", "pid=,pgid=,tpgid=,lstart=")
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
-	processes, err := cmd.Output()
+	processes, err := processgroup.OutputCommand(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}

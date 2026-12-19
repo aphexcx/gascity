@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 func fetchProcessSnapshotForPanes(ctx context.Context, _ []string) (processSnapshot, error) {
-	out, err := exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...).Output()
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...))
 	if err != nil {
 		return processSnapshot{}, fmt.Errorf("fetching process snapshot: %w", err)
 	}

@@ -121,6 +121,11 @@ type Server struct {
 	// unchanged mirror.
 	activityMemo *worker.DerivedActivityMemo
 
+	// transcriptCache caches rendered session transcript responses keyed by
+	// request parameters and validated against the backing file's inode, size,
+	// mtime, and head/tail samples.
+	transcriptCache *transcriptResponseCache
+
 	// attribution coalesces and memoizes bounded historical ownership reads.
 	attribution attributionMemo
 
@@ -300,14 +305,15 @@ func NewReadOnly(state State) *Server {
 func newServer(state State, readOnly bool) *Server {
 	mux := http.NewServeMux()
 	s := &Server{
-		state:          state,
-		mux:            mux,
-		readOnly:       readOnly,
-		idem:           newIdempotencyCache(30 * time.Minute),
-		rigIdem:        newRigIdemIndex(),
-		webhookDedup:   newWebhookDedupCache(defaultWebhookDedupTTL),
-		webhookLimiter: newWebhookRateLimiter(),
-		activityMemo:   worker.NewDerivedActivityMemo(),
+		state:           state,
+		mux:             mux,
+		readOnly:        readOnly,
+		idem:            newIdempotencyCache(30 * time.Minute),
+		rigIdem:         newRigIdemIndex(),
+		webhookDedup:    newWebhookDedupCache(defaultWebhookDedupTTL),
+		webhookLimiter:  newWebhookRateLimiter(),
+		activityMemo:    worker.NewDerivedActivityMemo(),
+		transcriptCache: newTranscriptResponseCache(),
 	}
 	// Latch the rollout snapshot once: prefer the State's boot latch (the
 	// production controllerState); fall back to resolving from Config() for

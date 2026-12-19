@@ -23,6 +23,8 @@ import (
 // unix connect completes or fails at once unless the listener's backlog is
 // saturated, so a missing bound looks exactly like a present one.
 func TestDialSocketBoundsTheConnect(t *testing.T) {
+	t.Setenv("TMPDIR", longSocketDir(t))
+
 	// dialSlack bounds how far past the op bound a correct deadline may land,
 	// measured from a clock read taken immediately before dialSocket rather than
 	// after it, so only the setup inside the call counts and nothing that happens
@@ -39,7 +41,11 @@ func TestDialSocketBoundsTheConnect(t *testing.T) {
 		c := &client{
 			session:  "gc-test",
 			sockPath: filepath.Join(shortSocketDir(t), "herdr.sock"),
-			dialUnix: func(dctx context.Context, _ string) (net.Conn, error) {
+			dialUnix: func(dctx context.Context, path string) (net.Conn, error) {
+				// The fake connect bypasses the kernel's socket path check.
+				if len(path) > macOSSocketPathLimit {
+					t.Errorf("dial path %q exceeds %d bytes", path, macOSSocketPathLimit)
+				}
 				return nil, dial(dctx)
 			},
 		}

@@ -199,12 +199,20 @@ func listenHerdrSocket(t *testing.T, p *Provider) {
 	t.Cleanup(func() { _ = l.Close() })
 }
 
-func TestSocketPathLongHome(t *testing.T) {
-	// Even the directory alone exceeds macOS's 103-byte Unix socket path limit.
-	home := filepath.Join(t.TempDir(), strings.Repeat("h", 104))
-	if err := os.Mkdir(home, 0o700); err != nil {
+const macOSSocketPathLimit = 103
+
+// longSocketDir creates a directory too long to hold a Unix socket on macOS.
+func longSocketDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), strings.Repeat("h", macOSSocketPathLimit+1))
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return dir
+}
+
+func TestSocketPathLongHome(t *testing.T) {
+	home := longSocketDir(t)
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", home)
 	t.Setenv("TMPDIR", home)

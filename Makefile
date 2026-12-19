@@ -1,4 +1,4 @@
-GOLANGCI_LINT_VERSION := 2.12.0
+GOLANGCI_LINT_VERSION := 2.14.0
 BUILDX_VERSION := 0.21.2
 
 # Resolve once, before any Go probes. The fallback supports make -f from a

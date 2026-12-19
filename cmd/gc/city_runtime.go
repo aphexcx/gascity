@@ -1719,7 +1719,7 @@ func (cr *CityRuntime) applyCityOrdersOnlyReload(
 	}
 	message := fmt.Sprintf("Orders reloaded: %s (config rev %s)", orderSummary, shortRev(result.Revision))
 	if cr.cs != nil && cr.cs.storeMetadataChanged(cr.cfg) {
-		cr.cs.update(cr.cfg, cr.sp)
+		cr.cs.updateFromRuntime(cr.cfg, cr.sp, result.Revision)
 		message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))
 	}
 	cr.serviceStateMu.Lock()
@@ -2281,7 +2281,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 			}
 		}
 		if cr.cs != nil && cr.cs.storeMetadataChanged(result.Cfg) {
-			cr.cs.update(result.Cfg, cr.sp)
+			cr.cs.updateFromRuntime(result.Cfg, cr.sp, result.Revision)
 			message := fmt.Sprintf("Config reloaded: bead store metadata changed (rev %s)", shortRev(result.Revision))
 			if ordersChanged {
 				message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))

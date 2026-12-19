@@ -4428,6 +4428,79 @@ func unclaimedPoolTick(t *testing.T, cr *CityRuntime, sp *runtime.Fake, store *b
 	}
 }
 
+func TestCanonicalPoolRoutedArchivedAlertAfterTimeout(t *testing.T) {
+	cfg, store, _ := canonicalPoolFixture(t, "asleep", "user-hold", "")
+	ticket := createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
+	cr, sp, _ := canonicalPoolRuntime(t, cfg, store)
+	// An inconclusive liveness probe prevents the sweep from retiring
+	// the held seat between controller ticks.
+	cr.sp = &sweepUnavailableLivenessProvider{sp}
+	cr.cs.sp = cr.sp
+	outbox := &poolAlertTimeoutStore{Store: beads.NewMemStore()}
+	provider := beadmail.New(outbox)
+	cr.cs.cityMailProv = provider
+	tick := unclaimedPoolTick(t, cr, sp, store)
+	for pass := 1; pass <= 6; pass++ {
+		if started := tick(); len(started) != 0 {
+			t.Fatalf("tick %d: held seat started: %v", pass, started)
+		}
+		if pass == 3 {
+			msgs, err := provider.Inbox(cfg.Session.ParkAlertTo)
+			if err != nil || len(msgs) != 1 {
+				t.Fatalf("got %d alerts before retry, want 1 (err %v)", len(msgs), err)
+			}
+			if err := provider.Archive(msgs[0].ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.SetMetadata(ticket.ID, beadmeta.PoolRetryMetadataKey, "again"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if msgs, err := provider.Inbox(cfg.Session.ParkAlertTo); err != nil || len(msgs) != 0 || outbox.creates != 1 {
+		t.Fatalf("got %d creates, %d live alerts, want one archived alert only (err %v)", outbox.creates, len(msgs), err)
+	}
+}
+
+func TestCanonicalPoolRoutedStartCompletesAfterRearm(t *testing.T) {
+	cfg, store, holder := canonicalPoolFixture(t, "asleep", "drained", "")
+	snapshot, err := loadSessionBeadSnapshot(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, ok := snapshot.FindInfoByID(holder.ID)
+	if !ok {
+		t.Fatal("missing holder")
+	}
+	bp := agentBuildParams{poolHistory: make(poolSlotHistory)}
+	route := poolRoute{template: "lane", work: storeScopedBeadKey{ID: "ticket"}}
+	for range poolSlotRetryLimit {
+		bp.observePoolSlot(route, holder.ID, true)
+	}
+	old := bp.poolHistory[route]
+	old.delivery.delivered = true
+	bp.poolSlotAlerts = nil
+	bp.observePoolSlot(route, holder.ID, false)
+	item := preparedStart{
+		candidate: startCandidate{info: info, tp: TemplateParams{TemplateName: "lane", routedPoolRetry: old}},
+		cfg:       runtime.Config{Command: "true", WorkDir: t.TempDir()},
+	}
+	bp.poolHistory.rearm(route, "again")
+	started, err := startPreparedStartCandidate(t.Context(), &item, item.cfg.WorkDir, store, runtime.NewFake(), cfg, nil, nil, nil)
+	if err != nil || !started {
+		t.Fatalf("start = %t, err %v", started, err)
+	}
+	if old.starts.Load() != 1 || bp.poolHistory[route].starts.Load() != 0 {
+		t.Fatal("late start must spend only the original budget")
+	}
+	for range poolSlotRetryLimit {
+		bp.observePoolSlot(route, holder.ID, true)
+	}
+	if len(bp.poolSlotAlerts) != 1 {
+		t.Fatalf("got %d alerts, want a new stall after the accepted start", len(bp.poolSlotAlerts))
+	}
+}
+
 func TestCanonicalPoolRoutedRestallAfterRetry(t *testing.T) {
 	cfg, store, _ := canonicalPoolFixture(t, "asleep", "drained", "")
 	ticket := createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
@@ -4456,6 +4529,12 @@ func TestCanonicalPoolRoutedRestallAfterRetry(t *testing.T) {
 }
 
 func TestCanonicalPoolRoutedDeferredCreateBound(t *testing.T) {
+	t.Run("original ticket", func(t *testing.T) { checkDeferredCreateBound(t, false) })
+	t.Run("rebound before first start", func(t *testing.T) { checkDeferredCreateBound(t, true) })
+}
+
+func checkDeferredCreateBound(t *testing.T, rebind bool) {
+	t.Helper()
 	const lanes = config.DefaultMaxWakesPerTick + 3
 	cfg := &config.City{
 		Workspace: config.Workspace{Name: "test-city"},
@@ -4468,13 +4547,36 @@ func TestCanonicalPoolRoutedDeferredCreateBound(t *testing.T) {
 			Name: name, StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(1),
 		})
 		createRoutedReadyBeadForReplacement(t, store, name, "waiting")
+		if rebind {
+			createRoutedReadyBeadForReplacement(t, store, name, "next")
+		}
 	}
 	cr, sp, mailbox := canonicalPoolRuntime(t, cfg, store)
 	tick := unclaimedPoolTick(t, cr, sp, store)
 	starts := make(map[string]int)
-	for range 8 {
+	for pass := 1; pass <= 8; pass++ {
 		for _, lane := range tick() {
 			starts[lane]++
+		}
+		if rebind && pass == 3 {
+			// Withdraw the actual trigger of each unstarted record. The next
+			// build must charge its first start to the replacement ticket.
+			sessions, err := loadSessionBeads(store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closed := 0
+			for _, b := range sessions {
+				if starts[b.Metadata["template"]] == 0 {
+					if err := store.Close(b.Metadata[beadmeta.TriggerBeadIDMetadataKey]); err != nil {
+						t.Fatal(err)
+					}
+					closed++
+				}
+			}
+			if closed == 0 {
+				t.Fatal("no deferred creates to rebind")
+			}
 		}
 	}
 	for _, a := range cfg.Agents {
@@ -4484,6 +4586,40 @@ func TestCanonicalPoolRoutedDeferredCreateBound(t *testing.T) {
 	}
 	if msgs, err := mailbox.Inbox(cfg.Session.ParkAlertTo); err != nil || len(msgs) != lanes {
 		t.Fatalf("got %d alerts, want one per lane (err %v)", len(msgs), err)
+	}
+}
+
+func TestCanonicalPoolRoutedDeferredByInFlightStart(t *testing.T) {
+	cfg, store, holder := canonicalPoolFixture(t, "asleep", "drained", "")
+	if err := store.Close(holder.ID); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Daemon.MaxWakesPerTick = intPtr(1)
+	first := createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")
+	cr, sp, _ := canonicalPoolRuntime(t, cfg, store)
+	tick := unclaimedPoolTick(t, cr, sp, store)
+	release, reserved, outcome := reserveAsyncStartSlot(t.Context(), cr.ensureAsyncStartLimiter())
+	if !reserved {
+		t.Fatalf("reserve start: %s", outcome)
+	}
+	for range 2 {
+		if started := tick(); len(started) != 0 {
+			t.Fatalf("started despite occupied limiter: %v", started)
+		}
+	}
+	sessions, err := loadSessionBeads(store)
+	if err != nil || len(sessions) != 1 || sessions[0].Metadata[beadmeta.TriggerBeadIDMetadataKey] != first.ID {
+		t.Fatalf("expected one deferred create for %s, got %d sessions (err %v)", first.ID, len(sessions), err)
+	}
+	if err := store.Close(first.ID); err != nil {
+		t.Fatal(err)
+	}
+	createRoutedReadyBeadForReplacement(t, store, "lane", "next")
+	release()
+	for i, want := range []int{1, 1, 1, 0, 0} {
+		if got := len(tick()); got != want {
+			t.Fatalf("tick %d after release: got %d starts, want %d", i+1, got, want)
+		}
 	}
 }
 

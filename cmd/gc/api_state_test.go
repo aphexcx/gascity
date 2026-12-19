@@ -1092,6 +1092,60 @@ func TestControllerStateCreateRigInitializesStoreBeforePublishing(t *testing.T) 
 	}
 }
 
+func TestControllerStateRejectedPatchDoesNotLeakIntoRawConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "city.toml")
+	const original = "[workspace]\nname = \"city1\"\n"
+	if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sp := runtime.NewFake()
+	cfg := &config.City{Workspace: config.Workspace{Name: "city1"}}
+	cs := &controllerState{
+		cfg:           cfg,
+		sp:            sp,
+		cityName:      "city1",
+		cityPath:      dir,
+		cityBeadStore: beads.NewMemStore(),
+		editor:        configedit.NewEditor(fsys.OSFS{}, path),
+	}
+
+	// The reload of the last accepted edit is still due when the next PUT arrives.
+	cs.markConfigMutationPending("accepted")
+	err := cs.mutateAndPoke(func() error {
+		patch := config.AgentPatch{Dir: "alpha", Name: "rigbot", Suspended: boolPtr(true)}
+		if err := cs.editor.SetAgentPatch(patch); err != nil {
+			return err
+		}
+		// Run the matching reload at its first opportunity, either here
+		// with the unvalidated patch on disk or after rollback below.
+		if cs.publishMu.TryLock() {
+			cs.publishMu.Unlock()
+			cs.updateFromRuntime(cfg, sp, "accepted")
+		}
+		return nil
+	})
+	if !errors.Is(err, config.ErrPatchTargetNotFound) {
+		t.Fatalf("patch error = %v, want missing target", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != original {
+		t.Fatalf("city.toml after rollback = %q, err = %v", got, err)
+	}
+	if cs.configMutationPending.Load() {
+		cs.updateFromRuntime(cfg, sp, "accepted")
+	}
+	if cs.configMutationPending.Load() {
+		t.Fatal("reload of the accepted revision did not publish")
+	}
+	raw := cs.RawConfig()
+	if raw == nil {
+		t.Fatal("missing raw config after rollback")
+	}
+	if len(raw.Patches.Agents) != 0 {
+		t.Fatalf("rejected PUT still visible in raw config after rollback: %s", raw.Patches.Agents[0].TargetQualifiedName())
+	}
+}
+
 func TestControllerStateMutationRollsBackWhenRefreshFails(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 

@@ -238,6 +238,9 @@ func withWithheldBeadsEnvLocked() (func(), error) {
 // the selected scoped values are projected, and both restorations happen
 // before the lock is released.
 func openNativeStorageWithoutAmbientEnvWithCredentialCommand(ctx context.Context, scopeRoot, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
+	if err := refuseNativeOpenUnderMigrateConsent(); err != nil {
+		return nil, "", err
+	}
 	nativeDoltOpenEnvMu.Lock()
 	defer nativeDoltOpenEnvMu.Unlock()
 
@@ -526,6 +529,9 @@ func openNativeStorage(ctx context.Context, scopeRoot string, env map[string]str
 }
 
 func openNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string, readPrefix bool) (beadslib.Storage, string, error) {
+	if err := refuseNativeOpenUnderMigrateConsent(); err != nil {
+		return nil, "", err
+	}
 	restoreEnv, err := withNativeDoltOpenEnvAndCredentialCommand(env, credentialCommand)
 	if err != nil {
 		return nil, "", err
@@ -871,6 +877,12 @@ func (s *NativeDoltStore) reconnect(ctx context.Context, observedGen uint64) err
 			// migrated the store ahead of the linked library while it was
 			// open. Terminal; the old handle must not take another write.
 			return s.standDownOnSchemaSkew(err)
+		}
+		if nativeSchemaRefusal(err) {
+			// The reopen's own cursor read (or the library's consent gate)
+			// found the store no longer at the library's schema. Terminal for
+			// the same reason: the store behind this handle has changed.
+			return s.standDownOnSchemaRefusal(err)
 		}
 		return err
 	}

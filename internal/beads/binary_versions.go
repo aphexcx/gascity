@@ -9,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/cacheexec"
 	"github.com/gastownhall/gascity/internal/doltversion"
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 // binaryVersionProbeTimeout bounds each `<binary> version` subprocess so a
@@ -54,7 +55,7 @@ func probeBinaryVersion(name string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "version")
 	cacheexec.GuardCachedExecCommand(ctx, cmd)
-	out, err := cmd.CombinedOutput()
+	out, err := processgroup.CombinedOutputCommand(ctx, cmd)
 	if ctx.Err() == context.DeadlineExceeded {
 		return string(out), fmt.Errorf("%s version timed out after %s", name, binaryVersionProbeTimeout)
 	}
