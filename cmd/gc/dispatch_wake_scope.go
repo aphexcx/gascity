@@ -1,7 +1,6 @@
 package main
 
 import (
-	"io"
 	"sort"
 	"strings"
 
@@ -104,14 +103,16 @@ func newWorkflowWakeScope(cityPath, storePath, workQuery string, cfg *config.Cit
 	return workflowWakeScope{owners: owners}
 }
 
-// workflowServeWakeScope loads the city's config and builds the follow loop's
-// wake scope from it. A config that cannot be read scopes nothing, so the loop
-// wakes on every bead event exactly as an unscoped loop does; the trace says
-// which of the two the loop is running.
+// workflowServeWakeScope builds the follow loop's wake scope from the city's
+// config, the same config the drains read (workflowServeCityConfig), so the
+// loop's first drain reuses this load. A config that cannot be read scopes
+// nothing, so the loop wakes on every bead event exactly as an unscoped loop
+// does; the trace says which of the two the loop is running, and the load error
+// itself is traced by workflowServeCityConfig.
 func workflowServeWakeScope(cityPath, storePath, workQuery string) workflowWakeScope {
-	cfg, err := loadCityConfig(cityPath, io.Discard)
-	if err != nil {
-		workflowTracef("serve wake-scope unscoped err=%v", err)
+	cfg := workflowServeCityConfig(cityPath)
+	if cfg == nil {
+		workflowTracef("serve wake-scope unscoped (no config loaded)")
 		return workflowWakeScope{}
 	}
 	scope := newWorkflowWakeScope(cityPath, storePath, workQuery, cfg)

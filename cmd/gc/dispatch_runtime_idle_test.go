@@ -66,15 +66,16 @@ func stubServeFollowLoop(t *testing.T, list func(n int, ep *events.FileRecorder)
 	}
 }
 
-// setServeFollowTimings pins the follow loop's sweep, backoff cap and wake
-// debounce for one test.
-func setServeFollowTimings(t *testing.T, sweep, maxIdle, debounce time.Duration) {
+// setServeFollowTimings pins the follow loop's sweep and backoff cap for one
+// test and turns off wake coalescing, so each relevant event wakes exactly one
+// drain.
+func setServeFollowTimings(t *testing.T, sweep, maxIdle time.Duration) {
 	t.Helper()
 	prevSweep, prevMax, prevDebounce := workflowServeWakeSweepInterval, workflowServeMaxIdleSleep, workflowServeWakeDebounce
 	t.Cleanup(func() {
 		workflowServeWakeSweepInterval, workflowServeMaxIdleSleep, workflowServeWakeDebounce = prevSweep, prevMax, prevDebounce
 	})
-	workflowServeWakeSweepInterval, workflowServeMaxIdleSleep, workflowServeWakeDebounce = sweep, maxIdle, debounce
+	workflowServeWakeSweepInterval, workflowServeMaxIdleSleep, workflowServeWakeDebounce = sweep, maxIdle, 0
 }
 
 // runServeFollowUntilStopped runs the follow loop and fails the test if it is
@@ -122,7 +123,7 @@ func TestWorkflowServeFollowWakesOnlyForItsOwnRigsBeads(t *testing.T) {
 	t.Setenv("GC_WORKFLOW_TRACE", tracePath)
 	// No sweep can fire and no wake coalesces: a second drain happens only
 	// because one event woke the loop, and the trace names that event.
-	setServeFollowTimings(t, time.Hour, time.Hour, 0)
+	setServeFollowTimings(t, time.Hour, time.Hour)
 	stubServeFollowLoop(t, func(n int, ep *events.FileRecorder) []hookBead {
 		if n == 1 {
 			ep.Record(events.Event{Type: events.BeadUpdated, Actor: "worker", Subject: "be-a1b2c"})
@@ -152,7 +153,7 @@ func TestWorkflowServeFollowSweepStillFindsWorkNoEventWoke(t *testing.T) {
 	cityPath := writeWakeScopeCity(t)
 	tracePath := filepath.Join(t.TempDir(), "trace.log")
 	t.Setenv("GC_WORKFLOW_TRACE", tracePath)
-	setServeFollowTimings(t, time.Millisecond, time.Millisecond, 0)
+	setServeFollowTimings(t, time.Millisecond, time.Millisecond)
 	var dispatched []string
 	stubServeFollowLoop(t, func(n int, ep *events.FileRecorder) []hookBead {
 		if n == 1 {
@@ -189,7 +190,7 @@ func TestWorkflowServeFollowTracesAnIdleCycleOnlyWhenVerbose(t *testing.T) {
 			} else {
 				t.Setenv("GC_WORKFLOW_TRACE_VERBOSE", "")
 			}
-			setServeFollowTimings(t, time.Millisecond, time.Millisecond, 0)
+			setServeFollowTimings(t, time.Millisecond, time.Millisecond)
 			stubServeFollowLoop(t, func(n int, _ *events.FileRecorder) []hookBead {
 				if n == 1 {
 					return nil

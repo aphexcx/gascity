@@ -535,6 +535,12 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 			processedThisCycle = true
 		}
 		if processedThisCycle {
+			// This cycle wrote to the ledger the queue is read from. The next
+			// listing must read it again: a snapshot primed before those
+			// writes re-offers the beads it just closed, and each re-offer is
+			// a no-op that counts as progress, so the loop would spin on them
+			// until the snapshot aged out.
+			invalidateControlReadyCache(storePath)
 			// Signal workers to skip their poll sleep: new step beads may be ready.
 			writeDispatchWakeFile(cityPath)
 			continue
@@ -613,6 +619,11 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 			drainResult.pendingAny,
 		)
 		eventWake, err := workflowServeWaitForWake(eventCh, sleepDur, idleSweeps)
+		if eventWake {
+			// A bead in a ledger this loop reads changed. The drain this wake
+			// promises must read that change, not a snapshot primed before it.
+			invalidateControlReadyCache(storePath)
+		}
 		if err != nil {
 			if !eventWake {
 				// Fatal stream error with no relevant event observed: nothing to
