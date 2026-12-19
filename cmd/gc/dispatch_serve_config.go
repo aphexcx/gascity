@@ -28,6 +28,10 @@ import (
 // filesystems keep whole seconds. Two writes inside one such step can leave a
 // stat of the file unchanged, so a file written this close to a load may still
 // change unseen.
+//
+// Left open: FAT keeps modification times in 2 s steps and no change time, so
+// this slack does not cover it. Raising it would keep every city's edits
+// untrusted longer for a filesystem a city does not run on.
 const workflowServeConfigTimestampSlack = time.Second
 
 // workflowServeConfigNow is the clock a load's start is read from.
@@ -252,6 +256,12 @@ func workflowServeCityConfig(cityPath string) *config.City {
 //   - was written or changed within workflowServeConfigTimestampSlack of
 //     loadStart, so a change after this stat could leave the stamp as it is;
 //   - cannot be stat'ed now. That error is returned.
+//
+// Left open: a site binding or packs.lock that is absent when the load starts,
+// is created and read during it, and is removed before this stat has no file
+// both times. The loader does not name either as a source, so nothing shows it
+// was read. That takes a file created and deleted within one load, on a city
+// that has neither. A running city has both.
 func settleServeConfigLoad(files []string, read int, before map[string]*configFileStamp, loadStart time.Time) ([]configFileStamp, error) {
 	settledBy := loadStart.Add(-workflowServeConfigTimestampSlack)
 	stamps := make([]configFileStamp, len(files))
@@ -275,16 +285,21 @@ func settleServeConfigLoad(files []string, read int, before map[string]*configFi
 }
 
 // workflowServeCityFiles lists the files any city's config may come from,
-// whatever the config says: city.toml, the city's pack.toml, packs.lock and the
-// site binding. They are watched whether or not they exist, and a city's first
-// load stats them before it reads anything.
+// whatever the config says: city.toml, the city's pack.toml, packs.lock, the
+// site binding and the user-global implicit-import file. They are watched
+// whether or not they exist, and a city's first load stats them before it
+// reads anything.
 func workflowServeCityFiles(cityPath string) []string {
-	return []string{
+	files := []string{
 		filepath.Join(cityPath, "city.toml"),
 		filepath.Join(cityPath, "pack.toml"),
 		filepath.Join(cityPath, "packs.lock"),
 		config.SiteBindingPath(cityPath),
 	}
+	if implicit := config.ImplicitImportPath(); implicit != "" {
+		files = append(files, implicit)
+	}
+	return files
 }
 
 // workflowServeConfigFiles lists the files a loaded config was composed from.
@@ -300,6 +315,12 @@ func workflowServeCityFiles(cityPath string) []string {
 // config comes from them: it reads the rigs, the beads and Dolt settings, the
 // issue prefixes and the feature flags, all of which city.toml, the site
 // binding or a pack.toml declare.
+//
+// Left open: a rig's own pack.toml is watched at the root the loaded config
+// gives the rig. On a legacy city (no schema-2 pack.toml) whose city.toml names
+// a rig root that its site binding overrides, the load looks for that file at
+// the root city.toml names instead. A schema-2 city cannot name a rig root in
+// city.toml, and a pack.toml declares none of the fields a drain reads.
 func workflowServeConfigFiles(cityPath string, cfg *config.City, sources []string) (files []string, read int) {
 	seen := make(map[string]bool)
 	add := func(path string) {

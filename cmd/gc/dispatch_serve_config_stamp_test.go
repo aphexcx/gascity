@@ -619,3 +619,23 @@ func TestServeConfigRigPathsAreResolvedOnceSoNoCallerWritesTheSharedConfig(t *te
 		t.Errorf("a drain reading beside the wake scope saw rig paths %q, want %q as loaded", read, loaded)
 	}
 }
+
+// The user-global implicit-import file can add imports to any city's config.
+// One that appears after the config loaded is a change, like a pack.toml that
+// appears: the next drain loads the config again.
+//
+// Not parallel: loadCityConfigCalls is process-wide.
+func TestServeConfigIsLoadedAgainWhenTheImplicitImportFileAppears(t *testing.T) {
+	cityPath, _ := writeServeConfigCity(t)
+	forgetServeConfigOnCleanup(t, cityPath)
+	gcHome := os.Getenv("GC_HOME")
+	if gcHome == "" {
+		t.Fatal("the fixture gives the test no GC_HOME to hold an implicit-import file")
+	}
+	loadServeConfigAndKeepIt(t, cityPath)
+
+	writeServeConfigFile(t, filepath.Join(gcHome, "implicit-import.toml"), "schema = 1\n")
+	if loads := serveConfigLoadsDuring(func() { workflowServeCityConfig(cityPath) }); loads != 1 {
+		t.Fatalf("the drain after the implicit-import file appeared loaded %d times, want 1", loads)
+	}
+}
