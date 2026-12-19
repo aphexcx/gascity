@@ -1,0 +1,108 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/sessionlog"
+)
+
+// writeClaudeUsageTranscript writes a claude transcript holding one
+// usage-bearing assistant response per message id, replacing any earlier body.
+func writeClaudeUsageTranscript(t *testing.T, path string, messageIDs ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var body []byte
+	for _, id := range messageIDs {
+		line, err := json.Marshal(map[string]any{
+			"type": "assistant",
+			"uuid": "entry-" + id,
+			"message": map[string]any{
+				"id":    id,
+				"role":  "assistant",
+				"model": "claude-opus-4-7",
+				"usage": map[string]any{"input_tokens": 100, "output_tokens": 10},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body = append(append(body, line...), '\n')
+	}
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestEmitDueComputeFactsLiveSweepDoesNotPinPreviousConversation drives the real
+// live lane (its per-conversation memo included) across a restart into a fresh
+// conversation. gc stamps the new session_key before the provider writes that
+// conversation's transcript; a live tick in that gap must not memoize the
+// workdir's newest transcript — the conversation just left — because the memo
+// keeps the path for the whole awake epoch and re-sweeps it against the cursor
+// the prompt-op seam advances in the new transcript. Pinned, the lane re-wrote
+// the previous conversation's requests on every pass and never billed the new
+// conversation.
+func TestEmitDueComputeFactsLiveSweepDoesNotPinPreviousConversation(t *testing.T) {
+	root := t.TempDir()
+	workDir := t.TempDir()
+	slugDir := filepath.Join(root, sessionlog.ProjectSlug(workDir))
+	const previousKey = "11111111-1111-4111-8111-111111111111"
+	const currentKey = "22222222-2222-4222-8222-222222222222"
+	previous := filepath.Join(slugDir, previousKey+".jsonl")
+	current := filepath.Join(slugDir, currentKey+".jsonl")
+
+	// The previous conversation is fully billed: its last request is the cursor.
+	writeClaudeUsageTranscript(t, previous, "msg-a1", "msg-a2", "msg-a3")
+	meta := map[string]string{
+		"state":                                  "active",
+		"session_name":                           "claude-live-1",
+		"awake_started_at":                       liveSweepStart().Format(time.RFC3339),
+		"work_dir":                               workDir,
+		"provider":                               "claude",
+		"builtin_ancestor":                       "claude",
+		"session_key":                            currentKey,
+		"molecule_id":                            "run-C",
+		session.MetadataKeyInvocationUsageCursor: "msg-a3",
+	}
+	h := newLiveSweepHarness(t, root, meta)
+
+	// Tick 1: the new conversation's transcript is not written yet.
+	h.tick()
+	if memo := h.memo(); memo.path != "" {
+		t.Fatalf("live lane memoized %q before the session's own transcript existed; want no path until %s is written", memo.path, current)
+	}
+	if got := rawSinkModelFactCount(t, h.sinkPath); got != 0 {
+		t.Fatalf("tick 1 wrote %d model rows, want 0", got)
+	}
+
+	// The new conversation's first response lands; the next pass bills it.
+	writeClaudeUsageTranscript(t, current, "msg-b1")
+	h.expireSweepThrottle()
+	h.tick()
+	if memo := h.memo(); memo.path != current {
+		t.Fatalf("memoized path = %q, want the session's keyed transcript %q", memo.path, current)
+	}
+	if got := rawSinkModelFactCount(t, h.sinkPath); got != 1 {
+		t.Fatalf("tick 2 model rows = %d, want 1 (msg-b1)", got)
+	}
+
+	// A prompt op records the next response and moves the shared cursor (the
+	// seam's write, stood in for here). The live pass that follows must find
+	// that cursor in its own file and write nothing.
+	writeClaudeUsageTranscript(t, current, "msg-b1", "msg-b2")
+	if err := h.store.SetMetadata(h.beadID, session.MetadataKeyInvocationUsageCursor, "msg-b2"); err != nil {
+		t.Fatal(err)
+	}
+	h.expireSweepThrottle()
+	h.tick()
+	if got := rawSinkModelFactCount(t, h.sinkPath); got != 1 {
+		t.Fatalf("tick 3 model rows = %d, want 1: a live pass after the seam advanced the cursor must not re-write any request", got)
+	}
+}
