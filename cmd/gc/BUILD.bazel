@@ -654,6 +654,7 @@ go_library(
         "@com_github_spf13_pflag//:pflag",
         "@in_gopkg_yaml_v3//:yaml_v3",
         "@org_golang_x_mod//semver",
+        "@org_golang_x_sync//singleflight",
         "@org_golang_x_term//:term",
     ] + select({
         "@rules_go//go/platform:aix": [

@@ -2070,7 +2070,8 @@ func bdRuntimeEnvForRigWithErrorRecoveryContext(ctx context.Context, cityPath st
 func (opts bdEnvOptions) rigEnv(ctx context.Context, cityPath string, cfg *config.City, rigPath string) (map[string]string, error) {
 	cached, stamp, ok := cachedProxiedScopeRuntimeEnv(cityPath, rigPath)
 	if ok {
-		return cached, nil
+		// A rig inherits the city's executable, including PATH changes.
+		return cached, opts.applyWorkspacePinnedBdBinary(cached, cityPath)
 	}
 	env, cityErr := opts.cityEnv(ctx, cityPath)
 	// The city projection carries the shared-server opt-out when the CITY is
@@ -2223,7 +2224,9 @@ func bdRuntimeEnvWithErrorRecoveryContext(ctx context.Context, cityPath string, 
 func (opts bdEnvOptions) cityEnv(ctx context.Context, cityPath string) (map[string]string, error) {
 	cached, stamp, ok := cachedProxiedScopeRuntimeEnv(cityPath, cityPath)
 	if ok {
-		return cached, nil
+		// Installing bd earlier on the workspace PATH leaves every file in
+		// the projection stamp unchanged. Refresh the pin on our private copy.
+		return cached, opts.applyWorkspacePinnedBdBinary(cached, cityPath)
 	}
 	env := cityRuntimeEnvMapForCity(cityPath)
 	if err := opts.applyWorkspacePinnedBdBinary(env, cityPath); err != nil {
