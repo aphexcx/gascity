@@ -36,11 +36,13 @@ func collectReceipts(tm *Tmux) func() []runtime.NudgeReceipt {
 	}
 }
 
+var busyComposerHints = []string{
+	"\x1b[38;5;246m❯\u00a0\x1b[7m\x1b[39mP\x1b[0;2mress up to edit queued messages\x1b[0m",
+	"❯ \x1b[7mT\x1b[0;2mry a different task\x1b[0m",
+}
+
 func TestNudgeDeliveryBusyComposerHint(t *testing.T) {
-	for _, hint := range []string{
-		"\x1b[38;5;246m❯\u00a0\x1b[7m\x1b[39mP\x1b[0;2mress up to edit queued messages\x1b[0m",
-		"❯ \x1b[7mT\x1b[0;2mry a different task\x1b[0m",
-	} {
+	for _, hint := range busyComposerHints {
 		t.Run(runtime.NudgePayloadDigest(hint)[:8], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				tm, pane := newRecoveryPane(t)
@@ -476,7 +478,7 @@ func TestNudgeDeliveryRetriesPreservedDraftWithoutRepaste(t *testing.T) {
 						if busy {
 							pane = "esc to interrupt\n" + pane
 						}
-						return pane, nil
+						return captureAtPrompt(args, pane), nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_id}"):
 						return "%0", nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
@@ -547,7 +549,7 @@ func TestStartupNudgeRetriesComposerRead(t *testing.T) {
 				if p.busy {
 					pane = "• Working (0s • esc to interrupt)\n" + pane
 				}
-				return pane, nil
+				return captureAtPrompt(args, pane), nil
 			}
 			return out, err
 		}}

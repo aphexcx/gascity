@@ -587,15 +587,18 @@ func TestPaneShowsDrainedComposerRejectsMergedClaudeDraft(t *testing.T) {
 
 // Claude Code draws its placeholder dim, and a capture taken with escapes
 // (capture-pane -e) is how gc tells it from a draft. Captured from Claude Code
-// 2.1.288 at startup, then after typing. The input box is read through
-// runtime.ComposerInputText, as captureInputLines reads it.
+// 2.1.288 at startup, then after typing.
 func TestClaudeInputIgnoresDimPlaceholder(t *testing.T) {
 	placeholder := "\x1b[39m❯ \x1b[2mTry \"write a test for <filepath>\"\x1b[0m"
 	typed := "\x1b[39m❯ hello world typed"
 	rule := "\x1b[38;5;244m" + strings.Repeat("─", 80) + "\x1b[39m"
 
 	read := func(lines ...string) (claudeInput, bool) {
-		return readClaudeInput(strings.Split(runtime.ComposerInputText(strings.Join(lines, "\n")), "\n"))
+		in, found, err := paneAtPrompt(strings.Join(lines, "\n")).readInput("%0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in, found
 	}
 	in, ok := read(rule, placeholder, rule)
 	if !ok || !in.empty() {
@@ -608,9 +611,9 @@ func TestClaudeInputIgnoresDimPlaceholder(t *testing.T) {
 
 	for raw, want := range map[string]string{
 		"\x1b[38;5;2mgreen":                          "green", // color 2 is not the dim attribute
-		"\x1b[2;38;5;246mdim\x1b[22mnormal":          "normal",
+		"\x1b[2;38;5;246mdim\x1b[22mnormal":          "dimnormal",
 		"a\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\b": "alinkb", // OSC 8 hyperlink
-		"\x1b[2mdim\x1b[mback":                       "back",
+		"\x1b[2mdim\x1b[mback":                       "dimback",
 	} {
 		if got := runtime.ComposerInputText(raw); got != want {
 			t.Errorf("ComposerInputText(%q) = %q, want %q", raw, got, want)
