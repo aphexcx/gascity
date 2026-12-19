@@ -5642,7 +5642,8 @@ if [ -f %q ]; then
 fi
 count=$((count + 1))
 printf '%%s\n' "$count" > %q
-if [ "$1" = "list" ]; then
+# A server-mode scope's ping is bd's strict read, which bd takes ahead of the verb.
+if [ "$1" = "--readonly" ] && [ "$2" = "list" ]; then
   if [ "$count" -eq 1 ]; then
     echo '{"error":"failed to open database: dolt circuit breaker is open: server appears down, failing fast (cooldown 5s)"}' >&2
     exit 1
@@ -5671,7 +5672,7 @@ exit 2
 	if err != nil {
 		t.Fatalf("read bd calls: %v", err)
 	}
-	if got := strings.Count(string(calls), "list --json --limit 0"); got < 2 {
+	if got := strings.Count(string(calls), "--readonly list --json --limit 0"); got < 2 {
 		t.Fatalf("bd ping call count = %d, want at least 2; calls:\n%s", got, string(calls))
 	}
 	ops, err := os.ReadFile(opsFile)

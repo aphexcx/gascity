@@ -23,8 +23,10 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/cacheexec"
 	"github.com/gastownhall/gascity/internal/federation"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/telemetry"
 )
@@ -2629,21 +2631,73 @@ func isBdAmbiguousWriteError(err error) bool {
 		strings.Contains(msg, "deadline exceeded")
 }
 
-// Ping verifies the bd binary is accessible by running a no-op command.
+// Ping verifies bd can reach the store, with a probe that changes nothing.
 //
-// It runs under bd's strict --readonly, the one mode in which bd changes
-// nothing: a bd 1.3.2 or later runs its upgrade maintenance (version tracking,
-// and auto-migration on a version bump, which opens a writable store) for
-// every other command, classified reads included, so a plain `bd list` from a
-// newly installed bd 1.4 could migrate a store's clone-local lane without
-// consent. A diagnostic read (gc doctor's beads-store row, which is often the
-// first database command on a host) must leave the store as it found it.
+// A bd 1.3.2 or later runs its upgrade maintenance (version tracking, and
+// auto-migration on a version bump, which opens a writable store) for every
+// command that is neither strict --readonly nor an explicit preview,
+// classified reads included, so a plain `bd list` from a newly installed bd
+// 1.4 could migrate a store's clone-local lane without consent. A diagnostic
+// read (gc doctor's beads-store row, which is often the first database command
+// on a host) must leave the store as it found it; pingArgs picks the probe
+// that does on the scope's topology.
 func (s *BdStore) Ping() error {
-	_, err := s.runner(s.dir, "bd", "--readonly", "list", "--json", "--limit", "0")
+	args, err := s.pingArgs()
 	if err != nil {
 		return fmt.Errorf("bd store ping: %w", err)
 	}
+	if _, err := s.runner(s.dir, "bd", args...); err != nil {
+		return fmt.Errorf("bd store ping: %w", err)
+	}
 	return nil
+}
+
+// pingArgs picks Ping's probe by the topology the scope's metadata.json
+// records.
+//
+// Everywhere but proxied-server it is bd's strict --readonly read, the one
+// mode in which bd runs no maintenance and opens the store read-only.
+//
+// A proxied-server store refuses strict --readonly by design
+// (proxy.readonly.unsupported: its provider has no read-only posture), and
+// any other command there opens a provider that applies a pending clone-local
+// migration and records the bd version in the store. An explicit preview
+// (--dry-run, --inspect) is the exception bd makes: its provider only
+// attaches to the existing database, and neither the version file nor the
+// version markers are written. `bd duplicates --dry-run` is that preview: the
+// proxied front door honors it in every bd with the mode, and the command
+// only reads, preview or not (it merges nothing without --auto-merge).
+func (s *BdStore) pingArgs() ([]string, error) {
+	proxied, err := s.persistsProxiedServerMode()
+	if err != nil {
+		return nil, err
+	}
+	if proxied {
+		return []string{"duplicates", "--dry-run", "--json"}, nil
+	}
+	return []string{"--readonly", "list", "--json", "--limit", "0"}, nil
+}
+
+// persistsProxiedServerMode reports whether the scope's metadata.json selects
+// beads' proxied-server path, read as the store factory reads it
+// (persistedDoltModeRefusal): metadata.json is the authority bd writes.
+func (s *BdStore) persistsProxiedServerMode() (bool, error) {
+	if s.dir == "" {
+		return false, nil
+	}
+	metadataPath := filepath.Join(s.dir, ".beads", "metadata.json")
+	mode, ok, err := contract.ReadDoltMode(fsys.OSFS{}, metadataPath)
+	if err != nil {
+		return false, fmt.Errorf("reading the scope's dolt_mode: %w", err)
+	}
+	if !ok {
+		return false, nil
+	}
+	backend, _, err := contract.ReadMetadataBackend(fsys.OSFS{}, metadataPath)
+	if err != nil {
+		return false, fmt.Errorf("reading the scope's backend: %w", err)
+	}
+	return contract.IsProxiedDoltMode(backend, mode), nil
 }
 
 // CloseAll closes multiple beads in batch and sets metadata on each.

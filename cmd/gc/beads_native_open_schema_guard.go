@@ -44,12 +44,23 @@ func admitNativeSchemaWith(ctx context.Context, read func(ctx context.Context, s
 // non-empty command either yields an identity or fails the open, so such an
 // open always sets the library's Gateway config, under which its schema init
 // never runs (beads internal/storage/dolt/gateway_credential.go, store.go).
+// That holds only for the command the open hands the library, which is why
+// both opens below pass nativeOpenCredentialCommand(env) explicitly.
 func nativeOpenIsGateway(cityPath, scopeRoot string, env map[string]string) bool {
-	if strings.TrimSpace(env["BEADS_DOLT_CREDENTIAL_COMMAND"]) == "" {
+	if nativeOpenCredentialCommand(env) == "" {
 		return false
 	}
 	target, ok, err := canonicalScopeDoltTarget(cityPath, scopeRoot)
 	return err == nil && ok && target.External && !strings.EqualFold(strings.TrimSpace(target.DoltMode), "proxied-server")
+}
+
+// nativeOpenCredentialCommand is the credential command the projected env
+// selected for a native open (GC_DOLT_CRED_CMD first; bd_env.go). Admission
+// decides on this value and the open projects this same value for the linked
+// library, under the native open's env lock: the scoped projection leaves the
+// key alone, so the library would otherwise run an ambient command or none.
+func nativeOpenCredentialCommand(env map[string]string) string {
+	return strings.TrimSpace(env["BEADS_DOLT_CREDENTIAL_COMMAND"])
 }
 
 // preflightNativeOpenIsGatewayReader is the preflight's NativeOpenIsGateway
@@ -78,7 +89,7 @@ func openNativeDoltStoreAtLibrarySchema(ctx context.Context, cityPath, scopeRoot
 	if err != nil {
 		return nil, err
 	}
-	store, err := beads.OpenNativeDoltStoreAt(ctx, scopeRoot, env, opts...)
+	store, err := beads.OpenNativeDoltStoreAtWithCredentialCommand(ctx, scopeRoot, env, nativeOpenCredentialCommand(env), opts...)
 	if err != nil || !verify {
 		return store, err
 	}
@@ -102,7 +113,7 @@ func openNativeStorageAtLibrarySchema(ctx context.Context, cityPath, scopeRoot s
 	if err != nil {
 		return nil, err
 	}
-	storage, err := beads.OpenNativeStorage(ctx, scopeRoot, env)
+	storage, err := beads.OpenNativeStorageWithCredentialCommand(ctx, scopeRoot, env, nativeOpenCredentialCommand(env))
 	if err != nil || !verify {
 		return storage, err
 	}
