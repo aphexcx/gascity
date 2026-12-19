@@ -3,17 +3,25 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
 	"github.com/gastownhall/gascity/internal/session"
@@ -1506,5 +1514,628 @@ func TestWorkerObserveNudgeTargetRoutesLiveLegacyACPProcessAfterConfigSwitchToTm
 	}
 	if got := defaultSP.CountCalls("Nudge", sessName); got != 0 {
 		t.Fatalf("defaultSP Nudge calls = %d, want 0", got)
+	}
+}
+
+type localProbeCountingProvider struct {
+	runtime.Provider
+	isRunning       atomic.Int64
+	processAlive    atomic.Int64
+	observeLiveness atomic.Int64
+	getMeta         atomic.Int64
+	isAttached      atomic.Int64
+	getLastActivity atomic.Int64
+}
+
+func (p *localProbeCountingProvider) totalLocalProbes() int64 {
+	return p.isRunning.Load() +
+		p.processAlive.Load() +
+		p.observeLiveness.Load() +
+		p.getMeta.Load() +
+		p.isAttached.Load() +
+		p.getLastActivity.Load()
+}
+
+func (p *localProbeCountingProvider) IsRunning(name string) bool {
+	p.isRunning.Add(1)
+	return p.Provider.IsRunning(name)
+}
+
+func (p *localProbeCountingProvider) ProcessAlive(name string, processNames []string) bool {
+	p.processAlive.Add(1)
+	return p.Provider.ProcessAlive(name, processNames)
+}
+
+func (p *localProbeCountingProvider) ObserveLiveness(name string, processNames []string) runtime.Liveness {
+	p.observeLiveness.Add(1)
+	return runtime.ObserveLiveness(p.Provider, name, processNames)
+}
+
+func (p *localProbeCountingProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	p.observeLiveness.Add(1)
+	return runtime.ObserveLivenessWithError(p.Provider, name, processNames)
+}
+
+func (p *localProbeCountingProvider) GetMeta(name, key string) (string, error) {
+	p.getMeta.Add(1)
+	return p.Provider.GetMeta(name, key)
+}
+
+func (p *localProbeCountingProvider) IsAttached(name string) bool {
+	p.isAttached.Add(1)
+	return p.Provider.IsAttached(name)
+}
+
+func (p *localProbeCountingProvider) GetLastActivity(name string) (time.Time, error) {
+	p.getLastActivity.Add(1)
+	return p.Provider.GetLastActivity(name)
+}
+
+// installInMemoryControllerRuntimeLiveness wires sendControllerRuntimeLivenessCommand
+// to handleControllerConn over in-memory net.Pipe connections so tests exercise
+// the full controller socket framing and runtime-liveness handler without
+// opening host Unix sockets.
+func installInMemoryControllerRuntimeLiveness(t *testing.T, cityDir string, sp runtime.Provider) (stop func()) {
+	t.Helper()
+	livenessServer := newControllerRuntimeLivenessServer(func() runtime.Provider { return sp })
+	var stopped atomic.Bool
+	orig := sendControllerRuntimeLivenessCommand
+	sendControllerRuntimeLivenessCommand = func(cityPath, cmd string, _ time.Duration, _ time.Duration, readTimeout time.Duration) ([]byte, error) {
+		if cityPath != cityDir || stopped.Load() {
+			return nil, controllerCommandError{unavailable: true, err: os.ErrNotExist}
+		}
+		server, client := net.Pipe()
+		go handleControllerConn(
+			server,
+			cityDir,
+			controllerHostingSupervisor,
+			func() {},
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			withControllerLivenessServer(livenessServer),
+		)
+		defer client.Close() //nolint:errcheck
+		if readTimeout > 0 {
+			_ = client.SetDeadline(time.Now().Add(readTimeout))
+		}
+		if _, err := client.Write([]byte(cmd + "\n")); err != nil {
+			return nil, err
+		}
+		resp, err := io.ReadAll(client)
+		if err != nil {
+			return nil, err
+		}
+		return bytes.TrimSpace(resp), nil
+	}
+	t.Cleanup(func() {
+		stopped.Store(true)
+		sendControllerRuntimeLivenessCommand = orig
+	})
+	return func() {
+		stopped.Store(true)
+	}
+}
+
+// TestCmdNudgePollUsesControllerRuntimeSnapshotZeroLocalProbes verifies that
+// when the city's controller socket answers runtime-liveness queries, idle
+// nudge poll ticks perform zero direct local runtime probes (tmux/ps execs).
+func TestCmdNudgePollUsesControllerRuntimeSnapshotZeroLocalProbes(t *testing.T) {
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_SESSION", "fake")
+
+	cityDir := t.TempDir()
+	writeNamedSessionCityTOML(t, cityDir)
+	t.Setenv("GC_CITY", cityDir)
+
+	baseStore, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	created, err := baseStore.Create(beads.Bead{
+		Title:  "Session: worker",
+		Type:   session.BeadType,
+		Status: "open",
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"session_name": "worker-session",
+			"agent_name":   "worker",
+			"template":     "worker",
+			"state":        string(session.StateActive),
+		},
+	})
+	if err != nil {
+		t.Fatalf("store.Create session: %v", err)
+	}
+
+	controllerFake := runtime.NewFake()
+	if err := controllerFake.Start(context.Background(), "worker-session", runtime.Config{}); err != nil {
+		t.Fatalf("controllerFake.Start: %v", err)
+	}
+	_ = controllerFake.SetMeta("worker-session", "GC_SESSION_ID", created.ID)
+	controllerSpy := &localProbeCountingProvider{Provider: controllerFake}
+
+	stopController := installInMemoryControllerRuntimeLiveness(t, cityDir, controllerSpy)
+	defer stopController()
+
+	fake := runtime.NewFake()
+	if err := fake.Start(context.Background(), "worker-session", runtime.Config{}); err != nil {
+		t.Fatalf("fake.Start: %v", err)
+	}
+	_ = fake.SetMeta("worker-session", "GC_SESSION_ID", created.ID)
+	countingSP := &localProbeCountingProvider{Provider: fake}
+
+	origBuild := buildSessionProviderByName
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return countingSP, nil
+	}
+	defer func() { buildSessionProviderByName = origBuild }()
+
+	const wantObserves = 5
+	observeCalls := 0
+	origObserve := nudgeObserveTarget
+	nudgeObserveTarget = func(target nudgeTarget, store beads.Store, provider runtime.Provider) (worker.LiveObservation, error) {
+		observeCalls++
+		if observeCalls > wantObserves {
+			_ = controllerFake.Stop("worker-session")
+			_ = fake.Stop("worker-session")
+		}
+		return origObserve(target, store, provider)
+	}
+	defer func() { nudgeObserveTarget = origObserve }()
+
+	var stdout, stderr bytes.Buffer
+	code := cmdNudgePoll([]string{created.ID}, "worker-session", time.Millisecond, 0, true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("cmdNudgePoll = %d, want 0; stderr=%s", code, stderr.String())
+	}
+
+	controllerObserves := controllerSpy.observeLiveness.Load()
+	t.Logf("MEASURE poller_runtime_probes: observe_calls=%d controller_observes=%d local_probes=%d (is_running=%d process_alive=%d observe=%d get_meta=%d is_attached=%d last_activity=%d)",
+		observeCalls, controllerObserves, countingSP.totalLocalProbes(),
+		countingSP.isRunning.Load(), countingSP.processAlive.Load(), countingSP.observeLiveness.Load(),
+		countingSP.getMeta.Load(), countingSP.isAttached.Load(), countingSP.getLastActivity.Load())
+
+	if controllerObserves < wantObserves {
+		t.Fatalf("controller runtime-liveness observations = %d, want >= %d", controllerObserves, wantObserves)
+	}
+	if got := countingSP.totalLocalProbes(); got != 0 {
+		t.Fatalf("local runtime probe calls = %d, want 0 when controller snapshot answers", got)
+	}
+}
+
+// TestCmdNudgePollFreeOSIntervalNotAggressive ensures debug.FreeOSMemory is
+// not run on an aggressive 30-second cadence that drives minor page-fault churn.
+func TestCmdNudgePollFreeOSIntervalNotAggressive(t *testing.T) {
+	if nudgePollFreeOSInterval < 10*time.Minute {
+		t.Fatalf("nudgePollFreeOSInterval = %v, want >= 10m", nudgePollFreeOSInterval)
+	}
+}
+
+// TestNudgePollQueueStatusSkipsHoldsJSON verifies that idle queue status checks
+// read only state.json and do not read or unmarshal holds.json.
+func TestNudgePollQueueStatusSkipsHoldsJSON(t *testing.T) {
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	t.Setenv("GC_BEADS", "file")
+	cityDir := t.TempDir()
+	now := time.Now().UTC()
+	item := newQueuedNudgeWithOptions("worker", "hello", "session", now.Add(-time.Minute), queuedNudgeOptions{
+		ID:        "n-queue-only",
+		SessionID: "sess-1",
+	})
+	if err := enqueueQueuedNudge(cityDir, item); err != nil {
+		t.Fatalf("enqueueQueuedNudge: %v", err)
+	}
+
+	// Plant a corrupt holds.json beside valid state.json. Reading holds.json
+	// would fail unmarshaling and cause nudgePollQueueStatus to miss the due item.
+	holdsPath := citylayout.RuntimePath(cityDir, "nudges", "holds.json")
+	if err := os.WriteFile(holdsPath, []byte("{corrupt holds payload"), 0o600); err != nil {
+		t.Fatalf("WriteFile(holds.json): %v", err)
+	}
+
+	target := nudgeTarget{
+		cityPath:  cityDir,
+		agent:     config.Agent{Name: "worker"},
+		sessionID: "sess-1",
+	}
+	hasDue, _ := nudgePollQueueStatus(target, now)
+	if !hasDue {
+		t.Fatal("nudgePollQueueStatus returned hasDue=false when holds.json is corrupt; expected queue-only read of state.json")
+	}
+	if !nudgePollTargetHasDueWork(target, now) {
+		t.Fatal("nudgePollTargetHasDueWork returned false when holds.json is corrupt; expected queue-only read of state.json")
+	}
+	pending, inFlight, dead, err := listQueuedNudgesForTargetSnapshot(cityDir, target, now)
+	if err != nil {
+		t.Fatalf("listQueuedNudgesForTargetSnapshot failed when holds.json is corrupt: %v", err)
+	}
+	if len(pending) != 1 || len(inFlight) != 0 || len(dead) != 0 {
+		t.Fatalf("listQueuedNudgesForTargetSnapshot = (pending=%d, inFlight=%d, dead=%d), want (1, 0, 0)", len(pending), len(inFlight), len(dead))
+	}
+}
+
+// TestNudgePollerLifecycleNoPIDLockAccumulation verifies that repeated poller
+// lease lifecycles do not accumulate per-key .pid.lock files, that stale
+// legacy .pid/.pid.lock files are pruned, and that live poller locks remain
+// exclusive.
+func TestNudgePollerLifecycleNoPIDLockAccumulation(t *testing.T) {
+	cityDir := t.TempDir()
+	pollersDir := citylayout.RuntimePath(cityDir, "nudges", "pollers")
+
+	// Run 20 distinct poller lifecycles (acquire + release).
+	for i := 0; i < 20; i++ {
+		sess := fmt.Sprintf("sess-worker-%d", i)
+		agent := fmt.Sprintf("agent-%d", i)
+		release, err := acquireNudgePollerLease(cityDir, sess, agent)
+		if err != nil {
+			t.Fatalf("acquireNudgePollerLease(%d): %v", i, err)
+		}
+		release()
+	}
+
+	// Seed 5 stale dead .pid + legacy .pid.lock pairs.
+	stale := deadPID(t)
+	for i := 0; i < 5; i++ {
+		pidPath := nudgePollerPIDPath(cityDir, fmt.Sprintf("stale-sess-%d", i), fmt.Sprintf("stale-agent-%d", i))
+		if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", stale)), 0o644); err != nil {
+			t.Fatalf("WriteFile(stale pid %d): %v", i, err)
+		}
+		if err := os.WriteFile(pidPath+".lock", nil, 0o600); err != nil {
+			t.Fatalf("WriteFile(stale lock %d): %v", i, err)
+		}
+	}
+
+	// Also seed a live poller and verify mutual exclusion + preservation.
+	liveProc := startPollerLikeProcess(t, cityDir, "live-agent")
+	livePIDPath := nudgePollerPIDPath(cityDir, "sess-worker", "live-agent")
+	if err := writeNudgePollerPID(livePIDPath, liveProc.Process.Pid); err != nil {
+		t.Fatalf("writeNudgePollerPID(live): %v", err)
+	}
+	if _, err := acquireNudgePollerLease(cityDir, "sess-worker", "live-agent"); !errors.Is(err, errNudgePollerRunning) {
+		t.Fatalf("second acquireNudgePollerLease for live poller = %v, want errNudgePollerRunning", err)
+	}
+
+	if err := reapStaleNudgePollers(cityDir); err != nil {
+		t.Fatalf("reapStaleNudgePollers: %v", err)
+	}
+
+	// Live poller PID must survive reaping.
+	if _, err := os.Stat(livePIDPath); err != nil {
+		t.Fatalf("live poller pid file missing after reap: %v", err)
+	}
+
+	entries, err := os.ReadDir(pollersDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", pollersDir, err)
+	}
+	var pidLockFiles []string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".pid.lock") {
+			pidLockFiles = append(pidLockFiles, entry.Name())
+		}
+	}
+	t.Logf("MEASURE pollers_dir: total_entries=%d pid_lock_files=%d", len(entries), len(pidLockFiles))
+	if len(pidLockFiles) != 0 {
+		t.Fatalf("accumulated %d per-key .pid.lock files (want 0): %v", len(pidLockFiles), pidLockFiles)
+	}
+}
+
+// BenchmarkNudgePollQueueStatusWith908KiBHolds measures per-tick queue status
+// polling against a realistic ~91 KiB state.json paired with a ~908 KiB holds.json.
+func BenchmarkNudgePollQueueStatusWith908KiBHolds(b *testing.B) {
+	cityDir := b.TempDir()
+	now := time.Now().UTC()
+
+	// Build a ~91 KiB state.json with pending items for other agents.
+	state := nudgequeue.State{}
+	msgPad := strings.Repeat("x", 600)
+	for i := 0; i < 100; i++ {
+		state.Pending = append(state.Pending, nudgequeue.Item{
+			ID:           fmt.Sprintf("n-%03d", i),
+			Agent:        fmt.Sprintf("other-agent-%03d", i),
+			Source:       "session",
+			Message:      msgPad,
+			CreatedAt:    now.Add(-time.Minute),
+			DeliverAfter: now.Add(time.Hour),
+			ExpiresAt:    now.Add(24 * time.Hour),
+		})
+	}
+	statePath := nudgequeue.StatePath(cityDir)
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+		b.Fatalf("MkdirAll: %v", err)
+	}
+	stateBytes, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		b.Fatalf("Marshal(state): %v", err)
+	}
+	if err := os.WriteFile(statePath, stateBytes, 0o644); err != nil {
+		b.Fatalf("WriteFile(state): %v", err)
+	}
+
+	// Build a ~908 KiB holds.json matching observed busy-host file size.
+	type benchHoldEntry struct {
+		SessionID   string    `json:"session_id"`
+		Source      string    `json:"source"`
+		Key         string    `json:"key"`
+		Message     string    `json:"message"`
+		DeliveredAt time.Time `json:"delivered_at"`
+	}
+	holdsPayload := struct {
+		Deliveries []benchHoldEntry `json:"deliveries"`
+	}{}
+	holdMsg := strings.Repeat("h", 400)
+	for i := 0; i < 1650; i++ {
+		holdsPayload.Deliveries = append(holdsPayload.Deliveries, benchHoldEntry{
+			SessionID:   fmt.Sprintf("sess-%04d", i),
+			Source:      "session",
+			Key:         fmt.Sprintf("key-%04d", i),
+			Message:     holdMsg,
+			DeliveredAt: now.Add(-time.Minute),
+		})
+	}
+	holdsBytes, err := json.Marshal(holdsPayload)
+	if err != nil {
+		b.Fatalf("Marshal(holds): %v", err)
+	}
+	holdsPath := citylayout.RuntimePath(cityDir, "nudges", "holds.json")
+	if err := os.WriteFile(holdsPath, holdsBytes, 0o600); err != nil {
+		b.Fatalf("WriteFile(holds): %v", err)
+	}
+
+	target := nudgeTarget{
+		cityPath:  cityDir,
+		agent:     config.Agent{Name: "idle-worker"},
+		sessionID: "sess-idle",
+	}
+
+	b.ReportMetric(float64(len(stateBytes)), "state_bytes")
+	b.ReportMetric(float64(len(holdsBytes)), "holds_bytes")
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		hasDue, _ := nudgePollQueueStatus(target, now)
+		if hasDue {
+			b.Fatal("expected idle target to have no due work")
+		}
+	}
+}
+
+// TestMaybeFreeNudgePollOSMemoryGatesOnIntervalAndReleasableHeap verifies that
+// debug.FreeOSMemory only runs once per nudgePollFreeOSInterval and only when
+// unreleased idle heap exceeds nudgePollFreeOSMinReleasableBytes.
+func TestMaybeFreeNudgePollOSMemoryGatesOnIntervalAndReleasableHeap(t *testing.T) {
+	origRead := nudgePollReadMemStats
+	origFree := nudgePollFreeOSMemory
+	defer func() {
+		nudgePollReadMemStats = origRead
+		nudgePollFreeOSMemory = origFree
+	}()
+
+	var heapIdle, heapReleased uint64
+	var readCalls, freeCalls int
+	nudgePollReadMemStats = func(ms *goruntime.MemStats) {
+		readCalls++
+		ms.HeapIdle = heapIdle
+		ms.HeapReleased = heapReleased
+	}
+	nudgePollFreeOSMemory = func() {
+		freeCalls++
+	}
+
+	t0 := time.Date(2026, 12, 19, 6, 0, 0, 0, time.UTC)
+	last := t0
+
+	// Before interval elapses: neither MemStats nor FreeOSMemory runs.
+	heapIdle = 200 << 20
+	heapReleased = 0
+	maybeFreeNudgePollOSMemory(t0.Add(nudgePollFreeOSInterval-time.Second), &last)
+	if readCalls != 0 || freeCalls != 0 {
+		t.Fatalf("before interval: readCalls=%d freeCalls=%d, want 0/0", readCalls, freeCalls)
+	}
+
+	// After interval with releasable heap <= 64 MiB: reads MemStats once, skips FreeOSMemory.
+	heapIdle = 64 << 20
+	heapReleased = 0
+	t1 := t0.Add(nudgePollFreeOSInterval)
+	maybeFreeNudgePollOSMemory(t1, &last)
+	if readCalls != 1 || freeCalls != 0 {
+		t.Fatalf("at 64 MiB boundary: readCalls=%d freeCalls=%d, want 1/0", readCalls, freeCalls)
+	}
+	if !last.Equal(t1) {
+		t.Fatalf("lastFreeOS = %v, want %v", last, t1)
+	}
+
+	// After another interval with releasable heap > 64 MiB: invokes FreeOSMemory.
+	heapIdle = 96 << 20
+	heapReleased = 16 << 20
+	t2 := t1.Add(nudgePollFreeOSInterval)
+	maybeFreeNudgePollOSMemory(t2, &last)
+	if readCalls != 2 || freeCalls != 1 {
+		t.Fatalf("above 64 MiB threshold: readCalls=%d freeCalls=%d, want 2/1", readCalls, freeCalls)
+	}
+}
+
+type paneIdentitySpyProvider struct {
+	*runtime.Fake
+	paneID      atomic.Value // string
+	getMetaHits atomic.Int64
+	isRunHits   atomic.Int64
+}
+
+func (p *paneIdentitySpyProvider) SessionPaneIdentity(name string) (string, bool) {
+	if !p.Fake.IsRunning(name) {
+		return "", false
+	}
+	v, _ := p.paneID.Load().(string)
+	return v, true
+}
+
+func (p *paneIdentitySpyProvider) IsRunning(name string) bool {
+	p.isRunHits.Add(1)
+	return p.Fake.IsRunning(name)
+}
+
+func (p *paneIdentitySpyProvider) GetMeta(name, key string) (string, error) {
+	p.getMetaHits.Add(1)
+	return p.Fake.GetMeta(name, key)
+}
+
+// TestControllerSocketServesSharedRuntimeLivenessSnapshotAndFallback verifies
+// the real controller.sock runtime-liveness server end-to-end:
+//  1. Pane-keyed generation metadata is cached across repeated probes until the
+//     pane identity changes.
+//  2. Generation-fence mismatch reports Running=false without local probes.
+//  3. When the controller socket closes, clients fall back to their local provider.
+func TestControllerSocketServesSharedRuntimeLivenessSnapshotAndFallback(t *testing.T) {
+	cityDir := t.TempDir()
+	controllerSP := &paneIdentitySpyProvider{Fake: runtime.NewFake()}
+	controllerSP.paneID.Store("pane-100#0")
+	if err := controllerSP.Start(context.Background(), "worker-session", runtime.Config{}); err != nil {
+		t.Fatalf("controllerSP.Start: %v", err)
+	}
+	_ = controllerSP.SetMeta("worker-session", "GC_SESSION_ID", "sess-1")
+	_ = controllerSP.SetMeta("worker-session", "GC_CONTINUATION_EPOCH", "1")
+	controllerSP.getMetaHits.Store(0)
+
+	stopController := installInMemoryControllerRuntimeLiveness(t, cityDir, controllerSP)
+
+	localFake := runtime.NewFake()
+	localSpy := &localProbeCountingProvider{Provider: localFake}
+	wrapped := newControllerRuntimeLivenessProvider(cityDir, localSpy)
+
+	target := nudgeTarget{
+		cityPath:          cityDir,
+		sessionID:         "sess-1",
+		continuationEpoch: "1",
+		sessionName:       "worker-session",
+	}
+
+	// 10 repeated idle observations over controller.sock: zero local probes, and
+	// controller GetMeta runs only once for the stable pane identity.
+	for i := 0; i < 10; i++ {
+		obs, err := workerObserveNudgeTarget(target, nil, wrapped)
+		if err != nil {
+			t.Fatalf("observe %d: %v", i, err)
+		}
+		if !obs.Running || !obs.Alive {
+			t.Fatalf("observe %d = %+v, want Running=true Alive=true", i, obs)
+		}
+	}
+	if got := localSpy.totalLocalProbes(); got != 0 {
+		t.Fatalf("local probes with live controller = %d, want 0", got)
+	}
+	// Initial miss reads GT_PROCESS_NAMES, GC_SESSION_ID, GC_CONTINUATION_EPOCH = 3 GetMeta calls total across 10 probes.
+	if got := controllerSP.getMetaHits.Load(); got != 3 {
+		t.Fatalf("controller GetMeta calls across 10 probes with stable pane = %d, want 3", got)
+	}
+
+	// Changing pane identity invalidates the meta cache and exposes a generation mismatch.
+	_ = controllerSP.SetMeta("worker-session", "GC_SESSION_ID", "sess-2")
+	controllerSP.paneID.Store("pane-200#1")
+	obs, err := workerObserveNudgeTarget(target, nil, wrapped)
+	if err != nil {
+		t.Fatalf("observe after recycle: %v", err)
+	}
+	if obs.Running {
+		t.Fatalf("obs.Running = true after session ID changed, want false (generation fence)")
+	}
+	if got := localSpy.totalLocalProbes(); got != 0 {
+		t.Fatalf("local probes after fence check = %d, want 0", got)
+	}
+
+	// Stop the controller socket and start the session on the local fallback provider:
+	// the client must fall back cleanly to localSpy.
+	stopController()
+	if err := localFake.Start(context.Background(), "worker-session", runtime.Config{}); err != nil {
+		t.Fatalf("localFake.Start: %v", err)
+	}
+	_ = localFake.SetMeta("worker-session", "GC_SESSION_ID", "sess-1")
+	_ = localFake.SetMeta("worker-session", "GC_CONTINUATION_EPOCH", "1")
+
+	obs, err = workerObserveNudgeTarget(target, nil, wrapped)
+	if err != nil {
+		t.Fatalf("observe fallback: %v", err)
+	}
+	if !obs.Running {
+		t.Fatalf("fallback obs.Running = false, want true")
+	}
+	if got := localSpy.totalLocalProbes(); got == 0 {
+		t.Fatalf("local probes on fallback = 0, want > 0")
+	}
+}
+
+// TestDoSessionListFallbackUsesControllerRuntimeLiveness verifies that
+// gc session list's local fallback path reads session liveness from the
+// controller socket snapshot rather than running local IsRunning probes.
+func TestDoSessionListFallbackUsesControllerRuntimeLiveness(t *testing.T) {
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_SESSION", "fake")
+
+	cityDir := t.TempDir()
+	writeNamedSessionCityTOML(t, cityDir)
+	t.Setenv("GC_CITY", cityDir)
+
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	_, err = store.Create(beads.Bead{
+		Title:  "Session: worker",
+		Type:   session.BeadType,
+		Status: "open",
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"session_name": "worker-session",
+			"agent_name":   "worker",
+			"template":     "worker",
+			"state":        string(session.StateActive),
+		},
+	})
+	if err != nil {
+		t.Fatalf("store.Create: %v", err)
+	}
+
+	controllerSP := runtime.NewFake()
+	if err := controllerSP.Start(context.Background(), "worker-session", runtime.Config{}); err != nil {
+		t.Fatalf("controllerSP.Start: %v", err)
+	}
+	stopController := installInMemoryControllerRuntimeLiveness(t, cityDir, controllerSP)
+	defer stopController()
+
+	localFake := runtime.NewFake()
+	if err := localFake.Start(context.Background(), "worker-session", runtime.Config{}); err != nil {
+		t.Fatalf("localFake.Start: %v", err)
+	}
+	localSpy := &localProbeCountingProvider{Provider: localFake}
+	origBuild := buildSessionProviderByName
+	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return localSpy, nil
+	}
+	defer func() { buildSessionProviderByName = origBuild }()
+
+	var stdout, stderr bytes.Buffer
+	code := doSessionListFallback(cityDir, "", "", true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doSessionListFallback = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	var parsed sessionListJSON
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("json.Unmarshal session list output: %v\noutput:\n%s", err, stdout.String())
+	}
+	if len(parsed.Sessions) != 1 || parsed.Sessions[0].State != session.StateActive {
+		t.Fatalf("expected 1 active session in output, got: %+v", parsed.Sessions)
+	}
+	if got := localSpy.isRunning.Load(); got != 0 {
+		t.Fatalf("local IsRunning calls = %d, want 0 when controller socket answers", got)
 	}
 }
