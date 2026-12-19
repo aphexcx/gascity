@@ -90,10 +90,10 @@ func stopCityNudgePollers(cityPath string) error {
 }
 
 // stopCityNudgePoller terminates the poller pidPath names, if it is live and
-// is cityPath's poller for that file. It holds the per-file lock the spawn
-// and lease paths take, so no replacement poller starts for the same key
-// while this one is being stopped. Once the poller is gone its PID file is
-// removed; the sibling .pid.lock stays, as in reapStaleNudgePoller.
+// is cityPath's poller for that file. It holds the directory-level poller lock
+// the spawn and lease paths take, so no replacement poller starts while this
+// one is being stopped. Once the poller is gone its PID file is removed; the
+// directory-level pollers.lock inode stays, as in reapStaleNudgePollers.
 func stopCityNudgePoller(cityPath, pidPath string) error {
 	return withNudgePollerPIDLock(pidPath, func() error {
 		data, err := os.ReadFile(pidPath)

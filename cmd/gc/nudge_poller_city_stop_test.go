@@ -83,8 +83,11 @@ func TestStopCityNudgePollersTerminatesLivePollerAndKeepsQueuedNudges(t *testing
 	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("poller PID file after stop: stat err = %v, want it removed", err)
 	}
-	if _, err := os.Stat(pidPath + ".lock"); err != nil {
-		t.Fatalf("poller lock file after stop: %v, want the stable lock inode kept", err)
+	if _, err := os.Stat(nudgePollersLockPath(filepath.Dir(pidPath))); err != nil {
+		t.Fatalf("poller directory lock file after stop: %v, want the stable lock inode kept", err)
+	}
+	if _, err := os.Stat(pidPath + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("per-key .pid.lock file after stop: stat err = %v, want no per-key lock created", err)
 	}
 	state, err := nudgequeue.LoadState(cityPath)
 	if err != nil {
