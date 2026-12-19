@@ -328,14 +328,18 @@ func savedName(name string) string {
 }
 
 // mailFolder is the folder name of a mail's files: its id when that is a
-// plain word, or a digest of the id.
+// word of upper case letters and digits, as the sending agent's ids are, or
+// a digest of the id. A plain name is in one case because a volume that
+// folds case, as macOS's does by default, would put two ids that differ
+// only in case in one folder. A digest is "id-" and lower case hex, so it
+// meets neither a plain name nor another digest under case folding.
 func mailFolder(id string) string {
-	plain := len(id) <= 64
+	plain := id != "" && len(id) <= 64
 	for i := 0; plain && i < len(id); i++ {
 		c := id[i]
-		plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		plain = c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 	}
-	if plain && id != "" {
+	if plain {
 		return id
 	}
 	sum := sha256.Sum256([]byte(id))

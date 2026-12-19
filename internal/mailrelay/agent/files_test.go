@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -337,7 +338,7 @@ func TestHostileFileNamesAreSavedSafely(t *testing.T) {
 
 	root := filepath.Join(alpha.settings.StateDir, filesDir)
 	firstFiles := savedFiles(t, got[0].Body)
-	if len(firstFiles) != 1 || firstFiles[0].path != filepath.Join(root, "hub", "m1", "1", "notes.txt") {
+	if len(firstFiles) != 1 || firstFiles[0].path != filepath.Join(root, "hub", mailFolder("m1"), "1", "notes.txt") {
 		t.Fatalf("first mail's files: %+v", firstFiles)
 	}
 	files := savedFiles(t, got[1].Body)
@@ -345,7 +346,7 @@ func TestHostileFileNamesAreSavedSafely(t *testing.T) {
 		t.Fatalf("the second mail names %d files, want %d: %q", len(files), len(hostile), got[1].Body)
 	}
 	for i, f := range files {
-		if want := filepath.Join(root, "hub", "m2", strconv.Itoa(i+1), saved[i]); f.path != want {
+		if want := filepath.Join(root, "hub", mailFolder("m2"), strconv.Itoa(i+1), saved[i]); f.path != want {
 			t.Fatalf("file %d saved at %s, want %s", i, f.path, want)
 		}
 		if data, err := os.ReadFile(f.path); err != nil || !bytes.Equal(data, hostile[i].data) {
@@ -607,8 +608,9 @@ func TestSavedNameAndMailFolder(t *testing.T) {
 		}
 	}
 	for id, plain := range map[string]bool{
-		"ABCDEFGHIJKLMNOPQRSTUVWXYZ": true, "m1": true, strings.Repeat("a", 64): true,
-		strings.Repeat("a", 65): false, "m-1": false, "../x": false, "a/b": false, ".": false, "": false,
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZ": true, "M1": true, strings.Repeat("A", 64): true,
+		strings.Repeat("A", 65): false, "m1": false, strings.Repeat("a", 64): false,
+		"M-1": false, "../x": false, "a/b": false, ".": false, "": false,
 	} {
 		got := mailFolder(id)
 		if plain != (got == id) || !plain && (!strings.HasPrefix(got, "id-") || len(got) != 35) {
@@ -685,7 +687,7 @@ func TestSetAsideMailFilesItsFilesLate(t *testing.T) {
 		t.Fatalf("filed %d held mails", len(inbox))
 	}
 	got := savedFiles(t, inbox[0].Body)
-	want := filepath.Join(alpha.settings.StateDir, filesDir, "hub", "held", "1", "late.txt")
+	want := filepath.Join(alpha.settings.StateDir, filesDir, "hub", mailFolder("held"), "1", "late.txt")
 	if len(got) != 1 || got[0].path != want || got[0].sha256 != hex.EncodeToString(late.sum[:]) {
 		t.Fatalf("the late filing names %+v, want %s", got, want)
 	}
@@ -791,5 +793,57 @@ func TestSavedFolderIsReusedOnlyForExactlyTheSameFiles(t *testing.T) {
 				t.Fatalf("a folder with %s was used again: %q, %+v", tc.name, paths, refusal)
 			}
 		})
+	}
+}
+
+// Two mails from one peer whose ids differ only in case are two mails: each
+// saves its own files, and neither is refused or meets the other's folder,
+// on a volume that folds case as on one that does not (read 3's sequence).
+func TestMailIDsThatDifferOnlyInCaseKeepTheirOwnFiles(t *testing.T) {
+	hub, alpha := pair(t)
+	sent := map[string]attachment{
+		"MailAlpha": attach("notes.txt", []byte("upper notes")),
+		"mailalpha": attach("notes.txt", []byte("lower notes")),
+	}
+	got := receive(t, hub, alpha,
+		filesMail("MailAlpha", carryFiles("MailAlpha", "MailAlpha", []attachment{sent["MailAlpha"]})),
+		filesMail("mailalpha", carryFiles("mailalpha", "mailalpha", []attachment{sent["mailalpha"]})))
+	if refused := alpha.log.lines("files-refused "); len(refused) != 0 {
+		t.Fatalf("files refused: %q", refused)
+	}
+	paths := map[string]bool{}
+	for _, m := range got {
+		id, _, _ := strings.Cut(m.Body, "\n")
+		files := savedFiles(t, m.Body)
+		if len(files) != 1 {
+			t.Fatalf("mail %s names %d files: %q", id, len(files), m.Body)
+		}
+		if data, err := os.ReadFile(files[0].path); err != nil || !bytes.Equal(data, sent[id].data) {
+			t.Fatalf("mail %s's file at %s holds %q, %v", id, files[0].path, data, err)
+		}
+		paths[strings.ToLower(files[0].path)] = true
+	}
+	if len(paths) != 2 {
+		t.Fatalf("the two mails' files share a folder under case folding: %v", paths)
+	}
+}
+
+// Ids that differ only in case never get folder names that are equal under
+// case folding, and the sending agent's own ids keep their readable name.
+func TestMailFolderNamesNeverMeetUnderCaseFolding(t *testing.T) {
+	for _, ids := range [][2]string{
+		{"MailAlpha", "mailalpha"},
+		{"M1", "m1"},
+		{"ABC", "abc"},
+		{"abc", "aBc"},
+		{strings.Repeat("A", 64), strings.Repeat("a", 64)},
+		{"ID-X", "id-x"},
+	} {
+		if a, b := mailFolder(ids[0]), mailFolder(ids[1]); strings.EqualFold(a, b) {
+			t.Errorf("mailFolder(%q) = %q and mailFolder(%q) = %q meet under case folding", ids[0], a, ids[1], b)
+		}
+	}
+	if id := rand.Text(); mailFolder(id) != id {
+		t.Errorf("the sending agent's id %q is saved under %q", id, mailFolder(id))
 	}
 }
