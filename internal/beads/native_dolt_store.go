@@ -457,6 +457,17 @@ func OpenNativeDoltStoreAt(ctx context.Context, scopeRoot string, env map[string
 	return newNativeDoltStoreAt(ctx, scopeRoot, env, opts...)
 }
 
+// OpenNativeDoltStoreAtWithCredentialCommand is OpenNativeDoltStoreAt that
+// also projects credentialCommand as BEADS_DOLT_CREDENTIAL_COMMAND for the
+// open, under the same lock as env. The scoped projection does not carry that
+// key, so without this the linked library runs the ambient command, or none
+// and signs in with the static user. A caller that admitted the open on the
+// command it selected passes that command here; an empty one projects nothing
+// for the key, exactly as OpenNativeDoltStoreAt.
+func OpenNativeDoltStoreAtWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string, opts ...NativeDoltStoreOption) (*NativeDoltStore, error) {
+	return newNativeDoltStoreAtWithCredentialCommand(ctx, scopeRoot, env, credentialCommand, opts...)
+}
+
 func newNativeDoltStoreAt(parent context.Context, scopeRoot string, env map[string]string, opts ...NativeDoltStoreOption) (*NativeDoltStore, error) {
 	return newNativeDoltStoreAtWithCredentialCommand(parent, scopeRoot, env, "", opts...)
 }
@@ -499,6 +510,14 @@ func newNativeDoltStoreAtWithoutAmbientEnv(parent context.Context, scopeRoot, cr
 // it here to get a fresh handle bound to the live server.
 func OpenNativeStorage(ctx context.Context, scopeRoot string, env map[string]string) (NativeStorage, error) {
 	storage, _, err := openNativeStorage(ctx, scopeRoot, env, false)
+	return storage, err
+}
+
+// OpenNativeStorageWithCredentialCommand is OpenNativeStorage that projects
+// credentialCommand as OpenNativeDoltStoreAtWithCredentialCommand does, for a
+// reopen admitted on that command.
+func OpenNativeStorageWithCredentialCommand(ctx context.Context, scopeRoot string, env map[string]string, credentialCommand string) (NativeStorage, error) {
+	storage, _, err := openNativeStorageWithCredentialCommand(ctx, scopeRoot, env, credentialCommand, false)
 	return storage, err
 }
 
