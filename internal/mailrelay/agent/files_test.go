@@ -847,3 +847,73 @@ func TestMailFolderNamesNeverMeetUnderCaseFolding(t *testing.T) {
 		t.Errorf("the sending agent's id %q is saved under %q", id, mailFolder(id))
 	}
 }
+
+// Unfinished folders are found by a literal read of the one folder: a state
+// folder whose path holds a glob character neither reaches a sibling path
+// nor stops the sweep, and only that folder's own .partial- entries go
+// (read 6's sequences).
+func TestRemovePartialsReadsOnlyItsOwnFolder(t *testing.T) {
+	for _, tc := range []struct{ dir, sibling string }{
+		{"state[1]", "state1"}, {"dir[a]", "dira"}, {"city[1", ""},
+	} {
+		t.Run(tc.dir, func(t *testing.T) {
+			base := t.TempDir()
+			cityDir := filepath.Join(base, tc.dir, filesDir, "hub")
+			left := filepath.Join(cityDir, partialPrefix+"left")
+			if err := os.MkdirAll(left, privateDirMode); err != nil {
+				t.Fatal(err)
+			}
+			putFile(t, left, "half", []byte("half written"))
+			kept := []string{
+				putFile(t, cityDir, "notes", []byte("kept")),
+				putFile(t, cityDir, ".partial", []byte("kept")),
+			}
+			if err := os.Mkdir(filepath.Join(cityDir, "M1"), privateDirMode); err != nil {
+				t.Fatal(err)
+			}
+			kept = append(kept, putFile(t, filepath.Join(cityDir, "M1"), "a.txt", []byte("kept")))
+			if tc.sibling != "" {
+				other := filepath.Join(base, tc.sibling, filesDir, "hub")
+				if err := os.MkdirAll(other, privateDirMode); err != nil {
+					t.Fatal(err)
+				}
+				kept = append(kept, putFile(t, other, partialPrefix+"sibling", []byte("a sibling's")))
+			}
+			if err := removePartials(cityDir); err != nil {
+				t.Fatalf("removePartials: %v", err)
+			}
+			if _, err := os.Lstat(left); !os.IsNotExist(err) {
+				t.Fatalf("the unfinished folder is still there: %v", err)
+			}
+			for _, path := range kept {
+				if data, err := os.ReadFile(path); err != nil || len(data) == 0 {
+					t.Fatalf("%s was removed: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+// A state folder named state[1] receives a file and leaves the unfinished
+// folder of the sibling path state1 as it was (G1's sequence).
+func TestAGlobCharacterInTheStateFolderReachesNoSibling(t *testing.T) {
+	hub, alpha := pair(t)
+	alpha.settings.StateDir = filepath.Join(alpha.dir, "state[1]")
+	siblingDir := filepath.Join(alpha.dir, "state1", filesDir, "hub")
+	if err := os.MkdirAll(siblingDir, privateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	sibling := putFile(t, siblingDir, partialPrefix+"notes", []byte("a sibling's notes"))
+	sent := attach("a.txt", []byte("received"))
+	got := receive(t, hub, alpha, filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{sent})))[0]
+	files := savedFiles(t, got.Body)
+	if len(files) != 1 {
+		t.Fatalf("the filed mail names %d files: %q", len(files), got.Body)
+	}
+	if data, err := os.ReadFile(files[0].path); err != nil || !bytes.Equal(data, sent.data) {
+		t.Fatalf("the saved file holds %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(sibling); err != nil || string(data) != "a sibling's notes" {
+		t.Fatalf("the sibling's unfinished folder was removed: %v", err)
+	}
+}

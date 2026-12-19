@@ -466,15 +466,21 @@ func sameFiles(mailDir string, names []string, files []attachment) bool {
 	return true
 }
 
-// removePartials removes folders a stopped save left behind. Saves are one
-// at a time, so none of them is being written.
+// removePartials removes the unfinished folders a stopped save left in
+// cityDir: the entries of that one folder, read as it is named, whose names
+// start with partialPrefix, and nothing else. The path is never a pattern,
+// so a state folder named with a glob character reaches no other path.
+// Saves are one at a time, so none of them is being written.
 func removePartials(cityDir string) error {
-	left, err := filepath.Glob(filepath.Join(cityDir, partialPrefix+"*"))
+	entries, err := os.ReadDir(cityDir)
 	if err != nil {
 		return fmt.Errorf("reading the files folder: %w", err)
 	}
-	for _, dir := range left {
-		if err := os.RemoveAll(dir); err != nil {
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), partialPrefix) {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(cityDir, e.Name())); err != nil {
 			return fmt.Errorf("removing an unfinished files folder: %w", err)
 		}
 	}
