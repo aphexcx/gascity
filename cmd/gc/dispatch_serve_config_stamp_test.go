@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -562,5 +563,59 @@ func TestServeConfigTrustsNoFirstLoadWhileAnIncludeLinkIsRetargetedMidLoad(t *te
 	if loads != 1 || !hasServeConfigProvider(next, "pb") {
 		t.Fatalf("the drain after the first load loaded %d times (want 1) and has the retargeted fragment's provider: %t (want true); the config from before the retarget was kept",
 			loads, hasServeConfigProvider(next, "pb"))
+	}
+}
+
+// serveConfigRigPaths returns the path cfg gives each rig, in order.
+func serveConfigRigPaths(cfg *config.City) []string {
+	paths := make([]string, 0, len(cfg.Rigs))
+	for _, rig := range cfg.Rigs {
+		paths = append(paths, rig.Path)
+	}
+	return paths
+}
+
+// The memo hands every drain and the follow loop's wake scope one shared
+// config. Building the wake scope resolves the rig paths it matches against,
+// and a resolve in place writes into the config every other caller reads: a
+// data race for any caller that reads it at the same time. The config must
+// come out of the memo with its rig paths already resolved, so that no caller
+// writes to it. Run with -race, the reader beside the wake scope also shows
+// that no write happens.
+//
+// Not parallel: the memo and loadCityConfigCalls are process-wide.
+func TestServeConfigRigPathsAreResolvedOnceSoNoCallerWritesTheSharedConfig(t *testing.T) {
+	cityPath, rigPath := writeServeConfigRigRootCity(t)
+	forgetServeConfigOnCleanup(t, cityPath)
+	cfg := workflowServeCityConfig(cityPath)
+	if cfg == nil {
+		t.Fatal("no config from a valid city")
+	}
+	loaded := serveConfigRigPaths(cfg)
+	query := workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName, Dir: "alpha"})
+
+	var wg sync.WaitGroup
+	var read []string
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		workflowServeWakeScope(cityPath, rigPath, query)
+	}()
+	go func() {
+		defer wg.Done()
+		read = serveConfigRigPaths(workflowServeCityConfig(cityPath))
+	}()
+	wg.Wait()
+
+	for i, path := range loaded {
+		if !filepath.IsAbs(path) {
+			t.Errorf("rig %d's path in the memoized config is %q, want it resolved against the city at load", i, path)
+		}
+	}
+	if after := serveConfigRigPaths(cfg); !slices.Equal(after, loaded) {
+		t.Errorf("building the wake scope rewrote the shared config's rig paths from %q to %q", loaded, after)
+	}
+	if !slices.Equal(read, loaded) {
+		t.Errorf("a drain reading beside the wake scope saw rig paths %q, want %q as loaded", read, loaded)
 	}
 }

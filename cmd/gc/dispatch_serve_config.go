@@ -198,6 +198,10 @@ func (e *workflowServeConfigEntry) restat(cityPath string) (keep bool, before ma
 //
 // The lock is held across the load, so callers that race a change wait for
 // one load instead of each running their own.
+//
+// Every caller shares the returned config and must treat it as read-only. Its
+// rig paths come back resolved against the city, so a caller that resolves
+// them again (resolveRigPaths) writes nothing.
 func workflowServeCityConfig(cityPath string) *config.City {
 	key := filepath.Clean(cityPath)
 	workflowServeConfigs.mu.Lock()
@@ -222,6 +226,10 @@ func workflowServeCityConfig(cityPath string) *config.City {
 		}
 		return entry.cfg
 	}
+	// Every caller gets this one config, so none may write to it. Rig paths are
+	// the one field callers resolve in place (rigForDir via the wake scope);
+	// resolved here, those calls find nothing left to write.
+	resolveRigPaths(cityPath, cfg.Rigs)
 	entry.cfg, entry.lastErr = cfg, ""
 	files, read := workflowServeConfigFiles(cityPath, cfg, sources)
 	stamps, err := settleServeConfigLoad(files, read, before, loadStart)
