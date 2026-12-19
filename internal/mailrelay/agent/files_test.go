@@ -80,7 +80,9 @@ func TestFilesRideARelayMail(t *testing.T) {
 	rel := newRelayFixture(t, map[string]ed25519.PublicKey{"hub": hub.public(), "alpha": alpha.public()})
 	alphaAPI := newCityAPI(t, "alpha", "reader")
 	run := start(t, alpha.settings, alpha.deps(rel.transport, alphaAPI.transport()))
-	rel.recorder.await(t, "alpha to publish its key", func() bool { return len(rel.recorder.matching("PUT", "/key")) == 1 })
+	// The recorder notes the key PUT before the relay commits it; the
+	// published line is written only after the relay answers.
+	alpha.log.await(t, "published ")
 
 	binary := make([]byte, 3000)
 	for i := range binary {
@@ -471,7 +473,9 @@ func TestOlderPeerFilesTheBlockAsText(t *testing.T) {
 	hub, alpha := pair(t)
 	rel := newRelayFixture(t, map[string]ed25519.PublicKey{"hub": hub.public(), "alpha": alpha.public()})
 	run := start(t, alpha.settings, alpha.deps(rel.transport, newCityAPI(t, "alpha", "reader").transport()))
-	rel.recorder.await(t, "alpha to publish its key", func() bool { return len(rel.recorder.matching("PUT", "/key")) == 1 })
+	// The recorder notes the key PUT before the relay commits it; the
+	// published line is written only after the relay answers.
+	alpha.log.await(t, "published ")
 	src := t.TempDir()
 	sent := map[string][]byte{"a.txt": []byte("text file\n"), "b.bin": bytes.Repeat([]byte{0, 255, 9}, 400)}
 	id, err := Send(context.Background(), hub.settings, hub.deps(rel.transport, nil), Outgoing{
