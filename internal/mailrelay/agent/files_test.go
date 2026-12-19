@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -998,6 +1000,223 @@ func TestAMailWhoseFilesCannotBeSavedIsSetAside(t *testing.T) {
 	}
 	if sealed := sealedCopies(t, alpha); len(sealed) != 0 {
 		t.Fatalf("the sealed copy stayed after the late filing: %q", sealed)
+	}
+}
+
+// storeLimited is a city's mail API in front of a store that takes no body
+// over maxStoreBody: it refuses a longer body the way such a city does.
+func storeLimited(next http.RoundTripper) http.RoundTripper {
+	return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/mail") {
+			return next.RoundTrip(r)
+		}
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		_ = r.Body.Close()
+		var req struct {
+			Body string `json:"body"`
+		}
+		if err := json.Unmarshal(data, &req); err != nil {
+			return nil, err
+		}
+		if len(req.Body) > maxStoreBody {
+			return problemWith(http.StatusBadRequest, "invalid-request", mail.StoreSizeDetail)(r)
+		}
+		r.Body = io.NopCloser(bytes.NewReader(data))
+		return next.RoundTrip(r)
+	})
+}
+
+// receiveLimited has alpha take each sealed mail from hub, in order, and
+// file it through a city whose store takes no body over maxStoreBody; a
+// longer body is held and set aside on alpha's own clock. It returns what
+// alpha filed for reader.
+func receiveLimited(t *testing.T, hub, alpha *cityFixture, mails ...envelope.Mail) []mail.Message {
+	t.Helper()
+	rel := newScriptedRelay()
+	city := newCityAPI(t, "alpha", "reader")
+	clock := newTestClock()
+	for i, m := range mails {
+		rel.add(int64(i+1), seal(t, hub, alpha, m.ID, clock.Now(), m))
+	}
+	run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), storeLimited(city.transport()))))
+	last := int64(len(mails))
+	rel.recorder.await(t, "alpha to pass every mail", func() bool {
+		return slices.Contains(rel.recorder.reads(), last) || clock.elapsed() > time.Duration(last)*6*time.Minute
+	})
+	run.stop(t)
+	if aside := alpha.log.lines("set-aside "); len(aside) != 0 {
+		t.Errorf("mails set aside: %q", aside)
+	}
+	return city.inbox("reader")
+}
+
+// textOf is a body text of n bytes in lines of 100.
+func textOf(n int) string {
+	return strings.Repeat(strings.Repeat("x", 99)+"\n", n/100) + strings.Repeat("x", n%100)
+}
+
+// pathOfLength returns an absolute folder path of exactly n bytes under a
+// new temporary folder.
+func pathOfLength(t *testing.T, n int) string {
+	t.Helper()
+	dir := t.TempDir()
+	for n-len(dir) >= 2 {
+		dir = filepath.Join(dir, strings.Repeat("s", min(200, n-len(dir)-1)))
+	}
+	if len(dir) != n {
+		t.Fatalf("cannot make a %d-byte path under %s", n, t.TempDir())
+	}
+	return dir
+}
+
+// Every body the sending agent accepts is filed at or under the store's
+// limit after a receiver whose state folder path is rewriteStateDir bytes
+// long writes each saved file's path into it, against a city that refuses a
+// longer body: the most text that goes with 1 and with 16 empty files, and
+// the largest file that goes with no text, from the longest city id (read
+// 2's first case, as a table).
+func TestEveryAcceptedBodyFitsTheStoreAfterTheReceiversRewrite(t *testing.T) {
+	hub, alpha := newCityFixture(t, strings.Repeat("h", 40)), newCityFixture(t, "alpha")
+	alpha.pin(hub)
+	hub.pin(alpha)
+	hub.keygen()
+	alpha.keygen()
+	alpha.settings.StateDir = pathOfLength(t, rewriteStateDir)
+	src := t.TempDir()
+	var empty []string
+	for i := range maxFiles {
+		empty = append(empty, putFile(t, src, fmt.Sprintf("e%02d.bin", i+1), nil))
+	}
+	// most returns the largest n for which fits(n) holds, fits(0) being true.
+	most := func(fits func(n int) bool) int {
+		lo, hi := 0, maxStoreBody
+		for lo < hi {
+			if mid := (lo + hi + 1) / 2; fits(mid) {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		return lo
+	}
+	type sent struct {
+		name  string
+		text  string
+		paths []string
+	}
+	var cases []sent
+	for _, k := range []int{1, maxFiles} {
+		n := most(func(n int) bool { _, err := withFiles(textOf(n), rand.Text(), empty[:k]); return err == nil })
+		cases = append(cases, sent{fmt.Sprintf("the most text with %s", fileCount(k)), textOf(n), empty[:k]})
+	}
+	size := most(func(n int) bool {
+		path := filepath.Join(t.TempDir(), "big.bin")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, int64(n)); err != nil {
+			t.Fatal(err)
+		}
+		_, err := withFiles("", rand.Text(), []string{path})
+		return err == nil
+	})
+	cases = append(cases, sent{"the largest file with no text", "", []string{putFile(t, src, "big.bin", bytes.Repeat([]byte{9}, size))}})
+
+	var mails []envelope.Mail
+	files := map[string]int{}
+	for _, c := range cases {
+		id := rand.Text()
+		body, err := withFiles(c.text, id, c.paths)
+		if err != nil || len(body) > maxStoreBody || mail.CheckStoreArgs(c.name, body) != nil {
+			t.Fatalf("%s: the sending agent refuses its own body: %v, %d bytes", c.name, err, len(body))
+		}
+		mails = append(mails, envelope.Mail{From: "writer", To: "reader", Subject: c.name, Body: body, ID: id})
+		files[c.name] = len(c.paths)
+	}
+	got := receiveLimited(t, hub, alpha, mails...)
+	if len(got) != len(cases) {
+		t.Fatalf("filed %d of %d mails", len(got), len(cases))
+	}
+	for _, m := range got {
+		if len(m.Body) > maxStoreBody || len(savedFiles(t, m.Body)) != files[m.Subject] {
+			t.Errorf("%s: filed %d bytes naming %d files", m.Subject, len(m.Body), len(savedFiles(t, m.Body)))
+		}
+	}
+}
+
+// Every refused body is at or under the store's limit, however the body a
+// peer sealed at that limit ends, and its sentence quotes no unbounded name
+// (read 2's second case, as a table).
+func TestEveryRefusedBodyFitsTheStore(t *testing.T) {
+	hub, alpha := pair(t)
+	long := attach(strings.Repeat(`"`, 300), []byte("named with quotes"))
+	stated := sha256.Sum256([]byte("other bytes"))
+	tails := map[string]func(id string) string{
+		"an end marker with no start": func(id string) string { return "\n" + filesEnd + id + markerTail + "\n" },
+		"a block too small to read": func(id string) string {
+			return "\n" + filesBegin + id + markerTail + "\n" + filesEnd + id + markerTail + "\n"
+		},
+		"a long quoted name with the wrong sha256": func(id string) string {
+			_, block, _ := splitFiles(carryFiles("", id, []attachment{long}), id)
+			return "\n" + strings.Replace(block, hex.EncodeToString(long.sum[:]), hex.EncodeToString(stated[:]), 1)
+		},
+	}
+	var mails []envelope.Mail
+	for name, tail := range tails {
+		id := fmt.Sprintf("R%d", len(mails)+1)
+		end := tail(id)
+		body := textOf(maxStoreBody-len(end)) + end
+		if len(body) != maxStoreBody {
+			t.Fatalf("%s: built %d bytes", name, len(body))
+		}
+		mails = append(mails, envelope.Mail{From: "writer", To: "reader", Subject: name, Body: body, ID: id})
+	}
+	got := receiveLimited(t, hub, alpha, mails...)
+	if len(got) != len(mails) {
+		t.Fatalf("filed %d of %d refused mails", len(got), len(mails))
+	}
+	for _, m := range got {
+		if len(m.Body) > maxStoreBody {
+			t.Errorf("%s: filed %d bytes", m.Subject, len(m.Body))
+		}
+		if strings.Contains(m.Body, strings.Repeat(`\"`, 2)) {
+			t.Errorf("%s: the refusal quotes the peer's name as sent", m.Subject)
+		}
+	}
+	if n := len(alpha.log.lines("files-refused ")); n != len(mails) {
+		t.Fatalf("logged %d refusals, want %d", n, len(mails))
+	}
+}
+
+// The room each file keeps is what the receiver's line for an empty file
+// adds over its entry, to the byte, at the longest city id, a digest folder
+// name, the largest file number and a state folder path of rewriteStateDir
+// bytes.
+func TestFileRewriteRoomCoversTheReceiversLine(t *testing.T) {
+	if !envelope.ValidCityID(strings.Repeat("a", maxSenderCity)) || envelope.ValidCityID(strings.Repeat("a", maxSenderCity+1)) {
+		t.Fatalf("the longest relay city id is not %d bytes", maxSenderCity)
+	}
+	if len(mailFolder("not plain")) != maxRewriteFolder || len(mailFolder(rand.Text())) > maxRewriteFolder {
+		t.Fatalf("a mail's folder name is longer than %d bytes", maxRewriteFolder)
+	}
+	if len(strconv.Itoa(maxFiles)) != maxFileNumber {
+		t.Fatalf("file numbers run past %d digits", maxFileNumber)
+	}
+	f := attach("name.bin", nil)
+	var entry string
+	for _, line := range strings.SplitAfter(carryFiles("", "ID", []attachment{f}), "\n") {
+		if strings.HasPrefix(line, fileLine) {
+			entry = line
+		}
+	}
+	state := "/" + strings.Repeat("s", rewriteStateDir-1)
+	path := filepath.Join(state, filesDir, strings.Repeat("c", maxSenderCity), mailFolder("not plain"), strconv.Itoa(maxFiles), f.name)
+	line := strings.TrimPrefix(deliveredBody("", []string{path}, []attachment{f}), "Files (1), saved by the mail relay agent:\n")
+	if grow := len(line) - len(entry); grow != fileRewriteRoom {
+		t.Fatalf("the receiver's line %q adds %d bytes over the entry %q, want %d", line, grow, entry, fileRewriteRoom)
 	}
 }
 

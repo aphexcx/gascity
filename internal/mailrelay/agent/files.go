@@ -51,6 +51,33 @@ const (
 	partialPrefix = ".partial-"
 	// unnamedFile is the saved name of a file whose sent name is unfit.
 	unnamedFile = "file"
+
+	// fileRewriteRoom is the room, in bytes, the sending agent keeps free in
+	// a mail's body for each file it carries. The receiving agent puts a
+	// line naming the saved file's full path, its size and its sha256 in
+	// place of the file's entry, and that line may be the longer: the room
+	// keeps the filed body within the store's limit for a receiving state
+	// folder path of up to rewriteStateDir bytes.
+	fileRewriteRoom = 256
+	// rewriteStateDir is the longest receiving state folder path, in bytes,
+	// that fileRewriteRoom covers. The receiver's line is longer than the
+	// entry, whose base64 it also drops, by at most the state folder's path,
+	// "/files", the sender city id, the mail's folder name, the file's
+	// number and the words around them.
+	rewriteStateDir = fileRewriteRoom - len("/"+filesDir) - maxSenderCity - maxRewriteFolder - maxFileNumber - rewriteWords
+	// maxSenderCity is the longest relay city id; the sender's id names the
+	// folder its files are saved in.
+	maxSenderCity = 40
+	// maxRewriteFolder is the longest folder name of a mail the sending
+	// agent sends: its own 26-character id, or at most a digest.
+	maxRewriteFolder = len("id-") + 32
+	// maxFileNumber is the length of the largest file number, maxFiles.
+	maxFileNumber = 2
+	// rewriteWords is what the receiver's line for a file has around the
+	// path, size and sha256 ("- ", " (", " bytes, sha256 ", ")\n" and the
+	// path's four separators), less what the entry has around the size,
+	// sha256 and name ("file ", two spaces and a newline).
+	rewriteWords = len("- ") + len(" (") + len(" bytes, sha256 ") + len(")\n") + 4 - len(fileLine) - 3
 )
 
 // attachment is one file a mail carries. size is the length the block
@@ -161,8 +188,9 @@ func withFiles(text, id string, paths []string) (string, error) {
 		files[i] = attachment{name: name, size: int(info.Size())}
 		total += files[i].size
 	}
-	// The block without any file's bytes: what the body and names take.
-	overhead := len(carryFiles(text, id, files))
+	// The block without any file's bytes: what the body and names take,
+	// and the room each file keeps for the receiver's line.
+	overhead := len(carryFiles(text, id, files)) + len(files)*fileRewriteRoom
 	need := overhead
 	for _, f := range files {
 		need += encodedLen(f.size)
@@ -282,10 +310,10 @@ func parseFiles(block, id string) ([]attachment, *filesRefusal) {
 		}
 		f.data = data
 		if len(data) != f.size {
-			return nil, &filesRefusal{code: "size-mismatch", sentence: fmt.Sprintf("%q is not the size it states", f.name), file: &f, declaredSum: declared}
+			return nil, &filesRefusal{code: "size-mismatch", sentence: fmt.Sprintf("%q is not the size it states", savedName(f.name)), file: &f, declaredSum: declared}
 		}
 		if sha256.Sum256(data) != f.sum {
-			return nil, &filesRefusal{code: "sha256-mismatch", sentence: fmt.Sprintf("%q did not match its sha256", f.name), file: &f, declaredSum: declared}
+			return nil, &filesRefusal{code: "sha256-mismatch", sentence: fmt.Sprintf("%q did not match its sha256", savedName(f.name)), file: &f, declaredSum: declared}
 		}
 		files = append(files, f)
 	}
@@ -534,9 +562,18 @@ func deliveredBody(text string, paths []string, files []attachment) string {
 	return b.String()
 }
 
-// refusedBody is the text followed by the one sentence of the refusal.
-func refusedBody(text string, r *filesRefusal) string {
-	return paragraphBreak(text) + "The mail relay agent refused this mail's files: " + r.sentence + "; no file was saved.\n"
+// refusedBody is the text before the files block followed by the one
+// sentence of the refusal, which quotes a file only by its saved name. When
+// the sentence would take a body that fits the store's limit past it, the
+// body is filed as it came, block and all, as an agent that does not take
+// files files it: the mail's own text is never cut, and the refusal is in
+// the log.
+func refusedBody(body, text string, r *filesRefusal) string {
+	refused := paragraphBreak(text) + "The mail relay agent refused this mail's files: " + r.sentence + "; no file was saved.\n"
+	if len(refused) > max(maxStoreBody, len(body)) {
+		return body
+	}
+	return refused
 }
 
 // paragraphBreak ends non-empty text with a blank line.
@@ -586,7 +623,7 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 		}
 		r.log.printf("%s", line)
 		r.status.fault(Fault{At: r.d.Now(), Kind: "files-refused", Number: number, From: label.From, ID: label.ID, Detail: refusal.code})
-		m.Body = refusedBody(text, refusal)
+		m.Body = refusedBody(m.Body, text, refusal)
 		return m, "", nil
 	}
 	if fresh {
