@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strconv"
@@ -423,7 +424,8 @@ func (t *Tmux) captureNudgeDraftSubmit(target, message string, requireDetached b
 	if err != nil {
 		return nil, err
 	}
-	return strings.Split(runtime.RenderPeek(strings.Join(lines, "\n")).Output, "\n"), nil
+	input, _, err := t.composerInput(target, strings.Join(lines, "\n"))
+	return input, err
 }
 
 func (t *Tmux) captureOwnedNudgeDraftInput(target, digest string, requireDetached bool) ([]string, error) {
@@ -542,10 +544,69 @@ func (r composerReading) shows(message string, width int) bool {
 		(r.literal != r.draft && matchNudgeRows(r.literal, message, width, r.inputColumn))
 }
 
-// readNudgeComposer keeps the observed input column and literal row padding
-// when matching Claude pastes. Other providers retain their existing reader.
+// composerInput checks a possible hint against the physical screen. -J can
+// hide a wrapped row and -S includes history, so neither the line number nor
+// the shape of the joined capture alone establishes the cursor position.
+func (t *Tmux) composerInput(target, content string) ([]string, int, error) {
+	text, row := runtime.ComposerHintCandidate(content)
+	if text == "" && content != "" {
+		return nil, -1, fmt.Errorf("unreadable composer capture for %q", target)
+	}
+	lines := strings.Split(text, "\n")
+	if row < 0 {
+		return lines, -1, nil
+	}
+	// Keep the cursor and screen in one tmux command queue. The header
+	// preserves leading blank rows when the executor trims its output.
+	pane := exactPaneTarget(target)
+	out, err := t.run("display-message", "-p", "-t", pane, "#{cursor_x} #{cursor_y}", ";",
+		"capture-pane", "-p", "-e", "-t", pane)
+	if err != nil {
+		return nil, -1, fmt.Errorf("checking composer cursor for %q: %w", target, err)
+	}
+	cursor, screen, ok := strings.Cut(out, "\n")
+	physical, y := runtime.ComposerHintCandidate(screen)
+	rows := strings.Split(physical, "\n")
+	if !ok || cursor == "" || y < 0 ||
+		strings.TrimRight(lines[row], " ") != strings.TrimRight(rows[y], " ") {
+		return nil, -1, fmt.Errorf("composer changed or unreadable during cursor check for %q", target)
+	}
+	// Codex can park the terminal cursor below its footer. Accept that
+	// position only for the known faint label and matching footer layout
+	// in both captures. Other hints need the caret on the first input cell.
+	parked := cursor == "0 "+strconv.Itoa(y+3) && codexPlaceholderFooter(rows, y) &&
+		codexPlaceholderFooter(lines, row) && strings.TrimRight(rows[y+2], " ") == strings.TrimRight(lines[row+2], " ")
+	if !parked && cursor != "2 "+strconv.Itoa(y) {
+		return lines, -1, nil
+	}
+	lines[row] = string([]rune(lines[row])[:2])
+	return lines, row, nil
+}
+
+func codexPlaceholderFooter(lines []string, row int) bool {
+	return row+2 < len(lines) && strings.TrimRight(lines[row], " ") == "› Explain this codebase" &&
+		strings.TrimSpace(lines[row+1]) == "" && codexComposerFooter(lines[row+2]) &&
+		strings.TrimSpace(strings.Join(lines[row+3:], "\n")) == ""
+}
+
+func (t *Tmux) readPaneComposer(target, content, prefix string, claude bool) composerReading {
+	lines, hint, err := t.composerInput(target, content)
+	if err != nil {
+		log.Printf("tmux nudge: %v", err)
+		return composerReading{}
+	}
+	return readComposerLines(lines, prefix, claude, hint)
+}
+
+// A capture without cursor evidence must retain even faint or grey drafts.
 func readNudgeComposer(content, prefix string, claude bool) composerReading {
 	lines := strings.Split(runtime.ComposerInputText(content), "\n")
+	return readComposerLines(lines, prefix, claude, -1)
+}
+
+// readComposerLines keeps the observed input column and literal row padding
+// when matching Claude pastes. Other providers retain their existing reader.
+func readComposerLines(lines []string, prefix string, claude bool, hint int) composerReading {
 	start := -1
 	frame, promptIndent := -1, 0
 	inputColumn := -1
@@ -612,14 +673,9 @@ func readNudgeComposer(content, prefix string, claude bool) composerReading {
 			footer, framed = true, true
 		}
 	}
-	// An attributed placeholder is evidence of empty input. Without a frame
-	// or that signal, a blank row cannot distinguish a footer from more input.
-	emptySuggestion := false
-	if !framed && strings.TrimSpace(draft) == "" {
-		rawLines := strings.Split(runtime.RenderPeek(content).Output, "\n")
-		rawDraft, ok := lastComposerRemainder([]string{rawLines[start]}, prefix)
-		emptySuggestion = ok && strings.TrimSpace(rawDraft) != ""
-	}
+	// Without a frame or a confirmed placeholder a blank row cannot
+	// distinguish a footer from more input.
+	emptySuggestion := start == hint
 	for i, line := range lines[start+1:] {
 		trimmed := strings.TrimSpace(line)
 		if composerFrameBoundary(line) {
