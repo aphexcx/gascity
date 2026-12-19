@@ -355,7 +355,7 @@ func mailFolder(id string) string {
 func saveFiles(root, senderCity, id string, files []attachment) (paths []string, fresh bool, refusal *filesRefusal, err error) {
 	cityDir := filepath.Join(root, senderCity)
 	if err := os.MkdirAll(cityDir, privateDirMode); err != nil {
-		return nil, false, nil, fmt.Errorf("making the files folder: %w", err)
+		return nil, false, nil, localError("making the files folder", err)
 	}
 	mailDir := filepath.Join(cityDir, mailFolder(id))
 	names := make([]string, len(files))
@@ -380,14 +380,14 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 		}
 		return nil, false, &filesRefusal{code: "conflict", sentence: "files were saved earlier under this mail's id with other content"}, nil
 	case !errors.Is(err, fs.ErrNotExist):
-		return nil, false, nil, fmt.Errorf("reading the files folder: %w", err)
+		return nil, false, nil, localError("reading the files folder", err)
 	}
 	if err := removePartials(cityDir); err != nil {
 		return nil, false, nil, err
 	}
 	tmp, err := os.MkdirTemp(cityDir, partialPrefix)
 	if err != nil {
-		return nil, false, nil, fmt.Errorf("making the files folder: %w", err)
+		return nil, false, nil, localError("making the files folder", err)
 	}
 	defer func() {
 		if err != nil {
@@ -400,13 +400,13 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 		}
 	}
 	if err = syncDir(tmp); err != nil {
-		return nil, false, nil, fmt.Errorf("saving received files: %w", err)
+		return nil, false, nil, localError("saving received files", err)
 	}
 	if err = os.Rename(tmp, mailDir); err != nil {
-		return nil, false, nil, fmt.Errorf("saving received files: %w", err)
+		return nil, false, nil, localError("saving received files", err)
 	}
 	if err = syncDir(cityDir); err != nil {
-		return nil, false, nil, fmt.Errorf("saving received files: %w", err)
+		return nil, false, nil, localError("saving received files", err)
 	}
 	return paths, true, nil, nil
 }
@@ -416,25 +416,25 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 func writeReceived(dir, rel string, data []byte) (err error) {
 	sub := filepath.Join(dir, filepath.Dir(rel))
 	if err := os.Mkdir(sub, privateDirMode); err != nil {
-		return fmt.Errorf("saving a received file: %w", err)
+		return localError("saving a received file", err)
 	}
 	f, err := os.OpenFile(filepath.Join(dir, rel), os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFileMode)
 	if err != nil {
-		return fmt.Errorf("saving a received file: %w", err)
+		return localError("saving a received file", err)
 	}
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
-			err = fmt.Errorf("saving a received file: %w", cerr)
+			err = localError("saving a received file", cerr)
 		}
 	}()
 	if _, err := f.Write(data); err != nil {
-		return fmt.Errorf("saving a received file: %w", err)
+		return localError("saving a received file", err)
 	}
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("saving a received file: %w", err)
+		return localError("saving a received file", err)
 	}
 	if err := syncDir(sub); err != nil {
-		return fmt.Errorf("saving a received file: %w", err)
+		return localError("saving a received file", err)
 	}
 	return nil
 }
@@ -447,7 +447,7 @@ func writeReceived(dir, rel string, data []byte) (err error) {
 func sameFiles(mailDir string, names []string, files []attachment) (bool, error) {
 	entries, err := os.ReadDir(mailDir)
 	if err != nil {
-		return false, fmt.Errorf("reading the files folder: %w", err)
+		return false, localError("reading the files folder", err)
 	}
 	if len(entries) != len(files) {
 		return false, nil
@@ -462,7 +462,7 @@ func sameFiles(mailDir string, names []string, files []attachment) (bool, error)
 		sub := filepath.Join(mailDir, e.Name())
 		inner, err := os.ReadDir(sub)
 		if err != nil {
-			return false, fmt.Errorf("reading a saved file's folder: %w", err)
+			return false, localError("reading a saved file's folder", err)
 		}
 		if len(inner) != 1 || inner[0].Name() != names[n-1] || !inner[0].Type().IsRegular() {
 			return false, nil
@@ -470,14 +470,14 @@ func sameFiles(mailDir string, names []string, files []attachment) (bool, error)
 		path := filepath.Join(sub, names[n-1])
 		info, err := os.Lstat(path)
 		if err != nil {
-			return false, fmt.Errorf("reading a saved file: %w", err)
+			return false, localError("reading a saved file", err)
 		}
 		if !info.Mode().IsRegular() || info.Size() != int64(len(files[n-1].data)) {
 			return false, nil
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return false, fmt.Errorf("reading a saved file: %w", err)
+			return false, localError("reading a saved file", err)
 		}
 		if !bytes.Equal(data, files[n-1].data) {
 			return false, nil
@@ -494,17 +494,33 @@ func sameFiles(mailDir string, names []string, files []attachment) (bool, error)
 func removePartials(cityDir string) error {
 	entries, err := os.ReadDir(cityDir)
 	if err != nil {
-		return fmt.Errorf("reading the files folder: %w", err)
+		return localError("reading the files folder", err)
 	}
 	for _, e := range entries {
 		if !strings.HasPrefix(e.Name(), partialPrefix) {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(cityDir, e.Name())); err != nil {
-			return fmt.Errorf("removing an unfinished files folder: %w", err)
+			return localError("removing an unfinished files folder", err)
 		}
 	}
 	return nil
+}
+
+// localError is an error of the agent's own files folder with the local
+// path an os error carries left out, so no path of the state folder reaches
+// a log line, /healthz or its header. What failed stays in doing, and the
+// cause stays wrapped.
+func localError(doing string, err error) error {
+	var pathErr *fs.PathError
+	var linkErr *os.LinkError
+	switch {
+	case errors.As(err, &pathErr):
+		err = pathErr.Err
+	case errors.As(err, &linkErr):
+		err = linkErr.Err
+	}
+	return fmt.Errorf("%s: %w", doing, err)
 }
 
 // deliveredBody is the text followed by a list of the saved files.
@@ -551,7 +567,7 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 	if refusal == nil {
 		root, err := filepath.Abs(filepath.Join(r.s.StateDir, filesDir))
 		if err != nil {
-			return envelope.Mail{}, "", fmt.Errorf("finding the files folder: %w", err)
+			return envelope.Mail{}, "", localError("finding the files folder", err)
 		}
 		r.filesMu.Lock()
 		paths, fresh, refusal, err = saveFiles(root, label.From, label.ID, files)
@@ -566,7 +582,7 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 	if refusal != nil {
 		line := fmt.Sprintf("files-refused number=%d id=%q from=%s reason=%s", number, label.ID, label.From, refusal.code)
 		if f := refusal.file; f != nil {
-			line += fmt.Sprintf(" file=%q size=%d sha256=%s", f.name, f.size, refusal.declaredSum)
+			line += fmt.Sprintf(" file=%q size=%d sha256=%s", savedName(f.name), f.size, refusal.declaredSum)
 		}
 		r.log.printf("%s", line)
 		r.status.fault(Fault{At: r.d.Now(), Kind: "files-refused", Number: number, From: label.From, ID: label.ID, Detail: refusal.code})
@@ -575,7 +591,7 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 	}
 	if fresh {
 		for _, f := range files {
-			r.log.printf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", number, label.ID, label.From, f.name, len(f.data), f.sum)
+			r.log.printf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", number, label.ID, label.From, savedName(f.name), len(f.data), f.sum)
 		}
 	}
 	m.Body = deliveredBody(text, paths, files)
@@ -594,7 +610,7 @@ func (r *receiver) removeFresh(number int64, label envelope.Label, folder string
 	err := os.RemoveAll(folder)
 	r.filesMu.Unlock()
 	if err != nil {
-		r.log.printf("files-remove-failed number=%d id=%q from=%s error=%q", number, label.ID, label.From, err.Error())
+		r.log.printf("files-remove-failed number=%d id=%q from=%s error=%q", number, label.ID, label.From, localError("removing a refused mail's files", err).Error())
 		return
 	}
 	r.log.printf("files-removed number=%d id=%q from=%s", number, label.ID, label.From)

@@ -1001,24 +1001,73 @@ func TestAMailWhoseFilesCannotBeSavedIsSetAside(t *testing.T) {
 	}
 }
 
+// loggedFile matches the quoted name a log line gives a file.
+var loggedFile = regexp.MustCompile(` file=("(?:[^"\\]|\\.)*")`)
+
+// A peer's file name reaches the log only as the name the file is saved
+// under: bounded in length, quoted and never a path, for a saved file and
+// for a refused one (read 4's names).
+func TestPeerFileNamesAreLoggedBounded(t *testing.T) {
+	hub, alpha := pair(t)
+	long := strings.Repeat("n", 300)
+	saved := []attachment{attach("dir/inner.txt", []byte("1")), attach(long, []byte("2")), attach(`up\..\x`, []byte("3"))}
+	bad := attach("bad/"+strings.Repeat("b", 300), []byte("4"))
+	stated := sha256.Sum256([]byte("other bytes"))
+	refused := carryFiles("refused", "M2", []attachment{bad})
+	refused = strings.Replace(refused, hex.EncodeToString(bad.sum[:]), hex.EncodeToString(stated[:]), 1)
+	receive(t, hub, alpha, filesMail("M1", carryFiles("saved", "M1", saved)), filesMail("M2", refused))
+	lines := append(alpha.log.lines("saved "), alpha.log.lines("files-refused ")...)
+	want := []string{"inner.txt", unnamedFile, "x", unnamedFile}
+	if len(lines) != len(want) {
+		t.Fatalf("logged %d file lines, want %d: %q", len(lines), len(want), lines)
+	}
+	for i, line := range lines {
+		m := loggedFile.FindStringSubmatch(line)
+		if m == nil {
+			t.Fatalf("line %q names no file", line)
+		}
+		name, err := strconv.Unquote(m[1])
+		if err != nil || name != want[i] || len(name) > maxFileName || strings.ContainsAny(name, `/\`) {
+			t.Fatalf("line %q logs the file as %q, want %q", line, name, want[i])
+		}
+	}
+	for _, raw := range []string{"dir/", long, "bad/", `up\\..`} {
+		if strings.Contains(alpha.log.String(), raw) {
+			t.Fatalf("the log carries %.40q of a peer's file name", raw)
+		}
+	}
+}
+
 // awaitAny returns the first log line that starts with one of the prefixes,
 // waking on each write until one does.
 func awaitAny(t testing.TB, b *syncBuffer, prefixes ...string) string {
 	t.Helper()
-	deadline := time.After(testTimeout)
-	for {
+	var found string
+	awaitLog(t, b, fmt.Sprintf("a log line starting with one of %q", prefixes), func() bool {
 		for _, prefix := range prefixes {
 			if lines := b.lines(prefix); len(lines) > 0 {
-				return lines[0]
+				found = lines[0]
+				return true
 			}
 		}
+		return false
+	})
+	return found
+}
+
+// awaitLog waits until cond holds, checking it again on each write to the
+// log.
+func awaitLog(t testing.TB, b *syncBuffer, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.After(testTimeout)
+	for !cond() {
 		b.mu.Lock()
 		written := b.signal()
 		b.mu.Unlock()
 		select {
 		case <-written:
 		case <-deadline:
-			t.Fatalf("timed out waiting for a log line starting with one of %q", prefixes)
+			t.Fatalf("timed out waiting for %s", what)
 		}
 	}
 }
