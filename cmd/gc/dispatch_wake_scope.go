@@ -68,12 +68,12 @@ func newWorkflowWakeScope(cityPath, storePath, workQuery string, cfg *config.Cit
 	for i := range cfg.Rigs {
 		mark(cfg.Rigs[i].EffectivePrefix(), false)
 	}
-	for _, prefix := range beadmeta.AllReservedClassPrefixes() {
+	for _, prefix := range beadmeta.AllReservedClassPrefixes() { // residency:allow classifies event ids for a wake filter; opens, reads and chooses no store
 		mark(prefix, false)
 	}
 	// The graph binding mints under its reserved prefix. Where the class was
 	// never relocated no such id exists, so waking on it costs nothing.
-	for _, prefix := range beadmeta.ReservedClassPrefixesFor(beadmeta.ClassNameGraph) {
+	for _, prefix := range beadmeta.ReservedClassPrefixesFor(beadmeta.ClassNameGraph) { // residency:allow classifies event ids for a wake filter; opens, reads and chooses no store
 		mark(prefix, true)
 	}
 	return workflowWakeScope{owners: owners}
