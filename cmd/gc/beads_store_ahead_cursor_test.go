@@ -291,13 +291,13 @@ func TestSchemaGuidanceRunsTheCitysPinnedBd(t *testing.T) {
 		for _, want := range []string{
 			"gc: bd 1.4.0 (the city's pinned " + pinned + ") is installed, and these beads stores",
 			"schema v66 -> v74   " + command + "\n",
-			"  2. Point the city's bd pin at bd 1.3.4.\n",
+			"  2. Point the city's bd pin at bd 1.3.1 built from aphexcx/beads 43ba1e2ebfb3 (schema v73).\n",
 		} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("gc start stderr missing %q:\n%s", want, text)
 			}
 		}
-		if strings.Contains(text, "&& bd ") || strings.Contains(text, ".beads bd ") || strings.Contains(text, "Install bd 1.3.4") {
+		if strings.Contains(text, "&& bd ") || strings.Contains(text, ".beads bd ") || strings.Contains(text, "Install bd 1.3.1") {
 			t.Fatalf("the guidance runs the bd on PATH, not the city's pin:\n%s", text)
 		}
 		rep := beadsSchemaMigrationReport(cityPath, startSchemaProbe(cityPath, false))
@@ -515,6 +515,39 @@ func TestStoreAheadOfBD14GuidanceNamesANewerBD(t *testing.T) {
 	}
 }
 
+// This fork's beads stores are at schema v73 under its bd 1.3.1 and v78 under
+// its bd 1.4.0 (upstream's are v66 and v74). Back on bd 1.3.1, a store bd
+// 1.4.0 migrated needs bd 1.4, in gc's guidance and in doctor alike; only a
+// store past v78 needs a bd newer than the fork's. A fork test: bd14SchemaMain
+// is 78 here, not upstream's 74.
+func TestStoreAheadOfForkBD13AtForkBD14SchemaNeedsBD14(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		dbMain       int
+		wantGuidance string
+		wantDoctor   string
+		notText      string
+	}{
+		{"a store bd 1.4.0 migrated", 78, storeAheadRemedy, "the store needs bd >= 1.4", "a newer bd than bd 1.3.1"},
+		{"a store past bd 1.4.0's schema", 79, "store needs a newer bd than bd 1.3.1; install the bd release that migrated it", "the store needs a newer bd than bd 1.3.1", "needs bd >= 1.4"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res := schemaProbeResult{BDVersion: "1.3.1", Probed: true, AheadOnly: true, Scopes: []scopeSchemaState{
+				{Kind: "city", Root: "/srv/city", CityPath: "/srv/city", State: schemaAhead, DBMain: tt.dbMain, BinaryMain: 73},
+			}}
+			text := migrationGuidanceText("/srv/city", res.BDVersion, res.Scopes)
+			if !strings.Contains(text, tt.wantGuidance) || strings.Contains(text, tt.notText) {
+				t.Fatalf("guidance for a v%d store under bd 1.3.1 must carry %q and not %q:\n%s", tt.dbMain, tt.wantGuidance, tt.notText, text)
+			}
+			rep := beadsSchemaMigrationReport("/srv/city", res)
+			r := doctor.NewBeadsSchemaMigrationCheck(func() (doctor.BeadsSchemaMigrationReport, error) { return rep, nil }).Run(&doctor.CheckContext{})
+			if r.Status != doctor.StatusError || !strings.Contains(r.Message, tt.wantDoctor) || strings.Contains(r.Message, tt.notText) {
+				t.Fatalf("doctor = %v %q, want %q and not %q", r.Status, r.Message, tt.wantDoctor, tt.notText)
+			}
+		})
+	}
+}
+
 // The ahead text never claims bd 1.3.x refuses a migrated store (bd 1.3.x
 // can open a migrated proxied store); it tells the operator never to use it
 // and that the way back is the backup.
@@ -552,6 +585,9 @@ func TestSupervisorStoreAheadCheck(t *testing.T) {
 	past14 := schemaProbeResult{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []scopeSchemaState{
 		{Kind: "city", Root: "/srv/city", CityPath: "/srv/city", State: schemaAhead, DBMain: 80, BinaryMain: 66},
 	}}
+	forkMigrated := schemaProbeResult{BDVersion: "1.3.1", Probed: true, AheadOnly: true, Scopes: []scopeSchemaState{
+		{Kind: "city", Root: "/srv/city", CityPath: "/srv/city", State: schemaAhead, DBMain: 78, BinaryMain: 73},
+	}}
 	unverified := schemaProbeResult{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []scopeSchemaState{
 		{Kind: "city", Root: "/srv/city", CityPath: "/srv/city", State: schemaCurrent},
 		{Kind: "rig", Name: "frontend", Root: "/srv/rigs/frontend", CityPath: "/srv/city", State: schemaUnverified, Detail: "unreadable schema cursor: (0 rows)"},
@@ -567,12 +603,13 @@ func TestSupervisorStoreAheadCheck(t *testing.T) {
 		{name: "cursor ahead", res: aheadCityProbe("/srv/city"), fail: true, class: initFailureStoreAhead, wantText: storeAheadRemedy},
 		{name: "opened by a newer bd", res: openedByNewerBDProbe("/srv/city"), fail: true, class: initFailureStoreAhead, wantText: storeAheadRemedy},
 		{name: "past bd 1.4's schema", res: past14, fail: true, class: initFailureStoreAhead, wantText: "a newer bd than bd 1.3.4", notText: "install bd 1.4.x"},
+		{name: "fork bd 1.3.1, a store fork bd 1.4.0 migrated", res: forkMigrated, fail: true, class: initFailureStoreAhead, wantText: "beads store ahead of bd 1.3.1 (city: schema version mismatch: database is at v78, binary knows up to v73); " + storeAheadRemedy, notText: "a newer bd than"},
 		{name: "unverified", res: unverified, fail: true, class: initFailureTransient, wantText: "frontend: unreadable schema cursor: (0 rows)", notText: "schema version mismatch"},
 		{name: "nothing ahead", res: schemaProbeResult{BDVersion: "1.3.4", Probed: true, AheadOnly: true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cityPath := initializedCityDir(t, t.TempDir())
-			stubSchemaProbe(t, "bd version 1.3.4 (x)", nil, nil)
+			stubSchemaProbe(t, "bd version "+tt.res.BDVersion+" (x)", nil, nil)
 			calls := 0
 			old := supervisorSchemaProbe
 			supervisorSchemaProbe = func(string, *config.City) schemaProbeResult { calls++; return tt.res }

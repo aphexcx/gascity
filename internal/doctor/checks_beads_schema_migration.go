@@ -7,7 +7,12 @@ import (
 
 // bd14SchemaMain is the main schema cursor of the bd 1.4 series (beads
 // v1.4.0); a store past it needs a bd newer than 1.4.
-const bd14SchemaMain = 74
+//
+// Fork patch: 78, the top main migration of this fork's bd 1.4.0, where
+// upstream's stops at 74. It moves again whenever a later beads upmerge moves
+// the fork's top main migration, together with cmd/gc's constant of the same
+// name.
+const bd14SchemaMain = 78
 
 // BeadsSchemaScope is one bd scope's schema verdict, as the gc command probed
 // it.
