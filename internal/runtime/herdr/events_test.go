@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"sync"
@@ -52,16 +51,10 @@ func (s *fakeStream) push(t *testing.T, frame string) {
 
 func (s *fakeStream) close() { _ = s.conn.Close() }
 
-// newFakeHerdrServer starts the fake on a short socket path (unix socket
-// paths have a ~104-byte limit on darwin, so t.TempDir() is too deep).
+// newFakeHerdrServer starts the fake on a private socket.
 func newFakeHerdrServer(t *testing.T) (*fakeHerdrServer, string) {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "hevt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "s.sock")
+	sock := filepath.Join(shortSocketDir(t), "s.sock")
 	f := &fakeHerdrServer{
 		t:          t,
 		subscribes: make(chan []subscribeSub, 16),
@@ -311,12 +304,7 @@ func TestSessionEventStreamReconnects(t *testing.T) {
 // subscribing before the provider's server exists is fine: the stream keeps
 // dialing and attaches once the socket appears.
 func TestSessionEventStreamAttachesWhenServerAppears(t *testing.T) {
-	dir, err := os.MkdirTemp("", "hevt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "s.sock")
+	sock := filepath.Join(shortSocketDir(t), "s.sock")
 
 	p := eventTestProvider(t, sock)
 	ctx, cancel := context.WithCancel(context.Background())
