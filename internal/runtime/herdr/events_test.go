@@ -133,6 +133,14 @@ func eventTestProvider(t *testing.T, sock string) *Provider {
 	return p
 }
 
+func TestFakeHerdrServerLongTMPDIR(t *testing.T) {
+	t.Setenv("TMPDIR", longSocketDir(t))
+	_, sock := newFakeHerdrServer(t)
+	if !eventTestProvider(t, sock).c.serverAlive() {
+		t.Fatalf("could not dial fake event server at %q", sock)
+	}
+}
+
 func recvEvent(t *testing.T, ch <-chan runtime.SessionEvent, timeout time.Duration) runtime.SessionEvent {
 	t.Helper()
 	select {
@@ -304,6 +312,7 @@ func TestSessionEventStreamReconnects(t *testing.T) {
 // subscribing before the provider's server exists is fine: the stream keeps
 // dialing and attaches once the socket appears.
 func TestSessionEventStreamAttachesWhenServerAppears(t *testing.T) {
+	t.Setenv("TMPDIR", longSocketDir(t))
 	sock := filepath.Join(shortSocketDir(t), "s.sock")
 
 	p := eventTestProvider(t, sock)
