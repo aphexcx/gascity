@@ -106,6 +106,26 @@ func setHelperPassthrough(t *testing.T) {
 	t.Cleanup(func() { extraHelperEnv = prev })
 }
 
+func TestProxyProcessMarksUnforwardedRequest(t *testing.T) {
+	p := &proxyProcessInstance{}
+	rec := httptest.NewRecorder()
+	p.HandleHTTP(rec, httptest.NewRequest(http.MethodPost, "/publish", nil), "/publish")
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("X-GC-Proxy-Not-Forwarded") != "true" {
+		t.Fatalf("local refusal: HTTP %d headers %v", rec.Code, rec.Header())
+	}
+	// The process may exit between the readiness check and the socket dial.
+	p.status.LocalState = "ready"
+	p.cmd = &exec.Cmd{}
+	p.transport = &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, &net.OpError{Op: "dial", Net: "unix", Err: syscall.ECONNREFUSED}
+	}}
+	rec = httptest.NewRecorder()
+	p.HandleHTTP(rec, httptest.NewRequest(http.MethodPost, "/publish", nil), "/publish")
+	if rec.Code != http.StatusBadGateway || rec.Header().Get("X-GC-Proxy-Not-Forwarded") != "true" {
+		t.Fatalf("dial refusal: HTTP %d headers %v", rec.Code, rec.Header())
+	}
+}
+
 func TestManagerReloadProxyProcessStartsAndProxies(t *testing.T) {
 	t.Setenv("GC_SERVICE_HELPER", "1")
 	// The helper subprocess is the same test binary. proxy_process.go seeds

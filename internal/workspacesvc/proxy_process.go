@@ -28,6 +28,7 @@ const (
 	proxyProcessReadyTimeout   = 5 * time.Second
 	proxyProcessRestartBackoff = 1 * time.Second
 	proxyProcessShutdownWait   = 2 * time.Second
+	proxyNotForwardedHeader    = "X-GC-Proxy-Not-Forwarded"
 )
 
 // Advisory service-health contract: a 2xx health_path response may carry
@@ -129,6 +130,7 @@ func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request
 	p.mu.Unlock()
 
 	if !ready {
+		w.Header().Set(proxyNotForwardedHeader, "true")
 		http.Error(w, serviceUnavailableMessage(reason), http.StatusServiceUnavailable)
 		return true
 	}
@@ -136,7 +138,16 @@ func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request
 	target := &url.URL{Scheme: "http", Host: "gc-service"}
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
+		ModifyResponse: func(resp *http.Response) error {
+			// Only this proxy can attest that a request was never forwarded.
+			resp.Header.Del(proxyNotForwardedHeader)
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			var op *net.OpError
+			if errors.As(err, &op) && op.Op == "dial" {
+				w.Header().Set(proxyNotForwardedHeader, "true")
+			}
 			http.Error(w, fmt.Sprintf("service unavailable: %v", err), http.StatusBadGateway)
 		},
 		Rewrite: func(req *httputil.ProxyRequest) {
