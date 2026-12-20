@@ -93,5 +93,6 @@ func bdProbeFileKey(resolved string, info os.FileInfo) string {
 	if !ok || !hasChangeTime {
 		return ""
 	}
-	return fmt.Sprintf("%s|%d|%d|%d|%d|%d", resolved, dev, ino, info.Size(), info.ModTime().UnixNano(), ctime)
+	// A chmod can change executability within one filesystem ctime tick.
+	return fmt.Sprintf("%s|%d|%d|%d|%d|%d|%d", resolved, dev, ino, info.Size(), info.ModTime().UnixNano(), ctime, info.Mode())
 }

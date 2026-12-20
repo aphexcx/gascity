@@ -83,26 +83,39 @@ func TestPreflightCheckAnswersAsUncachedAcrossRunnerInputMoves(t *testing.T) {
 	}
 }
 
+func workspacePathTOML(path string) string {
+	return "[workspace]\nname = \"wiring\"\n[workspace.env]\nPATH = " + strconv.Quote(path) + "\n[beads]\nprovider = \"bd\"\n"
+}
+
 // A proxied rig has a separate cached projection, but inherits the city's bd.
 func TestProxiedRigRuntimeEnvRefreshesBDPin(t *testing.T) {
 	w := newPreflightWiringCity(t)
 	t.Cleanup(func() { forgetProxiedScopeRuntimeEnv(w.city) })
+	first := t.TempDir()
+	path := first + string(os.PathListSeparator) + filepath.Dir(w.pinned)
+	w.writeFile(t, filepath.Join(w.city, "city.toml"), workspacePathTOML(path))
 	stamp := proxiedScopeRuntimeEnvStamp(w.city, w.rig)
 	cfg, err := (bdEnvOptions{}).pinConfig(w.city)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var pin proxiedBDPin
-	if err := pin.resolve(cfg, false, map[string]string{}); err != nil {
+	seed := map[string]string{}
+	if err := pin.resolve(cfg, false, seed); err != nil {
 		t.Fatal(err)
 	}
-	pin.remember(w.city, w.rig, stamp, map[string]string{"BD_BIN": w.ambient})
+	if got := seed["BD_BIN"]; got != w.pinned {
+		t.Fatalf("initial rig BD_BIN = %q, want %q", got, w.pinned)
+	}
+	pin.remember(w.city, w.rig, stamp, seed)
+	next := filepath.Join(first, "bd")
+	w.writeBD(t, next, beadstest.NewerSeriesBDVersion(), "proxied-server")
 	env, err := bdRuntimeEnvForRigWithError(w.city, nil, w.rig)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := env["BD_BIN"]; got != w.pinned {
-		t.Fatalf("cached rig BD_BIN = %q, want %q", got, w.pinned)
+	if got := env["BD_BIN"]; got != next {
+		t.Fatalf("cached rig BD_BIN = %q, want %q", got, next)
 	}
 }
 
@@ -141,7 +154,7 @@ func TestPreflightCheckFollowsProxiedBDUpgrade(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body := "[workspace]\nname = \"wiring\"\n[workspace.env]\nPATH = " + strconv.Quote(path) + "\n[beads]\nprovider = \"bd\"\n"
+			body := workspacePathTOML(path)
 			cityTOML := filepath.Join(w.city, "city.toml")
 			w.writeFile(t, cityTOML, body)
 			check := func() contract.PreflightResult {
