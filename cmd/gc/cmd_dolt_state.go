@@ -437,7 +437,11 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 				return errExit
 			}
 			locked, lockErr := tryManagedDoltLifecycleLock(lock)
-			defer releaseManagedDoltLifecycleLock(lock)
+			if locked {
+				defer releaseManagedDoltLifecycleLock(lock)
+			} else {
+				_ = lock.Close()
+			}
 			if lockErr != nil {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", lockErr) //nolint:errcheck
 				return errExit

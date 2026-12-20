@@ -5076,6 +5076,64 @@ func requireRealDoltProvider(t *testing.T) string {
 	return doltPath
 }
 
+func TestDoltShellStartManagedFailure(t *testing.T) {
+	source, err := bdpack.PackFS.ReadFile("assets/scripts/gc-beads-bd.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the report parser and both lock checks. Record the helper on
+	// fd 3 because its stdout is the report and its stderr is captured.
+	harness := extractShellFunction(t, string(source), "load_start_managed_from_gc") + "\n" +
+		extractShellFunction(t, string(source), "lock_and_check_dolt_start") + "\n" +
+		extractShellFunction(t, string(source), "op_start") + `
+exec 3>&1
+is_remote() { return 1; }
+resolve_gc_helper_bin() { echo fake_gc; }
+ensure_dolt_identity() { :; }
+connect_host() { echo localhost; }
+dolt() { exit 2; }
+flock() { [ "$*" = "-n 9" ] || exit 2; echo lock; }
+load_existing_managed_from_gc() { echo check; GC_EXISTING_MANAGED_PID=; GC_EXISTING_REUSABLE=false; }
+load_probe_managed_from_gc() { GC_PROBE_PORT_HOLDER_PID=; GC_PROBE_RUNNING=false; }
+fake_gc() {
+    [ "$1 $2" = "dolt-state start-managed" ] || return 2
+    echo helper >&3
+    printf '%s\n' "$REPORT"
+    echo "$REASON" >&2
+    return 1
+}
+wait_for_concurrent_start_ready() { echo wait; }
+log_tail_has_journal_corruption() { return 0; }
+# Stop at the first destructive operation, which must have fd 9 open again.
+attempt_journal_corruption_recovery() { echo repair >&9 || exit 2; echo repair; exit 0; }
+run_preflight_cleanup() { echo launch >&9 || exit 2; echo launch; exit 0; }
+die() { echo "$*" >&2; exit 1; }
+op_start
+`
+	for _, tc := range []struct {
+		name, report, reason, wantTrace, wantError string
+	}{
+		{"busy", "busy\ttrue", "", "lock check helper wait", ""},
+		{"publication", "ready\ttrue", "publish failed", "lock check helper", "dolt server ready but gc helper failed: publish failed"},
+		{"repair", "ready\tfalse", "", "lock check helper lock check repair", ""},
+		{"legacy", "", "", "lock check helper lock check launch", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			env := []string{
+				"PATH=/usr/bin:/bin", "TMPDIR=" + dir, "DATA_DIR=" + dir, "GC_CITY_PATH=" + dir,
+				"LOCK_FILE=" + filepath.Join(dir, "dolt.lock"), "DOLT_PORT=3307",
+				"REPORT=" + tc.report, "REASON=" + tc.reason,
+			}
+			out, stderr, err := runGCBeadsBdCommand(t, env, "sh", "-c", harness)
+			if (err != nil) != (tc.wantError != "") || strings.TrimSpace(stderr) != tc.wantError ||
+				strings.Join(strings.Fields(out), " ") != tc.wantTrace {
+				t.Fatalf("op_start: trace %q, stderr %q, err %v; want trace %q, stderr %q", out, stderr, err, tc.wantTrace, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestGcBeadsBdStartManagedDolt(t *testing.T) {
 	requireRealDoltProvider(t)
 	city := normalizePathForCompare(t.TempDir())
