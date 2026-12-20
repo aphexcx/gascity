@@ -363,6 +363,7 @@ func (p startPhaseTimings) formatLog() string {
 }
 
 type startExecutionOptions struct {
+	controllerStartedAt            time.Time
 	async                          bool
 	asyncFollowUp                  func()
 	asyncLimiter                   *asyncStartLimiter
@@ -488,6 +489,13 @@ func resolveStartStabilityWaiter(waiter startStabilityWaiter) startStabilityWait
 func withWarmClaimProbe(probe warmClaimTriggerProbe) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.warmClaimProbe = probe
+	}
+}
+
+func withControllerStartedAt(start time.Time) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		// last_woke_at is persisted at RFC3339 second precision.
+		opts.controllerStartedAt = start.Truncate(time.Second)
 	}
 }
 
