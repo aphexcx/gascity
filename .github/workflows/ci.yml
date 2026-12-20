@@ -318,7 +318,7 @@ jobs:
         if: steps.static-scope.outputs.scope != 'changed'
         run: make vet
       # Even an empty test selection runs TestMain, which can read provider credentials.
-      - name: Compile Tier C acceptance tests without running them
+      - name: Compile Tier B and Tier C acceptance tests without running them
         run: go test -c -o /dev/null -tags=acceptance_b,acceptance_c ./test/acceptance/...
       - name: Docs
         run: make check-docs
