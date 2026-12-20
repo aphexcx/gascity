@@ -436,6 +436,41 @@ class TreeCheckTests(unittest.TestCase):
         self.assertIn("cannot scan", stderr)
         self.assertNotIn(word_finding("docs/a.md", 1), stderr)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "this platform has no mkfifo")
+    def test_a_file_swapped_for_a_fifo_after_its_stat_fails_closed(self):
+        # A FIFO whose writer is connected but idle: a nonblocking read of it
+        # has nothing to return.
+        self.write("docs/a.md", b"clean\n")
+        self.git("add", "docs/a.md")
+        tracked = os.path.join(self.root, "docs", "a.md")
+        writers = []
+
+        def swap_after(real):
+            def call(path, *args, **kwargs):
+                seen = real(path, *args, **kwargs)
+                if not writers and os.fsdecode(path).endswith("a.md"):
+                    os.remove(tracked)
+                    os.mkfifo(tracked)
+                    # A writer connects only while a reader is open; it stays.
+                    reader = os.open(tracked, os.O_RDONLY | os.O_NONBLOCK)
+                    writers.append(os.open(tracked, os.O_WRONLY | os.O_NONBLOCK))
+                    os.close(reader)
+                return seen
+
+            return call
+
+        try:
+            with mock.patch.object(check.os, "stat", swap_after(os.stat)):
+                code, stderr = run_main(self.root)
+        finally:
+            for fd in writers:
+                os.close(fd)
+
+        self.assertTrue(writers)
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("cannot scan", stderr)
+        self.assertIn("docs/a.md", stderr)
+
     def test_a_path_under_a_folder_now_a_regular_file_is_checked_by_its_name_only(self):
         self.write("docs/zqxfixture7.md", b"clean\n")
         self.git("add", "docs/zqxfixture7.md")

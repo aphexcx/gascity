@@ -276,8 +276,12 @@ def _scan_entry(matcher, top_fd, rel):
             return matcher.scan_name(rel, target, "the symlink's target")
         if not stat.S_ISREG(mode):
             return []
-        # A symlink put in its place since the stat makes this open fail (ELOOP).
+        # A symlink put in its place since the stat makes this open fail
+        # (ELOOP). Anything else put there (a FIFO, whose nonblocking read
+        # can return nothing at all) is refused before a read.
         with open(os.open(name, _NO_FOLLOW, dir_fd=folder_fd), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file since its stat")
             return matcher.scan(rel, handle.read())
     finally:
         os.close(folder_fd)
