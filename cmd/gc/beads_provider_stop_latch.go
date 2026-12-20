@@ -17,15 +17,19 @@ import (
 // cooldown paces recoveries of a running city; it does not stop one of a
 // stopped city. Every gc spawner of the provider's recover op runs through one
 // of these two paths, and the script's recover op is what runs
-// `gc dolt-state recover-managed`.
+// `gc dolt-state recover-managed`. The store runner refuses a latched city's
+// bd command before it runs bd at all, since bd serves a proxied scope's read
+// by starting its proxy and Dolt child again: there a read that succeeds
+// undoes the stop as surely as a recovery does.
 //
 // The latch is process memory, not a file: it says what this process did to
 // the city, and a process that never stopped the city has nothing to refuse.
 var stoppedBeadsProviders sync.Map // normalized cityPath → struct{}
 
-// errBeadsProviderStopped is the refusal a stopped city's recovery paths
-// return in place of starting its managed Dolt server again.
-var errBeadsProviderStopped = errors.New("the city's bead provider was stopped; managed Dolt recovery is refused until the city starts again")
+// errBeadsProviderStopped is the refusal a stopped city's recovery paths and
+// its store runner return in place of starting its managed Dolt server, or
+// running bd against its store, again.
+var errBeadsProviderStopped = errors.New("the city's bead provider was stopped; its store is not read and its managed Dolt is not recovered until the city starts again")
 
 // latchBeadsProviderStopped records that this process is stopping the city's
 // bead provider.

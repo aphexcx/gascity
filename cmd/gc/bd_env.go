@@ -1872,10 +1872,21 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 // (beadsCommandRunnerForHostedCityContext), and once ctx has ended the runner
 // starts no managed-Dolt recovery and no retry: it returns the first attempt's
 // result. A recovery already under way when ctx ends runs to its own timeout,
-// and no retry follows it. envFn binds its own env resolution to ctx. The same
-// holds, whatever ctx, for a city whose bead provider this process stopped.
+// and no retry follows it. envFn binds its own env resolution to ctx.
+//
+// A command begun after this process stopped the city's bead provider runs no
+// bd at all: bd serves a proxied scope's read by starting its proxy and Dolt
+// child again, so even a read that succeeds would undo the stop
+// (beads_provider_stop_latch.go). It is refused with errBeadsProviderStopped
+// until the city starts again. A stop that lands while the first attempt is in
+// flight is answered with that attempt's result, with no recovery and no
+// retry; one that lands after that attempt has failed, during the recovery or
+// the wait before the retry, is not looked for again before the retry.
 func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath string, envFn func(dir string) (map[string]string, error)) beads.CommandRunner {
 	return func(dir, name string, args ...string) ([]byte, error) {
+		if name == "bd" && beadsProviderStopped(cityPath) {
+			return nil, errBeadsProviderStopped
+		}
 		env, envErr := envFn(dir)
 		if envErr != nil {
 			return nil, envErr
