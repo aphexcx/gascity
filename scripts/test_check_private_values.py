@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -493,6 +494,36 @@ class TreeCheckTests(unittest.TestCase):
             got,
             [name_finding("docs/[redacted].md"), folder_finding("docs/[redacted]")],
         )
+
+    @unittest.skipIf(os.geteuid() == 0, "root opens a folder whatever its mode bits")
+    @unittest.skipUnless(
+        hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH"), "this platform has no search-only open"
+    )
+    def test_folders_it_may_search_but_not_read_are_scanned(self):
+        # Mode 0o100, as git needs: search, no read.
+        self.write("a.md", b"clean\n")
+        self.write("docs/b.md", b"zqxfixture7\n")
+        self.git("add", "a.md", "docs/b.md")
+        for folder in (os.path.join(self.root, "docs"), self.root):
+            os.chmod(folder, 0o100)
+            self.addCleanup(os.chmod, folder, 0o700)
+
+        got = check.check(self.root, FIXTURE_DIGESTS, ())
+        code, stderr = run_main(self.root)
+
+        self.assertEqual(got, [word_finding("docs/b.md", 1)])
+        self.assertEqual(code, 1, stderr)
+
+
+class SearchOnlyFlagTests(unittest.TestCase):
+    def test_takes_o_path_then_o_search_then_a_plain_read(self):
+        both = types.SimpleNamespace(O_PATH=0o10000000, O_SEARCH=0o4, O_RDONLY=0)
+        search = types.SimpleNamespace(O_SEARCH=0o4, O_RDONLY=0)
+        neither = types.SimpleNamespace(O_RDONLY=0)
+
+        self.assertEqual(check._search_only(both), 0o10000000)
+        self.assertEqual(check._search_only(search), 0o4)
+        self.assertEqual(check._search_only(neither), 0)
 
 
 if __name__ == "__main__":

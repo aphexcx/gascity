@@ -93,6 +93,22 @@ _GIT_LOCATION_ENV = (
 # place never hangs the open.
 _NO_FOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
+
+def _search_only(module):
+    """Return the flag that opens a folder for search only, or O_RDONLY where module has none.
+
+    module is os (a stand-in in tests). A search-only descriptor needs only
+    the folder's search permission, as git does to reach a path through
+    it; a read open needs its read permission too. O_PATH is Linux's,
+    O_SEARCH macOS's and the BSDs'.
+    """
+    return getattr(module, "O_PATH", 0) or getattr(module, "O_SEARCH", 0) or module.O_RDONLY
+
+
+# How a folder is opened, git's top level among them: for search only where
+# the platform can, never through a symlink.
+_FOLDER = _search_only(os) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
 # Opening a folder above a tracked path fails with one of these when git sees
 # no such path in the work tree: the folder is gone, or is a regular file or
 # a symlink now (ENOTDIR or ELOOP, by platform).
@@ -225,7 +241,7 @@ def check(root, digests=None, removed_paths=REMOVED_EVIDENCE_PATHS):
     # place since git named it is never followed. git names it resolved, so
     # a checkout reached through a symlinked parent still opens.
     try:
-        top_fd = os.open(top, _NO_FOLLOW | os.O_DIRECTORY)
+        top_fd = os.open(top, _FOLDER)
     except OSError as exc:
         raise _cannot_read(matcher, top, exc) from None
     try:
@@ -296,7 +312,7 @@ def _open_folder(top_fd, folders):
     fd = os.dup(top_fd)
     for name in folders:
         try:
-            child = os.open(name, _NO_FOLLOW | os.O_DIRECTORY, dir_fd=fd)
+            child = os.open(name, _FOLDER, dir_fd=fd)
         except OSError as exc:
             if exc.errno in _NOT_IN_WORK_TREE:
                 return None
