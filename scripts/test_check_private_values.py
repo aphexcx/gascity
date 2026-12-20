@@ -454,8 +454,10 @@ class TreeCheckTests(unittest.TestCase):
                     os.mkfifo(tracked)
                     # A writer connects only while a reader is open; it stays.
                     reader = os.open(tracked, os.O_RDONLY | os.O_NONBLOCK)
-                    writers.append(os.open(tracked, os.O_WRONLY | os.O_NONBLOCK))
-                    os.close(reader)
+                    try:
+                        writers.append(os.open(tracked, os.O_WRONLY | os.O_NONBLOCK))
+                    finally:
+                        os.close(reader)
                 return seen
 
             return call
@@ -505,8 +507,8 @@ class TreeCheckTests(unittest.TestCase):
         self.write("docs/b.md", b"zqxfixture7\n")
         self.git("add", "a.md", "docs/b.md")
         for folder in (os.path.join(self.root, "docs"), self.root):
+            self.addCleanup(os.chmod, folder, os.stat(folder).st_mode & 0o7777)
             os.chmod(folder, 0o100)
-            self.addCleanup(os.chmod, folder, 0o700)
 
         got = check.check(self.root, FIXTURE_DIGESTS, ())
         code, stderr = run_main(self.root)

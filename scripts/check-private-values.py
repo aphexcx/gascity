@@ -97,10 +97,11 @@ _NO_FOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 def _search_only(module):
     """Return the flag that opens a folder for search only, or O_RDONLY where module has none.
 
-    module is os (a stand-in in tests). A search-only descriptor needs only
-    the folder's search permission, as git does to reach a path through
-    it; a read open needs its read permission too. O_PATH is Linux's,
-    O_SEARCH macOS's and the BSDs'.
+    module is os (a stand-in in tests). A search-only descriptor needs no
+    read permission on the folder, and a path is reached through it with
+    the folder's search permission, as git reaches it; a read open needs
+    the read permission too. O_PATH is Linux's, O_SEARCH macOS's and the
+    BSDs'.
     """
     return getattr(module, "O_PATH", 0) or getattr(module, "O_SEARCH", 0) or module.O_RDONLY
 
