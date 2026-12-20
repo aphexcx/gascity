@@ -215,6 +215,15 @@ func (c *transcriptCache) finishRefresh(slot *cacheSlot, err error) {
 	c.evictLocked()
 }
 
+// evictPath releases a previously admitted file when a read bypasses finishRefresh.
+func (c *transcriptCache) evictPath(cleanPath string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if slot := c.slots[cleanPath]; slot != nil {
+		c.removeLocked(slot)
+	}
+}
+
 func (c *transcriptCache) removeLocked(slot *cacheSlot) {
 	c.lru.Remove(slot.elem)
 	slot.elem = nil
@@ -256,6 +265,9 @@ func (c *transcriptCache) readView(path string, raw bool, tailCompactions int, b
 
 	f, err := os.Open(cleanPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.evictPath(cleanPath)
+		}
 		return nil, fmt.Errorf("opening session file: %w", err)
 	}
 	defer f.Close() //nolint:errcheck // read-only file
@@ -268,6 +280,7 @@ func (c *transcriptCache) readView(path string, raw bool, tailCompactions int, b
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
 	if !cacheableTranscript(info) {
+		c.evictPath(cleanPath)
 		cur, err := c.parseTranscript(f, id, size, modNano, true)
 		if err != nil {
 			return nil, err
@@ -317,6 +330,9 @@ func (c *transcriptCache) readEntries(path string) ([]*Entry, SessionDiagnostics
 
 	f, err := os.Open(cleanPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.evictPath(cleanPath)
+		}
 		return nil, SessionDiagnostics{}, fmt.Errorf("opening session file: %w", err)
 	}
 	defer f.Close() //nolint:errcheck // read-only file
@@ -329,6 +345,7 @@ func (c *transcriptCache) readEntries(path string) ([]*Entry, SessionDiagnostics
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
 	if !cacheableTranscript(info) {
+		c.evictPath(cleanPath)
 		cur, err := c.parseTranscript(f, id, size, modNano, false)
 		if err != nil {
 			return nil, SessionDiagnostics{}, err

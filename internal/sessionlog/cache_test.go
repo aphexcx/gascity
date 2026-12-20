@@ -396,19 +396,39 @@ func TestTranscriptCacheIncompleteCRLF(t *testing.T) {
 	}
 }
 
+func cacheSmallTranscript(t *testing.T, cache *transcriptCache, dir string, i int) string {
+	t.Helper()
+	path := filepath.Join(dir, fmt.Sprintf("%02d.jsonl", i))
+	line := makeMsgLine("a", "", "user", "hello", "2026-06-01T10:00:00Z")
+	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cache.readEntries(path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func growPastAdmissionLimit(t *testing.T, f *os.File, start int64, line string) {
+	t.Helper()
+	// Sparse, malformed padding keeps this fixture cheap to parse.
+	for offset := start + (1 << 16) - 1; offset < transcriptCacheMaxBytes/3; offset += 1 << 16 {
+		if _, err := f.WriteAt([]byte{'\n'}, offset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.WriteAt([]byte("\n"+line), transcriptCacheMaxBytes/3); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTranscriptCacheAdmission(t *testing.T) {
 	t.Run("rejected reads preserve a full cache", func(t *testing.T) {
 		cache := newTranscriptCache()
 		dir := t.TempDir()
 		line := makeMsgLine("a", "", "user", "hello", "2026-06-01T10:00:00Z")
 		for i := range transcriptCacheMaxEntries {
-			path := filepath.Join(dir, fmt.Sprintf("%02d.jsonl", i))
-			if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if _, _, err := cache.readEntries(path); err != nil {
-				t.Fatal(err)
-			}
+			cacheSmallTranscript(t, cache, dir, i)
 		}
 		oldest, size := cache.lru.Back(), cache.totalBytes
 		check := func(path string) {
@@ -437,15 +457,7 @@ func TestTranscriptCacheAdmission(t *testing.T) {
 		}
 		check(path)
 
-		// Sparse, malformed padding keeps this fixture cheap to parse.
-		for offset := int64(1<<16 - 1); offset < transcriptCacheMaxBytes/3; offset += 1 << 16 {
-			if _, err := f.WriteAt([]byte{'\n'}, offset); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := f.WriteAt([]byte(line), transcriptCacheMaxBytes/3); err != nil {
-			t.Fatal(err)
-		}
+		growPastAdmissionLimit(t, f, 0, line)
 		entries, _, err := cache.readEntries(path)
 		if err != nil || len(entries) != 1 || entries[0].TextContent() != "hello" {
 			t.Fatalf("oversized read returned %d entries: %v", len(entries), err)
@@ -484,6 +496,80 @@ func TestTranscriptCacheAdmission(t *testing.T) {
 			t.Fatalf("only charged %d for %d file bytes", cache.totalBytes, cache.bytesRead.Load())
 		}
 	})
+}
+
+func TestTranscriptCacheEvictsObsoleteSlot(t *testing.T) {
+	readView := func(path string) ([]*Entry, error) {
+		sess, err := ReadFile(path, 0)
+		if err != nil {
+			return nil, err
+		}
+		return sess.Messages, nil
+	}
+	for _, reader := range []struct {
+		name string
+		read func(string) ([]*Entry, error)
+	}{{"ReadFile", readView}, {"ReadFileRecords", ReadFileRecords}} {
+		for _, change := range []string{"growth", "directory", "missing"} {
+			t.Run(reader.name+"/"+change, func(t *testing.T) {
+				resetTranscriptCacheForTest()
+				t.Cleanup(resetTranscriptCacheForTest)
+				cache := defaultTranscriptCache
+				dir := t.TempDir()
+				var small []string
+				for i := range transcriptCacheMaxEntries - 1 {
+					small = append(small, cacheSmallTranscript(t, cache, dir, i))
+				}
+				wantBytes := cache.totalBytes
+				path, count := writeSizedJSONLTranscript(t, dir, 1<<20)
+				if _, err := reader.read(path); err != nil {
+					t.Fatal(err)
+				}
+				if cache.slots[path] == nil || len(cache.slots) != transcriptCacheMaxEntries || cache.totalBytes <= wantBytes {
+					t.Fatal("expected a full cache including the large transcript")
+				}
+
+				if change == "growth" {
+					f, err := os.OpenFile(path, os.O_WRONLY, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = f.Close() })
+					line := makeMsgLine("last", fmt.Sprintf("msg-%06d", count), "user", "new", "2026-06-01T12:01:00Z")
+					growPastAdmissionLimit(t, f, cache.slots[path].cur.size, line)
+				} else {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+					if change == "directory" {
+						if err := os.Mkdir(path, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				entries, err := reader.read(path)
+				if change == "growth" {
+					if err != nil || len(entries) != count+1 || entries[count].UUID != "last" {
+						t.Fatalf("expected fresh contents, got %d entries, error %v", len(entries), err)
+					}
+				} else if err == nil || (change == "missing" && !errors.Is(err, os.ErrNotExist)) {
+					t.Fatalf("unexpected error for %s: %v", change, err)
+				}
+				if cache.slots[path] != nil || cache.totalBytes != wantBytes || cache.lru.Len() != len(small) {
+					t.Errorf("obsolete slot retained: %d bytes, want %d", cache.totalBytes, wantBytes)
+				}
+				next := cacheSmallTranscript(t, cache, dir, len(small))
+				if cache.slots[next] == nil {
+					t.Error("next valid transcript was not admitted")
+				}
+				for _, good := range small {
+					if cache.slots[good] == nil {
+						t.Errorf("next admission evicted %s", filepath.Base(good))
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestTranscriptCacheForkAndCompactBoundaryFallback(t *testing.T) {
