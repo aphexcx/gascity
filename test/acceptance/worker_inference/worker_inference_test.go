@@ -5210,28 +5210,6 @@ func seedGeminiFolderTrust(configPath, projectDir string) error {
 	return os.WriteFile(configPath, append(encoded, '\n'), 0o600)
 }
 
-// Retain this probe until the test resource ledger's subprocess baseline can be lowered with it.
-func tmuxSessionExists(name string) (bool, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return false, nil
-	}
-	tmuxPath, err := exec.LookPath("tmux")
-	if err != nil {
-		return false, fmt.Errorf("tmux not found: %w", err)
-	}
-	cmd := exec.Command(tmuxPath, "has-session", "-t", name)
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return true, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		return false, nil
-	}
-	return false, fmt.Errorf("tmux has-session %q: %w\n%s", name, err, strings.TrimSpace(string(out)))
-}
-
 func tmuxSessionExistsOnCitySocket(cityDir, name string) (bool, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -5285,45 +5263,6 @@ func tmuxSessionLive(cityDir, name string) (bool, error) {
 		}
 	}
 	return false, nil
-}
-
-// Retain this poller until the test resource ledger's fixed-sleep baseline can be lowered with it.
-func waitForGeminiProbeStartupReady(cityDir, sessionName string, timeout time.Duration) (string, error) {
-	deadline := time.Now().Add(timeout)
-	var (
-		lastPane string
-		lastErr  error
-	)
-	for time.Now().Before(deadline) {
-		pane, err := captureTmuxPane(cityDir, sessionName, 80)
-		if err != nil {
-			lastErr = err
-		} else {
-			lastPane = pane
-			if geminiProbePaneReadyForTask(pane) {
-				return pane, nil
-			}
-			lastErr = fmt.Errorf("gemini probe pane not ready for first task")
-		}
-		time.Sleep(2 * time.Second)
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("gemini probe pane did not become ready for first task")
-	}
-	return lastPane, lastErr
-}
-
-func geminiProbePaneReadyForTask(pane string) bool {
-	lower := strings.ToLower(pane)
-	if !strings.Contains(lower, "type your message") {
-		return false
-	}
-	if strings.Contains(lower, "waiting for authentication") {
-		return false
-	}
-	return strings.Contains(lower, "first task") ||
-		strings.Contains(lower, "how can i help") ||
-		strings.Contains(lower, "ready")
 }
 
 func captureTmuxPane(cityDir, name string, lines int) (string, error) {
