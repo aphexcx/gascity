@@ -375,7 +375,9 @@ func TestSessionHandleSkipsSidecarForWorkdirOnlyProvider(t *testing.T) {
 		t.Fatalf("KeyedTranscriptPath(gemini) = %q, %v; want \"\", nil", path, err)
 	}
 
-	handle.writeTranscriptSessionMeta()
+	if !handle.writeTranscriptSessionMeta() {
+		t.Fatal("workdir-only provider left an impossible sidecar write pending")
+	}
 
 	// No sidecar anywhere under root.
 	var found []string

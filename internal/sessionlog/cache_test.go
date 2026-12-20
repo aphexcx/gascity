@@ -1,6 +1,8 @@
 package sessionlog
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -250,6 +252,52 @@ func TestTranscriptCacheInvalidatesOnSameSizeRewrite(t *testing.T) {
 	}
 }
 
+func TestTranscriptCacheUnsampledInteriorEdits(t *testing.T) {
+	const ts = "2026-06-01T10:00:00Z"
+	for _, name := range []string{"restored mtime", "edit then append"} {
+		t.Run(name, func(t *testing.T) {
+			cache := newTranscriptCache()
+			path := filepath.Join(t.TempDir(), "session.jsonl")
+			initial := makeMsgLine("a", "", "user", "first", ts) +
+				makeMsgLine("b", "a", "assistant", "old", ts) +
+				makeMsgLine("c", "b", "user", "last", ts)
+			if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !fileIdentityFromInfo(info).hasID {
+				t.Skip("cache reuse requires a file identity")
+			}
+			if _, _, err := cache.readEntries(path); err != nil {
+				t.Fatal(err)
+			}
+			edited := strings.Replace(initial, "old", "new", 1)
+			if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want := 3
+			if name == "restored mtime" {
+				if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				appendLine(t, path, makeMsgLine("d", "c", "assistant", "appended", ts))
+				want++
+			}
+			got, _, err := cache.readEntries(path)
+			if err != nil || len(got) != want {
+				t.Fatalf("read %d entries, want %d: %v", len(got), want, err)
+			}
+			if got[1].TextContent() != "old" || (want == 4 && got[3].TextContent() != "appended") {
+				t.Fatalf("unexpected sampled result: middle=%q last=%q", got[1].TextContent(), got[want-1].TextContent())
+			}
+		})
+	}
+}
+
 func checkAgainstFreshParse(t *testing.T, cache *transcriptCache, path string) {
 	t.Helper()
 	for _, raw := range []bool{false, true} {
@@ -349,6 +397,61 @@ func TestTranscriptCacheIncompleteCRLF(t *testing.T) {
 }
 
 func TestTranscriptCacheAdmission(t *testing.T) {
+	t.Run("rejected reads preserve a full cache", func(t *testing.T) {
+		cache := newTranscriptCache()
+		dir := t.TempDir()
+		line := makeMsgLine("a", "", "user", "hello", "2026-06-01T10:00:00Z")
+		for i := range transcriptCacheMaxEntries {
+			path := filepath.Join(dir, fmt.Sprintf("%02d.jsonl", i))
+			if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := cache.readEntries(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		oldest, size := cache.lru.Back(), cache.totalBytes
+		check := func(path string) {
+			t.Helper()
+			if len(cache.loading) != 0 || cache.slots[path] != nil || cache.lru.Back() != oldest ||
+				cache.totalBytes != size || len(cache.slots) != transcriptCacheMaxEntries {
+				t.Errorf("read of %s displaced a good entry or retained a rejected slot", filepath.Base(path))
+			}
+		}
+		if _, err := cache.readView(dir, false, 0, "", ""); err == nil {
+			t.Fatal("directory read succeeded")
+		}
+		check(dir)
+
+		path := filepath.Join(dir, "large.jsonl")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		if err := f.Truncate(maxParseLineBytes + 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := cache.readEntries(path); !errors.Is(err, bufio.ErrTooLong) {
+			t.Fatalf("overlong line: got %v, want ErrTooLong", err)
+		}
+		check(path)
+
+		// Sparse, malformed padding keeps this fixture cheap to parse.
+		for offset := int64(1<<16 - 1); offset < transcriptCacheMaxBytes/3; offset += 1 << 16 {
+			if _, err := f.WriteAt([]byte{'\n'}, offset); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := f.WriteAt([]byte(line), transcriptCacheMaxBytes/3); err != nil {
+			t.Fatal(err)
+		}
+		entries, _, err := cache.readEntries(path)
+		if err != nil || len(entries) != 1 || entries[0].TextContent() != "hello" {
+			t.Fatalf("oversized read returned %d entries: %v", len(entries), err)
+		}
+		check(path)
+	})
 	t.Run("failed opens", func(t *testing.T) {
 		cache := newTranscriptCache()
 		path := filepath.Join(t.TempDir(), "absent")
@@ -365,8 +468,9 @@ func TestTranscriptCacheAdmission(t *testing.T) {
 	t.Run("oversize", func(t *testing.T) {
 		cache := newTranscriptCache()
 		slot := cache.getOrCreateSlot("large")
-		cache.updateSlotSize(slot, transcriptCacheMaxBytes+1)
-		if cache.totalBytes != 0 || len(cache.slots) != 0 || cache.lru.Len() != 0 {
+		slot.cur = &cachedTranscript{size: transcriptCacheMaxBytes/3 + 1}
+		cache.finishRefresh(slot, nil)
+		if cache.totalBytes != 0 || len(cache.slots) != 0 || cache.lru.Len() != 0 || len(cache.loading) != 0 {
 			t.Fatalf("retained oversized slot: %d bytes", cache.totalBytes)
 		}
 	})

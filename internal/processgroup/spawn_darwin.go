@@ -340,19 +340,58 @@ func startDetachedPosixSpawn(cmd *exec.Cmd) (*os.Process, error) {
 	return os.FindProcess(pid)
 }
 
+func closeFiles(files []*os.File) {
+	for _, f := range files {
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+}
+
+func watchSpawnCancel(ctx context.Context, cmd *exec.Cmd, kill func() error, waitDone <-chan struct{}, parentPipes []*os.File, copies <-chan error) (*time.Timer, error) {
+	select {
+	case <-waitDone:
+		return nil, nil
+	case <-ctx.Done():
+	}
+	cancel := cmd.Cancel
+	if cancel == nil {
+		cancel = kill
+	}
+	var cancelErr error
+	if err := cancel(); err == nil {
+		cancelErr = ctx.Err()
+	} else if !errors.Is(err, os.ErrProcessDone) {
+		cancelErr = fmt.Errorf("exec: canceling Cmd: %w", err)
+	}
+	if cmd.WaitDelay == 0 {
+		return nil, cancelErr
+	}
+	timer := time.NewTimer(cmd.WaitDelay)
+	select {
+	case <-waitDone:
+		return timer, cancelErr
+	case <-timer.C:
+		if err := kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			cancelErr = fmt.Errorf("exec: killing Cmd: %w", err)
+		}
+		// Wait drains one result per pipe only after this watcher returns.
+		// Report the expired delay before closing an outstanding copy can
+		// turn it into a misleading file-closed error.
+		if cancelErr == nil && len(copies) < len(parentPipes) {
+			cancelErr = exec.ErrWaitDelay
+		}
+		closeFiles(parentPipes)
+		return nil, cancelErr
+	}
+}
+
 func runPosixSpawn(ctx context.Context, cmd *exec.Cmd) error {
 	var actions [3]C.gc_fd_action
 	var keepAlive []any
 	var childClose []*os.File
 	var parentPipes []*os.File
 
-	closeFiles := func(files []*os.File) {
-		for _, f := range files {
-			if f != nil {
-				_ = f.Close()
-			}
-		}
-	}
 	cleanupOnError := func() {
 		closeFiles(childClose)
 		closeFiles(parentPipes)
@@ -489,33 +528,7 @@ func runPosixSpawn(ctx context.Context, cmd *exec.Cmd) error {
 		waitDone, watchDone = make(chan struct{}), make(chan struct{})
 		go func() {
 			defer close(watchDone)
-			select {
-			case <-waitDone:
-				return
-			case <-ctx.Done():
-			}
-			cancel := cmd.Cancel
-			if cancel == nil {
-				cancel = proc.Kill
-			}
-			if err := cancel(); err == nil {
-				cancelErr = ctx.Err()
-			} else if !errors.Is(err, os.ErrProcessDone) {
-				cancelErr = fmt.Errorf("exec: canceling Cmd: %w", err)
-			}
-			if cmd.WaitDelay == 0 {
-				return
-			}
-			timer = time.NewTimer(cmd.WaitDelay)
-			select {
-			case <-waitDone:
-			case <-timer.C:
-				if err := proc.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-					cancelErr = fmt.Errorf("exec: killing Cmd: %w", err)
-				}
-				closeFiles(parentPipes)
-				timer = nil
-			}
+			timer, cancelErr = watchSpawnCancel(ctx, cmd, proc.Kill, waitDone, parentPipes, ioErrCh)
 		}()
 	}
 
@@ -528,7 +541,7 @@ func runPosixSpawn(ctx context.Context, cmd *exec.Cmd) error {
 
 	var copyErr error
 	var deadline <-chan time.Time
-	if timer == nil && cmd.WaitDelay > 0 && len(copyFns) > 0 && cancelErr == nil {
+	if timer == nil && cmd.WaitDelay > 0 && len(ioErrCh) < len(copyFns) && cancelErr == nil {
 		timer = time.NewTimer(cmd.WaitDelay)
 	}
 	if timer != nil {

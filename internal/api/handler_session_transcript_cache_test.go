@@ -294,6 +294,39 @@ func TestTranscriptCacheCountsNestedToolPayloads(t *testing.T) {
 	}
 }
 
+func TestStructuredTranscriptCachesWorkdirOnlyProvider(t *testing.T) {
+	enabled := transcriptmeta.Enabled()
+	transcriptmeta.SetEnabled(true)
+	t.Cleanup(func() { transcriptmeta.SetEnabled(enabled) })
+
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	root := t.TempDir()
+	srv.sessionLogSearchPaths = []string{root}
+	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	info, err := mgr.CreateSession(t.Context(), session.CreateOptions{
+		Template: "myrig/worker", Command: "gemini", Provider: "gemini", WorkDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "gemini-error-message"
+	if err := mgr.PersistSessionKey(info.ID, key); err != nil {
+		t.Fatal(err)
+	}
+	writeStructuredGeminiErrorFixture(t, root, info.WorkDir, key)
+	url := cityURL(fs, "/session/") + info.ID + "/transcript?format=structured"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Gemini stream interrupted") {
+		t.Fatalf("expected structured history, got %d: %s", w.Code, w.Body.String())
+	}
+	if len(srv.transcriptCache.entries) != 1 {
+		t.Fatal("workdir-only structured history was not cached")
+	}
+}
+
 func TestHandleSessionTranscriptRetriesSidecar(t *testing.T) {
 	enabled := transcriptmeta.Enabled()
 	transcriptmeta.SetEnabled(true)
@@ -320,6 +353,30 @@ func TestHandleSessionTranscriptRetriesSidecar(t *testing.T) {
 	data, err := os.ReadFile(sidecar)
 	if err != nil || strings.TrimSpace(string(data)) != info.ID {
 		t.Fatalf("second request did not restore session correlation: %q, %v", data, err)
+	}
+}
+
+func BenchmarkStructuredTranscriptFullHistoryMiss(b *testing.B) {
+	const size = 8 << 20
+	fs, h, info, path := setupTranscriptBenchSession(b, size)
+	url := cityURL(fs, "/session/") + info.ID + "/transcript?format=structured"
+	request := func() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil))
+		if w.Code != http.StatusOK || w.Body.Len() < size/2 {
+			b.Fatalf("expected full history, got %d (%d bytes)", w.Code, w.Body.Len())
+		}
+	}
+	request()
+	parent := "tail-02-03"
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		b.StopTimer()
+		id := fmt.Sprintf("next-%d", i)
+		appendTranscriptTurn(b, path, parent, id)
+		parent = id
+		b.StartTimer()
+		request()
 	}
 }
 

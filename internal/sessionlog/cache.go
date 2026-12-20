@@ -111,6 +111,7 @@ type cacheSlot struct {
 type transcriptCache struct {
 	mu         sync.Mutex
 	slots      map[string]*cacheSlot
+	loading    map[string]*cacheSlot // concurrent first reads share a scan outside the LRU
 	lru        *list.List
 	totalBytes int64
 
@@ -123,8 +124,9 @@ type transcriptCache struct {
 
 func newTranscriptCache() *transcriptCache {
 	return &transcriptCache{
-		slots: make(map[string]*cacheSlot),
-		lru:   list.New(),
+		slots:   make(map[string]*cacheSlot),
+		loading: make(map[string]*cacheSlot),
+		lru:     list.New(),
 	}
 }
 
@@ -153,6 +155,7 @@ func snapshotTranscriptCacheStatsForTest() transcriptCacheStats {
 func (c *transcriptCache) reset() {
 	c.mu.Lock()
 	c.slots = make(map[string]*cacheSlot)
+	c.loading = make(map[string]*cacheSlot)
 	c.lru = list.New()
 	c.totalBytes = 0
 	c.mu.Unlock()
@@ -171,22 +174,38 @@ func (c *transcriptCache) getOrCreateSlot(cleanPath string) *cacheSlot {
 		}
 		return slot
 	}
+	if slot := c.loading[cleanPath]; slot != nil {
+		return slot
+	}
 	slot := &cacheSlot{path: cleanPath}
-	slot.elem = c.lru.PushFront(slot)
-	c.slots[cleanPath] = slot
-	c.evictLocked()
+	c.loading[cleanPath] = slot
 	return slot
 }
 
-func (c *transcriptCache) updateSlotSize(slot *cacheSlot, newSize int64) {
+// finishRefresh runs with slot.mu held. Only a successful, in-budget scan
+// can displace a cached transcript. A failed refresh leaves an old view intact.
+func (c *transcriptCache) finishRefresh(slot *cacheSlot, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if existing, ok := c.slots[slot.path]; !ok || existing != slot {
+	loading := c.loading[slot.path] == slot
+	if loading {
+		delete(c.loading, slot.path)
+	} else if c.slots[slot.path] != slot {
+		return // evicted or reset during the scan
+	}
+	if err != nil {
 		return
 	}
+	newSize := slot.cur.estimatedHeap()
 	if newSize > transcriptCacheMaxBytes {
-		c.removeLocked(slot)
+		if !loading {
+			c.removeLocked(slot)
+		}
 		return
+	}
+	if loading {
+		slot.elem = c.lru.PushFront(slot)
+		c.slots[slot.path] = slot
 	}
 	c.totalBytes += newSize - slot.accountedSize
 	slot.accountedSize = newSize
@@ -217,6 +236,10 @@ func (ct *cachedTranscript) estimatedHeap() int64 {
 	return max(3*ct.size, 2*ct.size+int64(len(ct.entries))*768)
 }
 
+func cacheableTranscript(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() <= transcriptCacheMaxBytes/3
+}
+
 func (c *transcriptCache) readSession(path string, raw bool, tailCompactions int, beforeMessageID, afterMessageID string) (*Session, error) {
 	sess, err := c.readView(path, raw, tailCompactions, beforeMessageID, afterMessageID)
 	if err != nil {
@@ -244,6 +267,13 @@ func (c *transcriptCache) readView(path string, raw bool, tailCompactions int, b
 	id := fileIdentityFromInfo(info)
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
+	if !cacheableTranscript(info) {
+		cur, err := c.parseTranscript(f, id, size, modNano, true)
+		if err != nil {
+			return nil, err
+		}
+		return buildSessionView(cleanPath, cur, raw, tailCompactions, beforeMessageID, afterMessageID), nil
+	}
 	slot := c.getOrCreateSlot(cleanPath)
 
 	// Fast path: unchanged file under read lock.
@@ -268,11 +298,12 @@ func (c *transcriptCache) readView(path string, raw bool, tailCompactions int, b
 		return sess, nil
 	}
 
-	if err := c.refreshSlotLocked(slot, f, id, size, modNano, true); err != nil {
+	err = c.refreshSlotLocked(slot, f, id, size, modNano, true)
+	c.finishRefresh(slot, err)
+	if err != nil {
 		slot.mu.Unlock()
 		return nil, err
 	}
-	c.updateSlotSize(slot, slot.cur.estimatedHeap())
 	sess := buildSessionView(cleanPath, slot.cur, raw, tailCompactions, beforeMessageID, afterMessageID)
 	slot.mu.Unlock()
 
@@ -297,6 +328,13 @@ func (c *transcriptCache) readEntries(path string) ([]*Entry, SessionDiagnostics
 	id := fileIdentityFromInfo(info)
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
+	if !cacheableTranscript(info) {
+		cur, err := c.parseTranscript(f, id, size, modNano, false)
+		if err != nil {
+			return nil, SessionDiagnostics{}, err
+		}
+		return cur.entries, cur.diagnostics, nil
+	}
 	slot := c.getOrCreateSlot(cleanPath)
 
 	slot.mu.RLock()
@@ -318,11 +356,12 @@ func (c *transcriptCache) readEntries(path string) ([]*Entry, SessionDiagnostics
 		return entries, diag, nil
 	}
 
-	if err := c.refreshSlotLocked(slot, f, id, size, modNano, false); err != nil {
+	err = c.refreshSlotLocked(slot, f, id, size, modNano, false)
+	c.finishRefresh(slot, err)
+	if err != nil {
 		slot.mu.Unlock()
 		return nil, SessionDiagnostics{}, err
 	}
-	c.updateSlotSize(slot, slot.cur.estimatedHeap())
 	entries := cloneEntries(slot.cur.entries)
 	diag := slot.cur.diagnostics
 	slot.mu.Unlock()
@@ -330,6 +369,9 @@ func (c *transcriptCache) readEntries(path string) ([]*Entry, SessionDiagnostics
 	return entries, diag, nil
 }
 
+// Claude Code appends to transcripts. Sampling cannot detect an interior
+// rewrite outside the samples if the writer restores size and mtime, or
+// if it appends before the next read and the resume samples still match.
 func matchesUnchanged(f *os.File, cur *cachedTranscript, id fileIdentity, size, modNano int64) bool {
 	if !cur.id.hasID || !id.hasID || cur.id.dev != id.dev || cur.id.ino != id.ino {
 		return false
@@ -444,10 +486,17 @@ func (c *transcriptCache) refreshSlotLocked(slot *cacheSlot, f *os.File, id file
 		return nil
 	}
 
-	// Full parse from byte 0.
+	next, err := c.parseTranscript(f, id, statSize, modNano, needDAG)
+	if err == nil {
+		slot.cur = next
+	}
+	return err
+}
+
+func (c *transcriptCache) parseTranscript(f *os.File, id fileIdentity, statSize, modNano int64, needDAG bool) (*cachedTranscript, error) {
 	parsed, err := parseJSONLFromOffset(f, 0, statSize)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	c.fullReads.Add(1)
 	c.bytesRead.Add(parsed.bytesConsumed)
@@ -490,8 +539,7 @@ func (c *transcriptCache) refreshSlotLocked(slot *cacheSlot, f *os.File, id file
 	if needDAG {
 		next.rebuildDAG()
 	}
-	slot.cur = next
-	return nil
+	return next, nil
 }
 
 type jsonlParseChunk struct {
