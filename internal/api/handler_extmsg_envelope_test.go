@@ -26,14 +26,14 @@ func extmsgEnvelopeFixtures() []struct {
 		{
 			name: "human",
 			reminder: extmsgNotifyReminder{
-				Provider: "slack", ConversationID: "C123", ActorDisplay: "Afik Cohen",
+				Provider: "slack", ConversationID: "C123", ActorDisplay: "Alice Example",
 				ActorKind: "human", Text: "status?", Handle: "worker",
 				ProviderMessageID: "1700000002.0002", ReplyInstructions: instructions,
 			},
 			long: `<system-reminder>
 New message in shared conversation slack/C123:
 
-- Afik Cohen (human): status?
+- Alice Example (human): status?
 
 Message id: 1700000002.0002
 
@@ -45,7 +45,7 @@ Prefix your reply with **worker:**.
 		{
 			name: "thread",
 			reminder: extmsgNotifyReminder{
-				Provider: "slack", ConversationID: "C123", ActorDisplay: "Afik Cohen",
+				Provider: "slack", ConversationID: "C123", ActorDisplay: "Alice Example",
 				ActorKind: "human", Text: "status?", Handle: "worker",
 				ProviderMessageID: "1700000002.0002", ReplyToMessageID: "1700000001.0001",
 				ReplyInstructions: instructions,
@@ -53,7 +53,7 @@ Prefix your reply with **worker:**.
 			long: `<system-reminder>
 New message in shared conversation slack/C123:
 
-- Afik Cohen (human): status?
+- Alice Example (human): status?
 
 Message id: 1700000002.0002 (in thread 1700000001.0001)
 
@@ -125,7 +125,7 @@ func TestFormatExtmsgNotifyReminderShortGolden(t *testing.T) {
 		"human": `<system-reminder>
 Slack C123:
 
-- Afik Cohen (human): status?
+- Alice Example (human): status?
 
 ts=1700000002.0002
 
@@ -136,7 +136,7 @@ Prefix your reply with **worker:**.
 		"thread": `<system-reminder>
 Slack C123:
 
-- Afik Cohen (human): status?
+- Alice Example (human): status?
 
 ts=1700000002.0002 (thread=1700000001.0001)
 
@@ -237,10 +237,10 @@ func TestExtMsgAdapterEnvelopeRegistrationDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name, field, header, footer string
 	}{
-		{"omitted", "", "New message in shared conversation slack/C0ASAPRETDK:", "Message id: msg-1 (in thread root-1)"},
-		{"short", `,"envelope_format":"short"`, "Slack C0ASAPRETDK:", "ts=msg-1 (thread=root-1)"},
-		{"long", `,"envelope_format":"long"`, "New message in shared conversation slack/C0ASAPRETDK:", "Message id: msg-1 (in thread root-1)"},
-		{"empty", `,"envelope_format":""`, "New message in shared conversation slack/C0ASAPRETDK:", "Message id: msg-1 (in thread root-1)"},
+		{"omitted", "", "New message in shared conversation slack/C0EXAMPLE01:", "Message id: msg-1 (in thread root-1)"},
+		{"short", `,"envelope_format":"short"`, "Slack C0EXAMPLE01:", "ts=msg-1 (thread=root-1)"},
+		{"long", `,"envelope_format":"long"`, "New message in shared conversation slack/C0EXAMPLE01:", "Message id: msg-1 (in thread root-1)"},
+		{"empty", `,"envelope_format":""`, "New message in shared conversation slack/C0EXAMPLE01:", "Message id: msg-1 (in thread root-1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := `{"provider":"slack","account_id":"acct-1","reply_instructions":"Reply to {conversation_id}."` + tc.field + `}`
@@ -266,7 +266,7 @@ func TestExtMsgAdapterEnvelopeRegistrationDelivery(t *testing.T) {
 					continue
 				}
 				count++
-				want := "<system-reminder>\n" + tc.header + "\n\n- alice (human): ping\n\n" + tc.footer + "\n\nReply to C0ASAPRETDK.\n</system-reminder>"
+				want := "<system-reminder>\n" + tc.header + "\n\n- alice (human): ping\n\n" + tc.footer + "\n\nReply to C0EXAMPLE01.\n</system-reminder>"
 				if call.Message != want {
 					t.Errorf("delivered reminder=%q, want %q", call.Message, want)
 				}

@@ -886,7 +886,7 @@ func TestFormatExtmsgNotifyReminderAdapterReplyInstructions(t *testing.T) {
 		got := formatExtmsgNotifyReminder(extmsgNotifyReminder{
 			Provider:          "slack",
 			ConversationID:    "C123",
-			ActorDisplay:      "Afik Cohen",
+			ActorDisplay:      "Alice Example",
 			ActorKind:         "human",
 			Text:              "status?",
 			Handle:            "mayor",
@@ -916,7 +916,7 @@ func TestFormatExtmsgNotifyReminderAdapterReplyInstructions(t *testing.T) {
 		got := formatExtmsgNotifyReminder(extmsgNotifyReminder{
 			Provider:          "slack",
 			ConversationID:    "C123",
-			ActorDisplay:      "Afik Cohen",
+			ActorDisplay:      "Alice Example",
 			ActorKind:         "human",
 			Text:              "status?",
 			Handle:            "mayor",

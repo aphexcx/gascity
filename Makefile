@@ -315,6 +315,12 @@ check-gomod-replace:
 check-core-boundary:
 	bash scripts/check-core-boundary.sh
 
+## check-private-values: refuse the private values and the run capture this public tree removed
+.PHONY: check-private-values
+check-private-values:
+	PYTHONDONTWRITEBYTECODE=1 python3 -S -m unittest discover -s scripts -p 'test_check_private_values.py'
+	PYTHONDONTWRITEBYTECODE=1 python3 -S scripts/check-private-values.py
+
 ## check-native-dependency-surface: guard native beads dependency and binary growth
 check-native-dependency-surface:
 	bash scripts/check-native-dependency-surface.sh

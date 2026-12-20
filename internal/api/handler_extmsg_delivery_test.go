@@ -116,7 +116,7 @@ func notifyDeliveryFixture(t *testing.T) (*fakeState, *Server, extmsg.Conversati
 		ScopeID:        "guild-1",
 		Provider:       "slack",
 		AccountID:      "acct-1",
-		ConversationID: "C0ASAPRETDK",
+		ConversationID: "C0EXAMPLE01",
 		Kind:           extmsg.ConversationRoom,
 	}
 	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}
@@ -174,7 +174,7 @@ func TestExtmsgNotifyMembersReceiptMatchesWhatWasActuallySent(t *testing.T) {
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation: ref,
-		ActorDisplay: "Afik",
+		ActorDisplay: "Alice",
 		ActorKind:    "human",
 		Text:         "ship it",
 	})
@@ -243,7 +243,7 @@ func TestExtmsgNotifyMembersReceiptCannotClaimDeliveryWhenRuntimeFails(t *testin
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation: ref,
-		ActorDisplay: "Afik",
+		ActorDisplay: "Alice",
 		ActorKind:    "human",
 		Text:         "ship it",
 	})
@@ -308,7 +308,7 @@ func TestExtmsgNotifyMembersReportsUnresolvableMemberAsUndelivered(t *testing.T)
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation: ref,
-		ActorDisplay: "Afik",
+		ActorDisplay: "Alice",
 		ActorKind:    "human",
 		Text:         "anyone home?",
 	})
@@ -364,7 +364,7 @@ func TestExtmsgNotifyMembersReceiptHonorsRuntimeThatDeclinesToVouch(t *testing.T
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation: ref,
-		ActorDisplay: "Afik",
+		ActorDisplay: "Alice",
 		ActorKind:    "human",
 		Text:         "ship it",
 	})
@@ -477,10 +477,10 @@ func TestExtmsgNotifyMembersReportsUnconfirmedSubmitAsPendingWithFullBytes(t *te
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation:      ref,
-		ActorDisplay:      "Taylor",
+		ActorDisplay:      "Bob",
 		ActorKind:         "human",
 		Text:              "are we still on for 3?",
-		ProviderMessageID: "1787905440.672959",
+		ProviderMessageID: "1722222222.000300",
 	})
 	if notifyErr != nil {
 		t.Fatalf("extmsgNotifyMembers: %v", notifyErr)
@@ -526,7 +526,7 @@ func TestExtmsgOwnershipLossCarriesTerminalHoldThroughReceipt(t *testing.T) {
 		t.Fatal("first fan-out was not claimed")
 	}
 	members, err := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
-		Conversation: ref, ActorDisplay: "Taylor", ActorKind: "human", Text: msg.Text, ProviderMessageID: msg.ProviderMessageID,
+		Conversation: ref, ActorDisplay: "Bob", ActorKind: "human", Text: msg.Text, ProviderMessageID: msg.ProviderMessageID,
 	})
 	if err != nil || len(members) != 2 {
 		t.Fatalf("notify: members=%+v err=%v", members, err)
@@ -595,9 +595,9 @@ func TestHandleExtMsgInboundRedeliveryRetriesAfterFailedNotify(t *testing.T) {
 
 	body := map[string]any{
 		"message": map[string]any{
-			"provider_message_id": "1785354286.000100",
+			"provider_message_id": "1711111111.000100",
 			"conversation":        conversationBody(ref),
-			"actor":               map[string]any{"id": "user-1", "display_name": "Afik", "is_bot": false},
+			"actor":               map[string]any{"id": "user-1", "display_name": "Alice", "is_bot": false},
 			"text":                "ship it",
 			"received_at":         time.Now().UTC().Format(time.RFC3339),
 		},
@@ -692,7 +692,7 @@ func TestExtmsgClaimInboundFanoutFollowsFirstDeliveryEvidence(t *testing.T) {
 	srv.inboundReceipts = store
 	city := fs.CityName()
 	ref := extmsg.ConversationRef{ScopeID: "guild-1", Provider: "slack", AccountID: "acct-1", ConversationID: "C1", Kind: extmsg.ConversationRoom}
-	msg := extmsg.ExternalInboundMessage{Conversation: ref, ProviderMessageID: "1785354286.000100", Text: "ship it"}
+	msg := extmsg.ExternalInboundMessage{Conversation: ref, ProviderMessageID: "1711111111.000100", Text: "ship it"}
 	key := extmsg.InboundMessageKey(ref, msg.ProviderMessageID)
 	dup := &extmsg.InboundResult{Duplicate: true}
 	member := func(st extmsg.InboundDeliveryStatus, delivered int) []extmsg.InboundDeliveryMember {
@@ -859,7 +859,7 @@ func (p *gatedNudgeProvider) Nudge(name string, content []runtime.ContentBlock) 
 // written, its claim is not yet made) while the duplicate runs to completion;
 // then the frozen request is released and must find the duplicate's claim.
 func TestHandleExtMsgInboundConcurrentDeliveriesFanOutOnce(t *testing.T) {
-	const providerMessageID = "1785354286.000100"
+	const providerMessageID = "1711111111.000100"
 
 	type fixture struct {
 		fs       *fakeState
@@ -890,7 +890,7 @@ func TestHandleExtMsgInboundConcurrentDeliveriesFanOutOnce(t *testing.T) {
 			"message": map[string]any{
 				"provider_message_id": providerMessageID,
 				"conversation":        conversationBody(ref),
-				"actor":               map[string]any{"id": "user-1", "display_name": "Afik", "is_bot": false},
+				"actor":               map[string]any{"id": "user-1", "display_name": "Alice", "is_bot": false},
 				"text":                "ship it",
 				"received_at":         time.Now().UTC().Format(time.RFC3339),
 			},

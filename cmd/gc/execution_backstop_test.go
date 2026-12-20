@@ -494,7 +494,7 @@ func TestExecutionBackstopHoldsOnLivePinnedCheckpointWhenSnapshotIsStale(t *test
 	f.pin(t)
 	staleWork := f.work
 	if err := f.store.SetMetadataBatch(f.work.ID, map[string]string{
-		beadmeta.CheckpointMetadataKey: "afik-review",
+		beadmeta.CheckpointMetadataKey: "owner-review",
 	}); err != nil {
 		t.Fatalf("marking the live work bead as a checkpoint hold: %v", err)
 	}
@@ -524,7 +524,7 @@ func TestExecutionBackstopResumesWhenLiveCheckpointClearsDespiteStaleSnapshot(t 
 	f := newExecutionBackstopFixture(t)
 	f.pin(t)
 	if err := f.store.SetMetadataBatch(f.work.ID, map[string]string{
-		beadmeta.CheckpointMetadataKey: "afik-review",
+		beadmeta.CheckpointMetadataKey: "owner-review",
 	}); err != nil {
 		t.Fatalf("marking the work bead as a checkpoint hold: %v", err)
 	}
@@ -565,7 +565,7 @@ func TestExecutionBackstopDoesNotDrainExhaustedPinnedLiveCheckpoint(t *testing.T
 	f.pin(t)
 	staleWork := f.work
 	if err := f.store.SetMetadataBatch(f.work.ID, map[string]string{
-		beadmeta.CheckpointMetadataKey: "afik-review",
+		beadmeta.CheckpointMetadataKey: "owner-review",
 	}); err != nil {
 		t.Fatalf("marking the live work bead as a checkpoint hold: %v", err)
 	}
