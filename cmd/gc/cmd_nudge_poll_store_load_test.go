@@ -1621,6 +1621,62 @@ func installInMemoryControllerRuntimeLiveness(t *testing.T, cityDir string, sp r
 	}
 }
 
+func TestControllerLivenessSocketDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		silent bool
+	}{
+		{"silent", true},
+		{"refresh", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := shortSocketTempDir(t, "gc-liveness-")
+			ln := listenForControllerCommand(t, city)
+			done := make(chan error, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					done <- err
+					return
+				}
+				defer conn.Close() //nolint:errcheck
+				if tc.silent {
+					_, err = io.Copy(io.Discard, conn)
+				} else {
+					// A shared refresh can legitimately consume three seconds.
+					<-time.After(2500 * time.Millisecond)
+					err = json.NewEncoder(conn).Encode(controllerRuntimeLivenessReply{OK: true, Running: true, Alive: true})
+				}
+				done <- err
+			}()
+			calls := 0
+			send := sendControllerRuntimeLivenessCommand
+			defer func() { sendControllerRuntimeLivenessCommand = send }()
+			sendControllerRuntimeLivenessCommand = func(city, cmd string, dial, write, read time.Duration) ([]byte, error) {
+				calls++
+				if tc.silent {
+					read = 100 * time.Millisecond
+				}
+				return send(city, cmd, dial, write, read)
+			}
+			local := &localProbeCountingProvider{Provider: runtime.NewFake()}
+			sp := newControllerRuntimeLivenessProvider(city, local)
+			obs := runtime.ObserveLiveness(sp, "first", nil)
+			if tc.silent {
+				sp.IsRunning("second")
+				if calls != 1 || local.totalLocalProbes() != 2 {
+					t.Errorf("silent controller: %d requests, %d local probes, want 1 and 2", calls, local.totalLocalProbes())
+				}
+			} else if !obs.Running || !obs.Alive || local.totalLocalProbes() != 0 {
+				t.Errorf("slow refresh: %+v, local probes=%d", obs, local.totalLocalProbes())
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // TestCmdNudgePollUsesControllerRuntimeSnapshotZeroLocalProbes verifies that
 // when the city's controller socket answers runtime-liveness queries, idle
 // nudge poll ticks perform zero direct local runtime probes (tmux/ps execs).
@@ -1718,9 +1774,7 @@ func TestCmdNudgePollFreeOSIntervalNotAggressive(t *testing.T) {
 	}
 }
 
-// TestNudgePollQueueStatusSkipsHoldsJSON verifies that idle queue status checks
-// read only state.json and do not read or unmarshal holds.json.
-func TestNudgePollQueueStatusSkipsHoldsJSON(t *testing.T) {
+func TestNudgePollQueueStatusCorruptHolds(t *testing.T) {
 	clearGCEnv(t)
 	disableManagedDoltRecoveryForTest(t)
 	t.Setenv("GC_BEADS", "file")
@@ -1734,8 +1788,7 @@ func TestNudgePollQueueStatusSkipsHoldsJSON(t *testing.T) {
 		t.Fatalf("enqueueQueuedNudge: %v", err)
 	}
 
-	// Plant a corrupt holds.json beside valid state.json. Reading holds.json
-	// would fail unmarshaling and cause nudgePollQueueStatus to miss the due item.
+	// A due item cannot be claimed until the holds snapshot can be read.
 	holdsPath := citylayout.RuntimePath(cityDir, "nudges", "holds.json")
 	if err := os.WriteFile(holdsPath, []byte("{corrupt holds payload"), 0o600); err != nil {
 		t.Fatalf("WriteFile(holds.json): %v", err)
@@ -1746,27 +1799,37 @@ func TestNudgePollQueueStatusSkipsHoldsJSON(t *testing.T) {
 		agent:     config.Agent{Name: "worker"},
 		sessionID: "sess-1",
 	}
-	hasDue, _ := nudgePollQueueStatus(target, now)
-	if !hasDue {
-		t.Fatal("nudgePollQueueStatus returned hasDue=false when holds.json is corrupt; expected queue-only read of state.json")
+	var stderr bytes.Buffer
+	queue := nudgePollQueue{target: target, stderr: &stderr}
+	hasDue, _ := queue.status(now)
+	if hasDue {
+		t.Error("work reported due despite unreadable holds")
 	}
-	if !nudgePollTargetHasDueWork(target, now) {
-		t.Fatal("nudgePollTargetHasDueWork returned false when holds.json is corrupt; expected queue-only read of state.json")
+	if due, _ := queue.status(now); due {
+		t.Error("counted a dispatch skip despite unreadable holds")
+	}
+	if got := strings.Count(stderr.String(), "parse session holds"); got != 1 {
+		t.Errorf("holds error logged %d times, want once: %s", got, stderr.String())
+	}
+	if shouldKeepNudgePollerAlive(target, time.Time{}, now) {
+		t.Error("unreadable holds kept a missing session's poller alive")
+	}
+	if err := os.WriteFile(holdsPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if due, _ := queue.status(now); !due {
+		t.Fatal("repair did not restore due work")
 	}
 	pending, inFlight, dead, err := listQueuedNudgesForTargetSnapshot(cityDir, target, now)
 	if err != nil {
-		t.Fatalf("listQueuedNudgesForTargetSnapshot failed when holds.json is corrupt: %v", err)
+		t.Fatalf("listQueuedNudgesForTargetSnapshot after repair: %v", err)
 	}
 	if len(pending) != 1 || len(inFlight) != 0 || len(dead) != 0 {
 		t.Fatalf("listQueuedNudgesForTargetSnapshot = (pending=%d, inFlight=%d, dead=%d), want (1, 0, 0)", len(pending), len(inFlight), len(dead))
 	}
 }
 
-// TestNudgePollerLifecycleNoPIDLockAccumulation verifies that repeated poller
-// lease lifecycles do not accumulate per-key .pid.lock files, that stale
-// legacy .pid/.pid.lock files are pruned, and that live poller locks remain
-// exclusive.
-func TestNudgePollerLifecycleNoPIDLockAccumulation(t *testing.T) {
+func TestNudgePollerLifecycleKeepsStableKeyLocks(t *testing.T) {
 	cityDir := t.TempDir()
 	pollersDir := citylayout.RuntimePath(cityDir, "nudges", "pollers")
 
@@ -1823,8 +1886,8 @@ func TestNudgePollerLifecycleNoPIDLockAccumulation(t *testing.T) {
 		}
 	}
 	t.Logf("MEASURE pollers_dir: total_entries=%d pid_lock_files=%d", len(entries), len(pidLockFiles))
-	if len(pidLockFiles) != 0 {
-		t.Fatalf("accumulated %d per-key .pid.lock files (want 0): %v", len(pidLockFiles), pidLockFiles)
+	if len(pidLockFiles) != 20+5+1 || len(entries) != len(pidLockFiles)+2 {
+		t.Fatalf("want locks for each key plus the shared lock and live PID, got %v", entries)
 	}
 }
 
@@ -1900,8 +1963,9 @@ func BenchmarkNudgePollQueueStatusWith908KiBHolds(b *testing.B) {
 	b.ReportMetric(float64(len(holdsBytes)), "holds_bytes")
 	b.ResetTimer()
 	b.ReportAllocs()
+	queue := nudgePollQueue{target: target, stderr: io.Discard}
 	for i := 0; i < b.N; i++ {
-		hasDue, _ := nudgePollQueueStatus(target, now)
+		hasDue, _ := queue.status(now)
 		if hasDue {
 			b.Fatal("expected idle target to have no due work")
 		}

@@ -2199,7 +2199,7 @@ func TestEnsureSessionSubmitPollerLeavesRunningPollerRunning(t *testing.T) {
 	processgrouptest.RequireRunning(t, pid)
 }
 
-func TestEnsureSessionSubmitPollerUsesSharedLockAndCreatesNoPerKeyLock(t *testing.T) {
+func TestEnsureSessionSubmitPollerUsesSharedAndPerKeyLocks(t *testing.T) {
 	useSessionSubmitPollerStubForTest(t, "exit 0\n")
 	cityPath := t.TempDir()
 	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "agent")
@@ -2243,7 +2243,7 @@ func TestEnsureSessionSubmitPollerUsesSharedLockAndCreatesNoPerKeyLock(t *testin
 	if _, err := os.Stat(nudgepoller.LockPath(pollersDir)); err != nil {
 		t.Fatalf("shared pollers.lock missing: %v", err)
 	}
-	if _, err := os.Stat(pidPath + ".lock"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("per-key .pid.lock created by ensureSessionSubmitPoller: stat err = %v, want not exist", err)
+	if _, err := os.Stat(pidPath + ".lock"); err != nil {
+		t.Fatalf("per-key .pid.lock missing after ensureSessionSubmitPoller: %v", err)
 	}
 }

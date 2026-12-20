@@ -3,13 +3,12 @@ package nudgepoller
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
 
-func TestWithPIDLockSerializesAndCreatesNoPerKeyLockFile(t *testing.T) {
+func TestWithPIDLockSerializesAndKeepsPerKeyLockFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "pollers")
 	pidA := filepath.Join(dir, PollerFileStem("sess-a", "agent-a")+".pid")
 	pidB := filepath.Join(dir, PollerFileStem("sess-b", "agent-b")+".pid")
@@ -48,13 +47,9 @@ func TestWithPIDLockSerializesAndCreatesNoPerKeyLockFile(t *testing.T) {
 		t.Fatalf("second WithPIDLock: %v", err)
 	}
 
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("ReadDir(%q): %v", dir, err)
-	}
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".pid.lock") {
-			t.Fatalf("unexpected per-key lock file created: %s", entry.Name())
+	for _, pid := range []string{pidA, pidB} {
+		if _, err := os.Stat(pid + ".lock"); err != nil {
+			t.Fatalf("missing per-key lock for %s: %v", pid, err)
 		}
 	}
 	if _, err := os.Stat(LockPath(dir)); err != nil {
@@ -133,6 +128,19 @@ func TestWithPIDLockWaitsForExistingLegacyPIDLock(t *testing.T) {
 	case err := <-done:
 		t.Fatalf("WithPIDLock returned while existing legacy .pid.lock was held (err=%v)", err)
 	case <-time.After(150 * time.Millisecond):
+	}
+
+	other := make(chan error, 1)
+	go func() {
+		other <- WithPIDLock(filepath.Join(dir, "other.pid"), func() error { return nil })
+	}()
+	select {
+	case err := <-other:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("waiting for one legacy lock blocked an unrelated key")
 	}
 
 	if err := syscall.Flock(int(legacyFile.Fd()), syscall.LOCK_UN); err != nil {
