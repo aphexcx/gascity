@@ -1881,8 +1881,10 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 // until the city starts again, unless ctx carries the pass of the city's own
 // start (beadsProviderStoppedFor). A stop that lands while the first attempt is in
 // flight is answered with that attempt's result, with no recovery and no
-// retry; one that lands after that attempt has failed, during the recovery or
-// the wait before the retry, is not looked for again before the retry.
+// retry. The recovery is admitted through the latch
+// (admitBeadsProviderRecovery), so a stop that lands during it waits for it to
+// end, and the latch is read again after the wait before the retry: a stop
+// that has landed by then gets the first attempt's result, with no retry.
 func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath string, envFn func(dir string) (map[string]string, error)) beads.CommandRunner {
 	return func(dir, name string, args ...string) ([]byte, error) {
 		if name == "bd" && beadsProviderStoppedFor(ctx, cityPath) {
@@ -1915,12 +1917,14 @@ func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath str
 			return out, err
 		}
 		if bdTransportRecoverableError(cityPath, dir, env, err) {
-			if recErr := recoverManagedBDCommand(cityPath); recErr != nil {
+			if recErr := admitBeadsProviderRecovery(ctx, cityPath, func() error {
+				return recoverManagedBDCommand(cityPath)
+			}); recErr != nil {
 				return out, err
 			}
 		}
 		bdCommandRetrySleep(bdCommandRetryBaseDelay)
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || beadsProviderStoppedFor(ctx, cityPath) {
 			return out, err
 		}
 		retryEnv, retryEnvErr := envFn(dir)
