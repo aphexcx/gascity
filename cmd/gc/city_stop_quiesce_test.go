@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -21,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
@@ -904,4 +906,175 @@ func TestRestartedCityReadsItsStoresInGCStartsMigrationCheck(t *testing.T) {
 	if refused || strings.Contains(stderr.String(), "could not read the schema") {
 		t.Fatalf("gc start's migration check after the stop: refused=%t, stderr=%q, want every store read and the start let through", refused, stderr.String())
 	}
+}
+
+// latchRefusingStore is a city store that answers as gc's bd runner does once
+// this process has latched the city stopped: every call is refused with
+// errBeadsProviderStopped and counted (bdCommandRunnerWithManagedRetryErrContext
+// refuses a latched city's bd command before it runs bd).
+type latchRefusingStore struct {
+	beads.Store
+	cityPath string
+	refused  atomic.Int32
+}
+
+func (s *latchRefusingStore) refuse() error {
+	if beadsProviderStopped(s.cityPath) {
+		s.refused.Add(1)
+		return errBeadsProviderStopped
+	}
+	return nil
+}
+
+func (s *latchRefusingStore) Get(id string) (beads.Bead, error) {
+	if err := s.refuse(); err != nil {
+		return beads.Bead{}, err
+	}
+	return s.Store.Get(id)
+}
+
+func (s *latchRefusingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if err := s.refuse(); err != nil {
+		return nil, err
+	}
+	return s.Store.List(q)
+}
+
+func (s *latchRefusingStore) ListByLabel(label string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if err := s.refuse(); err != nil {
+		return nil, err
+	}
+	return s.Store.ListByLabel(label, limit, opts...)
+}
+
+func (s *latchRefusingStore) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if err := s.refuse(); err != nil {
+		return nil, err
+	}
+	return s.Store.ListByMetadata(filters, limit, opts...)
+}
+
+func (s *latchRefusingStore) Update(id string, opts beads.UpdateOpts) error {
+	if err := s.refuse(); err != nil {
+		return err
+	}
+	return s.Store.Update(id, opts)
+}
+
+func (s *latchRefusingStore) SetMetadata(id, key, value string) error {
+	if err := s.refuse(); err != nil {
+		return err
+	}
+	return s.Store.SetMetadata(id, key, value)
+}
+
+func (s *latchRefusingStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if err := s.refuse(); err != nil {
+		return err
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// slowListProvider is the city's session provider whose listing takes a
+// while on the clock of the synctest bubble it runs in, as a tmux listing on a
+// loaded host does.
+type slowListProvider struct {
+	runtime.Provider
+	delay time.Duration
+}
+
+func (p slowListProvider) ListRunning(prefix string) ([]string, error) {
+	<-time.After(p.delay)
+	return p.Provider.ListRunning(prefix)
+}
+
+// TestZeroTimeoutCityStopWritesSessionBookkeepingBeforeTheLatch is a city
+// configured with shutdown_timeout "0s" stopped by the supervisor while one of
+// its sessions runs. Both of stopManagedCity's waits are sized from that
+// timeout, so neither waits, and the supervisor stops the city's bead provider
+// at once, latching the city while the forced shutdown() is still listing its
+// sessions. Its writes then come after the latch, which refuses them: the
+// session's city-stop sleep reason and its asleep state never land, and the
+// session's bead keeps no deliberate-stop marker for restart logic to read.
+// The forced cleanup gets its own bounded chance to finish before the latch,
+// whatever the city's shutdown timeout.
+func TestZeroTimeoutCityStopWritesSessionBookkeepingBeforeTheLatch(t *testing.T) {
+	cityPath := t.TempDir()
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", cityPath)
+	t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+
+	synctest.Test(t, func(t *testing.T) {
+		backing := beads.NewMemStore()
+		session, err := backing.Create(beads.Bead{
+			Title:  "worker",
+			Type:   sessionBeadType,
+			Labels: []string{sessionBeadLabel},
+			Metadata: map[string]string{
+				"session_name": "worker",
+				"template":     "worker",
+				"state":        "active",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		store := &latchRefusingStore{Store: backing, cityPath: cityPath}
+		sp := runtime.NewFake()
+		if err := sp.Start(context.Background(), "worker", runtime.Config{}); err != nil {
+			t.Fatalf("start session: %v", err)
+		}
+		cr := &CityRuntime{
+			cityPath: cityPath,
+			cityName: "zero-timeout",
+			cfg: &config.City{
+				Workspace: config.Workspace{Name: "zero-timeout"},
+				Daemon:    config.DaemonConfig{ShutdownTimeout: "0s"},
+			},
+			sp:                  slowListProvider{Provider: sp, delay: time.Second},
+			rec:                 events.Discard,
+			standaloneCityStore: store,
+			stdout:              io.Discard,
+			stderr:              io.Discard,
+			forceStopShutdown:   &atomic.Bool{},
+		}
+		mc := &managedCity{
+			name:   "zero-timeout",
+			cancel: func() {},
+			done:   make(chan struct{}), // run() is still busy: the stop forces shutdown()
+			cr:     cr,
+		}
+
+		var stderr bytes.Buffer
+		if err := stopManagedCity(mc, cityPath, &stderr); err != nil {
+			t.Fatalf("stopManagedCity: %v; stderr=%q", err, stderr.String())
+		}
+		if !beadsProviderStopped(cityPath) {
+			t.Fatal("stopManagedCity returned without latching the city's bead provider")
+		}
+		// Let the forced shutdown() run out on the bubble's clock: its listing
+		// ends a second in, and nothing of it waits a minute.
+		<-time.After(time.Minute)
+		synctest.Wait()
+
+		if sp.IsRunning("worker") {
+			t.Fatal("the forced stop left the session running")
+		}
+		got, err := backing.Get(session.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if n := store.refused.Load(); n != 0 {
+			t.Fatalf("the stop latch refused %d store call(s) of the city's own shutdown: the supervisor stopped the bead "+
+				"provider before the forced session cleanup finished (sleep_reason=%q, state=%q)",
+				n, got.Metadata["sleep_reason"], got.Metadata["state"])
+		}
+		if got.Metadata["sleep_reason"] != string(sessionpkg.SleepReasonCityStop) {
+			t.Fatalf("sleep_reason = %q, want %q: the session's bead keeps no deliberate-stop marker",
+				got.Metadata["sleep_reason"], sessionpkg.SleepReasonCityStop)
+		}
+		if got.Metadata["state"] != "asleep" {
+			t.Fatalf("state = %q, want asleep after the city stop", got.Metadata["state"])
+		}
+	})
 }

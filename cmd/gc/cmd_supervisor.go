@@ -1178,15 +1178,35 @@ func managedCityForcedStopTimeout(mc *managedCity) time.Duration {
 	return timeout * 5
 }
 
+// managedCityForcedCleanupFloor is the least time stopManagedCity gives a
+// forced shutdown() to finish before it stops the city's bead provider,
+// whatever the city's shutdown timeout.
+//
+// Stopping the provider latches the city (shutdownBeadsProvider), and the
+// latch refuses every later call to the city's store, the forced cleanup's own
+// included: the city-stop sleep reason and each stopped session's asleep
+// state, the deliberate-stop marker restart logic reads. A forced cleanup
+// kills its sessions without their interrupt, so this is not interrupt grace:
+// it is the time those writes get to land, and the wait ends as soon as
+// shutdown() returns. It is the forced budget of a city with the default five
+// second shutdown timeout, so a zero or short timeout's cleanup gets no less.
+const managedCityForcedCleanupFloor = 25 * time.Second
+
+// managedCityForcedCleanupTimeout bounds stopManagedCity's wait for a forced
+// shutdown() before the bead provider is stopped: the forced-stop timeout, or
+// managedCityForcedCleanupFloor when that is longer.
+func managedCityForcedCleanupTimeout(mc *managedCity) time.Duration {
+	return max(managedCityForcedStopTimeout(mc), managedCityForcedCleanupFloor)
+}
+
 // runCityShutdownBounded runs mc.cr.shutdown() in its own goroutine and waits
-// for it to finish, bounded by the forced-stop timeout (or mc.done closing
-// first). shutdown() is idempotent (guarded by sync.Once), so if it is
-// genuinely hung — e.g. on a beads/session call with no context of its own —
-// abandoning the goroutine past the bound is safe: it either completes later
-// on its own or blocks harmlessly forever without doing further work. This
-// keeps a hung shutdown() from blocking the caller's own bounded wait for
-// mc.done (#5256).
-func runCityShutdownBounded(mc *managedCity) {
+// for it to finish, bounded by bound (or mc.done closing first). shutdown() is
+// idempotent (guarded by sync.Once), so if it is genuinely hung — e.g. on a
+// beads/session call with no context of its own — abandoning the goroutine
+// past the bound is safe: it either completes later on its own or blocks
+// harmlessly forever without doing further work. This keeps a hung shutdown()
+// from blocking the caller's own bounded wait for mc.done (#5256).
+func runCityShutdownBounded(mc *managedCity, bound time.Duration) {
 	if mc == nil || mc.cr == nil {
 		return
 	}
@@ -1199,7 +1219,7 @@ func runCityShutdownBounded(mc *managedCity) {
 	select {
 	case <-shutdownDone:
 	case <-mc.done:
-	case <-time.After(managedCityForcedStopTimeout(mc)):
+	case <-time.After(bound):
 	}
 }
 
@@ -1243,8 +1263,15 @@ func stopManagedCity(mc *managedCity, cityPath string, stderr io.Writer) error {
 		// which says nothing about whether mc.done has closed yet), so the
 		// remaining wait for mc.done must shrink by however long that
 		// already took rather than restart a fresh full-length timeout.
+		//
+		// The wait for shutdown() itself is the one exception: it gets at
+		// least managedCityForcedCleanupFloor, since the bead provider is
+		// stopped right after it, and a zero or short timeout would otherwise
+		// latch the city while the forced cleanup still writes its sessions'
+		// stop markers. A wait that ran past forceDeadline leaves the one for
+		// mc.done nothing.
 		forceDeadline := time.Now().Add(forceTimeout)
-		runCityShutdownBounded(mc)
+		runCityShutdownBounded(mc, managedCityForcedCleanupTimeout(mc))
 		if forceTimeout > 0 {
 			select {
 			case <-mc.done:
@@ -1305,7 +1332,7 @@ func stopManagedCityPreservingSessions(mc *managedCity, _ string, stderr io.Writ
 		// must shrink by however long that already took rather than restart
 		// a fresh full-length timeout.
 		forceDeadline := time.Now().Add(forceTimeout)
-		runCityShutdownBounded(mc)
+		runCityShutdownBounded(mc, forceTimeout)
 		if forceTimeout > 0 {
 			select {
 			case <-mc.done:
