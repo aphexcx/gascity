@@ -71,16 +71,21 @@ func TestCompletionBackstopPassContextStopsBetweenRootsAndResumes(t *testing.T) 
 }
 
 // TestCompletionBackstopPassContextReadsNothingOnceCanceled: a pass that starts
-// after the stop lists no store's roots at all.
+// after the stop reads neither the journal nor any store, so a stop that lands
+// as a sweep poll fires does not wait for a journal scan.
 func TestCompletionBackstopPassContextReadsNothingOnceCanceled(t *testing.T) {
 	backing, _, _ := completionCorpus(t, 3)
 	store := &sweepCountingGraphStore{Store: backing}
+	journal := &countingJournal{Provider: events.NewFake()}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	result := (&CompletionBackstop{ChunkSize: 64}).PassContext(ctx, events.NewFake(), []beads.GraphStore{{Store: store}}, "execution-reconcile")
+	result := (&CompletionBackstop{ChunkSize: 64}).PassContext(ctx, journal, []beads.GraphStore{{Store: store}}, "execution-reconcile")
 	if result.SweepComplete || result.RootsVisited != 0 {
 		t.Fatalf("a canceled pass = %+v, want nothing visited and the sweep incomplete", result)
+	}
+	if journal.reads != 0 || journal.latestSeqs != 0 {
+		t.Fatalf("a canceled pass read the journal %d time(s) and its head %d time(s), want neither", journal.reads, journal.latestSeqs)
 	}
 	if store.rootLists != 0 || store.stepLists != 0 {
 		t.Fatalf("a canceled pass issued %d root and %d step listings, want none", store.rootLists, store.stepLists)

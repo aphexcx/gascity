@@ -909,14 +909,18 @@ func (b *CompletionBackstop) Pass(recorder events.Provider, graphStores []beads.
 }
 
 // PassContext is Pass bounded by ctx. Once ctx has ended it starts no further
-// store read: it stops before the next store's root list and before the next
-// root, keeps the cursor after the last root it visited, and reports the sweep
+// journal or store read: a pass begun after it reads nothing, and one under
+// way stops before the next store's root list and before the next root. It
+// keeps the cursor after the last root it visited and reports the sweep
 // incomplete, so the next Pass resumes where this one stopped. A store call
 // already in flight when ctx ends runs to its end; stores take no context.
 func (b *CompletionBackstop) PassContext(ctx context.Context, recorder events.Provider, graphStores []beads.GraphStore, actor string) CompletionBackstopResult {
 	var result CompletionBackstopResult
 	if recorder == nil || len(graphStores) == 0 {
 		result.SweepComplete = true
+		return result
+	}
+	if ctx.Err() != nil {
 		return result
 	}
 	b.prepareSweep(storeFanSignature(graphStores))
