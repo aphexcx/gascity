@@ -7,6 +7,7 @@ import importlib.util
 import io
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,13 @@ def link_finding(rel):
     )
 
 
+def folder_finding(rel):
+    return (
+        f"{rel}: a test word that this public repository removed is back in the "
+        "folder's name; use a made-up value"
+    )
+
+
 def run_main(*args):
     """Run main() in-process with the test word listed; return its exit code and stderr."""
     stderr = io.StringIO()
@@ -52,6 +60,17 @@ def run_main(*args):
         with contextlib.redirect_stderr(stderr):
             code = check.main(["check-private-values.py", *args])
     return code, stderr.getvalue()
+
+
+def refusing(real, suffix):
+    """Return real, refusing with EACCES each path that ends in suffix, named as the OS names it."""
+
+    def call(path, *args, **kwargs):
+        if os.fsdecode(path).endswith(suffix):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real(path, *args, **kwargs)
+
+    return call
 
 
 # A child Python that lists only the test word, so a test reads everything the
@@ -126,11 +145,11 @@ class TreeCheckTests(unittest.TestCase):
         self.env["GIT_CONFIG_NOSYSTEM"] = "1"
         self.git("init", "-q")
 
-    def git(self, *args):
-        subprocess.run(["git", "-C", self.root, *args], check=True, env=self.env)
+    def git(self, *args, root=None):
+        subprocess.run(["git", "-C", root or self.root, *args], check=True, env=self.env)
 
-    def write(self, rel, data):
-        path = os.path.join(self.root, rel)
+    def write(self, rel, data, root=None):
+        path = os.path.join(root or self.root, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as handle:
             handle.write(data)
@@ -152,15 +171,6 @@ class TreeCheckTests(unittest.TestCase):
         self.git("add", "docs/a.md")
         self.assertEqual(check.check(self.root, FIXTURE_DIGESTS, ("gone.md",)), [])
 
-    def test_a_tracked_symlink_is_not_followed(self):
-        outside = os.path.join(self.tmp.name, "outside.txt")
-        with open(outside, "wb") as handle:
-            handle.write(b"zqxfixture7\n")
-        self.write("docs/a.md", b"clean\n")
-        os.symlink(outside, os.path.join(self.root, "link.txt"))
-        self.git("add", "docs/a.md", "link.txt")
-        self.assertEqual(check.check(self.root, FIXTURE_DIGESTS, ()), [])
-
     def test_main_fails_closed_outside_a_work_tree(self):
         plain = os.path.join(self.tmp.name, "plain")
         os.mkdir(plain)
@@ -178,21 +188,28 @@ class TreeCheckTests(unittest.TestCase):
         self.assertEqual(got, [name_finding("docs/[redacted]-notes.txt")])
 
     def test_flags_a_word_in_a_tracked_symlink_target_and_never_opens_the_link(self):
+        # The target is a real file holding the word too: following the link
+        # would add a finding for its contents.
+        outside = os.path.join(self.tmp.name, "zqxfixture7")
+        os.mkdir(outside)
+        with open(os.path.join(outside, "project"), "wb") as handle:
+            handle.write(b"zqxfixture7\n")
         self.write("docs/a.md", b"clean\n")
-        os.symlink("/Users/zqxfixture7/project", os.path.join(self.root, "docs", "project"))
+        os.symlink(os.path.join(outside, "project"), os.path.join(self.root, "docs", "project"))
         self.git("add", "docs/a.md", "docs/project")
         opened = []
+        real_open = os.open
 
         def spy(path, *args, **kwargs):
-            opened.append(os.fspath(path))
-            return open(path, *args, **kwargs)
+            opened.append(os.path.basename(os.fsdecode(path)))
+            return real_open(path, *args, **kwargs)
 
-        with mock.patch.object(check, "open", spy, create=True):
+        with mock.patch.object(check.os, "open", spy):
             got = check.check(self.root, FIXTURE_DIGESTS, ())
 
         self.assertEqual(got, [link_finding("docs/project")])
-        self.assertEqual([p for p in opened if p.endswith(os.sep + "project")], [])
-        self.assertTrue([p for p in opened if p.endswith(os.sep + "a.md")])
+        self.assertNotIn("project", opened)
+        self.assertIn("a.md", opened)
 
     def test_never_prints_a_listed_word_inside_a_path(self):
         self.write("docs/zqxfixture7.txt", b"intro\nzqxfixture7 again\n")
@@ -214,10 +231,7 @@ class TreeCheckTests(unittest.TestCase):
         self.write("docs/zqxfixture7.txt", b"clean\n")
         self.git("add", "docs/zqxfixture7.txt")
 
-        def refuse(path, *args, **kwargs):
-            raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
-
-        with mock.patch.object(check, "open", refuse, create=True):
+        with mock.patch.object(check.os, "open", refusing(os.open, ".txt")):
             code, stderr = run_main(self.root)
 
         self.assertEqual(code, 2)
@@ -232,10 +246,7 @@ class TreeCheckTests(unittest.TestCase):
         self.write(rel, b"clean\n")
         self.git("add", rel)
 
-        def refuse(path, *args, **kwargs):
-            raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
-
-        with mock.patch.object(check, "open", refuse, create=True):
+        with mock.patch.object(check.os, "open", refusing(os.open, ".txt")):
             code, stderr = run_main(self.root)
 
         self.assertEqual(code, 2)
@@ -243,17 +254,23 @@ class TreeCheckTests(unittest.TestCase):
         self.assertNotIn("zqxfixture7", stderr.lower())
 
     def test_a_path_it_cannot_stat_never_prints_the_word_after_an_escaped_character(self):
+        rel = "docs/\tzqxfixture7.md"
+        self.write(rel, b"clean\n")
+        self.git("add", rel)
+
+        with mock.patch.object(check.os, "stat", refusing(os.stat, ".md")):
+            code, stderr = run_main(self.root)
+
+        self.assertEqual(code, 2)
+        self.assertIn("cannot scan", stderr)
+        self.assertNotIn("zqxfixture7", stderr.lower())
+
+    def test_a_folder_it_cannot_open_never_prints_the_word_after_an_escaped_character(self):
         rel = "docs/\tzqxfixture7/f.txt"
         self.write(rel, b"clean\n")
         self.git("add", rel)
-        real_lstat = os.lstat
 
-        def refuse(path, *args, **kwargs):
-            if os.fsdecode(path).endswith(os.sep + "f.txt"):
-                raise PermissionError(errno.EACCES, "Permission denied", path)
-            return real_lstat(path, *args, **kwargs)
-
-        with mock.patch.object(check.os, "lstat", refuse):
+        with mock.patch.object(check.os, "open", refusing(os.open, "zqxfixture7")):
             code, stderr = run_main(self.root)
 
         self.assertEqual(code, 2)
@@ -266,10 +283,7 @@ class TreeCheckTests(unittest.TestCase):
         os.symlink("elsewhere", os.path.join(self.root, rel))
         self.git("add", "docs/a.md", rel)
 
-        def refuse(path):
-            raise PermissionError(errno.EACCES, "Permission denied", path)
-
-        with mock.patch.object(check.os, "readlink", refuse):
+        with mock.patch.object(check.os, "readlink", refusing(os.readlink, ".lnk")):
             code, stderr = run_main(self.root)
 
         self.assertEqual(code, 2)
@@ -297,6 +311,95 @@ class TreeCheckTests(unittest.TestCase):
         self.assertEqual(got, [word_finding("src/b.txt", 1)])
         self.assertEqual(code, 1)
         self.assertIn(word_finding("src/b.txt", 1), stderr)
+
+    def test_a_root_whose_name_ends_in_a_newline_scans_that_tree_not_its_sibling(self):
+        # git ends its answer with one newline; the one before it is the name's own.
+        self.write("a.md", b"clean\n")
+        self.git("add", "a.md")
+        named = self.root + "\n"
+        os.mkdir(named)
+        self.git("init", "-q", root=named)
+        self.write("a.md", b"zqxfixture7\n", root=named)
+        self.git("add", "a.md", root=named)
+
+        got = check.check(named, FIXTURE_DIGESTS, ())
+        code, stderr = run_main(named)
+
+        self.assertEqual(got, [word_finding("a.md", 1)])
+        self.assertEqual(code, 1)
+        self.assertIn(word_finding("a.md", 1), stderr)
+
+    def test_main_given_a_missing_path_object_fails_closed(self):
+        code, stderr = run_main(Path(self.tmp.name, "gone"))
+
+        self.assertEqual(code, 2)
+        self.assertIn("cannot scan", stderr)
+        self.assertIn("gone", stderr)
+
+    def test_a_folder_swapped_for_a_symlink_is_never_followed(self):
+        # git sees no docs/a.md behind a docs that is now a symlink.
+        self.write("docs/a.md", b"clean\n")
+        self.git("add", "docs/a.md")
+        outside = os.path.join(self.tmp.name, "outside")
+        os.mkdir(outside)
+        with open(os.path.join(outside, "a.md"), "wb") as handle:
+            handle.write(b"zqxfixture7\n")
+        shutil.rmtree(os.path.join(self.root, "docs"))
+        os.symlink(outside, os.path.join(self.root, "docs"))
+
+        self.assertEqual(check.check(self.root, FIXTURE_DIGESTS, ()), [])
+
+    def test_a_file_swapped_for_a_symlink_after_its_stat_is_never_followed(self):
+        self.write("docs/a.md", b"clean\n")
+        self.git("add", "docs/a.md")
+        outside = os.path.join(self.tmp.name, "outside.txt")
+        with open(outside, "wb") as handle:
+            handle.write(b"zqxfixture7\n")
+        tracked = os.path.join(self.root, "docs", "a.md")
+        swapped = []
+
+        def swap_after(real):
+            def call(path, *args, **kwargs):
+                seen = real(path, *args, **kwargs)
+                if not swapped and os.fsdecode(path).endswith("a.md"):
+                    swapped.append(path)
+                    os.remove(tracked)
+                    os.symlink(outside, tracked)
+                return seen
+
+            return call
+
+        with mock.patch.object(check.os, "stat", swap_after(os.stat)):
+            with mock.patch.object(check.os, "lstat", swap_after(os.lstat)):
+                code, stderr = run_main(self.root)
+
+        self.assertTrue(swapped)
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("cannot scan", stderr)
+        self.assertNotIn(word_finding("docs/a.md", 1), stderr)
+
+    def test_a_path_under_a_folder_now_a_regular_file_is_checked_by_its_name_only(self):
+        self.write("docs/zqxfixture7.md", b"clean\n")
+        self.git("add", "docs/zqxfixture7.md")
+        shutil.rmtree(os.path.join(self.root, "docs"))
+        self.write("docs", b"a file now\n")
+
+        got = check.check(self.root, FIXTURE_DIGESTS, ())
+
+        self.assertEqual(got, [name_finding("docs/[redacted].md")])
+
+    def test_a_word_in_a_folder_name_is_one_finding_for_the_folder(self):
+        self.write("docs/zqxfixture7/a.md", b"clean\n")
+        self.write("docs/zqxfixture7/sub/b.md", b"clean\n")
+        self.write("docs/zqxfixture7.md", b"clean\n")
+        self.git("add", "docs")
+
+        got = check.check(self.root, FIXTURE_DIGESTS, ())
+
+        self.assertEqual(
+            got,
+            [name_finding("docs/[redacted].md"), folder_finding("docs/[redacted]")],
+        )
 
 
 if __name__ == "__main__":
