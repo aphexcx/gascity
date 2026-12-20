@@ -590,9 +590,12 @@ func TestStoppedLanesNeverStart(t *testing.T) {
 	if _, ok := lanes.begin(context.Background()); ok {
 		t.Fatal("lanes stopped before their start were started")
 	}
-	ran := false
-	lanes.goLoop(func() { ran = true })
-	if ran {
+	var ran atomic.Bool
+	lanes.goLoop(func() { ran.Store(true) })
+	// A loop goLoop launched would run on a goroutine of its own, so wait
+	// for every loop the lanes launched to return before looking.
+	lanes.loops.Wait()
+	if ran.Load() {
 		t.Fatal("a loop handed to stopped lanes ran")
 	}
 }
