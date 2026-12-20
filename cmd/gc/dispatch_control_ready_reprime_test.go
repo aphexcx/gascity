@@ -555,8 +555,8 @@ func (f expiredSweepFixture) checkPort(t *testing.T, want string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.TrimSpace(string(ports)); got != want+" "+want {
-		t.Fatalf("bd ready ports = %q, want both %s", got, want)
+	if got := strings.TrimSpace(string(ports)); got != strings.TrimSpace(want+" "+want) {
+		t.Fatalf("bd ready ports = %q, want both %q", got, want)
 	}
 }
 
@@ -622,19 +622,69 @@ func TestExpiredSweepRefreshesHostOnlyRig(t *testing.T) {
 	}
 }
 
-func TestExpiredSweepRetriesBdOwnedPortAfterOutage(t *testing.T) {
-	f := newExpiredScope(t, true)
+func primeBdOwnedSweep(t *testing.T, rig bool, configYAML string) expiredSweepFixture {
+	t.Helper()
+	f := newExpiredScope(t, rig)
 	f.listener = listenOnRandomPort(t).(*net.TCPListener)
 	t.Cleanup(func() { _ = f.listener.Close() })
-	addr := f.listener.Addr()
-	port := fmt.Sprint(addr.(*net.TCPAddr).Port)
+	port := fmt.Sprint(f.listener.Addr().(*net.TCPAddr).Port)
 	dir := filepath.Join(f.bd.dir, ".beads")
-	writeServeConfigFile(t, filepath.Join(dir, "config.yaml"),
-		"issue_prefix: prov\ngc.endpoint_origin: inherited_city\ngc.endpoint_status: verified\ndolt.auto-start: false\n")
+	writeServeConfigFile(t, filepath.Join(dir, "config.yaml"), configYAML)
 	writeServeConfigFile(t, filepath.Join(dir, "metadata.json"), directLocalMetadata)
 	writeServeConfigFile(t, filepath.Join(dir, "dolt-server.pid"), fmt.Sprint(os.Getpid()))
 	writeServeConfigFile(t, filepath.Join(dir, "dolt-server.port"), port)
 	f.prime(t)
+	return f
+}
+
+func TestExpiredSweepSettlesBdOwnedDirectScope(t *testing.T) {
+	for _, scope := range []string{"city", "rig"} {
+		t.Run(scope, func(t *testing.T) {
+			f := primeBdOwnedSweep(t, scope == "rig", bdTemplateBeadsConfig)
+			now := time.Now().Add(2 * workflowServeConfigTimestampSlack)
+			setServeConfigClock(t, func() time.Time { return now })
+			f.drainProbes(t)
+			controlReadyCacheRegistry.mu.Lock()
+			entry := controlReadyCacheRegistry.byDir[f.bd.dir]
+			controlReadyCacheRegistry.mu.Unlock()
+			// A resolution reads the scope files and .env, then takes a new
+			// set of stamps. A stat-only sweep keeps the original set.
+			stamps := entry.inputs.stamps
+			for elapsed := workflowServeMaxIdleSleep; elapsed <= 75*time.Second; elapsed += workflowServeMaxIdleSleep {
+				now = now.Add(workflowServeMaxIdleSleep)
+				f.sweep(t)
+				if len(stamps) == 0 || len(entry.inputs.stamps) == 0 || &stamps[0] != &entry.inputs.stamps[0] {
+					t.Errorf("re-resolved unchanged scope at %s", elapsed)
+					stamps = entry.inputs.stamps
+				}
+			}
+			if n := f.drainProbes(t); n != 0 {
+				t.Errorf("steady sweeps made %d dials", n)
+			}
+			if scope == "rig" {
+				// The city's external binding cannot vouch for the rig's server.
+				writeServeConfigFile(t, scopeMetadataJSONPath(f.city), directExternalMetadata)
+			}
+			addr := f.listener.Addr()
+			if err := f.listener.Close(); err != nil {
+				t.Fatal(err)
+			}
+			writeServeConfigFile(t, filepath.Join(f.city, ".beads", ".env"), "BEADS_DOLT_PASSWORD=fixture-after\n")
+			f.sweep(t)
+			now = now.Add(workflowServeMaxIdleSleep)
+			f.checkPortRecovery(t, addr, "")
+			if got, err := os.ReadFile(f.bd.log + ".rotation"); err != nil || strings.TrimSpace(string(got)) != "after" {
+				t.Errorf("bd missed the credential edit after recovery (%v)", err)
+			}
+		})
+	}
+}
+
+func TestExpiredSweepRetriesBdOwnedPortAfterOutage(t *testing.T) {
+	f := primeBdOwnedSweep(t, true,
+		"issue_prefix: prov\ngc.endpoint_origin: inherited_city\ngc.endpoint_status: verified\ndolt.auto-start: false\n")
+	addr := f.listener.Addr()
+	port := fmt.Sprint(addr.(*net.TCPAddr).Port)
 	f.sweep(t)
 	f.checkPort(t, port)
 	if err := f.listener.Close(); err != nil {
@@ -643,19 +693,19 @@ func TestExpiredSweepRetriesBdOwnedPortAfterOutage(t *testing.T) {
 	writeServeConfigFile(t, filepath.Join(f.city, ".beads", ".env"), "BEADS_DOLT_PASSWORD=fixture-after\n")
 	f.sweep(t)
 	f.checkPort(t, port)
-	f.checkPortRecovery(t, addr)
+	f.checkPortRecovery(t, addr, port)
 	if got, err := os.ReadFile(f.bd.log + ".rotation"); err != nil || strings.TrimSpace(string(got)) != "after" {
 		t.Fatalf("bd missed the credential edit after recovery (%v)", err)
 	}
 }
 
 // Only reachability changes. The published endpoint files stay untouched.
-func (f expiredSweepFixture) checkPortRecovery(t *testing.T, addr net.Addr) {
+func (f expiredSweepFixture) checkPortRecovery(t *testing.T, addr net.Addr, wantPort string) {
 	t.Helper()
 	f.listener = listenOnTCPAddress(t, addr.String()).(*net.TCPListener)
 	t.Cleanup(func() { _ = f.listener.Close() })
 	f.sweep(t)
-	f.checkPort(t, fmt.Sprint(addr.(*net.TCPAddr).Port))
+	f.checkPort(t, wantPort)
 	if f.drainProbes(t) == 0 {
 		t.Fatal("did not re-probe the recovered listener")
 	}
@@ -689,9 +739,23 @@ func TestExpiredSweepRetriesManagedPortAfterOutage(t *testing.T) {
 				t.Errorf("lost port %s during outage", port)
 			}
 
-			f.checkPortRecovery(t, addr)
+			f.checkPortRecovery(t, addr, port)
 		})
 	}
+}
+
+func TestExpiredSweepKeepsManagedPortWithAmbientHost(t *testing.T) {
+	f := primeExpiredSweep(t, true)
+	port := fmt.Sprint(f.listener.Addr().(*net.TCPAddr).Port)
+	// Withdraw the runtime publication before setting the container host.
+	// No dial to the ambient address is needed to observe the fallback.
+	if err := os.Remove(managedDoltStatePath(f.city)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_DOLT_HOST", "host.docker.internal")
+	t.Setenv("GC_DOLT_PORT", "")
+	f.sweep(t)
+	f.checkPort(t, port)
 }
 
 func TestExpiredSweepBacksOffDuringSustainedOutage(t *testing.T) {

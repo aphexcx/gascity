@@ -125,6 +125,9 @@ const (
 	// provider health or recovery belongs to the lifecycle owners.
 	bdRecoveryFromState
 	bdRecoveryWithProvider
+	// Like bdRecoveryFromState, but retain a managed outage when building
+	// a ready snapshot so an ambient host cannot replace its last good port.
+	bdRecoveryForReady
 )
 
 func bdRecoveryFor(allowed bool) bdRecoveryLevel {
@@ -1662,6 +1665,9 @@ func (level bdRecoveryLevel) cityDoltTarget(ctx context.Context, cityPath string
 	}
 
 	if target, ok := externalDoltEnvOverrideTarget(); ok {
+		if level == bdRecoveryForReady && managedRuntimeErr != nil && target.Host != "" && target.Port == "" {
+			return contract.DoltConnectionTarget{}, false, managedRuntimeErr
+		}
 		return target, true, nil
 	}
 
