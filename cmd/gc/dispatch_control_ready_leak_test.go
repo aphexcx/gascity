@@ -116,7 +116,7 @@ func TestControlReadyCachesForClosesOwnedSourcesPerPrime(t *testing.T) {
 	const primes = 3
 	var caches []*beads.CachingStore
 	for i := 0; i < primes; i++ {
-		caches = controlReadyCachesFor(dir, dir, nil)
+		caches, _ = controlReadyCachesFor(dir, dir, nil)
 		if len(caches) != 1 {
 			t.Fatalf("prime %d: controlReadyCachesFor returned %d caches, want 1", i, len(caches))
 		}
@@ -171,7 +171,7 @@ func TestControlReadyCachesForNeverClosesSharedBindingLeg(t *testing.T) {
 
 	const primes = 3
 	for i := 0; i < primes; i++ {
-		if got := controlReadyCachesFor(dir, dir, nil); len(got) != 2 {
+		if got, _ := controlReadyCachesFor(dir, dir, nil); len(got) != 2 {
 			t.Fatalf("prime %d: got %d caches, want 2 (scoped + binding legs)", i, len(got))
 		}
 		forceControlReadyCacheStale(t, dir)
@@ -203,7 +203,7 @@ func TestControlReadyCachesForClosesOwnedSourcesOnPrimeFailure(t *testing.T) {
 		return []beads.Store{failing}, []beads.Store{failing}, nil
 	})
 
-	if got := controlReadyCachesFor(dir, dir, nil); got != nil {
+	if got, _ := controlReadyCachesFor(dir, dir, nil); got != nil {
 		t.Fatalf("controlReadyCachesFor = %v, want nil when a leg fails to prime", got)
 	}
 	if got := failing.closes(); got != 1 {

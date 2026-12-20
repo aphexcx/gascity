@@ -368,10 +368,11 @@ func bdCommandTimeoutFor(name string, args []string) time.Duration {
 	if name != "bd" || len(args) == 0 {
 		return bdCommandTimeout
 	}
-	if len(args) >= 2 && args[0] == "create" && args[1] == "--graph" {
+	sub, rest := SplitBDGlobalFlags(args)
+	if sub == "create" && len(rest) > 0 && rest[0] == "--graph" {
 		return bdGraphApplyCommandTimeout
 	}
-	switch args[0] {
+	switch sub {
 	case "count", "list", "ready", "show", "sql", "stats", "version":
 		return bdReadCommandTimeout
 	case "query":
