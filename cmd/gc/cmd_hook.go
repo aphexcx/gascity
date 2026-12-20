@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/cacheexec"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/session"
@@ -250,6 +251,21 @@ func cmdHookWithFormat(args []string, inject bool, hookFormat string, stdout, st
 	return cmdHookWithOptions(args, hookCommandOptions{Inject: inject, HookFormat: hookFormat}, stdout, stderr)
 }
 
+// markHookClaim advertises store pressure to local maintenance without
+// touching the store or making a claim wait for an export. A killed worker's
+// marker is harmless because the order checks the PID before waiting.
+func markHookClaim(cityPath string, stderr io.Writer) func() {
+	dir := citylayout.RuntimePath(cityPath, "runtime", "hook-claims")
+	if err := os.MkdirAll(dir, 0o755); err == nil {
+		if marker, err := os.CreateTemp(dir, fmt.Sprintf("%d.", os.Getpid())); err == nil {
+			_ = marker.Close()
+			return func() { _ = os.Remove(marker.Name()) }
+		}
+	}
+	fmt.Fprintln(stderr, "gc hook: cannot signal active claim to archive maintenance") //nolint:errcheck
+	return func() {}
+}
+
 func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr io.Writer) int {
 	if opts.Inject {
 		return 0
@@ -288,6 +304,9 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	if opts.Claim {
+		defer markHookClaim(cityPath, stderr)()
 	}
 	cfg, err := loadCityConfig(cityPath, stderr)
 	if err != nil {

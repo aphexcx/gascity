@@ -921,6 +921,25 @@ on_exit() {
     order_outcome_write
 }
 
+# A hook claim publishes its PID before opening the store. Check each
+# snapshot separately, without running another bd query to find workers.
+# A killed worker cannot park the archive. Never block a worker on this
+# order or interrupt a consistent read already in progress.
+claim_in_flight() {
+    local marker pid
+    for marker in "$CITY_ABS"/.gc/runtime/hook-claims/[0-9]*.*; do
+        [ -f "$marker" ] || continue
+        pid=${marker##*/}
+        pid=${pid%%.*}
+        case "$pid" in ''|0*|*[!0-9]*) continue ;; esac
+        if kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        rm -f "$marker" || :
+    done
+    return 1
+}
+
 # export_scope exports the current scope into <archive>/<db>/issues.jsonl
 # (plus the flat <db>.jsonl mirror). Returns 1 when the scope failed; its
 # outputs are then restored to HEAD.
@@ -941,6 +960,12 @@ export_scope() {
     rm -f "$db_dir"/export.jsonl.tmp.* "$db_dir"/issues.jsonl.tmp.*
 
     # Step 1: gc bd export of the whole scope (read-only; one consistent snapshot).
+    if claim_in_flight; then
+        echo "jsonl-export: waiting for active worker claims before exporting $SCOPE_LABEL" >&2
+        while claim_in_flight; do
+            sleep 1
+        done
+    fi
     EXPORT_RAW_TMP=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
     if ! out=$(scope_bd export --all -o "$EXPORT_RAW_TMP" 2>&1); then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
