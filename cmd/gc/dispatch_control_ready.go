@@ -501,7 +501,7 @@ func readyEnvFiles(cityPath, root string) []string {
 }
 
 func resolveReadyEnv(cityPath, root string, cfg *config.City) (map[string]string, error) {
-	opts := bdEnvOptions{cityConfig: cfg, recovery: bdRecoveryFromState}
+	opts := bdEnvOptions{cityConfig: cfg, recovery: bdRecoveryForReady}
 	if samePath(root, cityPath) {
 		return opts.cityEnv(context.Background(), cityPath)
 	}
@@ -520,29 +520,38 @@ func resolveReadyEnv(cityPath, root string, cfg *config.City) (map[string]string
 // A recoverable managed outage clears both host and port. A legacy external
 // host can use the default port, and socket, proxy and storage bindings
 // legitimately replace a TCP port.
-func readyEnvMissingPort(cityPath, root string, env map[string]string) (bool, error) {
+func readyEnvMissingPort(cityPath, root string, env map[string]string, direct bool) (bool, error) {
 	if env["GC_DOLT_HOST"] != "" || env["GC_DOLT_PORT"] != "" ||
 		env["BEADS_DOLT_SERVER_SOCKET"] != "" || env["BEADS_DOLT_PROXIED_SERVER"] != "" ||
 		env["GC_BEADS_BACKEND"] == "doltlite" {
 		return false, nil
 	}
 	bound, err := scopeStoreIsExternallyBound(cityPath, root)
-	return !bound, err
+	if err != nil || bound || !direct {
+		return !bound, err
+	}
+	// A minimal bd config leaves endpoint selection to bd. Validate its
+	// published server on refresh, but keep the projection portless so bd
+	// retains that authority. A failed dial still needs the usual retry.
+	scope, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, root, "")
+	if err != nil || scope.Kind != contract.ScopeConfigLegacyMinimal {
+		return true, err
+	}
+	_, live := contract.ReadProviderOwnedServerPort(fsys.OSFS{}, root)
+	return !live, nil
 }
 
 // A bd-owned server publishes both files in its own scope. A port alone
-// can be a managed compatibility mirror. Only the resolver validates the
-// endpoint, so use the existing stamps solely to decide when to retry.
-func readyEnvHasPublishedEndpoint(cityPath, root string, before map[string]*configFileStamp) bool {
+// can be a managed compatibility mirror. Only the resolver validates it.
+func readyEnvPublishedEndpoints(cityPath, root string, before map[string]*configFileStamp) (managed, direct bool) {
 	present := func(path string) bool {
 		stamp := before[path]
 		return stamp != nil && stamp.info != nil
 	}
-	if present(managedDoltStatePath(cityPath)) || present(providerManagedDoltStatePath(cityPath)) {
-		return true
-	}
-	return present(filepath.Join(root, ".beads", "dolt-server.pid")) &&
+	managed = present(managedDoltStatePath(cityPath)) || present(providerManagedDoltStatePath(cityPath))
+	direct = present(filepath.Join(root, ".beads", "dolt-server.pid")) &&
 		present(filepath.Join(root, ".beads", "dolt-server.port"))
+	return managed, direct
 }
 
 // readyEnv keeps the scope's last good projection for the lifetime of this
@@ -576,9 +585,10 @@ func (e *controlReadyCacheEntry) readyEnv(cityPath, dir string, cfg *config.City
 	}
 	root := resolveStoreScopeRoot(cityPath, dir)
 	current, err := resolveReadyEnv(cityPath, root, cfg)
+	managed, direct := readyEnvPublishedEndpoints(cityPath, root, before)
 	var missingPort bool
 	if err == nil {
-		missingPort, err = readyEnvMissingPort(cityPath, root, current)
+		missingPort, err = readyEnvMissingPort(cityPath, root, current, direct)
 	}
 	stamps, statErr := settleServeConfigLoad(e.inputs.files, 0, before, start)
 	e.inputs.stamps, e.inputs.trusted = stamps, false
@@ -602,7 +612,7 @@ func (e *controlReadyCacheEntry) readyEnv(cityPath, dir string, cfg *config.City
 	// wait for a watched input to change.
 	if missingPort {
 		switch {
-		case !readyEnvHasPublishedEndpoint(cityPath, root, before):
+		case !managed && !direct:
 			e.retryAt = time.Time{}
 		case e.retryAt.IsZero():
 			e.retryAt = start
