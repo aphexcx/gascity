@@ -98,6 +98,9 @@ func installControlReadyCacheSourcesFn(t *testing.T, dir string, fn func(dir, ci
 // the WAL-starvation leak: every TTL-stale re-prime must release the scoped
 // backing it opened, and the primed snapshot must keep answering afterward.
 func TestControlReadyCachesForClosesOwnedSourcesPerPrime(t *testing.T) {
+	// A file scope primes a stale snapshot again; a scope read through the bd
+	// CLI answers it with the batched ready instead.
+	t.Setenv("GC_BEADS", "file")
 	dir := t.TempDir()
 
 	var mu sync.Mutex
@@ -149,6 +152,9 @@ func TestControlReadyCachesForClosesOwnedSourcesPerPrime(t *testing.T) {
 // boundary: the process-shared graph binding must never be closed by the cache
 // prime, only the scoped leg this call opened.
 func TestControlReadyCachesForNeverClosesSharedBindingLeg(t *testing.T) {
+	// A file scope primes a stale snapshot again; a scope read through the bd
+	// CLI answers it with the batched ready instead.
+	t.Setenv("GC_BEADS", "file")
 	dir := t.TempDir()
 
 	shared := newCloseCountingStore(t, false)

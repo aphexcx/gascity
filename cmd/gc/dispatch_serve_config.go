@@ -28,6 +28,10 @@ import (
 // filesystems keep whole seconds. Two writes inside one such step can leave a
 // stat of the file unchanged, so a file written this close to a load may still
 // change unseen.
+//
+// Left open: FAT keeps modification times in 2 s steps and no change time, so
+// this slack does not cover it. Raising it would keep every city's edits
+// untrusted longer for a filesystem a city does not run on.
 const workflowServeConfigTimestampSlack = time.Second
 
 // workflowServeConfigNow is the clock a load's start is read from.
@@ -60,6 +64,11 @@ type workflowServeConfigEntry struct {
 type configFileStamp struct {
 	// link is the target the path names when it is a symlink, else empty.
 	link string
+	// linkCtime is the symlink's own change time, from the lstat that found it
+	// (0 for a path that is not a symlink, or where the platform has none).
+	// Swapping a new link into place gives it a new one, so it shows a retarget
+	// even when the new target is a file that settled long ago.
+	linkCtime int64
 	// info is the file the path resolves to, nil when it resolves to none. Its
 	// device and inode (os.SameFile), size and modification time are compared.
 	info os.FileInfo
@@ -86,6 +95,7 @@ func statConfigFile(path string) (configFileStamp, error) {
 		if stamp.link, err = os.Readlink(path); err != nil {
 			return configFileStamp{}, err
 		}
+		stamp.linkCtime, _ = fsys.ChangeTimeNanos(info)
 		info, err = os.Stat(path)
 		if errors.Is(err, os.ErrNotExist) {
 			return stamp, nil
@@ -101,7 +111,7 @@ func statConfigFile(path string) (configFileStamp, error) {
 
 // sameAs reports whether two stamps of one path show the same file unchanged.
 func (s configFileStamp) sameAs(o configFileStamp) bool {
-	if s.link != o.link || (s.info == nil) != (o.info == nil) {
+	if s.link != o.link || s.linkCtime != o.linkCtime || (s.info == nil) != (o.info == nil) {
 		return false
 	}
 	if s.info == nil {
@@ -114,8 +124,12 @@ func (s configFileStamp) sameAs(o configFileStamp) bool {
 }
 
 // settledBefore reports whether the file was last written and last changed
-// before t. A path with no file has nothing to settle.
+// before t, and for a symlink whether the link itself was. A path with no file
+// and no link has nothing to settle.
 func (s configFileStamp) settledBefore(t time.Time) bool {
+	if s.linkCtime >= t.UnixNano() {
+		return false
+	}
 	if s.info == nil {
 		return true
 	}
@@ -166,7 +180,8 @@ func (e *workflowServeConfigEntry) restat(cityPath string) (keep bool, before ma
 // was composed from (workflowServeConfigFiles) and returns the same config
 // while every one of them is unchanged: the same file (device and inode) at the
 // same size, modification time and change time, and for a symlink the same
-// target. An edit to any of them, a replace or retarget, a file that appears
+// target through the same link (its own change time unchanged). An edit to any
+// of them, a replace or retarget, a file that appears
 // where there was none, or one that goes away loads the config again, so an
 // edit to city.toml or to an imported pack reaches the next drain without a
 // restart.
@@ -187,6 +202,10 @@ func (e *workflowServeConfigEntry) restat(cityPath string) (keep bool, before ma
 //
 // The lock is held across the load, so callers that race a change wait for
 // one load instead of each running their own.
+//
+// Every caller shares the returned config and must treat it as read-only. Its
+// rig paths come back resolved against the city, so a caller that resolves
+// them again (resolveRigPaths) writes nothing.
 func workflowServeCityConfig(cityPath string) *config.City {
 	key := filepath.Clean(cityPath)
 	workflowServeConfigs.mu.Lock()
@@ -211,6 +230,10 @@ func workflowServeCityConfig(cityPath string) *config.City {
 		}
 		return entry.cfg
 	}
+	// Every caller gets this one config, so none may write to it. Rig paths are
+	// the one field callers resolve in place (rigForDir via the wake scope);
+	// resolved here, those calls find nothing left to write.
+	resolveRigPaths(cityPath, cfg.Rigs)
 	entry.cfg, entry.lastErr = cfg, ""
 	files, read := workflowServeConfigFiles(cityPath, cfg, sources)
 	stamps, err := settleServeConfigLoad(files, read, before, loadStart)
@@ -233,6 +256,12 @@ func workflowServeCityConfig(cityPath string) *config.City {
 //   - was written or changed within workflowServeConfigTimestampSlack of
 //     loadStart, so a change after this stat could leave the stamp as it is;
 //   - cannot be stat'ed now. That error is returned.
+//
+// Left open: a site binding or packs.lock that is absent when the load starts,
+// is created and read during it, and is removed before this stat has no file
+// both times. The loader does not name either as a source, so nothing shows it
+// was read. That takes a file created and deleted within one load, on a city
+// that has neither. A running city has both.
 func settleServeConfigLoad(files []string, read int, before map[string]*configFileStamp, loadStart time.Time) ([]configFileStamp, error) {
 	settledBy := loadStart.Add(-workflowServeConfigTimestampSlack)
 	stamps := make([]configFileStamp, len(files))
@@ -256,16 +285,21 @@ func settleServeConfigLoad(files []string, read int, before map[string]*configFi
 }
 
 // workflowServeCityFiles lists the files any city's config may come from,
-// whatever the config says: city.toml, the city's pack.toml, packs.lock and the
-// site binding. They are watched whether or not they exist, and a city's first
-// load stats them before it reads anything.
+// whatever the config says: city.toml, the city's pack.toml, packs.lock, the
+// site binding and the user-global implicit-import file. They are watched
+// whether or not they exist, and a city's first load stats them before it
+// reads anything.
 func workflowServeCityFiles(cityPath string) []string {
-	return []string{
+	files := []string{
 		filepath.Join(cityPath, "city.toml"),
 		filepath.Join(cityPath, "pack.toml"),
 		filepath.Join(cityPath, "packs.lock"),
 		config.SiteBindingPath(cityPath),
 	}
+	if implicit := config.ImplicitImportPath(); implicit != "" {
+		files = append(files, implicit)
+	}
+	return files
 }
 
 // workflowServeConfigFiles lists the files a loaded config was composed from.
@@ -281,6 +315,12 @@ func workflowServeCityFiles(cityPath string) []string {
 // config comes from them: it reads the rigs, the beads and Dolt settings, the
 // issue prefixes and the feature flags, all of which city.toml, the site
 // binding or a pack.toml declare.
+//
+// Left open: a rig's own pack.toml is watched at the root the loaded config
+// gives the rig. On a legacy city (no schema-2 pack.toml) whose city.toml names
+// a rig root that its site binding overrides, the load looks for that file at
+// the root city.toml names instead. A schema-2 city cannot name a rig root in
+// city.toml, and a pack.toml declares none of the fields a drain reads.
 func workflowServeConfigFiles(cityPath string, cfg *config.City, sources []string) (files []string, read int) {
 	seen := make(map[string]bool)
 	add := func(path string) {

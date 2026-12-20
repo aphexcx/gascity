@@ -1,15 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // When a control dispatcher's ready snapshot is primed again. These tests use
@@ -44,7 +50,10 @@ func dropControlReadySnapshotOnCleanup(t *testing.T, dir string) {
 // worker's raw bd write closing a step bead. A snapshot that outlived one
 // capped sleep would hide such a change from the next sweep and dispatch it
 // later, so the sweep one capped sleep after a prime reads the ledgers again.
+// This holds for a scope that keeps a snapshot, such as a file store; a scope
+// read through the bd CLI reads the ledger on every listing.
 func TestIdleSweepAtTheBackoffCapReadsTheLedgersAgain(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
 	dir := t.TempDir()
 	primes := 0
 	installControlReadyCacheSourcesFn(t, dir, func(_, _ string, _ *config.City) ([]beads.Store, []beads.Store, error) {
@@ -54,12 +63,12 @@ func TestIdleSweepAtTheBackoffCapReadsTheLedgersAgain(t *testing.T) {
 	})
 	query := workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName})
 
-	if _, _, err := tryControlReadyFromCacheOrFallback(query, dir, nil); err != nil {
+	if _, _, err := tryControlReadyFromCacheOrFallback("", query, dir, nil); err != nil {
 		t.Fatalf("first listing: %v", err)
 	}
 	// The next idle drain starts one capped sleep after this one ended.
 	ageControlReadyCache(t, dir, workflowServeMaxIdleSleep)
-	if _, _, err := tryControlReadyFromCacheOrFallback(query, dir, nil); err != nil {
+	if _, _, err := tryControlReadyFromCacheOrFallback("", query, dir, nil); err != nil {
 		t.Fatalf("listing one idle sweep later: %v", err)
 	}
 
@@ -160,4 +169,379 @@ func TestServeFollowListsAgainAfterAnEventWake(t *testing.T) {
 	if len(dispatched) != 1 || dispatched[0] != created {
 		t.Fatalf("dispatched = %q, want [%s]", dispatched, created)
 	}
+}
+
+// bdBackedControlReadyCity is a city whose own ledger is read through the bd
+// CLI, with a fake bd first on PATH. The fake appends each invocation's
+// arguments to log as one line. It answers `version` as a current bd, answers
+// `ready` and an open-status `list` with the beads in readyFile (none until a
+// test writes the file, the way a raw bd write lands), and answers every other
+// read with an empty array.
+type bdBackedControlReadyCity struct {
+	dir       string
+	log       string
+	readyFile string
+}
+
+func setUpBdBackedControlReadyCity(t *testing.T) bdBackedControlReadyCity {
+	t.Helper()
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	city := installLoggingFakeBD(t, t.TempDir())
+	if err := os.WriteFile(filepath.Join(city.dir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	dropControlReadySnapshotOnCleanup(t, city.dir)
+	return city
+}
+
+// installLoggingFakeBD puts the logging fake bd first on PATH for a scope at
+// dir, and returns the scope with the fake's log and ready file.
+func installLoggingFakeBD(t *testing.T, dir string) bdBackedControlReadyCity {
+	t.Helper()
+	return installLoggingFakeBDIn(t, dir, t.TempDir())
+}
+
+// installLoggingFakeBDIn is installLoggingFakeBD with the fake written into
+// bin, which goes first on PATH.
+func installLoggingFakeBDIn(t *testing.T, dir, bin string) bdBackedControlReadyCity {
+	t.Helper()
+	city := bdBackedControlReadyCity{dir: dir}
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatalf("make the fake bd's directory: %v", err)
+	}
+	logs := t.TempDir()
+	city.log = filepath.Join(logs, "bd.log")
+	city.readyFile = filepath.Join(logs, "ready.json")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %[1]s
+case " $* " in
+  *" version "*)
+    echo "bd version 1.3.1"
+    exit 0
+    ;;
+  *" ready "*|*" list "*"--status=open"*|*" list "*"--status open"*)
+    if [ -s %[2]s ]; then cat %[2]s; else echo '[]'; fi
+    exit 0
+    ;;
+esac
+echo '[]'
+`, shellquote.Quote(city.log), shellquote.Quote(city.readyFile))
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake bd: %v", err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return city
+}
+
+// calls returns every bd invocation the fake has logged so far.
+func (c bdBackedControlReadyCity) calls(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(c.log)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read fake bd log: %v", err)
+	}
+	return strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+}
+
+// setReady makes the fake bd's ledger hold exactly items as its ready beads.
+func (c bdBackedControlReadyCity) setReady(t *testing.T, items string) {
+	t.Helper()
+	if err := os.WriteFile(c.readyFile, []byte(items), 0o644); err != nil {
+		t.Fatalf("write fake bd ready set: %v", err)
+	}
+}
+
+// ageControlReadySnapshotIfPrimed moves dir's snapshot back by age, as if it
+// had been primed that long ago. A scope with no snapshot is left as it is.
+func ageControlReadySnapshotIfPrimed(dir string, age time.Duration) {
+	controlReadyCacheRegistry.mu.Lock()
+	defer controlReadyCacheRegistry.mu.Unlock()
+	if entry, ok := controlReadyCacheRegistry.byDir[dir]; ok {
+		entry.primedAt = entry.primedAt.Add(-age)
+	}
+}
+
+// The batched ready the fallback takes: one bd process for the whole scope.
+var controlReadyBatchedReadyArgs = fmt.Sprintf("--readonly --sandbox ready --json --exclude-type=epic --limit=%d", controlReadyFallbackLimit)
+
+// An idle control dispatcher drains once per capped sweep, every few seconds,
+// for as long as it lives, and its ready snapshot has expired by each of those
+// sweeps. On a scope whose ledger is read through the bd CLI, a drain that
+// finds the snapshot expired must cost one bd process: the batched ready
+// answers the same ready set, live. Priming a new snapshot instead costs a bd
+// process per listed status, per tier and per projection, so every idle drain
+// paid that whole prime again.
+func TestIdleDrainsOfABdBackedScopeEachSpawnOneBatchedBdReady(t *testing.T) {
+	city := setUpBdBackedControlReadyCity(t)
+	prevControl := controlDispatcherServe
+	t.Cleanup(func() { controlDispatcherServe = prevControl })
+	controlDispatcherServe = func(_, _ string, beadID string, _ io.Writer, _ io.Writer) error {
+		return fmt.Errorf("an idle scope offered %s", beadID)
+	}
+	agentCfg := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "gascity"}
+	query := workflowServeControlReadyQuery(agentCfg)
+
+	// The first drain finds no snapshot and primes one.
+	if _, err := drainWorkflowServeWork(agentCfg, city.dir, city.dir, query, nil, nil, io.Discard); err != nil {
+		t.Fatalf("first drain: %v", err)
+	}
+	primed := len(city.calls(t))
+
+	const sweeps = 4
+	perDrain := make([]int, 0, sweeps)
+	var spawned [][]string
+	wrong := false
+	for sweep := 1; sweep <= sweeps; sweep++ {
+		// Each idle drain starts one capped sleep after the one before ended.
+		ageControlReadySnapshotIfPrimed(city.dir, workflowServeMaxIdleSleep)
+		before := len(city.calls(t))
+		if _, err := drainWorkflowServeWork(agentCfg, city.dir, city.dir, query, nil, nil, io.Discard); err != nil {
+			t.Fatalf("idle drain %d at the cap: %v", sweep, err)
+		}
+		calls := city.calls(t)[before:]
+		perDrain = append(perDrain, len(calls))
+		spawned = append(spawned, calls)
+		if len(calls) != 1 || calls[0] != controlReadyBatchedReadyArgs {
+			wrong = true
+		}
+	}
+	if wrong {
+		t.Fatalf("bd processes per idle drain at the cap = %v, want 1 each (the batched ready %q); the first drain primed with %d; spawned per capped drain:\n%s",
+			perDrain, controlReadyBatchedReadyArgs, primed, formatSpawnedPerDrain(spawned))
+	}
+}
+
+func formatSpawnedPerDrain(spawned [][]string) string {
+	var b strings.Builder
+	for i, calls := range spawned {
+		fmt.Fprintf(&b, "  drain %d:\n", i+1)
+		for _, call := range calls {
+			fmt.Fprintf(&b, "    bd %s\n", call)
+		}
+	}
+	return b.String()
+}
+
+// A worker that closes a step with a raw bd write publishes no event, so the
+// next capped sweep is how the dispatcher finds the work that write made
+// ready. That sweep must read the ledger, not an older snapshot of it.
+func TestAWriteThatPublishesNoEventIsDispatchedByTheNextCappedSweep(t *testing.T) {
+	city := setUpBdBackedControlReadyCity(t)
+	prevControl, prevPoll := controlDispatcherServe, workflowServeIdlePollInterval
+	t.Cleanup(func() { controlDispatcherServe, workflowServeIdlePollInterval = prevControl, prevPoll })
+	workflowServeIdlePollInterval = time.Millisecond
+	var dispatched []string
+	controlDispatcherServe = func(_, _ string, beadID string, _ io.Writer, _ io.Writer) error {
+		dispatched = append(dispatched, beadID)
+		// Dispatching the bead closes it: the ledger holds no ready work again.
+		city.setReady(t, "[]")
+		return nil
+	}
+	agentCfg := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "gascity"}
+	query := workflowServeControlReadyQuery(agentCfg)
+
+	if _, err := drainWorkflowServeWork(agentCfg, city.dir, city.dir, query, nil, nil, io.Discard); err != nil {
+		t.Fatalf("idle drain: %v", err)
+	}
+	if len(dispatched) != 0 {
+		t.Fatalf("the idle drain dispatched %q from an empty ledger", dispatched)
+	}
+	// A raw bd write makes a step ready. No event reports it.
+	const stepID = "gc-raw-write"
+	city.setReady(t, `[{"id":"`+stepID+`","title":"step","status":"open","issue_type":"task","assignee":"`+agentCfg.QualifiedName()+`","created_at":"2026-12-19T00:00:00Z"}]`)
+	ageControlReadySnapshotIfPrimed(city.dir, workflowServeMaxIdleSleep)
+
+	if _, err := drainWorkflowServeWork(agentCfg, city.dir, city.dir, query, nil, nil, io.Discard); err != nil {
+		t.Fatalf("drain one capped sweep after the write: %v", err)
+	}
+	if len(dispatched) != 1 || dispatched[0] != stepID {
+		t.Fatalf("dispatched = %q one capped sweep (%s) after a write that published no event, want [%s]; bd calls:\n%s",
+			dispatched, workflowServeMaxIdleSleep, stepID, strings.Join(city.calls(t), "\n"))
+	}
+}
+
+// A snapshot is dropped when the caller knows the ledger changed. A prime that
+// began before the drop read the ledger before that change, so it must not
+// store its snapshot: the next listing would answer from it and offer work
+// the change already finished. The serve loop lists and drops on one
+// goroutine, so this needs two callers of one scope at once; a prime is held
+// open here while another caller closes the bead and drops the snapshot.
+func TestAPrimeThatStartedBeforeADropDoesNotStoreItsSnapshot(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	primeStarted := make(chan struct{})
+	releasePrime := make(chan struct{})
+	var mu sync.Mutex
+	ledger := []beads.Bead{{ID: "gc-1", Status: "open", Type: "task", Assignee: config.ControlDispatcherAgentName}}
+	primes := 0
+	installControlReadyCacheSourcesFn(t, dir, func(_, _ string, _ *config.City) ([]beads.Store, []beads.Store, error) {
+		mu.Lock()
+		primes++
+		first := primes == 1
+		store := beads.NewMemStoreFrom(1, append([]beads.Bead(nil), ledger...), nil)
+		mu.Unlock()
+		if first {
+			// The first prime has read the ledger; hold it until the drop.
+			close(primeStarted)
+			<-releasePrime
+		}
+		return []beads.Store{store}, nil, nil
+	})
+	query := workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName})
+
+	listed := make(chan error, 1)
+	go func() {
+		_, _, err := tryControlReadyFromCacheOrFallback("", query, dir, nil)
+		listed <- err
+	}()
+	<-primeStarted
+	// Another caller closes gc-1 and drops the snapshot while that prime runs.
+	mu.Lock()
+	ledger = nil
+	mu.Unlock()
+	invalidateControlReadyCache(dir)
+	close(releasePrime)
+	if err := <-listed; err != nil {
+		t.Fatalf("the listing whose prime the drop overtook: %v", err)
+	}
+
+	queue, _, err := tryControlReadyFromCacheOrFallback("", query, dir, nil)
+	if err != nil {
+		t.Fatalf("the listing after the drop: %v", err)
+	}
+	var ids []string
+	for _, b := range queue {
+		ids = append(ids, b.ID)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("the listing after the drop offered %q (primes = %d), want nothing: the prime that began before the drop stored the snapshot it took before gc-1 closed", ids, primes)
+	}
+}
+
+// controlReadyPackCity is a city that imports one locked remote pack
+// (newPackCacheFixture) and has one rig, "ext", rooted outside the city
+// directory. GC_CITY is unset, so only the caller names the city a scope
+// belongs to. Its config has been loaded, so the pack is the city's active
+// remote cache.
+type controlReadyPackCity struct {
+	packCacheFixture
+	rig string
+}
+
+func setUpControlReadyPackCity(t *testing.T) controlReadyPackCity {
+	t.Helper()
+	configureIsolatedRuntimeEnv(t)
+	c := controlReadyPackCity{packCacheFixture: newPackCacheFixture(t, 1), rig: t.TempDir()}
+	cityToml := filepath.Join(c.city, "city.toml")
+	data, err := os.ReadFile(cityToml)
+	if err != nil {
+		t.Fatalf("read city.toml: %v", err)
+	}
+	rig := fmt.Sprintf("\n[[rigs]]\nname = \"ext\"\nprefix = \"ex\"\npath = %q\n", c.rig)
+	if err := os.WriteFile(cityToml, append(data, rig...), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv("GC_CITY", "")
+	t.Setenv("GC_CITY_PATH", "")
+	forgetServeConfigOnCleanup(t, c.city)
+	dropControlReadySnapshotOnCleanup(t, c.city)
+	dropControlReadySnapshotOnCleanup(t, c.rig)
+	if _, err := loadCityConfigWithoutBuiltinPackRefresh(c.city, io.Discard); err != nil {
+		t.Fatalf("load the city: %v", err)
+	}
+	return c
+}
+
+// An idle dispatcher finds its snapshot expired at every capped sweep. Each of
+// those sweeps runs the batched bd ready, so it must run bd the way the prime
+// does, for the city the caller loaded: no line on the dispatcher's log every
+// few seconds, on a city scope or on a rig rooted outside the city.
+func TestAnExpiredSweepRunsBdForItsCityAndLogsNothing(t *testing.T) {
+	for _, scope := range []string{"city", "external rig"} {
+		t.Run(scope, func(t *testing.T) {
+			c := setUpControlReadyPackCity(t)
+			dir, agent := c.city, config.Agent{Name: config.ControlDispatcherAgentName}
+			if scope == "external rig" {
+				dir, agent.Dir = c.rig, "ext"
+			}
+			bd := installLoggingFakeBD(t, dir)
+			query := workflowServeControlReadyQuery(agent)
+			var logs bytes.Buffer
+			restore := captureLogOutput(&logs)
+			defer restore()
+
+			if _, err := nextWorkflowServeBeads(c.city, query, dir, nil); err != nil {
+				t.Fatalf("the listing that primes: %v", err)
+			}
+			for sweep := 1; sweep <= 3; sweep++ {
+				ageControlReadySnapshotIfPrimed(dir, workflowServeMaxIdleSleep)
+				before := len(bd.calls(t))
+				if _, err := nextWorkflowServeBeads(c.city, query, dir, nil); err != nil {
+					t.Fatalf("expired sweep %d: %v", sweep, err)
+				}
+				if calls := bd.calls(t)[before:]; len(calls) != 1 || calls[0] != controlReadyBatchedReadyArgs {
+					t.Fatalf("expired sweep %d spawned %q, want the one batched ready", sweep, calls)
+				}
+			}
+			if logs.Len() != 0 {
+				t.Fatalf("the prime and 3 expired sweeps of a %s scope logged:\n%s", scope, logs.String())
+			}
+		})
+	}
+}
+
+// An expired sweep guards the bd it runs the way the prime does. A bd that
+// comes from a locked remote pack whose checkout has local changes is refused
+// before it runs. A pack the bd does not come from is not the sweep's to
+// check, as it is not the prime's.
+func TestAnExpiredSweepGuardsBdAsThePrimeDoes(t *testing.T) {
+	agent := config.Agent{Name: config.ControlDispatcherAgentName}
+	query := workflowServeControlReadyQuery(agent)
+
+	t.Run("bd from a dirty locked pack is refused", func(t *testing.T) {
+		c := setUpControlReadyPackCity(t)
+		bd := installLoggingFakeBDIn(t, c.city, filepath.Join(c.caches[0], "bin"))
+		if _, err := nextWorkflowServeBeads(c.city, query, c.city, nil); err != nil {
+			t.Fatalf("the listing that primes, with the pack clean: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(c.caches[0], ".dirty"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// The pack's last clean verdict runs out, as its one-minute life does.
+		config.ResetRemoteCacheValidationCache()
+		ageControlReadySnapshotIfPrimed(c.city, workflowServeMaxIdleSleep)
+		before := len(bd.calls(t))
+		_, err := nextWorkflowServeBeads(c.city, query, c.city, nil)
+		if err == nil || !strings.Contains(err.Error(), "has local worktree changes") {
+			t.Fatalf("expired sweep with bd from a dirty pack: err = %v, want the dirty checkout refused", err)
+		}
+		if calls := bd.calls(t)[before:]; len(calls) != 0 {
+			t.Fatalf("the refused sweep ran bd from the dirty pack: %q", calls)
+		}
+	})
+
+	t.Run("a dirty pack bd does not come from", func(t *testing.T) {
+		c := setUpControlReadyPackCity(t)
+		bd := installLoggingFakeBD(t, c.city)
+		if _, err := nextWorkflowServeBeads(c.city, query, c.city, nil); err != nil {
+			t.Fatalf("the listing that primes: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(c.caches[0], ".dirty"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		config.ResetRemoteCacheValidationCache()
+		ageControlReadySnapshotIfPrimed(c.city, workflowServeMaxIdleSleep)
+		before := len(bd.calls(t))
+		if _, err := nextWorkflowServeBeads(c.city, query, c.city, nil); err != nil {
+			t.Fatalf("expired sweep beside a dirty pack bd does not come from: %v", err)
+		}
+		if calls := bd.calls(t)[before:]; len(calls) == 0 {
+			t.Fatal("the expired sweep ran no bd")
+		}
+	})
 }
