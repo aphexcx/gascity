@@ -219,6 +219,7 @@ func installLoggingFakeBDIn(t *testing.T, dir, bin string) bdBackedControlReadyC
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %[1]s
 printf '%%s %%s\n' "$GC_DOLT_PORT" "$BEADS_DOLT_SERVER_PORT" > %[1]s.ports
+printf '%%s %%s\n' "$GC_DOLT_HOST" "$BEADS_DOLT_SERVER_HOST" > %[1]s.hosts
 case "$BEADS_DOLT_PASSWORD" in
   fixture-before) echo before > %[1]s.rotation ;;
   fixture-after) echo after > %[1]s.rotation ;;
@@ -482,12 +483,24 @@ func primeExpiredSweep(t *testing.T, managed bool) expiredSweepFixture {
 	return primeExpiredScope(t, managed, !managed)
 }
 
-func primeExpiredScope(t *testing.T, managed, rig bool) expiredSweepFixture {
+func newExpiredScope(t *testing.T, rig bool) expiredSweepFixture {
 	t.Helper()
 	c := setUpControlReadyPackCity(t)
 	settleServeConfigClock(t)
 	f := expiredSweepFixture{city: c.city, bin: t.TempDir(), agent: config.Agent{Name: config.ControlDispatcherAgentName}}
 	dir := c.city
+	if rig {
+		f.agent.Dir = "ext"
+		dir = c.rig
+	}
+	f.bd = installLoggingFakeBDIn(t, dir, f.bin)
+	return f
+}
+
+func primeExpiredScope(t *testing.T, managed, rig bool) expiredSweepFixture {
+	t.Helper()
+	f := newExpiredScope(t, rig)
+	dir := f.city
 	if managed {
 		writeServeConfigFile(t, filepath.Join(dir, ".beads", "config.yaml"),
 			"issue_prefix: mc\ngc.endpoint_origin: managed_city\ngc.endpoint_status: verified\ndolt.mode: server\ndolt.auto-start: false\n")
@@ -502,7 +515,7 @@ func primeExpiredScope(t *testing.T, managed, rig bool) expiredSweepFixture {
 			t.Fatal(err)
 		}
 	} else {
-		path := filepath.Join(c.city, "city.toml")
+		path := filepath.Join(f.city, "city.toml")
 		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -510,21 +523,21 @@ func primeExpiredScope(t *testing.T, managed, rig bool) expiredSweepFixture {
 		f.toml = string(data) + "dolt_port = \"3307\"\n"
 		writeServeConfigFile(t, path, f.toml)
 	}
-	if rig {
-		f.agent.Dir = "ext"
-		dir = c.rig
-	}
-	f.bd = installLoggingFakeBDIn(t, dir, f.bin)
+	f.prime(t)
+	return f
+}
+
+func (f *expiredSweepFixture) prime(t *testing.T) {
+	t.Helper()
 	env, err := controllerWorkQueryEnv(f.city, workflowServeCityConfig(f.city), &f.agent)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.env = env
-	if _, err := nextWorkflowServeBeads(f.city, workflowServeControlReadyQuery(f.agent), dir, env); err != nil {
+	if _, err := nextWorkflowServeBeads(f.city, workflowServeControlReadyQuery(f.agent), f.bd.dir, env); err != nil {
 		t.Fatalf("prime: %v", err)
 	}
-	ageControlReadyCache(t, dir, workflowServeMaxIdleSleep)
-	return f
+	ageControlReadyCache(t, f.bd.dir, workflowServeMaxIdleSleep)
 }
 
 func (f expiredSweepFixture) movePort(t *testing.T) string {
@@ -581,6 +594,77 @@ func (f expiredSweepFixture) sweep(t *testing.T) {
 	}
 }
 
+func TestExpiredSweepRefreshesHostOnlyRig(t *testing.T) {
+	f := newExpiredScope(t, true)
+	path := filepath.Join(f.city, "city.toml")
+	base, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"before", "after"} {
+		host := phase + ".example.org"
+		writeServeConfigFile(t, path, string(base)+fmt.Sprintf("dolt_host = %q\n", host))
+		writeServeConfigFile(t, filepath.Join(f.bd.dir, ".beads", ".env"), "BEADS_DOLT_PASSWORD=fixture-"+phase+"\n")
+		if phase == "before" {
+			f.prime(t)
+		}
+		start := len(f.bd.calls(t))
+		f.sweep(t)
+		if calls := f.bd.calls(t)[start:]; len(calls) != 1 || calls[0] != controlReadyBatchedReadyArgs {
+			t.Fatalf("expired sweep spawned %q, want one batched ready", calls)
+		}
+		for suffix, want := range map[string]string{".hosts": host + " " + host, ".ports": "", ".rotation": phase} {
+			got, err := os.ReadFile(f.bd.log + suffix)
+			if err != nil || strings.TrimSpace(string(got)) != want {
+				t.Errorf("bd ready %s = %q, %v, want %q", suffix, got, err, want)
+			}
+		}
+	}
+}
+
+func TestExpiredSweepRetriesBdOwnedPortAfterOutage(t *testing.T) {
+	f := newExpiredScope(t, true)
+	f.listener = listenOnRandomPort(t).(*net.TCPListener)
+	t.Cleanup(func() { _ = f.listener.Close() })
+	addr := f.listener.Addr()
+	port := fmt.Sprint(addr.(*net.TCPAddr).Port)
+	dir := filepath.Join(f.bd.dir, ".beads")
+	writeServeConfigFile(t, filepath.Join(dir, "config.yaml"),
+		"issue_prefix: prov\ngc.endpoint_origin: inherited_city\ngc.endpoint_status: verified\ndolt.auto-start: false\n")
+	writeServeConfigFile(t, filepath.Join(dir, "metadata.json"), directLocalMetadata)
+	writeServeConfigFile(t, filepath.Join(dir, "dolt-server.pid"), fmt.Sprint(os.Getpid()))
+	writeServeConfigFile(t, filepath.Join(dir, "dolt-server.port"), port)
+	f.prime(t)
+	f.sweep(t)
+	f.checkPort(t, port)
+	if err := f.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeServeConfigFile(t, filepath.Join(f.city, ".beads", ".env"), "BEADS_DOLT_PASSWORD=fixture-after\n")
+	f.sweep(t)
+	f.checkPort(t, port)
+	f.checkPortRecovery(t, addr)
+	if got, err := os.ReadFile(f.bd.log + ".rotation"); err != nil || strings.TrimSpace(string(got)) != "after" {
+		t.Fatalf("bd missed the credential edit after recovery (%v)", err)
+	}
+}
+
+// Only reachability changes. The published endpoint files stay untouched.
+func (f expiredSweepFixture) checkPortRecovery(t *testing.T, addr net.Addr) {
+	t.Helper()
+	f.listener = listenOnTCPAddress(t, addr.String()).(*net.TCPListener)
+	t.Cleanup(func() { _ = f.listener.Close() })
+	f.sweep(t)
+	f.checkPort(t, fmt.Sprint(addr.(*net.TCPAddr).Port))
+	if f.drainProbes(t) == 0 {
+		t.Fatal("did not re-probe the recovered listener")
+	}
+	f.sweep(t)
+	if f.drainProbes(t) != 0 {
+		t.Fatal("repeated discovery after recovery")
+	}
+}
+
 func TestExpiredSweepRetriesManagedPortAfterOutage(t *testing.T) {
 	for _, scope := range []string{"city", "rig"} {
 		t.Run(scope, func(t *testing.T) {
@@ -605,18 +689,7 @@ func TestExpiredSweepRetriesManagedPortAfterOutage(t *testing.T) {
 				t.Errorf("lost port %s during outage", port)
 			}
 
-			// Only reachability changes. The state file still names the same port.
-			f.listener = listenOnTCPAddress(t, addr.String()).(*net.TCPListener)
-			t.Cleanup(func() { _ = f.listener.Close() })
-			f.sweep(t)
-			f.checkPort(t, port)
-			if f.drainProbes(t) == 0 {
-				t.Fatal("did not re-probe the recovered listener")
-			}
-			f.sweep(t)
-			if f.drainProbes(t) != 0 {
-				t.Fatal("repeated discovery after recovery")
-			}
+			f.checkPortRecovery(t, addr)
 		})
 	}
 }
