@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -507,6 +508,121 @@ func TestBackstopPassesReadNoLegAfterTheStop(t *testing.T) {
 		}
 		if got := legsRead(stores); got != len(stores) {
 			t.Fatalf("an uncanceled pass touched %d of %d work legs", got, len(stores))
+		}
+	})
+}
+
+// TestCityRecoveryWhileRunningAndAfterARestart is what the stop latch leaves
+// alone. A running city whose managed Dolt server died still recovers it, on
+// both recovery paths; a stopped city refuses; and the same city, started
+// again, recovers again: startBeadsLifecycle, the start of every city start,
+// lifts the latch before anything else it does.
+func TestCityRecoveryWhileRunningAndAfterARestart(t *testing.T) {
+	prevNow, prevCD := providerRecoverNow, providerRecoverCooldown
+	providerRecoverCooldown = func() time.Duration { return 0 }
+	t.Cleanup(func() { providerRecoverNow, providerRecoverCooldown = prevNow, prevCD })
+
+	t.Run("health path", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeMinimalCityToml(t, cityPath)
+		opsFile := writeStopLatchProviderFakes(t, cityPath)
+		cityKey := normalizePathForCompare(cityPath)
+		t.Cleanup(func() {
+			lastBeadsProviderRecover.Delete(cityKey)
+			clearBeadsProviderStopped(cityPath)
+		})
+		recovers := func() int {
+			_, r := countOps(readProviderOps(t, opsFile), "health", "recover")
+			return r
+		}
+
+		_ = healthBeadsProvider(cityPath)
+		if got := recovers(); got != 1 {
+			t.Fatalf("a running city's failed health ran %d recover(s), want 1: provider ops %v", got, readProviderOps(t, opsFile))
+		}
+		if err := shutdownBeadsProvider(cityPath); err != nil {
+			t.Fatalf("shutdownBeadsProvider: %v", err)
+		}
+		if err := healthBeadsProvider(cityPath); !errors.Is(err, errBeadsProviderStopped) {
+			t.Fatalf("healthBeadsProvider() after the stop = %v, want errBeadsProviderStopped", err)
+		}
+		if got := recovers(); got != 1 {
+			t.Fatalf("the stopped city ran %d recover(s) in all, want still 1", got)
+		}
+		// The start's own outcome is not this test's subject: the fake provider
+		// publishes no runtime state, so the start may fail after its first step.
+		cfg := &config.City{Workspace: config.Workspace{Name: "demo"}}
+		_ = startBeadsLifecycle(cityPath, "demo", cfg, io.Discard)
+		if beadsProviderStopped(cityPath) {
+			t.Fatal("startBeadsLifecycle left the city's stop latch set")
+		}
+		_ = healthBeadsProvider(cityPath)
+		if got := recovers(); got != 2 {
+			t.Fatalf("the restarted city's failed health brought recoveries to %d, want 2: provider ops %v", got, readProviderOps(t, opsFile))
+		}
+	})
+
+	t.Run("bd retry path", func(t *testing.T) {
+		t.Setenv("GC_BEADS", "bd")
+		cityPath := t.TempDir()
+		writeMinimalCityToml(t, cityPath)
+		writeStopLatchProviderFakes(t, cityPath)
+		cityKey := normalizePathForCompare(cityPath)
+		t.Cleanup(func() {
+			lastBeadsProviderRecover.Delete(cityKey)
+			clearBeadsProviderStopped(cityPath)
+		})
+		origRunner := beadsExecCommandRunnerWithEnv
+		origRecover := recoverManagedBDCommand
+		origSleep := bdCommandRetrySleep
+		t.Cleanup(func() {
+			beadsExecCommandRunnerWithEnv = origRunner
+			recoverManagedBDCommand = origRecover
+			bdCommandRetrySleep = origSleep
+		})
+		var attempts, recoverCalls int
+		beadsExecCommandRunnerWithEnv = func(_ map[string]string) beads.CommandRunner {
+			return func(_ string, _ string, _ ...string) ([]byte, error) {
+				attempts++
+				if attempts%2 == 1 {
+					return nil, fmt.Errorf("dial tcp 127.0.0.1:3307: connect: connection refused")
+				}
+				return []byte("ok"), nil
+			}
+		}
+		recoverManagedBDCommand = func(_ string) error {
+			recoverCalls++
+			return nil
+		}
+		bdCommandRetrySleep = func(time.Duration) {}
+		runner := bdCommandRunnerWithManagedRetry(cityPath, func(_ string) map[string]string {
+			return map[string]string{"GC_DOLT_PORT": "3307"}
+		})
+
+		if out, err := runner(cityPath, "bd", "list", "--json"); err != nil || string(out) != "ok" {
+			t.Fatalf("a running city's read = (%q, %v), want the retry's ok after recovery", out, err)
+		}
+		if recoverCalls != 1 {
+			t.Fatalf("a running city's connection failure ran %d recoveries, want 1", recoverCalls)
+		}
+		if err := shutdownBeadsProvider(cityPath); err != nil {
+			t.Fatalf("shutdownBeadsProvider: %v", err)
+		}
+		attempts = 0
+		if _, err := runner(cityPath, "bd", "list", "--json"); err == nil {
+			t.Fatal("a stopped city's read succeeded, want its connection failure")
+		}
+		if recoverCalls != 1 {
+			t.Fatalf("the stopped city brought recoveries to %d, want still 1", recoverCalls)
+		}
+		// The start's first act (startBeadsLifecycle, proven on the health path).
+		clearBeadsProviderStopped(cityPath)
+		attempts = 0
+		if out, err := runner(cityPath, "bd", "list", "--json"); err != nil || string(out) != "ok" {
+			t.Fatalf("a restarted city's read = (%q, %v), want the retry's ok after recovery", out, err)
+		}
+		if recoverCalls != 2 {
+			t.Fatalf("a restarted city's connection failure brought recoveries to %d, want 2", recoverCalls)
 		}
 	})
 }
