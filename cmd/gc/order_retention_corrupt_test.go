@@ -110,12 +110,6 @@ func retentionProductionWrappers() map[string]func(beads.Store) beads.Store {
 		"policy_cache": func(s beads.Store) beads.Store {
 			return wrapStoreWithBeadPolicies(beads.NewCachingStore(s, nil), nil)
 		},
-		"sweep_policy_cache": func(s beads.Store) beads.Store {
-			return orderTrackingSweepScopedStore{Store: wrapStoreWithBeadPolicies(beads.NewCachingStore(s, nil), nil)}
-		},
-		"queued": func(s beads.Store) beads.Store {
-			return beads.WithListQueueContext(context.Background(), s)
-		},
 		"emitting": func(s beads.Store) beads.Store { return &emittingClassStore{Store: s} },
 		"sweep_policy_cache_emitting": func(s beads.Store) beads.Store {
 			return orderTrackingSweepScopedStore{Store: wrapStoreWithBeadPolicies(beads.NewCachingStore(&emittingClassStore{Store: s}, nil), nil)}
@@ -124,7 +118,15 @@ func retentionProductionWrappers() map[string]func(beads.Store) beads.Store {
 }
 
 func TestRetentionProductionWrappersBoundBackingPages(t *testing.T) {
-	for name, wrap := range retentionProductionWrappers() {
+	wrappers := retentionProductionWrappers()
+	wrappers["sweep_policy_cache"] = func(s beads.Store) beads.Store {
+		return orderTrackingSweepScopedStore{Store: wrapStoreWithBeadPolicies(beads.NewCachingStore(s, nil), nil)}
+	}
+	// Gate tests bind their own queue context, so exercise this wrapper here.
+	wrappers["queued"] = func(s beads.Store) beads.Store {
+		return beads.WithListQueueContext(context.Background(), s)
+	}
+	for name, wrap := range wrappers {
 		t.Run("bd/"+name, func(t *testing.T) {
 			rows := beadstest.RetentionRows(257, 1)
 			var pages []int
