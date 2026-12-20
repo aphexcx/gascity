@@ -2,6 +2,7 @@ package sessionlog
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -176,6 +177,64 @@ func ReadFileRaw(path string, tailCompactions int) (*Session, error) {
 // on each returned entry, so the Codex reader is sufficient for both raw and
 // conversation views.
 func ReadProviderFileRaw(provider, path string, tailCompactions int) (*Session, error) {
+	return readProviderFileRaw(provider, path, tailCompactions, ReadFileRaw)
+}
+
+// HistoryContext holds transcript-wide facts and candidate messages needed
+// to resolve tool calls and interactions outside a history page.
+type HistoryContext struct {
+	Count, Compactions int
+	LastUUID           string
+	Interactions       []*Entry
+	toolUses           []*Entry
+}
+
+// ToolUses returns independent candidate calls only when a page needs them.
+func (h HistoryContext) ToolUses() []*Entry { return cloneEntries(h.toolUses) }
+
+// ReadProviderHistoryPage returns an owned page and its context from the
+// same file observation, without copying unrelated cached message bodies.
+func ReadProviderHistoryPage(provider, path string, tail int, before, after string) (*Session, HistoryContext, error) {
+	var context HistoryContext
+	shared := false
+	full, err := readProviderFileRaw(provider, path, 0, func(path string, tail int) (*Session, error) {
+		shared = true
+		return defaultTranscriptCache.readView(path, true, tail, "", "")
+	})
+	if err != nil {
+		return nil, context, err
+	}
+	page := full
+	paged := tail > 0 || before != "" || after != ""
+	if paged {
+		page, err = PageSession(full, tail, before, after)
+		if err != nil {
+			return nil, context, err
+		}
+	}
+	if shared {
+		page.Messages = cloneEntries(page.Messages)
+	}
+	context.Count = len(full.Messages)
+	for _, entry := range full.Messages {
+		context.LastUUID = entry.UUID
+		if entry.IsCompactBoundary() {
+			context.Compactions++
+		}
+		if paged && (bytes.Contains(entry.Message, []byte(`"tool_use"`)) || bytes.Contains(entry.Message, []byte(`\u`))) {
+			context.toolUses = append(context.toolUses, entry)
+		}
+		if bytes.Contains(entry.Message, []byte(`"interaction"`)) {
+			context.Interactions = append(context.Interactions, entry)
+		}
+	}
+	if shared && paged {
+		context.Interactions = cloneEntries(context.Interactions)
+	}
+	return page, context, nil
+}
+
+func readProviderFileRaw(provider, path string, tailCompactions int, readDefault func(string, int) (*Session, error)) (*Session, error) {
 	var (
 		sess *Session
 		err  error
@@ -210,7 +269,7 @@ func ReadProviderFileRaw(provider, path string, tailCompactions int) (*Session, 
 	case "antigravity":
 		sess, err = ReadAntigravityFileRaw(path, tailCompactions)
 	default:
-		sess, err = ReadFileRaw(path, tailCompactions)
+		sess, err = readDefault(path, tailCompactions)
 	}
 	if err != nil {
 		return nil, err

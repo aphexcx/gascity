@@ -376,6 +376,9 @@ type StructuredToolResult struct {
 
 // HistorySnapshot is the Phase 1 normalized transcript/history view.
 type HistorySnapshot struct {
+	// TranscriptMetaPending keeps the next read on the sidecar retry path.
+	TranscriptMetaPending bool `json:"-"`
+
 	GCSessionID           string                `json:"gc_session_id,omitempty"`
 	LogicalConversationID string                `json:"logical_conversation_id,omitempty"`
 	ProviderSessionID     string                `json:"provider_session_id,omitempty"`

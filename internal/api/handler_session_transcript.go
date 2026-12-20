@@ -174,7 +174,9 @@ func (s *Server) handleSessionTranscript(w http.ResponseWriter, r *http.Request)
 				Pagination:         history.Pagination,
 			}, includeThinking)
 			resp := structuredTranscriptResponseFromEvent(projection)
-			cachePut(resp)
+			if !history.TranscriptMetaPending {
+				cachePut(resp)
+			}
 			writeJSON(w, http.StatusOK, resp)
 			return
 		}
