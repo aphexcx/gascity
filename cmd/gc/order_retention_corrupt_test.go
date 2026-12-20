@@ -12,6 +12,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/orders"
 	beadslib "github.com/steveyegge/beads"
 )
@@ -109,6 +110,12 @@ func retentionProductionWrappers() map[string]func(beads.Store) beads.Store {
 		"policy_cache": func(s beads.Store) beads.Store {
 			return wrapStoreWithBeadPolicies(beads.NewCachingStore(s, nil), nil)
 		},
+		"sweep_policy_cache": func(s beads.Store) beads.Store {
+			return orderTrackingSweepScopedStore{Store: wrapStoreWithBeadPolicies(beads.NewCachingStore(s, nil), nil)}
+		},
+		"queued": func(s beads.Store) beads.Store {
+			return beads.WithListQueueContext(context.Background(), s)
+		},
 		"emitting": func(s beads.Store) beads.Store { return &emittingClassStore{Store: s} },
 		"sweep_policy_cache_emitting": func(s beads.Store) beads.Store {
 			return orderTrackingSweepScopedStore{Store: wrapStoreWithBeadPolicies(beads.NewCachingStore(&emittingClassStore{Store: s}, nil), nil)}
@@ -118,6 +125,43 @@ func retentionProductionWrappers() map[string]func(beads.Store) beads.Store {
 
 func TestRetentionProductionWrappersBoundBackingPages(t *testing.T) {
 	for name, wrap := range retentionProductionWrappers() {
+		t.Run("bd/"+name, func(t *testing.T) {
+			rows := beadstest.RetentionRows(257, 1)
+			var pages []int
+			fetched, deletes := 0, 0
+			dir := t.TempDir()
+			writeScopeBeadsMetadata(t, dir, `{"backend":"dolt","dolt_mode":"server","dolt_database":"test"}`)
+			bd := beads.NewBdStore(dir, func(_, _ string, args ...string) ([]byte, error) {
+				switch args[0] {
+				case "dep", "show":
+					return []byte("[]"), nil
+				case "delete":
+					deletes++
+					return nil, nil
+				default:
+					start := fetched
+					page, err := beadstest.RetentionPage(rows, &fetched, args)
+					pages = append(pages, fetched-start)
+					return page, err
+				}
+			})
+			store := wrap(bd)
+			if beads.LiveClosedLabelPager(store) == nil {
+				t.Error("wrapped Dolt store lost its closed-label pager")
+			}
+			runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetention()
+			if err != nil || len(runs) != len(rows) || !slices.Equal(pages, []int{256, 1}) {
+				t.Errorf("history rows=%d pages=%v err=%v", len(runs), pages, err)
+			}
+
+			pages, fetched = nil, 0
+			now := rows[0].CreatedAt.Add(14 * 24 * time.Hour)
+			policy := orderTrackingRetentionPolicy{deleteAfterClose: 7 * 24 * time.Hour}
+			deleted, err := sweepClosedOrderTrackingRetentionBounded(wrap(retentionLeafStore{bd}), now, policy, nil, 1)
+			if err != nil || deleted != 1 || deletes != 1 || !slices.Equal(pages, []int{256}) {
+				t.Errorf("sweep deleted=%d delete calls=%d pages=%v err=%v", deleted, deletes, pages, err)
+			}
+		})
 		t.Run(name, func(t *testing.T) {
 			storage := &retentionNativeStorage{rows: make(map[string]*beadslib.Issue)}
 			for i := 0; i < 1001; i++ {
@@ -163,6 +207,17 @@ func TestRetentionProductionWrappersBoundBackingPages(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The fixture has no descendants. Answer just those probes locally so every
+// history list or query reaching the command runner is a test failure.
+type retentionLeafStore struct{ *beads.BdStore }
+
+func (s retentionLeafStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.ParentID != "" || q.Metadata[beadmeta.RootBeadIDMetadataKey] != "" {
+		return nil, nil
+	}
+	return s.BdStore.List(q)
 }
 
 func TestRetentionCorruptRowsKeepRootsAndContinue(t *testing.T) {

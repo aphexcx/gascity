@@ -22,12 +22,18 @@ type ClosedLabelPager interface {
 // ordinary List for retention.
 func LiveClosedLabelPager(store Store) ClosedLabelPager {
 	// Scope wrappers preserve their read handle while replacing the writer.
-	reader := HandlesFor(store).Live
+	return closedLabelPagerFor(HandlesFor(store).Live)
+}
+
+func closedLabelPagerFor(reader LiveReader) ClosedLabelPager {
 	switch live := reader.(type) {
+	case interface{ UnwrapLiveReader() LiveReader }:
+		return closedLabelPagerFor(live.UnwrapLiveReader())
 	case logicalLiveStoreReader:
 		reader = live.store
 	case liveStoreReader:
-		reader = live.store.backing
+		// The backing store may itself have decorated live handles.
+		return LiveClosedLabelPager(live.store.backing)
 	}
 	// Several providers embed BdStore but use a different read dialect.
 	// Only the Dolt server backend supports this bd sql projection.
@@ -82,8 +88,8 @@ func (s *BdStore) ReadClosedLabelPage(label, after string, limit int) ([]Bead, e
 	return page, nil
 }
 
-// A matching wisp shadows a duplicate issue. HEX keeps ID ordering bytewise
-// even when the database's text collation is case insensitive.
+// A wisp owns its ID even when its status or labels exclude it from the page.
+// HEX keeps ID ordering bytewise under case-insensitive collations.
 func closedLabelPageSQL(label, after string, limit int) string {
 	const query = `SELECT p.id, p.title,
  DATE_FORMAT(p.created_at, '%%Y-%%m-%%dT%%H:%%i:%%s.%%fZ') AS created_at,
@@ -101,8 +107,7 @@ FROM (
  SELECT i.id, i.title, i.created_at, i.updated_at, HEX(i.id) AS page_id, 0 AS wisp
  FROM issues i JOIN labels il ON il.issue_id = i.id
  WHERE i.status = 'closed' AND il.label = %[1]s AND HEX(i.id) > '%[2]X'
- AND NOT EXISTS (SELECT 1 FROM wisps w JOIN wisp_labels wl ON wl.issue_id = w.id
-                 WHERE w.id = i.id AND w.status = 'closed' AND wl.label = %[1]s)
+ AND NOT EXISTS (SELECT 1 FROM wisps w WHERE w.id = i.id)
  ORDER BY page_id LIMIT %[3]d
 ) p ORDER BY p.page_id`
 	return fmt.Sprintf(query, metadataSQLLiteral(label, false), after, limit)
