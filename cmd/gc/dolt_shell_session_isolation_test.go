@@ -37,13 +37,14 @@ print(json.dumps(dict(pid=os.getpid(), pgid=os.getpgrp(), sid=os.getsid(0),
     argv=sys.argv[1:], env=dict(os.environ))))
 `)
 	writeExecutable(t, filepath.Join(dir, "flock"), "#!/bin/sh\nexit 0\n")
-	harness := extractShellFunction(t, string(source), "op_start") + `
+	harness := extractShellFunction(t, string(source), "lock_and_check_dolt_start") + "\n" +
+		extractShellFunction(t, string(source), "op_start") + `
 is_remote() { return 1; }
 resolve_gc_helper_bin() { :; }
 ensure_dolt_identity() { :; }
 load_existing_managed_from_gc() { GC_EXISTING_MANAGED_PID=; GC_EXISTING_REUSABLE=false; }
 load_probe_managed_from_gc() { GC_PROBE_PORT_HOLDER_PID=; GC_PROBE_RUNNING=false; }
-load_start_managed_from_gc() { GC_START_MANAGED_USED=false; return 1; }
+load_start_managed_from_gc() { GC_START_MANAGED_USED=false; GC_START_BUSY=false; GC_START_READY=false; return 1; }
 run_preflight_cleanup() { :; }
 wait_dolt_data_lock_free() { return 0; }
 write_config_yaml() { :; }

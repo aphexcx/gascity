@@ -24,6 +24,8 @@ import (
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/runtime/proctable"
 	"gopkg.in/yaml.v3"
 )
 
@@ -5064,12 +5066,113 @@ func TestStartBeadsLifecycleDoesNotMutateProcessDoltEnv(t *testing.T) {
 	}
 }
 
-func TestGcBeadsBdStartUsesRootBeadsDataDir(t *testing.T) {
+func requireRealDoltProvider(t *testing.T) string {
+	t.Helper()
 	skipSlowCmdGCTest(t, "starts the real gc-beads-bd lifecycle script; run make test-cmd-gc-process for full coverage")
 	doltPath, err := exec.LookPath("dolt")
 	if err != nil {
 		t.Skip("dolt not installed")
 	}
+	return doltPath
+}
+
+func TestGcBeadsBdStartManagedDolt(t *testing.T) {
+	requireRealDoltProvider(t)
+	city := normalizePathForCompare(t.TempDir())
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"demo\"\n[beads]\nprovider = \"bd\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	materializeBuiltinPacksForTest(t, city)
+	script := gcBeadsBdScriptPath(city)
+	home := doltIdentityHomeDir(t)
+	if err := writeTestDoltIdentity(home); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the production scope watchdog enabled in the re-executed CLI.
+	// The provider normally consumes helper stderr, so retain a copy on failure.
+	helper := writeNamedTestScript(t, "record-start", `#!/bin/sh
+if [ "$1 $2" = "dolt-state start-managed" ]; then
+    "$REAL_GC" "$@" 2>"$HOME/start.err"
+    status=$?
+    cat "$HOME/start.err" >&2
+    exit "$status"
+fi
+exec "$REAL_GC" "$@"
+`)
+	env := []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + home, "DOLT_ROOT_PATH=" + home,
+		"GC_CITY_PATH=" + city, "GC_BEADS=bd", "GC_BIN=" + helper,
+		"REAL_GC=" + reexecGCTestBinaryForTests(t),
+	}
+	t.Cleanup(func() {
+		stopManagedDoltProcessesUnderTestCity(t, city)
+		if t.Failed() {
+			if data, err := os.ReadFile(filepath.Join(home, "start.err")); err == nil {
+				t.Logf("start-managed stderr: %s", data)
+			}
+		}
+	})
+
+	start := func(t *testing.T) doltRuntimeState {
+		t.Helper()
+		if err := runProviderOpWithEnv(script, env, "start"); err != nil {
+			t.Fatal(err)
+		}
+		servers, err := snapshotDoltProcessesForConfigRoot(discoverDoltProcesses, city)
+		if err != nil || len(servers) != 1 {
+			t.Fatalf("want one Dolt server for %s, got %v (err %v)", city, servers, err)
+		}
+		state, err := readDoltRuntimeStateFile(providerManagedDoltStatePath(city))
+		server, found := servers[state.PID]
+		if err != nil || !state.Running || !found || !samePath(state.DataDir, filepath.Join(city, ".beads", "dolt")) {
+			t.Fatalf("provider state %+v (err %v) does not match server %v", state, err, servers)
+		}
+		if got := findPortHolderPID(strconv.Itoa(state.Port)); got != state.PID {
+			t.Fatalf("port %d held by PID %d, want %d", state.Port, got, state.PID)
+		}
+		published, err := readDoltRuntimeStateFile(managedDoltStatePath(city))
+		if err != nil || !published.Running || published.PID != state.PID || published.Port != state.Port {
+			t.Errorf("published state %+v (err %v), want running PID %d on port %d", published, err, state.PID, state.Port)
+		}
+		processes, err := proctable.SnapshotProcesses()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parent int
+		for _, proc := range processes {
+			if proc.PID == state.PID {
+				parent = proc.PPID
+				break
+			}
+		}
+		if parent <= 1 {
+			t.Fatalf("Dolt PID %d has parent %d, want gc scope watchdog", state.PID, parent)
+		}
+		argv, err := pidutil.Cmdline(parent)
+		if err != nil || !pidutil.ArgvContainsSequence(argv, managedDoltScopeWatchdogArg, extractConfigPath(server.Argv)) {
+			t.Fatalf("parent %d is not the gc scope watchdog for this config (err %v)", parent, err)
+		}
+		t.Logf("one server, PID %d, watchdog %d, published port %d", state.PID, parent, state.Port)
+		return state
+	}
+	first := start(t)
+	t.Run("winner finished during lock handoff", func(t *testing.T) {
+		// Model a second caller that already passed its adoption check.
+		var stdout, stderr bytes.Buffer
+		args := []string{"dolt-state", "start-managed", "--city", city, "--port", strconv.Itoa(first.Port)}
+		if code := run(args, &stdout, &stderr); code == 0 || stdout.String() != "busy\ttrue\n" {
+			t.Fatalf("late start exited %d, want busy report, got %q (%s)", code, stdout.String(), stderr.String())
+		}
+	})
+	t.Run("adopt running server", func(t *testing.T) {
+		if got := start(t); got.PID != first.PID || got.Port != first.Port {
+			t.Fatalf("second start replaced %+v with %+v", first, got)
+		}
+	})
+}
+
+func TestGcBeadsBdStartUsesRootBeadsDataDir(t *testing.T) {
+	doltPath := requireRealDoltProvider(t)
 
 	cityPath := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
