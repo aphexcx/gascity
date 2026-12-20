@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -341,5 +342,63 @@ func TestAWriteThatPublishesNoEventIsDispatchedByTheNextCappedSweep(t *testing.T
 	if len(dispatched) != 1 || dispatched[0] != stepID {
 		t.Fatalf("dispatched = %q one capped sweep (%s) after a write that published no event, want [%s]; bd calls:\n%s",
 			dispatched, workflowServeMaxIdleSleep, stepID, strings.Join(city.calls(t), "\n"))
+	}
+}
+
+// A snapshot is dropped when the caller knows the ledger changed. A prime that
+// began before the drop read the ledger before that change, so it must not
+// store its snapshot: the next listing would answer from it and offer work
+// the change already finished. The serve loop lists and drops on one
+// goroutine, so this needs two callers of one scope at once; a prime is held
+// open here while another caller closes the bead and drops the snapshot.
+func TestAPrimeThatStartedBeforeADropDoesNotStoreItsSnapshot(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	primeStarted := make(chan struct{})
+	releasePrime := make(chan struct{})
+	var mu sync.Mutex
+	ledger := []beads.Bead{{ID: "gc-1", Status: "open", Type: "task", Assignee: config.ControlDispatcherAgentName}}
+	primes := 0
+	installControlReadyCacheSourcesFn(t, dir, func(_, _ string, _ *config.City) ([]beads.Store, []beads.Store, error) {
+		mu.Lock()
+		primes++
+		first := primes == 1
+		store := beads.NewMemStoreFrom(1, append([]beads.Bead(nil), ledger...), nil)
+		mu.Unlock()
+		if first {
+			// The first prime has read the ledger; hold it until the drop.
+			close(primeStarted)
+			<-releasePrime
+		}
+		return []beads.Store{store}, nil, nil
+	})
+	query := workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName})
+
+	listed := make(chan error, 1)
+	go func() {
+		_, _, err := tryControlReadyFromCacheOrFallback(query, dir, nil)
+		listed <- err
+	}()
+	<-primeStarted
+	// Another caller closes gc-1 and drops the snapshot while that prime runs.
+	mu.Lock()
+	ledger = nil
+	mu.Unlock()
+	invalidateControlReadyCache(dir)
+	close(releasePrime)
+	if err := <-listed; err != nil {
+		t.Fatalf("the listing whose prime the drop overtook: %v", err)
+	}
+
+	queue, _, err := tryControlReadyFromCacheOrFallback(query, dir, nil)
+	if err != nil {
+		t.Fatalf("the listing after the drop: %v", err)
+	}
+	var ids []string
+	for _, b := range queue {
+		ids = append(ids, b.ID)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("the listing after the drop offered %q (primes = %d), want nothing: the prime that began before the drop stored the snapshot it took before gc-1 closed", ids, primes)
 	}
 }

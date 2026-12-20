@@ -423,14 +423,21 @@ func controlReadyBindingReady(dir string, binding beads.Store, includeEphemeral 
 var controlReadyCacheRegistry = struct {
 	mu    sync.Mutex
 	byDir map[string]*controlReadyCacheEntry
-}{byDir: make(map[string]*controlReadyCacheEntry)}
+	// drops counts, per dir, the snapshots invalidateControlReadyCache has
+	// dropped. A prime stores its snapshot only if the count has not moved
+	// since the prime began.
+	drops map[string]uint64
+}{byDir: make(map[string]*controlReadyCacheEntry), drops: make(map[string]uint64)}
 
 // invalidateControlReadyCache drops the primed snapshot for dir, so the next
 // listing for dir reads its ledgers again instead of answering from a snapshot
-// taken before a change the caller knows about.
+// taken before a change the caller knows about. A prime of dir already under
+// way read the ledgers before that change too, so it does not store its
+// snapshot either.
 func invalidateControlReadyCache(dir string) {
 	controlReadyCacheRegistry.mu.Lock()
 	delete(controlReadyCacheRegistry.byDir, dir)
+	controlReadyCacheRegistry.drops[dir]++
 	controlReadyCacheRegistry.mu.Unlock()
 }
 
@@ -477,7 +484,9 @@ type controlReadyCacheEntry struct {
 // for CachingStore.List/Ready cache-miss reads; worth revisiting with a
 // singleflight if overlapping invocations against the same city/dir become
 // common (e.g. a restart handoff window), but the control-dispatcher serve
-// loop's typical call pattern is sequential-per-tick per dir. Note the entries
+// loop's typical call pattern is sequential-per-tick per dir. A drop is not
+// part of that gap: a prime that invalidateControlReadyCache overtakes answers
+// its own call but does not store its snapshot (drops). Note the entries
 // are keyed by scope dir, so on a split city every rig dispatcher primes the
 // shared city binding independently (ga-n6gnr). That race stays safe under the
 // per-prime close below: each caller closes only the scoped backing IT opened,
@@ -488,6 +497,7 @@ func controlReadyCachesFor(dir, cityPath string, cfg *config.City) []*beads.Cach
 	controlReadyCacheRegistry.mu.Lock()
 	entry, ok := controlReadyCacheRegistry.byDir[dir]
 	fresh := ok && time.Since(entry.primedAt) < controlReadyCacheTTL
+	dropsAtStart := controlReadyCacheRegistry.drops[dir]
 	controlReadyCacheRegistry.mu.Unlock()
 	if fresh {
 		return entry.caches
@@ -532,8 +542,13 @@ func controlReadyCachesFor(dir, cityPath string, cfg *config.City) []*beads.Cach
 		caches = append(caches, cs)
 	}
 
+	// A drop since this prime began means the ledgers changed after it read
+	// them. The snapshot still answers this call, which began before that
+	// change, but it is not kept for the next one.
 	controlReadyCacheRegistry.mu.Lock()
-	controlReadyCacheRegistry.byDir[dir] = &controlReadyCacheEntry{caches: caches, primedAt: time.Now()}
+	if controlReadyCacheRegistry.drops[dir] == dropsAtStart {
+		controlReadyCacheRegistry.byDir[dir] = &controlReadyCacheEntry{caches: caches, primedAt: time.Now()}
+	}
 	controlReadyCacheRegistry.mu.Unlock()
 	return caches
 }
