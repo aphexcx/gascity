@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/gastownhall/gascity/internal/config"
 )
@@ -66,31 +68,21 @@ type bdPinFile struct {
 }
 
 // Stat follows links, so the same key detects a replacement of the link's
-// target as well as a rewrite in place. An unknown identity never compares
-// fresh. Absence is stable until the file or directory appears.
+// target as well as a rewrite in place. A failed stat stays current only
+// while it fails for the same reason. Unknown identities force a refresh.
 func bdPinFileKey(path string) string {
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
 		return "missing"
 	}
 	if err != nil {
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			return fmt.Sprintf("errno:%d", errno)
+		}
 		return ""
 	}
 	return bdProbeFileKey(path, info)
-}
-
-func (p *proxiedBDPin) watch(path string) {
-	p.files = append(p.files, bdPinFile{path, bdPinFileKey(path)})
-}
-
-// A directory stamp catches new entries, but not chmod on a rejected file
-// or creation of a dangling link's target. Watch each existing candidate up
-// to and including the winner, recording its identity before LookPath.
-func (p *proxiedBDPin) lookup(path string) (string, error) {
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		p.watch(path)
-	}
-	return lookPathForBD(path)
 }
 
 func (p *proxiedBDPin) resolve(cfg *config.City, snapshot bool, env map[string]string) error {
@@ -111,9 +103,16 @@ func (p *proxiedBDPin) refresh(env map[string]string) error {
 	p.ambient = os.Getenv("BD_BIN")
 	// Never append into the cached slice shared with concurrent readers.
 	p.files = nil
+	seen := make(map[string]bool)
+	watch := func(path string) {
+		if !seen[path] {
+			seen[path] = true
+			p.files = append(p.files, bdPinFile{path, bdPinFileKey(path)})
+		}
+	}
 	selection, err := selectWorkspaceBD(p.expanded, p.ambient, func(path string) (string, error) {
 		// An invalid ambient pin can become executable without an env change.
-		p.watch(path)
+		watch(path)
 		return lookPathForBD(path)
 	})
 	if err != nil {
@@ -122,10 +121,18 @@ func (p *proxiedBDPin) refresh(env map[string]string) error {
 	p.selection = selection
 	for _, dir := range filepath.SplitList(selection.workspacePath) {
 		if dir = strings.TrimSpace(dir); filepath.IsAbs(dir) {
-			p.watch(dir)
+			// Match the cleaned directory used by bdOnWorkspacePath's Join.
+			watch(filepath.Clean(dir))
 		}
 	}
-	env["BD_BIN"] = p.selection.pinWithLookup(p.lookup)
+	// A directory stamp catches new entries, but not chmod on a rejected
+	// file or creation of a dangling link's target. Watch before LookPath.
+	env["BD_BIN"] = selection.pinWithLookup(func(path string) (string, error) {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			watch(path)
+		}
+		return lookPathForBD(path)
+	})
 	return nil
 }
 

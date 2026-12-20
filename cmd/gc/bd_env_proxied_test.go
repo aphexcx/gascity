@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -249,6 +251,136 @@ func rememberProxiedScopeRuntimeEnv(cityPath, scopeRoot, stamp string, env map[s
 
 // A projection hit must reuse both the config and the executable search.
 // Changes to the executable can happen without a rewrite of city.toml.
+func setProxiedWorkspaceEnv(t *testing.T, city, line string) {
+	t.Helper()
+	file := filepath.Join(city, "city.toml")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, append(data, "\n[workspace.env]\n"+line+"\n"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func countBDLookups(t *testing.T, searches *int) {
+	t.Helper()
+	lookup := lookPathForBD
+	lookPathForBD = func(path string) (string, error) {
+		(*searches)++
+		return lookup(path)
+	}
+	t.Cleanup(func() { lookPathForBD = lookup })
+}
+
+func TestProxiedBDPinWatchesEachPathOnce(t *testing.T) {
+	first, last := t.TempDir(), t.TempDir()
+	early, bin := filepath.Join(first, "bd"), filepath.Join(last, "bd")
+	if err := os.WriteFile(early, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeBD(t, bin, "one", time.Unix(1700000000, 0))
+	path := strings.Join([]string{first, first + "/", last}, string(os.PathListSeparator))
+	pin := proxiedBDPin{workspace: map[string]string{"PATH": path}}
+	env := map[string]string{}
+	if err := pin.refresh(env); err != nil {
+		t.Fatal(err)
+	}
+	if got := env["BD_BIN"]; got != bin {
+		t.Fatalf("BD_BIN = %q, want %q", got, bin)
+	}
+	var got []string
+	for _, file := range pin.files {
+		got = append(got, file.path)
+	}
+	if want := []string{first, last, early, bin}; !slices.Equal(got, want) {
+		t.Errorf("watched paths = %q, want %q", got, want)
+	}
+}
+
+func TestProxiedBDPinCachesStatErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  syscall.Errno
+	}{
+		{"regular-file", syscall.ENOTDIR},
+		{"unsearchable", syscall.EACCES},
+		{"link-loop", syscall.ELOOP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, last := filepath.Join(t.TempDir(), "first"), t.TempDir()
+			early, bin := filepath.Join(first, "bd"), filepath.Join(last, "bd")
+			var err error
+			switch tc.err {
+			case syscall.ENOTDIR:
+				err = os.WriteFile(first, nil, 0o600)
+			case syscall.EACCES:
+				err = os.Mkdir(first, 0)
+			case syscall.ELOOP:
+				err = os.Symlink(first, first)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(early); !errors.Is(err, tc.err) {
+				if tc.err == syscall.EACCES && os.IsNotExist(err) {
+					t.Skip("process can search a mode 000 directory")
+				}
+				t.Fatalf("stat %q: %v, want %v", early, err, tc.err)
+			}
+			city, _ := proxiedEnvTestCity(t)
+			t.Cleanup(func() { forgetProxiedScopeRuntimeEnv(city) })
+			setProxiedWorkspaceEnv(t, city, "PATH = "+strconv.Quote(first+string(os.PathListSeparator)+last))
+			at := time.Unix(1700000000, 0)
+			writeFakeBD(t, bin, "one", at)
+			check := func(want string) {
+				t.Helper()
+				env, err := bdRuntimeEnvWithError(city)
+				if err != nil || env["BD_BIN"] != want {
+					t.Fatalf("BD_BIN = %q, err = %v, want %q", env["BD_BIN"], err, want)
+				}
+			}
+			check(bin)
+			var searches int
+			countBDLookups(t, &searches)
+			for range 100 {
+				check(bin)
+			}
+			if searches != 0 {
+				t.Errorf("100 warm hits: %d searches, want zero", searches)
+			}
+			if err := os.Remove(first); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(first, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFakeBD(t, early, "two", at)
+			check(early)
+		})
+	}
+}
+
+type bdModeInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (i bdModeInfo) Mode() os.FileMode { return i.mode }
+
+func TestBDProbeFileKeyIncludesMode(t *testing.T) {
+	path := t.TempDir()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold even ctime constant, as on a filesystem with coarse timestamps.
+	key := func(mode os.FileMode) string { return bdProbeFileKey(path, bdModeInfo{info, mode}) }
+	if key(0o600) == key(0o700) || key(0o700) == key(os.ModeDir|0o700) {
+		t.Error("file key ignores permissions or file type")
+	}
+}
+
 func TestProxiedRuntimeEnvMemoizesBDSelection(t *testing.T) {
 	for _, scope := range []string{"city", "rig"} {
 		for _, source := range []string{"none", "workspace", "ambient", "path"} {
@@ -279,14 +411,7 @@ func TestProxiedRuntimeEnvMemoizesBDSelection(t *testing.T) {
 					if source == "path" {
 						line = "PATH = " + strconv.Quote(strings.Join([]string{first, second, last}, string(os.PathListSeparator)))
 					}
-					file := filepath.Join(city, "city.toml")
-					data, err := os.ReadFile(file)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := os.WriteFile(file, append(data, "\n[workspace.env]\n"+line+"\n"...), 0o600); err != nil {
-						t.Fatal(err)
-					}
+					setProxiedWorkspaceEnv(t, city, line)
 				}
 
 				check := func(t *testing.T, want string) {
@@ -299,12 +424,8 @@ func TestProxiedRuntimeEnvMemoizesBDSelection(t *testing.T) {
 						t.Fatalf("BD_BIN = %q (present %t), want %q", got, ok, want)
 					}
 				}
-				lookup, searches := lookPathForBD, 0
-				lookPathForBD = func(path string) (string, error) {
-					searches++
-					return lookup(path)
-				}
-				t.Cleanup(func() { lookPathForBD = lookup })
+				var searches int
+				countBDLookups(t, &searches)
 				check(t, want)
 				t.Run("warm", func(t *testing.T) {
 					builds, loads := proxiedScopeRuntimeEnvBuilds.Load(), loadPrematerializedCityConfigCalls.Load()
