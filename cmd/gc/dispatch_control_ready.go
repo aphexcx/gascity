@@ -7,6 +7,7 @@ import (
 	"log"
 	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -468,6 +469,62 @@ func invalidateControlReadyCache(dir string) {
 type controlReadyCacheEntry struct {
 	caches   []*beads.CachingStore
 	primedAt time.Time
+
+	envMu  sync.Mutex
+	inputs workflowServeConfigEntry
+	env    map[string]string
+}
+
+// readyEnv keeps the scope's last good projection for the lifetime of this
+// snapshot. The serve config memo covers city.toml and site bindings. A
+// managed restart or an endpoint edit can also move Dolt without changing
+// that config, so watch the runtime and scope files with the same stamp rules.
+// Never hold the registry lock while resolving a scope.
+func (e *controlReadyCacheEntry) readyEnv(cityPath, dir string, cfg *config.City) map[string]string {
+	e.envMu.Lock()
+	defer e.envMu.Unlock()
+	if e.inputs.cfg != cfg {
+		root := resolveStoreScopeRoot(cityPath, dir)
+		scopes := []string{cityPath}
+		if !samePath(cityPath, root) {
+			scopes = append(scopes, root)
+		}
+		files := []string{managedDoltStatePath(cityPath), providerManagedDoltStatePath(cityPath)}
+		for _, scope := range scopes {
+			files = append(files, filepath.Join(scope, ".beads", "config.yaml"),
+				filepath.Join(scope, ".beads", "metadata.json"),
+				filepath.Join(scope, ".beads", "proxied_server_client_info.json"))
+		}
+		e.inputs = workflowServeConfigEntry{cfg: cfg, files: files}
+	}
+	start := workflowServeConfigNow()
+	keep, before := e.inputs.restat(cityPath)
+	if keep {
+		return e.env
+	}
+	opts := bdEnvOptions{cityConfig: cfg, recovery: bdRecoveryFromState}
+	root := resolveStoreScopeRoot(cityPath, dir)
+	var current map[string]string
+	var err error
+	if samePath(root, cityPath) {
+		current, err = opts.cityEnv(context.Background(), cityPath)
+	} else {
+		current, err = opts.rigEnv(context.Background(), cityPath, cfg, root)
+	}
+	if err != nil {
+		// A partial write must neither terminate follow nor be remembered as
+		// a successful refresh. With no good projection, use the startup env.
+		e.inputs.trusted = false
+		workflowTracef("serve scope-env-error dir=%s err=%v", dir, err)
+		return e.env
+	}
+	e.env = current
+	stamps, err := settleServeConfigLoad(e.inputs.files, 0, before, start)
+	if err != nil {
+		workflowTracef("serve scope-env-stat-error dir=%s err=%v", dir, err)
+	}
+	e.inputs.stamps, e.inputs.trusted = stamps, stamps != nil
+	return e.env
 }
 
 // controlReadyCachesFor returns a short-lived, best-effort in-process ready
@@ -478,8 +535,8 @@ type controlReadyCacheEntry struct {
 // scopes this readiness scan does not normally run against (e.g. test fixtures
 // with no rig configured) and the sibling control-bead-processing path
 // (runControlDispatcherInStore) would already be failing loudly if it were a
-// real production gap. The second result identifies an expired bd snapshot:
-// its live query needs the same current connection settings as a new prime.
+// real production gap. The second result supplies current connection
+// settings for a live query against an expired bd snapshot, when available.
 //
 // The snapshots are taken over the SAME ledgers
 // runControlDispatcherWithStoreAndConfig dispatches against —
@@ -512,25 +569,28 @@ type controlReadyCacheEntry struct {
 // and the registry loser's CachingStores are pure in-memory snapshots
 // (CachedReady never touches a backing), so an overwritten entry is never a
 // use-after-close.
-func controlReadyCachesFor(dir, cityPath string, cfg *config.City) (caches []*beads.CachingStore, expiredBD bool) {
+func controlReadyCachesFor(dir, cityPath string, cfg *config.City) (caches []*beads.CachingStore, expiredEnv map[string]string) {
 	controlReadyCacheRegistry.mu.Lock()
 	entry, ok := controlReadyCacheRegistry.byDir[dir]
 	fresh := ok && time.Since(entry.primedAt) < controlReadyCacheTTL
 	dropsAtStart := controlReadyCacheRegistry.drops[dir]
 	controlReadyCacheRegistry.mu.Unlock()
 	if fresh {
-		return entry.caches, false
+		return entry.caches, nil
 	}
 	if ok && controlReadyExpiredSnapshotTakesBatchedReady(dir, cityPath) {
 		// The expired entry stays: every later listing finds it expired too
 		// and takes the batched ready, until a drop deletes it and the
 		// listing after the drop primes a new one.
-		return nil, true
+		if cfg == nil {
+			return nil, nil
+		}
+		return nil, entry.readyEnv(cityPath, dir, cfg)
 	}
 
 	sources, owned, err := controlReadyCacheSourcesFn(dir, cityPath, cfg)
 	if err != nil {
-		return nil, false
+		return nil, nil
 	}
 	// Release the scoped backing handles the instant the snapshot is fully in
 	// memory. NewCachingStore is passive here (nil onChange, StartReconciler is
@@ -556,9 +616,16 @@ func controlReadyCachesFor(dir, cityPath string, cfg *config.City) (caches []*be
 		cs := beads.NewCachingStore(source, nil)
 		if err := cs.PrimeActive(); err != nil {
 			log.Printf("control-ready cache: pre-prime failed for %s: %v (falling back to a live bd query)", dir, err)
-			return nil, false
+			return nil, nil
 		}
 		caches = append(caches, cs)
+	}
+
+	// Warm the projection here so even the first unchanged expired sweep
+	// needs only the batched ready.
+	entry = &controlReadyCacheEntry{caches: caches, primedAt: time.Now()}
+	if cfg != nil && controlReadyExpiredSnapshotTakesBatchedReady(dir, cityPath) {
+		entry.readyEnv(cityPath, dir, cfg)
 	}
 
 	// A drop since this prime began means the ledgers changed after it read
@@ -566,10 +633,10 @@ func controlReadyCachesFor(dir, cityPath string, cfg *config.City) (caches []*be
 	// change, but it is not kept for the next one.
 	controlReadyCacheRegistry.mu.Lock()
 	if controlReadyCacheRegistry.drops[dir] == dropsAtStart {
-		controlReadyCacheRegistry.byDir[dir] = &controlReadyCacheEntry{caches: caches, primedAt: time.Now()}
+		controlReadyCacheRegistry.byDir[dir] = entry
 	}
 	controlReadyCacheRegistry.mu.Unlock()
-	return caches, false
+	return caches, nil
 }
 
 // controlReadyExpiredSnapshotTakesBatchedReady reports whether a listing that
@@ -687,19 +754,13 @@ func tryControlReadyFromCacheOrFallback(cityPath, workQuery, dir string, env map
 
 	if !parsed.includeEphemeral {
 		cfg := workflowServeCityConfig(cityPath)
-		caches, expiredBD := controlReadyCachesFor(dir, cityPath, cfg)
+		caches, current := controlReadyCachesFor(dir, cityPath, cfg)
 		if len(caches) > 0 {
 			if ready, ok := cachedControlReadyUnion(caches); ok {
 				return beadsToHookBeads(evaluateControlReady(ready, parsed, envList)), true, nil
 			}
 		}
-		if expiredBD && cfg != nil {
-			// Serve reuses its startup environment across sweeps. A rig edit
-			// or managed restart can move Dolt without dropping the snapshot.
-			current, err := nativeDoltOpenEnvForScope(cityPath, cfg, dir)
-			if err != nil {
-				return nil, true, fmt.Errorf("resolving bd ready environment for %q: %w", dir, err)
-			}
+		if current != nil {
 			env = maps.Clone(env)
 			clearProjectedDoltEnv(env)
 			env = mergeEnv(env, current)

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -457,6 +459,196 @@ func setUpControlReadyPackCity(t *testing.T) controlReadyPackCity {
 		t.Fatalf("load the city: %v", err)
 	}
 	return c
+}
+
+// An expired sweep must notice an endpoint change without repeating discovery
+// while the dispatcher is idle. Keep the startup environment across all calls.
+type expiredSweepFixture struct {
+	city, bin, toml string
+	bd              bdBackedControlReadyCity
+	agent           config.Agent
+	env             map[string]string
+	listener        *net.TCPListener
+}
+
+func primeExpiredSweep(t *testing.T, managed bool) expiredSweepFixture {
+	t.Helper()
+	c := setUpControlReadyPackCity(t)
+	settleServeConfigClock(t)
+	f := expiredSweepFixture{city: c.city, bin: t.TempDir(), agent: config.Agent{Name: config.ControlDispatcherAgentName}}
+	dir := c.rig
+	if managed {
+		dir = c.city
+		writeServeConfigFile(t, filepath.Join(dir, ".beads", "config.yaml"),
+			"issue_prefix: mc\ngc.endpoint_origin: managed_city\ngc.endpoint_status: verified\ndolt.mode: server\ndolt.auto-start: false\n")
+		writeServeConfigFile(t, filepath.Join(dir, ".beads", "metadata.json"),
+			`{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"mc"}`)
+		f.listener = listenOnRandomPort(t).(*net.TCPListener)
+		t.Cleanup(func() { _ = f.listener.Close() })
+		if err := writeDoltState(dir, doltRuntimeState{
+			Running: true, PID: os.Getpid(), Port: f.listener.Addr().(*net.TCPAddr).Port,
+			DataDir: filepath.Join(dir, ".beads", "dolt"), StartedAt: time.Now().UTC().Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		f.agent.Dir = "ext"
+		path := filepath.Join(c.city, "city.toml")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.toml = string(data) + "dolt_port = \"3307\"\n"
+		writeServeConfigFile(t, path, f.toml)
+	}
+	f.bd = installLoggingFakeBDIn(t, dir, f.bin)
+	env, err := controllerWorkQueryEnv(f.city, workflowServeCityConfig(f.city), &f.agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.env = env
+	if _, err := nextWorkflowServeBeads(f.city, workflowServeControlReadyQuery(f.agent), dir, env); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+	ageControlReadyCache(t, dir, workflowServeMaxIdleSleep)
+	return f
+}
+
+func (f expiredSweepFixture) movePort(t *testing.T) string {
+	t.Helper()
+	if f.listener != nil {
+		return fmt.Sprint(writeReachableManagedDoltState(t, f.city))
+	}
+	writeServeConfigFile(t, filepath.Join(f.city, "city.toml"), strings.Replace(f.toml, "3307", "44008", 1))
+	return "44008"
+}
+
+func (f expiredSweepFixture) checkPort(t *testing.T, want string) {
+	t.Helper()
+	ports, err := os.ReadFile(f.bd.log + ".ports")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(ports)); got != want+" "+want {
+		t.Fatalf("bd ready ports = %q, want both %s", got, want)
+	}
+}
+
+// Drain all connections queued before a marker connection. This counts even
+// short-lived probes without racing an accept goroutine or sleeping.
+func (f expiredSweepFixture) drainProbes(t *testing.T) int {
+	t.Helper()
+	if f.listener == nil {
+		return 0
+	}
+	marker, err := net.DialTimeout("tcp", f.listener.Addr().String(), 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = marker.Close() }()
+	if err := f.listener.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; ; n++ {
+		conn, err := f.listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.Close()
+		if conn.RemoteAddr().String() == marker.LocalAddr().String() {
+			return n
+		}
+	}
+}
+
+func TestExpiredSweepsDoNotRepeatDoltDiscovery(t *testing.T) {
+	for _, scope := range []string{"managed", "rig"} {
+		t.Run(scope, func(t *testing.T) {
+			f := primeExpiredSweep(t, scope == "managed")
+			startup := maps.Clone(f.env)
+			f.drainProbes(t)
+			log := filepath.Join(f.bin, "probes")
+			for _, path := range []string{filepath.Join(f.bin, "ps"), filepath.Join(f.bin, "lsof"), filepath.Join(f.city, ".gc", "scripts", "gc-beads-bd.sh")} {
+				writeServeConfigFile(t, path, "#!/bin/sh\necho \"$0\" >> "+shellquote.Quote(log)+"\nexit 1\n")
+				if err := os.Chmod(path, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			query := workflowServeControlReadyQuery(f.agent)
+			start := len(f.bd.calls(t))
+			full, pack := loadCityConfigCalls.Load(), loadPrematerializedCityConfigCalls.Load()
+			creds := hostedCredentialProbeLoads.Load()
+			for i := range 4 {
+				if _, err := nextWorkflowServeBeads(f.city, query, f.bd.dir, f.env); err != nil {
+					t.Fatal(err)
+				}
+				if calls := f.bd.calls(t)[start+i:]; len(calls) != 1 || calls[0] != controlReadyBatchedReadyArgs {
+					t.Fatalf("sweep %d spawned %q, want one batched ready", i+1, calls)
+				}
+			}
+			probes, err := os.ReadFile(log)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			dials := f.drainProbes(t)
+			full, pack = loadCityConfigCalls.Load()-full, loadPrematerializedCityConfigCalls.Load()-pack
+			creds = hostedCredentialProbeLoads.Load() - creds
+			t.Logf("4 sweeps: bd=4 config=%d prematerialized=%d credentials=%d dials=%d forks=%d",
+				full, pack, creds, dials, bytes.Count(probes, []byte("\n")))
+			if full != 0 || pack != 0 || creds != 0 || dials != 0 || len(probes) != 0 {
+				t.Errorf("steady sweeps repeated discovery, subprocesses: %s", probes)
+			}
+			want := f.movePort(t)
+			for range 2 {
+				if _, err := nextWorkflowServeBeads(f.city, query, f.bd.dir, f.env); err != nil {
+					t.Fatal(err)
+				}
+				f.checkPort(t, want)
+			}
+			if !maps.Equal(f.env, startup) {
+				t.Fatal("refresh mutated the startup environment")
+			}
+		})
+	}
+}
+
+func TestServeFollowSurvivesExpiredSweepSettingsErrors(t *testing.T) {
+	for _, file := range []string{"city.toml", "dolt-state.json", "config.yaml"} {
+		t.Run(file, func(t *testing.T) {
+			f := primeExpiredSweep(t, file == "dolt-state.json")
+			yaml := filepath.Join(f.bd.dir, ".beads", "config.yaml")
+			switch file {
+			case "city.toml":
+				writeServeConfigFile(t, filepath.Join(f.city, file), "[workspace")
+			case "dolt-state.json":
+				writeServeConfigFile(t, managedDoltStatePath(f.city), "{")
+			case "config.yaml":
+				writeServeConfigFile(t, yaml, "gc.endpoint_origin: explicit\n")
+			}
+			prevOpen, prevWait := workflowServeOpenEventsProvider, workflowServeWaitForWake
+			t.Cleanup(func() { workflowServeOpenEventsProvider, workflowServeWaitForWake = prevOpen, prevWait })
+			ep := newTestProvider(t, t.TempDir())
+			workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
+			var want string
+			workflowServeWaitForWake = func(<-chan workflowWatchResult, time.Duration, int) (bool, error) {
+				if want != "" {
+					return false, errServeTestStop
+				}
+				if file == "config.yaml" {
+					writeServeConfigFile(t, yaml, "gc.endpoint_origin: explicit\ngc.endpoint_status: verified\ndolt.host: 127.0.0.1\ndolt.port: 44008\ndolt.auto-start: false\n")
+					want = "44008"
+				} else {
+					want = f.movePort(t)
+				}
+				return false, nil
+			}
+			err := runWorkflowServeFollow(f.agent, f.city, f.bd.dir, workflowServeControlReadyQuery(f.agent), f.env, io.Discard)
+			if !errors.Is(err, errServeTestStop) {
+				t.Fatalf("follow exited before recovery: %v", err)
+			}
+			f.checkPort(t, want)
+		})
+	}
 }
 
 func TestExpiredSweepUsesCurrentRigDoltPort(t *testing.T) {
