@@ -3,6 +3,7 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,12 @@ def snapshot(tree):
 
 
 def retain(apply):
+    if apply:
+        receipts = Path(os.environ.get("GC_RETENTION_RECEIPTS", ""))
+        if (not receipts.is_absolute() or receipts.is_symlink() or not receipts.is_dir()
+                or not receipts.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+                or not os.access(receipts, os.W_OK | os.X_OK)):
+            raise ValueError("unsafe or unavailable receipt directory")
     dot = Path(".git")
     if dot.is_symlink() or not dot.is_dir() or Path(git("rev-parse", "--absolute-git-dir")) != dot.resolve():
         return
@@ -69,6 +76,7 @@ def retain(apply):
                   "^" + newest[1], "^" + previous[1])
     sizes = git("cat-file", "--batch-check=%(objectsize:disk)", data=objects + "\n")
     size = sum(int(n) for n in sizes.splitlines())
+    line = f"{'removed' if apply else 'would-remove'} jsonl {commits[2][3][1]} bytes={size}"
     if apply:
         git("fsck", "--no-reflogs", "--no-dangling")
         parent = git("commit-tree", previous[1], "-m", previous[2])
@@ -76,15 +84,22 @@ def retain(apply):
         if (git("rev-parse", tip + "^{tree}") != newest[1]
                 or git("rev-parse", tip + "^^{tree}") != previous[1] or git("remote")):
             raise ValueError
-        # One compare-and-swap. Never reset the worktree or delete objects
-        # ourselves. A failure before this point leaves HEAD untouched.
-        git("update-ref", branch, tip, newest[0])
-    line = f"{'removed' if apply else 'would-remove'} jsonl {commits[2][3][1]} bytes={size}"
+        # Prove the directory accepts the complete line before changing HEAD.
+        # Delivery only sees receipt-* after the compare-and-swap succeeds.
+        out = tempfile.NamedTemporaryFile(mode="w", dir=receipts, prefix=".receipt-", delete=False)
+        staged = Path(out.name)
+        try:
+            with out:
+                out.write(line + "\n")
+                out.flush()
+                os.fsync(out.fileno())
+            git("update-ref", branch, tip, newest[0])
+        except (OSError, subprocess.CalledProcessError):
+            staged.unlink(missing_ok=True)
+            raise
+        staged.rename(staged.with_name(staged.name[1:]))
     print(line, flush=True)
     if apply:
-        with tempfile.NamedTemporaryFile(mode="w", dir=os.environ["GC_RETENTION_RECEIPTS"],
-                                         prefix="receipt-", delete=False) as out:
-            out.write(line + "\n")
         git("reflog", "expire", "--expire-unreachable=now", "--rewrite", "HEAD", branch)
         git("gc", "--quiet")
 
@@ -95,13 +110,11 @@ if __name__ == "__main__":
         if apply:
             # Only the writer may apply. Require its inherited lock and
             # receipt directory before even constructing replacement commits.
-            receipts = Path(os.environ.get("GC_RETENTION_RECEIPTS", ""))
-            if (os.environ.get("GC_RETENTION_APPLY") != "1" or not receipts.is_absolute()
-                    or receipts.is_symlink() or not receipts.is_dir()
+            if (os.environ.get("GC_RETENTION_APPLY") != "1"
                     or Path.cwd().name != "jsonl-archive"
                     or not os.path.samestat(os.fstat(8), Path.cwd().parent.stat())):
                 raise ValueError
             fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
         retain(apply)
     except (OSError, ValueError, subprocess.CalledProcessError):
-        sys.exit("jsonl retention stopped: archive could not be verified")
+        sys.exit("jsonl retention stopped: archive or receipt directory could not be verified")

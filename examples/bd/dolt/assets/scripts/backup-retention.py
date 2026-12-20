@@ -1,6 +1,7 @@
 """Read-only estimate for a quiescent Dolt file backup. Only Dolt can prune."""
 from pathlib import Path
 import hashlib
+import os
 import re
 import stat
 import sys
@@ -32,7 +33,13 @@ def plan(directory):
         if stat.S_ISDIR(info.st_mode):
             if path.name != "oldgen":
                 return None
-            continue  # separate manifest, never infer its keep set
+            # Native prune visits oldgen too. Check its activity without
+            # inferring a keep set from the other generation's manifest.
+            for entry in path.iterdir():
+                old = entry.lstat()
+                if not stat.S_ISREG(old.st_mode) or old.st_mtime >= cutoff:
+                    return None
+            continue
         if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff:
             return None
         table = TABLE.fullmatch(path.name)
@@ -50,6 +57,12 @@ if __name__ == "__main__":
     try:
         result = plan(Path(sys.argv[1]))
         if result:
+            if os.getenv("GC_RETENTION_APPLY") == "1":
+                receipts = Path(os.getenv("GC_RETENTION_RECEIPTS", ""))
+                if (not receipts.is_absolute() or receipts.is_symlink() or not receipts.is_dir()
+                        or not receipts.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+                        or not os.access(receipts, os.W_OK | os.X_OK)):
+                    sys.exit("dolt retention stopped: unsafe or unavailable receipt directory")
             print(sum(result.values()))
     except (OSError, ValueError):
         sys.exit("dolt retention stopped: unavailable manifest")

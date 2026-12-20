@@ -776,10 +776,19 @@ mkdir -p "$(dirname "$STATE_FILE")"
 # archives. Custom paths and the two legacy locations never opt in.
 RETENTION_LOCKED=false
 if [ -z "${GC_JSONL_ARCHIVE_REPO:-}" ] && [ "$ARCHIVE_REPO" = "$PACK_STATE_DIR/jsonl-archive" ] &&
-    [ ! -L "$ARCHIVE_REPO" ] && command -v flock >/dev/null 2>&1; then
-    exec 8<"$PACK_STATE_DIR"
-    flock -n 8 || { echo "jsonl-export: another writer holds the archive"; exit 0; }
-    RETENTION_LOCKED=true
+    [ ! -L "$ARCHIVE_REPO" ]; then
+    if command -v flock >/dev/null 2>&1 && [ -d "$PACK_STATE_DIR" ] && exec 8<"$PACK_STATE_DIR"; then
+        if flock -n 8; then
+            RETENTION_LOCKED=true
+        elif [ "$?" -eq 1 ]; then
+            echo "jsonl-export: another writer holds the archive"
+            exit 0
+        else
+            echo "jsonl-export: retention skipped, lock unavailable" >&2
+        fi
+    else
+        echo "jsonl-export: retention skipped, pack state or flock unavailable" >&2
+    fi
 fi
 
 log_archive_mode_if_needed
@@ -1166,8 +1175,10 @@ fi
 if [ "$RETENTION_LOCKED" = true ] && [ "$ALL_RIGS" = true ] && [ "$FAILED_DB_COUNT" -eq 0 ] &&
     [ "$ARCHIVE_MODE" = local-only ] && command -v python3 >/dev/null 2>&1; then
     retention_args=()
-    if [ "${GC_RETENTION_APPLY:-}" = 1 ] && [ -d "${GC_RETENTION_RECEIPTS:-}" ]; then retention_args+=(--apply); fi
-    python3 -I "$SCRIPT_DIR/jsonl-retention.py" "${retention_args[@]}"
+    if [ "${GC_RETENTION_APPLY:-}" = 1 ]; then retention_args+=(--apply); fi
+    if ! python3 -I "$SCRIPT_DIR/jsonl-retention.py" "${retention_args[@]}"; then
+        echo "jsonl-export: retention stopped, export complete" >&2
+    fi
 fi
 
 SUMMARY="jsonl — exported $EXPORTED_DBS/$TOTAL_DBS, records: $TOTAL_EXPORTED, push: $PUSH_STATUS"

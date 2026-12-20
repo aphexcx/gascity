@@ -28,7 +28,6 @@ const (
 	sessionReconcilerTraceLowSpaceMinFree  = 128 << 20
 	sessionReconcilerTraceLowSpaceExitFree = 256 << 20
 	sessionReconcilerTraceMaxTotalBytes    = 200_000_000
-	sessionReconcilerTraceLegacyBytes      = 1 << 30
 	sessionReconcilerTraceMaxAge           = 7 * 24 * time.Hour
 	sessionReconcilerTracePruneInterval    = 5 * time.Minute
 )
@@ -550,11 +549,8 @@ func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 	sort.SliceStable(segments, func(i, j int) bool {
 		return segments[i].info.ModTime().Before(segments[j].info.ModTime())
 	})
-	// Keep the existing seven-day/1 GiB writer policy during preview. A
-	// simulated removal must never lower its actual accounting or vice versa.
-	actual := totalBytes
 	receipts := os.Getenv("GC_RETENTION_RECEIPTS")
-	apply := os.Getenv("GC_RETENTION_APPLY") == "1" && filepath.IsAbs(receipts)
+	apply := os.Getenv("GC_RETENTION_APPLY") == "1"
 	for _, seg := range segments {
 		tooOld := now.Sub(seg.info.ModTime()) > sessionReconcilerTraceMaxAge
 		tooLarge := totalBytes > sessionReconcilerTraceMaxTotalBytes
@@ -565,7 +561,7 @@ func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 			continue
 		}
 		totalBytes -= seg.info.Size()
-		if !apply && !tooOld && actual <= sessionReconcilerTraceLegacyBytes {
+		if !apply {
 			if s.stderr != nil {
 				fmt.Fprintf(s.stderr, "would-remove trace %s bytes=%d\n", seg.info.ModTime().UTC().Format(time.RFC3339), seg.info.Size()) //nolint:errcheck
 			}
@@ -579,36 +575,56 @@ func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 		if err != nil || !os.SameFile(seg.info, current) || current.Size() != seg.info.Size() {
 			return fmt.Errorf("trace segment changed before retention")
 		}
+		line := fmt.Sprintf("removed trace %s bytes=%d\n", seg.info.ModTime().UTC().Format(time.RFC3339), seg.info.Size())
+		// Prove the folder can take a complete receipt before removing anything.
+		staged, err := stageTraceReceipt(receipts, line)
+		if err != nil {
+			return fmt.Errorf("trace retention stopped: unsafe or unavailable receipt directory")
+		}
 		if err := root.Remove(rel); err != nil {
+			_ = os.Remove(staged)
 			if os.IsNotExist(err) {
 				continue
 			}
 			return err
 		}
-		actual -= seg.info.Size()
-		line := fmt.Sprintf("removed trace %s bytes=%d\n", seg.info.ModTime().UTC().Format(time.RFC3339), seg.info.Size())
 		if s.stderr != nil {
 			fmt.Fprint(s.stderr, line) //nolint:errcheck
 		}
-		if apply {
-			if err := writeTraceReceipt(receipts, line); err != nil {
-				return err
-			}
+		if err := publishTraceReceipt(staged); err != nil {
+			return fmt.Errorf("trace retention stopped: could not publish receipt")
 		}
 	}
 	return nil
 }
 
-func writeTraceReceipt(directory, line string) error {
-	f, err := os.CreateTemp(directory, "receipt-")
+func stageTraceReceipt(directory, line string) (string, error) {
+	if !filepath.IsAbs(directory) || filepath.Clean(directory) != directory {
+		return "", fmt.Errorf("expected an absolute receipt directory")
+	}
+	info, err := os.Lstat(directory)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0o222 == 0 {
+		return "", fmt.Errorf("expected a writable receipt directory")
+	}
+	f, err := os.CreateTemp(directory, ".receipt-")
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := f.WriteString(line); err != nil {
-		_ = f.Close()
-		return err
+	if _, err = f.WriteString(line); err == nil {
+		err = f.Sync()
 	}
-	return f.Close()
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+func publishTraceReceipt(staged string) error {
+	return os.Rename(staged, filepath.Join(filepath.Dir(staged), strings.TrimPrefix(filepath.Base(staged), ".")))
 }
 
 func (s *SessionReconcilerTraceStore) maybePruneOldSegments(now time.Time) error {
@@ -618,11 +634,9 @@ func (s *SessionReconcilerTraceStore) maybePruneOldSegments(now time.Time) error
 	if !s.lastPrune.IsZero() && now.Sub(s.lastPrune) < sessionReconcilerTracePruneInterval {
 		return nil
 	}
-	if err := s.pruneOldSegments(now); err != nil {
-		return err
-	}
+	// A failed preflight should not be retried on every reconcile tick.
 	s.lastPrune = now
-	return nil
+	return s.pruneOldSegments(now)
 }
 
 func sortTraceRecords(records []SessionReconcilerTraceRecord) {
