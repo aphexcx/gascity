@@ -981,41 +981,17 @@ func shellWorkQueryForCity(city, command, dir string, env []string) (string, err
 	ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
-	return runWorkQueryCommand(ctx, cmd, command, dir, env, func() {
-		if city == "" {
-			cacheexec.GuardConfiguredExecCommandWithoutCity(ctx, cmd, "standalone work-query runner without loaded city configuration")
-		} else {
-			cacheexec.GuardConfiguredExecCommandForCity(ctx, cmd, city)
-		}
-	})
-}
-
-// bdWorkQuery runs bd with args, not a shell, under the same timeout,
-// environment and error reporting as shellWorkQueryForCity. It is for a query
-// gc builds itself, so no configured text runs: bd is guarded the way the bd
-// store guards the bd it runs (cacheexec.GuardCachedExecCommand), which checks
-// bd's own executable and does not consult the city's configured-command
-// scope.
-func bdWorkQuery(args []string, dir string, env []string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "bd", args...)
-	return runWorkQueryCommand(ctx, cmd, "bd "+strings.Join(args, " "), dir, env, func() {
-		cacheexec.GuardCachedExecCommand(ctx, cmd)
-	})
-}
-
-// runWorkQueryCommand runs a work query's command, built on ctx, and returns
-// its stdout. guard applies the command's cache-execution check once its
-// directory and environment are set. command names the query in errors.
-func runWorkQueryCommand(ctx context.Context, cmd *exec.Cmd, command, dir string, env []string, guard func()) (string, error) {
 	cmd.WaitDelay = 2 * time.Second
 	prepareProviderOpCommand(cmd)
 	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.Env = workQueryEnvForDir(env, dir)
-	guard()
+	if city == "" {
+		cacheexec.GuardConfiguredExecCommandWithoutCity(ctx, cmd, "standalone work-query runner without loaded city configuration")
+	} else {
+		cacheexec.GuardConfiguredExecCommandForCity(ctx, cmd, city)
+	}
 	disableProductMetricsForChild(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

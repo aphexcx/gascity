@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -364,20 +366,29 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 // controlReadyScopeBdReady is the scope leg: the batched ready scan, one
 // `bd ready` in the scope directory with the work query's environment.
 //
-// It runs bd as the bd store runs it for a prime (bdWorkQuery): no shell, and
-// only bd's own executable is guarded. Run as a configured shell work query
-// with no city, it logged "cache validation without a city" each time, and an
-// idle dispatcher takes it at every capped sweep once its snapshot has
-// expired.
+// It runs bd through the bd store's own runner, as a prime's reads run
+// (beads.ExecCommandRunnerWithExactEnvContext): no shell, bd's own executable
+// guarded (cacheexec.GuardCachedExecCommand), the process tree killed on
+// cancel, in exactly the work query's environment (hookClaimEnvMap) with
+// product metrics off, bounded by the work query's timeout. Run instead as a
+// configured shell work query with no city, it logged "cache validation
+// without a city" each time, and an idle dispatcher takes it at every capped
+// sweep once its snapshot has expired. Its error names the work query as the
+// shell runner's did, so a timeout or a killed bd stays a transient failure
+// to the serve loop (dispatch.IsTransientControllerError).
 func controlReadyScopeBdReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
 	args := []string{"--readonly", "--sandbox", "ready", "--json", "--exclude-type=" + controlReadyExcludeType, fmt.Sprintf("--limit=%d", controlReadyFallbackLimit)}
 	if includeEphemeral {
 		args = append(args, "--include-ephemeral")
 	}
-	output, err := bdWorkQuery(args, dir, mergeRuntimeEnv(os.Environ(), env))
+	ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
+	defer cancel()
+	envList := execenv.WithUsageMetricsDisabled(mergeRuntimeEnv(os.Environ(), env))
+	out, err := beads.ExecCommandRunnerWithExactEnvContext(ctx, hookClaimEnvMap(envList, dir, ""))(dir, "bd", args...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("running work query %q: %w", "bd "+strings.Join(args, " "), err)
 	}
+	output := string(out)
 	trimmed := strings.TrimSpace(output)
 	if !workQueryHasReadyWork(trimmed) {
 		return nil, nil
