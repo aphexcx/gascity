@@ -9,9 +9,14 @@ whether typed again or carried in by a merge of an older branch that still
 holds the old lines. It also fails when the removed run capture is back.
 
 What is scanned, from git's top level: every tracked path's name, every
-tracked regular file's contents, and every tracked symlink's target string,
-which is read and never followed. A tracked path missing from the work tree
-is checked by its name only. Git publishes all three.
+tracked regular file's contents, and every tracked symlink's target string.
+Git publishes all three. No symlink is followed: a tracked symlink's target
+is read as a string, and a folder above a tracked path that is now a symlink
+is not entered; a top level that is a symlink by the time it is opened
+fails the scan. A tracked path git does not see in the work tree (gone, or
+under a folder that is gone, a regular file or a symlink) is checked by its
+name only. A word in a folder's name is one finding for the folder, not one
+per tracked path under it.
 
 The words are listed as SHA-256 digests, so the guard republishes none of
 them. A digest is of one word as WordMatcher splits text: ASCII letters
@@ -33,6 +38,7 @@ DIR may be any directory of the work tree; the whole tree is scanned.
 Exit 0 when clean, 1 on a finding, 2 when the scan cannot run (fails closed).
 """
 
+import errno
 import hashlib
 import os
 import re
@@ -81,6 +87,33 @@ _GIT_LOCATION_ENV = (
     "GIT_OBJECT_DIRECTORY",
     "GIT_COMMON_DIR",
 )
+
+# A tracked path is reached from git's top level one name at a time, each
+# opened without following a symlink. O_NONBLOCK: a FIFO put in a path's
+# place never hangs the open.
+_NO_FOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def _search_only(module):
+    """Return the flag that opens a folder for search only, or O_RDONLY where module has none.
+
+    module is os (a stand-in in tests). A search-only descriptor needs no
+    read permission on the folder, and a path is reached through it with
+    the folder's search permission, as git reaches it; a read open needs
+    the read permission too. O_PATH is Linux's, O_SEARCH macOS's and the
+    BSDs'.
+    """
+    return getattr(module, "O_PATH", 0) or getattr(module, "O_SEARCH", 0) or module.O_RDONLY
+
+
+# How a folder is opened, git's top level among them: for search only where
+# the platform can, never through a symlink.
+_FOLDER = _search_only(os) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+# Opening a folder above a tracked path fails with one of these when git sees
+# no such path in the work tree: the folder is gone, or is a regular file or
+# a symlink now (ENOTDIR or ELOOP, by platform).
+_NOT_IN_WORK_TREE = frozenset((errno.ENOENT, errno.ENOTDIR, errno.ELOOP))
 
 
 class WordMatcher:
@@ -144,7 +177,12 @@ def _git_env():
 
 
 def _git(*args):
-    """Return git's stdout; a failure raises RuntimeError with git's own message in it."""
+    """Return git's stdout; a failure raises RuntimeError with git's own message in it.
+
+    An argument may be a str, bytes or a path object; each is decoded to a
+    str first, so the message can join them.
+    """
+    args = [os.fsdecode(arg) for arg in args]
     done = subprocess.run(
         ["git", *args],
         stdout=subprocess.PIPE,
@@ -159,9 +197,11 @@ def _git(*args):
 
 def toplevel(root):
     """Return the top level of the git work tree that holds the directory root."""
-    top = os.fsdecode(_git("-C", root, "rev-parse", "--show-toplevel").rstrip(b"\n"))
+    out = _git("-C", root, "rev-parse", "--show-toplevel")
+    # git ends its answer with one newline; a newline before it is the name's own.
+    top = os.fsdecode(out.removesuffix(b"\n"))
     if not top:
-        raise RuntimeError(f"{root} is not in a git work tree")
+        raise RuntimeError(f"{os.fsdecode(root)} is not in a git work tree")
     return top
 
 
@@ -175,10 +215,10 @@ def check(root, digests=None, removed_paths=REMOVED_EVIDENCE_PATHS):
     """Return the findings for the tracked tree of the work tree that holds root.
 
     The scan starts at git's top level, so a subdirectory never narrows it.
-    Each tracked path's name is matched. A tracked symlink's target string is
-    matched, and the link is never opened or followed; a regular file's
-    contents are matched. A tracked path missing from the work tree is
-    matched by its name only. A listed word in a printed path is redacted.
+    Each folder's name is matched once and each tracked path's own name once.
+    What the work tree holds at a tracked path is matched as _scan_entry
+    reads it, never through a symlink. A listed word in a printed path is
+    redacted.
     """
     top = toplevel(root)
     files = tracked_files(top)
@@ -195,36 +235,104 @@ def check(root, digests=None, removed_paths=REMOVED_EVIDENCE_PATHS):
                 "keep captures in the work item's evidence, outside the repository (REVIEW.md)"
             )
 
-    for rel in files:
-        findings.extend(matcher.scan_name(rel, os.fsencode(rel), "the path's name"))
-        path = os.path.join(top, rel)
-        try:
-            mode = os.lstat(path).st_mode
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise _cannot_read(matcher, rel, exc) from None
-        try:
-            if stat.S_ISLNK(mode):
-                target = os.readlink(os.fsencode(path))
-                findings.extend(matcher.scan_name(rel, target, "the symlink's target"))
-            elif stat.S_ISREG(mode):
-                with open(path, "rb") as handle:
-                    data = handle.read()
-                findings.extend(matcher.scan(rel, data))
-        except OSError as exc:
-            raise _cannot_read(matcher, rel, exc) from None
+    for path, name, where in _names(files):
+        findings.extend(matcher.scan_name(path, os.fsencode(name), where))
+
+    # The top level is opened like any folder under it: a symlink put in its
+    # place since git named it is never followed. git names it resolved, so
+    # a checkout reached through a symlinked parent still opens.
+    try:
+        top_fd = os.open(top, _FOLDER)
+    except OSError as exc:
+        raise _cannot_read(matcher, top, exc) from None
+    try:
+        for rel in files:
+            try:
+                findings.extend(_scan_entry(matcher, top_fd, rel))
+            except OSError as exc:
+                raise _cannot_read(matcher, rel, exc) from None
+    finally:
+        os.close(top_fd)
     return findings
 
 
-def _cannot_read(matcher, rel, exc):
-    """Return the error for a tracked path the scan cannot read, its listed words redacted.
+def _names(files):
+    """Yield (path, name, where) once for each folder of the tracked paths and once per path.
 
-    Never the OSError's own text: it quotes the path with repr(), whose
-    escapes (a tab as \\t, a byte as \\xa9) join a listed word to the
-    letters before it, so the redaction would not see the word.
+    path is what a finding prints, name the last part of it to match.
     """
-    return RuntimeError(f"{matcher.redact(rel)}: {exc.strerror or type(exc).__name__}")
+    folders = set()
+    for rel in files:
+        parts = rel.split("/")
+        for depth in range(1, len(parts)):
+            folder = "/".join(parts[:depth])
+            if folder not in folders:
+                folders.add(folder)
+                yield folder, parts[depth - 1], "the folder's name"
+        yield rel, parts[-1], "the path's name"
+
+
+def _scan_entry(matcher, top_fd, rel):
+    """Return the findings in what the work tree holds at the tracked path rel.
+
+    A symlink's target string is matched and a regular file's contents are.
+    Nothing is read when git sees no such path in the work tree, or for any
+    other kind (a submodule's folder). An error reading it raises OSError.
+    """
+    *folders, name = rel.split("/")
+    folder_fd = _open_folder(top_fd, folders)
+    if folder_fd is None:
+        return []
+    try:
+        try:
+            mode = os.stat(name, dir_fd=folder_fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            return []
+        if stat.S_ISLNK(mode):
+            target = os.readlink(os.fsencode(name), dir_fd=folder_fd)
+            return matcher.scan_name(rel, target, "the symlink's target")
+        if not stat.S_ISREG(mode):
+            return []
+        # A symlink put in its place since the stat makes this open fail
+        # (ELOOP). Anything else put there (a FIFO, whose nonblocking read
+        # can return nothing at all) is refused before a read.
+        with open(os.open(name, _NO_FOLLOW, dir_fd=folder_fd), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file since its stat")
+            return matcher.scan(rel, handle.read())
+    finally:
+        os.close(folder_fd)
+
+
+def _open_folder(top_fd, folders):
+    """Return a new descriptor of the folder the names in folders lead to from top_fd.
+
+    Each folder is opened without following a symlink. Return None when one
+    of them is not a folder in the work tree: git sees no path under it then.
+    """
+    fd = os.dup(top_fd)
+    for name in folders:
+        try:
+            child = os.open(name, _FOLDER, dir_fd=fd)
+        except OSError as exc:
+            if exc.errno in _NOT_IN_WORK_TREE:
+                return None
+            raise
+        finally:
+            os.close(fd)
+        fd = child
+    return fd
+
+
+def _cannot_read(matcher, path, exc):
+    """Return the error for a path the scan cannot read, its listed words redacted.
+
+    path is a tracked path, or git's top level. Never the OSError's own
+    text: it quotes the path with repr(), whose escapes (a tab as \\t, a
+    byte as \\xa9) join a listed word to the letters before it, so the
+    redaction would not see the word.
+    """
+    return RuntimeError(f"{matcher.redact(path)}: {exc.strerror or type(exc).__name__}")
 
 
 def main(argv):
@@ -234,8 +342,9 @@ def main(argv):
     try:
         findings = check(argv[1] if len(argv) == 2 else os.curdir)
     except (OSError, RuntimeError) as exc:
-        # A tracked path's read error comes redacted (_cannot_read); the root
-        # and git's own message can still name a path, so redact the text too.
+        # An error opening the top level or reading a tracked path comes
+        # redacted (_cannot_read); git's own message and the directory given
+        # can still name a path, so redact the text too.
         said = WordMatcher(REMOVED_PRIVATE_WORDS).redact(str(exc))
         print(f"check-private-values: cannot scan: {said}", file=sys.stderr)
         return 2
