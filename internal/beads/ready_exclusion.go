@@ -54,13 +54,12 @@ const readyExclusionMaxDepth = 32
 // closure carries blocked-ness down parent-child edges. Only open beads are
 // explained; a claimed or closed bead reports not excluded.
 //
-// The explanation names only what it can prove, so a claimable bead is never
-// reported excluded:
-//   - Only a plain `blocks` edge is judged by its target's status. A
-//     `waits-for` gate opens through the spawner's children and a
-//     `conditional-blocks` edge through its own rule, so a target that is not
-//     closed proves nothing for them (beadHasUnmetPlainBlocksDep in cmd/gc
-//     settles demand on the same narrowing).
+// The explanation leans toward silence: it names only what it can show.
+//   - Only a plain `blocks` edge is judged by its target's status, the same
+//     narrowing beadHasUnmetPlainBlocksDep in cmd/gc settles demand on. A
+//     `waits-for` gate opens through the spawner's children, so an open
+//     target proves nothing for it; `conditional-blocks` is left unjudged
+//     with it, which can only leave a held bead unnamed.
 //   - A bead the store itself reads as not blocked (IsBlocked false, bd's
 //     projection) is not held, whatever its edges say.
 //   - A dependency whose target the store cannot find is not a blocker, so a
@@ -69,9 +68,11 @@ const readyExclusionMaxDepth = 32
 //     them, and otherwise from DepList; a store that does not implement the
 //     relation read at all (the bd Postgres backend) gives no evidence.
 //
-// A file or in-memory store's own Ready does not carry blocking down
-// parent-child edges, so on such a store a child of a held parent is reported
-// excluded although that store's Ready offers it.
+// Two known false reports remain. A plain `blocks` edge onto a pinned blocker
+// is satisfied by bd, but the bead model reads pinned as open, so that bead is
+// reported held. And a file or in-memory store's own Ready does not carry
+// blocking down parent-child edges, so on such a store a child of a held parent
+// is reported held although that store's Ready offers it.
 func ExplainReadyExclusion(store ReadyExclusionReader, b Bead) (ReadyExclusion, bool, error) {
 	if b.Status != "open" {
 		return ReadyExclusion{}, false, nil

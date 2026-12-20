@@ -10,8 +10,8 @@ import (
 )
 
 // clearReopenedWorkRecords retires the previous round's work record on every
-// bead a successful `gc bd reopen` or `gc bd update --status open` moved from
-// closed back to open (beads.ReopenedWorkRecordReset). Without it a ticket
+// bead a `gc bd reopen` or `gc bd update --status open` moved from closed back
+// to open (beads.ReopenedWorkRecordReset). Without it a ticket
 // reopened for a fix round keeps gc.work_outcome=shipped, Ready leaves it out,
 // and no lane ever claims the new round.
 //

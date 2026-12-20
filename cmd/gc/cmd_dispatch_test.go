@@ -23,7 +23,9 @@ import (
 // regression test required across T1-T5: when [dispatch] confirm is absent,
 // existing verbs must emit the exact same stdout/stderr bytes and exit codes
 // as the base build, write no dispatch metadata keys, emit no new event types,
-// and create no files under .gc/dispatch.
+// and create no files under .gc/dispatch. The one exception is independent of
+// the switch: a slung ticket the ready query leaves out ends with its NOT
+// CLAIMABLE line and exit 4 instead of a bare "Slung".
 //
 // On the unchanged origin/integration base this test passes by construction;
 // each stacked build (T1-T5) runs it unchanged and grows it as new verbs are
@@ -531,7 +533,7 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 			{ID: "t-blk", Title: "open blocker", Type: "task", Status: "open"},
 			{ID: "t-202", Title: "assigned task", Type: "task", Status: "open", Assignee: "mayor"},
 			asleepSess,
-		}, nil)
+		}, []beads.Dep{{IssueID: "t-201", DependsOnID: "t-blk", Type: "blocks"}})
 		deps, stdout, stderr := testDeps(cfg, sp, runner.run)
 		deps.CityPath = cityDir
 		deps.Events = rec
