@@ -8,6 +8,11 @@ replaced with a made-up value. This guard fails when one of them comes back,
 whether typed again or carried in by a merge of an older branch that still
 holds the old lines. It also fails when the removed run capture is back.
 
+What is scanned, from git's top level: every tracked path's name, every
+tracked regular file's contents, and every tracked symlink's target string,
+which is read and never followed. A tracked path missing from the work tree
+is checked by its name only. Git publishes all three.
+
 The words are listed as SHA-256 digests, so the guard republishes none of
 them. A digest is of one word as WordMatcher splits text: ASCII letters
 lowercased, digits kept, every other byte a separator. A short word's digest
@@ -16,12 +21,15 @@ of reach of a search. To add a word, lowercase it and run
 
     printf '%s' WORD | shasum -a 256
 
-and never put the word itself in a commit, a pull request or a test.
+and never put the word itself in a commit, a pull request or a test. The
+guard's messages name the path, the line and the kind of value; a listed
+word inside a path or any other text they print becomes [redacted].
 
 Not refused, and why: upstream's own home paths, chat ids and release-gate
 records. A pattern rule would refuse upstream's lines and every upmerge.
 
-Usage: check-private-values.py [REPO_ROOT]   (default: the git top level)
+Usage: check-private-values.py [DIR]   (default: the current directory)
+DIR may be any directory of the work tree; the whole tree is scanned.
 Exit 0 when clean, 1 on a finding, 2 when the scan cannot run (fails closed).
 """
 
@@ -59,6 +67,11 @@ MAX_WORD_LEN = 64
 BINARY_SNIFF_BYTES = 8000
 
 _WORD = re.compile(rb"[A-Za-z0-9]+")
+# The same split over printed text (a str): its words are the same ASCII runs.
+_TEXT_WORD = re.compile(r"[A-Za-z0-9]+")
+
+# What a message prints in place of a listed word.
+REDACTED = "[redacted]"
 
 # A hook's environment can point git at another repository or index.
 _GIT_LOCATION_ENV = (
@@ -85,93 +98,146 @@ class WordMatcher:
             self._seen[word] = kind
         return kind
 
-    def scan(self, rel, data):
-        """Return one finding per listed word in data, naming the file and line, never the word."""
-        if b"\0" in data[:BINARY_SNIFF_BYTES]:
-            return []
-        findings = []
+    def listed(self, data):
+        """Yield (offset, kind) for each listed word in the bytes data."""
         for match in _WORD.finditer(data):
             word = match.group()
             if len(word) > MAX_WORD_LEN:
                 continue
             kind = self.kind(word.lower())
             if kind:
-                line = data.count(b"\n", 0, match.start()) + 1
-                findings.append(
-                    f"{rel}:{line}: {kind} that this public repository removed is back; "
-                    "use a made-up value"
-                )
+                yield match.start(), kind
+
+    def redact(self, text):
+        """Return text with every listed word in it replaced by REDACTED."""
+
+        def shown(match):
+            word = match.group()
+            return REDACTED if self.kind(word.lower().encode("ascii")) else word
+
+        return _TEXT_WORD.sub(shown, text)
+
+    def scan(self, rel, data):
+        """Return one finding per listed word in data, naming the file and line, never the word."""
+        if b"\0" in data[:BINARY_SNIFF_BYTES]:
+            return []
+        findings = []
+        for start, kind in self.listed(data):
+            line = data.count(b"\n", 0, start) + 1
+            findings.append(
+                f"{self.redact(rel)}:{line}: {kind} that this public repository removed "
+                "is back; use a made-up value"
+            )
         return findings
+
+    def scan_name(self, rel, data, where):
+        """Return one finding per listed word in data, the path's name or the symlink's target."""
+        return [
+            f"{self.redact(rel)}: {kind} that this public repository removed is back in "
+            f"{where}; use a made-up value"
+            for _, kind in self.listed(data)
+        ]
 
 
 def _git_env():
     return {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_ENV}
 
 
-def tracked_files(root):
-    """Return the tracked paths of the work tree at root, relative and slash-separated."""
-    out = subprocess.run(
-        ["git", "-C", root, "ls-files", "-z"],
-        check=True,
+def _git(*args):
+    """Return git's stdout; a failure raises RuntimeError with git's own message in it."""
+    done = subprocess.run(
+        ["git", *args],
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         env=_git_env(),
-    ).stdout
+    )
+    if done.returncode != 0:
+        said = done.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"git {' '.join(args)} exited {done.returncode}: {said}")
+    return done.stdout
+
+
+def toplevel(root):
+    """Return the top level of the git work tree that holds the directory root."""
+    top = os.fsdecode(_git("-C", root, "rev-parse", "--show-toplevel").rstrip(b"\n"))
+    if not top:
+        raise RuntimeError(f"{root} is not in a git work tree")
+    return top
+
+
+def tracked_files(top):
+    """Return the tracked paths of the work tree at top, relative and slash-separated."""
+    out = _git("-C", top, "ls-files", "-z")
     return [os.fsdecode(path) for path in out.split(b"\0") if path]
 
 
 def check(root, digests=None, removed_paths=REMOVED_EVIDENCE_PATHS):
-    """Return the findings for the tracked tree at root.
+    """Return the findings for the tracked tree of the work tree that holds root.
 
-    Tracked symlinks are not followed, and a tracked path missing from the
-    work tree is skipped.
+    The scan starts at git's top level, so a subdirectory never narrows it.
+    Each tracked path's name is matched. A tracked symlink's target string is
+    matched, and the link is never opened or followed; a regular file's
+    contents are matched. A tracked path missing from the work tree is
+    matched by its name only. A listed word in a printed path is redacted.
     """
-    files = tracked_files(root)
+    top = toplevel(root)
+    files = tracked_files(top)
     if not files:
-        raise RuntimeError(f"git ls-files in {root} listed no files")
+        raise RuntimeError(f"git ls-files in {top} listed no files")
 
+    matcher = WordMatcher(REMOVED_PRIVATE_WORDS if digests is None else digests)
     findings = []
     present = set(files)
     for rel in removed_paths:
         if rel in present:
             findings.append(
-                f"{rel}: a run capture this repository took out is back; keep captures in "
-                "the work item's evidence, outside the repository (REVIEW.md)"
+                f"{matcher.redact(rel)}: a run capture this repository took out is back; "
+                "keep captures in the work item's evidence, outside the repository (REVIEW.md)"
             )
 
-    matcher = WordMatcher(REMOVED_PRIVATE_WORDS if digests is None else digests)
     for rel in files:
-        path = os.path.join(root, rel)
+        findings.extend(matcher.scan_name(rel, os.fsencode(rel), "the path's name"))
+        path = os.path.join(top, rel)
         try:
             mode = os.lstat(path).st_mode
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(mode):
-            continue
-        with open(path, "rb") as handle:
-            data = handle.read()
-        findings.extend(matcher.scan(rel, data))
+        except OSError as exc:
+            raise _cannot_read(matcher, rel, exc) from None
+        try:
+            if stat.S_ISLNK(mode):
+                target = os.readlink(os.fsencode(path))
+                findings.extend(matcher.scan_name(rel, target, "the symlink's target"))
+            elif stat.S_ISREG(mode):
+                with open(path, "rb") as handle:
+                    data = handle.read()
+                findings.extend(matcher.scan(rel, data))
+        except OSError as exc:
+            raise _cannot_read(matcher, rel, exc) from None
     return findings
 
 
-def _toplevel():
-    out = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        check=True,
-        stdout=subprocess.PIPE,
-        env=_git_env(),
-    ).stdout
-    return os.fsdecode(out.strip())
+def _cannot_read(matcher, rel, exc):
+    """Return the error for a tracked path the scan cannot read, its listed words redacted.
+
+    Never the OSError's own text: it quotes the path with repr(), whose
+    escapes (a tab as \\t, a byte as \\xa9) join a listed word to the
+    letters before it, so the redaction would not see the word.
+    """
+    return RuntimeError(f"{matcher.redact(rel)}: {exc.strerror or type(exc).__name__}")
 
 
 def main(argv):
     if len(argv) > 2:
-        print("usage: check-private-values.py [REPO_ROOT]", file=sys.stderr)
+        print("usage: check-private-values.py [DIR]", file=sys.stderr)
         return 2
     try:
-        root = argv[1] if len(argv) == 2 else _toplevel()
-        findings = check(root)
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-        print(f"check-private-values: cannot scan: {exc}", file=sys.stderr)
+        findings = check(argv[1] if len(argv) == 2 else os.curdir)
+    except (OSError, RuntimeError) as exc:
+        # A tracked path's read error comes redacted (_cannot_read); the root
+        # and git's own message can still name a path, so redact the text too.
+        said = WordMatcher(REMOVED_PRIVATE_WORDS).redact(str(exc))
+        print(f"check-private-values: cannot scan: {said}", file=sys.stderr)
         return 2
     for finding in findings:
         print(f"check-private-values: {finding}", file=sys.stderr)
