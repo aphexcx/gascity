@@ -755,7 +755,7 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// the authoritative scan runs on cadence in the background lane.
 	startupRouteRecoveryStart := time.Now()
 	cr.safeTick(func() {
-		cr.recoverUnroutedWorkRoutes()
+		cr.recoverUnroutedWorkRoutes(ctx)
 	}, "startup-route-recovery")
 	logPhaseElapsed("startup-route-recovery", startupRouteRecoveryStart)
 	if ctx.Err() != nil {

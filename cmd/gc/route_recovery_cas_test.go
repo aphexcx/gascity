@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"slices"
 	"testing"
@@ -137,7 +138,7 @@ func TestRouteRecoveryKeepsARouteStampedAfterItsLiveRead(t *testing.T) {
 	}
 	passes := map[string]func(cr *CityRuntime, seed beads.Bead) routeRecoveryReport{
 		"backstop": func(cr *CityRuntime, _ beads.Bead) routeRecoveryReport {
-			return cr.runRouteRecoveryBackstop(backstopReasonCadence)
+			return cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 		},
 		"delta": func(cr *CityRuntime, seed beads.Bead) routeRecoveryReport {
 			// The delta lane re-verifies whatever the journal named; name the
@@ -204,7 +205,7 @@ func TestRouteRecoveryLostRaceIsNotCountedAsARestore(t *testing.T) {
 		race:     routeConcurrently(seed.ID),
 	}
 	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, stderr: io.Discard}
-	cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if !store.fired {
 		t.Fatal("the competing write never ran; the pass did not re-read the bead")
 	}
@@ -227,7 +228,7 @@ func TestRouteRecoveryRestoreClearsAStaleQuarantineAfterTheSwap(t *testing.T) {
 	backing := beads.NewMemStoreFrom(0, []beads.Bead{seed}, nil)
 	cr := &CityRuntime{cityName: "city", standaloneCityStore: backing, stderr: io.Discard}
 
-	report := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	report := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if report.err != nil || report.restored != 1 {
 		t.Fatalf("pass restored=%d err=%v, want 1 and nil", report.restored, report.err)
 	}
@@ -273,7 +274,7 @@ func TestRouteRecoveryFallsBackToTheBatchWriteWhenTheCASIsUnsupported(t *testing
 	}
 	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, stderr: io.Discard}
 
-	report := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	report := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if report.err != nil || report.restored != 1 {
 		t.Fatalf("pass restored=%d err=%v, want 1 and nil: an unsupported CAS must fall back, not fail", report.restored, report.err)
 	}

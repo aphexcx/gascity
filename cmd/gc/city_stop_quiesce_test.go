@@ -1472,3 +1472,50 @@ func TestStoppedCityBdRetryAfterTheWaitDoesNotRetry(t *testing.T) {
 		t.Fatalf("bd attempts = %d, want 1: the runner retried the store of a city that stopped during its wait", attempts)
 	}
 }
+
+// startupScanStore counts the route-recovery scan's reads of one work leg (the
+// full live open listing, routeRecoveryLane.backstopLeg) and runs onScan on
+// each.
+type startupScanStore struct {
+	beads.Store
+	onScan func()
+	scans  atomic.Int32
+}
+
+func (s *startupScanStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Status == "open" && q.AllowScan && q.Live && len(q.IDs) == 0 {
+		s.scans.Add(1)
+		s.onScan()
+	}
+	return s.Store.List(q)
+}
+
+// TestCityStopDuringTheStartupRouteScanReadsNoOtherLeg is run()'s startup
+// route-recovery scan, the backstop run() runs itself before the session
+// reconcile, stopped while it reads its first work leg. The city's context
+// ends there, so the scan must read no other leg and repair nothing more:
+// once canceled, a pass stops before its next work leg, as the lanes' passes
+// do, but only if it is given the city's context.
+func TestCityStopDuringTheStartupRouteScanReadsNoOtherLeg(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var once sync.Once
+	stop := func() { once.Do(cancel) }
+	city := &startupScanStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{unroutedWorkBead("CW-1")}, nil), onScan: stop}
+	rig := &startupScanStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{unroutedWorkBead("RW-1")}, nil), onScan: stop}
+	cr := newStopSweepCity(t, city, events.NewFake())
+	cr.cfg.Rigs = append(cr.cfg.Rigs, config.Rig{Name: "gascity", Path: filepath.Join(cr.cityPath, "rigs", "gascity")})
+	cr.cs.beadStores = map[string]beads.Store{"gascity": rig}
+
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		cr.run(ctx)
+	}()
+	waitFor(t, ran, stopSweepWait, "run() returning after the stop during its startup route scan")
+
+	if got := city.scans.Load() + rig.scans.Load(); got != 1 {
+		t.Fatalf("the startup route scan read %d work legs (city %d, rig %d), want 1: the city stopped while it read its "+
+			"first leg, and the scan went on to the next", got, city.scans.Load(), rig.scans.Load())
+	}
+}

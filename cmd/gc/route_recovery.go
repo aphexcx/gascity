@@ -138,17 +138,16 @@ func (cr *CityRuntime) routeRecoveryRigStores(cfg *config.City) map[string]beads
 // This is the BACKSTOP lane. It is called directly at startup — ga-n2d.4's
 // restart-recovery contract is exactly a startup backstop — and afterwards from
 // the background lane on cadence, never from the tick.
-func (cr *CityRuntime) recoverUnroutedWorkRoutes() {
-	cr.runRouteRecoveryBackstop(backstopReasonStartup)
+//
+// ctx is the city's: once it ends the scan reads no further work leg, so a
+// city stopped during its startup scan does not go on reading and repairing
+// every other leg.
+func (cr *CityRuntime) recoverUnroutedWorkRoutes(ctx context.Context) {
+	cr.runRouteRecoveryBackstopContext(ctx, backstopReasonStartup)
 }
 
-// runRouteRecoveryBackstop executes one authoritative pass and reports it.
-func (cr *CityRuntime) runRouteRecoveryBackstop(reason string) routeRecoveryReport {
-	return cr.runRouteRecoveryBackstopContext(context.Background(), reason)
-}
-
-// runRouteRecoveryBackstopContext is runRouteRecoveryBackstop bounded by ctx:
-// once ctx ends the pass reads no further work leg.
+// runRouteRecoveryBackstopContext executes one authoritative pass, bounded by
+// ctx, and reports it: once ctx ends the pass reads no further work leg.
 func (cr *CityRuntime) runRouteRecoveryBackstopContext(ctx context.Context, reason string) routeRecoveryReport {
 	lane := cr.routeRecoveryLaneOf()
 	if !lane.beginBackstop() {
