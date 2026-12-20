@@ -321,7 +321,7 @@ func controlReadyFallbackReady(dir, cityPath string, env map[string]string, incl
 	if binding, relocated := controlGraphBinding(cityPath, dir); relocated {
 		return controlReadyBindingReady(dir, binding, includeEphemeral)
 	}
-	scoped, err := controlReadyScopeShellReady(dir, env, includeEphemeral)
+	scoped, err := controlReadyScopeBdReady(dir, env, includeEphemeral)
 	if err != nil {
 		return nil, err
 	}
@@ -361,14 +361,20 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 	return merged
 }
 
-// controlReadyScopeShellReady is the scope leg: the batched ready scan taken by
-// shelling `bd` in the scope directory, exactly as it always was.
-func controlReadyScopeShellReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
-	query := fmt.Sprintf("bd --readonly --sandbox ready --json --exclude-type=%s --limit=%d", controlReadyExcludeType, controlReadyFallbackLimit)
+// controlReadyScopeBdReady is the scope leg: the batched ready scan, one
+// `bd ready` in the scope directory with the work query's environment.
+//
+// It runs bd as the bd store runs it for a prime (bdWorkQuery): no shell, and
+// only bd's own executable is guarded. Run as a configured shell work query
+// with no city, it logged "cache validation without a city" each time, and an
+// idle dispatcher takes it at every capped sweep once its snapshot has
+// expired.
+func controlReadyScopeBdReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
+	args := []string{"--readonly", "--sandbox", "ready", "--json", "--exclude-type=" + controlReadyExcludeType, fmt.Sprintf("--limit=%d", controlReadyFallbackLimit)}
 	if includeEphemeral {
-		query += " --include-ephemeral"
+		args = append(args, "--include-ephemeral")
 	}
-	output, err := shellWorkQueryWithEnv(query, dir, mergeRuntimeEnv(os.Environ(), env))
+	output, err := bdWorkQuery(args, dir, mergeRuntimeEnv(os.Environ(), env))
 	if err != nil {
 		return nil, err
 	}
@@ -650,13 +656,20 @@ func cachedControlReadyUnion(caches []*beads.CachingStore) ([]beads.Bead, bool) 
 // control-dispatcher readiness, not the decision logic (ga-ak6rt1): candidate
 // precedence, legacy/bare route aliasing, and the instantiating-metadata
 // dedup filter are reproduced exactly by evaluateControlReady.
-func tryControlReadyFromCacheOrFallback(workQuery, dir string, env map[string]string) (queue []hookBead, handled bool, err error) {
+//
+// cityPath is the city the caller loaded; the scan reads that city's config
+// and storage routes for dir. A caller with no city passes "", and the city is
+// inferred from dir (cityForStoreDir), which for a rig rooted outside the city
+// finds no city unless GC_CITY names it.
+func tryControlReadyFromCacheOrFallback(cityPath, workQuery, dir string, env map[string]string) (queue []hookBead, handled bool, err error) {
 	parsed, ok := parseControlReadyQuery(workQuery)
 	if !ok {
 		return nil, false, nil
 	}
 
-	cityPath := cityForStoreDir(dir)
+	if cityPath == "" {
+		cityPath = cityForStoreDir(dir)
+	}
 	envList := mergeRuntimeEnv(os.Environ(), env)
 
 	if !parsed.includeEphemeral {
