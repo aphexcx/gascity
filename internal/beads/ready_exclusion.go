@@ -43,6 +43,7 @@ type ReadyExclusion struct {
 // Every bead is read through the exact-id list instead (ReadExactID).
 type ReadyExclusionReader interface {
 	ExactIDReader
+	Ready(query ...ReadyQuery) ([]Bead, error)
 	DepList(id, direction string) ([]Dep, error)
 }
 
@@ -76,19 +77,32 @@ func ReadExactID(r ExactIDReader, id string) (Bead, error) {
 // levels deep (molecule → step → child); the bound only stops a corrupt chain.
 const readyExclusionMaxDepth = 32
 
-// ExplainReadyExclusion reports why the default Ready query leaves an open bead
-// out, naming the cause when it can. A bead is held by a plain `blocks` edge of
-// its own whose target does not satisfy it (DependencySatisfied over
-// ReadinessWorkOutcome), or by a parent that is itself held: bd's is_blocked
-// closure carries blocked-ness down parent-child edges. Only open beads are
-// explained; a claimed or closed bead reports not excluded.
+// ExplainReadyExclusion reports whether the store's own Ready answer leaves an
+// open bead out and, when it does, names the cause. A bead the store's Ready
+// offers is never reported, whatever its edges read: the explanation only
+// names a cause, and the store's own answer is the verdict. So a plain `blocks`
+// edge onto a pinned blocker (satisfied by bd, read as open by the bead model),
+// a parent's edge onto a closed task whose outcome is blocked (the readiness
+// veto reads only a bead's own edges), and a child of a held parent on a file
+// or in-memory store (whose Ready does not carry blocking down parent-child
+// edges) are all reported claimable, as that store's Ready offers them. Only
+// open beads are explained; a claimed or closed bead reports not excluded.
 //
-// The explanation leans toward silence: it names only what it can show.
+// The cause is a shipped gc.work_outcome left on the open bead, or a plain
+// `blocks` edge of its own whose target does not satisfy it
+// (DependencySatisfied over ReadinessWorkOutcome), or a parent that is itself
+// held: bd's is_blocked closure carries blocked-ness down parent-child edges.
+// The explanation leans toward silence: it names only what it can show, and a
+// bead the store leaves out for a cause it cannot show is not reported. When the
+// store leaves a bead out for a cause the walk cannot see (a waits-for gate, a
+// deferral) while the walk reads one the store does not count (a blocks edge
+// onto a pinned bead), the verdict is still the store's and the cause named is
+// the walk's.
 //   - Only a plain `blocks` edge is judged by its target's status, the same
 //     narrowing beadHasUnmetPlainBlocksDep in cmd/gc settles demand on. A
 //     `waits-for` gate opens through the spawner's children, so an open
 //     target proves nothing for it; `conditional-blocks` is left unjudged
-//     with it, which can only leave a held bead unnamed.
+//     with it.
 //   - A bead the store itself reads as not blocked (IsBlocked false, bd's
 //     projection) is not held, whatever its edges say.
 //   - A dependency whose target the store cannot find is not a blocker, so a
@@ -97,30 +111,50 @@ const readyExclusionMaxDepth = 32
 //     them, and otherwise from DepList; a store that does not implement the
 //     relation read at all (the bd Postgres backend) gives no evidence.
 //
-// Two known false reports remain. A plain `blocks` edge onto a pinned blocker
-// is satisfied by bd, but the bead model reads pinned as open, so that bead is
-// reported held. And a file or in-memory store's own Ready does not carry
-// blocking down parent-child edges, so on such a store a child of a held parent
-// is reported held although that store's Ready offers it.
-//
 // Every bead is read by the exact-id list (ReadExactID), so no read moves
-// .beads/last-touched.
+// .beads/last-touched. The store's Ready, and a second read of the bead, come
+// only once a cause is found, so a bead with nothing to name costs no frontier
+// read.
 func ExplainReadyExclusion(store ReadyExclusionReader, b Bead) (ReadyExclusion, bool, error) {
-	if b.Status != "open" {
+	if store == nil || b.Status != "open" {
 		return ReadyExclusion{}, false, nil
 	}
-	if b.Metadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeShipped {
-		return ReadyExclusion{Kind: ReadyExclusionShipped}, true, nil
+	exclusion := ReadyExclusion{Kind: ReadyExclusionShipped}
+	if b.Metadata[beadmeta.WorkOutcomeMetadataKey] != beadmeta.WorkOutcomeShipped {
+		w := readyExclusionWalk{store: store, visited: map[string]bool{}}
+		blockedBy, holder, held, err := w.heldBy(b, 0)
+		if err != nil || !held {
+			return ReadyExclusion{}, false, err
+		}
+		exclusion = ReadyExclusion{Kind: ReadyExclusionBlocked, BlockedBy: blockedBy, Holder: holder}
 	}
-	if store == nil {
-		return ReadyExclusion{}, false, nil
-	}
-	w := readyExclusionWalk{store: store, visited: map[string]bool{}}
-	blockedBy, holder, held, err := w.heldBy(b, 0)
-	if err != nil || !held {
+	offered, err := readyOffers(store, b.ID)
+	if err != nil || offered {
 		return ReadyExclusion{}, false, err
 	}
-	return ReadyExclusion{Kind: ReadyExclusionBlocked, BlockedBy: blockedBy, Holder: holder}, true, nil
+	// A lane can claim the bead between its read and the Ready answer, which
+	// then leaves it out for being claimed: only a bead still open is held.
+	now, err := ReadExactID(store, b.ID)
+	if err != nil || now.Status != "open" {
+		return ReadyExclusion{}, false, err
+	}
+	return exclusion, true, nil
+}
+
+// readyOffers reports whether the store's own Ready answer, across both tiers,
+// offers the bead with this id. A partial answer that carries the bead offers
+// it; a failed answer that does not is an error, never a verdict.
+func readyOffers(store ReadyExclusionReader, id string) (bool, error) {
+	rows, err := store.Ready(ReadyQuery{TierMode: TierBoth})
+	for _, row := range rows {
+		if row.ID == id {
+			return true, nil
+		}
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading the ready answer for %s: %w", id, err)
+	}
+	return false, nil
 }
 
 type readyExclusionWalk struct {

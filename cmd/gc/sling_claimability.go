@@ -13,15 +13,17 @@ import (
 )
 
 // slingExitNotClaimable is gc sling's exit code when the route was written but
-// the ready query leaves the ticket out, so no worker will claim it until its
-// cause is cleared. It is distinct from 1 (error), 2 (not slung) and 3 (routed,
-// not yet claimed by a lane that can claim it).
+// the store's own Ready answer leaves the ticket out, so no worker will claim
+// it until its cause is cleared. It is distinct from 1 (error), 2 (not slung)
+// and 3 (routed, not yet claimed by a lane that can claim it).
 const slingExitNotClaimable = 4
 
 // slingNotClaimableLine reads a routed ticket back after the route and, when
-// the ready query would leave it out, returns the one line that names why:
-// the ticket it is blocked by (and what holds that one), or a shipped
-// gc.work_outcome left on the open ticket from an earlier round.
+// the store's own Ready answer leaves it out, returns the one line that names
+// why: the ticket it is blocked by (and what holds that one), or a shipped
+// gc.work_outcome left on the open ticket from an earlier round. A ticket that
+// answer offers is never reported, so it is confirmed and woken as any other
+// (beads.ExplainReadyExclusion).
 //
 // Only a route of the ticket itself is read: a formula launch, a graph
 // workflow, a batch expansion and a dry run route something else or nothing.

@@ -4,18 +4,58 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
+// bdReadyAnswerStore answers Ready as bd does where a MemStore's own Ready
+// differs: leftOut rows are held (bd's is_blocked closure carries a parent's
+// hold down parent-child edges and reads inline edges), and alsoReady rows are
+// offered (bd satisfies a blocks edge onto a pinned bead, which the bead model
+// reads as open).
+type bdReadyAnswerStore struct {
+	*beads.MemStore
+	leftOut   map[string]bool
+	alsoReady map[string]bool
+}
+
+func (s bdReadyAnswerStore) Ready(query ...beads.ReadyQuery) ([]beads.Bead, error) {
+	rows, err := s.MemStore.Ready(query...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]beads.Bead, 0, len(rows)+len(s.alsoReady))
+	seen := map[string]bool{}
+	for _, b := range rows {
+		if !s.leftOut[b.ID] {
+			out = append(out, b)
+			seen[b.ID] = true
+		}
+	}
+	for id := range s.alsoReady {
+		if seen[id] {
+			continue
+		}
+		b, err := s.Get(id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
 // slingClaimabilityStore seeds the measured shapes: a ticket held through its
-// parent by an open gate, a ticket blocked by an open ticket, a ticket left
-// open with a shipped outcome, and a claimable ticket.
+// parent by an open gate (bd's own Ready leaves it out), a ticket blocked by an
+// open ticket, a ticket left open with a shipped outcome, and a claimable
+// ticket.
 func slingClaimabilityStore(cfg *config.City) beads.Store {
 	shipped := map[string]string{
 		beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped,
@@ -34,7 +74,7 @@ func slingClaimabilityStore(cfg *config.City) beads.Store {
 		{IssueID: "wk-parent", DependsOnID: "wk-gate", Type: "blocks"},
 		{IssueID: "wk-held", DependsOnID: "wk-holder", Type: "blocks"},
 	})
-	return wrapStoreWithBeadPolicies(store, cfg)
+	return wrapStoreWithBeadPolicies(bdReadyAnswerStore{MemStore: store, leftOut: map[string]bool{"wk-child": true}}, cfg)
 }
 
 func slingClaimabilityTargets() map[string]config.Agent {
@@ -246,6 +286,12 @@ func (relationlessSlingStore) DepList(string, string) ([]beads.Dep, error) {
 	return nil, errors.New(`bd dep list: operation "IssueRelations" not supported by the postgres backend`)
 }
 
+// Ready leaves wk-child out as bd does: it reads the inline edges this store's
+// MemStore does not.
+func (s relationlessSlingStore) Ready(query ...beads.ReadyQuery) ([]beads.Bead, error) {
+	return bdReadyAnswerStore{MemStore: s.MemStore, leftOut: map[string]bool{"wk-child": true}}.Ready(query...)
+}
+
 // A plain route on such a store already stops at sling's dependency-cycle check
 // (it lists edges too); --force skips that check, so this is the route that
 // reaches the claimability read there.
@@ -323,6 +369,136 @@ func TestSlingNotClaimableUnderConfirmStampsDispatch(t *testing.T) {
 	if b.Metadata[dispatchAtMetadataKey] == "" || b.Metadata[dispatchByMetadataKey] == "" {
 		t.Fatalf("dispatch stamp = (%q, %q), want both set", b.Metadata[dispatchAtMetadataKey], b.Metadata[dispatchByMetadataKey])
 	}
+}
+
+// A ticket the store's own Ready offers is slung, confirmed and woken exactly as
+// on the base, whatever its edges read: with [dispatch] confirm on, --no-wait
+// and the lane asleep, the wake is requested and the exit is 0.
+func TestSlingReadyTicketIsConfirmedAndWokenAsOnTheBase(t *testing.T) {
+	blockedOutcome := map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked}
+	asleep := makeDispatchSessionBead("sess-w", "rig/worker-a", "asleep", map[string]string{"sleep_reason": "drained"})
+	tests := []struct {
+		name   string
+		ticket string
+		store  func(t *testing.T) beads.Store
+	}{
+		{
+			// The gate's sequence: P waits on closed B whose outcome is
+			// blocked. The readiness veto reads only a bead's own edges, so
+			// the store offers C, whose only edge is parent-child.
+			name:   "a parent's edge onto a closed task with a blocked outcome",
+			ticket: "wk-c",
+			store: func(*testing.T) beads.Store {
+				return beads.NewMemStoreFrom(0, []beads.Bead{
+					{ID: "wk-c", Title: "child", Type: "task", Status: "open"},
+					{ID: "wk-p", Title: "parent", Type: "task", Status: "open"},
+					{ID: "wk-b", Title: "failed blocker", Type: "task", Status: "closed", Metadata: blockedOutcome},
+					asleep,
+				}, []beads.Dep{
+					{IssueID: "wk-c", DependsOnID: "wk-p", Type: "parent-child"},
+					{IssueID: "wk-p", DependsOnID: "wk-b", Type: "blocks"},
+				})
+			},
+		},
+		{
+			// bd satisfies a blocks edge onto a pinned bead and offers the
+			// ticket; the bead model reads the pinned blocker as open.
+			name:   "a plain blocks edge onto a pinned blocker",
+			ticket: "wk-t",
+			store: func(*testing.T) beads.Store {
+				return bdReadyAnswerStore{
+					MemStore: beads.NewMemStoreFrom(0, []beads.Bead{
+						{ID: "wk-t", Title: "work", Type: "task", Status: "open"},
+						{ID: "wk-pin", Title: "pinned", Type: "task", Status: "open"},
+						asleep,
+					}, []beads.Dep{{IssueID: "wk-t", DependsOnID: "wk-pin", Type: "blocks"}}),
+					alsoReady: map[string]bool{"wk-t": true},
+				}
+			},
+		},
+		{
+			// A file store's own Ready does not carry a parent's hold down
+			// to its child, so it offers the child.
+			name:   "a child of a held parent on a file store",
+			ticket: "wk-c",
+			store: func(t *testing.T) beads.Store {
+				fs, err := beads.OpenFileStore(fsys.OSFS{}, filepath.Join(t.TempDir(), "beads.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				fs.HonorExplicitIDs = true
+				for _, b := range []beads.Bead{
+					{ID: "wk-gate", Title: "gate", Type: "gate", Status: "open"},
+					{ID: "wk-p", Title: "parent", Type: "epic", Status: "open"},
+					{ID: "wk-c", Title: "child", Type: "task", Status: "open"},
+					asleep,
+				} {
+					if _, err := fs.Create(b); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := fs.DepAdd("wk-c", "wk-p", "parent-child"); err != nil {
+					t.Fatal(err)
+				}
+				if err := fs.DepAdd("wk-p", "wk-gate", "blocks"); err != nil {
+					t.Fatal(err)
+				}
+				return fs
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stubSlingPoke(t, func(string) error { return nil })
+			restore := setSlingConfirmFlags(false, true)
+			t.Cleanup(restore)
+			cfg := slingConfirmTestConfig("35ms")
+			store := tc.store(t)
+			if offered := slingTestReadyOffers(t, store, tc.ticket); !offered {
+				t.Fatalf("the store's own Ready does not offer %s; the row's premise is gone", tc.ticket)
+			}
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+			opts := testOpts(cfg.Agents[0], tc.ticket)
+			opts.NoConvoy = true
+
+			code := doSlingBatchWithJSON(opts, deps, store, false, stdout, stdout, stderr)
+
+			if code != 0 {
+				t.Fatalf("exit = %d, want 0; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if strings.Contains(stdout.String(), "NOT CLAIMABLE") {
+				t.Fatalf("stdout = %q, want no NOT CLAIMABLE line for a ticket the store offers", stdout.String())
+			}
+			sess, err := store.Get("sess-w")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sess.Metadata["wake_request"] != "explicit" {
+				t.Fatalf("wake_request = %q, want explicit; stdout=%q stderr=%q", sess.Metadata["wake_request"], stdout.String(), stderr.String())
+			}
+			ticket, err := store.Get(tc.ticket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ticket.Metadata[dispatchAtMetadataKey] == "" || ticket.Metadata[dispatchByMetadataKey] == "" {
+				t.Fatalf("dispatch stamp = (%q, %q), want both set", ticket.Metadata[dispatchAtMetadataKey], ticket.Metadata[dispatchByMetadataKey])
+			}
+		})
+	}
+}
+
+func slingTestReadyOffers(t *testing.T, store beads.Store, id string) bool {
+	t.Helper()
+	ready, err := store.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range ready {
+		if b.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // slingBdLedger stands in for bd over a few tickets and keeps bd's

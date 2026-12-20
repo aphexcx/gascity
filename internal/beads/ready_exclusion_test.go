@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 func TestExplainReadyExclusion(t *testing.T) {
@@ -16,10 +18,15 @@ func TestExplainReadyExclusion(t *testing.T) {
 	blockedOutcome := map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked}
 
 	tests := []struct {
-		name          string
-		beads         []beads.Bead
-		deps          []beads.Dep
-		subject       string
+		name    string
+		beads   []beads.Bead
+		deps    []beads.Dep
+		subject string
+		// readyLeftOut makes the store's own Ready leave the subject out the
+		// way bd does: bd's is_blocked closure carries a parent's hold down
+		// parent-child edges and reads inline edges, which a MemStore's Ready
+		// does not.
+		readyLeftOut  bool
 		wantExcluded  bool
 		wantKind      beads.ReadyExclusionKind
 		wantBlockedBy string
@@ -118,6 +125,7 @@ func TestExplainReadyExclusion(t *testing.T) {
 				{ID: "w-2", Status: "open", Type: "task"},
 			},
 			subject:       "w-1",
+			readyLeftOut:  true,
 			wantExcluded:  true,
 			wantKind:      beads.ReadyExclusionBlocked,
 			wantBlockedBy: "w-2",
@@ -176,6 +184,7 @@ func TestExplainReadyExclusion(t *testing.T) {
 				{IssueID: "wk-parent", DependsOnID: "wk-gate", Type: "blocks"},
 			},
 			subject:       "wk-child",
+			readyLeftOut:  true,
 			wantExcluded:  true,
 			wantKind:      beads.ReadyExclusionBlocked,
 			wantBlockedBy: "wk-parent",
@@ -190,6 +199,7 @@ func TestExplainReadyExclusion(t *testing.T) {
 			},
 			deps:          []beads.Dep{{IssueID: "w-p", DependsOnID: "w-g", Type: "blocks"}},
 			subject:       "w-1",
+			readyLeftOut:  true,
 			wantExcluded:  true,
 			wantKind:      beads.ReadyExclusionBlocked,
 			wantBlockedBy: "w-p",
@@ -209,6 +219,7 @@ func TestExplainReadyExclusion(t *testing.T) {
 				{IssueID: "w-gp", DependsOnID: "w-g", Type: "blocks"},
 			},
 			subject:       "w-1",
+			readyLeftOut:  true,
 			wantExcluded:  true,
 			wantKind:      beads.ReadyExclusionBlocked,
 			wantBlockedBy: "w-p",
@@ -236,6 +247,38 @@ func TestExplainReadyExclusion(t *testing.T) {
 			subject: "w-1",
 		},
 		{
+			// A file or in-memory store's own Ready does not carry a parent's
+			// hold down to its child: that store offers the child, so nothing
+			// is named.
+			name: "a child the store's own Ready offers is not named for its held parent",
+			beads: []beads.Bead{
+				{ID: "wk-child", Status: "open", Type: "task"},
+				{ID: "wk-parent", Status: "open", Type: "epic"},
+				{ID: "wk-gate", Status: "open", Type: "gate"},
+			},
+			deps: []beads.Dep{
+				{IssueID: "wk-child", DependsOnID: "wk-parent", Type: "parent-child"},
+				{IssueID: "wk-parent", DependsOnID: "wk-gate", Type: "blocks"},
+			},
+			subject: "wk-child",
+		},
+		{
+			// The gate's sequence: P waits on a closed task whose outcome is
+			// blocked. The readiness veto reads only a bead's own edges, so
+			// Ready offers C, whose only edge is parent-child.
+			name: "a parent's edge onto a closed blocked task does not hold a child Ready offers",
+			beads: []beads.Bead{
+				{ID: "w-c", Status: "open", Type: "task"},
+				{ID: "w-p", Status: "open", Type: "task"},
+				{ID: "w-b", Status: "closed", Type: "task", Metadata: blockedOutcome},
+			},
+			deps: []beads.Dep{
+				{IssueID: "w-c", DependsOnID: "w-p", Type: "parent-child"},
+				{IssueID: "w-p", DependsOnID: "w-b", Type: "blocks"},
+			},
+			subject: "w-c",
+		},
+		{
 			name: "shipped is named before a blocker",
 			beads: []beads.Bead{
 				{ID: "w-1", Status: "open", Type: "task", Metadata: shipped},
@@ -250,10 +293,14 @@ func TestExplainReadyExclusion(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			store := beads.NewMemStoreFrom(100, tc.beads, tc.deps)
-			subject, err := store.Get(tc.subject)
+			mem := beads.NewMemStoreFrom(100, tc.beads, tc.deps)
+			subject, err := mem.Get(tc.subject)
 			if err != nil {
 				t.Fatalf("Get(%s): %v", tc.subject, err)
+			}
+			store := closureReadyStore{MemStore: mem}
+			if tc.readyLeftOut {
+				store.leftOut = map[string]bool{tc.subject: true}
 			}
 			got, excluded, err := beads.ExplainReadyExclusion(store, subject)
 			if err != nil {
@@ -280,11 +327,37 @@ func TestExplainReadyExclusion(t *testing.T) {
 
 func boolPtr(v bool) *bool { return &v }
 
+// closureReadyStore answers Ready the way bd answers it for the rows named in
+// leftOut: bd's is_blocked closure carries a parent's hold down parent-child
+// edges and reads a bead's inline edges, while a MemStore's own Ready judges
+// only the store's own direct edges.
+type closureReadyStore struct {
+	*beads.MemStore
+	leftOut map[string]bool
+}
+
+func (s closureReadyStore) Ready(query ...beads.ReadyQuery) ([]beads.Bead, error) {
+	rows, err := s.MemStore.Ready(query...)
+	kept := rows[:0]
+	for _, b := range rows {
+		if !s.leftOut[b.ID] {
+			kept = append(kept, b)
+		}
+	}
+	return kept, err
+}
+
 // relationlessStore answers DepList the way the bd Postgres backend does: the
 // relation read is not implemented, while bd show still carries each bead's
 // edges inline.
 type relationlessStore struct {
 	*beads.MemStore
+}
+
+// Ready leaves w-held out as bd does: it reads the inline edges this store's
+// MemStore does not.
+func (s relationlessStore) Ready(query ...beads.ReadyQuery) ([]beads.Bead, error) {
+	return closureReadyStore{MemStore: s.MemStore, leftOut: map[string]bool{"w-held": true}}.Ready(query...)
 }
 
 func (relationlessStore) DepList(string, string) ([]beads.Dep, error) {
@@ -474,5 +547,109 @@ func TestExplainReadyExclusionNeverMovesLastTouched(t *testing.T) {
 		if strings.HasPrefix(call, "show") {
 			t.Fatalf("the explanation ran bd %s, which moves .beads/last-touched; bd calls: %q", call, ledger.calls)
 		}
+	}
+}
+
+// bd satisfies a plain blocks edge onto a pinned bead, while the bead model
+// reads pinned as open. The store's own Ready offers the ticket, so nothing is
+// named.
+func TestExplainReadyExclusionPinnedBlockerOnABdStore(t *testing.T) {
+	ledger := &fakeBdLedger{
+		rows: map[string]map[string]any{
+			"wk-work": fakeBdRow("wk-work", "open", "task"),
+			"wk-pin":  fakeBdRow("wk-pin", "pinned", "task"),
+		},
+		deps:  map[string][]map[string]any{"wk-work": {fakeBdEdge("wk-pin", "blocks")}},
+		ready: []string{"wk-work"},
+	}
+	store := beads.NewBdStore(t.TempDir(), ledger.run)
+	work := readOneByList(t, store, "wk-work")
+
+	got, excluded, err := beads.ExplainReadyExclusion(store, work)
+
+	if err != nil || excluded {
+		t.Fatalf("ExplainReadyExclusion = (kind %q, by %q, %v, %v), want not excluded: bd ready offers wk-work; bd calls: %q", got.Kind, got.BlockedBy.ID, excluded, err, ledger.calls)
+	}
+}
+
+// A file store's Ready, like the in-memory store it embeds, does not carry a
+// parent's hold down to its child: it offers the child, so nothing is named.
+func TestExplainReadyExclusionChildOfAHeldParentOnAFileStore(t *testing.T) {
+	store, err := beads.OpenFileStore(fsys.OSFS{}, filepath.Join(t.TempDir(), "beads.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate, err := store.Create(beads.Bead{Title: "gate", Type: "gate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := store.Create(beads.Bead{Title: "parent", Type: "epic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := store.Create(beads.Bead{Title: "child", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DepAdd(child.ID, parent.ID, "parent-child"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DepAdd(parent.ID, gate.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := store.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offered := false
+	for _, b := range ready {
+		offered = offered || b.ID == child.ID
+	}
+	if !offered {
+		t.Fatalf("the file store's own Ready does not offer %s; the row's premise is gone: %v", child.ID, ready)
+	}
+	child, err = store.Get(child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, excluded, err := beads.ExplainReadyExclusion(store, child)
+
+	if err != nil || excluded {
+		t.Fatalf("ExplainReadyExclusion = (kind %q, by %q, %v, %v), want not excluded: the store's own Ready offers it", got.Kind, got.BlockedBy.ID, excluded, err)
+	}
+}
+
+// claimDuringReadyStore lets a worker claim the subject just before the store
+// answers Ready, as a lane woken by the route can.
+type claimDuringReadyStore struct {
+	*beads.MemStore
+	subject string
+}
+
+func (s claimDuringReadyStore) Ready(query ...beads.ReadyQuery) ([]beads.Bead, error) {
+	status := "in_progress"
+	if err := s.Update(s.subject, beads.UpdateOpts{Status: &status}); err != nil {
+		return nil, err
+	}
+	return s.MemStore.Ready(query...)
+}
+
+// A ticket claimed while the explanation runs is no longer open, so the
+// store's Ready leaving it out says nothing about a hold: it is not reported.
+func TestExplainReadyExclusionTicketClaimedDuringTheRead(t *testing.T) {
+	mem := beads.NewMemStoreFrom(100, []beads.Bead{
+		{ID: "w-1", Status: "open", Type: "task"},
+		{ID: "w-2", Status: "open", Type: "task"},
+	}, []beads.Dep{{IssueID: "w-1", DependsOnID: "w-2", Type: "blocks"}})
+	subject, err := mem.Get("w-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, excluded, err := beads.ExplainReadyExclusion(claimDuringReadyStore{MemStore: mem, subject: "w-1"}, subject)
+
+	if err != nil || excluded {
+		t.Fatalf("ExplainReadyExclusion = (kind %q, by %q, %v, %v), want not excluded: w-1 was claimed before Ready answered", got.Kind, got.BlockedBy.ID, excluded, err)
 	}
 }
