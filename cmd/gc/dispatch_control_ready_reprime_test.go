@@ -219,6 +219,10 @@ func installLoggingFakeBDIn(t *testing.T, dir, bin string) bdBackedControlReadyC
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %[1]s
 printf '%%s %%s\n' "$GC_DOLT_PORT" "$BEADS_DOLT_SERVER_PORT" > %[1]s.ports
+case "$BEADS_DOLT_PASSWORD" in
+  fixture-before) echo before > %[1]s.rotation ;;
+  fixture-after) echo after > %[1]s.rotation ;;
+esac
 case " $* " in
   *" version "*)
     echo "bd version 1.3.1"
@@ -450,8 +454,10 @@ func setUpControlReadyPackCity(t *testing.T) controlReadyPackCity {
 		t.Fatalf("write city.toml: %v", err)
 	}
 	t.Setenv("GC_BEADS", "bd")
-	t.Setenv("GC_CITY", "")
-	t.Setenv("GC_CITY_PATH", "")
+	for _, key := range []string{"GC_CITY", "GC_CITY_PATH", "GC_DOLT_PASSWORD", "BEADS_DOLT_PASSWORD"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("BEADS_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "credentials"))
 	forgetServeConfigOnCleanup(t, c.city)
 	dropControlReadySnapshotOnCleanup(t, c.city)
 	dropControlReadySnapshotOnCleanup(t, c.rig)
@@ -473,12 +479,16 @@ type expiredSweepFixture struct {
 
 func primeExpiredSweep(t *testing.T, managed bool) expiredSweepFixture {
 	t.Helper()
+	return primeExpiredScope(t, managed, !managed)
+}
+
+func primeExpiredScope(t *testing.T, managed, rig bool) expiredSweepFixture {
+	t.Helper()
 	c := setUpControlReadyPackCity(t)
 	settleServeConfigClock(t)
 	f := expiredSweepFixture{city: c.city, bin: t.TempDir(), agent: config.Agent{Name: config.ControlDispatcherAgentName}}
-	dir := c.rig
+	dir := c.city
 	if managed {
-		dir = c.city
 		writeServeConfigFile(t, filepath.Join(dir, ".beads", "config.yaml"),
 			"issue_prefix: mc\ngc.endpoint_origin: managed_city\ngc.endpoint_status: verified\ndolt.mode: server\ndolt.auto-start: false\n")
 		writeServeConfigFile(t, filepath.Join(dir, ".beads", "metadata.json"),
@@ -492,7 +502,6 @@ func primeExpiredSweep(t *testing.T, managed bool) expiredSweepFixture {
 			t.Fatal(err)
 		}
 	} else {
-		f.agent.Dir = "ext"
 		path := filepath.Join(c.city, "city.toml")
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -500,6 +509,10 @@ func primeExpiredSweep(t *testing.T, managed bool) expiredSweepFixture {
 		}
 		f.toml = string(data) + "dolt_port = \"3307\"\n"
 		writeServeConfigFile(t, path, f.toml)
+	}
+	if rig {
+		f.agent.Dir = "ext"
+		dir = c.rig
 	}
 	f.bd = installLoggingFakeBDIn(t, dir, f.bin)
 	env, err := controllerWorkQueryEnv(f.city, workflowServeCityConfig(f.city), &f.agent)
@@ -561,19 +574,179 @@ func (f expiredSweepFixture) drainProbes(t *testing.T) int {
 	}
 }
 
+func (f expiredSweepFixture) sweep(t *testing.T) {
+	t.Helper()
+	if _, err := nextWorkflowServeBeads(f.city, workflowServeControlReadyQuery(f.agent), f.bd.dir, f.env); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExpiredSweepRetriesManagedPortAfterOutage(t *testing.T) {
+	for _, scope := range []string{"city", "rig"} {
+		t.Run(scope, func(t *testing.T) {
+			f := primeExpiredScope(t, true, scope == "rig")
+			addr := f.listener.Addr()
+			port := fmt.Sprint(addr.(*net.TCPAddr).Port)
+			if err := f.listener.Close(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(f.city, "city.toml")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeServeConfigFile(t, path, string(data)+"\n# refresh during restart\n")
+			f.sweep(t)
+			during, err := os.ReadFile(f.bd.log + ".ports")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(string(during)) != port+" "+port {
+				t.Errorf("lost port %s during outage", port)
+			}
+
+			// Only reachability changes. The state file still names the same port.
+			f.listener = listenOnTCPAddress(t, addr.String()).(*net.TCPListener)
+			t.Cleanup(func() { _ = f.listener.Close() })
+			f.sweep(t)
+			f.checkPort(t, port)
+			if f.drainProbes(t) == 0 {
+				t.Fatal("did not re-probe the recovered listener")
+			}
+			f.sweep(t)
+			if f.drainProbes(t) != 0 {
+				t.Fatal("repeated discovery after recovery")
+			}
+		})
+	}
+}
+
+func TestExpiredSweepBacksOffDuringSustainedOutage(t *testing.T) {
+	f := primeExpiredSweep(t, true)
+	addr := f.listener.Addr()
+	if err := f.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeServeConfigFile(t, filepath.Join(f.city, ".beads", ".env"), "BEADS_DOLT_PASSWORD=fixture-before\n")
+	now := time.Now().Add(2 * workflowServeConfigTimestampSlack)
+	setServeConfigClock(t, func() time.Time { return now })
+	f.sweep(t)
+	now = now.Add(workflowServeMaxIdleSleep)
+	f.sweep(t)
+	f.listener = listenOnTCPAddress(t, addr.String()).(*net.TCPListener)
+	t.Cleanup(func() { _ = f.listener.Close() })
+	now = now.Add(workflowServeMaxIdleSleep)
+	f.sweep(t)
+	if f.drainProbes(t) != 0 {
+		t.Error("kept probing on every sweep")
+	}
+	now = now.Add(time.Minute)
+	f.sweep(t)
+	if f.drainProbes(t) == 0 {
+		t.Error("did not retry after backoff")
+	}
+}
+
+func TestExpiredSweepClearsOldPortForStorageBinding(t *testing.T) {
+	f := primeExpiredSweep(t, true)
+	writeServeConfigFile(t, scopeMetadataJSONPath(f.city), completeBoundStorageMetadata)
+	f.sweep(t)
+	ports, err := os.ReadFile(f.bd.log + ".ports")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(ports)) != "" {
+		t.Error("carried the old managed port into a storage binding")
+	}
+}
+
+func TestExpiredSweepKeepsLegacyPortDuringStateEdit(t *testing.T) {
+	f := primeExpiredSweep(t, true)
+	if err := os.Remove(filepath.Join(f.city, ".beads", "config.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	port := fmt.Sprint(f.listener.Addr().(*net.TCPAddr).Port)
+	f.sweep(t)
+	f.checkPort(t, port)
+	writeServeConfigFile(t, managedDoltStatePath(f.city), "{")
+	f.sweep(t)
+	f.checkPort(t, port)
+}
+
+func (f expiredSweepFixture) recordDiscovery(t *testing.T) string {
+	t.Helper()
+	f.drainProbes(t)
+	log := filepath.Join(f.bin, "probes")
+	for _, path := range []string{filepath.Join(f.bin, "ps"), filepath.Join(f.bin, "lsof"), filepath.Join(f.city, ".gc", "scripts", "gc-beads-bd.sh")} {
+		writeServeConfigFile(t, path, "#!/bin/sh\necho \"$0\" >> "+shellquote.Quote(log)+"\nexit 1\n")
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return log
+}
+
+func TestExpiredSweepBrokenRigWaitsForRepair(t *testing.T) {
+	f := primeExpiredScope(t, true, true)
+	trace := filepath.Join(f.bin, "trace")
+	t.Setenv("GC_WORKFLOW_TRACE", trace)
+	probes := f.recordDiscovery(t)
+	yaml := filepath.Join(f.bd.dir, ".beads", "config.yaml")
+	writeServeConfigFile(t, yaml, "gc.endpoint_origin: explicit\n")
+	for range 4 {
+		f.sweep(t)
+	}
+	lines, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forks, err := os.ReadFile(probes)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	n := bytes.Count(lines, []byte("serve scope-env-error"))
+	dials := f.drainProbes(t)
+	t.Logf("4 broken sweeps: traces=%d dials=%d forks=%d", n, dials, bytes.Count(forks, []byte("\n")))
+	if n != 1 || dials != 0 || len(forks) != 0 {
+		t.Error("want one trace and no discovery probes")
+	}
+	writeServeConfigFile(t, yaml, "gc.endpoint_origin: explicit\ngc.endpoint_status: verified\ndolt.host: 127.0.0.1\ndolt.port: 44008\ndolt.auto-start: false\n")
+	f.sweep(t)
+	f.checkPort(t, "44008")
+}
+
+func TestExpiredSweepPicksUpRotatedCredentials(t *testing.T) {
+	for _, source := range []string{".env", "credentials"} {
+		t.Run(source, func(t *testing.T) {
+			f := primeExpiredSweep(t, false)
+			path := filepath.Join(f.bd.dir, ".beads", ".env")
+			prefix := "BEADS_DOLT_PASSWORD="
+			if source == "credentials" {
+				path = os.Getenv("BEADS_CREDENTIALS_FILE")
+				prefix = "[127.0.0.1:3307]\npassword="
+			}
+			for _, phase := range []string{"before", "after"} {
+				writeServeConfigFile(t, path, prefix+"fixture-"+phase+"\n")
+				if phase == "before" {
+					// Establish the old password through an already watched file.
+					writeServeConfigFile(t, filepath.Join(f.city, "city.toml"), f.toml+"\n# initial credentials\n")
+				}
+				f.sweep(t)
+				got, err := os.ReadFile(f.bd.log + ".rotation")
+				if err != nil || strings.TrimSpace(string(got)) != phase {
+					t.Fatalf("bd missed %s rotation phase (%v)", phase, err)
+				}
+			}
+		})
+	}
+}
+
 func TestExpiredSweepsDoNotRepeatDoltDiscovery(t *testing.T) {
 	for _, scope := range []string{"managed", "rig"} {
 		t.Run(scope, func(t *testing.T) {
 			f := primeExpiredSweep(t, scope == "managed")
 			startup := maps.Clone(f.env)
-			f.drainProbes(t)
-			log := filepath.Join(f.bin, "probes")
-			for _, path := range []string{filepath.Join(f.bin, "ps"), filepath.Join(f.bin, "lsof"), filepath.Join(f.city, ".gc", "scripts", "gc-beads-bd.sh")} {
-				writeServeConfigFile(t, path, "#!/bin/sh\necho \"$0\" >> "+shellquote.Quote(log)+"\nexit 1\n")
-				if err := os.Chmod(path, 0o755); err != nil {
-					t.Fatal(err)
-				}
-			}
+			log := f.recordDiscovery(t)
 			query := workflowServeControlReadyQuery(f.agent)
 			start := len(f.bd.calls(t))
 			full, pack := loadCityConfigCalls.Load(), loadPrematerializedCityConfigCalls.Load()

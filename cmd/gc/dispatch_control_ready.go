@@ -14,8 +14,11 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doltauth"
 	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -470,9 +473,59 @@ type controlReadyCacheEntry struct {
 	caches   []*beads.CachingStore
 	primedAt time.Time
 
-	envMu  sync.Mutex
-	inputs workflowServeConfigEntry
-	env    map[string]string
+	envMu   sync.Mutex
+	inputs  workflowServeConfigEntry
+	env     map[string]string
+	retryAt time.Time
+}
+
+func readyEnvFiles(cityPath, root string) []string {
+	files := []string{managedDoltStatePath(cityPath), providerManagedDoltStatePath(cityPath), providerScopeOwnershipPath(cityPath)}
+	credentials := strings.TrimSpace(os.Getenv("BEADS_CREDENTIALS_FILE"))
+	if credentials == "" {
+		credentials = doltauth.DefaultCredentialsPath()
+	}
+	if credentials != "" {
+		files = append(files, credentials)
+	}
+	scopes := []string{cityPath}
+	if !samePath(cityPath, root) {
+		scopes = append(scopes, root)
+	}
+	for _, scope := range scopes {
+		for _, name := range []string{"config.yaml", "metadata.json", "proxied_server_client_info.json", ".env", "dolt-server.pid", "dolt-server.port"} {
+			files = append(files, filepath.Join(scope, ".beads", name))
+		}
+	}
+	return files
+}
+
+func resolveReadyEnv(cityPath, root string, cfg *config.City) (map[string]string, error) {
+	opts := bdEnvOptions{cityConfig: cfg, recovery: bdRecoveryFromState}
+	if samePath(root, cityPath) {
+		return opts.cityEnv(context.Background(), cityPath)
+	}
+	// rigEnv builds the city projection first, which can probe a managed
+	// server. Reject an interrupted direct rig edit before doing that work.
+	if _, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, root, ""); err != nil {
+		fallback, fallbackErr := contract.AllowsInvalidInheritedCityFallback(fsys.OSFS{}, cityPath, root)
+		if (fallbackErr != nil || !fallback) && !scopeUsesProxiedDoltMode(cityPath, root) &&
+			!scopeBackendIsDoltlite(cityPath, root) && !scopeBackendIsDoltlite(cityPath, cityPath) {
+			return nil, err
+		}
+	}
+	return opts.rigEnv(context.Background(), cityPath, cfg, root)
+}
+
+// An empty direct port is also how the builders report a recoverable managed
+// outage. Socket, proxy and storage bindings legitimately replace a TCP port.
+func readyEnvMissingPort(cityPath, root string, env map[string]string) (bool, error) {
+	if env["GC_DOLT_PORT"] != "" || env["BEADS_DOLT_SERVER_SOCKET"] != "" ||
+		env["BEADS_DOLT_PROXIED_SERVER"] != "" || env["GC_BEADS_BACKEND"] == "doltlite" {
+		return false, nil
+	}
+	bound, err := scopeStoreIsExternallyBound(cityPath, root)
+	return !bound, err
 }
 
 // readyEnv keeps the scope's last good projection for the lifetime of this
@@ -485,45 +538,64 @@ func (e *controlReadyCacheEntry) readyEnv(cityPath, dir string, cfg *config.City
 	defer e.envMu.Unlock()
 	if e.inputs.cfg != cfg {
 		root := resolveStoreScopeRoot(cityPath, dir)
-		scopes := []string{cityPath}
-		if !samePath(cityPath, root) {
-			scopes = append(scopes, root)
-		}
-		files := []string{managedDoltStatePath(cityPath), providerManagedDoltStatePath(cityPath)}
-		for _, scope := range scopes {
-			files = append(files, filepath.Join(scope, ".beads", "config.yaml"),
-				filepath.Join(scope, ".beads", "metadata.json"),
-				filepath.Join(scope, ".beads", "proxied_server_client_info.json"))
-		}
-		e.inputs = workflowServeConfigEntry{cfg: cfg, files: files}
+		e.inputs.cfg, e.inputs.files = cfg, readyEnvFiles(cityPath, root)
+		e.inputs.stamps, e.inputs.trusted = nil, false
+		e.retryAt = time.Time{}
 	}
 	start := workflowServeConfigNow()
-	keep, before := e.inputs.restat(cityPath)
+	// A settled failure can suppress another attempt on identical files.
+	// Only the stamp comparison gets to trust it, never the projection.
+	check := e.inputs
+	if !check.trusted && check.stamps != nil {
+		check.trusted = e.retryAt.IsZero() || start.Before(e.retryAt)
+	}
+	keep, before := check.restat(cityPath)
 	if keep {
 		return e.env
 	}
-	opts := bdEnvOptions{cityConfig: cfg, recovery: bdRecoveryFromState}
+	if check.trusted {
+		// A different stamp gets a fresh retry even during backoff.
+		e.retryAt = time.Time{}
+	}
 	root := resolveStoreScopeRoot(cityPath, dir)
-	var current map[string]string
-	var err error
-	if samePath(root, cityPath) {
-		current, err = opts.cityEnv(context.Background(), cityPath)
-	} else {
-		current, err = opts.rigEnv(context.Background(), cityPath, cfg, root)
+	current, err := resolveReadyEnv(cityPath, root, cfg)
+	var missingPort bool
+	if err == nil {
+		missingPort, err = readyEnvMissingPort(cityPath, root, current)
+	}
+	stamps, statErr := settleServeConfigLoad(e.inputs.files, 0, before, start)
+	e.inputs.stamps, e.inputs.trusted = stamps, false
+	if statErr == nil {
+		e.inputs.lastStatErr = ""
+	} else if msg := statErr.Error(); msg != e.inputs.lastStatErr {
+		e.inputs.lastStatErr = msg
+		workflowTracef("serve scope-env-stat-error dir=%s err=%v", dir, statErr)
 	}
 	if err != nil {
-		// A partial write must neither terminate follow nor be remembered as
-		// a successful refresh. With no good projection, use the startup env.
-		e.inputs.trusted = false
-		workflowTracef("serve scope-env-error dir=%s err=%v", dir, err)
+		e.retryAt = time.Time{}
+		if msg := err.Error(); msg != e.inputs.lastErr {
+			e.inputs.lastErr = msg
+			workflowTracef("serve scope-env-error dir=%s err=%v", dir, err)
+		}
 		return e.env
 	}
-	e.env = current
-	stamps, err := settleServeConfigLoad(e.inputs.files, 0, before, start)
-	if err != nil {
-		workflowTracef("serve scope-env-stat-error dir=%s err=%v", dir, err)
+	e.inputs.lastErr = ""
+	// A published endpoint can recover without a write. Try the next
+	// sweep, then space out probes during a prolonged outage. With no
+	// state file there is no port to probe until a watched input changes.
+	if missingPort {
+		state, provider := before[managedDoltStatePath(cityPath)], before[providerManagedDoltStatePath(cityPath)]
+		switch {
+		case (state == nil || state.info == nil) && (provider == nil || provider.info == nil):
+			e.retryAt = time.Time{}
+		case e.retryAt.IsZero():
+			e.retryAt = start
+		default:
+			e.retryAt = start.Add(30 * time.Second)
+		}
+		return e.env
 	}
-	e.inputs.stamps, e.inputs.trusted = stamps, stamps != nil
+	e.env, e.inputs.trusted, e.retryAt = current, stamps != nil, time.Time{}
 	return e.env
 }
 
