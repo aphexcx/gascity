@@ -84,6 +84,10 @@ func bdProbeBinaryKey(path string, resolveErr error) string {
 	if err != nil {
 		return ""
 	}
+	return bdProbeFileKey(resolved, info)
+}
+
+func bdProbeFileKey(resolved string, info os.FileInfo) string {
 	dev, ino, ok := fsys.DeviceAndInode(info)
 	ctime, hasChangeTime := fsys.ChangeTimeNanos(info)
 	if !ok || !hasChangeTime {

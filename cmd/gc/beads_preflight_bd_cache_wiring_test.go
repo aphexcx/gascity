@@ -88,7 +88,15 @@ func TestProxiedRigRuntimeEnvRefreshesBDPin(t *testing.T) {
 	w := newPreflightWiringCity(t)
 	t.Cleanup(func() { forgetProxiedScopeRuntimeEnv(w.city) })
 	stamp := proxiedScopeRuntimeEnvStamp(w.city, w.rig)
-	rememberProxiedScopeRuntimeEnv(w.city, w.rig, stamp, map[string]string{"BD_BIN": w.ambient})
+	cfg, err := (bdEnvOptions{}).pinConfig(w.city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pin proxiedBDPin
+	if err := pin.resolve(cfg, false, map[string]string{}); err != nil {
+		t.Fatal(err)
+	}
+	pin.remember(w.city, w.rig, stamp, map[string]string{"BD_BIN": w.ambient})
 	env, err := bdRuntimeEnvForRigWithError(w.city, nil, w.rig)
 	if err != nil {
 		t.Fatal(err)

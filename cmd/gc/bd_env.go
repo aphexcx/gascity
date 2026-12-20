@@ -227,8 +227,12 @@ var errWorkspacePathHasNoBd = errors.New("workspace.env PATH is configured but c
 // bd on the configured workspace PATH ("" when that PATH holds none), or ""
 // when nothing pins bd.
 func (s bdSelection) pin() string {
+	return s.pinWithLookup(lookPathForBD)
+}
+
+func (s bdSelection) pinWithLookup(lookup func(string) (string, error)) string {
 	if s.pathConfigured {
-		return bdOnWorkspacePath(s.workspacePath)
+		return bdOnWorkspacePath(s.workspacePath, lookup)
 	}
 	return s.pinned
 }
@@ -277,12 +281,17 @@ func (opts bdEnvOptions) workspaceBdSelection(cityPath string) (bdSelection, err
 // alone and decides it here too, so the bd range checks judge the bd this
 // selection hands to every store command.
 func workspaceBdSelectionFromEnv(workspaceEnv map[string]string) (bdSelection, error) {
-	env := expandEnvMap(workspaceEnv)
+	return selectWorkspaceBD(expandEnvMap(workspaceEnv), os.Getenv("BD_BIN"), lookPathForBD)
+}
+
+var lookPathForBD = exec.LookPath
+
+func selectWorkspaceBD(env map[string]string, ambient string, lookup func(string) (string, error)) (bdSelection, error) {
 	if raw := strings.TrimSpace(env["BD_BIN"]); raw != "" {
 		if !filepath.IsAbs(raw) {
 			return bdSelection{}, fmt.Errorf("workspace.env BD_BIN must be an absolute executable path")
 		}
-		candidate, err := exec.LookPath(raw)
+		candidate, err := lookup(raw)
 		if err != nil {
 			return bdSelection{}, fmt.Errorf("workspace.env BD_BIN %q is not executable: %w", raw, err)
 		}
@@ -300,12 +309,12 @@ func workspaceBdSelectionFromEnv(workspaceEnv map[string]string) (bdSelection, e
 	// first initialization (and for callers that intentionally keep the pin
 	// process-scoped). Once workspace.env has a PATH or BD_BIN, the branches
 	// above remain authoritative.
-	if raw := strings.TrimSpace(os.Getenv("BD_BIN")); raw != "" {
+	if raw := strings.TrimSpace(ambient); raw != "" {
 		if !filepath.IsAbs(raw) {
 			warnIgnoredAmbientBdBin(raw, "not an absolute path")
 			return bdSelection{}, nil
 		}
-		candidate, err := exec.LookPath(raw)
+		candidate, err := lookup(raw)
 		if err != nil {
 			warnIgnoredAmbientBdBin(raw, "not executable")
 			return bdSelection{}, nil
@@ -317,13 +326,13 @@ func workspaceBdSelectionFromEnv(workspaceEnv map[string]string) (bdSelection, e
 
 // bdOnWorkspacePath returns the first executable bd in a configured
 // workspace.env PATH, skipping relative entries, or "" when there is none.
-func bdOnWorkspacePath(pathValue string) string {
+func bdOnWorkspacePath(pathValue string, lookup func(string) (string, error)) string {
 	for _, dir := range filepath.SplitList(pathValue) {
 		dir = strings.TrimSpace(dir)
 		if !filepath.IsAbs(dir) {
 			continue
 		}
-		candidate, err := exec.LookPath(filepath.Join(dir, "bd"))
+		candidate, err := lookup(filepath.Join(dir, "bd"))
 		if err == nil && filepath.IsAbs(candidate) {
 			return candidate
 		}
@@ -2068,12 +2077,12 @@ func bdRuntimeEnvForRigWithErrorRecoveryContext(ctx context.Context, cityPath st
 }
 
 func (opts bdEnvOptions) rigEnv(ctx context.Context, cityPath string, cfg *config.City, rigPath string) (map[string]string, error) {
-	cached, stamp, ok := cachedProxiedScopeRuntimeEnv(cityPath, rigPath)
-	if ok {
-		// A rig inherits the city's executable, including PATH changes.
-		return cached, opts.applyWorkspacePinnedBdBinary(cached, cityPath)
+	var pin proxiedBDPin
+	cached, stamp, err := opts.cachedProxiedScopeRuntimeEnv(cityPath, rigPath, &pin)
+	if cached != nil {
+		return cached, err
 	}
-	env, cityErr := opts.cityEnv(ctx, cityPath)
+	env, cityErr := opts.cityEnvWithPin(ctx, cityPath, &pin)
 	// The city projection carries the shared-server opt-out when the CITY is
 	// proxied. It belongs to the rig only if the rig is proxied too (re-added
 	// below); a direct or external rig keeps bd's own resolution.
@@ -2112,7 +2121,7 @@ func (opts bdEnvOptions) rigEnv(ctx context.Context, cityPath string, cfg *confi
 		if cityErr != nil {
 			return env, cityErr
 		}
-		return rememberProxiedScopeRuntimeEnv(cityPath, rigPath, stamp, env), nil
+		return pin.remember(cityPath, rigPath, stamp, env), nil
 	}
 	if err := opts.applyResolvedRigDoltEnv(ctx, env, cityPath, rigPath, explicitRig); err != nil {
 		clearProjectedDoltEnv(env)
@@ -2222,14 +2231,21 @@ func bdRuntimeEnvWithErrorRecoveryContext(ctx context.Context, cityPath string, 
 }
 
 func (opts bdEnvOptions) cityEnv(ctx context.Context, cityPath string) (map[string]string, error) {
-	cached, stamp, ok := cachedProxiedScopeRuntimeEnv(cityPath, cityPath)
-	if ok {
-		// Installing bd earlier on the workspace PATH leaves every file in
-		// the projection stamp unchanged. Refresh the pin on our private copy.
-		return cached, opts.applyWorkspacePinnedBdBinary(cached, cityPath)
+	return opts.cityEnvWithPin(ctx, cityPath, &proxiedBDPin{})
+}
+
+// A rig inherits the city's selection and the same pre-lookup file stamps.
+func (opts bdEnvOptions) cityEnvWithPin(ctx context.Context, cityPath string, pin *proxiedBDPin) (map[string]string, error) {
+	cached, stamp, err := opts.cachedProxiedScopeRuntimeEnv(cityPath, cityPath, pin)
+	if cached != nil {
+		return cached, err
 	}
 	env := cityRuntimeEnvMapForCity(cityPath)
-	if err := opts.applyWorkspacePinnedBdBinary(env, cityPath); err != nil {
+	cfg, err := opts.pinConfig(cityPath)
+	if err != nil {
+		return env, err
+	}
+	if err := pin.resolve(cfg, opts.cityConfig != nil, env); err != nil {
 		return env, err
 	}
 	pinBdStoreRoot(env, cityPath)
@@ -2296,7 +2312,7 @@ func (opts bdEnvOptions) cityEnv(ctx context.Context, cityPath string) (map[stri
 		if err := applyGCOwnedScopeSharedServerOptOut(env, cityPath, cityPath); err != nil {
 			return env, err
 		}
-		return rememberProxiedScopeRuntimeEnv(cityPath, cityPath, stamp, env), nil
+		return pin.remember(cityPath, cityPath, stamp, env), nil
 	}
 	if bound, err := opts.applyCityStorageBindingEnv(env, cityPath); err != nil {
 		clearProjectedDoltEnv(env)

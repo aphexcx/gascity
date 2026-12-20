@@ -4,8 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // proxiedEnvTestCity builds a ready proxied city whose exec provider records
@@ -237,5 +239,162 @@ func TestFinalizeCanonicalBdScopeInitDropsTheProjectionCache(t *testing.T) {
 	}
 	if _, cached := proxiedScopeRuntimeEnvCache.Load(proxiedScopeRuntimeEnvCacheKey(cityPath, cityPath)); cached {
 		t.Error("the city kept a projection cached across a canonical init")
+	}
+}
+
+// Seed a projection for eviction tests.
+func rememberProxiedScopeRuntimeEnv(cityPath, scopeRoot, stamp string, env map[string]string) {
+	(&proxiedBDPin{}).remember(cityPath, scopeRoot, stamp, env)
+}
+
+// A projection hit must reuse both the config and the executable search.
+// Changes to the executable can happen without a rewrite of city.toml.
+func TestProxiedRuntimeEnvMemoizesBDSelection(t *testing.T) {
+	for _, scope := range []string{"city", "rig"} {
+		for _, source := range []string{"none", "workspace", "ambient", "path"} {
+			t.Run(scope+"/"+source, func(t *testing.T) {
+				city, _ := proxiedEnvTestCity(t)
+				t.Cleanup(func() { forgetProxiedScopeRuntimeEnv(city) })
+				get := func() (map[string]string, error) { return bdRuntimeEnvWithError(city) }
+				if scope == "rig" {
+					rig := filepath.Join(city, "rigs", "r1")
+					writeScopeBeadsMetadata(t, rig, `{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_database":"r1"}`)
+					get = func() (map[string]string, error) { return bdRuntimeEnvForRigWithError(city, nil, rig) }
+				}
+
+				first, second, last := t.TempDir(), t.TempDir(), t.TempDir()
+				early, bin := filepath.Join(first, "bd"), filepath.Join(last, "bd")
+				at := time.Unix(1700000000, 0)
+				writeFakeBD(t, bin, "one", at)
+				setAmbient := func(value string) { t.Setenv("BD_BIN", value) }
+				setAmbient("")
+				want := bin
+				switch source {
+				case "none":
+					want = ""
+				case "ambient":
+					setAmbient(bin)
+				case "workspace", "path":
+					line := "BD_BIN = " + strconv.Quote(bin)
+					if source == "path" {
+						line = "PATH = " + strconv.Quote(strings.Join([]string{first, second, last}, string(os.PathListSeparator)))
+					}
+					file := filepath.Join(city, "city.toml")
+					data, err := os.ReadFile(file)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(file, append(data, "\n[workspace.env]\n"+line+"\n"...), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				check := func(t *testing.T, want string) {
+					t.Helper()
+					env, err := get()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got, ok := env["BD_BIN"]; !ok || got != want {
+						t.Fatalf("BD_BIN = %q (present %t), want %q", got, ok, want)
+					}
+				}
+				lookup, searches := lookPathForBD, 0
+				lookPathForBD = func(path string) (string, error) {
+					searches++
+					return lookup(path)
+				}
+				t.Cleanup(func() { lookPathForBD = lookup })
+				check(t, want)
+				t.Run("warm", func(t *testing.T) {
+					builds, loads := proxiedScopeRuntimeEnvBuilds.Load(), loadPrematerializedCityConfigCalls.Load()
+					searches = 0
+					for range 100 {
+						check(t, want)
+					}
+					built := proxiedScopeRuntimeEnvBuilds.Load() - builds
+					loaded := loadPrematerializedCityConfigCalls.Load() - loads
+					if built != 0 || loaded != 0 || searches != 0 {
+						t.Errorf("100 hits: %d builds, %d config loads, %d searches, want all zero", built, loaded, searches)
+					}
+				})
+
+				switch source {
+				case "workspace":
+					t.Run("chmod", func(t *testing.T) {
+						if err := os.Chmod(bin, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := get(); err == nil || !strings.Contains(err.Error(), "not executable") {
+							t.Fatalf("non-executable workspace pin: %v", err)
+						}
+						if err := os.Chmod(bin, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						check(t, bin)
+					})
+					t.Run("removed", func(t *testing.T) {
+						if err := os.Remove(bin); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := get(); err == nil || !strings.Contains(err.Error(), "not executable") {
+							t.Fatalf("missing workspace pin: %v", err)
+						}
+					})
+				case "ambient":
+					t.Run("removed", func(t *testing.T) {
+						if err := os.Remove(bin); err != nil {
+							t.Fatal(err)
+						}
+						check(t, "")
+					})
+					t.Run("changed", func(t *testing.T) {
+						writeFakeBD(t, early, "two", at)
+						setAmbient(early)
+						check(t, early)
+					})
+				case "path":
+					t.Run("installed-and-removed", func(t *testing.T) {
+						writeFakeBD(t, early, "two", at)
+						check(t, early)
+						if err := os.Remove(early); err != nil {
+							t.Fatal(err)
+						}
+						check(t, bin)
+					})
+					t.Run("in-place", func(t *testing.T) {
+						searches = 0
+						writeFakeBD(t, bin, "two", at)
+						check(t, bin)
+						if searches == 0 {
+							t.Error("same-size, same-mtime rewrite did not refresh selection")
+						}
+					})
+					t.Run("chmod", func(t *testing.T) {
+						if err := os.WriteFile(early, []byte("new"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						check(t, bin)
+						if err := os.Chmod(early, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						check(t, early)
+						if err := os.Remove(early); err != nil {
+							t.Fatal(err)
+						}
+						check(t, bin)
+					})
+					t.Run("dangling-link", func(t *testing.T) {
+						target := filepath.Join(t.TempDir(), "target")
+						if err := os.Symlink(target, early); err != nil {
+							t.Fatal(err)
+						}
+						check(t, bin)
+						writeFakeBD(t, target, "new", at)
+						check(t, early)
+					})
+				}
+			})
+		}
 	}
 }
