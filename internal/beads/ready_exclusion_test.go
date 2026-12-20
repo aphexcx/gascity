@@ -1,6 +1,7 @@
 package beads_test
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -52,12 +53,67 @@ func TestExplainReadyExclusion(t *testing.T) {
 			wantHolder:    "w-2",
 		},
 		{
-			name: "waits-for blocks like blocks",
+			// bd opens a waits-for gate through the spawner's children, not the
+			// target's own status, and offers this row (the bd-gate-open
+			// fixture); target-not-closed proves nothing for it.
+			name: "a waits-for edge onto an open target is not named",
 			beads: []beads.Bead{
 				{ID: "w-1", Status: "open", Type: "task"},
 				{ID: "w-2", Status: "in_progress", Type: "task"},
 			},
-			deps:          []beads.Dep{{IssueID: "w-1", DependsOnID: "w-2", Type: "waits-for"}},
+			deps:    []beads.Dep{{IssueID: "w-1", DependsOnID: "w-2", Type: "waits-for"}},
+			subject: "w-1",
+		},
+		{
+			name: "a conditional-blocks edge onto an open target is not named",
+			beads: []beads.Bead{
+				{ID: "w-1", Status: "open", Type: "task"},
+				{ID: "w-2", Status: "open", Type: "task"},
+			},
+			deps:    []beads.Dep{{IssueID: "w-1", DependsOnID: "w-2", Type: "conditional-blocks"}},
+			subject: "w-1",
+		},
+		{
+			name: "a parent held only by a waits-for gate holds nothing",
+			beads: []beads.Bead{
+				{ID: "w-1", Status: "open", Type: "task"},
+				{ID: "w-p", Status: "open", Type: "molecule"},
+				{ID: "w-s", Status: "open", Type: "task"},
+			},
+			deps: []beads.Dep{
+				{IssueID: "w-1", DependsOnID: "w-p", Type: "parent-child"},
+				{IssueID: "w-p", DependsOnID: "w-s", Type: "waits-for"},
+			},
+			subject: "w-1",
+		},
+		{
+			name: "the store's own is_blocked=false is trusted",
+			beads: []beads.Bead{
+				{ID: "w-1", Status: "open", Type: "task", IsBlocked: boolPtr(false)},
+				{ID: "w-2", Status: "open", Type: "task"},
+			},
+			deps:    []beads.Dep{{IssueID: "w-1", DependsOnID: "w-2", Type: "blocks"}},
+			subject: "w-1",
+		},
+		{
+			name: "a parent the store reads as not blocked holds nothing",
+			beads: []beads.Bead{
+				{ID: "w-1", Status: "open", Type: "task"},
+				{ID: "w-p", Status: "open", Type: "epic", IsBlocked: boolPtr(false)},
+				{ID: "w-g", Status: "open", Type: "gate"},
+			},
+			deps: []beads.Dep{
+				{IssueID: "w-1", DependsOnID: "w-p", Type: "parent-child"},
+				{IssueID: "w-p", DependsOnID: "w-g", Type: "blocks"},
+			},
+			subject: "w-1",
+		},
+		{
+			name: "inline dependencies on the bead are read",
+			beads: []beads.Bead{
+				{ID: "w-1", Status: "open", Type: "task", Dependencies: []beads.Dep{{IssueID: "w-1", DependsOnID: "w-2", Type: "blocks"}}},
+				{ID: "w-2", Status: "open", Type: "task"},
+			},
 			subject:       "w-1",
 			wantExcluded:  true,
 			wantKind:      beads.ReadyExclusionBlocked,
@@ -216,6 +272,38 @@ func TestExplainReadyExclusion(t *testing.T) {
 				t.Errorf("Holder = %q, want %q", got.Holder.ID, tc.wantHolder)
 			}
 		})
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// relationlessStore answers DepList the way the bd Postgres backend does: the
+// relation read is not implemented, while bd show still carries each bead's
+// edges inline.
+type relationlessStore struct {
+	*beads.MemStore
+}
+
+func (relationlessStore) DepList(string, string) ([]beads.Dep, error) {
+	return nil, errors.New(`bd dep list: operation "IssueRelations" not supported by the postgres backend`)
+}
+
+func TestExplainReadyExclusionWithoutTheRelationRead(t *testing.T) {
+	store := relationlessStore{beads.NewMemStoreFrom(100, []beads.Bead{
+		{ID: "w-free", Status: "open", Type: "task"},
+		{ID: "w-held", Status: "open", Type: "task", Dependencies: []beads.Dep{{IssueID: "w-held", DependsOnID: "w-p", Type: "parent-child"}}},
+		{ID: "w-p", Status: "open", Type: "epic", Dependencies: []beads.Dep{{IssueID: "w-p", DependsOnID: "w-g", Type: "blocks"}}},
+		{ID: "w-g", Status: "open", Type: "gate"},
+	}, nil)}
+
+	free, _ := store.Get("w-free")
+	if got, excluded, err := beads.ExplainReadyExclusion(store, free); err != nil || excluded {
+		t.Fatalf("w-free = (%+v, %v, %v), want ready with no error: an unsupported relation read is no evidence", got.Kind, excluded, err)
+	}
+	held, _ := store.Get("w-held")
+	got, excluded, err := beads.ExplainReadyExclusion(store, held)
+	if err != nil || !excluded || got.BlockedBy.ID != "w-p" || got.Holder.ID != "w-g" {
+		t.Fatalf("w-held = (kind %q, by %q, holder %q, %v, %v), want blocked by w-p held by w-g from the inline edges", got.Kind, got.BlockedBy.ID, got.Holder.ID, excluded, err)
 	}
 }
 

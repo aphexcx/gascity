@@ -48,16 +48,30 @@ type ReadyExclusionReader interface {
 const readyExclusionMaxDepth = 32
 
 // ExplainReadyExclusion reports why the default Ready query leaves an open bead
-// out, naming the cause when it can. It reads the bead's dependencies through
-// the store and follows the parent chain the way bd's is_blocked closure does:
-// a bead is held by an unsatisfied blocks / waits-for / conditional-blocks
-// dependency of its own (DependencySatisfied over ReadinessWorkOutcome), or by
-// a parent that is itself held. Only open beads are explained; a claimed or
-// closed bead reports not excluded.
+// out, naming the cause when it can. A bead is held by a plain `blocks` edge of
+// its own whose target does not satisfy it (DependencySatisfied over
+// ReadinessWorkOutcome), or by a parent that is itself held: bd's is_blocked
+// closure carries blocked-ness down parent-child edges. Only open beads are
+// explained; a claimed or closed bead reports not excluded.
 //
-// The explanation names only what it can show: a dependency whose target the
-// store cannot find is not reported as a blocker, so a cross-store edge never
-// produces a false exclusion.
+// The explanation names only what it can prove, so a claimable bead is never
+// reported excluded:
+//   - Only a plain `blocks` edge is judged by its target's status. A
+//     `waits-for` gate opens through the spawner's children and a
+//     `conditional-blocks` edge through its own rule, so a target that is not
+//     closed proves nothing for them (beadHasUnmetPlainBlocksDep in cmd/gc
+//     settles demand on the same narrowing).
+//   - A bead the store itself reads as not blocked (IsBlocked false, bd's
+//     projection) is not held, whatever its edges say.
+//   - A dependency whose target the store cannot find is not a blocker, so a
+//     cross-store edge never produces a false exclusion.
+//   - Edges come from the bead's inline Dependencies when the store carried
+//     them, and otherwise from DepList; a store that does not implement the
+//     relation read at all (the bd Postgres backend) gives no evidence.
+//
+// A file or in-memory store's own Ready does not carry blocking down
+// parent-child edges, so on such a store a child of a held parent is reported
+// excluded although that store's Ready offers it.
 func ExplainReadyExclusion(store ReadyExclusionReader, b Bead) (ReadyExclusion, bool, error) {
 	if b.Status != "open" {
 		return ReadyExclusion{}, false, nil
@@ -87,15 +101,18 @@ func (w readyExclusionWalk) heldBy(b Bead, depth int) (Bead, Bead, bool, error) 
 		return Bead{}, Bead{}, false, nil
 	}
 	w.visited[b.ID] = true
+	if b.IsBlocked != nil && !*b.IsBlocked {
+		return Bead{}, Bead{}, false, nil
+	}
 
-	deps, err := w.store.DepList(b.ID, "down")
+	deps, err := w.dependencies(b)
 	if err != nil {
-		return Bead{}, Bead{}, false, fmt.Errorf("listing dependencies of %s: %w", b.ID, err)
+		return Bead{}, Bead{}, false, err
 	}
 	sort.SliceStable(deps, func(i, j int) bool { return deps[i].DependsOnID < deps[j].DependsOnID })
 
 	for _, dep := range deps {
-		if !IsReadyBlockingDependencyType(dep.Type) {
+		if dep.Type != "blocks" {
 			continue
 		}
 		target, found, err := w.get(dep.DependsOnID)
@@ -124,6 +141,29 @@ func (w readyExclusionWalk) heldBy(b Bead, depth int) (Bead, Bead, bool, error) 
 		}
 	}
 	return Bead{}, Bead{}, false, nil
+}
+
+// dependencies returns b's own outgoing edges: the inline Dependencies the
+// store carried on the read when present, otherwise the relation read. A store
+// that does not implement the relation read gives no edges, not an error.
+func (w readyExclusionWalk) dependencies(b Bead) ([]Dep, error) {
+	if len(b.Dependencies) > 0 {
+		own := make([]Dep, 0, len(b.Dependencies))
+		for _, dep := range b.Dependencies {
+			if dep.IssueID == "" || dep.IssueID == b.ID {
+				own = append(own, dep)
+			}
+		}
+		return own, nil
+	}
+	deps, err := w.store.DepList(b.ID, "down")
+	if err != nil {
+		if isBdOperationUnsupported(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("listing dependencies of %s: %w", b.ID, err)
+	}
+	return deps, nil
 }
 
 func (w readyExclusionWalk) get(id string) (Bead, bool, error) {

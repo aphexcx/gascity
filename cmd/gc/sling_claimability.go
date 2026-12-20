@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -52,6 +53,15 @@ func slingNotClaimableLine(opts slingOpts, deps slingDeps, result sling.SlingRes
 	return "", false
 }
 
+// stampNotClaimableDispatch writes the gc.dispatch_at / gc.dispatch_by stamp
+// that [dispatch] confirm = "on" records after every route, for a NOT
+// CLAIMABLE route whose claim wait is skipped: it is still a dispatch.
+func stampNotClaimableDispatch(deps slingDeps, result sling.SlingResult, pre slingConfirmPreState) {
+	if pre.active {
+		stampDispatchMetadata(deps.Store, strings.TrimSpace(result.BeadID), time.Now().UTC())
+	}
+}
+
 // slingRoutedTheTicket reports whether this sling routed the ticket named by
 // result.BeadID itself, the only shape whose claimability is the ticket's.
 func slingRoutedTheTicket(opts slingOpts, result sling.SlingResult) bool {
@@ -74,14 +84,16 @@ func formatSlingNotClaimable(id string, exclusion beads.ReadyExclusion) string {
 		return fmt.Sprintf("NOT CLAIMABLE: %s is open but its %s is %s from an earlier round; re-sling with --reassign to clear it",
 			id, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeShipped)
 	default:
-		return fmt.Sprintf("NOT CLAIMABLE: %s is blocked by %s (%s)", id, exclusion.BlockedBy.ID, describeSlingHolder(exclusion.Holder))
+		return fmt.Sprintf("NOT CLAIMABLE: %s is blocked by %s (%s)", id, exclusion.BlockedBy.ID,
+			describeSlingHolder(exclusion.Holder, exclusion.Holder.ID != exclusion.BlockedBy.ID))
 	}
 }
 
-// describeSlingHolder names the bead that holds a blocked ticket by its state,
-// type and id, e.g. "open gate wk-gate" or "closed task wk-1 with
-// gc.work_outcome blocked".
-func describeSlingHolder(holder beads.Bead) string {
+// describeSlingHolder names the bead that holds a blocked ticket by its state
+// and type, and by its id when it is not the blocker already named: "open
+// gate wk-gate" for a parent's gate, "open task" for a direct blocker, "closed
+// task with gc.work_outcome blocked" for a closed one that failed.
+func describeSlingHolder(holder beads.Bead, withID bool) string {
 	parts := make([]string, 0, 3)
 	if status := strings.TrimSpace(holder.Status); status != "" {
 		parts = append(parts, status)
@@ -89,7 +101,9 @@ func describeSlingHolder(holder beads.Bead) string {
 	if typ := strings.TrimSpace(holder.Type); typ != "" {
 		parts = append(parts, typ)
 	}
-	parts = append(parts, holder.ID)
+	if withID || len(parts) == 0 {
+		parts = append(parts, holder.ID)
+	}
 	desc := strings.Join(parts, " ")
 	if holder.Status == "closed" {
 		if outcome := beads.ReadinessWorkOutcome(holder.Metadata); outcome != "" {

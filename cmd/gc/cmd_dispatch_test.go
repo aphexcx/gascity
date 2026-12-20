@@ -537,11 +537,15 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 		deps.Events = rec
 		deps.Store = store
 
+		// The NOT CLAIMABLE line and its exit code do not depend on the
+		// [dispatch] confirm switch: a blocked ticket is routed and named,
+		// never left at a bare "Slung". The switch-off contract below (no
+		// claim field, no wake request, no dispatch stamp) still holds.
 		code := doSling(testOpts(a, "t-201"), deps, store, stdout, stderr)
-		if code != 0 {
-			t.Fatalf("switch-off blocked doSling exit = %d, want 0; stderr=%q", code, stderr.String())
+		if code != slingExitNotClaimable {
+			t.Fatalf("switch-off blocked doSling exit = %d, want %d; stderr=%q", code, slingExitNotClaimable, stderr.String())
 		}
-		if got, want := stdout.String(), "Auto-convoy gc-1\nSlung t-201 → worker\n"; got != want {
+		if got, want := stdout.String(), "Auto-convoy gc-1\nSlung t-201 → worker\nNOT CLAIMABLE: t-201 is blocked by t-blk (open task)\n"; got != want {
 			t.Fatalf("switch-off blocked doSling stdout = %q, want %q", got, want)
 		}
 

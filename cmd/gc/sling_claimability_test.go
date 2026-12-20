@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -54,7 +55,7 @@ func TestSlingNotClaimableNamesCauseAndExits4(t *testing.T) {
 		},
 		{
 			bead:     "wk-held",
-			wantLine: "NOT CLAIMABLE: wk-held is blocked by wk-holder (open task wk-holder)",
+			wantLine: "NOT CLAIMABLE: wk-held is blocked by wk-holder (open task)",
 		},
 	}
 	for targetName, target := range slingClaimabilityTargets() {
@@ -233,4 +234,93 @@ func TestSlingCommandPathNotClaimable(t *testing.T) {
 			t.Fatalf("payload does not validate against the sling result schema: %v", err)
 		}
 	})
+}
+
+// relationlessSlingStore answers DepList the way the bd Postgres backend does
+// while bd show still carries each bead's edges inline.
+type relationlessSlingStore struct {
+	*beads.MemStore
+}
+
+func (relationlessSlingStore) DepList(string, string) ([]beads.Dep, error) {
+	return nil, errors.New(`bd dep list: operation "IssueRelations" not supported by the postgres backend`)
+}
+
+// A plain route on such a store already stops at sling's dependency-cycle check
+// (it lists edges too); --force skips that check, so this is the route that
+// reaches the claimability read there.
+func TestSlingClaimabilityWithoutTheRelationRead(t *testing.T) {
+	newStore := func() beads.Store {
+		return relationlessSlingStore{beads.NewMemStoreFrom(100, []beads.Bead{
+			{ID: "wk-free", Title: "ready work", Type: "task", Status: "open"},
+			{
+				ID: "wk-child", Title: "child work", Type: "task", Status: "open",
+				Dependencies: []beads.Dep{{IssueID: "wk-child", DependsOnID: "wk-parent", Type: "parent-child"}},
+			},
+			{
+				ID: "wk-parent", Title: "parent", Type: "epic", Status: "open",
+				Dependencies: []beads.Dep{{IssueID: "wk-parent", DependsOnID: "wk-gate", Type: "blocks"}},
+			},
+			{ID: "wk-gate", Title: "gate", Type: "gate", Status: "open"},
+		}, nil)}
+	}
+	target := config.Agent{Name: "polecat", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(3)}
+
+	t.Run("claimable prints today's output and nothing on stderr", func(t *testing.T) {
+		cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+		deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+		deps.Store = newStore()
+		opts := testOpts(target, "wk-free")
+		opts.NoConvoy = true
+		opts.Force = true
+
+		code := doSlingBatchWithJSON(opts, deps, deps.Store, false, stdout, stdout, stderr)
+
+		if code != 0 || stdout.String() != "Slung wk-free → polecat\n" || stderr.Len() != 0 {
+			t.Fatalf("exit=%d stdout=%q stderr=%q; want 0, today's line, empty stderr", code, stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("a held ticket is named from its inline edges", func(t *testing.T) {
+		cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+		deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+		deps.Store = newStore()
+		opts := testOpts(target, "wk-child")
+		opts.NoConvoy = true
+		opts.Force = true
+
+		code := doSlingBatchWithJSON(opts, deps, deps.Store, false, stdout, stdout, stderr)
+
+		want := "Slung wk-child → polecat\nNOT CLAIMABLE: wk-child is blocked by wk-parent (open gate wk-gate)\n"
+		if code != slingExitNotClaimable || stdout.String() != want {
+			t.Fatalf("exit=%d stdout=%q stderr=%q; want %d and %q", code, stdout.String(), stderr.String(), slingExitNotClaimable, want)
+		}
+	})
+}
+
+// Under [dispatch] confirm = "on" a NOT CLAIMABLE route skips the claim wait,
+// but it is still a dispatch: it keeps its gc.dispatch_at / gc.dispatch_by.
+func TestSlingNotClaimableUnderConfirmStampsDispatch(t *testing.T) {
+	cfg := slingConfirmTestConfig("50ms")
+	store := slingClaimabilityStore(cfg)
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+	target := cfg.Agents[0]
+	opts := testOpts(target, "wk-child")
+	opts.NoConvoy = true
+
+	code := doSlingBatchWithJSON(opts, deps, store, false, stdout, stdout, stderr)
+
+	if code != slingExitNotClaimable {
+		t.Fatalf("exit = %d, want %d; stdout=%q stderr=%q", code, slingExitNotClaimable, stdout.String(), stderr.String())
+	}
+	if want := "NOT CLAIMABLE: wk-child is blocked by wk-parent (open gate wk-gate)\n"; stdout.String() != want {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+	}
+	b, err := store.Get("wk-child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Metadata[dispatchAtMetadataKey] == "" || b.Metadata[dispatchByMetadataKey] == "" {
+		t.Fatalf("dispatch stamp = (%q, %q), want both set", b.Metadata[dispatchAtMetadataKey], b.Metadata[dispatchByMetadataKey])
+	}
 }

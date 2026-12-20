@@ -1044,6 +1044,7 @@ func doSling(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, stderr
 		doSlingNudge(result.NudgeAgent, deps.CityName, deps.CityPath, deps.Cfg, deps.SP, deps.Store, stdout, stderr)
 	}
 	if line, notClaimable := slingNotClaimableLine(opts, deps, result, stderr); notClaimable {
+		stampNotClaimableDispatch(deps, result, confirmPre)
 		fmt.Fprintln(stdout, line) //nolint:errcheck // best-effort stdout
 		return slingExitNotClaimable
 	}
@@ -1145,7 +1146,9 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 	// A ticket the ready query leaves out is never claimed, so waiting for a
 	// claim would only delay the one line that says why.
 	notClaimableLine, notClaimable := slingNotClaimableLine(opts, deps, result, stderr)
-	if !notClaimable {
+	if notClaimable {
+		stampNotClaimableDispatch(deps, result, confirmPre)
+	} else {
 		if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, jsonOutput, dashboardURL, humanStdout, jsonStdout, stderr); handled {
 			return code
 		}

@@ -64,6 +64,17 @@ func TestClearReopenedWorkRecords(t *testing.T) {
 			nowStatus: "open",
 		},
 		{
+			// bd can reopen some ids of a batch and still exit non-zero; each
+			// bead that did reopen loses its old outcome, and bd's code stands.
+			name:      "a partly failed batch still clears the bead that reopened",
+			args:      []string{"reopen", "wk-again"},
+			code:      1,
+			prior:     beads.Bead{ID: "wk-again", Status: "closed", Metadata: reopenTestShipped()},
+			nowStatus: "open",
+			wantCode:  1,
+			wantClear: true,
+		},
+		{
 			name:      "a failed reopen writes nothing",
 			args:      []string{"reopen", "wk-again"},
 			code:      1,
@@ -265,5 +276,29 @@ echo "bd:$*"
 				}
 			}
 		})
+	}
+}
+
+type unreadableAfterWriteStore struct {
+	beads.Store
+}
+
+func (unreadableAfterWriteStore) Get(string) (beads.Bead, error) {
+	return beads.Bead{}, errors.New("store went away")
+}
+
+// When bd itself failed and the bead cannot be re-read, its state is unknown:
+// nothing is written and nothing beyond bd's own error is reported.
+func TestClearReopenedWorkRecordsKeepsRecordWhenBdFailedAndStateUnknown(t *testing.T) {
+	mem := beads.NewMemStoreFrom(10, []beads.Bead{{ID: "wk-again", Status: "closed", Metadata: reopenTestShipped()}}, nil)
+	var stderr bytes.Buffer
+	code := clearReopenedWorkRecords(1, []string{"reopen", "wk-again"}, unreadableAfterWriteStore{mem},
+		map[string]beads.Bead{"wk-again": {ID: "wk-again", Status: "closed", Metadata: reopenTestShipped()}}, &stderr)
+	if code != 1 || stderr.Len() != 0 {
+		t.Fatalf("code=%d stderr=%q; want bd's 1 and nothing added", code, stderr.String())
+	}
+	b, _ := mem.Get("wk-again")
+	if b.Metadata[beadmeta.WorkOutcomeMetadataKey] != beadmeta.WorkOutcomeShipped {
+		t.Fatalf("record = %v, want kept", b.Metadata)
 	}
 }
