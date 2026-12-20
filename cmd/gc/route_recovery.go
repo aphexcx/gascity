@@ -231,7 +231,8 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 	completions := cr.completionsLaneOf()
 	orphans := cr.detachedOrphanLaneOf()
 	// The loops read and write the city's stores, so a city stop waits for them
-	// (stopTickDeltaLanes) before the city's bead provider is stopped.
+	// (shutdown(), before it closes the storage binding) before the city's bead
+	// provider is stopped.
 	laneCtx, ok := cr.tickDeltaLanes.begin(ctx)
 	if !ok {
 		return

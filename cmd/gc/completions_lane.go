@@ -365,8 +365,9 @@ func (cr *CityRuntime) runCompletionsSweepLoop(ctx context.Context, lane *comple
 // being counted as done after its first one.
 //
 // The chunk stops between roots once ctx ends: a city stop waits for this
-// goroutine (stopTickDeltaLanes) before it stops the city's bead provider, so
-// that wait is one root's store calls, not the rest of a chunk.
+// goroutine (shutdown(), before it closes the storage binding) before it stops
+// the city's bead provider, so that wait is one root's store calls, not the
+// rest of a chunk.
 func (cr *CityRuntime) runCompletionsSweepChunk(ctx context.Context, backstop *executionevent.CompletionBackstop, lane *completionsLane, reason string) executionevent.CompletionBackstopResult {
 	if cr.cs == nil {
 		return executionevent.CompletionBackstopResult{SweepComplete: true}

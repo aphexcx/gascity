@@ -162,7 +162,8 @@ type CityRuntime struct {
 	detachedOrphanOnce sync.Once
 
 	// tickDeltaLanes is the lifecycle of the three lanes' background loops
-	// (tick_delta_lanes_lifecycle.go): run() and shutdown() wait for them.
+	// (tick_delta_lanes_lifecycle.go): run() cancels them, shutdown() waits
+	// for them.
 	tickDeltaLanes tickDeltaLanesRun
 
 	// orderTrackingRetention is the closed order-tracking retention lane: the
@@ -743,8 +744,12 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	cr.startTickDeltaLanes(ctx, cr.routeRecoveryEventProvider())
 	// The lanes read and write the city's stores; run() returns only after their
 	// loops have, so the supervisor stops the city's bead provider behind them.
-	// Deferred after shutdown(), so it runs before it.
-	defer cr.stopTickDeltaLanes()
+	// Deferred after shutdown(), so it runs before it, and it only cancels them:
+	// shutdown() waits for the loops just before it closes the storage binding,
+	// so its session stop runs beside a lane's store call in flight instead of
+	// behind it, where the supervisor's shutdown budget would run out and the
+	// sessions would be killed without their interrupt.
+	defer cr.cancelTickDeltaLanes()
 	// This is the lane's startup backstop, and it is the LAST full scan on the
 	// critical path: from here the tick sees only the event-fed delta pass, and
 	// the authoritative scan runs on cadence in the background lane.
@@ -4468,9 +4473,11 @@ func (cr *CityRuntime) shutdown() {
 		// cancels it here and waits for it only just before that close, so the
 		// session stops are not held up by the lane's store call in flight.
 		retentionLaneDone := cr.cancelOrderTrackingRetentionLane()
-		// The delta lanes' loops read and write the same stores, and run()
-		// stops them before calling shutdown() just the same; a forced stop
-		// cancels them here and waits for them beside the retention lane.
+		// The delta lanes' loops read and write the same stores. run() only
+		// cancels them before calling shutdown(), and a forced stop cancels
+		// them here; either way this is where they are waited for, beside the
+		// retention lane, so the session stops below are not held up by these
+		// lanes' store calls in flight.
 		deltaLanesDone := cr.tickDeltaLanes.cancelLanes()
 		// The storage binding's engine is opened once per process and closed
 		// once, at the very end of this one — deferred first so it runs last.

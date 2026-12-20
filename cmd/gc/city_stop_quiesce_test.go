@@ -406,6 +406,88 @@ func (c closeSignal) Close() error {
 	return nil
 }
 
+// sessionStopWitness is the city's runtime provider, watched for shutdown()'s
+// session stop: shutdown() drains the order dispatchers and then lists the
+// sessions it stops, so the first ListRunning after the drain is that stop.
+type sessionStopWitness struct {
+	runtime.Provider
+
+	drained atomic.Bool
+	reached chan struct{}
+	once    sync.Once
+}
+
+func (w *sessionStopWitness) ListRunning(prefix string) ([]string, error) {
+	if w.drained.Load() {
+		w.once.Do(func() { close(w.reached) })
+	}
+	return w.Provider.ListRunning(prefix)
+}
+
+// TestCityStopStopsSessionsWhileALaneReadIsInFlight is the stop's other half:
+// run() must not hold shutdown()'s session stop behind a lane's store call.
+// The supervisor waits the city's shutdown budget for run() (five seconds when
+// unset) and then forces the stop, and a forced stop kills the sessions
+// without their interrupt, while one completions pass can read the journal for
+// over a minute on a large city. So with the sweep's read held, the session
+// stop is reached at once, and run() still returns only after the read is
+// released and the lanes' loops have returned: shutdown() waits for them
+// before it closes the storage binding.
+func TestCityStopStopsSessionsWhileALaneReadIsInFlight(t *testing.T) {
+	const roots = 4
+	backing, journal := seedStopSweepCorpus(t, roots)
+	store := newStopSweepStore(backing, roots)
+	cr := newStopSweepCity(t, store, journal)
+	witness := &sessionStopWitness{Provider: cr.sp, reached: make(chan struct{})}
+	cr.sp = witness
+	cr.od = &recordingOrderDispatcher{onDrain: func() { witness.drained.Store(true) }}
+	closed := make(chan struct{})
+	cr.storageRoutes = &storageRoutes{closers: []io.Closer{closeSignal(closed)}}
+	gate := store.holdFirstStepRead()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		cr.run(ctx)
+	}()
+	waitFor(t, store.entered, stopSweepWait, "the completions sweep holding its first root's step read")
+
+	cancel()
+	select {
+	case <-witness.reached:
+	case <-ran:
+		close(gate)
+		t.Fatal("run() returned while the completions sweep still held a read of the city's store")
+	case <-time.After(stopSweepWait):
+		close(gate)
+		waitFor(t, ran, stopSweepWait, "run() returning once the sweep's read was released")
+		t.Fatalf("shutdown()'s session stop was not reached within %s of the stop while the completions sweep held a read "+
+			"of the city's store: run() waited for the lanes before its deferred shutdown(), so a supervisor past the "+
+			"city's shutdown budget forces the stop and kills the sessions without their interrupt", stopSweepWait)
+	}
+	select {
+	case <-ran:
+		close(gate)
+		t.Fatal("run() returned while the completions sweep still held a read of the city's store")
+	case <-closed:
+		close(gate)
+		t.Fatal("shutdown() closed the city's storage binding while the completions sweep still held a read of the city's store")
+	case <-time.After(stopSweepHeld):
+	}
+	close(gate)
+	waitFor(t, ran, stopSweepWait, "run() returning once the sweep's read was released")
+	select {
+	case <-closed:
+	default:
+		t.Fatal("run() returned before shutdown() had waited for the lanes' loops and closed the storage binding")
+	}
+	if got := store.stepReads.Load(); got != 1 {
+		t.Fatalf("the sweep read %d roots' steps, want 1 (the read in flight at the stop)", got)
+	}
+}
+
 // TestStoppedLanesNeverStart covers the order a forced stop can take:
 // shutdown() runs before run() reaches the delta lanes, which then never start.
 func TestStoppedLanesNeverStart(t *testing.T) {

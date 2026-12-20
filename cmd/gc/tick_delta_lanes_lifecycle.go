@@ -13,9 +13,11 @@ import (
 // once run() has returned (stopManagedCity), and a loop still reading after that
 // finds the managed Dolt server gone; the city store's runner answers that read
 // by recovering the server, which starts it again for a city that is stopped.
-// So run() stops these loops and waits for them before it returns, and a
-// shutdown() called from outside run() waits for them before it closes the
-// storage binding, as both already do for the order-tracking retention lane.
+// So run() returns only after these loops have: run() cancels them, and
+// shutdown(), which run() defers, waits for them before it closes the storage
+// binding, as it does when a forced stop calls it from outside run(). run()
+// does not wait for them itself: that wait would come before shutdown()'s
+// session stop and hold it behind a lane's store call in flight.
 //
 // The zero value is ready to use.
 type tickDeltaLanesRun struct {
@@ -75,12 +77,11 @@ func (l *tickDeltaLanesRun) cancelLanes() <-chan struct{} {
 	return done
 }
 
-// stopTickDeltaLanes cancels the lanes and waits for their loops to return.
-// The wait is the store call each loop has in flight: once canceled the
-// completions sweep stops before its next root (runCompletionsSweepChunk) and
-// the two backstop passes before their next work leg (walkPlaneLegsContext).
-func (cr *CityRuntime) stopTickDeltaLanes() {
-	if done := cr.tickDeltaLanes.cancelLanes(); done != nil {
-		<-done
-	}
+// cancelTickDeltaLanes cancels the lanes without waiting for their loops; run()
+// defers it, and shutdown() waits for them. That wait is the store call each
+// loop has in flight: once canceled the completions sweep stops before its next
+// root (runCompletionsSweepChunk) and the two backstop passes before their next
+// work leg (walkPlaneLegsContext).
+func (cr *CityRuntime) cancelTickDeltaLanes() {
+	cr.tickDeltaLanes.cancelLanes()
 }
