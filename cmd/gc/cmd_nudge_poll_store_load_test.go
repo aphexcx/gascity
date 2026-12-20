@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -1621,15 +1623,35 @@ func installInMemoryControllerRuntimeLiveness(t *testing.T, cityDir string, sp r
 	}
 }
 
+func TestControllerLivenessCooldownCoversPollRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		send := sendControllerRuntimeLivenessCommand
+		defer func() { sendControllerRuntimeLivenessCommand = send }()
+		calls := 0
+		sendControllerRuntimeLivenessCommand = func(_, _ string, _, _, read time.Duration) ([]byte, error) {
+			calls++
+			<-time.After(read)
+			return nil, os.ErrDeadlineExceeded
+		}
+		local := &localProbeCountingProvider{Provider: runtime.NewFake()}
+		sp := newControllerRuntimeLivenessProvider("city", local)
+		sp.IsRunning("session")
+		<-time.After(defaultNudgePollInterval)
+		sp.IsRunning("session")
+		if calls != 1 || local.totalLocalProbes() != 2 {
+			t.Fatalf("retry tick: %d requests, %d local probes, want 1 and 2", calls, local.totalLocalProbes())
+		}
+		<-time.After(controllerRuntimeLivenessUnavailableTTL)
+		sp.IsRunning("session")
+		if calls != 2 {
+			t.Fatalf("after cooldown: %d requests, want 2", calls)
+		}
+	})
+}
+
 func TestControllerLivenessSocketDeadlines(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		silent bool
-	}{
-		{"silent", true},
-		{"refresh", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, mode := range []string{"silent", "close", "refresh"} {
+		t.Run(mode, func(t *testing.T) {
 			city := shortSocketTempDir(t, "gc-liveness-")
 			ln := listenForControllerCommand(t, city)
 			done := make(chan error, 1)
@@ -1640,9 +1662,13 @@ func TestControllerLivenessSocketDeadlines(t *testing.T) {
 					return
 				}
 				defer conn.Close() //nolint:errcheck
-				if tc.silent {
+				switch mode {
+				case "silent":
 					_, err = io.Copy(io.Discard, conn)
-				} else {
+				case "close":
+					// Older controllers read unknown commands and close without a reply.
+					_, err = bufio.NewReader(conn).ReadString('\n')
+				case "refresh":
 					// A shared refresh can legitimately consume three seconds.
 					<-time.After(2500 * time.Millisecond)
 					err = json.NewEncoder(conn).Encode(controllerRuntimeLivenessReply{OK: true, Running: true, Alive: true})
@@ -1654,7 +1680,7 @@ func TestControllerLivenessSocketDeadlines(t *testing.T) {
 			defer func() { sendControllerRuntimeLivenessCommand = send }()
 			sendControllerRuntimeLivenessCommand = func(city, cmd string, dial, write, read time.Duration) ([]byte, error) {
 				calls++
-				if tc.silent {
+				if mode == "silent" {
 					read = 100 * time.Millisecond
 				}
 				return send(city, cmd, dial, write, read)
@@ -1662,10 +1688,10 @@ func TestControllerLivenessSocketDeadlines(t *testing.T) {
 			local := &localProbeCountingProvider{Provider: runtime.NewFake()}
 			sp := newControllerRuntimeLivenessProvider(city, local)
 			obs := runtime.ObserveLiveness(sp, "first", nil)
-			if tc.silent {
+			if mode != "refresh" {
 				sp.IsRunning("second")
 				if calls != 1 || local.totalLocalProbes() != 2 {
-					t.Errorf("silent controller: %d requests, %d local probes, want 1 and 2", calls, local.totalLocalProbes())
+					t.Errorf("%s controller: %d requests, %d local probes, want 1 and 2", mode, calls, local.totalLocalProbes())
 				}
 			} else if !obs.Running || !obs.Alive || local.totalLocalProbes() != 0 {
 				t.Errorf("slow refresh: %+v, local probes=%d", obs, local.totalLocalProbes())

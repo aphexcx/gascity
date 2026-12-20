@@ -41,7 +41,19 @@ func WithDirLock(pollersDir string, fn func() error) error {
 
 // WithPIDLock serializes PID changes with both directory-lock users and
 // older processes that take only the per-key lock. Neither inode is removed.
+// The release after the one shipping #266 may retire and prune per-key
+// locks once no pre-#266 build can open or wait on them.
 func WithPIDLock(pidPath string, fn func() error) error {
+	return withPIDLock(pidPath, true, fn)
+}
+
+// WithPIDLockIfAvailable takes the same directory lock as WithPIDLock, but
+// skips fn and returns nil if another process holds the per-key lock.
+func WithPIDLockIfAvailable(pidPath string, fn func() error) error {
+	return withPIDLock(pidPath, false, fn)
+}
+
+func withPIDLock(pidPath string, wait bool, fn func() error) error {
 	for {
 		var busy *os.File
 		err := WithDirLock(filepath.Dir(pidPath), func() error {
@@ -51,6 +63,9 @@ func WithPIDLock(pidPath string, fn func() error) error {
 			}
 			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 			if errors.Is(err, syscall.EWOULDBLOCK) {
+				if !wait {
+					return f.Close()
+				}
 				busy = f
 				return nil
 			}

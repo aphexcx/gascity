@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 type pollerLockTestEnv struct {
@@ -235,6 +236,66 @@ func TestNudgePollerSharedLockSerializesAllThreeEntries(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestNudgePollerStartSkipsBusyReapKey(t *testing.T) {
+	city := t.TempDir()
+	busy := nudgePollerPIDPath(city, "busy", "busy")
+	stale := nudgePollerPIDPath(city, "stale", "stale")
+	if err := os.MkdirAll(filepath.Dir(busy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{busy, stale} {
+		if err := os.WriteFile(path, []byte("incomplete"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lock, err := os.OpenFile(busy+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close() //nolint:errcheck
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	start := startNudgePoller
+	defer func() { startNudgePoller = start }()
+	var started string
+	startNudgePoller = func(_, _, name string) error {
+		started = name
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		maybeStartNudgePoller(nudgeTarget{cityPath: city, sessionName: "other", sessionID: "other"})
+	}()
+	select {
+	case <-done:
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		<-done
+		t.Fatal("unrelated poller start waited for a busy key")
+	}
+	if started != "other" {
+		t.Fatalf("started %q, want other", started)
+	}
+	if data, err := os.ReadFile(busy); err != nil || string(data) != "incomplete" {
+		t.Fatalf("reaped a PID being written: %q, %v", data, err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unlocked stale PID not reaped: %v", err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := reapStaleNudgePollers(city); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(busy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("next reap missed the released key: %v", err)
 	}
 }
 

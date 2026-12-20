@@ -2539,6 +2539,8 @@ func maybeStartNudgePoller(target nudgeTarget) {
 	// poller that is killed/crashes/os.Exit's leaves the .pid behind forever.
 	// Only PID files are reaped. A legacy waiter may have the sibling
 	// .pid.lock open without holding the flock yet, so its inode must stay.
+	// Pruning can start in the release after the one shipping #266, once
+	// no pre-#266 build can open or wait on these locks.
 	_ = reapStaleNudgePollers(target.cityPath)
 	// Supervisor-hosted dispatcher owns delivery in supervisor mode; the
 	// per-session poller would race with it and reintroduce the bd-shellout
@@ -4147,9 +4149,10 @@ func nudgePollerPIDPath(cityPath, sessionName, agentName string) string {
 	return citylayout.RuntimePath(cityPath, "nudges", "pollers", nudgepoller.PollerFileStem(sessionName, agentName)+".pid")
 }
 
-// reapStaleNudgePollers takes one PID per batch. List outside the lock,
-// then check each PID again under the same locks as spawn and lease. Never
-// unlink a lock file: a legacy waiter may still acquire its open inode.
+// reapStaleNudgePollers lists outside the lock, then checks each PID under
+// the same locks as spawn and lease. Leave busy keys for the next sweep.
+// Keep per-key lock inodes until the release after the one shipping #266
+// and until no pre-#266 build can open or wait on them.
 func reapStaleNudgePollers(cityPath string) error {
 	pollersDir := citylayout.RuntimePath(cityPath, "nudges", "pollers")
 	entries, err := os.ReadDir(pollersDir)
@@ -4165,7 +4168,7 @@ func reapStaleNudgePollers(cityPath string) error {
 			continue
 		}
 		pidPath := filepath.Join(pollersDir, entry.Name())
-		if err := nudgepoller.WithPIDLock(pidPath, func() error {
+		if err := nudgepoller.WithPIDLockIfAvailable(pidPath, func() error {
 			return reapStaleNudgePollerLocked(pidPath)
 		}); err != nil {
 			errs = append(errs, err)
