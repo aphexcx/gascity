@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"sync"
 )
@@ -24,7 +25,17 @@ import (
 //
 // The latch is process memory, not a file: it says what this process did to
 // the city, and a process that never stopped the city has nothing to refuse.
+//
+// A start of the city lifts it (startBeadsLifecycle). The one reader let
+// through before that is the start's own store-ahead probe, which the
+// supervisor runs only while it holds the city's controller lock, with a pass
+// on its context (withBeadsProviderStopLatchPass); every other reader of the
+// city stays refused until the start lifts the latch.
 var stoppedBeadsProviders sync.Map // normalized cityPath → struct{}
+
+// beadsProviderStopLatchPassKey is the context key of a pass through one
+// city's stop latch.
+type beadsProviderStopLatchPassKey struct{}
 
 // errBeadsProviderStopped is the refusal a stopped city's recovery paths and
 // its store runner return in place of starting its managed Dolt server, or
@@ -48,4 +59,23 @@ func clearBeadsProviderStopped(cityPath string) {
 func beadsProviderStopped(cityPath string) bool {
 	_, stopped := stoppedBeadsProviders.Load(normalizePathForCompare(cityPath))
 	return stopped
+}
+
+// withBeadsProviderStopLatchPass returns ctx carrying a pass through
+// cityPath's stop latch, for the reads of a start of the city that holds its
+// controller lock and has not yet lifted the latch (supervisorSchemaProbe).
+func withBeadsProviderStopLatchPass(ctx context.Context, cityPath string) context.Context {
+	return context.WithValue(ctx, beadsProviderStopLatchPassKey{}, normalizePathForCompare(cityPath))
+}
+
+// beadsProviderStoppedFor is beadsProviderStopped for a store call made under
+// ctx: a city ctx holds a pass for (withBeadsProviderStopLatchPass) is not
+// stopped for that call.
+func beadsProviderStoppedFor(ctx context.Context, cityPath string) bool {
+	key := normalizePathForCompare(cityPath)
+	if _, stopped := stoppedBeadsProviders.Load(key); !stopped {
+		return false
+	}
+	pass, _ := ctx.Value(beadsProviderStopLatchPassKey{}).(string)
+	return pass != key
 }

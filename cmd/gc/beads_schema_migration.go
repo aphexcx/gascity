@@ -649,6 +649,10 @@ type schemaProbeOptions struct {
 	// noRecovery reads every scope without gc's managed-Dolt recovery
 	// (schemaProbeRunnerWithoutRecovery).
 	noRecovery bool
+	// latchPass reads every scope with a pass through the city's stop latch
+	// (withBeadsProviderStopLatchPass): the probe of a start of the city that
+	// holds its controller lock and has not yet lifted the latch.
+	latchPass bool
 }
 
 // neverStartSchemaProbeOptions is the probe that starts no store: gc doctor's,
@@ -764,6 +768,9 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 		read := schemaProbeRead
 		if cursorRead {
 			read = schemaProbeCursorRead
+		}
+		if opts.latchPass {
+			read = withStopLatchPassRead(read)
 		}
 		out, readErr := schemaProbeReadBounded(read, cityPath, cfg, scope, opts.noRecovery)
 		if readErr == nil {
@@ -1308,10 +1315,21 @@ func refuseSupervisorStartForPendingMigration(cityPath string, stderr io.Writer)
 	return refuseStartForPendingMigration(cityPath, stderr, false)
 }
 
-// supervisorSchemaProbe is the supervisor's probe. A variable so tests stub
-// the states.
+// withStopLatchPassRead is read run with a pass through the city's stop latch
+// on its context.
+func withStopLatchPassRead(read schemaProbeReader) schemaProbeReader {
+	return func(ctx context.Context, cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) ([]byte, error) {
+		return read(withBeadsProviderStopLatchPass(ctx, cityPath), cityPath, cfg, scope, noRecovery)
+	}
+}
+
+// supervisorSchemaProbe is the supervisor's probe, which supervisorStoreAheadCheck
+// runs only while it holds the city's controller lock. It reads a city this
+// process stopped with a pass through the stop latch, so the start reads its
+// stores while every other reader of the city stays refused until the start
+// lifts the latch (startBeadsLifecycle). A variable so tests stub the states.
 var supervisorSchemaProbe = func(cityPath string, cfg *config.City) schemaProbeResult {
-	return probeCitySchemaStates(cityPath, cfg, schemaProbeOptions{})
+	return probeCitySchemaStates(cityPath, cfg, schemaProbeOptions{latchPass: true})
 }
 
 // supervisorStoreAheadApplies reports whether the city runs bd at all (the

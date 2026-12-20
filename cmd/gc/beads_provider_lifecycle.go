@@ -2207,8 +2207,9 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	}
 	// A stopped city is neither probed nor recovered: every branch below
 	// answers a failed probe with recovery, and a proxied scope's probe is
-	// itself a read that restarts its server.
-	if beadsProviderStopped(cityPath) {
+	// itself a read that restarts its server. The city's own start, holding
+	// its pass on ctx, is the exception (beadsProviderStoppedFor).
+	if beadsProviderStoppedFor(ctx, cityPath) {
 		return errBeadsProviderStopped
 	}
 	if owned, err := cityScopeProviderOwned(cityPath); err != nil {

@@ -1078,3 +1078,140 @@ func TestZeroTimeoutCityStopWritesSessionBookkeepingBeforeTheLatch(t *testing.T)
 		}
 	})
 }
+
+// TestStoppedCityWhoseStartLosesTheLockKeepsItsReadersRefused is a start of a
+// city this process stopped, overlapping a reader of the city's store left
+// over from the stop, where the start then loses the controller lock. Until
+// the start holds the lock it owns nothing, so the latch must stand for every
+// other reader of the city throughout: the reader's bd command runs no bd.
+// Here the reader runs while the start resolves its bd version, before it
+// tries the lock.
+func TestStoppedCityWhoseStartLosesTheLockKeepsItsReadersRefused(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	cityPath := initializedCityDir(t, t.TempDir())
+	t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+	stubSchemaProbeScopes(t, "bd version 1.3.4 (x)", nil)
+	oldApplies := supervisorStoreAheadApplies
+	supervisorStoreAheadApplies = func(string) bool { return true }
+	t.Cleanup(func() { supervisorStoreAheadApplies = oldApplies })
+	opsLog := filepath.Join(t.TempDir(), "provider-ops.log")
+	t.Setenv("GC_BEADS", "exec:"+writeSpyScript(t, opsLog))
+	readerRuns := stubLeftoverReaderBd(t)
+
+	var readerErr error
+	readerRan := false
+	stubbedVersion := schemaProbeBDVersion
+	schemaProbeBDVersion = func(binary string) (bdVersionVerdict, error) {
+		if !readerRan {
+			readerRan = true
+			_, readerErr = leftoverReader(cityPath)(cityPath, "bd", "list", "--json")
+		}
+		return stubbedVersion(binary)
+	}
+
+	if err := shutdownBeadsProvider(cityPath); err != nil {
+		t.Fatalf("shutdownBeadsProvider: %v", err)
+	}
+	holdControllerLock(t, cityPath)
+	cfg := config.DefaultCity("lost-lock")
+	if err := prepareCityForSupervisor(cityPath, "lost-lock", &cfg, io.Discard, nil); !errors.Is(err, errControllerAlreadyRunning) {
+		t.Fatalf("supervisor prepare = %v while another process held the controller lock, want the lock failure", err)
+	}
+	if !readerRan {
+		t.Fatal("the start never resolved its bd version: the leftover reader did not run")
+	}
+	if got := readerRuns.Load(); got != 0 {
+		t.Fatalf("a leftover reader of the stopped city ran bd %d time(s) while a start that then lost the controller lock "+
+			"was under way, want 0 (reader err: %v)", got, readerErr)
+	}
+	if !errors.Is(readerErr, errBeadsProviderStopped) {
+		t.Fatalf("leftover reader error = %v, want errBeadsProviderStopped", readerErr)
+	}
+	if !beadsProviderStopped(cityPath) {
+		t.Fatal("a start that lost the controller lock left the stopped city unlatched")
+	}
+}
+
+// TestStoppedCityStartReadsItsStoresAndNoOneElses is the same start holding
+// the controller lock: its store-ahead check reads every store of the city
+// this process stopped, and a leftover reader of the city running beside that
+// check is still refused. Only the start's own probe passes the latch; the
+// latch is lifted when the bead store lifecycle starts.
+func TestStoppedCityStartReadsItsStoresAndNoOneElses(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	cityPath := initializedCityDir(t, t.TempDir())
+	cityKey := normalizePathForCompare(cityPath)
+	t.Cleanup(func() {
+		lastBeadsProviderRecover.Delete(cityKey)
+		clearBeadsProviderStopped(cityPath)
+	})
+	stubSchemaProbeScopes(t, "bd version 1.3.4 (x)", nil)
+	oldApplies := supervisorStoreAheadApplies
+	supervisorStoreAheadApplies = func(string) bool { return true }
+	t.Cleanup(func() { supervisorStoreAheadApplies = oldApplies })
+	opsLog := filepath.Join(t.TempDir(), "provider-ops.log")
+	t.Setenv("GC_BEADS", "exec:"+writeSpyScript(t, opsLog))
+
+	var probeReads, readerRuns atomic.Int32
+	var readerErr error
+	stubBdExec(t, func(_ string, _ string, args ...string) ([]byte, error) { //nolint:unparam // a bd that always answers; the count of its runs is the assertion
+		if len(args) > 0 && args[0] == "list" {
+			readerRuns.Add(1)
+			return []byte("[]"), nil
+		}
+		if probeReads.Add(1) == 1 {
+			// A leftover reader of the city runs while the start's probe reads.
+			_, readerErr = leftoverReader(cityPath)(cityPath, "bd", "list", "--json")
+		}
+		return []byte(`{"count":3}`), nil
+	})
+
+	if err := shutdownBeadsProvider(cityPath); err != nil {
+		t.Fatalf("shutdownBeadsProvider: %v", err)
+	}
+	cfg := config.DefaultCity("restarted")
+	prepareErr := prepareCityForSupervisor(cityPath, "restarted", &cfg, io.Discard, nil)
+	if probeReads.Load() == 0 {
+		t.Fatalf("the store-ahead check read no store of the city it starts (supervisor prepare = %v)", prepareErr)
+	}
+	if got := readerRuns.Load(); got != 0 {
+		t.Fatalf("a leftover reader of the stopped city ran bd %d time(s) during the start's store-ahead check, want 0: "+
+			"only the start's own probe passes the latch (reader err: %v)", got, readerErr)
+	}
+	if !errors.Is(readerErr, errBeadsProviderStopped) {
+		t.Fatalf("leftover reader error = %v, want errBeadsProviderStopped", readerErr)
+	}
+	if beadsProviderStopped(cityPath) {
+		t.Fatal("the city started again kept its stop latch")
+	}
+}
+
+// leftoverReader is gc's store runner of a reader of the city that outlived
+// its stop: unbound, with the managed retry.
+func leftoverReader(cityPath string) beads.CommandRunner {
+	return bdCommandRunnerWithManagedRetryErrContext(context.Background(), cityPath, func(string) (map[string]string, error) {
+		return map[string]string{"GC_DOLT_PORT": "3307"}, nil
+	})
+}
+
+// stubBdExec makes bd, as gc's runners run it, the given function.
+func stubBdExec(t *testing.T, bd beads.CommandRunner) {
+	t.Helper()
+	origRunner, origCtxRunner := beadsExecCommandRunnerWithEnv, beadsExecCommandRunnerWithEnvContext
+	t.Cleanup(func() {
+		beadsExecCommandRunnerWithEnv, beadsExecCommandRunnerWithEnvContext = origRunner, origCtxRunner
+	})
+	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner { return bd }
+	beadsExecCommandRunnerWithEnvContext = func(context.Context, map[string]string) beads.CommandRunner { return bd }
+}
+
+// stubLeftoverReaderBd makes bd a command that answers and counts its runs.
+func stubLeftoverReaderBd(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var runs atomic.Int32
+	stubBdExec(t, func(_ string, _ string, _ ...string) ([]byte, error) { //nolint:unparam // a bd that always answers; the count of its runs is the assertion
+		runs.Add(1)
+		return []byte("[]"), nil
+	})
+	return &runs
+}
