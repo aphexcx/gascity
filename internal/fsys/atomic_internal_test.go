@@ -25,6 +25,8 @@ func TestWriteFileAtomic_OverlappingWritesWithReversedClock(t *testing.T) {
 	fs := NewFake()
 	first := pausedRenameFS{fs, make(chan string), make(chan struct{})}
 	done := make(chan error)
+	// Keep host process probes out of both bubbles.
+	alive := func(pid int) bool { return pid == os.Getpid() }
 
 	// Each bubble starts at the same instant. The first writer samples one
 	// nanosecond later but takes the earlier counter, so their sums coincide.
@@ -32,7 +34,7 @@ func TestWriteFileAtomic_OverlappingWritesWithReversedClock(t *testing.T) {
 		var err error
 		synctest.Test(t, func(*testing.T) {
 			synctest.Sleep(time.Nanosecond)
-			err = WriteFileAtomic(first, path, []byte("first"), 0o600)
+			err = writeFileAtomic(first, path, []byte("first"), 0o600, alive)
 		})
 		done <- err
 	}()
@@ -44,17 +46,41 @@ func TestWriteFileAtomic_OverlappingWritesWithReversedClock(t *testing.T) {
 			t.Errorf("cannot identify live writer of %q", tmp)
 		}
 	}
+	// A failure in the second bubble calls FailNow on the outer test.
+	// Always release the first writer and wait for its rename to finish.
+	defer func() {
+		close(first.resume)
+		if err := <-done; err != nil {
+			t.Errorf("first write: %v", err)
+			return
+		}
+		if len(fs.Files) != 1 || string(fs.Files[path]) != "first" || fs.Modes[path] != 0o600 {
+			t.Errorf("expected only the last rename's contents and mode, got files %q, modes %v", fs.Files, fs.Modes)
+		}
+	}()
 	synctest.Test(t, func(t *testing.T) {
-		if err := WriteFileAtomic(fs, path, []byte("second"), 0o644); err != nil {
+		if err := writeFileAtomic(fs, path, []byte("second"), 0o644, alive); err != nil {
 			t.Errorf("second write: %v", err)
 		}
 	})
-	close(first.resume)
-	if err := <-done; err != nil {
-		t.Fatalf("first write: %v", err)
+}
+
+func TestWriteFileAtomic_SweepsOrphanFromBeforeEpoch(t *testing.T) {
+	const path = "/config"
+	const deadPID = 123
+	counter := time.Unix(-1, 0).UnixNano()
+	suffix := nextAtomicTempSuffix(deadPID, &counter)
+	if pid, ok := parseAtomicTempPID(suffix); !ok || pid != deadPID {
+		t.Errorf("cannot identify dead writer of %q", suffix)
 	}
-	if len(fs.Files) != 1 || string(fs.Files[path]) != "first" || fs.Modes[path] != 0o600 {
-		t.Errorf("expected only the last rename's contents and mode, got files %q, modes %v", fs.Files, fs.Modes)
+	fs := NewFake()
+	orphan := path + ".tmp." + suffix
+	if err := fs.WriteFile(orphan, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sweepDeadAtomicOrphans(fs, path, func(pid int) bool { return pid != deadPID })
+	if _, ok := fs.Files[orphan]; ok {
+		t.Errorf("dead writer's orphan %q was not swept", orphan)
 	}
 }
 

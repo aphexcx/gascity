@@ -3,6 +3,7 @@ package fsys
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,15 +19,24 @@ import (
 // process only the counter advances, independent of wall-clock ordering.
 var atomicWriteNonce = time.Now().UnixNano()
 
+func nextAtomicTempSuffix(pid int, counter *int64) string {
+	// The sweep accepts only non-negative int64 values, even when the
+	// clock seeded the counter before the Unix epoch.
+	nonce := atomic.AddInt64(counter, 1) & math.MaxInt64
+	return strconv.Itoa(pid) + "." + strconv.FormatInt(nonce, 36)
+}
+
 // WriteFileAtomic writes data to path atomically using a temp file + rename.
 // The temp file is created in the same directory as path to ensure the rename
 // is on the same filesystem (required for atomic rename on POSIX). Permissions
 // are enforced on the temp file before the rename so the final path is never
 // visible with a wider mode (no write-then-chmod window).
 func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
-	nonce := atomic.AddInt64(&atomicWriteNonce, 1)
-	suffix := strconv.Itoa(os.Getpid()) + "." + strconv.FormatInt(nonce, 36)
-	tmp := path + ".tmp." + suffix
+	return writeFileAtomic(fs, path, data, perm, pidutil.Alive)
+}
+
+func writeFileAtomic(fs FS, path string, data []byte, perm os.FileMode, alive func(int) bool) error {
+	tmp := path + ".tmp." + nextAtomicTempSuffix(os.Getpid(), &atomicWriteNonce)
 	if err := fs.WriteFile(tmp, data, perm); err != nil {
 		return fmt.Errorf("writing temp file: %w", err)
 	}
@@ -41,7 +51,7 @@ func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
 		_ = fs.Remove(tmp)
 		return fmt.Errorf("renaming temp file: %w", err)
 	}
-	sweepDeadAtomicOrphans(fs, path)
+	sweepDeadAtomicOrphans(fs, path, alive)
 	return nil
 }
 
@@ -54,7 +64,7 @@ func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
 // (`<basename>.tmp.<pid>.<nonce-base36>`) are considered. PIDs that are
 // still alive — including in-progress writers from concurrent calls — are
 // preserved.
-func sweepDeadAtomicOrphans(fs FS, target string) {
+func sweepDeadAtomicOrphans(fs FS, target string, alive func(int) bool) {
 	dir := filepath.Dir(target)
 	prefix := filepath.Base(target) + ".tmp."
 	entries, err := fs.ReadDir(dir)
@@ -73,7 +83,7 @@ func sweepDeadAtomicOrphans(fs FS, target string) {
 		if !ok {
 			continue
 		}
-		if pidutil.Alive(pid) {
+		if alive(pid) {
 			continue
 		}
 		_ = fs.Remove(filepath.Join(dir, name))
