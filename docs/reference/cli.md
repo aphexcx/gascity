@@ -5013,6 +5013,9 @@ unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
 
+A routed bead no worker can claim (blocked by another bead, or open with a
+shipped gc.work_outcome) prints NOT CLAIMABLE with the cause and exits 4.
+
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
   gc sling my-rig/worker "write a README"   # create bead from text, then route
