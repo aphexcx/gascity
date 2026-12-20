@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/beads/contract"
@@ -92,6 +93,11 @@ func TestProxiedRigRuntimeEnvRefreshesBDPin(t *testing.T) {
 	w := newPreflightWiringCity(t)
 	t.Cleanup(func() { forgetProxiedScopeRuntimeEnv(w.city) })
 	first := t.TempDir()
+	// Installing bd must advance the directory mtime even on a coarse clock.
+	past := time.Unix(1700000000, 0)
+	if err := os.Chtimes(first, past, past); err != nil {
+		t.Fatal(err)
+	}
 	path := first + string(os.PathListSeparator) + filepath.Dir(w.pinned)
 	w.writeFile(t, filepath.Join(w.city, "city.toml"), workspacePathTOML(path))
 	stamp := proxiedScopeRuntimeEnvStamp(w.city, w.rig)

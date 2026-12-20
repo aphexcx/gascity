@@ -333,21 +333,44 @@ func TestProxiedBDPinCachesStatErrors(t *testing.T) {
 			setProxiedWorkspaceEnv(t, city, "PATH = "+strconv.Quote(first+string(os.PathListSeparator)+last))
 			at := time.Unix(1700000000, 0)
 			writeFakeBD(t, bin, "one", at)
-			check := func(want string) {
+			check := func(t *testing.T, want string) {
 				t.Helper()
 				env, err := bdRuntimeEnvWithError(city)
 				if err != nil || env["BD_BIN"] != want {
 					t.Fatalf("BD_BIN = %q, err = %v, want %q", env["BD_BIN"], err, want)
 				}
 			}
-			check(bin)
+			check(t, bin)
 			var searches int
 			countBDLookups(t, &searches)
 			for range 100 {
-				check(bin)
+				check(t, bin)
 			}
 			if searches != 0 {
 				t.Errorf("100 warm hits: %d searches, want zero", searches)
+			}
+			if tc.err == syscall.ELOOP {
+				t.Run("changed-errno", func(t *testing.T) {
+					// Both watched paths still fail stat. Only the errno changes.
+					if err := os.Remove(first); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(filepath.Join(bin, "child"), first); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := os.Stat(early); !errors.Is(err, syscall.ENOTDIR) {
+						t.Fatalf("stat %q: %v, want ENOTDIR", early, err)
+					}
+					check(t, bin)
+					if searches == 0 {
+						t.Error("ELOOP to ENOTDIR did not refresh selection")
+					}
+					searches = 0
+					check(t, bin)
+					if searches != 0 {
+						t.Errorf("cached ENOTDIR: %d searches, want zero", searches)
+					}
+				})
 			}
 			if err := os.Remove(first); err != nil {
 				t.Fatal(err)
@@ -356,7 +379,28 @@ func TestProxiedBDPinCachesStatErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeFakeBD(t, early, "two", at)
-			check(early)
+			check(t, early)
+			if tc.err == syscall.EACCES {
+				t.Run("chmod-in-place", func(t *testing.T) {
+					if err := os.Chmod(first, 0); err != nil {
+						t.Fatal(err)
+					}
+					// Keep the fixture removable if a check fails while it is locked.
+					t.Cleanup(func() {
+						if err := os.Chmod(first, 0o700); err != nil {
+							t.Error(err)
+						}
+					})
+					if _, err := os.Stat(early); !errors.Is(err, syscall.EACCES) {
+						t.Fatalf("stat %q: %v, want EACCES", early, err)
+					}
+					check(t, bin)
+					if err := os.Chmod(first, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					check(t, early)
+				})
+			}
 		})
 	}
 }
