@@ -245,12 +245,17 @@ func (dr *door) send(w http.ResponseWriter, r *http.Request, peer string) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), doorSendLimit)
 	defer cancel()
-	id, err := dr.sender.send(ctx, Outgoing{To: peer + "/" + in.To, From: from, Subject: in.Subject, Body: body})
+	id, err := dr.sender.send(ctx, Outgoing{
+		To: peer + "/" + in.To, From: from, Subject: in.Subject, Body: body,
+		Notify: in.Notify != nil && *in.Notify,
+	})
 	if err != nil {
 		dr.refuse(w, peer, sendRefusal(ctx, peer, err))
 		return
 	}
 	dr.log.printf("door-sent id=%q to=%s", id, peer)
+	// Leave Notified unset. The relay accepted the envelope, but only the
+	// receiving city's policy can accept a turn after filing it.
 	writeAnswer(w, http.StatusCreated, "application/json", genclient.MailSendResult{
 		Id: id, From: dr.city + "/" + from, To: in.To, Subject: in.Subject, Body: body, CreatedAt: dr.now().UTC(),
 	})
@@ -315,10 +320,8 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// readMailSend reads the body gc's mail send writes: one JSON object with
-// from, to, subject and body. Rig and notify, which gc's mail send can write
-// to a city's own API, are refused the way that API refuses a field it does
-// not take, so gc mail send --notify sends again without notify.
+// readMailSend accepts gc's mail fields and optional turn request. A rig
+// names a mailbox local to the sender and cannot be relayed.
 func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInputBody, *doorRefusal) {
 	var in genclient.MailSendInputBody
 	body := &bodyReader{r: http.MaxBytesReader(w, r.Body, maxDoorBody)}
@@ -353,8 +356,6 @@ func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInp
 		return in, unprocessable("mistyped", "the field "+mistyped.Field+" is not what gc mail send writes", "")
 	case err != nil:
 		return in, unprocessable("unknown-field", "the request holds a field gc mail send does not write", "")
-	case in.Notify != nil:
-		return in, unprocessable("notify", "the door takes no notify field: the peer city asks for its recipient's turn by the recipient's own wake list", "notify")
 	case in.Rig != nil:
 		return in, unprocessable("rig", "the door takes no rig field: a rig names a mailbox in this city, not in the peer city", "rig")
 	case strings.TrimSpace(in.To) == "":

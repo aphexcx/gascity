@@ -59,12 +59,17 @@ mail sealed to it still opens. keygen contacts nobody.`,
 
 func newSendCommand(getenv func(string) string) *cobra.Command {
 	var from, subject, message string
+	var notify bool
 	cmd := &cobra.Command{
 		Use:   "send <city>/<address>",
 		Short: "Seal a mail to a peer city and post it to the relay",
 		Long: `Seal a mail to a peer city's newest key and post it to the relay. The peer's
 key statement must verify under the peer's pinned signing key and must not be
-older than the newest one seen. Prints the mail's id.`,
+older than the newest one seen. Prints the mail's id.
+
+Use --notify only after the receiving relay agent and gc support sealed
+turn requests. Older agents cannot file mail with this flag. The relay's
+receipt confirms submission only. The recipient's city decides the turn.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := resolveSettings(cmd, getenv)
@@ -74,7 +79,9 @@ older than the newest one seen. Prints the mail's id.`,
 			if from == "" {
 				from = defaultSender(getenv)
 			}
-			id, err := agent.Send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{To: args[0], From: from, Subject: subject, Body: message})
+			id, err := agent.Send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{
+				To: args[0], From: from, Subject: subject, Body: message, Notify: notify,
+			})
 			if err != nil {
 				return err
 			}
@@ -86,6 +93,7 @@ older than the newest one seen. Prints the mail's id.`,
 	cmd.Flags().StringVar(&from, "from", "", `sender address in this city (default: $GC_ALIAS, $GC_AGENT, $GC_SESSION_ID, or "human")`)
 	cmd.Flags().StringVarP(&subject, "subject", "s", "", "subject line (required)")
 	cmd.Flags().StringVarP(&message, "message", "m", "", "body text")
+	cmd.Flags().BoolVar(&notify, "notify", false, "request a turn if the recipient's wake list names this city (requires an updated receiver)")
 	return cmd
 }
 
@@ -105,9 +113,9 @@ func newRunCommand(getenv func(string) string) *cobra.Command {
 		Short: "Receive this city's mail from the relay until stopped",
 		Long: `Publish this city's newest key statement, then keep one signed read open at
 the relay. Each mail is opened and checked, filed in the city's inbox through
-the city's own API before the agent moves its place, and the recipient's turn
-is asked for with gc mail notify, as the peer city whose key signed the mail,
-so the recipient's mail_wake_from list decides it. With a socket path the agent
+the city's own API before the agent moves its place. For mail sent with
+--notify, gc mail notify requests a turn only if the recipient's mail_wake_from
+lists the peer city whose key signed the mail. With a socket path the agent
 answers gc's health probe on it.
 
 With a door address, a loopback address and port, the agent also takes the

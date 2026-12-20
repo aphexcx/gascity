@@ -116,7 +116,7 @@ func tell(ctx context.Context, gc Runner, n notice) (outcome, reason string, err
 	if n.mailID == "" {
 		return "", "", errNoMailID
 	}
-	out, err := gc.Run(ctx, "mail", "notify", "--json", "--peer="+n.peer, "--", n.mailID)
+	out, err := gc.Run(ctx, "mail", "notify", "--json", "--require-listed", "--peer="+n.peer, "--", n.mailID)
 	var answer notifyAnswer
 	parsed := json.Unmarshal(bytes.TrimSpace(out), &answer) == nil
 	if err != nil {

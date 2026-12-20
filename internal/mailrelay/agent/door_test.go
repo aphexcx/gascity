@@ -516,22 +516,15 @@ func TestDoorListensOnLoopbackOnly(t *testing.T) {
 	}
 }
 
-// What gc's client writes besides the four fields is refused, and so is a
-// body that does not parse or a mail a city's store could not take. A notify
-// field is refused the way gc reads a city that does not take one, so gc mail
-// send --notify sends again without it.
+// Refuse malformed requests and fields the relay cannot deliver.
 func TestDoorRefusesWhatGCMailSendDoesNotWrite(t *testing.T) {
 	w := newDoorWorld(t, nil)
-	notify := gcLetter("writer", "Question")
-	notify.Notify = true
-	if _, err := w.door.gc(t, "alpha").SendMail(notify); !errors.Is(err, api.ErrMailNotifyUnsupported) {
-		t.Fatalf("send --notify: %v", err)
-	}
 	for _, tc := range []struct {
 		name, body string
 		status     int
 		detail     string
 	}{
+		{"mistyped notify", `{"to":"reader","subject":"Question","notify":"true"}`, http.StatusUnprocessableEntity, "notify"},
 		{"rig", `{"from":"writer","to":"reader","subject":"Question","rig":"lab"}`, http.StatusUnprocessableEntity, "rig"},
 		{"another field", `{"from":"writer","to":"reader","subject":"Question","cc":["x"]}`, http.StatusUnprocessableEntity, "gc mail send"},
 		{"not JSON", `from=writer`, http.StatusBadRequest, "JSON"},

@@ -37,7 +37,7 @@ func TestEndToEndBothWays(t *testing.T) {
 	if _, err := hubDoor.gc(t, "alpha").SendMail(api.MailSendRequest{From: "hub/writer", To: "reader", Subject: subjectSentinel, Body: "line\x00two"}); err == nil || !strings.Contains(err.Error(), "NUL") {
 		t.Fatalf("expected NUL refusal before the good mail, got %v", err)
 	}
-	sent, err := hubDoor.gc(t, "alpha").SendMail(api.MailSendRequest{From: "hub/writer", To: "reader", Subject: subjectSentinel, Body: bodySentinel})
+	sent, err := hubDoor.gc(t, "alpha").SendMail(api.MailSendRequest{From: "hub/writer", To: "reader", Subject: subjectSentinel, Body: bodySentinel, Notify: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestEndToEndBothWays(t *testing.T) {
 		t.Fatalf("alpha filed %+v", got)
 	}
 	rel.recorder.await(t, "alpha to tell the recipient", func() bool {
-		return slices.ContainsFunc(alpha.gc.commands(), func(c []string) bool { return isWakeRequest(c, "hub", got.ID) })
+		return slices.ContainsFunc(alpha.gc.commands(), func(c []string) bool { return isWakeRequest(c, hub.id, got.ID) })
 	})
 
 	// The answer goes where gc mail reply sends it: through the context for
@@ -69,7 +69,7 @@ func TestEndToEndBothWays(t *testing.T) {
 	}
 
 	// The send verb takes the same road without the door.
-	verb, err := Send(context.Background(), hub.settings, hub.deps(rel.transport, nil), Outgoing{To: "alpha/reader", From: "writer", Subject: "By the verb", Body: bodySentinel})
+	verb, err := Send(context.Background(), hub.settings, hub.deps(rel.transport, nil), Outgoing{To: "alpha/reader", From: "writer", Subject: "By the verb", Body: bodySentinel, Notify: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,11 +77,21 @@ func TestEndToEndBothWays(t *testing.T) {
 		t.Fatalf("the send verb printed id %q", verb)
 	}
 	alphaAPI.recorder.await(t, "alpha to file the verb's mail", func() bool { return len(alphaAPI.inbox("reader")) == 2 })
+	rel.recorder.await(t, "alpha to ask for the verb's mail", func() bool { return len(alpha.gc.commands()) >= 2 })
 
 	// Stop both agents before reading the relay's store files so an active
 	// SQLite journal cannot vanish between ReadDir and ReadFile.
 	hubDoor.run.stop(t)
 	alphaDoor.run.stop(t)
+	if cmds := hub.gc.commands(); len(cmds) != 0 {
+		t.Fatalf("reply without notify caused gc calls %q", cmds)
+	}
+	cmds := alpha.gc.commands()
+	for _, m := range alphaAPI.inbox("reader") {
+		if len(cmds) != 2 || !slices.ContainsFunc(cmds, func(c []string) bool { return isWakeRequest(c, hub.id, m.ID) }) {
+			t.Fatalf("expected one request per notified mail, got %q", cmds)
+		}
+	}
 
 	store := rel.storeBytes()
 	for _, secret := range []string{subjectSentinel, bodySentinel} {
@@ -126,7 +136,7 @@ func askCount(r *recorder, city string) int {
 // isWakeRequest reports whether cmd hands the filed mail id to the city's wake
 // policy as mail from the peer city.
 func isWakeRequest(cmd []string, peer, id string) bool {
-	return slices.Equal(cmd, []string{"mail", "notify", "--json", "--peer=" + peer, "--", id})
+	return slices.Equal(cmd, []string{"mail", "notify", "--json", "--require-listed", "--peer=" + peer, "--", id})
 }
 
 func keyFileContents(t *testing.T, c *cityFixture) []string {
