@@ -50,8 +50,9 @@ func dropControlReadySnapshotOnCleanup(t *testing.T, dir string) {
 // worker's raw bd write closing a step bead. A snapshot that outlived one
 // capped sleep would hide such a change from the next sweep and dispatch it
 // later, so the sweep one capped sleep after a prime reads the ledgers again.
-// This holds for a scope that keeps a snapshot, such as a file store; a scope
-// read through the bd CLI reads the ledger on every listing.
+// A file scope primes again. A bd CLI scope primes a three-second snapshot on
+// its first listing and after each drop, then uses one batched bd ready per
+// listing once that snapshot expires.
 func TestIdleSweepAtTheBackoffCapReadsTheLedgersAgain(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	dir := t.TempDir()
@@ -215,6 +216,7 @@ func installLoggingFakeBDIn(t *testing.T, dir, bin string) bdBackedControlReadyC
 	city.readyFile = filepath.Join(logs, "ready.json")
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %[1]s
+printf '%%s %%s\n' "$GC_DOLT_PORT" "$BEADS_DOLT_SERVER_PORT" > %[1]s.ports
 case " $* " in
   *" version "*)
     echo "bd version 1.3.1"
@@ -455,6 +457,56 @@ func setUpControlReadyPackCity(t *testing.T) controlReadyPackCity {
 		t.Fatalf("load the city: %v", err)
 	}
 	return c
+}
+
+func TestExpiredSweepUsesCurrentRigDoltPort(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	city, rig := t.TempDir(), t.TempDir()
+	forgetServeConfigOnCleanup(t, city)
+	dropControlReadySnapshotOnCleanup(t, rig)
+	bd := installLoggingFakeBD(t, rig)
+	writePort := func(port string) {
+		writeServeConfigFile(t, filepath.Join(city, "city.toml"), fmt.Sprintf(`[workspace]
+name = "test-city"
+[[rigs]]
+name = "ext"
+prefix = "ex"
+path = %q
+dolt_port = %q
+`, rig, port))
+	}
+	writePort("3307")
+	agent := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "ext"}
+	query := workflowServeControlReadyQuery(agent)
+	env, err := controllerWorkQueryEnv(city, workflowServeCityConfig(city), &agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["GC_DOLT_PORT"] != "3307" || env["BEADS_DOLT_SERVER_PORT"] != "3307" {
+		t.Fatalf("startup ports = %q, %q, want 3307", env["GC_DOLT_PORT"], env["BEADS_DOLT_SERVER_PORT"])
+	}
+	if _, err := nextWorkflowServeBeads(city, query, rig, env); err != nil {
+		t.Fatalf("prime: %v", err)
+	}
+
+	// No event drops the snapshot and the serve loop keeps its startup env.
+	writePort("44008")
+	ageControlReadyCache(t, rig, workflowServeMaxIdleSleep)
+	before := len(bd.calls(t))
+	if _, err := nextWorkflowServeBeads(city, query, rig, env); err != nil {
+		t.Fatalf("expired sweep: %v", err)
+	}
+	if calls := bd.calls(t)[before:]; len(calls) != 1 || calls[0] != controlReadyBatchedReadyArgs {
+		t.Fatalf("expired sweep spawned %q, want the one batched ready", calls)
+	}
+	ports, err := os.ReadFile(bd.log + ".ports")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(ports)); got != "44008 44008" {
+		t.Fatalf("expired bd ready got ports %q, want 44008 44008", got)
+	}
 }
 
 // An idle dispatcher finds its snapshot expired at every capped sweep. Each of

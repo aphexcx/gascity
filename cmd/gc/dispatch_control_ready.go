@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -477,7 +478,8 @@ type controlReadyCacheEntry struct {
 // scopes this readiness scan does not normally run against (e.g. test fixtures
 // with no rig configured) and the sibling control-bead-processing path
 // (runControlDispatcherInStore) would already be failing loudly if it were a
-// real production gap.
+// real production gap. The second result identifies an expired bd snapshot:
+// its live query needs the same current connection settings as a new prime.
 //
 // The snapshots are taken over the SAME ledgers
 // runControlDispatcherWithStoreAndConfig dispatches against —
@@ -510,25 +512,25 @@ type controlReadyCacheEntry struct {
 // and the registry loser's CachingStores are pure in-memory snapshots
 // (CachedReady never touches a backing), so an overwritten entry is never a
 // use-after-close.
-func controlReadyCachesFor(dir, cityPath string, cfg *config.City) []*beads.CachingStore {
+func controlReadyCachesFor(dir, cityPath string, cfg *config.City) (caches []*beads.CachingStore, expiredBD bool) {
 	controlReadyCacheRegistry.mu.Lock()
 	entry, ok := controlReadyCacheRegistry.byDir[dir]
 	fresh := ok && time.Since(entry.primedAt) < controlReadyCacheTTL
 	dropsAtStart := controlReadyCacheRegistry.drops[dir]
 	controlReadyCacheRegistry.mu.Unlock()
 	if fresh {
-		return entry.caches
+		return entry.caches, false
 	}
 	if ok && controlReadyExpiredSnapshotTakesBatchedReady(dir, cityPath) {
 		// The expired entry stays: every later listing finds it expired too
 		// and takes the batched ready, until a drop deletes it and the
 		// listing after the drop primes a new one.
-		return nil
+		return nil, true
 	}
 
 	sources, owned, err := controlReadyCacheSourcesFn(dir, cityPath, cfg)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	// Release the scoped backing handles the instant the snapshot is fully in
 	// memory. NewCachingStore is passive here (nil onChange, StartReconciler is
@@ -549,12 +551,12 @@ func controlReadyCachesFor(dir, cityPath string, cfg *config.City) []*beads.Cach
 			}
 		}
 	}()
-	caches := make([]*beads.CachingStore, 0, len(sources))
+	caches = make([]*beads.CachingStore, 0, len(sources))
 	for _, source := range sources {
 		cs := beads.NewCachingStore(source, nil)
 		if err := cs.PrimeActive(); err != nil {
 			log.Printf("control-ready cache: pre-prime failed for %s: %v (falling back to a live bd query)", dir, err)
-			return nil
+			return nil, false
 		}
 		caches = append(caches, cs)
 	}
@@ -567,7 +569,7 @@ func controlReadyCachesFor(dir, cityPath string, cfg *config.City) []*beads.Cach
 		controlReadyCacheRegistry.byDir[dir] = &controlReadyCacheEntry{caches: caches, primedAt: time.Now()}
 	}
 	controlReadyCacheRegistry.mu.Unlock()
-	return caches
+	return caches, false
 }
 
 // controlReadyExpiredSnapshotTakesBatchedReady reports whether a listing that
@@ -684,10 +686,23 @@ func tryControlReadyFromCacheOrFallback(cityPath, workQuery, dir string, env map
 	envList := mergeRuntimeEnv(os.Environ(), env)
 
 	if !parsed.includeEphemeral {
-		if caches := controlReadyCachesFor(dir, cityPath, workflowServeCityConfig(cityPath)); len(caches) > 0 {
+		cfg := workflowServeCityConfig(cityPath)
+		caches, expiredBD := controlReadyCachesFor(dir, cityPath, cfg)
+		if len(caches) > 0 {
 			if ready, ok := cachedControlReadyUnion(caches); ok {
 				return beadsToHookBeads(evaluateControlReady(ready, parsed, envList)), true, nil
 			}
+		}
+		if expiredBD && cfg != nil {
+			// Serve reuses its startup environment across sweeps. A rig edit
+			// or managed restart can move Dolt without dropping the snapshot.
+			current, err := nativeDoltOpenEnvForScope(cityPath, cfg, dir)
+			if err != nil {
+				return nil, true, fmt.Errorf("resolving bd ready environment for %q: %w", dir, err)
+			}
+			env = maps.Clone(env)
+			clearProjectedDoltEnv(env)
+			env = mergeEnv(env, current)
 		}
 	}
 
