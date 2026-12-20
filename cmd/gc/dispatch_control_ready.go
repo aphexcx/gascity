@@ -517,15 +517,32 @@ func resolveReadyEnv(cityPath, root string, cfg *config.City) (map[string]string
 	return opts.rigEnv(context.Background(), cityPath, cfg, root)
 }
 
-// An empty direct port is also how the builders report a recoverable managed
-// outage. Socket, proxy and storage bindings legitimately replace a TCP port.
+// A recoverable managed outage clears both host and port. A legacy external
+// host can use the default port, and socket, proxy and storage bindings
+// legitimately replace a TCP port.
 func readyEnvMissingPort(cityPath, root string, env map[string]string) (bool, error) {
-	if env["GC_DOLT_PORT"] != "" || env["BEADS_DOLT_SERVER_SOCKET"] != "" ||
-		env["BEADS_DOLT_PROXIED_SERVER"] != "" || env["GC_BEADS_BACKEND"] == "doltlite" {
+	if env["GC_DOLT_HOST"] != "" || env["GC_DOLT_PORT"] != "" ||
+		env["BEADS_DOLT_SERVER_SOCKET"] != "" || env["BEADS_DOLT_PROXIED_SERVER"] != "" ||
+		env["GC_BEADS_BACKEND"] == "doltlite" {
 		return false, nil
 	}
 	bound, err := scopeStoreIsExternallyBound(cityPath, root)
 	return !bound, err
+}
+
+// A bd-owned server publishes both files in its own scope. A port alone
+// can be a managed compatibility mirror. Only the resolver validates the
+// endpoint, so use the existing stamps solely to decide when to retry.
+func readyEnvHasPublishedEndpoint(cityPath, root string, before map[string]*configFileStamp) bool {
+	present := func(path string) bool {
+		stamp := before[path]
+		return stamp != nil && stamp.info != nil
+	}
+	if present(managedDoltStatePath(cityPath)) || present(providerManagedDoltStatePath(cityPath)) {
+		return true
+	}
+	return present(filepath.Join(root, ".beads", "dolt-server.pid")) &&
+		present(filepath.Join(root, ".beads", "dolt-server.port"))
 }
 
 // readyEnv keeps the scope's last good projection for the lifetime of this
@@ -581,12 +598,11 @@ func (e *controlReadyCacheEntry) readyEnv(cityPath, dir string, cfg *config.City
 	}
 	e.inputs.lastErr = ""
 	// A published endpoint can recover without a write. Try the next
-	// sweep, then space out probes during a prolonged outage. With no
-	// state file there is no port to probe until a watched input changes.
+	// sweep, then space out probes during a prolonged outage. Otherwise
+	// wait for a watched input to change.
 	if missingPort {
-		state, provider := before[managedDoltStatePath(cityPath)], before[providerManagedDoltStatePath(cityPath)]
 		switch {
-		case (state == nil || state.info == nil) && (provider == nil || provider.info == nil):
+		case !readyEnvHasPublishedEndpoint(cityPath, root, before):
 			e.retryAt = time.Time{}
 		case e.retryAt.IsZero():
 			e.retryAt = start
