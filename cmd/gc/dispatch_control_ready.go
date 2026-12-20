@@ -21,7 +21,10 @@ import (
 // bd/jq processes per agent per tick. Wire that same readiness evaluation to
 // answer from an in-process CachingStore snapshot first, falling back to
 // exactly one batched `bd ready --json` call when the snapshot can't answer,
-// instead of the shell script's N separate `bd` invocations.
+// instead of the shell script's N separate `bd` invocations. On a scope whose
+// own ledger is read through the bd CLI, a listing that finds its snapshot
+// expired takes that one batched call too, instead of priming a new snapshot
+// (controlReadyExpiredSnapshotTakesBatchedReady).
 //
 // Why this hooks into nextWorkflowServeBeads (the default workflowServeList
 // implementation) rather than drainWorkflowServeWork: workflowServeList is a
@@ -60,7 +63,9 @@ const controlReadyExcludeType = "epic"
 const controlReadyFallbackLimit = 5000
 
 // controlReadyCacheTTL bounds how long a primed control-ready snapshot answers
-// a drain's listing before the next listing primes it again.
+// a drain's listing before the next listing reads the ledgers again: by
+// priming a new snapshot, or on a scope read through the bd CLI by the batched
+// ready (controlReadyExpiredSnapshotTakesBatchedReady).
 //
 // A snapshot is dropped sooner when it is known to be stale: when the drain has
 // just processed a control bead (its own writes changed the ledger), and when a
@@ -290,7 +295,9 @@ func beadsToHookBeads(items []beads.Bead) []hookBead {
 
 // controlReadyFallbackReady answers the batched ready scan the in-process cache
 // could not: dirty, still priming, or a bd compatibility mode that requires
-// --include-ephemeral (a tier CachedReady can't serve).
+// --include-ephemeral (a tier CachedReady can't serve). It also answers a
+// listing that finds the snapshot of a scope read through the bd CLI expired
+// (controlReadyExpiredSnapshotTakesBatchedReady).
 //
 // It reads whichever ledger(s) the control dispatcher will actually dispatch
 // against, which controlGraphBinding and controlGraphExtraLeg answer between
@@ -485,6 +492,12 @@ func controlReadyCachesFor(dir, cityPath string, cfg *config.City) []*beads.Cach
 	if fresh {
 		return entry.caches
 	}
+	if ok && controlReadyExpiredSnapshotTakesBatchedReady(dir, cityPath) {
+		// The expired entry stays: every later listing finds it expired too
+		// and takes the batched ready, until a drop deletes it and the
+		// listing after the drop primes a new one.
+		return nil
+	}
 
 	sources, owned, err := controlReadyCacheSourcesFn(dir, cityPath, cfg)
 	if err != nil {
@@ -523,6 +536,30 @@ func controlReadyCachesFor(dir, cityPath string, cfg *config.City) []*beads.Cach
 	controlReadyCacheRegistry.byDir[dir] = &controlReadyCacheEntry{caches: caches, primedAt: time.Now()}
 	controlReadyCacheRegistry.mu.Unlock()
 	return caches
+}
+
+// controlReadyExpiredSnapshotTakesBatchedReady reports whether a listing that
+// finds dir's snapshot expired answers with the batched ready
+// (controlReadyFallbackReady) instead of priming a new snapshot.
+//
+// It does when dir's own ledger is read through the bd CLI. There every read is
+// a bd process. A prime takes one per status and tier it lists (four), plus the
+// ready projection's when the scope holds work (six to seven on a live
+// dispatcher). The batched ready reads the same ready set, live, in one. The
+// snapshot's life is shorter than the follow loop's capped sleep
+// (controlReadyCacheTTL), so an idle dispatcher finds it expired at every
+// capped sweep, and each of those sweeps paid a whole prime for one listing.
+// A drop (invalidateControlReadyCache) still deletes the snapshot, and the
+// listing after a drop primes a new one, as before.
+//
+// A file or exec scope, and a city scope whose graph class relocated to the
+// binding, prime again as before. The batched bd ready cannot read a file or
+// exec ledger, and a relocated scope reads the binding in-process either way.
+func controlReadyExpiredSnapshotTakesBatchedReady(dir, cityPath string) bool {
+	if controlGraphRelocated(cityPath, dir) {
+		return false
+	}
+	return controlStoreIsBdCLI(rawBeadsProviderForScope(resolveStoreScopeRoot(cityPath, dir), cityPath))
 }
 
 // controlReadyCacheSources returns the ordered ledgers to snapshot, applying the
