@@ -1,6 +1,7 @@
 package nudgepoller
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -55,6 +56,88 @@ func TestWithPIDLockSerializesAndKeepsPerKeyLockFile(t *testing.T) {
 	if _, err := os.Stat(LockPath(dir)); err != nil {
 		t.Fatalf("shared lock file %q missing: %v", LockPath(dir), err)
 	}
+}
+
+// Probe through a separate open file description so the check cannot change
+// the holder's flock. A shared probe must conflict with an exclusive holder.
+func checkPollerLock(t *testing.T, path string, held bool) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close() //nolint:errcheck
+	if held {
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Fatalf("shared flock on %q = %v, want exclusive holder", path, err)
+		}
+	} else if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("exclusive flock on released %q: %v", path, err)
+	}
+}
+
+func TestWithPIDLockIfAvailableFreeKey(t *testing.T) {
+	dir := t.TempDir()
+	pid := filepath.Join(dir, "free.pid")
+	// Both entry points must exclude other holders of the same directory
+	// lock. Probe it inside each callback without racing two goroutines.
+	if err := WithDirLock(dir, func() error {
+		checkPollerLock(t, LockPath(dir), true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	if err := WithPIDLockIfAvailable(pid, func() error {
+		called = true
+		checkPollerLock(t, LockPath(dir), true)
+		checkPollerLock(t, pid+".lock", true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("skipped a free key")
+	}
+	checkPollerLock(t, pid+".lock", false)
+	checkPollerLock(t, LockPath(dir), false)
+}
+
+func TestWithPIDLockIfAvailableBusyKey(t *testing.T) {
+	dir := t.TempDir()
+	pid := filepath.Join(dir, "busy.pid")
+	holder, err := os.OpenFile(pid+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close() //nolint:errcheck
+	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	called := false
+	done := make(chan error, 1)
+	go func() {
+		done <- WithPIDLockIfAvailable(pid, func() error {
+			called = true
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		_ = syscall.Flock(int(holder.Fd()), syscall.LOCK_UN)
+		<-done
+		t.Fatal("waited for the holder to release a busy key")
+	}
+	if called {
+		t.Fatal("callback ran for a busy key")
+	}
+	checkPollerLock(t, pid+".lock", true)
+	checkPollerLock(t, LockPath(dir), false)
 }
 
 func TestWithDirLockAndWithPIDLockMutuallyExclude(t *testing.T) {

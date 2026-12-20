@@ -308,22 +308,17 @@ func TestNudgePollerReapAllowsUnrelatedSubmit(t *testing.T) {
 	if err := writeNudgePollerPID(env.pidPath, env.livePID); err != nil {
 		t.Fatal(err)
 	}
-	// Rendezvous at the first PID, then stall a later batch on a legacy
-	// writer between opening the PID file and publishing its live PID.
-	first := filepath.Join(dir, "000.pid")
-	if err := syscall.Mkfifo(first, 0o600); err != nil {
+	// Pause the sweep inside its first PID read. A separate writer keeps
+	// the next key busy until both the sweep and the submit have finished.
+	gate := filepath.Join(dir, "000.pid")
+	if err := syscall.Mkfifo(gate, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 64 {
-		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("001-%d.pid", i)), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	last := filepath.Join(dir, "002.pid")
-	if err := os.WriteFile(last, nil, 0o600); err != nil {
+	busy := filepath.Join(dir, "001.pid")
+	if err := os.WriteFile(busy, []byte("incomplete"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	writer, err := os.OpenFile(last+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	writer, err := os.OpenFile(busy+".lock", os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,34 +328,47 @@ func TestNudgePollerReapAllowsUnrelatedSubmit(t *testing.T) {
 	}
 	reaped := make(chan error, 1)
 	go func() { reaped <- reapStaleNudgePollers(env.cityPath) }()
-	w := openFIFOWriterOnceReaderReady(t, first, reaped)
+	w := openFIFOWriterOnceReaderReady(t, gate, reaped)
 	submitted := make(chan error, 1)
 	go func() { submitted <- pollerLockEntries()[1].call(env) }()
-	releaseFIFOWithPID(t, w, env.livePID)
+
+	// EOF makes the gate stale and lets the reaper release the directory
+	// lock. Either operation may finish first while the writer holds its key.
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case err := <-submitted:
 		if err != nil {
 			t.Fatal(err)
 		}
-	case err := <-reaped:
-		t.Fatalf("reap passed an in-progress PID write before submit returned: %v", err)
-	case <-time.After(10 * time.Second):
+	case <-time.After(hangBudget):
 		t.Fatal("unrelated submit blocked on sweep")
 	}
-	if _, err := os.Stat(last); err != nil {
-		t.Fatalf("reaped a PID being written: %v", err)
+	select {
+	case err := <-reaped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(hangBudget):
+		_ = syscall.Flock(int(writer.Fd()), syscall.LOCK_UN)
+		<-reaped
+		t.Fatal("reaper waited for the busy key")
 	}
-	if err := writeNudgePollerPID(last, env.livePID); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(gate); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale FIFO survived sweep: %v", err)
+	}
+	if data, err := os.ReadFile(busy); err != nil || string(data) != "incomplete" {
+		t.Fatalf("sweep changed a busy PID: %q, %v", data, err)
 	}
 	if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-reaped; err != nil {
+	if err := reapStaleNudgePollers(env.cityPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(last); err != nil {
-		t.Fatalf("reaper did not re-check live PID: %v", err)
+	if _, err := os.Stat(busy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("next sweep missed the released key: %v", err)
 	}
 }
 
