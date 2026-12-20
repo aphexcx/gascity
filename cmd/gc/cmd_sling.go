@@ -110,6 +110,9 @@ unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
 
+A routed bead no worker can claim (blocked by another bead, or open with a
+shipped gc.work_outcome) prints NOT CLAIMABLE with the cause and exits 4.
+
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
   gc sling my-rig/worker "write a README"   # create bead from text, then route
@@ -590,7 +593,7 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 	}
 
 	code := doSlingBatchWithJSON(opts, deps, store, jsonOutput, humanStdout, stdout, stderr)
-	if code == 0 && !opts.DryRun {
+	if (code == 0 || code == slingExitNotClaimable) && !opts.DryRun {
 		printClosedPoolSessionNameWarnings(opts, deps, stderr)
 	}
 	return code
@@ -1040,6 +1043,10 @@ func doSling(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, stderr
 	if result.NudgeAgent != nil {
 		doSlingNudge(result.NudgeAgent, deps.CityName, deps.CityPath, deps.Cfg, deps.SP, deps.Store, stdout, stderr)
 	}
+	if line, notClaimable := slingNotClaimableLine(opts, deps, result, stderr); notClaimable {
+		fmt.Fprintln(stdout, line) //nolint:errcheck // best-effort stdout
+		return slingExitNotClaimable
+	}
 	if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, false, "", stdout, stdout, stderr); handled {
 		return code
 	}
@@ -1135,10 +1142,21 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 	// Success only (never dry-run or error): surface a dashboard deep link
 	// when one resolves. Resolution failure degrades silently to no link.
 	dashboardURL, dashboardRunsList := slingDashboardURLHook(deps.CityPath, result)
-	if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, jsonOutput, dashboardURL, humanStdout, jsonStdout, stderr); handled {
-		return code
+	// A ticket the ready query leaves out is never claimed, so waiting for a
+	// claim would only delay the one line that says why.
+	notClaimableLine, notClaimable := slingNotClaimableLine(opts, deps, result, stderr)
+	if !notClaimable {
+		if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, jsonOutput, dashboardURL, humanStdout, jsonStdout, stderr); handled {
+			return code
+		}
 	}
 	if jsonOutput {
+		if notClaimable {
+			if code := writeSlingJSONResult(result, dashboardURL, jsonStdout, stderr, notClaimableLine); code != 0 {
+				return code
+			}
+			return slingExitNotClaimable
+		}
 		return writeSlingJSONResult(result, dashboardURL, jsonStdout, stderr)
 	}
 	if dashboardURL != "" {
@@ -1150,6 +1168,10 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 			suffix = " (new work can take a minute or two to appear)"
 		}
 		fmt.Fprintf(humanStdout, "Dashboard: %s%s\n", dashboardURL, suffix) //nolint:errcheck // best-effort stdout
+	}
+	if notClaimable {
+		fmt.Fprintln(humanStdout, notClaimableLine) //nolint:errcheck // best-effort stdout
+		return slingExitNotClaimable
 	}
 	return 0
 }
@@ -1191,9 +1213,10 @@ type slingJSONBatchSummary struct {
 	Idempotent    int    `json:"idempotent"`
 }
 
-func writeSlingJSONResult(result sling.SlingResult, dashboardURL string, stdout, stderr io.Writer) int {
+func writeSlingJSONResult(result sling.SlingResult, dashboardURL string, stdout, stderr io.Writer, extraWarnings ...string) int {
 	payload := slingJSONFromResult(result)
 	payload.DashboardURL = dashboardURL
+	payload.Warnings = append(payload.Warnings, extraWarnings...)
 	if err := writeCLIJSONLine(stdout, payload); err != nil {
 		fmt.Fprintf(stderr, "gc sling: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
