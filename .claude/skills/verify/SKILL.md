@@ -160,7 +160,7 @@ The fenced Make targets above are the commands of record. An agent on a machine 
 | Harmless | `check`, `test`, `test-mac`, `test-fsys-darwin-compile` | Duplicate unit gates or cross-compile a fixture. The serial suite exceeded its package deadline in measurement. |
 | Harmless | `lint-full`, `lint-new`, `lint-changed`, `lint-affected`, `fmt-check-changed` | Alternate scopes of the formatting and lint checks, with the same linter prerequisite. |
 | Harmless | `check-release-dist-ignore`, `check-routed-test-rows`, `check-split-topology-rows`, `check-inventories`, `check-residency-boundary` | Check repository inventories and boundaries. |
-| Harmless | `test-ci-policy`, `check-gomod-replace`, `check-native-dependency-surface`, `check-eventexport-isolation`, `check-core-boundary`, `test-native-doltlite-beads` | Additional CI policy, dependency and native-store checks. |
+| Harmless | `test-ci-policy`, `check-gomod-replace`, `check-native-dependency-surface`, `check-eventexport-isolation`, `check-core-boundary`, `check-private-values`, `test-native-doltlite-beads` | Additional CI policy, dependency, native-store and private-value checks. |
 | Harmless | `check-bd`, `check-docker`, `check-dolt`, `check-version-tag`, `print-cgo-env`, `check-icu`, `help` | Inspect local tool availability, environment or metadata. |
 | Harmless | `complexity`, `complexity-diff`, `complexity-check` | Inspect complexity. |
 | Harmless | `test-worker-core`, `test-worker-core-phase2` | Run deterministic transcript and continuation tests. |
