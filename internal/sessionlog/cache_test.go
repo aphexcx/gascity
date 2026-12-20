@@ -498,6 +498,66 @@ func TestTranscriptCacheAdmission(t *testing.T) {
 	})
 }
 
+func TestTranscriptCacheEvictsPendingLoad(t *testing.T) {
+	for _, reader := range []string{"readView", "readEntries"} {
+		t.Run(reader, func(t *testing.T) {
+			cache := newTranscriptCache()
+			path := filepath.Join(t.TempDir(), "pending.jsonl")
+			line := makeMsgLine("a", "", "user", "hello", "2026-06-01T10:00:00Z")
+			if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.Close() })
+			info, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Pause the first load with its descriptor open and slot locked.
+			// A second reader sees the unlink before the scan can be admitted.
+			slot := cache.getOrCreateSlot(path)
+			slot.mu.Lock()
+			defer slot.mu.Unlock()
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if reader == "readView" {
+				_, err = cache.readView(path, false, 0, "", "")
+			} else {
+				_, _, err = cache.readEntries(path)
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("second read = %v, want ErrNotExist", err)
+			}
+			err = cache.refreshSlotLocked(slot, f, fileIdentityFromInfo(info), info.Size(), info.ModTime().UnixNano(), true)
+			cache.finishRefresh(slot, err)
+			if err != nil || len(slot.cur.entries) != 1 {
+				t.Fatalf("first load failed to read the open file: %v", err)
+			}
+			if cache.slots[path] != nil || cache.loading[path] != nil || cache.lru.Len() != 0 || cache.totalBytes != 0 {
+				t.Errorf("removed file admitted after eviction: %d bytes", cache.totalBytes)
+			}
+		})
+	}
+}
+
+func TestTranscriptCacheTransientRefreshError(t *testing.T) {
+	cache := newTranscriptCache()
+	path := cacheSmallTranscript(t, cache, t.TempDir(), 0)
+	slot := cache.getOrCreateSlot(path)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	before, size := slot.cur, cache.totalBytes
+	cache.finishRefresh(slot, os.ErrDeadlineExceeded)
+	if cache.slots[path] != slot || slot.cur != before || cache.totalBytes != size {
+		t.Error("transient read failure discarded a cached snapshot")
+	}
+}
+
 func TestTranscriptCacheEvictsObsoleteSlot(t *testing.T) {
 	readView := func(path string) ([]*Entry, error) {
 		sess, err := ReadFile(path, 0)
@@ -510,7 +570,7 @@ func TestTranscriptCacheEvictsObsoleteSlot(t *testing.T) {
 		name string
 		read func(string) ([]*Entry, error)
 	}{{"ReadFile", readView}, {"ReadFileRecords", ReadFileRecords}} {
-		for _, change := range []string{"growth", "directory", "missing"} {
+		for _, change := range []string{"growth", "directory", "missing", "overlong"} {
 			t.Run(reader.name+"/"+change, func(t *testing.T) {
 				resetTranscriptCacheForTest()
 				t.Cleanup(resetTranscriptCacheForTest)
@@ -529,7 +589,13 @@ func TestTranscriptCacheEvictsObsoleteSlot(t *testing.T) {
 					t.Fatal("expected a full cache including the large transcript")
 				}
 
-				if change == "growth" {
+				switch change {
+				case "overlong":
+					// Append a sparse, unterminated line within the admission bound.
+					if err := os.Truncate(path, cache.slots[path].cur.size+maxParseLineBytes+1); err != nil {
+						t.Fatal(err)
+					}
+				case "growth":
 					f, err := os.OpenFile(path, os.O_WRONLY, 0)
 					if err != nil {
 						t.Fatal(err)
@@ -537,7 +603,7 @@ func TestTranscriptCacheEvictsObsoleteSlot(t *testing.T) {
 					t.Cleanup(func() { _ = f.Close() })
 					line := makeMsgLine("last", fmt.Sprintf("msg-%06d", count), "user", "new", "2026-06-01T12:01:00Z")
 					growPastAdmissionLimit(t, f, cache.slots[path].cur.size, line)
-				} else {
+				default:
 					if err := os.Remove(path); err != nil {
 						t.Fatal(err)
 					}
@@ -552,7 +618,8 @@ func TestTranscriptCacheEvictsObsoleteSlot(t *testing.T) {
 					if err != nil || len(entries) != count+1 || entries[count].UUID != "last" {
 						t.Fatalf("expected fresh contents, got %d entries, error %v", len(entries), err)
 					}
-				} else if err == nil || (change == "missing" && !errors.Is(err, os.ErrNotExist)) {
+				} else if err == nil || (change == "missing" && !errors.Is(err, os.ErrNotExist)) ||
+					(change == "overlong" && !errors.Is(err, bufio.ErrTooLong)) {
 					t.Fatalf("unexpected error for %s: %v", change, err)
 				}
 				if cache.slots[path] != nil || cache.totalBytes != wantBytes || cache.lru.Len() != len(small) {

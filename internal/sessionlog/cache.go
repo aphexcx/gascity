@@ -183,7 +183,7 @@ func (c *transcriptCache) getOrCreateSlot(cleanPath string) *cacheSlot {
 }
 
 // finishRefresh runs with slot.mu held. Only a successful, in-budget scan
-// can displace a cached transcript. A failed refresh leaves an old view intact.
+// can displace another transcript. Transient errors preserve the old view.
 func (c *transcriptCache) finishRefresh(slot *cacheSlot, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -194,6 +194,10 @@ func (c *transcriptCache) finishRefresh(slot *cacheSlot, err error) {
 		return // evicted or reset during the scan
 	}
 	if err != nil {
+		// The old snapshot cannot serve a file with an overlong line.
+		if !loading && errors.Is(err, bufio.ErrTooLong) {
+			c.removeLocked(slot)
+		}
 		return
 	}
 	newSize := slot.cur.estimatedHeap()
@@ -215,10 +219,11 @@ func (c *transcriptCache) finishRefresh(slot *cacheSlot, err error) {
 	c.evictLocked()
 }
 
-// evictPath releases a previously admitted file when a read bypasses finishRefresh.
+// evictPath drops both pending and admitted snapshots when a read bypasses finishRefresh.
 func (c *transcriptCache) evictPath(cleanPath string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	delete(c.loading, cleanPath)
 	if slot := c.slots[cleanPath]; slot != nil {
 		c.removeLocked(slot)
 	}
