@@ -14,9 +14,11 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/storeref"
 )
 
 // A stopped city must let go of its store. The supervisor's stop of one city
@@ -283,7 +285,10 @@ func TestStoppedCityHealthDoesNotRecoverManagedDolt(t *testing.T) {
 	writeMinimalCityToml(t, cityPath)
 	opsFile := writeStopLatchProviderFakes(t, cityPath)
 	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
+	t.Cleanup(func() {
+		lastBeadsProviderRecover.Delete(cityKey)
+		clearBeadsProviderStopped(cityPath)
+	})
 
 	if err := shutdownBeadsProvider(cityPath); err != nil {
 		t.Fatalf("shutdownBeadsProvider: %v", err)
@@ -308,7 +313,10 @@ func TestStoppedCityBdRetryDoesNotRecoverManagedDolt(t *testing.T) {
 	writeMinimalCityToml(t, cityPath)
 	writeStopLatchProviderFakes(t, cityPath)
 	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
+	t.Cleanup(func() {
+		lastBeadsProviderRecover.Delete(cityKey)
+		clearBeadsProviderStopped(cityPath)
+	})
 
 	origRunner := beadsExecCommandRunnerWithEnv
 	origRecover := recoverManagedBDCommand
@@ -346,4 +354,159 @@ func TestStoppedCityBdRetryDoesNotRecoverManagedDolt(t *testing.T) {
 	if attempts != 1 {
 		t.Fatalf("bd attempts = %d after the city's stop, want 1: a stopped city's store is not retried", attempts)
 	}
+}
+
+// TestCityForcedShutdownJoinsTheCompletionsSweep is the stop that does not wait
+// for run(): stopManagedCity's forced path calls shutdown() while run() is still
+// busy. shutdown() must not close the city's storage binding while the sweep
+// holds a read of the city's store, and the sweep must not read again after the
+// read in flight returns.
+func TestCityForcedShutdownJoinsTheCompletionsSweep(t *testing.T) {
+	const roots = 4
+	backing, journal := seedStopSweepCorpus(t, roots)
+	store := newStopSweepStore(backing, roots)
+	cr := newStopSweepCity(t, store, journal)
+	closed := make(chan struct{})
+	cr.storageRoutes = &storageRoutes{closers: []io.Closer{closeSignal(closed)}}
+	gate := store.holdFirstStepRead()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cr.startTickDeltaLanes(ctx, journal)
+	waitFor(t, store.entered, stopSweepWait, "the completions sweep holding its first root's step read")
+
+	forced := &atomic.Bool{}
+	forced.Store(true)
+	cr.forceStopShutdown = forced
+	shutDown := make(chan struct{})
+	go func() {
+		defer close(shutDown)
+		cr.shutdown()
+	}()
+	select {
+	case <-closed:
+		close(gate)
+		t.Fatal("shutdown() closed the city's storage binding while the completions sweep still held a read of the city's store")
+	case <-time.After(stopSweepHeld):
+	}
+	close(gate)
+	waitFor(t, shutDown, stopSweepWait, "shutdown() returning once the sweep's read was released")
+	waitFor(t, closed, stopSweepWait, "the storage binding's close")
+	if got := store.stepReads.Load(); got != 1 {
+		t.Fatalf("the sweep read %d roots' steps, want 1: it walked on after the forced shutdown canceled it", got)
+	}
+}
+
+// closeSignal is a storage-binding closer that closes its channel.
+type closeSignal chan struct{}
+
+func (c closeSignal) Close() error {
+	close(c)
+	return nil
+}
+
+// TestStoppedLanesNeverStart covers the order a forced stop can take:
+// shutdown() runs before run() reaches the delta lanes, which then never start.
+func TestStoppedLanesNeverStart(t *testing.T) {
+	var lanes tickDeltaLanesRun
+	if done := lanes.cancelLanes(); done != nil {
+		t.Fatal("lanes never started returned a wait channel")
+	}
+	if _, ok := lanes.begin(context.Background()); ok {
+		t.Fatal("lanes stopped before their start were started")
+	}
+	ran := false
+	lanes.goLoop(func() { ran = true })
+	if ran {
+		t.Fatal("a loop handed to stopped lanes ran")
+	}
+}
+
+// cancelOnListStore cancels a stop context on its first List, standing in for
+// a city stop that lands while a backstop pass reads its first work leg.
+type cancelOnListStore struct {
+	*countingRouteStore
+	stop func()
+}
+
+func (s *cancelOnListStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.stop()
+	return s.countingRouteStore.List(q)
+}
+
+// TestBackstopPassesReadNoLegAfterTheStop pins the bound on the stop's wait
+// for the two plan-walking backstops: once canceled, a pass finishes the work
+// leg it is reading and reads no other, and it reports itself partial so the
+// lane keeps the unread legs owed instead of counting them converged.
+func TestBackstopPassesReadNoLegAfterTheStop(t *testing.T) {
+	newPlan := func(t *testing.T, stop func()) (storeref.ResolvedPlan, []*countingRouteStore, beads.Store) {
+		t.Helper()
+		var once sync.Once
+		stopOnce := func() { once.Do(stop) }
+		work := &countingRouteStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{unroutedWorkBead("CW-1"), detachedOrphanWorkBead("CD-1")}, nil)}
+		rig := &countingRouteStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{unroutedWorkBead("RW-1"), detachedOrphanWorkBead("RD-1")}, nil)}
+		binding := &countingRouteStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{unroutedWorkBead("GB-1"), detachedOrphanWorkBead("GD-1")}, nil)}
+		topo := assembleResidencyTopology(
+			&config.City{Rigs: []config.Rig{{Name: "gascity", Path: "rigs/gascity"}}},
+			&cancelOnListStore{countingRouteStore: work, stop: stopOnce},
+			map[string]beads.Store{"gascity": &cancelOnListStore{countingRouteStore: rig, stop: stopOnce}},
+			[]storeref.ClassBinding{{
+				Classes: []coordclass.Class{coordclass.ClassGraph},
+				Leg: storeref.Leg{
+					Ref:   storeref.ClassRef([]coordclass.Class{coordclass.ClassGraph}),
+					Store: &cancelOnListStore{countingRouteStore: binding, stop: stopOnce},
+				},
+			}},
+			nil,
+		)
+		plan, err := storeref.Plan(storeref.RoutedWork{}, topo)
+		if err != nil {
+			t.Fatalf("Plan(RoutedWork): %v", err)
+		}
+		sessions := beads.NewMemStoreFrom(0, []beads.Bead{detachedOrphanSessionBead()}, nil)
+		return plan, []*countingRouteStore{work, rig, binding}, sessions
+	}
+	legsRead := func(stores []*countingRouteStore) int {
+		n := 0
+		for _, s := range stores {
+			if s.reads() > 0 || s.writes > 0 {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("route recovery", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		plan, stores, _ := newPlan(t, cancel)
+		report := newRouteRecoveryLane().backstopPass(ctx, plan, backstopReasonCadence)
+		if got := legsRead(stores); got != 1 {
+			t.Fatalf("the pass touched %d work legs after the stop landed in the first, want 1", got)
+		}
+		if !report.partial {
+			t.Fatal("a pass the stop cut short reported partial=false: the legs it never read would count as converged")
+		}
+	})
+	t.Run("detached orphans", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		plan, stores, sessions := newPlan(t, cancel)
+		report := newDetachedOrphanLane().backstopPass(ctx, plan, sessions, backstopReasonCadence)
+		if got := legsRead(stores); got != 1 {
+			t.Fatalf("the pass touched %d work legs after the stop landed in the first, want 1", got)
+		}
+		if !report.partial {
+			t.Fatal("a pass the stop cut short reported partial=false: the legs it never read would count as converged")
+		}
+	})
+	t.Run("control: an uncanceled pass reads every leg", func(t *testing.T) {
+		plan, stores, _ := newPlan(t, func() {})
+		if report := newRouteRecoveryLane().backstopPass(context.Background(), plan, backstopReasonCadence); report.partial {
+			t.Fatalf("an uncanceled pass reported partial (err=%v)", report.err)
+		}
+		if got := legsRead(stores); got != len(stores) {
+			t.Fatalf("an uncanceled pass touched %d of %d work legs", got, len(stores))
+		}
+	})
 }

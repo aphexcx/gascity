@@ -1,0 +1,47 @@
+package main
+
+import (
+	"errors"
+	"sync"
+)
+
+// stoppedBeadsProviders holds the cities whose bead provider this process has
+// shut down (shutdownBeadsProvider) and not started again
+// (startBeadsLifecycle), keyed by normalized city path.
+//
+// It is the stop latch the provider's recovery paths consult. A reader of the
+// city's store that outlives the city's stop finds the managed Dolt server
+// gone, and both recovery paths answer that by starting it again: the health
+// path's recover op (healthBeadsProviderContext) and the store runner's
+// transport retry (bdCommandRunnerWithManagedRetryErrContext). The 30s recover
+// cooldown paces recoveries of a running city; it does not stop one of a
+// stopped city. Every gc spawner of the provider's recover op runs through one
+// of these two paths, and the script's recover op is what runs
+// `gc dolt-state recover-managed`.
+//
+// The latch is process memory, not a file: it says what this process did to
+// the city, and a process that never stopped the city has nothing to refuse.
+var stoppedBeadsProviders sync.Map // normalized cityPath → struct{}
+
+// errBeadsProviderStopped is the refusal a stopped city's recovery paths
+// return in place of starting its managed Dolt server again.
+var errBeadsProviderStopped = errors.New("the city's bead provider was stopped; managed Dolt recovery is refused until the city starts again")
+
+// latchBeadsProviderStopped records that this process is stopping the city's
+// bead provider.
+func latchBeadsProviderStopped(cityPath string) {
+	stoppedBeadsProviders.Store(normalizePathForCompare(cityPath), struct{}{})
+}
+
+// clearBeadsProviderStopped records that this process is starting the city's
+// bead provider again.
+func clearBeadsProviderStopped(cityPath string) {
+	stoppedBeadsProviders.Delete(normalizePathForCompare(cityPath))
+}
+
+// beadsProviderStopped reports whether this process stopped the city's bead
+// provider and has not started it since.
+func beadsProviderStopped(cityPath string) bool {
+	_, stopped := stoppedBeadsProviders.Load(normalizePathForCompare(cityPath))
+	return stopped
+}

@@ -161,6 +161,10 @@ type CityRuntime struct {
 	detachedOrphan     *detachedOrphanLane
 	detachedOrphanOnce sync.Once
 
+	// tickDeltaLanes is the lifecycle of the three lanes' background loops
+	// (tick_delta_lanes_lifecycle.go): run() and shutdown() wait for them.
+	tickDeltaLanes tickDeltaLanesRun
+
 	// orderTrackingRetention is the closed order-tracking retention lane: the
 	// pass that runs on its own goroutine so the loop never waits on it
 	// (order_tracking_retention_lane.go). It owns the pass's interval stamp.
@@ -737,6 +741,10 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// would leave the scan's own duration as a hole no lane is watching. The
 	// overlap costs nothing — both passes are idempotent.
 	cr.startTickDeltaLanes(ctx, cr.routeRecoveryEventProvider())
+	// The lanes read and write the city's stores; run() returns only after their
+	// loops have, so the supervisor stops the city's bead provider behind them.
+	// Deferred after shutdown(), so it runs before it.
+	defer cr.stopTickDeltaLanes()
 	// This is the lane's startup backstop, and it is the LAST full scan on the
 	// critical path: from here the tick sees only the event-fed delta pass, and
 	// the authoritative scan runs on cadence in the background lane.
@@ -4460,6 +4468,10 @@ func (cr *CityRuntime) shutdown() {
 		// cancels it here and waits for it only just before that close, so the
 		// session stops are not held up by the lane's store call in flight.
 		retentionLaneDone := cr.cancelOrderTrackingRetentionLane()
+		// The delta lanes' loops read and write the same stores, and run()
+		// stops them before calling shutdown() just the same; a forced stop
+		// cancels them here and waits for them beside the retention lane.
+		deltaLanesDone := cr.tickDeltaLanes.cancelLanes()
 		// The storage binding's engine is opened once per process and closed
 		// once, at the very end of this one — deferred first so it runs last.
 		//
@@ -4476,6 +4488,9 @@ func (cr *CityRuntime) shutdown() {
 		defer func() {
 			if retentionLaneDone != nil {
 				<-retentionLaneDone
+			}
+			if deltaLanesDone != nil {
+				<-deltaLanesDone
 			}
 			// Stop naming these routes before closing them: a sweep that
 			// resolved its bindings from a closed handle would answer every leg

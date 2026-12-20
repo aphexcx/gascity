@@ -3,6 +3,7 @@
 package executionevent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -904,6 +905,15 @@ type CompletionBackstopResult struct {
 
 // Pass visits at most ChunkSize roots, resuming from the last Pass's cursor.
 func (b *CompletionBackstop) Pass(recorder events.Provider, graphStores []beads.GraphStore, actor string) CompletionBackstopResult {
+	return b.PassContext(context.Background(), recorder, graphStores, actor)
+}
+
+// PassContext is Pass bounded by ctx. Once ctx has ended it starts no further
+// store read: it stops before the next store's root list and before the next
+// root, keeps the cursor after the last root it visited, and reports the sweep
+// incomplete, so the next Pass resumes where this one stopped. A store call
+// already in flight when ctx ends runs to its end; stores take no context.
+func (b *CompletionBackstop) PassContext(ctx context.Context, recorder events.Provider, graphStores []beads.GraphStore, actor string) CompletionBackstopResult {
 	var result CompletionBackstopResult
 	if recorder == nil || len(graphStores) == 0 {
 		result.SweepComplete = true
@@ -916,6 +926,9 @@ func (b *CompletionBackstop) Pass(recorder events.Provider, graphStores []beads.
 	}
 	for b.storeIndex < len(graphStores) {
 		if b.ChunkSize > 0 && result.RootsVisited >= b.ChunkSize {
+			return result
+		}
+		if ctx.Err() != nil {
 			return result
 		}
 		graphStore := graphStores[b.storeIndex]
@@ -948,10 +961,15 @@ func (b *CompletionBackstop) Pass(recorder events.Provider, graphStores []beads.
 			}
 		}
 		chunk := remaining[:budget]
-		result.Emitted += reconcileRoots(recorder, graphStore, chunk, &b.index, actor)
-		result.RootsVisited += len(chunk)
-		if len(chunk) > 0 {
-			b.afterRootID = chunk[len(chunk)-1].ID
+		emitted, visited := reconcileRootsContext(ctx, recorder, graphStore, chunk, &b.index, actor)
+		result.Emitted += emitted
+		result.RootsVisited += visited
+		if visited > 0 {
+			b.afterRootID = chunk[visited-1].ID
+		}
+		if visited < len(chunk) {
+			// ctx ended between two roots of the chunk.
+			return result
 		}
 		if len(chunk) == len(remaining) {
 			b.advanceStore()
@@ -1090,8 +1108,19 @@ func storeFanSignature(graphStores []beads.GraphStore) string {
 // one pass cannot emit the same fact twice across stores. Each root's converged
 // stamp is written or cleared from the signals its step pass gathered.
 func reconcileRoots(recorder events.Recorder, graphStore beads.GraphStore, roots []beads.Bead, completed *CompletedFactIndex, actor string) int {
-	emitted := 0
+	emitted, _ := reconcileRootsContext(context.Background(), recorder, graphStore, roots, completed, actor)
+	return emitted
+}
+
+// reconcileRootsContext is reconcileRoots bounded by ctx: once ctx has ended it
+// starts no further root. It reports the facts it emitted and how many of roots,
+// from the front, it visited.
+func reconcileRootsContext(ctx context.Context, recorder events.Recorder, graphStore beads.GraphStore, roots []beads.Bead, completed *CompletedFactIndex, actor string) (emitted, visited int) {
 	for _, root := range roots {
+		if ctx.Err() != nil {
+			return emitted, visited
+		}
+		visited++
 		if root.Metadata[beadmeta.KindMetadataKey] != beadmeta.KindWorkflow ||
 			root.Metadata[beadmeta.FormulaContractMetadataKey] != beadmeta.FormulaContractGraphV2 {
 			continue
@@ -1104,7 +1133,7 @@ func reconcileRoots(recorder events.Recorder, graphStore beads.GraphStore, roots
 		emitted += emittedForRoot
 		applyConvergenceStamp(graphStore, root, len(rows), emittedForRoot, unconfirmedForRoot, everyStepClosed)
 	}
-	return emitted
+	return emitted, visited
 }
 
 // reconcileRootSteps records the completion facts the journal is missing for one

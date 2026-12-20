@@ -144,6 +144,12 @@ func (cr *CityRuntime) recoverUnroutedWorkRoutes() {
 
 // runRouteRecoveryBackstop executes one authoritative pass and reports it.
 func (cr *CityRuntime) runRouteRecoveryBackstop(reason string) routeRecoveryReport {
+	return cr.runRouteRecoveryBackstopContext(context.Background(), reason)
+}
+
+// runRouteRecoveryBackstopContext is runRouteRecoveryBackstop bounded by ctx:
+// once ctx ends the pass reads no further work leg.
+func (cr *CityRuntime) runRouteRecoveryBackstopContext(ctx context.Context, reason string) routeRecoveryReport {
 	lane := cr.routeRecoveryLaneOf()
 	if !lane.beginBackstop() {
 		// Another pass is already reading the same state. On a large city the
@@ -163,7 +169,7 @@ func (cr *CityRuntime) runRouteRecoveryBackstop(reason string) routeRecoveryRepo
 		return routeRecoveryReport{lane: "backstop", reason: reason, err: err}
 	}
 	started := time.Now()
-	report := lane.backstopPass(plan, reason)
+	report := lane.backstopPass(ctx, plan, reason)
 	report.duration = time.Since(started)
 	lane.noteBackstopRan(time.Now(), reason, report.partial || report.err != nil)
 	cr.logRouteRecovery(report)
@@ -224,7 +230,13 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 	route := cr.routeRecoveryLaneOf()
 	completions := cr.completionsLaneOf()
 	orphans := cr.detachedOrphanLaneOf()
-	watchJournalForDeltaLanes(ctx, prov,
+	// The loops read and write the city's stores, so a city stop waits for them
+	// (stopTickDeltaLanes) before the city's bead provider is stopped.
+	laneCtx, ok := cr.tickDeltaLanes.begin(ctx)
+	if !ok {
+		return
+	}
+	watchJournalForDeltaLanes(laneCtx, prov,
 		func() {
 			route.force(backstopReasonCursorGap)
 			completions.force()
@@ -237,9 +249,9 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 			orphans.observe(evt)
 			cr.absorbCompletionFact(evt)
 		})
-	go cr.runRouteRecoveryBackstopLoop(ctx, route)
-	go cr.runCompletionsSweepLoop(ctx, completions)
-	go cr.runDetachedOrphanBackstopLoop(ctx, orphans)
+	cr.tickDeltaLanes.goLoop(func() { cr.runRouteRecoveryBackstopLoop(laneCtx, route) })
+	cr.tickDeltaLanes.goLoop(func() { cr.runCompletionsSweepLoop(laneCtx, completions) })
+	cr.tickDeltaLanes.goLoop(func() { cr.runDetachedOrphanBackstopLoop(laneCtx, orphans) })
 }
 
 // runRouteRecoveryBackstopLoop polls the route-recovery cadence off-tick.
@@ -253,7 +265,7 @@ func (cr *CityRuntime) runRouteRecoveryBackstopLoop(ctx context.Context, lane *r
 		case <-ticker.C:
 		}
 		if reason, due := lane.backstopDue(time.Now()); due {
-			cr.safeTick(func() { cr.runRouteRecoveryBackstop(reason) }, "route-recovery-backstop")
+			cr.safeTick(func() { cr.runRouteRecoveryBackstopContext(ctx, reason) }, "route-recovery-backstop")
 		}
 	}
 }
