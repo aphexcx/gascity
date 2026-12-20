@@ -25,16 +25,18 @@ const slingExitNotClaimable = 4
 //
 // Only a route of the ticket itself is read: a formula launch, a graph
 // workflow, a batch expansion and a dry run route something else or nothing.
-// A ticket the store cannot read back is not reported: without positive
-// evidence there is nothing to name. Any other read failure is reported on
-// stderr and leaves the sling's own result standing.
+// Every read is an exact-id list read, never Get, so none moves the store's
+// .beads/last-touched off the ticket the route just wrote. A ticket the store
+// cannot read back is not reported: without positive evidence there is nothing
+// to name. Any other read failure is reported on stderr and leaves the sling's
+// own result standing.
 func slingNotClaimableLine(opts slingOpts, deps slingDeps, result sling.SlingResult, stderr io.Writer) (string, bool) {
 	if !slingRoutedTheTicket(opts, result) || deps.Store == nil {
 		return "", false
 	}
 	beadID := strings.TrimSpace(result.BeadID)
 	live := beads.HandlesFor(deps.Store).Live
-	ticket, err := live.Get(beadID)
+	ticket, err := beads.ReadExactID(live, beadID)
 	if errors.Is(err, beads.ErrNotFound) {
 		return "", false
 	}

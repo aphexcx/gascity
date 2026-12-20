@@ -1,7 +1,10 @@
 package beads_test
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -373,5 +376,103 @@ func TestReopenedWorkRecordReset(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// fakeBdLedger answers the bd verbs a readiness explanation can run, the way bd
+// does, and records the shown id the way bd show does: bd show writes it to
+// .beads/last-touched, the default target of a later bd update or bd close
+// given no id. bd list, bd dep list and bd ready leave it alone.
+type fakeBdLedger struct {
+	rows        map[string]map[string]any
+	deps        map[string][]map[string]any
+	ready       []string
+	lastTouched string
+	calls       []string
+}
+
+func (f *fakeBdLedger) run(_, _ string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, strings.Join(args, " "))
+	rowsFor := func(ids []string) ([]byte, error) {
+		out := []map[string]any{}
+		for _, id := range ids {
+			if row, ok := f.rows[id]; ok {
+				out = append(out, row)
+			}
+		}
+		return json.Marshal(out)
+	}
+	switch {
+	case len(args) >= 3 && args[0] == "show":
+		id := args[len(args)-1]
+		if _, ok := f.rows[id]; !ok {
+			return nil, errors.New("no issue found matching " + id)
+		}
+		f.lastTouched = id
+		return rowsFor([]string{id})
+	case len(args) >= 2 && args[0] == "list" && args[len(args)-2] == "--id":
+		return rowsFor(strings.Split(args[len(args)-1], ","))
+	case len(args) >= 3 && args[0] == "dep" && args[1] == "list":
+		edges := f.deps[args[2]]
+		if edges == nil {
+			edges = []map[string]any{}
+		}
+		return json.Marshal(edges)
+	case len(args) >= 1 && args[0] == "ready":
+		return rowsFor(f.ready)
+	}
+	return nil, fmt.Errorf("fake bd: unexpected command %q", strings.Join(args, " "))
+}
+
+func fakeBdRow(id, status, typ string) map[string]any {
+	return map[string]any{"id": id, "title": id, "status": status, "issue_type": typ}
+}
+
+func fakeBdEdge(id, typ string) map[string]any {
+	return map[string]any{"id": id, "title": id, "status": "open", "issue_type": "task", "dependency_type": typ}
+}
+
+func readOneByList(t *testing.T, store beads.Store, id string) beads.Bead {
+	t.Helper()
+	rows, err := store.List(beads.ListQuery{IDs: []string{id}, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("List(%s) = %v, %v; want the one row", id, rows, err)
+	}
+	return rows[0]
+}
+
+// No read of the explanation moves the store's last-touched ticket: on a bd
+// store every bead it reads (the ticket's blockers and its parent chain) comes
+// through the exact-id list, never bd show.
+func TestExplainReadyExclusionNeverMovesLastTouched(t *testing.T) {
+	ledger := &fakeBdLedger{
+		rows: map[string]map[string]any{
+			"wk-child":  fakeBdRow("wk-child", "open", "task"),
+			"wk-parent": fakeBdRow("wk-parent", "open", "epic"),
+			"wk-gate":   fakeBdRow("wk-gate", "open", "gate"),
+			"wk-holder": fakeBdRow("wk-holder", "closed", "task"),
+		},
+		deps: map[string][]map[string]any{
+			"wk-child":  {fakeBdEdge("wk-parent", "parent-child"), fakeBdEdge("wk-holder", "related")},
+			"wk-parent": {fakeBdEdge("wk-gate", "blocks")},
+		},
+		ready:       []string{"wk-gate", "wk-holder"},
+		lastTouched: "wk-child",
+	}
+	store := beads.NewBdStore(t.TempDir(), ledger.run)
+	child := readOneByList(t, store, "wk-child")
+
+	got, excluded, err := beads.ExplainReadyExclusion(store, child)
+
+	if err != nil || !excluded || got.BlockedBy.ID != "wk-parent" || got.Holder.ID != "wk-gate" {
+		t.Fatalf("ExplainReadyExclusion = (kind %q, by %q, holder %q, %v, %v), want blocked by wk-parent held by wk-gate", got.Kind, got.BlockedBy.ID, got.Holder.ID, excluded, err)
+	}
+	if ledger.lastTouched != "wk-child" {
+		t.Fatalf("last-touched = %q after the explanation, want wk-child; bd calls: %q", ledger.lastTouched, ledger.calls)
+	}
+	for _, call := range ledger.calls {
+		if strings.HasPrefix(call, "show") {
+			t.Fatalf("the explanation ran bd %s, which moves .beads/last-touched; bd calls: %q", call, ledger.calls)
+		}
 	}
 }

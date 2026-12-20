@@ -37,10 +37,39 @@ type ReadyExclusion struct {
 }
 
 // ReadyExclusionReader is the read surface ExplainReadyExclusion needs. Both a
-// Store and its live handle (HandlesFor(store).Live) satisfy it.
+// Store and its live handle (HandlesFor(store).Live) satisfy it. It has no Get:
+// on a BdStore Get is bd show, which records the shown id in .beads/last-touched
+// and so moves the default target of a later interactive bd update or bd close.
+// Every bead is read through the exact-id list instead (ReadExactID).
 type ReadyExclusionReader interface {
-	Get(id string) (Bead, error)
+	ExactIDReader
 	DepList(id, direction string) ([]Dep, error)
+}
+
+// ExactIDReader is the list read ReadExactID needs.
+type ExactIDReader interface {
+	List(query ListQuery) ([]Bead, error)
+}
+
+// ReadExactID reads the bead with exactly this id through List, closed beads and
+// both tiers included. On a BdStore that is bd list --id, which leaves
+// .beads/last-touched alone where Get's bd show would move it. An id the read
+// does not return is ErrNotFound; a failed read is its error, never absence. A
+// partial read that carries the bead answers with it.
+func ReadExactID(r ExactIDReader, id string) (Bead, error) {
+	if id == "" {
+		return Bead{}, fmt.Errorf("reading an empty id: %w", ErrNotFound)
+	}
+	rows, err := r.List(ListQuery{IDs: []string{id}, IncludeClosed: true, TierMode: TierBoth, Live: true})
+	for _, b := range rows {
+		if b.ID == id {
+			return b, nil
+		}
+	}
+	if err != nil {
+		return Bead{}, fmt.Errorf("reading %s: %w", id, err)
+	}
+	return Bead{}, fmt.Errorf("reading %s: %w", id, ErrNotFound)
 }
 
 // readyExclusionMaxDepth bounds the parent-chain walk. Real chains are a few
@@ -73,6 +102,9 @@ const readyExclusionMaxDepth = 32
 // reported held. And a file or in-memory store's own Ready does not carry
 // blocking down parent-child edges, so on such a store a child of a held parent
 // is reported held although that store's Ready offers it.
+//
+// Every bead is read by the exact-id list (ReadExactID), so no read moves
+// .beads/last-touched.
 func ExplainReadyExclusion(store ReadyExclusionReader, b Bead) (ReadyExclusion, bool, error) {
 	if b.Status != "open" {
 		return ReadyExclusion{}, false, nil
@@ -172,12 +204,12 @@ func (w readyExclusionWalk) get(id string) (Bead, bool, error) {
 	if id == "" {
 		return Bead{}, false, nil
 	}
-	b, err := w.store.Get(id)
+	b, err := ReadExactID(w.store, id)
 	if errors.Is(err, ErrNotFound) {
 		return Bead{}, false, nil
 	}
 	if err != nil {
-		return Bead{}, false, fmt.Errorf("reading %s: %w", id, err)
+		return Bead{}, false, err
 	}
 	return b, true, nil
 }

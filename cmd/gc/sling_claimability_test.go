@@ -324,3 +324,135 @@ func TestSlingNotClaimableUnderConfirmStampsDispatch(t *testing.T) {
 		t.Fatalf("dispatch stamp = (%q, %q), want both set", b.Metadata[dispatchAtMetadataKey], b.Metadata[dispatchByMetadataKey])
 	}
 }
+
+// slingBdLedger stands in for bd over a few tickets and keeps bd's
+// .beads/last-touched: bd show and bd update record the (first) id they name,
+// and that id is what a later bd update or bd close given no id acts on. bd
+// list, bd dep list and bd ready leave it alone.
+type slingBdLedger struct {
+	rows        map[string]map[string]any
+	order       []string
+	deps        map[string][]map[string]any
+	lastTouched string
+	calls       []string
+}
+
+func newSlingBdLedger() *slingBdLedger {
+	return &slingBdLedger{rows: map[string]map[string]any{}, deps: map[string][]map[string]any{}}
+}
+
+func (f *slingBdLedger) add(id, typ string) {
+	f.rows[id] = map[string]any{"id": id, "title": id, "status": "open", "issue_type": typ, "metadata": map[string]any{}}
+	f.order = append(f.order, id)
+}
+
+func (f *slingBdLedger) edge(from, to, typ string) {
+	f.deps[from] = append(f.deps[from], map[string]any{"id": to, "title": to, "status": "open", "issue_type": "task", "dependency_type": typ})
+}
+
+func (f *slingBdLedger) rowsFor(ids []string) ([]byte, error) {
+	out := []map[string]any{}
+	for _, id := range ids {
+		if row, ok := f.rows[id]; ok {
+			out = append(out, row)
+		}
+	}
+	return json.Marshal(out)
+}
+
+func (f *slingBdLedger) run(_, _ string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, strings.Join(args, " "))
+	for _, a := range args {
+		if a == "--help" {
+			return []byte("bd help"), nil
+		}
+	}
+	var positional []string
+	for i := 1; i < len(args); i++ {
+		switch {
+		case strings.HasPrefix(args[i], "--") && strings.Contains(args[i], "="):
+		case args[i] == "--json" || args[i] == "--all" || strings.HasPrefix(args[i], "--include-"):
+		case strings.HasPrefix(args[i], "-"):
+			i++
+		default:
+			positional = append(positional, args[i])
+		}
+	}
+	switch {
+	case args[0] == "show":
+		if len(positional) == 0 {
+			return nil, errors.New("fake bd: show without an id")
+		}
+		if _, ok := f.rows[positional[0]]; !ok {
+			return nil, errors.New("no issue found matching " + positional[0])
+		}
+		f.lastTouched = positional[0]
+		return f.rowsFor(positional)
+	case args[0] == "list":
+		for i := range args {
+			if args[i] == "--id" && i+1 < len(args) {
+				return f.rowsFor(strings.Split(args[i+1], ","))
+			}
+		}
+		return f.rowsFor(f.order)
+	case args[0] == "dep" && len(args) > 2 && args[1] == "list":
+		edges := f.deps[args[2]]
+		if edges == nil {
+			edges = []map[string]any{}
+		}
+		return json.Marshal(edges)
+	case args[0] == "ready":
+		return f.rowsFor(f.order)
+	case args[0] == "update":
+		if len(positional) == 0 {
+			return nil, errors.New("fake bd: update without an id")
+		}
+		row, ok := f.rows[positional[0]]
+		if !ok {
+			return nil, errors.New("no issue found matching " + positional[0])
+		}
+		f.lastTouched = positional[0]
+		meta := row["metadata"].(map[string]any)
+		for i := 1; i+1 < len(args); i++ {
+			switch args[i] {
+			case "--set-metadata":
+				if k, v, ok := strings.Cut(args[i+1], "="); ok {
+					meta[k] = v
+				}
+			case "--status":
+				row["status"] = args[i+1]
+			case "--assignee":
+				row["assignee"] = args[i+1]
+			}
+		}
+		return f.rowsFor(positional[:1])
+	}
+	return nil, errors.New("fake bd: unexpected command " + strings.Join(args, " "))
+}
+
+// The gate's sequence: on a bd store (not proxied), with confirmation off,
+// gc sling worker wk-child --force --no-convoy and then a bare bd update: the
+// update must still land on wk-child, the ticket sling routed. No diagnostic
+// read of the claimability check may move .beads/last-touched onto the
+// parent.
+func TestSlingClaimabilityKeepsTheRoutedTicketLastTouched(t *testing.T) {
+	ledger := newSlingBdLedger()
+	ledger.add("wk-child", "task")
+	ledger.add("wk-parent", "task")
+	ledger.edge("wk-child", "wk-parent", "parent-child")
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.Store = beads.NewBdStore(t.TempDir(), ledger.run)
+	opts := testOpts(config.Agent{Name: "worker", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(3)}, "wk-child")
+	opts.Force = true
+	opts.NoConvoy = true
+
+	code := doSling(opts, deps, deps.Store, stdout, stderr)
+
+	if code != 0 {
+		t.Fatalf("doSling = %d, want 0; stdout=%q stderr=%q; bd calls: %q", code, stdout.String(), stderr.String(), ledger.calls)
+	}
+	if ledger.lastTouched != "wk-child" {
+		t.Fatalf("a bare bd update after the sling would act on %q, want wk-child; bd calls: %q", ledger.lastTouched, ledger.calls)
+	}
+}

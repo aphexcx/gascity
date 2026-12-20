@@ -26,11 +26,12 @@ import (
 // The prior state is the write guard's own pre-mutation read, so a bead the
 // guard could not read is left alone: without it the transition is unknown,
 // and releasing an in_progress bead to open must keep its record. Each bead is
-// re-read live before the write, so a reopen that did not land never loses its
-// closed record; that re-read, not bd's exit code, decides, because bd can
-// reopen some ids of a batch and still exit non-zero. Returns the exit code to
-// report: bd's own non-zero code, or 1 when a clear failed after bd succeeded,
-// after naming the one command that finishes it by hand.
+// re-read live by the exact-id list (beads.ReadExactID, which never moves
+// .beads/last-touched) before the write, so a reopen that did not land never
+// loses its closed record; that re-read, not bd's exit code, decides, because
+// bd can reopen some ids of a batch and still exit non-zero. Returns the exit
+// code to report: bd's own non-zero code, or 1 when a clear failed after bd
+// succeeded, after naming the one command that finishes it by hand.
 func clearReopenedWorkRecords(code int, bdArgs []string, store beads.Store, prior map[string]beads.Bead, stderr io.Writer) int {
 	if store == nil || len(prior) == 0 || !bdArgsReopen(bdArgs) {
 		return code
@@ -40,12 +41,13 @@ func clearReopenedWorkRecords(code int, bdArgs []string, store beads.Store, prio
 		return code
 	}
 	commandWrites := bdArgsWriteWorkRecord(bdArgs)
+	reader := beads.HandlesFor(store).Live
 	for _, id := range ids {
 		before, known := prior[id]
 		if !known || beads.ReopenedWorkRecordReset(before) == nil {
 			continue
 		}
-		now, err := liveBeadRead(store, id)
+		now, err := beads.ReadExactID(reader, id)
 		switch {
 		case err != nil && code != 0:
 			// bd already reported its own failure and the bead's state is

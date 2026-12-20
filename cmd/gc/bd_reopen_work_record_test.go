@@ -395,6 +395,10 @@ func (unreadableAfterWriteStore) Get(string) (beads.Bead, error) {
 	return beads.Bead{}, errors.New("store went away")
 }
 
+func (unreadableAfterWriteStore) List(beads.ListQuery) ([]beads.Bead, error) {
+	return nil, errors.New("store went away")
+}
+
 // When bd itself failed and the bead cannot be re-read, its state is unknown:
 // nothing is written and nothing beyond bd's own error is reported.
 func TestClearReopenedWorkRecordsKeepsRecordWhenBdFailedAndStateUnknown(t *testing.T) {
@@ -660,5 +664,37 @@ func TestClearReopenedWorkRecordsFailedClearNamesOnlyItsOwnKeys(t *testing.T) {
 				t.Fatalf("%s = %q, want the newer value kept", tc.newerKey, v)
 			}
 		})
+	}
+}
+
+// getRecordingStore notes every Get: on a bd store Get is bd show, which moves
+// .beads/last-touched.
+type getRecordingStore struct {
+	*beads.MemStore
+	gets []string
+}
+
+func (s *getRecordingStore) Get(id string) (beads.Bead, error) {
+	s.gets = append(s.gets, id)
+	return s.MemStore.Get(id)
+}
+
+// The reopen's live re-read is the exact-id list read, never Get.
+func TestClearReopenedWorkRecordsReReadsWithoutGet(t *testing.T) {
+	store := &getRecordingStore{MemStore: beads.NewMemStoreFrom(10, []beads.Bead{{ID: "wk-again", Status: "open", Metadata: reopenTestShipped()}}, nil)}
+	var stderr bytes.Buffer
+
+	code := clearReopenedWorkRecords(0, []string{"reopen", "wk-again"}, store,
+		map[string]beads.Bead{"wk-again": {ID: "wk-again", Status: "closed", Metadata: reopenTestShipped()}}, &stderr)
+
+	if code != 0 {
+		t.Fatalf("code = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if len(store.gets) != 0 {
+		t.Fatalf("the reopen read %v through Get, which on a bd store is bd show and moves .beads/last-touched", store.gets)
+	}
+	got, _ := store.MemStore.Get("wk-again")
+	if got.Metadata[beadmeta.WorkOutcomeMetadataKey] != "" || got.Metadata[beadmeta.WorkCommitMetadataKey] != "" {
+		t.Fatalf("work record = %v, want cleared", got.Metadata)
 	}
 }
