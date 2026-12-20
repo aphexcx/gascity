@@ -483,21 +483,25 @@ func (c closeSignal) Close() error {
 }
 
 // sessionStopWitness is the city's runtime provider, watched for shutdown()'s
-// session stop: shutdown() drains the order dispatchers and then lists the
-// sessions it stops, so the first ListRunning after the drain is that stop.
+// session stop: reached closes when the stop's interrupt reaches the session
+// named session. Its interrupt ends the session, as an agent's own exit on
+// its interrupt does, so the graceful stop does not wait out its budget.
 type sessionStopWitness struct {
-	runtime.Provider
+	*runtime.Fake
 
-	drained atomic.Bool
+	session string
 	reached chan struct{}
 	once    sync.Once
 }
 
-func (w *sessionStopWitness) ListRunning(prefix string) ([]string, error) {
-	if w.drained.Load() {
+func (w *sessionStopWitness) Interrupt(name string) error {
+	if err := w.Fake.Interrupt(name); err != nil {
+		return err
+	}
+	if name == w.session {
 		w.once.Do(func() { close(w.reached) })
 	}
-	return w.Provider.ListRunning(prefix)
+	return w.Stop(name)
 }
 
 // TestCityStopStopsSessionsWhileALaneReadIsInFlight is the stop's other half:
@@ -505,18 +509,29 @@ func (w *sessionStopWitness) ListRunning(prefix string) ([]string, error) {
 // The supervisor waits the city's shutdown budget for run() (five seconds when
 // unset) and then forces the stop, and a forced stop kills the sessions
 // without their interrupt, while one completions pass can read the journal for
-// over a minute on a large city. So with the sweep's read held, the session
-// stop is reached at once, and run() still returns only after the read is
+// over a minute on a large city. So with the sweep's read held, the session's
+// interrupt arrives at once, and run() still returns only after the read is
 // released and the lanes' loops have returned: shutdown() waits for them
 // before it closes the storage binding.
+//
+// The session starts as shutdown() drains the order dispatchers, once run()'s
+// reconciler, which stops sessions the city does not want, has stopped
+// running; the stop that follows the drain is what reaches it.
 func TestCityStopStopsSessionsWhileALaneReadIsInFlight(t *testing.T) {
 	const roots = 4
 	backing, journal := seedStopSweepCorpus(t, roots)
 	store := newStopSweepStore(backing, roots)
 	cr := newStopSweepCity(t, store, journal)
-	witness := &sessionStopWitness{Provider: cr.sp, reached: make(chan struct{})}
+	fake, ok := cr.sp.(*runtime.Fake)
+	if !ok {
+		t.Fatalf("the stop sweep city's provider is %T, want *runtime.Fake", cr.sp)
+	}
+	witness := &sessionStopWitness{Fake: fake, session: "worker", reached: make(chan struct{})}
 	cr.sp = witness
-	cr.od = &recordingOrderDispatcher{onDrain: func() { witness.drained.Store(true) }}
+	var started error
+	cr.od = &recordingOrderDispatcher{onDrain: func() {
+		started = witness.Start(context.Background(), witness.session, runtime.Config{})
+	}}
 	closed := make(chan struct{})
 	cr.storageRoutes = &storageRoutes{closers: []io.Closer{closeSignal(closed)}}
 	gate := store.holdFirstStepRead()
@@ -535,13 +550,13 @@ func TestCityStopStopsSessionsWhileALaneReadIsInFlight(t *testing.T) {
 	case <-witness.reached:
 	case <-ran:
 		close(gate)
-		t.Fatal("run() returned while the completions sweep still held a read of the city's store")
+		t.Fatalf("run() returned while the completions sweep still held a read of the city's store (session start: %v)", started)
 	case <-time.After(stopSweepWait):
 		close(gate)
 		waitFor(t, ran, stopSweepWait, "run() returning once the sweep's read was released")
-		t.Fatalf("shutdown()'s session stop was not reached within %s of the stop while the completions sweep held a read "+
-			"of the city's store: run() waited for the lanes before its deferred shutdown(), so a supervisor past the "+
-			"city's shutdown budget forces the stop and kills the sessions without their interrupt", stopSweepWait)
+		t.Fatalf("the session's interrupt did not arrive within %s of the stop while the completions sweep held a read "+
+			"of the city's store (session start: %v): the session stop waited for the lanes, so a supervisor past the "+
+			"city's shutdown budget forces the stop and kills the sessions without their interrupt", stopSweepWait, started)
 	}
 	select {
 	case <-ran:
