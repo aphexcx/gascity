@@ -12,7 +12,8 @@ What is scanned, from git's top level: every tracked path's name, every
 tracked regular file's contents, and every tracked symlink's target string.
 Git publishes all three. No symlink is followed: a tracked symlink's target
 is read as a string, and a folder above a tracked path that is now a symlink
-is not entered. A tracked path git does not see in the work tree (gone, or
+is not entered; a top level that is a symlink by the time it is opened
+fails the scan. A tracked path git does not see in the work tree (gone, or
 under a folder that is gone, a regular file or a symlink) is checked by its
 name only. A word in a folder's name is one finding for the folder, not one
 per tracked path under it.
@@ -220,7 +221,13 @@ def check(root, digests=None, removed_paths=REMOVED_EVIDENCE_PATHS):
     for path, name, where in _names(files):
         findings.extend(matcher.scan_name(path, os.fsencode(name), where))
 
-    top_fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    # The top level is opened like any folder under it: a symlink put in its
+    # place since git named it is never followed. git names it resolved, so
+    # a checkout reached through a symlinked parent still opens.
+    try:
+        top_fd = os.open(top, _NO_FOLLOW | os.O_DIRECTORY)
+    except OSError as exc:
+        raise _cannot_read(matcher, top, exc) from None
     try:
         for rel in files:
             try:
@@ -296,14 +303,15 @@ def _open_folder(top_fd, folders):
     return fd
 
 
-def _cannot_read(matcher, rel, exc):
-    """Return the error for a tracked path the scan cannot read, its listed words redacted.
+def _cannot_read(matcher, path, exc):
+    """Return the error for a path the scan cannot read, its listed words redacted.
 
-    Never the OSError's own text: it quotes the path with repr(), whose
-    escapes (a tab as \\t, a byte as \\xa9) join a listed word to the
-    letters before it, so the redaction would not see the word.
+    path is a tracked path, or git's top level. Never the OSError's own
+    text: it quotes the path with repr(), whose escapes (a tab as \\t, a
+    byte as \\xa9) join a listed word to the letters before it, so the
+    redaction would not see the word.
     """
-    return RuntimeError(f"{matcher.redact(rel)}: {exc.strerror or type(exc).__name__}")
+    return RuntimeError(f"{matcher.redact(path)}: {exc.strerror or type(exc).__name__}")
 
 
 def main(argv):
@@ -313,8 +321,9 @@ def main(argv):
     try:
         findings = check(argv[1] if len(argv) == 2 else os.curdir)
     except (OSError, RuntimeError) as exc:
-        # A tracked path's read error comes redacted (_cannot_read); the root
-        # and git's own message can still name a path, so redact the text too.
+        # An error opening the top level or reading a tracked path comes
+        # redacted (_cannot_read); git's own message and the directory given
+        # can still name a path, so redact the text too.
         said = WordMatcher(REMOVED_PRIVATE_WORDS).redact(str(exc))
         print(f"check-private-values: cannot scan: {said}", file=sys.stderr)
         return 2

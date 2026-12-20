@@ -299,6 +299,64 @@ class TreeCheckTests(unittest.TestCase):
         self.assertIn(b"cannot scan", done.stderr)
         self.assertNotIn(FIXTURE_WORD, done.stderr.lower())
 
+    def test_a_root_it_cannot_open_never_prints_the_word_after_an_escaped_character(self):
+        # git prints the top level resolved, so the refused open is matched
+        # by the top folder's own name, not by the path the test built.
+        named = os.path.join(self.tmp.name, "r\tzqxfixture7")
+        os.mkdir(named)
+        self.git("init", "-q", root=named)
+        self.write("a.md", b"clean\n", root=named)
+        self.git("add", "a.md", root=named)
+
+        with mock.patch.object(check.os, "open", refusing(os.open, "/r\tzqxfixture7")):
+            code, stderr = run_main(named)
+
+        self.assertEqual(code, 2)
+        self.assertIn("cannot scan", stderr)
+        self.assertIn("[redacted]", stderr)
+        self.assertNotIn("zqxfixture7", stderr.lower())
+
+    def test_a_root_swapped_for_a_symlink_after_the_listing_is_never_followed(self):
+        self.write("a.md", b"clean\n")
+        self.git("add", "a.md")
+        other = os.path.join(self.tmp.name, "other")
+        os.mkdir(other)
+        with open(os.path.join(other, "a.md"), "wb") as handle:
+            handle.write(b"zqxfixture7\n")
+        real_listing = check.tracked_files
+        swapped = []
+
+        def listing_then_swap(top):
+            files = real_listing(top)
+            os.rename(top, top + ".moved")
+            os.symlink(other, top)
+            swapped.append(top)
+            return files
+
+        with mock.patch.object(check, "tracked_files", listing_then_swap):
+            code, stderr = run_main(self.root)
+
+        self.assertTrue(swapped)
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("cannot scan", stderr)
+        self.assertNotIn(word_finding("a.md", 1), stderr)
+
+    def test_a_checkout_reached_through_a_symlinked_parent_still_scans(self):
+        # git names the top level resolved, so only its last name is opened
+        # without following a symlink.
+        self.write("a.md", b"zqxfixture7\n")
+        self.git("add", "a.md")
+        alias = os.path.join(self.tmp.name, "alias")
+        os.symlink(self.tmp.name, alias)
+        through = os.path.join(alias, "repo")
+
+        got = check.check(through, FIXTURE_DIGESTS, ())
+        code, stderr = run_main(through)
+
+        self.assertEqual(got, [word_finding("a.md", 1)])
+        self.assertEqual(code, 1)
+        self.assertIn(word_finding("a.md", 1), stderr)
+
     def test_a_subdirectory_root_scans_the_whole_work_tree(self):
         self.write("docs/a.md", b"clean\n")
         self.write("src/b.txt", b"zqxfixture7\n")
