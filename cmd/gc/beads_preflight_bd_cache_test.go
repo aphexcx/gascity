@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
@@ -84,6 +85,45 @@ func TestPreflightBDVersionReaderRunsBdOncePerBinary(t *testing.T) {
 	if got := runner.total(); got != 2 {
 		t.Fatalf("a changed binary ran bd version %d times in all, want 2", got)
 	}
+}
+
+// Wait until every reader has either entered the probe or joined its flight.
+// Distinct keys and cities must all be able to start before any probe returns.
+func TestPreflightBDVersionConcurrentColdMisses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := newBDProbeCache()
+		type probe struct{ city, key string }
+		probes := []probe{{"a", "old"}, {"a", "new"}, {"b", "old"}}
+		const readers = 8
+		started := make(chan probe, readers*len(probes))
+		release := make(chan struct{})
+		for _, p := range probes {
+			for range readers {
+				go func() {
+					want := p.city + "/" + p.key
+					got, err := cache.read(p.city, p.key, func() (string, error) {
+						started <- p
+						<-release
+						return want, nil
+					})
+					if err != nil || got != want {
+						t.Errorf("read %s = %q, %v", want, got, err)
+					}
+				}()
+			}
+		}
+		synctest.Wait()
+		counts := make(map[probe]int)
+		for len(started) != 0 {
+			counts[<-started]++
+		}
+		close(release)
+		for _, p := range probes {
+			if counts[p] != 1 {
+				t.Errorf("cold miss for %v ran bd %d times, want 1", p, counts[p])
+			}
+		}
+	})
 }
 
 // A run that failed answers nothing, so the next open runs bd again.

@@ -1,6 +1,15 @@
 package main
 
-import "sync"
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"golang.org/x/sync/singleflight"
+
+	"github.com/gastownhall/gascity/internal/fsys"
+)
 
 // preflightBDVersions keeps the answer of `bd version`, which every store
 // open's preflight runs. A long-lived gc process (a session's nudge poller,
@@ -15,6 +24,7 @@ var preflightBDVersions = newBDProbeCache()
 // most one answer however often its key changes. A read with an empty key —
 // no identity to key it on — always runs, and a read that fails is never kept.
 type bdProbeCache struct {
+	flights singleflight.Group
 	mu      sync.Mutex
 	entries map[string]bdProbeEntry
 }
@@ -28,13 +38,21 @@ func newBDProbeCache() *bdProbeCache {
 	return &bdProbeCache{entries: map[string]bdProbeEntry{}}
 }
 
-// read returns the slot's answer kept under key, or runs read and keeps what it
-// returns. Two callers that miss at once both run; the later answer is kept,
-// and both are answers read under the same key.
+// read shares a probe only among callers for the same city and binary.
+// Neither filesystem path can contain NUL, so it separates the two keys.
 func (c *bdProbeCache) read(slot, key string, read func() (string, error)) (string, error) {
 	if key == "" {
 		return read()
 	}
+	value, err, _ := c.flights.Do(slot+"\x00"+key, func() (any, error) {
+		return c.readOnce(slot, key, read)
+	})
+	return value.(string), err
+}
+
+// Check the cache inside the flight so a caller arriving just after a
+// completed probe sees its result. Only successful reads survive the flight.
+func (c *bdProbeCache) readOnce(slot, key string, read func() (string, error)) (string, error) {
 	c.mu.Lock()
 	entry, ok := c.entries[slot]
 	c.mu.Unlock()
@@ -51,17 +69,29 @@ func (c *bdProbeCache) read(slot, key string, read func() (string, error)) (stri
 	return value, nil
 }
 
-// bdProbeBinaryKey keys an answer that only the bd binary decides (bd
-// version) on the binary's identity without executing it: its resolved path,
-// size and mtime, as the native stand-down monitor reads it. A binary that
-// could not be resolved or stat'ed has no key.
+// bdProbeBinaryKey identifies a replacement by device and inode, and an
+// in-place rewrite by ctime, even when the installer preserves size and mtime.
+// Without a reliable identity the caller runs the probe uncached.
 func bdProbeBinaryKey(path string, resolveErr error) string {
 	if resolveErr != nil || path == "" {
 		return ""
 	}
-	fingerprint, err := bdBinaryFingerprintAt(path)
+	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return ""
 	}
-	return fingerprint
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return ""
+	}
+	return bdProbeFileKey(resolved, info)
+}
+
+func bdProbeFileKey(resolved string, info os.FileInfo) string {
+	dev, ino, ok := fsys.DeviceAndInode(info)
+	ctime, hasChangeTime := fsys.ChangeTimeNanos(info)
+	if !ok || !hasChangeTime {
+		return ""
+	}
+	return fmt.Sprintf("%s|%d|%d|%d|%d|%d", resolved, dev, ino, info.Size(), info.ModTime().UnixNano(), ctime)
 }

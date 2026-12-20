@@ -59,9 +59,8 @@ func preflightBDVersionReader(cityPath string) func() (string, error) {
 }
 
 // preflightBDVersionReaderCached is preflightBDVersionReader with the runner,
-// the bd resolver and the cache injected. binary resolves the bd the runner
-// would exec; its identity (resolved path, size, mtime) keys the answer, and a
-// bd that cannot be stat'ed is read without being kept.
+// the bd resolver and the cache injected. The cache keeps an answer only
+// when it can identify the executable selected by the runner.
 func preflightBDVersionReaderCached(run beads.CommandRunner, cityPath string, binary func() (string, error), cache *bdProbeCache) func() (string, error) {
 	read := preflightBDVersionReaderWith(run, cityPath)
 	return func() (string, error) {

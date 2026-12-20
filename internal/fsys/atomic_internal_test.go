@@ -106,6 +106,13 @@ func TestWriteFileIfChangedAtomic_RewritesWithoutSnapshotIdentity(t *testing.T) 
 	}
 }
 
+func TestDeviceAndInode(t *testing.T) {
+	info := identityFileInfo{id: fileIdentity{dev: 7, ino: 11}}
+	if dev, ino, ok := DeviceAndInode(info); !ok || dev != 7 || ino != 11 {
+		t.Fatalf("DeviceAndInode = (%d, %d, %t), want (7, 11, true)", dev, ino, ok)
+	}
+}
+
 func TestFileIdentityFromSys_NormalizesSignedDeviceField(t *testing.T) {
 	id, ok := fileIdentityFromSys(struct {
 		Dev int32

@@ -181,6 +181,13 @@ func ComparableMode(mode os.FileMode) os.FileMode {
 	return mode & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
 }
 
+// DeviceAndInode returns the file's device and inode when the filesystem
+// exposes both. A replacement at the same path can have a different identity.
+func DeviceAndInode(info os.FileInfo) (dev, ino uint64, ok bool) {
+	id, ok := fileIdentityFromInfo(info)
+	return id.dev, id.ino, ok
+}
+
 func fileIdentityFromInfo(info os.FileInfo) (fileIdentity, bool) {
 	return fileIdentityFromSys(info.Sys())
 }
