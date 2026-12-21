@@ -1733,6 +1733,32 @@ func TestInjectShownOnlyShownTextConfirms(t *testing.T) {
 			t.Fatalf("full un-truncated block quoting persisted-output in body should confirm, got:\n%s", silent)
 		}
 	})
+
+	t.Run("full_block_quoting_unclosed_persisted_output_marker_in_mail_body_confirms", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		quoted := f.sendMail(t, "alice", "pasted log", "<persisted-output>Output too large to paste here; the full log is attached to the ticket")
+		plain := f.sendMail(t, "bob", "s2", "body 2")
+
+		first := f.runMailCheck(t, "", "conv-quoted-marker", f.transcriptPath)
+		if extractTrailingHookTag(first) == "" || !strings.Contains(first, "- "+quoted.ID+" ") || !strings.Contains(first, "- "+plain.ID+" ") {
+			t.Fatalf("first block missing tag or previews:\n%s", first)
+		}
+		if strings.Contains(first, "</persisted-output>") {
+			t.Fatalf("test needs a block with no closing persisted-output tag:\n%s", first)
+		}
+		// The shown content is the whole block: the output less its trailing newline.
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", strings.TrimSuffix(first, "\n"), first)
+
+		next := f.runMailCheck(t, "", "conv-quoted-marker", f.transcriptPath)
+		for _, m := range []mail.Message{quoted, plain} {
+			if strings.Contains(next, "- "+m.ID+" ") {
+				t.Fatalf("whole block quoting an unclosed persisted-output marker must confirm; %s previewed again:\n%s", m.ID, next)
+			}
+		}
+		if !isInjectShownCountLine(next) {
+			t.Fatalf("expected only the unread-count line after the quoting block confirmed, got:\n%s", next)
+		}
+	})
 }
 
 // TestInjectShownCompactSummaryNeverConfirms verifies that a tag quoted only in

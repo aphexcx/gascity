@@ -336,43 +336,17 @@ func isLowerHexByte(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
-const (
-	persistedOutputOpenTag  = "<persisted-output>"
-	persistedOutputCloseTag = "</persisted-output>"
-)
+// persistedOutputPreviewPrefix opens Claude Code's preview wrapper for a hook
+// output too large to show whole.
+const persistedOutputPreviewPrefix = "<persisted-output>\nOutput too large"
 
-// stripPersistedOutputBlocks removes Claude Code <persisted-output> preview
-// wrappers from shown text before tag matching. Persisted-output previews omit
-// part or most of a hook output, so even a start-and-end preview whose tail
-// includes a trailing tag must never confirm delivery.
-func stripPersistedOutputBlocks(text string) string {
-	if strings.HasPrefix(strings.TrimSpace(text), persistedOutputOpenTag) {
-		return ""
-	}
-	if !strings.Contains(text, persistedOutputOpenTag) {
-		return text
-	}
-	var sb strings.Builder
-	rem := text
-	for {
-		start := strings.Index(rem, persistedOutputOpenTag)
-		if start < 0 {
-			sb.WriteString(rem)
-			break
-		}
-		sb.WriteString(rem[:start])
-		afterOpen := rem[start+len(persistedOutputOpenTag):]
-		end := strings.Index(afterOpen, persistedOutputCloseTag)
-		if end < 0 {
-			if strings.Contains(afterOpen, "Output too large") {
-				break
-			}
-			sb.WriteString(rem[start:])
-			break
-		}
-		rem = afterOpen[end+len(persistedOutputCloseTag):]
-	}
-	return sb.String()
+// isPersistedOutputPreview reports whether a shown text is Claude Code's
+// <persisted-output> preview of a hook output. A preview omits part or most of
+// the output, so even a start-and-end preview whose tail includes a trailing
+// tag must never confirm delivery. Only the shown string itself counts: a mail
+// body inside a whole block that quotes the marker is ordinary text.
+func isPersistedOutputPreview(shown string) bool {
+	return strings.HasPrefix(strings.TrimSpace(shown), persistedOutputPreviewPrefix)
 }
 
 // extractShownContentJSON decodes a JSON content field that holds text shown to
@@ -462,11 +436,10 @@ func collectHookTagHashesInRow(row *injectTranscriptRow, pendingHashes map[strin
 		return
 	}
 	for _, shown := range extractShownTextsForConfirm(row) {
-		cleaned := stripPersistedOutputBlocks(shown)
-		if cleaned == "" {
+		if isPersistedOutputPreview(shown) {
 			continue
 		}
-		collectHookTagHashesInText([]byte(cleaned), pendingHashes, matched)
+		collectHookTagHashesInText([]byte(shown), pendingHashes, matched)
 	}
 }
 
