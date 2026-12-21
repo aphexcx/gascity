@@ -72,9 +72,13 @@ func (c pairsCopy) keep(inForce map[cityPair]bool) map[cityPair]bool {
 // one of those reads. Each good copy closes the pairs it drops. When the
 // reads of the keys were whole, the pairs every copy lists open, provided no
 // copy is bad: a bad copy on any read opens nothing. A pair thus opens only
-// when the list named it before and after every read of the keys, so a list
-// or keys directory that changes during the reads never joins a key of one
-// state to a pair of another.
+// when the list named it before and after every read of the keys, so one
+// change of the list, the keys directory or the registry during the reads
+// never joins a key of one state to a pair of another. Two changes can: a
+// keys directory switched to another release before the pin scan and back
+// after it leaves both copies of its own list from the first release and the
+// pins from the second, since the pin scan opens the directory by its name
+// and so does the list read after it.
 func nextPairs(inForce map[cityPair]bool, whole bool, first pairsCopy, later ...pairsCopy) map[cityPair]bool {
 	copies := append([]pairsCopy{first}, later...)
 	next := inForce
@@ -227,12 +231,14 @@ func (s *Server) publishStaged(pairs map[cityPair]bool) {
 // registry copy, which Open reads after the pins. Open's reads of the keys
 // are whole and hold no retired key, so every pair all three copies list
 // whose two cities hold a key opens (nextPairs). A bad copy opens nothing.
-// The line reports the copy read last, after the registry. A relay that
-// finds no file logs nothing, as a relay before the list did.
+// The line reports the copy read last, after the registry, and a bad copy
+// read before a good last copy writes its own line ahead of it when it kept
+// a pair from opening (logPairs). A relay that finds no file logs nothing,
+// as a relay before the list did.
 func (s *Server) openPairs(beforePins, afterPins, afterRegistry pairsCopy) {
 	s.pairsLogged = pairsMissing
 	s.publishStaged(nextPairs(nil, true, beforePins, afterPins, afterRegistry))
-	s.logPairs(afterRegistry, nil)
+	s.logPairs(nil, true, beforePins, afterPins, afterRegistry)
 }
 
 // refreshTrust re-reads the pair list, the registry, the pinned keys and the
@@ -243,9 +249,9 @@ func (s *Server) openPairs(beforePins, afterPins, afterRegistry pairsCopy) {
 // cities already hold their new keys. The registry is read before the pins
 // so that the pins published are the freshest the reload can see; the pins
 // still decide which registry keys count. The list is read again right after
-// the pins, so the pairs are checked against the keys directory the pins
-// were read from: a pair opens only when the list named it on both sides of
-// the pin scan (nextPairs).
+// the pins, so a pair opens only when the list named it on both sides of the
+// pin scan: for one change of state during the reads, the pairs are checked
+// against the keys directory the pins were read from (nextPairs).
 //
 // Only pairs that can pass are in force. A pair that could not pass before
 // the reload starts passing only when both copies of the list are good and
@@ -255,7 +261,9 @@ func (s *Server) openPairs(beforePins, afterPins, afterRegistry pairsCopy) {
 // nothing in force. Otherwise such a pair is held, also when the fault is in
 // another city's pin or in the registry, and also when it was listed before
 // one of its cities held a key. The pair line reports the copy read after
-// the pins.
+// the pins, and when the two copies differ in kind, good and bad, the first
+// copy writes its own line ahead of it when it changed what is in force
+// (logPairs).
 func (s *Server) refreshTrust(ctx context.Context) {
 	s.keyMu.Lock()
 	defer s.keyMu.Unlock()
@@ -268,49 +276,116 @@ func (s *Server) refreshTrust(ctx context.Context) {
 	pinsWhole := s.refreshKeys()
 	after := readPairs(s.pairsAt)
 	registryWhole := s.copyRegistry(ctx, listed, readErr, pinsWhole)
-	s.publishStaged(nextPairs(current, pinsWhole && registryWhole, before, after))
-	s.logPairs(after, current)
+	whole := pinsWhole && registryWhole
+	s.publishStaged(nextPairs(current, whole, before, after))
+	s.logPairs(current, whole, before, after)
 }
 
-// logPairs writes one line for a bad copy, and one for a good copy that
-// opened, closed or held a pair or found the file in a new state. The line
-// holds counts and fixed words only, never a city ID. It counts pairs that
-// can pass: before is the pairs in force before this read, added and removed
-// count the pairs that started and stopped passing, and held counts listed
-// pairs that cannot pass yet. A good copy that changes none of these is
-// silent, so a pair held for a city with no key logs when it is first held
-// and when it opens, not on every reload between.
-func (s *Server) logPairs(copied pairsCopy, before map[cityPair]bool) {
-	after := s.trusted.Load().pairs
-	if copied.file == pairsBad {
-		s.pairsLogged = pairsBad
-		s.logger.Printf("allowed pairs copy bad kept=%d reason=%q", len(after), copied.reason)
-		return
+// logPairs writes the pair lines of Open or a reload once its publish is in
+// force. before is the pairs in force before it, whole says whether its
+// reads of the keys were whole, and copies are the copies of the list it
+// read, in the order read.
+//
+// The copy read last writes its line as it always has: a bad copy always,
+// and a good copy when it opened, closed or held a pair or found the file in
+// a new state. A good copy that changes none of these is silent, so a pair
+// held for a city with no key logs when it is first held and when it opens,
+// not on every reload between.
+//
+// When the copies differ in kind, a good copy beside a bad one, each earlier
+// copy of the other kind that changed what is in force writes its own line
+// first, in the order read: a good copy that closed a pair, or a bad copy
+// that kept from opening a pair every good copy lists. So the reason of a
+// bad copy that held back a pair, and a pair a good copy closed, are logged
+// whichever copy was read last.
+func (s *Server) logPairs(before map[cityPair]bool, whole bool, copies ...pairsCopy) {
+	set := s.trusted.Load()
+	last := copies[len(copies)-1]
+	for _, copied := range copies[:len(copies)-1] {
+		if (copied.file == pairsBad) != (last.file == pairsBad) && changedInForce(copied, before, whole, copies, set) {
+			s.logger.Print(reportPairs(copied, before, set.pairs).line())
+		}
 	}
-	added, removed := 0, 0
+	report := reportPairs(last, before, set.pairs)
+	if last.file == pairsBad {
+		s.pairsLogged = pairsBad
+	} else {
+		if last.file == s.pairsLogged && report.added == 0 && report.removed == 0 && maps.Equal(report.held, s.heldLogged) {
+			return
+		}
+		s.pairsLogged, s.heldLogged = last.file, report.held
+	}
+	s.logger.Print(report.line())
+}
+
+// changedInForce says whether copied, a copy read beside copies of the other
+// kind, changed what is in force: a good copy that dropped a pair in force
+// before, or a bad copy that kept from opening a pair that every good copy
+// lists and whose two cities hold a key in set, after reads of the keys that
+// were whole.
+func changedInForce(copied pairsCopy, before map[cityPair]bool, whole bool, copies []pairsCopy, set *trust) bool {
+	if copied.file != pairsBad {
+		for pair := range before {
+			if !copied.pairs[pair] {
+				return true
+			}
+		}
+		return false
+	}
+	good := slices.DeleteFunc(slices.Clone(copies), func(c pairsCopy) bool { return c.file == pairsBad })
+	if len(good) == 0 {
+		return false
+	}
+	for pair := range nextPairs(before, whole, good[0], good[1:]...) {
+		if set.keys[pair[0]] != nil && set.keys[pair[1]] != nil && !set.pairs[pair] {
+			return true
+		}
+	}
+	return false
+}
+
+// pairsReport is what a pair line says of one copy of the list. It counts
+// pairs that can pass: kept is the pairs in force after the publish, added
+// and removed count the pairs that started and stopped passing, and held the
+// pairs the copy lists that cannot pass yet.
+type pairsReport struct {
+	copied         pairsCopy
+	kept           int
+	added, removed int
+	held           map[cityPair]bool
+}
+
+// reportPairs reports copied against before, the pairs in force before Open
+// or the reload, and after, the pairs in force once it has published.
+func reportPairs(copied pairsCopy, before, after map[cityPair]bool) pairsReport {
+	report := pairsReport{copied: copied, kept: len(after), held: make(map[cityPair]bool)}
 	for pair := range after {
 		if !before[pair] {
-			added++
+			report.added++
 		}
 	}
 	for pair := range before {
 		if !after[pair] {
-			removed++
+			report.removed++
 		}
 	}
-	held := make(map[cityPair]bool)
 	for pair := range copied.pairs {
 		if !after[pair] {
-			held[pair] = true
+			report.held[pair] = true
 		}
 	}
-	if copied.file == s.pairsLogged && added == 0 && removed == 0 && maps.Equal(held, s.heldLogged) {
-		return
+	return report
+}
+
+// line is the report's log line. It holds counts and fixed words only, never
+// a city ID: a bad copy's reason is a fixed phrase.
+func (r pairsReport) line() string {
+	switch r.copied.file {
+	case pairsBad:
+		return fmt.Sprintf("allowed pairs copy bad kept=%d reason=%q", r.kept, r.copied.reason)
+	case pairsListed:
+		return fmt.Sprintf("allowed pairs copy good listed=%d added=%d removed=%d held=%d", len(r.copied.pairs), r.added, r.removed, len(r.held))
+	default:
+		return fmt.Sprintf("allowed pairs copy none file=%q removed=%d", r.copied.file, r.removed)
 	}
-	s.pairsLogged, s.heldLogged = copied.file, held
-	if copied.file != pairsListed {
-		s.logger.Printf("allowed pairs copy none file=%q removed=%d", copied.file, removed)
-		return
-	}
-	s.logger.Printf("allowed pairs copy good listed=%d added=%d removed=%d held=%d", len(copied.pairs), added, removed, len(held))
 }

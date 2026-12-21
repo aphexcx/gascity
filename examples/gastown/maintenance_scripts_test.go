@@ -7111,6 +7111,40 @@ func advanceArchiveRemoteMain(t *testing.T, remoteRepo string) string {
 	return strings.TrimSpace(string(headOut))
 }
 
+func TestJsonlExportCompletesDespiteRetentionRefusal(t *testing.T) {
+	for _, scenario := range []string{"legacy-state", "refusal", "lock-error"} {
+		t.Run(scenario, func(t *testing.T) {
+			city, bin := t.TempDir(), t.TempDir()
+			state := filepath.Join(city, "pack-state")
+			log := filepath.Join(city, "gc.log")
+			writeMultiRecordDoltStub(t, bin, 3)
+			writeJsonlExportGCStub(t, bin)
+			env := jsonlExportEnv(t, city, bin, state, "", log, filepath.Join(city, "mail.log"))
+			env["GC_RETENTION_APPLY"] = "1"
+			env["GC_RETENTION_RECEIPTS"] = "."
+			if scenario == "lock-error" {
+				if err := os.WriteFile(filepath.Join(bin, "flock"), []byte("#!/bin/sh\nexit 71\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "legacy-state" {
+				if err := os.Mkdir(filepath.Join(city, ".gc"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(city, ".gc", "jsonl-export-state.json"), []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+			calls, readErr := os.ReadFile(log)
+			if err != nil || readErr != nil || !strings.Contains(string(out), "retention") ||
+				!strings.Contains(string(out), "exported 1/1") || !strings.Contains(string(calls), "records: 3") {
+				t.Fatalf("missing refusal or successful export notification, err=%v, log=%v:\n%s\n%s", err, readErr, out, calls)
+			}
+		})
+	}
+}
+
 func TestJsonlExportCountsRecordsViaJq(t *testing.T) {
 	// Bug 1 (#1547): `wc -l` on `dolt -r json` output measures formatting, not
 	// records — the JSON object is one physical line regardless of row count.
