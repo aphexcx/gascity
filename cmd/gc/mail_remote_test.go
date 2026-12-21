@@ -891,6 +891,20 @@ func TestRemoteMailNotifyMaterializesInReceivingCity(t *testing.T) {
 	}
 }
 
+func TestCmdMailSendRemoteNotifyUnconfirmed(t *testing.T) {
+	client := inProcessMailClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"id":"letter"}`)
+	}))
+	var out, stderr bytes.Buffer
+	target := &remoteTarget{BaseURL: "http://beta.test", CityName: "beta"}
+	code := cmdMailSendRemote(client, target, []string{"worker", "update"}, true, false, "alpha/worker", "", "", "", false, &out, &stderr)
+	if code != 0 || !strings.Contains(out.String(), "turn request unconfirmed") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, &out, &stderr)
+	}
+}
+
 func TestCmdMailSendRemoteNotify(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
