@@ -13,6 +13,7 @@ go_library(
         "assets/scripts/escalate.sh",
         "assets/scripts/gate-sweep.sh",
         "assets/scripts/jsonl-export.sh",
+        "assets/scripts/jsonl-retention.py",
         "assets/scripts/notify-on-human-gate-creation.sh",
         "assets/scripts/nudge-on-route.sh",
         "assets/scripts/orphan-sweep.sh",
