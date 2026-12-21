@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/api/genclient"
 	"github.com/gastownhall/gascity/internal/clientauth"
@@ -229,7 +230,7 @@ func mailPeer(path string) (string, bool) {
 // mail as this city, posts it to the relay, and answers as gc's API answers
 // a mail send. A mail it does not send gets the reason instead.
 func (dr *door) send(w http.ResponseWriter, r *http.Request, peer string) {
-	in, refusal := readMailSend(w, r)
+	in, refusal := readMailSend(w, r, dr.sender.s.DoorNotify)
 	if refusal == nil && !envelope.ValidCityID(peer) {
 		refusal = &doorRefusal{status: http.StatusNotFound, reason: "not-a-peer", detail: clipped(peer) + " is not a peer of this city"}
 	}
@@ -244,12 +245,17 @@ func (dr *door) send(w http.ResponseWriter, r *http.Request, peer string) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), doorSendLimit)
 	defer cancel()
-	id, err := dr.sender.send(ctx, Outgoing{To: peer + "/" + in.To, From: from, Subject: in.Subject, Body: body})
+	id, err := dr.sender.send(ctx, Outgoing{
+		To: peer + "/" + in.To, From: from, Subject: in.Subject, Body: body,
+		Notify: in.Notify != nil && *in.Notify,
+	})
 	if err != nil {
 		dr.refuse(w, peer, sendRefusal(ctx, peer, err))
 		return
 	}
 	dr.log.printf("door-sent id=%q to=%s", id, peer)
+	// Leave Notified unset. The relay accepted the envelope, but only the
+	// receiving city's policy can accept a turn after filing it.
 	writeAnswer(w, http.StatusCreated, "application/json", genclient.MailSendResult{
 		Id: id, From: dr.city + "/" + from, To: in.To, Subject: in.Subject, Body: body, CreatedAt: dr.now().UTC(),
 	})
@@ -286,7 +292,11 @@ func (dr *door) refuse(w http.ResponseWriter, peer string, refusal doorRefusal) 
 // carries of it.
 func clipped(s string) string {
 	if len(s) > maxLoggedPath {
-		return s[:maxLoggedPath]
+		end := maxLoggedPath
+		for end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		return s[:end]
 	}
 	return s
 }
@@ -310,16 +320,15 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// readMailSend reads the body gc's mail send writes: one JSON object with
-// from, to, subject and body. Rig and notify, which gc's mail send can write
-// to a city's own API, are refused the way that API refuses a field it does
-// not take, so gc mail send --notify sends again without notify.
-func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInputBody, *doorRefusal) {
+// readMailSend refuses notify before posting unless all receivers are ready.
+// The single body.notify error lets gc retry once without the field.
+func readMailSend(w http.ResponseWriter, r *http.Request, doorNotify bool) (genclient.MailSendInputBody, *doorRefusal) {
 	var in genclient.MailSendInputBody
 	body := &bodyReader{r: http.MaxBytesReader(w, r.Body, maxDoorBody)}
 	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
-	err := dec.Decode(&in)
+	object := &in
+	err := dec.Decode(&object)
 	if err == nil {
 		if _, next := dec.Token(); !errors.Is(next, io.EOF) {
 			err = errAfterObject
@@ -341,14 +350,14 @@ func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInp
 		return in, &doorRefusal{status: http.StatusBadRequest, reason: "broken-read", detail: "the request body could not be read"}
 	case errors.Is(err, errAfterObject), errors.As(err, &syntax), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return in, &doorRefusal{status: http.StatusBadRequest, reason: "not-json", detail: "the request body is not the JSON gc mail send writes"}
-	case errors.As(err, &mistyped) && mistyped.Field == "":
+	case object == nil, errors.As(err, &mistyped) && mistyped.Field == "":
 		return in, unprocessable("mistyped", "the request body is not a JSON object, as gc mail send writes", "")
 	case errors.As(err, &mistyped):
 		return in, unprocessable("mistyped", "the field "+mistyped.Field+" is not what gc mail send writes", "")
 	case err != nil:
 		return in, unprocessable("unknown-field", "the request holds a field gc mail send does not write", "")
-	case in.Notify != nil:
-		return in, unprocessable("notify", "the door takes no notify field: the peer city asks for its recipient's turn by the recipient's own wake list", "notify")
+	case in.Notify != nil && !doorNotify:
+		return in, unprocessable("notify", "turn requests are disabled on this door", "notify")
 	case in.Rig != nil:
 		return in, unprocessable("rig", "the door takes no rig field: a rig names a mailbox in this city, not in the peer city", "rig")
 	case strings.TrimSpace(in.To) == "":

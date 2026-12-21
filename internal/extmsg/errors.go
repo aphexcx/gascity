@@ -22,6 +22,7 @@ var (
 	ErrHydrationPending     = errors.New("extmsg hydration pending")
 	ErrHydrationFailed      = errors.New("extmsg hydration failed")
 	ErrTranscriptSyncFailed = errors.New("extmsg transcript sync failed")
+	ErrOutboundStore        = errors.New("extmsg outbound receipt store unavailable")
 )
 
 // BindingPreconditionError reports the binding observed while checking an

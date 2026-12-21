@@ -487,16 +487,22 @@ func TestFindClosedNamedSessionBead_AcceptsLegacySessionType(t *testing.T) {
 	}
 }
 
-// listCountingStore wraps a MemStore and records every List query so tests
-// can assert on call count and shape.
+// listCountingStore wraps a MemStore and records every List and Get call so
+// tests can assert on call count and shape.
 type listCountingStore struct {
 	*beads.MemStore
-	queries []beads.ListQuery
+	queries  []beads.ListQuery
+	getCalls []string
 }
 
 func (s *listCountingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	s.queries = append(s.queries, query)
 	return s.MemStore.List(query)
+}
+
+func (s *listCountingStore) Get(id string) (beads.Bead, error) {
+	s.getCalls = append(s.getCalls, id)
+	return s.MemStore.Get(id)
 }
 
 func TestLookupConfiguredNamedSession_BoundedConflictQueries(t *testing.T) {
@@ -528,12 +534,21 @@ func TestLookupConfiguredNamedSession_BoundedConflictQueries(t *testing.T) {
 	if lookup.Conflict.ID != conflict.ID {
 		t.Fatalf("Conflict.ID = %q, want %q", lookup.Conflict.ID, conflict.ID)
 	}
-	if len(store.queries) > 4 {
+	if len(store.queries) > 12 {
 		t.Fatalf("List calls = %d, want bounded small constant without duplicate session_name lookup", len(store.queries))
 	}
+	if len(store.getCalls) != 0 {
+		t.Fatalf("Get calls = %d (%v), want 0 (ownership reads must stay batched in List)", len(store.getCalls), store.getCalls)
+	}
 	for i, query := range store.queries {
+		if len(query.IDs) > 0 && query.IncludeClosed && query.Live && query.TierMode == beads.TierBoth && len(query.Metadata) == 0 && query.Type == "" && !query.EmptyType && query.Label == "" {
+			continue
+		}
 		if len(query.Metadata) == 0 {
 			t.Fatalf("query #%d has no metadata filter: %+v", i, query)
+		}
+		if query.Type != BeadType && (!query.EmptyType || query.Label != LabelSession) {
+			t.Fatalf("query #%d does not narrow to typed or empty-type session records: %+v", i, query)
 		}
 	}
 }
@@ -1384,5 +1399,140 @@ func TestClosedNamedSessionBeadIndexMissesBeadWithNeitherTypeNorLabel(t *testing
 	}
 	if _, ok := idx.Find(identity); ok {
 		t.Fatalf("index lookup ok = true, want false (identity=%q) — a bead with neither Type nor Label should stay outside both batched legs", identity)
+	}
+}
+
+// TestIsDemandOnlySingletonTemplate pins the template shape whose only session
+// the controller starts purely from pool demand (#6858): max_active_sessions = 1,
+// no namepool, and no configured [[named_session]] backing it. It is the same
+// shape `gc config show --validate` warns about.
+func TestIsDemandOnlySingletonTemplate(t *testing.T) {
+	one, two, zero := 1, 2, 0
+	tests := []struct {
+		name  string
+		agent config.Agent
+		named []config.NamedSession
+		want  bool
+	}{
+		{
+			name:  "rig pool singleton without named session",
+			agent: config.Agent{Name: "worker", Dir: "demo", MinActiveSessions: &zero, MaxActiveSessions: &one},
+			want:  true,
+		},
+		{
+			name:  "plain singleton without named session",
+			agent: config.Agent{Name: "worker", MaxActiveSessions: &one},
+			want:  true,
+		},
+		{
+			name:  "singleton backed by a named session",
+			agent: config.Agent{Name: "worker", Dir: "demo", MinActiveSessions: &zero, MaxActiveSessions: &one},
+			named: []config.NamedSession{{Template: "worker", Dir: "demo", Mode: "always"}},
+			want:  false,
+		},
+		{
+			name:  "unbounded template",
+			agent: config.Agent{Name: "worker"},
+			want:  false,
+		},
+		{
+			name:  "multi-session pool",
+			agent: config.Agent{Name: "worker", MaxActiveSessions: &two},
+			want:  false,
+		},
+		{
+			name:  "namepool singleton",
+			agent: config.Agent{Name: "worker", MaxActiveSessions: &one, Namepool: "names.txt"},
+			want:  false,
+		},
+		{
+			// min_active_sessions = 1 keeps the one session running without
+			// demand, so the controller does start and keep it.
+			name:  "singleton with a session floor",
+			agent: config.Agent{Name: "worker", Dir: "demo", MinActiveSessions: &one, MaxActiveSessions: &one},
+			want:  false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.City{
+				Workspace:     config.Workspace{Name: "test-city"},
+				Agents:        []config.Agent{tt.agent},
+				NamedSessions: tt.named,
+			}
+			if got := IsDemandOnlySingletonTemplate(cfg, &cfg.Agents[0]); got != tt.want {
+				t.Fatalf("IsDemandOnlySingletonTemplate(%s) = %v, want %v", cfg.Agents[0].QualifiedName(), got, tt.want)
+			}
+		})
+	}
+	if IsDemandOnlySingletonTemplate(nil, &config.Agent{Name: "worker", MaxActiveSessions: &one}) {
+		t.Fatal("IsDemandOnlySingletonTemplate(nil cfg) = true, want false")
+	}
+	if IsDemandOnlySingletonTemplate(&config.City{}, nil) {
+		t.Fatal("IsDemandOnlySingletonTemplate(nil agent) = true, want false")
+	}
+}
+
+// TestIsDemandOnlySingletonSession pins which sessions of a demand-only
+// singleton template are the controller-owned pool capacity that neither a
+// wake nor a pin can start (#6858): named and manual sessions of the same
+// template start on their own terms.
+func TestIsDemandOnlySingletonSession(t *testing.T) {
+	one, two := 1, 2
+	singleton := config.Agent{Name: "worker", Dir: "demo", MaxActiveSessions: &one}
+	tests := []struct {
+		name  string
+		agent config.Agent
+		info  Info
+		want  bool
+	}{
+		{"pool-managed session", singleton, Info{Template: "demo/worker", PoolManaged: true}, true},
+		{"ephemeral origin", singleton, Info{Template: "demo/worker", SessionOrigin: "ephemeral"}, true},
+		{"pool slot marker", singleton, Info{Template: "demo/worker", PoolSlot: "1"}, true},
+		{"dependency-only session", singleton, Info{Template: "demo/worker", DependencyOnly: true}, true},
+		{"legacy slot-suffixed agent name", singleton, Info{Template: "demo/worker", AgentName: "demo/worker-2"}, true},
+		{"manual origin", singleton, Info{Template: "demo/worker", SessionOrigin: "manual", PoolManaged: true}, false},
+		{"manual metadata", singleton, Info{Template: "demo/worker", ManualSessionMetadata: "true", PoolManaged: true}, false},
+		{"configured named session", singleton, Info{Template: "demo/worker", ConfiguredNamedSession: true, PoolManaged: true}, false},
+		{"no origin markers", singleton, Info{Template: "demo/worker"}, false},
+		{"multi-session template", config.Agent{Name: "worker", Dir: "demo", MaxActiveSessions: &two}, Info{Template: "demo/worker", PoolManaged: true}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Agents: []config.Agent{tt.agent}}
+			if got := IsDemandOnlySingletonSession(cfg, &cfg.Agents[0], tt.info); got != tt.want {
+				t.Fatalf("IsDemandOnlySingletonSession(%+v) = %v, want %v", tt.info, got, tt.want)
+			}
+		})
+	}
+	if IsDemandOnlySingletonSession(&config.City{}, nil, Info{PoolManaged: true}) {
+		t.Fatal("IsDemandOnlySingletonSession(nil agent) = true, want false")
+	}
+}
+
+// TestDemandOnlySingletonWakeRefused: a wake of the pool capacity cannot start
+// it, but a wake of one already running, or whose provider start is already in
+// flight, only clears its blockers. A start-pending one is still refused: only
+// pool demand starts it.
+func TestDemandOnlySingletonWakeRefused(t *testing.T) {
+	one := 1
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Agents: []config.Agent{{Name: "worker", MaxActiveSessions: &one}}}
+	agent := &cfg.Agents[0]
+	for _, tt := range []struct {
+		state string
+		want  bool
+	}{
+		{"asleep", true},
+		{"", true},
+		{"drained", true},
+		{"active", false},
+		{"awake", false},
+		{"creating", false},
+		{"start-pending", true},
+	} {
+		info := Info{Template: "worker", PoolManaged: true, MetadataState: tt.state}
+		if got := DemandOnlySingletonWakeRefused(cfg, agent, info); got != tt.want {
+			t.Errorf("DemandOnlySingletonWakeRefused(state=%q) = %v, want %v", tt.state, got, tt.want)
+		}
 	}
 }

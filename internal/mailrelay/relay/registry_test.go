@@ -220,6 +220,46 @@ func oneLine(t *testing.T, text, want string, keys ...string) {
 	}
 }
 
+func TestBrokenPinStillRevokesRegistryKeys(t *testing.T) {
+	f, reg := registryFixture(t, nil)
+	f.readSigned("beta", "beta", 200)
+	f.writePin("broken", "invalid")
+	reg.reply(200, list(f.entry("gamma", "alpha")))
+	tick(t, f.server, 1)
+	f.readSigned("beta", "beta", 401)
+	f.readSigned("gamma", "alpha", 401)
+	f.readSigned("alpha", "alpha", 200)
+}
+
+func TestStaggeredPinRemovals(t *testing.T) {
+	f := relayFixture(t, "hub", "alpha", "beta")
+	f.open()
+	f.unpin("alpha")
+	tick(t, f.server, 1)
+	f.readSigned("alpha", "alpha", 200)
+	f.unpin("beta")
+	tick(t, f.server, 1)
+	f.readSigned("alpha", "alpha", 401)
+	f.readSigned("beta", "beta", 200)
+	tick(t, f.server, 1)
+	f.readSigned("beta", "beta", 401)
+}
+
+func TestFailedReadInterruptsPinRemoval(t *testing.T) {
+	f, reg := registryFixture(t, nil)
+	reg.reply(200, list(f.entry("alpha", "beta")))
+	f.unpin("alpha")
+	tick(t, f.server, 1)
+	f.writePin("alpha", publicKey(f.sign["alpha"]))
+	f.writePin("broken", "invalid")
+	tick(t, f.server, 1)
+	f.unpin("broken")
+	f.unpin("alpha")
+	tick(t, f.server, 1)
+	f.readSigned("alpha", "beta", 401)
+	f.readSigned("alpha", "alpha", 200)
+}
+
 func TestRegistryCitySignsIn(t *testing.T) {
 	f, _ := registryFixture(t, nil)
 	oneLine(t, f.logFrom(0), "registry copy good entries=1 pinned=0 added=1 removed=0 changed=0", publicKey(f.sign["beta"]))
@@ -702,7 +742,7 @@ func (f *fixture) tickLog() string {
 // notWhole is the line a pass writes when its read of the pinned keys is not
 // whole.
 func notWhole(reason string) string {
-	return `trusted key reload failed; keeping the whole key set, no trust decision this interval reason="` + reason + `"`
+	return `trusted key reload failed; only removals allowed reason="` + reason + `"`
 }
 
 // A registry row whose key is not a real signing key makes the whole copy
@@ -766,19 +806,22 @@ func TestPinWithoutARealKeyIsRefused(t *testing.T) {
 	}
 }
 
-// In a pass whose read of the pinned keys is not whole, the relay makes no
-// trust decision: a city whose pin arrives in that pass is not taken from the
+// In a pass whose read of the pinned keys is not whole, the relay admits no
+// new keys: a city whose pin arrives in that pass is not taken from the
 // registry. The next whole read puts the pin in force and drops the registry
 // row for that city.
-func TestPinReadNotWholeMakesNoTrustDecision(t *testing.T) {
+func TestPinReadNotWholeAdmitsNoNewKeys(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string
 		breakPins    func(*fixture) (repair func())
+		// pairs holds the pair-list line the broken pass and the repaired
+		// one also write, when the fault reaches the list's directory.
+		pairs []string
 	}{
 		{"a key file invalid", "trust directory contains 1 invalid key files", func(f *fixture) func() {
 			f.writePin("broken", "invalid")
 			return func() { f.unpin("broken") }
-		}},
+		}, nil},
 		{"the directory unreadable", "keys directory could not be read", func(f *fixture) func() {
 			moved := f.cfg.KeysDir + ".moved"
 			if err := os.Rename(f.cfg.KeysDir, moved); err != nil {
@@ -789,12 +832,12 @@ func TestPinReadNotWholeMakesNoTrustDecision(t *testing.T) {
 					f.t.Fatal(err)
 				}
 			}
-		}},
+		}, []string{`allowed pairs copy bad kept=0 reason="directory missing"`, `allowed pairs copy none file="missing" removed=0`}},
 		{"a verifier that cannot be built", "verifier refused the pinned keys", func(f *fixture) func() {
 			// The loader takes this name as a key id; the relay's id rule does not.
 			f.writePin("Gamma", publicKey(f.sign["beta"]))
 			return func() { f.unpin("Gamma") }
-		}},
+		}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := relayFixture(t, "hub")
@@ -817,13 +860,21 @@ func TestPinReadNotWholeMakesNoTrustDecision(t *testing.T) {
 			if after := f.keysInForce(); !maps.Equal(before, after) {
 				t.Fatalf("a pass whose pin read is not whole changed the key set: before %v, after %v", before, after)
 			}
-			oneLine(t, line, notWhole(tc.reason))
+			want := []string{notWhole(tc.reason)}
+			if tc.pairs != nil {
+				want = append(want, tc.pairs[0])
+			}
+			logLines(t, line, want...)
 
 			repair()
 			line = f.tickLog()
 			f.readSigned("alpha", "alpha", 200)
 			f.readSigned("alpha", "beta", 401)
-			oneLine(t, line, "registry copy good entries=2 pinned=1 added=0 removed=0 changed=0")
+			want = []string{"registry copy good entries=2 pinned=1 added=0 removed=0 changed=0"}
+			if tc.pairs != nil {
+				want = append(want, tc.pairs[1])
+			}
+			logLines(t, line, want...)
 		})
 	}
 }

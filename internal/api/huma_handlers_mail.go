@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api/apierr"
@@ -476,14 +477,31 @@ func deliveredSenderError(err error) error {
 // it: their paths are fixed and none continues "/v0/mail" with "#".
 const mailDeliveryIdempotencyPath = "/v0/mail#delivery"
 
+func mailTextError(input *MailSendInput) error {
+	if violation := mail.CheckText(input.Body.Subject, input.Body.Body); violation != nil {
+		return apierr.ValidationFailed.Msg(violation.Detail)
+	}
+	return nil
+}
+
+// Resolve again at creation time. Recipient and keyed filing errors take
+// precedence over text validation for both local sends and deliveries.
+func (s *Server) filingRecipient(ctx context.Context, input *MailSendInput) (string, error) {
+	to, err := s.resolveMailSendRecipientWithContext(ctx, input.Body.To)
+	if err != nil {
+		return "", mailRecipientError(err)
+	}
+	return to, mailTextError(input)
+}
+
 func (s *Server) fileMail(ctx context.Context, mp mail.Provider, input *MailSendInput) (mail.Message, error) {
 	if kid := deliveringKid(ctx); kid != "" {
 		return s.fileDelivery(ctx, mp, kid, input)
 	}
 	send := func(create func(from, to, subject, body string) (mail.Message, error)) (mail.Message, error) {
-		to, err := s.resolveMailSendRecipientWithContext(ctx, input.Body.To)
+		to, err := s.filingRecipient(ctx, input)
 		if err != nil {
-			return mail.Message{}, mailRecipientError(err)
+			return mail.Message{}, err
 		}
 		return s.recordSentMail(ctx, input.Body.Rig, func() (mail.Message, error) {
 			return create(input.Body.From, to, input.Body.Subject, input.Body.Body)
@@ -498,7 +516,7 @@ func (s *Server) fileMail(ctx context.Context, mp mail.Provider, input *MailSend
 		return mail.Message{}, apierr.NotImplemented.Msg("mail provider does not support durable keyed filings")
 	}
 	bodyHash := hashBody(input.Body)
-	return s.fileUnderKey(ctx, key, input.Body.Rig,
+	return s.fileUnderKey(ctx, key, input,
 		func() (mail.Message, bool, error) { return filer.LookupFiling(key, bodyHash) },
 		func() (mail.Message, error) {
 			return send(func(from, to, subject, body string) (mail.Message, error) {
@@ -521,9 +539,9 @@ func (s *Server) fileDelivery(ctx context.Context, mp mail.Provider, kid string,
 	}
 	deliverer, capable := mp.(mail.DeliveryProvider)
 	deliver := func(filingKey, bodyHash string) (mail.Message, error) {
-		to, err := s.resolveMailSendRecipientWithContext(ctx, input.Body.To)
+		to, err := s.filingRecipient(ctx, input)
 		if err != nil {
-			return mail.Message{}, mailRecipientError(err)
+			return mail.Message{}, err
 		}
 		return s.recordSentMail(ctx, input.Body.Rig, func() (mail.Message, error) {
 			if !capable {
@@ -546,7 +564,7 @@ func (s *Server) fileDelivery(ctx context.Context, mp mail.Provider, kid string,
 		return mail.Message{}, apierr.Internal.Msg(err.Error())
 	}
 	bodyHash := hashBody(input.Body)
-	return s.fileUnderKey(ctx, filing, input.Body.Rig,
+	return s.fileUnderKey(ctx, filing, input,
 		func() (mail.Message, bool, error) { return deliverer.LookupDelivery(filing, bodyHash) },
 		func() (mail.Message, error) { return deliver(filing, bodyHash) })
 }
@@ -556,6 +574,10 @@ func (s *Server) fileDelivery(ctx context.Context, mp mail.Provider, kid string,
 func (s *Server) recordSentMail(ctx context.Context, rig string, create func() (mail.Message, error)) (mail.Message, error) {
 	msg, err := create()
 	telemetry.RecordMailOp(ctx, "send", err)
+	if errors.Is(err, syscall.E2BIG) {
+		// Older agents keep an unrecognized 400 but discard every 422.
+		return mail.Message{}, apierr.InvalidRequest.Msg(mail.StoreSizeDetail)
+	}
 	if err != nil {
 		return mail.Message{}, apierr.Internal.Msg(err.Error())
 	}
@@ -569,7 +591,7 @@ func (s *Server) recordSentMail(ctx context.Context, rig string, create func() (
 // caches together, so a directory lock serializes probe + create across them.
 // The lock is bucketed by key so unrelated sends proceed concurrently without
 // leaving a directory for every filing.
-func (s *Server) fileUnderKey(ctx context.Context, key, rig string, lookup func() (mail.Message, bool, error), create func() (mail.Message, error)) (mail.Message, error) {
+func (s *Server) fileUnderKey(ctx context.Context, key string, input *MailSendInput, lookup func() (mail.Message, bool, error), create func() (mail.Message, error)) (mail.Message, error) {
 	digest := sha256.Sum256([]byte(key))
 	dir := filepath.Join(citylayout.RuntimeDataDir(s.state.CityPath()), "mail-filing", fmt.Sprintf("%02x", digest[0]))
 	var msg mail.Message
@@ -585,8 +607,12 @@ func (s *Server) fileUnderKey(ctx context.Context, key, rig string, lookup func(
 			return apierr.Internal.Msg(err.Error())
 		}
 		if found {
+			// A durable match may predate the store's text restrictions.
+			if err := mailTextError(input); err != nil {
+				return err
+			}
 			msg = stored
-			msg.Rig = rig
+			msg.Rig = input.Body.Rig
 			return nil
 		}
 		msg, err = create()

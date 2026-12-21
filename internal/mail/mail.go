@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrAlreadyArchived is returned by [Provider.Archive] when the message has
@@ -20,6 +21,69 @@ var ErrNotFound = errors.New("message not found")
 
 // ErrFilingMismatch indicates reuse of a filing key with a different request.
 var ErrFilingMismatch = errors.New("mail filing key reused with different request body")
+
+// StoreSizeDetail identifies a filing that exceeds the receiving store's
+// command argument limit. A receiver can retain this mail for a later retry.
+const StoreSizeDetail = "mail exceeds the store's argument size limit"
+
+// TextViolation identifies unfileable mail without including its contents.
+type TextViolation struct {
+	Code, Detail string
+}
+
+// CheckText validates subject and body before transport or filing. The
+// command-backed store takes the title and description as arguments.
+func CheckText(subject, body string) *TextViolation {
+	if v := checkSubject(subject); v != nil {
+		return v
+	}
+	if v := CheckStoreArgs(subject, body); v != nil {
+		return v
+	}
+	return checkEncoding(subject, body)
+}
+
+// CheckEnvelopeText checks the subject and encoding independently of the
+// receiving store's argument restrictions.
+func CheckEnvelopeText(subject, body string) *TextViolation {
+	if v := checkSubject(subject); v != nil {
+		return v
+	}
+	return checkEncoding(subject, body)
+}
+
+func checkSubject(subject string) *TextViolation {
+	switch {
+	case strings.TrimSpace(subject) == "":
+		return &TextViolation{"subject-blank", "the subject is blank"}
+	case strings.HasPrefix(subject, "-"):
+		return &TextViolation{"subject-starts-with-dash", "the subject starts with a dash"}
+	case len(subject) > 500:
+		return &TextViolation{"subject-over-500-bytes", "the subject is over 500 bytes"}
+	}
+	return nil
+}
+
+// CheckStoreArgs rejects embedded NULs in command arguments.
+func CheckStoreArgs(subject, body string) *TextViolation {
+	switch {
+	case strings.IndexByte(subject, 0) >= 0:
+		return &TextViolation{"subject-nul", "the subject contains NUL"}
+	case strings.IndexByte(body, 0) >= 0:
+		return &TextViolation{"body-nul", "the body contains NUL"}
+	}
+	return nil
+}
+
+func checkEncoding(subject, body string) *TextViolation {
+	switch {
+	case !utf8.ValidString(subject):
+		return &TextViolation{"subject-not-utf8", "the subject is not valid UTF-8"}
+	case !utf8.ValidString(body):
+		return &TextViolation{"body-not-utf8", "the body is not valid UTF-8"}
+	}
+	return nil
+}
 
 const (
 	// AutoHandoffLabel marks mail created by gc handoff --auto for provider
@@ -125,12 +189,10 @@ type ArchiveResult struct {
 // hard guarantee: the check-then-create is not atomic, so two concurrent
 // senders of the same stream can race past each other and both create a
 // message. The repeating notifiers this serves are single-goroutine loops,
-// where the race does not arise. The dedup horizon is deliberately the
-// message's own live lifetime: archiving closes a message, and only open
-// messages are probed, so an archived notification no longer matches and the
-// stream may re-alert. Callers that want a longer re-alert cadence keep their
-// own last-sent state. Providers that cannot query their own message history
-// simply don't implement the interface and callers fall back to Send.
+// where the race does not arise. Repeating notifications can re-alert after
+// archive. Retries of a single delivery can also match archived messages.
+// Providers that cannot query their own message history simply don't implement
+// the interface and callers fall back to Send.
 type DedupSender interface {
 	// SendDeduped creates a message unless a live (un-archived) message
 	// with the same dedup key addressed to the same recipient already
@@ -142,6 +204,10 @@ type DedupSender interface {
 	// otherwise the newly created message, stamped with key under
 	// [DedupKeyMetadataKey].
 	SendDeduped(from, to, subject, body, key string) (msg Message, suppressed bool, err error)
+
+	// SendDedupedIncludingArchived also suppresses a retry if the recipient
+	// has already archived the message. Use a distinct key per delivery.
+	SendDedupedIncludingArchived(from, to, subject, body, key string) (msg Message, suppressed bool, err error)
 }
 
 // FilingProvider persists a city API filing's key and request hash on the

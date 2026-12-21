@@ -38,7 +38,7 @@ func TestHandleInboundNormalizedRedeliveryMarksDuplicate(t *testing.T) {
 	}
 	message := ExternalInboundMessage{
 		Conversation:      ref,
-		ProviderMessageID: "1785354286.000100",
+		ProviderMessageID: "1711111111.000100",
 		Actor:             ExternalActor{ID: "user-1", DisplayName: "User One"},
 		Text:              "fix first",
 		ReceivedAt:        testNow(),

@@ -78,10 +78,14 @@ func (s *Server) keySet(pinned, registry cityKeys) (*trust, error) {
 	return set, nil
 }
 
-// swapKeys swaps in set, built from pinned and registry, for every request
-// that follows. The caller holds keyMu.
-func (s *Server) swapKeys(set *trust, pinned, registry cityKeys) {
-	s.trusted.Store(set)
+// stageKeys makes set, built from pinned and registry, the key set that Open
+// or the reload in progress publishes with its pairs when it ends. Requests
+// meanwhile keep the set in force, so a reload changes every key in one
+// step: no pair joins one city's new key to another's old one, and no pair
+// is withheld while both its cities already hold their new keys. After Open
+// the caller holds keyMu.
+func (s *Server) stageKeys(set *trust, pinned, registry cityKeys) {
+	s.staged = set
 	s.pinned, s.fromRegistry = pinned, registry
 }
 
@@ -97,39 +101,62 @@ func (s *Server) unpinned(listed, pinned cityKeys) (cityKeys, int) {
 	return keys, len(listed) - len(keys)
 }
 
-// copyRegistry reads one copy of the registry's list. A good copy replaces the
-// registry keys as one whole; a bad copy, or an empty list unless empty lists
-// are allowed, changes nothing. Either way it logs one line, never a key.
-// Registry keys are kept without the cities they lost to a pin, so removing a
-// pin uncovers nothing from an old copy: the city comes from the registry only
-// through a newer good copy, normally the one in the interval whose whole read
-// shows the pin gone.
-func (s *Server) copyRegistry(ctx context.Context) {
+// readRegistry reads one copy of the registry's list, or nothing with no
+// registry address set. A reload reads it before the pinned keys, so that the
+// slow read ends before the reload decides on any key.
+func (s *Server) readRegistry(ctx context.Context) (cityKeys, error) {
 	if s.registry == nil {
-		return
+		return nil, nil
 	}
-	s.keyMu.Lock()
-	defer s.keyMu.Unlock()
-	listed, err := s.registry.read(ctx)
+	return s.registry.read(ctx)
+}
+
+// copyRegistry applies one copy of the registry's list, as readRegistry
+// returned it in listed and err. A good copy stages the registry keys as one
+// whole; a bad copy, or an empty list unless empty lists are allowed, changes
+// nothing. Either way it logs one line, never a key, once the set it reports
+// is published (logAfterPublish). Registry keys are kept without the cities
+// they lost to a pin, so removing a pin uncovers nothing from an old copy:
+// the city comes from the registry only through a newer good copy, normally
+// the one in the interval whose whole read shows the pin gone. It reports
+// whether the copy was whole: true with no registry address set, false when
+// the registry keys in force may hold a key the registry no longer lists.
+func (s *Server) copyRegistry(ctx context.Context, listed cityKeys, err error, admit bool) bool {
+	if s.registry == nil {
+		return true
+	}
 	switch {
 	case err != nil && ctx.Err() != nil:
-		return // shutting down; not a bad copy
+		return false // shutting down; not a bad copy
 	case err != nil:
 		s.logBadCopy(err)
-		return
+		return false
 	case len(listed) == 0 && !s.config.RegistryAllowEmpty:
 		s.logBadCopy(&copyError{reason: "empty list"})
-		return
+		return false
 	}
 	next, leftOut := s.unpinned(listed, s.pinned)
+	if !admit {
+		// A changed key revokes the old one. Until the pins read whole,
+		// neither its replacement nor any new city may sign in.
+		for city, key := range next {
+			if !bytes.Equal(s.fromRegistry[city], key) {
+				delete(next, city)
+			}
+		}
+		if len(next) == len(s.fromRegistry) {
+			return true
+		}
+	}
 	added, removed, changed := countChanges(s.fromRegistry, next)
 	set, err := s.keySet(s.pinned, next)
 	if err != nil {
 		s.logBadCopy(&copyError{reason: "verifier refused the key set", entries: len(listed)})
-		return
+		return false
 	}
-	s.swapKeys(set, s.pinned, next)
-	s.logger.Printf("registry copy good entries=%d pinned=%d added=%d removed=%d changed=%d", len(listed), leftOut, added, removed, changed)
+	s.stageKeys(set, s.pinned, next)
+	s.logAfterPublish("registry copy good entries=%d pinned=%d added=%d removed=%d changed=%d", len(listed), leftOut, added, removed, changed)
+	return true
 }
 
 func (s *Server) logBadCopy(err error) {
@@ -138,7 +165,7 @@ func (s *Server) logBadCopy(err error) {
 	if errors.As(err, &bad) {
 		reason, entries = bad.reason, bad.entries
 	}
-	s.logger.Printf("registry copy bad entries=%d kept=%d reason=%q", entries, len(s.fromRegistry), reason)
+	s.logAfterPublish("registry copy bad entries=%d kept=%d reason=%q", entries, len(s.fromRegistry), reason)
 }
 
 // countChanges compares the registry keys in force before and after a copy.

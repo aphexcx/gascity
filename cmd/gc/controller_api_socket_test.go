@@ -45,7 +45,7 @@ func standaloneAPICity(t *testing.T, legacy *bool, services ...config.Service) (
 		return DesiredStateResult{State: map[string]TemplateParams{}}
 	}
 	return dir, port, func(stdout, stderr io.Writer) int {
-		return runController(dir, tomlPath, cfg, "", buildFn, nil, runtime.NewFake(), nil, nil, nil, nil, events.Discard, nil, stdout, stderr)
+		return runController(dir, nil, tomlPath, cfg, "", buildFn, nil, runtime.NewFake(), nil, nil, nil, nil, events.Discard, nil, stdout, stderr)
 	}
 }
 

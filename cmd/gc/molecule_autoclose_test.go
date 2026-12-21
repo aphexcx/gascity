@@ -293,6 +293,7 @@ func TestMoleculeAutocloseClosesWorkflowRootOnSourceBeadClose(t *testing.T) {
 		},
 	})
 
+	markWorkflowSource(t, store, work.ID, root.ID)
 	_ = store.Close(work.ID)
 	var out bytes.Buffer
 	doMoleculeAutocloseWith(store, "", "", events.Discard, work.ID, &out, beads.GraphStore{Store: store})
@@ -332,6 +333,7 @@ func TestMoleculeAutocloseClosesSpecSidecarsOnSourceBeadClose(t *testing.T) {
 		},
 	})
 
+	markWorkflowSource(t, store, work.ID, root.ID)
 	_ = store.Close(work.ID)
 	var out bytes.Buffer
 	doMoleculeAutocloseWith(store, "", "", events.Discard, work.ID, &out, beads.GraphStore{Store: store})
@@ -367,6 +369,7 @@ func TestMoleculeAutocloseLeavesWorkflowRootOpenWhenStepOpenOnSourceClose(t *tes
 		Metadata: map[string]string{"gc.root_bead_id": root.ID},
 	})
 
+	markWorkflowSource(t, store, work.ID, root.ID)
 	_ = store.Close(work.ID)
 	var out bytes.Buffer
 	doMoleculeAutocloseWith(store, "", "", events.Discard, work.ID, &out, beads.GraphStore{Store: store})
@@ -402,6 +405,7 @@ func TestMoleculeAutocloseClosesWorkflowRootWithTerminalStepsOnSourceClose(t *te
 	})
 	_ = store.Close(step.ID)
 
+	markWorkflowSource(t, store, work.ID, root.ID)
 	_ = store.Close(work.ID)
 	var out bytes.Buffer
 	doMoleculeAutocloseWith(store, "", "", events.Discard, work.ID, &out, beads.GraphStore{Store: store})
@@ -457,6 +461,7 @@ func TestMoleculeAutocloseSourceCloseScopesToStoreRef(t *testing.T) {
 		},
 	})
 
+	markWorkflowSource(t, store, work.ID, mine.ID)
 	_ = store.Close(work.ID)
 	var out bytes.Buffer
 	doMoleculeAutocloseWith(store, "", "rig:alpha", events.Discard, work.ID, &out, beads.GraphStore{Store: store})
@@ -488,6 +493,7 @@ func TestMoleculeAutocloseSourceCloseIdempotentOnClosedRoot(t *testing.T) {
 			"gc.source_bead_id": work.ID,
 		},
 	})
+	markWorkflowSource(t, store, work.ID, root.ID)
 	_ = store.Close(work.ID)
 	_ = store.Close(root.ID) // pre-close the root directly
 
@@ -621,4 +627,14 @@ func decodeMoleculeResolvedPayload(t *testing.T, ev events.Event) gcapi.Molecule
 		t.Fatalf("unmarshal molecule.resolved payload: %v", err)
 	}
 	return p
+}
+
+// markWorkflowSource stamps the workflow_id every graph launch leaves on its
+// source bead, so a fixture's source looks like one a workflow was launched
+// from. The controller runs the gc.source_bead_id scan only for such a bead.
+func markWorkflowSource(t *testing.T, store beads.Store, sourceID, rootID string) {
+	t.Helper()
+	if err := store.SetMetadata(sourceID, beadmeta.SourceWorkflowIDMetadataKey, rootID); err != nil {
+		t.Fatalf("SetMetadata(%s, %s): %v", sourceID, beadmeta.SourceWorkflowIDMetadataKey, err)
+	}
 }

@@ -48,6 +48,15 @@ type cachedImportFixture struct {
 func newCachedImportFixture(t *testing.T, configure ...func(*cachedImportFixture)) *cachedImportFixture {
 	t.Helper()
 	clearGCEnv(t)
+	// The fixture's city.toml is written for a reload that is not strict: its
+	// [providers.claude] block relies on the built-in's inheritance, which a
+	// strict reload refuses before it looks at anything else. strictMode is
+	// one flag for the whole process, and an in-process `gc start` turns it on
+	// and never off, so the fixture sets what it relies on instead of taking
+	// what an earlier test left.
+	prevStrict := strictMode
+	strictMode = false
+	t.Cleanup(func() { strictMode = prevStrict })
 	f := &cachedImportFixture{t: t, stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, dirty: &atomic.Bool{}, lastProviderName: "tmux"}
 	f.cityPath = t.TempDir()
 	write := func(path, content string) {

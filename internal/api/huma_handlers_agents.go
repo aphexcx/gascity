@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,7 +43,9 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 	if !wantPeek {
 		// Cache key derived from input struct tags — adding a new query
 		// param to AgentListInput automatically participates in the key.
-		cacheKey = cacheKeyFor("agents", input)
+		// The list projects the config, whose swaps do not advance the
+		// event index, so the key also carries the config generation.
+		cacheKey = cacheKeyFor("agents", input) + "#cfg=" + strconv.FormatUint(s.configGeneration(cfg), 10)
 		if body, ok := cachedResponseAs[ListBody[agentResponse]](s, cacheKey, index); ok {
 			return &ListOutput[agentResponse]{
 				Index: index,
@@ -70,6 +73,7 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 		}
 	}
 	envBatch, _ := sp.(runtime.EnvironmentBatchProvider)
+	runtimeSessions := s.newAgentSessionResolver(ctx, cityName, sessTmpl)
 
 	var attributionSnapshot *session.WorkDirOwners
 	var agents []agentResponse
@@ -86,13 +90,14 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 				continue
 			}
 
-			sessionName := agentSessionName(cityName, ea.qualifiedName, sessTmpl)
 			// Liveness stays on IsRunning: it is already a cached,
 			// fleet-wide read that excludes pane_dead corpses, whereas
 			// roster membership comes from list-sessions, which still
 			// lists a session whose pane exited under remain-on-exit.
-			// The roster is an attributes source only.
-			running := sp.IsRunning(sessionName)
+			// The roster is an attributes source only. The name probed is
+			// the session the row runs under, which for a pool slot is not
+			// the name the slot derives (agentSessionResolver).
+			sessionName, running := runtimeSessions.resolve(a, ea.qualifiedName, sp.IsRunning)
 			var rosterEntry runtime.SessionRosterEntry
 			var haveRosterEntry bool
 			if rosterMap != nil {
@@ -132,7 +137,7 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 				}
 			}
 
-			provider, displayName := resolveProviderInfo(ea.provider, cfg)
+			provider, displayName := agentProviderInfo(&a, cfg)
 
 			available := true
 			var unavailableReason string
@@ -228,8 +233,16 @@ func (s *Server) humaHandleAgentList(ctx context.Context, input *AgentListInput)
 		agents = []agentResponse{}
 	}
 
-	body := ListBody[agentResponse]{Items: agents, Total: len(agents)}
-	if cacheKey != "" {
+	partialErrors := runtimeSessions.partialErrors()
+	body := ListBody[agentResponse]{
+		Items:         agents,
+		Total:         len(agents),
+		Partial:       len(partialErrors) > 0,
+		PartialErrors: partialErrors,
+	}
+	// A partial list reflects a transient backend failure; don't serve it
+	// from cache once the backend recovers.
+	if cacheKey != "" && !body.Partial {
 		s.storeResponse(cacheKey, index, body)
 	}
 
@@ -268,8 +281,7 @@ func (s *Server) agentByName(ctx context.Context, name string) (*IndexOutput[age
 		return nil, apierr.AgentNotFound.Msg("agent " + name + " not found")
 	}
 
-	sessionName := agentSessionName(cityName, name, cfg.Workspace.SessionTemplate)
-	running := sp.IsRunning(sessionName)
+	sessionName, running := s.newAgentSessionResolver(ctx, cityName, cfg.Workspace.SessionTemplate).resolve(agentCfg, name, sp.IsRunning)
 	// Fold active graph-resident (wisp) work into the running signal so a
 	// graph-working agent reports running even when its named provider session
 	// is down. hasGraphWork is always false on a single-store city.
@@ -281,7 +293,7 @@ func (s *Server) agentByName(ctx context.Context, name string) (*IndexOutput[age
 		suspended = true
 	}
 
-	provider, displayName := resolveProviderInfo(agentCfg.Provider, cfg)
+	provider, displayName := agentProviderInfo(&agentCfg, cfg)
 
 	available := true
 	var unavailableReason string
@@ -449,6 +461,7 @@ func (s *Server) updateAgentByName(name, provider, scope string, suspended *bool
 	if !ok {
 		return nil, errMutationsNotSupported
 	}
+	name, _ = agentConfigIdentity(s.state.Config(), name)
 	patch := AgentUpdate{Provider: provider, Scope: scope, Suspended: suspended}
 	if err := sm.UpdateAgent(name, patch); err != nil {
 		return nil, mutationError(err)
@@ -474,6 +487,9 @@ func (s *Server) deleteAgentByName(name string) (*OKResponse, error) {
 	sm, ok := s.state.(StateMutator)
 	if !ok {
 		return nil, errMutationsNotSupported
+	}
+	if template, instance := agentConfigIdentity(s.state.Config(), name); instance {
+		return nil, huma.Error409Conflict("agent " + name + " is a per-rig instance of the rig-scoped template " + template + ", which serves every rig; delete the template instead")
 	}
 	if err := sm.DeleteAgent(name); err != nil {
 		return nil, mutationError(err)
@@ -504,6 +520,7 @@ func (s *Server) agentActionByName(name, action string) (*OKResponse, error) {
 	if _, ok := findAgent(cfg, name); !ok {
 		return nil, apierr.AgentNotFound.Msg("agent " + name + " not found")
 	}
+	name, _ = agentConfigIdentity(cfg, name)
 	var err error
 	switch action {
 	case "suspend":

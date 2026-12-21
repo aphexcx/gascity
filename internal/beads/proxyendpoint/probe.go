@@ -65,15 +65,14 @@ const (
 	ignoredCursorQuery = "SELECT COALESCE(MAX(version), 0) FROM ignored_schema_migrations"
 	cursorTableMain    = "schema_migrations"
 	cursorTableIgnored = "ignored_schema_migrations"
-	cursorExistsQuery  = "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?"
 )
 
 // ErrNoDatabase reports a probe asked to read cursors without naming a database.
 //
-// The cursor reads are scoped by DATABASE(): with no database selected it is
-// NULL, both existence probes count zero rows, both cursors read zero, and the
-// probe reports `served` with main=0 ignored=0 — a proxy that answered and a
-// database that is catastrophically behind, which is not what happened. The
+// The cursor reads are unqualified, so they resolve against DATABASE(): with no
+// database selected they read no store's cursors at all, and an answer of
+// main=0 ignored=0 would report a proxy that answered and a database that is
+// catastrophically behind, which is not what happened. The
 // design's own sketch of the session (doltpool.Open(host, port, "root", "", ""))
 // invites exactly that call, so the probe refuses it rather than answering it.
 // The refusal is not connection-level and not a timeout, so it classifies as
@@ -242,8 +241,8 @@ func probeWithBudget(ctx context.Context, probeIO ProbeIO, budget time.Duration)
 // for net.Error first read the probe's own two-second budget as a wire failure
 // and then, with the confirming dial succeeding against a perfectly healthy
 // proxy, reported accepted_no_greeting: the zombie signature, on a proxy that is
-// serving bd fine. Under load, an information_schema scan across a city root's
-// databases passes two seconds without anything being wrong. The escalation that
+// serving bd fine. Under load, a cursor read on a busy server passes two
+// seconds without anything being wrong. The escalation that
 // reads it is `bd dolt stop` on a live proxy, which is why the order of these
 // arms is a correctness property and not a style.
 //
@@ -428,6 +427,14 @@ func probeIOWithDriverTimeout(port int, database string, driverTimeout time.Dura
 	}
 }
 
+// ErrDataAuthRequired reports an endpoint whose record carries bd's
+// control_proto marker (see Record.RequiresDataAuth): its data port accepts
+// only bd's BDPROXY1 handshake, which gc cannot perform, so ProbeEndpoint
+// declines it without a dial. A plain MySQL session there gets no greeting and
+// is closed unanswered after five seconds; it would cost bd a connection and
+// the caller its whole session budget, and conclude nothing.
+var ErrDataAuthRequired = errors.New("proxyendpoint: proxy data port requires bd's BDPROXY1 handshake")
+
 // ProbeEndpoint probes a validated endpoint's data port for one database.
 //
 // The database is required: the cursors are DATABASE()-scoped, so a probe with
@@ -435,19 +442,35 @@ func probeIOWithDriverTimeout(port int, database string, driverTimeout time.Dura
 // ProbeUnknown and ErrNoDatabase instead. gc's own caller cannot reach it — the
 // connection target defaults the name to "beads" — which is precisely why the
 // refusal lives here rather than in a comment.
+//
+// A record that requires data auth (beads v1.4.0 and later) is never dialed:
+// the answer is ProbeUnknown with ErrDataAuthRequired. The refusal lives here,
+// below every caller, so nothing that reaches the data port through this
+// package can open a plain MySQL session on a BDPROXY1 port.
 func ProbeEndpoint(ctx context.Context, ep Endpoint, database string) ProbeResult {
-	return Probe(ctx, DefaultProbeIO(ep.Record.Port, database))
+	return probeEndpointWith(ctx, ep, database, DefaultProbeIO)
+}
+
+// probeEndpointWith is ProbeEndpoint with the IO constructor injected, so a
+// test can prove the data-auth decline happens before any IO is even built.
+func probeEndpointWith(ctx context.Context, ep Endpoint, database string, newIO func(port int, database string) ProbeIO) ProbeResult {
+	if ep.Record.RequiresDataAuth() {
+		return ProbeResult{Outcome: ProbeUnknown, Err: ErrDataAuthRequired}
+	}
+	return Probe(ctx, newIO(ep.Record.Port, database))
 }
 
 // readCursors reads both schema cursors over one pinned private connection.
 //
 // One connection, not two: Dolt pins a session to the catalog snapshot it had
-// when a statement failed, so an existence probe and a read that disagreed
-// about which connection they ran on could report a table as absent that the
-// other connection can see. The existence probe itself is bd's own ordering
-// (internal/storage/schema/schema.go) and exists for the harsher version of the
-// same hazard: a bare SELECT against a not-yet-created cursor table poisons the
-// pooled connection for the rest of its life.
+// when a statement failed, so a per-lane read that follows a failed combined
+// read must run on the same session to see the same catalog. The reads go
+// straight at the cursor tables, with no information_schema existence probe:
+// bd needs that probe because a bare SELECT against a not-yet-created cursor
+// table poisons a POOLED connection for the rest of its life, and this
+// connection is never pooled — it is closed before the probe returns — while
+// Dolt answers information_schema.tables by materializing the whole catalog of
+// a server that may hold many databases.
 func readCursors(ctx context.Context, port int, database string, driverTimeout time.Duration) (Cursors, error) {
 	if strings.TrimSpace(database) == "" {
 		// Cursors read against no database are zeros, not evidence.
@@ -514,32 +537,63 @@ func readCursorsOver(ctx context.Context, connector driver.Connector) (Cursors, 
 	if err := conn.PingContext(ctx); err != nil {
 		return cursors, err
 	}
-	if cursors.Main, err = readCursor(ctx, conn, cursorTableMain, mainCursorQuery); err != nil {
-		return cursors, err
+	return ReadCursorsDirect(ctx, conn)
+}
+
+// bothCursorsQuery reads both lanes in one round trip. It errors when either
+// table is missing, which ReadCursorsDirect then resolves per table.
+const bothCursorsQuery = "SELECT (" + mainCursorQuery + "), (" + ignoredCursorQuery + ")"
+
+// ReadCursorsDirect reads both schema cursors over an already-open connection
+// in one round trip, with no information_schema existence probes: a missing
+// cursor table (the error the query itself returns) reads as version 0 — which
+// is what it means: a database that predates that lane has applied none of it.
+// It serves the probe's own private session, gc's periodic reader of
+// direct/server scopes (the WI-5 stand-down re-check, whose cost is paid on
+// every controller tick for every native scope), and the native-store
+// preflight's schema_compat reader. It opens and closes nothing, so the
+// connection's lifecycle stays the caller's.
+//
+// Never call it on a connection to a bd proxy's data port from outside this
+// package: a bd 1.4 proxy accepts only its BDPROXY1 handshake there, and
+// ProbeEndpoint is the one path that declines such a record before dialing.
+func ReadCursorsDirect(ctx context.Context, conn *sql.Conn) (Cursors, error) {
+	var cursors Cursors
+	err := conn.QueryRowContext(ctx, bothCursorsQuery).Scan(&cursors.Main, &cursors.Ignored)
+	if err == nil {
+		return cursors, nil
 	}
-	if cursors.Ignored, err = readCursor(ctx, conn, cursorTableIgnored, ignoredCursorQuery); err != nil {
-		return cursors, err
+	if !isMissingTableError(err) {
+		return Cursors{}, fmt.Errorf("reading schema cursors: %w", err)
+	}
+	// At least one lane's table is missing: read each, a missing one as 0.
+	if cursors.Main, err = readCursorDirect(ctx, conn, cursorTableMain, mainCursorQuery); err != nil {
+		return Cursors{}, err
+	}
+	if cursors.Ignored, err = readCursorDirect(ctx, conn, cursorTableIgnored, ignoredCursorQuery); err != nil {
+		return Cursors{}, err
 	}
 	return cursors, nil
 }
 
-// readCursor reads one cursor table's highest applied version, treating a table
-// that does not exist as version 0 — which is what it means: a database that
-// predates that lane has applied none of it.
-func readCursor(ctx context.Context, conn *sql.Conn, table, query string) (int, error) {
-	var exists int
-	if err := conn.QueryRowContext(ctx, cursorExistsQuery, table).Scan(&exists); err != nil {
-		return 0, fmt.Errorf("probing %s existence: %w", table, err)
-	}
-	if exists == 0 {
-		return 0, nil
-	}
+func readCursorDirect(ctx context.Context, conn *sql.Conn, table, query string) (int, error) {
 	var version int
 	if err := conn.QueryRowContext(ctx, query).Scan(&version); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+		if isMissingTableError(err) || errors.Is(err, sql.ErrNoRows) {
 			return 0, nil
 		}
 		return 0, fmt.Errorf("reading %s version: %w", table, err)
 	}
 	return version, nil
+}
+
+// isMissingTableError reports a query refused because a table does not exist:
+// MySQL's ER_NO_SUCH_TABLE (1146), or Dolt's "table not found" spelling.
+func isMissingTableError(err error) bool {
+	var myErr *mysql.MySQLError
+	if errors.As(err, &myErr) && myErr.Number == 1146 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "table not found") || strings.Contains(msg, "doesn't exist")
 }

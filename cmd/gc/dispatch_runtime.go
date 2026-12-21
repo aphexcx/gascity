@@ -43,7 +43,7 @@ var (
 	workflowServeList               = nextWorkflowServeBeads
 	controlDispatcherServe          = runControlDispatcherInStore
 	workflowServeOpenEventsProvider = func(stderr io.Writer) (events.Provider, error) {
-		ep, code := openCityEventsProvider(stderr, "gc convoy control --serve")
+		ep, code := openCityEventsReader(stderr, "gc convoy control --serve")
 		if ep == nil {
 			return nil, fmt.Errorf("opening events provider (exit %d)", code)
 		}
@@ -182,6 +182,31 @@ func workflowTracef(format string, args ...any) {
 	}
 	defer f.Close()                                                                                            //nolint:errcheck // best-effort trace log
 	fmt.Fprintf(f, "%s %s\n", workflowTraceNow().UTC().Format(time.RFC3339Nano), fmt.Sprintf(format, args...)) //nolint:errcheck
+}
+
+// workflowTraceVerboseEnv turns on the serve loop's idle-cycle trace lines.
+const workflowTraceVerboseEnv = "GC_WORKFLOW_TRACE_VERBOSE"
+
+// workflowTraceVerbosef writes a trace line that only describes the serve loop
+// idling (a sweep that found nothing, the wait after it, an event it ignored),
+// and only when GC_WORKFLOW_TRACE_VERBOSE=1. An idle dispatcher repeats those
+// lines every one to five seconds for as long as its session lives. Error,
+// dispatch, wake and transition lines go through workflowTracef unconditionally.
+func workflowTraceVerbosef(format string, args ...any) {
+	if os.Getenv(workflowTraceVerboseEnv) != "1" {
+		return
+	}
+	workflowTracef(format, args...)
+}
+
+// workflowTraceIdlef traces through workflowTraceVerbosef when idle, and
+// through workflowTracef otherwise.
+func workflowTraceIdlef(idle bool, format string, args ...any) {
+	if idle {
+		workflowTraceVerbosef(format, args...)
+		return
+	}
+	workflowTracef(format, args...)
 }
 
 func workflowTraceWarnOpenFailure(path string, err error) {
@@ -324,7 +349,11 @@ func runWorkflowServe(agentName string, follow bool, _ io.Writer, stderr io.Writ
 	}
 	workflowTracef("serve start agent=%s city=%s dir=%s", agentCfg.QualifiedName(), cityPath, workDir)
 	if !follow {
-		_, err := drainWorkflowServeWork(agentCfg, cityPath, workDir, workQuery, workEnv, stderr)
+		// One drain call can run busy cycles for as long as a follow-mode
+		// call, through the binding engine it memoizes, so it runs the same
+		// stand-down guard before each cycle (WI-5).
+		standDown := newWorkflowServeStandDownGuard(cityPath, stderr)
+		_, err := drainWorkflowServeWork(agentCfg, cityPath, workDir, workQuery, workEnv, standDown.tick, stderr)
 		return err
 	}
 	return runWorkflowServeFollow(agentCfg, cityPath, workDir, workQuery, workEnv, stderr)
@@ -425,11 +454,18 @@ type workflowServeDrainResult struct {
 // drainWorkflowServeWork runs the control-dispatcher drain loop to completion
 // for a single invocation. Returns whether it advanced a control bead and
 // whether the queue still contains only pending work so the --follow caller
-// can distinguish blocked work from genuine idle.
-func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuery string, workEnv map[string]string, stderr io.Writer) (workflowServeDrainResult, error) {
+// can distinguish blocked work from genuine idle. beforeCycle, when set, runs
+// at the top of every cycle, before the cycle lists its work: a call lists
+// again after every cycle that processed a bead, so a busy queue keeps one
+// call running for minutes, and a check that must precede each cycle's writes
+// cannot run once per call.
+func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuery string, workEnv map[string]string, beforeCycle func(), stderr io.Writer) (workflowServeDrainResult, error) {
 	result := workflowServeDrainResult{}
 	idlePolls := 0
 	for {
+		if beforeCycle != nil {
+			beforeCycle()
+		}
 		serveQuery := workflowServeWorkQuery(agentCfg, workQuery)
 		queue, err := workflowServeList(cityPath, serveQuery, storePath, workEnv)
 		if err != nil {
@@ -448,7 +484,7 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 				time.Sleep(workflowServeIdlePollInterval)
 				continue
 			}
-			workflowTracef("serve idle-exit agent=%s", agentCfg.QualifiedName())
+			workflowTraceIdlef(!result.processedAny, "serve idle-exit agent=%s", agentCfg.QualifiedName())
 			return result, nil
 		}
 		idlePolls = 0
@@ -499,6 +535,12 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 			processedThisCycle = true
 		}
 		if processedThisCycle {
+			// This cycle wrote to the ledger the queue is read from. The next
+			// listing must read it again: a snapshot primed before those
+			// writes re-offers the beads it just closed, and each re-offer is
+			// a no-op that counts as progress, so the loop would spin on them
+			// until the snapshot aged out.
+			invalidateControlReadyCache(storePath)
 			// Signal workers to skip their poll sleep: new step beads may be ready.
 			writeDispatchWakeFile(cityPath)
 			continue
@@ -530,12 +572,16 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 	defer close(done)
 
 	eventCh := make(chan workflowWatchResult, 1)
-	go pumpWorkflowEvents(done, watcher, eventCh)
+	go pumpWorkflowEvents(done, watcher, eventCh, workflowServeWakeScope(cityPath, storePath, workQuery))
 
+	// This process lives as long as its session and memoizes the storage
+	// binding's engine; the controller's stand-down cannot fence it, so the
+	// drain re-checks it before each cycle writes through it (WI-5).
+	standDown := newWorkflowServeStandDownGuard(cityPath, stderr)
 	idleSweeps := 0
 	var pendingWakeErr error
 	for {
-		drainResult, err := drainWorkflowServeWork(agentCfg, cityPath, storePath, workQuery, workEnv, stderr)
+		drainResult, err := drainWorkflowServeWork(agentCfg, cityPath, storePath, workQuery, workEnv, standDown.tick, stderr)
 		if err != nil {
 			// A transient work-query/store failure — most commonly the
 			// work-query timeout (hookWorkQueryTimeout) when the bead store is
@@ -563,7 +609,8 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 			idleSweeps = 0
 		}
 		sleepDur := followSleepDuration(idleSweeps)
-		workflowTracef(
+		workflowTraceIdlef(
+			!drainResult.processedAny && !drainResult.pendingAny,
 			"serve wait agent=%s idle_sweeps=%d sleep=%s processed=%t pending=%t",
 			agentCfg.QualifiedName(),
 			idleSweeps,
@@ -572,6 +619,11 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 			drainResult.pendingAny,
 		)
 		eventWake, err := workflowServeWaitForWake(eventCh, sleepDur, idleSweeps)
+		if eventWake {
+			// A bead in a ledger this loop reads changed. The drain this wake
+			// promises must read that change, not a snapshot primed before it.
+			invalidateControlReadyCache(storePath)
+		}
 		if err != nil {
 			if !eventWake {
 				// Fatal stream error with no relevant event observed: nothing to
@@ -599,9 +651,16 @@ type workflowWatchResult struct {
 	err error
 }
 
-func pumpWorkflowEvents(done <-chan struct{}, watcher events.Watcher, eventCh chan<- workflowWatchResult) {
+// pumpWorkflowEvents forwards the watcher's events to the follow loop, except
+// bead events whose ids the wake scope places in a ledger the loop does not
+// read.
+func pumpWorkflowEvents(done <-chan struct{}, watcher events.Watcher, eventCh chan<- workflowWatchResult, wake workflowWakeScope) {
 	for {
 		evt, err := watcher.Next()
+		if err == nil && wake.excludes(evt) {
+			workflowTraceVerbosef("serve ignore-foreign-event type=%s subject=%s", evt.Type, evt.Subject)
+			continue
+		}
 		select {
 		case eventCh <- workflowWatchResult{evt: evt, err: err}:
 		case <-done:
@@ -655,7 +714,7 @@ func waitForRelevantWorkflowWakeWithTrace(eventCh <-chan workflowWatchResult, sl
 					// ignoring them — while a foreign bead.* event (the worker
 					// close this emission exists to make visible) still wakes
 					// the loop immediately.
-					workflowTracef("serve ignore-self-event type=%s subject=%s", res.evt.Type, res.evt.Subject)
+					workflowTraceVerbosef("serve ignore-self-event type=%s subject=%s", res.evt.Type, res.evt.Subject)
 					continue
 				}
 				if idleSweeps >= 0 {
@@ -681,12 +740,12 @@ func waitForRelevantWorkflowWakeWithTrace(eventCh <-chan workflowWatchResult, sl
 				// a dispatcher restart re-scans.
 				return true, coalesceErr
 			}
-			workflowTracef("serve ignore-event type=%s subject=%s", res.evt.Type, res.evt.Subject)
+			workflowTraceVerbosef("serve ignore-event type=%s subject=%s", res.evt.Type, res.evt.Subject)
 		case <-timer.C:
 			if idleSweeps >= 0 {
-				workflowTracef("serve wake-sweep idle_sweeps=%d sleep=%s", idleSweeps, sleepDur)
+				workflowTraceVerbosef("serve wake-sweep idle_sweeps=%d sleep=%s", idleSweeps, sleepDur)
 			} else {
-				workflowTracef("serve wake-sweep")
+				workflowTraceVerbosef("serve wake-sweep")
 			}
 			return false, nil
 		}
@@ -927,7 +986,7 @@ func nextWorkflowServeBeads(cityPath, workQuery, dir string, env map[string]stri
 	if workQuery == "" {
 		return nil, nil
 	}
-	if queue, handled, err := tryControlReadyFromCacheOrFallback(workQuery, dir, env); handled {
+	if queue, handled, err := tryControlReadyFromCacheOrFallback(cityPath, workQuery, dir, env); handled {
 		return queue, err
 	}
 	output, err := shellWorkQueryForCity(cityPath, workQuery, dir, mergeRuntimeEnv(os.Environ(), env))

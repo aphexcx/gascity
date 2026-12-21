@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -276,6 +277,38 @@ func clearManagedDoltRuntimeEnvForTest(t *testing.T) {
 		"GC_DOLT_CONFIG_FILE",
 	} {
 		t.Setenv(key, "")
+	}
+}
+
+func TestStartManagedBusyPreservesLifecycleLock(t *testing.T) {
+	clearManagedDoltRuntimeEnvForTest(t)
+	city := t.TempDir()
+	holder, _, err := openManagedDoltLifecycleLock(city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseManagedDoltLifecycleLock(holder)
+	if locked, err := tryManagedDoltLifecycleLock(holder); err != nil || !locked {
+		t.Fatalf("acquire lifecycle lock: locked=%v, err=%v", locked, err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd := newDoltStateCmd(&stdout, &stderr)
+	cmd.SilenceUsage, cmd.SilenceErrors = true, true
+	cmd.SetArgs([]string{"start-managed", "--city", city, "--port", "3307"})
+	if err := cmd.Execute(); !errors.Is(err, errExit) || stdout.String() != "busy\ttrue\n" ||
+		!strings.Contains(stderr.String(), "managed dolt lifecycle is busy") {
+		t.Fatalf("expected busy refusal, got err=%v, stdout=%q, stderr=%q", err, stdout.String(), stderr.String())
+	}
+
+	// Reusing the holder's descriptor would succeed even while it owns the lock.
+	probe, _, err := openManagedDoltLifecycleLock(city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = probe.Close() }()
+	if locked, err := tryManagedDoltLifecycleLock(probe); err != nil || locked {
+		t.Fatalf("probe after refusal: locked=%v, err=%v, want lock still held", locked, err)
 	}
 }
 

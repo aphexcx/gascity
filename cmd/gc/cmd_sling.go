@@ -29,6 +29,7 @@ import (
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/sling"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
+	"github.com/gastownhall/gascity/internal/storeref"
 	"github.com/gastownhall/gascity/internal/telemetry"
 	"github.com/gastownhall/gascity/internal/worker"
 	"github.com/spf13/cobra"
@@ -76,6 +77,8 @@ func newSlingCmd(stdout, stderr io.Writer) *cobra.Command {
 	var scopeKind string
 	var scopeRef string
 	var jsonOutput bool
+	var waitFlag bool
+	var noWait bool
 	cmd := &cobra.Command{
 		Use:   "sling [target] <bead-or-formula-or-text>",
 		Short: "Route work to a session config or agent",
@@ -106,6 +109,9 @@ cook --attach. Formula slings to a pool (multi-session) target are rejected
 unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
+
+A routed bead no worker can claim (blocked by another bead, or open with a
+shipped gc.work_outcome) prints NOT CLAIMABLE with the cause and exits 4.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
@@ -140,6 +146,7 @@ Examples:
 			if scopeKind != "" && scopeKind != "city" && scopeKind != "rig" {
 				return argError("gc sling: --scope-kind must be city or rig")
 			}
+			defer setSlingConfirmFlags(waitFlag, noWait)()
 			var code int
 			switch {
 			case allowImplicit:
@@ -169,6 +176,9 @@ Examples:
 	cmd.Flags().StringVar(&scopeKind, "scope-kind", "", "logical workflow scope kind for formulas v2 launches")
 	cmd.Flags().StringVar(&scopeRef, "scope-ref", "", "logical workflow scope ref for formulas v2 launches")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output dispatch result in JSON format")
+	cmd.Flags().BoolVar(&waitFlag, "wait", false, "wait for a live session to claim the routed bead (local dispatch only; remote cities print the far city's answer as today)")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "return immediately after routing without waiting for a claim (local dispatch only; remote cities print the far city's answer as today)")
+	cmd.MarkFlagsMutuallyExclusive("wait", "no-wait")
 	cmd.MarkFlagsMutuallyExclusive("formula", "on")
 	cmd.MarkFlagsMutuallyExclusive("no-formula", "formula")
 	cmd.MarkFlagsMutuallyExclusive("no-formula", "on")
@@ -583,7 +593,7 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 	}
 
 	code := doSlingBatchWithJSON(opts, deps, store, jsonOutput, humanStdout, stdout, stderr)
-	if code == 0 && !opts.DryRun {
+	if (code == 0 || code == slingExitNotClaimable) && !opts.DryRun {
 		printClosedPoolSessionNameWarnings(opts, deps, stderr)
 	}
 	return code
@@ -732,7 +742,7 @@ func canInferSlingDefaultTargetFromBead(cfg *config.City, beadOrFormula string) 
 func populateSlingDepsCallbacks(deps *slingDeps) {
 	deps.Resolver = cliAgentResolver{}
 	deps.Branches = cliBranchResolver{}
-	deps.Notify = &cliNotifier{}
+	deps.Notify = &cliNotifier{pokeErr: new(error)}
 	deps.DirectSessionResolver = cliDirectSessionResolver
 	if deps.SessionLookup == nil {
 		deps.SessionLookup = func(identifier string) (session.Info, error) {
@@ -795,10 +805,12 @@ func (cliBranchResolver) DefaultBranch(dir string) string {
 }
 
 // cliNotifier implements sling.Notifier using IPC.
-type cliNotifier struct{}
+type cliNotifier struct {
+	pokeErr *error
+}
 
-func (cliNotifier) PokeController(cityPath string) {
-	_ = slingPokeController(cityPath)
+func (n cliNotifier) PokeController(cityPath string) {
+	recordSlingPokeErr(n.pokeErr, slingPokeController(cityPath))
 }
 
 func (cliNotifier) PokeControlDispatch(cityPath string) {
@@ -823,14 +835,20 @@ func (r cliBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 			return err
 		}
 	}
-	if r.deps.Store == nil {
+	// The core names the store that holds the bead when it is not the work
+	// store (a --formula wisp root lives in the graph binding, #6054).
+	store := req.Store
+	if store == nil {
+		store = r.deps.Store
+	}
+	if store == nil {
 		return fmt.Errorf("built-in sling routing requires a store")
 	}
 	routedTo := req.Target
 	if r.deps.Cfg != nil {
 		routedTo = agentutil.NormalizePoolRouteTarget(r.deps.Cfg, req.Target)
 	}
-	if err := r.deps.Store.SetMetadata(req.BeadID, beadmeta.RoutedToMetadataKey, routedTo); err != nil {
+	if err := store.SetMetadata(req.BeadID, beadmeta.RoutedToMetadataKey, routedTo); err != nil {
 		return fmt.Errorf("setting gc.routed_to on %s: %w", req.BeadID, err)
 	}
 	return nil
@@ -988,6 +1006,11 @@ func doSling(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, stderr
 		return 1
 	}
 
+	confirmPre, confirmCode, confirmStopped := slingConfirmPreRoute(opts, deps, querier, false, stdout, stdout, stderr)
+	if confirmStopped {
+		return confirmCode
+	}
+
 	// Use the legacy DoSling when a custom querier is provided (tests).
 	// The intent API uses deps.Store as the querier; tests may inject
 	// a different querier with pre-seeded beads.
@@ -1010,13 +1033,23 @@ func doSling(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, stderr
 		fmt.Fprintln(stderr, err) //nolint:errcheck
 		return 1
 	}
-	printSlingResult(result, stdout, stderr)
+	if !confirmPre.active {
+		printSlingResult(result, stdout, stderr)
+	}
 	// Dry-run: display the CLI preview using the domain result.
 	if result.DryRun {
 		return dryRunSingle(opts, deps, querier, stdout, stderr)
 	}
 	if result.NudgeAgent != nil {
 		doSlingNudge(result.NudgeAgent, deps.CityName, deps.CityPath, deps.Cfg, deps.SP, deps.Store, stdout, stderr)
+	}
+	if line, notClaimable := slingNotClaimableLine(opts, deps, result, stderr); notClaimable {
+		stampNotClaimableDispatch(deps, result, confirmPre)
+		fmt.Fprintln(stdout, line) //nolint:errcheck // best-effort stdout
+		return slingExitNotClaimable
+	}
+	if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, false, "", stdout, stdout, stderr); handled {
+		return code
 	}
 	return 0
 }
@@ -1033,30 +1066,13 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 		fmt.Fprintln(stderr, newErr) //nolint:errcheck
 		return 1
 	}
-	_ = context.Background() // ctx available for future intent API use
-
-	// For formula/on-formula batch, delegate to the old DoSlingBatch
-	// which handles per-child formula attachment internally.
-	// ExpandConvoy is for plain bead routing of convoy children.
-	var result sling.SlingResult
-	var err error
-	if opts.IsFormula || opts.OnFormula != "" || (!opts.NoFormula && opts.Target.EffectiveDefaultSlingFormula() != "") {
-		// Formula paths need per-child wisp attachment -- use legacy API.
-		result, err = sling.DoSlingBatch(opts, deps, querier)
-	} else {
-		result, err = sl.ExpandConvoy(context.Background(), opts.BeadOrFormula, opts.Target, sling.RouteOpts{
-			Merge:      opts.Merge,
-			NoConvoy:   opts.NoConvoy,
-			Owned:      opts.Owned,
-			Reassign:   opts.Reassign,
-			Nudge:      opts.Nudge,
-			Force:      opts.Force,
-			SkipPoke:   opts.SkipPoke,
-			DryRun:     opts.DryRun,
-			InlineText: opts.InlineText,
-			NoFormula:  opts.NoFormula,
-		}, querier)
+	confirmPre, confirmCode, confirmStopped := slingConfirmPreRoute(opts, deps, querier, jsonOutput, humanStdout, jsonStdout, stderr)
+	if confirmStopped {
+		return confirmCode
 	}
+
+	// The same entry point POST /sling uses, so the two cannot drift.
+	result, err := sl.Dispatch(context.Background(), opts, querier)
 	// Print warnings before error check so they're visible on failure.
 	printSlingWarnings(result, stderr)
 	// Always print results when we have children (partial failures
@@ -1064,7 +1080,7 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 	if !jsonOutput {
 		if len(result.Children) > 0 {
 			printBatchSlingResult(result, humanStdout, stderr)
-		} else if err == nil {
+		} else if err == nil && !confirmPre.active {
 			printSlingResult(result, humanStdout, stderr)
 		}
 	}
@@ -1127,7 +1143,23 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 	// Success only (never dry-run or error): surface a dashboard deep link
 	// when one resolves. Resolution failure degrades silently to no link.
 	dashboardURL, dashboardRunsList := slingDashboardURLHook(deps.CityPath, result)
+	// A ticket the ready query leaves out is never claimed, so waiting for a
+	// claim would only delay the one line that says why.
+	notClaimableLine, notClaimable := slingNotClaimableLine(opts, deps, result, stderr)
+	if notClaimable {
+		stampNotClaimableDispatch(deps, result, confirmPre)
+	} else {
+		if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, jsonOutput, dashboardURL, humanStdout, jsonStdout, stderr); handled {
+			return code
+		}
+	}
 	if jsonOutput {
+		if notClaimable {
+			if code := writeSlingJSONResult(result, dashboardURL, jsonStdout, stderr, notClaimableLine); code != 0 {
+				return code
+			}
+			return slingExitNotClaimable
+		}
 		return writeSlingJSONResult(result, dashboardURL, jsonStdout, stderr)
 	}
 	if dashboardURL != "" {
@@ -1139,6 +1171,10 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 			suffix = " (new work can take a minute or two to appear)"
 		}
 		fmt.Fprintf(humanStdout, "Dashboard: %s%s\n", dashboardURL, suffix) //nolint:errcheck // best-effort stdout
+	}
+	if notClaimable {
+		fmt.Fprintln(humanStdout, notClaimableLine) //nolint:errcheck // best-effort stdout
+		return slingExitNotClaimable
 	}
 	return 0
 }
@@ -1168,6 +1204,7 @@ type slingJSONResult struct {
 	DashboardURL  string                 `json:"dashboard_url,omitempty"`
 	Warnings      []string               `json:"warnings,omitempty"`
 	Batch         *slingJSONBatchSummary `json:"batch,omitempty"`
+	Claim         *slingJSONClaim        `json:"claim,omitempty"`
 }
 
 type slingJSONBatchSummary struct {
@@ -1179,9 +1216,10 @@ type slingJSONBatchSummary struct {
 	Idempotent    int    `json:"idempotent"`
 }
 
-func writeSlingJSONResult(result sling.SlingResult, dashboardURL string, stdout, stderr io.Writer) int {
+func writeSlingJSONResult(result sling.SlingResult, dashboardURL string, stdout, stderr io.Writer, extraWarnings ...string) int {
 	payload := slingJSONFromResult(result)
 	payload.DashboardURL = dashboardURL
+	payload.Warnings = append(payload.Warnings, extraWarnings...)
 	if err := writeCLIJSONLine(stdout, payload); err != nil {
 		fmt.Fprintf(stderr, "gc sling: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -1776,6 +1814,13 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store beads.Stor
 			if errors.Is(nudgeErr, runtime.ErrNudgeSubmitUnconfirmed) {
 				item, _ = failedQueuedNudge(item, nudgeErr, time.Now())
 			}
+			if result.Landed() && errors.Is(nudgeErr, runtime.ErrPendingInteraction) {
+				// The nudge's text was pasted under item.ID, and a permission
+				// prompt refused an Enter of its delivery: it is queued below.
+				// It is still in the input line, or an earlier Enter took it
+				// and the runtime holds a retry receipt under item.ID.
+				item = queuedAfterLivePaste(item, time.Now())
+			}
 			if nudgeErr == nil && result.Landed() {
 				telemetry.RecordNudge(context.Background(), target.agent.QualifiedName(), nil)
 				var sessFront *session.Store
@@ -2304,10 +2349,54 @@ func resolveInlineBeadAction(cfg *config.City, beadOrFormula string, dryRun bool
 			return false, false, nil
 		}
 	}
+	// A reserved coordination-class prefix ("gcg-", "gcm-", "gcs-", "gco-",
+	// "gcn-", "gcnq-" for the nudge queue) is minted only by a relocated class binding — workflow steps,
+	// mail, sessions, orders, nudges — and is never prose someone meant as a
+	// bead title. Falling through to store.Create() here would mint a task bead
+	// whose TITLE is the id string, silently fabricating a duplicate of whatever
+	// the caller meant to route with no error and no warning (westlands
+	// cr-ahjgr: five `gc sling <target> gcg--…` calls, five duplicate beads).
+	// Refuse loudly instead, the way multi-line inline text does above.
+	//
+	// This sits AFTER the store probe deliberately. A reserved prefix is only an
+	// ADVISORY on work stores (config.ReservedPrefixWarnings warns;
+	// config.ValidateRigs does not reject), so a work store can legitimately
+	// hold an id inside the class namespace — and when the probe above found it
+	// there, it is routed, exactly as before. Only an id that no reachable store
+	// holds reaches this refusal.
+	if prefix, ok := reservedClassPrefixForID(beadOrFormula); ok && isBeadIDCandidate(beadOrFormula) {
+		return false, false, fmt.Errorf("%q is in the reserved %q coordination-class namespace, which only a relocated class binding mints (workflow steps, mail, sessions, orders, nudges) — refusing to create a bead titled %q; gc sling routes work-ledger beads, and a coordination bead is driven by its own machinery rather than slung by hand", beadOrFormula, prefix+"-", beadOrFormula)
+	}
 	if dryRun {
 		return false, true, nil
 	}
 	return true, false, nil
+}
+
+// reservedClassPrefixForID returns the reserved coordination-class id prefix
+// whose namespace holds id (e.g. "gcg" for "gcg--9223372036854775645"), and
+// whether any does. It checks the full namespace union — mint and auxiliary
+// prefixes (e.g. "gcnq") — not just the per-class mint prefix.
+//
+// Membership is storeref.IDInNamespace — the same predicate
+// storeref.ClassCandidates gates the by-id class route on — so this answers for
+// exactly the id set a class binding could own. Re-deriving the prefix with the
+// sling.BeadPrefix heuristic instead would answer the question a second time and
+// disagree: that heuristic only recovers "gcg" from a numeric or hash-shaped
+// suffix, so a descriptive id in the same namespace would slip past.
+//
+// Both grep-half hits are marked here rather than baselined: this answers a
+// create-or-refuse question about a TITLE, resolves no store, owns no leg and
+// routes nothing, so it is not the fan-out the ratchet exists to catch — and the
+// baseline is shrink-only by design, which makes the line marker the route for a
+// reviewed new site, the way cmd/gc/api_state.go marks its configured-prefix scan.
+func reservedClassPrefixForID(id string) (string, bool) {
+	for _, prefix := range config.AllReservedClassPrefixes() { // residency:allow — reads the reserved-prefix namespace union to name a refusal; it enumerates no store and resolves no owner
+		if storeref.IDInNamespace(id, prefix) { // residency:allow — the resolver's own predicate, reused verbatim so this cannot disagree with the class route
+			return prefix, true
+		}
+	}
+	return "", false
 }
 
 // isBeadIDCandidate reports whether s has the shape of a potential bead ID:

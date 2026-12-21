@@ -163,12 +163,15 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 // and the ambiguity is logged. Returns nil, nil when none is found.
 func resolveActiveMolecule(store beads.Store, assignees []string) (*beads.Bead, error) {
 	for _, molType := range []string{"molecule", "wisp"} {
+		// Do not apply a small Limit here: store default ordering is
+		// (priority ASC, created_at DESC, id ASC), not updated_at DESC, so
+		// truncating before inspecting UpdatedAt can drop the most recently
+		// updated root when a session has more than five in-progress roots.
 		results, err := store.List(beads.ListQuery{
 			Status:    "in_progress",
 			Type:      molType,
 			Assignees: assignees,
 			TierMode:  beads.TierBoth,
-			Limit:     5,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("listing in-progress %s beads: %w", molType, err)

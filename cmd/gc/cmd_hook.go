@@ -100,7 +100,10 @@ type hookRunOptions struct {
 	TimeoutExitCode int
 }
 
-var hookRunExecutable = os.Executable
+var (
+	hookRunExecutable = os.Executable
+	hookRunContext    = context.WithTimeout
+)
 
 func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -111,7 +114,7 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	if timeout <= 0 {
 		timeout = defaultHookRunTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := hookRunContext(context.Background(), timeout)
 	defer cancel()
 
 	exe, err := hookRunExecutable()

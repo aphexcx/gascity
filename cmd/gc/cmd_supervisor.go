@@ -1431,8 +1431,7 @@ func runSupervisor(stdout, stderr io.Writer) int {
 	// Track managed cities via atomic-snapshot registry. API reads are
 	// lock-free (atomic pointer load); mutations go through citiesMu.
 	registry := newCityRegistry()
-	supEvPath := filepath.Join(supervisor.RuntimeDir(), "events.jsonl")
-	if supFR, supErr := newFileEventsRecorder(supEvPath, config.EventsConfig{}, stderr); supErr == nil {
+	if supFR, supErr := openSupervisorEventsRecorder(supervisor.RuntimeDir(), stderr); supErr == nil {
 		registry.SetSupervisorRecorder(supFR)
 		defer supFR.Close() //nolint:errcheck
 	}
@@ -1882,6 +1881,11 @@ type initFailRecord struct {
 	configMod time.Time // mtime of city.toml at last failure
 	lastError string    // last error message for user-facing feedback
 	dirAbsent int       // consecutive failures where the city directory is gone
+	// bdFingerprint is the city's bd binary (cityBDBinary) at the last
+	// failure. A changed bd (a `brew upgrade beads`, a downgrade, or a
+	// replaced pinned binary) clears any backoff, structural included: the
+	// failure may have been bd's.
+	bdFingerprint bdBinaryFingerprint
 }
 
 const staleCityDirAbsentThreshold = 3
@@ -1893,14 +1897,56 @@ const staleCityDirAbsentThreshold = 3
 // trigger (#4484).
 const structuralInitFailureBackoff = time.Hour
 
+// initFailureClass is how the supervisor retries a failed city init.
+type initFailureClass int
+
+const (
+	// initFailureTransient retries with capped exponential backoff.
+	initFailureTransient initFailureClass = iota
+	// initFailureStructural waits structuralInitFailureBackoff.
+	initFailureStructural
+	// initFailureMigrationPending is bd 1.4 refusing a store still at the bd
+	// 1.3 schema until the operator runs `bd migrate schema` in it. gc never
+	// migrates, and cannot see the operator do it, so it re-checks every
+	// migrationPendingRetryInterval: the city starts within a minute of the
+	// last store being migrated instead of staying parked for an hour.
+	initFailureMigrationPending
+	// initFailureStoreAhead is a store already migrated to a schema the
+	// city's bd does not know (bd 1.3.x over a store bd 1.4 migrated, owner
+	// scenario D4). Installing bd 1.4 fixes it, which a changed bd binary
+	// notices at once; until then it re-checks every
+	// migrationPendingRetryInterval, never the structural hour.
+	initFailureStoreAhead
+)
+
+// classifyInitFailureMessage classifies an init failure message. Mirrors
+// runtime.IsSessionGone's message-substring classification style for
+// external-subprocess errors with no typed sentinel available.
+func classifyInitFailureMessage(msg string) initFailureClass {
+	if isMigrationPendingRefusal(msg) {
+		return initFailureMigrationPending
+	}
+	if isStoreAheadOfBD13Refusal(msg) {
+		return initFailureStoreAhead
+	}
+	// An out-of-range bd (supervisorCheckBDRange) is structural too: only
+	// installing another bd fixes it, and a changed bd binary clears the
+	// backoff at once (initFailureBDChanged).
+	if strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg) {
+		return initFailureStructural
+	}
+	return initFailureTransient
+}
+
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
-// resolve, e.g. a bd schema-version gate ("database is at vN, binary
-// knows up to vM"), which requires an out-of-band bd binary upgrade.
-// Mirrors runtime.IsSessionGone's message-substring classification style
-// for external-subprocess errors with no typed sentinel available.
+// resolve, e.g. a gateway-owned schema only its administrator can migrate.
+// A pending migration the operator can run (bd 1.4's "binary expects vM")
+// and a store ahead of bd ("binary knows up to vM", fixed by installing
+// bd 1.4) are not structural; see initFailureMigrationPending and
+// initFailureStoreAhead.
 func isStructuralInitFailureMessage(msg string) bool {
-	return strings.Contains(msg, "schema version mismatch")
+	return classifyInitFailureMessage(msg) == initFailureStructural
 }
 
 // initFailureBackoffDelay computes the retry backoff for the count-th
@@ -1908,10 +1954,14 @@ func isStructuralInitFailureMessage(msg string) bool {
 // backoff (10s doubling to a 5-minute ceiling, unchanged from before
 // #4484); structural failures (see isStructuralInitFailureMessage) back
 // off to structuralInitFailureBackoff immediately, since the standard
-// escalation cannot help a failure retrying will never resolve.
+// escalation cannot help a failure retrying will never resolve. A pending
+// migration re-checks every migrationPendingRetryInterval.
 func initFailureBackoffDelay(count int, msg string) time.Duration {
-	if isStructuralInitFailureMessage(msg) {
+	switch classifyInitFailureMessage(msg) {
+	case initFailureStructural:
 		return structuralInitFailureBackoff
+	case initFailureMigrationPending, initFailureStoreAhead:
+		return migrationPendingRetryInterval
 	}
 	exp := count - 1
 	if exp > 5 {
@@ -1922,6 +1972,109 @@ func initFailureBackoffDelay(count int, msg string) time.Duration {
 		delay = 5 * time.Minute
 	}
 	return delay
+}
+
+// supervisorBDFingerprint identifies the bd binary a city runs
+// (cityBDBinary) for the init backoff. A variable so tests can model a
+// `brew upgrade beads`.
+var supervisorBDFingerprint = func(cityPath string) bdBinaryFingerprint {
+	fp, _ := currentBDBinaryFingerprint(cityBDBinary(cityPath))
+	return fp
+}
+
+// initFailureBDChanged reports whether the city's bd binary differs from the
+// one recorded at its last init failure. An unrecorded or unreadable binary
+// is not a change.
+func initFailureBDChanged(cityPath string, recorded bdBinaryFingerprint) bool {
+	if recorded.Path == "" {
+		return false
+	}
+	now := supervisorBDFingerprint(cityPath)
+	if now.Path == "" {
+		return false
+	}
+	return now.Path != recorded.Path || now.Size != recorded.Size || !now.ModTime.Equal(recorded.ModTime)
+}
+
+// initFailureBDSeries is the series ("1.3", "1.4"; "" when unread) of the bd
+// the city's bd runners exec, its workspace pin else the bd on PATH
+// (cityBDBinary, read through cachedBDVersion), for classifying an init
+// failure. A variable so tests pin it.
+var initFailureBDSeries = func(cityPath string) string {
+	v, err := cachedBDVersion(cityBDBinary(cityPath))
+	if err != nil || !v.Parsed {
+		return ""
+	}
+	return v.Series
+}
+
+// initFailureScopeProxied reports whether the bd scope an init failure names
+// (migrationEventScopeFromMessage) is on bd's proxied-server path, and for a
+// failure that names no listed scope, whether any scope of the city is. A
+// variable so tests choose the topology.
+var initFailureScopeProxied = func(cityPath, msg string) bool {
+	scopes := migrationEventScopes(cityPath)
+	if kind, name, ok := migrationEventScopeFromMessage(msg); ok {
+		for _, s := range scopes {
+			if s.Kind == kind && s.Name == name {
+				return s.Proxied
+			}
+		}
+	}
+	for _, s := range scopes {
+		if s.Proxied {
+			return true
+		}
+	}
+	return false
+}
+
+// noteInitFailureStoreAheadOfBD13 marks an init failure of the city at
+// cityPath as a store ahead of bd 1.3.x (noteStoreAheadOfBD13) when the city
+// runs a bd 1.3.x and the failing scope is proxied, so
+// classifyInitFailureMessage gives it the store-ahead class. It reads the bd
+// version and the scope topology only for a failure that carries
+// bd13ProxiedOpenRefusedRE.
+func noteInitFailureStoreAheadOfBD13(cityPath, msg string) string {
+	if !bd13ProxiedOpenRefusedRE.MatchString(msg) || strings.Contains(msg, storeOpenedByNewerBDNote) {
+		return msg
+	}
+	series := initFailureBDSeries(cityPath)
+	if series != "1.3" {
+		return msg
+	}
+	return noteStoreAheadOfBD13(msg, initFailureScopeProxied(cityPath, msg), series)
+}
+
+// initFailureStoreAheadRemedy is the remedy the supervisor logs when an init
+// failure's class is store-ahead: storeAheadOfBD13Remedy for the bd the city
+// runs (cityBDBinary), so a city that pins its bd is asked to pin a bd 1.4.x.
+// For any other class it reads nothing and returns "".
+func initFailureStoreAheadRemedy(cityPath string, class initFailureClass) string {
+	if class != initFailureStoreAhead {
+		return ""
+	}
+	return storeAheadOfBD13Remedy(cityBDBinary(cityPath))
+}
+
+// supervisorPrepareCity is the supervisor's critical city initialization. A
+// variable so tests can fail it with a chosen message.
+var supervisorPrepareCity = prepareCityForSupervisor
+
+// supervisorPrepareFailure is the city.create failure code and the init
+// failure message startOneCity records when the city's preparation
+// (supervisorPrepareCity) fails with err. A preparation that found the city's
+// controller lock held (under bd 1.3.x the store-ahead check takes it to read
+// the stores; supervisorStoreAheadCheck) failed as startOneCity fails when it
+// takes the lock to run the city, and is recorded as that controller-lock
+// failure: `gc start`, `gc register` and `gc init` retry a start once the
+// holder has let go, but only for that failure
+// (retrySupervisorCityStartAfterControllerLock).
+func supervisorPrepareFailure(err error) (code, msg string) {
+	if errors.Is(err, errControllerAlreadyRunning) {
+		return "controller_lock_failed", fmt.Sprintf("controller lock: %v; init: %v", errControllerAlreadyRunning, err)
+	}
+	return "city_init_failed", fmt.Sprintf("init: %v", err)
 }
 
 // supervisorBootStepReportThreshold is how long a named boot step has to take
@@ -2186,6 +2339,11 @@ func startOneCity(
 	tomlPath := filepath.Join(path, "city.toml")
 	var skipInit bool
 	var ifr *initFailRecord
+	// retriedFailure is the failure whose backoff a config or bd change cut
+	// short. Its record is deleted for the retry, so a failure of that retry
+	// starts its new record from it: re-failing with the same refusal is
+	// then still a re-check, not a transition into the pending class.
+	retriedFailure := ""
 	cr.ReadCallback(func(
 		_ map[string]*managedCity,
 		_ map[string]cityInitProgress,
@@ -2201,10 +2359,22 @@ func startOneCity(
 	})
 	if skipInit {
 		// Check if config was modified since last failure.
-		if info, err := os.Stat(tomlPath); err != nil || !info.ModTime().After(ifr.configMod) {
+		configChanged := false
+		if info, err := os.Stat(tomlPath); err == nil && info.ModTime().After(ifr.configMod) {
+			configChanged = true
+		}
+		// A changed bd binary may have been the failure (a bd upgrade that
+		// needs a migration, a downgrade below a migrated store, or the fix
+		// for either), so it retries now, whatever the class.
+		bdChanged := !configChanged && initFailureBDChanged(path, ifr.bdFingerprint)
+		if !configChanged && !bdChanged {
 			return
 		}
-		// Config changed — reset backoff and retry.
+		if bdChanged {
+			fmt.Fprintf(stderr, "gc supervisor: city '%s': bd binary changed since the last init failure; retrying now\n", name) //nolint:errcheck
+		}
+		// Config or bd changed — reset backoff and retry.
+		retriedFailure = ifr.lastError
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			_ map[string]cityInitProgress,
@@ -2232,12 +2402,17 @@ func startOneCity(
 	// it (the pre-runtime branches, and publishManagedCity for everything
 	// after it) or needs it cleared, so the delete belongs here, once.
 	recordInitFailure := func(cityName, msg string) {
+		msg = noteInitFailureStoreAheadOfBD13(path, msg)
 		fmt.Fprintln(stderr, logutil.FormatFatalLine(msg))                              //nolint:errcheck // best-effort stderr
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': %s (skipping)\n", cityName, msg) //nolint:errcheck
 		var configMod time.Time
 		if info, stErr := os.Stat(tomlPath); stErr == nil {
 			configMod = info.ModTime()
 		}
+		bdFingerprint := supervisorBDFingerprint(path)
+		class := classifyInitFailureMessage(msg)
+		aheadRemedy := initFailureStoreAheadRemedy(path, class)
+		emitPending := false
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,
@@ -2247,21 +2422,46 @@ func startOneCity(
 			delete(initStatus, path)
 			ifrec := initFailures[path]
 			if ifrec == nil {
-				ifrec = &initFailRecord{}
+				ifrec = &initFailRecord{lastError: retriedFailure}
 				initFailures[path] = ifrec
 			}
+			// The pending latch is the previous failure's class: it clears
+			// when the city leaves the class (another failure, or a
+			// successful init removing the record). The event also fires
+			// when bd refuses another store, so each refused store is named.
+			prevClass := initFailureTransient
+			if ifrec.lastError != "" {
+				prevClass = classifyInitFailureMessage(ifrec.lastError)
+			}
+			wasPending := prevClass == initFailureMigrationPending
+			emitPending = class == initFailureMigrationPending && (!wasPending || migrationPendingStoreChanged(ifrec.lastError, msg))
 			ifrec.count++
 			ifrec.dirAbsent = 0
 			delay := initFailureBackoffDelay(ifrec.count, msg)
 			ifrec.backoff = time.Now().Add(delay)
 			ifrec.configMod = configMod
 			ifrec.lastError = msg
-			if isStructuralInitFailureMessage(msg) {
+			ifrec.bdFingerprint = bdFingerprint
+			switch {
+			case class == initFailureMigrationPending && !wasPending:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending: bd refuses a store still at the bd 1.3 schema until `%s` runs in it, and gc never migrates. Run `gc start %s` or `gc doctor` for every store's steps (back up first; the migration is one-way). Re-checking every %s.\n", cityName, bdMigrateSchemaCommand, path, delay) //nolint:errcheck
+			case class == initFailureMigrationPending:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
+			case class == initFailureStoreAhead && prevClass != initFailureStoreAhead:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: a newer bd has migrated or opened it, and %s must not be used on it: %s. Run `gc start %s` for every store. Re-checking every %s, and at once when the bd binary changes.\n", cityName, cityBDLabel(bdFingerprint), aheadRemedy, path, delay) //nolint:errcheck
+			case class == initFailureStoreAhead:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
+			case class == initFailureStructural && isBDOutOfRangeMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: %s is outside the supported range; install or pin a supported bd (the city retries as soon as the bd binary changes), or set %s in the supervisor's environment, next check in %s\n", cityName, cityBDLabel(bdFingerprint), bdVersionGuardOverrideText(), delay) //nolint:errcheck
+			case class == initFailureStructural:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
-			} else {
+			default:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': init failure #%d, next retry in %s\n", cityName, ifrec.count, delay) //nolint:errcheck
 			}
 		})
+		if emitPending {
+			recordMigrationPendingEvent(path, cityName, msg, stderr)
+		}
 	}
 
 	if err := ensureLegacyNamedPacksCached(path); err != nil {
@@ -2300,7 +2500,7 @@ func startOneCity(
 	})
 
 	// Run critical city initialization (same steps as cmd_start.go).
-	if err := prepareCityForSupervisor(path, cityName, cfg, stderr, func(status string) {
+	if err := supervisorPrepareCity(path, cityName, cfg, stderr, func(status string) {
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,
@@ -2310,8 +2510,9 @@ func startOneCity(
 			initStatus[path] = cityInitProgress{name: cityName, status: status}
 		})
 	}); err != nil {
-		emitPendingCityCreateFailure(cr, path, cityName, "city_init_failed", err, stderr)
-		recordInitFailure(cityName, fmt.Sprintf("init: %v", err))
+		code, msg := supervisorPrepareFailure(err)
+		emitPendingCityCreateFailure(cr, path, cityName, code, err, stderr)
+		recordInitFailure(cityName, msg)
 		return
 	}
 
@@ -2367,8 +2568,7 @@ func startOneCity(
 
 	rec := events.Discard
 	var eventProv events.Provider
-	evPath := filepath.Join(path, ".gc", "events.jsonl")
-	fr, frErr := newFileEventsRecorder(evPath, cfg.Events, stderr)
+	fr, frErr := openSupervisorCityEventsRecorder(path, cfg.Events, stderr)
 	if frErr == nil {
 		rec = fr
 		eventProv = fr
@@ -2571,7 +2771,7 @@ func startOneCity(
 	// Start controller socket AFTER the alreadyRunning check so we
 	// never destroy a live city's socket or leak a listener.
 	sockPath := controllerSocketPath(path)
-	lis, lisErr := startControllerSocket(path, controllerHostingSupervisor, cityCancel, forceShutdown, configDirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, cityRuntime.configLoadHealth)
+	lis, lisErr := startControllerSocket(path, controllerHostingSupervisor, cityCancel, forceShutdown, configDirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, cityRuntime.configLoadHealth, withControllerRuntimeProvider(cityRuntime.currentRuntimeProvider))
 	if lisErr != nil {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': controller socket: %v\n", cityName, lisErr) //nolint:errcheck
 		lock.Close()                                                                               //nolint:errcheck // no socket to race with
@@ -2895,6 +3095,12 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 		return fmt.Errorf("validate services: %w", err)
 	}
 
+	// The bd range `gc start` enforces (checkHardDependencies), before
+	// anything runs bd.
+	if err := supervisorCheckBDRange(cityPath, cityName, stderr); err != nil {
+		return err
+	}
+
 	// Refresh builtin packs after config validation so commands and managed
 	// provider assets are present before the bead lifecycle starts.
 	// gc-beads-bd now ships inside the bd pack's assets/scripts/ and is
@@ -2910,6 +3116,22 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	// Resolve rig paths and start bead store lifecycle.
 	resolveRigPaths(cityPath, cfg.Rigs)
 	if err := runStep("starting_bead_store", func() error {
+		// This step starts the city's stores, so it lifts the stop latch first,
+		// as startBeadsLifecycle does: a city this process stopped is being
+		// started again, and the check below reads its stores through gc's bd
+		// runner, which refuses every bd command of a latched city. A check
+		// that fails leaves the city down, and the latch as it found it.
+		wasStopped := beadsProviderStopped(cityPath)
+		clearBeadsProviderStopped(cityPath)
+		// Under bd 1.3.x, the store-ahead check `gc start` applies before
+		// registration (bd 1.3.x would otherwise open a migrated proxied
+		// store). It reads every store, so it reports and times as this step.
+		if err := supervisorStoreAheadCheck(cityPath, cfg); err != nil {
+			if wasStopped {
+				latchBeadsProviderStopped(cityPath)
+			}
+			return err
+		}
 		return startBeadsLifecycle(cityPath, cityName, cfg, stderr)
 	}); err != nil {
 		return fmt.Errorf("beads lifecycle: %w", err)
@@ -2922,6 +3144,12 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': beads health: %v\n", cityName, err) //nolint:errcheck
 		// Non-fatal.
 	}
+	// One-shot is_blocked repair after a bd upgrade (beads#7037). Best-effort:
+	// it warns and retries on the next start instead of failing this one.
+	_ = runStep("repairing_blocked_flags", func() error {
+		startRepairBlockedFlags(cityPath, cfg, stderr, fmt.Sprintf("gc supervisor: city '%s'", cityName))
+		return nil
+	})
 
 	// Resolve formula symlinks.
 	// System formulas/orders now arrive via the core bootstrap pack.
@@ -3032,24 +3260,7 @@ func supervisorBuildAgentsFn(cityPath, cityName string, stderr io.Writer) func(*
 }
 
 func supervisorBuildAgentsFnWithSessionBeads(cityPath, cityName string, stderr io.Writer) func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
-	beaconTime := time.Now()
-	var refusals claimRefusalLog
-	return func(c *config.City, sp runtime.Provider, store beads.Store, rigStores map[string]beads.Store, sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle) DesiredStateResult {
-		return buildDesiredStateWithSessionBeadsAt(
-			cityName,
-			cityPath,
-			beaconTime,
-			time.Now(),
-			c,
-			sp,
-			store,
-			rigStores,
-			sessionBeads,
-			trace,
-			stderr,
-			&refusals,
-		)
-	}
+	return standaloneBuildAgentsFnWithSessionBeads(cityName, cityPath, time.Now(), stderr)
 }
 
 // cityInitProgress tracks the initialization status of a city that is

@@ -43,6 +43,7 @@ func standaloneBuildAgentsFnWithSessionBeads(
 	stderr io.Writer,
 ) func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
 	var refusals claimRefusalLog
+	history := make(poolSlotHistory)
 	return func(
 		c *config.City,
 		currentSP runtime.Provider,
@@ -64,6 +65,7 @@ func standaloneBuildAgentsFnWithSessionBeads(
 			trace,
 			stderr,
 			&refusals,
+			history,
 		)
 	}
 }
@@ -473,6 +475,8 @@ Use "gc supervisor run" for foreground operation.`,
 		"preview what agents would start without starting them")
 	cmd.Flags().BoolVar(&noAutoRestartMode, "no-auto-restart", false,
 		"detect supervisor binary drift but do not auto-restart; exits non-zero on drift")
+	cmd.Flags().BoolVar(&allowSupervisorMismatch, allowSupervisorMismatchFlag, false,
+		"start even when the running supervisor is a different gc installation than this binary")
 	cmd.Flags().BoolVar(&startVerboseMode, "verbose", false,
 		"disable warning deduplication and print every supervisor warning")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSONL summary")
@@ -569,8 +573,23 @@ func doStartWithNameOverrideJSON(args []string, controllerMode bool, stdout, std
 	if jsonOut {
 		driftStdout = stderr
 	}
-	if exitCode, cont := runStartDriftCheck(cityPath, driftStdout, stderr); !cont {
-		return exitCode
+	// A supervisor running a different gc installation cannot be fixed by
+	// the drift auto-restart (it would relaunch that other binary), so it is
+	// checked first. --dry-run only previews, so it warns instead.
+	skipDriftCheck := false
+	if dryRunMode {
+		warnSupervisorBinaryMismatch("gc start", stderr)
+	} else {
+		proceed, acceptedDifferentInstall := checkSupervisorBinaryBeforeRegister("gc start", stderr, false)
+		if !proceed {
+			return 1
+		}
+		skipDriftCheck = acceptedDifferentInstall
+	}
+	if !skipDriftCheck {
+		if exitCode, cont := runStartDriftCheck(cityPath, driftStdout, stderr); !cont {
+			return exitCode
+		}
 	}
 
 	// --dry-run routes to the standalone preview path *after* the drift
@@ -595,6 +614,15 @@ func doStartWithNameOverrideJSON(args []string, controllerMode bool, stdout, std
 		}
 		fmt.Fprintln(stderr)                                                               //nolint:errcheck // best-effort stderr
 		fmt.Fprintln(stderr, "gc start: install the missing dependencies, then try again") //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	// bd 1.4 refuses a store still at the bd 1.3 schema, and bd 1.3 a direct
+	// or embedded store that bd 1.4 migrated; gc never migrates a store, so it
+	// refuses the start and prints the operator's steps. The probe reads the
+	// stores only under the controller lock, which it releases before
+	// registration once every read has ended (a read past its deadline is
+	// stopped); a start that cannot take the lock reads none.
+	if refuseSupervisorStartForPendingMigration(cityPath, stderr) {
 		return 1
 	}
 	if status := checkDoltAuthorIdentity(cityPath); status.blocked() {
@@ -716,6 +744,22 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		fmt.Fprintf(stderr, "gc start: runtime scaffold: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// A foreground start takes the controller lock before it touches the
+	// city, and in particular before it starts the bead-store provider. A
+	// start that loses the lock (to a running controller, or to gc stop,
+	// which holds it while it retires the provider) must not have restarted
+	// that provider first. The lock is held from here through the whole
+	// controller run and released when this function returns. A dry run
+	// never becomes the controller, so it previews without the lock.
+	var controllerLock *os.File
+	if controllerMode && !dryRunMode {
+		controllerLock, err = acquireControllerLock(cityPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		defer controllerLock.Close() //nolint:errcheck // releasing the flock cannot fail meaningfully
+	}
 	if missing := checkHardDependencies(cityPath); len(missing) > 0 {
 		fmt.Fprintf(stderr, "gc start: missing required dependencies:\n\n") //nolint:errcheck // best-effort stderr
 		for _, dep := range missing {
@@ -727,6 +771,9 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		}
 		fmt.Fprintln(stderr)                                                               //nolint:errcheck // best-effort stderr
 		fmt.Fprintln(stderr, "gc start: install the missing dependencies, then try again") //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if refuseStartForPendingMigration(cityPath, stderr, dryRunMode) {
 		return 1
 	}
 	if status := checkDoltAuthorIdentity(cityPath); status.blocked() {
@@ -803,6 +850,12 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		fmt.Fprintf(stderr, "gc start: beads health check: %v\n", err) //nolint:errcheck // best-effort stderr
 		// Non-fatal warning — server may recover by the time agents need it.
 	}
+	// One-shot is_blocked repair after a bd upgrade (beads#7037). Best-effort:
+	// it warns and retries on the next start instead of failing this one.
+	// --dry-run only previews, so it writes nothing.
+	if !dryRunMode {
+		startRepairBlockedFlags(cityPath, cfg, stderr, "gc start")
+	}
 
 	// Warm-up doctor scan. Fail-open: startup continues regardless of check,
 	// mail, or runner failures.
@@ -811,9 +864,12 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		warmupCityPath = absCityPath
 	}
 	skipRigDoltChecks := gcDoltSkip()
+	// While this start holds the controller lock no other controller runs;
+	// probing the flock would only find this start's own lock.
+	warmupControllerRunning := controllerLock == nil && doctor.IsControllerRunning(warmupCityPath)
 	warmupChecks := buildDoctorChecks(warmupCityPath, cfg, nil, buildDoctorChecksOpts{
 		Stderr:               io.Discard,
-		ControllerRunning:    doctor.IsControllerRunning(warmupCityPath),
+		ControllerRunning:    warmupControllerRunning,
 		SkipCityDoltCheck:    skipRigDoltChecks || (!scopeUsesManagedBdStoreContract(warmupCityPath, warmupCityPath) && !workspaceNeedsCityDoltCheck(warmupCityPath, cfg)),
 		SkipManagedDoltCheck: managedDoltOpsCheckSkip(warmupCityPath, cfg, nil),
 		SkipRigDoltChecks:    skipRigDoltChecks,
@@ -922,8 +978,8 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 
 	recorder := events.Discard
 	var eventProv events.Provider // nil when events disabled or FileRecorder fails
-	if fr, err := newFileEventsRecorder(
-		filepath.Join(cityPath, ".gc", "events.jsonl"), cfg.Events, stderr); err == nil {
+	fr, frErr := openStandaloneCityEventsRecorder(cityPath, cfg.Events, controllerLock != nil, stderr)
+	if frErr == nil {
 		recorder = fr
 		eventProv = fr
 	}
@@ -947,7 +1003,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		poolDeathHandlers := computePoolDeathHandlers(cfg, cityName, cityPath, sp, stderr)
 		watchTargets := config.WatchTargets(prov, cfg, cityPath)
 		configRev := config.Revision(fsys.OSFS{}, prov, cfg, cityPath)
-		return runController(cityPath, tomlPath, cfg, configRev, buildAgents, buildAgentsWithSessionBeads, sp,
+		return runController(cityPath, controllerLock, tomlPath, cfg, configRev, buildAgents, buildAgentsWithSessionBeads, sp,
 			newDrainOps(sp), poolSessions, poolDeathHandlers, watchTargets, recorder, eventProv, stdout, stderr)
 	}
 
@@ -999,6 +1055,14 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	// both: oneShotStore as the work-class owner fallback and sessStore for its lone
 	// liveOpenSessionAssignmentExists session read (ga-g3pf0).
 	sessStore := cliSessionStore(oneShotStore, cfg, cityPath)
+	// The one-shot pass reads work through the same legs a controller does: the
+	// work store it opened, not the sessions store it leads with (censusWorkLeg,
+	// mc-3ixn3.16). It registers them for its own run, as a controller does.
+	if _, served := registeredResidencyEntry(cityPath); !served && cityPath != "" {
+		routes := cliStorageRoutes(cityPath)
+		registerResidencyRoutes(cityPath, routes, func() beads.Store { return oneShotStore })
+		defer unregisterResidencyRoutes(cityPath, routes)
+	}
 
 	// One-shot bead reconciliation: same code path as the daemon.
 	sessionQueryPartial := false

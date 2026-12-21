@@ -2,24 +2,28 @@
 
 package main
 
-// The serving arm of the beads workspace provider, end to end from a city's
-// configuration to a bead on disk.
+// The beads workspace provider, end to end from a city's configuration to a
+// real workspace on disk. In this build the provider refuses a workspace the
+// linked beads library would open in embedded mode (it migrates a workspace
+// behind it at the open), so the end-to-end claim is that refusal over a
+// workspace the library made itself.
 //
 // It is tagged because the only honest fixture is a workspace the linked beads
-// library opened itself: the library reads the workspace's own configuration
-// to decide which backend serves it, so a substitute would prove the routing
-// and nothing about where the bead went. The untagged proofs next door cover
-// every arm that stops before the workspace is opened.
+// library opened itself. The untagged proofs next door cover every arm that
+// stops before the workspace is opened.
 
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
-	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/storebinding/beadsworkspace"
 )
 
@@ -54,11 +58,31 @@ func provisionWorkspace(t *testing.T, root string) {
 	}
 }
 
-// TestStorageGateServesACityFromItsBeadsWorkspace is the whole claim this
-// provider exists for: a city that names a workspace boots, its infrastructure
-// classes route to that workspace, and a bead written through a routed class
-// store is in the workspace afterwards.
-func TestStorageGateServesACityFromItsBeadsWorkspace(t *testing.T) {
+// useLinkedSeriesBD puts first on PATH a bd that reports the linked beads
+// library's own release series: the bd of a host that serves a city from a
+// workspace. The binding reads `bd version` before it opens a workspace and
+// refuses a bd that cannot report one, and the bd that testscript.Main puts
+// first on this package's PATH answers no `version`.
+func useLinkedSeriesBD(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	version := strings.TrimPrefix(beads.PinnedLibraryVersion, "v")
+	script := "#!/bin/sh\n" +
+		`[ "$1" = version ] || { echo "stand-in bd answers only version, got: $*" >&2; exit 1; }` + "\n" +
+		"echo 'bd version " + version + " (gascity integration test)'\n"
+	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatalf("writing the stand-in bd: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+// TestStorageGateRefusesACityServedFromARealEmbeddedWorkspace is the claim
+// this provider makes in this build. The linked beads library migrates a
+// workspace behind it at the open, and gc cannot read a workspace's schema
+// before that open, so a city whose [storage] names an embedded workspace the
+// library itself made is refused at boot, in one line, the workspace is
+// byte-for-byte what it was, and no served binding is recorded.
+func TestStorageGateRefusesACityServedFromARealEmbeddedWorkspace(t *testing.T) {
 	// Deliberately not standing in the city: the gate must resolve the binding
 	// from the city it was handed, which is what a supervisor hosting many
 	// cities from one process depends on.
@@ -70,45 +94,48 @@ func TestStorageGateServesACityFromItsBeadsWorkspace(t *testing.T) {
 		t.Fatalf("resolving the workspace root: %v", err)
 	}
 	provisionWorkspace(t, root)
+	useLinkedSeriesBD(t)
+	before := workspaceFileSnapshot(t, root)
 
 	var stderr bytes.Buffer
 	routes, err := storageBootGate(cityPath, workspaceSplitConfig("infra"), "gc start", nil, &stderr)
-	if err != nil {
-		t.Fatalf("a clean city with a provisioned workspace refused to serve: %v\nstderr: %s", err, stderr.String())
-	}
-	if routes == nil {
-		t.Fatal("the gate served but returned no routes")
-	}
-	store, ok := routes.stores[coordclass.ClassSessions]
-	if !ok {
+	if err == nil {
 		_ = routes.close()
-		t.Fatal("the routes carry no store for the session class")
+		t.Fatal("a city served from an embedded workspace booted on a library that would migrate it")
 	}
-	created, err := store.Create(beads.Bead{Title: "born on the workspace", Type: "session", Labels: []string{"gc:session"}})
-	if err != nil {
-		_ = routes.close()
-		t.Fatalf("writing through the workspace routes: %v", err)
+	if !errors.Is(err, beadsworkspace.ErrWorkspaceBackendRefused) {
+		t.Fatalf("the gate refused with %v, want %v", err, beadsworkspace.ErrWorkspaceBackendRefused)
 	}
-	if err := routes.close(); err != nil {
-		t.Fatalf("closing the served routes: %v", err)
+	if strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), `binding "infra"`) {
+		t.Fatalf("the refusal is not one line naming the binding: %q", err.Error())
 	}
+	if after := workspaceFileSnapshot(t, root); !maps.Equal(before, after) {
+		t.Fatalf("the refused boot changed the workspace at %s", root)
+	}
+	if _, present, noteErr := readBornSplitServedNote(cityPath); noteErr != nil {
+		t.Fatalf("reading the served-binding note: %v", noteErr)
+	} else if present {
+		t.Errorf("a refused boot recorded a served binding at %s", bornSplitServedNotePath(cityPath))
+	}
+}
 
-	// Read back from the workspace directly. A read through the routes would
-	// pass even if the write had gone somewhere else entirely.
-	reopened, err := beads.OpenNativeDoltStoreAt(context.Background(), root, nil)
-	if err != nil {
-		t.Fatalf("reopening the workspace at %s: %v", root, err)
-	}
-	t.Cleanup(func() {
-		if err := reopened.CloseStore(); err != nil {
-			t.Errorf("closing the reopened workspace: %v", err)
+// workspaceFileSnapshot maps every file under root to its contents.
+func workspaceFileSnapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
 		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		files[path] = string(data)
+		return nil
 	})
-	got, err := reopened.Get(created.ID)
 	if err != nil {
-		t.Fatalf("reading %s back from the workspace: %v", created.ID, err)
+		t.Fatalf("reading the workspace at %s: %v", root, err)
 	}
-	if got.Title != "born on the workspace" {
-		t.Errorf("bead %s title = %q, want the one written through the routed class store", got.ID, got.Title)
-	}
+	return files
 }

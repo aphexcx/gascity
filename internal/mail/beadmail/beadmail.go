@@ -218,6 +218,16 @@ func (p *Provider) sendWithExtraMetadata(from, to, subject, body string, extra m
 // matches: the dedup horizon is the previous message's live lifetime by design
 // (see [mail.DedupSender]).
 func (p *Provider) SendDeduped(from, to, subject, body, key string) (mail.Message, bool, error) {
+	return p.sendDeduped(from, to, subject, body, key, false)
+}
+
+// SendDedupedIncludingArchived recognizes a committed delivery even when
+// the recipient archived it before the sender could retry.
+func (p *Provider) SendDedupedIncludingArchived(from, to, subject, body, key string) (mail.Message, bool, error) {
+	return p.sendDeduped(from, to, subject, body, key, true)
+}
+
+func (p *Provider) sendDeduped(from, to, subject, body, key string, includeClosed bool) (mail.Message, bool, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return mail.Message{}, false, fmt.Errorf("beadmail send: dedup key is required")
@@ -225,7 +235,7 @@ func (p *Provider) SendDeduped(from, to, subject, body, key string) (mail.Messag
 	if to == "" {
 		return mail.Message{}, false, fmt.Errorf("beadmail send: recipient is required")
 	}
-	existing, err := p.messagesWithKey(mail.DedupKeyMetadataKey, key, false)
+	existing, err := p.messagesWithKey(mail.DedupKeyMetadataKey, key, includeClosed)
 	if err != nil {
 		return mail.Message{}, false, fmt.Errorf("beadmail send: dedup probe for key %q: %w", key, err)
 	}
@@ -242,8 +252,8 @@ func (p *Provider) SendDeduped(from, to, subject, body, key string) (mail.Messag
 	return msg, false, nil
 }
 
-// CLI dedup matches open notifications for a mailbox. City API filing keys
-// also match archived messages and survive until the message is purged.
+// CLI dedup matches open notifications. Delivery retries and city API
+// filing keys also match archived messages until the message is purged.
 func (p *Provider) messagesWithKey(field, key string, includeClosed bool) ([]beads.Bead, error) {
 	q := beads.ListQuery{
 		Type:          messageBeadType,
@@ -717,6 +727,16 @@ func (p *Provider) All(recipient string) ([]mail.Message, error) {
 // Check returns unread messages for the recipient without marking them read.
 func (p *Provider) Check(recipient string) ([]mail.Message, error) {
 	return p.filterMessages(recipient, false)
+}
+
+// CheckRecipients returns unread messages matching any recipient route in one
+// message-bead read without marking them read. Empty recipients return no
+// messages.
+func (p *Provider) CheckRecipients(recipients []string) ([]mail.Message, error) {
+	if len(recipients) == 0 {
+		return nil, nil
+	}
+	return p.filterMessagesForRecipients(recipients, false)
 }
 
 // CheckAutoHandoffs returns unread continuation mail carrying both labels that

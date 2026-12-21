@@ -420,9 +420,7 @@ func (c *cityAPI) posts() []recorded { return c.recorder.matching("POST", "/mail
 // standInGC answers the agent's gc commands the way gc would, and keeps who
 // they woke. A direct nudge reaches a running session and a mail sent with
 // --notify asks for a turn, both whatever the recipient's wake list says.
-// mail notify asks for a turn only when the recipient has no wake list or its
-// list names the peer city the command was given, and with --json answers
-// asked, or declined with the reason not-listed.
+// With --require-listed, mail notify declines an empty list too.
 type standInGC struct {
 	mu      sync.Mutex
 	running bool
@@ -467,7 +465,9 @@ func (g *standInGC) Run(_ context.Context, args ...string) ([]byte, error) {
 		asked := mailTo == nil
 		if mailTo != nil {
 			to := mailTo(id)
-			if list := lists[to]; peer != "" && (len(list) == 0 || slices.Contains(list, "city:"+peer)) {
+			list := lists[to]
+			explicit := len(list) == 0 && !slices.Contains(args, "--require-listed")
+			if peer != "" && (explicit || slices.Contains(list, "city:"+peer)) {
 				woken, asked = to, true
 			}
 		}
@@ -680,6 +680,7 @@ func (s *scriptedRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "PUT" && strings.HasSuffix(r.URL.Path, "/key"):
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/queue"):
+		w.Header().Set("X-GC-Relay-Generation", "scripted")
 		after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 		wait, _ := time.ParseDuration(r.URL.Query().Get("wait"))
 		s.mu.Lock()

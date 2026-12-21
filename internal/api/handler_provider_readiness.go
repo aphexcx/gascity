@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -501,17 +502,42 @@ func probeAntigravity(homeDir string) providerProbeResult {
 		return providerProbeResult{status: probeStatusNotInstalled, detail: "agy executable not found in probe PATH"}
 	}
 
-	data, err := os.ReadFile(filepath.Join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return providerProbeResult{status: probeStatusNeedsAuth, detail: "missing ~/.gemini/antigravity-cli/antigravity-oauth-token"}
+	cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+	var unreadable []string
+	for _, name := range antigravityOAuthTokenFiles {
+		data, err := os.ReadFile(filepath.Join(cliDir, name))
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				unreadable = append(unreadable, antigravityTokenDisplayPath(name))
+			}
+			continue
 		}
-		return providerProbeResult{status: probeStatusProbeError, detail: "failed to read Antigravity OAuth token"}
+		if strings.TrimSpace(string(data)) != "" {
+			return providerProbeResult{status: probeStatusConfigured}
+		}
 	}
-	if strings.TrimSpace(string(data)) == "" {
-		return providerProbeResult{status: probeStatusNeedsAuth, detail: "Antigravity OAuth token is empty"}
+	if len(unreadable) > 0 {
+		return providerProbeResult{status: probeStatusProbeError, detail: "failed to read Antigravity OAuth token " + strings.Join(unreadable, " and ")}
 	}
-	return providerProbeResult{status: probeStatusConfigured}
+	paths := make([]string, 0, len(antigravityOAuthTokenFiles))
+	for _, name := range antigravityOAuthTokenFiles {
+		paths = append(paths, antigravityTokenDisplayPath(name))
+	}
+	return providerProbeResult{status: probeStatusNeedsAuth, detail: "missing or empty Antigravity OAuth token: " + strings.Join(paths, " and ")}
+}
+
+// antigravityOAuthTokenFiles names agy's OAuth token files under
+// ~/.gemini/antigravity-cli in probe order. agy 1.5.30 signs in to the
+// -unified file; earlier releases write antigravity-oauth-token. The
+// antigravity-oauth-token-unified-session file agy writes beside them is
+// not a token and is never read.
+var antigravityOAuthTokenFiles = []string{
+	"antigravity-oauth-token-unified",
+	"antigravity-oauth-token",
+}
+
+func antigravityTokenDisplayPath(name string) string {
+	return "~/.gemini/antigravity-cli/" + name
 }
 
 func probeMimoCode(homeDir string) providerProbeResult {
@@ -729,6 +755,7 @@ func probeGitHubCLIAuthStatus(ctx context.Context, homeDir, ghPath string) provi
 func findProbeBinary(name, homeDir string) (string, bool) {
 	// Readiness probes use a deterministic, user-aware path rather than the
 	// ambient process PATH so API calls do not depend on shell-specific edits.
+	// The operator may add folders after it; see providerProbeNamedDirsEnv.
 	for _, dir := range providerProbeSearchDirs(homeDir, providerProbeGOOS, providerProbePathEnv) {
 		dir = strings.TrimSpace(dir)
 		if dir == "" {
@@ -747,8 +774,85 @@ func findProbeBinary(name, homeDir string) (string, bool) {
 	return "", false
 }
 
+// providerProbeNamedDirsEnv names the environment variable of the gc process
+// that lists folders the operator adds to the probe search, in the
+// platform's PATH form. They are walked after the fixed list, so a named
+// folder can add a place to look but never shadow a folder of the fixed list.
+const providerProbeNamedDirsEnv = "GC_PROVIDER_PROBE_PATH"
+
 func providerProbeSearchDirs(homeDir, goos, basePath string) []string {
-	return providerProbeExpandDirs(homeDir, goos, basePath)
+	dirs := providerProbeExpandDirs(homeDir, goos, basePath)
+	named := providerProbeNamedDirs(os.Getenv(providerProbeNamedDirsEnv))
+	if len(named) == 0 {
+		return dirs
+	}
+	all := make([]string, 0, len(dirs)+len(named))
+	all = append(all, dirs...)
+	all = append(all, named...)
+	return searchpath.Dedupe(all)
+}
+
+// ProviderProbeUsesNamedDirs reports whether GC_PROVIDER_PROBE_PATH names at
+// least one absolute folder, whether or not the readiness walk keeps it: a
+// folder the fixed list already walks counts, and so does an entry holding
+// "..", which the walk drops. A program the walk finds may be off the PATH a
+// provider is resolved and started from, so gc init uses this to resolve a
+// ready provider before it writes a city; which entries the walk may probe
+// does not decide whether that check runs.
+func ProviderProbeUsesNamedDirs() bool {
+	return len(providerProbeAbsoluteEntries(os.Getenv(providerProbeNamedDirsEnv))) > 0
+}
+
+// ProviderProbeDropsParentEntry reports whether GC_PROVIDER_PROBE_PATH holds
+// an absolute entry the readiness walk drops for holding "..", so readiness
+// may miss a program that entry names.
+func ProviderProbeDropsParentEntry() bool {
+	return slices.ContainsFunc(providerProbeAbsoluteEntries(os.Getenv(providerProbeNamedDirsEnv)), pathHasParentElement)
+}
+
+// providerProbeNamedDirs returns the folders of a PATH-form list the walk
+// probes: its absolute entries in the order given, cleaned, without an entry
+// holding a ".." element. Cleaning resolves that ".." as text, and after a
+// linked folder the file system resolves it to another folder.
+func providerProbeNamedDirs(list string) []string {
+	var dirs []string
+	for _, dir := range providerProbeAbsoluteEntries(list) {
+		if pathHasParentElement(dir) {
+			continue
+		}
+		dirs = append(dirs, filepath.Clean(dir))
+	}
+	return dirs
+}
+
+// providerProbeAbsoluteEntries returns the absolute entries of a PATH-form
+// list in the order given, trimmed. Empty and relative entries are dropped.
+func providerProbeAbsoluteEntries(list string) []string {
+	var entries []string
+	for _, dir := range filepath.SplitList(list) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		entries = append(entries, dir)
+	}
+	return entries
+}
+
+// pathHasParentElement reports whether a path holds a ".." element.
+func pathHasParentElement(path string) bool {
+	return slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..")
+}
+
+// SetProviderProbeFixedListForTest pins the base PATH and platform the
+// readiness walk's fixed list is built from, so a test outside this package
+// can keep the host's own programs out of the walk, and returns a restore
+// func. Test only: production never mutates them, and the values are
+// process-global, so tests that use it must not run in parallel.
+func SetProviderProbeFixedListForTest(basePath, goos string) (restore func()) {
+	prevPath, prevGOOS := providerProbePathEnv, providerProbeGOOS
+	providerProbePathEnv, providerProbeGOOS = basePath, goos
+	return func() { providerProbePathEnv, providerProbeGOOS = prevPath, prevGOOS }
 }
 
 func providerProbeSearchPath(homeDir string) string {
@@ -807,8 +911,15 @@ func probeCommandEnv(homeDir string) []string {
 	return env
 }
 
+// claudeProbeCommandEnv forwards the variables that decide how Claude Code
+// authenticates. ANTHROPIC_BASE_URL with ANTHROPIC_AUTH_TOKEN is a gateway
+// login: the city's sessions inherit both from the supervisor's environment,
+// so the probe must see them too, or it reports "not logged in" for a city
+// whose agents can reach Claude. Claude reports that route as
+// oauth_token/firstParty, which the probe already accepts; API-key setups stay
+// unsupported because ANTHROPIC_API_KEY is not forwarded.
 func claudeProbeCommandEnv() []string {
-	return probeEnvVars("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN")
+	return probeEnvVars("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
 }
 
 func gitHubCLIProbeCommandEnv() []string {
