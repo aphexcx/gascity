@@ -99,7 +99,7 @@ func runShellCommandForCity(city, command, dir string, timeout time.Duration, en
 	} else {
 		cacheexec.GuardConfiguredExecCommandForCity(ctx, cmd, city)
 	}
-	out, err := cmd.Output()
+	out, err := processgroup.OutputCommand(ctx, cmd)
 	if err != nil {
 		return "", fmt.Errorf("running command %q: %w", command, err)
 	}

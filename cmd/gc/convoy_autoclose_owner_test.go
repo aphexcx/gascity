@@ -31,7 +31,7 @@ func TestConvoyCheckSkipsForeignOwner(t *testing.T) {
 
 func TestConvoyAutocloseOwnerFromController(t *testing.T) {
 	previous := beadCloseAutocloseDispatch
-	beadCloseAutocloseDispatch = func(fn func()) { fn() }
+	beadCloseAutocloseDispatch = func(_ string, fn func()) { fn() }
 	t.Cleanup(func() { beadCloseAutocloseDispatch = previous })
 
 	for _, tc := range []struct {
@@ -90,7 +90,7 @@ func TestConvoyAutocloseOwnerFromController(t *testing.T) {
 
 func TestConvoyAutocloseAfterWorkerCloseAndLiveAssignmentRead(t *testing.T) {
 	previous := beadCloseAutocloseDispatch
-	beadCloseAutocloseDispatch = func(fn func()) { fn() }
+	beadCloseAutocloseDispatch = func(_ string, fn func()) { fn() }
 	t.Cleanup(func() { beadCloseAutocloseDispatch = previous })
 	backing := &beads.MemStore{IDPrefix: "hw"}
 	convoy, err := backing.Create(beads.Bead{Title: "batch", Type: "convoy", Labels: []string{"owner:citadel"}})

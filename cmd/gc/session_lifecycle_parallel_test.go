@@ -8108,7 +8108,7 @@ func TestPrepareStartCandidateUsesBuiltinAncestorForGCProviderEnv(t *testing.T) 
 		Alias:       "mayor",
 		ResolvedProvider: &config.ResolvedProvider{
 			Name:            "claude-max",
-			Kind:            "claude",
+			Kind:            "claude", //nolint:staticcheck // SA1019: the resolver still sets Kind (internal/config/resolve.go); this fixture mirrors a resolved provider
 			BuiltinAncestor: "claude",
 		},
 		TemplateName: "mayor",

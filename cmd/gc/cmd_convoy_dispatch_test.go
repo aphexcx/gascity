@@ -8066,6 +8066,7 @@ func TestWaitForRelevantWorkflowWakeReturnsWatcherErr(t *testing.T) {
 func TestWaitForRelevantWorkflowWakeTraceIncludesBackoffState(t *testing.T) {
 	tracePath := filepath.Join(t.TempDir(), "workflow-trace.log")
 	t.Setenv("GC_WORKFLOW_TRACE", tracePath)
+	t.Setenv(workflowTraceVerboseEnv, "1")
 
 	eventCh := make(chan workflowWatchResult) // never receives
 

@@ -101,6 +101,9 @@ var orderRescanInterval = time.Minute
 // across runController and controllerLoop. A machine-wide supervisor can
 // instantiate multiple CityRuntimes — one per registered city.
 type CityRuntime struct {
+	// Fixed across ticks so a restart's downtime is never charged to a session.
+	controllerStartedAt time.Time
+
 	// Shared by this city's nudge backstops and targeted demand tick.
 	claimRefusals claimRefusalLog
 
@@ -157,6 +160,11 @@ type CityRuntime struct {
 	// split applied to the sweep that was 48.5% of the tick (ga-l7jdg).
 	detachedOrphan     *detachedOrphanLane
 	detachedOrphanOnce sync.Once
+
+	// tickDeltaLanes is the lifecycle of the three lanes' background loops
+	// (tick_delta_lanes_lifecycle.go): run() cancels them, shutdown() waits
+	// for them.
+	tickDeltaLanes tickDeltaLanesRun
 
 	// orderTrackingRetention is the closed order-tracking retention lane: the
 	// pass that runs on its own goroutine so the loop never waits on it
@@ -536,6 +544,15 @@ func (cr *CityRuntime) setControllerState(cs *controllerState) {
 	cr.cs = cs
 }
 
+func (cr *CityRuntime) currentRuntimeProvider() runtime.Provider {
+	if cr == nil {
+		return nil
+	}
+	cr.serviceStateMu.RLock()
+	defer cr.serviceStateMu.RUnlock()
+	return cr.sp
+}
+
 // crashTracker returns the crash tracker for API server wiring.
 func (cr *CityRuntime) crashTrack() crashTracker {
 	return cr.ct
@@ -545,6 +562,7 @@ func (cr *CityRuntime) crashTrack() crashTracker {
 // the per-city main loop — it watches config, reconciles agents, runs
 // wisp GC, and dispatches orders.
 func (cr *CityRuntime) run(ctx context.Context) {
+	cr.controllerStartedAt = time.Now()
 	// Reaching run() means every init-failure/discard point is behind us:
 	// this runtime is the live owner of the city, so its shutdown() is the
 	// one allowed to tear the provider's shared server down.
@@ -724,6 +742,14 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// would leave the scan's own duration as a hole no lane is watching. The
 	// overlap costs nothing — both passes are idempotent.
 	cr.startTickDeltaLanes(ctx, cr.routeRecoveryEventProvider())
+	// The lanes read and write the city's stores; run() returns only after their
+	// loops have, so the supervisor stops the city's bead provider behind them.
+	// Deferred after shutdown(), so it runs before it, and it only cancels them:
+	// shutdown() waits for the loops just before it closes the storage binding,
+	// so its session stop runs beside a lane's store call in flight instead of
+	// behind it, where the supervisor's shutdown budget would run out and the
+	// sessions would be killed without their interrupt.
+	defer cr.cancelTickDeltaLanes()
 	// This is the lane's startup backstop, and it is the LAST full scan on the
 	// critical path: from here the tick sees only the event-fed delta pass, and
 	// the authoritative scan runs on cadence in the background lane.
@@ -945,6 +971,7 @@ func (cr *CityRuntime) startupReconcile(ctx context.Context) bool {
 	defer installSeatWorkIndex(cr.cityPath, cr.cfg, cr.sessionsBeadStore().Store, cr.rigBeadStores())() // residency:allow — handed to assignedWorkSweepPlan, which plans the legs
 
 	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
+	_ = reapStaleNudgePollers(cr.cityPath)
 	// Reap live runtimes still bound to a closed bead (e.g. a named-session
 	// identity re-minted as a pool slot) so the name's current owner can
 	// rebind it and attach lands on the right runtime.
@@ -1678,6 +1705,12 @@ func (cr *CityRuntime) reloadChangesCityOrdersOnly(result *reloadResult) bool {
 		result.RevisionNoCityOrders == cr.configRevNoCityOrders
 }
 
+// refreshStoreMetadata reports only a completed refresh. A newer API edit
+// can supersede the reload candidate while the orders are being rescanned.
+func (cr *CityRuntime) refreshStoreMetadata(cfg *config.City, revision string) bool {
+	return cr.cs != nil && cr.cs.storeMetadataChanged(cfg) && cr.cs.updateFromRuntime(cfg, cr.sp, revision)
+}
+
 // applyCityOrdersOnlyReload applies a save that changed only the city's own
 // orders/ folder. It runs what a same-revision reload runs, the order rescan
 // on the running configuration (carrying last-run times and the rotation
@@ -1708,8 +1741,7 @@ func (cr *CityRuntime) applyCityOrdersOnlyReload(
 		}
 	}
 	message := fmt.Sprintf("Orders reloaded: %s (config rev %s)", orderSummary, shortRev(result.Revision))
-	if cr.cs != nil && cr.cs.storeMetadataChanged(cr.cfg) {
-		cr.cs.update(cr.cfg, cr.sp)
+	if cr.refreshStoreMetadata(cr.cfg, result.Revision) {
 		message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))
 	}
 	cr.serviceStateMu.Lock()
@@ -2270,8 +2302,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 				Warnings: warnings,
 			}
 		}
-		if cr.cs != nil && cr.cs.storeMetadataChanged(result.Cfg) {
-			cr.cs.update(result.Cfg, cr.sp)
+		if cr.refreshStoreMetadata(result.Cfg, result.Revision) {
 			message := fmt.Sprintf("Config reloaded: bead store metadata changed (rev %s)", shortRev(result.Revision))
 			if ordersChanged {
 				message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))
@@ -2964,6 +2995,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 	})
 	phaseStart = time.Now()
 	reconcileStartOptions := []startExecutionOption{
+		withControllerStartedAt(cr.controllerStartedAt),
 		withWorkStartFailurePolicy(cr.workStartFailurePolicy(store, rigStores)),
 		withAsyncStartExecution(),
 		withAsyncStartFollowUp(cr.requestAsyncStartFollowUpTick),
@@ -2974,6 +3006,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 		withAssignedWorkDeferTracker(cr.adt),
 		withReadyAssignedFlags(readyAssignedFlagsForBeads(result.ReadyAssigned, awakeAssignedWorkBeads, awakeAssignedStoreRefs)),
 		withPoolStartDeferrals(result.PoolStartDeferredTriggers, awakeAssignedStoreRefs),
+		withRefusedPoolCreates(result.refusedPoolCreates),
 		withCityPoolDemandTemplates(result.cityPoolDemandTemplates()),
 		// The legs this tick read the surviving assigned work through. The
 		// orphan-close tie-break releases a held claim through its own leg
@@ -3522,8 +3555,8 @@ func sweepUndesiredPoolSessionBeads(
 		//
 		// The guard must only match the post-create window, not crash/
 		// churn/start-failure paths that ALSO clear last_woke_at
-		// (checkStability, checkChurn, and the start-failure branch in
-		// session_lifecycle_parallel.go all clear last_woke_at on beads
+		// (checkSessionExit and the start-failure branch in
+		// session_lifecycle_parallel.go both clear last_woke_at on beads
 		// that may already be state=active). We distinguish by the
 		// per-start marker creation_complete_at, written atomically with
 		// the state transition by CommitStartedPatch / ConfirmStartedPatch
@@ -3707,21 +3740,20 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 	cr.ensureManagedDoltPublishedForTick()
 
 	sessionBeads := cr.loadSessionBeadSnapshot()
-	tickTime := time.Now()
-	wfcResult := buildDesiredStateWithSessionBeadsAt(
-		cr.cityName,
-		cr.cityPath,
-		tickTime,
-		tickTime,
-		filteredCfg,
-		cr.sp,
-		sessionsStore.Store,
-		unwrapWorkStores(cr.workBeadStores()),
-		sessionBeads,
-		nil,
-		cr.stderr,
-		&cr.claimRefusals,
-	)
+	rigStores := unwrapWorkStores(cr.workBeadStores())
+	var wfcResult DesiredStateResult
+	if cr.buildFnWithSessionBeads != nil {
+		// Both ticks run serially. Filter the agents but use the same
+		// builder so a routed ticket has one start budget and one alert.
+		wfcResult = cr.buildFnWithSessionBeads(filteredCfg, cr.sp, sessionsStore.Store, rigStores, sessionBeads, nil)
+		cr.deliverPoolSlotAlerts(wfcResult)
+	} else {
+		tickTime := time.Now()
+		wfcResult = buildDesiredStateWithSessionBeadsAt(
+			cr.cityName, cr.cityPath, tickTime, tickTime, filteredCfg, cr.sp,
+			sessionsStore.Store, rigStores, sessionBeads, nil, cr.stderr, &cr.claimRefusals,
+		)
+	}
 	desiredState := wfcResult.State
 	cfgNames := configuredSessionNamesWithSnapshot(filteredCfg, cr.cityName, sessionBeads)
 	_, updated := syncSessionBeadsWithSnapshotAndRigStores(
@@ -4005,7 +4037,15 @@ func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trac
 	// This keeps the event one-for-one with the stderr line the same build
 	// printed.
 	emitControlDispatcherScopeGapEvents(cr.rec, cr.cityName, result.ControlDispatcherScopeGaps, time.Now())
+	cr.deliverPoolSlotAlerts(result)
 	return result
+}
+
+func (cr *CityRuntime) deliverPoolSlotAlerts(result DesiredStateResult) {
+	if len(result.poolSlotAlerts) > 0 {
+		policy := cr.workStartFailurePolicy(nil, nil)
+		result.sendPoolSlotAlerts(policy.mail, policy.alertTo, cr.stderr)
+	}
 }
 
 // refreshDesiredState re-applies the session-bead overlay to an already-built
@@ -4433,6 +4473,12 @@ func (cr *CityRuntime) shutdown() {
 		// cancels it here and waits for it only just before that close, so the
 		// session stops are not held up by the lane's store call in flight.
 		retentionLaneDone := cr.cancelOrderTrackingRetentionLane()
+		// The delta lanes' loops read and write the same stores. run() only
+		// cancels them before calling shutdown(), and a forced stop cancels
+		// them here; either way this is where they are waited for, beside the
+		// retention lane, so the session stops below are not held up by these
+		// lanes' store calls in flight.
+		deltaLanesDone := cr.tickDeltaLanes.cancelLanes()
 		// The storage binding's engine is opened once per process and closed
 		// once, at the very end of this one — deferred first so it runs last.
 		//
@@ -4449,6 +4495,9 @@ func (cr *CityRuntime) shutdown() {
 		defer func() {
 			if retentionLaneDone != nil {
 				<-retentionLaneDone
+			}
+			if deltaLanesDone != nil {
+				<-deltaLanesDone
 			}
 			// Stop naming these routes before closing them: a sweep that
 			// resolved its bindings from a closed handle would answer every leg

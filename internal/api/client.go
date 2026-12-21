@@ -317,6 +317,15 @@ type Client struct {
 // plane. Remote clients never fall back to a local store (gate G1).
 func (c *Client) IsRemote() bool { return c != nil && c.isRemote }
 
+// CityName returns the city this client's per-city calls address (the
+// {cityName} of /v0/city/{cityName}/...), or "" for a supervisor-scope client.
+func (c *Client) CityName() string {
+	if c == nil {
+		return ""
+	}
+	return c.cityName
+}
+
 // bearerToken returns the current transport bearer from the token source, or ""
 // when no source is configured. The call is serialized so a non-reentrant
 // source (e.g. one that execs a credential command) is safe under concurrent

@@ -771,26 +771,9 @@ func namedSessionCandidateIsSelf(b beads.Bead, spec NamedSessionSpec) bool {
 }
 
 func listConfiguredNamedSessionBeadsByMetadata(store beads.Store, key, value string) ([]beads.Bead, error) {
-	key = strings.TrimSpace(key)
-	value = strings.TrimSpace(value)
-	if key == "" || value == "" {
-		return nil, nil
-	}
-	items, err := store.List(beads.ListQuery{
-		Metadata: map[string]string{key: value},
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]beads.Bead, 0, len(items))
-	for _, b := range items {
-		if !IsSessionBeadOrRepairable(b) {
-			continue
-		}
-		RepairEmptyType(store, &b)
-		out = append(out, b)
-	}
-	return out, nil
+	return listSessionBeadsByTypedMetadata(store, beads.ListQuery{
+		TierMode: beads.TierBoth,
+	}, key, value, true)
 }
 
 func appendUniqueNamedSessionCandidates(dst []beads.Bead, seen map[string]bool, src []beads.Bead) []beads.Bead {

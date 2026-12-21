@@ -395,9 +395,10 @@ func (f *fixture) postUntilRefused(from, to string) (int, *httptest.ResponseReco
 	return 0, nil
 }
 
-// Mail from listed peers fills at most half of a city's queue, so the hub
+// Mail from listed peers fills exactly half of a city's queue, so the hub
 // keeps the other half however many listed peers fill their shares. Sixteen
-// full shares would otherwise take the whole queue.
+// full shares would otherwise take the whole queue. The half is a limit at
+// a city only: at the hub, the same peers' mail fills the whole queue.
 func TestQueueKeepsRoomForTheHub(t *testing.T) {
 	f := relayFixture(t, "hub", "alpha", "beta")
 	var pairs strings.Builder
@@ -424,16 +425,27 @@ func TestQueueKeepsRoomForTheHub(t *testing.T) {
 		}
 		held += n
 	}
-	if held > queueCapacity/2 {
-		t.Fatalf("listed peers hold %d of beta's %d slots, more than half", held, queueCapacity)
+	if held != queueCapacity/2 {
+		t.Fatalf("listed peers hold %d of beta's %d slots, want exactly half", held, queueCapacity)
 	}
 	n, refusal := f.postUntilRefused("hub", "beta")
 	if n+held != queueCapacity || refusal.Code != 429 || refusal.Header().Get(LimitHeader) != "queue" {
 		t.Fatalf("the hub posted %d after the peers' %d, then got %d %v; want the queue's last %d, then 429 queue",
 			n, held, refusal.Code, refusal.Header(), queueCapacity-held)
 	}
-	// The peers' half is per recipient: a peer still reaches the hub.
-	f.call("peer16", "POST", "envelopes", f.letter("peer16", "hub", "to-hub"), 204)
+	// The peers' half is a limit at a city: at the hub each peer fills its
+	// own share, and together they pass the half and fill the whole queue.
+	atHub := 0
+	for _, peer := range peers {
+		n, refusal := f.postUntilRefused(peer, "hub")
+		if n != senderShare || refusal.Code != 429 || refusal.Header().Get(LimitHeader) != "queue" {
+			t.Fatalf("%s posted %d to the hub, then got %d %v; want its share of %d, then 429 queue", peer, n, refusal.Code, refusal.Header(), senderShare)
+		}
+		atHub += n
+	}
+	if atHub != queueCapacity {
+		t.Fatalf("listed peers hold %d of the hub's %d slots, want all of them", atHub, queueCapacity)
+	}
 }
 
 func TestGenerationSurvivesRestartAndRejectsStalePlace(t *testing.T) {
@@ -734,12 +746,12 @@ func TestReload(t *testing.T) {
 	}
 	// A pin missing at one read stays in force; it leaves at the next read
 	// that still misses it.
-	f.server.refreshKeys()
+	tick(t, f.server, 1)
 	f.call("beta", "GET", "keys/hub", nil, 404)
-	f.server.refreshKeys()
+	tick(t, f.server, 1)
 	f.call("beta", "GET", "keys/hub", nil, 401)
 	f.addKey("beta")
-	f.server.refreshKeys()
+	tick(t, f.server, 1)
 	f.call("beta", "GET", "keys/hub", nil, 404)
 	bad := filepath.Join(f.cfg.KeysDir, "broken.pub")
 	if err := os.WriteFile(bad, []byte("invalid"), 0o600); err != nil {
@@ -748,21 +760,18 @@ func TestReload(t *testing.T) {
 	if err := os.Remove(pub); err != nil {
 		t.Fatal(err)
 	}
-	before := f.log.buf.Len()
-	f.server.refreshKeys()
-	if lines := f.log.buf.Bytes()[before:]; bytes.Count(lines, []byte("\n")) != 1 || !bytes.Contains(lines, []byte("reload failed")) {
+	if lines := f.tickLog(); strings.Count(lines, "\n") != 1 || !strings.Contains(lines, "reload failed") {
 		t.Fatal("malformed reload must log one failure")
 	}
 	f.call("beta", "GET", "keys/hub", nil, 404)
 	if err := os.Remove(bad); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.server.reloadKeys(); err == nil {
-		t.Fatal("a read that misses a pin of the last good read must not be whole")
-	}
+	// A read that misses a pin of the last good read is not whole.
+	oneLine(t, f.tickLog(), notWhole("1 pinned key files missing since the last good read"))
 	f.call("beta", "GET", "keys/hub", nil, 404)
-	if err := f.server.reloadKeys(); err != nil {
-		t.Fatal(err)
+	if lines := f.tickLog(); lines != "" {
+		t.Fatalf("a whole read logged %q", lines)
 	}
 	f.call("beta", "GET", "keys/hub", nil, 401)
 }

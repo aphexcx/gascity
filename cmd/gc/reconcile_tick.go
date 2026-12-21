@@ -9,8 +9,8 @@ import (
 //
 // In the row-based tree every forward-pass metadata write is mirrored to two
 // representations kept coherent by hand: the store (via a sessFront front-door
-// write inside the write helper — healStateWithRollbackInfo, checkStability,
-// checkChurn, attemptRollbackPendingCreate, …) and this typed snapshot. The
+// write inside the write helper — healStateWithRollbackInfo, checkSessionExit,
+// attemptRollbackPendingCreate, …) and this typed snapshot. The
 // store write stays where the helper performs it; this type owns the second
 // write: the infoByID fold. Historically that fold was an open-coded
 // `infoByID[id] = infoByID[id].ApplyPatch(patch)` (or a direct assignment of a
@@ -92,7 +92,7 @@ func (t *reconcileTick) markClosed(id string) sessionpkg.Info {
 
 // set records a pre-computed Info onto the snapshot entry for id and returns it.
 // It is the front door for the tree's write-returns-Info fold shapes, where a
-// write helper (checkRateLimitStability, checkStability, checkChurn,
+// write helper (checkRateLimitStability, checkSessionExit,
 // clearWakeFailures, clearChurn, markProviderTerminalError,
 // markDrainAckStopPending, persistSleepPolicyMetadataInfo, …) already persisted
 // the store write and returned the coherent post-write Info as a plain value.

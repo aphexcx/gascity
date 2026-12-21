@@ -54,9 +54,14 @@ func newStorageProviderRegistry() (*storebinding.ProviderRegistry, error) {
 // That second shape is the one an out-of-tree provider has. Compiling an
 // example of it here is what keeps the seam honest: the refusing arms are
 // exercised by this tree's own tests rather than discovered downstream.
+//
+// The workspace binding judges the bd its city runs (the city's BD_BIN pin or
+// workspace PATH) through the same reader as the city's native schema gate
+// and its stand-down monitor, so the three cannot disagree about which bd
+// serves beside the linked library.
 func compiledStorageProviderFactories() []storebinding.ProviderFactory {
 	return []storebinding.ProviderFactory{
 		sqlite.BeadsProviderFactory{},
-		beadsworkspace.ProviderFactory{},
+		beadsworkspace.ProviderFactory{BDVersion: workspaceBindingBDVersion},
 	}
 }

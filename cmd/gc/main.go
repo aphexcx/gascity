@@ -1711,9 +1711,9 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native store env %s: %w", scopeRoot, rerr)
 				}
-				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
+				return openNativeStorageAtLibrarySchema(ctx, runtimeCityPath, scopeRoot, freshEnv)
 			}
-			return beads.OpenNativeDoltStoreAt(context.Background(), scopeRoot, env, beads.WithNativeReopen(reopen))
+			return openNativeDoltStoreAtLibrarySchema(context.Background(), runtimeCityPath, scopeRoot, env, beads.WithNativeReopen(reopen))
 		},
 	})
 	if err != nil {

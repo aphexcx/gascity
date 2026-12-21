@@ -194,10 +194,11 @@ func TestProxiedEndpointReportsPinnedAndBehindCursors(t *testing.T) {
 		actual proxyendpoint.Cursors
 		drift  bool
 	}{
-		{"current fork", proxyendpoint.Cursors{Main: 73, Ignored: 29}, false},
+		{"current fork", proxyendpoint.Cursors{Main: 78, Ignored: 34}, false},
+		{"fork 1.3.1 store", proxyendpoint.Cursors{Main: 73, Ignored: 29}, true},
 		{"old upstream", proxyendpoint.Cursors{Main: 66, Ignored: 26}, true},
-		{"main behind", proxyendpoint.Cursors{Main: 72, Ignored: 29}, true},
-		{"ignored behind", proxyendpoint.Cursors{Main: 73, Ignored: 28}, true},
+		{"main behind", proxyendpoint.Cursors{Main: 77, Ignored: 34}, true},
+		{"ignored behind", proxyendpoint.Cursors{Main: 78, Ignored: 33}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scope := t.TempDir()
@@ -209,7 +210,7 @@ func TestProxiedEndpointReportsPinnedAndBehindCursors(t *testing.T) {
 			if ep.Cursors == nil || *ep.Cursors != tc.actual {
 				t.Fatalf("observed cursors = %v, want %v", ep.Cursors, tc.actual)
 			}
-			if want := (proxyendpoint.Cursors{Main: 73, Ignored: 29}); ep.ExpectedCursors != want {
+			if want := (proxyendpoint.Cursors{Main: 78, Ignored: 34}); ep.ExpectedCursors != want {
 				t.Fatalf("reported pin = %v, want %v", ep.ExpectedCursors, want)
 			}
 			if drift := *ep.Cursors != ep.ExpectedCursors; drift != tc.drift {

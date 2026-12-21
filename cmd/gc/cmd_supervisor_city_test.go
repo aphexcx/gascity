@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,7 +47,7 @@ func withControllerHosting(t *testing.T, pid int, hostingMode controllerHostingM
 func TestEnsureNoStandaloneControllerAcceptsSupervisorHostedController(t *testing.T) {
 	withControllerHosting(t, 4242, controllerHostingSupervisor)
 
-	pid, err := ensureNoStandaloneController(t.TempDir())
+	pid, err := ensureNoStandaloneController(t.TempDir(), io.Discard)
 	if err != nil {
 		t.Fatalf("ensureNoStandaloneController: %v", err)
 	}
@@ -61,7 +62,7 @@ func TestEnsureNoStandaloneControllerRecognizesLegacySupervisorPID(t *testing.T)
 	supervisorAliveHook = func() int { return 4242 }
 	t.Cleanup(func() { supervisorAliveHook = oldSupervisorAlive })
 
-	pid, err := ensureNoStandaloneController(t.TempDir())
+	pid, err := ensureNoStandaloneController(t.TempDir(), io.Discard)
 	if err != nil {
 		t.Fatalf("ensureNoStandaloneController: %v", err)
 	}
@@ -81,9 +82,196 @@ func TestEnsureNoStandaloneControllerLeavesHeldLockHostingUnknown(t *testing.T) 
 		t.Fatalf("acquire controller lock: %v", err)
 	}
 	defer lock.Close() //nolint:errcheck // test cleanup
-	withControllerHosting(t, 0, controllerHostingUnknown)
+	probes := withControllerIdentitySequence(t, controllerIdentityReply{})
+	// The running supervisor does not list this city, so nothing ties the
+	// lock to its own start of the city.
+	withSupervisorTestHooks(t, okSupervisorHook, okSupervisorHook, func() int { return 9999 },
+		supervisorReportsCity(cityPath, func() (bool, string, bool) { return false, "", false }),
+		5*time.Second, time.Millisecond)
 
-	pid, err := ensureNoStandaloneController(cityPath)
+	pid, err := ensureNoStandaloneController(cityPath, io.Discard)
+	if !errors.Is(err, errControllerHostingUnknown) {
+		t.Fatalf("ensureNoStandaloneController error = %v, want unknown hosting", err)
+	}
+	if pid != 0 {
+		t.Fatalf("ensureNoStandaloneController pid = %d, want 0 without a responding controller", pid)
+	}
+	if *probes != 1 {
+		t.Fatalf("controller identity probed %d times, want 1: a lock no supervisor start claims is refused without waiting", *probes)
+	}
+}
+
+// okSupervisorHook stands in for ensureSupervisorRunningHook and
+// reloadSupervisorHook where a test does not reach them or needs them to pass.
+func okSupervisorHook(_, _ io.Writer) int { return 0 }
+
+// holdReleasableControllerLock takes cityPath's controller lock for the test, as the
+// supervisor's own start of the city (or any other holder) does, and returns
+// its release. The release is idempotent and also runs at cleanup.
+func holdReleasableControllerLock(t *testing.T, cityPath string) func() {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := acquireControllerLock(cityPath)
+	if err != nil {
+		t.Fatalf("acquire controller lock: %v", err)
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() { lock.Close() }) //nolint:errcheck // test cleanup
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// withControllerIdentitySequence answers the controller identity probe from
+// answers in order, repeating the last one, and returns the probe count.
+func withControllerIdentitySequence(t *testing.T, answers ...controllerIdentityReply) *int {
+	t.Helper()
+	prev := controllerIdentityHook
+	probes := 0
+	controllerIdentityHook = func(string) controllerIdentityReply {
+		i := min(probes, len(answers)-1)
+		probes++
+		return answers[i]
+	}
+	t.Cleanup(func() { controllerIdentityHook = prev })
+	return &probes
+}
+
+// supervisorReportsCity is a supervisorCityRunningHook that answers report
+// for cityPath and lists no other city.
+func supervisorReportsCity(cityPath string, report func() (running bool, status string, known bool)) func(string) (bool, string, bool) {
+	return func(path string) (bool, string, bool) {
+		if canonicalTestPath(path) != canonicalTestPath(cityPath) {
+			return false, "", false
+		}
+		return report()
+	}
+}
+
+// The supervisor holds a city's controller lock with the city's controller
+// socket not answering yet during its own start of that city: under bd 1.3.x
+// its store-ahead check reads every store under the lock, and it takes the
+// lock again just before it opens the socket. A probe in that window, while
+// the supervisor reports the city starting, waits for the socket to answer.
+func TestEnsureNoStandaloneControllerWaitsOutSupervisorsOwnStartHoldingLock(t *testing.T) {
+	cityPath := t.TempDir()
+	holdReleasableControllerLock(t, cityPath)
+	unanswered := controllerIdentityReply{}
+	probes := withControllerIdentitySequence(t, unanswered, unanswered, unanswered,
+		controllerIdentityReply{PID: 4242, HostingMode: controllerHostingSupervisor})
+	withSupervisorTestHooks(t, okSupervisorHook, okSupervisorHook, func() int { return 4242 },
+		supervisorReportsCity(cityPath, func() (bool, string, bool) { return false, "starting_bead_store", true }),
+		5*time.Second, time.Millisecond)
+
+	var stdout bytes.Buffer
+	pid, err := ensureNoStandaloneController(cityPath, &stdout)
+	if err != nil {
+		t.Fatalf("ensureNoStandaloneController: %v, want the supervisor's own start of the city recognized", err)
+	}
+	if pid != 0 {
+		t.Fatalf("ensureNoStandaloneController pid = %d, want 0", pid)
+	}
+	if *probes != 4 {
+		t.Fatalf("controller identity probed %d times, want 4 (until the supervisor's socket answered)", *probes)
+	}
+	if !strings.Contains(stdout.String(), "Supervisor is starting this city; waiting for its controller") {
+		t.Fatalf("stdout = %q, want a notice that gc waits for the supervisor's start", stdout.String())
+	}
+}
+
+// The supervisor's start of the city ends without its socket answering
+// (here it failed) while another holder keeps the lock: nothing ties that
+// holder to the supervisor, so its hosting stays unknown, as without a
+// supervisor report.
+func TestEnsureNoStandaloneControllerRefusesHeldLockWhenSupervisorStartOfCityFails(t *testing.T) {
+	cityPath := t.TempDir()
+	holdReleasableControllerLock(t, cityPath)
+	withControllerIdentitySequence(t, controllerIdentityReply{})
+	reports := 0
+	withSupervisorTestHooks(t, okSupervisorHook, okSupervisorHook, func() int { return 4242 },
+		supervisorReportsCity(cityPath, func() (bool, string, bool) {
+			reports++
+			if reports < 3 {
+				return false, "starting_bead_store", true
+			}
+			return false, "init_failed", true
+		}),
+		5*time.Second, time.Millisecond)
+
+	pid, err := ensureNoStandaloneController(cityPath, io.Discard)
+	if !errors.Is(err, errControllerHostingUnknown) {
+		t.Fatalf("ensureNoStandaloneController error = %v, want unknown hosting", err)
+	}
+	if pid != 0 {
+		t.Fatalf("ensureNoStandaloneController pid = %d, want 0 without a responding controller", pid)
+	}
+	if reports != 3 {
+		t.Fatalf("supervisor asked %d times, want 3: the wait ends when the supervisor's start fails", reports)
+	}
+}
+
+// When the supervisor's start of the city ends and the lock is free, nothing
+// holds the city.
+func TestEnsureNoStandaloneControllerAcceptsFreedLockAfterSupervisorStartOfCityFails(t *testing.T) {
+	cityPath := t.TempDir()
+	release := holdReleasableControllerLock(t, cityPath)
+	withControllerIdentitySequence(t, controllerIdentityReply{})
+	reports := 0
+	withSupervisorTestHooks(t, okSupervisorHook, okSupervisorHook, func() int { return 4242 },
+		supervisorReportsCity(cityPath, func() (bool, string, bool) {
+			reports++
+			if reports < 3 {
+				return false, "starting_bead_store", true
+			}
+			// The supervisor's failed start let its lock go.
+			release()
+			return false, "init_failed", true
+		}),
+		5*time.Second, time.Millisecond)
+
+	pid, err := ensureNoStandaloneController(cityPath, io.Discard)
+	if err != nil {
+		t.Fatalf("ensureNoStandaloneController: %v, want a free lock accepted", err)
+	}
+	if pid != 0 {
+		t.Fatalf("ensureNoStandaloneController pid = %d, want 0", pid)
+	}
+}
+
+// A standalone controller that answers its socket while the supervisor
+// reports the city starting is still refused as a standalone controller.
+func TestEnsureNoStandaloneControllerRefusesStandaloneAnsweringDuringSupervisorStart(t *testing.T) {
+	cityPath := t.TempDir()
+	holdReleasableControllerLock(t, cityPath)
+	withControllerIdentitySequence(t, controllerIdentityReply{},
+		controllerIdentityReply{PID: 4242, HostingMode: controllerHostingStandalone})
+	withSupervisorTestHooks(t, okSupervisorHook, okSupervisorHook, func() int { return 9999 },
+		supervisorReportsCity(cityPath, func() (bool, string, bool) { return false, "starting_bead_store", true }),
+		5*time.Second, time.Millisecond)
+
+	pid, err := ensureNoStandaloneController(cityPath, io.Discard)
+	if !errors.Is(err, errControllerAlreadyRunning) {
+		t.Fatalf("ensureNoStandaloneController error = %v, want standalone controller", err)
+	}
+	if pid != 4242 {
+		t.Fatalf("ensureNoStandaloneController pid = %d, want 4242", pid)
+	}
+}
+
+// The wait is bounded by the city's start budget: a lock still held with no
+// socket answering when it runs out keeps its hosting unknown.
+func TestEnsureNoStandaloneControllerRefusesHeldLockPastSupervisorStartBudget(t *testing.T) {
+	cityPath := t.TempDir()
+	holdReleasableControllerLock(t, cityPath)
+	withControllerIdentitySequence(t, controllerIdentityReply{})
+	withSupervisorTestHooks(t, okSupervisorHook, okSupervisorHook, func() int { return 4242 },
+		supervisorReportsCity(cityPath, func() (bool, string, bool) { return false, "starting_bead_store", true }),
+		20*time.Millisecond, time.Millisecond)
+
+	pid, err := ensureNoStandaloneController(cityPath, io.Discard)
 	if !errors.Is(err, errControllerHostingUnknown) {
 		t.Fatalf("ensureNoStandaloneController error = %v, want unknown hosting", err)
 	}
@@ -1070,6 +1258,94 @@ func TestRegisterCityWithSupervisorRejectsStandaloneControllerDuringSupervisorSt
 	}
 	if !strings.Contains(stderr.String(), "PID 4242") {
 		t.Fatalf("stderr = %q, want controller PID", stderr.String())
+	}
+}
+
+// writeRegisteredTestCity makes a city directory with its .gc runtime
+// directory and city.toml, registered with the supervisor under its name.
+func writeRegisteredTestCity(t *testing.T, name string) string {
+	t.Helper()
+	t.Setenv("GC_HOME", t.TempDir())
+	cityPath := filepath.Join(shortSocketTempDir(t, "gc-ctl-"), name)
+	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \""+name+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(cityPath, name); err != nil {
+		t.Fatal(err)
+	}
+	return cityPath
+}
+
+// After a supervisor restart, the supervisor starts its registered city and
+// holds the city's controller lock before the city's controller socket
+// answers. A gc register of that city in that window waits for the
+// supervisor's start instead of refusing it as a controller of unknown
+// hosting.
+func TestRegisterCityWithSupervisorWaitsOutSupervisorsOwnStartHoldingControllerLock(t *testing.T) {
+	cityPath := writeRegisteredTestCity(t, "bright-lights")
+	holdReleasableControllerLock(t, cityPath)
+	unanswered := controllerIdentityReply{}
+	probes := withControllerIdentitySequence(t, unanswered, unanswered, unanswered,
+		controllerIdentityReply{PID: 4242, HostingMode: controllerHostingSupervisor})
+
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		okSupervisorHook,
+		func(_, _ io.Writer) int {
+			reloads++
+			return 0
+		},
+		func() int { return 4242 },
+		supervisorReportsCity(cityPath, func() (bool, string, bool) {
+			if *probes < 4 {
+				return false, "starting_bead_store", true
+			}
+			return true, "", true
+		}),
+		5*time.Second,
+		time.Millisecond,
+	)
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisorNamed(cityPath, "", &stdout, &stderr, "gc register", true)
+	if code != 0 {
+		t.Fatalf("registerCityWithSupervisorNamed code = %d, want 0: %s", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "hosting mode is unavailable") {
+		t.Fatalf("stderr = %q, want the supervisor's own start of the city recognized", stderr.String())
+	}
+	if reloads != 1 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 1", reloads)
+	}
+	if !strings.Contains(stdout.String(), "Registered city 'bright-lights'") {
+		t.Fatalf("stdout = %q, want registration message", stdout.String())
+	}
+}
+
+// A held lock that the running supervisor does not claim as its own start of
+// the city is still refused at once as a controller of unknown hosting.
+func TestRegisterCityWithSupervisorRefusesHeldLockNoSupervisorStartClaims(t *testing.T) {
+	cityPath := writeRegisteredTestCity(t, "bright-lights")
+	holdReleasableControllerLock(t, cityPath)
+	probes := withControllerIdentitySequence(t, controllerIdentityReply{})
+	withSupervisorTestHooks(t, okSupervisorHook, okSupervisorHook, func() int { return 9999 },
+		supervisorReportsCity(cityPath, func() (bool, string, bool) { return false, "", true }),
+		5*time.Second, time.Millisecond)
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisorNamed(cityPath, "", &stdout, &stderr, "gc register", true)
+	if code != 1 {
+		t.Fatalf("registerCityWithSupervisorNamed code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "hosting mode is unavailable") {
+		t.Fatalf("stderr = %q, want unknown-hosting refusal", stderr.String())
+	}
+	if *probes != 1 {
+		t.Fatalf("controller identity probed %d times, want 1: no wait without the supervisor's claim", *probes)
 	}
 }
 

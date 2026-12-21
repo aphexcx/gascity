@@ -126,7 +126,7 @@ func TestWirePublishReceiptDecodesSnakeCase(t *testing.T) {
 	if got, want := receipt.MessageID, "1700000000.000100"; got != want {
 		t.Errorf("MessageID = %q, want %q (json tag missing — silent drop)", got, want)
 	}
-	if !receipt.Delivered {
+	if !receipt.Accepted() {
 		t.Errorf("Delivered = false, want true")
 	}
 	if got, want := receipt.FailureKind, PublishFailureRateLimited; got != want {
@@ -158,7 +158,7 @@ func TestPublishReceiptStaysPascalCaseOnAPISurface(t *testing.T) {
 			ConversationID: "C1",
 			Kind:           ConversationRoom,
 		},
-		Delivered:   true,
+		Delivered:   new(true),
 		FailureKind: PublishFailureRateLimited,
 		RetryAfter:  5 * time.Second,
 		Metadata:    map[string]string{"k": "v"},

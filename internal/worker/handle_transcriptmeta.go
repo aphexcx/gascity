@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/transcriptmeta"
 )
 
@@ -88,10 +89,8 @@ func (h *SessionHandle) writeTranscriptSessionMeta() bool {
 	if id == "" {
 		return true
 	}
-	// Fast path: once the sidecar is confirmed current for this session id, skip
-	// the keyed-path resolve (a bead read plus transcript discovery, including
-	// codex day-dir scans) and the write. The keyed path is stable once the
-	// session key exists, so a matching id means the sidecar already holds it.
+	// Once the sidecar is current or the provider has no keyed path, skip
+	// the persisted session lookup and transcript discovery for this id.
 	h.sidecarMu.Lock()
 	done := h.sidecarDoneID == id
 	h.sidecarMu.Unlock()
@@ -99,7 +98,7 @@ func (h *SessionHandle) writeTranscriptSessionMeta() bool {
 		return true
 	}
 
-	path, err := h.manager.KeyedTranscriptPath(id, h.adapter.SearchPaths)
+	info, err := h.manager.PersistedStore().Get(id)
 	if err != nil {
 		// Best-effort, never fatal to the turn. Log at debug so a persistent
 		// resolve failure (e.g. a transient bead-store read error) is diagnosable,
@@ -108,8 +107,16 @@ func (h *SessionHandle) writeTranscriptSessionMeta() bool {
 		slog.Debug("transcript session sidecar resolve failed", "session", id, "err", err)
 		return false
 	}
+	// Workdir-only discovery can never safely identify a sidecar target.
+	// A missing key or file for a keyed provider still needs a retry.
+	switch sessionpkg.ProviderFamilyFromInfo(info, "") {
+	case "gemini", "opencode", "mimocode":
+		h.markTranscriptSessionMetaDone(id)
+		return true
+	}
+	path := sessionpkg.ResolveKeyedTranscriptPath(info, h.adapter.SearchPaths)
 	if strings.TrimSpace(path) == "" {
-		return false // no keyed path yet (key not persisted, or a workdir-only provider)
+		return false
 	}
 
 	// id is the session bead id (currentSessionID == session.Info.ID), the same
@@ -125,8 +132,12 @@ func (h *SessionHandle) writeTranscriptSessionMeta() bool {
 	if !ok {
 		return false // transcript not on disk yet — retry on a later turn
 	}
+	h.markTranscriptSessionMetaDone(id)
+	return true
+}
+
+func (h *SessionHandle) markTranscriptSessionMetaDone(id string) {
 	h.sidecarMu.Lock()
 	h.sidecarDoneID = id
 	h.sidecarMu.Unlock()
-	return true
 }

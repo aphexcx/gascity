@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/processenv"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 	"github.com/gastownhall/gascity/internal/sessionlog"
@@ -370,7 +371,7 @@ func (realExecutor) execute(args []string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := processgroup.RunCommand(context.Background(), cmd)
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
@@ -383,7 +384,7 @@ func (realExecutor) executeCtx(ctx context.Context, args []string) (string, erro
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := processgroup.RunCommand(ctx, cmd)
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
@@ -3138,7 +3139,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		if canClear && verifySubmit && !submitted && !awaitsReceipt && !unresolvedBehindLook && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
 			content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 			if err == nil {
-				reading := readNudgeComposer(content, t.resolveIdlePromptPrefix(session), waitForRender)
+				reading := t.readPaneComposer(target, content, t.resolveIdlePromptPrefix(session), waitForRender)
 				clearProvenance = reading.observed && reading.draft == ""
 			} else {
 				log.Printf("tmux nudge: checking completed paste for %q: %v", target, err)
@@ -3184,7 +3185,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		if marker, ok := t.stagedDraftMarkerFor(target); ok {
 			prefix = marker.promptPrefix
 		}
-		read := func(content string) composerReading { return readNudgeComposer(content, prefix, waitForRender) }
+		read := func(content string) composerReading {
+			return t.readPaneComposer(target, content, prefix, waitForRender)
+		}
 		reading := read(content)
 		draft, observed := reading.draft, reading.observed
 		heldDraft = draft
@@ -4715,8 +4718,9 @@ func processMatchesNames(pid string, names []string) bool {
 	}
 
 	// Use ps to get the command name (COMM column gives the executable name)
-	cmd := exec.Command("ps", "-p", pid, "-o", "comm=")
-	out, err := cmd.Output()
+	ctx, cancel := context.WithTimeout(context.Background(), tmuxSubprocessTimeout)
+	defer cancel()
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", "-p", pid, "-o", "comm="))
 	if err != nil {
 		return false
 	}
@@ -4725,8 +4729,7 @@ func processMatchesNames(pid string, names []string) bool {
 	// Fall back to argv[0] from the full command line. This catches wrapper
 	// scripts launched as "/path/to/codex" where COMM may report "bash" or
 	// another interpreter instead of the provider name.
-	cmd = exec.Command("ps", "-p", pid, "-o", "args=")
-	out, err = cmd.Output()
+	out, err = processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", "-p", pid, "-o", "args="))
 	if err != nil {
 		return false
 	}
@@ -4737,12 +4740,13 @@ func processMatchesNames(pid string, names []string) bool {
 // matching any of the given names. Recursively traverses the process tree up to maxDepth.
 // Used when the pane command is a shell (bash, zsh) that launched an agent.
 func hasDescendantWithNames(pid string, names []string, depth int) bool {
-	if len(names) == 0 || depth > maxProcessDescendantDepth {
+	if len(names) == 0 || depth >= maxProcessDescendantDepth {
 		return false
 	}
 	// Use pgrep to find child processes.
-	cmd := exec.Command("pgrep", "-P", pid)
-	out, err := cmd.Output()
+	ctx, cancel := context.WithTimeout(context.Background(), tmuxSubprocessTimeout)
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "pgrep", "-P", pid))
+	cancel()
 	if err != nil {
 		return false
 	}
@@ -5672,8 +5676,9 @@ func paneContainsBusyIndicator(lines []string) bool {
 // something else: when Claude restores an interrupted prompt and the message
 // is pasted behind it, the composer starts with the OLD prompt, so looking for
 // the sent text there reported an unsent draft as delivered. Where Claude
-// Code's framed input box is on screen, its wrapped rows count too. Dim text
-// (Claude's placeholder) must already be removed (see captureInputLines).
+// Code's framed input box is on screen, its wrapped rows count too. Hint text
+// (Claude's placeholder or suggestion) must already be removed (see
+// captureInputLines).
 // When no line matches the prompt prefix at all, the composer cannot be
 // observed, so this conservatively returns false rather than claiming
 // delivery is proven.

@@ -15,6 +15,7 @@ go_library(
         "conformance.go",
         "conformance_skips.go",
         "fence_conformance.go",
+        "linked_library.go",
         "metadata_cas_conformance.go",
         "pinned_id_fence_conformance.go",
         "pinned_module.go",
@@ -31,6 +32,7 @@ go_library(
         "//internal/testpolicy/waiverclock",
         "@org_golang_x_mod//modfile",
         "@org_golang_x_mod//module",
+        "@org_golang_x_mod//semver",
     ],
 )
 
@@ -38,6 +40,7 @@ go_test(
     name = "beadstest_test",
     srcs = [
         "conformance_skips_test.go",
+        "linked_library_test.go",
         "pinned_module_test.go",
         "recording_store_test.go",
         "testenv_import_test.go",
@@ -45,6 +48,7 @@ go_test(
     embed = [":beadstest"],
     deps = [
         "//internal/beads",
+        "//internal/beads/contract",
         "//internal/testenv",
         "//internal/testpolicy/waiverclock",
         "@org_golang_x_mod//module",

@@ -1036,6 +1036,13 @@ type fileWatcher struct {
 	bfCatchUp  bool // true while draining a mid-watch rotation catch-up
 	catchUpErr int  // consecutive catch-up failures, for backoff
 
+	// tailCaughtUp is set by stepRotation when this poll's stat found the
+	// committed inode exactly as long as the read offset, and consumed by the
+	// stepTail that follows: there is no byte to read, so the tail skips the
+	// open. An idle follower then pays one stat per poll instead of an open,
+	// stat, seek, read and close.
+	tailCaughtUp bool
+
 	closeOnce sync.Once
 }
 
@@ -1127,6 +1134,7 @@ func (w *fileWatcher) ctxErr() error {
 // more batches remain, or a transient error backed off) and cont=false when no
 // rotation is in progress and Next should tail the active file.
 func (w *fileWatcher) stepRotation() (cont bool, err error) {
+	w.tailCaughtUp = false
 	info, statErr := os.Stat(w.path)
 	if statErr != nil {
 		return false, nil // let stepTail surface any real read error
@@ -1143,6 +1151,7 @@ func (w *fileWatcher) stepRotation() (cont bool, err error) {
 		if w.offset > info.Size() {
 			w.offset = 0
 		}
+		w.tailCaughtUp = w.offset == info.Size()
 		return false, nil
 	}
 
@@ -1190,6 +1199,13 @@ func (w *fileWatcher) backoffCatchUp(cerr error) error {
 // it defers to rotation catch-up without advancing. The strictly-monotonic
 // maxSeq guard drops any overlap re-read after a rewind or catch-up.
 func (w *fileWatcher) stepTail() error {
+	if w.tailCaughtUp {
+		// stepRotation's stat this poll saw nothing past the offset. Bytes that
+		// land after that stat are read by the next poll, exactly as bytes that
+		// land just after a read always were.
+		w.tailCaughtUp = false
+		return nil
+	}
 	evts, newOffset, matched, err := readActiveTail(w.path, w.offset, w.inode)
 	if err != nil {
 		return err

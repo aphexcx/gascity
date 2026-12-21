@@ -39,7 +39,7 @@ type UsageFact struct {
 	UpstreamReqID  string // provider response id: Anthropic message.id / OpenAI response.id (model);
 	                       // sessionID+awakeEpoch (compute); CONTENT-HASH for codex (NOT positional codex-event-<idx>).
 	At             int64  // unix millis, stamped by emitter
-	IdempotencyKey string // natural key per kind (below) — gives the sink real dedup
+	IdempotencyKey string // natural key per kind (below) for deduplication on read
 }
 
 // Sink is the write-only extension point, mirroring the events.Recorder split.
@@ -126,7 +126,9 @@ out-of-process sink (JSON `UsageFact` over stdin) for anyone who wants to forwar
 facts to their own aggregator. Constructed once in `newControllerState`
 (`api_state.go:86`), threaded via `worker.FactoryConfig` to the seams.
 
-**Durability — a transactional outbox, not an in-memory buffer.** An in-memory
+**Proposed transactional outbox.** The shipped reconcile scan uses three
+interval markers (see [v0 implementation status](#v0-implementation-status)).
+The original proposal below describes a stronger durability guarantee. An in-memory
 channel is not an outbox: the compute trigger clear (`clearLastWokeAt`, a
 synchronous-durable write, `session_reconcile.go:615`) happens before any async
 flush, so a crash in between loses the fact permanently and idempotency can't
@@ -200,17 +202,37 @@ yet settled.
   yet read `gc.current_run_id`, so cost facts still roll up per-session until a
   reader that consumes the recorded value lands (tracked as follow-up ga-2m8abf;
   see open question 1).
-- **Compute facts emit from a reconcile scan, not a transactional outbox.** The
-  reconcile tick scans the open session-bead snapshot it already loaded, emits a
-  fact for any bead in a terminal state lacking its
-  `usage_compute_emitted_at:<epoch>` marker, then writes the marker. This is
-  at-least-once: a crash between the durable sink append and the marker write
-  re-emits next tick, and `IdempotencyKey` collapses the duplicate at read time
-  (fix double-count, not under-count). The scan only sees the open set, so a
-  session closed directly from active without first reaching an open terminal
-  state (asleep/drained/archived/suspended/quarantined) is a known under-count.
-  The single-key marker sidesteps open question 3 (`beads.Tx` validation across
-  store impls).
+- **The reconcile tick accounts for terminal intervals.** It checks the open
+  session snapshot against three bead markers. Each stores the interval's
+  `awake_started_at` value, so a later wake ignores earlier markers.
+
+  | Marker | Effect when it matches the current interval |
+  | --- | --- |
+  | `usage_model_swept_at` | The model sweep settled. A compute retry skips that sweep. |
+  | `usage_compute_pending_at` | The sink accepted compute while the model sweep was pending. Retries skip the compute append, even after a restart. |
+  | `usage_compute_emitted_at` | Compute succeeded and the sweep settled. The snapshot filter skips the session before fetching its bead. |
+
+  A missing keyed Claude transcript keeps the interval open. The first terminal
+  lookup runs immediately. After recording compute, the process waits at least
+  30 seconds between unresolved lookups for that interval and key. A late file
+  can still settle the sweep and promote pending compute to emitted. If the
+  key changes or the session closes during that wait, the process makes a
+  final lookup with the saved key, work directory and cursor. It leaves the
+  replacement conversation's cursor untouched. This last lookup depends on
+  in-memory state and can miss a file that arrives after it runs.
+
+  A sweep checks the tick context between rows. On cancellation it saves the
+  last successful response so the next tick can resume the batch.
+  The scan can miss a session closed directly from active before it reaches
+  an open terminal state (asleep, drained, archived, suspended or quarantined).
+- **Raw usage rows can repeat.** The log append and the cursor or marker
+  write are separate. A crash, a failed write after the append, or two
+  processes reading the same cursor can replay a whole batch. Advancing the
+  cursor first could lose rows on an append failure. A sink-side key check
+  would need to be atomic with the append across processes. `gc costs` and
+  the dashboard deduplicate by `IdempotencyKey`. Readers of `usage.jsonl`
+  should count only the first row for each nonempty `idempotency_key` and
+  keep every row without a key.
 - **The awake epoch is `awake_started_at` at nanosecond precision**, stamped
   fresh on every confirmed start/wake — both create-time `ConfirmStartedPatch`
   and the controller's `CommitStartedPatch` wake path — rather than a separate
@@ -221,9 +243,8 @@ yet settled.
   per-invocation tail extraction that drives the `gc.agent.*` token instruments
   (`recordInvocationTelemetry`) also builds one model `usage.Fact` per pending
   invocation (`modelUsageFact`) and writes it to the usage sink, keyed on the
-  invocation's provider message id (or transcript entry uuid when none) and
-  deduped by `IdempotencyKey`. It rides the same durable invocation-usage cursor
-  as the metrics, so a reused session bills each invocation once and the final
+  invocation's provider message id (or transcript entry uuid when none).
+  It shares the durable invocation-usage cursor with the metrics. The final
   turn is picked up by the next prompt op (or a cursor-lagging sweep) rather than
   by a finish-defer read of the *prior* turn — the failure mode the emission-seam
   section warns against. Emission is gated on the usage sink, **not** on

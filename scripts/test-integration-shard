@@ -148,7 +148,7 @@ cmd_gc_integration_tests=(
   TestNudgeDeadLetterReplayTmux
   TestPhase2WorkerCoreRealTransportProof
   TestRigAddIncludeResolvesScopedRegistryPackName
-  TestStorageGateServesACityFromItsBeadsWorkspace
+  TestStorageGateRefusesACityServedFromARealEmbeddedWorkspace
 )
 
 join_regex() {

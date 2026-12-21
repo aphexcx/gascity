@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/processgroup"
 	beadsschema "github.com/steveyegge/beads/schema"
 )
 
@@ -48,7 +49,7 @@ func BDIgnoreSchemaSkewSet() bool {
 // gate on bd's release series (see contract.ClassifyBDSeries) and must not
 // exec bd themselves.
 func ReadBDVersionLine(ctx context.Context) (string, error) {
-	out, err := exec.CommandContext(ctx, "bd", "version").Output()
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "bd", "version"))
 	if err != nil {
 		return "", err
 	}
