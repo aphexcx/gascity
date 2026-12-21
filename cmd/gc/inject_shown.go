@@ -26,7 +26,8 @@ import (
 // only when the block carries something new, and treat a preview as shown only
 // after finding that block's random trailing tag in the model-shown text of a
 // non-assistant, non-sidechain, non-compact-summary row of the session's own
-// JSONL transcript after the last loss of context.
+// JSONL transcript after the last loss of context. When unread mail exists but
+// none of it is new, the prompt hook writes one short unread-count line instead.
 //
 // Failure mode is strictly fail-open to repeating the full unread-mail block:
 // any missing, corrupt, shorter, over-budget, stale, or mismatched state drops
@@ -950,7 +951,10 @@ func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, mes
 		if convKey != "" && contextLostOK && sctx.sessionKey != "" {
 			saveInjectShownMailRecord(sctx.cityPath, sctx.sessionKey, rec)
 		}
-		return "", nil, nil
+		// Every unread mail is already shown or in the baseline: keep the
+		// count in view without repeating any preview. The line carries no
+		// tag, so it adds no pending entry and archives nothing.
+		return formatInjectMailCountLine(len(sorted)), nil, nil
 	}
 
 	tag, tagHash, ok := newInjectHookTag()
@@ -1218,6 +1222,13 @@ func isInjectMailShown(rec *injectShownMailRecord, id string) bool {
 	}
 	_, ok := rec.Shown[id]
 	return ok
+}
+
+// formatInjectMailCountLine is the short reminder a hook_text="new" prompt
+// writes when unread mail exists but none of it is new since the last
+// confirmed block.
+func formatInjectMailCountLine(totalUnread int) string {
+	return fmt.Sprintf("<system-reminder>\nYou have %d unread message(s), none new since the last reminder; run 'gc mail inbox' to list them.\n</system-reminder>\n", totalUnread)
 }
 
 func formatInjectMailBlock(totalUnread int, previews []mail.Message, isFullPrefix bool, tag string) string {
