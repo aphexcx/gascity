@@ -64,6 +64,40 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+func TestNotifyIsPrivateSignedMail(t *testing.T) {
+	label, quiet := sample()
+	withTurn := quiet
+	withTurn.Notify = true
+	plain, requested := seal(t, label, quiet), seal(t, label, withTurn)
+	if requested.Label != plain.Label || len(requested.Sealed) != len(plain.Sealed) {
+		t.Fatal("notify changed the public routing label or envelope size")
+	}
+	if got, err := open(t, requested, instant); err != nil || got != withTurn {
+		t.Fatalf("opened = %+v, %v", got, err)
+	}
+	info, err := label.bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := signingKey(1)
+	for _, original := range []Mail{quiet, withTurn} {
+		payload, err := original.bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := ed25519.Sign(key, signedMail(info, payload))
+		original.Notify = !original.Notify
+		changed, err := original.bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = verifyMail(label, info, append(sig, changed...), "beta", "alpha", key.Public().(ed25519.PublicKey), instant)
+		if !errors.Is(err, ErrSignature) {
+			t.Fatalf("changing notify to %v: %v, want signature refusal", original.Notify, err)
+		}
+	}
+}
+
 func TestLabelBinding(t *testing.T) {
 	label, mail := sample()
 	original := seal(t, label, mail)

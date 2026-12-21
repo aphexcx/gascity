@@ -32,6 +32,7 @@ const (
 	SettingStateDir          = "state-dir"
 	SettingSocket            = "socket"
 	SettingDoor              = "door"
+	SettingDoorNotify        = "door-notify"
 	SettingWait              = "wait"
 	SettingRequestLimit      = "request-limit"
 )
@@ -65,6 +66,7 @@ type Settings struct {
 	StateDir          string        // the folder of the agent's own durable state
 	Socket            string        // the Unix socket gc probes for health; empty for none
 	Door              string        // the loopback address where gc hands over mail for peers; empty for none
+	DoorNotify        bool          // allow the door to seal turn requests for upgraded receivers
 	Wait              time.Duration // how long the relay may hold one read
 	RequestLimit      time.Duration // the longest any one relay request may take
 }
@@ -83,6 +85,7 @@ var SettingUsage = []struct{ Name, Usage string }{
 	{SettingStateDir, "folder of the agent's state (default: $" + envServiceStateRoot + ")"},
 	{SettingSocket, "Unix socket for the health path (default: $" + envServiceSocket + ")"},
 	{SettingDoor, "loopback address and port where gc hands over mail for peer cities, such as 127.0.0.1:8471 (default: no door)"},
+	{SettingDoorNotify, "allow the door to send turn requests (off or on, default off). Enable only after upgrading gc and the relay agent at every destination"},
 	{SettingWait, "how long the relay may hold one read (default 25s)"},
 	{SettingRequestLimit, "longest one relay request may take (default 35s)"},
 }
@@ -190,6 +193,13 @@ func (s *Settings) set(name, value string) error {
 		s.Socket = value
 	case SettingDoor:
 		s.Door = value
+	case SettingDoorNotify:
+		switch value {
+		case "on", "off":
+			s.DoorNotify = value == "on"
+		default:
+			return fmt.Errorf("setting %s must be on or off", name)
+		}
 	case SettingWait:
 		s.Wait, err = time.ParseDuration(value)
 	case SettingRequestLimit:

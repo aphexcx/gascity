@@ -107,7 +107,7 @@ func TestRememberedMailIsSkippedAfterRestart(t *testing.T) {
 		hub, alpha := pair(t)
 		city := newCityAPI(t, "alpha", "reader")
 		rel := newScriptedRelay()
-		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), notifyingLetter("reader")))
 		ctx, cancel := context.WithCancel(context.Background())
 		alpha.gc.after = func([]string) { cancel() }
 		if err := Run(ctx, alpha.settings, alpha.deps(rel.transport(), city.transport())); err != nil {
@@ -360,6 +360,27 @@ func TestSeenMailIsNotFiledAgain(t *testing.T) {
 	})
 }
 
+func notifyingLetter(to string) envelope.Mail {
+	m := letter(to)
+	m.Notify = true
+	return m
+}
+
+func TestRelayMailWithoutNotifyFilesQuietly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		city := newCityAPI(t, "alpha", "reader")
+		rel := newScriptedRelay()
+		rel.add(1, seal(t, hub, alpha, "quiet", time.Now(), letter("reader")))
+		run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
+		rel.recorder.await(t, "the place to move", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+		run.stop(t)
+		if len(city.inbox("reader")) != 1 || len(alpha.gc.commands()) != 0 {
+			t.Fatalf("filed %d, gc calls %q, want one filing without a wake", len(city.inbox("reader")), alpha.gc.commands())
+		}
+	})
+}
+
 // A10: the recipient is told through the city's own wake policy: one gc mail
 // notify for the filed mail, with the peer city whose pinned key signed it.
 // The agent never nudges the session itself, never mails a notice, and never
@@ -381,7 +402,7 @@ func TestTellTheRecipient(t *testing.T) {
 				alpha.gc.running, alpha.gc.broken = tc.running, tc.broken
 				city := newCityAPI(t, "alpha", "reader")
 				rel := newScriptedRelay()
-				rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+				rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), notifyingLetter("reader")))
 				run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
 				rel.recorder.await(t, "the place to move", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
 				run.stop(t)
@@ -390,9 +411,8 @@ func TestTellTheRecipient(t *testing.T) {
 				}
 				filed := city.inbox("reader")[0]
 				cmds := alpha.gc.commands()
-				want := []string{"mail", "notify", "--json", "--peer=hub", "--", filed.ID}
-				if len(cmds) != 1 || !slices.Equal(cmds[0], want) {
-					t.Fatalf("gc commands %q, want only %q", cmds, want)
+				if len(cmds) != 1 || !isWakeRequest(cmds[0], "hub", filed.ID) {
+					t.Fatalf("gc commands %q, want one listed wake request for %s", cmds, filed.ID)
 				}
 				for _, arg := range cmds[0] {
 					if strings.Contains(arg, subjectSentinel) || strings.Contains(arg, "writer") || strings.Contains(arg, "human") {
@@ -420,11 +440,11 @@ func TestRelayMailWakesOnlyWhomTheWakeListLets(t *testing.T) {
 		city := newCityAPI(t, "alpha", "reader", "listener")
 		alpha.gc.mailTo = city.recipientOf
 		rel := newScriptedRelay()
-		asHuman := letter("reader")
+		asHuman := notifyingLetter("reader")
 		asHuman.From = "human"
-		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), notifyingLetter("reader")))
 		rel.add(2, seal(t, hub, alpha, "m-2", time.Now(), asHuman))
-		rel.add(3, seal(t, hub, alpha, "m-3", time.Now(), letter("listener")))
+		rel.add(3, seal(t, hub, alpha, "m-3", time.Now(), notifyingLetter("listener")))
 		run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
 		rel.recorder.await(t, "the place to pass all three", func() bool { return slices.Contains(rel.recorder.reads(), 3) })
 		run.stop(t)
@@ -571,12 +591,20 @@ func TestHealthShowsBothFailures(t *testing.T) {
 }
 
 func TestHourlyRetryDuringHeldRead(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testHourlyRetry(t, false) })
+	t.Run("notify", func(t *testing.T) { testHourlyRetry(t, true) })
+}
+
+func testHourlyRetry(t *testing.T, notify bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)
 		alpha.settings.Wait, alpha.settings.RequestLimit = 2*time.Hour, 3*time.Hour
 		rel := newScriptedRelay()
 		clock := newTestClock()
-		rel.add(1, seal(t, hub, alpha, "delayed", clock.Now(), mailTo("twin")))
+		m := mailTo("twin")
+		m.Notify = notify
+		rel.add(1, seal(t, hub, alpha, "delayed", clock.Now(), m))
 		ambiguous, fixed := newSessionCity(t, "twin", "twin"), newSessionCity(t, "twin")
 		var resolved atomic.Bool
 		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -597,8 +625,13 @@ func TestHourlyRetryDuringHeldRead(t *testing.T) {
 		<-time.After(time.Hour)
 		synctest.Wait()
 		run.stop(t)
-		if len(fixed.inbox("twin")) != 1 || len(alpha.log.lines("filed-late ")) != 1 {
+		inbox := fixed.inbox("twin")
+		if len(inbox) != 1 || len(alpha.log.lines("filed-late ")) != 1 {
 			t.Fatal("mail was not filed in the background")
+		}
+		cmds := alpha.gc.commands()
+		if notify && (len(cmds) != 1 || !isWakeRequest(cmds[0], hub.id, inbox[0].ID)) || !notify && len(cmds) != 0 {
+			t.Fatalf("late filing with notify=%t ran %q", notify, cmds)
 		}
 	})
 }
@@ -640,7 +673,7 @@ func TestFilingAnsweredWithUnreadableBodyIsFiled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)
 		rel := newScriptedRelay()
-		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), notifyingLetter("reader")))
 		posts := newRecorder()
 		apiTransport := posts.wrap(roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			return &http.Response{
@@ -676,8 +709,9 @@ func TestTruncatedFilingAnswerIsReplayedForItsID(t *testing.T) {
 		hub, alpha := pair(t)
 		city := newCityAPI(t, "alpha", "reader")
 		alpha.gc.mailTo = city.recipientOf
+		alpha.gc.lists = map[string][]string{"reader": {"city:hub"}}
 		rel := newScriptedRelay()
-		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), notifyingLetter("reader")))
 		var answers atomic.Int32
 		apiTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			resp, err := city.transport().RoundTrip(r)
@@ -694,9 +728,8 @@ func TestTruncatedFilingAnswerIsReplayedForItsID(t *testing.T) {
 		if len(inbox) != 1 {
 			t.Fatalf("the city holds %d mails, want the one filing", len(inbox))
 		}
-		want := []string{"mail", "notify", "--json", "--peer=hub", "--", inbox[0].ID}
-		if cmds := alpha.gc.commands(); len(cmds) != 1 || !slices.Equal(cmds[0], want) {
-			t.Fatalf("gc commands %q, want one %q", cmds, want)
+		if cmds := alpha.gc.commands(); len(cmds) != 1 || !isWakeRequest(cmds[0], "hub", inbox[0].ID) {
+			t.Fatalf("gc commands %q, want one listed wake request for %s", cmds, inbox[0].ID)
 		}
 		if got := alpha.gc.wokenRecipients(); !slices.Equal(got, []string{"reader"}) {
 			t.Fatalf("woken %q, want reader once", got)
