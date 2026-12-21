@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -642,6 +645,46 @@ func writeRecoveryRuntimeState(t *testing.T, cityPath string, pid, port int) {
 		StartedAt: time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		t.Fatalf("writeDoltRuntimeStateFile: %v", err)
+	}
+}
+
+func TestRecoverManagedDoltTimeoutThenRefusal(t *testing.T) {
+	city := setupRecoveryTestCity(t)
+	listener := listenOnRandomPort(t)
+	defer func() { _ = listener.Close() }()
+	port := listener.Addr().(*net.TCPAddr).Port
+	writeRecoveryRuntimeState(t, city, os.Getpid(), port)
+
+	var calls []string
+	ops := managedDoltRecoveryOps{
+		queryProbe: func(string, string, string) error { return context.DeadlineExceeded },
+		healthCheck: func(string, string, string) (managedDoltSQLHealthReport, error) {
+			return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "false"}, nil
+		},
+		stop: func(string, string) (managedDoltStopReport, error) {
+			calls = append(calls, "stop")
+			return managedDoltStopReport{}, nil
+		},
+		preflightCleanup: func(string) error { calls = append(calls, "cleanup"); return nil },
+		start: func(string, string, string, string, string, time.Duration) (managedDoltStartReport, error) {
+			calls = append(calls, "start")
+			return managedDoltStartReport{Ready: true, Port: port}, nil
+		},
+		publish: func(string) error { calls = append(calls, "publish"); return nil },
+	}
+	recoverStore := func() (managedDoltRecoverReport, error) {
+		return recoverManagedDoltProcessWithOps(city, "127.0.0.1", strconv.Itoa(port), "root", "", 30*time.Second, ops)
+	}
+	report, err := recoverStore()
+	if len(calls) != 0 || report.Restarted || report.Healthy || report.Ready || !strings.Contains(strings.Join(managedDoltRecoverFields(report), "\n"), "busy\ttrue") {
+		t.Errorf("live listener after query timeout: calls=%v report=%+v err=%v, want busy without stop or publication", calls, report, err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	report, err = recoverStore()
+	if err != nil || !report.Restarted || !report.Healthy || strings.Join(calls, " ") != "stop cleanup start publish" {
+		t.Errorf("listener now refusing: calls=%v report=%+v err=%v, want exactly one restart at refusal", calls, report, err)
 	}
 }
 

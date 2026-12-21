@@ -12699,6 +12699,71 @@ func TestHealthBeadsProviderSkipsRecoverWhenBreakerOpen(t *testing.T) {
 	}
 }
 
+func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		state string
+		want  string
+	}{
+		{"fresh process", "health recover health health recover"},
+		{"missing", "health recover health recover health recover"},
+		{"corrupt", "health recover health recover health recover"},
+		{"future", "health recover health health recover"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			city := t.TempDir()
+			writeMinimalCityToml(t, city)
+			log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+			path := filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "last-recover")
+			now := time.Unix(1_700_000_000, 0).UTC()
+			oldNow, oldCooldown := providerRecoverNow, providerRecoverCooldown
+			providerRecoverNow = func() time.Time { return now }
+			providerRecoverCooldown = func() time.Duration { return 30 * time.Second }
+			t.Cleanup(func() {
+				providerRecoverNow, providerRecoverCooldown = oldNow, oldCooldown
+				lastBeadsProviderRecover.Delete(normalizePathForCompare(city))
+			})
+			// Only the provider calls matter here. Publication can fail on the fake.
+			_ = healthBeadsProviderContext(context.Background(), city, false)
+			now = now.Add(5 * time.Second)
+			switch tc.state {
+			case "fresh process":
+				lastBeadsProviderRecover.Delete(normalizePathForCompare(city))
+			case "missing":
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+			case "corrupt", "future":
+				data := "bad timestamp"
+				if tc.state == "future" {
+					data = now.Add(time.Hour).Format(time.RFC3339Nano)
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = healthBeadsProviderContext(context.Background(), city, false)
+			if tc.state == "future" {
+				stamp, err := os.ReadFile(path)
+				if err != nil || strings.TrimSpace(string(stamp)) != now.Format(time.RFC3339Nano) {
+					t.Errorf("future cooldown = %q, %v, want clamped to %v", stamp, err, now)
+				}
+			}
+			now = now.Add(30 * time.Second)
+			_ = healthBeadsProviderContext(context.Background(), city, false)
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(strings.Fields(string(data)), " "); got != tc.want {
+				t.Errorf("provider calls = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestHealthBeadsProviderBacksOffSecondRecoverWithinCooldown(t *testing.T) {
 	cityPath := t.TempDir()
 	writeMinimalCityToml(t, cityPath)
