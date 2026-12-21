@@ -33,6 +33,7 @@ var familyWindows = []struct {
 	window  int
 }{
 	{"gpt-4o", 128_000},
+	{"gpt-6", 258_400},
 	{"gpt-5", 258_000},
 	{"gpt-4", 128_000},
 	{"opus", Default},
