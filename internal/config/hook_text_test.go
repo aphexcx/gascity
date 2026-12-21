@@ -81,9 +81,13 @@ func TestResolveHookTextValuesAndEnvOverride(t *testing.T) {
 		{"trimmed_case_insensitive_new", " NEW ", "", HookTextNew, true},
 		{"env_always_forces_off", "new", "always", HookTextAlways, false},
 		{"env_always_case_and_space_forces_off", "new", " ALWAYS ", HookTextAlways, false},
-		{"env_new_does_not_enable_when_absent", "", "new", HookTextAlways, false},
-		{"env_new_does_not_enable_when_always", "always", "new", HookTextAlways, false},
+		{"env_new_enables_when_absent", "", "new", HookTextNew, true},
+		{"env_new_enables_when_always", "always", "new", HookTextNew, true},
+		{"env_new_case_and_space_enables", "", " NEW ", HookTextNew, true},
+		{"env_new_keeps_configured_new", "new", "new", HookTextNew, true},
 		{"env_unknown_keeps_configured_new", "new", "bogus", HookTextNew, true},
+		{"env_unknown_keeps_absent_off", "", "bogus", HookTextAlways, false},
+		{"env_unknown_keeps_always_off", "always", "bogus", HookTextAlways, false},
 		{"unknown_config_falls_back_to_always", "bogus", "", HookTextAlways, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

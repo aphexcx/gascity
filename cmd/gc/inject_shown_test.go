@@ -1010,6 +1010,21 @@ func TestInjectShownGatingPrimeAndAutoHandoffArchive(t *testing.T) {
 		}
 	})
 
+	t.Run("env_override_new_turns_on_for_one_session", func(t *testing.T) {
+		f := seedInjectShownCity(t, "", "claude")
+		t.Setenv("GC_HOOK_TEXT", "new")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		out1 := f.runMailCheck(t, "", "conv-env-new", f.transcriptPath)
+		if !strings.Contains(out1, "- "+m1.ID+" ") || extractTrailingHookTag(out1) == "" {
+			t.Fatalf("GC_HOOK_TEXT=new with no city key should send the tagged block, got:\n%s", out1)
+		}
+		appendTranscriptHookAttachment(t, f.transcriptPath, out1)
+		if out2 := f.runMailCheck(t, "", "conv-env-new", f.transcriptPath); out2 != injectShownCountLineForTest(1) {
+			t.Fatalf("GC_HOOK_TEXT=new should leave only the count line once confirmed, got:\n%q", out2)
+		}
+	})
+
 	t.Run("prime_session_start_confirmed_skips_first_prompt_repeat", func(t *testing.T) {
 		f := seedInjectShownCity(t, "new", "claude")
 		m1 := f.sendMail(t, "alice", "s1", "body 1")

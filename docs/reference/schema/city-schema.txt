@@ -399,7 +399,7 @@
             "always",
             "new"
           ],
-          "description": "HookText controls whether prompt hooks repeat unread-mail blocks on every\nprompt (\"always\", default when unset) or emit them only when new and\nconfirmed in the session transcript (\"new\"). Set GC_HOOK_TEXT=always in a\nsession environment to force repeat mode for that session."
+          "description": "HookText controls whether prompt hooks repeat unread-mail blocks on every\nprompt (\"always\", default when unset) or emit them only when new and\nconfirmed in the session transcript (\"new\"). Set GC_HOOK_TEXT=new in a\nsession environment to turn \"new\" on for that session, or\nGC_HOOK_TEXT=always to force repeat mode for that session."
         },
         "provider": {
           "type": "string",
