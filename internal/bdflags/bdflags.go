@@ -24,11 +24,7 @@ import (
 // is exactly that bypass. The two are pinned separately by
 // TestGlobalValueFlagsIsComplete and TestGlobalBoolFlagsIsComplete so a
 // misfiled flag fails the build rather than silently disarming a guard.
-var globalValueFlags = map[string]bool{
-	"--actor": true, "--database": true, "--db": true, "-C": true,
-	"--directory": true, "--dolt-auto-commit": true, "--format": true,
-	"--mem-profile": true,
-}
+var globalValueFlags = beads.BDGlobalValueFlags()
 
 // globalBoolFlags are accepted by every bd subcommand and take no value.
 // See globalValueFlags for why the split between the two is load-bearing.
@@ -44,7 +40,7 @@ var globalBoolFlags = map[string]bool{
 // compound bd subcommands, "parent child" ("mol pour"). The key set here
 // defines every subcommand this package knows about — see Known/Subcommands.
 //
-// Sourced from `bd <sub> --help` (bd 1.3.1, 2026-09-29).
+// Sourced from `bd <sub> --help` (bd 1.3.2, 2026-10-24).
 var valueFlagsBySub = map[string]map[string]bool{
 	"search": {
 		"-a":                  true,
@@ -195,7 +191,7 @@ var valueFlagsBySub = map[string]map[string]bool{
 // boolFlagsBySub holds each subcommand's boolean (no-value) flags beyond the
 // global set. Same keying convention as valueFlagsBySub.
 //
-// Sourced from `bd <sub> --help` (bd 1.3.1, 2026-09-29). A flag whose
+// Sourced from `bd <sub> --help` (bd 1.3.2, 2026-10-24). A flag whose
 // help renders as `string[="default"]` — cobra's NoOptDefVal — belongs here,
 // not in valueFlagsBySub: it never consumes the next argv token, so
 // `bd list --deps all` leaves "all" positional.

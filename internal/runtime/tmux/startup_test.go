@@ -2213,7 +2213,55 @@ func TestDoStartSession_PreStartRunsBeforeCreate(t *testing.T) {
 	}
 }
 
+func checkPreStartPending(t *testing.T) {
+	for _, code := range []int{1, 74, 75, 76} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			ops := &tmuxStartOps{tm: &Tmux{}}
+			dir := t.TempDir()
+			cfg := runtime.Config{
+				Env:      map[string]string{"GC_DIR": dir},
+				PreStart: []string{fmt.Sprintf("exit %d", code), "touch unexpected"},
+			}
+			err := runPreStart(t.Context(), ops, "s", cfg, 10*time.Second)
+			if err == nil || errors.Is(err, runtime.ErrPreStartPending) != (code == 75) {
+				t.Fatalf("exit %d: pre_start = %v", code, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "unexpected")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("command after failure: stat = %v", err)
+			}
+			if code == 75 {
+				err = ops.runSetupCommand(t.Context(), cfg.PreStart[0], cfg.Env, 10*time.Second)
+				if err == nil || errors.Is(err, runtime.ErrPreStartPending) {
+					t.Fatalf("ordinary setup exit 75 = %v", err)
+				}
+			}
+		})
+	}
+}
+
+func checkPreStartDeadlineIsNeverPending(t *testing.T) {
+	for _, trap := range []bool{false, true} {
+		cmd := "sleep 30"
+		if trap {
+			cmd = "trap 'exit 75' INT TERM; " + cmd
+		}
+		ops := &tmuxStartOps{tm: &Tmux{}}
+		cfg := runtime.Config{PreStart: []string{cmd}}
+		err := runPreStart(t.Context(), ops, "s", cfg, time.Second)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, runtime.ErrPreStartPending) {
+			t.Fatalf("trap=%t: want deadline failure, got %v", trap, err)
+		}
+		var exit *exec.ExitError
+		if trap && (!errors.As(err, &exit) || exit.ExitCode() != 75) {
+			t.Fatalf("expected trap to exit 75, got %v", err)
+		}
+	}
+}
+
 func TestDoStartSession_PreStartFailureIsFatal(t *testing.T) {
+	t.Run("pending", checkPreStartPending)
+	t.Run("deadline", checkPreStartDeadlineIsNeverPending)
+
 	ops := &fakeStartOps{
 		runSetupCommandErr: errors.New("context canceled"),
 	}

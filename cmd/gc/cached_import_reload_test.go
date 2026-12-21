@@ -23,6 +23,15 @@ import (
 // A rejected import must not supply fresh filesystem content to session hashes.
 func TestCityRuntimeDirtyImportPreservesSessionFingerprint(t *testing.T) {
 	clearGCEnv(t)
+	// The city.toml below is written for a reload that is not strict: its
+	// [providers.claude] block relies on the built-in's inheritance, which a
+	// strict reload refuses before it looks at the imports. strictMode is one
+	// flag for the whole process, and an in-process `gc start` turns it on and
+	// never off, so the test sets what it relies on instead of taking what an
+	// earlier test left (the cached-import fixture does the same).
+	prevStrict := strictMode
+	strictMode = false
+	t.Cleanup(func() { strictMode = prevStrict })
 	cityPath := t.TempDir()
 	write := func(path, content string) {
 		t.Helper()

@@ -70,21 +70,30 @@ func loadCityConfigFS(fs fsys.FS, tomlPath string, warningWriter ...io.Writer) (
 }
 
 func loadCityConfigFSWithOptions(fs fsys.FS, tomlPath string, opts config.LoadOptions, warningWriter ...io.Writer) (*config.City, error) {
+	cfg, _, err := loadCityConfigFSWithSources(fs, tomlPath, opts, warningWriter...)
+	return cfg, err
+}
+
+// loadCityConfigFSWithSources is loadCityConfigFSWithOptions that also returns
+// the config files the composition read (the Provenance's Sources: city.toml,
+// the city's pack.toml, its fragments). It is for a long-running caller that
+// keeps the config and must notice when a file it came from changes.
+func loadCityConfigFSWithSources(fs fsys.FS, tomlPath string, opts config.LoadOptions, warningWriter ...io.Writer) (*config.City, []string, error) {
 	loadCityConfigCalls.Add(1)
 	if err := ensureBuiltinPacksForConfigLoad(fs, tomlPath, resolveLoadCityConfigWarningWriter(warningWriter...)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cfg, prov, err := config.LoadWithIncludesOptions(fs, tomlPath, opts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	emitLoadCityConfigWarnings(resolveLoadCityConfigWarningWriter(warningWriter...), prov)
 	warnMissingRequiredBuiltinImports(fs, cfg, tomlPath, resolveLoadCityConfigWarningWriter(warningWriter...))
 	if err := validatePackRuntimeRegistrations(cfg); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	applyFeatureFlags(cfg)
-	return cfg, nil
+	return cfg, append([]string(nil), prov.Sources...), nil
 }
 
 // loadCityConfigWithoutBuiltinPackRefreshFS loads config using builtin packs
@@ -497,7 +506,7 @@ have moved to "gc session" and "gc runtime".`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
-				fmt.Fprintln(stderr, "gc agent: missing subcommand (add, list, suspend, resume)") //nolint:errcheck // best-effort stderr
+				fmt.Fprintln(stderr, "gc agent: missing subcommand (add, is-foreign, list, suspend, resume)") //nolint:errcheck // best-effort stderr
 			} else {
 				fmt.Fprintf(stderr, "gc agent: unknown subcommand %q\n", args[0]) //nolint:errcheck // best-effort stderr
 			}
@@ -506,6 +515,7 @@ have moved to "gc session" and "gc runtime".`,
 	}
 	cmd.AddCommand(
 		newAgentAddCmd(stdout, stderr),
+		newAgentIsForeignCmd(stdout, stderr),
 		newAgentListCmd(stdout, stderr),
 		newAgentResumeCmd(stdout, stderr),
 		newAgentSuspendCmd(stdout, stderr),

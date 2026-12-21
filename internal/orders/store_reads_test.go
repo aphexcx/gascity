@@ -76,6 +76,29 @@ func TestLastRunCursorUnionAcrossDistinctStores(t *testing.T) {
 	}
 }
 
+func TestLastRunNewestClosedAcrossLegs(t *testing.T) {
+	now := time.Unix(100, 0).UTC()
+	for _, newest := range []string{"orders", "graph"} {
+		t.Run(newest, func(t *testing.T) {
+			leg := func(name string) beads.Store {
+				created := now
+				if name != newest {
+					created = now.Add(-time.Second)
+				}
+				return beads.NewMemStoreFrom(3, []beads.Bead{
+					{ID: name + "-old", CreatedAt: now.Add(-time.Hour), Status: "open", Labels: []string{"order-run:rig/digest"}},
+					{ID: name + "-last", CreatedAt: created, Status: "closed", Ephemeral: name == "graph", Labels: []string{"order-run:rig/digest"}},
+					{ID: name + "-other", CreatedAt: now.Add(time.Hour), Status: "open", Labels: []string{"order-run:digest", "order:rig/digest"}},
+				}, nil)
+			}
+			store := NewStoreWithGraph(beads.OrdersStore{Store: leg("orders")}, beads.GraphStore{Store: leg("graph")})
+			if got, err := store.LastRun("rig/digest"); err != nil || !got.Equal(now) {
+				t.Fatalf("LastRun = %v, %v, want %v from %s", got, err, now, newest)
+			}
+		})
+	}
+}
+
 // TestMixedLegStoresDedupsSharedStore proves the single-store city (both legs
 // wrapping ONE underlying store) reads that store exactly once — the union does
 // not double-read, so the verdict stays byte-identical to the pre-split behavior.

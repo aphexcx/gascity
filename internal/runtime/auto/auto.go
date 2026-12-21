@@ -31,6 +31,7 @@ var (
 	_ runtime.IdleSnapshotProvider          = (*Provider)(nil)
 	_ runtime.InterruptBoundaryWaitProvider = (*Provider)(nil)
 	_ runtime.InterruptedTurnResetProvider  = (*Provider)(nil)
+	_ runtime.InputClearProvider            = (*Provider)(nil)
 	_ runtime.TransportCapabilityProvider   = (*Provider)(nil)
 	_ runtime.RelaunchProvider              = (*Provider)(nil)
 	_ runtime.LivenessObserver              = (*Provider)(nil)
@@ -261,6 +262,15 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 	return p.route(name).ProcessAlive(name, processNames)
 }
 
+// SessionPaneIdentity delegates to the routed backend when it exposes a
+// cached pane fingerprint (for example tmux.Provider).
+func (p *Provider) SessionPaneIdentity(name string) (string, bool) {
+	if idProv, ok := p.route(name).(interface{ SessionPaneIdentity(string) (string, bool) }); ok {
+		return idProv.SessionPaneIdentity(name)
+	}
+	return "", false
+}
+
 // ObserveLiveness delegates to the routed backend through runtime.ObserveLiveness
 // so the backend's native LivenessObserver fast-path is preserved — e.g. herdr's
 // agent-status liveness. Without this, wrapping a LivenessObserver backend in an
@@ -393,6 +403,15 @@ func (p *Provider) NudgeDelivered(name string, content []runtime.ContentBlock) (
 func (p *Provider) ResetInterruptedTurn(ctx context.Context, name string) error {
 	if rp, ok := p.route(name).(runtime.InterruptedTurnResetProvider); ok {
 		return rp.ResetInterruptedTurn(ctx, name)
+	}
+	return runtime.ErrInteractionUnsupported
+}
+
+// ClearInput delegates to the routed backend when it can empty a session's
+// input box and confirm it is empty.
+func (p *Provider) ClearInput(ctx context.Context, name string, restoreWindow time.Duration) error {
+	if cp, ok := p.route(name).(runtime.InputClearProvider); ok {
+		return cp.ClearInput(ctx, name, restoreWindow)
 	}
 	return runtime.ErrInteractionUnsupported
 }

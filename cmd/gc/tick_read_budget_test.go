@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"testing"
 	"time"
@@ -144,7 +145,7 @@ func TestSteadyTickStoreRoundTripBudget(t *testing.T) {
 			},
 			convergence: func(t *testing.T) int {
 				store, cr := budgetOrphanRuntime(t)
-				cr.runDetachedOrphanBackstop(backstopReasonCadence)
+				cr.runDetachedOrphanBackstop(context.Background(), backstopReasonCadence)
 				return store.roundTrips
 			},
 		},

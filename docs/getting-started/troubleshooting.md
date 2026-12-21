@@ -217,8 +217,8 @@ check.
 
 | Tool | Min version | macOS | Linux |
 |------|-------------|-------|-------|
-| dolt | 2.1.0 or newer | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) |
-| bd | 1.0.4 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
+| dolt | 2.1.0 or newer; 2.6.0 or newer with bd 1.4 | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) |
+| bd | 1.3.0 minimum, below 1.5.0 | [releases](https://github.com/gastownhall/beads/releases) | [releases](https://github.com/gastownhall/beads/releases) |
 | flock | -- | `brew install flock` | `apt install util-linux` |
 
 ### Optional for GitHub gates
@@ -249,11 +249,11 @@ durable versioned storage and is recommended for real work.
 
 ## Dolt Version Too Old
 
-Gas City requires a final Dolt 2.1.0 or newer. Older and pre-release builds
-are below the managed bd/Dolt compatibility floor; releases before 1.86.2 can
-also miss the upstream GC/writer deadlock fix in dolthub/dolt commit
-`ccf7bde206`, which can hang `dolt_backup sync` under heavy write load. Check
-your version:
+Gas City requires a final Dolt 2.1.0 or newer, or 2.6.0 or newer with bd 1.4.
+Older and pre-release builds are below the managed bd/Dolt compatibility
+floor; releases before 1.86.2 can also miss the upstream GC/writer deadlock
+fix in dolthub/dolt commit `ccf7bde206`, which can hang `dolt_backup sync`
+under heavy write load. Check your version:
 
 ```bash
 dolt version
@@ -264,18 +264,19 @@ Upgrade via Homebrew (`brew upgrade dolt`) or download a newer release from
 
 ## `bd` Version Too Old
 
-Gas City requires `bd` 1.0.4 or newer. The bd-backed store relies on
-ephemeral-bead support used by order tracking, including `bd create
---ephemeral` and `bd query ephemeral=true`, so older binaries can fail
-order tracking and the cleanup of those ephemeral beads. Check your
-version:
+Gas City requires `bd` 1.3.0 or newer and below 1.5.0. `gc init` and
+`gc start` refuse a bd outside that range, and `gc doctor` reports it as the
+`bd-version-range` error. Check your version:
 
 ```bash
 bd version
 ```
 
-Upgrade via Homebrew (`brew upgrade beads`) or download a newer release from
-[gastownhall/beads/releases](https://github.com/gastownhall/beads/releases).
+For the tested bd, download `bd` for your platform from the
+[v1.3.2 release assets](https://github.com/gastownhall/beads/releases/tag/v1.3.2).
+`brew upgrade beads` installs bd 1.4 once beads ships it, and moving a city to
+bd 1.4 is a one-way store migration: follow
+[Beads 1.4](/getting-started/installation#beads-14) instead.
 
 ## Native Store Falls Back Because Hooks Are Installed
 
@@ -715,9 +716,20 @@ environment, so set these at orchestrator start to customize routing:
 - `GC_ESCALATE_SEND_TIMEOUT_SECS` — wall-clock bound on one escalation
   send (default: 30). The wake can outlive the send it follows, and
   escalations run inline in maintenance orders, so the bound keeps a slow
-  wake from stalling the run that raised the alarm. The mail is written
-  before the wake blocks, so a tripped bound costs the wake, not the
-  message, and the script still exits 0.
+  wake from stalling the run that raised the alarm. `gc mail send` prints
+  `Sent message` once the mail is written, before the wake. A bound that
+  trips after that line costs at most the wake, never the message, and the
+  script still exits 0. A bound that trips before it means the mail may not
+  exist, for any recipient: the script exits non-zero and the next run
+  sends again.
+- `GC_ESCALATE_REMINDER_SECONDS` — how long an unchanged incident stays
+  quiet before it is mailed again (default: 86400, one day). See
+  [Why a maintenance alert did not repeat](#why-a-maintenance-alert-did-not-repeat).
+- `GC_ESCALATE_INCIDENT_DIR` — where incident state is kept (default:
+  `<city>/.gc/incidents`).
+- `GC_ESCALATE_NOW_EPOCH` — test-only: pins the script's clock. Leave it
+  unset; a fixed clock never reaches the reminder interval, so an unchanged
+  incident is never mailed again.
 - `GC_MAINTENANCE_DONE_TARGET` — session target to nudge with
   `MAINTENANCE_DONE:`/warn summaries when a maintenance run completes
   (default: unset, no completion nudge). Deployments that relied on the
@@ -746,6 +758,51 @@ host is down for scheduled maintenance), set
 restart the city with `gc restart`. That bumps the escalation threshold
 from 3 to 99, which at the current 15-minute tick rate is ~24 hours of
 silence.
+
+### Why a maintenance alert did not repeat
+
+A maintenance order that keeps finding the same problem would otherwise mail
+it on every run: 48 times a day for the 30-minute `reaper` order. So two
+orders raise their failures as **incidents**: an alert that is unchanged since
+it was last mailed stays quiet for `GC_ESCALATE_REMINDER_SECONDS` (default:
+one day). A change in what failed mails at once, and a clean run resolves the
+incident, so the next failure mails at once too.
+
+| Order | Incident key | Mails again sooner when |
+| --- | --- | --- |
+| `mol-dog-backup` | `dolt-backup:required-sync` | the failing databases or their diagnostics change |
+| `reaper` | `reaper:anomalies` | the anomalies change; a stale backup that only grows older does not count |
+
+A quiet run says so in its output:
+
+```
+escalate: incident reaper:anomalies unchanged since 2026-10-08T09:00:00Z; next reminder after 2026-10-09T09:00:00Z
+```
+
+The backup order's missing-`flock` and offsite-publication alerts are not
+incidents and still mail on every run.
+
+Deduplication is best-effort. When the incident state cannot be read or
+written, the alert is mailed anyway, and a send that fails is not recorded,
+so the next run sends it again. To make the next run mail an incident at
+once, delete its state file. From the city directory:
+
+```bash
+# Forget one incident...
+rm -f "$(grep -l '^key=reaper:anomalies$' .gc/incidents/*.state)"
+# ...or all of them.
+rm -f .gc/incidents/*.state
+```
+
+A pack that overrides `escalate.sh` receives `--incident-key KEY
+--fingerprint F` on an alert and `--resolve-incident KEY` on a clean run. The
+override must accept or ignore those flags and must send nothing for
+`--resolve-incident`. An override written before incident keys, which rejects
+the flags as a usage error (exit 2, or an error that names the flag), still
+alerts: the order sends the alert again without the flags, so it is mailed on
+every run instead of deduplicated. The order's output then names the override
+as one that predates incident keys; run the order by hand to see it, for
+example `gc order run reaper`.
 
 ## WSL (Windows Subsystem for Linux)
 

@@ -126,7 +126,7 @@ func TestWirePublishReceiptDecodesSnakeCase(t *testing.T) {
 	if got, want := receipt.MessageID, "1700000000.000100"; got != want {
 		t.Errorf("MessageID = %q, want %q (json tag missing — silent drop)", got, want)
 	}
-	if !receipt.Delivered {
+	if !receipt.Accepted() {
 		t.Errorf("Delivered = false, want true")
 	}
 	if got, want := receipt.FailureKind, PublishFailureRateLimited; got != want {
@@ -158,7 +158,7 @@ func TestPublishReceiptStaysPascalCaseOnAPISurface(t *testing.T) {
 			ConversationID: "C1",
 			Kind:           ConversationRoom,
 		},
-		Delivered:   true,
+		Delivered:   new(true),
 		FailureKind: PublishFailureRateLimited,
 		RetryAfter:  5 * time.Second,
 		Metadata:    map[string]string{"k": "v"},
@@ -176,6 +176,58 @@ func TestPublishReceiptStaysPascalCaseOnAPISurface(t *testing.T) {
 	for _, want := range mustContain {
 		if !bytes.Contains(body, []byte(want)) {
 			t.Errorf("PublishReceipt JSON missing %q (Huma API surface contract drift)\nfull body: %s", want, body)
+		}
+	}
+}
+
+// Regression for ga-1up872: the inbound/outbound API results declare their
+// optional records (and receipt metadata) as non-nullable objects, so an
+// absent one must be omitted from the wire, never sent as null. The existing
+// PascalCase keys are a published contract (contrib bridges read
+// TargetSessionID) and must not change.
+func TestInboundOutboundResultsOmitAbsentRecords(t *testing.T) {
+	cases := []struct {
+		name     string
+		value    any
+		absent   []string
+		keepKeys []string
+	}{
+		{
+			name:     "inbound",
+			value:    InboundResult{TargetSessionID: "gc-1"},
+			absent:   []string{`"Binding"`, `"GroupRoute"`, `"TranscriptEntry"`},
+			keepKeys: []string{`"Message":`, `"TargetSessionID":"gc-1"`, `"TargetAgentName":`},
+		},
+		{
+			name:     "outbound",
+			value:    OutboundResult{Receipt: PublishReceipt{MessageID: "m-1"}},
+			absent:   []string{`"DeliveryContext"`, `"TranscriptEntry"`, `"Metadata"`},
+			keepKeys: []string{`"Receipt":`, `"MessageID":"m-1"`, `"Delivered":`},
+		},
+		{
+			name: "records without metadata",
+			value: OutboundResult{
+				DeliveryContext: &DeliveryContextRecord{ID: "dc-1"},
+				TranscriptEntry: &ConversationTranscriptRecord{ID: "tr-1"},
+			},
+			absent:   []string{`"Metadata"`},
+			keepKeys: []string{`"DeliveryContext":{"ID":"dc-1"`, `"TranscriptEntry":{"ID":"tr-1"`},
+		},
+	}
+	for _, tc := range cases {
+		body, err := json.Marshal(tc.value)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", tc.name, err)
+		}
+		for _, key := range tc.absent {
+			if bytes.Contains(body, []byte(key)) {
+				t.Errorf("%s: absent %s must be omitted: %s", tc.name, key, body)
+			}
+		}
+		for _, key := range tc.keepKeys {
+			if !bytes.Contains(body, []byte(key)) {
+				t.Errorf("%s: wire lost %s: %s", tc.name, key, body)
+			}
 		}
 	}
 }

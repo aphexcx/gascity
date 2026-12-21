@@ -1021,7 +1021,8 @@ func doSessionListFallback(cityPath, stateFilter, templateFilter string, jsonOut
 		fmt.Fprintln(stderr, message) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	catalog, err := workerSessionCatalogWithConfig("", sessStore, sp, providerCtx.cfg)
+	livenessSP := newControllerRuntimeLivenessProvider(cityPath, sp)
+	catalog, err := workerSessionCatalogWithConfig("", sessStore, livenessSP, providerCtx.cfg)
 	if err != nil {
 		if jsonOutput {
 			return writeJSONError(stdout, stderr, "session_catalog_failed", fmt.Sprintf("gc session list: %v", err), 1)
@@ -1072,10 +1073,10 @@ func doSessionListFallback(cityPath, stateFilter, templateFilter string, jsonOut
 	// semantics. Going through workerSessionTargetAttachedWithConfig here
 	// triggered 2-3 extra bd show subprocess lookups per session.
 	attachedSet := buildAttachmentCache(sessions, func(info session.Info) (bool, error) {
-		if info.State == session.StateActive || sp == nil {
+		if info.State == session.StateActive || livenessSP == nil {
 			return info.Attached, nil
 		}
-		return sessionAttachedForWakeReason(sp, info.SessionName), nil
+		return sessionAttachedForWakeReason(livenessSP, info.SessionName), nil
 	})
 
 	if len(sessions) == 0 {
@@ -1085,7 +1086,7 @@ func doSessionListFallback(cityPath, stateFilter, templateFilter string, jsonOut
 
 	// Wrap sp with an attachment cache to avoid redundant IsAttached calls
 	// in wakeReasonsInfo.
-	cachedSP := &attachmentCachingProvider{Provider: sp, cache: attachedSet}
+	cachedSP := &attachmentCachingProvider{Provider: livenessSP, cache: attachedSet}
 
 	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "ID\tTEMPLATE\tSTATE\tREASON\tTARGET\tTITLE\tWORKDIR\tAGE\tLAST ACTIVE\tLAST NUDGE") //nolint:errcheck // best-effort stdout

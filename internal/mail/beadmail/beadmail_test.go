@@ -1,7 +1,9 @@
 package beadmail
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -1703,7 +1705,7 @@ func TestReplyAgainstBdStoreValidatesTitle(t *testing.T) {
 			return []byte(`[{"id":"bd-Hello","title":"Hello","status":"open","issue_type":"message","assignee":"bob","from":"alice","created_at":"2026-04-24T00:00:00Z","labels":["thread:t1"]}]`), nil
 		case "update":
 			return []byte(`{}`), nil
-		case "list":
+		case "list", "query":
 			return []byte(`[]`), nil
 		}
 		return nil, errors.New("unexpected bd subcommand: " + args[0])
@@ -3099,6 +3101,301 @@ func TestSendDedupedSuppressesAcrossRoutesToOneMailbox(t *testing.T) {
 	}
 	if got := len(inbox); got != 1 {
 		t.Fatalf("inbox has %d messages; want 1 across both routes", got)
+	}
+}
+
+func TestSendDedupedSuppressesAcrossRoutesWhenSessionInProgress(t *testing.T) {
+	store := beads.NewMemStore()
+	p := New(store)
+
+	sessionBead, err := store.Create(beads.Bead{
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"alias":        "sky",
+			"session_name": "runtime-sky",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+	inProgress := "in_progress"
+	if err := store.Update(sessionBead.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatalf("Update(in_progress): %v", err)
+	}
+
+	const key = "dedup-in-progress:sky"
+	first, suppressed, err := p.SendDeduped("controller", sessionBead.ID, "notice", "body", key)
+	if err != nil {
+		t.Fatalf("SendDeduped to session id: %v", err)
+	}
+	if suppressed {
+		t.Fatal("first send suppressed; want sent")
+	}
+
+	second, suppressed, err := p.SendDeduped("controller", "sky", "notice", "body", key)
+	if err != nil {
+		t.Fatalf("SendDeduped to alias: %v", err)
+	}
+	if !suppressed {
+		t.Fatalf("send to alias sky not suppressed for in_progress session %s; created duplicate %s alongside %s", sessionBead.ID, second.ID, first.ID)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("suppressed send returned %q; want %q", second.ID, first.ID)
+	}
+
+	inbox, err := p.Inbox("sky")
+	if err != nil {
+		t.Fatalf("Inbox(sky): %v", err)
+	}
+	if got := len(inbox); got != 1 {
+		t.Fatalf("inbox has %d messages; want 1", got)
+	}
+}
+
+func TestSendDedupedSuppressesAcrossRoutesOnBdStoreIDCollision(t *testing.T) {
+	durable := []beads.Bead{{
+		ID:       "bd-col-mail",
+		Title:    "unrelated durable task",
+		Status:   "open",
+		Type:     "task",
+		Metadata: map[string]string{},
+	}}
+	ephemeral := []beads.Bead{{
+		ID:        "bd-col-mail",
+		Title:     "ephemeral session",
+		Status:    "open",
+		Type:      session.BeadType,
+		Ephemeral: true,
+		Labels:    []string{session.LabelSession},
+		Metadata: map[string]string{
+			"alias": "rig/sky",
+		},
+	}}
+	nextMsg := 0
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		if len(args) == 0 {
+			return nil, errors.New("empty bd args")
+		}
+		switch args[0] {
+		case "create":
+			nextMsg++
+			msg := beads.Bead{
+				ID:       fmt.Sprintf("bd-msg-%d", nextMsg),
+				Title:    "notice",
+				Status:   "open",
+				Type:     "message",
+				Metadata: map[string]string{},
+			}
+			for i := 1; i < len(args); i++ {
+				a := args[i]
+				switch {
+				case a == "--assignee" && i+1 < len(args):
+					i++
+					msg.Assignee = args[i]
+				case strings.HasPrefix(a, "--assignee="):
+					msg.Assignee = strings.TrimPrefix(a, "--assignee=")
+				case a == "--from" && i+1 < len(args):
+					i++
+					msg.From = args[i]
+				case a == "--type" && i+1 < len(args):
+					i++
+					msg.Type = args[i]
+				case strings.HasPrefix(a, "--type="):
+					msg.Type = strings.TrimPrefix(a, "--type=")
+				case a == "--metadata" && i+1 < len(args):
+					i++
+					_ = json.Unmarshal([]byte(args[i]), &msg.Metadata)
+				case strings.HasPrefix(a, "--metadata="):
+					_ = json.Unmarshal([]byte(strings.TrimPrefix(a, "--metadata=")), &msg.Metadata)
+				case a == "--ephemeral":
+					msg.Ephemeral = true
+				}
+			}
+			if msg.Ephemeral {
+				ephemeral = append(ephemeral, msg)
+			} else {
+				durable = append(durable, msg)
+			}
+			return json.Marshal(msg)
+		case "show":
+			want := map[string]bool{}
+			for _, a := range args[1:] {
+				if !strings.HasPrefix(a, "-") {
+					want[a] = true
+				}
+			}
+			var out []beads.Bead
+			for _, b := range durable {
+				if want[b.ID] {
+					out = append(out, b)
+				}
+			}
+			if len(out) == 0 {
+				return nil, errors.New("no issues found matching the provided IDs")
+			}
+			return json.Marshal(out)
+		case "list":
+			var typeFilter, labelFilter, statusFilter string
+			includeAll := false
+			metaFilter := map[string]string{}
+			var ids []string
+			for i := 1; i < len(args); i++ {
+				a := args[i]
+				switch {
+				case a == "--id" && i+1 < len(args):
+					i++
+					ids = strings.Split(args[i], ",")
+				case a == "--all":
+					includeAll = true
+				case strings.HasPrefix(a, "--type="):
+					typeFilter = strings.TrimPrefix(a, "--type=")
+				case strings.HasPrefix(a, "--label="):
+					labelFilter = strings.TrimPrefix(a, "--label=")
+				case strings.HasPrefix(a, "--status="):
+					statusFilter = strings.TrimPrefix(a, "--status=")
+				case a == "--metadata-field" && i+1 < len(args):
+					i++
+					if k, v, ok := strings.Cut(args[i], "="); ok {
+						metaFilter[k] = v
+					}
+				}
+			}
+			out := make([]beads.Bead, 0)
+			rows := durable
+			if slices.Contains(args, "--include-infra") {
+				// bd prefers matching wisps over durable rows with the same ID.
+				rows = slices.Concat(ephemeral, durable)
+			}
+			seen := make(map[string]bool)
+			for _, b := range rows {
+				if seen[b.ID] || (len(ids) > 0 && !slices.Contains(ids, b.ID)) {
+					continue
+				}
+				if !includeAll && statusFilter == "" && b.Status == "closed" {
+					continue
+				}
+				if statusFilter != "" && b.Status != statusFilter {
+					continue
+				}
+				if typeFilter != "" && b.Type != typeFilter {
+					continue
+				}
+				if labelFilter != "" && !slices.Contains(b.Labels, labelFilter) {
+					continue
+				}
+				ok := true
+				for k, v := range metaFilter {
+					if b.Metadata[k] != v {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					out = append(out, b)
+					seen[b.ID] = true
+				}
+			}
+			return json.Marshal(out)
+		case "query":
+			var expr string
+			includeAll := false
+			for i := 1; i < len(args); i++ {
+				switch args[i] {
+				case "--json":
+				case "--all":
+					includeAll = true
+				case "--limit":
+					i++
+				default:
+					if expr == "" {
+						expr = args[i]
+					}
+				}
+			}
+			out := make([]beads.Bead, 0)
+			for _, b := range ephemeral {
+				if !includeAll && b.Status == "closed" && !strings.Contains(expr, "status=closed") {
+					continue
+				}
+				matched := true
+				for _, rawClause := range strings.Split(expr, " AND ") {
+					clause := strings.TrimSpace(rawClause)
+					if strings.HasPrefix(clause, "(") && strings.HasSuffix(clause, ")") {
+						inner := strings.TrimSpace(clause[1 : len(clause)-1])
+						anyOK := false
+						for _, branch := range strings.Split(inner, " OR ") {
+							k, v, ok := strings.Cut(strings.TrimSpace(branch), "=")
+							if ok && k == "id" && b.ID == v {
+								anyOK = true
+								break
+							}
+						}
+						if !anyOK {
+							matched = false
+							break
+						}
+						continue
+					}
+					k, v, ok := strings.Cut(clause, "=")
+					if !ok {
+						continue
+					}
+					switch k {
+					case "id":
+						if b.ID != v {
+							matched = false
+						}
+					case "type":
+						if b.Type != v {
+							matched = false
+						}
+					case "status":
+						if b.Status != v {
+							matched = false
+						}
+					case "label":
+						if !slices.Contains(b.Labels, v) {
+							matched = false
+						}
+					}
+				}
+				if matched {
+					out = append(out, b)
+				}
+			}
+			return json.Marshal(out)
+		case "update":
+			return []byte(`{}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected bd command: %v", args)
+		}
+	}
+
+	store := beads.NewBdStore(t.TempDir(), runner)
+	p := New(store)
+
+	const key = "dedup-bd-collision:sky"
+	first, suppressed, err := p.SendDeduped("controller", "bd-col-mail", "notice", "body", key)
+	if err != nil {
+		t.Fatalf("SendDeduped to session id: %v", err)
+	}
+	if suppressed {
+		t.Fatal("first send suppressed; want sent")
+	}
+
+	second, suppressed, err := p.SendDeduped("controller", "rig/sky", "notice", "body", key)
+	if err != nil {
+		t.Fatalf("SendDeduped to alias rig/sky: %v", err)
+	}
+	if !suppressed {
+		t.Fatalf("second SendDeduped to alias rig/sky not suppressed; created duplicate %s alongside %s", second.ID, first.ID)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("suppressed send returned %q, want %q", second.ID, first.ID)
+	}
+	if nextMsg != 1 {
+		t.Fatalf("created %d message beads, want 1", nextMsg)
 	}
 }
 

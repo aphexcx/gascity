@@ -8,7 +8,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
@@ -21,7 +23,9 @@ import (
 // regression test required across T1-T5: when [dispatch] confirm is absent,
 // existing verbs must emit the exact same stdout/stderr bytes and exit codes
 // as the base build, write no dispatch metadata keys, emit no new event types,
-// and create no files under .gc/dispatch.
+// and create no files under .gc/dispatch. The one exception is independent of
+// the switch: a slung ticket the ready query leaves out ends with its NOT
+// CLAIMABLE line and exit 4 instead of a bare "Slung".
 //
 // On the unchanged origin/integration base this test passes by construction;
 // each stacked build (T1-T5) runs it unchanged and grows it as new verbs are
@@ -499,6 +503,129 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("sling blocked assigned asleep held and json switch off", func(t *testing.T) {
+		cityDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runner := newFakeRunner()
+		sp := runtime.NewFake()
+		a := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "switch-off-city"},
+			Agents:    []config.Agent{a},
+		}
+		rec := events.NewFake()
+		asleepSess := makeDispatchSessionBead("sess-off", "worker", "asleep", map[string]string{
+			"sleep_reason": "drained",
+		})
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{
+				ID:     "t-201",
+				Title:  "blocked task",
+				Type:   "task",
+				Status: "open",
+				Dependencies: []beads.Dep{
+					{IssueID: "t-201", DependsOnID: "t-blk", Type: "blocks"},
+				},
+			},
+			{ID: "t-blk", Title: "open blocker", Type: "task", Status: "open"},
+			{ID: "t-202", Title: "assigned task", Type: "task", Status: "open", Assignee: "mayor"},
+			asleepSess,
+		}, []beads.Dep{{IssueID: "t-201", DependsOnID: "t-blk", Type: "blocks"}})
+		deps, stdout, stderr := testDeps(cfg, sp, runner.run)
+		deps.CityPath = cityDir
+		deps.Events = rec
+		deps.Store = store
+
+		// The NOT CLAIMABLE line and its exit code do not depend on the
+		// [dispatch] confirm switch: a blocked ticket is routed and named,
+		// never left at a bare "Slung". The switch-off contract below (no
+		// claim field, no wake request, no dispatch stamp) still holds.
+		code := doSling(testOpts(a, "t-201"), deps, store, stdout, stderr)
+		if code != slingExitNotClaimable {
+			t.Fatalf("switch-off blocked doSling exit = %d, want %d; stderr=%q", code, slingExitNotClaimable, stderr.String())
+		}
+		if got, want := stdout.String(), "Auto-convoy gc-1\nSlung t-201 → worker\nNOT CLAIMABLE: t-201 is blocked by t-blk (open task)\n"; got != want {
+			t.Fatalf("switch-off blocked doSling stdout = %q, want %q", got, want)
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		var jsonOut bytes.Buffer
+		code = doSlingBatchWithJSON(testOpts(a, "t-202"), deps, store, true, stdout, &jsonOut, stderr)
+		if code != 0 {
+			t.Fatalf("switch-off json doSlingBatchWithJSON exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if strings.Contains(jsonOut.String(), `"claim"`) {
+			t.Fatalf("switch-off json output gained claim field: %s", jsonOut.String())
+		}
+		sessAfter, err := store.Get("sess-off")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sessAfter.Metadata["wake_request"] != "" {
+			t.Fatalf("switch-off sling wrote wake_request=%q", sessAfter.Metadata["wake_request"])
+		}
+		assertNoDispatchArtifacts(t, cityDir, store, rec)
+	})
+
+	t.Run("bd reopen of routed ticket switch off", func(t *testing.T) {
+		disableManagedDoltRecoveryForTest(t)
+		cityDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(cityDir, ".beads"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		setCwd(t, cityDir)
+		if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeBuiltinImportsFixture(t, cityDir, "core", "bd")
+		binDir := t.TempDir()
+		stubBd := filepath.Join(binDir, "bd")
+		script := `#!/bin/sh
+if [ "$1" = "show" ]; then
+  case "$*" in
+    *t-routed*)
+      echo '[{"id":"t-routed","title":"routed","status":"open","issue_type":"task","metadata":{"gc.routed_to":"rig/worker-a"}}]'
+      exit 0
+      ;;
+  esac
+  exit 1
+fi
+echo "bd:$*"
+`
+		if err := os.WriteFile(stubBd, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GC_CITY", cityDir)
+		t.Setenv("GC_CITY_PATH", cityDir)
+		t.Setenv("GC_WORK_RECORD_ENFORCE", "")
+
+		origCityFlag := cityFlag
+		origRigFlag := rigFlag
+		cityFlag = cityDir
+		rigFlag = ""
+		t.Cleanup(func() {
+			cityFlag = origCityFlag
+			rigFlag = origRigFlag
+		})
+
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"reopen", "t-routed"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("doBd(reopen t-routed) exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if got, want := stdout.String(), "bd:reopen t-routed\n"; got != want {
+			t.Fatalf("doBd(reopen t-routed) stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("doBd(reopen t-routed) stderr = %q, want empty", stderr.String())
+		}
+		assertNoDispatchArtifacts(t, cityDir, nil, nil)
+	})
 }
 
 type dispatchDoctorCountingStore struct {
@@ -549,6 +676,305 @@ func TestDispatchCommandRegisteredAndTickRespectsSwitch(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(cityDir, ".gc", "dispatch")); !os.IsNotExist(err) {
 			t.Fatalf(".gc/dispatch should not exist when [dispatch] confirm is absent (stat err=%v)", err)
+		}
+	})
+}
+
+// TestDispatchStatusKeyOffPreservesBaseOutput pins gc dispatch status output
+// when [dispatch] confirm is absent or off so it matches integration ac83852e
+// byte-for-byte, while confirming the T2 dispatch_explain reporting runs only
+// behind [dispatch] confirm = "on".
+func TestDispatchStatusKeyOffPreservesBaseOutput(t *testing.T) {
+	now := time.Date(2026, 12, 9, 4, 20, 30, 0, time.UTC)
+	dispatched180 := now.Add(-180 * time.Second).UTC().Format(time.RFC3339)
+	deferUntil := now.Add(time.Hour).UTC()
+	deferUntilStr := deferUntil.Format(time.RFC3339)
+
+	agents := []config.Agent{
+		{Name: "worker-a", Dir: "rig", MaxActiveSessions: intPtr(1)},
+		{Name: "worker-b", Dir: "rig", MaxActiveSessions: intPtr(1)},
+		{Name: "worker-c", Dir: "rig", MaxActiveSessions: intPtr(1)},
+		{Name: "worker-susp", Dir: "rig", MaxActiveSessions: intPtr(1)},
+		{Name: "worker-quar", Dir: "rig", MaxActiveSessions: intPtr(1)},
+		{Name: "worker-wh-bool", Dir: "rig", MaxActiveSessions: intPtr(1)},
+		{Name: "worker-wh-str", Dir: "rig", MaxActiveSessions: intPtr(1)},
+	}
+
+	seedStore := func() beads.Store {
+		return beads.NewMemStoreFrom(0, []beads.Bead{
+			{
+				ID:     "t-01",
+				Title:  "dependency blocked work",
+				Type:   "task",
+				Status: "open",
+				Dependencies: []beads.Dep{
+					{IssueID: "t-01", DependsOnID: "t-open-dep", Type: "blocks"},
+				},
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-c",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			},
+			{
+				ID:     "t-open-dep",
+				Title:  "open blocker",
+				Type:   "task",
+				Status: "open",
+			},
+			{
+				ID:     "t-02",
+				Title:  "hold-labeled open work",
+				Type:   "task",
+				Status: "open",
+				Labels: []string{beadmeta.HoldExternalLabel},
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-c",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			},
+			{
+				ID:         "t-03",
+				Title:      "deferred open work",
+				Type:       "task",
+				Status:     "open",
+				DeferUntil: &deferUntil,
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-c",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			},
+			{
+				ID:     "t-04",
+				Title:  "budget-deferred open work",
+				Type:   "task",
+				Status: "open",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey:            "rig/worker-c",
+					dispatchAtMetadataKey:                   dispatched180,
+					beadmeta.BudgetDeferredUntilMetadataKey: deferUntilStr,
+				},
+			},
+			{
+				ID:       "t-05",
+				Title:    "in-progress assigned to missing holder with unrelated trigger session",
+				Type:     "task",
+				Status:   "in_progress",
+				Assignee: "sess-missing",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-a",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			},
+			{
+				ID:       "t-06",
+				Title:    "in-progress held by live named session without claim stamp",
+				Type:     "task",
+				Status:   "in_progress",
+				Assignee: "sess-named",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey:  "rig/worker-b",
+					beadmeta.SessionIDMetadataKey: "sess-named",
+					dispatchAtMetadataKey:         dispatched180,
+				},
+			},
+			{
+				ID:     "t-07",
+				Title:  "work routed to suspended session",
+				Type:   "task",
+				Status: "open",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-susp",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			},
+			{
+				ID:     "t-08",
+				Title:  "work routed to quarantined session",
+				Type:   "task",
+				Status: "open",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-quar",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			},
+			{
+				ID:     "t-09",
+				Title:  "work routed to wait_hold=true session",
+				Type:   "task",
+				Status: "open",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-wh-bool",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			},
+			{
+				ID:     "t-10",
+				Title:  "work routed to non-bool wait_hold session",
+				Type:   "task",
+				Status: "open",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-wh-str",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			},
+			makeDispatchSessionBead("sess-other", "rig/worker-a", "active", map[string]string{
+				"gc.trigger_bead_id": "t-05",
+			}),
+			makeDispatchSessionBead("sess-named", "rig/worker-b", "active", nil),
+			makeDispatchSessionBead("sess-c", "rig/worker-c", "asleep", map[string]string{
+				"sleep_reason": "drained",
+			}),
+			makeDispatchSessionBead("sess-susp", "rig/worker-susp", "suspended", nil),
+			makeDispatchSessionBead("sess-quar", "rig/worker-quar", "quarantined", nil),
+			makeDispatchSessionBead("sess-wh-bool", "rig/worker-wh-bool", "asleep", map[string]string{
+				"wait_hold": "true",
+			}),
+			makeDispatchSessionBead("sess-wh-str", "rig/worker-wh-str", "asleep", map[string]string{
+				"wait_hold": "await-human",
+			}),
+		}, nil)
+	}
+
+	wantKeyOff := strings.Join([]string{
+		"the check is not running (health file missing)",
+		"not slung: t-01 is blocked by t-open-dep (open)",
+		"not claimed after 180 s: t-02 (sess-c is asleep; no wake requested)",
+		"not claimed after 180 s: t-03 (sess-c is asleep; no wake requested)",
+		"not claimed after 180 s: t-04 (sess-c is asleep; no wake requested)",
+		"holder_gone: t-05 in progress under sess-missing (not live) after 180 s",
+		"not claimed after 180 s: t-07 (sess-susp is asleep; no wake requested)",
+		"not claimed after 180 s: t-08 (sess-quar is asleep; no wake requested)",
+		"queued: t-09 on rig/worker-wh-bool (sess-wh-bool is held)",
+		"not claimed after 180 s: t-10 (sess-wh-str is asleep; no wake requested)",
+	}, "\n") + "\n"
+
+	wantKeyOn := strings.Join([]string{
+		"the check is not running (health file missing)",
+		"not slung: t-01 is blocked by t-open-dep (open)",
+		"not slung: t-02 is under hold label hold:external",
+		"not slung: t-03 is deferred until " + deferUntilStr,
+		"not slung: t-04 is deferred until " + deferUntilStr,
+		"holder_gone: t-06 in progress under sess-named (not live) after 180 s",
+		"queued: t-07 on rig/worker-susp (sess-susp is held (suspended))",
+		"queued: t-08 on rig/worker-quar (sess-quar is held (quarantined))",
+		"queued: t-09 on rig/worker-wh-bool (sess-wh-bool is held (wait-hold))",
+		"queued: t-10 on rig/worker-wh-str (sess-wh-str is held (wait-hold))",
+	}, "\n") + "\n"
+
+	for _, tc := range []struct {
+		name string
+		cfg  *config.City
+		want string
+	}{
+		{
+			name: "confirm_absent",
+			cfg: &config.City{
+				Workspace: config.Workspace{Name: "key-off-city"},
+				Agents:    agents,
+			},
+			want: wantKeyOff,
+		},
+		{
+			name: "confirm_off",
+			cfg: &config.City{
+				Workspace: config.Workspace{Name: "key-off-city"},
+				Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOff},
+				Agents:    agents,
+			},
+			want: wantKeyOff,
+		},
+		{
+			name: "cfg_nil",
+			cfg:  nil,
+			want: wantKeyOff,
+		},
+		{
+			name: "confirm_on",
+			cfg: &config.City{
+				Workspace: config.Workspace{Name: "key-on-city"},
+				Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+				Agents:    agents,
+			},
+			want: wantKeyOn,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			store := seedStore()
+			var stdout, stderr bytes.Buffer
+			code := runDispatchStatus(dispatchScanOptions{
+				CityPath:     cityDir,
+				Cfg:          tc.cfg,
+				Now:          now,
+				CityStore:    store,
+				SessionStore: store,
+				MailStore:    store,
+			}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("runDispatchStatus exit = %d, want 0; stderr=%q", code, stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("runDispatchStatus stderr = %q, want empty", stderr.String())
+			}
+			if got := stdout.String(); got != tc.want {
+				t.Fatalf("runDispatchStatus stdout mismatch:\ngot:\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("explain_blocked_and_deferred_status_gated_by_confirm", func(t *testing.T) {
+		sessC := makeDispatchSessionBead("sess-c", "rig/worker-c", "asleep", map[string]string{
+			"sleep_reason": "drained",
+		})
+		offCfg := &config.City{
+			Workspace: config.Workspace{Name: "key-off-city"},
+			Agents:    agents,
+		}
+		onCfg := &config.City{
+			Workspace: config.Workspace{Name: "key-on-city"},
+			Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+			Agents:    agents,
+		}
+		for _, sc := range []struct {
+			id         string
+			status     string
+			wantOnLine string
+		}{
+			{id: "t-blk-st", status: "blocked", wantOnLine: "not slung: t-blk-st is blocked"},
+			{id: "t-def-st", status: "deferred", wantOnLine: "not slung: t-def-st is deferred"},
+		} {
+			ticket := beads.Bead{
+				ID:     sc.id,
+				Title:  sc.status + " ticket",
+				Type:   "task",
+				Status: sc.status,
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-c",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			}
+			store := beads.NewMemStoreFrom(0, []beads.Bead{ticket, sessC}, nil)
+			offExp := explainDispatch(dispatchExplainInput{
+				Bead:         ticket,
+				Now:          now,
+				Cfg:          offCfg,
+				SessionStore: store,
+				WorkStore:    store,
+			})
+			wantOffLine := fmt.Sprintf("not claimed after 180 s: %s (sess-c is asleep; no wake requested)", sc.id)
+			if offExp.Reason != dispatchReasonLaneAsleep || offExp.Line != wantOffLine {
+				t.Fatalf("key-off explainDispatch(%s) = (%q, %q), want (%q, %q)", sc.id, offExp.Reason, offExp.Line, dispatchReasonLaneAsleep, wantOffLine)
+			}
+			onExp := explainDispatch(dispatchExplainInput{
+				Bead:         ticket,
+				Now:          now,
+				Cfg:          onCfg,
+				SessionStore: store,
+				WorkStore:    store,
+			})
+			if onExp.Reason != dispatchReasonNotReady || onExp.Line != sc.wantOnLine {
+				t.Fatalf("key-on explainDispatch(%s) = (%q, %q), want (%q, %q)", sc.id, onExp.Reason, onExp.Line, dispatchReasonNotReady, sc.wantOnLine)
+			}
 		}
 	})
 }

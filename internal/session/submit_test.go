@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/processgroup/processgrouptest"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -1256,7 +1258,7 @@ func TestSubmitInterruptNowUsesInterruptAndIdleWaitForClaude(t *testing.T) {
 		if call.Method == "WaitForIdle" && call.Name == info.SessionName {
 			sawWaitForIdle = true
 		}
-		if call.Method == "SendKeys" && call.Name == info.SessionName && call.Message == "C-u" {
+		if call.Method == "ClearInput" && call.Name == info.SessionName {
 			sawClear = true
 			clearIdx = i
 		}
@@ -1269,10 +1271,10 @@ func TestSubmitInterruptNowUsesInterruptAndIdleWaitForClaude(t *testing.T) {
 		}
 	}
 	if !sawInterrupt || !sawWaitForIdle || !sawClear || !sawNudge {
-		t.Fatalf("calls = %#v, want interrupt + WaitForIdle + SendKeys(C-u) + nudge", sp.Calls)
+		t.Fatalf("calls = %#v, want interrupt + WaitForIdle + ClearInput + nudge", sp.Calls)
 	}
 	if clearIdx < 0 || nudgeIdx < 0 || clearIdx > nudgeIdx {
-		t.Fatalf("calls = %#v, want SendKeys(C-u) before nudge", sp.Calls)
+		t.Fatalf("calls = %#v, want ClearInput before nudge", sp.Calls)
 	}
 	if sawStop {
 		t.Fatalf("calls = %#v, did not want Stop for claude interrupt_now", sp.Calls)
@@ -2011,5 +2013,237 @@ func TestSubmitDefaultDeferredRestartRequestedKeepsCurrentEpoch(t *testing.T) {
 	}
 	if got := state.Pending[0].ContinuationEpoch; got != "4" {
 		t.Fatalf("ContinuationEpoch = %q, want 4 (plain restart keeps the current epoch)", got)
+	}
+}
+
+// TestSubmitInterruptNowRejectsPendingInteraction pins that interrupt_now does
+// not barrel through a pending permission prompt: its interrupt keystroke
+// would dismiss (reject) the prompt as a side effect and the text would
+// follow. The caller must answer the prompt through Respond first (#2892).
+func TestSubmitInterruptNowRejectsPendingInteraction(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	mgr := NewManagerWithOptions(store, sp)
+
+	info, err := mgr.CreateSession(context.Background(), CreateOptions{Template: "helper", Title: "", Command: "gemini", WorkDir: t.TempDir(), Provider: "gemini", Env: nil, Resume: ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sp.SetPendingInteraction(info.SessionName, &runtime.PendingInteraction{
+		RequestID: "tmux-abc",
+		Kind:      "approval",
+		Prompt:    "Bash: rm -rf build",
+	})
+
+	outcome, err := mgr.Submit(context.Background(), info.ID, "take this now", BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentInterruptNow)
+	if !errors.Is(err, ErrPendingInteraction) {
+		t.Fatalf("Submit(interrupt_now) error = %v, want ErrPendingInteraction", err)
+	}
+	if outcome.Queued {
+		t.Fatal("Submit(interrupt_now) unexpectedly queued")
+	}
+	for _, call := range sp.Calls {
+		if call.Name != info.SessionName {
+			continue
+		}
+		switch call.Method {
+		case "SendKeys", "Interrupt", "Nudge", "NudgeNow", "Stop":
+			t.Fatalf("unexpected %s while a permission prompt is pending", call.Method)
+		}
+	}
+}
+
+// TestPendingInteractionErrorNamesThePrompt pins that the refusal says what
+// is pending, so an API or CLI caller can tell the operator what to answer.
+func TestPendingInteractionErrorNamesThePrompt(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	mgr := NewManagerWithOptions(store, sp)
+
+	info, err := mgr.CreateSession(context.Background(), CreateOptions{Template: "helper", Title: "", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", Env: nil, Resume: ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sp.SetPendingInteraction(info.SessionName, &runtime.PendingInteraction{
+		RequestID: "tmux-abc",
+		Kind:      "approval",
+		Prompt:    "Bash: rm -rf build",
+	})
+
+	_, err = mgr.Send(context.Background(), info.ID, "hello?", "", runtime.Config{})
+	if !errors.Is(err, ErrPendingInteraction) || !errors.Is(err, runtime.ErrPendingInteraction) {
+		t.Fatalf("Send error = %v, want session and runtime ErrPendingInteraction", err)
+	}
+	for _, want := range []string{"tmux-abc", "Bash: rm -rf build"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("Send error = %q, want it to mention %q", err, want)
+		}
+	}
+}
+
+type respondErrorProvider struct {
+	*runtime.Fake
+	err error
+}
+
+func (p *respondErrorProvider) Respond(string, runtime.InteractionResponse) error { return p.err }
+
+// TestRespondReportsUnavailableActionAsMismatch pins that a provider refusing
+// to guess an option (no single menu entry matches the action) surfaces as
+// an interaction mismatch, not an internal error.
+func TestRespondReportsUnavailableActionAsMismatch(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := &respondErrorProvider{Fake: runtime.NewFake(), err: fmt.Errorf("%w: 0 menu options match action \"deny\"", runtime.ErrInteractionActionUnavailable)}
+	mgr := NewManagerWithOptions(store, sp)
+
+	info, err := mgr.CreateSession(context.Background(), CreateOptions{Template: "helper", Title: "", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", Env: nil, Resume: ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	sp.SetPendingInteraction(info.SessionName, &runtime.PendingInteraction{RequestID: "tmux-abc", Kind: "approval"})
+
+	err = mgr.Respond(info.ID, runtime.InteractionResponse{Action: "deny"})
+	if !errors.Is(err, ErrInteractionMismatch) {
+		t.Fatalf("Respond error = %v, want ErrInteractionMismatch", err)
+	}
+}
+
+// sessionSubmitPollerReapLimit is the safety deadline for the starter's
+// background waiter to reap an exited poller. Reaping normally takes
+// microseconds.
+const sessionSubmitPollerReapLimit = 10 * time.Second
+
+// useSessionSubmitPollerStubForTest points ensureSessionSubmitPoller at a
+// shell script with the given body, so the test controls when the "poller"
+// exits.
+func useSessionSubmitPollerStubForTest(t *testing.T, body string) {
+	t.Helper()
+	stub := filepath.Join(t.TempDir(), "submit-poller-stub")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatalf("WriteFile(stub): %v", err)
+	}
+	orig := sessionSubmitPollerExecutable
+	sessionSubmitPollerExecutable = func() (string, error) { return stub, nil }
+	t.Cleanup(func() { sessionSubmitPollerExecutable = orig })
+}
+
+func readSessionSubmitPollerPIDForTest(t *testing.T, pidPath string) int {
+	t.Helper()
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", pidPath, err)
+	}
+	var pid int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); err != nil || pid <= 1 {
+		t.Fatalf("pid file %s holds %q, want a pid", pidPath, data)
+	}
+	return pid
+}
+
+// TestEnsureSessionSubmitPollerReapsPollerThatExitsAfterCallerReturns pins
+// gf-x76j: the session manager runs inside the supervisor (API submit,
+// controller-deferred messages, restart delivery), so a poller it starts and
+// never waits on stays a zombie under the supervisor once it exits.
+func TestEnsureSessionSubmitPollerReapsPollerThatExitsAfterCallerReturns(t *testing.T) {
+	useSessionSubmitPollerStubForTest(t, "exit 0\n")
+	cityPath := t.TempDir()
+
+	if err := ensureSessionSubmitPoller(cityPath, "agent", "s-test"); err != nil {
+		t.Fatalf("ensureSessionSubmitPoller: %v", err)
+	}
+	pid := readSessionSubmitPollerPIDForTest(t, sessionSubmitPollerPIDPath(cityPath, "s-test", "agent"))
+
+	processgrouptest.RequireReaped(t, pid, sessionSubmitPollerReapLimit)
+}
+
+func TestEnsureSessionSubmitPollerReapsPollerKilledAfterPIDWriteFails(t *testing.T) {
+	useSessionSubmitPollerStubForTest(t, "exec sleep 60\n")
+	cityPath := t.TempDir()
+	// A non-empty directory where the pid file belongs makes the atomic
+	// rename fail after the poller has started, so ensureSessionSubmitPoller
+	// kills the poller it can no longer track.
+	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "agent")
+	if err := os.MkdirAll(pidPath, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", pidPath, err)
+	}
+	if err := os.WriteFile(filepath.Join(pidPath, "occupied"), nil, 0o644); err != nil {
+		t.Fatalf("WriteFile(occupied): %v", err)
+	}
+	baseline, err := processgrouptest.ZombieChildren()
+	if err != nil {
+		t.Fatalf("ZombieChildren: %v", err)
+	}
+
+	if err := ensureSessionSubmitPoller(cityPath, "agent", "s-test"); err == nil {
+		t.Fatal("ensureSessionSubmitPoller with an unwritable pid file error = nil, want write error")
+	}
+
+	processgrouptest.RequireNoNewZombieChildren(t, baseline, sessionSubmitPollerReapLimit)
+}
+
+func TestEnsureSessionSubmitPollerLeavesRunningPollerRunning(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "ready")
+	useSessionSubmitPollerStubForTest(t, ": > '"+ready+"'\nexec sleep 60\n")
+	cityPath := t.TempDir()
+
+	if err := ensureSessionSubmitPoller(cityPath, "agent", "s-test"); err != nil {
+		t.Fatalf("ensureSessionSubmitPoller: %v", err)
+	}
+	pid := readSessionSubmitPollerPIDForTest(t, sessionSubmitPollerPIDPath(cityPath, "s-test", "agent"))
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		processgrouptest.RequireReaped(t, pid, sessionSubmitPollerReapLimit)
+	})
+	processgrouptest.WaitForFile(t, ready, sessionSubmitPollerReapLimit)
+
+	processgrouptest.RequireRunning(t, pid)
+}
+
+func TestEnsureSessionSubmitPollerUsesSharedAndPerKeyLocks(t *testing.T) {
+	useSessionSubmitPollerStubForTest(t, "exit 0\n")
+	cityPath := t.TempDir()
+	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "agent")
+	pollersDir := filepath.Dir(pidPath)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	dirLockDone := make(chan error, 1)
+	go func() {
+		dirLockDone <- nudgepoller.WithDirLock(pollersDir, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	spawnDone := make(chan error, 1)
+	go func() {
+		spawnDone <- ensureSessionSubmitPoller(cityPath, "agent", "s-test")
+	}()
+
+	select {
+	case err := <-spawnDone:
+		close(release)
+		<-dirLockDone
+		t.Fatalf("ensureSessionSubmitPoller returned while shared dir lock was held (err=%v)", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-dirLockDone; err != nil {
+		t.Fatalf("WithDirLock: %v", err)
+	}
+	if err := <-spawnDone; err != nil {
+		t.Fatalf("ensureSessionSubmitPoller: %v", err)
+	}
+	pid := readSessionSubmitPollerPIDForTest(t, pidPath)
+	processgrouptest.RequireReaped(t, pid, sessionSubmitPollerReapLimit)
+
+	if _, err := os.Stat(nudgepoller.LockPath(pollersDir)); err != nil {
+		t.Fatalf("shared pollers.lock missing: %v", err)
+	}
+	if _, err := os.Stat(pidPath + ".lock"); err != nil {
+		t.Fatalf("per-key .pid.lock missing after ensureSessionSubmitPoller: %v", err)
 	}
 }

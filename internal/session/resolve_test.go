@@ -15,11 +15,17 @@ import (
 type listCountingStore struct {
 	beads.Store
 	listCalls []beads.ListQuery
+	getCalls  []string
 }
 
 func (s *listCountingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	s.listCalls = append(s.listCalls, q)
 	return s.Store.List(q)
+}
+
+func (s *listCountingStore) Get(id string) (beads.Bead, error) {
+	s.getCalls = append(s.getCalls, id)
+	return s.Store.Get(id)
 }
 
 func TestResolveSessionID_DirectLookup(t *testing.T) {
@@ -841,12 +847,21 @@ func TestResolveSessionID_BoundedListCalls(t *testing.T) {
 	if len(store.listCalls) == 0 {
 		t.Fatalf("expected at least one List call")
 	}
-	if len(store.listCalls) != 2 {
-		t.Fatalf("List calls = %d, want 2", len(store.listCalls))
+	if len(store.listCalls) != 5 {
+		t.Fatalf("List calls = %d, want 5 (empty+typed for session_name, then alias + ID-bounded owner List)", len(store.listCalls))
+	}
+	if len(store.getCalls) != 1 || store.getCalls[0] != "mayor" {
+		t.Fatalf("Get calls = %v, want only the initial direct-ID probe [mayor]", store.getCalls)
 	}
 	for i, q := range store.listCalls {
+		if len(q.IDs) > 0 && q.IncludeClosed && q.Live && q.TierMode == beads.TierBoth && len(q.Metadata) == 0 && q.Type == "" && !q.EmptyType && q.Label == "" {
+			continue
+		}
 		if len(q.Metadata) == 0 {
 			t.Fatalf("List call #%d has no metadata filter (would scan all beads): %+v", i, q)
+		}
+		if q.Type != session.BeadType && (!q.EmptyType || q.Label != session.LabelSession) {
+			t.Fatalf("List call #%d does not narrow to typed or empty-type session records: %+v", i, q)
 		}
 	}
 }

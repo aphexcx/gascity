@@ -41,6 +41,16 @@ type PreflightChecker struct {
 	// _project_id beadslib still verifies at open time — refusing to connect, and
 	// falling back to BdStore, on mismatch. Nil defaults to no deferral (Warn).
 	DeferIdentityToNativeOpen func(scope string) bool
+	// NativeOpenIsGateway reports whether the scope's native open
+	// authenticates through a gateway credential command, which the linked
+	// library opens as a gateway (beads internal/storage/dolt/
+	// gateway_credential.go): its schema init never runs, so that open
+	// migrates neither lane. An external endpoint whose cursors gc cannot read
+	// over its root/plaintext probe is admitted to a native open only then,
+	// and only to be verified over the open's own connection before it serves
+	// (the caller's job; cmd/gc's native opener does it). Nil means no scope
+	// opens as a gateway.
+	NativeOpenIsGateway func(scope string) bool
 	// BeadsLibraryVersion is the linked github.com/steveyegge/beads module
 	// version. Empty means infer it from build info.
 	BeadsLibraryVersion string
@@ -49,6 +59,31 @@ type PreflightChecker struct {
 	// replacement rather than a beads release. Set together with
 	// BeadsLibraryVersion; leaving both zero infers them from build info.
 	BeadsLibraryReplaced bool
+	// BDVersion reads the first line of `bd version` for the bd CLI the
+	// scope's BdStore would run. bd version never opens a store, so it
+	// answers before and after a schema migration alike. It feeds the
+	// bd_series gate; nil WARNs (series unconfirmed), which keeps the scope
+	// off the native store. An error wrapping exec.ErrNotFound or ErrBDNotFound
+	// (IsBDAbsentError) means bd is not installed, the only bd_series WARN the
+	// unreachable-bd-context promotion accepts; any other error keeps the scope
+	// off the native store.
+	BDVersion func() (string, error)
+	// PinnedBeadsLibraryVersion is the go.mod beads version
+	// (internal/beads.PinnedLibraryVersion). bd_series compares against it
+	// when build info cannot name the linked library (a source build or a
+	// replaced module), so the gate is not blind in those builds.
+	PinnedBeadsLibraryVersion string
+	// DatabaseSchemaCursors reads the database's own main-lane and
+	// ignored-lane migration cursors for the scope, directly over SQL. ok=false
+	// or an error means the cursors could not be read (WARN, or PASS deferred
+	// for an external endpoint); nil WARNs.
+	DatabaseSchemaCursors func(scope string) (main, ignored int, ok bool, err error)
+	// SchemaCeilingMain and SchemaCeilingIgnored are the linked beads
+	// library's schema cursors (internal/beads.PinnedSchemaCursors; this
+	// package cannot import internal/beads). A lane whose ceiling is zero is
+	// not gated.
+	SchemaCeilingMain    int
+	SchemaCeilingIgnored int
 }
 
 // Check runs the beads backend preflight for scope and returns typed diagnostics.
@@ -58,6 +93,7 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 		return PreflightResult{}, err
 	}
 	bdCtx, bdCtxErr := c.readBDContext(scope)
+	bdSeries, bdAbsent := c.checkBDSeries()
 
 	checks := []PreflightCheckResult{
 		c.checkProvider(),
@@ -66,6 +102,8 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 		c.checkDoltModeSafe(metadata, bdCtx, bdCtxErr),
 		c.checkIdentityMatch(scope, metadata),
 		c.checkVersionCompat(bdCtx, bdCtxErr),
+		bdSeries,
+		c.admissionSchemaCompat(scope),
 		c.checkContractShape(metadata),
 	}
 	verdict := preflightVerdictForChecks(checks)
@@ -77,7 +115,7 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 	// context's cross-check, so an inability to also cross-verify via bd's
 	// cwd-sensitive context command must not force the per-call bd fallback.
 	eligibleViaIdentityFallback := false
-	if verdict == PreflightVerdictDegraded && bdCtxErr != nil && degradedOnlyByUnreachableBDContext(checks) {
+	if verdict == PreflightVerdictDegraded && bdCtxErr != nil && degradedOnlyByUnreachableBDContext(checks, bdAbsent) {
 		verdict = PreflightVerdictEligible
 		eligibleViaIdentityFallback = true
 	}
@@ -233,7 +271,7 @@ func (c PreflightChecker) checkIdentityMatch(scope string, metadata preflightMet
 		// whose probe should have succeeded, still degrades so its genuine probe
 		// failure is not silently ignored.
 		if c.DeferIdentityToNativeOpen != nil && c.DeferIdentityToNativeOpen(scope) {
-			return NewPreflightCheckResult(PreflightCheckIdentityMatch, PreflightCheckPass, "database identity deferred to native-open verification (external endpoint)", details)
+			return NewPreflightCheckResult(PreflightCheckIdentityMatch, PreflightCheckPass, identityDeferredSummary, details)
 		}
 		return NewPreflightCheckResult(PreflightCheckIdentityMatch, PreflightCheckWarn, "database project_id could not be confirmed", details)
 	}
@@ -295,6 +333,12 @@ func (c PreflightChecker) checkVersionCompat(ctx PreflightBDContext, err error) 
 // hard version mismatch. Returns false (falling back to the exact-match
 // behavior already applied above) whenever either version does not parse as
 // valid semver, so this only ever widens what passes, never what fails.
+//
+// This compares CLI/library API compatibility only. beads 1.4 (a minor) moved
+// the store format to a new schema with a one-way migration, so for NATIVE
+// ELIGIBILITY the release series (MAJOR.MINOR), not the major, is the unit:
+// that decision belongs to the bd_series check (ClassifyBDSeries), which
+// blocks a newer-series bd even though this function passes it.
 func newerSemverCompatibleBD(bdVersion, libraryVersion string) bool {
 	bdCanonical := "v" + strings.TrimPrefix(strings.TrimSpace(bdVersion), "v")
 	libCanonical := "v" + strings.TrimPrefix(strings.TrimSpace(libraryVersion), "v")
@@ -321,7 +365,7 @@ func newerSemverCompatibleBD(bdVersion, libraryVersion string) bool {
 // same-series pin move must re-prove the schema premise for its own pair.
 //
 // gascity's own pins do not currently produce that pairing (BD_VERSION and
-// BD_CURRENT_VERSION are both v1.3.0-rc.2), so this widening is not load-bearing
+// BD_CURRENT_VERSION are both v1.3.2), so this widening is not load-bearing
 // for the current bump. It is kept so that an operator running a bd from
 // elsewhere in a series whose schema identity has been checked is not refused
 // a native store for a skew that pair does not carry.
@@ -481,21 +525,38 @@ func preflightVerdictForChecks(checks []PreflightCheckResult) PreflightVerdict {
 // every non-passing check is a WARN from a bd-context-dependent check — i.e.
 // the sole cause of the degrade is that `bd context` could not run. Any FAIL,
 // or any WARN from a non-bd-context check, makes it false so the per-call bd
-// fallback is preserved.
-func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult) bool {
-	identityVerified := false
+// fallback is preserved. The one exception is a bd_series WARN when bdAbsent
+// reports that no bd executable is installed (see bdSeriesAbsentSummary): a
+// bd_series WARN for any other `bd version` failure leaves a bd that may be
+// serving the scope, so it keeps the fallback.
+//
+// That exception (G1, gc v1.5.2 bridge) rests only on proofs gc made over SQL
+// itself: a deferred (external-endpoint) identity or schema PASS does not
+// count, because with no bd and no bd context nothing else stands between the
+// linked library and the store but its main-lane open-time drift check.
+func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult, bdAbsent bool) bool {
+	identityVerified, identityDeferred, schemaDeferred, g1 := false, false, false, false
 	for _, check := range checks {
 		switch check.State {
 		case PreflightCheckFail:
 			return false
 		case PreflightCheckWarn:
-			if !isBDContextDependentCheck(check.ID) {
+			if check.ID == PreflightCheckBDSeries && bdAbsent {
+				g1 = true
+			} else if !isBDContextDependentCheck(check.ID) {
 				return false
 			}
 		}
 		if check.ID == PreflightCheckIdentityMatch && check.State == PreflightCheckPass {
 			identityVerified = true
+			identityDeferred = check.Summary == identityDeferredSummary
 		}
+		if check.ID == PreflightCheckSchemaCompat && check.State == PreflightCheckPass {
+			schemaDeferred = SchemaCheckDeferred(check)
+		}
+	}
+	if g1 && (identityDeferred || schemaDeferred) {
+		return false
 	}
 	return identityVerified
 }
@@ -559,6 +620,14 @@ func preflightRepairSteps(checks []PreflightCheckResult) []PreflightRepairStep {
 					Priority: PreflightRepairRecommended,
 					Command:  "bd doctor",
 					Note:     "Verify the installed bd CLI and linked beads library are compatible.",
+				})
+			}
+		case PreflightCheckBDSeries, PreflightCheckSchemaCompat:
+			if check.State == PreflightCheckFail {
+				steps = append(steps, PreflightRepairStep{
+					CheckID:  check.ID,
+					Priority: PreflightRepairRecommended,
+					Note:     "Expected with bd 1.4 or a store migrated by it: this gc serves the scope through the bd CLI. No repair is needed; gc >= 1.6 links the newer library.",
 				})
 			}
 		case PreflightCheckContractShape:

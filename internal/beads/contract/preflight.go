@@ -52,6 +52,16 @@ const (
 	PreflightCheckIdentityMatch PreflightCheckID = "identity_match"
 	// PreflightCheckVersionCompat validates the bd CLI and linked beads library version.
 	PreflightCheckVersionCompat PreflightCheckID = "version_compat"
+	// PreflightCheckBDSeries validates that the bd CLI on PATH is the linked
+	// beads library's own release series. A beads minor (1.4) changed the
+	// store format, so a bd of a newer or an older series means the scope must
+	// be served through the bd CLI. See ClassifyBDSeries.
+	PreflightCheckBDSeries PreflightCheckID = "bd_series"
+	// PreflightCheckSchemaCompat validates that the database's own schema
+	// cursors, read over SQL, are exactly the linked beads library's on both
+	// lanes: a store ahead of the library would take old-shape writes, and a
+	// store behind it would be migrated by the library's open.
+	PreflightCheckSchemaCompat PreflightCheckID = "schema_compat"
 	// PreflightCheckContractShape validates backend-specific metadata field shape.
 	PreflightCheckContractShape PreflightCheckID = "contract_shape"
 )

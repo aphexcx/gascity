@@ -184,6 +184,16 @@ func TestSendDistinguishesPostLimits(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "429") || !strings.Contains(err.Error(), limit) {
 			t.Errorf("missing %s refusal: %v", limit, err)
 		}
+		// A queue refusal can mean the recipient's whole queue, this city's
+		// share of it, or the half of it that senders other than the hub
+		// share, and the relay does not say which.
+		if limit == "queue" {
+			for _, cause := range []string{"recipient queue full", "this city's share", "senders other than the hub"} {
+				if !strings.Contains(err.Error(), cause) {
+					t.Errorf("a queue refusal does not name %q: %v", cause, err)
+				}
+			}
+		}
 	}
 }
 

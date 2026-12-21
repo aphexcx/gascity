@@ -14,6 +14,7 @@ type Services struct {
 	Delivery   DeliveryContextService
 	Groups     GroupService
 	Transcript TranscriptService
+	outbound   *outboundReceipts
 }
 
 // NewServices creates binding, delivery, and group services that share the
@@ -47,6 +48,7 @@ func newServicesWithSessionDirectory(store beads.Store, sessions session.Address
 		Delivery:   delivery,
 		Groups:     newGroupServiceWithSessionDirectory(store, sessions, locks, transcript),
 		Transcript: transcript,
+		outbound:   &outboundReceipts{store: store, locks: locks},
 	}
 }
 

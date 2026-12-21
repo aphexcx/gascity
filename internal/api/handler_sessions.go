@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api/apierr"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -36,7 +37,10 @@ type sessionResponse struct {
 	// LastNudgeDeliveredAt is the most recent successful nudge delivery
 	// timestamp for this session.
 	LastNudgeDeliveredAt string `json:"last_nudge_delivered_at,omitempty"`
-	Attached             bool   `json:"attached"`
+	// Attached reports whether a client is attached to the live runtime.
+	// In bare=true list responses runtime probes are skipped, so this required
+	// wire boolean is always false (unobserved).
+	Attached bool `json:"attached"`
 
 	// Classification fields derived from config (for dashboard grouping).
 	Rig  string `json:"rig,omitempty"`
@@ -50,6 +54,9 @@ type sessionResponse struct {
 	AgentKind string `json:"agent_kind,omitempty"`
 
 	// Enrichment fields for dashboard consumption.
+	// Running reports whether the live runtime session is running.
+	// In bare=true list responses runtime probes are skipped, so this required
+	// wire boolean is always false (unobserved); read State for persisted state.
 	Running       bool   `json:"running"`
 	ActiveBead    string `json:"active_bead,omitempty"`
 	LastOutput    string `json:"last_output,omitempty"`
@@ -88,16 +95,43 @@ func (s *Server) runtimeSessionResponseHandle(info session.Info) sessionResponse
 	return newProviderSessionResponseHandle(s.state.SessionProvider(), info.SessionName, info.Provider)
 }
 
+// sessionProviderInfo is resolveProviderInfo for a session: the provider it
+// recorded, else the workspace default. A control-dispatcher session records
+// none because its agent has none (agentProviderName), so it inherits none.
+func sessionProviderInfo(info session.Info, cfg *config.City) (provider, displayName string) {
+	if strings.TrimSpace(info.Provider) == "" && isControlDispatcherSession(info, cfg) {
+		return "", ""
+	}
+	return resolveProviderInfo(info.Provider, cfg)
+}
+
+// isControlDispatcherSession reports whether a session's template resolves to
+// the SDK's providerless control dispatcher
+// (config.IsDeterministicControlDispatcher).
+func isControlDispatcherSession(info session.Info, cfg *config.City) bool {
+	if cfg == nil {
+		return false
+	}
+	a, ok := findAgent(cfg, info.Template)
+	return ok && config.IsDeterministicControlDispatcher(&a)
+}
+
 func sessionToResponse(info session.Info, cfg *config.City) sessionResponse {
 	provider, displayName := info.Provider, ""
 	if cfg != nil {
-		provider, displayName = resolveProviderInfo(info.Provider, cfg)
+		provider, displayName = sessionProviderInfo(info, cfg)
 	}
 	rig, _ := config.ParseQualifiedName(info.Template)
+	state := string(info.State)
+	if info.Closed {
+		// session.Info blanks State on a closed bead and carries closure in
+		// Closed; the wire reports it as the closed lifecycle state.
+		state = string(session.BaseStateClosed)
+	}
 	r := sessionResponse{
 		ID:          info.ID,
 		Template:    info.Template,
-		State:       string(info.State),
+		State:       state,
 		Title:       info.Title,
 		Alias:       info.Alias,
 		Provider:    provider,
@@ -141,6 +175,14 @@ func sessionToResponse(info session.Info, cfg *config.City) sessionResponse {
 // "no persisted bead found" — the same case the pre-S2 path handled with a nil
 // bead — and the reason and metadata-derived fields are omitted.
 func sessionResponseWithReason(info session.Info, pr session.PersistedResponse, cfg *config.City, sp runtime.Provider, hasDeferredQueue bool) sessionResponse {
+	var isRunning func(string) bool
+	if sp != nil {
+		isRunning = sp.IsRunning
+	}
+	return sessionResponseWithReasonAndLiveness(info, pr, cfg, isRunning, hasDeferredQueue)
+}
+
+func sessionResponseWithReasonAndLiveness(info session.Info, pr session.PersistedResponse, cfg *config.City, isRunning func(string) bool, hasDeferredQueue bool) sessionResponse {
 	r := sessionToResponse(info, cfg)
 	hasPersisted := pr.Status != "" || pr.Metadata != nil
 	// Expose effective options: provider EffectiveDefaults merged with
@@ -179,10 +221,6 @@ func sessionResponseWithReason(info session.Info, pr session.PersistedResponse, 
 	}
 	if !hasPersisted || info.Closed {
 		return r
-	}
-	var isRunning func(string) bool
-	if sp != nil {
-		isRunning = sp.IsRunning
 	}
 	r.Reason = session.LifecycleDisplayReasonWithLiveness(pr.Status, pr.Metadata, time.Now().UTC(), info.SessionName, isRunning)
 	r.ConfiguredNamedSession = strings.TrimSpace(pr.Metadata[apiNamedSessionMetadataKey]) == "true"
@@ -244,17 +282,19 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	stateFilter := q.Get("state")
 	templateFilter := q.Get("template")
+	aliasFilter := q.Get("alias")
 	wantPeek := q.Get("peek") == "true"
+	bare := q.Get("bare") == "true"
 
-	listings, partialErrors, err := sessionReadModelListings(session.NewStore(store))
+	listings, partialErrors, err := sessionReadModelListings(session.NewStore(store), stateFilter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	sessions, responseByID := filterEnrichReadModel(mgr, listings, stateFilter, templateFilter)
+	sessions, responseByID := filterReadModel(listings, stateFilter, templateFilter, aliasFilter)
 
 	// Resolve the legacy offset page before runtime/transcript enrichment so
-	// off-page sessions do not perform filesystem discovery on every list poll.
+	// off-page sessions never run runtime probes or filesystem discovery.
 	pp := parsePagination(r, maxPaginationLimit)
 	rowIdx := make([]int, len(sessions))
 	for i := range rowIdx {
@@ -279,13 +319,7 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 	for i, row := range pageIdx {
 		pageSessions[i] = sessions[row]
 	}
-	keyedTranscriptPaths := session.ResolveKeyedTranscriptPaths(sessionTranscriptLookupCandidates(pageSessions), s.sessionLogPaths(), sessionTranscriptProviderFallback(cfg))
-	items := make([]sessionResponse, len(pageSessions))
-	hasDeferredQueue := strings.TrimSpace(s.state.CityPath()) != ""
-	for i, sess := range pageSessions {
-		items[i] = sessionResponseWithReason(sess, responseByID[sess.ID], cfg, s.state.SessionProvider(), hasDeferredQueue)
-		s.enrichSessionResponseWithKeyedPaths(&items[i], sess, cfg, s.runtimeSessionResponseHandle(sess), wantPeek, false, false, 0, keyedTranscriptPaths)
-	}
+	items := s.buildSessionListPageResponses(mgr, cfg, pageSessions, responseByID, wantPeek, bare)
 
 	if !pp.IsPaging {
 		writeJSON(w, http.StatusOK, listResponse{
@@ -476,7 +510,6 @@ func (s *Server) handleSessionWake(w http.ResponseWriter, r *http.Request) {
 		writeResolveError(w, err)
 		return
 	}
-
 	res, err := session.NewStore(store).WakeSession(id, time.Now().UTC(), session.WakeOpts{})
 	if err != nil {
 		if errors.Is(err, session.ErrNotSessionBead) {
@@ -503,6 +536,10 @@ func (s *Server) handleSessionWake(w http.ResponseWriter, r *http.Request) {
 	sessionName := res.Info.SessionNameMetadata
 	if sessionName != "" {
 		s.state.ClearCrashHistory(sessionName)
+	}
+	if msg := demandOnlySingletonWakeRefusal(s.state.Config(), res.Info); msg != "" {
+		writeError(w, apierr.DemandOnlySingleton.Status, apierr.DemandOnlySingleton.Code, msg)
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "id": id})
@@ -693,6 +730,11 @@ func (s *Server) applySessionModelContext(resp *sessionResponse, info session.In
 	// Prefer session-key lookup to avoid cross-reading another session's transcript.
 	provider := info.Provider
 	if strings.TrimSpace(provider) == "" && cfg != nil {
+		if isControlDispatcherSession(info, cfg) {
+			// The control dispatcher runs no model, so it writes no
+			// transcript: one found in its work dir is another session's.
+			return
+		}
 		provider, _ = resolveProviderInfo(provider, cfg)
 	}
 	transcriptProvider := session.ProviderFamilyFromInfo(info, provider)

@@ -5,7 +5,7 @@ description: "Check a change before committing and verify the pull request's hea
 
 # Verify a change
 
-Run the fenced commands from the repository root. The [Makefile](../../../Makefile) selects Go 1.26.6 from [go.mod](../../../go.mod) and may download the toolchain. On macOS it discovers ICU and sets the CGO include and linker flags. Raw `go test` and `go build` bypass that setup. Use the Make targets below as the commands of record.
+Run the fenced commands from the repository root. The [Makefile](../../../Makefile) selects Go 1.27.3 from [go.mod](../../../go.mod) and may download the toolchain. On macOS it discovers ICU and sets the CGO include and linker flags. Raw `go test` and `go build` bypass that setup. Use the Make targets below as the commands of record.
 
 ## Before committing
 
@@ -146,11 +146,12 @@ The fenced Make targets above are the commands of record. An agent on a machine 
 | NEVER | `diagrams-excalidraw`, `dashboard-build`, `dashboard-check`, `dashboard-e2e-play`, `dashboard-e2e`, `test-openclaw-bridge` | Download tooling or dependencies, rewrite build outputs or run a browser and server. |
 | NEVER | `update-bundled-gastown-pack`, `sync-bd-corpus` | Fetch and rewrite a pack pin or vendored release corpus. |
 | NEVER | `test-herdr-live`, `test-pack-registry-live` | Drive a live terminal server or contact the registry. |
+| NEVER | `check-embedded-pins` | Looks up the latest published bd and Dolt releases over the network. |
 | NEVER | `test-docker`, `docker-base`, `docker-agent`, `docker-controller`, `test-k8s`, `k8s-secret` | Use a daemon, build or load cluster images, or write cluster credentials. |
 | NEVER | `test-chaos-dolt`, `test-mail-wisp-insert`, `test-mcp-mail` | Induce database failures, write mail through backends or start a mail server. |
 | NEVER | `test-cmd-gc-process`, `test-cmd-gc-process-shard`, `test-cmd-gc-process-parallel`, `test-productmetrics-testhook` | Launch process-backed CLI or telemetry fixtures. |
 | NEVER | `test-worker-core-phase2-real-transport`, `test-worker-core-phase2-all`, `test-worker-inference`, `test-worker-inference-phase3` | Exercise real transports or inference providers. |
-| NEVER | `test-acceptance`, `test-beads-topology-matrix`, `test-bd-cli-contract`, `test-bd-conditional-release-contract`, `test-acceptance-b`, `test-acceptance-c`, `test-acceptance-all` | Launch command, database, lifecycle or inference fixtures. |
+| NEVER | `test-acceptance`, `test-beads-topology-matrix`, `test-bd-cli-contract`, `test-bd-conditional-release-contract`, `test-acceptance-b`, `test-acceptance-split-storage`, `test-acceptance-c`, `test-acceptance-all` | Launch command, database, lifecycle or inference fixtures. |
 | NEVER | `test-tutorial-goldens`, `test-tutorial-regression`, `test-tutorial` | Use tmux, Dolt, bd and authenticated inference. |
 | NEVER | `check-all`, `test-local-full-parallel`, `test-integration`, `test-integration-huma`, `test-integration-shards`, `test-integration-shards-parallel`, `test-integration-shards-cover` | Run integration infrastructure or start a supervisor. |
 | NEVER | `test-integration-packages`, `test-integration-packages-cover`, `test-integration-bdstore`, `test-integration-bdstore-cover` | Run integration packages or store conformance. |
@@ -159,7 +160,7 @@ The fenced Make targets above are the commands of record. An agent on a machine 
 | Harmless | `check`, `test`, `test-mac`, `test-fsys-darwin-compile` | Duplicate unit gates or cross-compile a fixture. The serial suite exceeded its package deadline in measurement. |
 | Harmless | `lint-full`, `lint-new`, `lint-changed`, `lint-affected`, `fmt-check-changed` | Alternate scopes of the formatting and lint checks, with the same linter prerequisite. |
 | Harmless | `check-release-dist-ignore`, `check-routed-test-rows`, `check-split-topology-rows`, `check-inventories`, `check-residency-boundary` | Check repository inventories and boundaries. |
-| Harmless | `test-ci-policy`, `check-gomod-replace`, `check-native-dependency-surface`, `check-eventexport-isolation`, `check-core-boundary`, `test-native-doltlite-beads` | Additional CI policy, dependency and native-store checks. |
+| Harmless | `test-ci-policy`, `check-gomod-replace`, `check-native-dependency-surface`, `check-eventexport-isolation`, `check-core-boundary`, `check-private-values`, `test-native-doltlite-beads` | Additional CI policy, dependency, native-store and private-value checks. |
 | Harmless | `check-bd`, `check-docker`, `check-dolt`, `check-version-tag`, `print-cgo-env`, `check-icu`, `help` | Inspect local tool availability, environment or metadata. |
 | Harmless | `complexity`, `complexity-diff`, `complexity-check` | Inspect complexity. |
 | Harmless | `test-worker-core`, `test-worker-core-phase2` | Run deterministic transcript and continuation tests. |

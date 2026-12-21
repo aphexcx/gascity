@@ -19,6 +19,7 @@ go_library(
     deps = [
         "//internal/cacheexec",
         "//internal/execgrace",
+        "//internal/processgroup",
         "//internal/runtime",
         "//internal/runtime/cachevalidation",
         "//internal/runtime/lanectx",
@@ -38,6 +39,7 @@ go_test(
         "conformance_test.go",
         "dial_bound_test.go",
         "effectiveworkdir_test.go",
+        "errorcode_test.go",
         "events_live_test.go",
         "events_test.go",
         "identity_meta_test.go",

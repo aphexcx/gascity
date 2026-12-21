@@ -7,7 +7,6 @@ import (
 	"log"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strconv"
@@ -105,15 +104,27 @@ type StateCache struct {
 	// under mu and then read its maps after releasing the lock (IsRunning,
 	// ProcessAlive), so once published its maps must never be mutated in
 	// place. Writers replace a map wholesale under mu instead.
-	state      runtimeStateSnapshot
-	fetchedAt  time.Time
-	lastError  error
-	dirty      bool   // set by Invalidate(); cleared on successful refresh
-	generation uint64 // advanced by invalidation/eviction to reject stale refreshes
-	ttl        time.Duration
-	staleTTL   time.Duration
-	sf         singleflight.Group
-	fetcher    StateFetcher
+	state     runtimeStateSnapshot
+	fetchedAt time.Time
+	lastError error
+	dirty     bool // set by Invalidate(); cleared by a refresh no invalidation superseded
+	// generation advances on every Invalidate and EvictSession, so a refresh
+	// can tell whether it was superseded while its fetch was in flight.
+	generation uint64
+	// publishedGeneration is the start generation of the fetch that produced
+	// state. A fetch that started earlier than that is older than what readers
+	// already see and is discarded rather than published over it.
+	publishedGeneration uint64
+	// evictedAt records, per evicted session, the generation its eviction
+	// produced. A superseded fetch that started before that generation may
+	// still list the killed session, so it is filtered out before publishing.
+	// Entries at or below publishedGeneration can never filter again and are
+	// pruned on publish.
+	evictedAt map[string]uint64
+	ttl       time.Duration
+	staleTTL  time.Duration
+	sf        singleflight.Group
+	fetcher   StateFetcher
 }
 
 // NewStateCache creates a new cache with the given fetcher and TTL.
@@ -143,6 +154,27 @@ func (c *StateCache) ProcessAlive(name string, processNames []string) bool {
 		return true
 	}
 	return c.currentState().processAlive(name, processNames)
+}
+
+// SessionPaneIdentity returns a stable fingerprint of the named session's
+// cached live pane PIDs, or ("", false) when the session is not running.
+func (c *StateCache) SessionPaneIdentity(name string) (string, bool) {
+	state := c.currentState()
+	session, ok := state.Sessions[name]
+	if !ok || !session.Running {
+		return "", false
+	}
+	if len(session.Panes) == 0 {
+		return "", true
+	}
+	if len(session.Panes) == 1 {
+		return session.Panes[0].PID, true
+	}
+	pids := make([]string, len(session.Panes))
+	for i, pane := range session.Panes {
+		pids[i] = pane.PID
+	}
+	return strings.Join(pids, ","), true
 }
 
 func (c *StateCache) currentState() runtimeStateSnapshot {
@@ -207,6 +239,10 @@ func (c *StateCache) EvictSession(name string) {
 	}
 	c.dirty = true
 	c.generation++
+	if c.evictedAt == nil {
+		c.evictedAt = make(map[string]uint64)
+	}
+	c.evictedAt[name] = c.generation
 	c.mu.Unlock()
 }
 
@@ -249,33 +285,80 @@ func (c *StateCache) refresh() {
 			if c.fetchedAt.IsZero() && isNoServerError(err) {
 				c.state = runtimeStateSnapshot{Sessions: make(map[string]sessionRuntimeState)}
 				c.fetchedAt = time.Now()
-				c.dirty = false
+				c.publishedGeneration = startGeneration
+				// Stay dirty if an invalidation (e.g. the Start that brings
+				// the server up) landed mid-fetch, as a successful refresh does.
+				c.dirty = c.generation != startGeneration
 			}
 			c.mu.Unlock()
 			return nil, err
 		}
 
+		verbose := os.Getenv("GC_LOG_TMUX_CACHE") == "true"
 		c.mu.Lock()
-		if c.generation != startGeneration {
-			c.mu.Unlock()
-			if os.Getenv("GC_LOG_TMUX_CACHE") == "true" {
-				log.Printf("tmux state cache: discarded refresh from generation %d after %v", startGeneration, elapsed)
+		defer c.mu.Unlock()
+		if startGeneration < c.publishedGeneration {
+			// A dirty read forgot this flight and a newer fetch has already
+			// published; this observation is older than what readers see.
+			if verbose {
+				log.Printf("tmux state cache: discarded refresh from generation %d after %v (generation %d already published)", startGeneration, elapsed, c.publishedGeneration)
 			}
 			return nil, nil
 		}
+		// An Invalidate or EvictSession landed while this fetch was in
+		// flight. Discarding the fetch is not safe: under steady invalidation
+		// every fetch is superseded, nothing is ever published, and once
+		// staleTTL passes currentState reports every session absent even
+		// though tmux answered each fetch. Publish what the server was seen to
+		// hold, minus sessions evicted since the fetch began (Stop kills then
+		// evicts, and an older fetch may still list the killed session), and
+		// leave the cache dirty so the next read observes the change that
+		// superseded this one.
+		superseded := c.generation != startGeneration
+		if superseded {
+			state.Sessions = withoutEvictedSince(state.Sessions, c.evictedAt, startGeneration)
+		}
 		// Successful refresh is noisy on the session loop; opt-in via env var
 		// keeps it available for diagnostics without polluting normal CLI use.
-		if os.Getenv("GC_LOG_TMUX_CACHE") == "true" {
-			log.Printf("tmux state cache: refreshed %d sessions in %v", len(state.Sessions), elapsed)
+		if verbose {
+			log.Printf("tmux state cache: refreshed %d sessions in %v (superseded=%t)", len(state.Sessions), elapsed, superseded)
 		}
 
 		c.state = state
 		c.fetchedAt = time.Now()
 		c.lastError = nil
-		c.dirty = false
-		c.mu.Unlock()
+		c.dirty = superseded
+		c.publishedGeneration = startGeneration
+		for name, generation := range c.evictedAt {
+			if generation <= startGeneration {
+				delete(c.evictedAt, name)
+			}
+		}
 		return nil, nil
 	})
+}
+
+// withoutEvictedSince returns sessions minus every session whose eviction
+// generation is later than since. It copies before deleting: the fetcher hands
+// its map over, but a map shared with a previously published snapshot must
+// never be mutated in place (see StateCache.state).
+func withoutEvictedSince(sessions map[string]sessionRuntimeState, evictedAt map[string]uint64, since uint64) map[string]sessionRuntimeState {
+	filtered := sessions
+	cloned := false
+	for name, generation := range evictedAt {
+		if generation <= since {
+			continue
+		}
+		if _, ok := filtered[name]; !ok {
+			continue
+		}
+		if !cloned {
+			filtered = maps.Clone(sessions)
+			cloned = true
+		}
+		delete(filtered, name)
+	}
+	return filtered
 }
 
 // tmuxFetcher implements StateFetcher using a real Tmux instance.
@@ -384,6 +467,7 @@ func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, err
 		return state, nil
 	}
 
+	var panePIDs []string
 	for _, line := range strings.Split(out, "\n") {
 		parts := strings.SplitN(line, "\t", 4)
 		if len(parts) < 2 || parts[0] == "" {
@@ -405,6 +489,9 @@ func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, err
 		if pane.Command != "" || pane.PID != "" {
 			session.Panes = append(session.Panes, pane)
 		}
+		if pane.PID != "" {
+			panePIDs = append(panePIDs, pane.PID)
+		}
 		state.Sessions[name] = session
 	}
 	// Skipping is the same outcome as failing — process detail unavailable,
@@ -416,7 +503,7 @@ func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, err
 		state.ProcessesAvailable = false
 		return state, nil
 	}
-	processes, err := fetchProcessSnapshot(ctx)
+	processes, err := fetchProcessSnapshotForPanes(ctx, panePIDs)
 	if err != nil {
 		// Degrade, do NOT discard: tmux list-panes above already established
 		// session liveness. The process snapshot is a secondary refinement
@@ -541,7 +628,8 @@ var runnerSubcommands = map[string]struct{}{
 	"run": {}, "exec": {}, "x": {},
 }
 
-const maxProcessDescendantDepth = 10
+// Count edges from the pane PID (depth zero) to the last matched child.
+const maxProcessDescendantDepth = 11
 
 func isSupportedShell(command string) bool {
 	for _, shell := range supportedShells {
@@ -574,26 +662,7 @@ func newProcessSnapshot(processes []processRuntimeState) processSnapshot {
 }
 
 func fetchProcessSnapshot(ctx context.Context) (processSnapshot, error) {
-	if goruntime.GOOS == "darwin" {
-		return fetchDarwinProcessSnapshot(ctx)
-	}
-	out, err := exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...).Output()
-	if err != nil {
-		return processSnapshot{}, fmt.Errorf("fetching process snapshot: %w", err)
-	}
-	return parseProcessSnapshot(string(out)), nil
-}
-
-func fetchDarwinProcessSnapshot(ctx context.Context) (processSnapshot, error) {
-	argsOut, err := exec.CommandContext(ctx, "ps", processSnapshotPSArgs()...).Output()
-	if err != nil {
-		return processSnapshot{}, fmt.Errorf("fetching Darwin process args snapshot: %w", err)
-	}
-	commOut, err := exec.CommandContext(ctx, "ps", darwinCommandSnapshotPSArgs()...).Output()
-	if err != nil {
-		return processSnapshot{}, fmt.Errorf("fetching Darwin process command snapshot: %w", err)
-	}
-	return parseDarwinProcessSnapshot(string(argsOut), string(commOut)), nil
+	return fetchProcessSnapshotForPanes(ctx, nil)
 }
 
 // processSnapshotPSArgs returns the platform-appropriate `ps` arguments for
@@ -607,22 +676,6 @@ func processSnapshotPSArgs() []string {
 		return []string{"-eo", "pid=,ppid=,args="}
 	}
 	return []string{"-eo", "pid:10=,ppid:10=,comm:64=,args="}
-}
-
-func darwinCommandSnapshotPSArgs() []string {
-	return []string{"-eo", "pid=,ppid=,comm="}
-}
-
-func parseProcessSnapshot(out string) processSnapshot {
-	processes := make([]processRuntimeState, 0)
-	for _, line := range strings.Split(out, "\n") {
-		process, ok := parseProcessSnapshotLine(line)
-		if !ok {
-			continue
-		}
-		processes = append(processes, process)
-	}
-	return newProcessSnapshot(processes)
 }
 
 func parseDarwinProcessSnapshot(argsOut, commOut string) processSnapshot {
@@ -663,13 +716,6 @@ func parseDarwinProcessSnapshot(argsOut, commOut string) processSnapshot {
 		processes = append(processes, processesByPID[pid])
 	}
 	return newProcessSnapshot(processes)
-}
-
-func parseProcessSnapshotLine(line string) (processRuntimeState, bool) {
-	if goruntime.GOOS == "darwin" {
-		return parseProcessSnapshotLineDarwin(line)
-	}
-	return parseProcessSnapshotLineFixedColumns(line)
 }
 
 func parseProcessSnapshotLineFixedColumns(line string) (processRuntimeState, bool) {
@@ -782,7 +828,7 @@ func (s processSnapshot) processMatchesNames(pid string, names map[string]struct
 }
 
 func (s processSnapshot) hasDescendantWithNames(pid string, names map[string]struct{}, depth int) bool {
-	if len(names) == 0 || depth > maxProcessDescendantDepth {
+	if len(names) == 0 || depth >= maxProcessDescendantDepth {
 		return false
 	}
 	for _, childPID := range s.children[pid] {

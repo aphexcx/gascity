@@ -30,6 +30,7 @@ type AwakeInput struct {
 	WorkBeads                []AwakeWorkBead    // in_progress assigned work plus ready open assigned work
 	ScaleCheckCounts         map[string]int     // agent template → scale_check count
 	CityPoolDemandSessions   map[string]bool    // concrete sessions selected by the rig-aware pool planner
+	RoutedPoolWakeIDs        map[string]bool    // sleeping canonical holders selected for an unassigned routed ticket
 	CityPoolDemandTemplates  map[string]bool    // eligible city pools whose demand read this tick is complete; their scaled wake goes only to CityPoolDemandSessions
 	NamedSessionDemand       map[string]bool    // named-session identity → routed/assigned work demand
 	NamedSessionRoutedDemand map[string]bool    // named-session identity → pre-suppression routed demand on backing template (wake-only, see DesiredStateResult.NamedSessionRoutedDemand)
@@ -74,6 +75,7 @@ type AwakeSessionBead struct {
 	ExplicitWake              bool      // explicit durable wake request is pending
 	DependencyOnly            bool      // only wakeable via dependency gate
 	NamedIdentity             string    // non-empty for named session beads
+	Alias                     string    // stable alias the session claims work under; "" for a rebinding pool slot
 	ConfiguredNamedSession    bool      // configured_named_session metadata is true
 	Pinned                    bool      // pin_awake durable wake reason
 	Drained                   bool      // state=="drained" or sleep_reason=="drained"
@@ -242,6 +244,16 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 				}
 			} else {
 				desired[ns.Identity] = reason
+			}
+		}
+	}
+
+	for _, bead := range input.SessionBeads {
+		if input.RoutedPoolWakeIDs[bead.ID] && !bead.ManualSession && !bead.ConfiguredNamedSession &&
+			bead.NamedIdentity == "" && !bead.DependencyOnly && !minActiveHardBlocked(bead, input.Now) &&
+			(bead.State == "asleep" || bead.Drained) {
+			if agent, ok := lookupAgent(bead.Template); ok && !agent.Suspended {
+				desired[bead.SessionName] = "routed-demand"
 			}
 		}
 	}
@@ -881,6 +893,13 @@ func sessionAssigneeMatches(named []AwakeNamedSession, bead AwakeSessionBead, as
 		return false
 	}
 	if assignee == bead.ID || assignee == bead.SessionName {
+		return true
+	}
+	// A session claims work under its alias first (session.AssigneeIdentifier),
+	// so a namepool member holding "rig/furiosa" work owns it. The bridge fills
+	// Alias only for stable aliases (stableAssignmentAliasForConfigInfo), never
+	// for a rebinding pool slot.
+	if bead.Alias != "" && assignee == bead.Alias {
 		return true
 	}
 	if bead.NamedIdentity != "" {

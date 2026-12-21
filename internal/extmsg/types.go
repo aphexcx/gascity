@@ -142,7 +142,7 @@ type DeliveryContextRecord struct {
 	LastPublishedAt   time.Time
 	LastMessageID     string
 	SourceSessionID   string
-	Metadata          map[string]string
+	Metadata          map[string]string `json:"Metadata,omitempty"`
 }
 
 // ExternalOriginEnvelope carries binding context for externally-originated messages.
@@ -208,23 +208,31 @@ const (
 	PublishFailureAuth PublishFailureKind = "auth"
 	// PublishFailureNotFound means the target conversation was not found.
 	PublishFailureNotFound PublishFailureKind = "not_found"
+	// PublishFailureUnknown means no definitive answer was received after dispatch.
+	PublishFailureUnknown PublishFailureKind = "unknown"
 )
 
 // PublishReceipt is the result of a publish attempt.
 //
-// Intentionally untagged: this struct is exposed via the Huma API as
+// This struct is exposed via the Huma API as
 // OutboundResult.Receipt at POST /extmsg/outbound, where the public
 // contract is PascalCase. The gc↔adapter HTTP callback wire (which
 // uses snake_case) is bridged in HTTPAdapter.Publish via an explicit
 // wire-shaped intermediate type, so domain-type tagging is not needed
 // to fix the silent-drop bug.
 type PublishReceipt struct {
-	MessageID    string
-	Conversation ConversationRef
-	Delivered    bool
-	FailureKind  PublishFailureKind
-	RetryAfter   time.Duration
-	Metadata     map[string]string
+	MessageID      string
+	Conversation   ConversationRef
+	Delivered      *bool  `nullable:"true" doc:"True for acceptance, false for a refusal, null when delivery is unknown. Never repost on null."`
+	IdempotencyKey string `json:"IdempotencyKey,omitempty" doc:"Caller key for the outbound receipt lookup."`
+	FailureKind    PublishFailureKind
+	RetryAfter     time.Duration
+	Metadata       map[string]string `json:"Metadata,omitempty"`
+}
+
+// Accepted reports whether the adapter confirmed delivery.
+func (r PublishReceipt) Accepted() bool {
+	return r.Delivered != nil && *r.Delivered
 }
 
 // ErrAdapterUnsupported is returned when the adapter does not support the requested operation.
@@ -266,7 +274,7 @@ type ConversationTranscriptRecord struct {
 	Attachments       []ExternalAttachment
 	SourceSessionID   string
 	CreatedAt         time.Time
-	Metadata          map[string]string
+	Metadata          map[string]string `json:"Metadata,omitempty"`
 }
 
 // MembershipBackfillPolicy controls how much transcript history a member receives.

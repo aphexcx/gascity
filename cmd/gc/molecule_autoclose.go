@@ -144,8 +144,12 @@ func doMoleculeAutocloseWith(store beads.Store, identity, storeRef string, rec e
 	// it. A stepless wisp (graph.v2 root with no expanded steps) then
 	// orphans and is re-routed to a fresh worker indefinitely. Reverse-
 	// resolve any live workflow roots whose source bead is this bead and
-	// close them once their own subtree is terminal.
-	autocloseRootsForSourceBead(graphStore, identity, storeRef, rec, beadID, stdout)
+	// close them once their own subtree is terminal. Only a bead carrying the
+	// workflow_id that launch stamps can be such a source, so every other close
+	// (order runs, mail, sessions, steps) skips the scan of every live bead.
+	if sourceworkflow.HasLaunchedWorkflow(bead) {
+		autocloseRootsForSourceBead(graphStore, identity, storeRef, rec, beadID, stdout)
+	}
 
 	rootID := strings.TrimSpace(bead.Metadata[beadmeta.RootBeadIDMetadataKey])
 	if rootID == "" {
