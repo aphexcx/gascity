@@ -2157,6 +2157,7 @@ type healthyManagedRuntimePublicationDeps struct {
 }
 
 func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath string, waitForScopes bool, deps healthyManagedRuntimePublicationDeps) error {
+	clearManagedDoltBusyIfIdle(cityPath)
 	if deps.currentPort(cityPath) != "" {
 		return nil
 	}

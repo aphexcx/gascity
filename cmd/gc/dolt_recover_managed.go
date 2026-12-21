@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 type managedDoltRecoverReport struct {
@@ -104,6 +107,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 			if err := admitLegacyManagedDoltLifecycle(cityPath); err != nil {
 				return report, err
 			}
+			clearManagedDoltBusyIfIdle(cityPath)
 			if err := ops.publish(cityPath); err != nil {
 				return report, fmt.Errorf("publish managed dolt runtime state: %w", err)
 			}
@@ -133,6 +137,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		if ready := observeExistingManagedDoltForRecovery(ctx, cityPath, host, observePort, user, recoverManagedDoltExistingObserveTimeout(timeout), &report); ready && recoverManagedDoltShouldReuseExisting(report.Port, port) {
 			report.Ready = true
 			report.Healthy = true
+			clearManagedDoltBusy(layout)
 			if err := ops.publish(cityPath); err != nil {
 				return report, fmt.Errorf("publish managed dolt runtime state: %w", err)
 			}
@@ -154,6 +159,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	case probeErr == nil && health.ReadOnly == "true":
 		report.DiagnosedReadOnly = true
 	case probeErr == nil && health.QueryReady && health.ReadOnly == "false":
+		clearManagedDoltBusy(layout)
 		report.Ready = true
 		report.Healthy = true
 		if err := recoverManagedDoltRepairRuntimeStateForHealthyPort(cityPath, port); err != nil {
@@ -165,7 +171,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		recoverManagedDoltPopulateReportFromRuntimeState(cityPath, port, &report)
 		return report, nil
 	case errors.As(probeErr, &timeoutErr) && timeoutErr.Timeout():
-		if pid := busyManagedDoltPID(ctx, cityPath, host, port, layout); pid > 0 {
+		if pid := busyManagedDoltPID(ctx, cityPath, host, port, layout); pid > 0 && !managedDoltBusyExpired(layout) {
 			report.Busy, report.HadPID, report.PID = true, true, pid
 			return report, fmt.Errorf("managed dolt busy, deferring recovery: %w", probeErr)
 		}
@@ -175,6 +181,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	}
 
 	stopReport, stopErr := ops.stop(cityPath, port)
+	clearManagedDoltBusy(layout)
 	report.HadPID = stopReport.HadPID
 	report.Forced = stopReport.Forced
 	if stopReport.PID > 0 {
@@ -276,6 +283,61 @@ func boundedRecoveryProbe[T any](ctx context.Context, probe func() (T, error)) (
 			return zero, err
 		}
 		return r.value, r.err
+	}
+}
+
+// Allow two normal health intervals for a slow server to answer.
+const managedDoltBusyLimit = time.Minute
+
+func managedDoltBusyPath(layout managedDoltRuntimeLayout) string {
+	return filepath.Join(layout.PackStateDir, "busy-since")
+}
+
+// The lifecycle lock serializes the first timeout across recovery processes.
+// A missing or untrustworthy timestamp must never authorize a restart.
+func managedDoltBusyExpired(layout managedDoltRuntimeLayout) bool {
+	path := managedDoltBusyPath(layout)
+	now := providerRecoverNow().UTC()
+	if data, err := os.ReadFile(path); err == nil {
+		if since, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(data))); err == nil && !since.After(now) {
+			return now.Sub(since) > managedDoltBusyLimit
+		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("reading managed dolt busy timestamp: %v", err)
+	}
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, []byte(now.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
+		log.Printf("writing managed dolt busy timestamp: %v", err)
+	}
+	return false
+}
+
+func clearManagedDoltBusy(layout managedDoltRuntimeLayout) {
+	if err := os.Remove(managedDoltBusyPath(layout)); err != nil && !os.IsNotExist(err) {
+		log.Printf("removing managed dolt busy timestamp: %v", err)
+	}
+}
+
+// Standalone stops and successful health checks run outside the lifecycle
+// lock. Do not create runtime state for a healthy city or wait on a restart.
+func clearManagedDoltBusyIfIdle(cityPath string) {
+	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+	if err != nil {
+		log.Printf("locating managed dolt busy timestamp: %v", err)
+		return
+	}
+	if _, err := os.Stat(managedDoltBusyPath(layout)); os.IsNotExist(err) {
+		return
+	}
+	lock, layout, err := openManagedDoltLifecycleLock(cityPath)
+	if err != nil {
+		log.Printf("opening managed dolt lock to clear busy timestamp: %v", err)
+		return
+	}
+	defer releaseManagedDoltLifecycleLock(lock)
+	if locked, err := tryManagedDoltLifecycleLock(lock); err != nil {
+		log.Printf("locking managed dolt to clear busy timestamp: %v", err)
+	} else if locked {
+		clearManagedDoltBusy(layout)
 	}
 }
 
