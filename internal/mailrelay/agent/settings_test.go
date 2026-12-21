@@ -44,6 +44,28 @@ gc = "/file/gc"
 	}
 }
 
+func TestDoorNotifySettings(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "agent.toml")
+	if err := os.WriteFile(file, []byte(`door-notify = "on"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"GC_MAIL_RELAY_CONFIG": file}
+	getenv := func(k string) string { return env[k] }
+	s, err := ResolveSettings(getenv, nil)
+	if err != nil || !s.DoorNotify {
+		t.Fatalf("file: want door notifications on, got %+v, %v", s, err)
+	}
+	env["GC_MAIL_RELAY_DOOR_NOTIFY"] = "off"
+	s, err = ResolveSettings(getenv, nil)
+	if err != nil || s.DoorNotify {
+		t.Fatalf("environment: want door notifications off, got %+v, %v", s, err)
+	}
+	if _, err := ResolveSettings(getenv, map[string]string{"door-notify": "typo"}); err == nil ||
+		!strings.Contains(err.Error(), "door-notify") || strings.Contains(err.Error(), "typo") {
+		t.Fatalf("expected a refusal naming only the setting, got %v", err)
+	}
+}
+
 func TestSettingsFileRefusesUnknownKeys(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "agent.toml")
 	if err := os.WriteFile(file, []byte(`relay = "https://relay.example"`+"\n"), 0o600); err != nil {

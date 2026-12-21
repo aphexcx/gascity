@@ -125,7 +125,13 @@ that one call, and only with the door token, which run makes anew in the state
 folder at each start, removes when it stops, and door-token hands to gc. Every
 other call through the door is refused. If the agent stops without removing
 the token, another local user could listen on the door's port and read what
-gc sends there; a token taken that way is refused once run starts again.`,
+gc sends there; a token taken that way is refused once run starts again.
+
+The door defaults to --door-notify off so gc retries --notify as plain mail.
+Set recipient wake lists and upgrade gc and the relay agent at every receiving
+city before starting with --door-notify on. Older agents discard flagged mail.
+Before rolling a receiver back, turn off all doors that send to it and let
+the upgraded receiver finish filing outstanding mail.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := resolveSettings(cmd, getenv)

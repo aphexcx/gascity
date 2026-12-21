@@ -591,12 +591,20 @@ func TestHealthShowsBothFailures(t *testing.T) {
 }
 
 func TestHourlyRetryDuringHeldRead(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testHourlyRetry(t, false) })
+	t.Run("notify", func(t *testing.T) { testHourlyRetry(t, true) })
+}
+
+func testHourlyRetry(t *testing.T, notify bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)
 		alpha.settings.Wait, alpha.settings.RequestLimit = 2*time.Hour, 3*time.Hour
 		rel := newScriptedRelay()
 		clock := newTestClock()
-		rel.add(1, seal(t, hub, alpha, "delayed", clock.Now(), mailTo("twin")))
+		m := mailTo("twin")
+		m.Notify = notify
+		rel.add(1, seal(t, hub, alpha, "delayed", clock.Now(), m))
 		ambiguous, fixed := newSessionCity(t, "twin", "twin"), newSessionCity(t, "twin")
 		var resolved atomic.Bool
 		api := roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -617,8 +625,13 @@ func TestHourlyRetryDuringHeldRead(t *testing.T) {
 		<-time.After(time.Hour)
 		synctest.Wait()
 		run.stop(t)
-		if len(fixed.inbox("twin")) != 1 || len(alpha.log.lines("filed-late ")) != 1 {
+		inbox := fixed.inbox("twin")
+		if len(inbox) != 1 || len(alpha.log.lines("filed-late ")) != 1 {
 			t.Fatal("mail was not filed in the background")
+		}
+		cmds := alpha.gc.commands()
+		if notify && (len(cmds) != 1 || !isWakeRequest(cmds[0], hub.id, inbox[0].ID)) || !notify && len(cmds) != 0 {
+			t.Fatalf("late filing with notify=%t ran %q", notify, cmds)
 		}
 	})
 }

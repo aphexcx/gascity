@@ -104,8 +104,8 @@ type notifyAnswer struct {
 
 // tell asks gc for the recipient's turn by the receiving city's own wake
 // policy, with the peer city that signed the mail as the sender, never human
-// and never the sender the mail writes: a recipient with a mail_wake_from
-// list is woken only when the list names city:<peer>. It returns gc's typed
+// and never the sender the mail writes. The recipient's mail_wake_from must
+// name city:<peer>. An empty list declines the request. It returns gc's typed
 // answer: asked, or declined with the policy's reason. A decline is not a
 // failure; the mail stays filed either way. The command carries no subject
 // and no sender name.

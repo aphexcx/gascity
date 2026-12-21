@@ -230,7 +230,7 @@ func mailPeer(path string) (string, bool) {
 // mail as this city, posts it to the relay, and answers as gc's API answers
 // a mail send. A mail it does not send gets the reason instead.
 func (dr *door) send(w http.ResponseWriter, r *http.Request, peer string) {
-	in, refusal := readMailSend(w, r)
+	in, refusal := readMailSend(w, r, dr.sender.s.DoorNotify)
 	if refusal == nil && !envelope.ValidCityID(peer) {
 		refusal = &doorRefusal{status: http.StatusNotFound, reason: "not-a-peer", detail: clipped(peer) + " is not a peer of this city"}
 	}
@@ -320,9 +320,9 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// readMailSend accepts gc's mail fields and optional turn request. A rig
-// names a mailbox local to the sender and cannot be relayed.
-func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInputBody, *doorRefusal) {
+// readMailSend refuses notify before posting unless all receivers are ready.
+// The single body.notify error lets gc retry once without the field.
+func readMailSend(w http.ResponseWriter, r *http.Request, doorNotify bool) (genclient.MailSendInputBody, *doorRefusal) {
 	var in genclient.MailSendInputBody
 	body := &bodyReader{r: http.MaxBytesReader(w, r.Body, maxDoorBody)}
 	dec := json.NewDecoder(body)
@@ -356,6 +356,8 @@ func readMailSend(w http.ResponseWriter, r *http.Request) (genclient.MailSendInp
 		return in, unprocessable("mistyped", "the field "+mistyped.Field+" is not what gc mail send writes", "")
 	case err != nil:
 		return in, unprocessable("unknown-field", "the request holds a field gc mail send does not write", "")
+	case in.Notify != nil && !doorNotify:
+		return in, unprocessable("notify", "turn requests are disabled on this door", "notify")
 	case in.Rig != nil:
 		return in, unprocessable("rig", "the door takes no rig field: a rig names a mailbox in this city, not in the peer city", "rig")
 	case strings.TrimSpace(in.To) == "":

@@ -28,6 +28,9 @@ func TestEndToEndBothWays(t *testing.T) {
 	rel := newRelayFixture(t, map[string]ed25519.PublicKey{"hub": hub.public(), "alpha": alpha.public()})
 	hubAPI, alphaAPI := newCityAPI(t, "hub", "writer"), newCityAPI(t, "alpha", "reader")
 
+	if err := hub.settings.set("door-notify", "on"); err != nil {
+		t.Fatal(err)
+	}
 	hubDoor := hub.openDoor(t, hub.deps(rel.transport, hubAPI.transport()))
 	alphaDoor := alpha.openDoor(t, alpha.deps(rel.transport, alphaAPI.transport()))
 	rel.recorder.await(t, "both agents to publish and ask", func() bool {
@@ -41,8 +44,8 @@ func TestEndToEndBothWays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sent.ID == "" || sent.From != "hub/writer" || sent.To != "reader" {
-		t.Fatalf("hub's door answered %+v", sent.Message)
+	if sent.ID == "" || sent.From != "hub/writer" || sent.To != "reader" || sent.Notified != nil {
+		t.Fatalf("hub's door answered %+v, want an unconfirmed receipt", sent)
 	}
 	alphaAPI.recorder.await(t, "alpha to file the mail", func() bool { return len(alphaAPI.inbox("reader")) == 1 })
 	got := alphaAPI.inbox("reader")[0]
