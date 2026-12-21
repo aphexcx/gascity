@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
@@ -646,6 +647,31 @@ func writeRecoveryRuntimeState(t *testing.T, cityPath string, pid, port int) {
 	}); err != nil {
 		t.Fatalf("writeDoltRuntimeStateFile: %v", err)
 	}
+}
+
+func TestRecoverManagedDoltDecisionDeadline(t *testing.T) {
+	city := setupRecoveryTestCity(t)
+	synctest.Test(t, func(t *testing.T) {
+		done := make(chan struct{})
+		ops := managedDoltRecoveryOps{
+			queryProbe: func(string, string, string) error {
+				defer close(done)
+				<-time.After(time.Minute)
+				return context.DeadlineExceeded
+			},
+			stop: func(string, string) (managedDoltStopReport, error) {
+				t.Fatal("stopped after decision deadline")
+				return managedDoltStopReport{}, nil
+			},
+		}
+		start := time.Now()
+		_, err := recoverManagedDoltProcessWithOps(city, "127.0.0.1", "3306", "root", "", time.Second, ops)
+		elapsed := time.Since(start)
+		<-done // Let the late diagnostic return inside the virtual clock.
+		if !errors.Is(err, context.DeadlineExceeded) || elapsed != time.Second {
+			t.Fatalf("decision took %s, err=%v, want deadline at 1s", elapsed, err)
+		}
+	})
 }
 
 func TestRecoverManagedDoltTimeoutThenRefusal(t *testing.T) {

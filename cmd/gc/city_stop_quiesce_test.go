@@ -287,11 +287,7 @@ func TestStoppedCityHealthDoesNotRecoverManagedDolt(t *testing.T) {
 	cityPath := t.TempDir()
 	writeMinimalCityToml(t, cityPath)
 	opsFile := writeStopLatchProviderFakes(t, cityPath)
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() {
-		lastBeadsProviderRecover.Delete(cityKey)
-		clearBeadsProviderStopped(cityPath)
-	})
+	t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
 
 	if err := shutdownBeadsProvider(cityPath); err != nil {
 		t.Fatalf("shutdownBeadsProvider: %v", err)
@@ -317,11 +313,7 @@ func TestStoppedCityBdRetryDoesNotRecoverManagedDolt(t *testing.T) {
 	cityPath := t.TempDir()
 	writeMinimalCityToml(t, cityPath)
 	writeStopLatchProviderFakes(t, cityPath)
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() {
-		lastBeadsProviderRecover.Delete(cityKey)
-		clearBeadsProviderStopped(cityPath)
-	})
+	t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
 
 	origRunner := beadsExecCommandRunnerWithEnv
 	origRecover := recoverManagedBDCommand
@@ -378,11 +370,7 @@ func TestStoppedCityBdReadRunsNoBd(t *testing.T) {
 	cityPath := t.TempDir()
 	writeMinimalCityToml(t, cityPath)
 	writeStopLatchProviderFakes(t, cityPath)
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() {
-		lastBeadsProviderRecover.Delete(cityKey)
-		clearBeadsProviderStopped(cityPath)
-	})
+	t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
 
 	origRunner, origCtxRunner := beadsExecCommandRunnerWithEnv, beadsExecCommandRunnerWithEnvContext
 	origRecover := recoverManagedBDCommand
@@ -682,11 +670,7 @@ func TestCityRecoveryWhileRunningAndAfterARestart(t *testing.T) {
 		cityPath := t.TempDir()
 		writeMinimalCityToml(t, cityPath)
 		opsFile := writeStopLatchProviderFakes(t, cityPath)
-		cityKey := normalizePathForCompare(cityPath)
-		t.Cleanup(func() {
-			lastBeadsProviderRecover.Delete(cityKey)
-			clearBeadsProviderStopped(cityPath)
-		})
+		t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
 		recovers := func() int {
 			_, r := countOps(readProviderOps(t, opsFile), "health", "recover")
 			return r
@@ -723,11 +707,7 @@ func TestCityRecoveryWhileRunningAndAfterARestart(t *testing.T) {
 		cityPath := t.TempDir()
 		writeMinimalCityToml(t, cityPath)
 		writeStopLatchProviderFakes(t, cityPath)
-		cityKey := normalizePathForCompare(cityPath)
-		t.Cleanup(func() {
-			lastBeadsProviderRecover.Delete(cityKey)
-			clearBeadsProviderStopped(cityPath)
-		})
+		t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
 		origRunner := beadsExecCommandRunnerWithEnv
 		origRecover := recoverManagedBDCommand
 		origSleep := bdCommandRetrySleep
@@ -791,11 +771,7 @@ func TestCityRecoveryWhileRunningAndAfterARestart(t *testing.T) {
 func TestStoppedCityStartedAgainPassesItsStoreAheadCheck(t *testing.T) {
 	clearInheritedBeadsEnv(t)
 	cityPath := initializedCityDir(t, t.TempDir())
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() {
-		lastBeadsProviderRecover.Delete(cityKey)
-		clearBeadsProviderStopped(cityPath)
-	})
+	t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
 	stubSchemaProbeScopes(t, "bd version 1.3.4 (x)", nil)
 	oldApplies := supervisorStoreAheadApplies
 	supervisorStoreAheadApplies = func(string) bool { return true }
@@ -875,11 +851,7 @@ func TestRestartedCityReadsItsStoresInGCStartsMigrationCheck(t *testing.T) {
 	// No provider health run while the env is built.
 	t.Setenv("GC_DOLT", "skip")
 	cityPath := initializedCityDir(t, t.TempDir())
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() {
-		lastBeadsProviderRecover.Delete(cityKey)
-		clearBeadsProviderStopped(cityPath)
-	})
+	t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
 	stubSchemaProbeScopes(t, "bd version 1.4.0 (x)", nil)
 	origRunner, origCtxRunner := beadsExecCommandRunnerWithEnv, beadsExecCommandRunnerWithEnvContext
 	t.Cleanup(func() {

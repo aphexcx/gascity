@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,6 +21,7 @@ type managedDoltRecoverReport struct {
 	Port              int
 	Healthy           bool
 	Restarted         bool
+	Busy              bool
 }
 
 type managedDoltRecoveryOps struct {
@@ -70,6 +73,8 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	// Refuse before opening or waiting on the legacy lock: that wait probes a
 	// listener and can publish state while a provider-owned scope is pending.
 	if err := admitLegacyManagedDoltLifecycle(cityPath); err != nil {
@@ -91,7 +96,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		return report, err
 	}
 	if !locked {
-		observed, acquired, waitErr := waitForManagedDoltLifecycleOrReady(cityPath, host, port, user, timeout, lockFile, layout, &report)
+		observed, acquired, waitErr := waitForManagedDoltLifecycleOrReady(ctx, cityPath, host, port, user, lockFile, &report)
 		if waitErr != nil {
 			return report, waitErr
 		}
@@ -125,7 +130,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		if alternatePort := recoverManagedDoltObservedPort(cityPath, port); alternatePort != "" {
 			observePort = alternatePort
 		}
-		if ready := observeExistingManagedDoltForRecovery(cityPath, host, observePort, user, recoverManagedDoltExistingObserveTimeout(timeout), &report); ready && recoverManagedDoltShouldReuseExisting(report.Port, port) {
+		if ready := observeExistingManagedDoltForRecovery(ctx, cityPath, host, observePort, user, recoverManagedDoltExistingObserveTimeout(timeout), &report); ready && recoverManagedDoltShouldReuseExisting(report.Port, port) {
 			report.Ready = true
 			report.Healthy = true
 			if err := ops.publish(cityPath); err != nil {
@@ -135,22 +140,38 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		}
 	}
 
-	if err := ops.queryProbe(host, port, user); err == nil {
-		health, healthErr := ops.healthCheck(host, port, user)
-		if healthErr == nil && health.ReadOnly == "true" {
-			report.DiagnosedReadOnly = true
-		} else if healthErr == nil && health.QueryReady && health.ReadOnly == "false" {
-			report.Ready = true
-			report.Healthy = true
-			if err := recoverManagedDoltRepairRuntimeStateForHealthyPort(cityPath, port); err != nil {
-				return report, err
-			}
-			if err := ops.publish(cityPath); err != nil {
-				return report, fmt.Errorf("publish managed dolt runtime state: %w", err)
-			}
-			recoverManagedDoltPopulateReportFromRuntimeState(cityPath, port, &report)
-			return report, nil
+	health, probeErr := boundedRecoveryProbe(ctx, func() (managedDoltSQLHealthReport, error) {
+		if err := ops.queryProbe(host, port, user); err != nil {
+			return managedDoltSQLHealthReport{}, err
 		}
+		if err := ctx.Err(); err != nil {
+			return managedDoltSQLHealthReport{}, err
+		}
+		return ops.healthCheck(host, port, user)
+	})
+	var timeoutErr net.Error
+	switch {
+	case probeErr == nil && health.ReadOnly == "true":
+		report.DiagnosedReadOnly = true
+	case probeErr == nil && health.QueryReady && health.ReadOnly == "false":
+		report.Ready = true
+		report.Healthy = true
+		if err := recoverManagedDoltRepairRuntimeStateForHealthyPort(cityPath, port); err != nil {
+			return report, err
+		}
+		if err := ops.publish(cityPath); err != nil {
+			return report, fmt.Errorf("publish managed dolt runtime state: %w", err)
+		}
+		recoverManagedDoltPopulateReportFromRuntimeState(cityPath, port, &report)
+		return report, nil
+	case errors.As(probeErr, &timeoutErr) && timeoutErr.Timeout():
+		if pid := busyManagedDoltPID(ctx, cityPath, host, port, layout); pid > 0 {
+			report.Busy, report.HadPID, report.PID = true, true, pid
+			return report, fmt.Errorf("managed dolt busy, deferring recovery: %w", probeErr)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return report, fmt.Errorf("managed dolt recovery decision: %w", err)
 	}
 
 	stopReport, stopErr := ops.stop(cityPath, port)
@@ -181,7 +202,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		return report, err
 	}
 
-	health, err := ops.healthCheck(host, strconv.Itoa(report.Port), user)
+	health, err = ops.healthCheck(host, strconv.Itoa(report.Port), user)
 	if err != nil {
 		return report, ops.failedCleanup(cityPath, report.PID, report.Port, err)
 	}
@@ -231,8 +252,52 @@ func cleanupFailedManagedDoltRecovery(cityPath string, pid, port int, cause erro
 	return errors.Join(joined...)
 }
 
+// Only diagnostics run in the worker. A late result cannot stop a server or
+// publish state, and the buffered send never waits for a caller that timed out.
+func boundedRecoveryProbe[T any](ctx context.Context, probe func() (T, error)) (T, error) {
+	type result struct {
+		value T
+		err   error
+	}
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	done := make(chan result, 1)
+	go func() {
+		value, err := probe()
+		done <- result{value, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case r := <-done:
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		return r.value, r.err
+	}
+}
+
+func busyManagedDoltPID(ctx context.Context, cityPath, host, port string, layout managedDoltRuntimeLayout) int {
+	for _, path := range []string{layout.StateFile, managedDoltStatePath(cityPath)} {
+		state, err := readDoltRuntimeStateFile(path)
+		if err != nil || !recoverManagedDoltRuntimeStateMatchesRequest(cityPath, port, state) || !pidAlive(state.PID) {
+			continue
+		}
+		dialer := net.Dialer{Timeout: 250 * time.Millisecond}
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(managedDoltConnectHost(host), strings.TrimSpace(port)))
+		if err != nil {
+			return 0
+		}
+		_ = conn.Close()
+		return state.PID
+	}
+	return 0
+}
+
 func managedDoltRecoverFields(report managedDoltRecoverReport) []string {
-	return []string{
+	fields := []string{
 		"diagnosed_read_only\t" + strconv.FormatBool(report.DiagnosedReadOnly),
 		"had_pid\t" + strconv.FormatBool(report.HadPID),
 		"forced\t" + strconv.FormatBool(report.Forced),
@@ -242,6 +307,10 @@ func managedDoltRecoverFields(report managedDoltRecoverReport) []string {
 		"healthy\t" + strconv.FormatBool(report.Healthy),
 		"restarted\t" + strconv.FormatBool(report.Restarted),
 	}
+	if report.Busy {
+		fields = append(fields, "busy\ttrue")
+	}
+	return fields
 }
 
 func recoverManagedDoltExistingObserveTimeout(timeout time.Duration) time.Duration {
@@ -352,14 +421,10 @@ func recoverManagedDoltRuntimeStateMatchesRequest(cityPath, requestedPort string
 	return true
 }
 
-func waitForManagedDoltLifecycleOrReady(cityPath, host, port, user string, timeout time.Duration, lockFile *os.File, _ managedDoltRuntimeLayout, report *managedDoltRecoverReport) (bool, bool, error) {
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	deadline := time.Now().Add(timeout)
+func waitForManagedDoltLifecycleOrReady(ctx context.Context, cityPath, host, port, user string, lockFile *os.File, report *managedDoltRecoverReport) (bool, bool, error) {
 	for {
 		if report != nil {
-			if ready := observeExistingManagedDoltForRecovery(cityPath, host, port, user, time.Second, report); ready {
+			if ready := observeExistingManagedDoltForRecovery(ctx, cityPath, host, port, user, time.Second, report); ready {
 				return true, false, nil
 			}
 		}
@@ -370,15 +435,18 @@ func waitForManagedDoltLifecycleOrReady(cityPath, host, port, user string, timeo
 		if locked {
 			return false, true, nil
 		}
-		if time.Now().After(deadline) {
-			return false, false, fmt.Errorf("timed out waiting for concurrent managed dolt lifecycle to finish")
+		select {
+		case <-ctx.Done():
+			return false, false, fmt.Errorf("timed out waiting for concurrent managed dolt lifecycle to finish: %w", ctx.Err())
+		case <-time.After(250 * time.Millisecond):
 		}
-		time.Sleep(250 * time.Millisecond)
 	}
 }
 
-func observeExistingManagedDoltForRecovery(cityPath, host, port, user string, timeout time.Duration, report *managedDoltRecoverReport) bool {
-	existing, err := assessExistingManagedDolt(cityPath, host, port, user, timeout)
+func observeExistingManagedDoltForRecovery(ctx context.Context, cityPath, host, port, user string, timeout time.Duration, report *managedDoltRecoverReport) bool {
+	existing, err := boundedRecoveryProbe(ctx, func() (managedDoltExistingReport, error) {
+		return assessExistingManagedDolt(cityPath, host, port, user, timeout)
+	})
 	if err != nil {
 		return false
 	}

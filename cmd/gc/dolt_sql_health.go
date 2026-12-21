@@ -480,9 +480,9 @@ func runManagedDoltSQLContext(parent context.Context, host, port, user string, a
 	if ctx.Err() == context.DeadlineExceeded {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
-			return "", fmt.Errorf("timed out after %s: %s", managedDoltSQLCommandTimeout, msg)
+			return "", fmt.Errorf("timed out after %s: %w: %s", managedDoltSQLCommandTimeout, ctx.Err(), msg)
 		}
-		return "", fmt.Errorf("timed out after %s", managedDoltSQLCommandTimeout)
+		return "", fmt.Errorf("timed out after %s: %w", managedDoltSQLCommandTimeout, ctx.Err())
 	}
 	if err == nil {
 		return string(out), nil
