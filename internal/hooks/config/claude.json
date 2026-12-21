@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset"
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset"
           }
         ]
       }

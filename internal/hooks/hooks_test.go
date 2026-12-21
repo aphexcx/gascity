@@ -178,9 +178,8 @@ func TestInstallClaude(t *testing.T) {
 func TestInstallClaudeSessionStartContextReset(t *testing.T) {
 	fs := fsys.NewFake()
 	const path = "/city/.gc/settings.json"
-	const prefix = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && `
-	const startup = prefix + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`
-	const reset = prefix + `gc hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset`
+	const startup = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`
+	const reset = canonicalGCPathPrefixAppend + managedGCBinInvocation + ` hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset`
 	for _, phase := range []string{"install", "reinstall"} {
 		if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
 			t.Fatalf("%s: %v", phase, err)
