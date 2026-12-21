@@ -1416,6 +1416,46 @@ func TestHookInjectDoesNotRunWorkQuery(t *testing.T) {
 	}
 }
 
+func TestHookRunOptionalPack(t *testing.T) {
+	city := setupPackExitCity(t)
+	exe := reexecGCTestBinaryForTests(t)
+	previous := hookRunExecutable
+	hookRunExecutable = func() (string, error) { return exe, nil }
+	t.Cleanup(func() { hookRunExecutable = previous })
+
+	for _, tc := range []struct {
+		name, binding, verb string
+		wantCode            int
+		wantOut             string
+	}{
+		{"absent binding", "missing", "hello", 0, ""},
+		{"absent verb", "backstage", "missing", 0, ""},
+		{"namespace only", "backstage", "repo", 0, ""},
+		{"present verb", "backstage", "hello", 42, "pack-before-exit\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			cmd := newHookCmd(&stdout, &stderr)
+			cmd.SetIn(strings.NewReader(`{"source":"compact"}`))
+			cmd.SetArgs([]string{"run", "--timeout", "15s", "--timeout-exit-code", "0", "--optional-pack", "--", "--city", city, tc.binding, tc.verb})
+			code := commandExitCode(cmd.Execute())
+			if code != tc.wantCode || stdout.String() != tc.wantOut || stderr.Len() != 0 {
+				t.Fatalf("got exit %d stdout %q stderr %q, want exit %d stdout %q and no stderr", code, stdout.String(), stderr.String(), tc.wantCode, tc.wantOut)
+			}
+		})
+	}
+}
+
+func TestHookRunOptionalPackTimeout(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	cmd := newHookCmd(&stdout, &stderr)
+	cmd.SetIn(strings.NewReader(""))
+	cmd.SetArgs([]string{"run", "--timeout", "1ns", "--timeout-exit-code", "0", "--optional-pack", "--", "missing", "hello"})
+	if err := cmd.Execute(); err != nil || stdout.Len() != 0 || !strings.Contains(stderr.String(), "timed out after 1ns") {
+		t.Fatalf("optional hook timeout: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+}
+
 func TestHookRunTimesOutAndFailsOpenWhenConfigured(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not available")
