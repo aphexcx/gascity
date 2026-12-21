@@ -1264,6 +1264,54 @@ func TestInjectShownPruneKeepsContextLostFilesForever(t *testing.T) {
 	}
 }
 
+// TestInjectShownRecordsAreOwnerOnly verifies that every file gc writes under
+// the city's runtime inject/shown folder, the mail record and the
+// context-lost count, has mode 0600 after a create and after a replace,
+// including a replace of a file an older build left world-readable.
+func TestInjectShownRecordsAreOwnerOnly(t *testing.T) {
+	assertMode := func(t *testing.T, path, when string) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("%s: stat %s: %v", when, path, err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("%s: %s mode = %04o, want 0600", when, filepath.Base(path), got)
+		}
+	}
+
+	t.Run("mail_record", func(t *testing.T) {
+		city := t.TempDir()
+		path := injectShownFilePath(city, "owner-session", injectShownMailSuffix)
+		saveInjectShownMailRecord(city, "owner-session", &injectShownMailRecord{ConversationKey: "epoch=1;hook=owner"})
+		assertMode(t, path, "after create")
+		saveInjectShownMailRecord(city, "owner-session", &injectShownMailRecord{ConversationKey: "epoch=1;hook=owner", ReadOffset: 10})
+		assertMode(t, path, "after replace")
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		saveInjectShownMailRecord(city, "owner-session", &injectShownMailRecord{ConversationKey: "epoch=1;hook=owner", ReadOffset: 20})
+		assertMode(t, path, "after replacing a 0644 file")
+	})
+
+	t.Run("context_lost_count", func(t *testing.T) {
+		city := t.TempDir()
+		path := injectShownFilePath(city, "owner-session", injectShownContextLostSuffix)
+		bumpInjectContextLostCount(city, "owner-session")
+		assertMode(t, path, "after create")
+		bumpInjectContextLostCount(city, "owner-session")
+		assertMode(t, path, "after replace")
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		bumpInjectContextLostCount(city, "owner-session")
+		assertMode(t, path, "after replacing a 0644 file")
+		if count, ok := readInjectContextLostCount(city, "owner-session"); !ok || count != 3 {
+			t.Fatalf("readInjectContextLostCount = (%d, %v), want (3, true)", count, ok)
+		}
+	})
+}
+
 func TestInjectShownHandoffAutoRaisesContextLostBeforeStoreOpen(t *testing.T) {
 	clearGCEnv(t)
 	disableManagedDoltRecoveryForTest(t)

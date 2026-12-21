@@ -53,6 +53,10 @@ const (
 	injectShownMailSuffix        = ".mail.json"
 	injectShownStepSuffix        = ".step.json"
 	injectShownContextLostSuffix = ".context-lost.json"
+
+	// injectShownFileMode is the mode of every file written under
+	// <city>/.gc/inject/shown/: the records are the session owner's alone.
+	injectShownFileMode os.FileMode = 0o600
 )
 
 // Test seams for deterministic clock, entropy, and stdin reads.
@@ -229,7 +233,7 @@ func bumpInjectContextLostCount(cityPath, sessionKey string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	_ = fsys.WriteFileAtomic(fsys.OSFS{}, path, encoded, 0o644)
+	_ = fsys.WriteFileAtomic(fsys.OSFS{}, path, encoded, injectShownFileMode)
 }
 
 func loadInjectShownMailRecord(cityPath, sessionKey string) (*injectShownMailRecord, bool, bool) {
@@ -274,7 +278,7 @@ func saveInjectShownMailRecord(cityPath, sessionKey string, rec *injectShownMail
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o644); err != nil {
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, injectShownFileMode); err != nil {
 		return
 	}
 	pruneInjectShownRecords(filepath.Dir(path), path, injectShownNow())
