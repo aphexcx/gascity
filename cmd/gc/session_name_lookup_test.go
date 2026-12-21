@@ -71,7 +71,7 @@ func TestCreatePoolSessionBead_UsesExplicitIDThroughCachingStore(t *testing.T) {
 			return mustMarshalBDIssueJSON(t, created, false), nil
 		case "show":
 			return mustMarshalBDIssueJSON(t, created, true), nil
-		case "list":
+		case "list", "query":
 			return []byte(`[]`), nil
 		case "update":
 			return nil, fmt.Errorf("unexpected bd update after explicit create: %v", args)
@@ -135,7 +135,7 @@ func TestCreatePoolSessionBeadWithAlias_WritesResolvedAliasInTheExplicitIDCreate
 			return mustMarshalBDIssueJSON(t, created, false), nil
 		case "show":
 			return mustMarshalBDIssueJSON(t, created, true), nil
-		case "list":
+		case "list", "query":
 			return []byte(`[]`), nil
 		case "update":
 			return nil, fmt.Errorf("unexpected bd update: the resolved session_name must land in the create write: %v", args)

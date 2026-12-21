@@ -236,6 +236,50 @@ func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *Session
 		// entries, so default to 0 (sessionlog's "no pagination"
 		// sentinel) rather than 1 compaction.
 		tail, _ := input.Compactions()
+		formatKey := "conversation"
+		if wantStructured {
+			formatKey = "structured"
+		} else if wantRaw {
+			formatKey = "raw"
+		}
+		includeThinking := wantStructured && input.IncludeThinking
+		// Skip caching structured reads when SessionKey is still unset so the
+		// worker handle runs derived-session-key persistence on first read.
+		canCache := !wantStructured || strings.TrimSpace(info.SessionKey) != ""
+		cacheKey := transcriptCacheKey{
+			sessionID:       info.ID,
+			sessionKey:      info.SessionKey,
+			template:        info.Template,
+			provider:        info.Provider,
+			path:            path,
+			format:          formatKey,
+			tail:            tail,
+			before:          before,
+			after:           after,
+			includeThinking: includeThinking,
+		}
+		var fpBefore transcriptFingerprint
+		var fpOK bool
+		if canCache && s.transcriptCache != nil {
+			fpBefore, fpOK = fingerprintTranscriptFile(path)
+			if fpOK {
+				if cached, ok := s.transcriptCache.get(cacheKey, fpBefore); ok {
+					return &IndexOutput[sessionTranscriptGetResponse]{
+						Index: s.latestIndex(),
+						Body:  cached,
+					}, nil
+				}
+			}
+		}
+		cachePut := func(resp sessionTranscriptGetResponse) {
+			if !canCache || !fpOK || s.transcriptCache == nil {
+				return
+			}
+			if fpAfter, ok := fingerprintTranscriptFile(path); ok && fpBefore.equal(fpAfter) {
+				s.transcriptCache.put(cacheKey, fpAfter, resp)
+			}
+		}
+
 		handle, handleErr := s.workerHandleForSession(store.Store, id)
 		if handleErr != nil {
 			return nil, humaSessionManagerError(handleErr)
@@ -267,9 +311,13 @@ func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *Session
 				StructuredMessages: messages,
 				Pagination:         history.Pagination,
 			}, input.IncludeThinking)
+			resp := structuredTranscriptResponseFromEvent(projection)
+			if !history.TranscriptMetaPending {
+				cachePut(resp)
+			}
 			return &IndexOutput[sessionTranscriptGetResponse]{
 				Index: s.latestIndex(),
-				Body:  structuredTranscriptResponseFromEvent(projection),
+				Body:  resp,
 			}, nil
 		}
 
@@ -286,16 +334,18 @@ func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *Session
 				}
 				return nil, apierr.Internal.Msg("reading session log: " + err.Error())
 			}
+			resp := sessionTranscriptGetResponse{
+				ID:         info.ID,
+				Template:   info.Template,
+				Provider:   info.Provider,
+				Format:     "raw",
+				Messages:   rawMessagesField(wrapRawFrameBytes(transcript.RawMessages)),
+				Pagination: transcript.Session.Pagination,
+			}
+			cachePut(resp)
 			return &IndexOutput[sessionTranscriptGetResponse]{
 				Index: s.latestIndex(),
-				Body: sessionTranscriptGetResponse{
-					ID:         info.ID,
-					Template:   info.Template,
-					Provider:   info.Provider,
-					Format:     "raw",
-					Messages:   rawMessagesField(wrapRawFrameBytes(transcript.RawMessages)),
-					Pagination: transcript.Session.Pagination,
-				},
+				Body:  resp,
 			}, nil
 		}
 
@@ -320,16 +370,18 @@ func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *Session
 			}
 			turns = append(turns, turn)
 		}
+		resp := sessionTranscriptGetResponse{
+			ID:         info.ID,
+			Template:   info.Template,
+			Provider:   info.Provider,
+			Format:     "conversation",
+			Turns:      turns,
+			Pagination: sess.Pagination,
+		}
+		cachePut(resp)
 		return &IndexOutput[sessionTranscriptGetResponse]{
 			Index: s.latestIndex(),
-			Body: sessionTranscriptGetResponse{
-				ID:         info.ID,
-				Template:   info.Template,
-				Provider:   info.Provider,
-				Format:     "conversation",
-				Turns:      turns,
-				Pagination: sess.Pagination,
-			},
+			Body:  resp,
 		}, nil
 	}
 

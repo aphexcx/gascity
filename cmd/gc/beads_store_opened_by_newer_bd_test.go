@@ -156,8 +156,9 @@ func TestBeadsSchemaMigrationDoctorReportOpenedByNewerBD(t *testing.T) {
 	if res.Status != doctor.StatusError {
 		t.Fatalf("status = %v, want error: %+v", res.Status, res)
 	}
-	if !strings.Contains(res.Message, "needs bd >= 1.4") || strings.Contains(res.Message, "v0") {
-		t.Fatalf("message = %q", res.Message)
+	// It names the fork's bd 1.4 build that the store needs.
+	if want := "cannot open it: the store needs bd >= 1.4; that bd is " + bd14ForkBuild; !strings.HasSuffix(res.Message, want) || strings.Contains(res.Message, "v0") {
+		t.Fatalf("message = %q, want it to end with %q", res.Message, want)
 	}
 	if !strings.Contains(res.FixHint, storeAheadRemedy) {
 		t.Fatalf("fix hint = %q, want the ahead remedy", res.FixHint)
@@ -191,15 +192,18 @@ func TestReconcileCitiesStoreOpenedByNewerBDRetriesEveryMinute(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			before := time.Now()
 			reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+			after := time.Now()
 			rec := initFailureRecordFor(cr, key)
 			if rec == nil {
 				t.Fatalf("no init failure record (stderr: %s)", stderr.String())
 			}
-			wait := rec.backoff.Sub(before)
-			gotAhead := wait > migrationPendingRetryInterval-5*time.Second && wait < migrationPendingRetryInterval+5*time.Second
-			if gotAhead != tt.wantAhead {
-				t.Fatalf("backoff = %s, want store-ahead class %v (stderr: %s)", wait, tt.wantAhead, stderr.String())
+			// Store-ahead re-checks every minute; any other failure here is
+			// a first transient one.
+			want := 10 * time.Second
+			if tt.wantAhead {
+				want = migrationPendingRetryInterval
 			}
+			assertInitFailureBackoff(t, rec, before, after, want)
 			if tt.wantAhead && !strings.Contains(stderr.String(), storeAheadRemedy) {
 				t.Fatalf("store-ahead log missing the remedy:\n%s", stderr.String())
 			}

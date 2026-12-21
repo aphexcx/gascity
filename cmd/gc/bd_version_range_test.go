@@ -84,6 +84,27 @@ func TestBDUnsupportedMessageNamesFoundVersionAndRange(t *testing.T) {
 	}
 }
 
+// The out-of-range hint names this fork's own bd builds, and never brew: brew
+// installs upstream's bd, which cannot open this fork's stores (v73 under its
+// bd 1.3.1, v78 under its bd 1.4.0). A city that pins its bd is asked to pin
+// one of them. A fork test.
+func TestBDOutOfRangeHintNamesTheForkBuilds(t *testing.T) {
+	const pin = "/opt/bd-1.5/bd"
+	for binary, want := range map[string]string{
+		"bd": "install " + wantForkBD13Build + " or " + bd14ForkBuild + ", or upgrade Gas City",
+		pin: "this city runs its pinned bd " + pin + " (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin " +
+			wantForkBD13Build + " or " + bd14ForkBuild + " instead, or upgrade Gas City",
+	} {
+		got := bdOutOfRangeFixHint(binary)
+		if got != want {
+			t.Fatalf("bdOutOfRangeFixHint(%s) =\n  %q\nwant\n  %q", binary, got, want)
+		}
+		if strings.Contains(got, "brew") || strings.Contains(got, "release") {
+			t.Fatalf("bdOutOfRangeFixHint(%s) = %q sends the operator to a released bd", binary, got)
+		}
+	}
+}
+
 // stubBdRangeDeps makes every dependency present and answers `<bin> version`
 // with the given bd and dolt lines. A name that is already an absolute path (a
 // workspace bd pin) is found as itself, as exec.LookPath finds it.
@@ -143,8 +164,8 @@ func TestCheckHardDependenciesRefusesBdAtOrAboveCeiling(t *testing.T) {
 			if missing[0].name != want {
 				t.Fatalf("missing[0].name = %q, want %q", missing[0].name, want)
 			}
-			if !strings.Contains(missing[0].installHint, "install a bd 1.3.x or 1.4.x release") {
-				t.Fatalf("installHint = %q, want the supported-series hint", missing[0].installHint)
+			if !strings.Contains(missing[0].installHint, "install "+wantForkBD13Build+" or "+bd14ForkBuild) {
+				t.Fatalf("installHint = %q, want the supported builds hint", missing[0].installHint)
 			}
 		})
 	}
@@ -510,8 +531,8 @@ func TestBDVersionRangeDoctorReport(t *testing.T) {
 		wantStatus doctor.CheckStatus
 		wantMsg    string
 	}{
-		{name: "bd 1.3 ok", line: "bd version 1.3.4", wantStatus: doctor.StatusOK, wantMsg: "bd 1.3.4 (supported)"},
-		{name: "bd 1.4 ok", line: "bd version 1.4.0-rc.4 (Build: x)", wantStatus: doctor.StatusOK, wantMsg: "bd 1.4.0-rc.4 (supported; uses the bd CLI for all stores)"},
+		{name: "bd 1.3 ok", line: "bd version 1.3.4", wantStatus: doctor.StatusOK, wantMsg: "bd 1.3.4 (supported; an older release series than this gc's linked beads library v1.4.0, so gc serves its bd-provider city and rig stores through the bd CLI and refuses a beads-workspace binding)"},
+		{name: "bd 1.4 ok", line: "bd version 1.4.0-rc.4 (Build: x)", wantStatus: doctor.StatusOK, wantMsg: "bd 1.4.0-rc.4 (supported)"},
 		{name: "bd 1.5 error", line: "bd version 1.5.0", wantStatus: doctor.StatusError, wantMsg: "v1.5.0"},
 		{name: "bd 1.2 error", line: "bd version 1.2.2", wantStatus: doctor.StatusError, wantMsg: "v1.2.2"},
 		{name: "bd 1.5 guard warn", line: "bd version 1.5.0", guard: "warn", wantStatus: doctor.StatusWarning, wantMsg: bdVersionGuardEnv + "=warn"},

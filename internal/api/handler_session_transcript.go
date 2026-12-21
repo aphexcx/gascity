@@ -86,6 +86,68 @@ func (s *Server) handleSessionTranscript(w http.ResponseWriter, r *http.Request)
 				tail = n
 			}
 		}
+		formatKey := "conversation"
+		if wantStructured {
+			formatKey = "structured"
+		} else if wantRaw {
+			formatKey = "raw"
+		}
+		canCache := !wantStructured || strings.TrimSpace(info.SessionKey) != ""
+		cacheKey := transcriptCacheKey{
+			sessionID:       info.ID,
+			sessionKey:      info.SessionKey,
+			template:        info.Template,
+			provider:        info.Provider,
+			path:            path,
+			format:          formatKey,
+			tail:            tail,
+			before:          before,
+			after:           after,
+			includeThinking: includeThinking,
+		}
+		var fpBefore transcriptFingerprint
+		var fpOK bool
+		if canCache && s.transcriptCache != nil {
+			fpBefore, fpOK = fingerprintTranscriptFile(path)
+			if fpOK {
+				if cached, ok := s.transcriptCache.get(cacheKey, fpBefore); ok {
+					switch {
+					case wantStructured:
+						writeJSON(w, http.StatusOK, cached)
+					case wantRaw:
+						msgs := []SessionRawMessageFrame{}
+						if cached.Messages != nil {
+							msgs = *cached.Messages
+						}
+						writeJSON(w, http.StatusOK, sessionRawTranscriptResponse{
+							ID:         cached.ID,
+							Template:   cached.Template,
+							Format:     cached.Format,
+							Messages:   msgs,
+							Pagination: cached.Pagination,
+						})
+					default:
+						writeJSON(w, http.StatusOK, sessionTranscriptResponse{
+							ID:         cached.ID,
+							Template:   cached.Template,
+							Format:     cached.Format,
+							Turns:      cached.Turns,
+							Pagination: cached.Pagination,
+						})
+					}
+					return
+				}
+			}
+		}
+		cachePut := func(resp sessionTranscriptGetResponse) {
+			if !canCache || !fpOK || s.transcriptCache == nil {
+				return
+			}
+			if fpAfter, ok := fingerprintTranscriptFile(path); ok && fpBefore.equal(fpAfter) {
+				s.transcriptCache.put(cacheKey, fpAfter, resp)
+			}
+		}
+
 		if wantStructured {
 			history, historyErr := handle.History(worker.WithoutOperationEvents(r.Context()), worker.HistoryRequest{
 				TailCompactions: tail,
@@ -111,7 +173,11 @@ func (s *Server) handleSessionTranscript(w http.ResponseWriter, r *http.Request)
 				StructuredMessages: messages,
 				Pagination:         history.Pagination,
 			}, includeThinking)
-			writeJSON(w, http.StatusOK, structuredTranscriptResponseFromEvent(projection))
+			resp := structuredTranscriptResponseFromEvent(projection)
+			if !history.TranscriptMetaPending {
+				cachePut(resp)
+			}
+			writeJSON(w, http.StatusOK, resp)
 			return
 		}
 
@@ -126,11 +192,20 @@ func (s *Server) handleSessionTranscript(w http.ResponseWriter, r *http.Request)
 				writeTranscriptReadError(w, err, "reading session log")
 				return
 			}
+			frames := wrapRawFrameBytes(transcript.RawMessages)
+			cachePut(sessionTranscriptGetResponse{
+				ID:         info.ID,
+				Template:   info.Template,
+				Provider:   info.Provider,
+				Format:     "raw",
+				Messages:   rawMessagesField(frames),
+				Pagination: transcript.Session.Pagination,
+			})
 			writeJSON(w, http.StatusOK, sessionRawTranscriptResponse{
 				ID:         info.ID,
 				Template:   info.Template,
 				Format:     "raw",
-				Messages:   wrapRawFrameBytes(transcript.RawMessages),
+				Messages:   frames,
 				Pagination: transcript.Session.Pagination,
 			})
 			return
@@ -155,6 +230,14 @@ func (s *Server) handleSessionTranscript(w http.ResponseWriter, r *http.Request)
 			}
 			turns = append(turns, turn)
 		}
+		cachePut(sessionTranscriptGetResponse{
+			ID:         info.ID,
+			Template:   info.Template,
+			Provider:   info.Provider,
+			Format:     "conversation",
+			Turns:      turns,
+			Pagination: sess.Pagination,
+		})
 		writeJSON(w, http.StatusOK, sessionTranscriptResponse{
 			ID:         info.ID,
 			Template:   info.Template,

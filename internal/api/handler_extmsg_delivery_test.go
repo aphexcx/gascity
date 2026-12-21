@@ -115,7 +115,7 @@ func notifyDeliveryFixture(t *testing.T) (*fakeState, *Server, extmsg.Conversati
 		ScopeID:        "guild-1",
 		Provider:       "slack",
 		AccountID:      "acct-1",
-		ConversationID: "C0ASAPRETDK",
+		ConversationID: "C0EXAMPLE01",
 		Kind:           extmsg.ConversationRoom,
 	}
 	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}
@@ -173,7 +173,7 @@ func TestExtmsgNotifyMembersReceiptMatchesWhatWasActuallySent(t *testing.T) {
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation: ref,
-		ActorDisplay: "Afik",
+		ActorDisplay: "Alice",
 		ActorKind:    "human",
 		Text:         "ship it",
 	})
@@ -242,7 +242,7 @@ func TestExtmsgNotifyMembersReceiptCannotClaimDeliveryWhenRuntimeFails(t *testin
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation: ref,
-		ActorDisplay: "Afik",
+		ActorDisplay: "Alice",
 		ActorKind:    "human",
 		Text:         "ship it",
 	})
@@ -307,7 +307,7 @@ func TestExtmsgNotifyMembersReportsUnresolvableMemberAsUndelivered(t *testing.T)
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation: ref,
-		ActorDisplay: "Afik",
+		ActorDisplay: "Alice",
 		ActorKind:    "human",
 		Text:         "anyone home?",
 	})
@@ -363,7 +363,7 @@ func TestExtmsgNotifyMembersReceiptHonorsRuntimeThatDeclinesToVouch(t *testing.T
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation: ref,
-		ActorDisplay: "Afik",
+		ActorDisplay: "Alice",
 		ActorKind:    "human",
 		Text:         "ship it",
 	})
@@ -484,10 +484,10 @@ func TestExtmsgNotifyMembersReportsUnconfirmedSubmitAsPendingWithFullBytes(t *te
 
 	outcomes, notifyErr := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
 		Conversation:      ref,
-		ActorDisplay:      "Taylor",
+		ActorDisplay:      "Bob",
 		ActorKind:         "human",
 		Text:              "are we still on for 3?",
-		ProviderMessageID: "1787905440.672959",
+		ProviderMessageID: "1722222222.000300",
 	})
 	if notifyErr != nil {
 		t.Fatalf("extmsgNotifyMembers: %v", notifyErr)
@@ -535,7 +535,7 @@ func TestExtmsgOwnershipLossCarriesTerminalHoldThroughReceipt(t *testing.T) {
 	defer turn.Finish()
 	id := first.ReceiptID
 	members, err := srv.extmsgNotifyMembers(context.Background(), extmsgNotifyBroadcast{
-		Conversation: ref, ActorDisplay: "Taylor", ActorKind: "human", Text: msg.Text, ProviderMessageID: msg.ProviderMessageID,
+		Conversation: ref, ActorDisplay: "Bob", ActorKind: "human", Text: msg.Text, ProviderMessageID: msg.ProviderMessageID,
 	})
 	if err != nil || len(members) != 2 {
 		t.Fatalf("notify: members=%+v err=%v", members, err)
@@ -606,9 +606,9 @@ func TestHandleExtMsgInboundRedeliveryRetriesAfterFailedNotify(t *testing.T) {
 
 	body := map[string]any{
 		"message": map[string]any{
-			"provider_message_id": "1785354286.000100",
+			"provider_message_id": "1711111111.000100",
 			"conversation":        conversationBody(ref),
-			"actor":               map[string]any{"id": "user-1", "display_name": "Afik", "is_bot": false},
+			"actor":               map[string]any{"id": "user-1", "display_name": "Alice", "is_bot": false},
 			"text":                "ship it",
 			"received_at":         time.Now().UTC().Format(time.RFC3339),
 		},

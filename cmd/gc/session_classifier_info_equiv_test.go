@@ -1449,7 +1449,7 @@ func TestSessionClassifierInfoEquivalence(t *testing.T) {
 	}
 	// The rapid-crash-candidate fixture must classify ExitRapidCrash under alive=false
 	// so sessionExitFactsInfo is exercised on the crash lane, not a both-ExitNone pass.
-	if got := session.DecideSessionExit(sessionExitFactsInfo(sessiontest.SeedBead(t, beadsByShape["rapid-crash-candidate"]), leaseCfg, false, nil, clk)); got != session.ExitRapidCrash {
+	if got := session.DecideSessionExit(sessionExitFactsInfo(sessiontest.SeedBead(t, beadsByShape["rapid-crash-candidate"]), leaseCfg, false, nil, clk, time.Time{})); got != session.ExitRapidCrash {
 		t.Fatalf("DecideSessionExit(rapid-crash-candidate, alive=false) = %v; want ExitRapidCrash — fixture no longer exercises the crash lane", got)
 	}
 	// stableLongEnoughInfo must be true on the old-marker fixture (past RFC3339
@@ -1927,14 +1927,14 @@ func TestSessionExitFactsInfo(t *testing.T) {
 		"last_woke_at": recent,
 	}))
 	// Field threading: liveness and the verbatim last_woke_at mirror.
-	dead := sessionExitFactsInfo(info, cfg, false, nil, clk)
+	dead := sessionExitFactsInfo(info, cfg, false, nil, clk, time.Time{})
 	if dead.Alive {
 		t.Error("Alive should thread false")
 	}
 	if dead.LastWokeAt != recent {
 		t.Errorf("LastWokeAt = %q, want %q", dead.LastWokeAt, recent)
 	}
-	if !sessionExitFactsInfo(info, cfg, true, nil, clk).Alive {
+	if !sessionExitFactsInfo(info, cfg, true, nil, clk, time.Time{}).Alive {
 		t.Error("Alive should thread true")
 	}
 	// A dead session that woke recently, with no deliberate sleep and no pending

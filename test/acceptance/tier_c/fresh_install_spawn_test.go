@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,10 +19,7 @@ import (
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 )
 
-var (
-	agentsRunningPattern = regexp.MustCompile(`(?m)^\s*(\d+)/(\d+)\s+agents running\b`)
-	createdBeadPattern   = regexp.MustCompile(`(?m)^Created (\S+)\b`)
-)
+var createdBeadPattern = regexp.MustCompile(`(?m)^Created (\S+)\b`)
 
 type freshInstallSlingResult struct {
 	CityDir            string
@@ -307,22 +303,6 @@ func runGCWithTimeout(timeout time.Duration, env *helpers.Env, dir string, args 
 		return string(out), fmt.Errorf("timed out after %s", timeout)
 	}
 	return string(out), err
-}
-
-func parseRunningAgents(status string) (int, int, bool) {
-	match := agentsRunningPattern.FindStringSubmatch(status)
-	if len(match) != 3 {
-		return 0, 0, false
-	}
-	running, err := strconv.Atoi(match[1])
-	if err != nil {
-		return 0, 0, false
-	}
-	total, err := strconv.Atoi(match[2])
-	if err != nil {
-		return 0, 0, false
-	}
-	return running, total, true
 }
 
 func parseCreatedBeadID(output string) string {

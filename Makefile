@@ -1,4 +1,4 @@
-GOLANGCI_LINT_VERSION := 2.12.0
+GOLANGCI_LINT_VERSION := 2.14.0
 BUILDX_VERSION := 0.21.2
 
 # Resolve once, before any Go probes. The fallback supports make -f from a
@@ -314,6 +314,12 @@ check-gomod-replace:
 ## check-core-boundary: guard the open-core boundary (no commercial coupling in the OSS module)
 check-core-boundary:
 	bash scripts/check-core-boundary.sh
+
+## check-private-values: refuse the private values and the run capture this public tree removed
+.PHONY: check-private-values
+check-private-values:
+	PYTHONDONTWRITEBYTECODE=1 python3 -S -m unittest discover -s scripts -p 'test_check_private_values.py'
+	PYTHONDONTWRITEBYTECODE=1 python3 -S scripts/check-private-values.py
 
 ## check-native-dependency-surface: guard native beads dependency and binary growth
 check-native-dependency-surface:

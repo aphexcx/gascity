@@ -117,7 +117,11 @@ func (c *relayClient) call(ctx context.Context, method, route string, body []byt
 	if method == http.MethodPost && resp.StatusCode == http.StatusTooManyRequests {
 		switch resp.Header.Get(relay.LimitHeader) {
 		case "queue":
-			return resp.StatusCode, nil, errors.New("relay refused the mail with HTTP 429: recipient queue full")
+			// The relay gives one limit for the recipient's whole queue, for
+			// the part of it this city may fill, and for the half of it that
+			// senders other than the hub fill together; each frees as the
+			// recipient reads.
+			return resp.StatusCode, nil, errors.New("relay refused the mail with HTTP 429: recipient queue full, this city's share of it used up, or the half of it that senders other than the hub share used up, until the recipient reads")
 		case "rate":
 			return resp.StatusCode, nil, errors.New("relay refused the mail with HTTP 429: post rate exceeded")
 		}

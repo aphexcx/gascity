@@ -363,6 +363,7 @@ func (p startPhaseTimings) formatLog() string {
 }
 
 type startExecutionOptions struct {
+	controllerStartedAt            time.Time
 	async                          bool
 	asyncFollowUp                  func()
 	asyncLimiter                   *asyncStartLimiter
@@ -384,6 +385,7 @@ type startExecutionOptions struct {
 	deferSessionClosesOnBoot  bool
 	readyAssignedFlags        []bool
 	poolStartDeferredTriggers workStartDeferrals
+	refusedPoolCreates        refusedPoolCreates
 	assignedWorkStoreRefs     []string
 	// cityPoolDemandTemplates is DesiredStateResult.cityPoolDemandTemplates for
 	// the snapshot this pass reconciles. Nil rules no pool's scaled wake.
@@ -487,6 +489,13 @@ func resolveStartStabilityWaiter(waiter startStabilityWaiter) startStabilityWait
 func withWarmClaimProbe(probe warmClaimTriggerProbe) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.warmClaimProbe = probe
+	}
+}
+
+func withControllerStartedAt(start time.Time) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		// last_woke_at is persisted at RFC3339 second precision.
+		opts.controllerStartedAt = start.Truncate(time.Second)
 	}
 }
 
@@ -2417,7 +2426,12 @@ func startPreparedStartCandidate(
 	if err != nil {
 		return true, err
 	}
-	return handle.StartResolvedWithPreparation(ctx, item.cfg.Command, item.cfg, prepare)
+	started, err := handle.StartResolvedWithPreparation(ctx, item.cfg.Command, item.cfg, prepare)
+	if retry := item.candidate.tp.routedPoolRetry; started && retry != nil {
+		retry.started.Store(true)
+		retry.starts.Add(1)
+	}
+	return started, err
 }
 
 func runtimeObservationLive(obs worker.LiveObservation) bool {

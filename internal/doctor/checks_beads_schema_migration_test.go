@@ -6,6 +6,10 @@ import (
 	"testing"
 )
 
+// testForkBD14Build is the bd 1.4 build the gc command names for this fork
+// (BeadsSchemaMigrationReport.BD14Build).
+const testForkBD14Build = "bd 1.4.0 built from aphexcx/beads 4b7a02d019de (schema v78)"
+
 func runSchemaMigrationCheck(rep BeadsSchemaMigrationReport, err error) *CheckResult {
 	return NewBeadsSchemaMigrationCheck(func() (BeadsSchemaMigrationReport, error) { return rep, err }).Run(&CheckContext{})
 }
@@ -55,6 +59,60 @@ func TestBeadsSchemaMigrationCheckRows(t *testing.T) {
 			wantStatus:  StatusError,
 			wantMessage: []string{"city, rig frontend", "needs bd >= 1.4"},
 			wantDetail:  "store needs bd >= 1.4; install bd 1.4.x",
+		},
+		{
+			// This fork's stores: v73 under its bd 1.3.1, v78 under its bd
+			// 1.4.0 (upstream's are v66 and v74).
+			name: "fork bd 1.3.1, a store fork bd 1.4.0 migrated",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.1", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "ahead", DBVersion: 78, BinaryVersion: 73},
+			}},
+			wantStatus:  StatusError,
+			wantMessage: []string{"city is at schema v78", "the store needs bd >= 1.4"},
+		},
+		{
+			// The caller names this fork's bd 1.4 build; the message says
+			// which bd the store needs.
+			name: "fork bd 1.3.1, a store fork bd 1.4.0 migrated, the build named",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.1", Probed: true, AheadOnly: true, BD14Build: testForkBD14Build, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "ahead", DBVersion: 78, BinaryVersion: 73},
+			}},
+			wantStatus:  StatusError,
+			wantMessage: []string{"city is at schema v78", "(v73): the store needs bd >= 1.4; that bd is " + testForkBD14Build},
+		},
+		{
+			name: "bd 1.3 opened by a newer bd, the build named",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.1", Probed: true, AheadOnly: true, BD14Build: testForkBD14Build, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "ahead", OpenedByNewerBD: true},
+			}},
+			wantStatus:  StatusError,
+			wantMessage: []string{"cannot open it: the store needs bd >= 1.4; that bd is " + testForkBD14Build},
+		},
+		{
+			// Upstream's bd 1.4.0 knows v74: a store the fork's bd 1.4.0
+			// migrated needs the fork's build, not "bd >= 1.4".
+			name: "upstream bd 1.4.0, a store fork bd 1.4.0 migrated",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.4.0", Probed: true, BD14Build: testForkBD14Build, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "ahead", DBVersion: 78, BinaryVersion: 74},
+			}},
+			wantStatus:  StatusError,
+			wantMessage: []string{"city is at schema v78", "(v74): the store needs " + testForkBD14Build},
+		},
+		{
+			name: "a bd 1.4 prerelease counts as bd 1.4",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.4.0-rc.4", Probed: true, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "ahead", DBVersion: 78, BinaryVersion: 74},
+			}},
+			wantStatus:  StatusError,
+			wantMessage: []string{"(v74): the store needs a newer bd than bd 1.4.0-rc.4"},
+		},
+		{
+			name: "fork bd 1.3.1, a store past fork bd 1.4.0's schema",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.1", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "ahead", DBVersion: 79, BinaryVersion: 73},
+			}},
+			wantStatus:  StatusError,
+			wantMessage: []string{"city is at schema v79", "the store needs a newer bd than bd 1.3.1"},
 		},
 		{
 			name: "bd 1.3 stores readable",

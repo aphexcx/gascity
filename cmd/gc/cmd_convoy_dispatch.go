@@ -1053,7 +1053,7 @@ func controlGraphStore(cityPath, storePath string, cfg *config.City, scopeStore 
 func openControlStoreAtForCity(storePath, cityPath string, cfg *config.City) (beads.Store, error) {
 	scopeRoot := resolveStoreScopeRoot(cityPath, storePath)
 	provider := rawBeadsProviderForScope(scopeRoot, cityPath)
-	if provider == "file" || strings.HasPrefix(provider, "exec:") {
+	if !controlStoreIsBdCLI(provider) {
 		return openStoreAtForCity(storePath, cityPath)
 	}
 	if samePath(scopeRoot, cityPath) {
@@ -1079,6 +1079,14 @@ func openControlStoreAtForCity(storePath, cityPath string, cfg *config.City) (be
 	return openControlBdStoreThroughFactory(scopeRoot, cityPath, provider, cfg, func() (beads.Store, error) {
 		return controlBdStoreForRig(scopeRoot, cityPath, cfg), nil
 	})
+}
+
+// controlStoreIsBdCLI reports whether openControlStoreAtForCity opens a scope
+// of this provider as the bd CLI, where every read is a bd process. A file or
+// exec provider opens through openStoreAtForCity instead. The bd path never
+// opens the native store (see openControlBdStoreThroughFactory).
+func controlStoreIsBdCLI(provider string) bool {
+	return provider != "file" && !strings.HasPrefix(provider, "exec:")
 }
 
 // findBeadScopeAcrossStores tries the city store first, then all rig stores,

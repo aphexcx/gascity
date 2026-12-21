@@ -564,6 +564,13 @@ export const zExtMsgOutboundInputBody = z.object({
     text: z.string().optional()
 });
 
+export const zExtMsgOutboundReceiptOutputBody = z.object({
+    Delivered: z.boolean().nullable(),
+    FailureKind: z.string(),
+    IdempotencyKey: z.string(),
+    MessageID: z.string()
+});
+
 export const zExtMsgParticipantRemoveInputBody = z.object({
     group_id: z.string().min(1),
     handle: z.string().min(1)
@@ -1437,8 +1444,9 @@ export const zProviderUpdateInputBody = z.object({
 
 export const zPublishReceipt = z.object({
     Conversation: zConversationRef,
-    Delivered: z.boolean(),
+    Delivered: z.boolean().nullable(),
     FailureKind: z.string(),
+    IdempotencyKey: z.string().optional(),
     MessageID: z.string(),
     Metadata: z.record(z.string(), z.string()).optional(),
     RetryAfter: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
@@ -8693,6 +8701,20 @@ export const zPostV0CityByCityNameExtmsgOutboundPath = z.object({
  * OK
  */
 export const zPostV0CityByCityNameExtmsgOutboundResponse = zOutboundResult;
+
+export const zGetV0CityByCityNameExtmsgOutboundReceiptPath = z.object({
+    cityName: z.string().min(1).regex(/\S/)
+});
+
+export const zGetV0CityByCityNameExtmsgOutboundReceiptQuery = z.object({
+    session_id: z.string().min(1),
+    idempotency_key: z.string().min(1)
+});
+
+/**
+ * OK
+ */
+export const zGetV0CityByCityNameExtmsgOutboundReceiptResponse = zExtMsgOutboundReceiptOutputBody;
 
 export const zDeleteV0CityByCityNameExtmsgParticipantsBody = zExtMsgParticipantRemoveInputBody;
 

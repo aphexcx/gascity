@@ -26,6 +26,7 @@ import (
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 // providerLifecycleLaunchctlGetenv reads a value from `launchctl getenv` on
@@ -194,6 +195,8 @@ func isRetryableManagedDoltLifecycleError(err error) bool {
 // Called by gc start and controller config reload. Rigs must have absolute
 // paths before calling (resolve relative paths first).
 func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer) error {
+	// Starting the city lifts the stop latch, so its provider recovers again.
+	clearBeadsProviderStopped(cityPath)
 	if err := ensureFreshRigProviderOwnership(cityPath, cfg); err != nil {
 		return err
 	}
@@ -1627,7 +1630,7 @@ func runProviderOwnedOpStrict(parent context.Context, timeout time.Duration, scr
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	start := time.Now()
-	err := cmd.Run()
+	err := processgroup.RunCommand(ctx, cmd)
 	traceProviderScriptCall(script, providerScriptTraceDir(environ), args, start, err)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1716,7 +1719,12 @@ func ensureBeadsProvider(cityPath string) error {
 // For that reason it first stops the city's nudge pollers, the long-lived
 // readers the city itself spawns (#6857), and then stops the store even if a
 // poller could not be stopped.
+//
+// Before either, it latches the city stopped (beadsProviderStopped): a reader
+// this process still has that finds the server gone is refused recovery rather
+// than starting the server again, until the city starts.
 func shutdownBeadsProvider(cityPath string) error {
+	latchBeadsProviderStopped(cityPath)
 	pollersErr := stopCityNudgePollers(cityPath)
 	storeErr := stopBeadsProviderBackend(cityPath)
 	if pollersErr == nil {
@@ -2196,6 +2204,12 @@ func healthBeadsProvider(cityPath string) error {
 func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForScopes bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	// A stopped city is neither probed nor recovered: every branch below
+	// answers a failed probe with recovery, and a proxied scope's probe is
+	// itself a read that restarts its server.
+	if beadsProviderStopped(cityPath) {
+		return errBeadsProviderStopped
 	}
 	if owned, err := cityScopeProviderOwned(cityPath); err != nil {
 		return err
@@ -3438,7 +3452,7 @@ func runProviderProbe(script, cityPath, provider string) bool {
 		cmd.Env = env
 	}
 	start := time.Now()
-	err := cmd.Run()
+	err := processgroup.RunCommand(ctx, cmd)
 	traceProviderScriptCall(script, cityPath, []string{"probe"}, start, err)
 	return err == nil
 }
@@ -3961,7 +3975,7 @@ func runProviderOpWithEnvContext(parent context.Context, script string, environ 
 	cmd.Stderr = &stderr
 
 	start := time.Now()
-	err := cmd.Run()
+	err := processgroup.RunCommand(ctx, cmd)
 	traceProviderScriptCall(script, providerScriptTraceDir(environ), args, start, err)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

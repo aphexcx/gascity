@@ -187,6 +187,8 @@ func waitManagedDoltSIGKILLLockGateWithProcLocks(pid int, dataDir string, alive 
 // that does not resolve to pid alone, along with its measured holders and any
 // measurement failure. An empty path means every held lock (if any) is held
 // solely by pid, so SIGKILL is safe.
+//
+//nolint:staticcheck // SA4023 on non-Linux builds only: there the holder lookup always fails closed (dolt_data_dir_lock_other.go).
 func managedDoltSIGKILLLockBlocker(dataDir string, pid int, procLocksPath string) (string, []int, error) {
 	for _, held := range managedDoltDataDirHeldLocks(dataDir) {
 		holderPIDs, err := managedDoltLockHolderPIDs(held, procLocksPath)

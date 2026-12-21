@@ -454,6 +454,7 @@ func (sm *SupervisorMux) registerCityRoutes() {
 	huma.Get(sm.humaAPI, cityScopePrefix+"/extmsg/inbound/receipts/{receipt_id}", sm.humaHandleExtMsgInboundReceipt)
 	huma.Get(sm.humaAPI, cityScopePrefix+"/extmsg/inbound/receipts", sm.humaHandleExtMsgMessageReceipt)
 	cityPost(sm, "/extmsg/outbound", (*Server).humaHandleExtMsgOutbound, errorStatuses(http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusServiceUnavailable))
+	cityGet(sm, "/extmsg/outbound/receipt", (*Server).humaHandleExtMsgOutboundReceipt, errorStatuses(http.StatusNotFound, http.StatusServiceUnavailable))
 	cityGet(sm, "/extmsg/bindings", (*Server).humaHandleExtMsgBindingList, errorStatuses(http.StatusBadRequest, http.StatusNotFound, http.StatusServiceUnavailable))
 	cityPost(sm, "/extmsg/bind", (*Server).humaHandleExtMsgBind, errorStatuses(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable))
 	cityPost(sm, "/extmsg/unbind", (*Server).humaHandleExtMsgUnbind, errorStatuses(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusServiceUnavailable), func(op *huma.Operation) {

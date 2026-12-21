@@ -23,10 +23,14 @@ const (
 	batchBytes    = 2 * envelope.MaxEnvelopeSize
 	queueCapacity = 1024
 	// Each non-hub sender gets one share per recipient, including the hub.
-	// Mail from the hub can still use the entire recipient queue.
+	// Mail from the hub is not capped by a share.
 	senderShare = queueCapacity / 16
-	maxMailID   = 128
-	maxGrantID  = 128
+	// Mail from non-hub senders together, at a recipient other than the hub,
+	// fills at most half the queue: the hub keeps the other half however
+	// many listed peers a city has. Sixteen full shares would take it all.
+	peerCapacity = queueCapacity / 2
+	maxMailID    = 128
+	maxGrantID   = 128
 )
 
 var (
@@ -201,11 +205,13 @@ func (s *store) post(ctx context.Context, label envelope.Label, wire []byte, cfg
 		case !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
-		var used, share int
-		if err := tx.QueryRowContext(ctx, "SELECT count(*), count(*) FILTER (WHERE sender=?) FROM queue_senders WHERE city=?", label.From, label.To).Scan(&used, &share); err != nil {
+		var used, share, peers int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*), count(*) FILTER (WHERE sender=?), count(*) FILTER (WHERE sender<>?) FROM queue_senders WHERE city=?",
+			label.From, cfg.Hub, label.To).Scan(&used, &share, &peers); err != nil {
 			return err
 		}
-		if used >= queueCapacity || (label.From != cfg.Hub && share >= senderShare) {
+		fromHub, toHub := label.From == cfg.Hub, label.To == cfg.Hub
+		if used >= queueCapacity || !fromHub && (share >= senderShare || !toHub && peers >= peerCapacity) {
 			return errQueueFull
 		}
 		minute := now.Unix() / 60
