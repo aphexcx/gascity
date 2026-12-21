@@ -26,7 +26,8 @@ import (
 // only when the block carries something new, and treat a preview as shown only
 // after finding that block's random trailing tag in the model-shown text of a
 // non-assistant, non-sidechain, non-compact-summary row of the session's own
-// JSONL transcript after the last loss of context.
+// JSONL transcript after the last loss of context. When unread mail exists but
+// none of it is new, the prompt hook writes one short unread-count line instead.
 //
 // Failure mode is strictly fail-open to repeating the full unread-mail block:
 // any missing, corrupt, shorter, over-budget, stale, or mismatched state drops
@@ -52,6 +53,10 @@ const (
 	injectShownMailSuffix        = ".mail.json"
 	injectShownStepSuffix        = ".step.json"
 	injectShownContextLostSuffix = ".context-lost.json"
+
+	// injectShownFileMode is the mode of every file written under
+	// <city>/.gc/inject/shown/: the records are the session owner's alone.
+	injectShownFileMode os.FileMode = 0o600
 )
 
 // Test seams for deterministic clock, entropy, and stdin reads.
@@ -228,7 +233,7 @@ func bumpInjectContextLostCount(cityPath, sessionKey string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	_ = fsys.WriteFileAtomic(fsys.OSFS{}, path, encoded, 0o644)
+	_ = fsys.WriteFileAtomic(fsys.OSFS{}, path, encoded, injectShownFileMode)
 }
 
 func loadInjectShownMailRecord(cityPath, sessionKey string) (*injectShownMailRecord, bool, bool) {
@@ -273,7 +278,7 @@ func saveInjectShownMailRecord(cityPath, sessionKey string, rec *injectShownMail
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o644); err != nil {
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, injectShownFileMode); err != nil {
 		return
 	}
 	pruneInjectShownRecords(filepath.Dir(path), path, injectShownNow())
@@ -335,43 +340,17 @@ func isLowerHexByte(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
-const (
-	persistedOutputOpenTag  = "<persisted-output>"
-	persistedOutputCloseTag = "</persisted-output>"
-)
+// persistedOutputPreviewPrefix opens Claude Code's preview wrapper for a hook
+// output too large to show whole.
+const persistedOutputPreviewPrefix = "<persisted-output>\nOutput too large"
 
-// stripPersistedOutputBlocks removes Claude Code <persisted-output> preview
-// wrappers from shown text before tag matching. Persisted-output previews omit
-// part or most of a hook output, so even a start-and-end preview whose tail
-// includes a trailing tag must never confirm delivery.
-func stripPersistedOutputBlocks(text string) string {
-	if strings.HasPrefix(strings.TrimSpace(text), persistedOutputOpenTag) {
-		return ""
-	}
-	if !strings.Contains(text, persistedOutputOpenTag) {
-		return text
-	}
-	var sb strings.Builder
-	rem := text
-	for {
-		start := strings.Index(rem, persistedOutputOpenTag)
-		if start < 0 {
-			sb.WriteString(rem)
-			break
-		}
-		sb.WriteString(rem[:start])
-		afterOpen := rem[start+len(persistedOutputOpenTag):]
-		end := strings.Index(afterOpen, persistedOutputCloseTag)
-		if end < 0 {
-			if strings.Contains(afterOpen, "Output too large") {
-				break
-			}
-			sb.WriteString(rem[start:])
-			break
-		}
-		rem = afterOpen[end+len(persistedOutputCloseTag):]
-	}
-	return sb.String()
+// isPersistedOutputPreview reports whether a shown text is Claude Code's
+// <persisted-output> preview of a hook output. A preview omits part or most of
+// the output, so even a start-and-end preview whose tail includes a trailing
+// tag must never confirm delivery. Only the shown string itself counts: a mail
+// body inside a whole block that quotes the marker is ordinary text.
+func isPersistedOutputPreview(shown string) bool {
+	return strings.HasPrefix(strings.TrimSpace(shown), persistedOutputPreviewPrefix)
 }
 
 // extractShownContentJSON decodes a JSON content field that holds text shown to
@@ -461,11 +440,10 @@ func collectHookTagHashesInRow(row *injectTranscriptRow, pendingHashes map[strin
 		return
 	}
 	for _, shown := range extractShownTextsForConfirm(row) {
-		cleaned := stripPersistedOutputBlocks(shown)
-		if cleaned == "" {
+		if isPersistedOutputPreview(shown) {
 			continue
 		}
-		collectHookTagHashesInText([]byte(cleaned), pendingHashes, matched)
+		collectHookTagHashesInText([]byte(shown), pendingHashes, matched)
 	}
 }
 
@@ -945,7 +923,10 @@ func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, mes
 		if convKey != "" && contextLostOK && sctx.sessionKey != "" {
 			saveInjectShownMailRecord(sctx.cityPath, sctx.sessionKey, rec)
 		}
-		return "", nil, nil
+		// Every unread mail is already shown or in the baseline: keep the
+		// count in view without repeating any preview. The line carries no
+		// tag, so it adds no pending entry and archives nothing.
+		return formatInjectMailCountLine(len(sorted)), nil, nil
 	}
 
 	tag, tagHash, ok := newInjectHookTag()
@@ -1213,6 +1194,13 @@ func isInjectMailShown(rec *injectShownMailRecord, id string) bool {
 	}
 	_, ok := rec.Shown[id]
 	return ok
+}
+
+// formatInjectMailCountLine is the short reminder a hook_text="new" prompt
+// writes when unread mail exists but none of it is new since the last
+// confirmed block.
+func formatInjectMailCountLine(totalUnread int) string {
+	return fmt.Sprintf("<system-reminder>\nYou have %d unread message(s), none new since the last reminder; run 'gc mail inbox' to list them.\n</system-reminder>\n", totalUnread)
 }
 
 func formatInjectMailBlock(totalUnread int, previews []mail.Message, isFullPrefix bool, tag string) string {

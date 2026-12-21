@@ -157,6 +157,9 @@ func GeneratePackSchema() (*jsonschema.Schema, error) {
 		return nil, err
 	}
 	s := r.Reflect(&config.PackConfig{})
+	// hook_text is a city key only: a pack's agent_defaults never reach the
+	// prompt hooks, and pack loading refuses it.
+	removeProperty(s, "AgentDefaults", "hook_text")
 	s.Title = "Gas City Pack Manifest"
 	s.Description = "Schema for pack.toml — the manifest that declares " +
 		"a pack's metadata, providers, services, commands, and import surface. " +
@@ -177,6 +180,17 @@ func GenerateSupervisorSchema() (*jsonschema.Schema, error) {
 	s.Title = "Gas City Supervisor Configuration"
 	s.Description = "Schema for supervisor.toml — machine-wide listener, publication, and event settings."
 	return s, nil
+}
+
+func removeProperty(s *jsonschema.Schema, definitionName, fieldName string) {
+	if s == nil || s.Definitions == nil {
+		return
+	}
+	def := s.Definitions[definitionName]
+	if def == nil || def.Properties == nil {
+		return
+	}
+	def.Properties.Delete(fieldName)
 }
 
 func removeRequiredField(s *jsonschema.Schema, definitionName, fieldName string) {

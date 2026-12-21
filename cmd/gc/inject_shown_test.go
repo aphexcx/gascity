@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -286,11 +287,11 @@ func TestInjectShownMailChoicesTable(t *testing.T) {
 		if extractTrailingHookTag(first) == "" {
 			t.Fatalf("first block missing trailing tag:\n%s", first)
 		}
-		// Tag reaches transcript -> next prompt prints nothing.
+		// Tag reaches transcript -> next prompt prints only the unread count.
 		appendTranscriptHookAttachment(t, f.transcriptPath, first)
 		second := f.runMailCheck(t, "", "conv-1", f.transcriptPath)
-		if second != "" {
-			t.Fatalf("expected empty output after tag confirmed, got:\n%s", second)
+		if !isInjectShownCountLine(second) {
+			t.Fatalf("expected only the unread-count line after tag confirmed, got:\n%s", second)
 		}
 	})
 
@@ -312,10 +313,10 @@ func TestInjectShownMailChoicesTable(t *testing.T) {
 		if tag1 == tag2 {
 			t.Fatalf("each sent block must use a fresh random tag, both were %q", tag1)
 		}
-		// Once second tag lands in transcript, third prompt is silent.
+		// Once second tag lands in transcript, third prompt prints only the unread count.
 		appendTranscriptHookAttachment(t, f.transcriptPath, second)
-		if third := f.runMailCheck(t, "", "conv-1", f.transcriptPath); third != "" {
-			t.Fatalf("expected empty output after second tag confirmed, got:\n%s", third)
+		if third := f.runMailCheck(t, "", "conv-1", f.transcriptPath); !isInjectShownCountLine(third) {
+			t.Fatalf("expected only the unread-count line after second tag confirmed, got:\n%s", third)
 		}
 	})
 
@@ -327,8 +328,8 @@ func TestInjectShownMailChoicesTable(t *testing.T) {
 
 		first := f.runMailCheck(t, "", "conv-1", f.transcriptPath)
 		appendTranscriptHookAttachment(t, f.transcriptPath, first)
-		if got := f.runMailCheck(t, "", "conv-1", f.transcriptPath); got != "" {
-			t.Fatalf("expected silence before new mail, got:\n%s", got)
+		if got := f.runMailCheck(t, "", "conv-1", f.transcriptPath); !isInjectShownCountLine(got) {
+			t.Fatalf("expected only the unread-count line before new mail, got:\n%s", got)
 		}
 
 		n1 := f.sendMail(t, "dave", "new-1", "brand new mail")
@@ -345,7 +346,7 @@ func TestInjectShownMailChoicesTable(t *testing.T) {
 			}
 		}
 		appendTranscriptHookAttachment(t, f.transcriptPath, third)
-		if fourth := f.runMailCheck(t, "", "conv-1", f.transcriptPath); fourth != "" {
+		if fourth := f.runMailCheck(t, "", "conv-1", f.transcriptPath); !isInjectShownCountLine(fourth) {
 			t.Fatalf("new mail should be shown once, got:\n%s", fourth)
 		}
 	})
@@ -358,8 +359,8 @@ func TestInjectShownMailChoicesTable(t *testing.T) {
 
 		first := f.runMailCheck(t, "", "conv-1", f.transcriptPath)
 		appendTranscriptHookAttachment(t, f.transcriptPath, first)
-		if got := f.runMailCheck(t, "", "conv-1", f.transcriptPath); got != "" {
-			t.Fatalf("expected silence after confirming backlog, got:\n%s", got)
+		if got := f.runMailCheck(t, "", "conv-1", f.transcriptPath); !isInjectShownCountLine(got) {
+			t.Fatalf("expected only the unread-count line after confirming backlog, got:\n%s", got)
 		}
 
 		n1 := f.sendMail(t, "d1", "n1", "arrival 1")
@@ -391,8 +392,8 @@ func TestInjectShownMailChoicesTable(t *testing.T) {
 		}
 		appendTranscriptHookAttachment(t, f.transcriptPath, batch2)
 
-		if after := f.runMailCheck(t, "", "conv-1", f.transcriptPath); after != "" {
-			t.Fatalf("expected silence after 4th mail confirmed, got:\n%s", after)
+		if after := f.runMailCheck(t, "", "conv-1", f.transcriptPath); !isInjectShownCountLine(after) {
+			t.Fatalf("expected only the unread-count line after 4th mail confirmed, got:\n%s", after)
 		}
 	})
 
@@ -402,8 +403,8 @@ func TestInjectShownMailChoicesTable(t *testing.T) {
 
 		first := f.runMailCheck(t, "", "conv-1", f.transcriptPath)
 		appendTranscriptHookAttachment(t, f.transcriptPath, first)
-		if got := f.runMailCheck(t, "", "conv-1", f.transcriptPath); got != "" {
-			t.Fatalf("expected silence after confirmation, got:\n%s", got)
+		if got := f.runMailCheck(t, "", "conv-1", f.transcriptPath); !isInjectShownCountLine(got) {
+			t.Fatalf("expected only the unread-count line after confirmation, got:\n%s", got)
 		}
 
 		// Mark m1 read -> inbox empty -> prompt runs and drops m1 from the record.
@@ -435,8 +436,8 @@ func TestInjectShownMailChoicesTable(t *testing.T) {
 		first := f.runMailCheck(t, "", "conv-1", f.transcriptPath)
 		appendTranscriptHookAttachment(t, f.transcriptPath, first)
 		// Prompt 2 confirms M1..M3; M4 and M5 were only counted, so nothing new yet.
-		if got := f.runMailCheck(t, "", "conv-1", f.transcriptPath); got != "" {
-			t.Fatalf("expected silence while top 3 stay unread, got:\n%s", got)
+		if got := f.runMailCheck(t, "", "conv-1", f.transcriptPath); !isInjectShownCountLine(got) {
+			t.Fatalf("expected only the unread-count line while top 3 stay unread, got:\n%s", got)
 		}
 
 		// Reading M1 promotes M4 into today's top 3 -> M4 must be previewed immediately.
@@ -473,8 +474,8 @@ func TestInjectShownContextLossResendsWholeBlock(t *testing.T) {
 			t.Fatalf("first block missing tag:\n%s", first)
 		}
 		appendTranscriptHookAttachment(t, f.transcriptPath, first)
-		if silent := f.runMailCheck(t, "", "conv-1", f.transcriptPath); silent != "" {
-			t.Fatalf("expected silence after confirmation before context loss, got:\n%s", silent)
+		if silent := f.runMailCheck(t, "", "conv-1", f.transcriptPath); !isInjectShownCountLine(silent) {
+			t.Fatalf("expected only the unread-count line after confirmation before context loss, got:\n%s", silent)
 		}
 		return f, msgs
 	}
@@ -754,10 +755,10 @@ func TestInjectShownTimeoutChildKilledResendsBlock(t *testing.T) {
 	if extractTrailingHookTag(next) == "" {
 		t.Fatalf("resent block after timeout missing tag:\n%s", next)
 	}
-	// Once that resent output reaches the transcript, the prompt after is silent.
+	// Once that resent output reaches the transcript, the prompt after prints only the unread count.
 	appendTranscriptHookAttachment(t, f.transcriptPath, next)
-	if after := f.runMailCheck(t, "", "conv-timeout", f.transcriptPath); after != "" {
-		t.Fatalf("expected silence once resent block confirmed, got:\n%s", after)
+	if after := f.runMailCheck(t, "", "conv-timeout", f.transcriptPath); !isInjectShownCountLine(after) {
+		t.Fatalf("expected only the unread-count line once resent block confirmed, got:\n%s", after)
 	}
 }
 
@@ -862,7 +863,7 @@ func TestInjectShownRandomSequenceInvariants(t *testing.T) {
 			// Hook 2: mail check --inject.
 			mailOut := f.runMailCheck(t, "", hookSessionID, f.transcriptPath)
 			outputLost := rng.IntN(4) == 0 // 25% simulated lost hook output
-			if mailOut == "" {
+			if mailOut == "" || isInjectShownCountLine(mailOut) {
 				suppressedCount++
 			} else if !outputLost {
 				appendTranscriptHookAttachment(t, f.transcriptPath, mailOut)
@@ -1009,6 +1010,21 @@ func TestInjectShownGatingPrimeAndAutoHandoffArchive(t *testing.T) {
 		}
 	})
 
+	t.Run("env_override_new_turns_on_for_one_session", func(t *testing.T) {
+		f := seedInjectShownCity(t, "", "claude")
+		t.Setenv("GC_HOOK_TEXT", "new")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+
+		out1 := f.runMailCheck(t, "", "conv-env-new", f.transcriptPath)
+		if !strings.Contains(out1, "- "+m1.ID+" ") || extractTrailingHookTag(out1) == "" {
+			t.Fatalf("GC_HOOK_TEXT=new with no city key should send the tagged block, got:\n%s", out1)
+		}
+		appendTranscriptHookAttachment(t, f.transcriptPath, out1)
+		if out2 := f.runMailCheck(t, "", "conv-env-new", f.transcriptPath); out2 != injectShownCountLineForTest(1) {
+			t.Fatalf("GC_HOOK_TEXT=new should leave only the count line once confirmed, got:\n%q", out2)
+		}
+	})
+
 	t.Run("prime_session_start_confirmed_skips_first_prompt_repeat", func(t *testing.T) {
 		f := seedInjectShownCity(t, "new", "claude")
 		m1 := f.sendMail(t, "alice", "s1", "body 1")
@@ -1029,8 +1045,8 @@ func TestInjectShownGatingPrimeAndAutoHandoffArchive(t *testing.T) {
 		appendTranscriptHookAttachment(t, f.transcriptPath, primeInj.text)
 
 		firstPrompt := f.runMailCheck(t, "", "conv-prime", f.transcriptPath)
-		if firstPrompt != "" {
-			t.Fatalf("first prompt after confirmed prime block should be empty, got:\n%s", firstPrompt)
+		if !isInjectShownCountLine(firstPrompt) {
+			t.Fatalf("first prompt after confirmed prime block should be only the unread-count line, got:\n%s", firstPrompt)
 		}
 	})
 
@@ -1042,8 +1058,8 @@ func TestInjectShownGatingPrimeAndAutoHandoffArchive(t *testing.T) {
 
 		first := f.runMailCheck(t, "", "conv-arch", f.transcriptPath)
 		appendTranscriptHookAttachment(t, f.transcriptPath, first)
-		if silent := f.runMailCheck(t, "", "conv-arch", f.transcriptPath); silent != "" {
-			t.Fatalf("expected silence after backlog confirmed, got:\n%s", silent)
+		if silent := f.runMailCheck(t, "", "conv-arch", f.transcriptPath); !isInjectShownCountLine(silent) {
+			t.Fatalf("expected only the unread-count line after backlog confirmed, got:\n%s", silent)
 		}
 
 		// Four auto-handoff mails arrive behind the 3 shown ordinary mails (all priority 0
@@ -1098,13 +1114,13 @@ func TestInjectShownConfirmTTLExpiresAfterTwoHours(t *testing.T) {
 
 	first := f.runMailCheck(t, "", "conv-ttl", f.transcriptPath)
 	appendTranscriptHookAttachment(t, f.transcriptPath, first)
-	if silent := f.runMailCheck(t, "", "conv-ttl", f.transcriptPath); silent != "" {
-		t.Fatalf("expected silence right after confirm, got:\n%s", silent)
+	if silent := f.runMailCheck(t, "", "conv-ttl", f.transcriptPath); !isInjectShownCountLine(silent) {
+		t.Fatalf("expected only the unread-count line right after confirm, got:\n%s", silent)
 	}
 
 	now = now.Add(2*time.Hour - time.Minute)
-	if silent := f.runMailCheck(t, "", "conv-ttl", f.transcriptPath); silent != "" {
-		t.Fatalf("expected silence before 2h TTL, got:\n%s", silent)
+	if silent := f.runMailCheck(t, "", "conv-ttl", f.transcriptPath); !isInjectShownCountLine(silent) {
+		t.Fatalf("expected only the unread-count line before 2h TTL, got:\n%s", silent)
 	}
 
 	now = now.Add(2 * time.Minute)
@@ -1133,8 +1149,8 @@ func TestInjectShownTimeBudget200msDropsRecord(t *testing.T) {
 
 	first := f.runMailCheck(t, "", "conv-slow", f.transcriptPath)
 	appendTranscriptHookAttachment(t, f.transcriptPath, first)
-	if silent := f.runMailCheck(t, "", "conv-slow", f.transcriptPath); silent != "" {
-		t.Fatalf("expected silence after normal confirm, got:\n%s", silent)
+	if silent := f.runMailCheck(t, "", "conv-slow", f.transcriptPath); !isInjectShownCountLine(silent) {
+		t.Fatalf("expected only the unread-count line after normal confirm, got:\n%s", silent)
 	}
 
 	// Next prompt triggers a slow transcript scan (> 200ms) -> drops record and resends.
@@ -1183,11 +1199,11 @@ func TestInjectShownTagIntegrityAndRowFiltering(t *testing.T) {
 	// Confirm second legitimately, then verify a low-token sidechain usage row does
 	// NOT trigger a false context-size-halved drop.
 	appendTranscriptHookAttachment(t, f.transcriptPath, second)
-	if silent := f.runMailCheck(t, "", "conv-tag", f.transcriptPath); silent != "" {
-		t.Fatalf("expected silence after valid confirm, got:\n%s", silent)
+	if silent := f.runMailCheck(t, "", "conv-tag", f.transcriptPath); !isInjectShownCountLine(silent) {
+		t.Fatalf("expected only the unread-count line after valid confirm, got:\n%s", silent)
 	}
 	appendTranscriptRawLine(t, f.transcriptPath, `{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":5000}}}`)
-	if silent := f.runMailCheck(t, "", "conv-tag", f.transcriptPath); silent != "" {
+	if silent := f.runMailCheck(t, "", "conv-tag", f.transcriptPath); !isInjectShownCountLine(silent) {
 		t.Fatalf("sidechain usage drop must not reset main record, got:\n%s", silent)
 	}
 
@@ -1248,6 +1264,54 @@ func TestInjectShownPruneKeepsContextLostFilesForever(t *testing.T) {
 	}
 }
 
+// TestInjectShownRecordsAreOwnerOnly verifies that every file gc writes under
+// the city's runtime inject/shown folder, the mail record and the
+// context-lost count, has mode 0600 after a create and after a replace,
+// including a replace of a file an older build left world-readable.
+func TestInjectShownRecordsAreOwnerOnly(t *testing.T) {
+	assertMode := func(t *testing.T, path, when string) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("%s: stat %s: %v", when, path, err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("%s: %s mode = %04o, want 0600", when, filepath.Base(path), got)
+		}
+	}
+
+	t.Run("mail_record", func(t *testing.T) {
+		city := t.TempDir()
+		path := injectShownFilePath(city, "owner-session", injectShownMailSuffix)
+		saveInjectShownMailRecord(city, "owner-session", &injectShownMailRecord{ConversationKey: "epoch=1;hook=owner"})
+		assertMode(t, path, "after create")
+		saveInjectShownMailRecord(city, "owner-session", &injectShownMailRecord{ConversationKey: "epoch=1;hook=owner", ReadOffset: 10})
+		assertMode(t, path, "after replace")
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		saveInjectShownMailRecord(city, "owner-session", &injectShownMailRecord{ConversationKey: "epoch=1;hook=owner", ReadOffset: 20})
+		assertMode(t, path, "after replacing a 0644 file")
+	})
+
+	t.Run("context_lost_count", func(t *testing.T) {
+		city := t.TempDir()
+		path := injectShownFilePath(city, "owner-session", injectShownContextLostSuffix)
+		bumpInjectContextLostCount(city, "owner-session")
+		assertMode(t, path, "after create")
+		bumpInjectContextLostCount(city, "owner-session")
+		assertMode(t, path, "after replace")
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		bumpInjectContextLostCount(city, "owner-session")
+		assertMode(t, path, "after replacing a 0644 file")
+		if count, ok := readInjectContextLostCount(city, "owner-session"); !ok || count != 3 {
+			t.Fatalf("readInjectContextLostCount = (%d, %v), want (3, true)", count, ok)
+		}
+	})
+}
+
 func TestInjectShownHandoffAutoRaisesContextLostBeforeStoreOpen(t *testing.T) {
 	clearGCEnv(t)
 	disableManagedDoltRecoveryForTest(t)
@@ -1293,10 +1357,10 @@ func TestInjectShownPrimePostCompactConfirmedOnFirstPrompt(t *testing.T) {
 	if primeInj.afterDelivery != nil {
 		primeInj.afterDelivery()
 	}
-	// Prime output lands AFTER the compact_boundary -> Prompt 1 confirms it and stays silent.
+	// Prime output lands AFTER the compact_boundary -> Prompt 1 confirms it and prints only the unread count.
 	appendTranscriptHookAttachment(t, f.transcriptPath, primeInj.text)
-	if got := f.runMailCheck(t, "", "conv-postcompact", f.transcriptPath); got != "" {
-		t.Fatalf("expected silence after post-compact prime confirmed, got:\n%s", got)
+	if got := f.runMailCheck(t, "", "conv-postcompact", f.transcriptPath); !isInjectShownCountLine(got) {
+		t.Fatalf("expected only the unread-count line after post-compact prime confirmed, got:\n%s", got)
 	}
 }
 
@@ -1428,8 +1492,8 @@ func TestInjectShownHandoffAutoKeyOnDropsMailRecord(t *testing.T) {
 			t.Fatalf("first block missing expected mails or tag:\n%s", first)
 		}
 		appendTranscriptHookAttachment(t, f.transcriptPath, first)
-		if silent := f.runMailCheck(t, "", "conv-keyon", f.transcriptPath); silent != "" {
-			t.Fatalf("expected silence after confirmation, got:\n%s", silent)
+		if silent := f.runMailCheck(t, "", "conv-keyon", f.transcriptPath); !isInjectShownCountLine(silent) {
+			t.Fatalf("expected only the unread-count line after confirmation, got:\n%s", silent)
 		}
 
 		// Run real PreCompact handoff --auto without mutating the transcript.
@@ -1450,8 +1514,8 @@ func TestInjectShownHandoffAutoKeyOnDropsMailRecord(t *testing.T) {
 		}
 
 		appendTranscriptHookAttachment(t, f.transcriptPath, after)
-		if silent := f.runMailCheck(t, "", "conv-keyon", f.transcriptPath); silent != "" {
-			t.Fatalf("expected silence after post-handoff block confirmed, got:\n%s", silent)
+		if silent := f.runMailCheck(t, "", "conv-keyon", f.transcriptPath); !isInjectShownCountLine(silent) {
+			t.Fatalf("expected only the unread-count line after post-handoff block confirmed, got:\n%s", silent)
 		}
 	})
 
@@ -1611,10 +1675,10 @@ func TestInjectShownOnlyShownTextConfirms(t *testing.T) {
 		}
 
 		// Once a real hook_success attachment carries the whole block in shown content,
-		// the next prompt confirms it and stays silent.
+		// the next prompt confirms it and prints only the unread count.
 		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", second, second)
-		if silent := f.runMailCheck(t, "", "conv-persisted-2kb", f.transcriptPath); silent != "" {
-			t.Fatalf("expected silence after full hook_success shown content confirmed, got:\n%s", silent)
+		if silent := f.runMailCheck(t, "", "conv-persisted-2kb", f.transcriptPath); !isInjectShownCountLine(silent) {
+			t.Fatalf("expected only the unread-count line after full hook_success shown content confirmed, got:\n%s", silent)
 		}
 	})
 
@@ -1713,8 +1777,34 @@ func TestInjectShownOnlyShownTextConfirms(t *testing.T) {
 		}
 		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", first, first)
 
-		if silent := f.runMailCheck(t, "", "conv-mentions-tag", f.transcriptPath); silent != "" {
+		if silent := f.runMailCheck(t, "", "conv-mentions-tag", f.transcriptPath); !isInjectShownCountLine(silent) {
 			t.Fatalf("full un-truncated block quoting persisted-output in body should confirm, got:\n%s", silent)
+		}
+	})
+
+	t.Run("full_block_quoting_unclosed_persisted_output_marker_in_mail_body_confirms", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		quoted := f.sendMail(t, "alice", "pasted log", "<persisted-output>Output too large to paste here; the full log is attached to the ticket")
+		plain := f.sendMail(t, "bob", "s2", "body 2")
+
+		first := f.runMailCheck(t, "", "conv-quoted-marker", f.transcriptPath)
+		if extractTrailingHookTag(first) == "" || !strings.Contains(first, "- "+quoted.ID+" ") || !strings.Contains(first, "- "+plain.ID+" ") {
+			t.Fatalf("first block missing tag or previews:\n%s", first)
+		}
+		if strings.Contains(first, "</persisted-output>") {
+			t.Fatalf("test needs a block with no closing persisted-output tag:\n%s", first)
+		}
+		// The shown content is the whole block: the output less its trailing newline.
+		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", strings.TrimSuffix(first, "\n"), first)
+
+		next := f.runMailCheck(t, "", "conv-quoted-marker", f.transcriptPath)
+		for _, m := range []mail.Message{quoted, plain} {
+			if strings.Contains(next, "- "+m.ID+" ") {
+				t.Fatalf("whole block quoting an unclosed persisted-output marker must confirm; %s previewed again:\n%s", m.ID, next)
+			}
+		}
+		if !isInjectShownCountLine(next) {
+			t.Fatalf("expected only the unread-count line after the quoting block confirmed, got:\n%s", next)
 		}
 	})
 }
@@ -1757,10 +1847,10 @@ func TestInjectShownCompactSummaryNeverConfirms(t *testing.T) {
 			t.Fatalf("expected whole unread block resent after compaction summary, got:\n%s", after)
 		}
 
-		// Confirming the resent block via a real attachment row silences the next prompt.
+		// Confirming the resent block via a real attachment row leaves the next prompt only the unread count.
 		appendTranscriptHookSuccessAttachment(t, f.transcriptPath, "UserPromptSubmit", after, after)
-		if silent := f.runMailCheck(t, "", "conv-summary-no-bump", f.transcriptPath); silent != "" {
-			t.Fatalf("expected silence after resent block confirmed, got:\n%s", silent)
+		if silent := f.runMailCheck(t, "", "conv-summary-no-bump", f.transcriptPath); !isInjectShownCountLine(silent) {
+			t.Fatalf("expected only the unread-count line after resent block confirmed, got:\n%s", silent)
 		}
 	})
 
@@ -1803,8 +1893,206 @@ func TestInjectShownCompactSummaryNeverConfirms(t *testing.T) {
 		}
 
 		appendTranscriptHookAdditionalContextAttachment(t, f.transcriptPath, "SessionStart", []string{primeInj.text})
-		if got := f.runMailCheck(t, "", "conv-postcompact-summary", f.transcriptPath); got != "" {
-			t.Fatalf("expected silence after post-compact prime hook_additional_context confirmed, got:\n%s", got)
+		if got := f.runMailCheck(t, "", "conv-postcompact-summary", f.transcriptPath); !isInjectShownCountLine(got) {
+			t.Fatalf("expected only the unread-count line after post-compact prime hook_additional_context confirmed, got:\n%s", got)
 		}
+	})
+}
+
+// injectShownCountLineForTest is the reminder hook_text="new" writes when
+// unread mail exists but every unread mail is already shown or in the
+// baseline. Spelled out here so the test pins the bytes.
+func injectShownCountLineForTest(unread int) string {
+	return fmt.Sprintf("<system-reminder>\nYou have %d unread message(s), none new since the last reminder; run 'gc mail inbox' to list them.\n</system-reminder>\n", unread)
+}
+
+var injectShownCountLinePattern = regexp.MustCompile(`\A<system-reminder>\nYou have [1-9][0-9]* unread message\(s\), none new since the last reminder; run 'gc mail inbox' to list them\.\n</system-reminder>\n\z`)
+
+// isInjectShownCountLine reports whether a mail check output is the
+// hook_text="new" unread-count reminder and nothing else.
+func isInjectShownCountLine(out string) bool {
+	return injectShownCountLinePattern.MatchString(out)
+}
+
+func loadInjectShownMailRecordForTest(t *testing.T, cityPath, sessionKey string) injectShownMailRecord {
+	t.Helper()
+	raw, err := os.ReadFile(shownMailRecordPathForTest(cityPath, sessionKey))
+	if err != nil {
+		t.Fatalf("read mail shown record: %v", err)
+	}
+	var rec injectShownMailRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("decode mail shown record: %v", err)
+	}
+	return rec
+}
+
+func sortedInjectShownKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// TestInjectShownCountLineWhenNoMailIsNew verifies that with hook_text="new"
+// a prompt whose unread mail is all already shown writes one short
+// unread-count reminder instead of nothing, and that new mail still gets the
+// ordinary block previewing only that mail.
+func TestInjectShownCountLineWhenNoMailIsNew(t *testing.T) {
+	t.Run("three_confirmed_then_count_line_then_fourth_previewed_alone", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+		m2 := f.sendMail(t, "bob", "s2", "body 2")
+		m3 := f.sendMail(t, "carol", "s3", "body 3")
+
+		first := f.runMailCheck(t, "", "conv-count", f.transcriptPath)
+		for _, m := range []mail.Message{m1, m2, m3} {
+			if !strings.Contains(first, "- "+m.ID+" ") {
+				t.Fatalf("first block missing preview %s:\n%s", m.ID, first)
+			}
+		}
+		appendTranscriptHookAttachment(t, f.transcriptPath, first)
+
+		second := f.runMailCheck(t, "", "conv-count", f.transcriptPath)
+		if want := injectShownCountLineForTest(3); second != want {
+			t.Fatalf("prompt after three confirmed mails:\ngot:\n%q\nwant:\n%q", second, want)
+		}
+		if len(second) > 160 {
+			t.Fatalf("count line is %d bytes, want at most 160: %q", len(second), second)
+		}
+		if strings.Contains(second, injectShownTagPrefix) {
+			t.Fatalf("count line must carry no hook tag: %q", second)
+		}
+		appendTranscriptHookAttachment(t, f.transcriptPath, second)
+
+		m4 := f.sendMail(t, "dave", "s4", "body 4")
+		third := f.runMailCheck(t, "", "conv-count", f.transcriptPath)
+		if !strings.Contains(third, "You have 4 unread message(s).") || !strings.Contains(third, "- "+m4.ID+" ") {
+			t.Fatalf("fourth mail must arrive in the ordinary block:\n%s", third)
+		}
+		for _, m := range []mail.Message{m1, m2, m3} {
+			if strings.Contains(third, "- "+m.ID+" ") {
+				t.Fatalf("block with the fourth mail repeated already-shown %s:\n%s", m.ID, third)
+			}
+		}
+		if extractTrailingHookTag(third) == "" {
+			t.Fatalf("block with the fourth mail missing its hook tag:\n%s", third)
+		}
+	})
+
+	t.Run("count_line_adds_no_pending_keeps_sets_and_archives_nothing", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+		m2 := f.sendMail(t, "bob", "s2", "body 2")
+		m3 := f.sendMail(t, "carol", "s3", "body 3")
+		// A fourth, auto-handoff mail is only counted by the first block, so it
+		// lands in the baseline without a preview.
+		handoff, err := f.store.Create(beads.Bead{
+			Title:    "handoff-counted",
+			Type:     "message",
+			Assignee: "worker",
+			From:     "worker",
+			Labels:   []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+		})
+		if err != nil {
+			t.Fatalf("create auto handoff: %v", err)
+		}
+
+		first := f.runMailCheck(t, "", "conv-count-rec", f.transcriptPath)
+		if strings.Contains(first, "- "+handoff.ID+" ") {
+			t.Fatalf("first block should only count the fourth mail %s:\n%s", handoff.ID, first)
+		}
+		appendTranscriptHookAttachment(t, f.transcriptPath, first)
+
+		for prompt := 2; prompt <= 3; prompt++ {
+			out := f.runMailCheck(t, "", "conv-count-rec", f.transcriptPath)
+			if want := injectShownCountLineForTest(4); out != want {
+				t.Fatalf("prompt %d:\ngot:\n%q\nwant:\n%q", prompt, out, want)
+			}
+			appendTranscriptHookAttachment(t, f.transcriptPath, out)
+
+			rec := loadInjectShownMailRecordForTest(t, f.city, f.sessionBead.ID)
+			if len(rec.Pending) != 0 {
+				t.Fatalf("prompt %d: count line added pending entries: %+v", prompt, rec.Pending)
+			}
+			wantShown := []string{m1.ID, m2.ID, m3.ID}
+			sort.Strings(wantShown)
+			if got := sortedInjectShownKeys(rec.Shown); strings.Join(got, ",") != strings.Join(wantShown, ",") {
+				t.Fatalf("prompt %d: shown = %v, want %v", prompt, got, wantShown)
+			}
+			wantBaseline := []string{m1.ID, m2.ID, m3.ID, handoff.ID}
+			sort.Strings(wantBaseline)
+			if got := sortedInjectShownKeys(rec.BaselineIDs); strings.Join(got, ",") != strings.Join(wantBaseline, ",") {
+				t.Fatalf("prompt %d: baseline = %v, want %v", prompt, got, wantBaseline)
+			}
+		}
+
+		b, err := f.store.Get(handoff.ID)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", handoff.ID, err)
+		}
+		if b.Status != "open" {
+			t.Fatalf("count line archived the counted-only auto-handoff %s: status=%q", handoff.ID, b.Status)
+		}
+	})
+
+	t.Run("no_unread_mail_writes_nothing", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		m1 := f.sendMail(t, "alice", "s1", "body 1")
+		first := f.runMailCheck(t, "", "conv-count-empty", f.transcriptPath)
+		appendTranscriptHookAttachment(t, f.transcriptPath, first)
+		if err := f.mp.MarkRead(m1.ID); err != nil {
+			t.Fatalf("MarkRead: %v", err)
+		}
+		if got := f.runMailCheck(t, "", "conv-count-empty", f.transcriptPath); got != "" {
+			t.Fatalf("empty inbox must write nothing, got:\n%q", got)
+		}
+	})
+
+	// One Claude session, five unread mails, ten prompts, the first block
+	// confirmed after prompt 1: the bytes the hook writes with the key absent
+	// and with hook_text="new".
+	t.Run("ten_prompts_byte_totals", func(t *testing.T) {
+		runTen := func(t *testing.T, hookText string) (int, []string) {
+			t.Helper()
+			f := seedInjectShownCity(t, hookText, "claude")
+			for i := 1; i <= 5; i++ {
+				body := fmt.Sprintf("message %d: %s", i, strings.Repeat("status of the build and the next step to take. ", 4))
+				f.sendMail(t, fmt.Sprintf("sender-%d", i), fmt.Sprintf("update %d", i), body)
+			}
+			total := 0
+			outs := make([]string, 0, 10)
+			for prompt := 1; prompt <= 10; prompt++ {
+				out := f.runMailCheck(t, "", "conv-ten", f.transcriptPath)
+				total += len(out)
+				outs = append(outs, out)
+				appendTranscriptHookAttachment(t, f.transcriptPath, out)
+			}
+			return total, outs
+		}
+
+		absentTotal, absentOuts := runTen(t, "")
+		for i, out := range absentOuts {
+			if out != absentOuts[0] {
+				t.Fatalf("key absent: prompt %d differs from prompt 1:\n%q\n%q", i+1, out, absentOuts[0])
+			}
+		}
+		newTotal, newOuts := runTen(t, "new")
+		if extractTrailingHookTag(newOuts[0]) == "" {
+			t.Fatalf("key new: prompt 1 must be the tagged block:\n%s", newOuts[0])
+		}
+		countLine := injectShownCountLineForTest(5)
+		for i, out := range newOuts[1:] {
+			if out != countLine {
+				t.Fatalf("key new: prompt %d:\ngot:\n%q\nwant:\n%q", i+2, out, countLine)
+			}
+		}
+		if want := len(newOuts[0]) + 9*len(countLine); newTotal != want {
+			t.Fatalf("key new total = %d, want %d", newTotal, want)
+		}
+		t.Logf("ten prompts, five unread mails: key absent %d bytes; key new %d bytes (first block %d + 9 x count line %d)",
+			absentTotal, newTotal, len(newOuts[0]), len(countLine))
 	})
 }
