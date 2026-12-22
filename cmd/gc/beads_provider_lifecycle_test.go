@@ -12513,9 +12513,6 @@ func TestHealthBeadsProviderSkipsRecoverWhenBreakerOpen(t *testing.T) {
 	opsFile := writeBreakerAwarePreflightFakes(t, cityPath,
 		"failed to open database: dolt circuit breaker is open: server appears down, failing fast (cooldown 5s)")
 
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
-
 	err := healthBeadsProvider(cityPath)
 	if err == nil {
 		t.Fatalf("healthBeadsProvider() error = nil, want breaker-open health err")
@@ -12532,8 +12529,92 @@ func TestHealthBeadsProviderSkipsRecoverWhenBreakerOpen(t *testing.T) {
 	if len(opLines) != 1 || opLines[0] != "health" {
 		t.Fatalf("provider ops = %q, want only health (recover must be skipped when breaker open)", string(ops))
 	}
-	if _, loaded := lastBeadsProviderRecover.Load(cityKey); loaded {
-		t.Fatalf("breaker-skip should NOT update lastBeadsProviderRecover for %q", cityPath)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(providerManagedDoltStatePath(cityPath)), "last-recover")); !os.IsNotExist(err) {
+		t.Fatalf("breaker skip should leave cooldown absent, got %v", err)
+	}
+}
+
+func TestHealthBeadsProviderCooldownDuringLifecycle(t *testing.T) {
+	city := t.TempDir()
+	writeMinimalCityToml(t, city)
+	log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+	lock, _, err := openManagedDoltLifecycleLock(city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseManagedDoltLifecycleLock(lock)
+	if locked, err := tryManagedDoltLifecycleLock(lock); err != nil || !locked {
+		t.Fatalf("take lifecycle lock: locked=%t, err=%v", locked, err)
+	}
+	_ = healthBeadsProviderContext(context.Background(), city, false)
+	data, err := os.ReadFile(log)
+	if err != nil || strings.TrimSpace(string(data)) != "health" {
+		t.Fatalf("provider calls with lifecycle in progress = %q, %v, want health only", data, err)
+	}
+}
+
+func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		state string
+		want  string
+	}{
+		{"fresh process", "health recover health health recover"},
+		{"missing", "health recover health recover health recover"},
+		{"corrupt", "health recover health recover health recover"},
+		{"future", "health recover health health recover"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			city := t.TempDir()
+			writeMinimalCityToml(t, city)
+			log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+			path := filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "last-recover")
+			now := time.Unix(1_700_000_000, 0).UTC()
+			oldNow, oldCooldown := providerRecoverNow, providerRecoverCooldown
+			providerRecoverNow = func() time.Time { return now }
+			providerRecoverCooldown = func() time.Duration { return 30 * time.Second }
+			t.Cleanup(func() {
+				providerRecoverNow, providerRecoverCooldown = oldNow, oldCooldown
+			})
+			// Only the provider calls matter here. Publication can fail on the fake.
+			_ = healthBeadsProviderContext(context.Background(), city, false)
+			// Each call starts with no in-memory recovery state. Verify the only
+			// handoff between them, including the first attempt's timestamp.
+			stamp, err := os.ReadFile(path)
+			if err != nil || strings.TrimSpace(string(stamp)) != now.Format(time.RFC3339Nano) {
+				t.Fatalf("first attempt timestamp = %q, %v, want %v", stamp, err, now)
+			}
+			now = now.Add(5 * time.Second)
+			switch tc.state {
+			case "missing":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt", "future":
+				data := "bad timestamp"
+				if tc.state == "future" {
+					data = now.Add(time.Hour).Format(time.RFC3339Nano)
+				}
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = healthBeadsProviderContext(context.Background(), city, false)
+			if tc.state == "future" {
+				stamp, err := os.ReadFile(path)
+				if err != nil || strings.TrimSpace(string(stamp)) != now.Format(time.RFC3339Nano) {
+					t.Errorf("future cooldown = %q, %v, want clamped to %v", stamp, err, now)
+				}
+			}
+			now = now.Add(30 * time.Second)
+			_ = healthBeadsProviderContext(context.Background(), city, false)
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(strings.Fields(string(data)), " "); got != tc.want {
+				t.Errorf("provider calls = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -12541,9 +12622,6 @@ func TestHealthBeadsProviderBacksOffSecondRecoverWithinCooldown(t *testing.T) {
 	cityPath := t.TempDir()
 	writeMinimalCityToml(t, cityPath)
 	opsFile := writeBreakerAwarePreflightFakes(t, cityPath, "unhealthy")
-
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
 
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	clock := []time.Time{t0, t0.Add(5 * time.Second)}
@@ -12581,9 +12659,6 @@ func TestHealthBeadsProviderAllowsRecoverAfterCooldown(t *testing.T) {
 	cityPath := t.TempDir()
 	writeMinimalCityToml(t, cityPath)
 	opsFile := writeBreakerAwarePreflightFakes(t, cityPath, "unhealthy")
-
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
 
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	clock := []time.Time{t0, t0.Add(60 * time.Second)}
