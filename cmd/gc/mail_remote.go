@@ -165,6 +165,8 @@ func cmdMailSendRemote(c *api.Client, target *remoteTarget, args []string, notif
 		status = "; peer did not accept the turn request"
 		if accepted {
 			status = "; peer accepted the turn request"
+		} else if req.Notify && result.Notified == nil {
+			status = "; turn request unconfirmed"
 		}
 	}
 	fmt.Fprintf(stdout, "Sent message %s to %s (as %s)%s\n", m.ID, m.To, m.From, status) //nolint:errcheck // best-effort stdout

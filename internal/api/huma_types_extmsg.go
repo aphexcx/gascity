@@ -40,6 +40,18 @@ type ExtMsgInboundReceiptInput struct {
 	ReceiptID string `path:"receipt_id" doc:"Receipt id from an inbound response's delivery block (delivery.receipt_id)."`
 }
 
+// ExtMsgMessageReceiptInput identifies an inbound by its full provider identity.
+type ExtMsgMessageReceiptInput struct {
+	CityScope
+	Provider             string                  `query:"provider" required:"true" minLength:"1"`
+	AccountID            string                  `query:"account_id" required:"true" minLength:"1"`
+	ScopeID              string                  `query:"scope_id" required:"true" minLength:"1"`
+	ConversationID       string                  `query:"conversation_id" required:"true" minLength:"1"`
+	ParentConversationID string                  `query:"parent_conversation_id"`
+	Kind                 extmsg.ConversationKind `query:"kind" required:"true" enum:"dm,room,thread"`
+	ProviderMessageID    string                  `query:"provider_message_id" required:"true" minLength:"1"`
+}
+
 // ExtMsgInboundReceiptOutput is the Huma output for
 // GET /v0/city/{cityName}/extmsg/inbound/receipts/{receipt_id}. Always 200:
 // an id gc does not know is reported as state "unknown" in the body, never

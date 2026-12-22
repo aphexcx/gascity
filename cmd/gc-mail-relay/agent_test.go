@@ -90,6 +90,19 @@ func TestAgentVerbsRefuseOpenSigningKey(t *testing.T) {
 	}
 }
 
+func TestSendVerbNotifyIsOptIn(t *testing.T) {
+	cmd := newSendCommand(func(string) string { return "" })
+	if notify, err := cmd.Flags().GetBool("notify"); err != nil || notify {
+		t.Fatalf("default notify = %v, %v, want false", notify, err)
+	}
+	if err := cmd.ParseFlags([]string{"--notify", "hub/reader"}); err != nil {
+		t.Fatal(err)
+	}
+	if notify, err := cmd.Flags().GetBool("notify"); err != nil || !notify {
+		t.Fatalf("--notify = %v, %v, want true", notify, err)
+	}
+}
+
 // The send verb exits non-zero for a subject the city's store could never
 // take, naming the rule it broke, and makes nothing. The relay address is a
 // closed loopback port, so nothing could leave the machine.

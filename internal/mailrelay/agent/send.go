@@ -37,6 +37,7 @@ var errUnconfirmed = errors.New("the relay did not confirm the mail")
 // address in that city; From is the sender's address in this city.
 type Outgoing struct {
 	To, From, Subject, Body string
+	Notify                  bool
 }
 
 // Send seals one mail to the peer's newest key and posts it to the relay.
@@ -120,7 +121,9 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	}
 	id := rand.Text()
 	label := envelope.Label{Version: envelope.Version, ID: id, From: x.s.City, To: peer, Sent: x.now().Unix()}
-	env, err := envelope.Seal(label, envelope.Mail{From: m.From, To: address, Subject: m.Subject, Body: m.Body, ID: id}, x.signer, stmt.PublicKey)
+	env, err := envelope.Seal(label, envelope.Mail{
+		From: m.From, To: address, Subject: m.Subject, Body: m.Body, ID: id, Notify: m.Notify,
+	}, x.signer, stmt.PublicKey)
 	if err != nil {
 		return "", fmt.Errorf("sealing mail: %w", err)
 	}
