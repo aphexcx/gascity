@@ -968,11 +968,12 @@ func TestAllowedPairsPathResolvedByTheSystem(t *testing.T) {
 }
 
 // A pair opens only when the list read just before the pin scan and the list
-// read just after it both name it. So for one change of the keys directory
-// while the relay reads the registry, no pair passes on a pin from one state
-// of the directory and a list line from another: a pair that neither state
-// permits stays refused, at Open and on a reload. Two changes around the pin
-// scan can join them (nextPairs).
+// read just after it both name it, and the keys directory's own list is also
+// read after the pin scan from the directory the pins came from. So when the
+// keys directory changes while the relay reads the registry, or its link is
+// switched away before the pin scan and back after it, no pair passes on a
+// pin from one state of the directory and a list line from another: a pair
+// that neither state permits stays refused, at Open and on a reload.
 func TestAllowedPairsListMatchesThePinScan(t *testing.T) {
 	// release writes a keys directory with a pin for each city and the list
 	// text, or no list for "-".
@@ -1112,6 +1113,75 @@ func TestAllowedPairsListMatchesThePinScan(t *testing.T) {
 		tick(t, f.server, 1)
 		refused(f, "after a reload")
 	})
+
+	// switchedAround makes f's keys directory a link to release one, which
+	// lists alpha beta while beta has no pin, beside release two, which pins
+	// beta and lists no pair: neither lets beta reach alpha. It returns a
+	// pinned key source that, at a pin scan while *away is set, points the link
+	// at two just before the scan and back at one right after it, and clears
+	// *away.
+	switchedAround := func(f *fixture, away *bool) pinSource {
+		f.t.Helper()
+		root := f.t.TempDir()
+		one, two, link := filepath.Join(root, "one"), filepath.Join(root, "two"), filepath.Join(root, "current")
+		release(f, one, "alpha beta\n", "hub", "alpha")
+		release(f, two, "-", "hub", "alpha", "beta")
+		if err := os.Symlink(one, link); err != nil {
+			f.t.Fatal(err)
+		}
+		f.cfg.KeysDir = link
+		return seamPins{
+			pinSource: keysDirectory(link),
+			before: func() {
+				if *away {
+					relink(f.t, link, two)
+				}
+			},
+			after: func() {
+				if *away {
+					*away = false
+					relink(f.t, link, one)
+				}
+			},
+		}
+	}
+
+	// The keys directory link switched away just before the pin scan and back
+	// right after it gives the pins of release two, so beta signs in, while
+	// every list copy read by the link's name is release one's. The copy read
+	// right after the scan from the directory the pins came from is release
+	// two's, which names no pair, so the pair stays refused after that read
+	// and after each reload that follows.
+	for _, at := range []struct {
+		name string
+		open bool
+	}{{"Open's", true}, {"a reload's", false}} {
+		t.Run("keys directory link switched before "+at.name+" pin scan and back after it", func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha")
+			away := at.open
+			pins := switchedAround(f, &away)
+			s, err := openServer(f.cfg, &f.log, pins)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.server = s
+			f.call("alpha", "PUT", "key", f.statement("alpha", "alpha", 1), 204)
+			if !at.open {
+				refused(f, "before the switches")
+				away = true
+				tick(t, f.server, 1)
+			}
+			if away {
+				t.Fatal("the pin scan never switched the link")
+			}
+			refused(f, "after the switches")
+			f.call("beta", "POST", "envelopes", f.letter("beta", "hub", "pinned by release two"), 204)
+			for i := range 2 {
+				tick(t, f.server, 1)
+				refused(f, fmt.Sprintf("after reload %d that follows", i+1))
+			}
+		})
+	}
 
 	// Open reads the registry after the pins, so it reads the list once more
 	// after the registry: beta, pinned nowhere and listed by the registry
@@ -1299,14 +1369,14 @@ func unpinnedRow(t *testing.T, city string) string {
 // seamPins is a pinned key source that calls before and after around each
 // read of the source it wraps.
 type seamPins struct {
-	keySource
+	pinSource
 	before, after func()
 }
 
-func (p seamPins) read(ctx context.Context) (cityKeys, error) {
+func (p seamPins) read(ctx context.Context) (cityKeys, string, error) {
 	p.before()
 	defer p.after()
-	return p.keySource.read(ctx)
+	return p.pinSource.read(ctx)
 }
 
 // When the copies of the list that Open or a reload reads differ in kind, a
@@ -1434,7 +1504,7 @@ func TestAllowedPairsLineForEachKindOfCopy(t *testing.T) {
 			f.cfg.RegistryURL = registryAddress
 			f.cfg.RegistryTransport = reg
 			s, err := openServer(f.cfg, &f.log, seamPins{
-				keySource: keysDirectory(f.cfg.KeysDir),
+				pinSource: keysDirectory(f.cfg.KeysDir),
 				before:    func() { leave(gapBeforePins) },
 				after:     func() { leave(gapAfterPins) },
 			})
@@ -1757,7 +1827,7 @@ func newInputs(t *testing.T, own bool, start world) *inputs {
 func (in *inputs) open() {
 	in.f.t.Helper()
 	s, err := openServer(in.f.cfg, &in.f.log, seamPins{
-		keySource: keysDirectory(in.f.cfg.KeysDir),
+		pinSource: keysDirectory(in.f.cfg.KeysDir),
 		before:    func() { in.fire(gapBeforePins) },
 		after:     func() { in.fire(gapAfterPins) },
 	})
@@ -1911,14 +1981,10 @@ func (in *inputs) reachesAlpha(t *testing.T, when string) bool {
 // key, right after the reads and again after the next reload, which reads the
 // inputs as the changes left them.
 //
-// One pair of changes from one start falls outside that (nextPairs): from
-// "listed unpinned unregistered", the keys directory switched before the pin
-// scan and back after it, which gives the pins of one release and both copies
-// of the list of another. For those three cases, one at Open and two at a
-// reload, the pair must close by the reload that confirms beta's pin is gone,
-// two reloads after the reads.
+// That holds also for the keys directory switched before the pin scan and back
+// after it, since one list copy read after the pin scan comes from the
+// directory the pin scan read (readAfterPins).
 func TestAllowedPairsChangesDuringTheReads(t *testing.T) {
-	windowStart := world{listed: true}
 	var starts []world
 	for _, listed := range []bool{false, true} {
 		for _, pinned := range []bool{false, true} {
@@ -1966,8 +2032,6 @@ func TestAllowedPairsChangesDuringTheReads(t *testing.T) {
 					for i, step := range steps {
 						words[i] = string(step.change) + " " + string(step.gap)
 					}
-					inWindow := start == windowStart && len(steps) == 2 && steps[0].change == changeSwitch && steps[1].change == changeSwitch &&
-						slices.Index(mode.gaps, steps[0].gap) < slices.Index(mode.gaps, gapAfterPins) && steps[1].gap == gapAfterPins
 					t.Run(mode.name+"/"+form.name+"/from "+start.String()+"/"+strings.Join(words, ", then "), func(t *testing.T) {
 						t.Parallel()
 						in := newInputs(t, form.own, start)
@@ -2002,16 +2066,9 @@ func TestAllowedPairsChangesDuringTheReads(t *testing.T) {
 							if i > 0 {
 								tick(t, in.f.server, 1)
 							}
-							if in.reachesAlpha(t, when) && !inWindow {
+							if in.reachesAlpha(t, when) {
 								t.Fatalf("beta reaches alpha %s, though no state of its inputs during the reads permits it: %s", when, went)
 							}
-						}
-						if !inWindow {
-							return
-						}
-						tick(t, in.f.server, 1)
-						if in.reachesAlpha(t, "two reloads after "+mode.name) {
-							t.Fatalf("beta still reaches alpha two reloads after %s whose inputs went %s", mode.name, went)
 						}
 					})
 				}
