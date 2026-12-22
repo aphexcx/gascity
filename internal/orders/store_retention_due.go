@@ -154,8 +154,9 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 	step1UsedCreatedBefore := false
 	switch {
 	case !pagesUpdated && pagesCreated:
-		// NativeDoltStore pushes CreatedBefore with exact paging and does not
-		// populate UpdatedAt (so reference time == CreatedAt).
+		// NativeDoltStore pages by creation time but also returns UpdatedAt.
+		// A row created before the cutoff may have closed recently, so use
+		// its reference time below to decide whether it is due.
 		step1Query.CreatedBefore = opts.Cutoff
 		step1Paged = true
 		step1UsedCreatedBefore = true
