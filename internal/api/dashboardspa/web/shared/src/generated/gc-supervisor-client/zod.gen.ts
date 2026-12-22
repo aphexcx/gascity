@@ -990,14 +990,18 @@ export const zNudgeHeld = z.object({
 });
 
 export const zInboundDeliveryMember = z.object({
+    acknowledged_at: z.iso.datetime().optional(),
     delivered_bytes: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     digest: z.string(),
     error: z.string().optional(),
     expected_bytes: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     held: zNudgeHeld.optional(),
+    pasted_at: z.iso.datetime().optional(),
+    queued_at: z.iso.datetime().optional(),
     selector: z.string().optional(),
     session_id: z.string(),
     status: z.string(),
+    submitted_at: z.iso.datetime().optional(),
     terminal: z.boolean().optional()
 });
 
@@ -1015,6 +1019,7 @@ export const zInboundReceiptStatus = z.object({
     concluded_at: z.iso.datetime().optional(),
     delivery: zInboundDelivery.optional(),
     receipt_id: z.string(),
+    session_ids: z.array(z.string()).nullish(),
     state: z.enum([
         'pending',
         'concluded',
@@ -8652,6 +8657,25 @@ export const zPostV0CityByCityNameExtmsgInboundPath = z.object({
  * OK
  */
 export const zPostV0CityByCityNameExtmsgInboundResponse = zInboundResult;
+
+export const zGetV0CityByCityNameExtmsgInboundReceiptsPath = z.object({
+    cityName: z.string().min(1).regex(/\S/)
+});
+
+export const zGetV0CityByCityNameExtmsgInboundReceiptsQuery = z.object({
+    provider: z.string().min(1),
+    account_id: z.string().min(1),
+    scope_id: z.string().min(1),
+    conversation_id: z.string().min(1),
+    parent_conversation_id: z.string().optional(),
+    kind: zConversationKind,
+    provider_message_id: z.string().min(1)
+});
+
+/**
+ * OK
+ */
+export const zGetV0CityByCityNameExtmsgInboundReceiptsResponse = zInboundReceiptStatus;
 
 export const zGetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdPath = z.object({
     cityName: z.string().min(1).regex(/\S/),

@@ -538,6 +538,9 @@ func (r *receiver) drop(dl relay.Delivery, label envelope.Label, reason, detail 
 }
 
 func (r *receiver) tell(ctx context.Context, number int64, label envelope.Label, m envelope.Mail, res filingResult) {
+	if !m.Notify {
+		return
+	}
 	recipient := res.to
 	if recipient == "" {
 		recipient = m.To

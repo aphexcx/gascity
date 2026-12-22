@@ -2265,6 +2265,7 @@ gc hook run -- <gc args...> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--optional-pack` | bool |  | run only a discovered pack command, silently succeeding if absent |
 | `--timeout` | duration | `15s` | hard timeout for the managed hook command |
 | `--timeout-exit-code` | int | `124` | exit code to return when the managed hook command times out |
 
@@ -2798,8 +2799,9 @@ decided as the receiving city decides a peer's notify request through its API.
 A recipient with a mail_wake_from list is reminded, or started under
 mail_wake_start, only when the list names city:&lt;city&gt;, within its budget of
 three wakes per peer city in 15 minutes; the sender the mail writes is never
-matched against the list. A recipient with no list gets the explicit request
-that --notify makes. Mail for human requests nothing.
+matched against the list. The relay uses --require-listed so a missing or
+empty list declines the request. Without that flag a recipient with no list
+gets the explicit request that --notify makes. Mail for human requests nothing.
 
 A declined request is not an error: the mail stays in the inbox, the reason
 is printed on stderr, and the command exits 0. That covers the list, the
@@ -2826,6 +2828,7 @@ gc mail notify --json --peer hub gm-abc123
 |------|------|---------|-------------|
 | `--json` | bool |  | emit the policy's answer as one JSON object |
 | `--peer` | string |  | the peer city that sent the mail, as a wake list names it after city: |
+| `--require-listed` | bool |  | decline unless the recipient's wake list names the peer city |
 
 ## gc mail peek
 

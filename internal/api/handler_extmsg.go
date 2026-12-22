@@ -136,6 +136,7 @@ func (s *Server) extmsgSessionHandleForResolvedID(resolvedID, fallback string) s
 // message; on the outbound broadcast path from the publish receipt and the
 // publish request's reply target.
 type extmsgNotifyBroadcast struct {
+	Turn              *extmsg.InboundTurn
 	InboundAt         time.Time // zero for outbound peer notifications
 	Conversation      extmsg.ConversationRef
 	ActorDisplay      string
@@ -261,6 +262,7 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			Key: extmsg.InboundMessageKey(conv, b.ProviderMessageID),
 		}
 		if !b.InboundAt.IsZero() {
+			outcome.QueuedAt = &b.InboundAt
 			item.CreatedAt = b.InboundAt
 		}
 		held, err := nudgequeue.HoldDelivery(s.state.CityPath(), item)
@@ -271,11 +273,15 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			return
 		}
 		if held {
+			queued := time.Now().UTC()
+			outcome.QueuedAt = &queued
 			outcome.Status, outcome.DeliveredBytes = extmsg.InboundDeliveryDelivered, len(nudge)
 			record(outcome)
 			return
 		}
-		result, err := s.sendBackgroundMessageToSession(ctx, store, resolvedID, nudge)
+		sendCtx, cancel := context.WithTimeout(ctx, extmsgNotifyTimeout)
+		defer cancel()
+		result, err := s.sendBackgroundMessageToSession(sendCtx, store, resolvedID, nudge)
 		// One decision point. Every fact the send path produced goes in —
 		// the error, the runtime's delivered flag, its byte count, its submit
 		// verdict, its downgrade reason — and the status comes out of
@@ -290,6 +296,18 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			Err:           err,
 			Undelivered:   string(result.Undelivered),
 		})
+		observed := time.Now().UTC()
+		if result.Queued {
+			outcome.QueuedAt = &observed
+		} else if result.Delivered || result.Bytes > 0 {
+			outcome.PastedAt = &observed
+			if result.Submit == runtime.NudgeSubmitConfirmed || result.Submit == runtime.NudgeSubmitUnverified {
+				outcome.SubmittedAt = &observed
+			}
+			if result.Submit == runtime.NudgeSubmitConfirmed {
+				outcome.AcknowledgedAt = &observed
+			}
+		}
 		outcome.Status = verdict.Status
 		outcome.Held = verdict.Held
 		outcome.Terminal = verdict.Terminal
@@ -324,8 +342,11 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		record(outcome)
 	}
 
+	// Resolve the full fan-out before the first paste. Each goroutine owns
+	// one slot, so completion order cannot change the selected destinations.
+	targets := make([]string, len(members))
 	var wg sync.WaitGroup
-	for _, m := range members {
+	for i, m := range members {
 		wg.Add(1)
 		go func(sessionSelector string) {
 			defer wg.Done()
@@ -337,7 +358,7 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 				if excludedResolvedID != "" && preexistingID == excludedResolvedID {
 					return
 				}
-				notifyResolved(sessionSelector, preexistingID)
+				targets[i] = preexistingID
 				return
 			}
 			resolvedID, err := s.resolveSessionIDMaterializingNamedWithContext(ctx, store, sessionSelector)
@@ -360,8 +381,35 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			if excludedResolvedID != "" && resolvedID == excludedResolvedID {
 				return
 			}
-			notifyResolved(sessionSelector, resolvedID)
+			targets[i] = resolvedID
 		}(m.SessionID)
+	}
+	wg.Wait()
+	seen := make(map[string]bool)
+	var ids []string
+	for i, id := range targets {
+		if id == "" {
+			continue
+		}
+		if seen[id] {
+			targets[i] = ""
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+		if b.Turn != nil {
+			svc.ObserveInboundSession(conv, members[i].SessionID, id)
+		}
+	}
+	if b.Turn != nil {
+		if err := b.Turn.Route(ids); err != nil {
+			return nil, fmt.Errorf("record inbound targets: %w", err)
+		}
+	}
+	for i, id := range targets {
+		if id != "" {
+			wg.Go(func() { notifyResolved(members[i].SessionID, id) })
+		}
 	}
 	wg.Wait()
 
@@ -449,101 +497,8 @@ func (s *Server) extmsgNotifyInboundWithReceipt(ctx context.Context, msg extmsg.
 	conversation := msg.Conversation.Provider + "/" + msg.Conversation.ConversationID
 	return awaitInboundFanout(ctx, s.inboundReceiptStore(), s.state.CityName(), extmsgInboundReceiptBudget, s.runBackground,
 		func(bgCtx context.Context) ([]extmsg.InboundDeliveryMember, error) {
-			return s.extmsgNotifyInboundMembers(bgCtx, msg)
+			return s.extmsgNotifyInboundMembers(bgCtx, msg, nil)
 		}, conversation, receiptID)
-}
-
-// extmsgClaimInboundFanout claims the member fan-out for an inbound message
-// or, when another fan-out already accounts for the message, returns the
-// receipt to answer with instead (hq-703om). Not held means: run the
-// fan-out under receiptID, which the receipt store now holds as the
-// message's pending fan-out.
-//
-// The transcript row is NOT delivery evidence. It is written before the
-// fan-out starts (extmsg.HandleInboundNormalized appends, then this handler
-// notifies), so a row proves only that gc accepted the message — and
-// result.Duplicate, which reports that row, is log context here, not the
-// decision. What proves the members were reached is the receipt the
-// message's latest fan-out left in the receipt store, found by message key.
-// The store's ClaimFor reads that evidence and registers this request's
-// fan-out under ONE lock, so two requests carrying the same message — an
-// adapter redelivery racing the first delivery, or two retries after a
-// failure — cannot both fan out: a lookup and a register as separate calls
-// left a window in which both read "no evidence" (codex r3 MAJOR 1). The
-// answer follows the evidence:
-//
-//   - concluded delivered: every member holds a whole copy. Re-notifying
-//     would inject the same message as an extra turn (2-4 per message on
-//     the wedged boomtown mayor, 2026-07-29), so the fan-out is skipped and
-//     the receipt answers no_route — already the status that tells the
-//     adapter "a re-post would reach nobody, commit the dedup claim" —
-//     concluded in the store under a fresh id so a later poll agrees with
-//     the response.
-//   - pending, still running or concluded as pending: a whole copy may be
-//     live, so a re-post could duplicate it and the adapter must HOLD. It
-//     is answered with the ORIGINAL receipt, so its poll lands on the
-//     fan-out actually carrying the message.
-//   - failed or partial: nothing (or only a fragment) reached anyone, and
-//     the adapter is redelivering precisely because gc told it a retry is
-//     clean (extmsg.InboundDeliveryFailed / InboundDeliveryPartial).
-//     Suppressing here would answer no_route — terminal — and end the
-//     retries with no member ever holding the message. Claimed, not held.
-//   - no_route: nobody was bound when the first fan-out ran; membership is
-//     resolved again in case it has since been repaired. Claimed.
-//   - unknown: no fan-out for the message in this process — the first
-//     delivery, or a gc restart took the record, or it aged out of
-//     retention. gc cannot vouch for a prior delivery, so the message keeps
-//     the at-least-once behavior a message without a provider id has.
-//     Claimed.
-func (s *Server) extmsgClaimInboundFanout(result *extmsg.InboundResult, msg extmsg.ExternalInboundMessage) (receiptID string, held extmsg.InboundDelivery, isHeld bool) {
-	store := s.inboundReceiptStore()
-	city := s.state.CityName()
-	conversation := msg.Conversation.Provider + "/" + msg.Conversation.ConversationID
-	// What the transcript says this request is, for the log line only: a
-	// first delivery can lose the claim to a concurrent redelivery that
-	// appended second but claimed first.
-	what := "a concurrent delivery"
-	if result != nil && result.Duplicate {
-		what = "a redelivery"
-	}
-	receiptID = extmsg.NextInboundReceiptID()
-	prior, claimed := store.ClaimFor(city, receiptID, extmsg.InboundMessageKey(msg.Conversation, msg.ProviderMessageID))
-	if claimed {
-		if prior.State != extmsg.InboundReceiptUnknown {
-			evidence := string(prior.State)
-			if prior.Delivery != nil {
-				evidence = string(prior.Delivery.Status)
-			}
-			log.Printf("extmsg: inbound %s message id %q is %s of a message whose latest fan-out reports %s — notifying members again (receipt=%s)",
-				conversation, msg.ProviderMessageID, what, evidence, receiptID)
-		}
-		return receiptID, extmsg.InboundDelivery{}, false
-	}
-	switch {
-	case prior.State == extmsg.InboundReceiptPending:
-		log.Printf("extmsg: inbound %s message id %q is %s while the message's fan-out is still running — holding on receipt %s",
-			conversation, msg.ProviderMessageID, what, prior.ReceiptID)
-		return "", extmsg.PendingInboundDelivery(prior.ReceiptID), true
-	case prior.State == extmsg.InboundReceiptConcluded && prior.Delivery != nil && prior.Delivery.Status == extmsg.InboundDeliveryPending:
-		log.Printf("extmsg: inbound %s message id %q is %s of a message whose delivery is unconcluded (%s) — holding, member notify suppressed",
-			conversation, msg.ProviderMessageID, what, prior.Delivery)
-		return "", *prior.Delivery, true
-	case prior.State == extmsg.InboundReceiptConcluded && prior.Delivery != nil && prior.Delivery.Status == extmsg.InboundDeliveryDelivered:
-		// receiptID was not begun by the refused claim; it becomes the
-		// suppression receipt.
-		store.Begin(city, receiptID)
-		delivery := extmsg.SummarizeInboundDelivery(receiptID, nil)
-		store.Conclude(city, receiptID, delivery)
-		log.Printf("extmsg: inbound %s message id %q is %s of a message already delivered under receipt %s — member notify suppressed (receipt=%s)",
-			conversation, msg.ProviderMessageID, what, prior.ReceiptID, receiptID)
-		return "", delivery, true
-	}
-	// ClaimFor refuses only on the three arms above. Should that contract
-	// drift, fail open to at-least-once rather than answer no_route on
-	// evidence that does not say delivered; Conclude records an unbegun id.
-	log.Printf("extmsg: inbound %s message id %q: claim refused on unexpected evidence %+v — notifying members anyway (receipt=%s)",
-		conversation, msg.ProviderMessageID, prior, receiptID)
-	return receiptID, extmsg.InboundDelivery{}, false
 }
 
 // awaitInboundFanout runs one inbound fan-out under budget and returns the
@@ -558,12 +513,7 @@ func (s *Server) extmsgClaimInboundFanout(result *extmsg.InboundResult, msg extm
 // Split from the Server method so the budget race is testable with a fan-out
 // the test controls; city scopes the record (a lookup through another
 // city's path answers unknown); conversation is log context only;
-// receiptID names the record the caller already BEGAN for this fan-out —
-// in production through the store's ClaimFor (see
-// extmsgClaimInboundFanout), which is what keeps a redelivery of the same
-// message from fanning out alongside it. This function does not register
-// the id itself: doing so here, after the caller's lookup, is the window
-// codex r3 MAJOR 1 named.
+// receiptID names the anonymous receipt begun by the caller.
 func awaitInboundFanout(
 	ctx context.Context,
 	store *extmsg.InboundReceiptStore,
@@ -622,13 +572,18 @@ func awaitInboundFanout(
 	}
 }
 
-func (s *Server) extmsgNotifyInboundMembers(ctx context.Context, msg extmsg.ExternalInboundMessage) ([]extmsg.InboundDeliveryMember, error) {
+func (s *Server) extmsgNotifyInboundMembers(ctx context.Context, msg extmsg.ExternalInboundMessage, turn *extmsg.InboundTurn) ([]extmsg.InboundDeliveryMember, error) {
 	actorKind := "agent"
 	if !msg.Actor.IsBot {
 		actorKind = "human"
 	}
+	queuedAt := time.Now().UTC()
+	if turn != nil {
+		queuedAt = turn.QueuedAt()
+	}
 	return s.extmsgNotifyMembers(ctx, extmsgNotifyBroadcast{
-		InboundAt:         time.Now().UTC(),
+		InboundAt:         queuedAt,
+		Turn:              turn,
 		Conversation:      msg.Conversation,
 		ActorDisplay:      msg.Actor.DisplayName,
 		ActorKind:         actorKind,
