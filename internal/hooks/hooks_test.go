@@ -27,6 +27,7 @@ func claudeHookCommand(t *testing.T, data []byte, event string) string {
 type claudeHookEntry struct {
 	Matcher string `json:"matcher"`
 	Hooks   []struct {
+		Type    string `json:"type"`
 		Command string `json:"command"`
 	} `json:"hooks"`
 }
@@ -171,6 +172,28 @@ func TestInstallClaude(t *testing.T) {
 	}
 	if !strings.Contains(s, `$HOME/go/bin`) {
 		t.Error("claude hook commands should include PATH export")
+	}
+}
+
+func TestInstallClaudeSessionStartContextReset(t *testing.T) {
+	fs := fsys.NewFake()
+	const path = "/city/.gc/settings.json"
+	const startup = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`
+	const reset = canonicalGCPathPrefixAppend + managedGCBinInvocation + ` hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset`
+	for _, phase := range []string{"install", "reinstall"} {
+		if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+			t.Fatalf("%s: %v", phase, err)
+		}
+		entries := claudeHookEntries(t, fs.Files[path], "SessionStart")
+		if len(entries) != 2 {
+			t.Fatalf("%s: got %d SessionStart entries, want startup and compact|clear", phase, len(entries))
+		}
+		for i, want := range []struct{ matcher, command string }{{"startup", startup}, {"compact|clear", reset}} {
+			entry := entries[i]
+			if entry.Matcher != want.matcher || len(entry.Hooks) != 1 || entry.Hooks[0].Type != "command" || entry.Hooks[0].Command != want.command {
+				t.Errorf("%s: SessionStart[%d] = %+v, want one %q command %q", phase, i, entry, want.matcher, want.command)
+			}
+		}
 	}
 }
 

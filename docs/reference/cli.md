@@ -2265,6 +2265,7 @@ gc hook run -- <gc args...> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--optional-pack` | bool |  | run only a discovered pack command, silently succeeding if absent |
 | `--timeout` | duration | `15s` | hard timeout for the managed hook command |
 | `--timeout-exit-code` | int | `124` | exit code to return when the managed hook command times out |
 
