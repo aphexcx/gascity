@@ -284,7 +284,8 @@ func (s *Server) refreshTrust(ctx context.Context) {
 // logPairs writes the pair lines of Open or a reload once its publish is in
 // force. before is the pairs in force before it, whole says whether its
 // reads of the keys were whole, and copies are the copies of the list it
-// read, in the order read.
+// read, in the order read. The lines count only the pairs the list decides
+// (listDecided): the hub's pairs pass whatever the list says.
 //
 // The copy read last writes its line as it always has: a bad copy always,
 // and a good copy when it opened, closed or held a pair or found the file in
@@ -297,16 +298,20 @@ func (s *Server) refreshTrust(ctx context.Context) {
 // first, in the order read: a good copy that closed a pair, or a bad copy
 // that kept from opening a pair every good copy lists. So the reason of a
 // bad copy that held back a pair, and a pair a good copy closed, are logged
-// whichever copy was read last.
+// whichever copy was read last. An earlier copy's line counts what that copy
+// did (reportEarlier); the last copy's line counts what Open or the reload
+// did as a whole.
 func (s *Server) logPairs(before map[cityPair]bool, whole bool, copies ...pairsCopy) {
 	set := s.trusted.Load()
+	hub := s.config.Hub
+	before, after := listDecided(before, hub), listDecided(set.pairs, hub)
 	last := copies[len(copies)-1]
 	for _, copied := range copies[:len(copies)-1] {
-		if (copied.file == pairsBad) != (last.file == pairsBad) && changedInForce(copied, before, whole, copies, set) {
-			s.logger.Print(reportPairs(copied, before, set.pairs).line())
+		if (copied.file == pairsBad) != (last.file == pairsBad) && changedInForce(copied, before, whole, copies, set, hub) {
+			s.logger.Print(reportEarlier(copied, before, after, hub).line())
 		}
 	}
-	report := reportPairs(last, before, set.pairs)
+	report := reportPairs(last, before, after, hub)
 	if last.file == pairsBad {
 		s.pairsLogged = pairsBad
 	} else {
@@ -318,36 +323,57 @@ func (s *Server) logPairs(before map[cityPair]bool, whole bool, copies ...pairsC
 	s.logger.Print(report.line())
 }
 
+// holds says whether city is one of the pair's two cities.
+func (p cityPair) holds(city string) bool { return p[0] == city || p[1] == city }
+
+// listDecided returns the pairs of pairs that the list decides: every pair
+// but the hub's, which passes whatever the list says (Server.pair). A pair
+// line counts only these.
+func listDecided(pairs map[cityPair]bool, hub string) map[cityPair]bool {
+	decided := maps.Clone(pairs)
+	maps.DeleteFunc(decided, func(pair cityPair, _ bool) bool { return pair.holds(hub) })
+	return decided
+}
+
 // changedInForce says whether copied, a copy read beside copies of the other
 // kind, changed what is in force: a good copy that dropped a pair in force
 // before, or a bad copy that kept from opening a pair that every good copy
 // lists and whose two cities hold a key in set, after reads of the keys that
-// were whole.
-func changedInForce(copied pairsCopy, before map[cityPair]bool, whole bool, copies []pairsCopy, set *trust) bool {
+// were whole. before holds only the pairs the list decides, and a hub pair
+// changes nothing in force.
+func changedInForce(copied pairsCopy, before map[cityPair]bool, whole bool, copies []pairsCopy, set *trust, hub string) bool {
 	if copied.file != pairsBad {
-		for pair := range before {
-			if !copied.pairs[pair] {
-				return true
-			}
-		}
-		return false
+		return closedBy(copied, before) > 0
 	}
 	good := slices.DeleteFunc(slices.Clone(copies), func(c pairsCopy) bool { return c.file == pairsBad })
 	if len(good) == 0 {
 		return false
 	}
 	for pair := range nextPairs(before, whole, good[0], good[1:]...) {
-		if set.keys[pair[0]] != nil && set.keys[pair[1]] != nil && !set.pairs[pair] {
+		if !pair.holds(hub) && set.keys[pair[0]] != nil && set.keys[pair[1]] != nil && !set.pairs[pair] {
 			return true
 		}
 	}
 	return false
 }
 
+// closedBy counts the pairs of before that copied, a good copy, drops. A
+// good copy closes each pair it drops, whichever read it is (nextPairs).
+func closedBy(copied pairsCopy, before map[cityPair]bool) int {
+	closed := 0
+	for pair := range before {
+		if !copied.pairs[pair] {
+			closed++
+		}
+	}
+	return closed
+}
+
 // pairsReport is what a pair line says of one copy of the list. It counts
-// pairs that can pass: kept is the pairs in force after the publish, added
-// and removed count the pairs that started and stopped passing, and held the
-// pairs the copy lists that cannot pass yet.
+// the pairs the list decides that can pass, never the hub's: kept is the
+// pairs in force after the publish, added and removed count the pairs that
+// started and stopped passing, and held the pairs the copy lists that cannot
+// pass yet.
 type pairsReport struct {
 	copied         pairsCopy
 	kept           int
@@ -355,9 +381,11 @@ type pairsReport struct {
 	held           map[cityPair]bool
 }
 
-// reportPairs reports copied against before, the pairs in force before Open
-// or the reload, and after, the pairs in force once it has published.
-func reportPairs(copied pairsCopy, before, after map[cityPair]bool) pairsReport {
+// reportPairs reports copied, the copy read last, for Open or the reload as a
+// whole: before is the pairs the list decided in force before it, and after
+// the pairs it decides in force once it has published. A hub pair the copy
+// lists is never held.
+func reportPairs(copied pairsCopy, before, after map[cityPair]bool, hub string) pairsReport {
 	report := pairsReport{copied: copied, kept: len(after), held: make(map[cityPair]bool)}
 	for pair := range after {
 		if !before[pair] {
@@ -370,15 +398,32 @@ func reportPairs(copied pairsCopy, before, after map[cityPair]bool) pairsReport 
 		}
 	}
 	for pair := range copied.pairs {
-		if !after[pair] {
+		if !pair.holds(hub) && !after[pair] {
 			report.held[pair] = true
 		}
 	}
 	return report
 }
 
+// reportEarlier reports copied, a copy read before the last beside a copy of
+// the other kind, for what that copy did itself. Beside a bad copy no pair
+// opens, so added is none, and removed counts the pairs a good copy closed:
+// those in force before that it drops. A bad copy closes nothing. A pair that
+// stopped passing in the same Open or reload because one of its cities lost
+// its key is counted on the last copy's line only. kept and held say what is
+// in force after the publish, as on the last copy's line.
+func reportEarlier(copied pairsCopy, before, after map[cityPair]bool, hub string) pairsReport {
+	report := reportPairs(copied, before, after, hub)
+	report.added, report.removed = 0, 0
+	if copied.file != pairsBad {
+		report.removed = closedBy(copied, before)
+	}
+	return report
+}
+
 // line is the report's log line. It holds counts and fixed words only, never
-// a city ID: a bad copy's reason is a fixed phrase.
+// a city ID: a bad copy's reason is a fixed phrase. listed counts every pair
+// the copy names, the hub's among them.
 func (r pairsReport) line() string {
 	switch r.copied.file {
 	case pairsBad:
