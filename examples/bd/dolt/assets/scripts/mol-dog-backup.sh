@@ -269,6 +269,39 @@ sync_scope() {
     return 1
 }
 
+# Called only under the sync lock after a successful normal backup. A file
+# sync is one mutable store. Never unlink tables in shell or infer that an
+# unregistered folder belongs to this database.
+retain_local_backup() (
+    local target="$BACKUP_ARTIFACT_DIR/$1" status bytes before after receipt
+    [ -f "$target/manifest" ] || return 0
+    [ "$BACKUP_ARTIFACT_DIR" = "$CITY_ABS/.dolt-backup" ] || return 0
+    status=$(scope_bd_bounded "$BACKUP_BD_TIMEOUT_SECS" backup status --json 2>/dev/null) || return 1
+    printf '%s' "$status" | jq -e --arg url "file://$target" \
+        '.dolt | .configured and .backup_name == "default" and .backup_url == $url' >/dev/null || return 0
+    bytes=$(python3 -I "$PACK_DIR/assets/scripts/backup-retention.py" "$target") || return 1
+    [ -n "$bytes" ] || return 0
+    if [ "${GC_RETENTION_APPLY:-}" != 1 ]; then
+        printf 'would-remove dolt %s bytes=%s\n' "$(date -u +%FT%TZ)" "$bytes"
+        return 0
+    fi
+    # Dolt rechecks quiescence and locks the manifest. Its own sync prunes
+    # BEFORE it writes, so this is a second sync, never the primary write.
+    # The planner checked the folder. Reserve a private, non-deliverable
+    # receipt there before asking Dolt to prune, even on a no-op sync.
+    receipt=$(mktemp "$GC_RETENTION_RECEIPTS/.receipt-XXXXXXXXXXXX" 2>/dev/null) || return 1
+    trap 'rm -f -- "$receipt"' EXIT
+    before=$(du -sk "$target" | cut -f1) || return 1
+    scope_bd_bounded "$BACKUP_SYNC_TIMEOUT_SECS" sql \
+        "CALL DOLT_BACKUP('sync', '--prune-with-grace-period', '1h', 'default')" >/dev/null 2>&1 || return 1
+    after=$(du -sk "$target" | cut -f1) || return 1
+    if [ "$before" -gt "$after" ]; then
+        printf 'removed dolt %s bytes=%s\n' "$(date -u +%FT%TZ)" "$(( (before - after) * 1024 ))" | tee "$receipt" || return 1
+        mv -- "$receipt" "$GC_RETENTION_RECEIPTS/${receipt##*/.}" || return 1
+        trap - EXIT
+    fi
+)
+
 acquire_backup_lock() {
     case "$BACKUP_LOCK_WAIT_SECONDS" in
         ''|*[!0-9]*) BACKUP_LOCK_WAIT_SECONDS=5 ;;
@@ -326,6 +359,7 @@ UNSUPPORTED=0
 FAILED_DBS=""
 FAILED_DETAILS=""
 VISITED_DBS=""
+RETENTION_STOPPED=false
 
 while IFS= read -r SCOPE_SPEC; do
     [ -n "$SCOPE_SPEC" ] || continue
@@ -381,6 +415,10 @@ $db
     sync_failure_detail=""
     if sync_failure_detail=$(sync_scope); then
         SYNCED=$((SYNCED + 1))
+        if [ "$RETENTION_STOPPED" = false ] && ! retain_local_backup "$db"; then
+            echo "backup: retention stopped, continuing primary backups" >&2
+            RETENTION_STOPPED=true
+        fi
     else
         append_failed_db "$db(sync failed)"
         append_failed_detail "$db" "$sync_failure_detail"
