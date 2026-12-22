@@ -1961,6 +1961,29 @@ func sendMailNotifyWithProvider(target nudgeTarget, sp runtime.Provider) error {
 	return sendMailNotifyWithWorker(target, nil, sp, "human", "")
 }
 
+// priorityMailSender checks the invoking session independently of the return
+// address, which can be chosen with --from. Only explicit local notifications
+// pass here. Peer keys and implicit wake requests cannot opt into this path.
+func priorityMailSender(target nudgeTarget, sessions beads.Store, sender string) bool {
+	id := os.Getenv("GC_SESSION_ID")
+	if id == "" || sessions == nil || target.cfg == nil || len(target.agent.MailPriorityFrom) == 0 {
+		return false
+	}
+	if _, peer := config.MailWakePeerKid(sender); peer {
+		return false
+	}
+	info, err := sessionFrontDoor(sessions).Get(id)
+	if err != nil {
+		telemetry.RecordNudge(context.Background(), target.agentKey(), fmt.Errorf("resolving priority mail sender: %w", err))
+		return false
+	}
+	if info.Closed || info.ID != id || session.MailboxAddressFromInfo(info) != sender {
+		return false
+	}
+	agent, ok := (localMailWakePolicy{cfg: target.cfg}).agent(info)
+	return ok && slices.Contains(target.agent.MailPriorityFrom, agent.QualifiedName())
+}
+
 func sendMailNotifyWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, sender, messageID string) error {
 	item := mailReminderItem(target, sender, messageID, time.Now())
 	// Session-class store for the observe/handle reads and the last-nudge stamp
@@ -1968,6 +1991,9 @@ func sendMailNotifyWithWorker(target nudgeTarget, store beads.Store, sp runtime.
 	// enqueueManagedNudgeThenWake, and enqueueQueuedNudge (nudge class). nil store
 	// -> nil (identity), preserving the store-less WithProvider caller.
 	sessStore := cliSessionStore(store, target.cfg, target.cityPath)
+	if item.Reference != nil && priorityMailSender(target, sessStore, sender) {
+		item.Reference.PriorityMail = true
+	}
 	obs, err := workerObserveNudgeTarget(target, sessStore, sp)
 	if err != nil {
 		return err
@@ -2139,13 +2165,26 @@ func mailReminderItem(target nudgeTarget, sender, messageID string, now time.Tim
 func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore beads.Store, sp runtime.Provider, item queuedNudge) (queuedNudge, bool, error) {
 	handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
 	if err == nil {
-		result, nudgeErr := handle.Nudge(ctx, worker.NudgeRequest{
+		req := worker.NudgeRequest{
 			DeliveryID: item.ID,
 			Text:       item.Message,
 			Delivery:   worker.NudgeDeliveryWaitIdle,
 			Source:     "mail",
 			Wake:       worker.NudgeWakeLiveOnly,
-		})
+		}
+		if isPriorityMail(item) {
+			pending, err := handle.Pending(ctx)
+			if err != nil {
+				telemetry.RecordNudge(ctx, target.agentKey(), err)
+				return item, false, nil
+			}
+			if pending != nil {
+				return item, false, nil
+			}
+			req.Delivery = worker.NudgeDeliveryImmediate
+			req.Text = formatPriorityMail(item)
+		}
+		result, nudgeErr := handle.Nudge(ctx, req)
 		if nudgeErr == nil {
 			// Unconfirmed submit = not live-delivered for this caller
 			// falls through to the queue like any other error.
@@ -2785,8 +2824,31 @@ func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 	})
 }
 
+func isPriorityMail(item queuedNudge) bool {
+	return item.Reference != nil && item.Reference.Kind == "mail" && item.Reference.PriorityMail
+}
+
+func formatPriorityMail(item queuedNudge) string {
+	return fmt.Sprintf("<system-reminder>\n[mail] %s. Read it with gc mail read %s. Answer now, before continuing this turn.\n</system-reminder>\n",
+		extmsg.SanitizeForSystemReminder(item.Message), extmsg.SanitizeForSystemReminder(item.Reference.ID))
+}
+
 func formatNudgeInjectOutput(items []queuedNudge) string {
 	var sb strings.Builder
+	if slices.ContainsFunc(items, isPriorityMail) {
+		var ordinary []queuedNudge
+		for _, item := range items {
+			if isPriorityMail(item) {
+				sb.WriteString(formatPriorityMail(item))
+			} else {
+				ordinary = append(ordinary, item)
+			}
+		}
+		if len(ordinary) == 0 {
+			return sb.String()
+		}
+		items = ordinary
+	}
 	sb.WriteString("<system-reminder>\n")
 	if len(items) == 1 {
 		sb.WriteString("You have a deferred reminder that was queued until a safe boundary:\n\n")

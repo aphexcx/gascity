@@ -290,6 +290,13 @@
           "type": "array",
           "description": "MailWakeFrom lists agents whose local mail requests a reminder. The\nreserved entry human includes local commands sent as human. Defaults to empty."
         },
+        "mail_priority_from": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "MailPriorityFrom lists local agents whose explicit mail notifications\nshould reach a running session without waiting for the turn to end."
+        },
         "mail_wake_start": {
           "type": "boolean",
           "description": "MailWakeStart allows listed mail to start an eligible named session\nwhen a managed controller is available. Defaults to false."
@@ -613,6 +620,13 @@
           },
           "type": "array",
           "description": "MailWakeFrom overrides the senders whose local mail requests a reminder.\nAn empty list clears the inherited setting."
+        },
+        "mail_priority_from": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "MailPriorityFrom replaces the local senders of immediate mail notifications."
         },
         "mail_wake_start": {
           "type": "boolean",

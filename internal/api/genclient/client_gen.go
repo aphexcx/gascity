@@ -1064,6 +1064,7 @@ type AgentPatch struct {
 	Lifecycle               *string            `json:"Lifecycle"`
 	MCP                     *[]string          `json:"MCP"`
 	MCPAppend               *[]string          `json:"MCPAppend"`
+	MailPriorityFrom        *[]string          `json:"MailPriorityFrom"`
 	MailWakeFrom            *[]string          `json:"MailWakeFrom"`
 	MailWakeStart           *bool              `json:"MailWakeStart"`
 	MaxActiveSessions       *int64             `json:"MaxActiveSessions"`

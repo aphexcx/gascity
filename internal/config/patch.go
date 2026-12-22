@@ -151,6 +151,8 @@ type AgentPatch struct {
 	// MailWakeFrom overrides the senders whose local mail requests a reminder.
 	// An empty list clears the inherited setting.
 	MailWakeFrom *[]string `toml:"mail_wake_from,omitempty"`
+	// MailPriorityFrom replaces the local senders of immediate mail notifications.
+	MailPriorityFrom *[]string `toml:"mail_priority_from,omitempty"`
 	// MailWakeStart overrides whether listed mail may start a named session.
 	MailWakeStart *bool `toml:"mail_wake_start,omitempty"`
 	// ResumeCommand overrides the agent's resume_command template.
@@ -644,6 +646,9 @@ func applyAgentMutation(a *Agent, p *AgentPatch, sleepSource string) {
 	// fix would use *[]string or a presence flag across all list fields.
 	if p.MailWakeFrom != nil {
 		a.MailWakeFrom = slices.Clone(*p.MailWakeFrom)
+	}
+	if p.MailPriorityFrom != nil {
+		a.MailPriorityFrom = slices.Clone(*p.MailPriorityFrom)
 	}
 	if p.MailWakeStart != nil {
 		a.MailWakeStart = *p.MailWakeStart

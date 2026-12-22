@@ -301,6 +301,15 @@
               "null"
             ]
           },
+          "MailPriorityFrom": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "MailWakeFrom": {
             "items": {
               "type": "string"
@@ -580,6 +589,7 @@
           "Attach",
           "DependsOn",
           "MailWakeFrom",
+          "MailPriorityFrom",
           "MailWakeStart",
           "ResumeCommand",
           "WakeMode",

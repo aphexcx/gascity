@@ -29,6 +29,8 @@ const wakeSocketPathLimit = 100
 type Reference struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
+	// PriorityMail carries the explicit sender decision across a guarded retry.
+	PriorityMail bool `json:"priority_mail,omitempty"`
 }
 
 // Item is a persisted deferred nudge.

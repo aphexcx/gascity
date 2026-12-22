@@ -139,6 +139,7 @@ Agent defines a configured agent in the city.
 | `attach` | boolean |  |  | Attach controls whether the agent's session supports interactive attachment (e.g., tmux attach). When false, the agent can use a lighter runtime (subprocess instead of tmux). Defaults to true. |
 | `depends_on` | []string |  |  | DependsOn lists agent names that must be awake before this agent wakes. Used for dependency-ordered startup and shutdown. Validated for cycles at config load time. |
 | `mail_wake_from` | []string |  |  | MailWakeFrom lists agents whose local mail requests a reminder. The reserved entry human includes local commands sent as human. Defaults to empty. |
+| `mail_priority_from` | []string |  |  | MailPriorityFrom lists local agents whose explicit mail notifications should reach a running session without waiting for the turn to end. |
 | `mail_wake_start` | boolean |  |  | MailWakeStart allows listed mail to start an eligible named session when a managed controller is available. Defaults to false. |
 | `resume_command` | string |  |  | ResumeCommand is the full shell command to run when resuming this agent. Supports &#123;&#123;.SessionKey&#125;&#125; template variable. When set, takes precedence over the provider's ResumeFlag/ResumeStyle. Example:   "claude --resume &#123;&#123;.SessionKey&#125;&#125; --dangerously-skip-permissions" |
 | `wake_mode` | string |  |  | WakeMode controls context freshness across sleep/wake cycles. "resume" (default): reuse provider session key for conversation continuity. "fresh": start a new provider session on every wake (polecat pattern). Enum: `resume`, `fresh` |
@@ -215,6 +216,7 @@ AgentOverride modifies a pack-stamped agent for a specific rig.
 | `attach` | boolean |  |  | Attach overrides the agent's attach setting. |
 | `depends_on` | []string |  |  | DependsOn overrides the agent's dependency list. |
 | `mail_wake_from` | []string |  |  | MailWakeFrom overrides the senders whose local mail requests a reminder. An empty list clears the inherited setting. |
+| `mail_priority_from` | []string |  |  | MailPriorityFrom overrides the local senders of immediate mail notifications. |
 | `mail_wake_start` | boolean |  |  | MailWakeStart overrides whether listed mail may start a named session. |
 | `resume_command` | string |  |  | ResumeCommand overrides the agent's resume_command template. |
 | `wake_mode` | string |  |  | WakeMode overrides the agent's wake mode ("resume" or "fresh"). Enum: `resume`, `fresh` |
@@ -275,6 +277,7 @@ AgentPatch modifies existing agents identified by rig scope and Name.
 | `attach` | boolean |  |  | Attach overrides the agent's attach setting. |
 | `depends_on` | []string |  |  | DependsOn overrides the agent's dependency list. |
 | `mail_wake_from` | []string |  |  | MailWakeFrom overrides the senders whose local mail requests a reminder. An empty list clears the inherited setting. |
+| `mail_priority_from` | []string |  |  | MailPriorityFrom replaces the local senders of immediate mail notifications. |
 | `mail_wake_start` | boolean |  |  | MailWakeStart overrides whether listed mail may start a named session. |
 | `resume_command` | string |  |  | ResumeCommand overrides the agent's resume_command template. |
 | `wake_mode` | string |  |  | WakeMode overrides the agent's wake mode ("resume" or "fresh"). Enum: `resume`, `fresh` |

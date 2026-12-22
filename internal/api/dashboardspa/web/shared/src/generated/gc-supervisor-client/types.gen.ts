@@ -81,6 +81,7 @@ export type AgentPatch = {
     Lifecycle: string | null;
     MCP: Array<string> | null;
     MCPAppend: Array<string> | null;
+    MailPriorityFrom: Array<string> | null;
     MailWakeFrom: Array<string> | null;
     MailWakeStart: boolean | null;
     MaxActiveSessions: number | null;
