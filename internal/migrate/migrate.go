@@ -107,6 +107,7 @@ type agentFile struct {
 	Attach                 *bool                   `toml:"attach,omitempty"`
 	DependsOn              []string                `toml:"depends_on,omitempty"`
 	MailWakeFrom           []string                `toml:"mail_wake_from,omitempty"`
+	MailPriorityFrom       []string                `toml:"mail_priority_from,omitempty"`
 	MailWakeStart          bool                    `toml:"mail_wake_start,omitempty"`
 	ResumeCommand          string                  `toml:"resume_command,omitempty"`
 	WakeMode               string                  `toml:"wake_mode,omitempty"`
@@ -973,6 +974,7 @@ func agentConfigFromAgent(agent config.Agent) agentFile {
 		Attach:                 agent.Attach,
 		DependsOn:              agent.DependsOn,
 		MailWakeFrom:           slices.Clone(agent.MailWakeFrom),
+		MailPriorityFrom:       slices.Clone(agent.MailPriorityFrom),
 		MailWakeStart:          agent.MailWakeStart,
 		ResumeCommand:          agent.ResumeCommand,
 		WakeMode:               agent.WakeMode,
@@ -1030,6 +1032,7 @@ func isZeroAgentConfig(cfg agentFile) bool {
 		cfg.Attach == nil &&
 		len(cfg.DependsOn) == 0 &&
 		len(cfg.MailWakeFrom) == 0 &&
+		len(cfg.MailPriorityFrom) == 0 &&
 		!cfg.MailWakeStart &&
 		cfg.ResumeCommand == "" &&
 		cfg.WakeMode == "" &&

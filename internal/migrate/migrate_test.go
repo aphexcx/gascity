@@ -1161,6 +1161,7 @@ func TestAgentConfigFromAgentCoversPersistedFields(t *testing.T) {
 		Attach:                 &trueVal,
 		DependsOn:              []string{"other-agent"},
 		MailWakeFrom:           []string{"other-agent", "human"},
+		MailPriorityFrom:       []string{"other-agent"},
 		MailWakeStart:          true,
 		ResumeCommand:          "claude --resume {{.SessionKey}} --dangerously",
 		WakeMode:               "fresh",
@@ -1253,11 +1254,12 @@ func TestAgentMailWakeSettingsRoundTrip(t *testing.T) {
 	for _, src := range []config.Agent{
 		{},
 		{MailWakeFrom: []string{"other-agent", "human"}},
+		{MailPriorityFrom: []string{"other-agent"}},
 		{MailWakeStart: true},
 	} {
 		cfg := agentConfigFromAgent(src)
-		if isZeroAgentConfig(cfg) != (len(src.MailWakeFrom) == 0 && !src.MailWakeStart) {
-			t.Fatalf("incorrect empty check for mail_wake_from=%v, mail_wake_start=%t", src.MailWakeFrom, src.MailWakeStart)
+		if isZeroAgentConfig(cfg) != (len(src.MailWakeFrom) == 0 && len(src.MailPriorityFrom) == 0 && !src.MailWakeStart) {
+			t.Fatalf("incorrect empty check for mail settings %v, %v, %t", src.MailWakeFrom, src.MailPriorityFrom, src.MailWakeStart)
 		}
 		data, err := marshalAgentFile(cfg)
 		if err != nil {
@@ -1267,7 +1269,8 @@ func TestAgentMailWakeSettingsRoundTrip(t *testing.T) {
 		if _, err := toml.Decode(string(data), &got); err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(got.MailWakeFrom, src.MailWakeFrom) || got.MailWakeStart != src.MailWakeStart {
+		if !reflect.DeepEqual(got.MailWakeFrom, src.MailWakeFrom) ||
+			!reflect.DeepEqual(got.MailPriorityFrom, src.MailPriorityFrom) || got.MailWakeStart != src.MailWakeStart {
 			t.Fatalf("mail wake settings changed during migration: %s", data)
 		}
 	}
