@@ -716,6 +716,11 @@ type AgentOverride struct {
 	Nudge *string `toml:"nudge,omitempty"`
 	// IdleTimeout overrides the idle timeout duration string (e.g., "30s", "5m", "1h").
 	IdleTimeout *string `toml:"idle_timeout,omitempty"`
+	// SetupTimeout overrides [session] setup_timeout for this agent's
+	// pre_start, session_setup, session_setup_script, and session_live
+	// commands. Duration string (e.g., "45s", "2m"). Empty inherits
+	// [session] setup_timeout.
+	SetupTimeout *string `toml:"setup_timeout,omitempty"`
 	// MaxSessionAge overrides the max session age. Duration string (e.g., "5h").
 	// Empty disables preemptive restart.
 	MaxSessionAge *string `toml:"max_session_age,omitempty"`
@@ -1574,6 +1579,13 @@ func (p BeadPolicyConfig) DeleteAfterCloseDuration() time.Duration {
 // loop cannot spin faster than the storm-protection backstops can observe.
 const ProgressStallTimeoutMinimum = 5 * time.Minute
 
+// DefaultSessionSetupTimeout is the default per-command timeout for session
+// setup and pre_start commands. It gives built-in pre_start helpers such as
+// `gc internal trust-codex-hooks` their full 30s internal deadline plus
+// launch/contention headroom on loaded machines while staying below the
+// default 60s [session] startup_timeout.
+const DefaultSessionSetupTimeout = 35 * time.Second
+
 // SessionConfig holds session provider settings.
 type SessionConfig struct {
 	// Provider selects the session backend: "fake", "fail", "subprocess",
@@ -1584,8 +1596,8 @@ type SessionConfig struct {
 	// ACP holds settings for the ACP (Agent Client Protocol) session provider.
 	ACP ACPSessionConfig `toml:"acp,omitempty"`
 	// SetupTimeout is the per-command/script timeout for session setup and
-	// pre_start commands. Duration string (e.g., "10s", "30s"). Defaults to "10s".
-	SetupTimeout string `toml:"setup_timeout,omitempty" jsonschema:"default=10s"`
+	// pre_start commands. Duration string (e.g., "35s", "45s"). Defaults to "35s".
+	SetupTimeout string `toml:"setup_timeout,omitempty" jsonschema:"default=35s"`
 	// SetupMaxTimeout enables an activity-aware budget for session setup and
 	// pre_start commands. When set (e.g. "10m"), a setup command is no longer
 	// killed after setup_timeout of wall clock; instead setup_timeout bounds
@@ -1710,9 +1722,12 @@ func durationFloorOr(raw string, def, floor time.Duration) time.Duration {
 }
 
 // SetupTimeoutDuration returns the setup timeout as a time.Duration.
-// Defaults to 10s if empty or unparseable.
+// Defaults to DefaultSessionSetupTimeout (35s) if empty, unparseable, or non-positive.
 func (s *SessionConfig) SetupTimeoutDuration() time.Duration {
-	return durationOr(s.SetupTimeout, 10*time.Second)
+	if d := durationOr(s.SetupTimeout, DefaultSessionSetupTimeout); d > 0 {
+		return d
+	}
+	return DefaultSessionSetupTimeout
 }
 
 // SetupMaxTimeoutDuration returns the activity-aware setup ceiling as a
@@ -3470,6 +3485,11 @@ type Agent struct {
 	// Empty (default) disables idle checking. Not applied to a [[named_session]]
 	// with mode = "always": the controller keeps that session running.
 	IdleTimeout string `toml:"idle_timeout,omitempty"`
+	// SetupTimeout overrides [session] setup_timeout for this agent's
+	// pre_start, session_setup, session_setup_script, and session_live
+	// commands. Duration string (e.g., "45s", "2m"). Empty (default) inherits
+	// [session] setup_timeout.
+	SetupTimeout string `toml:"setup_timeout,omitempty"`
 	// MaxSessionAge is the maximum wall-clock lifetime of a single runtime
 	// session before the controller preemptively restarts it. Duration string
 	// (e.g., "5h"). Empty (default) disables preemptive restarts. The restart
@@ -3781,6 +3801,20 @@ func (l agentLayout) String() string {
 // Returns 0 if empty or unparseable (disabled).
 func (a *Agent) IdleTimeoutDuration() time.Duration {
 	return durationOr(a.IdleTimeout, 0)
+}
+
+// SetupTimeoutDuration returns the agent's setup timeout override as a
+// time.Duration, or 0 if unset, unparseable, or non-positive (meaning inherit
+// [session] setup_timeout).
+func (a *Agent) SetupTimeoutDuration() time.Duration {
+	if a.SetupTimeout == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(a.SetupTimeout)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
 }
 
 // MaxSessionAgeDuration returns the maximum session age as a time.Duration.

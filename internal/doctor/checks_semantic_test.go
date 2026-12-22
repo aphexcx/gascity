@@ -221,14 +221,17 @@ func TestDurationRangeCheck_MultipleIssues(t *testing.T) {
 			StartupTimeout: "1ns",   // too small
 			SetupTimeout:   "9999h", // too large
 		},
+		Agents: []config.Agent{
+			{Name: "mayor", SetupTimeout: "1ms"}, // too small
+		},
 	}
 	c := NewDurationRangeCheck(cfg)
 	r := c.Run(&CheckContext{})
 	if r.Status != StatusWarning {
 		t.Errorf("status = %d, want Warning", r.Status)
 	}
-	if len(r.Details) < 2 {
-		t.Errorf("expected at least 2 issues, got %d: %v", len(r.Details), r.Details)
+	if len(r.Details) < 3 {
+		t.Errorf("expected at least 3 issues, got %d: %v", len(r.Details), r.Details)
 	}
 }
 

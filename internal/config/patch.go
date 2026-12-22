@@ -80,6 +80,11 @@ type AgentPatch struct {
 	Nudge *string `toml:"nudge,omitempty"`
 	// IdleTimeout overrides the idle timeout. Duration string (e.g., "30s", "5m", "1h").
 	IdleTimeout *string `toml:"idle_timeout,omitempty"`
+	// SetupTimeout overrides [session] setup_timeout for this agent's
+	// pre_start, session_setup, session_setup_script, and session_live
+	// commands. Duration string (e.g., "45s", "2m"). Empty inherits
+	// [session] setup_timeout.
+	SetupTimeout *string `toml:"setup_timeout,omitempty"`
 	// MaxSessionAge overrides the max session age. Duration string (e.g., "5h").
 	MaxSessionAge *string `toml:"max_session_age,omitempty"`
 	// MaxSessionAgeJitter overrides the max session age jitter. Duration string (e.g., "15m").
@@ -585,6 +590,9 @@ func applyAgentMutation(a *Agent, p *AgentPatch, sleepSource string) {
 	}
 	if p.IdleTimeout != nil {
 		a.IdleTimeout = *p.IdleTimeout
+	}
+	if p.SetupTimeout != nil {
+		a.SetupTimeout = *p.SetupTimeout
 	}
 	if p.MaxSessionAge != nil {
 		a.MaxSessionAge = *p.MaxSessionAge

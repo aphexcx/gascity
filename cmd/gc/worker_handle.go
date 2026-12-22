@@ -177,6 +177,9 @@ func applyWorkerOverlayHints(hints *runtime.Config, cfg *config.City, cityPath, 
 		return
 	}
 	hints.InstallAgentHooks = config.ResolveInstallHooks(agentCfg, &cfg.Workspace)
+	if hints.SetupTimeout <= 0 {
+		hints.SetupTimeout = agentCfg.SetupTimeoutDuration()
+	}
 	rigName := sessionSetupContextForAgent(cityPath, cfg.EffectiveCityName(), firstNonEmptyGCString(agentCfg.QualifiedName(), template), agentCfg, cfg.Rigs).Rig
 	hints.PackOverlayDirs = effectiveOverlayDirs(cfg.PackOverlayDirs, cfg.RigOverlayDirs, rigName)
 }

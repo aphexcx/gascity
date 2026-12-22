@@ -121,6 +121,7 @@ var excludedFromCore = map[string]string{
 	"ProcessNames":           "liveness-check hint",
 	"EmitsPermissionWarning": "startup dialog hint",
 	"Nudge":                  "post-ready typed text",
+	"SetupTimeout":           "per-agent setup command timeout override; excluded so reloads apply to future starts without restarting running sessions",
 	"SessionLive":            "the LIVE axis — re-applied without restart (LiveFingerprint, not Core)",
 	"PackOverlayDirs":        "additive pack file staging, not hashed",
 	"OverlaySourceHashes":    "accepted source metadata for staging diagnostics, not config identity",

@@ -8728,3 +8728,58 @@ func TestPrepareStartCandidateForCity_ClearsStaleNamedTriggerEnv(t *testing.T) {
 		t.Errorf("durable trigger stamp = %q, want cleared", v)
 	}
 }
+
+func TestCommitStartFailureLogsSetupTimeoutInOneLine(t *testing.T) {
+	store := beads.NewMemStore()
+	b, err := store.Create(beads.Bead{
+		Title:  "mayor",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+		Metadata: map[string]string{
+			"template":     "mayor",
+			"session_name": "gc-city-mayor",
+			"state":        "asleep",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	info, err := sessionFrontDoor(store).Get(b.ID)
+	if err != nil {
+		t.Fatalf("get session info: %v", err)
+	}
+
+	now := time.Date(2026, 12, 21, 19, 30, 0, 0, time.UTC)
+	timeoutErr := fmt.Errorf(
+		"starting session: running pre_start: pre_start[0]: setup command %q timed out after 35s limit (change [session] setup_timeout or [[agent]] setup_timeout): %w: signal: terminated",
+		`"${GC_BIN:-gc}" internal trust-codex-hooks --launcher codex`,
+		context.DeadlineExceeded,
+	)
+	result := startResult{
+		prepared: preparedStart{
+			candidate: startCandidate{
+				info: info,
+				tp:   TemplateParams{TemplateName: "mayor", SessionName: "gc-city-mayor"},
+			},
+		},
+		err:      timeoutErr,
+		outcome:  TraceOutcomeProviderError,
+		started:  now,
+		finished: now.Add(35 * time.Second),
+	}
+
+	var stderr bytes.Buffer
+	commitStartFailure(result, sessionFrontDoor(store), &clock.Fake{Time: now}, events.NewFake(), 1, &stderr, nil)
+
+	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected reconciler + lifecycle log lines, got %q", stderr.String())
+	}
+	for _, line := range lines {
+		for _, want := range []string{"internal trust-codex-hooks", "35s", "[session] setup_timeout"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("supervisor log line %q missing %q", line, want)
+			}
+		}
+	}
+}

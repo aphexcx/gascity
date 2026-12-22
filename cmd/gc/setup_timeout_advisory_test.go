@@ -23,10 +23,16 @@ func TestSessionSetupTimeoutAdvisoriesAreNonFatalAndEmitted(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		session config.SessionConfig
+		agents  []config.Agent
 	}{
 		{
 			name:    "setup_timeout at or above startup_timeout",
 			session: config.SessionConfig{SetupTimeout: "90s", StartupTimeout: "60s"},
+		},
+		{
+			name:    "agent setup_timeout at or above startup_timeout",
+			session: config.SessionConfig{StartupTimeout: "60s"},
+			agents:  []config.Agent{{Name: "mayor", SetupTimeout: "90s"}},
 		},
 		{
 			name:    "setup_max_timeout reinterprets setup_timeout",
@@ -34,7 +40,7 @@ func TestSessionSetupTimeoutAdvisoriesAreNonFatalAndEmitted(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			warnings := config.ValidateDurations(&config.City{Session: tc.session}, "city.toml")
+			warnings := config.ValidateDurations(&config.City{Session: tc.session, Agents: tc.agents}, "city.toml")
 			if len(warnings) != 1 {
 				t.Fatalf("warnings = %v, want exactly the setup-timeout advisory", warnings)
 			}

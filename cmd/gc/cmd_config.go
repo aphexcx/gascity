@@ -586,6 +586,9 @@ func explainAgent(w io.Writer, a *config.Agent, prov *config.Provenance) {
 	if len(a.PreStart) > 0 {
 		explainField(w, "pre_start", fmt.Sprintf("[%d commands]", len(a.PreStart)), source)
 	}
+	if a.SetupTimeout != "" {
+		explainField(w, "setup_timeout", a.SetupTimeout, source)
+	}
 	if a.PromptTemplate != "" {
 		explainField(w, "prompt_template", a.PromptTemplate, source)
 	}
