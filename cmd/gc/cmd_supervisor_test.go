@@ -5376,11 +5376,14 @@ func TestStopManagedCityBoundsForcedShutdownWhenRuntimeHangs(t *testing.T) {
 		start := time.Now()
 		err := stopManagedCity(mc, cityPath, &stderr)
 		// ShutdownTimeout is 20ms, so the forced-stop timeout (5x) is
-		// 100ms. Fake time must advance by exactly grace + forced, even
-		// though neither shutdown nor mc.done completes. Waiting the
-		// forced budget twice advances to 220ms and fails this assertion.
-		if elapsed := time.Since(start); elapsed != 120*time.Millisecond {
-			t.Fatalf("stopManagedCity advanced fake time by %s, want grace+forced = 120ms", elapsed)
+		// 100ms, shorter than the forced cleanup's floor. Fake time must
+		// advance by exactly grace + floor, even though neither shutdown nor
+		// mc.done completes: the floor-long wait for shutdown() has run past
+		// the forced deadline, so the wait for mc.done gets nothing. Waiting
+		// the forced budget again after the floor fails this assertion.
+		want := 20*time.Millisecond + managedCityForcedCleanupFloor
+		if elapsed := time.Since(start); elapsed != want {
+			t.Fatalf("stopManagedCity advanced fake time by %s, want grace+cleanup floor = %s", elapsed, want)
 		}
 		if !entered.Load() {
 			t.Fatal("expected shutdown to reach the hanging runtime ListRunning call")

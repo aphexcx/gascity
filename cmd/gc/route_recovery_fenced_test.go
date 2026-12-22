@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -48,7 +49,7 @@ func TestRouteRecoveryLeavesAFencedGraphStepAlone(t *testing.T) {
 			cr, store := routeRecoveryRuntime(t, fencedGraphStepBead("T-fenced", fence))
 			writesBefore := store.writes
 
-			report := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+			report := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 			if report.restored != 0 {
 				t.Fatalf("backstop restored %d route(s) onto a fenced step, want 0", report.restored)
 			}

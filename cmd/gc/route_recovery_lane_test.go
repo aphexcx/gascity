@@ -123,7 +123,7 @@ func TestRouteRecoverySteadyTickIssuesZeroWorkLedgerReads(t *testing.T) {
 
 	// Control: the backstop over the identical store DOES scan and DOES repair.
 	// A lane that lost the ability to read at all would fail here and pass above.
-	report := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	report := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if report.restored != 1 {
 		t.Fatalf("backstop restored %d, want 1 — the zero-read assertion above measured a lane that cannot repair", report.restored)
 	}
@@ -228,7 +228,7 @@ func TestRouteRecoveryBackstopHealsWhatTheEventFeedLost(t *testing.T) {
 		t.Fatalf("T-lost gc.routed_to = %q after delta ticks, want empty (the delta path is scanning)", got)
 	}
 
-	first := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	first := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if first.restored != 1 {
 		t.Fatalf("first backstop restored %d, want 1", first.restored)
 	}
@@ -237,7 +237,7 @@ func TestRouteRecoveryBackstopHealsWhatTheEventFeedLost(t *testing.T) {
 	}
 
 	writesAfterHeal := store.writes
-	second := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	second := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if second.restored != 0 {
 		t.Fatalf("second backstop restored %d, want 0 (not idempotent)", second.restored)
 	}
@@ -493,7 +493,7 @@ func TestRouteRecoveryQuarantinesACandidateOnlyAfterTwoFailedBackstopPasses(t *t
 	store := &recheckDropStore{Store: backing, drop: map[string]bool{"T-relic": true}}
 	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, stderr: io.Discard}
 
-	first := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	first := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if first.quarantined != 0 {
 		t.Fatalf("first backstop quarantined %d, want 0 — one failed re-check is the ordinary claim race", first.quarantined)
 	}
@@ -501,7 +501,7 @@ func TestRouteRecoveryQuarantinesACandidateOnlyAfterTwoFailedBackstopPasses(t *t
 		t.Fatalf("T-relic quarantine reason after one pass = %q, want empty", q)
 	}
 
-	second := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	second := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if second.quarantined != 1 {
 		t.Fatalf("second backstop quarantined %d, want 1", second.quarantined)
 	}
@@ -520,7 +520,7 @@ func TestRouteRecoveryQuarantinesACandidateOnlyAfterTwoFailedBackstopPasses(t *t
 	// Quarantine is a LABEL, not a skip: the bead stays a candidate, and the
 	// pass whose re-check finally passes clears the marker on its own.
 	store.drop = nil
-	third := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	third := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if third.restored != 1 {
 		t.Fatalf("third backstop restored %d, want 1 — a quarantined bead must re-enter", third.restored)
 	}
@@ -563,12 +563,12 @@ func TestRouteRecoveryBoundsRestampsAndReportsAFlap(t *testing.T) {
 	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, stderr: io.Discard}
 
 	for pass := 1; pass <= routeRecoveryFlapLimit; pass++ {
-		report := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+		report := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 		if len(report.flapping) != 0 {
 			t.Fatalf("pass %d reported a flap at or below the bound (%v)", pass, report.flapping)
 		}
 	}
-	over := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	over := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if len(over.flapping) != 1 || over.flapping[0] != "T-flap" {
 		t.Fatalf("pass %d reported flapping=%v, want [T-flap]", routeRecoveryFlapLimit+1, over.flapping)
 	}
@@ -830,7 +830,7 @@ func TestRouteRecoveryBackstopAlwaysReportsItselfAndItsAge(t *testing.T) {
 	store := &countingRouteStore{Store: beads.NewMemStore()} // nothing to repair
 	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, logPrefix: "gc", stderr: &stderr}
 
-	report := cr.runRouteRecoveryBackstop(backstopReasonCadence)
+	report := cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 	if report.restored != 0 {
 		t.Fatalf("the fixture had something to repair (restored=%d); it is not testing the QUIET pass", report.restored)
 	}

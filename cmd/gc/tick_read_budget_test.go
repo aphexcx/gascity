@@ -113,7 +113,7 @@ func TestSteadyTickStoreRoundTripBudget(t *testing.T) {
 			},
 			convergence: func(t *testing.T) int {
 				store, cr := budgetRouteRuntime(t)
-				cr.runRouteRecoveryBackstop(backstopReasonCadence)
+				cr.runRouteRecoveryBackstopContext(context.Background(), backstopReasonCadence)
 				return store.roundTrips
 			},
 		},

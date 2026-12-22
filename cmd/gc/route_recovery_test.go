@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"strings"
 	"testing"
@@ -283,7 +284,7 @@ func TestCityRuntimeRecoverUnroutedWorkRoutes(t *testing.T) {
 		stderr:              io.Discard,
 	}
 
-	cr.recoverUnroutedWorkRoutes()
+	cr.recoverUnroutedWorkRoutes(context.Background())
 
 	if got := mustRoutedTo(t, cityStore, "CW-1"); got != "city/gastown.polecat" {
 		t.Errorf("CW-1 gc.routed_to = %q, want city/gastown.polecat", got)

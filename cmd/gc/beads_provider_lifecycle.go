@@ -2207,8 +2207,11 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	}
 	// A stopped city is neither probed nor recovered: every branch below
 	// answers a failed probe with recovery, and a proxied scope's probe is
-	// itself a read that restarts its server.
-	if beadsProviderStopped(cityPath) {
+	// itself a read that restarts its server. The city's own start, holding
+	// its pass on ctx, is the exception (beadsProviderStoppedFor). A stop
+	// that lands while a probe below is in flight is met where its recovery
+	// would start (admitBeadsProviderRecovery).
+	if beadsProviderStoppedFor(ctx, cityPath) {
 		return errBeadsProviderStopped
 	}
 	if owned, err := cityScopeProviderOwned(cityPath); err != nil {
@@ -2218,7 +2221,9 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 		if err == nil {
 			return nil
 		}
-		if recoverErr := recoverUnhealthyProviderOwnedScopes(ctx, cityPath, unhealthy); recoverErr != nil {
+		if recoverErr := admitBeadsProviderRecovery(ctx, cityPath, func() error {
+			return recoverUnhealthyProviderOwnedScopes(ctx, cityPath, unhealthy)
+		}); recoverErr != nil {
 			return fmt.Errorf("provider-owned scope unhealthy (%w) and recovery failed: %w", err, recoverErr)
 		}
 		return nil
@@ -2228,7 +2233,9 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	} else if ownedRig {
 		unhealthy, err := runProviderOwnedScopesLifecycleOpReportingFailures(ctx, cityPath, "health")
 		if err != nil {
-			if recoverErr := recoverUnhealthyProviderOwnedScopes(ctx, cityPath, unhealthy); recoverErr != nil {
+			if recoverErr := admitBeadsProviderRecovery(ctx, cityPath, func() error {
+				return recoverUnhealthyProviderOwnedScopes(ctx, cityPath, unhealthy)
+			}); recoverErr != nil {
 				return fmt.Errorf("provider-owned rig scope unhealthy (%w) and recovery failed: %w", err, recoverErr)
 			}
 		}
@@ -2266,6 +2273,10 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 			return err
 		}
 		if err := runProviderOpWithEnvContext(ctx, script, providerEnv, "health"); err != nil {
+			// noteRecover stamps the recover cooldown. It runs only for a
+			// recovery the stop latch admits, so a refused one leaves the
+			// city's next start free to recover at once.
+			noteRecover := func() {}
 			if providerUsesBdStoreContract(provider) {
 				owned, ownershipErr := managedDoltLifecycleOwned(cityPath)
 				if ownershipErr != nil {
@@ -2292,9 +2303,12 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 						return err
 					}
 				}
-				lastBeadsProviderRecover.Store(cityKey, now)
+				noteRecover = func() { lastBeadsProviderRecover.Store(cityKey, now) }
 			}
-			if recErr := runProviderOpWithEnvContext(ctx, script, providerEnv, "recover"); recErr != nil {
+			if recErr := admitBeadsProviderRecovery(ctx, cityPath, func() error {
+				noteRecover()
+				return runProviderOpWithEnvContext(ctx, script, providerEnv, "recover")
+			}); recErr != nil {
 				return fmt.Errorf("unhealthy (%w) and recovery failed: %w", err, recErr)
 			}
 			if pubErr := publishManagedDoltRuntimeStateIfOwned(cityPath); pubErr != nil {

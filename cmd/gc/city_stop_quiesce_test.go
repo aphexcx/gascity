@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -21,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
@@ -481,21 +484,25 @@ func (c closeSignal) Close() error {
 }
 
 // sessionStopWitness is the city's runtime provider, watched for shutdown()'s
-// session stop: shutdown() drains the order dispatchers and then lists the
-// sessions it stops, so the first ListRunning after the drain is that stop.
+// session stop: reached closes when the stop's interrupt reaches the session
+// named session. Its interrupt ends the session, as an agent's own exit on
+// its interrupt does, so the graceful stop does not wait out its budget.
 type sessionStopWitness struct {
-	runtime.Provider
+	*runtime.Fake
 
-	drained atomic.Bool
+	session string
 	reached chan struct{}
 	once    sync.Once
 }
 
-func (w *sessionStopWitness) ListRunning(prefix string) ([]string, error) {
-	if w.drained.Load() {
+func (w *sessionStopWitness) Interrupt(name string) error {
+	if err := w.Fake.Interrupt(name); err != nil {
+		return err
+	}
+	if name == w.session {
 		w.once.Do(func() { close(w.reached) })
 	}
-	return w.Provider.ListRunning(prefix)
+	return w.Stop(name)
 }
 
 // TestCityStopStopsSessionsWhileALaneReadIsInFlight is the stop's other half:
@@ -503,18 +510,29 @@ func (w *sessionStopWitness) ListRunning(prefix string) ([]string, error) {
 // The supervisor waits the city's shutdown budget for run() (five seconds when
 // unset) and then forces the stop, and a forced stop kills the sessions
 // without their interrupt, while one completions pass can read the journal for
-// over a minute on a large city. So with the sweep's read held, the session
-// stop is reached at once, and run() still returns only after the read is
+// over a minute on a large city. So with the sweep's read held, the session's
+// interrupt arrives at once, and run() still returns only after the read is
 // released and the lanes' loops have returned: shutdown() waits for them
 // before it closes the storage binding.
+//
+// The session starts as shutdown() drains the order dispatchers, once run()'s
+// reconciler, which stops sessions the city does not want, has stopped
+// running; the stop that follows the drain is what reaches it.
 func TestCityStopStopsSessionsWhileALaneReadIsInFlight(t *testing.T) {
 	const roots = 4
 	backing, journal := seedStopSweepCorpus(t, roots)
 	store := newStopSweepStore(backing, roots)
 	cr := newStopSweepCity(t, store, journal)
-	witness := &sessionStopWitness{Provider: cr.sp, reached: make(chan struct{})}
+	fake, ok := cr.sp.(*runtime.Fake)
+	if !ok {
+		t.Fatalf("the stop sweep city's provider is %T, want *runtime.Fake", cr.sp)
+	}
+	witness := &sessionStopWitness{Fake: fake, session: "worker", reached: make(chan struct{})}
 	cr.sp = witness
-	cr.od = &recordingOrderDispatcher{onDrain: func() { witness.drained.Store(true) }}
+	var started error
+	cr.od = &recordingOrderDispatcher{onDrain: func() {
+		started = witness.Start(context.Background(), witness.session, runtime.Config{})
+	}}
 	closed := make(chan struct{})
 	cr.storageRoutes = &storageRoutes{closers: []io.Closer{closeSignal(closed)}}
 	gate := store.holdFirstStepRead()
@@ -533,13 +551,13 @@ func TestCityStopStopsSessionsWhileALaneReadIsInFlight(t *testing.T) {
 	case <-witness.reached:
 	case <-ran:
 		close(gate)
-		t.Fatal("run() returned while the completions sweep still held a read of the city's store")
+		t.Fatalf("run() returned while the completions sweep still held a read of the city's store (session start: %v)", started)
 	case <-time.After(stopSweepWait):
 		close(gate)
 		waitFor(t, ran, stopSweepWait, "run() returning once the sweep's read was released")
-		t.Fatalf("shutdown()'s session stop was not reached within %s of the stop while the completions sweep held a read "+
-			"of the city's store: run() waited for the lanes before its deferred shutdown(), so a supervisor past the "+
-			"city's shutdown budget forces the stop and kills the sessions without their interrupt", stopSweepWait)
+		t.Fatalf("the session's interrupt did not arrive within %s of the stop while the completions sweep held a read "+
+			"of the city's store (session start: %v): the session stop waited for the lanes, so a supervisor past the "+
+			"city's shutdown budget forces the stop and kills the sessions without their interrupt", stopSweepWait, started)
 	}
 	select {
 	case <-ran:
@@ -572,9 +590,12 @@ func TestStoppedLanesNeverStart(t *testing.T) {
 	if _, ok := lanes.begin(context.Background()); ok {
 		t.Fatal("lanes stopped before their start were started")
 	}
-	ran := false
-	lanes.goLoop(func() { ran = true })
-	if ran {
+	var ran atomic.Bool
+	lanes.goLoop(func() { ran.Store(true) })
+	// A loop goLoop launched would run on a goroutine of its own, so wait
+	// for every loop the lanes launched to return before looking.
+	lanes.loops.Wait()
+	if ran.Load() {
 		t.Fatal("a loop handed to stopped lanes ran")
 	}
 }
@@ -903,5 +924,601 @@ func TestRestartedCityReadsItsStoresInGCStartsMigrationCheck(t *testing.T) {
 	}
 	if refused || strings.Contains(stderr.String(), "could not read the schema") {
 		t.Fatalf("gc start's migration check after the stop: refused=%t, stderr=%q, want every store read and the start let through", refused, stderr.String())
+	}
+}
+
+// latchRefusingStore is a city store that answers as gc's bd runner does once
+// this process has latched the city stopped: every call is refused with
+// errBeadsProviderStopped and counted (bdCommandRunnerWithManagedRetryErrContext
+// refuses a latched city's bd command before it runs bd).
+type latchRefusingStore struct {
+	beads.Store
+	cityPath string
+	refused  atomic.Int32
+}
+
+func (s *latchRefusingStore) refuse() error {
+	if beadsProviderStopped(s.cityPath) {
+		s.refused.Add(1)
+		return errBeadsProviderStopped
+	}
+	return nil
+}
+
+func (s *latchRefusingStore) Get(id string) (beads.Bead, error) {
+	if err := s.refuse(); err != nil {
+		return beads.Bead{}, err
+	}
+	return s.Store.Get(id)
+}
+
+func (s *latchRefusingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if err := s.refuse(); err != nil {
+		return nil, err
+	}
+	return s.Store.List(q)
+}
+
+func (s *latchRefusingStore) ListByLabel(label string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if err := s.refuse(); err != nil {
+		return nil, err
+	}
+	return s.Store.ListByLabel(label, limit, opts...)
+}
+
+func (s *latchRefusingStore) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if err := s.refuse(); err != nil {
+		return nil, err
+	}
+	return s.Store.ListByMetadata(filters, limit, opts...)
+}
+
+func (s *latchRefusingStore) Update(id string, opts beads.UpdateOpts) error {
+	if err := s.refuse(); err != nil {
+		return err
+	}
+	return s.Store.Update(id, opts)
+}
+
+func (s *latchRefusingStore) SetMetadata(id, key, value string) error {
+	if err := s.refuse(); err != nil {
+		return err
+	}
+	return s.Store.SetMetadata(id, key, value)
+}
+
+func (s *latchRefusingStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if err := s.refuse(); err != nil {
+		return err
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// slowListProvider is the city's session provider whose listing takes a
+// while on the clock of the synctest bubble it runs in, as a tmux listing on a
+// loaded host does.
+type slowListProvider struct {
+	runtime.Provider
+	delay time.Duration
+}
+
+func (p slowListProvider) ListRunning(prefix string) ([]string, error) {
+	<-time.After(p.delay)
+	return p.Provider.ListRunning(prefix)
+}
+
+// TestZeroTimeoutCityStopWritesSessionBookkeepingBeforeTheLatch is a city
+// configured with shutdown_timeout "0s" stopped by the supervisor while one of
+// its sessions runs. Both of stopManagedCity's waits are sized from that
+// timeout, so neither waits, and the supervisor stops the city's bead provider
+// at once, latching the city while the forced shutdown() is still listing its
+// sessions. Its writes then come after the latch, which refuses them: the
+// session's city-stop sleep reason and its asleep state never land, and the
+// session's bead keeps no deliberate-stop marker for restart logic to read.
+// The forced cleanup gets its own bounded chance to finish before the latch,
+// whatever the city's shutdown timeout.
+func TestZeroTimeoutCityStopWritesSessionBookkeepingBeforeTheLatch(t *testing.T) {
+	cityPath := t.TempDir()
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", cityPath)
+	t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+
+	synctest.Test(t, func(t *testing.T) {
+		backing := beads.NewMemStore()
+		session, err := backing.Create(beads.Bead{
+			Title:  "worker",
+			Type:   sessionBeadType,
+			Labels: []string{sessionBeadLabel},
+			Metadata: map[string]string{
+				"session_name": "worker",
+				"template":     "worker",
+				"state":        "active",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		store := &latchRefusingStore{Store: backing, cityPath: cityPath}
+		sp := runtime.NewFake()
+		if err := sp.Start(context.Background(), "worker", runtime.Config{}); err != nil {
+			t.Fatalf("start session: %v", err)
+		}
+		cr := &CityRuntime{
+			cityPath: cityPath,
+			cityName: "zero-timeout",
+			cfg: &config.City{
+				Workspace: config.Workspace{Name: "zero-timeout"},
+				Daemon:    config.DaemonConfig{ShutdownTimeout: "0s"},
+			},
+			sp:                  slowListProvider{Provider: sp, delay: time.Second},
+			rec:                 events.Discard,
+			standaloneCityStore: store,
+			stdout:              io.Discard,
+			stderr:              io.Discard,
+			forceStopShutdown:   &atomic.Bool{},
+		}
+		mc := &managedCity{
+			name:   "zero-timeout",
+			cancel: func() {},
+			done:   make(chan struct{}), // run() is still busy: the stop forces shutdown()
+			cr:     cr,
+		}
+
+		var stderr bytes.Buffer
+		if err := stopManagedCity(mc, cityPath, &stderr); err != nil {
+			t.Fatalf("stopManagedCity: %v; stderr=%q", err, stderr.String())
+		}
+		if !beadsProviderStopped(cityPath) {
+			t.Fatal("stopManagedCity returned without latching the city's bead provider")
+		}
+		// Let the forced shutdown() run out on the bubble's clock: its listing
+		// ends a second in, and nothing of it waits a minute.
+		<-time.After(time.Minute)
+		synctest.Wait()
+
+		if sp.IsRunning("worker") {
+			t.Fatal("the forced stop left the session running")
+		}
+		got, err := backing.Get(session.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if n := store.refused.Load(); n != 0 {
+			t.Fatalf("the stop latch refused %d store call(s) of the city's own shutdown: the supervisor stopped the bead "+
+				"provider before the forced session cleanup finished (sleep_reason=%q, state=%q)",
+				n, got.Metadata["sleep_reason"], got.Metadata["state"])
+		}
+		if got.Metadata["sleep_reason"] != string(sessionpkg.SleepReasonCityStop) {
+			t.Fatalf("sleep_reason = %q, want %q: the session's bead keeps no deliberate-stop marker",
+				got.Metadata["sleep_reason"], sessionpkg.SleepReasonCityStop)
+		}
+		if got.Metadata["state"] != "asleep" {
+			t.Fatalf("state = %q, want asleep after the city stop", got.Metadata["state"])
+		}
+	})
+}
+
+// TestStoppedCityWhoseStartLosesTheLockKeepsItsReadersRefused is a start of a
+// city this process stopped, overlapping a reader of the city's store left
+// over from the stop, where the start then loses the controller lock. Until
+// the start holds the lock it owns nothing, so the latch must stand for every
+// other reader of the city throughout: the reader's bd command runs no bd.
+// Here the reader runs while the start resolves its bd version, before it
+// tries the lock.
+func TestStoppedCityWhoseStartLosesTheLockKeepsItsReadersRefused(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	cityPath := initializedCityDir(t, t.TempDir())
+	t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+	stubSchemaProbeScopes(t, "bd version 1.3.4 (x)", nil)
+	oldApplies := supervisorStoreAheadApplies
+	supervisorStoreAheadApplies = func(string) bool { return true }
+	t.Cleanup(func() { supervisorStoreAheadApplies = oldApplies })
+	opsLog := filepath.Join(t.TempDir(), "provider-ops.log")
+	t.Setenv("GC_BEADS", "exec:"+writeSpyScript(t, opsLog))
+	readerRuns := stubLeftoverReaderBd(t)
+
+	var readerErr error
+	readerRan := false
+	stubbedVersion := schemaProbeBDVersion
+	schemaProbeBDVersion = func(binary string) (bdVersionVerdict, error) {
+		if !readerRan {
+			readerRan = true
+			_, readerErr = leftoverReader(cityPath)(cityPath, "bd", "list", "--json")
+		}
+		return stubbedVersion(binary)
+	}
+
+	if err := shutdownBeadsProvider(cityPath); err != nil {
+		t.Fatalf("shutdownBeadsProvider: %v", err)
+	}
+	holdControllerLock(t, cityPath)
+	cfg := config.DefaultCity("lost-lock")
+	if err := prepareCityForSupervisor(cityPath, "lost-lock", &cfg, io.Discard, nil); !errors.Is(err, errControllerAlreadyRunning) {
+		t.Fatalf("supervisor prepare = %v while another process held the controller lock, want the lock failure", err)
+	}
+	if !readerRan {
+		t.Fatal("the start never resolved its bd version: the leftover reader did not run")
+	}
+	if got := readerRuns.Load(); got != 0 {
+		t.Fatalf("a leftover reader of the stopped city ran bd %d time(s) while a start that then lost the controller lock "+
+			"was under way, want 0 (reader err: %v)", got, readerErr)
+	}
+	if !errors.Is(readerErr, errBeadsProviderStopped) {
+		t.Fatalf("leftover reader error = %v, want errBeadsProviderStopped", readerErr)
+	}
+	if !beadsProviderStopped(cityPath) {
+		t.Fatal("a start that lost the controller lock left the stopped city unlatched")
+	}
+}
+
+// TestStoppedCityStartReadsItsStoresAndNoOneElses is the same start holding
+// the controller lock: its store-ahead check reads every store of the city
+// this process stopped, and a leftover reader of the city running beside that
+// check is still refused. Only the start's own probe passes the latch; the
+// latch is lifted when the bead store lifecycle starts.
+func TestStoppedCityStartReadsItsStoresAndNoOneElses(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	cityPath := initializedCityDir(t, t.TempDir())
+	cityKey := normalizePathForCompare(cityPath)
+	t.Cleanup(func() {
+		lastBeadsProviderRecover.Delete(cityKey)
+		clearBeadsProviderStopped(cityPath)
+	})
+	stubSchemaProbeScopes(t, "bd version 1.3.4 (x)", nil)
+	oldApplies := supervisorStoreAheadApplies
+	supervisorStoreAheadApplies = func(string) bool { return true }
+	t.Cleanup(func() { supervisorStoreAheadApplies = oldApplies })
+	opsLog := filepath.Join(t.TempDir(), "provider-ops.log")
+	t.Setenv("GC_BEADS", "exec:"+writeSpyScript(t, opsLog))
+
+	var probeReads, readerRuns atomic.Int32
+	var readerErr error
+	stubBdExec(t, func(_ string, _ string, args ...string) ([]byte, error) { //nolint:unparam // a bd that always answers; the count of its runs is the assertion
+		if len(args) > 0 && args[0] == "list" {
+			readerRuns.Add(1)
+			return []byte("[]"), nil
+		}
+		if probeReads.Add(1) == 1 {
+			// A leftover reader of the city runs while the start's probe reads.
+			_, readerErr = leftoverReader(cityPath)(cityPath, "bd", "list", "--json")
+		}
+		return []byte(`{"count":3}`), nil
+	})
+
+	if err := shutdownBeadsProvider(cityPath); err != nil {
+		t.Fatalf("shutdownBeadsProvider: %v", err)
+	}
+	cfg := config.DefaultCity("restarted")
+	prepareErr := prepareCityForSupervisor(cityPath, "restarted", &cfg, io.Discard, nil)
+	if probeReads.Load() == 0 {
+		t.Fatalf("the store-ahead check read no store of the city it starts (supervisor prepare = %v)", prepareErr)
+	}
+	if got := readerRuns.Load(); got != 0 {
+		t.Fatalf("a leftover reader of the stopped city ran bd %d time(s) during the start's store-ahead check, want 0: "+
+			"only the start's own probe passes the latch (reader err: %v)", got, readerErr)
+	}
+	if !errors.Is(readerErr, errBeadsProviderStopped) {
+		t.Fatalf("leftover reader error = %v, want errBeadsProviderStopped", readerErr)
+	}
+	if beadsProviderStopped(cityPath) {
+		t.Fatal("the city started again kept its stop latch")
+	}
+}
+
+// leftoverReader is gc's store runner of a reader of the city that outlived
+// its stop: unbound, with the managed retry.
+func leftoverReader(cityPath string) beads.CommandRunner {
+	return bdCommandRunnerWithManagedRetryErrContext(context.Background(), cityPath, func(string) (map[string]string, error) {
+		return map[string]string{"GC_DOLT_PORT": "3307"}, nil
+	})
+}
+
+// stubBdExec makes bd, as gc's runners run it, the given function.
+func stubBdExec(t *testing.T, bd beads.CommandRunner) {
+	t.Helper()
+	origRunner, origCtxRunner := beadsExecCommandRunnerWithEnv, beadsExecCommandRunnerWithEnvContext
+	t.Cleanup(func() {
+		beadsExecCommandRunnerWithEnv, beadsExecCommandRunnerWithEnvContext = origRunner, origCtxRunner
+	})
+	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner { return bd }
+	beadsExecCommandRunnerWithEnvContext = func(context.Context, map[string]string) beads.CommandRunner { return bd }
+}
+
+// stubLeftoverReaderBd makes bd a command that answers and counts its runs.
+func stubLeftoverReaderBd(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var runs atomic.Int32
+	stubBdExec(t, func(_ string, _ string, _ ...string) ([]byte, error) { //nolint:unparam // a bd that always answers; the count of its runs is the assertion
+		runs.Add(1)
+		return []byte("[]"), nil
+	})
+	return &runs
+}
+
+// writeHeldProviderFakes is writeStopLatchProviderFakes whose op held, health
+// or recover, waits in the middle: it logs the op, opens the returned entered
+// FIFO for writing (which returns once the test opens it to read), reads the
+// release FIFO to its end (once the test opens and closes it for writing), and
+// then logs "<op>-done". Health fails and recover succeeds, as before.
+func writeHeldProviderFakes(t *testing.T, cityPath, held string) (opsFile, entered, release string) {
+	t.Helper()
+	opsFile = writeStopLatchProviderFakes(t, cityPath)
+	dir := t.TempDir()
+	entered = filepath.Join(dir, "entered")
+	release = filepath.Join(dir, "release")
+	for _, fifo := range []string{entered, release} {
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatalf("mkfifo %s: %v", fifo, err)
+		}
+	}
+	t.Cleanup(func() {
+		// Release a provider op the test never released, so it ends now.
+		for _, fifo := range []string{entered, release} {
+			if f, err := os.OpenFile(fifo, os.O_RDWR|syscall.O_NONBLOCK, 0); err == nil {
+				f.Close() //nolint:errcheck // test cleanup
+			}
+		}
+	})
+	body := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$1" >> %[1]q
+if [ "$1" = %[2]q ]; then
+  : > %[3]q
+  cat %[4]q > /dev/null
+  printf '%%s\n' "$1-done" >> %[1]q
+fi
+case "$1" in
+  health)
+    printf '%%s\n' unhealthy >&2
+    exit 1
+    ;;
+  stop|start|recover)
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+`, opsFile, held, entered, release)
+	if err := os.WriteFile(gcBeadsBdScriptPath(cityPath), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return opsFile, entered, release
+}
+
+// awaitHeldProviderOp waits, up to stopSweepWait, for the held provider op to
+// open its entered FIFO.
+func awaitHeldProviderOp(t *testing.T, entered string) {
+	t.Helper()
+	opened := make(chan error, 1)
+	go func() {
+		f, err := os.Open(entered)
+		if err == nil {
+			_, err = io.Copy(io.Discard, f)
+			f.Close() //nolint:errcheck // a FIFO opened only to read its end
+		}
+		opened <- err
+	}()
+	select {
+	case err := <-opened:
+		if err != nil {
+			t.Fatalf("waiting for the held provider op: %v", err)
+		}
+	case <-time.After(stopSweepWait):
+		t.Fatalf("the held provider op did not start within %s", stopSweepWait)
+	}
+}
+
+// releaseHeldProviderOp lets the held provider op go on.
+func releaseHeldProviderOp(t *testing.T, release string) {
+	t.Helper()
+	f, err := os.OpenFile(release, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("releasing the held provider op: %v", err)
+	}
+	f.Close() //nolint:errcheck // closing the FIFO is the release
+}
+
+// opIndex returns the index of op in ops, or -1.
+func opIndex(ops []string, op string) int {
+	for i, o := range ops {
+		if o == op {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestStoppedCityHealthProbeInFlightDoesNotRecover is a health check of the
+// city's managed Dolt whose probe is in flight when the city stops. The probe
+// then fails, as it does once the stop has taken the server down, and the
+// health path must not answer it with recovery: the stop latch is read again
+// where the recovery is admitted, not only on the way in.
+func TestStoppedCityHealthProbeInFlightDoesNotRecover(t *testing.T) {
+	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
+	opsFile, entered, release := writeHeldProviderFakes(t, cityPath, "health")
+	cityKey := normalizePathForCompare(cityPath)
+	t.Cleanup(func() {
+		lastBeadsProviderRecover.Delete(cityKey)
+		clearBeadsProviderStopped(cityPath)
+	})
+
+	healthDone := make(chan error, 1)
+	go func() { healthDone <- healthBeadsProvider(cityPath) }()
+	awaitHeldProviderOp(t, entered)
+	if err := shutdownBeadsProvider(cityPath); err != nil {
+		t.Fatalf("shutdownBeadsProvider: %v", err)
+	}
+	releaseHeldProviderOp(t, release)
+	var healthErr error
+	select {
+	case healthErr = <-healthDone:
+	case <-time.After(stopSweepWait):
+		t.Fatalf("the health check did not return within %s of its probe's release", stopSweepWait)
+	}
+
+	ops := readProviderOps(t, opsFile)
+	if opIndex(ops, "recover") >= 0 {
+		t.Fatalf("provider ops = %v: the health check whose probe was in flight at the stop recovered the stopped city's "+
+			"managed Dolt server after the stop (health err: %v)", ops, healthErr)
+	}
+	if healthErr == nil {
+		t.Fatal("healthBeadsProvider() = nil for a city stopped during its probe, want an error")
+	}
+}
+
+// TestCityStopWaitsForTheRecoveryUnderWay is the other order: the city stops
+// while the health path's recovery of its managed Dolt is under way. The stop
+// must come after that recovery, or the recovery starts again the server the
+// stop has just stopped: latching the city waits for an admitted recovery to
+// end, and the provider's stop runs after the latch.
+func TestCityStopWaitsForTheRecoveryUnderWay(t *testing.T) {
+	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
+	opsFile, entered, release := writeHeldProviderFakes(t, cityPath, "recover")
+	cityKey := normalizePathForCompare(cityPath)
+	t.Cleanup(func() {
+		lastBeadsProviderRecover.Delete(cityKey)
+		clearBeadsProviderStopped(cityPath)
+	})
+
+	healthDone := make(chan error, 1)
+	go func() { healthDone <- healthBeadsProvider(cityPath) }()
+	awaitHeldProviderOp(t, entered)
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- shutdownBeadsProvider(cityPath) }()
+	select {
+	case err := <-stopDone:
+		releaseHeldProviderOp(t, release)
+		t.Fatalf("the city's stop returned (err %v) while a recovery of its managed Dolt was under way: provider ops %v; "+
+			"the recovery then starts again the server the stop stopped", err, readProviderOps(t, opsFile))
+	case <-time.After(stopSweepHeld):
+	}
+	releaseHeldProviderOp(t, release)
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("shutdownBeadsProvider: %v", err)
+		}
+	case <-time.After(stopSweepWait):
+		t.Fatalf("the city's stop did not return within %s of the recovery's end", stopSweepWait)
+	}
+	select {
+	case <-healthDone:
+	case <-time.After(stopSweepWait):
+		t.Fatalf("the health check did not return within %s of its recovery's end", stopSweepWait)
+	}
+
+	ops := readProviderOps(t, opsFile)
+	recovered, stopped := opIndex(ops, "recover-done"), opIndex(ops, "stop")
+	if recovered < 0 || stopped < 0 || stopped < recovered {
+		t.Fatalf("provider ops = %v, want the stop after the recovery that was under way at it", ops)
+	}
+	if !beadsProviderStopped(cityPath) {
+		t.Fatal("the city's stop left it unlatched")
+	}
+}
+
+// TestStoppedCityBdRetryAfterTheWaitDoesNotRetry is the store runner's half: a
+// read fails on a transport error, the runner recovers the managed Dolt and
+// waits before its retry, and the city stops during that wait. The runner must
+// look at the stop latch again when the wait ends and return the failure
+// instead of retrying a stopped city's store.
+func TestStoppedCityBdRetryAfterTheWaitDoesNotRetry(t *testing.T) {
+	t.Setenv("GC_BEADS", "bd")
+	cityPath := t.TempDir()
+	writeMinimalCityToml(t, cityPath)
+	writeStopLatchProviderFakes(t, cityPath)
+	cityKey := normalizePathForCompare(cityPath)
+	t.Cleanup(func() {
+		lastBeadsProviderRecover.Delete(cityKey)
+		clearBeadsProviderStopped(cityPath)
+	})
+
+	origRunner := beadsExecCommandRunnerWithEnv
+	origRecover := recoverManagedBDCommand
+	origSleep := bdCommandRetrySleep
+	t.Cleanup(func() {
+		beadsExecCommandRunnerWithEnv = origRunner
+		recoverManagedBDCommand = origRecover
+		bdCommandRetrySleep = origSleep
+	})
+	var attempts, recoverCalls int
+	var stopErr error
+	beadsExecCommandRunnerWithEnv = func(_ map[string]string) beads.CommandRunner {
+		return func(_ string, _ string, _ ...string) ([]byte, error) {
+			attempts++
+			return nil, fmt.Errorf("dial tcp 127.0.0.1:3307: connect: connection refused")
+		}
+	}
+	recoverManagedBDCommand = func(_ string) error {
+		recoverCalls++
+		return nil
+	}
+	// The city stops while the runner waits before its retry.
+	bdCommandRetrySleep = func(time.Duration) { stopErr = shutdownBeadsProvider(cityPath) }
+
+	runner := bdCommandRunnerWithManagedRetry(cityPath, func(_ string) map[string]string {
+		return map[string]string{"GC_DOLT_PORT": "3307"}
+	})
+	if _, err := runner(cityPath, "bd", "list", "--json"); err == nil {
+		t.Fatal("runner error = nil, want the read's connection failure")
+	}
+	if stopErr != nil {
+		t.Fatalf("shutdownBeadsProvider: %v", stopErr)
+	}
+	if recoverCalls != 1 {
+		t.Fatalf("recoverCalls = %d, want 1: the recovery before the stop", recoverCalls)
+	}
+	if attempts != 1 {
+		t.Fatalf("bd attempts = %d, want 1: the runner retried the store of a city that stopped during its wait", attempts)
+	}
+}
+
+// startupScanStore counts the route-recovery scan's reads of one work leg (the
+// full live open listing, routeRecoveryLane.backstopLeg) and runs onScan on
+// each.
+type startupScanStore struct {
+	beads.Store
+	onScan func()
+	scans  atomic.Int32
+}
+
+func (s *startupScanStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Status == "open" && q.AllowScan && q.Live && len(q.IDs) == 0 {
+		s.scans.Add(1)
+		s.onScan()
+	}
+	return s.Store.List(q)
+}
+
+// TestCityStopDuringTheStartupRouteScanReadsNoOtherLeg is run()'s startup
+// route-recovery scan, the backstop run() runs itself before the session
+// reconcile, stopped while it reads its first work leg. The city's context
+// ends there, so the scan must read no other leg and repair nothing more:
+// once canceled, a pass stops before its next work leg, as the lanes' passes
+// do, but only if it is given the city's context.
+func TestCityStopDuringTheStartupRouteScanReadsNoOtherLeg(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var once sync.Once
+	stop := func() { once.Do(cancel) }
+	city := &startupScanStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{unroutedWorkBead("CW-1")}, nil), onScan: stop}
+	rig := &startupScanStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{unroutedWorkBead("RW-1")}, nil), onScan: stop}
+	cr := newStopSweepCity(t, city, events.NewFake())
+	cr.cfg.Rigs = append(cr.cfg.Rigs, config.Rig{Name: "gascity", Path: filepath.Join(cr.cityPath, "rigs", "gascity")})
+	cr.cs.beadStores = map[string]beads.Store{"gascity": rig}
+
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		cr.run(ctx)
+	}()
+	waitFor(t, ran, stopSweepWait, "run() returning after the stop during its startup route scan")
+
+	if got := city.scans.Load() + rig.scans.Load(); got != 1 {
+		t.Fatalf("the startup route scan read %d work legs (city %d, rig %d), want 1: the city stopped while it read its "+
+			"first leg, and the scan went on to the next", got, city.scans.Load(), rig.scans.Load())
 	}
 }
