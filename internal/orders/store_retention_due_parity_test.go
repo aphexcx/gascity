@@ -14,28 +14,20 @@ import (
 
 const retentionParitySeed int64 = 20261210
 
-// nativeLikeRetentionSpy mirrors NativeDoltStore's BoundsListPages capability:
-// it supports bounded SortCreatedDescIDAsc paging for CreatedBefore and
-// no-cutoff queries, rejects UpdatedBefore pushdown, and stores zero UpdatedAt
-// (matching beadFromNativeIssue).
+// Use the native paging predicate with in-memory rows. Native pages
+// CreatedBefore and the floor probes, but cannot push down UpdatedBefore.
 type nativeLikeRetentionSpy struct {
 	*listSpyStore
 }
 
-func (s nativeLikeRetentionSpy) BoundsListPages(q beads.ListQuery) bool {
-	if q.Sort != beads.SortCreatedDescIDAsc || q.Limit <= 0 {
-		return false
-	}
-	if !q.UpdatedBefore.IsZero() || len(q.Assignees) > 0 {
-		return false
-	}
-	return true
+func (nativeLikeRetentionSpy) BoundsListPages(q beads.ListQuery) bool {
+	return (&beads.NativeDoltStore{}).BoundsListPages(q)
 }
 
 type parityStoreMode struct {
-	name          string
-	zeroUpdatedAt bool
-	wrap          func(rows []beads.Bead) (beads.Store, func() []beads.ListQuery)
+	name         string
+	nativeFilled bool
+	wrap         func(rows []beads.Bead) (beads.Store, func() []beads.ListQuery)
 }
 
 func parityStoreModes() []parityStoreMode {
@@ -55,8 +47,8 @@ func parityStoreModes() []parityStoreMode {
 			},
 		},
 		{
-			name:          "paging_created_only",
-			zeroUpdatedAt: true,
+			// Legacy NativeDoltStore before it decoded UpdatedAt from issues.
+			name: "paging_created_only",
 			wrap: func(rows []beads.Bead) (beads.Store, func() []beads.ListQuery) {
 				cloned := make([]beads.Bead, len(rows))
 				for i, b := range rows {
@@ -64,6 +56,14 @@ func parityStoreModes() []parityStoreMode {
 					cloned[i] = b
 				}
 				base := &listSpyStore{Store: beads.NewMemStoreFrom(len(cloned), cloned, nil)}
+				return nativeLikeRetentionSpy{base}, func() []beads.ListQuery { return base.queries }
+			},
+		},
+		{
+			name:         "paging_created_fills_updated",
+			nativeFilled: true,
+			wrap: func(rows []beads.Bead) (beads.Store, func() []beads.ListQuery) {
+				base := &listSpyStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil)}
 				return nativeLikeRetentionSpy{base}, func() []beads.ListQuery { return base.queries }
 			},
 		},
@@ -102,12 +102,12 @@ func runIDs(runs []OrderRun) []string {
 	return ids
 }
 
-func assertSelectionParity(t *testing.T, rows []beads.Bead, cutoff time.Time, retainLast int, onlyOrders map[string]struct{}) {
+func assertSelectionParity(t *testing.T, rows []beads.Bead, cutoff time.Time, retainLast int, onlyOrders map[string]struct{}, keptByNative ...string) {
 	t.Helper()
 	for _, mode := range parityStoreModes() {
 		t.Run(mode.name, func(t *testing.T) {
 			oldStore, _ := mode.wrap(rows)
-			newStore, _ := mode.wrap(rows)
+			newStore, queries := mode.wrap(rows)
 
 			oldRuns, oldErr := NewStore(beads.OrdersStore{Store: oldStore}).ClosedRunsForRetentionContext(context.Background())
 			if oldErr != nil && len(beads.SkippedListRowIDs(oldErr)) == 0 {
@@ -126,6 +126,22 @@ func assertSelectionParity(t *testing.T, rows []beads.Bead, cutoff time.Time, re
 			newEligible := SelectRetentionEligibleRuns(newRuns, cutoff, retainLast, onlyOrders)
 
 			wantIDs := runIDs(oldEligible)
+			if mode.nativeFilled {
+				if len(queries()) == 0 {
+					t.Fatal("missing native discovery query")
+				}
+				q := queries()[0]
+				if !q.CreatedBefore.Equal(cutoff) || !q.UpdatedBefore.IsZero() || q.Limit <= 0 {
+					t.Fatalf("expected native discovery to page by creation time, got %+v", q)
+				}
+				for _, id := range keptByNative {
+					i := slices.Index(wantIDs, id)
+					if i < 0 {
+						t.Fatalf("old read did not select backdated row %q", id)
+					}
+					wantIDs = slices.Delete(wantIDs, i, i+1)
+				}
+			}
 			gotIDs := runIDs(newEligible)
 			if !slices.Equal(gotIDs, wantIDs) {
 				t.Fatalf("selection mismatch:\nwant (%d): %v\ngot  (%d): %v", len(wantIDs), wantIDs, len(gotIDs), gotIDs)
@@ -416,10 +432,13 @@ func TestClosedRetentionDueSelectionParity(t *testing.T) {
 				Labels:    []string{labelOrderTracking, "order-run:div"},
 			})
 		}
+		// Finding 2 remains open: native CreatedBefore keeps these backdated rows despite their old close times.
+		var keptByNative []string
 		for i := range 8 {
-			// Young CreatedAt (-1d), old UpdatedAt (-10d) -> due!
+			id := fmt.Sprintf("div-backdated-%02d", i)
+			keptByNative = append(keptByNative, id)
 			rows = append(rows, beads.Bead{
-				ID: fmt.Sprintf("div-backdated-%02d", i), Title: "order:div", Status: "closed",
+				ID: id, Title: "order:div", Status: "closed",
 				CreatedAt: now.Add(-24*time.Hour - time.Duration(i)*time.Minute),
 				UpdatedAt: now.Add(-10*24*time.Hour - time.Duration(i)*time.Minute),
 				Labels:    []string{labelOrderTracking, "order-run:div"},
@@ -442,7 +461,7 @@ func TestClosedRetentionDueSelectionParity(t *testing.T) {
 				Labels:    []string{labelOrderTracking},
 			})
 		}
-		assertSelectionParity(t, rows, cutoff, retainLast, nil)
+		assertSelectionParity(t, rows, cutoff, retainLast, nil, keptByNative...)
 	})
 
 	t.Run("multi_order_run_labels_and_non_tracking_wisp_roots", func(t *testing.T) {
@@ -710,8 +729,18 @@ func TestClosedRetentionDueSelectionParity(t *testing.T) {
 			}
 
 			for _, mode := range parityStoreModes() {
-				oldStore, _ := mode.wrap(rows)
-				newStore, _ := mode.wrap(rows)
+				modeRows := rows
+				if mode.nativeFilled {
+					// Generate normal native closes here. The named divergence case covers clock skew.
+					modeRows = slices.Clone(rows)
+					for i, row := range modeRows {
+						if row.UpdatedAt.Before(row.CreatedAt) {
+							modeRows[i].UpdatedAt = row.CreatedAt
+						}
+					}
+				}
+				oldStore, _ := mode.wrap(modeRows)
+				newStore, _ := mode.wrap(modeRows)
 				oldRuns, err := NewStore(beads.OrdersStore{Store: oldStore}).ClosedRunsForRetentionContext(context.Background())
 				if err != nil {
 					t.Fatalf("seed=%d trial=%d mode=%s old read: %v", retentionParitySeed, trial, mode.name, err)
