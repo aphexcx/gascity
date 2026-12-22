@@ -64,14 +64,6 @@ var cityDoltConfigs sync.Map // cityPath → config.DoltConfig
 // concurrent provider operation per city (serialize lifecycle ops).
 var providerOpSemaphores sync.Map // cityPath → chan struct{}
 
-// lastBeadsProviderRecover records the timestamp of the most recent
-// recover attempt per city so healthBeadsProvider can refuse a 2nd
-// recover within providerRecoverCooldown of the prior one. Together
-// with the breaker-aware skip, this breaks the low-RSS restart-loop
-// where each patrol tick re-trips the bd circuit breaker and
-// re-desyncs the managed-dolt PID.
-var lastBeadsProviderRecover sync.Map // cityPath → time.Time
-
 // providerRecoverCooldown is the minimum interval between consecutive
 // managed-dolt recover attempts on a single city. Stubbable for tests.
 // 30s is the lower bound suggested by issue #2792 — long enough to
@@ -2165,6 +2157,7 @@ type healthyManagedRuntimePublicationDeps struct {
 }
 
 func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath string, waitForScopes bool, deps healthyManagedRuntimePublicationDeps) error {
+	clearManagedDoltBusyIfIdle(cityPath)
 	if deps.currentPort(cityPath) != "" {
 		return nil
 	}
@@ -2184,6 +2177,48 @@ func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath str
 		}
 	}
 	return nil
+}
+
+// reserveProviderRecover serializes the timestamp check and replacement across
+// health processes. Release the lock before the provider takes it for recovery.
+func reserveProviderRecover(cityPath string) bool {
+	lock, layout, err := openManagedDoltLifecycleLock(cityPath)
+	if err != nil {
+		log.Printf("managed dolt recovery proceeding without cooldown: %v", err)
+		return true
+	}
+	defer releaseManagedDoltLifecycleLock(lock)
+	locked, err := tryManagedDoltLifecycleLock(lock)
+	if err != nil {
+		log.Printf("managed dolt recovery proceeding without cooldown: %v", err)
+		return true
+	}
+	if !locked {
+		return false
+	}
+
+	path := filepath.Join(layout.PackStateDir, "last-recover")
+	now := providerRecoverNow().UTC()
+	allow := true
+	if data, err := os.ReadFile(path); err == nil {
+		last, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(data)))
+		switch {
+		case err != nil:
+			log.Printf("ignoring invalid managed dolt recovery timestamp in %s: %v", path, err)
+		case last.After(now):
+			// Persist the clamp once so a clock rollback cannot extend it forever.
+			allow = false
+		case now.Sub(last) < providerRecoverCooldown():
+			return false
+		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("reading managed dolt recovery timestamp: %v", err)
+	}
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, []byte(now.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
+		log.Printf("writing managed dolt recovery timestamp: %v", err)
+		return true
+	}
+	return allow
 }
 
 // healthBeadsProvider checks the bead store's backing service health.
@@ -2281,18 +2316,9 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 				if isBreakerOpenError(err) {
 					return err
 				}
-				// Recover backoff: refuse a 2nd recover within
-				// providerRecoverCooldown of the prior one, keyed per
-				// city. This alone breaks the low-RSS restart-loop where
-				// each tick (~60-110s apart) starts a fresh recover.
-				cityKey := normalizePathForCompare(cityPath)
-				now := providerRecoverNow()
-				if v, loaded := lastBeadsProviderRecover.Load(cityKey); loaded {
-					if last, ok := v.(time.Time); ok && now.Sub(last) < providerRecoverCooldown() {
-						return err
-					}
+				if !reserveProviderRecover(cityPath) {
+					return err
 				}
-				lastBeadsProviderRecover.Store(cityKey, now)
 			}
 			if recErr := runProviderOpWithEnvContext(ctx, script, providerEnv, "recover"); recErr != nil {
 				return fmt.Errorf("unhealthy (%w) and recovery failed: %w", err, recErr)
