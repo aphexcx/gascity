@@ -37,6 +37,10 @@ func TestWindow(t *testing.T) {
 		{"gemini-2.5-pro", Million},
 		{"gpt-6.3-astra", 258_400},
 		{"gpt-6.2-astra", 258_400},
+		{"gpt-6-astra", 258_400},
+		{"openai/gpt-6.3-astra", 258_400}, // provider-prefixed id still matches
+		{"GPT-6.3-ASTRA", 258_400},        // case-insensitive
+		{"gpt-6.3-codex", 258_400},        // the gpt-6 row comes before the codex row
 		{"gpt-5-20260101", 258_000},
 		{"codex-mini-latest", 258_000},
 		{"gpt-4o-2024-08-06", 128_000},
