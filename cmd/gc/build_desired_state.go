@@ -1494,7 +1494,15 @@ func collectOpenSessionInfos(
 			// store, CachingStore-wrapped when available) — same tier as the prior
 			// raw ListAllSessionBeads, projected to Info. Partial-result rows are
 			// still returned alongside the error, so the fold below preserves them.
-			infos, err := sessionFrontDoor(source.store).ListAll(session.ListAllOptions{Live: live})
+			// Live availability recensus reads both durable and ephemeral tiers so
+			// locked alias/name checks observe holders in either tier without
+			// re-scanning the store per identifier.
+			opts := session.ListAllOptions{Live: live}
+			if live {
+				opts.TierMode = beads.FederatedReadTier
+				opts.BDListOnly = true
+			}
+			infos, err := sessionFrontDoor(source.store).ListAll(opts)
 			results[idx] = storeResult{infos: infos, err: err, ref: source.ref}
 		}()
 	}
@@ -5042,31 +5050,6 @@ func freshPoolAvailabilityInfos(bp *agentBuildParams) ([]session.Info, error) {
 	return infos, nil
 }
 
-// poolAliasCollisionFromInfos mirrors the live-session half of
-// session.EnsureAliasAvailableWithConfig over an already complete typed census.
-// Config reservations and primary-store query errors remain the exported
-// helper's responsibility; this adds the foreign session legs it cannot see.
-func poolAliasCollisionFromInfos(infos []session.Info, alias string) error {
-	alias = strings.TrimSpace(alias)
-	if alias == "" {
-		return nil
-	}
-	for _, info := range infos {
-		if info.Closed || isFailedCreateSessionInfo(info) {
-			continue
-		}
-		switch {
-		case strings.TrimSpace(info.SessionNameMetadata) == alias:
-			return fmt.Errorf("%w: %q conflicts with session name on %s", session.ErrSessionAliasExists, alias, info.ID)
-		case strings.TrimSpace(info.Alias) == alias:
-			return fmt.Errorf("%w: %q already belongs to %s", session.ErrSessionAliasExists, alias, info.ID)
-		case strings.TrimSpace(info.AgentName) == alias:
-			return fmt.Errorf("%w: %q conflicts with concrete session identity on %s", session.ErrSessionAliasExists, alias, info.ID)
-		}
-	}
-	return nil
-}
-
 // claimFreshPoolSlotInfo selects a fresh slot for a request without a work bead.
 func claimFreshPoolSlotInfo(bp *agentBuildParams, cfgAgent *config.Agent, usedSlots map[int]bool) (int, error) {
 	return claimFreshPoolSlotWithPreference(bp, cfgAgent, usedSlots, 0)
@@ -5351,12 +5334,11 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 		if alias != "" {
 			// A proven collision retains the long-standing alias-deferral contract:
 			// the pool bead is created without a public alias and sync records
-			// pool_alias_conflict. An unanswerable reservation query is different:
-			// it is not proof of a collision and must fail the entire create closed.
-			aliasErr := session.EnsureAliasAvailableWithConfig(bp.beadStore, bp.city, alias, "")
-			if aliasErr == nil {
-				aliasErr = poolAliasCollisionFromInfos(availabilityInfos, alias)
-			}
+			// pool_alias_conflict. availabilityInfos is the complete locked live
+			// TierBoth open-session census across all stores, so alias checks
+			// (which ignore closed rows) run directly over it without re-scanning
+			// the store.
+			aliasErr := session.EnsureAliasAvailableFromInfos(availabilityInfos, bp.city, alias, "", "")
 			switch {
 			case aliasErr == nil:
 				createIdentity.Alias = persistAlias
@@ -5369,7 +5351,7 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 		var createErr error
 		// Only the primary snapshot receives the successful-create writeback.
 		availabilitySnapshot := newSessionBeadSnapshotFromInfos(availabilityInfos)
-		info, createErr = createPoolSessionBeadWithIdentifiers(
+		info, createErr = createPoolSessionBeadWithIdentifiersLockedAvailability(
 			bp.beadStore,
 			template,
 			bp.city,

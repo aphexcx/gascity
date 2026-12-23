@@ -714,3 +714,361 @@ func TestCreatePoolSessionBeadWithIdentifiers_UsesForeignAvailabilitySnapshotAnd
 		t.Fatalf("primary writeback = %#v, want newly created session %s", got, info.ID)
 	}
 }
+
+type poolCreateListCountingStore struct {
+	beads.Store
+	mu      sync.Mutex
+	queries []beads.ListQuery
+}
+
+func (s *poolCreateListCountingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.mu.Lock()
+	s.queries = append(s.queries, q)
+	s.mu.Unlock()
+	return s.Store.List(q)
+}
+
+func (s *poolCreateListCountingStore) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.queries)
+}
+
+func TestCreatePoolSessionBeadWithGuardedAliasStoreListBudget(t *testing.T) {
+	tests := []struct {
+		name              string
+		agent             config.Agent
+		qualifiedInstance string
+		slot              int
+		maxLists          int
+	}{
+		{
+			name: "namepool with public alias",
+			agent: config.Agent{
+				Name:              "worker",
+				Dir:               "rig",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(2),
+				NamepoolNames:     []string{"furiosa", "nux"},
+			},
+			qualifiedInstance: "rig/furiosa",
+			slot:              1,
+			maxLists:          3,
+		},
+		{
+			name: "canonical singleton",
+			agent: config.Agent{
+				Name:              "worker",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(1),
+			},
+			qualifiedInstance: "worker",
+			slot:              0,
+			maxLists:          3,
+		},
+		{
+			name: "tmux_alias pool",
+			agent: config.Agent{
+				Name:              "worker",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(2),
+				TmuxAlias:         "crew",
+			},
+			qualifiedInstance: "worker-1",
+			slot:              1,
+			maxLists:          3,
+		},
+		{
+			name: "transient multi-slot pool",
+			agent: config.Agent{
+				Name:              "worker",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(2),
+			},
+			qualifiedInstance: "worker-1",
+			slot:              1,
+			maxLists:          4,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			counter := &poolCreateListCountingStore{Store: beads.NewMemStore()}
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Agents:    []config.Agent{tc.agent},
+			}
+			bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), counter, io.Discard)
+			bp.sessionBeads = newSessionBeadSnapshot(nil)
+
+			created, err := createPoolSessionBeadWithGuardedAlias(
+				bp,
+				&cfg.Agents[0],
+				cfg.Agents[0].QualifiedName(),
+				tc.qualifiedInstance,
+				tc.slot,
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("createPoolSessionBeadWithGuardedAlias: %v", err)
+			}
+			if created.ID == "" {
+				t.Fatal("expected created session bead ID")
+			}
+			if got := counter.count(); got > tc.maxLists {
+				t.Fatalf("createPoolSessionBeadWithGuardedAlias issued %d store.List calls, want at most %d", got, tc.maxLists)
+			}
+		})
+	}
+}
+
+func TestCreatePoolSessionBeadWithGuardedAlias_RefusalParityAcrossTiersAndClosedReservations(t *testing.T) {
+	t.Run("open alias held in ephemeral wisp tier defers alias", func(t *testing.T) {
+		store := beads.NewMemStore()
+		if _, err := store.Create(beads.Bead{
+			Title:     "wisp alias holder",
+			Type:      sessionBeadType,
+			Labels:    []string{sessionBeadLabel},
+			Ephemeral: true,
+			Metadata: map[string]string{
+				"template":       "rig/manual",
+				"agent_name":     "rig/manual",
+				"alias":          "rig/furiosa",
+				"session_name":   "manual-furiosa",
+				"state":          "awake",
+				"session_origin": "manual",
+			},
+		}); err != nil {
+			t.Fatalf("seed wisp alias holder: %v", err)
+		}
+
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Agents: []config.Agent{{
+				Name:              "worker",
+				Dir:               "rig",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(2),
+				NamepoolNames:     []string{"furiosa", "nux"},
+			}},
+		}
+		bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, io.Discard)
+		bp.sessionBeads = newSessionBeadSnapshot(nil)
+
+		created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "rig/worker", "rig/furiosa", 1, nil)
+		if err != nil {
+			t.Fatalf("guarded create with wisp alias collision: %v", err)
+		}
+		if created.Alias != "" {
+			t.Fatalf("created alias = %q, want empty/deferred while wisp holds rig/furiosa", created.Alias)
+		}
+	})
+
+	t.Run("open session_name held in ephemeral wisp tier blocks create", func(t *testing.T) {
+		store := beads.NewMemStore()
+		if _, err := store.Create(beads.Bead{
+			Title:     "wisp name holder",
+			Type:      sessionBeadType,
+			Labels:    []string{sessionBeadLabel},
+			Ephemeral: true,
+			Metadata: map[string]string{
+				"template":       "rig/manual",
+				"agent_name":     "rig/manual",
+				"session_name":   "rig--furiosa",
+				"state":          "awake",
+				"session_origin": "manual",
+			},
+		}); err != nil {
+			t.Fatalf("seed wisp name holder: %v", err)
+		}
+
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Agents: []config.Agent{{
+				Name:              "worker",
+				Dir:               "rig",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(2),
+				NamepoolNames:     []string{"furiosa", "nux"},
+			}},
+		}
+		bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, io.Discard)
+		bp.sessionBeads = newSessionBeadSnapshot(nil)
+
+		created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "rig/worker", "rig/furiosa", 1, nil)
+		if !errors.Is(err, errPoolSessionNameUnavailable) {
+			t.Fatalf("create error = %v, want errPoolSessionNameUnavailable when wisp holds session_name", err)
+		}
+		if created.ID != "" {
+			t.Fatalf("refused create returned %#v", created)
+		}
+	})
+
+	t.Run("open identifier held in ephemeral wisp tier blocks create", func(t *testing.T) {
+		store := beads.NewMemStore()
+		if _, err := store.Create(beads.Bead{
+			Title:     "wisp template holder",
+			Type:      sessionBeadType,
+			Labels:    []string{sessionBeadLabel},
+			Ephemeral: true,
+			Metadata: map[string]string{
+				"template":     "crew",
+				"session_name": "other-runtime-name",
+				"state":        "awake",
+			},
+		}); err != nil {
+			t.Fatalf("seed wisp template holder: %v", err)
+		}
+
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Agents: []config.Agent{{
+				Name:              "worker",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(2),
+				TmuxAlias:         "crew",
+			}},
+		}
+		bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, io.Discard)
+		bp.sessionBeads = newSessionBeadSnapshot(nil)
+
+		created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker-1", 1, nil)
+		if !errors.Is(err, errPoolSessionNameUnavailable) {
+			t.Fatalf("create error = %v, want errPoolSessionNameUnavailable when wisp holds template identifier", err)
+		}
+		if created.ID != "" {
+			t.Fatalf("refused create returned %#v", created)
+		}
+	})
+
+	for _, ephemeral := range []bool{false, true} {
+		tierName := "durable"
+		if ephemeral {
+			tierName = "ephemeral-wisp"
+		}
+		t.Run("closed non-releasing reservation in "+tierName+" tier blocks create", func(t *testing.T) {
+			store := beads.NewMemStore()
+			closedRow, err := store.Create(beads.Bead{
+				Title:     "closed adhoc reservation",
+				Type:      sessionBeadType,
+				Labels:    []string{sessionBeadLabel},
+				Ephemeral: ephemeral,
+				Metadata: map[string]string{
+					"session_name": "crew",
+				},
+			})
+			if err != nil {
+				t.Fatalf("seed closed reservation: %v", err)
+			}
+			if err := store.Close(closedRow.ID); err != nil {
+				t.Fatalf("close reservation: %v", err)
+			}
+
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Agents: []config.Agent{{
+					Name:              "worker",
+					StartCommand:      "true",
+					MaxActiveSessions: intPtr(2),
+					TmuxAlias:         "crew",
+				}},
+			}
+			bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, io.Discard)
+			bp.sessionBeads = newSessionBeadSnapshot(nil)
+
+			created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker-1", 1, nil)
+			if !errors.Is(err, errPoolSessionNameUnavailable) {
+				t.Fatalf("create error = %v, want errPoolSessionNameUnavailable for closed reservation", err)
+			}
+			var ownerErr *sessionpkg.NameOwnerError
+			if !errors.As(err, &ownerErr) || !ownerErr.Closed || ownerErr.BeadID != closedRow.ID {
+				t.Fatalf("error = %v, want *NameOwnerError{Closed: true, BeadID: %s}", err, closedRow.ID)
+			}
+			if created.ID != "" {
+				t.Fatalf("refused create returned %#v", created)
+			}
+		})
+
+		t.Run("closed releasing ephemeral pool slot in "+tierName+" tier allows create", func(t *testing.T) {
+			store := beads.NewMemStore()
+			closedRow, err := store.Create(beads.Bead{
+				Title:     "retired pool slot",
+				Type:      sessionBeadType,
+				Labels:    []string{sessionBeadLabel},
+				Ephemeral: ephemeral,
+				Metadata: map[string]string{
+					"session_name":   "crew",
+					"pool_managed":   "true",
+					"session_origin": "ephemeral",
+				},
+			})
+			if err != nil {
+				t.Fatalf("seed retired pool slot: %v", err)
+			}
+			if err := store.Close(closedRow.ID); err != nil {
+				t.Fatalf("close retired pool slot: %v", err)
+			}
+
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Agents: []config.Agent{{
+					Name:              "worker",
+					StartCommand:      "true",
+					MaxActiveSessions: intPtr(2),
+					TmuxAlias:         "crew",
+				}},
+			}
+			bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, io.Discard)
+			bp.sessionBeads = newSessionBeadSnapshot(nil)
+
+			created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker-1", 1, nil)
+			if err != nil {
+				t.Fatalf("create after retired pool slot close = %v, want nil", err)
+			}
+			if created.ID == "" {
+				t.Fatal("expected created session bead")
+			}
+		})
+	}
+
+	t.Run("open failed_create pool row in wisp tier still blocks bead-scoped identity lease", func(t *testing.T) {
+		store := beads.NewMemStore()
+		if _, err := store.Create(beads.Bead{
+			Title:     "wisp failed-create lease",
+			Type:      sessionBeadType,
+			Labels:    []string{sessionBeadLabel},
+			Ephemeral: true,
+			Metadata: map[string]string{
+				"template":       "rig/worker",
+				"agent_name":     "rig/furiosa",
+				"session_name":   "rig--worker-gc-old",
+				"pool_managed":   "true",
+				"session_origin": "ephemeral",
+				"state":          string(sessionpkg.StateFailedCreate),
+			},
+		}); err != nil {
+			t.Fatalf("seed wisp failed-create lease: %v", err)
+		}
+
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Agents: []config.Agent{{
+				Name:              "worker",
+				Dir:               "rig",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(2),
+				NamepoolNames:     []string{"furiosa", "nux"},
+			}},
+		}
+		bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, io.Discard)
+		bp.sessionBeads = newSessionBeadSnapshot(nil)
+
+		created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "rig/worker", "rig/furiosa", 1, nil)
+		if !errors.Is(err, errPoolSessionNameUnavailable) {
+			t.Fatalf("create error = %v, want errPoolSessionNameUnavailable while wisp failed_create holds identity lease", err)
+		}
+		if created.ID != "" {
+			t.Fatalf("refused create returned %#v", created)
+		}
+	})
+}

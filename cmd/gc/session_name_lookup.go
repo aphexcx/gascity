@@ -300,6 +300,43 @@ func createPoolSessionBeadWithIdentifiers(
 	identity poolSessionCreateIdentity,
 	identifiers poolSessionIdentifiers,
 ) (sessionpkg.Info, error) {
+	return createPoolSessionBeadWithIdentifiersImpl(
+		store, template, cfg, availabilitySnapshot, writebackSnapshot, false, now, identity, identifiers,
+	)
+}
+
+// createPoolSessionBeadWithIdentifiersLockedAvailability is the locked-census
+// entry point used by createPoolSessionBeadWithGuardedAliasUsingLock. The caller
+// already holds the complete city identifier locks and just loaded a live
+// TierBoth open-session availabilitySnapshot across all stores, so open-row
+// lease/alias/identifier checks run against availabilitySnapshot directly while
+// closed historical session_name reservations still hit the store live.
+func createPoolSessionBeadWithIdentifiersLockedAvailability(
+	store beads.Store,
+	template string,
+	cfg *config.City,
+	availabilitySnapshot *sessionBeadSnapshot,
+	writebackSnapshot *sessionBeadSnapshot,
+	now time.Time,
+	identity poolSessionCreateIdentity,
+	identifiers poolSessionIdentifiers,
+) (sessionpkg.Info, error) {
+	return createPoolSessionBeadWithIdentifiersImpl(
+		store, template, cfg, availabilitySnapshot, writebackSnapshot, true, now, identity, identifiers,
+	)
+}
+
+func createPoolSessionBeadWithIdentifiersImpl(
+	store beads.Store,
+	template string,
+	cfg *config.City,
+	availabilitySnapshot *sessionBeadSnapshot,
+	writebackSnapshot *sessionBeadSnapshot,
+	lockedLiveAvailability bool,
+	now time.Time,
+	identity poolSessionCreateIdentity,
+	identifiers poolSessionIdentifiers,
+) (sessionpkg.Info, error) {
 	if store == nil {
 		return sessionpkg.Info{}, fmt.Errorf("session store unavailable for pool template %q", template)
 	}
@@ -316,10 +353,10 @@ func createPoolSessionBeadWithIdentifiers(
 			return sessionpkg.Info{}, err
 		}
 	}
-	if err := ensurePoolSessionIdentifiersAvailable(store, cfg, availabilitySnapshot, template, identity, identifiers); err != nil {
+	if err := ensurePoolSessionIdentifiersAvailableWithMode(store, cfg, availabilitySnapshot, lockedLiveAvailability, template, identity, identifiers); err != nil {
 		return sessionpkg.Info{}, err
 	}
-	if identifiers.beadScoped {
+	if identifiers.beadScoped && !lockedLiveAvailability {
 		if err := ensurePoolIdentityNotHeldByOpenRow(store, cfg, nil, template, agentName); err != nil {
 			return sessionpkg.Info{}, err
 		}
@@ -550,8 +587,30 @@ func ensurePoolSessionIdentifiersAvailable(
 	identity poolSessionCreateIdentity,
 	identifiers poolSessionIdentifiers,
 ) error {
+	return ensurePoolSessionIdentifiersAvailableWithMode(store, cfg, snapshot, false, template, identity, identifiers)
+}
+
+func ensurePoolSessionIdentifiersAvailableWithMode(
+	store beads.Store,
+	cfg *config.City,
+	snapshot *sessionBeadSnapshot,
+	lockedLiveAvailability bool,
+	template string,
+	identity poolSessionCreateIdentity,
+	identifiers poolSessionIdentifiers,
+) error {
+	var openInfos []sessionpkg.Info
+	if lockedLiveAvailability && snapshot != nil {
+		openInfos = snapshot.OpenInfos()
+	}
 	for index, name := range identifiers.availabilityNames {
-		if err := ensurePoolSessionNameAvailable(store, cfg, snapshot, name, identity.AgentName); err != nil {
+		var err error
+		if lockedLiveAvailability && snapshot != nil {
+			err = ensurePoolSessionNameAvailableWithLockedSnapshot(store, cfg, snapshot, openInfos, name, identity.AgentName)
+		} else {
+			err = ensurePoolSessionNameAvailable(store, cfg, snapshot, name, identity.AgentName)
+		}
+		if err != nil {
 			if errors.Is(err, sessionpkg.ErrSessionNameExists) {
 				if index == 0 {
 					return fmt.Errorf("%w: template %q identity %q wants %q: %w", errPoolSessionNameUnavailable, template, identity.AgentName, name, err)
@@ -575,6 +634,13 @@ func ensurePoolSessionNameAvailable(store beads.Store, cfg *config.City, snapsho
 		return fmt.Errorf("%w: %q conflicts with live pool snapshot", sessionpkg.ErrSessionNameExists, name)
 	}
 	return sessionpkg.EnsureSessionNameAvailableWithConfigForOwner(store, cfg, name, "", selfOwner)
+}
+
+func ensurePoolSessionNameAvailableWithLockedSnapshot(store beads.Store, cfg *config.City, snapshot *sessionBeadSnapshot, openInfos []sessionpkg.Info, name, selfOwner string) error {
+	if openSessionNameTaken(snapshot, name) {
+		return fmt.Errorf("%w: %q conflicts with live pool snapshot", sessionpkg.ErrSessionNameExists, name)
+	}
+	return sessionpkg.EnsureSessionNameAvailableWithSnapshot(store, cfg, openInfos, name, "", selfOwner)
 }
 
 // poolRuntimeSessionName is the identity-derived name for a pool instance with

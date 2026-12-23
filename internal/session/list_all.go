@@ -141,6 +141,13 @@ type ListAllOptions struct {
 	// order that a no-op sort would not stabilize (the cold path returns store
 	// order — the two would disagree). Every CacheFirst caller sets SortCreatedDesc.
 	CacheFirst bool
+	// TierMode selects which storage tier(s) each leg reads from. Zero value
+	// (beads.TierIssues) preserves the default single-tier union.
+	TierMode beads.TierMode
+	// BDListOnly forwards ListQuery.BDListOnly onto each leg so a TierBoth read
+	// on a bd-backed store reads both tiers in one bd list process instead of
+	// running bd query alongside bd list.
+	BDListOnly bool
 }
 
 // ListedSession pairs the scalar Info projection with the persisted-response
@@ -386,6 +393,8 @@ func (s *Store) listAllBeads(opts ListAllOptions) ([]beads.Bead, error) {
 		Sort:          opts.Sort,
 		Limit:         opts.Limit,
 		Live:          opts.Live,
+		TierMode:      opts.TierMode,
+		BDListOnly:    opts.BDListOnly,
 	}
 	if !opts.IncludeClosed && !opts.Live {
 		// Session bead status is open/closed; richer lifecycle states live in
@@ -437,8 +446,8 @@ func (s *Store) cachedListUnion(opts ListAllOptions) ([]beads.Bead, bool) {
 	if !ok {
 		return nil, false
 	}
-	typeQuery := beads.ListQuery{Type: BeadType, Sort: opts.Sort, IncludeClosed: opts.IncludeClosed}
-	labelQuery := beads.ListQuery{Label: LabelSession, Sort: opts.Sort, IncludeClosed: opts.IncludeClosed}
+	typeQuery := beads.ListQuery{Type: BeadType, Sort: opts.Sort, IncludeClosed: opts.IncludeClosed, TierMode: opts.TierMode}
+	labelQuery := beads.ListQuery{Label: LabelSession, Sort: opts.Sort, IncludeClosed: opts.IncludeClosed, TierMode: opts.TierMode}
 	typeRows, typeOK := cached.CachedList(typeQuery)
 	labelRows, labelOK := cached.CachedList(labelQuery)
 	if !typeOK || !labelOK {
