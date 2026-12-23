@@ -442,6 +442,25 @@ func (p *Provider) Get(id string) (mail.Message, error) {
 	return beadToMessage(b), nil
 }
 
+// GetMany returns the messages Get would return for ids, by id, in one store
+// read. An id Get has an error for is left out.
+func (p *Provider) GetMany(ids []string) (map[string]mail.Message, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := p.store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth, Live: true})
+	if err != nil {
+		return nil, beadmailError("get", err)
+	}
+	messages := make(map[string]mail.Message, len(rows))
+	for _, b := range rows {
+		if b.Type == messageBeadType && !isRemovedMessageBead(b) {
+			messages[b.ID] = beadToMessage(b)
+		}
+	}
+	return messages, nil
+}
+
 // Read retrieves a message by ID and marks it as read (adds "read" label).
 // The message remains in the store (not closed).
 func (p *Provider) Read(id string) (mail.Message, error) {

@@ -14,6 +14,8 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/session"
@@ -29,6 +31,18 @@ import (
 type promptHookScope struct {
 	mu   sync.Mutex
 	seat *ownSeat
+	city hookCityConfig
+}
+
+// hookCityConfig is the config a hook has read. refreshed says the built-in
+// packs were brought up to date before it was.
+type hookCityConfig struct {
+	mu        sync.Mutex
+	path      string
+	opts      config.LoadOptions
+	refreshed bool
+	cfg       *config.City
+	prov      *config.Provenance
 }
 
 // activePromptHook is the scope of the hook command this process runs, nil in
@@ -96,7 +110,7 @@ func readOwnSeat(cityPath string) (*ownSeat, error) {
 	if scope != nil {
 		scope.mu.Lock()
 		defer scope.mu.Unlock()
-		if scope.seat != nil && scope.seat.cityPath == cityPath && scope.seat.info.ID == sessionID {
+		if scope.seat != nil && samePath(scope.seat.cityPath, cityPath) && scope.seat.info.ID == sessionID {
 			return scope.seat, nil
 		}
 	}
@@ -150,6 +164,48 @@ func ownRouteMail(cityPath string, mp mail.Provider) (seat *ownSeat, open *beadm
 	}
 	open, err = provider.OpenRoutes(session.RecipientRoutesFromInfo(seat.info))
 	return seat, open, err == nil, err
+}
+
+// cityConfigReads counts the times readCityConfig composed a config from disk.
+var cityConfigReads atomic.Int64
+
+// readCityConfig composes the config at tomlPath, after refresh if there is one.
+//
+// That opens every file of every pack the city imports, thousands of them, and a
+// command does it again for each store it opens and each bd it runs. A prompt hook
+// reads it once: it ends within seconds, and a config edited meanwhile is the next
+// prompt's. A failed read is not kept, nor is one from before a refresh when a
+// caller asks for the refresh. Each caller gets its own City and rig list, because
+// some fill in the city's name or resolve the rigs' paths; the rest is shared and
+// only read.
+func readCityConfig(fs fsys.FS, tomlPath string, opts config.LoadOptions, refresh func() error) (*config.City, *config.Provenance, error) {
+	read := func() (*config.City, *config.Provenance, error) {
+		if refresh != nil {
+			if err := refresh(); err != nil {
+				return nil, nil, err
+			}
+		}
+		cityConfigReads.Add(1)
+		return config.LoadWithIncludesOptions(fs, tomlPath, opts)
+	}
+	scope := activePromptHook.Load()
+	if scope == nil || !usesOSFS(fs) {
+		return read()
+	}
+	kept := &scope.city
+	kept.mu.Lock()
+	defer kept.mu.Unlock()
+	path := normalizePathForCompare(tomlPath)
+	if kept.cfg == nil || kept.path != path || kept.opts != opts || (refresh != nil && !kept.refreshed) {
+		cfg, prov, err := read()
+		if err != nil {
+			return nil, nil, err
+		}
+		kept.path, kept.opts, kept.refreshed, kept.cfg, kept.prov = path, opts, refresh != nil, cfg, prov
+	}
+	own := *kept.cfg
+	own.Rigs = slices.Clone(own.Rigs)
+	return &own, kept.prov, nil
 }
 
 // hookOutputEndEnv names the variable gc hook run gives its child: a one-time

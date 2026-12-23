@@ -2,6 +2,7 @@ package beadmail
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -114,5 +115,44 @@ func TestOpenRoutesReportsAFailedRead(t *testing.T) {
 	open, err := New(store).OpenRoutes(nil)
 	if err != nil || len(open.Unread()) != 0 {
 		t.Errorf("no routes: %v, %v, want nothing and no read", open.Unread(), err)
+	}
+}
+
+// GetMany answers for each id as Get does, from one list of exactly those ids.
+func TestGetManyAnswersAsGetInOneRead(t *testing.T) {
+	store := beads.NewMemStore()
+	p := New(store)
+	unread, err := p.Send("a", "b", "", "unread")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := p.Send("a", "b", "", "archived")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Archive(closed.ID); err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.Create(beads.Bead{Title: "a task", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{unread.ID, closed.ID, task.ID, "gc-none"}
+	queries := make(chan beads.ListQuery, 4)
+	got, err := New(&listRecorder{Store: store, queries: queries}).GetMany(ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(queries) != 1 || !slices.Equal((<-queries).IDs, ids) {
+		t.Error("want one list, of the four ids")
+	}
+	for _, id := range ids {
+		want, err := p.Get(id)
+		if msg, ok := got[id]; ok != (err == nil) || (ok && !reflect.DeepEqual(msg, want)) {
+			t.Errorf("GetMany[%s] = %+v, %v; Get = %+v, %v", id, msg, ok, want, err)
+		}
+	}
+	if none, err := New(&listRecorder{Store: store, queries: queries}).GetMany(nil); len(none) != 0 || err != nil || len(queries) != 0 {
+		t.Errorf("for no ids: %v, %v after %d lists, want nothing and no list", none, err, len(queries))
 	}
 }

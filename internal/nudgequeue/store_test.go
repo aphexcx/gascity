@@ -107,7 +107,8 @@ func TestSaveIdempotentNoSecondCreate(t *testing.T) {
 }
 
 // Nudges with one outcome are written and closed in one batch. One whose bead is
-// missing, or known only by its nudge id, is still settled, and so are the others.
+// missing does not keep the others from being settled, and one that was queued
+// without a bead costs no store call at all.
 func TestTerminalizeAllSettlesEveryItemInOneBatch(t *testing.T) {
 	now := time.Date(2026, 6, 2, 9, 30, 0, 0, time.UTC)
 	for _, tc := range []struct {
@@ -118,7 +119,7 @@ func TestTerminalizeAllSettlesEveryItemInOneBatch(t *testing.T) {
 		{"alike", func([]Item) {}, 1},
 		{"one retried before", func(items []Item) { items[1].LastError = "write failed" }, 2},
 		{"one bead missing", func(items []Item) { items[1].BeadID = "gc-gone" }, 1},
-		{"one bead id unknown", func(items []Item) { items[1].BeadID = "" }, 0},
+		{"one queued without a bead", func(items []Item) { items[1].BeadID = "" }, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st, rec := newRecordingNudgeStore(t)
@@ -141,7 +142,13 @@ func TestTerminalizeAllSettlesEveryItemInOneBatch(t *testing.T) {
 			if got := len(rec.CallsForOp("CloseAll")); got != tc.batches {
 				t.Errorf("CloseAll ran %d times, want %d", got, tc.batches)
 			}
+			if calls := len(rec.CallsForOp("List")) + len(rec.CallsForOp("SetMetadataBatch")); tc.name != "one bead missing" && calls != 0 {
+				t.Errorf("%d more store calls beside the batch", calls)
+			}
 			for i, id := range saved {
+				if items[i].BeadID == "" {
+					continue
+				}
 				b, err := rec.Get(id)
 				if err != nil {
 					t.Fatal(err)

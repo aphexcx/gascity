@@ -330,3 +330,43 @@ func TestGetByExactIDAnswersAsGet(t *testing.T) {
 		t.Errorf("without a store: %v, want not found", err)
 	}
 }
+
+// listStore answers List with list and leaves the rest to the store it wraps.
+type listStore struct {
+	beads.Store
+	list func(beads.ListQuery) ([]beads.Bead, error)
+}
+
+func (s listStore) List(q beads.ListQuery) ([]beads.Bead, error) { return s.list(q) }
+
+// An exec store lists what is open and ignores the ids it is given, so a closed
+// session is not in the answer although a read by id finds it.
+func TestGetByExactIDFindsWhatTheListLeavesOut(t *testing.T) {
+	mem := beads.NewMemStore()
+	seat, err := mem.Create(beads.Bead{Title: "seat", Type: BeadType, Labels: []string{LabelSession}, Metadata: map[string]string{"alias": "seat"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Close(seat.ID); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(beads.SessionStore{Store: listStore{mem, func(beads.ListQuery) ([]beads.Bead, error) { return nil, nil }}})
+	info, err := store.GetByExactID(seat.ID)
+	if err != nil || info.ID != seat.ID || !info.Closed {
+		t.Errorf("GetByExactID = %+v, %v; want the closed session", info, err)
+	}
+}
+
+// A bd-backed store answers a list for an id bd cannot take by reading every
+// bead, so such an id is never listed.
+func TestGetByExactIDListsNothingForAMalformedID(t *testing.T) {
+	store := NewStore(beads.SessionStore{Store: listStore{beads.NewMemStore(), func(q beads.ListQuery) ([]beads.Bead, error) {
+		t.Errorf("listed the ids %q", q.IDs)
+		return nil, nil
+	}}})
+	for _, id := range []string{"", " ", "rig/seat", "-x", "a b", "a,b"} {
+		if _, err := store.GetByExactID(id); err == nil {
+			t.Errorf("GetByExactID(%q) found a session", id)
+		}
+	}
+}

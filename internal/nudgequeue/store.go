@@ -257,7 +257,8 @@ func (s *Store) Terminalize(item Item, state, reason, commitBoundary string, now
 // that take the same update are written and closed together: on a bd-backed store
 // that is one bd update and one bd close however many there are, where
 // Terminalize runs three processes for each. A group the store does not take
-// whole, for one missing bead say, is terminalized item by item.
+// whole, for one missing bead say, is terminalized item by item. An item without
+// a bead id has no shadow bead to close: a deferred submit is queued without one.
 func (s *Store) TerminalizeAll(items []Item, state, reason, commitBoundary string, now time.Time) error {
 	if s == nil || s.store.Store == nil {
 		return nil
@@ -265,6 +266,9 @@ func (s *Store) TerminalizeAll(items []Item, state, reason, commitBoundary strin
 	type attempt struct{ at, err string }
 	groups := make(map[attempt][]Item)
 	for _, item := range items {
+		if item.BeadID == "" {
+			continue
+		}
 		last := attempt{at: formatOptionalTime(item.LastAttemptAt), err: item.LastError}
 		groups[last] = append(groups[last], item)
 	}
@@ -272,15 +276,11 @@ func (s *Store) TerminalizeAll(items []Item, state, reason, commitBoundary strin
 	for _, group := range groups {
 		ids := make([]string, 0, len(group))
 		for _, item := range group {
-			if item.BeadID != "" {
-				ids = append(ids, item.BeadID)
-			}
+			ids = append(ids, item.BeadID)
 		}
-		if len(ids) == len(group) {
-			closed, err := s.store.CloseAll(ids, terminalUpdate(group[0], state, reason, commitBoundary, now))
-			if err == nil && closed == len(ids) {
-				continue
-			}
+		closed, err := s.store.CloseAll(ids, terminalUpdate(group[0], state, reason, commitBoundary, now))
+		if err == nil && closed == len(ids) {
+			continue
 		}
 		for _, item := range group {
 			errs = errors.Join(errs, s.Terminalize(item, state, reason, commitBoundary, now))

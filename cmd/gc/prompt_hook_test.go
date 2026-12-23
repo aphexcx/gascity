@@ -13,6 +13,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/session"
@@ -27,6 +28,12 @@ mail='[{"id":"gcm-1","title":"the subject","description":"the body","status":"op
 case "$*" in
   version*) echo 'bd version 1.3.1 (fake)' ;;
   context*) echo '{}' ;;
+  *'--id gcm-'*)
+    printf '['; sep=''
+    for id in $(printf '%s' "$*" | sed 's/.*--id //' | tr ',' ' '); do
+      printf '%s{"id":"%s","title":"mail","status":"open","issue_type":"message","assignee":"worker","created_at":"2026-01-02T03:04:05Z","ephemeral":true}' "$sep" "$id"; sep=','
+    done
+    echo ']' ;;
   *type=message*--assignee=worker\ * | *--assignee=worker\ *type=message*) echo "$mail" ;;
   *type=message*--assignee=* | *--assignee=*type=message*) echo '[]' ;;
   *type=message*) echo "$mail" ;;
@@ -133,10 +140,17 @@ func TestPromptHooksReadTheirOwnSessionOnceByID(t *testing.T) {
 			cityPath, calls := promptHookCity(t)
 			if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
 				for i := range 17 {
-					state.Pending = append(state.Pending, nudgequeue.Item{
+					item := nudgequeue.Item{
 						ID: fmt.Sprintf("nudge-%d", i), BeadID: fmt.Sprintf("gcn-%d", i), Agent: "worker", SessionID: "gcs-1", Source: "session",
 						Message: fmt.Sprintf("reminder %d.", i), CreatedAt: time.Now().Add(-time.Hour), ExpiresAt: time.Now().Add(time.Hour),
-					})
+					}
+					switch {
+					case i < 12:
+						item.Source, item.Reference = "mail", &nudgequeue.Reference{Kind: "mail", ID: fmt.Sprintf("gcm-%d", i)}
+					case i < 14: // a deferred submit
+						item.BeadID = ""
+					}
+					state.Pending = append(state.Pending, item)
 				}
 				return nil
 			}); err != nil {
@@ -151,9 +165,10 @@ func TestPromptHooksReadTheirOwnSessionOnceByID(t *testing.T) {
 					t.Errorf("reminder %d is not in the output", i)
 				}
 			}
-			// One update and one close for all the nudges, and the delivery
-			// time on the session.
-			requireHookCalls(t, calls(), 6)
+			// One read of the mail that twelve of them announce, one update and
+			// one close for all that have a record, and the delivery time on the
+			// session.
+			requireHookCalls(t, calls(), 7)
 			if state, err := nudgequeue.LoadState(cityPath); err != nil || len(state.Pending)+len(state.InFlight) != 0 {
 				t.Errorf("%d nudges pending and %d claimed after the drain (%v), want none", len(state.Pending), len(state.InFlight), err)
 			}
@@ -210,6 +225,91 @@ func TestPromptHooksResolveTheAliasWhenTheIDNamesNoOpenSession(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Composing the city's config reads every file of every pack it imports, which a
+// hook must not do again for each store it opens and each bd it runs.
+func TestPromptHooksReadTheCityConfigOnce(t *testing.T) {
+	for name, hook := range map[string]func(stdout, stderr io.Writer) int{
+		"mail check":  func(stdout, stderr io.Writer) int { return cmdMailCheckWithFormat(nil, true, "", stdout, stderr) },
+		"nudge drain": func(stdout, stderr io.Writer) int { return cmdNudgeDrainWithFormat(nil, true, "", stdout, stderr) },
+		"prime": func(stdout, stderr io.Writer) int {
+			return doPrimeWithHookFormat(nil, stdout, stderr, true, "", false)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			promptHookCity(t)
+			t.Setenv("GC_MANAGED_SESSION_HOOK", "1")
+			t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+			t.Setenv("GC_PROVIDER_SESSION_ID", "conversation-1")
+			before := cityConfigReads.Load()
+			var stdout, stderr bytes.Buffer
+			if code := hook(&stdout, &stderr); code != 0 {
+				t.Fatalf("exit %d; stderr=%s", code, stderr.String())
+			}
+			if reads := cityConfigReads.Load() - before; reads != 1 {
+				t.Errorf("the hook read the city's config %d times, want once", reads)
+			}
+		})
+	}
+}
+
+// What a hook keeps of the config is a good read of the same city, taken after
+// the built-in packs were refreshed if the caller asks for that, and each caller
+// can fill in its own copy.
+func TestReadCityConfigSharesOnlyWithinAHook(t *testing.T) {
+	clearGCEnv(t)
+	path := filepath.Join(t.TempDir(), "city.toml")
+	reads := func(want int64, what string, refresh func() error) *config.City {
+		t.Helper()
+		before := cityConfigReads.Load()
+		cfg, _, err := readCityConfig(fsys.OSFS{}, path, skipRevisionSnapshot, refresh)
+		if (err != nil) != (cfg == nil) {
+			t.Fatalf("%s: config %v, error %v", what, cfg, err)
+		}
+		if got := cityConfigReads.Load() - before; got != want {
+			t.Errorf("%s: %d reads, want %d", what, got, want)
+		}
+		return cfg
+	}
+	fresh := func() error { return nil }
+	end := beginPromptHook()
+	if reads(1, "a city without a config", nil) != nil {
+		t.Fatal("read a config that is not there")
+	}
+	if err := os.WriteFile(path, []byte("[workspace]\nname = \"demo\"\n\n[[rigs]]\nname = \"r\"\npath = \"rigs/r\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first := reads(1, "after a failed read", nil)
+	if first == nil || len(first.Rigs) != 1 {
+		t.Fatalf("config = %+v, want one rig", first)
+	}
+	first.ResolvedWorkspaceName, first.Rigs[0].Path = "changed", "changed"
+	if second := reads(0, "again", nil); second.ResolvedWorkspaceName == "changed" || second.Rigs[0].Path == "changed" {
+		t.Errorf("one caller's changes reached another: %q, %q", second.ResolvedWorkspaceName, second.Rigs[0].Path)
+	}
+	reads(1, "the first refreshed read", fresh)
+	reads(0, "a second refreshed read", fresh)
+	reads(0, "a plain read after it", nil)
+	end()
+	reads(1, "outside a hook", nil)
+	reads(1, "outside a hook again", nil)
+}
+
+// GC_CITY can name the city through a link or end in a slash.
+func TestAHookReadsItsSessionOnceUnderEveryNameOfTheCity(t *testing.T) {
+	cityPath, calls := promptHookCity(t)
+	link := filepath.Join(t.TempDir(), "city")
+	if err := os.Symlink(cityPath, link); err != nil {
+		t.Skip(err)
+	}
+	defer beginPromptHook()()
+	for _, name := range []string{cityPath, link, cityPath + "/"} {
+		if _, err := readOwnSeat(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requireHookCalls(t, calls(), 1)
 }
 
 // closeAllStore calls onCloseAll before each batch close.
@@ -307,6 +407,7 @@ func TestOnlyAPlainDrainRepairsDeadNudges(t *testing.T) {
 			dead.BeadID = id
 			if err := nudgequeue.WithState(target.cityPath, func(state *nudgequeue.State) error {
 				state.Dead = append(state.Dead, dead)
+				state.Pending = append(state.Pending, queuedNudge{ID: "nudge-own", Agent: target.agentKey(), SessionID: target.sessionID, Source: "session", Message: "hello", CreatedAt: time.Now()})
 				return nil
 			}); err != nil {
 				t.Fatal(err)

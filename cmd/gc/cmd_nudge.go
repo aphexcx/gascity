@@ -29,6 +29,7 @@ import (
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -818,6 +819,9 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		_ = recordQueuedNudgeFailureWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now())
 	}
 	candidates := items
+	if inject {
+		deliveryMailProvider = readNudgeMailAhead(deliveryMailProvider, candidates)
+	}
 	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
 	if err != nil {
 		// Release the claims so the next drain or poller pass retries
@@ -912,16 +916,17 @@ func resolveDrainTarget(identifier string, own bool, stderr io.Writer) (nudgeTar
 	if err != nil {
 		return nudgeTarget{}, err
 	}
+	// Before the session's record, so that both use one read of the config.
+	cfg, err := loadCityConfig(cityPath, stderr)
+	if err != nil {
+		return nudgeTarget{}, err
+	}
 	seat, ok, err := readLiveOwnSeat(cityPath)
 	if err != nil {
 		return nudgeTarget{}, err
 	}
 	if !ok {
 		return resolveNudgeTarget(identifier, stderr)
-	}
-	cfg, err := loadCityConfig(cityPath, stderr)
-	if err != nil {
-		return nudgeTarget{}, err
 	}
 	return resolveNudgeTargetFromSessionInfo(cityPath, cfg, seat.info), nil
 }
@@ -2801,6 +2806,42 @@ func blockedQueuedWaitNudgeReason(sessFront *session.Store, item queuedNudge) (s
 // archived message, since it's neither read nor unread. A message that has
 // been read since the nudge was queued is withdrawn as "mail-already-read",
 // which is #5321's primary target case.
+// mailReadAhead answers Get from the messages it holds and asks its provider for
+// the others.
+type mailReadAhead struct {
+	mail.Provider
+	read map[string]mail.Message
+}
+
+func (m mailReadAhead) Get(id string) (mail.Message, error) {
+	if msg, ok := m.read[id]; ok {
+		return msg, nil
+	}
+	return m.Provider.Get(id)
+}
+
+// readNudgeMailAhead reads the messages that items announce in one store call.
+// Read one by one, those of twenty mail nudges outlast a hook, which is then
+// stopped before it has settled any of them. If the read fails, each message is
+// asked for on its own and reports its own error.
+func readNudgeMailAhead(mp mail.Provider, items []queuedNudge) mail.Provider {
+	provider, ok := mp.(*beadmail.Provider)
+	if !ok {
+		return mp
+	}
+	var ids []string
+	for _, item := range items {
+		if item.Source == "mail" && item.Reference != nil && item.Reference.Kind == "mail" && item.Reference.ID != "" {
+			ids = append(ids, item.Reference.ID)
+		}
+	}
+	read, err := provider.GetMany(ids)
+	if err != nil {
+		return mp
+	}
+	return mailReadAhead{Provider: mp, read: read}
+}
+
 func blockedQueuedMailNudgeReason(mp mail.Provider, item queuedNudge) (string, bool, error) {
 	if mp == nil || item.Reference == nil || item.Reference.Kind != "mail" || item.Reference.ID == "" {
 		return "", false, nil
