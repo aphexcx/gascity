@@ -751,9 +751,9 @@ type RouteMail struct {
 
 // OpenRoutes reads the open mail addressed to exactly these routes. It is for a
 // caller that holds the recipient's own session record and so knows every
-// route (session.RecipientRoutesFromInfo): no session is looked up, and each
-// route is asked of the store by assignee, so other recipients' mail is not
-// read at all.
+// route (session.RecipientRoutesFromInfo): no session is looked up, and up to
+// maxRouteReads routes are each asked of the store by assignee, so that other
+// recipients' mail is not fetched.
 func (p *Provider) OpenRoutes(routes []string) (*RouteMail, error) {
 	routes = appendRecipientRoutes(nil, routes)
 	if len(routes) == 0 {

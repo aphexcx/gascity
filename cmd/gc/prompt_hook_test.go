@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/session"
@@ -78,7 +80,7 @@ func requireHookCalls(t *testing.T, calls []string, most int) {
 	}
 	own := 0
 	for _, call := range calls {
-		if strings.Contains(call, "gcs-1") && !strings.Contains(call, "assignee") {
+		if strings.Contains(call, "gcs-1") && !strings.Contains(call, "assignee") && !strings.HasPrefix(call, "update ") {
 			own++
 		}
 		for _, lookup := range []string{"gc:session", "type=session", "context", "version", "nudge:"} {
@@ -125,6 +127,35 @@ func TestPromptHooksReadTheirOwnSessionOnceByID(t *testing.T) {
 			state, err := nudgequeue.LoadState(cityPath)
 			if err != nil || len(state.Dead) != 1 {
 				t.Errorf("dead nudges = %d (%v), want the other session's left as it was", len(state.Dead), err)
+			}
+		})
+		t.Run("nudge drain with a backlog "+format, func(t *testing.T) {
+			cityPath, calls := promptHookCity(t)
+			if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+				for i := range 17 {
+					state.Pending = append(state.Pending, nudgequeue.Item{
+						ID: fmt.Sprintf("nudge-%d", i), BeadID: fmt.Sprintf("gcn-%d", i), Agent: "worker", SessionID: "gcs-1", Source: "session",
+						Message: fmt.Sprintf("reminder %d.", i), CreatedAt: time.Now().Add(-time.Hour), ExpiresAt: time.Now().Add(time.Hour),
+					})
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			if code := cmdNudgeDrainWithFormat(nil, true, format, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit %d; stderr=%s", code, stderr.String())
+			}
+			for i := range 17 {
+				if !strings.Contains(stdout.String(), fmt.Sprintf("reminder %d.", i)) {
+					t.Errorf("reminder %d is not in the output", i)
+				}
+			}
+			// One update and one close for all the nudges, and the delivery
+			// time on the session.
+			requireHookCalls(t, calls(), 6)
+			if state, err := nudgequeue.LoadState(cityPath); err != nil || len(state.Pending)+len(state.InFlight) != 0 {
+				t.Errorf("%d nudges pending and %d claimed after the drain (%v), want none", len(state.Pending), len(state.InFlight), err)
 			}
 		})
 		t.Run("prime "+format, func(t *testing.T) {
@@ -176,6 +207,122 @@ func TestPromptHooksResolveTheAliasWhenTheIDNamesNoOpenSession(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			if code := cmdNudgeDrainWithFormat(nil, true, "", &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "wake up") {
 				t.Fatalf("exit %d, stdout=%q stderr=%q, want the alias's nudge", code, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+// closeAllStore calls onCloseAll before each batch close.
+type closeAllStore struct {
+	*beads.MemStore
+	onCloseAll func()
+}
+
+func (s closeAllStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	s.onCloseAll()
+	return s.MemStore.CloseAll(ids, metadata)
+}
+
+// While a hook closes the nudges it has shown, others can use the queue, and the
+// nudges stay claimed until they are closed.
+func TestSettleHookNudgesDoesItsStoreWorkOutsideTheQueueLock(t *testing.T) {
+	clearGCEnv(t)
+	cityPath := t.TempDir()
+	settling := 0
+	store := closeAllStore{MemStore: beads.NewMemStore(), onCloseAll: func() {
+		settling++
+		if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+			if len(state.InFlight) != 2 {
+				t.Errorf("%d nudges are claimed while they are being closed, want both", len(state.InFlight))
+			}
+			return nil
+		}); err != nil {
+			t.Errorf("the queue cannot be used while the nudges are being closed: %v", err)
+		}
+	}}
+	var items []queuedNudge
+	for _, id := range []string{"nudge-a", "nudge-b"} {
+		b, err := store.Create(beads.Bead{Title: id, Type: "task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, queuedNudge{ID: id, BeadID: b.ID, Agent: "worker", LeaseUntil: time.Now().Add(time.Minute)})
+	}
+	if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+		state.InFlight = append(state.InFlight, items...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := settleHookNudges(cityPath, beads.NudgesStore{Store: store}, items, "accepted_for_injection", "", "hook-transport-accepted", "gcs-1"); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := nudgequeue.LoadState(cityPath); err != nil || len(state.InFlight) != 0 || settling != 1 {
+		t.Errorf("%d nudges claimed after %d batches (%v), want none after one", len(state.InFlight), settling, err)
+	}
+}
+
+// A drain with nothing to hand over does not wait for whoever holds the queue.
+// One with a nudge, pending or left behind by a stopped drain, does take it.
+func TestDrainWithNothingQueuedDoesNotWaitForTheQueueLock(t *testing.T) {
+	clearGCEnv(t)
+	now := time.Now()
+	target := nudgeTarget{cityPath: t.TempDir(), agent: config.Agent{Name: "worker"}, sessionID: "gcs-1"}
+	mine := queuedNudge{ID: "nudge-mine", Agent: "worker", SessionID: "gcs-1", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	others := queuedNudge{ID: "nudge-others", Agent: "other", SessionID: "gcs-2", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	claimed := mine
+	claimed.LeaseUntil = now.Add(time.Minute)
+	if err := nudgequeue.WithState(target.cityPath, func(state *nudgequeue.State) error {
+		state.Pending, state.InFlight = []queuedNudge{others}, []queuedNudge{claimed}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := nudgequeue.WithState(target.cityPath, func(*nudgequeue.State) error {
+		items, err := claimHookNudgesForTarget(target.cityPath, target, now)
+		if err != nil || len(items) != 0 {
+			t.Errorf("a drain while the queue is held got %d nudges, %v; want none and no error", len(items), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	items, err := claimHookNudgesForTarget(target.cityPath, target, now.Add(2*time.Minute))
+	if err != nil || len(items) != 1 || items[0].ID != mine.ID {
+		t.Fatalf("after the lease ran out the drain got %v, %v; want the nudge left behind", items, err)
+	}
+}
+
+// The record of another session's dead nudge is closed by a drain someone runs,
+// and left to others by one a prompt waits for.
+func TestOnlyAPlainDrainRepairsDeadNudges(t *testing.T) {
+	for _, inject := range []bool{false, true} {
+		t.Run(map[bool]string{false: "plain", true: "hook"}[inject], func(t *testing.T) {
+			store, target := textDrainSession(t)
+			dead := queuedNudge{ID: "nudge-dead", Agent: "other", SessionID: "gone", Source: "session", Message: "too late", LastError: "expired", DeadAt: time.Now().Add(-time.Hour)}
+			id, _, err := nudgeFrontDoor(beads.NudgesStore{Store: store}).Save(dead)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dead.BeadID = id
+			if err := nudgequeue.WithState(target.cityPath, func(state *nudgequeue.State) error {
+				state.Dead = append(state.Dead, dead)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			cmdNudgeDrainWithFormat([]string{target.sessionID}, inject, "", &stdout, &stderr)
+			reopened, err := openCityStoreAt(target.cityPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := reopened.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if closed := b.Status == "closed"; closed == inject {
+				t.Errorf("the dead nudge's record is %s after the drain (stderr %q)", b.Status, stderr.String())
 			}
 		})
 	}

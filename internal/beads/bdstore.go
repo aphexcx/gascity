@@ -3245,8 +3245,8 @@ func (s *BdStore) listWispsTier(query ListQuery) ([]Bead, error) {
 }
 
 // listEphemeral reads only ephemeral rows using `bd query "ephemeral=true AND
-// <filters>"`. The installed bd list surface does not expose ephemeral rows, so
-// TierWisps and TierBoth must union this path with bd list results.
+// <filters>"`. TierWisps and TierBoth union this path with bd list results; a
+// caller that sets ListQuery.BDListOnly takes both planes from bd list.
 func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	clauses := []string{"ephemeral=true"}

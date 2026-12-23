@@ -5854,10 +5854,10 @@ func TestBdStoreListByIDsFailsClosedOnWispReadError(t *testing.T) {
 	}
 }
 
-// TestBdStoreListBDListOnlyReadsBothPlanesInOneProcess pins that a caller which
-// counts processes gets both planes from one bd list, for one assignee and for
+// TestBdStoreListBDListOnlyRunsNoBDQuery pins that a caller which counts
+// processes gets a both-planes read as one bd list, for one assignee and for
 // several, and that everyone else still gets the merged pair.
-func TestBdStoreListBDListOnlyReadsBothPlanesInOneProcess(t *testing.T) {
+func TestBdStoreListBDListOnlyRunsNoBDQuery(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		query beads.ListQuery
