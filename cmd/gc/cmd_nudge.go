@@ -2766,24 +2766,16 @@ func blockedQueuedWaitNudgeReason(sessFront *session.Store, item queuedNudge) (s
 	}
 }
 
-// blockedQueuedMailNudgeReason re-reads the mail message a queued mail nudge
-// announces. A message that has vanished (e.g. archived — gastownhall/gascity#4422
-// deletes the underlying bead) is withdrawn as "mail-missing" rather than
-// treated as an error, mirroring the wait path's not-found handling: the
-// obvious predicate "is this still unread" would otherwise never fire for an
-// archived message, since it's neither read nor unread. A message that has
-// been read since the nudge was queued is withdrawn as "mail-already-read",
-// which is #5321's primary target case.
-// mailReadAhead answers Get from the messages it holds and asks its provider for
-// the others.
+// mailReadAhead answers Get from the results it holds and asks its provider for
+// the other ids.
 type mailReadAhead struct {
 	mail.Provider
-	read map[string]mail.Message
+	read map[string]beadmail.GetResult
 }
 
 func (m mailReadAhead) Get(id string) (mail.Message, error) {
-	if msg, ok := m.read[id]; ok {
-		return msg, nil
+	if result, ok := m.read[id]; ok {
+		return result.Message, result.Err
 	}
 	return m.Provider.Get(id)
 }
@@ -2810,6 +2802,14 @@ func readNudgeMailAhead(mp mail.Provider, items []queuedNudge) mail.Provider {
 	return mailReadAhead{Provider: mp, read: read}
 }
 
+// blockedQueuedMailNudgeReason re-reads the mail message a queued mail nudge
+// announces. A message that has vanished (e.g. archived — gastownhall/gascity#4422
+// deletes the underlying bead) is withdrawn as "mail-missing" rather than
+// treated as an error, mirroring the wait path's not-found handling: the
+// obvious predicate "is this still unread" would otherwise never fire for an
+// archived message, since it's neither read nor unread. A message that has
+// been read since the nudge was queued is withdrawn as "mail-already-read",
+// which is #5321's primary target case.
 func blockedQueuedMailNudgeReason(mp mail.Provider, item queuedNudge) (string, bool, error) {
 	if mp == nil || item.Reference == nil || item.Reference.Kind != "mail" || item.Reference.ID == "" {
 		return "", false, nil
