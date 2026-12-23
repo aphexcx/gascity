@@ -364,8 +364,29 @@ func bdTelemetryAgentID(env map[string]string) string {
 	return ""
 }
 
+func stripLeadingBDGlobalFlags(args []string) []string {
+	for len(args) > 0 {
+		switch args[0] {
+		case "--readonly":
+			args = args[1:]
+		case "--dolt-auto-commit":
+			if len(args) < 2 {
+				return nil
+			}
+			args = args[2:]
+		default:
+			return args
+		}
+	}
+	return args
+}
+
 func bdCommandTimeoutFor(name string, args []string) time.Duration {
 	if name != "bd" || len(args) == 0 {
+		return bdCommandTimeout
+	}
+	args = stripLeadingBDGlobalFlags(args)
+	if len(args) == 0 {
 		return bdCommandTimeout
 	}
 	if len(args) >= 2 && args[0] == "create" && args[1] == "--graph" {
@@ -1501,7 +1522,7 @@ func (s *BdStore) Get(id string) (Bead, error) {
 	// single recover-and-retry per call; the wrapper's outer attempts give the
 	// rebind enough total time to complete under CI load, matching every other
 	// BdStore read/write path (ga-gellq1).
-	out, err := s.runBDTransientRead("show", "--json", id)
+	out, err := s.runBDTransientRead(s.readOnlyArgs("show", "--json", id)...)
 	if err != nil {
 		// Only a bead-level miss may become ErrNotFound. Callers treat
 		// ErrNotFound as "confirmed absent" (the process-table orphan sweep
@@ -2700,6 +2721,39 @@ func (s *BdStore) persistsProxiedServerMode() (bool, error) {
 	return contract.IsProxiedDoltMode(backend, mode), nil
 }
 
+// supportsStrictReadOnly reports whether this scope's persisted
+// .beads/metadata.json exists, parses as JSON, and selects a topology that
+// accepts bd's strict --readonly flag (anything other than Dolt's
+// proxied-server mode, which rejects --readonly with proxy.readonly.unsupported).
+// Missing or unreadable metadata returns false so reads fall back to the
+// default unflagged invocation instead of guessing topology.
+func (s *BdStore) supportsStrictReadOnly() bool {
+	if s.dir == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, ".beads", "metadata.json"))
+	if err != nil {
+		return false
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return false
+	}
+	backend, _ := meta["backend"].(string)
+	mode, _ := meta["dolt_mode"].(string)
+	return !contract.IsProxiedDoltMode(backend, mode)
+}
+
+func (s *BdStore) readOnlyArgs(args ...string) []string {
+	if !s.supportsStrictReadOnly() {
+		return args
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, "--readonly")
+	out = append(out, args...)
+	return out
+}
+
 // CloseAll closes multiple beads in batch and sets metadata on each.
 // Idempotent: closing an already-closed bead returns nil.
 //
@@ -3271,7 +3325,7 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	// transient-read path (as listViaBDList already does) so BOTH subprocesses
 	// inside listWispsTier are bounded — a bare s.runner call here would be the
 	// one unretried read on the hot tier-merge path.
-	out, err := s.runBDTransientRead(args...)
+	out, err := s.runBDTransientRead(s.readOnlyArgs(args...)...)
 	if err != nil {
 		if isBdQueryUnsupported(err) {
 			return nil, nil
@@ -3374,7 +3428,7 @@ func (s *BdStore) GetEphemeral(id string) (Bead, error) {
 
 func (s *BdStore) runEphemeralByIDQuery(id string) ([]byte, error) {
 	clause := "ephemeral=true AND id=" + id
-	out, err := s.runBDTransientRead("query", "--json", clause, "--all", "--limit", "1")
+	out, err := s.runBDTransientRead(s.readOnlyArgs("query", "--json", clause, "--all", "--limit", "1")...)
 	if err != nil {
 		return nil, fmt.Errorf("bd query (wisp by id): %w", err)
 	}

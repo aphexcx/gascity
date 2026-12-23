@@ -56,6 +56,7 @@ type fakeBdLedger struct {
 
 func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 	f.calls = append(f.calls, append([]string{name}, args...))
+	args = stripLeadingBDGlobalFlags(args)
 	joined := strings.Join(args, " ")
 	switch {
 	case joined == "version":
