@@ -300,3 +300,33 @@ func has(ids []string, want string) bool {
 	}
 	return false
 }
+
+// TestGetByExactIDAnswersAsGet holds the exact-id list to Get's record and to
+// Get's two kinds of absence.
+func TestGetByExactIDAnswersAsGet(t *testing.T) {
+	mem := beads.NewMemStore()
+	seat, err := mem.Create(beads.Bead{Title: "seat", Type: BeadType, Labels: []string{LabelSession}, Metadata: map[string]string{"alias": "seat", "session_name": "seat-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := mem.Create(beads.Bead{Title: "task", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(beads.SessionStore{Store: mem})
+	for _, id := range []string{seat.ID, task.ID, "gc-none"} {
+		want, wantErr := store.Get(id)
+		got, gotErr := store.GetByExactID(id)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("GetByExactID(%s) = %+v, want %+v", id, got, want)
+		}
+		for _, kind := range []error{ErrSessionNotFound, beads.ErrNotFound} {
+			if errors.Is(gotErr, kind) != errors.Is(wantErr, kind) || (gotErr == nil) != (wantErr == nil) {
+				t.Errorf("GetByExactID(%s) error = %v, want one like %v", id, gotErr, wantErr)
+			}
+		}
+	}
+	if _, err := NewStore(beads.SessionStore{}).GetByExactID(seat.ID); !errors.Is(err, beads.ErrNotFound) {
+		t.Errorf("without a store: %v, want not found", err)
+	}
+}

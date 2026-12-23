@@ -5853,3 +5853,41 @@ func TestBdStoreListByIDsFailsClosedOnWispReadError(t *testing.T) {
 		t.Fatalf("List = %+v, nil error; want the failed wisp read reported", got)
 	}
 }
+
+// TestBdStoreListBDListOnlyReadsBothPlanesInOneProcess pins that a caller which
+// counts processes gets both planes from one bd list, for one assignee and for
+// several, and that everyone else still gets the merged pair.
+func TestBdStoreListBDListOnlyReadsBothPlanesInOneProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query beads.ListQuery
+		want  []string
+	}{
+		{"one assignee", beads.ListQuery{Type: "message", Status: "open", Assignee: "rig/a", TierMode: beads.TierBoth, BDListOnly: true}, []string{"list --json --assignee=rig/a"}},
+		{"several assignees", beads.ListQuery{Status: "in_progress", Assignees: []string{"rig/a", "b"}, TierMode: beads.TierBoth, BDListOnly: true}, []string{"list --json --status=in_progress"}},
+		{"without the option", beads.ListQuery{Status: "in_progress", Assignee: "b", TierMode: beads.TierBoth}, []string{"list --json --assignee=b", "query --json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				calls = append(calls, strings.Join(args, " "))
+				return []byte("[{\"id\":\"gc-1\",\"title\":\"mine\",\"status\":\"" + tc.query.Status + "\",\"issue_type\":\"message\",\"assignee\":\"rig/a\"},{\"id\":\"gc-2\",\"title\":\"theirs\",\"status\":\"" + tc.query.Status + "\",\"issue_type\":\"message\",\"assignee\":\"c\"}]"), nil
+			})
+			rows, err := store.List(tc.query)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if tc.query.BDListOnly && (len(rows) != 1 || rows[0].ID != "gc-1") {
+				t.Errorf("rows = %+v, want the one row of an assignee asked for", rows)
+			}
+			if len(calls) != len(tc.want) {
+				t.Fatalf("calls = %q, want %d", calls, len(tc.want))
+			}
+			for i, want := range tc.want {
+				if !strings.HasPrefix(calls[i], want) {
+					t.Errorf("call %d = %q, want %q", i, calls[i], want)
+				}
+			}
+		})
+	}
+}

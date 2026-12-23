@@ -739,6 +739,102 @@ func (p *Provider) CheckRecipients(recipients []string) ([]mail.Message, error) 
 	return p.filterMessagesForRecipients(recipients, false)
 }
 
+// maxRouteReads is how many routes OpenRoutes reads one by one. A seat has up to
+// three (its id, alias and session name); one with a longer alias history is
+// read by a single unfiltered list.
+const maxRouteReads = 3
+
+// RouteMail is the open mail of a fixed set of recipient routes, read once.
+type RouteMail struct {
+	open []beads.Bead
+}
+
+// OpenRoutes reads the open mail addressed to exactly these routes. It is for a
+// caller that holds the recipient's own session record and so knows every
+// route (session.RecipientRoutesFromInfo): no session is looked up, and each
+// route is asked of the store by assignee, so other recipients' mail is not
+// read at all.
+func (p *Provider) OpenRoutes(routes []string) (*RouteMail, error) {
+	routes = appendRecipientRoutes(nil, routes)
+	if len(routes) == 0 {
+		return &RouteMail{}, nil
+	}
+	query := beads.ListQuery{Type: messageBeadType, Status: "open", TierMode: beads.TierBoth, Live: true, BDListOnly: true}
+	queries := make([]beads.ListQuery, 0, len(routes))
+	if len(routes) > maxRouteReads {
+		query.Assignees = routes
+		queries = append(queries, query)
+	} else {
+		for _, route := range routes {
+			query.Assignee = route
+			queries = append(queries, query)
+		}
+	}
+
+	results := make([][]beads.Bead, len(queries))
+	errs := make([]error, len(queries))
+	var reads sync.WaitGroup
+	for i, q := range queries {
+		reads.Go(func() { results[i], errs[i] = p.store.List(q) })
+	}
+	reads.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, fmt.Errorf("beadmail: listing beads: %w", err)
+	}
+
+	mailbox := &RouteMail{}
+	seen := make(map[string]bool)
+	for _, rows := range results {
+		for _, b := range rows {
+			if b.Status == "open" && matchesRecipientRoute(routes, b.Assignee) && !seen[b.ID] {
+				seen[b.ID] = true
+				mailbox.open = append(mailbox.open, b)
+			}
+		}
+	}
+	sort.SliceStable(mailbox.open, func(i, j int) bool {
+		a, b := mailbox.open[i], mailbox.open[j]
+		if a.CreatedAt.Equal(b.CreatedAt) {
+			return a.ID < b.ID
+		}
+		return a.CreatedAt.Before(b.CreatedAt)
+	})
+	return mailbox, nil
+}
+
+// For returns the part of the mail that is addressed to routes.
+func (m *RouteMail) For(routes []string) *RouteMail {
+	part := &RouteMail{}
+	for _, b := range m.open {
+		if matchesRecipientRoute(routes, b.Assignee) {
+			part.open = append(part.open, b)
+		}
+	}
+	return part
+}
+
+// Unread returns the mail Check returns, oldest first.
+func (m *RouteMail) Unread() []mail.Message {
+	return m.messages(func(b beads.Bead) bool { return !hasLabel(b.Labels, "read") })
+}
+
+// AutoHandoffs returns the mail CheckAutoHandoffs returns, oldest first.
+func (m *RouteMail) AutoHandoffs() []mail.Message { return m.messages(isUnreadAutoHandoff) }
+
+func (m *RouteMail) messages(keep func(beads.Bead) bool) []mail.Message {
+	var out []mail.Message
+	for _, b := range m.open {
+		if keep(b) {
+			out = append(out, beadToMessage(b))
+		}
+	}
+	return out
+}
+
+func isUnreadAutoHandoff(b beads.Bead) bool {
+	return !hasLabel(b.Labels, "read") && hasLabel(b.Labels, mail.AutoHandoffLabel) && hasLabel(b.Labels, mail.ArchiveAfterInjectLabel)
+}
+
 // CheckAutoHandoffs returns unread continuation mail carrying both labels that
 // opt it into automatic SessionStart delivery. It deliberately excludes normal
 // mail so a recycle does not duplicate the UserPromptSubmit inbox injection.
@@ -750,11 +846,7 @@ func (p *Provider) CheckAutoHandoffs(recipients []string) ([]mail.Message, error
 	}
 	var messages []mail.Message
 	for _, b := range candidates {
-		if b.Status != "open" ||
-			(len(routes) > 0 && !matchesRecipientRoute(routes, b.Assignee)) ||
-			hasLabel(b.Labels, "read") ||
-			!hasLabel(b.Labels, mail.AutoHandoffLabel) ||
-			!hasLabel(b.Labels, mail.ArchiveAfterInjectLabel) {
+		if b.Status != "open" || (len(routes) > 0 && !matchesRecipientRoute(routes, b.Assignee)) || !isUnreadAutoHandoff(b) {
 			continue
 		}
 		messages = append(messages, beadToMessage(b))
@@ -1290,10 +1382,14 @@ func recipientRoutesByHistoricalAlias(sessions []session.Info, recipient string,
 func (p *Provider) recipientRoutesForAll(recipients []string) []string {
 	var routes []string
 	for _, recipient := range recipients {
-		recipientRoutes := p.recipientRoutes(recipient)
-		for _, route := range recipientRoutes {
-			routes = appendRecipientRoute(routes, route)
-		}
+		routes = appendRecipientRoutes(routes, p.recipientRoutes(recipient))
+	}
+	return routes
+}
+
+func appendRecipientRoutes(routes, more []string) []string {
+	for _, route := range more {
+		routes = appendRecipientRoute(routes, route)
 	}
 	return routes
 }

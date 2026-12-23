@@ -1,0 +1,346 @@
+package main
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
+	"github.com/gastownhall/gascity/internal/session"
+)
+
+// promptHookFakeBD answers the reads of a city with one session, gcs-1 (alias
+// worker), and one unread message to worker, and logs every call.
+const promptHookFakeBD = `#!/bin/sh
+printf '%s\n' "$*" >> "$PROMPT_HOOK_BD_LOG"
+session='[{"id":"gcs-1","title":"worker","status":"open","issue_type":"session","labels":["gc:session"],"created_at":"2026-01-02T03:04:05Z","metadata":{"alias":"worker","session_name":"worker-gcs-1","agent_name":"worker","template":"worker","state":"active","provider":"claude","continuation_epoch":"3","session_key":"key-1"}}]'
+mail='[{"id":"gcm-1","title":"the subject","description":"the body","status":"open","issue_type":"message","assignee":"worker","labels":[],"created_at":"2026-01-02T03:04:05Z","ephemeral":true}]'
+case "$*" in
+  version*) echo 'bd version 1.3.1 (fake)' ;;
+  context*) echo '{}' ;;
+  *type=message*--assignee=worker\ * | *--assignee=worker\ *type=message*) echo "$mail" ;;
+  *type=message*--assignee=* | *--assignee=*type=message*) echo '[]' ;;
+  *type=message*) echo "$mail" ;;
+  'show --json gcs-1' | *id=gcs-1* | *'--id gcs-1'* | *gc:session* | *type=session*) echo "$session" ;;
+  show*) echo 'Error: no issue found matching that' >&2; exit 1 ;;
+  *type=wisp*) echo 'Error: invalid issue type "wisp"' >&2; exit 1 ;;
+  *) echo '[]' ;;
+esac
+`
+
+// promptHookCity is a bd-backed city whose bd is the fake, seen from inside
+// the session gcs-1. It returns the calls the fake has logged.
+func promptHookCity(t *testing.T) (cityPath string, calls func() []string) {
+	t.Helper()
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	log := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("PROMPT_HOOK_BD_LOG", log)
+	fakeBdCityTestSetup(t, "[workspace]\nname = \"demo\"\n\n[[agent]]\nname = \"worker\"\nprovider = \"claude\"\n\n[providers.claude]\ncommand = \"claude\"\n", promptHookFakeBD)
+	cityPath = os.Getenv("GC_CITY_PATH")
+	metadata := []byte("{\"database\":\"dolt\",\"backend\":\"dolt\",\"dolt_mode\":\"server\",\"dolt_database\":\"demo\"}")
+	if err := os.WriteFile(filepath.Join(cityPath, ".beads", "metadata.json"), metadata, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_CITY", cityPath)
+	t.Setenv("GC_SESSION_ID", "gcs-1")
+	t.Setenv("GC_SESSION_NAME", "worker-gcs-1")
+	t.Setenv("GC_ALIAS", "worker")
+	t.Setenv("GC_AGENT", "worker")
+	t.Setenv("GC_TEMPLATE", "worker")
+	t.Setenv("GC_CONTINUATION_EPOCH", "3")
+	prev := startNudgePoller
+	startNudgePoller = func(string, string, string) error { return nil }
+	t.Cleanup(func() { startNudgePoller = prev })
+	return cityPath, func() []string {
+		data, err := os.ReadFile(log)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return strings.Split(strings.TrimSpace(string(data)), "\n")
+	}
+}
+
+// requireHookCalls holds a hook to what it may ask of the store: at most max bd
+// processes, its own session once and only by id, and nothing about bd itself.
+func requireHookCalls(t *testing.T, calls []string, most int) {
+	t.Helper()
+	all := strings.Join(calls, "\n")
+	if len(calls) > most {
+		t.Errorf("the hook ran %d bd processes, want at most %d:\n%s", len(calls), most, all)
+	}
+	own := 0
+	for _, call := range calls {
+		if strings.Contains(call, "gcs-1") && !strings.Contains(call, "assignee") {
+			own++
+		}
+		for _, lookup := range []string{"gc:session", "type=session", "context", "version", "nudge:"} {
+			if strings.Contains(call, lookup) {
+				t.Errorf("the hook asked bd %s", call)
+			}
+		}
+	}
+	if own != 1 {
+		t.Errorf("the hook read its own session %d times, want once:\n%s", own, all)
+	}
+}
+
+func TestPromptHooksReadTheirOwnSessionOnceByID(t *testing.T) {
+	for _, format := range []string{"", "antigravity"} {
+		t.Run("mail check "+format, func(t *testing.T) {
+			_, calls := promptHookCity(t)
+			var stdout, stderr bytes.Buffer
+			if code := cmdMailCheckWithFormat(nil, true, format, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit %d; stderr=%s", code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "the subject") {
+				t.Errorf("the unread message is not in the output: %q (stderr %q)", stdout.String(), stderr.String())
+			}
+			requireHookCalls(t, calls(), 4)
+		})
+		t.Run("nudge drain "+format, func(t *testing.T) {
+			cityPath, calls := promptHookCity(t)
+			// Another session's dead nudge, whose record cannot be closed.
+			if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+				state.Dead = append(state.Dead, nudgequeue.Item{ID: "nudge-stuck", BeadID: "gcn-1", Agent: "other", DeadAt: time.Now().Add(-time.Hour)})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			if code := cmdNudgeDrainWithFormat(nil, true, format, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit %d; stderr=%s", code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "Current time") {
+				t.Errorf("no clock line in %q", stdout.String())
+			}
+			requireHookCalls(t, calls(), 4)
+			state, err := nudgequeue.LoadState(cityPath)
+			if err != nil || len(state.Dead) != 1 {
+				t.Errorf("dead nudges = %d (%v), want the other session's left as it was", len(state.Dead), err)
+			}
+		})
+		t.Run("prime "+format, func(t *testing.T) {
+			_, calls := promptHookCity(t)
+			t.Setenv("GC_MANAGED_SESSION_HOOK", "1")
+			t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+			t.Setenv("GC_PROVIDER_SESSION_ID", "conversation-1")
+			var stdout, stderr bytes.Buffer
+			if code := doPrimeWithHookFormat(nil, &stdout, &stderr, true, format, false); code != 0 {
+				t.Fatalf("exit %d; stderr=%s", code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "the subject") {
+				t.Errorf("the unread message is not in the output: %q (stderr %q)", stdout.String(), stderr.String())
+			}
+			requireHookCalls(t, calls(), 6)
+		})
+	}
+}
+
+// An id the store does not know, or one whose session is closed, says nothing
+// about the seat, so the hook resolves its alias as before.
+func TestPromptHooksResolveTheAliasWhenTheIDNamesNoOpenSession(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unknown id", true: "closed session"}[closed], func(t *testing.T) {
+			store, target := textDrainSession(t)
+			if err := store.SetMetadata(target.sessionID, "alias", "seat"); err != nil {
+				t.Fatal(err)
+			}
+			id := "gc-no-such-session"
+			if closed {
+				old, err := store.Create(beads.Bead{
+					Title: "the seat's former session", Type: session.BeadType, Labels: []string{session.LabelSession},
+					Metadata: map[string]string{"session_name": "former", "state": string(session.StateArchived)},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Close(old.ID); err != nil {
+					t.Fatal(err)
+				}
+				id = old.ID
+			}
+			t.Setenv("GC_SESSION_ID", id)
+			t.Setenv("GC_ALIAS", "seat")
+			item := newQueuedNudgeWithOptions("seat", "wake up", "session", time.Now().Add(-time.Minute), queuedNudgeOptions{})
+			if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			if code := cmdNudgeDrainWithFormat(nil, true, "", &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "wake up") {
+				t.Fatalf("exit %d, stdout=%q stderr=%q, want the alias's nudge", code, stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+// atOutputEnd is a hook's stdout that calls check when the end text arrives.
+type atOutputEnd struct {
+	printed bytes.Buffer
+	end     string
+	check   func(printed string)
+	saw     int
+}
+
+func (w *atOutputEnd) Write(p []byte) (int, error) {
+	if string(p) == w.end {
+		w.saw++
+		w.check(w.printed.String())
+	}
+	return w.printed.Write(p)
+}
+
+var _ io.Writer = (*atOutputEnd)(nil)
+
+// A hook that is stopped after it has recorded a delivery must have shown it.
+// gc hook run shows what precedes the end text even then, so nothing may be
+// recorded before the end text is printed.
+func TestNudgeDrainRecordsTheDeliveryOnlyAfterItsOutputIsComplete(t *testing.T) {
+	_, target := textDrainSession(t)
+	t.Setenv("GC_SESSION_ID", target.sessionID)
+	t.Setenv(hookOutputEndEnv, "\n<end>\n")
+	if err := enqueueQueuedNudge(target.cityPath, newQueuedNudgeWithOptions(target.agentKey(), "review the logs", "session", time.Now().Add(-time.Minute), queuedNudgeOptionsFromTarget(target))); err != nil {
+		t.Fatal(err)
+	}
+	stdout := &atOutputEnd{end: "\n<end>\n", check: func(printed string) {
+		if !strings.Contains(printed, "review the logs") {
+			t.Errorf("the output ended before the nudge was in it: %q", printed)
+		}
+		state, err := nudgequeue.LoadState(target.cityPath)
+		if err != nil || len(state.InFlight) != 1 {
+			t.Errorf("when the output ends the queue holds %d claimed nudges (%v), want the one still unacknowledged", len(state.InFlight), err)
+		}
+	}}
+	var stderr bytes.Buffer
+	if code := cmdNudgeDrainWithFormat(nil, true, "", stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d; stderr=%s", code, stderr.String())
+	}
+	state, err := nudgequeue.LoadState(target.cityPath)
+	if err != nil || len(state.InFlight)+len(state.Pending) != 0 || stdout.saw != 1 {
+		t.Fatalf("after the drain: %d claimed, %d pending (%v), output ended %d times; want the nudge acknowledged once", len(state.InFlight), len(state.Pending), err, stdout.saw)
+	}
+}
+
+// Without a nudge the drain still prints the formula step, once in full, and
+// then notes that it was shown.
+func TestNudgeDrainNotesTheShownStepOnlyAfterItsOutputIsComplete(t *testing.T) {
+	city, store, step := seedWispStepCity(t)
+	created := createWispStepSession(t, store)
+	t.Setenv("GC_SESSION_ID", created.ID)
+	t.Setenv(hookOutputEndEnv, "\n<end>\n")
+	stdout := &atOutputEnd{end: "\n<end>\n", check: func(printed string) {
+		if !strings.Contains(printed, step.Description) {
+			t.Errorf("the output ended before the step was in it: %q", printed)
+		}
+		if _, noted := readWispStepInjectState(city, created.ID); noted {
+			t.Error("the step was noted as shown before the output ended")
+		}
+	}}
+	var stderr bytes.Buffer
+	if code := cmdNudgeDrainWithFormat(nil, true, "", stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d; stderr=%s", code, stderr.String())
+	}
+	if _, noted := readWispStepInjectState(city, created.ID); !noted || stdout.saw != 1 {
+		t.Fatalf("step noted %v, output ended %d times; want it noted after one end", noted, stdout.saw)
+	}
+}
+
+func TestMailCheckArchivesAHandoffOnlyAfterItsOutputIsComplete(t *testing.T) {
+	store, target := textDrainSession(t)
+	t.Setenv("GC_SESSION_ID", target.sessionID)
+	t.Setenv(hookOutputEndEnv, "\n<end>\n")
+	message := func(title string, labels ...string) string {
+		b, err := store.Create(beads.Bead{Title: title, Type: "message", Assignee: target.sessionID, Labels: labels, Ephemeral: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.ID
+	}
+	handoff := message("carry on with the release", mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel)
+	ordinary := message("lunch at noon")
+	status := func(id string) string {
+		reopened, err := openCityStoreAt(target.cityPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := reopened.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.Status
+	}
+	stdout := &atOutputEnd{end: "\n<end>\n", check: func(printed string) {
+		if !strings.Contains(printed, "carry on with the release") || !strings.Contains(printed, "lunch at noon") {
+			t.Errorf("the output ended before both messages were in it: %q", printed)
+		}
+		if got := status(handoff); got != "open" {
+			t.Errorf("when the output ends the handoff is %s, want it still open", got)
+		}
+	}}
+	var stderr bytes.Buffer
+	if code := cmdMailCheckWithFormat(nil, true, "", stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d; stderr=%s", code, stderr.String())
+	}
+	if stdout.saw != 1 || status(handoff) != "closed" || status(ordinary) != "open" {
+		t.Fatalf("output ended %d times, handoff %s, ordinary mail %s; want once, closed, open", stdout.saw, status(handoff), status(ordinary))
+	}
+}
+
+func TestHookRunShowsCompleteOutputWhenTheHookIsCutOff(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	for _, tc := range []struct {
+		name, script, want string
+		code               int
+	}{
+		{"cut off after the end", `printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"; sleep 10`, "the nudge", 5},
+		{"cut off before the end", `printf 'the nu'; sleep 10`, "", 5},
+		{"finished", `printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"`, "the nudge", 0},
+		{"finished with a status", `printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"; exit 7`, "the nudge", 7},
+		{"finished without an end", `printf 'the nudge'`, "the nudge", 0},
+		{"printed after the end", `printf 'a'; printf %s "$GC_HOOK_OUTPUT_END"; printf 'b'`, "ab", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := setHookRunExecutableForTest(t)
+			defer restore()
+			var stdout, stderr bytes.Buffer
+			code := cmdHookRun([]string{"-c", tc.script}, hookRunOptions{Timeout: time.Second, TimeoutExitCode: 5}, nil, &stdout, &stderr)
+			if code != tc.code || stdout.String() != tc.want {
+				t.Fatalf("exit %d, stdout %q; want %d, %q (stderr %q)", code, stdout.String(), tc.code, tc.want, stderr.String())
+			}
+		})
+	}
+}
+
+// Outside a hook command nothing changes: a store open still asks whether the
+// linked library may serve it, and so does a hook in a city without a bd.
+func TestOnlyPromptHooksSkipTheStorePreflight(t *testing.T) {
+	cityPath, _ := promptHookCity(t)
+	asks := func() bool {
+		checker, logger := storePreflight(cityPath, "bd")
+		if (checker.BDContext != nil) != (logger != nil) {
+			t.Errorf("the check and its logger disagree: %v, %v", checker.BDContext != nil, logger != nil)
+		}
+		return checker.BDContext != nil
+	}
+	if !asks() {
+		t.Error("an ordinary open skips the preflight")
+	}
+	end := beginPromptHook()
+	if asks() {
+		t.Error("an open inside a hook runs the preflight")
+	}
+	t.Setenv("PATH", t.TempDir())
+	if !asks() {
+		t.Error("a hook in a city without a bd skips the preflight")
+	}
+	end()
+}

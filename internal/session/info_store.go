@@ -82,6 +82,31 @@ func (s *Store) Get(id string) (Info, error) {
 	return infoFromPersistedBead(b), nil
 }
 
+// GetByExactID is Get, with the same errors, asked as a list of one exact id.
+// On a bd-backed store that is a bd list --id. A bd show of the same bead also
+// resolves its dependents, comments and counts, in half again as many round
+// trips, and on a busy server every one of them waits its turn. It is for a
+// caller a prompt waits for.
+func (s *Store) GetByExactID(id string) (Info, error) {
+	if s == nil || s.store.Store == nil {
+		return Info{}, fmt.Errorf("loading session %q: %w", id, beads.ErrNotFound)
+	}
+	rows, err := s.store.List(beads.ListQuery{IDs: []string{id}, IncludeClosed: true, TierMode: beads.TierBoth, Live: true})
+	if err != nil {
+		return Info{}, fmt.Errorf("loading session %q: %w", id, err)
+	}
+	for _, b := range rows {
+		if b.ID != id {
+			continue
+		}
+		if !IsSessionBeadOrRepairable(b) {
+			return Info{}, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
+		}
+		return infoFromPersistedBead(b), nil
+	}
+	return Info{}, fmt.Errorf("loading session %q: %w", id, beads.ErrNotFound)
+}
+
 // GetPersistedResponse returns the persisted session.Info paired with the
 // persisted-response projection (status + metadata) for id, in a single store
 // fetch. It is the persisted-read half of the session Get read model — pair it

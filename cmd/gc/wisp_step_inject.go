@@ -168,10 +168,11 @@ func resolveActiveMolecule(store beads.Store, assignees []string) (*beads.Bead, 
 		// truncating before inspecting UpdatedAt can drop the most recently
 		// updated root when a session has more than five in-progress roots.
 		results, err := store.List(beads.ListQuery{
-			Status:    "in_progress",
-			Type:      molType,
-			Assignees: assignees,
-			TierMode:  beads.TierBoth,
+			Status:     "in_progress",
+			Type:       molType,
+			Assignees:  assignees,
+			TierMode:   beads.TierBoth,
+			BDListOnly: true,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("listing in-progress %s beads: %w", molType, err)
@@ -213,10 +214,11 @@ func resolveActiveMolecule(store beads.Store, assignees []string) (*beads.Bead, 
 // class, the root it names is ClassGraph.
 func resolveMoleculeRootViaBridge(workStore, graphStore beads.Store, assignees []string) *beads.Bead {
 	results, err := workStore.List(beads.ListQuery{
-		Status:    "in_progress",
-		Assignees: assignees,
-		TierMode:  beads.TierBoth,
-		Limit:     10,
+		Status:     "in_progress",
+		Assignees:  assignees,
+		TierMode:   beads.TierBoth,
+		BDListOnly: true,
+		Limit:      10,
 	})
 	if err == nil {
 		if root := firstMoleculeRootFrom(graphStore, results); root != nil {
@@ -243,10 +245,11 @@ func resolveMoleculeRootViaBridge(workStore, graphStore beads.Store, assignees [
 func resolveMoleculeRootViaRoutedBridge(workStore, graphStore beads.Store, assignees []string) *beads.Bead {
 	for _, identity := range assignees {
 		results, err := workStore.List(beads.ListQuery{
-			Status:   "open",
-			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: identity},
-			TierMode: beads.TierBoth,
-			Limit:    10,
+			Status:     "open",
+			Metadata:   map[string]string{beadmeta.RoutedToMetadataKey: identity},
+			TierMode:   beads.TierBoth,
+			BDListOnly: true,
+			Limit:      10,
 		})
 		if err != nil {
 			continue
@@ -281,11 +284,12 @@ func firstMoleculeRootFrom(graphStore beads.Store, candidates []beads.Bead) *bea
 // When multiple are found, the most recently updated one is returned.
 func resolveInProgressStepChild(store beads.Store, moleculeID string) (*beads.Bead, error) {
 	results, err := store.List(beads.ListQuery{
-		Status:   "in_progress",
-		Type:     "step",
-		ParentID: moleculeID,
-		TierMode: beads.TierBoth,
-		Limit:    5,
+		Status:     "in_progress",
+		Type:       "step",
+		ParentID:   moleculeID,
+		TierMode:   beads.TierBoth,
+		BDListOnly: true,
+		Limit:      5,
 	})
 	if err != nil {
 		return nil, err
@@ -314,12 +318,13 @@ func resolveInProgressStepChild(store beads.Store, moleculeID string) (*beads.Be
 // entry position — where execution should (re)start.
 func resolveEntryStepChild(store beads.Store, moleculeID string) (*beads.Bead, error) {
 	results, err := store.List(beads.ListQuery{
-		Status:   "open",
-		Type:     "step",
-		ParentID: moleculeID,
-		TierMode: beads.TierBoth,
-		Limit:    1,
-		Sort:     beads.SortCreatedAsc,
+		Status:     "open",
+		Type:       "step",
+		ParentID:   moleculeID,
+		TierMode:   beads.TierBoth,
+		BDListOnly: true,
+		Limit:      1,
+		Sort:       beads.SortCreatedAsc,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("resolving entry step for molecule %s: %w", moleculeID, err)
@@ -336,10 +341,11 @@ func resolveEntryStepChild(store beads.Store, moleculeID string) (*beads.Bead, e
 // resolution path used when no molecule bead is assigned to the agent.
 func resolveBeadWithDescription(store beads.Store, assignees []string) (*beads.Bead, error) {
 	results, err := store.List(beads.ListQuery{
-		Status:    "in_progress",
-		Assignees: assignees,
-		TierMode:  beads.TierBoth,
-		Limit:     10,
+		Status:     "in_progress",
+		Assignees:  assignees,
+		TierMode:   beads.TierBoth,
+		BDListOnly: true,
+		Limit:      10,
 	})
 	if err != nil {
 		return nil, err

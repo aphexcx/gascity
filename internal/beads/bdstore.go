@@ -2970,7 +2970,9 @@ func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
 	case TierWisps:
 		return s.listWispsTier(query)
 	case TierBoth:
-		return s.listBothTiers(query)
+		if !query.BDListOnly {
+			return s.listBothTiers(query)
+		}
 	}
 	return s.listViaBDList(query)
 }
