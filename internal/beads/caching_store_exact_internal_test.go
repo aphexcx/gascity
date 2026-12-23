@@ -2,6 +2,7 @@ package beads
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -158,5 +159,54 @@ func TestLiveOpenListNoticesClosedAndDeletedRecords(t *testing.T) {
 	}
 	if held := cachedOpen(cache); !slices.Equal(held, []string{"gc-1", "gc-4"}) {
 		t.Errorf("the cache holds %v as open, want gc-1 and gc-4", held)
+	}
+}
+
+// manyDeleted is a live cache over 1,501 open tickets, of which bd has lost all
+// but one since.
+func manyDeleted(t *testing.T) (*countingBD, *CachingStore, *[]string) {
+	t.Helper()
+	bd := &countingBD{status: map[string]string{"gc-0": "open"}}
+	for i := range 1500 {
+		bd.status[fmt.Sprintf("gc-gone-%d", i)] = "open"
+	}
+	var closed []string
+	cache := NewCachingStoreForTest(NewBdStore(t.TempDir(), bd.run), func(eventType, id string, _ json.RawMessage) {
+		if eventType == "bead.closed" {
+			closed = append(closed, id)
+		}
+	})
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	bd.status = map[string]string{"gc-0": "open"}
+	bd.programs()
+	return bd, cache, &closed
+}
+
+func TestReconcileVerifiesDeletedRecordsInBatches(t *testing.T) {
+	bd, cache, closed := manyDeleted(t)
+	cache.runReconciliation()
+	// Two for the full list, one for each table, and one for each 500 ids.
+	if calls := bd.programs(); len(calls) > 5 {
+		t.Errorf("%d programs, want at most 5", len(calls))
+	}
+	if held := cachedOpen(cache); !slices.Equal(held, []string{"gc-0"}) || len(*closed) != 1500 {
+		t.Errorf("the cache holds %d records and announced %d closes, want 1 and 1500", len(held), len(*closed))
+	}
+}
+
+// A cache that is replaced in the middle of the check stops checking, and does
+// not install what its list said when the check began.
+func TestReconcileStopsVerifyingWhenItsCacheIsReplaced(t *testing.T) {
+	bd, cache, closed := manyDeleted(t)
+	done := make(chan struct{})
+	bd.onList = sync.OnceFunc(func() { close(done) })
+	cache.runReconciliationUntil(done)
+	if calls := bd.programs(); len(calls) != 3 {
+		t.Errorf("%d programs, want 3: two for the full list and the batch that was running", len(calls))
+	}
+	if held := cachedOpen(cache); len(held) != 1501 || len(*closed) != 0 {
+		t.Errorf("the stopped pass left %d records and announced %d closes, want 1501 and none", len(held), len(*closed))
 	}
 }

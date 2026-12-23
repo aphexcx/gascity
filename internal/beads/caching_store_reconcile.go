@@ -82,7 +82,7 @@ func (c *CachingStore) reconcileLoop(ctx context.Context, stagger time.Duration)
 		}
 
 		if c.nextReconcileDelay(time.Now()) == 0 && c.reconciling.CompareAndSwap(false, true) {
-			c.runReconciliation()
+			c.runReconciliationUntil(ctx.Done())
 			c.reconciling.Store(false)
 		}
 
@@ -287,7 +287,12 @@ func (c *CachingStore) nextReconcileDelay(now time.Time) time.Duration {
 	return dueAt.Sub(now)
 }
 
-func (c *CachingStore) runReconciliation() {
+func (c *CachingStore) runReconciliation() { c.runReconciliationUntil(nil) }
+
+// runReconciliationUntil is one reconcile pass. When done closes while the pass
+// verifies the rows its list did not return, the pass ends there and changes
+// nothing: the cache is no longer in use.
+func (c *CachingStore) runReconciliationUntil(done <-chan struct{}) {
 	start := time.Now()
 
 	c.mu.RLock()
@@ -326,7 +331,10 @@ func (c *CachingStore) runReconciliation() {
 		freshByID[b.ID] = cloneBead(b)
 	}
 
-	confirmedClosed := c.recoverMissingFromList(freshByID)
+	confirmedClosed, verified := c.recoverMissingFromList(freshByID, done)
+	if !verified {
+		return
+	}
 
 	depMap, depsComplete, depErr := c.fetchDepsForBeads(freshByID)
 	if depErr != nil {
@@ -771,7 +779,11 @@ func (c *CachingStore) depsForReconcileLocked(id string, freshBead Bead, depMap 
 // entry is merged back conservatively, deferring the close to a later scan
 // when the backing store's state is unambiguous. Callers must own freshByID
 // and not access it concurrently while recovery is running.
-func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[string]Bead {
+//
+// The candidates are read with readEach: records deleted behind the cache's back
+// come by the thousand, and a bd store starts a program for every single read.
+// The second result is false when done closed before all of them were read.
+func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead, done <-chan struct{}) (map[string]Bead, bool) {
 	c.mu.RLock()
 	candidates := make(map[string]Bead)
 	for id, b := range c.beads {
@@ -785,13 +797,25 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[str
 	}
 	c.mu.RUnlock()
 	if len(candidates) == 0 {
-		return nil
+		return nil, true
+	}
+	ids := make([]string, 0, len(candidates))
+	for id := range candidates {
+		ids = append(ids, id)
+	}
+	stopped := func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
 	}
 	var confirmedClosed map[string]Bead
 	var recoveredAlive int64
 	var deferredClose int64
-	for id, cached := range candidates {
-		bead, err := c.backing.Get(id)
+	verified := c.readEach(ids, stopped, func(id string, bead Bead, err error) {
+		cached := candidates[id]
 		switch {
 		case err == nil:
 			if bead.ID != id {
@@ -801,14 +825,14 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[str
 				)
 				freshByID[id] = cached
 				deferredClose++
-				continue
+				return
 			}
 			if bead.Status == "closed" {
 				if confirmedClosed == nil {
 					confirmedClosed = make(map[string]Bead)
 				}
 				confirmedClosed[id] = cloneBead(bead)
-				continue
+				return
 			}
 			freshByID[id] = cloneBead(bead)
 			recoveredAlive++
@@ -822,6 +846,9 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[str
 			freshByID[id] = cached
 			deferredClose++
 		}
+	})
+	if !verified {
+		return nil, false
 	}
 	if recoveredAlive != 0 || deferredClose != 0 {
 		c.mu.Lock()
@@ -829,7 +856,7 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[str
 		c.stats.ReconcileCloseDeferrals += deferredClose
 		c.mu.Unlock()
 	}
-	return confirmedClosed
+	return confirmedClosed, true
 }
 
 func (c *CachingStore) preserveCachedReadyProjectionLocked(items map[string]Bead, depMap map[string][]Dep, useFreshDeps bool) {

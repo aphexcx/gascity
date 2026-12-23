@@ -2,7 +2,8 @@ package beads
 
 import "errors"
 
-// exactReadBatch is how many ids one list by ids asks for.
+// exactReadBatch is how many ids one list by ids asks for. A caller that can be
+// stopped is asked between two batches.
 const exactReadBatch = 500
 
 // exactLister is a store that answers for many ids in one read. BdStore is one,
@@ -32,13 +33,16 @@ func (s *BdStore) listExact(ids []string) (map[string]Bead, error) {
 // readEach calls answer once for each id with what the backing's Get returns
 // for it: the bead, ErrNotFound, or the error of the read. Several ids are read
 // with one list where the backing has one; what a failed list leaves unknown is
-// asked for id by id.
+// asked for id by id. It returns false when stopped ended it early.
 //
 // A bead from the list has no revision, like every row a reconcile pass or a
 // live list puts into the cache of such a store.
-func (c *CachingStore) readEach(ids []string, answer func(id string, b Bead, err error)) {
+func (c *CachingStore) readEach(ids []string, stopped func() bool, answer func(id string, b Bead, err error)) bool {
 	lister, batched := c.backing.(exactLister)
 	for len(ids) > 0 {
+		if stopped != nil && stopped() {
+			return false
+		}
 		n := 1
 		if batched {
 			n = min(len(ids), exactReadBatch)
@@ -61,8 +65,12 @@ func (c *CachingStore) readEach(ids []string, answer func(id string, b Bead, err
 				answer(id, Bead{}, ErrNotFound)
 				continue
 			}
+			if stopped != nil && stopped() {
+				return false
+			}
 			b, err := c.backing.Get(id)
 			answer(id, b, err)
 		}
 	}
+	return true
 }

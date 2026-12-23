@@ -309,7 +309,7 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 	removedParents := make(map[string]struct{})
 	refreshedLiveMissing := make(map[string]Bead)
 	removedLiveMissing := make(map[string]struct{})
-	c.readEach(c.staleParentCacheIDs(query.ParentID, items), func(id string, fresh Bead, err error) {
+	c.readEach(c.staleParentCacheIDs(query.ParentID, items), nil, func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedParents[id] = cloneBead(fresh)
@@ -319,7 +319,7 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 			c.recordProblem("refresh parent cache during list", fmt.Errorf("%s: %w", id, err))
 		}
 	})
-	c.readEach(c.staleLiveCacheIDs(query, items), func(id string, fresh Bead, err error) {
+	c.readEach(c.staleLiveCacheIDs(query, items), nil, func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedLiveMissing[id] = cloneBead(fresh)
