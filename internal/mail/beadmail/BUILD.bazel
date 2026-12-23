@@ -22,6 +22,7 @@ go_test(
         "delivery_test.go",
         "handoff_archive_test.go",
         "handoff_test.go",
+        "hook_routes_test.go",
         "recipient_filter_test.go",
         "testenv_import_test.go",
     ],

@@ -1162,6 +1162,12 @@ type slowFailingNudgeLookupStore struct {
 	attempts []string
 }
 
+func (s *slowFailingNudgeLookupStore) Get(id string) (beads.Bead, error) {
+	s.attempts = append(s.attempts, id)
+	s.clk.Advance(750 * time.Millisecond)
+	return beads.Bead{}, errors.New("shadow lookup unavailable")
+}
+
 func (s *slowFailingNudgeLookupStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	s.attempts = append(s.attempts, strings.TrimPrefix(q.Label, "nudge:"))
 	s.clk.Advance(750 * time.Millisecond)

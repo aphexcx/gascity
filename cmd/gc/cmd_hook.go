@@ -143,7 +143,12 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// parked the instant it is won; the claim path refuses on this marker (F-A,
 	// hookClaimNonTurnMarker). Every other hook use of a callback lane —
 	// --inject, nudge drain, mail check — is read-only and unaffected.
-	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1")
+	deadline := time.Now().Add(timeout)
+	cmd.Env = append(os.Environ(),
+		"GC_HOOK_CALLBACK_LANE=1",
+		fmt.Sprintf("%s=%d", hookRunDeadlineUnixMsEnv, deadline.UnixMilli()),
+		fmt.Sprintf("%s=%d", hookRunTimeoutMsEnv, timeout.Milliseconds()),
+	)
 	if opts.OptionalPack {
 		cmd.Env = append(cmd.Env, optionalPackHookEnv+"=1")
 	}
@@ -179,14 +184,18 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	var childOut bytes.Buffer
 	cmd.Stdout = &childOut
 	cmd.Stderr = stderr
-	cmd.WaitDelay = 2 * time.Second
-	prepareProviderOpCommand(cmd)
+	grace := hookRunGraceWindow(timeout)
+	cmd.WaitDelay = max(grace+500*time.Millisecond, 2*time.Second)
+	cleanupKill := prepareHookRunCommand(cmd, grace)
+	defer cleanupKill()
 	disableProductMetricsForChild(cmd)
 
 	err = cmd.Run()
-	// A clean exit wins even if the deadline fired in the same instant: the
-	// child finished and produced complete output, so report success and flush.
-	if err == nil {
+	// A clean exit 0 wins even if the deadline fired in the same instant or
+	// while the child handled SIGTERM during the grace window to finish
+	// committing output. Go's os/exec replaces a nil error with ctx.Err() when
+	// ctx has already expired, so inspect ProcessState as well.
+	if err == nil || (cmd.ProcessState != nil && cmd.ProcessState.Exited() && cmd.ProcessState.ExitCode() == 0) {
 		_, _ = stdout.Write(childOut.Bytes()) //nolint:errcheck
 		return 0
 	}

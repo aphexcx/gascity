@@ -12,6 +12,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
@@ -85,6 +86,14 @@ func wispStepInjectionAtSessionStart(cityPath string) string {
 // after the payload carrying the full reminder has been written.
 func wispStepInjectionForPrompt(cityPath, sessionKey, conversationID string) (string, func()) {
 	b := resolveWispStepForInjection(cityPath)
+	if b == nil {
+		return "", nil
+	}
+	return wispStepPromptInjection(wispStepStateCityPath(cityPath), sessionKey, conversationID, b)
+}
+
+func wispStepInjectionForPromptWithStore(cityPath, sessionKey, conversationID string, cityStore beads.Store, routeCfg *config.City) (string, func()) {
+	b := resolveWispStepForPromptWithStore(cityPath, cityStore, routeCfg)
 	if b == nil {
 		return "", nil
 	}

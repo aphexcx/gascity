@@ -934,10 +934,15 @@ type commandMailbox struct {
 }
 
 func openResolvedCityMail(cityPath string, cityErr error, stderr io.Writer, cmdName string) (commandMailbox, int) {
+	return openResolvedCityMailWithConfig(cityPath, nil, cityErr, stderr, cmdName)
+}
+
+func openResolvedCityMailWithConfig(cityPath string, cfg *config.City, cityErr error, stderr io.Writer, cmdName string) (commandMailbox, int) {
 	v := os.Getenv("GC_MAIL")
-	var cfg *config.City
 	if cityErr == nil && !isStorelessMailProviderName(v) {
-		cfg, _ = loadCityConfig(cityPath, io.Discard)
+		if cfg == nil {
+			cfg, _ = loadCityConfig(cityPath, io.Discard)
+		}
 		if v == "" && cfg != nil {
 			v = cfg.Mail.Provider
 		}

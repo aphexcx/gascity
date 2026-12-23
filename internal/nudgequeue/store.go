@@ -97,6 +97,23 @@ func NewStore(store beads.NudgesStore) *Store {
 	return &Store{store: store}
 }
 
+// GetShadow reads a single nudge shadow bead directly by its BeadID without
+// running a label scan across the store. Returns (zero, false, nil) when the
+// shadow bead is already absent/purged.
+func (s *Store) GetShadow(beadID string) (NudgeShadow, bool, error) {
+	if s == nil || s.store.Store == nil || strings.TrimSpace(beadID) == "" {
+		return NudgeShadow{}, false, nil
+	}
+	b, err := s.store.Get(beadID)
+	if err != nil {
+		if errors.Is(err, beads.ErrNotFound) || isMissingNudgeBeadErr(err, beadID) {
+			return NudgeShadow{}, false, nil
+		}
+		return NudgeShadow{}, false, err
+	}
+	return decodeNudgeItem(b), true, nil
+}
+
 // decodeNudgeItem projects a nudge shadow bead onto a NudgeShadow view. It is
 // the missing read half of the nudge codec: it reads the controller-stamped
 // terminal fields and, for the first time, the previously write-only

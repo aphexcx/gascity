@@ -92,6 +92,25 @@ func ResolveSessionRecordByExactID(store beads.Store, identifier string) (Info, 
 	return Info{}, PersistedResponse{}, fmt.Errorf("%w: %q", ErrSessionNotFound, identifier)
 }
 
+// ResolveSessionRecordByExactIDReadOnly is ResolveSessionRecordByExactID using
+// beads.GetReadOnly so per-prompt hooks perform one strict read-only lookup by
+// exact bead ID without touching bd's write-side startup maintenance or
+// querying the issues table by metadata.
+func ResolveSessionRecordByExactIDReadOnly(store beads.Store, identifier string) (Info, PersistedResponse, error) {
+	if store == nil {
+		return Info{}, PersistedResponse{}, fmt.Errorf("session store unavailable")
+	}
+	b, err := beads.GetReadOnly(store, identifier)
+	if err == nil && IsSessionBeadOrRepairable(b) {
+		normalizeEmptyType(&b)
+		return infoFromPersistedBead(b), PersistedResponseFromBead(b), nil
+	}
+	if err != nil && !errors.Is(err, beads.ErrNotFound) {
+		return Info{}, PersistedResponse{}, fmt.Errorf("looking up session %q: %w", identifier, err)
+	}
+	return Info{}, PersistedResponse{}, fmt.Errorf("%w: %q", ErrSessionNotFound, identifier)
+}
+
 func resolveSessionID(store beads.Store, identifier string, allowClosed bool) (string, error) {
 	if id, err := ResolveSessionIDByExactID(store, identifier); err == nil {
 		return id, nil

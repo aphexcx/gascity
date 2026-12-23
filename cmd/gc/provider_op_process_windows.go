@@ -2,7 +2,15 @@
 
 package main
 
-import "os/exec"
+import (
+	"os"
+	"os/exec"
+	"time"
+)
+
+func hookCutoffSignals() []os.Signal {
+	return nil
+}
 
 func prepareProviderOpCommand(cmd *exec.Cmd) {
 	// Windows provider cleanup remains direct-process-only until provider ops use job objects.
@@ -12,4 +20,9 @@ func prepareProviderOpCommand(cmd *exec.Cmd) {
 		}
 		return cmd.Process.Kill()
 	}
+}
+
+func prepareHookRunCommand(cmd *exec.Cmd, _ time.Duration) func() {
+	prepareProviderOpCommand(cmd)
+	return func() {}
 }

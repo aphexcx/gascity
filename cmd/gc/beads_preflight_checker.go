@@ -101,7 +101,7 @@ func preflightBDVersionReaderWith(run beads.CommandRunner, dir string) func() (s
 func preflightDatabaseSchemaCursorsReader(cityPath string) func(scope string) (int, int, bool, error) {
 	read := preflightDatabaseSchemaCursorsContextReader(cityPath)
 	return func(scope string) (int, int, bool, error) {
-		return read(context.Background(), scope)
+		return read(hookCutoffOrBackground(), scope)
 	}
 }
 
@@ -234,7 +234,7 @@ func preflightDatabaseProjectIDReader(cityPath string) func(scope string) (strin
 			return "", false, err
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(hookCutoffOrBackground(), 5*time.Second)
 		defer cancel()
 		if err := db.PingContext(ctx); err != nil {
 			return "", false, err

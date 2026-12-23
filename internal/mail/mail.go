@@ -134,6 +134,10 @@ type Message struct {
 	// ToSessionID is the stable local recipient route when the provider
 	// stores one separately from the display address.
 	ToSessionID string `json:"-"`
+	// AutoHandoffArchive is true when the message carries both auto-handoff
+	// archive labels (AutoHandoffLabel and ArchiveAfterInjectLabel), letting
+	// hook injection skip per-message re-reads for ordinary mail.
+	AutoHandoffArchive bool `json:"-"`
 }
 
 // ReplySubject derives a non-empty reply subject from the original or the body.

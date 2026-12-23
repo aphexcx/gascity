@@ -30,20 +30,24 @@ func terminalReasonForDeadQueuedNudge(item queuedNudge) string {
 }
 
 func repairDeadQueuedNudge(front *nudgequeue.Store, item queuedNudge) bool {
-	if item.BeadID == "" {
+	if item.BeadID == "" || item.ShadowRepaired {
 		return true
 	}
 	if front == nil {
 		return false
 	}
-	shadow, found, err := front.FindIncludingTerminal(item.ID)
+	shadow, found, err := front.GetShadow(item.BeadID)
 	if err != nil {
 		return false
 	}
-	if found && nudgequeue.IsTerminalState(shadow.State) && !shadow.Open {
+	if !found {
+		// Already purged/reaped shadow bead: nothing remains to terminalize,
+		// so skip doomed Update and label-scan fallback calls.
 		return true
 	}
-	// A missing, reaped shadow needs no repair. Terminalize tolerates that case.
+	if nudgequeue.IsTerminalState(shadow.State) && !shadow.Open {
+		return true
+	}
 	return front.Terminalize(item, terminalStateForDeadQueuedNudge(item), terminalReasonForDeadQueuedNudge(item), "", item.DeadAt) == nil
 }
 

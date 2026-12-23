@@ -367,6 +367,10 @@ type NativeDoltStore struct {
 	// metadata merge attempt, before its checked write. Only tests set it, to
 	// land a competing write in the window the compare-and-swap protects.
 	afterMetadataMergeRead func(id string)
+	// defaultReadCtx, when set via WithNativeDefaultReadContext, supplies the
+	// parent context for read-only hook helpers so a hook cut-off signal cancels
+	// in-flight SQL reads immediately.
+	defaultReadCtx func() context.Context
 
 	// condWritesStamp carries the factory-stamped conditional-writes mode. The
 	// pinned upstream Storage contract requires row-version checked update and
@@ -395,6 +399,13 @@ type NativeDoltStoreOption func(*NativeDoltStore)
 // fresh storage handle. See NativeDoltStore.reopen.
 func WithNativeReopen(reopen NativeReopenFunc) NativeDoltStoreOption {
 	return func(s *NativeDoltStore) { s.reopen = reopen }
+}
+
+// WithNativeDefaultReadContext injects an optional context provider used by
+// read-only hook helpers (GetReadOnly, ListReadOnly, ListEphemeral) so a hook
+// cut-off signal cancels in-flight SQL reads immediately.
+func WithNativeDefaultReadContext(fn func() context.Context) NativeDoltStoreOption {
+	return func(s *NativeDoltStore) { s.defaultReadCtx = fn }
 }
 
 // WithNativeDoltStoreReservedIDPrefixes fences Create to the id namespaces the
@@ -1566,12 +1577,16 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 // A read that has acquired the gate retains its entire normal retry chain,
 // including backoff, so cancellation cannot overlap two backing reads.
 func (s *NativeDoltStore) ListWithQueueContext(queueContext context.Context, query ListQuery) ([]Bead, error) {
+	return s.listWithParentContext(context.Background(), queueContext, query)
+}
+
+func (s *NativeDoltStore) listWithParentContext(parent, queueContext context.Context, query ListQuery) ([]Bead, error) {
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("listing beads: %w", ErrQueryRequiresScan)
 	}
 	var out []Bead
 	var decodeErr error
-	err := s.withReadRetryQueue(context.Background(), queueContext, "list", func(ctx context.Context, storage beadslib.Storage) error {
+	err := s.withReadRetryQueue(parent, queueContext, "list", func(ctx context.Context, storage beadslib.Storage) error {
 		decodeErr = nil
 		filter := nativeIssueFilterFromListQuery(query)
 		if assignees := nativeAssigneePushdown(query); len(assignees) > 0 {

@@ -884,6 +884,9 @@ func applyHostedBeadsCredentialSelection(env map[string]string, selected bool) e
 // exact hosted Beads workspace binding. Explicit values in env remain valid
 // overrides; only the inherited BEADS_* namespace is withheld by the variant.
 func beadsCommandRunnerForHostedCity(cityPath string, env map[string]string) (beads.CommandRunner, error) {
+	if hookCtx := activeHookCutoffContext(); hookCtx != nil {
+		return beadsCommandRunnerForHostedCityContext(hookCtx, cityPath, env)
+	}
 	selected, err := citySelectsHostedBeadsCredentialProvider(cityPath)
 	if err != nil {
 		return nil, err
