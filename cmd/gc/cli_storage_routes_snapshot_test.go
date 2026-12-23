@@ -56,7 +56,7 @@ func TestCLIStorageRoutesDeclineTheRevisionSnapshot(t *testing.T) {
 	}
 	loadsWithOptions := false
 	for _, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, "config.LoadWithIncludesOptions(") && strings.Contains(line, optionsName+")") {
+		if strings.Contains(line, "readCityConfig(") && strings.Contains(line, ", "+optionsName+", ") {
 			loadsWithOptions = true
 		}
 	}
