@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // countingBD is a bd with a fixed set of rows, by id: their JSON and raw status.
@@ -208,5 +209,19 @@ func TestReconcileStopsVerifyingWhenItsCacheIsReplaced(t *testing.T) {
 	}
 	if held := cachedOpen(cache); len(held) != 1501 || len(*closed) != 0 {
 		t.Errorf("the stopped pass left %d records and announced %d closes, want 1501 and none", len(held), len(*closed))
+	}
+}
+
+// A busy store is written more often than a full scan is due. The first pass
+// after the prime must come all the same: it clears what the cache holds about
+// deleted records, which every cached read asks the store for until then.
+func TestFirstReconcileIsDueHoweverBusyTheStoreIs(t *testing.T) {
+	cache := primedCache(t, &countingBD{status: map[string]string{"gc-1": "open"}})
+	due := time.Now().Add(cacheReconcileIntervalSmall)
+	cache.mu.Lock()
+	cache.markFreshLocked(due.Add(-time.Second)) // a write a second before
+	cache.mu.Unlock()
+	if delay := cache.nextReconcileDelay(due); delay != 0 {
+		t.Errorf("the first pass is due in %s, want now", delay)
 	}
 }
