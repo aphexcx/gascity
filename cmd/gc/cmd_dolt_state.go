@@ -404,7 +404,10 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 			}
 			report, err := stopManagedDoltProcess(cityPath, portText)
 			if err == nil {
-				clearManagedDoltBusyIfIdle(cityPath)
+				var layout managedDoltRuntimeLayout
+				if layout, err = resolveManagedDoltRuntimeLayout(cityPath); err == nil {
+					clearManagedDoltBusyIfIdle(layout)
+				}
 			}
 			for _, line := range managedDoltStopFields(report) {
 				if _, writeErr := fmt.Fprintln(stdout, line); writeErr != nil {
