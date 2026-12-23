@@ -1072,3 +1072,181 @@ func TestCreatePoolSessionBeadWithGuardedAlias_RefusalParityAcrossTiersAndClosed
 		}
 	})
 }
+
+type closedListFailStore struct {
+	beads.Store
+	err error
+}
+
+func (s *closedListFailStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Status == "closed" {
+		return nil, s.err
+	}
+	return s.Store.List(q)
+}
+
+func TestCreatePoolSessionBeadWithGuardedAlias_RigStoreNonSessionNameIdentifiersDoNotBlock(t *testing.T) {
+	// For a non-namepool singleton pool "worker", derived runtime name is "worker"
+	// and public alias is "worker". For a rig-store open session row whose
+	// session_name differs from "worker", matching alias / agent_name / template /
+	// common_name in the RIG store must NOT block the pool create (only the primary
+	// session store checks those four fields for runtime-name collisions, while all
+	// census legs check session_name).
+	for _, field := range []string{"alias", "agent_name", "template", "common_name"} {
+		t.Run("rig store open "+field+" matching runtime name does not block", func(t *testing.T) {
+			primaryStore := beads.NewMemStore()
+			rigStore := beads.NewMemStore()
+			meta := map[string]string{
+				"session_name": "rig-foreign-session",
+				"state":        "awake",
+			}
+			meta[field] = "worker"
+			if _, err := rigStore.Create(beads.Bead{
+				Title:    "rig foreign holder",
+				Type:     sessionBeadType,
+				Labels:   []string{sessionBeadLabel},
+				Metadata: meta,
+			}); err != nil {
+				t.Fatalf("seed rig store row: %v", err)
+			}
+
+			rigDir := t.TempDir()
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "test-city"},
+				Rigs:      []config.Rig{{Name: "rig1", Path: rigDir}},
+				Agents: []config.Agent{{
+					Name:              "worker",
+					StartCommand:      "true",
+					MaxActiveSessions: intPtr(1),
+				}},
+			}
+			bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), primaryStore, io.Discard)
+			bp.sessionBeads = newSessionBeadSnapshot(nil)
+			bp.sessionCensusRigStores = map[string]beads.Store{"rig1": rigStore}
+
+			created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker", 0, nil)
+			if err != nil {
+				t.Fatalf("createPoolSessionBeadWithGuardedAlias failed on rig-store %s match: %v", field, err)
+			}
+			if created.ID == "" {
+				t.Fatal("expected created session bead ID")
+			}
+			// Base parity: poolAliasCollisionFromInfos checks session_name, alias,
+			// and agent_name across all census legs for public alias deferral, while
+			// template and common_name on a rig store do not defer the public alias.
+			switch field {
+			case "alias", "agent_name":
+				if created.Alias != "" {
+					t.Fatalf("created.Alias = %q, want empty (deferred) when rig store holds %s=worker", created.Alias, field)
+				}
+			case "template", "common_name":
+				if created.Alias != "worker" {
+					t.Fatalf("created.Alias = %q, want %q when rig store only holds %s=worker", created.Alias, "worker", field)
+				}
+			}
+		})
+	}
+
+	t.Run("rig store open session_name matching runtime name still blocks", func(t *testing.T) {
+		primaryStore := beads.NewMemStore()
+		rigStore := beads.NewMemStore()
+		if _, err := rigStore.Create(beads.Bead{
+			Title:  "rig session_name holder",
+			Type:   sessionBeadType,
+			Labels: []string{sessionBeadLabel},
+			Metadata: map[string]string{
+				"session_name": "worker",
+				"state":        "awake",
+			},
+		}); err != nil {
+			t.Fatalf("seed rig store session_name holder: %v", err)
+		}
+
+		rigDir := t.TempDir()
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Rigs:      []config.Rig{{Name: "rig1", Path: rigDir}},
+			Agents: []config.Agent{{
+				Name:              "worker",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(1),
+			}},
+		}
+		bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), primaryStore, io.Discard)
+		bp.sessionBeads = newSessionBeadSnapshot(nil)
+		bp.sessionCensusRigStores = map[string]beads.Store{"rig1": rigStore}
+
+		created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker", 0, nil)
+		if !errors.Is(err, errPoolSessionNameUnavailable) {
+			t.Fatalf("create error = %v, want errPoolSessionNameUnavailable for rig store session_name collision", err)
+		}
+		if created.ID != "" {
+			t.Fatalf("refused create returned %#v", created)
+		}
+	})
+
+	t.Run("primary store open alias matching runtime name still blocks", func(t *testing.T) {
+		primaryStore := beads.NewMemStore()
+		if _, err := primaryStore.Create(beads.Bead{
+			Title:  "primary alias holder",
+			Type:   sessionBeadType,
+			Labels: []string{sessionBeadLabel},
+			Metadata: map[string]string{
+				"session_name": "primary-other",
+				"alias":        "worker",
+				"state":        "awake",
+			},
+		}); err != nil {
+			t.Fatalf("seed primary store alias holder: %v", err)
+		}
+
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Agents: []config.Agent{{
+				Name:              "worker",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(1),
+			}},
+		}
+		bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), primaryStore, io.Discard)
+		bp.sessionBeads = newSessionBeadSnapshot(nil)
+
+		created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker", 0, nil)
+		if !errors.Is(err, errPoolSessionNameUnavailable) {
+			t.Fatalf("create error = %v, want errPoolSessionNameUnavailable for primary store alias collision", err)
+		}
+		if created.ID != "" {
+			t.Fatalf("refused create returned %#v", created)
+		}
+	})
+
+	t.Run("closed session list error refuses create with zero beads written", func(t *testing.T) {
+		backing := beads.NewMemStore()
+		store := &closedListFailStore{Store: backing, err: errors.New("closed list failed")}
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Agents: []config.Agent{{
+				Name:              "worker",
+				StartCommand:      "true",
+				MaxActiveSessions: intPtr(1),
+			}},
+		}
+		bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, io.Discard)
+		bp.sessionBeads = newSessionBeadSnapshot(nil)
+
+		created, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker", 0, nil)
+		if err == nil {
+			t.Fatalf("expected error on closed-session list failure, got created=%#v", created)
+		}
+		if created.ID != "" {
+			t.Fatalf("failed create returned %#v", created)
+		}
+		rows, listErr := backing.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+		if listErr != nil {
+			t.Fatalf("list backing: %v", listErr)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("backing store has %d beads after closed-list failure, want 0", len(rows))
+		}
+	})
+}

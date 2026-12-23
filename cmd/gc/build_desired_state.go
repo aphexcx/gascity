@@ -1442,21 +1442,22 @@ func collectAllOpenSessionInfos(
 }
 
 // collectAllOpenSessionAvailabilityInfos preserves distinct identifier
-// projections of the same stable bead ID across census legs. The ordinary
-// reconciler census is first-leg-wins because duplicated migrated rows must be
-// counted once; an availability proof is stricter because an old alias/name in
-// either copy must remain reserved until every copy agrees.
+// projections of the same stable bead ID across census legs while also
+// returning the primary session store leg's live open rows separately. The
+// ordinary reconciler census is first-leg-wins because duplicated migrated rows
+// must be counted once; an availability proof is stricter because an old
+// alias/name in either copy must remain reserved until every copy agrees.
 func collectAllOpenSessionAvailabilityInfos(
 	cityPath string,
 	cfg *config.City,
 	cityStore beads.Store,
 	rigStores map[string]beads.Store,
 	suspendedRigPaths map[string]bool,
-) ([]session.Info, error) {
+) ([]session.Info, []session.Info, error) {
 	// This read runs only inside the complete identifier lock set. Live bypasses
 	// production CachingStore snapshots so an external store mutation committed
 	// after the planning census participates in the lock-time proof.
-	return collectOpenSessionInfos(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, false, true)
+	return collectOpenSessionInfosWithPrimary(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, false, true)
 }
 
 func collectOpenSessionInfos(
@@ -1468,6 +1469,19 @@ func collectOpenSessionInfos(
 	firstLegWins bool,
 	live bool,
 ) ([]session.Info, error) {
+	allInfos, _, err := collectOpenSessionInfosWithPrimary(cityPath, cfg, cityStore, rigStores, suspendedRigPaths, firstLegWins, live)
+	return allInfos, err
+}
+
+func collectOpenSessionInfosWithPrimary(
+	cityPath string,
+	cfg *config.City,
+	cityStore beads.Store,
+	rigStores map[string]beads.Store,
+	suspendedRigPaths map[string]bool,
+	firstLegWins bool,
+	live bool,
+) ([]session.Info, []session.Info, error) {
 	// Sessions arm of the reconciler frame, over the Plan(Session) leg set: the
 	// sessions binding, the city work store, then the serving rigs.
 	// CachingStore-wrapped stores are used when available.
@@ -1475,7 +1489,7 @@ func collectOpenSessionInfos(
 	if legErr != nil {
 		// A refused city. Undercounting running sessions misclassifies a pool as
 		// cold, so this is reported rather than answered with zero.
-		return nil, legErr
+		return nil, nil, legErr
 	}
 
 	type storeResult struct {
@@ -1509,12 +1523,16 @@ func collectOpenSessionInfos(
 	wg.Wait()
 
 	var allInfos []session.Info
+	var primaryInfos []session.Info
 	var errs []error
 	seen := make(map[string]struct{})
-	keep := func(infos []session.Info) {
+	keep := func(infos []session.Info, capturePrimary bool) {
 		for _, info := range infos {
 			if info.Closed {
 				continue
+			}
+			if capturePrimary {
+				primaryInfos = append(primaryInfos, info)
 			}
 			if id := strings.TrimSpace(info.ID); firstLegWins && id != "" {
 				if _, dup := seen[id]; dup {
@@ -1525,7 +1543,12 @@ func collectOpenSessionInfos(
 			allInfos = append(allInfos, info)
 		}
 	}
-	for _, r := range results {
+	// sessionCensusStoreCandidates places the primary sessions leg first
+	// (the sessions binding when relocated, or the city work store otherwise),
+	// followed by any non-primary work or rig legs.
+	for idx, r := range results {
+		rig, _ := storeref.ScopeRigContext(r.ref)
+		isPrimary := idx == 0 && rig == ""
 		if r.err != nil {
 			ref := strings.TrimSpace(r.ref)
 			if ref == "" {
@@ -1533,16 +1556,16 @@ func collectOpenSessionInfos(
 			}
 			errs = append(errs, fmt.Errorf("session census leg %q: %w", ref, r.err))
 			if beads.IsPartialResult(r.err) {
-				keep(r.infos)
+				keep(r.infos, isPrimary)
 			}
 			continue
 		}
-		keep(r.infos)
+		keep(r.infos, isPrimary)
 	}
 	if len(errs) > 0 {
-		return allInfos, errors.Join(errs...)
+		return allInfos, primaryInfos, errors.Join(errs...)
 	}
-	return allInfos, nil
+	return allInfos, primaryInfos, nil
 }
 
 // cloneSessionCensusRigStores freezes a constructor INPUT for a later
@@ -4997,22 +5020,29 @@ func freshPoolOccupancyInfos(bp *agentBuildParams) []session.Info {
 	return infos
 }
 
-// freshPoolAvailabilityInfos re-reads every configured session-census leg
+type lockedPoolAvailability struct {
+	all     []session.Info
+	primary []session.Info
+}
+
+// freshPoolAvailabilityWithPrimary re-reads every configured session-census leg
 // while the caller holds all derived identifier locks, then conservatively
 // unions that current view with the build's original complete census and the
-// mutable primary snapshot. A holder that disappeared after planning therefore
-// cannot open a name during the same build, while a holder created in any
-// foreign leg after planning is visible before mutation.
+// mutable primary snapshot in all, while keeping the primary session store's
+// own live open rows in primary. A holder that disappeared after planning
+// therefore cannot open a session_name during the same build, while a holder
+// created in any foreign leg after planning is visible before mutation, and
+// primary-only identifier checks match EnsureSessionNameAvailableWithConfigForOwner.
 //
 // Exact duplicate projections are folded, but two projections of the same
 // stable bead ID with different alias/name/identity fields are deliberately
 // retained: either spelling may still be observed by a concurrent runtime and
 // must continue to reserve its namespace for this build.
-func freshPoolAvailabilityInfos(bp *agentBuildParams) ([]session.Info, error) {
+func freshPoolAvailabilityWithPrimary(bp *agentBuildParams) (lockedPoolAvailability, error) {
 	if bp == nil {
-		return nil, fmt.Errorf("refreshing pool session availability: build params unavailable")
+		return lockedPoolAvailability{}, fmt.Errorf("refreshing pool session availability: build params unavailable")
 	}
-	fresh, err := collectAllOpenSessionAvailabilityInfos(
+	fresh, freshPrimary, err := collectAllOpenSessionAvailabilityInfos(
 		bp.cityPath,
 		bp.city,
 		bp.beadStore,
@@ -5020,7 +5050,7 @@ func freshPoolAvailabilityInfos(bp *agentBuildParams) ([]session.Info, error) {
 		bp.sessionCensusSuspendedRigPaths,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("refreshing complete pool session availability: %w", err)
+		return lockedPoolAvailability{}, fmt.Errorf("refreshing complete pool session availability: %w", err)
 	}
 	primary := bp.sessionBeads.OpenInfos()
 	infos := make([]session.Info, 0, len(fresh)+len(bp.sessionOccupancyInfos)+len(primary))
@@ -5047,7 +5077,31 @@ func freshPoolAvailabilityInfos(bp *agentBuildParams) ([]session.Info, error) {
 	for _, info := range primary {
 		appendInfo(info)
 	}
-	return infos, nil
+	return lockedPoolAvailability{
+		all:     infos,
+		primary: freshPrimary,
+	}, nil
+}
+
+func poolAliasCollisionFromInfos(infos []session.Info, alias string) error {
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return nil
+	}
+	for _, info := range infos {
+		if info.Closed || isFailedCreateSessionInfo(info) {
+			continue
+		}
+		switch {
+		case strings.TrimSpace(info.SessionNameMetadata) == alias:
+			return fmt.Errorf("%w: %q conflicts with session name on %s", session.ErrSessionAliasExists, alias, info.ID)
+		case strings.TrimSpace(info.Alias) == alias:
+			return fmt.Errorf("%w: %q already belongs to %s", session.ErrSessionAliasExists, alias, info.ID)
+		case strings.TrimSpace(info.AgentName) == alias:
+			return fmt.Errorf("%w: %q conflicts with concrete session identity on %s", session.ErrSessionAliasExists, alias, info.ID)
+		}
+	}
+	return nil
 }
 
 // claimFreshPoolSlotInfo selects a fresh slot for a request without a work bead.
@@ -5327,18 +5381,21 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 		// but the pre-lock planning census is not current enough to prove absence.
 		// Re-read the full session topology under the lock. Any partial leg makes
 		// both alias and runtime-name answers unprovable, so fail before mutation.
-		availabilityInfos, availabilityErr := freshPoolAvailabilityInfos(bp)
+		availability, availabilityErr := freshPoolAvailabilityWithPrimary(bp)
 		if availabilityErr != nil {
 			return fmt.Errorf("checking locked pool availability for template %q: %w", template, availabilityErr)
 		}
 		if alias != "" {
 			// A proven collision retains the long-standing alias-deferral contract:
 			// the pool bead is created without a public alias and sync records
-			// pool_alias_conflict. availabilityInfos is the complete locked live
-			// TierBoth open-session census across all stores, so alias checks
-			// (which ignore closed rows) run directly over it without re-scanning
-			// the store.
-			aliasErr := session.EnsureAliasAvailableFromInfos(availabilityInfos, bp.city, alias, "", "")
+			// pool_alias_conflict. Check the primary store's live open rows for
+			// full alias/identifier/config availability, then check all census legs
+			// for session_name/alias/agent_name collisions — matching the uncached
+			// EnsureAliasAvailableWithConfig + poolAliasCollisionFromInfos rules.
+			aliasErr := session.EnsureAliasAvailableFromInfos(availability.primary, bp.city, alias, "", "")
+			if aliasErr == nil {
+				aliasErr = poolAliasCollisionFromInfos(availability.all, alias)
+			}
 			switch {
 			case aliasErr == nil:
 				createIdentity.Alias = persistAlias
@@ -5350,12 +5407,13 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 		}
 		var createErr error
 		// Only the primary snapshot receives the successful-create writeback.
-		availabilitySnapshot := newSessionBeadSnapshotFromInfos(availabilityInfos)
+		availabilitySnapshot := newSessionBeadSnapshotFromInfos(availability.all)
 		info, createErr = createPoolSessionBeadWithIdentifiersLockedAvailability(
 			bp.beadStore,
 			template,
 			bp.city,
 			availabilitySnapshot,
+			availability.primary,
 			bp.sessionBeads,
 			poolSessionCreateStartedAt(bp),
 			createIdentity,
