@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -276,6 +277,47 @@ func clearManagedDoltRuntimeEnvForTest(t *testing.T) {
 		"GC_DOLT_CONFIG_FILE",
 	} {
 		t.Setenv(key, "")
+	}
+}
+
+// Both commands leave no server behind that could still be hung, so the time
+// the last one stopped answering must not count against the next.
+func TestDoltStateLifecycleCommandsEndBusyStreak(t *testing.T) {
+	for _, tc := range []struct {
+		verb    string
+		wantErr error
+	}{{"stop-managed", nil}, {"start-managed", errExit}} {
+		t.Run(tc.verb, func(t *testing.T) {
+			clearManagedDoltRuntimeEnvForTest(t)
+			city := t.TempDir()
+			layout, err := resolveManagedDoltRuntimeLayout(city)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(layout.PackStateDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(managedDoltBusyPath(layout), []byte("2023-11-14T22:13:20Z\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			oldStart, oldPreflight := managedDoltStartSQLServerFn, managedDoltPreflightCleanupFn
+			t.Cleanup(func() { managedDoltStartSQLServerFn, managedDoltPreflightCleanupFn = oldStart, oldPreflight })
+			managedDoltPreflightCleanupFn = func(string) error { return nil }
+			managedDoltStartSQLServerFn = func(string, string, string, *os.File) (managedDoltStartedProcess, error) {
+				return managedDoltStartedProcess{}, errors.New("no server in this test")
+			}
+
+			var stdout, stderr bytes.Buffer
+			cmd := newDoltStateCmd(&stdout, &stderr)
+			cmd.SilenceUsage, cmd.SilenceErrors = true, true
+			cmd.SetArgs([]string{tc.verb, "--city", city, "--port", strconv.Itoa(reserveRandomTCPPort(t))})
+			if err := cmd.Execute(); !errors.Is(err, tc.wantErr) || strings.Contains(stdout.String(), "busy") {
+				t.Fatalf("%s: err=%v, want %v\nstdout=%s\nstderr=%s", tc.verb, err, tc.wantErr, stdout.String(), stderr.String())
+			}
+			if _, err := os.Stat(managedDoltBusyPath(layout)); !os.IsNotExist(err) {
+				t.Fatalf("%s left the old busy streak on disk (stat error %v)", tc.verb, err)
+			}
+		})
 	}
 }
 

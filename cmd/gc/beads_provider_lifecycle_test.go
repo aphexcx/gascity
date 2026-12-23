@@ -12619,6 +12619,49 @@ func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
 	}
 }
 
+// A process of one city can check another. The provider's own recover runs on
+// the checked city's paths, so its cooldown and busy streak live there too.
+func TestHealthBeadsProviderRecoverStateFollowsTheCheckedCity(t *testing.T) {
+	city, caller := t.TempDir(), t.TempDir()
+	writeMinimalCityToml(t, city)
+	log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+	cityState := filepath.Dir(providerManagedDoltStatePath(city))
+	callerState := filepath.Dir(providerManagedDoltStatePath(caller))
+	for _, dir := range []string{cityState, callerState} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "busy-since"), []byte("2023-11-14T22:13:20Z\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GC_CITY_RUNTIME_DIR", filepath.Join(caller, ".gc", "runtime"))
+	t.Setenv("GC_PACK_STATE_DIR", callerState)
+	t.Setenv("GC_DOLT_LOCK_FILE", filepath.Join(callerState, "dolt.lock"))
+
+	for range 2 {
+		_ = healthBeadsProviderContext(context.Background(), city, false)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil || strings.Join(strings.Fields(string(data)), " ") != "health recover health" {
+		t.Errorf("provider calls = %q, %v, want the second recover held by the city's cooldown", data, err)
+	}
+	deps := healthyManagedRuntimePublicationDeps{currentPort: func(string) string { return "3307" }}
+	if err := reconcileHealthyManagedRuntimePublication(t.Context(), city, false, deps); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]bool{
+		filepath.Join(cityState, "last-recover"):   true,
+		filepath.Join(callerState, "last-recover"): false,
+		filepath.Join(cityState, "busy-since"):     false,
+		filepath.Join(callerState, "busy-since"):   true,
+	} {
+		if _, err := os.Stat(path); (err == nil) != want {
+			t.Errorf("%s: exists=%t, want %t (stat error %v)", path, err == nil, want, err)
+		}
+	}
+}
+
 func TestHealthBeadsProviderBacksOffSecondRecoverWithinCooldown(t *testing.T) {
 	cityPath := t.TempDir()
 	writeMinimalCityToml(t, cityPath)
