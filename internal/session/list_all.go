@@ -6,6 +6,7 @@ import (
 	"io"
 	"sort"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
@@ -184,26 +185,70 @@ func (s *Store) ListAll(opts ListAllOptions) ([]Info, error) {
 	return out, err
 }
 
+// usageMetadataKeys enumerates the bead metadata keys read by the reconcile
+// tick's compute-fact and model-usage sweep paths (cmd/gc/usage_compute.go and
+// internal/worker/invocation_telemetry.go). Projecting this subset onto
+// ReconcileSession lets the usage lane reuse the open-session snapshot already
+// loaded for the tick instead of issuing a per-session store.Get.
+var usageMetadataKeys = []string{
+	"state",
+	"awake_started_at",
+	"slept_at",
+	"last_woke_at",
+	"session_name",
+	"agent_name",
+	"alias",
+	"session_key",
+	"provider",
+	"provider_kind",
+	"builtin_ancestor",
+	"work_dir",
+	beadmeta.WorkerDirMetadataKey,
+	"usage_compute_emitted_at",
+	"usage_compute_pending_at",
+	"usage_model_swept_at",
+	MetadataKeyInvocationUsageCursor,
+	"workflow_id",
+	beadmeta.MoleculeIDMetadataKey,
+	beadmeta.RootBeadIDMetadataKey,
+}
+
+// UsageMetadataFromMetadata projects the usage-lane metadata subset from raw
+// bead metadata. Always returns a non-nil map so callers can distinguish a
+// row populated from store/bead metadata (even when empty) from an Info-only
+// ReconcileSession (UsageMeta == nil).
+func UsageMetadataFromMetadata(meta map[string]string) map[string]string {
+	out := make(map[string]string, len(usageMetadataKeys))
+	for _, k := range usageMetadataKeys {
+		if v, ok := meta[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // ReconcileSession is one row of the reconciler tick feed: the session's domain
-// projection paired with its persisted circuit-breaker cluster. The pair exists
-// because the breaker cluster (the session_circuit_* keys) is deliberately NOT
-// on Info (a separate concern from lifecycle-decision facts); the reconciler is
-// the one consumer that needs both, read once per tick from the same bead. A
-// per-id Store.CircuitState Get would break the pinned 0-Get tick budget, and a
-// parallel map[id]CircuitState would break the row-lockstep the dedup pass needs
-// (a retired row must carry its circuit with it), so the row carries both. This
-// mirrors the ListedSession{Info, Response} precedent.
+// projection paired with its persisted circuit-breaker cluster and the usage
+// metadata subset. The pair exists because the breaker cluster (the
+// session_circuit_* keys) and usage accounting markers are deliberately NOT on
+// Info (separate concerns from lifecycle-decision facts); the reconciler tick
+// is the consumer that needs them, read once per tick from the same bead. A
+// per-id Store.CircuitState or usage Get would break the pinned 0-Get tick
+// budget, and parallel maps would break the row-lockstep the dedup pass needs
+// (a retired row must carry its circuit with it), so the row carries them
+// together. This mirrors the ListedSession{Info, Response} precedent.
 type ReconcileSession struct {
-	Info    Info
-	Circuit CircuitState
+	Info      Info
+	Circuit   CircuitState
+	UsageMeta map[string]string
 }
 
 // ListAllForReconcile returns every session bead projected to a ReconcileSession,
 // using the identical type+label union, dedupe, IsSessionBeadOrRepairable filter,
 // global re-sort, post-union Limit, and PartialResultError fold-through as
 // ListAllSessionBeads / ListAll — it wraps the shared listAllBeads body and
-// projects each surviving row via InfoFromPersistedBead + CircuitStateFromMetadata.
-// Both projections are pure and in-package; no bead escapes.
+// projects each surviving row via InfoFromPersistedBead + CircuitStateFromMetadata
+// + UsageMetadataFromMetadata. All projections are pure and in-package; no bead escapes.
 //
 // TestListAllForReconcileMatchesListAllSessionBeads is the row-set/order/error
 // equivalence oracle. Error semantics match ListAll (hard error → nil rows +
@@ -216,19 +261,21 @@ func (s *Store) ListAllForReconcile(opts ListAllOptions) ([]ReconcileSession, er
 	out := make([]ReconcileSession, 0, len(rows))
 	for _, b := range rows {
 		out = append(out, ReconcileSession{
-			Info:    infoFromPersistedBead(b),
-			Circuit: CircuitStateFromMetadata(b.Metadata),
+			Info:      infoFromPersistedBead(b),
+			Circuit:   CircuitStateFromMetadata(b.Metadata),
+			UsageMeta: UsageMetadataFromMetadata(b.Metadata),
 		})
 	}
 	return out, err
 }
 
 // ReconcileRowsFromBeads projects an in-memory slice of raw session beads to the
-// reconcile row feed (Info + circuit cluster per bead), the same per-row projection
-// ListAllForReconcile applies to store rows. It exists for the callers that hold raw
-// beads directly rather than reading them from the store — the reconciler test/compat
-// wrappers and the sync-tail fallback — so the InfoFromPersistedBead +
-// CircuitStateFromMetadata codec stays confined to this package. Unlike
+// reconcile row feed (Info + circuit cluster + usage metadata per bead), the
+// same per-row projection ListAllForReconcile applies to store rows. It exists
+// for the callers that hold raw beads directly rather than reading them from
+// the store — the reconciler test/compat wrappers and the sync-tail fallback —
+// so the InfoFromPersistedBead + CircuitStateFromMetadata +
+// UsageMetadataFromMetadata codec stays confined to this package. Unlike
 // ListAllForReconcile it applies NO union/dedupe/filter: the input is taken as-is,
 // row for row, order preserved (closed beads included; the snapshot constructor drops
 // them).
@@ -236,8 +283,9 @@ func ReconcileRowsFromBeads(beadsIn []beads.Bead) []ReconcileSession {
 	out := make([]ReconcileSession, 0, len(beadsIn))
 	for _, b := range beadsIn {
 		out = append(out, ReconcileSession{
-			Info:    infoFromPersistedBead(b),
-			Circuit: CircuitStateFromMetadata(b.Metadata),
+			Info:      infoFromPersistedBead(b),
+			Circuit:   CircuitStateFromMetadata(b.Metadata),
+			UsageMeta: UsageMetadataFromMetadata(b.Metadata),
 		})
 	}
 	return out
@@ -298,8 +346,9 @@ func (s *Store) ListAllForReconcileWithFingerprint(opts ListAllOptions) ([]Recon
 	out := make([]ReconcileSession, 0, len(rows))
 	for _, b := range rows {
 		out = append(out, ReconcileSession{
-			Info:    infoFromPersistedBead(b),
-			Circuit: CircuitStateFromMetadata(b.Metadata),
+			Info:      infoFromPersistedBead(b),
+			Circuit:   CircuitStateFromMetadata(b.Metadata),
+			UsageMeta: UsageMetadataFromMetadata(b.Metadata),
 		})
 	}
 	return out, fingerprint, err

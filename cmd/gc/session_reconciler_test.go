@@ -4310,7 +4310,7 @@ type assignOnListStore struct {
 
 func (s *assignOnListStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	s.calls++
-	if !s.assigned && s.calls == 3 {
+	if !s.assigned && q.Status == "open" && q.Assignee == s.sessionID {
 		if _, err := s.Create(beads.Bead{
 			Title:    "raced assigned work",
 			Type:     "task",
@@ -14237,4 +14237,66 @@ func TestReconcileSessionBeads_PoolSuccessClearsLegacyStartupHealthEpisode(t *te
 			t.Fatalf("episode owned by a non-pool session was cleared: %+v", ep)
 		}
 	})
+}
+
+type closeGateListCountingStore struct {
+	beads.Store
+	liveAssigneeListCalls int
+}
+
+func (s *closeGateListCountingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Live && q.Assignee != "" {
+		s.liveAssigneeListCalls++
+	}
+	return s.Store.List(q)
+}
+
+func TestFinalizeDrainAckStoppedSessionChecksAssignedWorkOnce(t *testing.T) {
+	env := newReconcilerTestEnv()
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	fake := events.NewFake()
+	env.rec = fake
+
+	session := env.createSessionBead("worker", "worker")
+	patch := sessionpkg.DrainAckStopPendingPatch(env.clk.Now().UTC())
+	if err := env.store.SetMetadataBatch(session.ID, patch); err != nil {
+		t.Fatalf("SetMetadataBatch(stop-pending): %v", err)
+	}
+	info := env.sessionInfo(session.ID)
+
+	// Measure the exact store.List count of a single close-gate assigned-work check.
+	probeCounter := &closeGateListCountingStore{Store: env.store}
+	hasWork, err := sessionHasOpenAssignedWorkForReachableStoreForCloseGate("", env.cfg, probeCounter, nil, info)
+	if err != nil {
+		t.Fatalf("close-gate probe: %v", err)
+	}
+	if hasWork {
+		t.Fatal("expected unassigned session")
+	}
+	singleCheckLists := probeCounter.liveAssigneeListCalls
+	if singleCheckLists == 0 {
+		t.Fatal("expected close-gate probe to issue at least 1 live assignee store.List")
+	}
+
+	// Finalize with closeIfUnassigned=true must run the assigned-work close gate
+	// ONCE (not twice via both finalizeDrainAckStoppedSession and
+	// closeSessionBeadIfReachableStoreUnassigned).
+	counter := &closeGateListCountingStore{Store: env.store}
+	res := finalizeDrainAckStoppedSession(
+		"", env.cfg, counter, nil, info, "worker", true,
+		newFakeDrainOps(), env.dt, env.clk, env.rec, &env.stderr,
+	)
+	if !res.closed {
+		t.Fatalf("expected unassigned drain-acked session to close; stderr=%q", env.stderr.String())
+	}
+	got, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", session.ID, err)
+	}
+	if got.Status != "closed" {
+		t.Fatalf("status = %q, want closed", got.Status)
+	}
+	if counter.liveAssigneeListCalls > singleCheckLists {
+		t.Fatalf("finalizeDrainAckStoppedSession made %d live assignee close-gate store.List calls, want at most %d (single close-gate check)", counter.liveAssigneeListCalls, singleCheckLists)
+	}
 }

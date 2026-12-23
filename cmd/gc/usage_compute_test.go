@@ -1204,3 +1204,90 @@ func TestIsComputeTerminalState(t *testing.T) {
 		}
 	}
 }
+
+func TestEmitDueComputeFactsDoesNotCallStoreGetPerSession(t *testing.T) {
+	cityPath := t.TempDir()
+	codexRoot := t.TempDir()
+	sinkPath := filepath.Join(cityPath, ".gc", "usage.jsonl")
+	base := beads.NewMemStore()
+	start := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	slept := start.Add(60 * time.Second)
+
+	// Seed 5 awake (live) sessions and 5 terminal (asleep) sessions due for
+	// compute facts, all loaded in one tick snapshot.
+	for i := 0; i < 5; i++ {
+		if _, err := base.Create(beads.Bead{
+			Type:   session.BeadType,
+			Status: "open",
+			Title:  fmt.Sprintf("live-%d", i),
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"state":            "active",
+				"session_name":     fmt.Sprintf("live-%d", i),
+				"awake_started_at": start.Format(time.RFC3339),
+				"work_dir":         t.TempDir(),
+				"provider":         "codex",
+				"builtin_ancestor": "codex",
+				"molecule_id":      fmt.Sprintf("run-live-%d", i),
+			},
+		}); err != nil {
+			t.Fatalf("create live session %d: %v", i, err)
+		}
+		if _, err := base.Create(beads.Bead{
+			Type:   session.BeadType,
+			Status: "open",
+			Title:  fmt.Sprintf("term-%d", i),
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"state":            "asleep",
+				"session_name":     fmt.Sprintf("term-%d", i),
+				"awake_started_at": start.Format(time.RFC3339),
+				"slept_at":         slept.Format(time.RFC3339),
+				"work_dir":         t.TempDir(),
+				"provider":         "codex",
+				"builtin_ancestor": "codex",
+				"molecule_id":      fmt.Sprintf("run-term-%d", i),
+			},
+		}); err != nil {
+			t.Fatalf("create terminal session %d: %v", i, err)
+		}
+	}
+
+	snap, err := loadSessionBeadSnapshot(base)
+	if err != nil {
+		t.Fatalf("loadSessionBeadSnapshot: %v", err)
+	}
+	counter := &getCountingStore{Store: base}
+	cfg := &config.City{Daemon: config.DaemonConfig{ObservePaths: []string{codexRoot}}}
+	cs := &controllerState{
+		cityBeadStore: counter,
+		usageSink:     usage.NewLocalSink(sinkPath),
+		cityName:      "demo",
+		cityPath:      cityPath,
+	}
+	cr := &CityRuntime{cs: cs, cfg: cfg, sp: runtime.NewFake(), cityName: "demo", cityPath: cityPath, stderr: io.Discard}
+
+	cr.emitDueComputeFactsFromReconcileRows(context.Background(), snap.OpenForReconcile(), false)
+
+	if got := counter.count(); got != 0 {
+		t.Fatalf("emitDueComputeFactsFromReconcileRows issued %d store.Get calls for 10 snapshot sessions, want 0", got)
+	}
+	facts, warnings, err := usage.ReadFacts(sinkPath)
+	if err != nil {
+		t.Fatalf("ReadFacts: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected sink warnings: %v", warnings)
+	}
+	if got := kindCount(facts, usage.KindCompute); got != 5 {
+		t.Fatalf("compute facts emitted = %d, want 5", got)
+	}
+	for _, f := range facts {
+		if f.Kind == usage.KindCompute && f.WallSeconds != 60 {
+			t.Fatalf("compute fact %s WallSeconds = %v, want 60 (slept_at - awake_started_at)", f.SessionID, f.WallSeconds)
+		}
+		if f.Kind == usage.KindCompute && !strings.HasPrefix(f.RunID, "run-term-") {
+			t.Fatalf("compute fact %s RunID = %q, want run-term-* from UsageMeta", f.SessionID, f.RunID)
+		}
+	}
+}

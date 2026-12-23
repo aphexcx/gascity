@@ -221,6 +221,14 @@ func liveModelSweepCandidate(info session.Info) bool {
 // first steady-state tick costs one tick of billing latency and keeps startup off
 // the critical path (the same trade beadReconcileTick makes for the pool sweep).
 func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []session.Info, bootReconcile bool) {
+	rows := make([]session.ReconcileSession, len(sessions))
+	for i := range sessions {
+		rows[i] = session.ReconcileSession{Info: sessions[i]}
+	}
+	cr.emitDueComputeFactsFromReconcileRows(ctx, rows, bootReconcile)
+}
+
+func (cr *CityRuntime) emitDueComputeFactsFromReconcileRows(ctx context.Context, rows []session.ReconcileSession, bootReconcile bool) {
 	if cr.cs == nil {
 		return
 	}
@@ -343,7 +351,8 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 			cr.storeLiveSweepMemo(b.ID, memo)
 		}
 	}
-	for _, info := range sessions {
+	for _, row := range rows {
+		info := row.Info
 		// A canceled tick (controller shutdown, reconcile deadline) stops here
 		// rather than working through the rest of the fleet: every remaining
 		// session is picked up idempotently by the next tick.
@@ -358,6 +367,10 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 			if now.Before(memo.terminalRetryAt) {
 				continue
 			}
+		}
+		if row.UsageMeta != nil {
+			processSessionBead(beads.Bead{ID: info.ID, Metadata: row.UsageMeta})
+			continue
 		}
 		b, err := store.Get(info.ID)
 		if err != nil {

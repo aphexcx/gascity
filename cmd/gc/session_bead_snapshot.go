@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ type sessionBeadSnapshot struct {
 	// Phase 0.5 without a per-id store Get. An Info-fed snapshot (FromInfos) has no
 	// backing circuit metadata, so its entries are the zero CircuitState.
 	openCircuits              []sessionpkg.CircuitState
+	openUsageMeta             []map[string]string
 	beadIDByAgentName         map[string]string
 	beadIDByTemplateHint      map[string]string
 	sessionNameByAgentName    map[string]string
@@ -119,31 +121,33 @@ func loadSessionBeadSnapshot(store beads.Store) (*sessionBeadSnapshot, error) {
 // an index-precedence divergence (which strands named sessions invisibly) fails the
 // build. Circuits are zero-valued (an Info-only feed carries no circuit metadata).
 func newSessionBeadSnapshotFromInfos(infos []sessionpkg.Info) *sessionBeadSnapshot {
-	return newSessionBeadSnapshotFromInfosAndCircuits(infos, nil)
+	return newSessionBeadSnapshotFromInfosAndCircuits(infos, nil, nil)
 }
 
 // newSessionBeadSnapshotFromReconcileRows builds a snapshot from a typed
-// ReconcileSession feed, retaining each row's circuit cluster alongside its Info. It
-// is the reconciler-tick + store-load constructor: the tick's working set is fed as
-// rows (OpenForReconcile / Store.ListAllForReconcile), and the retire/heal folds
-// mutate rows in place, so the snapshot rebuilt from them must keep the circuit
-// projections OpenForReconcile needs.
+// ReconcileSession feed, retaining each row's circuit cluster and usage
+// metadata alongside its Info. It is the reconciler-tick + store-load
+// constructor: the tick's working set is fed as rows (OpenForReconcile /
+// Store.ListAllForReconcile), and the retire/heal folds mutate rows in place,
+// so the snapshot rebuilt from them must keep the circuit projections
+// OpenForReconcile needs.
 func newSessionBeadSnapshotFromReconcileRows(rows []sessionpkg.ReconcileSession) *sessionBeadSnapshot {
 	infos := make([]sessionpkg.Info, len(rows))
 	circuits := make([]sessionpkg.CircuitState, len(rows))
+	usageMeta := make([]map[string]string, len(rows))
 	for i := range rows {
 		infos[i] = rows[i].Info
 		circuits[i] = rows[i].Circuit
+		usageMeta[i] = rows[i].UsageMeta
 	}
-	return newSessionBeadSnapshotFromInfosAndCircuits(infos, circuits)
+	return newSessionBeadSnapshotFromInfosAndCircuits(infos, circuits, usageMeta)
 }
 
 // newSessionBeadSnapshotFromInfosAndCircuits is the shared index-map builder
 // behind newSessionBeadSnapshotFromInfos and newSessionBeadSnapshotFromReconcileRows.
-// circuits, when non-nil, is parallel to infos (same length, same order) and is
-// filtered in lockstep with the closed-drop; a nil circuits yields the zero
-// CircuitState for every open row (an Info-fed snapshot has no circuit metadata).
-func newSessionBeadSnapshotFromInfosAndCircuits(infos []sessionpkg.Info, circuits []sessionpkg.CircuitState) *sessionBeadSnapshot {
+// circuits and usageMeta, when non-nil, are parallel to infos (same length,
+// same order) and filtered in lockstep with the closed-drop.
+func newSessionBeadSnapshotFromInfosAndCircuits(infos []sessionpkg.Info, circuits []sessionpkg.CircuitState, usageMeta []map[string]string) *sessionBeadSnapshot {
 	beadIDByAgentName := make(map[string]string)
 	beadIDByTemplateHint := make(map[string]string)
 	sessionNameByAgentName := make(map[string]string)
@@ -151,6 +155,7 @@ func newSessionBeadSnapshotFromInfosAndCircuits(infos []sessionpkg.Info, circuit
 
 	openInfos := make([]sessionpkg.Info, 0, len(infos))
 	openCircuits := make([]sessionpkg.CircuitState, 0, len(infos))
+	openUsageMeta := make([]map[string]string, 0, len(infos))
 
 	for i, in := range infos {
 		if in.Closed {
@@ -161,6 +166,11 @@ func newSessionBeadSnapshotFromInfosAndCircuits(infos []sessionpkg.Info, circuit
 			openCircuits = append(openCircuits, circuits[i])
 		} else {
 			openCircuits = append(openCircuits, sessionpkg.CircuitState{})
+		}
+		if usageMeta != nil && usageMeta[i] != nil {
+			openUsageMeta = append(openUsageMeta, maps.Clone(usageMeta[i]))
+		} else {
+			openUsageMeta = append(openUsageMeta, nil)
 		}
 
 		sn := in.SessionNameMetadata
@@ -207,6 +217,7 @@ func newSessionBeadSnapshotFromInfosAndCircuits(infos []sessionpkg.Info, circuit
 	return &sessionBeadSnapshot{
 		openInfos:                 openInfos,
 		openCircuits:              openCircuits,
+		openUsageMeta:             openUsageMeta,
 		beadIDByAgentName:         beadIDByAgentName,
 		beadIDByTemplateHint:      beadIDByTemplateHint,
 		sessionNameByAgentName:    sessionNameByAgentName,
@@ -240,9 +251,13 @@ func (s *sessionBeadSnapshot) addInfo(info sessionpkg.Info) {
 	circuits := make([]sessionpkg.CircuitState, 0, len(s.openCircuits)+1)
 	circuits = append(circuits, s.openCircuits...)
 	circuits = append(circuits, sessionpkg.CircuitState{})
-	rebuilt := newSessionBeadSnapshotFromInfosAndCircuits(infos, circuits)
+	usageMeta := make([]map[string]string, 0, len(s.openUsageMeta)+1)
+	usageMeta = append(usageMeta, s.openUsageMeta...)
+	usageMeta = append(usageMeta, nil)
+	rebuilt := newSessionBeadSnapshotFromInfosAndCircuits(infos, circuits, usageMeta)
 	s.openInfos = rebuilt.openInfos
 	s.openCircuits = rebuilt.openCircuits
+	s.openUsageMeta = rebuilt.openUsageMeta
 	s.beadIDByAgentName = rebuilt.beadIDByAgentName
 	s.beadIDByTemplateHint = rebuilt.beadIDByTemplateHint
 	s.sessionNameByAgentName = rebuilt.sessionNameByAgentName
@@ -300,7 +315,11 @@ func (s *sessionBeadSnapshot) OpenForReconcile() []sessionpkg.ReconcileSession {
 		if i < len(s.openCircuits) {
 			circuit = s.openCircuits[i]
 		}
-		result[i] = sessionpkg.ReconcileSession{Info: s.openInfos[i], Circuit: circuit}
+		var usageMeta map[string]string
+		if i < len(s.openUsageMeta) && s.openUsageMeta[i] != nil {
+			usageMeta = maps.Clone(s.openUsageMeta[i])
+		}
+		result[i] = sessionpkg.ReconcileSession{Info: s.openInfos[i], Circuit: circuit, UsageMeta: usageMeta}
 	}
 	return result
 }
