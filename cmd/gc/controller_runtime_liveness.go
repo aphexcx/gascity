@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -15,11 +16,13 @@ import (
 )
 
 const (
-	controllerRuntimeLivenessCommandPrefix  = "runtime-liveness:"
-	controllerRuntimeLivenessUnavailableTTL = 2 * time.Second
+	controllerRuntimeLivenessCommandPrefix = "runtime-liveness:"
+	// Keep the next poll tick on local probes even after its inter-tick sleep.
+	controllerRuntimeLivenessUnavailableTTL = 2 * defaultNudgePollInterval
 	controllerRuntimeLivenessDialTimeout    = 500 * time.Millisecond
 	controllerRuntimeLivenessWriteTimeout   = 500 * time.Millisecond
-	controllerRuntimeLivenessReadTimeout    = 2 * time.Second
+	// Allow a full three-second tmux refresh plus socket overhead.
+	controllerRuntimeLivenessReadTimeout = 3500 * time.Millisecond
 )
 
 type controllerRuntimeLivenessRequest struct {
@@ -338,8 +341,11 @@ func (p *controllerRuntimeLivenessProvider) query(req controllerRuntimeLivenessR
 		controllerRuntimeLivenessReadTimeout,
 	)
 	if err != nil {
-		var cmdErr controllerCommandError
-		if errors.As(err, &cmdErr) && cmdErr.unavailable {
+		var netErr net.Error
+		// Older controllers close the socket on an unknown liveness command.
+		if errors.Is(err, errControllerUnavailable) ||
+			(errors.Is(err, errControllerUnresponsive) && errors.Is(err, io.ErrUnexpectedEOF)) ||
+			(errors.As(err, &netErr) && netErr.Timeout()) {
 			p.unavailableUntil.Store(time.Now().Add(controllerRuntimeLivenessUnavailableTTL).UnixNano())
 		}
 		return controllerRuntimeLivenessReply{}, false

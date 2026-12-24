@@ -559,6 +559,21 @@ func planeLegLabel(ref storeref.StoreRef) string {
 // surface this slice was told not to grow. TODO(ga-l7jdg/ga-qdt5y): move this
 // refusal into Plan() when that descriptor lands, so a runtime-plane caller
 // cannot even be HANDED a ledger leg.
+// walkPlaneLegsContext is walkPlaneLegs bounded by ctx: once ctx has ended it
+// visits no further leg and reports the walk partial, so a backstop pass a city
+// stop cut short keeps the legs it did not read owed rather than converged.
+func walkPlaneLegsContext(ctx context.Context, plan storeref.ResolvedPlan, plane storePlane, visit func(planeLeg) error) (partial bool, err error) {
+	cut := false
+	partial, err = walkPlaneLegs(plan, plane, func(leg planeLeg) error {
+		if ctx.Err() != nil {
+			cut = true
+			return nil
+		}
+		return visit(leg)
+	})
+	return partial || cut, err
+}
+
 func walkPlaneLegs(plan storeref.ResolvedPlan, plane storePlane, visit func(planeLeg) error) (partial bool, err error) {
 	bindingOnly := plane == runtimePlane && plan.TouchesBinding()
 	result, walkErr := storeref.Walk(plan, func(leg storeref.Leg) (bool, error) {
@@ -642,17 +657,19 @@ func (l *routeRecoveryLane) deltaPass(plan storeref.ResolvedPlan, candidates []s
 // backstopPass is the authoritative convergence scan: today's full live open
 // read of every work leg, with the per-candidate Get fan-out replaced by one
 // batched IN-list re-verify per leg.
-func (l *routeRecoveryLane) backstopPass(plan storeref.ResolvedPlan, reason string) routeRecoveryReport {
-	return l.backstopPassOnPlane(plan, reason, reconcilePlane)
+func (l *routeRecoveryLane) backstopPass(ctx context.Context, plan storeref.ResolvedPlan, reason string) routeRecoveryReport {
+	return l.backstopPassOnPlane(ctx, plan, reason, reconcilePlane)
 }
 
 // backstopPassOnPlane is the scan restricted to one plane's legs. Only the
 // convergence lane's plane is used in production; the parameter exists so the
 // invariant can be asserted from both sides of it.
-func (l *routeRecoveryLane) backstopPassOnPlane(plan storeref.ResolvedPlan, reason string, plane storePlane) routeRecoveryReport {
+//
+// Once ctx ends it reads no further leg, and the pass reports itself partial.
+func (l *routeRecoveryLane) backstopPassOnPlane(ctx context.Context, plan storeref.ResolvedPlan, reason string, plane storePlane) routeRecoveryReport {
 	report := routeRecoveryReport{lane: "backstop", reason: reason}
 	var errs []error
-	partial, walkErr := walkPlaneLegs(plan, plane, func(leg planeLeg) error {
+	partial, walkErr := walkPlaneLegsContext(ctx, plan, plane, func(leg planeLeg) error {
 		report.legs++
 		legReport := l.backstopLeg(leg)
 		report.candidates += legReport.candidates

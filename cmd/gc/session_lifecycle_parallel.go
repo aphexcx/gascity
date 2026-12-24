@@ -363,6 +363,7 @@ func (p startPhaseTimings) formatLog() string {
 }
 
 type startExecutionOptions struct {
+	controllerStartedAt            time.Time
 	async                          bool
 	asyncFollowUp                  func()
 	asyncLimiter                   *asyncStartLimiter
@@ -488,6 +489,13 @@ func resolveStartStabilityWaiter(waiter startStabilityWaiter) startStabilityWait
 func withWarmClaimProbe(probe warmClaimTriggerProbe) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.warmClaimProbe = probe
+	}
+}
+
+func withControllerStartedAt(start time.Time) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		// last_woke_at is persisted at RFC3339 second precision.
+		opts.controllerStartedAt = start.Truncate(time.Second)
 	}
 }
 
@@ -1575,6 +1583,13 @@ func resolvePreparedTaskWorkDir(
 	store beads.Store,
 	workDirResolver taskWorkDirResolver,
 ) string {
+	// A task assigned to a persistent name can still carry its previous
+	// worker's checkout. Keep the session's own directory across restarts,
+	// whether the name came from configuration or a manual alias.
+	manualAlias := (candidate.tp.ManualSession || isManualSessionInfo(candidate.info)) && strings.TrimSpace(candidate.info.Alias) != ""
+	if isNamedSessionInfo(candidate.info) || strings.TrimSpace(candidate.tp.ConfiguredNamedIdentity) != "" || manualAlias {
+		return ""
+	}
 	// Prepared drain items only: the item step's copied metadata can still name
 	// the launcher checkout before prepare-worktree runs. Deliberately NOT the
 	// full resolveTaskBeadWorkDir chain — that would put the trigger bead ahead

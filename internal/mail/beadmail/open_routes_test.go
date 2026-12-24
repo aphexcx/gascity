@@ -118,7 +118,8 @@ func TestOpenRoutesReportsAFailedRead(t *testing.T) {
 	}
 }
 
-// GetMany answers for each id as Get does, from one list of exactly those ids.
+// GetMany answers for each id as Get does, from one list of exactly those ids,
+// and leaves out only the ids that list did not return.
 func TestGetManyAnswersAsGetInOneRead(t *testing.T) {
 	store := beads.NewMemStore()
 	p := New(store)
@@ -146,13 +147,39 @@ func TestGetManyAnswersAsGetInOneRead(t *testing.T) {
 	if len(queries) != 1 || !slices.Equal((<-queries).IDs, ids) {
 		t.Error("want one list, of the four ids")
 	}
-	for _, id := range ids {
-		want, err := p.Get(id)
-		if msg, ok := got[id]; ok != (err == nil) || (ok && !reflect.DeepEqual(msg, want)) {
-			t.Errorf("GetMany[%s] = %+v, %v; Get = %+v, %v", id, msg, ok, want, err)
+	for _, id := range ids[:3] {
+		msg, err := p.Get(id)
+		if want := (GetResult{Message: msg, Err: err}); !reflect.DeepEqual(got[id], want) {
+			t.Errorf("GetMany[%s] = %+v, want Get's %+v", id, got[id], want)
 		}
+	}
+	if err := got[closed.ID].Err; !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("archived message: err = %v, want mail.ErrNotFound", err)
+	}
+	if answer, ok := got["gc-none"]; ok || len(got) != 3 {
+		t.Errorf("%d answers, one for an id the store does not have: %+v", len(got), answer)
 	}
 	if none, err := New(&listRecorder{Store: store, queries: queries}).GetMany(nil); len(none) != 0 || err != nil || len(queries) != 0 {
 		t.Errorf("for no ids: %v, %v after %d lists, want nothing and no list", none, err, len(queries))
+	}
+}
+
+// twoRowStore holds one id in two rows: an open message, then a closed copy.
+type twoRowStore struct{ beads.Store }
+
+func (twoRowStore) List(beads.ListQuery) ([]beads.Bead, error) {
+	return []beads.Bead{
+		{ID: "gc-1", Type: messageBeadType, Status: "open", Title: "unread"},
+		{ID: "gc-1", Type: messageBeadType, Status: "closed", Title: "unread"},
+	}, nil
+}
+
+func TestGetManyKeepsTheFirstRowOfAnID(t *testing.T) {
+	got, err := New(twoRowStore{}).GetMany([]string{"gc-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answer := got["gc-1"]; answer.Err != nil || answer.Message.Subject != "unread" {
+		t.Errorf("answer = %+v, want the open message", answer)
 	}
 }

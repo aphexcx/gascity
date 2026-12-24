@@ -3221,15 +3221,43 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 					}
 					fmt.Fprintf(stdout, "Stopped restart-requested session '%s'\n", name) //nolint:errcheck
-					// Yield this tick so the kill and the next wake run
-					// on separate reconciler passes; the new start should
-					// not race the tmux alias release.
-					continue
+					// Start again in this pass only once nothing of the old
+					// runtime is left: a start that finds its name adopts it
+					// and drops the reset, and a tracked drain completes at
+					// the end of this pass, over the new start.
+					waitReason := errRestartDraining
+					if dt == nil || dt.get(id) == nil {
+						waitReason = confirmRestartRuntimeReleased(ctx, sp, name)
+					}
+					if waitReason != nil {
+						fmt.Fprintf(stderr, "session reconciler: stopped restart-requested %s, but its start waits for a later pass: %v\n", name, waitReason) //nolint:errcheck
+						if reconcileOpts.asyncFollowUp != nil {
+							reconcileOpts.asyncFollowUp()
+						}
+						continue
+					}
+					running, alive = false, false
+					// The stop was deliberate. Left awake, the state heal below
+					// would read it as a crash and, for all but always-on named
+					// sessions, clear the key rotated above. The reset marker is
+					// the wake reason the next pass would act on: without it a
+					// pool session between beads has none and can be closed as
+					// finished. An on-demand named session keeps waiting for
+					// demand or the next pass (#2345).
+					stopped := sessionpkg.MetadataPatch{"state": string(sessionpkg.StateAsleep)}
+					if !isNamedSessionInfo(infoByID[id]) || namedSessionModeInfo(infoByID[id]) == "always" {
+						stopped[sessionpkg.ResetCommittedAtKey] = batch[sessionpkg.ResetCommittedAtKey]
+					}
+					if err := sessionFrontDoor(store).ApplyPatch(id, stopped); err != nil {
+						fmt.Fprintf(stderr, "session reconciler: recording the stop of restart-requested %s: %v\n", name, err) //nolint:errcheck
+					}
+					// The runtime is gone whether or not that write landed.
+					tick.apply(id, stopped)
 				}
-				// Runtime was already dead — no kill happened, no alias
-				// release to wait on. Fall through so the wake decision
-				// can pick up the freshly cleared metadata and emit a
-				// start_candidate on this same tick. See #2345.
+				// Nothing holds the name now: the runtime was already dead
+				// (#2345), or its release was just confirmed. Fall through so
+				// the wake decision can pick up the freshly cleared metadata
+				// and emit a start_candidate on this same tick.
 			}
 		}
 
@@ -3291,27 +3319,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 		tick.apply(id, detachedPatch)
 
-		// Stability check: detect rapid crash after state healing. Rate-limit
-		// detection intentionally ran above before healState.
-		// checkStability returns the write-returns-Info result (Step 6d); the input
-		// Info unchanged when no stability event was recorded, so the assignment on the
-		// true branch is the only snapshot advance. Pre-pass-masked (STEP6-PREPASS-AUDIT group 2).
-		if stabInfo, stab := checkStability(infoByID[id], cfg, alive, dt, sessFront, clk, nil); stab {
-			tick.set(id, stabInfo)
-			continue // rapid exit recorded, skip further processing
-		}
-
-		// Churn check: detect context exhaustion death spiral.
-		// Fires for sessions that survived past stabilityThreshold but
-		// died before churnProductivityThreshold — alive long enough to
-		// not be a rapid crash, but too short to be productive.
-		// Assign checkChurn's write-returns-Info result regardless of the bool —
-		// ExitProductiveDeath may clear churn_count (the default rapid-crash path
-		// returns the input Info unchanged). Pre-pass-masked (STEP6-PREPASS-AUDIT group 5).
-		churnInfo, churn := checkChurn(infoByID[id], cfg, alive, dt, sessFront, clk)
-		tick.set(id, churnInfo)
-		if churn {
-			continue // churn recorded, skip further processing
+		// Consume the wake stamp on the same snapshot used by the wake decision.
+		facts := sessionExitFactsInfo(infoByID[id], cfg, alive, dt, clk, reconcileOpts.controllerStartedAt)
+		exitInfo, exit := checkSessionExit(infoByID[id], cfg, facts, sessFront, clk)
+		tick.set(id, exitInfo)
+		if exit == sessionpkg.ExitRapidCrash || exit == sessionpkg.ExitChurn {
+			continue
 		}
 
 		// Clear wake failures for sessions that have been stable long enough.

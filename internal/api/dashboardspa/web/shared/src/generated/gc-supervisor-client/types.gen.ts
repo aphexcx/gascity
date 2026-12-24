@@ -922,7 +922,7 @@ export type EventEmitRequest = {
     type: string;
 };
 
-export type EventPayload = AdapterEventPayload | BackendCredentialResolvedPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BeadsSchemaMigrationPendingPayload | BlockedRecomputedPayload | BoundEventPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundDroppedEventPayload | InboundDuplicateEventPayload | InboundEventPayload | InboundNotSubmittedEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionCreateSucceededPayload | SessionDemandClaimDivergencePayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionResetStalledPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkerOperationEventPayload;
+export type EventPayload = AdapterEventPayload | BackendCredentialResolvedPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BeadsSchemaMigrationPendingPayload | BlockedRecomputedPayload | BoundEventPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundDroppedEventPayload | InboundDuplicateEventPayload | InboundEventPayload | InboundNotSubmittedEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionCreateSucceededPayload | SessionDemandClaimDivergencePayload | SessionDialogUnansweredPayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionResetStalledPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkerOperationEventPayload;
 
 export type EventRotateAnchor = {
     /**
@@ -1535,17 +1535,21 @@ export type InboundDelivery = {
 };
 
 export type InboundDeliveryMember = {
+    acknowledged_at?: string;
     delivered_bytes: number;
     digest: string;
     error?: string;
     expected_bytes: number;
     held?: NudgeHeld;
+    pasted_at?: string;
+    queued_at?: string;
     selector?: string;
     session_id: string;
     /**
      * One of delivered, no_route, partial, failed, held, pending. When held, nothing landed: retain the message and retry after the composer clears. The held object carries state, since and age_ms. Never automatically redeliver pending.
      */
     status: string;
+    submitted_at?: string;
     /**
      * When pending, true means this hold cannot progress automatically. Stop polling, do not redeliver, and require operator attention. This restriction does not apply to held: retain the message and retry after the composer clears.
      */
@@ -1591,6 +1595,7 @@ export type InboundReceiptStatus = {
     concluded_at?: string;
     delivery?: InboundDelivery;
     receipt_id: string;
+    session_ids?: Array<string> | null;
     state: 'pending' | 'concluded' | 'unknown';
 };
 
@@ -3278,6 +3283,13 @@ export type SessionDemandClaimDivergencePayload = {
     template: string;
     trigger_bead_id?: string;
     trigger_status_at_drain?: string;
+};
+
+export type SessionDialogUnansweredPayload = {
+    reason: string;
+    session_id?: string;
+    session_name: string;
+    template?: string;
 };
 
 export type SessionDrainAckedWithAssignedWorkPayload = {
@@ -5584,6 +5596,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeSessionCrashed) | ({
     type: 'session.demand_claim_divergence';
 } & TypedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
+    type: 'session.dialog_unanswered';
+} & TypedEventStreamEnvelopeSessionDialogUnanswered) | ({
     type: 'session.drain_acked_with_assigned_work';
 } & TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork) | ({
     type: 'session.drain_fence_unavailable';
@@ -7034,6 +7048,24 @@ export type TypedEventStreamEnvelopeSessionDemandClaimDivergence = {
 };
 
 /**
+ * TypedEventStreamEnvelope session.dialog_unanswered
+ */
+export type TypedEventStreamEnvelopeSessionDialogUnanswered = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionDialogUnansweredPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.dialog_unanswered';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedEventStreamEnvelope session.drain_acked_with_assigned_work
  */
 export type TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork = {
@@ -7731,6 +7763,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeSessionCrashed) | ({
     type: 'session.demand_claim_divergence';
 } & TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
+    type: 'session.dialog_unanswered';
+} & TypedTaggedEventStreamEnvelopeSessionDialogUnanswered) | ({
     type: 'session.drain_acked_with_assigned_work';
 } & TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork) | ({
     type: 'session.drain_fence_unavailable';
@@ -9254,6 +9288,25 @@ export type TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence = {
     subject?: string;
     ts: string;
     type: 'session.demand_claim_divergence';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope session.dialog_unanswered
+ */
+export type TypedTaggedEventStreamEnvelopeSessionDialogUnanswered = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionDialogUnansweredPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.dialog_unanswered';
     workflow?: WorkflowEventProjection;
 };
 
@@ -13447,6 +13500,44 @@ export type PostV0CityByCityNameExtmsgInboundResponses = {
 };
 
 export type PostV0CityByCityNameExtmsgInboundResponse = PostV0CityByCityNameExtmsgInboundResponses[keyof PostV0CityByCityNameExtmsgInboundResponses];
+
+export type GetV0CityByCityNameExtmsgInboundReceiptsData = {
+    body?: never;
+    path: {
+        /**
+         * City name.
+         */
+        cityName: string;
+    };
+    query: {
+        provider: string;
+        account_id: string;
+        scope_id: string;
+        conversation_id: string;
+        parent_conversation_id?: string;
+        kind: ConversationKind;
+        provider_message_id: string;
+    };
+    url: '/v0/city/{cityName}/extmsg/inbound/receipts';
+};
+
+export type GetV0CityByCityNameExtmsgInboundReceiptsErrors = {
+    /**
+     * Error
+     */
+    default: ErrorModel;
+};
+
+export type GetV0CityByCityNameExtmsgInboundReceiptsError = GetV0CityByCityNameExtmsgInboundReceiptsErrors[keyof GetV0CityByCityNameExtmsgInboundReceiptsErrors];
+
+export type GetV0CityByCityNameExtmsgInboundReceiptsResponses = {
+    /**
+     * OK
+     */
+    200: InboundReceiptStatus;
+};
+
+export type GetV0CityByCityNameExtmsgInboundReceiptsResponse = GetV0CityByCityNameExtmsgInboundReceiptsResponses[keyof GetV0CityByCityNameExtmsgInboundReceiptsResponses];
 
 export type GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdData = {
     body?: never;

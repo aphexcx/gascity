@@ -89,13 +89,15 @@ func stopCityNudgePollers(cityPath string) error {
 	return errors.Join(errs...)
 }
 
-// stopCityNudgePoller terminates the poller pidPath names, if it is live and
-// is cityPath's poller for that file. It holds the directory-level poller lock
-// the spawn and lease paths take, so no replacement poller starts while this
-// one is being stopped. Once the poller is gone its PID file is removed; the
-// directory-level pollers.lock inode stays, as in reapStaleNudgePollers.
+// stopCityNudgePoller snapshots the PID under the spawn locks, releases them
+// while signaling and waiting, then rechecks ownership before removing it.
 func stopCityNudgePoller(cityPath, pidPath string) error {
-	return nudgepoller.WithPIDLock(pidPath, func() error {
+	return stopCityNudgePollerWith(cityPath, pidPath, signalNudgePollerAndWait)
+}
+
+func stopCityNudgePollerWith(cityPath, pidPath string, stop func(int, func([]string) bool) error) error {
+	var pid int
+	if err := nudgepoller.WithPIDLock(pidPath, func() error {
 		data, err := os.ReadFile(pidPath)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -103,17 +105,31 @@ func stopCityNudgePoller(cityPath, pidPath string) error {
 		if err != nil {
 			return fmt.Errorf("read nudge poller pid %q: %w", pidPath, err)
 		}
-		var pid int
-		if n, parseErr := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); parseErr != nil || n != 1 || pid <= 0 {
-			// No process to stop; reapStaleNudgePollers owns stale-file cleanup.
+		if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); err != nil {
+			pid = 0 // The reaper owns malformed PID files.
+		}
+		return nil
+	}); err != nil || pid <= 0 {
+		return err
+	}
+
+	isPoller := nudgepoller.FileStemMatcher(cityPath, strings.TrimSuffix(filepath.Base(pidPath), ".pid"))
+	if !pidutil.AliveWithCmdline(pid, isPoller) {
+		return nil
+	}
+	if err := stop(pid, isPoller); err != nil {
+		return fmt.Errorf("stopping nudge poller pid %d (%s): %w", pid, pidPath, err)
+	}
+	return nudgepoller.WithPIDLock(pidPath, func() error {
+		data, err := os.ReadFile(pidPath)
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		isPoller := nudgepoller.FileStemMatcher(cityPath, strings.TrimSuffix(filepath.Base(pidPath), ".pid"))
-		if !pidutil.AliveWithCmdline(pid, isPoller) {
-			return nil
+		if err != nil {
+			return fmt.Errorf("rechecking nudge poller pid %q: %w", pidPath, err)
 		}
-		if err := signalNudgePollerAndWait(pid, isPoller); err != nil {
-			return fmt.Errorf("stopping nudge poller pid %d (%s): %w", pid, pidPath, err)
+		if strings.TrimSpace(string(data)) != fmt.Sprint(pid) || pidutil.AliveWithCmdline(pid, isPoller) {
+			return nil
 		}
 		if err := os.Remove(pidPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove stopped nudge poller pid %q: %w", pidPath, err)

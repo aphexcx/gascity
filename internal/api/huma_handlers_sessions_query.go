@@ -312,7 +312,9 @@ func (s *Server) humaHandleSessionTranscript(ctx context.Context, input *Session
 				Pagination:         history.Pagination,
 			}, input.IncludeThinking)
 			resp := structuredTranscriptResponseFromEvent(projection)
-			cachePut(resp)
+			if !history.TranscriptMetaPending {
+				cachePut(resp)
+			}
 			return &IndexOutput[sessionTranscriptGetResponse]{
 				Index: s.latestIndex(),
 				Body:  resp,

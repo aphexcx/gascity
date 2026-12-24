@@ -986,7 +986,7 @@ func nextWorkflowServeBeads(cityPath, workQuery, dir string, env map[string]stri
 	if workQuery == "" {
 		return nil, nil
 	}
-	if queue, handled, err := tryControlReadyFromCacheOrFallback(workQuery, dir, env); handled {
+	if queue, handled, err := tryControlReadyFromCacheOrFallback(cityPath, workQuery, dir, env); handled {
 		return queue, err
 	}
 	output, err := shellWorkQueryForCity(cityPath, workQuery, dir, mergeRuntimeEnv(os.Environ(), env))

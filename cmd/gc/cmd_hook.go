@@ -91,6 +91,7 @@ verbatim.`,
 	}
 	cmd.Flags().DurationVar(&opts.Timeout, "timeout", defaultHookRunTimeout, "hard timeout for the managed hook command")
 	cmd.Flags().IntVar(&opts.TimeoutExitCode, "timeout-exit-code", 124, "exit code to return when the managed hook command times out")
+	cmd.Flags().BoolVar(&opts.OptionalPack, "optional-pack", false, "run only a discovered pack command, silently succeeding if absent")
 	return cmd
 }
 
@@ -99,6 +100,17 @@ const defaultHookRunTimeout = 15 * time.Second
 type hookRunOptions struct {
 	Timeout         time.Duration
 	TimeoutExitCode int
+	OptionalPack    bool
+}
+
+const optionalPackHookEnv = "GC_HOOK_OPTIONAL_PACK"
+
+// optionalPackHookMissing runs in the timed child, after both eager and lazy
+// discovery. Only pack leaves accept arbitrary arguments. A namespace alone
+// would print help into the provider's context.
+func optionalPackHookMissing(root *cobra.Command, args []string) bool {
+	cmd, _, err := root.Find(args)
+	return err != nil || !cmd.DisableFlagParsing || cmd.Annotations[productMetricsClassAnnotation] != packCommandClassificationValue
 }
 
 var (
@@ -134,6 +146,9 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// --inject, nudge drain, mail check — is read-only and unaffected.
 	outputEnd := "\n" + rand.Text() + "\n"
 	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1", hookOutputEndEnv+"="+outputEnd)
+	if opts.OptionalPack {
+		cmd.Env = append(cmd.Env, optionalPackHookEnv+"=1")
+	}
 	// Read the provider's hook stdin FULLY into a buffer before running the
 	// wrapped command, then hand it that buffer. Forwarding the live stdin
 	// (cmd.Stdin = stdin) let the wrapped command exit — on its fast path or on
@@ -170,6 +185,8 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	cmd.WaitDelay = 2 * time.Second
 	prepareProviderOpCommand(cmd)
 	disableProductMetricsForChild(cmd)
+	mailAckPlan := prepareHookRunMailAck(args, cmd)
+	defer mailAckPlan.Cleanup()
 
 	err = cmd.Run()
 	output, complete := cutHookOutput(childOut.Bytes(), outputEnd)
@@ -177,6 +194,7 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// child finished and produced complete output, so report success and flush.
 	if err == nil {
 		_, _ = stdout.Write(output) //nolint:errcheck
+		mailAckPlan.Commit()
 		return 0
 	}
 	if ctx.Err() == context.DeadlineExceeded {

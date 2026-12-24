@@ -78,6 +78,9 @@ type ExitFacts struct {
 	// LastWokeAt is the raw last_woke_at metadata (RFC3339). Empty or
 	// unparseable values disable exit tracking entirely.
 	LastWokeAt string
+	// WokeBeforeControllerStart means this controller cannot measure the
+	// run's lifetime because the elapsed time may include host downtime.
+	WokeBeforeControllerStart bool
 	// Now is the tick clock reading.
 	Now time.Time
 	// StabilityThreshold bounds the rapid-crash window; deaths inside it
@@ -110,6 +113,9 @@ func DecideSessionExit(f ExitFacts) ExitOutcome {
 		case ScreenRateLimit:
 			return ExitRateLimitQuarantine
 		}
+	}
+	if f.WokeBeforeControllerStart {
+		return ExitNone
 	}
 	if crashCandidate && f.Now.Sub(woke) < f.StabilityThreshold {
 		return ExitRapidCrash

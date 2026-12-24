@@ -23,7 +23,9 @@ import (
 // regression test required across T1-T5: when [dispatch] confirm is absent,
 // existing verbs must emit the exact same stdout/stderr bytes and exit codes
 // as the base build, write no dispatch metadata keys, emit no new event types,
-// and create no files under .gc/dispatch.
+// and create no files under .gc/dispatch. The one exception is independent of
+// the switch: a slung ticket the ready query leaves out ends with its NOT
+// CLAIMABLE line and exit 4 instead of a bare "Slung".
 //
 // On the unchanged origin/integration base this test passes by construction;
 // each stacked build (T1-T5) runs it unchanged and grows it as new verbs are
@@ -37,11 +39,18 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 		"mail.notify",
 		"mail.reader_ticket",
 		"mail.reader_session",
+		"mail.sender_ticket",
+		"mail.sender_session",
+		"mail.sent_at",
+		"mail.attempts",
 		"mail.ack_at",
 		"mail.ack_session",
 		"mail.ack_incarnation",
 		"mail.ack_kind",
 		"mail.returned_at",
+		"mail.returned_reason",
+		"mail.returned_to",
+		"mail.is_return",
 	}
 	forbiddenEventTypes := map[string]bool{
 		"mail.acked":       true,
@@ -531,17 +540,21 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 			{ID: "t-blk", Title: "open blocker", Type: "task", Status: "open"},
 			{ID: "t-202", Title: "assigned task", Type: "task", Status: "open", Assignee: "mayor"},
 			asleepSess,
-		}, nil)
+		}, []beads.Dep{{IssueID: "t-201", DependsOnID: "t-blk", Type: "blocks"}})
 		deps, stdout, stderr := testDeps(cfg, sp, runner.run)
 		deps.CityPath = cityDir
 		deps.Events = rec
 		deps.Store = store
 
+		// The NOT CLAIMABLE line and its exit code do not depend on the
+		// [dispatch] confirm switch: a blocked ticket is routed and named,
+		// never left at a bare "Slung". The switch-off contract below (no
+		// claim field, no wake request, no dispatch stamp) still holds.
 		code := doSling(testOpts(a, "t-201"), deps, store, stdout, stderr)
-		if code != 0 {
-			t.Fatalf("switch-off blocked doSling exit = %d, want 0; stderr=%q", code, stderr.String())
+		if code != slingExitNotClaimable {
+			t.Fatalf("switch-off blocked doSling exit = %d, want %d; stderr=%q", code, slingExitNotClaimable, stderr.String())
 		}
-		if got, want := stdout.String(), "Auto-convoy gc-1\nSlung t-201 → worker\n"; got != want {
+		if got, want := stdout.String(), "Auto-convoy gc-1\nSlung t-201 → worker\nNOT CLAIMABLE: t-201 is blocked by t-blk (open task)\n"; got != want {
 			t.Fatalf("switch-off blocked doSling stdout = %q, want %q", got, want)
 		}
 
@@ -619,6 +632,115 @@ echo "bd:$*"
 			t.Fatalf("doBd(reopen t-routed) stderr = %q, want empty", stderr.String())
 		}
 		assertNoDispatchArtifacts(t, cityDir, nil, nil)
+	})
+
+	t.Run("mail send notify reply read and hook run switch off", func(t *testing.T) {
+		cityDir, store := setupMailAckTestCity(t, false, "mayor", "worker", "clerk")
+		mayorSess := createTestSessionBead(t, store, "mayor", "mayor", "active", "1", "")
+		workerSess := createTestSessionBead(t, store, "worker", "worker", "active", "2", "")
+		clerkSess := createTestSessionBead(t, store, "clerk", "clerk", "active", "1", "")
+		deadSess := createTestSessionBead(t, store, "dead-lane", "worker", "closed", "1", "")
+		if err := store.Close(deadSess.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. mail send --notify with failed notify: exits 0 and prints exact base bytes.
+		t.Setenv("GC_SESSION", "ssh:")
+		t.Setenv("GC_SESSION_ID", mayorSess.ID)
+		t.Setenv("GC_ALIAS", "mayor")
+		t.Setenv("GC_AGENT", "mayor")
+
+		var stdout, stderr bytes.Buffer
+		root := newRootCmd(&stdout, &stderr)
+		root.SetArgs([]string{"mail", "send", "worker", "-s", "ping", "-m", "hello", "--notify"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("switch-off mail send --notify failed: %v; stderr=%q", err, stderr.String())
+		}
+		fields := strings.Fields(stdout.String())
+		if len(fields) != 5 || fields[0] != "Sent" || fields[1] != "message" || fields[3] != "to" || fields[4] != "worker" {
+			t.Fatalf("switch-off mail send --notify stdout = %q, want 'Sent message <id> to worker'", stdout.String())
+		}
+		msgID := fields[2]
+		if !strings.Contains(stderr.String(), "gc mail send: nudge failed:") {
+			t.Fatalf("switch-off mail send --notify stderr = %q, want nudge failed diagnostic", stderr.String())
+		}
+
+		// 2. mail send to ended session ID: not refused when switch is off.
+		stdout.Reset()
+		stderr.Reset()
+		root = newRootCmd(&stdout, &stderr)
+		root.SetArgs([]string{"mail", "send", deadSess.ID, "-s", "legacy", "-m", "stored anyway"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("switch-off mail send to ended session failed: %v; stderr=%q", err, stderr.String())
+		}
+		if !strings.HasPrefix(stdout.String(), "Sent message ") || !strings.HasSuffix(stdout.String(), " to "+deadSess.ID+"\n") {
+			t.Fatalf("switch-off mail send to ended session stdout = %q", stdout.String())
+		}
+
+		// 3. mail reply --notify with failed notify: exits 0 and prints exact base bytes.
+		t.Setenv("GC_SESSION_ID", workerSess.ID)
+		t.Setenv("GC_ALIAS", "worker")
+		t.Setenv("GC_AGENT", "worker")
+		stdout.Reset()
+		stderr.Reset()
+		root = newRootCmd(&stdout, &stderr)
+		root.SetArgs([]string{"mail", "reply", msgID, "-m", "ack", "--notify"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("switch-off mail reply --notify failed: %v; stderr=%q", err, stderr.String())
+		}
+		if !strings.HasPrefix(stdout.String(), "Replied to "+msgID+" — sent message ") || !strings.HasSuffix(stdout.String(), " to mayor\n") {
+			t.Fatalf("switch-off mail reply --notify stdout = %q", stdout.String())
+		}
+
+		// 4. gc hook run -- mail check --inject: prints exact base bytes and writes no ack metadata or events.
+		childScript := makeHookRunTestChildScript(t)
+		origExec := hookRunExecutable
+		hookRunExecutable = func() (string, error) { return childScript, nil }
+		t.Cleanup(func() { hookRunExecutable = origExec })
+		stdout.Reset()
+		stderr.Reset()
+		if code := cmdHookRun([]string{"mail", "check", "--inject"}, hookRunOptions{Timeout: 10 * time.Second}, nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("switch-off cmdHookRun exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "<system-reminder>") || !strings.Contains(stdout.String(), msgID) {
+			t.Fatalf("switch-off cmdHookRun stdout missing expected reminder:\n%s\nstderr=%q", stdout.String(), stderr.String())
+		}
+
+		// 5. mail read by non-recipient (clerk): marks read as today and writes no ack metadata.
+		t.Setenv("GC_SESSION_ID", clerkSess.ID)
+		t.Setenv("GC_ALIAS", "clerk")
+		t.Setenv("GC_AGENT", "clerk")
+		stdout.Reset()
+		stderr.Reset()
+		if code := cmdMailReadWithJSON([]string{msgID}, false, &stdout, &stderr); code != 0 {
+			t.Fatalf("switch-off non-recipient read exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		store2, err := openCityStoreAt(cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closeBeadStoreHandle(store2) }()
+		gotMsg, err := beadmail.New(store2).Get(msgID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !gotMsg.Read {
+			t.Fatalf("switch-off non-recipient read must preserve base behavior (mark read)")
+		}
+
+		// 6. mailReminderItem with switch off prints exact base message.
+		offItem := mailReminderItem(nudgeTarget{cfg: &config.City{}, agent: config.Agent{Name: "worker"}}, "mayor", msgID, time.Now())
+		if offItem.Message != "You have mail from mayor" {
+			t.Fatalf("switch-off mailReminderItem = %q, want %q", offItem.Message, "You have mail from mayor")
+		}
+
+		// No new dispatch metadata, no .gc/dispatch, no new events in events.jsonl.
+		assertNoDispatchArtifacts(t, cityDir, store2, nil)
+		for _, ev := range readCityEventTypes(t, cityDir) {
+			if forbiddenEventTypes[ev.Type] {
+				t.Errorf("switch-off emitted forbidden event %q", ev.Type)
+			}
+		}
 	})
 }
 

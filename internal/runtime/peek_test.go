@@ -5,6 +5,29 @@ import (
 	"testing"
 )
 
+func TestComposerHintCandidateLightSuggestion(t *testing.T) {
+	const first = "\x1b[7mw\x1b[0m"
+	for _, tc := range []struct {
+		name, input string
+		wantRow     int
+	}{
+		{"inverse caret and light grey suffix", first + "\x1b[38;2;95;95;95mrite tests\x1b[39m", 1},
+		{"accepted suggestion with caret moved back", first + "rite tests", -1},
+		{"uniform light grey", "\x1b[38;2;95;95;95mwrite tests\x1b[39m", -1},
+		{"faint inverse caret", "\x1b[2;7mw\x1b[0;38;2;95;95;95mrite tests\x1b[39m", -1},
+		{"bright black", first + "\x1b[90mrite tests\x1b[39m", -1},
+		{"other RGB grey", first + "\x1b[38;2;96;96;96mrite tests\x1b[39m", -1},
+		{"other indexed grey", first + "\x1b[38;5;246mrite tests\x1b[39m", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text, row := ComposerHintCandidate("────\n❯\u00a0" + tc.input + "\n────")
+			if row != tc.wantRow || text != "────\n❯\u00a0write tests\n────" {
+				t.Fatalf("candidate = %q, row %d, want text retained and row %d", text, row, tc.wantRow)
+			}
+		})
+	}
+}
+
 func TestRenderPeek(t *testing.T) {
 	// Measured frame/prompt colors (2026-10-30) and the recorded SGR 2
 	// suggestion (2026-10-29); text is synthetic, not a live transcript.

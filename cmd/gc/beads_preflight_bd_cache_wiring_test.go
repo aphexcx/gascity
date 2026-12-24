@@ -7,8 +7,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -40,7 +43,10 @@ func TestPreflightCheckAnswersAsUncachedAcrossRunnerInputMoves(t *testing.T) {
 		}},
 		{name: "city scope-ownership journal changes", move: func(t *testing.T, w *preflightWiringCity) {
 			w.writeFile(t, filepath.Join(w.city, ".gc", scopeOwnershipFile),
-				fmt.Sprintf(`{"version":1,"scopes":{%q:{"scope_path":%q,"lifecycle_owner":"provider","state":"ready"}}}`, w.rig, w.rig))
+				fmt.Sprintf(`{"version":1,"scopes":{%q:{"scope_path":%q,"lifecycle_owner":"provider","state":"ready"}}}`, "path:"+w.rig, w.rig))
+			if _, ok, err := loadProviderScopeOwnershipJournal(w.city); err != nil || !ok {
+				t.Fatalf("load ownership journal: found %t, err %v", ok, err)
+			}
 		}},
 		{name: "rig proxied_server_client_info.json appears", move: func(t *testing.T, w *preflightWiringCity) {
 			w.writeFile(t, filepath.Join(w.rig, ".beads", "proxied_server_client_info.json"), `{"proxy_port":4711}`)
@@ -76,6 +82,138 @@ func TestPreflightCheckAnswersAsUncachedAcrossRunnerInputMoves(t *testing.T) {
 			}
 		})
 	}
+}
+
+func workspacePathTOML(path string) string {
+	return "[workspace]\nname = \"wiring\"\n[workspace.env]\nPATH = " + strconv.Quote(path) + "\n[beads]\nprovider = \"bd\"\n"
+}
+
+// A proxied rig has a separate cached projection, but inherits the city's bd.
+func TestProxiedRigRuntimeEnvRefreshesBDPin(t *testing.T) {
+	w := newPreflightWiringCity(t)
+	t.Cleanup(func() { forgetProxiedScopeRuntimeEnv(w.city) })
+	first := t.TempDir()
+	// Installing bd must advance the directory mtime even on a coarse clock.
+	past := time.Unix(1700000000, 0)
+	if err := os.Chtimes(first, past, past); err != nil {
+		t.Fatal(err)
+	}
+	path := first + string(os.PathListSeparator) + filepath.Dir(w.pinned)
+	w.writeFile(t, filepath.Join(w.city, "city.toml"), workspacePathTOML(path))
+	stamp := proxiedScopeRuntimeEnvStamp(w.city, w.rig)
+	cfg, err := (bdEnvOptions{}).pinConfig(w.city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pin proxiedBDPin
+	seed := map[string]string{}
+	if err := pin.resolve(cfg, false, seed); err != nil {
+		t.Fatal(err)
+	}
+	if got := seed["BD_BIN"]; got != w.pinned {
+		t.Fatalf("initial rig BD_BIN = %q, want %q", got, w.pinned)
+	}
+	pin.remember(w.city, w.rig, stamp, seed)
+	next := filepath.Join(first, "bd")
+	w.writeBD(t, next, beadstest.NewerSeriesBDVersion(), "proxied-server")
+	env, err := bdRuntimeEnvForRigWithError(w.city, nil, w.rig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := env["BD_BIN"]; got != next {
+		t.Fatalf("cached rig BD_BIN = %q, want %q", got, next)
+	}
+}
+
+// A proxied city's environment may outlive the executable selected by PATH.
+// A later config refresh must never uncover a stale version under the new key.
+func TestPreflightCheckFollowsProxiedBDUpgrade(t *testing.T) {
+	linked, newer := beadstest.LinkedSeriesBDVersion(), beadstest.NewerSeriesBDVersion()
+	for _, tc := range []struct {
+		name             string
+		ambient, inPlace bool
+	}{
+		{name: "earlier PATH directory"},
+		{name: "initially empty workspace PATH", ambient: true},
+		{name: "same size and mtime", inPlace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newPreflightWiringCity(t)
+			t.Cleanup(func() { forgetProxiedScopeRuntimeEnv(w.city) })
+			w.writeFile(t, filepath.Join(w.city, ".beads", "metadata.json"),
+				`{"database":"dolt","backend":"dolt","dolt_mode":"proxied-server","dolt_database":"hq","project_id":"wiring"}`)
+			state := desiredCityDoltConfigState(w.city, config.DoltConfig{}, "hq")
+			if err := ensureCanonicalScopeConfigState(fsys.OSFS{}, w.city, state); err != nil {
+				t.Fatal(err)
+			}
+			first := t.TempDir()
+			next := filepath.Join(first, "bd")
+			path, old := first, w.ambient
+			if tc.inPlace {
+				old = next
+			} else if !tc.ambient {
+				path += string(os.PathListSeparator) + filepath.Dir(w.pinned)
+				old = w.pinned
+			}
+			w.writeBD(t, old, linked, "proxied-server")
+			info, err := os.Stat(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := workspacePathTOML(path)
+			cityTOML := filepath.Join(w.city, "city.toml")
+			w.writeFile(t, cityTOML, body)
+			check := func() contract.PreflightResult {
+				t.Helper()
+				result, err := newBeadsPreflightChecker(w.city, "bd").Check(w.city)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			// Proxied schema admission can degrade the overall verdict even
+			// when the version gate passes. Use the uncached verdict as baseline.
+			before := check()
+			baseline := uncachedPreflightCheck(t, w.city, "bd", w.city)
+			requireBDSeries(t, before, baseline.Verdict, contract.PreflightCheckPass, linked)
+			w.writeBD(t, next, newer, "proxied-server")
+			if tc.inPlace {
+				if err := os.Chtimes(next, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+				updated, err := os.Stat(next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if updated.Size() != info.Size() || !updated.ModTime().Equal(info.ModTime()) {
+					t.Fatal("in-place upgrade did not preserve size and mtime")
+				}
+			}
+			afterInstall := check()
+			w.writeFile(t, cityTOML, body+"\n# refresh\n")
+			got := check()
+			want := uncachedPreflightCheck(t, w.city, "bd", w.city)
+			requireBDSeries(t, want, contract.PreflightVerdictBlocked, contract.PreflightCheckFail, newer)
+			if diff := preflightBDAnswerDiff(got, want); diff != "" {
+				t.Errorf("after config refresh:\n%s", diff)
+			}
+			requireBDSeries(t, afterInstall, contract.PreflightVerdictBlocked, contract.PreflightCheckFail, newer)
+		})
+	}
+}
+
+func requireBDSeries(t *testing.T, result contract.PreflightResult, verdict contract.PreflightVerdict, state contract.PreflightCheckState, version string) {
+	t.Helper()
+	for _, check := range result.Checks {
+		if check.ID != contract.PreflightCheckBDSeries {
+			continue
+		}
+		if result.Verdict != verdict || check.State != state || check.Details.BDVersion != version {
+			t.Fatalf("got %s, bd_series %s, version %q; want %s, %s, %q", result.Verdict, check.State, check.Details.BDVersion, verdict, state, version)
+		}
+		return
+	}
+	t.Fatal("missing bd_series check")
 }
 
 // preflightWiringCity is a city pinning its own bd through [workspace.env]
@@ -128,15 +266,17 @@ func newPreflightWiringCity(t *testing.T) *preflightWiringCity {
 // shows in the answer.
 func (w *preflightWiringCity) writeBD(t *testing.T, path, version, mode string) {
 	t.Helper()
+	// Keep script size fixed across release numbers of different lengths.
 	script := "#!/bin/sh\n" +
+		fmt.Sprintf("version=%-32q\n", version) +
 		"printf '%s\\n' \"$*\" >> " + strconv.Quote(w.log) + "\n" +
 		"case \"$1\" in\n" +
-		"version) echo \"bd version " + version + " (fake)\" ;;\n" +
+		"version) echo \"bd version $version (fake)\" ;;\n" +
 		"context)\n" +
 		"  backend=\"${BEADS_BACKEND:-dolt}\"\n" +
 		"  mode=\"" + mode + "\"\n" +
 		"  if [ \"${BEADS_DOLT_PROXIED_SERVER:-}\" = \"1\" ]; then mode=\"proxied-server\"; fi\n" +
-		"  printf '{\"backend\":\"%s\",\"dolt_mode\":\"%s\",\"bd_version\":\"" + version + "\",\"schema_version\":1}\\n' \"$backend\" \"$mode\" ;;\n" +
+		"  printf '{\"backend\":\"%s\",\"dolt_mode\":\"%s\",\"bd_version\":\"%s\",\"schema_version\":1}\\n' \"$backend\" \"$mode\" \"$version\" ;;\n" +
 		"*) exit 0 ;;\n" +
 		"esac\n"
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {

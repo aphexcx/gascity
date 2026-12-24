@@ -67,6 +67,55 @@ hook_text = "sometimes"
 	}
 }
 
+// TestHookTextInPackAgentDefaultsIsRefused verifies that hook_text is a city
+// key only: a pack's agent_defaults never reach the prompt hooks, so a pack
+// that sets it, the city's own pack.toml or an imported pack, is refused at
+// load with a word naming city.toml.
+func TestHookTextInPackAgentDefaultsIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		value    string
+		imported bool
+	}{
+		{name: "city_pack_new", value: "new"},
+		{name: "city_pack_out_of_range", value: "sometimes"},
+		{name: "imported_pack_new", value: "new", imported: true},
+		{name: "imported_pack_out_of_range", value: "sometimes", imported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := fsys.NewFake()
+			packBody := "[pack]\nname = \"test\"\nschema = 2\n\n[agent_defaults]\nhook_text = \"" + tc.value + "\"\n"
+			if tc.imported {
+				fs.Files["/city/city.toml"] = []byte("[workspace]\nname = \"test\"\n\n[imports.local]\nsource = \"packs/local\"\n")
+				fs.Files["/city/packs/local/pack.toml"] = []byte(strings.Replace(packBody, "name = \"test\"", "name = \"local\"", 1))
+			} else {
+				fs.Files["/city/city.toml"] = []byte("[workspace]\nname = \"test\"\n")
+				fs.Files["/city/pack.toml"] = []byte(packBody)
+			}
+			_, _, err := LoadWithIncludes(fs, "/city/city.toml")
+			if err == nil {
+				t.Fatalf("LoadWithIncludes accepted [agent_defaults].hook_text = %q in a pack", tc.value)
+			}
+			if want := "[agent_defaults].hook_text is only valid in city.toml"; !strings.Contains(err.Error(), want) {
+				t.Fatalf("error = %v, want it to contain %q", err, want)
+			}
+		})
+	}
+
+	t.Run("city_key_beside_a_pack_still_loads", func(t *testing.T) {
+		fs := fsys.NewFake()
+		fs.Files["/city/city.toml"] = []byte("[workspace]\nname = \"test\"\n\n[agent_defaults]\nhook_text = \"new\"\n")
+		fs.Files["/city/pack.toml"] = []byte("[pack]\nname = \"test\"\nschema = 2\n\n[agent_defaults]\nprovider = \"claude\"\n")
+		cfg, _, err := LoadWithIncludes(fs, "/city/city.toml")
+		if err != nil {
+			t.Fatalf("LoadWithIncludes: %v", err)
+		}
+		if cfg.AgentDefaults.HookText != HookTextNew {
+			t.Fatalf("AgentDefaults.HookText = %q, want %q", cfg.AgentDefaults.HookText, HookTextNew)
+		}
+	})
+}
+
 func TestResolveHookTextValuesAndEnvOverride(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -81,9 +130,13 @@ func TestResolveHookTextValuesAndEnvOverride(t *testing.T) {
 		{"trimmed_case_insensitive_new", " NEW ", "", HookTextNew, true},
 		{"env_always_forces_off", "new", "always", HookTextAlways, false},
 		{"env_always_case_and_space_forces_off", "new", " ALWAYS ", HookTextAlways, false},
-		{"env_new_does_not_enable_when_absent", "", "new", HookTextAlways, false},
-		{"env_new_does_not_enable_when_always", "always", "new", HookTextAlways, false},
+		{"env_new_enables_when_absent", "", "new", HookTextNew, true},
+		{"env_new_enables_when_always", "always", "new", HookTextNew, true},
+		{"env_new_case_and_space_enables", "", " NEW ", HookTextNew, true},
+		{"env_new_keeps_configured_new", "new", "new", HookTextNew, true},
 		{"env_unknown_keeps_configured_new", "new", "bogus", HookTextNew, true},
+		{"env_unknown_keeps_absent_off", "", "bogus", HookTextAlways, false},
+		{"env_unknown_keeps_always_off", "always", "bogus", HookTextAlways, false},
 		{"unknown_config_falls_back_to_always", "bogus", "", HookTextAlways, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -2265,6 +2265,7 @@ gc hook run -- <gc args...> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--optional-pack` | bool |  | run only a discovered pack command, silently succeeding if absent |
 | `--timeout` | duration | `15s` | hard timeout for the managed hook command |
 | `--timeout-exit-code` | int | `124` | exit code to return when the managed hook command times out |
 
@@ -2656,6 +2657,8 @@ gc mail
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
 | [gc mail send](#gc-mail-send) | Send a message to a session alias or human |
+| [gc mail sent](#gc-mail-sent) | List messages sent by the current identity and their delivery states |
+| [gc mail status](#gc-mail-status) | Show delivery and acknowledgement status of a message |
 | [gc mail thread](#gc-mail-thread) | List all messages in a thread |
 
 ## gc mail archive
@@ -2796,8 +2799,9 @@ decided as the receiving city decides a peer's notify request through its API.
 A recipient with a mail_wake_from list is reminded, or started under
 mail_wake_start, only when the list names city:&lt;city&gt;, within its budget of
 three wakes per peer city in 15 minutes; the sender the mail writes is never
-matched against the list. A recipient with no list gets the explicit request
-that --notify makes. Mail for human requests nothing.
+matched against the list. The relay uses --require-listed so a missing or
+empty list declines the request. Without that flag a recipient with no list
+gets the explicit request that --notify makes. Mail for human requests nothing.
 
 A declined request is not an error: the mail stays in the inbox, the reason
 is printed on stderr, and the command exits 0. That covers the list, the
@@ -2824,6 +2828,7 @@ gc mail notify --json --peer hub gm-abc123
 |------|------|---------|-------------|
 | `--json` | bool |  | emit the policy's answer as one JSON object |
 | `--peer` | string |  | the peer city that sent the mail, as a wake list names it after city: |
+| `--require-listed` | bool |  | decline unless the recipient's wake list names the peer city |
 
 ## gc mail peek
 
@@ -2861,12 +2866,15 @@ Reply to a message. The reply is addressed to the original sender.
 
 Local replies inherit the original thread ID. A From of the form CITY/AGENT
 that is not a sender of this city is answered in CITY: the reply starts a new
-message in that city's inbox through the context whose city is CITY. The From
-alone chooses the city, so the answer goes to the city the From names, which
-may not be the city the mail came from. A sender name that contains a slash is
-read as CITY/AGENT. A From that a session or a configured agent of this city
-sent is answered here. If no context matches, two match, or the From also
-matches a local rig or session, the command exits with an error before sending.
+message in that city's inbox through the context whose city is CITY. If no
+context's city is CITY and CITY is the id of the registered key that delivered
+the mail, the reply goes through the context named CITY, and one leading
+"&lt;that context's city&gt;/" is dropped from AGENT. Otherwise the From alone
+chooses the city, so the answer goes to the city the From names, which may not
+be the city the mail came from. A sender name that contains a slash is read as
+CITY/AGENT. A From that a session or a configured agent of this city sent is
+answered here. If no context matches, two match, or the From also matches a
+local rig or session, the command exits with an error before sending.
 To choose the destination yourself, use gc --context CITY mail send AGENT.
 An unqualified From override is indistinguishable from local mail.
 A qualified override is trusted as written.
@@ -2974,7 +2982,55 @@ gc mail send worker -s "disk warning" --dedup "disk-warn:hq"
 | `-m`, `--message` | string |  | message body text ("-" reads it from standard input) |
 | `--notify` | bool |  | request a recipient turn (including a managed wake if not running), even with earlier unread mail |
 | `-s`, `--subject` | string |  | message subject line |
+| `--ticket` | string |  | address the live session currently holding this ticket |
 | `--to` | string |  | recipient address (alternative to positional argument) |
+
+## gc mail sent
+
+List messages sent by the current identity (or --from) with their
+delivery and acknowledgement state. Use --unacked to show only messages still
+waiting for acknowledgement.
+
+Read-only. Changes no store state.
+
+```
+gc mail sent [flags]
+```
+
+**Example:**
+
+```
+gc mail sent --unacked
+gc mail sent --from mayor --unacked --json
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--from` | string |  | sender identity to filter by (default: current identity) |
+| `--json` | bool |  | emit JSON result |
+| `--unacked` | bool |  | show only messages waiting for acknowledgement |
+
+## gc mail status
+
+Show the current delivery state of a message bead (pending, in_flight,
+acked, overdue, or returned) without mutating store state.
+
+Read-only. Works whether [dispatch] confirm is enabled or absent.
+
+```
+gc mail status <id> [flags]
+```
+
+**Example:**
+
+```
+gc mail status gc-42
+gc mail status gc-42 --json
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--json` | bool |  | emit JSON result |
 
 ## gc mail thread
 
@@ -5009,6 +5065,9 @@ cook --attach. Formula slings to a pool (multi-session) target are rejected
 unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
+
+A routed bead no worker can claim (blocked by another bead, or open with a
+shipped gc.work_outcome) prints NOT CLAIMABLE with the cause and exits 4.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead

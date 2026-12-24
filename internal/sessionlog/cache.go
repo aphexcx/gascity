@@ -27,8 +27,7 @@ const (
 	// held in memory simultaneously.
 	transcriptCacheMaxEntries = 16
 
-	// transcriptCacheMaxBytes bounds aggregate on-disk transcript bytes cached
-	// across entries so supervisor RSS remains bounded.
+	// Budget for estimated retained heap across all cached transcripts.
 	transcriptCacheMaxBytes = 192 * 1024 * 1024
 
 	// sampleBytes is the byte length sampled at offset 0 and at resumeOffset to
@@ -93,8 +92,7 @@ type cachedTranscript struct {
 	displayBranch  []*Entry
 	orphaned       map[string]bool
 	hasBranches    bool
-	nodeMap        map[string]*dagNode
-	childrenMap    map[string][]string
+	knownIDs       map[string]bool // both present nodes and referenced parents
 	allToolResults map[string]bool
 	tipUUID        string
 	tipTimestamp   time.Time
@@ -113,6 +111,7 @@ type cacheSlot struct {
 type transcriptCache struct {
 	mu         sync.Mutex
 	slots      map[string]*cacheSlot
+	loading    map[string]*cacheSlot // concurrent first reads share a scan outside the LRU
 	lru        *list.List
 	totalBytes int64
 
@@ -125,8 +124,9 @@ type transcriptCache struct {
 
 func newTranscriptCache() *transcriptCache {
 	return &transcriptCache{
-		slots: make(map[string]*cacheSlot),
-		lru:   list.New(),
+		slots:   make(map[string]*cacheSlot),
+		loading: make(map[string]*cacheSlot),
+		lru:     list.New(),
 	}
 }
 
@@ -155,6 +155,7 @@ func snapshotTranscriptCacheStatsForTest() transcriptCacheStats {
 func (c *transcriptCache) reset() {
 	c.mu.Lock()
 	c.slots = make(map[string]*cacheSlot)
+	c.loading = make(map[string]*cacheSlot)
 	c.lru = list.New()
 	c.totalBytes = 0
 	c.mu.Unlock()
@@ -173,53 +174,105 @@ func (c *transcriptCache) getOrCreateSlot(cleanPath string) *cacheSlot {
 		}
 		return slot
 	}
+	if slot := c.loading[cleanPath]; slot != nil {
+		return slot
+	}
 	slot := &cacheSlot{path: cleanPath}
-	slot.elem = c.lru.PushFront(slot)
-	c.slots[cleanPath] = slot
-	c.evictLocked(slot)
+	c.loading[cleanPath] = slot
 	return slot
 }
 
-func (c *transcriptCache) updateSlotSize(slot *cacheSlot, newSize int64) {
+// finishRefresh runs with slot.mu held. Only a successful, in-budget scan
+// can displace another transcript. Transient errors preserve the old view.
+func (c *transcriptCache) finishRefresh(slot *cacheSlot, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if existing, ok := c.slots[slot.path]; !ok || existing != slot {
+	loading := c.loading[slot.path] == slot
+	if loading {
+		delete(c.loading, slot.path)
+	} else if c.slots[slot.path] != slot {
+		return // evicted or reset during the scan
+	}
+	if err != nil {
+		// The old snapshot cannot serve a file with an overlong line.
+		if !loading && errors.Is(err, bufio.ErrTooLong) {
+			c.removeLocked(slot)
+		}
 		return
+	}
+	newSize := slot.cur.estimatedHeap()
+	if newSize > transcriptCacheMaxBytes {
+		if !loading {
+			c.removeLocked(slot)
+		}
+		return
+	}
+	if loading {
+		slot.elem = c.lru.PushFront(slot)
+		c.slots[slot.path] = slot
 	}
 	c.totalBytes += newSize - slot.accountedSize
 	slot.accountedSize = newSize
 	if slot.elem != nil {
 		c.lru.MoveToFront(slot.elem)
 	}
-	c.evictLocked(slot)
+	c.evictLocked()
 }
 
-func (c *transcriptCache) evictLocked(keep *cacheSlot) {
-	for (len(c.slots) > transcriptCacheMaxEntries || c.totalBytes > transcriptCacheMaxBytes) && c.lru.Len() > 1 {
-		back := c.lru.Back()
-		if back == nil {
-			break
-		}
-		victim, _ := back.Value.(*cacheSlot)
-		if victim == nil || victim == keep {
-			break
-		}
-		c.lru.Remove(back)
-		victim.elem = nil
-		delete(c.slots, victim.path)
-		c.totalBytes -= victim.accountedSize
-		victim.accountedSize = 0
+// evictPath drops both pending and admitted snapshots when a read bypasses finishRefresh.
+func (c *transcriptCache) evictPath(cleanPath string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.loading, cleanPath)
+	if slot := c.slots[cleanPath]; slot != nil {
+		c.removeLocked(slot)
 	}
 }
 
-// readCachedSession returns a freshly allocated Session view (with cloned slice
-// headers and maps) resolved from the incremental JSONL cache.
+func (c *transcriptCache) removeLocked(slot *cacheSlot) {
+	c.lru.Remove(slot.elem)
+	slot.elem = nil
+	delete(c.slots, slot.path)
+	c.totalBytes -= slot.accountedSize
+	slot.accountedSize = 0
+}
+
+func (c *transcriptCache) evictLocked() {
+	for len(c.slots) > transcriptCacheMaxEntries || c.totalBytes > transcriptCacheMaxBytes {
+		c.removeLocked(c.lru.Back().Value.(*cacheSlot))
+	}
+}
+
+func (ct *cachedTranscript) estimatedHeap() int64 {
+	// Raw and Message hold most bytes twice. A 20 MiB transcript with
+	// 2 KiB turns retained 2.32x its size. Round up and also account for
+	// the entries and branch indexes of transcripts with many short lines.
+	return max(3*ct.size, 2*ct.size+int64(len(ct.entries))*768)
+}
+
+func cacheableTranscript(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() <= transcriptCacheMaxBytes/3
+}
+
 func (c *transcriptCache) readSession(path string, raw bool, tailCompactions int, beforeMessageID, afterMessageID string) (*Session, error) {
+	sess, err := c.readView(path, raw, tailCompactions, beforeMessageID, afterMessageID)
+	if err != nil {
+		return nil, err
+	}
+	sess.Messages = cloneEntries(sess.Messages)
+	return sess, nil
+}
+
+// readView snapshots the branch under the slot lock. Entries are immutable
+// in the cache and must be copied before they leave this package.
+func (c *transcriptCache) readView(path string, raw bool, tailCompactions int, beforeMessageID, afterMessageID string) (*Session, error) {
 	cleanPath := filepath.Clean(path)
-	slot := c.getOrCreateSlot(cleanPath)
 
 	f, err := os.Open(cleanPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.evictPath(cleanPath)
+		}
 		return nil, fmt.Errorf("opening session file: %w", err)
 	}
 	defer f.Close() //nolint:errcheck // read-only file
@@ -231,6 +284,15 @@ func (c *transcriptCache) readSession(path string, raw bool, tailCompactions int
 	id := fileIdentityFromInfo(info)
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
+	if !cacheableTranscript(info) {
+		c.evictPath(cleanPath)
+		cur, err := c.parseTranscript(f, id, size, modNano, true)
+		if err != nil {
+			return nil, err
+		}
+		return buildSessionView(cleanPath, cur, raw, tailCompactions, beforeMessageID, afterMessageID), nil
+	}
+	slot := c.getOrCreateSlot(cleanPath)
 
 	// Fast path: unchanged file under read lock.
 	slot.mu.RLock()
@@ -254,15 +316,15 @@ func (c *transcriptCache) readSession(path string, raw bool, tailCompactions int
 		return sess, nil
 	}
 
-	if err := c.refreshSlotLocked(slot, f, id, size, modNano, true); err != nil {
+	err = c.refreshSlotLocked(slot, f, id, size, modNano, true)
+	c.finishRefresh(slot, err)
+	if err != nil {
 		slot.mu.Unlock()
 		return nil, err
 	}
-	newSize := slot.cur.size
 	sess := buildSessionView(cleanPath, slot.cur, raw, tailCompactions, beforeMessageID, afterMessageID)
 	slot.mu.Unlock()
 
-	c.updateSlotSize(slot, newSize)
 	return sess, nil
 }
 
@@ -270,10 +332,12 @@ func (c *transcriptCache) readSession(path string, raw bool, tailCompactions int
 // the same incremental offset cache.
 func (c *transcriptCache) readEntries(path string) ([]*Entry, SessionDiagnostics, error) {
 	cleanPath := filepath.Clean(path)
-	slot := c.getOrCreateSlot(cleanPath)
 
 	f, err := os.Open(cleanPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.evictPath(cleanPath)
+		}
 		return nil, SessionDiagnostics{}, fmt.Errorf("opening session file: %w", err)
 	}
 	defer f.Close() //nolint:errcheck // read-only file
@@ -285,11 +349,20 @@ func (c *transcriptCache) readEntries(path string) ([]*Entry, SessionDiagnostics
 	id := fileIdentityFromInfo(info)
 	size := info.Size()
 	modNano := info.ModTime().UnixNano()
+	if !cacheableTranscript(info) {
+		c.evictPath(cleanPath)
+		cur, err := c.parseTranscript(f, id, size, modNano, false)
+		if err != nil {
+			return nil, SessionDiagnostics{}, err
+		}
+		return cur.entries, cur.diagnostics, nil
+	}
+	slot := c.getOrCreateSlot(cleanPath)
 
 	slot.mu.RLock()
 	if cur := slot.cur; cur != nil && matchesUnchanged(f, cur, id, size, modNano) {
 		c.hits.Add(1)
-		entries := slices.Clone(cur.entries)
+		entries := cloneEntries(cur.entries)
 		diag := cur.diagnostics
 		slot.mu.RUnlock()
 		return entries, diag, nil
@@ -299,25 +372,28 @@ func (c *transcriptCache) readEntries(path string) ([]*Entry, SessionDiagnostics
 	slot.mu.Lock()
 	if cur := slot.cur; cur != nil && matchesUnchanged(f, cur, id, size, modNano) {
 		c.hits.Add(1)
-		entries := slices.Clone(cur.entries)
+		entries := cloneEntries(cur.entries)
 		diag := cur.diagnostics
 		slot.mu.Unlock()
 		return entries, diag, nil
 	}
 
-	if err := c.refreshSlotLocked(slot, f, id, size, modNano, false); err != nil {
+	err = c.refreshSlotLocked(slot, f, id, size, modNano, false)
+	c.finishRefresh(slot, err)
+	if err != nil {
 		slot.mu.Unlock()
 		return nil, SessionDiagnostics{}, err
 	}
-	newSize := slot.cur.size
-	entries := slices.Clone(slot.cur.entries)
+	entries := cloneEntries(slot.cur.entries)
 	diag := slot.cur.diagnostics
 	slot.mu.Unlock()
 
-	c.updateSlotSize(slot, newSize)
 	return entries, diag, nil
 }
 
+// Claude Code appends to transcripts. Sampling cannot detect an interior
+// rewrite outside the samples if the writer restores size and mtime, or
+// if it appends before the next read and the resume samples still match.
 func matchesUnchanged(f *os.File, cur *cachedTranscript, id fileIdentity, size, modNano int64) bool {
 	if !cur.id.hasID || !id.hasID || cur.id.dev != id.dev || cur.id.ino != id.ino {
 		return false
@@ -345,7 +421,7 @@ func canIncrementalAppend(f *os.File, cur *cachedTranscript, id fileIdentity, si
 	if cur == nil || !cur.id.hasID || !id.hasID || cur.id.dev != id.dev || cur.id.ino != id.ino {
 		return false
 	}
-	if cur.resumeOffset <= 0 || size < cur.resumeOffset {
+	if cur.resumeOffset <= 0 || size <= cur.size {
 		return false
 	}
 	headLen := min(int(cur.resumeOffset), sampleBytes)
@@ -423,7 +499,7 @@ func (c *transcriptCache) refreshSlotLocked(slot *cacheSlot, f *os.File, id file
 		}
 
 		if needDAG {
-			if !cur.dagBuilt || hadUnterminatedTail || !cur.tryIncrementalDAG(delta.entries, len(cur.entries)-len(delta.entries)) {
+			if !cur.dagBuilt || hadUnterminatedTail || !cur.tryIncrementalDAG(delta.entries) {
 				cur.rebuildDAG()
 			}
 		} else {
@@ -432,10 +508,17 @@ func (c *transcriptCache) refreshSlotLocked(slot *cacheSlot, f *os.File, id file
 		return nil
 	}
 
-	// Full parse from byte 0.
+	next, err := c.parseTranscript(f, id, statSize, modNano, needDAG)
+	if err == nil {
+		slot.cur = next
+	}
+	return err
+}
+
+func (c *transcriptCache) parseTranscript(f *os.File, id fileIdentity, statSize, modNano int64, needDAG bool) (*cachedTranscript, error) {
 	parsed, err := parseJSONLFromOffset(f, 0, statSize)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	c.fullReads.Add(1)
 	c.bytesRead.Add(parsed.bytesConsumed)
@@ -478,8 +561,7 @@ func (c *transcriptCache) refreshSlotLocked(slot *cacheSlot, f *os.File, id file
 	if needDAG {
 		next.rebuildDAG()
 	}
-	slot.cur = next
-	return nil
+	return next, nil
 }
 
 type jsonlParseChunk struct {
@@ -521,10 +603,8 @@ func parseJSONLFromOffset(f *os.File, startOffset, expectedBytes int64) (jsonlPa
 		line := rawLine
 		if hasNewline {
 			line = line[:len(line)-1]
-			if len(line) > 0 && line[len(line)-1] == '\r' {
-				line = line[:len(line)-1]
-			}
 		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
 
 		if len(line) > 0 {
 			out.sawNonEmpty = true
@@ -601,22 +681,10 @@ func (ct *cachedTranscript) rebuildDAG() {
 	ct.displayBranch = display
 
 	// Populate incremental state for future O(delta) linear appends.
-	nodeMap := make(map[string]*dagNode, len(ct.entries))
-	childrenMap := make(map[string][]string, len(ct.entries))
-	for i, e := range ct.entries {
-		if e.UUID == "" {
-			continue
-		}
-		nodeMap[e.UUID] = &dagNode{
-			uuid:      e.UUID,
-			parentID:  e.ParentUUID,
-			lineIndex: i,
-			entry:     e,
-		}
-		childrenMap[e.ParentUUID] = append(childrenMap[e.ParentUUID], e.UUID)
+	ct.knownIDs = make(map[string]bool, len(ct.entries))
+	for _, e := range ct.entries {
+		ct.indexIDs(e)
 	}
-	ct.nodeMap = nodeMap
-	ct.childrenMap = childrenMap
 	ct.allToolResults = collectAllToolResultIDs(ct.entries)
 	if len(dag.ActiveBranch) > 0 {
 		tip := dag.ActiveBranch[len(dag.ActiveBranch)-1]
@@ -629,31 +697,36 @@ func (ct *cachedTranscript) rebuildDAG() {
 	ct.dagBuilt = true
 }
 
+func (ct *cachedTranscript) indexIDs(e *Entry) {
+	ct.knownIDs[e.UUID] = true
+	ct.knownIDs[e.ParentUUID] = true
+	ct.knownIDs[e.LogicalParentUUID] = true
+}
+
 // tryIncrementalDAG extends the cached DAG in O(len(delta)) when every new
 // UUID-bearing entry strictly extends the active tip linearly with non-decreasing
 // timestamp. Any fork, duplicate UUID, empty-parent compact boundary, or
 // out-of-order timestamp returns false so rebuildDAG runs the full resolver.
-func (ct *cachedTranscript) tryIncrementalDAG(delta []*Entry, baseIndex int) bool {
+func (ct *cachedTranscript) tryIncrementalDAG(delta []*Entry) bool {
 	if len(delta) == 0 {
 		return true
 	}
-	if ct.tipUUID == "" || ct.nodeMap == nil {
+	if ct.tipUUID == "" || ct.knownIDs == nil {
 		return false
 	}
 
-	// Pre-validate the entire delta before mutating cached DAG state.
+	// Resolving a forward reference can change an old tip. Index as we
+	// go so this also covers references within the delta. On failure the
+	// caller rebuilds all indexes from the complete file.
 	simTipUUID := ct.tipUUID
 	simTipTS := ct.tipTimestamp
-	seenNew := make(map[string]struct{}, len(delta))
 	for _, e := range delta {
+		if e.UUID != "" && ct.knownIDs[e.UUID] {
+			return false
+		}
+		ct.indexIDs(e)
 		if e.UUID == "" {
 			continue
-		}
-		if _, dup := ct.nodeMap[e.UUID]; dup {
-			return false
-		}
-		if _, dup := seenNew[e.UUID]; dup {
-			return false
 		}
 		if e.ParentUUID == "" || e.ParentUUID != simTipUUID {
 			return false
@@ -661,7 +734,6 @@ func (ct *cachedTranscript) tryIncrementalDAG(delta []*Entry, baseIndex int) boo
 		if e.Timestamp.Before(simTipTS) {
 			return false
 		}
-		seenNew[e.UUID] = struct{}{}
 		simTipUUID = e.UUID
 		simTipTS = e.Timestamp
 	}
@@ -669,7 +741,7 @@ func (ct *cachedTranscript) tryIncrementalDAG(delta []*Entry, baseIndex int) boo
 	if ct.allToolResults == nil {
 		ct.allToolResults = make(map[string]bool)
 	}
-	for i, e := range delta {
+	for _, e := range delta {
 		// Record any tool_result IDs from this entry and clear them from orphaned.
 		if e.ToolUseID != "" && (e.Type == "result" || e.Type == "tool_result") {
 			ct.allToolResults[e.ToolUseID] = true
@@ -685,13 +757,6 @@ func (ct *cachedTranscript) tryIncrementalDAG(delta []*Entry, baseIndex int) boo
 		if e.UUID == "" {
 			continue
 		}
-		ct.nodeMap[e.UUID] = &dagNode{
-			uuid:      e.UUID,
-			parentID:  e.ParentUUID,
-			lineIndex: baseIndex + i,
-			entry:     e,
-		}
-		ct.childrenMap[e.ParentUUID] = append(ct.childrenMap[e.ParentUUID], e.UUID)
 		ct.activeBranch = append(ct.activeBranch, e)
 		if displayTypes[e.Type] {
 			ct.displayBranch = append(ct.displayBranch, e)
@@ -711,6 +776,25 @@ func (ct *cachedTranscript) tryIncrementalDAG(delta []*Entry, baseIndex int) boo
 		ct.orphaned = nil
 	}
 	return true
+}
+
+func cloneEntries(src []*Entry) []*Entry {
+	out := slices.Clone(src)
+	for i, e := range src {
+		entry := *e
+		entry.Raw = bytes.Clone(e.Raw)
+		entry.Message = bytes.Clone(e.Message)
+		if e.SystemEvent != nil {
+			event := *e.SystemEvent
+			entry.SystemEvent = &event
+		}
+		if e.CompactMetadata != nil {
+			meta := *e.CompactMetadata
+			entry.CompactMetadata = &meta
+		}
+		out[i] = &entry
+	}
+	return out
 }
 
 func buildSessionView(path string, ct *cachedTranscript, raw bool, tailCompactions int, beforeMessageID, afterMessageID string) *Session {
@@ -734,16 +818,8 @@ func buildSessionView(path string, ct *cachedTranscript, raw bool, tailCompactio
 		Diagnostics:        ct.diagnostics,
 	}
 
-	if beforeMessageID != "" || afterMessageID != "" {
-		// Callers (ReadFileOlder/Newer) run paginateSession on this view.
-		sess.Messages = slices.Clone(src)
-		return sess
-	}
-	if tailCompactions > 0 {
-		paginated, info := sliceAtCompactBoundaries(src, tailCompactions, "", "")
-		sess.Messages = slices.Clone(paginated)
-		sess.Pagination = info
-		return sess
+	if beforeMessageID == "" && afterMessageID == "" && tailCompactions > 0 {
+		src, sess.Pagination = sliceAtCompactBoundaries(src, tailCompactions, "", "")
 	}
 	sess.Messages = slices.Clone(src)
 	return sess

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "next_id": 219,
+  "next_id": 221,
   "permanent_ids": [
     {
       "name": "help",
@@ -2490,6 +2490,36 @@
       "classification": "mail-send",
       "owner": "immediate",
       "id": 86
+    },
+    {
+      "path": "gc mail sent",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": false,
+      "effective_hidden": false,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
+      "recording_policy": "recordable",
+      "mode": "standard",
+      "notice_policy": "eligible",
+      "classification": "mail-sent",
+      "owner": "immediate",
+      "id": 219
+    },
+    {
+      "path": "gc mail status",
+      "aliases": [],
+      "conditional_modes": [],
+      "hidden": false,
+      "effective_hidden": false,
+      "disable_flag_parsing": false,
+      "shape": "runnable",
+      "recording_policy": "recordable",
+      "mode": "standard",
+      "notice_policy": "eligible",
+      "classification": "mail-status",
+      "owner": "immediate",
+      "id": 220
     },
     {
       "path": "gc mail thread",

@@ -433,8 +433,13 @@ func (p *Provider) Get(id string) (mail.Message, error) {
 	if err != nil {
 		return mail.Message{}, beadmailError("get", err)
 	}
+	return messageOfBead(b)
+}
+
+// messageOfBead is Get's answer for a bead the store returned.
+func messageOfBead(b beads.Bead) (mail.Message, error) {
 	if b.Type != messageBeadType {
-		return mail.Message{}, fmt.Errorf("beadmail get: bead %s is type %q, not message", id, b.Type)
+		return mail.Message{}, fmt.Errorf("beadmail get: bead %s is type %q, not message", b.ID, b.Type)
 	}
 	if isRemovedMessageBead(b) {
 		return mail.Message{}, beadmailError("get", beads.ErrNotFound)
@@ -442,9 +447,16 @@ func (p *Provider) Get(id string) (mail.Message, error) {
 	return beadToMessage(b), nil
 }
 
-// GetMany returns the messages Get would return for ids, by id, in one store
-// read. An id Get has an error for is left out.
-func (p *Provider) GetMany(ids []string) (map[string]mail.Message, error) {
+// GetResult is what Get returns for one id.
+type GetResult struct {
+	Message mail.Message
+	Err     error
+}
+
+// GetMany returns what Get would return for ids, by id, in one store read. An
+// archived message is among them, with Get's mail.ErrNotFound. An id the read
+// did not return is left out.
+func (p *Provider) GetMany(ids []string) (map[string]GetResult, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -452,13 +464,16 @@ func (p *Provider) GetMany(ids []string) (map[string]mail.Message, error) {
 	if err != nil {
 		return nil, beadmailError("get", err)
 	}
-	messages := make(map[string]mail.Message, len(rows))
+	results := make(map[string]GetResult, len(rows))
 	for _, b := range rows {
-		if b.Type == messageBeadType && !isRemovedMessageBead(b) {
-			messages[b.ID] = beadToMessage(b)
+		// A store can hold one id in two rows. Get answers with the first.
+		if _, answered := results[b.ID]; answered {
+			continue
 		}
+		msg, err := messageOfBead(b)
+		results[b.ID] = GetResult{Message: msg, Err: err}
 	}
-	return messages, nil
+	return results, nil
 }
 
 // Read retrieves a message by ID and marks it as read (adds "read" label).
@@ -1497,19 +1512,20 @@ func beadToMessage(b beads.Bead) mail.Message {
 		read = false
 	}
 	return mail.Message{
-		ID:            b.ID,
-		From:          from,
-		FromSessionID: b.Metadata[fromSessionIDMetadataKey],
-		To:            to,
-		ToSessionID:   b.Metadata[toSessionIDMetadataKey],
-		Subject:       b.Title,
-		Body:          b.Description,
-		CreatedAt:     b.CreatedAt,
-		Read:          read,
-		ThreadID:      extractLabel(b.Labels, "thread:"),
-		ReplyTo:       extractLabel(b.Labels, "reply-to:"),
-		Priority:      extractPriority(b.Labels),
-		CC:            extractCC(b.Labels),
+		ID:             b.ID,
+		From:           from,
+		FromSessionID:  b.Metadata[fromSessionIDMetadataKey],
+		DeliveredKeyID: b.Metadata[mail.DeliveredKeyIDMetadataKey],
+		To:             to,
+		ToSessionID:    b.Metadata[toSessionIDMetadataKey],
+		Subject:        b.Title,
+		Body:           b.Description,
+		CreatedAt:      b.CreatedAt,
+		Read:           read,
+		ThreadID:       extractLabel(b.Labels, "thread:"),
+		ReplyTo:        extractLabel(b.Labels, "reply-to:"),
+		Priority:       extractPriority(b.Labels),
+		CC:             extractCC(b.Labels),
 	}
 }
 

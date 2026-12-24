@@ -300,6 +300,7 @@ func TestWorkflowWakeScopePrefersNestedRigOverParentListedFirst(t *testing.T) {
 	cfg := &config.City{Rigs: []config.Rig{
 		{Name: "outer", Path: "outer", Prefix: "out"},
 		{Name: "nested", Path: nested, Prefix: "in"},
+		{Name: "unrelated", Path: "longer-unrelated-path", Prefix: "other"},
 	}}
 	agent := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "nested"}
 	for _, dir := range []string{storePath, filepath.Join(storePath, "subdir")} {
@@ -316,18 +317,69 @@ func TestWorkflowWakeScopePrefersNestedRigOverParentListedFirst(t *testing.T) {
 // A dispatcher on the city store treats the city's ids as its own, and the
 // rigs' ids as foreign.
 func TestWorkflowWakeScopeOfACityDispatcherOwnsTheCityPrefix(t *testing.T) {
-	cityPath := writeWakeScopeCity(t)
-	cfg, err := loadCityConfig(cityPath, io.Discard)
-	if err != nil {
+	for _, tc := range []struct {
+		name   string
+		linked bool
+	}{
+		{"direct", false},
+		{"symlink", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := writeWakeScopeCity(t)
+			if tc.linked {
+				link := filepath.Join(t.TempDir(), "city-link")
+				if err := os.Symlink(cityPath, link); err != nil {
+					t.Skipf("cannot create symlink: %v", err)
+				}
+				cityPath = link
+			}
+			cfg, err := loadCityConfig(cityPath, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agent := config.Agent{Name: config.ControlDispatcherAgentName}
+			scope := newWorkflowWakeScope(cityPath, cityPath, workflowServeControlReadyQuery(agent), cfg)
+			if !scope.owners["hq"] || scope.excludes(events.Event{Type: events.BeadCreated, Subject: "hq-wisp-x1y2z3"}) {
+				t.Errorf("expected the city prefix to wake the dispatcher, got %s", scope)
+			}
+			if !scope.excludes(events.Event{Type: events.BeadCreated, Subject: "fe-k3m4n"}) {
+				t.Errorf("a city dispatcher woke for a rig's bead event, got %s", scope)
+			}
+		})
+	}
+}
+
+func TestWorkflowWakeScopeRigContainingCityTakesPrecedence(t *testing.T) {
+	parent := t.TempDir()
+	city := filepath.Join(parent, "city")
+	beadsDir := filepath.Join(city, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	agent := config.Agent{Name: config.ControlDispatcherAgentName}
-	scope := newWorkflowWakeScope(cityPath, cityPath, workflowServeControlReadyQuery(agent), cfg)
-	if scope.excludes(events.Event{Type: events.BeadCreated, Subject: "hq-wisp-x1y2z3"}) {
-		t.Errorf("a city dispatcher dropped a city-store bead event")
+	if err := os.WriteFile(filepath.Join(beadsDir, "config.yaml"), []byte("issue_prefix: hx\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if !scope.excludes(events.Event{Type: events.BeadCreated, Subject: "fe-k3m4n"}) {
-		t.Errorf("a city dispatcher woke for a rig's bead event")
+	for _, tc := range []struct {
+		name, rigPath string
+		ownsRecorded  bool
+	}{
+		{"at city", city, true},
+		{"above city", parent, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.City{
+				Workspace: config.Workspace{Prefix: "hq"},
+				Rigs:      []config.Rig{{Name: "outer", Path: tc.rigPath, Prefix: "out"}},
+			}
+			query := workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName})
+			scope := newWorkflowWakeScope(city, city, query, cfg)
+			if !scope.owners["out"] || scope.owners["hx"] != tc.ownsRecorded {
+				t.Errorf("expected rig ownership and recorded prefix ownership %t, got %s", tc.ownsRecorded, scope)
+			}
+			if !scope.excludes(events.Event{Type: events.BeadCreated, Subject: "hq-1"}) {
+				t.Errorf("unexpected wake for the configured city prefix, got %s", scope)
+			}
+		})
 	}
 }
 
@@ -400,12 +452,21 @@ func TestWorkflowWakeScopeScopesNothingItCannotName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unbound := filepath.Join(cityPath, "unbound")
+	if err := os.Mkdir(unbound, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	query := workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName})
 	foreign := events.Event{Type: events.BeadUpdated, Subject: "be-a1b2c"}
 	for name, scope := range map[string]workflowWakeScope{
+		"outside all rigs":  newWorkflowWakeScope(cityPath, unbound, query, cfg),
 		"custom work_query": newWorkflowWakeScope(cityPath, filepath.Join(cityPath, "frontend"), "bd ready --json --limit=1", cfg),
 		"no config":         newWorkflowWakeScope(cityPath, filepath.Join(cityPath, "frontend"), workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName, Dir: "frontend"}), nil),
-		"unreadable city":   workflowServeWakeScope(t.TempDir(), t.TempDir(), workflowServeControlReadyQuery(config.Agent{Name: config.ControlDispatcherAgentName})),
+		"unreadable city":   workflowServeWakeScope(t.TempDir(), t.TempDir(), query),
 	} {
+		if len(scope.owners) != 0 {
+			t.Errorf("%s: expected an unscoped loop, got %s", name, scope)
+		}
 		if scope.excludes(foreign) {
 			t.Errorf("%s: dropped another rig's bead event; an unscoped loop wakes on every bead event", name)
 		}

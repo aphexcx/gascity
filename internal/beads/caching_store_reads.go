@@ -304,12 +304,20 @@ func (c *CachingStore) cacheServableForListQueryLocked(query ListQuery) bool {
 	return slices.Contains(partialPrimeStatuses, query.Status)
 }
 
+// refreshCachedBeads merges a live list's rows into the cache and returns the
+// rows to serve. Cached tickets the list should have held and did not are read
+// one by one first, to learn whether they changed or are gone. Once the cache's
+// owner is told to stop no further one is read; a ticket left unread keeps its
+// cached row, as one whose read failed does.
 func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, items []Bead) []Bead {
 	refreshedParents := make(map[string]Bead)
 	removedParents := make(map[string]struct{})
 	refreshedLiveMissing := make(map[string]Bead)
 	removedLiveMissing := make(map[string]struct{})
 	for _, id := range c.staleParentCacheIDs(query.ParentID, items) {
+		if c.ownerStopped() {
+			break
+		}
 		fresh, err := c.backing.Get(id)
 		switch {
 		case err == nil:
@@ -321,6 +329,9 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		}
 	}
 	for _, id := range c.staleLiveCacheIDs(query, items) {
+		if c.ownerStopped() {
+			break
+		}
 		fresh, err := c.backing.Get(id)
 		switch {
 		case err == nil:

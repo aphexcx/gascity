@@ -31,7 +31,8 @@ case "$*" in
   *'--id gcm-'*)
     printf '['; sep=''
     for id in $(printf '%s' "$*" | sed 's/.*--id //' | tr ',' ' '); do
-      printf '%s{"id":"%s","title":"mail","status":"open","issue_type":"message","assignee":"worker","created_at":"2026-01-02T03:04:05Z","ephemeral":true}' "$sep" "$id"; sep=','
+      case $id in gcm-[0-3]) status=closed ;; *) status=open ;; esac
+      printf '%s{"id":"%s","title":"mail","status":"'"$status"'","issue_type":"message","assignee":"worker","created_at":"2026-01-02T03:04:05Z","ephemeral":true}' "$sep" "$id"; sep=','
     done
     echo ']' ;;
   *type=message*--assignee=worker\ * | *--assignee=worker\ *type=message*) echo "$mail" ;;
@@ -161,14 +162,15 @@ func TestPromptHooksReadTheirOwnSessionOnceByID(t *testing.T) {
 				t.Fatalf("exit %d; stderr=%s", code, stderr.String())
 			}
 			for i := range 17 {
-				if !strings.Contains(stdout.String(), fmt.Sprintf("reminder %d.", i)) {
-					t.Errorf("reminder %d is not in the output", i)
+				// The mail behind the first four is archived.
+				if shown := strings.Contains(stdout.String(), fmt.Sprintf("reminder %d.", i)); shown != (i >= 4) {
+					t.Errorf("reminder %d: in the output is %v", i, shown)
 				}
 			}
-			// One read of the mail that twelve of them announce, one update and
-			// one close for all that have a record, and the delivery time on the
-			// session.
-			requireHookCalls(t, calls(), 7)
+			// One read of the mail that twelve of them announce, an update and a
+			// close for the nudges withdrawn and for those shown, and the delivery
+			// time on the session.
+			requireHookCalls(t, calls(), 9)
 			if state, err := nudgequeue.LoadState(cityPath); err != nil || len(state.Pending)+len(state.InFlight) != 0 {
 				t.Errorf("%d nudges pending and %d claimed after the drain (%v), want none", len(state.Pending), len(state.InFlight), err)
 			}

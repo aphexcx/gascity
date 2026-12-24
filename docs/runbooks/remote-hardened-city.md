@@ -367,15 +367,19 @@ naming rule below: the listener answers 400 to a delivered sender whose name
 after the key id has a `.` or `..` segment, an empty segment, a backslash or a
 control character, and no rig of this city is named as a key id.
 Broadcasts with `--all` are local only. On B, a bare `gc mail reply <id>`
-answers A through B's context whose `city` is `a`. With no such context, or
-with two, it exits 1 and names the `gc --context <city> mail send` form. For a
-mail delivered through a directory key the From begins with the delivering
-key's id, so a bare reply goes to the city that key file is named for; name
-each key file as its city names itself, or the bare reply exits 1 and names
-the explicit form. For a mail sent with an inline key the From is as the sender
-wrote it, and it alone picks the city.
+answers A through B's context whose `city` is `a`. With two such contexts it
+exits 1 and names the `gc --context <city> mail send` form. With none it does
+the same, except for a mail that the built-in mail provider stored through a
+directory key: its From begins with the delivering key's id, and the bare reply
+goes through the context that has that id as its `name`, dropping one leading
+`<that context's city>/` from the recipient. With key file `hub.pub` and a
+context `name = "hub"`, `city = "city"`, a mail from `hub/city/desk` is
+answered in `city`, to `desk`. Name a context after a key file only when both
+belong to the same city. For a mail sent with an inline key the From is as the
+sender wrote it, and it alone picks the city.
 
-To request a recipient turn, run `gc mail send --context b worker "Update" --notify --json`.
+To request a recipient turn through the direct API, run
+`gc mail send --context b worker "Update" --notify --json`.
 The receiving city stores the mail, then decides the request by the recipient's
 `mail_wake_from` list. A local send differs: there an explicit `--notify` wins
 over the list.
@@ -412,16 +416,6 @@ The response reports `notified: true` when the peer accepts the request and
 inbox. If an older peer rejects the `notify` field, the sender retries once
 without it and reports `notified: false`.
 
-Mail that arrives through the mail relay meets the same list. The relay agent
-files each mail it opened under a peer's pinned key, then runs
-`gc mail notify --peer <id> <message-id>`, where `<id>` is that peer's city id
-on the relay: the name of its `<id>.pub` file in the agent's peers folder. A
-recipient with a list is woken only when the list names `city:<id>`, within
-the same budget; one with no list gets the explicit request. A declined wake
-leaves the mail in the inbox. Give a peer's key file the same name in
-`trusted_keys_dir` and in the relay agent's peers folder, so one `city:` entry
-names one city whichever way its mail comes.
-
 A send without `--notify` makes exactly one request:
 `POST /v0/city/{peer}/mail`. It performs no city lookup, version request, session
 resolution, or follow-up read, so the existing `grant_command` works against a
@@ -440,6 +434,41 @@ delivered sender can still *look* like one of that rig's agents
 local agent. Do not name a rig after a city that mails you. A mail sent with an
 inline key is stored as the sender wrote it, and a name that is a local
 session's is bound to that session.
+
+#### Request a turn through the mail relay
+
+The receiving relay agent files plain mail quietly. For a sealed turn request,
+it files the mail first, then runs
+`gc mail notify --json --require-listed --peer=<id> -- <message-id>`.
+The peer ID comes from the pinned signing key, `<id>.pub`. Use the same name
+in the peers folder and `trusted_keys_dir` so both routes identify the same
+city. A missing or empty `mail_wake_from` list declines the relay request.
+The usual wake budget and session rules still apply. The sender's receipt
+confirms submission to the relay. Only the receiving city knows the outcome.
+
+Older receiving agents discard mail carrying a turn request. Upgrade in this
+order, including both directions of a two-way connection.
+
+1. Set each recipient's wake list first. At a hub receiving from two boxes,
+   add `mail_wake_from = ["city:box-a", "city:box-b"]` to the recipient's
+   agent configuration. On each box, add `mail_wake_from = ["city:citadel"]`
+   if the hub's relay ID is `citadel`. Keep existing entries and add each
+   authorized sender once. Leave `mail_wake_start` unchanged unless the
+   recipient should also start when stopped.
+2. Upgrade `gc` and `gc-mail-relay` at every receiver. Keep each sending
+   door at its default `door-notify = "off"` in the relay agent's TOML.
+   The door rejects the `notify` field with HTTP 422 so `gc mail send`
+   retries once as plain mail. Check inboxes during this quiet interval.
+3. Once every destination of a door can read flagged mail, set
+   `door-notify = "on"` and restart that agent. Only sends with `--notify`
+   request a turn. The standalone `gc-mail-relay send` bypasses the door.
+   Use its `--notify` flag only with upgraded receivers.
+
+Before rolling a receiver back, disable turn requests on every door sending
+to it and restart those agents. Stop standalone flagged sends too. Let the
+upgraded receiver finish filing queued and set-aside mail before downgrading.
+Remove the `door-notify` setting from the downgraded agent's configuration.
+Older agents reject unknown settings.
 
 ## 6. Failure and resume recipes
 

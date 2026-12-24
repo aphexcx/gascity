@@ -101,6 +101,9 @@ var orderRescanInterval = time.Minute
 // across runController and controllerLoop. A machine-wide supervisor can
 // instantiate multiple CityRuntimes — one per registered city.
 type CityRuntime struct {
+	// Fixed across ticks so a restart's downtime is never charged to a session.
+	controllerStartedAt time.Time
+
 	// Shared by this city's nudge backstops and targeted demand tick.
 	claimRefusals claimRefusalLog
 
@@ -157,6 +160,11 @@ type CityRuntime struct {
 	// split applied to the sweep that was 48.5% of the tick (ga-l7jdg).
 	detachedOrphan     *detachedOrphanLane
 	detachedOrphanOnce sync.Once
+
+	// tickDeltaLanes is the lifecycle of the three lanes' background loops
+	// (tick_delta_lanes_lifecycle.go): run() cancels them, shutdown() waits
+	// for them.
+	tickDeltaLanes tickDeltaLanesRun
 
 	// orderTrackingRetention is the closed order-tracking retention lane: the
 	// pass that runs on its own goroutine so the loop never waits on it
@@ -554,6 +562,7 @@ func (cr *CityRuntime) crashTrack() crashTracker {
 // the per-city main loop — it watches config, reconciles agents, runs
 // wisp GC, and dispatches orders.
 func (cr *CityRuntime) run(ctx context.Context) {
+	cr.controllerStartedAt = time.Now()
 	// Reaching run() means every init-failure/discard point is behind us:
 	// this runtime is the live owner of the city, so its shutdown() is the
 	// one allowed to tear the provider's shared server down.
@@ -733,6 +742,14 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// would leave the scan's own duration as a hole no lane is watching. The
 	// overlap costs nothing — both passes are idempotent.
 	cr.startTickDeltaLanes(ctx, cr.routeRecoveryEventProvider())
+	// The lanes read and write the city's stores; run() returns only after their
+	// loops have, so the supervisor stops the city's bead provider behind them.
+	// Deferred after shutdown(), so it runs before it, and it only cancels them:
+	// shutdown() waits for the loops just before it closes the storage binding,
+	// so its session stop runs beside a lane's store call in flight instead of
+	// behind it, where the supervisor's shutdown budget would run out and the
+	// sessions would be killed without their interrupt.
+	defer cr.cancelTickDeltaLanes()
 	// This is the lane's startup backstop, and it is the LAST full scan on the
 	// critical path: from here the tick sees only the event-fed delta pass, and
 	// the authoritative scan runs on cadence in the background lane.
@@ -2979,6 +2996,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 	})
 	phaseStart = time.Now()
 	reconcileStartOptions := []startExecutionOption{
+		withControllerStartedAt(cr.controllerStartedAt),
 		withWorkStartFailurePolicy(cr.workStartFailurePolicy(store, rigStores)),
 		withAsyncStartExecution(),
 		withAsyncStartFollowUp(cr.requestAsyncStartFollowUpTick),
@@ -3538,8 +3556,8 @@ func sweepUndesiredPoolSessionBeads(
 		//
 		// The guard must only match the post-create window, not crash/
 		// churn/start-failure paths that ALSO clear last_woke_at
-		// (checkStability, checkChurn, and the start-failure branch in
-		// session_lifecycle_parallel.go all clear last_woke_at on beads
+		// (checkSessionExit and the start-failure branch in
+		// session_lifecycle_parallel.go both clear last_woke_at on beads
 		// that may already be state=active). We distinguish by the
 		// per-start marker creation_complete_at, written atomically with
 		// the state transition by CommitStartedPatch / ConfirmStartedPatch
@@ -4456,6 +4474,12 @@ func (cr *CityRuntime) shutdown() {
 		// cancels it here and waits for it only just before that close, so the
 		// session stops are not held up by the lane's store call in flight.
 		retentionLaneDone := cr.cancelOrderTrackingRetentionLane()
+		// The delta lanes' loops read and write the same stores. run() only
+		// cancels them before calling shutdown(), and a forced stop cancels
+		// them here; either way this is where they are waited for, beside the
+		// retention lane, so the session stops below are not held up by these
+		// lanes' store calls in flight.
+		deltaLanesDone := cr.tickDeltaLanes.cancelLanes()
 		// The storage binding's engine is opened once per process and closed
 		// once, at the very end of this one — deferred first so it runs last.
 		//
@@ -4472,6 +4496,9 @@ func (cr *CityRuntime) shutdown() {
 		defer func() {
 			if retentionLaneDone != nil {
 				<-retentionLaneDone
+			}
+			if deltaLanesDone != nil {
+				<-deltaLanesDone
 			}
 			// Stop naming these routes before closing them: a sweep that
 			// resolved its bindings from a closed handle would answer every leg

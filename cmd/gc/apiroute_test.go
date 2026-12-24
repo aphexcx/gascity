@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/extmsg"
 )
 
@@ -414,7 +417,11 @@ type extMsgStandInRequest struct {
 // handler does, unless exactly one of a session or a conversation filters the
 // list, and reports whether it did.
 func rejectUnfilteredExtMsgBindingsList(w http.ResponseWriter, query url.Values) bool {
-	if (query.Get("session_id") != "") != (query.Get("conversation_id") != "") {
+	hasSession := strings.TrimSpace(query.Get("session_id")) != ""
+	hasConversation := query.Get("scope_id") != "" || query.Get("provider") != "" ||
+		query.Get("account_id") != "" || query.Get("kind") != "" ||
+		query.Get("conversation_id") != "" || query.Get("parent_conversation_id") != ""
+	if hasSession != hasConversation {
 		return false
 	}
 	http.Error(w, `{"title":"use session_id or conversation query fields, exclusively","status":400}`, http.StatusBadRequest)
@@ -478,6 +485,60 @@ func extMsgStandInHandler(t *testing.T, served *[]extMsgStandInRequest) http.Han
 			http.NotFound(w, r)
 		}
 	})
+}
+
+// Accept partial conversations so the service's completeness checks cannot
+// mask whether the HTTP handler counted a field as a conversation filter.
+type emptyConversationLookup struct{ extmsg.BindingService }
+
+// ListByConversation returns no bindings for any supplied filter.
+func (emptyConversationLookup) ListByConversation(context.Context, extmsg.ConversationRef) ([]extmsg.SessionBindingRecord, error) {
+	return nil, nil
+}
+
+func TestExtMsgBindingsListFilterParity(t *testing.T) {
+	state := newRoutedControllerStateForTest(t, nil, beads.NewMemStore())
+	svc := state.ExtMsgServices()
+	svc.Bindings = emptyConversationLookup{svc.Bindings}
+	handler := api.NewSupervisorMux(&singleCityStateResolver{state: state}, nil, false, "test", "", time.Now()).
+		WithAnyHostAllowed().Handler()
+	var served []extMsgStandInRequest
+	standIn := extMsgStandInHandler(t, &served)
+	path := "/v0/city/" + state.CityName() + "/extmsg/bindings"
+
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{
+		{"", http.StatusBadRequest},
+		{"session_id=s", http.StatusOK},
+		{"session_id=++", http.StatusBadRequest},
+		{"session_id=++&scope_id=beta", http.StatusOK},
+		{"scope_id=beta", http.StatusOK},
+		{"provider=slack", http.StatusOK},
+		{"account_id=default", http.StatusOK},
+		{"kind=room", http.StatusOK},
+		{"conversation_id=room", http.StatusOK},
+		{"parent_conversation_id=parent", http.StatusOK},
+		{"session_id=s&scope_id=beta", http.StatusBadRequest},
+		{"session_id=s&provider=slack", http.StatusBadRequest},
+		{"session_id=s&account_id=default", http.StatusBadRequest},
+		{"session_id=s&kind=room", http.StatusBadRequest},
+		{"session_id=s&conversation_id=room", http.StatusBadRequest},
+		{"session_id=s&parent_conversation_id=parent", http.StatusBadRequest},
+	} {
+		t.Run("GET?"+tc.query, func(t *testing.T) {
+			status := func(h http.Handler) int {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?"+tc.query, nil))
+				return rec.Code
+			}
+			handlerCode, standInCode := status(handler), status(standIn)
+			if handlerCode != tc.want || standInCode != handlerCode {
+				t.Errorf("handler status = %d, stand-in status = %d, want %d", handlerCode, standInCode, tc.want)
+			}
+		})
+	}
 }
 
 // TestExtMsgDefaultScopeIsTheAddressedCity pins the conversation scope the

@@ -24,11 +24,7 @@ import (
 // is exactly that bypass. The two are pinned separately by
 // TestGlobalValueFlagsIsComplete and TestGlobalBoolFlagsIsComplete so a
 // misfiled flag fails the build rather than silently disarming a guard.
-var globalValueFlags = map[string]bool{
-	"--actor": true, "--database": true, "--db": true, "-C": true,
-	"--directory": true, "--dolt-auto-commit": true, "--format": true,
-	"--mem-profile": true,
-}
+var globalValueFlags = beads.BDGlobalValueFlags()
 
 // globalBoolFlags are accepted by every bd subcommand and take no value.
 // See globalValueFlags for why the split between the two is load-bearing.

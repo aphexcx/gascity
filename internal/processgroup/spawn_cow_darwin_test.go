@@ -3,6 +3,8 @@
 package processgroup
 
 import (
+	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -10,7 +12,49 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
+
+func TestSpawnWaitDelayAfterProcessDone(t *testing.T) {
+	alreadyDone := func() error { return os.ErrProcessDone }
+	cmd := &exec.Cmd{Cancel: alreadyDone, WaitDelay: time.Millisecond}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	for _, pending := range []bool{true, false} {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = w.Close()
+			_ = r.Close()
+		})
+		copies := make(chan error, 1)
+		if !pending {
+			copies <- nil
+		}
+		// Wait has reaped the child. Withhold waitDone until the watcher
+		// finishes, just as if the waiting goroutine were descheduled.
+		waitDone := make(chan struct{})
+		timer, got := watchSpawnCancel(ctx, cmd, alreadyDone, waitDone, []*os.File{r}, copies)
+		close(waitDone)
+		if timer != nil {
+			timer.Stop()
+			t.Fatal("expired timer handed back to Wait")
+		}
+		if pending {
+			if !errors.Is(got, exec.ErrWaitDelay) {
+				t.Errorf("pending pipe: got %v, want ErrWaitDelay", got)
+			}
+			if _, err := r.Stat(); !errors.Is(err, os.ErrClosed) {
+				t.Errorf("pipe left open: %v", err)
+			}
+		} else if got != nil {
+			t.Errorf("finished copy: got %v, want nil", got)
+		}
+	}
+}
 
 func readSelfTaskFaults(tb testing.TB) (cowFaults, totalFaults int64) {
 	tb.Helper()
