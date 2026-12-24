@@ -9,6 +9,7 @@
 package beadmail
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -1223,8 +1224,9 @@ func CountReadMessagesBefore(store beads.MailStore, cutoff time.Time, limit int)
 // message beads make the strip a no-op in practice, but it preserves the
 // retention delete semantics). Beads with a zero or not-yet-past CreatedAt are
 // skipped. Per-bead delete failures are joined and returned without aborting the
-// sweep; returns the number of beads purged.
-func PurgeReadMessageWisps(store beads.MailStore, cutoff time.Time) (int, error) {
+// sweep; returns the number of beads purged. No further bead is begun once ctx
+// has ended.
+func PurgeReadMessageWisps(ctx context.Context, store beads.MailStore, cutoff time.Time) (int, error) {
 	entries, err := store.List(beads.ListQuery{
 		Type:          messageBeadType,
 		Metadata:      map[string]string{mail.ReadMetadataKey: "true"},
@@ -1238,6 +1240,9 @@ func PurgeReadMessageWisps(store beads.MailStore, cutoff time.Time) (int, error)
 	var deleteErr error
 	live := beads.HandlesFor(store.Store).Live
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			break
+		}
 		if entry.CreatedAt.IsZero() || !entry.CreatedAt.Before(cutoff) {
 			continue
 		}
