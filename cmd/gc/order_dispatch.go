@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -178,13 +177,13 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	var cleanupMu sync.Mutex
 	var cleanupErr error
 	var cleanupOnce sync.Once
-	startedPGID := 0
 	canceled := false
 	cleanupProcess := func() error {
 		cleanupOnce.Do(func() {
-			cleanupMu.Lock()
-			pgid := startedPGID
-			cleanupMu.Unlock()
+			pgid := 0
+			if cmd.Process != nil {
+				pgid = cmd.Process.Pid
+			}
 			err := cancelShellExecProcessGroup(cmd, pgid)
 			cleanupMu.Lock()
 			cleanupErr = err
@@ -203,17 +202,7 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	}
 	cmd.WaitDelay = shellExecPostCancelWaitDelay
 
-	if err := cmd.Start(); err != nil {
-		return output.Bytes(), err
-	}
-	cleanupMu.Lock()
-	startedPGID = cmd.Process.Pid
-	if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
-		startedPGID = pgid
-	}
-	cleanupMu.Unlock()
-
-	err := cmd.Wait()
+	err := processgroup.RunCommand(ctx, cmd)
 	cleanupMu.Lock()
 	wasCanceled := canceled
 	cleanupMu.Unlock()
@@ -3466,15 +3455,23 @@ func closedOrderTrackingCandidates(store beads.Store, now time.Time, policy orde
 	if policy.retainLast < minClosedOrderTrackingRetained {
 		policy.retainLast = minClosedOrderTrackingRetained
 	}
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetention()
+	cutoff := now.Add(-policy.deleteAfterClose)
+	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionDueContext(
+		context.Background(),
+		orders.RetentionReadOptions{
+			Cutoff:     cutoff,
+			RetainLast: policy.retainLast,
+			OnlyOrders: onlyOrders,
+		},
+	)
 	if !warnings.accept(err) {
 		return selection, fmt.Errorf("listing closed order-tracking beads: %w", err)
 	}
 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
-	cutoff := now.Add(-policy.deleteAfterClose)
-	for _, runs := range byOrder {
+	for _, bucket := range sortedRetentionBucketKeys(byOrder) {
+		runs := byOrder[bucket]
 		sort.Slice(runs, func(i, j int) bool {
 			left := orderTrackingClosedReferenceTime(runs[i])
 			right := orderTrackingClosedReferenceTime(runs[j])
@@ -3583,8 +3580,16 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 		sweep.cut = true
 		return sweep, nil
 	}
+	cutoff := now.Add(-policy.deleteAfterClose)
 	listStart := time.Now()
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionContext(ctx)
+	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionDueContext(
+		ctx,
+		orders.RetentionReadOptions{
+			Cutoff:     cutoff,
+			RetainLast: policy.retainLast,
+			OnlyOrders: onlyOrders,
+		},
+	)
 	sweep.list = time.Since(listStart)
 	if ctx.Err() != nil {
 		// A paged list stopped between pages, or a list that answered after the
@@ -3602,11 +3607,11 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
-	cutoff := now.Add(-policy.deleteAfterClose)
 	var retained []string
 	var deleteErr error
 buckets:
-	for _, runs := range byOrder {
+	for _, bucket := range sortedRetentionBucketKeys(byOrder) {
+		runs := byOrder[bucket]
 		if sweep.deleted >= limit {
 			break
 		}
@@ -3687,6 +3692,15 @@ func bucketClosedRetentionRuns(runs []orders.OrderRun, onlyOrders map[string]str
 		byOrder[scopedName] = append(byOrder[scopedName], run)
 	}
 	return byOrder
+}
+
+func sortedRetentionBucketKeys(byOrder map[string][]orders.OrderRun) []string {
+	keys := make([]string, 0, len(byOrder))
+	for k := range byOrder {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func sweepStaleOrderWispSubtrees(store beads.Store, cutoff time.Time, onlyOrders map[string]struct{}) (int, error) {

@@ -17,16 +17,16 @@
 # Local build-layer image produced by Dockerfile.base, not a registry pull.
 ARG BASE_IMAGE=gc-agent-base:latest
 
-FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS bd-builder
+FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS bd-builder
 
 # BD_VERSION here is the version the source at BD_SOURCE_REF declares, i.e.
 # deps.env BD_CURRENT_VERSION -- not deps.env BD_VERSION, which is the published
 # tarball CI installs and may lag. The `grep Version = "${bd_version}"` below
 # fails the build if this drifts from the fetched source.
-ARG BD_VERSION=v1.3.2
-ARG BD_SOURCE_REF=9b65b9e198acbcc98e7fd3a87a5d55baa065a572
-ARG BD_SOURCE_SHA256=f176a649d688893026de5a7f4b74af51cf7737ad69fd4fcde3295b123407928f
-ARG BD_BUILD=9b65b9e198a
+ARG BD_VERSION=v1.4.0
+ARG BD_SOURCE_REF=98652e20e06d6e1f5d20c54533dd5640119f6bc2
+ARG BD_SOURCE_SHA256=071eb3e07796c5b84f47337a5bc8201f045bc5d136c3f6ea041e5ddc91deb319
+ARG BD_BUILD=98652e20e0
 ARG BD_BRANCH=HEAD
 ARG GRPC_VERSION=1.83.2
 ARG THRIFT_VERSION=0.24.0

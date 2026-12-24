@@ -38,6 +38,7 @@ var errUnconfirmed = errors.New("the relay did not confirm the mail")
 // are the paths of files the mail carries, read when it is sent.
 type Outgoing struct {
 	To, From, Subject, Body string
+	Notify                  bool
 	Files                   []string
 }
 
@@ -127,7 +128,9 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 		return "", err
 	}
 	label := envelope.Label{Version: envelope.Version, ID: id, From: x.s.City, To: peer, Sent: x.now().Unix()}
-	env, err := envelope.Seal(label, envelope.Mail{From: m.From, To: address, Subject: m.Subject, Body: body, ID: id}, x.signer, stmt.PublicKey)
+	env, err := envelope.Seal(label, envelope.Mail{
+		From: m.From, To: address, Subject: m.Subject, Body: body, ID: id, Notify: m.Notify,
+	}, x.signer, stmt.PublicKey)
 	if err != nil {
 		return "", fmt.Errorf("sealing mail: %w", err)
 	}

@@ -403,6 +403,9 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 				return errExit
 			}
 			report, err := stopManagedDoltProcess(cityPath, portText)
+			if err == nil {
+				clearManagedDoltBusyIfIdle(cityPath)
+			}
 			for _, line := range managedDoltStopFields(report) {
 				if _, writeErr := fmt.Fprintln(stdout, line); writeErr != nil {
 					fmt.Fprintf(stderr, "gc dolt-state stop-managed: %v\n", writeErr) //nolint:errcheck
@@ -431,25 +434,36 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", guardErr) //nolint:errcheck
 				return errExit
 			}
-			lock, _, lockErr := openManagedDoltLifecycleLock(cityPath)
+			lock, layout, lockErr := openManagedDoltLifecycleLock(cityPath)
 			if lockErr != nil {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", lockErr) //nolint:errcheck
 				return errExit
 			}
 			locked, lockErr := tryManagedDoltLifecycleLock(lock)
-			if lockErr != nil || !locked {
-				releaseManagedDoltLifecycleLock(lock)
-				if lockErr == nil {
-					lockErr = fmt.Errorf("managed dolt lifecycle is busy")
-				}
+			if locked {
+				defer releaseManagedDoltLifecycleLock(lock)
+			} else {
+				_ = lock.Close()
+			}
+			if lockErr != nil {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", lockErr) //nolint:errcheck
 				return errExit
 			}
-			defer releaseManagedDoltLifecycleLock(lock)
 			if guardErr := admitLegacyManagedDoltLifecycle(cityPath); guardErr != nil {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", guardErr) //nolint:errcheck
 				return errExit
 			}
+			// A competing starter may have finished between the provider's
+			// adoption check and this lock acquisition. In either race the
+			// provider must observe the winner, never launch a fallback.
+			if !locked || inspectManagedDoltProcessWithLayout(layout, portText, false).ManagedOwned {
+				if _, writeErr := fmt.Fprintln(stdout, "busy\ttrue"); writeErr != nil {
+					fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", writeErr) //nolint:errcheck
+				}
+				fmt.Fprintln(stderr, "gc dolt-state start-managed: managed dolt lifecycle is busy") //nolint:errcheck
+				return errExit
+			}
+			clearManagedDoltBusy(layout)
 			report, err := startManagedDoltProcess(cityPath, hostText, portText, userText, logLevel, time.Duration(timeoutMS)*time.Millisecond)
 			for _, line := range managedDoltStartFields(report) {
 				if _, writeErr := fmt.Fprintln(stdout, line); writeErr != nil {

@@ -214,6 +214,16 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 	if options.discoverPackCommands {
 		materializePackCommandTreeForArgs(root, args, execStdout, stderr)
 	}
+	if os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && os.Getenv(optionalPackHookEnv) == "1" {
+		// Scope the opt-in to this invocation. A pack may itself call gc.
+		if err := os.Unsetenv(optionalPackHookEnv); err != nil {
+			fmt.Fprintf(stderr, "gc hook run: clearing optional pack marker: %v\n", err) //nolint:errcheck
+			return 1
+		}
+		if optionalPackHookMissing(root, args) {
+			return 0
+		}
+	}
 	lifecycleBinding := bindProductMetricsInvocationLifecycle(root, args, lifecycle)
 	classification := lifecycleBinding.classification
 	lifecycle.prepareNotice(classification, stderr)
@@ -1711,9 +1721,9 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native store env %s: %w", scopeRoot, rerr)
 				}
-				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
+				return openNativeStorageAtLibrarySchema(ctx, runtimeCityPath, scopeRoot, freshEnv)
 			}
-			return beads.OpenNativeDoltStoreAt(context.Background(), scopeRoot, env, beads.WithNativeReopen(reopen))
+			return openNativeDoltStoreAtLibrarySchema(context.Background(), runtimeCityPath, scopeRoot, env, beads.WithNativeReopen(reopen))
 		},
 	})
 	if err != nil {

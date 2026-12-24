@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -13,11 +15,14 @@ import (
 	"github.com/gastownhall/gascity/internal/worker"
 )
 
-// usageComputeEmittedAtKey marks the awake interval (by its awake_started_at
-// value) whose compute Fact has already been recorded, so a later tick does
-// not re-emit it. A new awake interval has a new awake_started_at, so emission
-// across intervals is allowed.
+// usageComputeEmittedAtKey closes an awake interval to further snapshot Gets
+// once compute has been recorded and the model sweep has settled.
 const usageComputeEmittedAtKey = "usage_compute_emitted_at"
+
+// usageComputePendingAtKey remembers a successful compute write while the
+// model sweep still needs retries. Only the current awake_started_at matches,
+// so neither a later wake nor a controller restart needs an explicit reset.
+const usageComputePendingAtKey = "usage_compute_pending_at"
 
 // usageModelSweptAtKey marks the awake interval (by its awake_started_at value)
 // whose model-usage sweep has settled — recorded independently of the compute
@@ -30,7 +35,7 @@ const usageModelSweptAtKey = "usage_model_swept_at"
 
 // liveModelSweepMinInterval floors how often the reconcile tick re-sweeps one
 // awake session's transcript for model usage. The terminal lane is gated by a
-// persisted per-interval marker, so it touches each session once; a live session
+// persisted per-interval marker once its sweep settles. A live session
 // has no such endpoint and is a candidate on EVERY tick, which makes the live
 // lane's cost fleet-proportional AND repeated at the tick cadence — a bounded
 // rollout discovery scan plus a transcript tail read per awake session, on the
@@ -77,13 +82,8 @@ func isLiveModelSweepState(state string) bool {
 // when the interval was already recorded. Sink and marker write failures are
 // reported through logf (when non-nil) rather than dropped silently.
 //
-// commit governs the interval-accounting side effects, decoupled from the fact
-// write so the model-usage sweep can retry across ticks: when commit is true the
-// usage_compute_emitted_at marker is stamped (closing the interval to further
-// Gets); when false the fact is still recorded but the interval stays open, so a
-// caller that has not yet settled the model sweep leaves the session a candidate
-// for the next tick. Re-recording the fact on a later tick is collapsed by
-// ComputeIdempotencyKey at read time.
+// commit closes the interval to further Gets. While the model sweep is
+// pending, remember the compute write separately so each retry can skip it.
 //
 // SessionID is stamped from bead.ID so compute facts carry the same session
 // bead join key as model facts.
@@ -109,6 +109,17 @@ func emitComputeFactForBead(ctx context.Context, sink usage.Sink, store beads.St
 	}
 	if strings.TrimSpace(meta[usageComputeEmittedAtKey]) == startRaw {
 		return false // already emitted this interval
+	}
+	mark := func(key string) {
+		if err := store.SetMetadata(bead.ID, key, startRaw); err != nil && logf != nil {
+			logf("usage: marking %s for session %s failed; may retry: %v", key, bead.ID, err)
+		}
+	}
+	if strings.TrimSpace(meta[usageComputePendingAtKey]) == startRaw {
+		if commit {
+			mark(usageComputeEmittedAtKey)
+		}
+		return false
 	}
 	startedAt, err := time.Parse(time.RFC3339, startRaw)
 	if err != nil {
@@ -158,19 +169,10 @@ func emitComputeFactForBead(ctx context.Context, sink usage.Sink, store beads.St
 		}
 		return false
 	}
-	if !commit {
-		// The fact is durably recorded, but the interval is intentionally left open
-		// (marker unset) so the model-usage sweep retries on a later tick. The
-		// re-recorded fact is collapsed by IdempotencyKey.
-		return true
-	}
-	// Single-key marker → atomic on every store impl.
-	if err := store.SetMetadata(bead.ID, usageComputeEmittedAtKey, startRaw); err != nil {
-		// The fact is durably recorded; a missed marker only risks a re-emit that
-		// IdempotencyKey collapses at read time. Still surface it.
-		if logf != nil {
-			logf("usage: marking compute fact emitted for session %s failed; may re-emit (deduped by idempotency key): %v", bead.ID, err)
-		}
+	if commit {
+		mark(usageComputeEmittedAtKey)
+	} else {
+		mark(usageComputePendingAtKey)
 	}
 	return true
 }
@@ -214,9 +216,8 @@ func liveModelSweepCandidate(info session.Info) bool {
 // accounted issues zero Gets. Best-effort: it never blocks or fails the reconcile
 // tick.
 //
-// bootReconcile disables the live lane. The terminal lane's cost is unchanged by
-// boot — it is gated by a persisted per-interval marker, so it fires once per
-// interval whenever the pass runs — but the live lane's transcript discovery and
+// bootReconcile disables the live lane. Terminal intervals still need a pass
+// until their persisted marker matches, but the live lane's transcript discovery and
 // reads are proportional to the awake fleet, and the boot pass covers the whole
 // fleet at once on the synchronous readiness path. Deferring the live lane to the
 // first steady-state tick costs one tick of billing latency and keeps startup off
@@ -236,6 +237,10 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 	if store == nil {
 		return
 	}
+	// A steady-state tick can inherit the controller's lifetime context.
+	// Bound the whole usage pass, preserving any earlier caller deadline.
+	ctx, cancel := context.WithTimeout(ctx, defaultTickBudget)
+	defer cancel()
 	runtimeKind := ""
 	if cr.cfg != nil {
 		runtimeKind = cr.cfg.Session.Provider
@@ -277,6 +282,7 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 	}
 	now := time.Now().UTC()
 	liveLane := !bootReconcile
+	cr.retireSweepMemos(ctx, sessions, store, now, modelSweepFactory, logf)
 	processSessionBead := func(b beads.Bead) {
 		if b.Metadata == nil {
 			return
@@ -312,25 +318,45 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		// instead of being lost. sweepSettled defaults true so a nil factory / no-op
 		// sink never blocks the compute commit.
 		sweepSettled := true
+		var sweepErr error
 		if factory := modelSweepFactory(); factory != nil && awakeStart != "" &&
 			strings.TrimSpace(b.Metadata[usageModelSweptAtKey]) != awakeStart {
-			_, settled, serr := factory.SweepSessionModelUsage(ctx, b.ID, b.Metadata, now)
-			if serr != nil {
-				logf("usage: model-usage sweep for session %s failed; will retry: %v", b.ID, serr)
+			_, sweepSettled, sweepErr = factory.SweepSessionModelUsage(ctx, b.ID, b.Metadata, now)
+			if sweepErr != nil {
+				logf("usage: model-usage sweep for session %s failed; will retry: %v", b.ID, sweepErr)
 			}
-			sweepSettled = settled
-			if settled {
+			if sweepSettled {
 				if merr := store.SetMetadata(b.ID, usageModelSweptAtKey, awakeStart); merr != nil {
 					logf("usage: marking model-usage swept for session %s failed; may re-sweep (deduped by idempotency key): %v", b.ID, merr)
 				}
 			}
 		}
-		// Commit the interval (stamp usage_compute_emitted_at) only once the sweep
-		// has settled — an unsettled sweep leaves the interval a
-		// candidate so both lanes retry next tick. The compute fact itself is always
-		// recorded (idempotent), so wall-time accounting is never delayed by a pending
-		// sweep.
-		emitComputeFactForBead(ctx, sink, store, b, runtimeKind, cr.cityName, now, logf, sweepSettled)
+		// Record compute immediately. Close the interval to future Gets only
+		// when the model sweep has also settled.
+		if ctx.Err() != nil {
+			return
+		}
+		recorded := emitComputeFactForBead(ctx, sink, store, b, runtimeKind, cr.cityName, now, logf, sweepSettled)
+		if sweepSettled {
+			cr.liveSweepMemos.Delete(b.ID)
+			return
+		}
+		if sweepErr != nil {
+			return
+		}
+		if !recorded && strings.TrimSpace(b.Metadata[usageComputePendingAtKey]) != awakeStart {
+			return // retry a failed compute append on the next tick
+		}
+		// A keyed Claude transcript might never appear. Back off without
+		// declaring the interval settled and losing a late flush.
+		key := strings.TrimSpace(b.Metadata["session_key"])
+		family, _ := worker.InvocationUsageFamily(session.ProviderFamilyFromMetadata(b.Metadata, ""))
+		if key != "" && family == "claude" {
+			memo := cr.liveSweepMemoFor(b.ID, awakeStart, key)
+			memo.terminalRetryAt = now.Add(liveModelSweepMinInterval)
+			memo.terminalMeta = maps.Clone(b.Metadata)
+			cr.storeLiveSweepMemo(b.ID, memo)
+		}
 	}
 	for _, info := range sessions {
 		// A canceled tick (controller shutdown, reconcile deadline) stops here
@@ -339,9 +365,14 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 		if ctx.Err() != nil {
 			return
 		}
-		liveCandidate := liveLane && liveModelSweepCandidate(info)
-		if !computeFactGetCandidate(info) && !liveCandidate {
-			continue
+		if !liveLane || !liveModelSweepCandidate(info) {
+			if !computeFactGetCandidate(info) {
+				continue
+			}
+			memo := cr.liveSweepMemoFor(info.ID, strings.TrimSpace(info.AwakeStartedAt), strings.TrimSpace(info.SessionKey))
+			if now.Before(memo.terminalRetryAt) {
+				continue
+			}
 		}
 		b, err := store.Get(info.ID)
 		if err != nil {
@@ -352,7 +383,53 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 	}
 }
 
-// liveSweepMemo is one awake session's live model-usage sweep state, held for
+// retireSweepMemos drops departed sessions and gives a backed-off conversation
+// one last lookup before a replacement can overwrite its memo. A partial open
+// snapshot alone is insufficient evidence that a pending session closed.
+func (cr *CityRuntime) retireSweepMemos(ctx context.Context, sessions []session.Info, store beads.Store, now time.Time, factory func() *worker.Factory, logf func(string, ...any)) {
+	var open map[string]string
+	cr.liveSweepMemos.Range(func(key, value any) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if open == nil {
+			open = make(map[string]string, len(sessions))
+			for _, info := range sessions {
+				open[info.ID] = strings.TrimSpace(info.SessionKey)
+			}
+		}
+		id, _ := key.(string)
+		memo, _ := value.(liveSweepMemo)
+		current, present := open[id]
+		// The live lane validates its key against the fresh bead itself.
+		if present && (memo.terminalMeta == nil || current == memo.sessionKey) {
+			return true
+		}
+		if memo.terminalMeta != nil {
+			b, err := store.Get(id)
+			if err != nil && !errors.Is(err, beads.ErrNotFound) {
+				logf("usage: checking retired session %s failed: %v", id, err)
+				return true
+			}
+			if err == nil && b.Status != "closed" && strings.TrimSpace(b.Metadata["session_key"]) == memo.sessionKey {
+				return true
+			}
+			meta := maps.Clone(memo.terminalMeta)
+			if err := factory().SweepRetiredClaudeUsage(ctx, id, meta, now); err != nil {
+				if ctx.Err() != nil {
+					memo.terminalMeta = meta
+					cr.storeLiveSweepMemo(id, memo)
+					return false
+				}
+				logf("usage: final model-usage sweep for session %s failed: %v", id, err)
+			}
+		}
+		cr.liveSweepMemos.Delete(id)
+		return true
+	})
+}
+
+// liveSweepMemo holds one interval's live sweep state and terminal retry time for
 // the process lifetime because the worker factory is rebuilt every tick.
 //
 // awakeStart and sessionKey stamp the epoch and conversation the memo describes:
@@ -363,6 +440,11 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 type liveSweepMemo struct {
 	awakeStart string
 	sessionKey string
+	// Separate from the live throttle so the first terminal sweep always runs.
+	terminalRetryAt time.Time
+	// Only unresolved terminal lookups need the original key, workdir, run
+	// attribution and cursor after a rotation or close.
+	terminalMeta map[string]string
 	// path is the resolved transcript, empty until discovery succeeds.
 	path string
 	// settledMiss records a DEFINITIVE discovery miss — there is nothing to find
@@ -427,6 +509,10 @@ func (cr *CityRuntime) sweepLiveSessionModelUsage(
 		return
 	}
 	if _, _, err := factory.SweepSessionModelUsageAtPath(ctx, b.ID, b.Metadata, memo.path, now); err != nil {
+		if ctx.Err() != nil {
+			memo.nextSweepAt = time.Time{}
+			cr.storeLiveSweepMemo(b.ID, memo)
+		}
 		logf("usage: live model-usage sweep for session %s failed; will retry: %v", b.ID, err)
 	}
 }

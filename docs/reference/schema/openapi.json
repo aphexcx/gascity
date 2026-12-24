@@ -3313,6 +3313,34 @@
         ],
         "type": "object"
       },
+      "ExtMsgOutboundReceiptOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "Delivered": {
+            "description": "True for acceptance, false for refusal, null for an unknown outcome. Never repost on null.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "FailureKind": {
+            "type": "string"
+          },
+          "IdempotencyKey": {
+            "type": "string"
+          },
+          "MessageID": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "IdempotencyKey",
+          "Delivered",
+          "MessageID",
+          "FailureKind"
+        ],
+        "type": "object"
+      },
       "ExtMsgParticipantRemoveInputBody": {
         "additionalProperties": false,
         "properties": {
@@ -4193,6 +4221,10 @@
       "InboundDeliveryMember": {
         "additionalProperties": false,
         "properties": {
+          "acknowledged_at": {
+            "format": "date-time",
+            "type": "string"
+          },
           "delivered_bytes": {
             "format": "int64",
             "type": "integer"
@@ -4210,6 +4242,14 @@
           "held": {
             "$ref": "#/components/schemas/NudgeHeld"
           },
+          "pasted_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "queued_at": {
+            "format": "date-time",
+            "type": "string"
+          },
           "selector": {
             "type": "string"
           },
@@ -4218,6 +4258,10 @@
           },
           "status": {
             "description": "One of delivered, no_route, partial, failed, held, pending. When held, nothing landed: retain the message and retry after the composer clears. The held object carries state, since and age_ms. Never automatically redeliver pending.",
+            "type": "string"
+          },
+          "submitted_at": {
+            "format": "date-time",
             "type": "string"
           },
           "terminal": {
@@ -4366,6 +4410,15 @@
           },
           "receipt_id": {
             "type": "string"
+          },
+          "session_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "state": {
             "enum": [
@@ -6903,9 +6956,17 @@
             "$ref": "#/components/schemas/ConversationRef"
           },
           "Delivered": {
-            "type": "boolean"
+            "description": "True for acceptance, false for a refusal, null when delivery is unknown. Never repost on null.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "FailureKind": {
+            "type": "string"
+          },
+          "IdempotencyKey": {
+            "description": "Caller key for the outbound receipt lookup.",
             "type": "string"
           },
           "MessageID": {
@@ -35512,6 +35573,130 @@
         "summary": "Post v0 city by city name extmsg inbound"
       }
     },
+    "/v0/city/{cityName}/extmsg/inbound/receipts": {
+      "get": {
+        "operationId": "get-v0-city-by-city-name-extmsg-inbound-receipts",
+        "parameters": [
+          {
+            "description": "City name.",
+            "in": "path",
+            "name": "cityName",
+            "required": true,
+            "schema": {
+              "description": "City name.",
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "parent_conversation_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ConversationKind",
+              "enum": [
+                "dm",
+                "room",
+                "thread"
+              ]
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "provider_message_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundReceiptStatus"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          }
+        },
+        "summary": "Get v0 city by city name extmsg inbound receipts"
+      }
+    },
     "/v0/city/{cityName}/extmsg/inbound/receipts/{receipt_id}": {
       "get": {
         "operationId": "get-v0-city-by-city-name-extmsg-inbound-receipts-by-receipt-id",
@@ -35720,6 +35905,132 @@
           }
         },
         "summary": "Post v0 city by city name extmsg outbound"
+      }
+    },
+    "/v0/city/{cityName}/extmsg/outbound/receipt": {
+      "get": {
+        "operationId": "get-v0-city-by-city-name-extmsg-outbound-receipt",
+        "parameters": [
+          {
+            "description": "City name.",
+            "in": "path",
+            "name": "cityName",
+            "required": true,
+            "schema": {
+              "description": "City name.",
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session ID used on the outbound request.",
+            "explode": false,
+            "in": "query",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "description": "Session ID used on the outbound request.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Original outbound idempotency key.",
+            "explode": false,
+            "in": "query",
+            "name": "idempotency_key",
+            "required": true,
+            "schema": {
+              "description": "Original outbound idempotency key.",
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtMsgOutboundReceiptOutputBody"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Not Found",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unprocessable Entity",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          }
+        },
+        "summary": "Get v0 city by city name extmsg outbound receipt"
       }
     },
     "/v0/city/{cityName}/extmsg/participants": {

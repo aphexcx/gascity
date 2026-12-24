@@ -28,8 +28,15 @@ import (
 //     main lane only, and only at open; the ignored lane is gated here because
 //     a bd 1.4 may have applied ignored-lane migrations on its own.
 //
-// A store BEHIND the library is deliberately not gated: that keeps v1.5.1's
-// semantics (main's allow_schema_behind_migrate gate is not backported).
+// This build links the beads fork's 1.4 library, whose open migrates a store
+// BEHIND it: the main lane when bd's consent is given, and the clone-local
+// (ignored) lane with no consent at all whenever the main lane is current. gc
+// never migrates a store, so schema_compat also refuses a store behind the
+// library on either lane (upstream main's rule, without its opt-in): the
+// library opens only a store already exactly at its own cursors. And bd_series
+// refuses an OLDER bd series as well as a newer one: an older bd refuses every
+// store at the library's schema, so the library would serve a store that the
+// bd agents run cannot read.
 //
 // ClassifyBDSeries is the reusable decision. A long-lived holder of native
 // handles (WI-5's stand-down) calls it with a fresh `bd version` line and the
@@ -45,12 +52,16 @@ type BDSeriesVerdict struct {
 	// BDSeries and LibrarySeries are the MAJOR.MINOR of each side.
 	BDSeries      string
 	LibrarySeries string
-	// Known reports whether both sides parsed; Newer is meaningful only then.
+	// Known reports whether both sides parsed; Newer and Older are meaningful
+	// only then.
 	Known bool
 	// Newer reports that bd's MAJOR.MINOR is newer than the library's, so the
-	// library must not open stores bd manages. An older bd series is not this
-	// gate's concern (the bd version range guard handles it).
+	// library must not open stores bd manages.
 	Newer bool
+	// Older reports that bd's MAJOR.MINOR is older than the library's. Such a
+	// bd refuses a store at the library's schema, so the library must not
+	// serve a store natively while that bd serves the agents beside it.
+	Older bool
 }
 
 // ParseBDVersion extracts the semver from a `bd version` line such as
@@ -96,7 +107,9 @@ func ClassifyBDSeries(bdVersionLine, libraryVersion string) BDSeriesVerdict {
 	v.BDSeries = strings.TrimPrefix(semver.MajorMinor("v"+bd), "v")
 	v.LibrarySeries = strings.TrimPrefix(semver.MajorMinor("v"+lib), "v")
 	v.Known = true
-	v.Newer = semver.Compare(semver.MajorMinor("v"+bd), semver.MajorMinor("v"+lib)) > 0
+	cmp := semver.Compare(semver.MajorMinor("v"+bd), semver.MajorMinor("v"+lib))
+	v.Newer = cmp > 0
+	v.Older = cmp < 0
 	return v
 }
 
@@ -161,16 +174,43 @@ const (
 	schemaDeferredSummary   = "database schema deferred to native-open verification (external endpoint)"
 )
 
-// SchemaCheckDeferred reports whether a schema_compat result is the deferred
-// PASS of an external endpoint whose cursors gc could not read: no proof was
-// made, the library's open-time drift check is the gate.
+// schemaDriftDiagnostic is the AdditionalDiagnostics key a schema_compat FAIL
+// carries when the store is behind the linked library rather than ahead of it,
+// so a caller that records the failure (the stand-down monitor) keeps its
+// direction without reading the summary.
+const (
+	schemaDriftDiagnostic = "schema_drift"
+	schemaDriftBehind     = "behind"
+)
+
+// SchemaCheckBehind reports whether a schema_compat result is a FAIL for a
+// store BEHIND the linked library (no lane ahead of it): the library would
+// migrate it at an open, which is not the schema skew of a store ahead of it.
+func SchemaCheckBehind(result PreflightCheckResult) bool {
+	if result.ID != PreflightCheckSchemaCompat || result.State != PreflightCheckFail {
+		return false
+	}
+	for _, field := range result.Details.AdditionalDiagnostics {
+		if field.Key == schemaDriftDiagnostic && field.Value == schemaDriftBehind {
+			return true
+		}
+	}
+	return false
+}
+
+// SchemaCheckDeferred reports whether a schema_compat result is a deferred
+// PASS of an external endpoint whose cursors gc could not read: the
+// stand-down re-check's deferral, or the admission of a gateway open whose
+// cursors are verified over that open's own connection. Either way no proof
+// was made over gc's own SQL probe.
 func SchemaCheckDeferred(result PreflightCheckResult) bool {
-	return result.ID == PreflightCheckSchemaCompat && result.State == PreflightCheckPass && result.Summary == schemaDeferredSummary
+	return result.ID == PreflightCheckSchemaCompat && result.State == PreflightCheckPass &&
+		(result.Summary == schemaDeferredSummary || result.Summary == schemaGatewayDeferredSummary)
 }
 
 // CheckBDSeries runs the bd_series check on its own: FAIL when the bd CLI is a
-// newer release series than the linked beads library, PASS when it is not,
-// WARN when either version cannot be read. Exported so a caller that already
+// newer or an older release series than the linked beads library, PASS when it
+// is the library's series, WARN when either version cannot be read. Exported so a caller that already
 // holds native handles can re-run the same decision when bd changes.
 func (c PreflightChecker) CheckBDSeries() PreflightCheckResult {
 	result, _ := c.checkBDSeries()
@@ -209,6 +249,10 @@ func (c PreflightChecker) checkBDSeries() (result PreflightCheckResult, bdAbsent
 		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckFail,
 			fmt.Sprintf("bd %s.x is a newer release series than this gc's linked beads library v%s; gc uses the bd CLI for this scope", verdict.BDSeries, verdict.LibraryVersion),
 			details), false
+	case verdict.Older:
+		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckFail,
+			fmt.Sprintf("bd %s.x is an older release series than this gc's linked beads library v%s: it refuses a store at the library's schema, so gc uses the bd CLI for this scope", verdict.BDSeries, verdict.LibraryVersion),
+			details), false
 	default:
 		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckPass, fmt.Sprintf("bd %s.x is not newer than the linked beads library series %s", verdict.BDSeries, verdict.LibrarySeries), details), false
 	}
@@ -221,12 +265,14 @@ func (c PreflightChecker) CheckSchemaCompat(scope string) PreflightCheckResult {
 	return c.checkSchemaCompat(scope)
 }
 
-// checkSchemaCompat is an ahead-only backport of main's checkSchemaCompat: it
-// FAILs when either schema lane is ahead of the linked library's ceiling, WARNs
-// when the cursors cannot be read, and PASSes (deferred) for an external
-// endpoint whose root/plaintext probe cannot authenticate, mirroring
-// checkIdentityMatch — beads' own CheckForwardDrift still refuses a skewed
-// main lane at native-open time, and the factory names that gate schema_skew.
+// checkSchemaCompat FAILs when either schema lane is ahead of the linked
+// library's cursor or behind it (main's rule, without its opt-in), WARNs when
+// the cursors cannot be read, and PASSes (deferred) for an external endpoint
+// whose root/plaintext probe cannot authenticate, mirroring
+// checkIdentityMatch. The deferral is for a live handle's re-check (the
+// stand-down monitor): Check never admits a native open on it, because the
+// library would migrate a store behind it at that open (see
+// admissionSchemaCompat).
 func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
 	details := PreflightDetails{}
 	if c.DatabaseSchemaCursors == nil {
@@ -249,13 +295,55 @@ func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
 	} {
 		// A zero ceiling means the caller could not supply one for that lane;
 		// the lane is then not gated rather than gated against nothing.
-		if lane.ceiling <= 0 || lane.current <= lane.ceiling {
+		if lane.ceiling <= 0 || lane.current == lane.ceiling {
 			continue
 		}
 		details.Expected = strconv.Itoa(lane.ceiling)
+		if lane.current > lane.ceiling {
+			return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckFail,
+				fmt.Sprintf("database %s-lane schema is v%d, ahead of the linked beads library's v%d (schema skew); gc uses the bd CLI", lane.name, lane.current, lane.ceiling),
+				details)
+		}
+		details.AdditionalDiagnostics = append(details.AdditionalDiagnostics, PreflightDetailField{Key: schemaDriftDiagnostic, Value: schemaDriftBehind})
 		return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckFail,
-			fmt.Sprintf("database %s-lane schema is v%d, ahead of the linked beads library's v%d (schema skew); gc uses the bd CLI", lane.name, lane.current, lane.ceiling),
+			fmt.Sprintf("database %s-lane schema is v%d, behind the linked beads library's v%d: the library would migrate it one-way on open, so gc uses the bd CLI (to serve it natively, back it up and migrate it with `bd migrate schema` from a bd of the library's release series)", lane.name, lane.current, lane.ceiling),
 			details)
 	}
-	return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckPass, "database schema is not ahead of the linked beads library", details)
+	return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckPass, "database schema is at the linked beads library's schema", details)
+}
+
+// schemaDeferredAdmissionSummary is the schema_compat WARN Check records in
+// place of a deferred PASS for an endpoint whose open is not a gateway's. It
+// is the deliberate bd CLI selection for such an endpoint, not a fault
+// (SchemaCheckDeferredToBdCLI).
+const schemaDeferredAdmissionSummary = "database schema could not be read on this external endpoint, and the linked beads library would migrate a store behind it on open, so gc does not open it natively; gc uses the bd CLI"
+
+// schemaGatewayDeferredSummary is the schema_compat PASS Check records for an
+// external endpoint whose cursors gc could not read but whose native open
+// authenticates as a gateway, which never migrates: the open is admitted, and
+// its opener verifies both cursors over the open's own connection.
+const schemaGatewayDeferredSummary = "database schema could not be read on this external endpoint; its native open authenticates as a gateway, which never migrates, and gc reads both schema cursors over that connection before serving it"
+
+// SchemaCheckDeferredToBdCLI reports whether a schema_compat result is the
+// admission WARN of an external endpoint gc could not read and does not open
+// as a gateway: the bd CLI is this release's deliberate store for it.
+func SchemaCheckDeferredToBdCLI(result PreflightCheckResult) bool {
+	return result.ID == PreflightCheckSchemaCompat && result.State == PreflightCheckWarn && result.Summary == schemaDeferredAdmissionSummary
+}
+
+// admissionSchemaCompat is checkSchemaCompat as the gate of a native open. A
+// deferred PASS proves nothing about the store's cursors, and the linked
+// library migrates a store behind it at an ordinary open, so the open is
+// admitted on it only when it is a gateway open (NativeOpenIsGateway), which
+// migrates nothing and whose opener verifies the cursors over its own
+// connection. Any other deferral becomes a WARN, which no promotion overrides.
+func (c PreflightChecker) admissionSchemaCompat(scope string) PreflightCheckResult {
+	result := c.checkSchemaCompat(scope)
+	if !SchemaCheckDeferred(result) {
+		return result
+	}
+	if c.NativeOpenIsGateway != nil && c.NativeOpenIsGateway(scope) {
+		return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckPass, schemaGatewayDeferredSummary, result.Details)
+	}
+	return NewPreflightCheckResult(PreflightCheckSchemaCompat, PreflightCheckWarn, schemaDeferredAdmissionSummary, result.Details)
 }

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -6135,16 +6136,40 @@ func TestReapStaleNudgePollersKeepsLivePID(t *testing.T) {
 func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	cityPath := t.TempDir()
 	pidPath := nudgePollerPIDPath(cityPath, "sess-worker", "session-id")
-	lockPath := pidPath + ".lock"
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
+	pollersDir := filepath.Dir(pidPath)
+	sharedLockPath := nudgepoller.LockPath(pollersDir)
+	legacyLockPath := pidPath + ".lock"
+	if err := os.MkdirAll(pollersDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
+	}
+	// Establish the shared directory-level flock inode before reaping so we
+	// verify the reaper keeps the exact same inode across sweeps.
+	if err := nudgepoller.WithDirLock(pollersDir, func() error { return nil }); err != nil {
+		t.Fatalf("WithDirLock(seed): %v", err)
+	}
+	sharedBefore, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("Stat(shared lock before reap): %v", err)
 	}
 	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", deadPID(t))), 0o644); err != nil {
 		t.Fatalf("WriteFile(pid): %v", err)
 	}
-	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+	if err := os.WriteFile(legacyLockPath, nil, 0o600); err != nil {
 		t.Fatalf("WriteFile(lock): %v", err)
 	}
+
+	// An actively flocked legacy .pid.lock (e.g. held by an older binary) must
+	// not be unlinked while locked.
+	heldLegacyLock := nudgePollerPIDPath(cityPath, "sess-held", "held-id") + ".lock"
+	heldFile, err := os.OpenFile(heldLegacyLock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile(held lock): %v", err)
+	}
+	defer heldFile.Close() //nolint:errcheck
+	if err := syscall.Flock(int(heldFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("Flock(held lock): %v", err)
+	}
+	defer syscall.Flock(int(heldFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
 
 	if err := reapStaleNudgePollers(cityPath); err != nil {
 		t.Fatalf("reapStaleNudgePollers: %v", err)
@@ -6153,11 +6178,22 @@ func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dead pid file still exists after reap: %v", err)
 	}
-	// The .pid.lock is the stable per-key flock mutex inode. The reaper must
-	// leave it in place: removing it under flock races concurrent acquirers
-	// and can break mutual exclusion (double-spawn). Assert it survives.
-	if _, err := os.Stat(lockPath); err != nil {
-		t.Fatalf("lock file was removed by reap (must remain stable): %v", err)
+	// The shared pollers.lock is the stable flock mutex inode used across
+	// packages. The reaper must leave that inode in place: removing it under
+	// flock races concurrent acquirers and can break mutual exclusion.
+	sharedAfter, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("shared lock file was removed by reap (must remain stable): %v", err)
+	}
+	if !os.SameFile(sharedBefore, sharedAfter) {
+		t.Fatal("shared lock file inode changed across reap (must remain stable)")
+	}
+	// An unlocked legacy file can still have a waiter between open and flock.
+	if _, err := os.Stat(legacyLockPath); err != nil {
+		t.Fatalf("legacy .pid.lock removed during reap: %v", err)
+	}
+	if _, err := os.Stat(heldLegacyLock); err != nil {
+		t.Fatalf("actively flocked legacy .pid.lock was removed by reap: %v", err)
 	}
 }
 
@@ -6170,7 +6206,11 @@ func TestReapStaleNudgePollersMissingDirNoOp(t *testing.T) {
 
 func startPollerLikeProcess(t *testing.T, cityPath, agentName string) *exec.Cmd {
 	t.Helper()
-	const sessionName = "sess-worker"
+	return startPollerLikeProcessForSession(t, cityPath, "sess-worker", agentName)
+}
+
+func startPollerLikeProcessForSession(t *testing.T, cityPath, sessionName, agentName string) *exec.Cmd {
+	t.Helper()
 	scriptPath := filepath.Join(t.TempDir(), "gc-fake")
 	if err := os.WriteFile(scriptPath, []byte("#!/bin/bash\nread _hold\n"), 0o755); err != nil {
 		t.Fatalf("WriteFile(fake poller): %v", err)

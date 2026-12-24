@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 const (
@@ -362,7 +364,7 @@ func lsofOutputWithTimeout(timeout time.Duration, args ...string) ([]byte, error
 		}
 		return nil
 	}
-	out, err := cmd.Output()
+	out, err := processgroup.OutputCommand(ctx, cmd)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return out, fmt.Errorf("lsof: %w", ctxErr)
 	}
@@ -497,7 +499,7 @@ func managedPIDFromPSByDataDir(dataDir string) int {
 }
 
 func doltPSLines() []string {
-	out, err := exec.Command("ps", "ax", "-o", "pid,args").Output()
+	out, err := processgroup.OutputCommand(context.Background(), exec.Command("ps", "ax", "-o", "pid,args"))
 	if err != nil {
 		return nil
 	}
@@ -617,7 +619,7 @@ func processArgsFromPS(pid int, timeout time.Duration) (string, error) {
 		}
 		return nil
 	}
-	out, err := cmd.Output()
+	out, err := processgroup.OutputCommand(ctx, cmd)
 	if ctx.Err() != nil {
 		return "", fmt.Errorf("ps args for pid %d: %w", pid, ctx.Err())
 	}

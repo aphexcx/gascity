@@ -374,8 +374,8 @@ func (l *detachedOrphanLane) deltaPass(plan storeref.ResolvedPlan, sessions bead
 
 // backstopPass is the authoritative convergence scan across every plan leg the
 // reconcile plane reads.
-func (l *detachedOrphanLane) backstopPass(plan storeref.ResolvedPlan, sessions beads.Store, reason string) detachedOrphanReport {
-	return l.backstopPassOnPlane(plan, sessions, reason, reconcilePlane)
+func (l *detachedOrphanLane) backstopPass(ctx context.Context, plan storeref.ResolvedPlan, sessions beads.Store, reason string) detachedOrphanReport {
+	return l.backstopPassOnPlane(ctx, plan, sessions, reason, reconcilePlane)
 }
 
 // backstopPassOnPlane is the scan restricted to one plane's legs. Only the
@@ -385,10 +385,12 @@ func (l *detachedOrphanLane) backstopPass(plan storeref.ResolvedPlan, sessions b
 // Each leg is the pre-lane sweep verbatim — the full live open-corpus read, the
 // gc-4zb Live filter, the ga-bgu cache-bypassing re-read before every write. The
 // lane changed WHEN it runs and WHICH legs it covers, not what it repairs.
-func (l *detachedOrphanLane) backstopPassOnPlane(plan storeref.ResolvedPlan, sessions beads.Store, reason string, plane storePlane) detachedOrphanReport {
+//
+// Once ctx ends it reads no further leg, and the pass reports itself partial.
+func (l *detachedOrphanLane) backstopPassOnPlane(ctx context.Context, plan storeref.ResolvedPlan, sessions beads.Store, reason string, plane storePlane) detachedOrphanReport {
 	report := detachedOrphanReport{lane: "backstop", reason: reason}
 	var errs []error
-	partial, walkErr := walkPlaneLegs(plan, plane, func(leg planeLeg) error {
+	partial, walkErr := walkPlaneLegsContext(ctx, plan, plane, func(leg planeLeg) error {
 		report.legs++
 		result, err := sweepDetachedHandoffOrphansWithRouteStore(leg.store, sessions)
 		report.candidates += result.candidates
@@ -486,7 +488,8 @@ func (cr *CityRuntime) sweepDetachedHandoffOrphansDelta() detachedOrphanReport {
 }
 
 // runDetachedOrphanBackstop executes one authoritative pass and reports it.
-func (cr *CityRuntime) runDetachedOrphanBackstop(reason string) detachedOrphanReport {
+// Once ctx ends the pass reads no further work leg.
+func (cr *CityRuntime) runDetachedOrphanBackstop(ctx context.Context, reason string) detachedOrphanReport {
 	lane := cr.detachedOrphanLaneOf()
 	if !lane.beginBackstop() {
 		// Another pass is already reading the same state. On a large city the
@@ -506,7 +509,7 @@ func (cr *CityRuntime) runDetachedOrphanBackstop(reason string) detachedOrphanRe
 		return detachedOrphanReport{lane: "backstop", reason: reason, err: err}
 	}
 	started := time.Now()
-	report := lane.backstopPass(plan, cr.detachedOrphanSessionStore(), reason)
+	report := lane.backstopPass(ctx, plan, cr.detachedOrphanSessionStore(), reason)
 	report.duration = time.Since(started)
 	lane.noteBackstopRan(time.Now(), reason, report.partial || report.err != nil)
 	cr.logDetachedOrphanSweep(report)
@@ -531,7 +534,7 @@ func (cr *CityRuntime) runDetachedOrphanBackstopLoop(ctx context.Context, lane *
 		case <-ticker.C:
 		}
 		if reason, due := lane.backstopDue(time.Now()); due {
-			cr.safeTick(func() { cr.runDetachedOrphanBackstop(reason) }, "detached-orphan-backstop")
+			cr.safeTick(func() { cr.runDetachedOrphanBackstop(ctx, reason) }, "detached-orphan-backstop")
 		}
 	}
 }

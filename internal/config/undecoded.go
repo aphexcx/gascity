@@ -155,6 +155,9 @@ func validatePackAuthoringSurface(md toml.MetaData, source string) error {
 	if md.IsDefined("patches", "providers") {
 		return fmt.Errorf("%s: [[patches.providers]] is only valid in city.toml; pack.toml supports [[patches.agent]] only", source)
 	}
+	if md.IsDefined("agent_defaults", "hook_text") {
+		return fmt.Errorf("%s: [agent_defaults].hook_text is only valid in city.toml; the prompt hooks read the city's own agent_defaults, never a pack's", source)
+	}
 	return nil
 }
 

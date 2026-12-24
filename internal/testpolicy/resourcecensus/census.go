@@ -125,8 +125,8 @@ var bootstrapPolicy = Ledger{
 		{
 			Scope:           ScopeAll,
 			Resource:        ResourceSubprocess,
-			BaselineCalls:   732,
-			BaselineFiles:   215,
+			BaselineCalls:   739,
+			BaselineFiles:   218,
 			ReportedCalls:   495,
 			ReportedFiles:   135,
 			OwnerBead:       "ga-cp3hwi",
@@ -138,7 +138,7 @@ var bootstrapPolicy = Ledger{
 		{
 			Scope:           ScopeAll,
 			Resource:        ResourceFixedSleep,
-			BaselineCalls:   487,
+			BaselineCalls:   486,
 			BaselineFiles:   180,
 			ReportedCalls:   447,
 			ReportedFiles:   157,

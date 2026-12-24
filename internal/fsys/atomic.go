@@ -3,6 +3,7 @@ package fsys
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,7 +15,16 @@ import (
 	"github.com/gastownhall/gascity/internal/pidutil"
 )
 
-var atomicWriteNonce uint64
+// Seed once to reduce collisions with orphans after PID reuse. Within a
+// process only the counter advances, independent of wall-clock ordering.
+var atomicWriteNonce = time.Now().UnixNano()
+
+func nextAtomicTempSuffix(pid int, counter *int64) string {
+	// The sweep accepts only non-negative int64 values, even when the
+	// clock seeded the counter before the Unix epoch.
+	nonce := atomic.AddInt64(counter, 1) & math.MaxInt64
+	return strconv.Itoa(pid) + "." + strconv.FormatInt(nonce, 36)
+}
 
 // WriteFileAtomic writes data to path atomically using a temp file + rename.
 // The temp file is created in the same directory as path to ensure the rename
@@ -22,9 +32,11 @@ var atomicWriteNonce uint64
 // are enforced on the temp file before the rename so the final path is never
 // visible with a wider mode (no write-then-chmod window).
 func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
-	nonce := time.Now().UnixNano() + int64(atomic.AddUint64(&atomicWriteNonce, 1))
-	suffix := strconv.Itoa(os.Getpid()) + "." + strconv.FormatInt(nonce, 36)
-	tmp := path + ".tmp." + suffix
+	return writeFileAtomic(fs, path, data, perm, pidutil.Alive)
+}
+
+func writeFileAtomic(fs FS, path string, data []byte, perm os.FileMode, alive func(int) bool) error {
+	tmp := path + ".tmp." + nextAtomicTempSuffix(os.Getpid(), &atomicWriteNonce)
 	if err := fs.WriteFile(tmp, data, perm); err != nil {
 		return fmt.Errorf("writing temp file: %w", err)
 	}
@@ -39,7 +51,7 @@ func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
 		_ = fs.Remove(tmp)
 		return fmt.Errorf("renaming temp file: %w", err)
 	}
-	sweepDeadAtomicOrphans(fs, path)
+	sweepDeadAtomicOrphans(fs, path, alive)
 	return nil
 }
 
@@ -49,10 +61,10 @@ func WriteFileAtomic(fs FS, path string, data []byte, perm os.FileMode) error {
 // ignored so a stale-temp cleanup never fails an otherwise successful write.
 //
 // Only siblings of `target` matching the WriteFileAtomic suffix scheme
-// (`<basename>.tmp.<pid>.<unixnano-base36>`) are considered. PIDs that are
+// (`<basename>.tmp.<pid>.<nonce-base36>`) are considered. PIDs that are
 // still alive — including in-progress writers from concurrent calls — are
 // preserved.
-func sweepDeadAtomicOrphans(fs FS, target string) {
+func sweepDeadAtomicOrphans(fs FS, target string, alive func(int) bool) {
 	dir := filepath.Dir(target)
 	prefix := filepath.Base(target) + ".tmp."
 	entries, err := fs.ReadDir(dir)
@@ -71,14 +83,14 @@ func sweepDeadAtomicOrphans(fs FS, target string) {
 		if !ok {
 			continue
 		}
-		if pidutil.Alive(pid) {
+		if alive(pid) {
 			continue
 		}
 		_ = fs.Remove(filepath.Join(dir, name))
 	}
 }
 
-// parseAtomicTempPID parses the `<pid>.<unixnano-base36>` suffix produced by
+// parseAtomicTempPID parses the `<pid>.<nonce-base36>` suffix produced by
 // WriteFileAtomic and returns the PID. Returns ok=false when the input does
 // not match the scheme (e.g., no dot, non-numeric PID).
 func parseAtomicTempPID(suffix string) (int, bool) {
@@ -177,6 +189,13 @@ func readRegularFileSnapshot(fs FS, path string) (regularFileSnapshot, error) {
 // permission bits plus the setuid, setgid, and sticky bits.
 func ComparableMode(mode os.FileMode) os.FileMode {
 	return mode & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+}
+
+// DeviceAndInode returns the file's device and inode when the filesystem
+// exposes both. A replacement at the same path can have a different identity.
+func DeviceAndInode(info os.FileInfo) (dev, ino uint64, ok bool) {
+	id, ok := fileIdentityFromInfo(info)
+	return id.dev, id.ino, ok
 }
 
 func fileIdentityFromInfo(info os.FileInfo) (fileIdentity, bool) {

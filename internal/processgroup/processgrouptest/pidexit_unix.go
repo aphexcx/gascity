@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -281,6 +282,14 @@ func RequireProcessGoneFromPIDFile(t *testing.T, path string, limit time.Duratio
 		if errors.Is(err, syscall.ESRCH) {
 			return
 		}
+		// Signal 0 still succeeds for an orphan whose new parent hasn't
+		// reaped it. An unreadable stat file isn't proof of exit.
+		if runtime.GOOS == "linux" && err == nil {
+			stat, readErr := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+			if readErr == nil && linuxProcessExited(string(stat)) {
+				return
+			}
+		}
 		select {
 		case <-tick.C:
 		case <-deadline.C:
@@ -288,4 +297,15 @@ func RequireProcessGoneFromPIDFile(t *testing.T, path string, limit time.Duratio
 			t.Fatalf("child process %d (from %s) still running %s after its caller's timeout (last signal-0 probe: %v)", pid, path, limit, err)
 		}
 	}
+}
+
+// linuxProcessExited checks the state following /proc/<pid>/stat's comm
+// field. The command itself can contain spaces and closing parentheses.
+func linuxProcessExited(stat string) bool {
+	end := strings.LastIndexByte(stat, ')')
+	if end < 0 {
+		return false
+	}
+	fields := strings.Fields(stat[end+1:])
+	return len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X" || fields[0] == "x")
 }
