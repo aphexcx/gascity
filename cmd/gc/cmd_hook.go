@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -143,7 +144,8 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// parked the instant it is won; the claim path refuses on this marker (F-A,
 	// hookClaimNonTurnMarker). Every other hook use of a callback lane —
 	// --inject, nudge drain, mail check — is read-only and unaffected.
-	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1")
+	outputEnd := "\n" + rand.Text() + "\n"
+	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1", hookOutputEndEnv+"="+outputEnd)
 	if opts.OptionalPack {
 		cmd.Env = append(cmd.Env, optionalPackHookEnv+"=1")
 	}
@@ -174,8 +176,9 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	cmd.Stdin = bytes.NewReader(drainHookStdin(ctx, stdin))
 	// Buffer child stdout instead of streaming it straight to the provider so
 	// a wedged command cannot leak partial injectable output before the
-	// fail-open timeout path runs. The buffer is flushed only on a clean or
-	// self-determined exit, and discarded on timeout.
+	// fail-open timeout path runs. The buffer is flushed on a clean or
+	// self-determined exit. On timeout it is flushed if the child had marked its
+	// output complete (endHookOutput) and discarded otherwise.
 	var childOut bytes.Buffer
 	cmd.Stdout = &childOut
 	cmd.Stderr = stderr
@@ -184,21 +187,26 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	disableProductMetricsForChild(cmd)
 
 	err = cmd.Run()
+	output, complete := cutHookOutput(childOut.Bytes(), outputEnd)
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
 	if err == nil {
-		_, _ = stdout.Write(childOut.Bytes()) //nolint:errcheck
+		_, _ = stdout.Write(output) //nolint:errcheck
 		return 0
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		// Timed out: the child was killed mid-flight, so any buffered output is
-		// partial. Discard it and return the configured fail-open code.
+		// Timed out: the child was killed mid-flight. Output it had not marked
+		// complete may be half a message and is discarded. Complete output is
+		// shown, because the child may already have recorded it as delivered.
+		if complete {
+			_, _ = stdout.Write(output) //nolint:errcheck
+		}
 		fmt.Fprintf(stderr, "gc hook run: command timed out after %s\n", timeout) //nolint:errcheck
 		return opts.TimeoutExitCode
 	}
 	// The child exited on its own with a non-zero status: its output is
 	// complete, so preserve it and propagate the exit code.
-	_, _ = stdout.Write(childOut.Bytes()) //nolint:errcheck
+	_, _ = stdout.Write(output) //nolint:errcheck
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		return exitErr.ExitCode()
