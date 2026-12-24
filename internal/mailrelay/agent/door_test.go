@@ -601,6 +601,15 @@ func TestDoorWhenTheRelayIsDown(t *testing.T) {
 		})
 		d.Sleep = briefSleep
 	})
+	// The hub's receive loop saves its place, with the relay's generation,
+	// once its first read of its queue answers, and asks again only after
+	// that save. Wait for the save, so the state folder is listed with every
+	// file the hub writes of its own and only what the door kept is new later.
+	place := filepath.Join(w.hub.settings.StateDir, placeFile)
+	w.rel.recorder.await(t, "the hub's first save of its place", func() bool {
+		_, err := os.Stat(place)
+		return err == nil
+	})
 	before := stateFiles(t, w.hub.settings.StateDir)
 	gc := w.door.gc(t, "alpha")
 	for _, tc := range []struct {

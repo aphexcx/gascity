@@ -176,13 +176,19 @@ func (r *receiver) retryOne(ctx context.Context, path string) error {
 	if res.kind != filingFiled {
 		return fmt.Errorf("not filed: %s", res.detail)
 	}
+	if res.id == "" {
+		res = r.nameFiling(ctx, key, label.From, m, res)
+		if res.id == "" && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if err := r.oweTell(key, held.Delivery.Number, label, m, res); err != nil {
+		return err
+	}
 	if err := r.in.remember(key, r.d.Now()); err != nil {
 		return err
 	}
-	if res.id == "" {
-		res = r.nameFiling(ctx, key, label.From, m, res)
-	}
-	r.tell(ctx, held.Delivery.Number, label, m, res)
+	r.tells.start(ctx, key)
 	r.asideMu.Lock()
 	defer r.asideMu.Unlock()
 	if err := os.Remove(path); err != nil {

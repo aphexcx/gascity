@@ -100,35 +100,48 @@ func TestFiledMailIsNeverFiledTwice(t *testing.T) {
 	}
 }
 
-// A4, the other stopping point: the agent remembered the mail but stopped
-// before it saved the place. The city's API is not called again.
+// A4, the other stopping point: the agent remembered the mail but died before
+// it saved the place. The city's API is not asked to file it again, and the
+// recipient, whom the first run did not get to tell, is told once.
 func TestRememberedMailIsSkippedAfterRestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub, alpha := pair(t)
 		city := newCityAPI(t, "alpha", "reader")
 		rel := newScriptedRelay()
-		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
+		rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), notifyingLetter("reader")))
 		ctx, cancel := context.WithCancel(context.Background())
-		alpha.gc.after = func([]string) { cancel() }
-		if err := Run(ctx, alpha.settings, alpha.deps(rel.transport(), city.transport())); err != nil {
+		stopping := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			defer cancel()
+			return city.transport().RoundTrip(r)
+		})
+		if err := Run(ctx, alpha.settings, alpha.deps(rel.transport(), stopping)); err != nil {
 			t.Fatal(err)
-		}
-		var saved placeRecord
-		if ok, err := readJSON(filepath.Join(alpha.settings.StateDir, placeFile), &saved); err != nil || !ok || saved.Place != 0 || saved.Generation != "scripted" {
-			t.Fatalf("expected the generation without an acknowledgement, got %+v: %v", saved, err)
 		}
 		if _, err := os.Stat(filepath.Join(alpha.settings.StateDir, seenFile)); err != nil {
 			t.Fatalf("the first run did not remember the mail: %v", err)
 		}
-		alpha.gc.after = nil
+		if n := len(alpha.log.lines("told ")); n != 0 {
+			t.Fatalf("the stopped run told %d mails", n)
+		}
+		// The place as it stands before the mail is passed.
+		if err := writeJSON(filepath.Join(alpha.settings.StateDir, placeFile), placeRecord{City: "alpha", Relay: relayBase, Generation: "scripted"}); err != nil {
+			t.Fatal(err)
+		}
 		again := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
 		rel.recorder.await(t, "the place to pass the mail", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+		synctest.Wait()
 		again.stop(t)
+		if lines := alpha.log.lines("skip "); len(lines) != 1 || !strings.Contains(lines[0], "reason=seen") {
+			t.Fatalf("skip lines %q, want the mail passed as seen", lines)
+		}
 		if n := len(city.posts()); n != 1 {
 			t.Fatalf("city API called %d times", n)
 		}
 		if n := len(city.messages()); n != 1 {
 			t.Fatalf("city holds %d mails", n)
+		}
+		if told, calls := alpha.log.lines("told "), len(alpha.gc.commands()); len(told) != 1 || calls != 1 {
+			t.Fatalf("told lines %q after %d gc commands, want one of each", told, calls)
 		}
 	})
 }
@@ -360,6 +373,10 @@ func TestSeenMailIsNotFiledAgain(t *testing.T) {
 	})
 }
 
+// notifyingLetter is a letter whose recipient is to be told: here every one,
+// since no mail carries a turn request of its own.
+func notifyingLetter(to string) envelope.Mail { return letter(to) }
+
 // A10: the recipient is told through the city's own wake policy: one gc mail
 // notify for the filed mail, with the peer city whose pinned key signed it.
 // The agent never nudges the session itself, never mails a notice, and never
@@ -384,6 +401,7 @@ func TestTellTheRecipient(t *testing.T) {
 				rel.add(1, seal(t, hub, alpha, "m-1", time.Now(), letter("reader")))
 				run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
 				rel.recorder.await(t, "the place to move", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+				synctest.Wait()
 				run.stop(t)
 				if len(city.inbox("reader")) != 1 {
 					t.Fatal("the mail is not filed")
@@ -427,6 +445,7 @@ func TestRelayMailWakesOnlyWhomTheWakeListLets(t *testing.T) {
 		rel.add(3, seal(t, hub, alpha, "m-3", time.Now(), letter("listener")))
 		run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
 		rel.recorder.await(t, "the place to pass all three", func() bool { return slices.Contains(rel.recorder.reads(), 3) })
+		synctest.Wait()
 		run.stop(t)
 		if got := len(city.inbox("reader")); got != 2 {
 			t.Fatalf("reader holds %d mails, want both filed", got)
@@ -600,6 +619,9 @@ func TestHourlyRetryDuringHeldRead(t *testing.T) {
 		if len(fixed.inbox("twin")) != 1 || len(alpha.log.lines("filed-late ")) != 1 {
 			t.Fatal("mail was not filed in the background")
 		}
+		if cmds, id := alpha.gc.commands(), fixed.inbox("twin")[0].ID; len(cmds) != 1 || !isWakeRequest(cmds[0], hub.id, id) {
+			t.Fatalf("the late filing ran %q, want one wake request for %s", cmds, id)
+		}
 	})
 }
 
@@ -650,6 +672,7 @@ func TestFilingAnsweredWithUnreadableBodyIsFiled(t *testing.T) {
 		}))
 		run := start(t, alpha.settings, alpha.deps(rel.transport(), apiTransport))
 		rel.recorder.await(t, "the place to move", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+		synctest.Wait()
 		run.stop(t)
 		all := posts.all()
 		if n := len(all); n != 2 {
@@ -664,6 +687,9 @@ func TestFilingAnsweredWithUnreadableBodyIsFiled(t *testing.T) {
 		lines := alpha.log.lines("tell-failed ")
 		if len(lines) != 1 || !strings.Contains(lines[0], errNoMailID.Error()) || !strings.Contains(lines[0], `id="m-1"`) || !strings.Contains(lines[0], "from=hub") {
 			t.Fatalf("tell failure lines %q, want one naming the mail m-1 from hub", lines)
+		}
+		if final := alpha.log.lines("tell-gave-up "); len(final) != 1 || !strings.Contains(final[0], `id="m-1"`) {
+			t.Fatalf("final lines %q, want one naming the mail m-1", final)
 		}
 	})
 }
@@ -689,6 +715,7 @@ func TestTruncatedFilingAnswerIsReplayedForItsID(t *testing.T) {
 		})
 		run := start(t, alpha.settings, alpha.deps(rel.transport(), apiTransport))
 		rel.recorder.await(t, "the place to move", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+		synctest.Wait()
 		run.stop(t)
 		inbox := city.inbox("reader")
 		if len(inbox) != 1 {
@@ -801,7 +828,7 @@ func TestCityAPIAnswers(t *testing.T) {
 				if n := len(city.messages()); n != tc.filedMail {
 					t.Fatalf("city holds %d mails", n)
 				}
-				for _, p := range keys.all() {
+				for _, p := range keys.matching("POST", "/mail") {
 					if p.header.Get("Idempotency-Key") == "" {
 						t.Fatal("a filing went out without its key")
 					}
