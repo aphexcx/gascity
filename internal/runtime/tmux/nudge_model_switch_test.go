@@ -161,7 +161,8 @@ func (p *codexDialogPane) sentKeyOf(args []string) string {
 	if i := slices.Index(args, "if-shell"); i >= 0 {
 		r := args[i+1:]
 		if strings.HasPrefix(r[4], "send-keys") && p.condition(r[3]) {
-			fields := strings.Fields(r[4])
+			key, _, _ := strings.Cut(r[4], " ; ") // the key that submits carries its mark
+			fields := strings.Fields(key)
 			return fields[len(fields)-1]
 		}
 		return ""
