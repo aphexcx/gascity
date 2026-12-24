@@ -177,6 +177,12 @@ type ListQuery struct {
 	// TierMode selects the storage tier(s) to read from. Zero value
 	// (TierIssues) preserves the legacy single-tier behavior.
 	TierMode TierMode
+	// BDListOnly answers a TierBoth read of a bd-backed store with one bd list,
+	// which reads both planes itself (listByIDs relies on the same), instead of
+	// a bd list and a bd query whose rows are then merged. It is for callers
+	// that count processes, such as the hooks a prompt waits for. Other stores
+	// ignore it.
+	BDListOnly bool
 	// SeekAfter is an exclusive keyset boundary for cursor pagination: only
 	// rows STRICTLY AFTER the boundary in the query's sort order match. It
 	// requires an explicit Sort (Validate enforces this). Backends resolve the

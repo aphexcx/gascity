@@ -71,10 +71,9 @@ func loadCityConfigFS(fs fsys.FS, tomlPath string, warningWriter ...io.Writer) (
 
 func loadCityConfigFSWithOptions(fs fsys.FS, tomlPath string, opts config.LoadOptions, warningWriter ...io.Writer) (*config.City, error) {
 	loadCityConfigCalls.Add(1)
-	if err := ensureBuiltinPacksForConfigLoad(fs, tomlPath, resolveLoadCityConfigWarningWriter(warningWriter...)); err != nil {
-		return nil, err
-	}
-	cfg, prov, err := config.LoadWithIncludesOptions(fs, tomlPath, opts)
+	cfg, prov, err := readCityConfig(fs, tomlPath, opts, func() error {
+		return ensureBuiltinPacksForConfigLoad(fs, tomlPath, resolveLoadCityConfigWarningWriter(warningWriter...))
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +105,7 @@ func loadCityConfigWithoutBuiltinPackRefresh(cityPath string, warningWriter ...i
 // advisory one.
 func loadPrematerializedCityConfig(fs fsys.FS, tomlPath string, opts config.LoadOptions, warnings io.Writer) (*config.City, error) {
 	loadPrematerializedCityConfigCalls.Add(1)
-	cfg, prov, err := config.LoadWithIncludesOptions(fs, tomlPath, opts)
+	cfg, prov, err := readCityConfig(fs, tomlPath, opts, nil)
 	if err != nil {
 		return nil, err
 	}

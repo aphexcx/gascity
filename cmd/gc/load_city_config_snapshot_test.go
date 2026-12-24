@@ -63,7 +63,7 @@ func TestCityConfigLoadersDeclineTheRevisionSnapshot(t *testing.T) {
 	const sharedBodyParam = "opts"
 
 	// Calls that must be handed a declining options value.
-	loadCalls := []string{"config.LoadWithIncludesOptions(", "loadPrematerializedCityConfig("}
+	loadCalls := []string{"config.LoadWithIncludesOptions(", "readCityConfig(", "loadPrematerializedCityConfig("}
 
 	_, currentFile, _, ok := runtime.Caller(0)
 	if !ok {
