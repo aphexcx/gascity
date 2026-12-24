@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 type restartRequestTestEnv struct {
@@ -1155,5 +1157,73 @@ func TestReconcileSessionBeads_RestartRequestHoldsStartBackDuringDrain(t *testin
 
 	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
 		t.Fatalf("calls for %q = %v after the next pass, want one Start", sessionName, methods)
+	}
+}
+
+// metadataWriteRecorder records the metadata values written to one bead, by key
+// and in order: a store that writes key by key runs one command for each.
+type metadataWriteRecorder struct {
+	beads.Store
+	beadID string
+	mu     sync.Mutex
+	writes map[string][]string
+}
+
+func (s *metadataWriteRecorder) record(id string, kvs map[string]string) {
+	if id != s.beadID {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, value := range kvs {
+		s.writes[key] = append(s.writes[key], value)
+	}
+}
+
+func (s *metadataWriteRecorder) SetMetadata(id, key, value string) error {
+	s.record(id, map[string]string{key: value})
+	return s.Store.SetMetadata(id, key, value)
+}
+
+func (s *metadataWriteRecorder) SetMetadataBatch(id string, kvs map[string]string) error {
+	s.record(id, kvs)
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+func (s *metadataWriteRecorder) Update(id string, opts beads.UpdateOpts) error {
+	s.record(id, opts.Metadata)
+	return s.Store.Update(id, opts)
+}
+
+// TestReconcileSessionBeads_RestartRequestStoresResetMarkerOnce: the handoff
+// batch stores the reset marker, so recording the stop does not store it again.
+// The start then clears it.
+func TestReconcileSessionBeads_RestartRequestStoresResetMarkerOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		named bool
+	}{
+		{name: "always seat", named: true},
+		{name: "pool lane"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, session, sessionName := newHandoffScenario(t, tc.named, nil)
+			store := &metadataWriteRecorder{Store: env.store, beadID: session.ID, writes: make(map[string][]string)}
+			env.store = store
+			want := []string{env.clk.Now().UTC().Format(time.RFC3339), ""}
+
+			env.reconcileHandoff(session)
+
+			if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
+				t.Fatalf("calls for %q = %v, want a Stop followed by a Start; stderr: %s", sessionName, methods, env.stderr.String())
+			}
+			total := 0
+			for _, values := range store.writes {
+				total += len(values)
+			}
+			if got := store.writes[sessionpkg.ResetCommittedAtKey]; !slices.Equal(got, want) {
+				t.Errorf("one restart wrote %s as %q, want %q (%d writes in all)", sessionpkg.ResetCommittedAtKey, got, want, total)
+			}
+		})
 	}
 }
