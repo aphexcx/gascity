@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -22,10 +23,10 @@ import (
 // The memo is off unless a command opens a scope, and ends with it. A process
 // that outlives one command (the supervisor, the controller, the nudge poller)
 // never opens one and reads what it reads today. Nothing is kept between two
-// commands, so the next command sees every edit; one made while a command runs
-// is the next command's, as it already was for each part that had read before
-// it. A command that writes the config must not open a scope: it would not see
-// its own change.
+// commands, so the next command sees every edit. A command that is still at work
+// after invocationConfigMaxAge, because it waits for a claim or for an idle
+// session, reads the config again and sees an edit made meanwhile. A command that
+// writes the config must not open a scope: it would not see its own change.
 type invocationConfigMemo struct {
 	mu      sync.Mutex
 	entries map[invocationConfigKey]invocationConfigEntry
@@ -36,12 +37,26 @@ type invocationConfigKey struct {
 	opts config.LoadOptions
 }
 
-// invocationConfigEntry is one composed config. refreshed says it is what the
-// files compose to once the built-in packs are up to date.
+// invocationConfigMaxAge is how long a command may go on with a config it has
+// read. It spans the many reads a command makes in a row and bounds how late a
+// command that goes on for minutes sees an edit. A var so that a test can count
+// reads on a slow machine.
+var invocationConfigMaxAge = 5 * time.Second
+
+// invocationConfigEntry is one composed config: when it was read, how many writes
+// to built-in packs there had been before that, and whether the packs had been
+// brought up to date.
 type invocationConfigEntry struct {
-	cfg       *config.City
-	prov      *config.Provenance
-	refreshed bool
+	cfg        *config.City
+	prov       *config.Provenance
+	readAt     time.Time
+	packWrites int64
+	refreshed  bool
+}
+
+// stands reports whether the files can still be taken to compose to this config.
+func (e invocationConfigEntry) stands() bool {
+	return e.cfg != nil && e.packWrites == builtinPackWrites.Load() && time.Since(e.readAt) < invocationConfigMaxAge
 }
 
 var activeInvocationConfigMemo atomic.Pointer[invocationConfigMemo]
@@ -57,9 +72,17 @@ func beginInvocationConfigMemo() func() {
 	return func() { activeInvocationConfigMemo.CompareAndSwap(memo, nil) }
 }
 
+// invocationConfigOpen reports whether readCityConfig may answer with a config
+// read a moment ago. A cache that recognizes the files by their size and time must
+// not store what it works out from such a config: it would hold an old answer under
+// the identity of files edited since, and find it valid until the next edit.
+func invocationConfigOpen() bool {
+	return activeInvocationConfigMemo.Load() != nil
+}
+
 // commandsSharingOneConfig are the commands that open an invocationConfigMemo.
-// A command belongs here when it ends by itself within seconds, does not write
-// the config, and calls no code that writes through the config it was given.
+// A command belongs here when it does not write the config and calls no code that
+// writes through the config it was given.
 var commandsSharingOneConfig = []string{
 	"bd",
 	"hook",
@@ -134,10 +157,11 @@ var cityConfigReads atomic.Int64
 // readCityConfig composes the config at tomlPath, after refresh if there is one,
 // or answers from the command's open invocationConfigMemo.
 //
-// A failed read is not kept, nor does a read from before a refresh stand when the
-// refresh changed a built-in pack. Each caller gets its own City with its own
-// rig and agent lists, because some fill in the city's name or resolve the rigs'
-// paths; everything deeper, and the provenance, is shared and only read.
+// A kept config is used while it stands. A failed read is not kept. A caller that
+// asks for a refresh gets one: a config from before it only if the refresh wrote
+// nothing. Each caller gets its own City with its own rig and agent lists, because
+// some fill in the city's name or resolve the rigs' paths; everything deeper, and
+// the provenance, is shared and only read.
 func readCityConfig(fs fsys.FS, tomlPath string, opts config.LoadOptions, refresh func() error) (*config.City, *config.Provenance, error) {
 	asked := refresh != nil
 	if !asked {
@@ -154,27 +178,23 @@ func readCityConfig(fs fsys.FS, tomlPath string, opts config.LoadOptions, refres
 	memo.mu.Lock()
 	defer memo.mu.Unlock()
 	key := invocationConfigKey{path: normalizePathForCompare(tomlPath), opts: opts}
-	kept, ok := memo.entries[key]
-	if asked && !kept.refreshed {
-		written := builtinPackWrites.Load()
+	kept := memo.entries[key]
+	if !kept.stands() || asked && !kept.refreshed {
 		if err := refresh(); err != nil {
 			return nil, nil, err
 		}
-		if builtinPackWrites.Load() != written {
-			clear(memo.entries)
-			ok = false
+		if !kept.stands() {
+			packWrites := builtinPackWrites.Load()
+			cityConfigReads.Add(1)
+			cfg, prov, err := config.LoadWithIncludesOptions(fs, tomlPath, opts)
+			if err != nil {
+				return nil, nil, err
+			}
+			kept = invocationConfigEntry{cfg: cfg, prov: prov, readAt: time.Now(), packWrites: packWrites}
 		}
+		kept.refreshed = asked
+		memo.entries[key] = kept
 	}
-	if !ok {
-		cityConfigReads.Add(1)
-		cfg, prov, err := config.LoadWithIncludesOptions(fs, tomlPath, opts)
-		if err != nil {
-			return nil, nil, err
-		}
-		kept = invocationConfigEntry{cfg: cfg, prov: prov}
-	}
-	kept.refreshed = kept.refreshed || asked
-	memo.entries[key] = kept
 	own := *kept.cfg
 	own.Rigs = slices.Clone(own.Rigs)
 	own.Agents = slices.Clone(own.Agents)

@@ -50,6 +50,7 @@ esac
 func promptHookCity(t *testing.T) (cityPath string, calls func() []string) {
 	t.Helper()
 	clearGCEnv(t)
+	keepInvocationConfigs(t)
 	disableManagedDoltRecoveryForTest(t)
 	log := filepath.Join(t.TempDir(), "calls")
 	t.Setenv("PROMPT_HOOK_BD_LOG", log)
@@ -240,7 +241,13 @@ func TestPromptHooksReadTheCityConfigOnce(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			promptHookCity(t)
+			cityPath, _ := promptHookCity(t)
+			// The built-in packs are there, as an earlier command left them: a hook
+			// that has to write them first reads the config again after that.
+			if err := EnsureBuiltinRuntimeAssets(cityPath, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			builtinRuntimeReadyCache.Delete(normalizePathForCompare(cityPath))
 			t.Setenv("GC_MANAGED_SESSION_HOOK", "1")
 			t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
 			t.Setenv("GC_PROVIDER_SESSION_ID", "conversation-1")
@@ -261,6 +268,7 @@ func TestPromptHooksReadTheCityConfigOnce(t *testing.T) {
 // its own copy.
 func TestReadCityConfigSharesOnlyWithinAHook(t *testing.T) {
 	clearGCEnv(t)
+	keepInvocationConfigs(t)
 	path := filepath.Join(t.TempDir(), "city.toml")
 	reads := func(want int64, what string, refresh func() error) *config.City {
 		t.Helper()

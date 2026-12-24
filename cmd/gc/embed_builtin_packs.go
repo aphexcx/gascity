@@ -27,9 +27,9 @@ import (
 
 var builtinRuntimeReadyCache sync.Map
 
-// builtinPackWrites counts what the readiness pass wrote or removed of the
-// packs a config is composed from. A pass that leaves it unchanged leaves a
-// config composed before it as good as one composed after it.
+// builtinPackWrites counts what this process wrote or removed of the built-in
+// packs a config is composed from. While it stays the same, a config composed
+// earlier is as good as one composed now.
 var builtinPackWrites atomic.Int64
 
 type builtinRuntimeState struct {
