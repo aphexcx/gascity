@@ -181,8 +181,14 @@ type ListQuery struct {
 	// which reads both planes itself (listByIDs relies on the same), instead of
 	// a bd list and a bd query whose rows are then merged. It is for callers
 	// that count processes, such as the hooks a prompt waits for. Other stores
-	// ignore it.
+	// ignore it. Together with AllowBackingCreatedLimit it also hands bd the
+	// exclusions and the limit; see BdStore.BoundsListPages for what such a
+	// caller must check.
 	BDListOnly bool
+	// BDBothPlanes asks a bd-backed store for the IDs that sit in both of bd's
+	// planes. The rows of the answer hold nothing but their ID. Any other store
+	// refuses the query, which names no filter. See SinglePlaneProof.
+	BDBothPlanes bool
 	// SeekAfter is an exclusive keyset boundary for cursor pagination: only
 	// rows STRICTLY AFTER the boundary in the query's sort order match. It
 	// requires an explicit Sort (Validate enforces this). Backends resolve the

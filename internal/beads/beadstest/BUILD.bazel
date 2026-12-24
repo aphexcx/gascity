@@ -11,6 +11,7 @@ go_library(
     name = "beadstest",
     srcs = [
         "atomic_close_conformance.go",
+        "bd_stand_in.go",
         "conditional_writer_conformance.go",
         "conformance.go",
         "conformance_skips.go",

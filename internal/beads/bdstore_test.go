@@ -578,7 +578,11 @@ func TestBdStoreListUsesDecodedUpdatedAtForUpdatedBefore(t *testing.T) {
 		if name != "bd" {
 			return nil, fmt.Errorf("unexpected command name %q", name)
 		}
-		if strings.Join(args, " ") != "list --json --label=stale --include-infra --include-gates --limit 0" {
+		switch strings.Join(args, " ") {
+		case "sql SELECT w.id FROM wisps w JOIN issues i ON i.id = w.id --json":
+			return []byte("[]"), nil
+		case "list --json --label=stale --updated-before 2026-01-03T00:00:00Z --include-infra --include-gates --limit 0":
+		default:
 			return nil, fmt.Errorf("unexpected command: bd %s", strings.Join(args, " "))
 		}
 		return []byte(`[
