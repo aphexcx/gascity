@@ -22,7 +22,7 @@ var (
 	errRuntimeNameHeld = errors.New("runtime name still held")
 	// errRestartDraining reports that a stopped session still has a drain to
 	// complete.
-	errRestartDraining = errors.New("session is still being drained")
+	errRestartDraining = errors.New("session has a drain to complete")
 )
 
 // confirmRestartRuntimeReleased returns nil once sp proves that a runtime it
