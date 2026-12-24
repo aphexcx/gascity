@@ -170,6 +170,8 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	cmd.WaitDelay = 2 * time.Second
 	prepareProviderOpCommand(cmd)
 	disableProductMetricsForChild(cmd)
+	mailAckPlan := prepareHookRunMailAck(args, cmd)
+	defer mailAckPlan.Cleanup()
 
 	err = cmd.Run()
 	output, complete := cutHookOutput(childOut.Bytes(), outputEnd)
@@ -177,6 +179,7 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// child finished and produced complete output, so report success and flush.
 	if err == nil {
 		_, _ = stdout.Write(output) //nolint:errcheck
+		mailAckPlan.Commit()
 		return 0
 	}
 	if ctx.Err() == context.DeadlineExceeded {
