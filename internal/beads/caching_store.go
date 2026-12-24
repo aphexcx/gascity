@@ -96,6 +96,10 @@ type CachingStore struct {
 	stopCh      chan struct{}
 	stopped     bool
 
+	// stopCtx ends when the cache's owner is told to stop
+	// (NewCachingStoreWithContext). Set once at construction.
+	stopCtx context.Context
+
 	// latencyWindow holds the most recent reconciliation bd-list
 	// durations for adaptive cadence decisions. Bounded at
 	// cacheLatencyWindowSize.
@@ -296,6 +300,20 @@ func NewCachingStore(backing Store, onChange func(eventType, beadID, runID, sess
 	return cs
 }
 
+// NewCachingStoreWithContext is NewCachingStore for an owner that stops when
+// ctx ends. From then on the cache starts no further read of the kind that asks
+// the backing store for one ticket after another to confirm what a list left
+// out: the owner's stop takes the store away, and each such read would then
+// fail slowly while the stop waits for it. Every other read and write still
+// goes through, because the owner's own shutdown needs the store.
+func NewCachingStoreWithContext(ctx context.Context, backing Store, onChange func(eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage)) *CachingStore {
+	cs := NewCachingStore(backing, onChange)
+	if ctx != nil {
+		cs.stopCtx = ctx
+	}
+	return cs
+}
+
 // NewCachingStoreForTest wraps any Store for testing without production prefix
 // validation. It keeps the legacy 3-param onChange (tests do not exercise the
 // typed correlation fields); adaptLegacyOnChange bridges it to production form.
@@ -347,6 +365,7 @@ func newCachingStore(backing Store, idPrefix string, onChange func(eventType, be
 		},
 		primeRetryDelay: defaultCachePrimeRetryDelay,
 		stopCh:          make(chan struct{}),
+		stopCtx:         context.Background(),
 	}
 }
 
@@ -1357,6 +1376,12 @@ func (c *CachingStore) cacheContextErr(ctx context.Context) error {
 	default:
 		return nil
 	}
+}
+
+// ownerStopped reports whether the cache's owner was told to stop, by its
+// context or by StopReconciler. Once true it stays true.
+func (c *CachingStore) ownerStopped() bool {
+	return c.cacheContextErr(c.stopCtx) != nil
 }
 
 func (c *CachingStore) cacheSleep(ctx context.Context, d time.Duration) error {

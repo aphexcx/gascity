@@ -306,7 +306,7 @@ func wrapWithCachingStore(ctx context.Context, store beads.Store, ep events.Prov
 	if ep != nil {
 		recorder = ep
 	}
-	cs := beads.NewCachingStore(baseStore, cacheChangeRecorder(recorder))
+	cs := beads.NewCachingStoreWithContext(ctx, baseStore, cacheChangeRecorder(recorder))
 	// Pre-prime active beads synchronously (~1-2s, indexed queries).
 	// Loads open + in_progress beads — enough for the startup path
 	// (adoption, session snapshot, desired state) so the city can
