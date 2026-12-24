@@ -946,29 +946,99 @@ func TestRecoverManagedDoltFailedRestartKeepsStreak(t *testing.T) {
 	}
 }
 
+// fakePS stands in for ps when a process's arguments are read, on Linux too,
+// where /proc is asked first. The first n reads fail, each only after the retries
+// of one ownership inspection are over. Later ones show args. The returned
+// function counts the reads so far. Any other call reaches the real ps.
+func fakePS(t *testing.T, n int, args string) func() int {
+	t.Helper()
+	withManagedDoltProcPaths(t, t.TempDir(), managedDoltUnixSocketTable)
+	bin := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+*args=*) ;;
+*) PATH=${PATH#*:}; exec ps "$@" ;;
+esac
+echo >>"$0.reads"
+if [ $(wc -l <"$0.reads") -le %d ]; then
+	sleep 0.6
+	exit 1
+fi
+echo '%s'
+`, n, args)
+	path := filepath.Join(bin, "ps")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() int {
+		reads, err := os.ReadFile(path + ".reads")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(reads), "\n")
+	}
+}
+
 // The test process holds the recorded pid. It is the city's Dolt to the real
-// ownership check only while it works in the city's data directory.
+// ownership check only while it works in the city's data directory. While ps
+// fails it may be the city's Dolt, so it must not be taken for another's.
 func TestRecoverManagedDoltBusyPIDMustBeTheCitysDolt(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		inDataDir bool
-		owned     func(int, managedDoltRuntimeLayout) (bool, error)
-		wantCalls string
+		name       string
+		inDataDir  bool
+		psFailures int // the real ps when zero
+		wantOwned  bool
+		wantErr    bool
+		wantCalls  string
 	}{
-		{"another process", false, recordedPIDIsManagedDolt, "stop cleanup start publish"},
-		{"the city's Dolt", true, recordedPIDIsManagedDolt, ""},
-		{"cannot be inspected", false, func(int, managedDoltRuntimeLayout) (bool, error) {
-			return false, errors.New("ps timed out")
-		}, ""},
+		{name: "another process", wantCalls: "stop cleanup start publish"},
+		{name: "the city's Dolt", inDataDir: true, wantOwned: true},
+		{name: "first inspection fails", psFailures: 1, wantErr: true},
+		{name: "every inspection fails", psFailures: 100, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newBusyRecoveryFixture(t)
-			f.owned = tc.owned
+			f.owned = func(pid int, layout managedDoltRuntimeLayout) (bool, error) {
+				owned, err := recordedPIDIsManagedDolt(pid, layout)
+				if owned != tc.wantOwned || (err != nil) != tc.wantErr {
+					t.Errorf("recordedPIDIsManagedDolt = %t, %v, want %t, error %t", owned, err, tc.wantOwned, tc.wantErr)
+				}
+				return owned, err
+			}
 			if tc.inDataDir {
 				t.Chdir(filepath.Join(f.city, ".beads", "dolt"))
 			}
+			if tc.psFailures > 0 {
+				layout, err := resolveManagedDoltRuntimeLayout(f.city)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reads := fakePS(t, tc.psFailures, "dolt sql-server --config "+layout.ConfigFile)
+				defer func() {
+					if got := reads(); got != 1 {
+						t.Errorf("the arguments were read %d times, want once", got)
+					}
+				}()
+			}
 			f.recover(t, context.DeadlineExceeded, "false", tc.wantCalls)
 		})
+	}
+}
+
+// The stop path reads the same failure the other way: it signals only a process
+// it has seen to be the city's Dolt.
+func TestManagedDoltProcessControllableNeedsAnInspection(t *testing.T) {
+	layout, err := resolveManagedDoltRuntimeLayout(setupRecoveryTestCity(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakePS(t, 1, "dolt sql-server --config "+layout.ConfigFile)
+	if managedDoltProcessControllable(os.Getpid(), layout) {
+		t.Error("controllable while ps fails")
+	}
+	if !managedDoltProcessControllable(os.Getpid(), layout) {
+		t.Error("not controllable once ps shows the city's Dolt")
 	}
 }
 

@@ -62,13 +62,11 @@ func defaultManagedDoltRecoveryOps() managedDoltRecoveryOps {
 // else's, because that leaves the process alone. Here the same reading would
 // restart a live server on a machine too loaded to answer ps, so it is an error.
 func recordedPIDIsManagedDolt(pid int, layout managedDoltRuntimeLayout) (bool, error) {
-	if managedDoltProcessControllable(pid, layout) {
-		return true, nil
-	}
-	if _, err := processArgs(pid); err != nil && pidAlive(pid) {
+	owned, _, err := inspectManagedDoltOwnershipWithError(pid, layout)
+	if err != nil && pidAlive(pid) {
 		return false, fmt.Errorf("inspecting pid %d: %w", pid, err)
 	}
-	return false, nil
+	return owned, nil
 }
 
 func recoverManagedDoltProcess(cityPath, host, port, user, logLevel string, timeout time.Duration) (managedDoltRecoverReport, error) {
