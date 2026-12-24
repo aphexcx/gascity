@@ -1230,7 +1230,7 @@ func resolveBdCity(cityName string) (string, error) {
 	if strings.TrimSpace(cityName) != "" {
 		return validateCityPath(cityName)
 	}
-	ctx, err := resolveContextMode(contextResolutionMode{cityOnly: true})
+	ctx, err := resolveContextMode(cityOnlyResolution)
 	return ctx.CityPath, err
 }
 

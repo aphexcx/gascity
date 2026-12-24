@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/builtinpacks"
@@ -25,6 +26,11 @@ import (
 // The retired .gc/system/packs tree is pruned on sight.
 
 var builtinRuntimeReadyCache sync.Map
+
+// builtinPackWrites counts what the readiness pass wrote or removed of the
+// packs a config is composed from. A pass that leaves it unchanged leaves a
+// config composed before it as good as one composed after it.
+var builtinPackWrites atomic.Int64
 
 type builtinRuntimeState struct {
 	mu          sync.Mutex
@@ -267,6 +273,7 @@ func ensureRequiredBuiltinSourcesCached(cityPath string, verifier *syntheticCach
 		if verifier.Valid(cachePath, repository, commit) {
 			continue
 		}
+		builtinPackWrites.Add(1)
 		if _, err := packman.EnsureRepoInCache(cityPath, source, commit); err != nil {
 			return fmt.Errorf("caching bundled %s pack: %w", name, err)
 		}
@@ -360,6 +367,7 @@ func pruneRetiredSystemPacks(cityPath string, warningWriter io.Writer) {
 		warnLegacySystemPacksPreserved(cityPath, warningWriter)
 		return
 	}
+	builtinPackWrites.Add(1)
 	if err := os.RemoveAll(root); err != nil {
 		emitBuiltinRuntimeWarning(warningWriter, fmt.Errorf("pruning retired %s: %w", citylayout.SystemPacksRoot, err))
 	}
