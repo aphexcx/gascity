@@ -13,12 +13,17 @@ import (
 
 // restartReleaseReadTimeout bounds the listing that decides whether a
 // restart-requested session may start again in the pass that stopped it. It
-// protects the pass from a runtime backend that hangs; an answer in time never
-// waits it out.
+// protects the pass from a runtime backend that hangs, at this cost for each
+// session stopped; an answer in time never waits it out.
 const restartReleaseReadTimeout = 5 * time.Second
 
-// errRuntimeNameHeld reports that a stopped runtime's name is still listed.
-var errRuntimeNameHeld = errors.New("runtime name still held")
+var (
+	// errRuntimeNameHeld reports that a stopped runtime's name is still listed.
+	errRuntimeNameHeld = errors.New("runtime name still held")
+	// errRestartDraining reports that a stopped session still has a drain to
+	// complete.
+	errRestartDraining = errors.New("session is still being drained")
+)
 
 // confirmRestartRuntimeReleased returns nil once sp proves that a runtime it
 // has just stopped no longer holds name. A start that finds the name held

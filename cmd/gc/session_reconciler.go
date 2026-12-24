@@ -3173,12 +3173,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				if hasCapability && newSessionKey == "" {
 					batch["session_key"] = ""
 				}
-				if runtimeRunning {
-					// This stop was deliberate. Left awake, the state heal
-					// below would read the missing runtime as a crash and
-					// reset the conversation key rotated above.
-					batch["state"] = string(sessionpkg.StateAsleep)
-				}
 				if err := sessionFrontDoor(store).ApplyPatch(id, batch); err != nil {
 					fmt.Fprintf(stderr, "session reconciler: recording restart handoff for %s: %v\n", name, err) //nolint:errcheck
 					continue
@@ -3213,17 +3207,34 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 					}
 					fmt.Fprintf(stdout, "Stopped restart-requested session '%s'\n", name) //nolint:errcheck
-					// Start again in this pass once the name is proven
-					// released. Until then the start must wait: it would
-					// adopt the old runtime and drop the reset.
-					if err := confirmRestartRuntimeReleased(ctx, sp, name); err != nil {
-						fmt.Fprintf(stderr, "session reconciler: restart-requested %s stopped, but its runtime name is not confirmed released (%v); it starts on the next pass\n", name, err) //nolint:errcheck
+					// Start again in this pass only once nothing of the old
+					// runtime is left: a start that finds its name adopts it
+					// and drops the reset, and a tracked drain completes at
+					// the end of this pass, over the new start.
+					waitReason := errRestartDraining
+					if dt == nil || dt.get(id) == nil {
+						waitReason = confirmRestartRuntimeReleased(ctx, sp, name)
+					}
+					if waitReason != nil {
+						fmt.Fprintf(stderr, "session reconciler: stopped restart-requested %s, but its start waits for a later pass: %v\n", name, waitReason) //nolint:errcheck
 						if reconcileOpts.asyncFollowUp != nil {
 							reconcileOpts.asyncFollowUp()
 						}
 						continue
 					}
 					running, alive = false, false
+					// The stop was deliberate. Left awake, the state heal below
+					// would read it as a crash and, for all but always-on named
+					// sessions, clear the key rotated above. The reset marker is
+					// the wake reason the next pass would act on: without it a
+					// pool session between beads has none and would be closed as
+					// finished. An on-demand named session keeps waiting for
+					// demand or the next pass (#2345).
+					stopped := sessionpkg.MetadataPatch{"state": string(sessionpkg.StateAsleep)}
+					if !isNamedSessionInfo(infoByID[id]) || namedSessionModeInfo(infoByID[id]) == "always" {
+						stopped[sessionpkg.ResetCommittedAtKey] = batch[sessionpkg.ResetCommittedAtKey]
+					}
+					tick.applyOptimistic(id, sessionFrontDoor(store), stopped)
 				}
 				// Nothing holds the name now: the runtime was already dead
 				// (#2345), or its release was just confirmed. Fall through so

@@ -879,10 +879,11 @@ func TestDoHandoff_PinnedAlwaysSessionPersistsResetAndReconcilerStopsSession(t *
 
 	// The reconciler is the end-to-end oracle: with continuation_reset_pending
 	// now landed, its explicit-reset escape hatch must actually stop the
-	// pinned session on the next reconcile pass.
+	// pinned session on the next reconcile pass, and start it again there.
+	env.sp.Calls = nil
 	env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{got}, map[string]int{"mayor": 1}, dops)
-	if env.sp.IsRunning(sessionName) {
-		t.Fatalf("pinned session %q still running after reconcile; persisted restart should have let the reconciler stop it", sessionName)
+	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
+		t.Fatalf("calls for pinned session %q = %v, want the persisted restart to let the reconciler stop it and start it again", sessionName, methods)
 	}
 }
 
@@ -973,6 +974,7 @@ func TestReconcileSessionBeads_RestartRequestLiveKillRestartsSamePass(t *testing
 	for _, tc := range []struct {
 		name  string
 		named bool
+		idle  bool // the lane has finished its bead and holds no other
 		extra map[string]string
 	}{
 		{name: "always seat", named: true},
@@ -981,9 +983,21 @@ func TestReconcileSessionBeads_RestartRequestLiveKillRestartsSamePass(t *testing
 			"continuation_reset_pending": "true",
 		}},
 		{name: "pool lane"},
+		// An earlier sleep leaves slept_at behind. Without a wake in this pass
+		// the stopped lane would look like a finished one and be closed.
+		{name: "pool lane between beads", idle: true, extra: map[string]string{
+			"pool_slot": "1",
+			"slept_at":  "2026-03-08T11:00:00Z",
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, session, sessionName := newHandoffScenario(t, tc.named, tc.extra)
+			if tc.idle {
+				if err := env.store.Close(env.assignedWork[0].ID); err != nil {
+					t.Fatalf("closing the lane's bead: %v", err)
+				}
+				env.assignedWork = nil
+			}
 
 			env.reconcileHandoff(session)
 
@@ -997,6 +1011,9 @@ func TestReconcileSessionBeads_RestartRequestLiveKillRestartsSamePass(t *testing
 			got, err := env.store.Get(session.ID)
 			if err != nil {
 				t.Fatalf("store.Get(%s): %v", session.ID, err)
+			}
+			if got.Status == "closed" {
+				t.Errorf("session bead closed by its own handoff")
 			}
 			if got.Metadata["restart_requested"] != "" {
 				t.Errorf("restart_requested = %q, want consumed", got.Metadata["restart_requested"])
@@ -1054,10 +1071,10 @@ type listErrorProvider struct {
 func (p listErrorProvider) ListRunning(string) ([]string, error) { return nil, p.err }
 
 // TestReconcileSessionBeads_RestartRequestLiveKillYieldsWhenReleaseUnproven
-// keeps the start on the next pass while the stopped runtime's name is not
-// proven released: a start that finds the name adopts the old runtime and
-// drops the reset. The handoff stays recorded, stderr says where the start
-// went, and the next pass is requested at once.
+// holds the start back while the stopped runtime's name is not proven released:
+// a start that finds the name adopts the old runtime and drops the reset. The
+// handoff stays recorded, stderr says why the start waits, and the next pass is
+// requested at once.
 func TestReconcileSessionBeads_RestartRequestLiveKillYieldsWhenReleaseUnproven(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1088,8 +1105,8 @@ func TestReconcileSessionBeads_RestartRequestLiveKillYieldsWhenReleaseUnproven(t
 			if got.Metadata["restart_requested"] != "" {
 				t.Errorf("restart_requested = %q, want consumed", got.Metadata["restart_requested"])
 			}
-			if got.Metadata["state"] != "asleep" {
-				t.Errorf("state = %q, want asleep after a deliberate stop", got.Metadata["state"])
+			if got.Metadata["state"] != "active" {
+				t.Errorf("state = %q, want it left alone while the runtime may still be there", got.Metadata["state"])
 			}
 			if got.Metadata["continuation_reset_pending"] != "true" {
 				t.Errorf("continuation_reset_pending = %q, want true for the next pass", got.Metadata["continuation_reset_pending"])
@@ -1097,12 +1114,46 @@ func TestReconcileSessionBeads_RestartRequestLiveKillYieldsWhenReleaseUnproven(t
 			if key := got.Metadata["session_key"]; key == "" || key == "original-key" {
 				t.Errorf("session_key = %q, want rotated", key)
 			}
-			if stderr := env.stderr.String(); !strings.Contains(stderr, sessionName) || !strings.Contains(stderr, "starts on the next pass") {
-				t.Errorf("stderr = %q, want it to name %q and say it starts on the next pass", stderr, sessionName)
+			if stderr := env.stderr.String(); !strings.Contains(stderr, sessionName) || !strings.Contains(stderr, "its start waits for a later pass") {
+				t.Errorf("stderr = %q, want it to name %q and say its start waits", stderr, sessionName)
 			}
 			if followUps != 1 {
 				t.Errorf("next pass requested %d times, want 1", followUps)
 			}
 		})
+	}
+}
+
+// TestReconcileSessionBeads_RestartRequestHoldsStartBackDuringDrain: the end of
+// the pass completes a tracked drain whose runtime is gone, which would put a
+// session just started back to sleep. Its start waits, as it did before.
+func TestReconcileSessionBeads_RestartRequestHoldsStartBackDuringDrain(t *testing.T) {
+	env, session, sessionName := newHandoffScenario(t, true, nil)
+	env.dt.set(session.ID, &drainState{
+		startedAt:  env.clk.Now(),
+		deadline:   env.clk.Now().Add(time.Hour),
+		reason:     "config-drift",
+		generation: 1,
+	})
+	followUps := 0
+	env.startOptions = append(env.startOptions, withAsyncStartFollowUp(func() { followUps++ }))
+
+	env.reconcileHandoff(session)
+
+	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop"}) {
+		t.Fatalf("calls for %q = %v, want only the Stop while it drains", sessionName, methods)
+	}
+	if followUps != 1 {
+		t.Errorf("next pass requested %d times, want 1", followUps)
+	}
+
+	stopped, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("store.Get(%s): %v", session.ID, err)
+	}
+	env.reconcileHandoff(stopped)
+
+	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
+		t.Fatalf("calls for %q = %v after the next pass, want one Start", sessionName, methods)
 	}
 }
