@@ -10,7 +10,7 @@ import (
 
 func TestSettingsDefaults(t *testing.T) {
 	s := DefaultSettings(func(string) string { return "" })
-	if s.Wait != 25*time.Second || s.RequestLimit != 35*time.Second || s.GC != "gc" {
+	if s.Wait != 25*time.Second || s.RequestLimit != 35*time.Second || s.TellLimit != 120*time.Second || s.GC != "gc" {
 		t.Fatalf("defaults %+v", s)
 	}
 	if s.StateDir != "" || s.EncryptionKeysDir != "" || s.Socket != "" {
@@ -85,6 +85,10 @@ func TestSettingsCheckTimes(t *testing.T) {
 	c.settings.Wait = 0
 	if err := c.settings.checkRun(); err == nil {
 		t.Fatal("accepted a zero wait")
+	}
+	c.settings.Wait, c.settings.TellLimit = time.Second, 0
+	if err := c.settings.checkRun(); err == nil || !strings.Contains(err.Error(), SettingTellLimit) {
+		t.Fatalf("a zero tell limit: %v, want a refusal that names it", err)
 	}
 }
 

@@ -34,6 +34,7 @@ const (
 	SettingDoor              = "door"
 	SettingWait              = "wait"
 	SettingRequestLimit      = "request-limit"
+	SettingTellLimit         = "tell-limit"
 )
 
 // EnvPrefix starts the environment variable of every setting.
@@ -49,6 +50,7 @@ const (
 const (
 	defaultWait         = 25 * time.Second
 	defaultRequestLimit = 35 * time.Second
+	defaultTellLimit    = 120 * time.Second
 	defaultGC           = "gc"
 )
 
@@ -67,6 +69,7 @@ type Settings struct {
 	Door              string        // the loopback address where gc hands over mail for peers; empty for none
 	Wait              time.Duration // how long the relay may hold one read
 	RequestLimit      time.Duration // the longest any one relay request may take
+	TellLimit         time.Duration // the longest one try to tell a recipient may take
 }
 
 // SettingUsage describes each setting, in the order the commands list them.
@@ -85,6 +88,7 @@ var SettingUsage = []struct{ Name, Usage string }{
 	{SettingDoor, "loopback address and port where gc hands over mail for peer cities, such as 127.0.0.1:8471 (default: no door)"},
 	{SettingWait, "how long the relay may hold one read (default 25s)"},
 	{SettingRequestLimit, "longest one relay request may take (default 35s)"},
+	{SettingTellLimit, "longest one gc mail notify may take before it is killed and tried again later (default 120s)"},
 }
 
 // EnvName returns the environment variable that carries a setting.
@@ -102,6 +106,7 @@ func DefaultSettings(getenv func(string) string) Settings {
 		Socket:            getenv(envServiceSocket),
 		Wait:              defaultWait,
 		RequestLimit:      defaultRequestLimit,
+		TellLimit:         defaultTellLimit,
 	}
 }
 
@@ -194,6 +199,8 @@ func (s *Settings) set(name, value string) error {
 		s.Wait, err = time.ParseDuration(value)
 	case SettingRequestLimit:
 		s.RequestLimit, err = time.ParseDuration(value)
+	case SettingTellLimit:
+		s.TellLimit, err = time.ParseDuration(value)
 	default:
 		return fmt.Errorf("unknown setting %q", name)
 	}
@@ -215,7 +222,14 @@ func (s Settings) checkSend() error {
 
 func (s Settings) checkRun() error {
 	return firstError(s.checkKeygen(), s.checkSend(), checkAddress(SettingAPIURL, s.APIURL, true),
-		required(SettingGCCity, s.GCCity), required(SettingGC, s.GC), checkDoor(s.Door))
+		required(SettingGCCity, s.GCCity), required(SettingGC, s.GC), checkDoor(s.Door), s.checkTellLimit())
+}
+
+func (s Settings) checkTellLimit() error {
+	if s.TellLimit <= 0 {
+		return fmt.Errorf("setting %s must be positive", SettingTellLimit)
+	}
+	return nil
 }
 
 func (s Settings) checkCity() error {
