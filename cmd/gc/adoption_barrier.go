@@ -70,7 +70,12 @@ func runAdoptionBarrier(
 	// (sessFront.ListAll); creates go through the front door too. Same underlying
 	// store, so behavior is unchanged.
 
-	// Step 1: List all running sessions.
+	// Step 1: List the city's running sessions. A session the city cannot be
+	// shown to own is named in the log and never adopted.
+	if err := reclaimOwnSessions(sessFront, sp, dryRun, stderr); err != nil {
+		// The listing below reports the same server; other backends go on.
+		fmt.Fprintf(stderr, "adoption barrier: reading session owners: %v\n", err) //nolint:errcheck
+	}
 	running, err := sp.ListRunning("")
 	partialList := runtime.IsPartialListError(err)
 	if err != nil && !partialList {

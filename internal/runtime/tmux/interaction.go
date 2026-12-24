@@ -22,11 +22,17 @@ var (
 
 // Pending delegates to the underlying Tmux instance.
 func (p *Provider) Pending(name string) (*runtime.PendingInteraction, error) {
+	if err := p.tm.owner.requireRead(name); err != nil {
+		return nil, err
+	}
 	return p.tm.Pending(name)
 }
 
 // Respond delegates to the underlying Tmux instance.
 func (p *Provider) Respond(name string, response runtime.InteractionResponse) error {
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	return p.tm.Respond(name, response)
 }
 

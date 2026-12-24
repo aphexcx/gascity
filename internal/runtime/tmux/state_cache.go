@@ -424,7 +424,11 @@ func (g *processSnapshotGate) succeeded() bool {
 // Sessions where remain-on-exit has kept a dead pane (pane_dead=1) are
 // excluded — they represent exited processes, not running ones.
 func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, error) {
-	out, err := f.tm.runCtx(ctx, "list-panes", "-a", "-F", "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{pane_pid}")
+	format := "#{session_name}\t#{pane_dead}\t#{pane_current_command}\t#{pane_pid}"
+	if f.tm.owner != nil {
+		format += "\t#{pid}\t#{session_id}\t" + sessionCityFormat + "\t" + ownerRowEnd
+	}
+	out, err := f.tm.runCtx(ctx, "list-panes", "-a", "-F", format)
 	if err != nil {
 		if errors.Is(err, ErrNoCurrentTarget) {
 			// The server ANSWERED and holds zero sessions. gc configures
@@ -468,14 +472,35 @@ func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, err
 	}
 
 	var panePIDs []string
+	own := make(map[string]time.Time)
 	for _, line := range strings.Split(out, "\n") {
+		recorded := ""
+		if f.tm.owner != nil {
+			if fields := strings.SplitN(line, "\t", 5); len(fields) == 5 {
+				line, recorded = strings.Join(fields[:4], "\t"), fields[4]
+			}
+		}
 		parts := strings.SplitN(line, "\t", 4)
 		if len(parts) < 2 || parts[0] == "" {
+			if f.tm.owner != nil {
+				return runtimeStateSnapshot{}, fmt.Errorf("tmux list-panes: row %q is cut short", line)
+			}
 			continue
 		}
 		name := parts[0]
 		if parts[1] == "1" {
 			continue
+		}
+		if f.tm.owner != nil {
+			city, read, err := f.tm.owner.listedCity(ctx, name, recorded, "\t")
+			if err != nil && !errors.Is(err, ErrSessionNotFound) {
+				// Unknown is not foreign: keep the last known state.
+				return runtimeStateSnapshot{}, fmt.Errorf("reading the owner of session %q: %w", name, err)
+			}
+			if err != nil || !f.tm.owner.isOwn(city) {
+				continue
+			}
+			own[name] = read
 		}
 		var pane paneRuntimeState
 		if len(parts) > 2 {
@@ -502,6 +527,16 @@ func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, err
 	if !f.snapshotGate.allow(time.Now()) {
 		state.ProcessesAvailable = false
 		return state, nil
+	}
+	if f.tm.owner != nil {
+		f.tm.owner.noteListing(own)
+	}
+	if ctx.Err() != nil {
+		// First owner reads may outlive the listing's budget (see rowCity). The
+		// process snapshot then gets one of its own.
+		fresh, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+		defer cancel()
+		ctx = fresh
 	}
 	processes, err := fetchProcessSnapshotForPanes(ctx, panePIDs)
 	if err != nil {

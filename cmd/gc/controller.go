@@ -1583,6 +1583,11 @@ func runController(
 		return 1
 	}
 	runtimePtr.Store(cr)
+	if err := cr.claimServers(); err != nil {
+		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
+		cr.discard()
+		return 1
+	}
 
 	// This process is the city's controller — the lock above says so — so its
 	// opened binding is the residency answer the assigned-work spine reads.

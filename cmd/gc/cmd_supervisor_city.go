@@ -472,6 +472,16 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 		fmt.Fprintf(stderr, "%s: %v\n", commandName, err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	// The supervisor refuses the start too; asking here fails the command
+	// before the city is registered. A config that does not load is the
+	// supervisor's to report.
+	if cfg, err := loadCityConfig(cityPath, io.Discard); err == nil {
+		applyRuntimeCityIdentity(cfg, name)
+		if err := checkCityServers(cfg, name, cityPath); err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", commandName, err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+	}
 
 	// Test hook: intercept before writing to the real registry so tests
 	// don't pollute the production cities.toml.

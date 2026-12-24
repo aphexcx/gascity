@@ -44,6 +44,7 @@ var instanceTokenReader = rand.Reader
 // Compile-time check.
 var (
 	_ runtime.Provider                      = (*Provider)(nil)
+	_ runtime.CityServerProvider            = (*Provider)(nil)
 	_ runtime.DeadRuntimeSessionChecker     = (*Provider)(nil)
 	_ runtime.EnvironmentBatchProvider      = (*Provider)(nil)
 	_ runtime.ImmediateNudgeProvider        = (*Provider)(nil)
@@ -90,12 +91,16 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return err
 	}
 	ctx = cacheexec.WithCityOrWithoutCity(ctx, p.cacheCity, "standalone tmux launch without loaded city configuration")
-	var err error
+	// A running city holds the claim, which settles this without a tmux call.
+	claimed, err := p.tm.owner.admit(ctx)
+	if err != nil {
+		return err
+	}
 	cfg.Env, err = ensureInstanceToken(cfg.Env)
 	if err != nil {
 		return fmt.Errorf("ensuring instance token: %w", err)
 	}
-	cfg.Env = injectSessionRuntimeHintsEnv(cfg.Env, cfg)
+	cfg.Env = p.tm.owner.markEnv(injectSessionRuntimeHintsEnv(cfg.Env, cfg))
 
 	// Store workDir for CopyTo.
 	if cfg.WorkDir != "" {
@@ -111,6 +116,11 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	err = doStartSession(ctx, p.startOps(cfg, true), name, cfg, p.cfg.SetupTimeout)
 	if err == nil {
 		p.cache.Invalidate()
+		if p.tm.owner != nil {
+			if err := p.tm.owner.markServer(ctx, claimed); err != nil && !errors.Is(err, ErrNoServer) {
+				fmt.Fprintf(os.Stderr, "warning: marking the tmux server as this city's: %v\n", err)
+			}
+		}
 		return nil
 	}
 	if errors.Is(err, ErrServerDegraded) {
@@ -243,6 +253,9 @@ func (p *Provider) cleanupFailedStart(name string, cfg runtime.Config) {
 // RunLive re-applies session_live commands to a running session.
 // Called by the reconciler when only session_live config has changed.
 func (p *Provider) RunLive(name string, cfg runtime.Config) error {
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	ctx := cacheexec.WithCityOrWithoutCity(context.Background(), p.cacheCity, "standalone tmux live setup without loaded city configuration")
 	runSessionLive(ctx, p.startOps(cfg, false), name, cfg, os.Stderr, p.cfg.SetupTimeout)
 	return nil
@@ -261,6 +274,9 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 	if err := cachevalidation.ValidateLaunchForCity(ctx, cfg, p.cacheCity); err != nil {
 		return err
 	}
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	ctx = cacheexec.WithCityOrWithoutCity(ctx, p.cacheCity, "standalone tmux relaunch without loaded city configuration")
 	// The runtime dir is what makes the startup-nudge and start-crash
 	// diagnostics reachable. Relaunch and RunLive passed "" here, so an
@@ -276,10 +292,16 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 }
 
 // Stop destroys the named session and kills its entire process tree.
-// Returns nil if it doesn't exist (idempotent).
+// Returns nil if it doesn't exist (idempotent). Another city's session of that
+// name is left alone and counts as absent; one without a readable owner is
+// left alone and reported as an error.
 // Invalidates the state cache after a successful stop so subsequent
 // IsRunning calls see the updated state immediately.
 func (p *Provider) Stop(name string) error {
+	if skip, err := p.skipUnowned(name); skip {
+		return err
+	}
+	p.tm.owner.forget(name)
 	p.tm.CloseHiddenAttachClient(name)
 	// Exclude the calling process from the kill set. When `gc session close`
 	// runs from inside the pane it is tearing down (the self-close path), the
@@ -301,6 +323,9 @@ func (p *Provider) Stop(name string) error {
 // Interrupt sends Ctrl-C to the named tmux session.
 // Best-effort: returns nil if the session doesn't exist.
 func (p *Provider) Interrupt(name string) error {
+	if skip, err := p.skipUnowned(name); skip {
+		return err
+	}
 	if p.tm.requiresHiddenAttachedInterrupt(name) && !p.tm.IsSessionAttached(name) {
 		if err := p.tm.ensureHiddenAttachedClient(name); err != nil {
 			return fmt.Errorf("preparing detached interrupt: %w", err)
@@ -343,11 +368,19 @@ func (p *Provider) IsDeadRuntimeSession(name string) (bool, error) {
 		}
 		return false, err
 	}
+	if dead {
+		if skip, err := p.skipUnowned(name); skip {
+			return false, err
+		}
+	}
 	return dead, nil
 }
 
 // IsAttached reports whether a user terminal is connected to the named session.
 func (p *Provider) IsAttached(name string) bool {
+	if p.tm.owner.requireRead(name) != nil {
+		return false
+	}
 	return p.tm.IsSessionAttached(name)
 }
 
@@ -487,6 +520,9 @@ func (p *Provider) SleepCapability(string) runtime.SessionSleepCapability {
 
 // WaitForIdle waits for the named session to reach an idle prompt.
 func (p *Provider) WaitForIdle(ctx context.Context, name string, timeout time.Duration) error {
+	if err := p.tm.owner.requireRead(name); err != nil {
+		return err
+	}
 	return p.tm.WaitForIdle(ctx, name, timeout)
 }
 
@@ -494,6 +530,9 @@ func (p *Provider) WaitForIdle(ctx context.Context, name string, timeout time.Du
 // session is at an idle interactive boundary right now. It implements
 // [runtime.IdleSnapshotProvider].
 func (p *Provider) SnapshotIdle(name string) (bool, error) {
+	if err := p.tm.owner.requireRead(name); err != nil {
+		return false, err
+	}
 	return p.tm.SnapshotIdle(name)
 }
 
@@ -501,6 +540,9 @@ func (p *Provider) SnapshotIdle(name string) (bool, error) {
 // restoreWindow for Claude to restore an interrupted prompt into it. It
 // implements [runtime.InputClearProvider].
 func (p *Provider) ClearInput(ctx context.Context, name string, restoreWindow time.Duration) error {
+	if skip, err := p.skipUnowned(name); skip {
+		return err
+	}
 	err := p.tm.ClearInput(ctx, name, restoreWindow)
 	if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
 		return nil
@@ -511,12 +553,18 @@ func (p *Provider) ClearInput(ctx context.Context, name string, restoreWindow ti
 // WaitForInterruptBoundary waits for a provider-native interrupt acknowledgement
 // before the next user turn is injected.
 func (p *Provider) WaitForInterruptBoundary(ctx context.Context, name string, since time.Time, timeout time.Duration) error {
+	if err := p.tm.owner.requireRead(name); err != nil {
+		return err
+	}
 	return p.tm.WaitForInterruptBoundary(ctx, name, since, timeout)
 }
 
 // ResetInterruptedTurn discards the just-interrupted Gemini user turn without
 // restarting the session.
 func (p *Provider) ResetInterruptedTurn(ctx context.Context, name string) error {
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	if p.tm.requiresHiddenAttachedInterrupt(name) && !p.tm.IsSessionAttached(name) {
 		if err := p.tm.ensureHiddenAttachedClient(name); err != nil {
 			return fmt.Errorf("preparing detached gemini rewind: %w", err)
@@ -567,6 +615,9 @@ func (p *Provider) ResetInterruptedTurn(ctx context.Context, name string) error 
 // DismissKnownDialogs best-effort clears known trust/permissions dialogs on a
 // running session using a bounded timeout.
 func (p *Provider) DismissKnownDialogs(ctx context.Context, name string, timeout time.Duration) error {
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	return p.tm.DismissKnownDialogs(ctx, name, timeout)
 }
 
@@ -578,6 +629,9 @@ func (p *Provider) DismissKnownDialogs(ctx context.Context, name string, timeout
 // multi-pane resolution, retry with backoff, and SIGWINCH wake.
 // Best-effort: returns nil if the session doesn't exist.
 func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
+	if skip, err := p.skipUnowned(name); skip {
+		return err
+	}
 	if err := p.waitForIdleBeforeNudge(name); err != nil {
 		return err
 	}
@@ -666,6 +720,9 @@ func (p *Provider) NudgeNow(name string, content []runtime.ContentBlock) error {
 // NudgeDelivered gives the default route. An empty payload is nothing to
 // deliver: not a failure, and not a delivery either.
 func (p *Provider) NudgeNowDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	if err := p.tm.owner.require(name); err != nil {
+		return runtime.NudgeDelivery{}, err
+	}
 	message := p.flattenNudgeContent(name, content)
 	if message == "" {
 		return runtime.NudgeDelivery{}, nil
@@ -720,6 +777,9 @@ func (p *Provider) nudgeNowDelivered(name, message, deliveryID string) (runtime.
 // runtime can vouch for: whether the payload reached the session, how much of
 // it, and whether the agent was seen taking it.
 func (p *Provider) NudgeDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	if skip, err := p.skipUnowned(name); skip {
+		return runtime.NudgeDelivery{}, err
+	}
 	if err := p.waitForIdleBeforeNudge(name); err != nil {
 		return runtime.NudgeDelivery{}, err
 	}
@@ -748,6 +808,9 @@ func (p *Provider) SessionPaneIdentity(name string) (string, bool) {
 
 // SetMeta stores a key-value pair in the named session's tmux environment.
 func (p *Provider) SetMeta(name, key, value string) error {
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	err := p.tm.SetEnvironment(name, key, value)
 	if err == nil {
 		p.metaGeneration.Add(1)
@@ -761,6 +824,9 @@ func (p *Provider) SetMeta(name, key, value string) error {
 // (no server, timeout, unparsable answer) wraps [runtime.ErrRuntimeUnavailable],
 // so a failed read is never mistaken for "unset".
 func (p *Provider) GetMeta(name, key string) (string, error) {
+	if err := p.tm.owner.requireRead(name); err != nil {
+		return "", err
+	}
 	val, err := p.tm.GetEnvironment(name, key)
 	switch {
 	case err == nil:
@@ -776,6 +842,9 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 
 // RemoveMeta removes a key from the named session's tmux environment.
 func (p *Provider) RemoveMeta(name, key string) error {
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	err := p.tm.RemoveEnvironment(name, key)
 	if err == nil {
 		p.metaGeneration.Add(1)
@@ -786,10 +855,15 @@ func (p *Provider) RemoveMeta(name, key string) error {
 // Peek captures the last N lines of output from the named session.
 // If lines <= 0, captures all available scrollback.
 func (p *Provider) Peek(name string, lines int) (string, error) {
+	if err := p.tm.owner.requireRead(name); err != nil {
+		return "", err
+	}
 	return p.tm.CapturePaneWithAttributes(name, lines)
 }
 
-// ListRunning returns all tmux session names matching the given prefix.
+// ListRunning returns the tmux session names matching the given prefix. A
+// provider bound to a city lists that city's sessions only; see
+// [Provider.UnownedSessions] for the rest.
 //
 // A totally unreachable tmux server (ErrNoServer) is reported as a
 // [runtime.PartialListError] with a nil names slice rather than an empty
@@ -806,7 +880,7 @@ func (p *Provider) Peek(name string, lines int) (string, error) {
 // before the host booted) can distinguish "no server at all" from a server
 // that answered partially, without weakening the fail-safe for either.
 func (p *Provider) ListRunning(prefix string) ([]string, error) {
-	all, err := p.tm.listSessionNames()
+	all, err := p.tm.listOwnSessionNames()
 	if err != nil {
 		if errors.Is(err, ErrNoServer) {
 			return nil, &runtime.PartialListError{Err: fmt.Errorf("tmux server unreachable: %w", err), ServerAbsent: true}
@@ -826,6 +900,9 @@ func (p *Provider) ListRunning(prefix string) ([]string, error) {
 // Claude transcript reads are scoped to the exact provider session key; missing
 // identity or unreadable native activity is unknown, never proof of idleness.
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
+	if err := p.tm.owner.requireRead(name); err != nil {
+		return time.Time{}, err
+	}
 	pane, provider, err := p.tm.sessionActivityAndProvider(name)
 	if err != nil {
 		return time.Time{}, err
@@ -908,13 +985,16 @@ func claudeTranscriptActivity(env map[string]string) (time.Time, error) {
 // satisfying [runtime.EnvironmentBatchProvider]. Delegates to
 // [Tmux.GetAllEnvironment].
 func (p *Provider) GetAllEnvironment(name string) (map[string]string, error) {
+	if err := p.tm.owner.requireRead(name); err != nil {
+		return nil, err
+	}
 	return p.tm.GetAllEnvironment(name)
 }
 
 // SessionOwnership reads live ownership and distinguishes confirmed session or
 // server absence from an unreadable environment at the runtime boundary.
 func (p *Provider) SessionOwnership(name string) (string, string, error) {
-	env, err := p.GetAllEnvironment("=" + name)
+	env, err := p.tm.GetAllEnvironment("=" + name)
 	if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
 		return "", "", runtime.ErrSessionNotFound
 	}
@@ -925,7 +1005,18 @@ func (p *Provider) SessionOwnership(name string) (string, string, error) {
 			return "", "", runtime.ErrSessionNotFound
 		}
 	}
-	return env["GC_CITY_PATH"], env["GC_SESSION_ID"], err
+	if err != nil || p.tm.owner == nil {
+		return env[cityPathEnv], env["GC_SESSION_ID"], err
+	}
+	city, err := p.tm.owner.sessionCity(context.Background(), name)
+	if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
+		return "", "", runtime.ErrSessionNotFound
+	}
+	if p.tm.owner.isOwn(city) {
+		// Callers compare the path as text; one city can be spelled two ways.
+		city = p.tm.owner.city
+	}
+	return city, env["GC_SESSION_ID"], err
 }
 
 // SessionRoster returns attributes for every session currently known to
@@ -938,6 +1029,9 @@ func (p *Provider) SessionRoster() (map[string]runtime.SessionRosterEntry, error
 // ClearScrollback clears the scrollback history of the named session.
 // Delegates to [Tmux.ClearHistory].
 func (p *Provider) ClearScrollback(name string) error {
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	return p.tm.ClearHistory(name)
 }
 
@@ -988,6 +1082,9 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 // as a separate tmux send-keys invocation (e.g., "Enter", "Down", "C-c").
 // Best-effort: returns nil if the session doesn't exist.
 func (p *Provider) SendKeys(name string, keys ...string) error {
+	if skip, err := p.skipUnowned(name); skip {
+		return err
+	}
 	if used, err := p.tm.sendHiddenAttachedKeys(name, keys...); used {
 		if err != nil {
 			return err
@@ -1030,6 +1127,9 @@ func (p *Provider) CopyTo(name, src, relDst string) error {
 // refuses to attach to tmux remain-on-exit dead panes with a tmux-specific
 // message-only error. Pane-state query failures fall through to tmux attach.
 func (p *Provider) Attach(name string) error {
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	has, err := p.tm.HasSession(name)
 	if err != nil {
 		return fmt.Errorf("checking tmux session before attach: %w", err)
@@ -1064,8 +1164,13 @@ func (p *Provider) ConfigureServer() error {
 	return p.tm.ConfigureServer()
 }
 
-// TeardownServer terminates the tmux server after all sessions are drained.
+// TeardownServer terminates the tmux server after all sessions are drained. A
+// provider bound to a city keeps a server that carries another city's mark or
+// any session that is not this city's, and says so in the error.
 func (p *Provider) TeardownServer() error {
+	if p.tm.owner != nil {
+		return p.tm.owner.teardownServer(context.Background())
+	}
 	return p.tm.TeardownServer()
 }
 
@@ -1170,10 +1275,24 @@ const (
 )
 
 func (o *tmuxStartOps) createSession(name, workDir, command string, env map[string]string) error {
+	var err error
 	if command != "" || len(env) > 0 {
-		return o.tm.NewSessionWithCommandAndEnv(name, workDir, command, env)
+		err = o.tm.NewSessionWithCommandAndEnv(name, workDir, command, env)
+	} else {
+		err = o.tm.NewSession(name, workDir)
 	}
-	return o.tm.NewSession(name, workDir)
+	if errors.Is(err, ErrSessionExists) {
+		// Startup recycles a dead session that holds the name. Only one of
+		// this city's own may be recycled.
+		var notOwned *notOwnedError
+		if ownerErr := o.tm.owner.require(name); errors.As(ownerErr, &notOwned) {
+			notOwned.taken = true
+			return fmt.Errorf("the name is taken: %w", notOwned)
+		} else if ownerErr != nil {
+			return ownerErr
+		}
+	}
+	return err
 }
 
 // respawnAgent relaunches the agent command in the session's existing pane

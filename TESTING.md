@@ -1349,7 +1349,10 @@ The live API contract test has a few load-bearing rules:
   fixtures where practical, then clean them up through the API.
 - Keep the test hermetic. It must not depend on the developer's machine-wide
   supervisor, personal `~/.gc`, default tmux server, or a pre-existing city.
-  Use isolated `GC_HOME`, runtime dir, ports, and process cleanup.
+  Use isolated `GC_HOME`, runtime dir, ports, and process cleanup, and give
+  the city a name and a `[session] socket` of its own: a clean environment and
+  a temp folder do not cover the tmux socket
+  ([Run a Scratch City](docs/runbooks/scratch-city.md)).
 - Lock compatibility surfaces explicitly. If generated clients rely on an
   operation ID, method, path template, status code, or response schema, add an
   assertion for that contract rather than relying only on incidental behavior.

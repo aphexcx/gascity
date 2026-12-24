@@ -40,10 +40,12 @@ func NewSeamBackedWithConfig(cfg Config) runtime.Provider {
 	return NewSeamBackedWithConfigForCity(cfg, "")
 }
 
-// NewSeamBackedWithConfigForCity binds launch validation to the selected city.
+// NewSeamBackedWithConfigForCity binds launch validation to the selected city
+// and limits the provider to that city's sessions on the tmux server.
 func NewSeamBackedWithConfigForCity(cfg Config, city string) runtime.Provider {
 	raw := NewProviderWithConfig(cfg)
 	raw.cacheCity = city
+	raw.tm.owner = newCityOwner(raw.tm, city)
 	rt, tp := raw.Seams()
 	return &seamBackedProvider{Provider: raw, seams: runtime.NewProviderFromSeams(rt, tp)}
 }
