@@ -1836,6 +1836,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// Phase 1: Forward pass (topo order) — wake sessions, handle alive state.
 	var startCandidates []startCandidate
 	var wakeTargets []wakeTarget
+	var restartReleases restartReleaseChecks
 	rollbacksThisTick := 0
 	// attemptRollbackPendingCreate returns the metadata batch the rollback mirrored
 	// onto the raw bead, so each forward-pass caller can fold it onto the typed
@@ -3213,7 +3214,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// the end of this pass, over the new start.
 					waitReason := errRestartDraining
 					if dt == nil || dt.get(id) == nil {
-						waitReason = confirmRestartRuntimeReleased(ctx, sp, name)
+						waitReason = restartReleases.confirm(ctx, sp, name)
 					}
 					if waitReason != nil {
 						fmt.Fprintf(stderr, "session reconciler: stopped restart-requested %s, but its start waits for a later pass: %v\n", name, waitReason) //nolint:errcheck

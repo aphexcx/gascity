@@ -8,7 +8,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/agent"
@@ -902,12 +904,7 @@ func newHandoffScenario(t *testing.T, named bool, extra map[string]string) (*res
 		Agents:    []config.Agent{{Name: "worker", StartCommand: "true", MaxActiveSessions: restartRequestTestIntPtr(1)}},
 	}
 	sessionName := "worker-lane-1"
-	metadata := map[string]string{
-		"state":               "active",
-		"restart_requested":   "true",
-		"session_key":         "original-key",
-		"started_config_hash": "hash-before-restart",
-	}
+	metadata := make(map[string]string)
 	if named {
 		env.cfg.NamedSessions = []config.NamedSession{{Template: "worker", Mode: "always"}}
 		sessionName = config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, "worker")
@@ -918,7 +915,45 @@ func newHandoffScenario(t *testing.T, named bool, extra map[string]string) (*res
 	for key, value := range extra {
 		metadata[key] = value
 	}
-	env.desiredState[sessionName] = TemplateParams{
+	session := env.addHandoffSession(t, sessionName, metadata)
+	if !named {
+		env.claimWork(t, session)
+	}
+	env.sp.Calls = nil
+	return env, session, sessionName
+}
+
+// newHandoffLanes is newHandoffScenario with count pool lanes, all of which may
+// start in one pass.
+func newHandoffLanes(t *testing.T, count int) (*restartRequestTestEnv, []beads.Bead) {
+	t.Helper()
+	env, first, _ := newHandoffScenario(t, false, nil)
+	env.cfg.Agents[0].MaxActiveSessions = restartRequestTestIntPtr(count)
+	env.cfg.Daemon.MaxWakesPerTick = restartRequestTestIntPtr(count)
+	lanes := []beads.Bead{first}
+	for i := 2; i <= count; i++ {
+		lane := env.addHandoffSession(t, fmt.Sprintf("worker-lane-%d", i), nil)
+		env.claimWork(t, lane)
+		lanes = append(lanes, lane)
+	}
+	env.sp.Calls = nil
+	return env, lanes
+}
+
+// addHandoffSession adds a live session of the worker template that has asked
+// for a restart by both flags.
+func (e *restartRequestTestEnv) addHandoffSession(t *testing.T, sessionName string, extra map[string]string) beads.Bead {
+	t.Helper()
+	metadata := map[string]string{
+		"state":               "active",
+		"restart_requested":   "true",
+		"session_key":         "original-key",
+		"started_config_hash": "hash-before-restart",
+	}
+	for key, value := range extra {
+		metadata[key] = value
+	}
+	e.desiredState[sessionName] = TemplateParams{
 		Command:      "true",
 		SessionName:  sessionName,
 		TemplateName: "worker",
@@ -926,32 +961,34 @@ func newHandoffScenario(t *testing.T, named bool, extra map[string]string) (*res
 			SessionIDFlag: "--session-id",
 		},
 	}
-	session := env.createSessionBead(sessionName)
-	env.setSessionMetadata(&session, metadata)
-	if !named {
-		work, err := env.store.Create(beads.Bead{Title: "claimed work", Type: "task", Status: "in_progress", Assignee: session.ID})
-		if err != nil {
-			t.Fatalf("creating claimed work: %v", err)
-		}
-		work.Status, work.Assignee = "in_progress", session.ID
-		env.assignedWork = []beads.Bead{work}
-	}
-	if err := env.sp.Start(context.Background(), sessionName, runtime.Config{Command: "true"}); err != nil {
+	session := e.createSessionBead(sessionName)
+	e.setSessionMetadata(&session, metadata)
+	if err := e.sp.Start(context.Background(), sessionName, runtime.Config{Command: "true"}); err != nil {
 		t.Fatalf("start session: %v", err)
 	}
 	for key, value := range map[string]string{"GC_SESSION_ID": session.ID, "GC_RESTART_REQUESTED": "1"} {
-		if err := env.sp.SetMeta(sessionName, key, value); err != nil {
+		if err := e.sp.SetMeta(sessionName, key, value); err != nil {
 			t.Fatalf("SetMeta(%s): %v", key, err)
 		}
 	}
-	env.sp.Calls = nil
-	return env, session, sessionName
+	return session
 }
 
-// reconcileHandoff runs one pass with the runtime-flag drain ops gc handoff
-// uses, with the pool wanting one worker.
-func (e *restartRequestTestEnv) reconcileHandoff(session beads.Bead) {
-	e.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{session}, map[string]int{"worker": 1}, newDrainOps(e.sp))
+// claimWork gives session a bead it works on.
+func (e *restartRequestTestEnv) claimWork(t *testing.T, session beads.Bead) {
+	t.Helper()
+	work, err := e.store.Create(beads.Bead{Title: "claimed work", Type: "task", Status: "in_progress", Assignee: session.ID})
+	if err != nil {
+		t.Fatalf("creating claimed work: %v", err)
+	}
+	work.Status, work.Assignee = "in_progress", session.ID
+	e.assignedWork = append(e.assignedWork, work)
+}
+
+// reconcileHandoff runs one pass over sessions with the runtime-flag drain ops
+// gc handoff uses, with the pool wanting a worker for each.
+func (e *restartRequestTestEnv) reconcileHandoff(sessions ...beads.Bead) {
+	e.reconcileWithPoolDesiredAndDrainOps(sessions, map[string]int{"worker": len(sessions)}, newDrainOps(e.sp))
 }
 
 // restartCalls returns the methods of the recorded Stop and Start calls for
@@ -1247,5 +1284,95 @@ func TestReconcileSessionBeads_RestartRequestOfOnlySessionBehindAutoProvider(t *
 
 	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
 		t.Fatalf("calls for %q = %v, want a Stop followed by a Start in one pass; stderr: %s", sessionName, methods, env.stderr.String())
+	}
+}
+
+// TestReconcileSessionBeads_RestartRequestListingHangsOncePerPass: the sessions
+// a pass stops are checked one after the other, on the loop that does all of the
+// controller's work. A backend that never answers costs the pass one
+// restartReleaseReadTimeout however many sessions stopped; the rest wait for a
+// later pass unlisted. A backend that answers is still asked for each name after
+// that name's own stop.
+func TestReconcileSessionBeads_RestartRequestListingHangsOncePerPass(t *testing.T) {
+	for _, tc := range []struct {
+		sessions     int
+		hangs        bool
+		wantListings int32
+		wantWait     time.Duration
+	}{
+		{sessions: 1, wantListings: 1},
+		{sessions: 5, wantListings: 5},
+		{sessions: 10, wantListings: 10},
+		{sessions: 1, hangs: true, wantListings: 1, wantWait: restartReleaseReadTimeout},
+		{sessions: 5, hangs: true, wantListings: 1, wantWait: restartReleaseReadTimeout},
+		{sessions: 10, hangs: true, wantListings: 1, wantWait: restartReleaseReadTimeout},
+	} {
+		t.Run(fmt.Sprintf("sessions=%d,hangs=%t", tc.sessions, tc.hangs), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env, lanes := newHandoffLanes(t, tc.sessions)
+				hung := make(chan struct{})
+				defer close(hung)
+				var listings atomic.Int32
+				env.provider = listingProvider{Fake: env.sp, list: func(name string) ([]string, error) {
+					listings.Add(1)
+					if methods, _ := restartCalls(env.sp, name); !slices.Equal(methods, []string{"Stop"}) {
+						t.Errorf("listed %q after its calls %v, want right after its Stop", name, methods)
+					}
+					if tc.hangs {
+						<-hung
+					}
+					return env.sp.ListRunning(name)
+				}}
+				followUps := 0
+				env.startOptions = append(env.startOptions, withAsyncStartFollowUp(func() { followUps++ }))
+
+				began := time.Now()
+				env.reconcileHandoff(lanes...)
+				waited := time.Since(began)
+
+				if got := listings.Load(); got != tc.wantListings || waited != tc.wantWait {
+					t.Errorf("%d stopped sessions cost the pass %d listings and %s, want %d and %s", tc.sessions, got, waited, tc.wantListings, tc.wantWait)
+				}
+				wantCalls, wantFollowUps := []string{"Stop", "Start"}, 0
+				if tc.hangs {
+					wantCalls, wantFollowUps = []string{"Stop"}, tc.sessions
+				}
+				for _, lane := range lanes {
+					name := lane.Metadata["session_name"]
+					if methods, _ := restartCalls(env.sp, name); !slices.Equal(methods, wantCalls) {
+						t.Errorf("calls for %q = %v, want %v", name, methods, wantCalls)
+					}
+				}
+				if followUps != wantFollowUps {
+					t.Errorf("next pass requested %d times, want %d", followUps, wantFollowUps)
+				}
+			})
+		})
+	}
+}
+
+// TestReconcileSessionBeads_RestartRequestFailedListingIsNoHang: a listing that
+// fails at once costs the pass no wait, even when the backend calls its failure
+// a deadline. The next session the pass stops is still listed, and starts.
+func TestReconcileSessionBeads_RestartRequestFailedListingIsNoHang(t *testing.T) {
+	env, lanes := newHandoffLanes(t, 2)
+	var listed []string
+	env.provider = listingProvider{Fake: env.sp, list: func(name string) ([]string, error) {
+		listed = append(listed, name)
+		if len(listed) == 1 {
+			return nil, fmt.Errorf("backend gave up: %w", context.DeadlineExceeded)
+		}
+		return env.sp.ListRunning(name)
+	}}
+
+	env.reconcileHandoff(lanes...)
+
+	if len(listed) != 2 {
+		t.Fatalf("listed %q, want both stopped sessions listed; stderr: %s", listed, env.stderr.String())
+	}
+	for i, want := range [][]string{{"Stop"}, {"Stop", "Start"}} {
+		if methods, _ := restartCalls(env.sp, listed[i]); !slices.Equal(methods, want) {
+			t.Errorf("calls for %q = %v, want %v", listed[i], methods, want)
+		}
 	}
 }
