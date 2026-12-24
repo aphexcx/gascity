@@ -1045,7 +1045,7 @@ func citySelectsHostedBeadsCredentialProvider(cityPath string) (bool, error) {
 		}
 		hostedCredentialProbeCache.Delete(key)
 	}
-	cfg, prov, err := config.LoadWithIncludesOptions(fsys.OSFS{}, cityConfigPath, hostedCredentialProbeLoad)
+	cfg, prov, err := readCityConfig(fsys.OSFS{}, cityConfigPath, hostedCredentialProbeLoad, nil)
 	hostedCredentialProbeLoads.Add(1)
 	if err != nil {
 		return false, fmt.Errorf("load hosted Beads credential configuration: %w", err)
@@ -1701,6 +1701,15 @@ func (level bdRecoveryLevel) cityDoltTarget(ctx context.Context, cityPath string
 		return contract.DoltConnectionTarget{}, false, recoveryErr
 	}
 	if managedRuntimeErr != nil {
+		// Callers that recover take a missing runtime for one that is coming
+		// back, and go on with no server to dial. After the city's stop none
+		// is, and a native store's read would retry that dial for its whole
+		// budget, so name the stop instead.
+		if level == bdRecoveryWithProvider {
+			if err := refuseBeadsProviderRecovery(cityPath); err != nil {
+				return contract.DoltConnectionTarget{}, false, err
+			}
+		}
 		return contract.DoltConnectionTarget{}, false, managedRuntimeErr
 	}
 	return contract.DoltConnectionTarget{}, false, nil
@@ -1888,6 +1897,10 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 // flight is answered with that attempt's result, with no recovery and no
 // retry; one that lands after that attempt has failed, during the recovery or
 // the wait before the retry, is not looked for again before the retry.
+//
+// Between the city's stop order (newCityContext) and the stop of its provider
+// commands still run, and one that finds the server gone fails without a
+// recovery or a retry.
 func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath string, envFn func(dir string) (map[string]string, error)) beads.CommandRunner {
 	return func(dir, name string, args ...string) ([]byte, error) {
 		if name == "bd" && beadsProviderStopped(cityPath) {
@@ -1911,9 +1924,9 @@ func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath str
 		if name != "bd" || ctx.Err() != nil {
 			return out, err
 		}
-		if err != nil && beadsProviderStopped(cityPath) {
-			// The city's provider was stopped: its server being down is the
-			// stop, not a fault to recover (beads_provider_stop_latch.go).
+		if err != nil && refuseBeadsProviderRecovery(cityPath) != nil {
+			// The city was stopped, or ordered to stop: its server being down
+			// is the stop, not a fault to recover (beads_provider_stop_latch.go).
 			return out, err
 		}
 		if !bdTransportRetryableError(cityPath, dir, env, err) {
@@ -2106,6 +2119,12 @@ func (opts bdEnvOptions) rigEnv(ctx context.Context, cityPath string, cfg *confi
 		return cached, err
 	}
 	env, cityErr := opts.cityEnvWithPin(ctx, cityPath, &pin)
+	if isBeadsProviderRecoveryRefusal(cityErr) {
+		// The refusal is about the city's own server. A rig on that server
+		// resolves it again below and is refused there; one with a server of
+		// its own is not.
+		cityErr = nil
+	}
 	// The city projection carries the shared-server opt-out when the CITY is
 	// proxied. It belongs to the rig only if the rig is proxied too (re-added
 	// below); a direct or external rig keeps bd's own resolution.

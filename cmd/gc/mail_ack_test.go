@@ -303,9 +303,6 @@ func TestMailAckHookKilledAtLimitAcknowledgesNothing(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("cmdHookRun timeout exit = %d, want fail-open 0; stderr=%q", code, stderr.String())
 	}
-	if stdout.Len() != 0 {
-		t.Fatalf("timeout branch leaked stdout: %q", stdout.String())
-	}
 	if !strings.Contains(stderr.String(), "timed out") {
 		t.Fatalf("expected timeout diagnostic on stderr, got %q", stderr.String())
 	}

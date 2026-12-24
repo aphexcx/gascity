@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"sync"
 )
@@ -26,10 +27,41 @@ import (
 // the city, and a process that never stopped the city has nothing to refuse.
 var stoppedBeadsProviders sync.Map // normalized cityPath → struct{}
 
+// cityRunContexts holds the context of each city's latest run in this process
+// (newCityContext), keyed as stoppedBeadsProviders is. That context having
+// ended is the order to stop the city.
+//
+// The order comes before the stop latch by up to the city's whole shutdown
+// budget, and the city still reads and writes its store in between: its
+// shutdown records why each session stopped. So the order refuses recoveries
+// and a config reload's provider start, and nothing else. A store found gone
+// after it is not started again, since the stop is about to take it away and
+// waits for whoever is starting it.
+var cityRunContexts sync.Map // normalized cityPath → context.Context
+
 // errBeadsProviderStopped is the refusal a stopped city's recovery paths and
 // its store runner return in place of starting its managed Dolt server, or
 // running bd against its store, again.
 var errBeadsProviderStopped = errors.New("the city's bead provider was stopped; its store is not read and its managed Dolt is not recovered until the city starts again")
+
+// errBeadsProviderStopping is the refusal the recovery paths return between a
+// city's stop order and the stop of its bead provider.
+var errBeadsProviderStopping = errors.New("the city was ordered to stop; its managed Dolt is not recovered until the city starts again")
+
+// newCityContext returns the context of a new run of the city, which its
+// controller runs under, and the cancel that orders that run to stop. The run
+// replaces the city's earlier one, whose cancel then orders nothing here.
+func newCityContext(cityPath string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cityRunContexts.Store(normalizePathForCompare(cityPath), ctx)
+	return ctx, cancel
+}
+
+// forgetCityRun records that this process is starting the city again, before
+// the new run has its context: an earlier run's stop order ends here.
+func forgetCityRun(cityPath string) {
+	cityRunContexts.Delete(normalizePathForCompare(cityPath))
+}
 
 // latchBeadsProviderStopped records that this process is stopping the city's
 // bead provider.
@@ -48,4 +80,31 @@ func clearBeadsProviderStopped(cityPath string) {
 func beadsProviderStopped(cityPath string) bool {
 	_, stopped := stoppedBeadsProviders.Load(normalizePathForCompare(cityPath))
 	return stopped
+}
+
+// beadsProviderStopOrdered reports whether this process ordered the city to
+// stop and has not started it since. The city's bead provider may still run:
+// beadsProviderStopped says whether it was stopped.
+func beadsProviderStopOrdered(cityPath string) bool {
+	run, ok := cityRunContexts.Load(normalizePathForCompare(cityPath))
+	return ok && run.(context.Context).Err() != nil
+}
+
+// refuseBeadsProviderRecovery returns the error a recovery path answers with in
+// place of starting the city's managed Dolt server, or nil while the city runs.
+func refuseBeadsProviderRecovery(cityPath string) error {
+	switch {
+	case beadsProviderStopped(cityPath):
+		return errBeadsProviderStopped
+	case beadsProviderStopOrdered(cityPath):
+		return errBeadsProviderStopping
+	default:
+		return nil
+	}
+}
+
+// isBeadsProviderRecoveryRefusal reports whether err is what
+// refuseBeadsProviderRecovery answers.
+func isBeadsProviderRecoveryRefusal(err error) bool {
+	return errors.Is(err, errBeadsProviderStopped) || errors.Is(err, errBeadsProviderStopping)
 }

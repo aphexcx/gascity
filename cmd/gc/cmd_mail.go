@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -548,6 +549,9 @@ func cmdMailCheckWithFormat(args []string, inject bool, hookFormat string, stdou
 	if inject && len(args) == 0 && !hookHasManagedIdentity() {
 		return 0
 	}
+	if inject {
+		defer beginPromptHook()()
+	}
 	cityPath, cityPathErr := resolveCity()
 	if cityPathErr == nil {
 		if cfg, err := loadCityConfig(cityPath, stderr); err == nil && citySuspended(cfg) {
@@ -716,6 +720,19 @@ func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, 
 		return code
 	}
 
+	if inject && len(args) == 0 {
+		seat, open, ok, err := ownRouteMail(cityPath, mailbox.provider)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc mail check: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 0
+		}
+		if ok {
+			target := resolvedMailTarget{display: session.MailboxAddressFromInfo(seat.info)}
+			injectMail(mailbox.provider, target, hookFormat, open.Unread(), open.AutoHandoffs(), stdout, stderr)
+			return 0
+		}
+	}
+
 	target, ok := resolveCommandMailboxTarget(cityPath, mailbox, args, stderr, "gc mail check")
 	if !ok {
 		if inject {
@@ -725,6 +742,39 @@ func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, 
 	}
 
 	return doMailCheckTargetWithFormat(mailbox.provider, target, inject, hookFormat, stdout, stderr)
+}
+
+// injectMail prints unread mail as hook context, marks the output complete, and
+// only then records what was shown. Of the messages printed it archives those
+// in archivable, the auto handoffs that go once they have been shown.
+func injectMail(mp mail.Provider, target resolvedMailTarget, hookFormat string, messages, archivable []mail.Message, stdout, stderr io.Writer) {
+	out, shown, afterWrite := prepareMailCheckInjection(target, hookFormat, messages)
+	if out != "" && out == formatInjectOutput(messages) {
+		// hook_text left the plain unread block: [dispatch] confirm may
+		// reorder it. With confirm off this returns the same block and
+		// preview set.
+		out, shown = prepareMailCheckInjectWithConfirm(messages)
+	}
+	if out == "" {
+		return
+	}
+	if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", out); err != nil {
+		fmt.Fprintf(stderr, "gc mail check: writing hook output: %v\n", err) //nolint:errcheck // best-effort stderr
+		return
+	}
+	endHookOutput(stdout)
+	if afterWrite != nil {
+		afterWrite()
+	}
+	recordHookMailAckCandidates(shown)
+	may := make(map[string]bool, len(archivable))
+	for _, msg := range archivable {
+		may[msg.ID] = true
+	}
+	shown = slices.DeleteFunc(slices.Clone(shown), func(msg mail.Message) bool { return !may[msg.ID] })
+	if len(shown) > 0 {
+		archiveInjectedAutoHandoffMessages(mp, shown, stderr)
+	}
 }
 
 // doMailCheck checks for unread messages. Without --inject, prints the count
@@ -750,24 +800,9 @@ func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, in
 	}
 
 	if inject {
-		out, injectedMessages, afterWrite := prepareMailCheckInjection(target, hookFormat, messages)
-		if out != "" && out == formatInjectOutput(messages) {
-			// hook_text left the plain unread block: [dispatch] confirm may
-			// reorder it. With confirm off this returns the same block and
-			// preview set.
-			out, injectedMessages = prepareMailCheckInjectWithConfirm(messages)
-		}
-		if out != "" {
-			if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", out); err != nil {
-				fmt.Fprintf(stderr, "gc mail check: writing hook output: %v\n", err) //nolint:errcheck // best-effort stderr
-				return 0
-			}
-			if afterWrite != nil {
-				afterWrite()
-			}
-			recordHookMailAckCandidates(injectedMessages)
-			archiveInjectedAutoHandoffMessages(mp, injectedMessages, stderr)
-		}
+		// Which of these are auto handoffs is not known here; the archiver reads
+		// each and leaves the others.
+		injectMail(mp, target, hookFormat, messages, messages, stdout, stderr)
 		return 0 // --inject always exits 0
 	}
 
