@@ -64,11 +64,13 @@ versions and the non-Homebrew paths.
 
 ## What happens when an agent crashes mid-job?
 
-Nothing is lost. Every unit of work is a **bead** in a durable store that
+Every unit of work is a **bead** in a durable store that
 outlives any session: if an agent dies, its beads stay open and a fresh agent
 picks up the same work; if the orchestrator restarts, it adopts the live
-sessions it finds and resumes from the store. Sessions are disposable — the
-work they did is not. The [Bead
+sessions it finds and resumes from the store. An upgrade that changes bundled
+skills can then restart a session and end its background jobs. Follow the
+[upgrade steps for running sessions](https://github.com/aphexcx/gascity/blob/integration/CHANGELOG.md#upgrading-notes).
+The [Bead
 section of How Gas City Works](/getting-started/how-gas-city-works#bead)
 explains why the system converges.
 
