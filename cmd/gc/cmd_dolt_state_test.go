@@ -329,8 +329,10 @@ func TestDoltStateLifecycleCommandsEndBusyStreak(t *testing.T) {
 			if err := os.MkdirAll(layout.PackStateDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(managedDoltBusyPath(layout), []byte("2023-11-14T22:13:20Z\n"), 0o600); err != nil {
-				t.Fatal(err)
+			for _, path := range []string{managedDoltBusyPath(layout), managedDoltUnwrittenPath(layout)} {
+				if err := os.WriteFile(path, []byte("2023-11-14T22:13:20Z\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			oldStart, oldPreflight := managedDoltStartSQLServerFn, managedDoltPreflightCleanupFn
 			t.Cleanup(func() { managedDoltStartSQLServerFn, managedDoltPreflightCleanupFn = oldStart, oldPreflight })
@@ -348,6 +350,9 @@ func TestDoltStateLifecycleCommandsEndBusyStreak(t *testing.T) {
 			}
 			if _, err := os.Stat(managedDoltBusyPath(layout)); !os.IsNotExist(err) {
 				t.Fatalf("%s left the old busy streak on disk (stat error %v)", tc.verb, err)
+			}
+			if _, err := os.Stat(managedDoltUnwrittenPath(layout)); tc.verb == "start-managed" && !os.IsNotExist(err) {
+				t.Fatalf("%s left the old unwritten streak on disk (stat error %v)", tc.verb, err)
 			}
 		})
 	}

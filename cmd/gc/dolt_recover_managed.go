@@ -169,6 +169,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		}); err != nil {
 			return false, managedDoltSQLHealthReport{}, err
 		}
+		clearManagedDoltBusy(layout)
 		health, err = boundedRecoveryProbe(ctx, func() (managedDoltSQLHealthReport, error) {
 			return ops.healthCheck(host, port, user)
 		})
@@ -178,18 +179,21 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	atWork := func() bool {
 		return recoveryProbeTimedOut(probeErr) || answered && recoveryProbeTurnedAway(probeErr)
 	}
+	expired := func() bool {
+		if answered {
+			return managedDoltStreakExpired(managedDoltUnwrittenPath(layout), managedDoltUnwrittenLimit)
+		}
+		return managedDoltStreakExpired(managedDoltBusyPath(layout), managedDoltBusyLimit)
+	}
 	busyPID, hung := 0, false
 	if atWork() {
 		busyPID = busyManagedDoltPID(ctx, cityPath, host, port, layout, ops.serverOwned)
-		if busyPID > 0 && !answered && managedDoltBusyExpired(layout) {
+		if busyPID > 0 && expired() {
 			// Nothing records the answers a server gives between two recovers,
 			// so the streak can be older than all of them. Ask once more.
 			answered, health, probeErr = probe()
-			hung = !answered
+			hung = ctx.Err() == nil && atWork() && expired()
 		}
-	}
-	if answered {
-		clearManagedDoltBusy(layout)
 	}
 	switch {
 	case probeErr == nil && health.ReadOnly == "true":
@@ -197,6 +201,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	case probeErr == nil && health.QueryReady && health.ReadOnly == "false":
 		report.Ready = true
 		report.Healthy = true
+		clearManagedDoltUnwritten(layout)
 		if err := recoverManagedDoltRepairRuntimeStateForHealthyPort(cityPath, port); err != nil {
 			return report, err
 		}
@@ -248,6 +253,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	// Not before this answer: a stop or a start that failed can leave the hung
 	// server in place, and the next recover must not wait out another minute.
 	clearManagedDoltBusy(layout)
+	clearManagedDoltUnwritten(layout)
 	if health.ReadOnly == "true" {
 		report.Healthy = false
 		return report, ops.failedCleanup(cityPath, report.PID, report.Port, fmt.Errorf("dolt server on %s:%d is still read-only after recovery", managedDoltConnectHost(host), report.Port))
@@ -351,24 +357,33 @@ func recoveryProbeTurnedAway(err error) bool {
 // Allow two normal health intervals for a slow server to answer.
 const managedDoltBusyLimit = time.Minute
 
+// Outlast the 30 minutes compaction gives one SQL call, the longest write gc
+// makes, so that no write is cut while its own client still waits for it.
+const managedDoltUnwrittenLimit = 35 * time.Minute
+
 func managedDoltBusyPath(layout managedDoltRuntimeLayout) string {
 	return filepath.Join(layout.PackStateDir, "busy-since")
 }
 
+// managedDoltUnwrittenPath keeps the time since when a server that answers
+// queries has not completed a health check, which also writes.
+func managedDoltUnwrittenPath(layout managedDoltRuntimeLayout) string {
+	return filepath.Join(layout.PackStateDir, "unwritten-since")
+}
+
 // The lifecycle lock serializes the first timeout across recovery processes.
 // A missing or untrustworthy timestamp must never authorize a restart.
-func managedDoltBusyExpired(layout managedDoltRuntimeLayout) bool {
-	path := managedDoltBusyPath(layout)
+func managedDoltStreakExpired(path string, limit time.Duration) bool {
 	now := providerRecoverNow().UTC()
 	if data, err := os.ReadFile(path); err == nil {
 		if since, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(data))); err == nil && !since.After(now) {
-			return now.Sub(since) > managedDoltBusyLimit
+			return now.Sub(since) > limit
 		}
 	} else if !os.IsNotExist(err) {
-		log.Printf("reading managed dolt busy timestamp: %v", err)
+		log.Printf("reading managed dolt streak timestamp: %v", err)
 	}
 	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, []byte(now.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
-		log.Printf("writing managed dolt busy timestamp: %v", err)
+		log.Printf("writing managed dolt streak timestamp: %v", err)
 	}
 	return false
 }
@@ -377,6 +392,31 @@ func clearManagedDoltBusy(layout managedDoltRuntimeLayout) {
 	if err := os.Remove(managedDoltBusyPath(layout)); err != nil && !os.IsNotExist(err) {
 		log.Printf("removing managed dolt busy timestamp: %v", err)
 	}
+}
+
+// An answered query is no reason to call this. Only a completed health check
+// is, or a new server. It needs no lock: a write has just been completed.
+func clearManagedDoltUnwritten(layout managedDoltRuntimeLayout) {
+	if err := os.Remove(managedDoltUnwrittenPath(layout)); err != nil && !os.IsNotExist(err) {
+		log.Printf("removing managed dolt unwritten timestamp: %v", err)
+	}
+}
+
+// clearManagedDoltUnwrittenOfCaller is for the two commands by which a health
+// pass writes. They are told a server, not a city: the provider's environment
+// names it, and run by hand there may be none. A hand-run check of some other
+// server at worst starts the city's count again.
+func clearManagedDoltUnwrittenOfCaller() {
+	city := os.Getenv("GC_CITY_PATH")
+	if city == "" {
+		return
+	}
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(city)
+	if err != nil {
+		log.Printf("locating managed dolt unwritten timestamp: %v", err)
+		return
+	}
+	clearManagedDoltUnwritten(layout)
 }
 
 // Standalone stops and successful health checks run outside the lifecycle
