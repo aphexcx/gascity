@@ -29,10 +29,12 @@ const nudgeDraftPayloadOption = "@gc-nudge-draft-payload"
 const nudgeDraftGenerationOption = "@gc-nudge-draft-generation"
 
 // nudgeDraftSubmitOption marks a paste whose submit key went out: it holds the
-// paste's digest. The tmux command that sends the key writes it, and staging a
-// fresh paste removes it. Without a retry receipt, an emptied input line is
-// read as a paste's submit only beside this mark (recordLateNudgeSubmit): a
-// paste that never got its Enter left the line some other way.
+// paste's digest. The tmux command that sends the key writes it after the key,
+// and staging a fresh paste removes it. Without a retry receipt, an emptied
+// input line is read as a paste's submit only beside this mark
+// (recordLateNudgeSubmit): a paste that never got its Enter left the line some
+// other way. It is taken back when gc may have emptied a line it could not
+// read (forgetNudgeSubmit).
 const nudgeDraftSubmitOption = "@gc-nudge-draft-submit"
 
 // errNudgeDraftHookNotFirst reports an attachment hook that can no longer
@@ -402,17 +404,14 @@ func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []s
 				return sent, err
 			}
 		}
-		args := []string{
-			"if-shell", "-F", "-t", exactPaneTarget(target), condition,
-			shellquote.Join([]string{"send-keys", "-t", exactPaneTarget(target), key}),
-			"display-message -p draft-ownership-changed",
-		}
+		send := shellquote.Join([]string{"send-keys", "-t", exactPaneTarget(target), key})
 		if i == len(keys)-1 {
-			// The last key submits. Its mark goes first in the same command
-			// list, so gc cannot die between the key and the mark.
-			args = append([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftSubmitOption, digest, ";"}, args...)
+			// The last key submits. Its mark follows it in the same tmux
+			// command, so gc cannot die between the two, and a key that the
+			// check or tmux refuses leaves no mark.
+			send += " ; " + shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftSubmitOption, digest})
 		}
-		out, err := t.run(args...)
+		out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target), condition, send, "display-message -p draft-ownership-changed")
 		if err != nil {
 			return sent, err
 		}

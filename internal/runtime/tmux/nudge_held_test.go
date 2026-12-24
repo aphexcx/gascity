@@ -101,7 +101,7 @@ func TestNudgeRecoversEarlierOpaquePaste(t *testing.T) {
 							return "", errors.New("retry identity storage unavailable")
 						}
 						options[nudgeDraftIdentityOption] = prior + ":"
-					case slices.Contains(args, "set-option") && !slices.Contains(args, "if-shell"):
+					case slices.Contains(args, "set-option"):
 						if scenario == "empty metadata failure" {
 							return "", errors.New("pane metadata unavailable")
 						}
