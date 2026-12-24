@@ -403,6 +403,9 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 				return errExit
 			}
 			report, err := stopManagedDoltProcess(cityPath, portText)
+			if err == nil {
+				clearManagedDoltBusyIfIdle(cityPath)
+			}
 			for _, line := range managedDoltStopFields(report) {
 				if _, writeErr := fmt.Fprintln(stdout, line); writeErr != nil {
 					fmt.Fprintf(stderr, "gc dolt-state stop-managed: %v\n", writeErr) //nolint:errcheck
@@ -431,7 +434,7 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", guardErr) //nolint:errcheck
 				return errExit
 			}
-			lock, _, lockErr := openManagedDoltLifecycleLock(cityPath)
+			lock, layout, lockErr := openManagedDoltLifecycleLock(cityPath)
 			if lockErr != nil {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", lockErr) //nolint:errcheck
 				return errExit
@@ -450,6 +453,7 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 				fmt.Fprintf(stderr, "gc dolt-state start-managed: %v\n", guardErr) //nolint:errcheck
 				return errExit
 			}
+			clearManagedDoltBusy(layout)
 			report, err := startManagedDoltProcess(cityPath, hostText, portText, userText, logLevel, time.Duration(timeoutMS)*time.Millisecond)
 			for _, line := range managedDoltStartFields(report) {
 				if _, writeErr := fmt.Fprintln(stdout, line); writeErr != nil {
