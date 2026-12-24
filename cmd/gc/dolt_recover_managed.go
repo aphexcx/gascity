@@ -175,8 +175,11 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		return true, health, err
 	}
 	answered, health, probeErr := probe()
+	atWork := func() bool {
+		return recoveryProbeTimedOut(probeErr) || answered && recoveryProbeTurnedAway(probeErr)
+	}
 	busyPID, hung := 0, false
-	if recoveryProbeTimedOut(probeErr) {
+	if atWork() {
 		busyPID = busyManagedDoltPID(ctx, cityPath, host, port, layout, ops.serverOwned)
 		if busyPID > 0 && !answered && managedDoltBusyExpired(layout) {
 			// Nothing records the answers a server gives between two recovers,
@@ -202,7 +205,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		}
 		recoverManagedDoltPopulateReportFromRuntimeState(cityPath, port, &report)
 		return report, nil
-	case busyPID > 0 && !hung && recoveryProbeTimedOut(probeErr):
+	case busyPID > 0 && !hung && atWork():
 		report.Busy, report.HadPID, report.PID = true, true, busyPID
 		return report, fmt.Errorf("managed dolt busy, deferring recovery: %w", probeErr)
 	}
@@ -321,6 +324,28 @@ func boundedRecoveryProbe[T any](ctx context.Context, probe func() (T, error)) (
 func recoveryProbeTimedOut(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// recoveryProbeTurnedAway reports an error by which a working server turns
+// away one connection or one statement. It is read from the text, which is all
+// the dolt client passes on. A refused connection is not one of them: nothing
+// listens there.
+func recoveryProbeTurnedAway(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	for _, sign := range []string{
+		"invalid connection", "bad connection", // closed unanswered, as Dolt does at its connection limit
+		"error 1040", // too many connections
+		"error 1205", // lock wait timeout
+		"error 1213", // lost to another writer
+	} {
+		if strings.Contains(text, sign) {
+			return true
+		}
+	}
+	return false
 }
 
 // Allow two normal health intervals for a slow server to answer.

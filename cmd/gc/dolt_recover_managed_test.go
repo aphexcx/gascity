@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -10,12 +11,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/go-sql-driver/mysql"
 )
 
 func TestRecoverManagedDoltExistingObserveTimeout(t *testing.T) {
@@ -918,6 +921,35 @@ func TestRecoverManagedDoltSlowHealthCheckIsNotHung(t *testing.T) {
 		f.recoverScript(t, recoveryScript{queryErrs: []error{nil, context.DeadlineExceeded}, healthErr: context.DeadlineExceeded}, "")
 		f.checkNoStreak(t)
 		f.now = f.now.Add(managedDoltBusyLimit + time.Nanosecond)
+	}
+}
+
+// The server answered the query, then turned one connection or one statement
+// away. A restart is for a server that is gone or broken, not for a full one.
+func TestRecoverManagedDoltTurnedAwayIsNotStopped(t *testing.T) {
+	const restart = "stop cleanup start publish"
+	for _, tc := range []struct {
+		name      string
+		healthErr error
+		wantCalls string
+	}{
+		{"connection closed, seen by the client", errors.New("failed to connect to the dolt sql-server at 127.0.0.1:3306: invalid connection"), ""},
+		{"connection closed, seen by the driver", mysql.ErrInvalidConn, ""},
+		{"idle connection closed", driver.ErrBadConn, ""},
+		{"too many connections", &mysql.MySQLError{Number: 1040, Message: "Too many connections"}, ""},
+		{"lock wait timeout", &mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}, ""},
+		{"lost to another writer", errors.New("error on line 1 for query COMMIT: Error 1213 (40001): serialization failure"), ""},
+		{"refused", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, restart},
+		{"any other error", &mysql.MySQLError{Number: 1105, Message: "unknown error"}, restart},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			calls, report, err := f.attempt(recoveryScript{queryErrs: []error{nil}, healthErr: tc.healthErr})
+			if calls != tc.wantCalls || report.Busy != (tc.wantCalls == "") || report.Busy != errors.Is(err, tc.healthErr) {
+				t.Fatalf("calls=%q, want %q, got %+v, err=%v", calls, tc.wantCalls, report, err)
+			}
+			f.checkNoStreak(t)
+		})
 	}
 }
 
