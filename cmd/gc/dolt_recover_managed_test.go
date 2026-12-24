@@ -757,6 +757,7 @@ type recoveryScript struct {
 	stopErr    error
 	startErr   error
 	restartErr error // health check after a start that succeeded
+	ownProbes  bool  // ask with recover's own probes, not with this script
 }
 
 // Each attempt has fresh operations and a fresh report. Only the city on disk
@@ -798,6 +799,10 @@ func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltReco
 			return cause
 		},
 		serverOwned: func(pid int, layout managedDoltRuntimeLayout) (bool, error) { return f.owned(pid, layout) },
+	}
+	if s.ownProbes {
+		own := defaultManagedDoltRecoveryOps()
+		ops.queryProbe, ops.healthCheck = own.queryProbe, own.healthCheck
 	}
 	report, err := recoverManagedDoltProcessWithOps(f.city, "127.0.0.1", strconv.Itoa(s.port), "root", "", 30*time.Second, ops)
 	return strings.Join(calls, " "), report, err
@@ -937,12 +942,11 @@ func TestRecoverManagedDoltTurnedAwayIsNotStopped(t *testing.T) {
 		healthErr error
 		wantCalls string
 	}{
-		{"connection closed, seen by the client", errors.New("failed to connect to the dolt sql-server at 127.0.0.1:3306: invalid connection"), ""},
-		{"connection closed, seen by the driver", mysql.ErrInvalidConn, ""},
+		{"connection closed", mysql.ErrInvalidConn, ""},
 		{"idle connection closed", driver.ErrBadConn, ""},
 		{"too many connections", &mysql.MySQLError{Number: 1040, Message: "Too many connections"}, ""},
 		{"lock wait timeout", &mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}, ""},
-		{"lost to another writer", errors.New("error on line 1 for query COMMIT: Error 1213 (40001): serialization failure"), ""},
+		{"lost to another writer", &mysql.MySQLError{Number: 1213, Message: "serialization failure"}, ""},
 		{"refused", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, restart},
 		{"any other error", &mysql.MySQLError{Number: 1105, Message: "unknown error"}, restart},
 	} {
@@ -1111,6 +1115,70 @@ func TestRecoverManagedDoltDeadlineIsNoMiss(t *testing.T) {
 		}
 	})
 	f.checkNoStreak(t)
+}
+
+// A dolt client that cannot start in time says that the host is slow, not that
+// the server is hung. A server that says nothing is stopped as before.
+func TestRecoverManagedDoltSlowClientIsNotAHungServer(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		answers   bool
+		wantCalls []string
+	}{
+		{"server answers", true, []string{"publish", "publish", "publish"}},
+		{"server says nothing", false, []string{"", "stop cleanup start failedCleanup"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			t.Setenv("GC_DOLT_PASSWORD", "")
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "dolt"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			oldLimit := managedDoltSQLCommandTimeout
+			t.Cleanup(func() { managedDoltSQLCommandTimeout = oldLimit })
+			managedDoltSQLCommandTimeout = 100 * time.Millisecond
+			if tc.answers {
+				oldQuery, oldState, oldCount := managedDoltQueryProbeDirectFn, managedDoltReadOnlyStateDirectFn, managedDoltConnectionCountDirectFn
+				t.Cleanup(func() {
+					managedDoltQueryProbeDirectFn, managedDoltReadOnlyStateDirectFn, managedDoltConnectionCountDirectFn = oldQuery, oldState, oldCount
+				})
+				managedDoltQueryProbeDirectFn = func(string, string, string) error { return nil }
+				managedDoltReadOnlyStateDirectFn = func(string, string, string) (string, error) { return "false", nil }
+				managedDoltConnectionCountDirectFn = func(string, string, string) (string, error) { return "1", nil }
+			}
+			for i, want := range tc.wantCalls {
+				if calls, report, err := f.attempt(recoveryScript{ownProbes: true}); calls != want {
+					t.Errorf("recover %d: calls=%q, want %q, got %+v, err=%v", i+1, calls, want, report, err)
+				}
+				f.now = f.now.Add(managedDoltBusyLimit + time.Nanosecond)
+			}
+		})
+	}
+}
+
+// A server at its connection limit closes the query's connection. That is one
+// miss, with the minute and the one more probe that a timeout gets.
+func TestRecoverManagedDoltClosedQueryIsAMiss(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	closed := recoveryScript{queryErrs: []error{mysql.ErrInvalidConn}}
+	for _, tc := range []struct {
+		script     recoveryScript
+		wantCalls  string
+		wantProbes int
+	}{
+		{closed, "", 1},
+		{recoveryScript{queryErrs: []error{mysql.ErrInvalidConn, nil}, readOnly: "false"}, "publish", 2},
+		{closed, "", 1},
+		{closed, "stop cleanup start publish", 2},
+	} {
+		calls, report, err := f.attempt(tc.script)
+		if calls != tc.wantCalls || f.probes != tc.wantProbes || report.Busy != errors.Is(err, mysql.ErrInvalidConn) {
+			t.Fatalf("calls=%q after %d probes, want %q after %d, got %+v, err=%v", calls, f.probes, tc.wantCalls, tc.wantProbes, report, err)
+		}
+		f.now = f.now.Add(managedDoltBusyLimit + time.Nanosecond)
+	}
 }
 
 func TestRecoverManagedDoltFailedRestartKeepsStreak(t *testing.T) {

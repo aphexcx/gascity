@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/go-sql-driver/mysql"
 )
 
 type managedDoltRecoverReport struct {
@@ -39,10 +41,11 @@ type managedDoltRecoveryOps struct {
 }
 
 func defaultManagedDoltRecoveryOps() managedDoltRecoveryOps {
+	probes := managedDoltOwnProbes()
 	return managedDoltRecoveryOps{
-		queryProbe: managedDoltQueryProbe,
+		queryProbe: probes.query,
 		healthCheck: func(host, port, user string) (managedDoltSQLHealthReport, error) {
-			return managedDoltHealthCheck(host, port, user, true)
+			return probes.healthCheck(host, port, user, true)
 		},
 		stop: func(cityPath, port string) (managedDoltStopReport, error) {
 			return stopManagedDoltProcessWithOptions(cityPath, port, false)
@@ -176,8 +179,11 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		return true, health, err
 	}
 	answered, health, probeErr := probe()
+	// At its connection limit the server lets a connection wait as long as the
+	// query may take, then closes it. Which comes first is chance, so a query
+	// that ends that way is a miss like one that timed out.
 	atWork := func() bool {
-		return recoveryProbeTimedOut(probeErr) || answered && recoveryProbeTurnedAway(probeErr)
+		return recoveryProbeTimedOut(probeErr) || recoveryProbeTurnedAway(probeErr)
 	}
 	expired := func() bool {
 		if answered {
@@ -333,23 +339,21 @@ func recoveryProbeTimedOut(err error) bool {
 }
 
 // recoveryProbeTurnedAway reports an error by which a working server turns
-// away one connection or one statement. It is read from the text, which is all
-// the dolt client passes on. A refused connection is not one of them: nothing
-// listens there.
+// away one connection or one statement. A refused connection is not one of
+// them: nothing listens there.
 func recoveryProbeTurnedAway(err error) bool {
-	if err == nil {
+	if errors.Is(err, mysql.ErrInvalidConn) || errors.Is(err, driver.ErrBadConn) {
+		return true // closed unanswered, as Dolt does at its connection limit
+	}
+	var answer *mysql.MySQLError
+	if !errors.As(err, &answer) {
 		return false
 	}
-	text := strings.ToLower(err.Error())
-	for _, sign := range []string{
-		"invalid connection", "bad connection", // closed unanswered, as Dolt does at its connection limit
-		"error 1040", // too many connections
-		"error 1205", // lock wait timeout
-		"error 1213", // lost to another writer
-	} {
-		if strings.Contains(text, sign) {
-			return true
-		}
+	switch answer.Number {
+	case 1040, // too many connections
+		1205, // lock wait timeout
+		1213: // lost to another writer
+		return true
 	}
 	return false
 }
