@@ -457,6 +457,15 @@ func TestRecoverManagedDoltProcessWithOps(t *testing.T) {
 			if gotReport != tt.wantReport {
 				t.Errorf("report = %+v, want %+v", gotReport, tt.wantReport)
 			}
+			if tt.stopErr != nil {
+				layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if doltLog, err := os.ReadFile(layout.LogFile); err != nil || !strings.Contains(string(doltLog), tt.stopErr.Error()) {
+					t.Errorf("dolt log = %q, %v; want the stop's error %q", doltLog, err, tt.stopErr)
+				}
+			}
 			switch {
 			case tt.wantErrIs != nil && !errors.Is(gotErr, tt.wantErrIs):
 				t.Errorf("error = %v, want errors.Is(_, %v)", gotErr, tt.wantErrIs)

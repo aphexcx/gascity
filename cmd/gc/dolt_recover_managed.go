@@ -187,8 +187,12 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	if stopReport.PID > 0 {
 		report.PID = stopReport.PID
 	}
-	// Match shell recover semantics: stop is best-effort before restart.
-	_ = stopErr
+	// Match shell recover semantics: stop is best-effort before restart. The
+	// restart then fails on the lock the server still holds, so the reason the
+	// server was not ended is kept in its log.
+	if stopErr != nil {
+		appendManagedDoltLog(layout.LogFile, fmt.Sprintf("stop before recovery: %v", stopErr))
+	}
 
 	if err := ops.preflightCleanup(cityPath); err != nil {
 		return report, ops.failedCleanup(cityPath, report.PID, report.Port, err)

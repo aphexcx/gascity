@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,14 @@ import (
 // managedDoltDataDirLockPollInterval is the cadence for re-probing a held
 // dolt store lock while waiting for release.
 const managedDoltDataDirLockPollInterval = 250 * time.Millisecond
+
+// Where the kernel shows who holds a store lock: its lock table, and the
+// procfs mount whose per-PID directories list open descriptors. Replaced only
+// by tests.
+var (
+	managedDoltProcLocksPath = "/proc/locks"
+	managedDoltProcRoot      = "/proc"
+)
 
 // managedDoltDataDirLockFiles returns the existing dolt exclusive store lock
 // files under dataDir: the root-level `.dolt/noms/LOCK` when dataDir is
@@ -138,14 +147,37 @@ func waitForManagedDoltDataDirLockFree(dataDir string, timeout time.Duration) er
 	return fmt.Errorf("dolt exclusive store lock %s is still held by a live process after %s; a prior dolt sql-server has not released the data dir", holder, timeout)
 }
 
+// managedDoltLockHolders is one reading of who holds a store lock.
+type managedDoltLockHolders struct {
+	pids []int
+	// fromOpenFiles says the kernel has no lock table, so pids are the
+	// processes seen with the lock file open and those of this user whose
+	// descriptors could not be read.
+	fromOpenFiles bool
+	// unreadOthers counts the processes of other users whose descriptors could
+	// not be read. They are not in pids.
+	unreadOthers int
+}
+
+// source says where the holders were read, for a refusal or a log line.
+func (h managedDoltLockHolders) source(procLocksPath string) string {
+	if !h.fromOpenFiles {
+		return procLocksPath
+	}
+	return fmt.Sprintf("the open files under %s, as %s does not exist: this user's unreadable processes count as holders, %d unreadable process(es) of other users do not", managedDoltProcRoot, procLocksPath, h.unreadOthers)
+}
+
 // waitManagedDoltSIGKILLLockGate gates a SIGKILL on the dolt exclusive store
 // lock being free or held solely by the process being terminated. It blocks
 // until the gate is safe, pid exits, or lockWindow elapses. A measurement
 // failure or any other holder fails closed to protect the journal
-// (gastownhall/gascity#3174). gracePeriod is the SIGTERM grace that already
-// elapsed, reported in the error for context.
-func waitManagedDoltSIGKILLLockGate(pid int, dataDir string, alive func(int) bool, gracePeriod, lockWindow, pollInterval time.Duration) error {
-	return waitManagedDoltSIGKILLLockGateWithProcLocks(pid, dataDir, alive, gracePeriod, lockWindow, pollInterval, "/proc/locks")
+// (gastownhall/gascity#3174). startTicks is pid's start time as read before its
+// SIGTERM; gracePeriod is the SIGTERM grace that already elapsed, reported in
+// the error for context. When the clearance rests on the open files instead of
+// the kernel's lock table, basis says so and the caller logs it with the
+// SIGKILL.
+func waitManagedDoltSIGKILLLockGate(pid int, startTicks uint64, dataDir string, alive func(int) bool, gracePeriod, lockWindow, pollInterval time.Duration) (basis string, err error) {
+	return waitManagedDoltSIGKILLLockGateWithProcLocks(pid, startTicks, dataDir, alive, gracePeriod, lockWindow, pollInterval, managedDoltProcLocksPath)
 }
 
 // waitManagedDoltSIGKILLLockGateWithProcLocks evaluates the gate against
@@ -153,31 +185,37 @@ func waitManagedDoltSIGKILLLockGate(pid int, dataDir string, alive func(int) boo
 // in one data dir, keying on a single lock would let os.ReadDir ordering
 // decide whether the sole-holder exception applies. SIGKILL is permitted only
 // once every held lock resolves to exactly pid.
-func waitManagedDoltSIGKILLLockGateWithProcLocks(pid int, dataDir string, alive func(int) bool, gracePeriod, lockWindow, pollInterval time.Duration, procLocksPath string) error {
+func waitManagedDoltSIGKILLLockGateWithProcLocks(pid int, startTicks uint64, dataDir string, alive func(int) bool, gracePeriod, lockWindow, pollInterval time.Duration, procLocksPath string) (basis string, err error) {
 	lockDeadline := time.Now().Add(lockWindow)
 	for {
 		if !alive(pid) {
-			return nil
+			return "", nil
 		}
-		blocker, blockerPIDs, measureErr := managedDoltSIGKILLLockBlocker(dataDir, pid, procLocksPath)
+		blocker, holders, measureErr := managedDoltSIGKILLLockBlocker(dataDir, pid, startTicks, procLocksPath)
 		if blocker == "" {
-			return nil
+			if !holders.fromOpenFiles {
+				return "", nil
+			}
+			return "sole holder of its store locks, read from " + holders.source(procLocksPath), nil
 		}
 		if !time.Now().Before(lockDeadline) {
 			base := fmt.Sprintf("pid %d did not exit within %s and a live process still holds dolt exclusive store lock %s; refusing SIGKILL mid-journal-write (gastownhall/gascity#3174)", pid, gracePeriod, blocker)
 			if measureErr != nil {
-				return fmt.Errorf("%s; could not measure lock ownership: %w", base, measureErr)
+				return "", fmt.Errorf("%s; could not measure lock ownership: %w", base, measureErr)
 			}
-			if len(blockerPIDs) == 0 {
-				return fmt.Errorf("%s; could not measure lock ownership: flock probe reports held but %s has no matching FLOCK row", base, procLocksPath)
+			if len(holders.pids) == 0 {
+				if holders.fromOpenFiles {
+					return "", fmt.Errorf("%s; could not measure lock ownership: flock probe reports held but no process seen has it open, read from %s", base, holders.source(procLocksPath))
+				}
+				return "", fmt.Errorf("%s; could not measure lock ownership: flock probe reports held but %s has no matching FLOCK row", base, procLocksPath)
 			}
-			otherPIDs := make([]int, 0, len(blockerPIDs))
-			for _, holderPID := range blockerPIDs {
+			otherPIDs := make([]int, 0, len(holders.pids))
+			for _, holderPID := range holders.pids {
 				if holderPID != pid {
 					otherPIDs = append(otherPIDs, holderPID)
 				}
 			}
-			return fmt.Errorf("%s; other holder pid(s): %v", base, otherPIDs)
+			return "", fmt.Errorf("%s; other holder pid(s): %v, read from %s", base, otherPIDs, holders.source(procLocksPath))
 		}
 		time.Sleep(pollInterval)
 	}
@@ -186,21 +224,45 @@ func waitManagedDoltSIGKILLLockGateWithProcLocks(pid int, dataDir string, alive 
 // managedDoltSIGKILLLockBlocker returns the first held lock under dataDir
 // that does not resolve to pid alone, along with its measured holders and any
 // measurement failure. An empty path means every held lock (if any) is held
-// solely by pid, so SIGKILL is safe.
+// solely by pid, so SIGKILL is safe; the holders are then the last reading.
+//
+// Holders read from the open files are confirmed only for the process that was
+// sent SIGTERM: the reading rests on that process having kept the lock file
+// open for the whole grace, which says nothing about a successor of its PID.
 //
 //nolint:staticcheck // SA4023 on non-Linux builds only: there the holder lookup always fails closed (dolt_data_dir_lock_other.go).
-func managedDoltSIGKILLLockBlocker(dataDir string, pid int, procLocksPath string) (string, []int, error) {
+func managedDoltSIGKILLLockBlocker(dataDir string, pid int, startTicks uint64, procLocksPath string) (string, managedDoltLockHolders, error) {
+	var holders managedDoltLockHolders
 	for _, held := range managedDoltDataDirHeldLocks(dataDir) {
-		holderPIDs, err := managedDoltLockHolderPIDs(held, procLocksPath)
+		var err error
+		holders, err = managedDoltLockHolderPIDs(held, procLocksPath)
 		if err != nil {
-			return held, nil, err
+			return held, managedDoltLockHolders{}, err
 		}
-		if len(holderPIDs) == 1 && holderPIDs[0] == pid {
-			continue
+		if len(holders.pids) != 1 || holders.pids[0] != pid {
+			return held, holders, nil
 		}
-		return held, holderPIDs, nil
+		if holders.fromOpenFiles && (startTicks == 0 || readProcStartTimeTicks(pid) != startTicks) {
+			return held, holders, fmt.Errorf("pid %d is not known to be the process that was sent SIGTERM, and its lock was read from %s", pid, holders.source(procLocksPath))
+		}
 	}
-	return "", nil, nil
+	return "", holders, nil
+}
+
+// appendManagedDoltLog adds a line of gc's own to the managed server's log, the
+// file every managed-dolt failure points the operator to. The provider script
+// drops what the gc helper prints when an operation succeeds, so the log is
+// where a forced stop can still be read afterwards.
+func appendManagedDoltLog(logFile, message string) {
+	line := time.Now().UTC().Format(time.RFC3339) + " gc: " + message + "\n"
+	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err == nil {
+		_, err = f.WriteString(line)
+		err = errors.Join(err, f.Close())
+	}
+	if err != nil {
+		log.Printf("%s (not in the managed dolt log: %v)", message, err)
+	}
 }
 
 // resolveManagedDoltLockReleaseTimeout returns the configured wait window for

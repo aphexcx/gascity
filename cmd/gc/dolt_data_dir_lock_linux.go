@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,10 +13,6 @@ import (
 	"strings"
 	"syscall"
 )
-
-// managedDoltProcRoot is the procfs mount whose per-PID descriptor
-// directories confirm lock ownership. Injectable only for tests.
-const managedDoltProcRoot = "/proc"
 
 type managedDoltProcLock struct {
 	pid                 int
@@ -55,8 +52,9 @@ func parseManagedDoltProcFlock(line string) (managedDoltProcLock, bool, error) {
 
 // managedDoltLockHolderPIDs returns the PIDs holding an flock on lockPath.
 // It reads procLocksPath for FLOCK rows, and confirms each candidate against
-// the descriptors under procRoot.
-func managedDoltLockHolderPIDs(lockPath, procLocksPath string) ([]int, error) {
+// the descriptors under procRoot. A kernel without a lock table is read from
+// the descriptors alone.
+func managedDoltLockHolderPIDs(lockPath, procLocksPath string) (managedDoltLockHolders, error) {
 	return managedDoltLockHolderPIDsWithProcRoot(lockPath, procLocksPath, managedDoltProcRoot)
 }
 
@@ -74,18 +72,21 @@ func managedDoltLockHolderPIDs(lockPath, procLocksPath string) ([]int, error) {
 // gate see a foreign holder and refuse, which is the fail-closed direction.
 // Under-inclusion is impossible, since an flock holder necessarily has the
 // file open.
-func managedDoltLockHolderPIDsWithProcRoot(lockPath, procLocksPath, procRoot string) ([]int, error) {
+func managedDoltLockHolderPIDsWithProcRoot(lockPath, procLocksPath, procRoot string) (managedDoltLockHolders, error) {
 	info, err := os.Stat(lockPath)
 	if err != nil {
-		return nil, fmt.Errorf("stat lock file %s: %w", lockPath, err)
+		return managedDoltLockHolders{}, fmt.Errorf("stat lock file %s: %w", lockPath, err)
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return nil, fmt.Errorf("stat lock file %s: unsupported file metadata %T", lockPath, info.Sys())
+		return managedDoltLockHolders{}, fmt.Errorf("stat lock file %s: unsupported file metadata %T", lockPath, info.Sys())
 	}
 	f, err := os.Open(procLocksPath) //nolint:gosec // fixed procfs path in production; injectable only for tests
+	if errors.Is(err, os.ErrNotExist) {
+		return managedDoltLockOpeners(info, procRoot)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", procLocksPath, err)
+		return managedDoltLockHolders{}, fmt.Errorf("read %s: %w", procLocksPath, err)
 	}
 	defer f.Close() //nolint:errcheck
 
@@ -95,7 +96,7 @@ func managedDoltLockHolderPIDsWithProcRoot(lockPath, procLocksPath, procRoot str
 	for scanner.Scan() {
 		lock, flock, err := parseManagedDoltProcFlock(scanner.Text())
 		if err != nil {
-			return nil, fmt.Errorf("parse %s FLOCK row %q: %w", procLocksPath, scanner.Text(), err)
+			return managedDoltLockHolders{}, fmt.Errorf("parse %s FLOCK row %q: %w", procLocksPath, scanner.Text(), err)
 		}
 		if !flock {
 			continue
@@ -108,14 +109,14 @@ func managedDoltLockHolderPIDsWithProcRoot(lockPath, procLocksPath, procRoot str
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read %s: %w", procLocksPath, err)
+		return managedDoltLockHolders{}, fmt.Errorf("read %s: %w", procLocksPath, err)
 	}
 	pids := make([]int, 0, len(holders))
 	for pid := range holders {
 		pids = append(pids, pid)
 	}
 	sort.Ints(pids)
-	return pids, nil
+	return managedDoltLockHolders{pids: pids}, nil
 }
 
 // managedDoltPIDHoldsFile reports whether pid has want open as one of its
@@ -137,4 +138,81 @@ func managedDoltPIDHoldsFile(pid int, procRoot string, want os.FileInfo) bool {
 		}
 	}
 	return false
+}
+
+// managedDoltLockOpeners reads the holders of an exclusive flock on want from
+// the open files alone, for a kernel without a lock table (gVisor). Whoever
+// holds a flock has the file open, and a Dolt that does not get the lock closes
+// the file again within a fraction of a second, so a server that still has it
+// open after its SIGTERM grace is the holder.
+//
+// Every process seen with the file open counts as a holder, and so does a live
+// process of this user whose descriptors cannot all be read. Another user's
+// unreadable process is only counted in unreadOthers: an ordinary user can
+// never read root's, so counting those as holders would refuse for good
+// wherever root runs anything, init included. Should one of them hold the lock
+// after all, the server it is taken from is not writing the journal, and no new
+// server starts before the lock is free.
+func managedDoltLockOpeners(want os.FileInfo, procRoot string) (managedDoltLockHolders, error) {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return managedDoltLockHolders{}, fmt.Errorf("list processes: %w", err)
+	}
+	holders := managedDoltLockHolders{fromOpenFiles: true}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		open, err := managedDoltPIDHasFileOpen(pid, procRoot, want)
+		switch {
+		case open:
+			holders.pids = append(holders.pids, pid)
+		case err == nil:
+		case !pidAlive(pid):
+			// Ended since the listing, or a zombie: its files are closed.
+		case managedDoltPIDOfOtherUser(pid, procRoot):
+			holders.unreadOthers++
+		default:
+			holders.pids = append(holders.pids, pid)
+		}
+	}
+	sort.Ints(holders.pids)
+	return holders, nil
+}
+
+// managedDoltPIDHasFileOpen reports whether pid has want open as one of its
+// descriptors under procRoot. An error means they could not all be read, so
+// that false is a doubt and not an answer. A descriptor closed since the
+// listing is no error.
+func managedDoltPIDHasFileOpen(pid int, procRoot string, want os.FileInfo) (bool, error) {
+	fdDir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		return false, err
+	}
+	var unread error
+	for _, entry := range entries {
+		got, err := os.Stat(filepath.Join(fdDir, entry.Name()))
+		switch {
+		case err == nil:
+			if os.SameFile(got, want) {
+				return true, nil
+			}
+		case !errors.Is(err, os.ErrNotExist):
+			unread = err
+		}
+	}
+	return false, unread
+}
+
+// managedDoltPIDOfOtherUser reports whether pid runs as another user than this
+// process. An owner that cannot be read is not known to be another user.
+func managedDoltPIDOfOtherUser(pid int, procRoot string) bool {
+	info, err := os.Stat(filepath.Join(procRoot, strconv.Itoa(pid)))
+	if err != nil {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(stat.Uid) != os.Geteuid()
 }
