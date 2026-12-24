@@ -57,14 +57,21 @@ func confirmRestartRuntimeReleased(ctx context.Context, sp runtime.Provider, nam
 
 // runtimeNameReleased returns nil when a listing proves name absent. A
 // server-absent answer is accepted because the caller holds a successful stop:
-// stopping the only session on a tmux server takes the server down with it.
+// stopping the only session on a tmux server takes the server down with it. Each
+// backend is read on its own, since a composite provider's merged error no
+// longer says which failures were absent servers.
 func runtimeNameReleased(sp runtime.Provider, name string) error {
-	listed, err := sp.ListRunning(name)
-	if slices.ContainsFunc(listed, func(held string) bool { return strings.TrimSpace(held) == name }) {
-		return fmt.Errorf("%w: %q", errRuntimeNameHeld, name)
+	var unproven []error
+	for _, backend := range runtime.ListBackendSessions("runtime", sp, name) {
+		if slices.ContainsFunc(backend.Names, func(held string) bool { return strings.TrimSpace(held) == name }) {
+			return fmt.Errorf("%w: %q", errRuntimeNameHeld, name)
+		}
+		if backend.Err != nil && !runtime.IsRuntimeServerAbsent(backend.Err) {
+			unproven = append(unproven, fmt.Errorf("%s backend: %w", backend.Label, backend.Err))
+		}
 	}
-	if err != nil && !runtime.IsRuntimeServerAbsent(err) {
-		return fmt.Errorf("listing runtime %q: %w", name, err)
+	if len(unproven) > 0 {
+		return fmt.Errorf("listing runtime %q: %w", name, errors.Join(unproven...))
 	}
 	return nil
 }

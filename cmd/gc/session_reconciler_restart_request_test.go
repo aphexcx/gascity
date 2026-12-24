@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -1225,5 +1226,26 @@ func TestReconcileSessionBeads_RestartRequestStoresResetMarkerOnce(t *testing.T)
 				t.Errorf("one restart wrote %s as %q, want %q (%d writes in all)", sessionpkg.ResetCommittedAtKey, got, want, total)
 			}
 		})
+	}
+}
+
+// TestReconcileSessionBeads_RestartRequestOfOnlySessionBehindAutoProvider:
+// stopping the only session on a tmux server takes the server down. Behind the
+// auto provider too, that session starts again in the pass that stopped it.
+func TestReconcileSessionBeads_RestartRequestOfOnlySessionBehindAutoProvider(t *testing.T) {
+	env, session, sessionName := newHandoffScenario(t, true, nil)
+	tmux := listingProvider{Fake: env.sp, list: func(prefix string) ([]string, error) {
+		names, err := env.sp.ListRunning(prefix)
+		if err == nil && len(names) == 0 {
+			err = &runtime.PartialListError{Err: errors.New("no tmux server running"), ServerAbsent: true}
+		}
+		return names, err
+	}}
+	env.provider = sessionauto.New(tmux, runtime.NewFake())
+
+	env.reconcileHandoff(session)
+
+	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
+		t.Fatalf("calls for %q = %v, want a Stop followed by a Start in one pass; stderr: %s", sessionName, methods, env.stderr.String())
 	}
 }
