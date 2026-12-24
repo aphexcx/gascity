@@ -1774,6 +1774,13 @@ export const zSessionDemandClaimDivergencePayload = z.object({
     trigger_status_at_drain: z.string().optional()
 });
 
+export const zSessionDialogUnansweredPayload = z.object({
+    reason: z.string(),
+    session_id: z.string().optional(),
+    session_name: z.string(),
+    template: z.string().optional()
+});
+
 export const zSessionDrainAckedWithAssignedWorkPayload = z.object({
     bead_id: z.string(),
     bead_status: z.string().optional(),
@@ -3511,6 +3518,7 @@ export const zEventPayload = z.union([
     zRotatedPayload,
     zSessionCreateSucceededPayload,
     zSessionDemandClaimDivergencePayload,
+    zSessionDialogUnansweredPayload,
     zSessionDrainAckedWithAssignedWorkPayload,
     zSessionLifecyclePayload,
     zSessionMessageSucceededPayload,
@@ -5012,6 +5020,24 @@ export const zTypedEventStreamEnvelopeSessionDemandClaimDivergence = z.object({
 });
 
 /**
+ * TypedEventStreamEnvelope session.dialog_unanswered
+ */
+export const zTypedEventStreamEnvelopeSessionDialogUnanswered = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zSessionDialogUnansweredPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('session.dialog_unanswered'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedEventStreamEnvelope session.drain_acked_with_assigned_work
  */
 export const zTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork = z.object({
@@ -5633,6 +5659,7 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeSessionColdStartTimeout.extend({ type: z.literal('session.cold_start_timeout') }),
     zTypedEventStreamEnvelopeSessionCrashed.extend({ type: z.literal('session.crashed') }),
     zTypedEventStreamEnvelopeSessionDemandClaimDivergence.extend({ type: z.literal('session.demand_claim_divergence') }),
+    zTypedEventStreamEnvelopeSessionDialogUnanswered.extend({ type: z.literal('session.dialog_unanswered') }),
     zTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.extend({ type: z.literal('session.drain_acked_with_assigned_work') }),
     zTypedEventStreamEnvelopeSessionDrainFenceUnavailable.extend({ type: z.literal('session.drain_fence_unavailable') }),
     zTypedEventStreamEnvelopeSessionDrainStopEscalated.extend({ type: z.literal('session.drain_stop_escalated') }),
@@ -7138,6 +7165,25 @@ export const zTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence = z.obj
 });
 
 /**
+ * TypedTaggedEventStreamEnvelope session.dialog_unanswered
+ */
+export const zTypedTaggedEventStreamEnvelopeSessionDialogUnanswered = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zSessionDialogUnansweredPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('session.dialog_unanswered'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedTaggedEventStreamEnvelope session.drain_acked_with_assigned_work
  */
 export const zTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork = z.object({
@@ -7789,6 +7835,7 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeSessionColdStartTimeout.extend({ type: z.literal('session.cold_start_timeout') }),
     zTypedTaggedEventStreamEnvelopeSessionCrashed.extend({ type: z.literal('session.crashed') }),
     zTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence.extend({ type: z.literal('session.demand_claim_divergence') }),
+    zTypedTaggedEventStreamEnvelopeSessionDialogUnanswered.extend({ type: z.literal('session.dialog_unanswered') }),
     zTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.extend({ type: z.literal('session.drain_acked_with_assigned_work') }),
     zTypedTaggedEventStreamEnvelopeSessionDrainFenceUnavailable.extend({ type: z.literal('session.drain_fence_unavailable') }),
     zTypedTaggedEventStreamEnvelopeSessionDrainStopEscalated.extend({ type: z.literal('session.drain_stop_escalated') }),

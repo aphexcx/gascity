@@ -1,0 +1,13 @@
+# report-unanswered-dialog tells the escalation recipient about a session whose
+# messages are refused at a dialog gc could not answer: once per standing, and
+# again after hours of refusals. gc types nothing into such a dialog, so the
+# messages wait until someone looks at the session. See
+# assets/scripts/report-unanswered-dialog.sh.
+#
+# Reporting is mechanical: read the event, look up the session's ticket, send
+# one mail. No LLM judgment needed, so the controller runs it via exec.
+[order]
+description = "Mail the escalation recipient about a session that stands at a dialog gc could not answer"
+trigger = "event"
+on = "session.dialog_unanswered"
+exec = "$PACK_DIR/assets/scripts/report-unanswered-dialog.sh"

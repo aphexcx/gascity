@@ -3860,6 +3860,14 @@ type SessionDemandClaimDivergencePayload struct {
 	TriggerStatusAtDrain *string `json:"trigger_status_at_drain,omitempty"`
 }
 
+// SessionDialogUnansweredPayload defines model for SessionDialogUnansweredPayload.
+type SessionDialogUnansweredPayload struct {
+	Reason      string  `json:"reason"`
+	SessionId   *string `json:"session_id,omitempty"`
+	SessionName string  `json:"session_name"`
+	Template    *string `json:"template,omitempty"`
+}
+
 // SessionDrainAckedWithAssignedWorkPayload defines model for SessionDrainAckedWithAssignedWorkPayload.
 type SessionDrainAckedWithAssignedWorkPayload struct {
 	// BeadId ID of the work bead still holding this session as its assignee.
@@ -6865,6 +6873,22 @@ type TypedEventStreamEnvelopeSessionDemandClaimDivergence struct {
 	Workflow         *WorkflowEventProjection            `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeSessionDialogUnanswered defines model for TypedEventStreamEnvelopeSessionDialogUnanswered.
+type TypedEventStreamEnvelopeSessionDialogUnanswered struct {
+	Actor            string                         `json:"actor"`
+	DependsOnStepIds *[]string                      `json:"depends_on_step_ids,omitempty"`
+	Message          *string                        `json:"message,omitempty"`
+	Payload          SessionDialogUnansweredPayload `json:"payload"`
+	RunId            *string                        `json:"run_id,omitempty"`
+	Seq              int64                          `json:"seq"`
+	SessionId        *string                        `json:"session_id,omitempty"`
+	StepId           *string                        `json:"step_id,omitempty"`
+	Subject          *string                        `json:"subject,omitempty"`
+	Ts               time.Time                      `json:"ts"`
+	Type             string                         `json:"type"`
+	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork defines model for TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.
 type TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork struct {
 	Actor            string                                   `json:"actor"`
@@ -8657,6 +8681,23 @@ type TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence struct {
 	Ts               time.Time                           `json:"ts"`
 	Type             string                              `json:"type"`
 	Workflow         *WorkflowEventProjection            `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeSessionDialogUnanswered defines model for TypedTaggedEventStreamEnvelopeSessionDialogUnanswered.
+type TypedTaggedEventStreamEnvelopeSessionDialogUnanswered struct {
+	Actor            string                         `json:"actor"`
+	City             string                         `json:"city"`
+	DependsOnStepIds *[]string                      `json:"depends_on_step_ids,omitempty"`
+	Message          *string                        `json:"message,omitempty"`
+	Payload          SessionDialogUnansweredPayload `json:"payload"`
+	RunId            *string                        `json:"run_id,omitempty"`
+	Seq              int64                          `json:"seq"`
+	SessionId        *string                        `json:"session_id,omitempty"`
+	StepId           *string                        `json:"step_id,omitempty"`
+	Subject          *string                        `json:"subject,omitempty"`
+	Ts               time.Time                      `json:"ts"`
+	Type             string                         `json:"type"`
+	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
 }
 
 // TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork defines model for TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.
@@ -11850,6 +11891,32 @@ func (t *EventPayload) FromSessionDemandClaimDivergencePayload(v SessionDemandCl
 
 // MergeSessionDemandClaimDivergencePayload performs a merge with any union data inside the EventPayload, using the provided SessionDemandClaimDivergencePayload
 func (t *EventPayload) MergeSessionDemandClaimDivergencePayload(v SessionDemandClaimDivergencePayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsSessionDialogUnansweredPayload returns the union data inside the EventPayload as a SessionDialogUnansweredPayload
+func (t EventPayload) AsSessionDialogUnansweredPayload() (SessionDialogUnansweredPayload, error) {
+	var body SessionDialogUnansweredPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromSessionDialogUnansweredPayload overwrites any union data inside the EventPayload as the provided SessionDialogUnansweredPayload
+func (t *EventPayload) FromSessionDialogUnansweredPayload(v SessionDialogUnansweredPayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeSessionDialogUnansweredPayload performs a merge with any union data inside the EventPayload, using the provided SessionDialogUnansweredPayload
+func (t *EventPayload) MergeSessionDialogUnansweredPayload(v SessionDialogUnansweredPayload) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -16235,6 +16302,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeSessionDemandCla
 	return err
 }
 
+// AsTypedEventStreamEnvelopeSessionDialogUnanswered returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeSessionDialogUnanswered
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeSessionDialogUnanswered() (TypedEventStreamEnvelopeSessionDialogUnanswered, error) {
+	var body TypedEventStreamEnvelopeSessionDialogUnanswered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeSessionDialogUnanswered overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeSessionDialogUnanswered
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeSessionDialogUnanswered(v TypedEventStreamEnvelopeSessionDialogUnanswered) error {
+	v.Type = "session.dialog_unanswered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeSessionDialogUnanswered performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeSessionDialogUnanswered
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeSessionDialogUnanswered(v TypedEventStreamEnvelopeSessionDialogUnanswered) error {
+	v.Type = "session.dialog_unanswered"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork() (TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork, error) {
 	var body TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork
@@ -17271,6 +17366,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeSessionCrashed()
 	case "session.demand_claim_divergence":
 		return t.AsTypedEventStreamEnvelopeSessionDemandClaimDivergence()
+	case "session.dialog_unanswered":
+		return t.AsTypedEventStreamEnvelopeSessionDialogUnanswered()
 	case "session.drain_acked_with_assigned_work":
 		return t.AsTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork()
 	case "session.drain_fence_unavailable":
@@ -19474,6 +19571,34 @@ func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeSess
 	return err
 }
 
+// AsTypedTaggedEventStreamEnvelopeSessionDialogUnanswered returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeSessionDialogUnanswered
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeSessionDialogUnanswered() (TypedTaggedEventStreamEnvelopeSessionDialogUnanswered, error) {
+	var body TypedTaggedEventStreamEnvelopeSessionDialogUnanswered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeSessionDialogUnanswered overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeSessionDialogUnanswered
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeSessionDialogUnanswered(v TypedTaggedEventStreamEnvelopeSessionDialogUnanswered) error {
+	v.Type = "session.dialog_unanswered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeSessionDialogUnanswered performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeSessionDialogUnanswered
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeSessionDialogUnanswered(v TypedTaggedEventStreamEnvelopeSessionDialogUnanswered) error {
+	v.Type = "session.dialog_unanswered"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork
 func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork() (TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork, error) {
 	var body TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork
@@ -20510,6 +20635,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeSessionCrashed()
 	case "session.demand_claim_divergence":
 		return t.AsTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence()
+	case "session.dialog_unanswered":
+		return t.AsTypedTaggedEventStreamEnvelopeSessionDialogUnanswered()
 	case "session.drain_acked_with_assigned_work":
 		return t.AsTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork()
 	case "session.drain_fence_unavailable":

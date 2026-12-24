@@ -20,6 +20,7 @@ go_library(
         "assets/scripts/prune-branches.sh",
         "assets/scripts/reaper.sh",
         "assets/scripts/renudge-stale-human-gates.sh",
+        "assets/scripts/report-unanswered-dialog.sh",
         "assets/scripts/spawn-storm-detect.sh",
         "doctor/check-binaries/doctor.toml",
         "doctor/check-binaries/run.sh",
@@ -43,6 +44,7 @@ go_library(
         "orders/prune-branches.toml",
         "orders/reaper.toml",
         "orders/renudge-stale-human-gates.toml",
+        "orders/report-unanswered-dialog.toml",
         "orders/spawn-storm-detect.toml",
         "overlay/per-provider/antigravity/.agents/hooks.json",
         "overlay/per-provider/codex/.codex/hooks.json",
@@ -82,6 +84,7 @@ go_test(
         "pack_formulas_test.go",
         "pack_orders_test.go",
         "testenv_import_test.go",
+        "unanswered_dialog_script_test.go",
     ],
     data = glob(
         ["**"],
@@ -91,6 +94,7 @@ go_test(
     ],
     embed = [":core"],
     deps = [
+        "//internal/events",
         "//internal/orders",
         "//internal/testenv",
         "@com_github_burntsushi_toml//:toml",
