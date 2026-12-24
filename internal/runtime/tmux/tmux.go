@@ -3080,6 +3080,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// receiptRecorded says this delivery left its retry receipt, the retained
 	// mark its owner's next delivery reads against the paste's mark.
 	receiptRecorded := false
+	// ownSubmitKeySent says a submit key of this delivery went out to its own
+	// paste. A look that let a submit through does not say so: the send after
+	// it can fail.
+	ownSubmitKeySent := false
 	// unresolvedBehindLook says a look refused a re-send of this delivery and
 	// it could hold no retry receipt: it ended unresolved with the refusing
 	// screen still up (see lookRefused).
@@ -3135,7 +3139,14 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// A delivery that ended unresolved behind a refused look has the
 		// refusing screen still up, and that read would not be of the line
 		// either. Its marks stay as they are too.
-		awaitsReceipt := receiptRecorded && delivery.Submit == runtime.NudgeSubmitUnconfirmed
+		//
+		// The marks of a retry owner's paste also stay when its Enter went out
+		// and is not known to have been taken, with a receipt or without. An
+		// empty line here is that Enter taken late, and the next delivery
+		// settles it from those marks (recordLateNudgeSubmit).
+		unsettled := delivery.Submit == runtime.NudgeSubmitUnconfirmed || delivery.Submit == runtime.NudgeSubmitNotSubmitted
+		awaitsReceipt := (receiptRecorded && delivery.Submit == runtime.NudgeSubmitUnconfirmed) ||
+			(waitForRender && deliveryID != "" && ownSubmitKeySent && unsettled)
 		if canClear && verifySubmit && !submitted && !awaitsReceipt && !unresolvedBehindLook && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
 			content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 			if err == nil {
@@ -3304,7 +3315,15 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				if err != nil {
 					return runtime.NudgeDelivery{}, fmt.Errorf("checking for a reset during nudge retry: %w", err)
 				}
-				if strings.TrimSpace(stored) != resetNudgePayload(runtime.NudgePayloadDigest(message), deliveryID) {
+				if stored = strings.TrimSpace(stored); stored != resetNudgePayload(runtime.NudgePayloadDigest(message), deliveryID) {
+					late, err := t.confirmLateSubmit(session, target, strings.TrimPrefix(stored, "pending:"), read, prompt.check)
+					if err == nil && !late {
+						// The next retry reads the receipt against the new marks.
+						err = fmt.Errorf("%w: draft ownership changed while reading a late submit", ErrNudgeDraftDeferred)
+					}
+					if err != nil {
+						return runtime.NudgeDelivery{}, err
+					}
 					return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitUnverified}, nil
 				}
 			}
@@ -3312,22 +3331,21 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				if held, err := t.holdForUnseenNudgePaste(target, time.Now()); err != nil {
 					return runtime.NudgeDelivery{Held: held}, err
 				}
-			}
-			// A paste that was seen here and is gone was submitted late. Its
-			// owner's receipt must exist before these marks are cleared.
-			lateOwner, err := t.recordLateNudgeSubmit(session, target, read)
-			if err != nil {
-				return runtime.NudgeDelivery{}, err
+				// A paste that got its Enter here and is gone was submitted late.
+				// Its owner's receipt must exist before these marks are cleared.
+				owner, err := t.recordLateNudgeSubmit(session, target, read, prompt.check)
+				if err != nil {
+					return runtime.NudgeDelivery{}, err
+				}
+				if owner != "" && owner == deliveryID {
+					return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitUnverified}, nil
+				}
 			}
 			if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftPayloadOption, ""); err != nil {
 				return runtime.NudgeDelivery{}, fmt.Errorf("%w: clearing empty draft provenance for %q: %w", ErrNudgeDraftDeferred, target, err)
 			}
 			if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeHeldOption, ""); err != nil {
 				return runtime.NudgeDelivery{}, fmt.Errorf("clearing resolved composer hold: %w", err)
-			}
-			if lateOwner != "" && lateOwner == deliveryID {
-				// This retry is that owner: its one paste already ran.
-				return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitConfirmed}, nil
 			}
 		}
 		paneLines := strings.Split(runtime.RenderPeek(content).Output, "\n")
@@ -3495,10 +3513,6 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// without a table entry has. Adding a multi-key entry for a family that is
 	// not submit-verify eligible would need that gap closed first.
 	requireDetached := resumeDraft
-	// ownSubmitKeySent says a submit key of this delivery went out to its own
-	// paste. A look that let a submit through does not say so: the send after
-	// it can fail.
-	ownSubmitKeySent := false
 	// Every submit key is preceded by a look for a permission prompt: Enter on
 	// one picks its highlighted option. The order inside a submit is fixed:
 	// first the reads that can block (the paste's retry owner, and through it

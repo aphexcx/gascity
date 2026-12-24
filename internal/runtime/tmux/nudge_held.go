@@ -70,42 +70,83 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 	return nil, nil
 }
 
-// lateSubmitConfirmDelay separates the two composer reads that must both be
-// empty before a seen paste is recorded as submitted. One capture can land
-// inside a redraw; a receipt is permanent.
+// lateSubmitConfirmDelay separates the two reads of an input line that must
+// both find it empty before the line counts as a seen paste's submit. One
+// capture can land inside a redraw, and a delivery that is told its message was
+// delivered never comes back for a paste that is still there.
 const lateSubmitConfirmDelay = 250 * time.Millisecond
 
-// recordLateNudgeSubmit reads an empty composer against the marks of the last
-// paste. When that paste was seen in the composer of the process still running
-// in the pane, belongs to a retry owner, and no client has attached since, the
-// empty composer means its Enter took effect after the owner stopped looking.
-// The owner's receipt is written before any caller clears those marks, so the
-// owner's retry reports the submit and pastes nothing, whichever delivery reads
-// the composer first. It returns the owner whose receipt it wrote, or "" when
-// the marks prove no such submit. A mark or composer that cannot be read is an
-// error: the caller must neither clear the marks nor paste.
-func (t *Tmux) recordLateNudgeSubmit(session, target string, read func(string) composerReading) (string, error) {
+// confirmLateSubmit settles an input line that was read empty although a paste
+// of this digest was seen in it. It reads the line a second time, under the
+// paste's mark and with no client attached. True means that the line is still
+// empty and that nobody else is known to have emptied it, so an Enter that was
+// sent took effect after its delivery stopped looking. False means that the
+// pane cannot show this: the mark changed, a client is attached, or the hook
+// that voids the mark at an attachment is not first. A line that shows input
+// again, or cannot be read, settles nothing and is an error: the caller leaves
+// the marks as they are and pastes nothing.
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892), taken immediately before the second read: a prompt is drawn in place
+// of the input line. Its refusal is returned as it is.
+func (t *Tmux) confirmLateSubmit(session, target, digest string, read func(string) composerReading, look func() error) (bool, error) {
+	if len(digest) != len(runtime.NudgePayloadDigest("")) {
+		return false, nil // a voided, reset or attached mark
+	}
+	if _, err := t.nudgeDraftOwnershipHook(session, target, false); errors.Is(err, errNudgeDraftHookNotFirst) {
+		log.Printf("nudge: an empty input line cannot be read as a submit target=%q: %v", target, err)
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("%w: checking seen paste ownership: %w", ErrNudgeDraftDeferred, err)
+	}
+	time.Sleep(lateSubmitConfirmDelay)
+	if look != nil {
+		if err := look(); err != nil {
+			return false, err
+		}
+	}
+	lines, err := t.captureOwnedNudgeDraftInput(target, digest, true)
+	if errors.Is(err, ErrNudgeDraftDeferred) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%w: confirming empty composer: %w", ErrNudgeDraftDeferred, err)
+	}
+	if again := read(strings.Join(lines, "\n")); !again.observed || again.draft != "" {
+		return false, fmt.Errorf("%w: composer changed while reading a late submit", ErrNudgeDraftDeferred)
+	}
+	return true, nil
+}
+
+// recordLateNudgeSubmit writes the completed receipt of a paste that got its
+// Enter and that a delivery finds gone from the input line, before that
+// delivery clears the paste's marks. The paste's retry owner is then told that
+// its message was delivered, whichever delivery reads the line first, and also
+// when the paste's own delivery left no retry receipt (gc died inside it, the
+// write failed, or paste recovery is off). It returns the owner whose receipt
+// it wrote, or "" when the marks prove no late submit (see confirmLateSubmit).
+// A mark that cannot be read is an error: the caller must neither clear the
+// marks nor paste.
+func (t *Tmux) recordLateNudgeSubmit(session, target string, read func(string) composerReading, look func() error) (string, error) {
 	mark := func(option, what string) (string, error) {
 		value, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), option)
 		if err != nil {
-			return "", fmt.Errorf("%w: reading seen paste %s: %w", ErrNudgeDraftDeferred, what, err)
+			return "", fmt.Errorf("%w: reading earlier paste %s: %w", ErrNudgeDraftDeferred, what, err)
 		}
 		return strings.TrimSpace(value), nil
 	}
-	// An attachment empties this mark, and a pending or attached stage is prefixed.
+	// An attachment empties this mark, a discard makes it a reset, and a
+	// pending or attached stage is prefixed.
 	digest, err := mark(nudgeDraftPayloadOption, "ownership")
 	if err != nil || len(digest) != len(runtime.NudgePayloadDigest("")) {
 		return "", err
 	}
-	shape, err := mark(nudgeDraftShapeOption, "shape")
-	if err != nil {
+	// Without an Enter the paste left the line some other way: nothing ran.
+	if submit, err := mark(nudgeDraftSubmitOption, "submit"); err != nil || submit != digest {
 		return "", err
 	}
-	if parts := strings.Split(shape, ":"); len(parts) != 5 || parts[0] != digest || parts[4] == "" {
-		return "", nil
-	}
-	// The receipt records a submit that happened. It is owed to a batch that
-	// has since lost members as well: its survivors ran in that submit.
+	// The receipt is owed to a batch that has since lost members as well: its
+	// survivors ran in that submit.
 	identity, err := mark(nudgeDraftIdentityOption, "retry owner")
 	if err != nil {
 		return "", err
@@ -114,36 +155,16 @@ func (t *Tmux) recordLateNudgeSubmit(session, target string, read func(string) c
 	if !owned || owner == "" {
 		return "", nil
 	}
-	program, err := mark(nudgeDraftProgramOption, "process")
-	if err != nil {
+	if late, err := t.confirmLateSubmit(session, target, digest, read, look); err != nil || !late {
 		return "", err
 	}
-	if pid, err := strconv.ParseUint(program, 10, 64); err != nil || pid == 0 {
-		return "", nil
-	}
-	if _, err := t.nudgeDraftOwnershipHook(session, target, false); errors.Is(err, errNudgeDraftHookNotFirst) {
-		log.Printf("nudge: seen paste cannot be read as submitted target=%q: %v", target, err)
-		return "", nil
-	} else if err != nil {
-		return "", fmt.Errorf("%w: checking seen paste ownership: %w", ErrNudgeDraftDeferred, err)
-	}
-	time.Sleep(lateSubmitConfirmDelay)
-	lines, err := t.captureOwnedNudgeDraftInput(target, digest, true)
-	if errors.Is(err, ErrNudgeDraftDeferred) {
-		return "", nil // a client attached or the mark changed: nothing is proven
-	}
-	if err != nil {
-		return "", fmt.Errorf("%w: confirming empty composer: %w", ErrNudgeDraftDeferred, err)
-	}
-	if again := read(strings.Join(lines, "\n")); !again.observed || again.draft != "" {
-		return "", fmt.Errorf("%w: composer changed while reading a late submit", ErrNudgeDraftDeferred)
-	}
-	// Write the receipt only beside the marks that were read, in the process
-	// that showed the paste, with no client attached.
+	// Write the receipt only beside the marks that were read, with no client
+	// attached, and never over an unresolved one (unresolvedNudgePayload).
+	receipt := recoveredNudgeOption(owner)
 	out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target),
-		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},#{pane_pid}},#{==:#{session_attached},0}}}}}",
-			nudgeDraftPayloadOption, digest, nudgeDraftShapeOption, shape, nudgeDraftIdentityOption, identity, nudgeDraftProgramOption),
-		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), recoveredNudgeOption(owner), digest}),
+		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{||:#{==:#{%s},},#{==:#{%s},pending:%s}},#{==:#{session_attached},0}}}}}",
+			nudgeDraftPayloadOption, digest, nudgeDraftSubmitOption, digest, nudgeDraftIdentityOption, identity, receipt, receipt, digest),
+		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), receipt, digest}),
 		"display-message -p draft-ownership-changed")
 	if err != nil {
 		return "", fmt.Errorf("%w: recording late submit: %w", ErrNudgeDraftDeferred, err)
@@ -151,7 +172,7 @@ func (t *Tmux) recordLateNudgeSubmit(session, target string, read func(string) c
 	if strings.TrimSpace(out) != "" {
 		return "", nil
 	}
-	log.Printf("nudge: paste seen in the composer has left it; recording its late submit target=%q digest=%s", target, digest)
+	log.Printf("nudge: an earlier paste has left the composer after its Enter; recording its late submit target=%q digest=%s", target, digest)
 	return owner, nil
 }
 

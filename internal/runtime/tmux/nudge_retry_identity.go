@@ -90,11 +90,18 @@ func ownedPasteSnapshotArgs(pane string) []string {
 //
 // A newer paste, attachment or completed recovery must win. The reset
 // value cannot authorize Enter, but tells an in-flight recheck to retry.
+//
+// A paste with a retry owner is retired without a retry receipt too: its marks
+// can prove a late submit on their own (recordLateNudgeSubmit).
 func (t *Tmux) retireDiscardedPaste(paste ownedPaste) error {
 	pane, digest, id := paste.pane, paste.digest, paste.id
 	retained, recovered := retainedNudgeOption(id), recoveredNudgeOption(id)
-	condition := fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{||:#{==:#{%s},},#{==:#{%s},pending:%s}}}}}",
-		nudgeDraftGenerationOption, paste.generation, nudgeDraftPayloadOption, digest, retained, paste.shape, recovered, recovered, digest)
+	receipt := fmt.Sprintf("#{==:#{%s},%s}", retained, paste.shape)
+	if id != "" {
+		receipt = fmt.Sprintf("#{||:%s,#{==:#{%s},}}", receipt, retained)
+	}
+	condition := fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:%s,#{||:#{==:#{%s},},#{==:#{%s},pending:%s}}}}}",
+		nudgeDraftGenerationOption, paste.generation, nudgeDraftPayloadOption, digest, receipt, recovered, recovered, digest)
 	set := func(option, value string) string {
 		return shellquote.Join([]string{"set-option", "-p", "-t", pane, option, value})
 	}
@@ -288,10 +295,18 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string, look func() erro
 		if err != nil {
 			return "", fmt.Errorf("observing pending recovery: %w", err)
 		}
-		reading := t.readPaneComposer(target, content, t.resolveIdlePromptPrefix(session), t.submitVerifyFamily(target) == "claude")
+		prefix, claude := t.resolveIdlePromptPrefix(session), t.submitVerifyFamily(target) == "claude"
+		read := func(content string) composerReading { return t.readPaneComposer(target, content, prefix, claude) }
+		reading := read(content)
 		draft, observed := reading.draft, reading.observed
 		if !observed {
 			return "", fmt.Errorf("%w: pending recovery composer is unreadable", ErrNudgeDraftDeferred)
+		}
+		late := false
+		if draft == "" {
+			if late, err = t.confirmLateSubmit(session, target, digest, read, look); err != nil {
+				return "", err
+			}
 		}
 		stored, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftPayloadOption)
 		if err != nil {
@@ -316,6 +331,11 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string, look func() erro
 			// Input still present without ownership proof is not evidence of
 			// acceptance. Preserve it and require terminal attention instead
 			// of acknowledging a reminder whose recovery never submitted.
+			return runtime.NudgeSubmitOwnershipLost, nil
+		}
+		if !late {
+			// The marker stands, but an attachment did not or may not have
+			// invalidated it. That is the same loss as an invalidated marker.
 			return runtime.NudgeSubmitOwnershipLost, nil
 		}
 		// An intact marker permits a late original Enter. An attachment or

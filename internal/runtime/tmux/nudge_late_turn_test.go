@@ -399,6 +399,7 @@ func TestNudgeLateTurnReadingDefersWhenUnsure(t *testing.T) {
 			{"the paste's mark cannot be read", reads(nudgeDraftPayloadOption), true, true},
 			{"the paste's rendering cannot be read", reads(nudgeDraftShapeOption), false, true},
 			{"the retry owner cannot be read", reads(nudgeDraftIdentityOption), false, true},
+			{"the mark of its Enter cannot be read", reads(nudgeDraftSubmitOption), false, true},
 			{"the attachment hook cannot be read", func(command string) bool { return strings.Contains(command, "show-hooks") }, true, true},
 			{"the input line cannot be read again", secondRead, true, true},
 			{"the completed receipt cannot be written", func(command string) bool {

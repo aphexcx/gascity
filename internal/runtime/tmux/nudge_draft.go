@@ -28,22 +28,12 @@ const nudgeDraftPayloadOption = "@gc-nudge-draft-payload"
 // payload and retry owner are unchanged. Cleanup compares it atomically.
 const nudgeDraftGenerationOption = "@gc-nudge-draft-generation"
 
-// nudgeDraftProgramOption witnesses that a pasted nudge's composer was left
-// alone: it holds the pane's process id at the paste, and a key gc sends for
-// another caller removes it (sendForeignKey). A program started again in the
-// same pane keeps the pane's options but not its composer, and an interrupt
-// can clear a composer without submitting it, so an empty composer proves a
-// submit only while this witness still names the pane's process.
-const nudgeDraftProgramOption = "@gc-nudge-draft-program"
-
-// sendForeignKey sends one key that is not a nudge's own submit. The same tmux
-// command first removes the witness above, so no reader can see the key's
-// effect on the composer beside an intact witness.
-func (t *Tmux) sendForeignKey(session, key string) error {
-	target := exactPaneTarget(session)
-	_, err := t.run("set-option", "-pqu", "-t", target, nudgeDraftProgramOption, ";", "send-keys", "-t", target, key)
-	return err
-}
+// nudgeDraftSubmitOption marks a paste whose submit key went out: it holds the
+// paste's digest. The tmux command that sends the key writes it, and staging a
+// fresh paste removes it. Without a retry receipt, an emptied input line is
+// read as a paste's submit only beside this mark (recordLateNudgeSubmit): a
+// paste that never got its Enter left the line some other way.
+const nudgeDraftSubmitOption = "@gc-nudge-draft-submit"
 
 // errNudgeDraftHookNotFirst reports an attachment hook that can no longer
 // invalidate provenance before a client's first key.
@@ -111,14 +101,8 @@ func (t *Tmux) stageNudgeDraftProvenance(pane, message string, deliveryID ...str
 	if len(deliveryID) > 0 {
 		id = deliveryID[0]
 	}
-	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftGenerationOption, rand.Text()); err != nil {
-		return err
-	}
-	program, err := t.run("display-message", "-p", "-t", exactPaneTarget(pane), "#{pane_pid}")
-	if err != nil {
-		return err
-	}
-	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftProgramOption, strings.TrimSpace(program)); err != nil {
+	if _, err := t.run("set-option", "-p", "-u", "-t", exactPaneTarget(pane), nudgeDraftSubmitOption, ";",
+		"set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftGenerationOption, rand.Text()); err != nil {
 		return err
 	}
 	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftIdentityOption,
@@ -133,7 +117,7 @@ func (t *Tmux) stageNudgeDraftProvenance(pane, message string, deliveryID ...str
 		return err
 	}
 	digest := runtime.NudgePayloadDigest(message)
-	_, err = t.run("if-shell", "-F", "-t", exactPaneTarget(pane), "#{==:#{session_attached},0}",
+	_, err := t.run("if-shell", "-F", "-t", exactPaneTarget(pane), "#{==:#{session_attached},0}",
 		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftPayloadOption, "pending:" + digest}),
 		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftPayloadOption, "attached:" + digest}))
 	return err
@@ -418,9 +402,17 @@ func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []s
 				return sent, err
 			}
 		}
-		out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target), condition,
+		args := []string{
+			"if-shell", "-F", "-t", exactPaneTarget(target), condition,
 			shellquote.Join([]string{"send-keys", "-t", exactPaneTarget(target), key}),
-			"display-message -p draft-ownership-changed")
+			"display-message -p draft-ownership-changed",
+		}
+		if i == len(keys)-1 {
+			// The last key submits. Its mark goes first in the same command
+			// list, so gc cannot die between the key and the mark.
+			args = append([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftSubmitOption, digest, ";"}, args...)
+		}
+		out, err := t.run(args...)
 		if err != nil {
 			return sent, err
 		}
