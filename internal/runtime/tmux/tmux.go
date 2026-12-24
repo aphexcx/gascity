@@ -388,7 +388,17 @@ func (realExecutor) executeCtx(ctx context.Context, args []string) (string, erro
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return commandOutput(args, stdout.String()), nil
+}
+
+// commandOutput is what a tmux command printed, trimmed. Rows that close with
+// ownerRowEnd keep their line ends: a loaded tmux can expand a whole row to
+// nothing, and trimming would drop the session the empty row stands for.
+func commandOutput(args []string, printed string) string {
+	if n := len(args); n > 1 && args[n-2] == "-F" && strings.HasSuffix(args[n-1], ownerRowEnd) {
+		return printed
+	}
+	return strings.TrimSpace(printed)
 }
 
 // tmuxClientEnv keeps session identity out of the client process environment.

@@ -76,16 +76,24 @@ func newFakeDrainOps() *fakeDrainOps {
 
 func TestProviderDrainOpsClearRestartRequestedUsesCityTmuxSocket(t *testing.T) {
 	const socket = "bright-lights"
+	cityPath := t.TempDir()
 	argsFile := filepath.Join(t.TempDir(), "args")
-	installFakeTmux(t, `printf '%s\n' "$@" > "$FAKE_TMUX_ARGS"`)
+	// The session is the city's own. The reads that establish it are answered
+	// and not recorded.
+	installFakeTmux(t, `case " $* " in
+*" display-message "*) printf 'worker:1:$1:%s:end\n' "$FAKE_TMUX_CITY" ;;
+*" show-environment "*) ;;
+*) printf '%s\n' "$@" > "$FAKE_TMUX_ARGS" ;;
+esac`)
 	t.Setenv("FAKE_TMUX_ARGS", argsFile)
+	t.Setenv("FAKE_TMUX_CITY", cityPath)
 
 	sp, err := newSessionProviderForCityByName(
 		nil,
 		"tmux",
 		config.SessionConfig{Socket: socket},
 		"city",
-		t.TempDir(),
+		cityPath,
 	)
 	if err != nil {
 		t.Fatalf("newSessionProviderForCityByName: %v", err)

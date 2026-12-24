@@ -167,6 +167,121 @@ func TestCityOwnerSettlesRowsCutShort(t *testing.T) {
 	}
 }
 
+// A loaded tmux can expand a whole row to nothing. The empty row still stands
+// for a session, wherever in the listing it is.
+func TestCityOwnerRowsLostWholeFailTheListing(t *testing.T) {
+	const own, theirs = "own:42:$1:/cities/own:end\n", "theirs:42:$2:/cities/other:end\n"
+	for _, printed := range []string{own + theirs, "\n", "\n" + theirs, own + "\n", own + "\n" + theirs} {
+		whole := printed == own+theirs
+		tm, fe := ownerFakeServer("/cities/none")
+		answer := fe.fn
+		fe.fn = func(args []string) (string, error) {
+			switch {
+			case slices.Contains(args, "list-sessions"):
+				return commandOutput(args, printed), nil
+			case slices.Contains(args, "list-panes"):
+				rows := strings.ReplaceAll(printed, ":42:", ":0:sleep::42:")
+				return commandOutput(args, strings.ReplaceAll(rows, ":", "\t")), nil
+			}
+			return answer(args)
+		}
+		names, err := tm.listOwnSessionNames()
+		if whole != (err == nil) || (whole && !slices.Equal(names, []string{"own"})) {
+			t.Errorf("listing %q named %v, %v; want own from a whole listing and an error from any other", printed, names, err)
+		}
+		state, err := (&tmuxFetcher{tm: tm}).FetchState(context.Background())
+		if whole != (err == nil) || (whole && (len(state.Sessions) != 1 || !state.Sessions["own"].Running)) {
+			t.Errorf("listing %q gave snapshot %v, %v; want own from a whole listing and an error from any other", printed, state.Sessions, err)
+		}
+	}
+
+	tm, fe := ownerFakeServer("/cities/none")
+	fe.fn = func(args []string) (string, error) { return commandOutput(args, ""), nil }
+	if names, err := tm.listOwnSessionNames(); err != nil || len(names) != 0 {
+		t.Errorf("a server without sessions listed %v, %v", names, err)
+	}
+	if state, err := (&tmuxFetcher{tm: tm}).FetchState(context.Background()); err != nil || len(state.Sessions) != 0 {
+		t.Errorf("a server without sessions gave snapshot %v, %v", state.Sessions, err)
+	}
+
+	// The executor itself hands the empty row on.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte("#!/bin/sh\necho\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	tm.exec = realExecutor{}
+	if names, err := tm.listOwnSessionNames(); err == nil {
+		t.Errorf("a tmux that printed one empty row listed %v, want an error", names)
+	}
+}
+
+// A loaded tmux can lose the name of the option it is asked for, and calls the
+// empty name invalid or ambiguous. A quiet read passes that off as an unmarked
+// server, which holds a city out of its own socket or lets it into another's.
+func TestCityOwnerServersMarkSurvivesALostName(t *testing.T) {
+	other := t.TempDir()
+	for _, tc := range []struct {
+		name, mark, sessions string
+		lost                 int
+		as                   string
+		want                 string
+	}{
+		{name: "its own server, a leftover on it", mark: "/cities/own", sessions: "theirs:42:$2:" + other + ":end", lost: 1, as: "invalid"},
+		{name: "its own server, the lost name called ambiguous", mark: "/cities/own", sessions: "theirs:42:$2:" + other + ":end", lost: 1, as: "ambiguous"},
+		{name: "another city's server, a leftover of its own on it", mark: other, sessions: "own:42:$1:/cities/own:end", lost: 1, as: "invalid", want: "in use by the city at " + other},
+		{name: "a name lost every time", mark: "/cities/own", sessions: "theirs:42:$2:" + other + ":end", lost: 1000, as: "invalid", want: "reading who uses tmux socket"},
+		{name: "no mark", sessions: "own:42:$1:/cities/own:end"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, fe := ownerFakeServer("/cities/none")
+			answer, mark := fe.fn, tc.mark
+			lostReads, lostSets := tc.lost, tc.lost
+			fe.fn = func(args []string) (string, error) {
+				reads, sets := slices.Contains(args, "show-options"), slices.Contains(args, "set-option")
+				quiet := slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "-") && strings.Contains(a, "q") })
+				lose := func(left *int) (string, error) {
+					*left--
+					if quiet {
+						return "", nil
+					}
+					return "", errors.New("tmux -u: " + tc.as + " option:")
+				}
+				switch {
+				case reads && lostReads > 0:
+					return lose(&lostReads)
+				case sets && lostSets > 0:
+					return lose(&lostSets)
+				case reads && mark == "" && !quiet:
+					return "", errors.New("tmux -u: invalid option: " + serverCityOption)
+				case reads:
+					return mark, nil
+				case sets:
+					mark = args[len(args)-1]
+					return "", nil
+				case slices.Contains(args, "list-sessions"):
+					return tc.sessions, nil
+				}
+				return answer(args)
+			}
+			err := tm.owner.checkServer(context.Background())
+			if tc.want == "" && err != nil {
+				t.Errorf("checkServer = %v, want nil", err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("checkServer = %v, want an error with %q", err, tc.want)
+			}
+			if tc.lost > 1 {
+				return
+			}
+			mark, lostReads = "", tc.lost
+			if err := tm.owner.markServer(context.Background(), true); err != nil || mark != "/cities/own" {
+				t.Errorf("markServer = %v and left mark %q, want /cities/own", err, mark)
+			}
+		})
+	}
+}
+
 // A read of a session the city has just been seen to own asks nothing more.
 func TestCityOwnerReadsCostNothingExtra(t *testing.T) {
 	tm, fe := ownerFakeServer("/cities/none")

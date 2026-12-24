@@ -44,8 +44,12 @@ const (
 
 	// ownerRowEnd closes a row. tmux stops expanding a format after a time
 	// limit and prints what it has, so on a loaded host a row can end anywhere;
-	// only one that reaches this marker is whole.
+	// only one that reaches this marker is whole. A listing's rows are read
+	// with their line ends (see commandOutput).
 	ownerRowEnd = "end"
+
+	// serverMarkTries bounds the tries at a mark whose name tmux lost.
+	serverMarkTries = 3
 )
 
 // cityOwner tells one city's sessions from everything else on a tmux server.
@@ -317,7 +321,7 @@ func (o *cityOwner) sessions(ctx context.Context) ([]ownedSession, error) {
 	}
 	var found []ownedSession
 	own := make(map[string]time.Time)
-	for _, line := range strings.Split(out, "\n") {
+	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
 		name, recorded, ok := strings.Cut(line, ":")
 		if !ok || name == "" {
 			return nil, fmt.Errorf("tmux list-sessions: row %q is cut short", line)
@@ -398,9 +402,33 @@ func noServer(err error) bool {
 	return errors.Is(err, ErrNoServer) || errors.Is(err, exec.ErrNotFound)
 }
 
+// serverCity reads the server's mark. A server without one reads as empty.
 func (o *cityOwner) serverCity(ctx context.Context) (string, error) {
-	out, err := o.tm.runCtx(ctx, "show-options", "-sqv", serverCityOption)
+	out, err := o.runMark(ctx, "show-options", "-sv", serverCityOption)
+	if err != nil && strings.HasSuffix(err.Error(), "invalid option: "+serverCityOption) {
+		return "", nil
+	}
 	return strings.TrimSpace(out), err
+}
+
+// runMark runs one tmux command on the server's mark. tmux expands the name of
+// an option as a format, so under load it can lose the name and look up an
+// empty one; the command is then run again. It must not be quiet: with -q tmux
+// answers for the lost name as if the server carried no mark.
+func (o *cityOwner) runMark(ctx context.Context, args ...string) (string, error) {
+	for try := 1; ; try++ {
+		out, err := o.tm.runCtx(ctx, args...)
+		if err == nil || try == serverMarkTries || !lostOptionName(err) {
+			return out, err
+		}
+	}
+}
+
+// lostOptionName reports that tmux looked up an empty option name. It calls
+// one invalid or ambiguous at random: the flag that decides is never set.
+func lostOptionName(err error) bool {
+	text := err.Error()
+	return strings.HasSuffix(text, "invalid option:") || strings.HasSuffix(text, "ambiguous option:")
 }
 
 // markServer records this city as the server's owner. The holder of the claim
@@ -427,7 +455,7 @@ func (o *cityOwner) markServer(ctx context.Context, claimed bool) error {
 			}
 		}
 	}
-	_, err = o.tm.runCtx(ctx, "set-option", "-s", serverCityOption, o.city)
+	_, err = o.runMark(ctx, "set-option", "-s", serverCityOption, o.city)
 	return err
 }
 

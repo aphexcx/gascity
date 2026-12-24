@@ -473,7 +473,7 @@ func (f *tmuxFetcher) FetchState(ctx context.Context) (runtimeStateSnapshot, err
 
 	var panePIDs []string
 	own := make(map[string]time.Time)
-	for _, line := range strings.Split(out, "\n") {
+	for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
 		recorded := ""
 		if f.tm.owner != nil {
 			if fields := strings.SplitN(line, "\t", 5); len(fields) == 5 {
