@@ -337,3 +337,128 @@ func TestReconcileDefersCloseWhenGetReturnsWrongID(t *testing.T) {
 		t.Fatalf("ReconcileCloseDeferrals = %d, want 1", stats.ReconcileCloseDeferrals)
 	}
 }
+
+// stopOnGetStore is a droppingListStore whose store goes away under a stop:
+// its first read by id orders the stop and then fails, as does every read by id
+// after it. With no stop to order it reads normally.
+type stopOnGetStore struct {
+	*droppingListStore
+	stop func()
+	gets int
+}
+
+func (s *stopOnGetStore) Get(id string) (Bead, error) {
+	s.gets++
+	if s.stop == nil {
+		return s.droppingListStore.Get(id)
+	}
+	s.stop()
+	return Bead{}, fmt.Errorf("getting bead %q: Dolt server unreachable", id)
+}
+
+// cacheStops are the ways a cache's owner tells it to stop. The control tells
+// it nothing.
+var cacheStops = []struct {
+	name    string
+	stopped bool
+	stop    func(cache *CachingStore, cancel context.CancelFunc) func()
+}{
+	{"the owner's context ends", true, func(_ *CachingStore, cancel context.CancelFunc) func() { return cancel }},
+	{"the reconciler is stopped", true, func(cache *CachingStore, _ context.CancelFunc) func() { return cache.StopReconciler }},
+	{"control: no stop", false, func(*CachingStore, context.CancelFunc) func() { return nil }},
+}
+
+// newStoppableCache primes a cache over one listed ticket and missing more,
+// all children of one parent, and then leaves the missing ones out of every
+// later list.
+func newStoppableCache(t *testing.T, missing int) (cache *CachingStore, backing *stopOnGetStore, parentID string, missingIDs []string, cancel context.CancelFunc, closed *[]string) {
+	t.Helper()
+	mem := NewMemStore()
+	create := func(b Bead) string {
+		created, err := mem.Create(b)
+		if err != nil {
+			t.Fatalf("Create %q: %v", b.Title, err)
+		}
+		return created.ID
+	}
+	parentID = create(Bead{Title: "parent"})
+	create(Bead{Title: "listed", ParentID: parentID})
+	drop := make(map[string]struct{}, missing)
+	for i := range missing {
+		id := create(Bead{Title: fmt.Sprintf("missing %d", i), ParentID: parentID})
+		missingIDs = append(missingIDs, id)
+		drop[id] = struct{}{}
+	}
+
+	backing = &stopOnGetStore{droppingListStore: &droppingListStore{Store: mem}}
+	closed = &[]string{}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	cache = NewCachingStoreWithContext(ctx, backing, func(eventType, beadID, _, _, _ string, _ *[]string, _ json.RawMessage) {
+		if eventType == "bead.closed" {
+			*closed = append(*closed, beadID)
+		}
+	})
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	backing.dropFromList = drop
+	backing.gets = 0
+	return cache, backing, parentID, missingIDs, cancel, closed
+}
+
+func assertStillCached(t *testing.T, cache *CachingStore, ids []string) {
+	t.Helper()
+	cache.mu.RLock()
+	defer cache.mu.RUnlock()
+	for _, id := range ids {
+		if _, ok := cache.beads[id]; !ok {
+			t.Errorf("the cache dropped %s, a ticket no read confirmed gone", id)
+		}
+	}
+}
+
+// TestStoppedCacheLeavesTheListRefresh pins that a list which reads the
+// tickets its answer lacks one by one looks for the stop before each: the read
+// in flight at the stop is the last one, and the list still answers with the
+// rows the store gave it.
+func TestStoppedCacheLeavesTheListRefresh(t *testing.T) {
+	t.Parallel()
+	const missing = 5
+	queries := []struct {
+		name  string
+		query func(parentID string) ListQuery
+		rows  int // the parent and the listed child, or the listed child
+	}{
+		{"live list", func(string) ListQuery { return ListQuery{Status: "open", Live: true} }, 2},
+		{"children of a parent", func(parentID string) ListQuery { return ListQuery{ParentID: parentID} }, 1},
+	}
+	for _, q := range queries {
+		for _, st := range cacheStops {
+			t.Run(q.name+"/"+st.name, func(t *testing.T) {
+				t.Parallel()
+				cache, backing, parentID, missingIDs, cancel, closed := newStoppableCache(t, missing)
+				backing.stop = st.stop(cache, cancel)
+
+				got, err := cache.List(q.query(parentID))
+				if err != nil {
+					t.Fatalf("List: %v", err)
+				}
+				if len(got) != q.rows {
+					t.Errorf("List returned %d rows, want the %d the store listed", len(got), q.rows)
+				}
+				want := missing
+				if st.stopped {
+					want = 1
+				}
+				if backing.gets != want {
+					t.Errorf("the refresh read %d of %d missing tickets one by one, want %d", backing.gets, missing, want)
+				}
+				if len(*closed) != 0 {
+					t.Errorf("the refresh announced %v closed; no read confirmed any of them gone", *closed)
+				}
+				assertStillCached(t, cache, missingIDs)
+			})
+		}
+	}
+}

@@ -187,6 +187,11 @@ func isRetryableManagedDoltLifecycleError(err error) bool {
 // Called by gc start and controller config reload. Rigs must have absolute
 // paths before calling (resolve relative paths first).
 func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer) error {
+	// A config reload runs this too, and may still be at it, or retrying, when
+	// the city's stop is ordered: it must not start what the stop takes away.
+	if beadsProviderStopOrdered(cityPath) {
+		return errBeadsProviderStopping
+	}
 	// Starting the city lifts the stop latch, so its provider recovers again.
 	clearBeadsProviderStopped(cityPath)
 	if err := ensureFreshRigProviderOwnership(cityPath, cfg); err != nil {
@@ -1338,6 +1343,10 @@ func recoverUnhealthyProviderOwnedScopes(ctx context.Context, cityPath string, u
 	if len(unhealthy) == 0 {
 		return nil
 	}
+	// The city's stop may have been ordered while the probe ran.
+	if err := refuseBeadsProviderRecovery(cityPath); err != nil {
+		return err
+	}
 	if err := runProviderOwnedScopeRootsLifecycleOp(ctx, cityPath, unhealthy, "recover"); err != nil {
 		return err
 	}
@@ -1666,6 +1675,10 @@ func ensureBeadsProvider(cityPath string) error {
 			return err
 		}
 		defer release()
+		// The city's stop may have been ordered during the wait for the slot.
+		if beadsProviderStopOrdered(cityPath) {
+			return errBeadsProviderStopping
+		}
 
 		script := strings.TrimPrefix(provider, "exec:")
 		managedBDProvider := samePath(script, gcBeadsBdScriptPath(cityPath))
@@ -2240,11 +2253,11 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// A stopped city is neither probed nor recovered: every branch below
-	// answers a failed probe with recovery, and a proxied scope's probe is
-	// itself a read that restarts its server.
-	if beadsProviderStopped(cityPath) {
-		return errBeadsProviderStopped
+	// A city stopped or ordered to stop is neither probed nor recovered: every
+	// branch below answers a failed probe with recovery, and a proxied scope's
+	// probe is itself a read that restarts its server.
+	if err := refuseBeadsProviderRecovery(cityPath); err != nil {
+		return err
 	}
 	if owned, err := cityScopeProviderOwned(cityPath); err != nil {
 		return err
@@ -2301,6 +2314,10 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 			return err
 		}
 		if err := runProviderOpWithEnvContext(ctx, script, providerEnv, "health"); err != nil {
+			// The city's stop may have been ordered while the probe ran.
+			if refused := refuseBeadsProviderRecovery(cityPath); refused != nil {
+				return fmt.Errorf("unhealthy (%w) and not recovered: %w", err, refused)
+			}
 			if providerUsesBdStoreContract(provider) {
 				owned, ownershipErr := managedDoltLifecycleOwned(cityPath)
 				if ownershipErr != nil {
