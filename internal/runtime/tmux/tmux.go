@@ -2906,8 +2906,9 @@ func (t *Tmux) nudgeSessionDelivery(session, message string) (runtime.NudgeDeliv
 // (capturePastModelSwitch). One that stays up refuses the nudge as a prompt
 // does.
 func (t *Tmux) pendingPromptRecheck(session string) func(target string) error {
+	looks := &modelSwitchLooks{wait: modelSwitchSettleTimeout}
 	return func(target string) error {
-		paneText, err := t.capturePastModelSwitch(session, target, promptLookLines)
+		paneText, err := t.capturePastModelSwitch(session, target, promptLookLines, looks)
 		if err == nil {
 			err = approvalPromptRefusal(session, paneText)
 		}
@@ -4007,6 +4008,7 @@ func (t *Tmux) DismissKnownDialogs(ctx context.Context, sess string, timeout tim
 	// stays empty and the external-imports modal is left unaccepted.
 	paneDir, _ := t.GetPaneWorkDir(sess)
 	trustRoot := runtime.WorkspaceImportTrustRoot(ctx, paneDir)
+	looks := &modelSwitchLooks{wait: min(timeout, modelSwitchSettleTimeout)}
 	return runtime.AcceptStartupDialogsWithTimeout(ctx, timeout,
 		func(lines int) (string, error) {
 			content, err := t.CapturePane(sess, lines)
@@ -4015,7 +4017,7 @@ func (t *Tmux) DismissKnownDialogs(ctx context.Context, sess string, timeout tim
 			}
 			// The shared dismissal takes this dialog's title for a limit
 			// notice and answers it without reading the highlight.
-			if err := t.dismissModelSwitch(sess, min(timeout, t.cfg.NudgeLockTimeout)); err != nil {
+			if err := t.dismissModelSwitch(sess, min(timeout, t.cfg.NudgeLockTimeout), looks); err != nil {
 				return "", err
 			}
 			return t.CapturePane(sess, lines)
@@ -4061,12 +4063,12 @@ func dismissModelSwitchModal(content string, sendKeys func(keys ...string) error
 // (pendingPromptRecheck). No-op when the modal is absent; an error says that it
 // may still be up.
 func (t *Tmux) DismissModelSwitchModalIfPresent(session string) error {
-	return t.dismissModelSwitch(session, t.cfg.NudgeLockTimeout)
+	return t.dismissModelSwitch(session, t.cfg.NudgeLockTimeout, &modelSwitchLooks{wait: modelSwitchSettleTimeout})
 }
 
 // dismissModelSwitch is DismissModelSwitchModalIfPresent with lockWait as the
-// longest wait for the nudge lock.
-func (t *Tmux) dismissModelSwitch(session string, lockWait time.Duration) error {
+// longest wait for the nudge lock, as one of looks.
+func (t *Tmux) dismissModelSwitch(session string, lockWait time.Duration, looks *modelSwitchLooks) error {
 	if !acquireNudgeLock(session, lockWait) {
 		return fmt.Errorf("nudge lock timeout for session %q before answering the model-switch dialog", session)
 	}
@@ -4075,7 +4077,7 @@ func (t *Tmux) dismissModelSwitch(session string, lockWait time.Duration) error 
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
 		target = agentPane
 	}
-	_, err := t.capturePastModelSwitch(session, target, promptObservationLines)
+	_, err := t.capturePastModelSwitch(session, target, promptObservationLines, looks)
 	return err
 }
 

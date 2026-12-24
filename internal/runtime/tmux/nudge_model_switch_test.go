@@ -23,13 +23,16 @@ import (
 // coming up at every moment of the delivery.
 
 const (
-	orderedModel   = "gpt-6"
-	cheaperModel   = "gpt-6-luna"
-	switchRow      = 1
-	keepRow        = 2
-	keepAlwaysRow  = 3
-	dialogRowCount = 3
+	orderedModel  = "gpt-6"
+	cheaperModel  = "gpt-6-luna"
+	switchRow     = 1
+	keepRow       = 2
+	keepAlwaysRow = 3
 )
+
+// modelSwitchRows are the dialog's rows. Codex's first version of the dialog
+// had only the first two.
+var modelSwitchRows = []string{"Switch to " + cheaperModel, "Keep current model", "Keep current model (never show again)"}
 
 // codexDialogPane is a Codex pane that can raise the model-switch dialog. It
 // behaves as measured on Codex CLI 0.170.0: the dialog hides the composer and
@@ -41,6 +44,7 @@ type codexDialogPane struct {
 	*recoveryPane
 	model  string
 	dialog bool
+	rows   []string
 	row    int
 	// before runs before every tmux command, so a test can raise the dialog
 	// at a chosen moment.
@@ -50,13 +54,21 @@ type codexDialogPane struct {
 	// ignoresEnter keeps the dialog up whatever is pressed; losesDown drops
 	// every Down.
 	ignoresEnter, losesDown bool
-	// redraw is how long a moved highlight takes to show.
-	redraw  time.Duration
-	movedAt time.Time
-	oldRow  int
-	// halfDrawn is how many captures after a Down show the old and the new
-	// row highlighted at once.
-	halfDrawn int
+	// redraw is how long a moved highlight takes to show; every move shows
+	// that long after its own key.
+	redraw time.Duration
+	moves  []highlightMove
+	// torn holds the frames the next captures show in place of the dialog, as
+	// a capture taken in the middle of a redraw does ("" for the dialog). With tearsOnDown every
+	// Down leaves one with the old and the new row highlighted, and with
+	// staysTorn the dialog never shows otherwise than as that frame.
+	torn        []string
+	tearsOnDown bool
+	staysTorn   string
+	// sawWhole says whether the last capture showed the dialog whole; blind
+	// holds the keys the dialog got after one that did not.
+	sawWhole bool
+	blind    []string
 	// collapses draws the draft as Codex draws a large paste.
 	collapses bool
 
@@ -72,28 +84,45 @@ type codexDialogPane struct {
 func newCodexDialogPane(t *testing.T) (*Tmux, *codexDialogPane) {
 	t.Helper()
 	tm, base := newRecoveryPane(t)
-	pane := &codexDialogPane{recoveryPane: base, model: orderedModel, row: switchRow, readyGlyph: "› "}
+	pane := &codexDialogPane{recoveryPane: base, model: orderedModel, rows: modelSwitchRows, readyGlyph: "› "}
+	pane.highlight(switchRow)
 	tm.exec = &fakeExecutor{fn: pane.exec}
 	return tm, pane
 }
 
-func (p *codexDialogPane) raise() { p.dialog, p.row = true, switchRow }
+type highlightMove struct {
+	at  time.Time
+	row int
+}
+
+func (p *codexDialogPane) raise() {
+	p.dialog = true
+	p.highlight(switchRow)
+}
+
+// highlight puts the highlight on row, and shows it there.
+func (p *codexDialogPane) highlight(row int) { p.row, p.moves = row, []highlightMove{{row: row}} }
 
 func (p *codexDialogPane) shownRow() int {
-	if p.redraw > 0 && time.Since(p.movedAt) < p.redraw {
-		return p.oldRow
+	for _, move := range slices.Backward(p.moves) {
+		if time.Since(move.at) >= p.redraw {
+			return move.row
+		}
 	}
-	return p.row
+	return p.moves[0].row
 }
 
 func (p *codexDialogPane) screen() string {
 	if p.dialog {
-		rows := []int{p.shownRow()}
-		if p.halfDrawn > 0 && len(p.dialogKeys) > 0 {
-			p.halfDrawn--
-			rows = append(rows, p.oldRow)
+		frame := p.staysTorn
+		if frame == "" && len(p.torn) > 0 {
+			frame, p.torn = p.torn[0], p.torn[1:]
 		}
-		return "• Reply 1.\n\n" + codexModelSwitchDialog(rows...)
+		p.sawWhole = frame == ""
+		if p.sawWhole {
+			frame = codexModelSwitchMenu(p.rows, p.shownRow())
+		}
+		return "• Reply 1.\n\n" + frame
 	}
 	draft := strings.ReplaceAll(p.draft, "\n", "\n  ")
 	if p.collapses && draft != "" {
@@ -108,7 +137,11 @@ func (p *codexDialogPane) screen() string {
 
 // codexModelSwitchDialog draws the dialog with rows highlighted.
 func codexModelSwitchDialog(rows ...int) string {
-	labels := []string{"Switch to " + cheaperModel, "Keep current model", "Keep current model (never show again)"}
+	return codexModelSwitchMenu(modelSwitchRows, rows...)
+}
+
+// codexModelSwitchMenu draws the dialog with the rows named in labels.
+func codexModelSwitchMenu(labels []string, rows ...int) string {
 	var b strings.Builder
 	b.WriteString("  Approaching rate limits\n  Switch to " + cheaperModel + " for lower credit usage?\n\n\n")
 	for i, label := range labels {
@@ -141,11 +174,18 @@ func (p *codexDialogPane) sentKeyOf(args []string) string {
 
 func (p *codexDialogPane) dialogKey(key string) {
 	p.dialogKeys = append(p.dialogKeys, key)
+	if !p.sawWhole {
+		p.blind = append(p.blind, key)
+	}
 	switch key {
 	case "Down":
 		if !p.losesDown {
-			p.oldRow, p.movedAt = p.shownRow(), time.Now()
-			p.row = p.row%dialogRowCount + 1
+			from := p.row
+			p.row = p.row%len(p.rows) + 1
+			p.moves = append(p.moves, highlightMove{at: time.Now(), row: p.row})
+			if p.tearsOnDown {
+				p.torn = append(p.torn, codexModelSwitchMenu(p.rows, from, p.row))
+			}
 		}
 	case "Escape":
 		p.dialog = false
@@ -350,10 +390,15 @@ func TestCodexDeliveryReadsTheHighlightBeforeEnter(t *testing.T) {
 		arm  func(pane *codexDialogPane)
 		keys []string
 	}{
-		{"already on Keep", func(pane *codexDialogPane) { pane.row = keepRow }, []string{"Enter"}},
-		{"on Keep (never show again)", func(pane *codexDialogPane) { pane.row = keepAlwaysRow }, []string{"Down", "Down", "Enter"}},
+		{"already on Keep", func(pane *codexDialogPane) { pane.highlight(keepRow) }, []string{"Enter"}},
+		{"on Keep (never show again)", func(pane *codexDialogPane) { pane.highlight(keepAlwaysRow) }, []string{"Down", "Down", "Enter"}},
 		{"drawn late", func(pane *codexDialogPane) { pane.redraw = 700 * time.Millisecond }, []string{"Down", "Enter"}},
-		{"half drawn", func(pane *codexDialogPane) { pane.halfDrawn = 1 }, []string{"Down", "Enter"}},
+		{"half drawn", func(pane *codexDialogPane) { pane.tearsOnDown = true }, []string{"Down", "Enter"}},
+		{"every second frame half drawn", func(pane *codexDialogPane) {
+			for range 10 {
+				pane.torn = append(pane.torn, "", codexModelSwitchDialog())
+			}
+		}, []string{"Down", "Enter"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			onCodexRoads(t, func(t *testing.T, tm *Tmux, pane *codexDialogPane, road codexRoad) {
@@ -366,6 +411,112 @@ func TestCodexDeliveryReadsTheHighlightBeforeEnter(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// tornModelSwitchFrames are frames a capture can catch while the dialog is
+// drawn: the highlight on its way between two rows, or rows still missing.
+func tornModelSwitchFrames(labels []string) map[string]string {
+	until := func(text string) string { return modelSwitchMenuUntil(labels, text) }
+	return map[string]string{
+		"no row highlighted":         codexModelSwitchMenu(labels),
+		"two rows highlighted":       codexModelSwitchMenu(labels, switchRow, keepRow),
+		"first and last highlighted": codexModelSwitchMenu(labels, switchRow, len(labels)),
+		"the title alone":            until("  Switch to "),
+		"no menu yet":                until("› 1."),
+		"one row of the menu":        until("  2."),
+		"no key hint under the menu": until("  enter select"),
+		"a new key hint":             until("  enter select") + "  return select · q back",
+		"the old status row":         until("  enter select") + "  ← for agents · ? for shortcuts",
+	}
+}
+
+// modelSwitchMenuUntil is the dialog with nothing drawn from text on.
+func modelSwitchMenuUntil(labels []string, text string) string {
+	drawn, _, _ := strings.Cut(codexModelSwitchMenu(labels, switchRow), text)
+	return drawn
+}
+
+// paintedOverComposer is the dialog as Codex starts to draw it: over the old
+// composer, whose lower rows are still there.
+var paintedOverComposer = modelSwitchMenuUntil(modelSwitchRows, "  2.") +
+	"\n› Ask Codex to do anything\n\n  ← for agents · ? for shortcuts"
+
+// No key goes to a dialog that is not drawn whole: a frame drawn halfway does
+// not say where the highlight is, and a Down pressed on one can still be under
+// way when Enter follows. gc waits for the whole dialog, wherever its highlight
+// is and however late it shows. The delivery is started where its first capture
+// is its look for the dialog, so that look gets the torn frame.
+func TestCodexDeliveryWaitsForTheWholeDialog(t *testing.T) {
+	for _, labels := range [][]string{modelSwitchRows, modelSwitchRows[:2]} {
+		for start := switchRow; start <= len(labels); start++ {
+			frames := tornModelSwitchFrames(labels)
+			frames["over the old composer"] = paintedOverComposer
+			for frame, torn := range frames {
+				for _, redraw := range []time.Duration{0, 200 * time.Millisecond, 300 * time.Millisecond, 700 * time.Millisecond} {
+					for _, tears := range []bool{false, true} {
+						name := fmt.Sprintf("%d rows, on row %d, %s, redraw %v, torn after Down %t", len(labels), start, frame, redraw, tears)
+						t.Run(name, func(t *testing.T) {
+							synctest.Test(t, func(t *testing.T) {
+								tm, pane := newCodexDialogPane(t)
+								pane.raise()
+								pane.rows, pane.torn, pane.redraw, pane.tearsOnDown = labels, []string{torn}, redraw, tears
+								pane.highlight(start)
+								err := tm.NudgeSession(t.Name(), codexRoadMessage)
+								checkDeliveredOnceOnTheOrderedModel(t, pane, err)
+								want := []string{"Enter"}
+								for row := start; row != keepRow; row = row%len(labels) + 1 {
+									want = append([]string{"Down"}, want...)
+								}
+								if !slices.Equal(pane.dialogKeys, want) || len(pane.blind) != 0 {
+									t.Errorf("the dialog got %q, %q of them unseen, want %q", pane.dialogKeys, pane.blind, want)
+								}
+							})
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+// A dialog that never shows whole gets no key at all on any road. The delivery
+// is refused with the error callers retry on, which also says that someone has
+// to look, and the retry after the dialog is gone delivers the message once.
+func TestCodexDeliveryIsRefusedWhileTheDialogIsNotWhole(t *testing.T) {
+	for frame, torn := range tornModelSwitchFrames(modelSwitchRows) {
+		for _, moment := range []struct {
+			name string
+			arm  func(pane *codexDialogPane)
+		}{
+			{"up before the delivery", func(pane *codexDialogPane) { pane.raise() }},
+			{"up after the paste", func(pane *codexDialogPane) { pane.onPaste = pane.raise }},
+			{"up between the keys of the submit", func(pane *codexDialogPane) {
+				pane.afterKey = func(key string) {
+					if key == "Escape" {
+						pane.raise()
+					}
+				}
+			}},
+		} {
+			t.Run(frame+", "+moment.name, func(t *testing.T) {
+				onCodexRoads(t, func(t *testing.T, tm *Tmux, pane *codexDialogPane, road codexRoad) {
+					pane.staysTorn = torn
+					moment.arm(pane)
+					err := road.send(t, tm)
+					if !errors.Is(err, runtime.ErrPendingInteraction) || !errors.Is(err, runtime.ErrDialogUnanswered) {
+						t.Errorf("delivery = %v, want runtime.ErrPendingInteraction and runtime.ErrDialogUnanswered", err)
+					}
+					if len(pane.dialogKeys) != 0 || len(pane.lost) != 0 || len(pane.submitted) != 0 || pane.model != orderedModel {
+						t.Errorf("keys=%q lost=%q submitted=%q model=%q, want nothing typed", pane.dialogKeys, pane.lost, pane.submitted, pane.model)
+					}
+
+					pane.dialog, pane.staysTorn, pane.onPaste, pane.afterKey = false, "", nil, nil
+					err = road.send(t, tm)
+					checkDeliveredOnceOnTheOrderedModel(t, pane, err)
+				})
+			})
+		}
 	}
 }
 
@@ -401,8 +552,8 @@ func TestCodexDeliveryIsRefusedWhileTheDialogStays(t *testing.T) {
 					tc.arm(pane)
 					moment.arm(pane)
 					err := road.send(t, tm)
-					if !errors.Is(err, runtime.ErrPendingInteraction) {
-						t.Errorf("delivery = %v, want runtime.ErrPendingInteraction", err)
+					if !errors.Is(err, runtime.ErrPendingInteraction) || !errors.Is(err, runtime.ErrDialogUnanswered) {
+						t.Errorf("delivery = %v, want runtime.ErrPendingInteraction and runtime.ErrDialogUnanswered", err)
 					}
 					if len(pane.submitted) != 0 || len(pane.lost) != 0 || pane.model != orderedModel || !pane.dialog {
 						t.Errorf("submitted=%q lost=%q model=%q dialog=%t, want nothing typed into the dialog", pane.submitted, pane.lost, pane.model, pane.dialog)
@@ -424,12 +575,13 @@ func TestCodexDeliveryIsRefusedWhileTheDialogStays(t *testing.T) {
 }
 
 // Text that only talks about the dialog gets no key: a transcript that quotes
-// it word for word sits above a live composer. The first inbound chat is left
+// it, word for word or its first rows, sits above a live composer. The first inbound chat is left
 // out: it first runs the startup dismissal every provider shares, which answers
 // any mention of a rate limit (runtime.ContainsRateLimitDialog).
 func TestCodexDeliveryLeavesQuotedDialogAlone(t *testing.T) {
 	for name, transcript := range map[string]string{
 		"the whole dialog": codexModelSwitchDialog(switchRow),
+		"its first rows":   modelSwitchMenuUntil(modelSwitchRows, "\n  2."),
 		"a sentence":       "• We are approaching the rate limits. Switch to batches; 2. Keep current model names.",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -448,6 +600,178 @@ func TestCodexDeliveryLeavesQuotedDialogAlone(t *testing.T) {
 					t.Errorf("keys = %q, want no key for the quoted dialog", pane.keys)
 				}
 			}, "first inbound chat")
+		})
+	}
+}
+
+// ordinaryModelSwitchTexts end like a menu but are not the dialog.
+var ordinaryModelSwitchTexts = map[string]string{
+	"a numbered list":       "Migration steps:\n  1. Switch to the new API endpoint\n  2. Keep current model defaults\n",
+	"a quoted list":         "Review note:\n  1. Switch to branch main\n> 2. Keep current model config\n",
+	"a list in a composer":  "> 1. Switch to branch main\n  2. Keep current model config\n",
+	"a list under a glyph":  "› 1. Switch to branch main\n  2. Keep current model config\n",
+	"a list about the hint": "  1. Switch to branch main\n  2. Keep current model settings\n\n  enter select · esc back\n",
+}
+
+// The look before every key of a delivery passes other text without a key and
+// without a wait, on every provider, and on a pane known to run another
+// provider it passes the dialog's own text too.
+func TestModelSwitchLookPassesOtherText(t *testing.T) {
+	type screen struct{ provider, name, text string }
+	var screens []screen
+	for _, provider := range []string{"codex", "claude", "antigravity", ""} {
+		for name, text := range ordinaryModelSwitchTexts {
+			screens = append(screens, screen{provider, name, text})
+		}
+	}
+	for _, provider := range []string{"claude", "antigravity"} {
+		screens = append(screens, screen{provider, "the dialog's own text", codexModelSwitchDialog(switchRow)})
+	}
+	for _, s := range screens {
+		t.Run(s.provider+", "+s.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var keys []string
+				tm := NewTmux()
+				tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+					switch {
+					case slices.Contains(args, "show-environment"):
+						return "GC_PROVIDER=" + s.provider, nil
+					case slices.Contains(args, "capture-pane"):
+						return s.text, nil
+					case slices.Contains(args, "send-keys"):
+						keys = append(keys, args[len(args)-1])
+					}
+					return "", nil
+				}}
+				start := time.Now()
+				err := tm.pendingPromptRecheck(t.Name())("%0")
+				if err != nil || len(keys) != 0 || time.Since(start) != 0 {
+					t.Errorf("look = %v after %v with keys %q, want the text passed at once without a key", err, time.Since(start), keys)
+				}
+			})
+		})
+	}
+}
+
+// quotingPane is a pane whose transcript is text, with a row below it that
+// differs on every capture.
+func quotingPane(t *testing.T, text string) (*Tmux, *codexDialogPane) {
+	t.Helper()
+	tm, pane := newCodexDialogPane(t)
+	inner, captures := pane.exec, 0
+	tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+		out, err := inner(args)
+		if err == nil && out == pane.screen() {
+			captures++
+			out = fmt.Sprintf("%s\n• %d lines read\n\n%s", text, captures, out)
+		}
+		return out, err
+	}}
+	return tm, pane
+}
+
+// Whatever the message looks like, a transcript that shows the dialog's first
+// rows holds it back for one wait at most: a numbered message in the composer is
+// no menu, and a quote judged once is not judged again before every key.
+func TestCodexDeliveryUnderTheDialogsFirstRows(t *testing.T) {
+	for rows, transcript := range map[string]string{
+		"the title":          "• The screen said:\n  Approaching rate limits\n",
+		"the title and more": "• The screen said:\n" + modelSwitchMenuUntil(modelSwitchRows, "› 1."),
+		"the menu too":       "• The screen said:\n" + modelSwitchMenuUntil(modelSwitchRows, "\n\n  enter select"),
+	} {
+		for kind, message := range map[string]string{
+			"a message":                 "please run the tests",
+			"a numbered message":        "1. run the tests\n2. push",
+			"a message like the menu":   "1. Switch to branch main\n2. Keep current model",
+			"a message like its start":  "1.",
+			"a message that names keys": "1. run the tests\n2. push\nThen press enter, or esc.",
+		} {
+			t.Run(rows+", "+kind, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					tm, pane := quotingPane(t, transcript)
+					start := time.Now()
+					if err := tm.NudgeSession(t.Name(), message); err != nil {
+						t.Errorf("NudgeSession = %v, want the message delivered", err)
+					}
+					if took := time.Since(start); took > modelSwitchSettleTimeout+4*time.Second {
+						t.Errorf("the delivery took %v, want one wait of %v at most", took, modelSwitchSettleTimeout)
+					}
+					if !slices.Equal(pane.submitted, []string{message}) || pane.pastes != 1 || slices.Contains(pane.keys, "Down") {
+						t.Errorf("submitted %q after %d pastes with keys %q, want the message once", pane.submitted, pane.pastes, pane.keys)
+					}
+				})
+			})
+		}
+	}
+}
+
+// The startup dismissal looks many times in one call. A quote in the transcript
+// holds it for one wait, and for no longer than its own limit.
+func TestStartupDismissalWaitsOnceForAQuote(t *testing.T) {
+	for _, limit := range []time.Duration{2 * time.Second, 8 * time.Second} {
+		t.Run(limit.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, _ := quotingPane(t, "• The screen said:\n  Approaching rate limits\n")
+				start := time.Now()
+				if err := tm.DismissKnownDialogs(context.Background(), t.Name(), limit); err != nil {
+					t.Errorf("DismissKnownDialogs = %v, want the quote passed", err)
+				}
+				if took, most := time.Since(start), min(limit, modelSwitchSettleTimeout)+time.Second; took > most {
+					t.Errorf("the dismissal took %v, want %v at most", took, most)
+				}
+			})
+		})
+	}
+}
+
+// A quote passed once does not hide the dialog itself when it comes up later in
+// the same delivery, over the old composer at first.
+func TestCodexDeliverySeesTheDialogBelowAQuote(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := quotingPane(t, "• The screen said:\n  Approaching rate limits\n")
+		pane.onPaste = func() {
+			pane.raise()
+			pane.staysTorn = paintedOverComposer
+			time.AfterFunc(2*time.Second, func() { pane.staysTorn = "" })
+		}
+		err := tm.NudgeSession(t.Name(), codexRoadMessage)
+		checkDeliveredOnceOnTheOrderedModel(t, pane, err)
+		if !slices.Equal(pane.dialogKeys, []string{"Down", "Enter"}) {
+			t.Errorf("the dialog got %q, want Down and Enter", pane.dialogKeys)
+		}
+	})
+}
+
+// The dialog's paint over the old composer can stall on a loaded host.
+func TestCodexDeliveryOutwaitsASlowPaint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tm, pane := newCodexDialogPane(t)
+		pane.raise()
+		pane.staysTorn = paintedOverComposer
+		time.AfterFunc(4*time.Second, func() { pane.staysTorn = "" })
+		err := tm.NudgeSession(t.Name(), codexRoadMessage)
+		checkDeliveredOnceOnTheOrderedModel(t, pane, err)
+	})
+}
+
+// A message that quotes the dialog is delivered like any other: in the composer
+// its text is a draft, not the dialog.
+func TestCodexDeliveryOfAMessageThatQuotesTheDialog(t *testing.T) {
+	for name, message := range map[string]string{
+		"whole":            "Codex said:\n" + codexModelSwitchDialog(switchRow),
+		"with more after":  "Codex said:\n" + codexModelSwitchDialog(keepRow) + "\nWhat now?",
+		"only its heading": "Codex said:\n  Approaching rate limits\n  Switch to " + cheaperModel + " for lower credit usage?",
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tm, pane := newCodexDialogPane(t)
+				if err := tm.NudgeSession(t.Name(), message); err != nil {
+					t.Errorf("NudgeSession = %v, want the message delivered", err)
+				}
+				if !slices.Equal(pane.submitted, []string{message}) || pane.pastes != 1 || slices.Contains(pane.keys, "Down") {
+					t.Errorf("submitted %q after %d pastes with keys %q, want the message once", pane.submitted, pane.pastes, pane.keys)
+				}
+			})
 		})
 	}
 }
