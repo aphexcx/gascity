@@ -1,11 +1,13 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -432,24 +434,18 @@ func hookArgsRunMailCheckInject(args []string) bool {
 	return hasMail && hasCheck && hasInject
 }
 
-// prepareHookRunMailAck sets up the temp manifest path used by a wrapped
+// prepareHookRunMailAck names the temp manifest path used by a wrapped
 // `gc mail check --inject` command to report which messages it previewed.
-// Returns nil when the wrapped command is not `mail check --inject` or when
-// [dispatch] confirm is off.
+// Returns nil when the wrapped command is not `mail check --inject`.
+//
+// It reads no config and creates no file. Every prompt waits for this, and the
+// hook's time limit can stop only the child. The child has the config, and
+// writes the manifest only when [dispatch] confirm is on.
 func prepareHookRunMailAck(args []string, cmd *exec.Cmd) *hookRunMailAckPlan {
 	if cmd == nil || !hookArgsRunMailCheckInject(args) {
 		return nil
 	}
-	_, cfg := ambientMailTargetConfig()
-	if !mailConfirmEnabledForConfig(cfg) {
-		return nil
-	}
-	f, err := os.CreateTemp("", "gc-hook-mail-ack-*.json")
-	if err != nil {
-		return nil
-	}
-	path := f.Name()
-	_ = f.Close()
+	path := filepath.Join(os.TempDir(), "gc-hook-mail-ack-"+rand.Text()+".json")
 	cmd.Env = append(cmd.Env, hookMailAckFileEnv+"="+path)
 	return &hookRunMailAckPlan{path: path}
 }
