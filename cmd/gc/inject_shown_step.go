@@ -25,8 +25,9 @@ import (
 //     non-sidechain row of the session's own JSONL transcript.
 //   - Nothing once confirmed.
 //   - Full step text again whenever the ticket ID, title, or description
-//     changes, after any T1 Rule 5 loss of context, and when the conversation
-//     goes on from above the confirmed row.
+//     changes, after any T1 Rule 5 loss of context, when the conversation goes
+//     on from above the confirmed row, and when the step is active again after a
+//     prompt that found none.
 //
 // All transcript reads and record loads and saves run BEFORE the nudge drain
 // claims queued nudges. Between claim and write the drain only sizes its output
@@ -216,6 +217,14 @@ func saveInjectShownStepRecord(cityPath, sessionKey string, rec *injectShownStep
 	pruneInjectShownRecords(filepath.Dir(path), path, injectShownNow())
 }
 
+// endInjectShownStepRecord forgets what was sent and confirmed about the last
+// active step. The next active step, the same one included, starts afresh.
+func endInjectShownStepRecord(cityPath, sessionKey string) {
+	if path := injectShownFilePath(cityPath, sessionKey, injectShownStepSuffix); path != "" {
+		_ = os.Remove(path)
+	}
+}
+
 // followTranscriptBranch carries tail, the rows known to hang at or below a
 // confirmed row, over the rows read since. left is true when the last of them
 // does not hang below it: the conversation went on from a row above, on a branch
@@ -398,8 +407,11 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 	}
 
 	sessionKey := injectShownSessionKey(firstNonEmpty(target.sessionID, targetID), os.Getenv)
-	b := resolveWispStepForInjection(target.cityPath)
+	b, known := lookupWispStepForInjection(target.cityPath)
 	if b == nil {
+		if known {
+			endInjectShownStepRecord(cityPath, sessionKey)
+		}
 		return promptStepInjection{limited: true}
 	}
 	pointer := formatWispStepPointer(b)

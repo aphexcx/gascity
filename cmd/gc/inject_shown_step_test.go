@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -1794,4 +1795,150 @@ func TestInjectShownStepBranchChangeResendsStep(t *testing.T) {
 			wantSilent(t, drain(), fmt.Sprintf("prompt %d on the same branch", prompt))
 		}
 	})
+}
+
+// TestInjectShownStepReopenedStepIsNamedAgain: a prompt that finds no active
+// step ends what was on record about the last one, so the same step is named
+// when it is reopened unchanged.
+func TestInjectShownStepReopenedStepIsNamedAgain(t *testing.T) {
+	setStatus := func(t *testing.T, store beads.Store, id, status string) {
+		t.Helper()
+		if err := store.Update(id, beads.UpdateOpts{Status: &status}); err != nil {
+			t.Fatalf("set %s to %s: %v", id, status, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		confirmed bool
+	}{
+		{name: "confirmed_step", confirmed: true},
+		{name: "sent_step_whose_tag_lands_late"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := seedInjectShownCity(t, "new", "claude")
+			_, step := f.createActiveStep(t, "Step 1: reopen", "Reopened body.")
+			drain := func() string { return f.runNudgeDrain(t, "", "conv-reopen", f.transcriptPath) }
+			first := drain()
+			if tc.confirmed {
+				appendTranscriptHookAttachment(t, f.transcriptPath, first)
+				if silent := drain(); silent != "" {
+					t.Fatalf("expected silence after the step was confirmed, got:\n%q", silent)
+				}
+			}
+			setStatus(t, f.store, step.ID, "closed")
+			if none := drain(); none != "" {
+				t.Fatalf("no step is active, got:\n%q", none)
+			}
+			if !tc.confirmed {
+				appendTranscriptHookAttachment(t, f.transcriptPath, first)
+			}
+			setStatus(t, f.store, step.ID, "in_progress")
+			if again := drain(); !strings.Contains(again, step.Description) || extractTrailingHookTag(again) == "" {
+				t.Fatalf("a step reopened unchanged must be sent in full again, got:\n%q", again)
+			}
+		})
+	}
+
+	t.Run("failed_store_read_keeps_the_confirmation", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		rig := t.TempDir()
+		t.Setenv("GC_RIG_ROOT", rig)
+		if err := errors.Join(ensureScopedFileStoreLayout(f.city), ensurePersistedScopeLocalFileStore(rig)); err != nil {
+			t.Fatalf("lay out the rig store: %v", err)
+		}
+		rigStore, err := openStoreAtForCity(rig, f.city)
+		if err != nil {
+			t.Fatalf("open rig store: %v", err)
+		}
+		(&injectShownFixture{store: rigStore}).createActiveStep(t, "Step 1: rig", "Rig step body.")
+		drain := func() string { return f.runNudgeDrain(t, "", "conv-rig", f.transcriptPath) }
+		first := drain()
+		if !strings.Contains(first, "Rig step body.") {
+			t.Fatalf("first prompt missing the rig's step:\n%q", first)
+		}
+		appendTranscriptHookAttachment(t, f.transcriptPath, first)
+		if silent := drain(); silent != "" {
+			t.Fatalf("expected silence after the step was confirmed, got:\n%q", silent)
+		}
+
+		// Without its file the rig's store does not open, and the city's store,
+		// which holds no step, is read in its place.
+		file := filepath.Join(rig, ".gc", "beads.json")
+		if err := os.Rename(file, file+".kept"); err != nil {
+			t.Fatalf("move the rig store away: %v", err)
+		}
+		if out := drain(); out != "" {
+			t.Fatalf("no step can be read, got:\n%q", out)
+		}
+		if err := os.Rename(file+".kept", file); err != nil {
+			t.Fatalf("restore the rig store: %v", err)
+		}
+		if again := drain(); again != "" {
+			t.Fatalf("a failed read must not end the confirmation, got:\n%q", again)
+		}
+	})
+}
+
+// pickedListFailureStore fails the list calls that fail picks.
+type pickedListFailureStore struct {
+	beads.Store
+	fail func(beads.ListQuery) bool
+}
+
+func (s pickedListFailureStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if s.fail(query) {
+		return nil, errors.New("store unreachable")
+	}
+	return s.Store.List(query)
+}
+
+// TestInjectShownStepLookupTellsAFailedReadFromNoStep: the step lookup goes on
+// after a failed read and may end with no step. That answer must not count as
+// "no step is active".
+func TestInjectShownStepLookupTellsAFailedReadFromNoStep(t *testing.T) {
+	never := func(beads.ListQuery) bool { return false }
+	for _, tc := range []struct {
+		name  string
+		fill  func(t *testing.T, store beads.Store)
+		fail  func(beads.ListQuery) bool
+		known bool
+	}{
+		{name: "empty_store", fail: never, known: true},
+		{
+			name: "molecule_without_open_step", fail: never, known: true,
+			fill: func(t *testing.T, store beads.Store) {
+				mustCreateInProgressStore(t, store, beads.Bead{Title: "mol", Type: "molecule", Assignee: "worker"})
+			},
+		},
+		{
+			name: "molecule_id_of_a_missing_bead", fail: never, known: true,
+			fill: func(t *testing.T, store beads.Store) {
+				source := mustCreateInProgressStore(t, store, beads.Bead{Title: "source", Type: "task", Assignee: "worker"})
+				if err := store.SetMetadata(source.ID, "molecule_id", "gone-1"); err != nil {
+					t.Fatalf("SetMetadata: %v", err)
+				}
+			},
+		},
+		{name: "molecule_list_fails", fail: func(q beads.ListQuery) bool { return q.Type == "molecule" }},
+		{name: "routed_list_fails", fail: func(q beads.ListQuery) bool { return q.Status == "open" }},
+		{
+			name: "step_list_fails", fail: func(q beads.ListQuery) bool { return q.Type == "step" },
+			fill: func(t *testing.T, store beads.Store) {
+				mustCreateInProgressStore(t, store, beads.Bead{Title: "mol", Type: "molecule", Assignee: "worker"})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := beads.NewMemStore()
+			if tc.fill != nil {
+				tc.fill(t, mem)
+			}
+			store := pickedListFailureStore{Store: mem, fail: tc.fail}
+			step, known := lookupActiveWispStep(store, store, []string{"worker"})
+			if step != nil || known != tc.known {
+				t.Fatalf("lookupActiveWispStep = (%v, %v), want (nil, %v)", step, known, tc.known)
+			}
+		})
+	}
 }
