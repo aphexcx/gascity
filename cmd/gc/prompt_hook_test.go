@@ -49,6 +49,7 @@ esac
 func promptHookCity(t *testing.T) (cityPath string, calls func() []string) {
 	t.Helper()
 	clearGCEnv(t)
+	keepInvocationConfigs(t)
 	disableManagedDoltRecoveryForTest(t)
 	log := filepath.Join(t.TempDir(), "calls")
 	t.Setenv("PROMPT_HOOK_BD_LOG", log)
@@ -238,7 +239,13 @@ func TestPromptHooksReadTheCityConfigOnce(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			promptHookCity(t)
+			cityPath, _ := promptHookCity(t)
+			// The built-in packs are there, as an earlier command left them: a hook
+			// that has to write them first reads the config again after that.
+			if err := EnsureBuiltinRuntimeAssets(cityPath, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			builtinRuntimeReadyCache.Delete(normalizePathForCompare(cityPath))
 			t.Setenv("GC_MANAGED_SESSION_HOOK", "1")
 			t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
 			t.Setenv("GC_PROVIDER_SESSION_ID", "conversation-1")
@@ -254,11 +261,12 @@ func TestPromptHooksReadTheCityConfigOnce(t *testing.T) {
 	}
 }
 
-// What a hook keeps of the config is a good read of the same city, taken after
-// the built-in packs were refreshed if the caller asks for that, and each caller
-// can fill in its own copy.
+// What a hook keeps of the config is a good read of the same city, taken again
+// when a refresh of the built-in packs changed one, and each caller can fill in
+// its own copy.
 func TestReadCityConfigSharesOnlyWithinAHook(t *testing.T) {
 	clearGCEnv(t)
+	keepInvocationConfigs(t)
 	path := filepath.Join(t.TempDir(), "city.toml")
 	reads := func(want int64, what string, refresh func() error) *config.City {
 		t.Helper()
@@ -272,7 +280,9 @@ func TestReadCityConfigSharesOnlyWithinAHook(t *testing.T) {
 		}
 		return cfg
 	}
-	fresh := func() error { return nil }
+	refreshes := 0
+	unchanged := func() error { refreshes++; return nil }
+	changed := func() error { refreshes++; builtinPackWrites.Add(1); return nil }
 	end := beginPromptHook()
 	if reads(1, "a city without a config", nil) != nil {
 		t.Fatal("read a config that is not there")
@@ -288,8 +298,15 @@ func TestReadCityConfigSharesOnlyWithinAHook(t *testing.T) {
 	if second := reads(0, "again", nil); second.ResolvedWorkspaceName == "changed" || second.Rigs[0].Path == "changed" {
 		t.Errorf("one caller's changes reached another: %q, %q", second.ResolvedWorkspaceName, second.Rigs[0].Path)
 	}
-	reads(1, "the first refreshed read", fresh)
-	reads(0, "a second refreshed read", fresh)
+	reads(0, "a refresh that changes nothing", unchanged)
+	reads(0, "a second refreshed read", changed)
+	if refreshes != 1 {
+		t.Errorf("%d refreshes, want 1: the packs are up to date after the first", refreshes)
+	}
+	end()
+	end = beginPromptHook()
+	reads(1, "a plain read in the next hook", nil)
+	reads(1, "a refresh that changes a pack", changed)
 	reads(0, "a plain read after it", nil)
 	end()
 	reads(1, "outside a hook", nil)

@@ -33,6 +33,19 @@ func proxiedEnvTestCity(t *testing.T) (cityPath, logPath string) {
 	return cityPath, logPath
 }
 
+// setProxiedWorkspaceEnv appends a [workspace.env] line to the city's config.
+func setProxiedWorkspaceEnv(t *testing.T, city, line string) {
+	t.Helper()
+	file := filepath.Join(city, "city.toml")
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, append(data, "\n[workspace.env]\n"+line+"\n"...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func providerOpsRun(t *testing.T, logPath string) []string {
 	t.Helper()
 	data, err := os.ReadFile(logPath)

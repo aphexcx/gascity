@@ -107,9 +107,13 @@ func cachedProxiedScopeRuntimeEnv(cityPath, scopeRoot string) (map[string]string
 
 // rememberProxiedScopeRuntimeEnv stores env under the stamp its caller read
 // before building, and returns env so the caller can
-// `return rememberProxiedScopeRuntimeEnv(...), nil` in one line.
+// `return rememberProxiedScopeRuntimeEnv(...), nil` in one line. One built from
+// a config that can be older than that stamp is not stored.
 func rememberProxiedScopeRuntimeEnv(cityPath, scopeRoot, stamp string, env map[string]string) map[string]string {
 	proxiedScopeRuntimeEnvBuilds.Add(1)
+	if invocationConfigOpen() {
+		return env
+	}
 	proxiedScopeRuntimeEnvCache.Store(proxiedScopeRuntimeEnvCacheKey(cityPath, scopeRoot), proxiedScopeRuntimeEnvEntry{
 		stamp: stamp,
 		env:   maps.Clone(env),
