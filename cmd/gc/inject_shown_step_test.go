@@ -622,8 +622,8 @@ func TestInjectShownStepLifecycleAndContextLoss(t *testing.T) {
 		if firstStep := fBoth.runNudgeDrain(t, "", "conv-prime-both", fBoth.transcriptPath); firstStep != "" {
 			t.Fatalf("combined prime: first nudge drain should confirm step and emit empty, got:\n%q", firstStep)
 		}
-		if firstMail := fBoth.runMailCheck(t, "", "conv-prime-both", fBoth.transcriptPath); firstMail != "" {
-			t.Fatalf("combined prime: first mail check should confirm mail and emit empty, got:\n%q", firstMail)
+		if firstMail := fBoth.runMailCheck(t, "", "conv-prime-both", fBoth.transcriptPath); firstMail != injectShownCountLineForTest(1) {
+			t.Fatalf("combined prime: first mail check should confirm mail and leave only the unread-count line, got:\n%q", firstMail)
 		}
 
 		// Case B: prime output does NOT reach transcript -> first prompt must send full text (never pointer or empty!).
@@ -1080,7 +1080,7 @@ func TestInjectShownStepSequenceWithHeldTicketsAndNudges(t *testing.T) {
 			// Hook 2: mail check --inject.
 			mailOut := f.runMailCheck(t, "", hookSessionID, f.transcriptPath)
 			mailLost := rng.IntN(5) == 0
-			if mailOut == "" {
+			if mailOut == "" || isInjectShownCountLine(mailOut) {
 				mailSuppressedCount++
 			} else if !mailLost {
 				appendTranscriptHookAttachment(t, f.transcriptPath, mailOut)
