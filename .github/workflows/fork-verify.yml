@@ -1,51 +1,71 @@
+# SCRATCH, never for integration: a managed Dolt frozen with SIGSTOP, on a kernel without /proc/locks (gVisor) and on
+# plain Linux, before and after the change. The runs only report; none is meant to turn the job red.
 name: fork-verify
-
-# Minimal fork-only CI for gascity forks. Verifies WIP feature branches
-# WITHOUT upstream's Blacksmith
-# self-hosted runners, runner-policy gating, or secrets — none of which a fork
-# has. ubuntu-latest compiles the Dolt go-icu-regex CGO dependency cleanly; the
-# `unicode/regex.h` build failure is macOS-only (icu4c@78 header layout), so a
-# Linux runner is exactly what's needed to get a real green/red signal.
-#
-# Reuses the upstream composite action .github/actions/setup-gascity-ubuntu so
-# the Go + Dolt + native-dependency setup is not re-solved here.
-
 on:
-  push:
-    branches: ["feat/**", "fix/**"]
   workflow_dispatch:
-
 permissions:
   contents: read
-
+defaults:
+  run:
+    shell: bash
 jobs:
-  verify:
-    # Canonical PR branches already run the complete Blacksmith CI graph.
-    # This lightweight fallback exists only for forks that cannot use those
-    # runners or repository secrets.
-    if: ${{ github.repository != 'gastownhall/gascity' }}
+  road:
     runs-on: ubuntu-latest
-    env:
-      DOLT_VERSION: "2.6.0"
-      BD_VERSION: "v1.3.2"
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/setup-gascity-ubuntu
         with:
-          dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
+          dolt-version: "2.6.0"
+          bd-version: "v1.3.2"
           install-claude-cli: "false"
-      - name: Build (compiles the whole tree — catches compile errors the macOS ICU break hides)
-        run: go build ./...
-      - name: Vet changed package
-        run: go vet ./cmd/gc/...
-      - name: Unit tests — cross-store work delivery
-        run: go test ./cmd/gc/ -run 'TestFilterAssignedWorkBeads|TestAssignedWork|TestFirstStoreWithWork|TestCrossStoreClaimDir|TestRunBDForBead|TestGateOpenWorkBounded|TestCrossStorePipeline' -count=1 -v
-      - name: Unit tests — cross-store reachability predicate + fail-loud guard
+      - name: gVisor's runtime, the release's own sum checked
         run: |
-          go test ./internal/agentutil/ -run 'TestAgentReachesWorkflowStore|TestAgentIsCrossStoreEligible' -count=1 -v
-          go test ./internal/sling/ -run 'TestValidateBuiltInRouteStoreReachableAllowsCityScopedTarget|TestDoSlingRefusesCrossStore' -count=1 -v
-      - name: Unit tests — order scope (#2830)
-        run: go test ./internal/orders/ -run 'TestParseScope|TestValidateRejectsUnknownScope|TestValidateAcceptsCityAndRigScope|TestParseEnv' -count=1 -v
-      - name: Unit tests — scale from zero (#2819)
-        run: go test ./cmd/gc/ -run 'TestBuildDesiredState_ScaleFromZero' -count=1 -v
+          mkdir -p "$RUNNER_TEMP/gvisor" && cd "$RUNNER_TEMP/gvisor"
+          url=https://storage.googleapis.com/gvisor/releases/release/latest/x86_64
+          curl -fsSLO "$url/gvisor.tar.zstd" -O "$url/gvisor.tar.zstd.sha512"
+          sha512sum -c gvisor.tar.zstd.sha512
+          mkdir out && tar --zstd -xf gvisor.tar.zstd -C out
+          sudo cp -R out/. /usr/local/bin/
+          sudo /usr/local/bin/runsc install
+          sudo systemctl restart docker
+          runsc --version
+      - name: gc before and after the change, and the package's tests
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          cd scratch-dolt-lock
+          base=$(cat BASE) head=$(cat HEAD)
+          echo "base $base head $head"
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
+          git worktree add --detach "$RUNNER_TEMP/head" "$head"
+          out=$PWD
+          (cd "$RUNNER_TEMP/base" && go build -trimpath -ldflags "-X main.version=before-$base" -o "$out/gc-base" ./cmd/gc)
+          (cd "$RUNNER_TEMP/head" && go build -trimpath -ldflags "-X main.version=after-$head" -o "$out/gc-head" ./cmd/gc && go test -c -o "$out/gc.test" ./cmd/gc)
+          cp "$(command -v dolt)" "$(command -v bd)" .
+          docker build -q -t road:1 .
+      - name: The whole road, four cities side by side
+        run: |
+          cd "$RUNNER_TEMP"
+          run() { docker run --rm --runtime "$2" --name "$1" road:1 tini -- bash /s/start.sh "${@:3}" >"$1.txt" 2>&1; echo "exit $?" >>"$1.txt"; }
+          run gvisor-before runsc bash /s/road.sh /opt/gc-base 2 &
+          run gvisor-after runsc bash /s/road.sh /opt/gc-head 2 &
+          wait
+          run linux-before runc bash /s/road.sh /opt/gc-base 2 &
+          run linux-after runc bash /s/road.sh /opt/gc-head 2 &
+          wait
+          for n in gvisor-before gvisor-after linux-before linux-after; do echo "=== $n"; cat "$n.txt"; done
+      - name: The package's tests and the Dolt measurement on both kernels
+        run: |
+          cd "$RUNNER_TEMP"
+          run() { docker run --rm --runtime "$2" --name "$1" road:1 tini -- bash /s/start.sh "${@:3}" >"$1.txt" 2>&1; echo "exit $?" >>"$1.txt"; }
+          P='^(TestManagedDoltLockHolderPIDs.*|TestManagedDoltSIGKILL.*|TestManagedDoltStartWaits.*|TestStopManagedDoltSIGKILLs.*|TestRecoverManagedDoltRestartsFrozen.*)$'
+          run tests-gvisor runsc sh /s/tests.sh "$P" &
+          run tests-linux runc sh /s/tests.sh "$P" &
+          wait
+          run second-gvisor runsc python3 -I /s/second.py
+          run second-linux runc python3 -I /s/second.py
+          for n in tests-gvisor tests-linux; do echo "=== $n"; grep -E '^ *---|^(PASS|FAIL|panic|exit)|_test.go' "$n.txt" | cut -c1-400; done
+          for n in second-gvisor second-linux; do echo "=== $n"; cat "$n.txt"; done
