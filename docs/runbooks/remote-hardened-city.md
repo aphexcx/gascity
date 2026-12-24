@@ -367,11 +367,11 @@ naming rule below: the listener answers 400 to a delivered sender whose name
 after the key id has a `.` or `..` segment, an empty segment, a backslash or a
 control character, and no rig of this city is named as a key id.
 Broadcasts with `--all` are local only. On B, a bare `gc mail reply <id>`
-answers A through B's context whose `city` is `a`. With no such context, or
-with two, it exits 1 and names the `gc --context <city> mail send` form. For a
-mail delivered through a directory key the From begins with the delivering
-key's id. When no context has that id as its `city`, the bare reply goes
-through the context that has it as its `name`, and drops one leading
+answers A through B's context whose `city` is `a`. With two such contexts it
+exits 1 and names the `gc --context <city> mail send` form. With none it does
+the same, except for a mail that the built-in mail provider stored through a
+directory key: its From begins with the delivering key's id, and the bare reply
+goes through the context that has that id as its `name`, dropping one leading
 `<that context's city>/` from the recipient. With key file `hub.pub` and a
 context `name = "hub"`, `city = "city"`, a mail from `hub/city/desk` is
 answered in `city`, to `desk`. Name a context after a key file only when both

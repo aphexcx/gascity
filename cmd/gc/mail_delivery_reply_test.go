@@ -24,9 +24,9 @@ import (
 // A registered city's key delivers mail to a hardened listener and does
 // nothing else there. These tests pin how gc answers a mail a peer's key
 // delivered here: through the context whose city, or else whose name, is the
-// delivering key's id, with one write, the mail POST. gc's remote send and its remote reply to a mail
-// stored in the peer are pinned by TestCmdMailSendRemote_PostsAndRenders and
-// TestCmdMailReplyRemote_Posts.
+// delivering key's id, with one write, the mail POST. gc's remote send and
+// its remote reply to a mail stored in the peer are pinned by
+// TestCmdMailSendRemote_PostsAndRenders and TestCmdMailReplyRemote_Posts.
 
 // testWriteGrant is the grant the recording client attaches to each write.
 var testWriteGrant = base64.RawURLEncoding.EncodeToString([]byte(`{"aud":"gc-city-write"}`)) + "." +
