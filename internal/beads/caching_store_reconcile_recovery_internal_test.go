@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -340,11 +341,15 @@ func TestReconcileDefersCloseWhenGetReturnsWrongID(t *testing.T) {
 
 // stopOnGetStore is a droppingListStore whose store goes away under a stop:
 // its first read by id orders the stop and then fails, as does every read by id
-// after it. With no stop to order it reads normally.
+// after it. With firstClosed, that first read still gets its answer: the ticket
+// was closed. With no stop to order it reads normally.
 type stopOnGetStore struct {
 	*droppingListStore
-	stop func()
-	gets int
+	stop        func()
+	firstClosed bool
+	closedID    string
+	gets        int
+	depLists    int
 }
 
 func (s *stopOnGetStore) Get(id string) (Bead, error) {
@@ -353,7 +358,18 @@ func (s *stopOnGetStore) Get(id string) (Bead, error) {
 		return s.droppingListStore.Get(id)
 	}
 	s.stop()
+	if s.firstClosed && s.gets == 1 {
+		s.closedID = id
+		b, err := s.droppingListStore.Get(id)
+		b.Status = "closed"
+		return b, err
+	}
 	return Bead{}, fmt.Errorf("getting bead %q: Dolt server unreachable", id)
+}
+
+func (s *stopOnGetStore) DepList(id, direction string) ([]Dep, error) {
+	s.depLists++
+	return s.droppingListStore.DepList(id, direction)
 }
 
 // cacheStops are the ways a cache's owner tells it to stop. The control tells
@@ -368,10 +384,13 @@ var cacheStops = []struct {
 	{"control: no stop", false, func(*CachingStore, context.CancelFunc) func() { return nil }},
 }
 
-// newStoppableCache primes a cache over one listed ticket and missing more,
-// all children of one parent, and then leaves the missing ones out of every
-// later list.
-func newStoppableCache(t *testing.T, missing int) (cache *CachingStore, backing *stopOnGetStore, parentID string, missingIDs []string, cancel context.CancelFunc, closed *[]string) {
+// stopMissing is how many cached tickets newStoppableCache's lists leave out.
+const stopMissing = 5
+
+// newStoppableCache primes a cache over one listed ticket and stopMissing more,
+// all children of one parent, and then leaves the latter out of every later
+// list.
+func newStoppableCache(t *testing.T) (cache *CachingStore, backing *stopOnGetStore, parentID string, missingIDs []string, cancel context.CancelFunc, closed *[]string) {
 	t.Helper()
 	mem := NewMemStore()
 	create := func(b Bead) string {
@@ -383,8 +402,8 @@ func newStoppableCache(t *testing.T, missing int) (cache *CachingStore, backing 
 	}
 	parentID = create(Bead{Title: "parent"})
 	create(Bead{Title: "listed", ParentID: parentID})
-	drop := make(map[string]struct{}, missing)
-	for i := range missing {
+	drop := make(map[string]struct{}, stopMissing)
+	for i := range stopMissing {
 		id := create(Bead{Title: fmt.Sprintf("missing %d", i), ParentID: parentID})
 		missingIDs = append(missingIDs, id)
 		drop[id] = struct{}{}
@@ -403,7 +422,7 @@ func newStoppableCache(t *testing.T, missing int) (cache *CachingStore, backing 
 		t.Fatalf("Prime: %v", err)
 	}
 	backing.dropFromList = drop
-	backing.gets = 0
+	backing.gets, backing.depLists = 0, 0
 	return cache, backing, parentID, missingIDs, cancel, closed
 }
 
@@ -424,7 +443,6 @@ func assertStillCached(t *testing.T, cache *CachingStore, ids []string) {
 // rows the store gave it.
 func TestStoppedCacheLeavesTheListRefresh(t *testing.T) {
 	t.Parallel()
-	const missing = 5
 	queries := []struct {
 		name  string
 		query func(parentID string) ListQuery
@@ -437,7 +455,7 @@ func TestStoppedCacheLeavesTheListRefresh(t *testing.T) {
 		for _, st := range cacheStops {
 			t.Run(q.name+"/"+st.name, func(t *testing.T) {
 				t.Parallel()
-				cache, backing, parentID, missingIDs, cancel, closed := newStoppableCache(t, missing)
+				cache, backing, parentID, missingIDs, cancel, closed := newStoppableCache(t)
 				backing.stop = st.stop(cache, cancel)
 
 				got, err := cache.List(q.query(parentID))
@@ -447,12 +465,12 @@ func TestStoppedCacheLeavesTheListRefresh(t *testing.T) {
 				if len(got) != q.rows {
 					t.Errorf("List returned %d rows, want the %d the store listed", len(got), q.rows)
 				}
-				want := missing
+				want := stopMissing
 				if st.stopped {
 					want = 1
 				}
 				if backing.gets != want {
-					t.Errorf("the refresh read %d of %d missing tickets one by one, want %d", backing.gets, missing, want)
+					t.Errorf("the refresh read %d of %d missing tickets one by one, want %d", backing.gets, stopMissing, want)
 				}
 				if len(*closed) != 0 {
 					t.Errorf("the refresh announced %v closed; no read confirmed any of them gone", *closed)
@@ -460,5 +478,87 @@ func TestStoppedCacheLeavesTheListRefresh(t *testing.T) {
 				assertStillCached(t, cache, missingIDs)
 			})
 		}
+	}
+}
+
+// TestStoppedReconcileReadsNoFurtherTicket is the same rule for the background
+// pass, which reads every ticket its full scan lacks one by one. A ticket it did
+// not get to is not a ticket that is gone: announcing it closed would write a
+// false bead.closed on the way down.
+func TestStoppedReconcileReadsNoFurtherTicket(t *testing.T) {
+	t.Parallel()
+	for _, st := range cacheStops {
+		t.Run(st.name, func(t *testing.T) {
+			t.Parallel()
+			cache, backing, _, missingIDs, cancel, closed := newStoppableCache(t)
+			backing.stop = st.stop(cache, cancel)
+
+			cache.runReconciliation()
+
+			want := stopMissing
+			if st.stopped {
+				want = 1
+				if backing.depLists != 0 {
+					t.Errorf("the pass read %d tickets' dependencies after the stop, want 0", backing.depLists)
+				}
+			}
+			if backing.gets != want {
+				t.Errorf("the pass read %d of %d missing tickets one by one, want %d", backing.gets, stopMissing, want)
+			}
+			if len(*closed) != 0 {
+				t.Errorf("the pass announced %v closed; no read confirmed any of them gone", *closed)
+			}
+			assertStillCached(t, cache, missingIDs)
+		})
+	}
+}
+
+// TestStoppedReconcileAnnouncesTheCloseItConfirmed is the other half: a ticket
+// the pass did read, and found closed by another process, is announced even
+// when the stop comes with that read. The next start loads active tickets only,
+// so nobody else would ever announce it.
+func TestStoppedReconcileAnnouncesTheCloseItConfirmed(t *testing.T) {
+	t.Parallel()
+	cache, backing, _, missingIDs, cancel, closed := newStoppableCache(t)
+	backing.stop, backing.firstClosed = cancel, true
+
+	cache.runReconciliation()
+
+	if backing.gets != 1 {
+		t.Errorf("the pass read %d missing tickets one by one, want 1", backing.gets)
+	}
+	if want := []string{backing.closedID}; !slices.Equal(*closed, want) {
+		t.Errorf("the pass announced %v closed, want %v, the one it confirmed", *closed, want)
+	}
+	assertStillCached(t, cache, slices.DeleteFunc(missingIDs, func(id string) bool { return id == backing.closedID }))
+}
+
+// rowDepsStore is a stopOnGetStore whose listed rows carry all their
+// dependencies, as the native and bd stores' rows do.
+type rowDepsStore struct{ *stopOnGetStore }
+
+func (rowDepsStore) listIncludesCompleteDependencies() bool { return true }
+
+// TestStoppedReconcileKeepsServingDependencies pins that a pass the stop
+// overtakes does not turn the cache off for dependencies: a store whose rows
+// carry them needs no read for that step, and a cache without them would send
+// every later dependency read to the store that is being stopped.
+func TestStoppedReconcileKeepsServingDependencies(t *testing.T) {
+	t.Parallel()
+	cache, backing, parentID, _, cancel, _ := newStoppableCache(t)
+	cache.backing = rowDepsStore{backing}
+	cache.runReconciliation()
+	if _, err := cache.DepList(parentID, "down"); err != nil || backing.depLists != 0 {
+		t.Fatalf("before the stop: DepList read the store %d time(s), err %v; want the cache's answer", backing.depLists, err)
+	}
+	backing.stop = cancel
+
+	cache.runReconciliation()
+
+	if _, err := cache.DepList(parentID, "down"); err != nil {
+		t.Fatalf("DepList: %v", err)
+	}
+	if backing.depLists != 0 {
+		t.Errorf("after a pass the stop overtook, DepList read the store %d time(s), want the cache's answer", backing.depLists)
 	}
 }
