@@ -2861,12 +2861,15 @@ Reply to a message. The reply is addressed to the original sender.
 
 Local replies inherit the original thread ID. A From of the form CITY/AGENT
 that is not a sender of this city is answered in CITY: the reply starts a new
-message in that city's inbox through the context whose city is CITY. The From
-alone chooses the city, so the answer goes to the city the From names, which
-may not be the city the mail came from. A sender name that contains a slash is
-read as CITY/AGENT. A From that a session or a configured agent of this city
-sent is answered here. If no context matches, two match, or the From also
-matches a local rig or session, the command exits with an error before sending.
+message in that city's inbox through the context whose city is CITY. If no
+context's city is CITY and CITY is the id of the registered key that delivered
+the mail, the reply goes through the context named CITY, and one leading
+"&lt;that context's city&gt;/" is dropped from AGENT. Otherwise the From alone
+chooses the city, so the answer goes to the city the From names, which may not
+be the city the mail came from. A sender name that contains a slash is read as
+CITY/AGENT. A From that a session or a configured agent of this city sent is
+answered here. If no context matches, two match, or the From also matches a
+local rig or session, the command exits with an error before sending.
 To choose the destination yourself, use gc --context CITY mail send AGENT.
 An unqualified From override is indistinguishable from local mail.
 A qualified override is trusted as written.
