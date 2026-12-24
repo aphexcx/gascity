@@ -146,10 +146,10 @@ func managedDoltPIDHoldsFile(pid int, procRoot string, want os.FileInfo) bool {
 // the file again within a fraction of a second, so a server that still has it
 // open after its SIGTERM grace is the holder.
 //
-// Every process seen with the file open counts as a holder, and so does a live
-// process of this user whose descriptors cannot all be read. Another user's
-// unreadable process is only counted in unreadOthers: an ordinary user can
-// never read root's, so counting those as holders would refuse for good
+// Every process seen with the file open counts as a holder. A live process of
+// this user whose descriptors cannot all be read may be one, and the gate
+// refuses on it. Another user's unreadable process is only counted: an ordinary
+// user can never read root's, so refusing on those would refuse for good
 // wherever root runs anything, init included. Should one of them hold the lock
 // after all, the server it is taken from is not writing the journal, and no new
 // server starts before the lock is free.
@@ -174,10 +174,11 @@ func managedDoltLockOpeners(want os.FileInfo, procRoot string) (managedDoltLockH
 		case managedDoltPIDOfOtherUser(pid, procRoot):
 			holders.unreadOthers++
 		default:
-			holders.pids = append(holders.pids, pid)
+			holders.unread = append(holders.unread, pid)
 		}
 	}
 	sort.Ints(holders.pids)
+	sort.Ints(holders.unread)
 	return holders, nil
 }
 

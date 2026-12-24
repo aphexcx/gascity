@@ -423,21 +423,49 @@ func addDescriptorLink(t *testing.T, root string, pid int, target func(link stri
 
 // addOtherUsersUnreadProcess lists a live process of another user whose
 // descriptors this user cannot read: init, or for root, who can read
-// everything, a made-up entry given away.
-func addOtherUsersUnreadProcess(t *testing.T, root string) {
+// everything, a made-up entry given away. It returns how many it listed, which
+// is none where init runs as this user.
+func addOtherUsersUnreadProcess(t *testing.T, root string) int {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		if err := os.Chown(addUnreadProcess(t, root, os.Getpid()), 65534, 65534); err != nil {
 			t.Fatalf("give proc entry away: %v", err)
 		}
-		return
+		return 1
 	}
 	if _, err := os.ReadDir("/proc/1/fd"); err == nil {
-		t.Skip("init's descriptors are readable here, so no other user's process is at hand")
+		t.Log("init's descriptors are readable here, so no other user's process is at hand")
+		return 0
 	}
 	if err := os.Symlink("/proc/1", filepath.Join(root, "1")); err != nil {
 		t.Fatalf("link init's proc entry: %v", err)
 	}
+	return 1
+}
+
+func requireOtherUsersUnreadProcess(t *testing.T, root string) {
+	t.Helper()
+	if addOtherUsersUnreadProcess(t, root) == 0 {
+		t.Skip("this case is about another user's process")
+	}
+}
+
+// removeSoleProcess takes the one process listed under root away again and
+// returns its PID.
+func removeSoleProcess(t *testing.T, root string) int {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("proc view = %v, %v; want one process", entries, err)
+	}
+	if err := os.Remove(filepath.Join(root, entries[0].Name())); err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(entries[0].Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
 }
 
 func openLockFile(t *testing.T, lockPath string) {
@@ -462,8 +490,10 @@ func TestManagedDoltLockHolderPIDsWithoutLockTable(t *testing.T) {
 	self := os.Getpid()
 	for name, tc := range map[string]struct {
 		arrange func(t *testing.T, root, lockPath string)
-		// wantSelf says this process counts as a holder beside the real one.
-		wantSelf         bool
+		// wantOpener and wantUnread say how this process is counted beside the
+		// real holder.
+		wantOpener       bool
+		wantUnread       bool
 		wantUnreadOthers int
 	}{
 		"sole opener": {
@@ -476,17 +506,17 @@ func TestManagedDoltLockHolderPIDsWithoutLockTable(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			wantSelf: true,
+			wantOpener: true,
 		},
 		"unread process of this user": {
-			arrange:  func(t *testing.T, root, _ string) { addUnreadProcess(t, root, self) },
-			wantSelf: true,
+			arrange:    func(t *testing.T, root, _ string) { addUnreadProcess(t, root, self) },
+			wantUnread: true,
 		},
 		"process of this user with one unread descriptor": {
 			arrange: func(t *testing.T, root, _ string) {
 				addDescriptorLink(t, root, self, func(link string) string { return link })
 			},
-			wantSelf: true,
+			wantUnread: true,
 		},
 		"descriptor closed since the listing": {
 			arrange: func(t *testing.T, root, _ string) {
@@ -494,7 +524,7 @@ func TestManagedDoltLockHolderPIDsWithoutLockTable(t *testing.T) {
 			},
 		},
 		"unread process of another user": {
-			arrange:          func(t *testing.T, root, _ string) { addOtherUsersUnreadProcess(t, root) },
+			arrange:          func(t *testing.T, root, _ string) { requireOtherUsersUnreadProcess(t, root) },
 			wantUnreadOthers: 1,
 		},
 	} {
@@ -503,17 +533,21 @@ func TestManagedDoltLockHolderPIDsWithoutLockTable(t *testing.T) {
 			holder := startTestDoltFlockHelper(t, dataDir, lockPath).cmd.Process.Pid
 			tc.arrange(t, useProcView(t, holder), lockPath)
 			want := []int{holder}
-			if tc.wantSelf {
+			var wantUnread []int
+			if tc.wantOpener {
 				want = append(want, self)
+				slices.Sort(want)
 			}
-			slices.Sort(want)
+			if tc.wantUnread {
+				wantUnread = []int{self}
+			}
 
 			holders, err := managedDoltLockHolderPIDs(lockPath, useMissingProcLocks(t))
 			if err != nil {
 				t.Fatalf("resolve lock holders without a lock table: %v", err)
 			}
-			if !slices.Equal(holders.pids, want) || holders.unreadOthers != tc.wantUnreadOthers || !holders.fromOpenFiles {
-				t.Fatalf("holders = %+v, want pids %v from the open files and %d unread of other users", holders, want, tc.wantUnreadOthers)
+			if !slices.Equal(holders.pids, want) || !slices.Equal(holders.unread, wantUnread) || holders.unreadOthers != tc.wantUnreadOthers || !holders.fromOpenFiles {
+				t.Fatalf("holders = %+v, want pids %v from the open files, %v unread and %d unread of other users", holders, want, wantUnread, tc.wantUnreadOthers)
 			}
 		})
 	}
@@ -547,8 +581,8 @@ func TestManagedDoltLockHolderPIDsWithoutLockTableSkipsEndedProcesses(t *testing
 	if err != nil {
 		t.Fatalf("resolve lock holders without a lock table: %v", err)
 	}
-	if !slices.Equal(holders.pids, []int{holder}) {
-		t.Fatalf("holders = %v, want [%d]: an ended process holds nothing", holders.pids, holder)
+	if !slices.Equal(holders.pids, []int{holder}) || len(holders.unread) != 0 {
+		t.Fatalf("holders = %+v, want [%d] and none unread: an ended process holds nothing", holders, holder)
 	}
 }
 
@@ -582,7 +616,7 @@ func TestManagedDoltSIGKILLLockGateWithoutLockTable(t *testing.T) {
 			wantBasis: "0 unreadable process(es) of other users",
 		},
 		"target is the sole opener beside an unread process of another user": {
-			arrange:   func(t *testing.T, root, _ string) { addOtherUsersUnreadProcess(t, root) },
+			arrange:   func(t *testing.T, root, _ string) { requireOtherUsersUnreadProcess(t, root) },
 			wantBasis: "1 unreadable process(es) of other users",
 		},
 		"second opener": {
@@ -596,18 +630,16 @@ func TestManagedDoltSIGKILLLockGateWithoutLockTable(t *testing.T) {
 		},
 		"unread process of this user": {
 			arrange:    func(t *testing.T, root, _ string) { addUnreadProcess(t, root, self) },
-			wantRefuse: fmt.Sprintf("other holder pid(s): [%d]", self),
+			wantRefuse: fmt.Sprintf("could not read the open files of pid(s) [%d]", self),
+		},
+		"target itself is unread": {
+			arrange: func(t *testing.T, root, _ string) {
+				addUnreadProcess(t, root, removeSoleProcess(t, root))
+			},
+			wantRefuse: "could not read the open files of pid(s) [",
 		},
 		"target does not have the file open": {
-			arrange: func(t *testing.T, root, _ string) {
-				entries, err := os.ReadDir(root)
-				if err != nil || len(entries) != 1 {
-					t.Fatalf("proc view = %v, %v; want the target alone", entries, err)
-				}
-				if err := os.Remove(filepath.Join(root, entries[0].Name())); err != nil {
-					t.Fatal(err)
-				}
-			},
+			arrange:    func(t *testing.T, root, _ string) { removeSoleProcess(t, root) },
 			wantRefuse: "no process seen has it open",
 		},
 		"target is another process than the one that was sent SIGTERM": {
@@ -689,7 +721,7 @@ func TestManagedDoltSIGKILLWithoutLockTableIsLogged(t *testing.T) {
 			if err := os.WriteFile(os.Getenv("GC_DOLT_PID_FILE"), []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
 				t.Fatalf("write pid file: %v", err)
 			}
-			addOtherUsersUnreadProcess(t, useProcView(t, pid))
+			unreadOthers := addOtherUsersUnreadProcess(t, useProcView(t, pid))
 			useMissingProcLocks(t)
 
 			if err := end(city, pid); err != nil {
@@ -699,7 +731,7 @@ func TestManagedDoltSIGKILLWithoutLockTableIsLogged(t *testing.T) {
 				t.Fatalf("sole lock opener pid %d still alive", pid)
 			}
 			doltLog := readManagedDoltTestLog(t)
-			for _, words := range []string{fmt.Sprintf("SIGKILL of dolt pid %d", pid), "1 unreadable process(es) of other users"} {
+			for _, words := range []string{fmt.Sprintf("SIGKILL of dolt pid %d", pid), fmt.Sprintf("%d unreadable process(es) of other users", unreadOthers)} {
 				if !strings.Contains(doltLog, words) {
 					t.Errorf("dolt log does not say %q:\n%s", words, doltLog)
 				}

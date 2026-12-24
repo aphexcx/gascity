@@ -151,11 +151,13 @@ func waitForManagedDoltDataDirLockFree(dataDir string, timeout time.Duration) er
 type managedDoltLockHolders struct {
 	pids []int
 	// fromOpenFiles says the kernel has no lock table, so pids are the
-	// processes seen with the lock file open and those of this user whose
-	// descriptors could not be read.
+	// processes seen with the lock file open.
 	fromOpenFiles bool
-	// unreadOthers counts the processes of other users whose descriptors could
-	// not be read. They are not in pids.
+	// unread are the live processes of this user whose descriptors could not
+	// be read.
+	unread []int
+	// unreadOthers counts the live processes of other users whose descriptors
+	// could not be read.
 	unreadOthers int
 }
 
@@ -164,7 +166,7 @@ func (h managedDoltLockHolders) source(procLocksPath string) string {
 	if !h.fromOpenFiles {
 		return procLocksPath
 	}
-	return fmt.Sprintf("the open files under %s, as %s does not exist: this user's unreadable processes count as holders, %d unreadable process(es) of other users do not", managedDoltProcRoot, procLocksPath, h.unreadOthers)
+	return fmt.Sprintf("the open files under %s, as %s does not exist; not counted: %d unreadable process(es) of other users", managedDoltProcRoot, procLocksPath, h.unreadOthers)
 }
 
 // waitManagedDoltSIGKILLLockGate gates a SIGKILL on the dolt exclusive store
@@ -226,9 +228,11 @@ func waitManagedDoltSIGKILLLockGateWithProcLocks(pid int, startTicks uint64, dat
 // measurement failure. An empty path means every held lock (if any) is held
 // solely by pid, so SIGKILL is safe; the holders are then the last reading.
 //
-// Holders read from the open files are confirmed only for the process that was
-// sent SIGTERM: the reading rests on that process having kept the lock file
-// open for the whole grace, which says nothing about a successor of its PID.
+// Holders read from the open files need two things more. Every live process of
+// this user must have been read, pid among them. And pid must still be the
+// process that was sent SIGTERM: the reading rests on that process having kept
+// the lock file open for the whole grace, which says nothing about a successor
+// of its PID.
 //
 //nolint:staticcheck // SA4023 on non-Linux builds only: there the holder lookup always fails closed (dolt_data_dir_lock_other.go).
 func managedDoltSIGKILLLockBlocker(dataDir string, pid int, startTicks uint64, procLocksPath string) (string, managedDoltLockHolders, error) {
@@ -239,11 +243,14 @@ func managedDoltSIGKILLLockBlocker(dataDir string, pid int, startTicks uint64, p
 		if err != nil {
 			return held, managedDoltLockHolders{}, err
 		}
+		if len(holders.unread) > 0 {
+			return held, holders, fmt.Errorf("could not read the open files of pid(s) %v; holders read from %s", holders.unread, holders.source(procLocksPath))
+		}
 		if len(holders.pids) != 1 || holders.pids[0] != pid {
 			return held, holders, nil
 		}
 		if holders.fromOpenFiles && (startTicks == 0 || readProcStartTimeTicks(pid) != startTicks) {
-			return held, holders, fmt.Errorf("pid %d is not known to be the process that was sent SIGTERM, and its lock was read from %s", pid, holders.source(procLocksPath))
+			return held, holders, fmt.Errorf("pid %d is not known to be the process that was sent SIGTERM; holders read from %s", pid, holders.source(procLocksPath))
 		}
 	}
 	return "", holders, nil
