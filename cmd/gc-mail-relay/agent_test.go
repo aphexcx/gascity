@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,11 +10,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/clientauth"
+	"github.com/gastownhall/gascity/internal/mailrelay/agent"
 	"github.com/spf13/cobra"
 )
 
@@ -147,6 +150,45 @@ func TestSendVerbRefusesAFolderAsAFile(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "state")); !os.IsNotExist(err) {
 		t.Fatalf("send made its state folder: %v", err)
+	}
+}
+
+// The send verb hands over everything its arguments name: --notify and every
+// --file, together and each without the other.
+func TestSendVerbHandsOverNotifyAndFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		notify bool
+		files  []string
+	}{
+		{"both", []string{"--notify", "--file=notes.txt", "--file=a,b.bin"}, true, []string{"notes.txt", "a,b.bin"}},
+		{"files alone", []string{"--file=notes.txt"}, false, []string{"notes.txt"}},
+		{"notify alone", []string{"--notify"}, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent []agent.Outgoing
+			cmd := sendCommand(func(string) string { return "" }, func(_ context.Context, _ agent.Settings, _ agent.Deps, m agent.Outgoing) (string, error) {
+				sent = append(sent, m)
+				return "MAILID", nil
+			})
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			dir, key := cityFiles(t, 0o600)
+			args := append([]string{"hub/writer", "--from=reader", "--subject=both", "--message=text"}, tc.args...)
+			cmd.SetArgs(append(args, settingArgs(dir, key)...))
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			want := []agent.Outgoing{{To: "hub/writer", From: "reader", Subject: "both", Body: "text", Notify: tc.notify, Files: tc.files}}
+			if !reflect.DeepEqual(sent, want) {
+				t.Fatalf("send was handed %+v, want %+v", sent, want)
+			}
+			if out.String() != "MAILID\n" {
+				t.Fatalf("send printed %q", out.String())
+			}
+		})
 	}
 }
 

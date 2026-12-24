@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/mail"
@@ -1427,4 +1428,186 @@ func TestAnUnreadableSavedFileIsRetriedNotRefused(t *testing.T) {
 	if sealed := sealedCopies(t, alpha); len(sealed) != 0 {
 		t.Fatalf("the sealed copy stayed after the late filing: %q", sealed)
 	}
+}
+
+// putFiles puts each file in a new folder, for a send to read, and returns
+// their paths.
+func putFiles(t *testing.T, files []attachment) []string {
+	t.Helper()
+	dir := t.TempDir()
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = putFile(t, dir, f.name, f.data)
+	}
+	return paths
+}
+
+// listHub puts hub on the wake list of a recipient in alpha, whose mail city
+// files: the list decides each turn asked for that recipient's mail.
+func listHub(alpha *cityFixture, city *cityAPI, recipient string) {
+	alpha.gc.lists = map[string][]string{recipient: {"city:hub"}}
+	alpha.gc.mailTo = city.recipientOf
+}
+
+// wantFilesAndOneWake checks that the mail alpha filed for recipient has both
+// things it was sent with: it names every file, each saved with its own
+// bytes, and it is the one mail alpha asked a turn for, which the recipient's
+// wake list gave.
+func wantFilesAndOneWake(t *testing.T, alpha *cityFixture, recipient string, got mail.Message, files []attachment) {
+	t.Helper()
+	saved := savedFiles(t, got.Body)
+	if len(saved) != len(files) || strings.Contains(got.Body, "GC-MAIL-RELAY FILES") {
+		t.Errorf("the filed mail names %d files, want %d in place of the files block: %.300q", len(saved), len(files), got.Body)
+	} else {
+		for i, f := range files {
+			data, err := os.ReadFile(saved[i].path)
+			if err != nil || !bytes.Equal(data, f.data) || filepath.Base(saved[i].path) != f.name || saved[i].size != f.size || saved[i].sha256 != hex.EncodeToString(f.sum[:]) {
+				t.Errorf("file %d, sent as %s with %d bytes, is filed as %+v holding %d bytes: %v", i+1, f.name, f.size, saved[i], len(data), err)
+			}
+		}
+	}
+	if cmds := alpha.gc.commands(); len(cmds) != 1 || !isWakeRequest(cmds[0], "hub", got.ID) {
+		t.Errorf("gc commands %q, want one wake request for %s", cmds, got.ID)
+	}
+	if woken := alpha.gc.wokenRecipients(); !slices.Equal(woken, []string{recipient}) {
+		t.Errorf("woken %q, want only %s", woken, recipient)
+	}
+}
+
+// deliverWithNotify sends one mail with files and notify set from hub to
+// alpha's reader, whose wake list names hub, through a real relay and into a
+// store that takes no body over maxStoreBody. It returns the mail alpha filed
+// once alpha has passed it, so any turn it asks for is asked by then.
+func deliverWithNotify(t *testing.T, body string, files []attachment) (*cityFixture, mail.Message) {
+	t.Helper()
+	hub, alpha, rel := sendPair(t)
+	city := newCityAPI(t, "alpha", "reader")
+	listHub(alpha, city, "reader")
+	_, err := Send(context.Background(), hub.settings, hub.deps(rel.transport, nil),
+		Outgoing{To: "alpha/reader", From: "writer", Subject: subjectSentinel, Body: body, Notify: true, Files: putFiles(t, files)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := start(t, alpha.settings, alpha.deps(rel.transport, storeLimited(city.transport())))
+	rel.recorder.await(t, "alpha to pass the mail", func() bool {
+		return slices.ContainsFunc(rel.recorder.reads(), func(after int64) bool { return after > 0 })
+	})
+	run.stop(t)
+	inbox := city.inbox("reader")
+	if len(inbox) != 1 {
+		t.Fatalf("alpha filed %d mails: %q", len(inbox), alpha.log.lines("drop "))
+	}
+	return alpha, inbox[0]
+}
+
+// One mail sent with both files and notify arrives with both: every file
+// saved and named in the filed mail, and one turn asked for that mail.
+func TestAMailWithFilesAndNotifyArrivesWithBoth(t *testing.T) {
+	files := []attachment{
+		attach("notes.txt", []byte("the build notes\n")),
+		attach("blob.bin", bytes.Repeat([]byte{0, 255, 9}, 1000)),
+	}
+	alpha, got := deliverWithNotify(t, bodySentinel, files)
+	if !strings.HasPrefix(got.Body, bodySentinel) {
+		t.Errorf("the filed body does not start with the sent body: %.300q", got.Body)
+	}
+	wantFilesAndOneWake(t, alpha, "reader", got, files)
+}
+
+// fullRoom is the size of the largest file a mail with no body text carries.
+const fullRoom = 96531
+
+// Notify takes no room from the files: with it set, a file of fullRoom bytes
+// goes with an empty body and arrives with the turn request, and one byte
+// more is refused in the same words as without it, before any request.
+func TestNotifyTakesNoRoomFromFiles(t *testing.T) {
+	hub, _ := pair(t)
+	over := []string{sizedFile(t, filepath.Join(t.TempDir(), "big.bin"), fullRoom+1)}
+	plain := refusedSend(t, hub, "", over)
+	if room := roomNamed(t, plain, fullRoom+1); room != fullRoom {
+		t.Fatalf("the refusal names room for %d bytes, want %d", room, fullRoom)
+	}
+	rel := newScriptedRelay()
+	_, err := Send(context.Background(), hub.settings, hub.deps(rel.transport(), nil),
+		Outgoing{To: "alpha/reader", From: "writer", Subject: subjectSentinel, Notify: true, Files: over})
+	if err == nil || err.Error() != plain.Error() || len(rel.recorder.all()) != 0 {
+		t.Fatalf("with notify, one byte over the room gave %v after %d requests, want %q before any", err, len(rel.recorder.all()), plain)
+	}
+
+	full := []attachment{attach("big.bin", bytes.Repeat([]byte{7}, fullRoom))}
+	alpha, got := deliverWithNotify(t, "", full)
+	wantFilesAndOneWake(t, alpha, "reader", got, full)
+}
+
+// sentWire has hub send m to alpha at the time now gives, and returns the
+// envelope hub posts, as a relay hands it on.
+func sentWire(t *testing.T, hub, alpha *cityFixture, now func() time.Time, m Outgoing) []byte {
+	t.Helper()
+	ring, err := loadKeyRing(alpha.settings.EncryptionKeysDir, alpha.id, alpha.public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	posted := newRecorder()
+	deps := hub.deps(posted.wrap(handlerTransport{http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = w.Write(ring.newestWire)
+	})}), nil)
+	deps.Now = now
+	if _, err := Send(context.Background(), hub.settings, deps, m); err != nil {
+		t.Fatal(err)
+	}
+	posts := posted.matching(http.MethodPost, "/envelopes")
+	if len(posts) != 1 {
+		t.Fatalf("hub posted %d envelopes", len(posts))
+	}
+	return posts[0].body
+}
+
+// A mail sent with both files and notify, set aside for an ambiguous
+// recipient and filed by the hourly retry, is late but whole: it names every
+// file, and its one turn is asked for when it is filed, not before.
+func TestSetAsideMailWithFilesAndNotifyIsFiledLateWithBoth(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		// The held read outlasts the hour, so the retry files the mail.
+		alpha.settings.Wait, alpha.settings.RequestLimit = 2*time.Hour, 3*time.Hour
+		clock := newTestClock()
+		files := []attachment{attach("late.txt", []byte("late file")), attach("late.bin", bytes.Repeat([]byte{0, 255}, 700))}
+		rel := newScriptedRelay()
+		rel.add(1, sentWire(t, hub, alpha, clock.Now, Outgoing{
+			To: "alpha/twin", From: "writer", Subject: subjectSentinel, Body: bodySentinel, Notify: true, Files: putFiles(t, files),
+		}))
+		ambiguous, fixed := newSessionCity(t, "twin", "twin"), newSessionCity(t, "twin")
+		listHub(alpha, fixed.cityAPI, "twin")
+		var resolved atomic.Bool
+		city := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if resolved.Load() {
+				return fixed.transport().RoundTrip(r)
+			}
+			return ambiguous.transport().RoundTrip(r)
+		})
+		run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), city)))
+		rel.recorder.await(t, "the mail to be set aside", func() bool {
+			return slices.Contains(rel.recorder.reads(), 1) || clock.elapsed() > 6*time.Minute
+		})
+		synctest.Wait()
+		if aside := alpha.log.lines("set-aside "); len(aside) != 1 {
+			t.Fatalf("set-aside log: %q", aside)
+		}
+		if cmds := alpha.gc.commands(); len(cmds) != 0 {
+			t.Fatalf("gc commands %q for a mail that is not filed", cmds)
+		}
+		resolved.Store(true)
+		<-time.After(time.Hour)
+		synctest.Wait()
+		run.stop(t)
+		inbox := fixed.inbox("twin")
+		if len(inbox) != 1 || len(alpha.log.lines("filed-late ")) != 1 {
+			t.Fatalf("the retry filed %d mails: %q", len(inbox), alpha.log.lines("filed-late "))
+		}
+		wantFilesAndOneWake(t, alpha, "twin", inbox[0], files)
+	})
 }

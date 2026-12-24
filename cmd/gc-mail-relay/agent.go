@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -58,6 +59,11 @@ mail sealed to it still opens. keygen contacts nobody.`,
 }
 
 func newSendCommand(getenv func(string) string) *cobra.Command {
+	return sendCommand(getenv, agent.Send)
+}
+
+// sendCommand is the send verb, handing the mail its arguments name to send.
+func sendCommand(getenv func(string) string, send func(context.Context, agent.Settings, agent.Deps, agent.Outgoing) (string, error)) *cobra.Command {
 	var from, subject, message string
 	var notify bool
 	var files []string
@@ -91,7 +97,7 @@ With --notify, an older receiving agent files neither the mail nor its files.`,
 			if from == "" {
 				from = defaultSender(getenv)
 			}
-			id, err := agent.Send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{
+			id, err := send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{
 				To: args[0], From: from, Subject: subject, Body: message, Notify: notify, Files: files,
 			})
 			if err != nil {
