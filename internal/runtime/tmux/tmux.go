@@ -79,6 +79,11 @@ var defaultNudgeSubmitKeySequence = []string{"Enter"}
 // the submit-confirm loop and the best-effort fallback re-send, and a re-sent
 // bare Enter would be swallowed exactly like the first one.
 //
+// That Escape is for an idle codex only. To a working one it means "interrupt":
+// the running turn is aborted and its work is lost. A working codex takes a lone
+// Enter and reads the message within its turn, so the key senders drop the
+// leading Escape while a turn runs (see submitKeysNow).
+//
 // This table does NOT yet contain an entry for the claude-specific stall
 // this patch was scoped to fix (ra-oudpha finding-3 / gascity#5012, #5013's
 // "LIVE RESIDUAL": a claude TUI composer left with pasted-but-unsubmitted
@@ -2716,13 +2721,67 @@ func recoverStagedDraft(sendSubmit func() error, wake func(), observe func() (pa
 }
 
 // paneBusy reports whether the target pane shows an active processing indicator
-// (Claude's live spinner / "esc to interrupt"). Used to confirm a submitted turn.
+// (Claude's live spinner / "esc to interrupt"). Used to confirm a submitted turn
+// and to keep Escape away from a running one (submitKeysNow).
 func (t *Tmux) paneBusy(target string) (bool, error) {
 	lines, err := t.CapturePaneLines(target, promptObservationLines)
 	if err != nil {
 		return false, err
 	}
 	return paneContainsBusyIndicator(lines), nil
+}
+
+// paneTitleEnd closes a read of the pane title. tmux can cut a format short, or
+// return it empty, once expanding it has taken too long, and still exit 0. A
+// read without this mark is no answer.
+const paneTitleEnd = "|gc-title-end"
+
+// paneTitleSpins reports whether the target pane's title starts with a Braille
+// spinner frame, as codex titles its pane for as long as a turn runs.
+//
+// codex needs this beside paneBusy, whose "esc to interrupt" it does not always
+// show: a running reasoning summary fills the status row and pushes the hint off
+// its end (CLI 0.170.0 and 0.177.4), and 0.170.0 has no hint on screen while
+// answer text streams. The title spun through all of these and never on an idle
+// pane. It outlives the process that set it, which is why a relaunch empties it
+// (RespawnPaneWithWorkDir).
+func (t *Tmux) paneTitleSpins(target string) (bool, error) {
+	out, err := t.run("display-message", "-p", "-t", paneTarget(target), "#{pane_title}"+paneTitleEnd)
+	if err != nil {
+		return false, fmt.Errorf("reading the title of pane %q: %w", target, err)
+	}
+	title, whole := strings.CutSuffix(strings.TrimRight(out, "\r\n"), paneTitleEnd)
+	if !whole {
+		return false, fmt.Errorf("reading the title of pane %q: tmux cut the answer short at %d bytes", target, len(out))
+	}
+	first, _ := utf8.DecodeRuneInString(title)
+	return first > '\u2800' && first <= '\u28ff', nil
+}
+
+// submitKeysNow returns the keys that submit to target at this moment: keys as
+// declared, or without their leading Escape while a turn runs there, which that
+// Escape would interrupt (see nudgeSubmitKeySequences). The key senders call it
+// for every submit, retries included, right before the first key, so a turn that
+// began after the paste is seen. A sequence with no leading Escape takes no look.
+//
+// A look that fails counts as a running turn. A wrong Escape costs a turn for
+// certain. A missing one costs an idle codex its message only where the lone
+// Enter is swallowed (#4706). CLI 0.170.0 and 0.177.4 took it in every try.
+func (t *Tmux) submitKeysNow(target string, keys []string) []string {
+	if len(keys) < 2 || keys[0] != "Escape" {
+		return keys
+	}
+	working, err := t.paneBusy(target)
+	if err == nil && !working {
+		working, err = t.paneTitleSpins(target)
+	}
+	if err != nil {
+		log.Printf("tmux nudge: target=%q reason=turn_look_failed; submitting without Escape: %v", target, err)
+	}
+	if working || err != nil {
+		return keys[1:]
+	}
+	return keys
 }
 
 // submitVerifyFamily identifies providers with an observable busy transition.
@@ -2800,8 +2859,10 @@ const nudgeSubmitKeySettle = 100 * time.Millisecond
 // multi-key sequence included: a prompt can come up during the settle pause,
 // and Enter on one picks its highlighted option. A refused look is returned as
 // it is and no further key is sent.
+//
+// A leading Escape is left out while a turn runs (see submitKeysNow).
 func (t *Tmux) sendNudgeSubmitSequence(target string, keys []string, look func() error) error {
-	for i, key := range keys {
+	for i, key := range t.submitKeysNow(target, keys) {
 		if i > 0 {
 			time.Sleep(nudgeSubmitKeySettle)
 		}
@@ -3175,6 +3236,15 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	idleBeforePaste := false
 	resumeDraft := false
 	lineReadEmpty := false
+	// turnInTitle reports a turn that only the title of a codex pane shows. Read
+	// as idle, it would leave a message that joined it unconfirmed, and the
+	// caller would send the message again.
+	turnInTitle := func() (bool, error) {
+		if family != "codex" {
+			return false, nil
+		}
+		return t.paneTitleSpins(target)
+	}
 	if verifySubmit {
 		content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 		if err != nil {
@@ -3320,7 +3390,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 		}
 		paneLines := strings.Split(runtime.RenderPeek(content).Output, "\n")
-		idleBeforePaste = !paneContainsBusyIndicator(paneLines)
+		titled, err := turnInTitle()
+		if err != nil {
+			log.Printf("tmux nudge: target=%q reason=title_unread; a running turn cannot be ruled out: %v", target, err)
+		}
+		idleBeforePaste = !paneContainsBusyIndicator(paneLines) && !titled && err == nil
 		lineReadEmpty = observed && draft == ""
 		// A paste or a resumed submit whose Enter lands in a prompt's hook
 		// phase can be queued behind the whole turn. Defer both, after the
@@ -3472,17 +3546,13 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// (recoverStagedDraft). Providers without a reliable indicator keep
 	// best-effort delivery.
 	submitKeys := t.nudgeSubmitKeySequence(target)
-	// RE-SEND HAZARD (noted, not redesigned): a submit sequence that leads with
-	// Escape is only safe to repeat while the pane is still idle. If the first
-	// attempt actually submitted and the pane went busy, a re-sent Escape is an
-	// INTERRUPT for the very TUIs that need the Escape (codex reads it as
-	// cancel), so a retry could kill the turn it just started. submitEnterAndConfirm
-	// re-checks busy before every re-send, which is why the verified path is safe
-	// — and why codex is on it (submitVerifyEligibleFamilies). The best-effort
-	// fallback below and NudgePane's retry loop do NOT re-check; they are safe
-	// only for single-key (plain Enter) sequences, which is what every family
-	// without a table entry has. Adding a multi-key entry for a family that is
-	// not submit-verify eligible would need that gap closed first.
+	// A sequence that leads with Escape is only safe while the pane is idle: to
+	// the TUIs that need the Escape it is an INTERRUPT during a turn, the running
+	// one or the one an earlier attempt just started. The key senders therefore
+	// look at the pane before every submit, first tries and re-sends alike, and
+	// leave the Escape out while a turn runs (submitKeysNow). That covers this
+	// path, the best-effort fallback below, NudgePane and the recovery of an
+	// earlier paste.
 	requireDetached := resumeDraft
 	// ownSubmitKeySent says a submit key of this delivery went out to its own
 	// paste. A look that let a submit through does not say so: the send after
@@ -3632,11 +3702,17 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			if !idleBeforePaste {
 				return true, nil // this turn predates the paste; no usable transition
 			}
+			// The title first: the capture checks that the paste is still
+			// gc's, and that answer has to cover the title too.
+			titled, titleErr := turnInTitle()
 			lines, err := capture()
+			if err == nil && !paneContainsBusyIndicator(lines) {
+				err = titleErr
+			}
 			if err != nil {
 				log.Printf("tmux nudge: cannot observe submit for %q: %v", target, err)
 			}
-			return paneContainsBusyIndicator(lines), err
+			return titled || paneContainsBusyIndicator(lines), err
 		}
 		submit, err := submitEnterAndConfirm(sendSubmit, wake, busy, time.Sleep)
 		submitted = submit == runtime.NudgeSubmitConfirmed
@@ -5961,6 +6037,11 @@ func (t *Tmux) RespawnPaneWithWorkDir(pane, workDir, command string) error {
 		args = append(args, "-c", workDir)
 	}
 	args = append(args, t.wrapPaneCommand(command))
+	// A pane title outlives the process that set it, and a starting codex does
+	// not always write one: in a new home it left the title alone until its
+	// first turn. A spinner from the turn this respawn kills must not make the
+	// new codex read as working (see paneTitleSpins).
+	args = append(args, ";", "select-pane", "-t", paneTarget(pane), "-T", "")
 	return t.resetPaneInput(pane, args...)
 }
 
