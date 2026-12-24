@@ -478,8 +478,10 @@ func TestReadBlockedVerdictAsksTheStoreBehindItsWrappers(t *testing.T) {
 		t.Errorf("with %q pinned: %+v, %v; want no verdict on it, and one on the next", rows[0].Title, got, err)
 	}
 	// A store that judges edges by the state of their targets alone has no verdict.
-	if got, err := ReadBlockedVerdict(WorkStore{NewMemStoreFrom(0, rows, nil)}, rows[:1]); err != nil || got[0].IsBlocked != nil {
-		t.Errorf("a store in memory answers %+v, %v; want the row as it was", got, err)
+	for _, name := range []string{"MemStore", "FileStore"} {
+		if got, err := ReadBlockedVerdict(WorkStore{seededMemoryReadyStore(t, name, rows, nil)}, rows[:1]); err != nil || got[0].IsBlocked != nil {
+			t.Errorf("%s answers %+v, %v; want the row as it was", name, got, err)
+		}
 	}
 }
 

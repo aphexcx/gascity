@@ -79,6 +79,14 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   2026-06-05). The wide-filesystem-search guard, the ordered lifecycle,
   Escalation and Context Exhaustion are unchanged. Fable 5.1 prompt audit
   hunks M1–M5 (citadel) / F-1–F-5 (jadegate).
+- **A city on the file store offers ready work by priority.** The file and memory
+  stores listed ready tickets in the order they were created and cut a limited
+  read before they had looked at the rest. They now sort by priority, creation
+  time and ID and cut after that. A cached answer over them also holds back a
+  ticket whose blocker is missing, lies in another store or closed as blocked, as
+  the direct answer already did. A ticket in progress that waits for a blocker
+  now reads as blocked there too, so the controller wakes no session for it, as
+  in a city on bd. Upstream #10209.
 
 ### Fixed
 

@@ -309,6 +309,11 @@ func ReadBlockedVerdict(store Store, items []Bead) ([]Bead, error) {
 	if cache, ok := store.(*CachingStore); ok {
 		store = followConditionalWritesResolveTarget(cache.Backing())
 	}
+	switch store.(type) {
+	case *MemStore, *FileStore:
+		// What they project for a cache is the state of the blockers, no verdict beside it.
+		return items, nil
+	}
 	reader, ok := store.(readyProjectionEnrichmentStore)
 	if !ok {
 		return items, nil
