@@ -311,16 +311,15 @@ func stampResolvedProviderSessionMetadata(meta map[string]string, resolved *conf
 // resume_style, resume_command, session_id_flag) wherever the freshly
 // resolved value differs from what is stored, mirroring the command refresh
 // so a provider switch in agent.toml is reflected on the session bead
-// (gc-rhp36). A successful resolution is authoritative for the resume keys,
-// and a named one for the family keys too: one it leaves empty clears the
-// stored value, so a previous provider's family or resume command does not
-// survive a switch or a config edit (#8539). A start-command resolution is
-// unnamed and keeps the stored name with its family: a wrapper's name alone
-// says nothing about the program, and GC_PROVIDER would stop naming a Claude
-// pane as one, which turns off the guards on a typed draft. It is diff-gated
-// (no write when unchanged, honoring the write-if-changed reconcile contract),
-// and a nil resolution queues nothing: a failed resolution must not wipe good
-// metadata.
+// (gc-rhp36). A successful resolution is authoritative for all seven keys: one
+// it leaves empty clears the stored value, so a previous provider's name,
+// family or resume command does not survive a switch or a config edit (#8539).
+// A resolution without a name (an agent's start_command, or the workspace's
+// without a provider) clears the name with the family, as a bead created under
+// it has neither: GC_PROVIDER then stays unset at the next start and the pane
+// is recognized by its program. It is diff-gated (no write when unchanged,
+// honoring the write-if-changed reconcile contract), and a nil resolution
+// queues nothing: a failed resolution must not wipe good metadata.
 //
 // session_id_flag is a peer projection field of resume_flag: the reactive
 // startup-death strip (stripSessionIDFlag via retryFreshStartAfterStaleKey)
@@ -337,15 +336,14 @@ func queueChangedResolvedProviderSessionMetadata(existing map[string]string, que
 			queue(key, value)
 		}
 	}
-	if name := strings.TrimSpace(resolved.Name); name != "" {
-		ancestor := strings.TrimSpace(resolved.BuiltinAncestor)
-		if ancestor == name {
-			ancestor = ""
-		}
-		queueChanged("provider", name)
-		queueChanged("provider_kind", resolvedProviderFamilyMetadata(resolved))
-		queueChanged("builtin_ancestor", ancestor)
+	name := strings.TrimSpace(resolved.Name)
+	ancestor := strings.TrimSpace(resolved.BuiltinAncestor)
+	if ancestor == name {
+		ancestor = ""
 	}
+	queueChanged("provider", name)
+	queueChanged("provider_kind", resolvedProviderFamilyMetadata(resolved))
+	queueChanged("builtin_ancestor", ancestor)
 	queueChanged("resume_flag", resolved.ResumeFlag)
 	queueChanged("resume_style", resolved.ResumeStyle)
 	queueChanged("resume_command", resolved.ResumeCommand)
@@ -2414,10 +2412,10 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 		// ones; sync here so the bead matches the current config. An empty
 		// resolved command and a nil resolution are ignored to avoid clobbering
 		// stored values when resolution fails transiently. A successful
-		// resolution refreshes the provider projection, clearing the family and
-		// resume fields it leaves empty (gc-rhp36, #8539); without it they
-		// freeze at their creation-time provider after an agent.toml provider
-		// switch while command alone follows.
+		// resolution refreshes the provider projection, clearing the fields it
+		// leaves empty (gc-rhp36, #8539); without it they freeze at their
+		// creation-time provider after an agent.toml provider switch while
+		// command alone follows.
 		if tp.Command != "" && b.Metadata["command"] != tp.Command {
 			queueMeta("command", tp.Command)
 		}
