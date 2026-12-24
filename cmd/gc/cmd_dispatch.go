@@ -168,6 +168,7 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		SkippedScopes:    skippedScopes,
 		SessionStore:     sessStore,
 		MailStore:        mailStore,
+		Events:           cliFactoryEventsRecorder(cityPath, cfg),
 		SessionIdleProbe: buildDispatchIdleProbe(cfg, cityPath),
 	}
 	return opts, cleanup, 0
@@ -240,6 +241,11 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 		now = time.Now().UTC()
 	}
 	opts.Now = now
+
+	if err := runDispatchMailTick(opts, stderr); err != nil {
+		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 
 	health, _, err := buildDispatchHealth(opts)
 	if err != nil {
