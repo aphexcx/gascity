@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/mail"
 )
 
 func shownStepRecordPathForTest(cityPath, sessionKey string) string {
@@ -1344,4 +1345,307 @@ func TestInjectShownStepPersistedOutputAndCompactSummary(t *testing.T) {
 			t.Fatalf("compaction summary quoting prompt step tag must not confirm; want full resend with fresh tag (tag1=%q, tag2=%q), got len=%d", tag1, tag2, len(second))
 		}
 	})
+}
+
+// shownHookTextForTest is the part of a hook output Claude Code puts before the
+// model: all of it up to 10,000 characters, otherwise a preview of the first
+// 2,000 that ends at a line end.
+func shownHookTextForTest(out string) string {
+	if len(out) <= 10_000 {
+		return out
+	}
+	cut := out[:2_000]
+	if i := strings.LastIndexByte(cut, '\n'); i > 1_000 {
+		cut = cut[:i]
+	}
+	return cut
+}
+
+func (f *injectShownFixture) enqueueNudgeForTest(t *testing.T, id, text string, age time.Duration) {
+	t.Helper()
+	item := newQueuedNudgeWithOptions("worker", text, "session", time.Now().Add(-age), queuedNudgeOptions{
+		ID:                id,
+		SessionID:         f.sessionBead.ID,
+		SessionName:       "worker-session",
+		ContinuationEpoch: "1",
+	})
+	if err := enqueueQueuedNudgeWithStore(f.city, beads.NudgesStore{Store: f.store}, item); err != nil {
+		t.Fatalf("enqueue %s: %v", id, err)
+	}
+}
+
+// drainShownNudges runs one prompt's drain and holds it to the rule that a
+// nudge is acknowledged only when the model was shown it: an acknowledged nudge
+// lies whole in the shown text, and any other is pending again and not printed.
+// It returns the output and the IDs this drain acknowledged. unshowable names a
+// nudge too long for any hook output to show whole.
+func (f *injectShownFixture) drainShownNudges(t *testing.T, conv string, nudges map[string]string, done map[string]bool, unshowable string) (string, []string) {
+	t.Helper()
+	out := f.runNudgeDrain(t, "", conv, f.transcriptPath)
+	shown := shownHookTextForTest(out)
+	pending, inFlight, dead, acks := snapshotNudgeDrainState(t, f.city, f.store, sortedInjectShownKeys(nudges))
+	if len(inFlight) != 0 || len(dead) != 0 {
+		t.Fatalf("nudges left in flight %v or dead %v after the drain", inFlight, dead)
+	}
+	var acked []string
+	for _, ack := range acks {
+		text := nudges[ack.ID]
+		printed := strings.Contains(out, text)
+		switch {
+		case done[ack.ID]:
+			if printed {
+				t.Fatalf("nudge %s was handed over a second time", ack.ID)
+			}
+		case ack.Status == "closed":
+			if ack.ID != unshowable && !strings.Contains(shown, text) {
+				t.Fatalf("nudge %s acknowledged outside the text the model was shown (output %d bytes, shown %d, nudge ends at byte %d)",
+					ack.ID, len(out), len(shown), strings.Index(out, text)+len(text))
+			}
+			done[ack.ID] = true
+			acked = append(acked, ack.ID)
+		default:
+			if !strings.Contains(","+strings.Join(pending, ",")+",", ","+ack.ID+",") {
+				t.Fatalf("nudge %s is neither acknowledged nor pending (pending %v)", ack.ID, pending)
+			}
+			if printed {
+				t.Fatalf("nudge %s was printed and stays pending", ack.ID)
+			}
+		}
+	}
+	return out, acked
+}
+
+// TestInjectShownStepAcknowledgesOnlyShownNudges: the held step and the queued
+// nudges share one hook output, and Claude Code shows only a preview of a long
+// one. A nudge, or the auto-handoff mail of a SessionStart, that falls outside
+// what is shown must stay queued.
+func TestInjectShownStepAcknowledgesOnlyShownNudges(t *testing.T) {
+	largeDesc := strings.Repeat("Detailed step instructions, one line of many.\n", 24*1024/46+1)
+	long := func(name string) string { return name + "-BEGIN " + strings.Repeat("x", 3*1024) + " " + name + "-END" }
+	confirmStep := func(t *testing.T, f *injectShownFixture, conv string) beads.Bead {
+		t.Helper()
+		_, step := f.createActiveStep(t, "Step 1: short", "Short body.")
+		appendTranscriptHookAttachment(t, f.transcriptPath, f.runNudgeDrain(t, "", conv, f.transcriptPath))
+		if silent := f.runNudgeDrain(t, "", conv, f.transcriptPath); silent != "" {
+			t.Fatalf("expected silence after the step was confirmed, got:\n%q", silent)
+		}
+		return step
+	}
+	wantAcked := func(t *testing.T, when string, got []string, want string) {
+		t.Helper()
+		if strings.Join(got, ",") != want {
+			t.Fatalf("%s acknowledged %v, want %s", when, got, want)
+		}
+	}
+
+	t.Run("edited_step_beside_two_nudges", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		step := confirmStep(t, f, "conv-shown")
+		if err := f.store.Update(step.ID, beads.UpdateOpts{Description: &largeDesc}); err != nil {
+			t.Fatalf("edit the step: %v", err)
+		}
+		nudges := map[string]string{"nudge-1": long("FIRST"), "nudge-2": "SECOND look at the build"}
+		f.enqueueNudgeForTest(t, "nudge-1", nudges["nudge-1"], 2*time.Minute)
+		f.enqueueNudgeForTest(t, "nudge-2", nudges["nudge-2"], time.Minute)
+
+		// The nudges have the first prompt to themselves, beside the pointer. The
+		// step's new text comes with the next.
+		done := map[string]bool{}
+		out, acked := f.drainShownNudges(t, "conv-shown", nudges, done, "")
+		wantAcked(t, "first prompt", acked, "nudge-1,nudge-2")
+		if !strings.Contains(out, formatWispStepPointer(&step)) {
+			t.Fatalf("first prompt does not name the step:\n%.600s", out)
+		}
+		out, _ = f.drainShownNudges(t, "conv-shown", nudges, done, "")
+		if !strings.Contains(out, largeDesc[:200]) || extractTrailingHookTag(out) == "" {
+			t.Fatalf("second prompt should carry the step's full text:\n%.600s", out)
+		}
+	})
+
+	t.Run("nudge_inside_the_preview_goes_with_the_long_step", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		step := confirmStep(t, f, "conv-preview")
+		if err := f.store.Update(step.ID, beads.UpdateOpts{Description: &largeDesc}); err != nil {
+			t.Fatalf("edit the step: %v", err)
+		}
+		nudges := map[string]string{"nudge-1": "FIRST look at the build"}
+		f.enqueueNudgeForTest(t, "nudge-1", nudges["nudge-1"], time.Minute)
+		out, acked := f.drainShownNudges(t, "conv-preview", nudges, map[string]bool{}, "")
+		wantAcked(t, "first prompt", acked, "nudge-1")
+		if !strings.Contains(out, largeDesc[:200]) || extractTrailingHookTag(out) == "" {
+			t.Fatalf("first prompt should carry the step's full text too:\n%.600s", out)
+		}
+	})
+
+	t.Run("nudges_too_long_together", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		confirmStep(t, f, "conv-many")
+		nudges := map[string]string{}
+		for i := 1; i <= 5; i++ {
+			id := fmt.Sprintf("nudge-%d", i)
+			nudges[id] = long(fmt.Sprintf("TEXT%d", i))
+			f.enqueueNudgeForTest(t, id, nudges[id], time.Duration(10-i)*time.Minute)
+		}
+		done := map[string]bool{}
+		_, acked := f.drainShownNudges(t, "conv-many", nudges, done, "")
+		wantAcked(t, "first prompt", acked, "nudge-1,nudge-2,nudge-3")
+		_, acked = f.drainShownNudges(t, "conv-many", nudges, done, "")
+		wantAcked(t, "second prompt", acked, "nudge-4,nudge-5")
+	})
+
+	t.Run("nudges_too_long_together_while_the_full_text_is_due", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_, step := f.createActiveStep(t, "Step 1: long", largeDesc)
+		nudges, done := map[string]string{}, map[string]bool{}
+		for i := 1; i <= 5; i++ {
+			id := fmt.Sprintf("nudge-%d", i)
+			nudges[id] = long(fmt.Sprintf("TEXT%d", i))
+			f.enqueueNudgeForTest(t, id, nudges[id], time.Duration(10-i)*time.Minute)
+		}
+		for _, want := range []string{"nudge-1,nudge-2,nudge-3", "nudge-4,nudge-5"} {
+			out, acked := f.drainShownNudges(t, "conv-many-due", nudges, done, "")
+			wantAcked(t, "prompt", acked, want)
+			if !strings.Contains(out, formatWispStepPointer(&step)) {
+				t.Fatalf("the prompt with %s does not name the step:\n%.600s", want, out)
+			}
+		}
+		out, _ := f.drainShownNudges(t, "conv-many-due", nudges, done, "")
+		if !strings.Contains(out, largeDesc[:200]) || extractTrailingHookTag(out) == "" {
+			t.Fatalf("the first prompt with room should carry the step's full text:\n%.600s", out)
+		}
+	})
+
+	t.Run("nudge_too_long_for_any_output_does_not_block_the_queue", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		confirmStep(t, f, "conv-huge")
+		nudges := map[string]string{"nudge-1": strings.Repeat("z", 12*1024), "nudge-2": "SECOND look at the build"}
+		f.enqueueNudgeForTest(t, "nudge-1", nudges["nudge-1"], 2*time.Minute)
+		f.enqueueNudgeForTest(t, "nudge-2", nudges["nudge-2"], time.Minute)
+		done := map[string]bool{}
+		_, acked := f.drainShownNudges(t, "conv-huge", nudges, done, "nudge-1")
+		wantAcked(t, "first prompt", acked, "nudge-1")
+		_, acked = f.drainShownNudges(t, "conv-huge", nudges, done, "")
+		wantAcked(t, "second prompt", acked, "nudge-2")
+	})
+
+	t.Run("pointer_gives_way_to_a_nudge_that_fits_only_alone", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_, step := f.createActiveStep(t, "Step 1: short", "Short body.")
+		f.runNudgeDrain(t, "", "conv-alone", f.transcriptPath)
+		if pointer := f.runNudgeDrain(t, "", "conv-alone", f.transcriptPath); pointer != formatWispStepPointer(&step) {
+			t.Fatalf("expected the pointer while the step is unconfirmed, got:\n%q", pointer)
+		}
+		nudges := map[string]string{"nudge-1": strings.Repeat("w", 9_750)}
+		f.enqueueNudgeForTest(t, "nudge-1", nudges["nudge-1"], time.Minute)
+		_, acked := f.drainShownNudges(t, "conv-alone", nudges, map[string]bool{}, "")
+		wantAcked(t, "prompt", acked, "nudge-1")
+	})
+
+	// Where gc cannot keep or trust its record, the step's full text is due on
+	// every prompt. It must never keep a nudge waiting.
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, f *injectShownFixture)
+	}{
+		{name: "recorded_step", setup: func(*testing.T, *injectShownFixture) {}},
+		{name: "unreadable_context_lost_count", setup: func(t *testing.T, f *injectShownFixture) {
+			if err := os.MkdirAll(injectShownFilePath(f.city, f.sessionBead.ID, injectShownContextLostSuffix), 0o755); err != nil {
+				t.Fatalf("block the context-lost count: %v", err)
+			}
+		}},
+		{name: "transcript_that_cannot_be_opened", setup: func(_ *testing.T, f *injectShownFixture) {
+			f.transcriptPath = filepath.Join(f.city, "missing.jsonl")
+		}},
+		{name: "no_transcript_path", setup: func(_ *testing.T, f *injectShownFixture) { f.transcriptPath = "" }},
+		{name: "record_folder_not_writable", setup: func(t *testing.T, f *injectShownFixture) {
+			dir := filepath.Join(f.city, ".gc", "inject", "shown")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("create the record folder: %v", err)
+			}
+			if err := os.Chmod(dir, 0o555); err != nil {
+				t.Fatalf("lock the record folder: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		}},
+	} {
+		t.Run("long_step_never_holds_a_nudge/"+tc.name, func(t *testing.T) {
+			f := seedInjectShownCity(t, "new", "claude")
+			_, step := f.createActiveStep(t, "Step 1: long", largeDesc)
+			tc.setup(t, f)
+			nudges, done := map[string]string{}, map[string]bool{}
+			for prompt := 1; prompt <= 2; prompt++ {
+				id := fmt.Sprintf("nudge-%d", prompt)
+				nudges[id] = long(fmt.Sprintf("TEXT%d", prompt))
+				f.enqueueNudgeForTest(t, id, nudges[id], time.Minute)
+				out, acked := f.drainShownNudges(t, "conv-repeat", nudges, done, "")
+				wantAcked(t, fmt.Sprintf("prompt %d", prompt), acked, id)
+				if !strings.Contains(out, formatWispStepPointer(&step)) {
+					t.Fatalf("prompt %d does not name the step:\n%.600s", prompt, out)
+				}
+			}
+			if out, _ := f.drainShownNudges(t, "conv-repeat", nudges, done, ""); !strings.Contains(out, largeDesc[:200]) {
+				t.Fatalf("a prompt without nudges should carry the step's full text:\n%.600s", out)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		desc      string
+		wantShown bool
+	}{
+		{name: "session_start_handoff_behind_a_long_step", desc: largeDesc},
+		{name: "session_start_handoff_behind_a_short_step", desc: "Short body.", wantShown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := seedInjectShownCity(t, "new", "claude")
+			t.Setenv(managedSessionHookEnv, "1")
+			t.Setenv(startupPromptDeliveredEnv, "1")
+			f.createActiveStep(t, "Step 1: session start", tc.desc)
+			handoff, err := f.store.Create(beads.Bead{
+				Title:    "HANDOFF: context cycle",
+				Type:     "message",
+				Assignee: "worker",
+				From:     "worker",
+				Labels:   []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+			})
+			if err != nil {
+				t.Fatalf("create auto handoff: %v", err)
+			}
+			archived := func() bool {
+				t.Helper()
+				b, err := f.store.Get(handoff.ID)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", handoff.ID, err)
+				}
+				return b.Status == "closed"
+			}
+			var hook struct {
+				Output struct {
+					Context string `json:"additionalContext"`
+				} `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal([]byte(runPrimeHookForTest(t, "conv-start")), &hook); err != nil {
+				t.Fatalf("SessionStart output is not one JSON document: %v", err)
+			}
+			line := "- " + handoff.ID + " "
+			if !strings.Contains(hook.Output.Context, line) {
+				t.Fatalf("SessionStart output has no handoff %s:\n%.600s", handoff.ID, hook.Output.Context)
+			}
+			shown := strings.Contains(shownHookTextForTest(hook.Output.Context), line)
+			if shown != tc.wantShown {
+				t.Fatalf("handoff shown = %v, want %v (output %d bytes)", shown, tc.wantShown, len(hook.Output.Context))
+			}
+			if archived() != shown {
+				t.Fatalf("handoff mail archived = %v although shown = %v (output %d bytes)", archived(), shown, len(hook.Output.Context))
+			}
+			if shown {
+				return
+			}
+			// The mail is still unread, so the first prompt shows and archives it.
+			if out := f.runMailCheck(t, "", "conv-start", f.transcriptPath); !strings.Contains(out, line) || !archived() {
+				t.Fatalf("first prompt should show and archive the handoff, archived = %v:\n%s", archived(), out)
+			}
+		})
+	}
 }

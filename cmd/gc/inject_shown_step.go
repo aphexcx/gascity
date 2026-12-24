@@ -27,9 +27,33 @@ import (
 //   - Full step text again whenever the ticket ID, title, or description
 //     changes, or after any T1 Rule 5 loss of context.
 //
-// All new work (transcript read, record load, record save) runs BEFORE the
-// nudge drain claims queued nudges, and returns a nil post-write callback so
-// nothing new runs between claim and ack.
+// All transcript reads and record loads and saves run BEFORE the nudge drain
+// claims queued nudges. Between claim and write the drain only sizes its output
+// (makeRoom) and, when the nudges need the full text's room, saves the record
+// once more without it. It gives back the nudges that do not fit after it has
+// written and acknowledged the rest.
+
+const (
+	// Claude Code shows a hook's text whole up to 10,000 characters. It saves a
+	// longer one to a file and shows a preview, the first 2,000 characters up to
+	// a line end. Both limits are compared with bytes here, of which a text never
+	// has fewer than characters.
+	hookTextWholeBytes   = 10_000
+	hookTextPreviewBytes = 2_000
+)
+
+// hookTextShown reports whether the model is shown the first end bytes of a
+// hook output of total bytes.
+func hookTextShown(end, total int) bool {
+	return total <= hookTextWholeBytes || end <= hookTextPreviewBytes
+}
+
+// injectShownEnabled reports whether hook_text "new" is on for the Claude Code
+// session this hook runs in.
+func injectShownEnabled(cityPath string) bool {
+	_, enabled := resolveInjectShownSessionContext(cityPath, "")
+	return enabled
+}
 
 type injectShownStepPending struct {
 	TagHash     string    `json:"tag_hash"`
@@ -51,6 +75,62 @@ type injectShownStepRecord struct {
 	ConfirmedAt          time.Time                `json:"confirmed_at,omitempty"`
 	Pending              []injectShownStepPending `json:"pending,omitempty"`
 	UpdatedAt            time.Time                `json:"updated_at"`
+}
+
+// promptStepInjection is the active step's part of a prompt hook's output.
+type promptStepInjection struct {
+	text      string
+	delivered func() // records text as written; nil when there is nothing to record
+	// limited says that hook_text "new" is on for a Claude Code session: the
+	// drain then acknowledges only the nudges the model is shown (makeRoom).
+	limited bool
+	// pointer stands in for text when the nudges need its room.
+	pointer string
+	// withhold takes back the record that text was sent, so that a later prompt
+	// sends it; nil when there is no such record.
+	withhold func()
+}
+
+// makeRoom splits claimed nudges into those the model is shown whole in one
+// hook output and those that wait for the next prompt, and shortens the step's
+// part of that output as they need.
+//
+// Nudges go first, because nothing says when the step's full text is out of the
+// way: it is due again on every prompt while gc cannot keep or trust its record.
+// Every output therefore hands over at least one nudge. A nudge too long for any
+// output goes alone, shown only in part; held back, it would hold back every
+// nudge behind it for good.
+func (s *promptStepInjection) makeRoom(prefix string, items []queuedNudge) (fit, held []queuedNudge) {
+	for _, try := range []struct {
+		atLeast int
+		texts   []string
+	}{
+		{len(items), []string{s.text, s.pointer, ""}},
+		{1, []string{s.pointer, ""}},
+	} {
+		for _, text := range try.texts {
+			for n := len(items); n >= try.atLeast; n-- {
+				end := len(prefix) + len(formatNudgeInjectOutput(items[:n]))
+				if hookTextShown(end, end+len(text)) {
+					s.sayInstead(text)
+					return items[:n], items[n:]
+				}
+			}
+		}
+	}
+	s.sayInstead("")
+	return items[:1], items[1:]
+}
+
+// sayInstead replaces the step's part of the output before it is written.
+func (s *promptStepInjection) sayInstead(text string) {
+	if text == s.text {
+		return
+	}
+	s.text, s.delivered = text, nil
+	if s.withhold != nil {
+		s.withhold()
+	}
 }
 
 func hookTranscriptPath(hookInput []byte) string {
@@ -227,20 +307,21 @@ func applyConfirmedPendingStepBlocks(rec *injectShownStepRecord, confirmedHashes
 
 // prepareStepInjectionForPrompt computes the active-step block for the
 // UserPromptSubmit nudge drain hook. When hook_text="new" is disabled, the
-// provider is non-Claude, hookFormat is non-empty, or stdin carries no
-// transcript_path, it delegates directly to wispStepInjectionForPrompt.
+// provider is non-Claude, or hookFormat is non-empty, it delegates directly to
+// wispStepInjectionForPrompt. When stdin carries no transcript_path, it decides
+// as that function does, by its marker.
 //
-// When active, all transcript reading and .step.json loading/saving happens
-// before returning (before claimDueQueuedNudgesForTarget) and the returned
-// callback is nil so nothing new runs between the nudge claim and ack.
-func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat string, contextHookInput []byte, conversationID string) (string, func()) {
+// Otherwise it reads the transcript and loads and saves .step.json before it
+// returns, so before the drain claims its nudges. Only withhold saves later.
+func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat string, contextHookInput []byte, conversationID string) promptStepInjection {
 	convKey := wispStepConversationKey(target.continuationEpoch, conversationID)
-	fallback := func() (string, func()) {
-		return wispStepInjectionForPrompt(
+	fallback := func() promptStepInjection {
+		text, delivered := wispStepInjectionForPrompt(
 			target.cityPath,
 			firstNonEmpty(target.sessionID, targetID),
 			convKey,
 		)
+		return promptStepInjection{text: text, delivered: delivered}
 	}
 
 	// Claude Code UserPromptSubmit hooks use plain text (empty hookFormat).
@@ -268,17 +349,26 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 	// delivery; keep the fork's present marker and pointer behavior.
 	transcriptPath := hookTranscriptPath(contextHookInput)
 	if transcriptPath == "" {
-		return fallback()
-	}
-
-	b := resolveWispStepForInjection(target.cityPath)
-	if b == nil {
-		return "", nil
+		b := resolveWispStepForInjection(target.cityPath)
+		if b == nil {
+			return promptStepInjection{limited: true}
+		}
+		text, delivered := wispStepPromptInjection(
+			wispStepStateCityPath(target.cityPath),
+			firstNonEmpty(target.sessionID, targetID),
+			convKey, b,
+		)
+		return promptStepInjection{text: text, delivered: delivered, limited: true, pointer: formatWispStepPointer(b)}
 	}
 
 	sessionKey := firstNonEmpty(target.sessionID, injectShownSessionKey(targetID, os.Getenv))
+	b := resolveWispStepForInjection(target.cityPath)
+	if b == nil {
+		return promptStepInjection{limited: true}
+	}
+	pointer := formatWispStepPointer(b)
 	if sessionKey == "" || convKey == "" {
-		return formatWispStepReminder(b), nil
+		return promptStepInjection{text: formatWispStepReminder(b), limited: true, pointer: pointer}
 	}
 
 	contextLostCount, contextLostOK := readInjectContextLostCount(cityPath, sessionKey)
@@ -334,7 +424,7 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 		if contextLostOK {
 			saveInjectShownStepRecord(cityPath, sessionKey, rec)
 		}
-		return "", nil
+		return promptStepInjection{limited: true}
 	}
 
 	// Ticket ID, title, or description changed: drop previous step confirmation
@@ -352,15 +442,16 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 		if contextLostOK {
 			saveInjectShownStepRecord(cityPath, sessionKey, rec)
 		}
-		return formatWispStepPointer(b), nil
+		return promptStepInjection{text: pointer, limited: true, pointer: pointer}
 	}
 
 	// Emit full step text with a fresh trailing tag and persist .step.json
 	// before the nudge claim runs.
 	tag, tagHash, ok := newInjectHookTag()
 	if !ok {
-		return formatWispStepReminder(b), nil
+		return promptStepInjection{text: formatWispStepReminder(b), limited: true, pointer: pointer}
 	}
+	step := promptStepInjection{text: formatInjectStepBlock(b, tag), limited: true, pointer: pointer}
 	if contextLostOK {
 		rec.Pending = append(rec.Pending, injectShownStepPending{
 			TagHash:     tagHash,
@@ -370,8 +461,12 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 			SentAt:      injectShownNow().UTC(),
 		})
 		saveInjectShownStepRecord(cityPath, sessionKey, rec)
+		step.withhold = func() {
+			rec.Pending = rec.Pending[:len(rec.Pending)-1]
+			saveInjectShownStepRecord(cityPath, sessionKey, rec)
+		}
 	}
-	return formatInjectStepBlock(b, tag), nil
+	return step
 }
 
 // preparePrimeStepInjection formats the active-step block for SessionStart
