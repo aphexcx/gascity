@@ -304,12 +304,17 @@ func (c *CachingStore) cacheServableForListQueryLocked(query ListQuery) bool {
 	return slices.Contains(partialPrimeStatuses, query.Status)
 }
 
+// refreshCachedBeads merges a live list's rows into the cache and returns the
+// rows to serve. Cached tickets the list should have held and did not are read
+// first (readEach), to learn whether they changed or are gone. Once the cache's
+// owner is told to stop no further one is read; a ticket left unread keeps its
+// cached row, as one whose read failed does.
 func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, items []Bead) []Bead {
 	refreshedParents := make(map[string]Bead)
 	removedParents := make(map[string]struct{})
 	refreshedLiveMissing := make(map[string]Bead)
 	removedLiveMissing := make(map[string]struct{})
-	c.readEach(c.staleParentCacheIDs(query.ParentID, items), nil, func(id string, fresh Bead, err error) {
+	c.readEach(c.staleParentCacheIDs(query.ParentID, items), func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedParents[id] = cloneBead(fresh)
@@ -319,7 +324,7 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 			c.recordProblem("refresh parent cache during list", fmt.Errorf("%s: %w", id, err))
 		}
 	})
-	c.readEach(c.staleLiveCacheIDs(query, items), nil, func(id string, fresh Bead, err error) {
+	c.readEach(c.staleLiveCacheIDs(query, items), func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedLiveMissing[id] = cloneBead(fresh)

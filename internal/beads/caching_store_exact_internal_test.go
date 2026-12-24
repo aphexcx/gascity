@@ -17,7 +17,8 @@ import (
 type countingBD struct {
 	mu       sync.Mutex
 	status   map[string]string
-	failList bool // a list by ids fails
+	garbled  string // the row a list by ids cannot give: bd's answer for it does not parse
+	failList bool   // a list by ids fails
 	calls    []string
 	onList   func() // called at each list by ids
 }
@@ -66,6 +67,9 @@ func (f *countingBD) run(_, _ string, args ...string) ([]byte, error) {
 	rows := make([]string, len(ids))
 	for i, id := range ids {
 		rows[i] = f.row(id)
+		if id == f.garbled {
+			rows[i] = fmt.Sprintf(`{"id":%q,"title":7}`, id)
+		}
 	}
 	return []byte("[" + strings.Join(rows, ",") + "]"), nil
 }
@@ -197,18 +201,85 @@ func TestReconcileVerifiesDeletedRecordsInBatches(t *testing.T) {
 	}
 }
 
-// A cache that is replaced in the middle of the check stops checking, and does
-// not install what its list said when the check began.
-func TestReconcileStopsVerifyingWhenItsCacheIsReplaced(t *testing.T) {
+// A pass whose cache is stopped or replaced while it checks a batch reads no
+// further one. It keeps what it has learned: the records of that batch are gone
+// and announced, and nobody else would announce them. The others stay cached.
+func TestStoppedReconcileKeepsTheBatchItRead(t *testing.T) {
 	bd, cache, closed := manyDeleted(t)
-	done := make(chan struct{})
-	bd.onList = sync.OnceFunc(func() { close(done) })
-	cache.runReconciliationUntil(done)
+	bd.onList = cache.StopReconciler
+	cache.runReconciliation()
 	if calls := bd.programs(); len(calls) != 3 {
 		t.Errorf("%d programs, want 3: two for the full list and the batch that was running", len(calls))
 	}
-	if held := cachedOpen(cache); len(held) != 1501 || len(*closed) != 0 {
-		t.Errorf("the stopped pass left %d records and announced %d closes, want 1501 and none", len(held), len(*closed))
+	if held := cachedOpen(cache); len(held) != 1001 || len(*closed) != 500 {
+		t.Errorf("the stopped pass left %d records and announced %d closes, want 1001 and 500", len(held), len(*closed))
+	}
+	if deferred := cache.Stats().ReconcileCloseDeferrals; deferred != 1000 {
+		t.Errorf("%d records count as deferred, want the 1000 that were not read", deferred)
+	}
+}
+
+// A batch may bring back all rows but one. When the stop comes with it, the one
+// is not asked for again, and every close the others confirm is announced once.
+func TestStoppedReconcileAnnouncesTheClosesOfAPartialBatch(t *testing.T) {
+	bd := &countingBD{status: map[string]string{"gc-0": "open", "gc-garbled": "open"}}
+	var want []string
+	for i := range 50 {
+		id := fmt.Sprintf("gc-closed-%d", i)
+		bd.status[id] = "open"
+		want = append(want, id)
+	}
+	slices.Sort(want)
+	var closed []string
+	cache := NewCachingStoreForTest(NewBdStore(t.TempDir(), bd.run), func(eventType, id string, _ json.RawMessage) {
+		if eventType == "bead.closed" {
+			closed = append(closed, id)
+		}
+	})
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for id := range bd.status {
+		if id != "gc-0" {
+			bd.status[id] = "closed"
+		}
+	}
+	bd.programs()
+	bd.garbled, bd.onList = "gc-garbled", cache.StopReconciler
+
+	cache.runReconciliation()
+
+	if calls := bd.programs(); len(calls) != 3 {
+		t.Errorf("%d programs, want 3: two for the full list and the batch that was running:\n%s", len(calls), strings.Join(calls, "\n"))
+	}
+	slices.Sort(closed)
+	if !slices.Equal(closed, want) {
+		t.Errorf("the pass announced %d closes %v, want each of the 50 it confirmed once", len(closed), closed)
+	}
+	if held := cachedOpen(cache); !slices.Equal(held, []string{"gc-0", "gc-garbled"}) {
+		t.Errorf("the cache holds %v as open, want gc-0 and gc-garbled, which no read confirmed closed", held)
+	}
+	if deferred := cache.Stats().ReconcileCloseDeferrals; deferred != 1 {
+		t.Errorf("%d records count as deferred, want 1", deferred)
+	}
+}
+
+// A live list looks for the stop too: when its list by ids fails as the stop
+// comes, it does not go on to ask for the records one by one.
+func TestStoppedLiveListReadsNoRecordOnItsOwn(t *testing.T) {
+	bd := &countingBD{status: map[string]string{"gc-1": "open", "gc-2": "blocked", "gc-3": "deferred", "gc-4": "blocked"}}
+	cache := primedCache(t, bd)
+	bd.failList, bd.onList = true, cache.StopReconciler
+
+	got, err := cache.List(ListQuery{Status: "open", Live: true})
+	if err != nil || !slices.Equal(ids(got), []string{"gc-1"}) {
+		t.Fatalf("live open list = %v, %v, want gc-1", ids(got), err)
+	}
+	if calls := bd.programs(); len(calls) != 2 {
+		t.Errorf("%d programs, want 2: the list and the list by ids that failed:\n%s", len(calls), strings.Join(calls, "\n"))
+	}
+	if held := cachedOpen(cache); len(held) != 4 {
+		t.Errorf("the cache holds %v, want all four", held)
 	}
 }
 

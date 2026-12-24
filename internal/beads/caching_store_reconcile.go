@@ -82,7 +82,7 @@ func (c *CachingStore) reconcileLoop(ctx context.Context, stagger time.Duration)
 		}
 
 		if c.nextReconcileDelay(time.Now()) == 0 && c.reconciling.CompareAndSwap(false, true) {
-			c.runReconciliationUntil(ctx.Done())
+			c.runReconciliation()
 			c.reconciling.Store(false)
 		}
 
@@ -287,12 +287,7 @@ func (c *CachingStore) nextReconcileDelay(now time.Time) time.Duration {
 	return dueAt.Sub(now)
 }
 
-func (c *CachingStore) runReconciliation() { c.runReconciliationUntil(nil) }
-
-// runReconciliationUntil is one reconcile pass. When done closes while the pass
-// verifies the rows its list did not return, the pass ends there and changes
-// nothing: the cache is no longer in use.
-func (c *CachingStore) runReconciliationUntil(done <-chan struct{}) {
+func (c *CachingStore) runReconciliation() {
 	start := time.Now()
 
 	c.mu.RLock()
@@ -331,16 +326,23 @@ func (c *CachingStore) runReconciliationUntil(done <-chan struct{}) {
 		freshByID[b.ID] = cloneBead(b)
 	}
 
-	confirmedClosed, verified := c.recoverMissingFromList(freshByID, done)
-	if !verified {
-		return
-	}
+	confirmedClosed := c.recoverMissingFromList(freshByID)
+	// A pass the owner's stop overtakes reads nothing more, and merges what it
+	// has as if those reads had failed. It is not dropped: a close it confirmed
+	// is announced by nobody else, as the next start loads active tickets only.
+	// Dependencies that came with the rows are still taken: without them the
+	// cache would send every later dependency read to the store being stopped.
+	stopped := c.ownerStopped()
 
-	depMap, depsComplete, depErr := c.fetchDepsForBeads(freshByID)
-	if depErr != nil {
-		c.recordProblem("refresh dep cache during reconcile", depErr)
+	var depMap map[string][]Dep
+	useFreshDeps := false
+	if !stopped || c.depsComeWithRows() {
+		fetched, depsComplete, depErr := c.fetchDepsForBeads(freshByID)
+		if depErr != nil {
+			c.recordProblem("refresh dep cache during reconcile", depErr)
+		}
+		depMap, useFreshDeps = fetched, depsComplete && depErr == nil
 	}
-	useFreshDeps := depsComplete && depErr == nil
 
 	// Project after the deps read (see applyReadyProjection). The reconcile
 	// pass never marked the snapshot partial on an enrichment failure — the
@@ -348,7 +350,10 @@ func (c *CachingStore) runReconciliationUntil(done <-chan struct{}) {
 	// completeness verdict and keeps only the problem-log entry.
 	// Its backing read still counts toward the latency that sets the cadence.
 	projectStart := time.Now()
-	enriched, _ := c.applyReadyProjection("reconcile ready projection", fresh)
+	enriched := fresh
+	if !stopped {
+		enriched, _ = c.applyReadyProjection("reconcile ready projection", fresh)
+	}
 	bdLatency := listLatency + time.Since(projectStart)
 	for _, b := range enriched {
 		if _, kept := freshByID[b.ID]; kept {
@@ -374,6 +379,16 @@ func (c *CachingStore) runReconciliationUntil(done <-chan struct{}) {
 	// closed; its close is still queued, and a pass with no other change has
 	// nothing else to drain it.
 	c.announceUnannouncedCloses()
+}
+
+// depsComeWithRows reports whether fetchDepsForBeads answers from the rows it
+// is given, without a read of the backing store.
+func (c *CachingStore) depsComeWithRows() bool {
+	if _, reads := c.backing.(cacheDependencySnapshotStore); reads {
+		return false
+	}
+	_, ok := c.backing.(listDependencyCompletenessStore)
+	return ok
 }
 
 // mergeAction is what the reconcile merge does with one id.
@@ -782,8 +797,10 @@ func (c *CachingStore) depsForReconcileLocked(id string, freshBead Bead, depMap 
 //
 // The candidates are read with readEach: records deleted behind the cache's back
 // come by the thousand, and a bd store starts a program for every single read.
-// The second result is false when done closed before all of them were read.
-func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead, done <-chan struct{}) (map[string]Bead, bool) {
+//
+// Once the cache's owner is told to stop no further ticket is read; one left
+// unread is merged back as one whose read failed is.
+func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[string]Bead {
 	c.mu.RLock()
 	candidates := make(map[string]Bead)
 	for id, b := range c.beads {
@@ -797,24 +814,16 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead, done <-
 	}
 	c.mu.RUnlock()
 	if len(candidates) == 0 {
-		return nil, true
+		return nil
 	}
 	ids := make([]string, 0, len(candidates))
 	for id := range candidates {
 		ids = append(ids, id)
 	}
-	stopped := func() bool {
-		select {
-		case <-done:
-			return true
-		default:
-			return false
-		}
-	}
 	var confirmedClosed map[string]Bead
 	var recoveredAlive int64
 	var deferredClose int64
-	verified := c.readEach(ids, stopped, func(id string, bead Bead, err error) {
+	unread := c.readEach(ids, func(id string, bead Bead, err error) {
 		cached := candidates[id]
 		switch {
 		case err == nil:
@@ -847,8 +856,9 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead, done <-
 			deferredClose++
 		}
 	})
-	if !verified {
-		return nil, false
+	for _, id := range unread {
+		freshByID[id] = candidates[id]
+		deferredClose++
 	}
 	if recoveredAlive != 0 || deferredClose != 0 {
 		c.mu.Lock()
@@ -856,7 +866,7 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead, done <-
 		c.stats.ReconcileCloseDeferrals += deferredClose
 		c.mu.Unlock()
 	}
-	return confirmedClosed, true
+	return confirmedClosed
 }
 
 func (c *CachingStore) preserveCachedReadyProjectionLocked(items map[string]Bead, depMap map[string][]Dep, useFreshDeps bool) {

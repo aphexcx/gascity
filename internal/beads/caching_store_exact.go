@@ -2,8 +2,8 @@ package beads
 
 import "errors"
 
-// exactReadBatch is how many ids one list by ids asks for. A caller that can be
-// stopped is asked between two batches.
+// exactReadBatch is how many ids one list by ids asks for. A stop of the cache's
+// owner waits for the batch that is being read.
 const exactReadBatch = 500
 
 // exactLister is a store that answers for many ids in one read. BdStore is one,
@@ -34,15 +34,17 @@ func (s *BdStore) listExact(ids []string) (map[string]Bead, error) {
 // readEach calls answer once for each id with what the backing's Get returns
 // for it: the bead, ErrNotFound, or the error of the read. Several ids are read
 // with one list where the backing has one; what a failed list leaves unknown is
-// asked for id by id. It returns false when stopped ended it early.
+// asked for id by id. Once the cache's owner is told to stop no further read is
+// started; the ids it left unread are returned, and answer was not called for
+// them. What a read brought back before is always handed out first.
 //
 // A bead from the list has no revision, like every row a reconcile pass or a
 // live list puts into the cache of such a store.
-func (c *CachingStore) readEach(ids []string, stopped func() bool, answer func(id string, b Bead, err error)) bool {
+func (c *CachingStore) readEach(ids []string, answer func(id string, b Bead, err error)) (unread []string) {
 	lister, batched := c.backing.(exactLister)
 	for len(ids) > 0 {
-		if stopped != nil && stopped() {
-			return false
+		if c.ownerStopped() {
+			return ids
 		}
 		n := 1
 		if batched {
@@ -57,21 +59,25 @@ func (c *CachingStore) readEach(ids []string, stopped func() bool, answer func(i
 			found, err = lister.listExact(chunk)
 			complete = err == nil
 		}
+		var lacking []string
 		for _, id := range chunk {
 			if b, ok := found[id]; ok {
 				answer(id, b, nil)
-				continue
+			} else {
+				lacking = append(lacking, id)
 			}
+		}
+		for i, id := range lacking {
 			if complete {
 				answer(id, Bead{}, ErrNotFound)
 				continue
 			}
-			if stopped != nil && stopped() {
-				return false
+			if c.ownerStopped() {
+				return append(lacking[i:], ids...)
 			}
 			b, err := c.backing.Get(id)
 			answer(id, b, err)
 		}
 	}
-	return true
+	return nil
 }
