@@ -468,6 +468,11 @@ type BdStore struct {
 	condReleaseMu                 sync.Mutex
 	condReleaseLatchedUnsupported bool
 
+	// readonlyLatchedUnsupported records that this bd rejected `--readonly`,
+	// pinning read-only hook helpers to the standard non-readonly flags.
+	readonlyMu                 sync.Mutex
+	readonlyLatchedUnsupported bool
+
 	// Conditional-write (ConditionalWriter) capability state, populated lazily on
 	// the first conditional write (bdstore_conditional.go). condWriteProbed/
 	// condWriteCapable memoize the four-verb --if-revision probe; condWriteLatched
@@ -1502,60 +1507,7 @@ func (s *BdStore) Get(id string) (Bead, error) {
 	// single recover-and-retry per call; the wrapper's outer attempts give the
 	// rebind enough total time to complete under CI load, matching every other
 	// BdStore read/write path (ga-gellq1).
-	out, err := s.runBDTransientRead("show", "--json", id)
-	if err != nil {
-		// Only a bead-level miss may become ErrNotFound. Callers treat
-		// ErrNotFound as "confirmed absent" (the process-table orphan sweep
-		// SIGTERMs a live runtime on it), so an infrastructure failure whose
-		// text happens to say "not found" must surface as itself.
-		if !isBdBeadNotFound(err) {
-			return Bead{}, fmt.Errorf("getting bead %q: %w", id, err)
-		}
-		// bd show only queries the issues table; ephemeral beads live in the
-		// wisps table and are invisible to it. Fall back to bd query with
-		// ephemeral=true and id=<id> so Get succeeds for wisp-tier beads
-		// (e.g. auto-handoff mail created by gc handoff --auto). Only IDs
-		// that look like bead IDs are eligible: callers also pass through
-		// non-bead names (e.g. slash-qualified session recipients), which
-		// must not leak into a supplemental wisp query.
-		if isWispQueryableID(id) {
-			wisps, queryErr := s.getEphemeralByID(id)
-			for _, b := range wisps {
-				if b.ID == id {
-					return b, nil
-				}
-			}
-			// The wisp lookup is half of the "absent" verdict: if it failed,
-			// absence is unproven. Return the real error so callers can tell
-			// a transient read failure from a missing bead.
-			if queryErr != nil && !isBdBeadNotFound(queryErr) {
-				return Bead{}, fmt.Errorf("getting bead %q: %w", id, queryErr)
-			}
-		}
-		return Bead{}, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
-	}
-	var issues []bdIssue
-	if err := json.Unmarshal(extractJSON(out), &issues); err != nil {
-		return Bead{}, fmt.Errorf("bd show: parsing JSON: %w", err)
-	}
-	if len(issues) == 0 {
-		return Bead{}, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
-	}
-	bead := issues[0].toBead()
-	// Guard against bd's fuzzy/substring ID resolution silently returning a
-	// different bead than requested (gascity#gcy-g4o). bd may resolve a short
-	// ID like "gcy-dv7" to an unrelated bead whose ID contains "dv7" as a
-	// substring (e.g. "gcy-wisp-dv78"). Since gc always passes full bead IDs,
-	// a mismatch means the requested bead does not exist in this store.
-	if bead.ID != id {
-		// bd resolved a DIFFERENT bead (substring collision): the requested ID
-		// does not exist in this store but bd silently matched another one.
-		// Return ErrIDCollision so mutation guards can distinguish this from a
-		// plain absent bead. ErrIDCollision wraps ErrNotFound so existing
-		// errors.Is(err, ErrNotFound) callers remain unaffected.
-		return Bead{}, &IDCollisionError{Requested: id, Resolved: bead.ID}
-	}
-	return bead, nil
+	return s.getWithReadOnly(id, false)
 }
 
 // bdUpdateArgs builds the `bd update` argv for opts, fanning each set field to
@@ -3040,6 +2992,10 @@ func bdListIDBatchLen(ids []string) int {
 // metadata bd list over the same rows answers in. Rows from several batches are
 // merged back into that order.
 func (s *BdStore) listByIDs(query ListQuery) ([]Bead, error) {
+	return s.listByIDsWithReadOnly(query, false)
+}
+
+func (s *BdStore) listByIDsWithReadOnly(query ListQuery, useReadOnly bool) ([]Bead, error) {
 	ids := uniqueBdQueryIDs(query.IDs)
 	var (
 		result   []Bead
@@ -3051,9 +3007,9 @@ func (s *BdStore) listByIDs(query ListQuery) ([]Bead, error) {
 		if n == 0 {
 			return nil, fmt.Errorf("bd list --id: %d-byte ID exceeds argument limit", len(ids[0]))
 		}
-		out, err := s.runBDTransientRead("list", "--json", "--all",
+		out, err := s.runBDTransientRead(prependReadOnly(useReadOnly, "list", "--json", "--all",
 			"--include-infra", "--include-gates", "--include-templates",
-			"--limit", "0", "--id", strings.Join(ids[:n], ","))
+			"--limit", "0", "--id", strings.Join(ids[:n], ","))...)
 		if err != nil {
 			return nil, fmt.Errorf("bd list --id: %w", err)
 		}
@@ -3102,12 +3058,16 @@ func firstBeadPerID(rows []Bead) []Bead {
 }
 
 func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
+	return s.listViaBDListWithReadOnly(query, false)
+}
+
+func (s *BdStore) listViaBDListWithReadOnly(query ListQuery, useReadOnly bool) ([]Bead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	limit := serverQuery.Limit
 	if bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) {
 		limit = 0
 	}
-	args := []string{"list", "--json"}
+	args := prependReadOnly(useReadOnly, "list", "--json")
 	if serverQuery.Label != "" {
 		args = append(args, "--label="+serverQuery.Label)
 	}
@@ -3247,57 +3207,9 @@ func (s *BdStore) listWispsTier(query ListQuery) ([]Bead, error) {
 // <filters>"`. The installed bd list surface does not expose ephemeral rows, so
 // TierWisps and TierBoth must union this path with bd list results.
 func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
-	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
-	clauses := []string{"ephemeral=true"}
-	serverFilteredOnly := !clientFilteredAssignees
-	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "label", serverQuery.Label)
-	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "status", serverQuery.Status)
-	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "type", serverQuery.Type)
-	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "assignee", serverQuery.Assignee)
-	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "parent", serverQuery.ParentID)
-
-	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
-	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
-		args = append(args, "--all")
-	}
-	wispsLimit := 0
-	if query.Limit > 0 && serverFilteredOnly && canApplyWispsServerLimit(query) {
-		wispsLimit = query.Limit
-	}
-	args = append(args, "--limit", strconv.Itoa(wispsLimit))
-
-	// #3288: route the wisp `bd query` through the retried/deadline-bounded
-	// transient-read path (as listViaBDList already does) so BOTH subprocesses
-	// inside listWispsTier are bounded — a bare s.runner call here would be the
-	// one unretried read on the hot tier-merge path.
-	out, err := s.runBDTransientRead(args...)
-	if err != nil {
-		if isBdQueryUnsupported(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("bd query (wisps): %w", err)
-	}
-	issues, parseErr := parseIssuesTolerant(extractJSON(out))
-	s.noteServerRows(len(issues))
-	result := make([]Bead, len(issues))
-	for i := range issues {
-		result[i] = issues[i].toBead()
-		result[i].Ephemeral = true
-		result[i].NoHistory = false
-	}
-	s.noteInlineDependencyProjection(issues, result)
-	filtered := applyListQuery(result, query)
-	if parseErr != nil {
-		if len(filtered) > 0 {
-			return filtered, &PartialResultError{Op: "bd query", Err: parseErr}
-		}
-		return filtered, fmt.Errorf("bd query: %w", parseErr)
-	}
-	return filtered, nil
+	return s.listEphemeralWithOptions(query, false, false)
 }
 
-// getEphemeralByID looks up a single wisp-tier bead by exact ID using bd query.
-// bd show does not expose the wisps table, so this is the fallback for Get.
 // isWispQueryableID reports whether id is safe to interpolate into a bd query
 // clause as a bead ID: non-empty, ASCII letters/digits/hyphens only. Session
 // names ("rig/agent.name") and other non-bead identifiers are excluded so the
@@ -3314,26 +3226,6 @@ func isWispQueryableID(id string) bool {
 		}
 	}
 	return true
-}
-
-func (s *BdStore) getEphemeralByID(id string) ([]Bead, error) {
-	out, err := s.runEphemeralByIDQuery(id)
-	if err != nil {
-		if isBdQueryUnsupported(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	issues, parseErr := parseIssuesTolerant(extractJSON(out))
-	result := make([]Bead, len(issues))
-	for i := range issues {
-		result[i] = issues[i].toBead()
-		result[i].Ephemeral = true
-	}
-	if parseErr != nil {
-		return result, fmt.Errorf("bd query (wisp by id): %w", parseErr)
-	}
-	return result, nil
 }
 
 // GetEphemeral retrieves an exact ID from the wisps plane, independently of

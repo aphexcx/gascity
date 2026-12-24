@@ -64,6 +64,12 @@ var (
 	_ beads.BatchDeleter      = (*beadPolicyGraphStore)(nil)
 	_ beads.DepMetadataReader = (*beadPolicyStore)(nil)
 	_ beads.DepMetadataReader = (*beadPolicyGraphStore)(nil)
+	_ beads.ReadOnlyGetter    = (*beadPolicyStore)(nil)
+	_ beads.ReadOnlyGetter    = (*beadPolicyGraphStore)(nil)
+	_ beads.ReadOnlyLister    = (*beadPolicyStore)(nil)
+	_ beads.ReadOnlyLister    = (*beadPolicyGraphStore)(nil)
+	_ beads.EphemeralLister   = (*beadPolicyStore)(nil)
+	_ beads.EphemeralLister   = (*beadPolicyGraphStore)(nil)
 )
 
 func wrapStoreWithBeadPolicies(store beads.Store, cfg *config.City) beads.Store {
@@ -251,6 +257,36 @@ func (s *beadPolicyStore) stampGraphPlanOwner(plan *beads.GraphApplyPlan) (*bead
 func (s *beadPolicyStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	query = expandPolicyReadTier(query)
 	return s.Store.List(query)
+}
+
+// GetReadOnly forwards strict read-only single-bead lookup to backing stores
+// that implement beads.ReadOnlyGetter.
+func (s *beadPolicyStore) GetReadOnly(id string) (beads.Bead, error) {
+	ro, ok := s.Store.(beads.ReadOnlyGetter)
+	if !ok {
+		return beads.Bead{}, beads.ErrReadOnlyUnsupported
+	}
+	return ro.GetReadOnly(id)
+}
+
+// ListReadOnly forwards strict read-only list queries after policy tier
+// expansion to backing stores that implement beads.ReadOnlyLister.
+func (s *beadPolicyStore) ListReadOnly(query beads.ListQuery) ([]beads.Bead, error) {
+	ro, ok := s.Store.(beads.ReadOnlyLister)
+	if !ok {
+		return nil, beads.ErrReadOnlyUnsupported
+	}
+	return ro.ListReadOnly(expandPolicyReadTier(query))
+}
+
+// ListEphemeral forwards ephemeral-only list queries to backing stores that
+// implement beads.EphemeralLister without expanding back into TierBoth.
+func (s *beadPolicyStore) ListEphemeral(query beads.ListQuery) ([]beads.Bead, error) {
+	lister, ok := s.Store.(beads.EphemeralLister)
+	if !ok {
+		return nil, beads.ErrEphemeralListUnsupported
+	}
+	return lister.ListEphemeral(query)
 }
 
 // BoundsListPages preserves the backing capability after policy tier expansion.

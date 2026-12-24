@@ -34,11 +34,6 @@ type namedSessionResolveOptions struct {
 
 const templateTargetPrefix = "template:"
 
-type templateTarget struct {
-	template   string
-	forceFresh bool
-}
-
 var errNamedSessionConflict = errors.New("configured named session conflict")
 
 func resolveConfiguredNamedSessionID(
@@ -107,19 +102,12 @@ func resolveSessionIDMaterializingNamedWithMetadata(cityPath string, cfg *config
 	})
 }
 
-func parseTemplateTarget(identifier string) (templateTarget, bool) {
+func isTemplateTarget(identifier string) bool {
 	identifier = strings.TrimSpace(identifier)
 	if !strings.HasPrefix(identifier, templateTargetPrefix) {
-		return templateTarget{}, false
+		return false
 	}
-	name := normalizeNamedSessionTarget(strings.TrimSpace(strings.TrimPrefix(identifier, templateTargetPrefix)))
-	if name == "" {
-		return templateTarget{}, false
-	}
-	return templateTarget{
-		template:   name,
-		forceFresh: true,
-	}, true
+	return normalizeNamedSessionTarget(strings.TrimSpace(strings.TrimPrefix(identifier, templateTargetPrefix))) != ""
 }
 
 func resolveSessionIDWithOptions(
@@ -132,7 +120,7 @@ func resolveSessionIDWithOptions(
 	if store == nil {
 		return "", fmt.Errorf("session store unavailable")
 	}
-	if _, ok := parseTemplateTarget(identifier); ok {
+	if isTemplateTarget(identifier) {
 		return "", fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
 	}
 	if id, err := session.ResolveSessionIDByExactID(store, identifier); err == nil {
@@ -140,6 +128,16 @@ func resolveSessionIDWithOptions(
 	} else if !errors.Is(err, session.ErrSessionNotFound) {
 		return "", err
 	}
+	return resolveSessionIDAfterExactMiss(cityPath, cfg, store, identifier, opts)
+}
+
+func resolveSessionIDAfterExactMiss(
+	cityPath string,
+	cfg *config.City,
+	store beads.Store,
+	identifier string,
+	opts namedSessionResolveOptions,
+) (string, error) {
 	if id, matched, err := resolveConfiguredNamedSessionID(cityPath, cfg, store, identifier, opts); err == nil {
 		return id, nil
 	} else if matched || !errors.Is(err, session.ErrSessionNotFound) {
@@ -181,6 +179,57 @@ func resolveSessionIDWithOptions(
 		}
 	}
 	return "", fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
+}
+
+// resolveHookSelfSessionInfo resolves a running seat's own session record from
+// GC_SESSION_ID in a single strict read-only lookup by exact bead ID. It never
+// falls back to alias, session_name, or configured_named_identity metadata
+// scans and never queries the issues table for a live seat.
+func resolveHookSelfSessionInfo(store beads.Store, sessionID string) (session.Info, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if store == nil {
+		return session.Info{}, fmt.Errorf("session store unavailable")
+	}
+	if sessionID == "" {
+		return session.Info{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, sessionID)
+	}
+	info, _, err := session.ResolveSessionRecordByExactIDReadOnly(store, sessionID)
+	if err != nil {
+		return session.Info{}, err
+	}
+	return info, nil
+}
+
+// resolveSessionInfoWithOptions resolves identifier to its session.Info in a
+// single store read when identifier matches an exact session bead ID, avoiding
+// a second store.Get by callers that need the session's metadata.
+func resolveSessionInfoWithOptions(
+	cityPath string,
+	cfg *config.City,
+	store beads.Store,
+	identifier string,
+	opts namedSessionResolveOptions,
+) (session.Info, error) {
+	if store == nil {
+		return session.Info{}, fmt.Errorf("session store unavailable")
+	}
+	if isTemplateTarget(identifier) {
+		return session.Info{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
+	}
+	if info, _, err := session.ResolveSessionRecordByExactID(store, identifier); err == nil {
+		return info, nil
+	} else if !errors.Is(err, session.ErrSessionNotFound) {
+		return session.Info{}, err
+	}
+	id, err := resolveSessionIDAfterExactMiss(cityPath, cfg, store, identifier, opts)
+	if err != nil {
+		return session.Info{}, err
+	}
+	info, getErr := sessionFrontDoor(store).Get(id)
+	if getErr != nil {
+		return session.Info{}, getErr
+	}
+	return info, nil
 }
 
 func resolveOpenQualifiedAliasBasename(store beads.Store, identifier string) (string, error) {

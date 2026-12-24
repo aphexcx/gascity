@@ -18,6 +18,7 @@ import (
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // Transcript-confirmed unread-mail hook injection (`[agent_defaults].hook_text = "new"`).
@@ -742,13 +743,25 @@ func seedInjectTranscriptBaseline(path string) (offset int64, contextSize int) {
 // the current Claude Code session. When disabled, non-Claude, or on any config
 // resolution error, ok is false and callers emit today's default output.
 func resolveInjectShownSessionContext(explicitCityPath, fallbackSessionKey string) (injectShownSessionContext, bool) {
+	return resolveInjectShownSessionContextWithSession(explicitCityPath, nil, nil, fallbackSessionKey)
+}
+
+func resolveInjectShownSessionContextForTarget(target resolvedMailTarget) (injectShownSessionContext, bool) {
+	return resolveInjectShownSessionContextWithSession(target.cityPath, target.cfg, target.sessionInfo, target.display)
+}
+
+func resolveInjectShownSessionContextWithSession(explicitCityPath string, loadedCfg *config.City, loadedSession *session.Info, fallbackSessionKey string) (injectShownSessionContext, bool) {
 	cityPath := injectShownCityPath(explicitCityPath)
 	if cityPath == "" {
 		return injectShownSessionContext{}, false
 	}
-	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
-	if err != nil || cfg == nil {
-		return injectShownSessionContext{}, false
+	cfg := loadedCfg
+	if cfg == nil {
+		var err error
+		cfg, err = loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+		if err != nil || cfg == nil {
+			return injectShownSessionContext{}, false
+		}
 	}
 	if !config.HookTextEnabled(cfg.AgentDefaults.HookText, os.Getenv(config.HookTextEnvVar)) {
 		return injectShownSessionContext{}, false
@@ -761,7 +774,11 @@ func resolveInjectShownSessionContext(explicitCityPath, fallbackSessionKey strin
 	}
 
 	var beadProvider, beadTemplate string
-	if sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID")); sessionID != "" {
+	if loadedSession != nil {
+		ctx.continuationEpoch = strings.TrimSpace(loadedSession.ContinuationEpoch)
+		beadProvider = strings.TrimSpace(loadedSession.Provider)
+		beadTemplate = strings.TrimSpace(loadedSession.Template)
+	} else if sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID")); sessionID != "" {
 		if store, serr := openCityStoreAt(cityPath); serr == nil && store != nil {
 			defer closeBeadStoreHandle(store) //nolint:errcheck // best-effort
 			sessStore := cliSessionStore(store, cfg, cityPath)
@@ -838,7 +855,7 @@ func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, mes
 		return defaultReturn()
 	}
 
-	sctx, enabled := resolveInjectShownSessionContext("", target.display)
+	sctx, enabled := resolveInjectShownSessionContextForTarget(target)
 	if !enabled {
 		return defaultReturn()
 	}

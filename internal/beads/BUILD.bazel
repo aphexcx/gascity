@@ -118,6 +118,8 @@ go_test(
         "filestore_test.go",
         "hangbudget_linux_test.go",
         "hangbudget_test.go",
+        "hook_reads_native_test.go",
+        "hook_reads_test.go",
         "list_decode_error_test.go",
         "live_ready_test.go",
         "local_sidecar_test.go",

@@ -60,6 +60,7 @@ type Item struct {
 	ClaimedAt         time.Time  `json:"claimed_at,omitempty"`
 	LeaseUntil        time.Time  `json:"lease_until,omitempty"`
 	DeadAt            time.Time  `json:"dead_at,omitempty"`
+	ShadowRepaired    bool       `json:"shadow_repaired,omitempty"`
 }
 
 // DeliveryIdentity identifies a stable batch independently of its text and

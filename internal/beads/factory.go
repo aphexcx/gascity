@@ -3,6 +3,7 @@ package beads
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -111,6 +112,26 @@ type StoreOpenResult struct {
 // dolt_mode rules out the native store, and whether it does. metadata.json is
 // the authority beads writes; .beads/config.yaml is the older location and is
 // consulted only when metadata carries no mode.
+func scopeHasReadableDoltMetadata(fs fsys.FS, scopeRoot string) bool {
+	if fs == nil {
+		fs = fsys.OSFS{}
+	}
+	metadataPath := filepath.Join(scopeRoot, ".beads", "metadata.json")
+	data, err := fs.ReadFile(metadataPath)
+	if err != nil {
+		return false
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return false
+	}
+	backend, _, err := contract.ReadMetadataBackend(fs, metadataPath)
+	if err != nil {
+		return false
+	}
+	return contract.IsDoltBackend(backend)
+}
+
 func persistedDoltModeRefusal(scopeRoot string) (BeadsDiagnostic, bool) {
 	bdFallback := func(gate, reason string) BeadsDiagnostic {
 		return BeadsDiagnostic{Store: storeNameBdStore, NativeStoreEligible: false, PreflightGate: gate, PreflightReason: reason}
@@ -230,6 +251,27 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 		}
 		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
 		return opts.openBdFallback(provider, diag)
+	}
+
+	// Short-circuit before full preflight when bd_series alone already rules
+	// out the linked native library: full preflight runs an uncached
+	// `bd context --json` subprocess plus SQL project_id / cursor probes on
+	// every CLI store open, whereas `bd version` is process-cached and an
+	// incompatible bd series is unconditionally an ExpectedFallback. Guard on
+	// readable Dolt metadata so missing/corrupt metadata or non-Dolt backends
+	// keep their exact preflight gates.
+	if opts.PreflightChecker.BDVersion != nil && scopeHasReadableDoltMetadata(opts.PreflightChecker.FS, opts.ScopeRoot) {
+		if bdSeries := opts.PreflightChecker.CheckBDSeries(); bdSeries.State == contract.PreflightCheckFail {
+			diag := BeadsDiagnostic{
+				Store:               storeNameBdStore,
+				NativeStoreEligible: false,
+				PreflightGate:       string(contract.PreflightCheckBDSeries),
+				PreflightReason:     bdSeries.Summary,
+				ExpectedFallback:    true,
+			}
+			logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+			return opts.openBdFallback(provider, diag)
+		}
 	}
 
 	result, err := opts.PreflightChecker.Check(opts.ScopeRoot)

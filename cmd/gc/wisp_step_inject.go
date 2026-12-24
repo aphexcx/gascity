@@ -9,8 +9,14 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/extmsg"
 )
+
+type wispStepResolveOptions struct {
+	includeRoutedBridge bool
+	readOnly            bool
+}
 
 // resolveWispStepForInjection resolves the agent's current in-progress formula
 // step bead for the hook injection paths, or nil when none is found or any
@@ -22,46 +28,68 @@ import (
 // rig-scoped polecat work beads live), otherwise the city store at cityPath.
 // When cityPath is empty the function falls back to GC_CITY from the env.
 func resolveWispStepForInjection(cityPath string) *beads.Bead {
+	return resolveWispStepForInjectionWithOptions(cityPath, nil, nil, wispStepResolveOptions{
+		includeRoutedBridge: true,
+		readOnly:            false,
+	})
+}
+
+// resolveWispStepForPromptWithStore resolves the active formula step for the
+// per-prompt UserPromptSubmit hook, reusing an already-opened city store and
+// config when GC_RIG_ROOT is unset, reading in strict read-only mode, and
+// skipping the pre-claim open gc.routed_to table scan (which belongs to
+// SessionStart / gc prime --hook).
+func resolveWispStepForPromptWithStore(cityPath string, cityStore beads.Store, routeCfg *config.City) *beads.Bead {
+	return resolveWispStepForInjectionWithOptions(cityPath, cityStore, routeCfg, wispStepResolveOptions{
+		includeRoutedBridge: false,
+		readOnly:            true,
+	})
+}
+
+func resolveWispStepForInjectionWithOptions(cityPath string, cityStore beads.Store, routeCfg *config.City, opts wispStepResolveOptions) *beads.Bead {
 	effective := cityPath
 	if effective == "" {
 		effective = strings.TrimSpace(os.Getenv("GC_CITY"))
-	}
-	store := openWispStepStore(effective)
-	if store == nil {
-		return nil
 	}
 	assignees := wispStepAssignees()
 	if len(assignees) == 0 {
 		return nil
 	}
-	routeCfg, _ := loadCityConfigWithoutBuiltinPackRefresh(effective, io.Discard)
-	b, err := resolveActiveWispStep(store, cliGraphStore(store, routeCfg, effective).Store, assignees)
+	if routeCfg == nil && effective != "" {
+		routeCfg, _ = loadCityConfigWithoutBuiltinPackRefresh(effective, io.Discard)
+	}
+	store, owned := openWispStepStoreWithReuse(effective, cityStore, routeCfg)
+	if store == nil {
+		return nil
+	}
+	if owned {
+		defer closeBeadStoreHandle(store) //nolint:errcheck // best-effort
+	}
+	b, err := resolveActiveWispStepWithOptions(store, cliGraphStore(store, routeCfg, effective).Store, assignees, opts)
 	if err != nil || b == nil {
 		return nil
 	}
 	return b
 }
 
-// openWispStepStore opens the bead store to query for active wisp steps.
-// If GC_RIG_ROOT is set it opens that rig's store (where rig-scoped polecat
-// work lives); otherwise it opens the city store at cityPath.
-// Returns nil on any error — callers treat nil as "no store available".
-// This is the WORK store and stays unrouted; see resolveActiveWispStep.
-func openWispStepStore(cityPath string) beads.Store {
+func openWispStepStoreWithReuse(cityPath string, cityStore beads.Store, cfg *config.City) (beads.Store, bool) {
 	if rigRoot := strings.TrimSpace(os.Getenv("GC_RIG_ROOT")); rigRoot != "" {
-		store, err := openStoreAtForCity(rigRoot, cityPath)
+		store, err := openStoreAtForCityWithConfig(rigRoot, cityPath, cfg)
 		if err == nil {
-			return store
+			return store, true
 		}
 	}
+	if cityStore != nil {
+		return cityStore, false
+	}
 	if cityPath == "" {
-		return nil
+		return nil, false
 	}
-	store, err := openCityStoreAt(cityPath)
+	store, err := openCityStoreAtWithConfig(cityPath, cfg)
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	return store
+	return store, true
 }
 
 // wispStepAssignees returns the deduped set of identity strings to match
@@ -111,6 +139,27 @@ func wispStepAssignees() []string {
 // Both stores, because the resolution spans two classes: roots and type=step
 // children are ClassGraph, the assignee-owned beads it starts from are work.
 func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string) (*beads.Bead, error) {
+	return resolveActiveWispStepWithOptions(workStore, graphStore, assignees, wispStepResolveOptions{
+		includeRoutedBridge: true,
+		readOnly:            false,
+	})
+}
+
+func listWispStepBeads(store beads.Store, query beads.ListQuery, readOnly bool) ([]beads.Bead, error) {
+	if readOnly {
+		return beads.ListReadOnly(store, query)
+	}
+	return store.List(query)
+}
+
+func getWispStepBead(store beads.Store, id string, readOnly bool) (beads.Bead, error) {
+	if readOnly {
+		return beads.GetReadOnly(store, id)
+	}
+	return store.Get(id)
+}
+
+func resolveActiveWispStepWithOptions(workStore, graphStore beads.Store, assignees []string, opts wispStepResolveOptions) (*beads.Bead, error) {
 	if workStore == nil || len(assignees) == 0 {
 		return nil, nil
 	}
@@ -118,83 +167,109 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 		graphStore = workStore
 	}
 
-	molecule, err := resolveActiveMolecule(graphStore, assignees)
+	// Fast single-query path when work and graph live on the same store: one
+	// in_progress list answers molecule, wisp, claimed molecule_id bridge, and
+	// legacy description fallback without issuing four separate type-filtered
+	// pairs (and avoids `bd list --type=wisp`, which bd 1.3.1 rejects).
+	if graphStore == workStore {
+		inProgress, err := listWispStepBeads(workStore, beads.ListQuery{
+			Status:           "in_progress",
+			Assignees:        assignees,
+			TierMode:         beads.TierBoth,
+			SkipDependencies: true,
+		}, opts.readOnly)
+		if err != nil {
+			return nil, fmt.Errorf("listing in-progress work beads: %w", err)
+		}
+		if molecule := selectActiveMoleculeFromBeads(inProgress); molecule != nil {
+			return resolveMoleculeActiveStep(graphStore, molecule.ID, opts.readOnly)
+		}
+		if root := firstMoleculeRootFrom(graphStore, inProgress, opts.readOnly); root != nil {
+			return resolveMoleculeActiveStep(graphStore, root.ID, opts.readOnly)
+		}
+		if opts.includeRoutedBridge {
+			if root := resolveMoleculeRootViaRoutedBridge(workStore, graphStore, assignees, opts.readOnly); root != nil {
+				return resolveMoleculeActiveStep(graphStore, root.ID, opts.readOnly)
+			}
+		}
+		for i := range inProgress {
+			if strings.TrimSpace(inProgress[i].Description) != "" {
+				b := inProgress[i]
+				return &b, nil
+			}
+		}
+		return nil, nil
+	}
+
+	molecule, err := resolveActiveMolecule(graphStore, assignees, opts.readOnly)
 	if err != nil {
 		return nil, err
 	}
 	if molecule == nil {
-		// No molecule root is assigned to the agent. Attached (v1) formulas
-		// leave the root unrouted and stamp molecule_id on the routed source
-		// bead, so follow that bridge to the root's active step before the
-		// legacy description fallback. Best-effort: a resolution error or no
-		// bridge drops to legacy.
-		if root := resolveMoleculeRootViaBridge(workStore, graphStore, assignees); root != nil {
-			step, stepErr := resolveInProgressStepChild(graphStore, root.ID)
-			if stepErr != nil {
-				log.Printf("wisp step inject: error resolving in-progress step for bridged molecule %s: %v", root.ID, stepErr)
-				return nil, nil
-			}
-			if step != nil {
-				return step, nil
-			}
-			return resolveEntryStepChild(graphStore, root.ID)
+		if root := resolveMoleculeRootViaBridge(workStore, graphStore, assignees, opts); root != nil {
+			return resolveMoleculeActiveStep(graphStore, root.ID, opts.readOnly)
 		}
-		// No molecule bridge; fall back to legacy: any in-progress bead with a description.
-		return resolveBeadWithDescription(workStore, assignees)
+		return resolveBeadWithDescription(workStore, assignees, opts.readOnly)
 	}
+	return resolveMoleculeActiveStep(graphStore, molecule.ID, opts.readOnly)
+}
 
-	// Prefer the in-progress step child (the agent is mid-step).
-	step, err := resolveInProgressStepChild(graphStore, molecule.ID)
+func resolveMoleculeActiveStep(graphStore beads.Store, moleculeID string, readOnly bool) (*beads.Bead, error) {
+	step, err := resolveInProgressStepChild(graphStore, moleculeID, readOnly)
 	if err != nil {
-		log.Printf("wisp step inject: error resolving in-progress step children for molecule %s: %v", molecule.ID, err)
+		log.Printf("wisp step inject: error resolving in-progress step children for molecule %s: %v", moleculeID, err)
 		return nil, nil
 	}
 	if step != nil {
 		return step, nil
 	}
+	log.Printf("wisp step inject: no in-progress step for molecule %s; resolving entry step", moleculeID)
+	return resolveEntryStepChild(graphStore, moleculeID, readOnly)
+}
 
-	// Fall back to the entry step: first open step child.
-	log.Printf("wisp step inject: no in-progress step for molecule %s; resolving entry step", molecule.ID)
-	return resolveEntryStepChild(graphStore, molecule.ID)
+func selectActiveMoleculeFromBeads(inProgress []beads.Bead) *beads.Bead {
+	for _, molType := range []string{"molecule", "wisp"} {
+		var matches []beads.Bead
+		for _, b := range inProgress {
+			if b.Type == molType {
+				matches = append(matches, b)
+			}
+		}
+		if len(matches) == 0 {
+			continue
+		}
+		if len(matches) > 1 {
+			ids := make([]string, len(matches))
+			for i, r := range matches {
+				ids[i] = r.ID
+			}
+			log.Printf("wisp step inject: %d in-progress %s beads found (%s); using most recent", len(matches), molType, strings.Join(ids, ", "))
+		}
+		best := matches[0]
+		for _, r := range matches[1:] {
+			if r.UpdatedAt.After(best.UpdatedAt) {
+				best = r
+			}
+		}
+		return &best
+	}
+	return nil
 }
 
 // resolveActiveMolecule returns the agent's in-progress molecule bead.
 // When multiple molecules are found, the most recently updated one is returned
 // and the ambiguity is logged. Returns nil, nil when none is found.
-func resolveActiveMolecule(store beads.Store, assignees []string) (*beads.Bead, error) {
-	for _, molType := range []string{"molecule", "wisp"} {
-		// Do not apply a small Limit here: store default ordering is
-		// (priority ASC, created_at DESC, id ASC), not updated_at DESC, so
-		// truncating before inspecting UpdatedAt can drop the most recently
-		// updated root when a session has more than five in-progress roots.
-		results, err := store.List(beads.ListQuery{
-			Status:    "in_progress",
-			Type:      molType,
-			Assignees: assignees,
-			TierMode:  beads.TierBoth,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("listing in-progress %s beads: %w", molType, err)
-		}
-		if len(results) == 0 {
-			continue
-		}
-		if len(results) > 1 {
-			ids := make([]string, len(results))
-			for i, r := range results {
-				ids[i] = r.ID
-			}
-			log.Printf("wisp step inject: %d in-progress %s beads found (%s); using most recent", len(results), molType, strings.Join(ids, ", "))
-		}
-		best := results[0]
-		for _, r := range results[1:] {
-			if r.UpdatedAt.After(best.UpdatedAt) {
-				best = r
-			}
-		}
-		return &best, nil
+func resolveActiveMolecule(store beads.Store, assignees []string, readOnly bool) (*beads.Bead, error) {
+	results, err := listWispStepBeads(store, beads.ListQuery{
+		Status:           "in_progress",
+		Assignees:        assignees,
+		TierMode:         beads.TierBoth,
+		SkipDependencies: true,
+	}, readOnly)
+	if err != nil {
+		return nil, fmt.Errorf("listing in-progress molecule beads: %w", err)
 	}
-	return nil, nil
+	return selectActiveMoleculeFromBeads(results), nil
 }
 
 // resolveMoleculeRootViaBridge finds the molecule root reachable from an
@@ -211,47 +286,37 @@ func resolveActiveMolecule(store beads.Store, assignees []string) (*beads.Bead, 
 //
 // The bridge crosses a class boundary: the bead carrying the stamp is work
 // class, the root it names is ClassGraph.
-func resolveMoleculeRootViaBridge(workStore, graphStore beads.Store, assignees []string) *beads.Bead {
-	results, err := workStore.List(beads.ListQuery{
-		Status:    "in_progress",
-		Assignees: assignees,
-		TierMode:  beads.TierBoth,
-		Limit:     10,
-	})
+func resolveMoleculeRootViaBridge(workStore, graphStore beads.Store, assignees []string, opts wispStepResolveOptions) *beads.Bead {
+	results, err := listWispStepBeads(workStore, beads.ListQuery{
+		Status:           "in_progress",
+		Assignees:        assignees,
+		TierMode:         beads.TierBoth,
+		Limit:            10,
+		SkipDependencies: true,
+	}, opts.readOnly)
 	if err == nil {
-		if root := firstMoleculeRootFrom(graphStore, results); root != nil {
+		if root := firstMoleculeRootFrom(graphStore, results, opts.readOnly); root != nil {
 			return root
 		}
 	}
-	return resolveMoleculeRootViaRoutedBridge(workStore, graphStore, assignees)
+	if !opts.includeRoutedBridge {
+		return nil
+	}
+	return resolveMoleculeRootViaRoutedBridge(workStore, graphStore, assignees, opts.readOnly)
 }
 
-// resolveMoleculeRootViaRoutedBridge finds the molecule root reachable from a
-// source work bead that has been routed but not yet claimed: still
-// status=open and unassigned, carrying gc.routed_to for one of the agent's
-// identities. cliBeadRouter.Route (cmd/gc/cmd_sling.go) stamps gc.routed_to
-// alone at sling time, deliberately leaving status and assignee untouched so
-// the tier-3 pool query can select on --unassigned — this is the bridge
-// source's state at the exact wake (gc prime / nudge) that is supposed to
-// carry the agent into the molecule, before any claim has happened.
-//
-// ListQuery.Metadata is single-valued, so identities are tried one at a time.
-// Best-effort: a list error for one identity is skipped, not fatal, so a
-// later identity still gets a chance.
-//
-// Returns nil when no routed bridge bead is found for any identity.
-func resolveMoleculeRootViaRoutedBridge(workStore, graphStore beads.Store, assignees []string) *beads.Bead {
+func resolveMoleculeRootViaRoutedBridge(workStore, graphStore beads.Store, assignees []string, readOnly bool) *beads.Bead {
 	for _, identity := range assignees {
-		results, err := workStore.List(beads.ListQuery{
+		results, err := listWispStepBeads(workStore, beads.ListQuery{
 			Status:   "open",
 			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: identity},
 			TierMode: beads.TierBoth,
 			Limit:    10,
-		})
+		}, readOnly)
 		if err != nil {
 			continue
 		}
-		if root := firstMoleculeRootFrom(graphStore, results); root != nil {
+		if root := firstMoleculeRootFrom(graphStore, results, readOnly); root != nil {
 			return root
 		}
 	}
@@ -261,13 +326,13 @@ func resolveMoleculeRootViaRoutedBridge(workStore, graphStore beads.Store, assig
 // firstMoleculeRootFrom returns the molecule root reachable via molecule_id
 // from the first candidate bead that carries one. Returns nil when no
 // candidate carries a resolvable molecule_id.
-func firstMoleculeRootFrom(graphStore beads.Store, candidates []beads.Bead) *beads.Bead {
+func firstMoleculeRootFrom(graphStore beads.Store, candidates []beads.Bead, readOnly bool) *beads.Bead {
 	for i := range candidates {
 		rootID := strings.TrimSpace(candidates[i].Metadata[beadmeta.MoleculeIDMetadataKey])
 		if rootID == "" {
 			continue
 		}
-		root, err := graphStore.Get(rootID)
+		root, err := getWispStepBead(graphStore, rootID, readOnly)
 		if err != nil {
 			log.Printf("wisp step inject: molecule_id %q on bead %s did not resolve: %v", rootID, candidates[i].ID, err)
 			continue
@@ -279,14 +344,14 @@ func firstMoleculeRootFrom(graphStore beads.Store, candidates []beads.Bead) *bea
 
 // resolveInProgressStepChild returns the in-progress type=step child of moleculeID.
 // When multiple are found, the most recently updated one is returned.
-func resolveInProgressStepChild(store beads.Store, moleculeID string) (*beads.Bead, error) {
-	results, err := store.List(beads.ListQuery{
+func resolveInProgressStepChild(store beads.Store, moleculeID string, readOnly bool) (*beads.Bead, error) {
+	results, err := listWispStepBeads(store, beads.ListQuery{
 		Status:   "in_progress",
 		Type:     "step",
 		ParentID: moleculeID,
 		TierMode: beads.TierBoth,
 		Limit:    5,
-	})
+	}, readOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -312,15 +377,15 @@ func resolveInProgressStepChild(store beads.Store, moleculeID string) (*beads.Be
 // resolveEntryStepChild returns the first open type=step child of moleculeID.
 // This is the deterministic fallback when no step is in-progress: the formula's
 // entry position — where execution should (re)start.
-func resolveEntryStepChild(store beads.Store, moleculeID string) (*beads.Bead, error) {
-	results, err := store.List(beads.ListQuery{
+func resolveEntryStepChild(store beads.Store, moleculeID string, readOnly bool) (*beads.Bead, error) {
+	results, err := listWispStepBeads(store, beads.ListQuery{
 		Status:   "open",
 		Type:     "step",
 		ParentID: moleculeID,
 		TierMode: beads.TierBoth,
 		Limit:    1,
 		Sort:     beads.SortCreatedAsc,
-	})
+	}, readOnly)
 	if err != nil {
 		return nil, fmt.Errorf("resolving entry step for molecule %s: %w", moleculeID, err)
 	}
@@ -334,13 +399,14 @@ func resolveEntryStepChild(store beads.Store, moleculeID string) (*beads.Bead, e
 // resolveBeadWithDescription returns the first in-progress bead assigned to any
 // of the given identities that has a non-empty Description. This is the legacy
 // resolution path used when no molecule bead is assigned to the agent.
-func resolveBeadWithDescription(store beads.Store, assignees []string) (*beads.Bead, error) {
-	results, err := store.List(beads.ListQuery{
-		Status:    "in_progress",
-		Assignees: assignees,
-		TierMode:  beads.TierBoth,
-		Limit:     10,
-	})
+func resolveBeadWithDescription(store beads.Store, assignees []string, readOnly bool) (*beads.Bead, error) {
+	results, err := listWispStepBeads(store, beads.ListQuery{
+		Status:           "in_progress",
+		Assignees:        assignees,
+		TierMode:         beads.TierBoth,
+		Limit:            10,
+		SkipDependencies: true,
+	}, readOnly)
 	if err != nil {
 		return nil, err
 	}

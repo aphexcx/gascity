@@ -739,6 +739,92 @@ func (p *Provider) CheckRecipients(recipients []string) ([]mail.Message, error) 
 	return p.filterMessagesForRecipients(recipients, false)
 }
 
+// CheckDirectRoutes returns unread messages matching pre-resolved recipient
+// routes directly without re-running session mailbox directory resolution.
+// Callers that already resolved the session bead once pass its routes here.
+func (p *Provider) CheckDirectRoutes(routes []string) ([]mail.Message, error) {
+	routes = dedupeRecipientRoutes(routes)
+	if len(routes) == 0 {
+		return nil, nil
+	}
+	candidates, err := p.messageCandidatesForRoutes(routes)
+	if err != nil {
+		return nil, fmt.Errorf("beadmail: listing beads: %w", err)
+	}
+	return filterUnreadMessagesForRoutes(candidates, routes), nil
+}
+
+// CheckHookRoutes is the per-prompt hook read path for pre-resolved recipient
+// routes: it skips session directory re-resolution and, when the backing store
+// implements beads.EphemeralLister (BdStore or NativeDoltStore), queries only
+// the ephemeral wisps plane with server-side unread/assignee predicates —
+// dropping the issues-side twin because every Gas City mail writer creates
+// message beads with Ephemeral: true. Stores without EphemeralLister (such as
+// MemStore or FileStore in tests) fall back transparently to
+// messageCandidatesForRoutes.
+func (p *Provider) CheckHookRoutes(routes []string) ([]mail.Message, error) {
+	routes = dedupeRecipientRoutes(routes)
+	if len(routes) == 0 {
+		return nil, nil
+	}
+	if lister, ok := p.store.(beads.EphemeralLister); ok {
+		candidates, err := lister.ListEphemeral(beads.ListQuery{
+			Type:          messageBeadType,
+			Status:        "open",
+			ExactStatus:   true,
+			Assignees:     routes,
+			ExcludeLabels: []string{"read"},
+			TierMode:      beads.TierWisps,
+			Live:          true,
+		})
+		if err == nil {
+			return filterUnreadMessagesForRoutes(candidates, routes), nil
+		}
+		if !errors.Is(err, beads.ErrEphemeralListUnsupported) {
+			return nil, fmt.Errorf("beadmail: listing ephemeral messages: %w", err)
+		}
+	}
+	candidates, err := p.messageCandidatesForRoutes(routes)
+	if err != nil {
+		return nil, fmt.Errorf("beadmail: listing beads: %w", err)
+	}
+	return filterUnreadMessagesForRoutes(candidates, routes), nil
+}
+
+// MarksAutoHandoffArchive reports that Messages returned by this provider have
+// AutoHandoffArchive accurately populated from their bead labels, so callers
+// can skip ArchiveInjectedAutoHandoffs for ordinary mail without extra reads.
+func (p *Provider) MarksAutoHandoffArchive() bool { return true }
+
+func dedupeRecipientRoutes(raw []string) []string {
+	var routes []string
+	for _, r := range raw {
+		routes = appendRecipientRoute(routes, r)
+	}
+	return routes
+}
+
+func filterUnreadMessagesForRoutes(candidates []beads.Bead, routes []string) []mail.Message {
+	var msgs []mail.Message
+	for _, b := range candidates {
+		if b.Status != "open" {
+			continue
+		}
+		if len(routes) > 0 && !matchesRecipientRoute(routes, b.Assignee) {
+			continue
+		}
+		if hasLabel(b.Labels, "read") {
+			continue
+		}
+		msg := beadToMessage(b)
+		if msg.Read {
+			continue
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs
+}
+
 // CheckAutoHandoffs returns unread continuation mail carrying both labels that
 // opt it into automatic SessionStart delivery. It deliberately excludes normal
 // mail so a recycle does not duplicate the UserPromptSubmit inbox injection.
@@ -1382,19 +1468,20 @@ func beadToMessage(b beads.Bead) mail.Message {
 		read = false
 	}
 	return mail.Message{
-		ID:            b.ID,
-		From:          from,
-		FromSessionID: b.Metadata[fromSessionIDMetadataKey],
-		To:            to,
-		ToSessionID:   b.Metadata[toSessionIDMetadataKey],
-		Subject:       b.Title,
-		Body:          b.Description,
-		CreatedAt:     b.CreatedAt,
-		Read:          read,
-		ThreadID:      extractLabel(b.Labels, "thread:"),
-		ReplyTo:       extractLabel(b.Labels, "reply-to:"),
-		Priority:      extractPriority(b.Labels),
-		CC:            extractCC(b.Labels),
+		ID:                 b.ID,
+		From:               from,
+		FromSessionID:      b.Metadata[fromSessionIDMetadataKey],
+		To:                 to,
+		ToSessionID:        b.Metadata[toSessionIDMetadataKey],
+		Subject:            b.Title,
+		Body:               b.Description,
+		CreatedAt:          b.CreatedAt,
+		Read:               read,
+		ThreadID:           extractLabel(b.Labels, "thread:"),
+		ReplyTo:            extractLabel(b.Labels, "reply-to:"),
+		Priority:           extractPriority(b.Labels),
+		CC:                 extractCC(b.Labels),
+		AutoHandoffArchive: hasLabel(b.Labels, mail.AutoHandoffLabel) && hasLabel(b.Labels, mail.ArchiveAfterInjectLabel),
 	}
 }
 

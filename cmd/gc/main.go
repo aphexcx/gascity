@@ -1661,7 +1661,7 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 	if haveMode {
 		mode = modeOverride
 	}
-	result, err := beads.OpenStoreAtForCity(context.Background(), beads.StoreOpenOptions{
+	result, err := beads.OpenStoreAtForCity(hookCutoffOrBackground(), beads.StoreOpenOptions{
 		ScopeRoot:         scopeRoot,
 		CityPath:          runtimeCityPath,
 		Provider:          provider,
@@ -1723,7 +1723,14 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 				}
 				return openNativeStorageAtLibrarySchema(ctx, runtimeCityPath, scopeRoot, freshEnv)
 			}
-			return openNativeDoltStoreAtLibrarySchema(context.Background(), runtimeCityPath, scopeRoot, env, beads.WithNativeReopen(reopen))
+			return openNativeDoltStoreAtLibrarySchema(
+				hookCutoffOrBackground(),
+				runtimeCityPath,
+				scopeRoot,
+				env,
+				beads.WithNativeReopen(reopen),
+				beads.WithNativeDefaultReadContext(activeHookCutoffContext),
+			)
 		},
 	})
 	if err != nil {

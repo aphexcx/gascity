@@ -547,20 +547,27 @@ func cmdMailCheckWithFormat(args []string, inject bool, hookFormat string, stdou
 		return 0
 	}
 	cityPath, cityPathErr := resolveCity()
+	var loadedCfg *config.City
 	if cityPathErr == nil {
-		if cfg, err := loadCityConfig(cityPath, stderr); err == nil && citySuspended(cfg) {
-			if inject {
-				return 0
+		if cfg, err := loadCityConfig(cityPath, stderr); err == nil {
+			loadedCfg = cfg
+			if citySuspended(cfg) {
+				if inject {
+					return 0
+				}
+				fmt.Fprintln(stderr, "gc mail check: city is suspended") //nolint:errcheck // best-effort stderr
+				return 1
 			}
-			fmt.Fprintln(stderr, "gc mail check: city is suspended") //nolint:errcheck // best-effort stderr
-			return 1
 		}
 	}
 	if cityPathErr != nil {
-		return doMailCheckFallback(args, inject, hookFormat, stdout, stderr)
+		return doMailCheckFallbackWithConfig(cityPath, nil, cityPathErr, args, inject, hookFormat, stdout, stderr)
 	}
 	c, reason := mailCheckAPIClient(cityPath)
-	return routeMailCheck(cityPath, args, inject, hookFormat, c, reason, stdout, stderr)
+	if loadedCfg == nil {
+		return routeMailCheck(cityPath, args, inject, hookFormat, c, reason, stdout, stderr)
+	}
+	return routeMailCheckWithConfig(cityPath, loadedCfg, args, inject, hookFormat, c, reason, stdout, stderr)
 }
 
 // mailCheckAPIClient returns (client, "") when the API path is available,
@@ -580,7 +587,11 @@ var mailCheckAPIClient = func(cityPath string) (*api.Client, string) {
 // path because provider-backed mail may need to perform delivery side effects
 // after successful injection.
 // Emits exactly one route=... log line per exit path (gated on GC_DEBUG).
-func routeMailCheck(_ string, args []string, inject bool, hookFormat string, c *api.Client, nilReason string, stdout, stderr io.Writer) int {
+func routeMailCheck(cityPath string, args []string, inject bool, hookFormat string, c *api.Client, nilReason string, stdout, stderr io.Writer) int {
+	return routeMailCheckWithConfig(cityPath, nil, args, inject, hookFormat, c, nilReason, stdout, stderr)
+}
+
+func routeMailCheckWithConfig(cityPath string, loadedCfg *config.City, args []string, inject bool, hookFormat string, c *api.Client, nilReason string, stdout, stderr io.Writer) int {
 	const cmdName = "mail check"
 	recipient := defaultMailIdentity()
 	if len(args) > 0 {
@@ -608,6 +619,9 @@ func routeMailCheck(_ string, args []string, inject bool, hookFormat string, c *
 			}
 		}
 		logRoute(stderr, cmdName, "fallback", "inject-local-side-effects")
+		if cityPath != "" {
+			return doMailCheckFallbackWithConfig(cityPath, loadedCfg, nil, args, inject, hookFormat, stdout, stderr)
+		}
 		return doMailCheckFallback(args, inject, hookFormat, stdout, stderr)
 	}
 	if c != nil {
@@ -629,6 +643,9 @@ func routeMailCheck(_ string, args []string, inject bool, hookFormat string, c *
 		logRoute(stderr, cmdName, "fallback", api.FallbackReason(c, err))
 	} else {
 		logRoute(stderr, cmdName, "fallback", nilReason)
+	}
+	if cityPath != "" {
+		return doMailCheckFallbackWithConfig(cityPath, loadedCfg, nil, args, inject, hookFormat, stdout, stderr)
 	}
 	return doMailCheckFallback(args, inject, hookFormat, stdout, stderr)
 }
@@ -706,23 +723,50 @@ func formatMailCheckPartialDegradedNotice() string {
 // doMailCheckFallback is the direct-bd path for `gc mail check`.
 func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, stderr io.Writer) int {
 	cityPath, err := resolveCity()
-	mailbox, code := openResolvedCityMail(cityPath, err, stderr, "gc mail check")
+	return doMailCheckFallbackWithConfig(cityPath, nil, err, args, inject, hookFormat, stdout, stderr)
+}
+
+func doMailCheckFallbackWithConfig(cityPath string, loadedCfg *config.City, cityErr error, args []string, inject bool, hookFormat string, stdout, stderr io.Writer) int {
+	var cutoff *hookCutoffGuard
+	if inject {
+		cutoff = startHookCutoffGuard()
+		defer cutoff.Stop()
+	}
+	mailbox, code := openResolvedCityMailWithConfig(cityPath, loadedCfg, cityErr, stderr, "gc mail check")
 	if mailbox.provider == nil {
 		if inject {
+			if cutoff != nil && cutoff.Signaled() {
+				return 1
+			}
 			return 0 // --inject always exits 0
 		}
 		return code
 	}
 
-	target, ok := resolveCommandMailboxTarget(cityPath, mailbox, args, stderr, "gc mail check")
+	var (
+		target resolvedMailTarget
+		ok     bool
+	)
+	if inject && len(args) == 0 && mailbox.sessionStore != nil {
+		if sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID")); sessionID != "" {
+			target, ok = resolveHookSelfMailTarget(cityPath, mailbox.cfg, mailbox.sessionStore, sessionID, stderr, "gc mail check")
+		} else {
+			target, ok = resolveCommandMailboxTarget(cityPath, mailbox, args, stderr, "gc mail check")
+		}
+	} else {
+		target, ok = resolveCommandMailboxTarget(cityPath, mailbox, args, stderr, "gc mail check")
+	}
 	if !ok {
 		if inject {
+			if cutoff != nil && cutoff.Signaled() {
+				return 1
+			}
 			return 0
 		}
 		return 1
 	}
 
-	return doMailCheckTargetWithFormat(mailbox.provider, target, inject, hookFormat, stdout, stderr)
+	return doMailCheckTargetWithFormatAndCutoff(mailbox.provider, target, inject, hookFormat, cutoff, stdout, stderr)
 }
 
 // doMailCheck checks for unread messages. Without --inject, prints the count
@@ -737,9 +781,19 @@ func doMailCheckTarget(mp mail.Provider, target resolvedMailTarget, inject bool,
 }
 
 func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, inject bool, hookFormat string, stdout, stderr io.Writer) int {
-	messages, err := readMailCheck(mp, target.recipients)
+	return doMailCheckTargetWithFormatAndCutoff(mp, target, inject, hookFormat, nil, stdout, stderr)
+}
+
+func doMailCheckTargetWithFormatAndCutoff(mp mail.Provider, target resolvedMailTarget, inject bool, hookFormat string, cutoff *hookCutoffGuard, stdout, stderr io.Writer) int {
+	if inject && cutoff != nil && cutoff.ShouldAbortBeforeCommit() {
+		return 1
+	}
+	messages, err := readMailCheckForTarget(mp, target, inject)
 	if err != nil {
 		if inject {
+			if cutoff != nil && cutoff.Signaled() {
+				return 1
+			}
 			fmt.Fprintf(stderr, "gc mail check: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 0                                        // --inject always exits 0
 		}
@@ -748,8 +802,14 @@ func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, in
 	}
 
 	if inject {
+		if cutoff != nil && cutoff.ShouldAbortBeforeCommit() {
+			return 1
+		}
 		out, injectedMessages, afterWrite := prepareMailCheckInjection(target, hookFormat, messages)
 		if out != "" {
+			if cutoff != nil && cutoff.ShouldAbortBeforeCommit() {
+				return 1
+			}
 			if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", out); err != nil {
 				fmt.Fprintf(stderr, "gc mail check: writing hook output: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 0
@@ -757,8 +817,11 @@ func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, in
 			if afterWrite != nil {
 				afterWrite()
 			}
-			archiveInjectedAutoHandoffMessages(mp, injectedMessages, stderr)
+			archiveInjectedAutoHandoffMessagesWithCutoff(mp, injectedMessages, cutoff, stderr)
 		}
+		// Once hook output has been written, always return 0 even if SIGTERM
+		// interrupted a trailing auto-handoff archive so `gc hook run` flushes
+		// stdout instead of discarding an already-archived handoff.
 		return 0 // --inject always exits 0
 	}
 
@@ -774,17 +837,49 @@ type injectedAutoHandoffArchiver interface {
 	ArchiveInjectedAutoHandoffs([]string) error
 }
 
+type autoHandoffArchiveFlaggedProvider interface {
+	MarksAutoHandoffArchive() bool
+}
+
 func archiveInjectedAutoHandoffMessages(mp mail.Provider, messages []mail.Message, stderr io.Writer) {
+	archiveInjectedAutoHandoffMessagesWithCutoff(mp, messages, nil, stderr)
+}
+
+func archiveInjectedAutoHandoffMessagesWithCutoff(mp mail.Provider, messages []mail.Message, cutoff *hookCutoffGuard, stderr io.Writer) {
+	if cutoff != nil && cutoff.ShouldSkipPostCommitWork() {
+		return
+	}
 	archiver, ok := mp.(injectedAutoHandoffArchiver)
 	if !ok {
 		return
 	}
+	filterByFlag := false
+	if flagged, ok := mp.(autoHandoffArchiveFlaggedProvider); ok && flagged.MarksAutoHandoffArchive() {
+		filterByFlag = true
+	}
 	ids := make([]string, 0, len(messages))
 	for _, msg := range messages {
+		if filterByFlag && !msg.AutoHandoffArchive {
+			continue
+		}
 		ids = append(ids, msg.ID)
 	}
-	if err := archiver.ArchiveInjectedAutoHandoffs(ids); err != nil {
-		fmt.Fprintf(stderr, "gc mail check: archiving injected auto handoff mail: %v\n", err) //nolint:errcheck // best-effort stderr
+	if len(ids) == 0 {
+		return
+	}
+	if cutoff == nil || len(ids) == 1 {
+		if err := archiver.ArchiveInjectedAutoHandoffs(ids); err != nil && (cutoff == nil || !cutoff.Signaled()) {
+			fmt.Fprintf(stderr, "gc mail check: archiving injected auto handoff mail: %v\n", err) //nolint:errcheck // best-effort stderr
+		}
+		return
+	}
+	for _, id := range ids {
+		if cutoff.ShouldSkipPostCommitWork() {
+			return
+		}
+		if err := archiver.ArchiveInjectedAutoHandoffs([]string{id}); err != nil && !cutoff.Signaled() {
+			fmt.Fprintf(stderr, "gc mail check: archiving injected auto handoff mail: %v\n", err) //nolint:errcheck // best-effort stderr
+		}
 	}
 }
 
@@ -973,15 +1068,6 @@ func isStorelessMailProviderName(v string) bool {
 	return strings.HasPrefix(v, "exec:") || v == "fake" || v == "fail"
 }
 
-// sessionMailboxAddresses delegates to the session-class front-door codec
-// (internal/session) so the session-bead metadata vocabulary (alias /
-// alias_history / session_name) lives in one place. Its sole remaining caller
-// holds a single bead already fetched by id; the list-scan sites now read
-// session.Info directly via session.MailboxAddress*FromInfo.
-func sessionMailboxAddresses(b beads.Bead) []string {
-	return session.MailboxAddresses(b)
-}
-
 // The mail identity/target resolver family below reads only session-class beads:
 // session-ID resolution, the gc:session enumeration behind named-target matching,
 // and mailbox-identity metadata. Its store parameter is therefore named sessStore
@@ -1142,8 +1228,61 @@ func listLiveSessionMailboxesCached(sessStore beads.Store, cache *mailIdentitySe
 }
 
 type resolvedMailTarget struct {
-	display    string
-	recipients []string
+	display      string
+	recipients   []string
+	directRoutes []string
+	cityPath     string
+	cfg          *config.City
+	sessionInfo  *session.Info
+}
+
+func resolvedMailTargetFromSessionInfo(cityPath string, cfg *config.City, info session.Info, identifier string) (resolvedMailTarget, error) {
+	addresses := session.MailboxAddressesFromInfo(info)
+	if len(addresses) == 0 {
+		return resolvedMailTarget{}, fmt.Errorf("session %q has no mailbox identity", identifier)
+	}
+	seen := make(map[string]struct{}, len(addresses)+4)
+	directRoutes := make([]string, 0, len(addresses)+4)
+	addRoute := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		if _, exists := seen[v]; exists {
+			return
+		}
+		seen[v] = struct{}{}
+		directRoutes = append(directRoutes, v)
+	}
+	for _, addr := range addresses {
+		addRoute(addr)
+	}
+	for _, route := range session.RecipientRoutesFromInfo(info) {
+		addRoute(route)
+	}
+	infoCopy := info
+	return resolvedMailTarget{
+		display:      addresses[0],
+		recipients:   addresses,
+		directRoutes: directRoutes,
+		cityPath:     cityPath,
+		cfg:          cfg,
+		sessionInfo:  &infoCopy,
+	}, nil
+}
+
+func resolveHookSelfMailTarget(cityPath string, cfg *config.City, sessStore beads.Store, sessionID string, stderr io.Writer, cmdName string) (resolvedMailTarget, bool) {
+	info, err := resolveHookSelfSessionInfo(sessStore, sessionID)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
+		return resolvedMailTarget{}, false
+	}
+	target, err := resolvedMailTargetFromSessionInfo(cityPath, cfg, info, sessionID)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
+		return resolvedMailTarget{}, false
+	}
+	return target, true
 }
 
 // mailIdentitySessionCache memoizes a single gc:session enumeration so that
@@ -1253,20 +1392,9 @@ func resolveMailTargetsWithConfigCached(cityPath string, cfg *config.City, sessS
 		return resolvedMailTarget{display: "human", recipients: []string{"human"}}, nil
 	}
 	if sessStore != nil && cfg != nil {
-		sessionID, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, identifier)
+		info, err := resolveSessionInfoWithOptions(cityPath, cfg, sessStore, identifier, namedSessionResolveOptions{})
 		if err == nil {
-			b, err := sessStore.Get(sessionID)
-			if err != nil {
-				return resolvedMailTarget{}, err
-			}
-			addresses := sessionMailboxAddresses(b)
-			if len(addresses) == 0 {
-				return resolvedMailTarget{}, fmt.Errorf("session %q has no mailbox identity", identifier)
-			}
-			return resolvedMailTarget{
-				display:    addresses[0],
-				recipients: addresses,
-			}, nil
+			return resolvedMailTargetFromSessionInfo(cityPath, cfg, info, identifier)
 		}
 		if !errors.Is(err, session.ErrSessionNotFound) {
 			return resolvedMailTarget{}, err
@@ -1508,6 +1636,44 @@ func collectMailCounts(count func(string) (int, int, error), recipients []string
 
 type multiRecipientMailChecker interface {
 	CheckRecipients([]string) ([]mail.Message, error)
+}
+
+type directRoutesMailChecker interface {
+	CheckDirectRoutes([]string) ([]mail.Message, error)
+}
+
+type hookRoutesMailChecker interface {
+	CheckHookRoutes([]string) ([]mail.Message, error)
+}
+
+func readMailCheckForTarget(mp mail.Provider, target resolvedMailTarget, inject bool) ([]mail.Message, error) {
+	if len(target.directRoutes) > 0 {
+		if inject {
+			if checker, ok := mp.(hookRoutesMailChecker); ok {
+				messages, err := checker.CheckHookRoutes(target.directRoutes)
+				if err != nil {
+					return nil, err
+				}
+				if messages == nil {
+					return []mail.Message{}, nil
+				}
+				sortMailByCreation(messages)
+				return messages, nil
+			}
+		}
+		if checker, ok := mp.(directRoutesMailChecker); ok {
+			messages, err := checker.CheckDirectRoutes(target.directRoutes)
+			if err != nil {
+				return nil, err
+			}
+			if messages == nil {
+				return []mail.Message{}, nil
+			}
+			sortMailByCreation(messages)
+			return messages, nil
+		}
+	}
+	return readMailCheck(mp, target.recipients)
 }
 
 func readMailCheck(mp mail.Provider, recipients []string) ([]mail.Message, error) {
