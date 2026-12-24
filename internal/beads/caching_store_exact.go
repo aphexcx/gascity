@@ -7,8 +7,9 @@ import "errors"
 const exactReadBatch = 500
 
 // exactLister is a store that answers for many ids in one read. BdStore is one,
-// because each of its reads starts a program. A store without it is asked for
-// each id on its own.
+// because each of its reads starts a program. A store that embeds a BdStore but
+// reads elsewhere needs its own. A store without it is asked for each id on its
+// own.
 type exactLister interface {
 	// listExact returns the beads it read, by id. Without an error an id that is
 	// not among them is one the store does not hold; with one it is unknown.
