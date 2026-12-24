@@ -211,7 +211,7 @@ func saveInjectShownStepRecord(cityPath, sessionKey string, rec *injectShownStep
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o644); err != nil {
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, injectShownFileMode); err != nil {
 		return
 	}
 	pruneInjectShownRecords(filepath.Dir(path), path, injectShownNow())

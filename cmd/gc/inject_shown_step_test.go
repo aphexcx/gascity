@@ -1942,3 +1942,27 @@ func TestInjectShownStepLookupTellsAFailedReadFromNoStep(t *testing.T) {
 		})
 	}
 }
+
+// TestInjectShownStepRecordIsOwnerOnly: the step record has the mode of every
+// other file under .gc/inject/shown.
+func TestInjectShownStepRecordIsOwnerOnly(t *testing.T) {
+	city := t.TempDir()
+	path := shownStepRecordPathForTest(city, "owner-session")
+	save := func(when string) {
+		t.Helper()
+		saveInjectShownStepRecord(city, "owner-session", &injectShownStepRecord{ConversationKey: "epoch=1;hook=owner"})
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("%s: step record mode = %04o, want 0600", when, got)
+		}
+	}
+	save("after create")
+	save("after replace")
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	save("after replacing a 0644 file")
+}
