@@ -42,7 +42,7 @@ func TestDeliverNeverAsksTheSessionDirectory(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Deliver(%q): %v", written, err)
 		}
-		if msg.From != "alpha/worker" || msg.FromSessionID != "" || msg.To != "human" || msg.Subject != "update" || msg.Body != "hello" || msg.ThreadID == "" {
+		if msg.From != "alpha/worker" || msg.DeliveredKeyID != "alpha" || msg.FromSessionID != "" || msg.To != "human" || msg.Subject != "update" || msg.Body != "hello" || msg.ThreadID == "" {
 			t.Errorf("Deliver(%q) = %+v", written, msg)
 		}
 		b, err := store.Get(msg.ID)
@@ -61,7 +61,7 @@ func TestDeliverNeverAsksTheSessionDirectory(t *testing.T) {
 			t.Errorf("delivery of %q: %s=%q, want alpha", written, mail.DeliveredKeyIDMetadataKey, got)
 		}
 		read, err := p.Get(msg.ID)
-		if err != nil || read.From != "alpha/worker" || read.FromSessionID != "" {
+		if err != nil || read.From != "alpha/worker" || read.DeliveredKeyID != "alpha" || read.FromSessionID != "" {
 			t.Errorf("read back %q: %+v, %v", written, read, err)
 		}
 	}

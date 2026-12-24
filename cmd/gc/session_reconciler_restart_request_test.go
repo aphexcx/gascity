@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,8 @@ import (
 type restartRequestTestEnv struct {
 	store        beads.Store
 	sp           *runtime.Fake
+	provider     runtime.Provider // what the reconciler is handed; nil hands it sp
+	assignedWork []beads.Bead     // the assigned work the reconciler reads
 	dt           *drainTracker
 	clk          *clock.Fake
 	rec          events.Recorder
@@ -44,6 +47,15 @@ func newRestartRequestTestEnv() *restartRequestTestEnv {
 			withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter),
 		},
 	}
+}
+
+// reconcilerProvider is the provider the reconcile helpers hand the
+// reconciler.
+func (e *restartRequestTestEnv) reconcilerProvider() runtime.Provider {
+	if e.provider != nil {
+		return e.provider
+	}
+	return e.sp
 }
 
 func (e *restartRequestTestEnv) createSessionBead(name string) beads.Bead {
@@ -91,10 +103,10 @@ func (e *restartRequestTestEnv) reconcileWithPoolDesiredAndDrainOps(sessions []b
 		e.desiredState,
 		cfgNames,
 		e.cfg,
-		e.sp,
+		e.reconcilerProvider(),
 		e.store,
 		dops,
-		nil,
+		e.assignedWork,
 		nil,
 		e.dt,
 		poolDesired,
@@ -451,6 +463,9 @@ func TestReconcileSessionBeads_RestartRequestClearsCircuitBreakerForNextWake(t *
 	if err := env.sp.SetMeta(sessionName, "GC_SESSION_ID", session.ID); err != nil {
 		t.Fatalf("SetMeta(GC_SESSION_ID): %v", err)
 	}
+	// An unproven release keeps the start on the next pass, so this pass shows
+	// what the restart request alone recorded.
+	env.provider = listErrorProvider{Fake: env.sp, err: errors.New("listing unavailable")}
 
 	env.reconcile([]beads.Bead{session})
 
@@ -763,6 +778,9 @@ func TestReconcileSessionBeads_RestartRequestAllowsExplicitResetForPinnedNamedSe
 	if err := env.sp.SetMeta(sessionName, "GC_SESSION_ID", session.ID); err != nil {
 		t.Fatalf("SetMeta(GC_SESSION_ID): %v", err)
 	}
+	// An unproven release keeps the start on the next pass, so this pass shows
+	// what the restart request alone recorded.
+	env.provider = listErrorProvider{Fake: env.sp, err: errors.New("listing unavailable")}
 
 	env.reconcile([]beads.Bead{session})
 
@@ -861,9 +879,281 @@ func TestDoHandoff_PinnedAlwaysSessionPersistsResetAndReconcilerStopsSession(t *
 
 	// The reconciler is the end-to-end oracle: with continuation_reset_pending
 	// now landed, its explicit-reset escape hatch must actually stop the
-	// pinned session on the next reconcile pass.
+	// pinned session on the next reconcile pass, and start it again there.
+	env.sp.Calls = nil
 	env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{got}, map[string]int{"mayor": 1}, dops)
-	if env.sp.IsRunning(sessionName) {
-		t.Fatalf("pinned session %q still running after reconcile; persisted restart should have let the reconciler stop it", sessionName)
+	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
+		t.Fatalf("calls for pinned session %q = %v, want the persisted restart to let the reconciler stop it and start it again", sessionName, methods)
+	}
+}
+
+// newHandoffScenario is a healthy live session right after gc handoff: the
+// runtime flag and the bead flag both ask for a restart. An always-mode named
+// session is a seat; without a named-session entry it is a pool lane holding
+// the bead it works on.
+func newHandoffScenario(t *testing.T, named bool, extra map[string]string) (*restartRequestTestEnv, beads.Bead, string) {
+	t.Helper()
+	env := newRestartRequestTestEnv()
+	env.cfg = &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents:    []config.Agent{{Name: "worker", StartCommand: "true", MaxActiveSessions: restartRequestTestIntPtr(1)}},
+	}
+	sessionName := "worker-lane-1"
+	metadata := map[string]string{
+		"state":               "active",
+		"restart_requested":   "true",
+		"session_key":         "original-key",
+		"started_config_hash": "hash-before-restart",
+	}
+	if named {
+		env.cfg.NamedSessions = []config.NamedSession{{Template: "worker", Mode: "always"}}
+		sessionName = config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, "worker")
+		metadata[namedSessionMetadataKey] = "true"
+		metadata[namedSessionIdentityMetadata] = "worker"
+		metadata[namedSessionModeMetadata] = "always"
+	}
+	for key, value := range extra {
+		metadata[key] = value
+	}
+	env.desiredState[sessionName] = TemplateParams{
+		Command:      "true",
+		SessionName:  sessionName,
+		TemplateName: "worker",
+		ResolvedProvider: &config.ResolvedProvider{
+			SessionIDFlag: "--session-id",
+		},
+	}
+	session := env.createSessionBead(sessionName)
+	env.setSessionMetadata(&session, metadata)
+	if !named {
+		work, err := env.store.Create(beads.Bead{Title: "claimed work", Type: "task", Status: "in_progress", Assignee: session.ID})
+		if err != nil {
+			t.Fatalf("creating claimed work: %v", err)
+		}
+		work.Status, work.Assignee = "in_progress", session.ID
+		env.assignedWork = []beads.Bead{work}
+	}
+	if err := env.sp.Start(context.Background(), sessionName, runtime.Config{Command: "true"}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	for key, value := range map[string]string{"GC_SESSION_ID": session.ID, "GC_RESTART_REQUESTED": "1"} {
+		if err := env.sp.SetMeta(sessionName, key, value); err != nil {
+			t.Fatalf("SetMeta(%s): %v", key, err)
+		}
+	}
+	env.sp.Calls = nil
+	return env, session, sessionName
+}
+
+// reconcileHandoff runs one pass with the runtime-flag drain ops gc handoff
+// uses, with the pool wanting one worker.
+func (e *restartRequestTestEnv) reconcileHandoff(session beads.Bead) {
+	e.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{session}, map[string]int{"worker": 1}, newDrainOps(e.sp))
+}
+
+// restartCalls returns the methods of the recorded Stop and Start calls for
+// name, in order, and the command of the last Start.
+func restartCalls(sp *runtime.Fake, name string) (methods []string, startCommand string) {
+	for _, c := range sp.SnapshotCalls() {
+		if c.Name != name || (c.Method != "Stop" && c.Method != "Start") {
+			continue
+		}
+		methods = append(methods, c.Method)
+		if c.Method == "Start" {
+			startCommand = c.Config.Command
+		}
+	}
+	return methods, startCommand
+}
+
+// TestReconcileSessionBeads_RestartRequestLiveKillRestartsSamePass: the pass
+// that stops a session for its handoff also starts it again. A pass over a
+// large city takes minutes, so leaving the start to the next one leaves a
+// healthy seat or lane down for that long.
+func TestReconcileSessionBeads_RestartRequestLiveKillRestartsSamePass(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		named bool
+		idle  bool // the lane has finished its bead and holds no other
+		extra map[string]string
+	}{
+		{name: "always seat", named: true},
+		{name: "pinned always seat", named: true, extra: map[string]string{
+			"pin_awake":                  "true",
+			"continuation_reset_pending": "true",
+		}},
+		{name: "pool lane"},
+		// An earlier sleep leaves slept_at behind. Without a wake in this pass
+		// the stopped lane would look like a finished one and be closed.
+		{name: "pool lane between beads", idle: true, extra: map[string]string{
+			"pool_slot": "1",
+			"slept_at":  "2026-03-08T11:00:00Z",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, session, sessionName := newHandoffScenario(t, tc.named, tc.extra)
+			if tc.idle {
+				if err := env.store.Close(env.assignedWork[0].ID); err != nil {
+					t.Fatalf("closing the lane's bead: %v", err)
+				}
+				env.assignedWork = nil
+			}
+
+			env.reconcileHandoff(session)
+
+			methods, startCommand := restartCalls(env.sp, sessionName)
+			if !slices.Equal(methods, []string{"Stop", "Start"}) {
+				t.Fatalf("calls for %q = %v, want a Stop followed by a Start in one pass; stderr: %s", sessionName, methods, env.stderr.String())
+			}
+			if strings.Contains(startCommand, "original-key") {
+				t.Errorf("Start command %q carries the pre-handoff session key", startCommand)
+			}
+			got, err := env.store.Get(session.ID)
+			if err != nil {
+				t.Fatalf("store.Get(%s): %v", session.ID, err)
+			}
+			if got.Status == "closed" {
+				t.Errorf("session bead closed by its own handoff")
+			}
+			if got.Metadata["restart_requested"] != "" {
+				t.Errorf("restart_requested = %q, want consumed", got.Metadata["restart_requested"])
+			}
+			if got.Metadata["continuation_reset_pending"] != "" {
+				t.Errorf("continuation_reset_pending = %q, want cleared by the same-pass start", got.Metadata["continuation_reset_pending"])
+			}
+			if got.Metadata["last_woke_at"] == "" {
+				t.Errorf("last_woke_at empty (state=%q), want the same-pass wake recorded", got.Metadata["state"])
+			}
+			if key := got.Metadata["session_key"]; key == "" || key == "original-key" {
+				t.Errorf("session_key = %q, want rotated", key)
+			}
+		})
+	}
+}
+
+// TestReconcileSessionBeads_RestartRequestSamePassStartPassesClearedBreaker: a
+// handoff is an explicit restart, so a breaker left open by earlier restarts
+// does not hold back the start in the same pass.
+func TestReconcileSessionBeads_RestartRequestSamePassStartPassesClearedBreaker(t *testing.T) {
+	env, session, sessionName := newHandoffScenario(t, true, nil)
+	env.cfg.Daemon = config.DaemonConfig{
+		SessionCircuitBreaker:            true,
+		SessionCircuitBreakerMaxRestarts: restartRequestTestIntPtr(3),
+		SessionCircuitBreakerWindow:      "30m",
+	}
+	const identity = "worker"
+	cb := breakerAt(30*time.Minute, 3)
+	now := env.clk.Now().UTC()
+	for i := range 4 {
+		cb.RecordRestart(identity, now.Add(time.Duration(i)*time.Second))
+	}
+	if !cb.IsOpen(identity, now.Add(time.Minute)) {
+		t.Fatalf("precondition: breaker should be open for %q", identity)
+	}
+	defer setSessionCircuitBreakerForTest(cb)()
+
+	env.reconcileHandoff(session)
+
+	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
+		t.Fatalf("calls for %q = %v, want a Stop followed by a Start; stderr: %s", sessionName, methods, env.stderr.String())
+	}
+	if cb.IsOpen(identity, now.Add(time.Minute)) {
+		t.Errorf("breaker still open for %q after the handoff", identity)
+	}
+}
+
+// listErrorProvider is a backend whose session listing fails.
+type listErrorProvider struct {
+	*runtime.Fake
+	err error
+}
+
+func (p listErrorProvider) ListRunning(string) ([]string, error) { return nil, p.err }
+
+// TestReconcileSessionBeads_RestartRequestLiveKillYieldsWhenReleaseUnproven
+// holds the start back while the stopped runtime's name is not proven released:
+// a start that finds the name adopts the old runtime and drops the reset. The
+// handoff stays recorded, stderr says why the start waits, and the next pass is
+// requested at once.
+func TestReconcileSessionBeads_RestartRequestLiveKillYieldsWhenReleaseUnproven(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(env *restartRequestTestEnv, sessionName string)
+	}{
+		{"name still held", func(env *restartRequestTestEnv, sessionName string) {
+			env.sp.StopLeavesRunning[sessionName] = true
+		}},
+		{"listing fails", func(env *restartRequestTestEnv, _ string) {
+			env.provider = listErrorProvider{Fake: env.sp, err: errors.New("listing unavailable")}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, session, sessionName := newHandoffScenario(t, true, nil)
+			tc.prepare(env, sessionName)
+			followUps := 0
+			env.startOptions = append(env.startOptions, withAsyncStartFollowUp(func() { followUps++ }))
+
+			env.reconcileHandoff(session)
+
+			if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop"}) {
+				t.Fatalf("calls for %q = %v, want only the Stop", sessionName, methods)
+			}
+			got, err := env.store.Get(session.ID)
+			if err != nil {
+				t.Fatalf("store.Get(%s): %v", session.ID, err)
+			}
+			if got.Metadata["restart_requested"] != "" {
+				t.Errorf("restart_requested = %q, want consumed", got.Metadata["restart_requested"])
+			}
+			if got.Metadata["state"] != "active" {
+				t.Errorf("state = %q, want it left alone while the runtime may still be there", got.Metadata["state"])
+			}
+			if got.Metadata["continuation_reset_pending"] != "true" {
+				t.Errorf("continuation_reset_pending = %q, want true for the next pass", got.Metadata["continuation_reset_pending"])
+			}
+			if key := got.Metadata["session_key"]; key == "" || key == "original-key" {
+				t.Errorf("session_key = %q, want rotated", key)
+			}
+			if stderr := env.stderr.String(); !strings.Contains(stderr, sessionName) || !strings.Contains(stderr, "its start waits for a later pass") {
+				t.Errorf("stderr = %q, want it to name %q and say its start waits", stderr, sessionName)
+			}
+			if followUps != 1 {
+				t.Errorf("next pass requested %d times, want 1", followUps)
+			}
+		})
+	}
+}
+
+// TestReconcileSessionBeads_RestartRequestHoldsStartBackDuringDrain: the end of
+// the pass completes a tracked drain whose runtime is gone, which would put a
+// session just started back to sleep. Its start waits, as it did before.
+func TestReconcileSessionBeads_RestartRequestHoldsStartBackDuringDrain(t *testing.T) {
+	env, session, sessionName := newHandoffScenario(t, true, nil)
+	env.dt.set(session.ID, &drainState{
+		startedAt:  env.clk.Now(),
+		deadline:   env.clk.Now().Add(time.Hour),
+		reason:     "config-drift",
+		generation: 1,
+	})
+	followUps := 0
+	env.startOptions = append(env.startOptions, withAsyncStartFollowUp(func() { followUps++ }))
+
+	env.reconcileHandoff(session)
+
+	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop"}) {
+		t.Fatalf("calls for %q = %v, want only the Stop while it drains", sessionName, methods)
+	}
+	if followUps != 1 {
+		t.Errorf("next pass requested %d times, want 1", followUps)
+	}
+
+	stopped, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("store.Get(%s): %v", session.ID, err)
+	}
+	env.reconcileHandoff(stopped)
+
+	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
+		t.Fatalf("calls for %q = %v after the next pass, want one Start", sessionName, methods)
 	}
 }

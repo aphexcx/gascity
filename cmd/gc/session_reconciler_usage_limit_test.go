@@ -153,21 +153,17 @@ func TestReconcileSessionBeads_LivePoolUsageLimitHonorsExplicitRestart(t *testin
 			} else {
 				dops.restartRequested["worker"] = true
 			}
-			env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{seat}, map[string]int{"worker": 1}, dops)
+			before := env.sessionInfo(seat.ID)
+			woken := env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{seat}, map[string]int{"worker": 1}, dops)
 			got := env.sessionInfo(seat.ID)
 			if got.SleepReason == "rate_limit" || got.QuarantinedUntil != "" {
 				t.Fatalf("explicit restart was parked behind provider-limit backoff: reason=%q until=%q", got.SleepReason, got.QuarantinedUntil)
 			}
-			if got.RestartRequested != "" || got.SessionKey != "" || got.StartedConfigHash != "" || env.sp.IsRunning("worker") {
-				t.Fatalf("explicit restart did not perform its fresh-session handoff: %+v", got)
+			if woken != 1 || !env.sp.IsRunning("worker") {
+				t.Fatalf("explicit restart woke %d sessions in its own pass, want 1 without a rate-limit delay", woken)
 			}
-			var err error
-			seat, err = env.store.Get(seat.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if woken := env.reconcileWithPoolDesiredAndDrainOps([]beads.Bead{seat}, map[string]int{"worker": 1}, dops); woken != 1 {
-				t.Fatalf("explicit restart woke %d sessions on next tick, want 1 without a rate-limit delay", woken)
+			if got.RestartRequested != "" || got.SessionKey == before.SessionKey || got.ContinuationEpoch == before.ContinuationEpoch {
+				t.Fatalf("explicit restart did not start a fresh conversation: %+v, was %+v", got, before)
 			}
 		})
 	}
