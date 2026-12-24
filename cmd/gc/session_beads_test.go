@@ -5229,8 +5229,9 @@ type providerProjectionCase struct {
 }
 
 // providerProjectionCases are the cases of a session's provider projection
-// (#8539): a successful resolution is authoritative for the six family and
-// resume keys, empties included; a nil one keeps all seven.
+// (#8539): a named resolution is authoritative for all seven keys, empties
+// included; an unnamed one keeps the stored name and family, and a nil one
+// keeps all seven.
 func providerProjectionCases(t *testing.T) []providerProjectionCase {
 	t.Helper()
 	claudeMax := map[string]string{
@@ -5307,13 +5308,15 @@ func providerProjectionCases(t *testing.T) []providerProjectionCase {
 			name:     "AC-4/an agent start command with its own resume command",
 			stored:   claudeMax,
 			resolved: startCommand(&config.Agent{Name: "worker", StartCommand: "run-worker", ResumeCommand: "run-worker --resume {{.SessionKey}}"}, nil),
-			want:     map[string]string{"provider": "claude-max", "resume_command": "run-worker --resume {{.SessionKey}}"},
+			want:     map[string]string{"provider": "claude-max", "provider_kind": "claude", "builtin_ancestor": "claude", "resume_command": "run-worker --resume {{.SessionKey}}"},
+			family:   "claude",
 		},
 		{
 			name:     "AC-4/a workspace start command",
 			stored:   claudeMax,
 			resolved: startCommand(&config.Agent{Name: "worker"}, &config.Workspace{StartCommand: "run-city"}),
-			want:     map[string]string{"provider": "claude-max"},
+			want:     map[string]string{"provider": "claude-max", "provider_kind": "claude", "builtin_ancestor": "claude"},
+			family:   "claude",
 		},
 	}
 }
@@ -5374,10 +5377,10 @@ func syncProviderProjection(t *testing.T, stored map[string]string, resolved *co
 }
 
 // TestSyncSessionBeads_ProviderProjectionClearsMissingFields guards #8539:
-// existing-session sync makes a successful provider resolution
-// authoritative for the six family and resume keys, so a key the resolved
-// provider leaves empty clears instead of keeping the previous provider's
-// value; a nil resolution keeps all seven stored keys.
+// existing-session sync makes a named provider resolution authoritative for
+// the six family and resume keys, so a key the resolved provider leaves empty
+// clears instead of keeping the previous provider's value; an unnamed
+// resolution keeps the name and family, a nil one all seven stored keys.
 func TestSyncSessionBeads_ProviderProjectionClearsMissingFields(t *testing.T) {
 	for _, tc := range providerProjectionCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
@@ -5413,6 +5416,7 @@ func TestStartAfterProviderSwitchNamesTheLiveFamily(t *testing.T) {
 		{"name switched earlier, family left stale", map[string]string{"provider": "claude", "provider_kind": "codex", "builtin_ancestor": "codex"}, claude, "claude"},
 		{"to a claude wrapper", map[string]string{"provider": "codex-wrapped", "provider_kind": "codex", "builtin_ancestor": "codex"}, &config.ResolvedProvider{Name: "claude-wrapped", BuiltinAncestor: "claude"}, "claude"},
 		{"claude to a codex wrapper", map[string]string{"provider": "claude"}, &config.ResolvedProvider{Name: "codex-wrapped", BuiltinAncestor: "codex"}, "codex"},
+		{"a claude wrapper to an unnamed start command", map[string]string{"provider": "claude-max", "provider_kind": "claude", "builtin_ancestor": "claude"}, &config.ResolvedProvider{Command: "claude"}, "claude"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synced := syncProviderProjection(t, tc.stored, tc.resolved)
