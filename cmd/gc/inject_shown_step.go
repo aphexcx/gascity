@@ -361,7 +361,7 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 		return promptStepInjection{text: text, delivered: delivered, limited: true, pointer: formatWispStepPointer(b)}
 	}
 
-	sessionKey := firstNonEmpty(target.sessionID, injectShownSessionKey(targetID, os.Getenv))
+	sessionKey := injectShownSessionKey(firstNonEmpty(target.sessionID, targetID), os.Getenv)
 	b := resolveWispStepForInjection(target.cityPath)
 	if b == nil {
 		return promptStepInjection{limited: true}

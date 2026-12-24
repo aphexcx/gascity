@@ -49,6 +49,13 @@ func (f *injectShownFixture) runNudgeDrain(t *testing.T, hookFormat, hookSession
 
 func (f *injectShownFixture) runNudgeDrainTo(t *testing.T, hookFormat, hookSessionID, transcriptPath string, stdout io.Writer) {
 	t.Helper()
+	runNudgeDrainArgsTo(t, []string{f.sessionBead.ID}, hookFormat, hookSessionID, transcriptPath, stdout)
+}
+
+// runNudgeDrainArgsTo runs gc nudge drain --inject with the given session
+// arguments; none is how a provider's prompt hook runs it.
+func runNudgeDrainArgsTo(t *testing.T, args []string, hookFormat, hookSessionID, transcriptPath string, stdout io.Writer) {
+	t.Helper()
 	payload, err := json.Marshal(struct {
 		SessionID      string `json:"session_id,omitempty"`
 		TranscriptPath string `json:"transcript_path,omitempty"`
@@ -78,7 +85,7 @@ func (f *injectShownFixture) runNudgeDrainTo(t *testing.T, hookFormat, hookSessi
 	}()
 
 	var stderr bytes.Buffer
-	code := cmdNudgeDrainWithFormat([]string{f.sessionBead.ID}, true, hookFormat, stdout, &stderr)
+	code := cmdNudgeDrainWithFormat(args, true, hookFormat, stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdNudgeDrainWithFormat = %d, want 0; stderr=%s", code, stderr.String())
 	}
@@ -1645,6 +1652,52 @@ func TestInjectShownStepAcknowledgesOnlyShownNudges(t *testing.T) {
 			// The mail is still unread, so the first prompt shows and archives it.
 			if out := f.runMailCheck(t, "", "conv-start", f.transcriptPath); !strings.Contains(out, line) || !archived() {
 				t.Fatalf("first prompt should show and archive the handoff, archived = %v:\n%s", archived(), out)
+			}
+		})
+	}
+}
+
+// TestInjectShownStepAliasHandoffDropsStepRecord: a hook environment without
+// GC_SESSION_ID names its session by alias. gc handoff --auto and the prompt
+// must then count the lost context in the same file.
+func TestInjectShownStepAliasHandoffDropsStepRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args func(f *injectShownFixture) []string
+	}{
+		{name: "own_session", args: func(*injectShownFixture) []string { return nil }},
+		{name: "named_by_alias", args: func(*injectShownFixture) []string { return []string{"worker"} }},
+		{name: "named_by_id", args: func(f *injectShownFixture) []string { return []string{f.sessionBead.ID} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := seedInjectShownCity(t, "new", "claude")
+			t.Setenv("GC_SESSION_ID", "")
+			_, step := f.createActiveStep(t, "Step 1: alias", "Alias handoff body.")
+			drain := func() string {
+				t.Helper()
+				var out bytes.Buffer
+				runNudgeDrainArgsTo(t, tc.args(f), "", "conv-alias", f.transcriptPath, &out)
+				return out.String()
+			}
+
+			first := drain()
+			tag := extractTrailingHookTag(first)
+			if tag == "" || !strings.Contains(first, step.Description) {
+				t.Fatalf("first prompt missing full step text or tag:\n%s", first)
+			}
+			appendTranscriptHookAttachment(t, f.transcriptPath, first)
+			if silent := drain(); silent != "" {
+				t.Fatalf("expected silence after the step was confirmed, got:\n%q", silent)
+			}
+
+			var handoffOut, handoffErr bytes.Buffer
+			if code := cmdHandoffWithForce([]string{"context cycle"}, "", true, "", false, &handoffOut, &handoffErr); code != 0 {
+				t.Fatalf("cmdHandoffWithForce --auto = %d, want 0; stderr=%s", code, handoffErr.String())
+			}
+
+			after := drain()
+			if fresh := extractTrailingHookTag(after); fresh == "" || fresh == tag || !strings.Contains(after, step.Description) {
+				t.Fatalf("prompt after an alias-addressed handoff must send the full step text again, got:\n%q", after)
 			}
 		})
 	}

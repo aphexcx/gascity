@@ -128,13 +128,17 @@ type injectTranscriptRow struct {
 }
 
 // injectShownSessionKey returns the stable per-session filename key shared
-// across gc mail check, gc prime, gc handoff --auto, and sibling hooks.
+// across gc mail check, gc nudge drain, gc prime and gc handoff --auto. The
+// hook environment decides it, because gc handoff --auto raises the context-lost
+// count before it opens a store and knows nothing else. fallback, what a command
+// found out about its session by itself, counts only when the environment names
+// none.
 func injectShownSessionKey(fallback string, getenv func(string) string) string {
 	for _, candidate := range []string{
 		getenv("GC_SESSION_ID"),
-		fallback,
 		getenv("GC_ALIAS"),
 		getenv("GC_AGENT"),
+		fallback,
 	} {
 		if key := strings.TrimSpace(candidate); key != "" {
 			return key
