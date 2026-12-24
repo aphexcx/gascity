@@ -1382,19 +1382,20 @@ func beadToMessage(b beads.Bead) mail.Message {
 		read = false
 	}
 	return mail.Message{
-		ID:            b.ID,
-		From:          from,
-		FromSessionID: b.Metadata[fromSessionIDMetadataKey],
-		To:            to,
-		ToSessionID:   b.Metadata[toSessionIDMetadataKey],
-		Subject:       b.Title,
-		Body:          b.Description,
-		CreatedAt:     b.CreatedAt,
-		Read:          read,
-		ThreadID:      extractLabel(b.Labels, "thread:"),
-		ReplyTo:       extractLabel(b.Labels, "reply-to:"),
-		Priority:      extractPriority(b.Labels),
-		CC:            extractCC(b.Labels),
+		ID:             b.ID,
+		From:           from,
+		FromSessionID:  b.Metadata[fromSessionIDMetadataKey],
+		DeliveredKeyID: b.Metadata[mail.DeliveredKeyIDMetadataKey],
+		To:             to,
+		ToSessionID:    b.Metadata[toSessionIDMetadataKey],
+		Subject:        b.Title,
+		Body:           b.Description,
+		CreatedAt:      b.CreatedAt,
+		Read:           read,
+		ThreadID:       extractLabel(b.Labels, "thread:"),
+		ReplyTo:        extractLabel(b.Labels, "reply-to:"),
+		Priority:       extractPriority(b.Labels),
+		CC:             extractCC(b.Labels),
 	}
 }
 

@@ -131,6 +131,10 @@ type Message struct {
 	// FromSessionID is the local route captured by the storing provider.
 	// Session IDs are meaningful only within that store.
 	FromSessionID string `json:"-"`
+	// DeliveredKeyID is the id of the registered city's key that delivered
+	// the message, as the listener verified it (DeliveredKeyIDMetadataKey).
+	// Empty when no such key delivered it or the provider does not store it.
+	DeliveredKeyID string `json:"-"`
 	// ToSessionID is the stable local recipient route when the provider
 	// stores one separately from the display address.
 	ToSessionID string `json:"-"`

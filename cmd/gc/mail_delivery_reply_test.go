@@ -18,12 +18,13 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // A registered city's key delivers mail to a hardened listener and does
 // nothing else there. These tests pin how gc answers a mail a peer's key
-// delivered here: through the context the delivering key's id names, with
-// one write, the mail POST. gc's remote send and its remote reply to a mail
+// delivered here: through the context whose city, or else whose name, is the
+// delivering key's id, with one write, the mail POST. gc's remote send and its remote reply to a mail
 // stored in the peer are pinned by TestCmdMailSendRemote_PostsAndRenders and
 // TestCmdMailReplyRemote_Posts.
 
@@ -68,18 +69,19 @@ func (p *recordingPeer) seen() (requests, grants []string, bodies []map[string]a
 }
 
 // replyCity is a local city with no agents, rigs or sessions, so a qualified
-// sender is never a local one, and with a context for each named city.
-func replyCity(t *testing.T, contexts ...string) *charHarness {
+// sender is never a local one, and with the given contexts.
+func replyCity(t *testing.T, contexts ...clientcontext.Context) *charHarness {
 	t.Helper()
 	clearRemoteMailIdentityEnv(t)
 	t.Setenv("GC_MAIL", "")
 	t.Setenv("GC_NO_API", "")
 	city := newCharCity(t, charCityBasic, nil)
 	t.Setenv("GC_CITY", city.cityPath)
-	for _, name := range contexts {
+	for _, context := range contexts {
+		context.URL = "https://" + context.Name + ".invalid"
 		var out, errOut bytes.Buffer
-		if rc := doContextAdd(clientcontext.Context{Name: name, City: name, URL: "https://" + name + ".invalid"}, &out, &errOut); rc != 0 {
-			t.Fatalf("context %s: %s", name, &errOut)
+		if rc := doContextAdd(context, &out, &errOut); rc != 0 {
+			t.Fatalf("context %s: %s", context.Name, &errOut)
 		}
 	}
 	return city
@@ -129,20 +131,34 @@ func answer(t *testing.T, city *charHarness, original mail.Message, peer *record
 	return target.Ctx.Name, nil
 }
 
-// A19, and A4(b). A bare reply to a delivered mail goes to the city the
-// delivering key's file is named for, addressed to the rest of the sender,
-// never to a city the written name claims, and makes one write: the mail POST
-// with its write grant.
+// A19, and A4(b). A bare reply to a delivered mail goes through the context
+// whose city is the delivering key's id, or else the one of that name,
+// addressed to the rest of the sender, never to a city the written name
+// claims, and makes one write: the mail POST with its write grant.
 func TestMailReplyToADeliveredMail(t *testing.T) {
+	alpha := clientcontext.Context{Name: "alpha", City: "alpha"}
+	beta := clientcontext.Context{Name: "beta", City: "beta"}
+	// The peer whose key file is named hub calls itself city.
+	hub := clientcontext.Context{Name: "hub", City: "city"}
+	type contexts = []clientcontext.Context
 	for _, tc := range []struct {
-		name, kid, written string
-		contexts           []string
-		wantCity, wantTo   string // empty wantCity: the reply refuses and sends nothing
+		name, kid, written            string
+		contexts                      contexts
+		wantContext, wantCity, wantTo string
+		refusal                       string // non-empty: the reply refuses and sends nothing
 	}{
-		{"gc-form", "alpha", "alpha/mayor", []string{"alpha"}, "alpha", "mayor"},
-		{"another-city-written", "alpha", "beta/mayor", []string{"alpha", "beta"}, "alpha", "beta/mayor"},
-		{"key-named-otherwise", "k1", "alpha/mayor", []string{"alpha"}, "", ""},
-		{"human", "alpha", "human", []string{"alpha"}, "alpha", "human"},
+		{name: "gc-form", kid: "alpha", written: "alpha/mayor", contexts: contexts{alpha}, wantContext: "alpha", wantCity: "alpha", wantTo: "mayor"},
+		{name: "another-city-written", kid: "alpha", written: "beta/mayor", contexts: contexts{alpha, beta}, wantContext: "alpha", wantCity: "alpha", wantTo: "beta/mayor"},
+		{name: "key-named-otherwise", kid: "k1", written: "alpha/mayor", contexts: contexts{alpha}, refusal: `no context for city "k1"; configure one and use gc --context k1 mail send alpha/mayor`},
+		{name: "human", kid: "alpha", written: "human", contexts: contexts{alpha}, wantContext: "alpha", wantCity: "alpha", wantTo: "human"},
+
+		{name: "context-named-as-the-key", kid: "hub", written: "city/desk", contexts: contexts{hub}, wantContext: "hub", wantCity: "city", wantTo: "desk"},
+		{name: "context-named-as-the-key-bare", kid: "hub", written: "desk", contexts: contexts{hub}, wantContext: "hub", wantCity: "city", wantTo: "desk"},
+		{name: "context-named-as-the-key-rig-agent", kid: "hub", written: "city/city/desk", contexts: contexts{hub}, wantContext: "hub", wantCity: "city", wantTo: "city/desk"},
+		{name: "context-named-as-the-key-another-city-written", kid: "hub", written: "beta/mayor", contexts: contexts{hub, beta}, wantContext: "hub", wantCity: "city", wantTo: "beta/mayor"},
+		{name: "context-named-as-the-key-option-like", kid: "hub", written: "city/-desk", contexts: contexts{hub}, refusal: "cannot resolve sender"},
+		{name: "city-before-name", kid: "hub", written: "city/desk", contexts: contexts{hub, {Name: "relay", City: "hub"}}, wantContext: "relay", wantCity: "hub", wantTo: "city/desk"},
+		{name: "two-cities-before-name", kid: "hub", written: "city/desk", contexts: contexts{hub, {Name: "relay", City: "hub"}, {Name: "spare", City: "hub"}}, refusal: `multiple contexts for city "hub"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			city := replyCity(t, tc.contexts...)
@@ -151,28 +167,66 @@ func TestMailReplyToADeliveredMail(t *testing.T) {
 			context, err := answer(t, city, original, peer)
 			requests, grants, bodies := peer.seen()
 			t.Logf("a19 %s: stored %q, context %q, refusal %v, requests %v", tc.name, original.From, context, err, requests)
-			if tc.wantCity == "" {
-				if err == nil || !strings.Contains(err.Error(), "no context for city") || len(requests) != 0 {
-					t.Fatalf("context %q, refusal %v, requests %v: want no context for city and nothing sent", context, err, requests)
+			if tc.refusal != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.refusal) || len(requests) != 0 {
+					t.Fatalf("context %q, refusal %v, requests %v: want %q and nothing sent", context, err, requests, tc.refusal)
 				}
 				// The command itself exits 1 with that message.
 				var out, errOut bytes.Buffer
-				if rc := cmdMailReplyJSON([]string{original.ID, "An answer"}, "", "", false, false, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), "no context for city") {
-					t.Fatalf("gc mail reply: exit %d, stderr %q; want exit 1 naming no context for city", rc, &errOut)
+				if rc := cmdMailReplyJSON([]string{original.ID, "An answer"}, "", "", false, false, &out, &errOut); rc != 1 || !strings.Contains(errOut.String(), tc.refusal) {
+					t.Fatalf("gc mail reply: exit %d, stderr %q; want exit 1 naming %q", rc, &errOut, tc.refusal)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if context != tc.wantCity {
-				t.Errorf("answer went through context %q, want %q", context, tc.wantCity)
+			if context != tc.wantContext {
+				t.Errorf("answer went through context %q, want %q", context, tc.wantContext)
 			}
 			if len(requests) != 1 || requests[0] != "POST /v0/city/"+tc.wantCity+"/mail" || grants[0] != testWriteGrant {
 				t.Fatalf("requests %v, want exactly one POST /v0/city/%s/mail carrying the write grant", requests, tc.wantCity)
 			}
 			if bodies[0]["to"] != tc.wantTo {
 				t.Errorf("answer addressed to %v, want %s", bodies[0]["to"], tc.wantTo)
+			}
+		})
+	}
+}
+
+// Only the key id the listener verified picks a context by name, and only when
+// the sender begins with it. A rig or a session of this city that the sender
+// also matches still refuses, naming the context.
+func TestMailReplyContextNamedAsTheKeyRefusals(t *testing.T) {
+	city := replyCity(t, clientcontext.Context{Name: "hub", City: "city"})
+	sessions := beads.NewMemStore()
+	if _, err := sessions.Create(beads.Bead{
+		Type: session.BeadType, Labels: []string{session.LabelSession},
+		Metadata: map[string]string{"alias": "hub/desk"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const ambiguous = "matches both a local address namespace"
+	for _, tc := range []struct {
+		name     string
+		original mail.Message
+		resolver mailReplyResolver
+		wants    []string
+	}{
+		{"no-key", mail.Message{From: "hub/city/desk"}, mailReplyResolver{cfg: city.cs.Config()}, []string{`no context for city "hub"`, "gc --context CITY mail send city/desk"}},
+		{"another-key", mail.Message{From: "beta/desk", DeliveredKeyID: "hub"}, mailReplyResolver{cfg: city.cs.Config()}, []string{`no context for city "beta"`}},
+		{"rig", mail.Message{From: "hub/city/desk", DeliveredKeyID: "hub"}, mailReplyResolver{cfg: &config.City{Rigs: []config.Rig{{Name: "hub"}}}}, []string{ambiguous, "gc --context hub mail send desk"}},
+		{"session", mail.Message{From: "hub/desk", DeliveredKeyID: "hub"}, mailReplyResolver{cfg: city.cs.Config(), sessions: sessions}, []string{ambiguous, "gc --context hub mail send desk"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target, _, err := tc.resolver.target(tc.original, false, io.Discard)
+			if target != nil || err == nil {
+				t.Fatalf("target %v, err %v; want a refusal", target, err)
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not say %q", err, want)
+				}
 			}
 		})
 	}
