@@ -319,12 +319,7 @@ func (c *CachingStore) runReconciliation() {
 		recordCacheScanLarge(context.Background(), c.idPrefix, len(fresh),
 			cacheReconcileScanWarnThreshold, time.Since(bdStart))
 	}
-	// The reconcile pass never marked the snapshot partial on an enrichment
-	// failure — the rows it just listed are whole either way — so it discards
-	// the completeness verdict applyReadyProjection returns and keeps only the
-	// problem-log entry it already recorded.
-	fresh, _ = c.applyReadyProjection("reconcile ready projection", fresh)
-	bdLatency := time.Since(bdStart)
+	listLatency := time.Since(bdStart)
 
 	freshByID := make(map[string]Bead, len(fresh))
 	for _, b := range fresh {
@@ -332,12 +327,39 @@ func (c *CachingStore) runReconciliation() {
 	}
 
 	confirmedClosed := c.recoverMissingFromList(freshByID)
+	// A pass the owner's stop overtakes reads nothing more, and merges what it
+	// has as if those reads had failed. It is not dropped: a close it confirmed
+	// is announced by nobody else, as the next start loads active tickets only.
+	// Dependencies that came with the rows are still taken: without them the
+	// cache would send every later dependency read to the store being stopped.
+	stopped := c.ownerStopped()
 
-	depMap, depsComplete, depErr := c.fetchDepsForBeads(freshByID)
-	if depErr != nil {
-		c.recordProblem("refresh dep cache during reconcile", depErr)
+	var depMap map[string][]Dep
+	useFreshDeps := false
+	if !stopped || c.depsComeWithRows() {
+		fetched, depsComplete, depErr := c.fetchDepsForBeads(freshByID)
+		if depErr != nil {
+			c.recordProblem("refresh dep cache during reconcile", depErr)
+		}
+		depMap, useFreshDeps = fetched, depsComplete && depErr == nil
 	}
-	useFreshDeps := depsComplete && depErr == nil
+
+	// Project after the deps read (see applyReadyProjection). The reconcile
+	// pass never marked the snapshot partial on an enrichment failure — the
+	// rows it just listed are whole either way — so it discards the
+	// completeness verdict and keeps only the problem-log entry.
+	// Its backing read still counts toward the latency that sets the cadence.
+	projectStart := time.Now()
+	enriched := fresh
+	if !stopped {
+		enriched, _ = c.applyReadyProjection("reconcile ready projection", fresh)
+	}
+	bdLatency := listLatency + time.Since(projectStart)
+	for _, b := range enriched {
+		if _, kept := freshByID[b.ID]; kept {
+			freshByID[b.ID] = cloneBead(b)
+		}
+	}
 
 	c.mu.Lock()
 	now := time.Now()
@@ -353,6 +375,20 @@ func (c *CachingStore) runReconciliation() {
 		log.Print(logLine)
 	}
 	c.notifyChanges(res.notifications)
+	// The pass may have evicted a row some read had already installed as
+	// closed; its close is still queued, and a pass with no other change has
+	// nothing else to drain it.
+	c.announceUnannouncedCloses()
+}
+
+// depsComeWithRows reports whether fetchDepsForBeads answers from the rows it
+// is given, without a read of the backing store.
+func (c *CachingStore) depsComeWithRows() bool {
+	if _, reads := c.backing.(cacheDependencySnapshotStore); reads {
+		return false
+	}
+	_, ok := c.backing.(listDependencyCompletenessStore)
+	return ok
 }
 
 // mergeAction is what the reconcile merge does with one id.
@@ -758,6 +794,9 @@ func (c *CachingStore) depsForReconcileLocked(id string, freshBead Bead, depMap 
 // entry is merged back conservatively, deferring the close to a later scan
 // when the backing store's state is unambiguous. Callers must own freshByID
 // and not access it concurrently while recovery is running.
+//
+// Once the cache's owner is told to stop no further ticket is read; one left
+// unread is merged back as one whose read failed is.
 func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[string]Bead {
 	c.mu.RLock()
 	candidates := make(map[string]Bead)
@@ -778,6 +817,11 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[str
 	var recoveredAlive int64
 	var deferredClose int64
 	for id, cached := range candidates {
+		if c.ownerStopped() {
+			freshByID[id] = cached
+			deferredClose++
+			continue
+		}
 		bead, err := c.backing.Get(id)
 		switch {
 		case err == nil:

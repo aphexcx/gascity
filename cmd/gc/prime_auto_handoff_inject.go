@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 type primeHookContextInjection struct {
@@ -30,7 +32,8 @@ func primeHookContextSuffix(cityPath string, hookMode bool, hookContext primeHoo
 	// Claude SessionStart, tag and seed .step.json (inject_shown_step.go).
 	injection := preparePrimeStepInjection(cityPath, hookContext, consumeHandoff)
 	if primeHookSessionStart(hookContext) {
-		autoHandoff, autoHandoffIDs := sessionStartAutoHandoffInjection(stderr)
+		own := readPrimeOwnMail(cityPath, stderr)
+		autoHandoff, autoHandoffIDs := sessionStartAutoHandoffInjection(own, stderr)
 		injection.text += autoHandoff.text
 		if consumeHandoff {
 			injection.afterDelivery = chainHookAfterDelivery(injection.afterDelivery, autoHandoff.afterDelivery)
@@ -42,7 +45,7 @@ func primeHookContextSuffix(cityPath string, hookMode bool, hookContext primeHoo
 		// READ-ONLY — it never archives, so it can never consume/hide a message —
 		// and it excludes the auto-handoff messages already rendered above so a
 		// beadmail-backed ordinary provider does not double-render them.
-		unreadMail := primeUnreadMailHookInjection(cityPath, hookContext, autoHandoffIDs, consumeHandoff)
+		unreadMail := primeUnreadMailHookInjection(cityPath, hookContext, own, autoHandoffIDs, consumeHandoff)
 		injection.text += unreadMail.text
 		injection.afterDelivery = chainHookAfterDelivery(injection.afterDelivery, unreadMail.afterDelivery)
 	}
@@ -70,11 +73,11 @@ func primeInjectMailContent() string {
 // archives/mutates mail (so the SessionStart preview cannot consume/hide a
 // message), and any error degrades silently to "" so a prime is never blocked.
 func primeUnreadMailInjection(skip map[string]bool) string {
-	return primeUnreadMailHookInjection("", primeHookContext{}, skip, false).text
+	return primeUnreadMailHookInjection("", primeHookContext{}, nil, skip, false).text
 }
 
-func primeUnreadMailHookInjection(cityPath string, hookContext primeHookContext, skip map[string]bool, recordPending bool) primeHookContextInjection {
-	messages := primeUnreadMailMessages()
+func primeUnreadMailHookInjection(cityPath string, hookContext primeHookContext, own *primeOwnMail, skip map[string]bool, recordPending bool) primeHookContextInjection {
+	messages := primeUnreadMailMessages(own)
 	if len(skip) > 0 {
 		kept := make([]mail.Message, 0, len(messages))
 		for _, m := range messages {
@@ -99,7 +102,10 @@ func primeUnreadMailHookInjection(cityPath string, hookContext primeHookContext,
 // but resolved by the provider's own recipient routing rather than by
 // resolveMailTargetsWithConfig — so this reads the union of those candidates,
 // not the first-resolving target. It is read-only and returns nil on any error.
-func primeUnreadMailMessages() []mail.Message {
+func primeUnreadMailMessages(own *primeOwnMail) []mail.Message {
+	if own != nil && !isStorelessMailProvider() {
+		return own.open.Unread()
+	}
 	mp, _ := openCityMailProvider(io.Discard, "gc prime")
 	if mp == nil {
 		return nil
@@ -117,7 +123,10 @@ func primeUnreadMailMessages() []mail.Message {
 // intentionally constructs beadmail directly: gc handoff persists this
 // continuation class through beadmail regardless of any separately configured
 // ordinary-mail provider.
-func sessionStartAutoHandoffInjection(stderr io.Writer) (primeHookContextInjection, map[string]bool) {
+func sessionStartAutoHandoffInjection(own *primeOwnMail, stderr io.Writer) (primeHookContextInjection, map[string]bool) {
+	if own != nil {
+		return autoHandoffInjection(own.provider, own.open.For(own.routes).AutoHandoffs(), stderr)
+	}
 	store, cityPath, code := openCityStoreWithPath(io.Discard, "gc prime")
 	if store == nil || code != 0 {
 		return primeHookContextInjection{}, nil
@@ -137,6 +146,45 @@ func sessionStartAutoHandoffInjection(stderr io.Writer) (primeHookContextInjecti
 		fmt.Fprintf(stderr, "gc prime: checking auto-handoff mail: %v\n", err) //nolint:errcheck // best-effort hook diagnostics
 		return primeHookContextInjection{}, nil
 	}
+	return autoHandoffInjection(mp, messages, stderr)
+}
+
+// primeOwnMail is the open mail a session start shows, read once for both of
+// its blocks: the auto handoffs addressed to the session (routes), and the
+// ordinary mail of the session and of the agent it runs as.
+type primeOwnMail struct {
+	provider *beadmail.Provider
+	open     *beadmail.RouteMail
+	routes   []string
+}
+
+// readPrimeOwnMail reads the session's mail by the addresses on its own record.
+// It returns nil when that record or the mail cannot be had, and each block
+// then reads for itself.
+func readPrimeOwnMail(cityPath string, stderr io.Writer) *primeOwnMail {
+	if cityPath == "" {
+		return nil
+	}
+	seat, ok, err := readLiveOwnSeat(cityPath)
+	if err != nil || !ok {
+		return nil
+	}
+	defer seat.release()
+	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	msgStore := resolveMailMessagesStore(cliStorageRoutes(cityPath), seat.opened, cfg, cityPath, nil)
+	own := &primeOwnMail{
+		provider: beadmail.NewWithStores(msgStore, seat.sessStore),
+		routes:   session.RecipientRoutesFromInfo(seat.info),
+	}
+	own.open, err = own.provider.OpenRoutes(append(slices.Clone(own.routes), defaultMailIdentityCandidates()...))
+	if err != nil {
+		fmt.Fprintf(stderr, "gc prime: reading mail: %v\n", err) //nolint:errcheck // best-effort hook diagnostics
+		return nil
+	}
+	return own
+}
+
+func autoHandoffInjection(mp mail.Provider, messages []mail.Message, stderr io.Writer) (primeHookContextInjection, map[string]bool) {
 	if len(messages) == 0 {
 		return primeHookContextInjection{}, nil
 	}

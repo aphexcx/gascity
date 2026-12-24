@@ -260,6 +260,10 @@ const (
 	// canonical case being a session (or tmux server) that no longer exists,
 	// which runtimes surface as a successful no-op rather than an error.
 	NudgeUndeliveredSessionNotLive NudgeUndeliveredReason = "session_not_live"
+	// NudgeUndeliveredPendingInteraction means the session is waiting on a
+	// pending interaction such as a tool permission prompt. Typing into it
+	// would answer the prompt, so the nudge waits until it is resolved.
+	NudgeUndeliveredPendingInteraction NudgeUndeliveredReason = "pending_interaction"
 )
 
 // NudgeWakePolicy controls whether a nudge may wake a stopped session.
@@ -350,10 +354,8 @@ type SessionHandle struct {
 	historyRaw     historyGeneration
 	pricing        *pricing.Registry
 	invTelemetryMu sync.Mutex
-	// sidecarDoneID is the session id whose transcript-session sidecar has been
-	// confirmed written, guarded by sidecarMu. The keyed transcript path is stable
-	// once the session key exists, so a matching id lets repeated turn/poll calls
-	// skip both the keyed-path resolve and the write once the sidecar is current.
+	// sidecarDoneID identifies the session whose sidecar is current or whose
+	// provider only supports workdir discovery. Guarded by sidecarMu.
 	sidecarMu     sync.Mutex
 	sidecarDoneID string
 	// sidecarRetrySchedule is nil in production, where the sidecar retry uses

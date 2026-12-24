@@ -2,7 +2,13 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "processgroup",
-    srcs = ["processgroup_unix.go"],
+    srcs = [
+        "processgroup_unix.go",
+        "spawn_darwin.go",
+        "spawn_other.go",
+        "taskfaults_darwin.go",
+    ],
+    cgo = True,
     importpath = "github.com/gastownhall/gascity/internal/processgroup",
     visibility = ["//:__subpackages__"],
 )
@@ -11,6 +17,8 @@ go_test(
     name = "processgroup_test",
     srcs = [
         "processgroup_unix_test.go",
+        "spawn_cow_darwin_test.go",
+        "spawn_test.go",
         "testenv_import_test.go",
     ],
     embed = [":processgroup"],

@@ -405,8 +405,11 @@ var (
 	// currently pending interaction request.
 	ErrInteractionMismatch = errors.New("pending interaction does not match request")
 	// ErrPendingInteraction reports that the session is blocked on a pending
-	// approval or question and cannot accept a new user turn.
-	ErrPendingInteraction = errors.New("session has a pending interaction")
+	// approval or question and cannot accept a new user turn. It is the
+	// runtime sentinel, so a refusal raised by the provider itself (for
+	// example the tmux guard against typing into a permission prompt) matches
+	// it too.
+	ErrPendingInteraction = runtime.ErrPendingInteraction
 	// ErrSessionKillPending reports that a `gc session kill` is tearing the
 	// session's runtime down (see KillPendingReason). The caller should retry
 	// once the kill completes and the lifecycle rules have taken over again.
@@ -939,6 +942,26 @@ func normalizeWaitIdleNudgeSource(source string) string {
 	return source
 }
 
+// waitIdleNudgeRefusal returns the one send error a wait-idle nudge reports to
+// its caller beside the evidence: the runtime's refusal to type into a pending
+// permission prompt (#2892). Every other send error stays what it has always
+// been on this route, a downgrade to the queue with a nil error.
+//
+// The refusal is not swallowed because the caller needs it to queue the nudge
+// the right way. With the nudge's text already pasted, the evidence alone
+// reads as a submit that failed: the caller would count a failed attempt
+// against a nudge that only met a prompt. With the refusal beside it the
+// caller queues the nudge under its paste's identity, with no attempt
+// counted, and the queued delivery submits the waiting paste once the prompt
+// is answered. The worker's runtime handle returns the same refusal on its
+// own wait-idle route.
+func waitIdleNudgeRefusal(err error) error {
+	if errors.Is(err, runtime.ErrPendingInteraction) {
+		return err
+	}
+	return nil
+}
+
 func (m *Manager) tryWaitIdleNudgeLocked(ctx context.Context, id string, b beads.Bead, source, sessName, message, resumeCommand string, hints runtime.Config) (runtime.NudgeDelivery, error) {
 	if transportFromMetadata(b) == "acp" {
 		if err := m.ensureRunning(ctx, id, b, sessName, resumeCommand, hints); err != nil {
@@ -962,9 +985,11 @@ func (m *Manager) tryWaitIdleNudgeLocked(ctx context.Context, id string, b beads
 	// A send that fails here downgrades to the queue: nil error, and whatever
 	// evidence the runtime produced before failing — zero when nothing
 	// landed, non-zero when it did, so the caller holds rather than queueing
-	// a duplicate (see runtime.NudgeDelivery).
-	delivery, _ := m.nudgeSession(ctx, sessName, formatWaitIdleReminder(normalizeWaitIdleNudgeSource(source), message), true)
-	return delivery, nil
+	// a duplicate (see runtime.NudgeDelivery). The one failure returned is the
+	// runtime's refusal to type into a permission prompt (see
+	// waitIdleNudgeRefusal).
+	delivery, err := m.nudgeSession(ctx, sessName, formatWaitIdleReminder(normalizeWaitIdleNudgeSource(source), message), true)
+	return delivery, waitIdleNudgeRefusal(err)
 }
 
 func (m *Manager) tryWaitIdleNudgeLiveOnlyLocked(ctx context.Context, b beads.Bead, source, sessName, message string) (runtime.NudgeDelivery, error) {
@@ -993,9 +1018,11 @@ func (m *Manager) tryWaitIdleNudgeLiveOnlyLocked(ctx context.Context, b beads.Be
 	// A send that fails here downgrades to the queue: nil error, and whatever
 	// evidence the runtime produced before failing — zero when nothing
 	// landed, non-zero when it did, so the caller holds rather than queueing
-	// a duplicate (see runtime.NudgeDelivery).
-	delivery, _ := m.nudgeSession(ctx, sessName, formatWaitIdleReminder(normalizeWaitIdleNudgeSource(source), message), true)
-	return delivery, nil
+	// a duplicate (see runtime.NudgeDelivery). The one failure returned is the
+	// runtime's refusal to type into a permission prompt (see
+	// waitIdleNudgeRefusal).
+	delivery, err := m.nudgeSession(ctx, sessName, formatWaitIdleReminder(normalizeWaitIdleNudgeSource(source), message), true)
+	return delivery, waitIdleNudgeRefusal(err)
 }
 
 func (m *Manager) pendingInteractionLocked(sessName string) error {
@@ -1005,10 +1032,27 @@ func (m *Manager) pendingInteractionLocked(sessName string) error {
 			return fmt.Errorf("getting pending interaction: %w", err)
 		}
 		if pending != nil {
-			return ErrPendingInteraction
+			return PendingInteractionError(pending)
 		}
 	}
 	return nil
+}
+
+// PendingInteractionError returns an error wrapping ErrPendingInteraction that
+// names the pending request, so callers can tell the operator what must be
+// answered (with Respond) before text can be delivered.
+func PendingInteractionError(pending *runtime.PendingInteraction) error {
+	what := strings.TrimSpace(pending.Kind)
+	if what == "" {
+		what = "interaction"
+	}
+	if prompt := strings.TrimSpace(pending.Prompt); prompt != "" {
+		what += " " + strconv.Quote(prompt)
+	}
+	if pending.RequestID != "" {
+		what += " (request " + pending.RequestID + ")"
+	}
+	return fmt.Errorf("%w: %s is waiting for an answer; respond to it (approve or deny) before sending text", ErrPendingInteraction, what)
 }
 
 func (m *Manager) dismissKnownDialogsLocked(ctx context.Context, sessName string, timeout time.Duration) bool {
@@ -1229,12 +1273,16 @@ func (m *Manager) TryWaitIdleNudgeLiveOnly(ctx context.Context, id, source, mess
 // StopTurn issues a provider-appropriate interrupt for the currently running
 // turn. For providers that need post-interrupt idle settlement (e.g. Claude),
 // it waits for the session to return to an idle prompt before returning.
+// Claude Code puts a prompt interrupted before its first response chunk back
+// into its input box, so for Claude StopTurn also clears the input box when
+// the runtime can do a verified clear (see clearRestoredInputLocked).
 func (m *Manager) StopTurn(id string) error {
 	return withSessionMutationLock(id, func() error {
 		b, sessName, err := m.sessionBead(id)
 		if err != nil {
 			return err
 		}
+		running := State(b.Metadata["state"]) != StateSuspended && m.sp.IsRunning(sessName)
 		interruptStartedAt := time.Now()
 		if err := m.stopTurnLocked(b, sessName); err != nil {
 			return err
@@ -1244,6 +1292,14 @@ func (m *Manager) StopTurn(id string) error {
 		}
 		if err := m.waitForInterruptBoundaryLocked(context.Background(), b, sessName, interruptStartedAt); err != nil {
 			return fmt.Errorf("waiting for stopped session interrupt boundary: %w", err)
+		}
+		if running && restoresInterruptedInput(b) {
+			// The stop already succeeded. A draft that will not clear is
+			// logged, not returned: the next submit clears the input box
+			// again before it pastes.
+			if _, err := m.clearRestoredInputLocked(context.Background(), sessName); err != nil {
+				log.Printf("session: stopped the turn of %q but %v", sessName, err)
+			}
 		}
 		return nil
 	})
@@ -1319,9 +1375,16 @@ func (m *Manager) Respond(id string, response runtime.InteractionResponse) error
 		if pending.RequestID != "" && response.RequestID != pending.RequestID {
 			return fmt.Errorf("%w: pending interaction %q does not match request %q", ErrInteractionMismatch, pending.RequestID, response.RequestID)
 		}
+		// The provider may not return until it sees the prompt clear (tmux
+		// waits up to 10 s for Claude Code to redraw), and this session's
+		// mutation lock is held all that time, so sends, stops and other
+		// mutations of the session wait behind it.
 		if err := ip.Respond(sessName, response); err != nil {
 			if errors.Is(err, runtime.ErrInteractionUnsupported) {
 				return ErrInteractionUnsupported
+			}
+			if errors.Is(err, runtime.ErrInteractionActionUnavailable) {
+				return fmt.Errorf("%w: %w", ErrInteractionMismatch, err)
 			}
 			if errors.Is(err, runtime.ErrSessionNotFound) {
 				log.Printf("session: respond runtime session gone for %q: %v", sessName, err)

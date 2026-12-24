@@ -775,7 +775,7 @@ func TestPinWithoutARealKeyIsRefused(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			key := notSigningKey(t, tc.hex)
 			f := relayFixture(t, "hub", "alpha")
-			if _, err := keysDirectory(f.cfg.KeysDir).read(t.Context()); err != nil {
+			if _, _, err := keysDirectory(f.cfg.KeysDir).read(t.Context()); err != nil {
 				t.Fatalf("the fixture's own pins are refused: %v", err)
 			}
 			hub, err := os.ReadFile(filepath.Join(f.cfg.KeysDir, "hub.pub"))
@@ -783,7 +783,7 @@ func TestPinWithoutARealKeyIsRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.writePin("hub", key)
-			if _, err := keysDirectory(f.cfg.KeysDir).read(t.Context()); err == nil || err.Error() != refused {
+			if _, _, err := keysDirectory(f.cfg.KeysDir).read(t.Context()); err == nil || err.Error() != refused {
 				t.Fatalf("pin read with such a key: got %v, want %q", err, refused)
 			}
 			s, err := Open(f.cfg, &f.log)
@@ -814,11 +814,14 @@ func TestPinReadNotWholeAdmitsNoNewKeys(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string
 		breakPins    func(*fixture) (repair func())
+		// pairs holds the pair-list line the broken pass and the repaired
+		// one also write, when the fault reaches the list's directory.
+		pairs []string
 	}{
 		{"a key file invalid", "trust directory contains 1 invalid key files", func(f *fixture) func() {
 			f.writePin("broken", "invalid")
 			return func() { f.unpin("broken") }
-		}},
+		}, nil},
 		{"the directory unreadable", "keys directory could not be read", func(f *fixture) func() {
 			moved := f.cfg.KeysDir + ".moved"
 			if err := os.Rename(f.cfg.KeysDir, moved); err != nil {
@@ -829,12 +832,12 @@ func TestPinReadNotWholeAdmitsNoNewKeys(t *testing.T) {
 					f.t.Fatal(err)
 				}
 			}
-		}},
+		}, []string{`allowed pairs copy bad kept=0 reason="directory missing"`, `allowed pairs copy none file="missing" removed=0`}},
 		{"a verifier that cannot be built", "verifier refused the pinned keys", func(f *fixture) func() {
 			// The loader takes this name as a key id; the relay's id rule does not.
 			f.writePin("Gamma", publicKey(f.sign["beta"]))
 			return func() { f.unpin("Gamma") }
-		}},
+		}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := relayFixture(t, "hub")
@@ -857,13 +860,21 @@ func TestPinReadNotWholeAdmitsNoNewKeys(t *testing.T) {
 			if after := f.keysInForce(); !maps.Equal(before, after) {
 				t.Fatalf("a pass whose pin read is not whole changed the key set: before %v, after %v", before, after)
 			}
-			oneLine(t, line, notWhole(tc.reason))
+			want := []string{notWhole(tc.reason)}
+			if tc.pairs != nil {
+				want = append(want, tc.pairs[0])
+			}
+			logLines(t, line, want...)
 
 			repair()
 			line = f.tickLog()
 			f.readSigned("alpha", "alpha", 200)
 			f.readSigned("alpha", "beta", 401)
-			oneLine(t, line, "registry copy good entries=2 pinned=1 added=0 removed=0 changed=0")
+			want = []string{"registry copy good entries=2 pinned=1 added=0 removed=0 changed=0"}
+			if tc.pairs != nil {
+				want = append(want, tc.pairs[1])
+			}
+			logLines(t, line, want...)
 		})
 	}
 }

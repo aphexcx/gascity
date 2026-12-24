@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // Output caps and concurrency, mirroring the BFF's exec-core.ts contract.
@@ -80,6 +82,9 @@ func (r *execRunner) run(ctx context.Context, cmd string, args []string, timeout
 
 	start := time.Now()
 	c := exec.CommandContext(cctx, cmd, args...)
+	// bd ping queries the store: a timeout or an output overflow kills the
+	// command's whole process group, not the direct child alone.
+	beads.KillTreeOnCancel(c)
 	c.Env = cleanEnv()
 	stdout := &cappedBuffer{limit: capBytes, onOverflow: cancel}
 	stderr := &cappedBuffer{limit: maxBytes}

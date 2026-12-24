@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
@@ -642,6 +646,201 @@ func writeRecoveryRuntimeState(t *testing.T, cityPath string, pid, port int) {
 		StartedAt: time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		t.Fatalf("writeDoltRuntimeStateFile: %v", err)
+	}
+}
+
+func TestRecoverManagedDoltDecisionDeadline(t *testing.T) {
+	city := setupRecoveryTestCity(t)
+	synctest.Test(t, func(t *testing.T) {
+		done := make(chan struct{})
+		ops := managedDoltRecoveryOps{
+			queryProbe: func(string, string, string) error {
+				defer close(done)
+				<-time.After(time.Minute)
+				return context.DeadlineExceeded
+			},
+			stop: func(string, string) (managedDoltStopReport, error) {
+				t.Fatal("stopped after decision deadline")
+				return managedDoltStopReport{}, nil
+			},
+		}
+		start := time.Now()
+		_, err := recoverManagedDoltProcessWithOps(city, "127.0.0.1", "3306", "root", "", time.Second, ops)
+		elapsed := time.Since(start)
+		<-done // Let the late diagnostic return inside the virtual clock.
+		if !errors.Is(err, context.DeadlineExceeded) || elapsed != time.Second {
+			t.Fatalf("decision took %s, err=%v, want deadline at 1s", elapsed, err)
+		}
+	})
+}
+
+func TestRecoverManagedDoltTimeoutThenRefusal(t *testing.T) {
+	city := setupRecoveryTestCity(t)
+	listener := listenOnRandomPort(t)
+	defer func() { _ = listener.Close() }()
+	port := listener.Addr().(*net.TCPAddr).Port
+	writeRecoveryRuntimeState(t, city, os.Getpid(), port)
+
+	var calls []string
+	ops := managedDoltRecoveryOps{
+		queryProbe: func(string, string, string) error { return context.DeadlineExceeded },
+		healthCheck: func(string, string, string) (managedDoltSQLHealthReport, error) {
+			return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "false"}, nil
+		},
+		stop: func(string, string) (managedDoltStopReport, error) {
+			calls = append(calls, "stop")
+			return managedDoltStopReport{}, nil
+		},
+		preflightCleanup: func(string) error { calls = append(calls, "cleanup"); return nil },
+		start: func(string, string, string, string, string, time.Duration) (managedDoltStartReport, error) {
+			calls = append(calls, "start")
+			return managedDoltStartReport{Ready: true, Port: port}, nil
+		},
+		publish: func(string) error { calls = append(calls, "publish"); return nil },
+	}
+	recoverStore := func() (managedDoltRecoverReport, error) {
+		return recoverManagedDoltProcessWithOps(city, "127.0.0.1", strconv.Itoa(port), "root", "", 30*time.Second, ops)
+	}
+	report, err := recoverStore()
+	if len(calls) != 0 || report.Restarted || report.Healthy || report.Ready || !strings.Contains(strings.Join(managedDoltRecoverFields(report), "\n"), "busy\ttrue") {
+		t.Errorf("live listener after query timeout: calls=%v report=%+v err=%v, want busy without stop or publication", calls, report, err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	report, err = recoverStore()
+	if err != nil || !report.Restarted || !report.Healthy || strings.Join(calls, " ") != "stop cleanup start publish" {
+		t.Errorf("listener now refusing: calls=%v report=%+v err=%v, want exactly one restart at refusal", calls, report, err)
+	}
+}
+
+type busyRecoveryFixture struct {
+	city, stamp string
+	port        int
+	now         time.Time
+}
+
+func newBusyRecoveryFixture(t *testing.T) *busyRecoveryFixture {
+	t.Helper()
+	city := setupRecoveryTestCity(t)
+	listener := listenOnRandomPort(t)
+	t.Cleanup(func() { _ = listener.Close() })
+	port := listener.Addr().(*net.TCPAddr).Port
+	writeRecoveryRuntimeState(t, city, os.Getpid(), port)
+	f := &busyRecoveryFixture{
+		city:  city,
+		stamp: filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "busy-since"),
+		port:  port,
+		now:   time.Unix(1_700_000_000, 123).UTC(),
+	}
+	oldNow := providerRecoverNow
+	providerRecoverNow = func() time.Time { return f.now }
+	t.Cleanup(func() { providerRecoverNow = oldNow })
+	return f
+}
+
+// Each pass has fresh operations and a fresh report. Only the city on disk
+// carries the recovery decision forward to the next invocation.
+func (f *busyRecoveryFixture) recover(t *testing.T, probeErr error, readOnly, wantCalls string) {
+	t.Helper()
+	var calls []string
+	ops := managedDoltRecoveryOps{
+		queryProbe: func(string, string, string) error { return probeErr },
+		healthCheck: func(string, string, string) (managedDoltSQLHealthReport, error) {
+			return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: readOnly}, nil
+		},
+		stop: func(string, string) (managedDoltStopReport, error) {
+			calls = append(calls, "stop")
+			return managedDoltStopReport{}, nil
+		},
+		preflightCleanup: func(string) error { calls = append(calls, "cleanup"); return nil },
+		start: func(string, string, string, string, string, time.Duration) (managedDoltStartReport, error) {
+			calls = append(calls, "start")
+			readOnly = "false"
+			return managedDoltStartReport{Ready: true, Port: f.port}, nil
+		},
+		publish: func(string) error { calls = append(calls, "publish"); return nil },
+	}
+	report, err := recoverManagedDoltProcessWithOps(f.city, "127.0.0.1", strconv.Itoa(f.port), "root", "", 30*time.Second, ops)
+	if got := strings.Join(calls, " "); got != wantCalls {
+		t.Fatalf("at %v calls=%q, want %q (busy=%t, err=%v)", f.now, got, wantCalls, report.Busy, err)
+	}
+	if wantCalls == "" {
+		if !errors.Is(err, context.DeadlineExceeded) || !report.Busy || report.Restarted || report.Healthy || report.Ready {
+			t.Fatalf("want busy deferral, got %+v, err=%v", report, err)
+		}
+	} else if err != nil || report.Busy || !report.Healthy || !report.Ready || report.Restarted != strings.HasPrefix(wantCalls, "stop") {
+		t.Fatalf("want healthy after %q, got %+v, err=%v", wantCalls, report, err)
+	}
+}
+
+func (f *busyRecoveryFixture) checkNewStreak(t *testing.T) {
+	t.Helper()
+	f.recover(t, context.DeadlineExceeded, "false", "")
+	data, err := os.ReadFile(f.stamp)
+	if err != nil || string(data) != f.now.Format(time.RFC3339Nano)+"\n" {
+		t.Fatalf("busy streak started at %q, want %v (read error %v)", data, f.now, err)
+	}
+}
+
+func TestRecoverManagedDoltBusyBound(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	for range 2 {
+		f.recover(t, context.DeadlineExceeded, "false", "")
+		f.now = f.now.Add(providerRecoverCooldown())
+	}
+	f.recover(t, context.DeadlineExceeded, "false", "")
+	f.now = f.now.Add(time.Nanosecond)
+	f.recover(t, context.DeadlineExceeded, "false", "stop cleanup start publish")
+	f.checkNewStreak(t)
+}
+
+func TestRecoverManagedDoltBusyReset(t *testing.T) {
+	for _, answer := range []string{"healthy", "read-only", "provider health"} {
+		t.Run(answer, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			if err := os.WriteFile(f.stamp, []byte(f.now.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.now = f.now.Add(providerRecoverCooldown())
+			switch answer {
+			case "healthy":
+				f.recover(t, nil, "false", "publish")
+			case "read-only":
+				f.recover(t, nil, "true", "stop cleanup start publish")
+			case "provider health":
+				deps := healthyManagedRuntimePublicationDeps{currentPort: func(string) string { return strconv.Itoa(f.port) }}
+				if err := reconcileHealthyManagedRuntimePublication(t.Context(), f.city, false, deps); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := os.Stat(f.stamp); !os.IsNotExist(err) {
+				t.Fatalf("%s left the old busy streak on disk (stat error %v)", answer, err)
+			}
+			f.now = f.now.Add(time.Minute)
+			f.checkNewStreak(t)
+		})
+	}
+}
+
+func TestRecoverManagedDoltBusyInvalidStamp(t *testing.T) {
+	for _, state := range []string{"missing", "empty", "corrupt", "future"} {
+		t.Run(state, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			if state != "missing" {
+				var data string
+				switch state {
+				case "corrupt":
+					data = "bad timestamp"
+				case "future":
+					data = f.now.Add(time.Hour).Format(time.RFC3339Nano)
+				}
+				if err := os.WriteFile(f.stamp, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.checkNewStreak(t)
+		})
 	}
 }
 

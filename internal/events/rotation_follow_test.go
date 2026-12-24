@@ -18,7 +18,7 @@ import (
 // factory's, cached for the process lifetime — kept its handle on the file
 // the rotating owner renamed away, so every event it recorded after a
 // rotation landed in the archived file and disappeared from the readers.
-// With WithFollowRotation the follower reopens the fresh active log before
+// The recorder checks its handle against the path and reopens the fresh active log before
 // its next append; its events are read back from the active file with
 // sequence numbers past the rotation anchor.
 func TestFollowRotationRecorderWritesToTheActiveLogAfterTheOwnerRotates(t *testing.T) {
@@ -31,7 +31,7 @@ func TestFollowRotationRecorderWritesToTheActiveLogAfterTheOwnerRotates(t *testi
 		t.Fatal(err)
 	}
 	defer owner.Close() //nolint:errcheck // test cleanup
-	follower, err := NewFileRecorder(path, &stderr, WithMaxSize(0), WithoutStartupSweep(), WithFollowRotation())
+	follower, err := NewFileRecorder(path, &stderr, WithMaxSize(0), WithoutStartupSweep())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestFollowRotationIsInertWhilePathIsUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "events.jsonl")
 	var stderr bytes.Buffer
-	follower, err := NewFileRecorder(path, &stderr, WithMaxSize(0), WithoutStartupSweep(), WithFollowRotation())
+	follower, err := NewFileRecorder(path, &stderr, WithMaxSize(0), WithoutStartupSweep())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestFollowRotationReopenContinuesSequencePastRenamedLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer owner.Close() //nolint:errcheck // test cleanup
-	follower, err := NewFileRecorder(path, &stderr, WithMaxSize(0), WithoutStartupSweep(), WithFollowRotation())
+	follower, err := NewFileRecorder(path, &stderr, WithMaxSize(0), WithoutStartupSweep())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestFollowRotationInitialAttachmentContinuesPastRenamedLog(t *testing.T) {
 				}
 			}
 			// Attach only after rename, before either the archive or anchor exists.
-			follower, err := NewFileRecorder(path, io.Discard, WithoutStartupSweep(), WithFollowRotation())
+			follower, err := NewFileRecorder(path, io.Discard, WithoutStartupSweep())
 			if err != nil {
 				t.Fatal(err)
 			}

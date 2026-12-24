@@ -122,6 +122,7 @@ const (
 	DeferredTypeMetadataKey              = "gc.deferred_type"
 	DetachedMetadataKey                  = "gc.detached"
 	DispatchAtMetadataKey                = "gc.dispatch_at"
+	DispatchByMetadataKey                = "gc.dispatch_by"
 	DrainContextMetadataKey              = "gc.drain_context"
 	DrainContinuationGroupMetadataKey    = "gc.drain_continuation_group"
 	DrainControlIDMetadataKey            = "gc.drain_control_id"
@@ -215,6 +216,7 @@ const (
 	PackRootMetadataKey                 = "gc.pack_root"
 	PackWorkspaceMetadataKey            = "gc.pack_workspace"
 	PerDispatchModelMetadataKey         = "gc.per_dispatch_model"
+	PoolRetryMetadataKey                = "gc.pool_retry" // each changed non-empty value grants three starts, even before refusal
 	RalphStepIDMetadataKey              = "gc.ralph_step_id"
 	ReasoningMetadataKey                = "gc.reasoning"
 	RequiredArtifactMetadataKey         = "gc.required_artifact"
@@ -441,6 +443,12 @@ const (
 
 	// MergeStrategyMetadataKey records the merge strategy chosen for a slung bead.
 	MergeStrategyMetadataKey = "merge_strategy"
+
+	// SourceWorkflowIDMetadataKey points a source bead at the graph workflow
+	// root launched from it. Every launch that records gc.source_bead_id on a
+	// root stamps it on that source, and it is cleared only once the
+	// workflow is closed. Distinct from WorkflowIDMetadataKey ("gc.workflow_id").
+	SourceWorkflowIDMetadataKey = "workflow_id"
 )
 
 // OptionMetadataPrefix is the dynamic non-"gc."-prefixed key prefix under
@@ -494,6 +502,7 @@ var KnownMetadataKeys = []string{
 	DeferredTypeMetadataKey,
 	DetachedMetadataKey,
 	DispatchAtMetadataKey,
+	DispatchByMetadataKey,
 	DrainContextMetadataKey,
 	DrainContinuationGroupMetadataKey,
 	DrainControlIDMetadataKey,
@@ -570,6 +579,7 @@ var KnownMetadataKeys = []string{
 	PackRootMetadataKey,
 	PackWorkspaceMetadataKey,
 	PerDispatchModelMetadataKey,
+	PoolRetryMetadataKey,
 	RalphStepIDMetadataKey,
 	ReasoningMetadataKey,
 	RequiredArtifactMetadataKey,

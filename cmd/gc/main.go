@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -213,6 +212,16 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 	root.SetErr(stderr)
 	if options.discoverPackCommands {
 		materializePackCommandTreeForArgs(root, args, execStdout, stderr)
+	}
+	if os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && os.Getenv(optionalPackHookEnv) == "1" {
+		// Scope the opt-in to this invocation. A pack may itself call gc.
+		if err := os.Unsetenv(optionalPackHookEnv); err != nil {
+			fmt.Fprintf(stderr, "gc hook run: clearing optional pack marker: %v\n", err) //nolint:errcheck
+			return 1
+		}
+		if optionalPackHookMissing(root, args) {
+			return 0
+		}
 	}
 	lifecycleBinding := bindProductMetricsInvocationLifecycle(root, args, lifecycle)
 	classification := lifecycleBinding.classification
@@ -1407,13 +1416,11 @@ func openCityRecorder(stderr io.Writer) events.Recorder {
 	return openCityRecorderAt(cityPath, stderr)
 }
 
+// openCityRecorderAt is openCityRecorder for an already-resolved city. The
+// recorder is a secondary writer that never rotates: the city's controller
+// owns rotation (see newSecondaryFileEventsRecorder).
 func openCityRecorderAt(cityPath string, stderr io.Writer) events.Recorder {
-	eventsCfg := config.EventsConfig{}
-	if cfg, err := loadCityConfig(cityPath, io.Discard); err == nil {
-		eventsCfg = cfg.Events
-	}
-	rec, err := newFileEventsRecorder(
-		filepath.Join(cityPath, ".gc", "events.jsonl"), eventsCfg, stderr)
+	rec, err := openCityEventsLog(cityPath, stderr)
 	if err != nil {
 		return events.Discard
 	}
@@ -1487,6 +1494,18 @@ func openCityStoreAt(cityPath string) (beads.Store, error) {
 		return nil, err
 	}
 	return result.Store, nil
+}
+
+// openCityStoreAtWithConfig is openCityStoreAt for a one-shot caller that has
+// already loaded this city's config in the same invocation: the open reuses cfg
+// instead of reloading city.toml and every pack include. A nil cfg loads, like
+// openCityStoreAt. Long-lived callers must keep openCityStoreAt.
+//
+// On this branch it is a thin wrapper over openStoreAtForCityWithConfig: the
+// bd provider's city-scope open still re-reads the config for its issue prefix
+// and store options (main avoids that reload with #6536's one-shot bd open).
+func openCityStoreAtWithConfig(cityPath string, cfg *config.City) (beads.Store, error) {
+	return openStoreAtForCityWithConfig(cityPath, cityPath, cfg)
 }
 
 func openCityStoreResultAt(cityPath string) (beads.StoreOpenResult, error) {
@@ -1641,12 +1660,13 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 	if haveMode {
 		mode = modeOverride
 	}
+	checker, logger := storePreflight(runtimeCityPath, provider)
 	result, err := beads.OpenStoreAtForCity(context.Background(), beads.StoreOpenOptions{
 		ScopeRoot:         scopeRoot,
 		CityPath:          runtimeCityPath,
 		Provider:          provider,
-		PreflightChecker:  newBeadsPreflightChecker(runtimeCityPath, provider),
-		Logger:            slog.Default(),
+		PreflightChecker:  checker,
+		Logger:            logger,
 		ConditionalWrites: mode,
 		OnConditionalWritesDegraded: func() func(beads.ConditionalWritesDegrade) {
 			flags, resolved := resolvedConditionalWritesFlags(cfg)
@@ -1701,9 +1721,9 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native store env %s: %w", scopeRoot, rerr)
 				}
-				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
+				return openNativeStorageAtLibrarySchema(ctx, runtimeCityPath, scopeRoot, freshEnv)
 			}
-			return beads.OpenNativeDoltStoreAt(context.Background(), scopeRoot, env, beads.WithNativeReopen(reopen))
+			return openNativeDoltStoreAtLibrarySchema(context.Background(), runtimeCityPath, scopeRoot, env, beads.WithNativeReopen(reopen))
 		},
 	})
 	if err != nil {

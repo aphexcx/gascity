@@ -18,6 +18,11 @@ import (
 // must populate PublishRequest.SessionID directly.
 const MetadataKeySourceSessionID = "source_session_id"
 
+// outboundRetryWindow matches the Slack adapter's publishDedupTTL. Two
+// minutes covers a retry after the client's 30s timeout without suppressing
+// an intentional identical reply later in the same conversation.
+const outboundRetryWindow = 2 * time.Minute
+
 // OutboundRequest specifies what to publish to an external conversation.
 type OutboundRequest struct {
 	SessionID        string
@@ -31,8 +36,9 @@ type OutboundRequest struct {
 // OutboundResult captures the outcome of a publish operation.
 type OutboundResult struct {
 	Receipt         PublishReceipt
-	DeliveryContext *DeliveryContextRecord
-	TranscriptEntry *ConversationTranscriptRecord
+	Replayed        bool                          `json:"-"`
+	DeliveryContext *DeliveryContextRecord        `json:"DeliveryContext,omitempty"`
+	TranscriptEntry *ConversationTranscriptRecord `json:"TranscriptEntry,omitempty"`
 }
 
 // OutboundDeps bundles the dependencies for outbound processing.
@@ -164,23 +170,72 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	// surface and PublishRequest is the gc-to-adapter wire contract; any
 	// future divergence (e.g. an internal-only OutboundRequest field)
 	// must not silently leak onto the wire.
-	receipt, err := adapter.Publish(ctx, PublishRequest{ //nolint:staticcheck // S1016: field-by-field copy is intentional, not a struct conversion — see comment above
+	publish := PublishRequest{ //nolint:staticcheck // S1016: field-by-field copy is intentional, not a struct conversion — see comment above
 		SessionID:        req.SessionID,
 		Conversation:     req.Conversation,
 		Text:             req.Text,
 		ReplyToMessageID: req.ReplyToMessageID,
 		IdempotencyKey:   req.IdempotencyKey,
 		Metadata:         req.Metadata,
-	})
-	if err != nil {
+	}
+	var reservation string
+	publishCtx := ctx
+	if req.IdempotencyKey != "" {
+		id, replay, err := deps.Services.outbound.reserve(ctx, publish)
+		if err != nil {
+			// Check reservations first so a disabled callback cannot hide a
+			// previous delivery. A local refusal needs no working store.
+			if a, ok := adapter.(*HTTPAdapter); ok && errors.Is(err, ErrOutboundStore) {
+				if refusal := a.publishRefusal(publish); refusal != nil {
+					return &OutboundResult{Receipt: *refusal}, nil
+				}
+			}
+			return nil, fmt.Errorf("reserving outbound send: %w", err)
+		}
+		if replay != nil {
+			if replay.Conversation == (ConversationRef{}) {
+				replay.Conversation = req.Conversation
+			}
+			return &OutboundResult{Receipt: *replay, Replayed: true}, nil
+		}
+		reservation = id
+		// The client may time out while the adapter is posting. Keep the
+		// bounded attempt alive to collect its reply for the next lookup.
+		var cancel context.CancelFunc
+		publishCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
+		defer cancel()
+	}
+	receipt, err := adapter.Publish(publishCtx, publish)
+	if err != nil && (reservation == "" || errors.Is(err, errInvalidCallback)) {
+		if reservation != "" {
+			deps.Services.outbound.finish(reservation, *refusedPublish(publish, PublishFailurePermanent))
+		}
 		return nil, fmt.Errorf("adapter publish: %w", err)
+	}
+	if err != nil || receipt == nil {
+		receipt = unknownPublish(req.Conversation, req.IdempotencyKey)
+	}
+	if receipt.Conversation == (ConversationRef{}) {
+		receipt.Conversation = req.Conversation
+	}
+	if reservation != "" {
+		receipt.IdempotencyKey = req.IdempotencyKey
+		deps.Services.outbound.finish(reservation, *receipt)
 	}
 
 	result := &OutboundResult{Receipt: *receipt}
 
 	// If the publish was not delivered, return the receipt without recording.
-	if !receipt.Delivered {
+	if !receipt.Accepted() {
 		return result, nil
+	}
+
+	// The adapter and receipt write may have consumed the entire publish
+	// budget. Give a confirmed keyed send its own window to record history.
+	if reservation != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
+		defer cancel()
 	}
 
 	// Step 5: Record delivery context (session-binding path only).

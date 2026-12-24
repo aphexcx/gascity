@@ -37,6 +37,7 @@ go_test(
     srcs = [
         "gate_test.go",
         "importsvc_test.go",
+        "registry_release_test.go",
         "source_test.go",
         "source_userinfo_test.go",
         "testenv_import_test.go",
@@ -48,7 +49,9 @@ go_test(
         "//internal/fsys",
         "//internal/git",
         "//internal/packman",
+        "//internal/packregistry",
         "//internal/testenv",
+        "//internal/testutil",
     ],
 )
 

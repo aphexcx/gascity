@@ -2,6 +2,7 @@ package session
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -81,6 +82,39 @@ func (s *Store) Get(id string) (Info, error) {
 	}
 	return infoFromPersistedBead(b), nil
 }
+
+// GetByExactID is Get, with the same errors, asked as a list of one exact id.
+// On a bd-backed store that is a bd list --id. A bd show of the same bead also
+// resolves its dependents, comments and counts, in half again as many round
+// trips, and on a busy server every one of them waits its turn. It is for a
+// caller a prompt waits for. An id that such a list cannot name, or does not
+// find, is asked for as Get asks.
+func (s *Store) GetByExactID(id string) (Info, error) {
+	if s == nil || s.store.Store == nil {
+		return Info{}, fmt.Errorf("loading session %q: %w", id, beads.ErrNotFound)
+	}
+	if !listableID.MatchString(id) {
+		return s.Get(id)
+	}
+	rows, err := s.store.List(beads.ListQuery{IDs: []string{id}, IncludeClosed: true, TierMode: beads.TierBoth, Live: true})
+	if err != nil {
+		return Info{}, fmt.Errorf("loading session %q: %w", id, err)
+	}
+	for _, b := range rows {
+		if b.ID != id {
+			continue
+		}
+		if !IsSessionBeadOrRepairable(b) {
+			return Info{}, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
+		}
+		return infoFromPersistedBead(b), nil
+	}
+	return s.Get(id)
+}
+
+// listableID matches the ids a bd list --id takes. For anything else a bd-backed
+// store reads every bead and filters, and an exec store ignores the id.
+var listableID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // GetPersistedResponse returns the persisted session.Info paired with the
 // persisted-response projection (status + metadata) for id, in a single store
@@ -290,4 +324,21 @@ func sessionMatchesFiltersInfo(info Info, stateFilter, templateFilter string) bo
 		return false
 	}
 	return true
+}
+
+// StateFilterIncludesClosed reports whether a session-list state filter can
+// keep a closed session under the filter ListFromInfos applies: the whole
+// filter "all", or a comma-separated "closed" entry. The empty default and
+// every other filter keep open sessions only, so a list that reads persisted
+// rows before filtering them needs closed rows only when this is true.
+func StateFilterIncludesClosed(stateFilter string) bool {
+	if stateFilter == "all" {
+		return true
+	}
+	for _, sf := range strings.Split(stateFilter, ",") {
+		if sf == "closed" {
+			return true
+		}
+	}
+	return false
 }

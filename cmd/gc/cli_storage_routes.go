@@ -93,6 +93,18 @@ var cliStorageStderr io.Writer = os.Stderr
 type cliStorageRoutesEntry struct {
 	once   sync.Once
 	routes *storageRoutes
+	// resolved is set once routes holds the answer, for a reader that must
+	// not be the one to resolve it (heldCLIStorageRoutes).
+	resolved atomic.Bool
+}
+
+// resolve computes the entry's answer with fn, at most once, and returns it.
+func (e *cliStorageRoutesEntry) resolve(fn func() *storageRoutes) *storageRoutes {
+	e.once.Do(func() {
+		e.routes = fn()
+		e.resolved.Store(true)
+	})
+	return e.routes
 }
 
 var (
@@ -119,13 +131,30 @@ func cliStorageRoutesWithConfig(cityPath string, cfg *config.City) *storageRoute
 		return nil
 	}
 	entry := cliStorageRoutesEntryFor(filepath.Clean(cityPath))
-	entry.once.Do(func() {
+	return entry.resolve(func() *storageRoutes {
 		if cfg == nil {
-			entry.routes = resolveCLIStorageRoutes(cityPath)
-		} else {
-			entry.routes = cliStorageRoutesFromConfig(cityPath, cfg)
+			return resolveCLIStorageRoutes(cityPath)
 		}
+		return cliStorageRoutesFromConfig(cityPath, cfg)
 	})
+}
+
+// heldCLIStorageRoutes returns the routes cliStorageRoutes already resolved for
+// this city in this process, and nil before any class resolver asked for them.
+// Unlike cliStorageRoutes it never resolves them, so it opens no binding: it is
+// for a reader that only inspects what the process holds (the control
+// dispatcher's stand-down guard, which checks the binding engines its sweeps
+// write through).
+func heldCLIStorageRoutes(cityPath string) *storageRoutes {
+	if cityPath == "" {
+		return nil
+	}
+	cliStorageRoutesMu.Lock()
+	entry := cliStorageRoutesByCity[filepath.Clean(cityPath)]
+	cliStorageRoutesMu.Unlock()
+	if entry == nil || !entry.resolved.Load() {
+		return nil
+	}
 	return entry.routes
 }
 
@@ -167,7 +196,7 @@ var cliStorageConfigReads atomic.Int64
 // what the command does.
 func resolveCLIStorageRoutes(cityPath string) *storageRoutes {
 	cliStorageConfigReads.Add(1)
-	cfg, _, err := config.LoadWithIncludesOptions(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), cliStorageRoutesLoad)
+	cfg, _, err := readCityConfig(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), cliStorageRoutesLoad, nil)
 	if err != nil {
 		return nil
 	}

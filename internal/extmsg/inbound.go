@@ -16,9 +16,9 @@ import (
 // when none is live).
 type InboundResult struct {
 	Message         ExternalInboundMessage
-	Binding         *SessionBindingRecord
-	GroupRoute      *GroupRouteDecision
-	TranscriptEntry *ConversationTranscriptRecord
+	Binding         *SessionBindingRecord         `json:"Binding,omitempty"`
+	GroupRoute      *GroupRouteDecision           `json:"GroupRoute,omitempty"`
+	TranscriptEntry *ConversationTranscriptRecord `json:"TranscriptEntry,omitempty"`
 	TargetSessionID string
 	TargetAgentName string
 	// Delivery is gc's synchronous receipt for the terminal fan-out, or nil
@@ -110,6 +110,13 @@ func applyDefaultRoute(ctx context.Context, deps InboundDeps, result *InboundRes
 	result.TargetSessionID = binding.SessionID
 	result.TargetAgentName = binding.AgentName
 	return nil
+}
+
+// EmitInboundDuplicate reports a redelivery answered from a durable receipt
+// without repeating the transcript write.
+func EmitInboundDuplicate(deps InboundDeps, result InboundResult) {
+	result.Duplicate = true
+	emitInboundEvent(deps, &result, result.Message)
 }
 
 // emitInboundEvent records the inbound outcome on the event bus: the regular

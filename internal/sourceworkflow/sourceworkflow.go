@@ -187,6 +187,15 @@ func WorkflowMatchesSource(root beads.Bead, sourceBeadID, sourceStoreRef, rootSt
 	return rootStoreRef == sourceStoreRef
 }
 
+// HasLaunchedWorkflow reports whether source carries the workflow_id marker
+// (beadmeta.SourceWorkflowIDMetadataKey) that every graph launch from a source
+// bead stamps on it. A bead without the marker has no live workflow root whose
+// gc.source_bead_id names it, so a caller reacting to its close can skip
+// ListLiveRoots, which on a bd-backed store reads every live bead.
+func HasLaunchedWorkflow(source beads.Bead) bool {
+	return strings.TrimSpace(source.Metadata[beadmeta.SourceWorkflowIDMetadataKey]) != ""
+}
+
 // ListLiveRoots returns the live (not-closed) workflow roots in store that
 // belong to sourceBeadID, scoped to sourceStoreRef when set. The query
 // indexes on gc.source_bead_id and filters via IsWorkflowRoot so both

@@ -80,3 +80,68 @@ func TestServeReadsRegistrySettingsFromEnvironment(t *testing.T) {
 		t.Fatalf("GC_MAIL_RELAY_REGISTRY_ALLOW_EMPTY was not read: %v", err)
 	}
 }
+
+// serveLog runs the serve verb like serve, with no registry address whatever
+// the environment says, and returns what it wrote to standard error, and its
+// error.
+func serveLog(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	var stderr strings.Builder
+	cmd := newCommand()
+	cmd.SetArgs(append([]string{"serve", "--hub", "hub", "--listen", "no-port", "--store", filepath.Join(t.TempDir(), "relay.db"), "--registry-url", ""}, args...))
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(&stderr)
+	err := cmd.Execute()
+	return stderr.String(), err
+}
+
+// The allowed-pairs list can be read from its own path, by flag or by
+// environment, so a deploy can keep it outside a read-only keys directory.
+func TestServeReadsAllowedPairsPath(t *testing.T) {
+	pairs := filepath.Join(t.TempDir(), "pairs")
+	if err := os.WriteFile(pairs, []byte("alpha beta\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const want = "allowed pairs copy good listed=1 added=1 removed=0 held=0"
+	if log, err := serveLog(t, "--keys-dir", keysDir(t, "hub", "alpha", "beta"), "--allowed-pairs", pairs); err == nil || !strings.Contains(log, want) {
+		t.Fatalf("--allowed-pairs was not read: err %v, log %q", err, log)
+	}
+	t.Setenv("GC_MAIL_RELAY_ALLOWED_PAIRS", pairs)
+	if log, err := serveLog(t, "--keys-dir", keysDir(t, "hub", "alpha", "beta")); err == nil || !strings.Contains(log, want) {
+		t.Fatalf("GC_MAIL_RELAY_ALLOWED_PAIRS was not read: err %v, log %q", err, log)
+	}
+}
+
+// serveLog reads no registry, also in a shell that exports the registry's
+// address, so a test that uses it never calls a real registry.
+func TestServeLogReadsNoRegistry(t *testing.T) {
+	// The relay refuses this address before any request: a run that took it
+	// from the environment stops with a registry error, not at the listener.
+	t.Setenv("GC_MAIL_RELAY_REGISTRY_URL", "http://registry.test/v1/cities")
+	if log, err := serveLog(t, "--keys-dir", keysDir(t, "hub")); err == nil || strings.Contains(err.Error(), "registry") {
+		t.Fatalf("serveLog took the registry address from the environment: err %v, log %q", err, log)
+	}
+}
+
+// serve's help names the allowed-pairs file where --keys-dir is described
+// and tells the operator to replace the list in one step.
+func TestServeHelpNamesThePairList(t *testing.T) {
+	var out strings.Builder
+	cmd := newCommand()
+	cmd.SetArgs([]string{"serve", "--help"})
+	cmd.SetOut(&out)
+	cmd.SetErr(io.Discard)
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	help := out.String()
+	var keysDir string
+	for line := range strings.SplitSeq(help, "\n") {
+		if strings.Contains(line, "--keys-dir") {
+			keysDir = line
+		}
+	}
+	if !strings.Contains(keysDir, "allowed-pairs") || !strings.Contains(help, "atomically") || !strings.Contains(help, "#") {
+		t.Fatalf("serve's help does not describe the allowed-pairs file:\n%s", help)
+	}
+}

@@ -745,6 +745,15 @@ func (c *BeadsStoreCheck) Run(_ *CheckContext) *CheckResult {
 		r.Message = proxiedProviderStoreMessage
 		return r
 	}
+	if result.Diagnostic.Store == beads.BeadsStoreNameBdStore && result.Diagnostic.ExpectedFallback {
+		// Not a degraded fallback either: bd is another release series than
+		// the linked beads library, the store is not at its schema, or it is
+		// an external endpoint gc can neither read nor open as a gateway, and
+		// this gc serves such scopes through the bd CLI by design.
+		r.Status = StatusOK
+		r.Message = fmt.Sprintf("beads store on the bd CLI (expected: %s)", result.Diagnostic.PreflightReason)
+		return r
+	}
 	if result.Diagnostic.Store == beads.BeadsStoreNameBdStore {
 		r.Status = StatusWarning
 		r.Message = fmt.Sprintf(

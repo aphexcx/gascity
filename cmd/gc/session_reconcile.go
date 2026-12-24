@@ -480,32 +480,26 @@ func healExpiredTimersInfo(info sessionpkg.Info, sessFront *sessionpkg.Store, cl
 	return info
 }
 
-// checkStability detects dead sessions that still have last_woke_at. Provider
-// rate-limit screens are retried until the hold metadata persists; ordinary
-// crash wake failures are counted only inside stabilityThreshold.
-//
-// Production callers must run checkRateLimitStability before healState and
-// pass nil here after healing. That ordering preserves continuation metadata
-// for provider rate-limit screens while still letting crash recovery clear
-// stale continuation identity after advisory state has been healed.
-// Edge-triggered: clears last_woke_at after recording so the same crash
-// is counted exactly once. Drain-aware: draining sessions died by request,
-// not by crash.
-//
-// Returns (info, true) when a stability event was recorded, where info is the
-// snapshot advanced by every write on that path (front-door migration Step 6d,
-// write-returns-Info, STEP6-PREPASS-AUDIT group 2). Returns (info, false)
-// otherwise with the input Info unchanged (no write occurred).
-func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, clk clock.Clock, peek func(lines int) (string, error)) (sessionpkg.Info, bool) {
-	if next, handled, err := checkRateLimitStability(info, cfg, alive, dt, sessFront, clk, peek); handled || err != nil {
-		return next, true
+// checkSessionExit applies the post-heal decision once. The provider screen
+// has already been checked before healing, while its metadata was intact.
+func checkSessionExit(info sessionpkg.Info, cfg *config.City, facts sessionpkg.ExitFacts, sessFront *sessionpkg.Store, clk clock.Clock) (sessionpkg.Info, sessionpkg.ExitOutcome) {
+	exit := sessionpkg.DecideSessionExit(facts)
+	switch exit {
+	case sessionpkg.ExitRapidCrash:
+		info = recordWakeFailure(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg), false)
+		info = clearLastWokeAt(info, sessFront)
+	case sessionpkg.ExitChurn:
+		info = recordChurn(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg))
+		info = clearLastWokeAt(info, sessFront)
+	case sessionpkg.ExitProductiveDeath:
+		info = clearChurn(info, sessFront)
+	case sessionpkg.ExitNone:
+		// Consume the old wake once, without disturbing a live start lease.
+		if !facts.Alive && facts.WokeBeforeControllerStart && !facts.PendingCreateStartInFlight {
+			info = clearLastWokeAt(info, sessFront)
+		}
 	}
-	if sessionpkg.DecideSessionExit(sessionExitFactsInfo(info, cfg, alive, dt, clk)) != sessionpkg.ExitRapidCrash {
-		return info, false
-	}
-	info = recordWakeFailure(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg), false)
-	info = clearLastWokeAt(info, sessFront)
-	return info, true
+	return info, exit
 }
 
 // checkRateLimitStability runs the provider-screen lane of the
@@ -524,7 +518,7 @@ func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drai
 // On every path that writes nothing (no-hit or persist error) the input Info is
 // returned unchanged.
 func checkRateLimitStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, clk clock.Clock, peek func(lines int) (string, error)) (sessionpkg.Info, bool, error) {
-	facts := sessionExitFactsInfo(info, cfg, alive, dt, clk)
+	facts := sessionExitFactsInfo(info, cfg, alive, dt, clk, time.Time{})
 	facts.ScreenAvailable = peek != nil
 	dec := sessionpkg.DecideSessionExit(facts)
 	for dec == sessionpkg.ExitGatherScreen {
@@ -557,16 +551,22 @@ func checkRateLimitStability(info sessionpkg.Info, cfg *config.City, alive bool,
 // decider from the typed exit-decision mirrors. Info applies the identical
 // TrimSpace=="true" for PendingCreateClaim, and its SleepReason/LastWokeAt fields
 // are verbatim raw mirrors. The provider-screen fact is gathered on demand by
-// checkStability when the decider asks for it.
-func sessionExitFactsInfo(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, clk clock.Clock) sessionpkg.ExitFacts {
+// checkRateLimitStability before state healing.
+func sessionExitFactsInfo(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, clk clock.Clock, controllerStartedAt time.Time) sessionpkg.ExitFacts {
 	var startupTimeout time.Duration
 	subprocess := false
 	if cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 		subprocess = cfg.Session.Provider == "subprocess"
 	}
+	var wokeBeforeStart bool
+	if !alive && !controllerStartedAt.IsZero() && info.LastWokeAt != "" {
+		woke, err := time.Parse(time.RFC3339, info.LastWokeAt)
+		wokeBeforeStart = err == nil && woke.Before(controllerStartedAt)
+	}
 	return sessionpkg.ExitFacts{
 		Alive:                      alive,
+		WokeBeforeControllerStart:  wokeBeforeStart,
 		SubprocessProvider:         subprocess,
 		DrainPending:               dt != nil && dt.get(info.ID) != nil,
 		PendingCreateClaim:         info.PendingCreateClaim,
@@ -605,6 +605,26 @@ func recordRateLimitQuarantine(info sessionpkg.Info, sessFront *sessionpkg.Store
 	return next, nil
 }
 
+// providerTerminalErrorPatch is the terminal-provider-error health/sleep
+// metadata batch. markProviderTerminalError applies it directly; the fenced
+// pending-create rollback (rollbackPendingCreateMarkingTerminal) instead folds
+// this same batch into its rollback Tx, so the terminal mark rides the same
+// fence as the failed-create close rather than preceding it (ga-z8yi2j).
+func providerTerminalErrorPatch(reason string, now time.Time) map[string]string {
+	return map[string]string{
+		"state":                                 string(sessionpkg.StateAsleep),
+		"sleep_reason":                          string(sessionpkg.SleepReasonProviderTerminalError),
+		"last_woke_at":                          "",
+		"pending_create_claim":                  "",
+		"pending_create_started_at":             "",
+		sessionHealthStateMetadataKey:           "unhealthy",
+		sessionHealthReasonMetadataKey:          reason,
+		sessionDrainableMetadataKey:             boolMetadata(true),
+		sessionProviderTerminalErrorMetadataKey: reason,
+		sessionProviderTerminalErrorAtKey:       now.Format(time.RFC3339),
+	}
+}
+
 // markProviderTerminalError records the terminal-provider-error health/sleep
 // metadata on a zombie session bead. It returns the snapshot Info with that write
 // folded in (write-returns-Info, front-door migration Step 6d) and any persist
@@ -624,19 +644,7 @@ func markProviderTerminalError(info sessionpkg.Info, sessFront *sessionpkg.Store
 	if clk != nil {
 		now = clk.Now().UTC()
 	}
-	batch := map[string]string{
-		"state":                                 string(sessionpkg.StateAsleep),
-		"sleep_reason":                          string(sessionpkg.SleepReasonProviderTerminalError),
-		"last_woke_at":                          "",
-		"pending_create_claim":                  "",
-		"pending_create_started_at":             "",
-		sessionHealthStateMetadataKey:           "unhealthy",
-		sessionHealthReasonMetadataKey:          reason,
-		sessionDrainableMetadataKey:             boolMetadata(true),
-		sessionProviderTerminalErrorMetadataKey: reason,
-		sessionProviderTerminalErrorAtKey:       now.Format(time.RFC3339),
-	}
-	return sessFront.ApplyPatchInfo(info, batch)
+	return sessFront.ApplyPatchInfo(info, providerTerminalErrorPatch(reason, now))
 }
 
 // sessionHasProviderTerminalErrorInfo reads the typed health/terminal-error
@@ -683,7 +691,7 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 	// treats the next wake as a first start (--session-id) rather than a
 	// resume (--resume) of a conversation that no longer exists.
 	//
-	// checkStability runs after healState, and healState may already have
+	// checkSessionExit runs after healState, and healState may already have
 	// cleared session_key for an unexpected death before recordWakeFailure
 	// runs. Clear started_config_hash whenever either field is set so the
 	// recovery remains correct in that call order and for any skewed state
@@ -746,34 +754,6 @@ func clearWakeFailures(info sessionpkg.Info, sessFront *sessionpkg.Store) sessio
 		return info
 	}
 	return next
-}
-
-// checkChurn detects repeated non-productive wake→die cycles (context
-// exhaustion death spirals). Unlike checkStability which catches rapid
-// crashes (< stabilityThreshold), this catches sessions that survive past
-// the stability threshold but die before being productive.
-//
-// Returns (info, churned): churned=true if a churn event was recorded (caller
-// should skip further processing for this session), and info is the snapshot
-// advanced by every write on either exit path (front-door migration Step 6d,
-// write-returns-Info, STEP6-PREPASS-AUDIT group 5). The default (rapid-crash)
-// path writes nothing and returns the input Info unchanged.
-func checkChurn(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, clk clock.Clock) (sessionpkg.Info, bool) {
-	switch sessionpkg.DecideSessionExit(sessionExitFactsInfo(info, cfg, alive, dt, clk)) {
-	case sessionpkg.ExitChurn:
-		info = recordChurn(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg))
-		// Clear last_woke_at so this death is not re-counted next tick
-		// (edge-triggered, same pattern as checkStability).
-		info = clearLastWokeAt(info, sessFront)
-		return info, true
-	case sessionpkg.ExitProductiveDeath:
-		// Session was productive — clear any stale churn count so it
-		// doesn't carry over and cause premature quarantine next time.
-		return clearChurn(info, sessFront), false
-	default:
-		// Rapid crashes belong to checkStability, which ran first.
-		return info, false
-	}
 }
 
 func isDeliberateSleepReason(reason string) bool {
@@ -1026,7 +1006,21 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 
 // healStateWithRollbackInfo computes and persists an advisory-state heal.
 // Callers may fold the returned patch only when err is nil; an error leaves
-// their current projection authoritative for the rest of the pass.
+// their current projection authoritative for the rest of the pass. A nil patch
+// with a nil error means nothing was written: the heal was already converged,
+// or the row changed under it (below).
+//
+// The heal is decided from info, the reconciler's tick snapshot, which can be
+// older than the durable row. Writing it unconditionally was a lost update: a
+// `gc session suspend` (state=suspended, sleep_intent=user-hold, held_until)
+// that landed after the snapshot was read got its state reverted by a heal that
+// never saw it, and a close that landed meanwhile got live-looking state stamped
+// onto the closed row. The write therefore goes through
+// ApplyPatchIfLifecycleUnchanged: it re-reads the row, refuses when its
+// lifecycle facts no longer match the snapshot, and fences the write on the
+// re-read revision where the store has conditional writes. A refused heal is
+// skipped rather than retried. The heal is level-triggered, so the next tick
+// recomputes it from a snapshot that includes the concurrent write.
 func healStateWithRollbackInfo(info sessionpkg.Info, alive bool, observed bool, sessFront *sessionpkg.Store, clk clock.Clock, startupTimeout time.Duration, rollbackAvailable bool) (map[string]string, error) {
 	// Closed beads are terminal; their advisory state metadata should not move
 	// (matches healStateWithRollback's session.Status == "closed" guard —
@@ -1038,12 +1032,16 @@ func healStateWithRollbackInfo(info sessionpkg.Info, alive bool, observed bool, 
 	if len(batch) == 0 {
 		return nil, nil
 	}
-	if err := sessFront.ApplyPatch(info.ID, batch); err != nil {
+	applied, err := sessFront.ApplyPatchIfLifecycleUnchanged(info, batch)
+	if err != nil {
 		return nil, err
+	}
+	if !applied {
+		return nil, nil
 	}
 	// S19 Stage 3 shadow: record the legacy compared-key writes this heal ACTUALLY
 	// applied (no-op unless the shadow harness is enabled). Colocated with the
-	// ApplyPatch so a pure builder (healStatePatchWithRollbackInfo) invoked only for
+	// write so a pure builder (healStatePatchWithRollbackInfo) invoked only for
 	// inspection never records a write that never happened.
 	recordLegacyCompareWrites(info.ID, "healStateWithRollback", batch)
 	return batch, nil

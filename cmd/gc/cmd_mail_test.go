@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1617,10 +1618,12 @@ func TestCmdMailInbox_NormalizesCanonicalManagedProviderEnvAndReadsInbox(t *test
 	// Native-store preflight treats an unreachable `bd context` as an optional
 	// cross-check when the real database identity matches. Keep that edge strict
 	// and fast so this test does not inherit or migrate with an ambient bd binary.
+	// The bd reads see no bd installed: the one bd failure the native-store
+	// promotion accepts.
 	originalRunner := beadsExecCommandRunnerWithEnv
 	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner {
 		return func(string, string, ...string) ([]byte, error) {
-			return nil, errors.New("bd context unavailable in direct-Dolt fixture")
+			return nil, &exec.Error{Name: "bd", Err: exec.ErrNotFound}
 		}
 	}
 	t.Cleanup(func() { beadsExecCommandRunnerWithEnv = originalRunner })
@@ -3421,6 +3424,36 @@ func TestMailSendNotifySuccess(t *testing.T) {
 	}
 	if nudgedMessageID != "gc-1" {
 		t.Errorf("nudgeFn called with messageID %q, want %q (the sent message's ID)", nudgedMessageID, "gc-1")
+	}
+}
+
+// TestMailSendReportsSentBeforeNudging pins that the sent confirmation is on
+// stdout before the recipient is nudged. escalate.sh relies on that order: a
+// send its timeout cuts off after this line counts as delivered, so printing
+// it only after the nudge would make a stalled wake look like a lost mail.
+func TestMailSendReportsSentBeforeNudging(t *testing.T) {
+	store := beads.NewMemStore()
+	mp := beadmail.New(store)
+	recipients := map[string]bool{"human": true, "mayor": true}
+
+	var stdout, stderr bytes.Buffer
+	nudged := false
+	var stdoutAtNudge string
+	nf := func(_, _ string) error {
+		nudged = true
+		stdoutAtNudge = stdout.String()
+		return nil
+	}
+
+	code := doMailSend(mp, events.Discard, recipients, "human", []string{"mayor", "wake up"}, nf, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doMailSend = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !nudged {
+		t.Fatal("nudgeFn was not called")
+	}
+	if !strings.Contains(stdoutAtNudge, "Sent message gc-1 to mayor") {
+		t.Errorf("stdout when the nudge ran = %q, want the sent confirmation already printed", stdoutAtNudge)
 	}
 }
 

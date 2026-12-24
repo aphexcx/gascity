@@ -194,13 +194,17 @@ func claimDesiredPoolSlotInfo(cfg *config.City, cfgAgent *config.Agent, info ses
 // The SESSION side reads projected Info fields; the assigned-work slice stays raw
 // (ClassWork — beads.Bead is its domain object) via the any-identity ownership check.
 func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, template string, info session.Info, used map[string]bool) bool {
+	return poolSessionReusable(bp, cfgAgent, template, info, used, false)
+}
+
+func poolSessionReusable(bp *agentBuildParams, cfgAgent *config.Agent, template string, info session.Info, used map[string]bool, routedSleeper bool) bool {
 	if bp == nil {
 		return false
 	}
 	if info.Closed {
 		return false
 	}
-	if isDrainedSessionInfo(info) {
+	if !routedSleeper && isDrainedSessionInfo(info) {
 		return false
 	}
 	if isFailedCreateSessionInfo(info) {
@@ -214,7 +218,7 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 	if strings.TrimSpace(info.MetadataState) == string(session.StateDraining) {
 		return false
 	}
-	if info.MetadataState == "asleep" {
+	if !routedSleeper && info.MetadataState == "asleep" {
 		// A one_shot pool's own exit is expected completion, not a crash to
 		// avoid resuming: nothing closes its bead (the reconciler does not
 		// actually implement the "closes orphaned asleep beads" behavior this
@@ -258,7 +262,11 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 	if bp.poolStartDeferredTriggers.contains(info.TriggerBeadID, info.TriggerBeadStoreRef) {
 		return false
 	}
-	if sessionBeadHasAssignedWorkByAnyIdentityInfo(bp.assignedWorkBeads, info) {
+	// Both matches refuse reuse: the by-any-identity match covers a rebinding
+	// pool-slot alias and alias history, and the config-aware match covers a
+	// stable pool alias and the configured named-session fallback.
+	if sessionBeadHasAssignedWorkByAnyIdentityInfo(bp.assignedWorkBeads, info) ||
+		sessionBeadHasAssignedWorkInfo(bp.assignedWorkBeads, info, reuseTemplateConfig(bp)) {
 		return false
 	}
 	if used != nil && used[info.ID] {
