@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -22,46 +23,89 @@ import (
 // rig-scoped polecat work beads live), otherwise the city store at cityPath.
 // When cityPath is empty the function falls back to GC_CITY from the env.
 func resolveWispStepForInjection(cityPath string) *beads.Bead {
+	b, _ := lookupWispStepForInjection(cityPath)
+	return b
+}
+
+// lookupWispStepForInjection is resolveWispStepForInjection for a caller that
+// acts on "no step is active". known is false when a store could not be opened
+// or read, and a nil step then says nothing.
+func lookupWispStepForInjection(cityPath string) (step *beads.Bead, known bool) {
 	effective := cityPath
 	if effective == "" {
 		effective = strings.TrimSpace(os.Getenv("GC_CITY"))
 	}
-	store := openWispStepStore(effective)
+	store, openErr := openWispStepStore(effective)
 	if store == nil {
-		return nil
+		return nil, false
 	}
 	assignees := wispStepAssignees()
 	if len(assignees) == 0 {
-		return nil
+		return nil, false
 	}
 	routeCfg, _ := loadCityConfigWithoutBuiltinPackRefresh(effective, io.Discard)
-	b, err := resolveActiveWispStep(store, cliGraphStore(store, routeCfg, effective).Store, assignees)
-	if err != nil || b == nil {
-		return nil
+	step, known = lookupActiveWispStep(store, cliGraphStore(store, routeCfg, effective).Store, assignees)
+	return step, known && openErr == nil
+}
+
+// lookupActiveWispStep is resolveActiveWispStep with its best-effort reads
+// watched: known is false when any of them failed.
+func lookupActiveWispStep(workStore, graphStore beads.Store, assignees []string) (step *beads.Bead, known bool) {
+	work := &watchedReadStore{Store: workStore}
+	graph := work
+	if graphStore != nil {
+		graph = &watchedReadStore{Store: graphStore}
 	}
-	return b
+	step, err := resolveActiveWispStep(work, graph, assignees)
+	if err != nil {
+		return nil, false
+	}
+	return step, !work.failed && !graph.failed
+}
+
+// watchedReadStore passes reads through and keeps whether one failed. A bead
+// that does not exist is an answer, not a failure.
+type watchedReadStore struct {
+	beads.Store
+	failed bool
+}
+
+func (s *watchedReadStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	found, err := s.Store.List(query)
+	s.failed = s.failed || err != nil
+	return found, err
+}
+
+func (s *watchedReadStore) Get(id string) (beads.Bead, error) {
+	b, err := s.Store.Get(id)
+	s.failed = s.failed || (err != nil && !errors.Is(err, beads.ErrNotFound))
+	return b, err
 }
 
 // openWispStepStore opens the bead store to query for active wisp steps.
 // If GC_RIG_ROOT is set it opens that rig's store (where rig-scoped polecat
 // work lives); otherwise it opens the city store at cityPath.
-// Returns nil on any error — callers treat nil as "no store available".
+// Returns a nil store when none can be opened — callers treat nil as "no store
+// available". An error beside a store says that the city's stands in for a rig
+// store that could not be opened.
 // This is the WORK store and stays unrouted; see resolveActiveWispStep.
-func openWispStepStore(cityPath string) beads.Store {
+func openWispStepStore(cityPath string) (beads.Store, error) {
+	var rigErr error
 	if rigRoot := strings.TrimSpace(os.Getenv("GC_RIG_ROOT")); rigRoot != "" {
 		store, err := openStoreAtForCity(rigRoot, cityPath)
 		if err == nil {
-			return store
+			return store, nil
 		}
+		rigErr = fmt.Errorf("opening rig store %q: %w", rigRoot, err)
 	}
 	if cityPath == "" {
-		return nil
+		return nil, rigErr
 	}
 	store, err := openCityStoreAt(cityPath)
 	if err != nil {
-		return nil
+		return nil, errors.Join(rigErr, err)
 	}
-	return store
+	return store, rigErr
 }
 
 // wispStepAssignees returns the deduped set of identity strings to match

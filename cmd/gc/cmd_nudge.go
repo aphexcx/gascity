@@ -713,6 +713,10 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	// wispDelivered records the once-per-step marker; it runs only after the
 	// payload carrying the full step has been written successfully.
 	var wispDelivered func()
+	// step is where both come from. giveBack returns to the queue the claimed
+	// nudges this output has no room for (makeRoom), once it is out.
+	var step promptStepInjection
+	var giveBack func()
 	emittedHookContext := false
 	var injectPrefix string
 	var contextHookInput []byte
@@ -738,6 +742,9 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 						}
 					}
 				}
+			}
+			if giveBack != nil {
+				giveBack()
 			}
 		}()
 	}
@@ -769,12 +776,12 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	if inject {
 		injectPrefix += contextInjectLineForAdvisory(contextHookInput, target.cfg.AgentDefaults.ContextAdvisory, target.agent.ContextAdvisory)
 		// Full step on first sight (or a step change), a one-line pointer on
-		// every prompt after that — see wisp_step_inject_once.go.
-		wispExtra, wispDelivered = wispStepInjectionForPrompt(
-			target.cityPath,
-			firstNonEmpty(target.sessionID, targetID),
-			wispStepConversationKey(target.continuationEpoch, conversationID),
+		// every prompt after that — see wisp_step_inject_once.go and inject_shown_step.go.
+		step = prepareStepInjectionForPrompt(
+			target, targetID, hookFormat,
+			contextHookInput, conversationID,
 		)
+		wispExtra, wispDelivered = step.text, step.delivered
 	}
 
 	now := time.Now()
@@ -851,6 +858,16 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 				return 0
 			}
 			return 1
+		}
+	}
+	if step.limited && len(items) > 0 {
+		var held []queuedNudge
+		items, held = step.makeRoom(injectPrefix, items)
+		wispExtra, wispDelivered = step.text, step.delivered
+		giveBack = func() {
+			if err := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(held)); err != nil {
+				fmt.Fprintf(stderr, "gc nudge drain: giving back nudges that did not fit: %v\n", err) //nolint:errcheck
+			}
 		}
 	}
 	if len(items) == 0 {
