@@ -302,6 +302,8 @@ func TestNudgeDeliveryPreservesUncertainDraft(t *testing.T) {
 						return "%0", nil
 					case slices.Contains(args, "show-hooks"):
 						return args[len(args)-1] + `[0] set-option -p -t "%0" @gc-nudge-draft-payload ''`, nil
+					case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
+						return strings.ReplaceAll(args[len(args)-1], "#{pane_title}", ""), nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_width}"):
 						return "80", nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
@@ -481,6 +483,8 @@ func TestNudgeDeliveryRetriesPreservedDraftWithoutRepaste(t *testing.T) {
 						return "%0", nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
 						return "0", nil
+					case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
+						return strings.ReplaceAll(args[len(args)-1], "#{pane_title}", ""), nil
 					case slices.Contains(args, "show-hooks"):
 						return args[len(args)-1] + `[0] set-option -p -t "%0" @gc-nudge-draft-payload ''`, nil
 					case slices.Contains(args, "show-options") && slices.Contains(args, nudgeDraftPayloadOption):

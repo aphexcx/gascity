@@ -29,6 +29,7 @@ type recoveryPane struct {
 	width           int
 	attached        bool
 	keepOnInterrupt bool
+	title           string
 }
 
 var (
@@ -132,6 +133,8 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		return p.render(), nil
 	case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_id}"):
 		return "%0", nil
+	case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
+		return strings.ReplaceAll(args[len(args)-1], "#{pane_title}", p.title), nil
 	case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
 		if p.attached {
 			return "1", nil
