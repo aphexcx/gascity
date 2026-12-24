@@ -1702,3 +1702,96 @@ func TestInjectShownStepAliasHandoffDropsStepRecord(t *testing.T) {
 		})
 	}
 }
+
+// appendTranscriptTreeRow appends a row with its place in the conversation
+// tree, as Claude Code writes it.
+func appendTranscriptTreeRow(t *testing.T, path, uuid, parent, rowType, content string) {
+	t.Helper()
+	fields := map[string]any{"type": rowType, "uuid": uuid, "parentUuid": nil, "content": content}
+	if parent != "" {
+		fields["parentUuid"] = parent
+	}
+	row, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("marshal tree row: %v", err)
+	}
+	appendTranscriptRawLine(t, path, string(row))
+}
+
+// TestInjectShownStepBranchChangeResendsStep: a step confirmed on one branch of
+// the conversation is unknown on a branch that starts above the confirmed row.
+func TestInjectShownStepBranchChangeResendsStep(t *testing.T) {
+	wantFull := func(t *testing.T, out string, step beads.Bead, when string) {
+		t.Helper()
+		if !strings.Contains(out, step.Description) || extractTrailingHookTag(out) == "" {
+			t.Fatalf("%s must send the full step text again, got:\n%q", when, out)
+		}
+	}
+	wantSilent := func(t *testing.T, out, when string) {
+		t.Helper()
+		if out != "" {
+			t.Fatalf("%s should be silent, got:\n%q", when, out)
+		}
+	}
+
+	t.Run("sibling_of_the_confirmed_row", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_, step := f.createActiveStep(t, "Step 1: branch", "Branch body.")
+		drain := func() string { return f.runNudgeDrain(t, "", "conv-branch", f.transcriptPath) }
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-a", "", "user", "start")
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-tag", "row-a", "attachment", drain())
+		wantSilent(t, drain(), "prompt after the confirmation")
+
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-b", "row-a", "user", "another way")
+		resent := drain()
+		wantFull(t, resent, step, "prompt on the new branch")
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-tag-b", "row-b", "attachment", resent)
+		wantSilent(t, drain(), "prompt after the confirmation on the new branch")
+	})
+
+	t.Run("confirmed_at_session_start", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_, step := f.createActiveStep(t, "Step 1: branch", "Branch body.")
+		drain := func() string { return f.runNudgeDrain(t, "", "conv-branch-start", f.transcriptPath) }
+		prime := primeHookContextSuffix(f.city, true, primeHookContext{
+			HookEventName:     "SessionStart",
+			ProviderSessionID: "conv-branch-start",
+		}, io.Discard, true)
+		prime.afterDelivery()
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-a", "", "user", "start")
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-tag", "row-a", "attachment", prime.text)
+		wantSilent(t, drain(), "first prompt after a confirmed session start")
+
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-b", "row-a", "user", "another way")
+		wantFull(t, drain(), step, "prompt on the new branch")
+	})
+
+	t.Run("tagged_row_already_left_behind", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		_, step := f.createActiveStep(t, "Step 1: branch", "Branch body.")
+		drain := func() string { return f.runNudgeDrain(t, "", "conv-branch-left", f.transcriptPath) }
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-a", "", "user", "start")
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-tag", "row-a", "attachment", drain())
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-b", "row-a", "user", "another way")
+		wantFull(t, drain(), step, "first prompt after the branch was left")
+	})
+
+	t.Run("rows_below_the_confirmed_row_keep_it", func(t *testing.T) {
+		f := seedInjectShownCity(t, "new", "claude")
+		f.createActiveStep(t, "Step 1: branch", "Branch body.")
+		drain := func() string { return f.runNudgeDrain(t, "", "conv-branch-keep", f.transcriptPath) }
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-a", "", "user", "start")
+		appendTranscriptTreeRow(t, f.transcriptPath, "row-tag", "row-a", "attachment", drain())
+		parent := "row-tag"
+		for prompt := 1; prompt <= 3; prompt++ {
+			for i := 0; i < 50; i++ {
+				uuid := fmt.Sprintf("row-%d-%d", prompt, i)
+				appendTranscriptTreeRow(t, f.transcriptPath, uuid, parent, "assistant", "work")
+				// A second result hangs from the same row; the turn goes on from the first.
+				appendTranscriptTreeRow(t, f.transcriptPath, uuid+"-side", parent, "user", "result")
+				parent = uuid
+			}
+			wantSilent(t, drain(), fmt.Sprintf("prompt %d on the same branch", prompt))
+		}
+	})
+}

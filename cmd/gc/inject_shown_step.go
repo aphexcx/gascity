@@ -25,7 +25,8 @@ import (
 //     non-sidechain row of the session's own JSONL transcript.
 //   - Nothing once confirmed.
 //   - Full step text again whenever the ticket ID, title, or description
-//     changes, or after any T1 Rule 5 loss of context.
+//     changes, after any T1 Rule 5 loss of context, and when the conversation
+//     goes on from above the confirmed row.
 //
 // All transcript reads and record loads and saves run BEFORE the nudge drain
 // claims queued nudges. Between claim and write the drain only sizes its output
@@ -40,6 +41,10 @@ const (
 	// has fewer than characters.
 	hookTextWholeBytes   = 10_000
 	hookTextPreviewBytes = 2_000
+
+	// injectShownBranchTail is how many rows below the confirmed one a record
+	// keeps. New rows hang from one of the last few, not always the very last.
+	injectShownBranchTail = 32
 )
 
 // hookTextShown reports whether the model is shown the first end bytes of a
@@ -73,6 +78,7 @@ type injectShownStepRecord struct {
 	ConfirmedStepID      string                   `json:"confirmed_step_id,omitempty"`
 	ConfirmedContentHash string                   `json:"confirmed_content_hash,omitempty"`
 	ConfirmedAt          time.Time                `json:"confirmed_at,omitempty"`
+	BranchTail           []string                 `json:"branch_tail,omitempty"` // uuids of the last rows at or below the confirmed one
 	Pending              []injectShownStepPending `json:"pending,omitempty"`
 	UpdatedAt            time.Time                `json:"updated_at"`
 }
@@ -210,6 +216,35 @@ func saveInjectShownStepRecord(cityPath, sessionKey string, rec *injectShownStep
 	pruneInjectShownRecords(filepath.Dir(path), path, injectShownNow())
 }
 
+// followTranscriptBranch carries tail, the rows known to hang at or below a
+// confirmed row, over the rows read since. left is true when the last of them
+// does not hang below it: the conversation went on from a row above, on a branch
+// where the confirmed text was never shown. A branch shows only once a row of it
+// is in the file, which may be after the prompt that starts it. Rows without a
+// uuid have no place in the tree and decide nothing.
+func followTranscriptBranch(tail []string, links []injectTranscriptLink) (next []string, left bool) {
+	if len(tail) == 0 || len(links) == 0 {
+		return tail, false
+	}
+	below := make(map[string]bool, len(tail)+len(links))
+	for _, uuid := range tail {
+		below[uuid] = true
+	}
+	for _, link := range links {
+		if below[link.parent] && !below[link.uuid] {
+			below[link.uuid] = true
+			tail = append(tail, link.uuid)
+		}
+	}
+	if !below[links[len(links)-1].uuid] {
+		return nil, true
+	}
+	if extra := len(tail) - injectShownBranchTail; extra > 0 {
+		tail = tail[extra:]
+	}
+	return tail, false
+}
+
 func resolveInjectShownStepProvider(target nudgeTarget, cfg *config.City) string {
 	if p := strings.TrimSpace(os.Getenv("GC_PROVIDER")); p != "" {
 		return p
@@ -277,19 +312,20 @@ func hasPromptSentStepPending(pending []injectShownStepPending, stepID, contentH
 	return false
 }
 
-func applyConfirmedPendingStepBlocks(rec *injectShownStepRecord, confirmedHashes map[string]bool, now time.Time) {
-	if rec == nil || len(confirmedHashes) == 0 || len(rec.Pending) == 0 {
+func applyConfirmedPendingStepBlocks(rec *injectShownStepRecord, scan injectTranscriptScan, now time.Time) {
+	if rec == nil || len(scan.confirmedHashes) == 0 || len(rec.Pending) == 0 {
 		return
 	}
 	lastConfirmedIdx := -1
 	for i, p := range rec.Pending {
-		if !confirmedHashes[p.TagHash] {
+		if !scan.confirmedHashes[p.TagHash] {
 			continue
 		}
 		lastConfirmedIdx = i
 		rec.ConfirmedStepID = p.StepID
 		rec.ConfirmedContentHash = p.ContentHash
 		rec.ConfirmedAt = now.UTC()
+		rec.BranchTail = scan.taggedRows[p.TagHash]
 	}
 	if lastConfirmedIdx >= 0 {
 		// Drop all pending entries up through the confirmed one, plus any
@@ -401,7 +437,10 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 			if scan.lastContextSize > 0 || scan.sawLoss {
 				rec.LastContextSize = scan.lastContextSize
 			}
-			applyConfirmedPendingStepBlocks(rec, scan.confirmedHashes, now)
+			applyConfirmedPendingStepBlocks(rec, scan, now)
+			if rec.ConfirmedStepID != "" {
+				rec.BranchTail, dropped = followTranscriptBranch(rec.BranchTail, scan.links)
+			}
 		}
 	}
 
@@ -433,6 +472,7 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 		rec.ConfirmedStepID = ""
 		rec.ConfirmedContentHash = ""
 		rec.ConfirmedAt = time.Time{}
+		rec.BranchTail = nil
 	}
 	rec.Pending = filterMatchingStepPending(rec.Pending, b.ID, contentHash)
 
