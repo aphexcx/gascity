@@ -172,6 +172,16 @@ type SlingDeps struct {
 	// name without materializing a session. Ambiguity and read errors must be
 	// returned. Nil resolves sessions from Store for colocated deployments.
 	SessionLookup func(string) (session.Info, error)
+	// StartRecords reads what the city's store says about its sessions' starts, so
+	// a caller can say that the target cannot start. Nil skips that check.
+	StartRecords func() (StartRecords, error)
+}
+
+// StartRecords is the recorded evidence of session starts: the startup-health
+// episodes of failed creates, and the open session records.
+type StartRecords struct {
+	Episodes []session.StartupHealthEpisode
+	Sessions []session.Info
 }
 
 // graphStore returns the store that owns the graph (workflow/v2) beads this
