@@ -31,7 +31,10 @@ var ErrServiceNotFound = errors.New("workspace service not found")
 type Manager struct {
 	rt RuntimeContext
 
-	opMu                 sync.Mutex
+	// opMu serializes the operations that start, replace, or end instances.
+	opMu sync.Mutex
+	// mu guards the registry below. It is never held while a service answers
+	// a call: a service may call back through the manager before it answers.
 	mu                   sync.RWMutex
 	entries              map[string]*entry
 	closed               bool
@@ -44,6 +47,8 @@ type entry struct {
 	spec   config.Service
 	status Status
 	inst   Instance
+	// calls counts the calls running in inst. Set with it by setInstance.
+	calls *callGate
 	// nextConstructionRetry is the earliest time Tick may re-attempt
 	// construction for this entry when inst is nil. Set by Reload (and
 	// failed Tick retries) for proxy_process services whose initial
@@ -54,9 +59,26 @@ type entry struct {
 	nextConstructionRetry time.Time
 }
 
+func newEntry(spec config.Service, status Status, inst Instance) *entry {
+	e := &entry{spec: spec, status: status}
+	e.setInstance(inst)
+	return e
+}
+
+// setInstance makes inst the running instance, behind a gate of its own.
+func (e *entry) setInstance(inst Instance) {
+	e.inst = inst
+	e.calls = newCallGate()
+}
+
+func (e *entry) closeTarget() closeTarget {
+	return closeTarget{name: e.spec.Name, inst: e.inst, calls: e.calls}
+}
+
 type closeTarget struct {
-	name string
-	inst Instance
+	name  string
+	inst  Instance
+	calls *callGate
 }
 
 type publishedServiceSnapshot struct {
@@ -129,7 +151,10 @@ func (m *Manager) Reload() error {
 		if existing, ok := oldEntries[svc.Name]; ok && existing.inst != nil && reflect.DeepEqual(existing.spec, svc) {
 			needsRecreate := svc.KindOrDefault() == "proxy_process" && proxyProcessPublicationContextChanged(existing.status, base)
 			if !needsRecreate {
-				existing.status = mergeStatus(base, existing.inst.Status())
+				status := mergeStatus(base, existing.inst.Status())
+				m.mu.Lock()
+				existing.status = status
+				m.mu.Unlock()
 				next[svc.Name] = existing
 				reused[svc.Name] = true
 				continue
@@ -143,8 +168,7 @@ func (m *Manager) Reload() error {
 				reused[svc.Name] = true
 				continue
 			}
-			base = mergeStatus(base, restarted.Status())
-			next[svc.Name] = &entry{spec: svc, status: base, inst: restarted}
+			next[svc.Name] = newEntry(svc, mergeStatus(base, restarted.Status()), restarted)
 			continue
 		}
 
@@ -166,8 +190,7 @@ func (m *Manager) Reload() error {
 				next[svc.Name] = &entry{spec: svc, status: base}
 				continue
 			}
-			base = mergeStatus(base, inst.Status())
-			next[svc.Name] = &entry{spec: svc, status: base, inst: inst}
+			next[svc.Name] = newEntry(svc, mergeStatus(base, inst.Status()), inst)
 		case "proxy_process":
 			inst, err := newProxyProcessInstance(context.Background(), m.rt, svc, base)
 			if err != nil {
@@ -179,8 +202,7 @@ func (m *Manager) Reload() error {
 				next[svc.Name] = &entry{spec: svc, status: base, nextConstructionRetry: now.Add(proxyProcessRestartBackoff)}
 				continue
 			}
-			base = mergeStatus(base, inst.Status())
-			next[svc.Name] = &entry{spec: svc, status: base, inst: inst}
+			next[svc.Name] = newEntry(svc, mergeStatus(base, inst.Status()), inst)
 		default:
 			base.State = "degraded"
 			base.LocalState = "config_error"
@@ -192,19 +214,18 @@ func (m *Manager) Reload() error {
 	m.entries = next
 	m.mu.Unlock()
 
-	var firstErr error
+	var replaced []closeTarget
 	for name, e := range oldEntries {
-		if reused[name] {
-			continue
-		}
-		if e.inst != nil {
-			if err := e.inst.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		if !reused[name] && e.inst != nil {
+			replaced = append(replaced, e.closeTarget())
 		}
 	}
-
-	return firstErr
+	for _, err := range endInstances(replaced) {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Tick runs one service reconciliation pass.
@@ -224,6 +245,7 @@ func (m *Manager) Tick(ctx context.Context, now time.Time) {
 	m.mu.RUnlock()
 
 	refs := m.currentPublicationRefs()
+	var replaced []closeTarget
 	for _, e := range entries {
 		if e.inst == nil {
 			// proxy_process services whose initial construction failed
@@ -254,7 +276,7 @@ func (m *Manager) Tick(ctx context.Context, now time.Time) {
 			m.mu.Lock()
 			cur, ok := m.entries[e.spec.Name]
 			if ok && cur.inst == nil {
-				cur.inst = inst
+				cur.setInstance(inst)
 				cur.status = mergeStatus(base, inst.Status())
 				cur.nextConstructionRetry = time.Time{}
 			}
@@ -276,11 +298,11 @@ func (m *Manager) Tick(ctx context.Context, now time.Time) {
 				log.Printf("workspacesvc: refresh proxy process %s on tick: %v", e.spec.Name, err)
 				continue
 			}
-			old := e.inst
+			old := e.closeTarget()
 			swapped := false
 			m.mu.Lock()
-			if cur, ok := m.entries[e.spec.Name]; ok && cur.inst == old {
-				cur.inst = restarted
+			if cur, ok := m.entries[e.spec.Name]; ok && cur.inst == old.inst {
+				cur.setInstance(restarted)
 				cur.status = mergeStatus(base, restarted.Status())
 				swapped = true
 			}
@@ -291,9 +313,7 @@ func (m *Manager) Tick(ctx context.Context, now time.Time) {
 				}
 				continue
 			}
-			if err := old.Close(); err != nil {
-				log.Printf("workspacesvc: close proxy process %s after restart: %v", e.spec.Name, err)
-			}
+			replaced = append(replaced, old)
 			continue
 		}
 		e.inst.Tick(ctx, now)
@@ -305,6 +325,11 @@ func (m *Manager) Tick(ctx context.Context, now time.Time) {
 		m.mu.Unlock()
 	}
 	_ = m.syncPublishedServiceMetadata()
+	for i, err := range endInstances(replaced) {
+		if err != nil {
+			log.Printf("workspacesvc: close proxy process %s after restart: %v", replaced[i].name, err)
+		}
+	}
 }
 
 // Close closes all runtime service instances.
@@ -316,9 +341,9 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	m.closed = true
 	targets := make([]closeTarget, 0, len(m.entries))
-	for name, e := range m.entries {
+	for _, e := range m.entries {
 		if e.inst != nil {
-			targets = append(targets, closeTarget{name: name, inst: e.inst})
+			targets = append(targets, e.closeTarget())
 			e.status.State = "stopping"
 			e.status.LocalState = "stopping"
 			e.status.Reason = "service_closing"
@@ -335,26 +360,21 @@ func (m *Manager) Close() error {
 		return nil
 	}
 
-	var firstErr error
-	results := make(map[string]error, len(targets))
-	for _, target := range targets {
-		if err := target.inst.Close(); err != nil {
-			results[target.name] = err
-			if firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
+	results := endInstances(targets)
 
 	now = time.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, target := range targets {
+	var firstErr error
+	for i, target := range targets {
+		if firstErr == nil {
+			firstErr = results[i]
+		}
 		e, ok := m.entries[target.name]
 		if !ok {
 			continue
 		}
-		if err := results[target.name]; err != nil {
+		if err := results[i]; err != nil {
 			// Retain the instance so a subsequent Close() call can retry.
 			e.inst = target.inst
 			e.status.State = "degraded"
@@ -414,12 +434,12 @@ func (m *Manager) Restart(name string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("manager is closed")
 	}
-	oldInst := e.inst
+	old := e.closeTarget()
 	spec := e.spec
 	m.mu.Unlock()
 
-	if oldInst != nil {
-		_ = oldInst.Close()
+	if old.inst != nil {
+		_ = endInstances([]closeTarget{old})
 	}
 
 	now := time.Now().UTC()
@@ -441,15 +461,15 @@ func (m *Manager) Restart(name string) error {
 	var newInst Instance
 	switch spec.KindOrDefault() {
 	case "workflow":
-		factory := lookupWorkflowContract(spec.Workflow.Contract)
-		if factory == nil {
-			return fmt.Errorf("restart service %q: unsupported workflow contract %q", name, spec.Workflow.Contract)
+		if factory := lookupWorkflowContract(spec.Workflow.Contract); factory != nil {
+			newInst, err = factory(m.rt, spec)
+		} else {
+			err = fmt.Errorf("unsupported workflow contract %q", spec.Workflow.Contract)
 		}
-		newInst, err = factory(m.rt, spec)
 	case "proxy_process":
 		newInst, err = newProxyProcessInstance(context.Background(), m.rt, spec, base)
 	default:
-		return fmt.Errorf("restart service %q: unsupported kind %q", name, spec.Kind)
+		err = fmt.Errorf("unsupported kind %q", spec.Kind)
 	}
 	if err != nil {
 		base.State = "degraded"
@@ -464,7 +484,7 @@ func (m *Manager) Restart(name string) error {
 
 	base = mergeStatus(base, newInst.Status())
 	m.mu.Lock()
-	e.inst = newInst
+	e.setInstance(newInst)
 	e.status = base
 	m.mu.Unlock()
 	return nil
@@ -472,25 +492,52 @@ func (m *Manager) Restart(name string) error {
 
 // AuthorizeAndServeHTTP routes /svc/{name}/... requests to the matching
 // service instance using one registry snapshot for authorization and dispatch.
+// The registry is not locked while authorize runs or while the service
+// answers. The call holds only its instance's gate, which an ending waits for.
 func (m *Manager) AuthorizeAndServeHTTP(name string, w http.ResponseWriter, r *http.Request, authorize func(Status) bool) bool {
 	subpath, ok := serviceSubpath(r.URL.Path, name)
 	if !ok {
 		return false
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
 	e, ok := m.entries[name]
 	if !ok {
+		m.mu.RUnlock()
 		return false
 	}
-	if authorize != nil && !authorize(e.status) {
+	status, inst, calls := e.status, e.inst, e.calls
+	routable := !m.closed && inst != nil
+	admitted := routable && calls.enter()
+	m.mu.RUnlock()
+	if admitted {
+		defer calls.leave()
+	}
+
+	if authorize != nil && !authorize(status) {
 		return true
 	}
-	if m.closed || e.inst == nil {
+	if !routable {
 		return false
 	}
-	return e.inst.HandleHTTP(w, r, subpath)
+	if !admitted {
+		// Only a Restart ends an instance that the registry still routes to.
+		refuseUnforwarded(w, "service_restarting")
+		return true
+	}
+	if calls.cut.Err() != nil {
+		// The authorization outlasted an ending's wait.
+		refuseUnforwarded(w, "service_closed")
+		return true
+	}
+	r, release := calls.bind(r)
+	defer release()
+	return inst.HandleHTTP(w, r, subpath)
+}
+
+// refuseUnforwarded answers a call that reached no instance and never will.
+func refuseUnforwarded(w http.ResponseWriter, reason string) {
+	w.Header().Set(proxyNotForwardedHeader, "true")
+	http.Error(w, serviceUnavailableMessage(reason), http.StatusServiceUnavailable)
 }
 
 // ServeHTTP routes /svc/{name}/... requests to the matching service instance.

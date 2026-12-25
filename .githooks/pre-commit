@@ -1,41 +1,91 @@
 #!/usr/bin/env bash
+# Git runs this hook on the staged change. There are three ways through it:
+#
+#   git commit                      every check, on the staged change
+#   GC_PRECOMMIT=light git commit   repair the formatting, and run only what no
+#                                   hosted check covers; the rest waits for:
+#   make check-range BASE=<sha>     every check, once, on the committed change
+#                                   BASE..HEAD (this file with --range <sha>)
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 
-# Beads runs first so a bead-validation rejection short-circuits before the
-# expensive codegen below. .githooks owns core.hooksPath, so this call is the
-# only thing keeping beads' own pre-commit alive.
-"$repo_root/.githooks/lib/beads-chain.sh" pre-commit ${1+"$@"}
+mode=full
+base=
+if [ "${1-}" = --range ]; then
+  mode=range
+  base=${2-}
+  shift "$#"
+else
+  case "${GC_PRECOMMIT-}" in
+    '') ;;
+    light) mode=light ;;
+    *)
+      echo "pre-commit: unknown GC_PRECOMMIT=$GC_PRECOMMIT: use GC_PRECOMMIT=light, or leave it unset for every check" >&2
+      exit 1
+      ;;
+  esac
+fi
 
-staged_go_files=$(git diff --cached --name-only --diff-filter=ACM -- '*.go' || true)
-staged_web_src=$(git diff --cached --name-only --diff-filter=ACM -- 'internal/api/dashboardspa/web/shared/src/' 'internal/api/dashboardspa/web/frontend/src/' 'internal/api/dashboardspa/web/frontend/index.html' 'internal/api/dashboardspa/web/frontend/public/' 'internal/api/dashboardspa/web/package.json' 'internal/api/dashboardspa/web/shared/package.json' 'internal/api/dashboardspa/web/frontend/package.json' 'internal/api/dashboardspa/web/frontend/vite.config.ts' 'internal/api/dashboardspa/web/frontend/tsconfig.json' 'internal/api/dashboardspa/web/shared/tsconfig.json' || true)
-staged_docs=$(git diff --cached --name-only --diff-filter=ACM -- '*.md' 'docs/**' 'engdocs/**' 'plans/**' 'specs/**' 'AGENTS.md' 'CONTRIBUTING.md' 'README.md' 'TESTING.md' || true)
-staged_spec=$(git diff --cached --name-only --diff-filter=ACM -- 'internal/api/openapi.json' || true)
+# Which files changed: `present` drops the deleted ones. A range keeps them,
+# because a deletion alone can break the build or leave a page stale. (Its
+# value only repeats an option: bash 3.2 refuses an empty array under `set -u`.)
+against=(--cached)
+present=(--diff-filter=ACM)
+if [ "$mode" = light ]; then
+  against=(--cached --no-renames)
+elif [ "$mode" = range ]; then
+  against=(--no-renames "$base" HEAD)
+  present=(--no-renames)
+fi
 
-# Include deletions and renames: removing a test can leave a stale BUILD or
-# shard entry just as adding one can leave a missing entry.
-staged_inventories=$(git diff --cached --name-only -- '*.go' 'BUILD.bazel' '**/BUILD.bazel' 'MODULE.bazel' 'go.mod' 'go.sum' 'Makefile' 'scripts/check-inventories.py' 'scripts/test_check_inventories.py' 'scripts/test-integration-shard' 'scripts/runtime-tmux-tests.manifest' 'tools/bazel/repo_tree.py' 'test/test-resources.toml' 'TESTING.md')
-if [ -n "$staged_inventories" ]; then
+run_beads_chain() {
+  # .githooks owns core.hooksPath, so this call is the only thing keeping
+  # beads' own pre-commit alive.
+  "$repo_root/.githooks/lib/beads-chain.sh" pre-commit ${1+"$@"}
+}
+
+find_changes() {
+  changed_go_files=$(git diff "${against[@]}" --name-only "${present[@]}" -- '*.go')
+  changed_web_src=$(git diff "${against[@]}" --name-only "${present[@]}" -- 'internal/api/dashboardspa/web/shared/src/' 'internal/api/dashboardspa/web/frontend/src/' 'internal/api/dashboardspa/web/frontend/index.html' 'internal/api/dashboardspa/web/frontend/public/' 'internal/api/dashboardspa/web/package.json' 'internal/api/dashboardspa/web/shared/package.json' 'internal/api/dashboardspa/web/frontend/package.json' 'internal/api/dashboardspa/web/frontend/vite.config.ts' 'internal/api/dashboardspa/web/frontend/tsconfig.json' 'internal/api/dashboardspa/web/shared/tsconfig.json')
+  changed_docs=$(git diff "${against[@]}" --name-only "${present[@]}" -- '*.md' 'docs/**' 'engdocs/**' 'plans/**' 'specs/**' 'AGENTS.md' 'CONTRIBUTING.md' 'README.md' 'TESTING.md')
+  changed_spec=$(git diff "${against[@]}" --name-only "${present[@]}" -- 'internal/api/openapi.json')
+
+  # Include deletions and renames: removing a test can leave a stale BUILD or
+  # shard entry just as adding one can leave a missing entry.
+  changed_inventories=$(git diff "${against[@]}" --name-only -- '*.go' 'BUILD.bazel' '**/BUILD.bazel' 'MODULE.bazel' 'go.mod' 'go.sum' 'Makefile' 'scripts/check-inventories.py' 'scripts/test_check_inventories.py' 'scripts/test-integration-shard' 'scripts/runtime-tmux-tests.manifest' 'tools/bazel/repo_tree.py' 'test/test-resources.toml' 'TESTING.md')
+}
+
+check_inventories() {
   make --no-print-directory check-inventories GC_CHECK_INVENTORIES_TIMEOUT=300
-fi
+}
 
-if [ -z "$staged_go_files" ] && [ -z "$staged_web_src" ] && [ -z "$staged_docs" ] && [ -z "$staged_spec" ]; then
-  exit 0
-fi
-
-if [ -n "$staged_go_files" ]; then
+use_go_toolchain() {
   source "$repo_root/scripts/lib/go-toolchain.sh"
   gc_go_toolchain "$repo_root"
-  printf '%s\n' "$staged_go_files" | make --no-print-directory fmt-staged-go
-  printf '%s\n' "$staged_go_files" | xargs git add
+}
 
-  if ! make lint-changed LINT_CHANGED_SCOPE=staged LINT_FLAGS="--new-from-rev=HEAD --whole-files"; then
-    echo "Lint failed. To apply available fixes, run: make lint-fix" >&2
+format_go() {
+  printf '%s\n' "$changed_go_files" | make --no-print-directory fmt-staged-go
+  # The whole run leaves its repairs unstaged, for the author to read.
+  if [ "$mode" != range ]; then
+    printf '%s\n' "$changed_go_files" | xargs git add
+  fi
+}
+
+lint_go() {
+  if ! make lint-changed "$@"; then
+    local fix="make lint-fix"
+    if [ "$mode" = range ]; then
+      fix="make lint-changed LINT_CHANGED_SCOPE=tracked LINT_CHANGED_REF=$base LINT_FLAGS=--fix"
+    fi
+    echo "Lint failed. To apply available fixes, run: $fix" >&2
     echo "Review git diff before staging fixes and retrying the commit." >&2
     exit 1
   fi
+}
 
+load_cgo_env() {
   # Direct Go commands need the same CGO environment as Makefile recipes.
   # Keep assignment separate from eval so a make failure stops the hook.
   cgo_env=$(make -s --no-print-directory -C "$repo_root" print-cgo-env)
@@ -45,67 +95,91 @@ if [ -n "$staged_go_files" ]; then
     eval "$cgo_env"
     export CGO_CPPFLAGS CGO_LDFLAGS
   fi
+}
 
+# A light commit and the whole run vouch for their checks, so settings in the
+# caller's environment must not weaken one. `make -i` ignores every failure, a
+# package list narrows lint, and Go settings can point lint and vet at another
+# platform: on a Mac that leaves out the files that only it can check. The
+# directory counts too. When PWD reaches the checkout through a symbolic link,
+# as /var/tmp does on a Mac, golangci-lint drops every --new-from-rev finding.
+drop_caller_settings() {
+  cd "$repo_root"
+  unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEOVERRIDES MAKEFILES
+  unset GC_PREPUSH_PACKAGE_DIRS GC_PREPUSH_TAGGED_PACKAGES
+  unset GOOS GOARCH CGO_ENABLED GOFLAGS
+  if [ "$(uname -s)" = Darwin ]; then
+    export GOOS=darwin
+  fi
+}
+
+prepare_go() {
+  use_go_toolchain
+  load_cgo_env
+}
+
+stage() {
+  if [ "$mode" != range ]; then
+    git add "$@"
+  fi
+}
+
+generate_spec() {
   # Regenerate the OpenAPI spec from the live Huma API and stage both
   # canonical copies. Keeps the committed spec and the published
   # Mintlify schema in lockstep with whatever the server actually
   # serves.
   go run ./cmd/genspec
-  git add internal/api/openapi.json docs/reference/schema/openapi.json docs/reference/schema/openapi.txt
+  stage internal/api/openapi.json docs/reference/schema/openapi.json docs/reference/schema/openapi.txt
+}
 
+generate_go_client() {
   go generate ./internal/api/genclient
-  git add internal/api/genclient/client_gen.go
+  stage internal/api/genclient/client_gen.go
+}
 
+generate_schema_docs() {
   # Regenerate the config/schema docs derived from Go structs and
   # stage every generated artifact so commits do not leave the
   # worktree dirty.
   go run ./cmd/genschema
-  git add docs/reference/schema/city-schema.json docs/reference/schema/city-schema.txt docs/reference/schema/supervisor-schema.json docs/reference/schema/supervisor-schema.txt docs/reference/config.md docs/reference/cli.md
+  stage docs/reference/schema/city-schema.json docs/reference/schema/city-schema.txt docs/reference/schema/supervisor-schema.json docs/reference/schema/supervisor-schema.txt docs/reference/config.md docs/reference/cli.md
+}
 
+vet_go() {
   make vet
   # Heavy `go test` fan-out runs in .githooks/pre-push, not here (#3628).
   # Invoking `make test-fast-parallel` on every commit fired an
   # `xargs -P<nproc>` storm of ~2.8 GB test-binary compiles (~17 GB pressure,
   # load >100 on constrained hosts such as WSL). Format, lint, vet, and codegen
   # stay in pre-commit; the test suite gates at push time instead.
-fi
+}
 
-if [ -n "$staged_docs" ]; then
-  make check-docs
-fi
-
-# Re-read the index rather than reusing the pre-hook staged_spec snapshot:
-# the Go block above runs `go run ./cmd/genspec` and stages the regenerated
-# internal/api/openapi.json, so a Go-only commit that moves the API surface
-# only shows up here (#4627, #4607). Shared by both branches below so the
-# npm-absent fail-closed branch sees the same side effect the npm-present
-# branch already accounts for (ga-jg89a5) -- the branches must not diverge
-# on which snapshot of "is the spec staged" they trust.
-spec_changed=$(git diff --cached --name-only --diff-filter=ACM -- 'internal/api/openapi.json' || true)
+find_spec_change() {
+  # Re-read the index rather than reusing the pre-hook changed_spec snapshot:
+  # the Go block runs `go run ./cmd/genspec` and stages the regenerated
+  # internal/api/openapi.json, so a Go-only commit that moves the API surface
+  # only shows up here (#4627, #4607). Shared by both branches of the
+  # dashboard block so the npm-absent fail-closed branch sees the same side
+  # effect the npm-present branch already accounts for -- the branches must
+  # not diverge on which snapshot of "is the spec staged" they trust. A range
+  # has staged nothing, so it reads the files instead.
+  if [ "$mode" = range ]; then
+    spec_changed=$(git diff --name-only "$base" -- 'internal/api/openapi.json')
+  else
+    spec_changed=$(git diff --cached --name-only --diff-filter=ACM -- 'internal/api/openapi.json')
+  fi
+}
 
 # Dashboard SPA rebuild: when internal/api/openapi.json changes, regenerate
 # the generated TS API client from the new spec and stage it. When the spec
 # OR the SPA source changes, typecheck and rebuild the compiled bundle.
 # Guarded on `npm` availability so contributors without Node tooling aren't
 # blocked; CI enforces the full regeneration via make dashboard-ci.
-if command -v npm >/dev/null 2>&1; then
-  if [ -n "$spec_changed" ]; then
-    # Regenerate BEFORE typecheck/build below: a client that no longer
-    # matches the new spec must fail typecheck immediately instead of
-    # silently building/committing a stale client (#4627, #4607).
-    (cd internal/api/dashboardspa/web && npm ci --silent && npm run generate:client)
-    git add internal/api/dashboardspa/web/shared/src/generated/gc-supervisor-client
+have_npm() {
+  if command -v npm >/dev/null 2>&1; then
+    return 0
   fi
-  if [ -n "$spec_changed" ] || [ -n "$staged_web_src" ]; then
-    # Typecheck BEFORE build: vite's build transpiles TS to JS and
-    # silently ignores type errors. The Makefile target also runs the
-    # Vitest suite, builds dist/, and smoke-runs the compiled SPA via
-    # Vite preview so a bundle that builds but won't serve is caught
-    # before CI.
-    make dashboard-check dashboard-smoke
-    git add internal/api/dashboardspa/dist
-  fi
-else
   if [ -n "$spec_changed" ]; then
     echo "error: internal/api/openapi.json is staged but npm is not on PATH — the generated TS API client" >&2
     echo "cannot be regenerated, so this commit would ship a stale client with no enforcement until CI runs." >&2
@@ -113,5 +187,250 @@ else
     echo "  cd internal/api/dashboardspa/web && npm ci && npm run generate:client" >&2
     exit 1
   fi
+  if [ "$mode" = range ] && [ -n "$changed_web_src" ]; then
+    echo "error: the dashboard changed but npm is not on PATH, so its typecheck and rebuild cannot run here" >&2
+    exit 1
+  fi
   echo "warning: npm not on PATH — skipped dashboard SPA typecheck + rebuild. CI will enforce this." >&2
+  return 1
+}
+
+generate_dashboard_client() {
+  # Regenerate BEFORE typecheck/build below: a client that no longer
+  # matches the new spec must fail typecheck immediately instead of
+  # silently building/committing a stale client (#4627, #4607).
+  (cd internal/api/dashboardspa/web && npm ci --silent && npm run generate:client)
+  stage internal/api/dashboardspa/web/shared/src/generated/gc-supervisor-client
+}
+
+check_dashboard() {
+  # Typecheck BEFORE build: vite's build transpiles TS to JS and
+  # silently ignores type errors. The Makefile target also runs the
+  # Vitest suite, builds dist/, and smoke-runs the compiled SPA via
+  # Vite preview so a bundle that builds but won't serve is caught
+  # before CI.
+  make dashboard-check dashboard-smoke
+  stage internal/api/dashboardspa/dist
+}
+
+# The hosted checks run on Linux: lint and vet there never read a Go file that
+# only a Mac builds. On any other machine nothing here can check one either.
+find_mac_only_files() {
+  mac_only_files=
+  if [ -n "$(git diff "${against[@]}" --name-only -- '*.go')" ]; then
+    mac_only_files=$("$repo_root/scripts/mac-only-go-files" ${base:+"$base"})
+  fi
+  if [ -n "$mac_only_files" ] && [ "$(uname -s)" != Darwin ]; then
+    echo "pre-commit: only a Mac builds these files, so lint and vet cannot read them on this machine or in the hosted checks:" >&2
+    printf '%s\n' "$mac_only_files" >&2
+    echo "Run this on a Mac." >&2
+    exit 1
+  fi
+}
+
+run_light() {
+  drop_caller_settings
+  if [ -n "$changed_go_files" ]; then
+    use_go_toolchain
+    format_go
+  fi
+
+  find_mac_only_files
+  if [ -n "$(git diff "${against[@]}" --name-only -- scripts/check-inventories.py scripts/test_check_inventories.py scripts/test-integration-shard)" ]; then
+    echo "pre-commit: light: the inventory check itself changed, and no hosted check runs all of it: running it" >&2
+    check_inventories
+  fi
+
+  schema_sources=$(git diff "${against[@]}" --name-only -- 'internal/supervisor/*.go' 'internal/docgen/*.go' 'cmd/genschema/*.go' 'docs/reference/schema/supervisor-schema.*' ':(exclude)*_test.go')
+  if [ -n "$mac_only_files$schema_sources" ]; then
+    prepare_go
+  fi
+  if [ -n "$schema_sources" ]; then
+    echo "pre-commit: light: the supervisor schema or its source changed: regenerating the schema docs" >&2
+    generate_schema_docs
+  fi
+  if [ -n "$mac_only_files" ]; then
+    echo "pre-commit: light: no hosted check reads a file that only a Mac builds: linting and vetting the packages of" >&2
+    printf '%s\n' "$mac_only_files" >&2
+    package_dirs=$(mktemp "${TMPDIR:-/var/tmp}/gc-precommit-dirs.XXXXXX")
+    trap 'rm -f "$package_dirs"' EXIT
+    # A package that lost its last Go file has nothing left to check.
+    printf '%s\n' "$mac_only_files" | while IFS= read -r file; do
+      directory=$(dirname "$file")
+      if compgen -G "$directory/*.go" >/dev/null; then echo "$directory"; fi
+    done | sort -u >"$package_dirs"
+    if [ -s "$package_dirs" ]; then
+      GC_PREPUSH_PACKAGE_DIRS=$package_dirs lint_go LINT_CHANGED_SCOPE=tracked LINT_FLAGS="--allow-serial-runners --new-from-rev=HEAD --whole-files"
+      sed 's|^|./|' "$package_dirs" | xargs go vet
+    fi
+  fi
+
+  echo "pre-commit: light: only the formatting and any check named above ran. The inventories, lint, spec and client generators, schema docs, vet, docs and dashboard checks wait for one whole run on the final commit: make check-range BASE=<full sha it is based on>" >&2
+}
+
+run_full() {
+  if [ -n "$changed_inventories" ]; then
+    check_inventories
+  fi
+
+  if [ -z "$changed_go_files" ] && [ -z "$changed_web_src" ] && [ -z "$changed_docs" ] && [ -z "$changed_spec" ]; then
+    exit 0
+  fi
+
+  if [ -n "$changed_go_files" ]; then
+    use_go_toolchain
+    format_go
+    lint_go LINT_CHANGED_SCOPE=staged LINT_FLAGS="--new-from-rev=HEAD --whole-files"
+    load_cgo_env
+    generate_spec
+    generate_go_client
+    generate_schema_docs
+    vet_go
+  fi
+
+  if [ -n "$changed_docs" ]; then
+    make check-docs
+  fi
+
+  find_spec_change
+  if have_npm; then
+    if [ -n "$spec_changed" ]; then
+      generate_dashboard_client
+    fi
+    if [ -n "$spec_changed" ] || [ -n "$changed_web_src" ]; then
+      check_dashboard
+    fi
+  fi
+}
+
+refuse_range() {
+  echo "check-range: $1" >&2
+  exit 1
+}
+
+# Run one named step of the whole run. The name reaches the last line when the
+# step fails; the time and load tell a slow check from a slow machine.
+step() {
+  current_step=$1
+  started=$SECONDS
+  shift
+  "$@"
+  echo "check-range: $current_step took $((SECONDS - started)) s at load $(uptime 2>/dev/null | sed 's/.*load average[s]*: *//; s/[, ].*//')" >&2
+}
+
+stop_at_repair() {
+  repaired=$(git status --porcelain --untracked-files=all)
+  if [ -n "$repaired" ]; then
+    current_step="files to commit"
+    echo "check-range: $1 changed files. Read them, commit them, and run this again:" >&2
+    printf '%s\n' "$repaired" >&2
+    exit 1
+  fi
+}
+
+# The last line of every whole run. Tools read it, so keep its shape.
+report_range() {
+  local failed_step=
+  if [ "$result" = failed ]; then
+    failed_step=" step=\"$current_step\""
+  fi
+  echo "check-range: result=$result head=$head tree=$tree base=$base$failed_step$range_note"
+}
+
+run_range() {
+  drop_caller_settings
+
+  # A branch name moves while other work lands. A sha says what was compared.
+  if ! [[ $base =~ ^[0-9a-f]{40}$ ]]; then
+    refuse_range "BASE must be the full 40-hex sha of the commit the change is based on, for example: make check-range BASE=\$(git merge-base HEAD origin/main)"
+  fi
+  if ! git rev-parse --quiet --verify "$base^{commit}" >/dev/null; then
+    refuse_range "this repository has no commit $base; git fetch first"
+  fi
+  if ! git merge-base --is-ancestor "$base" HEAD; then
+    refuse_range "BASE $base is not an ancestor of HEAD"
+  fi
+  if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+    git status --short --untracked-files=all >&2
+    refuse_range "the tree is not clean; commit these files or move them away"
+  fi
+
+  head=$(git rev-parse HEAD)
+  tree=$(git rev-parse 'HEAD^{tree}')
+  result=failed
+  range_note=
+  current_step=start
+  echo "check-range: base=$base head=$head tree=$tree" >&2
+  trap report_range EXIT
+
+  if git diff --quiet "$base" HEAD; then
+    echo "check-range: BASE and HEAD have the same files: nothing was checked" >&2
+    result=empty
+    return
+  fi
+
+  step "list of changes" find_changes
+  if [ "$(uname -s)" != Darwin ]; then
+    step "Mac-only files" find_mac_only_files
+  fi
+  # The inventory check leaves the BUILD files out where bazel is missing, and
+  # still passes. The last line must not vouch for what was not read.
+  if [ -n "$changed_inventories" ] && ! command -v bazel >/dev/null 2>&1; then
+    range_note=' note="BUILD CHECK NOT RUN: no bazel on this machine"'
+  fi
+
+  # Repairs come first, so a change they make costs no slow check.
+  step "beads chain" run_beads_chain
+  if [ -n "$changed_go_files" ]; then
+    step "Go settings" prepare_go
+    step format format_go
+    step "spec generator" generate_spec
+    step "Go client" generate_go_client
+    step "schema docs" generate_schema_docs
+  fi
+  find_spec_change
+  rebuild_dashboard=
+  if [ -n "$spec_changed$changed_web_src" ]; then
+    current_step=dashboard
+    have_npm
+    rebuild_dashboard=1
+  fi
+  if [ -n "$spec_changed" ]; then
+    step "dashboard client" generate_dashboard_client
+  fi
+  stop_at_repair "formatting or a generator"
+  if [ -n "$rebuild_dashboard" ]; then
+    step "dashboard check" check_dashboard
+    stop_at_repair "the dashboard build"
+  fi
+
+  if [ -n "$changed_inventories" ]; then
+    step inventories check_inventories
+  fi
+  if [ -n "$changed_go_files" ]; then
+    step lint lint_go LINT_CHANGED_SCOPE=tracked LINT_CHANGED_REF="$base" LINT_FLAGS="--allow-serial-runners --new-from-rev=$base --whole-files"
+    step vet vet_go
+  fi
+  if [ -n "$changed_docs" ]; then
+    step "docs check" make check-docs
+  fi
+
+  # The last line vouches for one commit. It must be the one that was read.
+  current_step="unchanged tree"
+  if [ "$(git rev-parse HEAD)" != "$head" ]; then
+    refuse_range "HEAD moved from $head while the checks ran"
+  fi
+  stop_at_repair "something else, while the checks ran,"
+  result=passed
+}
+
+if [ "$mode" = range ]; then
+  run_range
+  exit 0
 fi
+
+# Beads runs first so a bead-validation rejection short-circuits before the
+# expensive codegen below.
+run_beads_chain ${1+"$@"}
+find_changes
+"run_$mode"

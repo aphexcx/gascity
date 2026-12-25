@@ -85,6 +85,7 @@ type dispatchScanOptions struct {
 	Events           events.Recorder
 	SessionIdleProbe func(sessionpkg.Info) (idle bool, known bool)
 	MailPasteFunc    dispatchMailPasteFunc
+	VisitWork        func(beads.Store, beads.Bead) // called for each open or in-progress row the scan reads
 }
 
 func dispatchHealthPath(cityPath string) string {
@@ -151,6 +152,9 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 				return dispatchHealth{}, nil, fmt.Errorf("listing %s work: %w", status, err)
 			}
 			for _, b := range items {
+				if opts.VisitWork != nil {
+					opts.VisitWork(ws, b)
+				}
 				if _, exists := workByID[b.ID]; !exists {
 					workByID[b.ID] = b
 				}

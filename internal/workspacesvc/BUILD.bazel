@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "workspacesvc",
     srcs = [
+        "call_gate.go",
         "manager.go",
         "orphan_reap.go",
         "proxy_process.go",
@@ -32,6 +33,7 @@ go_library(
 go_test(
     name = "workspacesvc_test",
     srcs = [
+        "call_gate_test.go",
         "direct_base_url_test.go",
         "manager_test.go",
         "orphan_reap_test.go",

@@ -433,6 +433,8 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 		failures int
 		parked   bool
 		written  bool
+
+		parkReason string
 	)
 	// One re-read on a revision conflict (an operator's --reassign reset landed
 	// in between); a second conflict drops this charge rather than overwrite.
@@ -463,8 +465,9 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 				beadmeta.StartBackoffUntilMetadataKey: ceilSecond(now.Add(startFailureBackoff(failures))).Format(time.RFC3339),
 			}
 			if parked {
+				parkReason = workParkReason(line, b.Metadata[beadmeta.StartFailureMetadataKey])
 				patch[beadmeta.ParkedAtMetadataKey] = stamp
-				patch[beadmeta.ParkReasonMetadataKey] = line
+				patch[beadmeta.ParkReasonMetadataKey] = parkReason
 				patch[beadmeta.ParkFailuresMetadataKey] = strconv.Itoa(failures)
 				patch[beadmeta.StartFailuresMetadataKey] = ""
 				patch[beadmeta.StartBackoffUntilMetadataKey] = ""
@@ -492,7 +495,7 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 		return workStartNotApplicable
 	}
 	if parked {
-		fmt.Fprintf(stderr, "session reconciler: PARKED work bead %s after %d start failures (agent %s): %s\n", beadID, failures, template, line) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "session reconciler: PARKED work bead %s after %d start failures (agent %s): %s\n", beadID, failures, template, parkReason) //nolint:errcheck // best-effort stderr
 		if trace != nil {
 			trace.RecordDecision(TraceSitePoolWorkStartFailure, TraceReasonParked, TraceOutcomeHeld, template, info.SessionNameMetadata, traceRecordPayload{
 				"work_bead": beadID,
@@ -501,7 +504,7 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 			})
 		}
 		// Sent after the lock is released: a slow provider holds no other bead.
-		p.sendParkMail(store, beadID, template, failures, line, stamp, stderr)
+		p.sendParkMail(store, beadID, template, failures, parkReason, stamp, stderr)
 		return workStartCharged
 	}
 	backoff := startFailureBackoff(failures)
@@ -595,6 +598,17 @@ func recordWorkStartSuccessFor(p *workStartFailurePolicy, id, ref string, stderr
 		}
 		return
 	}
+}
+
+// workParkReason is the line a park records: the failure that parked the bead and,
+// when the failure before it said something else, that one too. A start that only
+// yielded to another preparation says nothing about why the earlier ones failed.
+func workParkReason(line, previous string) string {
+	previous = strings.TrimSpace(previous)
+	if previous == "" || previous == line {
+		return line
+	}
+	return fmt.Sprintf("%s (the start before it: %s)", line, previous)
 }
 
 // metadataInt reads a non-negative integer metadata value; blank reads as zero.

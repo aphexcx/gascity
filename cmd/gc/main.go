@@ -408,6 +408,7 @@ func newRootCmdWithOptions(stdout, stderr io.Writer, options rootCommandOptions)
 	)
 	// gen-doc needs the root command to walk the tree; add after construction.
 	root.AddCommand(newGenDocCmd(stdout, stderr, root))
+	shareOneConfig(root)
 
 	// Cobra materializes its public help and completion commands lazily. Force
 	// them while pack discovery is still disabled so the finite built-in
@@ -562,6 +563,9 @@ type contextResolutionMode struct {
 // contextResolutionMode{} so the choice reads as deliberate at the call site.
 var authoritativeResolution contextResolutionMode
 
+// cityOnlyResolution is the mode for a caller that discards RigName.
+var cityOnlyResolution = contextResolutionMode{cityOnly: true}
+
 // resolvedContext holds the result of city+rig resolution.
 type resolvedContext struct {
 	CityPath string        // absolute path to city root (empty when Remote is set)
@@ -597,7 +601,13 @@ func resolveCommandContext(args []string) (resolvedContext, error) {
 	return resolveContextFromPath(args[0])
 }
 
+// resolveCommandCity is resolveCommandContext for a caller that wants only the
+// city. Without a path it skips the config load that would name the rig.
 func resolveCommandCity(args []string) (string, error) {
+	if len(args) == 0 {
+		ctx, err := resolveContextMode(cityOnlyResolution)
+		return ctx.CityPath, err
+	}
 	ctx, err := resolveCommandContext(args)
 	if err != nil {
 		return "", err
