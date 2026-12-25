@@ -708,10 +708,16 @@ func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {
 	f := newHookModeFixture(t)
 	f.write(t, "README.md", "changed\n")
 	f.lightCommit(t)
+	// The Makefile puts $(GOROOT)/bin first on PATH. An empty GOROOT makes that
+	// /bin, and where /bin has a make it would hide the recording one.
+	goroot, err := f.try(nil, "go", "env", "GOROOT")
+	if err != nil || goroot == "" {
+		t.Fatalf("go env GOROOT: %v: %q", err, goroot)
+	}
 	run := func(args ...string) (string, error) {
 		f.reset(t)
 		cmd := makeCommand(append([]string{"--no-print-directory", "-f", filepath.Join(repoRoot(t), "Makefile"), "SYS_USR_CGO_FALLBACK=0", "check-range"}, args...)...)
-		cmd.Dir, cmd.Env = f.repo, append(slices.Clone(f.env), "PLANT_AT=check-docs", `PLANT_DO=[ -z "${MAKEFLAGS-}" ]`)
+		cmd.Dir, cmd.Env = f.repo, append(slices.Clone(f.env), "GOROOT="+goroot, "PLANT_AT=check-docs", `PLANT_DO=[ -z "${MAKEFLAGS-}" ]`)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
