@@ -75,6 +75,7 @@ go_test(
         "caching_store_conditional_test.go",
         "caching_store_count_test.go",
         "caching_store_delete_events_test.go",
+        "caching_store_exact_internal_test.go",
         "caching_store_external_close_test.go",
         "caching_store_graph_ready_test.go",
         "caching_store_internal_test.go",

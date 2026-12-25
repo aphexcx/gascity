@@ -1,0 +1,387 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
+)
+
+// bdAs runs one `gc bd` command as a session, "" for a person at a terminal.
+func (e *commentNoticeTestEnv) bdAs(t *testing.T, sessionID, actor string, args ...string) (code int, stderr string) {
+	t.Helper()
+	t.Setenv("GC_SESSION_ID", sessionID)
+	t.Setenv("BEADS_ACTOR", actor)
+	var out, errOut bytes.Buffer
+	code = doBd(args, &out, &errOut)
+	return code, errOut.String()
+}
+
+// heldTicketState is a ticket the live session sess-worker holds, beside the
+// live session sess-reviewer.
+func heldTicketState(ticketID string, comments ...testFakeComment) testFakeBdState {
+	return testFakeBdState{
+		Beads: map[string]testFakeBdRecord{
+			"sess-worker":   makeFakeSessionRecord("sess-worker", "worker", "worker", "active", ticketID),
+			"sess-reviewer": makeFakeSessionRecord("sess-reviewer", "reviewer", "reviewer", "active", ""),
+			ticketID:        makeFakeWorkRecord(ticketID, "in_progress", "worker", "sess-worker"),
+		},
+		Comments: map[string][]testFakeComment{ticketID: append([]testFakeComment{}, comments...)},
+	}
+}
+
+func commentBy(ticketID, id, author, text string) testFakeComment {
+	return testFakeComment{ID: id, IssueID: ticketID, Author: author, Text: text, CreatedAt: "2026-12-10T03:41:00Z"}
+}
+
+func writeFakeBdState(t *testing.T, path string, st testFakeBdState) {
+	t.Helper()
+	if st.NextID == 0 {
+		st.NextID = 100
+	}
+	if st.Comments == nil {
+		st.Comments = map[string][]testFakeComment{}
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func noticeTitles(msgs []testFakeBdRecord) []string {
+	var titles []string
+	for _, m := range msgs {
+		titles = append(titles, m.Title)
+	}
+	return titles
+}
+
+func queuedNudgeSessions(t *testing.T, cityPath string) []string {
+	t.Helper()
+	state, err := nudgequeue.LoadState(cityPath)
+	if err != nil {
+		t.Fatalf("reading the nudge queue of %s: %v", cityPath, err)
+	}
+	var sessions []string
+	for _, item := range state.Pending {
+		sessions = append(sessions, item.SessionID)
+	}
+	return sessions
+}
+
+// TestCommentNoticeWakesOnlyTheTicketsOwnCity runs a command in one city on a
+// ticket of another. Both cities have a session that answers to "worker".
+func TestCommentNoticeWakesOnlyTheTicketsOwnCity(t *testing.T) {
+	far := setupCommentNoticeCity(t, true, heldTicketState("t-far"))
+	useRealCommentNoticeWake(t)
+	farState := filepath.Join(far.cityDir, ".beads", "bd-state.json")
+	writeFakeBdState(t, farState, far.loadState(t))
+	far.statePath = farState
+
+	near := t.TempDir()
+	toml, err := os.ReadFile(filepath.Join(far.cityDir, "city.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(near, "city.toml"), toml, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CopyFS(filepath.Join(near, "agents"), os.DirFS(filepath.Join(far.cityDir, "agents"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(near, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeBuiltinImportsFixture(t, near, "core", "bd")
+	writeFakeBdState(t, filepath.Join(near, ".beads", "bd-state.json"), testFakeBdState{Beads: map[string]testFakeBdRecord{
+		"sess-near-worker": makeFakeSessionRecord("sess-near-worker", "worker", "worker", "active", ""),
+		"sess-near-caller": makeFakeSessionRecord("sess-near-caller", "reviewer", "reviewer", "active", ""),
+	}})
+	setCwd(t, near)
+	cityFlag = near
+	t.Setenv("GC_CITY", near)
+	t.Setenv("GC_CITY_PATH", near)
+
+	code, stderr := far.bdAs(t, "sess-near-caller", "reviewer", "--city", far.cityDir, "comments", "add", "t-far", "review note")
+	if code != 0 {
+		t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+	}
+	if got := queuedNudgeSessions(t, near); len(got) != 0 {
+		t.Errorf("the caller's city was asked to wake %v for another city's mail", got)
+	}
+	if got := queuedNudgeSessions(t, far.cityDir); len(got) != 1 || got[0] != "sess-worker" {
+		t.Errorf("the ticket's city was asked to wake %v, want sess-worker; stderr=%q", got, stderr)
+	}
+	msgs := far.messageBeads(t)
+	if len(msgs) != 1 {
+		t.Fatalf("notices in the ticket's city = %d, want 1", len(msgs))
+	}
+	// The caller's session ID means nothing in the ticket's city.
+	if got := msgs[0].Metadata["mail.sender_session"]; got != "" {
+		t.Errorf("mail.sender_session = %q, a session of another city", got)
+	}
+}
+
+func TestCommentNoticeNamesTheCommentThatWasAdded(t *testing.T) {
+	beside := func(t *testing.T, ticketID string) {
+		t.Helper()
+		raw, err := json.Marshal(commentBy(ticketID, "c-beside", "coordinator", "the other reviewer's note"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BD_TEST_COMMENT_BESIDE", string(raw))
+	}
+	for name, args := range map[string][]string{
+		"text output": {"comments", "add", "t-two", "my own note"},
+		"JSON output": {"comments", "add", "t-two", "my own note", "--json"},
+		"short verb":  {"comment", "t-two", "my own note"},
+	} {
+		t.Run("another add lands before anybody reads/"+name, func(t *testing.T) {
+			env := setupCommentNoticeCity(t, true, heldTicketState("t-two"))
+			beside(t, "t-two")
+			if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", args...); code != 0 {
+				t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+			}
+			msgs := env.messageBeads(t)
+			if len(msgs) != 1 || msgs[0].Description != "my own note" {
+				t.Fatalf("notices = %v, want the one for this command's comment", noticeTitles(msgs))
+			}
+			if want := "COMMENT on t-two (1 of 2): my own note"; msgs[0].Title != want {
+				t.Errorf("subject = %q, want %q", msgs[0].Title, want)
+			}
+		})
+	}
+
+	t.Run("a file beside a comment by the same author loses neither", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, heldTicketState("t-two"))
+		raw, err := json.Marshal(commentBy("t-two", "c-beside", "reviewer", "the first file"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BD_TEST_COMMENT_BESIDE", string(raw))
+		note := filepath.Join(t.TempDir(), "note.txt")
+		if err := os.WriteFile(note, []byte("the second file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-two", "-f", note); code != 0 {
+			t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+		}
+		if msgs := env.messageBeads(t); len(msgs) != 2 {
+			t.Fatalf("notices = %v, want one for each comment", noticeTitles(msgs))
+		}
+	})
+
+	t.Run("an abbreviated ticket ID", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, heldTicketState("t-abbreviated"))
+		if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "abbrev", "found it"); code != 0 {
+			t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+		}
+		msgs := env.messageBeads(t)
+		if len(msgs) != 1 || !strings.HasPrefix(msgs[0].Title, "COMMENT on t-abbreviated ") {
+			t.Fatalf("notices = %v, want one that names t-abbreviated", noticeTitles(msgs))
+		}
+	})
+}
+
+// TestCommentNoticeLeavesAPipeToBd gives bd a file it can read once.
+func TestCommentNoticeLeavesAPipeToBd(t *testing.T) {
+	env := setupCommentNoticeCity(t, true, heldTicketState("t-pipe"))
+	pipe := filepath.Join(t.TempDir(), "note")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	write := func(text string) {
+		f, err := os.OpenFile(pipe, os.O_WRONLY, 0)
+		if err != nil {
+			return
+		}
+		_, _ = f.WriteString(text)
+		_ = f.Close()
+	}
+	go write("written once")
+	done := make(chan int, 1)
+	t.Setenv("GC_SESSION_ID", "sess-reviewer")
+	t.Setenv("BEADS_ACTOR", "reviewer")
+	var stdout, stderr bytes.Buffer
+	go func() { done <- doBd([]string{"comments", "add", "t-pipe", "-f", pipe}, &stdout, &stderr) }()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("comment exit = %d; stderr=%q", code, stderr.String())
+		}
+	case <-time.After(30 * time.Second):
+		write("a second writer, to let the command end")
+		<-done
+		t.Fatal("gc opened the pipe again after bd had read it, and waited for a second writer")
+	}
+	if msgs := env.messageBeads(t); len(msgs) != 1 || msgs[0].Description != "written once" {
+		t.Fatalf("notices = %+v, want one with the text bd saved", msgs)
+	}
+}
+
+func TestCommentNoticeThatCouldNotBeSentIsKept(t *testing.T) {
+	pendingOf := func(t *testing.T, env *commentNoticeTestEnv) int {
+		t.Helper()
+		n := 0
+		for key, value := range env.loadState(t).Beads["t-late"].Metadata {
+			if strings.HasPrefix(key, "gc.comment_notice_pending.") && value != "" {
+				n++
+			}
+		}
+		return n
+	}
+	fail := func(t *testing.T, failure string) *commentNoticeTestEnv {
+		t.Helper()
+		env := setupCommentNoticeCity(t, true, heldTicketState("t-late"))
+		t.Setenv("BD_TEST_FAIL", failure)
+		code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-late", "read this before you close")
+		if code != 0 {
+			t.Fatalf("the comment was saved, so its exit must stay 0; got %d", code)
+		}
+		if msgs := env.messageBeads(t); len(msgs) != 0 {
+			t.Fatalf("notices = %v, want none while the mail store fails", noticeTitles(msgs))
+		}
+		if !strings.Contains(stderr, "the comment on t-late is saved") || !strings.Contains(stderr, "may not have been told") {
+			t.Errorf("stderr does not say which part succeeded: %q", stderr)
+		}
+		if got := pendingOf(t, env); got != 1 {
+			t.Errorf("kept notices = %d, want 1", got)
+		}
+		t.Setenv("BD_TEST_FAIL", "")
+		return env
+	}
+	for _, failure := range []string{"mail-create", "mail-lookup", "session-list", "show"} {
+		t.Run(failure+"/the next dispatch check sends it", func(t *testing.T) {
+			env := fail(t, failure)
+			for range 2 {
+				var stdout, stderr bytes.Buffer
+				if code := cmdDispatchTick(&stdout, &stderr); code != 0 {
+					t.Fatalf("tick exit = %d; stderr=%q", code, stderr.String())
+				}
+			}
+			msgs := env.messageBeads(t)
+			if len(msgs) != 1 || msgs[0].Title != "COMMENT on t-late (1 of 1): read this before you close" {
+				t.Fatalf("notices after two checks = %v, want the kept one, once", noticeTitles(msgs))
+			}
+			if got := msgs[0].Metadata["mail.sender_session"]; got != "sess-reviewer" {
+				t.Errorf("mail.sender_session = %q, want the session that commented", got)
+			}
+			if got := pendingOf(t, env); got != 0 {
+				t.Errorf("kept notices after the check = %d, want 0", got)
+			}
+		})
+	}
+	t.Run("the next comment sends it", func(t *testing.T) {
+		env := fail(t, "mail-create")
+		if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-late", "a second note"); code != 0 || stderr != "" {
+			t.Fatalf("second comment = %d; stderr=%q", code, stderr)
+		}
+		if msgs := env.messageBeads(t); len(msgs) != 2 {
+			t.Fatalf("notices = %v, want both comments", noticeTitles(msgs))
+		}
+		if got := pendingOf(t, env); got != 0 {
+			t.Errorf("kept notices = %d, want 0", got)
+		}
+	})
+}
+
+// TestCommentNoticeAnswersToTheSessionThatCommented holds the reply address and
+// the session a confirmation is tracked for to one session.
+func TestCommentNoticeAnswersToTheSessionThatCommented(t *testing.T) {
+	t.Run("an author name that is the holder's", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, heldTicketState("t-name"))
+		if code, stderr := env.bdAs(t, "sess-reviewer", "worker", "comments", "add", "t-name", "wait for the ruling"); code != 0 {
+			t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+		}
+		msgs := env.messageBeads(t)
+		if len(msgs) != 1 {
+			t.Fatalf("notices = %d, want 1", len(msgs))
+		}
+		m := msgs[0]
+		if m.From != "reviewer" || m.Metadata["mail.from_session_id"] != "sess-reviewer" || m.Metadata["mail.sender_session"] != "sess-reviewer" {
+			t.Errorf("a reply goes to %q (session %q) and the confirmation to %q; want the session that commented for all",
+				m.From, m.Metadata["mail.from_session_id"], m.Metadata["mail.sender_session"])
+		}
+		if want := "COMMENT on t-name (1 of 1) by worker: wait for the ruling"; m.Title != want {
+			t.Errorf("subject = %q, want %q", m.Title, want)
+		}
+	})
+	t.Run("a person whose name is the holder's", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, true, heldTicketState("t-person"))
+		if code, stderr := env.bdAs(t, "", "worker", "comments", "add", "t-person", "from a terminal"); code != 0 {
+			t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+		}
+		msgs := env.messageBeads(t)
+		if len(msgs) != 1 || msgs[0].From != "human" || msgs[0].Metadata["mail.sender_session"] != "" {
+			t.Fatalf("notices = %+v, want one from human with no sender session", msgs)
+		}
+		if want := "COMMENT on t-person (1 of 1) by worker: from a terminal"; msgs[0].Title != want {
+			t.Errorf("subject = %q, want %q", msgs[0].Title, want)
+		}
+	})
+}
+
+// TestCommentHolderIsTheTicketsCurrentOne claims without gc's hook, and leaves a
+// session behind that still names the ticket as its last claim.
+func TestCommentHolderIsTheTicketsCurrentOne(t *testing.T) {
+	t.Run("a claim by gc bd update --claim", func(t *testing.T) {
+		state := heldTicketState("t-plain")
+		state.Beads["sess-worker"] = makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "")
+		state.Beads["t-plain"] = makeFakeWorkRecord("t-plain", "open", "", "")
+		env := setupCommentNoticeCity(t, true, state)
+		if code, stderr := env.bdAs(t, "sess-worker", "worker", "update", "t-plain", "--claim"); code != 0 {
+			t.Fatalf("claim exit = %d; stderr=%q", code, stderr)
+		}
+		if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-plain", "one more thing"); code != 0 {
+			t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+		}
+		if msgs := env.messageBeads(t); len(msgs) != 1 || msgs[0].Assignee != "worker" {
+			t.Errorf("notices = %+v, want one to worker", msgs)
+		}
+		if code, stderr := env.bdAs(t, "sess-worker", "worker", "close", "t-plain"); code == 0 || !strings.Contains(stderr, "one more thing") {
+			t.Errorf("the holder's first close = %d, want a refusal that prints the comment; stderr=%q", code, stderr)
+		}
+	})
+	t.Run("a ticket another session has taken over", func(t *testing.T) {
+		state := heldTicketState("t-moved")
+		// The former holder's row still names t-moved. The new holder claimed
+		// it without gc's hook, so its own row names nothing.
+		state.Beads["sess-worker"] = makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "")
+		state.Beads["sess-a-former"] = makeFakeSessionRecord("sess-a-former", "former", "worker", "active", "t-moved")
+		moved := makeFakeWorkRecord("t-moved", "in_progress", "worker", "sess-a-former")
+		state.Beads["t-moved"] = moved
+		env := setupCommentNoticeCity(t, true, state)
+		if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-moved", "for whoever holds it now"); code != 0 {
+			t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+		}
+		msgs := env.messageBeads(t)
+		if len(msgs) != 1 || msgs[0].Metadata["mail.reader_session"] != "sess-worker" {
+			t.Errorf("notices = %+v, want one to the session that holds the ticket now", msgs)
+		}
+		if code, stderr := env.bdAs(t, "sess-worker", "worker", "close", "t-moved"); code == 0 {
+			t.Errorf("the holder's first close passed past an unseen comment; stderr=%q", stderr)
+		}
+		if code, stderr := env.bdAs(t, "sess-a-former", "former", "close", "t-moved"); code != 0 {
+			t.Errorf("the former holder's close = %d, want it to pass like any other session's; stderr=%q", code, stderr)
+		}
+	})
+}
+
+func TestCommentNoticePendingKeyIsOneBdAccepts(t *testing.T) {
+	if got, want := pendingCommentNoticeKey("0198-ab.c/d"), beadmeta.CommentNoticePendingMetadataPrefix+"0198_ab_c_d"; got != want {
+		t.Errorf("key = %q, want %q", got, want)
+	}
+}

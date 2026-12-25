@@ -33,6 +33,8 @@ Before either formatting or lint, check the cached linter for the toolchain Make
 )
 ```
 
+The pre-commit hook runs these checks on each staged change. A branch with several commits can use light commits (`GC_PRECOMMIT=light`) and then run every hook check once over the committed change with `make check-range`, giving the full sha of the base commit as BASE (31 minutes for a 20-file change on a busy Mac, less with a warm cache). It leaves repairs unstaged and stops. Copy its last line, with the result, commit and tree, into the READY. A light commit alone passes nothing, and a commit made after the run needs a new run.
+
 Check formatting (3 minutes), then lint (9 minutes). Formatting prints the diff. Lint populates analysis caches.
 
 ```sh
@@ -158,6 +160,7 @@ The fenced Make targets above are the commands of record. An agent on a machine 
 | NEVER | `test-integration-review-formulas`, `test-integration-review-formulas-cover`, `test-integration-review-formulas-basic`, `test-integration-review-formulas-basic-cover`, `test-integration-review-formulas-retries`, `test-integration-review-formulas-retries-cover`, `test-integration-review-formulas-recovery`, `test-integration-review-formulas-recovery-cover` | Drive process-backed workflow fixtures. |
 | NEVER | `test-integration-rest`, `test-integration-rest-cover`, `test-integration-rest-smoke`, `test-integration-rest-smoke-cover`, `test-integration-rest-full`, `test-integration-rest-full-cover` | Run remaining process-backed integration shards. |
 | Harmless | `check`, `test`, `test-mac`, `test-fsys-darwin-compile` | Duplicate unit gates or cross-compile a fixture. The serial suite exceeded its package deadline in measurement. |
+| Harmless | `check-range` | Runs every pre-commit check over a committed range. May leave formatting and generated files changed, unstaged. |
 | Harmless | `lint-full`, `lint-new`, `lint-changed`, `lint-affected`, `fmt-check-changed` | Alternate scopes of the formatting and lint checks, with the same linter prerequisite. |
 | Harmless | `check-release-dist-ignore`, `check-routed-test-rows`, `check-split-topology-rows`, `check-inventories`, `check-residency-boundary` | Check repository inventories and boundaries. |
 | Harmless | `test-ci-policy`, `check-gomod-replace`, `check-native-dependency-surface`, `check-eventexport-isolation`, `check-core-boundary`, `check-private-values`, `test-native-doltlite-beads` | Additional CI policy, dependency, native-store and private-value checks. |
