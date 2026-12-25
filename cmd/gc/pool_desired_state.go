@@ -1008,8 +1008,7 @@ func poolSessionWithinPendingCreateLease(info sessionpkg.Info, cfg *config.City,
 	}
 	// Waiting for a turn is no demand of its own, or a queued create would keep
 	// itself wanted for good.
-	info.StartQueuedAt = ""
-	return !pendingCreateLeaseExpiredForRollbackInfo(info, &clock.Fake{Time: decisionTime}, startupTimeout)
+	return !pendingCreateLeaseExpiredForRollbackInfo(judgedByAge(info), &clock.Fake{Time: decisionTime}, startupTimeout)
 }
 
 // poolSessionConsumesNewDemandInfo reports whether a pool session already

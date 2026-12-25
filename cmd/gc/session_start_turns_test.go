@@ -42,14 +42,29 @@ func newStartQueueEnv(t *testing.T) *startQueueEnv {
 // create makes a pending create the way the controller does for pool demand.
 func (e *startQueueEnv) create() sessionpkg.Info {
 	e.t.Helper()
+	return e.createFor("worker")
+}
+
+func (e *startQueueEnv) createFor(template string) sessionpkg.Info {
+	e.t.Helper()
 	e.created++
-	identity := poolSessionCreateIdentity{AgentName: fmt.Sprintf("worker-%d", e.created), Slot: e.created}
-	info, err := createPoolSessionBead(sessionFrontDoor(e.store), "worker", e.clk.Now(), identity)
+	name := fmt.Sprintf("%s-%d", template, e.created)
+	identity := poolSessionCreateIdentity{AgentName: name, Alias: name, Slot: e.created}
+	info, err := createPoolSessionBead(sessionFrontDoor(e.store), template, e.clk.Now(), identity)
 	if err != nil {
 		e.t.Fatalf("creating pool session: %v", err)
 	}
-	e.addDesired(info.SessionNameMetadata, "worker", false)
+	e.addDesired(info.SessionNameMetadata, template, false)
 	return info
+}
+
+// dependOn makes worker depend on the given agents and adds them to the city.
+func (e *startQueueEnv) dependOn(deps ...config.Agent) {
+	for _, dep := range deps {
+		dep.StartCommand = "true"
+		e.cfg.Agents[0].DependsOn = append(e.cfg.Agents[0].DependsOn, dep.Name)
+		e.cfg.Agents = append(e.cfg.Agents, dep)
+	}
 }
 
 // pass runs the stale check and one reconciler pass, each a long pass after the
@@ -69,10 +84,18 @@ func (e *startQueueEnv) reconcileOpen(sp runtime.Provider) {
 	}
 	reconcileSessionBeads(
 		context.Background(), rows, e.desiredState, configuredSessionNames(e.cfg, "", e.store), e.cfg, sp,
-		e.store, nil, nil, nil, e.dt, map[string]int{"worker": len(e.desiredState)}, false, nil, "",
+		e.store, nil, nil, nil, e.dt, e.poolDesired(), false, nil, "",
 		nil, e.clk, e.rec, 0, 0, &e.stdout, &e.stderr,
 		e.startOptions...,
 	)
+}
+
+func (e *startQueueEnv) poolDesired() map[string]int {
+	wanted := make(map[string]int)
+	for _, tp := range e.desiredState {
+		wanted[tp.TemplateName]++
+	}
+	return wanted
 }
 
 func (e *startQueueEnv) running(infos []sessionpkg.Info) int {
@@ -181,6 +204,27 @@ func TestPassedOverCreateIsStillCleanedUp(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"dependency suspended", 2, func(env *startQueueEnv, _ sessionpkg.Info) {
+			env.dependOn(config.Agent{Name: "store", Suspended: true})
+		}},
+		{"dependency quarantined", 2, func(env *startQueueEnv, _ sessionpkg.Info) {
+			env.dependOn(config.Agent{Name: "store"})
+			until := env.clk.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+			if err := env.store.SetMetadata(env.createFor("store").ID, "quarantined_until", until); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"dependency's own dependency suspended", 2, func(env *startQueueEnv, _ sessionpkg.Info) {
+			env.dependOn(config.Agent{Name: "store", DependsOn: []string{"disk"}})
+			env.cfg.Agents = append(env.cfg.Agents, config.Agent{Name: "disk", StartCommand: "true", Suspended: true})
+			env.createFor("store")
+		}},
+		// The pass spends its one start on the first dependency and does not get
+		// as far as the create itself.
+		{"one dependency starts, another is suspended", 2, func(env *startQueueEnv, _ sessionpkg.Info) {
+			env.dependOn(config.Agent{Name: "store"}, config.Agent{Name: "archive", Suspended: true})
+			env.createFor("store")
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newStartQueueEnv(t)
@@ -192,6 +236,200 @@ func TestPassedOverCreateIsStillCleanedUp(t *testing.T) {
 			if b := env.bead(info.ID); b.Status != "closed" {
 				t.Fatalf("create still open after %d long passes: state=%q\nstderr: %s", tc.passes, b.Metadata["state"], env.stderr.String())
 			}
+			if err := sessionpkg.EnsureAliasAvailable(env.store, info.Alias, ""); err != nil {
+				t.Fatalf("the create is closed and still holds its alias: %v", err)
+			}
+		})
+	}
+}
+
+// TestCreateKeepsItsPlaceWhileItsDependencyComesUp: a session cannot start before
+// what it depends on. While that is on its way, waiting for it is waiting for a
+// turn, however long the passes.
+func TestCreateKeepsItsPlaceWhileItsDependencyComesUp(t *testing.T) {
+	t.Run("one start per pass", func(t *testing.T) {
+		env := newStartQueueEnv(t)
+		env.dependOn(config.Agent{Name: "store", DependsOn: []string{"disk"}})
+		env.cfg.Agents = append(env.cfg.Agents, config.Agent{Name: "disk", StartCommand: "true"})
+		started := []sessionpkg.Info{env.create(), env.createFor("store"), env.createFor("disk")}
+		for pass := 1; pass <= len(started); pass++ {
+			env.pass()
+			if got := env.running(started); got != pass {
+				t.Fatalf("after pass %d: %d sessions run, want %d\nstderr: %s", pass, got, pass, env.stderr.String())
+			}
+		}
+		if b := env.bead(started[0].ID); b.Status == "closed" {
+			t.Fatalf("the waiting create was closed as %q", b.Metadata["close_reason"])
+		}
+	})
+	t.Run("its start is under way", func(t *testing.T) {
+		env := newStartQueueEnv(t)
+		env.dependOn(config.Agent{Name: "store"})
+		info, dep := env.create(), env.createFor("store")
+		env.clk.Advance(longPass)
+		if err := env.store.SetMetadataBatch(dep.ID, map[string]string{
+			"state": "creating", "start_queued_at": "", "last_woke_at": env.clk.Now().UTC().Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.reconcileOpen(env.sp)
+		if err := env.sp.Start(context.Background(), dep.SessionNameMetadata, runtime.Config{Command: "true"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.store.SetMetadataBatch(dep.ID, map[string]string{
+			"state": "active", "pending_create_claim": "", "pending_create_started_at": "",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.pass()
+		if !env.sp.IsRunning(info.SessionNameMetadata) {
+			t.Fatalf("session was not started: status=%q\nstderr: %s", env.bead(info.ID).Status, env.stderr.String())
+		}
+	})
+	t.Run("it is a named session the pass brings back itself", func(t *testing.T) {
+		env := newStartQueueEnv(t)
+		env.dependOn(config.Agent{Name: "store"})
+		env.cfg.NamedSessions = []config.NamedSession{{Template: "store", Mode: "always"}}
+		spec, ok := findNamedSessionSpec(env.cfg, "", "store")
+		if !ok {
+			t.Fatal("precondition: no spec for the named session")
+		}
+		info, dep := env.create(), env.createSessionBead(spec.SessionName, "store")
+		if err := env.store.SetMetadataBatch(dep.ID, map[string]string{
+			namedSessionMetadataKey: "true", namedSessionIdentityMetadata: "store", namedSessionModeMetadata: "always",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.pass()
+		if !env.sp.IsRunning(spec.SessionName) {
+			t.Fatalf("precondition: the pass did not start the named session\nstderr: %s", env.stderr.String())
+		}
+		env.pass()
+		if !env.sp.IsRunning(info.SessionNameMetadata) {
+			t.Fatalf("session was not started: status=%q\nstderr: %s", env.bead(info.ID).Status, env.stderr.String())
+		}
+	})
+	t.Run("its runtime cannot be observed for one pass", func(t *testing.T) {
+		env := newStartQueueEnv(t)
+		env.dependOn(config.Agent{Name: "store"})
+		info, dep := env.create(), env.createFor("store")
+		env.clk.Advance(longPass)
+		env.reconcileOpen(&oneUnobservableProvider{Fake: env.sp, name: dep.SessionNameMetadata})
+		env.pass()
+		env.pass()
+		if !env.sp.IsRunning(info.SessionNameMetadata) {
+			t.Fatalf("session was not started: status=%q\nstderr: %s", env.bead(info.ID).Status, env.stderr.String())
+		}
+	})
+}
+
+// TestCreateKeepsItsPlaceWhileItsDependencyIsMadeAnew: the pass gives the
+// dependency's own create up. The next one makes another.
+func TestCreateKeepsItsPlaceWhileItsDependencyIsMadeAnew(t *testing.T) {
+	env := newStartQueueEnv(t)
+	env.dependOn(config.Agent{Name: "store"})
+	info, dep := env.create(), env.createFor("store")
+	if err := env.store.SetMetadata(dep.ID, "start_queued_at", ""); err != nil {
+		t.Fatal(err)
+	}
+	env.pass()
+	if b := env.bead(dep.ID); b.Status != "closed" {
+		t.Fatalf("precondition: the old create of the dependency is still open: %v", b.Metadata)
+	}
+	delete(env.desiredState, dep.SessionNameMetadata)
+	env.createFor("store")
+	env.pass()
+	env.pass()
+	if !env.sp.IsRunning(info.SessionNameMetadata) {
+		t.Fatalf("session was not started: status=%q\nstderr: %s", env.bead(info.ID).Status, env.stderr.String())
+	}
+}
+
+// oneUnobservableProvider cannot say whether one of its sessions runs.
+type oneUnobservableProvider struct {
+	*runtime.Fake
+	name string
+}
+
+func (p *oneUnobservableProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	if name == p.name {
+		return runtime.Liveness{}, runtime.ErrRuntimeUnavailable
+	}
+	return runtime.ObserveLivenessWithError(p.Fake, name, processNames)
+}
+
+// TestCreateDoesNotWaitForeverForAFailingDependency: the dependency is started
+// again in every pass and never comes up. The create gives its alias and its
+// pool slot back in the end.
+func TestCreateDoesNotWaitForeverForAFailingDependency(t *testing.T) {
+	env := newStartQueueEnv(t)
+	env.dependOn(config.Agent{Name: "store"})
+	info := env.create()
+	for waited := time.Duration(0); waited < 24*time.Hour; waited += longPass {
+		dep := env.createFor("store")
+		env.sp.StartErrors[dep.SessionNameMetadata] = errors.New("provider start failure")
+		env.pass()
+		delete(env.desiredState, dep.SessionNameMetadata)
+		if env.bead(info.ID).Status == "closed" {
+			if waited < time.Hour {
+				t.Fatalf("the create was given up after %s, while its dependency was being started", waited+longPass)
+			}
+			return
+		}
+	}
+	t.Fatalf("the create still waits after a day\nstderr: %s", env.stderr.String())
+}
+
+// TestQueuedCreateIsJudgedByItsAgeOutsideThePasses: only a pass ends the wait of
+// a queued create, and none may come: the controller is stopped, or cannot start
+// it. So the commands an operator reaches for go by its age.
+func TestQueuedCreateIsJudgedByItsAgeOutsideThePasses(t *testing.T) {
+	const old, young = 15 * time.Minute, 2 * time.Minute
+	setup := func(t *testing.T, age time.Duration) (*startQueueEnv, sessionpkg.Info) {
+		env := newStartQueueEnv(t)
+		env.clk.Time = time.Now().Add(-age) // the wake command reads the real clock
+		info := env.create()
+		if b := env.bead(info.ID); b.Metadata["start_queued_at"] == "" {
+			t.Fatalf("precondition: a new create is not queued: %v", b.Metadata)
+		}
+		env.clk.Advance(age)
+		return env, info
+	}
+	wake := func(env *startQueueEnv, id string, cfg *config.City) int {
+		return doSessionWake(id, io.Discard, &env.stderr, false, sessionWakeDeps{store: env.store, cfg: cfg, now: time.Now})
+	}
+	for age, stuck := range map[time.Duration]bool{old: true, young: false} {
+		t.Run(age.String(), func(t *testing.T) {
+			t.Run("wake", func(t *testing.T) {
+				env, info := setup(t, age)
+				code := wake(env, info.ID, env.cfg)
+				if got := code != 0; got != stuck {
+					t.Fatalf("exit %d, want a refusal: %t\nstderr: %s", code, stuck, env.stderr.String())
+				}
+				if want := `has been in state "start-pending" since`; strings.Contains(env.stderr.String(), want) != stuck {
+					t.Fatalf("stderr = %q, want %q in it: %t", env.stderr.String(), want, stuck)
+				}
+			})
+			t.Run("wake without a runnable template", func(t *testing.T) {
+				env, info := setup(t, age)
+				if code := wake(env, info.ID, &config.City{Agents: []config.Agent{{Name: "other"}}}); code != 0 {
+					t.Fatalf("exit %d\nstderr: %s", code, env.stderr.String())
+				}
+				b := env.bead(info.ID)
+				if healed := b.Metadata["state"] == "asleep" && b.Metadata["pending_create_claim"] == ""; healed != stuck {
+					t.Fatalf("state=%q claim=%q, want it healed: %t", b.Metadata["state"], b.Metadata["pending_create_claim"], stuck)
+				}
+			})
+			t.Run("reset", func(t *testing.T) {
+				env, info := setup(t, age)
+				rolledBack, err := rescuePendingCreateForReset(env.store, env.sp, time.Minute, info.ID, env.clk, &env.stderr)
+				if err != nil || rolledBack != stuck {
+					t.Fatalf("rescue = (%t, %v), want (%t, nil)\nstderr: %s", rolledBack, err, stuck, env.stderr.String())
+				}
+				if held := sessionpkg.EnsureAliasAvailable(env.store, info.Alias, "") != nil; held == stuck {
+					t.Fatalf("alias %q held = %t, want %t", info.Alias, held, !stuck)
+				}
+			})
 		})
 	}
 }

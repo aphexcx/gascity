@@ -3736,6 +3736,9 @@ func executePlannedStartsTraced(
 	if !ok {
 		fmt.Fprintln(stderr, "session reconciler: dependency graph fallback to serial start order") //nolint:errcheck
 	}
+	startOpts.turns.passOverBlocked(candidates, cfg, clk, func(template string) bool {
+		return dependencyTemplateAlive(template, cfg, desiredState, sp, cityName, store, clk)
+	})
 	maxWave := -1
 	for _, wave := range waveByCandidate {
 		if wave > maxWave {

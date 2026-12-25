@@ -105,7 +105,7 @@ const ResetCommittedAtKey = "reset_committed_at"
 // passed it over for a reason other than its turn. While it is set the age of
 // the create says nothing about whether the create died: a pass over a large
 // city can take longer than any start lease. It means nothing without the
-// claim.
+// claim, and nothing to a reader outside the passes: it stays when none comes.
 const StartQueuedAtKey = "start_queued_at"
 
 // MetadataPatch is an atomic set of metadata key updates for one lifecycle

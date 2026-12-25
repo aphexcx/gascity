@@ -1909,6 +1909,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// transient spec-enumeration collapse.
 		if desired {
 			dt.clearSuspendDeferral(id)
+			turns.want(id, tp.TemplateName)
 		}
 
 		// A `gc session kill` is mid-teardown: it recorded the asleep intent
@@ -2305,6 +2306,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				default:
 					tp = preservedTP
 					desired = true
+					turns.want(id, tp.TemplateName)
 				}
 				if trace != nil {
 					outcome := TraceOutcomeResolutionFailed
@@ -4217,6 +4219,13 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			continue
 		}
 		turns.record(target.info.ID, startTurnPassedOver) // until it becomes a start candidate below
+		// Whatever the row shows by now, for example after a reset during the
+		// start: a session is not started while another start of it runs.
+		startInFlight := pendingCreateStartInFlightInfo(info, clk, startupTimeout) ||
+			reconcileOpts.asyncTracker.startActiveSince(target.info.ID, reconcileOpts.rowsReadAt)
+		if startInFlight {
+			turns.record(target.info.ID, startTurnTaken)
+		}
 		decision, hasDec := awakeDecisions[name]
 		shouldWake := hasDec && decision.ShouldWake
 
@@ -4314,10 +4323,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue // startup-health crash-loop protection (pending-create failures)
 				}
 			}
-			// Whatever the row shows by now, for example after a reset during
-			// the start: a session is not started while another start of it runs.
-			if pendingCreateStartInFlightInfo(info, clk, startupTimeout) ||
-				reconcileOpts.asyncTracker.startActiveSince(target.info.ID, reconcileOpts.rowsReadAt) {
+			if startInFlight {
 				if trace != nil {
 					trace.RecordDecision(TraceSiteReconcilerWakeDecision, TraceReasonWake, TraceOutcomeStartInFlight, target.tp.TemplateName, name, traceRecordPayload{
 						"pending_create_claim": strings.TrimSpace(info.PendingCreateClaimMetadata),
