@@ -122,12 +122,14 @@ func resolveRuntimeCheckTarget(arg string, stderr io.Writer) (target, note, prom
 	if strings.Contains(arg, "/") {
 		// Best-effort lock loading leaves historical recovery available on errors.
 		if cityPath, err := resolveCity(); err == nil && config.IsRepoCachePath(arg) {
+			_ = EnsureBuiltinRuntimeAssets(cityPath, io.Discard)
 			_, _ = loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
 		}
 		return arg, "", ""
 	}
 	if _, err := os.Stat(arg); err == nil {
 		if cityPath, err := resolveCity(); err == nil && runtimeCheckPathIsCached(arg) {
+			_ = EnsureBuiltinRuntimeAssets(cityPath, io.Discard)
 			_, _ = loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
 		}
 		return arg, "", ""

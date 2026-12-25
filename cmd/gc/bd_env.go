@@ -1052,7 +1052,7 @@ func citySelectsHostedBeadsCredentialProvider(cityPath string) (bool, error) {
 	}
 	selected := configSelectsHostedBeadsCredentialProvider(cfg)
 	entry := &hostedCredentialProbeEntry{selected: selected}
-	cacheable := true
+	cacheable := !invocationConfigOpen()
 	for _, source := range prov.Sources {
 		stat, ok := statHostedCredentialProbeSource(source)
 		if !ok {
