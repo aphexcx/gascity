@@ -85,6 +85,7 @@ class Rules(unittest.TestCase):
             ("a.sh", 'git -C "$repo" clean -q -fd -- "$db"', gate.REMOVES),
             ("a.sh", 'git -C "$repo" checkout -q HEAD -- "$db"', gate.REMOVES),
             ("a.sh", 'git restore --staged --worktree "$db"', gate.REMOVES),
+            ("a.sh", '"$GIT" restore --worktree "$db"', gate.REMOVES),
             ("a.sh", 'git worktree prune', gate.REMOVES),
             ("a.sh", "git stash clear", gate.REMOVES),
             ("a.go", 'g.run("branch", "-d", branch)', gate.REMOVES),
@@ -205,6 +206,114 @@ class Rules(unittest.TestCase):
             with self.subTest(line):
                 self.assertIn(gate.WIDENS, [hit.rule for hit in added("a.go", line)])
 
+    def assert_lines(self, rule, *cases):
+        for path, line in cases:
+            with self.subTest(line):
+                self.assertIn(rule, [hit.rule for hit in added(path, line)])
+
+    def test_a_command_named_by_its_path(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.sh", '/bin/rm -rf -- "$old"'),
+            ("a.go", 'exec.Command("/bin/rm", "-rf", dir)'),
+        )
+        self.assert_lines(
+            gate.CLEARS,
+            ("a.sh", '/bin/mv -f -- "$new" "$current"'),
+            ("a.go", 'exec.Command("/bin/mv", "-f", next, current)'),
+            ("a.sh", '/bin/cp -f -- "$new" "$current"'),
+            ("a.go", 'exec.Command("/bin/cp", next, current)'),
+        )
+
+    def test_rm_of_node(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.mjs", "await fs.rm(dir, { recursive: true, force: true });"),
+            ("a.mjs", "await rm(dir, { recursive: true });"),
+        )
+
+    def test_a_field_cleared_through_a_pointer_to_an_empty_string(self):
+        self.assert_lines(
+            gate.CLEARS,
+            ("a.go", "err := store.Update(id, beads.UpdateOpts{Assignee: &none})"),
+            ("a.go", "err := store.Update(id, beads.UpdateOpts{Assignee: &blank})"),
+            ("a.go", "err := store.Update(id, beads.UpdateOpts{Assignee: new(string)})"),
+        )
+
+    def test_a_restore_of_a_path(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.sh", 'git restore "$db"'),
+            ("a.go", 'g.run("restore", path)'),
+            ("a.go", 'gitOutput(ctx, root, "restore", path)'),
+        )
+
+    def test_a_checkout_of_a_path_without_the_dashes(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.sh", 'git -C "$repo" checkout -q HEAD "$db"'),
+            ("a.sh", 'git checkout -q "${ref}" -q "$db"'),
+            ("a.sh", "git checkout HEAD state/db.json"),
+            ("a.sh", "git checkout HEAD README"),
+            ("a.sh", 'git checkout stash@{0} "$db"'),
+            ("a.go", 'g.run("checkout", "HEAD", path)'),
+            ("a.go", 'runPackReleaseGitCommand(repoDir, "checkout", "--quiet", ref, "db.json")'),
+            ("a.go", 'args := []string{"-C", dir, "checkout", "HEAD", path}'),
+        )
+
+    def test_a_branch_deleted_in_sql(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.sql", "CALL DOLT_BRANCH('-D', 'old')"),
+            ("a.go", """db.ExecContext(ctx, "CALL DOLT_BRANCH('-d', ?)", name)"""),
+        )
+
+    def test_a_push_of_nothing_onto_a_branch(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.sh", "git push origin :old"),
+            ("a.sh", 'git push origin ":$old"'),
+            ("a.sh", 'git push origin :"$old"'),
+            ("a.go", 'g.run("push", "origin", ":"+branch)'),
+        )
+
+    def test_a_call_named_for_a_cleanup_a_reset_or_a_rollback(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.go", "err := cleanupStaleWorktrees(cityPath)"),
+            ("a.go", "err := rig.CleanUp(ctx)"),
+            ("a.go", "err := resetStore(ctx, db)"),
+            ("a.go", "err := store.Reset(ctx)"),
+            ("a.go", "err := rollbackMigration(ctx, db)"),
+            ("a.go", "err := store.RollBack(ctx)"),
+        )
+
+    def test_a_remove_in_a_make_recipe(self):
+        self.assert_lines(gate.REMOVES, ("Makefile", "\t@rm -f coverage.cmdgc.*.txt"))
+
+    def test_a_checkout_that_moves_a_branch(self):
+        self.assert_lines(
+            gate.CLEARS,
+            ("a.yaml", 'git checkout -B "$BASE" "origin/$BASE";'),
+            ("a.sh", "git checkout -q -B feature refs/remotes/origin/feature"),
+        )
+
+    def test_a_ref_written_over(self):
+        self.assert_lines(
+            gate.CLEARS,
+            ("a.yaml", 'git update-ref "refs/heads/$BRANCH" FETCH_HEAD;'),
+            ("a.py", 'git("update-ref", branch, tip, newest[0])'),
+        )
+
+    def test_a_tag_moved_by_force(self):
+        self.assert_lines(
+            gate.CLEARS,
+            ("a.yaml", 'git tag -f edge "${GITHUB_SHA}"'),
+            ("a.sh", "git tag --force edge"),
+            ("a.sh", 'git tag -af "$name" -m "$name"'),
+            ("a.sh", 'git tag -fa "$name" -m "$name"'),
+        )
+
     def test_lines_that_delete_nothing(self):
         for path, line in (
             ("a.go", "// the reaper calls os.RemoveAll(dir) later"),
@@ -222,6 +331,33 @@ class Rules(unittest.TestCase):
             ("a.go", "if hookClaimSubreaperPID(pid) != 0 {"),
             ("a.sh", 'printf "%s" "$row" >> "$log" 2>/dev/null'),
             ("a.go", 'title := strings.TrimPrefix(line, "Title: ")'),
+            ("a.sh", 'git checkout -q "$branch" 2>/dev/null || exit 1'),
+            ("a.sh", 'if git -C "$repo" checkout "$branch"; then /bin/true; fi'),
+            ("a.sh", 'git checkout -q "$branch"; "$repo/build"'),
+            ("a.sh", 'git checkout -q -b "$branch" "$base"'),
+            ("a.go", 'return fmt.Errorf("cannot restore session %q", id)'),
+            ("a.sh", "git checkout main || exit 1"),
+            ("a.sh", "git checkout main && make"),
+            ("a.sh", "git checkout main # back again"),
+            ("a.sh", 'git checkout "$base" -b "$branch"'),
+            ("a.go", 'run("git checkout main")'),
+            ("a.yaml", 'steps: [{run: "git checkout main"}]'),
+            ("a.toml", 'steps = ["git checkout main"]'),
+            ("a.go", 'runGit(dir, "checkout", ref) //nolint:errcheck // best effort'),
+            ("a.go", 'steps := [][]string{{"checkout", ref}, {"pull"}}'),
+            ("a.go", '_, err := runGit(dir, "checkout", "--quiet", commit)'),
+            ("a.go", 'if _, err := runGit(dir, "checkout", "origin/"+ref); err != nil {'),
+            ("a.go", 'args := [][]string{{"git", "checkout", branch}, {"git", "status"}}'),
+            ("a.go", 'if _, err := g.run("checkout", "--detach", ref); err != nil {'),
+            ("a.go", 'g.run("checkout", "-b", name, base)'),
+            ("a.go", 'return fmt.Errorf("checkout of %s failed: %w", ref, err)'),
+            ("a.go", 'return fmt.Errorf("git checkout %s: %w", ref, err)'),
+            ("a.sh", 'git push origin "HEAD:refs/heads/$branch"'),
+            ("a.ts", "rows.push(done ? 'yes' : 'no')"),
+            ("a.sql", "CALL DOLT_BRANCH('feature-d', 'main')"),
+            ("a.py", 'if args[0] == "update-ref":'),
+            ("a.sh", 'git tag -a "$name" -m "Release $name" "$commit"'),
+            ("a.sh", 'docker build --tag "$image" -f Dockerfile .'),
         ):
             with self.subTest(line):
                 self.assertEqual(added(path, line), [])
@@ -378,6 +514,10 @@ class Command(unittest.TestCase):
     def test_a_deleting_line_is_refused_with_its_place_and_its_rule(self):
         self.commit(text="package main\n\nfunc f() { os.RemoveAll(dir) }\n")
         self.assert_refused(self.run_it(), "new.go:3", "os.RemoveAll(dir)", gate.REMOVES)
+
+    def test_a_refusal_says_that_the_check_is_a_floor_not_a_proof(self):
+        self.commit(text="package main\n\nfunc f() { os.RemoveAll(dir) }\n")
+        self.assert_refused(self.run_it(), "a floor, not a proof")
 
     def test_a_deleting_path_is_refused_whatever_it_holds(self):
         self.commit(path="internal/packman/prune.go")

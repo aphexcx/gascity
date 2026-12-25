@@ -65,30 +65,40 @@ PATH_ROWS = (
 
 _VERB = (
     r"(?:[Dd]elete|[Rr]emove|[Pp]urge|[Pp]rune|[Ww]ipe|[Dd]rop|[Ee]rase|[Dd]estroy|[Rr]eap|[Ss]weep|[Uu]nlink|[Bb]urn|[Dd]iscard"
-    r"|[Uu]nregister)"
+    r"|[Uu]nregister|[Cc]lean[Uu]p|[Rr]eset|[Rr]oll[Bb]ack)"
 )
 # An added line that meets one of these is refused, and so is a change beside such a line.
 LINE_ROWS = (
     # Calls: os.RemoveAll(x), store.Delete(id), wispPurge(ctx). The slices and maps helpers work in memory.
     (rf"(?<!slices\.)(?<!maps\.)\b\w*{_VERB}(?:[A-Z_]\w*)?\(|\bos\.(?:Remove(?:All)?|remove|unlink|rmdir)\b", REMOVES),
-    (r"\b(?:rmtree|rmdir|rmSync)\(|\bRemove[A-Z]\w*:", REMOVES),
-    # Commands, typed in a shell or given word by word: git worktree remove, "reset", "--hard".
-    (r"(?:^|[\s;&|(`'\"])(?:rm|rmdir|unlink|shred)\s+[-\"'$/~*{\w.]|\s--?delete\b", REMOVES),
+    (r"\b(?:rmtree|rmdir|rm(?:Sync)?)\(|\bRemove[A-Z]\w*:", REMOVES),
+    # Commands, typed in a shell or given word by word: git worktree remove, "reset", "--hard", /bin/rm, and Make's @rm.
+    (r"(?:^|[\s;&|(`'\"/@])(?:rm|rmdir|unlink|shred)\s+[-\"'$/~*{\w.]|\s--?delete\b", REMOVES),
     (r"[\"'](?:delete|remove|rm|prune|purge|wipe|drop)[\"']", REMOVES),
     (r"\breset\b.*\s--hard\b|\bclean\s+-|\b(?:branch|tag)\s+(?:.*\s)?-[dD]\b|\bworktree\s+(?:remove|prune)\b", REMOVES),
     # A checkout by force or of a path writes files over; a checkout of a branch does not.
     (r"\bcheckout\s+(?:.*\s)?(?:--force|-f|--|\.)(?![\w./-])|\brestore\s+-|\bpush\b.*\s(?:--force|-f)\b|\bupdate-ref\s+-d\b", REMOVES),
+    # Without a dash: git restore "$db", git push origin :old, ":"+old, and a checkout with a second word, which is a path,
+    # as in git checkout -q HEAD "$db" (after -b it is a start). The last row reads the same in Go: g.run("checkout", ref, path).
+    (r"[Gg]it\b.*\srestore\s+\S|\bpush\b.*\s[\"']?:(?:[\"']?[\w$]|[\"']\s*\+)", REMOVES),
+    (r"[Gg]it\b.*\scheckout\s+(?:-(?!\w*[bB]\b)\S+\s+)*(?![-%])(?:[$@]\{[^}]*\}|(?![$@]\{)[^\s;)}])+\s+(?:-(?!\w*[bB]\b)\S+\s+)*(?!\d?[<>])[^-+\s;&|#)}\]]",
+     REMOVES),
+    (r"[\"'](?:restore[\"'],\s*\S|checkout[\"'],(?:\s*[\"']-(?!\w*[bB]\b)[^,]*,)*(?!\s*[\"']-)[^,)}]+,\s*[^)}\s])", REMOVES),
+    # A branch or a tag moved by force: git checkout -B main origin/main, git update-ref refs/heads/x FETCH_HEAD, git tag -f edge.
+    (r"\bcheckout\s+(?:.*\s)?-\w*B\b|\bupdate-ref\s+[\"'$\w]|(?:^|\s)tag\s+(?:.*\s)?(?:-[a-z]?f[a-z]?|--force)\b", CLEARS),
     (r"\breflog\s+expire\b|\bstash\s+(?:drop|clear)\b", REMOVES),
     (r"\b(?:bd|gc|kubectl|docker|helm)\b.*\s(?:delete|purge|prune|rm|uninstall)\b", REMOVES),
     (r"(?i:\bDELETE\b.*\bFROM\b|\bDOLT_(?:GC|RESET|CLEAN|PURGE\w*)\b|\bdolt\s+(?:gc|reset|clean)\b)|\bTRUNCATE\s+\w", REMOVES),
+    (r"(?i)\bDOLT_BRANCH\(.*\W-d\b", REMOVES),
     # Stored fields set to nothing: Metadata[key] = "", b.Assignee = "", {holdKey: ""}, stringPtr(""), --assignee "",
-    # and by the names this code gives an empty value: Assignee: &unassigned, ParentID = &empty.
+    # and by the names of an empty value: Assignee: &unassigned, ParentID = &empty, &none, &blank, new(string).
     (r"(?:\]|\.[A-Z]\w*)\s*=\s*\"\"|:\s*\"\"\s*[,}]|[Ss]et\w*\(.*,\s*\"\"\s*[,)]|[Pp]tr\w*\(\"\"\)|(?:\b[Cc]lear[A-Z]\w*|\.[Cc]lear)\(", CLEARS),
     (r"--unset-metadata|--[\w-]+[\"']?[=,\s]\s*(?:\"\"|'')|[=:,]\s*&?(?:empty|unassigned)\s*(?:[,)}]|$)", CLEARS),
+    (r"[=:,]\s*(?:&(?:none|blank)|new\(string\))\s*(?:[,)}]|$)", CLEARS),
     # Files written over: Go, Python and JavaScript calls, then the shell. Truncate with a time rounds a clock.
     (r"\b\w*[Ww]riteFile\w*\(|\bO_TRUNC\b|\bos\.Create\(|\.[Rr]ename\(|\.[Tt]runcate\((?!.*\btime\.)", CLEARS),
     (r"\bopen\([^)]*[\"']w|\.write_(?:text|bytes)\(|\bos\.replace\(|\bshutil\.move\(", CLEARS),
-    (r"(?:^|[\s;&|(])(?:mv|cp|tee|truncate)\s+[-\"'$/~{\w.]|\bsed\s+-i", CLEARS),
+    (r"(?:^|[\s;&|(/])(?:mv|cp|tee|truncate)\s+[-\"'$/~{\w.]|\bsed\s+-i", CLEARS),
     (r"(?:^|[^0-9&>=-])>\s*[\"']?\$|(?:^|\s)>\s*[\"']?(?:~|/(?!dev/))", CLEARS),
     (r"(?i)\bUPDATE\s+\S+\s+SET\b|\bDO\s+UPDATE\s+SET\b|\bON\s+DUPLICATE\s+KEY\s+UPDATE\b|\bREPLACE\s+INTO\b", CLEARS),
     (r"\bMethodDelete\b|[\"'`]DELETE(?:[\"'`]|\s+/)", WIDENS),
@@ -255,7 +265,9 @@ def refuse(reason, hits=()):
     if len(hits) > 10:
         print(f"  and {len(hits) - 10} more", file=sys.stderr)
     print("The way through: run the whole pre-push hook once on this commit, then push. A plain git push runs it here; "
-          "if it passed on another machine, name the record of that run with --hook-passed.", file=sys.stderr)
+          "if it passed on another machine, name the record of that run with --hook-passed.\n"
+          "This check is a floor, not a proof: the same delete in other words may pass it and still deletes.",
+          file=sys.stderr)
     return 1
 
 
