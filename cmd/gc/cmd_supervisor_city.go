@@ -589,7 +589,7 @@ func reloadSupervisorNoWait() error {
 }
 
 func retrySupervisorCityStartAfterControllerLock(cityPath string, stdout, stderr io.Writer, startErr error) (bool, error) {
-	if startErr == nil || !strings.Contains(startErr.Error(), "city failed to start: controller lock: controller already running") {
+	if startErr == nil || !strings.Contains(startErr.Error(), "city failed to start: "+controllerLockStartFailure) {
 		return false, startErr
 	}
 	if err := waitForSupervisorControllerStopHook(cityPath, supervisorCityStopTimeout(cityPath)); err != nil {
@@ -664,33 +664,76 @@ func keepRegisteredCity(entry supervisor.CityEntry, stderr io.Writer, commandNam
 		commandName, reason, entry.EffectiveName())
 }
 
+// controllerLockStartFailure heads the start failure the supervisor records
+// when another process holds the city's controller lock.
+const controllerLockStartFailure = "controller lock: controller already running"
+
+// supervisorRetriesStartFailure reports whether the supervisor retries a city
+// start that failed with errMsg on its own transient backoff
+// (initFailureBackoffDelay: 10s, doubling to a 5-minute ceiling), so that the
+// failure is not yet the outcome of its start of the city. It reads errMsg as
+// the supervisor does (classifyInitFailureMessage). These are outcomes:
+//   - a failure that waits on an out-of-band fix (structural, a pending
+//     migration, a store ahead of bd): the supervisor re-checks it, but a
+//     re-check cannot pass until someone acts;
+//   - a failure with no recorded error, which is the city directory gone;
+//   - the controller-lock failure: gc start and gc register retry that start
+//     themselves as soon as the holder lets go
+//     (retrySupervisorCityStartAfterControllerLock), sooner than the
+//     supervisor's backoff would.
+func supervisorRetriesStartFailure(errMsg string) bool {
+	return errMsg != "" &&
+		classifyInitFailureMessage(errMsg) == initFailureTransient &&
+		!strings.HasPrefix(errMsg, controllerLockStartFailure)
+}
+
+// waitForSupervisorCity polls the supervisor's city list until the city at
+// cityPath is running (wantRunning) or stopped, or timeout passes. A start
+// failure the supervisor retries on its own backoff
+// (supervisorRetriesStartFailure) is not the outcome of its start of the
+// city: the wait goes on through the retry, and reports the last such failure
+// only when timeout passes or the supervisor exits. Any other start failure
+// is the outcome and is reported at once.
 func waitForSupervisorCity(cityPath string, wantRunning bool, timeout time.Duration, stdout io.Writer) error {
 	deadline := time.Now().Add(timeout)
-	var lastStatus string
+	var lastProgress, retriedFailure string
 	for {
 		running, status, known := supervisorCityRunningHook(cityPath)
+		progress := ""
+		if status != "" {
+			progress = statusDisplayText(status)
+		}
 		switch {
 		case known && running == wantRunning:
 			return nil
 		case known && !wantRunning:
 			return fmt.Errorf("city is still running under supervisor")
 		case known && wantRunning && status == supervisorCityStatusInitFailed:
-			// If the supervisor reports an init failure, surface the
-			// error immediately instead of polling until timeout.
-			if errMsg := supervisorCityErrorHook(cityPath); errMsg != "" {
-				return fmt.Errorf("city failed to start: %s", errMsg)
+			errMsg := supervisorCityErrorHook(cityPath)
+			if !supervisorRetriesStartFailure(errMsg) {
+				if errMsg != "" {
+					return fmt.Errorf("city failed to start: %s", errMsg)
+				}
+				return fmt.Errorf("city failed to start under supervisor")
 			}
-			return fmt.Errorf("city failed to start under supervisor")
+			retriedFailure = errMsg
+			progress = "Start failed, the supervisor is retrying: " + errMsg
 		case !known && !wantRunning:
 			return nil
 		case !known && supervisorAliveHook() == 0:
+			if retriedFailure != "" {
+				return fmt.Errorf("supervisor stopped before city became ready; its last start failed: %s", retriedFailure)
+			}
 			return fmt.Errorf("supervisor stopped before city became ready")
 		}
-		if stdout != nil && status != "" && status != lastStatus {
-			fmt.Fprintf(stdout, "  %s\n", statusDisplayText(status)) //nolint:errcheck // best-effort stdout
-			lastStatus = status
+		if stdout != nil && progress != "" && progress != lastProgress {
+			fmt.Fprintf(stdout, "  %s\n", progress) //nolint:errcheck // best-effort stdout
+			lastProgress = progress
 		}
 		if time.Now().After(deadline) {
+			if wantRunning && retriedFailure != "" {
+				return fmt.Errorf("city failed to start: %s (the supervisor was still retrying when the %s wait ended)", retriedFailure, timeout)
+			}
 			if wantRunning {
 				return fmt.Errorf("city did not become ready under supervisor within %s (increase [daemon].start_ready_timeout or [session].startup_timeout for cities with many or slow-starting sessions)", timeout)
 			}

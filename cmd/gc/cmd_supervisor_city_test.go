@@ -2556,6 +2556,234 @@ func TestWaitForSupervisorCityPrintsStatusChanges(t *testing.T) {
 	}
 }
 
+// slowFirstStartFailure is the first start failure gf-k01d saw in a container
+// test under heavy host load: v1.5.2's per-store schema read
+// (storeAheadCheckFailure), whose bd proxy did not become ready in time. The
+// supervisor logged "init failure #1, next retry in 10s" for it and retried
+// the start by itself.
+const slowFirstStartFailure = "init: beads lifecycle: beads store schema unreadable under bd 1.3.1 (city: exit status 1: Error: failed to open uow provider: uow: get proxy endpoint: timeout waiting for proxy to become ready on its OS-assigned port); bd 1.3.1 opens a proxied store that a newer bd has migrated without refusing it, so gc does not start the city until it can read the schema"
+
+// supervisorCityAnswer is one answer of a stubbed supervisor about a city:
+// what its city list reports (supervisorCityRunningHook), the error it
+// records for the city (supervisorCityErrorHook), and whether it is still
+// alive (supervisorAliveHook).
+type supervisorCityAnswer struct {
+	running        bool
+	status         string
+	known          bool
+	err            string
+	supervisorGone bool
+}
+
+func initFailedAnswer(err string) supervisorCityAnswer {
+	return supervisorCityAnswer{status: "init_failed", known: true, err: err}
+}
+
+// scriptSupervisorCity stubs the supervisor so that its n-th city-list read
+// returns answers[n-1], the last answer repeating; the error and liveness
+// hooks answer for the most recent read. It returns the number of reads.
+func scriptSupervisorCity(t *testing.T, timeout time.Duration, answers ...supervisorCityAnswer) *int {
+	t.Helper()
+	reads := 0
+	current := func() supervisorCityAnswer {
+		return answers[min(max(reads-1, 0), len(answers)-1)]
+	}
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, _ io.Writer) int { return 0 },
+		func() int {
+			if current().supervisorGone {
+				return 0
+			}
+			return 4242
+		},
+		func(string) (bool, string, bool) {
+			reads++
+			a := current()
+			return a.running, a.status, a.known
+		},
+		timeout,
+		time.Millisecond,
+	)
+	supervisorCityErrorHook = func(string) string { return current().err }
+	return &reads
+}
+
+// gf-k01d: an init failure the supervisor retries on its own backoff is not
+// the outcome of its start of the city. waitForSupervisorCity waits for the
+// retry and reports the city running.
+func TestWaitForSupervisorCityWaitsOutAnInitFailureTheSupervisorRetries(t *testing.T) {
+	if got := classifyInitFailureMessage(slowFirstStartFailure); got != initFailureTransient {
+		t.Fatalf("class of the observed failure = %v, want transient: the supervisor retries it", got)
+	}
+	reads := scriptSupervisorCity(t, 5*time.Second,
+		initFailedAnswer(slowFirstStartFailure),
+		initFailedAnswer(slowFirstStartFailure),
+		supervisorCityAnswer{status: "starting_bead_store", known: true},
+		supervisorCityAnswer{running: true, known: true},
+	)
+
+	var stdout bytes.Buffer
+	if err := waitForSupervisorCity("/fake/city", true, 5*time.Second, &stdout); err != nil {
+		t.Fatalf("waitForSupervisorCity error = %v, want nil: the supervisor's retry brought the city up", err)
+	}
+	if *reads != 4 {
+		t.Fatalf("city-list reads = %d, want 4 (two failed, one starting, one running)", *reads)
+	}
+	out := stdout.String()
+	wantFailure := "Start failed, the supervisor is retrying: " + slowFirstStartFailure
+	if strings.Count(out, wantFailure) != 1 {
+		t.Errorf("stdout = %q, want the failure %q once", out, wantFailure)
+	}
+	if !strings.Contains(out, "Starting bead store...") {
+		t.Errorf("stdout = %q, want the retry's progress", out)
+	}
+}
+
+// gc register's own wait takes the supervisor's retry too: the command
+// succeeds and keeps no failure.
+func TestRegisterCityWithSupervisorWaitsOutAnInitFailureTheSupervisorRetries(t *testing.T) {
+	t.Setenv("GC_HOME", t.TempDir())
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scriptSupervisorCity(t, 5*time.Second,
+		// supervisorAlreadyManagesCity, before registration.
+		supervisorCityAnswer{},
+		initFailedAnswer(slowFirstStartFailure),
+		supervisorCityAnswer{status: "loading_config", known: true},
+		supervisorCityAnswer{running: true, known: true},
+	)
+
+	var stdout, stderr bytes.Buffer
+	if code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", true); code != 0 {
+		t.Fatalf("gc register code = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stderr.String(), "city failed to start") {
+		t.Fatalf("stderr = %q, want no start failure: the supervisor's retry succeeded", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Start failed, the supervisor is retrying: "+slowFirstStartFailure) {
+		t.Fatalf("stdout = %q, want the retried failure shown", stdout.String())
+	}
+}
+
+// When the bound passes while the supervisor is still retrying, the wait
+// reports the last failure it saw, not the first.
+func TestWaitForSupervisorCityReportsTheLastRetriedFailureWhenTheBoundPasses(t *testing.T) {
+	const firstFailure = "init: beads lifecycle: starting bead store: dial tcp 127.0.0.1:3307: connect: connection refused"
+	if got := classifyInitFailureMessage(firstFailure); got != initFailureTransient {
+		t.Fatalf("class of %q = %v, want transient", firstFailure, got)
+	}
+	const timeout = 250 * time.Millisecond
+	reads := scriptSupervisorCity(t, timeout,
+		initFailedAnswer(firstFailure),
+		supervisorCityAnswer{status: "starting_bead_store", known: true},
+		initFailedAnswer(slowFirstStartFailure),
+	)
+
+	err := waitForSupervisorCity("/fake/city", true, timeout, io.Discard)
+	want := "city failed to start: " + slowFirstStartFailure + " (the supervisor was still retrying when the 250ms wait ended)"
+	if err == nil || err.Error() != want {
+		t.Fatalf("waitForSupervisorCity error = %v, want %q", err, want)
+	}
+	if *reads < 3 {
+		t.Fatalf("city-list reads = %d, want the wait to go on past the first failure", *reads)
+	}
+}
+
+// A failure the supervisor does not retry on its backoff is still the start's
+// outcome and is reported at the first read, as before gf-k01d.
+func TestWaitForSupervisorCityReportsAnInitFailureTheSupervisorDoesNotRetryAtOnce(t *testing.T) {
+	for _, tt := range []struct {
+		name, err, want string
+	}{
+		{
+			name: "structural",
+			err:  "init: schema version mismatch: database is at v80, binary knows up to v74 (6 migrations ahead)",
+		},
+		{name: "migration pending", err: "init: beads lifecycle: init city beads: " + bd14ProxiedRead},
+		{name: "store ahead of bd", err: bd13AheadRefusal},
+		{
+			// gc start and gc register retry this one themselves, as soon as
+			// the holder lets go (retrySupervisorCityStartAfterControllerLock).
+			name: "controller lock",
+			err:  "controller lock: controller already running",
+		},
+		{name: "no recorded error", err: "", want: "city failed to start under supervisor"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reads := scriptSupervisorCity(t, 5*time.Second,
+				initFailedAnswer(tt.err),
+				supervisorCityAnswer{running: true, known: true},
+			)
+			want := tt.want
+			if want == "" {
+				want = "city failed to start: " + tt.err
+			}
+			err := waitForSupervisorCity("/fake/city", true, 5*time.Second, io.Discard)
+			if err == nil || err.Error() != want {
+				t.Fatalf("waitForSupervisorCity error = %v, want %q", err, want)
+			}
+			if *reads != 1 {
+				t.Fatalf("city-list reads = %d, want 1: reported at once", *reads)
+			}
+		})
+	}
+}
+
+// When a retry ends in a failure the supervisor does not retry on its
+// backoff, the supervisor has stopped retrying, and that failure is reported
+// when it is seen.
+func TestWaitForSupervisorCityReportsWhenTheSupervisorStopsRetrying(t *testing.T) {
+	const structural = "init: schema version mismatch: database is at v80, binary knows up to v74 (6 migrations ahead)"
+	reads := scriptSupervisorCity(t, 5*time.Second,
+		initFailedAnswer(slowFirstStartFailure),
+		supervisorCityAnswer{status: "loading_config", known: true},
+		initFailedAnswer(structural),
+		supervisorCityAnswer{running: true, known: true},
+	)
+
+	err := waitForSupervisorCity("/fake/city", true, 5*time.Second, io.Discard)
+	if want := "city failed to start: " + structural; err == nil || err.Error() != want {
+		t.Fatalf("waitForSupervisorCity error = %v, want %q", err, want)
+	}
+	if *reads != 3 {
+		t.Fatalf("city-list reads = %d, want 3", *reads)
+	}
+}
+
+// A supervisor that exits while it is retrying ends the wait with the usual
+// "supervisor stopped" error, naming the failure it was retrying.
+func TestWaitForSupervisorCityNamesTheRetriedFailureWhenTheSupervisorExits(t *testing.T) {
+	scriptSupervisorCity(t, 5*time.Second,
+		initFailedAnswer(slowFirstStartFailure),
+		supervisorCityAnswer{supervisorGone: true},
+	)
+
+	err := waitForSupervisorCity("/fake/city", true, 5*time.Second, io.Discard)
+	want := "supervisor stopped before city became ready; its last start failed: " + slowFirstStartFailure
+	if err == nil || err.Error() != want {
+		t.Fatalf("waitForSupervisorCity error = %v, want %q", err, want)
+	}
+}
+
+// The stop path does not read init failures: a city that failed to start is
+// not running, which is what a stop waits for.
+func TestWaitForSupervisorCityStopPathTakesAnInitFailureAsStopped(t *testing.T) {
+	reads := scriptSupervisorCity(t, 5*time.Second, initFailedAnswer(slowFirstStartFailure))
+	if err := waitForSupervisorCity("/fake/city", false, 5*time.Second, io.Discard); err != nil {
+		t.Fatalf("waitForSupervisorCity(stop) error = %v, want nil", err)
+	}
+	if *reads != 1 {
+		t.Fatalf("city-list reads = %d, want 1", *reads)
+	}
+}
+
 func TestListCitiesIncludesInitStatus(t *testing.T) {
 	reg := newCityRegistry()
 	reg.Add("/running", &managedCity{
