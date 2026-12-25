@@ -41,7 +41,8 @@ func newHookModeFixture(t *testing.T) *hookModeFixture {
 	f.env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
 		return strings.HasPrefix(entry, "GIT_") || strings.HasPrefix(entry, "GC_") ||
 			strings.HasPrefix(entry, "HOME=") || strings.HasPrefix(entry, "PATH=") ||
-			strings.HasPrefix(entry, "MAKE")
+			strings.HasPrefix(entry, "MAKE") || strings.HasPrefix(entry, "GOROOT=") ||
+			strings.HasPrefix(entry, "GOFLAGS=") || strings.HasPrefix(entry, "GOTOOLCHAIN=")
 	})
 	f.env = append(f.env,
 		"PATH="+f.bin+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -49,6 +50,8 @@ func newHookModeFixture(t *testing.T) *hookModeFixture {
 		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
 		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
 		"CALLS="+f.log, "REAL_GO="+realGo, "UNAME=Darwin",
+		// The fixture's go.mod names a language version, not a toolchain.
+		"GOTOOLCHAIN=local",
 	)
 	// PLANT_AT names a call by a part of its command line; PLANT_DO is the
 	// shell code that call then runs.
@@ -368,7 +371,7 @@ func TestLightCommitRunsWhatOnlyThisMachineChecks(t *testing.T) {
 
 func rangeCalls(base string) []string {
 	return []string{
-		callBeads, callFormat, callCGO, callSpec, callClient, callSchema,
+		callBeads, callCGO, callFormat, callSpec, callClient, callSchema,
 		"npm ci --silent", "npm run generate:client", callDashboard, callInventories,
 		"make lint-changed LINT_CHANGED_SCOPE=tracked LINT_CHANGED_REF=" + base +
 			" LINT_FLAGS=--allow-serial-runners --new-from-rev=" + base + " --whole-files",
@@ -426,6 +429,61 @@ func TestWholeRunAfterLightCommitCatchesEveryStep(t *testing.T) {
 	}
 }
 
+// On a Mac, GOOS=linux in the caller's environment would leave out the very
+// files that only this machine can check, and the run would still pass.
+func TestCallersEnvironmentCannotWeakenTheChecks(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	weak := []string{
+		"GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOFLAGS=-tags=other",
+		"GC_PREPUSH_PACKAGE_DIRS=/dev/null", "GC_PREPUSH_TAGGED_PACKAGES=/dev/null",
+	}
+	const native = `[ "$GOOS" = darwin ] && [ -z "${GOARCH-}${CGO_ENABLED-}${GOFLAGS-}" ]`
+	f.write(t, "alpha/spawn_darwin.go", "package alpha\n")
+	for _, at := range []string{"lint-changed", "go vet"} {
+		out, err := f.commit(t, append(weak, "GC_PRECOMMIT=light", "PLANT_AT="+at, "PLANT_DO="+native+` && [ "${GC_PREPUSH_PACKAGE_DIRS-}" != /dev/null ]`)...)
+		if err != nil {
+			t.Fatalf("light commit, %s: %v\n%s", at, err, out)
+		}
+		f.write(t, "alpha/spawn_darwin.go", "package alpha\n\n// again\n")
+	}
+	f.git(t, "checkout", "-q", "--", ".")
+	for _, at := range []string{"lint-changed", callVet, callSpec} {
+		out, err := f.checkRange(t, f.base, append(weak, "PLANT_AT="+at,
+			"PLANT_DO="+native+` && [ -z "${GC_PREPUSH_PACKAGE_DIRS-}${GC_PREPUSH_TAGGED_PACKAGES-}" ]`)...)
+		if err != nil {
+			t.Errorf("whole run, %s: %v\n%s", at, err, out)
+		}
+	}
+}
+
+// The hosted docs check and the job that repairs its findings each keep a list
+// of the generator's files. A file missing from a list is checked by nobody.
+func TestGeneratedDocsListsMatchTheGenerator(t *testing.T) {
+	t.Parallel()
+	read := func(path string) string {
+		body, err := os.ReadFile(filepath.Join(repoRoot(t), path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	_, files, found := strings.Cut(read("cmd/genschema/main.go"), "files := []string{")
+	files, _, closed := strings.Cut(files, "}")
+	if !found || !closed {
+		t.Fatal("cmd/genschema no longer lists its files")
+	}
+	check, repair := read("scripts/check-generated-docs-drift.sh"), read("scripts/docs-autofix-push.sh")
+	for _, file := range strings.FieldsFunc(files, func(r rune) bool { return strings.ContainsRune("\", \t\n", r) }) {
+		if !strings.Contains(check, "\n    "+file+"\n") {
+			t.Errorf("scripts/check-generated-docs-drift.sh does not check %s", file)
+		}
+		if !strings.Contains(repair, "\n        "+file+") return 0 ;;\n") {
+			t.Errorf("scripts/docs-autofix-push.sh does not allow %s", file)
+		}
+	}
+}
+
 func TestWholeRunStopsAtARepairBeforeTheSlowChecks(t *testing.T) {
 	t.Parallel()
 	f := newHookModeFixture(t)
@@ -436,7 +494,7 @@ func TestWholeRunStopsAtARepairBeforeTheSlowChecks(t *testing.T) {
 	if err == nil || !strings.Contains(out, hookModeSpec) || !strings.Contains(out, "docs/reference/schema/events.json") {
 		t.Fatalf("repair not reported: err %v, output %s", err, out)
 	}
-	f.requireCalls(t, callBeads, callFormat, callCGO, callSpec, callClient, callSchema,
+	f.requireCalls(t, callBeads, callCGO, callFormat, callSpec, callClient, callSchema,
 		"npm ci --silent", "npm run generate:client")
 	if staged := f.git(t, "diff", "--cached", "--name-only"); staged != "" {
 		t.Errorf("the whole run staged %s", staged)

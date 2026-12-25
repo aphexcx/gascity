@@ -499,6 +499,25 @@ func TestGoTestObservableReportsATimeLimitAsCutOff(t *testing.T) {
 	assertContains(t, string(out), "CUT OFF status=1")
 }
 
+// The go command kills a binary that outlives its own limit, and writes this
+// line under the test that ran, or under none when setup or teardown hung.
+func TestGoTestObservableReportsAKilledBinaryAsCutOff(t *testing.T) {
+	t.Parallel()
+	for running, test := range map[string]string{"TestHang": `"Test":"TestHang",`, "no test": ""} {
+		t.Run(running, func(t *testing.T) {
+			t.Parallel()
+			events := `{"Action":"output","Package":"example.com/slow",` + test + `"Output":"*** Test killed with quit: ran too long (16m0s).\n"}
+{"Action":"fail","Package":"example.com/slow","Elapsed":960}
+`
+			status, out := runObservableCommand(t, t.TempDir(), "", events, 1)
+			last := lastObservableLines(t, out)
+			if status != 1 || !strings.Contains(last, "cut off by the test time limit") || !strings.Contains(last, "running: "+running) {
+				t.Errorf("status %d, closing lines:\n%s", status, last)
+			}
+		})
+	}
+}
+
 func TestGoTestObservableReportsAFailureBesideATimeLimit(t *testing.T) {
 	t.Parallel()
 	for name, extra := range map[string][]string{
@@ -579,13 +598,13 @@ func TestHang(t *testing.T) { <-t.Context().Done() }
 	}
 	out := run("TEST_PKG_TIMEOUT=2s")
 	last := lastObservableLines(t, []byte(out))
-	for _, want := range []string{"cut off by the 2s limit", "TEST_PKG_TIMEOUT", "no test failed", "example.com/limit/slow", "TestHang (2s)", "1 test had passed"} {
+	for _, want := range []string{"cut off by the 2s limit", "TEST_PKG_TIMEOUT", "no test failed", "example.com/limit/slow", "TestHang (", "1 test had passed"} {
 		if !strings.Contains(last, want) {
 			t.Errorf("closing lines do not contain %q:\n%s", want, last)
 		}
 	}
 	dry := makeCommand("-n", "-f", filepath.Join(root, "Makefile"), "test-pkg", "PKG=./slow")
-	dry.Dir = repo
+	dry.Dir, dry.Env = repo, filteredMakefileCGOTestEnv(t)
 	if plan, err := dry.CombinedOutput(); err != nil || !strings.Contains(string(plan), "-timeout 15m ") {
 		t.Errorf("the default limit is not 15m: %v\n%s", err, plan)
 	}

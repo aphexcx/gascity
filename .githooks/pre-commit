@@ -97,6 +97,24 @@ load_cgo_env() {
   fi
 }
 
+# A light commit and the whole run vouch for their checks, so settings in the
+# caller's environment must not weaken one. `make -i` ignores every failure, a
+# package list narrows lint, and Go settings can point lint and vet at another
+# platform: on a Mac that leaves out the files that only it can check.
+drop_caller_settings() {
+  unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEOVERRIDES MAKEFILES
+  unset GC_PREPUSH_PACKAGE_DIRS GC_PREPUSH_TAGGED_PACKAGES
+  unset GOOS GOARCH CGO_ENABLED GOFLAGS
+  if [ "$(uname -s)" = Darwin ]; then
+    export GOOS=darwin
+  fi
+}
+
+prepare_go() {
+  use_go_toolchain
+  load_cgo_env
+}
+
 stage() {
   if [ "$mode" != range ]; then
     git add "$@"
@@ -140,9 +158,9 @@ find_spec_change() {
   # internal/api/openapi.json, so a Go-only commit that moves the API surface
   # only shows up here (#4627, #4607). Shared by both branches of the
   # dashboard block so the npm-absent fail-closed branch sees the same side
-  # effect the npm-present branch already accounts for (ga-jg89a5) -- the
-  # branches must not diverge on which snapshot of "is the spec staged" they
-  # trust. A range has staged nothing, so it reads the files instead.
+  # effect the npm-present branch already accounts for -- the branches must
+  # not diverge on which snapshot of "is the spec staged" they trust. A range
+  # has staged nothing, so it reads the files instead.
   if [ "$mode" = range ]; then
     spec_changed=$(git diff --name-only "$base" -- 'internal/api/openapi.json')
   else
@@ -208,6 +226,7 @@ find_mac_only_files() {
 }
 
 run_light() {
+  drop_caller_settings
   if [ -n "$changed_go_files" ]; then
     use_go_toolchain
     format_go
@@ -221,8 +240,7 @@ run_light() {
 
   schema_sources=$(git diff "${against[@]}" --name-only -- 'internal/supervisor/*.go' 'internal/docgen/*.go' 'cmd/genschema/*.go' 'docs/reference/schema/supervisor-schema.*' ':(exclude)*_test.go')
   if [ -n "$mac_only_files$schema_sources" ]; then
-    use_go_toolchain
-    load_cgo_env
+    prepare_go
   fi
   if [ -n "$schema_sources" ]; then
     echo "pre-commit: light: the supervisor schema or its source changed: regenerating the schema docs" >&2
@@ -244,7 +262,7 @@ run_light() {
     fi
   fi
 
-  echo "pre-commit: light: left out inventories, lint, spec and client generators, schema docs, vet, docs and dashboard checks. Before the change is ready, run them all on the final commit: make check-range BASE=<full sha it is based on>" >&2
+  echo "pre-commit: light: only the formatting and any check named above ran. The inventories, lint, spec and client generators, schema docs, vet, docs and dashboard checks wait for one whole run on the final commit: make check-range BASE=<full sha it is based on>" >&2
 }
 
 run_full() {
@@ -318,9 +336,7 @@ report_range() {
 
 run_range() {
   cd "$repo_root"
-  # The caller's Make options and lint selection must not weaken a check that
-  # this run vouches for: `make -i` alone would ignore every failure.
-  unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEOVERRIDES MAKEFILES GC_PREPUSH_PACKAGE_DIRS GC_PREPUSH_TAGGED_PACKAGES
+  drop_caller_settings
 
   # A branch name moves while other work lands. A sha says what was compared.
   if ! [[ $base =~ ^[0-9a-f]{40}$ ]]; then
@@ -350,7 +366,7 @@ run_range() {
     return
   fi
 
-  find_changes
+  step "list of changes" find_changes
   if [ "$(uname -s)" != Darwin ]; then
     step "Mac-only files" find_mac_only_files
   fi
@@ -358,9 +374,8 @@ run_range() {
   # Repairs come first, so a change they make costs no slow check.
   step "beads chain" run_beads_chain
   if [ -n "$changed_go_files" ]; then
-    use_go_toolchain
+    step "Go settings" prepare_go
     step format format_go
-    load_cgo_env
     step "spec generator" generate_spec
     step "Go client" generate_go_client
     step "schema docs" generate_schema_docs

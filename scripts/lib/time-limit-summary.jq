@@ -22,8 +22,10 @@ reduce inputs as $event (
       # prints about another program do not.
       elif .limit[$package] and ($output | startswith("testing.(*M).startAlarm")) then
         .cut[$package] = .limit[$package]
-      # The go command kills a binary that outlives its limit by a minute.
-      elif $event.Test == null and ($output | startswith("*** Test killed")) then .cut[$package] = ""
+      # The go command kills a binary that outlives its limit by a minute, and
+      # says so under the test that ran, if any.
+      elif $output | startswith("*** Test killed with quit: ran too long") then
+        .cut[$package] = "" | .running[$package] = [$event.Test // empty]
       # A test that reported an error and was still running has no "fail" event.
       elif $event.Test != null and $event.OutputType == "error" then .failed += [$event.Test]
       else . end
@@ -33,6 +35,8 @@ reduce inputs as $event (
     elif $event.Action == "pass" and $event.Test != null and ($event.Test | contains("/") | not) then .passed += 1
     else . end
 )
+# A package that passed was not cut off, whatever its tests printed.
+| .ended as $ended | .cut |= with_entries(select(.key | in($ended)))
 | . as $run
 | (.failed + ((.ended | keys) - (.cut | keys)) | unique) as $failed
 | ([.cut[] | select(. != "")] | unique | join(", ")) as $limits
