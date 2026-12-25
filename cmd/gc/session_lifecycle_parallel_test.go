@@ -1984,7 +1984,11 @@ func TestPrepareStartCandidate_DoesNotAppendCLIResumeFlagForACP(t *testing.T) {
 
 func TestReconcileSessionBeads_BlockedCandidatesDoNotConsumeWakeBudget(t *testing.T) {
 	env := newReconcilerTestEnv()
+	// The budget equals the ready count, so a blocked candidate that consumed a
+	// slot would leave one ready session unstarted.
+	budget := 5
 	env.cfg = &config.City{
+		Daemon: config.DaemonConfig{MaxWakesPerTick: &budget},
 		Agents: []config.Agent{
 			{Name: "blocked", MaxActiveSessions: intPtr(1), DependsOn: []string{"missing-dep"}},
 			{Name: "missing-dep"},
@@ -2032,8 +2036,8 @@ func TestReconcileSessionBeads_BlockedCandidatesDoNotConsumeWakeBudget(t *testin
 		}(),
 	})
 
-	if woken != defaultMaxWakesPerTick {
-		t.Fatalf("woken = %d, want %d", woken, defaultMaxWakesPerTick)
+	if woken != budget {
+		t.Fatalf("woken = %d, want %d", woken, budget)
 	}
 	if env.sp.IsRunning("blocked") {
 		t.Fatal("blocked session should not have started")
@@ -2047,7 +2051,7 @@ func TestReconcileSessionBeads_BlockedCandidatesDoNotConsumeWakeBudget(t *testin
 
 // TestReconcileSessionBeads_DaemonMaxWakesPerTickOverride covers the fix for
 // issue #772: [daemon].max_wakes_per_tick = N raises (or lowers) the wake
-// budget away from the 5-per-tick default. Cities with slow cold-starts
+// budget away from config.DefaultMaxWakesPerTick. Cities with slow cold-starts
 // need this to drain the candidate queue.
 func TestReconcileSessionBeads_DaemonMaxWakesPerTickOverride(t *testing.T) {
 	env := newReconcilerTestEnv()
