@@ -648,7 +648,7 @@ echo "bd:$*"
 			t.Fatal(err)
 		}
 
-		// 1. mail send --notify with failed notify: exits 0 and prints exact base bytes.
+		// 1. mail send --notify with failed notify: exits 4 and prints exact base bytes on stdout.
 		t.Setenv("GC_SESSION", "ssh:")
 		t.Setenv("GC_SESSION_ID", mayorSess.ID)
 		t.Setenv("GC_ALIAS", "mayor")
@@ -657,8 +657,8 @@ echo "bd:$*"
 		var stdout, stderr bytes.Buffer
 		root := newRootCmd(&stdout, &stderr)
 		root.SetArgs([]string{"mail", "send", "worker", "-s", "ping", "-m", "hello", "--notify"})
-		if err := root.Execute(); err != nil {
-			t.Fatalf("switch-off mail send --notify failed: %v; stderr=%q", err, stderr.String())
+		if got := commandExitCode(root.Execute()); got != 4 {
+			t.Fatalf("switch-off mail send --notify exit = %d, want 4; stderr=%q", got, stderr.String())
 		}
 		fields := strings.Fields(stdout.String())
 		if len(fields) != 5 || fields[0] != "Sent" || fields[1] != "message" || fields[3] != "to" || fields[4] != "worker" {
@@ -681,7 +681,7 @@ echo "bd:$*"
 			t.Fatalf("switch-off mail send to ended session stdout = %q", stdout.String())
 		}
 
-		// 3. mail reply --notify with failed notify: exits 0 and prints exact base bytes.
+		// 3. mail reply --notify with failed notify: exits 4 and prints exact base bytes on stdout.
 		t.Setenv("GC_SESSION_ID", workerSess.ID)
 		t.Setenv("GC_ALIAS", "worker")
 		t.Setenv("GC_AGENT", "worker")
@@ -689,8 +689,8 @@ echo "bd:$*"
 		stderr.Reset()
 		root = newRootCmd(&stdout, &stderr)
 		root.SetArgs([]string{"mail", "reply", msgID, "-m", "ack", "--notify"})
-		if err := root.Execute(); err != nil {
-			t.Fatalf("switch-off mail reply --notify failed: %v; stderr=%q", err, stderr.String())
+		if got := commandExitCode(root.Execute()); got != 4 {
+			t.Fatalf("switch-off mail reply --notify exit = %d, want 4; stderr=%q", got, stderr.String())
 		}
 		if !strings.HasPrefix(stdout.String(), "Replied to "+msgID+" — sent message ") || !strings.HasSuffix(stdout.String(), " to mayor\n") {
 			t.Fatalf("switch-off mail reply --notify stdout = %q", stdout.String())

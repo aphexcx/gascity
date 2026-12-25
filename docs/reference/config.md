@@ -833,6 +833,7 @@ Service declares a workspace-owned HTTP service mounted under /svc/{name}.
 | `kind` | string |  |  | Kind selects how the service is implemented. Enum: `workflow`, `proxy_process` |
 | `publish_mode` | string |  |  | PublishMode declares how the service is intended to be published. v0 supports private services and direct reuse of the API listener. Enum: `private`, `direct` |
 | `state_root` | string |  |  | StateRoot overrides the managed service state root. Defaults to .gc/services/&#123;name&#125;. The path must stay within .gc/services/. |
+| `drain_timeout` | string |  | `10s` | DrainTimeout is how long the calls running in the service may take to finish when it is ended, as a duration string (e.g., "25s", "5m"): on a restart, and when a config reload replaces or removes it. A call that is still running then is canceled. State the longest time that one call can rightly take; it is no limit on a call while the service is not ended. Defaults to "10s"; at most "10m". A city's stop never waits longer than 10 seconds, whatever is set here, and neither does any ending for an upgraded connection (a WebSocket). |
 | `publication` | ServicePublicationConfig |  |  | Publication declares generic publication intent. The platform decides whether and how that intent becomes a public route. |
 | `workflow` | ServiceWorkflowConfig |  |  | Workflow configures controller-owned workflow services. |
 | `process` | ServiceProcessConfig |  |  | Process configures controller-supervised proxy services. |
