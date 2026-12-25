@@ -41,9 +41,20 @@ func (s *BdStore) listExact(ids []string) (map[string]Bead, error) {
 // A bead from the list has no revision, like every row a reconcile pass or a
 // live list puts into the cache of such a store.
 func (c *CachingStore) readEach(ids []string, answer func(id string, b Bead, err error)) (unread []string) {
+	return c.readEachUntil(c.ownerStopped, ids, answer)
+}
+
+// readBack is readEach for the cache's own write, which only its caller
+// announces: it reads every id, whether or not the owner was told to stop.
+func (c *CachingStore) readBack(ids []string, answer func(id string, b Bead, err error)) {
+	c.readEachUntil(func() bool { return false }, ids, answer)
+}
+
+// readEachUntil is the body of readEach and readBack: stopped ends it early.
+func (c *CachingStore) readEachUntil(stopped func() bool, ids []string, answer func(id string, b Bead, err error)) (unread []string) {
 	lister, batched := c.backing.(exactLister)
 	for len(ids) > 0 {
-		if c.ownerStopped() {
+		if stopped() {
 			return ids
 		}
 		n := 1
@@ -72,7 +83,7 @@ func (c *CachingStore) readEach(ids []string, answer func(id string, b Bead, err
 				answer(id, Bead{}, ErrNotFound)
 				continue
 			}
-			if c.ownerStopped() {
+			if stopped() {
 				return append(lacking[i:], ids...)
 			}
 			b, err := c.backing.Get(id)
