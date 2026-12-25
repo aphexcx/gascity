@@ -28,6 +28,9 @@ const (
 	// closed. Both together leave a send through the door time for a second
 	// attempt inside doorSendLimit.
 	pingLimit = 5 * time.Second
+	// maxFrame is the least that HTTP/2 allows. Only a whole frame counts as a
+	// sign of life, so a large one on a slow link would pass for silence.
+	maxFrame = 16 << 10
 )
 
 // lostPing is what net/http counts when it closes a connection for a ping
@@ -39,7 +42,7 @@ const lostPing = "conn_close_lost_ping"
 // HTTP/2 connections.
 func newRelayTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingLimit}
+	t.HTTP2 = &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingLimit, MaxReadFrameSize: maxFrame}
 	return t
 }
 
@@ -84,7 +87,7 @@ func (l *relayLink) RoundTrip(req *http.Request) (*http.Response, error) {
 		GotConn: func(info httptrace.GotConnInfo) {
 			connected.Store(true)
 			if !info.Reused {
-				l.opened()
+				l.opened(t)
 			}
 		},
 	})))
@@ -99,11 +102,13 @@ func (l *relayLink) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// opened says that a new connection has taken the place of one given up.
-func (l *relayLink) opened() {
+// opened says that a new connection, t's, has taken the place of one given up.
+func (l *relayLink) opened(t *http.Transport) {
 	l.mu.Lock()
-	again := l.gaveUp
-	l.gaveUp, l.pingLost = false, false
+	again := l.gaveUp && l.current == t
+	if l.current == t {
+		l.gaveUp, l.pingLost = false, false
+	}
 	l.mu.Unlock()
 	if again {
 		l.log.printf("relay-connection opened")

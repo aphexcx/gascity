@@ -79,7 +79,7 @@ receipt confirms submission only. The recipient's city decides the turn.`,
 			if from == "" {
 				from = defaultSender(getenv)
 			}
-			id, err := agent.Send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{
+			id, err := agent.Send(cmd.Context(), s, agent.Deps{Log: cmd.ErrOrStderr()}, agent.Outgoing{
 				To: args[0], From: from, Subject: subject, Body: message, Notify: notify,
 			})
 			if err != nil {

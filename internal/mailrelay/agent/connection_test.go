@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +52,7 @@ type wireConn struct {
 	net.Conn
 	silent, deaf atomic.Bool
 	ended        atomic.Bool
+	rate         atomic.Int64 // bytes a second to the client; zero is no limit
 }
 
 func (c *wireConn) Read(p []byte) (int, error) {
@@ -64,6 +67,9 @@ func (c *wireConn) Read(p []byte) (int, error) {
 func (c *wireConn) Write(p []byte) (int, error) {
 	if c.silent.Load() {
 		return len(p), nil
+	}
+	if rate := c.rate.Load(); rate > 0 {
+		<-time.After(time.Duration(int64(len(p)) * int64(time.Second) / rate))
 	}
 	return c.Conn.Write(p)
 }
@@ -177,6 +183,15 @@ func (w *wireRelay) die(how string) {
 	}
 }
 
+// slow limits every connection opened so far to rate bytes a second.
+func (w *wireRelay) slow(rate int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, c := range w.conns {
+		c.rate.Store(rate)
+	}
+}
+
 func (w *wireRelay) dials() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -230,7 +245,19 @@ func TestMailArrivesAfterTheConnectionWentDead(t *testing.T) {
 		hub, alpha := pair(t)
 		alpha.settings.Wait, alpha.settings.RequestLimit = defaultWait, defaultRequestLimit
 		city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
-		wire := newWireRelay(t, rel)
+		// Like the real relay, it refuses a read while it holds an earlier one,
+		// and it cannot see that the earlier one's connection is dead.
+		var held atomic.Bool
+		wire := newWireRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/queue") {
+				if !held.CompareAndSwap(false, true) {
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				defer held.Store(false)
+			}
+			rel.ServeHTTP(w, r)
+		}))
 		defer wire.stop()
 		run := start(t, alpha.settings, alpha.wireDeps(wire, city.transport()))
 		alpha.log.await(t, "ask ")
@@ -241,8 +268,12 @@ func TestMailArrivesAfterTheConnectionWentDead(t *testing.T) {
 		alpha.log.await(t, "filed ")
 		waited := time.Since(died)
 		t.Logf("filed %s after the connection went dead", waited)
-		if waited > defaultRequestLimit+time.Minute {
-			t.Error("want it at most a minute after the first time-out")
+		limit := defaultRequestLimit + 5*time.Second
+		if how == deadSilent {
+			limit = pingAfter + pingLimit + 5*time.Second
+		}
+		if waited > limit {
+			t.Errorf("want it within %s", limit)
 		}
 		run.stop(t)
 		assertNewConnection(t, alpha)
@@ -359,21 +390,69 @@ func TestAShorterLimitOfTheCallerLeavesTheConnection(t *testing.T) {
 }
 
 // A mail through the door outlives a connection on which nothing comes back:
-// the ping ends it early enough for a second attempt inside the door's limit.
+// the ping ends it early enough for a second attempt inside the door's limit,
+// at the peer's key, which comes first, and at the post.
 func TestADoorSendOutlivesASilentConnection(t *testing.T) {
+	for _, at := range []string{http.MethodGet, http.MethodPost} {
+		t.Run(at, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hub, alpha := pair(t)
+				hub.settings.RequestLimit = defaultRequestLimit
+				ring, err := loadKeyRing(alpha.settings.EncryptionKeysDir, "alpha", alpha.public())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var died atomic.Bool
+				var wire *wireRelay
+				wire = newWireRelay(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == at && died.CompareAndSwap(false, true) {
+						wire.die(deadSilent)
+						<-r.Context().Done()
+						return
+					}
+					if r.Method == http.MethodGet {
+						_, _ = w.Write(ring.newestWire)
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				}))
+				defer wire.stop()
+				ctx, cancel := context.WithTimeout(t.Context(), doorSendLimit)
+				defer cancel()
+				if _, err := Send(ctx, hub.settings, hub.wireDeps(wire, nil), Outgoing{To: "alpha/reader", From: "mayor", Subject: "s", Body: "b"}); err != nil {
+					t.Fatalf("the mail was not sent within the door's limit: %v", err)
+				}
+				assertNewConnection(t, hub)
+			})
+		})
+	}
+}
+
+// A connection that is slow is not dead: a large answer that takes longer than
+// the ping and its limit together arrives whole.
+func TestASlowLargeAnswerIsNotCut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rc, wire, hub := wireClient(t, nil)
+		large := bytes.Repeat([]byte("x"), 700<<10)
+		rc, wire, hub := wireClient(t, func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method != http.MethodGet {
+				return false
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(large)))
+			_, _ = w.Write(large)
+			return true
+		})
 		defer wire.stop()
 		if err := postWithin(t, rc, doorSendLimit); err != nil {
 			t.Fatal(err)
 		}
-		wire.die(deadSilent)
-		ctx, cancel := context.WithTimeout(t.Context(), doorSendLimit)
-		defer cancel()
-		if err := postEnvelope(ctx, rc, []byte("wire"), sleepContext); err != nil {
-			t.Fatalf("the mail was not posted within the door's limit: %v", err)
+		wire.slow(35 << 10) // bytes a second: twenty seconds for this answer
+		_, data, err := rc.call(t.Context(), http.MethodGet, "queue", nil, maxBatchBytes)
+		if err != nil || len(data) != len(large) {
+			t.Fatalf("%d of %d bytes came, error %v", len(data), len(large), err)
 		}
-		assertNewConnection(t, hub)
+		if lines := hub.log.lines("relay-connection "); wire.dials() != 1 || len(lines) != 0 {
+			t.Errorf("%d connections and the log lines %q, want the one connection kept in silence", wire.dials(), lines)
+		}
 	})
 }
 
@@ -580,6 +659,25 @@ func TestAPingLostWithNobodyWaitingIsNotSpokenOf(t *testing.T) {
 			t.Errorf("the log speaks of a connection nobody waited for: %q", lines)
 		}
 	})
+}
+
+// A connection that a retired transport still opens does not stand for the one
+// that takes the place of the dead one.
+func TestALateConnectionOfARetiredTransportIsNotSpokenOf(t *testing.T) {
+	lines := &syncBuffer{}
+	l := newRelayLink(newRelayTransport, eventLog{l: log.New(lines, "", 0), now: time.Now})
+	old := l.current
+	expired, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	l.failed(expired, old)
+	l.opened(old)
+	if got := lines.lines("relay-connection opened"); len(got) != 0 {
+		t.Errorf("a connection nobody will use is spoken of: %q", got)
+	}
+	l.opened(l.current)
+	if got := lines.lines("relay-connection opened"); len(got) != 1 {
+		t.Errorf("%q, want the new connection named once", got)
+	}
 }
 
 // The health check must not end a healthy ask, which is 25 seconds of silence
