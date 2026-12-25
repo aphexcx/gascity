@@ -1006,6 +1006,9 @@ func poolSessionWithinPendingCreateLease(info sessionpkg.Info, cfg *config.City,
 	if cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
 	}
+	// Waiting for a turn is no demand of its own, or a queued create would keep
+	// itself wanted for good.
+	info.StartQueuedAt = ""
 	return !pendingCreateLeaseExpiredForRollbackInfo(info, &clock.Fake{Time: decisionTime}, startupTimeout)
 }
 

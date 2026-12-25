@@ -99,6 +99,15 @@ var freshWakeConversationResetKeys = []string{
 // ResetCommittedAtKey records when a restart handoff durably committed.
 const ResetCommittedAtKey = "reset_committed_at"
 
+// StartQueuedAtKey records that a pending create waits for its turn to start,
+// and since when. Every write that sets pending_create_claim stamps it. A start
+// attempt clears it, and so does a reconciler pass that reached the row and
+// passed it over for a reason other than its turn. While it is set the age of
+// the create says nothing about whether the create died: a pass over a large
+// city can take longer than any start lease. It means nothing without the
+// claim.
+const StartQueuedAtKey = "start_queued_at"
+
 // MetadataPatch is an atomic set of metadata key updates for one lifecycle
 // transition. Empty values intentionally clear metadata keys in existing store
 // implementations.
@@ -174,6 +183,7 @@ func RequestWakePatch(reason string, now time.Time) MetadataPatch {
 		"state_reason":              reason,
 		"pending_create_claim":      "true",
 		"pending_create_started_at": pendingCreateStartedAt(now),
+		StartQueuedAtKey:            pendingCreateStartedAt(now),
 		"held_until":                "",
 		"quarantined_until":         "",
 		"sleep_reason":              "",
@@ -229,6 +239,7 @@ func PreWakePatch(input PreWakePatchInput) MetadataPatch {
 		"detached_at":                "",
 		"state":                      string(StateCreating),
 		"pending_create_started_at":  startedAt,
+		StartQueuedAtKey:             "",
 		"last_woke_at":               input.Now.UTC().Format(time.RFC3339),
 		"sleep_reason":               input.SleepReason,
 		"sleep_intent":               "",
@@ -540,6 +551,7 @@ func ConfigDriftResetPatch(nextState State, sessionKey string, now time.Time) Me
 	if nextState == StateCreating || nextState == StateStartPending {
 		patch["pending_create_claim"] = "true"
 		patch["pending_create_started_at"] = pendingCreateStartedAt(now)
+		patch[StartQueuedAtKey] = pendingCreateStartedAt(now)
 	}
 	if sessionKey != "" {
 		patch["session_key"] = sessionKey

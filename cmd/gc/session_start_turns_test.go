@@ -196,6 +196,115 @@ func TestPassedOverCreateIsStillCleanedUp(t *testing.T) {
 	}
 }
 
+// TestSurplusQueuedCreateAges: demand dropped to one session while two waited.
+// The create demand no longer selects ages as before; the other keeps its place.
+func TestSurplusQueuedCreateAges(t *testing.T) {
+	env := newStartQueueEnv(t)
+	many := 5
+	env.cfg.Agents[0].MaxActiveSessions = &many
+	wanted, surplus := env.create(), env.create()
+	delete(env.desiredState, surplus.SessionNameMetadata)
+	bp := newAgentBuildParams("test-city", t.TempDir(), env.cfg, env.sp, env.clk.Now(), env.store, &env.stderr)
+	discoverSessionBeads(bp, env.cfg, env.desiredState, &env.stderr)
+	if _, ok := env.desiredState[surplus.SessionNameMetadata]; !ok {
+		t.Fatalf("precondition: the open create was not rediscovered\nstderr: %s", env.stderr.String())
+	}
+	env.pass()
+	if !env.sp.IsRunning(wanted.SessionNameMetadata) {
+		t.Errorf("the selected create did not start\nstderr: %s", env.stderr.String())
+	}
+	if b := env.bead(surplus.ID); b.Status != "closed" {
+		t.Errorf("surplus create still open: state=%q\nstderr: %s", b.Metadata["state"], env.stderr.String())
+	}
+}
+
+// TestQueuedOnDemandSeatGetsItsTurn: mail, a config change or a step assigned to
+// the seat itself can be what an on-demand seat was created or restarted for,
+// and none of them shows as demand on its row. So its place in the queue does
+// not depend on demand that a pass can see.
+func TestQueuedOnDemandSeatGetsItsTurn(t *testing.T) {
+	for name, prepare := range map[string]func(now time.Time) sessionpkg.MetadataPatch{
+		"created": func(time.Time) sessionpkg.MetadataPatch { return nil },
+		"restarted for new config": func(now time.Time) sessionpkg.MetadataPatch {
+			return sessionpkg.ConfigDriftResetPatch(sessionpkg.StateStartPending, "conversation-1", now)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newStartQueueEnv(t)
+			env.cfg.NamedSessions = []config.NamedSession{{Template: "worker", Mode: "on_demand"}}
+			info := env.create()
+			metadata := sessionpkg.MetadataPatch{
+				namedSessionMetadataKey: "true", namedSessionIdentityMetadata: "worker", namedSessionModeMetadata: "on_demand",
+			}
+			for key, value := range prepare(env.clk.Now()) {
+				metadata[key] = value
+			}
+			if err := env.store.SetMetadataBatch(info.ID, metadata); err != nil {
+				t.Fatal(err)
+			}
+			env.pass()
+			if !env.sp.IsRunning(info.SessionNameMetadata) {
+				t.Fatalf("the seat did not start: status=%q\nstderr: %s", env.bead(info.ID).Status, env.stderr.String())
+			}
+		})
+	}
+}
+
+// TestCreateDeferredByTheRuntimeKeepsItsPlace: its turn came after a long wait,
+// but the runtime could not be read. That is no verdict on the create.
+func TestCreateDeferredByTheRuntimeKeepsItsPlace(t *testing.T) {
+	env := newStartQueueEnv(t)
+	info := env.create()
+	env.sp.StartErrors[info.SessionNameMetadata] = runtime.ErrRuntimeUnavailable
+	env.pass()
+	delete(env.sp.StartErrors, info.SessionNameMetadata)
+	env.pass()
+	if !env.sp.IsRunning(info.SessionNameMetadata) {
+		t.Fatalf("session was not started: status=%q\nstderr: %s", env.bead(info.ID).Status, env.stderr.String())
+	}
+}
+
+// TestDeadPaneOfAHandedOffLaneIsNoCorpse: a lane asks for its restart and its
+// process ends before the controller stops it. The pane is cleaned up; the lane
+// waits for its fresh start.
+func TestDeadPaneOfAHandedOffLaneIsNoCorpse(t *testing.T) {
+	for name, tc := range map[string]struct {
+		metadata map[string]string
+		want     string
+	}{
+		"restart asked for": {map[string]string{"restart_requested": "true"}, "open"},
+		"reset committed":   {map[string]string{"reset_committed_at": "2026-03-01T19:00:00Z"}, "open"},
+		"crashed":           {nil, "closed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			metadata := map[string]string{"session_name": "worker-1", "template": "worker", "state": "active", "instance_token": "token-1"}
+			for key, value := range tc.metadata {
+				metadata[key] = value
+			}
+			lane, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: metadata})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sp := newDeadRuntimeArtifactProvider()
+			sp.visible["worker-1"], sp.dead["worker-1"] = true, true
+			for key, value := range map[string]string{"GC_SESSION_ID": lane.ID, "GC_INSTANCE_TOKEN": "token-1"} {
+				if err := sp.SetMeta("worker-1", key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var stderr bytes.Buffer
+			cleanupDeadRuntimeSessionCorpses("", store, nil, &config.City{}, newSessionBeadSnapshot([]beads.Bead{lane}), nil, sp, clock.Real{}, &stderr)
+			if sp.stopCalls["worker-1"] != 1 {
+				t.Errorf("dead pane stopped %d times, want once\nstderr: %s", sp.stopCalls["worker-1"], stderr.String())
+			}
+			if b, err := store.Get(lane.ID); err != nil || b.Status != tc.want {
+				t.Errorf("status = %q (%v), want %q\nstderr: %s", b.Status, err, tc.want, stderr.String())
+			}
+		})
+	}
+}
+
 // TestFailedCreateIsStillCleanedUp: a create whose start was tried and failed is
 // closed, whatever its place in the queue was.
 func TestFailedCreateIsStillCleanedUp(t *testing.T) {

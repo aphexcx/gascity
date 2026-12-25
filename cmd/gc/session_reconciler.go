@@ -1257,6 +1257,10 @@ func pendingCreateLeaseActiveInfo(i sessionpkg.Info, clk clock.Clock, startupTim
 // window still handles corrupt/unparseable last_woke_at metadata and generic
 // creating-state cleanup, while never-started creates need enough time to sit
 // behind a busy pool start queue.
+//
+// It does not run while the create is queued (sessionpkg.StartQueuedAtKey): a
+// pass can take longer than this timeout, so age alone cannot tell a create
+// that died from one that waits for its turn.
 const pendingCreateNeverStartedTimeout = 10 * time.Minute
 
 // pendingCreateNeverStartedExpiredInfo reports whether a never-started
@@ -1274,12 +1278,12 @@ func pendingCreateNeverStartedExpiredInfo(i sessionpkg.Info, clk clock.Clock) bo
 
 // pendingCreateNeverStartedLeaseExpiredInfo reports whether a pending-create
 // claim that never recorded a start (no last_woke_at) has aged past the
-// never-started timeout.
+// never-started timeout. One that still waits for its turn never has.
 func pendingCreateNeverStartedLeaseExpiredInfo(i sessionpkg.Info, clk clock.Clock) bool {
 	if !i.PendingCreateClaim {
 		return false
 	}
-	if strings.TrimSpace(i.LastWokeAt) != "" {
+	if strings.TrimSpace(i.LastWokeAt) != "" || strings.TrimSpace(i.StartQueuedAt) != "" {
 		return false
 	}
 	anchor := i.CreatedAt
@@ -1654,9 +1658,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			apply(&reconcileOpts)
 		}
 	}
-	effectiveStartOptions := startOptions
+	turns := newStartTurns()
+	reconcileOpts.asyncTracker.forgetStartsBefore(reconcileOpts.rowsReadAt)
+	effectiveStartOptions := append(append([]startExecutionOption(nil), startOptions...), withStartTurns(turns))
 	if !storeQueryPartial && reconcileOpts.workDirResolver == nil && len(assignedWorkBeads) > 0 {
-		effectiveStartOptions = append(append([]startExecutionOption(nil), startOptions...), withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
+		effectiveStartOptions = append(effectiveStartOptions, withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
 	}
 	if startupTimeout <= 0 && cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
@@ -1989,6 +1995,24 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			tick.apply(id, fold)
 		}
 
+		if (info.PendingCreateClaim || strings.TrimSpace(info.MetadataState) == string(sessionpkg.StateCreating)) &&
+			reconcileOpts.asyncTracker.startActiveSince(id, reconcileOpts.rowsReadAt) {
+			// The row shows a start under way and is older than what that start
+			// has written. Its lease is as fresh as the start itself.
+			lease := sessionpkg.MetadataPatch{"last_woke_at": clk.Now().UTC().Format(time.RFC3339)}
+			if !info.PendingCreateClaim {
+				lease["pending_create_started_at"] = pendingCreateStartedAtNow(clk.Now())
+			}
+			info = tick.apply(id, lease)
+		}
+		if !storeQueryPartial && info.PendingCreateClaim && strings.TrimSpace(info.LastWokeAt) == "" &&
+			!queuedCreateWanted(tp, desired) {
+			turns.refuse(id)
+			if strings.TrimSpace(info.StartQueuedAt) != "" {
+				info = tick.applyStore(id, sessFront, sessionpkg.MetadataPatch{sessionpkg.StartQueuedAtKey: ""})
+			}
+		}
+
 		// Orphan/suspended: bead exists but not in desired state.
 		// Handle BEFORE heal/stability to avoid false crash detection —
 		// a running session that leaves the desired set is not a crash.
@@ -2160,6 +2184,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					template = info.Template
 				}
 				if pendingCreateSessionStillLeasedInfo(info, cfg, clk) {
+					turns.record(id, startTurnPassedOver)
 					if trace != nil {
 						trace.RecordDecision(TraceSiteReconcilerPendingCreatePreserved, TraceReasonPendingCreate, TraceOutcomeKeptOpen, template, name, traceRecordPayload{
 							"pending_create_claim": strings.TrimSpace(infoByID[id].PendingCreateClaimMetadata),
@@ -2292,6 +2317,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					})
 				}
 			case pendingCreateSessionStillLeasedInfo(infoPostHeal, cfg, clk):
+				turns.record(id, startTurnPassedOver)
 				template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
 				if template == "" {
 					template = infoPostHeal.Template
@@ -4190,6 +4216,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			fmt.Fprintf(stderr, "session reconciler: deferring lifecycle for %s after runtime observation failure: %v\n", name, observationErr) //nolint:errcheck
 			continue
 		}
+		turns.record(target.info.ID, startTurnPassedOver) // until it becomes a start candidate below
 		decision, hasDec := awakeDecisions[name]
 		shouldWake := hasDec && decision.ShouldWake
 
@@ -4287,7 +4314,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue // startup-health crash-loop protection (pending-create failures)
 				}
 			}
-			if pendingCreateStartInFlightInfo(info, clk, startupTimeout) {
+			// Whatever the row shows by now, for example after a reset during
+			// the start: a session is not started while another start of it runs.
+			if pendingCreateStartInFlightInfo(info, clk, startupTimeout) ||
+				reconcileOpts.asyncTracker.startActiveSince(target.info.ID, reconcileOpts.rowsReadAt) {
 				if trace != nil {
 					trace.RecordDecision(TraceSiteReconcilerWakeDecision, TraceReasonWake, TraceOutcomeStartInFlight, target.tp.TemplateName, name, traceRecordPayload{
 						"pending_create_claim": strings.TrimSpace(info.PendingCreateClaimMetadata),
@@ -4354,6 +4384,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// session state (the raw bead pointer was deleted in WI-6 R4); the
 			// sanctioned re-reads at prepareStartCandidateForCity / refreshAsyncStartResult
 			// refresh it before the commit decision.
+			turns.record(target.info.ID, startTurnQueued)
 			startCandidates = append(startCandidates, startCandidate{
 				info:       infoByID[target.info.ID],
 				tp:         target.tp,
@@ -4668,6 +4699,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 
 	if ctx != nil && ctx.Err() != nil {
 		return plannedWakes
+	}
+	if !storeQueryPartial {
+		for _, id := range orderedIDs {
+			tick.set(id, turns.settle(infoByID[id], sessFront, clk, stderr))
+		}
 	}
 
 	// Phase 2: Advance all in-flight drains. The drain scan reads the coherent

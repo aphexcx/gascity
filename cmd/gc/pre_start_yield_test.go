@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,8 +14,10 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
 // preparingProvider is a runtime whose pre_start yields until the preparation it
@@ -51,6 +56,7 @@ func (p *preparingProvider) seen(name string) (attempts int, startedAt time.Time
 // the synctest bubble's.
 type yieldedStartEnv struct {
 	*poolStartBackoffHarness
+	reads    beads.Store // the store as the controller sees it
 	provider *preparingProvider
 	limiter  *asyncStartLimiter
 	tracker  *asyncStartTracker
@@ -63,6 +69,7 @@ func newYieldedStartEnv(ctx context.Context, t *testing.T, preparation time.Dura
 	h := newPoolStartBackoffHarness(t, nil)
 	env := &yieldedStartEnv{
 		poolStartBackoffHarness: h,
+		reads:                   h.store,
 		provider:                newPreparingProvider(h.sp),
 		limiter:                 newAsyncStartLimiter(1),
 		tracker:                 &asyncStartTracker{},
@@ -75,19 +82,33 @@ func newYieldedStartEnv(ctx context.Context, t *testing.T, preparation time.Dura
 
 func (e *yieldedStartEnv) pass() {
 	e.t.Helper()
+	rows := e.rows()
+	reapStaleSessionBeads("", e.reads, e.provider, nil, clock.Real{}, e.stderr)
+	e.reconcile(rows)
+}
+
+func (e *yieldedStartEnv) rows() []beads.Bead {
+	e.t.Helper()
 	rows, err := loadSessionBeads(e.store)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	reapStaleSessionBeads("", e.store, e.provider, nil, clock.Real{}, e.stderr)
+	return rows
+}
+
+// reconcile runs a pass over rows, which a slow pass read some time before.
+func (e *yieldedStartEnv) reconcile(rows []beads.Bead, opts ...startExecutionOption) {
+	e.t.Helper()
 	reconcileSessionBeads(
 		e.ctx, rows, e.desired, configuredSessionNames(e.cfg, "", e.store),
-		e.cfg, e.provider, e.store, nil, nil, nil, newDrainTracker(), map[string]int{"helper": 1}, false, nil, "",
+		e.cfg, e.provider, e.reads, nil, nil, nil, newDrainTracker(), map[string]int{"helper": 1}, false, nil, "",
 		nil, clock.Real{}, events.Discard, time.Minute, 0, e.stderr, e.stderr,
-		withStartStabilityWaiter(immediateStartStabilityWaiter),
-		withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter),
-		withWorkStartFailurePolicy(e.policy),
-		withAsyncStartExecution(), withAsyncStartLimiter(e.limiter), withAsyncStartTracker(e.tracker),
+		append([]startExecutionOption{
+			withStartStabilityWaiter(immediateStartStabilityWaiter),
+			withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter),
+			withWorkStartFailurePolicy(e.policy),
+			withAsyncStartExecution(), withAsyncStartLimiter(e.limiter), withAsyncStartTracker(e.tracker),
+		}, opts...)...,
 	)
 }
 
@@ -133,29 +154,47 @@ func TestYieldedStartIsTriedAgainAsSoonAsThePreparationEnds(t *testing.T) {
 	}
 }
 
+// makeRestart turns the first create row into a restart: a session that ran
+// before and holds no create claim.
+func (e *yieldedStartEnv) makeRestart(id string) {
+	e.t.Helper()
+	if err := e.store.SetMetadataBatch(id, map[string]string{
+		"pending_create_claim": "", "state": "asleep", "creation_complete_at": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		"wake_request": "explicit", "session_key": "conversation-1", "started_config_hash": "config-1",
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 // TestPassesLeaveAWaitingStartAlone: passes that run while a start waits for its
-// preparation neither start it a second time nor take it for dead.
+// preparation neither start it a second time nor take it for dead. A slow pass
+// judges rows it read long before.
 func TestPassesLeaveAWaitingStartAlone(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		claim string // pending_create_claim: a first create holds it, a restart does not
-	}{{"first start", "true"}, {"restart", ""}} {
+		name    string
+		restart bool
+		lag     time.Duration // between a pass's read of the rows and its look at them
+	}{
+		{"first start", false, 0},
+		{"restart", true, 0},
+		{"first start, slow passes", false, 100 * time.Second},
+		{"restart, slow passes", true, 100 * time.Second},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const preparation = 4 * time.Minute
 				env, row := newYieldedStartEnv(t.Context(), t, preparation)
-				if tc.claim == "" {
-					if err := env.store.SetMetadataBatch(row.ID, map[string]string{
-						"pending_create_claim": "", "state": "asleep", "creation_complete_at": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
-						"wake_request": "explicit",
-					}); err != nil {
-						t.Fatal(err)
-					}
+				if tc.restart {
+					env.makeRestart(row.ID)
 				}
-				for elapsed := time.Duration(0); elapsed < preparation+30*time.Second; elapsed += 30 * time.Second {
-					env.pass()
+				env.pass()
+				for elapsed := time.Duration(0); elapsed < preparation; elapsed += 30*time.Second + tc.lag {
 					<-time.After(30 * time.Second)
+					rows := env.rows()
+					<-time.After(tc.lag)
+					env.reconcile(rows)
 				}
+				<-time.After(30 * time.Second)
 				synctest.Wait()
 				if got := env.session(row.ID); got.Status == "closed" || got.Metadata["state"] != "active" {
 					t.Errorf("session status=%q state=%q, want the same session active\nlog: %s", got.Status, got.Metadata["state"], env.stderr)
@@ -166,9 +205,245 @@ func TestPassesLeaveAWaitingStartAlone(t *testing.T) {
 				if got := env.sp.CountCalls("Start", "sky"); got != 1 {
 					t.Errorf("%d runtimes started, want 1", got)
 				}
+				if got := env.session(row.ID).Metadata["churn_count"]; got != "" && got != "0" {
+					t.Errorf("churn_count = %q, want the wait uncounted", got)
+				}
 			})
 		})
 	}
+}
+
+// TestHandoffNeedsOnePassWhenItsPreparationYields: the pass that stops a lane for
+// its handoff is the only one its fresh session needs, also when the workspace
+// is not ready at once.
+func TestHandoffNeedsOnePassWhenItsPreparationYields(t *testing.T) {
+	for _, named := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			env, session, name := newHandoffScenario(t, named, nil)
+			provider := newPreparingProvider(env.sp)
+			provider.readyAt[name] = time.Now().Add(30 * time.Second)
+			env.provider = provider
+			env.startOptions = append(env.startOptions, withAsyncStartExecution(), withAsyncStartTracker(&asyncStartTracker{}))
+
+			env.reconcileHandoff(session)
+			<-time.After(time.Minute)
+			synctest.Wait()
+
+			got, err := env.store.Get(session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !env.sp.IsRunning(name) || got.Metadata["state"] != "active" || got.Metadata["reset_committed_at"] != "" {
+				t.Errorf("named=%t: running=%t state=%q reset_committed_at=%q, want a finished handoff after one pass\nstderr: %s",
+					named, env.sp.IsRunning(name), got.Metadata["state"], got.Metadata["reset_committed_at"], env.stderr.String())
+			}
+			if attempts, _ := provider.seen(name); attempts < 2 {
+				t.Errorf("named=%t: %d attempts, want the yield and a second try", named, attempts)
+			}
+		})
+	}
+}
+
+// TestSlowPassLeavesAStartThatJustEndedAlone: the start ended after the pass had
+// read its rows, and its process is gone again. The old rows still show a start
+// under way; judging it is for the next pass, which reads what became of it.
+func TestSlowPassLeavesAStartThatJustEndedAlone(t *testing.T) {
+	for name, restart := range map[string]bool{"first start": false, "restart": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env, row := newYieldedStartEnv(t.Context(), t, 10*time.Second)
+				if restart {
+					env.makeRestart(row.ID)
+				}
+				env.pass()
+				<-time.After(5 * time.Second)
+				readAt, rows := time.Now(), env.rows()
+				<-time.After(30 * time.Second)
+				synctest.Wait()
+				if got := env.session(row.ID).Metadata["state"]; got != "active" {
+					t.Fatalf("precondition: state = %q, want the start finished", got)
+				}
+				if err := env.sp.Stop("sky"); err != nil {
+					t.Fatal(err)
+				}
+				<-time.After(100 * time.Second)
+
+				env.reconcile(rows, withRowsReadAt(readAt))
+
+				got := env.session(row.ID)
+				if got.Status == "closed" || got.Metadata["state"] != "active" || (got.Metadata["churn_count"] != "" && got.Metadata["churn_count"] != "0") {
+					t.Errorf("status=%q state=%q churn_count=%q, want the session left as its start wrote it", got.Status, got.Metadata["state"], got.Metadata["churn_count"])
+				}
+				if starts := env.sp.CountCalls("Start", "sky"); starts != 1 {
+					t.Errorf("%d runtimes started, want none by the slow pass", starts)
+				}
+			})
+		})
+	}
+}
+
+// TestResetDuringAWaitingStartDoesNotStartTwice: a pass carries out a reset that
+// arrives while a start waits. The first start hands the session back; only then
+// does a pass start it again.
+func TestResetDuringAWaitingStartDoesNotStartTwice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env, row := newYieldedStartEnv(t.Context(), t, 4*time.Minute)
+		env.makeRestart(row.ID)
+		env.pass()
+		<-time.After(2 * time.Minute)
+		if err := env.store.SetMetadata(row.ID, "restart_requested", "true"); err != nil {
+			t.Fatal(err)
+		}
+		env.pass()
+		env.pass()
+		if got := strings.Count(env.stderr.String(), string(TraceOutcomeStartEnqueued)); got != 1 {
+			t.Errorf("%d starts enqueued while the first one waits, want 1\nlog: %s", got, env.stderr)
+		}
+		<-time.After(20 * time.Second)
+		env.pass()
+		<-time.After(3 * time.Minute)
+		synctest.Wait()
+		if got := env.session(row.ID); got.Metadata["state"] != "active" || env.sp.CountCalls("Start", "sky") != 1 {
+			t.Errorf("status=%q state=%q runtimes started=%d, want the reset session started once\nlog: %s",
+				got.Status, got.Metadata["state"], env.sp.CountCalls("Start", "sky"), env.stderr)
+		}
+	})
+}
+
+// TestFinishedStartKeepsItsOwnLease: the row already shows what the start
+// wrote. A process that ran for ten minutes and ended is no rapid crash, though
+// its start ended after the pass began to read.
+func TestFinishedStartKeepsItsOwnLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env, row := newYieldedStartEnv(t.Context(), t, 0)
+		env.makeRestart(row.ID)
+		readAt := time.Now()
+		if err := env.store.SetMetadataBatch(row.ID, map[string]string{
+			"state": "active", "wake_request": "", "last_woke_at": readAt.UTC().Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env.tracker.holdStart(row.ID)()
+		rows := env.rows()
+		<-time.After(10 * time.Minute)
+		env.reconcile(rows, withRowsReadAt(readAt))
+		if got := env.session(row.ID).Metadata["wake_attempts"]; got != "" && got != "0" {
+			t.Errorf("wake_attempts = %q, want a long run not counted as a crash", got)
+		}
+	})
+}
+
+// panicStore panics when it is asked to write one bead.
+type panicStore struct {
+	beads.Store
+	id string
+}
+
+func (s *panicStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if id == s.id {
+		panic("store fault")
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// TestPanicWhilePreparingLeavesNoStartHeld: the first candidate of a batch was
+// prepared but never ran, because preparing the second one panicked.
+func TestPanicWhilePreparingLeavesNoStartHeld(t *testing.T) {
+	mem := beads.NewMemStore()
+	desired := make(map[string]TemplateParams)
+	var candidates []startCandidate
+	for _, name := range []string{"first", "second"} {
+		b, err := mem.Create(beads.Bead{
+			Title: name, Type: sessionBeadType, Labels: []string{sessionBeadLabel},
+			Metadata: map[string]string{"session_name": name, "template": name, "generation": "1", "instance_token": "token-" + name, "state": "asleep"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tp := TemplateParams{Command: "true", SessionName: name, TemplateName: name}
+		desired[name] = tp
+		candidates = append(candidates, startCandidate{info: sessiontest.SeedBead(t, b), tp: tp})
+	}
+	cfg := &config.City{Agents: []config.Agent{{Name: "first"}, {Name: "second"}}}
+	tracker := &asyncStartTracker{}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("precondition: preparing the second candidate did not panic")
+			}
+		}()
+		executePlannedStarts(context.Background(), candidates, cfg, desired, runtime.NewFake(), &panicStore{Store: mem, id: candidates[1].info.ID}, "test-city",
+			clock.Real{}, events.Discard, 0, io.Discard, io.Discard, withAsyncStartExecution(), withAsyncStartTracker(tracker))
+	}()
+	if tracker.startActiveSince(candidates[0].info.ID, time.Time{}) {
+		t.Error("a session whose start never ran counts as being started")
+	}
+}
+
+// TestStartTrackerHolds covers what a pass asks of the tracker.
+func TestStartTrackerHolds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tracker := &asyncStartTracker{}
+		early := time.Now()
+		end := tracker.holdStart("a")
+		<-time.After(time.Second)
+		if !tracker.startActiveSince("a", time.Now()) || tracker.startActiveSince("b", early) {
+			t.Error("want the running start active and no other")
+		}
+		end()
+		<-time.After(time.Second)
+		late := time.Now()
+		endSecond := tracker.holdStart("a")
+		end() // a second call of the first hold must not end the second one
+		if !tracker.startActiveSince("a", late) {
+			t.Error("the second start is no longer held")
+		}
+		endSecond()
+		if !tracker.startActiveSince("a", late) || tracker.startActiveSince("a", late.Add(time.Minute)) || tracker.startActiveSince("a", time.Time{}) {
+			t.Error("an ended start counts only for rows read before it ended")
+		}
+		tracker.forgetStartsBefore(late)
+		if !tracker.startActiveSince("a", late) {
+			t.Error("forgot a start that ended after the rows were read")
+		}
+		tracker.forgetStartsBefore(late.Add(time.Minute))
+		if tracker.startActiveSince("a", early) {
+			t.Error("kept a start older than the rows")
+		}
+	})
+}
+
+// flakyStore fails reads of one bead while broken is set.
+type flakyStore struct {
+	beads.Store
+	id     string
+	broken atomic.Bool
+}
+
+func (s *flakyStore) Get(id string) (beads.Bead, error) {
+	if id == s.id && s.broken.Load() {
+		return beads.Bead{}, errors.New("store does not answer")
+	}
+	return s.Store.Get(id)
+}
+
+// TestWaitingStartSurvivesAStoreHiccup: one failed renewal does not end the wait.
+func TestWaitingStartSurvivesAStoreHiccup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env, row := newYieldedStartEnv(t.Context(), t, time.Minute)
+		store := &flakyStore{Store: env.store, id: row.ID}
+		env.reads = store
+		env.pass()
+		<-time.After(10 * time.Second)
+		store.broken.Store(true)
+		<-time.After(20 * time.Second)
+		store.broken.Store(false)
+		<-time.After(time.Minute)
+		synctest.Wait()
+		if got := env.session(row.ID); got.Metadata["state"] != "active" || !env.sp.IsRunning("sky") {
+			t.Errorf("session status=%q state=%q, want it started\nlog: %s", got.Status, got.Metadata["state"], env.stderr)
+		}
+	})
 }
 
 // TestWaitingStartGivesUpItsPlace: while a start waits for its preparation, the
@@ -231,14 +506,27 @@ func TestYieldedStartFallsBackToThePasses(t *testing.T) {
 // session is closed or its controller stops.
 func TestYieldedStartStopsWhenItIsNoLongerWanted(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		end  func(env *yieldedStartEnv, sessionID string, cancel context.CancelFunc) error
+		name       string
+		handedBack bool // the session lives on and a pass starts it again
+		end        func(env *yieldedStartEnv, sessionID string, cancel context.CancelFunc) error
 	}{
-		{"session closed", func(env *yieldedStartEnv, id string, _ context.CancelFunc) error { return env.store.Close(id) }},
-		{"another incarnation took over", func(env *yieldedStartEnv, id string, _ context.CancelFunc) error {
+		{"session closed", false, func(env *yieldedStartEnv, id string, _ context.CancelFunc) error { return env.store.Close(id) }},
+		{"another command", false, func(env *yieldedStartEnv, id string, _ context.CancelFunc) error {
+			return env.store.SetMetadata(id, "command", "another")
+		}},
+		{"another incarnation took over", false, func(env *yieldedStartEnv, id string, _ context.CancelFunc) error {
 			return env.store.SetMetadata(id, "instance_token", "another")
 		}},
-		{"controller stopped", func(_ *yieldedStartEnv, _ string, cancel context.CancelFunc) error { cancel(); return nil }},
+		{"reset asked for", true, func(env *yieldedStartEnv, id string, _ context.CancelFunc) error {
+			return env.store.SetMetadata(id, "restart_requested", "true")
+		}},
+		{"another reset committed", true, func(env *yieldedStartEnv, id string, _ context.CancelFunc) error {
+			return env.store.SetMetadata(id, "reset_committed_at", time.Now().UTC().Format(time.RFC3339))
+		}},
+		{"another ticket bound", true, func(env *yieldedStartEnv, id string, _ context.CancelFunc) error {
+			return env.store.SetMetadata(id, beadmeta.TriggerBeadIDMetadataKey, "another")
+		}},
+		{"controller stopped", false, func(_ *yieldedStartEnv, _ string, cancel context.CancelFunc) error { cancel(); return nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -259,6 +547,9 @@ func TestYieldedStartStopsWhenItIsNoLongerWanted(t *testing.T) {
 				}
 				if !env.tracker.wait(time.Second) {
 					t.Error("the start is still waiting")
+				}
+				if got := env.session(row.ID).Metadata["state"]; got == "failed-create" && tc.handedBack {
+					t.Errorf("state = %q, want the session handed back to the passes", got)
 				}
 			})
 		})

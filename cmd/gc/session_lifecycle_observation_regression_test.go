@@ -187,6 +187,8 @@ func assertUnavailableStartRecoveryDeferred(
 	}
 	wantMetadata := maps.Clone(before)
 	wantMetadata["last_woke_at"] = ""
+	// Its turn was no verdict on the create, so it is back in the start queue.
+	wantMetadata["start_queued_at"] = clk.Now().UTC().Format(time.RFC3339)
 	if got.Status != "open" || !maps.Equal(got.Metadata, wantMetadata) {
 		t.Fatalf("session after deferred recovery: status=%q metadata=%#v, want open %#v", got.Status, got.Metadata, wantMetadata)
 	}
