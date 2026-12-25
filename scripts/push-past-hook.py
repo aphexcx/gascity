@@ -7,7 +7,11 @@ It compares HEAD with its merge base on origin's integration branch. A changed
 path or a changed line that meets a rule below refuses the push, and so does
 anything it cannot read. Otherwise it pushes the commit it checked to the
 branch's own name on origin, without force. The rules are a floor: a pass does
-not prove that a change deletes nothing.
+not prove that a change deletes nothing. Two limits of the floor:
+- a guard taken away more than three lines from the delete it guards can pass,
+  because only the lines the diff shows beside a change are read with it;
+- a new value written over an old one through the store's own calls passes, as
+  in SetMetadata(id, key, other); only an empty value is refused there.
 
 --check        judge only, push nothing
 --hook-passed  a file that says the whole hook passed on this very commit; the
@@ -61,6 +65,8 @@ PATH_ROWS = (
     (r"migrat[^/]*$|^internal/migrate/", MIGRATES),
     (r"(?:delete|remove_all|_drop|rollback|_reset)[^/]*$", REMOVES),
     (r"^examples/bd/dolt/.*backup[^/]*$", CLEARS),
+    # The scripts of the store's own pack: a forced push of a database, a flatten, an init over a store that is there.
+    (r"^examples/bd/.*\.(?:sh|py)$", CLEARS),
 )
 
 _VERB = (
@@ -71,7 +77,7 @@ _VERB = (
 LINE_ROWS = (
     # Calls: os.RemoveAll(x), store.Delete(id), wispPurge(ctx). The slices and maps helpers work in memory.
     (rf"(?<!slices\.)(?<!maps\.)\b\w*{_VERB}(?:[A-Z_]\w*)?\(|\bos\.(?:Remove(?:All)?|remove|unlink|rmdir)\b", REMOVES),
-    (r"\b(?:rmtree|rmdir|rm(?:Sync)?)\(|\bRemove[A-Z]\w*:", REMOVES),
+    (r"\b(?:rmtree|rmdir|rm(?:Sync)?)\(|\bRemove[A-Z]\w*:|\.Remove[A-Z]\w*\s*=(?!=)", REMOVES),
     # Commands, typed in a shell or given word by word: git worktree remove, "reset", "--hard", /bin/rm, and Make's @rm.
     (r"(?:^|[\s;&|(`'\"/@])(?:rm|rmdir|unlink|shred)\s+[-\"'$/~*{\w.]|\s--?delete\b", REMOVES),
     (r"[\"'](?:delete|remove|rm|prune|purge|wipe|drop)[\"']", REMOVES),
@@ -87,7 +93,8 @@ LINE_ROWS = (
     # A branch or a tag moved by force: git checkout -B main origin/main, git update-ref refs/heads/x FETCH_HEAD, git tag -f edge.
     (r"\bcheckout\s+(?:.*\s)?-\w*B\b|\bupdate-ref\s+[\"'$\w]|(?:^|\s)tag\s+(?:.*\s)?(?:-[a-z]?f[a-z]?|--force)\b", CLEARS),
     (r"\breflog\s+expire\b|\bstash\s+(?:drop|clear)\b", REMOVES),
-    (r"\b(?:bd|gc|kubectl|docker|helm)\b.*\s(?:delete|purge|prune|rm|uninstall)\b", REMOVES),
+    # The tool may stand in a variable: "${KUBECTL[@]}" delete pod, "$GC_BIN" delete.
+    (r"\b(?i:bd|gc|kubectl|docker|helm)(?:_\w+)?\b.*\s(?:delete|purge|prune|rm|uninstall)\b", REMOVES),
     (r"(?i:\bDELETE\b.*\bFROM\b|\bDOLT_(?:GC|RESET|CLEAN|PURGE\w*)\b|\bdolt\s+(?:gc|reset|clean)\b)|\bTRUNCATE\s+\w", REMOVES),
     (r"(?i)\bDOLT_BRANCH\(.*\W-d\b", REMOVES),
     # Stored fields set to nothing: Metadata[key] = "", b.Assignee = "", {holdKey: ""}, stringPtr(""), --assignee "",
@@ -96,7 +103,8 @@ LINE_ROWS = (
     (r"--unset-metadata|--[\w-]+[\"']?[=,\s]\s*(?:\"\"|'')|[=:,]\s*&?(?:empty|unassigned)\s*(?:[,)}]|$)", CLEARS),
     (r"[=:,]\s*(?:&(?:none|blank)|new\(string\))\s*(?:[,)}]|$)", CLEARS),
     # Files written over: Go, Python and JavaScript calls, then the shell. Truncate with a time rounds a clock.
-    (r"\b\w*[Ww]riteFile\w*\(|\bO_TRUNC\b|\bos\.Create\(|\.[Rr]ename\(|\.[Tt]runcate\((?!.*\btime\.)", CLEARS),
+    # A rename may land on a file that is there, whatever the call is named: infraMigrationRename(, fs.renameSync(.
+    (r"\b\w*(?:(?:[Ww]rite|[Rr]eplace)File|[Rr]ename)\w*\(|\bO_TRUNC\b|\bos\.Create\(|\.[Tt]runcate\((?!.*\btime\.)", CLEARS),
     (r"\bopen\([^)]*[\"']w|\.write_(?:text|bytes)\(|\bos\.replace\(|\bshutil\.move\(", CLEARS),
     (r"(?:^|[\s;&|(/])(?:mv|cp|tee|truncate)\s+[-\"'$/~{\w.]|\bsed\s+-i", CLEARS),
     (r"(?:^|[^0-9&>=-])>\s*[\"']?\$|(?:^|\s)>\s*[\"']?(?:~|/(?!dev/))", CLEARS),
