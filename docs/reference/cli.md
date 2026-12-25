@@ -5017,7 +5017,9 @@ A routed bead no worker will claim (blocked by another bead, open with a
 shipped gc.work_outcome, assigned to somebody the target does not serve, or
 routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
 cause and exits 4. --reassign releases the bead before routing it: it clears
-the assignee, a park, and the record an ended run left on it.
+the assignee, a park, and the record an ended run left on it, whose old
+values it keeps in gc.reassign_log on the bead. It refuses a bead in progress,
+which its holder has to release first.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
@@ -5043,7 +5045,7 @@ gc sling [target] <bead-or-formula-or-text> [flags]
 | `--nudge` | bool |  | nudge target after routing |
 | `--on` | string |  | attach wisp from formula to bead before routing |
 | `--owned` | bool |  | mark auto-convoy as owned (skip auto-close) |
-| `--reassign` | bool |  | clear any existing human assignee before routing (for human→pool handoff) |
+| `--reassign` | bool |  | release the bead before routing: clear its assignee, a park, and an ended run's record, whose old values stay in gc.reassign_log |
 | `--scope-kind` | string |  | logical workflow scope kind for formulas v2 launches |
 | `--scope-ref` | string |  | logical workflow scope ref for formulas v2 launches |
 | `--stdin` | bool |  | read bead text from stdin (first line = title, rest = description) |

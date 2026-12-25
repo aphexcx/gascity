@@ -132,7 +132,7 @@ func TestSlingNotClaimableNamesCauseAndExits4(t *testing.T) {
 }
 
 func TestSlingNotClaimableShippedOpenTicket(t *testing.T) {
-	const wantLine = "NOT CLAIMABLE: wk-again is open but its gc.work_outcome is shipped from an earlier round; re-sling with --reassign to clear it"
+	const wantLine = "NOT CLAIMABLE: wk-again is open but its gc.work_outcome is shipped from an earlier round; close it if that work is done, or re-sling with --reassign to have it done again"
 	for targetName, target := range slingClaimabilityTargets() {
 		t.Run(targetName, func(t *testing.T) {
 			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
@@ -260,7 +260,7 @@ func TestSlingCommandPathNotClaimable(t *testing.T) {
 		if !payload.Routed {
 			t.Errorf("routed = false, want true: the route is written")
 		}
-		want := "NOT CLAIMABLE: wk-again is open but its gc.work_outcome is shipped from an earlier round; re-sling with --reassign to clear it"
+		want := "NOT CLAIMABLE: wk-again is open but its gc.work_outcome is shipped from an earlier round; close it if that work is done, or re-sling with --reassign to have it done again"
 		found := false
 		for _, w := range payload.Warnings {
 			if w == want {

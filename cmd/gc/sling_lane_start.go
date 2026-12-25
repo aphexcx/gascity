@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/agentutil"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sling"
@@ -69,6 +70,9 @@ func (s laneSeat) runs(template *config.Agent, episodes map[string]session.Start
 		}
 	}
 	for _, info := range s.sessions {
+		if isManualSessionInfoForAgent(info, template) {
+			continue // no routed ticket starts an operator's session, so its hold is not the lane's
+		}
 		// A session that exists and will not wake counts on its own record, which
 		// the reconciler resets when the hold ends.
 		until, ok := parseRFC3339Metadata(info.QuarantinedUntil)
@@ -98,10 +102,11 @@ func (s laneSeat) startedAfter(template *config.Agent, t time.Time) bool {
 }
 
 // laneSeats returns the seats that serve work routed to template: its pool slots,
-// or its always-on named sessions where those take the place of pool demand. A
-// template with no session cap always has another slot to start, so it has no seats
-// to judge.
-func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agent, sessions []session.Info) ([]laneSeat, error) {
+// its always-on named sessions where those take the place of pool demand, or both.
+// For a ticket assigned to one of template's named sessions, assignedTo is that
+// session's identity and its seat is the only one. A template with no session cap
+// always has another slot to start, so it has no seats to judge.
+func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agent, assignedTo string, sessions []session.Info) ([]laneSeat, error) {
 	qualified := template.QualifiedName()
 	var own []session.Info
 	for _, info := range sessions {
@@ -110,6 +115,7 @@ func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agen
 		}
 	}
 	var always []laneSeat
+	alwaysIdentities := make(map[string]bool)
 	var onDemand []laneEpisodeName
 	for i := range cfg.NamedSessions {
 		named := &cfg.NamedSessions[i]
@@ -118,7 +124,7 @@ func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agen
 		}
 		identity := named.QualifiedName()
 		name := config.NamedSessionRuntimeName(cityName, cfg.Workspace, identity)
-		if named.ModeOrDefault() != "always" {
+		if assignedTo != identity && named.ModeOrDefault() != "always" {
 			onDemand = append(onDemand, laneEpisodeName{name: name})
 			continue
 		}
@@ -128,7 +134,11 @@ func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agen
 				seat.sessions = append(seat.sessions, info)
 			}
 		}
+		if assignedTo == identity {
+			return []laneSeat{seat}, nil
+		}
 		always = append(always, seat)
+		alwaysIdentities[identity] = true
 	}
 	// An always-on named session replaces the default pool demand; a scale check or
 	// a minimum of the template's own still starts pool slots beside it.
@@ -145,7 +155,21 @@ func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agen
 	if err != nil {
 		return nil, err
 	}
-	seats := make([]laneSeat, 0, *limit)
+	seats := make([]laneSeat, 0, len(always)+*limit)
+	_, held := canonicalSingletonAliasHeldTemplates(cfg, own)[qualified]
+	for _, seat := range always {
+		// Beside pool slots, a named session takes routed work only where the route
+		// carries its own name (the work query's self-route rule).
+		if seat.identity != qualified {
+			continue
+		}
+		// Its session holds the one place of a one-session lane, so no pool slot
+		// starts there.
+		if held && len(seat.sessions) > 0 {
+			return []laneSeat{seat}, nil
+		}
+		seats = append(seats, seat)
+	}
 	for slot := 1; slot <= *limit; slot++ {
 		_, identity, poolSlot := poolDesiredRequestIdentity(&template, slot)
 		seat := laneSeat{identity: identity, names: []laneEpisodeName{{name: poolStartupHealthEpisodeKey(identity, qualified), serves: true}}}
@@ -160,7 +184,11 @@ func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agen
 		}
 		if *limit == 1 {
 			seat.names = append(seat.names, onDemand...)
-			seat.sessions = own
+			for _, info := range own {
+				if !alwaysIdentities[namedSessionIdentityInfo(info)] {
+					seat.sessions = append(seat.sessions, info)
+				}
+			}
 		} else {
 			for _, info := range own {
 				if strings.TrimSpace(info.AgentName) == identity {
@@ -236,23 +264,23 @@ func startRecordsWithin(limit time.Duration, read func() (sling.StartRecords, er
 	}
 }
 
-// slingLaneCannotStartLine returns the NOT CLAIMABLE line for a ticket routed to a
-// lane none of whose sessions can start. Failures that leave the ticket a chance,
-// on one slot of several or within what a single ticket can cause, are a warning on
-// stderr. The recorded error text is never printed: provider errors can carry
-// credentials (see startupHealthEpisodesCheck.Run).
-func slingLaneCannotStartLine(target config.Agent, deps slingDeps, beadID string, stderr io.Writer) (string, bool) {
+// slingCannotStartLine returns the NOT CLAIMABLE line for a ticket routed to
+// template when none of the sessions that can serve it can start: the lane's, or
+// the one named session assignedTo when the ticket is assigned to it. Failures that
+// leave the ticket a chance, on one slot of several or within what a single ticket
+// can cause, are a warning on stderr. The recorded error text is never printed:
+// provider errors can carry credentials (see startupHealthEpisodesCheck.Run).
+func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDeps, ticket beads.Bead, stderr io.Writer) (string, bool) {
 	if deps.StartRecords == nil || deps.Cfg == nil {
 		return "", false
 	}
-	template := slingRouteTemplate(deps.Cfg, target)
 	records, err := startRecordsWithin(slingStartRecordsTimeout, deps.StartRecords)
 	var seats []laneSeat
 	if err == nil {
-		seats, err = laneSeats(deps.Cfg, deps.CityName, deps.CityPath, template, records.Sessions)
+		seats, err = laneSeats(deps.Cfg, deps.CityName, deps.CityPath, template, assignedTo, records.Sessions)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "gc sling: routed %s but could not read whether %s can start: %v\n", beadID, template.QualifiedName(), err) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc sling: routed %s but could not read whether %s can start: %v\n", ticket.ID, template.QualifiedName(), err) //nolint:errcheck // best-effort stderr
 		return "", false
 	}
 	episodes := make(map[string]session.StartupHealthEpisode, len(records.Episodes))
@@ -279,12 +307,16 @@ func slingLaneCannotStartLine(target config.Agent, deps slingDeps, beadID string
 			}
 		}
 	}
+	if blocking != nil && blocked == len(seats) && assignedTo != "" {
+		return fmt.Sprintf("NOT CLAIMABLE: %s is assigned to %q, which cannot start: %s; repair it, or re-sling with --reassign to release the ticket",
+			ticket.ID, ticket.Assignee, blocking.describe(now)), true
+	}
 	if blocking != nil && blocked == len(seats) {
 		return fmt.Sprintf("NOT CLAIMABLE: lane %s cannot start: %s; repair the lane, or sling %s to another one",
-			template.QualifiedName(), blocking.describe(now), beadID), true
+			template.QualifiedName(), blocking.describe(now), ticket.ID), true
 	}
 	for _, run := range runs {
-		fmt.Fprintf(stderr, "warning: %s has %s; %s waits if its next start fails too\n", run.identity, run.describe(now), beadID) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "warning: %s has %s; %s waits if its next start fails too\n", run.identity, run.describe(now), ticket.ID) //nolint:errcheck // best-effort stderr
 	}
 	return "", false
 }

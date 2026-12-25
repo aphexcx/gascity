@@ -60,26 +60,53 @@ func slingNotClaimableLine(opts slingOpts, deps slingDeps, result sling.SlingRes
 	return "", false
 }
 
-// slingTargetWillNotServeLine names why the target leaves a ready ticket alone: it
-// is assigned to somebody the target does not serve, which the route to a
-// one-session lane does not refuse, or the target cannot start. An agent with its
-// own sling_query may assign the ticket itself, so its assignee is not judged.
+// slingTargetWillNotServeLine names why the target leaves the ticket alone: it is
+// assigned to somebody the target does not serve, which the route to a one-session
+// lane does not refuse, or the target cannot start. An agent with its own
+// sling_query may assign the ticket itself, so its assignee is not judged.
 func slingTargetWillNotServeLine(target config.Agent, deps slingDeps, ticket beads.Bead, stderr io.Writer) (string, bool) {
-	if ticket.Status != "open" {
+	inProgress := ticket.Status == "in_progress"
+	if ticket.Status != "open" && !inProgress {
 		return "", false
 	}
-	if !sling.IsCustomSlingQuery(target) {
+	template := slingRouteTemplate(deps.Cfg, target)
+	named := slingAssignedNamedSession(deps, template, strings.TrimSpace(ticket.Assignee))
+	if named == "" && !sling.IsCustomSlingQuery(target) {
 		served, err := sling.AssigneeServedByTarget(ticket, target, deps)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc sling: routed %s but could not read whether %s serves its assignee: %v\n", ticket.ID, target.QualifiedName(), err) //nolint:errcheck // best-effort stderr
 			return "", false
+		}
+		if !served && inProgress {
+			// A --reassign refuses a ticket in progress, so it is not named as a cure.
+			return fmt.Sprintf("NOT CLAIMABLE: %s is in progress with %q, so %s will not claim it; its holder has to release or close it (gc releases it when the holder's session has ended)",
+				ticket.ID, ticket.Assignee, target.QualifiedName()), true
 		}
 		if !served {
 			return fmt.Sprintf("NOT CLAIMABLE: %s is assigned to %q, so %s will not claim it; re-sling with --reassign to release it",
 				ticket.ID, ticket.Assignee, target.QualifiedName()), true
 		}
 	}
-	return slingLaneCannotStartLine(target, deps, ticket.ID, stderr)
+	if inProgress {
+		return "", false // the target's own session has it, so no start is needed
+	}
+	return slingCannotStartLine(template, named, deps, ticket, stderr)
+}
+
+// slingAssignedNamedSession returns the identity of the template's configured named
+// session that assignee names, or "". That session alone serves the ticket, also
+// before its first session exists. The controller starts it for its qualified and
+// its runtime name, not for the bare name of an imported one.
+func slingAssignedNamedSession(deps slingDeps, template config.Agent, assignee string) string {
+	spec, ok := findNamedSessionSpecForAssignee(deps.Cfg, deps.CityName, assignee)
+	if !ok || namedSessionBackingTemplate(spec) != template.QualifiedName() {
+		return ""
+	}
+	identity := spec.Named.QualifiedName()
+	if assignee != identity && assignee != config.NamedSessionRuntimeName(deps.CityName, deps.Cfg.Workspace, identity) {
+		return ""
+	}
+	return identity
 }
 
 // stampNotClaimableDispatch writes the gc.dispatch_at / gc.dispatch_by stamp
@@ -110,7 +137,7 @@ func slingRoutedTheTicket(opts slingOpts, result sling.SlingResult) bool {
 func formatSlingNotClaimable(id string, exclusion beads.ReadyExclusion) string {
 	switch exclusion.Kind {
 	case beads.ReadyExclusionShipped:
-		return fmt.Sprintf("NOT CLAIMABLE: %s is open but its %s is %s from an earlier round; re-sling with --reassign to clear it",
+		return fmt.Sprintf("NOT CLAIMABLE: %s is open but its %s is %s from an earlier round; close it if that work is done, or re-sling with --reassign to have it done again",
 			id, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeShipped)
 	default:
 		return fmt.Sprintf("NOT CLAIMABLE: %s is blocked by %s (%s)", id, exclusion.BlockedBy.ID,

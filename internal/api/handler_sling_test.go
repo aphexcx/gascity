@@ -127,6 +127,37 @@ func TestSlingReassignLogNamesTheAPI(t *testing.T) {
 	}
 }
 
+// The answer to a reassign that fails after the release names the ticket it freed.
+func TestSlingReassignSaysTheTicketWasReleasedWhenTheRouteFails(t *testing.T) {
+	h, state := newSlingTestServer(t)
+	mem := beads.NewMemStore()
+	b, err := mem.Create(beads.Bead{Title: "test task", Type: "task", Assignee: "someone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.stores["myrig"] = routeRefusingStore{mem}
+
+	body := `{"target":"myrig/worker","bead":"` + b.ID + `","reassign":true}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newPostRequest(cityURL(state, "/sling"), strings.NewReader(body)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", rec.Code, rec.Body.String())
+	}
+	if want := b.ID + " was released by --reassign, but its sling failed"; !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("body = %s, want %q", rec.Body.String(), want)
+	}
+}
+
+// routeRefusingStore takes every write but the route's.
+type routeRefusingStore struct{ *beads.MemStore }
+
+func (s routeRefusingStore) SetMetadata(id, key, value string) error {
+	if key == beadmeta.RoutedToMetadataKey {
+		return errors.New("store contention")
+	}
+	return s.MemStore.SetMetadata(id, key, value)
+}
+
 func TestSlingRefusesCityStoreBeadToRigTarget(t *testing.T) {
 	h, state := newSlingTestServer(t)
 	state.cfg.Workspace.Prefix = "gc"

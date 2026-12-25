@@ -5072,7 +5072,7 @@ type SlingInputBody struct {
 	// Owned Mark the routed bead as owned by the target.
 	Owned *bool `json:"owned,omitempty"`
 
-	// Reassign Clear any existing human assignee on the bead before routing, so a bead claimed via bd update --claim is handed to the target's pool.
+	// Reassign Release the bead before routing: clear its assignee, a park and an ended run's record, whose old values stay in gc.reassign_log on the bead. A bead in progress is refused; its holder releases it first.
 	Reassign *bool `json:"reassign,omitempty"`
 
 	// Rig Rig name.

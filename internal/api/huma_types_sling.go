@@ -24,7 +24,7 @@ type SlingInput struct {
 		ScopeKind      string            `json:"scope_kind,omitempty" doc:"Scope kind (city or rig)."`
 		ScopeRef       string            `json:"scope_ref,omitempty" doc:"Scope reference."`
 		Force          bool              `json:"force,omitempty" doc:"Bypass cross-rig guards; for direct bead routes, also bypass missing-bead validation. Formula-backed graph routes may replace existing live workflow roots but still require the source bead to exist."`
-		Reassign       bool              `json:"reassign,omitempty" doc:"Clear any existing human assignee on the bead before routing, so a bead claimed via bd update --claim is handed to the target's pool."`
+		Reassign       bool              `json:"reassign,omitempty" doc:"Release the bead before routing: clear its assignee, a park and an ended run's record, whose old values stay in gc.reassign_log on the bead. A bead in progress is refused; its holder releases it first."`
 		Merge          string            `json:"merge,omitempty" doc:"Merge strategy: direct, mr, or local."`
 		NoConvoy       bool              `json:"no_convoy,omitempty" doc:"Do not create an auto-convoy for the routed bead."`
 		Owned          bool              `json:"owned,omitempty" doc:"Mark the routed bead as owned by the target."`

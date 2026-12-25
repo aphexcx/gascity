@@ -647,7 +647,11 @@ func CheckBeadStateWithOptions(q BeadQuerier, beadID string, a config.Agent, dep
 	if err != nil {
 		return BeadCheckResult{}
 	}
+	return checkBeadState(q, beadID, b, a, deps, opts)
+}
 
+// checkBeadState is CheckBeadStateWithOptions for a bead already read.
+func checkBeadState(q BeadQuerier, beadID string, b beads.Bead, a config.Agent, deps SlingDeps, opts BeadCheckOptions) BeadCheckResult {
 	if IsCustomSlingQuery(a) {
 		return BeadCheckResult{Warnings: routedStateWarnings(b, beadID)}
 	}
@@ -710,14 +714,9 @@ func assigneeIsOwnPoolSession(assignee, target string, getters ...BeadQuerier) b
 }
 
 // AssigneeServedByTarget reports whether target a's own sessions pick up b as it
-// is assigned: b is unassigned, or its assignee is the target, one of its open
-// sessions, or a configured named session backed by it, which picks up its
-// assigned work even before its first session exists.
+// is assigned: b is unassigned, or its assignee is the target or one of its open
+// sessions. A configured named session with no session yet is not known here.
 func AssigneeServedByTarget(b beads.Bead, a config.Agent, deps SlingDeps) (bool, error) {
-	named := config.FindNamedSession(deps.Cfg, strings.TrimSpace(b.Assignee))
-	if named != nil && named.TemplateQualifiedName() == a.QualifiedName() {
-		return true, nil
-	}
 	return beadAssignedToTarget(b, a, deps)
 }
 
