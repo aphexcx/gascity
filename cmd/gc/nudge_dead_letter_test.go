@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -696,7 +697,7 @@ func TestNudgeDeadLetterCapWaitDispatchBeforeRepair(t *testing.T) {
 	if err != nil || len(state.Dead) != 0 {
 		t.Fatalf("cap did not persist payload deletion: state=%+v err=%v", state, err)
 	}
-	if len(state.Tombstones) != 1 || !state.Tombstones[0].RepairPending || !state.Tombstones[0].DeletedAt.Equal(capTime) || !nudgeQueueHasWork(&state) {
+	if len(state.Tombstones) != 1 || !state.Tombstones[0].RepairPending || !state.Tombstones[0].DeletedAt.Equal(capTime) || !nudgeQueueNeedsStore(&state, capTime) {
 		t.Fatalf("pending repair not persisted or maintenance would skip it: %+v", state)
 	}
 	if !queuedNudgeExists(&state, waitNudgeID(wait)) {
@@ -763,7 +764,7 @@ func TestNudgeDeadLetterCapWaitDispatchBeforeRepair(t *testing.T) {
 		t.Fatalf("receipt expired before one hour from repair: %+v", state)
 	}
 	state = maintain(recoveredAt.Add(nudgequeue.DispositionRetention))
-	if len(state.Tombstones) != 0 || nudgeQueueHasWork(&state) {
+	if len(state.Tombstones) != 0 || nudgeQueueNeedsStore(&state, recoveredAt.Add(nudgequeue.DispositionRetention)) {
 		t.Fatalf("repaired receipt retained after its hour: %+v", state)
 	}
 	if strings.Count(warnings.String(), "retention cap") != 1 || mailCalls != 0 {
@@ -1307,5 +1308,85 @@ func TestNudgeReplayAtCapUsesOneTransactionTime(t *testing.T) {
 	state, err = nudgequeue.LoadState(dir)
 	if err != nil || len(state.Pending) != 1 || len(state.Dead) != 1 || calls != 0 || warnings.Len() != 0 {
 		t.Fatalf("successful replay reported lost: state=%+v err=%v calls=%d warnings=%s", state, err, calls, &warnings)
+	}
+}
+
+// countingNudgeLookupStore counts the shadow reads a maintenance pass makes.
+type countingNudgeLookupStore struct {
+	*beads.MemStore
+	lookups []string
+	fail    map[string]bool
+}
+
+func (s *countingNudgeLookupStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	id := strings.TrimPrefix(q.Label, "nudge:")
+	s.lookups = append(s.lookups, id)
+	if s.fail[id] {
+		return nil, errors.New("shadow lookup unavailable")
+	}
+	return s.MemStore.List(q)
+}
+
+// TestSettledDeadLetterShadowIsReadOnce pins the cost of a dead letter that
+// waits out its seven days: once a pass has seen its shadow bead closed, later
+// passes leave the bead alone. Every enqueue, claim and release runs this pass
+// with the queue locked, so a read per dead letter per pass is what made
+// senders time out on the lock.
+func TestSettledDeadLetterShadowIsReadOnce(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	store := &countingNudgeLookupStore{MemStore: beads.NewMemStore(), fail: map[string]bool{"unread": true}}
+	nudges := beads.NudgesStore{Store: store}
+	state := nudgeQueueState{}
+	for _, id := range []string{"closed", "open", "unread"} {
+		item := newQueuedNudgeWithOptions("worker", "text", "session", now.Add(-time.Hour), queuedNudgeOptions{ID: id})
+		beadID, _, err := ensureQueuedNudgeBead(nudges, item)
+		if err != nil && !store.fail[id] {
+			t.Fatal(err)
+		}
+		if beadID == "" {
+			beadID = "shadow-" + id
+		}
+		item.BeadID, item.DeadAt, item.LastError = beadID, now.Add(-time.Minute), "expired"
+		if id == "closed" {
+			if err := nudgeFrontDoor(nudges).Terminalize(item, "expired", "expired", "", now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		state.Dead = append(state.Dead, item)
+	}
+	pass := func(at time.Time) []string {
+		t.Helper()
+		store.lookups = nil
+		if err := pruneDeadQueuedNudges("", &state, nudgeFrontDoor(nudges), at, noMaintenanceDeadline()); err != nil {
+			t.Fatal(err)
+		}
+		// Every pass ends in a queue write and the next begins with a read.
+		data, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state = nudgeQueueState{}
+		if err := json.Unmarshal(data, &state); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(store.lookups)
+		return slices.Compact(store.lookups)
+	}
+
+	if got := pass(now); !slices.Equal(got, []string{"closed", "open", "unread"}) {
+		t.Fatalf("first pass read %v, want every shadow", got)
+	}
+	if got := pass(now.Add(time.Minute)); !slices.Equal(got, []string{"unread"}) {
+		t.Fatalf("second pass read %v, want only the shadow no pass has settled", got)
+	}
+	if len(state.Dead) != 3 {
+		t.Fatalf("dead letters = %+v, want all three kept for recovery", state.Dead)
+	}
+	// Past its recovery window a settled dead letter goes without a read.
+	if got := pass(now.Add(nudgequeue.DeadLetterRetention + time.Hour)); !slices.Equal(got, []string{"unread"}) {
+		t.Fatalf("pass at the cap read %v, want only the unsettled shadow", got)
+	}
+	if len(state.Dead) != 0 || len(state.Tombstones) != 1 || state.Tombstones[0].ID != "unread" {
+		t.Fatalf("at the cap: dead=%+v tombstones=%+v, want one repair kept", state.Dead, state.Tombstones)
 	}
 }

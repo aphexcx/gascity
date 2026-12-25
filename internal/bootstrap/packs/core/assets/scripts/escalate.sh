@@ -107,7 +107,8 @@ RECIPIENT="${GC_ESCALATION_RECIPIENT:-human}"
 # it, so there is nothing to wake and the flag would fail against it.
 #
 # The send is bounded because a wake can outlive the send it follows, and an
-# escalation hanging here would stall the maintenance run that raised it.
+# escalation hanging here would stall the maintenance run that raised it. The
+# default lets gc's own tries for a busy nudge queue, 40 seconds, run out first.
 # Delivery is best-effort either way, so nothing that must survive belongs only
 # in this mail.
 NOTIFY_ARGS=""
@@ -115,11 +116,11 @@ if [ "$RECIPIENT" != "human" ]; then
     NOTIFY_ARGS="--notify"
 fi
 
-ESCALATE_SEND_TIMEOUT_SECS="${GC_ESCALATE_SEND_TIMEOUT_SECS:-30}"
+ESCALATE_SEND_TIMEOUT_SECS="${GC_ESCALATE_SEND_TIMEOUT_SECS:-60}"
 case "$ESCALATE_SEND_TIMEOUT_SECS" in
-    ''|*[!0-9]*) ESCALATE_SEND_TIMEOUT_SECS=30 ;;
+    ''|*[!0-9]*) ESCALATE_SEND_TIMEOUT_SECS=60 ;;
     *[1-9]*) ;;
-    *) ESCALATE_SEND_TIMEOUT_SECS=30 ;;
+    *) ESCALATE_SEND_TIMEOUT_SECS=60 ;;
 esac
 # GC_ESCALATE_NOW_EPOCH pins the clock for tests only. A deployment that sets
 # it freezes "now", so an unchanged incident would never be reminded.
@@ -197,6 +198,13 @@ if command -v timeout >/dev/null 2>&1; then
 else
     # shellcheck disable=SC2086 # NOTIFY_ARGS is a controlled empty-or-one-flag string
     gc mail send "$RECIPIENT" $NOTIFY_ARGS -s "$SUBJECT" -m "$MESSAGE" || send_rc=$?
+fi
+
+# gc's exit 4 says the mail is stored and only the wake was not requested; gc
+# has named the reason on stderr. The escalation landed, as above.
+if [ "$send_rc" -eq 4 ]; then
+    echo "escalate: mail to $RECIPIENT sent; gc could not request its wake" >&2
+    send_rc=0
 fi
 
 # Only a delivered escalation is recorded, so a failed send is retried by the
