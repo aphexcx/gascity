@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -717,6 +720,7 @@ func TestRecoverManagedDoltTimeoutThenRefusal(t *testing.T) {
 
 type busyRecoveryFixture struct {
 	city, stamp string
+	listener    net.Listener
 	port        int
 	now         time.Time
 	owned       func(int, managedDoltRuntimeLayout) (bool, error)
@@ -731,11 +735,12 @@ func newBusyRecoveryFixture(t *testing.T) *busyRecoveryFixture {
 	port := listener.Addr().(*net.TCPAddr).Port
 	writeRecoveryRuntimeState(t, city, os.Getpid(), port)
 	f := &busyRecoveryFixture{
-		city:  city,
-		stamp: filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "busy-since"),
-		port:  port,
-		now:   time.Unix(1_700_000_000, 123).UTC(),
-		owned: func(int, managedDoltRuntimeLayout) (bool, error) { return true, nil },
+		city:     city,
+		stamp:    filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "busy-since"),
+		listener: listener,
+		port:     port,
+		now:      time.Unix(1_700_000_000, 123).UTC(),
+		owned:    func(int, managedDoltRuntimeLayout) (bool, error) { return true, nil },
 	}
 	oldNow := providerRecoverNow
 	providerRecoverNow = func() time.Time { return f.now }
@@ -743,11 +748,18 @@ func newBusyRecoveryFixture(t *testing.T) *busyRecoveryFixture {
 	return f
 }
 
+// probeAnswer is what a probe hears: the read-only state, or an error.
+type probeAnswer struct {
+	readOnly string
+	err      error
+}
+
 // recoveryScript is what one recover meets. Health and read-only answers are
 // the old server's; a start that succeeds replaces them.
 type recoveryScript struct {
-	port       int     // requested port, the fixture's when zero
-	queryErrs  []error // one per query probe, the last repeating
+	port       int         // requested port, the fixture's when zero
+	otherPort  probeAnswer // what any port but the fixture's answers
+	queryErrs  []error     // one per query probe, the last repeating
 	readOnly   string
 	healthErr  error
 	stopErr    error
@@ -764,12 +776,18 @@ func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltReco
 	}
 	var calls []string
 	ops := managedDoltRecoveryOps{
-		queryProbe: func(string, string, string) error {
+		queryProbe: func(_, port, _ string) error {
+			if port != strconv.Itoa(f.port) && s.otherPort != (probeAnswer{}) {
+				return s.otherPort.err
+			}
 			err := s.queryErrs[min(f.probes, len(s.queryErrs)-1)]
 			f.probes++
 			return err
 		},
-		healthCheck: func(string, string, string) (managedDoltSQLHealthReport, error) {
+		healthCheck: func(_, port, _ string) (managedDoltSQLHealthReport, error) {
+			if port != strconv.Itoa(f.port) && s.otherPort != (probeAnswer{}) {
+				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: s.otherPort.readOnly}, nil
+			}
 			return managedDoltSQLHealthReport{QueryReady: s.healthErr == nil, ReadOnly: s.readOnly}, s.healthErr
 		},
 		stop: func(string, string) (managedDoltStopReport, error) {
@@ -777,13 +795,14 @@ func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltReco
 			return managedDoltStopReport{}, s.stopErr
 		},
 		preflightCleanup: func(string) error { calls = append(calls, "cleanup"); return nil },
-		start: func(string, string, string, string, string, time.Duration) (managedDoltStartReport, error) {
+		start: func(_, _, port, _, _ string, _ time.Duration) (managedDoltStartReport, error) {
 			calls = append(calls, "start")
 			if s.startErr != nil {
 				return managedDoltStartReport{}, s.startErr
 			}
-			s.readOnly, s.healthErr = "false", s.restartErr
-			return managedDoltStartReport{Ready: true, Port: f.port}, nil
+			s.readOnly, s.healthErr, s.otherPort = "false", s.restartErr, probeAnswer{}
+			startedPort, err := strconv.Atoi(port)
+			return managedDoltStartReport{Ready: true, Port: startedPort}, err
 		},
 		publish: func(string) error { calls = append(calls, "publish"); return nil },
 		failedCleanup: func(_ string, _, _ int, cause error) error {
@@ -1295,4 +1314,236 @@ func TestRecoverManagedDolt_ProceedsWhenHealthCheckErrors(t *testing.T) {
 	if report.Ready {
 		t.Error("expected Ready=false when health check errors")
 	}
+}
+
+// clientDialError is what Go's net package returns when connect fails with errno.
+func clientDialError(errno syscall.Errno) error {
+	return &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", errno)}
+}
+
+// A client that fails on its own side has learned nothing about the store. It
+// changes nothing, however long it fails. It starts no busy minute, and leaves
+// the recovery reservation to a client that can judge.
+func TestRecoverManagedDoltClientFaultLeavesTheStore(t *testing.T) {
+	faults := map[string]error{
+		"no dolt program":   &exec.Error{Name: "dolt", Err: exec.ErrNotFound},
+		"no process to ask": &fs.PathError{Op: "fork/exec", Path: "dolt", Err: syscall.ENOEXEC},
+	}
+	for _, errno := range []syscall.Errno{
+		syscall.EADDRNOTAVAIL, syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM, syscall.EAGAIN,
+		syscall.EPERM, syscall.EACCES, syscall.ENETDOWN, syscall.ENETUNREACH, syscall.EHOSTUNREACH,
+	} {
+		faults[errno.Error()] = clientDialError(errno)
+	}
+	for name, fault := range faults {
+		t.Run(name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			statePath := providerManagedDoltStatePath(f.city)
+			before, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if !reserveProviderRecover(f.city) {
+					t.Fatal("no reservation after the cooldown")
+				}
+				calls, report, err := f.attempt(recoveryScript{queryErrs: []error{fault}})
+				if calls != "" || report.Busy || report.Healthy || report.Restarted || !errors.Is(err, fault) {
+					t.Fatalf("calls=%q report=%+v err=%v, want nothing done and the client's own error", calls, report, err)
+				}
+				if !reserveProviderRecover(f.city) {
+					t.Fatal("a recovery that judged nothing kept the reservation")
+				}
+				f.now = f.now.Add(2 * managedDoltBusyLimit)
+			}
+			f.checkNoStreak(t)
+			if after, err := os.ReadFile(statePath); err != nil || string(after) != string(before) {
+				t.Errorf("runtime state = %q, %v, want it untouched: %q", after, err, before)
+			}
+		})
+	}
+}
+
+// The last probe before a stop can fail on the client's side as well.
+func TestRecoverManagedDoltClientFaultOnTheLastProbe(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.startExpiredStreak(t)
+	fault := clientDialError(syscall.EADDRNOTAVAIL)
+	calls, report, err := f.attempt(recoveryScript{queryErrs: []error{context.DeadlineExceeded, fault}})
+	if calls != "" || report.Busy || f.probes != 2 || !errors.Is(err, fault) {
+		t.Fatalf("calls=%q probes=%d report=%+v err=%v, want nothing done and the client's own error", calls, f.probes, report, err)
+	}
+	// It judged nothing, so the streak goes on.
+	f.recover(t, context.DeadlineExceeded, "false", "stop cleanup start publish")
+}
+
+// One probe dials several times. A client can run out of ports after the
+// server has answered the query.
+func TestRecoverManagedDoltClientFaultInTheHealthCheck(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.startExpiredStreak(t)
+	fault := clientDialError(syscall.EADDRNOTAVAIL)
+	calls, report, err := f.attempt(recoveryScript{queryErrs: []error{nil}, healthErr: fault})
+	if calls != "" || report.Busy || !errors.Is(err, fault) {
+		t.Fatalf("calls=%q report=%+v err=%v, want nothing done and the client's own error", calls, report, err)
+	}
+	f.checkNoStreak(t) // The answer to the query shows that the server is alive.
+}
+
+// An error that proves nothing about a living server gets the busy minute. So
+// does a server that answers the query and then fails its health check, unless
+// that check is only slow.
+func TestRecoverManagedDoltUnprovenFaultWaitsTheBusyMinute(t *testing.T) {
+	answers := []error{nil}
+	for name, script := range map[string]recoveryScript{
+		"unknown error":             {queryErrs: []error{errors.New("invalid connection")}},
+		"connection reset":          {queryErrs: []error{clientDialError(syscall.ECONNRESET)}},
+		"stale refusal":             {queryErrs: []error{clientDialError(syscall.ECONNREFUSED)}},
+		"server-side limit":         {queryErrs: []error{errors.New("Error 1105: open noms/LOCK: too many open files")}},
+		"health check fails":        {queryErrs: answers, healthErr: errors.New("Error 1105: cannot update manifest")},
+		"health check inconclusive": {queryErrs: answers, readOnly: "unknown"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			for range 2 {
+				if calls, report, err := f.attempt(script); calls != "" || !report.Busy || err == nil || strings.Contains(err.Error(), "%!") {
+					t.Fatalf("within the minute: calls=%q report=%+v err=%v, want busy with a readable reason", calls, report, err)
+				}
+				f.now = f.now.Add(managedDoltBusyLimit)
+			}
+			f.now = f.now.Add(time.Nanosecond)
+			if calls, report, err := f.attempt(script); err != nil || calls != "stop cleanup start publish" || !report.Healthy {
+				t.Fatalf("after the minute: calls=%q report=%+v err=%v, want one restart", calls, report, err)
+			}
+		})
+	}
+}
+
+// The check that a slow server still listens dials too, and can fail on the
+// client's side. Only a refusal says that nobody listens.
+func TestRecoverManagedDoltPresenceDialFailsOnTheClientSide(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	old := managedDoltPresenceDialer.Control
+	t.Cleanup(func() { managedDoltPresenceDialer.Control = old })
+	managedDoltPresenceDialer.Control = func(string, string, syscall.RawConn) error { return syscall.EADDRNOTAVAIL }
+	calls, report, err := f.attempt(recoveryScript{queryErrs: []error{context.DeadlineExceeded}})
+	if calls != "" || !report.Busy || report.PID != os.Getpid() {
+		t.Fatalf("calls=%q report=%+v err=%v, want the recorded living server left busy", calls, report, err)
+	}
+}
+
+// A client that could not dial when it chose a port asks for a free one, or
+// for a stranger's. What it hears there proves nothing about the server on the
+// recorded port.
+func TestRecoverManagedDoltJudgesTheRecordedServer(t *testing.T) {
+	refused := probeAnswer{err: clientDialError(syscall.ECONNREFUSED)}
+	slow := probeAnswer{err: context.DeadlineExceeded}
+	for _, tc := range []struct {
+		name                string
+		requested, recorded probeAnswer
+		gone                bool
+		wantCalls           string
+		wantBusy            bool
+	}{
+		{name: "healthy", requested: refused, recorded: probeAnswer{readOnly: "false"}, wantCalls: "publish"},
+		{name: "slow", requested: refused, recorded: slow, wantBusy: true},
+		{name: "client cannot dial", requested: refused, recorded: probeAnswer{err: clientDialError(syscall.EADDRNOTAVAIL)}},
+		{name: "slow beside a read-only stranger", requested: probeAnswer{readOnly: "true"}, recorded: slow, wantBusy: true},
+		{name: "slow beside an empty stranger", requested: probeAnswer{readOnly: "unknown"}, recorded: slow, wantBusy: true},
+		{name: "refuses", requested: refused, recorded: refused, gone: true, wantCalls: "stop cleanup start publish"},
+		{name: "read-only", requested: refused, recorded: probeAnswer{readOnly: "true"}, wantCalls: "stop cleanup start publish"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			if tc.gone {
+				if err := f.listener.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls, report, err := f.attempt(recoveryScript{
+				port: reserveRandomTCPPort(t), otherPort: tc.requested,
+				queryErrs: []error{tc.recorded.err}, readOnly: tc.recorded.readOnly,
+			})
+			if calls != tc.wantCalls || report.Busy != tc.wantBusy || report.Healthy != (tc.wantCalls != "") {
+				t.Fatalf("calls=%q report=%+v err=%v, want calls %q, busy %t", calls, report, err, tc.wantCalls, tc.wantBusy)
+			}
+			if report.Healthy && report.Port != f.port {
+				t.Errorf("the store is on port %d, want the recorded %d", report.Port, f.port)
+			}
+			if !report.Healthy && !errors.Is(err, tc.recorded.err) {
+				t.Errorf("err = %v, want the recorded server's %v", err, tc.recorded.err)
+			}
+		})
+	}
+}
+
+// Provider state can lag the published state. A server recorded on the port
+// that is asked for is the one to judge, but only while the city's Dolt holds
+// the recorded pid.
+func TestRecoverManagedDoltChoosesTheRecordToJudge(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		published  bool // the request names the published record's port, else the lagging one's
+		laggingPID int
+		owned      func(pid int) bool
+	}{
+		{"the requested port first", true, os.Getpid(), func(int) bool { return true }},
+		{"not a pid in use again", false, os.Getppid(), func(pid int) bool { return pid == os.Getpid() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			f.owned = func(pid int, _ managedDoltRuntimeLayout) (bool, error) { return tc.owned(pid), nil }
+			if err := os.Rename(providerManagedDoltStatePath(f.city), managedDoltStatePath(f.city)); err != nil {
+				t.Fatal(err)
+			}
+			lagging := reserveRandomTCPPort(t)
+			writeRecoveryRuntimeState(t, f.city, tc.laggingPID, lagging)
+			script := recoveryScript{
+				port: lagging, otherPort: probeAnswer{err: clientDialError(syscall.ECONNREFUSED)},
+				queryErrs: []error{context.DeadlineExceeded},
+			}
+			if tc.published {
+				script.port = f.port
+			}
+			if calls, report, err := f.attempt(script); calls != "" || !report.Busy || report.PID != os.Getpid() {
+				t.Fatalf("calls=%q report=%+v err=%v, want the slow server left busy", calls, report, err)
+			}
+		})
+	}
+}
+
+// A client that cannot read the runtime state does not know which server lives.
+func TestRecoverManagedDoltUnreadableStateLeavesTheStore(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	statePath := providerManagedDoltStatePath(f.city)
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	// Reading a directory fails for every user, root included.
+	if err := os.Mkdir(statePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !reserveProviderRecover(f.city) {
+		t.Fatal("no reservation in a new city")
+	}
+	calls, report, err := f.attempt(recoveryScript{queryErrs: []error{context.DeadlineExceeded}})
+	if calls != "" || report.Busy || !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("calls=%q report=%+v err=%v, want nothing done and the failed read", calls, report, err)
+	}
+	if !reserveProviderRecover(f.city) {
+		t.Error("a recovery that judged nothing kept the reservation")
+	}
+}
+
+// A restarted server that this client cannot ask is left for the next one. It
+// was ready when its start returned, so the old server's streak is over.
+func TestRecoverManagedDoltClientFaultAfterRestartKeepsTheNewServer(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.startExpiredStreak(t)
+	fault := clientDialError(syscall.EADDRNOTAVAIL)
+	calls, report, err := f.attempt(recoveryScript{queryErrs: []error{context.DeadlineExceeded}, restartErr: fault})
+	if calls != "stop cleanup start" || !report.Restarted || report.Healthy || !errors.Is(err, fault) {
+		t.Fatalf("calls=%q report=%+v err=%v, want the new server kept and the client's error", calls, report, err)
+	}
+	f.checkNoStreak(t)
 }

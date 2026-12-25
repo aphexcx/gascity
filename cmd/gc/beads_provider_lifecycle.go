@@ -2182,6 +2182,15 @@ func managedDoltLastRecoverPath(layout managedDoltRuntimeLayout) string {
 	return filepath.Join(layout.PackStateDir, "last-recover")
 }
 
+// releaseProviderRecover gives the reservation back after a recovery that
+// judged nothing. Otherwise one client that cannot connect would keep every
+// other client from recovering the store. The caller holds the lifecycle lock.
+func releaseProviderRecover(layout managedDoltRuntimeLayout) {
+	if err := os.Remove(managedDoltLastRecoverPath(layout)); err != nil && !os.IsNotExist(err) {
+		log.Printf("releasing managed dolt recovery reservation: %v", err)
+	}
+}
+
 // reserveProviderRecover serializes the timestamp check and replacement across
 // health processes. Release the lock before the provider takes it for recovery.
 // Its paths are the ones the provider is given, never the caller's own GC_*.
