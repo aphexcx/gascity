@@ -691,31 +691,38 @@ func TestBackupOrderDoesNotSwapWhenAFolderHasTheNameOfTheTime(t *testing.T) {
 	writeRenewingDolt(t, binDir)
 
 	out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir, "GC_DOLT_PORT=23306", "GC_DOLT_BACKUP_RENEW_FLOOR_BYTES=1")
-	if body, err := os.ReadFile(filepath.Join(artifactDir, "prod", "manifest")); err != nil || string(body) != "manifest" {
-		t.Errorf("the backup in use was swapped without a time: %q, %v", body, err)
-	}
+	checkBackups(t, artifactDir, map[string]string{
+		"prod/manifest": "manifest", "prod/table": "<big>",
+		".renew/swapped-prod/note": "made by hand", ".renew/swapped-prod/swapping-prod": "<time>",
+	}, out)
 	if !strings.Contains(out, "not renewed: the time of the swap cannot be written down") {
 		t.Errorf("the order does not say why it did not renew:\n%s", out)
 	}
 }
 
 // TestBackupOrderFinishesACutOffRemoval covers a run that was killed while it
-// removed an old backup, or while it wrote down a time.
+// removed an old backup, or while it wrote down a time. A time without a backup
+// goes also when its database is not part of the next run.
 func TestBackupOrderFinishesACutOffRemoval(t *testing.T) {
-	for name, left := range map[string]map[string]string{
-		"the pieces are left":   {".renew/old-prod/piece": "old piece", ".renew/swapped-prod": swappedAgo(72 * time.Hour)},
-		"the time is left":      {".renew/swapped-prod": swappedAgo(72 * time.Hour)},
-		"half a time is left":   {".renew/swapping-prod": "17"},
-		"both times, no backup": {".renew/swapping-prod": "17", ".renew/swapped-prod": swappedAgo(time.Hour)},
+	const notInTheRun = "GC_BACKUP_DATABASES=other"
+	for _, tc := range []struct {
+		name string
+		left map[string]string
+		env  string
+	}{
+		{"the pieces are left", map[string]string{".renew/old-prod/piece": "old piece", ".renew/swapped-prod": swappedAgo(72 * time.Hour)}, "GC_BACKUP_DATABASES=prod"},
+		{"the time is left", map[string]string{".renew/swapped-prod": swappedAgo(72 * time.Hour)}, notInTheRun},
+		{"half a time is left", map[string]string{".renew/swapping-prod": "17"}, notInTheRun},
+		{"both times, no backup", map[string]string{".renew/swapping-prod": "17", ".renew/swapped-prod": swappedAgo(time.Hour)}, notInTheRun},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			cityPath, binDir := resolvedTempDir(t), t.TempDir()
 			artifactDir := filepath.Join(cityPath, ".dolt-backup")
 			writeFiles(t, artifactDir, map[string]string{"prod/manifest": "fresh"})
-			writeFiles(t, artifactDir, left)
+			writeFiles(t, artifactDir, tc.left)
 			writeBackupFakeGC(t, binDir)
 
-			out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir)
+			out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir, tc.env)
 			checkBackups(t, artifactDir, map[string]string{"prod/manifest": "fresh"}, out)
 			checkNothingAside(t, artifactDir, out)
 		})

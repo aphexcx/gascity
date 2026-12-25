@@ -422,10 +422,10 @@ settle_renewal() {
         rm -rf -- "$current" && mv -- "$RENEW_DIR/old-$db" "$current" || return 1
         echo "backup: $db: a renewal was cut off; the old backup is back in its place" >&2
     fi
-    [ -e "$RENEW_DIR/old-$db" ] || rm -f -- "$RENEW_DIR/swapped-$db" || return 1
-    rm -f -- "$RENEW_DIR/swapping-$db" || return 1
     remove_backup "$RENEW_DIR/fresh-$db" || return 1
     rm -rf -- "$RENEW_DIR/proof-$db" || return 1
+    rm -f -- "$RENEW_DIR/swapping-$db" || return 1
+    [ -e "$RENEW_DIR/old-$db" ] || rm -f -- "$RENEW_DIR/swapped-$db" || return 1
     rmdir "$RENEW_DIR" 2>/dev/null || true
 }
 
