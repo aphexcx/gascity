@@ -71,6 +71,9 @@ func (c *CachingStore) Update(id string, opts UpdateOpts) error {
 	if c.updateMatchesCached(id, opts) {
 		return nil
 	}
+	if opts.Status != nil {
+		defer c.reserveStatus(id)()
+	}
 	if err := c.backing.Update(id, opts); err != nil {
 		return err
 	}
@@ -218,6 +221,26 @@ func (c *CachingStore) ReleaseIfCurrent(id, expectedAssignee string) (bool, erro
 	return true, nil
 }
 
+// reserveStatus reserves id's status for a local write that sets it, which
+// calls it before its backing write becomes visible and release once its
+// refresh is in the cache, however long that takes. Until then live lists and
+// reconciliation neither install nor announce a close of id: a write that
+// closes it publishes that itself, and one that reopens it may be newer than
+// what they read.
+func (c *CachingStore) reserveStatus(id string) (release func()) {
+	c.mu.Lock()
+	c.pendingCloses[id]++
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.pendingCloses[id]--
+		if c.pendingCloses[id] == 0 {
+			delete(c.pendingCloses, id)
+		}
+		c.mu.Unlock()
+	}
+}
+
 // Close marks a bead as closed in the backing store and cache.
 func (c *CachingStore) Close(id string) error {
 	// Idempotence: if the cached bead status is already "closed" AND the
@@ -227,20 +250,7 @@ func (c *CachingStore) Close(id string) error {
 	if c.closeAlreadyMatchesCached(id) {
 		return nil
 	}
-	// Reserve the transition before the backing write becomes visible. Live
-	// reads and reconciliation leave it for this call to publish, even when
-	// the post-close refresh takes longer than the local-mutation grace period.
-	c.mu.Lock()
-	c.pendingCloses[id]++
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		c.pendingCloses[id]--
-		if c.pendingCloses[id] == 0 {
-			delete(c.pendingCloses, id)
-		}
-		c.mu.Unlock()
-	}()
+	defer c.reserveStatus(id)()
 	if err := c.backing.Close(id); err != nil {
 		return err
 	}
@@ -303,6 +313,7 @@ func (c *CachingStore) Close(id string) error {
 
 // Reopen marks a bead as open in the backing store and cache.
 func (c *CachingStore) Reopen(id string) error {
+	defer c.reserveStatus(id)()
 	if err := c.backing.Reopen(id); err != nil {
 		return err
 	}
@@ -579,7 +590,8 @@ func (c *CachingStore) Tx(commitMsg string, fn func(Tx) error) error {
 	if fn == nil {
 		return errors.New("beads tx: nil callback")
 	}
-	tx := newCachingStoreTx()
+	tx := newCachingStoreTx(c)
+	defer tx.releaseStatuses()
 	if err := c.backing.Tx(commitMsg, func(backingTx Tx) error {
 		tx.backing = backingTx
 		return fn(tx)
@@ -597,14 +609,17 @@ func (c *CachingStore) Tx(commitMsg string, fn func(Tx) error) error {
 func (c *CachingStore) AtomicTx() bool { return StoreSupportsAtomicTx(c.backing) }
 
 type cachingStoreTx struct {
-	backing Tx
-	seen    map[string]struct{}
-	closed  map[string]struct{}
-	ids     []string
+	cache    *CachingStore
+	backing  Tx
+	seen     map[string]struct{}
+	closed   map[string]struct{}
+	ids      []string
+	releases []func() // of the statuses this transaction reserved
 }
 
-func newCachingStoreTx() *cachingStoreTx {
+func newCachingStoreTx(cache *CachingStore) *cachingStoreTx {
 	return &cachingStoreTx{
+		cache:  cache,
 		seen:   make(map[string]struct{}),
 		closed: make(map[string]struct{}),
 	}
@@ -619,7 +634,20 @@ func (tx *cachingStoreTx) Create(b Bead) (Bead, error) {
 	return created, nil
 }
 
+func (tx *cachingStoreTx) reserveStatus(id string) {
+	tx.releases = append(tx.releases, tx.cache.reserveStatus(id))
+}
+
+func (tx *cachingStoreTx) releaseStatuses() {
+	for _, release := range tx.releases {
+		release()
+	}
+}
+
 func (tx *cachingStoreTx) Update(id string, opts UpdateOpts) error {
+	if opts.Status != nil {
+		tx.reserveStatus(id)
+	}
 	if err := tx.backing.Update(id, opts); err != nil {
 		return err
 	}
@@ -639,6 +667,7 @@ func (tx *cachingStoreTx) SetMetadataBatch(id string, kvs map[string]string) err
 }
 
 func (tx *cachingStoreTx) Close(id string) error {
+	tx.reserveStatus(id)
 	if err := tx.backing.Close(id); err != nil {
 		return err
 	}
