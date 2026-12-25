@@ -82,6 +82,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **`gc-mail-relay` leaves a dead connection to the relay at once.** All
+  requests share one HTTP/2 connection. When it went dead without closing,
+  every read and every publish ran into its limit on that same connection for
+  about a quarter of an hour, and no mail came or went. The program now asks a
+  silent connection with a ping after 10 seconds and closes it when no answer
+  comes within 5, and it opens a new one after any request that ran out of
+  time. The log says so: `relay-connection given-up reason=...`, then
+  `relay-connection opened`.
+
 - Senders no longer wait on the nudge queue's lock behind its dead letters.
   Every enqueue, claim and release re-read the bead of every dead letter with the
   queue locked, up to two seconds each time. A dead letter's bead is now read

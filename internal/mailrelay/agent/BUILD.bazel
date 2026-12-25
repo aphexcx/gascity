@@ -4,6 +4,7 @@ go_library(
     name = "agent",
     srcs = [
         "aside.go",
+        "connection.go",
         "content.go",
         "door.go",
         "filing.go",
@@ -37,6 +38,7 @@ go_test(
     srcs = [
         "asks_test.go",
         "cityanswers_test.go",
+        "connection_test.go",
         "content_test.go",
         "door_test.go",
         "e2e_test.go",

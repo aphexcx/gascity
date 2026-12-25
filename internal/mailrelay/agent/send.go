@@ -142,6 +142,10 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 // statement seen for that peer, which it then keeps.
 func peerKey(ctx context.Context, rc *relayClient, stateDir, peer string, pinned ed25519.PublicKey) (envelope.KeyStatement, error) {
 	code, wire, err := rc.peerKey(ctx, peer)
+	if err != nil && ctx.Err() == nil && transportReason(ctx, err) != "unreachable" {
+		// The connection had gone dead. The next request gets a new one.
+		code, wire, err = rc.peerKey(ctx, peer)
+	}
 	if err != nil {
 		return envelope.KeyStatement{}, fmt.Errorf("fetching %s's key statement: reason=%s", peer, transportReason(ctx, err))
 	}
