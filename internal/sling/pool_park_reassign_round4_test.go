@@ -32,7 +32,7 @@ func TestReassignReleaseClearsAParkCommittedAfterTheRead(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := reopenForReassignInStore(store, bead.ID, snapshot); err != nil {
+	if err := reopenForReassignInStore(store, bead.ID, snapshot, "sess-caller"); err != nil {
 		t.Fatalf("reopenForReassignInStore: %v", err)
 	}
 	got, err := store.Get(bead.ID)

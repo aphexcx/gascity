@@ -61,18 +61,19 @@ const (
 	// signal.
 	CheckpointMetadataKey = "gc.checkpoint"
 	CityPathMetadataKey   = "gc.city_path"
-	// ClaimedAtMetadataKey records the RFC3339 UTC instant a bead was first
-	// claimed through `gc hook --claim`. It is write-once: the claim hook
-	// stamps it only when absent from the bead's current metadata and never
-	// overwrites an already-present value, unlike the compare-and-overwrite
-	// keys in this same claim-time patch (see hookClaimIdentityPatch in
-	// cmd/gc/cmd_hook_claim.go). Feeds the created→claimed and
+	// ClaimedAtMetadataKey records the RFC3339 UTC instant of a claim through
+	// `gc hook --claim`. The claim hook stamps it only when absent from the
+	// bead's current metadata and never overwrites an already-present value,
+	// unlike the compare-and-overwrite keys in this same claim-time patch (see
+	// hookClaimIdentityPatch in cmd/gc/cmd_hook_claim.go). A `gc sling
+	// --reassign` clears it and keeps the old value in ReassignLogMetadataKey,
+	// so the next claim stamps a new time. Feeds the created→claimed and
 	// claimed→started latency-watch transitions (OBS-001).
 	ClaimedAtMetadataKey = "gc.claimed_at"
 	// ClaimGenerationMetadataKey is the scheduler-owned generation-fencing
 	// token for molecule.ClaimExact. It is a counter fenced through
 	// beads.ConditionalWriter.UpdateIfMatch on the bead's revision (distinct
-	// from gc.claimed_at's write-once and gc.control_epoch's
+	// from gc.claimed_at's stamp-when-absent and gc.control_epoch's
 	// compare-and-overwrite mechanisms): a caller reads the current value,
 	// computes the next generation, and applies a single UpdateIfMatch call
 	// that advances this key AND commits the claim's effects (assignee,
@@ -221,6 +222,7 @@ const (
 	PoolRetryMetadataKey                = "gc.pool_retry" // each changed non-empty value grants three starts, even before refusal
 	RalphStepIDMetadataKey              = "gc.ralph_step_id"
 	ReasoningMetadataKey                = "gc.reasoning"
+	ReassignLogMetadataKey              = "gc.reassign_log" // one added line per --reassign that cleared a run record: when, by whom, the old values
 	RequiredArtifactMetadataKey         = "gc.required_artifact"
 	RequiredArtifactsMetadataKey        = "gc.required_artifacts"
 	ReviewGateMetadataKey               = "gc.review_gate"
@@ -584,6 +586,7 @@ var KnownMetadataKeys = []string{
 	PoolRetryMetadataKey,
 	RalphStepIDMetadataKey,
 	ReasoningMetadataKey,
+	ReassignLogMetadataKey,
 	RequiredArtifactMetadataKey,
 	RequiredArtifactsMetadataKey,
 	ReviewGateMetadataKey,
