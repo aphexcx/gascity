@@ -95,7 +95,9 @@ case "${1:-} ${2:-}" in
         case " ${FAKE_CONFIGURED_DBS:-} " in *" $db "*) configured=true ;; esac
         [ -f "$state/$db.configured" ] && configured=true
         if [ -n "${FAKE_LOCAL_BACKUP:-}" ]; then
-          printf '{"backup":{},"dolt":{"configured":true,"backup_name":"default","backup_url":"file://%%s/%%s"}%%s}\n' "$FAKE_LOCAL_BACKUP" "$db" "${FAKE_DATABASE_BYTES:+,\"database_size\":{\"bytes\":$FAKE_DATABASE_BYTES\}}"
+          size=''
+          if [ -n "${FAKE_DATABASE_BYTES:-}" ]; then size=$(printf ',"database_size":{"bytes":%%s}' "$FAKE_DATABASE_BYTES"); fi
+          printf '{"backup":{},"dolt":{"configured":true,"backup_name":"default","backup_url":"file://%%s/%%s"}%%s}\n' "$FAKE_LOCAL_BACKUP" "$db" "$size"
           exit 0
         fi
         printf '{"backup":{},"dolt":{"configured":%%s}}\n' "$configured"
