@@ -315,7 +315,7 @@ step() {
   started=$SECONDS
   shift
   "$@"
-  echo "check-range: $current_step took $((SECONDS - started)) s at load $(uptime | sed 's/.*load average[s]*: *//; s/[, ].*//')" >&2
+  echo "check-range: $current_step took $((SECONDS - started)) s at load $(uptime 2>/dev/null | sed 's/.*load average[s]*: *//; s/[, ].*//')" >&2
 }
 
 stop_at_repair() {
@@ -334,7 +334,7 @@ report_range() {
   if [ "$result" = failed ]; then
     failed_step=" step=\"$current_step\""
   fi
-  echo "check-range: result=$result head=$head tree=$tree base=$base$failed_step"
+  echo "check-range: result=$result head=$head tree=$tree base=$base$failed_step$range_note"
 }
 
 run_range() {
@@ -358,6 +358,7 @@ run_range() {
   head=$(git rev-parse HEAD)
   tree=$(git rev-parse 'HEAD^{tree}')
   result=failed
+  range_note=
   current_step=start
   echo "check-range: base=$base head=$head tree=$tree" >&2
   trap report_range EXIT
@@ -371,6 +372,11 @@ run_range() {
   step "list of changes" find_changes
   if [ "$(uname -s)" != Darwin ]; then
     step "Mac-only files" find_mac_only_files
+  fi
+  # The inventory check leaves the BUILD files out where bazel is missing, and
+  # still passes. The last line must not vouch for what was not read.
+  if [ -n "$changed_inventories" ] && ! command -v bazel >/dev/null 2>&1; then
+    range_note=' note="BUILD CHECK NOT RUN: no bazel on this machine"'
   fi
 
   # Repairs come first, so a change they make costs no slow check.

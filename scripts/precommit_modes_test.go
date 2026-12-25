@@ -60,7 +60,7 @@ case "$*" in *fmt-staged-go*) input=$(cat) ;; esac
 printf '%s\n' "$name $*" >> "$CALLS"
 case "$name $*" in *"${PLANT_AT:-no such call}"*) eval "$PLANT_DO" ;; esac
 `
-	for _, tool := range []string{"make", "npm", "bd"} {
+	for _, tool := range []string{"make", "npm", "bd", "bazel"} {
 		writeExecutable(t, filepath.Join(f.bin, tool), "#!/usr/bin/env bash\nset -eu\nname="+tool+record)
 	}
 	writeExecutable(t, filepath.Join(f.bin, "go"),
@@ -658,6 +658,48 @@ func TestWholeRunNeedsNPMForADashboardChange(t *testing.T) {
 	out, err := f.checkRange(t, f.base, "PATH="+path)
 	if err == nil || !strings.Contains(out, "npm") || strings.Contains(out, "result=passed") {
 		t.Errorf("the dashboard steps were skipped: err %v, output %s", err, out)
+	}
+}
+
+// Without bazel the inventory check leaves the BUILD files out and still
+// passes. Nobody may read "passed" for them, so the last line has to say it.
+func TestWholeRunNamesTheBuildCheckThatDidNotRun(t *testing.T) {
+	t.Parallel()
+	const note = ` note="BUILD CHECK NOT RUN: no bazel on this machine"`
+	f := newHookModeFixture(t)
+	f.write(t, "README.md", "changed\n")
+	f.lightCommit(t)
+	docsOnly := f.git(t, "rev-parse", "HEAD")
+	f.write(t, "alpha/BUILD.bazel", "changed\n")
+	f.lightCommit(t)
+	noBazel := "PATH=" + restrictedPathWithoutNpm(t, map[string]string{
+		"uname": "#!/bin/sh\necho Darwin\n",
+		"make":  "#!/bin/sh\necho \"make $*\"\ncase \"$*\" in *\"${PLANT_AT:-no such call}\"*) exit 1 ;; esac\n",
+	})
+	lastLine := func(out string) string { return out[strings.LastIndex(out, "\n")+1:] }
+
+	out, err := f.checkRange(t, f.base, noBazel)
+	if err != nil || !strings.Contains(out, "check-inventories") {
+		t.Errorf("without bazel the other inventory checks still count: err %v, output %s", err, out)
+	}
+	if last := lastLine(out); !strings.HasPrefix(last, "check-range: result=passed ") || !strings.HasSuffix(last, note) {
+		t.Errorf("the last line hides the missing BUILD check: %s", last)
+	}
+
+	out, err = f.checkRange(t, f.base, noBazel, "PLANT_AT=check-docs")
+	if last := lastLine(out); err == nil || !strings.HasSuffix(last, ` step="docs check"`+note) {
+		t.Errorf("a failed run has to name both: err %v, last line %s", err, last)
+	}
+
+	out, err = f.checkRange(t, f.base)
+	if err != nil || strings.Contains(out, "NOT RUN") {
+		t.Errorf("with bazel: err %v, output %s", err, out)
+	}
+
+	f.git(t, "switch", "-q", "--detach", docsOnly)
+	out, err = f.checkRange(t, f.base, noBazel)
+	if err != nil || strings.Contains(out, "NOT RUN") {
+		t.Errorf("this change does not call for the BUILD check: err %v, output %s", err, out)
 	}
 }
 
