@@ -4,12 +4,14 @@ go_library(
     name = "beadsworkspace",
     srcs = [
         "engine.go",
+        "engine_backend_gate.go",
         "provider.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/storebinding/beadsworkspace",
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/beads",
+        "//internal/beads/contract",
         "//internal/config",
         "//internal/coordclass",
         "//internal/shellquote",
@@ -20,6 +22,9 @@ go_library(
 go_test(
     name = "beadsworkspace_test",
     srcs = [
+        "engine_backend_gate_test.go",
+        "engine_followup_gate_test.go",
+        "engine_schema_gate_test.go",
         "provider_test.go",
         "testenv_import_test.go",
     ],
@@ -30,11 +35,13 @@ go_test(
     embed = [":beadsworkspace"],
     deps = [
         "//internal/beads",
+        "//internal/beads/beadstest",
         "//internal/config",
         "//internal/coordclass",
         "//internal/shellquote",
         "//internal/storebinding",
         "//internal/testenv",
+        "@com_github_steveyegge_beads//schema",
     ],
 )
 

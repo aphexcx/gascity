@@ -5,6 +5,7 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,68 @@ import (
 
 const runtimeTmuxManifestRelativePath = "scripts/runtime-tmux-tests.manifest"
 
+// Check both build selections even when the host uses native process snapshots.
+func TestRuntimeTmuxProcessProbeRouting(t *testing.T) {
+	dir := filepath.Join(repoRoot(t), "internal", "runtime", "tmux")
+	for _, platform := range []string{"linux", "darwin"} {
+		ctx := canonicalRuntimeTmuxBuildContext(platform, false)
+		pkg, err := ctx.ImportDir(dir, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := token.NewFileSet()
+		for _, name := range append(pkg.GoFiles, pkg.CgoFiles...) {
+			file, err := parser.ParseFile(files, filepath.Join(dir, name), nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, decl := range file.Decls {
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+					checkProcessProbeRouting(t, platform, files, fn.Body)
+				}
+			}
+		}
+	}
+}
+
+func checkProcessProbeRouting(t *testing.T, platform string, files *token.FileSet, body *ast.BlockStmt) {
+	t.Helper()
+	// Probes are either passed inline or assigned first to set cmd.Env.
+	assigned := make(map[string]ast.Expr)
+	probes := make(map[ast.Expr]bool)
+	ast.Inspect(body, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.AssignStmt:
+			if len(n.Lhs) == 1 && len(n.Rhs) == 1 {
+				if id, ok := n.Lhs[0].(*ast.Ident); ok {
+					assigned[id.Name] = n.Rhs[0]
+				}
+			}
+		case *ast.CallExpr:
+			switch types.ExprString(n.Fun) {
+			case "exec.Command", "exec.CommandContext":
+				for _, arg := range n.Args[:min(2, len(n.Args))] {
+					if literal, ok := arg.(*ast.BasicLit); ok && (literal.Value == `"ps"` || literal.Value == `"pgrep"`) {
+						probes[n] = true
+					}
+				}
+			case "processgroup.OutputCommand":
+				cmd := n.Args[1]
+				if id, ok := cmd.(*ast.Ident); ok {
+					cmd = assigned[id.Name]
+				}
+				delete(probes, cmd)
+				// Inline probes are already routed.
+				return false
+			}
+		}
+		return true
+	})
+	for probe := range probes {
+		t.Errorf("%s: %s bypasses processgroup.OutputCommand", platform, files.Position(probe.Pos()))
+	}
+}
+
 func TestRuntimeTmuxManifestMatchesCanonicalLinuxIntegrationInventory(t *testing.T) {
 	repo := repoRoot(t)
 	manifest := parseRuntimeTmuxManifest(t, filepath.Join(repo, runtimeTmuxManifestRelativePath))
@@ -24,22 +87,22 @@ func TestRuntimeTmuxManifestMatchesCanonicalLinuxIntegrationInventory(t *testing
 	if drift := runtimeTmuxManifestDrift(manifest, declared); len(drift) != 0 {
 		t.Fatalf("runtime-tmux manifest drift:\n%s\nupdate %s", strings.Join(drift, "\n"), runtimeTmuxManifestRelativePath)
 	}
-	if got, want := len(manifest), 542; got != want {
+	if got, want := len(manifest), 644; got != want {
 		t.Fatalf("runtime-tmux manifest contains %d tests, want %d", got, want)
 	}
 
 	untagged := discoverRuntimeTmuxTests(t, dir, "linux", false)
-	if got, want := len(untagged), 399; got != want {
+	if got, want := len(untagged), 498; got != want {
 		t.Fatalf("runtime-tmux untagged inventory contains %d tests, want %d", got, want)
 	}
-	if got, want := len(declared)-len(untagged), 143; got != want {
+	if got, want := len(declared)-len(untagged), 146; got != want {
 		t.Fatalf("runtime-tmux integration-only inventory contains %d tests, want %d", got, want)
 	}
 }
 
 func TestRuntimeTmuxManifestSixShardsPartitionInventoryExactlyOnce(t *testing.T) {
 	manifest := parseRuntimeTmuxManifest(t, filepath.Join(repoRoot(t), runtimeTmuxManifestRelativePath))
-	wantShardCounts := []int{91, 91, 90, 90, 90, 90}
+	wantShardCounts := []int{108, 108, 107, 107, 107, 107}
 	seen := make(map[string]int, len(manifest))
 
 	for shardIndex := 0; shardIndex < len(wantShardCounts); shardIndex++ {

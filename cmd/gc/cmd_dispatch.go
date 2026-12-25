@@ -247,6 +247,8 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 		return 1
 	}
 
+	var owed []pendingCommentTicket
+	opts.VisitWork = collectPendingCommentNotices(opts, &owed)
 	prevHealth, hadPrevHealth, _ := readDispatchHealth(opts.CityPath)
 	health, _, err := buildDispatchHealth(opts)
 	if err != nil {
@@ -258,5 +260,6 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 		return 1
 	}
 	emitDispatchOverdueTransitions(opts, prevHealth, hadPrevHealth, health)
+	sendPendingCommentNotices(opts, owed, stderr)
 	return 0
 }

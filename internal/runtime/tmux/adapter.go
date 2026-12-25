@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/cacheexec"
@@ -29,12 +30,13 @@ import (
 
 // Provider adapts [Tmux] to the [runtime.Provider] interface.
 type Provider struct {
-	cacheCity string
-	tm        *Tmux
-	cfg       Config
-	cache     *StateCache
-	mu        sync.Mutex
-	workDirs  map[string]string // session name → workDir (for CopyTo)
+	cacheCity      string
+	tm             *Tmux
+	cfg            Config
+	cache          *StateCache
+	metaGeneration atomic.Uint64
+	mu             sync.Mutex
+	workDirs       map[string]string // session name → workDir (for CopyTo)
 }
 
 var instanceTokenReader = rand.Reader
@@ -47,6 +49,7 @@ var (
 	_ runtime.ImmediateNudgeProvider        = (*Provider)(nil)
 	_ runtime.InterruptBoundaryWaitProvider = (*Provider)(nil)
 	_ runtime.InterruptedTurnResetProvider  = (*Provider)(nil)
+	_ runtime.InputClearProvider            = (*Provider)(nil)
 	_ runtime.ProcessTableScanner           = (*Provider)(nil)
 	_ runtime.ServerLifecycleProvider       = (*Provider)(nil)
 	_ runtime.SessionRosterProvider         = (*Provider)(nil)
@@ -309,7 +312,7 @@ func (p *Provider) Interrupt(name string) error {
 		}
 		return nil
 	}
-	err := p.tm.SendKeysRaw(name, "C-c")
+	err := p.tm.resetPaneInput(name, "send-keys", "-t", exactPaneTarget(name), "C-c")
 	if err != nil && (errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer)) {
 		return nil
 	}
@@ -494,6 +497,17 @@ func (p *Provider) SnapshotIdle(name string) (bool, error) {
 	return p.tm.SnapshotIdle(name)
 }
 
+// ClearInput empties a Claude Code session's input box, waiting up to
+// restoreWindow for Claude to restore an interrupted prompt into it. It
+// implements [runtime.InputClearProvider].
+func (p *Provider) ClearInput(ctx context.Context, name string, restoreWindow time.Duration) error {
+	err := p.tm.ClearInput(ctx, name, restoreWindow)
+	if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
+		return nil
+	}
+	return err
+}
+
 // WaitForInterruptBoundary waits for a provider-native interrupt acknowledgement
 // before the next user turn is injected.
 func (p *Provider) WaitForInterruptBoundary(ctx context.Context, name string, since time.Time, timeout time.Duration) error {
@@ -564,7 +578,9 @@ func (p *Provider) DismissKnownDialogs(ctx context.Context, name string, timeout
 // multi-pane resolution, retry with backoff, and SIGWINCH wake.
 // Best-effort: returns nil if the session doesn't exist.
 func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
-	p.waitForIdleBeforeNudge(name)
+	if err := p.waitForIdleBeforeNudge(name); err != nil {
+		return err
+	}
 	err := p.NudgeNow(name, content)
 	if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
 		return nil
@@ -574,26 +590,29 @@ func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
 
 // waitForIdleBeforeNudge blocks until the agent reaches an idle boundary, up
 // to NudgeIdleTimeout. Shared by Nudge and NudgeDelivered so both place the
-// payload at the same safe boundary.
-func (p *Provider) waitForIdleBeforeNudge(name string) {
+// payload at the same safe boundary. Its one error is a pending permission
+// prompt (runtime.ErrPendingInteraction), which no wait resolves.
+func (p *Provider) waitForIdleBeforeNudge(name string) error {
 	// This prevents interrupting active tool calls — the prompt is visible
 	// in scrollback during inter-tool-call gaps, so immediate send-keys
 	// would inject text mid-execution. See upstream dfd945e9/6bc898ce.
 	idleTimeout := p.tm.cfg.NudgeIdleTimeout
 	if idleTimeout <= 0 {
-		return
+		return nil
+	}
+	// A pending permission prompt does not turn idle on its own, and
+	// NudgeNow refuses it anyway: refuse it now, not after the whole wait.
+	if err := p.tm.checkNoApprovalPrompt(name); errors.Is(err, runtime.ErrPendingInteraction) {
+		return err
 	}
 	// Best-effort wait — if it fails (session gone, timeout), proceed
 	// with the nudge anyway. The message may arrive during active work,
 	// but Claude's cooperative queue will handle it at the next turn.
-	if err := p.tm.WaitForIdle(context.Background(), name, idleTimeout); err != nil {
-		// Not idle within the window. A mid-session Codex/GPT model-switch
-		// modal ("approaching rate limits — switch model?") blocks input and
-		// would otherwise hang the session; dismiss it (keep current model,
-		// no downgrade) so the nudge can land. No-op if the modal is absent,
-		// so this never disturbs a genuinely busy pane.
-		p.tm.DismissModelSwitchModalIfPresent(name)
-	}
+	// Codex's model-switch dialog can end the wait either way (its
+	// highlighted row starts like Codex's prompt); the delivery's own looks
+	// answer it, under the nudge lock.
+	_ = p.tm.WaitForIdle(context.Background(), name, idleTimeout)
+	return nil
 }
 
 // flattenNudgeContent renders content blocks into the single string that goes
@@ -657,6 +676,16 @@ func (p *Provider) NudgeNowDelivered(name string, content []runtime.ContentBlock
 // Immediate callers retain absence errors. The routine wake-up methods Nudge
 // and NudgeDelivered apply their best-effort absence policy at their boundary.
 func (p *Provider) nudgeNowDelivered(name, message, deliveryID string) (runtime.NudgeDelivery, error) {
+	// Never type into a pending permission prompt: Enter would pick the
+	// highlighted option ("Yes") and digits would pick others (#2892). A
+	// missing session keeps its typed absence error, as on the send below.
+	if err := p.tm.checkNoApprovalPrompt(name); err != nil {
+		if errors.Is(err, runtime.ErrPendingInteraction) || errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
+			return runtime.NudgeDelivery{}, err
+		}
+		return runtime.NudgeDelivery{}, fmt.Errorf("checking %q for a pending permission prompt before sending text: %w", name, err)
+	}
+
 	if used, delivery, err := p.tm.sendHiddenAttachedText(name, message); used {
 		// The hidden-attach transport reports its own evidence (see
 		// sendHiddenAttachedText): unverified when the Enter went out, since
@@ -667,7 +696,7 @@ func (p *Provider) nudgeNowDelivered(name, message, deliveryID string) (runtime.
 		return delivery, err
 	}
 
-	delivery, err := p.tm.nudgeSessionDeliveryWithIdentity(name, message, deliveryID, p.tm.sendKeysLiteralWithRetry)
+	delivery, err := p.tm.nudgeSessionDeliveryGuarded(name, message, deliveryID, p.tm.sendKeysLiteralWithRetry)
 	if err != nil {
 		// Whatever evidence the send produced before failing rides along.
 		return delivery, err
@@ -687,7 +716,9 @@ func (p *Provider) nudgeNowDelivered(name, message, deliveryID string) (runtime.
 // runtime can vouch for: whether the payload reached the session, how much of
 // it, and whether the agent was seen taking it.
 func (p *Provider) NudgeDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
-	p.waitForIdleBeforeNudge(name)
+	if err := p.waitForIdleBeforeNudge(name); err != nil {
+		return runtime.NudgeDelivery{}, err
+	}
 	message := p.flattenNudgeContent(name, content)
 	if message == "" {
 		// Nothing to deliver. Not a failure, but nothing reached the session
@@ -701,29 +732,51 @@ func (p *Provider) NudgeDelivered(name string, content []runtime.ContentBlock) (
 	return delivery, err
 }
 
+// SessionPaneIdentity returns a cached fingerprint combining the live pane
+// PIDs of name with the provider's local metadata mutation generation.
+func (p *Provider) SessionPaneIdentity(name string) (string, bool) {
+	paneID, ok := p.cache.SessionPaneIdentity(name)
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprintf("%s#%d", paneID, p.metaGeneration.Load()), true
+}
+
 // SetMeta stores a key-value pair in the named session's tmux environment.
 func (p *Provider) SetMeta(name, key, value string) error {
-	return p.tm.SetEnvironment(name, key, value)
+	err := p.tm.SetEnvironment(name, key, value)
+	if err == nil {
+		p.metaGeneration.Add(1)
+	}
+	return err
 }
 
 // GetMeta retrieves a value from the named session's tmux environment.
-// Returns ("", nil) if the key is not set. Propagates session-not-found
-// and no-server errors so callers can distinguish "key absent" from
-// "session gone."
+// Returns ("", nil) only when the session answered that the key is not set.
+// A missing session wraps [runtime.ErrSessionNotFound]; any other failure
+// (no server, timeout, unparsable answer) wraps [runtime.ErrRuntimeUnavailable],
+// so a failed read is never mistaken for "unset".
 func (p *Provider) GetMeta(name, key string) (string, error) {
 	val, err := p.tm.GetEnvironment(name, key)
-	if err != nil {
-		if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
-			return "", err
-		}
-		return "", nil // key not set
+	switch {
+	case err == nil:
+		return val, nil
+	case errors.Is(err, errEnvUnset):
+		return "", nil
+	case errors.Is(err, ErrSessionNotFound):
+		return "", fmt.Errorf("reading %s from session %q: %w: %w", key, name, runtime.ErrSessionNotFound, err)
+	default:
+		return "", fmt.Errorf("reading %s from session %q: %w: %w", key, name, runtime.ErrRuntimeUnavailable, err)
 	}
-	return val, nil
 }
 
 // RemoveMeta removes a key from the named session's tmux environment.
 func (p *Provider) RemoveMeta(name, key string) error {
-	return p.tm.RemoveEnvironment(name, key)
+	err := p.tm.RemoveEnvironment(name, key)
+	if err == nil {
+		p.metaGeneration.Add(1)
+	}
+	return err
 }
 
 // Peek captures the last N lines of output from the named session.
@@ -1402,7 +1455,7 @@ func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[
 			capturePreStart[0].Capture(env, output, result)
 		}()
 	}
-	// Cooperative cancellation (execgrace.Apply): deadline expiry interrupts
+	// Cooperative cancellation (execgrace.Apply): deadline expiry sends SIGTERM to
 	// the command's process group first so shell rollback traps — e.g.
 	// worktree-setup.sh restoring content it staged aside — run before the
 	// forced kill. Go's default context-cancel is SIGKILL, which is
@@ -1813,7 +1866,13 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 			// preserved draft also leaves the session alive with a diagnostic;
 			// killing it would destroy the input we deliberately retained.
 			// Other errors still fail the start.
-			if !errors.Is(err, ErrNudgeSubmitUnconfirmed) && !errors.Is(err, ErrNudgeSubmitDeliveredUnobserved) && !errors.Is(err, ErrNudgeDraftDeferred) && !errors.Is(err, runtime.ErrNudgeDraftOwnershipLost) {
+			//
+			// A look that refused the nudge (a permission prompt on screen,
+			// or a pane the look could not read, #2892) is the same
+			// warning-not-failure case: the session is alive and waiting on
+			// a person, nothing was typed into the prompt, and failing the
+			// start would tear down the very session that asked.
+			if !errors.Is(err, ErrNudgeSubmitUnconfirmed) && !errors.Is(err, ErrNudgeSubmitDeliveredUnobserved) && !errors.Is(err, ErrNudgeDraftDeferred) && !errors.Is(err, runtime.ErrNudgeDraftOwnershipLost) && !isLookRefusal(err) {
 				return fmt.Errorf("sending startup nudge: %w", err)
 			}
 			// The stderr warning alone is not a durable record (Layer 0
@@ -1837,7 +1896,8 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 }
 
 // startupNudgeRetryBackoffs are the delays between resend attempts when the
-// startup nudge comes back ErrNudgeSubmitUnconfirmed or ErrNudgeDraftDeferred.
+// startup nudge comes back ErrNudgeSubmitUnconfirmed or ErrNudgeDraftDeferred,
+// or was refused by a look for a permission prompt.
 // Proven empirically: a submit injected right after readiness (~0.3s into a booting
 // claude TUI) sits unconfirmed, while the same injection ~6s later lands —
 // readiness detection and the TUI actually accepting input are not the same
@@ -1937,7 +1997,12 @@ func sendStartupNudgeWithRetry(ctx context.Context, send func() error, sleep fun
 		if unconfirmed {
 			landed = err
 		}
-		if !unconfirmed && !errors.Is(err, ErrNudgeDraftDeferred) {
+		// A look that refused the nudge (a permission prompt, or a pane the
+		// look could not read) sent no key from that look on. It is retried
+		// like a deferral: the prompt may be answered within the ladder, and
+		// the retry finds its own paste, if one landed, and sends only what
+		// is still owed.
+		if !unconfirmed && !errors.Is(err, ErrNudgeDraftDeferred) && !isLookRefusal(err) {
 			return err
 		}
 		if attempt >= len(startupNudgeRetryBackoffs) {
@@ -2034,6 +2099,9 @@ func runPreStart(ctx context.Context, ops startOps, _ string, cfg runtime.Config
 	diagnostics := &lanectx.PreStartDiagnostics{}
 	for i, cmd := range cfg.PreStart {
 		if err := ops.runSetupCommand(ctx, cmd, setupEnv, setupTimeout, diagnostics); err != nil {
+			if !errors.Is(err, execgrace.ErrIdle) && !errors.Is(err, execgrace.ErrCeiling) {
+				err = runtime.PreStartCommandError(ctx, err)
+			}
 			return errors.Join(fmt.Errorf("pre_start[%d]: %w", i, err), diagnostics.Flush(cfg.Env, false))
 		}
 	}

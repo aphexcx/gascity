@@ -71,6 +71,9 @@ func (c *CachingStore) Update(id string, opts UpdateOpts) error {
 	if c.updateMatchesCached(id, opts) {
 		return nil
 	}
+	if opts.Status != nil {
+		defer c.reserveStatus(id)()
+	}
 	if err := c.backing.Update(id, opts); err != nil {
 		return err
 	}
@@ -100,10 +103,12 @@ func (c *CachingStore) Update(id string, opts UpdateOpts) error {
 		}
 		if current, ok := c.beads[id]; ok {
 			fresh = applyUpdateOptsToBead(current, opts)
+			eventType := updateEventType(current, true, fresh, opts)
 			c.absorbFreshLocked(id, fresh, time.Now(), absorbOpts{
-				depsMode:   depsFromFields,
-				seqMode:    seqKeep,
-				clearDirty: false,
+				depsMode:       depsFromFields,
+				seqMode:        seqKeep,
+				clearDirty:     false,
+				closeAnnounced: eventType == "bead.closed",
 			})
 			if opts.Status != nil {
 				c.clearDependentReadyProjectionsLocked(id)
@@ -112,7 +117,7 @@ func (c *CachingStore) Update(id string, opts UpdateOpts) error {
 			c.updateStatsLocked()
 			c.mu.Unlock()
 			c.recordProblem("refresh bead after update", fmt.Errorf("%s: %w", id, err))
-			c.notifyChange("bead.updated", fresh)
+			c.notifyChange(eventType, fresh)
 			return nil
 		}
 		c.markDirtyLocked(id)
@@ -124,10 +129,13 @@ func (c *CachingStore) Update(id string, opts UpdateOpts) error {
 
 	c.mu.Lock()
 	c.noteLocalMutationLocked(id)
+	previous, hadPrevious := c.beads[id]
+	eventType := updateEventType(previous, hadPrevious, fresh, opts)
 	c.absorbFreshLocked(id, fresh, time.Now(), absorbOpts{
-		depsMode:   depsFromFields,
-		seqMode:    seqKeep,
-		clearDirty: true,
+		depsMode:       depsFromFields,
+		seqMode:        seqKeep,
+		clearDirty:     true,
+		closeAnnounced: eventType == "bead.closed",
 	})
 	if opts.Status != nil {
 		c.clearDependentReadyProjectionsLocked(id)
@@ -136,8 +144,31 @@ func (c *CachingStore) Update(id string, opts UpdateOpts) error {
 	c.updateStatsLocked()
 	c.mu.Unlock()
 
-	c.notifyChange("bead.updated", fresh)
+	c.notifyChange(eventType, fresh)
 	return nil
+}
+
+// updateEventType names the event an Update announces for the row it installs.
+// An update that leaves the bead closed when it was not closed before is a
+// close, whatever spelling asked for it, so it is announced as bead.closed just
+// as Close announces it. Announcing it as bead.updated hid it from every
+// bead.closed consumer, and the reconcile pass later evicted the closed row
+// without an event (gastownhall/gascity#6860). With no cached row to compare,
+// the update's own status=closed is the evidence.
+func updateEventType(previous Bead, hadPrevious bool, installed Bead, opts UpdateOpts) string {
+	if installed.Status != "closed" {
+		return "bead.updated"
+	}
+	if hadPrevious {
+		if previous.Status != "closed" {
+			return "bead.closed"
+		}
+		return "bead.updated"
+	}
+	if opts.Status != nil && *opts.Status == "closed" {
+		return "bead.closed"
+	}
+	return "bead.updated"
 }
 
 // ReleaseIfCurrent clears an in-progress assignment through the backing store
@@ -190,6 +221,26 @@ func (c *CachingStore) ReleaseIfCurrent(id, expectedAssignee string) (bool, erro
 	return true, nil
 }
 
+// reserveStatus reserves id's status for a local write that sets it, which
+// calls it before its backing write becomes visible and release once its
+// refresh is in the cache, however long that takes. Until then live lists and
+// reconciliation neither install nor announce a close of id: a write that
+// closes it publishes that itself, and one that reopens it may be newer than
+// what they read.
+func (c *CachingStore) reserveStatus(id string) (release func()) {
+	c.mu.Lock()
+	c.pendingCloses[id]++
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.pendingCloses[id]--
+		if c.pendingCloses[id] == 0 {
+			delete(c.pendingCloses, id)
+		}
+		c.mu.Unlock()
+	}
+}
+
 // Close marks a bead as closed in the backing store and cache.
 func (c *CachingStore) Close(id string) error {
 	// Idempotence: if the cached bead status is already "closed" AND the
@@ -199,20 +250,7 @@ func (c *CachingStore) Close(id string) error {
 	if c.closeAlreadyMatchesCached(id) {
 		return nil
 	}
-	// Reserve the transition before the backing write becomes visible. Live
-	// reads and reconciliation leave it for this call to publish, even when
-	// the post-close refresh takes longer than the local-mutation grace period.
-	c.mu.Lock()
-	c.pendingCloses[id]++
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		c.pendingCloses[id]--
-		if c.pendingCloses[id] == 0 {
-			delete(c.pendingCloses, id)
-		}
-		c.mu.Unlock()
-	}()
+	defer c.reserveStatus(id)()
 	if err := c.backing.Close(id); err != nil {
 		return err
 	}
@@ -239,18 +277,21 @@ func (c *CachingStore) Close(id string) error {
 
 	c.mu.Lock()
 	c.noteLocalMutationLocked(id)
+	announce := false
 	if refreshed {
-		c.absorbFreshLocked(id, closed, time.Now(), absorbOpts{
-			depsMode:   depsKeepCached,
-			seqMode:    seqKeep,
-			clearDirty: true,
+		announce = c.absorbFreshLocked(id, closed, time.Now(), absorbOpts{
+			depsMode:       depsKeepCached,
+			seqMode:        seqKeep,
+			clearDirty:     true,
+			closeAnnounced: true,
 		})
 	} else if b, ok := c.beads[id]; ok {
 		setBeadStatus(&b, "closed")
-		c.absorbFreshLocked(id, b, time.Now(), absorbOpts{
-			depsMode:   depsKeepCached,
-			seqMode:    seqKeep,
-			clearDirty: true,
+		announce = c.absorbFreshLocked(id, b, time.Now(), absorbOpts{
+			depsMode:       depsKeepCached,
+			seqMode:        seqKeep,
+			clearDirty:     true,
+			closeAnnounced: true,
 		})
 		closed = cloneBead(b)
 		found = true
@@ -262,7 +303,9 @@ func (c *CachingStore) Close(id string) error {
 	}
 	c.mu.Unlock()
 
-	if found {
+	// A concurrent reader that installed and announced this close first owns
+	// the announcement; announcing again here would duplicate it.
+	if found && announce {
 		c.notifyChange("bead.closed", closed)
 	}
 	return nil
@@ -270,6 +313,7 @@ func (c *CachingStore) Close(id string) error {
 
 // Reopen marks a bead as open in the backing store and cache.
 func (c *CachingStore) Reopen(id string) error {
+	defer c.reserveStatus(id)()
 	if err := c.backing.Reopen(id); err != nil {
 		return err
 	}
@@ -333,15 +377,14 @@ func (c *CachingStore) CloseAll(ids []string, metadata map[string]string) (int, 
 	refreshed := make([]refreshedBead, 0, len(ids))
 	var refreshErr error
 	refreshFailed := make(map[string]struct{})
-	for _, id := range ids {
-		fresh, getErr := c.backing.Get(id)
+	c.readBack(ids, func(id string, fresh Bead, getErr error) {
 		if getErr != nil {
 			refreshFailed[id] = struct{}{}
 			refreshErr = errors.Join(refreshErr, fmt.Errorf("refresh bead after close-all %s: %w", id, getErr))
-			continue
+			return
 		}
 		refreshed = append(refreshed, refreshedBead{id: id, bead: fresh})
-	}
+	})
 
 	notifications := make([]cacheNotification, 0, len(refreshed))
 	c.mu.Lock()
@@ -353,16 +396,23 @@ func (c *CachingStore) CloseAll(ids []string, metadata map[string]string) (int, 
 		c.markDirtyLocked(id)
 	}
 	for _, item := range refreshed {
-		previous, hadPrevious := c.beads[item.id]
+		_, hadPrevious := c.beads[item.id]
+		// A reconcile pass can evict a closed row before its trailing drain
+		// announces the row's queued close; the absorb below cancels that
+		// entry, so this CloseAll owns the announcement even with no row.
+		_, queued := c.unannouncedCloses[item.id]
 		opts := absorbOpts{depsMode: depsKeepCached, seqMode: seqKeep, clearDirty: true}
 		if item.bead.Status == "closed" {
 			opts.depsMode = depsDrop
+			// Announced below whenever this absorb owns the close.
+			opts.closeAnnounced = true
 		}
-		c.absorbFreshLocked(item.id, item.bead, time.Now(), opts)
+		announce := c.absorbFreshLocked(item.id, item.bead, time.Now(), opts)
 		if item.bead.Status == "closed" {
 			c.clearDependentReadyProjectionsLocked(item.id)
 		}
-		if hadPrevious && previous.Status != "closed" && item.bead.Status == "closed" {
+		// CloseAll announces only closes of rows it had cached or had queued.
+		if announce && (hadPrevious || queued) {
 			notifications = append(notifications, cacheNotification{
 				eventType: "bead.closed",
 				bead:      cloneBead(item.bead),
@@ -540,7 +590,8 @@ func (c *CachingStore) Tx(commitMsg string, fn func(Tx) error) error {
 	if fn == nil {
 		return errors.New("beads tx: nil callback")
 	}
-	tx := newCachingStoreTx()
+	tx := newCachingStoreTx(c)
+	defer tx.releaseStatuses()
 	if err := c.backing.Tx(commitMsg, func(backingTx Tx) error {
 		tx.backing = backingTx
 		return fn(tx)
@@ -558,14 +609,17 @@ func (c *CachingStore) Tx(commitMsg string, fn func(Tx) error) error {
 func (c *CachingStore) AtomicTx() bool { return StoreSupportsAtomicTx(c.backing) }
 
 type cachingStoreTx struct {
-	backing Tx
-	seen    map[string]struct{}
-	closed  map[string]struct{}
-	ids     []string
+	cache    *CachingStore
+	backing  Tx
+	seen     map[string]struct{}
+	closed   map[string]struct{}
+	ids      []string
+	releases []func() // of the statuses this transaction reserved
 }
 
-func newCachingStoreTx() *cachingStoreTx {
+func newCachingStoreTx(cache *CachingStore) *cachingStoreTx {
 	return &cachingStoreTx{
+		cache:  cache,
 		seen:   make(map[string]struct{}),
 		closed: make(map[string]struct{}),
 	}
@@ -580,7 +634,20 @@ func (tx *cachingStoreTx) Create(b Bead) (Bead, error) {
 	return created, nil
 }
 
+func (tx *cachingStoreTx) reserveStatus(id string) {
+	tx.releases = append(tx.releases, tx.cache.reserveStatus(id))
+}
+
+func (tx *cachingStoreTx) releaseStatuses() {
+	for _, release := range tx.releases {
+		release()
+	}
+}
+
 func (tx *cachingStoreTx) Update(id string, opts UpdateOpts) error {
+	if opts.Status != nil {
+		tx.reserveStatus(id)
+	}
 	if err := tx.backing.Update(id, opts); err != nil {
 		return err
 	}
@@ -600,6 +667,7 @@ func (tx *cachingStoreTx) SetMetadataBatch(id string, kvs map[string]string) err
 }
 
 func (tx *cachingStoreTx) Close(id string) error {
+	tx.reserveStatus(id)
 	if err := tx.backing.Close(id); err != nil {
 		return err
 	}
@@ -662,19 +730,22 @@ func (c *CachingStore) refreshTxTouchedBeads(ids []string, closed map[string]str
 			if hadPrevious && previous.Status != fresh.Status {
 				statusChanged = true
 			}
-			c.absorbFreshLocked(item.id, fresh, now, absorbOpts{
+			announceClose := c.absorbFreshLocked(item.id, fresh, now, absorbOpts{
 				depsMode:   depsFromFields,
 				seqMode:    seqKeep,
 				clearDirty: true,
+				// A closed row this refresh owns is announced as bead.closed
+				// below; one a concurrent reader already announced is not.
+				closeAnnounced: fresh.Status == "closed",
 			})
 			if statusChanged {
 				c.clearDependentReadyProjectionsLocked(item.id)
 			}
 			eventType := "bead.updated"
-			if fresh.Status == "closed" {
+			if announceClose {
 				eventType = "bead.closed"
 			}
-			if !hadPrevious || beadChanged(previous, fresh, false) || fresh.Status == "closed" {
+			if announceClose || !hadPrevious || beadChanged(previous, fresh, false) {
 				notifications = append(notifications, cacheNotification{
 					eventType: eventType,
 					bead:      cloneBead(fresh),
@@ -685,16 +756,19 @@ func (c *CachingStore) refreshTxTouchedBeads(ids []string, closed map[string]str
 		if item.closed {
 			if b, ok := c.beads[item.id]; ok {
 				setBeadStatus(&b, "closed")
-				c.absorbFreshLocked(item.id, b, now, absorbOpts{
-					depsMode:   depsKeepCached,
-					seqMode:    seqKeep,
-					clearDirty: true,
+				announceClose := c.absorbFreshLocked(item.id, b, now, absorbOpts{
+					depsMode:       depsKeepCached,
+					seqMode:        seqKeep,
+					clearDirty:     true,
+					closeAnnounced: true,
 				})
 				c.clearDependentReadyProjectionsLocked(item.id)
-				notifications = append(notifications, cacheNotification{
-					eventType: "bead.closed",
-					bead:      cloneBead(b),
-				})
+				if announceClose {
+					notifications = append(notifications, cacheNotification{
+						eventType: "bead.closed",
+						bead:      cloneBead(b),
+					})
+				}
 			}
 			continue
 		}
@@ -973,7 +1047,7 @@ func (c *CachingStore) DepRemove(issueID, dependsOnID string) error {
 
 // Delete passes through to the backing store and removes from cache.
 func (c *CachingStore) Delete(id string) error {
-	deleted, haveDeleted := c.snapshotBeadBeforeDelete(id)
+	deleted := c.snapshotBeadBeforeDelete(id)
 	if err := c.backing.Delete(id); err != nil {
 		return err
 	}
@@ -985,9 +1059,7 @@ func (c *CachingStore) Delete(id string) error {
 	c.markFreshLocked(time.Now())
 	c.updateStatsLocked()
 	c.mu.Unlock()
-	if haveDeleted {
-		c.notifyChange("bead.deleted", deleted)
-	}
+	c.notifyChange("bead.deleted", deleted)
 	return nil
 }
 
@@ -1024,20 +1096,18 @@ func (c *CachingStore) DeleteBatch(ids []string) error {
 	// Snapshot bead.deleted payloads from the cache only. Unlike Delete, which
 	// reads each snapshot from the backing store, forwarding N backing Get calls
 	// here would reintroduce the per-bead subprocess storm this batch path exists
-	// to remove; a bead absent from the cache is still evicted but emits no
-	// event. In practice the wisp GC lists the closure just before deleting it,
-	// so members are warm in the cache.
+	// to remove. A bead the cache does not hold (a closed row, a restarted
+	// process, an evicted entry) still gets its event, as an id-only tombstone
+	// (deleteSnapshotLocked), and an id listed twice gets one event.
 	deleted := make(map[string]struct{}, len(ids))
 	c.mu.RLock()
 	events := make([]Bead, 0, len(ids))
 	for _, id := range ids {
-		if id == "" {
+		if _, seen := deleted[id]; seen || id == "" {
 			continue
 		}
 		deleted[id] = struct{}{}
-		if b, ok := c.beads[id]; ok {
-			events = append(events, cloneBead(b))
-		}
+		events = append(events, c.deleteSnapshotLocked(id))
 	}
 	c.mu.RUnlock()
 
@@ -1074,11 +1144,13 @@ func (c *CachingStore) evictBatchDeletedLocked(deleted map[string]struct{}) {
 // reconcilePartialBatchDelete handles a backing DeleteBatch error. A
 // chunk-committing backend (BdStore) can durably remove earlier chunks before a
 // later chunk fails, reporting the removed ids via *BatchDeleteError. This
-// evicts exactly those committed ids and fires their bead.deleted events so a
-// mid-batch failure never leaves a deleted bead present-but-stale in the cache,
-// while the uncommitted ids stay resident because the backing did not remove
-// them. The original error is always returned so the caller still sees the
-// failure; a backing that reports no committed ids leaves the cache untouched.
+// evicts exactly those committed ids and fires their bead.deleted events (from
+// events, which holds one per requested id, cached or not) so a mid-batch
+// failure never leaves a deleted bead present-but-stale in the cache or
+// unannounced, while the uncommitted ids stay resident because the backing did
+// not remove them. The original error is always returned so the caller still
+// sees the failure; a backing that reports no committed ids leaves the cache
+// untouched.
 func (c *CachingStore) reconcilePartialBatchDelete(err error, events []Bead) error {
 	var batchErr *BatchDeleteError
 	if !errors.As(err, &batchErr) || len(batchErr.Committed) == 0 {
@@ -1171,16 +1243,34 @@ func (c *CachingStore) dropIncomingEdgesToDeletedLocked(deleted map[string]struc
 	}
 }
 
-func (c *CachingStore) snapshotBeadBeforeDelete(id string) (Bead, bool) {
+// snapshotBeadBeforeDelete returns the bead.deleted payload for id, read while
+// the row still exists: the backing row, else what the cache holds
+// (deleteSnapshotLocked). A failed or missed read must not cost the event: the
+// caller announces every delete the backing commits.
+func (c *CachingStore) snapshotBeadBeforeDelete(id string) Bead {
 	deleted, err := c.backing.Get(id)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return Bead{}, false
-		}
-		c.recordProblem("snapshot bead before delete", fmt.Errorf("%s: %w", id, err))
-		return Bead{}, false
+	if err == nil {
+		return deleted
 	}
-	return deleted, true
+	if !errors.Is(err, ErrNotFound) {
+		c.recordProblem("snapshot bead before delete", fmt.Errorf("%s: %w", id, err))
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.deleteSnapshotLocked(id)
+}
+
+// deleteSnapshotLocked returns the bead.deleted payload the cache can give for
+// id without a backing read: its cached row, else an id-only tombstone. The id
+// is what a delete needs — the run projection and the caches drop the row by
+// it — and a delete announced by nothing is never repaired: the projection
+// replays the retained event log on every restart and keeps a row no
+// bead.deleted named (gastownhall/gascity#5934). Caller must hold c.mu.
+func (c *CachingStore) deleteSnapshotLocked(id string) Bead {
+	if b, ok := c.beads[id]; ok {
+		return cloneBead(b)
+	}
+	return Bead{ID: id}
 }
 
 func applyUpdateOptsToBead(bead Bead, opts UpdateOpts) Bead {

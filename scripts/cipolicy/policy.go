@@ -21,12 +21,79 @@ const (
 	// policy review, while workflow, job, step, and input descriptions remain
 	// free to change. A failure prints the projection and candidate digest.
 	expectedCITriggersHash = "d1a8bcd089019589658d8f154af9c26a70877285d84a384c2dcea299efc9554a"
-	// Topology builds bd from go.mod's effective module, including replacements,
-	// through the same source builder as the process tests. The builder is a
-	// shared filter path so its changes exercise every consumer. This execution
-	// digest covers the full workflow; no trigger or permission changes accompany
-	// the source-resolution change.
-	expectedCIExecutionHash     = "11dbc912b64f3503f23978b1cc75679e9840ca75b426c2ca02b9395e7796bd24"
+	// Bumped for the beads-topology-acceptance job: the bd/dolt-backed topology
+	// shapes had never executed in CI — every job lacked a bd with
+	// --proxied-server, so each test skipped and a suite that ran nothing
+	// reported green. The new job builds bd from BD_CURRENT_REF and sets
+	// GC_REQUIRE_ACCEPTANCE_TOOLING so a runner without that bd fails instead.
+	//
+	// Bumped again to widen that job's beads_topology path filter. The curated
+	// cmd/gc globs matched none of the files the proxied lifecycle actually lives
+	// in — the ownership journal, the provider lifecycle, the bd env plumbing,
+	// the `gc init` transport flags — so a change to the feature skipped its own
+	// acceptance job and ci-required still went green on the allowed skip. The
+	// filter is now cmd/gc/**, internal/beads/**, internal/doctor/**,
+	// examples/bd/**, test/acceptance/** plus the pins and the workflow.
+	//
+	// Bumped again on the merge with main, which carried its own reviewed delta
+	// (Beads v1.3.0-rc.2 -> v1.3.0): the merged workflow holds both changes, so
+	// neither side's digest describes it.
+	//
+	// Bumped again to widen beads_topology's internal/ globs to internal/**.
+	// The curated list repeated the same mistake one directory out: the Dolt
+	// floor (internal/doltversion), the proxied provider's auth scope
+	// (internal/doltauth), the pack state dir handed to the bd script
+	// (internal/citylayout) and the pool/binding/health packages matched
+	// neither beads_topology nor shared, so a change to any of them skipped the
+	// only job that stands up the proxied shapes and ci-required accepted the
+	// skip. `go list -deps ./test/acceptance/... ./cmd/gc` names 139 of 166
+	// internal packages, so the filter is now the graph itself.
+	//
+	// reviewed delta: cmd-gc-productmetrics-testhook timeout-minutes 5 -> 12
+	// (#6396: canceled at the 5-minute budget with no failing test).
+	//
+	// Bumped again (#6385): the integration path filter also matches
+	// internal/bootstrap/packs/core/assets/scripts/** so a reaper.sh-only
+	// change runs the real-Dolt reaper tests. Reviewed delta: one filter path,
+	// no new job, trigger or permission.
+	//
+	// Bumped again (F9 backport): beads-topology-acceptance gains one step
+	// running TestBeadsProxiedIgnoresUserLevelSharedServer (-timeout 15m) and
+	// its job cap moves 90 -> 110 minutes (release step budget 95). Reviewed
+	// delta: one test step and the cap, no new job, trigger or permission.
+	//
+	// Bumped for the Beads v1.3.0 -> v1.3.1-rc.2 -> v1.3.1 pins: every job's
+	// BD_VERSION env value moves to the new tag. Reviewed delta: that value only.
+	// Then the Dolt 2.1.7 -> 2.2.0 pin (#7070): job DOLT_VERSION env values only.
+	// Then (#7087, beads#7037) the topology job's shared-server step -run also
+	// selects TestBlockedRepairOnProxiedCityAndRig. Reviewed delta: one -run
+	// alternative, no new job, step, trigger or permission.
+	// Then Beads v1.3.1 -> v1.3.2 for 1.5.1 (after the release-only
+	// v1.3.2-rc.2 and -rc.3 validation pins): BD_VERSION env values only.
+	// Then hotfix/v1.5.2-bd140 CI baseline: the advisory radar's bd build step
+	// gains env GOTOOLCHAIN=auto (main's #8647), and the pack-gate pin check
+	// reads the gascity-packs registry at a pinned commit
+	// (GASCITY_PACKS_REGISTRY_REF) instead of registry HEAD. Reviewed delta:
+	// one step env and one step's shell text; no new job, trigger or permission.
+	// Then Dolt 2.2.0 -> 2.6.0 for the 1.5.2 bd bridge (bd 1.4 requires Dolt
+	// >= 2.6.0; backport of #8287): job DOLT_VERSION env values only.
+	// Fork: topology builds bd from go.mod's effective module, including
+	// replacements, through the same source builder as the process tests
+	// (scripts/build-pinned-bd.sh, a shared filter path), and a
+	// local-harness-self-tests job runs the push-gate, local-concurrency and
+	// scripts package tests. The pack-gate step also runs the scripts'
+	// Python unit tests before upstream's frozen-registry pin check. This
+	// digest covers the merged workflow; no trigger or permission changes
+	// accompany it.
+	// Preflight compiles acceptance_b and acceptance_c tests in both static scopes.
+	// The compile-only step runs no test binaries and needs no secrets.
+	// Fork: preflight-static runs `make check-private-values`, a stdlib Python
+	// scan of tracked files and its unit tests. Reviewed delta: one step; no
+	// new job, trigger, permission or secret.
+	// Fork: cmd-gc-process timeout-minutes 10 -> 15 (gf-j2oxc: 10 of 246 jobs
+	// canceled at the 10-minute limit, six after their tests had printed PASS).
+	// Reviewed delta: that value only.
+	expectedCIExecutionHash     = "a22f043acd5d5f04df6d0b7e42d9599f89fe5d5da854fb8311c9385de6525ae2"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (v1.5.0 Tier C
 	// first-run drain) the tier-c job's -run selector gained
@@ -34,8 +101,14 @@ const (
 	// TestFreshInit_ClaudeUnrestricted, mirroring RC Gate's acceptance C shards;
 	// same job, env, secrets and runner.
 	// Bumped for the Beads v1.3.0 -> v1.3.1-rc.2 -> v1.3.1 pins: the workflow
-	// and job BD_VERSION env values only.
-	expectedNightlyExecutionHash = "896608864491e88c6327fd49231ab0f83610a81ae24bfb3e87ec1cba570fa993"
+	// and job BD_VERSION env values only. Then (#7070) the Dolt 2.1.7 -> 2.2.0
+	// pin (DOLT_VERSION env values) and one bundled-pack-pins step,
+	// `scripts/check-embedded-pins --skip-bundled`. No new job, trigger or
+	// permission. Then Beads v1.3.1 -> v1.3.2 for 1.5.1
+	// (after the v1.3.2-rc.2 and -rc.3 validation pins): BD_VERSION env values
+	// only. Then Dolt 2.2.0 -> 2.6.0 for the 1.5.2 bd bridge (backport of
+	// #8287): DOLT_VERSION env values only.
+	expectedNightlyExecutionHash = "bc915ad05f6afc7b97370da76b9eefa0416a7f2147ad291143b6f5f7814f6d97"
 	expectedSetupActionHash      = "8f2d6b3a57f11d4f33a41211b1d3d5362d1437ba40c7b6db068abb98e731e5ac"
 )
 

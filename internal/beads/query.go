@@ -97,8 +97,17 @@ func TierModeFromOpts(opts []QueryOpt) TierMode {
 // is rejected unless AllowScan is true.
 type ListQuery struct {
 	Status string
-	Type   string
-	Label  string
+	// ExactStatus tells stores that normalize multiple backend statuses onto
+	// "open" (such as NativeDoltStore) to push down a literal status equality
+	// predicate instead of widening "open" into a NOT IN exclusion list.
+	// Callers whose bead class uses literal open/closed statuses set this to
+	// enable composite (status, issue_type) index seeks.
+	ExactStatus bool
+	Type        string
+	// EmptyType restricts results to beads whose Type is empty ("").
+	// It is mutually exclusive with Type; call Validate to enforce that contract.
+	EmptyType bool
+	Label     string
 	// ExcludeLabels rejects a row carrying any of these labels.
 	ExcludeLabels []string
 	Assignee      string
@@ -168,6 +177,12 @@ type ListQuery struct {
 	// TierMode selects the storage tier(s) to read from. Zero value
 	// (TierIssues) preserves the legacy single-tier behavior.
 	TierMode TierMode
+	// BDListOnly answers a TierBoth read of a bd-backed store with one bd list,
+	// which reads both planes itself (listByIDs relies on the same), instead of
+	// a bd list and a bd query whose rows are then merged. It is for callers
+	// that count processes, such as the hooks a prompt waits for. Other stores
+	// ignore it.
+	BDListOnly bool
 	// SeekAfter is an exclusive keyset boundary for cursor pagination: only
 	// rows STRICTLY AFTER the boundary in the query's sort order match. It
 	// requires an explicit Sort (Validate enforces this). Backends resolve the
@@ -186,6 +201,9 @@ type SeekBoundary struct {
 
 // Validate returns an error when the query contains contradictory selectors.
 func (q ListQuery) Validate() error {
+	if q.Type != "" && q.EmptyType {
+		return errors.New("ListQuery: Type and EmptyType are mutually exclusive")
+	}
 	if q.Assignee != "" && len(q.Assignees) > 0 {
 		return errors.New("ListQuery: Assignee and Assignees are mutually exclusive")
 	}
@@ -220,6 +238,7 @@ func readyQueryFromArgs(queries []ReadyQuery) ReadyQuery {
 func (q ListQuery) HasFilter() bool {
 	return q.Status != "" ||
 		q.Type != "" ||
+		q.EmptyType ||
 		q.Label != "" ||
 		q.Assignee != "" ||
 		len(q.Assignees) > 0 ||
@@ -260,6 +279,9 @@ func (q ListQuery) Matches(b Bead) bool {
 			return false
 		}
 	} else if !q.IncludeClosed && b.Status == "closed" {
+		return false
+	}
+	if q.EmptyType && b.Type != "" {
 		return false
 	}
 	if q.Type != "" && b.Type != q.Type {
@@ -383,6 +405,17 @@ func applyListQuery(items []Bead, q ListQuery) []Bead {
 // that merge results across stores use this to impose one deterministic
 // global order on the merged set (#3208).
 func SortBeads(items []Bead, order SortOrder) {
+	sortBeadsForQuery(items, order)
+}
+
+// SortMergedList restores the order of a list assembled from multiple
+// batches. Without an explicit sort, use bd's default priority and newest
+// first ordering so that batching doesn't give earlier batches precedence.
+func SortMergedList(items []Bead, order SortOrder) {
+	if order == SortDefault {
+		sortBeadsNativeDefaultOrder(items)
+		return
+	}
 	sortBeadsForQuery(items, order)
 }
 

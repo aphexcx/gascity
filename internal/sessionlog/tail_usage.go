@@ -82,14 +82,12 @@ func ExtractTailUsage(path string) ([]TailUsage, error) {
 // parsing. Measured against the ~1.5ms fixed 64KB window: ~85ms at 2MB, ~271ms
 // at 5.9MB, ~680ms at 19.7MB. Growth is paid only while the cursor sits outside
 // the fixed window — in steady state the first window contains it and the cost
-// is unchanged — so the bill lands on backlogged sessions and on the first pass
-// after a deploy. Raising this constant raises that worst case on both
-// synchronous lanes, but only one of them can recover anything for it: the
-// sweep folds the whole window through worker.usagesSinceCursor, while the
-// prompt-op seam folds through worker.usagesAfterCursor, which falls back to
-// the newest entry alone when the cursor is not in the window. A cap hit on
-// that lane therefore spends the full growth cost to return exactly what the
-// first tailChunkSize window already held.
+// is unchanged. A keyed first read has no cursor to find and reads up to
+// the cap in one pass. Raising this constant raises that worst case on both
+// synchronous lanes. Sweeps and keyed Claude prompt operations fold the whole
+// window through worker.usagesSinceCursor on a cursor miss. Keyless Claude
+// prompt operations take only the newest entry on a miss because the workdir
+// lookup can also find historical transcripts.
 //
 // Reads and parses are not the whole bill. The window also fixes the size of
 // the pending batch each caller hands to usage.Sink, and every pending entry
@@ -132,12 +130,25 @@ const maxUsageScanBytes = 16 * 1024 * 1024
 // backfilling a full transcript on first sight is not this function's job.
 // Callers may receive entries at or before the cursor and must still filter.
 func ExtractTailUsageSince(path, cursorID string) ([]TailUsage, error) {
+	if cursorID == "" {
+		return ExtractTailUsage(path)
+	}
 	return extractTailUsageSince(path, cursorID, maxUsageScanBytes)
 }
 
-// extractTailUsageSince is ExtractTailUsageSince with the growth cap supplied
-// by the caller, so tests can drive the cap branch without building a
-// multi-megabyte transcript.
+// ExtractInitialUsageFromSearchPaths reads the first batch of a known
+// conversation, bounded by the same cap as a cursor search. Callers that
+// only know the work directory must keep the conservative fixed tail.
+func ExtractInitialUsageFromSearchPaths(searchPaths []string, path string) ([]TailUsage, error) {
+	safePath, err := validateSearchPathFile(searchPaths, path)
+	if err != nil {
+		return nil, err
+	}
+	return extractTailUsageSince(safePath, "", maxUsageScanBytes)
+}
+
+// extractTailUsageSince searches for a cursor or, without one, reads the
+// widest permitted window once. Tests can supply a smaller cap.
 func extractTailUsageSince(path, cursorID string, maxScanBytes int64) ([]TailUsage, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -145,15 +156,12 @@ func extractTailUsageSince(path, cursorID string, maxScanBytes int64) ([]TailUsa
 	}
 	defer f.Close() //nolint:errcheck // best-effort close on read-only file
 
+	window := int64(tailChunkSize)
 	if cursorID == "" {
-		data, _, err := readTail(f)
-		if err != nil {
-			return nil, err
-		}
-		return parseTailUsage(data)
+		window = maxScanBytes
 	}
 
-	for window := int64(tailChunkSize); ; window *= 2 {
+	for ; ; window *= 2 {
 		data, _, truncated, err := readTailWindow(f, window)
 		if err != nil {
 			return nil, err
@@ -164,7 +172,7 @@ func extractTailUsageSince(path, cursorID string, maxScanBytes int64) ([]TailUsa
 		}
 		// Reached the cursor, or the whole file is in view: nothing older can
 		// still be owed. Either way this window is complete.
-		if !truncated || containsCursor(usages, cursorID) {
+		if !truncated || (cursorID != "" && containsCursor(usages, cursorID)) {
 			return usages, nil
 		}
 		if window >= maxScanBytes {

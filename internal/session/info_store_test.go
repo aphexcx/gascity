@@ -148,6 +148,34 @@ func TestStoreListFiltersLikeCatalog(t *testing.T) {
 	}
 }
 
+// TestStateFilterIncludesClosedMatchesTheListFilter pins
+// StateFilterIncludesClosed to the list filter it predicts: for every state
+// filter it is true exactly when sessionMatchesFiltersInfo can keep a closed
+// session. A list that reads closed rows only on its say-so then never misses
+// a closed session the filter keeps, and never reads one the filter drops.
+func TestStateFilterIncludesClosedMatchesTheListFilter(t *testing.T) {
+	closed := []Info{
+		infoFromPersistedBead(sessionBeadFixture("s-closed-active", "closed", map[string]string{"state": "active", "template": "polecat"})),
+		infoFromPersistedBead(sessionBeadFixture("s-closed-bare", "closed", nil)),
+	}
+	filters := []string{
+		"", "all", "closed", "open", "active", "asleep", "suspended",
+		"active,", "active,asleep", "active,closed", "closed,active", ",closed",
+		" closed", "closed ", "CLOSED", "All", "all,active",
+	}
+	for _, filter := range filters {
+		keepsClosed := false
+		for _, info := range closed {
+			if sessionMatchesFiltersInfo(info, filter, "") {
+				keepsClosed = true
+			}
+		}
+		if got := StateFilterIncludesClosed(filter); got != keepsClosed {
+			t.Errorf("StateFilterIncludesClosed(%q) = %v, but the list filter keeps a closed session: %v", filter, got, keepsClosed)
+		}
+	}
+}
+
 // TestInfoFromPersistedBeadProjectionDeterminism asserts the persisted
 // projection is a deterministic, store-identity-independent function of the
 // bead's plain fields: the same bead seeded into two distinct store instances
@@ -271,4 +299,74 @@ func has(ids []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// TestGetByExactIDAnswersAsGet holds the exact-id list to Get's record and to
+// Get's two kinds of absence.
+func TestGetByExactIDAnswersAsGet(t *testing.T) {
+	mem := beads.NewMemStore()
+	seat, err := mem.Create(beads.Bead{Title: "seat", Type: BeadType, Labels: []string{LabelSession}, Metadata: map[string]string{"alias": "seat", "session_name": "seat-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := mem.Create(beads.Bead{Title: "task", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(beads.SessionStore{Store: mem})
+	for _, id := range []string{seat.ID, task.ID, "gc-none"} {
+		want, wantErr := store.Get(id)
+		got, gotErr := store.GetByExactID(id)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("GetByExactID(%s) = %+v, want %+v", id, got, want)
+		}
+		for _, kind := range []error{ErrSessionNotFound, beads.ErrNotFound} {
+			if errors.Is(gotErr, kind) != errors.Is(wantErr, kind) || (gotErr == nil) != (wantErr == nil) {
+				t.Errorf("GetByExactID(%s) error = %v, want one like %v", id, gotErr, wantErr)
+			}
+		}
+	}
+	if _, err := NewStore(beads.SessionStore{}).GetByExactID(seat.ID); !errors.Is(err, beads.ErrNotFound) {
+		t.Errorf("without a store: %v, want not found", err)
+	}
+}
+
+// listStore answers List with list and leaves the rest to the store it wraps.
+type listStore struct {
+	beads.Store
+	list func(beads.ListQuery) ([]beads.Bead, error)
+}
+
+func (s listStore) List(q beads.ListQuery) ([]beads.Bead, error) { return s.list(q) }
+
+// An exec store lists what is open and ignores the ids it is given, so a closed
+// session is not in the answer although a read by id finds it.
+func TestGetByExactIDFindsWhatTheListLeavesOut(t *testing.T) {
+	mem := beads.NewMemStore()
+	seat, err := mem.Create(beads.Bead{Title: "seat", Type: BeadType, Labels: []string{LabelSession}, Metadata: map[string]string{"alias": "seat"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.Close(seat.ID); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(beads.SessionStore{Store: listStore{mem, func(beads.ListQuery) ([]beads.Bead, error) { return nil, nil }}})
+	info, err := store.GetByExactID(seat.ID)
+	if err != nil || info.ID != seat.ID || !info.Closed {
+		t.Errorf("GetByExactID = %+v, %v; want the closed session", info, err)
+	}
+}
+
+// A bd-backed store answers a list for an id bd cannot take by reading every
+// bead, so such an id is never listed.
+func TestGetByExactIDListsNothingForAMalformedID(t *testing.T) {
+	store := NewStore(beads.SessionStore{Store: listStore{beads.NewMemStore(), func(q beads.ListQuery) ([]beads.Bead, error) {
+		t.Errorf("listed the ids %q", q.IDs)
+		return nil, nil
+	}}})
+	for _, id := range []string{"", " ", "rig/seat", "-x", "a b", "a,b"} {
+		if _, err := store.GetByExactID(id); err == nil {
+			t.Errorf("GetByExactID(%q) found a session", id)
+		}
+	}
 }

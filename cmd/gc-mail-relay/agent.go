@@ -59,12 +59,17 @@ mail sealed to it still opens. keygen contacts nobody.`,
 
 func newSendCommand(getenv func(string) string) *cobra.Command {
 	var from, subject, message string
+	var notify bool
 	cmd := &cobra.Command{
 		Use:   "send <city>/<address>",
 		Short: "Seal a mail to a peer city and post it to the relay",
 		Long: `Seal a mail to a peer city's newest key and post it to the relay. The peer's
 key statement must verify under the peer's pinned signing key and must not be
-older than the newest one seen. Prints the mail's id.`,
+older than the newest one seen. Prints the mail's id.
+
+Use --notify only after the receiving relay agent and gc support sealed
+turn requests. Older agents cannot file mail with this flag. The relay's
+receipt confirms submission only. The recipient's city decides the turn.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := resolveSettings(cmd, getenv)
@@ -74,7 +79,9 @@ older than the newest one seen. Prints the mail's id.`,
 			if from == "" {
 				from = defaultSender(getenv)
 			}
-			id, err := agent.Send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{To: args[0], From: from, Subject: subject, Body: message})
+			id, err := agent.Send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{
+				To: args[0], From: from, Subject: subject, Body: message, Notify: notify,
+			})
 			if err != nil {
 				return err
 			}
@@ -86,6 +93,7 @@ older than the newest one seen. Prints the mail's id.`,
 	cmd.Flags().StringVar(&from, "from", "", `sender address in this city (default: $GC_ALIAS, $GC_AGENT, $GC_SESSION_ID, or "human")`)
 	cmd.Flags().StringVarP(&subject, "subject", "s", "", "subject line (required)")
 	cmd.Flags().StringVarP(&message, "message", "m", "", "body text")
+	cmd.Flags().BoolVar(&notify, "notify", false, "request a turn if the recipient's wake list names this city (requires an updated receiver)")
 	return cmd
 }
 
@@ -105,10 +113,16 @@ func newRunCommand(getenv func(string) string) *cobra.Command {
 		Short: "Receive this city's mail from the relay until stopped",
 		Long: `Publish this city's newest key statement, then keep one signed read open at
 the relay. Each mail is opened and checked, filed in the city's inbox through
-the city's own API before the agent moves its place, and the recipient's turn
-is asked for with gc mail notify, as the peer city whose key signed the mail,
-so the recipient's mail_wake_from list decides it. With a socket path the agent
+the city's own API before the agent moves its place. For mail sent with
+--notify, gc mail notify requests a turn only if the recipient's mail_wake_from
+lists the peer city whose key signed the mail. With a socket path the agent
 answers gc's health probe on it.
+
+A gc mail notify that fails, or runs longer than --tell-limit, is tried again
+5 and then 15 minutes later, also by the next run after a stop. Later mail is
+filed meanwhile. At most two of these commands run at once, one for any one
+recipient, and none for a mail that has been read since. After three failed
+tries the log has one tell-gave-up line with the mail's id.
 
 With a door address, a loopback address and port, the agent also takes the
 city's own gc mail send to peer cities there, and gc mail reply to their mail:
@@ -117,7 +131,13 @@ that one call, and only with the door token, which run makes anew in the state
 folder at each start, removes when it stops, and door-token hands to gc. Every
 other call through the door is refused. If the agent stops without removing
 the token, another local user could listen on the door's port and read what
-gc sends there; a token taken that way is refused once run starts again.`,
+gc sends there; a token taken that way is refused once run starts again.
+
+The door defaults to --door-notify off so gc retries --notify as plain mail.
+Set recipient wake lists and upgrade gc and the relay agent at every receiving
+city before starting with --door-notify on. Older agents discard flagged mail.
+Before rolling a receiver back, turn off all doors that send to it and let
+the upgraded receiver finish filing outstanding mail.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := resolveSettings(cmd, getenv)

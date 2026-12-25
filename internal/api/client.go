@@ -317,6 +317,15 @@ type Client struct {
 // plane. Remote clients never fall back to a local store (gate G1).
 func (c *Client) IsRemote() bool { return c != nil && c.isRemote }
 
+// CityName returns the city this client's per-city calls address (the
+// {cityName} of /v0/city/{cityName}/...), or "" for a supervisor-scope client.
+func (c *Client) CityName() string {
+	if c == nil {
+		return ""
+	}
+	return c.cityName
+}
+
 // bearerToken returns the current transport bearer from the token source, or ""
 // when no source is configured. The call is serialized so a non-reentrant
 // source (e.g. one that execs a credential command) is safe under concurrent
@@ -1671,7 +1680,12 @@ type SlingResult struct {
 	RootBeadID     string
 	AttachedBeadID string
 	Mode           string
-	Warnings       []string
+	MoleculeID     string
+	ConvoyID       string
+	// Batch is set only when the bead was a convoy whose open children were
+	// routed one by one.
+	Batch    *SlingBatchSummary
+	Warnings []string
 }
 
 // Sling routes work to a target agent or pool over the control plane
@@ -1732,7 +1746,7 @@ func (c *Client) Sling(req SlingRequest) (SlingResult, error) {
 	}
 	r := resp.JSON200
 	out := SlingResult{
-		Status:         r.Status,
+		Status:         string(r.Status),
 		Target:         r.Target,
 		Formula:        derefStr(r.Formula),
 		Bead:           derefStr(r.Bead),
@@ -1740,6 +1754,23 @@ func (c *Client) Sling(req SlingRequest) (SlingResult, error) {
 		RootBeadID:     derefStr(r.RootBeadId),
 		AttachedBeadID: derefStr(r.AttachedBeadId),
 		Mode:           derefStr(r.Mode),
+		MoleculeID:     derefStr(r.MoleculeId),
+		ConvoyID:       derefStr(r.ConvoyId),
+	}
+	if b := r.Batch; b != nil {
+		out.Batch = &SlingBatchSummary{
+			ContainerType: derefStr(b.ContainerType),
+			Total:         int(b.Total),
+			Routed:        int(b.Routed),
+			Failed:        int(b.Failed),
+			Skipped:       int(b.Skipped),
+			Idempotent:    int(b.Idempotent),
+		}
+		if b.Failures != nil {
+			for _, f := range *b.Failures {
+				out.Batch.Failures = append(out.Batch.Failures, SlingChildFailure{BeadID: f.BeadId, Reason: f.Reason})
+			}
+		}
 	}
 	if r.Warnings != nil {
 		out.Warnings = *r.Warnings

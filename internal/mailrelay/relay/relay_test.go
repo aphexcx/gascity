@@ -191,6 +191,55 @@ func TestExchange(t *testing.T) {
 	}
 }
 
+func TestPostRefusalOrder(t *testing.T) {
+	id := strings.Repeat("x", 129)
+	for _, tc := range []struct {
+		name, caller, from, to string
+		setup                  func(*fixture) error
+		want                   int
+	}{
+		{"non-hub", "alpha", "alpha", "beta", nil, 403},
+		{"self", "alpha", "alpha", "alpha", nil, 403},
+		{"sender", "alpha", "beta", "hub", nil, 403},
+		{"unknown", "hub", "hub", "unknown", nil, 403},
+		{"existing label", "alpha", "alpha", "hub", func(f *fixture) error {
+			// A label written before the ID limit can still own this ID.
+			_, err := f.server.store.db.Exec("INSERT INTO labels VALUES(?, 'beta', 'hub', 1, 1, ?)", []byte(id), time.Now().Unix())
+			return err
+		}, 409},
+		{"rate", "alpha", "alpha", "hub", func(f *fixture) error {
+			now := time.Now()
+			f.server.now = func() time.Time { return now }
+			f.server.config.PostsPerMinute = 1
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "first"), 204)
+			return nil
+		}, 429},
+		{"full queue", "hub", "hub", "alpha", func(f *fixture) error {
+			_, err := f.server.store.db.Exec(`WITH RECURSIVE numbers(n) AS (
+ VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n < ?
+) INSERT INTO envelopes SELECT 'alpha', n, ?, ? FROM numbers`, queueCapacity, f.letter("hub", "alpha", "queued"), time.Now().Unix())
+			if err != nil {
+				return err
+			}
+			if err := f.server.Close(); err != nil {
+				return err
+			}
+			f.open()
+			return nil
+		}, 429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			if tc.setup != nil {
+				if err := tc.setup(f); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.call(tc.caller, "POST", "envelopes", f.letter(tc.from, tc.to, id), tc.want)
+		})
+	}
+}
+
 func TestPairsAndKeyStatements(t *testing.T) {
 	f := newFixture(t)
 	for _, c := range []struct {
@@ -212,6 +261,266 @@ func TestPairsAndKeyStatements(t *testing.T) {
 	f.call("alpha", "PUT", "key", f.statement("alpha", "alpha", 1), 409)
 	f.call("alpha", "PUT", "key", f.statement("alpha", "beta", 3), 403)
 	f.call("alpha", "PUT", "key", f.statement("beta", "beta", 3), 403)
+}
+
+func TestPostBoundsLabelID(t *testing.T) {
+	f := newFixture(t)
+	now := time.Now()
+	f.server.now = func() time.Time { return now }
+	f.server.config.PostsPerMinute = 2
+	id := strings.Repeat("x", 128)
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id), 204)
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id+"x"), 400)
+	// The rejected post must leave the second slot available.
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "second"), 204)
+	var n int
+	if err := f.server.store.db.QueryRow("SELECT count(*) FROM labels WHERE length(id)>128").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("oversize labels = %d, err = %v", n, err)
+	}
+	// Even a matching label from an older store cannot admit an oversize ID.
+	if _, err := f.server.store.db.Exec("UPDATE labels SET id=? WHERE id=?", []byte(id+"x"), []byte(id)); err != nil {
+		t.Fatal(err)
+	}
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id+"x"), 400)
+}
+
+func TestQueueShareAndRate(t *testing.T) {
+	f := newFixture(t)
+	f.server.config.PostsPerMinute = 100
+	for i := range 64 {
+		f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", fmt.Sprint(i)), 204)
+	}
+	// A lost response is still retryable when the sender has no slots.
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "0"), 204)
+	checkLimit := func(city, id, want string) {
+		t.Helper()
+		path := "/v1/city/" + city + "/envelopes"
+		wire := f.letter(city, "hub", id)
+		w := f.request("POST", path, wire, f.token(city, "POST", path, wire))
+		if w.Code != 429 || w.Header().Get("X-GC-Relay-Limit") != want {
+			t.Fatalf("got %d %v, want 429 %s", w.Code, w.Header(), want)
+		}
+	}
+	checkLimit("alpha", "over", "queue")
+	// The previous schema had envelopes but no sender index. Reopening
+	// must count this backlog before accepting another post.
+	if _, err := f.server.store.db.Exec("DROP TRIGGER release_share; DROP TABLE queue_senders"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	now := time.Now()
+	f.server.now = func() time.Time { return now }
+	f.server.config.PostsPerMinute = 100
+	checkLimit("alpha", "over", "queue")
+	f.server.config.PostsPerMinute = 1
+	f.call("beta", "POST", "envelopes", f.letter("beta", "hub", "other"), 204)
+	checkLimit("beta", "fast", "rate")
+	f.read(0)
+	f.read(1)
+	f.server.config.PostsPerMinute = 100
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "over"), 204)
+}
+
+func TestQueueShareAcrossPairs(t *testing.T) {
+	for _, tc := range []struct {
+		name, pairs, from, to string
+		limit                 int
+		// others still post to the recipient; elsewhere still takes the
+		// sender's mail, since a share is held at one recipient.
+		others, elsewhere []string
+	}{
+		{"one peer", "alpha beta\n", "alpha", "beta", 64, []string{"hub"}, []string{"hub"}},
+		{"reverse", "alpha beta\n", "beta", "alpha", 64, []string{"hub"}, []string{"hub"}},
+		{"two peers", "alpha beta\nbeta gamma\n", "alpha", "beta", 64, []string{"gamma", "hub"}, []string{"hub"}},
+		{"two recipients", "alpha beta\nalpha gamma\n", "alpha", "beta", 64, []string{"hub"}, []string{"gamma", "hub"}},
+		{"to hub", "", "alpha", "hub", 64, []string{"beta"}, nil},
+		{"from hub", "", "hub", "alpha", 1024, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha", "beta")
+			f.addKey("gamma")
+			if tc.pairs != "" {
+				f.writePairs(tc.pairs)
+			}
+			f.open()
+
+			// Seed the queue counter and sender index up to the last free
+			// slot. Exercise both sides of the limit through the HTTP handler.
+			db := f.server.store.db
+			if _, err := db.Exec("INSERT INTO queues VALUES(?,?)", tc.to, tc.limit-1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`WITH RECURSIVE numbers(n) AS (
+ VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n < ?
+) INSERT INTO queue_senders SELECT ?, n, ? FROM numbers`, tc.limit-1, tc.to, tc.from); err != nil {
+				t.Fatal(err)
+			}
+			last := f.letter(tc.from, tc.to, "last")
+			f.call(tc.from, "POST", "envelopes", last, 204)
+			// A retry still succeeds. A full share precedes the ID length check.
+			f.call(tc.from, "POST", "envelopes", last, 204)
+			path := "/v1/city/" + tc.from + "/envelopes"
+			for _, id := range []string{"over", strings.Repeat("x", 129)} {
+				wire := f.letter(tc.from, tc.to, id)
+				w := f.request("POST", path, wire, f.token(tc.from, "POST", path, wire))
+				if w.Code != 429 || w.Header().Get(LimitHeader) != "queue" {
+					t.Errorf("post with %d-byte ID: got %d %v, want 429 queue", len(id), w.Code, w.Header())
+				}
+			}
+			for _, other := range tc.others {
+				f.call(other, "POST", "envelopes", f.letter(other, tc.to, other), 204)
+			}
+			for _, recipient := range tc.elsewhere {
+				f.call(tc.from, "POST", "envelopes", f.letter(tc.from, recipient, "to-"+recipient), 204)
+			}
+		})
+	}
+}
+
+// postUntilRefused posts new mail from one city to another until the relay
+// refuses one, and returns how many it took and the refusal.
+func (f *fixture) postUntilRefused(from, to string) (int, *httptest.ResponseRecorder) {
+	f.t.Helper()
+	path := "/v1/city/" + from + "/envelopes"
+	for n := 0; n <= queueCapacity; n++ {
+		wire := f.letter(from, to, fmt.Sprintf("%s-%s-%d", from, to, n))
+		if w := f.request("POST", path, wire, f.token(from, "POST", path, wire)); w.Code != 204 {
+			return n, w
+		}
+	}
+	f.t.Fatalf("%s posted more than %d to %s", from, queueCapacity, to)
+	return 0, nil
+}
+
+// Mail from listed peers fills exactly half of a city's queue, so the hub
+// keeps the other half however many listed peers fill their shares. Sixteen
+// full shares would otherwise take the whole queue. The half is a limit at
+// a city only: at the hub, the same peers' mail fills the whole queue.
+func TestQueueKeepsRoomForTheHub(t *testing.T) {
+	f := relayFixture(t, "hub", "alpha", "beta")
+	var pairs strings.Builder
+	peers := make([]string, 16)
+	for i := range peers {
+		peers[i] = fmt.Sprintf("peer%02d", i+1)
+		f.addKey(peers[i])
+		fmt.Fprintf(&pairs, "%s beta\n", peers[i])
+	}
+	f.writePairs(pairs.String())
+	f.open()
+	now := time.Now()
+	f.server.now = func() time.Time { return now }
+	f.server.config.PostsPerMinute = 4 * queueCapacity
+
+	held := 0
+	for _, peer := range peers {
+		n, refusal := f.postUntilRefused(peer, "beta")
+		if refusal.Code != 429 || refusal.Header().Get(LimitHeader) != "queue" {
+			t.Fatalf("%s's refusal: got %d %v, want 429 queue", peer, refusal.Code, refusal.Header())
+		}
+		if n > 64 {
+			t.Fatalf("%s holds %d of beta's queue, more than its share", peer, n)
+		}
+		held += n
+	}
+	if held != queueCapacity/2 {
+		t.Fatalf("listed peers hold %d of beta's %d slots, want exactly half", held, queueCapacity)
+	}
+	n, refusal := f.postUntilRefused("hub", "beta")
+	if n+held != queueCapacity || refusal.Code != 429 || refusal.Header().Get(LimitHeader) != "queue" {
+		t.Fatalf("the hub posted %d after the peers' %d, then got %d %v; want the queue's last %d, then 429 queue",
+			n, held, refusal.Code, refusal.Header(), queueCapacity-held)
+	}
+	// The peers' half is a limit at a city: at the hub each peer fills its
+	// own share, and together they pass the half and fill the whole queue.
+	atHub := 0
+	for _, peer := range peers {
+		n, refusal := f.postUntilRefused(peer, "hub")
+		if n != senderShare || refusal.Code != 429 || refusal.Header().Get(LimitHeader) != "queue" {
+			t.Fatalf("%s posted %d to the hub, then got %d %v; want its share of %d, then 429 queue", peer, n, refusal.Code, refusal.Header(), senderShare)
+		}
+		atHub += n
+	}
+	if atHub != queueCapacity {
+		t.Fatalf("listed peers hold %d of the hub's %d slots, want all of them", atHub, queueCapacity)
+	}
+}
+
+func TestGenerationSurvivesRestartAndRejectsStalePlace(t *testing.T) {
+	f := newFixture(t)
+	generation := func() string {
+		path := "/v1/city/hub/queue?after=0&wait=0s"
+		w := f.request("GET", path, nil, f.token("hub", "GET", path, nil))
+		g := w.Header().Get("X-GC-Relay-Generation")
+		if w.Code != 200 || g == "" {
+			t.Fatalf("no generation on read: %d %v", w.Code, w.Header())
+		}
+		return g
+	}
+	old := generation()
+	if err := f.server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	if generation() != old {
+		t.Fatal("ordinary restart changed generation")
+	}
+	if err := f.server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.StorePath = filepath.Join(t.TempDir(), "new.db")
+	f.open()
+	current := generation()
+	if current == old {
+		t.Fatal("new store reused generation")
+	}
+	f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "new"), 204)
+	for _, g := range []string{old, "", current + "&generation=" + old} {
+		f.call("hub", "GET", "queue?after=1&wait=0s&generation="+g, nil, 400)
+	}
+	if len(f.read(0)) != 1 {
+		t.Fatal("stale place erased unread mail")
+	}
+	f.call("hub", "GET", "queue?after=1&wait=0s&generation="+current, nil, 200)
+	if len(f.read(0)) != 0 {
+		t.Fatal("current place did not acknowledge mail")
+	}
+}
+
+func TestRestoreCannotAcknowledgeUnofferedMail(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			f := newFixture(t)
+			path := "/v1/city/hub/queue?wait=0s"
+			w := f.request("GET", path, nil, f.token("hub", "GET", path, nil))
+			g := ""
+			if !legacy {
+				g = "&generation=" + w.Header().Get("X-GC-Relay-Generation")
+			}
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "first"), 204)
+			f.read(0)
+			f.read(1)
+			if err := f.server.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// Restore at 1 with the same generation. The absent agent has
+			// already filed a different number 2 in the lost timeline.
+			f.open()
+			for _, id := range []string{"replacement", "third"} {
+				f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", id), 204)
+			}
+			f.call("hub", "GET", "queue?after=2&wait=0s"+g, nil, 400)
+			if got := f.read(0); len(got) != 2 || got[0].Number != 2 || got[1].Number != 3 {
+				t.Fatalf("unread queue after stale acknowledgement: %d items", len(got))
+			}
+			f.call("hub", "GET", "queue?after=3&wait=0s"+g, nil, 200)
+			if len(f.read(0)) != 0 {
+				t.Fatal("offer was not acknowledged")
+			}
+		})
+	}
 }
 
 func TestCursorAndDuplicateIDsAcrossRestart(t *testing.T) {
@@ -437,12 +746,12 @@ func TestReload(t *testing.T) {
 	}
 	// A pin missing at one read stays in force; it leaves at the next read
 	// that still misses it.
-	f.server.refreshKeys()
+	tick(t, f.server, 1)
 	f.call("beta", "GET", "keys/hub", nil, 404)
-	f.server.refreshKeys()
+	tick(t, f.server, 1)
 	f.call("beta", "GET", "keys/hub", nil, 401)
 	f.addKey("beta")
-	f.server.refreshKeys()
+	tick(t, f.server, 1)
 	f.call("beta", "GET", "keys/hub", nil, 404)
 	bad := filepath.Join(f.cfg.KeysDir, "broken.pub")
 	if err := os.WriteFile(bad, []byte("invalid"), 0o600); err != nil {
@@ -451,21 +760,18 @@ func TestReload(t *testing.T) {
 	if err := os.Remove(pub); err != nil {
 		t.Fatal(err)
 	}
-	before := f.log.buf.Len()
-	f.server.refreshKeys()
-	if lines := f.log.buf.Bytes()[before:]; bytes.Count(lines, []byte("\n")) != 1 || !bytes.Contains(lines, []byte("reload failed")) {
+	if lines := f.tickLog(); strings.Count(lines, "\n") != 1 || !strings.Contains(lines, "reload failed") {
 		t.Fatal("malformed reload must log one failure")
 	}
 	f.call("beta", "GET", "keys/hub", nil, 404)
 	if err := os.Remove(bad); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.server.reloadKeys(); err == nil {
-		t.Fatal("a read that misses a pin of the last good read must not be whole")
-	}
+	// A read that misses a pin of the last good read is not whole.
+	oneLine(t, f.tickLog(), notWhole("1 pinned key files missing since the last good read"))
 	f.call("beta", "GET", "keys/hub", nil, 404)
-	if err := f.server.reloadKeys(); err != nil {
-		t.Fatal(err)
+	if lines := f.tickLog(); lines != "" {
+		t.Fatalf("a whole read logged %q", lines)
 	}
 	f.call("beta", "GET", "keys/hub", nil, 401)
 }
@@ -643,6 +949,7 @@ func TestRepeatedPostTable(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "file":
+				f.checkQueue(tc.first.to, 0, 1, first)
 				f.checkQueue(tc.first.to, 1, 0, nil)
 			}
 

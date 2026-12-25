@@ -187,6 +187,88 @@ func TestControllerScriptDeployFailsWhenBootstrapFails(t *testing.T) {
 	}
 }
 
+// Round-1 finding 9 on PR 210: replacing the controller image moves bd to a
+// newer release series while the Dolt volume keeps stores at the earlier
+// schema, and gc start refuses them until they are migrated, on every restart
+// of the container. GC_K8S_HOLD_START=1 deploys and initializes the pod
+// without starting gc, and names the backup, the per-store migration and the
+// start that resumes it.
+func TestControllerScriptDeployHoldsGcStartForTheMigrationWindow(t *testing.T) {
+	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+		Env: map[string]string{"GC_K8S_HOLD_START": "1"},
+	})
+	if result.err != nil {
+		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
+	}
+	assertCallContains(t, result.callLog, "exec gc-controller -- test -f /city/.gc-init-done")
+	assertCallNotContains(t, result.callLog, "touch /city/.gc-start")
+	assertCallNotContains(t, result.callLog, "gc bd init")
+	for _, want := range []string{
+		"Controller held before gc start",
+		"contrib/k8s/README.md",
+		"back up the Dolt volume",
+		"exec gc-controller -- gc bd --city /city migrate schema",
+		"exec gc-controller -- gc bd --city /city --rig <name> migrate schema",
+		" start ",
+	} {
+		if !strings.Contains(result.output, want) {
+			t.Fatalf("held deploy output does not name %q:\n%s", want, result.output)
+		}
+	}
+	if strings.Contains(result.output, "Controller deployed successfully.") {
+		t.Fatalf("held deploy claimed a started controller:\n%s", result.output)
+	}
+}
+
+// The start operation resumes a held deploy: it signals gc start, waits for
+// the controller, then bootstraps beads, in that order, as deploy does.
+func TestControllerScriptStartResumesAHeldDeploy(t *testing.T) {
+	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+		Op:         "start",
+		LogOutputs: []string{"City started."},
+	})
+	if result.err != nil {
+		t.Fatalf("gc-controller-k8s start error = %v\noutput:\n%s", result.err, result.output)
+	}
+	assertCallNotContains(t, result.callLog, " apply -f - ")
+	startIdx := lineIndexContaining(result.callLog, "exec gc-controller -- touch /city/.gc-start")
+	logIdx := lineIndexContaining(result.callLog, "logs gc-controller --tail=50")
+	initIdx := lineIndexContaining(result.callLog, "exec gc-controller -- sh -c cd /city && gc bd init -p 'gc' --skip-hooks")
+	if startIdx == -1 || logIdx == -1 || initIdx == -1 || startIdx >= logIdx || logIdx >= initIdx {
+		t.Fatalf("start ordering: touch=%d logs=%d init=%d\n%s", startIdx, logIdx, initIdx, result.callLog)
+	}
+	if !strings.Contains(result.output, "Controller started.") {
+		t.Fatalf("start output did not confirm the start:\n%s", result.output)
+	}
+}
+
+// The held deploy points at contrib/k8s/README.md for the upgrade steps; the
+// README keeps the backup, the held deploy, the per-store migration and the
+// start it names, and the way to keep the earlier bd.
+func TestK8sReadmeDocumentsTheBdUpgradeProcedure(t *testing.T) {
+	readme := filepath.Join(filepath.Dir(filepath.Dir(controllerScriptPath(t))), "k8s", "README.md")
+	data, err := os.ReadFile(readme)
+	if err != nil {
+		t.Fatalf("reading %s: %v", readme, err)
+	}
+	for _, want := range []string{
+		"## Upgrading to an image with a newer bd",
+		"kubectl -n gc scale statefulset dolt --replicas=0",
+		"dolt-data-dolt-0",
+		"GC_K8S_HOLD_START=1 contrib/session-scripts/gc-controller-k8s deploy",
+		`step 5 of "Beads 1.4" in`,
+		"docs/getting-started/installation.md",
+		"kubectl -n gc exec gc-controller --",
+		"contrib/session-scripts/gc-controller-k8s start",
+		"### Keeping the earlier bd until you migrate",
+		"--build-arg BD_VERSION=",
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("%s does not contain %q", readme, want)
+		}
+	}
+}
+
 func TestControllerScriptDeployRejectsPartialCanonicalDoltTarget(t *testing.T) {
 	clearDoltAndCityEnv(t)
 	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
@@ -258,6 +340,8 @@ func TestControllerScriptDeployRunsAsBakedGcagentUIDWithWritableHome(t *testing.
 }
 
 type controllerScriptDeployOptions struct {
+	// Op is the script operation run with the city path; "" is deploy.
+	Op                string
 	Env               map[string]string
 	CityToml          string
 	ResolvedConfig    string
@@ -426,7 +510,11 @@ exit 1
 		t.Fatalf("write fake kubectl: %v", err)
 	}
 
-	cmd := exec.Command(controllerScriptPath(t), "deploy", cityDir)
+	op := opts.Op
+	if op == "" {
+		op = "deploy"
+	}
+	cmd := exec.Command(controllerScriptPath(t), op, cityDir)
 	cmd.Env = append(os.Environ(),
 		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"CLAUDE_DIR="+claudeDir,

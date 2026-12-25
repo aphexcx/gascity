@@ -536,7 +536,7 @@ func laneGroupMemberUnavailable(
 		}
 	}
 	for _, s := range matched {
-		if dispatchSessionIsHeld(s, now) {
+		if dispatchSessionIsHeld(s, now, true) {
 			return fmt.Sprintf("%s is held", member), true
 		}
 	}

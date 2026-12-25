@@ -91,18 +91,25 @@ type dispatchExplanation struct {
 	IdleInstances []string
 }
 
+func dispatchExplainConfirmEnabled(in dispatchExplainInput) bool {
+	return in.Cfg != nil && in.Cfg.Dispatch.ConfirmEnabled()
+}
+
 // explainDispatch inspects a routed ticket and its target lane's session rows
 // and returns one canonical reason, human-readable line, exit code, and
 // structured metadata. It performs read-only lookups only.
 func explainDispatch(in dispatchExplainInput) dispatchExplanation {
+	confirmEnabled := dispatchExplainConfirmEnabled(in)
 	now := in.Now.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	b := in.Bead
-	target := strings.TrimSpace(in.TargetOverride)
-	if target == "" {
-		target = strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+	target := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+	if confirmEnabled {
+		if override := strings.TrimSpace(in.TargetOverride); override != "" {
+			target = override
+		}
 	}
 	dispatchedAt, ageApprox := dispatchReferenceTime(b)
 	ageSeconds := dispatchAgeSeconds(now, dispatchedAt)
@@ -162,19 +169,28 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 		return explainAlreadyRouted(in, base, sessions, now)
 	}
 
-	// Row 7: Blocking dependency, deferral, hold label, or blocked status.
-	if !in.Force {
-		if reasonLine, blocked := dispatchNotReadyLine(in, b, now); blocked {
-			base.Reason = dispatchReasonNotReady
-			base.Line = reasonLine
-			base.ExitCode = 2
-			base.Action = "clear blocker"
-			return base
+	// Row 7: Blocking dependency (and, when [dispatch] confirm = "on", deferral,
+	// hold label, or blocked status).
+	if confirmEnabled {
+		if !in.Force {
+			if reasonLine, blocked := dispatchNotReadyLine(in, b, now); blocked {
+				base.Reason = dispatchReasonNotReady
+				base.Line = reasonLine
+				base.ExitCode = 2
+				base.Action = "clear blocker"
+				return base
+			}
 		}
+	} else if blockerDesc, blocked := dispatchBlockingDependency(in, b); blocked {
+		base.Reason = dispatchReasonNotReady
+		base.Line = fmt.Sprintf("not slung: %s is blocked by %s", b.ID, blockerDesc)
+		base.ExitCode = 2
+		base.Action = "clear blocker"
+		return base
 	}
 
 	// Row 8: Open ticket already assigned to a holder.
-	if !in.Reassign {
+	if !confirmEnabled || !in.Reassign {
 		if holder := strings.TrimSpace(b.Assignee); holder != "" {
 			base.Reason = dispatchReasonAssigned
 			base.Line = fmt.Sprintf("not slung: %s is assigned to %s; pass --reassign", b.ID, holder)
@@ -194,6 +210,7 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 }
 
 func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, sessions []sessionpkg.Info) dispatchExplanation {
+	confirmEnabled := dispatchExplainConfirmEnabled(in)
 	b := in.Bead
 	holderID := strings.TrimSpace(b.Metadata[beadmeta.SessionIDMetadataKey])
 	assignee := strings.TrimSpace(b.Assignee)
@@ -207,7 +224,11 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	}
 	if found && dispatchSessionIsLive(holder) && claimedWorkStillHeldBy(b, holder.ID) {
 		owns, claimID := dispatchSessionLiveClaim(in, holder)
-		if owns && claimID == b.ID {
+		claimed := !owns || claimID == "" || claimID == b.ID
+		if confirmEnabled {
+			claimed = owns && claimID == b.ID
+		}
+		if claimed {
 			base.Reason = dispatchReasonClaimed
 			base.SessionID = holder.ID
 			base.Incarnation = strings.TrimSpace(holder.ContinuationEpoch)
@@ -216,17 +237,19 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 			return base
 		}
 	}
-	for _, s := range sessions {
-		if !dispatchSessionIsLive(s) || !claimedWorkStillHeldBy(b, s.ID) {
-			continue
-		}
-		if owns, claimID := dispatchSessionLiveClaim(in, s); owns && claimID == b.ID {
-			base.Reason = dispatchReasonClaimed
-			base.SessionID = s.ID
-			base.Incarnation = strings.TrimSpace(s.ContinuationEpoch)
-			base.ExitCode = 0
-			base.Line = fmt.Sprintf("claimed: %s by %s after %s", b.ID, s.ID, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
-			return base
+	if confirmEnabled {
+		for _, s := range sessions {
+			if !dispatchSessionIsLive(s) || !claimedWorkStillHeldBy(b, s.ID) {
+				continue
+			}
+			if owns, claimID := dispatchSessionLiveClaim(in, s); owns && claimID == b.ID {
+				base.Reason = dispatchReasonClaimed
+				base.SessionID = s.ID
+				base.Incarnation = strings.TrimSpace(s.ContinuationEpoch)
+				base.ExitCode = 0
+				base.Line = fmt.Sprintf("claimed: %s by %s after %s", b.ID, s.ID, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
+				return base
+			}
 		}
 	}
 	holderLabel := lookupKey
@@ -243,6 +266,7 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 }
 
 func explainAlreadyRouted(in dispatchExplainInput, base dispatchExplanation, sessions []sessionpkg.Info, now time.Time) dispatchExplanation {
+	confirmEnabled := dispatchExplainConfirmEnabled(in)
 	parts := []string{fmt.Sprintf("already routed: %s to %s", base.BeadID, base.Target)}
 	if in.AssigneeCleared {
 		parts = append(parts, "assignee cleared")
@@ -258,7 +282,7 @@ func explainAlreadyRouted(in dispatchExplainInput, base dispatchExplanation, ses
 			}
 			break
 		}
-		if dispatchSessionIsHeld(s, now) {
+		if dispatchSessionIsHeld(s, now, confirmEnabled) {
 			laneState = "lane held"
 		}
 	}
@@ -313,6 +337,7 @@ type dispatchBoundSession struct {
 }
 
 func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation, sessions []sessionpkg.Info, now time.Time) dispatchExplanation {
+	confirmEnabled := dispatchExplainConfirmEnabled(in)
 	matched := matchingTargetSessions(sessions, base.Target)
 	sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
 
@@ -342,7 +367,7 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 			bound = append(bound, wb)
 			continue
 		}
-		if dispatchSessionIsHeld(s, now) {
+		if dispatchSessionIsHeld(s, now, confirmEnabled) {
 			held = append(held, s)
 			continue
 		}
@@ -434,7 +459,7 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 			untilStr = strings.TrimSpace(h.QuarantinedUntil)
 		}
 		reasonStr := strings.TrimSpace(h.SleepReason)
-		if reasonStr == "" {
+		if confirmEnabled && reasonStr == "" {
 			switch {
 			case strings.TrimSpace(h.MetadataState) == "suspended":
 				reasonStr = "suspended"
@@ -585,12 +610,15 @@ func dispatchSessionIsLive(info sessionpkg.Info) bool {
 	return true
 }
 
-func dispatchSessionIsHeld(info sessionpkg.Info, now time.Time) bool {
+func dispatchSessionIsHeld(info sessionpkg.Info, now time.Time, confirmEnabled bool) bool {
 	if until, ok := parseRFC3339Metadata(info.HeldUntil); ok && now.Before(until) {
 		return true
 	}
 	if until, ok := parseRFC3339Metadata(info.QuarantinedUntil); ok && now.Before(until) {
 		return true
+	}
+	if !confirmEnabled {
+		return strings.TrimSpace(info.WaitHold) == "true"
 	}
 	if wh := strings.TrimSpace(info.WaitHold); wh != "" && !strings.EqualFold(wh, "false") {
 		return true

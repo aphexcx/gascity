@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,6 +91,7 @@ verbatim.`,
 	}
 	cmd.Flags().DurationVar(&opts.Timeout, "timeout", defaultHookRunTimeout, "hard timeout for the managed hook command")
 	cmd.Flags().IntVar(&opts.TimeoutExitCode, "timeout-exit-code", 124, "exit code to return when the managed hook command times out")
+	cmd.Flags().BoolVar(&opts.OptionalPack, "optional-pack", false, "run only a discovered pack command, silently succeeding if absent")
 	return cmd
 }
 
@@ -98,9 +100,23 @@ const defaultHookRunTimeout = 15 * time.Second
 type hookRunOptions struct {
 	Timeout         time.Duration
 	TimeoutExitCode int
+	OptionalPack    bool
 }
 
-var hookRunExecutable = os.Executable
+const optionalPackHookEnv = "GC_HOOK_OPTIONAL_PACK"
+
+// optionalPackHookMissing runs in the timed child, after both eager and lazy
+// discovery. Only pack leaves accept arbitrary arguments. A namespace alone
+// would print help into the provider's context.
+func optionalPackHookMissing(root *cobra.Command, args []string) bool {
+	cmd, _, err := root.Find(args)
+	return err != nil || !cmd.DisableFlagParsing || cmd.Annotations[productMetricsClassAnnotation] != packCommandClassificationValue
+}
+
+var (
+	hookRunExecutable = os.Executable
+	hookRunContext    = context.WithTimeout
+)
 
 func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -111,7 +127,7 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	if timeout <= 0 {
 		timeout = defaultHookRunTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := hookRunContext(context.Background(), timeout)
 	defer cancel()
 
 	exe, err := hookRunExecutable()
@@ -128,7 +144,11 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// parked the instant it is won; the claim path refuses on this marker (F-A,
 	// hookClaimNonTurnMarker). Every other hook use of a callback lane —
 	// --inject, nudge drain, mail check — is read-only and unaffected.
-	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1")
+	outputEnd := "\n" + rand.Text() + "\n"
+	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1", hookOutputEndEnv+"="+outputEnd)
+	if opts.OptionalPack {
+		cmd.Env = append(cmd.Env, optionalPackHookEnv+"=1")
+	}
 	// Read the provider's hook stdin FULLY into a buffer before running the
 	// wrapped command, then hand it that buffer. Forwarding the live stdin
 	// (cmd.Stdin = stdin) let the wrapped command exit — on its fast path or on
@@ -156,8 +176,9 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	cmd.Stdin = bytes.NewReader(drainHookStdin(ctx, stdin))
 	// Buffer child stdout instead of streaming it straight to the provider so
 	// a wedged command cannot leak partial injectable output before the
-	// fail-open timeout path runs. The buffer is flushed only on a clean or
-	// self-determined exit, and discarded on timeout.
+	// fail-open timeout path runs. The buffer is flushed on a clean or
+	// self-determined exit. On timeout it is flushed if the child had marked its
+	// output complete (endHookOutput) and discarded otherwise.
 	var childOut bytes.Buffer
 	cmd.Stdout = &childOut
 	cmd.Stderr = stderr
@@ -168,22 +189,27 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	defer mailAckPlan.Cleanup()
 
 	err = cmd.Run()
+	output, complete := cutHookOutput(childOut.Bytes(), outputEnd)
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
 	if err == nil {
-		_, _ = stdout.Write(childOut.Bytes()) //nolint:errcheck
+		_, _ = stdout.Write(output) //nolint:errcheck
 		mailAckPlan.Commit()
 		return 0
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		// Timed out: the child was killed mid-flight, so any buffered output is
-		// partial. Discard it and return the configured fail-open code.
+		// Timed out: the child was killed mid-flight. Output it had not marked
+		// complete may be half a message and is discarded. Complete output is
+		// shown, because the child may already have recorded it as delivered.
+		if complete {
+			_, _ = stdout.Write(output) //nolint:errcheck
+		}
 		fmt.Fprintf(stderr, "gc hook run: command timed out after %s\n", timeout) //nolint:errcheck
 		return opts.TimeoutExitCode
 	}
 	// The child exited on its own with a non-zero status: its output is
 	// complete, so preserve it and propagate the exit code.
-	_, _ = stdout.Write(childOut.Bytes()) //nolint:errcheck
+	_, _ = stdout.Write(output) //nolint:errcheck
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		return exitErr.ExitCode()
@@ -695,6 +721,7 @@ func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, store
 // remaining stores. It writes the shared drain exactly once, after every store
 // has been exhausted; the drain reason is claims_errored when any exhausted
 // store's eligible claims errored rather than merely lost the race, else no_work.
+// A claim the store failed (claimUnresolved) ends in exit 1 and no drain instead.
 // emitFailure surfaces a work-query timeout on the event bus when eligible.
 //
 // The store set is also what the claim-time class escalation is measured
@@ -729,6 +756,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	// work but every eligible claim mutation errored, so the shared drain below can
 	// report claims_errored instead of laundering a write failure into no_work.
 	claimsErrored := false
+	claimUnresolved := false
 	workspaceBound := false
 	rootErrored := false
 	for len(remaining) > 0 {
@@ -774,6 +802,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		if res.claimsErrored {
 			claimsErrored = true
 		}
+		claimUnresolved = claimUnresolved || res.claimUnresolved
 		workspaceBound = workspaceBound || res.workspaceBound
 		rootErrored = rootErrored || res.rootErrored
 		// This store reported ready work but the claim acquired nothing — every
@@ -786,6 +815,9 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	}
 	if rootErrored {
 		return 1
+	}
+	if claimUnresolved {
+		return refuseUnresolvedHookClaimDrain(stderr)
 	}
 	return writeHookClaimNoWork(claimOpts, ops, claimsErrored, workspaceBound, workDir, stdout, stderr)
 }

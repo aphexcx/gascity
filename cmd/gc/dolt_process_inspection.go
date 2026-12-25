@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 const (
@@ -362,7 +364,7 @@ func lsofOutputWithTimeout(timeout time.Duration, args ...string) ([]byte, error
 		}
 		return nil
 	}
-	out, err := cmd.Output()
+	out, err := processgroup.OutputCommand(ctx, cmd)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return out, fmt.Errorf("lsof: %w", ctxErr)
 	}
@@ -497,7 +499,7 @@ func managedPIDFromPSByDataDir(dataDir string) int {
 }
 
 func doltPSLines() []string {
-	out, err := exec.Command("ps", "ax", "-o", "pid,args").Output()
+	out, err := processgroup.OutputCommand(context.Background(), exec.Command("ps", "ax", "-o", "pid,args"))
 	if err != nil {
 		return nil
 	}
@@ -521,47 +523,58 @@ func psLinePID(line string) int {
 	return pid
 }
 
+// inspectManagedDoltOwnership reports whether pid is the city's Dolt and whether
+// it holds deleted data files. A process it cannot inspect is not the city's.
 func inspectManagedDoltOwnership(pid int, layout managedDoltRuntimeLayout) (bool, bool) {
+	owned, deleted, _ := inspectManagedDoltOwnershipWithError(pid, layout)
+	return owned, deleted
+}
+
+// inspectManagedDoltOwnershipWithError also returns why the arguments of a
+// process it does not find to be the city's could not be read.
+func inspectManagedDoltOwnershipWithError(pid int, layout managedDoltRuntimeLayout) (bool, bool, error) {
 	if pid <= 0 {
-		return false, false
+		return false, false, nil
 	}
 
 	stateDir := strings.TrimSpace(loadDoltRuntimeStateDataDir(layout.StateFile))
 	if stateDir != "" && !samePath(stateDir, layout.DataDir) {
-		return false, processHasDeletedDataInodes(pid, layout.DataDir)
+		return false, processHasDeletedDataInodes(pid, layout.DataDir), nil
 	}
 
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for {
-		owned := managedDoltProcessOwnedWithStateDir(pid, layout, stateDir)
+		owned, err := managedDoltProcessOwnedWithStateDir(pid, layout, stateDir)
 		deleted := processHasDeletedDataInodes(pid, layout.DataDir)
 		if owned || deleted || !pidAlive(pid) || time.Now().After(deadline) {
-			return owned, deleted
+			return owned, deleted, err
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 }
 
-func managedDoltProcessOwnedWithStateDir(pid int, layout managedDoltRuntimeLayout, stateDir string) bool {
+// managedDoltProcessOwnedWithStateDir returns an error only with false: the
+// arguments could not be read, and nothing else shows the city's Dolt.
+func managedDoltProcessOwnedWithStateDir(pid int, layout managedDoltRuntimeLayout, stateDir string) (bool, error) {
 	if pid <= 0 {
-		return false
+		return false, nil
 	}
 	if stateDir != "" && !samePath(stateDir, layout.DataDir) {
-		return false
+		return false, nil
 	}
 
-	procArgs, _ := processArgs(pid)
+	procArgs, err := processArgs(pid)
 	switch {
 	case containsProcessConfig(procArgs, layout.ConfigFile):
-		return true
+		return true, nil
 	case hasOtherProcessConfig(procArgs):
-		return false
+		return false, nil
 	case processDataDirMatches(procArgs, layout.DataDir):
-		return true
+		return true, nil
 	case processCWDMatches(pid, layout.DataDir):
-		return true
+		return true, nil
 	default:
-		return false
+		return false, err
 	}
 }
 
@@ -584,7 +597,7 @@ func processArgsFromProc(pid int) (string, error) {
 	if pid <= 0 {
 		return "", fmt.Errorf("invalid pid %d", pid)
 	}
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	data, err := os.ReadFile(filepath.Join(managedDoltProcDir, strconv.Itoa(pid), "cmdline"))
 	if err != nil {
 		return "", err
 	}
@@ -617,7 +630,7 @@ func processArgsFromPS(pid int, timeout time.Duration) (string, error) {
 		}
 		return nil
 	}
-	out, err := cmd.Output()
+	out, err := processgroup.OutputCommand(ctx, cmd)
 	if ctx.Err() != nil {
 		return "", fmt.Errorf("ps args for pid %d: %w", pid, ctx.Err())
 	}

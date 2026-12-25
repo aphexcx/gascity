@@ -81,6 +81,43 @@ func TestBdStoreDirHandlesNilReceiver(t *testing.T) {
 
 // --- Create ---
 
+func TestBdStoreCreateLargeDescription(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure=%t", fail), func(t *testing.T) {
+			body := strings.Repeat("x", 131071) + "\n"
+			var path string
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				for i, arg := range args {
+					if len(arg) >= 131072 {
+						t.Fatal("description exceeded the Linux per-argument limit")
+					}
+					if arg == "--body-file" && i+1 < len(args) {
+						path = args[i+1]
+					}
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != body {
+					t.Fatalf("body file: length %d, error %v", len(data), err)
+				}
+				if fi, err := os.Stat(path); err != nil || fi.Mode().Perm()&0o077 != 0 {
+					t.Fatalf("body file is not private: %v, %v", fi, err)
+				}
+				if fail {
+					return nil, errors.New("create refused")
+				}
+				return []byte(`{"id":"t-1","title":"subject","issue_type":"message"}`), nil
+			})
+			_, err := store.Create(beads.Bead{Type: "message", Title: "subject", Description: body})
+			if (err != nil) != fail {
+				t.Fatalf("create error = %v, want failure %t", err, fail)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("body file left after create: %v", err)
+			}
+		})
+	}
+}
+
 func TestBdStoreCreate(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
@@ -2728,6 +2765,40 @@ func TestBdStoreReadyKeepsDependentWhenBlockerClosedWithNoWorkOutcome(t *testing
 	}
 	if len(got) != 1 || got[0].ID != "bd-dependent" {
 		t.Fatalf("Ready() = %+v, want [bd-dependent]: a blocker closed with no gc.work_outcome must still satisfy the dependency", got)
+	}
+}
+
+// TestBdStoreReadyKeepsDependentWhenBlockerStepPassedDespiteWorkOutcomeBlocked
+// is the shape that stalled real builds: a graph.v2 step closed with the
+// control-plane result gc.outcome=pass, which dispatch advances on, while its
+// worker recorded gc.work_outcome=blocked (a plan review that found required
+// changes). Vetoing the dependent here leaves the workflow waiting on work the
+// controller never counts as demand.
+func TestBdStoreReadyKeepsDependentWhenBlockerStepPassedDespiteWorkOutcomeBlocked(t *testing.T) {
+	runner, _ := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.step_ref":"review","gc.outcome":"pass","gc.work_outcome":"blocked"}`)
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dependent" {
+		t.Fatalf("Ready() = %+v, want [bd-dependent]: a blocker whose step passed must satisfy the dependency whatever its gc.work_outcome", got)
+	}
+}
+
+// TestBdStoreReadyExcludesDependentWhenWorkBeadPassedWithWorkOutcomeBlocked
+// pins the default worker path: core mol-do-work stamps gc.outcome=pass on the
+// work bead itself (no gc.step_ref) even when the work is blocked, so the pass
+// must not release the blocked work's dependents.
+func TestBdStoreReadyExcludesDependentWhenWorkBeadPassedWithWorkOutcomeBlocked(t *testing.T) {
+	runner, _ := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.outcome":"pass","gc.work_outcome":"blocked"}`)
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: a non-step work bead closed with gc.outcome=pass and gc.work_outcome=blocked must not satisfy its dependent", got)
 	}
 }
 
@@ -5526,5 +5597,297 @@ func TestBdStoreReclaimStaleReportsNothingReclaimed(t *testing.T) {
 	}
 	if reclaimed {
 		t.Fatalf("ReclaimStale reclaimed = true, want false; previousOwner=%q", previousOwner)
+	}
+}
+
+// exactIDListPrefix is the bd invocation BdStore uses for a closed-inclusive
+// exact-ID read, up to the comma-joined ids.
+const exactIDListPrefix = "bd list --json --all --include-infra --include-gates --include-templates --limit 0 --id "
+
+// exactIDListRequestedIDs returns the ids one exact-ID bd list call asked for.
+func exactIDListRequestedIDs(t *testing.T, args []string) []string {
+	t.Helper()
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--id" {
+			return strings.Split(args[i+1], ",")
+		}
+	}
+	t.Fatalf("bd list call without --id: %v", args)
+	return nil
+}
+
+func TestBdStoreListByIDsBoundsEncodedArgument(t *testing.T) {
+	ids := make([]string, 1000)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("bd-%0129d", i)
+	}
+	var requested []string
+	store := beads.NewBdStore("/city", func(_, _ string, args ...string) ([]byte, error) {
+		batch := exactIDListRequestedIDs(t, args)
+		if size := len(strings.Join(batch, ",")) + 1; size > 128*1024 {
+			t.Errorf("--id argument including NUL is %d bytes, exceeds 128 KiB", size)
+		}
+		requested = append(requested, batch...)
+		return []byte("[]"), nil
+	})
+	if _, err := store.List(beads.ListQuery{IDs: ids, IncludeClosed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(requested, ids) {
+		t.Fatal("batching lost or reordered IDs")
+	}
+	oversize := "bd-" + strings.Repeat("x", 128*1024)
+	if _, err := store.List(beads.ListQuery{IDs: []string{oversize}, IncludeClosed: true}); err == nil || len(requested) != len(ids) {
+		t.Fatal("a single oversized ID must fail without invoking bd")
+	}
+}
+
+func TestBdStoreListByIDsReadsWispTierOnce(t *testing.T) {
+	ids := make([]string, 200)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("bd-%03d", i)
+	}
+	reads := 0
+	store := beads.NewBdStore("/city", func(_, name string, args ...string) ([]byte, error) {
+		reads++
+		if args[0] == "query" {
+			return []byte("[]"), nil
+		}
+		if name+" "+strings.Join(args, " ") != exactIDListPrefix+strings.Join(ids, ",") {
+			t.Fatalf("expected one label-preserving --include-infra list restricted to the requested IDs, got %v", args)
+		}
+		return []byte(`[{"id":"bd-000","status":"closed","labels":["gc:session"]},{"id":"bd-199","status":"open","ephemeral":true}]`), nil
+	})
+	got, err := store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil || len(got) != 2 || !reflect.DeepEqual(got[0].Labels, []string{"gc:session"}) || !got[1].Ephemeral {
+		t.Fatalf("expected labeled and ephemeral holders, got %+v, err=%v", got, err)
+	}
+	if reads != 1 {
+		t.Fatalf("bd reads for 200 holders = %d, want one indexed list across both tiers", reads)
+	}
+}
+
+// The same --include-infra response must respect the caller's tier, without
+// invoking bd show (which would change the user's last-touched issue).
+func TestBdStoreListByIDsReadsExactIDListNeverShow(t *testing.T) {
+	for _, tc := range []struct {
+		tier beads.TierMode
+		want string
+	}{
+		{beads.TierIssues, "bd-durable"},
+		{beads.TierWisps, "bd-wisp"},
+	} {
+		store := beads.NewBdStore("/city", fakeRunner(map[string]struct {
+			out []byte
+			err error
+		}{
+			exactIDListPrefix + "bd-durable,bd-wisp": {
+				out: []byte(`[{"id":"bd-durable","status":"closed"},{"id":"bd-wisp","status":"open","ephemeral":true}]`),
+			},
+		}))
+		got, err := store.List(beads.ListQuery{
+			IDs: []string{"bd-durable", "bd-wisp"}, IncludeClosed: true, TierMode: tc.tier, Live: true,
+		})
+		if err != nil || len(got) != 1 || got[0].ID != tc.want {
+			t.Fatalf("tier %v: got %+v, %v, want %s", tc.tier, got, err, tc.want)
+		}
+	}
+}
+
+// TestBdStoreListByIDsFailsClosedOnListError pins that a failed exact-ID read
+// is an error, never an answer: an issue-tier read that fails is not retried
+// id by id and read as "those ids are absent" (gate r1 MAJOR 1). Ownership
+// checks built on this read would otherwise release a name a live holder owns.
+func TestBdStoreListByIDsFailsClosedOnListError(t *testing.T) {
+	for _, listErr := range []error{
+		errors.New("dolt: connection refused"),
+		errors.New("issue not found: bd-live"),
+	} {
+		t.Run(listErr.Error(), func(t *testing.T) {
+			var calls []string
+			runner := func(_, name string, args ...string) ([]byte, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				calls = append(calls, cmd)
+				switch args[0] {
+				case "list":
+					return nil, listErr
+				default:
+					return nil, fmt.Errorf("unexpected command %q", cmd)
+				}
+			}
+			store := beads.NewBdStore("/city", runner)
+			got, err := store.List(beads.ListQuery{
+				IDs:           []string{"bd-closed", "bd-live"},
+				IncludeClosed: true,
+				Live:          true,
+			})
+			if err == nil {
+				t.Fatalf("List = %+v, nil error; want the failed read reported", got)
+			}
+			if len(got) != 0 {
+				t.Fatalf("List rows = %+v, want none alongside the error", got)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("calls = %v, want the one failed bd list and no per-id retries", calls)
+			}
+		})
+	}
+}
+
+// TestBdStoreListByIDsDedupesReturnedRows pins one row per id even when bd
+// answers an id twice (gate r1 MINOR 9).
+func TestBdStoreListByIDsDedupesReturnedRows(t *testing.T) {
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		if args[0] != "list" {
+			return nil, fmt.Errorf("unexpected command %v", args)
+		}
+		return []byte(`[{"id":"bd-abcde","title":"x","status":"open","issue_type":"task"},{"id":"bd-abcde","title":"x","status":"open","issue_type":"task"}]`), nil
+	}
+	store := beads.NewBdStore("/city", runner)
+	got, err := store.List(beads.ListQuery{
+		IDs:           []string{"bd-abcd", "bd-abcde"},
+		IncludeClosed: true,
+		TierMode:      beads.TierIssues,
+		Live:          true,
+	})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-abcde" {
+		t.Fatalf("List = %+v, want bd-abcde once", got)
+	}
+}
+
+// TestBdStoreListByIDsKeepsBdListOrder pins that an exact-ID read answers in
+// bd list's own order (priority, then newest first), the order a metadata
+// bd list over the same rows gives, never the order the ids were asked in
+// (gate r1 MAJOR 3). Across several batches the merged rows are put back into
+// that order.
+func TestBdStoreListByIDsKeepsBdListOrder(t *testing.T) {
+	base := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	t.Run("one_batch_keeps_bd_order", func(t *testing.T) {
+		runner := func(_, _ string, args ...string) ([]byte, error) {
+			if args[0] != "list" {
+				return nil, fmt.Errorf("unexpected command %v", args)
+			}
+			return []byte(`[{"id":"bd-newer","title":"n","status":"open","issue_type":"session","priority":2,"created_at":"2026-12-17T10:00:00Z"},{"id":"bd-older","title":"o","status":"open","priority":2,"created_at":"2026-12-17T09:00:00Z","labels":["gc:session"]}]`), nil
+		}
+		store := beads.NewBdStore("/city", runner)
+		got, err := store.List(beads.ListQuery{
+			IDs:           []string{"bd-older", "bd-newer"},
+			IncludeClosed: true,
+			Live:          true,
+		})
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(got) != 2 || got[0].ID != "bd-newer" || got[1].ID != "bd-older" {
+			t.Fatalf("List order = %+v, want [bd-newer bd-older] as bd list answered", got)
+		}
+	})
+
+	t.Run("several_batches_restore_bd_order", func(t *testing.T) {
+		const n = 2100
+		ids := make([]string, n)
+		rows := make(map[string]map[string]any, n)
+		for i := range n {
+			id := fmt.Sprintf("bd-%04d", i)
+			ids[i] = id
+			rows[id] = map[string]any{
+				"id":         id,
+				"title":      id,
+				"status":     "closed",
+				"issue_type": "session",
+				"priority":   2,
+				"created_at": base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339),
+			}
+		}
+		var listCalls int
+		runner := func(_, _ string, args ...string) ([]byte, error) {
+			if args[0] != "list" {
+				return nil, fmt.Errorf("unexpected command %v", args)
+			}
+			listCalls++
+			asked := exactIDListRequestedIDs(t, args)
+			out := make([]map[string]any, 0, len(asked))
+			// bd's default order within one call: newest first.
+			for i := len(asked) - 1; i >= 0; i-- {
+				out = append(out, rows[asked[i]])
+			}
+			return json.Marshal(out)
+		}
+		store := beads.NewBdStore("/city", runner)
+		got, err := store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, Live: true})
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if listCalls < 2 {
+			t.Fatalf("bd list calls = %d, want the ids read in several batches", listCalls)
+		}
+		if len(got) != n {
+			t.Fatalf("List rows = %d, want %d", len(got), n)
+		}
+		for i, b := range got {
+			if want := ids[n-1-i]; b.ID != want {
+				t.Fatalf("row %d = %s, want %s (newest first across every batch)", i, b.ID, want)
+			}
+		}
+	})
+}
+
+func TestBdStoreListByIDsFailsClosedOnWispReadError(t *testing.T) {
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		if args[0] != "list" {
+			t.Fatalf("unexpected command %v", args)
+		}
+		return nil, errors.New("search issues with counts: wisp probe failed")
+	}
+	store := beads.NewBdStore("/city", runner)
+	got, err := store.List(beads.ListQuery{
+		IDs:           []string{"bd-wisp-holder"},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+		Live:          true,
+	})
+	if err == nil {
+		t.Fatalf("List = %+v, nil error; want the failed wisp read reported", got)
+	}
+}
+
+// TestBdStoreListBDListOnlyRunsNoBDQuery pins that a caller which counts
+// processes gets a both-planes read as one bd list, for one assignee and for
+// several, and that everyone else still gets the merged pair.
+func TestBdStoreListBDListOnlyRunsNoBDQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query beads.ListQuery
+		want  []string
+	}{
+		{"one assignee", beads.ListQuery{Type: "message", Status: "open", Assignee: "rig/a", TierMode: beads.TierBoth, BDListOnly: true}, []string{"list --json --assignee=rig/a"}},
+		{"several assignees", beads.ListQuery{Status: "in_progress", Assignees: []string{"rig/a", "b"}, TierMode: beads.TierBoth, BDListOnly: true}, []string{"list --json --status=in_progress"}},
+		{"without the option", beads.ListQuery{Status: "in_progress", Assignee: "b", TierMode: beads.TierBoth}, []string{"list --json --assignee=b", "query --json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				calls = append(calls, strings.Join(args, " "))
+				return []byte("[{\"id\":\"gc-1\",\"title\":\"mine\",\"status\":\"" + tc.query.Status + "\",\"issue_type\":\"message\",\"assignee\":\"rig/a\"},{\"id\":\"gc-2\",\"title\":\"theirs\",\"status\":\"" + tc.query.Status + "\",\"issue_type\":\"message\",\"assignee\":\"c\"}]"), nil
+			})
+			rows, err := store.List(tc.query)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if tc.query.BDListOnly && (len(rows) != 1 || rows[0].ID != "gc-1") {
+				t.Errorf("rows = %+v, want the one row of an assignee asked for", rows)
+			}
+			if len(calls) != len(tc.want) {
+				t.Fatalf("calls = %q, want %d", calls, len(tc.want))
+			}
+			for i, want := range tc.want {
+				if !strings.HasPrefix(calls[i], want) {
+					t.Errorf("call %d = %q, want %q", i, calls[i], want)
+				}
+			}
+		})
 	}
 }

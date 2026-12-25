@@ -764,9 +764,13 @@ func TestCityPoolUnselectedSeatLiveClaim(t *testing.T) {
 		h.tick() // launches the idle observation
 		h.clk.Time = h.clk.Time.Add(30 * time.Second)
 		p := h.plan() // the snapshot sees no claim
-		h.claim(seat, "late")
+		// The live-claim check finds the claimed ticket by its id: in the city's
+		// store, or in the store of the rig whose prefix the id carries. A
+		// ticket a rig's store creates carries that prefix, so this one does.
+		late := f.cfg.Rigs[0].EffectivePrefix() + "-late"
+		h.claim(seat, late)
 		h.reconcileGated(p)
-		want := fmt.Sprintf("Skipping no-wake-reason drain for '%s': session holds live claim late", seat.Metadata["session_name"])
+		want := fmt.Sprintf("Skipping no-wake-reason drain for '%s': session holds live claim %s", seat.Metadata["session_name"], late)
 		if h.draining(seat) != "" || !strings.Contains(h.stdout.String(), want) {
 			t.Fatalf("drain=%q, want none by the live-claim veto\n%s", h.draining(seat), h.stdout.String())
 		}

@@ -31,15 +31,22 @@ const defaultManagedDoltHost = "127.0.0.1"
 // Env is rebuilt on each call so GC_DOLT_PORT reflects the current managed
 // dolt port (which can change across city restarts).
 func bdCommandRunnerForCity(cityPath string) beads.CommandRunner {
+	return bdCommandRunnerForCityContext(context.Background(), cityPath)
+}
+
+// bdCommandRunnerForCityContext is bdCommandRunnerForCity bound to ctx: env
+// resolution and each bd command end with ctx, and once ctx has ended no
+// managed-Dolt recovery or retry starts (bdCommandRunnerWithManagedRetryErrContext).
+func bdCommandRunnerForCityContext(ctx context.Context, cityPath string) beads.CommandRunner {
 	completeBinding, err := scopeHasCompleteStorageBinding(scopeMetadataJSONPath(cityPath))
 	if err != nil {
 		return func(_, _ string, _ ...string) ([]byte, error) { return nil, err }
 	}
 	if completeBinding {
-		return bdContextCommandRunnerForCity(cityPath)
+		return bdContextCommandRunnerForCity(ctx, cityPath)
 	}
-	return bdCommandRunnerWithManagedRetryErr(cityPath, func(dir string) (map[string]string, error) {
-		env, err := bdRuntimeEnvWithError(cityPath)
+	return bdCommandRunnerWithManagedRetryErrContext(ctx, cityPath, func(dir string) (map[string]string, error) {
+		env, err := bdRuntimeEnvWithErrorRecoveryContext(ctx, cityPath, true)
 		pinBdStoreRoot(env, dir)
 		return env, err
 	})
@@ -61,7 +68,8 @@ func pinBdStoreRoot(env map[string]string, storeRoot string) {
 
 // bdContextCommandRunnerForCity delegates complete external bindings to the
 // workspace-pinned bd without projecting or recovering a managed backend.
-func bdContextCommandRunnerForCity(cityPath string) beads.CommandRunner {
+// Each bd command it runs ends with ctx (beadsCommandRunnerForHostedCityContext).
+func bdContextCommandRunnerForCity(ctx context.Context, cityPath string) beads.CommandRunner {
 	return func(dir, name string, args ...string) ([]byte, error) {
 		env := cityRuntimeEnvMapForCity(cityPath)
 		if err := pinBdGCEnvironment(env); err != nil {
@@ -94,7 +102,7 @@ func bdContextCommandRunnerForCity(cityPath string) beads.CommandRunner {
 		if err := applyHostedBeadsCredentialEnv(env, cityPath); err != nil {
 			return nil, err
 		}
-		runner, err := beadsCommandRunnerForHostedCity(cityPath, env)
+		runner, err := beadsCommandRunnerForHostedCityContext(ctx, cityPath, env)
 		if err != nil {
 			return nil, err
 		}
@@ -117,6 +125,9 @@ const (
 	// provider health or recovery belongs to the lifecycle owners.
 	bdRecoveryFromState
 	bdRecoveryWithProvider
+	// Like bdRecoveryFromState, but retain a managed outage when building
+	// a ready snapshot so an ambient host cannot replace its last good port.
+	bdRecoveryForReady
 )
 
 func bdRecoveryFor(allowed bool) bdRecoveryLevel {
@@ -149,22 +160,15 @@ func workspacePinnedBdBinary(cityPath string) (string, error) {
 	return (bdEnvOptions{}).workspacePinnedBdBinary(cityPath)
 }
 
+// workspacePinnedBdBinary on options decides from the command's own config
+// snapshot when it carries one, so a one-shot bd passthrough does not parse
+// city.toml again (pinConfig).
 func (opts bdEnvOptions) workspacePinnedBdBinary(cityPath string) (string, error) {
-	pinned, err := opts.workspacePinnedBdBinaryOptional(cityPath)
+	selection, err := opts.workspaceBdSelection(cityPath)
 	if err != nil {
 		return "", err
 	}
-	if pinned != "" {
-		return pinned, nil
-	}
-	cfg, err := opts.pinConfig(cityPath)
-	if err != nil || cfg == nil {
-		return "", err
-	}
-	if _, configured := cfg.Workspace.Env["PATH"]; configured {
-		return "", fmt.Errorf("workspace.env PATH is configured but contains no executable bd at an absolute path")
-	}
-	return "", nil
+	return selection.strictPin()
 }
 
 // workspacePinnedBdBinaryOptional resolves an explicitly configured bd
@@ -189,49 +193,118 @@ func (opts bdEnvOptions) workspacePinnedBdBinary(cityPath string) (string, error
 // override — falls back to PATH instead of exec'ing it. Keep both sides in
 // mind when changing either: this function decides whether a pin exists,
 // that one only applies a pin already decided here.
-func workspacePinnedBdBinaryOptional(cityPath string) (string, error) {
-	cfg, err := (bdEnvOptions{}).pinConfig(cityPath)
-	if err != nil || cfg == nil {
+//
+// It is a method on the options so that a command which already loaded its
+// config decides from that snapshot (pinConfig).
+func (opts bdEnvOptions) workspacePinnedBdBinaryOptional(cityPath string) (string, error) {
+	selection, err := opts.workspaceBdSelection(cityPath)
+	if err != nil {
 		return "", err
 	}
-	return workspacePinFromConfig(cfg)
+	return selection.pin(), nil
 }
 
-func (opts bdEnvOptions) workspacePinnedBdBinaryOptional(cityPath string) (string, error) {
-	if opts.cityConfig == nil {
-		return workspacePinnedBdBinaryOptional(cityPath)
+// bdSelection is how a scope's configuration selects its bd executable, as
+// distinct from the executable it selects at a given moment. Deciding it reads
+// the city config; resolving it reads none, so a caller that resolves bd often
+// (the native stand-down monitor) keeps one selection per config and resolves
+// it on each use, as each bd subprocess's environment resolves it: an explicit
+// executable is used as is, and a searched PATH is searched again, which finds
+// a bd installed in an earlier directory.
+type bdSelection struct {
+	// pinned is an explicit executable: workspace.env BD_BIN, or an inherited
+	// BD_BIN when workspace.env configures neither BD_BIN nor PATH.
+	pinned string
+	// workspacePath is workspace.env's PATH, searched for bd on each
+	// resolution. It counts only when pathConfigured: an explicit workspace
+	// PATH is authoritative even when it holds no bd.
+	workspacePath  string
+	pathConfigured bool
+}
+
+// errWorkspacePathHasNoBd reports a configured workspace.env PATH that holds no
+// bd. Strict callers refuse it rather than run another bd in its place.
+var errWorkspacePathHasNoBd = errors.New("workspace.env PATH is configured but contains no executable bd at an absolute path")
+
+// pin is the bd the selection pins now: the explicit executable, or the first
+// bd on the configured workspace PATH ("" when that PATH holds none), or ""
+// when nothing pins bd.
+func (s bdSelection) pin() string {
+	return s.pinWithLookup(lookPathForBD)
+}
+
+func (s bdSelection) pinWithLookup(lookup func(string) (string, error)) string {
+	if s.pathConfigured {
+		return bdOnWorkspacePath(s.workspacePath, lookup)
 	}
-	return workspacePinFromConfig(opts.cityConfig)
+	return s.pinned
 }
 
-func workspacePinFromConfig(cfg *config.City) (string, error) {
-	env := expandEnvMap(cfg.Workspace.Env)
+// strictPin is pin, but a configured workspace PATH that holds no bd is
+// errWorkspacePathHasNoBd rather than an empty pin.
+func (s bdSelection) strictPin() (string, error) {
+	pinned := s.pin()
+	if pinned == "" && s.pathConfigured {
+		return "", errWorkspacePathHasNoBd
+	}
+	return pinned, nil
+}
+
+// executable is the bd the selection runs now: the strict pin, else the bd on
+// the process PATH (errBdNotOnPath when there is none).
+func (s bdSelection) executable() (string, error) {
+	pinned, err := s.strictPin()
+	if err != nil || pinned != "" {
+		return pinned, err
+	}
+	return bdOnPath()
+}
+
+// workspaceBdSelection reads how workspace.env, or an inherited BD_BIN, selects
+// bd: the decision half of workspacePinnedBdBinaryOptional, from one config
+// load. A configured workspace PATH is kept to be searched, not searched here.
+//
+// It decides from the command's own config snapshot when the options carry
+// one. Otherwise pinConfig loads city.toml with the
+// no-refresh loader: resolving an executable is an environment-only
+// operation, and the full loader rewrites the generated managed provider shim
+// as a config-load side effect, which can race an in-flight lifecycle
+// operation and replace a caller's already-selected provider entrypoint.
+func (opts bdEnvOptions) workspaceBdSelection(cityPath string) (bdSelection, error) {
+	cfg, err := opts.pinConfig(cityPath)
+	if err != nil || cfg == nil {
+		return bdSelection{}, err
+	}
+	return workspaceBdSelectionFromEnv(cfg.Workspace.Env)
+}
+
+// workspaceBdSelectionFromEnv is workspaceBdSelection's decision on a city's
+// [workspace.env] table: workspace.env BD_BIN, else workspace.env PATH, else
+// an inherited BD_BIN. cityBDBinary reads that table from the root city.toml
+// alone and decides it here too, so the bd range checks judge the bd this
+// selection hands to every store command.
+func workspaceBdSelectionFromEnv(workspaceEnv map[string]string) (bdSelection, error) {
+	return selectWorkspaceBD(expandEnvMap(workspaceEnv), os.Getenv("BD_BIN"), lookPathForBD)
+}
+
+var lookPathForBD = exec.LookPath
+
+func selectWorkspaceBD(env map[string]string, ambient string, lookup func(string) (string, error)) (bdSelection, error) {
 	if raw := strings.TrimSpace(env["BD_BIN"]); raw != "" {
 		if !filepath.IsAbs(raw) {
-			return "", fmt.Errorf("workspace.env BD_BIN must be an absolute executable path")
+			return bdSelection{}, fmt.Errorf("workspace.env BD_BIN must be an absolute executable path")
 		}
-		candidate, err := exec.LookPath(raw)
+		candidate, err := lookup(raw)
 		if err != nil {
-			return "", fmt.Errorf("workspace.env BD_BIN %q is not executable: %w", raw, err)
+			return bdSelection{}, fmt.Errorf("workspace.env BD_BIN %q is not executable: %w", raw, err)
 		}
-		return candidate, nil
+		return bdSelection{pinned: candidate}, nil
 	}
-	pathValue, configured := env["PATH"]
-	if configured {
-		for _, dir := range filepath.SplitList(pathValue) {
-			dir = strings.TrimSpace(dir)
-			if !filepath.IsAbs(dir) {
-				continue
-			}
-			candidate, err := exec.LookPath(filepath.Join(dir, "bd"))
-			if err == nil && filepath.IsAbs(candidate) {
-				return candidate, nil
-			}
-		}
+	if pathValue, configured := env["PATH"]; configured {
 		// An explicit workspace PATH is authoritative. Do not silently
 		// substitute the controller's ambient BD_BIN when that PATH does not
 		// contain bd; the strict caller reports the configuration error.
-		return "", nil
+		return bdSelection{workspacePath: pathValue, pathConfigured: true}, nil
 	}
 	// Fresh `gc init` runs before the generated city.toml can carry a
 	// workspace.env pin. An explicitly inherited BD_BIN is still an operator
@@ -239,19 +312,35 @@ func workspacePinFromConfig(cfg *config.City) (string, error) {
 	// first initialization (and for callers that intentionally keep the pin
 	// process-scoped). Once workspace.env has a PATH or BD_BIN, the branches
 	// above remain authoritative.
-	if raw := strings.TrimSpace(os.Getenv("BD_BIN")); raw != "" {
+	if raw := strings.TrimSpace(ambient); raw != "" {
 		if !filepath.IsAbs(raw) {
 			warnIgnoredAmbientBdBin(raw, "not an absolute path")
-			return "", nil
+			return bdSelection{}, nil
 		}
-		candidate, err := exec.LookPath(raw)
+		candidate, err := lookup(raw)
 		if err != nil {
 			warnIgnoredAmbientBdBin(raw, "not executable")
-			return "", nil
+			return bdSelection{}, nil
 		}
-		return candidate, nil
+		return bdSelection{pinned: candidate}, nil
 	}
-	return "", nil
+	return bdSelection{}, nil
+}
+
+// bdOnWorkspacePath returns the first executable bd in a configured
+// workspace.env PATH, skipping relative entries, or "" when there is none.
+func bdOnWorkspacePath(pathValue string, lookup func(string) (string, error)) string {
+	for _, dir := range filepath.SplitList(pathValue) {
+		dir = strings.TrimSpace(dir)
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		candidate, err := lookup(filepath.Join(dir, "bd"))
+		if err == nil && filepath.IsAbs(candidate) {
+			return candidate
+		}
+	}
+	return ""
 }
 
 // ambientBdBinWarnOut receives the ignored-ambient-BD_BIN warning. Tests swap
@@ -278,8 +367,10 @@ var errBdNotOnPath = errors.New("bd not found in PATH")
 
 // resolveBdBinaryForScope resolves the bd executable a scope's commands run.
 // The city scope and rigs that inherit its backend use the workspace pin so
-// every command speaks the same schema as the managed runtime. A rig that
-// explicitly overrides the city backend keeps the ambient lookup unless it
+// every command speaks the same schema as the managed runtime. A rig whose
+// metadata names the dolt backend but whose endpoint is inherited from the
+// city is served by the city's managed Dolt and so inherits the pin too. A rig
+// that explicitly overrides the city backend keeps the ambient lookup unless it
 // carries a complete storage binding of its own. An ambient miss is
 // errBdNotOnPath so callers can phrase their own remediation; a configured
 // but unresolvable pin is returned verbatim rather than masked as a missing
@@ -289,20 +380,41 @@ func resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
 }
 
 func (opts bdEnvOptions) resolveBdBinaryForScope(cityPath, scopeRoot string) (string, error) {
-	bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot)
+	selection, err := opts.bdSelectionForScope(cityPath, scopeRoot)
 	if err != nil {
 		return "", err
 	}
-	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot)
-	if bound || usesCityBackend {
-		pinned, err := opts.workspacePinnedBdBinary(cityPath)
-		if err != nil {
-			return "", err
-		}
-		if pinned = strings.TrimSpace(pinned); filepath.IsAbs(pinned) {
-			return pinned, nil
-		}
+	return selection.executable()
+}
+
+// bdSelectionForScope is the configuration half of resolveBdBinaryForScope:
+// how the scope's configuration selects its bd. The city scope and the scopes
+// that inherit its backend (a rig whose metadata names the dolt backend but
+// whose endpoint is inherited from the city included) or carry a complete
+// binding of their own take the workspace selection; any other scope runs the
+// bd on the process PATH. It
+// reads the city config, so a caller that resolves bd often keeps the
+// selection for one config and resolves it with executable on each use.
+func bdSelectionForScope(cityPath, scopeRoot string) (bdSelection, error) {
+	return (bdEnvOptions{}).bdSelectionForScope(cityPath, scopeRoot)
+}
+
+func (opts bdEnvOptions) bdSelectionForScope(cityPath, scopeRoot string) (bdSelection, error) {
+	bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot)
+	if err != nil {
+		return bdSelection{}, err
 	}
+	usesCityBackend := samePath(cityPath, scopeRoot) || !scopeOverridesCityBackend(cityPath, scopeRoot) ||
+		scopeInheritsCityDoltEndpoint(cityPath, scopeRoot)
+	if !bound && !usesCityBackend {
+		return bdSelection{}, nil
+	}
+	return opts.workspaceBdSelection(cityPath)
+}
+
+// bdOnPath is the bd executable on the process PATH, the one a scope that
+// nothing pins runs, or errBdNotOnPath when there is none.
+func bdOnPath() (string, error) {
 	bdPath, err := exec.LookPath("bd")
 	if err != nil {
 		return "", errBdNotOnPath
@@ -568,8 +680,14 @@ func readScopeIssuePrefix(scopeRoot string) string {
 }
 
 func bdCommandRunnerForRig(cityPath string, cfg *config.City, rigDir string) beads.CommandRunner {
-	return bdCommandRunnerWithManagedRetryErr(cityPath, func(_ string) (map[string]string, error) {
-		return bdRuntimeEnvForRigWithError(cityPath, cfg, rigDir)
+	return bdCommandRunnerForRigContext(context.Background(), cityPath, cfg, rigDir)
+}
+
+// bdCommandRunnerForRigContext is bdCommandRunnerForRig bound to ctx, as
+// bdCommandRunnerForCityContext is for the city.
+func bdCommandRunnerForRigContext(ctx context.Context, cityPath string, cfg *config.City, rigDir string) beads.CommandRunner {
+	return bdCommandRunnerWithManagedRetryErrContext(ctx, cityPath, func(_ string) (map[string]string, error) {
+		return bdRuntimeEnvForRigWithErrorRecoveryContext(ctx, cityPath, cfg, rigDir, true)
 	})
 }
 
@@ -776,6 +894,25 @@ func beadsCommandRunnerForHostedCity(cityPath string, env map[string]string) (be
 	return beadsExecCommandRunnerWithEnv(env), nil
 }
 
+// beadsCommandRunnerForHostedCityContext is beadsCommandRunnerForHostedCity
+// with each command bound to ctx: the command is killed when ctx ends, or at
+// its own bd timeout if that comes first. A ctx that can never be canceled
+// (Done is nil) binds nothing, so it gets beadsCommandRunnerForHostedCity's
+// runner.
+func beadsCommandRunnerForHostedCityContext(ctx context.Context, cityPath string, env map[string]string) (beads.CommandRunner, error) {
+	if ctx.Done() == nil {
+		return beadsCommandRunnerForHostedCity(cityPath, env)
+	}
+	selected, err := citySelectsHostedBeadsCredentialProvider(cityPath)
+	if err != nil {
+		return nil, err
+	}
+	if selected {
+		return beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads(ctx, env), nil
+	}
+	return beadsExecCommandRunnerWithEnvContext(ctx, env), nil
+}
+
 // withholdAmbientHostedBeadsEnv pins every ambient BEADS_* key absent from an
 // explicit projection to an empty value. Runtime adapters interpret empty
 // values as removal, so unknown variables cannot flow into an agent session.
@@ -908,14 +1045,14 @@ func citySelectsHostedBeadsCredentialProvider(cityPath string) (bool, error) {
 		}
 		hostedCredentialProbeCache.Delete(key)
 	}
-	cfg, prov, err := config.LoadWithIncludesOptions(fsys.OSFS{}, cityConfigPath, hostedCredentialProbeLoad)
+	cfg, prov, err := readCityConfig(fsys.OSFS{}, cityConfigPath, hostedCredentialProbeLoad, nil)
 	hostedCredentialProbeLoads.Add(1)
 	if err != nil {
 		return false, fmt.Errorf("load hosted Beads credential configuration: %w", err)
 	}
 	selected := configSelectsHostedBeadsCredentialProvider(cfg)
 	entry := &hostedCredentialProbeEntry{selected: selected}
-	cacheable := true
+	cacheable := !invocationConfigOpen()
 	for _, source := range prov.Sources {
 		stat, ok := statHostedCredentialProbeSource(source)
 		if !ok {
@@ -1093,6 +1230,19 @@ func scopeBackendIsDoltlite(cityPath, scopeRoot string) bool {
 		cityUsesDoltliteBeadsBackend(cityPath)
 }
 
+// scopeInheritsCityDoltEndpoint reports whether a rig whose metadata names the
+// dolt backend still takes its endpoint from the city's managed Dolt, so its
+// metadata backend is a restatement of the city's rather than an override.
+func scopeInheritsCityDoltEndpoint(cityPath, scopeRoot string) bool {
+	meta, ok, err := contract.LoadMetadataState(fsys.OSFS{}, scopeMetadataJSONPath(scopeRoot))
+	if err != nil || !ok || strings.TrimSpace(meta.Backend) != "dolt" {
+		return false
+	}
+	resolved, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, scopeRoot, "")
+	return err == nil && resolved.Kind == contract.ScopeConfigAuthoritative &&
+		resolved.State.EndpointOrigin == contract.EndpointOriginInheritedCity
+}
+
 func scopeOverridesCityBackend(cityPath, scopeRoot string) bool {
 	if samePath(cityPath, scopeRoot) {
 		return false
@@ -1241,10 +1391,12 @@ func appendBdContributorRoutingOptOutEnvKeys(keys []string) []string {
 }
 
 var (
-	beadsExecCommandRunnerWithEnv                    = beads.ExecCommandRunnerWithEnv
-	beadsExecCommandRunnerWithEnvWithoutAmbientBeads = beads.ExecCommandRunnerWithEnvWithoutAmbientBeads
-	processEnvSnapshotExcludingNativeDoltOpen        = beads.ProcessEnvSnapshotExcludingNativeDoltOpen
-	ambientNativeDoltOpenEnv                         = beads.AmbientNativeDoltOpenEnv
+	beadsExecCommandRunnerWithEnv                           = beads.ExecCommandRunnerWithEnv
+	beadsExecCommandRunnerWithEnvWithoutAmbientBeads        = beads.ExecCommandRunnerWithEnvWithoutAmbientBeads
+	beadsExecCommandRunnerWithEnvContext                    = beads.ExecCommandRunnerWithEnvContext
+	beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads = beads.ExecCommandRunnerWithEnvContextWithoutAmbientBeads
+	processEnvSnapshotExcludingNativeDoltOpen               = beads.ProcessEnvSnapshotExcludingNativeDoltOpen
+	ambientNativeDoltOpenEnv                                = beads.AmbientNativeDoltOpenEnv
 )
 
 var recoverManagedBDCommand = func(cityPath string) error {
@@ -1513,6 +1665,9 @@ func (level bdRecoveryLevel) cityDoltTarget(ctx context.Context, cityPath string
 	}
 
 	if target, ok := externalDoltEnvOverrideTarget(); ok {
+		if level == bdRecoveryForReady && managedRuntimeErr != nil && target.Host != "" && target.Port == "" {
+			return contract.DoltConnectionTarget{}, false, managedRuntimeErr
+		}
 		return target, true, nil
 	}
 
@@ -1546,6 +1701,15 @@ func (level bdRecoveryLevel) cityDoltTarget(ctx context.Context, cityPath string
 		return contract.DoltConnectionTarget{}, false, recoveryErr
 	}
 	if managedRuntimeErr != nil {
+		// Callers that recover take a missing runtime for one that is coming
+		// back, and go on with no server to dial. After the city's stop none
+		// is, and a native store's read would retry that dial for its whole
+		// budget, so name the stop instead.
+		if level == bdRecoveryWithProvider {
+			if err := refuseBeadsProviderRecovery(cityPath); err != nil {
+				return contract.DoltConnectionTarget{}, false, err
+			}
+		}
 		return contract.DoltConnectionTarget{}, false, managedRuntimeErr
 	}
 	return contract.DoltConnectionTarget{}, false, nil
@@ -1715,7 +1879,33 @@ func bdCommandRunnerWithManagedRetry(cityPath string, envFn func(dir string) map
 }
 
 func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) (map[string]string, error)) beads.CommandRunner {
+	return bdCommandRunnerWithManagedRetryErrContext(context.Background(), cityPath, envFn)
+}
+
+// bdCommandRunnerWithManagedRetryErrContext is bdCommandRunnerWithManagedRetryErr
+// bound to ctx. Each bd attempt is killed when ctx ends
+// (beadsCommandRunnerForHostedCityContext), and once ctx has ended the runner
+// starts no managed-Dolt recovery and no retry: it returns the first attempt's
+// result. A recovery already under way when ctx ends runs to its own timeout,
+// and no retry follows it. envFn binds its own env resolution to ctx.
+//
+// A command begun after this process stopped the city's bead provider runs no
+// bd at all: bd serves a proxied scope's read by starting its proxy and Dolt
+// child again, so even a read that succeeds would undo the stop
+// (beads_provider_stop_latch.go). It is refused with errBeadsProviderStopped
+// until the city starts again. A stop that lands while the first attempt is in
+// flight is answered with that attempt's result, with no recovery and no
+// retry; one that lands after that attempt has failed, during the recovery or
+// the wait before the retry, is not looked for again before the retry.
+//
+// Between the city's stop order (newCityContext) and the stop of its provider
+// commands still run, and one that finds the server gone fails without a
+// recovery or a retry.
+func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath string, envFn func(dir string) (map[string]string, error)) beads.CommandRunner {
 	return func(dir, name string, args ...string) ([]byte, error) {
+		if name == "bd" && beadsProviderStopped(cityPath) {
+			return nil, errBeadsProviderStopped
+		}
 		env, envErr := envFn(dir)
 		if envErr != nil {
 			return nil, envErr
@@ -1726,12 +1916,17 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 		// Legacy managed path: best effort. See pinBdGCEnvironmentBestEffort.
 		pinBdGCEnvironmentBestEffort(env)
 		ensureProjectedDoltEnvExplicit(env)
-		runner, runnerErr := beadsCommandRunnerForHostedCity(cityPath, env)
+		runner, runnerErr := beadsCommandRunnerForHostedCityContext(ctx, cityPath, env)
 		if runnerErr != nil {
 			return nil, runnerErr
 		}
 		out, err := runner(dir, name, args...)
-		if name != "bd" {
+		if name != "bd" || ctx.Err() != nil {
+			return out, err
+		}
+		if err != nil && refuseBeadsProviderRecovery(cityPath) != nil {
+			// The city was stopped, or ordered to stop: its server being down
+			// is the stop, not a fault to recover (beads_provider_stop_latch.go).
 			return out, err
 		}
 		if !bdTransportRetryableError(cityPath, dir, env, err) {
@@ -1743,6 +1938,9 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 			}
 		}
 		bdCommandRetrySleep(bdCommandRetryBaseDelay)
+		if ctx.Err() != nil {
+			return out, err
+		}
 		retryEnv, retryEnvErr := envFn(dir)
 		if retryEnvErr != nil {
 			return nil, retryEnvErr
@@ -1752,7 +1950,7 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 		}
 		pinBdGCEnvironmentBestEffort(retryEnv)
 		ensureProjectedDoltEnvExplicit(retryEnv)
-		retryRunner, runnerErr := beadsCommandRunnerForHostedCity(cityPath, retryEnv)
+		retryRunner, runnerErr := beadsCommandRunnerForHostedCityContext(ctx, cityPath, retryEnv)
 		if runnerErr != nil {
 			return nil, runnerErr
 		}
@@ -1915,11 +2113,18 @@ func bdRuntimeEnvForRigWithErrorRecoveryContext(ctx context.Context, cityPath st
 }
 
 func (opts bdEnvOptions) rigEnv(ctx context.Context, cityPath string, cfg *config.City, rigPath string) (map[string]string, error) {
-	cached, stamp, ok := cachedProxiedScopeRuntimeEnv(cityPath, rigPath)
-	if ok {
-		return cached, nil
+	var pin proxiedBDPin
+	cached, stamp, err := opts.cachedProxiedScopeRuntimeEnv(cityPath, rigPath, &pin)
+	if cached != nil {
+		return cached, err
 	}
-	env, cityErr := opts.cityEnv(ctx, cityPath)
+	env, cityErr := opts.cityEnvWithPin(ctx, cityPath, &pin)
+	if isBeadsProviderRecoveryRefusal(cityErr) {
+		// The refusal is about the city's own server. A rig on that server
+		// resolves it again below and is refused there; one with a server of
+		// its own is not.
+		cityErr = nil
+	}
 	// The city projection carries the shared-server opt-out when the CITY is
 	// proxied. It belongs to the rig only if the rig is proxied too (re-added
 	// below); a direct or external rig keeps bd's own resolution.
@@ -1958,7 +2163,7 @@ func (opts bdEnvOptions) rigEnv(ctx context.Context, cityPath string, cfg *confi
 		if cityErr != nil {
 			return env, cityErr
 		}
-		return rememberProxiedScopeRuntimeEnv(cityPath, rigPath, stamp, env), nil
+		return pin.remember(cityPath, rigPath, stamp, env), nil
 	}
 	if err := opts.applyResolvedRigDoltEnv(ctx, env, cityPath, rigPath, explicitRig); err != nil {
 		clearProjectedDoltEnv(env)
@@ -2068,12 +2273,21 @@ func bdRuntimeEnvWithErrorRecoveryContext(ctx context.Context, cityPath string, 
 }
 
 func (opts bdEnvOptions) cityEnv(ctx context.Context, cityPath string) (map[string]string, error) {
-	cached, stamp, ok := cachedProxiedScopeRuntimeEnv(cityPath, cityPath)
-	if ok {
-		return cached, nil
+	return opts.cityEnvWithPin(ctx, cityPath, &proxiedBDPin{})
+}
+
+// A rig inherits the city's selection and the same pre-lookup file stamps.
+func (opts bdEnvOptions) cityEnvWithPin(ctx context.Context, cityPath string, pin *proxiedBDPin) (map[string]string, error) {
+	cached, stamp, err := opts.cachedProxiedScopeRuntimeEnv(cityPath, cityPath, pin)
+	if cached != nil {
+		return cached, err
 	}
 	env := cityRuntimeEnvMapForCity(cityPath)
-	if err := opts.applyWorkspacePinnedBdBinary(env, cityPath); err != nil {
+	cfg, err := opts.pinConfig(cityPath)
+	if err != nil {
+		return env, err
+	}
+	if err := pin.resolve(cfg, opts.cityConfig != nil, env); err != nil {
 		return env, err
 	}
 	pinBdStoreRoot(env, cityPath)
@@ -2140,7 +2354,7 @@ func (opts bdEnvOptions) cityEnv(ctx context.Context, cityPath string) (map[stri
 		if err := applyGCOwnedScopeSharedServerOptOut(env, cityPath, cityPath); err != nil {
 			return env, err
 		}
-		return rememberProxiedScopeRuntimeEnv(cityPath, cityPath, stamp, env), nil
+		return pin.remember(cityPath, cityPath, stamp, env), nil
 	}
 	if bound, err := opts.applyCityStorageBindingEnv(env, cityPath); err != nil {
 		clearProjectedDoltEnv(env)

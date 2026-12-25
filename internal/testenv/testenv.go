@@ -120,6 +120,11 @@ const PassthroughVar = "GC_TESTENV_PASSTHROUGH"
 // productmetrics test passed depended on which shell ran it, which both
 // invented merge-gate rejections of clean branches and could mask a genuine
 // misclassification regression.
+//
+// GC_PROVIDER_PROBE_PATH adds folders to the provider readiness walk. An
+// operator's exported value would let readiness tests see those folders, so a
+// fixed-list assertion would change and a test that expects a provider to be
+// missing could find and run a real program.
 var LeakVectorVars = []string{
 	"BEADS_DIR",
 	"BEADS_DOLT_PASSWORD",
@@ -150,6 +155,7 @@ var LeakVectorVars = []string{
 	"GC_DOLT_PORT",
 	"GC_DOLT_USER",
 	"GC_HOME",
+	"GC_PROVIDER_PROBE_PATH",
 	"GC_SESSION_ID",
 	"GC_SESSION_NAME",
 	"GC_TMUX_SESSION",

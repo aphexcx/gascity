@@ -230,6 +230,20 @@ func (s *DoltliteReadStore) Get(id string) (Bead, error) {
 	return beads[0], nil
 }
 
+// listExact reads the rows from the store's own file, as Get does. Without it
+// the embedded BdStore's would answer, which starts a bd program.
+func (s *DoltliteReadStore) listExact(ids []string) (map[string]Bead, error) {
+	rows, err := s.queryIssues(ListQuery{IDs: ids, IncludeClosed: true, TierMode: TierBoth}, "", nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[string]Bead, len(rows))
+	for _, b := range rows {
+		found[b.ID] = b
+	}
+	return found, nil
+}
+
 func (s *DoltliteReadStore) GetSessionBead(id string) (Bead, error) {
 	sessions, err := s.ListSessionBeads()
 	if err == nil {
@@ -925,7 +939,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 		// this fetch; a SQL LIMIT cut before that filter would silently drop
 		// page rows, so seeked reads fetch unbounded and let the Go
 		// filter+sort+limit below cut the exact page.
-		if query.SeekAfter != nil || len(query.ExcludeLabels) > 0 || query.Sort == SortCreatedDescIDAsc {
+		if query.SeekAfter != nil || len(query.ExcludeLabels) > 0 || len(query.IDs) > doltliteMaxHydrateIDsPerChunk || query.Sort == SortCreatedDescIDAsc {
 			tableLimit = 0
 		}
 		// A before-filter admits NULL-julianday rows into the SQL result (see
@@ -954,7 +968,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 		merged = filterDoltliteMetadata(merged, query.Metadata)
 	}
 	merged = filterDoltliteBeforeTimes(merged, query)
-	if len(query.ExcludeLabels) > 0 {
+	if len(query.ExcludeLabels) > 0 || len(query.IDs) > doltliteMaxHydrateIDsPerChunk {
 		kept := merged[:0]
 		for _, row := range merged {
 			if query.Matches(row) {
@@ -982,7 +996,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 // back to the full-read merge.
 func doltliteCanSelectBoundedTopN(query ListQuery, sets []doltliteTableSet, extraWhere string, limit int, orderBy string) bool {
 	return limit > 0 &&
-		len(query.ExcludeLabels) == 0 && query.Sort != SortCreatedDescIDAsc &&
+		len(query.ExcludeLabels) == 0 && len(query.IDs) == 0 && query.Sort != SortCreatedDescIDAsc &&
 		len(sets) > 1 &&
 		orderBy == "" &&
 		extraWhere == "" &&
@@ -1300,9 +1314,24 @@ func (s *DoltliteReadStore) buildDoltliteTableQuery(query ListQuery, tables dolt
 		where = append(where, "i.status = ?")
 		args = append(args, query.Status)
 	}
-	if query.Type != "" {
+	if query.EmptyType {
+		where = append(where, "(i.issue_type = '' OR i.issue_type IS NULL)")
+	} else if query.Type != "" {
 		where = append(where, "i.issue_type = ?")
 		args = append(args, query.Type)
+	}
+	if len(query.IDs) > 0 {
+		ids := compactStrings(query.IDs)
+		if len(ids) == 0 {
+			return doltliteTableQuery{skipTable: true}, nil
+		}
+		if len(ids) <= doltliteMaxHydrateIDsPerChunk {
+			placeholders := strings.TrimRight(strings.Repeat("?,", len(ids)), ",")
+			where = append(where, "i.id IN ("+placeholders+")")
+			for _, id := range ids {
+				args = append(args, id)
+			}
+		}
 	}
 	if query.Assignee != "" {
 		where = append(where, "i.assignee = ?")

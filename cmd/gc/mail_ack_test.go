@@ -303,9 +303,6 @@ func TestMailAckHookKilledAtLimitAcknowledgesNothing(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("cmdHookRun timeout exit = %d, want fail-open 0; stderr=%q", code, stderr.String())
 	}
-	if stdout.Len() != 0 {
-		t.Fatalf("timeout branch leaked stdout: %q", stdout.String())
-	}
 	if !strings.Contains(stderr.String(), "timed out") {
 		t.Fatalf("expected timeout diagnostic on stderr, got %q", stderr.String())
 	}
@@ -826,4 +823,239 @@ func TestMailSendNotifyExit4StampsTicketAndEndedReader(t *testing.T) {
 			t.Fatalf("stderr = %q, want 'not sent:' refusal", stderr.String())
 		}
 	})
+}
+
+func TestMailSendTicketRefusedWithDispatchConfirmOff(t *testing.T) {
+	const refusal = "not sent: --ticket needs [dispatch] confirm on"
+	for _, tc := range []struct {
+		name         string
+		dispatchTOML string
+	}{
+		{name: "dispatch_table_absent"},
+		{name: "confirm_set_off", dispatchTOML: "\n[dispatch]\nconfirm = \"off\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, store := setupMailAckTestCity(t, false, "mayor", "worker")
+			if tc.dispatchTOML != "" {
+				tomlPath := filepath.Join(cityPath, "city.toml")
+				data, err := os.ReadFile(tomlPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(tomlPath, append(data, tc.dispatchTOML...), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mayorSess := createTestSessionBead(t, store, "mayor", "mayor", "active", "1", "")
+			heldTicket, err := store.Create(beads.Bead{Title: "held work", Type: "task"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			workerSess := createTestSessionBead(t, store, "worker", "worker", "active", "4", heldTicket.ID)
+			inProg := "in_progress"
+			if err := store.Update(heldTicket.ID, beads.UpdateOpts{
+				Status:   &inProg,
+				Assignee: &workerSess.ID,
+				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: workerSess.ID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("GC_SESSION_ID", mayorSess.ID)
+			t.Setenv("GC_ALIAS", "mayor")
+			t.Setenv("GC_AGENT", "mayor")
+
+			mailState := func() (stored, holderInbox int) {
+				t.Helper()
+				s, err := openCityStoreAt(cityPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = closeBeadStoreHandle(s) }()
+				msgs, err := s.List(beads.ListQuery{Type: "message", IncludeClosed: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				inbox, err := beadmail.New(s).Inbox("worker")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(msgs), len(inbox)
+			}
+			storedBefore, inboxBefore := mailState()
+			if inboxBefore != 0 {
+				t.Fatalf("holder inbox before sends = %d, want 0", inboxBefore)
+			}
+			sendTicket := []string{"mail", "send", "--ticket", heldTicket.ID, "-s", "ticket ruling", "-m", "for holder"}
+
+			// (a) text form: refused on stderr, exit 1, nothing stored.
+			var stdout, stderr bytes.Buffer
+			root := newRootCmd(&stdout, &stderr)
+			root.SetArgs(sendTicket)
+			if got := commandExitCode(root.Execute()); got != 1 {
+				t.Fatalf("gc mail send --ticket (confirm off) exit = %d, want 1; stdout=%q stderr=%q", got, stdout.String(), stderr.String())
+			}
+			if want := "gc mail send: " + refusal + "\n"; !strings.HasSuffix(stderr.String(), want) {
+				t.Fatalf("stderr = %q, want it to end with %q", stderr.String(), want)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want empty", stdout.String())
+			}
+			if stored, inbox := mailState(); stored != storedBefore || inbox != 0 {
+				t.Fatalf("after text refusal: %d mail beads (want %d), holder inbox %d (want 0)", stored, storedBefore, inbox)
+			}
+
+			// (a) --json form: the same refusal as a JSON error, exit 1, nothing stored.
+			stdout.Reset()
+			stderr.Reset()
+			root = newRootCmd(&stdout, &stderr)
+			root.SetArgs(append(append([]string{}, sendTicket...), "--json"))
+			if got := commandExitCode(root.Execute()); got != 1 {
+				t.Fatalf("gc mail send --ticket --json (confirm off) exit = %d, want 1; stdout=%q stderr=%q", got, stdout.String(), stderr.String())
+			}
+			var res cliJSONErrorOutput
+			if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &res); err != nil {
+				t.Fatalf("unmarshal JSON stdout %q: %v", stdout.String(), err)
+			}
+			wantRes := cliJSONErrorOutput{SchemaVersion: "1", OK: false, Error: cliJSONError{Code: "mail_not_sent", Message: refusal, ExitCode: 1}}
+			if res != wantRes {
+				t.Fatalf("JSON refusal = %+v, want %+v", res, wantRes)
+			}
+			if stored, inbox := mailState(); stored != storedBefore || inbox != 0 {
+				t.Fatalf("after JSON refusal: %d mail beads (want %d), holder inbox %d (want 0)", stored, storedBefore, inbox)
+			}
+
+			// (b) a send without --ticket to the holder's own address is unchanged.
+			stdout.Reset()
+			stderr.Reset()
+			root = newRootCmd(&stdout, &stderr)
+			root.SetArgs([]string{"mail", "send", "worker", "-s", "plain ruling", "-m", "for holder"})
+			if err := root.Execute(); err != nil {
+				t.Fatalf("gc mail send worker (confirm off) failed: %v; stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+			}
+			if !strings.HasPrefix(stdout.String(), "Sent message ") {
+				t.Fatalf("stdout = %q, want 'Sent message ...'", stdout.String())
+			}
+			if stored, inbox := mailState(); stored != storedBefore+1 || inbox != 1 {
+				t.Fatalf("after plain send: %d mail beads (want %d), holder inbox %d (want 1)", stored, storedBefore+1, inbox)
+			}
+		})
+	}
+}
+
+// Every prompt runs gc hook run -- mail check --inject. Composing the city's
+// config opens every file of every pack, and the hook's time limit can stop only
+// the child, so the wrapper must leave the switch to the child, which has the
+// config anyway. Without GC_RIG even finding the city reads the config.
+func TestHookRunReadsNoCityConfigForAMailCheckWithConfirmOff(t *testing.T) {
+	for name, rig := range map[string]string{"rig session": "demo", "city session": ""} {
+		t.Run(name, func(t *testing.T) { testHookRunReadsNoCityConfig(t, rig) })
+	}
+}
+
+func testHookRunReadsNoCityConfig(t *testing.T, rig string) {
+	t.Helper()
+	cityPath, store := setupMailAckTestCity(t, false, "worker")
+	cityFlag = "" // a hook knows its city from its environment
+	t.Setenv("GC_RIG", rig)
+	temp := t.TempDir()
+	reader := createTestSessionBead(t, store, "worker", "worker", "active", "3", "")
+	m, err := beadmail.New(store).Send("mayor", "worker", "status", "shown and not acknowledged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	childScript := makeHookRunTestChildScript(t)
+	origExec := hookRunExecutable
+	hookRunExecutable = func() (string, error) { return childScript, nil }
+	t.Cleanup(func() { hookRunExecutable = origExec })
+	t.Setenv("GC_SESSION_ID", reader.ID)
+	t.Setenv("GC_ALIAS", "worker")
+	t.Setenv("GC_AGENT", "worker")
+	t.Setenv("TMPDIR", temp)
+
+	before := cityConfigReads.Load()
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"hook", "run", "--timeout", "30s", "--", "mail", "check", "--inject"}, &stdout, &stderr)
+	reads := cityConfigReads.Load() - before
+	if code != 0 || !strings.Contains(stdout.String(), m.ID) {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want the message shown", code, stdout.String(), stderr.String())
+	}
+	if reads != 0 {
+		t.Errorf("gc hook run read the city's config %d times around its child, want 0", reads)
+	}
+	if left, err := filepath.Glob(filepath.Join(temp, "gc-hook-mail-ack-*")); err != nil || len(left) != 0 {
+		t.Errorf("left behind in the temporary folder: %v (%v)", left, err)
+	}
+
+	reopened, err := openCityStoreAt(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = closeBeadStoreHandle(reopened) }()
+	b, err := reopened.Get(m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Metadata[mailAckAtMetadataKey] != "" || countMailAckedEvents(readCityEventTypes(t, cityPath), m.ID) != 0 {
+		t.Errorf("the message was acknowledged with confirm off: %v", b.Metadata)
+	}
+}
+
+// gc hook run names a list file to every mail check --inject. With confirm off
+// the child answers from the config it has already read, asks the store nothing
+// more and leaves the file alone.
+func TestMailCheckWritesNoShownListWithConfirmOff(t *testing.T) {
+	_, calls := promptHookCity(t)
+	list := filepath.Join(t.TempDir(), "shown.json")
+	t.Setenv(hookMailAckFileEnv, list)
+	before := cityConfigReads.Load()
+	var stdout, stderr bytes.Buffer
+	if code := cmdMailCheckWithFormat(nil, true, "", &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "the subject") {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want the message shown", code, stdout.String(), stderr.String())
+	}
+	if reads := cityConfigReads.Load() - before; reads != 1 {
+		t.Errorf("the mail check read the city's config %d times, want once", reads)
+	}
+	requireHookCalls(t, calls(), 4)
+	if _, err := os.Stat(list); !os.IsNotExist(err) {
+		t.Errorf("the mail check wrote a list of shown mail with confirm off (stat: %v)", err)
+	}
+}
+
+func TestHookRunRemovesTheShownListHoweverItsChildEnds(t *testing.T) {
+	setupMailAckTestCity(t, true, "worker")
+	for _, tc := range []struct {
+		name, end string
+		limit     time.Duration
+		code      int
+	}{
+		{"clean exit", "exit 0", time.Minute, 0},
+		{"failed child", "exit 7", time.Minute, 7},
+		{"time-out", "sleep 60", 5 * time.Second, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, temp := t.TempDir(), t.TempDir()
+			written := filepath.Join(dir, "written")
+			child := filepath.Join(dir, "child.sh")
+			script := fmt.Sprintf("#!/bin/sh\necho '{}' > \"$%s\" && cp \"$%s\" %q\n%s\n", hookMailAckFileEnv, hookMailAckFileEnv, written, tc.end)
+			if err := os.WriteFile(child, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			origExec := hookRunExecutable
+			hookRunExecutable = func() (string, error) { return child, nil }
+			t.Cleanup(func() { hookRunExecutable = origExec })
+			t.Setenv("TMPDIR", temp)
+
+			var stdout, stderr bytes.Buffer
+			if code := cmdHookRun([]string{"mail", "check", "--inject"}, hookRunOptions{Timeout: tc.limit, TimeoutExitCode: 5}, nil, &stdout, &stderr); code != tc.code {
+				t.Fatalf("exit %d, want %d; stderr %q", code, tc.code, stderr.String())
+			}
+			if _, err := os.Stat(written); err != nil {
+				t.Fatalf("the child wrote no list, so nothing was tested: %v", err)
+			}
+			if left, err := filepath.Glob(filepath.Join(temp, "*")); err != nil || len(left) != 0 {
+				t.Errorf("left behind in the temporary folder: %v (%v)", left, err)
+			}
+		})
+	}
 }

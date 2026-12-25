@@ -24,6 +24,7 @@ import (
 	"github.com/gastownhall/gascity/internal/rollout/gate"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 type corruptCityAfterRemoveFS struct {
@@ -1089,6 +1090,138 @@ func TestControllerStateCreateRigInitializesStoreBeforePublishing(t *testing.T) 
 	}
 	if _, err := store.Get(created.ID); err != nil {
 		t.Fatalf("newly published rig store Get(%q): %v", created.ID, err)
+	}
+}
+
+func newRawConfigTestState(t *testing.T) (*controllerState, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "city.toml")
+	const original = "[workspace]\nname = \"city1\"\n"
+	if err := os.WriteFile(path, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sp := runtime.NewFake()
+	cfg := &config.City{Workspace: config.Workspace{Name: "city1"}}
+	cs := &controllerState{
+		cfg:           cfg,
+		sp:            sp,
+		cityName:      "city1",
+		cityPath:      dir,
+		cityBeadStore: beads.NewMemStore(),
+		editor:        configedit.NewEditor(fsys.OSFS{}, path),
+	}
+	return cs, path, original
+}
+
+func TestControllerStatePublishDuringPackWrite(t *testing.T) {
+	cs, _, _ := newRawConfigTestState(t)
+	next := &config.City{Workspace: cs.cfg.Workspace}
+	published := make(chan struct{})
+	edited := make(chan error, 1)
+	stopEdit := errors.New("stop before refresh")
+	err := cs.SerializeConfigWrite(func() error {
+		// Model a slow pack fetch. A second writer must queue without
+		// holding the publication lock or taking its rollback snapshot.
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			edited <- cs.mutateAndPoke(func() error { return stopEdit })
+		}()
+		<-started
+		go func() {
+			defer close(published)
+			cs.updateFromRuntime(next, runtime.NewFake(), "")
+		}()
+		select {
+		case <-published:
+			if cs.Config() != next {
+				t.Error("runtime returned without publishing")
+			}
+		case <-edited:
+			t.Fatal("config edit interleaved with pack write")
+		case <-time.After(testutil.GoroutineRaceTimeout):
+			t.Error("runtime publication waited for the pack callback")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-published
+	if err := <-edited; !errors.Is(err, stopEdit) {
+		t.Fatalf("queued edit returned %v, want %v", err, stopEdit)
+	}
+}
+
+func TestControllerStateColdRawConfigDuringRejectedPatch(t *testing.T) {
+	cs, _, _ := newRawConfigTestState(t)
+	read := make(chan *config.City, 1)
+	err := cs.mutateAndPoke(func() error {
+		patch := config.AgentPatch{Dir: "alpha", Name: "rigbot", Suspended: boolPtr(true)}
+		if err := cs.editor.SetAgentPatch(patch); err != nil {
+			return err
+		}
+		// Start the first read with the invalid patch on disk, before
+		// validation discovers the missing target and restores city.toml.
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			read <- cs.RawConfig()
+		}()
+		<-started
+		return nil
+	})
+	if !errors.Is(err, config.ErrPatchTargetNotFound) {
+		t.Fatalf("patch error = %v, want missing target", err)
+	}
+	select {
+	case raw := <-read:
+		if raw == nil || len(raw.Patches.Agents) != 0 {
+			t.Fatal("cold read did not return the restored config")
+		}
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("cold read still blocked after rollback")
+	}
+}
+
+func TestControllerStateRejectedPatchDoesNotLeakIntoRawConfig(t *testing.T) {
+	cs, path, original := newRawConfigTestState(t)
+	cfg, sp := cs.cfg, cs.sp
+
+	// The reload of the last accepted edit is still due when the next PUT arrives.
+	cs.markConfigMutationPending("accepted")
+	err := cs.mutateAndPoke(func() error {
+		patch := config.AgentPatch{Dir: "alpha", Name: "rigbot", Suspended: boolPtr(true)}
+		if err := cs.editor.SetAgentPatch(patch); err != nil {
+			return err
+		}
+		// Run the matching reload at its first opportunity, either here
+		// with the unvalidated patch on disk or after rollback below.
+		if cs.publishMu.TryLock() {
+			cs.publishMu.Unlock()
+			cs.updateFromRuntime(cfg, sp, "accepted")
+		}
+		return nil
+	})
+	if !errors.Is(err, config.ErrPatchTargetNotFound) {
+		t.Fatalf("patch error = %v, want missing target", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != original {
+		t.Fatalf("city.toml after rollback = %q, err = %v", got, err)
+	}
+	if cs.configMutationPending.Load() {
+		cs.updateFromRuntime(cfg, sp, "accepted")
+	}
+	if cs.configMutationPending.Load() {
+		t.Fatal("reload of the accepted revision did not publish")
+	}
+	raw := cs.RawConfig()
+	if raw == nil {
+		t.Fatal("missing raw config after rollback")
+	}
+	if len(raw.Patches.Agents) != 0 {
+		t.Fatalf("rejected PUT still visible in raw config after rollback: %s", raw.Patches.Agents[0].TargetQualifiedName())
 	}
 }
 
@@ -4602,7 +4735,7 @@ func TestControllerStateSuspendRestoresSymlinkedAgentTomlTargetWhenRefreshFails(
 // the in-process path, without spawning a gc subprocess.
 func TestApplyBeadEventToStoresTriggersConvoyAutoclose(t *testing.T) {
 	prev := beadCloseAutocloseDispatch
-	beadCloseAutocloseDispatch = func(fn func()) { fn() } // synchronous in tests
+	beadCloseAutocloseDispatch = func(_ string, fn func()) { fn() } // synchronous in tests
 	t.Cleanup(func() { beadCloseAutocloseDispatch = prev })
 
 	backing := beads.NewMemStore()
@@ -4678,7 +4811,7 @@ func TestApplyBeadEventToStoresTriggersConvoyAutoclose(t *testing.T) {
 // still does its job on a migrated city.
 func TestBeadEventStoresResolveRelocatedClassPrefixes(t *testing.T) {
 	prev := beadCloseAutocloseDispatch
-	beadCloseAutocloseDispatch = func(fn func()) { fn() } // synchronous in tests
+	beadCloseAutocloseDispatch = func(_ string, fn func()) { fn() } // synchronous in tests
 	t.Cleanup(func() { beadCloseAutocloseDispatch = prev })
 
 	// Distinct prefixes are the point: they make the owning store resolvable by
@@ -4817,5 +4950,78 @@ func TestControllerStateUpdateRigPathDetachesProviderOwnershipBeforeConfigWrite(
 	}
 	if key, _, owned, err := providerScopeOwnershipRecord(cs2.cityPath, cfg2.Rigs[0].Path); err != nil || !owned || key != "rig:rig1" {
 		t.Fatalf("ownership after prefix-only update = (%q, %t, %v), want attached rig label", key, owned, err)
+	}
+}
+
+// Regression for ga-opn27h (read-after-write half): a runtime reload that
+// publishes the previous mutation's config while a newer API mutation is
+// swapping in its own snapshot must not overwrite it. Before the fix the
+// reload's candidate still matched the previous pending revision (the new one
+// is marked only after the swap), so it was accepted and published over the
+// mutation, whose own read-after-write then failed until the next reload.
+func TestControllerStateMutationNotOverwrittenByConcurrentRuntimePublish(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+
+	cityDir := t.TempDir()
+	cityToml := "[workspace]\nname = \"city1\"\n\n[beads]\nprovider = \"file\"\n\n[providers.bash]\ncommand = \"bash\"\n\n[[agent]]\nname = \"worker\"\nprovider = \"bash\"\n"
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	cs := newControllerState(context.Background(), &config.City{Workspace: config.Workspace{Name: "city1"}}, runtime.NewFake(), events.NewFake(), "city1", cityDir)
+
+	// Each iteration's reload candidate is the config of the previous
+	// mutation, which the runtime has not published yet (its revision is still
+	// the pending one).
+	if err := cs.ResumeAgent("worker"); err != nil {
+		t.Fatalf("seed mutation: %v", err)
+	}
+
+	// The city-store reopen runs inside the mutation's snapshot swap. Use it
+	// to start the reload's publish at that moment; the test waits for the
+	// publish to finish before reading back.
+	prevOpen := newControllerStateOpenCityStore
+	t.Cleanup(func() { newControllerStateOpenCityStore = prevOpen })
+	for i := 0; i < 20; i++ {
+		want := i%2 == 0
+		staleCfg, staleRev, err := cs.loadCurrentConfigSnapshot()
+		if err != nil {
+			t.Fatalf("mutation %d: load reload candidate: %v", i, err)
+		}
+		published := make(chan struct{})
+		var armed atomic.Bool
+		armed.Store(true)
+		newControllerStateOpenCityStore = func(cityPath string, mode gate.Mode) (beads.StoreOpenResult, error) {
+			if armed.CompareAndSwap(true, false) {
+				started := make(chan struct{})
+				go func() {
+					defer close(published)
+					close(started)
+					cs.updateFromRuntime(staleCfg, runtime.NewFake(), staleRev)
+				}()
+				<-started
+			}
+			return prevOpen(cityPath, mode)
+		}
+		if want {
+			err = cs.SuspendAgent("worker")
+		} else {
+			err = cs.ResumeAgent("worker")
+		}
+		if err != nil {
+			t.Fatalf("mutation %d: %v", i, err)
+		}
+		if armed.Load() {
+			t.Fatalf("mutation %d did not reopen the city store; the test seam moved", i)
+		}
+		<-published
+		got := false
+		for _, a := range cs.Config().Agents {
+			if a.Name == "worker" {
+				got = a.Suspended
+			}
+		}
+		if got != want {
+			t.Fatalf("mutation %d: read after write saw suspended=%v, want %v (a concurrent runtime publish overwrote the mutation)", i, got, want)
+		}
 	}
 }

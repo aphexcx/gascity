@@ -5,7 +5,7 @@ description: "Check a change before committing and verify the pull request's hea
 
 # Verify a change
 
-Run the fenced commands from the repository root. The [Makefile](../../../Makefile) selects Go 1.26.6 from [go.mod](../../../go.mod) and may download the toolchain. On macOS it discovers ICU and sets the CGO include and linker flags. Raw `go test` and `go build` bypass that setup. Use the Make targets below as the commands of record.
+Run the fenced commands from the repository root. The [Makefile](../../../Makefile) selects Go 1.27.3 from [go.mod](../../../go.mod) and may download the toolchain. On macOS it discovers ICU and sets the CGO include and linker flags. Raw `go test` and `go build` bypass that setup. Use the Make targets below as the commands of record.
 
 ## Before committing
 
@@ -32,6 +32,8 @@ Before either formatting or lint, check the cached linter for the toolchain Make
     END { exit !(toolchain && module) }'
 )
 ```
+
+The pre-commit hook runs these checks on each staged change. A branch with several commits can use light commits (`GC_PRECOMMIT=light`) and then run every hook check once over the committed change with `make check-range`, giving the full sha of the base commit as BASE (31 minutes for a 20-file change on a busy Mac, less with a warm cache). It leaves repairs unstaged and stops. Copy its last line, with the result, commit and tree, into the READY. A light commit alone passes nothing, and a commit made after the run needs a new run.
 
 Check formatting (3 minutes), then lint (9 minutes). Formatting prints the diff. Lint populates analysis caches.
 
@@ -146,20 +148,22 @@ The fenced Make targets above are the commands of record. An agent on a machine 
 | NEVER | `diagrams-excalidraw`, `dashboard-build`, `dashboard-check`, `dashboard-e2e-play`, `dashboard-e2e`, `test-openclaw-bridge` | Download tooling or dependencies, rewrite build outputs or run a browser and server. |
 | NEVER | `update-bundled-gastown-pack`, `sync-bd-corpus` | Fetch and rewrite a pack pin or vendored release corpus. |
 | NEVER | `test-herdr-live`, `test-pack-registry-live` | Drive a live terminal server or contact the registry. |
+| NEVER | `check-embedded-pins` | Looks up the latest published bd and Dolt releases over the network. |
 | NEVER | `test-docker`, `docker-base`, `docker-agent`, `docker-controller`, `test-k8s`, `k8s-secret` | Use a daemon, build or load cluster images, or write cluster credentials. |
 | NEVER | `test-chaos-dolt`, `test-mail-wisp-insert`, `test-mcp-mail` | Induce database failures, write mail through backends or start a mail server. |
 | NEVER | `test-cmd-gc-process`, `test-cmd-gc-process-shard`, `test-cmd-gc-process-parallel`, `test-productmetrics-testhook` | Launch process-backed CLI or telemetry fixtures. |
 | NEVER | `test-worker-core-phase2-real-transport`, `test-worker-core-phase2-all`, `test-worker-inference`, `test-worker-inference-phase3` | Exercise real transports or inference providers. |
-| NEVER | `test-acceptance`, `test-beads-topology-matrix`, `test-bd-cli-contract`, `test-bd-conditional-release-contract`, `test-acceptance-b`, `test-acceptance-c`, `test-acceptance-all` | Launch command, database, lifecycle or inference fixtures. |
+| NEVER | `test-acceptance`, `test-beads-topology-matrix`, `test-bd-cli-contract`, `test-bd-conditional-release-contract`, `test-acceptance-b`, `test-acceptance-split-storage`, `test-acceptance-c`, `test-acceptance-all` | Launch command, database, lifecycle or inference fixtures. |
 | NEVER | `test-tutorial-goldens`, `test-tutorial-regression`, `test-tutorial` | Use tmux, Dolt, bd and authenticated inference. |
 | NEVER | `check-all`, `test-local-full-parallel`, `test-integration`, `test-integration-huma`, `test-integration-shards`, `test-integration-shards-parallel`, `test-integration-shards-cover` | Run integration infrastructure or start a supervisor. |
 | NEVER | `test-integration-packages`, `test-integration-packages-cover`, `test-integration-bdstore`, `test-integration-bdstore-cover` | Run integration packages or store conformance. |
 | NEVER | `test-integration-review-formulas`, `test-integration-review-formulas-cover`, `test-integration-review-formulas-basic`, `test-integration-review-formulas-basic-cover`, `test-integration-review-formulas-retries`, `test-integration-review-formulas-retries-cover`, `test-integration-review-formulas-recovery`, `test-integration-review-formulas-recovery-cover` | Drive process-backed workflow fixtures. |
 | NEVER | `test-integration-rest`, `test-integration-rest-cover`, `test-integration-rest-smoke`, `test-integration-rest-smoke-cover`, `test-integration-rest-full`, `test-integration-rest-full-cover` | Run remaining process-backed integration shards. |
 | Harmless | `check`, `test`, `test-mac`, `test-fsys-darwin-compile` | Duplicate unit gates or cross-compile a fixture. The serial suite exceeded its package deadline in measurement. |
+| Harmless | `check-range` | Runs every pre-commit check over a committed range. May leave formatting and generated files changed, unstaged. |
 | Harmless | `lint-full`, `lint-new`, `lint-changed`, `lint-affected`, `fmt-check-changed` | Alternate scopes of the formatting and lint checks, with the same linter prerequisite. |
 | Harmless | `check-release-dist-ignore`, `check-routed-test-rows`, `check-split-topology-rows`, `check-inventories`, `check-residency-boundary` | Check repository inventories and boundaries. |
-| Harmless | `test-ci-policy`, `check-gomod-replace`, `check-native-dependency-surface`, `check-eventexport-isolation`, `check-core-boundary`, `test-native-doltlite-beads` | Additional CI policy, dependency and native-store checks. |
+| Harmless | `test-ci-policy`, `check-gomod-replace`, `check-native-dependency-surface`, `check-eventexport-isolation`, `check-core-boundary`, `check-private-values`, `test-native-doltlite-beads` | Additional CI policy, dependency, native-store and private-value checks. |
 | Harmless | `check-bd`, `check-docker`, `check-dolt`, `check-version-tag`, `print-cgo-env`, `check-icu`, `help` | Inspect local tool availability, environment or metadata. |
 | Harmless | `complexity`, `complexity-diff`, `complexity-check` | Inspect complexity. |
 | Harmless | `test-worker-core`, `test-worker-core-phase2` | Run deterministic transcript and continuation tests. |
@@ -173,6 +177,6 @@ Never run these scripts as verification. Paths are relative to the repository ro
 
 - Container and session management uses `contrib/session-scripts/gc-controller-k8s`, `contrib/session-scripts/gc-session-k8s`, `scripts/gc-session-docker`, `contrib/session-scripts/gc-session-screen`, `contrib/beads-scripts/gc-beads-k8s` and `contrib/events-scripts/gc-events-k8s`.
 - Messaging and city demos use `contrib/mail-scripts/gc-mail-mcp-agent-mail`, `contrib/openclaw-bridge/bridge.mjs`, `contrib/openclaw-bridge/telegram-bridge.mjs`, `contrib/openclaw-bridge/demo.sh`, `contrib/openclaw-bridge/demo-telegram.sh`, `contrib/mayor-chat/chat.mjs` and `contrib/demo/demo-01.sh`.
-- The [core pack](../../../internal/bootstrap/packs/core/assets/scripts) can update the ledger, signal sessions and send mail through `internal/bootstrap/packs/core/assets/scripts/cascade-nudge-on-blocker-close.sh`, `internal/bootstrap/packs/core/assets/scripts/nudge-on-route.sh`, `internal/bootstrap/packs/core/assets/scripts/notify-on-human-gate-creation.sh`, `internal/bootstrap/packs/core/assets/scripts/renudge-stale-human-gates.sh`, `internal/bootstrap/packs/core/assets/scripts/escalate.sh`, `internal/bootstrap/packs/core/assets/scripts/gate-sweep.sh`, `internal/bootstrap/packs/core/assets/scripts/orphan-sweep.sh`, `internal/bootstrap/packs/core/assets/scripts/reaper.sh`.
+- The [core pack](../../../internal/bootstrap/packs/core/assets/scripts) can update the ledger, signal sessions and send mail through `internal/bootstrap/packs/core/assets/scripts/cascade-nudge-on-blocker-close.sh`, `internal/bootstrap/packs/core/assets/scripts/nudge-on-route.sh`, `internal/bootstrap/packs/core/assets/scripts/notify-on-human-gate-creation.sh`, `internal/bootstrap/packs/core/assets/scripts/renudge-stale-human-gates.sh`, `internal/bootstrap/packs/core/assets/scripts/report-unanswered-dialog.sh`, `internal/bootstrap/packs/core/assets/scripts/escalate.sh`, `internal/bootstrap/packs/core/assets/scripts/gate-sweep.sh`, `internal/bootstrap/packs/core/assets/scripts/orphan-sweep.sh`, `internal/bootstrap/packs/core/assets/scripts/reaper.sh`.
 - The [bd pack's Dolt commands](../../../examples/bd/dolt/commands), `examples/bd/assets/scripts/gc-beads-bd.sh`, `contrib/beads-scripts/gc-beads-br`, `scripts/coordstore-soak/setup-isolated-dolt.sh` and `scripts/coordstore-soak/launch-dolt-baseline.sh` manage ledgers and database processes.
 - `scripts/smoke-macos.sh`, `scripts/test-docker-session` and `scripts/worker_conformance_grid.py` initialize a sandbox city or exercise provider infrastructure. `scripts/docs-autofix-push.sh` and `scripts/bump-version.sh` can push branches or tags.

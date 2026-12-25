@@ -17,7 +17,20 @@ set -euo pipefail
 # mvdan.cc/editorconfig. Measured 737 before and 741 after, no removals;
 # upstream base 26172ff4bd29 remains 737. Retain the parser and cap the
 # justified fork graph exactly, without changing the measured surface.
-max_modules="${GC_NATIVE_DEP_MAX_MODULES:-741}"
+# Fork re-baseline 2026-12-16 for beads 1.4 (the fork's merge of v1.4.0,
+# 1d8f5523): measured 741 before and 766 after, 25 additions and no removals.
+# Thirteen come with the go-openapi/swag v0.28 bump MVS forced: swag's split
+# into twelve submodules (cmdutils, conv, fileutils, jsonutils,
+# jsonutils/fixtures_test, loading, mangling, netutils, pools, stringutils,
+# typeutils, yamlutils) plus go-openapi/testify/enable/yaml/v2; swag was
+# already linked. Two link into gc:
+# dolthub/file-locks (the embedded Dolt engine's lock package) and
+# gowebpki/jcs. The other ten are graph-only (go version -m on the built gc
+# lists none): go-openapi analysis, errors, loads, runtime,
+# runtime/server-middleware, spec, strfmt and validate, and oklog/ulid/v2
+# come with grpc-gateway/v2 v2.30.0, and oapi-codegen/nullable with
+# oapi-codegen/runtime v1.6.0, both raised by MVS.
+max_modules="${GC_NATIVE_DEP_MAX_MODULES:-766}"
 # max_binary_bytes re-baselined 2026-08-29 (ga-iuznq2). The build below now
 # adds -trimpath and CGO_ENABLED=0, which removes cross-host path-embedding
 # and native C-object (dolthub/gozstd, ICU) variance that previously made
@@ -27,6 +40,12 @@ max_modules="${GC_NATIVE_DEP_MAX_MODULES:-741}"
 # grows the binary ~90KB/day, so 180,000,000 gives ~88 days of headroom.
 # Re-baseline with fresh measurement + growth-rate evidence, not an
 # arbitrary bump, when this next fails.
+#
+# Re-baselined 2026-10-05 (lane split151, #7074). Same build command:
+# origin/main bf395c1fe4 measured 179,875,091 bytes and the split-storage
+# clear adds ~156KB (180,031,776). Growth since the 2026-08-29 measurement
+# is 7.78MB over 37 days, ~210KB/day, so 190,000,000 gives ~48 days of
+# headroom from main's measurement.
 # Fork rebaseline 2026-10-31: Linux/amd64 CI measures 180,015,848 bytes.
 # PR #76 (045a366c664f) crosses the old cap: matching Go 1.26.6 cross-builds
 # measure 179,827,358 at its parent and 180,011,984 after (+184,626).
@@ -34,10 +53,19 @@ max_modules="${GC_NATIVE_DEP_MAX_MODULES:-741}"
 # growth was ~210KB/day. This leaves 9,984,152 bytes above the fork's CI
 # measurement (~48 days at that rate), retaining the draft-preserving
 # input fixes and the same size check and build flags.
-max_binary_bytes="${GC_NATIVE_DEP_MAX_BINARY_BYTES:-190000000}"
+# Fork rebaseline 2026-12-25: Linux/amd64 CI measures 189,993,247 bytes at
+# 1c9fe4ad6597 (#317), 6,753 below the old cap, so the next PRs cross it: #337
+# measures 190,000,342 on it (+7,095) and #341 190,018,168 (+24,921). Growth
+# since the 2026-10-31 measurement is 9,977,399 bytes over 55 days, ~181KB/day,
+# the move to beads 1.4 included. 200,000,000 leaves 10,006,753 bytes, ~55 days
+# at that rate, with the same size check and build flags. It is reached about
+# 2027-02-17: whoever meets it first measures again and asks for a new one.
+max_binary_bytes="${GC_NATIVE_DEP_MAX_BINARY_BYTES:-200000000}"
 max_aws_modules="${GC_NATIVE_DEP_MAX_AWS_MODULES:-25}"
 max_azure_modules="${GC_NATIVE_DEP_MAX_AZURE_MODULES:-9}"
-max_dolthub_modules="${GC_NATIVE_DEP_MAX_DOLTHUB_MODULES:-15}"
+# 15 -> 16 with beads 1.4 (2026-12-16): dolthub/file-locks, which the
+# embedded Dolt engine now locks with; dolthub/fslock stays in the graph.
+max_dolthub_modules="${GC_NATIVE_DEP_MAX_DOLTHUB_MODULES:-16}"
 max_google_api_modules="${GC_NATIVE_DEP_MAX_GOOGLE_API_MODULES:-1}"
 
 modules="$(go list -m all)"

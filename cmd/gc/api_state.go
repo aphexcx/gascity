@@ -106,8 +106,17 @@ type controllerState struct {
 	adapterReg             *extmsg.AdapterRegistry
 	maintenanceLoop        *supervisor.StoreMaintenanceLoop // nil when [maintenance.dolt] enabled=false
 	updateMu               sync.Mutex                       // serializes rebuild+swap so stale reloads cannot overtake newer mutations
-	beadEventStartSeq      uint64
-	beadEventStartSeqOK    bool // false when LatestSeq errored at construction; 0+true = genuinely empty log
+	// Queue API writers before taking a rollback snapshot or publishMu.
+	// A pack fetch can take minutes, and an edit waiting behind it must
+	// leave the controller free to publish. Lock order: configWriteMu,
+	// publishMu, editor, updateMu, mu.
+	configWriteMu sync.Mutex
+	// publishMu serializes a reload's revision check and swap with edits
+	// that need validation and rollback. Otherwise a reload of the previous
+	// revision can cache an unvalidated patch from disk.
+	publishMu           sync.Mutex
+	beadEventStartSeq   uint64
+	beadEventStartSeqOK bool // false when LatestSeq errored at construction; 0+true = genuinely empty log
 
 	// completionsDeltaIndex is the tick delta pass's warm completion-fact
 	// idempotency record: loaded from the journal once, then kept current by the
@@ -297,21 +306,7 @@ func wrapWithCachingStore(ctx context.Context, store beads.Store, ep events.Prov
 	if ep != nil {
 		recorder = ep
 	}
-	onChange := func(eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage) {
-		if recorder != nil {
-			recorder.Record(events.Event{
-				Type:             eventType,
-				Actor:            cacheReconcileActor,
-				Subject:          beadID,
-				RunID:            runID,
-				SessionID:        sessionID,
-				StepID:           stepID,
-				DependsOnStepIDs: dependsOnStepIDs,
-				Payload:          payload,
-			})
-		}
-	}
-	cs := beads.NewCachingStore(baseStore, onChange)
+	cs := beads.NewCachingStoreWithContext(ctx, baseStore, cacheChangeRecorder(recorder))
 	// Pre-prime active beads synchronously (~1-2s, indexed queries).
 	// Loads open + in_progress beads — enough for the startup path
 	// (adoption, session snapshot, desired state) so the city can
@@ -485,9 +480,9 @@ func (cs *controllerState) openRigStore(provider, rigName, rigPath, prefix strin
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native rig store env %s: %w", scopeRoot, rerr)
 				}
-				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
+				return openNativeStorageAtLibrarySchema(ctx, cs.cityPath, scopeRoot, freshEnv)
 			}
-			return beads.OpenNativeDoltStoreAt(context.Background(), scopeRoot, env, beads.WithNativeReopen(reopen))
+			return openNativeDoltStoreAtLibrarySchema(context.Background(), cs.cityPath, scopeRoot, env, beads.WithNativeReopen(reopen))
 		},
 	})
 	if err != nil {
@@ -764,10 +759,13 @@ func maintenanceStartupLine(interval time.Duration, active bool) string {
 }
 
 // beadCloseAutocloseDispatch controls how convoy/wisp/molecule autoclose are
-// dispatched after a bead.closed event. Default launches a background goroutine
-// (best-effort, non-blocking). Tests swap to a synchronous call for
-// deterministic assertions.
-var beadCloseAutocloseDispatch = func(fn func()) { go fn() }
+// dispatched after a bead.closed event for beadID. Default queues the pass on
+// beadCloseAutocloseQueue (non-blocking, never dropped, at most
+// beadCloseAutocloseWorkers passes at once). Tests swap to a synchronous call
+// for deterministic assertions.
+var beadCloseAutocloseDispatch = func(beadID string, fn func()) {
+	beadCloseAutocloseQueue.Submit("bead "+beadID, fn)
+}
 
 func (cs *controllerState) applyBeadEventToStores(evt events.Event) {
 	if len(evt.Payload) == 0 {
@@ -854,9 +852,16 @@ func (cs *controllerState) runBeadCloseAutoclose(beadID string, store beads.Stor
 	// co-residence with the closed bead. On a single-store city GraphBeadStore()
 	// returns the same store, so this is identity today.
 	graphStore := cs.GraphBeadStore()
-	beadCloseAutocloseDispatch(func() {
+	beadCloseAutocloseDispatch(beadID, func() {
+		// A close can wait behind other passes while the source reopens and
+		// acquires new attachments. Reuse the wisp pass's live parent read
+		// to validate the event before any of the three passes can act.
+		source, err := beads.HandlesFor(store).Live.Get(beadID)
+		if err != nil || source.Status != "closed" {
+			return
+		}
 		doConvoyAutocloseWith(store, identity, rec, beadID, os.Stderr, os.Stderr)
-		doWispAutocloseWith(store, identity, beadID, os.Stderr, graphStore)
+		autocloseWispAttachments(store, identity, source, os.Stderr, graphStore)
 		doMoleculeAutocloseWith(store, identity, storeRef, rec, beadID, os.Stderr, graphStore)
 	})
 }
@@ -1078,32 +1083,25 @@ func storePointerKey(store beads.Store) (uintptr, bool) {
 	return value.Pointer(), true
 }
 
-func (cs *controllerState) updateFromRuntime(cfg *config.City, sp runtime.Provider, revision string) {
+// updateFromRuntime reports whether the candidate was published.
+func (cs *controllerState) updateFromRuntime(cfg *config.City, sp runtime.Provider, revision string) bool {
+	cs.publishMu.Lock()
+	defer cs.publishMu.Unlock()
 	if cs.configMutationPending.Load() {
 		matchesPending, stale := cs.runtimeUpdateStatusForPendingMutation(revision)
-		if stale {
-			return
-		}
-		if matchesPending {
-			if cs.runtimeUpdateDropsPendingRigs(cfg) {
-				return
-			}
-			if cs.runtimeUpdateCanReuseCurrentStores(cfg) {
-				cs.updateConfigAndProviderOnly(cfg, sp)
-				cs.clearConfigMutationPending()
-				return
-			}
+		if stale || (matchesPending && cs.runtimeUpdateDropsPendingRigs(cfg)) {
+			return false
 		}
 	} else if cs.runtimeUpdateRevisionIsStale(revision) {
-		return
+		return false
 	}
 	if cs.runtimeUpdateCanReuseCurrentStores(cfg) {
 		cs.updateConfigAndProviderOnly(cfg, sp)
-		cs.clearConfigMutationPending()
-		return
+	} else {
+		cs.update(cfg, sp)
 	}
-	cs.update(cfg, sp)
 	cs.clearConfigMutationPending()
+	return true
 }
 
 func (cs *controllerState) updateConfigAndProviderOnly(cfg *config.City, sp runtime.Provider) {
@@ -1213,6 +1211,11 @@ func (cs *controllerState) preflightConditionalWrites() {
 		probe("rig/"+rigName, store)
 	}
 	probe("city", cs.cityBeadStore)
+	// A split city's relocated classes share one binding engine; probe it
+	// once, not once per class it serves.
+	for _, store := range cs.storageRoutes.distinctEngines() {
+		probe("binding/"+cs.storageRoutes.binding, store)
+	}
 }
 
 // rolloutWarnf routes noteRolloutDrift's transition lines to the injected sink
@@ -1652,8 +1655,16 @@ func (cs *controllerState) RawConfig() *config.City {
 	if cached != nil {
 		return cached
 	}
-	// First-read fallback: no snapshot captured yet. Load once and memoize so
-	// the read path still uses the gate's basis rather than nil.
+	// A first read must not cache an unvalidated write. A concurrent
+	// publication may have filled the cache while we waited.
+	cs.publishMu.Lock()
+	defer cs.publishMu.Unlock()
+	cs.mu.RLock()
+	cached = cs.rawCfg
+	cs.mu.RUnlock()
+	if cached != nil {
+		return cached
+	}
 	raw := cs.loadRawSnapshot()
 	if raw == nil {
 		return nil
@@ -1826,13 +1837,12 @@ func (cs *controllerState) DisableOrder(name, rig string) error {
 	})
 }
 
-// SerializeConfigWrite runs fn under the same per-city mutation lock the
-// configedit.Editor uses for agent/rig/provider/formula edits. The HTTP pack
-// import add/remove handlers write pack.toml, packs.lock, and sometimes
-// city.toml outside the Editor callback shape, so routing them through this
-// shared lock keeps concurrent config writers from interleaving and losing an
-// update or desyncing the manifest and lockfile.
+// SerializeConfigWrite serializes pack imports with other API writes. Pack
+// resolution and lock sync can wait on Git, so keep publishMu free throughout
+// the callback. The callback must not start another config write.
 func (cs *controllerState) SerializeConfigWrite(fn func() error) error {
+	cs.configWriteMu.Lock()
+	defer cs.configWriteMu.Unlock()
 	return cs.editor.Do(fn)
 }
 
@@ -1916,8 +1926,8 @@ func (cs *controllerState) FormulaSource(name string) ([]byte, bool, error) {
 // never silent. If a prior source exists but cannot be read, the mutation aborts
 // before any write, since rollback would have no basis to restore it.
 func (cs *controllerState) UpsertFormula(name string, content []byte) error {
-	// The read-prior -> write -> refresh -> rollback sequence is not atomic across
-	// concurrent editor ops (the pre-existing mutateAndPoke rollback race class):
+	// The formula backup and restore sit outside the city config transaction:
+	// concurrent edits to the same formula can still interleave. For example,
 	// a same-name racing upsert could see this rollback's delete-on-no-prior erase
 	// its committed file. Very low risk on a single-operator control plane; a
 	// coarse per-city mutation lock is deferred as out of scope for this change.
@@ -2093,9 +2103,9 @@ func realPathForContainment(target string) (string, error) {
 // rolls back through Provision's own topology snapshot (mutateAndPoke returns
 // the mutate error without touching its config snapshot), while a post-write
 // refresh failure rolls back through mutateAndPoke's config snapshot. The two
-// restore layers never overlap. The whole handshake runs under
-// SerializeConfigWrite so a concurrent config edit cannot interleave with
-// Provision's read-modify-append of city.toml.
+// restore layers never overlap. The whole handshake runs under configWriteMu
+// so a concurrent config edit cannot interleave with Provision's read-modify-
+// append of city.toml.
 func (cs *controllerState) CreateRig(r config.Rig) error {
 	rigPath := strings.TrimSpace(r.Path)
 	if rigPath == "" {
@@ -2461,7 +2471,7 @@ func (cs *controllerState) sweepOrphanRigProvisions(ctx context.Context) error {
 }
 
 // provisionRigLocked runs the config-write half of a rig add under the per-city
-// guard (SerializeConfigWrite → mutateAndPoke). r.Path must already be resolved
+// guard (mutateAndPoke → editor.Do). r.Path must already be
 // absolute. onStep, when non-nil, wires rig.Deps.OnStep so the caller can
 // project provisioning progress onto events; nil onStep produces the exact
 // git-blind behavior CreateRig has always had. It returns the provisioned rig.
@@ -2480,8 +2490,8 @@ func (cs *controllerState) provisionRigLocked(r config.Rig, onStep func(step, de
 	}
 
 	var provisionedRig config.Rig
-	if err := cs.SerializeConfigWrite(func() error {
-		return cs.mutateAndPoke(func() error {
+	if err := cs.mutateAndPoke(func() error {
+		return cs.editor.Do(func() error {
 			var err error
 			provisionedRig, err = cs.provisionRigWrite(r, depOnStep)
 			return err
@@ -2520,7 +2530,7 @@ func rigConfigHasRigNamed(cfg *config.City, name string) bool {
 }
 
 // provisionRigWrite performs the config-mutating half of a git_url rig add. It
-// MUST run inside cs.SerializeConfigWrite → cs.mutateAndPoke (the per-city write
+// MUST run inside cs.mutateAndPoke → cs.editor.Do (the per-city write
 // lock plus refresh/poke): it loads the raw for-edit config, re-asserts the
 // duplicate-name guard authoritatively under the lock, registers the city dolt
 // config for the beads-init path, and runs rig.Provision. A best-effort
@@ -2929,6 +2939,11 @@ func (s *configMutationSnapshot) restore() error {
 }
 
 func (cs *controllerState) mutateAndPoke(mutate func() error) error {
+	cs.configWriteMu.Lock()
+	defer cs.configWriteMu.Unlock()
+	cs.publishMu.Lock()
+	defer cs.publishMu.Unlock()
+
 	var snapshot *configMutationSnapshot
 	if cs.cityPath != "" {
 		var err error

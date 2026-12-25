@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -178,13 +177,13 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	var cleanupMu sync.Mutex
 	var cleanupErr error
 	var cleanupOnce sync.Once
-	startedPGID := 0
 	canceled := false
 	cleanupProcess := func() error {
 		cleanupOnce.Do(func() {
-			cleanupMu.Lock()
-			pgid := startedPGID
-			cleanupMu.Unlock()
+			pgid := 0
+			if cmd.Process != nil {
+				pgid = cmd.Process.Pid
+			}
 			err := cancelShellExecProcessGroup(cmd, pgid)
 			cleanupMu.Lock()
 			cleanupErr = err
@@ -203,17 +202,7 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	}
 	cmd.WaitDelay = shellExecPostCancelWaitDelay
 
-	if err := cmd.Start(); err != nil {
-		return output.Bytes(), err
-	}
-	cleanupMu.Lock()
-	startedPGID = cmd.Process.Pid
-	if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
-		startedPGID = pgid
-	}
-	cleanupMu.Unlock()
-
-	err := cmd.Wait()
+	err := processgroup.RunCommand(ctx, cmd)
 	cleanupMu.Lock()
 	wasCanceled := canceled
 	cleanupMu.Unlock()
@@ -1728,7 +1717,7 @@ func (m *memoryOrderDispatcher) dispatchOne(ctx context.Context, store beads.Sto
 	}
 
 	timeout := effectiveTimeout(a, m.maxTimeout)
-	childCtx, cancel := context.WithTimeout(ctx, timeout)
+	childCtx, cancel := withOrderTimeout(ctx, timeout)
 	defer cancel()
 
 	m.rec.Record(events.Event{
@@ -1941,7 +1930,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 		}
 		if err != nil {
 			redactionEnv := append(os.Environ(), env...)
-			execErrMsg = execenv.RedactText(err.Error(), redactionEnv)
+			execErrMsg = execenv.RedactText(orderRunErrorText(ctx, err), redactionEnv)
 			outcome = orders.RunOutcomeExecFailed
 			logDispatchError(m.stderr, "gc: order exec %s failed: %s", scoped, execErrMsg)
 			if len(output) > 0 {
@@ -2288,7 +2277,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
-			Message: err.Error(),
+			Message: orderRunErrorText(ctx, err),
 		})
 		m.orderFrontDoorFor(store).SetOutcome(trackingID, orders.RunOutcomeWispCanceled) //nolint:errcheck // best-effort
 		return
@@ -2321,7 +2310,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
-			Message: err.Error(),
+			Message: orderRunErrorText(ctx, err),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
 		return
@@ -2411,7 +2400,7 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 			Type:    events.OrderFailed,
 			Actor:   "controller",
 			Subject: scoped,
-			Message: err.Error(),
+			Message: orderRunErrorText(ctx, err),
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
 		return
@@ -3466,15 +3455,23 @@ func closedOrderTrackingCandidates(store beads.Store, now time.Time, policy orde
 	if policy.retainLast < minClosedOrderTrackingRetained {
 		policy.retainLast = minClosedOrderTrackingRetained
 	}
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetention()
+	cutoff := now.Add(-policy.deleteAfterClose)
+	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionDueContext(
+		context.Background(),
+		orders.RetentionReadOptions{
+			Cutoff:     cutoff,
+			RetainLast: policy.retainLast,
+			OnlyOrders: onlyOrders,
+		},
+	)
 	if !warnings.accept(err) {
 		return selection, fmt.Errorf("listing closed order-tracking beads: %w", err)
 	}
 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
-	cutoff := now.Add(-policy.deleteAfterClose)
-	for _, runs := range byOrder {
+	for _, bucket := range sortedRetentionBucketKeys(byOrder) {
+		runs := byOrder[bucket]
 		sort.Slice(runs, func(i, j int) bool {
 			left := orderTrackingClosedReferenceTime(runs[i])
 			right := orderTrackingClosedReferenceTime(runs[j])
@@ -3583,8 +3580,16 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 		sweep.cut = true
 		return sweep, nil
 	}
+	cutoff := now.Add(-policy.deleteAfterClose)
 	listStart := time.Now()
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionContext(ctx)
+	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionDueContext(
+		ctx,
+		orders.RetentionReadOptions{
+			Cutoff:     cutoff,
+			RetainLast: policy.retainLast,
+			OnlyOrders: onlyOrders,
+		},
+	)
 	sweep.list = time.Since(listStart)
 	if ctx.Err() != nil {
 		// A paged list stopped between pages, or a list that answered after the
@@ -3602,11 +3607,11 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
-	cutoff := now.Add(-policy.deleteAfterClose)
 	var retained []string
 	var deleteErr error
 buckets:
-	for _, runs := range byOrder {
+	for _, bucket := range sortedRetentionBucketKeys(byOrder) {
+		runs := byOrder[bucket]
 		if sweep.deleted >= limit {
 			break
 		}
@@ -3687,6 +3692,15 @@ func bucketClosedRetentionRuns(runs []orders.OrderRun, onlyOrders map[string]str
 		byOrder[scopedName] = append(byOrder[scopedName], run)
 	}
 	return byOrder
+}
+
+func sortedRetentionBucketKeys(byOrder map[string][]orders.OrderRun) []string {
+	keys := make([]string, 0, len(byOrder))
+	for k := range byOrder {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func sweepStaleOrderWispSubtrees(store beads.Store, cutoff time.Time, onlyOrders map[string]struct{}) (int, error) {
@@ -4114,6 +4128,42 @@ func effectiveTimeout(a orders.Order, maxTimeout time.Duration) time.Duration {
 		return maxTimeout
 	}
 	return t
+}
+
+// orderTimeoutError is the cause an order run's deadline carries. It names the
+// run's effective timeout, so a run the timeout stopped can say it timed out
+// and after how long. It unwraps to context.DeadlineExceeded, so an errors.Is
+// check for a deadline still matches it.
+type orderTimeoutError struct {
+	timeout time.Duration
+}
+
+func (e orderTimeoutError) Error() string {
+	return fmt.Sprintf("order timeout of %s exceeded", e.timeout)
+}
+
+func (e orderTimeoutError) Unwrap() error {
+	return context.DeadlineExceeded
+}
+
+// withOrderTimeout bounds an order run by its effective timeout, with an
+// orderTimeoutError naming that timeout as the deadline's cause.
+func withOrderTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(ctx, timeout, orderTimeoutError{timeout: timeout})
+}
+
+// orderRunErrorText returns the failure text for err, an error from work an
+// order run did under ctx. When the run's order timeout ended ctx, the timeout
+// leads the text: err alone reads "context deadline exceeded", or "signal:
+// killed" from a runner that reports the kill, and neither says the order timed
+// out. Any other end of ctx, such as a controller shutdown, leaves err's text
+// as it is.
+func orderRunErrorText(ctx context.Context, err error) string {
+	var timeout orderTimeoutError
+	if !errors.As(context.Cause(ctx), &timeout) || errors.Is(err, timeout) {
+		return err.Error()
+	}
+	return timeout.Error() + ": " + err.Error()
 }
 
 // rigExclusiveLayers returns the suffix of rigLayers that is not in

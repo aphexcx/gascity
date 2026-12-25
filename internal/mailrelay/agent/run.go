@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
@@ -103,22 +104,24 @@ func (e eventLog) printf(format string, args ...any) {
 
 // receiver is one run of the agent's loop.
 type receiver struct {
-	s      Settings
-	d      Deps
-	relay  *relayClient
-	city   *cityMail
-	peers  map[string]ed25519.PublicKey
-	ring   *keyRing
-	in     *inbound
-	status *board
-	log    eventLog
+	asideMu sync.Mutex // serializes changes to the set-aside directory and health count
+	s       Settings
+	d       Deps
+	relay   *relayClient
+	city    *cityMail
+	peers   map[string]ed25519.PublicKey
+	ring    *keyRing
+	in      *inbound
+	tells   *teller
+	status  *board
+	log     eventLog
 }
 
 // Run publishes the city's newest key statement and then keeps one read
 // open at the relay, filing each mail through the city's own API before it
-// moves the place, and telling the recipient through gc. With a door it also
-// takes gc's mail sends to peers, from before the statement is published. It
-// returns nil when ctx ends.
+// moves the place, and beside that telling the recipients through gc. With a
+// door it also takes gc's mail sends to peers, from before the statement is
+// published. It returns nil when ctx ends.
 func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	if err := s.checkRun(); err != nil {
 		return err
@@ -168,6 +171,14 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 		s: s, d: d, relay: rc, city: city, peers: peers, ring: ring, in: in,
 		status: newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
 	}
+	r.tells = newTeller(s, d, city, r.status, r.log)
+	if err := r.tells.load(); err != nil {
+		return err
+	}
+	pending, err := r.pendingMail()
+	if err != nil {
+		return err
+	}
 	if s.Socket != "" {
 		stop, healthErr := serveHealth(s.Socket, r.status)
 		if healthErr != nil {
@@ -186,10 +197,24 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 		r.log.printf("place-reset from=%d reason=%s", reset.from, reset.reason)
 	}
 	r.log.printf("start city=%s place=%d keys=%d peers=%d key-id=%s", s.City, in.place, len(ring.private), len(peers), ring.newest.KeyID)
+	retryCtx, stopRetry := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.retryAside(retryCtx, pending)
+	}()
+	r.tells.resume(retryCtx)
+	finish := sync.OnceFunc(func() {
+		stopRetry()
+		<-done
+		r.tells.wait()
+	})
+	defer finish()
 	if err := r.publish(ctx); err != nil {
 		return err
 	}
 	r.loop(ctx)
+	finish()
 	r.log.printf("stop place=%d", r.in.place)
 	return nil
 }
@@ -325,14 +350,14 @@ func (r *receiver) loop(ctx context.Context) {
 			}
 			continue
 		case outcomeError:
-			if out.status == http.StatusBadRequest && r.in.place > 0 {
+			if out.status == http.StatusBadRequest && (r.in.place > 0 || r.in.generation != "") {
 				// The relay refuses a place above the highest number it
 				// handed out, as after it lost its store. Waiting would let
 				// its new counter pass the place and delete mail unread, so
 				// start over: what is filed again is passed as seen or
 				// filed under the same key.
 				from := r.in.place
-				if err := r.in.reset(); err != nil {
+				if err := r.in.reset(out.generation); err != nil {
 					r.log.printf("state-failed error=%q", err.Error())
 				} else {
 					r.log.printf("place-reset from=%d status=%d", from, out.status)
@@ -342,13 +367,22 @@ func (r *receiver) loop(ctx context.Context) {
 				}
 			}
 			fallthrough
-		case outcomeCut:
+		case outcomeCut, outcomeNoGeneration:
 			r.status.degrade("relay: last read " + out.kind)
 			republish = true
 			if r.d.Sleep(ctx, relayWait.step()) != nil {
 				return
 			}
 			continue
+		}
+		for r.in.generation != out.generation {
+			if err := r.in.saveGeneration(out.generation); err != nil {
+				r.log.printf("state-failed error=%q", err.Error())
+				r.status.degrade("state: " + err.Error())
+				if r.d.Sleep(ctx, relayWait.step()) != nil {
+					return
+				}
+			}
 		}
 		relayWait.reset()
 		if !r.readPins() {
@@ -371,7 +405,13 @@ func (r *receiver) loop(ctx context.Context) {
 				break
 			}
 			if !done {
-				if ctx.Err() == nil && r.d.Sleep(ctx, apiWait.step()) != nil {
+				wait := apiWait.step()
+				if h := r.in.hold; h.matches(dl) {
+					if left := h.Since.Add(holdLimit).Sub(r.d.Now()); left > 0 {
+						wait = min(wait, left)
+					}
+				}
+				if ctx.Err() == nil && r.d.Sleep(ctx, wait) != nil {
 					return
 				}
 				handled = false
@@ -388,7 +428,7 @@ func (r *receiver) loop(ctx context.Context) {
 // ask makes one held read from the place and logs one line for it.
 func (r *receiver) ask(ctx context.Context) ([]relay.Delivery, askOutcome) {
 	began := r.d.Now()
-	batch, out := r.relay.read(ctx, r.in.place, r.s.Wait)
+	batch, out := r.relay.read(ctx, r.in.place, r.in.generation, r.s.Wait)
 	ended := r.d.Now()
 	line := fmt.Sprintf("ask began=%s ended=%s ms=%d after=%d outcome=%s",
 		began.UTC().Format(time.RFC3339Nano), ended.UTC().Format(time.RFC3339Nano), ended.Sub(began).Milliseconds(), r.in.place, out.kind)
@@ -418,7 +458,11 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		return r.drop(dl, envelope.Label{}, "malformed", "")
 	}
 	label := env.Label
-	m, reason := r.open(env, now)
+	accepted := now
+	if h := r.in.hold; h.matches(dl) {
+		accepted = h.Since
+	}
+	m, reason := r.open(env, accepted)
 	if reason != "" {
 		return r.drop(dl, label, reason, "")
 	}
@@ -428,24 +472,40 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	key := filingKey(label.From, label.ID)
 	if r.in.hasSeen(key, now) {
 		r.log.printf("skip number=%d id=%q from=%s reason=seen", dl.Number, label.ID, label.From)
+		// Filed by this run, which then failed to save the seen list: the tell
+		// is saved and not begun.
+		r.tells.start(ctx, key)
 		return r.advance(dl.Number)
 	}
-	res := r.city.file(ctx, key, label.From, m)
+	fileCtx := ctx
+	if h := r.in.hold; h.matches(dl) {
+		left := h.Since.Add(holdLimit).Sub(r.d.Now())
+		if left <= 0 {
+			return r.setAside(dl, label)
+		}
+		var cancel context.CancelFunc
+		fileCtx, cancel = context.WithTimeout(ctx, left)
+		defer cancel()
+	}
+	res := r.city.file(fileCtx, key, label.From, m)
 	switch res.kind {
 	case filingFiled:
+		if res.id == "" {
+			res = r.nameFiling(ctx, key, label.From, m, res)
+			if res.id == "" && ctx.Err() != nil {
+				// Stopped while asking: the mail stays at the relay, and the
+				// next run asks again under the same filing key.
+				return false, nil
+			}
+		}
+		if err := r.oweTell(key, dl.Number, label, m, res); err != nil {
+			return false, err
+		}
 		if err := r.in.remember(key, now); err != nil {
 			return false, err
 		}
-		if res.id == "" {
-			res = r.nameFiling(ctx, key, label.From, m, res)
-		}
 		r.log.printf("filed number=%d id=%q from=%s mail=%s", dl.Number, label.ID, label.From, res.id)
-		r.tell(ctx, dl.Number, label, m, res)
-		if ctx.Err() != nil {
-			// Stopped while telling: the place stays, and the copy the relay
-			// hands over next time is passed as seen.
-			return false, nil
-		}
+		r.tells.start(ctx, key)
 		return r.advance(dl.Number)
 	case filingMismatch:
 		r.log.printf("fault kind=mismatch number=%d id=%q from=%s %s", dl.Number, label.ID, label.From, res.detail)
@@ -456,6 +516,17 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		return r.advance(dl.Number)
 	case filingRefused:
 		return r.drop(dl, label, "refused", res.detail)
+	case filingAmbiguous, filingTooLarge:
+		reason := "ambiguous-recipient"
+		if res.kind == filingTooLarge {
+			reason = "store-size"
+		}
+		if err := r.in.startHold(dl, now, reason); err != nil {
+			return false, err
+		}
+	}
+	if h := r.in.hold; h.matches(dl) && ctx.Err() == nil && !r.d.Now().Before(h.Since.Add(holdLimit)) {
+		return r.setAside(dl, label)
 	}
 	r.log.printf("file-failed number=%d id=%q from=%s %s", dl.Number, label.ID, label.From, res.detail)
 	r.status.degrade("city API: mail not filed (" + res.detail + ")")
@@ -481,33 +552,18 @@ func (r *receiver) drop(dl relay.Delivery, label envelope.Label, reason, detail 
 	return r.advance(dl.Number)
 }
 
-func (r *receiver) tell(ctx context.Context, number int64, label envelope.Label, m envelope.Mail, res filingResult) {
+// oweTell saves the tell a filed mail owes its recipient. It comes before the
+// mail is remembered as filed, since a mail handed over again after that is
+// passed over: a crash then costs no wake.
+func (r *receiver) oweTell(key string, number int64, label envelope.Label, m envelope.Mail, res filingResult) error {
+	if !m.Notify {
+		return nil
+	}
 	recipient := res.to
 	if recipient == "" {
 		recipient = m.To
 	}
-	outcome, reason, err := tell(ctx, r.d.GC, notice{recipient: recipient, peer: label.From, mailID: res.id})
-	if err != nil {
-		r.log.printf("tell-failed number=%d id=%q from=%s mail=%s %s", number, label.ID, label.From, res.id, err.Error())
-		detail := "gc could not tell the recipient"
-		if errors.Is(err, errNoMailID) {
-			detail = errNoMailID.Error() + "; the recipient was not told"
-		}
-		r.status.fault(Fault{At: r.d.Now(), Kind: "tell", Number: number, From: label.From, ID: label.ID, Detail: detail})
-		return
-	}
-	switch outcome {
-	case toldDeclined:
-		r.log.printf("declined number=%d mail=%s reason=%q", number, res.id, reason)
-	case toldAsked:
-		line := fmt.Sprintf("told number=%d mail=%s via=wake-policy", number, res.id)
-		if reason != "" {
-			line += fmt.Sprintf(" reason=%q", reason)
-		}
-		r.log.printf("%s", line)
-	default:
-		r.log.printf("told number=%d mail=%s via=%s", number, res.id, outcome)
-	}
+	return r.tells.owe(key, owedTell{Number: number, ID: label.ID, Peer: label.From, Mail: res.id, Recipient: recipient})
 }
 
 // nameFiling asks the city once more, under the same filing key, for the id

@@ -187,6 +187,15 @@ func WorkflowMatchesSource(root beads.Bead, sourceBeadID, sourceStoreRef, rootSt
 	return rootStoreRef == sourceStoreRef
 }
 
+// HasLaunchedWorkflow reports whether source carries the workflow_id marker
+// (beadmeta.SourceWorkflowIDMetadataKey) that every graph launch from a source
+// bead stamps on it. A bead without the marker has no live workflow root whose
+// gc.source_bead_id names it, so a caller reacting to its close can skip
+// ListLiveRoots, which on a bd-backed store reads every live bead.
+func HasLaunchedWorkflow(source beads.Bead) bool {
+	return strings.TrimSpace(source.Metadata[beadmeta.SourceWorkflowIDMetadataKey]) != ""
+}
+
 // ListLiveRoots returns the live (not-closed) workflow roots in store that
 // belong to sourceBeadID, scoped to sourceStoreRef when set. The query
 // indexes on gc.source_bead_id and filters via IsWorkflowRoot so both
@@ -663,8 +672,9 @@ func CloseSpecSidecarsForRoot(store beads.Store, rootID, reason string) (int, er
 
 // CloseSpecSidecarsForClosedRoots closes generated spec sidecars whose owning
 // workflow root is already closed. It repairs residues left by older workflow
-// finalizers and source-bead close hooks.
-func CloseSpecSidecarsForClosedRoots(store beads.Store, reason string) (int, error) {
+// finalizers and source-bead close hooks. No further spec or root is begun once
+// ctx has ended.
+func CloseSpecSidecarsForClosedRoots(ctx context.Context, store beads.Store, reason string) (int, error) {
 	if store == nil {
 		return 0, fmt.Errorf("bead store unavailable")
 	}
@@ -674,6 +684,9 @@ func CloseSpecSidecarsForClosedRoots(store beads.Store, reason string) (int, err
 	}
 	rootIDs := make(map[string]struct{})
 	for _, spec := range specs {
+		if ctx.Err() != nil {
+			return 0, nil
+		}
 		rootID := strings.TrimSpace(spec.Metadata[beadmeta.RootBeadIDMetadataKey])
 		if rootID == "" {
 			continue
@@ -700,6 +713,9 @@ func CloseSpecSidecarsForClosedRoots(store beads.Store, reason string) (int, err
 
 	closed := 0
 	for _, rootID := range orderedRoots {
+		if ctx.Err() != nil {
+			break
+		}
 		n, err := CloseSpecSidecarsForRoot(store, rootID, reason)
 		if err != nil {
 			return closed, err

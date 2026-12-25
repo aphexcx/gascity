@@ -50,6 +50,24 @@ func StartCommandInNewGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
+// StartDetached starts cmd for a child that keeps running after the caller
+// returns, and waits for it on a background goroutine so the child is reaped
+// when it exits instead of staying a zombie for as long as this process lives.
+//
+// Use it in place of cmd.Start followed by cmd.Process.Release. On Unix,
+// Release frees nothing in the kernel: a child that exits while its parent
+// keeps running holds its process-table slot until the parent waits on it,
+// and in a long-running process such as the supervisor that wait never comes.
+// In a short-lived command the goroutine ends with the process and the child
+// passes to init, as before.
+//
+// The caller may read cmd.Process.Pid and call cmd.Process.Kill; the
+// goroutine reaps a killed child too. The caller must not call cmd.Wait
+// itself. The child's exit status is discarded, as Release discarded it.
+func StartDetached(cmd *exec.Cmd) error {
+	return startDetachedImpl(cmd)
+}
+
 // Terminate sends SIGTERM to pgid, waits for exit, then escalates to SIGKILL.
 func Terminate(pgid int, timeout time.Duration, opts Options) error {
 	if pgid <= 1 || pgid == opts.currentGroupID() {

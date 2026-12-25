@@ -437,3 +437,185 @@ func goEnvValue(t *testing.T, key string) string {
 	}
 	return strings.TrimSpace(string(out))
 }
+
+// The log of a run that the package limit ended: Go 1.27's own events.
+func cutOffEvents(extra ...string) string {
+	events := []string{
+		`{"Action":"start","Package":"example.com/slow"}`,
+		`{"Action":"run","Package":"example.com/slow","Test":"TestQuick"}`,
+		`{"Action":"pass","Package":"example.com/slow","Test":"TestQuick","Elapsed":0}`,
+		`{"Action":"run","Package":"example.com/slow","Test":"TestQuick/sub"}`,
+		`{"Action":"pass","Package":"example.com/slow","Test":"TestQuick/sub","Elapsed":0}`,
+		`{"Action":"run","Package":"example.com/slow","Test":"TestHang"}`,
+		`{"Action":"output","Package":"example.com/slow","Test":"TestHang","Output":"a partial linepanic: test timed out after 15m0s\n"}`,
+		`{"Action":"output","Package":"example.com/slow","Test":"TestHang","Output":"\trunning tests:\n"}`,
+		`{"Action":"pass","Package":"example.com/fine","Test":"TestFine","Elapsed":0}`,
+		`{"Action":"output","Package":"example.com/slow","Test":"TestHang","Output":"\t\tTestHang (14m2s)\n"}`,
+		`{"Action":"output","Package":"example.com/slow","Test":"TestHang","Output":"\t\tTestHang/sub (3s)\n"}`,
+		`{"Action":"output","Package":"example.com/slow","Test":"TestHang","Output":"\n"}`,
+		`{"Action":"output","Package":"example.com/slow","Test":"TestHang","Output":"goroutine 1 [running]:\n"}`,
+		`{"Action":"output","Package":"example.com/slow","Test":"TestHang","Output":"testing.(*M).startAlarm.func1()\n"}`,
+		`{"Action":"output","Package":"example.com/slow","Output":"FAIL\texample.com/slow\t900.1s\n","OutputType":"frame"}`,
+		`{"Action":"fail","Package":"example.com/slow","Elapsed":900.1}`,
+		`{"Action":"pass","Package":"example.com/fine","Elapsed":1}`,
+	}
+	return strings.Join(append(events, extra...), "\n") + "\n"
+}
+
+// lastObservableLines returns what follows the printed output tail.
+func lastObservableLines(t *testing.T, out []byte) string {
+	t.Helper()
+	const tail = "output lines\n"
+	index := strings.LastIndex(string(out), tail)
+	if index < 0 {
+		t.Fatalf("no output tail in:\n%s", out)
+	}
+	lines := string(out)[index+len(tail):]
+	index = strings.Index(lines, "observable go test:")
+	if index < 0 {
+		t.Fatalf("no closing summary in:\n%s", lines)
+	}
+	return lines[index:]
+}
+
+func TestGoTestObservableReportsATimeLimitAsCutOff(t *testing.T) {
+	t.Parallel()
+	status, out := runObservableCommand(t, t.TempDir(), "", cutOffEvents(), 1)
+	if status != 1 {
+		t.Fatalf("product status = %d, want 1:\n%s", status, out)
+	}
+	last := lastObservableLines(t, out)
+	for _, want := range []string{
+		"cut off by the 15m0s limit", "no test failed", "example.com/slow", "TestHang (14m2s)", "TestHang/sub (3s)",
+		"2 tests had passed", "load",
+	} {
+		if !strings.Contains(last, want) {
+			t.Errorf("closing lines do not contain %q:\n%s", want, last)
+		}
+	}
+	if strings.Contains(last, "example.com/fine") {
+		t.Errorf("closing lines name a package that finished:\n%s", last)
+	}
+	assertContains(t, string(out), "CUT OFF status=1")
+}
+
+// The go command kills a binary that outlives its own limit, and writes this
+// line under the test that ran, or under none when setup or teardown hung.
+func TestGoTestObservableReportsAKilledBinaryAsCutOff(t *testing.T) {
+	t.Parallel()
+	for running, test := range map[string]string{"TestHang": `"Test":"TestHang",`, "no test": ""} {
+		t.Run(running, func(t *testing.T) {
+			t.Parallel()
+			events := `{"Action":"output","Package":"example.com/slow",` + test + `"Output":"*** Test killed with quit: ran too long (16m0s).\n"}
+{"Action":"fail","Package":"example.com/slow","Elapsed":960}
+`
+			status, out := runObservableCommand(t, t.TempDir(), "", events, 1)
+			last := lastObservableLines(t, out)
+			if status != 1 || !strings.Contains(last, "cut off by the test time limit") || !strings.Contains(last, "running: "+running) {
+				t.Errorf("status %d, closing lines:\n%s", status, last)
+			}
+		})
+	}
+}
+
+func TestGoTestObservableKeepsTheLimitWhenAKillFollows(t *testing.T) {
+	t.Parallel()
+	kill := `{"Action":"output","Package":"example.com/slow","Test":"TestOther","Output":"*** Test killed with quit: ran too long (16m0s).\n"}`
+	_, out := runObservableCommand(t, t.TempDir(), "", cutOffEvents(kill), 1)
+	last := lastObservableLines(t, out)
+	if !strings.Contains(last, "cut off by the 15m0s limit") || !strings.Contains(last, "running: TestHang (14m2s), TestHang/sub (3s)") {
+		t.Errorf("closing lines:\n%s", last)
+	}
+}
+
+func TestGoTestObservableReportsAFailureBesideATimeLimit(t *testing.T) {
+	t.Parallel()
+	for name, extra := range map[string][]string{
+		"failed test": {`{"Action":"fail","Package":"example.com/fine","Test":"TestBroken","Elapsed":1}`},
+		"running test that had already failed": {
+			`{"Action":"run","Package":"example.com/slow","Test":"TestBroken"}`,
+			`{"Action":"output","Package":"example.com/slow","Test":"TestBroken","Output":"    x_test.go:9: boom\n","OutputType":"error"}`,
+		},
+		"package that failed without a test": {`{"Action":"fail","Package":"example.com/TestBroken","Elapsed":1}`},
+		"package that did not build": {
+			`{"Action":"build-fail","ImportPath":"example.com/TestBroken"}`,
+			`{"Action":"fail","Package":"example.com/TestBroken","FailedBuild":"example.com/TestBroken","Elapsed":0}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			status, out := runObservableCommand(t, t.TempDir(), "", cutOffEvents(extra...), 1)
+			if status != 1 {
+				t.Fatalf("product status = %d, want 1:\n%s", status, out)
+			}
+			last := lastObservableLines(t, out)
+			for _, want := range []string{"failed", "TestBroken", "15m0s limit", "example.com/slow"} {
+				if !strings.Contains(last, want) {
+					t.Errorf("closing lines do not contain %q:\n%s", want, last)
+				}
+			}
+			assertContains(t, string(out), "FAIL status=1")
+			for _, banned := range []string{"no test failed", "CUT OFF"} {
+				if strings.Contains(string(out), banned) {
+					t.Errorf("a failure was reported as a cut-off (%q):\n%s", banned, out)
+				}
+			}
+		})
+	}
+}
+
+func TestGoTestObservableOrdinaryFailureIsNotACutOff(t *testing.T) {
+	t.Parallel()
+	// A passing test may print the same words about a program it started.
+	events := `{"Action":"output","Package":"example.com/a","Test":"TestPrints","Output":"panic: test timed out after 1s\n"}
+{"Action":"pass","Package":"example.com/a","Test":"TestPrints","Elapsed":0}
+{"Action":"fail","Package":"example.com/a","Test":"TestBroken","Elapsed":1}
+{"Action":"fail","Package":"example.com/a","Elapsed":1}
+`
+	_, out := runObservableCommand(t, t.TempDir(), "", events, 1)
+	assertContains(t, string(out), "FAIL status=1")
+	if strings.Contains(string(out), "cut off by") || strings.Contains(string(out), "CUT OFF") {
+		t.Errorf("an ordinary failure was reported as a cut-off:\n%s", out)
+	}
+}
+
+// A real binary and a real limit prove the events above are what Go writes.
+func TestTestPkgNamesTheChosenLimit(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	writeTestFile(t, filepath.Join(repo, "go.mod"), "module example.com/limit\n\ngo 1.24\n")
+	writeTestFile(t, filepath.Join(repo, "slow", "slow_test.go"), `package slow
+
+import "testing"
+
+func TestQuick(t *testing.T) {}
+
+func TestHang(t *testing.T) { <-t.Context().Done() }
+`)
+	root := repoRoot(t)
+	if err := os.Symlink(filepath.Join(root, "scripts"), filepath.Join(repo, "scripts")); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		cmd := makeCommand(append([]string{"--no-print-directory", "-f", filepath.Join(root, "Makefile"), "SYS_USR_CGO_FALLBACK=0", "test-pkg", "PKG=./slow"}, args...)...)
+		cmd.Dir = repo
+		cmd.Env = append(filteredMakefileCGOTestEnv(t), "GC_TEST_NO_SLICE=1", "TMPDIR="+t.TempDir())
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("make %v passed:\n%s", args, out)
+		}
+		return string(out)
+	}
+	out := run("TEST_PKG_TIMEOUT=2s")
+	last := lastObservableLines(t, []byte(out))
+	for _, want := range []string{"cut off by the 2s limit", "TEST_PKG_TIMEOUT", "no test failed", "example.com/limit/slow", "TestHang (", "1 test had passed"} {
+		if !strings.Contains(last, want) {
+			t.Errorf("closing lines do not contain %q:\n%s", want, last)
+		}
+	}
+	dry := makeCommand("-n", "-f", filepath.Join(root, "Makefile"), "test-pkg", "PKG=./slow")
+	dry.Dir, dry.Env = repo, filteredMakefileCGOTestEnv(t)
+	if plan, err := dry.CombinedOutput(); err != nil || !strings.Contains(string(plan), "-timeout 15m ") {
+		t.Errorf("the default limit is not 15m: %v\n%s", err, plan)
+	}
+}

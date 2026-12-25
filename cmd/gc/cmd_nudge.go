@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -28,9 +29,11 @@ import (
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/tmux"
 	"github.com/gastownhall/gascity/internal/session"
@@ -94,9 +97,12 @@ const (
 	nudgePollPprofAddrEnv = "GC_NUDGE_POLL_PPROF_ADDR"
 
 	// nudgePollFreeOSInterval throttles debug.FreeOSMemory in the poll loop so
-	// transient per-parse garbage is returned to the OS without paying a full
-	// GC + scavenge on every short idle tick.
-	nudgePollFreeOSInterval = 30 * time.Second
+	// idle pollers do not repeatedly discard and re-fault steady-state pages.
+	nudgePollFreeOSInterval = 10 * time.Minute
+
+	// nudgePollFreeOSMinReleasableBytes is the minimum unreleased idle heap
+	// (HeapIdle - HeapReleased) required before invoking debug.FreeOSMemory.
+	nudgePollFreeOSMinReleasableBytes uint64 = 64 << 20
 )
 
 var errNudgeSessionFenceMismatch = errors.New("queued nudge session fence mismatch")
@@ -125,8 +131,26 @@ var (
 	nudgeWithdrawQueuedWaitNudges            = withdrawQueuedWaitNudges
 	nudgePollDeliverQueued                   = tryDeliverQueuedNudgesByPoller
 	nudgeReleaseEndedReservations            = releaseEndedNudgeReservations
+	nudgePollReadMemStats                    = goruntime.ReadMemStats
+	nudgePollFreeOSMemory                    = debug.FreeOSMemory
 	nudgeWarningWriter             io.Writer = os.Stderr
 )
+
+// maybeFreeNudgePollOSMemory returns excess idle heap pages to the OS at most
+// once per nudgePollFreeOSInterval, and only when unreleased idle heap exceeds
+// nudgePollFreeOSMinReleasableBytes. This prevents periodic madvise/re-fault
+// churn in idle pollers while still releasing transient spikes.
+func maybeFreeNudgePollOSMemory(now time.Time, lastFreeOS *time.Time) {
+	if now.Sub(*lastFreeOS) < nudgePollFreeOSInterval {
+		return
+	}
+	*lastFreeOS = now
+	var ms goruntime.MemStats
+	nudgePollReadMemStats(&ms)
+	if ms.HeapIdle > ms.HeapReleased && ms.HeapIdle-ms.HeapReleased > nudgePollFreeOSMinReleasableBytes {
+		nudgePollFreeOSMemory()
+	}
+}
 
 type nudgeDeliveryMode string
 
@@ -141,6 +165,8 @@ type queuedNudge = nudgequeue.Item
 type nudgeQueueState = nudgequeue.State
 
 type nudgeTarget struct {
+	holdSource        string
+	holdKey           string
 	cityPath          string
 	cityName          string
 	cfg               *config.City
@@ -672,6 +698,9 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	if inject && len(args) == 0 && !hookHasManagedIdentity() {
 		return 0
 	}
+	if inject {
+		defer beginPromptHook()()
+	}
 	// On every prompt, emit a live clock (operator-local + UTC + epoch) and
 	// the agent's active formula step (if any) as UserPromptSubmit hook context.
 	// When a nudge also fires we fold everything into that nudge's single
@@ -684,6 +713,10 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	// wispDelivered records the once-per-step marker; it runs only after the
 	// payload carrying the full step has been written successfully.
 	var wispDelivered func()
+	// step is where both come from. giveBack returns to the queue the claimed
+	// nudges this output has no room for (makeRoom), once it is out.
+	var step promptStepInjection
+	var giveBack func()
 	emittedHookContext := false
 	var injectPrefix string
 	var contextHookInput []byte
@@ -702,10 +735,16 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 			if !emittedHookContext {
 				line := injectPrefix + wispExtra
 				if line != "" {
-					if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", line); err == nil && wispDelivered != nil {
-						wispDelivered()
+					if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", line); err == nil {
+						endHookOutput(stdout)
+						if wispDelivered != nil {
+							wispDelivered()
+						}
 					}
 				}
+			}
+			if giveBack != nil {
+				giveBack()
 			}
 		}()
 	}
@@ -725,7 +764,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 
-	target, err := resolveNudgeTarget(targetID, stderr)
+	target, err := resolveDrainTarget(targetID, inject && len(args) == 0, stderr)
 	if err != nil {
 		if inject {
 			injectPrefix += contextInjectLine(contextHookInput)
@@ -737,16 +776,23 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	if inject {
 		injectPrefix += contextInjectLineForAdvisory(contextHookInput, target.cfg.AgentDefaults.ContextAdvisory, target.agent.ContextAdvisory)
 		// Full step on first sight (or a step change), a one-line pointer on
-		// every prompt after that — see wisp_step_inject_once.go.
-		wispExtra, wispDelivered = wispStepInjectionForPrompt(
-			target.cityPath,
-			firstNonEmpty(target.sessionID, targetID),
-			wispStepConversationKey(target.continuationEpoch, conversationID),
+		// every prompt after that — see wisp_step_inject_once.go and inject_shown_step.go.
+		step = prepareStepInjectionForPrompt(
+			target, targetID, hookFormat,
+			contextHookInput, conversationID,
 		)
+		wispExtra, wispDelivered = step.text, step.delivered
 	}
 
 	now := time.Now()
-	items, err := claimDueQueuedNudgesForTarget(target.cityPath, target, now)
+	// The drain hands text over without reading the pane, so it leaves a
+	// nudge that a tmux delivery was already attempted for, and the nudges
+	// waiting behind it, to the poller (claimFreshQueuedNudgesForTarget).
+	claim := claimFreshQueuedNudgesForTarget
+	if inject {
+		claim = claimHookNudgesForTarget
+	}
+	items, err := claim(target.cityPath, target, now)
 	if err != nil {
 		if inject {
 			return 0
@@ -780,6 +826,9 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		_ = recordQueuedNudgeFailureWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now())
 	}
 	candidates := items
+	if inject {
+		deliveryMailProvider = readNudgeMailAhead(deliveryMailProvider, candidates)
+	}
 	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
 	if err != nil {
 		// Release the claims so the next drain or poller pass retries
@@ -793,7 +842,14 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 	if len(blocked) > 0 {
-		if err := terminalizeBlockedQueuedNudges(target.cityPath, blocked); err != nil {
+		if inject {
+			err = withdrawBlockedQueuedNudges(blocked, func(items []queuedNudge, reason string) error {
+				return settleHookNudges(target.cityPath, deliveryStore, items, "failed", reason, "delivery-withdrawn")
+			})
+		} else {
+			err = terminalizeBlockedQueuedNudges(target.cityPath, blocked)
+		}
+		if err != nil {
 			// A surviving subset may share an earlier paste with the canceled
 			// items. Do not deliver it until withdrawal revokes that paste.
 			relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates))
@@ -802,6 +858,16 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 				return 0
 			}
 			return 1
+		}
+	}
+	if step.limited && len(items) > 0 {
+		var held []queuedNudge
+		items, held = step.makeRoom(injectPrefix, items)
+		wispExtra, wispDelivered = step.text, step.delivered
+		giveBack = func() {
+			if err := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(held)); err != nil {
+				fmt.Fprintf(stderr, "gc nudge drain: giving back nudges that did not fit: %v\n", err) //nolint:errcheck
+			}
 		}
 	}
 	if len(items) == 0 {
@@ -824,6 +890,9 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		// combined context is written.
 		emittedHookContext = true
 		writeErr = writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", injectPrefix+out+wispExtra)
+		if writeErr == nil {
+			endHookOutput(stdout)
+		}
 		if writeErr == nil && wispDelivered != nil {
 			wispDelivered()
 		}
@@ -839,19 +908,44 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 	if inject {
-		if err := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "accepted_for_injection", "", "hook-transport-accepted"); err != nil {
+		if err := settleHookNudges(target.cityPath, deliveryStore, items, "accepted_for_injection", "", "hook-transport-accepted", target.sessionID); err != nil {
 			fmt.Fprintf(stderr, "gc nudge drain: recording injection ack: %v\n", err) //nolint:errcheck
 			return 0
 		}
 		stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
 		return 0
 	}
-	if err := ackQueuedNudges(target.cityPath, queuedNudgeIDs(items)); err != nil {
+	if err := ackQueuedNudges(target.cityPath, queuedNudgeIDs(items), target.sessionID); err != nil {
 		fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck
 		return 1
 	}
 	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
 	return 0
+}
+
+// resolveDrainTarget resolves the session a drain delivers to. A hook drains
+// for the session it runs in, which it knows by id; anything else names one.
+func resolveDrainTarget(identifier string, own bool, stderr io.Writer) (nudgeTarget, error) {
+	if !own {
+		return resolveNudgeTarget(identifier, stderr)
+	}
+	cityPath, err := resolveCity()
+	if err != nil {
+		return nudgeTarget{}, err
+	}
+	// Before the session's record, so that both use one read of the config.
+	cfg, err := loadCityConfig(cityPath, stderr)
+	if err != nil {
+		return nudgeTarget{}, err
+	}
+	seat, ok, err := readLiveOwnSeat(cityPath)
+	if err != nil {
+		return nudgeTarget{}, err
+	}
+	if !ok {
+		return resolveNudgeTarget(identifier, stderr)
+	}
+	return resolveNudgeTargetFromSessionInfo(cityPath, cfg, seat.info), nil
 }
 
 func queuedNudgeOptionsFromTarget(target nudgeTarget) queuedNudgeOptions {
@@ -975,51 +1069,113 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 		return 1
 	}
-	store, err := openNudgeBeadStoreErr(target.cityPath)
-	if err != nil || store.Store == nil {
+	observeSP := newControllerRuntimeLivenessProvider(target.cityPath, sp)
+	stores, err := openNudgePollStores(target.cityPath, target.cfg)
+	if err != nil || stores.nudges.Store == nil {
 		fmt.Fprintf(stderr, "gc nudge poll: opening the nudge store for %q: %v\n", target.agentKey(), err) //nolint:errcheck
 		return 1
 	}
-	// Session-class store for the observe read (nudgeObserveTarget); the raw
-	// nudges store keeps flowing to the queue-delivery path. Identity today.
-	sessStore := cliSessionStore(store.Store, target.cfg, target.cityPath)
+	// This process writes through the stores it opened here for the life of
+	// its session, and the controller's stand-down cannot fence them (the latch
+	// is per process), so it runs the same checks itself (WI-5).
+	standDown := newNudgePollStandDownGuard(target.cityPath, stores, stderr)
+	clk := nudgePollClock
+	if clk == nil {
+		clk = clock.Real{}
+	}
+	storeTimer := newNudgePollStoreTimer(clk)
+	backoff := newNudgePollBackoff(interval, nudgePollMaxBackoff, nudgePollSlowStoreThreshold)
+	statePath := nudgequeue.StatePath(target.cityPath)
+	wakeCh, stopQueueWatch := startNudgeQueueWatcher(target.cityPath)
+	defer stopQueueWatch()
+
+	queue := nudgePollQueue{target: target, stderr: stderr}
 	var missingSince time.Time
-	var lastFreeOS time.Time
+	lastFreeOS := clk.Now()
+	lastObserveAt := clk.Now()
 	var idleTicksSinceObserve int
 	for {
-		// Each tick that observes a changed beads.json re-parses the whole-file
-		// store, leaving several hundred MB of transient garbage. The soft
-		// memory limit caps live arena, but proactively returning freed pages to
-		// the OS on a throttled cadence keeps steady-state RSS near the live
-		// working set rather than the GC's high-water mark.
-		if now := time.Now(); now.Sub(lastFreeOS) >= nudgePollFreeOSInterval {
-			debug.FreeOSMemory()
-			lastFreeOS = now
-		}
+		// Return excess idle heap pages to the OS on a coarse cadence and only
+		// when unreleased idle heap exceeds nudgePollFreeOSMinReleasableBytes,
+		// avoiding minor page-fault churn right before reading queue state.
+		maybeFreeNudgePollOSMemory(clk.Now(), &lastFreeOS)
+
+		// Drain any prior wake signal and capture the queue file signature
+		// before inspecting the queue so a write racing with this check leaves
+		// a fresh signal and/or stat delta instead of being missed across the
+		// next sleep.
+		drainNudgeWake(wakeCh)
+		stateSig := nudgeQueueFileSignature(statePath)
 
 		// Cheap gate, read before paying for the expensive observe/deliver
-		// pair: this target's queue state alone (no tmux/session probe) tells
-		// us whether there is anything to deliver this tick. When nothing is
-		// due, most ticks skip nudgeObserveTarget entirely -- but never for
-		// more than nudgePollIdleObserveEvery consecutive ticks, so a poller
-		// whose session died while its queue sat empty still notices and
-		// exits instead of being immortalized (ga-8x82f4).
-		hasDue := nudgePollTargetHasDueWork(target, time.Now())
+		// pair: this target's queue state alone (no tmux/session probe, no
+		// store read) tells us whether there is anything to deliver this tick.
+		// When nothing is due, most ticks skip observation entirely -- but
+		// never for longer than nudgePollIdleObserveEvery configured intervals
+		// of wall-clock time (or one backed-off interval), whatever queue
+		// notifications arrive, so a poller whose session died while its queue
+		// sat empty still notices and exits instead of being immortalized
+		// (ga-8x82f4).
+		now := clk.Now()
+		if now.Before(lastObserveAt) {
+			lastObserveAt = now
+		}
+		hasDue, nextDueAt := queue.status(now)
 		observeThisTick := hasDue
+		idleCadence := nudgePollIdleObserveCadence(interval, backoff.Current())
 		if !observeThisTick {
-			idleTicksSinceObserve++
-			if idleTicksSinceObserve >= nudgePollIdleObserveEvery {
+			if now.Sub(lastObserveAt) >= idleCadence ||
+				idleTicksSinceObserve >= nudgePollIdleObserveEvery ||
+				(backoff.BackedOff() && idleTicksSinceObserve >= 1) {
 				observeThisTick = true
 			}
 		}
 		if !observeThisTick {
-			time.Sleep(interval)
+			sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, now)
+			if livenessRemaining := lastObserveAt.Add(idleCadence).Sub(now); livenessRemaining < sleepDur {
+				sleepDur = livenessRemaining
+			}
+			if sleepDur > 0 {
+				woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+				if !woke && sleepDur >= backoff.Current() {
+					idleTicksSinceObserve++
+				}
+			}
 			continue
 		}
 		idleTicksSinceObserve = 0
 
-		obs, err := nudgeObserveTarget(target, sessStore, sp)
+		// A due-work tick reads the bead store, and on a stopped city that read
+		// restarts the bd and Dolt servers `gc stop` just retired (#6857). The
+		// check reads no store, so an idle tick stays free of store calls.
+		if nudgePollCityStopped(target, observeSP) {
+			fmt.Fprintf(stderr, "gc nudge poll: city controller and session %q are not running; exiting and leaving queued nudges for the next start\n", target.sessionName) //nolint:errcheck
+			return 0
+		}
+		// Idle ticks observe liveness from the runtime alone (nil store) so an
+		// idle poller issues zero store calls. Due-work ticks read the session
+		// store once and reuse that observation in delivery.
+		var observeStore, timedStore, timedSessStore beads.Store
+		if hasDue {
+			// Only a tick with a nudge due writes, so an idle tick checks
+			// nothing. The check runs before the observe read, so a store the
+			// library fenced on its own is reopened before anything reads it.
+			standDown.tick()
+			// The stand-down check may have reopened the stores, so the timed
+			// views are taken from the stores as they stand on this tick. The
+			// session-class store serves the observe read; the raw nudges
+			// store keeps flowing to the queue-delivery path.
+			timedStore = wrapTimedBeadStore(stores.nudges.Store, storeTimer)
+			timedSessStore = wrapTimedBeadStore(stores.sessions, storeTimer)
+			observeStore = timedSessStore
+		}
+		storeTimer.BeginTick()
+		obs, err := nudgeObserveTarget(target, observeStore, observeSP)
+		lastObserveAt = clk.Now()
 		if err != nil {
+			if saw, maxDur := storeTimer.EndTick(); saw {
+				backoff.RecordDuration(maxDur)
+			}
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 			// Transient observation failures (store hiccup, runtime probe
 			// race) must not kill the poller while queued work is pending:
@@ -1027,39 +1183,70 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			// exiting here strands the queue until something re-launches a
 			// poller. Reuse the missing-session grace window; persistent
 			// failures still exit once it elapses or the queue drains.
-			now := time.Now()
+			now := lastObserveAt
 			if shouldKeepNudgePollerAlive(target, missingSince, now) {
 				if missingSince.IsZero() {
 					missingSince = now
 				}
-				time.Sleep(interval)
+				if hasDue {
+					nudgePollWaitFunc(interval, nil, 0, "", nudgeQueueFileSig{})
+				} else if sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, now); sleepDur > 0 {
+					woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+					if !woke && sleepDur >= backoff.Current() {
+						idleTicksSinceObserve++
+					}
+				}
 				continue
 			}
 			return 1
 		}
 		if !obs.Running {
-			now := time.Now()
+			if saw, maxDur := storeTimer.EndTick(); saw {
+				backoff.RecordDuration(maxDur)
+			}
+			now := lastObserveAt
 			if shouldKeepNudgePollerAlive(target, missingSince, now) {
 				if missingSince.IsZero() {
 					missingSince = now
 				}
-				time.Sleep(interval)
+				if hasDue {
+					nudgePollWaitFunc(interval, nil, 0, "", nudgeQueueFileSig{})
+				} else if sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, now); sleepDur > 0 {
+					woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+					if !woke && sleepDur >= backoff.Current() {
+						idleTicksSinceObserve++
+					}
+				}
 				continue
 			}
 			return 0
 		}
 		missingSince = time.Time{}
 		if !hasDue {
-			// Observed only to satisfy the idle-cadence liveness check above;
-			// the cheap gate already established there is nothing to deliver.
-			time.Sleep(interval)
+			if saw, maxDur := storeTimer.EndTick(); saw {
+				backoff.RecordDuration(maxDur)
+			}
+			// Observed from the runtime only to satisfy the idle-cadence
+			// liveness check above; the cheap gate already established there is
+			// nothing to deliver. Re-evaluate any future deadline against the
+			// post-observation clock so observation latency is not added on top.
+			if sleepDur := nudgePollIdleSleepDuration(backoff.Current(), nextDueAt, lastObserveAt); sleepDur > 0 {
+				woke := nudgePollWaitFunc(sleepDur, wakeCh, interval, statePath, stateSig)
+				if !woke && sleepDur >= backoff.Current() {
+					idleTicksSinceObserve++
+				}
+			}
 			continue
 		}
-		delivered, pollErr := nudgePollDeliverQueued(target, store.Store, cliSessionStore(store.Store, target.cfg, target.cityPath), sp, quiescence, obs)
+		delivered, pollErr := nudgePollDeliverQueued(target, timedStore, timedSessStore, sp, quiescence, obs)
+		if saw, maxDur := storeTimer.EndTick(); saw {
+			backoff.RecordDuration(maxDur)
+		}
 		if pollErr != nil {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", pollErr) //nolint:errcheck
 		}
 		if delivered {
+			lastObserveAt = clk.Now()
 			continue
 		}
 		// Mirror dispatchAllQueuedNudges' skip accounting (nudge_dispatcher.go),
@@ -1073,7 +1260,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		// flock every interval. See #5317. Re-checked fresh (not reusing the
 		// pre-observe hasDue above) because the delivery attempt just run can
 		// itself have consumed the only due item.
-		if nudgePollTargetHasDueWork(target, time.Now()) {
+		if due, _ := queue.status(clk.Now()); due {
 			skipReason := "not-delivered"
 			if pollErr != nil {
 				skipReason = "not-delivered-error"
@@ -1082,41 +1269,12 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 				fmt.Fprintf(stderr, "gc nudge poll: recording dispatch skip counter: %v\n", recErr) //nolint:errcheck
 			}
 		}
-		time.Sleep(interval)
+		// Due work was not delivered (for example behind the quiescence gate,
+		// a released claim, or a held/fenced item): wait one full configured
+		// interval without waking on queue notifications (including our own
+		// state.json write above) so delivery retries never spin.
+		nudgePollWaitFunc(interval, nil, 0, "", nudgeQueueFileSig{})
 	}
-}
-
-// nudgePollTargetHasDueWork reports whether the queue currently holds work
-// this target could have received on this tick: a due pending item, or an
-// in-flight item whose lease has expired (recoverable on the next claim).
-// It mirrors the dispatcher's pendingAgents gate (nudge_dispatcher.go) so the
-// poll loop's "not-delivered" means the same thing the dispatcher's does.
-// Read-only on purpose: the skip counter must not take the queue flock on
-// every tick.
-func nudgePollTargetHasDueWork(target nudgeTarget, now time.Time) bool {
-	state, err := nudgequeue.LoadState(target.cityPath)
-	if err != nil {
-		return false
-	}
-	for _, item := range state.Pending {
-		if !target.matchesQueueAgent(item.Agent) {
-			continue
-		}
-		if !item.DeliverAfter.IsZero() && item.DeliverAfter.After(now) {
-			continue
-		}
-		return true
-	}
-	for _, item := range state.InFlight {
-		if !target.matchesQueueAgent(item.Agent) {
-			continue
-		}
-		if item.LeaseUntil.IsZero() || !item.LeaseUntil.Before(now) {
-			continue
-		}
-		return true
-	}
-	return false
 }
 
 func shouldKeepNudgePollerAlive(target nudgeTarget, missingSince, now time.Time) bool {
@@ -1147,6 +1305,17 @@ func deliverSessionNudge(target nudgeTarget, message string, mode nudgeDeliveryM
 }
 
 func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
+	held, err := nudgequeue.HoldDelivery(target.cityPath, nudgequeue.HeldDelivery{
+		SessionID: target.sessionID, Source: firstNonEmpty(target.holdSource, "session"),
+		Key: target.holdKey, Message: message, CreatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "gc session nudge: checking session hold: %v\n", err) //nolint:errcheck
+		return 1
+	}
+	if held {
+		return writeQueuedSessionNudgeResult(target, mode, jsonOutput, "", stdout, stderr)
+	}
 	if mode == nudgeDeliveryQueue {
 		return queueSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, "", stdout, stderr)
 	}
@@ -1162,6 +1331,21 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 	}
 	if queueManagedWake {
 		return queueManagedSessionNudgeWake(target, store, message, mode, jsonOutput, stdout, stderr)
+	}
+	// Never type into a pending permission prompt (#2892): its highlighted
+	// "❯ 1. Yes" reads as an idle composer, and the nudge's Enter would
+	// approve the tool call. wait-idle already means "deliver at a safe
+	// boundary", so queue it behind the prompt; immediate cannot wait, so
+	// refuse with an explanation.
+	pending, err := nudgeTargetPendingInteraction(target, sessStore, sp, mode, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
+		return 1
+	}
+	if pending != nil {
+		// Nothing was typed, so there is no live attempt whose identity the
+		// queued nudge has to keep.
+		return refuseOrQueueNudgeBehindPendingInteraction(target, store, sp, message, mode, jsonOutput, describeWorkerPendingInteraction(pending), false, "", stdout, stderr)
 	}
 	// A wait-idle nudge to a RUNNING-but-busy target must not block the caller in
 	// the worker's synchronous WaitForIdle (runtimeHandleWaitIdleTimeout, 30s):
@@ -1203,7 +1387,11 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 		DeliveryID: retryID,
 		Text:       message,
 		Delivery:   delivery,
-		Source:     "session",
+		// The source the queue names for this nudge (queueSessionNudgeWithWorker).
+		// A wait-idle attempt pastes a reminder block that names it, and a nudge
+		// queued after that paste is delivered under the paste's identity: its
+		// delivery resumes the paste only when it asks for the same bytes.
+		Source: firstNonEmpty(target.holdSource, "session"),
 	})
 	if err != nil && errors.Is(err, tmux.ErrNudgeSubmitDeliveredUnobserved) {
 		// The submit Enter was delivered and the composer drained; only the
@@ -1239,6 +1427,21 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 			// outcome (the ga-bwm trade-off) rather than surfacing an error
 			// for a nudge that may be sitting drafted in the composer.
 			return queueSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, "submit_unconfirmed", stdout, stderr, retryID)
+		}
+		if errors.Is(err, runtime.ErrPendingInteraction) {
+			// The prompt appeared between the probe above and delivery; the
+			// runtime refused to type into it. When the refusal came after
+			// the paste (the look before the first Enter, or a look of the
+			// recheck of a paste that stayed in the line), the text is in
+			// the input line under retryID: the queued nudge keeps that
+			// identity, like the other queue paths here, so its delivery
+			// finds its own paste and sends the submit only. When it came
+			// after an Enter that may have taken (the look before a re-send,
+			// or the recheck of a paste a redraw hid), the runtime left a
+			// retry receipt under retryID, and the queued delivery under
+			// that identity acknowledges an emptied line instead of pasting
+			// a second copy.
+			return refuseOrQueueNudgeBehindPendingInteraction(target, store, sp, message, mode, jsonOutput, err.Error(), result.Landed(), retryID, stdout, stderr)
 		}
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
 		return 1
@@ -1276,6 +1479,72 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 	}
 	fmt.Fprintf(stdout, "Nudged %s\n", target.agentKey()) //nolint:errcheck
 	return 0
+}
+
+// nudgeTargetPendingInteraction reports the interaction the target session is
+// waiting on, if any. Providers that cannot report interactions report none.
+// A look that fails is an error for an immediate nudge, which cannot wait for
+// an answer. A wait-idle nudge reports the failure on stderr and goes on: its
+// delivery looks for a prompt again before it types, and the nudge is queued
+// behind one it finds.
+func nudgeTargetPendingInteraction(target nudgeTarget, sessStore beads.Store, sp runtime.Provider, mode nudgeDeliveryMode, stderr io.Writer) (*worker.PendingInteraction, error) {
+	handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
+	if err != nil {
+		return nil, err
+	}
+	pending, err := handle.Pending(context.Background())
+	if err == nil {
+		return pending, nil
+	}
+	err = fmt.Errorf("checking %s for a pending permission prompt: %w", target.agentKey(), err)
+	if mode != nudgeDeliveryWaitIdle {
+		return nil, err
+	}
+	fmt.Fprintf(stderr, "gc session nudge: %v; delivering when idle, which looks again before it types\n", err) //nolint:errcheck
+	return nil, nil
+}
+
+func describeWorkerPendingInteraction(pending *worker.PendingInteraction) string {
+	what := strings.TrimSpace(pending.Kind)
+	if what == "" {
+		what = "interaction"
+	}
+	if prompt := strings.TrimSpace(pending.Prompt); prompt != "" {
+		what += " " + strconv.Quote(prompt)
+	}
+	if pending.RequestID != "" {
+		what += ", request " + pending.RequestID
+	}
+	return what
+}
+
+// refuseOrQueueNudgeBehindPendingInteraction handles a nudge to a session that
+// is waiting on a permission prompt: wait-idle queues it for delivery after
+// the prompt is answered; immediate fails with an explanation.
+//
+// pasted says the live attempt's text reached the input line: the runtime
+// found the prompt before the first Enter, or before a later key of the
+// delivery (a re-send, or the one Enter of its recheck), and sent no key
+// after that. deliveryID is that attempt's delivery
+// identity, or empty when none was made: a wait-idle nudge is queued under it,
+// because a queued nudge with a fresh identity would be held behind the paste
+// as another owner's and delivered a second time once that paste was
+// recovered, or would paste a second copy where an Enter of the live attempt
+// had taken. An immediate nudge whose text was pasted says so: a caller told
+// that nothing was typed would send the message again. It has no delivery
+// identity, so the runtime ends it this way only with its text still in the
+// input line: unsent, or read there after its Enters.
+func refuseOrQueueNudgeBehindPendingInteraction(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, what string, pasted bool, deliveryID string, stdout, stderr io.Writer) int {
+	if mode == nudgeDeliveryWaitIdle {
+		// An empty deliveryID queues under a fresh identity.
+		return queueSessionNudge(target, store, sp, message, mode, jsonOutput, worker.NudgeUndeliveredPendingInteraction, deliveryID, pasted, stdout, stderr)
+	}
+	if pasted {
+		fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s). The nudge's text was typed before the prompt appeared: it is in the input line, not submitted, and no key was sent once the prompt was up. Approve or deny the prompt first (POST .../session/{id}/respond). Do not send the message again: the text in the input line is submitted with the next nudge delivered to this session, so a second copy would arrive twice\n", target.agentKey(), what) //nolint:errcheck
+		return 1
+	}
+	fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s); typing now would answer it. Approve or deny it first (POST .../session/{id}/respond), or retry with --delivery=wait-idle or --delivery=queue to deliver after it is answered\n", target.agentKey(), what) //nolint:errcheck
+	return 1
 }
 
 func shouldQueueManagedNudgeWake(target nudgeTarget, store beads.Store, sp runtime.Provider) (bool, error) {
@@ -1318,7 +1587,8 @@ func canRequestManagedNudgeWake(target nudgeTarget, store beads.Store) bool {
 }
 
 func queueManagedSessionNudgeWake(target nudgeTarget, store beads.Store, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
-	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
+	item := newQueuedNudgeWithOptions(target.agentKey(), message, firstNonEmpty(target.holdSource, "session"), time.Now(), queuedNudgeOptionsFromTarget(target))
+	item.HoldKey = target.holdKey
 	if err := enqueueManagedNudgeThenWake(target, store, item); err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
 		return 1
@@ -1428,6 +1698,10 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 				return nil, err
 			}
 		}
+		var processNames []string
+		if target.resolved != nil {
+			processNames = target.resolved.ProcessNames
+		}
 		handle, err := runtimeWorkerHandleWithConfig(
 			target.cityPath,
 			store,
@@ -1436,7 +1710,7 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 			target.sessionName,
 			strings.TrimSpace(target.providerName()),
 			strings.TrimSpace(target.sessionTransport()),
-			nil,
+			processNames,
 		)
 		if err == nil {
 			return handle, nil
@@ -1460,28 +1734,147 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 	)
 }
 
+// workerHandleForObservedNudgeTarget reuses a live observation already fetched
+// on this tick instead of re-reading the session store to observe the same
+// runtime target a second time before delivery.
+func workerHandleForObservedNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider, obs worker.LiveObservation) (worker.Handle, error) {
+	if target.sessionName != "" && obs.Running {
+		if target.sessionID != "" || target.continuationEpoch != "" {
+			matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
+			if err != nil {
+				return nil, err
+			}
+			if !matches {
+				return nil, fmt.Errorf("%w: live runtime %q no longer matches session generation %q", runtime.ErrSessionNotFound, target.sessionName, target.pollerKey())
+			}
+		}
+		var processNames []string
+		if target.resolved != nil {
+			processNames = target.resolved.ProcessNames
+		}
+		handle, err := runtimeWorkerHandleWithConfig(
+			target.cityPath,
+			store,
+			sp,
+			target.cfg,
+			target.sessionName,
+			strings.TrimSpace(target.providerName()),
+			strings.TrimSpace(target.sessionTransport()),
+			processNames,
+		)
+		if err == nil {
+			return handle, nil
+		}
+		if target.sessionID == "" || !errors.Is(err, runtime.ErrSessionNotFound) {
+			return nil, err
+		}
+	}
+	return workerHandleForNudgeTarget(target, store, sp)
+}
+
 func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
+	if target.sessionID != "" && store != nil {
+		info, _, err := session.ResolveSessionRecordByExactID(store, target.sessionID)
+		if err == nil {
+			if info.Closed {
+				return worker.LiveObservation{
+					Running:          false,
+					Alive:            false,
+					SessionID:        info.ID,
+					RuntimeSessionID: info.ID,
+					SessionName:      info.SessionName,
+				}, nil
+			}
+			if target.sessionName == "" || info.SessionName == target.sessionName {
+				return observeNudgeSessionInfo(target, info, sp)
+			}
+		} else if !errors.Is(err, session.ErrSessionNotFound) {
+			return worker.LiveObservation{}, err
+		}
+	}
 	if target.sessionName != "" {
+		if store == nil {
+			if obs, handled, err := tryObserveNudgeTargetViaController(target, sp); handled {
+				return obs, err
+			}
+		}
 		obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
 		if err != nil {
 			return worker.LiveObservation{}, err
 		}
-		matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
-		if err != nil {
-			return worker.LiveObservation{}, err
-		}
-		if !matches {
-			obs.Running = false
-			obs.Alive = false
-			obs.Attached = false
-			obs.LastActivity = nil
-		}
-		return obs, nil
+		return applyNudgeTargetGenerationFence(target, obs, sp)
 	}
 	if target.sessionID != "" {
 		return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionID)
 	}
 	return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+}
+
+func observeNudgeSessionInfo(target nudgeTarget, info session.Info, sp runtime.Provider) (worker.LiveObservation, error) {
+	if target.continuationEpoch != "" && info.ContinuationEpoch != "" && info.ContinuationEpoch != target.continuationEpoch {
+		return worker.LiveObservation{
+			Running:          false,
+			Alive:            false,
+			SessionID:        info.ID,
+			RuntimeSessionID: info.ID,
+			SessionName:      info.SessionName,
+		}, nil
+	}
+	if !info.Closed && strings.TrimSpace(info.SessionName) != "" {
+		var transport string
+		if factory, err := workerFactoryWithConfig("", nil, sp, target.cfg); err == nil {
+			transport = factory.RouteTransportForInfo(info)
+		}
+		if transport == "acp" || target.sessionTransport() == "acp" || info.Transport == "acp" {
+			if router, ok := sp.(interface{ RouteACP(string) }); ok {
+				router.RouteACP(info.SessionName)
+			}
+		}
+	}
+	var processNames []string
+	if target.resolved != nil {
+		processNames = target.resolved.ProcessNames
+	}
+	obs := worker.LiveObservation{
+		Suspended:        info.State == session.StateSuspended,
+		RuntimeSessionID: info.ID,
+		SessionID:        info.ID,
+		SessionName:      info.SessionName,
+	}
+	if strings.TrimSpace(info.SessionName) != "" && sp != nil {
+		liveness, err := runtime.ObserveLivenessWithError(sp, info.SessionName, processNames)
+		if err != nil {
+			return worker.LiveObservation{}, err
+		}
+		obs.Running = liveness.Running
+		obs.Alive = liveness.Alive
+		if obs.Running {
+			obs.Attached = sp.IsAttached(info.SessionName)
+			lastActive, err := sp.GetLastActivity(info.SessionName)
+			if errors.Is(err, runtime.ErrRuntimeUnavailable) {
+				return worker.LiveObservation{}, fmt.Errorf("observe last activity for %q: %w", info.SessionName, err)
+			}
+			if err == nil && !lastActive.IsZero() {
+				last := lastActive
+				obs.LastActivity = &last
+			}
+		}
+	}
+	return applyNudgeTargetGenerationFence(target, obs, sp)
+}
+
+func applyNudgeTargetGenerationFence(target nudgeTarget, obs worker.LiveObservation, sp runtime.Provider) (worker.LiveObservation, error) {
+	matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
+	if err != nil {
+		return worker.LiveObservation{}, err
+	}
+	if !matches {
+		obs.Running = false
+		obs.Alive = false
+		obs.Attached = false
+		obs.LastActivity = nil
+	}
+	return obs, nil
 }
 
 func nudgeTargetLiveGenerationMatches(target nudgeTarget, obs worker.LiveObservation, sp runtime.Provider) (bool, error) {
@@ -1529,14 +1922,29 @@ func deliverSessionNudgeWithProvider(target nudgeTarget, sp runtime.Provider, mo
 // line can say it; it is empty for a caller that queued by request rather than
 // by downgrade.
 func queueSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, undelivered worker.NudgeUndeliveredReason, stdout, stderr io.Writer, deliveryID ...string) int {
+	id := ""
+	if len(deliveryID) > 0 {
+		id = deliveryID[0]
+	}
+	return queueSessionNudge(target, store, sp, message, mode, jsonOutput, undelivered, id, false, stdout, stderr)
+}
+
+// queueSessionNudge is queueSessionNudgeWithWorker with the two facts a live
+// attempt leaves behind: deliveryID, the identity the queued nudge keeps (empty
+// queues under a fresh one), and pastedBehindPrompt, which says that attempt's
+// text is in the input line and a permission prompt refused its Enter (see
+// queuedAfterLivePaste).
+func queueSessionNudge(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, undelivered worker.NudgeUndeliveredReason, deliveryID string, pastedBehindPrompt bool, stdout, stderr io.Writer) int {
 	now := time.Now()
 	opts := queuedNudgeOptionsFromTarget(target)
-	if len(deliveryID) > 0 {
-		opts.ID = deliveryID[0]
-	}
-	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", now, opts)
+	opts.ID = deliveryID
+	item := newQueuedNudgeWithOptions(target.agentKey(), message, firstNonEmpty(target.holdSource, "session"), now, opts)
+	item.HoldKey = target.holdKey
 	if undelivered == "submit_unconfirmed" {
 		item, _ = failedQueuedNudge(item, runtime.ErrNudgeSubmitUnconfirmed, now)
+	}
+	if pastedBehindPrompt {
+		item = queuedAfterLivePaste(item, now)
 	}
 	if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
 		err = errors.Join(err, releaseLiveNudgeReservation(target, sp, item.ID))
@@ -1588,6 +1996,8 @@ func queuedNudgeDowngradeNote(target nudgeTarget, undelivered worker.NudgeUndeli
 		return fmt.Sprintf(" (live delivery is unsupported for %s; the queued dispatcher delivers it)", provider)
 	case worker.NudgeUndeliveredNoIdleBoundary:
 		return " (the session never reached an idle boundary; the queued dispatcher delivers it)"
+	case worker.NudgeUndeliveredPendingInteraction:
+		return " (the session is waiting on a permission prompt; the queued dispatcher delivers it after the prompt is answered)"
 	default:
 		return ""
 	}
@@ -1817,6 +2227,13 @@ func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore 
 		if errors.Is(nudgeErr, runtime.ErrNudgeSubmitUnconfirmed) {
 			item, _ = failedQueuedNudge(item, nudgeErr, time.Now())
 		}
+		if result.Landed() && errors.Is(nudgeErr, runtime.ErrPendingInteraction) {
+			// The reminder's text was pasted under item.ID, and a permission
+			// prompt refused an Enter of its delivery: the caller queues it.
+			// It is still in the input line, or an earlier Enter took it and
+			// the runtime holds a retry receipt under item.ID.
+			item = queuedAfterLivePaste(item, time.Now())
+		}
 		// The submit Enter can be delivered and the composer drained with
 		// only the busy-indicator OBSERVATION timing out. Delivery is
 		// proven either way, so this must not fall through to the queue
@@ -1831,36 +2248,46 @@ func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore 
 }
 
 func resolveNudgeTarget(identifier string, warningWriter ...io.Writer) (nudgeTarget, error) {
+	target, _, err := resolveNudgeTargetAndSession(identifier, warningWriter...)
+	return target, err
+}
+
+func resolveNudgeTargetAndSession(identifier string, warningWriter ...io.Writer) (nudgeTarget, session.Info, error) {
 	cityPath, err := resolveCity()
 	if err != nil {
-		return nudgeTarget{}, err
+		return nudgeTarget{}, session.Info{}, err
 	}
 	cfg, err := loadCityConfig(cityPath, warningWriter...)
 	if err != nil {
-		return nudgeTarget{}, err
+		return nudgeTarget{}, session.Info{}, err
 	}
 	store := openNudgeBeadStore(cityPath)
 	if store.Store == nil {
-		return nudgeTarget{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
+		return nudgeTarget{}, session.Info{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
 	}
-	return resolveNudgeTargetInCity(cityPath, cfg, cliSessionStore(store.Store, cfg, cityPath), identifier, nil)
+	return resolveNudgeTargetAndSessionInCity(cityPath, cfg, cliSessionStore(store.Store, cfg, cityPath), identifier, nil)
 }
 
 func resolveNudgeTargetInCity(cityPath string, cfg *config.City, sessStore beads.Store, identifier string, sp runtime.Provider) (nudgeTarget, error) {
+	target, _, err := resolveNudgeTargetAndSessionInCity(cityPath, cfg, sessStore, identifier, sp)
+	return target, err
+}
+
+func resolveNudgeTargetAndSessionInCity(cityPath string, cfg *config.City, sessStore beads.Store, identifier string, sp runtime.Provider) (nudgeTarget, session.Info, error) {
 	if sessStore != nil {
 		sessionID, err := resolveSessionIDWithOptions(cityPath, cfg, sessStore, identifier, namedSessionResolveOptions{materialize: true, provider: sp})
 		if err == nil {
 			info, getErr := sessionFrontDoor(sessStore).Get(sessionID)
 			if getErr != nil {
-				return nudgeTarget{}, getErr
+				return nudgeTarget{}, session.Info{}, getErr
 			}
-			return resolveNudgeTargetFromSessionInfo(cityPath, cfg, info), nil
+			return resolveNudgeTargetFromSessionInfo(cityPath, cfg, info), info, nil
 		}
 		if !errors.Is(err, session.ErrSessionNotFound) {
-			return nudgeTarget{}, err
+			return nudgeTarget{}, session.Info{}, err
 		}
 	}
-	return nudgeTarget{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
+	return nudgeTarget{}, session.Info{}, fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
 }
 
 // nudgeTargetFields carries the pre-extracted session attributes buildNudgeTarget
@@ -1994,7 +2421,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if !pollerSessionIdleEnough(target, sp, quiescence, obs) {
 		return false, nil
 	}
-	items, err := claimDueQueuedNudgesForTarget(target.cityPath, target, time.Now())
+	items, err := claimDueQueuedNudgesForTarget(target.cityPath, target, nudgePollNow())
 	if err != nil || len(items) == 0 {
 		return false, err
 	}
@@ -2032,7 +2459,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	var bookkeepErr error
 	items, rejected := splitQueuedNudgesForTarget(target, items)
 	if len(rejected) > 0 {
-		if recErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now()); recErr != nil {
+		if recErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, nudgePollNow()); recErr != nil {
 			bookkeepErr = fmt.Errorf("dead-lettering fence-mismatched nudges: %w", recErr)
 		}
 	}
@@ -2057,7 +2484,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	} else {
 		msg = formatNudgeInjectOutput(items)
 	}
-	handle, err := workerHandleForNudgeTarget(target, handleSessStore, sp)
+	handle, err := workerHandleForObservedNudgeTarget(target, handleSessStore, sp, obs)
 	if err != nil {
 		relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items))
 		return false, errors.Join(bookkeepErr, err, relErr)
@@ -2072,7 +2499,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if result.Submit == runtime.NudgeSubmitOwnershipLost || errors.Is(err, runtime.ErrNudgeDraftOwnershipLost) {
 		// Persist the terminal queue transition before best-effort bead writes.
 		// A backing-store failure must never leave a lease that can replay.
-		terminalErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), runtime.ErrNudgeDraftOwnershipLost, time.Now())
+		terminalErr := recordQueuedNudgeFailureWithStore(target.cityPath, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), runtime.ErrNudgeDraftOwnershipLost, nudgePollNow())
 		return false, errors.Join(bookkeepErr, terminalErr)
 	}
 	if err == nil {
@@ -2085,8 +2512,8 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	}
 	if err != nil {
 		telemetry.RecordNudge(context.Background(), target.agentKey(), err)
-		if errors.Is(err, runtime.ErrSessionNotFound) {
-			if recErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items)); recErr != nil {
+		if retryAt, released := queuedNudgeReleaseAfter(err, nudgePollNow()); released {
+			if recErr := releaseQueuedNudgeClaimsUntil(target.cityPath, queuedNudgeIDs(items), retryAt); recErr != nil {
 				return false, errors.Join(bookkeepErr, recErr)
 			}
 			return false, bookkeepErr
@@ -2097,11 +2524,11 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 			// must ack like a success, not run through failedQueuedNudge's
 			// attempt-counting/dead-letter path — that would re-inject the same
 			// reminder on the next pass.
-			stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
+			stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, nudgePollNow())
 			ackErr := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "injected_unobserved", "", "provider-nudge-return")
 			return true, errors.Join(bookkeepErr, ackErr)
 		}
-		_, recErr := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), err, time.Now())
+		_, recErr := recordQueuedNudgeFailureForTarget(target, beads.NudgesStore{Store: deliveryStore}, queuedNudgeIDs(items), err, nudgePollNow())
 		if errors.Is(err, tmux.ErrNudgeDraftDeferred) {
 			// Surface the blocker to the dispatcher/operator. Retrying a changed
 			// batch must neither modify its old draft nor silently spend attempts.
@@ -2118,8 +2545,8 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		return false, errors.Join(bookkeepErr, relErr)
 	}
 	telemetry.RecordNudge(context.Background(), target.agentKey(), nil)
-	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
-	return true, errors.Join(bookkeepErr, ackQueuedNudges(target.cityPath, queuedNudgeIDs(items)))
+	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, nudgePollNow())
+	return true, errors.Join(bookkeepErr, ackQueuedNudges(target.cityPath, queuedNudgeIDs(items), target.sessionID))
 }
 
 func stampLastNudgeDeliveredAt(sessFront *session.Store, sessionID string, t time.Time) {
@@ -2136,7 +2563,7 @@ func pollerSessionIdleEnough(target nudgeTarget, sp runtime.Provider, quiescence
 		return true
 	}
 	if obs.LastActivity != nil && !obs.LastActivity.IsZero() {
-		return time.Since(*obs.LastActivity) >= quiescence
+		return nudgePollNow().Sub(*obs.LastActivity) >= quiescence
 	}
 	if pollerCanDeliverWithoutActivitySignal(target, sp) {
 		return true
@@ -2176,10 +2603,10 @@ func maybeStartNudgePoller(target nudgeTarget) {
 	// Reap stale poller PID files before deciding whether to spawn. Owning
 	// processes only remove their PID file via the release closure, so any
 	// poller that is killed/crashes/os.Exit's leaves the .pid behind forever.
-	// This low-frequency hook keeps the pollers directory from growing without
-	// bound. The sibling .pid.lock is intentionally left in place (removing it
-	// races concurrent acquirers — see reapStaleNudgePoller). Best-effort:
-	// never block a spawn.
+	// Only PID files are reaped. A legacy waiter may have the sibling
+	// .pid.lock open without holding the flock yet, so its inode must stay.
+	// Pruning can start in the release after the one shipping #266, once
+	// no pre-#266 build can open or wait on these locks.
 	_ = reapStaleNudgePollers(target.cityPath)
 	// Supervisor-hosted dispatcher owns delivery in supervisor mode; the
 	// per-session poller would race with it and reintroduce the bd-shellout
@@ -2356,6 +2783,42 @@ func blockedQueuedWaitNudgeReason(sessFront *session.Store, item queuedNudge) (s
 	}
 }
 
+// mailReadAhead answers Get from the results it holds and asks its provider for
+// the other ids.
+type mailReadAhead struct {
+	mail.Provider
+	read map[string]beadmail.GetResult
+}
+
+func (m mailReadAhead) Get(id string) (mail.Message, error) {
+	if result, ok := m.read[id]; ok {
+		return result.Message, result.Err
+	}
+	return m.Provider.Get(id)
+}
+
+// readNudgeMailAhead reads the messages that items announce in one store call.
+// Read one by one, those of twenty mail nudges outlast a hook, which is then
+// stopped before it has settled any of them. If the read fails, each message is
+// asked for on its own and reports its own error.
+func readNudgeMailAhead(mp mail.Provider, items []queuedNudge) mail.Provider {
+	provider, ok := mp.(*beadmail.Provider)
+	if !ok {
+		return mp
+	}
+	var ids []string
+	for _, item := range items {
+		if item.Source == "mail" && item.Reference != nil && item.Reference.Kind == "mail" && item.Reference.ID != "" {
+			ids = append(ids, item.Reference.ID)
+		}
+	}
+	read, err := provider.GetMany(ids)
+	if err != nil {
+		return mp
+	}
+	return mailReadAhead{Provider: mp, read: read}
+}
+
 // blockedQueuedMailNudgeReason re-reads the mail message a queued mail nudge
 // announces. A message that has vanished (e.g. archived — gastownhall/gascity#4422
 // deletes the underlying bead) is withdrawn as "mail-missing" rather than
@@ -2382,21 +2845,31 @@ func blockedQueuedMailNudgeReason(mp mail.Provider, item queuedNudge) (string, b
 }
 
 func terminalizeBlockedQueuedNudges(cityPath string, blocked map[string][]queuedNudge) error {
+	return withdrawBlockedQueuedNudges(blocked, func(items []queuedNudge, reason string) error {
+		return ackQueuedNudgesWithOutcome(cityPath, queuedNudgeIDs(items), "failed", reason, "delivery-withdrawn")
+	})
+}
+
+func withdrawBlockedQueuedNudges(blocked map[string][]queuedNudge, withdraw func(items []queuedNudge, reason string) error) error {
 	for reason, items := range blocked {
-		if err := ackQueuedNudgesWithOutcome(cityPath, queuedNudgeIDs(items), "failed", reason, "delivery-withdrawn"); err != nil {
+		if err := withdraw(items, reason); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// nudgePollerExecutable resolves the binary ensureNudgePoller runs as the
+// `gc nudge poll` sidecar. Tests point it at a stub.
+var nudgePollerExecutable = os.Executable
+
 func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 	pidPath := nudgePollerPIDPath(cityPath, sessionName, agentName)
-	return withNudgePollerPIDLock(pidPath, func() error {
+	return nudgepoller.WithPIDLock(pidPath, func() error {
 		if running, _ := existingPollerPID(pidPath, cityPath, sessionName, agentName); running {
 			return nil
 		}
-		exe, err := os.Executable()
+		exe, err := nudgePollerExecutable()
 		if err != nil {
 			return err
 		}
@@ -2406,15 +2879,17 @@ func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 		cmd.Stderr = io.Discard
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		disableProductMetricsForChild(cmd)
-		if err := cmd.Start(); err != nil {
+		// The poller outlives this call. StartDetached still waits on it, so a
+		// long-running caller (the supervisor's mail notify) reaps it when it
+		// exits instead of keeping it as a zombie.
+		if err := processgroup.StartDetached(cmd); err != nil {
 			return err
 		}
 		if err := writeNudgePollerPID(pidPath, cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Process.Release()
 			return err
 		}
-		return cmd.Process.Release()
+		return nil
 	})
 }
 
@@ -2695,6 +3170,44 @@ func nudgeQueueHasWork(state *nudgeQueueState) bool {
 }
 
 func claimDueQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, error) {
+	return claimDueQueuedNudgesMatching(cityPath, now, queuedNudgeMatchForTarget(cityPath, target), target)
+}
+
+// claimFreshQueuedNudgesForTarget is claimDueQueuedNudgesForTarget for the
+// text drains (gc nudge drain, with and without --inject): they hand a nudge's
+// text to the agent without reading the pane, so they claim nothing while a
+// nudge with a delivery attempt is waiting for the target. That nudge's text
+// may be in the input line or already submitted through tmux, and the poller's
+// delivery under its identity is what settles it (nudgequeue.ClaimFreshBatch).
+func claimFreshQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, error) {
+	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimFreshBatch, queuedNudgeMatchForTarget(cityPath, target), true, target)
+}
+
+// claimHookNudgesForTarget is claimFreshQueuedNudgesForTarget for a prompt hook.
+//
+// A prompt waits for this claim, so it leaves the shadow beads of other
+// sessions' dead nudges to enqueues, pollers and the supervisor's sweep: one that
+// cannot be closed costs a pass its whole maintenance budget, with the queue
+// locked. And since most prompts find nothing queued for their session, it looks
+// before it locks. The queue file is replaced whole, so it can be read while
+// another process holds the lock; a nudge queued a moment later is delivered as
+// one queued just after the drain.
+func claimHookNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, error) {
+	match := queuedNudgeMatchForTarget(cityPath, target)
+	queue, err := nudgequeue.LoadQueueOnly(cityPath)
+	if err != nil {
+		return nil, err
+	}
+	lapsed := func(item queuedNudge) bool { return !item.LeaseUntil.After(now) && match(item) }
+	if !slices.ContainsFunc(queue.Pending, match) && !slices.ContainsFunc(queue.InFlight, lapsed) {
+		return nil, nil
+	}
+	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimFreshBatch, match, false, target)
+}
+
+// queuedNudgeMatchForTarget returns the claim filter for target's queued
+// nudges. The census of live sessions it may need is read once, on first use.
+func queuedNudgeMatchForTarget(cityPath string, target nudgeTarget) func(queuedNudge) bool {
 	var (
 		liveOnce sync.Once
 		liveIDs  map[string]struct{}
@@ -2705,17 +3218,34 @@ func claimDueQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time
 		})
 		return liveIDs
 	}
-	return claimDueQueuedNudgesMatching(cityPath, now, func(item queuedNudge) bool {
+	return func(item queuedNudge) bool {
 		return queuedNudgeClaimableForTarget(target, item, liveSessions)
-	}, target.sessionName)
+	}
 }
 
-func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(queuedNudge) bool, sessionName ...string) ([]queuedNudge, error) {
+func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(queuedNudge) bool, target ...nudgeTarget) ([]queuedNudge, error) {
+	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimDueBatch, match, true, target...)
+}
+
+// claimQueuedNudgesMatching runs the queue's maintenance and then claim, the
+// batch selection: nudgequeue.ClaimDueBatch, or nudgequeue.ClaimFreshBatch for
+// a consumer that must leave attempted nudges alone. Without repairShadows the
+// maintenance touches the queue file alone; an item it expires keeps an open
+// shadow bead until a pass with repairShadows closes it.
+func claimQueuedNudgesMatching(cityPath string, now time.Time, claim func(*nudgeQueueState, time.Time, time.Duration, func(queuedNudge) bool) []queuedNudge, match func(queuedNudge) bool, repairShadows bool, target ...nudgeTarget) ([]queuedNudge, error) {
 	maint := nudgeMaintenanceStore{cityPath: cityPath}
 	defer maint.close() //nolint:errcheck // best-effort
 	var claimed []queuedNudge
 	err := withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
-		front := maint.frontForState(state)
+		// Older items can be addressed by alias alone. Fence the resolved
+		// recipient as well as sessions stamped on individual queue items.
+		if len(target) > 0 && state.SessionHolds[target[0].sessionID] != nil {
+			return nil
+		}
+		var front *nudgequeue.Store
+		if repairShadows {
+			front = maint.frontForState(state)
+		}
 		deadline := now.Add(nudgeEnqueueMaintenanceBudget)
 		if err := recoverExpiredInFlightNudges(state, front, now, deadline); err != nil {
 			return err
@@ -2723,21 +3253,23 @@ func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(que
 		if err := pruneExpiredQueuedNudges(state, front, now, deadline); err != nil {
 			return err
 		}
-		if err := pruneDeadQueuedNudges(cityPath, state, front, now, deadline); err != nil {
-			return err
+		if repairShadows {
+			if err := pruneDeadQueuedNudges(cityPath, state, front, now, deadline); err != nil {
+				return err
+			}
 		}
-		claimed = nudgequeue.ClaimDueBatch(state, now, defaultQueuedNudgeClaimTTL, match)
-		if len(sessionName) > 0 && sessionName[0] != "" {
+		claimed = claim(state, now, defaultQueuedNudgeClaimTTL, match)
+		if len(target) > 0 && target[0].sessionName != "" {
 			// Only a returned item changes hands. A label written onto an item
 			// left waiting would end its current holder's reservation.
 			returned := make(map[string]bool, len(claimed))
 			for i := range claimed {
-				claimed[i].SessionName = sessionName[0]
+				claimed[i].SessionName = target[0].sessionName
 				returned[claimed[i].ID] = true
 			}
 			for i := range state.InFlight {
 				if returned[state.InFlight[i].ID] {
-					state.InFlight[i].SessionName = sessionName[0]
+					state.InFlight[i].SessionName = target[0].sessionName
 				}
 			}
 		}
@@ -3089,20 +3621,16 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 	return err
 }
 
-func ackQueuedNudges(cityPath string, ids []string) error {
-	return ackQueuedNudgesWithOutcome(cityPath, ids, "injected", "", "provider-nudge-return")
+func ackQueuedNudges(cityPath string, ids []string, recipient ...string) error {
+	return ackQueuedNudgesWithOutcome(cityPath, ids, "injected", "", "provider-nudge-return", recipient...)
 }
 
-func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, commitBoundary string) error {
+func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, commitBoundary string, recipient ...string) error {
 	if len(ids) == 0 {
 		return nil
 	}
 	maint := nudgeMaintenanceStore{cityPath: cityPath}
 	defer maint.close() //nolint:errcheck // best-effort
-	want := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		want[id] = true
-	}
 	return withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
 		now := time.Now()
 		front := maint.frontForState(state)
@@ -3116,45 +3644,110 @@ func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, 
 		if err := pruneDeadQueuedNudges(cityPath, state, front, now, deadline); err != nil {
 			return err
 		}
-		var terminal []queuedNudge
-		filtered := state.Pending[:0]
-		for _, item := range state.Pending {
-			if want[item.ID] {
-				terminal = append(terminal, item)
-				continue
-			}
-			filtered = append(filtered, item)
-		}
-		state.Pending = filtered
-		inFlight := state.InFlight[:0]
-		for _, item := range state.InFlight {
-			if want[item.ID] {
-				terminal = append(terminal, item)
-				continue
-			}
-			inFlight = append(inFlight, item)
-		}
-		state.InFlight = inFlight
-		for _, item := range terminal {
-			if outcome == "injected" || outcome == "injected_unobserved" {
-				// The claim labels an item with the session that delivers it.
-				key := item.DraftHoldKey()
-				if h, ok := state.DraftHolds[key]; ok && h.Covers(key, item) {
-					delete(state.DraftHolds, key)
-				}
-			}
+		return dequeueSettledNudges(state, ids, outcome, now, func(item queuedNudge) error {
 			// terminal items come from a non-empty Pending/InFlight, so the
 			// store is already open; ensureOpen is idempotent and just returns
 			// the cached handle here.
-			if err := markQueuedNudgeTerminal(maint.ensureOpen(), item, outcome, reason, commitBoundary, now); err != nil {
-				return err
-			}
-		}
-		return nil
+			return markQueuedNudgeTerminal(maint.ensureOpen(), item, outcome, reason, commitBoundary, now)
+		}, recipient...)
 	})
 }
 
+// settleHookNudges is ackQueuedNudgesWithOutcome for a prompt hook, which holds
+// the claim on items, keeps a prompt waiting and can be stopped at any moment.
+// It closes their shadow beads together and before it takes the queue lock, so
+// neither the hook's own time nor the wait it causes others grows with the
+// number of items. Stopped on the way, it leaves them claimed: they come back
+// when the lease runs out. The queue's maintenance is left to others, as in
+// claimHookNudgesForTarget.
+func settleHookNudges(cityPath string, store beads.NudgesStore, items []queuedNudge, outcome, reason, commitBoundary string, recipient ...string) error {
+	now := time.Now()
+	if err := nudgeFrontDoor(store).TerminalizeAll(items, outcome, reason, commitBoundary, now); err != nil {
+		return err
+	}
+	return withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
+		return dequeueSettledNudges(state, queuedNudgeIDs(items), outcome, now, func(queuedNudge) error { return nil }, recipient...)
+	})
+}
+
+// dequeueSettledNudges takes the nudges named by ids off the queue, runs settle
+// on each and records its delivery.
+func dequeueSettledNudges(state *nudgeQueueState, ids []string, outcome string, now time.Time, settle func(queuedNudge) error, recipient ...string) error {
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	var terminal []queuedNudge
+	filtered := state.Pending[:0]
+	for _, item := range state.Pending {
+		if want[item.ID] {
+			terminal = append(terminal, item)
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	state.Pending = filtered
+	inFlight := state.InFlight[:0]
+	for _, item := range state.InFlight {
+		if want[item.ID] {
+			terminal = append(terminal, item)
+			continue
+		}
+		inFlight = append(inFlight, item)
+	}
+	state.InFlight = inFlight
+	for _, item := range terminal {
+		if outcome == "injected" || outcome == "injected_unobserved" {
+			// The claim labels an item with the session that delivers it.
+			key := item.DraftHoldKey()
+			if h, ok := state.DraftHolds[key]; ok && h.Covers(key, item) {
+				delete(state.DraftHolds, key)
+			}
+		}
+		if err := settle(item); err != nil {
+			return err
+		}
+		// An alias can resolve to a different session between enqueue and drain.
+		id := item.SessionID
+		if len(recipient) != 0 {
+			id = recipient[0]
+		}
+		key := item.HoldKey
+		if key == "" && item.Reference != nil && item.Reference.ID != "" {
+			key = item.Reference.Kind + ":" + item.Reference.ID
+		}
+		state.RecordDelivery(nudgequeue.HeldDelivery{
+			SessionID: id, Message: item.Message, Source: item.Source, Key: key,
+			CreatedAt: item.CreatedAt, DeliveredAt: now.UTC(), Outcome: outcome,
+		})
+	}
+	return nil
+}
+
+// queuedNudgeReleaseAfter reports whether a delivery error leaves the nudges
+// undelivered rather than failed, so their claims are released without
+// spending one of their bounded attempts, and when a later pass may claim them
+// again. A session that went away may be back at once. A permission prompt the
+// runtime refused to type into (#2892) stays up until someone answers it, so
+// claiming the nudges again on the very next pass would only be refused again.
+func queuedNudgeReleaseAfter(err error, now time.Time) (time.Time, bool) {
+	switch {
+	case errors.Is(err, runtime.ErrPendingInteraction):
+		return now.Add(defaultQueuedNudgeRetryDelay), true
+	case errors.Is(err, runtime.ErrSessionNotFound):
+		return time.Time{}, true
+	default:
+		return time.Time{}, false
+	}
+}
+
 func releaseQueuedNudgeClaims(cityPath string, ids []string) error {
+	return releaseQueuedNudgeClaimsUntil(cityPath, ids, time.Time{})
+}
+
+// releaseQueuedNudgeClaimsUntil returns claimed nudges to pending. A non-zero
+// deliverAfter keeps them from being claimed again before then.
+func releaseQueuedNudgeClaimsUntil(cityPath string, ids []string, deliverAfter time.Time) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -3186,6 +3779,9 @@ func releaseQueuedNudgeClaims(cityPath string, ids []string) error {
 			}
 			item.ClaimedAt = time.Time{}
 			item.LeaseUntil = time.Time{}
+			if !deliverAfter.IsZero() {
+				item.DeliverAfter = deliverAfter.UTC()
+			}
 			released = append(released, item)
 		}
 		state.InFlight = inFlight
@@ -3334,6 +3930,36 @@ func recordQueuedNudgeFailureForTarget(target nudgeTarget, store beads.NudgesSto
 
 func isNudgeDraftHold(cause error) bool {
 	return errors.Is(cause, runtime.ErrNudgeDraftUnowned) || errors.Is(cause, runtime.ErrNudgeDraftUnmatched)
+}
+
+// queuedAfterLivePaste marks a nudge that is queued while its text is already
+// in the session's input line: its live attempt pasted the text, and a look
+// for a permission prompt (#2892) then refused the Enter. The queue's delivery
+// has to find that paste and send the submit only, which it does when it asks
+// for the same text under the identity the text was pasted under. Where the
+// look refused a later key, after an Enter that may have taken, the runtime
+// holds a retry receipt under that identity, and the same delivery settles it:
+// an emptied line is acknowledged, never pasted again.
+//
+// The mark is the stamp a claim puts on an item before its delivery
+// (nudgequeue.ClaimDueBatch): the live attempt was this nudge's first one. The
+// claim gives an attempted item its turn before fresh ones and claims it with
+// the items of its own attempt only, so the nudge is delivered alone, under its
+// own identity. Without the stamp it is claimed in one batch with any other
+// fresh item for the session and delivered under the batch's identity and
+// text: the waiting paste is then held as another owner's until its
+// reservation runs out, submitted by the recovery, and pasted a second time
+// inside the batch.
+//
+// No attempt is counted. A prompt nobody has answered is not a failure of the
+// nudge (see queuedNudgeReleaseAfter), so it must not bring the dead letter
+// closer.
+func queuedAfterLivePaste(item queuedNudge, now time.Time) queuedNudge {
+	if item.FirstAttemptAt.IsZero() && item.Attempts == 0 {
+		item.FirstAttemptAt = now.UTC()
+	}
+	item.LastAttemptAt = now.UTC()
+	return item
 }
 
 func failedQueuedNudge(item queuedNudge, cause error, now time.Time) (queuedNudge, bool) {
@@ -3510,7 +4136,7 @@ func pruneExpiredQueuedNudgesWithClock(state *nudgeQueueState, front *nudgequeue
 			filtered = append(filtered, state.Pending[i:]...)
 			break
 		}
-		if !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
+		if state.SessionHolds[item.SessionID] == nil && !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
 			item.DeadAt = now.UTC()
 			if item.LastError == "" {
 				item.LastError = "expired"
@@ -3539,7 +4165,7 @@ func recoverExpiredInFlightNudgesWithClock(state *nudgeQueueState, front *nudgeq
 			filtered = append(filtered, state.InFlight[i:]...)
 			break
 		}
-		if !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
+		if state.SessionHolds[item.SessionID] == nil && !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
 			item.DeadAt = now.UTC()
 			if item.LastError == "" {
 				item.LastError = "expired"
@@ -3685,16 +4311,10 @@ func nudgePollerPIDPath(cityPath, sessionName, agentName string) string {
 	return citylayout.RuntimePath(cityPath, "nudges", "pollers", nudgepoller.PollerFileStem(sessionName, agentName)+".pid")
 }
 
-// reapStaleNudgePollers removes orphaned nudge poller PID files left behind by
-// pollers that were killed, crashed, or os.Exit'd without running their release
-// closure. A *.pid file is stale when its contents are unparseable or its PID
-// is no longer alive. The sibling .pid.lock file is deliberately NOT removed —
-// it is the stable per-key flock mutex inode and removing it under the lock
-// would race concurrent acquirers (see reapStaleNudgePoller). The work is done
-// under the same per-file lock the lease path uses so a concurrently starting
-// poller is never raced. It is best-effort: a missing pollers directory is a
-// no-op and per-file errors are accumulated and returned without aborting the
-// sweep.
+// reapStaleNudgePollers lists outside the lock, then checks each PID under
+// the same locks as spawn and lease. Leave busy keys for the next sweep.
+// Keep per-key lock inodes until the release after the one shipping #266
+// and until no pre-#266 build can open or wait on them.
 func reapStaleNudgePollers(cityPath string) error {
 	pollersDir := citylayout.RuntimePath(cityPath, "nudges", "pollers")
 	entries, err := os.ReadDir(pollersDir)
@@ -3710,43 +4330,32 @@ func reapStaleNudgePollers(cityPath string) error {
 			continue
 		}
 		pidPath := filepath.Join(pollersDir, entry.Name())
-		if err := reapStaleNudgePoller(pidPath); err != nil {
+		if err := nudgepoller.WithPIDLockIfAvailable(pidPath, func() error {
+			return reapStaleNudgePollerLocked(pidPath)
+		}); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// reapStaleNudgePoller removes pidPath when the PID it names is unparseable or
-// no longer alive. It takes the per-file lock so the liveness check and removal
-// cannot race a poller acquiring the same lease, mirroring exactly what the
-// lease release closure does (which is safe).
-func reapStaleNudgePoller(pidPath string) error {
-	return withNudgePollerPIDLock(pidPath, func() error {
-		data, err := os.ReadFile(pidPath)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read nudge poller pid %q: %w", pidPath, err)
-		}
-		pidText := strings.TrimSpace(string(data))
-		var pid int
-		if n, parseErr := fmt.Sscanf(pidText, "%d", &pid); parseErr == nil && n == 1 && pidutil.Alive(pid) {
-			return nil
-		}
-		// Remove ONLY the stale .pid. The sibling .pid.lock is intentionally
-		// left in place: it is the stable per-key flock mutex inode. Calling
-		// os.Remove on it while we hold LOCK_EX would let a third concurrent
-		// acquirer create a brand-new lock inode and run its critical section
-		// alongside a blocked acquirer that inherited the now-orphaned inode,
-		// breaking mutual exclusion and double-spawning pollers — exactly what
-		// the lease exists to prevent. Leave the lock inode permanently stable.
-		if err := os.Remove(pidPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove stale nudge poller pid %q: %w", pidPath, err)
-		}
+func reapStaleNudgePollerLocked(pidPath string) error {
+	data, err := os.ReadFile(pidPath)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
-	})
+	}
+	if err != nil {
+		return fmt.Errorf("read nudge poller pid %q: %w", pidPath, err)
+	}
+	pidText := strings.TrimSpace(string(data))
+	var pid int
+	if n, parseErr := fmt.Sscanf(pidText, "%d", &pid); parseErr == nil && n == 1 && pidutil.Alive(pid) {
+		return nil
+	}
+	if err := os.Remove(pidPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale nudge poller pid %q: %w", pidPath, err)
+	}
+	return nil
 }
 
 var errNudgePollerRunning = errors.New("nudge poller already running")
@@ -3766,7 +4375,7 @@ func acquireNudgePollerLease(cityPath, sessionName, agentName string) (func(), e
 			_ = os.Remove(pidPath)
 		}
 	}
-	err := withNudgePollerPIDLock(pidPath, func() error {
+	err := nudgepoller.WithPIDLock(pidPath, func() error {
 		current, err := os.ReadFile(pidPath)
 		switch {
 		case err == nil && strings.TrimSpace(string(current)) == strings.TrimSpace(string(pid)):
@@ -3813,25 +4422,8 @@ func existingPollerPID(pidPath, cityPath, sessionName, agentName string) (bool, 
 
 func writeNudgePollerPID(pidPath string, pid int) error {
 	data := []byte(fmt.Sprintf("%d\n", pid))
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, pidPath, data, 0o644); err != nil {
+	if err := fsys.WriteFileIfContentOrModeChangedAtomic(fsys.OSFS{}, pidPath, data, 0o644); err != nil {
 		return fmt.Errorf("write nudge poller pid: %w", err)
 	}
 	return nil
-}
-
-func withNudgePollerPIDLock(pidPath string, fn func() error) error {
-	lockPath := pidPath + ".lock"
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
-		return fmt.Errorf("creating nudge poller dir: %w", err)
-	}
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("opening nudge poller lock: %w", err)
-	}
-	defer lockFile.Close() //nolint:errcheck
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking nudge poller: %w", err)
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
-	return fn()
 }

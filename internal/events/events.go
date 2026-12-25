@@ -245,6 +245,13 @@ const (
 	// Emitted by the session reconciler's start-result commit path; the
 	// envelope's Subject carries the session name.
 	SessionColdStartTimeout = "session.cold_start_timeout"
+	// SessionDialogUnanswered fires when a message to a session is refused at a
+	// dialog the runtime answers by itself but could not: the dialog stayed up,
+	// or the screen did not show for certain that it was that dialog, so no key
+	// was sent. No sender can resolve it, so a subscriber tells someone to look
+	// at the session. It repeats with every refused retry; subscribers dedupe
+	// by session.
+	SessionDialogUnanswered = "session.dialog_unanswered"
 	ConvoyCreated           = "convoy.created"
 	ConvoyClosed            = "convoy.closed"
 	ControllerStarted       = "controller.started"
@@ -461,6 +468,30 @@ const (
 	// emission is wired in stage 3 — nothing emits it yet.
 	BeadsConditionalWritesDegraded = "beads.conditional_writes.degraded"
 
+	// BeadsBlockedRecomputed fires when gc start runs bd's full is_blocked
+	// recompute over one bd-backed scope as a one-shot upgrade step: the
+	// first start under a bd version the scope has not been repaired with.
+	// beads migration 0059 over-sets is_blocked on stores upgraded from
+	// bd <= 1.3.0 (gastownhall/beads#7037), hiding ready work from `bd ready`
+	// and from gc's ready projection; the payload counts the rows corrected.
+	BeadsBlockedRecomputed = "beads.blocked.recomputed"
+
+	// BeadsSchemaMigrationPending fires when the supervisor's city init is
+	// refused because bd 1.4 will not open a store still at the bd 1.3 schema
+	// until the operator runs `bd migrate schema` in it. gc never migrates; it
+	// re-checks every minute. Emitted once per transition into that state and
+	// once more each time bd refuses another store, not per re-check; the
+	// payload names the store, the schemas and the command.
+	BeadsSchemaMigrationPending = "beads.schema.migration_pending"
+
+	// BeadsStoreNativeStoodDown fires once per scope when a running controller
+	// stands a native beads store down to the bd CLI (gc v1.5.2 bridge, WI-5):
+	// bd moved to a newer release series, or the store's schema moved ahead of
+	// the linked beads library, while the city ran. Intentionally omitted from
+	// KnownEventTypes (like ProviderHealthGateAlert): it rides the custom-event
+	// envelope so the bridge release adds no OpenAPI or generated-client change.
+	BeadsStoreNativeStoodDown = "beads.store.native_stood_down"
+
 	// Storage-class binding outcomes. Emitted once per controller boot by the
 	// storage gate, and once per run by `gc storage migrate`, for a city whose
 	// [storage.classes] relocate the infrastructure classes to a binding.
@@ -508,6 +539,7 @@ var KnownEventTypes = []string{
 	SessionDrainFenceUnavailable,
 	SessionDemandClaimDivergence,
 	SessionColdStartTimeout,
+	SessionDialogUnanswered,
 	BeadCreated, BeadClosed, BeadDeleted, BeadUpdated,
 	BeadWorktreeReaped, BeadWorktreeReapSkipped,
 	BeadClaimRejected, BeadClaimReleased,
@@ -548,10 +580,12 @@ var KnownEventTypes = []string{
 	StoreDiskWarn, StoreDiskCritical,
 	BackendCredentialResolved,
 	EmergencySignaled, EmergencyAcked,
-	BeadsConditionalWritesDegraded,
+	BeadsConditionalWritesDegraded, BeadsBlockedRecomputed,
+	BeadsSchemaMigrationPending,
 	StorageBindingConverged, StorageBindingGenesis,
 	StorageBindingUnconverged, StorageBindingUncheckable,
 	StorageBindingNotConfigured,
+	// BeadsStoreNativeStoodDown is intentionally omitted too (see its doc).
 	// ProviderHealthGateAlert is intentionally omitted from KnownEventTypes.
 	// The event is emitted by the reconciler but its typed SSE payload is not
 	// yet registered in internal/api (the payload registration lives in a

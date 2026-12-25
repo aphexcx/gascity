@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "agent",
     srcs = [
+        "aside.go",
         "content.go",
         "door.go",
         "filing.go",
@@ -16,12 +17,14 @@ go_library(
         "state.go",
         "status.go",
         "tell.go",
+        "tells.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/mailrelay/agent",
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/api/genclient",
         "//internal/clientauth",
+        "//internal/mail",
         "//internal/mailrelay/envelope",
         "//internal/mailrelay/relay",
         "//internal/supervisor",
@@ -46,6 +49,7 @@ go_test(
         "send_test.go",
         "settings_test.go",
         "settings_value_test.go",
+        "tells_test.go",
         "testenv_import_test.go",
     ],
     embed = [":agent"],

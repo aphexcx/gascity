@@ -183,32 +183,19 @@ var justRestartedSupervisorPID int
 
 var errControllerHostingUnknown = errors.New("controller hosting mode unknown")
 
-func ensureNoStandaloneController(cityPath string) (int, error) {
-	identity := controllerIdentityHook(cityPath)
-	if pid := identity.PID; pid != 0 {
-		switch identity.HostingMode {
-		case controllerHostingSupervisor:
-			return 0, nil
-		case controllerHostingStandalone:
-			return pid, errControllerAlreadyRunning
-		}
+// supervisorCityStatusInitFailed is the status the supervisor reports for a
+// city whose last start failed.
+const supervisorCityStatusInitFailed = "init_failed"
 
-		// Compatibility with controllers predating the identity command: PID
-		// equality can prove that the shared supervisor hosts the controller.
-		// Any other legacy result stays unknown instead of being mislabeled as
-		// standalone.
-		// If we just auto-restarted the supervisor in this invocation,
-		// the new supervisor process is briefly visible on the controller
-		// socket before the registry catches up. Treat that as our own
-		// supervisor, not a competing standalone controller. Match by
-		// PID is deterministic — no polling or sleeping required.
-		if justRestartedSupervisorPID != 0 && pid == justRestartedSupervisorPID {
-			return 0, nil
-		}
-		if supervisorPID := supervisorAliveHook(); supervisorPID != 0 && pid == supervisorPID {
-			return 0, nil
-		}
-		return pid, errControllerHostingUnknown
+// ensureNoStandaloneController reports a controller that holds cityPath and
+// is not hosted by the running supervisor: errControllerAlreadyRunning for a
+// standalone controller, errControllerHostingUnknown when the hosting cannot
+// be told. A lock held while the running supervisor reports it is starting
+// the city is waited on (awaitSupervisorStartHoldingLock), with a one-line
+// notice on stdout when stdout is not nil.
+func ensureNoStandaloneController(cityPath string, stdout io.Writer) (int, error) {
+	if pid, answered, err := answeringControllerConflict(controllerIdentityHook(cityPath)); answered {
+		return pid, err
 	}
 	gcDir := filepath.Join(cityPath, ".gc")
 	if fi, err := os.Stat(gcDir); err != nil {
@@ -219,18 +206,119 @@ func ensureNoStandaloneController(cityPath string) (int, error) {
 	} else if !fi.IsDir() {
 		return 0, nil
 	}
+	held, err := controllerLockHeld(cityPath)
+	if err != nil || !held {
+		return 0, err
+	}
+	return awaitSupervisorStartHoldingLock(cityPath, stdout)
+}
+
+// answeringControllerConflict judges the controller that answered the city's
+// controller socket. answered is false when none answered (PID 0); otherwise
+// the PID and error are ensureNoStandaloneController's answer.
+func answeringControllerConflict(identity controllerIdentityReply) (int, bool, error) {
+	pid := identity.PID
+	if pid == 0 {
+		return 0, false, nil
+	}
+	switch identity.HostingMode {
+	case controllerHostingSupervisor:
+		return 0, true, nil
+	case controllerHostingStandalone:
+		return pid, true, errControllerAlreadyRunning
+	}
+
+	// Compatibility with controllers predating the identity command: PID
+	// equality can prove that the shared supervisor hosts the controller.
+	// Any other legacy result stays unknown instead of being mislabeled as
+	// standalone.
+	// If we just auto-restarted the supervisor in this invocation,
+	// the new supervisor process is briefly visible on the controller
+	// socket before the registry catches up. Treat that as our own
+	// supervisor, not a competing standalone controller. Match by
+	// PID is deterministic — no polling or sleeping required.
+	if justRestartedSupervisorPID != 0 && pid == justRestartedSupervisorPID {
+		return 0, true, nil
+	}
+	if supervisorPID := supervisorAliveHook(); supervisorPID != 0 && pid == supervisorPID {
+		return 0, true, nil
+	}
+	return pid, true, errControllerHostingUnknown
+}
+
+// controllerLockHeld probes cityPath's controller lock: it takes the lock
+// and lets it go at once, and reports whether another process holds it.
+func controllerLockHeld(cityPath string) (bool, error) {
 	lock, err := acquireControllerLock(cityPath)
 	if err == nil {
 		lock.Close() //nolint:errcheck // best-effort probe cleanup
-		return 0, nil
+		return false, nil
 	}
 	if errors.Is(err, errControllerAlreadyRunning) {
-		// Both standalone controllers and the supervisor hold this lock. Until
-		// the socket answers with identity, lock ownership alone cannot prove
-		// which process hosts the controller.
+		return true, nil
+	}
+	return false, err
+}
+
+// supervisorStartingCity reports whether the running supervisor's answer for
+// a city (supervisorCityRunningHook) lists it as a city it is starting: known
+// to it, not running yet, and in a startup phase, not failed. That city list
+// is the live record that ties a held controller lock to the supervisor's own
+// start of the city.
+func supervisorStartingCity(running bool, status string, known bool) bool {
+	return known && !running && status != "" && status != supervisorCityStatusInitFailed
+}
+
+// awaitSupervisorStartHoldingLock answers for a controller lock that is held
+// while no controller answers the city's socket. Both standalone controllers
+// and the supervisor hold that lock, so the lock alone cannot tell which
+// process hosts the controller. The supervisor also holds it, with the
+// socket not answering yet, during its own start of the city: under bd 1.3.x
+// its store-ahead check reads every store under the lock
+// (supervisorStoreAheadCheck, up to schemaProbeScopeDeadline per scope), and
+// it takes the lock again just before it opens the city's socket.
+//
+// Unless the running supervisor reports that it is starting this city, the
+// hosting is unknown at once. While it does, this waits, within the city's
+// start budget (supervisorCityStartTimeout, the budget gc start and gc
+// register give the supervisor's start of a city), for the start to show
+// itself: the socket answering with identity, judged as any answer is, or the
+// supervisor reporting the city running. The wait reads the socket and the
+// supervisor's city list and never the lock, because a probe that holds the
+// lock at the instant the supervisor takes it fails that start. When the
+// supervisor's start ends without either (it failed, or the supervisor no
+// longer lists the city) or the budget runs out, the lock is probed once
+// more: still held, its holder is not the supervisor's start and the hosting
+// stays unknown; free, nothing holds the city.
+func awaitSupervisorStartHoldingLock(cityPath string, stdout io.Writer) (int, error) {
+	if !supervisorStartingCity(supervisorCityRunningHook(cityPath)) {
 		return 0, errControllerHostingUnknown
 	}
-	return 0, err
+	if stdout != nil {
+		fmt.Fprintln(stdout, "Supervisor is starting this city; waiting for its controller...") //nolint:errcheck // best-effort stdout
+	}
+	deadline := time.Now().Add(supervisorCityStartTimeout(cityPath))
+	for time.Now().Before(deadline) {
+		time.Sleep(supervisorCityPollInterval)
+		if pid, answered, err := answeringControllerConflict(controllerIdentityHook(cityPath)); answered {
+			return pid, err
+		}
+		running, status, known := supervisorCityRunningHook(cityPath)
+		if known && running {
+			return 0, nil
+		}
+		if !supervisorStartingCity(running, status, known) {
+			break
+		}
+	}
+	held, err := controllerLockHeld(cityPath)
+	if err != nil {
+		return 0, err
+	}
+	if held {
+		return 0, errControllerHostingUnknown
+	}
+	return 0, nil
 }
 
 // otherRegisteredCities returns the cities currently in the supervisor
@@ -359,7 +447,7 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 		return 1
 	}
 	if !supervisorAlreadyManagesCity(cityPath) {
-		if pid, err := ensureNoStandaloneController(cityPath); err != nil {
+		if pid, err := ensureNoStandaloneController(cityPath, stdout); err != nil {
 			switch {
 			case errors.Is(err, errControllerAlreadyRunning):
 				writeStandaloneControllerConflict(stderr, commandName, cityPath, pid)
@@ -586,7 +674,7 @@ func waitForSupervisorCity(cityPath string, wantRunning bool, timeout time.Durat
 			return nil
 		case known && !wantRunning:
 			return fmt.Errorf("city is still running under supervisor")
-		case known && wantRunning && status == "init_failed":
+		case known && wantRunning && status == supervisorCityStatusInitFailed:
 			// If the supervisor reports an init failure, surface the
 			// error immediately instead of polling until timeout.
 			if errMsg := supervisorCityErrorHook(cityPath); errMsg != "" {
@@ -656,6 +744,11 @@ func statusDisplayText(status string) string {
 type supervisorUnregisterOptions struct {
 	Force       bool
 	transaction *supervisorUnregisterTransaction
+	// retainControllerOwnership makes a successful unregister that waited
+	// for the supervisor-hosted controller to stop return with the
+	// controller lock still held, so the caller can retire the bead store
+	// before any controller can start for the city again.
+	retainControllerOwnership bool
 }
 
 type supervisorUnregisterState uint8
@@ -792,15 +885,35 @@ func unregisterCityFromSupervisorWithForce(cityPath string, stdout, stderr io.Wr
 	})
 }
 
+// unregisterCityFromSupervisorForStop is the gc stop form of the unregister:
+// when it had to wait for the supervisor to stop the city's controller, it
+// returns with the controller lock held (nil when nothing was waited on). The
+// caller must keep the lock through bead-store shutdown and then Close it.
+func unregisterCityFromSupervisorForStop(cityPath string, stdout, stderr io.Writer, commandName string, force bool, transaction *supervisorUnregisterTransaction) (bool, int, *os.File) {
+	return unregisterCityFromSupervisorRetainingOwnership(cityPath, stdout, stderr, commandName, supervisorUnregisterOptions{
+		Force:                     force,
+		transaction:               transaction,
+		retainControllerOwnership: true,
+	})
+}
+
 func unregisterCityFromSupervisorWithOptions(cityPath string, stdout, stderr io.Writer, commandName string, opts supervisorUnregisterOptions) (bool, int) {
+	handled, code, ownership := unregisterCityFromSupervisorRetainingOwnership(cityPath, stdout, stderr, commandName, opts)
+	if ownership != nil {
+		ownership.Close() //nolint:errcheck // releasing the flock cannot fail meaningfully
+	}
+	return handled, code
+}
+
+func unregisterCityFromSupervisorRetainingOwnership(cityPath string, stdout, stderr io.Writer, commandName string, opts supervisorUnregisterOptions) (bool, int, *os.File) {
 	cityPath = normalizePathForCompare(cityPath)
 	entry, registered, err := registeredCityEntry(cityPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", commandName, err) //nolint:errcheck // best-effort stderr
-		return false, 1
+		return false, 1, nil
 	}
 	if !registered {
-		return false, 0
+		return false, 0, nil
 	}
 
 	reg := supervisor.NewRegistry(supervisor.RegistryPath())
@@ -815,19 +928,19 @@ func unregisterCityFromSupervisorWithOptions(cityPath string, stdout, stderr io.
 		case controllerStopAcknowledged, controllerStopDefinitePreEntryUnavailable:
 		case controllerStopMayHaveEntered, controllerStopOutcomeInvalid:
 			fmt.Fprintf(stderr, "%s: %v\n", commandName, stopResult.failClosedError()) //nolint:errcheck // best-effort stderr
-			return true, 1
+			return true, 1, nil
 		default:
 			fmt.Fprintf(stderr, "%s: %v\n", commandName, stopResult.failClosedError()) //nolint:errcheck // best-effort stderr
-			return true, 1
+			return true, 1, nil
 		}
 	}
 	cityMissing, err := transaction.unregister(reg, entry, cityPath, stdout)
 	if err != nil {
 		if errors.Is(err, errSupervisorUnregisterAborted) {
-			return true, 1
+			return true, 1, nil
 		}
 		fmt.Fprintf(stderr, "%s: %v\n", commandName, err) //nolint:errcheck // best-effort stderr
-		return true, 1
+		return true, 1, nil
 	}
 
 	// If the city directory is gone, there's nothing to wait on or restore.
@@ -838,29 +951,40 @@ func unregisterCityFromSupervisorWithOptions(cityPath string, stdout, stderr io.
 	if cityMissing {
 		writeSupervisorUnregisterSuccess(stdout, entry)
 		if supervisorAliveHook() != 0 && reloadSupervisorHook(stdout, stderr) != 0 {
-			return true, 1
+			return true, 1, nil
 		}
-		return true, 0
+		return true, 0, nil
 	}
 
 	if supervisorAliveHook() != 0 {
 		if reloadSupervisorHook(stdout, stderr) != 0 {
 			writeSupervisorUnregisterRollback(stderr, commandName, "reconcile failed", transaction.rollback())
-			return true, 1
+			return true, 1, nil
 		}
 		if err := waitForSupervisorCityHook(cityPath, false, supervisorCityStopTimeout(cityPath), nil); err != nil {
 			writeSupervisorUnregisterRollback(stderr, commandName, err.Error(), transaction.rollback())
-			return true, 1
+			return true, 1, nil
 		}
 		if err := waitForSupervisorControllerStopHook(cityPath, supervisorCityStopTimeout(cityPath)); err != nil {
 			writeSupervisorUnregisterRollback(stderr, commandName, err.Error(), transaction.rollback())
-			return true, 1
+			return true, 1, nil
+		}
+		if opts.retainControllerOwnership {
+			ownership, err := claimStoppedControllerOwnership(cityPath)
+			if err != nil {
+				writeSupervisorUnregisterRollback(stderr, commandName, err.Error(), transaction.rollback())
+				return true, 1, nil
+			}
+			if ownsTransaction {
+				transaction.commit()
+			}
+			return true, 0, ownership
 		}
 	}
 	if ownsTransaction {
 		transaction.commit()
 	}
-	return true, 0
+	return true, 0, nil
 }
 
 var waitForSupervisorControllerStopHook = waitForSupervisorControllerStop

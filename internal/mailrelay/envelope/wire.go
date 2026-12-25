@@ -14,6 +14,11 @@ const Version = 1
 // MaxMailSize bounds the combined subject and body in bytes.
 const MaxMailSize = 256 * 1024
 
+// The private subject length has room above MaxMailSize. Its high bit
+// requests a turn without changing the label, size, or ordinary mail bytes.
+// Upgrade receivers first: older decoders reject a flagged length.
+const notifyBit uint32 = 1 << 31
+
 const (
 	maxCityID        = 40
 	maxLabelSize     = 1 + 3*2 + math.MaxUint16 + 2*maxCityID + 8
@@ -57,6 +62,7 @@ type Label struct {
 // Mail contains the private addresses and content. ID repeats the public message ID.
 type Mail struct {
 	From, To, Subject, Body, ID string
+	Notify                      bool
 }
 
 // Envelope pairs the clear routing label with the HPKE encapsulation and ciphertext.
@@ -98,7 +104,11 @@ func (m Mail) bytes() ([]byte, error) {
 	b := appendShort(nil, m.From)
 	b = appendShort(b, m.To)
 	b = appendShort(b, m.ID)
-	b = binary.BigEndian.AppendUint32(b, uint32(len(m.Subject)))
+	n := uint32(len(m.Subject))
+	if m.Notify {
+		n |= notifyBit
+	}
+	b = binary.BigEndian.AppendUint32(b, n)
 	b = append(b, m.Subject...)
 	return append(b, m.Body...), nil
 }
@@ -130,6 +140,8 @@ func parseMail(b []byte) (Mail, error) {
 		return Mail{}, ErrFormat
 	}
 	n := binary.BigEndian.Uint32(r.b)
+	m.Notify = n&notifyBit != 0
+	n &^= notifyBit
 	payload := r.b[4:]
 	if len(payload) > MaxMailSize {
 		return Mail{}, ErrSize

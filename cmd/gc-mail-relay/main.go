@@ -36,7 +36,7 @@ func newCommand() *cobra.Command {
 	serve := &cobra.Command{
 		Use: "serve", Short: "Listen for signed relay requests", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			for _, name := range []string{"listen", "store", "keys-dir", "hub", "max-wait", "posts-per-minute", "reload-interval", "registry-url", "registry-allow-empty"} {
+			for _, name := range []string{"listen", "store", "keys-dir", "allowed-pairs", "hub", "max-wait", "posts-per-minute", "reload-interval", "registry-url", "registry-allow-empty"} {
 				env := "GC_MAIL_RELAY_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
 				if value, ok := os.LookupEnv(env); ok && !cmd.Flags().Changed(name) {
 					if err := cmd.Flags().Set(name, value); err != nil {
@@ -50,7 +50,8 @@ func newCommand() *cobra.Command {
 	flags := serve.Flags()
 	flags.StringVar(&addr, "listen", "127.0.0.1:8080", "HTTP listen address")
 	flags.StringVar(&cfg.StorePath, "store", "", "SQLite store file")
-	flags.StringVar(&cfg.KeysDir, "keys-dir", "", "directory of trusted city signing keys")
+	flags.StringVar(&cfg.KeysDir, "keys-dir", "", "directory of trusted city signing keys, one <city>.pub each; it also holds the allowed-pairs file unless --allowed-pairs names another")
+	flags.StringVar(&cfg.AllowedPairs, "allowed-pairs", "", "file of the city pairs, besides the hub's, that may exchange mail: two lowercase city IDs per line, # starts a comment line; replace it atomically, since a bad copy changes nothing (default: allowed-pairs in --keys-dir)")
 	flags.StringVar(&cfg.Hub, "hub", "", "required hub city ID")
 	flags.DurationVar(&cfg.MaxWait, "max-wait", cfg.MaxWait, "longest queue wait (at most 300s)")
 	flags.IntVar(&cfg.PostsPerMinute, "posts-per-minute", cfg.PostsPerMinute, "new posts allowed per city per minute")

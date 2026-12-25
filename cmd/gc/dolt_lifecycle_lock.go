@@ -13,14 +13,22 @@ func openManagedDoltLifecycleLock(cityPath string) (*os.File, managedDoltRuntime
 	if err != nil {
 		return nil, managedDoltRuntimeLayout{}, err
 	}
+	f, err := openManagedDoltLifecycleLockAt(layout)
+	if err != nil {
+		return nil, managedDoltRuntimeLayout{}, err
+	}
+	return f, layout, nil
+}
+
+func openManagedDoltLifecycleLockAt(layout managedDoltRuntimeLayout) (*os.File, error) {
 	if err := os.MkdirAll(filepath.Dir(layout.LockFile), 0o755); err != nil {
-		return nil, managedDoltRuntimeLayout{}, fmt.Errorf("create managed dolt lock dir: %w", err)
+		return nil, fmt.Errorf("create managed dolt lock dir: %w", err)
 	}
 	f, err := os.OpenFile(layout.LockFile, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		return nil, managedDoltRuntimeLayout{}, fmt.Errorf("open managed dolt lock: %w", err)
+		return nil, fmt.Errorf("open managed dolt lock: %w", err)
 	}
-	return f, layout, nil
+	return f, nil
 }
 
 func tryManagedDoltLifecycleLock(f *os.File) (bool, error) {

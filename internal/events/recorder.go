@@ -39,11 +39,18 @@ const (
 )
 
 // FileRecorder appends events to a JSONL file. It uses O_APPEND for
-// cross-process safety, a mutex for in-process serialization, and a
-// bounded-wait advisory file lock (flock) for cross-process serialization.
+// cross-process safety, a mutex for in-process serialization, and bounded-wait
+// advisory file locks (flock) for cross-process serialization.
 // Recording errors are written to stderr and never returned.
 //
+// Every append and rotation runs under the stable sidecar lock
+// (<path>.lock, see lockLocked) and first re-points the recorder's handle
+// at the file the path names now, so a handle that another writer rotated away
+// is reopened instead of written into, and the size a rotation decides on, the
+// seq it continues from, and the file it renames are all the same live file.
+//
 // FileRecorder implements [Provider] — it can both record and read events.
+// NewReadOnlyFileProvider builds one that only reads.
 type FileRecorder struct {
 	mu     sync.Mutex
 	path   string
@@ -51,6 +58,14 @@ type FileRecorder struct {
 	seq    uint64
 	stderr io.Writer
 	closed bool
+
+	// lock is the open sidecar lock file (<path>.lock). Unlike the data file it
+	// is never renamed, so every recorder on the path contends on one inode.
+	// Nil for a read-only provider, which holds no file open at all.
+	lock *os.File
+	// readOnly marks a NewReadOnlyFileProvider: it reads and watches the log
+	// but refuses to record or rotate.
+	readOnly bool
 
 	// rotations tracks in-flight rotation goroutines so Close can
 	// drain them. Without this, callers that read events.jsonl
@@ -71,33 +86,10 @@ type FileRecorder struct {
 	recordCount           uint64
 	lastSizeCheck         time.Time
 
-	// followRotation makes a recorder that does not own rotation keep writing
-	// to the ACTIVE log after another recorder (or process) rotates it
-	// (WithFollowRotation): before each append the open handle is compared
-	// with the file now at path and reopened when the path was replaced or
-	// removed. Without it a secondary writer appends into the renamed
-	// rotating-* file, which is gzipped and unlinked, and its events vanish
-	// from every reader until restart.
-	followRotation bool
-	// beforeAnchorWrite, when set (tests only), runs inside rotateLocked after
-	// the new active log is opened and its flock taken, before the anchor
-	// event is written: the window a follower's append must not enter.
-	beforeAnchorWrite func()
-	// beforeAnchorLock, when set (tests only), runs inside rotateLocked after
-	// the old log is renamed and the new active log opened, before the
-	// anchor's flock is taken: where another writer may hold that lock.
-	beforeAnchorLock func()
-	// beforeAppendLock, when set (tests only), runs inside RecordAck and
-	// AppendBatch after the recorder mutex is held and before the active
-	// log's flock is taken: the window in which another recorder may rotate
-	// the log away.
-	beforeAppendLock func()
-
 	// skipSweep suppresses the one-shot startup sweep of orphaned rotating-*
-	// files (WithoutStartupSweep). Transient per-open recorders — the
-	// per-mutation class-store emitter is the one in tree — set it so they do
-	// not race the supervisor's long-lived recorder, which owns rotation
-	// recovery. It does NOT make the open scan-free: ReadLatestSeq consults
+	// files (WithoutStartupSweep). Every writer but the log's long-lived
+	// rotation owner (CLI commands, the per-mutation class-store emitter) sets
+	// it so it does not race the owner, which owns rotation recovery. It does NOT make the open scan-free: ReadLatestSeq consults
 	// the archives to continue the sequence, so every open reads the
 	// directory regardless. Crash recovery of orphaned rotating files is
 	// unchanged: the long-lived recorder still sweeps.
@@ -158,20 +150,6 @@ func WithoutStartupSweep() FileRecorderOption {
 	return func(r *FileRecorder) { r.skipSweep = true }
 }
 
-// WithFollowRotation makes a recorder that does not own rotation (typically
-// one opened with WithMaxSize(0) beside a long-lived rotating recorder on the
-// same path) follow the active log across rotations: every Record, RecordAck
-// and AppendBatch first checks whether its open handle still names the file
-// at path — one stat of the path and one of the handle — and reopens the path
-// when it was renamed away or removed. FileRecorder.rotateLocked only
-// reopens the rotating recorder's own handle, so without this a secondary
-// writer keeps appending into the archived file and its events silently
-// disappear from every reader (gf-4c9 row 6). Rotation itself stays the
-// owner's; this recorder never renames.
-func WithFollowRotation() FileRecorderOption {
-	return func(r *FileRecorder) { r.followRotation = true }
-}
-
 // RotationResult is returned by ForceRotate (and B-3's API endpoint)
 // describing the outcome of a single rotation. Field-stable contract:
 // downstream wire layers depend on these names.
@@ -227,6 +205,10 @@ type RotationResult struct {
 // truncateNulPaddedTail) and truncated back to the last complete line
 // before appends resume. Sweep failures are logged to stderr and do not
 // block the recorder from opening.
+//
+// It also opens, creating it if needed, the sidecar lock file <path>.lock
+// that every append and rotation serializes on (see lockLocked). The file is
+// empty and permanent; it holds no state, only the flock.
 func NewFileRecorder(path string, stderr io.Writer, opts ...FileRecorderOption) (*FileRecorder, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("creating event log directory: %w", err)
@@ -255,18 +237,67 @@ func NewFileRecorder(path string, stderr io.Writer, opts ...FileRecorderOption) 
 		}
 	}
 
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	maxSeq, err := ReadLatestSeq(path)
+	if err != nil {
+		return nil, err
+	}
+
+	file, err := openEventLog(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening event log: %w", err)
 	}
+	lock, err := openLockFile(path + ".lock")
+	if err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("opening event log lock: %w", err)
+	}
 
 	r.file = file
-	if err := r.seedSequenceLocked(); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
+	r.lock = lock
+	r.seq = maxSeq
 	return r, nil
 }
+
+// openEventLog opens the active log for appending, creating it if needed. It
+// is a variable so tests can fail the reopen a rotation does after its rename.
+var openEventLog = func(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+}
+
+// openLockFile opens, creating it if needed, the sidecar lock file. It opens
+// read-write, as beads.NewFileFlock does, because some filesystems (NFS among
+// them) emulate flock with byte-range locks that need a writable handle. It
+// falls back to read-only for an existing sidecar this user may not write
+// (another user beside a group-writable log), which a local flock accepts.
+func openLockFile(path string) (*os.File, error) {
+	lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	if err == nil {
+		return lock, nil
+	}
+	if readOnly, roErr := os.Open(path); roErr == nil {
+		return readOnly, nil
+	}
+	return nil, err
+}
+
+// RotationEnabled reports whether the recorder rotates the log on size, which
+// only the log's rotation owner does.
+func (r *FileRecorder) RotationEnabled() bool { return r.maxSize > 0 }
+
+// ReadOnly reports whether the recorder is a NewReadOnlyFileProvider.
+func (r *FileRecorder) ReadOnly() bool { return r.readOnly }
+
+// NewReadOnlyFileProvider returns a Provider over the event log at path that
+// holds no file open: List, ListTail, ListInFlight, LatestSeq and Watch read by
+// path exactly as a FileRecorder does, while Record and AppendBatch drop the
+// event with an error and ForceRotate refuses. Long-lived watchers use it so
+// they neither pin a rotated-away log on disk nor take part in rotation.
+func NewReadOnlyFileProvider(path string, stderr io.Writer) *FileRecorder {
+	return &FileRecorder{path: path, stderr: stderr, readOnly: true}
+}
+
+// errReadOnly reports a write or rotation against a NewReadOnlyFileProvider.
+var errReadOnly = errors.New("event log provider is read-only")
 
 // errRecorderClosed reports a Record/RecordAck against a closed recorder. Record
 // swallows it to preserve its historical silent-on-closed behavior; RecordAck
@@ -303,25 +334,26 @@ func (r *FileRecorder) RecordAck(e Event) error {
 	if r.closed {
 		return errRecorderClosed
 	}
-
-	r.maybeAutoRotateLocked()
-
-	if r.beforeAppendLock != nil {
-		r.beforeAppendLock()
+	if r.readOnly {
+		return errReadOnly
 	}
-	// Cross-process flock contention only — r.mu already serializes
-	// in-process callers, so this loop never spins for an in-process peer.
-	// The bounded wait drops the recorder if a dead writer is holding the
-	// lock instead of blocking forever and piling up processes.
-	fd, err := r.lockActiveLogLocked()
+
+	unlock, err := r.lockLocked()
 	if err != nil {
 		return fmt.Errorf("lock: %w", err)
 	}
 	defer func() {
-		if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
+		if err := unlock(); err != nil {
 			fmt.Fprintf(r.stderr, "events: unlock: %v\n", err) //nolint:errcheck // best-effort stderr
 		}
 	}()
+
+	r.maybeAutoRotateLocked()
+	if r.file == nil {
+		// The rotation renamed the log but could not reopen it (already
+		// reported); the next call's lockLocked reopens it.
+		return errors.New("event log is unavailable after a failed rotation")
+	}
 
 	if err := r.writeRecordLocked(&e); err != nil {
 		return err
@@ -344,17 +376,14 @@ func (r *FileRecorder) AppendBatch(batch []Event) (resultErr error) {
 	if r.closed {
 		return fmt.Errorf("recorder is closed")
 	}
-	if r.file == nil {
-		return fmt.Errorf("recorder file is unavailable")
+	if r.readOnly {
+		return errReadOnly
 	}
 	if len(batch) == 0 {
 		return nil
 	}
 
-	if r.beforeAppendLock != nil {
-		r.beforeAppendLock()
-	}
-	fd, err := r.lockActiveLogLocked()
+	unlock, err := r.lockLocked()
 	if err != nil {
 		return fmt.Errorf("lock: %w", err)
 	}
@@ -363,12 +392,12 @@ func (r *FileRecorder) AppendBatch(batch []Event) (resultErr error) {
 		if !unlockPending {
 			return
 		}
-		if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
+		if err := unlock(); err != nil {
 			resultErr = errors.Join(resultErr, fmt.Errorf("unlock: %w", err))
 		}
 	}()
 
-	latest, err := readLatestActiveSeq(r.path)
+	latest, err := latestLiveSeq(r.path)
 	if err != nil {
 		return fmt.Errorf("latest seq: %w", err)
 	}
@@ -390,10 +419,124 @@ func (r *FileRecorder) AppendBatch(batch []Event) (resultErr error) {
 	r.recordCount += uint64(len(batch))
 
 	unlockPending = false
-	if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
+	if err := unlock(); err != nil {
 		return fmt.Errorf("unlock: %w", err)
 	}
 	return nil
+}
+
+// lockLocked takes the cross-process locks every append and rotation runs
+// under and returns the function that releases them. The caller must hold r.mu.
+//
+// Order is fixed: the sidecar lock first, then the data file's own flock.
+// The sidecar is what serializes this binary's writers and rotators: rotation
+// renames the data file, so a lock on the data inode stops excluding anyone
+// the moment the file is rotated, while the sidecar's inode never changes.
+// Holding it, lockLocked re-points the handle at the file the path names now
+// (reopenIfReplacedLocked), so nothing below ever appends to, sizes, or
+// rotates on a stale handle. The data-file flock is kept for older binaries,
+// which lock only the data file: taking it too still serializes appends with
+// them. They never take the sidecar, so the two orders cannot deadlock. An
+// older binary also rotates under the data-file lock alone, so the file can be
+// renamed while this recorder waits for that lock; once it holds it, it checks
+// the handle again and, if it was replaced, starts over on the new file.
+//
+// Both waits are bounded so a dead writer holding a lock drops the event
+// instead of piling up blocked processes.
+//
+// The returned unlock releases the flock on whatever r.file is by then (a
+// rotation closes the old handle, which drops its flock, and locks the new
+// one), then the sidecar. A rotation owner that found its handle replaced
+// warns once both are released, so the warning never holds up other writers.
+func (r *FileRecorder) lockLocked() (unlock func() error, err error) {
+	lockFd := int(r.lock.Fd())
+	if err := lockRecorderFile(lockFd, r.lock.Name()); err != nil {
+		return nil, err
+	}
+	replaced := false
+	unlockSidecar := func() error {
+		err := syscall.Flock(lockFd, syscall.LOCK_UN)
+		if replaced && r.maxSize > 0 {
+			fmt.Fprintf(r.stderr, "events: rotating recorder found %s replaced by another writer; reopened the active log\n", r.path) //nolint:errcheck // best-effort stderr
+		}
+		return err
+	}
+	const maxAttempts = 3
+	for attempt := 1; ; attempt++ {
+		reopened, err := r.reopenIfReplacedLocked()
+		replaced = replaced || reopened
+		if err != nil {
+			return nil, errors.Join(err, unlockSidecar())
+		}
+		fd := int(r.file.Fd())
+		if err := lockDataFile(fd, r.path); err != nil {
+			return nil, errors.Join(err, unlockSidecar())
+		}
+		same, err := r.handleNamesPathLocked()
+		if err == nil && same {
+			return func() error {
+				var err error
+				if r.file != nil {
+					err = syscall.Flock(int(r.file.Fd()), syscall.LOCK_UN)
+				}
+				return errors.Join(err, unlockSidecar())
+			}, nil
+		}
+		if unlockErr := syscall.Flock(fd, syscall.LOCK_UN); unlockErr != nil || err != nil {
+			return nil, errors.Join(err, unlockErr, unlockSidecar())
+		}
+		if attempt == maxAttempts {
+			return nil, errors.Join(fmt.Errorf("event log %s was replaced on each of %d lock attempts", r.path, maxAttempts), unlockSidecar())
+		}
+	}
+}
+
+// lockDataFile takes the data file's own flock. It is a variable so tests can
+// stand in for an older binary that rotates the log while this recorder waits.
+var lockDataFile = lockRecorderFile
+
+// reopenIfReplacedLocked makes r.file the file r.path names now. On a mismatch
+// (another writer rotated the log, or it is mid-rotation and the path is
+// briefly absent) it reopens the path, creating it if needed, closes the stale
+// handle, and reports true. It also reopens a nil handle, which a rotation that
+// renamed the log but could not reopen it leaves behind; that is this
+// recorder's own doing, so it reports false. The caller must hold r.mu and the
+// sidecar lock.
+func (r *FileRecorder) reopenIfReplacedLocked() (bool, error) {
+	if r.file != nil {
+		same, err := r.handleNamesPathLocked()
+		if err != nil || same {
+			return false, err
+		}
+	}
+	file, err := openEventLog(r.path)
+	if err != nil {
+		return false, fmt.Errorf("reopening event log: %w", err)
+	}
+	stale := r.file
+	r.file = file
+	if stale == nil {
+		return false, nil
+	}
+	_ = stale.Close() // nothing is written through the stale handle again
+	return true, nil
+}
+
+// handleNamesPathLocked reports whether r.file is the file r.path names now,
+// by device and inode. An absent path names no file. The caller must hold r.mu.
+func (r *FileRecorder) handleNamesPathLocked() (bool, error) {
+	held, err := r.file.Stat()
+	if err != nil {
+		return false, fmt.Errorf("stat event log handle: %w", err)
+	}
+	current, err := os.Stat(r.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat event log: %w", err)
+	}
+	return os.SameFile(held, current), nil
 }
 
 func lockRecorderFile(fd int, path string) error {
@@ -452,10 +595,12 @@ func writeBatch(writer io.Writer, data []byte) error {
 // flock. Returns an error on marshal or write failure; the caller
 // decides whether to log to stderr or surface it.
 func (r *FileRecorder) writeRecordLocked(e *Event) error {
-	if latest, err := readLatestActiveSeq(r.path); err == nil && latest > r.seq {
-		r.seq = latest
-	} else if err != nil {
+	latest, err := latestLiveSeq(r.path)
+	if err != nil {
 		return fmt.Errorf("latest seq: %w", err)
+	}
+	if latest > r.seq {
+		r.seq = latest
 	}
 	r.seq++
 	e.Seq = r.seq
@@ -493,145 +638,13 @@ func encodeAndWriteRecord(w io.Writer, e *Event) error {
 	return nil
 }
 
-// followRotationMaxReopens bounds how many times one append will reopen the
-// active log after proving, under its flock, that the handle it locked no
-// longer names the file at the path. One reopen is the steady state (the
-// owner rotated once between two appends); the bound only keeps a path that
-// is rotated away again and again from spinning the append forever.
-const followRotationMaxReopens = 8
-
-// lockActiveLogLocked takes the active log's flock on r.file — the lock every
-// appender and the owner's rotation share — and returns the locked fd. With
-// r.mu held.
-//
-// For a following recorder (WithFollowRotation) it also proves, UNDER that
-// lock, that the locked handle still names the file at r.path, and reopens
-// and re-locks when it does not: the owner renames the active log away under
-// the same flock (rotateLocked), so a handle that is validated after the
-// lock is taken either is the active log — and stays it until this append
-// unlocks — or is the renamed segment, which the owner is free to compress
-// and remove and which this append therefore never touches. A check made
-// BEFORE the lock proved nothing: a rotation landing between the check and
-// the append left the follower appending to a descriptor whose file was
-// already removed, RecordAck answered nil, and no reader could recover the
-// event (gf-4c9 round 2, finding 1b). An error here means the append did
-// not happen.
-func (r *FileRecorder) lockActiveLogLocked() (int, error) {
-	for reopens := 0; ; reopens++ {
-		fd := int(r.file.Fd())
-		if err := lockRecorderFile(fd, r.path); err != nil {
-			return 0, err
-		}
-		if !r.followRotation {
-			return fd, nil
-		}
-		atPath, err := r.handleIsAtPathLocked()
-		if err == nil && atPath {
-			return fd, nil
-		}
-		if uerr := syscall.Flock(fd, syscall.LOCK_UN); uerr != nil {
-			fmt.Fprintf(r.stderr, "events: follow rotation: unlock rotated handle: %v\n", uerr) //nolint:errcheck // best-effort stderr
-		}
-		if err != nil {
-			return 0, fmt.Errorf("follow rotation: %w", err)
-		}
-		if reopens >= followRotationMaxReopens {
-			return 0, fmt.Errorf("follow rotation: %s was rotated away %d times during one append", r.path, reopens)
-		}
-		if err := r.reopenActiveLogLocked(); err != nil {
-			return 0, fmt.Errorf("follow rotation: %w", err)
-		}
-	}
-}
-
-// handleIsAtPathLocked reports whether r.file is the file now at r.path. A
-// missing path (the owner renamed the log and has not reopened it yet) reads
-// as false; any other stat error is returned, since the handle can then be
-// neither proven nor disproven.
-func (r *FileRecorder) handleIsAtPathLocked() (bool, error) {
-	current, err := os.Stat(r.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, fmt.Errorf("stat %s: %w", r.path, err)
-	}
-	held, err := r.file.Stat()
-	if err != nil {
-		return false, fmt.Errorf("stat held handle of %s: %w", r.path, err)
-	}
-	return os.SameFile(current, held), nil
-}
-
-// reopenActiveLogLocked is the follower's reopen: it replaces r.file with a
-// fresh append handle on r.path (creating the file when the owner has not
-// reopened it yet) and re-seeds the cached sequence. With r.mu held.
-func (r *FileRecorder) reopenActiveLogLocked() error {
-	reopened, err := os.OpenFile(r.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return fmt.Errorf("reopen %s: %w", r.path, err)
-	}
-	if err := r.file.Close(); err != nil {
-		fmt.Fprintf(r.stderr, "events: follow rotation: close rotated handle: %v\n", err) //nolint:errcheck // best-effort stderr
-	}
-	r.file = reopened
-	return r.seedSequenceLocked()
-}
-
-// seedSequenceLocked establishes the sequence floor on initial attachment and
-// reopen, including segments renamed away but not yet archived or anchored.
-// With r.mu held, or before the recorder is published to callers.
-func (r *FileRecorder) seedSequenceLocked() error {
-	floor, err := latestSeqIncludingInFlight(r.path)
-	if err != nil {
-		return err
-	}
-	if floor > r.seq {
-		r.seq = floor
-	}
-	return nil
-}
-
-// latestSeqIncludingInFlight is ReadLatestSeq plus the rotating-* files a
-// rotation leaves between its rename and its gzip: the sequence floor a
-// writer must respect while the owner is mid-rotation. Active-log read errors
-// propagate just as they do from ReadLatestSeq.
-//
-// The rotating-* files are read FIRST and the archives (ReadLatestSeq)
-// second: gzipAndArchive publishes the archive (rename of its temp file)
-// before it removes the rotating file, so a compression that completes
-// between the two reads is seen by one of them — the rotating file by the
-// first, or the archive by the second. The other order could miss the
-// segment on both reads and hand a follower an archived sequence number
-// (codex round 5, gf-4c9 row 6).
-func latestSeqIncludingInFlight(path string) (uint64, error) {
-	var floor uint64
-	if entries, err := os.ReadDir(filepath.Dir(path)); err == nil {
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			if _, _, last, ok := parseRotatingBasename(e.Name()); ok && last > floor {
-				floor = last
-			}
-		}
-	}
-	seq, err := ReadLatestSeq(path)
-	if err != nil {
-		return 0, err
-	}
-	if seq > floor {
-		floor = seq
-	}
-	return floor, nil
-}
-
 // maybeAutoRotateLocked is the size-gated rotation hook on the
 // Record() hot path. It returns immediately if size-triggered
 // rotation is disabled (MaxSize <= 0) or if neither the
 // records-since-check nor the time-since-check threshold has been
-// crossed. On a check, it stats the active file and triggers
-// rotateLocked if size has exceeded MaxSize.
+// crossed. On a check, it stats the active file at the path (which
+// lockLocked has just made r.file) and triggers rotateLocked if size
+// has exceeded MaxSize. The caller must hold r.mu and lockLocked's locks.
 //
 // Rotation failures are logged to stderr — Record's contract is
 // best-effort and a failed rotation must not block subsequent
@@ -653,7 +666,7 @@ func (r *FileRecorder) maybeAutoRotateLocked() {
 	}
 	r.lastSizeCheck = time.Now()
 
-	info, err := r.file.Stat()
+	info, err := os.Stat(r.path)
 	if err != nil {
 		fmt.Fprintf(r.stderr, "events: rotation: size check: %v\n", err) //nolint:errcheck // best-effort stderr
 		return
@@ -676,53 +689,56 @@ func (r *FileRecorder) ForceRotate() (RotationResult, error) {
 	if r.closed {
 		return RotationResult{}, fmt.Errorf("recorder is closed")
 	}
+	if r.readOnly {
+		return RotationResult{}, errReadOnly
+	}
+	unlock, err := r.lockLocked()
+	if err != nil {
+		return RotationResult{}, fmt.Errorf("lock: %w", err)
+	}
+	defer func() {
+		if err := unlock(); err != nil {
+			fmt.Fprintf(r.stderr, "events: unlock: %v\n", err) //nolint:errcheck // best-effort stderr
+		}
+	}()
 	return r.rotateLocked()
 }
 
 // rotateLocked performs the close+rename+open+anchor sequence. It
-// must be called with r.mu held. The caller is responsible for
-// checking r.closed.
+// must be called with r.mu and lockLocked's locks held, so r.file is
+// the file the path names and no other recorder can append or rotate
+// meanwhile. The caller is responsible for checking r.closed.
+//
+// The anchor's seq is floored at the archived window's last seq + 1,
+// so a recorder whose own counter lags the log cannot reissue seqs
+// the archive already holds. An anchor above last + 1 means this
+// recorder issued seqs that are not in the file it is archiving, i.e.
+// they were written somewhere else and lost; that is reported.
 //
 // On success, the prior active log is renamed to
 // events.jsonl.rotating-<ts> and a background goroutine compresses
 // it to its canonical archive basename. The result's Done channel
-// closes when that goroutine finishes.
+// closes when that goroutine finishes. The rename never replaces an
+// existing rotating file (only an older binary's lockless rotation in
+// the same second over the same window can produce one): the rotation
+// fails instead, and the next size check retries under a new timestamp.
 func (r *FileRecorder) rotateLocked() (RotationResult, error) {
-	// The old active log is renamed UNDER its flock — the lock every
-	// appender takes (RecordAck, AppendBatch, and a follower proving its
-	// handle in lockActiveLogLocked) — so no append can land in it between
-	// the sequence-window read below and the rename: an append that holds
-	// the lock finishes before the rename and is inside the window; one that
-	// takes it after the rename finds the path renamed away and reopens.
-	// Without this the window read, the rename and a follower's append were
-	// unordered, and an acknowledged append could land in a file that was
-	// then compressed and removed (gf-4c9 round 2, finding 1b). The lock is
-	// released by the Close after the rename, or explicitly on each earlier
-	// return.
-	oldFD := int(r.file.Fd())
-	if err := lockRecorderFile(oldFD, r.path); err != nil {
-		return RotationResult{}, fmt.Errorf("locking active log for rotation: %w", err)
-	}
-	unlockOld := func() {
-		if err := syscall.Flock(oldFD, syscall.LOCK_UN); err != nil {
-			fmt.Fprintf(r.stderr, "events: rotation: unlock active log: %v\n", err) //nolint:errcheck // best-effort stderr
-		}
-	}
-
 	info, err := r.file.Stat()
 	if err != nil {
-		unlockOld()
 		return RotationResult{}, fmt.Errorf("stat active log: %w", err)
 	}
 	if info.Size() == 0 {
-		unlockOld()
 		return RotationResult{Rotated: false, Reason: "active log is empty"}, nil
 	}
 
 	first, last, err := readSeqWindow(r.path)
 	if err != nil {
-		unlockOld()
 		return RotationResult{}, fmt.Errorf("reading seq window: %w", err)
+	}
+	// Floor now, before any step below can fail and return: a recorder whose
+	// counter lags the log must never continue below the window it archives.
+	if r.seq < last {
+		r.seq = last
 	}
 
 	ts := time.Now().UTC()
@@ -731,38 +747,36 @@ func (r *FileRecorder) rotateLocked() (RotationResult, error) {
 	archivePath := filepath.Join(dir, archiveBase)
 	rotatingPath := filepath.Join(dir, formatRotatingBasename(ts, first, last))
 
-	if err := os.Rename(r.path, rotatingPath); err != nil {
-		// The handle is still open on the un-renamed log: keep it, release
-		// the lock, and let the next Record retry the rotation.
-		unlockOld()
-		return RotationResult{}, fmt.Errorf("renaming active log: %w", err)
-	}
-	// Closing the renamed log releases its flock: a follower waiting on it
-	// now locks, finds the path renamed away, and reopens.
 	if err := r.file.Close(); err != nil {
-		fmt.Fprintf(r.stderr, "events: rotation: close renamed log: %v\n", err) //nolint:errcheck // best-effort stderr
+		return RotationResult{}, fmt.Errorf("closing active log: %w", err)
 	}
 	r.file = nil
 
-	newFile, err := os.OpenFile(r.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err := renameNoReplace(r.path, rotatingPath); err != nil {
+		// Try to recover: re-open the original path. If that also
+		// fails, mark the recorder closed so subsequent Record calls
+		// drop cleanly instead of dereferencing a nil file under
+		// maybeAutoRotateLocked.
+		if newF, openErr := openEventLog(r.path); openErr == nil {
+			r.file = newF
+		} else {
+			r.closed = true
+		}
+		return RotationResult{}, fmt.Errorf("renaming active log: %w", err)
+	}
+
+	newFile, err := openEventLog(r.path)
 	if err != nil {
-		// Mark the recorder closed so subsequent Record calls drop cleanly
-		// instead of dereferencing a nil file under maybeAutoRotateLocked.
-		r.closed = true
 		return RotationResult{}, fmt.Errorf("opening new active log: %w", err)
 	}
 	r.file = newFile
 	r.recordCount = 0
 	r.lastSizeCheck = time.Now()
-	// The renamed log's last sequence is the floor for everything written
-	// after it. A following recorder advances the log without this owner's
-	// cached sequence seeing it, so the cached value can sit BELOW the
-	// window just read; writing the anchor from it reused a sequence the
-	// archive holds, and every later owner event overlapped the archive too
-	// — a watcher past that point discarded them all (gf-4c9 round 2,
-	// finding 1a).
-	if last > r.seq {
-		r.seq = last
+	// Older binaries lock only the data file; lock the fresh one too so the
+	// anchor is not interleaved with one of their appends. lockLocked's
+	// unlock releases it.
+	if err := lockDataFile(int(newFile.Fd()), r.path); err != nil {
+		fmt.Fprintf(r.stderr, "events: rotation: lock new active log: %v\n", err) //nolint:errcheck // best-effort stderr
 	}
 
 	payload := RotatedPayload{
@@ -780,18 +794,17 @@ func (r *FileRecorder) rotateLocked() (RotationResult, error) {
 		Message: fmt.Sprintf("rotated to %s", archiveBase),
 		Payload: payloadBytes,
 	}
-	// The anchor is published under the new active log's flock, the same
-	// lock every appender takes (RecordAck, AppendBatch, and a follower that
-	// just reopened this file). Without it a follower and this owner could
-	// both read the empty new log, allocate the same sequence number and
-	// append, and sequence-based readers would discard one of the two as a
-	// duplicate (codex round 3, gf-4c9 row 6).
-	// The renamed segment's compression starts BEFORE the anchor is
-	// attempted: once the rename has happened the segment must reach its
-	// archive name whatever the anchor's fate, or it stays stranded as a
-	// rotating-* file that plain readers do not see until a startup sweep
-	// and that no later rotation retries (codex round 4; the pre-existing
-	// anchor-write failure path had the same hole).
+	if err := r.writeRecordLocked(&anchor); err != nil {
+		return RotationResult{}, fmt.Errorf("writing anchor event: %w", err)
+	}
+	if anchor.Seq != last+1 {
+		fmt.Fprintf(r.stderr, "events: rotation: anchor seq %d is not archived last seq %d + 1; seqs %d-%d were issued but are not in %s\n", //nolint:errcheck // best-effort stderr
+			anchor.Seq, last, last+1, anchor.Seq-1, r.path)
+	}
+	if err := r.file.Sync(); err != nil {
+		fmt.Fprintf(r.stderr, "events: rotation: sync new active log: %v\n", err) //nolint:errcheck // best-effort stderr
+	}
+
 	done := make(chan struct{})
 	retainAge := r.archiveRetainAge
 	r.rotations.Add(1)
@@ -807,27 +820,6 @@ func (r *FileRecorder) rotateLocked() (RotationResult, error) {
 			fmt.Fprintf(r.stderr, "events: rotation: archive retention: %v\n", err) //nolint:errcheck // best-effort stderr
 		}
 	}()
-
-	if r.beforeAnchorLock != nil {
-		r.beforeAnchorLock()
-	}
-	anchorFD := int(r.file.Fd())
-	if err := lockRecorderFile(anchorFD, r.path); err != nil {
-		return RotationResult{}, fmt.Errorf("locking new active log for the anchor event: %w", err)
-	}
-	if r.beforeAnchorWrite != nil {
-		r.beforeAnchorWrite()
-	}
-	writeErr := r.writeRecordLocked(&anchor)
-	if err := syscall.Flock(anchorFD, syscall.LOCK_UN); err != nil {
-		fmt.Fprintf(r.stderr, "events: rotation: unlock new active log: %v\n", err) //nolint:errcheck // best-effort stderr
-	}
-	if writeErr != nil {
-		return RotationResult{}, fmt.Errorf("writing anchor event: %w", writeErr)
-	}
-	if err := r.file.Sync(); err != nil {
-		fmt.Fprintf(r.stderr, "events: rotation: sync new active log: %v\n", err) //nolint:errcheck // best-effort stderr
-	}
 
 	return RotationResult{
 		Rotated:            true,
@@ -975,14 +967,20 @@ func (r *FileRecorder) Close() error {
 	r.closed = true
 	file := r.file
 	r.file = nil
+	lock := r.lock
+	r.lock = nil
 	r.mu.Unlock()
 
 	r.rotations.Wait()
 
-	if file == nil {
-		return nil
+	var lockErr error
+	if lock != nil {
+		lockErr = lock.Close()
 	}
-	return file.Close()
+	if file == nil {
+		return lockErr
+	}
+	return errors.Join(file.Close(), lockErr)
 }
 
 // WaitForRotations blocks until every in-flight rotation goroutine
@@ -1037,6 +1035,13 @@ type fileWatcher struct {
 	bfReader   *segmentReader
 	bfCatchUp  bool // true while draining a mid-watch rotation catch-up
 	catchUpErr int  // consecutive catch-up failures, for backoff
+
+	// tailCaughtUp is set by stepRotation when this poll's stat found the
+	// committed inode exactly as long as the read offset, and consumed by the
+	// stepTail that follows: there is no byte to read, so the tail skips the
+	// open. An idle follower then pays one stat per poll instead of an open,
+	// stat, seek, read and close.
+	tailCaughtUp bool
 
 	closeOnce sync.Once
 }
@@ -1129,6 +1134,7 @@ func (w *fileWatcher) ctxErr() error {
 // more batches remain, or a transient error backed off) and cont=false when no
 // rotation is in progress and Next should tail the active file.
 func (w *fileWatcher) stepRotation() (cont bool, err error) {
+	w.tailCaughtUp = false
 	info, statErr := os.Stat(w.path)
 	if statErr != nil {
 		return false, nil // let stepTail surface any real read error
@@ -1145,6 +1151,7 @@ func (w *fileWatcher) stepRotation() (cont bool, err error) {
 		if w.offset > info.Size() {
 			w.offset = 0
 		}
+		w.tailCaughtUp = w.offset == info.Size()
 		return false, nil
 	}
 
@@ -1192,6 +1199,13 @@ func (w *fileWatcher) backoffCatchUp(cerr error) error {
 // it defers to rotation catch-up without advancing. The strictly-monotonic
 // maxSeq guard drops any overlap re-read after a rewind or catch-up.
 func (w *fileWatcher) stepTail() error {
+	if w.tailCaughtUp {
+		// stepRotation's stat this poll saw nothing past the offset. Bytes that
+		// land after that stat are read by the next poll, exactly as bytes that
+		// land just after a read always were.
+		w.tailCaughtUp = false
+		return nil
+	}
 	evts, newOffset, matched, err := readActiveTail(w.path, w.offset, w.inode)
 	if err != nil {
 		return err

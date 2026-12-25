@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api/genclient"
+	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
 )
 
@@ -18,6 +19,10 @@ const apiTimeout = 30 * time.Second
 // problemIdempotencyMismatch is the city API's code for a key reused with
 // another request body.
 const problemIdempotencyMismatch = "idempotency-mismatch"
+
+// problemMailNotFound is the city API's code for a mail it does not hold, an
+// archived one included. A city that is not running answers 404 without it.
+const problemMailNotFound = "mail-not-found"
 
 // detailRecipientNotFound starts the city API's 400 detail when the address
 // names no recipient: the words of the session lookup the route answers with.
@@ -29,6 +34,9 @@ type filingKind int
 const (
 	// filingRetry: not filed; the place stays and the mail is tried again.
 	filingRetry filingKind = iota
+	// Only a mail-specific refusal may start the hold timer.
+	filingAmbiguous
+	filingTooLarge
 	// filingFiled: the city holds the mail.
 	filingFiled
 	// filingMismatch: the sender city reused an id with other content; the
@@ -88,20 +96,39 @@ func (c *cityMail) file(ctx context.Context, key, senderCity string, m envelope.
 		return r
 	case code == http.StatusUnprocessableEntity && problemCode(resp.ApplicationproblemJSON422) == problemIdempotencyMismatch:
 		return filingResult{kind: filingMismatch, detail: status}
+	case code == http.StatusRequestEntityTooLarge,
+		code == http.StatusBadRequest && problemDetail(resp.ApplicationproblemJSON400) == mail.StoreSizeDetail,
+		code == http.StatusUnprocessableEntity && (problemDetail(resp.ApplicationproblemJSON422) == mail.StoreSizeDetail || len(m.Body) > maxStoreBody):
+		return filingResult{kind: filingTooLarge, detail: status + problemSuffix(resp)}
 	case mailFault(code, resp):
 		return filingResult{kind: filingRefused, detail: status + problemSuffix(resp)}
+	case code == http.StatusBadRequest:
+		detail := problemDetail(resp.ApplicationproblemJSON400)
+		if strings.HasPrefix(detail, "ambiguous session identifier") || strings.HasPrefix(detail, "ambiguous address") || strings.HasPrefix(detail, "configured named session conflict") {
+			return filingResult{kind: filingAmbiguous, detail: status + problemSuffix(resp)}
+		}
 	}
 	return filingResult{kind: filingRetry, detail: status + problemSuffix(resp)}
 }
 
+// lookUp asks the city what became of a filed mail: read, or not to be found.
+// Both are false when the mail waits in the inbox or the city cannot say.
+func (c *cityMail) lookUp(ctx context.Context, id string) (read, missing bool) {
+	resp, err := c.client.GetV0CityByCityNameMailByIdWithResponse(ctx, c.city, id, nil)
+	if err != nil {
+		return false, false
+	}
+	return resp.JSON200 != nil && resp.JSON200.Read, problemCode(resp.ApplicationproblemJSON404) == problemMailNotFound
+}
+
 // mailFault reports whether the city's answer puts the fault in the mail
-// itself: too large, malformed, or addressed to no recipient. Every other
+// itself: malformed or addressed to no recipient. Every other
 // answer, a refusal included, can pass: the city's store was down, the
 // address named two sessions for a moment, or the agent is not let in yet.
 // That mail stays at the relay.
 func mailFault(code int, resp *genclient.SendMailResponse) bool {
 	switch code {
-	case http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+	case http.StatusUnprocessableEntity:
 		return true
 	case http.StatusBadRequest:
 		return strings.HasPrefix(problemDetail(resp.ApplicationproblemJSON400), detailRecipientNotFound)

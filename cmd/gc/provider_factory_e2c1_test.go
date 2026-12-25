@@ -153,6 +153,10 @@ func runE2c1ProviderFailureHelper(t *testing.T, cityPath, markerPath string) {
 	}
 	defer func() { shutdownBeadsProviderForStop = oldShutdown }()
 
+	// gc start's schema probe prints a progress line when it passes its slow
+	// threshold; an empty probe keeps the exact stderr below deterministic.
+	stubStartSchemaProbe(t, schemaProbeResult{})
+
 	startStderr := "gc start: warmup: 1 check(s) failed (Warning); see mail to mayor and `gc doctor` for details\n" +
 		"gc start: " + e2c1ProviderConstructionFailure + "\n" + startSummaryLine(startSummary{
 		PID:      currentSupervisorPID(),

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -42,10 +43,13 @@ func filingKey(senderCity, id string) string {
 
 // inbound is the receiving side's durable state.
 type inbound struct {
-	dir   string
-	owner placeOwner
-	place int64
-	seen  map[string]int64 // filing key -> Unix second first filed
+	seenMu     sync.Mutex
+	dir        string
+	owner      placeOwner
+	place      int64
+	generation string
+	hold       *filingHold
+	seen       map[string]int64 // filing key -> Unix second first filed
 }
 
 // placeOwner is whose a saved place is. A place counts only for the city it
@@ -57,9 +61,12 @@ type placeOwner struct {
 }
 
 type placeRecord struct {
-	Place int64  `json:"place"`
-	City  string `json:"city,omitempty"`
-	Relay string `json:"relay,omitempty"`
+	Generation string      `json:"generation,omitempty"`
+	Legacy     bool        `json:"legacy,omitempty"`
+	Hold       *filingHold `json:"hold,omitempty"`
+	Place      int64       `json:"place"`
+	City       string      `json:"city,omitempty"`
+	Relay      string      `json:"relay,omitempty"`
 }
 
 // ownerChange names why a saved place does not belong to owner, or is "".
@@ -71,6 +78,8 @@ func (p placeRecord) ownerChange(owner placeOwner) string {
 		return "city-changed"
 	case p.Relay != owner.Relay:
 		return "relay-changed"
+	case p.Place > 0 && p.Generation == "" && !p.Legacy:
+		return "generation-unrecorded"
 	}
 	return ""
 }
@@ -112,21 +121,29 @@ func loadInbound(dir string, owner placeOwner) (*inbound, *placeReset, error) {
 	}
 	reason := p.ownerChange(owner)
 	if reason == "" {
+		in.generation, in.hold = p.Generation, p.Hold
+		if in.hold != nil && in.hold.Reason == "" {
+			in.hold.Reason = "ambiguous-recipient"
+		}
 		return in, nil, nil
 	}
-	if err := in.reset(); err != nil {
+	if err := in.reset(""); err != nil {
 		return nil, nil, err
 	}
 	return in, &placeReset{from: p.Place, reason: reason}, nil
 }
 
 func (in *inbound) hasSeen(key string, now time.Time) bool {
+	in.seenMu.Lock()
+	defer in.seenMu.Unlock()
 	at, ok := in.seen[key]
 	return ok && now.Sub(time.Unix(at, 0)) < seenFor
 }
 
 // remember records a filed mail and saves the list before anything else.
 func (in *inbound) remember(key string, now time.Time) error {
+	in.seenMu.Lock()
+	defer in.seenMu.Unlock()
 	in.seen[key] = now.Unix()
 	for k, at := range in.seen {
 		if now.Sub(time.Unix(at, 0)) >= seenFor {
@@ -144,22 +161,34 @@ func (in *inbound) advance(number int64) error {
 	if err := writeJSON(filepath.Join(in.dir, placeFile), in.record(number)); err != nil {
 		return err
 	}
-	in.place = number
+	in.place, in.hold = number, nil
 	return nil
 }
 
 // reset starts the place over from zero.
-func (in *inbound) reset() error {
-	if err := writeJSON(filepath.Join(in.dir, placeFile), in.record(0)); err != nil {
+func (in *inbound) reset(generation string) error {
+	if err := writeJSON(filepath.Join(in.dir, placeFile), placeRecord{City: in.owner.City, Relay: in.owner.Relay, Generation: generation}); err != nil {
 		return err
 	}
-	in.place = 0
+	in.place, in.generation, in.hold = 0, generation, nil
 	return nil
 }
 
 // record is the place as saved, with its owner.
 func (in *inbound) record(place int64) placeRecord {
-	return placeRecord{Place: place, City: in.owner.City, Relay: in.owner.Relay}
+	return placeRecord{Place: place, City: in.owner.City, Relay: in.owner.Relay, Generation: in.generation, Legacy: in.generation == ""}
+}
+
+// saveGeneration remembers the first generation even on an empty read.
+// Restarting must not let the agent acknowledge a different, older queue.
+func (in *inbound) saveGeneration(generation string) error {
+	p := in.record(in.place)
+	p.Generation, p.Legacy, p.Hold = generation, false, in.hold
+	if err := writeJSON(filepath.Join(in.dir, placeFile), p); err != nil {
+		return err
+	}
+	in.generation = generation
+	return nil
 }
 
 // readJSON fills v from path and reports whether the file was there; a
@@ -189,11 +218,13 @@ func writeJSON(path string, v any) error {
 	return nil
 }
 
-// ensureStateDir makes the state folder and its peers folder, closed to the
-// group and others.
+// ensureStateDir makes the state folder and its folders for peers and owed
+// tells, closed to the group and others.
 func ensureStateDir(dir string) error {
-	if err := os.MkdirAll(filepath.Join(dir, peersDir), privateDirMode); err != nil {
-		return fmt.Errorf("making state folder: %w", err)
+	for _, name := range []string{peersDir, tellsDir} {
+		if err := os.MkdirAll(filepath.Join(dir, name), privateDirMode); err != nil {
+			return fmt.Errorf("making state folder: %w", err)
+		}
 	}
 	return nil
 }

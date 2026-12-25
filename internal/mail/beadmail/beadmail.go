@@ -9,6 +9,7 @@
 package beadmail
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -218,6 +219,16 @@ func (p *Provider) sendWithExtraMetadata(from, to, subject, body string, extra m
 // matches: the dedup horizon is the previous message's live lifetime by design
 // (see [mail.DedupSender]).
 func (p *Provider) SendDeduped(from, to, subject, body, key string) (mail.Message, bool, error) {
+	return p.sendDeduped(from, to, subject, body, key, false)
+}
+
+// SendDedupedIncludingArchived recognizes a committed delivery even when
+// the recipient archived it before the sender could retry.
+func (p *Provider) SendDedupedIncludingArchived(from, to, subject, body, key string) (mail.Message, bool, error) {
+	return p.sendDeduped(from, to, subject, body, key, true)
+}
+
+func (p *Provider) sendDeduped(from, to, subject, body, key string, includeClosed bool) (mail.Message, bool, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return mail.Message{}, false, fmt.Errorf("beadmail send: dedup key is required")
@@ -225,7 +236,7 @@ func (p *Provider) SendDeduped(from, to, subject, body, key string) (mail.Messag
 	if to == "" {
 		return mail.Message{}, false, fmt.Errorf("beadmail send: recipient is required")
 	}
-	existing, err := p.messagesWithKey(mail.DedupKeyMetadataKey, key, false)
+	existing, err := p.messagesWithKey(mail.DedupKeyMetadataKey, key, includeClosed)
 	if err != nil {
 		return mail.Message{}, false, fmt.Errorf("beadmail send: dedup probe for key %q: %w", key, err)
 	}
@@ -242,8 +253,8 @@ func (p *Provider) SendDeduped(from, to, subject, body, key string) (mail.Messag
 	return msg, false, nil
 }
 
-// CLI dedup matches open notifications for a mailbox. City API filing keys
-// also match archived messages and survive until the message is purged.
+// CLI dedup matches open notifications. Delivery retries and city API
+// filing keys also match archived messages until the message is purged.
 func (p *Provider) messagesWithKey(field, key string, includeClosed bool) ([]beads.Bead, error) {
 	q := beads.ListQuery{
 		Type:          messageBeadType,
@@ -423,13 +434,47 @@ func (p *Provider) Get(id string) (mail.Message, error) {
 	if err != nil {
 		return mail.Message{}, beadmailError("get", err)
 	}
+	return messageOfBead(b)
+}
+
+// messageOfBead is Get's answer for a bead the store returned.
+func messageOfBead(b beads.Bead) (mail.Message, error) {
 	if b.Type != messageBeadType {
-		return mail.Message{}, fmt.Errorf("beadmail get: bead %s is type %q, not message", id, b.Type)
+		return mail.Message{}, fmt.Errorf("beadmail get: bead %s is type %q, not message", b.ID, b.Type)
 	}
 	if isRemovedMessageBead(b) {
 		return mail.Message{}, beadmailError("get", beads.ErrNotFound)
 	}
 	return beadToMessage(b), nil
+}
+
+// GetResult is what Get returns for one id.
+type GetResult struct {
+	Message mail.Message
+	Err     error
+}
+
+// GetMany returns what Get would return for ids, by id, in one store read. An
+// archived message is among them, with Get's mail.ErrNotFound. An id the read
+// did not return is left out.
+func (p *Provider) GetMany(ids []string) (map[string]GetResult, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := p.store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth, Live: true})
+	if err != nil {
+		return nil, beadmailError("get", err)
+	}
+	results := make(map[string]GetResult, len(rows))
+	for _, b := range rows {
+		// A store can hold one id in two rows. Get answers with the first.
+		if _, answered := results[b.ID]; answered {
+			continue
+		}
+		msg, err := messageOfBead(b)
+		results[b.ID] = GetResult{Message: msg, Err: err}
+	}
+	return results, nil
 }
 
 // Read retrieves a message by ID and marks it as read (adds "read" label).
@@ -719,6 +764,112 @@ func (p *Provider) Check(recipient string) ([]mail.Message, error) {
 	return p.filterMessages(recipient, false)
 }
 
+// CheckRecipients returns unread messages matching any recipient route in one
+// message-bead read without marking them read. Empty recipients return no
+// messages.
+func (p *Provider) CheckRecipients(recipients []string) ([]mail.Message, error) {
+	if len(recipients) == 0 {
+		return nil, nil
+	}
+	return p.filterMessagesForRecipients(recipients, false)
+}
+
+// maxRouteReads is how many routes OpenRoutes reads one by one. A seat has up to
+// three (its id, alias and session name); one with a longer alias history is
+// read by a single unfiltered list.
+const maxRouteReads = 3
+
+// RouteMail is the open mail of a fixed set of recipient routes, read once.
+type RouteMail struct {
+	open []beads.Bead
+}
+
+// OpenRoutes reads the open mail addressed to exactly these routes. It is for a
+// caller that holds the recipient's own session record and so knows every
+// route (session.RecipientRoutesFromInfo): no session is looked up, and up to
+// maxRouteReads routes are each asked of the store by assignee, so that other
+// recipients' mail is not fetched.
+func (p *Provider) OpenRoutes(routes []string) (*RouteMail, error) {
+	routes = appendRecipientRoutes(nil, routes)
+	if len(routes) == 0 {
+		return &RouteMail{}, nil
+	}
+	query := beads.ListQuery{Type: messageBeadType, Status: "open", TierMode: beads.TierBoth, Live: true, BDListOnly: true}
+	queries := make([]beads.ListQuery, 0, len(routes))
+	if len(routes) > maxRouteReads {
+		query.Assignees = routes
+		queries = append(queries, query)
+	} else {
+		for _, route := range routes {
+			query.Assignee = route
+			queries = append(queries, query)
+		}
+	}
+
+	results := make([][]beads.Bead, len(queries))
+	errs := make([]error, len(queries))
+	var reads sync.WaitGroup
+	for i, q := range queries {
+		reads.Go(func() { results[i], errs[i] = p.store.List(q) })
+	}
+	reads.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, fmt.Errorf("beadmail: listing beads: %w", err)
+	}
+
+	mailbox := &RouteMail{}
+	seen := make(map[string]bool)
+	for _, rows := range results {
+		for _, b := range rows {
+			if b.Status == "open" && matchesRecipientRoute(routes, b.Assignee) && !seen[b.ID] {
+				seen[b.ID] = true
+				mailbox.open = append(mailbox.open, b)
+			}
+		}
+	}
+	sort.SliceStable(mailbox.open, func(i, j int) bool {
+		a, b := mailbox.open[i], mailbox.open[j]
+		if a.CreatedAt.Equal(b.CreatedAt) {
+			return a.ID < b.ID
+		}
+		return a.CreatedAt.Before(b.CreatedAt)
+	})
+	return mailbox, nil
+}
+
+// For returns the part of the mail that is addressed to routes.
+func (m *RouteMail) For(routes []string) *RouteMail {
+	part := &RouteMail{}
+	for _, b := range m.open {
+		if matchesRecipientRoute(routes, b.Assignee) {
+			part.open = append(part.open, b)
+		}
+	}
+	return part
+}
+
+// Unread returns the mail Check returns, oldest first.
+func (m *RouteMail) Unread() []mail.Message {
+	return m.messages(func(b beads.Bead) bool { return !hasLabel(b.Labels, "read") })
+}
+
+// AutoHandoffs returns the mail CheckAutoHandoffs returns, oldest first.
+func (m *RouteMail) AutoHandoffs() []mail.Message { return m.messages(isUnreadAutoHandoff) }
+
+func (m *RouteMail) messages(keep func(beads.Bead) bool) []mail.Message {
+	var out []mail.Message
+	for _, b := range m.open {
+		if keep(b) {
+			out = append(out, beadToMessage(b))
+		}
+	}
+	return out
+}
+
+func isUnreadAutoHandoff(b beads.Bead) bool {
+	return !hasLabel(b.Labels, "read") && hasLabel(b.Labels, mail.AutoHandoffLabel) && hasLabel(b.Labels, mail.ArchiveAfterInjectLabel)
+}
+
 // CheckAutoHandoffs returns unread continuation mail carrying both labels that
 // opt it into automatic SessionStart delivery. It deliberately excludes normal
 // mail so a recycle does not duplicate the UserPromptSubmit inbox injection.
@@ -730,11 +881,7 @@ func (p *Provider) CheckAutoHandoffs(recipients []string) ([]mail.Message, error
 	}
 	var messages []mail.Message
 	for _, b := range candidates {
-		if b.Status != "open" ||
-			(len(routes) > 0 && !matchesRecipientRoute(routes, b.Assignee)) ||
-			hasLabel(b.Labels, "read") ||
-			!hasLabel(b.Labels, mail.AutoHandoffLabel) ||
-			!hasLabel(b.Labels, mail.ArchiveAfterInjectLabel) {
+		if b.Status != "open" || (len(routes) > 0 && !matchesRecipientRoute(routes, b.Assignee)) || !isUnreadAutoHandoff(b) {
 			continue
 		}
 		messages = append(messages, beadToMessage(b))
@@ -988,6 +1135,7 @@ func readMessagesBefore(store beads.Store, before time.Time, limit int) ([]beads
 		Limit:         limit,
 		Sort:          beads.SortCreatedAsc,
 		TierMode:      beads.TierBoth,
+		BDListOnly:    true,
 	})
 }
 
@@ -1018,33 +1166,94 @@ const RetentionSweepCloseReason = "mail gc-swept: read mail bead past gc retenti
 // (see the nudge+mail sweep) honors it exactly. Beads that are no longer open
 // when revisited are skipped without consuming the limit.
 //
+// A sweep closes its mail in batches and ends after readSweepTimeLimit, because
+// the controller waits for it: what is left is due again in the next sweep.
+//
 // Errors are split by severity so callers can preserve fatal-vs-recoverable
 // handling: listErr is the fatal candidate-listing failure (no beads were
 // swept), while closeErrs holds the per-bead metadata/close failures that do not
 // abort the sweep. Returns the number of beads closed.
 func SweepReadMessagesBefore(store beads.MailStore, cutoff time.Time, limit int, closeReason string) (closed int, closeErrs []error, listErr error) {
+	deadline := time.Now().Add(readSweepTimeLimit)
+	return sweepReadMessages(store, cutoff, limit, closeReason, func() bool { return !time.Now().Before(deadline) })
+}
+
+const (
+	// readSweepBatch is how many mails a sweep closes with one store call.
+	readSweepBatch = 50
+	// readSweepTimeLimit bounds one sweep. The batch that is running when it
+	// passes is finished.
+	readSweepTimeLimit = 20 * time.Second
+)
+
+func sweepReadMessages(store beads.MailStore, cutoff time.Time, limit int, closeReason string, timeUp func() bool) (closed int, closeErrs []error, listErr error) {
 	candidates, err := readMessagesBefore(store.Store, cutoff, limit)
 	if err != nil {
 		return 0, nil, err
 	}
+	var due []string
 	for _, b := range candidates {
-		if limit > 0 && closed >= limit {
-			break
+		if b.Status == "open" {
+			due = append(due, b.ID)
 		}
-		if b.Status != "open" {
+	}
+	if limit > 0 && len(due) > limit {
+		due = due[:limit]
+	}
+	for len(due) > 0 && !timeUp() {
+		batch := due[:min(len(due), readSweepBatch)]
+		due = due[len(batch):]
+		if closeReadMessages(store, batch, closeReason) == nil {
+			closed += len(batch)
 			continue
 		}
-		if err := store.SetMetadata(b.ID, "close_reason", closeReason); err != nil {
-			closeErrs = append(closeErrs, fmt.Errorf("mail %s: set close_reason: %w", b.ID, err))
-			continue
+		// One mail that cannot be closed fails its batch. Each is then closed on
+		// its own, and reports its own error.
+		for _, id := range batch {
+			if timeUp() {
+				break
+			}
+			if err := closeReadMessage(store, id, closeReason); err != nil {
+				closeErrs = append(closeErrs, err)
+				continue
+			}
+			closed++
 		}
-		if err := store.Close(b.ID); err != nil {
-			closeErrs = append(closeErrs, fmt.Errorf("mail %s: close: %w", b.ID, err))
-			continue
-		}
-		closed++
 	}
 	return closed, closeErrs, nil
+}
+
+// closeReadMessages closes ids with one close. It fails unless all of them are
+// closed afterwards.
+func closeReadMessages(store beads.MailStore, ids []string, closeReason string) error {
+	if _, err := store.CloseAll(ids, map[string]string{"close_reason": closeReason}); err != nil {
+		return err
+	}
+	// bd close can report success and leave a bead open (gastownhall/beads#3948).
+	// Like the single close, take only a row that says so as proof of it.
+	rows, err := store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		return nil
+	}
+	for _, b := range rows {
+		if b.Status != "closed" {
+			return fmt.Errorf("mail %s: closed, but its status is %q", b.ID, b.Status)
+		}
+	}
+	return nil
+}
+
+func closeReadMessage(store beads.MailStore, id, closeReason string) error {
+	if b, err := store.Get(id); err == nil && b.Status == "closed" {
+		return nil // the failed batch had closed it
+	}
+	if err := store.SetMetadata(id, "close_reason", closeReason); err != nil {
+		return fmt.Errorf("mail %s: set close_reason: %w", id, err)
+	}
+	if err := store.Close(id); err != nil {
+		return fmt.Errorf("mail %s: close: %w", id, err)
+	}
+	return nil
 }
 
 // CountReadMessagesBefore returns how many read message beads SweepReadMessagesBefore
@@ -1077,8 +1286,9 @@ func CountReadMessagesBefore(store beads.MailStore, cutoff time.Time, limit int)
 // message beads make the strip a no-op in practice, but it preserves the
 // retention delete semantics). Beads with a zero or not-yet-past CreatedAt are
 // skipped. Per-bead delete failures are joined and returned without aborting the
-// sweep; returns the number of beads purged.
-func PurgeReadMessageWisps(store beads.MailStore, cutoff time.Time) (int, error) {
+// sweep; returns the number of beads purged. No further bead is begun once ctx
+// has ended.
+func PurgeReadMessageWisps(ctx context.Context, store beads.MailStore, cutoff time.Time) (int, error) {
 	entries, err := store.List(beads.ListQuery{
 		Type:          messageBeadType,
 		Metadata:      map[string]string{mail.ReadMetadataKey: "true"},
@@ -1092,6 +1302,9 @@ func PurgeReadMessageWisps(store beads.MailStore, cutoff time.Time) (int, error)
 	var deleteErr error
 	live := beads.HandlesFor(store.Store).Live
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			break
+		}
 		if entry.CreatedAt.IsZero() || !entry.CreatedAt.Before(cutoff) {
 			continue
 		}
@@ -1270,10 +1483,14 @@ func recipientRoutesByHistoricalAlias(sessions []session.Info, recipient string,
 func (p *Provider) recipientRoutesForAll(recipients []string) []string {
 	var routes []string
 	for _, recipient := range recipients {
-		recipientRoutes := p.recipientRoutes(recipient)
-		for _, route := range recipientRoutes {
-			routes = appendRecipientRoute(routes, route)
-		}
+		routes = appendRecipientRoutes(routes, p.recipientRoutes(recipient))
+	}
+	return routes
+}
+
+func appendRecipientRoutes(routes, more []string) []string {
+	for _, route := range more {
+		routes = appendRecipientRoute(routes, route)
 	}
 	return routes
 }
@@ -1362,19 +1579,20 @@ func beadToMessage(b beads.Bead) mail.Message {
 		read = false
 	}
 	return mail.Message{
-		ID:            b.ID,
-		From:          from,
-		FromSessionID: b.Metadata[fromSessionIDMetadataKey],
-		To:            to,
-		ToSessionID:   b.Metadata[toSessionIDMetadataKey],
-		Subject:       b.Title,
-		Body:          b.Description,
-		CreatedAt:     b.CreatedAt,
-		Read:          read,
-		ThreadID:      extractLabel(b.Labels, "thread:"),
-		ReplyTo:       extractLabel(b.Labels, "reply-to:"),
-		Priority:      extractPriority(b.Labels),
-		CC:            extractCC(b.Labels),
+		ID:             b.ID,
+		From:           from,
+		FromSessionID:  b.Metadata[fromSessionIDMetadataKey],
+		DeliveredKeyID: b.Metadata[mail.DeliveredKeyIDMetadataKey],
+		To:             to,
+		ToSessionID:    b.Metadata[toSessionIDMetadataKey],
+		Subject:        b.Title,
+		Body:           b.Description,
+		CreatedAt:      b.CreatedAt,
+		Read:           read,
+		ThreadID:       extractLabel(b.Labels, "thread:"),
+		ReplyTo:        extractLabel(b.Labels, "reply-to:"),
+		Priority:       extractPriority(b.Labels),
+		CC:             extractCC(b.Labels),
 	}
 }
 

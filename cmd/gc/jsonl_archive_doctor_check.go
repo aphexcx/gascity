@@ -1,15 +1,39 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/git"
+)
+
+const (
+	// archiveCreationWait bounds how long the check waits for an archive that
+	// lacks a part git init makes. The first jsonl-export run of a fresh city
+	// creates the archive in the background, which takes well under a second,
+	// and several seconds on a machine under load.
+	archiveCreationWait = 10 * time.Second
+	archiveCreationPoll = 50 * time.Millisecond
+)
+
+var (
+	// gitMessageStart matches the start of a line that is git's own message. A
+	// line without it can be the rest of a value with a line break in it.
+	gitMessageStart = regexp.MustCompile(`^(?:fatal|error|warning): `)
+	// gitValueOnward matches a line of git's from its first value on. git puts
+	// the values it prints in quotes; a word that looks like an address counts
+	// as one without them.
+	gitValueOnward = regexp.MustCompile(`'.*|\S*(?:://|@).*`)
 )
 
 // jsonlArchiveState mirrors the keys the jsonl-export.sh script persists in
@@ -28,6 +52,8 @@ type jsonlArchiveDoctorCheck struct {
 	getenv func(string) string
 	// git command override for tests. nil means use exec.Command("git", ...).
 	runGit func(dir string, args ...string) ([]byte, error)
+	// sleep override for tests. nil means use time.Sleep.
+	sleep func(time.Duration)
 }
 
 func newJsonlArchiveDoctorCheck(cityPath string) *jsonlArchiveDoctorCheck {
@@ -56,8 +82,80 @@ func (c *jsonlArchiveDoctorCheck) git(dir string, args ...string) ([]byte, error
 	// so the archive remote query resolves from the archive repo passed via -C,
 	// not a parent repository inherited from a pre-commit hook or nested worktree
 	// (which would report push-mode health for the wrong repository).
-	cmd.Env = git.SanitizedEnv()
+	// The ceiling keeps git from answering for a repository around the archive,
+	// such as a city under version control, when the archive itself is broken.
+	// The C locale keeps git's messages in the form describeGitFailure reads.
+	cmd.Env = append(git.SanitizedEnv(), "LC_ALL=C", "GIT_CEILING_DIRECTORIES="+archiveParent(dir))
 	return cmd.Output()
+}
+
+// archiveParent returns the absolute folder git would look in after the
+// archive itself. git starts from the archive's physical path, so symbolic
+// links are resolved first.
+func archiveParent(archiveRepo string) string {
+	if resolved, err := filepath.EvalSymlinks(archiveRepo); err == nil {
+		archiveRepo = resolved
+	}
+	if abs, err := filepath.Abs(archiveRepo); err == nil {
+		archiveRepo = abs
+	}
+	return filepath.Dir(archiveRepo)
+}
+
+// archiveIncomplete reports whether the archive lacks a part that git needs to
+// call it a repository. git init makes .git first and objects last.
+func archiveIncomplete(archiveRepo string) bool {
+	for _, part := range []string{"HEAD", "refs", "objects"} {
+		if _, err := os.Lstat(filepath.Join(archiveRepo, ".git", part)); errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForArchive gives an incomplete archive up to archiveCreationWait to
+// become whole, and at most half the time the doctor leaves this check: the
+// doctor reports a check it had to abandon as advisory, not as blocking. It
+// returns at once for an archive that has all its parts, broken or not.
+func (c *jsonlArchiveDoctorCheck) waitForArchive(ctx *doctor.CheckContext, archiveRepo string) {
+	sleep := c.sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	runCtx := ctx.Context
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+	limit := archiveCreationWait
+	if deadline, ok := runCtx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline)/2)
+	}
+	for waited := time.Duration(0); archiveIncomplete(archiveRepo); waited += archiveCreationPoll {
+		if waited >= limit || runCtx.Err() != nil {
+			return
+		}
+		sleep(archiveCreationPoll)
+	}
+}
+
+// describeGitFailure renders a failed git call on one line with git's own
+// words. It shows each message up to the first value in it: a value can be a
+// remote's address, and an address can hold a password.
+func describeGitFailure(err error) string {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return err.Error()
+	}
+	var lines []string
+	for _, line := range strings.Split(string(exitErr.Stderr), "\n") {
+		if gitMessageStart.MatchString(line) {
+			lines = append(lines, gitValueOnward.ReplaceAllString(line, "<not shown>"))
+		}
+	}
+	if len(lines) == 0 {
+		return err.Error()
+	}
+	return fmt.Sprintf("%v: %s", err, strings.Join(lines, "; "))
 }
 
 // resolveStateFile mirrors the precedence rules embedded in jsonl-export.sh:
@@ -153,7 +251,7 @@ func (c *jsonlArchiveDoctorCheck) archiveHasOrigin(archiveRepo string) (bool, er
 	return false, nil
 }
 
-func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
+func (c *jsonlArchiveDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 	r := &doctor.CheckResult{Name: c.Name()}
 
 	archiveRepo := c.resolveArchiveRepo()
@@ -176,6 +274,7 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 	}
 
 	if archiveDirExists {
+		c.waitForArchive(ctx, archiveRepo)
 		if _, err := os.Stat(filepath.Join(archiveRepo, ".git")); err != nil {
 			r.Status = doctor.StatusError
 			r.Message = fmt.Sprintf("archive repo at %s is malformed (no .git)", archiveRepo)
@@ -198,8 +297,11 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 	hasOrigin, err := c.archiveHasOrigin(archiveRepo)
 	if err != nil {
 		r.Status = doctor.StatusError
-		r.Message = fmt.Sprintf("querying archive remotes: %v", err)
+		r.Message = fmt.Sprintf("querying archive remotes: %s", describeGitFailure(err))
 		r.FixHint = fmt.Sprintf(`run "git -C %s remote -v" to diagnose`, archiveRepo)
+		if archiveIncomplete(archiveRepo) {
+			r.FixHint = fmt.Sprintf("move %s aside so the next export run recreates it", archiveRepo)
+		}
 		return r
 	}
 

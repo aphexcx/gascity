@@ -232,6 +232,13 @@ func loadProviderSessionSnapshot(ctx sessionProviderContext) *sessionBeadSnapsho
 	if ctx.cityPath == "" || ctx.providerName == "acp" {
 		return nil
 	}
+	// The provider a prompt hook builds acts on the hook's own session alone, so
+	// that session's record decides its transport.
+	if activePromptHook.Load() != nil {
+		if seat, err := readOwnSeat(ctx.cityPath); err == nil {
+			return newSessionBeadSnapshotFromInfos([]session.Info{seat.info})
+		}
+	}
 	store, err := openSessionProviderStore(ctx.cityPath)
 	if err != nil {
 		return nil
@@ -1007,32 +1014,64 @@ func fastEventsProviderName() string {
 //   - "fake" → in-memory fake (all ops succeed)
 //   - "fail" → broken fake (all ops return errors)
 //   - "exec:<script>" → user-supplied script (absolute path or PATH lookup)
-//   - default → file-backed JSONL provider
+//   - default → file-backed JSONL provider that never rotates
+//     (newSecondaryFileEventsRecorder); only the city's controller rotates
+//
+// On failure it returns a nil provider and an error: the file-backed branch
+// must not hand back the *events.FileRecorder directly, because a failed open
+// boxes a typed nil into the events.Provider interface, where it reads as
+// non-nil to every caller's nil guard.
 func newEventsProviderForName(v, eventsPath string, stderr io.Writer) (events.Provider, error) {
 	cityPath, _ := resolveCity() // standalone exec providers need no city
-	return newEventsProviderForNameWithConfig(cityPath, v, eventsPath, stderr, config.EventsConfig{})
+	return newEventsProviderForCity(cityPath, v, eventsPath, stderr)
 }
 
-// newEventsProviderForNameWithConfig builds the events provider for an
-// already-resolved provider name. On failure it returns a nil provider and an
-// error: the file-backed branch must not hand back the *events.FileRecorder
-// directly, because a failed open boxes a typed nil into the events.Provider
-// interface, where it reads as non-nil to every caller's nil guard.
-func newEventsProviderForNameWithConfig(cityPath, v, eventsPath string, stderr io.Writer, eventsCfg config.EventsConfig) (events.Provider, error) {
+// newEventsProviderForCity is newEventsProviderForName for a caller that
+// already holds the city path: an exec: provider validates its script against
+// the city that selected it (eventsexec.NewProviderForCity).
+func newEventsProviderForCity(cityPath, v, eventsPath string, stderr io.Writer) (events.Provider, error) {
+	if p, ok := newNonFileEventsProvider(cityPath, v, stderr); ok {
+		return p, nil
+	}
+	recorder, err := newSecondaryFileEventsRecorder(eventsPath, stderr)
+	if err != nil {
+		return nil, err
+	}
+	return recorder, nil
+}
+
+// newEventsReaderForName is newEventsProviderForName for callers that only
+// read and watch: the file-backed branch is events.NewReadOnlyFileProvider,
+// which holds no write handle, so a long-lived watcher neither pins a
+// rotated-away log on disk nor takes part in rotation.
+func newEventsReaderForName(v, eventsPath string, stderr io.Writer) (events.Provider, error) {
+	cityPath, _ := resolveCity() // standalone exec providers need no city
+	return newEventsReaderForCity(cityPath, v, eventsPath, stderr)
+}
+
+// newEventsReaderForCity is newEventsReaderForName for a caller that already
+// holds the city path.
+func newEventsReaderForCity(cityPath, v, eventsPath string, stderr io.Writer) (events.Provider, error) {
+	if p, ok := newNonFileEventsProvider(cityPath, v, stderr); ok {
+		return p, nil
+	}
+	return events.NewReadOnlyFileProvider(eventsPath, stderr), nil
+}
+
+// newNonFileEventsProvider builds the providers that carry no file handle
+// (exec:, fake, fail). ok is false for the file-backed default. An exec:
+// provider is bound to cityPath, the city that selected it.
+func newNonFileEventsProvider(cityPath, v string, stderr io.Writer) (events.Provider, bool) {
 	if strings.HasPrefix(v, "exec:") {
-		return eventsexec.NewProviderForCity(strings.TrimPrefix(v, "exec:"), stderr, cityPath), nil
+		return eventsexec.NewProviderForCity(strings.TrimPrefix(v, "exec:"), stderr, cityPath), true
 	}
 	switch v {
 	case "fake":
-		return events.NewFake(), nil
+		return events.NewFake(), true
 	case "fail":
-		return events.NewFailFake(), nil
+		return events.NewFailFake(), true
 	default:
-		recorder, err := newFileEventsRecorder(eventsPath, eventsCfg, stderr)
-		if err != nil {
-			return nil, err
-		}
-		return recorder, nil
+		return nil, false
 	}
 }
 
@@ -1090,46 +1129,12 @@ func cliFactoryEventsRecorder(cityPath string, cfg *config.City) events.Recorder
 	return recorder
 }
 
-// newCLIFactoryRecorder opens the recorder behind cliFactoryEventsRecorder.
-//
-// The file-backed branch deliberately bypasses newFileEventsRecorder's rotation
-// options: the controller already holds one long-lived rotating recorder on
-// <city>/.gc/events.jsonl (cmd_start.go), and a city must keep exactly one.
-// FileRecorder.rotateLocked is close + rename + reopen on its own handle, so a
-// second rotating writer leaves the first appending into a rotating-* file that
-// gets gzipped away. events.WithMaxSize(0) makes this a secondary writer that
-// never rotates, and events.WithoutStartupSweep keeps it from racing the
-// long-lived recorder mid-rotation — a concurrent sweep can double-gzip the
-// same in-flight rotating-* file through a shared .tmp path. The same
-// asymmetry cuts the other way: when the long-lived recorder rotates, THIS
-// recorder's cached handle still names the renamed rotating-* file, so every
-// later worker event would be appended into the archive and vanish from the
-// readers until the process restarts (the memo below keeps it for the process
-// lifetime). events.WithFollowRotation makes it re-check the path before
-// each append and reopen the fresh active log (gf-4c9 row 6; upstream issue
-// filed from the fork). Neither option makes the open free: NewFileRecorder
-// reads the log directory either way, to continue the sequence past the
-// archives.
-//
-// The exec:/fake/fail branches carry no file handle at all, so they stay on the
-// shared newEventsProviderForNameWithConfig resolution.
+// newCLIFactoryRecorder opens the recorder behind cliFactoryEventsRecorder: a
+// secondary writer that never rotates (see newSecondaryFileEventsRecorder).
+// It keeps writing to the active log across the owner's rotations through
+// FileRecorder's handle identity check.
 func newCLIFactoryRecorder(cityPath string, eventsCfg config.EventsConfig, eventsPath string) (events.Recorder, error) {
-	v := eventsCfg.Provider
-	if strings.HasPrefix(v, "exec:") || v == "fake" || v == "fail" {
-		return newEventsProviderForNameWithConfig(cityPath, v, eventsPath, io.Discard, eventsCfg)
-	}
-	recorder, err := events.NewFileRecorder(
-		eventsPath,
-		io.Discard,
-		events.WithMaxSize(0),
-		events.WithoutStartupSweep(),
-		events.WithFollowRotation(),
-	)
-	if err != nil {
-		// Never box a typed-nil *events.FileRecorder into events.Recorder.
-		return nil, err
-	}
-	return recorder, nil
+	return newEventsProviderForCity(cityPath, eventsCfg.Provider, eventsPath, io.Discard)
 }
 
 // newUsageSinkByName returns a usage.Sink for the resolved provider name.
@@ -1252,8 +1257,66 @@ func eventsFileRecorderOptions(eventsCfg config.EventsConfig, stderr io.Writer) 
 	}
 }
 
+// newFileEventsRecorder opens the city's rotation owner: the one long-lived
+// recorder that applies [events.rotation] and sweeps rotation leftovers on
+// open. Exactly one process per log may own it — the supervisor (its per-city
+// recorder and its own log) or, without a supervisor, the standalone
+// controller that holds .gc/controller.lock. Every other writer uses
+// newSecondaryFileEventsRecorder. Two rotators no longer lose events (the
+// recorder serializes rotation on a sidecar lock and reopens a replaced
+// handle), but older binaries do not, so a city keeps exactly one.
 func newFileEventsRecorder(eventsPath string, eventsCfg config.EventsConfig, stderr io.Writer) (*events.FileRecorder, error) {
 	return events.NewFileRecorder(eventsPath, stderr, eventsFileRecorderOptions(eventsCfg, stderr)...)
+}
+
+// newSecondaryFileEventsRecorder opens a writer on a log some other process
+// owns: CLI commands, per-mutation emitters, and in-process helpers beside
+// the owner. events.WithMaxSize(0) means it never rotates — a short-lived
+// recorder that opened its handle before the owner rotated would otherwise
+// size-check that stale handle on its first write and rotate the owner's fresh
+// log (mc-zndi7.58). events.WithoutStartupSweep keeps it from racing the
+// owner's in-flight rotation: a concurrent sweep can double-gzip the same
+// rotating-* file through a shared .tmp path. Neither option makes the open
+// free: NewFileRecorder reads the log directory either way, to continue the
+// sequence past the archives.
+func newSecondaryFileEventsRecorder(eventsPath string, stderr io.Writer) (*events.FileRecorder, error) {
+	return events.NewFileRecorder(eventsPath, stderr, events.WithMaxSize(0), events.WithoutStartupSweep())
+}
+
+// The openers below name each place that opens a city's events.jsonl, so
+// the role each one takes (rotation owner or secondary writer) is pinned by
+// a test rather than left to a call site.
+
+// openSupervisorCityEventsRecorder opens the supervisor's long-lived recorder
+// for one of its cities: the city's rotation owner.
+//
+// TODO(mc-zndi7.61): the supervisor opens this before it acquires the city's
+// controller.lock, so for that window it can sweep and rotate beside a
+// standalone controller that holds the lock and owns rotation itself.
+func openSupervisorCityEventsRecorder(cityPath string, eventsCfg config.EventsConfig, stderr io.Writer) (*events.FileRecorder, error) {
+	return newFileEventsRecorder(filepath.Join(cityPath, ".gc", "events.jsonl"), eventsCfg, stderr)
+}
+
+// openSupervisorEventsRecorder opens the supervisor's own log under
+// runtimeDir, which only the supervisor writes: it owns rotation.
+func openSupervisorEventsRecorder(runtimeDir string, stderr io.Writer) (*events.FileRecorder, error) {
+	return newFileEventsRecorder(filepath.Join(runtimeDir, "events.jsonl"), config.EventsConfig{}, stderr)
+}
+
+// openStandaloneCityEventsRecorder opens gc start's recorder. Holding
+// .gc/controller.lock makes the standalone controller the log's rotation
+// owner; a one-shot start is just another writer.
+func openStandaloneCityEventsRecorder(cityPath string, eventsCfg config.EventsConfig, holdsControllerLock bool, stderr io.Writer) (*events.FileRecorder, error) {
+	if holdsControllerLock {
+		return newFileEventsRecorder(filepath.Join(cityPath, ".gc", "events.jsonl"), eventsCfg, stderr)
+	}
+	return openCityEventsLog(cityPath, stderr)
+}
+
+// openCityEventsLog opens a city's events.jsonl as a secondary writer, for
+// CLI commands and in-process emitters that need the concrete recorder.
+func openCityEventsLog(cityPath string, stderr io.Writer) (*events.FileRecorder, error) {
+	return newSecondaryFileEventsRecorder(filepath.Join(cityPath, citylayout.RuntimeRoot, "events.jsonl"), stderr)
 }
 
 // openCityEventsProvider resolves the city and returns an events.Provider.
@@ -1261,7 +1324,15 @@ func newFileEventsRecorder(eventsPath string, eventsCfg config.EventsConfig, std
 func openCityEventsProvider(stderr io.Writer, cmdName string) (events.Provider, int) {
 	return openCityEventsProviderWithConfig(func() config.EventsConfig {
 		return eventsProviderConfigWithWarnings(stderr)
-	}, stderr, cmdName)
+	}, newEventsProviderForName, stderr, cmdName)
+}
+
+// openCityEventsReader is openCityEventsProvider for read-and-watch callers;
+// see newEventsReaderForName.
+func openCityEventsReader(stderr io.Writer, cmdName string) (events.Provider, int) {
+	return openCityEventsProviderWithConfig(func() config.EventsConfig {
+		return eventsProviderConfigWithWarnings(stderr)
+	}, newEventsReaderForName, stderr, cmdName)
 }
 
 func openCityEventEmitProvider(stderr io.Writer, cmdName string) (events.Provider, int) {
@@ -1271,16 +1342,14 @@ func openCityEventEmitProvider(stderr io.Writer, cmdName string) (events.Provide
 func openCityEventsProviderWithName(providerName func() string, stderr io.Writer, cmdName string) (events.Provider, int) {
 	return openCityEventsProviderWithConfig(func() config.EventsConfig {
 		return config.EventsConfig{Provider: providerName()}
-	}, stderr, cmdName)
+	}, newEventsProviderForName, stderr, cmdName)
 }
 
-func openCityEventsProviderWithConfig(providerConfig func() config.EventsConfig, stderr io.Writer, cmdName string) (events.Provider, int) {
+func openCityEventsProviderWithConfig(providerConfig func() config.EventsConfig, open func(v, eventsPath string, stderr io.Writer) (events.Provider, error), stderr io.Writer, cmdName string) (events.Provider, int) {
 	// For exec: and test doubles, no city needed.
-	eventsCfg := providerConfig()
-	v := eventsCfg.Provider
+	v := providerConfig().Provider
 	if strings.HasPrefix(v, "exec:") || v == "fake" || v == "fail" {
-		cityPath, _ := resolveCity() // standalone exec providers need no city
-		p, err := newEventsProviderForNameWithConfig(cityPath, v, "", stderr, eventsCfg)
+		p, err := open(v, "", stderr)
 		if err != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
 			return nil, 1
@@ -1294,7 +1363,7 @@ func openCityEventsProviderWithConfig(providerConfig func() config.EventsConfig,
 		return nil, 1
 	}
 	eventsPath := filepath.Join(cityPath, ".gc", "events.jsonl")
-	p, err := newEventsProviderForNameWithConfig(cityPath, v, eventsPath, stderr, eventsCfg)
+	p, err := open(v, eventsPath, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
 		return nil, 1

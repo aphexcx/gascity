@@ -261,11 +261,17 @@ func (s *cachedOnlyListStoreForSessionTest) CachedList(query beads.ListQuery) ([
 type apiListQueryCaptureStore struct {
 	beads.Store
 	listCalls []beads.ListQuery
+	getCalls  []string
 }
 
 func (s *apiListQueryCaptureStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	s.listCalls = append(s.listCalls, query)
 	return s.Store.List(query)
+}
+
+func (s *apiListQueryCaptureStore) Get(id string) (beads.Bead, error) {
+	s.getCalls = append(s.getCalls, id)
+	return s.Store.Get(id)
 }
 
 type partialPrimeSessionStore struct {
@@ -770,6 +776,85 @@ func TestHandleSessionListFilterByState(t *testing.T) {
 	}
 	if resp.Total != 1 {
 		t.Errorf("got total %d, want 1 (only active)", resp.Total)
+	}
+}
+
+// TestHandleSessionListStateFilterListsClosedSessions pins the state filter of
+// both session list routes against closed sessions: the default and the
+// open-state filters list open sessions only, while "closed", "all" and a list
+// naming closed include the closed ones, reported as state "closed". The read
+// model used to fetch open rows only, so a closed-inclusive filter matched
+// nothing.
+func TestHandleSessionListStateFilterListsClosedSessions(t *testing.T) {
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+
+	open := createTestSession(t, fs.cityBeadStore, fs.sp, "Still Open")
+	closed := createTestSession(t, fs.cityBeadStore, fs.sp, "Closed Now")
+	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp, session.WithCityPath(fs.cityPath))
+	if err := mgr.Close(closed.ID); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	routes := []struct {
+		name  string
+		serve func(query string) *httptest.ResponseRecorder
+	}{
+		{name: "city", serve: func(query string) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, cityURL(fs, "/sessions"+query), nil))
+			return rec
+		}},
+		{name: "legacy", serve: func(query string) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			srv.legacySessionHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v0/sessions"+query, nil))
+			return rec
+		}},
+	}
+	cases := []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{name: "default", query: "", want: []string{open.ID}},
+		{name: "active", query: "?state=active", want: []string{open.ID}},
+		{name: "closed", query: "?state=closed", want: []string{closed.ID}},
+		{name: "all", query: "?state=all", want: []string{open.ID, closed.ID}},
+		{name: "active_or_closed", query: "?state=active,closed", want: []string{open.ID, closed.ID}},
+	}
+	for _, route := range routes {
+		for _, tc := range cases {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				rec := route.serve(tc.query)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+				}
+				var resp struct {
+					Items []sessionResponse `json:"items"`
+					Total int               `json:"total"`
+				}
+				if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				got := make(map[string]string, len(resp.Items))
+				for _, item := range resp.Items {
+					got[item.ID] = item.State
+				}
+				if len(got) != len(tc.want) || resp.Total != len(tc.want) {
+					t.Fatalf("listed %v (total %d), want exactly %v", got, resp.Total, tc.want)
+				}
+				for _, id := range tc.want {
+					state, ok := got[id]
+					if !ok {
+						t.Fatalf("listed %v, missing %s", got, id)
+					}
+					if id == closed.ID && state != "closed" {
+						t.Fatalf("closed session %s state = %q, want %q", id, state, "closed")
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -5234,8 +5319,11 @@ func TestResolveConfiguredNamedSessionIDWithContext_BoundedListCalls(t *testing.
 	if id != target.ID {
 		t.Fatalf("id = %q, want canonical %q", id, target.ID)
 	}
-	if len(store.listCalls) != 1 {
-		t.Fatalf("List calls = %d, want 1 canonical lookup", len(store.listCalls))
+	if len(store.listCalls) != 3 {
+		t.Fatalf("List calls = %d, want 3 (empty+typed legs + ID-bounded owner List for canonical lookup)", len(store.listCalls))
+	}
+	if len(store.getCalls) != 0 {
+		t.Fatalf("Get calls = %d (%v), want 0 (ownership reads must stay batched in List)", len(store.getCalls), store.getCalls)
 	}
 	assertSessionResolverMetadataFilteredListCalls(t, store.listCalls)
 }
@@ -5276,8 +5364,11 @@ func TestResolveConfiguredNamedSessionIDWithContext_BoundedConflictListCalls(t *
 	if !errors.Is(err, errConfiguredNamedSessionConflict) {
 		t.Fatalf("error = %v, want errConfiguredNamedSessionConflict", err)
 	}
-	if len(store.listCalls) > 4 {
+	if len(store.listCalls) > 12 {
 		t.Fatalf("List calls = %d, want bounded small constant without duplicate session_name lookup", len(store.listCalls))
+	}
+	if len(store.getCalls) != 0 {
+		t.Fatalf("Get calls = %d (%v), want 0 (ownership reads must stay batched in List)", len(store.getCalls), store.getCalls)
 	}
 	assertSessionResolverMetadataFilteredListCalls(t, store.listCalls)
 }
@@ -5288,8 +5379,14 @@ func assertSessionResolverMetadataFilteredListCalls(t *testing.T, calls []beads.
 		t.Fatal("expected at least one List call")
 	}
 	for i, query := range calls {
+		if len(query.IDs) > 0 && query.IncludeClosed && query.Live && query.TierMode == beads.TierBoth && len(query.Metadata) == 0 && query.Type == "" && !query.EmptyType && query.Label == "" {
+			continue
+		}
 		if len(query.Metadata) == 0 {
 			t.Fatalf("List call #%d has no metadata filter (would scan broad bead sets): %+v", i, query)
+		}
+		if query.Type != session.BeadType && (!query.EmptyType || query.Label != session.LabelSession) {
+			t.Fatalf("List call #%d does not narrow to typed or empty-type session records: %+v", i, query)
 		}
 	}
 }
@@ -6472,14 +6569,13 @@ func TestHandleSessionMessageRejectsPendingInteraction(t *testing.T) {
 	req := newPostRequest(cityURL(fs, "/session/")+info.ID+"/messages", strings.NewReader(`{"message":"hello"}`))
 	h.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("message status = %d, want %d; body: %s", rec.Code, http.StatusAccepted, rec.Body.String())
+	// A pending interaction is rejected synchronously with 409 rather than
+	// accepted (202) and failed later on the event stream (#2892).
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("message status = %d, want %d; body: %s", rec.Code, http.StatusConflict, rec.Body.String())
 	}
-
-	accepted := decodeAsyncAccepted(t, rec.Body)
-	_, failure := waitForSessionMessageResult(t, fs.eventProv, accepted.RequestID)
-	if failure == nil {
-		t.Fatalf("expected session message to fail (pending interaction should reject), got success")
+	if !strings.Contains(rec.Body.String(), "pending_interaction: ") {
+		t.Fatalf("message body = %s, want a pending_interaction detail", rec.Body.String())
 	}
 }
 

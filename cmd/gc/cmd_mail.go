@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -548,6 +549,9 @@ func cmdMailCheckWithFormat(args []string, inject bool, hookFormat string, stdou
 	if inject && len(args) == 0 && !hookHasManagedIdentity() {
 		return 0
 	}
+	if inject {
+		defer beginPromptHook()()
+	}
 	cityPath, cityPathErr := resolveCity()
 	if cityPathErr == nil {
 		if cfg, err := loadCityConfig(cityPath, stderr); err == nil && citySuspended(cfg) {
@@ -707,15 +711,29 @@ func formatMailCheckPartialDegradedNotice() string {
 
 // doMailCheckFallback is the direct-bd path for `gc mail check`.
 func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, stderr io.Writer) int {
-	mp, code := openCityMailProvider(stderr, "gc mail check")
-	if mp == nil {
+	cityPath, err := resolveCity()
+	mailbox, code := openResolvedCityMail(cityPath, err, stderr, "gc mail check")
+	if mailbox.provider == nil {
 		if inject {
 			return 0 // --inject always exits 0
 		}
 		return code
 	}
 
-	target, ok := resolveMailTargetFromArgs(args, stderr, "gc mail check")
+	if inject && len(args) == 0 {
+		seat, open, ok, err := ownRouteMail(cityPath, mailbox.provider)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc mail check: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 0
+		}
+		if ok {
+			target := resolvedMailTarget{display: session.MailboxAddressFromInfo(seat.info)}
+			injectMail(mailbox.provider, target, hookFormat, open.Unread(), open.AutoHandoffs(), stdout, stderr)
+			return 0
+		}
+	}
+
+	target, ok := resolveCommandMailboxTarget(cityPath, mailbox, args, stderr, "gc mail check")
 	if !ok {
 		if inject {
 			return 0
@@ -723,7 +741,40 @@ func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, 
 		return 1
 	}
 
-	return doMailCheckTargetWithFormat(mp, target, inject, hookFormat, stdout, stderr)
+	return doMailCheckTargetWithFormat(mailbox.provider, target, inject, hookFormat, stdout, stderr)
+}
+
+// injectMail prints unread mail as hook context, marks the output complete, and
+// only then records what was shown. Of the messages printed it archives those
+// in archivable, the auto handoffs that go once they have been shown.
+func injectMail(mp mail.Provider, target resolvedMailTarget, hookFormat string, messages, archivable []mail.Message, stdout, stderr io.Writer) {
+	out, shown, afterWrite := prepareMailCheckInjection(target, hookFormat, messages)
+	if out != "" && out == formatInjectOutput(messages) {
+		// hook_text left the plain unread block: [dispatch] confirm may
+		// reorder it. With confirm off this returns the same block and
+		// preview set.
+		out, shown = prepareMailCheckInjectWithConfirm(messages)
+	}
+	if out == "" {
+		return
+	}
+	if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", out); err != nil {
+		fmt.Fprintf(stderr, "gc mail check: writing hook output: %v\n", err) //nolint:errcheck // best-effort stderr
+		return
+	}
+	endHookOutput(stdout)
+	if afterWrite != nil {
+		afterWrite()
+	}
+	recordHookMailAckCandidates(shown)
+	may := make(map[string]bool, len(archivable))
+	for _, msg := range archivable {
+		may[msg.ID] = true
+	}
+	shown = slices.DeleteFunc(slices.Clone(shown), func(msg mail.Message) bool { return !may[msg.ID] })
+	if len(shown) > 0 {
+		archiveInjectedAutoHandoffMessages(mp, shown, stderr)
+	}
 }
 
 // doMailCheck checks for unread messages. Without --inject, prints the count
@@ -738,7 +789,7 @@ func doMailCheckTarget(mp mail.Provider, target resolvedMailTarget, inject bool,
 }
 
 func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, inject bool, hookFormat string, stdout, stderr io.Writer) int {
-	messages, err := collectMailMessages(mp.Check, target.recipients)
+	messages, err := readMailCheck(mp, target.recipients)
 	if err != nil {
 		if inject {
 			fmt.Fprintf(stderr, "gc mail check: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -749,15 +800,9 @@ func doMailCheckTargetWithFormat(mp mail.Provider, target resolvedMailTarget, in
 	}
 
 	if inject {
-		if len(messages) > 0 {
-			injectOut, injectedMessages := prepareMailCheckInjectWithConfirm(messages)
-			if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", injectOut); err != nil {
-				fmt.Fprintf(stderr, "gc mail check: writing hook output: %v\n", err) //nolint:errcheck // best-effort stderr
-				return 0
-			}
-			recordHookMailAckCandidates(injectedMessages)
-			archiveInjectedAutoHandoffMessages(mp, injectedMessages, stderr)
-		}
+		// Which of these are auto handoffs is not known here; the archiver reads
+		// each and leaves the others.
+		injectMail(mp, target, hookFormat, messages, messages, stdout, stderr)
 		return 0 // --inject always exits 0
 	}
 
@@ -1387,6 +1432,19 @@ func resolveDefaultMailSenderForCommandCachedID(cityPath string, cfg *config.Cit
 	return "", false
 }
 
+func resolveCommandMailboxTarget(cityPath string, mailbox commandMailbox, args []string, stderr io.Writer, cmdName string) (resolvedMailTarget, bool) {
+	if mailbox.sessionStore == nil {
+		return resolveMailTargetFromArgs(args, stderr, cmdName)
+	}
+	candidates := args
+	if len(candidates) == 0 {
+		candidates = defaultMailIdentityCandidates()
+	} else {
+		candidates = args[:1]
+	}
+	return resolveMailTargetCandidates(cityPath, mailbox.cfg, mailbox.sessionStore, candidates, stderr, cmdName)
+}
+
 func resolveMailTargetFromArgs(args []string, stderr io.Writer, cmdName string) (resolvedMailTarget, bool) {
 	if len(args) > 0 {
 		return resolveMailTargetsForCommand(args[0], stderr, cmdName)
@@ -1490,6 +1548,25 @@ func collectMailCounts(count func(string) (int, int, error), recipients []string
 		unread += recipientUnread
 	}
 	return total, unread, nil
+}
+
+type multiRecipientMailChecker interface {
+	CheckRecipients([]string) ([]mail.Message, error)
+}
+
+func readMailCheck(mp mail.Provider, recipients []string) ([]mail.Message, error) {
+	if batch, ok := mp.(multiRecipientMailChecker); ok && len(recipients) > 1 {
+		messages, err := batch.CheckRecipients(recipients)
+		if err != nil {
+			return nil, err
+		}
+		if messages == nil {
+			return []mail.Message{}, nil
+		}
+		sortMailByCreation(messages)
+		return messages, nil
+	}
+	return collectMailMessages(mp.Check, recipients)
 }
 
 type multiRecipientMailCounter interface {
@@ -1683,12 +1760,15 @@ func newMailReplyCmd(stdout, stderr io.Writer) *cobra.Command {
 
 Local replies inherit the original thread ID. A From of the form CITY/AGENT
 that is not a sender of this city is answered in CITY: the reply starts a new
-message in that city's inbox through the context whose city is CITY. The From
-alone chooses the city, so the answer goes to the city the From names, which
-may not be the city the mail came from. A sender name that contains a slash is
-read as CITY/AGENT. A From that a session or a configured agent of this city
-sent is answered here. If no context matches, two match, or the From also
-matches a local rig or session, the command exits with an error before sending.
+message in that city's inbox through the context whose city is CITY. If no
+context's city is CITY and CITY is the id of the registered key that delivered
+the mail, the reply goes through the context named CITY, and one leading
+"<that context's city>/" is dropped from AGENT. Otherwise the From alone
+chooses the city, so the answer goes to the city the From names, which may not
+be the city the mail came from. A sender name that contains a slash is read as
+CITY/AGENT. A From that a session or a configured agent of this city sent is
+answered here. If no context matches, two match, or the From also matches a
+local rig or session, the command exits with an error before sending.
 To choose the destination yourself, use gc --context CITY mail send AGENT.
 An unqualified From override is indistinguishable from local mail.
 A qualified override is trusted as written.
@@ -2084,6 +2164,7 @@ func doMailSendWithConfirm(mp mail.Provider, rec events.Recorder, validRecipient
 		Message: to,
 		Payload: mailEventPayload(&m),
 	})
+	// escalate.sh's send timeout reads this line as proof the mail was written, so it precedes the nudge.
 	if !jsonOut {
 		fmt.Fprintf(stdout, "Sent message %s to %s\n", m.ID, to) //nolint:errcheck // best-effort stdout
 	}
@@ -2191,19 +2272,7 @@ func cmdMailInboxWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer)
 		return code
 	}
 
-	var target resolvedMailTarget
-	var ok bool
-	if mailbox.sessionStore == nil {
-		target, ok = resolveMailTargetFromArgs(args, stderr, "gc mail inbox")
-	} else {
-		candidates := args
-		if len(candidates) == 0 {
-			candidates = defaultMailIdentityCandidates()
-		} else {
-			candidates = args[:1]
-		}
-		target, ok = resolveMailTargetCandidates(ctx.CityPath, mailbox.cfg, mailbox.sessionStore, candidates, stderr, "gc mail inbox")
-	}
+	target, ok := resolveCommandMailboxTarget(ctx.CityPath, mailbox, args, stderr, "gc mail inbox")
 	if !ok {
 		return 1
 	}
@@ -2938,17 +3007,18 @@ func routeMailCount(_ string, args []string, c *api.Client, nilReason string, js
 
 // doMailCountFallback is the direct-bd path for `gc mail count`.
 func doMailCountFallback(args []string, jsonOut bool, stdout, stderr io.Writer) int {
-	mp, code := openCityMailProvider(stderr, "gc mail count")
-	if mp == nil {
+	cityPath, err := resolveCity()
+	mailbox, code := openResolvedCityMail(cityPath, err, stderr, "gc mail count")
+	if mailbox.provider == nil {
 		return code
 	}
 
-	target, ok := resolveMailTargetFromArgs(args, stderr, "gc mail count")
+	target, ok := resolveCommandMailboxTarget(cityPath, mailbox, args, stderr, "gc mail count")
 	if !ok {
 		return 1
 	}
 
-	return doMailCountTargetWithJSON(mp, target, jsonOut, stdout, stderr)
+	return doMailCountTargetWithJSON(mailbox.provider, target, jsonOut, stdout, stderr)
 }
 
 // doMailCount displays total/unread message counts.

@@ -69,7 +69,7 @@ nudge_routed_target() {
         _any=1
         while IFS= read -r _m; do
             [ -n "$_m" ] || continue
-            if gc session nudge "$_m" "$NUDGE_MESSAGE" >/dev/null 2>&1; then
+            if gc session nudge "$_m" "$NUDGE_MESSAGE" --order-key "$order_key" >/dev/null 2>&1; then
                 _any=0
             fi
         done <<MEMBERS
@@ -77,7 +77,7 @@ $_members
 MEMBERS
         return "$_any"
     fi
-    gc session nudge "$_target" "$NUDGE_MESSAGE" >/dev/null 2>&1
+    gc session nudge "$_target" "$NUDGE_MESSAGE" --order-key "$order_key" >/dev/null 2>&1
 }
 
 # Pull recent bead.updated events. Best-effort: a read failure (API down)
@@ -85,7 +85,9 @@ MEMBERS
 EVENTS="$(gc events --type bead.updated --since "$LOOKBACK" 2>/dev/null)" || exit 0
 [ -n "$EVENTS" ] || exit 0
 
-# Reduce to unique "<bead_id>\t<routed_to>" pairs. Only events that actually
+# Keep the scoped order label across runs. Unrelated routes without a
+# label must remain distinct, even when their reminder text is identical.
+# Only events that actually
 # carry a non-empty gc.routed_to target are considered.
 #
 # The bead.updated payload is flat — .payload.id and .payload.metadata — not
@@ -95,7 +97,9 @@ EVENTS="$(gc events --type bead.updated --since "$LOOKBACK" 2>/dev/null)" || exi
 PAIRS="$(printf '%s\n' "$EVENTS" \
     | jq -r 'select(.payload.metadata."gc.routed_to" != null
                     and .payload.metadata."gc.routed_to" != "")
-             | [.payload.id, .payload.metadata."gc.routed_to"] | @tsv' 2>/dev/null \
+             | [.payload.id, .payload.metadata."gc.routed_to",
+                ((.payload.labels // [] | map(select(startswith("order-run:"))) | first)
+                 // ("route:" + .payload.id))] | @tsv' 2>/dev/null \
     | sort -u)" || PAIRS=""
 [ -n "$PAIRS" ] || exit 0
 
@@ -106,7 +110,7 @@ echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
 
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NUDGED=0
-while IFS="$(printf '\t')" read -r bead_id routed_to; do
+while IFS="$(printf '\t')" read -r bead_id routed_to order_key; do
     if [ -z "$bead_id" ] || [ -z "$routed_to" ]; then continue; fi
     key="$bead_id|$routed_to"
     if echo "$STATE" | jq -e --arg k "$key" 'has($k)' >/dev/null 2>&1; then

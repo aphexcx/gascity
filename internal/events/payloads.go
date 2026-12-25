@@ -111,6 +111,8 @@ func init() {
 	RegisterPayload(BeadClaimRejected, BeadClaimRejectedPayload{})
 	RegisterPayload(BeadClaimReleased, BeadClaimReleasedPayload{})
 	RegisterPayload(HookClaimReclaimedStale, HookClaimReclaimedStalePayload{})
+	RegisterPayload(BeadsBlockedRecomputed, BlockedRecomputedPayload{})
+	RegisterPayload(BeadsSchemaMigrationPending, BeadsSchemaMigrationPendingPayload{})
 }
 
 // StoreDiskWarnPayload is the typed payload for gc.store.disk_warn events.
@@ -225,3 +227,74 @@ func (SessionDemandClaimDivergencePayload) IsEventPayload() {}
 func init() {
 	RegisterPayload(SessionDemandClaimDivergence, SessionDemandClaimDivergencePayload{})
 }
+
+// SessionDialogUnansweredPayload is the typed payload for
+// session.dialog_unanswered: the session that needs a look, and the refusal its
+// message got.
+type SessionDialogUnansweredPayload struct {
+	// SessionID is the session bead, empty for a runtime-only session.
+	SessionID   string `json:"session_id,omitempty"`
+	SessionName string `json:"session_name"`
+	Template    string `json:"template,omitempty"`
+	Reason      string `json:"reason"`
+}
+
+// IsEventPayload marks SessionDialogUnansweredPayload as an events.Payload variant.
+func (SessionDialogUnansweredPayload) IsEventPayload() {}
+
+func init() {
+	RegisterPayload(SessionDialogUnanswered, SessionDialogUnansweredPayload{})
+}
+
+// BlockedRecomputedPayload is the typed payload for beads.blocked.recomputed
+// events: gc start ran `bd recompute-blocked` over one scope because the scope
+// had not yet been repaired under the running bd version.
+type BlockedRecomputedPayload struct {
+	// Scope names the repaired scope: "city" or "rig/<name>".
+	Scope string `json:"scope"`
+	// RowsCorrected is bd's count of is_blocked values the recompute changed.
+	// Zero means the scope was already consistent.
+	RowsCorrected int `json:"rows_corrected"`
+	// BDVersion is the bd version that ran the recompute and is now recorded
+	// as the scope's repair marker.
+	BDVersion string `json:"bd_version"`
+}
+
+// IsEventPayload marks BlockedRecomputedPayload as an events.Payload variant.
+func (BlockedRecomputedPayload) IsEventPayload() {}
+
+// BeadsSchemaMigrationPendingPayload is the typed payload for
+// beads.schema.migration_pending events: bd refuses a city store still at an
+// older schema until the operator migrates it.
+type BeadsSchemaMigrationPendingPayload struct {
+	// DBSchema is the store's schema version (66 for a bd 1.3 store).
+	DBSchema int `json:"db_schema"`
+	// BinarySchema is the schema the city's bd expects (74 for bd 1.4).
+	BinarySchema int `json:"binary_schema"`
+	// Scope is the store bd refused: "city" or "rig/<name>", as
+	// beads.blocked.recomputed names it. Empty when the init failure does not
+	// identify the scope.
+	Scope string `json:"scope"`
+	// Command is the operator's migration command for that scope, as gc
+	// start prints it: "cd <store dir> && BEADS_DIR=<store dir>/.beads bd
+	// migrate schema" for a store bd reaches itself, "cd <city> && gc bd
+	// --city <city> migrate schema" or "cd <city> && gc bd --city <city>
+	// --rig <name> migrate schema" for a store on gc's managed Dolt server,
+	// with --force for a store that syncs with a Dolt remote (run on one
+	// clone of that remote only). When the scope is not identified, or is
+	// not among the stores gc lists for the city (Scope still names it
+	// then), the bare per-store verb run with the city's bd: "bd migrate
+	// schema" (or --force), with a pinned bd's path in place of "bd". A
+	// store on gc's managed Dolt server whose `gc bd` runs another bd gets
+	// that bare verb too when the city pins a bd PATH cannot select (not
+	// named bd, or in a directory whose path holds the PATH list
+	// separator): gc start prints the store's `gc bd` row with a note on
+	// running the pin, and the row alone would migrate the store with the
+	// other bd. The bare form names no store, so it is not a command to run
+	// as it stands: run from a shell that exports BEADS_DIR, it acts on the
+	// store BEADS_DIR names. gc never runs it.
+	Command string `json:"command"`
+}
+
+// IsEventPayload marks BeadsSchemaMigrationPendingPayload as an events.Payload variant.
+func (BeadsSchemaMigrationPendingPayload) IsEventPayload() {}

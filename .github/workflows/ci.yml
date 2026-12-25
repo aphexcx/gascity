@@ -269,6 +269,8 @@ jobs:
         run: make check-eventexport-isolation
       - name: Open-core boundary guard
         run: make check-core-boundary
+      - name: Private values guard
+        run: make check-private-values
       - name: Native DoltLite beads tests
         run: make test-native-doltlite-beads
       - name: Get golangci-lint + Go toolchain versions for cache key
@@ -317,6 +319,9 @@ jobs:
       - name: Vet
         if: steps.static-scope.outputs.scope != 'changed'
         run: make vet
+      # Even an empty test selection runs TestMain, which can read provider credentials.
+      - name: Compile Tier B and Tier C acceptance tests without running them
+        run: go test -c -o /dev/null -tags=acceptance_b,acceptance_c ./test/acceptance/...
       - name: Docs
         run: make check-docs
 
@@ -332,8 +337,8 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ${{ needs.runner-policy.outputs.runner_32vcpu }}
     env:
-      DOLT_VERSION: "2.1.7"
-      BD_VERSION: "v1.3.1"
+      DOLT_VERSION: "2.6.0"
+      BD_VERSION: "v1.3.2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: ./.github/actions/setup-gascity-ubuntu
@@ -361,8 +366,8 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ${{ needs.runner-policy.outputs.runner_32vcpu }}
     env:
-      DOLT_VERSION: "2.1.7"
-      BD_VERSION: "v1.3.1"
+      DOLT_VERSION: "2.6.0"
+      BD_VERSION: "v1.3.2"
     strategy:
       fail-fast: false
       matrix:
@@ -479,7 +484,8 @@ jobs:
       # and BD_VERSION — every other job's bd — carries those flags as of
       # v1.3.0, so the row would run there too. It stays here as the single
       # home for the one contract that needs a real CAS-capable bd, and
-      # BD_PREV_VERSION (v1.0.4) still cannot run it. The target refuses to skip.
+      # BD_PREV_VERSION was v1.0.4, which could not run it, until the v1.5.2
+      # bridge raised it to v1.3.0. The target refuses to skip.
       - name: bd conditional-release CAS contract (current)
         run: make test-bd-conditional-release-contract
 
@@ -525,7 +531,7 @@ jobs:
     runs-on: ${{ needs.runner-policy.outputs.runner_32vcpu }}
     timeout-minutes: 110
     env:
-      DOLT_VERSION: "2.1.7"
+      DOLT_VERSION: "2.6.0"
       GC_REQUIRE_ACCEPTANCE_TOOLING: "1"
       # Tier A skips the matrix to stay a smoke tier. This is the job that runs
       # it, so this is the job that opts in.
@@ -569,7 +575,7 @@ jobs:
         run: |
           set -euo pipefail
           go test -tags acceptance_a -timeout 15m -count=1 -v \
-            -run 'TestBeadsProxiedIgnoresUserLevelSharedServer$' ./test/acceptance/ 2>&1 \
+            -run 'TestBeadsProxiedIgnoresUserLevelSharedServer$|TestBlockedRepairOnProxiedCityAndRig$' ./test/acceptance/ 2>&1 \
             | tee "${RUNNER_TEMP}/shared-server.log"
       - name: Migration acceptance (AC-X)
         run: |
@@ -630,8 +636,10 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Build bd from beads main HEAD
+        # setup-go exports GOTOOLCHAIN=local; beads main's go.mod can require a
+        # newer toolchain than ours, so let this one build fetch it (backport of
+        # main's #8647). The gc contract steps below keep the pinned toolchain.
         env:
-          # Live beads main owns its build toolchain; gc keeps its pinned Go.
           GOTOOLCHAIN: auto
         run: |
           set -euo pipefail
@@ -754,14 +762,19 @@ jobs:
       - changes
     if: needs.changes.outputs.cmd_gc_process == 'true'
     runs-on: ${{ needs.runner-policy.outputs.runner_32vcpu }}
-    timeout-minutes: 10
+    # Mostly compile time, not test time: each shard compiles cmd/gc for itself
+    # on a 4-vCPU hosted runner. Over 20 runs (246 shard jobs, 2026-12-25) the
+    # compile took 226-438 s and the slowest shard's tests up to 208 s. The
+    # neediest job, with a setup of 205 s, would have run about 714 s. A
+    # 10-minute limit canceled 10 jobs, six after their tests had printed PASS.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
-      DOLT_VERSION: "2.1.7"
-      BD_VERSION: "v1.3.1"
+      DOLT_VERSION: "2.6.0"
+      BD_VERSION: "v1.3.2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: ./.github/actions/setup-gascity-ubuntu
@@ -938,8 +951,8 @@ jobs:
             timeout_minutes: 15
             command: ./scripts/test-integration-shard rest-smoke-2-of-2
     env:
-      DOLT_VERSION: "2.1.7"
-      BD_VERSION: "v1.3.1"
+      DOLT_VERSION: "2.6.0"
+      BD_VERSION: "v1.3.2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: ./.github/actions/setup-gascity-ubuntu
@@ -965,8 +978,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     env:
-      DOLT_VERSION: "2.1.7"
-      BD_VERSION: "v1.3.1"
+      DOLT_VERSION: "2.6.0"
+      BD_VERSION: "v1.3.2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: ./.github/actions/setup-gascity-ubuntu
@@ -1525,15 +1538,30 @@ jobs:
       # The gastown pack ships via the gascity-packs Go module, so a routine
       # go.mod bump can silently desync the embedded pack bytes from the
       # provenance pins in internal/config/public_packs.go and the
-      # examples/gastown import. Check the repository-pinned releases so a
-      # newer registry publication cannot invalidate an unchanged checkout.
-      # Registry withdrawal and content/provenance mismatches still fail.
+      # examples/gastown import. This check fails when any pin drifts from
+      # the latest registry release; every in-repo test stays green after
+      # such a drift, so this is the only automated guard.
+      #
+      # [release-only] This hotfix line ships v1.5.1's pack pins (gastown
+      # 0.1.10, gascity 0.1.6), so the check reads the registry as it stood at
+      # GASCITY_PACKS_REGISTRY_REF -- the last registry commit before gastown
+      # 0.1.11 -- instead of registry HEAD, which has moved on (0.1.13 /
+      # 0.1.7) and would fail every go.mod-touching PR into this line. Same
+      # script, same --check, same content-hash verification; only the
+      # registry snapshot is fixed. Do not forward-port this to main.
       - name: Bundled gastown pack pin check
         timeout-minutes: 10
+        env:
+          GASCITY_PACKS_REGISTRY_REF: 520e95cb22992a8a1017f7a60da267f203497c7e
         run: |
           python3 -S -m unittest discover -s scripts -p 'test_*.py'
+          src="${RUNNER_TEMP}/gascity-packs"
+          registry="${RUNNER_TEMP}/gascity-packs-registry.toml"
           for attempt in 1 2 3; do
-            if scripts/update-bundled-gastown-pack --check-pinned; then
+            rm -rf "$src"
+            if git clone --quiet https://github.com/gastownhall/gascity-packs.git "$src" \
+              && git -C "$src" show "${GASCITY_PACKS_REGISTRY_REF}:registry.toml" > "$registry" \
+              && scripts/update-bundled-gastown-pack --check --repo "$src" --registry "$registry"; then
               exit 0
             fi
             if [ "$attempt" = "3" ]; then

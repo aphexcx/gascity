@@ -12,11 +12,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
 )
 
 // sendAttempts bounds how often send posts one envelope when answers are lost.
 const sendAttempts = 5
+
+// A command-backed store passes the body as one argument. Linux with
+// 4 KiB pages permits 32 pages including the terminating NUL.
+const maxStoreBody = 128*1024 - 1
 
 // errNotAPeer marks a mail to a city with no pinned signing key.
 var errNotAPeer = errors.New("not a peer")
@@ -32,6 +37,7 @@ var errUnconfirmed = errors.New("the relay did not confirm the mail")
 // address in that city; From is the sender's address in this city.
 type Outgoing struct {
 	To, From, Subject, Body string
+	Notify                  bool
 }
 
 // Send seals one mail to the peer's newest key and posts it to the relay.
@@ -81,7 +87,7 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	case m.From == "":
 		return "", errors.New("a sender address is required")
 	}
-	if rule, bad := unfitText(envelope.Mail{From: m.From, Subject: m.Subject, Body: m.Body}); bad {
+	if rule, bad := contentViolation(m.From, mail.CheckEnvelopeText(m.Subject, m.Body)); bad {
 		return "", fmt.Errorf("%w: %s", errUnfitMail, rule.text)
 	}
 	if len(m.Subject)+len(m.Body) > envelope.MaxMailSize {
@@ -98,6 +104,14 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%s is %w: no %s.pub in %s", peer, errNotAPeer, peer, x.s.PeersDir)
 	}
+	// Store restrictions come after address and pin checks, before any
+	// state change or request for the peer's encryption key.
+	if violation := mail.CheckStoreArgs(m.Subject, m.Body); violation != nil {
+		return "", fmt.Errorf("%w: %s", errUnfitMail, violation.Detail)
+	}
+	if len(m.Body) > maxStoreBody {
+		return "", fmt.Errorf("%w: the body exceeds the receiving store's limit of %d bytes", errUnfitMail, maxStoreBody)
+	}
 	if err := ensureStateDir(x.s.StateDir); err != nil {
 		return "", err
 	}
@@ -107,7 +121,9 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	}
 	id := rand.Text()
 	label := envelope.Label{Version: envelope.Version, ID: id, From: x.s.City, To: peer, Sent: x.now().Unix()}
-	env, err := envelope.Seal(label, envelope.Mail{From: m.From, To: address, Subject: m.Subject, Body: m.Body, ID: id}, x.signer, stmt.PublicKey)
+	env, err := envelope.Seal(label, envelope.Mail{
+		From: m.From, To: address, Subject: m.Subject, Body: m.Body, ID: id, Notify: m.Notify,
+	}, x.signer, stmt.PublicKey)
 	if err != nil {
 		return "", fmt.Errorf("sealing mail: %w", err)
 	}
@@ -178,6 +194,8 @@ func postEnvelope(ctx context.Context, rc *relayClient, wire []byte, sleep func(
 		switch {
 		case err == nil && code == http.StatusNoContent:
 			return nil
+		case code == http.StatusTooManyRequests && err != nil:
+			return err
 		case err == nil && code != http.StatusRequestTimeout && code < 500:
 			return fmt.Errorf("relay refused the mail with HTTP %d", code)
 		case attempt == sendAttempts && err != nil:

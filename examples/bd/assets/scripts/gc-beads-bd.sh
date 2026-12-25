@@ -32,6 +32,26 @@
 #       <data_dir>/<db>/.dolt/noms/LOCK) to be released before start/stop
 #       fail closed, in milliseconds (default: 60000). gc projects
 #       [dolt].dolt_lock_release_timeout from city.toml into this variable.
+#   GC_DOLT_SCHEMA_SETTLE_TIMEOUT_MS — wall-clock cap, in milliseconds
+#       (default: 120000), on how long wait_for_bd_runtime_schema will go
+#       between observed advances of a mid-migration database's
+#       schema_migrations cursor. The wait is progress-based: every observed
+#       advance resets both the stall counter and this cap, so a live
+#       migration that keeps advancing is waited out in full. A stalled
+#       wait is ended by the stall counter, not this cap: 8 consecutive
+#       cursor reads with no change (about 4.5s at the current backoff)
+#       give up. The cap only bounds a wait whose cursor reads keep
+#       failing outright.
+#   GC_DOLT_INIT_LOCK_DIR — directory holding op_init's cross-process,
+#       per-database advisory locks that serialize a forced reinit's
+#       revalidate-then-force sequence (default: $TMPDIR or /tmp). Not
+#       under GC_CITY_PATH on purpose: two cities/worktrees that share one
+#       managed Dolt server can target the same dolt_database from
+#       different city paths, so the lock must resolve to the same file
+#       for both regardless of which city each process was invoked from.
+#   GC_DOLT_INIT_LOCK_TIMEOUT_MS — wait budget for that lock before op_init
+#       gives up on a concurrent initializer and fails closed instead of
+#       forcing unprotected, in milliseconds (default: 60000).
 
 set -e
 
@@ -45,6 +65,11 @@ DOLT_LOGLEVEL="${GC_DOLT_LOGLEVEL:-warning}"
 LSOF_TIMEOUT_SECONDS="${GC_LSOF_TIMEOUT_SECONDS:-2}"
 CONCURRENT_START_READY_TIMEOUT_MS="${GC_DOLT_CONCURRENT_START_READY_TIMEOUT_MS:-}"
 LOCK_RELEASE_TIMEOUT_MS="${GC_DOLT_LOCK_RELEASE_TIMEOUT_MS:-60000}"
+# Deliberately NOT derived from GC_CITY_PATH — see op_init's use of this for
+# why (two cities/worktrees sharing one managed Dolt server must resolve to
+# the same lock file despite having different city paths).
+INIT_LOCK_DIR="${GC_DOLT_INIT_LOCK_DIR:-${TMPDIR:-/tmp}/gc-beads-bd-init-locks}"
+INIT_LOCK_TIMEOUT_MS="${GC_DOLT_INIT_LOCK_TIMEOUT_MS:-60000}"
 BEADS_BACKEND="${GC_BEADS_BACKEND:-${BEADS_BACKEND:-dolt}}"
 
 # Probed once in the parent shell — dolt_data_lock_holder runs in $(...)
@@ -1012,29 +1037,73 @@ server_reachable() {
     server_sql "SELECT 1" >/dev/null 2>&1
 }
 
+# wait_for_bd_runtime_schema waits for bd's schema to become queryable in
+# database $1, tracking real migration progress instead of a fixed attempt
+# count or total-wait ceiling: each attempt re-reads the schema_migrations
+# cursor via bd_runtime_schema_cursor, and both the stall counter and the
+# GC_DOLT_SCHEMA_SETTLE_TIMEOUT_MS deadline reset whenever the cursor has
+# moved since the previous attempt. A slow-but-live concurrent migration
+# keeps resetting both and is waited out in full, however long it
+# ultimately takes; only a gap with no observed advance -- once it reaches
+# STALL_BUDGET consecutive attempts or the settle-timeout cap, whichever
+# comes first -- ends the wait early. The prior fixed 8-attempt/~4.5s
+# budget measured short against a real 66-migration run (7.19s unloaded,
+# worse under a saturated CI host) -- exactly the window that let a racing
+# initializer's database read as "missing schema" in ga-e2z1zb. A cursor
+# read that fails outright (bd_runtime_schema_cursor returns
+# non-numeric/empty) is treated as a stalled attempt rather than progress
+# -- there is no evidence of advancement to reset the counters on.
 wait_for_bd_runtime_schema() {
     local db="$1"
-    local attempt backoff_ms
+    local backoff_ms stalls last_cursor cursor cap_ms now deadline
+    local stall_budget=8
     [ -n "$db" ] || return 1
     valid_sql_name "$db" || return 1
 
+    cap_ms="${GC_DOLT_SCHEMA_SETTLE_TIMEOUT_MS:-120000}"
+    case "$cap_ms" in
+        ''|*[!0-9]*) cap_ms=120000 ;;
+    esac
+    now=$(date +%s 2>/dev/null) || now=0
+    deadline=$((now + cap_ms / 1000))
+
     backoff_ms=100
-    for attempt in 1 2 3 4 5 6 7 8; do
+    stalls=0
+    last_cursor=""
+    while :; do
         if bd_runtime_schema_ready "$db"; then
             return 0
         fi
-        if [ "$attempt" -lt 8 ]; then
-            sleep_ms "$backoff_ms" 2>/dev/null || sleep 1
-            if [ "$backoff_ms" -lt 1000 ]; then
-                backoff_ms=$((backoff_ms * 2))
-                if [ "$backoff_ms" -gt 1000 ]; then
-                    backoff_ms=1000
-                fi
+
+        cursor=$(bd_runtime_schema_cursor "$db") || cursor=""
+        case "$cursor" in
+            ''|*[!0-9]*) cursor="" ;;
+        esac
+        if [ -n "$cursor" ] && [ "$cursor" != "$last_cursor" ]; then
+            stalls=0
+            last_cursor="$cursor"
+            now=$(date +%s 2>/dev/null) || now=0
+            deadline=$((now + cap_ms / 1000))
+        else
+            stalls=$((stalls + 1))
+            if [ "$stalls" -ge "$stall_budget" ]; then
+                return 1
+            fi
+
+            now=$(date +%s 2>/dev/null) || now=0
+            if [ "$now" -ge "$deadline" ]; then
+                return 1
+            fi
+        fi
+
+        sleep_ms "$backoff_ms" 2>/dev/null || sleep 1
+        if [ "$backoff_ms" -lt 1000 ]; then
+            backoff_ms=$((backoff_ms * 2))
+            if [ "$backoff_ms" -gt 1000 ]; then
+                backoff_ms=1000
             fi
         fi
     done
-
-    return 1
 }
 
 # bd_runtime_bd_table_count prints how many of bd's own tables exist in the
@@ -1061,6 +1130,75 @@ bd_runtime_bd_table_count() {
     echo "$output" | tail -1 | tr -d '[:space:]'
 }
 
+# bd_runtime_schema_cursor prints the highest schema_migrations.version value
+# recorded in the database, or 0 if the schema_migrations table does not exist
+# yet. This is what tells a zero bd_runtime_bd_table_count apart from a
+# genuinely fresh (never-initialized) store: a concurrent initializer creates
+# schema_migrations and starts advancing its cursor before any of bd's own
+# tables (issues, comments, events, dependencies) exist, so a snapshot taken
+# in that window reads 0 tables yet is not empty. Returns 1 (printing
+# nothing) if either query fails or answers with something unparseable, so a
+# caller can tell "no migration in flight" from "could not tell" and treat
+# the latter as unknown rather than as zero.
+bd_runtime_schema_cursor() {
+    local db="$1"
+    local host exists_output exists cursor_output cursor
+    [ -n "$db" ] || return 1
+    valid_sql_name "$db" || return 1
+    host=$(connect_host)
+    exists_output=$(dolt --host "$host" --port "$DOLT_PORT" --user "$DOLT_USER" --password "${DOLT_PASSWORD:-}" --no-tls \
+        sql -r csv -q "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = '$db' AND table_name = 'schema_migrations'" 2>/dev/null) || return 1
+    exists=$(echo "$exists_output" | tail -1 | tr -d '[:space:]')
+    case "$exists" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$exists" -eq 0 ]; then
+        echo 0
+        return 0
+    fi
+    cursor_output=$(dolt --host "$host" --port "$DOLT_PORT" --user "$DOLT_USER" --password "${DOLT_PASSWORD:-}" --no-tls \
+        sql -r csv -q "SELECT COALESCE(MAX(version), 0) AS cur FROM \`$db\`.schema_migrations" 2>/dev/null) || return 1
+    cursor=$(echo "$cursor_output" | tail -1 | tr -d '[:space:]')
+    case "$cursor" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    echo "$cursor"
+}
+
+# bd_runtime_schema_migration_count prints how many rows schema_migrations
+# holds, or 0 if the table does not exist yet. bd_runtime_store_holds_bd_tables
+# consults this as a third signal, after bd table count and the migration
+# cursor both read empty: a parked store -- no bd tables, no in-flight
+# migration -- can still carry real migration history left behind by a
+# migrator that has since exited, and that history must not be misread as a
+# genuinely fresh database (ga-m1qxc8). Returns 1 (printing nothing) on any
+# query failure, so a caller can treat "could not tell" as unknown rather
+# than as zero.
+bd_runtime_schema_migration_count() {
+    local db="$1"
+    local host exists_output exists count_output count
+    [ -n "$db" ] || return 1
+    valid_sql_name "$db" || return 1
+    host=$(connect_host)
+    exists_output=$(dolt --host "$host" --port "$DOLT_PORT" --user "$DOLT_USER" --password "${DOLT_PASSWORD:-}" --no-tls \
+        sql -r csv -q "SELECT COUNT(*) AS cnt FROM information_schema.tables WHERE table_schema = '$db' AND table_name = 'schema_migrations'" 2>/dev/null) || return 1
+    exists=$(echo "$exists_output" | tail -1 | tr -d '[:space:]')
+    case "$exists" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$exists" -eq 0 ]; then
+        echo 0
+        return 0
+    fi
+    count_output=$(dolt --host "$host" --port "$DOLT_PORT" --user "$DOLT_USER" --password "${DOLT_PASSWORD:-}" --no-tls \
+        sql -r csv -q "SELECT COUNT(*) AS cnt FROM \`$db\`.schema_migrations" 2>/dev/null) || return 1
+    count=$(echo "$count_output" | tail -1 | tr -d '[:space:]')
+    case "$count" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    echo "$count"
+}
+
 # bd_runtime_store_holds_bd_tables answers whether the database carries bd's own
 # tables, which is what decides whether `bd init --force` would create schema or
 # migrate over live rows. It has three answers and the call site needs all three:
@@ -1069,21 +1207,71 @@ bd_runtime_bd_table_count() {
 #      existing working set, and beads refuses to migrate any table holding
 #      uncommitted changes (gastownhall/beads#4566), so the reinit aborts city
 #      init instead of repairing anything.
-#   1  no, the database is empty. This is the genuinely-fresh store gc pre-seeds
-#      metadata.json for, and reinitializing it is exactly right.
-#   2  could not tell, because the query did not answer.
+#   1  no, the database is genuinely empty: zero bd tables, no schema_migrations
+#      cursor in progress, AND no migration history left behind in
+#      schema_migrations by a migrator that has since exited. This is the fresh
+#      store gc pre-seeds metadata.json for, and reinitializing it is exactly
+#      right. Zero bd tables with a nonzero cursor is NOT this case -- it means
+#      a concurrent initializer has created schema_migrations and started
+#      migrating but hasn't reached bd's own tables yet, and answers 0 here too
+#      (see below), never 1. Neither is zero bd tables with a settled (zero)
+#      cursor but rows still sitting in schema_migrations -- a parked store a
+#      migrator already finished with and exited (ga-m1qxc8) -- for the same
+#      reason: real prior state, not a fresh database.
+#   2  could not tell, because a query did not answer.
 #
 # Collapsing 2 into either of the others is the mistake this exists to prevent.
 # Folding it into 0 turns an unreadable count into a refusal to initialize a
 # fresh city; folding it into 1 re-creates the destructive guess this whole
-# guard was added to stop.
+# guard was added to stop. The same reasoning extends to the cursor and
+# migration-row-count reads: either one failing on a zero table count is
+# unknown (2), not empty, because there is no way to distinguish "fresh" from
+# "settled state the probe just misread" without both answering.
 bd_runtime_store_holds_bd_tables() {
-    local count
-    count=$(bd_runtime_bd_table_count "$1") || return 2
+    local db="$1"
+    local count cursor mig_count
+    count=$(bd_runtime_bd_table_count "$db") || return 2
     case "$count" in
         ''|*[!0-9]*) return 2 ;;
     esac
-    [ "$count" -gt 0 ]
+    if [ "$count" -gt 0 ]; then
+        return 0
+    fi
+    cursor=$(bd_runtime_schema_cursor "$db") || return 2
+    case "$cursor" in
+        ''|*[!0-9]*) return 2 ;;
+    esac
+    if [ "$cursor" -gt 0 ]; then
+        return 0
+    fi
+    mig_count=$(bd_runtime_schema_migration_count "$db") || return 2
+    case "$mig_count" in
+        ''|*[!0-9]*) return 2 ;;
+    esac
+    [ "$mig_count" -gt 0 ]
+}
+
+# bd_runtime_reinit_refusal_subject disambiguates the two live states that
+# bd_runtime_store_holds_bd_tables collapses into its single "not empty"
+# return code (0): bd's own tables are present, or the table count is still
+# zero but schema_migrations shows a cursor in flight (a concurrent
+# initializer that hasn't reached bd's tables yet). Echoes "tables" or
+# "migration" so a caller can choose the refusal message that actually
+# matches what is there. Re-queries the table count at the moment of the
+# call -- whatever produced the caller's classification is stale by however
+# long has passed since.
+bd_runtime_reinit_refusal_subject() {
+    local db="$1"
+    local table_count=""
+    table_count=$(bd_runtime_bd_table_count "$db" 2>/dev/null) || table_count=""
+    case "$table_count" in
+        ''|*[!0-9]*) table_count="" ;;
+    esac
+    if [ -n "$table_count" ] && [ "$table_count" -gt 0 ]; then
+        echo "tables"
+    else
+        echo "migration"
+    fi
 }
 
 # --- Robustness Helpers ---
@@ -1628,11 +1816,191 @@ graceful_stop_owned_pid() {
     wait_dolt_data_lock_free
 }
 
+# managed_dolt_user_private_gid prints the gid of the user-private group of
+# uid $1, read from the passwd database $2 and the group database $3: the
+# user's primary group, named after the user, whose only member is the user (no
+# other uid has it as its primary group, and no group entry for it lists anyone
+# else). It prints nothing when there is none, or when either file holds an
+# entry it cannot vouch for (a NIS +/- line, a malformed line). Twin of gc's
+# parseUserPrivateGroup; keep the two in step.
+managed_dolt_user_private_gid() {
+    awk -F: -v uid="$1" '
+        /^[ \t\r]*$/ || /^#/ { next }
+        /^[+-]/ { bad = 1; next }
+        FILENAME == ARGV[1] {
+            if (NF < 4 || $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/) { bad = 1; next }
+            if ($3 + 0 == uid + 0 && !have_user) { have_user = 1; name = $1; gid = $4 + 0 }
+            accounts++; account_uid[accounts] = $3 + 0; account_gid[accounts] = $4 + 0
+            next
+        }
+        {
+            if (NF < 3 || $3 !~ /^[0-9]+$/) { bad = 1; next }
+            groups++; group_name[groups] = $1; group_gid[groups] = $3 + 0; group_members[groups] = $4
+        }
+        END {
+            if (bad || !have_user) exit
+            for (i = 1; i <= accounts; i++)
+                if (account_gid[i] == gid && account_uid[i] != uid + 0) exit
+            for (i = 1; i <= groups; i++) {
+                if (group_gid[i] != gid) continue
+                if (group_name[i] != name) exit
+                n = split(group_members[i], members, ",")
+                for (j = 1; j <= n; j++)
+                    if (members[j] != "" && members[j] != name) exit
+                found = 1
+            }
+            if (found) print gid
+        }' "$2" "$3"
+}
+
+# managed_dolt_dir_stat prints "<mode> <uid> <gid>" for directory $1: its mode
+# string, owner and group as ls -ldn shows them. It fails when ls fails or
+# prints anything else.
+managed_dolt_dir_stat() {
+    LC_ALL=C ls -ldn -- "$1" 2>/dev/null | awk '
+        NR == 1 && $1 ~ /^.[-r][-w][-xsS][-r][-w][-xsS][-r][-w][-xtT]/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ {
+            print $1, $3, $4; shown = 1
+        }
+        END { exit !shown }'
+}
+
+# managed_dolt_mode_private succeeds when mode string $1 (ls -l form) lets no
+# user but the owner enter the directory: no search permission for other, and
+# none for group unless $2 is non-empty (the group permission counts as the
+# owner's own).
+managed_dolt_mode_private() {
+    case $1 in
+        ?????????[xt]*) return 1 ;;
+    esac
+    case $1 in
+        ??????[xs]*) [ -n "$2" ] ;;
+        *) return 0 ;;
+    esac
+}
+
+# managed_dolt_mode_loose succeeds when mode string $1 (ls -l form) lets another
+# user replace the directory's entries: no sticky bit, and writable by other,
+# or by group unless $2 is non-empty (the group permission counts as the
+# owner's own).
+managed_dolt_mode_loose() {
+    case $1 in
+        ?????????[tT]*) return 1 ;;
+    esac
+    case $1 in
+        ????????w*) return 0 ;;
+        ?????w*) [ -z "$2" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# managed_dolt_dir_access_acl reports whether directory $1, not following a
+# final symlink, carries a POSIX access ACL (Linux's system.posix_acl_access),
+# read with getfattr from the attr package. It prints "none" only when getfattr
+# reports no such attribute, "present" when it reads one, and otherwise
+# "unknown: " and why it cannot tell: getfattr is missing, the filesystem does
+# not support POSIX ACLs, or getfattr fails another way. Twin of gc's
+# fileHasAccessACL.
+managed_dolt_dir_access_acl() {
+    local out
+    if out=$(LC_ALL=C getfattr -h -n system.posix_acl_access -- "$1" 2>&1); then
+        echo present
+        return 0
+    fi
+    case $out in
+        *': system.posix_acl_access: No such attribute') echo none ;;
+        *) printf 'unknown: %s\n' "${out:-getfattr failed without a message}" ;;
+    esac
+}
+
+# verify_managed_dolt_secure_file_ancestors dies when an ancestor of directory
+# $1 (absolute, symlinks resolved) lets another user replace the subtree that
+# holds it: one writable by others without the sticky bit. It walks from / down
+# and stops, accepted, at the first ancestor private to the current user (one it
+# owns that no other user can enter). Group permission counts as the user's own
+# on the user's directories in its user-private group that carry no POSIX
+# access ACL, so the 0775 directories and 0750 home of a user-private-group
+# layout pass. Under an ACL the group permission bits are the ACL mask, the
+# most that any user or group the ACL names may get. Only getfattr's "no such
+# attribute" shows that a directory has no ACL (managed_dolt_dir_access_acl):
+# where getfattr is missing or cannot read the ACL, as on a filesystem without
+# POSIX ACL support, group permission does not count, as in gc. A "+" that
+# ls -l prints after the mode bits, its mark for an ACL, denies the exception
+# before getfattr runs. GNU ls also prints it for a directory whose only ACL is
+# a default ACL, which grants nothing on the directory itself: this walk denies
+# such a directory the group exception that gc's grants, so it is stricter
+# there, never looser. Twin of gc's verifyManagedDoltSecureFileAncestors; keep
+# the two in step.
+verify_managed_dolt_secure_file_ancestors() {
+    local dir uid private_gid path rest stat mode owner group user_group group_note acl
+    dir=$1
+    uid=$(id -u) || die "failed to read the current uid"
+    private_gid=$(managed_dolt_user_private_gid "$uid" /etc/passwd /etc/group 2>/dev/null) || private_gid=
+    path=/
+    rest=${dir#/}
+    while :; do
+        stat=$(managed_dolt_dir_stat "$path") || die "failed to inspect secure_file_priv ancestor $path"
+        mode=${stat%% *}
+        stat=${stat#* }
+        owner=${stat%% *}
+        group=${stat#* }
+        user_group=
+        group_note=
+        if [ "$owner" = "$uid" ]; then
+            if [ -z "$private_gid" ] || [ "$group" != "$private_gid" ]; then
+                group_note="; its group (gid $group) is not your user-private group${private_gid:+ (gid $private_gid)}"
+            else
+                case $mode in
+                    ??????????+*) acl=present ;;
+                    *) acl=$(managed_dolt_dir_access_acl "$path") ;;
+                esac
+                case $acl in
+                    none) user_group=1 ;;
+                    present) group_note="; its group (gid $group) is your user-private group, but it carries a POSIX ACL, which can give other users that group permission" ;;
+                    *) group_note="; its group (gid $group) is your user-private group, but gc-beads-bd could not check it for a POSIX ACL: ${acl#"unknown: "}" ;;
+                esac
+            fi
+        fi
+        if [ "$owner" = "$uid" ] && managed_dolt_mode_private "$mode" "$user_group"; then
+            return 0
+        fi
+        if managed_dolt_mode_loose "$mode" "$user_group"; then
+            case $mode in
+                ????????w*) group_note= ;;
+            esac
+            die "refusing secure_file_priv directory $dir: ancestor $path is writable by group or other without the sticky bit (mode $mode)$group_note; remove that write permission (chmod go-w $path) or make a directory above it private to you (chmod 700)"
+        fi
+        case $rest in
+            */*) ;;
+            *) return 0 ;;
+        esac
+        path=${path%/}/${rest%%/*}
+        rest=${rest#*/}
+    done
+}
+
+# prepare_managed_dolt_private_dir creates directory $1 (mode 0700) unless it
+# exists, and dies unless it is a real directory, not a symlink, owned by the
+# current user; a looser mode is tightened to 0700. Twin of gc's
+# prepareManagedDoltPrivateDir.
+prepare_managed_dolt_private_dir() {
+    if [ -L "$1" ]; then
+        die "refusing secure_file_priv directory $1: it is a symlink"
+    fi
+    if [ ! -e "$1" ]; then
+        mkdir -m 700 "$1" || die "failed to create secure_file_priv directory $1"
+    fi
+    if [ -L "$1" ] || [ ! -d "$1" ]; then
+        die "refusing secure_file_priv directory $1: not a directory"
+    fi
+    [ -O "$1" ] || die "refusing secure_file_priv directory $1: not owned by the current user"
+    chmod 700 "$1" || die "failed to restrict secure_file_priv directory $1 to 0700"
+}
+
 # write_config_yaml generates a managed dolt-config.yaml with timeouts and GC settings.
 # Overwritten on each server start. Without read/write timeouts, CLOSE_WAIT connections
 # accumulate and the server enters unrecoverable read-only mode.
 write_config_yaml() {
-    local archive_level auto_gc_enabled auto_gc_sysvar gc_bin raw_wait_timeout wait_timeout_line max_connections read_timeout_millis write_timeout_millis
+    local archive_level auto_gc_enabled auto_gc_sysvar gc_bin raw_wait_timeout wait_timeout_line max_connections read_timeout_millis write_timeout_millis secure_file_root secure_file_dir data_dir_resolved secure_file_priv_yaml
     # Surface the resolved managed-server bind. Since the default flipped from
     # 0.0.0.0 to loopback, an operator who relied on the old wildcard bind would
     # otherwise see a bare connection-refused; this line names the bind host and
@@ -1711,6 +2079,29 @@ write_config_yaml() {
             fi
             ;;
     esac
+    # Fallback twin of gc's prepareManagedDoltSecureFileDir: confine SQL file
+    # access (LOAD_FILE, LOAD DATA INFILE, SELECT ... INTO OUTFILE/DUMPFILE)
+    # to dolt-sql-files/files beside the config, failing closed unless both
+    # are real 0700 directories owned by this user and no ancestor lets
+    # another user replace them. secure_file_priv names the child, not
+    # dolt-sql-files itself, because Dolt matches OUTFILE/DUMPFILE/INFILE
+    # paths by string prefix: every path with the child's prefix stays inside
+    # the private parent.
+    secure_file_root="$(cd "$(dirname "$CONFIG_FILE")" && pwd -P)/dolt-sql-files" ||
+        die "failed to resolve secure_file_priv directory for $CONFIG_FILE"
+    data_dir_resolved=$DATA_DIR
+    if [ -d "$DATA_DIR" ]; then
+        data_dir_resolved=$(cd "$DATA_DIR" && pwd -P) || die "failed to resolve Dolt data_dir $DATA_DIR"
+    fi
+    case "$secure_file_root/" in
+        "${data_dir_resolved%/}"/*) die "refusing secure_file_priv directory $secure_file_root: it is inside the Dolt data_dir $DATA_DIR" ;;
+    esac
+    prepare_managed_dolt_private_dir "$secure_file_root"
+    verify_managed_dolt_secure_file_ancestors "$secure_file_root"
+    secure_file_dir=$secure_file_root/files
+    prepare_managed_dolt_private_dir "$secure_file_dir"
+    # YAML double-quoted scalar, with $ doubled for Dolt's ${VAR} interpolation.
+    secure_file_priv_yaml=$(printf '%s' "$secure_file_dir" | sed -e 's/[\\"]/\\&/g' -e 's/\$/$$/g')
     local tmp
     tmp=$(mktemp "$CONFIG_FILE.tmp.XXXXXX")
     cat > "$tmp" <<YAML
@@ -1755,6 +2146,7 @@ system_variables:
   dolt_stats_gc_enabled: "OFF"
   dolt_stats_memory_only: "ON"
   dolt_stats_paused: "ON"
+  secure_file_priv: "$secure_file_priv_yaml"
 $wait_timeout_line
 YAML
     mv "$tmp" "$CONFIG_FILE"
@@ -1978,20 +2370,37 @@ wait_for_managed_pid_ready() {
 }
 
 load_start_managed_from_gc() {
-    local gc_bin host output key value status parsed=false
+    local gc_bin host output key value status parsed=false err_file
     host=$(connect_host)
     gc_bin=$(resolve_gc_helper_bin)
     GC_START_MANAGED_USED="false"
+    GC_START_BUSY="false"
     GC_START_READY="false"
     GC_START_PID=""
     GC_START_PORT="$DOLT_PORT"
     GC_START_ADDRESS_IN_USE="false"
+    GC_START_HELPER_ERROR=""
     [ -n "$gc_bin" ] || return 1
     GC_START_MANAGED_USED="true"
-    output=$("$gc_bin" dolt-state start-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 9>&- </dev/null 2>/dev/null)
+    # The helper's stderr carries its reason for a failed start, such as a
+    # refusal that comes before the server log is opened; the caller's error
+    # repeats it. Stdout stays the report parsed below.
+    err_file=$(mktemp "${TMPDIR:-/tmp}/gc-dolt-start-managed.XXXXXX") || err_file=/dev/null
+    # start-managed takes this same lock. Closing fd 9 only in the child
+    # leaves the shell holding it for the entire call.
+    exec 9>&-
+    output=$("$gc_bin" dolt-state start-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 </dev/null 2>"$err_file")
     status=$?
+    if [ "$err_file" != /dev/null ]; then
+        GC_START_HELPER_ERROR=$(cat "$err_file" 2>/dev/null || true)
+        rm -f "$err_file"
+    fi
     while IFS="$(printf '	')" read -r key value; do
         case "$key" in
+            busy)
+                GC_START_BUSY="$value"
+                parsed=true
+                ;;
             ready)
                 GC_START_READY="$value"
                 parsed=true
@@ -2130,7 +2539,7 @@ EOF
 }
 
 load_recover_managed_from_gc() {
-    local gc_bin output key value status parsed=false
+    local gc_bin output key value status parsed=false err_file
     gc_bin=$(resolve_gc_helper_bin)
     GC_RECOVER_MANAGED_USED="false"
     GC_RECOVER_DIAGNOSED_READ_ONLY="false"
@@ -2141,10 +2550,18 @@ load_recover_managed_from_gc() {
     GC_RECOVER_PORT="$DOLT_PORT"
     GC_RECOVER_HEALTHY="false"
     GC_RECOVER_RESTARTED="false"
+    GC_RECOVER_HELPER_ERROR=""
     [ -n "$gc_bin" ] || return 1
     GC_RECOVER_MANAGED_USED="true"
-    output=$("$gc_bin" dolt-state recover-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 </dev/null 2>/dev/null)
+    # As in load_start_managed_from_gc: the helper's stderr is the reason the
+    # caller reports for a failed recovery.
+    err_file=$(mktemp "${TMPDIR:-/tmp}/gc-dolt-recover-managed.XXXXXX") || err_file=/dev/null
+    output=$("$gc_bin" dolt-state recover-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 </dev/null 2>"$err_file")
     status=$?
+    if [ "$err_file" != /dev/null ]; then
+        GC_RECOVER_HELPER_ERROR=$(cat "$err_file" 2>/dev/null || true)
+        rm -f "$err_file"
+    fi
     while IFS="$(printf '	')" read -r key value; do
         case "$key" in
             diagnosed_read_only)
@@ -2553,29 +2970,10 @@ attempt_journal_corruption_recovery() {
     return 0
 }
 
-# op_start starts the dolt server if not already running.
-op_start() {
-    if is_remote; then
-        # Remote server — nothing to start locally.
-        exit 2
-    fi
-
-    local gc_helper_bin
-    gc_helper_bin=$(resolve_gc_helper_bin)
-
-    ensure_dolt_identity
-
-    # Check for required tools before attempting anything.
-    if ! command -v flock >/dev/null 2>&1; then
-        die "flock is required but not installed. Install: brew install flock (macOS) or apt install util-linux (Linux)"
-    fi
-    if ! command -v dolt >/dev/null 2>&1; then
-        die "dolt is required but not installed. Install: https://github.com/dolthub/dolt/releases"
-    fi
-
-    # Create data dir and runtime state dir if needed.
-    mkdir -p "$DATA_DIR" "$(dirname "$LOCK_FILE")"
-
+# Take the lifecycle lock and exit on adoption. Return with fd 9 locked
+# only when the caller can proceed with a launch or offline repair.
+lock_and_check_dolt_start() {
+    local gc_helper_bin="$1"
     # Acquire exclusive start lock (prevents concurrent starts).
     # Use fd 9 for the lock and keep retrying on the same inode. Deleting and
     # recreating the lock file after retry exhaustion is unsafe because flock
@@ -2709,13 +3107,53 @@ op_start() {
             fi
         fi
     fi
+}
+
+# op_start starts the dolt server if not already running.
+op_start() {
+    if is_remote; then
+        # Remote server — nothing to start locally.
+        exit 2
+    fi
+
+    local gc_helper_bin attempt
+    gc_helper_bin=$(resolve_gc_helper_bin)
+
+    ensure_dolt_identity
+
+    # Check for required tools before attempting anything.
+    if ! command -v flock >/dev/null 2>&1; then
+        die "flock is required but not installed. Install: brew install flock (macOS) or apt install util-linux (Linux)"
+    fi
+    if ! command -v dolt >/dev/null 2>&1; then
+        die "dolt is required but not installed. Install: https://github.com/dolthub/dolt/releases"
+    fi
+
+    # Create data dir and runtime state dir if needed.
+    mkdir -p "$DATA_DIR" "$(dirname "$LOCK_FILE")"
+    lock_and_check_dolt_start "$gc_helper_bin"
 
     local journal_recovery_attempted=false
     while :; do
         if load_start_managed_from_gc; then
             DOLT_PORT="$GC_START_PORT"
             return 0
-        elif [ "$GC_START_MANAGED_USED" = "true" ]; then
+        fi
+        if [ "$GC_START_BUSY" = "true" ]; then
+            wait_for_concurrent_start_ready && return 0
+            die "concurrent dolt start did not become ready ($LOCK_FILE)"
+        fi
+        # Publication can fail after readiness. Do not adopt that server
+        # and turn the helper's failure into a successful start.
+        if [ "$GC_START_READY" = "true" ]; then
+            die "dolt server ready but gc helper failed${GC_START_HELPER_ERROR:+: $GC_START_HELPER_ERROR}"
+        fi
+        # A failed helper released the lock. Recheck for a winner before
+        # journal recovery, state changes or a legacy shell launch.
+        if [ -n "$gc_helper_bin" ]; then
+            lock_and_check_dolt_start "$gc_helper_bin"
+        fi
+        if [ "$GC_START_MANAGED_USED" = "true" ]; then
             # Auto-recover from a corrupted noms journal before failing the
             # whole control plane (#3176). One attempt per start invocation;
             # the offline probe inside recovery confirms actual corruption
@@ -2729,7 +3167,7 @@ op_start() {
             DOLT_PORT="$GC_START_PORT"
             rm -f "$PID_FILE"
             save_state 0 false
-            die "dolt server could not start via gc helper (check $LOG_FILE)"
+            die "dolt server could not start via gc helper (check $LOG_FILE)${GC_START_HELPER_ERROR:+: $GC_START_HELPER_ERROR}"
         fi
         break
     done
@@ -2910,12 +3348,48 @@ run_bd_init_pinned() {
     local force_init="${5:-false}"
     if [ "$force_init" = "true" ]; then
         run_bd_pinned "$dir" init --force --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
-            --server-host "$host" --server-port "$DOLT_PORT" "$dir" || die "bd init failed for $dir"
+            --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&- || die "bd init failed for $dir"
         return 0
     fi
 
     run_bd_pinned "$dir" init --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
-        --server-host "$host" --server-port "$DOLT_PORT" "$dir" || die "bd init failed for $dir"
+        --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&- || die "bd init failed for $dir"
+}
+
+# run_bd_init_pinned_over_verified_empty runs a PLAIN bd init (no --force)
+# over a database op_init has just reconfirmed is genuinely empty. There is
+# nothing on a verified-empty store for --force's destructive
+# --reinit-local preflight to protect: gc's own pre-seeded metadata.json
+# stub is the only thing tripping bd's already-initialized guard, so set it
+# aside first, run a plain init, and restore the stub if that init fails so
+# the scope is never left without any metadata.json at all. Using --force
+# here instead is exactly the bug this guards against: --reinit-local runs a
+# writable, wall-clock-bounded countExistingIssues preflight (beads v1.3.0
+# cmd/bd/init.go ~994/~2702) that migrates a cursor-0 database, and on a
+# loaded host that preflight can be cut mid-migration -- bd's own #5920
+# shared-store gate then refuses the resulting partial schema on the very
+# next open (ga-k8l7y9, ga-h8haz6, gastownhall/beads#6746).
+#
+# The plain-init argv below intentionally mirrors run_bd_init_pinned's
+# non-force branch; change both together if either changes.
+run_bd_init_pinned_over_verified_empty() {
+    local dir="$1"
+    local prefix="$2"
+    local dolt_database="$3"
+    local host="$4"
+    local metadata_path="$dir/.beads/metadata.json"
+    local stub_aside="$metadata_path.gc-init-stub"
+    if [ -f "$metadata_path" ]; then
+        mv -f "$metadata_path" "$stub_aside" || die "could not set aside metadata stub for $dir before a plain bd init over a verified-empty store"
+    fi
+    if ! run_bd_pinned "$dir" init --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
+        --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&-; then
+        if [ -f "$stub_aside" ]; then
+            mv -f "$stub_aside" "$metadata_path" || die "bd init failed for $dir, and could not restore the metadata stub set aside at $stub_aside; restore it manually before retrying"
+        fi
+        die "bd init failed for $dir"
+    fi
+    rm -f "$stub_aside"
 }
 
 # run_bd_init_proxied initializes a local workspace through beads RC's
@@ -3119,6 +3593,7 @@ op_init() {
     local existing_db=""
     local allow_reserved_existing=false
     local bd_init_force=""
+    local bd_init_over_verified_empty=false
     local database_created_by_gc=false
     if [ -z "$dir" ] || [ -z "$prefix" ]; then
         die "usage: gc-beads-bd init <dir> <prefix> [dolt_database]"
@@ -3307,7 +3782,18 @@ op_init() {
                     if wait_for_bd_runtime_schema "$dolt_database"; then
                         schema_ready=true
                     elif [ "$holds_bd_tables" -eq 0 ]; then
-                        die "database '$dolt_database' holds bd tables but its bd schema stayed unreadable across retries; refusing to force-reinitialize (data-safety). a forced reinit re-runs migrations over the existing working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
+                        # holds_bd_tables=0 covers two distinct give-up states that
+                        # share one code: bd's own tables are present, or the table
+                        # count is still zero but schema_migrations shows a cursor in
+                        # flight (a concurrent initializer that hasn't reached bd's
+                        # tables yet). Ask which one now, at give-up time -- the
+                        # earlier read that produced holds_bd_tables is stale by
+                        # however long the wait just ran.
+                        if [ "$(bd_runtime_reinit_refusal_subject "$dolt_database")" = "tables" ]; then
+                            die "database '$dolt_database' holds bd tables but its bd schema stayed unreadable across retries; refusing to force-reinitialize (data-safety). a forced reinit re-runs migrations over the existing working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
+                        else
+                            die "database '$dolt_database' has a schema_migrations cursor in progress but it never settled; refusing to force-reinitialize (data-safety). this means a concurrent initializer is still migrating '$dolt_database', or a previous migration crashed mid-way. a forced reinit cannot succeed here -- beads refuses to auto-apply pending migrations to a database with existing history -- and would only corrupt the store further. wait for the concurrent init to finish, or inspect the stalled migration with 'bd dolt status' before retrying."
+                        fi
                     else
                         # Undetermined: the table count never answered, so there is
                         # no evidence either way. Keep the pre-existing behaviour
@@ -3365,15 +3851,91 @@ op_init() {
         seed_fresh_managed_bd_version_witness "$dir"
     fi
 
+    # The classification above (whichever branch set bd_init_force) can go
+    # stale before the force actually runs: ensure_database_registered and
+    # seed_fresh_managed_bd_version_witness both do real work in the gap
+    # between that decision and here, during which a concurrent initializer
+    # can create schema_migrations and start advancing its cursor. Revalidate
+    # immediately before forcing rather than acting on a read that is now
+    # however-old -- this is the same probe the classification above used,
+    # just re-run at the moment it actually matters.
+    if [ -n "$bd_init_force" ]; then
+        # Revalidating alone is not enough when the concurrent initializer
+        # is a SEPARATE OS process (e.g. a second city/worktree pointed at
+        # this same dolt_database): two processes can each revalidate
+        # "still empty" and each proceed to force, because neither
+        # process's revalidation can observe the other's in-flight force
+        # until that force has actually landed and mutated visible state
+        # (gastownhall/beads#4566). Take a cross-process advisory lock,
+        # keyed by dolt_database (the one thing guaranteed identical
+        # between such processes — GC_CITY_PATH is not) and rooted outside
+        # any single city's directory tree, so a second process's
+        # revalidation cannot even begin until the first's force (or
+        # refusal) has completed and made its outcome visible.
+        if [ "$FLOCK_AVAILABLE" != true ]; then
+            die "flock is required to safely force-reinitialize database '$dolt_database' (data-safety): without it, two concurrent initializers cannot be serialized and could both force a destructive reinit (gastownhall/beads#4566). Install: brew install flock (macOS) or apt install util-linux (Linux)"
+        fi
+        local init_lock_file="$INIT_LOCK_DIR/$dolt_database.lock"
+        case "$INIT_LOCK_TIMEOUT_MS" in
+            ''|*[!0-9]*) INIT_LOCK_TIMEOUT_MS=60000 ;;
+        esac
+        local init_lock_timeout_s=$((INIT_LOCK_TIMEOUT_MS / 1000))
+        mkdir -p "$INIT_LOCK_DIR"
+        exec 8>"$init_lock_file"
+        if ! flock -w "$init_lock_timeout_s" 8; then
+            die "could not acquire init lock for database '$dolt_database' ($init_lock_file) within ${init_lock_timeout_s}s; a concurrent initializer may be stuck. inspect the store with 'bd dolt status' before retrying, or raise GC_DOLT_INIT_LOCK_TIMEOUT_MS."
+        fi
+
+        local reinit_still_empty=0
+        bd_runtime_store_holds_bd_tables "$dolt_database" || reinit_still_empty=$?
+        if [ "$reinit_still_empty" -eq 0 ]; then
+            if [ "$(bd_runtime_reinit_refusal_subject "$dolt_database")" = "tables" ]; then
+                die "database '$dolt_database' now holds bd tables that were not there moments ago; refusing to force-reinitialize (data-safety). a concurrent initializer completed between the freshness check and this forced reinit; forcing now would re-run migrations over its working set, which beads rejects when a table it migrates carries uncommitted changes (gastownhall/beads#4566). inspect the store with 'bd dolt status' before retrying."
+            else
+                die "database '$dolt_database' now has a schema_migrations cursor in progress that was not there moments ago; refusing to force-reinitialize (data-safety). a concurrent initializer started migrating '$dolt_database' between the freshness check and this forced reinit, and beads refuses to auto-apply pending migrations to a database with existing history. wait for the concurrent init to finish, or inspect the migration with 'bd dolt status' before retrying."
+            fi
+        elif [ "$reinit_still_empty" -eq 2 ]; then
+            echo "warning: could not confirm '$dolt_database' is still empty immediately before forcing; proceeding on the earlier classification" >&2
+        else
+            # reinit_still_empty == 1: freshly reconfirmed genuinely empty --
+            # no bd tables, no schema_migrations history at all, not merely
+            # "not yet visible". Route the fall-through init through the
+            # verified-empty helper instead of --force: see
+            # run_bd_init_pinned_over_verified_empty for why --force has
+            # nothing to protect here and what it breaks instead
+            # (ga-k8l7y9, ga-h8haz6).
+            bd_init_over_verified_empty=true
+        fi
+    fi
+
     # Run bd init in server mode through the pinned wrapper so the fallback
     # path uses the same authenticated Dolt target as the rest of init.
     # Metadata-only scopes already look initialized to bd, so schema-repair
-    # fallback must force reinit to seed the missing tables into the pinned DB.
+    # fallback must force reinit to seed the missing tables into the pinned DB
+    # -- UNLESS the revalidation above just reconfirmed the store is
+    # genuinely empty, in which case there is nothing to reinit over and a
+    # plain init through the stub-aside helper avoids --force's destructive
+    # preflight entirely (see run_bd_init_pinned_over_verified_empty).
     # Always pass the pinned server database explicitly; `-p` controls the
     # visible issue prefix, while `--database` tells bd which existing Dolt
     # database to initialize. Without `--database`, bd can seed beads_<prefix>
     # and leave the pinned database schema-less.
-    run_bd_init_pinned "$dir" "$prefix" "$dolt_database" "$host" "${bd_init_force:+true}"
+    if [ "$bd_init_over_verified_empty" = true ]; then
+        run_bd_init_pinned_over_verified_empty "$dir" "$prefix" "$dolt_database" "$host"
+    else
+        run_bd_init_pinned "$dir" "$prefix" "$dolt_database" "$host" "${bd_init_force:+true}"
+    fi
+
+    # Release the init lock (acquired above only when bd_init_force was
+    # set) promptly rather than holding it through the post-init
+    # verification below: once run_bd_init_pinned has returned, the
+    # database's schema is now genuinely present, so whichever process is
+    # next in line for this lock will see that in its own revalidation and
+    # correctly refuse to force again — it does not also need to wait out
+    # this process's own settle/verification below.
+    if [ -n "$bd_init_force" ]; then
+        exec 8>&-
+    fi
 
     # Re-register post-init: if bd init didn't catalog-register the DB
     # (server-mode quirk), do it now. After a successful bd init this is a
@@ -3592,7 +4154,7 @@ op_recover() {
             echo "detected read-only dolt server — restarting" >&2
         fi
         DOLT_PORT="$GC_RECOVER_PORT"
-        die "dolt recovery via gc helper failed"
+        die "dolt recovery via gc helper failed${GC_RECOVER_HELPER_ERROR:+: $GC_RECOVER_HELPER_ERROR}"
     fi
 
     # Diagnose: check for read-only before stopping.

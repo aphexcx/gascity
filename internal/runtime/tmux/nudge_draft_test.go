@@ -137,10 +137,11 @@ func TestNudgeComposer(t *testing.T) {
 		{"suggestion", "────\n❯ \x1b[2mTry a suggestion\x1b[22m\n────", "❯ ", "", true},
 		{"queued hint cursor", "\x1b[38;5;244m────────────────\n\x1b[38;5;246m❯\u00a0\x1b[7m\x1b[39mP\x1b[0;2mress up to edit queued messages\x1b[0m\n\x1b[38;5;244m────────────────", "❯ ", "", true},
 		{"placeholder cursor", "────\n❯ \x1b[7mT\x1b[0;2mry a different task\x1b[0m\n────", "❯ ", "", true},
-		{"letter before completion cursor", "────\n❯ x\x1b[2;7m \x1b[27mcompletion\x1b[0m\n────", "❯ ", "x", true},
+		{"letter before completion cursor", "────\n❯ x\x1b[2;7m \x1b[27mcompletion\x1b[0m\n────", "❯ ", "x completion", true},
 		{"cursor moved to draft start", "────\n❯ \x1b[7mt\x1b[27myped\n────", "❯ ", "typed", true},
 		{"cursor moved to single letter", "────\n❯\u00a0\x1b[7mT\x1b[0m\n────", "❯ ", "T", true},
-		{"typed beside suggestion", "────\n❯ typed\x1b[2m suggestion\x1b[22m\n────", "❯ ", "typed", true},
+		{"typed beside suggestion", "────\n❯ typed\x1b[2m suggestion\x1b[22m\n────", "❯ ", "typed suggestion", true},
+		{"faint Codex draft", "────\n› \x1b[2mmine\x1b[22m\n────", "› ", "mine", true},
 		{"unframed ambiguous footer", "› \n\n  ? for shortcuts", "› ", "", false},
 		{"unframed blank continuation", "› first\n  \n  last", "› ", "", false},
 		{"unframed leading blanks", "› \n\n  keep this draft", "› ", "", false},
@@ -163,7 +164,8 @@ func TestNudgeComposer(t *testing.T) {
 		{"clipped box", "│ ❯ ", "❯ ", "", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, observed := nudgeComposer(tt.pane, tt.prefix)
+			reading := paneAtPrompt(tt.pane).readPaneComposer("%0", tt.pane, tt.prefix, false)
+			got, observed := reading.draft, reading.observed
 			if got != tt.want || observed != tt.observed {
 				t.Fatalf("composer=(%q, %v), want (%q, %v)", got, observed, tt.want, tt.observed)
 			}

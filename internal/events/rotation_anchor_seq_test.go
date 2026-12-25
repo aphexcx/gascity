@@ -9,7 +9,7 @@ import (
 	"github.com/gastownhall/gascity/internal/testutil"
 )
 
-// newOwnerAndFollower opens a rotating owner and a WithFollowRotation
+// newOwnerAndFollower opens a rotating owner and a non-rotating
 // follower on the same events.jsonl, the two recorders the controller and
 // the CLI worker factory keep on one log.
 func newOwnerAndFollower(t *testing.T) (owner, follower *FileRecorder, path string, stderr *bytes.Buffer) {
@@ -23,7 +23,7 @@ func newOwnerAndFollower(t *testing.T) (owner, follower *FileRecorder, path stri
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { owner.Close() }) //nolint:errcheck // test cleanup
-	follower, err = NewFileRecorder(path, stderr, WithMaxSize(0), WithoutStartupSweep(), WithFollowRotation())
+	follower, err = NewFileRecorder(path, stderr, WithMaxSize(0), WithoutStartupSweep())
 	if err != nil {
 		t.Fatal(err)
 	}

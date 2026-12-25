@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -41,6 +42,10 @@ const (
 	nativeHooksGate          = "bd_hooks"
 	proxiedProviderGate      = BeadsGateProxiedProvider
 	nativeUnavailableMessage = "native_store_unavailable"
+	// nativeExpectedFallbackMessage is logged instead when the bd CLI is the
+	// intended store (ExpectedFallback), so gate audits that grep for
+	// native_store_unavailable see only real degradations.
+	nativeExpectedFallbackMessage = "native_store_declined_bd_cli_expected"
 
 	// gcHookStampPrefix is the comment prefix gc embeds in every hook script
 	// it installs. Hooks bearing this stamp are gc's own event-forwarding
@@ -58,6 +63,14 @@ type BeadsDiagnostic struct {
 	NativeStoreEligible bool   `json:"native_store_eligible"`
 	PreflightGate       string `json:"preflight_gate,omitempty"`
 	PreflightReason     string `json:"preflight_reason,omitempty"`
+	// ExpectedFallback marks a bd-CLI selection that is the intended outcome
+	// rather than a degradation: on this release, a bd of another release
+	// series (bd_series FAIL), a store not at the linked library's schema
+	// (schema_compat FAIL), an external endpoint gc cannot read and does not
+	// open as a gateway (contract.SchemaCheckDeferredToBdCLI), or a native
+	// open refused for schema skew (schema_skew). Diagnostics consumers
+	// (doctor) show it as healthy.
+	ExpectedFallback bool `json:"-"`
 }
 
 // StoreOpenOptions holds dependencies for opening a beads Store.
@@ -187,6 +200,38 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 		return opts.openBdFallback(provider, diag)
 	}
 
+	// BD_IGNORE_SCHEMA_SKEW in gc's own environment disables the linked
+	// library's forward-drift guard for every native open in this process, so
+	// a store migrated past the library would open and take old-shape writes.
+	// Refuse native before preflight runs. The variable is not scrubbed:
+	// child bd processes inherit it legitimately.
+	if BDIgnoreSchemaSkewSet() {
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       BeadsGateIgnoreSchemaSkewEnv,
+			PreflightReason:     BDIgnoreSchemaSkewEnv + " is set; it disables the linked beads library's schema guard, so the native store is not used (unset it to restore native eligibility)",
+		}
+		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
+	}
+
+	// BD_ALLOW_MIGRATE or BD_ALLOW_REMOTE_MIGRATE in gc's own environment
+	// would let the linked beads 1.4 library migrate a store behind it,
+	// one-way, at the native open (migrate_consent_env.go). Refuse native
+	// before preflight runs. The variable is not scrubbed: it is the
+	// operator's consent to the bd CLI.
+	if reason, set := MigrateConsentEnvSet(); set {
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       BeadsGateMigrateConsentEnv,
+			PreflightReason:     reason + "; the linked beads library would migrate a store behind it one-way on a native open, so the native store is not used (unset it to restore native eligibility)",
+		}
+		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
+	}
+
 	result, err := opts.PreflightChecker.Check(opts.ScopeRoot)
 	if err != nil {
 		diag := BeadsDiagnostic{
@@ -200,8 +245,38 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 	}
 	diag := diagnosticFromPreflight(result)
 	if !result.NativeStoreEligible {
-		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		if diag.ExpectedFallback {
+			logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		} else {
+			logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		}
 		return opts.openBdFallback(provider, diag)
+	}
+
+	// A scope whose native store stood down in this process (WI-5) opens
+	// natively again only when the two checks that stand it down both PASS
+	// outright. A verdict that is ELIGIBLE only because preflight promoted a
+	// WARN (bd or the cursors could not be read), or that rests on the
+	// deferred schema PASS of an endpoint gc could not read, keeps it on the
+	// bd CLI.
+	if standDown, stoodDown := NativeStandDownFor(opts.ScopeRoot); stoodDown {
+		if !standDownChecksPass(result) {
+			diag := BeadsDiagnostic{
+				Store:               storeNameBdStore,
+				NativeStoreEligible: false,
+				PreflightGate:       BeadsGateNativeStoodDown,
+				PreflightReason: fmt.Sprintf("native store stood down at %s (%s: %s); it returns only when bd_series and schema_compat both pass again",
+					standDown.At.Format(time.RFC3339), standDown.Gate, standDown.Reason),
+			}
+			logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+			return opts.openBdFallback(provider, diag)
+		}
+		clearNativeStandDown(opts.ScopeRoot)
+		if opts.Logger != nil {
+			opts.Logger.Info(nativeStoreRestoredMessage,
+				slog.String("scope", opts.ScopeRoot),
+				slog.String("stood_down_gate", standDown.Gate))
+		}
 	}
 
 	if scopeHasExecutableBdHooks(opts.ScopeRoot) {
@@ -215,6 +290,36 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 		return opts.openBdFallback(provider, diag)
 	}
 	native, err := opts.openNativeStore(ctx)
+	if err != nil && IsSchemaSkewError(err) {
+		// The library's own forward-drift guard refused a store ahead of it.
+		// That is the expected bridge outcome for a migrated store whose
+		// cursors preflight could not read; name it rather than letting the
+		// catch-all below warn on every open.
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       BeadsGateSchemaSkew,
+			PreflightReason:     err.Error(),
+			ExpectedFallback:    true,
+		}
+		logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
+	}
+	if err != nil && nativeSchemaRefusal(err) {
+		// The store is not at the linked library's schema: gc's own cursor
+		// read refused it before the library saw it, or the library refused to
+		// migrate it without bd's consent. Either way nothing was written, and
+		// the bd CLI is the store this release serves it with.
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       string(contract.PreflightCheckSchemaCompat),
+			PreflightReason:     err.Error(),
+			ExpectedFallback:    true,
+		}
+		logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
+	}
 	if err != nil {
 		diag := BeadsDiagnostic{
 			Store:               storeNameBdStore,
@@ -242,6 +347,13 @@ func (opts StoreOpenOptions) openBdFallback(provider string, diag BeadsDiagnosti
 	}
 	diag.Store = storeNameBdStore
 	store, err := callStoreOpen("bd store", opts.OpenBdStore)
+	if err != nil {
+		// The bd CLI is the store this open fell back to, so a bd that cannot
+		// be opened leaves the scope with none: say which store, why the
+		// library does not serve it, and what bd reported.
+		err = fmt.Errorf("beads store at %s: gc does not serve it with the linked beads library (%s: %s), and the bd CLI that serves it instead could not be opened: %w",
+			opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason, err)
+	}
 	return opts.stampedResult(StoreOpenResult{Store: store, Diagnostic: diag}, err)
 }
 
@@ -278,6 +390,26 @@ func (opts StoreOpenOptions) stampedResult(result StoreOpenResult, err error) (S
 	return result, nil
 }
 
+// StampOpenedStore stamps the conditional-writes mode onto a store the factory
+// did not open, such as a relocated class binding's engine, by the factory's
+// own rules: ModeUnset defaults to off, and a store that cannot carry the mode
+// is refused under require and degraded loudly under auto. kind names the
+// store in the diagnostic and log vocabulary.
+//
+// A store that already carries a mode is refused, whatever the new mode: the
+// stamp is latched for the store's lifetime (§6.3), and a second stamp is the
+// one way a caller could lower a require it did not set.
+func StampOpenedStore(store Store, kind string, mode gate.Mode, onDegrade func(ConditionalWritesDegrade), logger *slog.Logger) error {
+	if carrier, ok := store.(conditionalWritesModeCarrier); ok {
+		if stamped, _ := carrier.conditionalWritesMode(); stamped != gate.ModeUnset {
+			return fmt.Errorf("stamping %s: conditional_writes mode is already %q and stays latched for the store's lifetime", kind, stamped)
+		}
+	}
+	opts := StoreOpenOptions{ConditionalWrites: mode, OnConditionalWritesDegraded: onDegrade, Logger: logger}
+	_, err := opts.stampedResult(StoreOpenResult{Store: store, Diagnostic: BeadsDiagnostic{Store: kind}}, nil)
+	return err
+}
+
 // unstampableResult resolves an open whose store cannot carry the
 // conditional-writes mode. The outcome follows the gate's own cell contract
 // instead of silently succeeding (the pre-review behavior): under require the
@@ -289,9 +421,11 @@ func (opts StoreOpenOptions) stampedResult(result StoreOpenResult, err error) (S
 func (opts StoreOpenOptions) unstampableResult(result StoreOpenResult, mode gate.Mode, reason string) (StoreOpenResult, error) {
 	switch mode {
 	case gate.Require:
-		return StoreOpenResult{}, fmt.Errorf("opening %s at %s: %w",
-			result.Diagnostic.Store, opts.ScopeRoot,
-			&ConditionalWritesRequiredError{StoreKind: result.Diagnostic.Store, Reason: reason})
+		refusal := &ConditionalWritesRequiredError{StoreKind: result.Diagnostic.Store, Reason: reason}
+		if opts.ScopeRoot == "" {
+			return StoreOpenResult{}, fmt.Errorf("opening %s: %w", result.Diagnostic.Store, refusal)
+		}
+		return StoreOpenResult{}, fmt.Errorf("opening %s at %s: %w", result.Diagnostic.Store, opts.ScopeRoot, refusal)
 	case gate.Auto:
 		if opts.Logger != nil {
 			opts.Logger.Warn("conditional_writes degraded at open",
@@ -345,6 +479,19 @@ func diagnosticFromPreflight(result contract.PreflightResult) BeadsDiagnostic {
 			if diag.PreflightReason == "" {
 				diag.PreflightReason = check.Summary
 			}
+			diag.ExpectedFallback = expectedBdFallbackCheck(check.ID)
+			return diag
+		}
+	}
+	// An external endpoint gc cannot read and does not open as a gateway is
+	// kept on the bd CLI by design (no promotion overrides that WARN), so it
+	// is named as the deciding gate and as the expected fallback it is, not as
+	// a fault an operator should repair, whatever bd-context WARN precedes it.
+	for _, check := range result.Checks {
+		if contract.SchemaCheckDeferredToBdCLI(check) {
+			diag.PreflightGate = string(check.ID)
+			diag.PreflightReason = check.Summary
+			diag.ExpectedFallback = true
 			return diag
 		}
 	}
@@ -396,6 +543,53 @@ func isGCStampedHook(content []byte) bool {
 func forceNativeFallback() bool {
 	value := strings.TrimSpace(os.Getenv(nativeForceFallbackEnv))
 	return value == "1" || strings.EqualFold(value, "true")
+}
+
+// standDownChecksPass reports whether bd_series and schema_compat are both
+// present and PASS in a preflight result: the bar a stood-down scope must
+// clear to open natively again in the same process. The deferred
+// schema_compat PASS of an external endpoint whose cursors gc could not read
+// is no proof, so it does not count: the library's open-time drift check
+// covers the main lane only, and a scope latched for an ignored-lane skew
+// would open natively on it.
+func standDownChecksPass(result contract.PreflightResult) bool {
+	series, schema := false, false
+	for _, check := range result.Checks {
+		switch check.ID {
+		case contract.PreflightCheckBDSeries:
+			series = check.State == contract.PreflightCheckPass
+		case contract.PreflightCheckSchemaCompat:
+			schema = check.State == contract.PreflightCheckPass && !contract.SchemaCheckDeferred(check)
+		}
+	}
+	return series && schema
+}
+
+// expectedBdFallbackCheck reports whether a FAILing preflight check means the
+// bd CLI is the intended store for the scope on this release (bd from a newer
+// release series, or a store ahead of the linked library). Only a FAIL counts:
+// the same checks' WARN (version or cursors unreadable) is a real degradation.
+func expectedBdFallbackCheck(id contract.PreflightCheckID) bool {
+	switch id {
+	case contract.PreflightCheckBDSeries, contract.PreflightCheckSchemaCompat:
+		return true
+	default:
+		return false
+	}
+}
+
+// logExpectedBdFallback logs an expected bd-CLI selection at Debug, like the
+// benign bd_context_agreement fallback below: most gc commands are one-shot
+// processes, so a louder level would print it on every invocation on a host
+// where the bd CLI is the intended store. gc doctor reports the selection.
+func logExpectedBdFallback(logger *slog.Logger, scope, gateName, reason string) {
+	if logger == nil {
+		return
+	}
+	logger.Debug(nativeExpectedFallbackMessage,
+		slog.String("gate", gateName),
+		slog.String("reason", reason),
+		slog.String("scope", scope))
 }
 
 func logNativeUnavailable(logger *slog.Logger, scope, gateName, reason string) {

@@ -197,10 +197,17 @@ func workRecordCloseTargets(bdArgs []string) ([]string, bool) {
 
 // bdUpdateClosesStatus reports whether a `bd update` arg list sets the status to
 // "closed" (in any of the --status=closed, --status closed, -s closed forms).
-// bd registers status as a scalar flag, so the last occurrence wins. Values of
-// other known flags are consumed before looking for status, and `--` terminates
-// flag parsing, matching the mutation target scanner and pflag.
 func bdUpdateClosesStatus(bdArgs []string) bool {
+	status, seen := bdUpdateStatus(bdArgs)
+	return seen && strings.EqualFold(strings.TrimSpace(status), "closed")
+}
+
+// bdUpdateStatus returns the status a `bd update` arg list sets, and whether it
+// sets one. bd registers status as a scalar flag, so the last occurrence wins.
+// Values of other known flags are consumed before looking for status, and `--`
+// terminates flag parsing, matching the mutation target scanner and pflag. A
+// trailing --status with no value sets nothing.
+func bdUpdateStatus(bdArgs []string) (string, bool) {
 	valueFlags := bdSubcmdValueFlags("update")
 	status := ""
 	seen := false
@@ -219,7 +226,7 @@ func bdUpdateClosesStatus(bdArgs []string) bool {
 		}
 		if arg == "--status" || arg == "-s" {
 			if i+1 >= len(bdArgs) {
-				return false
+				return "", false
 			}
 			i++
 			status, seen = bdArgs[i], true
@@ -229,7 +236,7 @@ func bdUpdateClosesStatus(bdArgs []string) bool {
 			i++
 		}
 	}
-	return seen && strings.EqualFold(strings.TrimSpace(status), "closed")
+	return status, seen
 }
 
 // runWorkRecordCloseGate validates every bead a `gc bd close` (or
@@ -266,11 +273,7 @@ func runWorkRecordCloseGate(bdArgs []string, scopeRoot, cityPath string, cfg *co
 			return cfg.Rigs
 		},
 	}
-	block := evaluateWorkRecordCloseGate(bdArgs, store, preFetched, dirs, workRecordEnforceEnabled(), stderr)
-	if runUnseenCommentCloseGate(bdArgs, scopeRoot, cityPath, cfg, store, preFetched, stderr) {
-		block = true
-	}
-	return block
+	return evaluateWorkRecordCloseGate(bdArgs, store, preFetched, dirs, workRecordEnforceEnabled(), stderr)
 }
 
 // evaluateWorkRecordCloseGate is the store-driven core of the close gate, split

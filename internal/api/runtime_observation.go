@@ -40,9 +40,14 @@ type providerSessionResponseHandle struct {
 	provider     runtime.Provider
 	sessionName  string
 	providerName string
+	knownRunning *bool
 }
 
 func newProviderSessionResponseHandle(sp runtime.Provider, sessionName, providerName string) sessionResponseHandle {
+	return newProviderSessionResponseHandleWithKnownRunning(sp, sessionName, providerName, nil)
+}
+
+func newProviderSessionResponseHandleWithKnownRunning(sp runtime.Provider, sessionName, providerName string, knownRunning *bool) sessionResponseHandle {
 	sessionName = strings.TrimSpace(sessionName)
 	if sp == nil || sessionName == "" {
 		return nil
@@ -51,6 +56,7 @@ func newProviderSessionResponseHandle(sp runtime.Provider, sessionName, provider
 		provider:     sp,
 		sessionName:  sessionName,
 		providerName: strings.TrimSpace(providerName),
+		knownRunning: knownRunning,
 	}
 }
 
@@ -59,7 +65,13 @@ func (h providerSessionResponseHandle) State(context.Context) (worker.State, err
 		SessionName: h.sessionName,
 		Provider:    h.providerName,
 	}
-	if h.provider == nil || !h.provider.IsRunning(h.sessionName) {
+	running := false
+	if h.knownRunning != nil {
+		running = *h.knownRunning
+	} else if h.provider != nil {
+		running = h.provider.IsRunning(h.sessionName)
+	}
+	if !running {
 		state.Phase = worker.PhaseStopped
 		return state, nil
 	}

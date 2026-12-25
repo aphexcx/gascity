@@ -101,6 +101,9 @@ var orderRescanInterval = time.Minute
 // across runController and controllerLoop. A machine-wide supervisor can
 // instantiate multiple CityRuntimes — one per registered city.
 type CityRuntime struct {
+	// Fixed across ticks so a restart's downtime is never charged to a session.
+	controllerStartedAt time.Time
+
 	// Shared by this city's nudge backstops and targeted demand tick.
 	claimRefusals claimRefusalLog
 
@@ -158,6 +161,11 @@ type CityRuntime struct {
 	detachedOrphan     *detachedOrphanLane
 	detachedOrphanOnce sync.Once
 
+	// tickDeltaLanes is the lifecycle of the three lanes' background loops
+	// (tick_delta_lanes_lifecycle.go): run() cancels them, shutdown() waits
+	// for them.
+	tickDeltaLanes tickDeltaLanesRun
+
 	// orderTrackingRetention is the closed order-tracking retention lane: the
 	// pass that runs on its own goroutine so the loop never waits on it
 	// (order_tracking_retention_lane.go). It owns the pass's interval stamp.
@@ -169,7 +177,12 @@ type CityRuntime struct {
 
 	rec events.Recorder
 	cs  *controllerState // nil when controller-managed bead stores are unavailable
-	svc *workspacesvc.Manager
+	// nativeStandDown is the WI-5 native stand-down monitor for cs, rebuilt
+	// when cs is replaced (nativeStandDownOwner). Only the tick goroutine
+	// touches it.
+	nativeStandDown      *nativeStandDownMonitor
+	nativeStandDownOwner *controllerState
+	svc                  *workspacesvc.Manager
 
 	poolSessions      map[string]time.Duration
 	poolDeathHandlers map[string]poolDeathInfo
@@ -531,6 +544,15 @@ func (cr *CityRuntime) setControllerState(cs *controllerState) {
 	cr.cs = cs
 }
 
+func (cr *CityRuntime) currentRuntimeProvider() runtime.Provider {
+	if cr == nil {
+		return nil
+	}
+	cr.serviceStateMu.RLock()
+	defer cr.serviceStateMu.RUnlock()
+	return cr.sp
+}
+
 // crashTracker returns the crash tracker for API server wiring.
 func (cr *CityRuntime) crashTrack() crashTracker {
 	return cr.ct
@@ -540,6 +562,7 @@ func (cr *CityRuntime) crashTrack() crashTracker {
 // the per-city main loop — it watches config, reconciles agents, runs
 // wisp GC, and dispatches orders.
 func (cr *CityRuntime) run(ctx context.Context) {
+	cr.controllerStartedAt = time.Now()
 	// Reaching run() means every init-failure/discard point is behind us:
 	// this runtime is the live owner of the city, so its shutdown() is the
 	// one allowed to tear the provider's shared server down.
@@ -719,6 +742,14 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// would leave the scan's own duration as a hole no lane is watching. The
 	// overlap costs nothing — both passes are idempotent.
 	cr.startTickDeltaLanes(ctx, cr.routeRecoveryEventProvider())
+	// The lanes read and write the city's stores; run() returns only after their
+	// loops have, so the supervisor stops the city's bead provider behind them.
+	// Deferred after shutdown(), so it runs before it, and it only cancels them:
+	// shutdown() waits for the loops just before it closes the storage binding,
+	// so its session stop runs beside a lane's store call in flight instead of
+	// behind it, where the supervisor's shutdown budget would run out and the
+	// sessions would be killed without their interrupt.
+	defer cr.cancelTickDeltaLanes()
 	// This is the lane's startup backstop, and it is the LAST full scan on the
 	// critical path: from here the tick sees only the event-fed delta pass, and
 	// the authoritative scan runs on cadence in the background lane.
@@ -738,48 +769,12 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// Wrapped in safeTick so a panic during startup reconciliation (e.g.
 	// a transient bead-store failure triggering a downstream nil deref)
 	// does not propagate to the supervisor's panic recovery and cascade
-	// into cityRuntime.shutdown(). See issue #663. The trace cycle is
-	// ended inside the closure via defer so it's closed out on panic,
-	// ctx cancellation, or normal completion alike.
+	// into cityRuntime.shutdown(). See issue #663. startupReconcile ends
+	// its trace cycle via defer so it's closed out on panic, ctx
+	// cancellation, or normal completion alike.
 	startupComplete := false
 	if !retryStartupStep("startup", func() bool { return startupComplete }, func() {
-		cr.ensureManagedDoltPublishedForTick()
-		sessionBeads := cr.loadSessionBeadSnapshot()
-		startupTrace := cr.beginTraceCycle("startup", "initial_reconcile", sessionBeads)
-		completion := TraceCompletionAborted
-		defer func() {
-			if startupTrace != nil {
-				startupTrace.end(completion, traceRecordPayload{"phase": "startup"})
-			}
-		}()
-
-		cleanupDeadRuntimeSessionCorpses(cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
-		// Reap live runtimes still bound to a closed bead (e.g. a named-session
-		// identity re-minted as a pool slot) so the name's current owner can
-		// rebind it and attach lands on the right runtime.
-		reapRuntimesBoundToClosedBeads(cr.sessionsBeadStore().Store, sessionBeads, cr.sessionDrains, cr.sp, cr.stderr)
-		if swept := sweepProcessTableOrphans(cr.sp, sessionBeads, cr.sessionsBeadStore().Store, cr.cityPath, cr.stderr); swept > 0 {
-			fmt.Fprintf(cr.stderr, "session reconciler: swept %d process-table orphan runtime(s)\n", swept) //nolint:errcheck
-		}
-		// Reap stale session beads from a previous run before building desired
-		// state, so desired state does not reference already-closed beads (#742).
-		if reapStaleSessionBeads(cr.sessionsBeadStore().Store, cr.sp, cr.sessionDrains, clock.Real{}, cr.stderr) > 0 {
-			sessionBeads = cr.loadSessionBeadSnapshot()
-		}
-		result := cr.buildDesiredState(sessionBeads, startupTrace)
-		sessionBeads = cr.loadSessionBeadSnapshot()
-		result = cr.refreshDesiredState(result, sessionBeads)
-		sessionBeads = cr.syncBeadsAndUpdateIndex(result.State, sessionBeads, nil)
-		result = cr.refreshDesiredState(result, sessionBeads)
-		if ctx.Err() != nil {
-			return
-		}
-
-		if cr.sessionDrains != nil {
-			cr.beadReconcileTick(ctx, result, sessionBeads, startupTrace, true)
-		}
-		completion = TraceCompletionCompleted
-		startupComplete = true
+		startupComplete = cr.startupReconcile(ctx)
 	}) {
 		return
 	}
@@ -956,6 +951,53 @@ func (cr *CityRuntime) run(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// startupReconcile runs the startup step, the first reconcile before the city
+// reports ready, and reports whether it completed. Its trace cycle ends on
+// every exit, panic included.
+func (cr *CityRuntime) startupReconcile(ctx context.Context) bool {
+	cr.ensureManagedDoltPublishedForTick()
+	sessionBeads := cr.loadSessionBeadSnapshot()
+	startupTrace := cr.beginTraceCycle("startup", "initial_reconcile", sessionBeads)
+	completion := TraceCompletionAborted
+	defer func() {
+		if startupTrace != nil {
+			startupTrace.end(completion, traceRecordPayload{"phase": "startup"})
+		}
+	}()
+	// The sweeps' closes, the demand build and the reconcile share one seat
+	// work index (seat_work.go), as a tick's session phases do.
+	defer installSeatWorkIndex(cr.cityPath, cr.cfg, cr.sessionsBeadStore().Store, cr.rigBeadStores())() // residency:allow — handed to assignedWorkSweepPlan, which plans the legs
+
+	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
+	_ = reapStaleNudgePollers(cr.cityPath)
+	// Reap live runtimes still bound to a closed bead (e.g. a named-session
+	// identity re-minted as a pool slot) so the name's current owner can
+	// rebind it and attach lands on the right runtime.
+	reapRuntimesBoundToClosedBeads(cr.sessionsBeadStore().Store, sessionBeads, cr.sessionDrains, cr.sp, cr.stderr)
+	if swept := sweepProcessTableOrphans(cr.sp, sessionBeads, cr.sessionsBeadStore().Store, cr.cityPath, cr.stderr); swept > 0 {
+		fmt.Fprintf(cr.stderr, "session reconciler: swept %d process-table orphan runtime(s)\n", swept) //nolint:errcheck
+	}
+	// Reap stale session beads from a previous run before building desired
+	// state, so desired state does not reference already-closed beads (#742).
+	if reapStaleSessionBeads(cr.cityPath, cr.sessionsBeadStore().Store, cr.sp, cr.sessionDrains, clock.Real{}, cr.stderr) > 0 {
+		sessionBeads = cr.loadSessionBeadSnapshot()
+	}
+	result := cr.buildDesiredState(sessionBeads, startupTrace)
+	sessionBeads = cr.loadSessionBeadSnapshot()
+	result = cr.refreshDesiredState(result, sessionBeads)
+	sessionBeads = cr.syncBeadsAndUpdateIndex(result.State, sessionBeads, nil)
+	result = cr.refreshDesiredState(result, sessionBeads)
+	if ctx.Err() != nil {
+		return false
+	}
+
+	if cr.sessionDrains != nil {
+		cr.beadReconcileTick(ctx, result, sessionBeads, startupTrace, true)
+	}
+	completion = TraceCompletionCompleted
+	return true
 }
 
 // safeTick runs fn with panic recovery. A panic inside fn is logged to
@@ -1270,6 +1312,23 @@ func (cr *CityRuntime) tick(
 		return
 	}
 
+	// WI-5: stand live native beads handles down to the bd CLI when bd changed
+	// release series or a store moved ahead of the linked library mid-run. It
+	// runs ahead of the filesystem-pressure gate: it is the data-integrity
+	// guard (a skipped tick would widen the window in which the old library
+	// can write into a migrated store), and its steady cost is a stat of the
+	// city's bd (found by a PATH lookup unless an explicit BD_BIN pins it; how
+	// the city selects bd is decided once per published config) plus one
+	// cursor read per native scope.
+	standDownStart := time.Now()
+	cr.nativeStandDownTick()
+	if trace != nil {
+		trace.RecordControllerOperation(TraceSiteControllerTickPhase, TraceReasonRetained, TraceOutcomeComplete, "native_standdown", time.Since(standDownStart), nil)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
 	if !configChanged && cr.shouldSkipTickForFSPressure(trace, trigger) {
 		cr.processConvergenceRequests(ctx)
 		completion = TraceCompletionCompleted
@@ -1331,6 +1390,11 @@ func (cr *CityRuntime) tick(
 
 	// Session-management phases: snapshot, corpse sweeps, drain finalization,
 	// demand/desired state, bead-driven reconcile.
+	//
+	// The session phases share one seat work index per tick (seat_work.go),
+	// installed here, after the config reload, so it reads this tick's legs.
+	// The reconcile pass finds it installed and keeps it.
+	defer installSeatWorkIndex(cr.cityPath, cr.cfg, cr.sessionsBeadStore().Store, cr.rigBeadStores())() // residency:allow — handed to assignedWorkSweepPlan, which plans the legs
 	phaseStart = time.Now()
 	sessionBeads := cr.loadSessionBeadSnapshot()
 	recordPhase(TraceSiteSessionSnapshot, "load_session_snapshot.initial", phaseStart, traceSessionSnapshotFields(sessionBeads))
@@ -1348,7 +1412,7 @@ func (cr *CityRuntime) tick(
 	// Reap open session beads whose tmux session is dead before loading demand
 	// so stale names cannot block desired-state computation (#742).
 	phaseStart = time.Now()
-	cleanupDeadRuntimeSessionCorpses(cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
+	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, cr.rigBeadStores(), cr.cfg, sessionBeads, cr.sessionDrains, cr.sp, clock.Real{}, cr.stderr)
 	recordPhase(TraceSiteControllerTickPhase, "cleanup_dead_runtime_session_corpses", phaseStart, nil)
 	// Reap live runtimes still bound to a closed bead (e.g. a named-session
 	// identity re-minted as a pool slot) so the name's current owner can rebind
@@ -1363,7 +1427,7 @@ func (cr *CityRuntime) tick(
 	}
 	recordPhase(TraceSiteControllerTickPhase, "sweep_process_table_orphans", phaseStart, map[string]any{"reaped": swept})
 	phaseStart = time.Now()
-	reaped := reapStaleSessionBeads(cr.sessionsBeadStore().Store, cr.sp, cr.sessionDrains, clock.Real{}, cr.stderr)
+	reaped := reapStaleSessionBeads(cr.cityPath, cr.sessionsBeadStore().Store, cr.sp, cr.sessionDrains, clock.Real{}, cr.stderr)
 	recordPhase(TraceSiteControllerTickPhase, "reap_stale_session_beads", phaseStart, map[string]any{"reaped": reaped})
 	if reaped > 0 {
 		phaseStart = time.Now()
@@ -1378,18 +1442,19 @@ func (cr *CityRuntime) tick(
 		// addition to the authoritative /proc cwd scan. Real removal supersedes
 		// dry-run when both flags are set.
 		liveSessionDirs := liveSessionWorktreeDirs(sessionBeads)
-		report := reapClosedBeadWorktrees(cr.cityPath, cr.cfg, cr.rigBeadStores(), liveSessionDirs, !reapEnabled, cr.rec, cr.reapSkips, cr.stderr)
+		report := reapClosedBeadWorktrees(ctx, cr.cityPath, cr.cfg, cr.rigBeadStores(), liveSessionDirs, !reapEnabled, cr.rec, cr.reapSkips, cr.stderr)
 		recordPhase(TraceSiteControllerTickPhase, "reap_closed_bead_worktrees", phaseStart, map[string]any{
 			"reaped":    len(report.Reaped),
 			"protected": len(report.Protected),
 			"dry_run":   !reapEnabled,
+			"stopped":   ctx.Err() != nil,
 		})
 		// Agent-home worktree cleanup performs real removals, so it runs only
 		// when real reaping is enabled — never under dry-run.
 		if reapEnabled {
 			phaseStart = time.Now()
-			agentHomesReset := cleanupClosedBeadAgentHomeWorktrees(cr.cityPath, cr.cfg, cr.rigBeadStores(), cr.stderr)
-			recordPhase(TraceSiteControllerTickPhase, "cleanup_agent_home_worktrees", phaseStart, map[string]any{"reset": agentHomesReset})
+			agentHomesReset := cleanupClosedBeadAgentHomeWorktrees(ctx, cr.cityPath, cr.cfg, cr.rigBeadStores(), cr.stderr)
+			recordPhase(TraceSiteControllerTickPhase, "cleanup_agent_home_worktrees", phaseStart, map[string]any{"reset": agentHomesReset, "stopped": ctx.Err() != nil})
 		}
 	}
 	if ctx.Err() != nil {
@@ -1511,8 +1576,8 @@ func (cr *CityRuntime) tick(
 	// unsplit city it gets nothing and never touches the work store.
 	if graphStore := cr.graphBeadStore(); cr.wg != nil && graphStore.Store != nil && cr.wg.shouldRun(time.Now()) {
 		phaseStart = time.Now()
-		purged, gcErr := cr.wg.runGC(graphStore, cr.infraSessionLedger(), cr.mailBeadStore(), time.Now())
-		recordPhase(TraceSiteControllerTickPhase, "wisp_gc", phaseStart, map[string]any{"purged": purged})
+		purged, gcErr := cr.wg.runGC(ctx, graphStore, cr.infraSessionLedger(), cr.mailBeadStore(), time.Now())
+		recordPhase(TraceSiteControllerTickPhase, "wisp_gc", phaseStart, map[string]any{"purged": purged, "stopped": ctx.Err() != nil})
 		if gcErr != nil {
 			for _, line := range strings.Split(gcErr.Error(), "\n") {
 				if line == "" {
@@ -1641,6 +1706,12 @@ func (cr *CityRuntime) reloadChangesCityOrdersOnly(result *reloadResult) bool {
 		result.RevisionNoCityOrders == cr.configRevNoCityOrders
 }
 
+// refreshStoreMetadata reports only a completed refresh. A newer API edit
+// can supersede the reload candidate while the orders are being rescanned.
+func (cr *CityRuntime) refreshStoreMetadata(cfg *config.City, revision string) bool {
+	return cr.cs != nil && cr.cs.storeMetadataChanged(cfg) && cr.cs.updateFromRuntime(cfg, cr.sp, revision)
+}
+
 // applyCityOrdersOnlyReload applies a save that changed only the city's own
 // orders/ folder. It runs what a same-revision reload runs, the order rescan
 // on the running configuration (carrying last-run times and the rotation
@@ -1671,8 +1742,7 @@ func (cr *CityRuntime) applyCityOrdersOnlyReload(
 		}
 	}
 	message := fmt.Sprintf("Orders reloaded: %s (config rev %s)", orderSummary, shortRev(result.Revision))
-	if cr.cs != nil && cr.cs.storeMetadataChanged(cr.cfg) {
-		cr.cs.update(cr.cfg, cr.sp)
+	if cr.refreshStoreMetadata(cr.cfg, result.Revision) {
 		message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))
 	}
 	cr.serviceStateMu.Lock()
@@ -2233,8 +2303,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 				Warnings: warnings,
 			}
 		}
-		if cr.cs != nil && cr.cs.storeMetadataChanged(result.Cfg) {
-			cr.cs.update(result.Cfg, cr.sp)
+		if cr.refreshStoreMetadata(result.Cfg, result.Revision) {
 			message := fmt.Sprintf("Config reloaded: bead store metadata changed (rev %s)", shortRev(result.Revision))
 			if ordersChanged {
 				message = fmt.Sprintf("Config reloaded: bead store metadata changed; orders reloaded: %s (rev %s)", orderSummary, shortRev(result.Revision))
@@ -2927,6 +2996,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 	})
 	phaseStart = time.Now()
 	reconcileStartOptions := []startExecutionOption{
+		withControllerStartedAt(cr.controllerStartedAt),
 		withWorkStartFailurePolicy(cr.workStartFailurePolicy(store, rigStores)),
 		withAsyncStartExecution(),
 		withAsyncStartFollowUp(cr.requestAsyncStartFollowUpTick),
@@ -2937,6 +3007,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 		withAssignedWorkDeferTracker(cr.adt),
 		withReadyAssignedFlags(readyAssignedFlagsForBeads(result.ReadyAssigned, awakeAssignedWorkBeads, awakeAssignedStoreRefs)),
 		withPoolStartDeferrals(result.PoolStartDeferredTriggers, awakeAssignedStoreRefs),
+		withRefusedPoolCreates(result.refusedPoolCreates),
 		withCityPoolDemandTemplates(result.cityPoolDemandTemplates()),
 		// The legs this tick read the surviving assigned work through. The
 		// orphan-close tie-break releases a held claim through its own leg
@@ -3485,8 +3556,8 @@ func sweepUndesiredPoolSessionBeads(
 		//
 		// The guard must only match the post-create window, not crash/
 		// churn/start-failure paths that ALSO clear last_woke_at
-		// (checkStability, checkChurn, and the start-failure branch in
-		// session_lifecycle_parallel.go all clear last_woke_at on beads
+		// (checkSessionExit and the start-failure branch in
+		// session_lifecycle_parallel.go both clear last_woke_at on beads
 		// that may already be state=active). We distinguish by the
 		// per-start marker creation_complete_at, written atomically with
 		// the state transition by CommitStartedPatch / ConfirmStartedPatch
@@ -3533,7 +3604,7 @@ func sweepUndesiredPoolSessionBeads(
 		// front door.
 		candidates = append(candidates, info)
 	}
-	return len(GCSweepSessionBeads(cityPath, store.Store, rigStores, candidates))
+	return len(GCSweepSessionBeads(cityPath, cfg, store.Store, rigStores, candidates))
 }
 
 func poolSessionBeadRuntimeRunning(bead beads.Bead, sp runtime.Provider, processNames []string) (bool, error) {
@@ -3670,21 +3741,20 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 	cr.ensureManagedDoltPublishedForTick()
 
 	sessionBeads := cr.loadSessionBeadSnapshot()
-	tickTime := time.Now()
-	wfcResult := buildDesiredStateWithSessionBeadsAt(
-		cr.cityName,
-		cr.cityPath,
-		tickTime,
-		tickTime,
-		filteredCfg,
-		cr.sp,
-		sessionsStore.Store,
-		unwrapWorkStores(cr.workBeadStores()),
-		sessionBeads,
-		nil,
-		cr.stderr,
-		&cr.claimRefusals,
-	)
+	rigStores := unwrapWorkStores(cr.workBeadStores())
+	var wfcResult DesiredStateResult
+	if cr.buildFnWithSessionBeads != nil {
+		// Both ticks run serially. Filter the agents but use the same
+		// builder so a routed ticket has one start budget and one alert.
+		wfcResult = cr.buildFnWithSessionBeads(filteredCfg, cr.sp, sessionsStore.Store, rigStores, sessionBeads, nil)
+		cr.deliverPoolSlotAlerts(wfcResult)
+	} else {
+		tickTime := time.Now()
+		wfcResult = buildDesiredStateWithSessionBeadsAt(
+			cr.cityName, cr.cityPath, tickTime, tickTime, filteredCfg, cr.sp,
+			sessionsStore.Store, rigStores, sessionBeads, nil, cr.stderr, &cr.claimRefusals,
+		)
+	}
 	desiredState := wfcResult.State
 	cfgNames := configuredSessionNamesWithSnapshot(filteredCfg, cr.cityName, sessionBeads)
 	_, updated := syncSessionBeadsWithSnapshotAndRigStores(
@@ -3803,6 +3873,26 @@ func ensureManagedDoltPublishedForRuntime(
 	if err := healthFn(cityPath); err != nil {
 		fmt.Fprintf(stderr, "%s: managed dolt health preflight: %v\n", logPrefix, err) //nolint:errcheck // best-effort stderr
 	}
+}
+
+// nativeStandDownTick runs the native stand-down monitor (WI-5) against the
+// controller's current stores. The monitor is bound to one controllerState;
+// a replaced state gets a fresh monitor.
+func (cr *CityRuntime) nativeStandDownTick() {
+	if cr.cs == nil {
+		return
+	}
+	if cr.nativeStandDown == nil || cr.nativeStandDownOwner != cr.cs {
+		stderr, prefix := cr.stderr, cr.logPrefix
+		cr.nativeStandDown = newControllerNativeStandDownMonitor(cr.cs, func(format string, args ...any) {
+			if stderr == nil {
+				return
+			}
+			fmt.Fprintf(stderr, "%s: %s", prefix, fmt.Sprintf(format, args...)) //nolint:errcheck // best-effort stderr
+		})
+		cr.nativeStandDownOwner = cr.cs
+	}
+	cr.nativeStandDown.tick()
 }
 
 // syncBeadsAndUpdateIndex runs syncSessionBeads.
@@ -3948,7 +4038,15 @@ func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trac
 	// This keeps the event one-for-one with the stderr line the same build
 	// printed.
 	emitControlDispatcherScopeGapEvents(cr.rec, cr.cityName, result.ControlDispatcherScopeGaps, time.Now())
+	cr.deliverPoolSlotAlerts(result)
 	return result
+}
+
+func (cr *CityRuntime) deliverPoolSlotAlerts(result DesiredStateResult) {
+	if len(result.poolSlotAlerts) > 0 {
+		policy := cr.workStartFailurePolicy(nil, nil)
+		result.sendPoolSlotAlerts(policy.mail, policy.alertTo, cr.stderr)
+	}
 }
 
 // refreshDesiredState re-applies the session-bead overlay to an already-built
@@ -4376,6 +4474,12 @@ func (cr *CityRuntime) shutdown() {
 		// cancels it here and waits for it only just before that close, so the
 		// session stops are not held up by the lane's store call in flight.
 		retentionLaneDone := cr.cancelOrderTrackingRetentionLane()
+		// The delta lanes' loops read and write the same stores. run() only
+		// cancels them before calling shutdown(), and a forced stop cancels
+		// them here; either way this is where they are waited for, beside the
+		// retention lane, so the session stops below are not held up by these
+		// lanes' store calls in flight.
+		deltaLanesDone := cr.tickDeltaLanes.cancelLanes()
 		// The storage binding's engine is opened once per process and closed
 		// once, at the very end of this one — deferred first so it runs last.
 		//
@@ -4392,6 +4496,9 @@ func (cr *CityRuntime) shutdown() {
 		defer func() {
 			if retentionLaneDone != nil {
 				<-retentionLaneDone
+			}
+			if deltaLanesDone != nil {
+				<-deltaLanesDone
 			}
 			// Stop naming these routes before closing them: a sweep that
 			// resolved its bindings from a closed handle would answer every leg

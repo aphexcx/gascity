@@ -2950,7 +2950,11 @@ func (s *nativeDoltMemStorage) SearchIssues(_ context.Context, _ string, filter 
 	}
 	query := ListQuery{IncludeClosed: true, TierMode: TierBoth, IDs: filter.IDs, Metadata: filter.MetadataFields}
 	if filter.IssueType != nil {
-		query.Type = string(*filter.IssueType)
+		if *filter.IssueType == "" {
+			query.EmptyType = true
+		} else {
+			query.Type = string(*filter.IssueType)
+		}
 	}
 	if filter.CreatedBefore != nil {
 		query.CreatedBefore = *filter.CreatedBefore
@@ -3326,7 +3330,16 @@ func cloneNativeIssueForTest(issue *beadslib.Issue) *beadslib.Issue {
 func filterNativeIssuesForTest(issues []*beadslib.Issue, filter beadslib.IssueFilter) []*beadslib.Issue {
 	filtered := make([]*beadslib.Issue, 0, len(issues))
 	for _, issue := range issues {
+		if len(filter.IDs) > 0 && !slices.Contains(filter.IDs, issue.ID) {
+			continue
+		}
+		if filter.SkipWisps && issue.Ephemeral {
+			continue
+		}
 		if filter.Status != nil && issue.Status != *filter.Status {
+			continue
+		}
+		if filter.IssueType != nil && issue.IssueType != *filter.IssueType {
 			continue
 		}
 		if len(filter.Statuses) > 0 && !slices.Contains(filter.Statuses, issue.Status) {
@@ -3339,6 +3352,9 @@ func filterNativeIssuesForTest(issues []*beadslib.Issue, filter beadslib.IssueFi
 			continue
 		}
 		if filter.Assignee != nil && issue.Assignee != *filter.Assignee {
+			continue
+		}
+		if filter.CreatedBefore != nil && !issue.CreatedAt.Before(*filter.CreatedBefore) {
 			continue
 		}
 		if filter.AfterCreatedAt != nil && (issue.CreatedAt.After(*filter.AfterCreatedAt) ||

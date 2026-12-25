@@ -69,6 +69,14 @@ agent_start)
     : > "$STATE/registered"
     : > "$STATE/busy"
     printf '%s' '{"error":{"code":"agent_name_taken","message":"agent name already registered"}}'
+  elif [ -e "$STATE/pane_busy_once" ]; then
+    # A fresh pane's shell can still be sourcing rc files when herdr's own
+    # availability check runs: unlike agent_name_taken above, herdr reports
+    # this by exiting non-zero with the error on stderr (an untyped shape —
+    # ga-iwanrj). Fires once so the retry's second attempt lands below.
+    rm -f "$STATE/pane_busy_once"
+    echo '{"error":{"code":"agent_pane_busy","message":"agent target pane %5 is not an available shell"}}' >&2
+    exit 1
   else
     : > "$STATE/agent_started"
     : > "$STATE/registered"
@@ -179,6 +187,7 @@ func setState(t *testing.T, state, flag string) {
 // one (ga-nqlb8q: it did, once socketPath() started honoring XDG_CONFIG_HOME).
 func listenHerdrSocket(t *testing.T, p *Provider) {
 	t.Helper()
+	shortHome(t)
 	sock := p.c.socketPath()
 	if err := os.MkdirAll(filepath.Dir(sock), 0o755); err != nil {
 		t.Fatal(err)
@@ -187,10 +196,32 @@ func listenHerdrSocket(t *testing.T, p *Provider) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = l.Close()
-		_ = os.RemoveAll(filepath.Dir(sock))
-	})
+	t.Cleanup(func() { _ = l.Close() })
+}
+
+const macOSSocketPathLimit = 103
+
+// longSocketDir creates a directory too long to hold a Unix socket on macOS.
+func longSocketDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), strings.Repeat("h", macOSSocketPathLimit+1))
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestSocketPathLongHome(t *testing.T) {
+	home := longSocketDir(t)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("TMPDIR", home)
+
+	p := New("long-home", t.TempDir(), t.TempDir(), 0, 0)
+	listenHerdrSocket(t, p)
+	if !p.c.serverAlive() {
+		t.Fatalf("could not dial test socket %q", p.c.socketPath())
+	}
 }
 
 // bindTestPane seeds the sidecar with the binding Start would have persisted
@@ -292,6 +323,24 @@ func TestStartKindPathRegistersAndPersistsBinding(t *testing.T) {
 	}
 	if got, _ := p.GetMeta("gastown__witness", metaBoundMode); got != bindModeAgent {
 		t.Fatalf("bound mode after Start = %q; want %q", got, bindModeAgent)
+	}
+}
+
+// ga-iwanrj: herdr's agent_pane_busy rejection (a fresh pane's shell still
+// sourcing rc files) arrives via a non-zero exit, an error shape the retry
+// guard at provider.go:198 could not see through herdrErrorCode alone. Start
+// must retry the launch rather than surface the rejection.
+func TestStartRetriesAgentStartOnNonZeroExitPaneBusy(t *testing.T) {
+	p, state := newFakeHerdrProvider(t)
+	listenHerdrSocket(t, p)
+	setState(t, state, "pane_busy_once")
+
+	if err := p.Start(context.Background(), "gastown__witness", runtime.Config{Command: "claude"}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	calls := fakeCalls(t, state)
+	if got := strings.Count(calls, "agent start gastown__witness --kind claude --pane %5"); got != 2 {
+		t.Fatalf("agent start attempts = %d; want 2 (one agent_pane_busy rejection, one retry that succeeds):\n%s", got, calls)
 	}
 }
 

@@ -26,6 +26,9 @@ func (c *CachingStore) List(query ListQuery) ([]Bead, error) {
 		items, err := c.backing.List(query)
 		if err == nil {
 			items = c.refreshCachedBeads(query, startSeq, items)
+			// A live list is often the first reader to see a close made by
+			// another process (bd close); announce what it installed.
+			c.announceUnannouncedCloses()
 		}
 		return items, err
 	}
@@ -301,14 +304,17 @@ func (c *CachingStore) cacheServableForListQueryLocked(query ListQuery) bool {
 	return slices.Contains(partialPrimeStatuses, query.Status)
 }
 
+// refreshCachedBeads merges a live list's rows into the cache and returns the
+// rows to serve. Cached tickets the list should have held and did not are read
+// first (readEach), to learn whether they changed or are gone. Once the cache's
+// owner is told to stop no further one is read; a ticket left unread keeps its
+// cached row, as one whose read failed does.
 func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, items []Bead) []Bead {
-	var notifications []cacheNotification
 	refreshedParents := make(map[string]Bead)
 	removedParents := make(map[string]struct{})
 	refreshedLiveMissing := make(map[string]Bead)
 	removedLiveMissing := make(map[string]struct{})
-	for _, id := range c.staleParentCacheIDs(query.ParentID, items) {
-		fresh, err := c.backing.Get(id)
+	c.readEach(c.staleParentCacheIDs(query.ParentID, items), func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedParents[id] = cloneBead(fresh)
@@ -317,9 +323,8 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		default:
 			c.recordProblem("refresh parent cache during list", fmt.Errorf("%s: %w", id, err))
 		}
-	}
-	for _, id := range c.staleLiveCacheIDs(query, items) {
-		fresh, err := c.backing.Get(id)
+	})
+	c.readEach(c.staleLiveCacheIDs(query, items), func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedLiveMissing[id] = cloneBead(fresh)
@@ -328,28 +333,20 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		default:
 			c.recordProblem("refresh live cache during list", fmt.Errorf("%s: %w", id, err))
 		}
-	}
+	})
 	if len(items) == 0 && len(refreshedParents) == 0 && len(removedParents) == 0 &&
 		len(refreshedLiveMissing) == 0 && len(removedLiveMissing) == 0 {
 		return items
 	}
 	c.mu.Lock()
-	defer func() {
-		c.mu.Unlock()
-		c.notifyChanges(notifications)
-	}()
+	defer c.mu.Unlock()
 	if c.state != cacheLive && c.state != cachePartial {
 		return items
 	}
 	now := time.Now()
 	// A live read can observe an external close before the watchdog does.
-	// Notify while replacing the active snapshot, otherwise reconciliation
-	// later evicts an already-closed row without emitting its close event.
-	noteClose := func(fresh Bead) {
-		if cached, ok := c.beads[fresh.ID]; ok && cached.Status != "closed" && fresh.Status == "closed" {
-			notifications = append(notifications, cacheNotification{eventType: "bead.closed", bead: cloneBead(fresh)})
-		}
-	}
+	// absorbFreshLocked queues that close (unannouncedCloses) and the read's
+	// drain announces it once, so no notification is built here.
 	refreshed := make([]Bead, 0, len(items))
 	for _, item := range items {
 		if c.deletedSeq[item.ID] > startSeq {
@@ -381,7 +378,6 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 			}
 			continue
 		}
-		noteClose(item)
 		c.absorbFreshLocked(item.ID, item, now, absorbOpts{
 			depsMode:   depsFromFieldsIfCarried,
 			seqMode:    seqClearGuarded,
@@ -401,7 +397,6 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		if _, keep := c.recentLocalBeadConflictLocked(id, bead, now, false); keep {
 			continue
 		}
-		noteClose(bead)
 		c.absorbFreshLocked(id, bead, now, absorbOpts{
 			depsMode:   depsFromFieldsIfCarried,
 			seqMode:    seqClearGuarded,
@@ -427,7 +422,6 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		if _, keep := c.recentLocalBeadConflictLocked(id, bead, now, false); keep {
 			continue
 		}
-		noteClose(bead)
 		c.absorbFreshLocked(id, bead, now, absorbOpts{
 			depsMode:   depsFromFieldsIfCarried,
 			seqMode:    seqClearGuarded,
@@ -477,6 +471,11 @@ func (c *CachingStore) staleParentCacheIDs(parentID string, fresh []Bead) []stri
 	return stale
 }
 
+// staleLiveCacheIDs returns the cached beads that query matches and the live
+// answer does not have. On a bd store most of them are not stale at all: a
+// blocked or deferred ticket is open to the cache (mapBdStatus), and bd leaves
+// it out of its open list. They stay out of the answer, which callers rely on
+// to mean "open to bd"; only the cached rows are read again.
 func (c *CachingStore) staleLiveCacheIDs(query ListQuery, fresh []Bead) []string {
 	if !query.Live || query.Limit > 0 || query.IncludesClosed() {
 		return nil
@@ -517,6 +516,9 @@ func (c *CachingStore) ListOpen(status ...string) ([]Bead, error) {
 
 // Get returns a single bead by ID from the cache or backing store.
 func (c *CachingStore) Get(id string) (Bead, error) {
+	// Deferred so it runs after every unlock below: a dirty-row refresh can be
+	// the first reader to see a close made by another process.
+	defer c.announceUnannouncedCloses()
 	c.mu.RLock()
 	if _, deleted := c.deletedSeq[id]; deleted {
 		c.mu.RUnlock()
@@ -611,7 +613,7 @@ func (c *CachingStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 					continue
 				}
 				statusByID[b.ID] = b.Status
-				workOutcomeByID[b.ID] = b.Metadata[beadmeta.WorkOutcomeMetadataKey]
+				workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 				if IsReadyCandidate(b, now) {
 					if c.readyProjectionUnknownLocked(b.ID) {
 						unanswerable = true
@@ -689,7 +691,7 @@ func (c *CachingStore) CachedReady() ([]Bead, bool) {
 	now := time.Now().UTC()
 	for _, b := range c.beads {
 		statusByID[b.ID] = b.Status
-		workOutcomeByID[b.ID] = b.Metadata[beadmeta.WorkOutcomeMetadataKey]
+		workOutcomeByID[b.ID] = ReadinessWorkOutcome(b.Metadata)
 		if IsReadyCandidate(b, now) {
 			if c.readyProjectionUnknownLocked(b.ID) {
 				return nil, false

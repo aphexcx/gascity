@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -178,6 +179,8 @@ type DesiredStateResult struct {
 	// each entry into one event, so a gap that otherwise only stalls work
 	// silently is countable on the event bus. Empty on a healthy city.
 	ControlDispatcherScopeGaps []ControlDispatcherScopeGap
+	poolSlotAlerts             []poolSlotAlert
+	refusedPoolCreates         refusedPoolCreates
 }
 
 // ControlDispatcherScopeGap names one scope — the city, or one rig — that owns
@@ -315,6 +318,28 @@ func (bp *agentBuildParams) releasePoolSessionCreate() {
 	}
 	bp.poolSessionCreateBudget.Release()
 }
+
+// recoverLeg turns a panic in one demand-pass goroutine into that leg's error
+// and writes the stack to stderr. safeTick recovers only the tick goroutine,
+// and recover works only on the goroutine that panicked, so without this a
+// panic inside one leg's store read killed the controller (mc-zndi7.40). The
+// leg then reads as failed and the pass's existing partial rules apply. Defer
+// it right after wg.Done, so it runs before Done and the error is written
+// before Wait returns.
+func recoverLeg(dst *error, label string, stderr io.Writer) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	*dst = fmt.Errorf("%s panicked: %v", label, r)
+	// Sibling legs share the pass's stderr, which nothing else writes while
+	// they run (each fold prints after Wait), so serializing here is enough.
+	recoverLegMu.Lock()
+	defer recoverLegMu.Unlock()
+	fmt.Fprintf(stderr, "buildDesiredState: %s panicked: %v\n%s", label, r, debug.Stack()) //nolint:errcheck
+}
+
+var recoverLegMu sync.Mutex
 
 func evaluatePendingPools(
 	cityPath string,
@@ -522,6 +547,7 @@ func buildDesiredStateWithSessionBeadsAt(
 	trace *sessionReconcilerTraceCycle,
 	stderr io.Writer,
 	refusals *claimRefusalLog,
+	history ...poolSlotHistory,
 ) DesiredStateResult {
 	citySt, _ := loadSuspensionState(fsys.OSFS{}, cityPath)
 	if effectiveCitySuspended(cfg, citySt) {
@@ -577,7 +603,51 @@ func buildDesiredStateWithSessionBeadsAt(
 		store beads.Store
 		ref   string
 	}
-	activeStores := []activeStore{{store: store, ref: "city"}}
+	// cityLegs is every store a city-scope route's default probe reads past the
+	// leading handle: on a split, the work ledger AND the binding in
+	// Plan(RoutedWork) order — the legs `gc ready` serves a seat from (#6019).
+	// nil on a city that relocates nothing, which keeps its one leading target
+	// and gains no read. All of them count under the "city" key, the scope a
+	// class binding already normalizes onto.
+	//
+	// An unplannable topology (a refused city) still reads the leading handle,
+	// but the plan error rides on every city target: the count is not
+	// authoritative, so each such template is reported partial (retain, don't
+	// drain) and the error reaches the demand pass's error list instead of
+	// being dropped here.
+	var cityLegs []classStoreCandidate
+	var cityLegsErr error
+	if store != nil {
+		legs, err := routedWorkCityDemandLegs(cityPath, cfg, store, rigStores, suspendedRigPaths)
+		if err != nil {
+			cityLegsErr = fmt.Errorf("default scale_check: resolving routed-work city legs: %w", err)
+		} else {
+			cityLegs = legs
+		}
+	}
+	cityTargets := func(template string) []defaultScaleCheckTarget {
+		if len(cityLegs) == 0 {
+			return []defaultScaleCheckTarget{{template: template, store: store, storeKey: "city", err: cityLegsErr}}
+		}
+		out := make([]defaultScaleCheckTarget, 0, len(cityLegs))
+		for _, leg := range cityLegs {
+			out = append(out, defaultScaleCheckTarget{template: template, store: leg.store, storeKey: "city"})
+		}
+		return out
+	}
+	// ownTargets expands a pool's own target onto the city legs when it is the
+	// city-scope default; a rig target and a store-scoped control dispatcher's
+	// target (ownScaleCheckTarget) stay the one store they name.
+	ownTargets := func(own defaultScaleCheckTarget, storeScopedControlDispatcher bool) []defaultScaleCheckTarget {
+		if storeScopedControlDispatcher || own.storeKey != "city" || own.store != store || own.err != nil {
+			return []defaultScaleCheckTarget{own}
+		}
+		return cityTargets(own.template)
+	}
+	var activeStores []activeStore
+	for _, target := range cityTargets("") {
+		activeStores = append(activeStores, activeStore{store: target.store, ref: target.storeKey})
+	}
 	for _, rig := range cfg.Rigs {
 		if suspendedRigPaths[filepath.Clean(rig.Path)] {
 			continue
@@ -682,11 +752,12 @@ func buildDesiredStateWithSessionBeadsAt(
 				// singleton (namedWorkReady covers only direct Assignee beads, not
 				// gc.routed_to). Leave defaultNamedScaleTargets unchanged for both modes
 				// (partial-query retention).
+				own := ownTargets(ownTarget, storeScopedControlDispatcher)
 				if namedSessionMode != "always" {
-					defaultScaleTargets = append(defaultScaleTargets, ownTarget)
+					defaultScaleTargets = append(defaultScaleTargets, own...)
 					namedOnDemandTemplates[template] = true
 				}
-				defaultNamedScaleTargets = append(defaultNamedScaleTargets, ownTarget)
+				defaultNamedScaleTargets = append(defaultNamedScaleTargets, own...)
 				// Cross-store demand for named-backing pools (vp-cl4): mirror the
 				// generic-pool guard (vp-s37 / #3078 below). A rig pool that backs
 				// a named session and has no custom scale_check must also probe
@@ -701,11 +772,11 @@ func buildDesiredStateWithSessionBeadsAt(
 				// city-aliased, not city-scoped. The named-session target list
 				// mirrors these probes only for partial-query retention bookkeeping.
 				if !storeScopedControlDispatcher && ownTarget.storeKey != "city" && ownTarget.store != nil && ownTarget.err == nil && ownTarget.store != store {
-					cityTarget := defaultScaleCheckTarget{template: template, store: store, storeKey: "city"}
+					city := cityTargets(template)
 					if namedSessionMode != "always" {
-						defaultScaleTargets = append(defaultScaleTargets, cityTarget)
+						defaultScaleTargets = append(defaultScaleTargets, city...)
 					}
-					defaultNamedScaleTargets = append(defaultNamedScaleTargets, cityTarget)
+					defaultNamedScaleTargets = append(defaultNamedScaleTargets, city...)
 				}
 				continue
 			}
@@ -752,7 +823,7 @@ func buildDesiredStateWithSessionBeadsAt(
 		poolDir := agentCommandDir(cityPath, &cfg.Agents[i], cfg.Rigs)
 		if store != nil && !hasCustomScaleCheck {
 			ownTarget := ownScaleCheckTarget(cityPath, cfg, &cfg.Agents[i], store, rigStores, controlBinding, storeScopedControlDispatcher)
-			defaultScaleTargets = append(defaultScaleTargets, ownTarget)
+			defaultScaleTargets = append(defaultScaleTargets, ownTargets(ownTarget, storeScopedControlDispatcher)...)
 			// Cross-store demand (FR-S0.1 / vp-s37): a rig pool's routed demand
 			// may live in the city store (vp-kvp cross-store delivery), which
 			// the own-rig probe above cannot see. Add a city-store probe so the
@@ -803,7 +874,7 @@ func buildDesiredStateWithSessionBeadsAt(
 			// claim a route from the city store. Keep their cold-wake probe on the
 			// owning store instead of applying generic cross-store pool delivery.
 			if !storeScopedControlDispatcher && ownTarget.storeKey != "city" && ownTarget.store != nil && ownTarget.err == nil && ownTarget.store != store {
-				defaultScaleTargets = append(defaultScaleTargets, defaultScaleCheckTarget{template: template, store: store, storeKey: "city"})
+				defaultScaleTargets = append(defaultScaleTargets, cityTargets(template)...)
 			}
 			if agentutil.AgentIsCrossStoreEligible(&cfg.Agents[i]) && !storeScopedControlDispatcher && ownTarget.storeKey == "city" && ownTarget.store != nil && ownTarget.err == nil {
 				// On a converged split the binding serves routed work. Old rig
@@ -1063,6 +1134,10 @@ func buildDesiredStateWithSessionBeadsAt(
 		startDeferral.filterWithRefs(assignedWorkBeads, assignedWorkStoreRefs, true)
 		poolOwnedWorkBeads, poolWorkBeads, poolWorkStoreRefs := poolDemandAssignedWork(cfg, cityPath, store, sessionBeads.OpenInfos(), assignedWorkBeads, assignedWorkStoreRefs, startDeferral.deferred)
 		bp.assignedWorkBeads = poolOwnedWorkBeads
+		if len(history) > 0 {
+			bp.poolHistory = history[0]
+		}
+		bp.indexPoolRoutes(unassignedRoutedBeads, unassignedRoutedStoreRefs, unassignedRoutedPartial)
 		bp.poolStartDeferredTriggers = startDeferral.deferred
 		bp.poolScaleCheckPartialTemplates = poolScaleCheckPartialTemplates
 		bp.providerHealthSnapshot = loadProviderHealthSnapshot(cityPath)
@@ -1077,6 +1152,7 @@ func buildDesiredStateWithSessionBeadsAt(
 			if agentInSuspendedRig(cityPath, cfgAgent, cfg.Rigs, suspendedRigPaths) {
 				continue
 			}
+			bp.reportRoutedPoolWait(cfgAgent, poolState, scaleCheckDemandByTemplate[poolState.Template], stderr)
 			realizePoolDesiredSessionsAt(bp, cfgAgent, poolState, poolDecisionTime, desired, stderr)
 		}
 	} else {
@@ -1316,6 +1392,8 @@ func buildDesiredStateWithSessionBeadsAt(
 		SessionOccupancyInfos:              sessionOccupancyInfos,
 		BeaconTime:                         beaconTime,
 		ControlDispatcherScopeGaps:         controlDispatcherScopeGaps,
+		poolSlotAlerts:                     bp.poolSlotAlerts,
+		refusedPoolCreates:                 bp.refusedPoolCreates,
 	}
 }
 
@@ -2084,8 +2162,23 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 		store     beads.Store
 		storeKey  string
 		templates map[string]struct{}
+		// byTemplate is the group's ready rows bucketed by the template each one
+		// is servable to, in the store's own order.
+		byTemplate map[string][]beads.Bead
 	}
-	groups := make(map[string]*scaleStoreGroup)
+	// A group is one (key, store) pair: on a split city the work ledger and the
+	// binding both count under "city", and they are two stores to read, not one.
+	type scaleStoreGroupKey struct {
+		key   string
+		store beads.Store
+	}
+	groups := make(map[scaleStoreGroupKey]*scaleStoreGroup)
+	var groupOrder []*scaleStoreGroup
+	// templateGroups is each template's groups in the order its targets name
+	// them — the leg order — so the per-template dedup below is first-leg-wins,
+	// as on the claim side, rather than map-iteration order.
+	templateGroups := make(map[string][]*scaleStoreGroup)
+	var templateOrder []string
 	var errs []error
 	var partialTemplates map[string]bool
 	for _, target := range targets {
@@ -2109,12 +2202,20 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 		if key == "" {
 			key = fmt.Sprintf("%p", target.store)
 		}
-		group := groups[key]
+		gk := scaleStoreGroupKey{key: key, store: target.store}
+		group := groups[gk]
 		if group == nil {
 			group = &scaleStoreGroup{store: target.store, storeKey: key, templates: make(map[string]struct{})}
-			groups[key] = group
+			groups[gk] = group
+			groupOrder = append(groupOrder, group)
 		}
-		group.templates[template] = struct{}{}
+		if _, seen := group.templates[template]; !seen {
+			group.templates[template] = struct{}{}
+			if _, known := templateGroups[template]; !known {
+				templateOrder = append(templateOrder, template)
+			}
+			templateGroups[template] = append(templateGroups[template], group)
+		}
 	}
 
 	// Different store handles can return the same ticket. Keep one whole
@@ -2123,11 +2224,6 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 		bead     *beads.Bead
 		storeKey string
 	}
-	type templateRows struct {
-		index map[string]int
-		rows  []demandRow // first-seen ID order
-	}
-	selected := make(map[string]*templateRows)
 	// The ownership fence the hook applies to every row it serves
 	// (federation.MayClaim via fenceCrossCityHookCandidates). A row this city
 	// may not claim is not demand either: counting it minted a seat whose
@@ -2136,7 +2232,8 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 	// here — the demand count runs every tick, and the refusal line an
 	// incident responder greps for keeps its one source in the hook.
 	identity := federationIdentity(cfg)
-	for key, group := range groups {
+	for _, group := range groupOrder {
+		key := group.storeKey
 		// Ready()/CachedReady() iteration surfaces actionable work
 		// matched against gc.routed_to/gc.run_target. Formula orders that
 		// should wake pools must create an actionable root, such as a
@@ -2153,7 +2250,7 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 				ready = nil
 			}
 		}
-		for i, b := range ready {
+		for _, b := range ready {
 			// AGREEMENT: count only rows a T-worker's own query would serve it.
 			// A routed epic, a bead on a dispatch hold, or a slot-suffixed route
 			// is not capacity demand — it is a seat that spawns, reads empty and
@@ -2170,27 +2267,46 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 			if ok, _ := federation.MayClaim(b.Labels, identity); !ok {
 				continue
 			}
-			set := selected[template]
-			if set == nil {
-				set = &templateRows{index: make(map[string]int)}
-				selected[template] = set
+			if group.byTemplate == nil {
+				group.byTemplate = make(map[string][]beads.Bead)
 			}
-			row := demandRow{bead: &ready[i], storeKey: group.storeKey}
-			if pos, dup := set.index[b.ID]; dup {
-				// City pools follow ready's store precedence: "city" sorts
-				// before "rig:", then the common prefix leaves rig-name order.
-				if _, cityPool := probe.cityPools[template]; cityPool && row.storeKey < set.rows[pos].storeKey {
-					set.rows[pos] = row
-				}
-				continue
-			}
-			set.index[b.ID] = len(set.rows)
-			set.rows = append(set.rows, row)
+			group.byTemplate[template] = append(group.byTemplate[template], b)
 		}
 	}
-
-	for template, set := range selected {
-		for _, row := range set.rows {
+	// The counting pass dedups bead IDs per template ACROSS store groups,
+	// first group in the template's leg order wins. On a split city the work
+	// ledger and the binding are both city legs, and a migrated row co-resident
+	// in both resolves to the ledger's copy — as it does for `gc ready`.
+	// Bead IDs are unique within a deployment, so a legitimate cross-store
+	// union never collides — but when a rig store aliases the city store as a
+	// distinct Store object (pointer inequality passes: a legacy unscoped
+	// file-store layout, or a rig dir whose missing .beads resolves bd's
+	// walk-up to the city DB), the same beads appear in both the "rig:<name>"
+	// and "city" groups and would double the template's demand. With the city
+	// probe no longer cold-gated, that double-count would be a persistent
+	// warm condition rather than a one-tick wake overshoot, so dedup by ID.
+	for _, template := range templateOrder {
+		index := make(map[string]int)
+		var rows []demandRow // first-seen ID order
+		for _, group := range templateGroups[template] {
+			bucket := group.byTemplate[template]
+			for i := range bucket {
+				row := demandRow{bead: &bucket[i], storeKey: group.storeKey}
+				if pos, dup := index[row.bead.ID]; dup {
+					// City pools follow ready's store precedence: "city" sorts
+					// before "rig:", then the common prefix leaves rig-name
+					// order. Two legs under one key (a split city's ledger and
+					// binding) compare equal, so the first leg keeps the row.
+					if _, cityPool := probe.cityPools[template]; cityPool && row.storeKey < rows[pos].storeKey {
+						rows[pos] = row
+					}
+					continue
+				}
+				index[row.bead.ID] = len(rows)
+				rows = append(rows, row)
+			}
+		}
+		for _, row := range rows {
 			b := row.bead
 			counts[template]++
 			entry := demand[template]
@@ -2330,9 +2446,18 @@ func defaultNamedSessionDemand(targets []defaultScaleCheckTarget, _ *config.City
 
 	type scaleStoreGroup struct {
 		store     beads.Store
+		storeKey  string
 		templates map[string]struct{}
 	}
-	groups := make(map[string]*scaleStoreGroup)
+	// Grouped by (key, store), as in defaultScaleCheckCountsAndDemand: a split
+	// city's work ledger and binding both probe under "city", and a failed read
+	// of either must mark the templates partial.
+	type scaleStoreGroupKey struct {
+		key   string
+		store beads.Store
+	}
+	groups := make(map[scaleStoreGroupKey]*scaleStoreGroup)
+	var groupOrder []*scaleStoreGroup
 	var errs []error
 	var partialTemplates map[string]bool
 	for _, target := range targets {
@@ -2355,10 +2480,12 @@ func defaultNamedSessionDemand(targets []defaultScaleCheckTarget, _ *config.City
 		if key == "" {
 			key = fmt.Sprintf("%p", target.store)
 		}
-		group := groups[key]
+		gk := scaleStoreGroupKey{key: key, store: target.store}
+		group := groups[gk]
 		if group == nil {
-			group = &scaleStoreGroup{store: target.store, templates: make(map[string]struct{})}
-			groups[key] = group
+			group = &scaleStoreGroup{store: target.store, storeKey: key, templates: make(map[string]struct{})}
+			groups[gk] = group
+			groupOrder = append(groupOrder, group)
 		}
 		group.templates[template] = struct{}{}
 	}
@@ -2368,7 +2495,8 @@ func defaultNamedSessionDemand(targets []defaultScaleCheckTarget, _ *config.City
 	// This probe remains only to mark named-session backing templates partial
 	// when a default demand query is inconclusive, so existing named-session
 	// beads are retained instead of swept on a store/query failure.
-	for key, group := range groups {
+	for _, group := range groupOrder {
+		key := group.storeKey
 		_, err := cache.controllerDemandReady(group.store)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("default scale_check %s templates=%s: Ready(): %w", key, strings.Join(sortedStringSet(group.templates), ","), err))
@@ -3474,6 +3602,14 @@ func realizePoolDesiredSessionsAt(
 					// debug-level: fires every tick during a red episode; not operator noise
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (provider red, fresh create blocked)\n", qualifiedName, err) //nolint:errcheck
 				case errors.Is(err, errPoolSessionNameUnavailable):
+					if route, ok := bp.canonicalPoolRoute(cfgAgent, request); ok {
+						for _, occupant := range freshPoolOccupancyInfos(bp) {
+							if !isFailedCreateSessionInfo(occupant) && infoIdentifiesAsCanonical(occupant, qualifiedName) {
+								bp.observePoolSlot(route, occupant.ID, true)
+								break
+							}
+						}
+					}
 					// The slot's runtime name is a function of its identity, so
 					// it cannot be worked around by minting another one — that
 					// is exactly the leak this replaced. The holder is named in
@@ -3628,6 +3764,15 @@ func realizePoolDesiredSessionsAt(
 			tp.InstanceName = qualifiedInstance
 			tp.PoolSlot = poolSlot
 			_, tp.cityPoolDemandSelected = bp.cityPoolRigDemand[qualifiedName]
+			if route, ok := bp.canonicalPoolRoute(cfgAgent, item.request); ok {
+				if item.request.SessionBeadID == "" && isPoolSessionSlotFreeableInfo(sbInfo) {
+					tp.routedPoolWakeID = sbInfo.ID
+				}
+				if tp.routedPoolWakeID != "" || item.plan != nil || item.request.SessionBeadID == sbInfo.ID {
+					bp.observePoolSlot(route, sbInfo.ID, false)
+					tp.routedPoolRetry = bp.poolHistory[route]
+				}
+			}
 			if usesTransientPoolSlotIdentity(cfgAgent) {
 				clearPoolTemplateRuntimeIdentity(&tp)
 			} else {
@@ -4662,6 +4807,14 @@ func selectOrPlanPoolSessionBead(
 	if cfgAgent == nil {
 		return session.Info{}, 0, nil, fmt.Errorf("pool template %q has no configured agent", template)
 	}
+	// A pending create can rebind to a ticket that already spent its
+	// starts. Check that route before accepting the preferred session.
+	route, routed := bp.canonicalPoolRoute(cfgAgent, request)
+	if retry := bp.poolHistory[route]; routed && retry != nil && retry.starts.Load() >= poolSlotRetryLimit {
+		if err := bp.checkSpentPoolRoute(cfgAgent, route, retry, preferred); err != nil {
+			return session.Info{}, 0, nil, err
+		}
+	}
 	// Resume tier: reuse the session that has in-progress work assigned.
 	if preferred != nil && request.Tier != "resume" && !bp.poolSessionMatchesTriggerRig(template, *preferred, request) {
 		preferred = nil
@@ -4717,6 +4870,12 @@ func selectOrPlanPoolSessionBead(
 	}
 	if !bp.hasCompleteSessionSnapshot() {
 		return session.Info{}, 0, nil, errPoolSessionCreatePartial
+	}
+	if routed {
+		if holder, ok := bp.routedPoolSleeper(cfgAgent, decisionTime, used); ok {
+			info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, holder)
+			return info, 0, nil, err
+		}
 	}
 	slot, err := claimFreshPoolSlotWithPreference(bp, cfgAgent, usedSlots, request.PreferredSlot)
 	if err != nil {
@@ -5157,6 +5316,22 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 	if err != nil {
 		return session.Info{}, err
 	}
+	// A retired bead can leave its runtime occupying the canonical singleton
+	// name. Do not mint a fresh bead on every demand tick while it remains.
+	// Existing-bead reuse happens before this create path; this is not adoption
+	// or permission to stop an unknown owner. Start still fences later races.
+	//
+	// The probe is deliberately outside the withLocks section below, which is
+	// why Start and not this probe is the authoritative fence. A provider
+	// liveness call blocks on I/O — the ACP provider dials the session control
+	// socket and pings it, each with its own sub-second timeout, per candidate
+	// path — while withLocks takes a cross-process city lock file per
+	// identifier spelling. Probing under those locks would stall every other
+	// creator of the same identifiers behind it. Do not close the
+	// probe-to-create window by widening the lock over this call.
+	if cfgAgent != nil && cfgAgent.UsesCanonicalSingletonPoolIdentity() && bp.sp != nil && bp.sp.IsRunning(identifiers.sessionName) {
+		return session.Info{}, fmt.Errorf("%w: runtime %q still occupies singleton template %q", errPoolSessionNameUnavailable, identifiers.sessionName, template)
+	}
 	if bp.beadStore == nil {
 		return createPoolSessionBeadWithIdentifiers(bp.beadStore, template, bp.city, bp.sessionBeads, bp.sessionBeads, poolSessionCreateStartedAt(bp), identity, identifiers)
 	}
@@ -5221,23 +5396,28 @@ func isFailedCreateSessionInfo(i session.Info) bool {
 }
 
 // sessionBeadHasAssignedWorkInfo reports whether any open/in-progress work bead is
-// assigned to the session: the SESSION side reads typed Info fields (ID,
-// SessionNameMetadata, ConfiguredNamedIdentity) while the WORK bead slice stays raw
-// (ClassWork — Bead is the domain object). It is the production reuse predicate the
-// pool selection path calls; its behavior is pinned by TestSessionBeadHasAssignedWorkInfo
-// (WI-7 W-delete retired the raw sessionBeadHasAssignedWork equivalence reference along
-// with the rest of the raw pool cluster and re-pointed the pin to a golden).
-func sessionBeadHasAssignedWorkInfo(workBeads []beads.Bead, info session.Info) bool {
+// assigned to the session: the SESSION side reads typed Info fields through
+// sessionAssignmentIdentifiersForConfigInfo (ID, SessionNameMetadata,
+// ConfiguredNamedIdentity, the stable alias, and the configured named-session
+// fallback) while the WORK bead slice stays raw (ClassWork — Bead is the domain
+// object). It is the production reuse predicate the pool selection path calls, so
+// it must recognize the same identities as the drain guards and the awake set: a
+// namepool member claims under its alias, and missing that claim lets pool
+// selection reuse a seat that is still working. Its behavior is pinned by
+// TestSessionBeadHasAssignedWorkInfo (WI-7 W-delete retired the raw
+// sessionBeadHasAssignedWork equivalence reference along with the rest of the raw
+// pool cluster and re-pointed the pin to a golden).
+func sessionBeadHasAssignedWorkInfo(workBeads []beads.Bead, info session.Info, cfg *config.City) bool {
+	identifiers := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
 	for _, wb := range workBeads {
 		assignee := strings.TrimSpace(wb.Assignee)
 		if assignee == "" || (wb.Status != "open" && wb.Status != "in_progress") {
 			continue
 		}
-		if assignee == info.ID || assignee == strings.TrimSpace(info.SessionNameMetadata) {
-			return true
-		}
-		if namedIdentity := strings.TrimSpace(info.ConfiguredNamedIdentity); namedIdentity != "" && assignee == namedIdentity {
-			return true
+		for _, identifier := range identifiers {
+			if assignee == identifier {
+				return true
+			}
 		}
 	}
 	return false
@@ -5247,11 +5427,11 @@ func sessionBeadHasAssignedWorkInfo(workBeads []beads.Bead, info session.Info) b
 // sessionBeadHasAssignedWorkInfo: it matches an open/in-progress work bead's
 // Assignee against every current identity of the session (ID,
 // SessionNameMetadata, ConfiguredNamedIdentity, Alias, AliasHistory — see
-// session.AssigneeIdentities), not just the narrower ID/SessionNameMetadata/
-// ConfiguredNamedIdentity trio sessionBeadHasAssignedWorkInfo pins. Work
-// claimed by an agent is commonly assigned under its actor alias (GC_ALIAS /
-// BEADS_ACTOR, see session.AssigneeIdentifier), which the narrower check
-// does not consider, so it can miss live assigned work entirely.
+// session.AssigneeIdentities), not just the current-identity set
+// sessionBeadHasAssignedWorkInfo matches. The narrower check honors a stable
+// alias but deliberately ignores a rebinding pool-slot alias and every prior
+// alias in alias_history, so it can miss work a one_shot exit left assigned
+// under one of those forms.
 //
 // Reuse and in-flight selection use this wider match so an identity with
 // unfinished work cannot be rebound to another request.
@@ -5759,6 +5939,15 @@ func collectOpenUnassignedRoutedWork(cityPath string, cfg *config.City, store be
 				}
 				continue
 			}
+			// Ready leaves this row out of the demand count and out of every
+			// worker's query, so without a line here a routed ticket waits on a
+			// pool that reads as idle. The row stays in the set: the route repairs
+			// that ride on it do not depend on its outcome.
+			if b.Metadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeShipped && refusals.shouldLog(now, key, demandSkipShipped) {
+				routedTo := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+				fmt.Fprintf(stderr, "pool demand: %s is open and routed to %s but not counted: its %s is %s from an earlier round; gc sling --reassign %s %s clears it\n", //nolint:errcheck
+					b.ID, routedTo, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeShipped, routedTo, b.ID)
+			}
 			workBeads = append(workBeads, b)
 			workStores = append(workStores, source.store)
 			workStoreRefs = append(workStoreRefs, storeRef)
@@ -5766,6 +5955,10 @@ func collectOpenUnassignedRoutedWork(cityPath string, cfg *config.City, store be
 	}
 	return workBeads, workStores, workStoreRefs, partial
 }
+
+// demandSkipShipped keys the shipped-ticket line in the claimRefusalLog, whose
+// other reasons are owner-fence refusals.
+const demandSkipShipped = "work_outcome_shipped"
 
 // markControlDispatcherTemplatesPartial marks every deterministic control-
 // dispatcher template partial. The only demand signal

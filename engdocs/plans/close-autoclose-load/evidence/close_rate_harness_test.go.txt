@@ -1,0 +1,343 @@
+//go:build closeload
+
+package main
+
+// The close-rate load harness: drives the controller's bead.closed path
+// (controllerState.applyBeadEventToStores, the code the supervisor runs for
+// every close) at a fixed rate against a bd-backed store, and reports the bd
+// processes gc started and the dolt server's CPU over the window. The same
+// file compiles against the base and the head, so the two runs differ only in
+// the code under test.
+//
+// Inputs (environment):
+//
+//	CLOSELOAD_DIR        working directory for bd (BEADS_DIR names the store)
+//	CLOSELOAD_CLOSES     closes in the window (default 300)
+//	CLOSELOAD_INTERVAL   time between closes (default 2s)
+//	CLOSELOAD_SOURCE_EVERY  every Nth closed bead carries workflow_id, as a
+//	                     slung source does (default 20)
+//	CLOSELOAD_BD_LOG     gc's bd trace file (GC_BD_TRACE): one status=start line
+//	                     per bd process gc starts
+//	CLOSELOAD_DOLT_PID   the dolt sql-server serving the store
+//	CLOSELOAD_RESULT     where to write the JSON result
+//	CLOSELOAD_LABEL      "before" or "after"
+//	CLOSELOAD_SET_<KEY>  restored as <KEY> before the run: the package's
+//	                     TestMain clears GC_*, BEADS_* and DOLT_* and puts test
+//	                     stubs first on PATH, so the store's environment, PATH
+//	                     and GC_BD_TRACE arrive this way
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/events"
+)
+
+type closeLoadResult struct {
+	Label              string         `json:"label"`
+	Closes             int            `json:"closes"`
+	SourceCloses       int            `json:"source_closes"`
+	IntervalSeconds    float64        `json:"interval_seconds"`
+	WindowSeconds      float64        `json:"window_seconds"`
+	BdStartsInWindow   int            `json:"bd_starts_in_window"`
+	BdStartsPerSecond  float64        `json:"bd_starts_per_second"`
+	BdStartsByVerb     map[string]int `json:"bd_starts_by_verb"`
+	DoltCPUSeconds     float64        `json:"dolt_cpu_seconds"`
+	DoltCoresAverage   float64        `json:"dolt_cores_average"`
+	MaxBdConcurrent    int            `json:"max_bd_concurrent_sampled"`
+	TailSeconds        float64        `json:"tail_seconds_until_quiet"`
+	BdStartsInTail     int            `json:"bd_starts_in_tail"`
+	DoltCPUSecondsTail float64        `json:"dolt_cpu_seconds_in_tail"`
+	PrimeSeconds       float64        `json:"prime_seconds"`
+}
+
+func TestCloseRateLoad(t *testing.T) {
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		if key, ok := strings.CutPrefix(k, "CLOSELOAD_SET_"); ok {
+			t.Setenv(key, v)
+		}
+	}
+	dir := mustEnv(t, "CLOSELOAD_DIR")
+	bdLog := mustEnv(t, "CLOSELOAD_BD_LOG")
+	doltPID := mustEnv(t, "CLOSELOAD_DOLT_PID")
+	resultPath := mustEnv(t, "CLOSELOAD_RESULT")
+	closes := envIntDefault(t, "CLOSELOAD_CLOSES", 300)
+	sourceEvery := envIntDefault(t, "CLOSELOAD_SOURCE_EVERY", 20)
+	interval := 2 * time.Second
+	if v := os.Getenv("CLOSELOAD_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			t.Fatalf("CLOSELOAD_INTERVAL: %v", err)
+		}
+		interval = d
+	}
+
+	backing := beads.NewBdStore(dir, beads.ExecCommandRunner())
+	cached := beads.NewCachingStoreForTest(backing, nil)
+	primeStart := time.Now()
+	if err := cached.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	primeSeconds := time.Since(primeStart).Seconds()
+
+	// The beads the window closes, made before it opens.
+	created := make([]beads.Bead, 0, closes)
+	sourceCloses := 0
+	for i := range closes {
+		b := beads.Bead{Title: fmt.Sprintf("close-load bead %d", i), Type: "task"}
+		if sourceEvery > 0 && i%sourceEvery == 0 {
+			b.Metadata = map[string]string{"workflow_id": fmt.Sprintf("ci-closeload-root-%d", i)}
+			sourceCloses++
+		}
+		got, err := backing.Create(b)
+		if err != nil {
+			t.Fatalf("Create %d: %v", i, err)
+		}
+		created = append(created, got)
+	}
+
+	cs := &controllerState{
+		beadStores: map[string]beads.Store{"load": cached},
+		pokeCh:     make(chan struct{}, 1),
+	}
+
+	stopSampler := make(chan struct{})
+	maxConcurrent := make(chan int, 1)
+	go sampleBdConcurrency(stopSampler, maxConcurrent)
+
+	cpuStart := doltCPUSeconds(t, doltPID)
+	start := time.Now()
+	ticker := time.NewTicker(interval)
+	for i, b := range created {
+		if i > 0 {
+			<-ticker.C
+		}
+		if err := backing.Close(b.ID); err != nil {
+			t.Fatalf("Close %s: %v", b.ID, err)
+		}
+		closed := b
+		closed.Status = "closed"
+		payload, err := json.Marshal(closed)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		cs.applyBeadEventToStores(events.Event{
+			Type:    events.BeadClosed,
+			Actor:   "close-load",
+			Subject: b.ID,
+			Payload: payload,
+		})
+	}
+	ticker.Stop()
+	// The window is closes x interval, the same in both runs.
+	windowEnd := start.Add(time.Duration(len(created)) * interval)
+	time.Sleep(time.Until(windowEnd))
+	cpuEnd := doltCPUSeconds(t, doltPID)
+
+	// The tail: wait until gc starts no bd for 20s, at most 15 minutes.
+	quiet := waitForQuiet(t, bdLog, 20*time.Second, 15*time.Minute)
+	cpuQuiet := doltCPUSeconds(t, doltPID)
+	close(stopSampler)
+
+	inWindow, byVerb, inTail := countBdStarts(t, bdLog, start, windowEnd, quiet)
+	window := windowEnd.Sub(start).Seconds()
+	res := closeLoadResult{
+		Label:              os.Getenv("CLOSELOAD_LABEL"),
+		Closes:             len(created),
+		SourceCloses:       sourceCloses,
+		IntervalSeconds:    interval.Seconds(),
+		WindowSeconds:      window,
+		BdStartsInWindow:   inWindow,
+		BdStartsPerSecond:  float64(inWindow) / window,
+		BdStartsByVerb:     byVerb,
+		DoltCPUSeconds:     cpuEnd - cpuStart,
+		DoltCoresAverage:   (cpuEnd - cpuStart) / window,
+		MaxBdConcurrent:    <-maxConcurrent,
+		TailSeconds:        quiet.Sub(windowEnd).Seconds(),
+		BdStartsInTail:     inTail,
+		DoltCPUSecondsTail: cpuQuiet - cpuEnd,
+		PrimeSeconds:       primeSeconds,
+	}
+	out, err := json.MarshalIndent(res, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(resultPath, append(out, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s", out)
+}
+
+func mustEnv(t *testing.T, key string) string {
+	t.Helper()
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		t.Fatalf("%s is required", key)
+	}
+	return v
+}
+
+func envIntDefault(t *testing.T, key string, def int) int {
+	t.Helper()
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		t.Fatalf("%s: %v", key, err)
+	}
+	return n
+}
+
+// doltCPUSeconds reads the process's accumulated CPU time from ps.
+func doltCPUSeconds(t *testing.T, pid string) float64 {
+	t.Helper()
+	out, err := exec.Command("ps", "-o", "time=", "-p", pid).Output()
+	if err != nil {
+		t.Fatalf("ps dolt %s: %v", pid, err)
+	}
+	return parsePSTime(t, strings.TrimSpace(string(out)))
+}
+
+// parsePSTime parses ps's [[dd-]hh:]mm:ss[.ss].
+func parsePSTime(t *testing.T, s string) float64 {
+	t.Helper()
+	days := 0.0
+	if i := strings.Index(s, "-"); i >= 0 {
+		d, err := strconv.ParseFloat(s[:i], 64)
+		if err != nil {
+			t.Fatalf("ps time %q: %v", s, err)
+		}
+		days = d
+		s = s[i+1:]
+	}
+	parts := strings.Split(s, ":")
+	total := 0.0
+	for _, p := range parts {
+		v, err := strconv.ParseFloat(p, 64)
+		if err != nil {
+			t.Fatalf("ps time %q: %v", s, err)
+		}
+		total = total*60 + v
+	}
+	return days*86400 + total
+}
+
+// sampleBdConcurrency counts this process's bd children every 100ms and
+// reports the highest count once stopped.
+func sampleBdConcurrency(stop <-chan struct{}, result chan<- int) {
+	self := strconv.Itoa(os.Getpid())
+	highest := 0
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			result <- highest
+			return
+		case <-tick.C:
+			out, err := exec.Command("pgrep", "-P", self).Output()
+			if err != nil {
+				continue
+			}
+			n := 0
+			for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+				if strings.TrimSpace(line) != "" {
+					n++
+				}
+			}
+			if n > highest {
+				highest = n
+			}
+		}
+	}
+}
+
+// readBdLog returns (start time, verb) for every bd process the trace saw start.
+func readBdLog(t *testing.T, path string) []bdStart {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatalf("open bd trace: %v", err)
+	}
+	defer f.Close() //nolint:errcheck
+	var rows []bdStart
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.Contains(line, " status=start ") {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, strings.Fields(line)[0])
+		if err != nil {
+			continue
+		}
+		verb := ""
+		if i := strings.Index(line, `args=["`); i >= 0 {
+			rest := line[i+len(`args=["`):]
+			if j := strings.Index(rest, `"`); j >= 0 {
+				verb = rest[:j]
+			}
+		}
+		rows = append(rows, bdStart{at: at, verb: verb})
+	}
+	return rows
+}
+
+type bdStart struct {
+	at   time.Time
+	verb string
+}
+
+func waitForQuiet(t *testing.T, path string, quietFor, limit time.Duration) time.Time {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		rows := readBdLog(t, path)
+		last := time.Time{}
+		if len(rows) > 0 {
+			last = rows[len(rows)-1].at
+		}
+		if time.Since(last) >= quietFor {
+			if last.IsZero() {
+				return time.Now()
+			}
+			return last
+		}
+		if time.Now().After(deadline) {
+			return time.Now()
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+func countBdStarts(t *testing.T, path string, start, end, quiet time.Time) (int, map[string]int, int) {
+	t.Helper()
+	inWindow, inTail := 0, 0
+	byVerb := map[string]int{}
+	for _, row := range readBdLog(t, path) {
+		switch {
+		case !row.at.Before(start) && row.at.Before(end):
+			inWindow++
+			byVerb[row.verb]++
+		case !row.at.Before(end) && !row.at.After(quiet):
+			inTail++
+		}
+	}
+	return inWindow, byVerb, inTail
+}
