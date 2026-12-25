@@ -189,9 +189,9 @@ test -f hq/manifest && rm -rf .renew/old-hq   # the old backup; the next run cle
 
 Never delete `.dolt-backup/hq` itself. It is the backup in use.
 
-You can also move the old backup to another disk. Leave no link in its place: the
-order touches nothing that is linked in `.renew/`, and makes no fresh backup of
-that database while a link is there.
+You can also move the old backup to another disk. Leave no link in its place:
+while there is one in `.renew/`, or `.renew` is one itself, the order moves and
+deletes nothing there and renews no backup.
 
 ### The offsite copy
 

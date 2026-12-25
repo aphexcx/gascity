@@ -727,22 +727,27 @@ func TestBackupOrderDoesNotRenewWhenAFolderHasTheNameOfTheTime(t *testing.T) {
 	}
 }
 
-// TestBackupOrderPassesOverLinks: no renewal makes a link under .renew, but
-// somebody short of disk may move an old backup away and leave one. What is
-// removed through a link is gone where it leads.
-func TestBackupOrderPassesOverLinks(t *testing.T) {
+// TestBackupOrderTouchesNothingBesideALink: no renewal makes a link at or in
+// .renew, but somebody short of disk may move an old backup, or all of .renew,
+// and leave one. What is removed through a link is gone where it leads.
+func TestBackupOrderTouchesNothingBesideALink(t *testing.T) {
+	over := swappedAgo(72 * time.Hour)
 	for _, tc := range []struct {
 		name, link, leadsTo string
 		files               map[string]string // beside prod, the backup in use, and kept
 	}{
-		{name: "fresh, to the backup in use", link: "fresh-prod", leadsTo: "../prod"},
-		{name: "fresh, beside a real leftover", link: "fresh-prod", leadsTo: "../prod", files: map[string]string{".renew/proof-prod/store": "proof"}},
-		{name: "old, moved away, its days are over", link: "old-prod", leadsTo: "../kept", files: map[string]string{".renew/swapped-prod": swappedAgo(72 * time.Hour)}},
-		{name: "old, of a database without a backup in use", link: "old-gone", leadsTo: "../kept"},
-		{name: "proof", link: "proof-prod", leadsTo: "../kept"},
-		{name: "the time", link: "swapped-prod", leadsTo: "../kept/manifest"},
-		{name: "a link that leads nowhere", link: "old-prod", leadsTo: "../nowhere"},
-		{name: "one that is no database", link: "note", leadsTo: "../kept"},
+		{"fresh, to the backup in use", ".renew/fresh-prod", "../prod", nil},
+		{"fresh, beside a real leftover", ".renew/fresh-prod", "../prod", map[string]string{".renew/proof-prod/store": "proof"}},
+		{"old, moved away, its days are over", ".renew/old-prod", "../kept", map[string]string{".renew/swapped-prod": over}},
+		{"old, of a database without a backup in use", ".renew/old-gone", "../kept", nil},
+		{"proof", ".renew/proof-prod", "../kept", nil},
+		{"the time", ".renew/swapped-prod", "../kept/manifest", nil},
+		{"a link that leads nowhere", ".renew/old-prod", "../nowhere", nil},
+		{"one that is no database", ".renew/note", "../kept", nil},
+		{"one of another database", ".renew/fresh-other", "../kept", map[string]string{".renew/old-prod/manifest": "old", ".renew/swapped-prod": over}},
+		{"all of .renew, moved away, the days are over", ".renew", "disk2", map[string]string{"disk2/old-prod/manifest": "old", "disk2/swapped-prod": over}},
+		{"all of .renew, moved away, a renewal cut off", ".renew", "disk2", map[string]string{"disk2/old-gone/manifest": "old", "disk2/fresh-gone/manifest": "fresh"}},
+		{".renew leads to the backups themselves", ".renew", ".", map[string]string{"fresh-foo/manifest": "in use", "old-bar/manifest": "in use"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath, binDir := resolvedTempDir(t), t.TempDir()
@@ -752,23 +757,73 @@ func TestBackupOrderPassesOverLinks(t *testing.T) {
 				files[name] = body
 			}
 			writeFiles(t, artifactDir, files)
-			if err := os.MkdirAll(filepath.Join(artifactDir, ".renew"), 0o755); err != nil {
+			link := filepath.Join(artifactDir, tc.link)
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			link := filepath.Join(artifactDir, ".renew", tc.link)
 			if err := os.Symlink(tc.leadsTo, link); err != nil {
 				t.Fatal(err)
 			}
 			writeBackupFakeGC(t, binDir)
 
 			out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir)
-			files[".renew/"+tc.link] = "<link>"
-			if _, timed := files[".renew/swapped-prod"]; timed && tc.link != "swapped-prod" {
-				files[".renew/swapped-prod"] = "<time>"
+			files[tc.link] = "<link>"
+			for name, body := range files {
+				if body == over {
+					files[name] = "<time>"
+				}
 			}
 			checkBackups(t, artifactDir, files, out)
-			if !strings.Contains(out, "passed over "+link+":") || strings.Contains(out, "the old backup is at") {
-				t.Errorf("the link is not named, or is called an old backup:\n%s", out)
+			if !strings.Contains(out, "backup: a link is at "+link+":") || strings.Contains(out, "deletes it by itself") {
+				t.Errorf("the link is not named, or the order promises to delete beside it:\n%s", out)
+			}
+			olds, err := filepath.Glob(filepath.Join(artifactDir, ".renew", "old-*", "manifest"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if says := strings.Contains(out, "The backup job does not delete it, because of the link at "+link+"."); says != (len(olds) > 0) {
+				t.Errorf("old backups beside the link: %v, but the order speaks of one: %v\n%s", olds, says, out)
+			}
+			if strings.Contains(out, "(0 KB)") {
+				t.Errorf("the size is that of a link, not of the backup:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestBackupOrderPublishesBesideALink: a link made by hand hides no backup, so
+// the offsite copy goes on. A real old backup without its name holds it up, also
+// when a link keeps the order from giving the name back.
+func TestBackupOrderPublishesBesideALink(t *testing.T) {
+	for _, tc := range []struct {
+		name, link, leadsTo string
+		files               map[string]string
+		status              string
+	}{
+		{"an old backup that is a link", ".renew/old-gone", "../kept", map[string]string{"kept/manifest": "kept"}, "ok"},
+		{"a cut-off renewal beside a link", ".renew/note", "../kept", map[string]string{".renew/old-gone/manifest": "old"}, "unsettled-renewal"},
+		{"a cut-off renewal in a linked .renew", ".renew", "disk2", map[string]string{"disk2/old-gone/manifest": "old"}, "unsettled-renewal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, binDir := resolvedTempDir(t), t.TempDir()
+			artifactDir := filepath.Join(cityPath, ".dolt-backup")
+			writeFiles(t, artifactDir, tc.files)
+			link := filepath.Join(artifactDir, tc.link)
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tc.leadsTo, link); err != nil {
+				t.Fatal(err)
+			}
+			writeBackupFakeGC(t, binDir)
+			rsyncLog := writeBackupFakeRsyncTool(t, binDir, 0)
+
+			out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir, "GC_BACKUP_OFFSITE_PATH="+t.TempDir())
+			if !strings.Contains(out, "offsite: "+tc.status) {
+				t.Errorf("want the offsite copy to end with %q:\n%s", tc.status, out)
+			}
+			if _, err := os.Stat(rsyncLog); (err == nil) != (tc.status == "ok") {
+				t.Errorf("rsync was called: %v, want it only when nothing is held up", err == nil)
 			}
 		})
 	}
@@ -797,7 +852,7 @@ func TestBackupOrderDoesNotRenewThroughALink(t *testing.T) {
 
 			out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir, "GC_DOLT_PORT=23306", "GC_DOLT_BACKUP_RENEW_FLOOR_BYTES=1")
 			checkBackups(t, artifactDir, map[string]string{"prod/manifest": "manifest", "prod/table": "<big>", link: "<link>"}, out)
-			if log := gc.log(t); strings.Contains(log, "sync-url") || !strings.Contains(out, "not renewed: a link that no renewal made is at or in ") {
+			if log := gc.log(t); strings.Contains(log, "sync-url") || !strings.Contains(out, "not renewed: a link that no renewal made is at ") {
 				t.Errorf("want no fresh backup, and the link as the reason:\n%s\n%s", out, log)
 			}
 		})
