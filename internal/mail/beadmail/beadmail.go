@@ -1135,6 +1135,7 @@ func readMessagesBefore(store beads.Store, before time.Time, limit int) ([]beads
 		Limit:         limit,
 		Sort:          beads.SortCreatedAsc,
 		TierMode:      beads.TierBoth,
+		BDListOnly:    true,
 	})
 }
 
@@ -1165,33 +1166,94 @@ const RetentionSweepCloseReason = "mail gc-swept: read mail bead past gc retenti
 // (see the nudge+mail sweep) honors it exactly. Beads that are no longer open
 // when revisited are skipped without consuming the limit.
 //
+// A sweep closes its mail in batches and ends after readSweepTimeLimit, because
+// the controller waits for it: what is left is due again in the next sweep.
+//
 // Errors are split by severity so callers can preserve fatal-vs-recoverable
 // handling: listErr is the fatal candidate-listing failure (no beads were
 // swept), while closeErrs holds the per-bead metadata/close failures that do not
 // abort the sweep. Returns the number of beads closed.
 func SweepReadMessagesBefore(store beads.MailStore, cutoff time.Time, limit int, closeReason string) (closed int, closeErrs []error, listErr error) {
+	deadline := time.Now().Add(readSweepTimeLimit)
+	return sweepReadMessages(store, cutoff, limit, closeReason, func() bool { return !time.Now().Before(deadline) })
+}
+
+const (
+	// readSweepBatch is how many mails a sweep closes with one store call.
+	readSweepBatch = 50
+	// readSweepTimeLimit bounds one sweep. The batch that is running when it
+	// passes is finished.
+	readSweepTimeLimit = 20 * time.Second
+)
+
+func sweepReadMessages(store beads.MailStore, cutoff time.Time, limit int, closeReason string, timeUp func() bool) (closed int, closeErrs []error, listErr error) {
 	candidates, err := readMessagesBefore(store.Store, cutoff, limit)
 	if err != nil {
 		return 0, nil, err
 	}
+	var due []string
 	for _, b := range candidates {
-		if limit > 0 && closed >= limit {
-			break
+		if b.Status == "open" {
+			due = append(due, b.ID)
 		}
-		if b.Status != "open" {
+	}
+	if limit > 0 && len(due) > limit {
+		due = due[:limit]
+	}
+	for len(due) > 0 && !timeUp() {
+		batch := due[:min(len(due), readSweepBatch)]
+		due = due[len(batch):]
+		if closeReadMessages(store, batch, closeReason) == nil {
+			closed += len(batch)
 			continue
 		}
-		if err := store.SetMetadata(b.ID, "close_reason", closeReason); err != nil {
-			closeErrs = append(closeErrs, fmt.Errorf("mail %s: set close_reason: %w", b.ID, err))
-			continue
+		// One mail that cannot be closed fails its batch. Each is then closed on
+		// its own, and reports its own error.
+		for _, id := range batch {
+			if timeUp() {
+				break
+			}
+			if err := closeReadMessage(store, id, closeReason); err != nil {
+				closeErrs = append(closeErrs, err)
+				continue
+			}
+			closed++
 		}
-		if err := store.Close(b.ID); err != nil {
-			closeErrs = append(closeErrs, fmt.Errorf("mail %s: close: %w", b.ID, err))
-			continue
-		}
-		closed++
 	}
 	return closed, closeErrs, nil
+}
+
+// closeReadMessages closes ids with one close. It fails unless all of them are
+// closed afterwards.
+func closeReadMessages(store beads.MailStore, ids []string, closeReason string) error {
+	if _, err := store.CloseAll(ids, map[string]string{"close_reason": closeReason}); err != nil {
+		return err
+	}
+	// bd close can report success and leave a bead open (gastownhall/beads#3948).
+	// Like the single close, take only a row that says so as proof of it.
+	rows, err := store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		return nil
+	}
+	for _, b := range rows {
+		if b.Status != "closed" {
+			return fmt.Errorf("mail %s: closed, but its status is %q", b.ID, b.Status)
+		}
+	}
+	return nil
+}
+
+func closeReadMessage(store beads.MailStore, id, closeReason string) error {
+	if b, err := store.Get(id); err == nil && b.Status == "closed" {
+		return nil // the failed batch had closed it
+	}
+	if err := store.SetMetadata(id, "close_reason", closeReason); err != nil {
+		return fmt.Errorf("mail %s: set close_reason: %w", id, err)
+	}
+	if err := store.Close(id); err != nil {
+		return fmt.Errorf("mail %s: close: %w", id, err)
+	}
+	return nil
 }
 
 // CountReadMessagesBefore returns how many read message beads SweepReadMessagesBefore

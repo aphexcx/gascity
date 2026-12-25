@@ -35,6 +35,7 @@ go_test(
     srcs = [
         "call_gate_test.go",
         "direct_base_url_test.go",
+        "drain_timeout_test.go",
         "manager_test.go",
         "orphan_reap_test.go",
         "proxy_process_test.go",
