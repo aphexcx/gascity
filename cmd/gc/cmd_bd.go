@@ -789,6 +789,7 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		bdCode := runBdSubprocess(bdPath, bdArgs, cityPath, target, env, stdout, stderr)
 		code := clearReopenedWorkRecords(bdCode, bdArgs, guardStore, guardBeads, stderr)
 		maybePrintBdReopenRoutedLine(bdCode, bdArgs, cfg, cityPath, target, guardStore, guardBeads, stdout)
+		maybeNotifyBdCommentAdded(bdCode, bdPath, bdArgs, cfg, cityPath, target, env, guardStore, stderr)
 		return code
 	}
 	// The owner label travels IN the create (bdCreateOwnerLabel for a single

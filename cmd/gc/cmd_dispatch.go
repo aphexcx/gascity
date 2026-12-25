@@ -247,6 +247,7 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 		return 1
 	}
 
+	prevHealth, hadPrevHealth, _ := readDispatchHealth(opts.CityPath)
 	health, _, err := buildDispatchHealth(opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -256,5 +257,6 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	emitDispatchOverdueTransitions(opts, prevHealth, hadPrevHealth, health)
 	return 0
 }
