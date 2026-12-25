@@ -33,6 +33,7 @@ go_test(
         "otel_advisory_floor_test.go",
         "pr_static_scope_contract_test.go",
         "precommit_contract_test.go",
+        "precommit_modes_test.go",
         "push_ownership_guard_test.go",
         "rebase_resolve_lib_test.go",
         "release_binary_metadata_test.go",

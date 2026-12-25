@@ -23,9 +23,38 @@ auto-formats staged Go files and, when any Go file is staged,
 regenerates `internal/api/openapi.json` and `docs/reference/schema/openapi.json`
 from the live supervisor. The hook stages both spec copies so the
 committed spec never drifts from what the server actually serves. It also
-runs the fast CI-equivalent gates for local changes: `make lint`,
-`make vet`, and `make test` for Go changes, and `make check-docs` for
-Markdown/docs/spec changes.
+runs the fast CI-equivalent gates for local changes: `make lint-changed` and
+`make vet` for Go changes, `make check-inventories` when a Go file, a build
+file or a test list changed, and `make check-docs` for Markdown/docs/spec
+changes. The push hook runs the package tests.
+
+**Light commits.** The hook runs every check on every commit unless you ask
+for less. On a branch with several commits you can check the finished change
+once instead:
+
+```bash
+GC_PRECOMMIT=light git commit             # as often as you like
+make check-range BASE=<full sha>          # once, on the final commit
+```
+
+A light commit formats the staged Go files and names what it left out. It
+still runs the checks that no hosted job makes, when you change what they
+read: a Go file that only a Mac builds, the supervisor schema or its source,
+and the inventory check itself. Off a Mac it refuses a commit that touches a
+Mac-only file.
+
+`make check-range` runs every check of the hook over the committed change
+`BASE..HEAD`. `BASE` is the full sha of the commit your branch starts from
+(`git merge-base HEAD origin/main`), and the tree must be clean. It formats
+and regenerates first. If that changes a file, it stops there and leaves the
+edits unstaged for you to read and commit. Its last line gives the result:
+
+```text
+check-range: result=passed head=<sha> tree=<sha> base=<sha>
+```
+
+The result is about that one commit. A later commit needs a new run. A light
+commit is not a pass for a push either: the push hook runs its own checks.
 
 **Dashboard SPA.** The dashboard at `internal/api/dashboardspa/web/` is a
 TypeScript SPA that talks directly to the supervisor's OpenAPI-typed
