@@ -366,7 +366,7 @@ func (c *CachingStore) CloseAll(ids []string, metadata map[string]string) (int, 
 	refreshed := make([]refreshedBead, 0, len(ids))
 	var refreshErr error
 	refreshFailed := make(map[string]struct{})
-	c.readEach(ids, nil, func(id string, fresh Bead, getErr error) {
+	c.readBack(ids, func(id string, fresh Bead, getErr error) {
 		if getErr != nil {
 			refreshFailed[id] = struct{}{}
 			refreshErr = errors.Join(refreshErr, fmt.Errorf("refresh bead after close-all %s: %w", id, getErr))
