@@ -13,8 +13,9 @@ import (
 // slingHandoffCase builds the hand-off scenario: a task bead that already
 // carries one live attached molecule, slung to an agent whose
 // default_sling_formula implies a formula attach. `assignee` is the ONLY thing
-// callers vary by default, so any difference in outcome is attributable to it
-// alone; the optional agentMut hooks exist solely for the pool case, where the
+// callers vary by default, and an assigned bead is in_progress, as a claim
+// leaves it, so any difference in outcome is attributable to the claim alone;
+// the optional agentMut hooks exist solely for the pool case, where the
 // target's routing identity is itself the variable under test.
 //
 // Both the bead and its molecule are seeded into deps.Store as well as the
@@ -42,6 +43,9 @@ func slingHandoffCase(t *testing.T, beadID, moleculeID, assignee string, agentMu
 	parent := beads.Bead{
 		ID: beadID, Title: beadID, Type: "task", Status: "open",
 		Assignee: assignee, Metadata: map[string]string{},
+	}
+	if assignee != "" {
+		parent.Status = "in_progress"
 	}
 	mol := beads.Bead{
 		ID: moleculeID, Title: moleculeID, Type: "molecule", Status: "open",
@@ -107,8 +111,8 @@ func TestDefaultFormulaFallbackOnAssignedBeadIsSilentlyUndeliverable(t *testing.
 	if code != slingExitNotClaimable {
 		t.Fatalf("doSling returned %d, want %d: the ticket stays with %s; stderr=%s", code, slingExitNotClaimable, holder, errText)
 	}
-	if !strings.Contains(outText, `NOT CLAIMABLE: `+beadID+` is assigned to "`+holder+`"`) {
-		t.Fatalf("stdout = %q, want the line naming the assignee", outText)
+	if want := `NOT CLAIMABLE: ` + beadID + ` is in progress with "` + holder + `"`; !strings.Contains(outText, want) {
+		t.Fatalf("stdout = %q, want the line naming the holder", outText)
 	}
 	if !strings.Contains(errText, "already has attached molecule "+moleculeID) {
 		t.Fatalf("stderr = %q, want the attachment conflict that triggers the fallback", errText)

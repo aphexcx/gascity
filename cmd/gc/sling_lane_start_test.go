@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"os"
 	"path/filepath"
@@ -56,8 +57,13 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 	scaled.MaxActiveSessions = intPtr(2)
 	pool := config.Agent{Name: "worker", Dir: "www", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)}
 	uncapped := config.Agent{Name: "worker", Dir: "www", MinActiveSessions: intPtr(0)}
+	floored := lane
+	floored.MinActiveSessions = intPtr(1)
 	named := func(mode string) []config.NamedSession {
 		return []config.NamedSession{{Name: "worker-e", Template: "worker-e", Dir: "www", Mode: mode}}
+	}
+	desk := func(mode string) []config.NamedSession {
+		return []config.NamedSession{{Name: "desk", Template: "worker-e", Dir: "www", Mode: mode}}
 	}
 	type run struct {
 		name     string // episode name, as the reconciler derives it
@@ -75,6 +81,10 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 		return "NOT CLAIMABLE: lane " + lane + " cannot start: " + strconv.Itoa(n) + " failed starts in a row, the last at " + at(last) + held(last) +
 			"; repair the lane, or sling wk-free to another one"
 	}
+	assignedNotClaimable := func(assignee string, n int, last time.Time) string {
+		return "NOT CLAIMABLE: wk-free is assigned to " + strconv.Quote(assignee) + ", which cannot start: " + strconv.Itoa(n) + " failed starts in a row, the last at " + at(last) + held(last) +
+			"; repair it, or re-sling with --reassign to release the ticket"
+	}
 	warning := func(seat string, n int, last time.Time) string {
 		return "warning: " + seat + " has " + strconv.Itoa(n) + " failed starts in a row, the last at " + at(last) + held(last) +
 			"; wk-free waits if its next start fails too\n"
@@ -83,6 +93,7 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 		name     string
 		target   config.Agent
 		route    string // the sling's target when it is not the agent itself
+		assignee string
 		named    []config.NamedSession
 		runs     []run
 		sessions []map[string]string
@@ -120,10 +131,69 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 			blocked:  notClaimable("www/worker-e", 5, now),
 		},
 		{name: "always-on named session", target: lane, named: named("always"), runs: []run{{"www--worker-e", 10, old}}, blocked: notClaimable("www/worker-e", 10, old)},
-		{name: "always-on named session beside pool slots of its own", target: scaled, named: named("always"), runs: []run{{"www--worker-e", 10, old}}},
+		{
+			name: "always-on named session failing beside pool slots", target: scaled, named: named("always"), runs: []run{{"www--worker-e", 10, old}},
+			stderr: warning("www/worker-e", 10, old),
+		},
+		{
+			name: "always-on named session healthy beside failing pool slots", target: scaled, named: named("always"),
+			runs:   []run{{"www--worker-e-1-pool", 10, old}, {"www--worker-e-2-pool", 11, old}},
+			stderr: warning("www/worker-e-1", 10, old) + warning("www/worker-e-2", 11, old),
+		},
+		{
+			name: "always-on named session and every pool slot failing", target: scaled, named: named("always"),
+			runs:    []run{{"www--worker-e", 12, old}, {"www--worker-e-1-pool", 10, old}, {"www--worker-e-2-pool", 11, old}},
+			blocked: notClaimable("www/worker-e", 12, old),
+		},
+		{
+			// Routed work goes to the pool's slots; a named session takes it only under the route's own name.
+			name: "always-on named session of another name beside failing pool slots", target: scaled, named: desk("always"),
+			runs:    []run{{"www--worker-e-1-pool", 10, old}, {"www--worker-e-2-pool", 11, old}},
+			blocked: notClaimable("www/worker-e", 10, old),
+		},
+		{
+			// Its open session holds the lane's one place, so no pool slot starts beside it.
+			name: "running always-on named session of a lane with a minimum", target: floored, named: named("always"), runs: []run{{laneKey, 10, old}},
+			sessions: []map[string]string{{"creation_complete_at": at(old.Add(-time.Hour)), "configured_named_session": "true", "configured_named_identity": "www/worker-e"}},
+		},
+		{
+			name: "drained always-on named session of a lane with a minimum", target: floored, named: named("always"), runs: []run{{"www--worker-e", 10, old}},
+			sessions: []map[string]string{{"state": "drained", "configured_named_session": "true", "configured_named_identity": "www/worker-e"}},
+			stderr:   warning("www/worker-e", 10, old),
+		},
+		{
+			// It never takes this route, so its start says nothing about the lane's slot.
+			name: "always-on named session of another name started since the pool slot failed", target: floored, named: desk("always"), runs: []run{{laneKey, 10, old}},
+			sessions: []map[string]string{{"creation_complete_at": at(old.Add(time.Hour)), "configured_named_session": "true", "configured_named_identity": "www/desk"}},
+			blocked:  notClaimable("www/worker-e", 10, old),
+		},
+		{
+			name: "always-on named session of a lane with a minimum, before its first session", target: floored, named: named("always"),
+			runs: []run{{laneKey, 10, old}}, stderr: warning("www/worker-e", 10, old),
+		},
 		{
 			name: "a session that will not wake", target: lane,
 			sessions: []map[string]string{{"wake_attempts": "5", "quarantined_until": at(now.Add(defaultQuarantineDuration))}}, blocked: notClaimable("www/worker-e", 5, now),
+		},
+		{
+			name: "a manual session that will not wake", target: lane,
+			sessions: []map[string]string{{"wake_attempts": "5", "quarantined_until": at(now.Add(defaultQuarantineDuration)), "session_origin": "manual"}},
+		},
+		{
+			name: "assigned to an on-demand named session, only the pool create fails", target: lane, named: desk("on_demand"),
+			assignee: "www/desk", runs: []run{{laneKey, 10, old}},
+		},
+		{
+			name: "assigned to an on-demand named session that cannot start", target: lane, named: desk("on_demand"),
+			assignee: "www/desk", runs: []run{{"www--desk", 10, old}}, blocked: assignedNotClaimable("www/desk", 10, old),
+		},
+		{
+			name: "assigned by its runtime name to a named session that cannot start", target: lane, named: desk("on_demand"),
+			assignee: "www--desk", runs: []run{{"www--desk", 10, old}}, blocked: assignedNotClaimable("www--desk", 10, old),
+		},
+		{
+			name: "assigned to a named session with one ticket's failures", target: lane, named: desk("on_demand"),
+			assignee: "www/desk", runs: []run{{"www--desk", 6, old}}, stderr: warning("www/desk", 6, old),
 		},
 		{
 			name: "a rate-limited session", target: lane,
@@ -150,6 +220,11 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 					t.Fatalf("target %q does not resolve", tc.route)
 				}
 				target = resolved
+			}
+			if tc.assignee != "" {
+				if err := deps.Store.Update("wk-free", beads.UpdateOpts{Assignee: &tc.assignee}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			opts := testOpts(target, "wk-free")
 			opts.NoConvoy = true
@@ -302,9 +377,12 @@ func TestCmdSlingNamesALaneThatCannotStart(t *testing.T) {
 // does, so the sling must say that the lane will not claim it.
 func TestSlingNamesAForeignAssignee(t *testing.T) {
 	lane := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}
-	named := []config.NamedSession{{Name: "worker-desk", Template: "worker"}, {Name: "boss", Template: "boss"}}
+	named := []config.NamedSession{
+		{Name: "worker-desk", Template: "worker"}, {Name: "worker.night", Template: "worker"}, {Name: "boss", Template: "boss"},
+	}
 	cases := []struct {
 		name, assignee string
+		status         string // open when empty
 		slingQuery     string
 		reassign       bool
 		wantLine       string
@@ -318,17 +396,30 @@ func TestSlingNamesAForeignAssignee(t *testing.T) {
 			name: "another agent's named session", assignee: "boss", wantCode: slingExitNotClaimable,
 			wantLine: `NOT CLAIMABLE: wk-1 is assigned to "boss", so worker will not claim it; re-sling with --reassign to release it`,
 		},
+		{
+			// A --reassign refuses a ticket in progress, so the line must not name it.
+			name: "in progress with another agent", assignee: "mayor", status: "in_progress", wantCode: slingExitNotClaimable,
+			wantLine: `NOT CLAIMABLE: wk-1 is in progress with "mayor", so worker will not claim it; its holder has to release or close it (gc releases it when the holder's session has ended)`,
+		},
+		{name: "in progress with the target's own session", assignee: "sess-own", status: "in_progress", wantLine: "Slung wk-1 → worker"},
+		{name: "in progress with the target's own named session", assignee: "worker-desk", status: "in_progress", wantLine: "Slung wk-1 → worker"},
+		{
+			name: "in progress, an agent whose own sling_query assigns", assignee: "mayor", status: "in_progress",
+			slingQuery: "bd update {} --assignee=mayor", wantLine: "Slung wk-1 → worker",
+		},
 		{name: "released", assignee: "mayor", reassign: true, wantLine: "Slung wk-1 → worker"},
 		{name: "an agent whose own sling_query assigns", assignee: "mayor", slingQuery: "bd update {} --assignee=mayor", wantLine: "Slung wk-1 → worker"},
 		{name: "the target itself", assignee: "worker", wantLine: "Slung wk-1 → worker"},
 		{name: "the target's own named session", assignee: "worker-desk", wantLine: "Slung wk-1 → worker"},
+		{name: "the target's own named session, by its runtime name", assignee: "worker__night", wantLine: "Slung wk-1 → worker"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Agents: []config.Agent{lane, {Name: "boss"}}, NamedSessions: named}
 			deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
 			deps.Store = wrapStoreWithBeadPolicies(beads.NewMemStoreFrom(0, []beads.Bead{
-				{ID: "wk-1", Title: "work", Type: "task", Status: "open", Assignee: tc.assignee},
+				{ID: "wk-1", Title: "work", Type: "task", Status: cmp.Or(tc.status, "open"), Assignee: tc.assignee},
+				makeDispatchSessionBead("sess-own", "worker", "active", nil),
 			}, nil), cfg)
 			target := lane
 			target.SlingQuery = tc.slingQuery
@@ -347,6 +438,59 @@ func TestSlingNamesAForeignAssignee(t *testing.T) {
 				assertStoreRoutedTo(t, deps.Store, "wk-1", "worker")
 			}
 		})
+	}
+}
+
+// The controller starts a named session for its qualified or runtime name only, so
+// a ticket assigned to the bare name of an imported one waits for nobody.
+func TestSlingNamesABareNamedSessionAssignee(t *testing.T) {
+	lane := config.Agent{Name: "lead", BindingName: "ops", MaxActiveSessions: intPtr(1)}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"}, Agents: []config.Agent{lane},
+		NamedSessions: []config.NamedSession{{Name: "desk", Template: "lead", BindingName: "ops"}},
+	}
+	for assignee, wantLine := range map[string]string{
+		"ops.desk":  "Slung wk-1 → ops.lead",
+		"ops__desk": "Slung wk-1 → ops.lead",
+		"desk":      `NOT CLAIMABLE: wk-1 is assigned to "desk", so ops.lead will not claim it; re-sling with --reassign to release it`,
+	} {
+		t.Run(assignee, func(t *testing.T) {
+			deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+			deps.Store = wrapStoreWithBeadPolicies(beads.NewMemStoreFrom(0, []beads.Bead{
+				{ID: "wk-1", Title: "work", Type: "task", Status: "open", Assignee: assignee},
+			}, nil), cfg)
+			opts := testOpts(lane, "wk-1")
+			opts.NoConvoy = true
+			opts.Force = true
+			doSling(opts, deps, deps.Store, stdout, stderr)
+			lines := strings.Split(strings.TrimRight(stdout.String(), "\n"), "\n")
+			if got := lines[len(lines)-1]; got != wantLine {
+				t.Fatalf("last line %q, want %q; stderr=%q", got, wantLine, stderr.String())
+			}
+		})
+	}
+}
+
+// A ticket the lane's own session is working on needs no start, so failed starts
+// of the lane say nothing about it.
+func TestSlingOfATicketTheLaneIsWorkingOnIsPlain(t *testing.T) {
+	lane := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}, Agents: []config.Agent{lane}}
+	deps, stdout, stderr := slingLaneDeps(t, cfg)
+	deps.Store = wrapStoreWithBeadPolicies(beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "wk-1", Title: "work", Type: "task", Status: "in_progress", Assignee: "sess-own"},
+		makeDispatchSessionBead("sess-own", "worker", "active", nil),
+	}, nil), cfg)
+	deps.StartRecords = func() (sling.StartRecords, error) { return readSlingStartRecords(deps) }
+	seedStartFailures(t, deps.Store, "worker-pool", 10, time.Now())
+	opts := testOpts(lane, "wk-1")
+	opts.NoConvoy = true
+	opts.Force = true
+
+	code := doSling(opts, deps, deps.Store, stdout, stderr)
+
+	if code != 0 || stdout.String() != "Slung wk-1 → worker\n" {
+		t.Fatalf("doSling = %d, stdout %q; want 0 and the plain result; stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
 

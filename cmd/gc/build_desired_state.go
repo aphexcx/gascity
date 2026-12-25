@@ -5945,7 +5945,7 @@ func collectOpenUnassignedRoutedWork(cityPath string, cfg *config.City, store be
 			// that ride on it do not depend on its outcome.
 			if b.Metadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeShipped && refusals.shouldLog(now, key, demandSkipShipped) {
 				routedTo := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
-				fmt.Fprintf(stderr, "pool demand: %s is open and routed to %s but not counted: its %s is %s from an earlier round; gc sling --reassign %s %s clears it\n", //nolint:errcheck
+				fmt.Fprintf(stderr, "pool demand: %s is open and routed to %s but not counted: its %s is %s from an earlier round; close it if that work is done, or gc sling --reassign %s %s to have it done again\n", //nolint:errcheck
 					b.ID, routedTo, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeShipped, routedTo, b.ID)
 			}
 			workBeads = append(workBeads, b)

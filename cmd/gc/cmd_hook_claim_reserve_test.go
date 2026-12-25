@@ -284,6 +284,9 @@ func TestHookClaimInvokerAliveKnowsTheUserSubreaper(t *testing.T) {
 	if hookClaimInvokerAlive() {
 		t.Error("a parent that is the user's subreaper reads as a live invoker")
 	}
+	if os.Getppid() <= 1 {
+		t.Skip("this test's own parent is process 1, which always reads as gone")
+	}
 	hookClaimSubreaperPID = func(int) int { return 0 }
 	if !hookClaimInvokerAlive() {
 		t.Error("the live parent of this test reads as gone")

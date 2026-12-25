@@ -4762,7 +4762,7 @@ export type SlingInputBody = {
      */
     owned?: boolean;
     /**
-     * Clear any existing human assignee on the bead before routing, so a bead claimed via bd update --claim is handed to the target's pool.
+     * Release the bead before routing: clear its assignee, a park and an ended run's record, whose old values stay in gc.reassign_log on the bead. A bead in progress is refused; its holder releases it first.
      */
     reassign?: boolean;
     /**

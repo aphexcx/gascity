@@ -113,7 +113,7 @@ func TestCollectOpenUnassignedRoutedWorkNamesAShippedTicket(t *testing.T) {
 	var out bytes.Buffer
 	var refusals claimRefusalLog
 	now := time.Date(2026, 12, 20, 9, 40, 50, 0, time.UTC)
-	const want = "pool demand: wk-shipped is open and routed to worker but not counted: its gc.work_outcome is shipped from an earlier round; gc sling --reassign worker wk-shipped clears it\n"
+	const want = "pool demand: wk-shipped is open and routed to worker but not counted: its gc.work_outcome is shipped from an earlier round; close it if that work is done, or gc sling --reassign worker wk-shipped to have it done again\n"
 	for _, tick := range []struct {
 		after time.Duration
 		lines int

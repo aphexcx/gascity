@@ -58,15 +58,21 @@ func DoSling(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult, 
 	if err := validateDeps(deps); err != nil {
 		return SlingResult{}, err
 	}
-	a := opts.Target
-	result, preErr := preflight(opts, deps, querier)
-	if preErr != nil {
-		return result, preErr
+	result, err := preflight(opts, deps, querier)
+	released := result.Released
+	if err == nil && !result.DryRun && !result.Idempotent {
+		result, err = routeAfterPreflight(opts, deps, querier, result)
 	}
-	if result.DryRun || result.Idempotent {
-		return result, nil
+	result.Released = nil
+	if err != nil && len(released) > 0 && releaseStands(opts.BeadOrFormula, deps) {
+		result.Released = released
 	}
+	return result, err
+}
 
+// routeAfterPreflight writes the route the options ask for: a formula launch, a
+// formula-backed route, or the ticket itself.
+func routeAfterPreflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier, result SlingResult) (SlingResult, error) {
 	beadID := opts.BeadOrFormula
 
 	switch {
@@ -74,7 +80,7 @@ func DoSling(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult, 
 		return slingFormula(opts, deps)
 	case opts.OnFormula != "":
 		return slingOnFormula(opts, deps, querier, beadID, result)
-	case !opts.NoFormula && a.EffectiveDefaultSlingFormula() != "":
+	case !opts.NoFormula && opts.Target.EffectiveDefaultSlingFormula() != "":
 		return slingDefaultFormula(opts, deps, querier, beadID, result)
 	default:
 		return slingPlainBead(opts, deps, beadID, result)
@@ -136,6 +142,14 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 		if err := reopenForReassign(opts.BeadOrFormula, deps); err != nil {
 			return result, fmt.Errorf("reopening %s for reassign: %w", opts.BeadOrFormula, err)
 		}
+		result.Released = []string{opts.BeadOrFormula}
+	} else if opts.Reassign && !opts.IsFormula && !opts.InlineText {
+		// A dry run: refuse what the release would refuse.
+		if store, b, err := beadStoreForAssignment(opts.BeadOrFormula, deps); err == nil && store != nil {
+			if err := validateReassignState(opts.BeadOrFormula, b); err != nil {
+				return result, fmt.Errorf("reopening %s for reassign: %w", opts.BeadOrFormula, err)
+			}
+		}
 	}
 
 	// Pre-flight idempotency check.
@@ -177,6 +191,10 @@ func resolveIdempotentShortCircuit(opts SlingOpts, a config.Agent, deps SlingDep
 	check := CheckBeadStateWithOptions(querier, opts.BeadOrFormula, a, deps, BeadCheckOptions{
 		NoConvoy: opts.NoConvoy,
 	})
+	if opts.DryRun {
+		// A real --reassign has released the bead by now; a dry run judges it as if.
+		check = RouteState(querier, opts.BeadOrFormula, deps, opts)
+	}
 	if check.Err != nil {
 		return false, check.Err
 	}
@@ -408,6 +426,20 @@ func ReassignsPlainRoute(opts SlingOpts) bool {
 // formula-backed route it leaves alone.
 func releasedKeepingMolecule(beadID string, a config.Agent) string {
 	return fmt.Sprintf("released %s; its route to %s is kept and no new molecule is attached", beadID, a.QualifiedName())
+}
+
+// releaseStands reports whether a ticket a --reassign released is still free after
+// its sling failed: the release and the route are two writes. A ticket no store
+// holds was never released, and one taken since is somebody's again. When it cannot
+// be read the release stands, as far as anybody knows.
+func releaseStands(beadID string, deps SlingDeps) bool {
+	store, b, err := beadStoreForAssignment(beadID, deps)
+	return err != nil || (store != nil && b.Status == "open" && b.Assignee == "")
+}
+
+// ReleasedLine tells the caller of a failed sling about one of SlingResult.Released.
+func ReleasedLine(beadID string) string {
+	return beadID + " was released by --reassign, but its sling failed: sling it again, or nobody may pick it up"
 }
 
 func validateExistingBead(beadID string, deps SlingDeps) error {
@@ -1996,6 +2028,8 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	batchResult.Target = a.QualifiedName()
 	batchResult.BeadID = b.ID
 	batchResult.ContainerType = b.Type
+	// kept are the children whose route to the target stood at the pre-check.
+	kept := make(map[string]BeadCheckResult)
 	// isGraph is computed once per batch and threaded into every per-child
 	// attachBatchFormula call. Previously the helper compiled the formula
 	// once here and again per child, turning an O(1) compile into O(N) disk
@@ -2016,7 +2050,21 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		if isGraph && opts.Force {
 			checkAttachments = CheckBatchNoMoleculeChildrenAllowLiveWorkflow
 		}
-		if err := checkAttachments(querier, open, deps.Store, &batchResult); err != nil {
+		// A child whose route to the target stands is skipped below and keeps its
+		// molecule, so the pre-check, which burns an unassigned child's molecule and
+		// refuses an assigned child's, is not for it.
+		attach := open
+		if !opts.Force {
+			attach = nil
+			for _, child := range open {
+				if state := RouteState(querier, child.ID, deps, opts); state.Idempotent {
+					kept[child.ID] = state
+				} else {
+					attach = append(attach, child)
+				}
+			}
+		}
+		if err := checkAttachments(querier, attach, deps.Store, &batchResult); err != nil {
 			return batchResult, fmt.Errorf("%w", err)
 		}
 	}
@@ -2038,6 +2086,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	// child and map it to exit code 3 + the cleanup hint. Stringifying into
 	// childResult.FailReason alone loses the type.
 	var childErrors []error
+	released := make(map[string]bool)
 	for _, child := range open {
 		childResult := SlingChildResult{BeadID: child.ID}
 		if !opts.Reassign {
@@ -2057,9 +2106,12 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		// stands where it was.
 		idempotentChild := false
 		if !opts.Force {
-			check := CheckBeadStateWithOptions(querier, child.ID, a, deps, BeadCheckOptions{
-				NoConvoy: opts.NoConvoy,
-			})
+			// Any other child is read again here: another sling can have routed it
+			// while the children before it were attached.
+			check, isKept := kept[child.ID]
+			if !isKept {
+				check = RouteState(querier, child.ID, deps, opts)
+			}
 			if check.Err != nil {
 				childResult.Failed = true
 				childResult.FailReason = check.Err.Error()
@@ -2105,6 +2157,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 				failed++
 				continue
 			}
+			released[child.ID] = true
 			if idempotentChild && !ReassignsPlainRoute(opts) {
 				batchResult.BeadWarnings = append(batchResult.BeadWarnings, releasedKeepingMolecule(child.ID, a))
 				childResult.Skipped = true
@@ -2191,6 +2244,16 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		routed++
 	}
 
+	for _, child := range batchResult.Children {
+		if child.Failed && released[child.BeadID] && releaseStands(child.BeadID, deps) {
+			batchResult.Released = append(batchResult.Released, child.BeadID)
+		}
+	}
+	// One wake for the whole batch, as a single ticket's route and release get.
+	if (routed > 0 || len(released) > 0) && !opts.SkipPoke && deps.Notify != nil {
+		deps.Notify.PokeController(deps.CityPath)
+	}
+
 	// Record skipped (non-open) children with their status.
 	for _, child := range skipped {
 		batchResult.Children = append(batchResult.Children, SlingChildResult{
@@ -2219,6 +2282,37 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		return batchResult, errors.Join(joined...)
 	}
 	return batchResult, nil
+}
+
+// RouteState reports whether beadID is already routed to the target of opts. A
+// --reassign onto a formula-backed route releases the bead first, so there it is
+// judged without its holder, and its route stands only while a molecule is
+// attached: a bare bead gets the formula. An attachment that cannot be read counts
+// as attached, rather than risk a second molecule.
+func RouteState(q BeadQuerier, beadID string, deps SlingDeps, opts SlingOpts) BeadCheckResult {
+	a, checkOpts := opts.Target, BeadCheckOptions{NoConvoy: opts.NoConvoy}
+	if !opts.Reassign || opts.IsFormula || ReassignsPlainRoute(opts) {
+		return CheckBeadStateWithOptions(q, beadID, a, deps, checkOpts)
+	}
+	if q == nil {
+		return BeadCheckResult{}
+	}
+	b, err := q.Get(beadID)
+	if err != nil {
+		return BeadCheckResult{}
+	}
+	b.Assignee = ""
+	state := checkBeadState(q, beadID, b, a, deps, checkOpts)
+	if !state.Idempotent {
+		return state
+	}
+	attached, err := HasMoleculeChildren(q, beadID, deps.Store)
+	if err != nil {
+		state.Warnings = append(state.Warnings, fmt.Sprintf("could not verify molecule attachment for %s; its route is kept: %v", beadID, err))
+		return state
+	}
+	state.Idempotent = attached
+	return state
 }
 
 func selectedStoreContainer(opts SlingOpts, deps SlingDeps) (beads.Bead, bool) {
@@ -2357,8 +2451,8 @@ func reassignmentRelease(b beads.Bead, actor string) beads.UpdateOpts {
 	}
 	update.Metadata[beadmeta.WorkOutcomeMetadataKey] = ""
 	update.Metadata[beadmeta.WorkCommitMetadataKey] = ""
-	// Only the run-record keys this read saw are cleared, and the values it saw go
-	// in the log line.
+	// The other run-record keys are cleared only where this read saw them. Every
+	// value it saw goes in the log line.
 	var cleared strings.Builder
 	for _, key := range RunRecordMetadataKeys {
 		if old := b.Metadata[key]; old != "" {
@@ -2440,4 +2534,7 @@ var RunRecordMetadataKeys = []string{
 	beadmeta.ClaimedAtMetadataKey,
 	beadmeta.OutcomeMetadataKey,
 	beadmeta.FailureClassMetadataKey,
+	beadmeta.FailureReasonMetadataKey,
+	beadmeta.WorkOutcomeMetadataKey,
+	beadmeta.WorkCommitMetadataKey,
 }
