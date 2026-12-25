@@ -2172,6 +2172,19 @@ func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath str
 	return nil
 }
 
+func providerLastRecoverPath(layout managedDoltRuntimeLayout) string {
+	return filepath.Join(layout.PackStateDir, "last-recover")
+}
+
+// releaseProviderRecover gives the reservation back after a recovery that
+// judged nothing. Otherwise one client that cannot connect would keep every
+// other client from recovering the store. The caller holds the lifecycle lock.
+func releaseProviderRecover(layout managedDoltRuntimeLayout) {
+	if err := os.Remove(providerLastRecoverPath(layout)); err != nil && !os.IsNotExist(err) {
+		log.Printf("releasing managed dolt recovery reservation: %v", err)
+	}
+}
+
 // reserveProviderRecover serializes the timestamp check and replacement across
 // health processes. Release the lock before the provider takes it for recovery.
 func reserveProviderRecover(cityPath string) bool {
@@ -2190,7 +2203,7 @@ func reserveProviderRecover(cityPath string) bool {
 		return false
 	}
 
-	path := filepath.Join(layout.PackStateDir, "last-recover")
+	path := providerLastRecoverPath(layout)
 	now := providerRecoverNow().UTC()
 	allow := true
 	if data, err := os.ReadFile(path); err == nil {
