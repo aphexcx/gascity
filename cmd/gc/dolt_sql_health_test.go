@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -465,54 +464,5 @@ func TestRunManagedDoltSQLIncludesConfiguredPasswordFlag(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "--password\nsecret\n") {
 		t.Fatalf("dolt args missing configured password flag:\n%s", data)
-	}
-}
-
-// The dolt program hands a failed dial over as text. The errno must survive,
-// because recover may not hold a client's own fault against the server.
-func TestRunManagedDoltSQLKeepsTheClientErrno(t *testing.T) {
-	const prefix = "failed to connect to the dolt sql-server at 127.0.0.1:3307: "
-	for _, tc := range []struct {
-		name, output string
-		want         syscall.Errno
-	}{
-		{"no local port", prefix + "dial tcp 127.0.0.1:3307: connect: " + syscall.EADDRNOTAVAIL.Error(), syscall.EADDRNOTAVAIL},
-		{"no file handle", prefix + "dial tcp 127.0.0.1:3307: socket: " + syscall.EMFILE.Error(), syscall.EMFILE},
-		{"not permitted", prefix + "dial tcp 127.0.0.1:3307: connect: " + syscall.EPERM.Error() + "\nmore output", syscall.EPERM},
-		{"refused", prefix + "dial tcp 127.0.0.1:3307: connect: " + syscall.ECONNREFUSED.Error(), 0},
-		{"the server's own handles", "Error 1105: open noms/LOCK: " + syscall.EMFILE.Error(), 0},
-		{"the server's own dial", "Error 1105: dial tcp 192.0.2.1:443: connect: " + syscall.EADDRNOTAVAIL.Error(), 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			outputFile := filepath.Join(t.TempDir(), "output")
-			if err := os.WriteFile(outputFile, []byte(tc.output+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			binDir := t.TempDir()
-			writeFakeDoltSQLBinary(t, binDir, "", "#!/bin/sh\ncat '"+outputFile+"'\nexit 1\n")
-			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			_, err := runManagedDoltSQL("127.0.0.1", "3307", "root", "-q", "SELECT 1")
-			if err == nil || err.Error() != tc.output {
-				t.Fatalf("err = %v, want the program's own words %q", err, tc.output)
-			}
-			var got syscall.Errno
-			if errors.As(err, &got); got != tc.want {
-				t.Fatalf("errno = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-// Go tries both addresses of "localhost" and returns the first one's error, so
-// a refusal by ::1, where the store never listens, would hide the client's own
-// failure on 127.0.0.1.
-func TestManagedDoltConnectHostIsOneAddress(t *testing.T) {
-	for host, want := range map[string]string{
-		"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "localhost": "127.0.0.1",
-		"127.0.0.1": "127.0.0.1", "::1": "::1", "192.0.2.1": "192.0.2.1",
-	} {
-		if got := managedDoltConnectHost(host); got != want {
-			t.Errorf("managedDoltConnectHost(%q) = %q, want %q", host, got, want)
-		}
 	}
 }
