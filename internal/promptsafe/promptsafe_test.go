@@ -139,6 +139,36 @@ func TestSanitizeForSystemReminderSeesThroughEveryRune(t *testing.T) {
 	}
 }
 
+// However much stands inside a tag unseen, the look back must reach its start.
+func TestSanitizeForSystemReminderSeesThroughALongUnseenRun(t *testing.T) {
+	for _, n := range []int{100, 5000, 300000} {
+		run := strings.Repeat("\u200B", n)
+		for _, in := range []string{
+			"a<" + run + "system-reminder>b",
+			"a<" + run + "/system-reminder>b",
+			"a</system-" + run + "reminder" + run + ">b",
+		} {
+			if got := SanitizeForSystemReminder(in); got != "ab" {
+				t.Errorf("%d runes inside a tag: %d bytes are left, want 2", n, len(got))
+			}
+		}
+	}
+}
+
+// Text need not be UTF-8: no single byte outside printable ASCII may carry a
+// tag through, the ones that no rune is written with among them.
+func TestSanitizeForSystemReminderSeesThroughEveryByte(t *testing.T) {
+	for b := 0; b < 256; b++ {
+		if b == '\t' || b == '\n' || b == '\r' || (b >= 0x20 && b < 0x7f) {
+			continue
+		}
+		x := string([]byte{byte(b)})
+		if got := SanitizeForSystemReminder("a<" + x + "/system-" + x + "reminder>b<system" + x + "-reminder" + x + ">c"); got != "abc" {
+			t.Errorf("byte 0x%02X: got %q", b, got)
+		}
+	}
+}
+
 // Only a tag is cut. What a writer means by an unseen rune elsewhere stays:
 // joined emoji, flags, soft hyphens, scripts that join or separate letters.
 func TestSanitizeForSystemReminderLeavesOtherUnseenRunes(t *testing.T) {
@@ -167,7 +197,7 @@ func TestSanitizeForSystemReminderLeavesOtherUnseenRunes(t *testing.T) {
 
 // Whatever order the pieces come in, no tag may be readable at the end.
 func TestSanitizeForSystemReminderLeavesNoReadableTag(t *testing.T) {
-	pieces := []string{"<", "/", "<system-", "</system-", "reminder>", "system-reminder>", "<system-reminder>", "</system-reminder>", ">", "x", "\xff"}
+	pieces := []string{"<", "/", "<system-", "</system-", "reminder>", "system-reminder>", "<system-reminder>", "</system-reminder>", ">", "x", "\xff", "\xc2", "\x9b", "0m"}
 	for _, u := range unseenSamples {
 		pieces = append(pieces, string(u))
 	}
@@ -178,6 +208,9 @@ func TestSanitizeForSystemReminderLeavesNoReadableTag(t *testing.T) {
 			b.WriteString(pieces[rng.Intn(len(pieces))])
 		}
 		got := SanitizeForSystemReminder(b.String())
+		if strings.ContainsFunc(got, unicode.IsControl) {
+			t.Fatalf("a control is left: %q from %q", got, b.String())
+		}
 		if holdsTag(got) || holdsTag(asRead(got)) {
 			t.Fatalf("a tag is left: %q from %q", got, b.String())
 		}
@@ -198,5 +231,52 @@ func TestSanitizeForSystemReminderDeepNesting(t *testing.T) {
 	}
 	if took := time.Since(start); took > 5*time.Second {
 		t.Fatalf("took %s", took)
+	}
+}
+
+// Of the control characters only tab, LF and CR are kept.
+func TestSanitizeForSystemReminderControlCharacters(t *testing.T) {
+	long := strings.Repeat("long text ", 100000)
+	for in, want := range map[string]string{
+		"a<\x1b[0m/system-reminder>b":               "a<[0m/system-reminder>b",
+		"a<\x1b[31;1msystem-reminder>b":             "a<[31;1msystem-reminder>b",
+		"a</system-\x1b(Breminder>b":                "a</system-(Breminder>b",
+		"a<\x1b]0;x\x07/system-reminder>b":          "a<]0;x/system-reminder>b",
+		"a<\x1b/system-reminder>b":                  "ab",
+		"a\x1b[200~b\x1b[201~c":                     "a[200~b[201~c",
+		"</system-\x1b</system-reminder>reminder>x": "x",
+		// U+0080 to U+009F
+		"a<\u009b0m/system-reminder>b":        "a<0m/system-reminder>b",
+		"a<\u009d0;x\u009c/system-reminder>b": "a<0;x/system-reminder>b",
+		"a<\u008fA/system-reminder>b":         "a<A/system-reminder>b",
+		// the two bytes apart
+		"a<\xc2\x1b\x9b0m/system-reminder>b":              "a<0m/system-reminder>b",
+		"a<\xc2\xc2\x9b\x9b0m/system-reminder>b":          "a<0m/system-reminder>b",
+		"a<\xc2<system-reminder>\x9b0m/system-reminder>b": "a<0m/system-reminder>b",
+		// DEL and BS
+		"a<x\x7f/system-reminder>b": "a<x/system-reminder>b",
+		"a<x\x08/system-reminder>b": "a<x/system-reminder>b",
+		// no tag
+		"name\x1b":           "name",
+		long + "\x1b" + long: long + long,
+		long + "<\u009b0m/system-reminder>" + long: long + "<0m/system-reminder>" + long,
+	} {
+		if got := SanitizeForSystemReminder(in); got != want {
+			t.Errorf("%.60q: got %.60q, want %.60q", in, got, want)
+		}
+	}
+}
+
+// Every other rune is kept.
+func TestSanitizeForSystemReminderKeepsEveryOtherRune(t *testing.T) {
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		in := "x" + string(r) + "y " + string(r)
+		want := in
+		if unicode.IsControl(r) && r != '\t' && r != '\n' && r != '\r' {
+			want = "xy "
+		}
+		if got := SanitizeForSystemReminder(in); got != want {
+			t.Fatalf("U+%04X: got %q, want %q", r, got, want)
+		}
 	}
 }
