@@ -67,6 +67,8 @@ PATH_ROWS = (
     (r"^examples/bd/dolt/.*backup[^/]*$", CLEARS),
     # The scripts of the store's own pack: a forced push of a database, a flatten, an init over a store that is there.
     (r"^examples/bd/.*\.(?:sh|py)$", CLEARS),
+    # The files whose whole job is the store of the metrics.
+    (r"^internal/productmetrics/storage[^/]*\.go$", REMOVES),
 )
 
 _VERB = (
@@ -76,7 +78,10 @@ _VERB = (
 # An added line that meets one of these is refused, and so is a change beside such a line.
 LINE_ROWS = (
     # Calls: os.RemoveAll(x), store.Delete(id), wispPurge(ctx). The slices and maps helpers work in memory.
-    (rf"(?<!slices\.)(?<!maps\.)\b\w*{_VERB}(?:[A-Z_]\w*)?\(|\bos\.(?:Remove(?:All)?|remove|unlink|rmdir)\b", REMOVES),
+    (rf"(?<!slices\.)(?<!maps\.)\b\w*{_VERB}(?:[A-Z_]\w*)?\(|\bos\.(?:remove|unlink|rmdir)\b", REMOVES),
+    # Go's own calls by package and verb, also when given as a value: os.RemoveAll, unix.Unlinkat, os.Rename.
+    (r"\b(?:os|unix|syscall|windows)\.(?:Remove|Unlink)", REMOVES),
+    (r"\b(?:os|unix|syscall|windows)\.Rename", CLEARS),
     (r"\b(?:rmtree|rmdir|rm(?:Sync)?)\(|\bRemove[A-Z]\w*:|\.Remove[A-Z]\w*\s*=(?!=)", REMOVES),
     # Commands, typed in a shell or given word by word: git worktree remove, "reset", "--hard", /bin/rm, and Make's @rm.
     (r"(?:^|[\s;&|(`'\"/@])(?:rm|rmdir|unlink|shred)\s+[-\"'$/~*{\w.]|\s--?delete\b", REMOVES),
