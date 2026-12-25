@@ -555,8 +555,11 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 		stderr.Reset()
 		var jsonOut bytes.Buffer
 		code = doSlingBatchWithJSON(testOpts(a, "t-202"), deps, store, true, stdout, &jsonOut, stderr)
-		if code != 0 {
-			t.Fatalf("switch-off json doSlingBatchWithJSON exit = %d, want 0; stderr=%q", code, stderr.String())
+		if code != slingExitNotClaimable {
+			t.Fatalf("switch-off json doSlingBatchWithJSON exit = %d, want %d; stderr=%q", code, slingExitNotClaimable, stderr.String())
+		}
+		if !strings.Contains(jsonOut.String(), `NOT CLAIMABLE: t-202 is assigned to \"mayor\"`) {
+			t.Fatalf("switch-off json output does not name the assignee: %s", jsonOut.String())
 		}
 		if strings.Contains(jsonOut.String(), `"claim"`) {
 			t.Fatalf("switch-off json output gained claim field: %s", jsonOut.String())

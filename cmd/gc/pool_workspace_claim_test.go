@@ -847,7 +847,7 @@ func TestHookWorkspaceFederatedDrain(t *testing.T) {
 		{name: "later empty", reason: "workspace_bound", action: "drain"},
 		{name: "later lost race", later: "work-1", reason: "workspace_bound", action: "drain"},
 		{name: "later bound work", later: "work-1", reason: "claimed", action: "work"},
-		{name: "later write failure", later: "work-1", reason: "claims_errored", action: "drain", claimError: true},
+		{name: "later write failure", later: "work-1", claimError: true},
 		{name: "root error then bound work", later: "work-1", reason: "claimed", action: "work", rootError: true},
 		{name: "root error then empty", rootError: true},
 		{name: "root error then lost race", later: "work-1", rootError: true},

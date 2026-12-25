@@ -141,6 +141,7 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		Store:      store,
 		GraphStore: s.relocatedGraphStore(),
 		Events:     s.state.EventProvider(),
+		Actor:      "api",
 		StoreRef:   storeRef,
 		SessionLookup: func(identifier string) (session.Info, error) {
 			return session.NewStore(s.state.SessionsBeadStore()).ResolveAddress(identifier, false)

@@ -1,0 +1,290 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/agentutil"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/sling"
+)
+
+// laneSeat is one session a target can run: the names its failed creates are
+// recorded under, and the open session records it has now.
+type laneSeat struct {
+	identity string
+	names    []laneEpisodeName
+	sessions []session.Info
+}
+
+// laneEpisodeName is a startup-health episode name. serves is false for a name that
+// belongs to the lane but does not start for work routed to it: an on-demand named
+// session is created for work assigned to it, and routed work goes to a pool slot.
+type laneEpisodeName struct {
+	name   string
+	serves bool
+}
+
+// laneStartRun is a run of failed starts with no good start after it.
+type laneStartRun struct {
+	identity string
+	count    int
+	last     time.Time
+	until    time.Time // the reconciler holds the session until then
+	serves   bool
+}
+
+func (r laneStartRun) held(now time.Time) bool { return now.Before(r.until) }
+
+func (r laneStartRun) describe(now time.Time) string {
+	line := fmt.Sprintf("%d failed starts in a row, the last at %s", r.count, formatStartupHealthDetailTime(r.last.UTC()))
+	if r.held(now) {
+		line += ", held until " + formatStartupHealthDetailTime(r.until.UTC())
+	}
+	return line
+}
+
+// blocks reports whether the run keeps the seat from any routed ticket. A ticket
+// can fail every start it causes and is parked after perTicket of them, so a short
+// run may be the ticket's fault and not the lane's. The lane is out while the
+// reconciler holds it, and after two tickets' worth of failures. perTicket 0 never
+// parks, so only the hold counts.
+func (r laneStartRun) blocks(perTicket int, now time.Time) bool {
+	return r.serves && (r.held(now) || (perTicket > 0 && r.count >= 2*perTicket))
+}
+
+// runs returns the seat's runs at or past the quarantine threshold, the ones gc
+// doctor reports, each judged on its own: an old run that a later start ended must
+// not hide a new one under another name.
+func (s laneSeat) runs(template *config.Agent, episodes map[string]session.StartupHealthEpisode, now time.Time) []laneStartRun {
+	var runs []laneStartRun
+	for _, name := range s.names {
+		ep := episodes[name.name]
+		run := laneStartRun{identity: s.identity, count: ep.ConsecutiveCount, last: ep.LastFailureAt, until: ep.QuarantinedUntil, serves: name.serves}
+		if run.count >= defaultMaxWakeAttempts && (run.held(now) || !s.startedAfter(template, run.last)) {
+			runs = append(runs, run)
+		}
+	}
+	for _, info := range s.sessions {
+		// A session that exists and will not wake counts on its own record, which
+		// the reconciler resets when the hold ends.
+		until, ok := parseRFC3339Metadata(info.QuarantinedUntil)
+		if ok && info.WakeAttempts >= defaultMaxWakeAttempts && now.Before(until) {
+			runs = append(runs, laneStartRun{identity: s.identity, count: info.WakeAttempts, last: until.Add(-defaultQuarantineDuration), until: until, serves: true})
+		}
+	}
+	return runs
+}
+
+// startedAfter reports whether one of the seat's own sessions started after t. A
+// good start clears only the episode of its own name, so this is what ends a run
+// left under the lane's other name. A session an operator opened by hand prepares
+// no ticket's workspace and proves nothing.
+func (s laneSeat) startedAfter(template *config.Agent, t time.Time) bool {
+	for _, info := range s.sessions {
+		if isManualSessionInfoForAgent(info, template) {
+			continue
+		}
+		for _, started := range []string{info.CreationCompleteAt, info.AwakeStartedAt} {
+			if at, ok := parseRFC3339Metadata(started); ok && at.After(t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// laneSeats returns the seats that serve work routed to template: its pool slots,
+// or its always-on named sessions where those take the place of pool demand. A
+// template with no session cap always has another slot to start, so it has no seats
+// to judge.
+func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agent, sessions []session.Info) ([]laneSeat, error) {
+	qualified := template.QualifiedName()
+	var own []session.Info
+	for _, info := range sessions {
+		if !info.Closed && normalizedSessionTemplateInfo(info, cfg) == qualified {
+			own = append(own, info)
+		}
+	}
+	var always []laneSeat
+	var onDemand []laneEpisodeName
+	for i := range cfg.NamedSessions {
+		named := &cfg.NamedSessions[i]
+		if named.TemplateQualifiedName() != qualified {
+			continue
+		}
+		identity := named.QualifiedName()
+		name := config.NamedSessionRuntimeName(cityName, cfg.Workspace, identity)
+		if named.ModeOrDefault() != "always" {
+			onDemand = append(onDemand, laneEpisodeName{name: name})
+			continue
+		}
+		seat := laneSeat{identity: identity, names: []laneEpisodeName{{name: name, serves: true}}}
+		for _, info := range own {
+			if namedSessionIdentityInfo(info) == identity {
+				seat.sessions = append(seat.sessions, info)
+			}
+		}
+		always = append(always, seat)
+	}
+	// An always-on named session replaces the default pool demand; a scale check or
+	// a minimum of the template's own still starts pool slots beside it.
+	if len(always) > 0 && strings.TrimSpace(template.ScaleCheck) == "" && template.EffectiveMinActiveSessions() == 0 {
+		return always, nil
+	}
+
+	limit := template.ResolvedMaxActiveSessions(cfg)
+	if limit == nil || *limit < 1 {
+		return nil, nil
+	}
+	params := &agentBuildParams{city: cfg, cityName: cityName, cityPath: cityPath, rigs: cfg.Rigs}
+	alias, err := params.resolveTmuxAliasForAgent(&template)
+	if err != nil {
+		return nil, err
+	}
+	seats := make([]laneSeat, 0, *limit)
+	for slot := 1; slot <= *limit; slot++ {
+		_, identity, poolSlot := poolDesiredRequestIdentity(&template, slot)
+		seat := laneSeat{identity: identity, names: []laneEpisodeName{{name: poolStartupHealthEpisodeKey(identity, qualified), serves: true}}}
+		if alias != "" {
+			identifiers, err := derivePoolSessionIdentifiers(cfg, qualified, poolSessionCreateIdentity{
+				AgentName: identity, Slot: poolSlot, TransientSlot: usesTransientPoolSlotIdentity(&template),
+			}, alias)
+			if err != nil {
+				return nil, err
+			}
+			seat.names = append(seat.names, laneEpisodeName{name: identifiers.sessionName, serves: true})
+		}
+		if *limit == 1 {
+			seat.names = append(seat.names, onDemand...)
+			seat.sessions = own
+		} else {
+			for _, info := range own {
+				if strings.TrimSpace(info.AgentName) == identity {
+					seat.sessions = append(seat.sessions, info)
+				}
+			}
+		}
+		seats = append(seats, seat)
+	}
+	return seats, nil
+}
+
+// slingRouteTemplate is the configured agent whose sessions serve a route to
+// target. A route to one slot of a pool is written to the pool, so any slot can
+// take it.
+func slingRouteTemplate(cfg *config.City, target config.Agent) config.Agent {
+	route := agentutil.NormalizePoolRouteTarget(cfg, agentutil.RoutedToIdentity(&target))
+	if route != target.QualifiedName() {
+		if template, ok := findAgentByQualified(cfg, route); ok {
+			return template
+		}
+	}
+	return target
+}
+
+// slingStartRecordsTimeout bounds the start-record read. The route is already
+// written, so an unavailable store must not hold the command open.
+var slingStartRecordsTimeout = 10 * time.Second
+
+// readSlingStartRecords reads the start records from the city's session store,
+// where the reconciler writes them even for work that lives in a rig's store.
+func readSlingStartRecords(deps slingDeps) (sling.StartRecords, error) {
+	store := deps.Store
+	if strings.HasPrefix(deps.StoreRef, "rig:") {
+		cityStore, err := slingOpenCityStore(deps.CityPath)
+		if err != nil {
+			return sling.StartRecords{}, fmt.Errorf("opening city session store: %w", err)
+		}
+		defer closeBeadStoreHandle(cityStore) //nolint:errcheck // read-only handle
+		store = cityStore
+	}
+	front := cliSessionFrontDoor(store, deps.Cfg, deps.CityPath)
+	episodes, err := front.ListStartupHealthEpisodes()
+	if err != nil {
+		return sling.StartRecords{}, err
+	}
+	sessions, err := front.ListLabeledSessionInfosUnfiltered()
+	if err != nil {
+		return sling.StartRecords{}, fmt.Errorf("listing sessions: %w", err)
+	}
+	return sling.StartRecords{Episodes: episodes, Sessions: sessions}, nil
+}
+
+// startRecordsWithin is read bounded by limit. Store.List has no cancellation
+// contract, so a read that outlives the limit is abandoned, not interrupted.
+func startRecordsWithin(limit time.Duration, read func() (sling.StartRecords, error)) (sling.StartRecords, error) {
+	type answer struct {
+		records sling.StartRecords
+		err     error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		records, err := read()
+		done <- answer{records, err}
+	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case a := <-done:
+		return a.records, a.err
+	case <-timer.C:
+		return sling.StartRecords{}, fmt.Errorf("no answer within %s", limit)
+	}
+}
+
+// slingLaneCannotStartLine returns the NOT CLAIMABLE line for a ticket routed to a
+// lane none of whose sessions can start. Failures that leave the ticket a chance,
+// on one slot of several or within what a single ticket can cause, are a warning on
+// stderr. The recorded error text is never printed: provider errors can carry
+// credentials (see startupHealthEpisodesCheck.Run).
+func slingLaneCannotStartLine(target config.Agent, deps slingDeps, beadID string, stderr io.Writer) (string, bool) {
+	if deps.StartRecords == nil || deps.Cfg == nil {
+		return "", false
+	}
+	template := slingRouteTemplate(deps.Cfg, target)
+	records, err := startRecordsWithin(slingStartRecordsTimeout, deps.StartRecords)
+	var seats []laneSeat
+	if err == nil {
+		seats, err = laneSeats(deps.Cfg, deps.CityName, deps.CityPath, template, records.Sessions)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "gc sling: routed %s but could not read whether %s can start: %v\n", beadID, template.QualifiedName(), err) //nolint:errcheck // best-effort stderr
+		return "", false
+	}
+	episodes := make(map[string]session.StartupHealthEpisode, len(records.Episodes))
+	for _, ep := range records.Episodes {
+		if ep.SessionName != "" {
+			episodes[ep.SessionName] = ep
+		}
+	}
+	now := time.Now()
+	perTicket := template.EffectiveMaxStartFailures()
+	var runs []laneStartRun
+	var blocking *laneStartRun
+	blocked := 0
+	for _, seat := range seats {
+		seatRuns := seat.runs(&template, episodes, now)
+		runs = append(runs, seatRuns...)
+		for i := range seatRuns {
+			if seatRuns[i].blocks(perTicket, now) {
+				blocked++
+				if blocking == nil {
+					blocking = &seatRuns[i]
+				}
+				break
+			}
+		}
+	}
+	if blocking != nil && blocked == len(seats) {
+		return fmt.Sprintf("NOT CLAIMABLE: lane %s cannot start: %s; repair the lane, or sling %s to another one",
+			template.QualifiedName(), blocking.describe(now), beadID), true
+	}
+	for _, run := range runs {
+		fmt.Fprintf(stderr, "warning: %s has %s; %s waits if its next start fails too\n", run.identity, run.describe(now), beadID) //nolint:errcheck // best-effort stderr
+	}
+	return "", false
+}

@@ -110,8 +110,11 @@ unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
 
-A routed bead no worker can claim (blocked by another bead, or open with a
-shipped gc.work_outcome) prints NOT CLAIMABLE with the cause and exits 4.
+A routed bead no worker will claim (blocked by another bead, open with a
+shipped gc.work_outcome, assigned to somebody the target does not serve, or
+routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
+cause and exits 4. --reassign releases the bead before routing it: it clears
+the assignee, a park, and the record an ended run left on it.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
@@ -558,6 +561,7 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 		Store:              store,
 		GraphStore:         resolveGraphStore(cliStorageRoutes(cityPath), store, cfg, cityPath, eventRecorder),
 		Events:             eventRecorder,
+		Actor:              slingDispatchActor(),
 		ExecutionWorkStore: executionEmitStore(store, cityPath),
 		StoreRef:           storeRef,
 		SourceWorkflowStores: func() ([]sling.SourceWorkflowStore, error) {
@@ -591,6 +595,8 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 			}}))
 		},
 	}
+
+	deps.StartRecords = func() (sling.StartRecords, error) { return readSlingStartRecords(deps) }
 
 	code := doSlingBatchWithJSON(opts, deps, store, jsonOutput, humanStdout, stdout, stderr)
 	if (code == 0 || code == slingExitNotClaimable) && !opts.DryRun {
@@ -1906,7 +1912,12 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 			check := sling.CheckBeadStateWithOptions(querier, opts.BeadOrFormula, a, deps, sling.BeadCheckOptions{
 				NoConvoy: opts.NoConvoy,
 			})
-			if check.Idempotent {
+			if check.Idempotent && sling.ReassignsPlainRoute(opts) {
+				w("Reassign:")
+				w("  Bead " + opts.BeadOrFormula + " is already routed to " + a.QualifiedName() + ".")
+				w("  --reassign would release it, clear the ended run's record and route it again.")
+				w("")
+			} else if check.Idempotent {
 				w("Idempotency:")
 				w("  Bead " + opts.BeadOrFormula + " is already routed to " + a.QualifiedName() + ".")
 				w("  Without --force, sling would skip routing (exit 0).")
@@ -2081,7 +2092,7 @@ func dryRunBatch(opts slingOpts, deps slingDeps, stdout, _ io.Writer,
 			check := sling.CheckBeadStateWithOptions(querier, c.ID, a, deps, sling.BeadCheckOptions{
 				NoConvoy: opts.NoConvoy,
 			})
-			if check.Idempotent {
+			if check.Idempotent && !sling.ReassignsPlainRoute(opts) {
 				w("    " + clabel + " (open) → already routed (skip)")
 			} else {
 				suffix := " → would route"

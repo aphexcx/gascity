@@ -709,6 +709,18 @@ func assigneeIsOwnPoolSession(assignee, target string, getters ...BeadQuerier) b
 	return session.IsOpenSessionOfTemplate(sb, target)
 }
 
+// AssigneeServedByTarget reports whether target a's own sessions pick up b as it
+// is assigned: b is unassigned, or its assignee is the target, one of its open
+// sessions, or a configured named session backed by it, which picks up its
+// assigned work even before its first session exists.
+func AssigneeServedByTarget(b beads.Bead, a config.Agent, deps SlingDeps) (bool, error) {
+	named := config.FindNamedSession(deps.Cfg, strings.TrimSpace(b.Assignee))
+	if named != nil && named.TemplateQualifiedName() == a.QualifiedName() {
+		return true, nil
+	}
+	return beadAssignedToTarget(b, a, deps)
+}
+
 // beadAssignedToTarget recognizes configured identities and current session
 // identifiers. Route intent alone cannot prove a foreign session's ownership.
 func beadAssignedToTarget(b beads.Bead, a config.Agent, deps SlingDeps) (bool, error) {

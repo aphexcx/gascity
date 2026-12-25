@@ -75,7 +75,7 @@ func TestHookClaimIdentityPatchClaimedAtWriteOnce(t *testing.T) {
 
 	second := hookClaimIdentityPatch(bead, opts, ops, "/tmp/work")
 	if _, ok := second[beadmeta.ClaimedAtMetadataKey]; ok {
-		t.Fatalf("second call patch = %v, want gc.claimed_at ABSENT (write-once; no re-stamp once set)", second)
+		t.Fatalf("second call patch = %v, want gc.claimed_at ABSENT (stamped only when absent)", second)
 	}
 }
 
@@ -129,7 +129,7 @@ func TestHookClaimIdentityPatchClaimedAtWithoutSessionOrWorktree(t *testing.T) {
 
 // TestHookClaimIdentityPatchClaimedAtDoesNotDisturbExistingKeys guards the
 // three pre-existing compare-and-skip keys against interference from the new
-// write-once key: a bead needing a branch update and carrying a stale session
+// stamp-when-absent key: a bead needing a branch update and carrying a stale session
 // name, but already carrying gc.claimed_at, must patch exactly the stale keys
 // and nothing else.
 func TestHookClaimIdentityPatchClaimedAtDoesNotDisturbExistingKeys(t *testing.T) {
