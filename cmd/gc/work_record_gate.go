@@ -273,11 +273,7 @@ func runWorkRecordCloseGate(bdArgs []string, scopeRoot, cityPath string, cfg *co
 			return cfg.Rigs
 		},
 	}
-	block := evaluateWorkRecordCloseGate(bdArgs, store, preFetched, dirs, workRecordEnforceEnabled(), stderr)
-	if runUnseenCommentCloseGate(bdArgs, scopeRoot, cityPath, cfg, store, preFetched, stderr) {
-		block = true
-	}
-	return block
+	return evaluateWorkRecordCloseGate(bdArgs, store, preFetched, dirs, workRecordEnforceEnabled(), stderr)
 }
 
 // evaluateWorkRecordCloseGate is the store-driven core of the close gate, split

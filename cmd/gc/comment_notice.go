@@ -2,18 +2,19 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/bdflags"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -22,394 +23,534 @@ import (
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
-// bdCommentID accepts either a JSON string (UUID) or a JSON number from
-// `bd comments <id> --json`.
-type bdCommentID string
-
-func (id *bdCommentID) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		*id = ""
-		return nil
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return err
-		}
-		*id = bdCommentID(s)
-		return nil
-	}
-	var num json.Number
-	if err := json.Unmarshal(trimmed, &num); err != nil {
-		return err
-	}
-	*id = bdCommentID(num.String())
-	return nil
-}
-
-// bdCommentRecord decodes one entry from `bd comments <id> --json`.
-type bdCommentRecord struct {
-	ID        bdCommentID `json:"id"`
-	IssueID   string      `json:"issue_id"`
-	Author    string      `json:"author"`
-	Text      string      `json:"text"`
-	CreatedAt string      `json:"created_at"`
-}
-
-const commentReadTimeout = 10 * time.Second
-
-var commentNoticeNudgeFactory = newMailNudgeFunc
-
 func commentNoticeConfirmEnabled(cfg *config.City) bool {
 	return cfg != nil && cfg.Dispatch.ConfirmEnabled()
 }
 
-// maybeNotifyBdCommentAdded runs after `gc bd comments add ...` exits 0 when
-// [dispatch] confirm = "on". For a comment made by a session other than the
-// ticket's live holder (judged by GC_SESSION_ID, never BEADS_ACTOR), it sends
-// one notify mail to the holder and records one bead.commented event. Safe to
-// run twice for the same saved comment.
-func maybeNotifyBdCommentAdded(
-	code int,
-	bdPath string,
-	bdArgs []string,
-	cfg *config.City,
-	cityPath string,
-	target execStoreTarget,
-	env []string,
-	guardStore beads.Store,
-	stderr io.Writer,
-) {
-	if code != 0 || !commentNoticeConfirmEnabled(cfg) {
-		return
-	}
-	beadID, argText, explicitAuthor, ok := parseBdCommentAddArgs(bdArgs)
-	if !ok || beadID == "" {
-		return
-	}
-	workStore := guardStore
-	if workStore == nil {
-		opened, err := openStoreAtForCityWithConfig(target.ScopeRoot, cityPath, cfg)
-		if err != nil {
-			return
-		}
-		workStore = opened
-		defer func() { _ = closeBeadStoreHandle(opened) }()
-	}
-	ticket, err := liveBeadRead(workStore, beadID)
-	if err != nil {
-		return
-	}
-	if !strings.EqualFold(strings.TrimSpace(ticket.Status), "in_progress") {
-		return
-	}
-	cityStore := workStore
-	if !sameCleanPath(target.ScopeRoot, cityPath) {
-		openedCity, err := openCityStoreAt(cityPath)
-		if err != nil {
-			return
-		}
-		cityStore = openedCity
-		defer func() { _ = closeBeadStoreHandle(openedCity) }()
-	}
-	sessStore := cliSessionStore(cityStore, cfg, cityPath)
-	holder, hasHolder := findLiveCommentHolder(sessStore, ticket)
-	if !hasHolder {
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), commentReadTimeout)
-	defer cancel()
-	comments, err := readBeadCommentsLive(ctx, bdPath, target.ScopeRoot, env, beadID)
-	if err != nil || len(comments) == 0 {
-		return
-	}
-
-	callerSessionID := commentCallerSessionID(env)
-	if callerSessionID != "" && callerSessionID == holder.ID {
-		// Holder's own comment (judged by GC_SESSION_ID, regardless of
-		// BEADS_ACTOR): send no notice, and if no earlier comment was unseen,
-		// advance gc.comments_shown so the holder's own comment does not trip
-		// its own close guard.
-		shown := parseNonNegativeInt(ticket.Metadata[beadmeta.CommentsShownMetadataKey])
-		if shown == len(comments)-1 {
-			_ = workStore.SetMetadata(beadID, beadmeta.CommentsShownMetadataKey, strconv.Itoa(len(comments)))
-		}
-		return
-	}
-
-	deliverCommentNotice(cityPath, cfg, workStore, cityStore, sessStore, ticket, holder, comments, callerSessionID, explicitAuthor, argText, env, stderr)
+// commentAdd follows one `gc bd comments add` (or `gc bd comment`) from before
+// bd runs until the ticket's holder has been told of it.
+type commentAdd struct {
+	ledger  *commentLedger
+	request bdCommentRequest
+	before  map[bdCommentID]bool // the comments bd had before the add, nil when unread
+	output  bytes.Buffer         // what bd printed, when the caller asked for JSON
 }
 
-func deliverCommentNotice(
-	cityPath string,
-	cfg *config.City,
-	workStore, cityStore, sessStore beads.Store,
-	ticket beads.Bead,
-	holder sessionpkg.Info,
-	comments []bdCommentRecord,
-	callerSessionID, explicitAuthor, argText string,
-	env []string,
-	_ io.Writer,
-) {
-	total := len(comments)
-	if total == 0 {
+// watchCommentAdd returns the follower of a bd invocation that adds a comment,
+// and nil, on which every method is a no-op, for any other. bd names the
+// comment it saved only in its JSON output. For its text output the comments
+// already there are read first, so the new one can be told from them and from
+// one another session adds at the same moment.
+func (l *commentLedger) watchCommentAdd(bdArgs []string) *commentAdd {
+	if l == nil {
+		return nil
+	}
+	request, ok := parseBdCommentRequest(bdArgs)
+	if !ok {
+		return nil
+	}
+	add := &commentAdd{ledger: l, request: request}
+	if request.json {
+		return add
+	}
+	if existing, err := l.comments(request.ticketID); err == nil {
+		add.before = map[bdCommentID]bool{}
+		for _, c := range existing {
+			add.before[c.ID] = true
+		}
+	}
+	return add
+}
+
+// savedOutput is where bd's stdout is copied for finish, nil for nowhere.
+func (a *commentAdd) savedOutput() io.Writer {
+	if a == nil || !a.request.json {
+		return nil
+	}
+	return &a.output
+}
+
+// finish runs after bd. The comment is saved by then, so nothing here changes
+// the command's exit code: what fails is said on stderr, beside what succeeded.
+func (a *commentAdd) finish(bdCode int, stderr io.Writer) {
+	if a == nil || bdCode != 0 {
 		return
 	}
-	notified := parseNonNegativeInt(ticket.Metadata[beadmeta.CommentsNotifiedMetadataKey])
-	if notified >= total {
-		return
+	if err := a.tellHolders(stderr); err != nil {
+		fmt.Fprintf(stderr, "gc bd: the comment on %s is saved, but the session that holds the ticket may not have been told: %s\n", a.request.ticketID, terminalSafe(err.Error())) //nolint:errcheck // best-effort stderr
 	}
+}
 
-	last := comments[total-1]
-	author := strings.TrimSpace(last.Author)
-	if author == "" {
-		author = strings.TrimSpace(explicitAuthor)
+func (a *commentAdd) tellHolders(stderr io.Writer) error {
+	saved, all, err := a.savedComments()
+	if err != nil {
+		return err
 	}
-	if author == "" {
-		author = strings.TrimSpace(hookClaimEnvValue(env, "BEADS_ACTOR"))
+	ticketID := firstNonEmpty(saved[0].IssueID, a.request.ticketID)
+	ticket, err := a.ledger.ticket(ticketID)
+	if err != nil {
+		ticket.setOwed = a.ledger.setOn(ticketID)
+	} else if !ticket.inProgress() {
+		return nil
 	}
-	if author == "" {
-		author = "human"
+	caller := commentCallerSessionID(a.ledger.cityPath)
+	keep := func(cause error) error {
+		for _, c := range saved {
+			cause = ticket.keepOwed(c.ID, caller, cause)
+		}
+		return cause
 	}
+	if err != nil {
+		return keep(err)
+	}
+	cityStore, front, release, err := openCommentSessions(a.ledger.cityPath, a.ledger.cfg)
+	if err != nil {
+		return keep(err)
+	}
+	defer release()
+	holders, err := liveTicketHolders(front, ticket.Bead)
+	if err != nil {
+		return keep(err)
+	}
+	if len(holders) == 0 {
+		return nil
+	}
+	if caller != "" && holderIndex(holders, caller) >= 0 {
+		if len(saved) > 1 {
+			return nil // another add landed beside this one: the close guard shows the holder both
+		}
+		if err := ticket.markShown(caller, saved); err != nil {
+			fmt.Fprintf(stderr, "gc bd: could not record that you wrote this comment, so your first close of %s will show it to you: %s\n", ticket.ID, terminalSafe(err.Error())) //nolint:errcheck // best-effort stderr
+		}
+		return nil
+	}
+	notices := commentNotices{ledger: a.ledger, cityStore: cityStore, front: front, ticket: ticket, holders: holders, all: all, stderr: stderr}
+	var failed error
+	for _, c := range saved {
+		if err := notices.send(c, caller); err != nil {
+			failed = errors.Join(failed, ticket.keepOwed(c.ID, caller, err))
+		}
+	}
+	return errors.Join(failed, notices.sendOwed(saved))
+}
 
-	body := last.Text
-	if body == "" {
-		body = argText
+// savedComments returns what this add saved, and every comment on the ticket.
+// It is one comment unless two adds by one author landed together and nothing
+// tells them apart; each is then treated as saved, and the mail's key keeps a
+// holder from being told of one twice.
+func (a *commentAdd) savedComments() (saved, all []bdComment, err error) {
+	if a.request.json {
+		c, err := decodeSavedComment(a.output.Bytes())
+		if err != nil {
+			return nil, nil, err
+		}
+		all, err = a.ledger.comments(firstNonEmpty(c.IssueID, a.request.ticketID))
+		if err != nil {
+			all = nil // the notice then goes without its "n of m"
+		}
+		return []bdComment{c}, all, nil
 	}
-	firstLine := commentFirstLine(body)
-	subject := fmt.Sprintf("COMMENT on %s (%d of %d)", ticket.ID, total, total)
-	if firstLine != "" {
-		subject = fmt.Sprintf("COMMENT on %s (%d of %d): %s", ticket.ID, total, total, firstLine)
+	all, err = a.ledger.comments(a.request.ticketID)
+	if err != nil {
+		return nil, nil, err
 	}
+	for _, c := range all {
+		if !a.before[c.ID] {
+			saved = append(saved, c)
+		}
+	}
+	saved = a.request.narrow(saved, a.ledger.env["BEADS_ACTOR"])
+	if a.before == nil && len(saved) > 1 {
+		saved = saved[len(saved)-1:]
+	}
+	if len(saved) == 0 {
+		return nil, nil, errors.New("bd does not list the comment it just saved")
+	}
+	return saved, all, nil
+}
 
-	holderAddr := sessionpkg.MailboxAddressFromInfo(holder)
-	if holderAddr == "" {
-		holderAddr = holder.ID
+func decodeSavedComment(out []byte) (bdComment, error) {
+	var printed struct {
+		bdComment
+		Data *bdComment `json:"data"` // bd's opt-in JSON envelope
 	}
+	start := bytes.IndexByte(out, '{')
+	if start < 0 {
+		return bdComment{}, errors.New("bd printed no JSON for the comment it saved")
+	}
+	if err := json.NewDecoder(bytes.NewReader(out[start:])).Decode(&printed); err != nil {
+		return bdComment{}, fmt.Errorf("reading the comment bd saved: %w", err)
+	}
+	c := printed.bdComment
+	if printed.Data != nil {
+		c = *printed.Data
+	}
+	if c.ID == "" {
+		return bdComment{}, errors.New("bd named no ID for the comment it saved")
+	}
+	return c, nil
+}
 
-	mailStore := cliMailStore(cityStore, cfg, cityPath).Store
+// bdCommentRequest is what a bd argv says about the comment it adds.
+type bdCommentRequest struct {
+	ticketID string
+	author   string
+	text     string
+	textRead bool // the text is not in the argv: bd reads it from a file or stdin
+	json     bool
+}
+
+// narrow keeps the comments that can be this request's, by the author and the
+// text it names. A field the argv does not settle narrows nothing.
+func (r bdCommentRequest) narrow(comments []bdComment, actor string) []bdComment {
+	if len(comments) < 2 {
+		return comments
+	}
+	author := strings.TrimSpace(firstNonEmpty(r.author, actor))
+	var out []bdComment
+	for _, c := range comments {
+		if author != "" && strings.TrimSpace(c.Author) != author {
+			continue
+		}
+		if !r.textRead && strings.TrimSpace(c.Text) != strings.TrimSpace(r.text) {
+			continue
+		}
+		out = append(out, c)
+	}
+	if len(out) == 0 {
+		return comments
+	}
+	return out
+}
+
+// parseBdCommentRequest reads an argv that adds a comment: `comments add ID
+// text...` or its short form `comment ID text...`. A file the argv names is
+// never opened: it may be a pipe bd is the one reader of.
+func parseBdCommentRequest(bdArgs []string) (bdCommentRequest, bool) {
+	verb, args, ok := bdVerbOf(bdArgs)
+	if !ok || (verb != "comment" && verb != "comments add") {
+		return bdCommentRequest{}, false
+	}
+	var request bdCommentRequest
+	actor, help := "", false
+	positional := walkBdArgs(args, bdValueFlagsOf(verb), func(name, value string) {
+		switch name {
+		case "--author", "-a":
+			request.author = value
+		case "--actor":
+			actor = value
+		case "--file", "-f":
+			request.textRead = true
+		case "--stdin":
+			request.textRead = request.textRead || flagIsOn(value)
+		case "--json":
+			request.json = flagIsOn(value)
+		case "--format":
+			request.json = strings.EqualFold(value, "json")
+		case "--help", "-h":
+			help = flagIsOn(value)
+		}
+	})
+	if help || len(positional) == 0 || strings.TrimSpace(positional[0]) == "" {
+		return bdCommentRequest{}, false
+	}
+	request.ticketID = strings.TrimSpace(positional[0])
+	request.text = strings.Join(positional[1:], " ")
+	request.author = firstNonEmpty(request.author, actor)
+	return request, true
+}
+
+// commentNotices tells the live holders of one ticket about comments on it.
+type commentNotices struct {
+	ledger    *commentLedger
+	cityStore beads.Store
+	front     *sessionpkg.Store
+	ticket    commentTicket
+	holders   []sessionpkg.Info
+	all       []bdComment // every comment on the ticket, for "n of m"
+	stderr    io.Writer
+}
+
+// send mails one comment to every holder, with notify. It is safe to repeat:
+// the mail's key names the comment, so a holder has one mail for it.
+func (n commentNotices) send(c bdComment, senderSession string) error {
+	var failed error
+	for _, holder := range n.holders {
+		if err := n.sendTo(holder, c, senderSession); err != nil {
+			failed = errors.Join(failed, fmt.Errorf("mailing %s: %w", holder.ID, err))
+		}
+	}
+	return failed
+}
+
+func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSession string) error {
+	cfg, cityPath := n.ledger.cfg, n.ledger.cityPath
+	mailStore := cliMailStore(n.cityStore, cfg, cityPath).Store
 	if mailStore == nil {
-		return
+		return errors.New("the city has no mail store")
 	}
-	mp := beadmail.New(mailStore)
+	sessStore := cliSessionStore(n.cityStore, cfg, cityPath)
 
-	commentKey := strings.TrimSpace(string(last.ID))
-	if commentKey == "" {
-		commentKey = strconv.Itoa(total)
+	// A reply goes to the session that ran the command, and that same session
+	// is the one a confirmation is tracked for. The comment's author is only a
+	// name, so it is shown and never resolved to an address.
+	from, byline := "human", ""
+	author := strings.Join(strings.Fields(terminalSafe(c.Author)), " ")
+	sender, err := n.front.Get(senderSession)
+	switch {
+	case senderSession != "" && err == nil:
+		from = sender.ID
+		if author != "" && !slices.Contains(sessionpkg.AssigneeIdentities(sender), author) {
+			byline = " by " + author
+		}
+	case senderSession != "" && !errors.Is(err, beads.ErrNotFound) && !errors.Is(err, sessionpkg.ErrSessionNotFound):
+		return fmt.Errorf("reading the sender's session: %w", err)
+	default:
+		senderSession = ""
+		if author != "" && author != from {
+			byline = " by " + author
+		}
 	}
-	dedupKey := fmt.Sprintf("comment:%s:%s", ticket.ID, commentKey)
+	subject := "COMMENT on " + n.ticket.ID
+	if i := slices.IndexFunc(n.all, func(o bdComment) bool { return o.ID == c.ID }); i >= 0 {
+		subject += fmt.Sprintf(" (%d of %d)", i+1, len(n.all))
+	}
+	subject += byline
+	if line := commentFirstLine(terminalSafe(c.Text)); line != "" {
+		subject += ": " + line
+	}
 
-	msg, suppressed, err := mp.SendDeduped(author, holderAddr, subject, body, dedupKey)
+	to := firstNonEmpty(sessionpkg.MailboxAddressFromInfo(holder), holder.ID)
+	key := fmt.Sprintf("comment:%s:%s", n.ticket.ID, c.ID)
+	msg, existed, err := beadmail.NewWithStores(mailStore, sessStore).SendDedupedIncludingArchived(from, to, subject, c.Text, key)
 	if err != nil {
-		return
+		return err
 	}
-
-	now := time.Now().UTC()
-	if !suppressed {
-		meta := map[string]string{
-			mailNotifyMetadataKey:        "true",
-			mailSentAtMetadataKey:        now.Format(time.RFC3339),
-			mailReaderSessionMetadataKey: holder.ID,
-			mailReaderTicketMetadataKey:  ticket.ID,
+	if existed {
+		stored, err := mailStore.Get(msg.ID)
+		if err != nil {
+			return err
 		}
-		if callerSessionID != "" {
-			meta[mailSenderSessionMetadataKey] = callerSessionID
-			if senderTicket := resolveSessionCurrentTicket(sessStore, callerSessionID); senderTicket != "" {
-				meta[mailSenderTicketMetadataKey] = senderTicket
-			}
-		}
-		_ = mailStore.SetMetadataBatch(msg.ID, meta)
-
-		rec := cliFactoryEventsRecorder(cityPath, cfg)
-		rec.Record(events.Event{
-			Type:    events.MailSent,
-			Actor:   msg.From,
-			Subject: msg.ID,
-			Message: holderAddr,
-			Payload: mailEventPayload(&msg),
-		})
-		rec.Record(events.Event{
-			Type:      events.BeadCommented,
-			Actor:     author,
-			Subject:   ticket.ID,
-			Message:   fmt.Sprintf("comment %d of %d", total, total),
-			SessionID: callerSessionID,
-		})
-
-		notice := msg
-		notice.To = holderAddr
-		nf := commentNoticeNudgeFactory(author)
-		notifiedTurn := notifyStoredMail(notice, nf, nil, "gc bd comments add", io.Discard)
-		if notifiedTurn && msg.ID != "" {
-			if b, err := mailStore.Get(msg.ID); err == nil {
-				attempts := parseMailAttempts(b.Metadata[mailAttemptsMetadataKey])
-				attempts = append(attempts, mailAttempt{
-					Session:     holder.ID,
-					Incarnation: strings.TrimSpace(holder.ContinuationEpoch),
-					At:          time.Now().UTC().Format(time.RFC3339),
-					How:         "notify",
-				})
-				if encoded := encodeMailAttempts(attempts); encoded != "" {
-					_ = mailStore.SetMetadata(msg.ID, mailAttemptsMetadataKey, encoded)
-				}
-			}
+		if stored.Metadata[mailNotifyMetadataKey] == "true" {
+			return nil // an earlier run finished this one
 		}
 	}
+	meta := map[string]string{
+		mailNotifyMetadataKey:        "true",
+		mailSentAtMetadataKey:        time.Now().UTC().Format(time.RFC3339),
+		mailReaderSessionMetadataKey: holder.ID,
+		mailReaderTicketMetadataKey:  n.ticket.ID,
+	}
+	if senderSession != "" {
+		meta[mailSenderSessionMetadataKey] = senderSession
+		if held := resolveSessionCurrentTicket(sessStore, senderSession); held != "" {
+			meta[mailSenderTicketMetadataKey] = held
+		}
+	}
+	if err := mailStore.SetMetadataBatch(msg.ID, meta); err != nil {
+		return fmt.Errorf("marking mail %s for notify: %w", msg.ID, err)
+	}
 
-	_ = workStore.SetMetadata(ticket.ID, beadmeta.CommentsNotifiedMetadataKey, strconv.Itoa(total))
+	rec := cliFactoryEventsRecorder(cityPath, cfg)
+	rec.Record(events.Event{
+		Type:    events.MailSent,
+		Actor:   msg.From,
+		Subject: msg.ID,
+		Message: to,
+		Payload: mailEventPayload(&msg),
+	})
+	rec.Record(events.Event{
+		Type:      events.BeadCommented,
+		Actor:     firstNonEmpty(author, from),
+		Subject:   n.ticket.ID,
+		Message:   "comment " + string(c.ID),
+		SessionID: senderSession,
+	})
+
+	if err := commentNoticeWake(cityPath, cfg, holder, msg.From, msg.ID); err != nil {
+		// The mail is stored and marked for notify, so the dispatch check
+		// follows it up from here like any other.
+		fmt.Fprintf(n.stderr, "gc bd: %s has mail %s about the comment on %s, but could not be woken for it: %s\n", holder.ID, msg.ID, n.ticket.ID, terminalSafe(err.Error())) //nolint:errcheck // best-effort stderr
+		return nil
+	}
+	attempt := encodeMailAttempts([]mailAttempt{{
+		Session:     holder.ID,
+		Incarnation: strings.TrimSpace(holder.ContinuationEpoch),
+		At:          time.Now().UTC().Format(time.RFC3339),
+		How:         "notify",
+	}})
+	if err := mailStore.SetMetadata(msg.ID, mailAttemptsMetadataKey, attempt); err != nil {
+		fmt.Fprintf(n.stderr, "gc bd: could not record the wake for mail %s: %s\n", msg.ID, terminalSafe(err.Error())) //nolint:errcheck // best-effort stderr
+	}
+	return nil
 }
 
-// runUnseenCommentCloseGate runs inside runWorkRecordCloseGate for `gc bd close`
-// and `gc bd update --status=closed` when [dispatch] confirm = "on".
-//
-// It reads comments live at close time (leaning on neither the mail road nor
-// the periodic check). Only the live holder's own non-forced close is guarded:
-// any unseen comment by another refuses the first close, prints those comments,
-// and updates gc.comments_shown so the next close passes.
-func runUnseenCommentCloseGate(
-	bdArgs []string,
-	scopeRoot, cityPath string,
-	cfg *config.City,
-	store beads.Store,
-	preFetched map[string]beads.Bead,
-	stderr io.Writer,
-) bool {
-	if !commentNoticeConfirmEnabled(cfg) || store == nil {
-		return false
-	}
-	if bdArgsHasForceCloseFlag(bdArgs) {
-		return false
-	}
-	callerSessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
-	if callerSessionID == "" {
-		return false
-	}
-	ids, ok := workRecordCloseTargets(bdArgs)
-	if !ok || len(ids) == 0 {
-		return false
-	}
+// commentNoticeWake asks for a turn of the session a notice was mailed to. The
+// session and its city are the ones the ticket was read in: resolving the
+// mailbox name again would use the city of the shell the command ran in, where
+// the same name can be another session's.
+var commentNoticeWake = wakeCommentHolder
 
-	cityStore := store
-	if !sameCleanPath(scopeRoot, cityPath) {
-		openedCity, err := openCityStoreAt(cityPath)
-		if err != nil {
-			return false
-		}
-		cityStore = openedCity
-		defer func() { _ = closeBeadStoreHandle(openedCity) }()
+func wakeCommentHolder(cityPath string, cfg *config.City, holder sessionpkg.Info, sender, messageID string) error {
+	store, opened, err := openNudgeBeadStoreOwned(cityPath)
+	if err != nil {
+		return err
 	}
-	sessStore := cliSessionStore(cityStore, cfg, cityPath)
-	if sessStore == nil {
-		return false
+	defer func() { _ = closeBeadStoreHandle(opened) }()
+	if store.Store == nil {
+		return errors.New("the city has no nudge store")
 	}
-	front := sessionFrontDoor(sessStore)
-	callerInfo, err := front.Get(callerSessionID)
-	if err != nil || !dispatchSessionIsLive(callerInfo) {
-		return false
+	sp, err := newSessionProviderForCity(cfg, cityPath)
+	if err != nil {
+		return err
 	}
-	callerClaim, claimErr := front.CurrentClaimBeadID(callerInfo.ID)
-	callerClaim = strings.TrimSpace(callerClaim)
+	return sendMailNotifyWithWorker(resolveNudgeTargetFromSessionInfo(cityPath, cfg, holder), store.Store, sp, sender, messageID)
+}
 
-	var (
-		bdPath    string
-		bdEnv     []string
-		bdReady   bool
-		bdErrored bool
-		block     bool
-	)
-	ensureBd := func() bool {
-		if bdReady {
-			return true
-		}
-		if bdErrored {
-			return false
-		}
-		opts := bdEnvOptions{cityConfig: cfg}
-		resolvedPath, pathErr := opts.resolveBdBinaryForScope(cityPath, scopeRoot)
-		if pathErr != nil {
-			bdErrored = true
-			return false
-		}
-		target := execStoreTarget{ScopeRoot: scopeRoot}
-		resolvedEnv, envErr := bdCommandEnvWithOptions(cityPath, cfg, target, opts)
-		if envErr != nil {
-			bdErrored = true
-			return false
-		}
-		bdPath = resolvedPath
-		bdEnv = resolvedEnv
-		bdReady = true
-		return true
-	}
+// pendingCommentNotice is the value of one gc.comment_notice_pending.* key: a
+// comment whose notice could not be sent. Each has a key of its own, so two
+// commands that fail at once do not overwrite each other's.
+type pendingCommentNotice struct {
+	Comment bdCommentID `json:"comment"`
+	Sender  string      `json:"sender,omitempty"`
+}
 
-	for _, id := range ids {
-		bead, cached := preFetched[id]
-		if !cached {
-			var getErr error
-			bead, getErr = store.Get(id)
-			if getErr != nil {
+var notInMetadataKey = regexp.MustCompile(`[^a-zA-Z0-9_]`)
+
+func pendingCommentNoticeKey(id bdCommentID) string {
+	return beadmeta.CommentNoticePendingMetadataPrefix + notInMetadataKey.ReplaceAllString(string(id), "_")
+}
+
+// keepOwed records a notice that could not be sent, for the next comment on the
+// ticket or the next dispatch check to send, and returns what the caller is
+// told.
+func (t commentTicket) keepOwed(id bdCommentID, sender string, cause error) error {
+	raw, err := json.Marshal(pendingCommentNotice{Comment: id, Sender: sender})
+	if err == nil {
+		err = t.setOwed(pendingCommentNoticeKey(id), string(raw))
+	}
+	if err != nil {
+		return errors.Join(cause, fmt.Errorf("and the notice could not be kept for a later try: %w", err))
+	}
+	return fmt.Errorf("%w; gc tries again at the next comment on the ticket and at each dispatch check", cause)
+}
+
+// sendOwed sends the notices earlier commands could not, except for the comments
+// in handled, and clears the record of each one sent.
+func (n commentNotices) sendOwed(handled []bdComment) error {
+	var failed error
+	for _, key := range slices.Sorted(maps.Keys(n.ticket.owed)) {
+		if !isPendingCommentNotice(key, n.ticket.owed[key]) {
+			continue
+		}
+		var pending pendingCommentNotice
+		if err := json.Unmarshal([]byte(n.ticket.owed[key]), &pending); err != nil {
+			failed = errors.Join(failed, fmt.Errorf("reading %s on %s: %w", key, n.ticket.ID, err))
+			continue
+		}
+		sameID := func(c bdComment) bool { return c.ID == pending.Comment }
+		if slices.ContainsFunc(handled, sameID) {
+			continue
+		}
+		if n.all == nil {
+			all, err := n.ledger.comments(n.ticket.ID)
+			if err != nil {
+				return errors.Join(failed, err)
+			}
+			n.all = all
+		}
+		// A comment that is gone, or that the holder wrote before it took the
+		// ticket, has nobody left to tell.
+		if i := slices.IndexFunc(n.all, sameID); i >= 0 && holderIndex(n.holders, pending.Sender) < 0 {
+			if err := n.send(n.all[i], pending.Sender); err != nil {
+				failed = errors.Join(failed, fmt.Errorf("comment %s: %w", pending.Comment, err))
 				continue
 			}
 		}
-		if !strings.EqualFold(strings.TrimSpace(bead.Status), "in_progress") {
-			continue
-		}
-		isHolder := (claimErr == nil && callerClaim == bead.ID) ||
-			(callerClaim == "" && (strings.TrimSpace(bead.Metadata[beadmeta.SessionIDMetadataKey]) == callerInfo.ID || strings.TrimSpace(bead.Assignee) == callerInfo.ID))
-		if !isHolder {
-			continue
-		}
-		if !ensureBd() {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), commentReadTimeout)
-		comments, readErr := readBeadCommentsLive(ctx, bdPath, scopeRoot, bdEnv, id)
-		cancel()
-		if readErr != nil || len(comments) == 0 {
-			continue
-		}
-
-		total := len(comments)
-		shown := parseNonNegativeInt(bead.Metadata[beadmeta.CommentsShownMetadataKey])
-		if shown >= total {
-			continue
-		}
-		notified := parseNonNegativeInt(bead.Metadata[beadmeta.CommentsNotifiedMetadataKey])
-
-		var unseen []bdCommentRecord
-		for idx, c := range comments[shown:] {
-			pos := shown + idx + 1
-			if pos <= notified || !isCommentAuthoredByHolder(c.Author, callerInfo, bead) {
-				unseen = append(unseen, c)
-			}
-		}
-		if len(unseen) == 0 {
-			continue
-		}
-
-		tsSummary := formatCommentRefusalTimestamps(unseen)
-		noun := "comments"
-		if len(unseen) == 1 {
-			noun = "comment"
-		}
-		fmt.Fprintf(stderr, "not closed: %d %s on %s you have not been shown (%s)\n", len(unseen), noun, id, tsSummary) //nolint:errcheck // best-effort stderr
-		for _, c := range unseen {
-			author := strings.TrimSpace(c.Author)
-			if author == "" {
-				author = "unknown"
-			}
-			fmt.Fprintf(stderr, "  [%s] %s: %s\n", formatCommentTimeShort(c.CreatedAt), author, c.Text) //nolint:errcheck // best-effort stderr
-		}
-
-		// Record the shown count so the next close passes; only refuse if the
-		// stamp succeeded so a lane can never be stuck unable to close.
-		if err := store.SetMetadata(id, beadmeta.CommentsShownMetadataKey, strconv.Itoa(total)); err == nil {
-			block = true
+		if err := n.ticket.setOwed(key, ""); err != nil {
+			failed = errors.Join(failed, fmt.Errorf("clearing %s on %s: %w", key, n.ticket.ID, err))
 		}
 	}
-	return block
+	return failed
+}
+
+// dropOwed clears the notices still owed on a ticket that has closed.
+func (t commentTicket) dropOwed() error {
+	var failed error
+	for _, key := range slices.Sorted(maps.Keys(t.owed)) {
+		if isPendingCommentNotice(key, t.owed[key]) {
+			failed = errors.Join(failed, t.setOwed(key, ""))
+		}
+	}
+	return failed
+}
+
+func isPendingCommentNotice(key, value string) bool {
+	return strings.HasPrefix(key, beadmeta.CommentNoticePendingMetadataPrefix) && strings.TrimSpace(value) != ""
+}
+
+// pendingCommentTicket is a ticket the dispatch check read that still owes its
+// holder a notice.
+type pendingCommentTicket struct {
+	target execStoreTarget
+	bead   beads.Bead
+}
+
+// collectPendingCommentNotices returns a visitor for the work the dispatch
+// check reads anyway, so finding the owed notices costs no read of its own.
+func collectPendingCommentNotices(opts dispatchScanOptions, owed *[]pendingCommentTicket) func(beads.Store, beads.Bead) {
+	return func(store beads.Store, b beads.Bead) {
+		for key, value := range b.Metadata {
+			if !isPendingCommentNotice(key, value) {
+				continue
+			}
+			target := bdCityScopeTarget(opts.CityPath, opts.Cfg)
+			for _, rig := range opts.Cfg.Rigs {
+				if rs, ok := opts.RigStores[rig.Name]; ok && rs == store {
+					target = bdRigScopeTarget(opts.CityPath, rig)
+				}
+			}
+			*owed = append(*owed, pendingCommentTicket{target: target, bead: b})
+			return
+		}
+	}
+}
+
+// sendPendingCommentNotices sends the notices the dispatch check found owed.
+func sendPendingCommentNotices(opts dispatchScanOptions, owed []pendingCommentTicket, stderr io.Writer) {
+	for _, item := range owed {
+		if err := sendPendingNoticesOf(opts, item, stderr); err != nil {
+			fmt.Fprintf(stderr, "gc dispatch tick: comment notices of %s: %s\n", item.bead.ID, terminalSafe(err.Error())) //nolint:errcheck // best-effort stderr
+		}
+	}
+}
+
+func sendPendingNoticesOf(opts dispatchScanOptions, item pendingCommentTicket, stderr io.Writer) error {
+	ledger, err := openCommentLedger(opts.CityPath, opts.Cfg, item.target)
+	if err != nil {
+		return err
+	}
+	ticket, err := ledger.ticket(item.bead.ID)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(ticket.Status), "closed") {
+		return ticket.dropOwed()
+	}
+	if !ticket.inProgress() {
+		return nil
+	}
+	cityStore, front, release, err := openCommentSessions(opts.CityPath, opts.Cfg)
+	if err != nil {
+		return err
+	}
+	defer release()
+	holders, err := liveTicketHolders(front, ticket.Bead)
+	if err != nil || len(holders) == 0 {
+		return err
+	}
+	notices := commentNotices{ledger: ledger, cityStore: cityStore, front: front, ticket: ticket, holders: holders, stderr: stderr}
+	return notices.sendOwed(nil)
 }
 
 // resolveHookClaimCommentCount populates CommentCount on gc hook --claim --json
@@ -437,9 +578,8 @@ func resolveHookClaimCommentCount(bead beads.Bead, opts hookClaimOptions, dir st
 	if bdPath == "" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), commentReadTimeout)
-	defer cancel()
-	comments, err := readBeadCommentsLive(ctx, bdPath, dir, opts.Env, bead.ID)
+	ledger := newCommentLedger(cityPath, opts.WorkspaceConfig, execStoreTarget{ScopeRoot: dir}, bdPath, nil, opts.Env)
+	comments, err := ledger.comments(bead.ID)
 	if err != nil {
 		return nil
 	}
@@ -497,252 +637,6 @@ func emitDispatchOverdueTransitions(opts dispatchScanOptions, prev dispatchHealt
 	}
 }
 
-func findLiveCommentHolder(sessStore beads.Store, ticket beads.Bead) (sessionpkg.Info, bool) {
-	if sessStore == nil || strings.TrimSpace(ticket.ID) == "" {
-		return sessionpkg.Info{}, false
-	}
-	front := sessionFrontDoor(sessStore)
-	sessions, err := front.List("", "")
-	if err != nil {
-		return sessionpkg.Info{}, false
-	}
-	var fallback sessionpkg.Info
-	hasFallback := false
-	for _, s := range sessions {
-		if !dispatchSessionIsLive(s) {
-			continue
-		}
-		claimed, err := front.CurrentClaimBeadID(s.ID)
-		if err == nil && strings.TrimSpace(claimed) == ticket.ID {
-			return s, true
-		}
-		if !hasFallback && strings.TrimSpace(claimed) == "" &&
-			(strings.TrimSpace(ticket.Metadata[beadmeta.SessionIDMetadataKey]) == s.ID || strings.TrimSpace(ticket.Assignee) == s.ID) {
-			fallback = s
-			hasFallback = true
-		}
-	}
-	return fallback, hasFallback
-}
-
-func readBeadCommentsLive(ctx context.Context, bdPath, dir string, env []string, beadID string) ([]bdCommentRecord, error) {
-	if strings.TrimSpace(bdPath) == "" || strings.TrimSpace(beadID) == "" {
-		return nil, fmt.Errorf("missing bd path or bead id")
-	}
-	cmd := exec.CommandContext(ctx, bdPath, "comments", beadID, "--json")
-	if strings.TrimSpace(dir) != "" {
-		cmd.Dir = dir
-	}
-	if len(env) > 0 {
-		cmd.Env = env
-	}
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("bd comments %s --json: %w (%s)", beadID, err, strings.TrimSpace(errBuf.String()))
-	}
-	raw := bytes.TrimSpace(out.Bytes())
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	// Strip any non-JSON preamble lines before the JSON array.
-	if idx := bytes.IndexByte(raw, '['); idx > 0 {
-		raw = raw[idx:]
-	}
-	var comments []bdCommentRecord
-	if err := json.Unmarshal(raw, &comments); err != nil {
-		return nil, fmt.Errorf("parsing bd comments %s: %w", beadID, err)
-	}
-	return comments, nil
-}
-
-func parseBdCommentAddArgs(bdArgs []string) (beadID, text, explicitAuthor string, ok bool) {
-	globalVals := bdflags.GlobalValueFlags()
-	globalBools := bdflags.GlobalBoolFlags()
-
-	// Locate the `comments` subcommand skipping leading global flags.
-	verbIdx := -1
-	for i := 0; i < len(bdArgs); i++ {
-		arg := bdArgs[i]
-		if arg == "--" {
-			return "", "", "", false
-		}
-		if strings.HasPrefix(arg, "-") {
-			if strings.Contains(arg, "=") {
-				if v, matched := strings.CutPrefix(arg, "--actor="); matched {
-					explicitAuthor = v
-				}
-				continue
-			}
-			if arg == "--actor" && i+1 < len(bdArgs) {
-				explicitAuthor = bdArgs[i+1]
-				i++
-				continue
-			}
-			if globalVals[arg] && i+1 < len(bdArgs) {
-				i++
-				continue
-			}
-			if globalBools[arg] {
-				continue
-			}
-			continue
-		}
-		verbIdx = i
-		break
-	}
-	if verbIdx < 0 || bdArgs[verbIdx] != "comments" {
-		return "", "", "", false
-	}
-
-	// Scan tokens after `comments` to find `add` and parse its flags/args.
-	addSeen := false
-	positionalOnly := false
-	var pos []string
-	var filePath string
-	for i := verbIdx + 1; i < len(bdArgs); i++ {
-		arg := bdArgs[i]
-		if positionalOnly {
-			pos = append(pos, arg)
-			continue
-		}
-		if arg == "--" {
-			positionalOnly = true
-			continue
-		}
-		if arg == "-h" || arg == "--help" {
-			return "", "", "", false
-		}
-		if v, matched := strings.CutPrefix(arg, "--author="); matched {
-			explicitAuthor = v
-			continue
-		}
-		if v, matched := strings.CutPrefix(arg, "-a="); matched {
-			explicitAuthor = v
-			continue
-		}
-		if v, matched := strings.CutPrefix(arg, "--actor="); matched {
-			if explicitAuthor == "" {
-				explicitAuthor = v
-			}
-			continue
-		}
-		if v, matched := strings.CutPrefix(arg, "--file="); matched {
-			filePath = v
-			continue
-		}
-		if v, matched := strings.CutPrefix(arg, "-f="); matched {
-			filePath = v
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			if strings.Contains(arg, "=") {
-				continue
-			}
-			switch arg {
-			case "-a", "--author":
-				if i+1 < len(bdArgs) {
-					explicitAuthor = bdArgs[i+1]
-					i++
-				}
-			case "--actor":
-				if i+1 < len(bdArgs) {
-					if explicitAuthor == "" {
-						explicitAuthor = bdArgs[i+1]
-					}
-					i++
-				}
-			case "-f", "--file":
-				if i+1 < len(bdArgs) {
-					filePath = bdArgs[i+1]
-					i++
-				}
-			default:
-				if globalVals[arg] && i+1 < len(bdArgs) {
-					i++
-				}
-			}
-			continue
-		}
-		if !addSeen {
-			if arg != "add" {
-				return "", "", "", false
-			}
-			addSeen = true
-			continue
-		}
-		pos = append(pos, arg)
-	}
-	if !addSeen || len(pos) == 0 {
-		return "", "", "", false
-	}
-	beadID = strings.TrimSpace(pos[0])
-	if filePath != "" {
-		if data, err := os.ReadFile(filePath); err == nil {
-			text = strings.TrimRight(string(data), "\r\n")
-		}
-	} else if len(pos) > 1 {
-		text = strings.Join(pos[1:], " ")
-	}
-	return beadID, text, explicitAuthor, beadID != ""
-}
-
-func bdArgsHasForceCloseFlag(bdArgs []string) bool {
-	args := bdCommandFirstArgs(bdArgs)
-	if len(args) == 0 {
-		return false
-	}
-	sub := args[0]
-	if sub != "close" && sub != "update" {
-		return false
-	}
-	valueFlags := bdSubcmdValueFlags(sub)
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		if arg == "--force" || arg == "--force=true" {
-			return true
-		}
-		if sub == "close" && (arg == "-f" || arg == "-f=true") {
-			return true
-		}
-		if !strings.Contains(arg, "=") && valueFlags[arg] && i+1 < len(args) {
-			i++
-		}
-	}
-	return false
-}
-
-func commentCallerSessionID(env []string) string {
-	if v := strings.TrimSpace(hookClaimEnvValue(env, "GC_SESSION_ID")); v != "" {
-		return v
-	}
-	return strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
-}
-
-func isCommentAuthoredByHolder(author string, holder sessionpkg.Info, bead beads.Bead) bool {
-	a := strings.TrimSpace(author)
-	if a == "" {
-		return false
-	}
-	candidates := []string{
-		holder.ID,
-		holder.SessionName,
-		holder.Alias,
-		holder.Template,
-		bead.Assignee,
-	}
-	for _, c := range candidates {
-		if c = strings.TrimSpace(c); c != "" && strings.EqualFold(a, c) {
-			return true
-		}
-	}
-	return false
-}
-
 func commentFirstLine(text string) string {
 	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -768,31 +662,6 @@ func formatCommentTimeShort(raw string) string {
 		return ts.UTC().Format("15:04Z")
 	}
 	return raw
-}
-
-func formatCommentRefusalTimestamps(comments []bdCommentRecord) string {
-	parts := make([]string, 0, len(comments))
-	for _, c := range comments {
-		parts = append(parts, formatCommentTimeShort(c.CreatedAt))
-	}
-	return strings.Join(parts, ", ")
-}
-
-func parseNonNegativeInt(raw string) int {
-	n, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || n < 0 {
-		return 0
-	}
-	return n
-}
-
-func sameCleanPath(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if a == "" || b == "" {
-		return false
-	}
-	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 func lookPathInEnv(env []string, name string) string {

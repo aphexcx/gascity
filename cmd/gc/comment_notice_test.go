@@ -18,9 +18,10 @@ import (
 )
 
 type testFakeBdState struct {
-	NextID   int                          `json:"next_id"`
-	Beads    map[string]testFakeBdRecord  `json:"beads"`
-	Comments map[string][]testFakeComment `json:"comments"`
+	NextID      int                          `json:"next_id"`
+	LastTouched string                       `json:"last_touched,omitempty"`
+	Beads       map[string]testFakeBdRecord  `json:"beads"`
+	Comments    map[string][]testFakeComment `json:"comments"`
 }
 
 type testFakeBdRecord struct {
@@ -145,19 +146,8 @@ func setupCommentNoticeCity(t *testing.T, confirmOn bool, initial testFakeBdStat
 		statePath: statePath,
 		binDir:    binDir,
 	}
-	origNudgeFactory := commentNoticeNudgeFactory
-	commentNoticeNudgeFactory = func(sender string) nudgeFunc {
-		return func(recipient, messageID string) error {
-			env.notifyCalls = append(env.notifyCalls, testNotifyCall{
-				sender:    sender,
-				recipient: recipient,
-				msgID:     messageID,
-			})
-			return nil
-		}
-	}
-	t.Cleanup(func() {
-		commentNoticeNudgeFactory = origNudgeFactory
+	stubCommentNoticeWake(t, func(sender, recipient, messageID string) {
+		env.notifyCalls = append(env.notifyCalls, testNotifyCall{sender: sender, recipient: recipient, msgID: messageID})
 	})
 	return env
 }
@@ -247,6 +237,20 @@ import os
 import sys
 
 state_path = os.environ["BD_TEST_STATE"]
+beads_dir = os.environ.get("BEADS_DIR", "")
+scoped_state = os.path.join(beads_dir, "bd-state.json")
+if beads_dir and os.path.exists(scoped_state):
+    # A scope with a ledger of its own. When that ledger is on a server of its
+    # own, only a client pointed at that server's port reaches it.
+    port_file = os.path.join(beads_dir, "own-server-port")
+    if not os.path.exists(port_file) or open(port_file).read().strip() == os.environ.get("BEADS_DOLT_SERVER_PORT", ""):
+        state_path = scoped_state
+failing = os.environ.get("BD_TEST_FAIL", "").split(",")
+
+def fail_if(name):
+    if name in failing:
+        sys.stderr.write(f"Error: injected failure: {name}\n")
+        sys.exit(1)
 
 def load():
     with open(state_path, "r", encoding="utf-8") as f:
@@ -262,6 +266,7 @@ raw_args = sys.argv[1:]
 args = []
 json_out = False
 actor_flag = ""
+readonly = False
 i = 0
 while i < len(raw_args):
     a = raw_args[i]
@@ -272,11 +277,21 @@ while i < len(raw_args):
         i += 1
     elif a.startswith("--actor="):
         actor_flag = a.split("=", 1)[1]
-    elif a in ("-C", "--directory", "--db", "--database", "--dolt-auto-commit") and i + 1 < len(raw_args):
+    elif a in ("-C", "--directory", "--db") and i + 1 < len(raw_args):
         i += 1
-    elif a.startswith(("--directory=", "--db=", "--database=", "--dolt-auto-commit=")):
+        if a == "--db":
+            state_path = raw_args[i]
+        else:
+            state_path = os.path.join(raw_args[i], ".beads", "bd-state.json")
+    elif a in ("--database", "--dolt-auto-commit") and i + 1 < len(raw_args):
+        i += 1
+    elif a.startswith("--db="):
+        state_path = a.split("=", 1)[1]
+    elif a == "--readonly":
+        readonly = True
+    elif a.startswith(("--directory=", "--database=", "--dolt-auto-commit=")):
         pass
-    elif a in ("--sandbox", "--readonly", "--no-color", "--quiet", "-q", "--verbose", "-v", "--global", "--ignore-schema-skew"):
+    elif a in ("--sandbox", "--no-color", "--quiet", "-q", "--verbose", "-v", "--global", "--ignore-schema-skew"):
         pass
     else:
         args.append(a)
@@ -285,14 +300,29 @@ while i < len(raw_args):
 if not args:
     sys.exit(0)
 
-cmd = args[0]
+cmd = {"done": "close"}.get(args[0], args[0])
+fail_if("everything")
 st = load()
+writes = cmd in ("close", "update", "create", "comment") or args[:2] == ["comments", "add"]
+if readonly and writes:
+    sys.stderr.write(f"Error: operation '{cmd}' is not allowed in read-only mode\n")
+    sys.exit(1)
+
+def resolve(bid):
+    if bid in st["beads"]:
+        return bid
+    found = [k for k in st["beads"] if bid in k]
+    return found[0] if len(found) == 1 else bid
 
 if cmd == "show":
+    fail_if("show")
     ids = [a for a in args[1:] if not a.startswith("-")]
     out = []
     for bid in ids:
-        rec = st["beads"].get(bid)
+        if bid not in st["beads"] and len([k for k in st["beads"] if bid in k]) > 1:
+            sys.stderr.write(f"Error: resolving ID {bid}: ambiguous issue ID\n")
+            sys.exit(1)
+        rec = st["beads"].get(resolve(bid))
         if rec is None:
             sys.stderr.write(f"issue {bid} not found\n")
             sys.exit(1)
@@ -342,9 +372,13 @@ if cmd == "list":
             k, _, v = args[j + 1].partition("=")
             meta_filters[k] = v
             j += 1
+            if k == "mail.dedup_key" or k.endswith("dedup_key"):
+                fail_if("mail-lookup")
         elif a in ("--limit", "--parent", "--created-before") and j + 1 < len(args):
             j += 1
         j += 1
+    if "gc:session" in raw_args or "--type=session" in raw_args or want_type == "session" or want_label == "gc:session":
+        fail_if("session-list")
     res = []
     for bid in sorted(st["beads"].keys()):
         rec = st["beads"][bid]
@@ -395,6 +429,8 @@ if cmd == "create":
         elif title == "":
             title = a
         j += 1
+    if typ == "message":
+        fail_if("mail-create")
     bid = explicit_id
     if not bid:
         st["next_id"] += 1
@@ -427,10 +463,18 @@ if cmd == "update":
     set_meta = {}
     unset_meta = []
     add_labels = []
+    claim = False
+    guards = {}
     j = 1
     while j < len(args):
         a = args[j]
-        if a in ("--status", "-s") and j + 1 < len(args):
+        if a == "--claim":
+            claim = True
+        elif a in ("--if-status", "--if-assignee") and j + 1 < len(args):
+            guards[a[5:]] = args[j + 1]; j += 1
+        elif a.startswith(("--if-status=", "--if-assignee=", "--if-revision=")):
+            guards[a[5:].split("=", 1)[0]] = a.split("=", 1)[1]
+        elif a in ("--status", "-s") and j + 1 < len(args):
             status = args[j + 1]; j += 1
         elif a.startswith("--status="):
             status = a.split("=", 1)[1]
@@ -463,6 +507,15 @@ if cmd == "update":
         if rec is None:
             sys.stderr.write(f"issue {bid} not found\n")
             sys.exit(1)
+        if any(k.startswith("gc.comments_shown") for k in set_meta):
+            fail_if("record-shown")
+        stale = [k for k, v in guards.items() if str(rec.get(k, "")) != v]
+        if stale:
+            sys.stderr.write(json.dumps({"error": "1 of 1 issues failed to update", "failed": [{"id": bid, "guard_mismatch": True}]}) + "\n")
+            sys.exit(13)
+        if claim:
+            rec["assignee"] = os.environ.get("BEADS_ACTOR", "")
+            rec["status"] = "in_progress"
         if status is not None:
             rec["status"] = status
         if assignee is not None:
@@ -483,18 +536,32 @@ if cmd == "update":
         print(f"bd:{' '.join(raw_args)}")
     sys.exit(0)
 
+if cmd in ("duplicate", "supersede"):
+    args = ["close", args[1]]
+    cmd = "close"
+
 if cmd == "close":
     ids = []
+    reason = False
     j = 1
     while j < len(args):
         a = args[j]
-        if a in ("--reason", "-r", "--session") and j + 1 < len(args):
+        if a in ("--reason", "-r", "--session", "-m", "--message", "--comment", "--resolution") and j + 1 < len(args):
+            reason = reason or a != "--session"
             j += 1
         elif a.startswith("-"):
             pass
         else:
             ids.append(a)
         j += 1
+    if not ids:
+        if os.environ.get("BD_LAST_TOUCHED_FALLBACK", "") != "1" or not st.get("last_touched"):
+            sys.stderr.write("Error: no issue ID provided\n")
+            sys.exit(1)
+        ids = [st["last_touched"]]
+    if args[0] == "done" and not reason and len(ids) > 1:
+        ids = ids[:-1]
+    ids = [resolve(bid) for bid in ids]
     for bid in ids:
         if bid in st["beads"]:
             st["beads"][bid]["status"] = "closed"
@@ -504,6 +571,10 @@ if cmd == "close":
     else:
         print(f"bd:{' '.join(raw_args)}")
     sys.exit(0)
+
+if cmd == "comment":
+    args = ["comments", "add"] + args[1:]
+    cmd = "comments"
 
 if cmd == "comments":
     if len(args) >= 2 and args[1] == "add":
@@ -529,7 +600,7 @@ if cmd == "comments":
         if not pos:
             sys.stderr.write("missing issue id\n")
             sys.exit(1)
-        bid = pos[0]
+        bid = resolve(pos[0])
         if file_path:
             with open(file_path, "r", encoding="utf-8") as cf:
                 text = cf.read()
@@ -544,11 +615,22 @@ if cmd == "comments":
             "text": text,
             "created_at": f"2026-12-10T03:{40 + len(clist):02d}:00Z",
         })
+        saved = clist[-1]
+        beside = os.environ.get("BD_TEST_COMMENT_BESIDE", "")
+        if beside and not any(c["id"] == json.loads(beside)["id"] for c in clist):
+            clist.append(json.loads(beside))  # another add that lands before anybody reads
         save(st)
-        print(f"bd:{' '.join(raw_args)}")
+        if json_out:
+            print(json.dumps({"schema_version": 1, **saved}))
+        else:
+            print(f"bd:{' '.join(raw_args)}")
         sys.exit(0)
+    fail_if("read-comments")
     ids = [a for a in args[1:] if not a.startswith("-")]
-    bid = ids[0] if ids else ""
+    bid = resolve(ids[0]) if ids else ""
+    if bid not in st["beads"]:
+        sys.stderr.write(f"issue {bid} not found\n")
+        sys.exit(1)
     clist = st["comments"].get(bid, [])
     if json_out:
         print(json.dumps(clist))
@@ -604,10 +686,6 @@ func TestCommentNoticeOnClaimedTicket(t *testing.T) {
 		if m1.Metadata["mail.reader_session"] != "sess-worker" {
 			t.Errorf("notice mail.reader_session = %q, want sess-worker", m1.Metadata["mail.reader_session"])
 		}
-		st := env.loadState(t)
-		if st.Beads["t-1"].Metadata["gc.comments_notified"] != "1" {
-			t.Errorf("gc.comments_notified = %q, want 1", st.Beads["t-1"].Metadata["gc.comments_notified"])
-		}
 		evts := env.eventsOfType(t, events.BeadCommented)
 		if len(evts) != 1 || evts[0].Subject != "t-1" {
 			t.Errorf("bead.commented events = %+v, want 1 for t-1", evts)
@@ -635,9 +713,6 @@ func TestCommentNoticeOnClaimedTicket(t *testing.T) {
 		}
 		if !foundSecond {
 			t.Errorf("missing second notice with subject 'COMMENT on t-1 (2 of 2): also update docs'; msgs=%+v", msgs)
-		}
-		if got := env.loadState(t).Beads["t-1"].Metadata["gc.comments_notified"]; got != "2" {
-			t.Errorf("gc.comments_notified after 2nd comment = %q, want 2", got)
 		}
 		if evts := env.eventsOfType(t, "bead.commented"); len(evts) != 2 {
 			t.Errorf("bead.commented event count = %d, want 2", len(evts))
@@ -750,36 +825,8 @@ func TestCommentNoticeOnClaimedTicket(t *testing.T) {
 			t.Fatalf("mail.attempts = %+v, want 1 notify attempt for sess-worker", attempts)
 		}
 
-		// Replay 1: calling maybeNotifyBdCommentAdded a second time for the same saved comment is a no-op.
-		cfg, err := loadCityConfig(env.cityDir)
-		if err != nil {
-			t.Fatalf("loadCityConfig: %v", err)
-		}
-		bdPath := filepath.Join(env.binDir, "bd")
-		target := execStoreTarget{ScopeRoot: env.cityDir}
-		maybeNotifyBdCommentAdded(0, bdPath, []string{"comments", "add", "t-idem", "safe to replay"}, cfg, env.cityDir, target, os.Environ(), nil, &stderr)
-
-		// Replay 2: even with a stale ticket missing gc.comments_notified, SendDeduped suppresses a duplicate.
-		store, err := openStoreAtForCityWithConfig(env.cityDir, env.cityDir, cfg)
-		if err != nil {
-			t.Fatalf("openStore: %v", err)
-		}
-		defer func() { _ = closeBeadStoreHandle(store) }()
-		staleTicket, err := store.Get("t-idem")
-		if err != nil {
-			t.Fatalf("store.Get: %v", err)
-		}
-		staleTicket.Metadata = map[string]string{beadmeta.SessionIDMetadataKey: "sess-worker"}
-		sessStore := cliSessionStore(store, cfg, env.cityDir)
-		holder, ok := findLiveCommentHolder(sessStore, staleTicket)
-		if !ok {
-			t.Fatal("expected live holder for t-idem")
-		}
-		comments, err := readBeadCommentsLive(context.Background(), bdPath, env.cityDir, os.Environ(), "t-idem")
-		if err != nil {
-			t.Fatalf("readBeadCommentsLive: %v", err)
-		}
-		deliverCommentNotice(env.cityDir, cfg, store, store, sessStore, staleTicket, holder, comments, "sess-reviewer", "", "safe to replay", os.Environ(), &stderr)
+		replayCommentNotice(t, env, "t-idem", "sess-reviewer")
+		replayCommentNotice(t, env, "t-idem", "sess-reviewer")
 
 		if got := len(env.messageBeads(t)); got != 1 {
 			t.Fatalf("message count after double replay = %d, want 1", got)
@@ -825,7 +872,7 @@ func TestCommentNoticeOnClaimedTicket(t *testing.T) {
 
 	t.Run("numeric_and_string_comment_ids_decode", func(t *testing.T) {
 		raw := []byte(`[{"id":42,"issue_id":"t-1","author":"reviewer","text":"num id","created_at":"2026-12-10T04:00:00Z"},{"id":"uuid-99","issue_id":"t-1","author":"reviewer","text":"str id","created_at":"2026-12-10T04:01:00Z"}]`)
-		var recs []bdCommentRecord
+		var recs []bdComment
 		if err := json.Unmarshal(raw, &recs); err != nil {
 			t.Fatalf("json.Unmarshal mixed id types: %v", err)
 		}
@@ -874,8 +921,8 @@ func TestCommentCloseGuard(t *testing.T) {
 		if st.Beads["t-g1"].Status != "in_progress" {
 			t.Fatalf("ticket status after refused close = %q, want in_progress", st.Beads["t-g1"].Status)
 		}
-		if st.Beads["t-g1"].Metadata["gc.comments_shown"] != "2" {
-			t.Fatalf("gc.comments_shown after refusal = %q, want 2", st.Beads["t-g1"].Metadata["gc.comments_shown"])
+		if got := st.Beads["t-g1"].Metadata["gc.comments_shown"]; !strings.Contains(got, "sess-worker") || !strings.Contains(got, "c-1") || !strings.Contains(got, "c-2") {
+			t.Fatalf("gc.comments_shown after refusal = %q, want both comments, shown to sess-worker", got)
 		}
 
 		// Second close: passes because comments were shown.
@@ -996,8 +1043,8 @@ func TestCommentCloseGuard(t *testing.T) {
 		if code := doBd([]string{"comments", "add", "t-spoof-close", "stop and check base"}, &stdout, &stderr); code != 0 {
 			t.Fatalf("spoofed comment add exit = %d, want 0; stderr=%q", code, stderr.String())
 		}
-		if got := env.loadState(t).Beads["t-spoof-close"].Metadata["gc.comments_notified"]; got != "1" {
-			t.Fatalf("after spoofed comment add: gc.comments_notified = %q, want 1; state=%+v", got, env.loadState(t))
+		if got := len(env.messageBeads(t)); got != 1 {
+			t.Fatalf("notices after the spoofed comment = %d, want 1; state=%+v", got, env.loadState(t))
 		}
 
 		// Holder's first close must still be refused and print the comment.
