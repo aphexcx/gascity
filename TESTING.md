@@ -770,6 +770,16 @@ make test-pkg PKG=./internal/doctor
 make test-pkg PKG=./internal/doctor RUN='^TestName$' COUNT=1
 ```
 
+The push hook uses this target. A package that reaches the timeout is reported
+as cut off and not as failed: the closing lines name the limit, the packages
+and tests that were running, how many tests had passed, and the load. They say
+`failed` instead when a test had failed as well. Both end the push. On a busy
+machine you can choose a longer limit, which those lines then name:
+
+```bash
+TEST_PKG_TIMEOUT=25m git push
+```
+
 For one package, shard top-level Go tests directly:
 
 ```bash
@@ -889,6 +899,11 @@ in packages containing staged Go files and leaves the edits unstaged. Review
 `git diff` before staging them and retrying the commit. `LINT_FLAGS` accepts
 additional linter options. The hook still formats and re-stages Go files
 before linting.
+
+`GC_PRECOMMIT=light` leaves lint and the other slow checks out of a commit, and
+`make check-range BASE=<sha>` runs all of them on the committed change. Lint
+then reports findings in the files that changed since `BASE`. See "Light
+commits" in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 The golangci configuration enables `govet` explicitly in both scopes.
 Golangci's `govet` execution is not assumed to be semantically equivalent to

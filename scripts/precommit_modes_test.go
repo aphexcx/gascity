@@ -1,0 +1,734 @@
+package scripts_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// hookModeFixture is a small repository with the real pre-commit hook. Every
+// tool the hook starts is a stand-in that records its call, so a test reads
+// which steps ran, and can plant a fault or an edit in any one of them.
+type hookModeFixture struct {
+	repo, bin, log string
+	env            []string
+	base           string
+}
+
+const hookModeSpec = "internal/api/openapi.json"
+
+func newHookModeFixture(t *testing.T) *hookModeFixture {
+	t.Helper()
+	root := repoRoot(t)
+	dir := t.TempDir()
+	f := &hookModeFixture{
+		repo: filepath.Join(dir, "repo"),
+		bin:  filepath.Join(dir, "bin"),
+		log:  filepath.Join(dir, "calls"),
+	}
+	for _, path := range []string{f.repo, f.bin, filepath.Join(dir, "home")} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, "GIT_") || strings.HasPrefix(entry, "GC_") ||
+			strings.HasPrefix(entry, "HOME=") || strings.HasPrefix(entry, "PATH=") ||
+			strings.HasPrefix(entry, "MAKE") || strings.HasPrefix(entry, "GOROOT=") ||
+			strings.HasPrefix(entry, "GOFLAGS=") || strings.HasPrefix(entry, "GOTOOLCHAIN=")
+	})
+	f.env = append(f.env,
+		"PATH="+f.bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"HOME="+filepath.Join(dir, "home"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		"CALLS="+f.log, "REAL_GO="+realGo, "UNAME=Darwin",
+		// The fixture's go.mod names a language version, not a toolchain.
+		"GOTOOLCHAIN=local",
+	)
+	// PLANT_AT names a call by a part of its command line; PLANT_DO is the
+	// shell code that call then runs.
+	const record = `
+case "$*" in *fmt-staged-go*) input=$(cat) ;; esac
+printf '%s\n' "$name $*" >> "$CALLS"
+case "$name $*" in *"${PLANT_AT:-no such call}"*) eval "$PLANT_DO" ;; esac
+`
+	for _, tool := range []string{"make", "npm", "bd", "bazel"} {
+		writeExecutable(t, filepath.Join(f.bin, tool), "#!/usr/bin/env bash\nset -eu\nname="+tool+record)
+	}
+	writeExecutable(t, filepath.Join(f.bin, "go"),
+		"#!/usr/bin/env bash\nset -eu\nname=go\ncase \"$1\" in run | generate | vet) ;; *) exec \"$REAL_GO\" \"$@\" ;; esac"+record)
+	writeExecutable(t, filepath.Join(f.bin, "uname"), "#!/bin/sh\necho \"$UNAME\"\n")
+
+	for _, path := range []string{".githooks/pre-commit", ".githooks/lib/beads-chain.sh", "scripts/mac-only-go-files"} {
+		body, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(f.repo, path)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeExecutable(t, filepath.Join(f.repo, path), string(body))
+	}
+	f.write(t, "scripts/lib/go-toolchain.sh", "gc_go_toolchain() { :; }\n")
+	f.write(t, "go.mod", "module example.com/fixture\n\ngo 1.23\n")
+	for _, path := range []string{
+		hookModeSpec, "docs/reference/schema/openapi.json", "docs/reference/schema/openapi.txt",
+		"docs/reference/schema/city-schema.json", "docs/reference/schema/city-schema.txt",
+		"docs/reference/schema/supervisor-schema.json", "docs/reference/schema/supervisor-schema.txt",
+		"docs/reference/config.md", "docs/reference/cli.md",
+		"internal/api/dashboardspa/web/shared/src/generated/gc-supervisor-client/client.ts",
+		"internal/api/dashboardspa/web/frontend/src/app.ts", "internal/api/dashboardspa/dist/app.js",
+		"scripts/check-inventories.py", "scripts/test_check_inventories.py", "scripts/test-integration-shard",
+	} {
+		f.write(t, path, "baseline\n")
+	}
+	f.write(t, "internal/api/genclient/client_gen.go", "package genclient\n")
+	f.write(t, "internal/supervisor/config.go", "package supervisor\n")
+	f.write(t, "alpha/alpha.go", "package alpha\n")
+	f.write(t, "alpha/spawn_darwin.go", "package alpha\n\nfunc spawn() {}\n")
+	f.git(t, "init", "-q", "-b", "main")
+	f.git(t, "add", "-A")
+	f.git(t, "commit", "-qm", "baseline")
+	f.git(t, "config", "core.hooksPath", ".githooks")
+	f.base = f.git(t, "rev-parse", "HEAD")
+	return f
+}
+
+func (f *hookModeFixture) write(t *testing.T, path, content string) {
+	t.Helper()
+	writeTestFile(t, filepath.Join(f.repo, path), content)
+}
+
+func (f *hookModeFixture) try(env []string, name string, args ...string) (string, error) {
+	cmd := testCommand(name, args...)
+	cmd.Dir = f.repo
+	cmd.Env = append(slices.Clone(f.env), env...)
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func (f *hookModeFixture) git(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := f.try(nil, "git", args...)
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+// commit stages everything and commits it through the hook.
+func (f *hookModeFixture) commit(t *testing.T, env ...string) (string, error) {
+	t.Helper()
+	f.git(t, "add", "-A")
+	f.reset(t)
+	return f.try(env, "git", "commit", "-qm", "change")
+}
+
+func (f *hookModeFixture) lightCommit(t *testing.T) {
+	t.Helper()
+	if out, err := f.commit(t, "GC_PRECOMMIT=light"); err != nil {
+		t.Fatalf("light commit refused: %v\n%s", err, out)
+	}
+}
+
+func (f *hookModeFixture) checkRange(t *testing.T, base string, env ...string) (string, error) {
+	t.Helper()
+	f.reset(t)
+	return f.try(env, filepath.Join(f.repo, ".githooks", "pre-commit"), "--range", base)
+}
+
+func (f *hookModeFixture) reset(t *testing.T) {
+	t.Helper()
+	if err := os.WriteFile(f.log, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *hookModeFixture) calls(t *testing.T) []string {
+	t.Helper()
+	body, err := os.ReadFile(f.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.ReplaceAll(strings.TrimSpace(string(body)), f.git(t, "rev-parse", "--show-toplevel"), "REPO")
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+func (f *hookModeFixture) requireCalls(t *testing.T, want ...string) {
+	t.Helper()
+	if got := f.calls(t); !slices.Equal(got, want) {
+		t.Errorf("steps:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// changeEverything edits one file for each condition the hook looks at.
+func (f *hookModeFixture) changeEverything(t *testing.T) {
+	t.Helper()
+	f.write(t, "alpha/alpha.go", "package alpha\n\nfunc Value() int { return 1 }\n")
+	f.write(t, "README.md", "changed\n")
+	f.write(t, hookModeSpec, "changed\n")
+	f.write(t, "internal/api/dashboardspa/web/frontend/src/app.ts", "changed\n")
+}
+
+const (
+	callBeads       = "bd hooks run pre-commit"
+	callInventories = "make --no-print-directory check-inventories GC_CHECK_INVENTORIES_TIMEOUT=300"
+	callFormat      = "make --no-print-directory fmt-staged-go"
+	callCGO         = "make -s --no-print-directory -C REPO print-cgo-env"
+	callSpec        = "go run ./cmd/genspec"
+	callClient      = "go generate ./internal/api/genclient"
+	callSchema      = "go run ./cmd/genschema"
+	callVet         = "make vet"
+	callDocs        = "make check-docs"
+	callDashboard   = "make dashboard-check dashboard-smoke"
+)
+
+func TestPreCommitWithoutSwitchRunsEveryStep(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	f.changeEverything(t)
+	if out, err := f.commit(t); err != nil {
+		t.Fatalf("ordinary commit refused: %v\n%s", err, out)
+	}
+	f.requireCalls(t,
+		callBeads, callInventories, callFormat,
+		"make lint-changed LINT_CHANGED_SCOPE=staged LINT_FLAGS=--new-from-rev=HEAD --whole-files",
+		callCGO, callSpec, callClient, callSchema, callVet, callDocs,
+		"npm ci --silent", "npm run generate:client", callDashboard)
+}
+
+func TestPreCommitRefusesUnknownMode(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	f.changeEverything(t)
+	for _, mode := range []string{"lite", "Light", "light ", "1", "off"} {
+		out, err := f.commit(t, "GC_PRECOMMIT="+mode)
+		if err == nil || !strings.Contains(out, "GC_PRECOMMIT") || !strings.Contains(out, "light") {
+			t.Errorf("GC_PRECOMMIT=%q: err %v, output %q", mode, err, out)
+		}
+		f.requireCalls(t)
+	}
+	if head := f.git(t, "rev-parse", "HEAD"); head != f.base {
+		t.Error("a refused mode still committed")
+	}
+}
+
+func TestLightCommitFormatsAndNamesTheWholeRun(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	f.changeEverything(t)
+	out, err := f.commit(t, "GC_PRECOMMIT=light", "PLANT_AT=fmt-staged-go", `PLANT_DO=[ "$input" = alpha/alpha.go ]; printf 'package alpha\n\n// formatted\n' > alpha/alpha.go`)
+	if err != nil {
+		t.Fatalf("light commit refused: %v\n%s", err, out)
+	}
+	f.requireCalls(t, callBeads, callFormat)
+	if got := f.git(t, "show", "HEAD:alpha/alpha.go"); !strings.Contains(got, "// formatted") {
+		t.Errorf("the formatted file was not committed: %q", got)
+	}
+	last := out[strings.LastIndex(out, "\n")+1:]
+	for _, want := range []string{"inventories", "lint", "spec", "vet", "docs", "dashboard", "make check-range BASE="} {
+		if !strings.Contains(last, want) {
+			t.Errorf("last line %q does not name %q", last, want)
+		}
+	}
+}
+
+// Lint and vet of the hosted checks never read these files. The Go tool, and
+// not the file name, says which they are.
+func TestMacOnlyGoFiles(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	f.write(t, "alpha/probe_other.go", "package alpha\n")
+	f.write(t, "gone/only_darwin.go", "package gone\n")
+	f.write(t, "alpha/loosened.go", "//go:build darwin\n\npackage alpha\n")
+	f.git(t, "add", "-A")
+	f.git(t, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "more files")
+	base := f.git(t, "rev-parse", "HEAD")
+
+	f.git(t, "mv", "alpha/alpha.go", "alpha/moved_darwin.go")
+	f.git(t, "rm", "-q", "gone/only_darwin.go")
+	for path, build := range map[string]string{
+		"alpha/spawn_darwin.go": "", "alpha/spawn_darwin_test.go": "", "alpha/new.go": "",
+		"alpha/probe_other.go": "!linux", "alpha/loosened.go": "darwin || linux", "root_darwin.go": "",
+		"alpha/live_test.go": "integration", "alpha/spawn_windows.go": "", "alpha/spawn_linux.go": "",
+	} {
+		content := "package alpha\n\n// changed\n"
+		if build != "" {
+			content = "//go:build " + build + "\n\n" + content
+		}
+		f.write(t, path, content)
+	}
+	f.git(t, "add", "-A")
+	want := strings.Join([]string{
+		"alpha/loosened.go", "alpha/moved_darwin.go", "alpha/probe_other.go", "alpha/spawn_darwin.go",
+		"alpha/spawn_darwin_test.go", "gone/only_darwin.go", "root_darwin.go",
+	}, "\n")
+	script := filepath.Join(f.repo, "scripts", "mac-only-go-files")
+	if got, err := f.try(nil, script); err != nil || got != want {
+		t.Errorf("staged change: %v\n%s\nwant:\n%s", err, got, want)
+	}
+	f.git(t, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "change")
+	if got, err := f.try(nil, script, base); err != nil || got != want {
+		t.Errorf("range: %v\n%s\nwant:\n%s", err, got, want)
+	}
+	if got, err := f.try(nil, script); err != nil || got != "" {
+		t.Errorf("nothing staged: %v\n%s", err, got)
+	}
+}
+
+// The hosted checks leave some checks out. A light commit that touches one of
+// those runs it, or refuses where it cannot.
+func TestLightCommitRunsWhatOnlyThisMachineChecks(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		path, content string
+		want          []string
+	}{
+		{"scripts/check-inventories.py", "changed\n", []string{callBeads, callInventories}},
+		{"scripts/test_check_inventories.py", "changed\n", []string{callBeads, callInventories}},
+		{"scripts/test-integration-shard", "changed\n", []string{callBeads, callInventories}},
+		{"docs/reference/schema/supervisor-schema.txt", "changed\n", []string{callBeads, callCGO, callSchema}},
+		{"internal/supervisor/config.go", "package supervisor\n\ntype Config struct{}\n", []string{callBeads, callFormat, callCGO, callSchema}},
+		{"internal/docgen/schema.go", "package docgen\n", []string{callBeads, callFormat, callCGO, callSchema}},
+		{"internal/docgen/schema_test.go", "package docgen\n", []string{callBeads, callFormat}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			t.Parallel()
+			f := newHookModeFixture(t)
+			f.write(t, tc.path, tc.content)
+			if out, err := f.commit(t, "GC_PRECOMMIT=light", "UNAME=Linux"); err != nil {
+				t.Fatalf("light commit refused: %v\n%s", err, out)
+			}
+			f.requireCalls(t, tc.want...)
+		})
+	}
+
+	for name, change := range map[string]func(*testing.T, *hookModeFixture) []string{
+		"Mac-only file changed": func(t *testing.T, f *hookModeFixture) []string {
+			f.write(t, "alpha/spawn_darwin.go", "package alpha\n")
+			return []string{callBeads, callFormat}
+		},
+		"Mac-only file deleted": func(t *testing.T, f *hookModeFixture) []string {
+			f.git(t, "rm", "-q", "alpha/spawn_darwin.go")
+			return []string{callBeads}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newHookModeFixture(t)
+			first := change(t, f)
+			out, err := f.commit(t, "GC_PRECOMMIT=light", "UNAME=Linux")
+			if err == nil || !strings.Contains(out, "alpha/spawn_darwin.go") || !strings.Contains(out, "Mac") {
+				t.Fatalf("a machine that is not a Mac: err %v, output %s", err, out)
+			}
+			f.requireCalls(t, first...)
+			out, err = f.commit(t, "GC_PRECOMMIT=light",
+				"PLANT_AT=lint-changed", `PLANT_DO=[ "$(cat "$GC_PREPUSH_PACKAGE_DIRS")" = alpha ]`)
+			if err != nil || !strings.Contains(out, "alpha/spawn_darwin.go") {
+				t.Fatalf("on a Mac: err %v, output %s", err, out)
+			}
+			f.requireCalls(t, append(first, callCGO,
+				"make lint-changed LINT_CHANGED_SCOPE=tracked LINT_FLAGS=--allow-serial-runners --new-from-rev=HEAD --whole-files",
+				"go vet ./alpha")...)
+		})
+	}
+
+	for name, at := range map[string]string{"lint": "lint-changed", "vet": "go vet"} {
+		t.Run(name+" finding refuses the commit", func(t *testing.T) {
+			t.Parallel()
+			f := newHookModeFixture(t)
+			f.write(t, "alpha/spawn_darwin.go", "package alpha\n")
+			if out, err := f.commit(t, "GC_PRECOMMIT=light", "PLANT_AT="+at, "PLANT_DO=exit 1"); err == nil {
+				t.Errorf("committed despite the finding: %s", out)
+			}
+		})
+	}
+
+	t.Run("repaired schema is committed", func(t *testing.T) {
+		t.Parallel()
+		f := newHookModeFixture(t)
+		f.write(t, "internal/supervisor/config.go", "package supervisor\n\ntype Config struct{}\n")
+		const schema = "docs/reference/schema/supervisor-schema.txt"
+		if out, err := f.commit(t, "GC_PRECOMMIT=light", "PLANT_AT=genschema", "PLANT_DO=echo new > "+schema); err != nil {
+			t.Fatalf("light commit refused: %v\n%s", err, out)
+		}
+		if got := f.git(t, "show", "HEAD:"+schema); got != "new" {
+			t.Errorf("committed schema = %q", got)
+		}
+	})
+}
+
+func rangeCalls(base string) []string {
+	return []string{
+		callBeads, callCGO, callFormat, callSpec, callClient, callSchema,
+		"npm ci --silent", "npm run generate:client", callDashboard, callInventories,
+		"make lint-changed LINT_CHANGED_SCOPE=tracked LINT_CHANGED_REF=" + base +
+			" LINT_FLAGS=--allow-serial-runners --new-from-rev=" + base + " --whole-files",
+		callVet, callDocs,
+	}
+}
+
+// Every step a light commit leaves out must still refuse the finished change.
+func TestWholeRunAfterLightCommitCatchesEveryStep(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	f.changeEverything(t)
+	f.lightCommit(t)
+	head, tree := f.git(t, "rev-parse", "HEAD"), f.git(t, "rev-parse", "HEAD^{tree}")
+	// A caller's light setting must not make the whole run light.
+	out, err := f.checkRange(t, f.base, "GC_PRECOMMIT=light")
+	if err != nil {
+		t.Fatalf("clean change refused: %v\n%s", err, out)
+	}
+	f.requireCalls(t, rangeCalls(f.base)...)
+	want := "check-range: result=passed head=" + head + " tree=" + tree + " base=" + f.base
+	if last := out[strings.LastIndex(out, "\n")+1:]; last != want {
+		t.Errorf("last line = %q, want %q", last, want)
+	}
+
+	const dashboard = "internal/api/dashboardspa/"
+	for _, tc := range []struct{ step, at, do, named string }{
+		{"beads chain", callBeads, "exit 1", "beads chain"},
+		{"inventories", "check-inventories", "exit 1", "inventories"},
+		{"format", "fmt-staged-go", "echo '// formatted' >> alpha/alpha.go", "alpha/alpha.go"},
+		{"lint", "lint-changed", "exit 1", "lint"},
+		{"spec generator", "genspec", "echo new > docs/reference/schema/openapi.txt", "docs/reference/schema/openapi.txt"},
+		{"Go client", "genclient", "echo '// new' >> internal/api/genclient/client_gen.go", "internal/api/genclient/client_gen.go"},
+		{"schema docs", "genschema", "echo new > docs/reference/schema/supervisor-schema.json", "docs/reference/schema/supervisor-schema.json"},
+		{"vet", callVet, "exit 1", "vet"},
+		{"docs check", "check-docs", "exit 1", "docs"},
+		{"dashboard client", "generate:client", "echo new > shared/src/generated/gc-supervisor-client/client.ts", "gc-supervisor-client/client.ts"},
+		{"dashboard check", "dashboard-check", "exit 1", "dashboard"},
+		{"dashboard bundle", "dashboard-check", "echo new > " + dashboard + "dist/app.js", dashboard + "dist/app.js"},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			out, err := f.checkRange(t, f.base, "PLANT_AT="+tc.at, "PLANT_DO="+tc.do)
+			f.git(t, "checkout", "-q", "--", ".")
+			if err == nil {
+				t.Fatalf("planted fault passed: %s", out)
+			}
+			last := out[strings.LastIndex(out, "\n")+1:]
+			if !strings.HasPrefix(last, "check-range: result=failed") || !strings.Contains(last, "head="+head+" tree="+tree) {
+				t.Errorf("last line = %q", last)
+			}
+			if strings.Contains(out, "result=passed") || !strings.Contains(out, tc.named) {
+				t.Errorf("output does not name %q: %s", tc.named, out)
+			}
+		})
+	}
+}
+
+// On a Mac, GOOS=linux in the caller's environment would leave out the very
+// files that only this machine can check, and the run would still pass.
+func TestCallersEnvironmentCannotWeakenTheChecks(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	weak := []string{
+		"GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0", "GOFLAGS=-tags=other",
+		"GC_PREPUSH_PACKAGE_DIRS=/dev/null", "GC_PREPUSH_TAGGED_PACKAGES=/dev/null",
+	}
+	const native = `[ "$GOOS" = darwin ] && [ -z "${GOARCH-}${CGO_ENABLED-}${GOFLAGS-}" ]`
+	f.write(t, "alpha/spawn_darwin.go", "package alpha\n")
+	for _, at := range []string{"lint-changed", "go vet"} {
+		out, err := f.commit(t, append(weak, "GC_PRECOMMIT=light", "PLANT_AT="+at, "PLANT_DO="+native+` && [ "${GC_PREPUSH_PACKAGE_DIRS-}" != /dev/null ]`)...)
+		if err != nil {
+			t.Fatalf("light commit, %s: %v\n%s", at, err, out)
+		}
+		f.write(t, "alpha/spawn_darwin.go", "package alpha\n\n// again\n")
+	}
+	f.git(t, "checkout", "-q", "--", ".")
+	for _, at := range []string{"lint-changed", callVet, callSpec} {
+		out, err := f.checkRange(t, f.base, append(weak, "PLANT_AT="+at,
+			"PLANT_DO="+native+` && [ -z "${GC_PREPUSH_PACKAGE_DIRS-}${GC_PREPUSH_TAGGED_PACKAGES-}" ]`)...)
+		if err != nil {
+			t.Errorf("whole run, %s: %v\n%s", at, err, out)
+		}
+	}
+}
+
+// golangci-lint drops every finding of --new-from-rev when PWD reaches the
+// checkout through a symbolic link, as /var/tmp does on a Mac.
+func TestLintRunsInTheRealPathOfTheCheckout(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(f.repo, link); err != nil {
+		t.Fatal(err)
+	}
+	realPath := f.git(t, "rev-parse", "--show-toplevel")
+	f.repo = link
+	env := []string{"PWD=" + link, "PLANT_AT=lint-changed", `PLANT_DO=[ "$PWD" = "` + realPath + `" ]`}
+	f.write(t, "alpha/spawn_darwin.go", "package alpha\n")
+	if out, err := f.commit(t, append(env, "GC_PRECOMMIT=light")...); err != nil {
+		t.Fatalf("light commit: %v\n%s", err, out)
+	}
+	if out, err := f.checkRange(t, f.base, env...); err != nil {
+		t.Errorf("whole run: %v\n%s", err, out)
+	}
+}
+
+// The hosted docs check and the job that repairs its findings each keep a list
+// of the generator's files. A file missing from a list is checked by nobody.
+func TestGeneratedDocsListsMatchTheGenerator(t *testing.T) {
+	t.Parallel()
+	read := func(path string) string {
+		body, err := os.ReadFile(filepath.Join(repoRoot(t), path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	_, files, found := strings.Cut(read("cmd/genschema/main.go"), "files := []string{")
+	files, _, closed := strings.Cut(files, "}")
+	if !found || !closed {
+		t.Fatal("cmd/genschema no longer lists its files")
+	}
+	check, repair := read("scripts/check-generated-docs-drift.sh"), read("scripts/docs-autofix-push.sh")
+	for _, file := range strings.FieldsFunc(files, func(r rune) bool { return strings.ContainsRune("\", \t\n", r) }) {
+		if !strings.Contains(check, "\n    "+file+"\n") {
+			t.Errorf("scripts/check-generated-docs-drift.sh does not check %s", file)
+		}
+		if !strings.Contains(repair, "\n        "+file+") return 0 ;;\n") {
+			t.Errorf("scripts/docs-autofix-push.sh does not allow %s", file)
+		}
+	}
+}
+
+func TestWholeRunStopsAtARepairBeforeTheSlowChecks(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	f.write(t, "alpha/alpha.go", "package alpha\n\nfunc Value() {}\n")
+	f.lightCommit(t)
+	// The generator also writes a file that no commit carries yet.
+	out, err := f.checkRange(t, f.base, "PLANT_AT=genspec", "PLANT_DO=echo new > "+hookModeSpec+"; echo new > docs/reference/schema/events.json")
+	if err == nil || !strings.Contains(out, hookModeSpec) || !strings.Contains(out, "docs/reference/schema/events.json") {
+		t.Fatalf("repair not reported: err %v, output %s", err, out)
+	}
+	f.requireCalls(t, callBeads, callCGO, callFormat, callSpec, callClient, callSchema,
+		"npm ci --silent", "npm run generate:client")
+	if staged := f.git(t, "diff", "--cached", "--name-only"); staged != "" {
+		t.Errorf("the whole run staged %s", staged)
+	}
+	if got := f.git(t, "diff", "--name-only"); got != hookModeSpec {
+		t.Errorf("the repair was not left for review: %q", got)
+	}
+}
+
+// The checker reads the committed files, so a finding that is already in a
+// commit is refused on a clean tree.
+func TestWholeRunLintsACommittedChange(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	lint := filepath.Join(f.bin, "golangci-lint")
+	writeExecutable(t, lint, `#!/usr/bin/env bash
+for package in "$@"; do
+  case "$package" in ./*) if grep -n 'planted fault' "$package"/*.go; then exit 1; fi ;; esac
+done
+`)
+	realMake, err := exec.LookPath("make")
+	if err != nil {
+		t.Fatal(err)
+	}
+	delegate := []string{
+		"PLANT_AT=lint-changed",
+		"PLANT_DO=exec '" + realMake + "' -f '" + filepath.Join(repoRoot(t), "Makefile") + "' GOLANGCI_LINT='" + lint + `' SYS_USR_CGO_FALLBACK=0 "$@"`,
+	}
+	f.write(t, "alpha/alpha.go", "package alpha\n\n// planted fault\n")
+	f.lightCommit(t)
+	f.write(t, "README.md", "a later commit\n")
+	f.lightCommit(t)
+	if status := f.git(t, "status", "--porcelain"); status != "" {
+		t.Fatalf("tree is not clean: %s", status)
+	}
+	if out, err := f.checkRange(t, f.base, delegate...); err == nil || !strings.Contains(out, "planted fault") {
+		t.Fatalf("committed finding passed: err %v, output %s", err, out)
+	}
+	f.write(t, "alpha/alpha.go", "package alpha\n\n// repaired\n")
+	f.lightCommit(t)
+	if out, err := f.checkRange(t, f.base, delegate...); err != nil {
+		t.Fatalf("repaired change refused: %v\n%s", err, out)
+	}
+}
+
+func TestWholeRunSelectsDeletedAndMovedFiles(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*testing.T, *hookModeFixture){
+		"deleted": func(t *testing.T, f *hookModeFixture) { f.git(t, "rm", "-q", "alpha/alpha.go") },
+		"moved":   func(t *testing.T, f *hookModeFixture) { f.git(t, "mv", "alpha/alpha.go", "alpha/beta.go") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newHookModeFixture(t)
+			change(t, f)
+			f.lightCommit(t)
+			if out, err := f.checkRange(t, f.base); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			calls := f.calls(t)
+			for _, want := range []string{callInventories, callFormat, callSpec, callSchema, callVet} {
+				if !slices.Contains(calls, want) {
+					t.Errorf("%q did not run: %v", want, calls)
+				}
+			}
+		})
+	}
+}
+
+func TestWholeRunRefusesWhatItCannotVouchFor(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	f.write(t, "alpha/alpha.go", "package alpha\n\nfunc Value() {}\n")
+	f.lightCommit(t)
+	head := f.git(t, "rev-parse", "HEAD")
+	unrelated := f.git(t, "commit-tree", "HEAD^{tree}", "-m", "unrelated")
+	refused := func(t *testing.T, base, want string, env ...string) {
+		t.Helper()
+		out, err := f.checkRange(t, base, env...)
+		if err == nil || !strings.Contains(out, want) || strings.Contains(out, "result=passed") {
+			t.Errorf("base %q: err %v, output %q, want %q", base, err, out, want)
+		}
+	}
+	for name, base := range map[string]string{
+		"missing": "", "ref": "main", "short": f.base[:12], "option": "--all",
+	} {
+		t.Run("base "+name, func(t *testing.T) { refused(t, base, "40-hex"); f.requireCalls(t) })
+	}
+	t.Run("base unknown", func(t *testing.T) { refused(t, strings.Repeat("1", 40), "git fetch"); f.requireCalls(t) })
+	t.Run("base not an ancestor", func(t *testing.T) { refused(t, unrelated, "not an ancestor"); f.requireCalls(t) })
+
+	for name, dirty := range map[string]func(){
+		"edited":    func() { f.write(t, "README.md", "x\n"); f.git(t, "add", "README.md") },
+		"unstaged":  func() { f.write(t, "alpha/alpha.go", "package alpha\n") },
+		"untracked": func() { f.write(t, "alpha/new.go", "package alpha\n") },
+	} {
+		t.Run("tree "+name, func(t *testing.T) {
+			dirty()
+			refused(t, f.base, "not clean")
+			f.requireCalls(t)
+			f.git(t, "reset", "-q", "--hard")
+			f.git(t, "clean", "-qfd")
+		})
+	}
+
+	t.Run("commit made while it runs", func(t *testing.T) {
+		refused(t, f.base, "moved", "PLANT_AT="+callVet, "PLANT_DO=git -c core.hooksPath=/dev/null commit -q --allow-empty -m later")
+		f.git(t, "reset", "-q", "--hard", head)
+	})
+	t.Run("file edited while it runs", func(t *testing.T) {
+		refused(t, f.base, "alpha/alpha.go", "PLANT_AT="+callVet, "PLANT_DO=echo '// later' >> alpha/alpha.go")
+		f.git(t, "reset", "-q", "--hard", head)
+	})
+	t.Run("Mac-only file on another machine", func(t *testing.T) {
+		f.write(t, "alpha/spawn_darwin.go", "package alpha\n")
+		f.lightCommit(t)
+		refused(t, f.base, "alpha/spawn_darwin.go", "UNAME=Linux")
+		if out, err := f.checkRange(t, f.base); err != nil {
+			t.Errorf("refused on a Mac: %v\n%s", err, out)
+		}
+	})
+}
+
+func TestWholeRunSaysWhenThereIsNothingToCheck(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	out, err := f.checkRange(t, f.base)
+	if err != nil || !strings.Contains(out, "result=empty") || strings.Contains(out, "result=passed") {
+		t.Errorf("err %v, output %q", err, out)
+	}
+	f.requireCalls(t)
+}
+
+func TestWholeRunNeedsNPMForADashboardChange(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	f.write(t, "internal/api/dashboardspa/web/frontend/src/app.ts", "changed\n")
+	f.lightCommit(t)
+	path := restrictedPathWithoutNpm(t, map[string]string{"make": "#!/bin/sh\n"})
+	out, err := f.checkRange(t, f.base, "PATH="+path)
+	if err == nil || !strings.Contains(out, "npm") || strings.Contains(out, "result=passed") {
+		t.Errorf("the dashboard steps were skipped: err %v, output %s", err, out)
+	}
+}
+
+// Without bazel the inventory check leaves the BUILD files out and still
+// passes. Nobody may read "passed" for them, so the last line has to say it.
+func TestWholeRunNamesTheBuildCheckThatDidNotRun(t *testing.T) {
+	t.Parallel()
+	const note = ` note="BUILD CHECK NOT RUN: no bazel on this machine"`
+	f := newHookModeFixture(t)
+	f.write(t, "README.md", "changed\n")
+	f.lightCommit(t)
+	docsOnly := f.git(t, "rev-parse", "HEAD")
+	f.write(t, "alpha/BUILD.bazel", "changed\n")
+	f.lightCommit(t)
+	noBazel := "PATH=" + restrictedPathWithoutNpm(t, map[string]string{
+		"uname": "#!/bin/sh\necho Darwin\n",
+		"make":  "#!/bin/sh\necho \"make $*\"\ncase \"$*\" in *\"${PLANT_AT:-no such call}\"*) exit 1 ;; esac\n",
+	})
+	lastLine := func(out string) string { return out[strings.LastIndex(out, "\n")+1:] }
+
+	out, err := f.checkRange(t, f.base, noBazel)
+	if err != nil || !strings.Contains(out, "check-inventories") {
+		t.Errorf("without bazel the other inventory checks still count: err %v, output %s", err, out)
+	}
+	if last := lastLine(out); !strings.HasPrefix(last, "check-range: result=passed ") || !strings.HasSuffix(last, note) {
+		t.Errorf("the last line hides the missing BUILD check: %s", last)
+	}
+
+	out, err = f.checkRange(t, f.base, noBazel, "PLANT_AT=check-docs")
+	if last := lastLine(out); err == nil || !strings.HasSuffix(last, ` step="docs check"`+note) {
+		t.Errorf("a failed run has to name both: err %v, last line %s", err, last)
+	}
+
+	out, err = f.checkRange(t, f.base)
+	if err != nil || strings.Contains(out, "NOT RUN") {
+		t.Errorf("with bazel: err %v, output %s", err, out)
+	}
+
+	f.git(t, "switch", "-q", "--detach", docsOnly)
+	out, err = f.checkRange(t, f.base, noBazel)
+	if err != nil || strings.Contains(out, "NOT RUN") {
+		t.Errorf("this change does not call for the BUILD check: err %v, output %s", err, out)
+	}
+}
+
+func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	f.write(t, "README.md", "changed\n")
+	f.lightCommit(t)
+	// The Makefile puts $(GOROOT)/bin first on PATH. An empty GOROOT makes that
+	// /bin, and where /bin has a make it would hide the recording one.
+	goroot, err := f.try(nil, "go", "env", "GOROOT")
+	if err != nil || goroot == "" {
+		t.Fatalf("go env GOROOT: %v: %q", err, goroot)
+	}
+	run := func(args ...string) (string, error) {
+		f.reset(t)
+		cmd := makeCommand(append([]string{"--no-print-directory", "-f", filepath.Join(repoRoot(t), "Makefile"), "SYS_USR_CGO_FALLBACK=0", "check-range"}, args...)...)
+		cmd.Dir, cmd.Env = f.repo, append(slices.Clone(f.env), "GOROOT="+goroot, "PLANT_AT=check-docs", `PLANT_DO=[ -z "${MAKEFLAGS-}" ]`)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	// The caller's Make options must not reach the checks: -i ignores errors.
+	if out, err := run("BASE="+f.base, "-i"); err != nil || !strings.Contains(out, "result=passed") {
+		t.Errorf("err %v, output %s", err, out)
+	}
+	f.requireCalls(t, callBeads, callDocs)
+	for _, args := range [][]string{nil, {"BASE=x'; echo injected #"}} {
+		if out, err := run(args...); err == nil || !strings.Contains(out, "40-hex") || strings.Contains(out, "\ninjected") {
+			t.Errorf("%v: err %v, output %s", args, err, out)
+		}
+	}
+}
