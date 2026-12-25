@@ -1,6 +1,7 @@
 package sling
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -2238,7 +2239,7 @@ func reopenForReassign(beadID string, deps SlingDeps) error {
 	if err != nil || store == nil {
 		return err
 	}
-	return reopenForReassignInStore(store, beadID, b)
+	return reopenForReassignInStore(store, beadID, b, deps.Actor)
 }
 
 // beadStoreForAssignment finds the bead in the primary or source-workflow
@@ -2301,13 +2302,13 @@ func validateReassignState(beadID string, b beads.Bead) error {
 }
 
 // reopenForReassignInStore clears holds, prior work outcomes and the ended run's
-// record in one update.
+// record in one update, which also logs what it cleared of that record.
 // An in_progress bead must be released by its owner before it can be reassigned.
-func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead) error {
+func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead, actor string) error {
 	if err := validateReassignState(beadID, b); err != nil {
 		return err
 	}
-	err := updateReassignment(store, beadID, b, reassignmentRelease(b))
+	err := updateReassignment(store, beadID, b, actor)
 	var conflict *beads.PreconditionFailedError
 	if !errors.As(err, &conflict) {
 		return err
@@ -2325,11 +2326,13 @@ func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead) er
 	if current.Status != b.Status || current.Assignee != b.Assignee {
 		return fmt.Errorf("bead %s changed status or assignee during reassignment (now %s, assigned to %q): %w", beadID, current.Status, current.Assignee, err)
 	}
-	return updateReassignment(store, beadID, current, reassignmentRelease(current))
+	return updateReassignment(store, beadID, current, actor)
 }
 
-// reassignmentRelease is the write that releases b as it was read.
-func reassignmentRelease(b beads.Bead) beads.UpdateOpts {
+// reassignmentRelease is the write that releases b as it was read. What it clears
+// of the ended run's record it adds to the ticket's reassign log, so the old values
+// stay readable on the ticket in every store.
+func reassignmentRelease(b beads.Bead, actor string) beads.UpdateOpts {
 	var update beads.UpdateOpts
 	if strings.TrimSpace(b.Assignee) != "" {
 		empty := ""
@@ -2354,19 +2357,33 @@ func reassignmentRelease(b beads.Bead) beads.UpdateOpts {
 	}
 	update.Metadata[beadmeta.WorkOutcomeMetadataKey] = ""
 	update.Metadata[beadmeta.WorkCommitMetadataKey] = ""
-	// The write is conditional on this read, so the run-record keys the read saw
-	// are all there are to clear.
+	// Only the run-record keys this read saw are cleared, and the values it saw go
+	// in the log line.
+	var cleared strings.Builder
 	for _, key := range RunRecordMetadataKeys {
-		if b.Metadata[key] != "" {
+		if old := b.Metadata[key]; old != "" {
 			update.Metadata[key] = ""
+			fmt.Fprintf(&cleared, " %s=%q", key, old)
 		}
+	}
+	if cleared.Len() > 0 {
+		line := fmt.Sprintf("%s reassigned by %s; cleared%s",
+			time.Now().UTC().Format(time.RFC3339), cmp.Or(strings.TrimSpace(actor), "an unnamed caller"), cleared.String())
+		if log := b.Metadata[beadmeta.ReassignLogMetadataKey]; log != "" {
+			line = log + "\n" + line
+		}
+		update.Metadata[beadmeta.ReassignLogMetadataKey] = line
 	}
 	return update
 }
 
-func updateReassignment(store beads.Store, beadID string, expected beads.Bead, update beads.UpdateOpts) error {
+// updateReassignment releases beadID while it is still as expected was read. Where
+// the store guards only the assignment, the release is built from the store's own
+// later read, whose metadata may be newer than expected's. Such a store does not
+// fence a metadata edit made between that read and the write.
+func updateReassignment(store beads.Store, beadID string, expected beads.Bead, actor string) error {
 	if writer, ok := beads.ConditionalWriterFor(store); ok {
-		err := writer.UpdateIfMatch(beadID, expected.Revision, update)
+		err := writer.UpdateIfMatch(beadID, expected.Revision, reassignmentRelease(expected, actor))
 		if !errors.Is(err, beads.ErrConditionalWriteUnsupported) {
 			return err
 		}
@@ -2382,7 +2399,7 @@ func updateReassignment(store beads.Store, beadID string, expected beads.Bead, u
 		if current.Status != expected.Status || current.Assignee != expected.Assignee {
 			return fmt.Errorf("bead %s changed status or assignee during reassignment (now %s, assigned to %q)", beadID, current.Status, current.Assignee)
 		}
-		updated, err := writer.UpdateIfAssignmentMatches(beadID, current, update)
+		updated, err := writer.UpdateIfAssignmentMatches(beadID, current, reassignmentRelease(current, actor))
 		if err != nil {
 			return err
 		}
@@ -2411,7 +2428,8 @@ var ParkReleaseMetadataKeys = []string{
 
 // RunRecordMetadataKeys are what an ended run leaves on the ticket it held: the
 // session that claimed it, when, and how that run ended. A --reassign clears
-// them before routing, so the next round starts without a dead session's record.
+// them before routing, so the next round starts without a dead session's record,
+// and keeps their old values in beadmeta.ReassignLogMetadataKey.
 // The ticket's branch and last pool slot are kept: the next worker continues from
 // them.
 var RunRecordMetadataKeys = []string{

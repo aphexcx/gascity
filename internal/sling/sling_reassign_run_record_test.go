@@ -1,12 +1,17 @@
 package sling
 
 import (
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -47,6 +52,9 @@ func assertRunRecordCleared(t *testing.T, store beads.Store) {
 	for _, key := range RunRecordMetadataKeys {
 		if v := got.Metadata[key]; v != "" {
 			t.Errorf("%s: %s = %q after --reassign, want cleared", id, key, v)
+		}
+		if want := key + "=" + strconv.Quote(endedRunRecord()[key]); !strings.Contains(got.Metadata[beadmeta.ReassignLogMetadataKey], want) {
+			t.Errorf("%s: reassign log %q does not keep %s", id, got.Metadata[beadmeta.ReassignLogMetadataKey], want)
 		}
 	}
 	for key, want := range map[string]string{
@@ -199,13 +207,13 @@ func TestBatchReassignOfAnAttachedChildSaysItWasReleased(t *testing.T) {
 // a run-record key written in between is cleared too.
 func TestReassignReleaseClearsARunRecordWrittenAfterTheRead(t *testing.T) {
 	read := beads.Bead{ID: "wk-1", Status: "open"}
-	if _, ok := reassignmentRelease(read).Metadata[beadmeta.OutcomeMetadataKey]; ok {
+	if _, ok := reassignmentRelease(read, "sess-caller").Metadata[beadmeta.OutcomeMetadataKey]; ok {
 		t.Fatal("the release writes a key the ticket does not carry")
 	}
 	store := &conflictOnceStore{MemStore: beads.NewMemStoreFrom(0, []beads.Bead{
 		{ID: "wk-1", Title: "work", Type: "task", Status: "open", Metadata: map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomeFail}},
 	}, nil)}
-	if err := reopenForReassignInStore(store, "wk-1", read); err != nil {
+	if err := reopenForReassignInStore(store, "wk-1", read, "sess-caller"); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.Get("wk-1")
@@ -214,6 +222,9 @@ func TestReassignReleaseClearsARunRecordWrittenAfterTheRead(t *testing.T) {
 	}
 	if v := got.Metadata[beadmeta.OutcomeMetadataKey]; v != "" || store.writes != 2 {
 		t.Fatalf("gc.outcome = %q after %d writes, want it cleared by the retry", v, store.writes)
+	}
+	if log := got.Metadata[beadmeta.ReassignLogMetadataKey]; !strings.Contains(log, `gc.outcome="fail"`) {
+		t.Errorf("reassign log = %q, want the value the retry cleared", log)
 	}
 }
 
@@ -230,4 +241,97 @@ func (s *conflictOnceStore) UpdateIfMatch(id string, _ int64, opts beads.UpdateO
 		return &beads.PreconditionFailedError{}
 	}
 	return s.Update(id, opts)
+}
+
+// reassignLogLines splits a ticket's reassign log and returns each line without
+// its time, which must lie between since and now.
+func reassignLogLines(t *testing.T, store beads.Store, id string, since time.Time) []string {
+	t.Helper()
+	b, err := store.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := b.Metadata[beadmeta.ReassignLogMetadataKey]
+	if log == "" {
+		return nil
+	}
+	lines := strings.Split(log, "\n")
+	for i, line := range lines {
+		stamp, rest, _ := strings.Cut(line, " ")
+		at, err := time.Parse(time.RFC3339, stamp)
+		if err != nil || at.Before(since.Truncate(time.Second)) || at.After(time.Now()) {
+			t.Errorf("line %q: time %q is not the time of the reassignment (%v)", line, stamp, err)
+		}
+		lines[i] = rest
+	}
+	return lines
+}
+
+// What --reassign clears is written to the ticket in the same update: who
+// reassigned it, when, and every old value. A later --reassign adds its own line
+// and keeps the earlier ones.
+func TestReassignLogKeepsEveryClearedValue(t *testing.T) {
+	for name, open := range map[string]func(*testing.T) (beads.Store, error){
+		"memory": func(*testing.T) (beads.Store, error) { return beads.NewMemStore(), nil },
+		"file": func(t *testing.T) (beads.Store, error) {
+			return beads.OpenFileStore(fsys.OSFS{}, filepath.Join(t.TempDir(), "beads.json"))
+		},
+		"sqlite": func(t *testing.T) (beads.Store, error) { return beads.OpenSQLiteStore(t.TempDir()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			since := time.Now()
+			store, err := open(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if closer, ok := store.(interface{ CloseStore() error }); ok {
+				t.Cleanup(func() {
+					if err := closer.CloseStore(); err != nil {
+						t.Errorf("closing the store: %v", err)
+					}
+				})
+			}
+			work, err := store.Create(beads.Bead{Title: "work", Type: "task", Metadata: endedRunRecord()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), newFakeRunner().run)
+			deps.Store = store
+			opts := testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}, work.ID)
+			opts.Reassign, opts.NoConvoy = true, true
+			reassign := func(actor string) {
+				t.Helper()
+				deps.Actor = actor
+				if _, err := DoSling(opts, deps, store); err != nil {
+					t.Fatalf("DoSling: %v", err)
+				}
+			}
+
+			want := []string{`reassigned by sess-one; cleared gc.session_id="sess-ended" gc.sessionId="sess-ended" ` +
+				`gc.session_name="worker-sess-ended" gc.sessionName="worker-sess-ended" gc.claimed_at="2026-12-14T03:18:19Z" ` +
+				`gc.outcome="fail" gc.failure_class="upstream-pin-pending"`}
+			reassign("sess-one")
+			if got := reassignLogLines(t, store, work.ID, since); !slices.Equal(got, want) {
+				t.Fatalf("reassign log = %q, want %q", got, want)
+			}
+
+			// Nothing is left to clear, so nothing is added.
+			reassign("sess-idle")
+			if got := reassignLogLines(t, store, work.ID, since); !slices.Equal(got, want) {
+				t.Fatalf("reassign log after a release that cleared nothing = %q, want %q", got, want)
+			}
+
+			if err := store.SetMetadataBatch(work.ID, map[string]string{
+				beadmeta.SessionIDMetadataKey:    "sess-next",
+				beadmeta.FailureClassMetadataKey: "line one\nsays \"no\"",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, `reassigned by sess-two; cleared gc.session_id="sess-next" gc.failure_class="line one\nsays \"no\""`)
+			reassign("sess-two")
+			if got := reassignLogLines(t, store, work.ID, since); !slices.Equal(got, want) {
+				t.Fatalf("reassign log = %q, want %q", got, want)
+			}
+		})
+	}
 }

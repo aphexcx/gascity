@@ -794,7 +794,7 @@ func TestDoHookClaimStampsWorkBranch(t *testing.T) {
 // TestDoHookClaimSkipsStampWhenBranchUnchanged guards the idempotent path: a
 // claim whose bead already carries the resolved branch AND a prior
 // gc.claimed_at performs no stamp write. gc.claimed_at must be preset here too
-// (write-once): without it, this bead's "first claim" would always add the
+// (stamped only when absent): without it, this bead's "first claim" would always add the
 // key to the patch and falsely fail the "no write" assertion.
 func TestDoHookClaimSkipsStampWhenBranchUnchanged(t *testing.T) {
 	var stampCalls int

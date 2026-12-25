@@ -141,6 +141,9 @@ type SlingDeps struct {
 	// Events records best-effort current execution facts after graph workflow
 	// materialization. Nil leaves sling event-silent.
 	Events events.Recorder
+	// Actor names who asked for this sling, for the line a --reassign leaves on
+	// the ticket: the calling session, or the surface when no session is known.
+	Actor string
 	// ExecutionWorkStore, when set, is the work-store leg execution-fact
 	// projection reads through instead of Store. On a split-store city the
 	// launch beads a convoy tracks may be resident in a per-rig store, so the

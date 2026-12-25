@@ -1971,10 +1971,10 @@ func hookClaimThroughStore(beadID, assignee string, claim func() (beads.Bead, bo
 // bead to its work that the close gate later reads, ADR-0009) plus the durable
 // session back-reference gc.session_id / gc.session_name (#2843) so the dashboard
 // run-detail can resolve which session executed a pool step after the transient
-// Assignee is cleared on close, plus gc.claimed_at (OBS-001), the write-once claim
-// timestamp that feeds the created→claimed and claimed→started latency-watch
-// transitions. graphroute leaves pool steps unbound at route time, deferring the
-// session binding to this claim (graphroute.go:200-203).
+// Assignee is cleared on close, plus gc.claimed_at (OBS-001), the claim timestamp
+// that feeds the created→claimed and claimed→started latency-watch transitions.
+// graphroute leaves pool steps unbound at route time, deferring the session binding
+// to this claim (graphroute.go:200-203).
 //
 // The patch is compare-and-skipped against the bead's current metadata and the
 // write is issued only when at least one key actually changes: this runs again on
@@ -1983,9 +1983,9 @@ func hookClaimThroughStore(beadID, assignee string, claim func() (beads.Bead, bo
 // (the cache-reconcile flood class). gc.claimed_at is the one key in this patch
 // that cannot use "differs from current → overwrite" — time.Now() differs from any
 // stored value on every tick by construction, so it would defeat the compare-and-
-// skip guard by itself. hookClaimIdentityPatch instead treats it as write-once:
-// stamped only when absent, never touched again once set. Best-effort: a missing
-// repo, detached HEAD, absent session, or write error never blocks the claim.
+// skip guard by itself. hookClaimIdentityPatch instead stamps it only when absent
+// and leaves a value that is there alone. Best-effort: a missing repo, detached
+// HEAD, absent session, or write error never blocks the claim.
 func stampHookClaimIdentity(bead beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (beads.Bead, bool) {
 	patch := hookClaimIdentityPatch(bead, opts, ops, dir)
 	sessionID := hookClaimSessionID(opts.Env)
@@ -2053,9 +2053,10 @@ func hookClaimLifecycleCandidate(bead beads.Bead, opts hookClaimOptions) bool {
 // canonical key while the legacy key disagrees is a state worktreeSpecForBead
 // refuses outright.
 //
-// gc.claimed_at (OBS-001) is differently shaped from all of those: it is
-// WRITE-ONCE, stamped only when absent from the bead's current metadata and never
-// touched again. A naive claimed_at = now() would differ from
+// gc.claimed_at (OBS-001) is differently shaped from all of those: this patch
+// stamps it only when absent from the bead's current metadata and never overwrites
+// it. It goes absent again when `gc sling --reassign` clears it, and the next claim
+// then stamps a new time. A naive claimed_at = now() would differ from
 // the stored value on every tick by construction and defeat the compare-and-skip
 // protection the rest of this function relies on (see stampHookClaimIdentity's doc
 // comment on the flood-class risk). It is also unconditional across control and
