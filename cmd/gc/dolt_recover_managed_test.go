@@ -1143,6 +1143,76 @@ func TestRecoverManagedDoltInconclusiveHealthWaitsTheBusyMinute(t *testing.T) {
 	}
 }
 
+// Only a completed question to the store starts the busy minute. A recovery
+// that runs out of its own time before that has learned nothing about the
+// store, and leaves the minute as it found it.
+func TestRecoverManagedDoltBusyMinuteNeedsACompletedQuestion(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stalePort bool          // ask for a port that is not the store's
+		answersIn time.Duration // the recovery itself has 30 s
+		wantAsked int
+		wantBusy  bool
+	}{
+		{name: "never asked", stalePort: true, answersIn: time.Minute},
+		{name: "no answer in time", answersIn: time.Minute, wantAsked: 1},
+		{name: "slow answer in time", answersIn: managedDoltSQLCommandTimeout, wantAsked: 1, wantBusy: true},
+	} {
+		for _, streak := range []string{"no streak", "older streak"} {
+			t.Run(tc.name+"/"+streak, func(t *testing.T) {
+				f := newBusyRecoveryFixture(t)
+				want := ""
+				if streak == "older streak" {
+					want = f.now.Add(-managedDoltBusyLimit/2).Format(time.RFC3339Nano) + "\n"
+					if err := os.WriteFile(f.stamp, []byte(want), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else if tc.wantBusy {
+					want = f.now.Format(time.RFC3339Nano) + "\n"
+				}
+				port := f.port
+				if tc.stalePort {
+					port = reserveRandomTCPPort(t)
+					// Recovery still finds the store here. Its search for a moved
+					// server does not, and so spends no seconds on this host's
+					// processes.
+					moved := filepath.Join(f.city, "state.json")
+					if err := os.Rename(providerManagedDoltStatePath(f.city), moved); err != nil {
+						t.Fatal(err)
+					}
+					t.Setenv("GC_DOLT_STATE_FILE", moved)
+				}
+				synctest.Test(t, func(t *testing.T) {
+					asked := 0
+					report, calls, err := f.attempt(port, func(port string) probeAnswer {
+						if port == strconv.Itoa(f.port) {
+							asked++
+						}
+						<-time.After(tc.answersIn)
+						return probeAnswer{err: context.DeadlineExceeded}
+					}, nil)
+					<-time.After(tc.answersIn) // Let a late answer return inside the virtual clock.
+					synctest.Wait()
+					if asked != tc.wantAsked || calls != "" || report.Busy != tc.wantBusy || !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("store asked %d times, calls=%q report=%+v err=%v, want asked %d times, nothing done, busy %t",
+							asked, calls, report, err, tc.wantAsked, tc.wantBusy)
+					}
+					if report.Port != f.port {
+						t.Errorf("recovery judged port %d, want the recorded store's %d", report.Port, f.port)
+					}
+					if outOfTime := strings.Contains(fmt.Sprint(err), "managed dolt recovery decision"); outOfTime == tc.wantBusy {
+						t.Errorf("err = %v, want the recovery decision named: %t", err, !tc.wantBusy)
+					}
+					got, err := os.ReadFile(f.stamp)
+					if string(got) != want || (err != nil && !os.IsNotExist(err)) {
+						t.Errorf("busy-since = %q (read error %v), want %q", got, err, want)
+					}
+				})
+			})
+		}
+	}
+}
+
 // The check that a slow server still listens dials too, and can fail on the
 // client's side. Only a refusal says that nobody listens.
 func TestRecoverManagedDoltPresenceDialFailsOnTheClientSide(t *testing.T) {

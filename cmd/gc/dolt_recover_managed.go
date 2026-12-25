@@ -199,7 +199,9 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		if probeErr == nil {
 			probeErr = fmt.Errorf("health check inconclusive: query ready %t, read-only %q", health.QueryReady, health.ReadOnly)
 		}
-		if recorded.PID > 0 && !managedDoltPortRefuses(ctx, host, port) && !managedDoltBusyExpired(layout) {
+		// A recovery out of its own time has no answer to count against the
+		// server. The check after the switch ends it.
+		if ctx.Err() == nil && recorded.PID > 0 && !managedDoltPortRefuses(ctx, host, port) && !managedDoltBusyExpired(layout) {
 			report.Busy, report.HadPID, report.PID = true, true, recorded.PID
 			return report, fmt.Errorf("managed dolt busy, deferring recovery: %w", probeErr)
 		}
