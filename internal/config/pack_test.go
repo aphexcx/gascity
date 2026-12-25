@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -5478,15 +5479,54 @@ source = "../roles"
 		t.Fatalf("LoadPackForLint: %v", err)
 	}
 	const wantSubstring = "does not apply to a pack's own [imports.*] agents"
+	wantPrefix := filepath.Join(dir, "packs", "local", "pack.toml") + ": "
 	found := false
 	for _, w := range loaded.Warnings {
 		if strings.Contains(w, wantSubstring) {
+			if !strings.HasPrefix(w, wantPrefix) {
+				t.Fatalf("warning = %q, want prefix %q", w, wantPrefix)
+			}
 			found = true
 			break
 		}
 	}
 	if !found {
 		t.Fatalf("warnings = %#v, want one containing %q", loaded.Warnings, wantSubstring)
+	}
+}
+
+func TestLoadWithIncludes_TwinPacksUnusedAgentDefaultsEmitDistinctWarnings(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "city.toml", "[workspace]\nname = \"twin\"\n")
+	writeFile(t, dir, "packs/first-sub/pack.toml", "[pack]\nname = \"first-sub\"\nschema = 2\n\n[[agent]]\nname = \"w\"\nstart_command = \"true\"\n")
+	writeFile(t, dir, "packs/firstdef/pack.toml", "[pack]\nname = \"firstdef\"\nschema = 2\n\n[agent_defaults]\nprovider = \"claude\"\n\n[imports.sub]\nsource = \"../first-sub\"\n")
+	writeFile(t, dir, "packs/second-sub/pack.toml", "[pack]\nname = \"second-sub\"\nschema = 2\n\n[[agent]]\nname = \"w\"\nstart_command = \"true\"\n")
+	writeFile(t, dir, "packs/seconddef/pack.toml", "[pack]\nname = \"seconddef\"\nschema = 2\n\n[agent_defaults]\nprovider = \"claude\"\n\n[imports.sub]\nsource = \"../second-sub\"\n")
+	writeFile(t, dir, "pack.toml", fmt.Sprintf("[pack]\nname = \"twin\"\nschema = 2\n\n[imports.firstdef]\nsource = %q\n\n[imports.seconddef]\nsource = %q\n",
+		filepath.Join(dir, "packs", "firstdef"), filepath.Join(dir, "packs", "seconddef")))
+
+	_, prov, err := LoadWithIncludes(fsys.OSFS{}, filepath.Join(dir, "city.toml"))
+	if err != nil {
+		t.Fatalf("LoadWithIncludes: %v", err)
+	}
+
+	firstPath := filepath.Join(dir, "packs", "firstdef", "pack.toml")
+	secondPath := filepath.Join(dir, "packs", "seconddef", "pack.toml")
+	var matched []string
+	var sawFirst, sawSecond bool
+	for _, w := range prov.Warnings {
+		if strings.Contains(w, "does not apply to a pack's own [imports.*] agents") {
+			matched = append(matched, w)
+			if strings.HasPrefix(w, firstPath+": ") {
+				sawFirst = true
+			}
+			if strings.HasPrefix(w, secondPath+": ") {
+				sawSecond = true
+			}
+		}
+	}
+	if len(matched) != 2 || !sawFirst || !sawSecond {
+		t.Fatalf("matched agent_defaults warnings = %#v, want 2 distinct warnings prefixed with %q and %q", matched, firstPath+": ", secondPath+": ")
 	}
 }
 
