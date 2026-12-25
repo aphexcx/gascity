@@ -333,6 +333,30 @@ func TestIsGoTestExecutableLeavesProductionBinariesAlone(t *testing.T) {
 	}
 }
 
+// A production gc starts its pollers by starting its own file again, so being
+// the running executable must not be enough for a refusal: the stand-in here is
+// this very file under gc's name, and only the test flags are missing.
+func TestIsGoTestExecutableLetsARunningProductionBinaryStartItself(t *testing.T) {
+	orig := runningGoTest
+	t.Cleanup(func() { runningGoTest = orig })
+	runningGoTest = func() bool { return false }
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	production := filepath.Join(t.TempDir(), "gc"+executableSuffix())
+	if err := os.Symlink(self, production); err != nil {
+		t.Skipf("cannot link this test binary: %v", err)
+	}
+	if !isThisExecutable(production) {
+		t.Fatalf("isThisExecutable(%q) = false; the case is not being exercised", production)
+	}
+	if IsGoTestExecutable(production) {
+		t.Fatalf("IsGoTestExecutable(%q) = true for the running program outside a test binary; pollers could never start", production)
+	}
+}
+
 // executableSuffix returns the extension this platform gives a program: ".exe"
 // on Windows and none on Unix. The tests above name their files with it rather
 // than with this test binary's own extension, which is ".exe" on Windows but
