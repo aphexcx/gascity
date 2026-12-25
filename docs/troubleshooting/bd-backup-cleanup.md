@@ -132,14 +132,22 @@ A sync only adds to `<city>/.dolt-backup/<db>`, so this folder grows too: it
 keeps every row the store has dropped since. The `mol-dog-backup` order makes a
 fresh backup by itself when the folder reaches four times the size of the live
 store. It restores the fresh backup, compares it with the store, and lets the
-two change places. The old backup stays in `.dolt-backup/.renew/` until the next
-sync has landed in the new one.
+two change places.
+
+The old backup stays whole in `.dolt-backup/.renew/old-<db>` for three days. If
+the store has lost rows and nobody has noticed yet, that folder is the last place
+to get them from. The first sync that works after the three days removes it.
+Nothing removes it earlier, also when a sync fails because the disk is full. The
+order counts from the time it wrote into `.renew/swapped-<db>` right before the
+change. If that file is missing or damaged, the old backup stays until you
+delete it.
 
 | Setting (environment of the order) | Default | Meaning |
 |---|---|---|
 | `GC_DOLT_BACKUP_RENEW_FACTOR` | `4` | Renew at this many times the store's size. `0` turns renewal off. |
 | `GC_DOLT_BACKUP_RENEW_FLOOR_BYTES` | `1073741824` | Leave smaller backup folders alone. |
 | `GC_DOLT_BACKUP_RENEW_TIMEOUT_SECS` | `1800` | Time for all renewals of one run. If you raise it, raise the order's `timeout` too. |
+| `GC_DOLT_BACKUP_RENEW_KEEP_DAYS` | `3` | Days the old backup stays after a renewal. Anything but a whole number of 1 or more counts as 3. |
 
 A renewal needs free space for three times the store plus 1 GiB. When it cannot
 run, the backup in use stays as it was and the order's output says why:
@@ -156,6 +164,32 @@ The Dolt server ends any call after 120 seconds (`read_timeout_millis` under
 `[dolt]` in `city.toml`). The order does not try a store of about 2 GB or more,
 because its fresh backup may not finish in that time. To renew a larger one,
 raise both that limit and `GC_DOLT_BACKUP_SYNC_TIMEOUT_SECS`.
+
+### The old backup and a full disk
+
+`gc order run mol-dog-backup` shows where an old backup lies, how big it is and
+until when it stays. The mail about a failed sync says the same:
+
+```
+backup: hq: the old backup is at /srv/city/.dolt-backup/.renew/old-hq (11440000 KB). The backup job keeps it until 2026-12-28T12:05:34Z, and deletes it by itself after the first sync that works from then on.
+```
+
+If the disk cannot wait that long, first check that the store still has
+everything you expect: rows it has lost can only come back from the old backup.
+Then delete that one folder, and only while the backup in use is there:
+
+```bash
+cd /srv/city/.dolt-backup
+test -f hq/manifest && rm -rf .renew/old-hq   # the old backup; the next run clears the rest
+```
+
+Never delete `.dolt-backup/hq` itself. It is the backup in use.
+
+### The offsite copy
+
+The three days hold on this disk only. With `GC_BACKUP_OFFSITE_PATH` set, the
+first publication after a renewal sends the fresh backup and then removes the
+old pieces there.
 
 ## Atomicity / sync failure
 

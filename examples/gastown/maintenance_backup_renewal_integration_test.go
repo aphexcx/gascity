@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // These tests drive the backup order against a real bd scope whose backup
@@ -173,7 +174,7 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 9 9 1000 
 `)
 	writeExecutable(t, filepath.Join(g.faults, "mv"), `#!/bin/sh
 `+real("mv")+` "$@" || exit
-[ "$RENEWAL_FAULT" != killed-between-renames ] || { `+kill+`; }
+case "$RENEWAL_FAULT $*" in "killed-between-renames "*/old-hq) `+kill+` ;; esac
 `)
 }
 
@@ -318,21 +319,29 @@ func TestBackupOrderRenewsABackupThatOutgrewItsStore(t *testing.T) {
 	}
 	old := filepath.Join(g.aside, "old-hq")
 	if got := g.backupFacts(t, old); got != live {
-		t.Errorf("the old backup is not whole before the next sync has landed:\n%s\nwant\n%s", got, live)
+		t.Errorf("the old backup is not whole after the renewal:\n%s\nwant\n%s", got, live)
 	}
 
 	g.bdIn(t, g.scope, "create", "--silent", "-t", "task", "after the renewal")
+	out = g.mustRunBackup(t)
+	if got := g.backupFacts(t, old); got != live {
+		t.Fatalf("the old backup did not outlive a sync within its three days:\n%s\nwant\n%s\n%s", got, live, out)
+	}
+	swapped := strconv.FormatInt(time.Now().Add(-72*time.Hour).Unix(), 10) + "\n"
+	if err := os.WriteFile(filepath.Join(g.aside, "swapped-hq"), []byte(swapped), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	out, err := g.runBackup(t, "sync-fails", "GC_DOLT_BACKUP_SYNC_ATTEMPTS=1")
 	if err != nil || !strings.Contains(out, "synced: 0/1") {
 		t.Fatalf("want a run whose sync fails: %v\n%s", err, out)
 	}
 	if got := g.backupFacts(t, old); got != live {
-		t.Fatalf("the old backup did not outlive a failed sync:\n%s\nwant\n%s", got, live)
+		t.Fatalf("the old backup did not outlive a failed sync after its three days:\n%s\nwant\n%s", got, live)
 	}
 
 	out = g.mustRunBackup(t)
 	if pathExists(t, g.aside) {
-		t.Errorf("the old backup is still there after the next sync:\n%s", out)
+		t.Errorf("the old backup is still there after three days and a sync:\n%s", out)
 	}
 	if strings.Contains(out, "renewed: 1") {
 		t.Errorf("a second run right after renewed again:\n%s", out)
@@ -428,8 +437,8 @@ func TestBackupOrderRenewalFaults(t *testing.T) {
 				t.Fatalf("the next run did not renew the backup: %d bytes, at most %d wanted\n%s", got, limit, out)
 			}
 			entries, err := os.ReadDir(g.aside)
-			if err != nil || len(entries) != 1 || entries[0].Name() != "old-hq" {
-				t.Fatalf("left beside the backup: %v, %v, want the old one alone\n%s", entries, err, out)
+			if err != nil || len(entries) != 2 || entries[0].Name() != "old-hq" || entries[1].Name() != "swapped-hq" {
+				t.Fatalf("left beside the backup: %v, %v, want the old one and the time of the swap\n%s", entries, err, out)
 			}
 			if got, want := g.backupFacts(t, g.backup), g.liveFacts(t); got != want {
 				t.Fatalf("the renewed backup differs from the store:\n%s\nwant\n%s", got, want)
