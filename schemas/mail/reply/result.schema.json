@@ -13,6 +13,16 @@
         "reply_to": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    "notify_failure": {
+      "type": "object",
+      "required": ["id", "to", "error"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "to": { "type": "string", "minLength": 1 },
+        "error": { "type": "string" }
+      },
+      "additionalProperties": false
     }
   },
   "type": "object",
@@ -26,7 +36,9 @@
     "message": { "$ref": "#/$defs/message" },
     "messages": { "type": "array", "items": { "$ref": "#/$defs/message" } },
     "count": { "type": "integer", "minimum": 1 },
-    "notified": { "type": "boolean" }
+    "notified": { "type": "boolean" },
+    "notify": { "enum": ["asked", "failed"] },
+    "notify_failures": { "type": "array", "items": { "$ref": "#/$defs/notify_failure" } }
   },
   "additionalProperties": true
 }
