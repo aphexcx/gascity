@@ -314,6 +314,33 @@ class Rules(unittest.TestCase):
             ("a.sh", 'git tag -fa "$name" -m "$name"'),
         )
 
+    def test_a_rename_onto_a_file_that_may_exist(self):
+        self.assert_lines(
+            gate.CLEARS,
+            ("a.go", "if err := infraMigrationRename(name, target.RetainedBackupPath()); err != nil {"),
+            ("a.go", "result, renameErr = control.renameFile(quotaStagingFileName, root.storageDir, quotaFileName)"),
+            ("a.go", "result, renameErr = control.replaceFile(quotaStagingFileName, root.storageDir, quotaFileName)"),
+            ("a.go", "err := ReplaceFile(next, current)"),
+            ("a.js", "fs.renameSync(tmp, dst);"),
+            ("a.mjs", "await rename(tmp, dst);"),
+        )
+
+    def test_labels_taken_off_through_an_assignment(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.go", "opts.RemoveLabels = removedLabels(item.original.Labels, current.Labels)"),
+            ("a.go", "op.Update.RemoveLabels = append(op.Update.RemoveLabels, value)"),
+        )
+
+    def test_a_delete_by_a_tool_named_in_a_variable(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.sh", '"${KUBECTL[@]}" delete pod "$POD_NAME" --ignore-not-found >/dev/null 2>&1 || true'),
+            ("a.sh", '"$BD" delete "$id" --force'),
+            ("a.sh", '"$GC_BIN" delete "$id"'),
+            ("a.sh", '"${BD_CMD[@]}" delete "$id"'),
+        )
+
     def test_lines_that_delete_nothing(self):
         for path, line in (
             ("a.go", "// the reaper calls os.RemoveAll(dir) later"),
@@ -358,6 +385,11 @@ class Rules(unittest.TestCase):
             ("a.py", 'if args[0] == "update-ref":'),
             ("a.sh", 'git tag -a "$name" -m "Release $name" "$commit"'),
             ("a.sh", 'docker build --tag "$image" -f Dockerfile .'),
+            ("a.go", "if len(opts.RemoveLabels) == 0 && opts.RemoveLabels == nil {"),
+            ("a.go", 't.Errorf("GetMeta after RemoveMeta = %q, want empty", val)'),
+            ("a.go", "if errors.Is(renameErr, errStorageDestinationExists) {"),
+            ("a.go", 'name = strings.ReplaceAll(name, "/", "-")'),
+            ("a.sh", '"${KUBECTL[@]}" wait --for=delete "pod/$POD_NAME" --timeout=30s >/dev/null 2>&1 || true'),
         ):
             with self.subTest(line):
                 self.assertEqual(added(path, line), [])
@@ -381,24 +413,46 @@ class Rules(unittest.TestCase):
         hits = gate.content_hits("a.go", "@@ -10,2 +10,3 @@\n x := 1\n\n+os.Remove(path)\n")
         self.assertEqual([hit.line for hit in hits], [12])
 
+    def test_the_help_names_two_limits(self):
+        help_text = " ".join(gate.__doc__.split())
+        # test_a_guard_taken_away_counts_up_to_three_lines_from_its_delete shows that the first one is real.
+        self.assertIn("more than three lines from the delete it guards can pass", help_text)
+        self.assertIn("SetMetadata(id, key, other)", help_text)
+        self.assertEqual(added("a.go", "err := store.SetMetadata(id, key, other)"), [])
+
     def test_taking_a_delete_out_passes_and_taking_a_retention_out_does_not(self):
         self.assertEqual(gate.content_hits("a.go", "@@ -4 +3,0 @@\n-\tos.Remove(path)\n"), [])
         kept = gate.content_hits("a.go", "@@ -4 +3,0 @@\n-\tif withinRetention(at) {\n")
         self.assertEqual([(hit.line, hit.rule) for hit in kept], [(4, gate.WIDENS)])
 
+    def test_a_script_of_the_store_pack_is_refused_by_its_path(self):
+        # They hold a forced push of a database, a flatten and an init by force, which no line rule reads.
+        for path in (
+            "examples/bd/dolt/commands/compact/run.sh",
+            "examples/bd/dolt/commands/sync/run.sh",
+            "examples/bd/assets/scripts/gc-beads-bd.sh",
+            "examples/bd/dolt/assets/scripts/new.py",
+        ):
+            with self.subTest(path):
+                self.assertEqual([hit.rule for hit in gate.path_hits(path)], [gate.CLEARS])
+        for path in ("examples/bd/embed.go", "examples/bd/pack.toml", "examples/hyperscale/a.sh", "contrib/examples/bd/a.sh"):
+            with self.subTest(path):
+                self.assertEqual(gate.path_hits(path), [])
+
     def test_paths(self):
         deleting = {
-            "cmd/gc/order_tracking_retention_lane.go": gate.WIDENS,
-            "examples/bd/dolt/commands/cleanup/run.sh": gate.WIDENS,
-            "third_party/patches/beads_migrations.patch": gate.MIGRATES,
-            "internal/migrate/BUILD.bazel": gate.MIGRATES,
-            "internal/beads/batch_delete.go": gate.REMOVES,
-            "internal/rig/Rollback.go": gate.REMOVES,
-            "examples/bd/dolt/assets/scripts/mol-dog-backup.sh": gate.CLEARS,
+            "cmd/gc/order_tracking_retention_lane.go": [gate.WIDENS],
+            "examples/bd/dolt/commands/cleanup/run.sh": [gate.WIDENS, gate.CLEARS],
+            "third_party/patches/beads_migrations.patch": [gate.MIGRATES],
+            "internal/migrate/BUILD.bazel": [gate.MIGRATES],
+            "internal/beads/batch_delete.go": [gate.REMOVES],
+            "internal/rig/Rollback.go": [gate.REMOVES],
+            # By the row for the backups and by the row for the pack's scripts.
+            "examples/bd/dolt/assets/scripts/mol-dog-backup.sh": [gate.CLEARS, gate.CLEARS],
         }
-        for path, rule in deleting.items():
+        for path, rules in deleting.items():
             with self.subTest(path):
-                self.assertEqual([hit.rule for hit in gate.path_hits(path)], [rule])
+                self.assertEqual([hit.rule for hit in gate.path_hits(path)], rules)
         for path in ("cmd/gc/main.go", "internal/doctor/checks_dolt_backup.go", "internal/cleanups/a.go"):
             with self.subTest(path):
                 self.assertEqual(gate.path_hits(path), [])
@@ -523,6 +577,11 @@ class Command(unittest.TestCase):
         self.commit(path="internal/packman/prune.go")
         self.assert_refused(self.run_it(), "internal/packman/prune.go", gate.WIDENS)
 
+    def test_a_forced_push_of_a_database_in_the_store_pack_is_refused(self):
+        path = "examples/bd/dolt/commands/compact/run.sh"
+        self.commit(path=path, text="sql -q \"CALL DOLT_PUSH('--force', '--set-upstream', '$remote', '$branch')\"\n")
+        self.assert_refused(self.run_it(), path, gate.CLEARS)
+
     def test_tests_and_markdown_pass(self):
         self.commit(path="prune_test.go", text="package main\n\nfunc f() { os.RemoveAll(dir) }\n")
         self.commit(path="docs/cleanup.md", text="rm -rf old\n")
@@ -565,6 +624,17 @@ class Command(unittest.TestCase):
         git(self.clone, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/integration")
         self.commit(text=body % "true")
         self.assert_refused(self.run_it(GIT_DIFF_OPTS="--unified=0"), "new.go:5", gate.WIDENS)
+
+    def test_a_guard_taken_away_counts_up_to_three_lines_from_its_delete(self):
+        guard = "\tif !idle(dir) {\n\t\treturn\n\t}\n"
+        body = "package main\n\nfunc f() {\n%s%s\tos.RemoveAll(dir)\n}\n"
+        for between, code in ((2, 1), (3, 0)):
+            with self.subTest(between):
+                self.commit(text=body % (guard, "\tstep()\n" * between))
+                git(self.clone, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/integration")
+                self.commit(text=body % ("", "\tstep()\n" * between))
+                done = self.run_it("--check")
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
 
     def test_a_submodule_is_refused(self):
         head = git(self.clone, "rev-parse", "HEAD")
