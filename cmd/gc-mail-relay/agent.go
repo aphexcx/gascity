@@ -137,6 +137,12 @@ the city's own API before the agent moves its place. For mail sent with
 lists the peer city whose key signed the mail. With a socket path the agent
 answers gc's health probe on it.
 
+A gc mail notify that fails, or runs longer than --tell-limit, is tried again
+5 and then 15 minutes later, also by the next run after a stop. Later mail is
+filed meanwhile. At most two of these commands run at once, one for any one
+recipient, and none for a mail that has been read since. After three failed
+tries the log has one tell-gave-up line with the mail's id.
+
 With a door address, a loopback address and port, the agent also takes the
 city's own gc mail send to peer cities there, and gc mail reply to their mail:
 it seals each mail as this city and posts it to the relay. The door answers

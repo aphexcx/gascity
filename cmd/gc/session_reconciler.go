@@ -1836,6 +1836,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// Phase 1: Forward pass (topo order) — wake sessions, handle alive state.
 	var startCandidates []startCandidate
 	var wakeTargets []wakeTarget
+	var restartReleases restartReleaseChecks
 	rollbacksThisTick := 0
 	// attemptRollbackPendingCreate returns the metadata batch the rollback mirrored
 	// onto the raw bead, so each forward-pass caller can fold it onto the typed
@@ -3207,15 +3208,44 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 					}
 					fmt.Fprintf(stdout, "Stopped restart-requested session '%s'\n", name) //nolint:errcheck
-					// Yield this tick so the kill and the next wake run
-					// on separate reconciler passes; the new start should
-					// not race the tmux alias release.
-					continue
+					// Start again in this pass only once nothing of the old
+					// runtime is left: a start that finds its name adopts it
+					// and drops the reset, and a tracked drain completes at
+					// the end of this pass, over the new start.
+					waitReason := errRestartDraining
+					if dt == nil || dt.get(id) == nil {
+						waitReason = restartReleases.confirm(ctx, sp, name)
+					}
+					if waitReason != nil {
+						fmt.Fprintf(stderr, "session reconciler: stopped restart-requested %s, but its start waits for a later pass: %v\n", name, waitReason) //nolint:errcheck
+						if reconcileOpts.asyncFollowUp != nil {
+							reconcileOpts.asyncFollowUp()
+						}
+						continue
+					}
+					running, alive = false, false
+					// The stop was deliberate. Left awake, the state heal below
+					// would read it as a crash and, for all but always-on named
+					// sessions, clear the key rotated above.
+					stopped := sessionpkg.MetadataPatch{"state": string(sessionpkg.StateAsleep)}
+					if err := sessionFrontDoor(store).ApplyPatch(id, stopped); err != nil {
+						fmt.Fprintf(stderr, "session reconciler: recording the stop of restart-requested %s: %v\n", name, err) //nolint:errcheck
+					}
+					// The runtime is gone whether or not that write landed.
+					tick.apply(id, stopped)
+					// The reset marker is the wake reason the next pass would
+					// act on: without it a pool session between beads has none
+					// and can be closed as finished. The batch above stored it,
+					// so only the snapshot still lacks it. An on-demand named
+					// session keeps waiting for demand or the next pass (#2345).
+					if !isNamedSessionInfo(infoByID[id]) || namedSessionModeInfo(infoByID[id]) == "always" {
+						tick.apply(id, sessionpkg.MetadataPatch{sessionpkg.ResetCommittedAtKey: batch[sessionpkg.ResetCommittedAtKey]})
+					}
 				}
-				// Runtime was already dead — no kill happened, no alias
-				// release to wait on. Fall through so the wake decision
-				// can pick up the freshly cleared metadata and emit a
-				// start_candidate on this same tick. See #2345.
+				// Nothing holds the name now: the runtime was already dead
+				// (#2345), or its release was just confirmed. Fall through so
+				// the wake decision can pick up the freshly cleared metadata
+				// and emit a start_candidate on this same tick.
 			}
 		}
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -39,11 +40,18 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 		"mail.notify",
 		"mail.reader_ticket",
 		"mail.reader_session",
+		"mail.sender_ticket",
+		"mail.sender_session",
+		"mail.sent_at",
+		"mail.attempts",
 		"mail.ack_at",
 		"mail.ack_session",
 		"mail.ack_incarnation",
 		"mail.ack_kind",
 		"mail.returned_at",
+		"mail.returned_reason",
+		"mail.returned_to",
+		"mail.is_return",
 	}
 	forbiddenEventTypes := map[string]bool{
 		"mail.acked":       true,
@@ -555,8 +563,11 @@ func TestDispatchSwitchOffPreservesExistingVerbs(t *testing.T) {
 		stderr.Reset()
 		var jsonOut bytes.Buffer
 		code = doSlingBatchWithJSON(testOpts(a, "t-202"), deps, store, true, stdout, &jsonOut, stderr)
-		if code != 0 {
-			t.Fatalf("switch-off json doSlingBatchWithJSON exit = %d, want 0; stderr=%q", code, stderr.String())
+		if code != slingExitNotClaimable {
+			t.Fatalf("switch-off json doSlingBatchWithJSON exit = %d, want %d; stderr=%q", code, slingExitNotClaimable, stderr.String())
+		}
+		if !strings.Contains(jsonOut.String(), `NOT CLAIMABLE: t-202 is assigned to \"mayor\"`) {
+			t.Fatalf("switch-off json output does not name the assignee: %s", jsonOut.String())
 		}
 		if strings.Contains(jsonOut.String(), `"claim"`) {
 			t.Fatalf("switch-off json output gained claim field: %s", jsonOut.String())
@@ -625,6 +636,238 @@ echo "bd:$*"
 			t.Fatalf("doBd(reopen t-routed) stderr = %q, want empty", stderr.String())
 		}
 		assertNoDispatchArtifacts(t, cityDir, nil, nil)
+	})
+
+	t.Run("mail send notify reply read and hook run switch off", func(t *testing.T) {
+		cityDir, store := setupMailAckTestCity(t, false, "mayor", "worker", "clerk")
+		mayorSess := createTestSessionBead(t, store, "mayor", "mayor", "active", "1", "")
+		workerSess := createTestSessionBead(t, store, "worker", "worker", "active", "2", "")
+		clerkSess := createTestSessionBead(t, store, "clerk", "clerk", "active", "1", "")
+		deadSess := createTestSessionBead(t, store, "dead-lane", "worker", "closed", "1", "")
+		if err := store.Close(deadSess.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. mail send --notify with failed notify: exits 0 and prints exact base bytes.
+		t.Setenv("GC_SESSION", "ssh:")
+		t.Setenv("GC_SESSION_ID", mayorSess.ID)
+		t.Setenv("GC_ALIAS", "mayor")
+		t.Setenv("GC_AGENT", "mayor")
+
+		var stdout, stderr bytes.Buffer
+		root := newRootCmd(&stdout, &stderr)
+		root.SetArgs([]string{"mail", "send", "worker", "-s", "ping", "-m", "hello", "--notify"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("switch-off mail send --notify failed: %v; stderr=%q", err, stderr.String())
+		}
+		fields := strings.Fields(stdout.String())
+		if len(fields) != 5 || fields[0] != "Sent" || fields[1] != "message" || fields[3] != "to" || fields[4] != "worker" {
+			t.Fatalf("switch-off mail send --notify stdout = %q, want 'Sent message <id> to worker'", stdout.String())
+		}
+		msgID := fields[2]
+		if !strings.Contains(stderr.String(), "gc mail send: nudge failed:") {
+			t.Fatalf("switch-off mail send --notify stderr = %q, want nudge failed diagnostic", stderr.String())
+		}
+
+		// 2. mail send to ended session ID: not refused when switch is off.
+		stdout.Reset()
+		stderr.Reset()
+		root = newRootCmd(&stdout, &stderr)
+		root.SetArgs([]string{"mail", "send", deadSess.ID, "-s", "legacy", "-m", "stored anyway"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("switch-off mail send to ended session failed: %v; stderr=%q", err, stderr.String())
+		}
+		if !strings.HasPrefix(stdout.String(), "Sent message ") || !strings.HasSuffix(stdout.String(), " to "+deadSess.ID+"\n") {
+			t.Fatalf("switch-off mail send to ended session stdout = %q", stdout.String())
+		}
+
+		// 3. mail reply --notify with failed notify: exits 0 and prints exact base bytes.
+		t.Setenv("GC_SESSION_ID", workerSess.ID)
+		t.Setenv("GC_ALIAS", "worker")
+		t.Setenv("GC_AGENT", "worker")
+		stdout.Reset()
+		stderr.Reset()
+		root = newRootCmd(&stdout, &stderr)
+		root.SetArgs([]string{"mail", "reply", msgID, "-m", "ack", "--notify"})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("switch-off mail reply --notify failed: %v; stderr=%q", err, stderr.String())
+		}
+		if !strings.HasPrefix(stdout.String(), "Replied to "+msgID+" — sent message ") || !strings.HasSuffix(stdout.String(), " to mayor\n") {
+			t.Fatalf("switch-off mail reply --notify stdout = %q", stdout.String())
+		}
+
+		// 4. gc hook run -- mail check --inject: prints exact base bytes and writes no ack metadata or events.
+		childScript := makeHookRunTestChildScript(t)
+		origExec := hookRunExecutable
+		hookRunExecutable = func() (string, error) { return childScript, nil }
+		t.Cleanup(func() { hookRunExecutable = origExec })
+		stdout.Reset()
+		stderr.Reset()
+		if code := cmdHookRun([]string{"mail", "check", "--inject"}, hookRunOptions{Timeout: 10 * time.Second}, nil, &stdout, &stderr); code != 0 {
+			t.Fatalf("switch-off cmdHookRun exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "<system-reminder>") || !strings.Contains(stdout.String(), msgID) {
+			t.Fatalf("switch-off cmdHookRun stdout missing expected reminder:\n%s\nstderr=%q", stdout.String(), stderr.String())
+		}
+
+		// 5. mail read by non-recipient (clerk): marks read as today and writes no ack metadata.
+		t.Setenv("GC_SESSION_ID", clerkSess.ID)
+		t.Setenv("GC_ALIAS", "clerk")
+		t.Setenv("GC_AGENT", "clerk")
+		stdout.Reset()
+		stderr.Reset()
+		if code := cmdMailReadWithJSON([]string{msgID}, false, &stdout, &stderr); code != 0 {
+			t.Fatalf("switch-off non-recipient read exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		store2, err := openCityStoreAt(cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closeBeadStoreHandle(store2) }()
+		gotMsg, err := beadmail.New(store2).Get(msgID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !gotMsg.Read {
+			t.Fatalf("switch-off non-recipient read must preserve base behavior (mark read)")
+		}
+
+		// 6. mailReminderItem with switch off prints exact base message.
+		offItem := mailReminderItem(nudgeTarget{cfg: &config.City{}, agent: config.Agent{Name: "worker"}}, "mayor", msgID, time.Now())
+		if offItem.Message != "You have mail from mayor" {
+			t.Fatalf("switch-off mailReminderItem = %q, want %q", offItem.Message, "You have mail from mayor")
+		}
+
+		// No new dispatch metadata, no .gc/dispatch, no new events in events.jsonl.
+		assertNoDispatchArtifacts(t, cityDir, store2, nil)
+		for _, ev := range readCityEventTypes(t, cityDir) {
+			if forbiddenEventTypes[ev.Type] {
+				t.Errorf("switch-off emitted forbidden event %q", ev.Type)
+			}
+		}
+	})
+
+	t.Run("bd comments add close and hook claim switch off", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, false, testFakeBdState{
+			Beads: map[string]testFakeBdRecord{
+				"sess-worker":   makeFakeSessionRecord("sess-worker", "worker", "worker", "active", "t-off-1"),
+				"sess-reviewer": makeFakeSessionRecord("sess-reviewer", "reviewer", "reviewer", "active", ""),
+				"t-off-1":       makeFakeWorkRecord("t-off-1", "in_progress", "worker", "sess-worker"),
+				"t-off-2":       makeFakeWorkRecord("t-off-2", "in_progress", "worker", "sess-worker"),
+			},
+			Comments: map[string][]testFakeComment{
+				"t-off-1": {{ID: "c-off-1", IssueID: "t-off-1", Author: "reviewer", Text: "switch off unseen comment", CreatedAt: "2026-12-10T03:41:00Z"}},
+				"t-off-2": {{ID: "c-off-2", IssueID: "t-off-2", Author: "reviewer", Text: "switch off unseen comment 2", CreatedAt: "2026-12-10T03:42:00Z"}},
+			},
+		})
+
+		// 1. Non-holder comments add: exact base bytes, exit 0, zero notice mails or events.
+		t.Setenv("GC_SESSION_ID", "sess-reviewer")
+		t.Setenv("BEADS_ACTOR", "reviewer")
+		var stdout, stderr bytes.Buffer
+		code := doBd([]string{"comments", "add", "t-off-1", "extra note"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("switch-off comments add exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if got, want := stdout.String(), "bd:comments add t-off-1 extra note\n"; got != want {
+			t.Fatalf("switch-off comments add stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("switch-off comments add stderr = %q, want empty", stderr.String())
+		}
+		if msgs := env.messageBeads(t); len(msgs) != 0 {
+			t.Fatalf("switch-off comments add created %d message(s), want 0", len(msgs))
+		}
+
+		// 2. Holder close and update --status=closed with unseen comments: exact base bytes, exit 0, no refusal.
+		t.Setenv("GC_SESSION_ID", "sess-worker")
+		t.Setenv("BEADS_ACTOR", "worker")
+		stdout.Reset()
+		stderr.Reset()
+		code = doBd([]string{"close", "t-off-1"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("switch-off close exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if got, want := stdout.String(), "bd:close t-off-1\n"; got != want {
+			t.Fatalf("switch-off close stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("switch-off close stderr = %q, want empty", stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		code = doBd([]string{"update", "t-off-2", "--status=closed"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("switch-off update --status=closed exit = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if got, want := stdout.String(), "bd:update t-off-2 --status=closed\n"; got != want {
+			t.Fatalf("switch-off update --status=closed stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("switch-off update --status=closed stderr = %q, want empty", stderr.String())
+		}
+
+		// 3. hook --claim --json with switch off emits exact base bytes with no comment_count field.
+		stdout.Reset()
+		stderr.Reset()
+		claimCode := writeHookClaimWorkResultForBead(
+			hookClaimJSONResult{
+				SchemaVersion: "1",
+				OK:            true,
+				Command:       "hook",
+				Action:        "work",
+				Reason:        "claimed",
+				BeadID:        "t-off-1",
+				Assignee:      "worker",
+			},
+			beads.Bead{ID: "t-off-1", Status: "in_progress", Assignee: "worker"},
+			hookClaimOptions{
+				Assignee:        "worker",
+				SessionID:       "sess-worker",
+				JSON:            true,
+				Env:             os.Environ(),
+				WorkspaceConfig: &config.City{},
+			},
+			hookClaimOps{
+				StampWorkMeta: func(_ context.Context, _ string, _ []string, _, _ string, _ map[string]string) error { return nil },
+				ReadWorkMeta: func(_ context.Context, _ string, _ []string, id, _ string) (beads.Bead, error) {
+					return beads.Bead{ID: id, Status: "in_progress", Assignee: "worker"}, nil
+				},
+				StampSessionClaim: func(_, _ string) error { return nil },
+				PublishRunMap:     func(_, _ string, _ ...string) error { return nil },
+			},
+			env.cityDir,
+			true,
+			&stdout,
+			&stderr,
+		)
+		if claimCode != 0 {
+			t.Fatalf("switch-off hook claim exit = %d, want 0; stderr=%q", claimCode, stderr.String())
+		}
+		wantClaimLine := "{\"schema_version\":\"1\",\"ok\":true,\"command\":\"hook\",\"action\":\"work\",\"reason\":\"claimed\",\"bead_id\":\"t-off-1\",\"assignee\":\"worker\",\"root_bead_id\":\"\",\"continuation_group\":\"\"}\n"
+		if got := stdout.String(); got != wantClaimLine {
+			t.Fatalf("switch-off hook claim stdout = %q, want %q", got, wantClaimLine)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("switch-off hook claim stderr = %q, want empty", stderr.String())
+		}
+
+		// No forbidden metadata keys on any bead, no .gc/dispatch, no forbidden events.
+		st := env.loadState(t)
+		for _, rec := range st.Beads {
+			for _, k := range forbiddenMetaKeys {
+				if v := strings.TrimSpace(rec.Metadata[k]); v != "" {
+					t.Errorf("bead %s gained dispatch metadata %s=%q with switch off", rec.ID, k, v)
+				}
+			}
+		}
+		assertNoDispatchArtifacts(t, env.cityDir, nil, nil)
+		for _, ev := range readCityEventTypes(t, env.cityDir) {
+			if forbiddenEventTypes[ev.Type] {
+				t.Errorf("switch-off emitted forbidden event %q", ev.Type)
+			}
+		}
 	})
 }
 

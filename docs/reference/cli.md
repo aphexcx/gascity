@@ -2657,6 +2657,8 @@ gc mail
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
 | [gc mail send](#gc-mail-send) | Send a message to a session alias or human |
+| [gc mail sent](#gc-mail-sent) | List messages sent by the current identity and their delivery states |
+| [gc mail status](#gc-mail-status) | Show delivery and acknowledgement status of a message |
 | [gc mail thread](#gc-mail-thread) | List all messages in a thread |
 
 ## gc mail archive
@@ -2864,12 +2866,15 @@ Reply to a message. The reply is addressed to the original sender.
 
 Local replies inherit the original thread ID. A From of the form CITY/AGENT
 that is not a sender of this city is answered in CITY: the reply starts a new
-message in that city's inbox through the context whose city is CITY. The From
-alone chooses the city, so the answer goes to the city the From names, which
-may not be the city the mail came from. A sender name that contains a slash is
-read as CITY/AGENT. A From that a session or a configured agent of this city
-sent is answered here. If no context matches, two match, or the From also
-matches a local rig or session, the command exits with an error before sending.
+message in that city's inbox through the context whose city is CITY. If no
+context's city is CITY and CITY is the id of the registered key that delivered
+the mail, the reply goes through the context named CITY, and one leading
+"&lt;that context's city&gt;/" is dropped from AGENT. Otherwise the From alone
+chooses the city, so the answer goes to the city the From names, which may not
+be the city the mail came from. A sender name that contains a slash is read as
+CITY/AGENT. A From that a session or a configured agent of this city sent is
+answered here. If no context matches, two match, or the From also matches a
+local rig or session, the command exits with an error before sending.
 To choose the destination yourself, use gc --context CITY mail send AGENT.
 An unqualified From override is indistinguishable from local mail.
 A qualified override is trusted as written.
@@ -2977,7 +2982,55 @@ gc mail send worker -s "disk warning" --dedup "disk-warn:hq"
 | `-m`, `--message` | string |  | message body text ("-" reads it from standard input) |
 | `--notify` | bool |  | request a recipient turn (including a managed wake if not running), even with earlier unread mail |
 | `-s`, `--subject` | string |  | message subject line |
+| `--ticket` | string |  | address the live session currently holding this ticket |
 | `--to` | string |  | recipient address (alternative to positional argument) |
+
+## gc mail sent
+
+List messages sent by the current identity (or --from) with their
+delivery and acknowledgement state. Use --unacked to show only messages still
+waiting for acknowledgement.
+
+Read-only. Changes no store state.
+
+```
+gc mail sent [flags]
+```
+
+**Example:**
+
+```
+gc mail sent --unacked
+gc mail sent --from mayor --unacked --json
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--from` | string |  | sender identity to filter by (default: current identity) |
+| `--json` | bool |  | emit JSON result |
+| `--unacked` | bool |  | show only messages waiting for acknowledgement |
+
+## gc mail status
+
+Show the current delivery state of a message bead (pending, in_flight,
+acked, overdue, or returned) without mutating store state.
+
+Read-only. Works whether [dispatch] confirm is enabled or absent.
+
+```
+gc mail status <id> [flags]
+```
+
+**Example:**
+
+```
+gc mail status gc-42
+gc mail status gc-42 --json
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--json` | bool |  | emit JSON result |
 
 ## gc mail thread
 
@@ -5013,8 +5066,11 @@ unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
 
-A routed bead no worker can claim (blocked by another bead, or open with a
-shipped gc.work_outcome) prints NOT CLAIMABLE with the cause and exits 4.
+A routed bead no worker will claim (blocked by another bead, open with a
+shipped gc.work_outcome, assigned to somebody the target does not serve, or
+routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
+cause and exits 4. --reassign releases the bead before routing it: it clears
+the assignee, a park, and the record an ended run left on it.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead

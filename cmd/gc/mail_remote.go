@@ -180,12 +180,18 @@ type mailReplyResolver struct {
 }
 
 // target resolves a city-qualified return address against the local
-// registry. A context may have an alias distinct from its destination city.
+// registry. A context may have an alias distinct from its destination city:
+// the context whose city heads the address answers it. When there is none and
+// the head is the id of the key that delivered the mail, the context of that
+// name does, and the recipient loses one leading "<that context's city>/".
 func (r mailReplyResolver) target(original mail.Message, providerLocal bool, stderr io.Writer) (*remoteTarget, string, error) {
 	city, recipient, qualified := strings.Cut(original.From, "/")
+	unresolvable := func() error {
+		return fmt.Errorf("cannot resolve sender %q; use gc --context CITY mail send AGENT", original.From)
+	}
 	if strings.TrimSpace(original.From) == "" || strings.IndexFunc(original.From, unicode.IsControl) >= 0 ||
 		qualified && (city == "" || recipient == "" || strings.Contains(original.From, "//") || strings.HasSuffix(recipient, "/") || strings.HasPrefix(recipient, "-")) {
-		return nil, "", fmt.Errorf("cannot resolve sender %q; use gc --context CITY mail send AGENT", original.From)
+		return nil, "", unresolvable()
 	}
 	if !qualified {
 		// Exec providers own their local recipient namespace. Only the provider
@@ -245,6 +251,15 @@ func (r mailReplyResolver) target(original mail.Message, providerLocal bool, std
 				return nil, "", fmt.Errorf("multiple contexts for city %q; select one with %s", city, hint("CITY"))
 			}
 			name = candidate.Name
+		}
+	}
+	if name == "" && original.DeliveredKeyID == city {
+		if named, ok := contexts.Lookup(city); ok {
+			name = named.Name
+			recipient = strings.TrimPrefix(recipient, named.EffectiveCity()+"/")
+			if strings.HasPrefix(recipient, "-") {
+				return nil, "", unresolvable()
+			}
 		}
 	}
 	if name != "" && (localSender || rigConfigHasRigNamed(r.cfg, city)) {
