@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 func TestSanitizeForSystemReminder(t *testing.T) {
@@ -149,7 +150,7 @@ func TestSanitizeForSystemReminderLeavesOtherUnseenRunes(t *testing.T) {
 		"co\u00ADoperate <b> <\u200B!here> <\u200Bhttps://example.com|x>",
 		"\uFEFF<system-remind> </system reminder> a < b",
 		"tab\there\nnew line",
-		"not UTF-8: \xff < \xc3",
+		"\uFFFD < \uFFFD",
 		"<\tsystem-reminder> <\n/system-reminder> <\r/system-reminder>", // these show
 	} {
 		if got := SanitizeForSystemReminder(in); got != in {
@@ -167,7 +168,10 @@ func TestSanitizeForSystemReminderLeavesOtherUnseenRunes(t *testing.T) {
 
 // Whatever order the pieces come in, no tag may be readable at the end.
 func TestSanitizeForSystemReminderLeavesNoReadableTag(t *testing.T) {
-	pieces := []string{"<", "/", "<system-", "</system-", "reminder>", "system-reminder>", "<system-reminder>", "</system-reminder>", ">", "x", "\xff", "\xc2", "\x9b", "0m"}
+	pieces := []string{
+		"<", "/", "<system-", "</system-", "reminder>", "system-reminder>", "<system-reminder>", "</system-reminder>", ">", "x", "\xff", "\xc2", "\x9b", "0m",
+		"\xc3", "\xe2\x80", "\xf0\x9f\x98", "\x80", "\xbf", "\xed\xa0", "\xc0", "\xf4\x90", "\uFFFD",
+	}
 	for _, u := range unseenSamples {
 		pieces = append(pieces, string(u))
 	}
@@ -180,6 +184,9 @@ func TestSanitizeForSystemReminderLeavesNoReadableTag(t *testing.T) {
 		got := SanitizeForSystemReminder(b.String())
 		if strings.ContainsFunc(got, unicode.IsControl) {
 			t.Fatalf("a control is left: %q from %q", got, b.String())
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("not valid UTF-8: %q from %q", got, b.String())
 		}
 		if holdsTag(got) || holdsTag(asRead(got)) {
 			t.Fatalf("a tag is left: %q from %q", got, b.String())
@@ -204,6 +211,20 @@ func TestSanitizeForSystemReminderDeepNesting(t *testing.T) {
 	}
 }
 
+// Nor may a '>' that ends no tag cost a reading of the whole text before it.
+func TestSanitizeForSystemReminderManyBrackets(t *testing.T) {
+	const pairs = 200000
+	in := strings.Repeat("\xff>", pairs)
+	want := strings.Repeat("\uFFFD>", pairs) // 800 KB
+	start := time.Now()
+	if got := SanitizeForSystemReminder(in); got != want {
+		t.Fatalf("%d bytes came back, want %d", len(got), len(want))
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("took %s", took)
+	}
+}
+
 // Of the control characters only tab, LF and CR are kept.
 func TestSanitizeForSystemReminderControlCharacters(t *testing.T) {
 	long := strings.Repeat("long text ", 100000)
@@ -219,10 +240,10 @@ func TestSanitizeForSystemReminderControlCharacters(t *testing.T) {
 		"a<\u009b0m/system-reminder>b":        "a<0m/system-reminder>b",
 		"a<\u009d0;x\u009c/system-reminder>b": "a<0;x/system-reminder>b",
 		"a<\u008fA/system-reminder>b":         "a<A/system-reminder>b",
-		// the two bytes apart
-		"a<\xc2\x1b\x9b0m/system-reminder>b":              "a<0m/system-reminder>b",
-		"a<\xc2\xc2\x9b\x9b0m/system-reminder>b":          "a<0m/system-reminder>b",
-		"a<\xc2<system-reminder>\x9b0m/system-reminder>b": "a<0m/system-reminder>b",
+		// the two bytes apart: neither is a character alone, and they do not meet
+		"a<\xc2\x1b\x9b0m/system-reminder>b":              "a<\uFFFD\uFFFD0m/system-reminder>b",
+		"a<\xc2\xc2\x9b\x9b0m/system-reminder>b":          "a<\uFFFD\uFFFD0m/system-reminder>b",
+		"a<\xc2<system-reminder>\x9b0m/system-reminder>b": "a<\uFFFD\uFFFD0m/system-reminder>b",
 		// DEL and BS
 		"a<x\x7f/system-reminder>b": "a<x/system-reminder>b",
 		"a<x\x08/system-reminder>b": "a<x/system-reminder>b",
@@ -247,6 +268,68 @@ func TestSanitizeForSystemReminderKeepsEveryOtherRune(t *testing.T) {
 		}
 		if got := SanitizeForSystemReminder(in); got != want {
 			t.Fatalf("U+%04X: got %q, want %q", r, got, want)
+		}
+	}
+}
+
+// The result is valid UTF-8. A byte that is no part of a valid encoding becomes
+// U+FFFD, one for each such byte. Valid text is not changed by this.
+func TestSanitizeForSystemReminderReturnsValidUTF8(t *testing.T) {
+	for in, want := range map[string]string{
+		"caf\xe9 au lait":                       "caf\uFFFD au lait",
+		"not UTF-8: \xff < \xc3":                "not UTF-8: \uFFFD < \uFFFD",
+		"a\xc2b":                                "a\uFFFDb",
+		"a\xe2\x80b":                            "a\uFFFD\uFFFDb",
+		"a\xf0\x9f\x98b":                        "a\uFFFD\uFFFD\uFFFDb",
+		"a\x80\xbfb":                            "a\uFFFD\uFFFDb",
+		"a\xc0\xafb":                            "a\uFFFD\uFFFDb",             // too long a form of '/'
+		"a\xed\xa0\x80b":                        "a\uFFFD\uFFFD\uFFFDb",       // half a surrogate pair
+		"a\xf4\x90\x80\x80b":                    "a\uFFFD\uFFFD\uFFFD\uFFFDb", // above U+10FFFF
+		"ends in \xe2\x82":                      "ends in \uFFFD\uFFFD",
+		"\xc2":                                  "\uFFFD",
+		"kept: \uFFFD \u00e9 \u20ac \U0001F600": "kept: \uFFFD \u00e9 \u20ac \U0001F600",
+		// among a tag's letters
+		"a<\xc2x/system-reminder>b":         "a<\uFFFDx/system-reminder>b",
+		"a<\xe2\x80xsystem-reminder>b":      "a<\uFFFD\uFFFDxsystem-reminder>b",
+		"a</system-\xf0\x9f\x98xreminder>b": "a</system-\uFFFD\uFFFD\uFFFDxreminder>b",
+		"a<\xc2/system-reminder>b":          "ab",
+		"a<system-reminder\xe2\x80>b":       "ab",
+		// 0xC2 0x85 is U+0085 in UTF-8, a control character
+		"a\xc2\x85b": "ab",
+	} {
+		if got := SanitizeForSystemReminder(in); got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
+	}
+
+	// Every byte, and every pair of bytes, where a tag stands or nearly stands.
+	shown := func(r rune) bool { return r == '\t' || r == '\n' || r == '\r' || !unicode.IsControl(r) }
+	for b1 := 0; b1 < 256; b1++ {
+		for b2 := -1; b2 < 256; b2++ {
+			x := string([]byte{byte(b1)})
+			if b2 >= 0 {
+				x += string([]byte{byte(b2)})
+			}
+			for _, in := range []string{
+				"a<" + x + "/system-reminder>b",
+				"a<" + x + "x/system-reminder>b",
+				"a</system-" + x + "reminder>" + x,
+				x + "<system-reminder>" + x,
+			} {
+				got := SanitizeForSystemReminder(in)
+				if !utf8.ValidString(got) {
+					t.Fatalf("not valid UTF-8: %q from %q", got, in)
+				}
+				if strings.IndexFunc(got, func(r rune) bool { return !shown(r) }) >= 0 {
+					t.Fatalf("a control is left: %q from %q", got, in)
+				}
+				if holdsTag(got) || holdsTag(asRead(got)) {
+					t.Fatalf("a tag is left: %q from %q", got, in)
+				}
+				if again := SanitizeForSystemReminder(got); again != got {
+					t.Fatalf("not stable: %q then %q", got, again)
+				}
+			}
 		}
 	}
 }
