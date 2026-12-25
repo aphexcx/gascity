@@ -240,8 +240,26 @@ func managedDoltConnectionCount(host, port, user string) (string, error) {
 	return "", fmt.Errorf("parse connection count from %q", strings.TrimSpace(out))
 }
 
+// managedDoltSQLProbes are the questions a health check asks a server.
+type managedDoltSQLProbes struct {
+	query           func(host, port, user string) error
+	readOnlyState   func(host, port, user string) (string, error)
+	connectionCount func(host, port, user string) (string, error)
+}
+
+// managedDoltOwnProbes asks over a connection of gc's own. Without a password
+// the others start a dolt client for each question, and on a loaded host that
+// start alone can use up the time meant for the server's answer.
+func managedDoltOwnProbes() managedDoltSQLProbes {
+	return managedDoltSQLProbes{managedDoltQueryProbeDirectFn, managedDoltReadOnlyStateDirectFn, managedDoltConnectionCountDirectFn}
+}
+
 func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (managedDoltSQLHealthReport, error) {
-	if err := managedDoltQueryProbe(host, port, user); err != nil {
+	return managedDoltSQLProbes{managedDoltQueryProbe, managedDoltReadOnlyState, managedDoltConnectionCount}.healthCheck(host, port, user, checkReadOnly)
+}
+
+func (p managedDoltSQLProbes) healthCheck(host, port, user string, checkReadOnly bool) (managedDoltSQLHealthReport, error) {
+	if err := p.query(host, port, user); err != nil {
 		return managedDoltSQLHealthReport{}, err
 	}
 	report := managedDoltSQLHealthReport{
@@ -249,7 +267,7 @@ func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (manage
 		ReadOnly:   "false",
 	}
 	if checkReadOnly {
-		state, err := managedDoltReadOnlyState(host, port, user)
+		state, err := p.readOnlyState(host, port, user)
 		if err != nil {
 			if !errors.Is(err, errManagedDoltNoUserDatabase) {
 				return managedDoltSQLHealthReport{}, err
@@ -257,7 +275,7 @@ func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (manage
 		}
 		report.ReadOnly = state
 	}
-	if count, err := managedDoltConnectionCount(host, port, user); err == nil {
+	if count, err := p.connectionCount(host, port, user); err == nil {
 		report.ConnectionCount = count
 	}
 	return report, nil
@@ -300,7 +318,7 @@ func managedDoltQueryProbeDirect(host, port, user string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), managedDoltSQLCommandTimeout)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		return err
@@ -318,7 +336,7 @@ func managedDoltReadOnlyStateDirect(host, port, user string) (string, error) {
 		return "unknown", err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), managedDoltSQLCommandTimeout)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		return "unknown", err
@@ -382,7 +400,7 @@ func managedDoltConnectionCountDirect(host, port, user string) (string, error) {
 		return "", err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), managedDoltSQLCommandTimeout)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		return "", err
