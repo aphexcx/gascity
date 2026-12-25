@@ -1000,8 +1000,8 @@ func TestRecoverManagedDoltOutOfTimeLeavesTheBusyMinute(t *testing.T) {
 			wantProbes: 2,
 		},
 		{
-			// It answers the query that it failed before, so that failure no
-			// longer counts against it.
+			// The failed query alone does not stop a server that has answered
+			// the next one.
 			name: "health check of the last probe cut off after a failed query",
 			script: recoveryScript{
 				queryErrs:  []error{errors.New("invalid connection"), nil},
@@ -1154,6 +1154,24 @@ func TestRecoverManagedDoltFailedHealthCheckNearTheEndCounts(t *testing.T) {
 		<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
 		if err != nil || calls != "stop cleanup start publish" || f.probes != 1 || !report.Healthy {
 			t.Fatalf("calls=%q probes=%d report=%+v err=%v, want a restart on the one answer", calls, f.probes, report, err)
+		}
+	})
+	f.checkNoStreak(t)
+}
+
+// After a failed query the last probe has all the time that is left. A server
+// that is healthy at the end of it is left running.
+func TestRecoverManagedDoltLastProbeAfterAFailedQueryHasTheWholeTime(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.setStreak(t, 2*managedDoltBusyLimit)
+	synctest.Test(t, func(t *testing.T) {
+		calls, report, err := f.attempt(recoveryScript{
+			queryErrs: []error{errors.New("invalid connection"), nil}, readOnly: "false",
+			queryTakes: 4 * time.Second, healthTakes: 21 * time.Second, // Healthy after 29 s of the recovery's 30 s.
+		})
+		<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
+		if err != nil || calls != "publish" || f.probes != 2 || !report.Healthy || report.Restarted {
+			t.Fatalf("calls=%q probes=%d report=%+v err=%v, want the server left running", calls, f.probes, report, err)
 		}
 	})
 	f.checkNoStreak(t)
