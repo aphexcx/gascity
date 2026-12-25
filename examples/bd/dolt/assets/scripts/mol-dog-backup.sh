@@ -342,15 +342,14 @@ whole_time() {
 }
 
 # write_swap_time DB writes down that the two backups change names now. The file
-# gets its name only when it is whole. A folder that has the name already would
-# take the file in, and mv would call that a success.
+# gets its name only when it is whole.
 write_swap_time() {
     local now
 
     now=$(date +%s) && whole_time "$now" || return 1
     printf '%s\n' "$now" >"$RENEW_DIR/swapping-$1" || return 1
     [ "$(cat "$RENEW_DIR/swapping-$1")" = "$now" ] || return 1
-    mv -f -- "$RENEW_DIR/swapping-$1" "$RENEW_DIR/swapped-$1" && [ -f "$RENEW_DIR/swapped-$1" ]
+    mv -f -- "$RENEW_DIR/swapping-$1" "$RENEW_DIR/swapped-$1"
 }
 
 # old_backup_is_over DB says until when the old backup stays, and succeeds when
@@ -402,12 +401,25 @@ report_old_backups() {
     for old in "$RENEW_DIR"/old-*; do
         db="${old##*/old-}"
         [ -d "$old" ] || continue
+        [ ! -L "$old" ] || continue
         usable_database_name "$db" || continue
         found=1
         kb=$(folder_kb "$old") || kb="an unknown number of"
         printf '%s: the old backup is at %s (%s KB). %s\n' "$db" "$old" "$kb" "$(old_backup_is_over "$db")"
     done
     [ -z "$found" ] || echo "If the disk is full, write to the people who run this city for you before you delete it; never delete the other folder."
+}
+
+# link_aside DB reports whether one of the names of DB in $RENEW_DIR is a link.
+# No renewal makes one, but somebody short of disk may move an old backup away and
+# leave one. What is removed through a link is gone where it leads.
+link_aside() {
+    local kind
+
+    for kind in old fresh proof swapping swapped; do
+        [ ! -L "$RENEW_DIR/$kind-$1" ] || return 0
+    done
+    return 1
 }
 
 # settle_renewal DB clears away what an unfinished renewal has left, and gives
@@ -418,8 +430,11 @@ settle_renewal() {
     local current="$BACKUP_ARTIFACT_DIR/$1"
 
     [ -d "$RENEW_DIR" ] || return 0
+    if link_aside "$db"; then return 1; fi
     if [ ! -f "$current/manifest" ] && [ -f "$RENEW_DIR/old-$db/manifest" ]; then
-        rm -rf -- "$current" && mv -- "$RENEW_DIR/old-$db" "$current" || return 1
+        # An empty folder in its place is this order's own. Pieces are not deleted.
+        [ ! -e "$current" ] || rmdir -- "$current" || return 1
+        mv -- "$RENEW_DIR/old-$db" "$current" || return 1
         echo "backup: $db: a renewal was cut off; the old backup is back in its place" >&2
     fi
     remove_backup "$RENEW_DIR/fresh-$db" || return 1
@@ -431,21 +446,22 @@ settle_renewal() {
 
 # settle_all_renewals goes by the names in $RENEW_DIR alone. Whether a store can
 # be reached, or is part of this run, must not decide whether its backup has its
-# name. A name that no renewal gives, made by a hand or a script, is passed over:
-# taken for a database, an empty one would stand for all backups together.
+# name. A link, or a name that no renewal gives, is the work of a hand or a script
+# and is passed over: an empty name, taken for a database, would stand for all
+# backups together.
 settle_all_renewals() {
     local left
     local db
 
     for left in "$RENEW_DIR"/*; do
-        [ -e "$left" ] || continue
+        [ -e "$left" ] || [ -L "$left" ] || continue
         db="${left##*/}"
         case "$db" in
             old-* | fresh-* | proof-* | swapped-* | swapping-*) db="${db#*-}" ;;
             *) db="" ;;
         esac
-        if ! usable_database_name "$db"; then
-            echo "backup: passed over $left: no renewal gives this name, so nothing is moved or deleted for it" >&2
+        if [ -L "$left" ] || ! usable_database_name "$db"; then
+            echo "backup: passed over $left: no renewal made it, so nothing is moved or deleted for it" >&2
             continue
         fi
         settle_renewal "$db" || echo "backup: $db: cannot tidy up after a renewal in $RENEW_DIR" >&2
@@ -476,6 +492,7 @@ drop_old_backup() {
     local status
 
     [ -d "$RENEW_DIR/old-$db" ] || return 0
+    if link_aside "$db"; then return 0; fi
     [ -f "$BACKUP_ARTIFACT_DIR/$db/manifest" ] || return 0
     old_backup_is_over "$db" >/dev/null || return 0
     status=$(backup_status) || return 1
@@ -688,11 +705,18 @@ renew_backup() {
             "$backup_kb" "$store_kb" "$current"
         return 2
     fi
+    # Through a link the renames below could be copies onto another disk, and a
+    # run killed in one of them would leave half a backup.
+    if [ -L "$RENEW_DIR" ] || link_aside "$db"; then
+        printf 'a link that no renewal made is at or in %s' "$RENEW_DIR"
+        return 2
+    fi
     if [ -e "$old" ]; then
         printf 'the backup before this one is still at %s' "$old"
         return 2
     fi
-    if [ -e "$fresh" ] || [ -e "$proof" ]; then
+    # A folder with the name of the time would take the file in.
+    if [ -e "$fresh" ] || [ -e "$proof" ] || [ -d "$RENEW_DIR/swapping-$db" ] || [ -d "$RENEW_DIR/swapped-$db" ]; then
         printf 'an unfinished renewal is still in %s' "$RENEW_DIR"
         return 2
     fi
