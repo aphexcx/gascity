@@ -274,7 +274,12 @@ class Rules(unittest.TestCase):
             ("a.sql", "CALL DOLT_PUSH('--force', 'origin', 'main')"),
             ("a.toml", """query = "CALL DOLT_PUSH('--set-upstream', '--force', 'origin', 'main')\""""),
             ("a.toml", """query = "call dolt_push('-f', 'origin', 'main')\""""),
-            ("a.sql", "CALL DOLT_PUSH('-uf', 'origin', 'main')"),
+            # Dolt takes its short flags in any order, and the long one behind a single dash.
+            *(("a.sql", f"CALL DOLT_PUSH('{flag}', 'origin', 'main')") for flag in "-f -uf -fu -force --fu -uforce".split()),
+            ("a.toml", 'exec = "bd flatten -f --json"'),
+            ("a.toml", 'exec = "bd flatten -qf"'),
+            ("a.toml", 'exec = "bd gc --skip-decay -f"'),
+            ("a.toml", 'exec = "bd gc -f --skip-decay"'),
             ("a.go", 'db.Exec("CALL DOLT_PUSH(?, ?)", "--force", remote)'),
             ("a.toml", 'exec = "bd flatten --force"'),
             ("a.toml", 'args = ["flatten", "--json", "--force"]'),
@@ -285,8 +290,15 @@ class Rules(unittest.TestCase):
         for path, line in (
             ("a.sql", "CALL DOLT_PUSH('origin', 'main')"),
             ("a.sql", "CALL DOLT_PUSH('--set-upstream', 'origin', 'half-f')"),
-            ("a.toml", 'exec = "bd init --quiet"'),
+            ("a.sql", "CALL DOLT_PUSH('--set-upstream', 'origin', 'feature')"),
+            ("a.toml", 'exec = "bd flatten --dry-run"'),
+            ("a.toml", 'exec = "bd gc --skip-decay --dry-run"'),
+            ("a.toml", 'exec = "bd init --quiet --prefix half-f"'),
             ("a.sh", 'echo "retry with gc stop --force"'),
+            # The flag of the next command is not theirs.
+            ("a.sh", "git init --quiet; exec tail -f /dev/null"),
+            ("a.sh", 'gc init "$city" && gc start --force'),
+            ("a.sh", 'bd init "$city" | tail -f'),
         ):
             with self.subTest(line):
                 self.assertEqual(added(path, line), [])
