@@ -123,19 +123,18 @@ func statusStoreHealthFromDomain(h storehealth.Health) *StatusStoreHealth {
 // errors so callers do not mistake an unavailable denominator for zero, and so
 // is a zero the store's own beads.RowWitness contradicts (measuredStoreRows
 // carries why a zero needs corroborating when the other counts do not). Errors
-// name which of the two branches answered: both can produce a zero, they fail
-// for different reasons, and after the fact nothing else recovers which one it
-// was.
+// name which branch answered: each can produce a zero, they fail for different
+// reasons, and after the fact nothing else recovers which one it was.
 //
 // The closed-inclusive query is never answerable from the in-memory cache, so
 // the count prefers the hydration-free beads.Counter path (the #1896
 // follow-up): hydrating tens of thousands of closed rows cannot finish inside
 // statusStoreReadTimeout on a long-lived city, which left store_health
-// permanently absent. The hydrating List fallback remains for stores without
-// a Counter and for shapes Count reports as unsupported; that path is the
-// store-health block's exposure to ga-cdmx6x's bd-child leak, covered by
-// statusListStoreWithTimeout's state.ScopedStoreLike wiring the same way as
-// the work-count fallback.
+// permanently absent. A bd-backed store has no Counter and is asked for the
+// size of its ledger instead (countLedgerRows). The hydrating List fallback
+// remains for the rest; that path is the store-health block's exposure to
+// ga-cdmx6x's bd-child leak, covered by statusListStoreWithTimeout's
+// state.ScopedStoreLike wiring the same way as the work-count fallback.
 func countBeadStoreRows(ctx context.Context, state State, store beads.Store) (int, error) {
 	if store == nil {
 		return 0, errors.New("counting retained bead rows: store unavailable")
@@ -154,6 +153,15 @@ func countBeadStoreRows(ctx context.Context, state State, store beads.Store) (in
 			return 0, fmt.Errorf("counting retained bead rows: %s: %w", countBranchCounter, err)
 		}
 	}
+	n, err := countLedgerRows(ctx, state, store)
+	if err == nil {
+		return measuredStoreRows(store, n, countBranchLedger)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		// The list reads far more than the count did, so a second budget spent
+		// on it could only end the same way.
+		return 0, fmt.Errorf("counting retained bead rows: %s: %w", countBranchLedger, err)
+	}
 	list, err := statusListStoreWithTimeout(ctx, state, store, query)
 	if err != nil {
 		return 0, fmt.Errorf("counting retained bead rows: %s: %w", countBranchList, err)
@@ -161,12 +169,53 @@ func countBeadStoreRows(ctx context.Context, state State, store beads.Store) (in
 	return measuredStoreRows(store, len(list), countBranchList)
 }
 
-// The two branches countBeadStoreRows can answer from, as they appear in its
+// countLedgerRows asks a bd-backed store for the size of its ledger as one
+// number (beads.RetainedRowCounter). It reads through the clone ScopedStoreLike
+// binds to the read budget, so an overrun kills the bd child. Any other store,
+// and a bd that cannot count this way, is an error the caller answers with a
+// list.
+func countLedgerRows(ctx context.Context, state State, store beads.Store) (int, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, statusStoreReadTimeout)
+	defer cancel()
+	type countResult struct {
+		rows int
+		err  error
+	}
+	done := make(chan countResult, 1)
+	go func() {
+		// Resolution runs inside the timed goroutine for the reason
+		// statusListStoreWithTimeout gives: parts of it do not watch the context.
+		scoped, err := state.ScopedStoreLike(reqCtx, store)
+		if err != nil {
+			done <- countResult{err: fmt.Errorf("resolving scoped store: %w", err)}
+			return
+		}
+		counter, ok := scoped.(beads.RetainedRowCounter)
+		if !ok {
+			done <- countResult{err: beads.ErrCountUnsupported}
+			return
+		}
+		n, err := counter.CountRetainedRows()
+		done <- countResult{rows: n, err: err}
+	}()
+	select {
+	case result := <-done:
+		if result.err != nil && reqCtx.Err() != nil {
+			return 0, fmt.Errorf("count timed out: %w", reqCtx.Err())
+		}
+		return result.rows, result.err
+	case <-reqCtx.Done():
+		return 0, fmt.Errorf("count timed out: %w", reqCtx.Err())
+	}
+}
+
+// The three branches countBeadStoreRows can answer from, as they appear in its
 // errors. A zero observed in the field was previously attributable only by
 // working out which store the city had open at the time, which is a question
 // the status response no longer makes anyone answer.
 const (
 	countBranchCounter = "counter fast path"
+	countBranchLedger  = "ledger count"
 	countBranchList    = "hydrating list fallback"
 )
 

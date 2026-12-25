@@ -1443,6 +1443,35 @@ type listDependencyCompletenessStore interface {
 	listIncludesCompleteDependencies() bool
 }
 
+// edgeFreeListingStore is a listDependencyCompletenessStore that can also say
+// its listings carried no blocking edge at all.
+type edgeFreeListingStore interface {
+	listProvesNoBlockingEdges() bool
+}
+
+// edgeFreeLocked reports whether this cache, though its edges are not known to be
+// complete, sits over a ledger where no row waits on another: bd counted no
+// blocks edge on any row it listed, and the cache holds no edge of any
+// ready-blocking type. bd's count leaves waits-for out, and such a gate can shut
+// through a bead the waiting row has no edge onto, so one of those ends the state
+// too. Caller must hold c.mu.
+func (c *CachingStore) edgeFreeLocked() bool {
+	if c.depsComplete {
+		return false
+	}
+	if backing, ok := c.backing.(edgeFreeListingStore); !ok || !backing.listProvesNoBlockingEdges() {
+		return false
+	}
+	for _, deps := range c.deps {
+		for _, dep := range deps {
+			if isReadyBlockingDependencyType(dep.Type) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 type cacheDependencySnapshotStore interface {
 	dependencySnapshotForCache(ids []string) (map[string][]Dep, bool, error)
 }

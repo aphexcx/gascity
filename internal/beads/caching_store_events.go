@@ -459,7 +459,7 @@ func (c *CachingStore) clearDependentReadyProjectionsLocked(dependsOnID string) 
 	if dependsOnID == "" {
 		return false
 	}
-	if !c.depsComplete {
+	if !c.depsComplete && !c.edgeFreeLocked() {
 		return c.clearAllReadyProjectionsLocked()
 	}
 	cleared := make([]string, 0)

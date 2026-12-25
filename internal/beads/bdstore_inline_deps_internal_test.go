@@ -766,17 +766,15 @@ func TestBdWitnessesTheProjectionOnEitherTier(t *testing.T) {
 // bead, and a cache that believed it would flatten the whole topology into
 // "everything is ready". Nothing short of a row that actually carried edges
 // proves the projection is live, so a ledger with none — or a bd that will not
-// say how many edges a row has — keeps the pre-fix behavior: correct, and
-// merely slower.
+// say how many edges a row has — never claims completeness. What the strict
+// ready read may still answer on a ledger bd counted no edges on is
+// TestEdgeFreeLedgerServesTheCompleteReadyProjection's.
 func TestBdRefusesCompletenessOnALedgerThatProvesNothing(t *testing.T) {
 	t.Run("no row carries an edge", func(t *testing.T) {
 		ledger := &fakeBdLedger{rows: []bdLedgerRow{{id: "bd-1"}, {id: "bd-2"}}}
-		cache, store := primedBdCache(t, ledger)
+		_, store := primedBdCache(t, ledger)
 		if store.listIncludesCompleteDependencies() {
 			t.Fatal("an edge-free listing is not evidence that this ledger projects edges")
-		}
-		if _, err := cache.ReadyContext(context.Background()); !errors.Is(err, ErrCacheUnavailable) {
-			t.Fatalf("ReadyContext error = %v, want ErrCacheUnavailable", err)
 		}
 	})
 

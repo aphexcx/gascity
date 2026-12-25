@@ -448,6 +448,7 @@ go_test(
         "sse_cancel_test.go",
         "state_class_accessors_test.go",
         "store_health_rows_measured_test.go",
+        "store_health_scoped_count_test.go",
         "store_health_test.go",
         "structured_leakage_test.go",
         "supervisor_dashboard_test.go",

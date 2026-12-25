@@ -321,6 +321,17 @@ func (s *beadPolicyStore) Count(ctx context.Context, query beads.ListQuery, excl
 	return counter.Count(ctx, expandPolicyReadTier(query), excludeTypes...)
 }
 
+// CountRetainedRows implements beads.RetainedRowCounter by forwarding to the
+// wrapped store, explicitly for the reason Count gives. A ledger's size has no
+// read tier, so nothing is expanded.
+func (s *beadPolicyStore) CountRetainedRows() (int, error) {
+	counter, ok := s.Store.(beads.RetainedRowCounter)
+	if !ok {
+		return 0, fmt.Errorf("counting retained rows: policy-wrapped store: %w", beads.ErrCountUnsupported)
+	}
+	return counter.CountRetainedRows()
+}
+
 // DeleteBatch implements beads.BatchDeleter by forwarding to the wrapped store
 // when it supports batched deletion. Like Count, this delegation must be
 // explicit: the embedded Store interface does not promote optional

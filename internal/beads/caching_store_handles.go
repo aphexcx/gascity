@@ -249,7 +249,8 @@ func (c *CachingStore) cachedReadyCompleteOnly(ctx context.Context, query ReadyQ
 	if !c.mu.TryRLock() {
 		return nil, fmt.Errorf("reading complete ready projection from busy cache: %w", ErrCacheUnavailable)
 	}
-	if c.state != cacheLive || !c.depsComplete || c.primePartialErr != nil || len(c.dirty) > 0 ||
+	edgeFree := c.edgeFreeLocked()
+	if c.state != cacheLive || (!c.depsComplete && !edgeFree) || c.primePartialErr != nil || len(c.dirty) > 0 ||
 		c.readyReadsMustGoLive() {
 		c.mu.RUnlock()
 		return nil, fmt.Errorf("reading complete ready projection from cache: %w", ErrCacheUnavailable)
@@ -272,7 +273,7 @@ func (c *CachingStore) cachedReadyCompleteOnly(ctx context.Context, query ReadyQ
 		if query.Assignee != "" && b.Assignee != query.Assignee {
 			continue
 		}
-		if c.readyProjectionUnknownLocked(b.ID) {
+		if c.readyProjectionUnknownLocked(b.ID) || (edgeFree && !c.edgeFreeVerdictKnownLocked(b)) {
 			c.mu.RUnlock()
 			return nil, fmt.Errorf("reading complete ready projection for %s from cache: %w", b.ID, ErrCacheUnavailable)
 		}
@@ -291,6 +292,27 @@ func (c *CachingStore) cachedReadyCompleteOnly(ctx context.Context, query ReadyQ
 	// The maps above are a consistent snapshot, so sorting and dependency
 	// evaluation need not hold the cache lock or delay writers.
 	return cachedReadyRows(ctx, query, statusByID, workOutcomeByID, openBeads, depsByID, true, true)
+}
+
+// edgeFreeVerdictKnownLocked reports whether b's readiness is known on an
+// edge-free ledger. bd's own verdict settles it. A row bd has not judged since it
+// changed is settled when the cache holds its edges and none is to a parent,
+// whose blocked-ness bd would pass down. A row whose blocked verdict was dropped
+// waits for the next reconcile. Caller must hold c.mu.
+func (c *CachingStore) edgeFreeVerdictKnownLocked(b Bead) bool {
+	if _, lost := c.readyProjectionLost[b.ID]; lost {
+		return false
+	}
+	deps, edgesKnown := c.deps[b.ID]
+	if !edgesKnown || b.IsBlocked != nil {
+		return edgesKnown
+	}
+	for _, dep := range deps {
+		if dep.Type == "parent-child" {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *CachingStore) cachedReadyLocked(query ReadyQuery) ([]Bead, error) {

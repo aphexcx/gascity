@@ -39,10 +39,11 @@ func (c *CachingStore) createWith(create func() (Bead, error)) (Bead, error) {
 		return created, err
 	}
 
-	if fresh, err := c.backing.Get(created.ID); err == nil {
+	fresh, refreshErr := c.backing.Get(created.ID)
+	if refreshErr == nil {
 		created = fresh
-	} else if !errors.Is(err, ErrNotFound) {
-		c.recordProblem("refresh bead after create", fmt.Errorf("%s: %w", created.ID, err))
+	} else if !errors.Is(refreshErr, ErrNotFound) {
+		c.recordProblem("refresh bead after create", fmt.Errorf("%s: %w", created.ID, refreshErr))
 	}
 
 	c.mu.Lock()
@@ -52,6 +53,10 @@ func (c *CachingStore) createWith(create func() (Bead, error)) (Bead, error) {
 		seqMode:    seqKeep,
 		clearDirty: true,
 	})
+	if refreshErr != nil && !beadCarriesDependencyFields(created) {
+		// The create answer names no edges, which is not a claim of none.
+		delete(c.deps, created.ID)
+	}
 	c.markFreshLocked(time.Now())
 	c.updateStatsLocked()
 	c.mu.Unlock()
