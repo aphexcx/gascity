@@ -31,6 +31,8 @@ import (
 //	FAKE_SYNC_FIRST_STDERR   overrides FAKE_SYNC_STDERR on a database's first sync
 //	FAKE_SYNC_STARTED/FAKE_SYNC_RELEASE  block sync until the release file exists
 //	FAKE_MAIL_EXIT           exit status of every gc mail call (default 0)
+//	FAKE_LOCAL_BACKUP        artifact dir every database is registered in
+//	FAKE_DATABASE_BYTES      store size in backup status, as bd reports for a store it owns
 type backupFakeGC struct {
 	logPath string
 }
@@ -93,7 +95,7 @@ case "${1:-} ${2:-}" in
         case " ${FAKE_CONFIGURED_DBS:-} " in *" $db "*) configured=true ;; esac
         [ -f "$state/$db.configured" ] && configured=true
         if [ -n "${FAKE_LOCAL_BACKUP:-}" ]; then
-          printf '{"backup":{},"dolt":{"configured":true,"backup_name":"default","backup_url":"file://%%s/%%s"}}\n' "$FAKE_LOCAL_BACKUP" "$db"
+          printf '{"backup":{},"dolt":{"configured":true,"backup_name":"default","backup_url":"file://%%s/%%s"}%%s}\n' "$FAKE_LOCAL_BACKUP" "$db" "${FAKE_DATABASE_BYTES:+,\"database_size\":{\"bytes\":$FAKE_DATABASE_BYTES\}}"
           exit 0
         fi
         printf '{"backup":{},"dolt":{"configured":%%s}}\n' "$configured"
@@ -162,7 +164,7 @@ func runBackupOrder(t *testing.T, binDir, cityPath string, extraEnv ...string) (
 		"GC_DOLT_DATA_DIR", "GC_BACKUP_DATABASES", "GC_BACKUP_OFFSITE_PATH",
 		"GC_BACKUP_OFFSITE_TIMEOUT", "GC_BACKUP_ARTIFACT_DIR", "GC_ESCALATE_SCRIPT",
 		"GC_ESCALATE_SEARCH_PACKS", "GC_ESCALATION_RECIPIENT", "GC_SYSTEM_PACKS_DIR",
-		"GC_RETENTION_APPLY", "GC_RETENTION_RECEIPTS",
+		"GC_DOLT_BACKUP_RENEW_FACTOR", "GC_DOLT_BACKUP_RENEW_FLOOR_BYTES", "GC_DOLT_BACKUP_RENEW_TIMEOUT_SECS",
 		"DOLT_ESCALATE_SCRIPT", "GC_MAINTENANCE_DONE_TARGET", "GC_ORDER_OUTCOME_FILE",
 	),
 		"PATH="+binDir+":"+os.Getenv("PATH"),
@@ -208,81 +210,221 @@ func readBackupOutcome(t *testing.T, path string) (backupOutcome, bool) {
 	return out, true
 }
 
-func TestBackupOrderRetentionCannotStopPrimarySync(t *testing.T) {
-	city := resolvedTempDir(t)
-	backup := filepath.Join(city, ".dolt-backup")
-	target := filepath.Join(backup, "prod")
-	if err := os.MkdirAll(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	manifest := filepath.Join(target, "manifest")
-	table := strings.Repeat("a", 32)
+// writeGrownBackup lays out a live store of storeKB in the managed data dir and
+// its backup of backupKB, registered with each other.
+func writeGrownBackup(t *testing.T, cityPath, db string, storeKB, backupKB int) {
+	t.Helper()
+	artifactDir := filepath.Join(cityPath, ".dolt-backup")
+	store := filepath.Join(cityPath, ".beads", "dolt", db, ".dolt")
 	for path, body := range map[string]string{
-		manifest:                     "5:__DOLT__:" + strings.Repeat(table+":", 4) + "1",
-		filepath.Join(target, table): "kept",
-		filepath.Join(target, strings.Repeat("b", 32)): "orphan",
+		filepath.Join(store, "repo_state.json"):    fmt.Sprintf(`{"backups":{"default":{"name":"default","url":"file://%s/%s"}}}`, artifactDir, db),
+		filepath.Join(store, "noms", "table"):      strings.Repeat("x", storeKB<<10),
+		filepath.Join(artifactDir, db, "manifest"): "manifest",
+		filepath.Join(artifactDir, db, "table"):    strings.Repeat("x", backupKB<<10),
 	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		then := time.Now().Add(-2 * time.Hour)
-		if err := os.Chtimes(path, then, then); err != nil {
+	}
+}
+
+// TestBackupOrderDecidesWhichBackupsToRenew covers the decision alone: whether
+// the order asks the server for a fresh backup, and what it says when a grown
+// one has to stay. The renewal itself runs against a real Dolt in
+// examples/gastown/maintenance_backup_renewal_integration_test.go.
+func TestBackupOrderDecidesWhichBackupsToRenew(t *testing.T) {
+	const lowFloor = "GC_DOLT_BACKUP_RENEW_FLOOR_BYTES=1"
+	for _, tc := range []struct {
+		name              string
+		storeKB, backupKB int
+		env               []string
+		asks              string // the client that asks the server for a fresh backup
+		says              string // why a grown backup has to stay
+	}{
+		{name: "over four times the store", storeKB: 1000, backupKB: 4200, env: []string{lowFloor}, asks: "dolt"},
+		{name: "unusable settings mean the defaults", storeKB: 1000, backupKB: 4200, env: []string{lowFloor, "GC_DOLT_BACKUP_RENEW_FACTOR=x", "GC_DOLT_BACKUP_RENEW_TIMEOUT_SECS=0"}, asks: "dolt"},
+		{name: "over a lower factor", storeKB: 1000, backupKB: 2200, env: []string{lowFloor, "GC_DOLT_BACKUP_RENEW_FACTOR=2"}, asks: "dolt"},
+		{name: "a store bd owns and measures", storeKB: 9000, backupKB: 4200, env: []string{lowFloor, "FAKE_DATABASE_BYTES=1000000"}, asks: "gc bd"},
+		{name: "under four times the store", storeKB: 1000, backupKB: 3000, env: []string{lowFloor}},
+		{name: "under the shipped floor", storeKB: 1000, backupKB: 4200},
+		{name: "turned off", storeKB: 1000, backupKB: 4200, env: []string{lowFloor, "GC_DOLT_BACKUP_RENEW_FACTOR=0"}},
+		{name: "the sync failed", storeKB: 1000, backupKB: 4200, env: []string{lowFloor, "FAKE_SYNC_FAIL_UNTIL=99"}},
+		{name: "registered elsewhere", storeKB: 1000, backupKB: 4200, env: []string{lowFloor, "FAKE_LOCAL_BACKUP=/elsewhere"}},
+		{name: "store not in the data dir", storeKB: 1000, backupKB: 4200, env: []string{lowFloor, "GC_DOLT_DATA_DIR=/nowhere"}, says: "the size of the live store is unknown"},
+		{name: "a store that lost its rows", storeKB: 20, backupKB: 4200, env: []string{lowFloor}, says: "looks like a store that lost its rows"},
+		{name: "too big for one call", storeKB: 17000, backupKB: 18000, env: []string{lowFloor, "GC_DOLT_BACKUP_RENEW_FACTOR=1", "GC_DOLT_BACKUP_SYNC_TIMEOUT_SECS=1"}, says: "read_timeout_millis"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, binDir := resolvedTempDir(t), t.TempDir()
+			gc := writeBackupFakeGC(t, binDir)
+			writeRecordingTimeout(t, binDir) // no bound: one second is too short for a loaded host
+			writeExecutable(t, filepath.Join(binDir, "dolt"), "#!/bin/sh\nprintf 'dolt %s\\n' \"$*\" >> "+shellQuote(gc.logPath)+"\n")
+			writeGrownBackup(t, cityPath, "prod", tc.storeKB, tc.backupKB)
+			artifactDir := filepath.Join(cityPath, ".dolt-backup")
+
+			out := mustRunBackupOrder(t, binDir, cityPath, append([]string{"FAKE_LOCAL_BACKUP=" + artifactDir, "GC_DOLT_PORT=23306"}, tc.env...)...)
+			log := gc.log(t)
+			// bd ends a plain SQL call to a managed server after ten seconds.
+			call := " sql%s CALL DOLT_BACKUP('sync-url', 'file://" + filepath.Join(artifactDir, ".renew", "fresh-prod") + "')\n"
+			asked := ""
+			switch {
+			case strings.Contains(log, "gc bd --city "+cityPath+fmt.Sprintf(call, "")):
+				asked = "gc bd"
+			case strings.Contains(log, "dolt --host 127.0.0.1 --port 23306 --user root --no-tls --use-db prod"+fmt.Sprintf(call, " -q")):
+				asked = "dolt"
+			}
+			if asked != tc.asks || (asked == "" && strings.Contains(log, "sync-url")) {
+				t.Fatalf("asked for a fresh backup through %q, want %q\n%s\n%s", asked, tc.asks, out, log)
+			}
+			// The double makes no backup, so one that was asked for is not whole.
+			wantReport := tc.asks != "" || tc.says != ""
+			if got := strings.Contains(out, "not renewed: prod"); got != wantReport || !strings.Contains(out, tc.says) {
+				t.Errorf("reported a backup that has to stay: %v, want %v with %q\n%s", got, wantReport, tc.says, out)
+			}
+			if _, err := os.Stat(filepath.Join(artifactDir, "prod", "manifest")); err != nil {
+				t.Errorf("the backup in use was touched: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(artifactDir, ".renew")); !os.IsNotExist(err) {
+				t.Errorf("something is left beside the backup: %v", err)
+			}
+		})
+	}
+}
+
+// writeCutOffRenewal lays out what a run leaves behind that was killed between
+// the two renames: no backup in use, the old and the fresh one aside.
+func writeCutOffRenewal(t *testing.T, artifactDir, db string) {
+	t.Helper()
+	for name, body := range map[string]string{"old-" + db: "old", "fresh-" + db: "fresh", "proof-" + db: "proof"} {
+		dir := filepath.Join(artifactDir, ".renew", name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "manifest"), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	link, readOnly := filepath.Join(city, "linked"), filepath.Join(city, "readonly")
-	if err := os.Symlink(city, link); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(readOnly, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Run("publish", func(t *testing.T) {
-		bin, receipts := t.TempDir(), t.TempDir()
-		gc := writeBackupFakeGC(t, bin)
-		// The SQL stub never mutates the fixture. Model a one-block saving.
-		writeExecutable(t, filepath.Join(bin, "du"), `#!/bin/sh
-if [ -f "$GC_RETENTION_RECEIPTS/measured" ]; then
-  echo 1
-else
-  touch "$GC_RETENTION_RECEIPTS/measured"
-  echo 2
-fi
-`)
-		out := mustRunBackupOrder(t, bin, city, "FAKE_LOCAL_BACKUP="+backup,
-			"GC_RETENTION_APPLY=1", "GC_RETENTION_RECEIPTS="+receipts)
-		files, err := filepath.Glob(filepath.Join(receipts, "receipt-*"))
-		if err != nil || len(files) != 1 || !strings.Contains(gc.log(t), "CALL DOLT_BACKUP") {
-			t.Fatalf("missing receipt after simulated prune: %v %v\n%s", files, err, out)
-		}
-		line, err := os.ReadFile(files[0])
-		if err != nil || !strings.HasPrefix(string(line), "removed dolt ") || !strings.HasSuffix(string(line), " bytes=1024\n") {
-			t.Fatalf("unexpected receipt %q: %v", line, err)
-		}
-	})
-	for name, receipts := range map[string]string{
-		"unset": "", "empty": "", "relative": ".", "missing": filepath.Join(city, "absent"),
-		"file": manifest, "symlink": link, "readonly": readOnly, "failed-plan": city,
+}
+
+// writeWatchingRsync installs an rsync that notes whether the source held the
+// database's backup when it was called.
+func writeWatchingRsync(t *testing.T, binDir, db string) string {
+	t.Helper()
+	log := filepath.Join(binDir, "rsync.log")
+	writeExecutable(t, filepath.Join(binDir, "rsync"), fmt.Sprintf(`#!/bin/sh
+for arg; do
+  case "$arg" in */.dolt-backup/) [ -f "${arg}%s/manifest" ] && echo whole >> %s || echo hollow >> %s ;; esac
+done
+`, db, shellQuote(log), shellQuote(log)))
+	return log
+}
+
+// TestBackupOrderSettlesACutOffRenewalFirst: the run after a kill between the
+// two renames may not reach the store at all. It must still give the old backup
+// its name back before it publishes, or the offsite copy is deleted as gone.
+func TestBackupOrderSettlesACutOffRenewalFirst(t *testing.T) {
+	for name, env := range map[string][]string{
+		"store unreachable":        {"FAKE_UNREACHABLE_SCOPES=city"},
+		"destination unknown":      {"FAKE_STATUS_FAIL_DBS=prod"},
+		"database not selected":    {"GC_BACKUP_DATABASES=other"},
+		"backup of a rig not seen": {"FAKE_SCOPE_DBS=city=other", "FAKE_CONFIGURED_DBS=other"},
+		"sync works":               {"FAKE_CONFIGURED_DBS=prod"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			bin := t.TempDir()
-			gc := writeBackupFakeGC(t, bin)
-			env := []string{
-				`FAKE_RIG_LIST_JSON={"rigs":[{"name":"api","hq":false}]}`,
-				"FAKE_SCOPE_DBS=city=prod rig:api=apidb", "FAKE_LOCAL_BACKUP=" + backup, "GC_RETENTION_APPLY=1",
+			cityPath, binDir := resolvedTempDir(t), t.TempDir()
+			artifactDir := filepath.Join(cityPath, ".dolt-backup")
+			writeCutOffRenewal(t, artifactDir, "prod")
+			writeBackupFakeGC(t, binDir)
+			rsyncLog := writeWatchingRsync(t, binDir, "prod")
+
+			out := mustRunBackupOrder(t, binDir, cityPath, append(env, "GC_BACKUP_OFFSITE_PATH="+t.TempDir())...)
+			if body, err := os.ReadFile(filepath.Join(artifactDir, "prod", "manifest")); err != nil || string(body) != "old" {
+				t.Errorf("the old backup is not back in its place: %q, %v\n%s", body, err, out)
 			}
-			if name != "unset" {
-				env = append(env, "GC_RETENTION_RECEIPTS="+receipts)
+			if _, err := os.Stat(filepath.Join(artifactDir, ".renew")); !os.IsNotExist(err) {
+				t.Errorf("the cut-off renewal was not tidied up: %v\n%s", err, out)
 			}
-			if name == "failed-plan" {
-				writeExecutable(t, filepath.Join(bin, "python3"), "#!/bin/sh\nexit 1\n")
-			}
-			out := mustRunBackupOrder(t, bin, city, env...)
-			if strings.Contains(gc.log(t), "CALL DOLT_BACKUP") || !strings.Contains(out, "retention") ||
-				!strings.Contains(out, "synced: 2/2") || syncAttempts(t, bin, "apidb") != 1 {
-				t.Fatalf("expected a reported refusal and both primary backups, no prune:\n%s\n%s", out, gc.log(t))
+			if seen, err := os.ReadFile(rsyncLog); err != nil || string(seen) != "whole\nwhole\n" {
+				t.Errorf("published without the backup: %q, %v\n%s", seen, err, out)
 			}
 		})
+	}
+}
+
+// TestBackupOrderPublishesNothingWhileABackupIsAside covers the case where the
+// old backup cannot get its name back: an offsite publication would delete its
+// copy.
+func TestBackupOrderPublishesNothingWhileABackupIsAside(t *testing.T) {
+	cityPath, binDir := resolvedTempDir(t), t.TempDir()
+	artifactDir := filepath.Join(cityPath, ".dolt-backup")
+	writeCutOffRenewal(t, artifactDir, "prod")
+	gc := writeBackupFakeGC(t, binDir)
+	rsyncLog := writeWatchingRsync(t, binDir, "prod")
+	writeExecutable(t, filepath.Join(binDir, "mv"), "#!/bin/sh\nexit 1\n")
+
+	out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_UNREACHABLE_SCOPES=city", "GC_BACKUP_OFFSITE_PATH="+t.TempDir())
+	if seen, err := os.ReadFile(rsyncLog); !os.IsNotExist(err) {
+		t.Errorf("published while the backup is aside: %q, %v", seen, err)
+	}
+	if !strings.Contains(out, "offsite: unsettled-renewal") || !strings.Contains(gc.log(t), "offsite publication unsettled-renewal") {
+		t.Errorf("nobody is told that nothing was published:\n%s\n%s", out, gc.log(t))
+	}
+	if body, err := os.ReadFile(filepath.Join(artifactDir, ".renew", "old-prod", "manifest")); err != nil || string(body) != "old" {
+		t.Errorf("the old backup was touched: %q, %v", body, err)
+	}
+}
+
+// TestBackupOrderDoesNotRenewOnShakyGround covers what must stop a renewal
+// before the server is asked for anything.
+func TestBackupOrderDoesNotRenewOnShakyGround(t *testing.T) {
+	for _, tc := range []struct{ name, tool, body, says string }{
+		{"free space unreadable", "df", "echo 'df: no such mount' >&2\n", "the free space cannot be read"},
+		{"no room on a share with a space in its name", "df", "printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n//nas/my share 9 99999999 1000 99%% /mnt/my share\\n'\n", "only 1000 KB are free"},
+		{"leftovers that cannot be removed", "rm", "case \"$*\" in *fresh-prod*) exit 1 ;; esac\nexec /bin/rm \"$@\"\n", "unfinished renewal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, binDir := resolvedTempDir(t), t.TempDir()
+			artifactDir := filepath.Join(cityPath, ".dolt-backup")
+			gc := writeBackupFakeGC(t, binDir)
+			writeExecutable(t, filepath.Join(binDir, "dolt"), "#!/bin/sh\nprintf 'dolt %s\\n' \"$*\" >> "+shellQuote(gc.logPath)+"\n")
+			writeExecutable(t, filepath.Join(binDir, tc.tool), "#!/bin/sh\n"+tc.body)
+			writeGrownBackup(t, cityPath, "prod", 1000, 4200)
+			if err := os.MkdirAll(filepath.Join(artifactDir, ".renew", "fresh-prod"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir, "GC_DOLT_PORT=23306", "GC_DOLT_BACKUP_RENEW_FLOOR_BYTES=1")
+			if strings.Contains(gc.log(t), "sync-url") || !strings.Contains(out, tc.says) || !strings.Contains(out, "not renewed: prod") {
+				t.Fatalf("want no fresh backup and a reason that says %q:\n%s\n%s", tc.says, out, gc.log(t))
+			}
+		})
+	}
+}
+
+// TestBackupOrderPublishesPiecesBeforeManifests pins the order of an offsite
+// publication: a renewal replaces every piece of a backup, so the manifest may
+// follow only when all new pieces are there, and the old ones go last.
+func TestBackupOrderPublishesPiecesBeforeManifests(t *testing.T) {
+	cityPath, binDir := resolvedTempDir(t), t.TempDir()
+	artifactDir, offsiteDir := filepath.Join(cityPath, ".dolt-backup"), t.TempDir()
+	if err := os.MkdirAll(artifactDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeBackupFakeGC(t, binDir)
+	rsyncLog := writeBackupFakeRsyncTool(t, binDir, 0)
+
+	out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_CONFIGURED_DBS=prod", "GC_BACKUP_OFFSITE_PATH="+offsiteDir)
+	got, err := os.ReadFile(rsyncLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := artifactDir + "/ " + offsiteDir + "/\n"
+	want := "rsync -a --exclude=/.renew --exclude=manifest " + paths +
+		"rsync -a --delete --delete-after --exclude=/.renew " + paths
+	if string(got) != want {
+		t.Fatalf("offsite publication ran\n%swant\n%s%s", got, want, out)
 	}
 }
 
@@ -878,7 +1020,7 @@ func TestBackupOrderEscalatesOffsiteFailureWithConfiguredBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read timeout log: %v", err)
 	}
-	if !strings.Contains(string(timeoutData), "--kill-after=2 17 rsync -a --delete") {
+	if !strings.Contains(string(timeoutData), "--kill-after=2 17 rsync -a ") {
 		t.Fatalf("offsite rsync did not use GC_BACKUP_OFFSITE_TIMEOUT=17:\n%s", timeoutData)
 	}
 	log := gc.log(t)

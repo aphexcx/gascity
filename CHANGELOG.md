@@ -76,6 +76,18 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **The local Dolt backup no longer grows without end.** A sync only adds to
+  `<city>/.dolt-backup/<db>`, so the folder kept everything the store had
+  dropped, and Dolt's own prune does not remove it. The `mol-dog-backup` order
+  now replaces a backup that has reached four times the size of its store (and
+  1 GiB) with a fresh one, after a restore has proved it, and removes the old
+  one once the next sync has landed. `GC_DOLT_BACKUP_RENEW_FACTOR=0` turns this
+  off. The order no longer runs or previews Dolt's prune, so it writes no
+  `dolt` lines for `GC_RETENTION_APPLY` and `GC_RETENTION_RECEIPTS`; both still
+  steer the JSONL archive and the reconciler trace. The order's timeout is now
+  3900s, and an offsite publication sends new pieces before the manifests that
+  name them.
+
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event
   only: nothing on the queued-delivery path asked whether the mail it

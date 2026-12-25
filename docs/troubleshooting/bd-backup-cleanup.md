@@ -126,6 +126,37 @@ If you've just run a source GC and have a verified safety copy of the
 data, Option B's wipe-and-resync is the only mechanism that propagates
 the GC into the backup.
 
+## When `.dolt-backup/` outgrows the store
+
+A sync only adds to `<city>/.dolt-backup/<db>`, so this folder grows too: it
+keeps every row the store has dropped since. The `mol-dog-backup` order makes a
+fresh backup by itself when the folder reaches four times the size of the live
+store. It restores the fresh backup, compares it with the store, and lets the
+two change places. The old backup stays in `.dolt-backup/.renew/` until the next
+sync has landed in the new one.
+
+| Setting (environment of the order) | Default | Meaning |
+|---|---|---|
+| `GC_DOLT_BACKUP_RENEW_FACTOR` | `4` | Renew at this many times the store's size. `0` turns renewal off. |
+| `GC_DOLT_BACKUP_RENEW_FLOOR_BYTES` | `1073741824` | Leave smaller backup folders alone. |
+| `GC_DOLT_BACKUP_RENEW_TIMEOUT_SECS` | `1800` | Time for all renewals of one run. If you raise it, raise the order's `timeout` too. |
+
+A renewal needs free space for three times the store plus 1 GiB. When it cannot
+run, the backup in use stays as it was and the order's output says why:
+
+```
+backup: city (hq): not renewed: the backup is 11440000 KB for a store of 700000 KB, but only 900000 KB are free and a fresh one needs 3148576 KB
+```
+
+A folder of 100 times the store or more is never replaced. That looks like a
+store that lost its rows, and the old backup may be the last trace of them. If
+the store is right, move the folder away and the next sync makes a new one.
+
+The Dolt server ends any call after 120 seconds (`read_timeout_millis` under
+`[dolt]` in `city.toml`). The order does not try a store of about 2 GB or more,
+because its fresh backup may not finish in that time. To renew a larger one,
+raise both that limit and `GC_DOLT_BACKUP_SYNC_TIMEOUT_SECS`.
+
 ## Atomicity / sync failure
 
 If you see every bd command print
@@ -173,8 +204,9 @@ for c in missing:
   5 GB warn, 15 GB error — well before disk pressure breaks Dolt.
 - **Prefer `mol-dog-backup`'s `.dolt-backup/` path** for primary backup
   coverage. It's operator-managed through gas-city, runs on a 6h
-  cooldown rather than per-command, and is the one targeted by
-  retention work in `gastownhall/gascity`.
+  cooldown rather than per-command, and
+  [renews itself](#when-dolt-backup-outgrows-the-store) when it
+  outgrows the store.
 - **Watch `gc doctor` for `dolt-noms-size` alongside this check.** Both
   surfaces grow together on busy cities; treating them as a single
   disk-pressure signal works better than reasoning about each in

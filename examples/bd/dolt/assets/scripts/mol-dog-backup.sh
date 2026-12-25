@@ -8,7 +8,8 @@
 # whether a destination is registered, `bd backup init` registers one under
 # the artifact dir when it is missing, and `bd backup sync` pushes the scope's
 # database (all branches, full history) to it. The artifact dir is then
-# rsynced to GC_BACKUP_OFFSITE_PATH when that is set.
+# rsynced to GC_BACKUP_OFFSITE_PATH when that is set. Last, a backup that has
+# outgrown its store is replaced by a fresh one (see renew_backup).
 set -euo pipefail
 
 PACK_DIR="${GC_PACK_DIR:-$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
@@ -48,6 +49,29 @@ esac
 # Bound for the short bd calls (status, init, database lookup).
 BACKUP_BD_TIMEOUT_SECS="${GC_DOLT_BACKUP_BD_TIMEOUT_SECS:-60}"
 case "$BACKUP_BD_TIMEOUT_SECS" in ''|*[!0-9]*|0) BACKUP_BD_TIMEOUT_SECS=60 ;; esac
+# A backup is renewed when its folder is at least RENEW_FACTOR times the size
+# of the live store (0 turns renewal off) and not under RENEW_FLOOR_BYTES.
+# RENEW_TIMEOUT_SECS bounds all renewals of one run together; raising it may
+# require raising the order's own timeout.
+RENEW_FACTOR="${GC_DOLT_BACKUP_RENEW_FACTOR:-4}"
+RENEW_FLOOR_BYTES="${GC_DOLT_BACKUP_RENEW_FLOOR_BYTES:-1073741824}"
+RENEW_TIMEOUT_SECS="${GC_DOLT_BACKUP_RENEW_TIMEOUT_SECS:-1800}"
+case "$RENEW_FACTOR" in ''|*[!0-9]*|0?*) RENEW_FACTOR=4 ;; esac
+case "$RENEW_FLOOR_BYTES" in ''|*[!0-9]*|0?*) RENEW_FLOOR_BYTES=1073741824 ;; esac
+case "$RENEW_TIMEOUT_SECS" in ''|*[!0-9]*|0*) RENEW_TIMEOUT_SECS=1800 ;; esac
+# From this many times on, the folder says that the store lost its rows rather
+# than that the backup grew: the most seen from growth is 28 times. The old
+# backup may then be the last trace of them, so it is never replaced.
+RENEW_LOSS_FACTOR=100
+# Free space a renewal leaves untouched.
+RENEW_SPARE_KB=1048576
+# The slowest rate at which a busy server was seen to write a fresh backup. A
+# store that would take longer than one sync may at this rate is not tried: the
+# call would only load the server until it is ended.
+RENEW_KB_PER_SEC=16384
+# What a renewal has beside the backups. The name starts with a dot because the
+# health report takes every other folder here for a database.
+RENEW_DIR="$BACKUP_ARTIFACT_DIR/.renew"
 
 if ! command -v jq >/dev/null 2>&1; then
     echo "backup: jq is required but not found in PATH" >&2
@@ -269,38 +293,359 @@ sync_scope() {
     return 1
 }
 
-# Called only under the sync lock after a successful normal backup. A file
-# sync is one mutable store. Never unlink tables in shell or infer that an
-# unregistered folder belongs to this database.
-retain_local_backup() (
-    local target="$BACKUP_ARTIFACT_DIR/$1" status bytes before after receipt
-    [ -f "$target/manifest" ] || return 0
-    [ "$BACKUP_ARTIFACT_DIR" = "$CITY_ABS/.dolt-backup" ] || return 0
-    status=$(scope_bd_bounded "$BACKUP_BD_TIMEOUT_SECS" backup status --json 2>/dev/null) || return 1
-    printf '%s' "$status" | jq -e --arg url "file://$target" \
-        '.dolt | .configured and .backup_name == "default" and .backup_url == $url' >/dev/null || return 0
-    bytes=$(python3 -I "$PACK_DIR/assets/scripts/backup-retention.py" "$target") || return 1
-    [ -n "$bytes" ] || return 0
-    if [ "${GC_RETENTION_APPLY:-}" != 1 ]; then
-        printf 'would-remove dolt %s bytes=%s\n' "$(date -u +%FT%TZ)" "$bytes"
+# ── renewal: a fresh backup in place of one that has outgrown its store ──────
+#
+# A sync only adds. What the store has dropped since stays in the backup, and
+# the backup's manifest goes on naming it, so Dolt's own prune
+# (--prune-with-grace-period) keeps it too; besides, that prune passes over a
+# folder that was written to within its grace, as every sync does. Only a new
+# backup is small again.
+#
+# Under the lock the order already holds, a renewal makes a whole new backup in
+# $RENEW_DIR/fresh-<db>, proves it by a restore in $RENEW_DIR/proof-<db>, and
+# lets the two change names: the old backup becomes $RENEW_DIR/old-<db> and goes
+# only after the next ordinary sync has landed in the new one. A run can be
+# killed at any point: the next one puts things right before anything else.
+
+# remove_backup deletes a backup folder, its manifest first: a folder that is
+# half gone must never pass for a backup.
+remove_backup() {
+    rm -f -- "$1/manifest" && rm -rf -- "$1"
+}
+
+# settle_renewal DB clears away what an unfinished renewal has left, and gives
+# the old backup its name back when the run ended between the two renames.
+settle_renewal() {
+    local db="$1"
+    local current="$BACKUP_ARTIFACT_DIR/$1"
+
+    [ -d "$RENEW_DIR" ] || return 0
+    if [ ! -f "$current/manifest" ] && [ -f "$RENEW_DIR/old-$db/manifest" ]; then
+        rm -rf -- "$current" && mv -- "$RENEW_DIR/old-$db" "$current" || return 1
+        echo "backup: $db: a renewal was cut off; the old backup is back in its place" >&2
+    fi
+    remove_backup "$RENEW_DIR/fresh-$db" || return 1
+    rm -rf -- "$RENEW_DIR/proof-$db" || return 1
+    rmdir "$RENEW_DIR" 2>/dev/null || true
+}
+
+# settle_all_renewals goes by the folders alone. Whether a store can be reached,
+# or is part of this run, must not decide whether its backup has its name.
+settle_all_renewals() {
+    local left
+    local db
+
+    for left in "$RENEW_DIR"/old-* "$RENEW_DIR"/fresh-* "$RENEW_DIR"/proof-*; do
+        [ -e "$left" ] || continue
+        db="${left##*/}"
+        db="${db#*-}"
+        settle_renewal "$db" || echo "backup: $db: cannot tidy up after a renewal in $RENEW_DIR" >&2
+    done
+}
+
+# backup_is_aside reports whether an old backup is still without its name.
+backup_is_aside() {
+    local old
+
+    for old in "$RENEW_DIR"/old-*; do
+        [ -f "$old/manifest" ] || continue
+        [ -f "$BACKUP_ARTIFACT_DIR/${old##*/old-}/manifest" ] || return 0
+    done
+    return 1
+}
+
+# drop_old_backup DB removes the backup a renewal has replaced. Call it only
+# after an ordinary sync has succeeded.
+drop_old_backup() {
+    local db="$1"
+    local status
+
+    [ -d "$RENEW_DIR/old-$db" ] || return 0
+    [ -f "$BACKUP_ARTIFACT_DIR/$db/manifest" ] || return 0
+    status=$(backup_status) || return 1
+    syncs_into_artifact_dir "$db" "$status" || return 0
+    remove_backup "$RENEW_DIR/old-$db" || return 1
+    rmdir "$RENEW_DIR" 2>/dev/null || true
+    echo "backup: $SCOPE_LABEL ($db): the sync landed in the renewed backup; the old one is removed"
+}
+
+backup_status() {
+    scope_bd_bounded "$BACKUP_BD_TIMEOUT_SECS" backup status --json 2>/dev/null
+}
+
+# syncs_into_artifact_dir DB STATUS reports whether the scope's registered
+# destination is this run's folder. Operators may point it elsewhere.
+syncs_into_artifact_dir() {
+    printf '%s' "$2" | jq -e --arg url "file://$BACKUP_ARTIFACT_DIR/$1" \
+        '.dolt | .configured and .backup_url == $url' >/dev/null 2>&1
+}
+
+folder_kb() {
+    local kb
+    kb=$(du -sk "$1" 2>/dev/null) || return 1
+    printf '%s' "${kb%%[!0-9]*}"
+}
+
+# bd_store_bytes STATUS prints the size bd reports for a store it owns, and
+# nothing for one on the managed server.
+bd_store_bytes() {
+    printf '%s' "$1" | jq -r '.database_size.bytes // empty' 2>/dev/null
+}
+
+# live_store_kb DB STATUS prints the size of the live store: bd's own figure
+# where bd owns the store, else the folder in the managed data dir, if that
+# store is the one registered with this backup.
+live_store_kb() {
+    local store="${GC_DOLT_DATA_DIR:-$CITY_ABS/.beads/dolt}/$1/.dolt"
+    local bytes
+
+    bytes=$(bd_store_bytes "$2") || return 1
+    if [ -n "$bytes" ]; then
+        printf '%s' "$((bytes / 1024 + 1))"
         return 0
     fi
-    # Dolt rechecks quiescence and locks the manifest. Its own sync prunes
-    # BEFORE it writes, so this is a second sync, never the primary write.
-    # The planner checked the folder. Reserve a private, non-deliverable
-    # receipt there before asking Dolt to prune, even on a no-op sync.
-    receipt=$(mktemp "$GC_RETENTION_RECEIPTS/.receipt-XXXXXXXXXXXX" 2>/dev/null) || return 1
-    trap 'rm -f -- "$receipt"' EXIT
-    before=$(du -sk "$target" | cut -f1) || return 1
-    scope_bd_bounded "$BACKUP_SYNC_TIMEOUT_SECS" sql \
-        "CALL DOLT_BACKUP('sync', '--prune-with-grace-period', '1h', 'default')" >/dev/null 2>&1 || return 1
-    after=$(du -sk "$target" | cut -f1) || return 1
-    if [ "$before" -gt "$after" ]; then
-        printf 'removed dolt %s bytes=%s\n' "$(date -u +%FT%TZ)" "$(( (before - after) * 1024 ))" | tee "$receipt" || return 1
-        mv -- "$receipt" "$GC_RETENTION_RECEIPTS/${receipt##*/.}" || return 1
-        trap - EXIT
+    jq -e --arg url "file://$BACKUP_ARTIFACT_DIR/$1" 'any(.backups[]?; .url == $url)' \
+        "$store/repo_state.json" >/dev/null 2>&1 || return 1
+    folder_kb "$store/noms"
+}
+
+# STORE_STATE_SQL lists every branch with its commit and every table with the
+# hash of its rows, committed or not.
+STORE_STATE_SQL="SELECT 'branch', name, hash FROM dolt_branches UNION ALL
+SELECT 'table', table_name, DOLT_HASHOF_TABLE(table_name) FROM information_schema.tables
+WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"
+
+live_state() {
+    scope_bd_bounded "$BACKUP_BD_TIMEOUT_SECS" sql --csv "$STORE_STATE_SQL" 2>/dev/null | tail -n +2 | tr -d '\r'
+}
+
+# proof_dolt PROOF DIR ARGS... runs dolt in DIR on its own: no server and no
+# configuration but what is in PROOF. It yields to the live city beside it.
+proof_dolt() {
+    local proof="$1"
+    local dir="$2"
+    local left=$((RENEW_DEADLINE - SECONDS))
+    shift 2
+
+    [ "$left" -gt 0 ] || return 124
+    (cd "$dir" && HOME="$proof" DOLT_ROOT_PATH="$proof" DOLT_DISABLE_EVENT_FLUSH=1 run_bounded "$left" nice -n 10 dolt "$@")
+}
+
+# proof_failed STEP RC OUTPUT says why a step of the proof failed.
+proof_failed() {
+    if [ "$2" -eq 124 ]; then
+        printf '%s ran out of the %ss that all renewals of a run have (raise GC_DOLT_BACKUP_RENEW_TIMEOUT_SECS)' "$1" "$RENEW_TIMEOUT_SECS"
+    else
+        printf '%s failed: exit %s: %s' "$1" "$2" "$(printf '%s' "$3" | tail -c 500 | redact_credentials)"
     fi
+}
+
+# managed_dolt_sql DB SQL runs one statement on the managed server through
+# Dolt's own client. runtime.sh finds the server, and ends the subshell when
+# there is none.
+managed_dolt_sql() (
+    # shellcheck disable=SC1091
+    . "$PACK_DIR/assets/scripts/runtime.sh" >&2
+    DOLT_CLI_PASSWORD="${GC_DOLT_PASSWORD:-}" run_bounded "$BACKUP_SYNC_TIMEOUT_SECS" \
+        dolt --host "${GC_DOLT_HOST:-127.0.0.1}" --port "$GC_DOLT_PORT" --user "${GC_DOLT_USER:-root}" --no-tls \
+        --use-db "$1" sql -q "$2"
 )
+
+# take_fresh_backup DB STATUS FRESH makes a whole new backup of the store. It
+# asks bd only where bd owns the store: on a managed server bd ends every plain
+# SQL call after ten seconds, and before bd 1.4 nothing lifts that limit.
+take_fresh_backup() {
+    local db="$1"
+    local status="$2"
+    local fresh="$3"
+    local call="CALL DOLT_BACKUP('sync-url', 'file://$fresh')"
+    local err_file
+    local rc=0
+
+    err_file=$(mktemp) || return 1
+    if [ -n "$(bd_store_bytes "$status")" ]; then
+        scope_bd_bounded "$BACKUP_SYNC_TIMEOUT_SECS" sql "$call" >/dev/null 2>"$err_file" || rc=$?
+    else
+        managed_dolt_sql "$db" "$call" >/dev/null 2>"$err_file" || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+        printf 'the fresh backup failed: %s' "$(classify_sync_failure "$rc" "$err_file")"
+    elif [ ! -f "$fresh/manifest" ]; then
+        printf 'the fresh backup has no manifest: %s' "$(redact_credentials <"$err_file" | cut -c1-500)"
+        rc=1
+    fi
+    rm -f "$err_file"
+    return "$rc"
+}
+
+# prove_fresh_backup FRESH PROOF BEFORE AFTER restores the fresh backup, has
+# Dolt check every piece of it, and compares it with the live store as it was
+# just before and just after the backup was made. What the store did not change
+# in between must be the same in the restore. A branch that moved must hold the
+# commit it had before, and a table that changed must be there.
+prove_fresh_backup() {
+    local fresh="$1"
+    local proof="$2"
+    local before="$3"
+    local after="$4"
+    local restored="$proof/restored"
+    local out
+    local state
+    local kind
+    local name
+    local hash
+
+    mkdir -p "$proof" || {
+        printf 'cannot create the folder for the restore'
+        return 1
+    }
+    # A restore begins with a commit of its own, which needs an author.
+    out=$(proof_dolt "$proof" "$proof" config --global --add user.name backup 2>&1 &&
+        proof_dolt "$proof" "$proof" config --global --add user.email backup@localhost 2>&1) || {
+        proof_failed 'the setup of dolt for the restore' "$?" "$out"
+        return 1
+    }
+    out=$(proof_dolt "$proof" "$proof" backup restore "file://$fresh" restored 2>&1) || {
+        proof_failed 'the restore of the fresh backup' "$?" "$out"
+        return 1
+    }
+    out=$(proof_dolt "$proof" "$restored" fsck --quiet 2>&1) || {
+        proof_failed "Dolt's check of the restored backup" "$?" "$out"
+        return 1
+    }
+    state=$(proof_dolt "$proof" "$restored" sql -r csv -q "$STORE_STATE_SQL" 2>/dev/null | tr -d '\r') || {
+        printf 'the restored backup does not answer'
+        return 1
+    }
+    while IFS=, read -r kind name hash; do
+        if grep -qxF "$kind,$name,$hash" <<<"$state"; then
+            continue
+        elif grep -qxF "$kind,$name,$hash" <<<"$after"; then
+            printf 'the restored backup differs from the store in %s %s' "$kind" "$name"
+            return 1
+        elif ! grep -qF "$kind,$name," <<<"$after"; then
+            continue # dropped while the backup was made
+        elif ! grep -qF "$kind,$name," <<<"$state"; then
+            printf 'the restored backup lacks %s %s' "$kind" "$name"
+            return 1
+        elif [ "$kind" = branch ] && [ "$(proof_dolt "$proof" "$restored" sql -r csv -q \
+            "SELECT COUNT(*) FROM DOLT_LOG('$name') WHERE commit_hash = '$hash'" 2>/dev/null </dev/null | tail -n 1)" != 1 ]; then
+            printf 'the restored backup lacks commit %s of branch %s' "$hash" "$name"
+            return 1
+        fi
+    done <<<"$before"
+}
+
+# renew_backup DB replaces the database's backup when its folder has outgrown
+# the live store. It prints what it did, or why it could not. Returns 1 when
+# there is nothing to renew and 2 when the old backup had to stay.
+renew_backup() {
+    local db="$1"
+    local current="$BACKUP_ARTIFACT_DIR/$1"
+    local fresh="$RENEW_DIR/fresh-$1"
+    local proof="$RENEW_DIR/proof-$1"
+    local old="$RENEW_DIR/old-$1"
+    local status
+    local backup_kb
+    local store_kb
+    local fresh_kb
+    local need_kb
+    local free_kb
+    local before
+    local after
+
+    [ "$RENEW_FACTOR" -gt 0 ] && [ -f "$current/manifest" ] || return 1
+    backup_kb=$(folder_kb "$current") || return 1
+    [ "$((backup_kb * 1024))" -ge "$RENEW_FLOOR_BYTES" ] || return 1
+    status=$(backup_status) || {
+        printf 'bd backup status failed'
+        return 2
+    }
+    syncs_into_artifact_dir "$db" "$status" || return 1
+    store_kb=$(live_store_kb "$db" "$status") || {
+        printf 'the size of the live store is unknown'
+        return 2
+    }
+    [ "$store_kb" -gt 0 ] && [ "$backup_kb" -ge "$((store_kb * RENEW_FACTOR))" ] || return 1
+
+    if [ "$backup_kb" -ge "$((store_kb * RENEW_LOSS_FACTOR))" ]; then
+        printf 'the backup is %s KB for a store of only %s KB, which looks like a store that lost its rows (if it is right, move %s away: the next sync makes a new one)' \
+            "$backup_kb" "$store_kb" "$current"
+        return 2
+    fi
+    if [ -e "$old" ]; then
+        printf 'the backup before this one is still at %s' "$old"
+        return 2
+    fi
+    if [ -e "$fresh" ] || [ -e "$proof" ]; then
+        printf 'an unfinished renewal is still in %s' "$RENEW_DIR"
+        return 2
+    fi
+    if [ "$((store_kb / RENEW_KB_PER_SEC))" -ge "$BACKUP_SYNC_TIMEOUT_SECS" ]; then
+        printf 'the backup is %s KB for a store of %s KB, but a fresh one may take longer than the %ss one call has (raise the server'"'"'s listener.read_timeout_millis and GC_DOLT_BACKUP_SYNC_TIMEOUT_SECS)' \
+            "$backup_kb" "$store_kb" "$BACKUP_SYNC_TIMEOUT_SECS"
+        return 2
+    fi
+    # The fresh backup, its restore, and the copy the server makes of its
+    # journal on the way: each is at most as big as the store.
+    need_kb=$((3 * store_kb + RENEW_SPARE_KB))
+    # The figure before the percentage: a file system's name can hold spaces.
+    free_kb=$(df -Pk "$BACKUP_ARTIFACT_DIR" | awk 'NR == 2 { for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i - 1); exit } }') || free_kb=""
+    case "$free_kb" in
+        ''|*[!0-9]*)
+            printf 'the free space cannot be read'
+            return 2
+            ;;
+    esac
+    if [ "$free_kb" -lt "$need_kb" ]; then
+        printf 'the backup is %s KB for a store of %s KB, but only %s KB are free and a fresh one needs %s KB' \
+            "$backup_kb" "$store_kb" "$free_kb" "$need_kb"
+        return 2
+    fi
+
+    if [ "$SECONDS" -ge "$RENEW_DEADLINE" ]; then
+        printf 'no time is left in this run'
+        return 2
+    fi
+    if ! command -v dolt >/dev/null 2>&1; then
+        printf 'dolt is not in PATH, so a fresh backup could not be proven'
+        return 2
+    fi
+
+    mkdir -p "$RENEW_DIR" || {
+        printf 'cannot create %s' "$RENEW_DIR"
+        return 2
+    }
+    before=$(live_state) && [ -n "$before" ] || {
+        printf 'the live store does not say what it holds'
+        return 2
+    }
+    take_fresh_backup "$db" "$status" "$fresh" || return 2
+    after=$(live_state) && [ -n "$after" ] || {
+        printf 'the live store does not say what it holds'
+        return 2
+    }
+    prove_fresh_backup "$fresh" "$proof" "$before" "$after" || return 2
+    fresh_kb=$(folder_kb "$fresh") || {
+        printf 'the fresh backup cannot be measured'
+        return 2
+    }
+    if [ "$((fresh_kb * 2))" -gt "$backup_kb" ]; then
+        printf 'the fresh backup is %s KB and the old one %s KB: not worth the change' "$fresh_kb" "$backup_kb"
+        return 2
+    fi
+
+    mv -- "$current" "$old" || {
+        printf 'the old backup could not be renamed'
+        return 2
+    }
+    if ! mv -- "$fresh" "$current" || [ ! -f "$current/manifest" ]; then
+        printf 'the fresh backup could not take its place'
+        return 2
+    fi
+    printf 'renewed from %s KB to %s KB for a store of %s KB; the old one stays until the next sync has landed' \
+        "$backup_kb" "$fresh_kb" "$store_kb"
+}
 
 acquire_backup_lock() {
     case "$BACKUP_LOCK_WAIT_SECONDS" in
@@ -328,6 +673,7 @@ acquire_backup_lock() {
 }
 
 acquire_backup_lock
+settle_all_renewals
 
 # GC_BACKUP_DATABASES optionally limits the run to the named scope databases
 # (comma separated).
@@ -359,7 +705,7 @@ UNSUPPORTED=0
 FAILED_DBS=""
 FAILED_DETAILS=""
 VISITED_DBS=""
-RETENTION_STOPPED=false
+SYNCED_DBS=""
 
 while IFS= read -r SCOPE_SPEC; do
     [ -n "$SCOPE_SPEC" ] || continue
@@ -415,10 +761,9 @@ $db
     sync_failure_detail=""
     if sync_failure_detail=$(sync_scope); then
         SYNCED=$((SYNCED + 1))
-        if [ "$RETENTION_STOPPED" = false ] && ! retain_local_backup "$db"; then
-            echo "backup: retention stopped, continuing primary backups" >&2
-            RETENTION_STOPPED=true
-        fi
+        SYNCED_DBS="${SYNCED_DBS}${db} ${SCOPE_RIG}
+"
+        drop_old_backup "$db" || echo "backup: $SCOPE_LABEL ($db): cannot remove the old backup in $RENEW_DIR" >&2
     else
         append_failed_db "$db(sync failed)"
         append_failed_detail "$db" "$sync_failure_detail"
@@ -431,12 +776,23 @@ EOF
 FAILED_COUNT=$FAILED
 OFFSITE_STATUS="skipped"
 
-# Offsite publication. Bound by GC_BACKUP_OFFSITE_TIMEOUT (default 300s) so a
-# wedged NFS/SSH mount cannot eat the whole order timeout.
+# Offsite publication. Each of its two passes is bound by
+# GC_BACKUP_OFFSITE_TIMEOUT (default 300s) so a wedged NFS/SSH mount cannot eat
+# the whole order timeout.
 OFFSITE_TIMEOUT="${GC_BACKUP_OFFSITE_TIMEOUT:-300}"
 case "$OFFSITE_TIMEOUT" in
     ''|*[!0-9]*|0) OFFSITE_TIMEOUT=300 ;;
 esac
+
+# publish_offsite sends the pieces first, then the manifests that name them, and
+# removes what is gone at the very end. A publication that is cut off, even the
+# one after a renewal that replaces every piece, leaves the offsite copy whole.
+publish_offsite() {
+    run_bounded "$OFFSITE_TIMEOUT" rsync -a --exclude=/.renew --exclude=manifest \
+        "$BACKUP_ARTIFACT_DIR/" "$OFFSITE_PATH/" 2>/dev/null &&
+        run_bounded "$OFFSITE_TIMEOUT" rsync -a --delete --delete-after --exclude=/.renew \
+            "$BACKUP_ARTIFACT_DIR/" "$OFFSITE_PATH/" 2>/dev/null
+}
 
 if [ -n "$OFFSITE_PATH" ]; then
     if [ ! -d "$BACKUP_ARTIFACT_DIR" ]; then
@@ -445,7 +801,10 @@ if [ -n "$OFFSITE_PATH" ]; then
         # rsync --delete from a live store's data dir would mirror (and on a
         # misconfigured offsite path, destroy) the wrong tree.
         OFFSITE_STATUS="invalid-source"
-    elif run_bounded "$OFFSITE_TIMEOUT" rsync -a --delete "$BACKUP_ARTIFACT_DIR/" "$OFFSITE_PATH/" 2>/dev/null; then
+    elif backup_is_aside; then
+        # rsync --delete would take the backup that is aside for one that is gone.
+        OFFSITE_STATUS="unsettled-renewal"
+    elif publish_offsite; then
         OFFSITE_STATUS="ok"
     else
         OFFSITE_STATUS="failed"
@@ -487,6 +846,35 @@ elif [ "$OUTCOME_SCOPES_JSON" != "[]" ] || [ "$FAILED_COUNT" -gt 0 ]; then
     outcome_write partial "some bead scopes were not backed up"
 fi
 
+# Renewals come last: whatever becomes of one, this run's backups are made,
+# published and reported.
+RENEW_DEADLINE=$((SECONDS + RENEW_TIMEOUT_SECS))
+RENEWED=0
+NOT_RENEWED=""
+while read -r db SCOPE_RIG; do
+    [ -n "$db" ] || continue
+    SCOPE_LABEL="city"
+    [ -z "$SCOPE_RIG" ] || SCOPE_LABEL="rig:$SCOPE_RIG"
+    renew_rc=0
+    renew_detail=$(renew_backup "$db" </dev/null) || renew_rc=$?
+    case "$renew_rc" in
+        0)
+            RENEWED=$((RENEWED + 1))
+            echo "backup: $SCOPE_LABEL ($db): $renew_detail"
+            ;;
+        1) ;;
+        *)
+            NOT_RENEWED="${NOT_RENEWED:+$NOT_RENEWED, }$db"
+            echo "backup: $SCOPE_LABEL ($db): not renewed: $renew_detail" >&2
+            ;;
+    esac
+    settle_renewal "$db" || echo "backup: $db: cannot tidy up after a renewal in $RENEW_DIR" >&2
+done <<EOF
+$SYNCED_DBS
+EOF
+
 SUMMARY="backup — synced: $SYNCED/$TOTAL, unsupported: $UNSUPPORTED, offsite: $OFFSITE_STATUS"
+[ "$RENEWED" -eq 0 ] || SUMMARY="$SUMMARY, renewed: $RENEWED"
+[ -z "$NOT_RENEWED" ] || SUMMARY="$SUMMARY, not renewed: $NOT_RENEWED"
 dolt_notify_done "$SUMMARY"
 echo "backup: $SUMMARY"
