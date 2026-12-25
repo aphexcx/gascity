@@ -32,6 +32,26 @@ type promptHookScope struct {
 	mu   sync.Mutex
 	seat *ownSeat
 	city hookCityConfig
+	// output is the length of the one text the hook prints, in bytes.
+	output atomic.Int64
+}
+
+// noteHookOutput keeps the length of the text the running hook prints.
+func noteHookOutput(text string) {
+	if scope := activePromptHook.Load(); scope != nil {
+		scope.output.Store(int64(len(text)))
+	}
+}
+
+// hookOutputBytes returns the length kept by noteHookOutput, or known when the
+// hook has noted none.
+func hookOutputBytes(known int) int {
+	if scope := activePromptHook.Load(); scope != nil {
+		if n := int(scope.output.Load()); n > 0 {
+			return n
+		}
+	}
+	return known
 }
 
 // hookCityConfig is the config a hook has read. refreshed says the built-in
