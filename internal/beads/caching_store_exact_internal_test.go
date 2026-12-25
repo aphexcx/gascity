@@ -52,6 +52,13 @@ func (f *countingBD) run(_, _ string, args ...string) ([]byte, error) {
 				ids = append(ids, id)
 			}
 		}
+	case args[0] == "close":
+		for _, id := range args {
+			if _, ok := f.status[id]; ok {
+				f.status[id] = "closed"
+				ids = append(ids, id)
+			}
+		}
 	case args[0] == "list":
 		for id, status := range f.status {
 			if status == "closed" && !slices.Contains(args, "--all") {
@@ -280,6 +287,44 @@ func TestStoppedLiveListReadsNoRecordOnItsOwn(t *testing.T) {
 	}
 	if held := cachedOpen(cache); len(held) != 4 {
 		t.Errorf("the cache holds %v, want all four", held)
+	}
+}
+
+// CloseAll reads its own closes back in one program, also when the cache's owner
+// is told to stop while it closes: nobody else would announce them.
+func TestCloseAllReadsItsClosesBackInOneProgram(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped %v", stopped), func(t *testing.T) {
+			bd := &countingBD{status: map[string]string{"gc-0": "open", "gc-1": "open", "gc-2": "open", "gc-3": "open"}}
+			var announced []string
+			cache := NewCachingStoreForTest(NewBdStore(t.TempDir(), bd.run), func(eventType, id string, _ json.RawMessage) {
+				if eventType == "bead.closed" {
+					announced = append(announced, id)
+				}
+			})
+			if err := cache.Prime(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			bd.programs()
+			if stopped {
+				cache.StopReconciler()
+			}
+
+			want := []string{"gc-1", "gc-2", "gc-3"}
+			if n, err := cache.CloseAll(want, nil); n != 3 || err != nil {
+				t.Fatalf("CloseAll = %d, %v, want 3 and no error", n, err)
+			}
+			if calls := bd.programs(); len(calls) != 1 {
+				t.Errorf("%d programs, want the one list of the closed tickets:\n%s", len(calls), strings.Join(calls, "\n"))
+			}
+			slices.Sort(announced)
+			if !slices.Equal(announced, want) {
+				t.Errorf("announced %v as closed, want %v", announced, want)
+			}
+			if held := cachedOpen(cache); !slices.Equal(held, []string{"gc-0"}) {
+				t.Errorf("the cache holds %v as open, want gc-0", held)
+			}
+		})
 	}
 }
 
