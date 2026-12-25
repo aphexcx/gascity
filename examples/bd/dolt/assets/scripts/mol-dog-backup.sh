@@ -64,16 +64,14 @@ case "$RENEW_TIMEOUT_SECS" in ''|*[!0-9]*|0*) RENEW_TIMEOUT_SECS=1800 ;; esac
 # backup may then be the last trace of them, so it is never replaced.
 RENEW_LOSS_FACTOR=100
 # Days a replaced backup stays after the swap. Anything but a whole number of 1
-# or more counts as 3. The cap keeps a sum with it from running over, and 10#
-# keeps 010 from being read as 8.
+# or more counts as 3. Without its leading zeros 010 is 10 and not 8, and the cap
+# keeps a sum with the number from running over.
 RENEW_KEEP_DAYS="${GC_DOLT_BACKUP_RENEW_KEEP_DAYS:-3}"
+RENEW_KEEP_DAYS="${RENEW_KEEP_DAYS#"${RENEW_KEEP_DAYS%%[!0]*}"}"
 case "$RENEW_KEEP_DAYS" in
     ''|*[!0-9]*) RENEW_KEEP_DAYS=3 ;;
-    *[1-9]*) ;;
-    *) RENEW_KEEP_DAYS=3 ;;
+    ??????*) RENEW_KEEP_DAYS=99999 ;;
 esac
-[ "${#RENEW_KEEP_DAYS}" -le 5 ] || RENEW_KEEP_DAYS=99999
-RENEW_KEEP_DAYS=$((10#$RENEW_KEEP_DAYS))
 # Free space a renewal leaves untouched.
 RENEW_SPARE_KB=1048576
 # The slowest rate at which a busy server was seen to write a fresh backup. A
@@ -123,12 +121,14 @@ scope_bd_bounded() {
     fi
 }
 
-# usable_database_name accepts a name that is safe as the name of a folder.
-usable_database_name() {
+# usable_database_name accepts a name that is safe as the name of a folder. In
+# other locales bash 3.2 has letters with accents between a and z.
+usable_database_name() (
+    LC_ALL=C
     case "$1" in
         '' | -* | *[!A-Za-z0-9_-]*) return 1 ;;
     esac
-}
+)
 
 scope_database() {
     local out
@@ -342,14 +342,15 @@ whole_time() {
 }
 
 # write_swap_time DB writes down that the two backups change names now. The file
-# gets its name only when it is whole.
+# gets its name only when it is whole. A folder that has the name already would
+# take the file in, and mv would call that a success.
 write_swap_time() {
     local now
 
     now=$(date +%s) && whole_time "$now" || return 1
     printf '%s\n' "$now" >"$RENEW_DIR/swapping-$1" || return 1
     [ "$(cat "$RENEW_DIR/swapping-$1")" = "$now" ] || return 1
-    mv -f -- "$RENEW_DIR/swapping-$1" "$RENEW_DIR/swapped-$1"
+    mv -f -- "$RENEW_DIR/swapping-$1" "$RENEW_DIR/swapped-$1" && [ -f "$RENEW_DIR/swapped-$1" ]
 }
 
 # old_backup_is_over DB says until when the old backup stays, and succeeds when
@@ -406,7 +407,7 @@ report_old_backups() {
         kb=$(folder_kb "$old") || kb="an unknown number of"
         printf '%s: the old backup is at %s (%s KB). %s\n' "$db" "$old" "$kb" "$(old_backup_is_over "$db")"
     done
-    [ -z "$found" ] || echo "If the disk is full before that day, write to Dynasty before you delete it; never delete the other folder."
+    [ -z "$found" ] || echo "If the disk is full, write to the people who run this city for you before you delete it; never delete the other folder."
 }
 
 # settle_renewal DB clears away what an unfinished renewal has left, and gives
@@ -436,12 +437,15 @@ settle_all_renewals() {
     local left
     local db
 
-    for left in "$RENEW_DIR"/old-* "$RENEW_DIR"/fresh-* "$RENEW_DIR"/proof-* "$RENEW_DIR"/swapped-* "$RENEW_DIR"/swapping-*; do
+    for left in "$RENEW_DIR"/*; do
         [ -e "$left" ] || continue
         db="${left##*/}"
-        db="${db#*-}"
+        case "$db" in
+            old-* | fresh-* | proof-* | swapped-* | swapping-*) db="${db#*-}" ;;
+            *) db="" ;;
+        esac
         if ! usable_database_name "$db"; then
-            printf 'backup: passed over %q: no renewal gives this name, so nothing is moved or deleted for it\n' "$left" >&2
+            echo "backup: passed over $left: no renewal gives this name, so nothing is moved or deleted for it" >&2
             continue
         fi
         settle_renewal "$db" || echo "backup: $db: cannot tidy up after a renewal in $RENEW_DIR" >&2
@@ -449,8 +453,8 @@ settle_all_renewals() {
 }
 
 # backup_is_aside reports whether an old backup is still without its name. A
-# folder with a name that no renewal gives hides no backup of this order, so it
-# does not hold up the offsite copy of all the others.
+# folder with a name that no renewal gives does not count: it would hold up the
+# offsite copy of every backup until somebody takes it away.
 backup_is_aside() {
     local old
     local db

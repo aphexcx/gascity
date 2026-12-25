@@ -516,7 +516,7 @@ func TestBackupOrderKeepsTheOldBackupForThreeDays(t *testing.T) {
 				"<file>", filepath.Join(artifactDir, ".renew", "swapped-prod")).Replace(tc.stays)
 			says := regexp.MustCompile(`(?s)prod: the old backup is at ` + regexp.QuoteMeta(filepath.Join(artifactDir, ".renew", "old-prod")) +
 				` \(\d+ KB\)\. ` + regexp.QuoteMeta(stays) +
-				`.*\n.*If the disk is full before that day, write to Dynasty before you delete it; never delete the other folder\.\n`)
+				`.*\n.*If the disk is full, write to the people who run this city for you before you delete it; never delete the other folder\.\n`)
 			if !says.MatchString(out) {
 				t.Errorf("the output lacks %q:\n%s", says, out)
 			}
@@ -532,7 +532,7 @@ func TestBackupOrderKeepsTheOldBackupForThreeDays(t *testing.T) {
 func TestBackupOrderReadsTheNumberOfDays(t *testing.T) {
 	for value, days := range map[string]time.Duration{
 		"1": 1, "10": 10, "010": 10, "08": 8,
-		"0": 3, "000": 3, "-1": 3, "": 3, "soon": 3, "1.5": 3, "2 days": 3,
+		"0": 3, "000": 3, "000003": 3, "-1": 3, "": 3, "soon": 3, "1.5": 3, "2 days": 3,
 	} {
 		t.Run("days="+value, func(t *testing.T) {
 			cityPath, binDir := resolvedTempDir(t), t.TempDir()
@@ -680,6 +680,25 @@ func TestBackupOrderDoesNotSwapWithoutATime(t *testing.T) {
 	}
 }
 
+// TestBackupOrderDoesNotSwapWhenAFolderHasTheNameOfTheTime: a file that is
+// renamed onto a folder lands inside it, and the rename calls that a success.
+func TestBackupOrderDoesNotSwapWhenAFolderHasTheNameOfTheTime(t *testing.T) {
+	cityPath, binDir := resolvedTempDir(t), t.TempDir()
+	artifactDir := filepath.Join(cityPath, ".dolt-backup")
+	writeGrownBackup(t, cityPath, "prod", 1000, 4200)
+	writeFiles(t, artifactDir, map[string]string{".renew/swapped-prod/note": "made by hand"})
+	writeBackupFakeGC(t, binDir)
+	writeRenewingDolt(t, binDir)
+
+	out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir, "GC_DOLT_PORT=23306", "GC_DOLT_BACKUP_RENEW_FLOOR_BYTES=1")
+	if body, err := os.ReadFile(filepath.Join(artifactDir, "prod", "manifest")); err != nil || string(body) != "manifest" {
+		t.Errorf("the backup in use was swapped without a time: %q, %v", body, err)
+	}
+	if !strings.Contains(out, "not renewed: the time of the swap cannot be written down") {
+		t.Errorf("the order does not say why it did not renew:\n%s", out)
+	}
+}
+
 // TestBackupOrderFinishesACutOffRemoval covers a run that was killed while it
 // removed an old backup, or while it wrote down a time.
 func TestBackupOrderFinishesACutOffRemoval(t *testing.T) {
@@ -751,7 +770,9 @@ func TestBackupOrderKeepsTheOldBackupWhenItMust(t *testing.T) {
 // renewal made, by a hand or a script, must not lead to a backup. The offsite
 // copy goes on, because such a folder hides no backup of this order.
 func TestBackupOrderPassesOverNamesThatAreNoDatabase(t *testing.T) {
-	for _, name := range []string{"old-", "old-a.b", "old-a b", "old-..", "fresh-", "fresh-a.b", "proof-a b", "swapped-", "swapping-a.b"} {
+	for _, name := range []string{
+		"old-", "old-a.b", "old-a b", "old-..", "old-\u00e9", "fresh-", "fresh-a.b", "proof-a b", "swapped-", "swapping-a.b", "prod", "old", "old_prod",
+	} {
 		t.Run(name, func(t *testing.T) {
 			cityPath, binDir := resolvedTempDir(t), t.TempDir()
 			artifactDir := filepath.Join(cityPath, ".dolt-backup")
@@ -763,9 +784,10 @@ func TestBackupOrderPassesOverNamesThatAreNoDatabase(t *testing.T) {
 			writeBackupFakeGC(t, binDir)
 			writeBackupFakeRsyncTool(t, binDir, 0)
 
-			out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir, "GC_BACKUP_OFFSITE_PATH="+t.TempDir())
+			out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir, "GC_BACKUP_OFFSITE_PATH="+t.TempDir(),
+				"LC_ALL=en_US.UTF-8") // where bash 3.2 has more letters between a and z
 			checkBackups(t, artifactDir, files, out)
-			if named := "passed over " + artifactDir + "/.renew/" + strings.ReplaceAll(name, " ", `\ `) + ":"; !strings.Contains(out, named) {
+			if named := "passed over " + artifactDir + "/.renew/" + name + ":"; !strings.Contains(out, named) {
 				t.Errorf("the output lacks %q:\n%s", named, out)
 			}
 			if !strings.Contains(out, "offsite: ok") || strings.Contains(out, "the old backup is at") {

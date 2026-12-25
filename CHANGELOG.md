@@ -82,11 +82,11 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   now replaces a backup that has reached four times the size of its store (and
   1 GiB) with a fresh one, after a restore has proved it. The old one stays for
   three days (`GC_DOLT_BACKUP_RENEW_KEEP_DAYS`), and the first sync that works
-  after that removes it. `GC_DOLT_BACKUP_RENEW_FACTOR=0` turns this off. The order no longer runs or previews Dolt's prune, so it writes no
-  `dolt` lines for `GC_RETENTION_APPLY` and `GC_RETENTION_RECEIPTS`; both still
-  steer the JSONL archive and the reconciler trace. The order's timeout is now
-  3900s, and an offsite publication sends new pieces before the manifests that
-  name them.
+  after that removes it. `GC_DOLT_BACKUP_RENEW_FACTOR=0` turns this off. The
+  order no longer runs or previews Dolt's prune, so it writes no `dolt` lines for
+  `GC_RETENTION_APPLY` and `GC_RETENTION_RECEIPTS`; both still steer the JSONL
+  archive and the reconciler trace. The order's timeout is now 3900s, and an
+  offsite publication sends new pieces before the manifests that name them.
 
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event

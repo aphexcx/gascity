@@ -139,8 +139,8 @@ the store has lost rows and nobody has noticed yet, that folder is the last plac
 to get them from. The first sync that works after the three days removes it.
 Nothing removes it earlier, also when a sync fails because the disk is full. The
 order counts from the time it wrote into `.renew/swapped-<db>` right before the
-change. If that file is missing or damaged, the old backup stays until you
-delete it.
+change. If that file is missing or damaged, or its time lies in the future, the
+old backup stays and the order's output says why.
 
 | Setting (environment of the order) | Default | Meaning |
 |---|---|---|
@@ -158,7 +158,9 @@ backup: city (hq): not renewed: the backup is 11440000 KB for a store of 700000 
 
 A folder of 100 times the store or more is never replaced. That looks like a
 store that lost its rows, and the old backup may be the last trace of them. If
-the store is right, move the folder away and the next sync makes a new one.
+the store is right, move the folder away and the next sync makes a new one. If an
+old backup still lies in `.dolt-backup/.renew/`, the next run puts that one in
+its place instead.
 
 The Dolt server ends any call after 120 seconds (`read_timeout_millis` under
 `[dolt]` in `city.toml`). The order does not try a store of about 2 GB or more,
@@ -172,9 +174,11 @@ until when it stays. The mail about a failed sync says the same:
 
 ```
 backup: hq: the old backup is at /srv/city/.dolt-backup/.renew/old-hq (11440000 KB). The backup job keeps it until 2026-12-28T12:05:34Z, and deletes it by itself after the first sync that works from then on.
+backup: If the disk is full, write to the people who run this city for you before you delete it; never delete the other folder.
 ```
 
-If the disk cannot wait that long, first check that the store still has
+On a full disk no sync works, so the old backup then stays after the three days
+too. If you run the city yourself, first check that the store still has
 everything you expect: rows it has lost can only come back from the old backup.
 Then delete that one folder, and only while the backup in use is there:
 
