@@ -195,8 +195,12 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	// fault: it says that it is read-only, or its port refuses. Any other error
 	// is unproven and gets the busy minute, but for an error of this client's.
 	unproven := func() bool { return !healthy() && !readOnly() && !managedDoltClientFault(probeErr) }
-	alive := func() bool { return answered && (!unproven() || recoveryProbeTimedOut(probeErr)) }
-	busy := recorded.PID > 0 && unproven() && !managedDoltPortRefuses(ctx, host, port)
+	// Once the recovery's own time is over, only a healthy or a read-only answer
+	// still counts. Any other may be cut off by that end, not slow, and neither
+	// starts the busy minute nor ends it.
+	outOfTime := func() bool { return ctx.Err() != nil && !healthy() && !readOnly() }
+	alive := func() bool { return answered && !outOfTime() && (!unproven() || recoveryProbeTimedOut(probeErr)) }
+	busy := recorded.PID > 0 && unproven() && !managedDoltPortRefuses(ctx, host, port) && !outOfTime()
 	if busy && !alive() && managedDoltBusyExpired(layout) {
 		// Nothing records the answers a server gives between two recovers,
 		// so the streak can be older than all of them. Ask once more.
