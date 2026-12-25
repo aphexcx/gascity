@@ -706,6 +706,7 @@ func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, store
 // remaining stores. It writes the shared drain exactly once, after every store
 // has been exhausted; the drain reason is claims_errored when any exhausted
 // store's eligible claims errored rather than merely lost the race, else no_work.
+// A claim the store failed (claimUnresolved) ends in exit 1 and no drain instead.
 // emitFailure surfaces a work-query timeout on the event bus when eligible.
 //
 // The store set is also what the claim-time class escalation is measured
@@ -740,6 +741,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	// work but every eligible claim mutation errored, so the shared drain below can
 	// report claims_errored instead of laundering a write failure into no_work.
 	claimsErrored := false
+	claimUnresolved := false
 	workspaceBound := false
 	rootErrored := false
 	for len(remaining) > 0 {
@@ -785,6 +787,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		if res.claimsErrored {
 			claimsErrored = true
 		}
+		claimUnresolved = claimUnresolved || res.claimUnresolved
 		workspaceBound = workspaceBound || res.workspaceBound
 		rootErrored = rootErrored || res.rootErrored
 		// This store reported ready work but the claim acquired nothing — every
@@ -797,6 +800,9 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	}
 	if rootErrored {
 		return 1
+	}
+	if claimUnresolved {
+		return refuseUnresolvedHookClaimDrain(stderr)
 	}
 	return writeHookClaimNoWork(claimOpts, ops, claimsErrored, workspaceBound, workDir, stdout, stderr)
 }

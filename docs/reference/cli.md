@@ -5063,8 +5063,11 @@ unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
 
-A routed bead no worker can claim (blocked by another bead, or open with a
-shipped gc.work_outcome) prints NOT CLAIMABLE with the cause and exits 4.
+A routed bead no worker will claim (blocked by another bead, open with a
+shipped gc.work_outcome, assigned to somebody the target does not serve, or
+routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
+cause and exits 4. --reassign releases the bead before routing it: it clears
+the assignee, a park, and the record an ended run left on it.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead

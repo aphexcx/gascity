@@ -3404,7 +3404,13 @@ func startupHealthEpisodeKey(info sessionpkg.Info, name string) string {
 	if agentName == "" {
 		return name
 	}
-	return boundSessionNameLength(poolIdentitySessionName(agentName, info.Template) + poolRuntimeNameSuffix)
+	return poolStartupHealthEpisodeKey(agentName, info.Template)
+}
+
+// poolStartupHealthEpisodeKey is the startup-health episode key of a pool slot: its
+// stable identity plus the pool suffix, whatever session record holds the slot.
+func poolStartupHealthEpisodeKey(identity, template string) string {
+	return boundSessionNameLength(poolIdentitySessionName(identity, template) + poolRuntimeNameSuffix)
 }
 
 // legacyPoolStartupHealthEpisodeKey is the key a bead-scoped pool row's

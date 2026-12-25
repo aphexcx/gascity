@@ -74,7 +74,7 @@ func noopStampWorkMeta(context.Context, string, []string, string, string, map[st
 // the city and opens the session store, which a test binary deliberately refuses.
 func noopStampSessionClaim(string, string) error { return nil }
 
-// popClaimedAt extracts and validates the write-once gc.claimed_at entry from
+// popClaimedAt extracts and validates the gc.claimed_at entry from
 // a fresh-claim patch, returning the remaining keys so the caller can assert
 // them by exact equality without hardcoding the dynamic clock value. It fails
 // the test if the key is absent, unparseable, or not recent — every claim in
@@ -257,7 +257,7 @@ func TestDoHookClaimStampsSessionIdentityWithoutWorktree(t *testing.T) {
 // guard (sessionVerify #2): a candidate already carrying the current branch,
 // session identity, AND a prior gc.claimed_at produces NO write, so the per-tick
 // adoption re-run does not flood bead.updated events. gc.claimed_at must be
-// preset here too (write-once): without it, this "everything unchanged"
+// preset here too (stamped only when absent): without it, this "everything unchanged"
 // candidate would still get a fresh claimed_at added to its patch, falsely
 // failing the "no write" assertion.
 func TestDoHookClaimSkipsStampWhenIdentityUnchanged(t *testing.T) {
@@ -288,7 +288,7 @@ func TestDoHookClaimSkipsStampWhenIdentityUnchanged(t *testing.T) {
 // TestDoHookClaimStampsOnlyChangedIdentityKeys proves the patch is minimal: a
 // candidate whose session identity and gc.claimed_at are current but whose branch
 // changed writes ONLY the branch, leaving the unchanged keys (including
-// gc.claimed_at, preset here since it is write-once) out of the patch.
+// gc.claimed_at, preset here since it is stamped only when absent) out of the patch.
 func TestDoHookClaimStampsOnlyChangedIdentityKeys(t *testing.T) {
 	spy := &stampMetaSpy{}
 	current := map[string]string{
@@ -486,7 +486,7 @@ func TestDoHookClaimEmitsStartedOnlyAfterDurableSessionReadback(t *testing.T) {
 // tick adopts the same in-progress assignment, verifies its durable identity,
 // and must re-emit the idempotent started fact rather than leave a permanent
 // lifecycle gap. The adopted bead already carries gc.claimed_at from its
-// original claim (write-once), so the adoption tick must not re-stamp it.
+// original claim (stamped only when absent), so the adoption tick must not re-stamp it.
 func TestDoHookClaimAdoptionReconcilesDurableStartedFact(t *testing.T) {
 	spy := &stampMetaSpy{}
 	meta := map[string]string{

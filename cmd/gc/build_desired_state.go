@@ -5939,6 +5939,15 @@ func collectOpenUnassignedRoutedWork(cityPath string, cfg *config.City, store be
 				}
 				continue
 			}
+			// Ready leaves this row out of the demand count and out of every
+			// worker's query, so without a line here a routed ticket waits on a
+			// pool that reads as idle. The row stays in the set: the route repairs
+			// that ride on it do not depend on its outcome.
+			if b.Metadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeShipped && refusals.shouldLog(now, key, demandSkipShipped) {
+				routedTo := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+				fmt.Fprintf(stderr, "pool demand: %s is open and routed to %s but not counted: its %s is %s from an earlier round; gc sling --reassign %s %s clears it\n", //nolint:errcheck
+					b.ID, routedTo, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeShipped, routedTo, b.ID)
+			}
 			workBeads = append(workBeads, b)
 			workStores = append(workStores, source.store)
 			workStoreRefs = append(workStoreRefs, storeRef)
@@ -5946,6 +5955,10 @@ func collectOpenUnassignedRoutedWork(cityPath string, cfg *config.City, store be
 	}
 	return workBeads, workStores, workStoreRefs, partial
 }
+
+// demandSkipShipped keys the shipped-ticket line in the claimRefusalLog, whose
+// other reasons are owner-fence refusals.
+const demandSkipShipped = "work_outcome_shipped"
 
 // markControlDispatcherTemplatesPartial marks every deterministic control-
 // dispatcher template partial. The only demand signal
