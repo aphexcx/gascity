@@ -795,6 +795,9 @@ func (c *CachingStore) depsForReconcileLocked(id string, freshBead Bead, depMap 
 // when the backing store's state is unambiguous. Callers must own freshByID
 // and not access it concurrently while recovery is running.
 //
+// The candidates are read with readEach: records deleted behind the cache's back
+// come by the thousand, and a bd store starts a program for every single read.
+//
 // Once the cache's owner is told to stop no further ticket is read; one left
 // unread is merged back as one whose read failed is.
 func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[string]Bead {
@@ -813,16 +816,15 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[str
 	if len(candidates) == 0 {
 		return nil
 	}
+	ids := make([]string, 0, len(candidates))
+	for id := range candidates {
+		ids = append(ids, id)
+	}
 	var confirmedClosed map[string]Bead
 	var recoveredAlive int64
 	var deferredClose int64
-	for id, cached := range candidates {
-		if c.ownerStopped() {
-			freshByID[id] = cached
-			deferredClose++
-			continue
-		}
-		bead, err := c.backing.Get(id)
+	unread := c.readEach(ids, func(id string, bead Bead, err error) {
+		cached := candidates[id]
 		switch {
 		case err == nil:
 			if bead.ID != id {
@@ -832,14 +834,14 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[str
 				)
 				freshByID[id] = cached
 				deferredClose++
-				continue
+				return
 			}
 			if bead.Status == "closed" {
 				if confirmedClosed == nil {
 					confirmedClosed = make(map[string]Bead)
 				}
 				confirmedClosed[id] = cloneBead(bead)
-				continue
+				return
 			}
 			freshByID[id] = cloneBead(bead)
 			recoveredAlive++
@@ -853,6 +855,10 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) map[str
 			freshByID[id] = cached
 			deferredClose++
 		}
+	})
+	for _, id := range unread {
+		freshByID[id] = candidates[id]
+		deferredClose++
 	}
 	if recoveredAlive != 0 || deferredClose != 0 {
 		c.mu.Lock()
