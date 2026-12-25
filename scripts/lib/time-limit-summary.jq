@@ -23,9 +23,10 @@ reduce inputs as $event (
       elif .limit[$package] and ($output | startswith("testing.(*M).startAlarm")) then
         .cut[$package] = .limit[$package]
       # The go command kills a binary that outlives its limit by a minute, and
-      # says so under the test that ran, if any.
+      # says so under the test that ran, if any. Keep what the alarm wrote.
       elif $output | startswith("*** Test killed with quit: ran too long") then
-        .cut[$package] = "" | .running[$package] = [$event.Test // empty]
+        .cut[$package] = (.cut[$package] // "")
+        | .running[$package] = (.running[$package] // [$event.Test // empty])
       # A test that reported an error and was still running has no "fail" event.
       elif $event.Test != null and $event.OutputType == "error" then .failed += [$event.Test]
       else . end

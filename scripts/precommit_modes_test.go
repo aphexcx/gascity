@@ -457,6 +457,27 @@ func TestCallersEnvironmentCannotWeakenTheChecks(t *testing.T) {
 	}
 }
 
+// golangci-lint drops every finding of --new-from-rev when PWD reaches the
+// checkout through a symbolic link, as /var/tmp does on a Mac.
+func TestLintRunsInTheRealPathOfTheCheckout(t *testing.T) {
+	t.Parallel()
+	f := newHookModeFixture(t)
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(f.repo, link); err != nil {
+		t.Fatal(err)
+	}
+	realPath := f.git(t, "rev-parse", "--show-toplevel")
+	f.repo = link
+	env := []string{"PWD=" + link, "PLANT_AT=lint-changed", `PLANT_DO=[ "$PWD" = "` + realPath + `" ]`}
+	f.write(t, "alpha/spawn_darwin.go", "package alpha\n")
+	if out, err := f.commit(t, append(env, "GC_PRECOMMIT=light")...); err != nil {
+		t.Fatalf("light commit: %v\n%s", err, out)
+	}
+	if out, err := f.checkRange(t, f.base, env...); err != nil {
+		t.Errorf("whole run: %v\n%s", err, out)
+	}
+}
+
 // The hosted docs check and the job that repairs its findings each keep a list
 // of the generator's files. A file missing from a list is checked by nobody.
 func TestGeneratedDocsListsMatchTheGenerator(t *testing.T) {

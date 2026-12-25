@@ -100,8 +100,11 @@ load_cgo_env() {
 # A light commit and the whole run vouch for their checks, so settings in the
 # caller's environment must not weaken one. `make -i` ignores every failure, a
 # package list narrows lint, and Go settings can point lint and vet at another
-# platform: on a Mac that leaves out the files that only it can check.
+# platform: on a Mac that leaves out the files that only it can check. The
+# directory counts too. When PWD reaches the checkout through a symbolic link,
+# as /var/tmp does on a Mac, golangci-lint drops every --new-from-rev finding.
 drop_caller_settings() {
+  cd "$repo_root"
   unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEOVERRIDES MAKEFILES
   unset GC_PREPUSH_PACKAGE_DIRS GC_PREPUSH_TAGGED_PACKAGES
   unset GOOS GOARCH CGO_ENABLED GOFLAGS
@@ -335,7 +338,6 @@ report_range() {
 }
 
 run_range() {
-  cd "$repo_root"
   drop_caller_settings
 
   # A branch name moves while other work lands. A sha says what was compared.

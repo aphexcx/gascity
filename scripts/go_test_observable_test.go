@@ -518,6 +518,16 @@ func TestGoTestObservableReportsAKilledBinaryAsCutOff(t *testing.T) {
 	}
 }
 
+func TestGoTestObservableKeepsTheLimitWhenAKillFollows(t *testing.T) {
+	t.Parallel()
+	kill := `{"Action":"output","Package":"example.com/slow","Test":"TestOther","Output":"*** Test killed with quit: ran too long (16m0s).\n"}`
+	_, out := runObservableCommand(t, t.TempDir(), "", cutOffEvents(kill), 1)
+	last := lastObservableLines(t, out)
+	if !strings.Contains(last, "cut off by the 15m0s limit") || !strings.Contains(last, "running: TestHang (14m2s), TestHang/sub (3s)") {
+		t.Errorf("closing lines:\n%s", last)
+	}
+}
+
 func TestGoTestObservableReportsAFailureBesideATimeLimit(t *testing.T) {
 	t.Parallel()
 	for name, extra := range map[string][]string{
