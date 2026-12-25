@@ -94,15 +94,12 @@ func managedDoltWaitReadyFields(report managedDoltWaitReadyReport) []string {
 	}
 }
 
-// managedDoltConnectHost returns the one address to dial for a bind host.
 func managedDoltConnectHost(host string) string {
 	host = strings.TrimSpace(host)
-	switch host {
-	case "", "0.0.0.0", "localhost":
+	if host == "" || host == "0.0.0.0" {
 		return "127.0.0.1"
-	default:
-		return host
 	}
+	return host
 }
 
 func managedDoltTCPReachable(host, port string) bool {
