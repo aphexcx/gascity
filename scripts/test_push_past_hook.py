@@ -325,6 +325,23 @@ class Rules(unittest.TestCase):
             ("a.mjs", "await rename(tmp, dst);"),
         )
 
+    def test_a_file_removed_or_renamed_by_a_system_call_of_go(self):
+        self.assert_lines(
+            gate.REMOVES,
+            ("a.go", "if err := unix.Unlinkat(directoryFD, name, 0); err != nil {"),
+            ("a.go", "remove: unix.Unlinkat,"),
+            ("a.go", "remove: syscall.Unlink,"),
+            ("a.go", "remove: windows.RemoveDirectory,"),
+        )
+        self.assert_lines(
+            gate.CLEARS,
+            ("a.go", "err = unix.Renameat(sourceFD, sourceName, targetFD, targetName)"),
+            ("a.go", "var infraMigrationRename = os.Rename"),
+            ("a.go", "move: unix.Renameat,"),
+            ("a.go", "move: syscall.Rename,"),
+            ("a.go", "move: windows.Rename,"),
+        )
+
     def test_labels_taken_off_through_an_assignment(self):
         self.assert_lines(
             gate.REMOVES,
@@ -388,6 +405,7 @@ class Rules(unittest.TestCase):
             ("a.go", "if len(opts.RemoveLabels) == 0 && opts.RemoveLabels == nil {"),
             ("a.go", 't.Errorf("GetMeta after RemoveMeta = %q, want empty", val)'),
             ("a.go", "if errors.Is(renameErr, errStorageDestinationExists) {"),
+            ("a.go", "flags := uint(unix.RENAME_NOREPLACE)"),
             ("a.go", 'name = strings.ReplaceAll(name, "/", "-")'),
             ("a.sh", '"${KUBECTL[@]}" wait --for=delete "pod/$POD_NAME" --timeout=30s >/dev/null 2>&1 || true'),
         ):
@@ -425,6 +443,14 @@ class Rules(unittest.TestCase):
         kept = gate.content_hits("a.go", "@@ -4 +3,0 @@\n-\tif withinRetention(at) {\n")
         self.assertEqual([(hit.line, hit.rule) for hit in kept], [(4, gate.WIDENS)])
 
+    def test_a_storage_file_of_the_metrics_is_refused_by_its_path(self):
+        for name in ("storage.go", "storage_unix.go", "storage_rename_linux.go"):
+            with self.subTest(name):
+                self.assertEqual([hit.rule for hit in gate.path_hits("internal/productmetrics/" + name)], [gate.REMOVES])
+        for path in ("internal/productmetrics/upload.go", "internal/productmetrics/storage/a.go", "internal/x/storage_unix.go"):
+            with self.subTest(path):
+                self.assertEqual(gate.path_hits(path), [])
+
     def test_a_script_of_the_store_pack_is_refused_by_its_path(self):
         # They hold a forced push of a database, a flatten and an init by force, which no line rule reads.
         for path in (
@@ -447,6 +473,7 @@ class Rules(unittest.TestCase):
             "internal/migrate/BUILD.bazel": [gate.MIGRATES],
             "internal/beads/batch_delete.go": [gate.REMOVES],
             "internal/rig/Rollback.go": [gate.REMOVES],
+            "internal/productmetrics/storage_unix.go": [gate.REMOVES],
             # By the row for the backups and by the row for the pack's scripts.
             "examples/bd/dolt/assets/scripts/mol-dog-backup.sh": [gate.CLEARS, gate.CLEARS],
         }
