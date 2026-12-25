@@ -268,6 +268,29 @@ class Rules(unittest.TestCase):
             ("a.go", """db.ExecContext(ctx, "CALL DOLT_BRANCH('-d', ?)", name)"""),
         )
 
+    def test_a_forced_push_a_flatten_and_an_init_by_force_of_a_store(self):
+        self.assert_lines(
+            gate.CLEARS,
+            ("a.sql", "CALL DOLT_PUSH('--force', 'origin', 'main')"),
+            ("a.toml", """query = "CALL DOLT_PUSH('--set-upstream', '--force', 'origin', 'main')\""""),
+            ("a.toml", """query = "call dolt_push('-f', 'origin', 'main')\""""),
+            ("a.sql", "CALL DOLT_PUSH('-uf', 'origin', 'main')"),
+            ("a.go", 'db.Exec("CALL DOLT_PUSH(?, ?)", "--force", remote)'),
+            ("a.toml", 'exec = "bd flatten --force"'),
+            ("a.toml", 'args = ["flatten", "--json", "--force"]'),
+            ("a.toml", 'exec = "bd gc --skip-decay --force"'),
+            ("a.toml", 'exec = "bd gc --force --skip-decay"'),
+            ("a.toml", 'exec = "bd init --quiet --force"'),
+        )
+        for path, line in (
+            ("a.sql", "CALL DOLT_PUSH('origin', 'main')"),
+            ("a.sql", "CALL DOLT_PUSH('--set-upstream', 'origin', 'half-f')"),
+            ("a.toml", 'exec = "bd init --quiet"'),
+            ("a.sh", 'echo "retry with gc stop --force"'),
+        ):
+            with self.subTest(line):
+                self.assertEqual(added(path, line), [])
+
     def test_a_push_of_nothing_onto_a_branch(self):
         self.assert_lines(
             gate.REMOVES,
@@ -452,7 +475,7 @@ class Rules(unittest.TestCase):
                 self.assertEqual(gate.path_hits(path), [])
 
     def test_a_script_of_the_store_pack_is_refused_by_its_path(self):
-        # They hold a forced push of a database, a flatten and an init by force, which no line rule reads.
+        # They hold a forced push of a database, a flatten and an init by force: any change of them counts, not only those lines.
         for path in (
             "examples/bd/dolt/commands/compact/run.sh",
             "examples/bd/dolt/commands/sync/run.sh",
@@ -608,6 +631,11 @@ class Command(unittest.TestCase):
         path = "examples/bd/dolt/commands/compact/run.sh"
         self.commit(path=path, text="sql -q \"CALL DOLT_PUSH('--force', '--set-upstream', '$remote', '$branch')\"\n")
         self.assert_refused(self.run_it(), path, gate.CLEARS)
+
+    def test_a_forced_push_of_a_database_in_a_formula_is_refused(self):
+        path = "examples/bd/dolt/formulas/new.toml"
+        self.commit(path=path, text="query = \"CALL DOLT_PUSH('--force', 'origin', 'main')\"\n")
+        self.assert_refused(self.run_it(), f"{path}:1", gate.CLEARS)
 
     def test_tests_and_markdown_pass(self):
         self.commit(path="prune_test.go", text="package main\n\nfunc f() { os.RemoveAll(dir) }\n")

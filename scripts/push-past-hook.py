@@ -102,6 +102,8 @@ LINE_ROWS = (
     (r"\b(?i:bd|gc|kubectl|docker|helm)(?:_\w+)?\b.*\s(?:delete|purge|prune|rm|uninstall)\b", REMOVES),
     (r"(?i:\bDELETE\b.*\bFROM\b|\bDOLT_(?:GC|RESET|CLEAN|PURGE\w*)\b|\bdolt\s+(?:gc|reset|clean)\b)|\bTRUNCATE\s+\w", REMOVES),
     (r"(?i)\bDOLT_BRANCH\(.*\W-d\b", REMOVES),
+    # A store written over by force: a push onto its remote, a flatten or a gc of its history, an init where one stands.
+    (r"(?i:\bDOLT_PUSH\b.*\W-(?:-force|\w*f)\b)|\b(?:flatten|init|gc(?=.*\s--skip-decay\b))\s+(?:.*\s)?--force\b", CLEARS),
     # Stored fields set to nothing: Metadata[key] = "", b.Assignee = "", {holdKey: ""}, stringPtr(""), --assignee "",
     # and by the names of an empty value: Assignee: &unassigned, ParentID = &empty, &none, &blank, new(string).
     (r"(?:\]|\.[A-Z]\w*)\s*=\s*\"\"|:\s*\"\"\s*[,}]|[Ss]et\w*\(.*,\s*\"\"\s*[,)]|[Pp]tr\w*\(\"\"\)|(?:\b[Cc]lear[A-Z]\w*|\.[Cc]lear)\(", CLEARS),
