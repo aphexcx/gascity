@@ -32,9 +32,9 @@ const (
 	askFloor = time.Second
 )
 
-// Deps are the agent's ways out of its process. Nil fields take defaults:
-// the default HTTP transport, gc run as a child process, standard error,
-// the system clock and a timer.
+// Deps are the agent's ways out of its process. Nil fields take defaults: a
+// relayLink to the relay and the default HTTP transport to the city's API, gc
+// run as a child process, standard error, the system clock and a timer.
 type Deps struct {
 	RelayTransport http.RoundTripper
 	APITransport   http.RoundTripper
@@ -42,12 +42,14 @@ type Deps struct {
 	Log            io.Writer
 	Now            func() time.Time
 	Sleep          func(ctx context.Context, d time.Duration) error
+
+	// newRelayTransport makes the transports of the relayLink that stands in
+	// for a nil RelayTransport.
+	newRelayTransport func() *http.Transport
+	events            eventLog
 }
 
 func (d Deps) withDefaults(s Settings) Deps {
-	if d.RelayTransport == nil {
-		d.RelayTransport = http.DefaultTransport
-	}
 	if d.APITransport == nil {
 		d.APITransport = http.DefaultTransport
 	}
@@ -62,6 +64,13 @@ func (d Deps) withDefaults(s Settings) Deps {
 	}
 	if d.Sleep == nil {
 		d.Sleep = sleepContext
+	}
+	d.events = eventLog{l: log.New(d.Log, "", 0), now: d.Now}
+	if d.newRelayTransport == nil {
+		d.newRelayTransport = newRelayTransport
+	}
+	if d.RelayTransport == nil {
+		d.RelayTransport = newRelayLink(d.newRelayTransport, d.events)
 	}
 	return d
 }
@@ -169,7 +178,7 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	}
 	r := &receiver{
 		s: s, d: d, relay: rc, city: city, peers: peers, ring: ring, in: in,
-		status: newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
+		status: newBoard(s.City, in.place), log: d.events,
 	}
 	r.tells = newTeller(s, d, city, r.status, r.log)
 	if err := r.tells.load(); err != nil {
