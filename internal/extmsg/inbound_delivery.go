@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"sync/atomic"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -67,11 +66,6 @@ const (
 
 // InboundDeliveryMember is one session's delivery outcome inside the fan-out.
 type InboundDeliveryMember struct {
-	// Observation times, omitted when the runtime did not attest to a stage.
-	QueuedAt       *time.Time `json:"queued_at,omitempty"`
-	PastedAt       *time.Time `json:"pasted_at,omitempty"`
-	SubmittedAt    *time.Time `json:"submitted_at,omitempty"`
-	AcknowledgedAt *time.Time `json:"acknowledged_at,omitempty"`
 	// SessionID is the resolved session the payload was addressed to.
 	SessionID string `json:"session_id"`
 	// Selector is the membership selector that resolved to SessionID, kept

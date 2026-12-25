@@ -26,9 +26,8 @@ const (
 )
 
 type transcriptService struct {
-	routes *inboundRoutes
-	store  beads.Store
-	locks  *bindingLockPool
+	store beads.Store
+	locks *bindingLockPool
 }
 
 func newTranscriptService(store beads.Store, locks *bindingLockPool) *transcriptService {
@@ -318,15 +317,7 @@ type membershipWriter interface {
 }
 
 func (s *transcriptService) ensureMembershipLocked(input EnsureMembershipInput) (ConversationMembershipRecord, error) {
-	record, err := s.ensureMembershipLockedWriter(s.store, input)
-	if err == nil {
-		id := record.SessionID
-		if input.Owner == MembershipOwnerBinding {
-			id = ""
-		}
-		s.routes.set(record.Conversation, record.SessionID, id)
-	}
-	return record, err
+	return s.ensureMembershipLockedWriter(s.store, input)
 }
 
 // ensureMembershipLockedWriter is ensureMembershipLocked with its writes routed
@@ -474,7 +465,6 @@ func (s *transcriptService) removeMembershipLocked(input RemoveMembershipInput) 
 	if err := s.store.Close(existing.ID); err != nil {
 		return fmt.Errorf("close membership %s: %w", existing.ID, err)
 	}
-	s.routes.remove(existing.Conversation, existing.SessionID)
 	return nil
 }
 

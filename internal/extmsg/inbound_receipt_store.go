@@ -18,7 +18,13 @@ const (
 	// its final outcome — the same [InboundDelivery] the inbound response would
 	// have carried had it concluded inside the response budget.
 	InboundReceiptConcluded InboundReceiptState = "concluded"
-	// InboundReceiptUnknown means this city has no retained receipt for the key.
+	// InboundReceiptUnknown means gc holds no record of this receipt id: it
+	// was never issued by this process (a gc restart took the fan-out with
+	// it), or it concluded and its record has since aged out of retention.
+	// A RUNNING fan-out is never reported unknown — its record is neither
+	// expired nor evicted while it is pending — so a consumer that polls
+	// within the retention window and reads unknown has a definite answer:
+	// nobody in this process is still trying.
 	InboundReceiptUnknown InboundReceiptState = "unknown"
 )
 
@@ -41,8 +47,6 @@ const (
 type InboundReceiptStatus struct {
 	ReceiptID string              `json:"receipt_id"`
 	State     InboundReceiptState `json:"state" enum:"pending,concluded,unknown"`
-	// SessionIDs identifies the route even while delivery is pending.
-	SessionIDs []string `json:"session_ids,omitempty"`
 	// Delivery is present exactly when State is concluded.
 	Delivery *InboundDelivery `json:"delivery,omitempty"`
 	// BegunAt is when the fan-out started; zero when unknown.
@@ -109,10 +113,6 @@ type InboundReceiptStore struct {
 	// runs and so proves nothing about delivery (codex review of #15).
 	// Maintained with entries: dropping an entry drops its index.
 	byMessage map[string]string
-
-	// Admission and ordering are shared across city Server replacements.
-	admissionMu sync.Mutex
-	tails       map[string]chan struct{}
 }
 
 // InboundMessageKey identifies one inbound message for the purpose of

@@ -78,23 +78,6 @@ func contractExtmsgFamily(t *testing.T, h *contractHarness) {
 	if r := mustJSON(t, "unknown inbound receipt", noReceipt.JSON200, noReceipt); r.State != genclient.InboundReceiptStatusStateUnknown {
 		t.Fatalf("receipt nobody issued reads back %s, want state unknown", contractBody(noReceipt))
 	}
-	// An adapter that lost the response looks the receipt up by the message it
-	// posted: the same conversation and provider message id read back the same
-	// receipt, and a message nobody posted reads back state unknown.
-	byMessage, err := c.GetV0CityByCityNameExtmsgInboundReceiptsWithResponse(ctx, city, &genclient.GetV0CityByCityNameExtmsgInboundReceiptsParams{
-		Provider: conv.Provider, AccountId: conv.AccountId, ScopeId: conv.ScopeId, ConversationId: conv.ConversationId, Kind: conv.Kind, ProviderMessageId: "msg-1",
-	})
-	expectStatus(t, "inbound receipt by message", byMessage, err, http.StatusOK)
-	if r := mustJSON(t, "inbound receipt by message", byMessage.JSON200, byMessage); r.ReceiptId != delivery.ReceiptId || r.State == genclient.InboundReceiptStatusStateUnknown {
-		t.Fatalf("receipt of msg-1 reads back %s, want %s", contractBody(byMessage), delivery.ReceiptId)
-	}
-	noMessage, err := c.GetV0CityByCityNameExtmsgInboundReceiptsWithResponse(ctx, city, &genclient.GetV0CityByCityNameExtmsgInboundReceiptsParams{
-		Provider: conv.Provider, AccountId: conv.AccountId, ScopeId: conv.ScopeId, ConversationId: conv.ConversationId, Kind: conv.Kind, ProviderMessageId: "no-such-message",
-	})
-	expectStatus(t, "unknown inbound message receipt", noMessage, err, http.StatusOK)
-	if r := mustJSON(t, "unknown inbound message receipt", noMessage.JSON200, noMessage); r.State != genclient.InboundReceiptStatusStateUnknown {
-		t.Fatalf("receipt of a message nobody posted reads back %s, want state unknown", contractBody(noMessage))
-	}
 	transcript, err := c.GetV0CityByCityNameExtmsgTranscriptWithResponse(ctx, city, &genclient.GetV0CityByCityNameExtmsgTranscriptParams{
 		Provider: ptr(conv.Provider), AccountId: ptr(conv.AccountId), ScopeId: ptr(conv.ScopeId), ConversationId: ptr(conv.ConversationId), Kind: ptr(string(conv.Kind)),
 	})

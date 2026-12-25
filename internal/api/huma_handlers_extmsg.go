@@ -41,47 +41,26 @@ func (s *Server) humaExtmsgAdapterRegistry() (*extmsg.AdapterRegistry, error) {
 // humaHandleExtMsgInboundReceipt is the Huma-typed handler for
 // GET /v0/city/{cityName}/extmsg/inbound/receipts/{receipt_id}.
 //
-// Keep both lookups on the supervisor so replacing a city's Server does
-// not turn a live receipt into a 404. Anonymous receipts are process-local.
+// It answers the question an adapter is left with after an inbound response
+// said "pending": did gc's background send ever land? The state set is closed
+// (pending | concluded | unknown) and every state is a 200 — "unknown" is a
+// definite statement ("nobody in this process is still trying") that the
+// caller acts on, and must not share a status code with "no such route",
+// which the caller has to fail open on. See extmsg.InboundReceiptStatus.
+//
+// It is a SupervisorMux method, registered without bindCity, on purpose:
+// the store is process-wide and the fan-out goroutine it describes belongs
+// to the process, while the city Server bindCity resolves is replaced (and
+// briefly absent) whenever the city's State changes. Answering 404 in that
+// window would read to the adapter as "no such endpoint" — the fail-open
+// arm — for a send that is still running here (codex r3 P2).
+//
+// The lookup is scoped to the city in the path without resolving it: a
+// receipt issued for another city answers unknown (codex r4 P2).
 func (sm *SupervisorMux) humaHandleExtMsgInboundReceipt(_ context.Context, input *ExtMsgInboundReceiptInput) (*ExtMsgInboundReceiptOutput, error) {
-	return sm.readInboundReceipt(input.GetCityName(), "", strings.TrimSpace(input.ReceiptID))
-}
-
-func (sm *SupervisorMux) humaHandleExtMsgMessageReceipt(_ context.Context, input *ExtMsgMessageReceiptInput) (*ExtMsgInboundReceiptOutput, error) {
-	ref := extmsg.ConversationRef{Provider: input.Provider, AccountID: input.AccountID, ScopeID: input.ScopeID, ConversationID: input.ConversationID, ParentConversationID: input.ParentConversationID, Kind: input.Kind}
-	key := extmsg.InboundMessageKey(ref, input.ProviderMessageID)
-	if key == "" {
-		return nil, apierr.InvalidRequest.Msg("provider_message_id required")
-	}
-	return sm.readInboundReceipt(input.GetCityName(), key, "")
-}
-
-func (sm *SupervisorMux) readInboundReceipt(city, key, id string) (*ExtMsgInboundReceiptOutput, error) {
-	city = strings.TrimSpace(city)
-	store := sm.inboundReceiptStore()
-	st := store.Lookup(city, id)
-	if st.State == extmsg.InboundReceiptUnknown && sm.resolver != nil {
-		var root string
-		if state := sm.resolver.CityState(city); state != nil {
-			root = state.CityPath()
-		} else {
-			for _, c := range sm.resolver.ListCities() {
-				if c.Name == city {
-					root = c.Path
-					break
-				}
-			}
-		}
-		if root != "" {
-			var err error
-			st, err = store.ReadReceipt(root, city, key, id)
-			if err != nil {
-				log.Printf("extmsg: read inbound receipt: %v", err)
-				return nil, apierr.Internal.Msg("cannot read inbound receipt")
-			}
-		}
-	}
-	return &ExtMsgInboundReceiptOutput{Body: st}, nil
+	return &ExtMsgInboundReceiptOutput{
+		Body: sm.inboundReceiptStore().Lookup(strings.TrimSpace(input.GetCityName()), strings.TrimSpace(input.ReceiptID)),
+	}, nil
 }
 
 // inboundReceiptStore returns the process-wide inbound receipt store, or
@@ -118,19 +97,71 @@ func (s *Server) humaHandleExtMsgInbound(ctx context.Context, input *ExtMsgInbou
 
 	// Pre-normalized path.
 	if input.Body.Message != nil {
-		msg := *input.Body.Message
-		if strings.TrimSpace(msg.ProviderMessageID) != "" {
-			return s.admitInbound(ctx, deps, msg)
+		result, handleErr := extmsg.HandleInboundNormalized(ctx, deps, *input.Body.Message)
+		if handleErr != nil {
+			log.Printf("extmsg: normalized inbound routing failed: %v", handleErr)
+			// HandleInboundNormalized fails in one of two classes. Permanent
+			// rejections (a malformed/unroutable conversation, or an invariant
+			// violation such as duplicate active bindings) are a 4xx the adapter
+			// should drop: retrying re-resolves the same corrupt state and fails
+			// identically, so reporting 5xx would pin the adapter's ordered poll
+			// offset behind one poison message and wedge the whole account stream.
+			// Transient binding/route/transcript store faults are retryable, so a
+			// 5xx the adapter should hold and redeliver. Out-of-process adapters
+			// treat 4xx as a permanent drop and 5xx as retryable, so a transient
+			// fault must never surface as a permanent 4xx and a permanent fault
+			// must never surface as a retryable 5xx. This is a subset of the bind
+			// handler's split below: no ErrBindingConflict (409) arm, because the
+			// inbound path resolves existing bindings rather than creating them.
+			switch {
+			// Permanent conditions the normalized path can surface: an
+			// unroutable/malformed conversation (ErrInvalidConversation), and an
+			// invariant violation (ErrInvariantViolation) from binding, group-route,
+			// or transcript resolution — corrupt state that retrying cannot repair,
+			// so it is dropped rather than allowed to wedge the stream. The
+			// ErrInvalidInput arm is the bind switch's input-validation arm carried
+			// over for symmetry; the normalized path hard-codes Kind/Provenance so
+			// it has no live ErrInvalidInput source today.
+			case errors.Is(handleErr, extmsg.ErrInvalidInput),
+				errors.Is(handleErr, extmsg.ErrInvalidConversation),
+				errors.Is(handleErr, extmsg.ErrInvariantViolation):
+				return nil, apierr.InvalidRequest.Msg(handleErr.Error())
+			default:
+				return nil, apierr.Internal.Msg(handleErr.Error())
+			}
 		}
-		result, err := extmsg.HandleInboundNormalized(ctx, deps, msg)
-		if err != nil {
-			return nil, inboundRoutingError(err)
+		if result != nil && result.TargetSessionID == "" && result.TargetAgentName == "" {
+			msg := input.Body.Message
+			log.Printf("extmsg: inbound %s/%s from %q dropped: no binding, no group route, no default route (explicit_target=%q)",
+				msg.Conversation.Provider, msg.Conversation.ConversationID, msg.Actor.DisplayName, msg.ExplicitTarget)
 		}
-		id := extmsg.NextInboundReceiptID()
-		s.inboundReceiptStore().Begin(s.state.CityName(), id)
-		delivery := s.extmsgNotifyInboundWithReceipt(ctx, msg, id)
-		result.Delivery = &delivery
-		return &ExtMsgInboundOutput{Body: *result}, nil
+		message := *input.Body.Message
+		// Synchronous: the response carries a delivery receipt describing what
+		// actually reached agent terminals, so a caller holding a dedup claim
+		// can gate on it. See extmsgNotifyInboundWithReceipt for the budget and
+		// for why an over-budget fan-out reports pending instead of being
+		// canceled.
+		//
+		// The fan-out is CLAIMED per message before it runs: a message the
+		// receipt store already accounts for (a fan-out still running, or one
+		// that delivered) is answered from that evidence and skips the
+		// fan-out; a first delivery, or a redelivery of a message whose
+		// fan-out failed or was partial — exactly what the adapter is
+		// retrying — claims and runs. The transcript row (result.Duplicate)
+		// is not the evidence: it is written before the fan-out starts, and
+		// claim and lookup are one atomic store operation so two requests
+		// carrying the same message cannot both fan out. See
+		// extmsgClaimInboundFanout (hq-703om).
+		receiptID, delivery, held := s.extmsgClaimInboundFanout(result, message)
+		if !held {
+			delivery = s.extmsgNotifyInboundWithReceipt(ctx, message, receiptID)
+		}
+		out := &ExtMsgInboundOutput{}
+		if result != nil {
+			out.Body = *result
+		}
+		out.Body.Delivery = &delivery
+		return out, nil
 	}
 
 	// Raw payload path. Provider and AccountID are only required when
