@@ -82,15 +82,7 @@ func newGrownBackupCity(t *testing.T, proxied bool) *grownBackupCity {
 		c.bdIn(t, g.scope, "sql", "CALL DOLT_GC()")
 	}
 	c.bdIn(t, g.scope, "sql", "DELETE FROM short_lived WHERE id > 5")
-	// A collection keeps what a client session that is still closing has seen,
-	// and the next one does nothing unless the store has changed since.
-	for collections := 1; folderBytes(t, g.backup) < 6*folderBytes(t, g.store); collections++ {
-		if collections > 20 {
-			t.Fatalf("the fixture did not grow: the store is %d bytes, its backup %d", folderBytes(t, g.store), folderBytes(t, g.backup))
-		}
-		c.bdIn(t, g.scope, "sql", "UPDATE short_lived SET body = CONCAT(body, 'x') WHERE id = 1")
-		c.bdIn(t, g.scope, "sql", "CALL DOLT_GC('--full')")
-	}
+	g.collectStore(t)
 	for _, setting := range [][]string{{"user.name", "t"}, {"user.email", "t@example.invalid"}} {
 		if out, err := c.run(t, c.root, nil, "dolt", "config", "--global", "--add", setting[0], setting[1]); err != nil {
 			t.Fatalf("dolt config: %v\n%s", err, out)
@@ -98,6 +90,21 @@ func newGrownBackupCity(t *testing.T, proxied bool) *grownBackupCity {
 	}
 	g.writeFaults(t)
 	return g
+}
+
+// collectStore makes the store small beside its backup again. On Linux Dolt
+// pads the journal by 4 MB at the first write after a collection.
+func (g *grownBackupCity) collectStore(t *testing.T) {
+	t.Helper()
+	// A collection keeps what a client session that is still closing has seen,
+	// and the next one does nothing unless the store has changed since.
+	for collections := 1; folderBytes(t, g.backup) < 6*folderBytes(t, g.store); collections++ {
+		if collections > 20 {
+			t.Fatalf("the backup did not outgrow the store: the store is %d bytes, its backup %d", folderBytes(t, g.store), folderBytes(t, g.backup))
+		}
+		g.bdIn(t, g.scope, "sql", "UPDATE short_lived SET body = CONCAT(body, 'x') WHERE id = 1")
+		g.bdIn(t, g.scope, "sql", "CALL DOLT_GC('--full')")
+	}
 }
 
 // writeFaults installs the shims. RENEWAL_FAULT names the one that acts; every
@@ -376,6 +383,8 @@ func TestBackupOrderRenewalFaults(t *testing.T) {
 				t.Fatal(err)
 			}
 			pieces := tableFiles(t, g.backup)
+			g.collectStore(t)
+			t.Logf("the store %d bytes, its backup %d", folderBytes(t, g.store), folderBytes(t, g.backup))
 
 			out, err := g.runBackup(t, tc.fault)
 			whole := g.backup
