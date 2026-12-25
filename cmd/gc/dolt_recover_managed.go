@@ -203,23 +203,20 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	busy := recorded.PID > 0 && unproven() && !managedDoltPortRefuses(ctx, host, port) && !outOfTime()
 	if busy && !alive() && managedDoltBusyExpired(layout) {
 		// Nothing records the answers a server gives between two recovers,
-		// so the streak can be older than all of them. Ask once more. After a
-		// whole answer, not a time-out, that question ends while the recovery
-		// can still decide: a server too slow to answer twice is judged by it.
+		// so the streak can be older than all of them. Ask once more. A server
+		// that answered the query is here for a health check that failed, not
+		// one that was slow. It can be too slow to fail twice in one recovery,
+		// so this probe then ends while the recovery can still decide.
 		lastCtx := ctx
-		if deadline, ok := ctx.Deadline(); ok && !recoveryProbeTimedOut(probeErr) {
+		if deadline, ok := ctx.Deadline(); ok && answered {
 			var cancelLast context.CancelFunc
 			lastCtx, cancelLast = context.WithDeadline(ctx, deadline.Add(-managedDoltDecisionReserve))
 			defer cancelLast()
 		}
 		lastAnswered, lastHealth, lastErr := probe(lastCtx, port)
-		cutOff := lastCtx.Err() != nil && recoveryProbeTimedOut(lastErr)
-		if cutOff && lastAnswered && !answered {
-			// The server now answers the query that it failed before. Neither
-			// that failure nor the cut-off health check counts against it.
-			return report, fmt.Errorf("managed dolt recovery decision: %w", lastErr)
-		}
-		if !cutOff {
+		// A probe that was cut off says nothing, and the first answer stands. A
+		// whole answer counts, also when the time ends just after it.
+		if cutOff := lastCtx.Err() != nil && recoveryProbeTimedOut(lastErr); !cutOff {
 			answered, health, probeErr = lastAnswered, lastHealth, lastErr
 		}
 		busy = unproven() && alive()
