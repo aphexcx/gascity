@@ -2,18 +2,18 @@
 # gate-sweep — evaluate and close pending gates.
 #
 # Runs as an exec order (no LLM, no agent, no wisp). bd dispatches per
-# type. The `|| true` on the gh-gate line is load-bearing: bd shells
-# out to `gh` for gh:run / gh:pr gates, and fresh cities without
-# `gh auth` would otherwise fail this order on every 30s cooldown.
-# bd's combined output reaches the controller log only on non-zero
-# exit (see the `if err != nil` branch of `dispatchOne` in
-# cmd/gc/order_dispatch.go), so suppressing gh-gate errors also
-# hides real bd errors on that line — diagnose by hand.
+# type. A failing gh gate check never fails the run: bd shells out to
+# `gh` for gh:run / gh:pr gates, and fresh cities without `gh auth` would
+# otherwise fail this order on every 30s cooldown. The run's combined output
+# reaches the controller log only on non-zero exit (see the `if err != nil`
+# branch of `dispatchOne` in cmd/gc/order_dispatch.go), so a gh check that
+# fails alone is not logged — diagnose with `gc order run gate-sweep`, which
+# prints the output of every run.
 #
 # Timer-gate evaluation is local-only (no `gh` shell-out, no auth
-# requirement) so its failures should propagate to the controller log.
-# `|| true` would silently mask real bd regressions in timer-gate
-# evaluation — see #1734 for the rationale.
+# requirement) so its failures propagate to the controller log. Tolerating
+# them would silently mask real bd regressions in timer-gate evaluation —
+# see #1734 for the rationale.
 #
 # Bead-type gates are skipped: in beads v1.0.2, checkBeadGate is
 # hard-coded to fail because cross-rig routing was removed upstream.
@@ -32,6 +32,20 @@
 # list the rigs (gc rig list fails, or jq is missing) fails after the city
 # store is swept.
 #
+# Time: each store has GC_GATE_SWEEP_STORE_TIMEOUT_SECS (default 30) to answer
+# the database probe and its timer check. One that does not is ended, named as
+# a failed store and asked nothing more this run. Every store's timers are
+# checked before any gh gate, so GitHub cannot hold up a timer; a store's gh
+# check then has twice that time, because bd asks GitHub about one gate after
+# the other and closes none before it has asked about all. A gh check that is
+# ended, or that the run had no time for, does not fail the run but is
+# declared as a partial outcome (order.skipped). The run starts nothing after
+# GC_GATE_SWEEP_RUN_BUDGET_SECS (default 240, under the 300s order timeout,
+# whose kill would lose the report) and names what it did not get to.
+#
+# The last stdout line says how many open timer and gh gates the sweep saw in
+# each store, or why it saw none.
+#
 # Cost: one `gc rig list --json` (parsed with jq) on every run, even in a city
 # with no rigs, plus three `gc bd` calls per swept store (the database probe,
 # then the timer and the gh check). On the local fallback route the listing
@@ -40,6 +54,7 @@
 # proxied scope's idle timeout, against the backstop invariant in
 # engdocs/design/beads-proxied-local-default.md; activity-gated backstops are
 # Pillar 3 of engdocs/design/idle-controller-call-rate.md.
+# shellcheck disable=SC2329 # run_job and the traps call functions by name
 set -euo pipefail
 
 # Trace bd invocations to $GC_BD_TRACE when set (no-op otherwise).
@@ -53,77 +68,274 @@ CITY="${GC_CITY_PATH:-${GC_CITY:-.}}"
 CITY_ABS="$(cd "$CITY" 2>/dev/null && pwd -P || printf '%s\n' "$CITY")"
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/scope_bd.sh"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/order_outcome.sh"
+
+STORE_TIMEOUT_SECS="${GC_GATE_SWEEP_STORE_TIMEOUT_SECS:-30}"
+case "$STORE_TIMEOUT_SECS" in '' | *[!0-9]* | 0*) STORE_TIMEOUT_SECS=30 ;; esac
+RUN_BUDGET_SECS="${GC_GATE_SWEEP_RUN_BUDGET_SECS:-240}"
+case "$RUN_BUDGET_SECS" in '' | *[!0-9]* | 0*) RUN_BUDGET_SECS=240 ;; esac
 
 FAILED_SCOPES=""
 SWEPT_DBS=" "
+# TIMER_ROWS holds one "<gh?>|<scope label>|<timer result>" line per store in
+# sweep order; gh? is 1 when the store's gh gates are still to be checked.
+TIMER_ROWS=""
+# WORK_DIR holds what a job writes, so a job that is ended leaves nothing
+# behind: RESULT, the file it hands its result back in, and the file
+# scope_resolve_db keeps bd's stderr in. JOB is the running job.
+WORK_DIR="$(mktemp -d)"
+RESULT="$WORK_DIR/result"
+# shellcheck disable=SC2034
+SCOPE_ERR_FILE="$WORK_DIR/probe-stderr"
+JOB=""
+WATCHDOG=""
 
-# sweep_scope checks the timer and gh gates of the scope scope_select made
-# current. It first asks bd which database backs the scope, and a database
-# already swept this run is not swept again: bd escalates an escalated gh gate
-# on every check, so a second pass would send each escalation twice. A store
-# gc will not point bd at (a non-bd beads provider, or a rig with no path
-# binding on this site) holds no bd gates, so it is named as skipped rather
-# than failed. Any other failed probe leaves the database unknown (bd serves
-# `sql` against a Dolt server, not an embedded store, and the store may be
+# end_job ends the running job, so a sweep the controller stops leaves none.
+# CONT lets a stopped job take the TERM. Left stopped, it would get a HUP from
+# the kernel when the sweep exits, and a command substitution in bash passes a
+# HUP on to the process group the sweep was started in.
+end_job() {
+    [ -z "$WATCHDOG" ] || kill -KILL -- "-$WATCHDOG" 2>/dev/null || true
+    [ -z "$JOB" ] || kill -TERM -- "-$JOB" 2>/dev/null || true
+    [ -z "$JOB" ] || kill -CONT -- "-$JOB" 2>/dev/null || true
+}
+trap 'end_job; rm -rf "$WORK_DIR"' EXIT
+trap 'exit 143' HUP INT TERM
+
+# take_time sets JOB_SECS to <secs>, or to what is left of the run's budget
+# when that is less. It fails when nothing is left.
+take_time() {
+    local left=$((RUN_BUDGET_SECS - SECONDS))
+    JOB_SECS="$1"
+    [ "$JOB_SECS" -le "$left" ] || JOB_SECS="$left"
+    [ "$JOB_SECS" -gt 0 ]
+}
+
+# run_job runs a function as a job with JOB_SECS to finish and returns its
+# status, which is above 128 when the time ran out. The job has a process
+# group of its own (set -m) and the whole group is ended: bd is a child of gc
+# and holds the job's output open, so ending gc alone, as some timeout(1)
+# commands do, would leave the sweep waiting for bd. TERM comes first and KILL
+# two seconds later, from the watchdog while the job itself still stands (a
+# job that read the terminal is stopped and takes no TERM) and from here for
+# what is left of its group.
+run_job() {
+    local rc=0
+    : >"$RESULT"
+    set -m
+    "$@" </dev/null &
+    JOB=$!
+    { sleep "$JOB_SECS" && kill -TERM -- "-$JOB" && sleep 2 && kill -KILL -- "-$JOB"; } </dev/null >/dev/null 2>&1 &
+    WATCHDOG=$!
+    set +m
+    # Without this the shell reports the watchdog's end on stderr.
+    disown "$WATCHDOG"
+    wait "$JOB" 2>/dev/null || rc=$?
+    kill -KILL -- "-$WATCHDOG" 2>/dev/null || true
+    WATCHDOG=""
+    if [ "$rc" -gt 128 ] && kill -0 -- "-$JOB" 2>/dev/null; then
+        sleep 2
+        kill -KILL -- "-$JOB" 2>/dev/null || true
+    fi
+    JOB=""
+    return "$rc"
+}
+
+# check_gates <timer|gh> checks the current scope's gates of one kind, prints
+# bd's report and sets SEEN to how many bd saw, e.g. "2 timer" or, when bd
+# failed, "2 timer (exit 1)" or "timer unknown (exit 1)". It returns bd's
+# status. --limit 0: bd otherwise lists 100 open gates of every kind and only
+# then selects the kind, so human gates could hide a timer from the sweep.
+check_gates() {
+    local kind="$1"
+    local rc=0
+    local out
+    local count
+    out=$(scope_bd gate check --type="$kind" --escalate --limit 0) || rc=$?
+    [ -z "$out" ] || printf '%s\n' "$out"
+    case "$out" in
+        *"No open gates"*) count=0 ;;
+        *) count=$(printf '%s\n' "$out" | sed -n 's/^Checked \([0-9][0-9]*\) gates: .*/\1/p') ;;
+    esac
+    SEEN="${count:+$count }$kind"
+    [ -n "$count" ] || SEEN="$kind unknown"
+    [ "$rc" -eq 0 ] || SEEN="$SEEN (exit $rc)"
+    return "$rc"
+}
+
+# add_row <gh?> <timer result> records the current scope's timer result.
+add_row() {
+    TIMER_ROWS="$TIMER_ROWS$1|$SCOPE_LABEL|$2"$'\n'
+}
+
+# timer_job checks the timer gates of the current scope and writes
+# "<state>|<timer result>|<database>" to RESULT; state is ok, failed or skip.
+# It first asks bd which database backs the scope, and a database already
+# swept this run is not swept again: bd escalates an escalated gh gate on
+# every check, so a second pass would send each escalation twice. A store gc
+# will not point bd at (a non-bd beads provider, or a rig with no path binding
+# on this site) holds no bd gates, so it is named as skipped rather than
+# failed. Any other failed probe leaves the database unknown (bd serves `sql`
+# against a Dolt server, not an embedded store, and the store may be
 # unreachable), and the store is swept anyway: its gate checks say whether bd
-# can reach it. bd exits non-zero when a single gate could not be checked or
-# closed, after it has applied the others, so a failed timer check is recorded
-# and the store's gh gates are still checked.
-sweep_scope() {
+# can reach it.
+timer_job() {
     local rc=0
     if scope_resolve_db; then
         case "$SWEPT_DBS" in
-            *" $SCOPE_DB "*) return 0 ;;
+            *" $SCOPE_DB "*)
+                echo "skip|shares a store named before it|" >"$RESULT"
+                return 0
+                ;;
         esac
-        SWEPT_DBS="$SWEPT_DBS$SCOPE_DB "
     elif [ "$SCOPE_NOT_BD" -eq 1 ]; then
         echo "gate-sweep: $SCOPE_LABEL is not a bd bead store; no gates to check there"
+        echo "skip|not a bd store|" >"$RESULT"
         return 0
     else
         case "$SCOPE_LAST_ERROR" in
             *"is declared but has no path binding"*)
                 echo "gate-sweep: $SCOPE_LABEL has no path binding on this site; no gates to check there"
+                echo "skip|no path binding|" >"$RESULT"
                 return 0
                 ;;
         esac
     fi
-    scope_bd gate check --type=timer --escalate || rc=$?
-    if [ "$rc" -ne 0 ]; then
-        echo "gate-sweep: timer gate check failed in $SCOPE_LABEL (exit $rc)" >&2
-        FAILED_SCOPES="$FAILED_SCOPES $SCOPE_LABEL"
+    check_gates timer || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "ok|$SEEN|$SCOPE_DB" >"$RESULT"
+        return 0
     fi
-    scope_bd gate check --type=gh --escalate || true
+    echo "gate-sweep: timer gate check failed in $SCOPE_LABEL (exit $rc)" >&2
+    echo "failed|$SEEN|$SCOPE_DB" >"$RESULT"
 }
 
-# finish ends the run with status $1, or 1 when a timer check failed. The
-# controller keeps only the tail of a failing run's output, so the failed
-# stores are named again on the last stderr line.
+# sweep_timers checks the timer gates of the scope scope_select made current.
+# bd exits non-zero when a single gate could not be checked or closed, after
+# it has applied the others, so a failed timer check is recorded and the
+# store's gh gates are still checked.
+sweep_timers() {
+    local rc=0
+    local state=""
+    local seen=""
+    local db=""
+    if ! take_time "$STORE_TIMEOUT_SECS"; then
+        echo "gate-sweep: $SCOPE_LABEL was not reached in the run's ${RUN_BUDGET_SECS}s; its gates were not checked this run" >&2
+        FAILED_SCOPES="$FAILED_SCOPES $SCOPE_LABEL"
+        add_row 0 "not reached"
+        return 0
+    fi
+    run_job timer_job || rc=$?
+    if [ "$rc" -gt 128 ]; then
+        echo "gate-sweep: $SCOPE_LABEL gave no answer within ${JOB_SECS}s; its gates were not checked this run" >&2
+        FAILED_SCOPES="$FAILED_SCOPES $SCOPE_LABEL"
+        add_row 0 "no answer within ${JOB_SECS}s"
+        return 0
+    fi
+    IFS='|' read -r state seen db <"$RESULT" || true
+    [ -z "$db" ] || SWEPT_DBS="$SWEPT_DBS$db "
+    case "$state" in
+        ok) add_row 1 "$seen" ;;
+        skip) add_row 0 "$seen" ;;
+        *)
+            FAILED_SCOPES="$FAILED_SCOPES $SCOPE_LABEL"
+            add_row 1 "${seen:-timer unknown (exit $rc)}"
+            ;;
+    esac
+}
+
+# gh_job checks the gh gates of the current scope and writes the result to
+# RESULT. A failing check is part of the result and never fails the run.
+gh_job() {
+    check_gates gh || true
+    echo "$SEEN" >"$RESULT"
+}
+
+# sweep_gh checks the gh gates of the current scope and sets SEEN to the
+# result.
+sweep_gh() {
+    local rc=0
+    local why="out of time"
+    if take_time $((STORE_TIMEOUT_SECS * 2)); then
+        run_job gh_job || rc=$?
+        if [ "$rc" -le 128 ]; then
+            SEEN="$(cat "$RESULT")"
+            return 0
+        fi
+        why="no answer within ${JOB_SECS}s"
+    fi
+    SEEN="gh not checked ($why)"
+    # The declaration needs jq; without it the report still says so.
+    ! command -v jq >/dev/null 2>&1 || order_outcome_scope_skipped "$SCOPE_LABEL gh gates" "$why"
+}
+
+# rig_list_job writes the names of the active rigs to RESULT.
+rig_list_job() {
+    core_rig_names active >"$RESULT"
+}
+
+# finish checks the gh gates of the stores that answered, prints what the
+# sweep saw in each store, then $2 when set, and ends the run with status $1,
+# or 1 when a store's timers were not all checked. The controller keeps only
+# the tail of a failing run's output, so the failed stores are named again on
+# the last stderr line.
 finish() {
+    local report=""
+    local gh
+    local label
+    local seen
+    while IFS='|' read -r gh label seen; do
+        [ -n "$label" ] || continue
+        if [ "$gh" -eq 1 ]; then
+            case "$label" in
+                rig:*) scope_select rig "${label#rig:}" ;;
+                *) scope_select city ;;
+            esac
+            sweep_gh
+            seen="$seen, $SEEN"
+        fi
+        report="$report${report:+; }$label: $seen"
+    done <<<"$TIMER_ROWS"
+    echo "gate-sweep: open gates seen: $report${2:+; $2}"
     if [ -n "$FAILED_SCOPES" ]; then
         echo "gate-sweep: timer gate check failed in:$FAILED_SCOPES" >&2
         exit 1
     fi
+    order_outcome_write
     exit "$1"
 }
 
 scope_select city
-sweep_scope
+sweep_timers
 
 # The city sweep needs no jq, so jq is checked only once it is swept. A run
 # that cannot list the rigs fails rather than quietly narrowing to the city.
 if ! command -v jq >/dev/null 2>&1; then
     echo "gate-sweep: jq is required to list rig stores but not found in PATH; rig stores were not checked this run" >&2
-    finish 1
+    finish 1 "rig stores: not checked"
 fi
-if ! RIG_NAMES=$(core_rig_names active); then
-    echo "gate-sweep: gc rig list failed; rig stores were not checked this run" >&2
-    finish 1
+why=""
+if take_time "$STORE_TIMEOUT_SECS"; then
+    rc=0
+    run_job rig_list_job || rc=$?
+    if [ "$rc" -gt 128 ]; then
+        why="gave no answer within ${JOB_SECS}s"
+    elif [ "$rc" -ne 0 ]; then
+        why="failed"
+    fi
+else
+    why="was not asked in the run's ${RUN_BUDGET_SECS}s"
 fi
+if [ -n "$why" ]; then
+    echo "gate-sweep: gc rig list $why; rig stores were not checked this run" >&2
+    finish 1 "rig stores: not checked"
+fi
+RIG_NAMES="$(cat "$RESULT")"
 while IFS= read -r rig_name; do
     [ -n "$rig_name" ] || continue
     scope_select rig "$rig_name"
-    # Nothing a sweep spawns may read the remaining rig names.
-    sweep_scope </dev/null
+    sweep_timers
 done <<<"$RIG_NAMES"
 
 finish 0

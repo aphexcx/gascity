@@ -28,6 +28,10 @@ SCOPE_LAST_ERROR=""
 # (a file- or exec-backed store): there is nothing for these orders to do
 # there, which is not a failure.
 SCOPE_NOT_BD=0
+# SCOPE_ERR_FILE is where scope_resolve_db keeps bd's stderr, for a caller that
+# may be ended in the middle of the call and removes the file itself. Empty
+# means a temp file of its own.
+SCOPE_ERR_FILE=""
 
 # core_rig_names [active] prints one configured rig name per line. Suspended
 # rigs are included, because their stores still hold data, unless the caller
@@ -107,7 +111,7 @@ scope_resolve_db() {
     SCOPE_LAST_ERROR=""
     SCOPE_NOT_BD=0
     local err_file
-    err_file=$(mktemp)
+    err_file="${SCOPE_ERR_FILE:-$(mktemp)}"
     if ! out=$(scope_sql_read csv "SELECT DATABASE()" 2>"$err_file"); then
         out="$(cat "$err_file" 2>/dev/null) $out"
         rm -f "$err_file"

@@ -6517,6 +6517,9 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
 //     ("rig:api") the way gc refuses a rig with no path binding;
 //   - fails for scopes listed in FAKE_UNREACHABLE_SCOPES or in the
 //     unreachable-scopes file next to the stub (writeUnreachableScopesStub);
+//   - never answers for scopes listed in FAKE_HUNG_SCOPES, nor `rig list` when
+//     FAKE_RIG_LIST_HANGS is set: a child holds the call's output open, as bd
+//     does under the real gc;
 //   - refuses `sql` for scopes listed in FAKE_SQL_UNSUPPORTED_SCOPES the way
 //     bd does for an embedded store (or an HTTP workspace), which still
 //     serves its other verbs;
@@ -6548,6 +6551,10 @@ const maintenanceGCScopeRoute = `if [ "${1:-}" = "rig" ] && [ "${2:-}" = "list" 
     printf '%s\n' "$*" >> "$GC_CALL_LOG"
   fi
   if [ -n "${FAKE_RIG_LIST_FAIL:-}" ]; then
+    exit 1
+  fi
+  if [ -n "${FAKE_RIG_LIST_HANGS:-}" ]; then
+    sleep 300
     exit 1
   fi
   if [ -n "${FAKE_RIG_LIST_JSON:-}" ]; then
@@ -6586,6 +6593,12 @@ if [ "${1:-}" = "bd" ]; then
   case " ${FAKE_UNBOUND_SCOPES:-} " in
     *" $fake_scope "*)
       printf 'gc bd: rig "%s" is declared but has no path binding — run ` + "`gc rig add <dir> --name %s`" + ` to bind it before scoping bd commands\n' "${fake_scope#rig:}" "${fake_scope#rig:}" >&2
+      exit 1
+      ;;
+  esac
+  case " ${FAKE_HUNG_SCOPES:-} " in
+    *" $fake_scope "*)
+      sleep 300
       exit 1
       ;;
   esac
