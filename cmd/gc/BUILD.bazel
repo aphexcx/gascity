@@ -1801,6 +1801,10 @@ go_test(
         "//examples/lifecycle:pack_files",
     ],
     embed = [":gc_lib"],
+    # A large test has 900 s. Alone on a hosted runner (2026-12-25) one process
+    # took 780 s, the slowest of 4 shards 258 s and the slowest of 8 158 s. The
+    # longest single test takes 114 s, so more shards gain little.
+    shard_count = 8,
     deps = [
         "//:gascity",
         "//examples/bd",
