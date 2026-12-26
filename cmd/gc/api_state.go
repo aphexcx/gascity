@@ -24,6 +24,7 @@ import (
 	beadsexec "github.com/gastownhall/gascity/internal/beads/exec"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/configedit"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/emergency"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
@@ -850,16 +851,33 @@ func (cs *controllerState) runBeadCloseAutoclose(beadID string, store beads.Stor
 	// returns the same store, so this is identity today.
 	graphStore := cs.GraphBeadStore()
 	beadCloseAutocloseDispatch(beadID, func() {
-		// A close can wait behind other passes while the source reopens and
-		// acquires new attachments. Reuse the wisp pass's live parent read
-		// to validate the event before any of the three passes can act.
-		source, err := beads.HandlesFor(store).Live.Get(beadID)
-		if err != nil || source.Status != "closed" {
+		// A live reopen supersedes the queued close. Reconcile also sends
+		// closes for deleted rows, and a failed live read can leave only
+		// the cached close to drive convoy and molecule completion.
+		handles := beads.HandlesFor(store)
+		source, liveErr := handles.Live.Get(beadID)
+		if liveErr != nil {
+			if !errors.Is(liveErr, beads.ErrNotFound) {
+				log.Printf("autoclose: reading %s live: %v; checking cached status", beadID, liveErr)
+			}
+			var err error
+			source, err = handles.Cached.Get(beadID)
+			if err != nil {
+				return
+			}
+		}
+		status := strings.ToLower(strings.TrimSpace(source.Status))
+		if !convoycore.IsTerminalStatus(status) {
 			return
 		}
-		doConvoyAutocloseWith(store, identity, rec, beadID, os.Stderr, os.Stderr)
-		autocloseWispAttachments(store, identity, source, os.Stderr, graphStore)
-		doMoleculeAutocloseWith(store, identity, storeRef, rec, beadID, os.Stderr, graphStore)
+		// Reuse the validated row throughout. A convoy scan can evict a
+		// deleted source from the cache before the molecule pass runs.
+		autocloseConvoysForBead(store, identity, rec, source, os.Stderr)
+		// Only a live closed parent authorizes closing its attachments.
+		if liveErr == nil && status == "closed" {
+			autocloseWispAttachments(store, identity, source, os.Stderr, graphStore)
+		}
+		autocloseMoleculesForBead(store, identity, storeRef, rec, source, os.Stderr, graphStore)
 	})
 }
 

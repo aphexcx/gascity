@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -809,12 +808,31 @@ func execEnvFor(name string, baseEnv []string, overrides map[string]string, args
 		baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
 	}
 	env := mergeEnv(baseEnv, overrides)
-	if name == "bd" && len(args) > 0 && args[0] == "list" && slices.Contains(args[1:], "--id") {
+	if name == "bd" && bdListHasIDFlag(args) {
 		// bd applies directory.labels even to --id. Clear just that config
 		// map for this child. --skip-labels would also strip returned labels.
 		env = append(envWithout(env, "BD_DIRECTORY_LABELS"), "BD_DIRECTORY_LABELS={}")
 	}
 	return env
+}
+
+// bdListHasIDFlag skips separate values emitted by listViaBDList. In
+// particular, a parent ID can itself look like a flag.
+func bdListHasIDFlag(args []string) bool {
+	if len(args) == 0 || args[0] != "list" {
+		return false
+	}
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--id":
+			return true
+		case "--parent", "--limit", "--created-before", "--metadata-field":
+			i++
+		case "--":
+			return false
+		}
+	}
+	return false
 }
 
 // envWithout returns a copy of environ with all entries for the given key removed.
