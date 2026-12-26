@@ -186,6 +186,7 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 	// tick would multiply lock contention against the claim path below for
 	// no benefit (the counters only need tick-granularity, not per-item).
 	skipCounts := make(map[string]int64)
+	var undelivered []nudgeTarget
 	for _, info := range sessionBeads.OpenInfos() {
 		target := resolveNudgeTargetFromSessionInfo(cityPath, cfg, info)
 		if target.sessionName == "" {
@@ -256,14 +257,15 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 			reason = "not-delivered-error"
 		}
 		skipCounts[reason]++
+		undelivered = append(undelivered, target)
 		detail := ""
 		if err != nil {
 			detail = err.Error()
 		}
 		logNudgeDispatchSkip(debugOut, reason, target.agentKey(), target.sessionName, detail)
 	}
-	if err := recordNudgeDispatchSkips(cityPath, skipCounts); err != nil && firstErr == nil {
-		firstErr = fmt.Errorf("recording nudge dispatch skip counters: %w", err)
+	if err := recordNudgeDispatchSkips(cityPath, skipCounts, undelivered...); err != nil {
+		firstErr = errors.Join(firstErr, fmt.Errorf("recording nudge dispatch skips: %w", err))
 	}
 	return delivered, firstErr
 }
