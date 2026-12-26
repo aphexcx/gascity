@@ -5507,6 +5507,121 @@ func TestDraftHoldOutlivesItsHeldBatchForUnnamedItems(t *testing.T) {
 	}
 }
 
+func TestNudgeBacklogNoticeBeforeFirstAttempt(t *testing.T) {
+	clearGCEnv(t)
+	dir, store, target := newDraftHoldNoticeCity(t, "")
+	cfg := supervisorCfg()
+	cfg.Session.ParkAlertTo = "operator"
+	clk := newSyncFakeClock(time.Now().UTC())
+	previous := nudgePollClock
+	nudgePollClock = clk
+	t.Cleanup(func() { nudgePollClock = previous })
+
+	fake := runtime.NewFake()
+	if err := fake.Start(context.Background(), target.sessionName, runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := loadSessionBeadSnapshot(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := newQueuedNudgeWithOptions("worker", "private message", "session", clk.Now(), queuedNudgeOptions{SessionID: target.sessionID, SessionName: target.sessionName})
+	if err := enqueueQueuedNudge(dir, item); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		advance time.Duration
+		want    int
+	}{{time.Hour - time.Second, 0}, {time.Second, 1}, {time.Hour, 1}} {
+		clk.Advance(step.advance)
+		fake.SetActivity(target.sessionName, clk.Now())
+		if delivered, err := dispatchAllQueuedNudges(dir, cfg, store, store, fake, snapshot, nil); err != nil || delivered != 0 {
+			t.Fatalf("busy dispatch delivered=%d err=%v", delivered, err)
+		}
+		letters, err := beadmail.New(store).Inbox("operator")
+		if err != nil || len(letters) != step.want {
+			t.Fatalf("after %v of due work got %d notices, want %d, err=%v", clk.Now().Sub(item.CreatedAt), len(letters), step.want, err)
+		}
+		if len(letters) > 0 && (!strings.Contains(letters[0].Subject, target.sessionName) || !strings.Contains(letters[0].Body, item.ID) || strings.Contains(letters[0].Body, item.Message)) {
+			t.Fatal("notice must identify the session and queued item without disclosing its text")
+		}
+	}
+	state, err := nudgequeue.LoadState(dir)
+	if err != nil || len(state.Pending) != 1 || !state.Pending[0].FirstAttemptAt.IsZero() || len(state.InFlight) != 0 {
+		t.Fatalf("busy dispatch changed delivery state: %+v, %v", state.Pending, err)
+	}
+	if err := ackQueuedNudges(dir, []string{item.ID}); err != nil {
+		t.Fatal(err)
+	}
+	state, err = nudgequeue.LoadState(dir)
+	if err != nil || len(state.BacklogNotices) != 0 {
+		t.Fatalf("drained queue retained its notice: %+v, %v", state.BacklogNotices, err)
+	}
+}
+
+func TestNudgeBacklogNoticeEligibility(t *testing.T) {
+	now := time.Now().UTC()
+	target := nudgeTarget{sessionName: "worker", sessionID: "active", cfg: supervisorCfg()}
+	target.cfg.Session.ParkAlertTo = "operator"
+	item := newQueuedNudgeWithOptions("worker", "message", "session", now.Add(-2*time.Hour), queuedNudgeOptions{SessionID: target.sessionID})
+	state := nudgeQueueState{Pending: []queuedNudge{item}}
+	state.Pending[0].SessionID = "sibling"
+	if reserveBacklogNotice(&state, target, now) != nil {
+		t.Fatal("a different session owns the item")
+	}
+	state.Pending[0] = item
+	state.Pending[0].DeliverAfter = now.Add(-time.Minute)
+	if reserveBacklogNotice(&state, target, now) != nil {
+		t.Fatal("scheduled time counts from when work became due")
+	}
+	state.Pending[0] = item
+	state.SessionHolds = map[string]*nudgequeue.SessionHold{target.sessionID: {}}
+	if reserveBacklogNotice(&state, target, now) != nil {
+		t.Fatal("explicit session hold triggered a backlog alert")
+	}
+	state.SessionHolds = nil
+	first := reserveBacklogNotice(&state, target, now)
+	if first == nil || reserveBacklogNotice(&state, target, now) != nil {
+		t.Fatal("only one dispatcher can reserve the notice")
+	}
+	retry := reserveBacklogNotice(&state, target, now.Add(draftHoldNoticeRetryDelay))
+	if retry == nil || retry.receipt.ItemID != first.receipt.ItemID {
+		t.Fatal("abandoned reservation did not retry with the original filing key")
+	}
+}
+
+func TestNudgeBacklogNoticePreservesDraft(t *testing.T) {
+	clearGCEnv(t)
+	dir, store, target := newDraftHoldNoticeCity(t, "")
+	cfg := supervisorCfg()
+	cfg.Session.ParkAlertTo = "operator"
+	const draft = "unsent words"
+	fake := &preservedBatchFake{Fake: runtime.NewFake(), draft: draft, invalidated: true}
+	if err := fake.Start(context.Background(), target.sessionName, runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	fake.SetActivity(target.sessionName, time.Now().Add(-time.Minute))
+	snapshot, err := loadSessionBeadSnapshot(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := newQueuedNudgeWithOptions("worker", "reminder", "session", time.Now().Add(-2*time.Hour), queuedNudgeOptions{SessionID: target.sessionID, SessionName: target.sessionName})
+	item.FirstAttemptAt = item.CreatedAt
+	item.LastAttemptAt = item.CreatedAt
+	item.DeliverAfter = time.Now().Add(-time.Second)
+	if err := enqueueQueuedNudge(dir, item); err != nil {
+		t.Fatal(err)
+	}
+	delivered, err := dispatchAllQueuedNudges(dir, cfg, store, store, fake, snapshot, nil)
+	if delivered != 0 || !errors.Is(err, runtime.ErrNudgeDraftUnowned) || fake.draft != draft || len(fake.submitted) != 0 {
+		t.Fatalf("delivered=%d err=%v draft=%q submitted=%q", delivered, err, fake.draft, fake.submitted)
+	}
+	letters, err := beadmail.New(store).Inbox("operator")
+	if err != nil || len(letters) != 1 || !strings.Contains(letters[0].Body, item.ID) {
+		t.Fatalf("expected one overdue queue notice on refused retry, got %d, err=%v", len(letters), err)
+	}
+}
+
 func newDraftHoldNoticeCity(t *testing.T, sessionConfig string) (string, beads.Store, nudgeTarget) {
 	t.Helper()
 	dir := t.TempDir()

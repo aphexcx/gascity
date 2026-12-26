@@ -385,6 +385,75 @@ func sendNudgeQueueMail(cityPath string, cfg *config.City, to, subject, body, de
 	return err
 }
 
+type backlogNotice struct {
+	key      string
+	cityPath string
+	cfg      *config.City
+	receipt  nudgequeue.BacklogNotice
+}
+
+// The idle gate runs before claim, so a busy session may never record a
+// draft refusal. Reserve its alert under the existing dispatch-skip lock.
+func reserveBacklogNotice(state *nudgeQueueState, target nudgeTarget, now time.Time) *backlogNotice {
+	key := target.sessionName
+	if key == "" || target.cfg == nil || strings.TrimSpace(target.cfg.Session.ParkAlertTo) == "" || state.SessionHolds[target.sessionID] != nil {
+		return nil
+	}
+	receipt := state.BacklogNotices[key]
+	if receipt.SessionID != target.sessionID {
+		receipt = nudgequeue.BacklogNotice{}
+	}
+	if receipt.Sent || now.Before(receipt.RetryAt) {
+		return nil
+	}
+	keys := target.queueKeys()
+	for _, item := range state.Pending {
+		if !slices.Contains(keys, item.Agent) || (item.SessionID != "" && item.SessionID != target.sessionID) ||
+			(item.SessionID == "" && item.SessionName != "" && item.SessionName != key) {
+			continue
+		}
+		if !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
+			continue
+		}
+		// A retry overwrites DeliverAfter with its next backoff deadline.
+		// Never restart the hour on each refusal.
+		since := item.CreatedAt
+		if item.LastAttemptAt.IsZero() && item.DeliverAfter.After(since) {
+			since = item.DeliverAfter
+		}
+		if since.IsZero() || now.Before(since.Add(time.Hour)) {
+			continue
+		}
+		if receipt.ItemID == "" {
+			receipt = nudgequeue.BacklogNotice{SessionID: target.sessionID, Agent: item.Agent, ItemID: item.ID}
+		}
+		receipt.RetryAt = now.UTC().Add(draftHoldNoticeRetryDelay)
+		if state.BacklogNotices == nil {
+			state.BacklogNotices = make(map[string]nudgequeue.BacklogNotice)
+		}
+		state.BacklogNotices[key] = receipt
+		return &backlogNotice{key: key, cityPath: target.cityPath, cfg: target.cfg, receipt: receipt}
+	}
+	return nil
+}
+
+func (notice backlogNotice) send() error {
+	to := strings.TrimSpace(notice.cfg.Session.ParkAlertTo)
+	subject := "NUDGE BACKLOG: " + notice.key
+	body := fmt.Sprintf("A nudge for %s has waited at least one hour. Check gc nudge status %s --json and the session's activity. The queue included %s. Preserve any unsent input. Do not press Enter on a draft.", notice.key, notice.key, notice.receipt.ItemID)
+	filing := fmt.Sprintf("nudge-backlog/%s/%s/%s", notice.key, notice.receipt.SessionID, notice.receipt.ItemID)
+	if err := sendNudgeQueueMail(notice.cityPath, notice.cfg, to, subject, body, filing); err != nil {
+		return fmt.Errorf("sending nudge backlog notice for %q: %w", notice.key, err)
+	}
+	return nudgequeue.WithState(notice.cityPath, func(state *nudgeQueueState) error {
+		if current := state.BacklogNotices[notice.key]; current == notice.receipt {
+			current.Sent = true
+			state.BacklogNotices[notice.key] = current
+		}
+		return nil
+	})
+}
+
 type draftHoldNotice struct {
 	key  string
 	hold nudgequeue.DraftHold
@@ -450,21 +519,28 @@ func draftHoldNoticeBody(key string, unseen bool, unseenPasteAge time.Duration) 
 func (notice draftHoldNotice) deliver(cityPath string, now time.Time) error {
 	ctx, cancel := context.WithTimeout(context.Background(), nudgeDeadLetterMailBudget)
 	defer cancel()
+	return deliverNudgeNotice(ctx, "draft hold", notice.key, func() error { return notice.send(cityPath, now) })
+}
+
+func deliverNudgeNotice(ctx context.Context, kind, key string, send func() error) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("waiting for %s mail slot for %q: %w", kind, key, err)
+	}
 	select {
 	case nudgeDeadLetterMailSlots <- struct{}{}:
 	case <-ctx.Done():
-		return fmt.Errorf("waiting for draft hold mail slot: %w", ctx.Err())
+		return fmt.Errorf("waiting for %s mail slot: %w", kind, ctx.Err())
 	}
 	result := make(chan error, 1)
 	go func() {
 		defer func() { <-nudgeDeadLetterMailSlots }()
-		result <- notice.send(cityPath, now)
+		result <- send()
 	}()
 	select {
 	case err := <-result:
 		return err
 	case <-ctx.Done():
-		return fmt.Errorf("draft hold mail for %q still pending: %w", notice.key, ctx.Err())
+		return fmt.Errorf("%s mail for %q still pending: %w", kind, key, ctx.Err())
 	}
 }
 

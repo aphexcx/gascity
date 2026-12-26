@@ -1260,12 +1260,14 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		// flock every interval. See #5317. Re-checked fresh (not reusing the
 		// pre-observe hasDue above) because the delivery attempt just run can
 		// itself have consumed the only due item.
-		if due, _ := queue.status(clk.Now()); due {
+		// A draft refusal just moved the retry into backoff. It still
+		// needs the same backlog check as a skip before the first claim.
+		if due, _ := queue.status(clk.Now()); due || isNudgeDraftHold(pollErr) {
 			skipReason := "not-delivered"
 			if pollErr != nil {
 				skipReason = "not-delivered-error"
 			}
-			if recErr := recordNudgeDispatchSkips(target.cityPath, map[string]int64{skipReason: 1}); recErr != nil {
+			if recErr := recordNudgeDispatchSkips(target.cityPath, map[string]int64{skipReason: 1}, target); recErr != nil {
 				fmt.Fprintf(stderr, "gc nudge poll: recording dispatch skip counter: %v\n", recErr) //nolint:errcheck
 			}
 		}
@@ -4051,19 +4053,37 @@ func noMaintenanceDeadline() time.Time {
 // the per-session loop finishes, so it never nests inside the loop's own
 // withNudgeQueueState-backed calls (claimDueQueuedNudgesForTarget et al) —
 // the queue lock is a per-process flock and is not reentrant.
-func recordNudgeDispatchSkips(cityPath string, counts map[string]int64) error {
+func recordNudgeDispatchSkips(cityPath string, counts map[string]int64, undelivered ...nudgeTarget) error {
 	if len(counts) == 0 {
 		return nil
 	}
-	return withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
+	now := nudgePollNow()
+	var notices []backlogNotice
+	err := withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
+		notices = notices[:0]
 		if state.DispatchSkips == nil {
 			state.DispatchSkips = make(map[string]int64, len(counts))
 		}
 		for reason, n := range counts {
 			state.DispatchSkips[reason] += n
 		}
+		for _, target := range undelivered {
+			if notice := reserveBacklogNotice(state, target, now); notice != nil {
+				notices = append(notices, *notice)
+			}
+		}
 		return nil
 	})
+	if err != nil || len(notices) == 0 {
+		return err
+	}
+	// Bound mail latency for the entire tick, regardless of session count.
+	ctx, cancel := context.WithTimeout(context.Background(), nudgeDeadLetterMailBudget)
+	defer cancel()
+	for _, notice := range notices {
+		err = errors.Join(err, deliverNudgeNotice(ctx, "backlog", notice.key, notice.send))
+	}
+	return err
 }
 
 // nudgeMaintenanceSweepBudget bounds how long a single
