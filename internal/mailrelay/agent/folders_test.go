@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -23,16 +26,17 @@ import (
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
 )
 
-// setAsideUnsaved puts a sealed copy of m under alpha's set-aside folder, as
-// an agent leaves a mail whose files it could not save.
-func setAsideUnsaved(t *testing.T, hub, alpha *cityFixture, number int64, m envelope.Mail) {
+// setAsideUnsaved puts a sealed copy of m, the relay's first mail, under
+// alpha's set-aside folder, as an agent leaves a mail whose files it could not
+// save.
+func setAsideUnsaved(t *testing.T, hub, alpha *cityFixture, m envelope.Mail) {
 	t.Helper()
 	dir := filepath.Join(alpha.settings.StateDir, "set-aside")
 	if err := os.MkdirAll(dir, privateDirMode); err != nil {
 		t.Fatal(err)
 	}
 	held := heldMail{Owner: placeOwner{City: alpha.settings.City, Relay: alpha.settings.RelayURL}, Accepted: time.Now()}
-	held.Delivery.Number = number
+	held.Delivery.Number = 1
 	held.Delivery.Envelope = seal(t, hub, alpha, m.ID, time.Now(), m)
 	if err := writeJSON(filepath.Join(dir, m.ID+".json"), held); err != nil {
 		t.Fatal(err)
@@ -93,7 +97,7 @@ func startLate(t *testing.T, late envelope.Mail, file func(body string, r *http.
 	hub, alpha := pair(t)
 	// One held read spans the hours until the set-aside retries.
 	alpha.settings.Wait, alpha.settings.RequestLimit = 6*time.Hour, 7*time.Hour
-	setAsideUnsaved(t, hub, alpha, 1, late)
+	setAsideUnsaved(t, hub, alpha, late)
 	// A plain file where the files folder belongs fails the try at the start,
 	// so the next one comes an hour later.
 	blocker := putFile(t, alpha.settings.StateDir, filesDir, []byte("not a folder"))
@@ -343,7 +347,7 @@ func TestAMailAnOlderAgentFiledAsTextIsFound(t *testing.T) {
 			rel.add(1, seal(t, hub, alpha, "M1", time.Now(), m))
 		}, "told ", problemWith(http.StatusBadRequest, "invalid-request", "ambiguous session identifier")},
 		{"set aside", func(t *testing.T, hub, alpha *cityFixture, _ *scriptedRelay) {
-			setAsideUnsaved(t, hub, alpha, 1, m)
+			setAsideUnsaved(t, hub, alpha, m)
 		}, "filed-late ", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -698,7 +702,7 @@ func TestAMailWithFilesOutlivesAStopAfterItsFiling(t *testing.T) {
 func takeFiled(t *testing.T, hub, alpha *cityFixture, rel *scriptedRelay, m envelope.Mail, aside bool) {
 	t.Helper()
 	if aside {
-		setAsideUnsaved(t, hub, alpha, 1, m)
+		setAsideUnsaved(t, hub, alpha, m)
 		return
 	}
 	rel.add(1, seal(t, hub, alpha, m.ID, time.Now(), m))
@@ -768,7 +772,7 @@ func TestAMailRefusedWithoutItsTurnRemovesNothing(t *testing.T) {
 		hub, alpha := pair(t)
 		alpha.settings.Wait, alpha.settings.RequestLimit = 2*time.Hour, 3*time.Hour
 		city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
-		setAsideUnsaved(t, hub, alpha, 1, filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{attach("a.txt", []byte("file A"))})))
+		setAsideUnsaved(t, hub, alpha, filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{attach("a.txt", []byte("file A"))})))
 		var held heldMail
 		if _, err := readJSON(filepath.Join(alpha.settings.StateDir, "set-aside", "M1.json"), &held); err != nil {
 			t.Fatal(err)
@@ -791,7 +795,7 @@ func TestAMailRefusedWithoutItsTurnRemovesNothing(t *testing.T) {
 		deps := alpha.deps(rel.transport(), roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodPost {
 				close(posted)
-				time.Sleep(time.Second) // the loop ends its drop
+				<-time.After(time.Second) // the loop ends its drop
 			}
 			return city.transport().RoundTrip(r)
 		}))
@@ -817,6 +821,40 @@ func TestAMailRefusedWithoutItsTurnRemovesNothing(t *testing.T) {
 	})
 }
 
+// pipeListener hands a server the far ends of in-memory connections.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "pipe", Net: "unix"} }
+
+// dial opens a connection to the server, as an HTTP transport asks for one.
+func (l *pipeListener) dial(context.Context, string, string) (net.Conn, error) {
+	near, far := net.Pipe()
+	select {
+	case l.conns <- far:
+		return near, nil
+	case <-l.closed:
+		return nil, refused()
+	}
+}
+
 // A filing whose connection breaks is not sent again behind the agent's back:
 // the city may have filed the mail, and only the agent knows that it then must
 // not take a refusal of the second request for the mail's end. The mail stays
@@ -825,7 +863,8 @@ func TestAFilingIsSentOncePerTry(t *testing.T) {
 	hub, alpha := pair(t)
 	city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
 	var filings atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	listener := &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+	server := &http.Server{ErrorLog: log.New(io.Discard, "", 0), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			city.handler.ServeHTTP(w, r)
 			return
@@ -841,12 +880,22 @@ func TestAFilingIsSentOncePerTry(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = fmt.Fprintf(w, `{"code":"invalid-request","status":400,"title":"problem","detail":%q}`, detailRecipientNotFound)
 		}
-	}))
-	defer server.Close()
-	alpha.settings.APIURL = server.URL
+	})}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	transport := &http.Transport{DialContext: listener.dial}
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		if err := server.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("the server ended with %v", err)
+		}
+	})
 	rel.add(1, seal(t, hub, alpha, "M0", time.Now(), letter("reader")))
 	rel.add(2, seal(t, hub, alpha, "M1", time.Now(), filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{attach("a.txt", []byte("file A"))}))))
-	run := start(t, alpha.settings, alpha.deps(rel.transport(), server.Client().Transport))
+	run := start(t, alpha.settings, alpha.deps(rel.transport(), transport))
 	rel.recorder.await(t, "the place to pass both mails", func() bool { return slices.Contains(rel.recorder.reads(), 2) })
 	run.stop(t)
 	if failed := alpha.log.lines("file-failed number=2 "); len(failed) != 1 || len(city.messages()) != 2 {
