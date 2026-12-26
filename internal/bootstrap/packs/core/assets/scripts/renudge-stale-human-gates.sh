@@ -26,7 +26,9 @@
 # un-archived, gc holds the next one back and this order asks only for the
 # addressee's turn again, so the interval paces the nudge and mail does not
 # pile up. An addressee who archives the mail of a gate still open gets a new
-# one at the next interval.
+# one at the next interval. So does one who read it and gets no turn, as the
+# human mailbox never does: the read mail is archived and an unread one takes
+# its place.
 #
 # Addressee resolution (first non-empty wins), identical to the creation notify
 # so a gate is always re-nudged at the same address it was first notified:
@@ -168,6 +170,39 @@ write_state() {
     mv -f "$__write_state_tmp" "$STATE_FILE"
 }
 
+# send_reminder mails ADDRESSEE about gate_id and sets send_rc. When gc held the
+# mail back because the gate's earlier one still stands, it also sets
+# standing_mail to that mail's id and standing_in to the mailbox it stands in;
+# gc then asked for no turn.
+send_reminder() {
+    local verb mail_id mailbox
+    standing_mail=""
+    standing_in=""
+    send_rc=0
+    if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify --dedup "$(gate_reminder_key "$gate_id")" >"$SENT_FILE" 2>/dev/null; then :; else send_rc=$?; fi
+    # "Suppressed duplicate of <mail> to <mailbox> (...)"
+    read -r verb _ _ mail_id _ mailbox _ <"$SENT_FILE" || true
+    if [ "$send_rc" -eq 0 ] && [ "$verb" = "Suppressed" ]; then
+        standing_mail="$mail_id"
+        standing_in="$mailbox"
+    fi
+}
+
+# renew_read_mail sees to it that the gate's standing mail is unread. One that
+# was read is archived and sent anew, which sets send_rc. When gc cannot say, or
+# a mail still stands after that, send_rc is 1 and the next sweep tries again.
+renew_read_mail() {
+    local unread
+    unread="$(gc mail archive --all-recipients --dedup "$(gate_reminder_key "$gate_id")" --dry-run --json 2>/dev/null)" || unread=""
+    case "$unread" in
+        *"\"$standing_mail\""*) return 0 ;;
+        *'"count":'*) ;;
+        *) send_rc=1; return 0 ;;
+    esac
+    gc mail archive "$standing_mail" >/dev/null 2>&1 && send_reminder
+    [ -z "$standing_mail" ] || send_rc=1
+}
+
 RENUDGED=0
 FAILED=0
 while IFS= read -r scope; do
@@ -254,15 +289,15 @@ Resolve with: gc bd gate resolve $gate_id"
         # would put a second copy in the inbox, so it is recorded like any
         # delivered one, and the lost turn is declared: the controller drops the
         # output of an order that exits 0.
-        send_rc=0
-        if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify --dedup "$(gate_reminder_key "$gate_id")" >"$SENT_FILE" 2>/dev/null; then :; else send_rc=$?; fi
-        # "Suppressed duplicate of <mail> to <mailbox> (...)": the gate's mail
-        # still stands and gc asked for no turn, so ask for it here. The human
-        # mailbox has no session to give one.
-        read -r verb _ _ mail_id _ mailbox _ <"$SENT_FILE" || true
-        if [ "$send_rc" -eq 0 ] && [ "$verb" = "Suppressed" ] && [ "$mailbox" != "human" ]; then
-            gc session nudge "$mailbox" "Human gate $gate_id is still open after ${age_h}h${age_m}m and awaits you: gc mail read $mail_id" \
-                --dedupe-key "$(gate_reminder_key "$gate_id")" >/dev/null 2>&1 || send_rc=4
+        send_reminder
+        # The gate's mail still stands: ask for the turn here. The human mailbox
+        # has no session to give one. Without a turn only an unread mail reminds
+        # the addressee.
+        if [ "$standing_in" = "human" ]; then
+            renew_read_mail
+        elif [ -n "$standing_in" ]; then
+            gc session nudge "$standing_in" "Human gate $gate_id is still open after ${age_h}h${age_m}m and awaits you: gc mail read $standing_mail" \
+                --dedupe-key "$(gate_reminder_key "$gate_id")" >/dev/null 2>&1 || { send_rc=4; renew_read_mail; }
         fi
         if [ "$send_rc" -eq 0 ] || [ "$send_rc" -eq 4 ]; then
             STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW_ISO" '.[$k] = $now')"

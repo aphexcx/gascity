@@ -16,6 +16,7 @@ env GC_SESSION=fake
 
 exec gc init $WORK/town
 cd $WORK/town
+exec sh $WORK/keep-read-mail.sh
 chmod 755 $WORK/bin/gc
 env PATH=$WORK/bin${:}$PATH
 env GATES=$WORK/gates.json
@@ -29,6 +30,18 @@ exec gc order run renudge-stale-human-gates
 exec gc order run renudge-stale-human-gates
 exec sh $WORK/open-mail.sh
 cmp stdout $WORK/want-two-gates
+
+# A reminder that was read and not archived reminds nobody, and with
+# retention_ttl = "0" nothing else takes it away. The next pass puts an unread
+# one in its place, and the gate still has one live mail.
+exec sh $WORK/read-all.sh
+exec sh $WORK/open-mail.sh
+! stdout .
+exec gc order run renudge-stale-human-gates
+exec sh $WORK/open-mail.sh
+cmp stdout $WORK/want-two-gates
+exec sh $WORK/live-mail.sh gate:hq-1
+stdout '^1$'
 
 # The gate hq-1 closes: the next pass retires its reminder and sends none.
 cp $WORK/gates-one-closed.json $WORK/gates.json
@@ -98,6 +111,11 @@ exec bash "$(dirname "$order")/../assets/scripts/escalate.sh" --subject 'Reaper 
 -- open-mail.sh --
 # Every unread mail of human, one a line, in a fixed order.
 gc mail inbox human --json | jq -r --arg show "$1" '.messages[]? | "\(.from) -> \(.to): \(.subject)" + (if $show == "body" then ": \(.body)" else "" end)' | sort
+-- keep-read-mail.sh --
+printf '\n[mail]\nretention_ttl = "0"\n' >>city.toml
+-- live-mail.sh --
+# How many open mails, read or not, stand under the key $1.
+gc mail archive --all-recipients --dedup "$1" --include-read --dry-run --json | jq .count
 -- read-all.sh --
 for id in $(gc mail inbox human --json | jq -r '.messages[].id'); do
     gc mail read "$id" >/dev/null || exit 1

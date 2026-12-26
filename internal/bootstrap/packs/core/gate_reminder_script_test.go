@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +12,9 @@ import (
 
 // gateReminderRun is one state directory shared by the runs of one test of the
 // stale-gate order. Its fake gc answers from the environment: GATE_STATUS is
-// what gc says of the only gate, hq-1.
+// what gc says of the only gate, hq-1. MAIL_STANDS leaves the gate's earlier
+// mail, hq-mail-1, in the mailbox until it is archived, and MAIL_READ marks it as
+// read.
 type gateReminderRun struct {
 	t      *testing.T
 	state  string
@@ -33,13 +36,18 @@ case "$*" in
 "bd gate list "*) printf '[]' ;;
 "bd show hq-1 --rig app "*) [ -z "$SHOW_FAILS" ] || exit 1; printf '[%s]' "$gate" ;;
 "mail send "*)
-    if [ -n "$MAIL_STANDS" ]; then
+    if [ -n "$MAIL_STANDS" ] && [ ! -e "$0.archived" ]; then
         echo "Suppressed duplicate of hq-mail-1 to $GATE_ASSIGNEE (dedup key \"gate:hq-1\")"
     else
         echo "Sent message hq-mail-1 to $GATE_ASSIGNEE"
     fi ;;
 "session nudge "*) exit "${NUDGE_EXIT:-0}" ;;
-"mail archive "*) [ -z "$ARCHIVE_SAYS" ] || { echo "$ARCHIVE_SAYS" >&2; exit 1; } ;;
+"mail archive "*)
+    [ -z "$ARCHIVE_SAYS" ] || { echo "$ARCHIVE_SAYS" >&2; exit 1; }
+    case "$*" in
+    *" --dry-run "*) if [ -n "$MAIL_READ" ]; then echo '{"count":0,"ids":[]}'; else echo '{"count":1,"ids":["hq-mail-1"]}'; fi ;;
+    "mail archive hq-mail-1") : >"$0.archived" ;;
+    esac ;;
 esac
 exit 0
 `)
@@ -68,7 +76,7 @@ func (r *gateReminderRun) pass(wantErr bool, env ...string) (calls []string, out
 	// A mail's body has several lines, so a call ends where the next begins.
 	for call := range strings.SplitSeq("\n"+string(logged), "\ngc ") {
 		for _, verb := range []string{"mail send ", "session nudge ", "mail archive "} {
-			if strings.HasPrefix(call, verb) {
+			if strings.HasPrefix(call, verb) && !strings.Contains(call, " --dry-run ") {
 				calls = append(calls, "gc "+strings.TrimSpace(call))
 			}
 		}
@@ -119,6 +127,39 @@ func TestRenudgeStaleHumanGatesAsksForTheTurnWhileTheMailStands(t *testing.T) {
 
 	calls, _, _ = r.pass(false, "MAIL_STANDS=1", "GATE_ASSIGNEE=human")
 	r.wantCalls(calls, "gc mail send human ")
+}
+
+// TestRenudgeStaleHumanGatesReplacesAReadMail pins what a due run does when the
+// gate's mail stands but was read: with no turn to ask for, a read mail reminds
+// nobody, so an unread one takes its place. A run that leaves neither an unread
+// mail nor a turn behind has failed, and the next pass tries again.
+func TestRenudgeStaleHumanGatesReplacesAReadMail(t *testing.T) {
+	const send, nudge, archive = "gc mail send ", "gc session nudge manager ", "gc mail archive hq-mail-1"
+	later := "GC_STALE_GATE_RENUDGE_INTERVAL=1h"
+	for _, tc := range []struct {
+		name  string
+		env   []string
+		fails bool
+		want  []string
+	}{
+		{"human read it", []string{"GATE_ASSIGNEE=human", "MAIL_READ=1"}, false, []string{send, archive, send}},
+		{"human has not", []string{"GATE_ASSIGNEE=human"}, false, []string{send}},
+		{"gc cannot say", []string{"GATE_ASSIGNEE=human", "ARCHIVE_SAYS=store is down"}, true, []string{send}},
+		{"a session read it and gets its turn", []string{"MAIL_READ=1"}, false, []string{send, nudge}},
+		{"a session read it and gets no turn", []string{"MAIL_READ=1", "NUDGE_EXIT=1"}, false, []string{send, nudge, archive, send}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newGateReminderRun(t)
+			env := append([]string{"MAIL_STANDS=1"}, tc.env...)
+			calls, _, _ := r.pass(tc.fails, env...)
+			r.wantCalls(calls, tc.want...)
+
+			calls, _, _ = r.pass(tc.fails, append(env, later)...)
+			if tried := len(calls) > 0; tried != tc.fails {
+				t.Fatalf("gc calls within the interval = %q, want another try: %t", calls, tc.fails)
+			}
+		})
+	}
 }
 
 // TestRenudgeStaleHumanGatesRetiresOnlyAClosedGate pins when the mail about a
@@ -195,8 +236,9 @@ func TestRenudgeStaleHumanGatesRetiresAGateThatIsGone(t *testing.T) {
 }
 
 // mailboxGC is a fake gc that keeps the live mail of every mailbox in the file
-// $MAILBOX, one "<to> <key> <subject>" a line, and holds a second mail under a
-// key back as gc mail send --dedup does. GATES is "<id>:<status>" for each gate.
+// $MAILBOX, one "<id> <unread or read> <to> <key> <subject>" a line, and holds a
+// second mail under a key back as gc mail send --dedup does, whether or not the
+// first was read. GATES is "<id>:<status>" for each gate.
 const mailboxGC = `gate() { printf '{"id":"%s","issue_type":"gate","await_type":"human","status":"%s","created_at":"2020-01-01T00:00:00Z"}' "${1%:*}" "${1#*:}"; }
 key= prev=
 for arg in "$@"; do
@@ -215,14 +257,19 @@ case "$*" in
     printf ']' ;;
 "bd show "*) for g in $GATES; do [ "${g%:*}" != "$3" ] || printf '[%s]' "$(gate "$g")"; done ;;
 "mail send "*)
-    if [ -n "$key" ] && grep -q "^$3 $key " "$MAILBOX"; then
-        echo "Suppressed duplicate of hq-mail to $3 (dedup key \"$key\")"
+    standing=$(awk -v to="$3" -v key="$key" '$3 == to && $4 == key { print $1; exit }' "$MAILBOX")
+    if [ -n "$key" ] && [ -n "$standing" ]; then
+        echo "Suppressed duplicate of $standing to $3 (dedup key \"$key\")"
     else
-        echo "$3 ${key:--} $5" >>"$MAILBOX"
-        echo "Sent message hq-mail to $3"
+        echo sent >>"$MAILBOX.sent"
+        id=hq-mail-$(($(wc -l <"$MAILBOX.sent")))
+        echo "$id unread $3 ${key:--} $5" >>"$MAILBOX"
+        echo "Sent message $id to $3"
     fi ;;
-"mail archive --all-recipients --dedup "*)
-    grep -v "^[^ ]* $key " "$MAILBOX" >"$MAILBOX.left"
+"mail archive --all-recipients --dedup "*" --dry-run "*)
+    awk -v key="$key" '$2 == "unread" && $4 == key { print $1 }' "$MAILBOX" | jq -Rsc 'split("\n") | map(select(. != "")) | {count: length, ids: .}' ;;
+"mail archive "*)
+    awk -v key="$key" -v id="$3" 'key != "" ? $4 != key : $1 != id' "$MAILBOX" >"$MAILBOX.left"
     mv -f "$MAILBOX.left" "$MAILBOX" ;;
 esac
 exit 0
@@ -240,6 +287,8 @@ func TestHumanGateHasOneLiveMail(t *testing.T) {
 		create  = "notify-on-human-gate-creation.sh"
 		still   = "Reminder — human gate still open: "
 		created = "Human gate awaiting you: "
+		// read stands for the addressee, who reads every mail and archives none.
+		read = "read"
 	)
 	type step struct {
 		gates  string
@@ -266,6 +315,15 @@ func TestHumanGateHasOneLiveMail(t *testing.T) {
 			{"hq-1:open", []string{create, remind, remind}, []string{"human gate:hq-1 " + created + "hq-1"}},
 			{"hq-1:closed", []string{remind}, nil},
 		}},
+		{"a read reminder gives way to an unread one", []step{
+			{"hq-1:open", []string{remind, read}, []string{"human gate:hq-1 " + still + "hq-1 (read)"}},
+			{"hq-1:open", []string{remind}, []string{"human gate:hq-1 " + still + "hq-1"}},
+			{"hq-1:open", []string{remind, read, remind}, []string{"human gate:hq-1 " + still + "hq-1"}},
+			{"hq-1:closed", []string{remind}, nil},
+		}},
+		{"a read creation notice gives way to a reminder", []step{
+			{"hq-1:open", []string{create, read, remind}, []string{"human gate:hq-1 " + still + "hq-1"}},
+		}},
 		{"a gate closed before its first reminder", []step{
 			{"hq-1:open", []string{create}, []string{"human gate:hq-1 " + created + "hq-1"}},
 			{"hq-1:closed", []string{remind}, nil},
@@ -280,6 +338,16 @@ func TestHumanGateHasOneLiveMail(t *testing.T) {
 			}
 			for i, s := range tc.steps {
 				for _, order := range s.orders {
+					if order == read {
+						live, err := os.ReadFile(mailbox)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(mailbox, []byte(strings.ReplaceAll(string(live), " unread ", " read ")), 0o644); err != nil {
+							t.Fatal(err)
+						}
+						continue
+					}
 					if out, err := runPackScript(t, "assets/scripts/"+order, binDir, escalationEnvKeys, []string{
 						"GC_CITY=" + state, "GC_PACK_STATE_DIR=" + state, "GC_STALE_GATE_RENUDGE_INTERVAL=0s",
 						"GATES=" + s.gates, "MAILBOX=" + mailbox,
@@ -291,7 +359,17 @@ func TestHumanGateHasOneLiveMail(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := strings.Split(strings.TrimSuffix(string(live), "\n"), "\n"); strings.Join(got, "\n") != strings.Join(s.want, "\n") {
+				var got []string
+				for line := range strings.Lines(string(live)) {
+					// "<id> <unread or read> <to> <key> <subject>"
+					_, line, _ = strings.Cut(strings.TrimSpace(line), " ")
+					state, line, _ := strings.Cut(line, " ")
+					if state == "read" {
+						line += " (read)"
+					}
+					got = append(got, line)
+				}
+				if !slices.Equal(got, s.want) {
 					t.Fatalf("live mail after step %d = %q, want %q", i+1, got, s.want)
 				}
 			}
