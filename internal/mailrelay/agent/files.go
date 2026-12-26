@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -247,11 +246,12 @@ func filesOverBound(text, id string, files []attachment, total int64) error {
 	fits := func(room int) bool {
 		return fixed+n*len(strconv.Itoa(room))+mostEncodedLen(room, n) <= maxStoreBody
 	}
-	if !fits(0) {
+	if fixed+n*len("0") > maxStoreBody {
 		return fmt.Errorf("%w: its files come to %d bytes and, with this body and %s, a relay mail has no room for files (files travel in base64 inside the %d-byte body limit)",
 			errUnfitMail, total, fileCount(n), maxStoreBody)
 	}
-	// fits only turns false as the room grows: the largest room it holds for.
+	// fits only turns false as the room grows: the largest room it holds for,
+	// or 0 when only empty files fit.
 	fit, hi := 0, maxStoreBody
 	for fit < hi {
 		mid := (fit + hi + 1) / 2
@@ -453,6 +453,7 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 	switch {
 	case err == nil:
 		if info.IsDir() {
+			settleNames(mailDir, names)
 			same, err := sameFiles(mailDir, names, files)
 			if err != nil {
 				return nil, false, nil, err
@@ -573,13 +574,26 @@ func writeReceived(sub, name string, data []byte) (saved string, err error) {
 	return name, nil
 }
 
+// settleNames gives each file in names the name it was saved under in mailDir:
+// unnamedFile, as for a name the volume refused, when its numbered folder holds
+// that and not the name it has in names.
+func settleNames(mailDir string, names []string) {
+	for i, name := range names {
+		sub := filepath.Join(mailDir, strconv.Itoa(i+1))
+		if _, err := os.Lstat(filepath.Join(sub, name)); err == nil {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(sub, unnamedFile)); err == nil {
+			names[i] = unnamedFile
+		}
+	}
+}
+
 // sameFiles reports whether mailDir holds exactly the files and nothing
 // else: the numbered folders 1 to n, each holding only its file under its
-// saved name in names, a regular file with the same bytes. A file saved as
-// unnamedFile, as one is whose name the volume refused, is the same file, and
-// names then takes that name. An error means mailDir could not be read, which
-// says nothing of its content: the mail is tried again, and only content that
-// really differs refuses its files.
+// saved name in names, a regular file with the same size and sha256. An error
+// means mailDir could not be read, which says nothing of its content: the mail
+// is tried again, and only content that really differs refuses its files.
 func sameFiles(mailDir string, names []string, files []attachment) (bool, error) {
 	entries, err := os.ReadDir(mailDir)
 	if err != nil {
@@ -603,9 +617,6 @@ func sameFiles(mailDir string, names []string, files []attachment) (bool, error)
 		if len(inner) != 1 || !inner[0].Type().IsRegular() {
 			return false, nil
 		}
-		if inner[0].Name() == unnamedFile {
-			names[n-1] = unnamedFile
-		}
 		if inner[0].Name() != names[n-1] {
 			return false, nil
 		}
@@ -614,14 +625,14 @@ func sameFiles(mailDir string, names []string, files []attachment) (bool, error)
 		if err != nil {
 			return false, localError("reading a saved file", err)
 		}
-		if !info.Mode().IsRegular() || info.Size() != int64(len(files[n-1].data)) {
+		if !info.Mode().IsRegular() || info.Size() != int64(files[n-1].size) {
 			return false, nil
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return false, localError("reading a saved file", err)
 		}
-		if !bytes.Equal(data, files[n-1].data) {
+		if sha256.Sum256(data) != files[n-1].sum {
 			return false, nil
 		}
 	}
@@ -779,14 +790,17 @@ func (r *receiver) unpack(dl relay.Delivery, label envelope.Label, m envelope.Ma
 	paths, fresh, refusal, err := saveFiles(root, label.From, label.ID, files)
 	r.filesMu.Unlock()
 	if fresh {
-		r.folders.wrote(key, savedFolder{path: filepath.Join(root, label.From, mailFolder(label.ID)), mail: digest})
+		folder := savedFolder{path: filepath.Join(root, label.From, mailFolder(label.ID)), mail: digest}
 		for i, f := range files {
+			folder.names = append(folder.names, filepath.Base(paths[i]))
+			folder.files = append(folder.files, attachment{name: f.name, size: f.size, sum: f.sum})
 			line := fmt.Sprintf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", dl.Number, label.ID, label.From, filepath.Base(paths[i]), len(f.data), f.sum)
 			if sent := sentName(paths[i], f); sent != "" {
 				line += fmt.Sprintf(" sent=%q", sent)
 			}
 			r.log.printf("%s", line)
 		}
+		r.folders.wrote(key, folder)
 	}
 	if err != nil {
 		return unpacked{}, err

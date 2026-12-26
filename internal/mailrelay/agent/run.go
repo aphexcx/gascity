@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -460,24 +461,32 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		return r.drop(dl, envelope.Label{}, "malformed", "")
 	}
 	label := env.Label
-	key := filingKey(label.From, label.ID)
-	release, err := r.folders.take(ctx, key)
-	if err != nil {
-		return false, nil // stopped: the mail stays at the relay
-	}
-	defer release()
 	now := r.d.Now()
 	accepted := now
 	if h := r.in.hold; h.matches(dl) {
 		accepted = h.Since
 	}
 	m, reason := r.open(env, accepted)
+	detail := ""
+	if reason == "" {
+		if rule, bad := unfitText(m); bad {
+			reason, detail = "malformed", "rule="+rule.name
+		}
+	}
+	key := filingKey(label.From, label.ID)
+	// A mail refused here waits for no other try, unless it has files saved.
+	if reason != "" && !r.folders.wroteFor(key, sha256.Sum256(dl.Envelope)) {
+		return r.drop(dl, label, reason, detail)
+	}
+	release, err := r.folders.take(ctx, key)
+	if err != nil {
+		return false, nil // stopped: the mail stays at the relay
+	}
+	defer release()
 	if reason != "" {
-		return r.drop(dl, label, reason, "")
+		return r.drop(dl, label, reason, detail)
 	}
-	if rule, bad := unfitText(m); bad {
-		return r.drop(dl, label, "malformed", "rule="+rule.name)
-	}
+	now = r.d.Now()
 	if r.in.hasSeen(key, now) {
 		r.log.printf("skip number=%d id=%q from=%s reason=seen", dl.Number, label.ID, label.From)
 		// Filed by this run, which then failed to save the seen list: the tell
@@ -601,9 +610,10 @@ func (r *receiver) oweTell(key string, number int64, label envelope.Label, m env
 // fileUnpacked files an unpacked mail and returns it in the form the city
 // holds. When the city holds another body under the mail's key, the agent asks
 // for each form an earlier try may have filed, under the same key: the city
-// answers for the mail it holds and files nothing. A mismatch stands only when
-// none of them is that mail. An answer that does not say leaves the mail for a
-// later try.
+// answers for the mail it holds and files nothing, unless the filing it holds
+// the key for was still open and then failed. A mismatch stands only when none
+// of the forms is that mail. Any other answer is the mail's own, as the first
+// request's would be: the city looks up the recipient before the key.
 func (r *receiver) fileUnpacked(ctx context.Context, dl relay.Delivery, label envelope.Label, u unpacked) (envelope.Mail, filingResult) {
 	key := filingKey(label.From, label.ID)
 	file := func(form mailForm) (envelope.Mail, filingResult) {
@@ -619,19 +629,24 @@ func (r *receiver) fileUnpacked(ctx context.Context, dl relay.Delivery, label en
 	if res.kind == filingMismatch {
 		for _, form := range u.earlier {
 			found, again := file(form)
-			if again.kind == filingRetry {
-				return m, again
-			}
-			if again.kind == filingFiled {
+			switch again.kind {
+			case filingFiled:
 				if !form.names {
 					r.discardFiles(dl, label)
 				}
 				return found, again
+			case filingMismatch, filingTooLarge:
+				// The city holds no mail in this form.
+			default:
+				return m, again
 			}
 		}
 	}
 	if u.refusal != nil {
-		r.reportRefusal(dl, label, u.refusal)
+		switch res.kind {
+		case filingFiled, filingMismatch, filingRefused:
+			r.reportRefusal(dl, label, u.refusal)
+		}
 	}
 	return m, res
 }

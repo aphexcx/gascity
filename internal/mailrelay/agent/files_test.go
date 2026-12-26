@@ -1838,6 +1838,24 @@ func TestABodyWithNoRoomForFilesIsToldSo(t *testing.T) {
 	if room := roomNamed(t, refusedSend(t, hub, textOf(most), one), 1); room != 0 {
 		t.Errorf("one byte with the longest body: room for %d bytes, want 0", room)
 	}
+
+	// The same for many files: empty ones go with the longest body.
+	dir := t.TempDir()
+	var eight []attachment
+	var paths []string
+	for i := range 8 {
+		name := fmt.Sprintf("f%d", i)
+		eight = append(eight, attachment{name: name})
+		paths = append(paths, sizedFile(t, filepath.Join(dir, name), 0))
+	}
+	most = maxStoreBody - (len(carryFiles("", strings.Repeat("I", 26), eight)) + len(eight)*fileRewriteRoom)
+	if _, err := withFiles(textOf(most), strings.Repeat("I", 26), paths); err != nil {
+		t.Fatalf("the longest body eight empty files go with: %v", err)
+	}
+	sizedFile(t, paths[0], 1)
+	if room := roomNamed(t, refusedSend(t, hub, textOf(most), paths), 1); room != 0 {
+		t.Errorf("one byte in eight files with the longest body: room for %d bytes, want 0", room)
+	}
 }
 
 // The receiver holds a files block to the bound the sending agent keeps: a
