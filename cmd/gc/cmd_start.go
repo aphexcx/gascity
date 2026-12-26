@@ -808,6 +808,12 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	}
 
 	cityName := loadedCityName(cfg, cityPath)
+	if !dryRunMode {
+		if err := checkCityServers(cfg, cityName, cityPath); err != nil {
+			fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+	}
 
 	// Validate rigs (prefix collisions, missing fields).
 	if err := config.ValidateRigs(cfg.Rigs, config.EffectiveHQPrefix(cfg)); err != nil {
@@ -1006,6 +1012,13 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		return runController(cityPath, controllerLock, tomlPath, cfg, configRev, buildAgents, buildAgentsWithSessionBeads, sp,
 			newDrainOps(sp), poolSessions, poolDeathHandlers, watchTargets, recorder, eventProv, stdout, stderr)
 	}
+
+	serverClaim, err := claimCityServers(cityServers(sp))
+	if err != nil {
+		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	defer serverClaim.Close() //nolint:errcheck // releasing the claim cannot fail meaningfully
 
 	// One-shot reconciliation (default): no drain (kill is fine).
 	// Create a signal-aware context so Ctrl-C cancels in-flight starts.

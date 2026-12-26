@@ -388,7 +388,17 @@ func (realExecutor) executeCtx(ctx context.Context, args []string) (string, erro
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return commandOutput(args, stdout.String()), nil
+}
+
+// commandOutput is what a tmux command printed, trimmed. Rows that close with
+// ownerRowEnd keep their line ends: a loaded tmux can expand a whole row to
+// nothing, and trimming would drop the session the empty row stands for.
+func commandOutput(args []string, printed string) string {
+	if n := len(args); n > 1 && args[n-2] == "-F" && strings.HasSuffix(args[n-1], ownerRowEnd) {
+		return printed
+	}
+	return strings.TrimSpace(printed)
 }
 
 // tmuxClientEnv keeps session identity out of the client process environment.
@@ -404,7 +414,9 @@ func tmuxClientEnv(environ []string) []string {
 		switch key {
 		case "GC_SESSION_ID", "GC_SESSION_NAME", "GC_SESSION_KEY", "GC_INSTANCE_TOKEN",
 			"GC_AGENT", "GC_ALIAS", "GC_TEMPLATE", "GC_SESSION_ORIGIN",
-			"GC_RUNTIME_EPOCH", "GC_CONTINUATION_EPOCH":
+			"GC_RUNTIME_EPOCH", "GC_CONTINUATION_EPOCH",
+			// A session without a city of its own would show the server's.
+			cityPathEnv, ownerCityEnv:
 			continue
 		}
 		env = append(env, entry)
@@ -414,8 +426,11 @@ func tmuxClientEnv(environ []string) []string {
 
 // Tmux wraps tmux operations.
 type Tmux struct {
-	cfg                  Config
-	exec                 executor
+	cfg  Config
+	exec executor
+	// owner limits listings and liveness to one city's sessions. Nil acts for
+	// no city and sees every session on the server.
+	owner                *cityOwner
 	interactionDedup     *approvalDedup
 	interactionDedupOnce sync.Once
 	hiddenAttachMu       sync.Mutex
@@ -1615,6 +1630,20 @@ func (t *Tmux) SessionRoster() (map[string]runtime.SessionRosterEntry, error) {
 		return nil, err
 	}
 
+	listed := make(map[string]bool)
+	if t.owner != nil {
+		own, err := t.listOwnSessionNames()
+		if errors.Is(err, ErrNoServer) {
+			return map[string]runtime.SessionRosterEntry{}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range own {
+			listed[name] = true
+		}
+	}
+
 	attached := make(map[string]bool)
 	names := make([]string, 0)
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
@@ -1627,6 +1656,9 @@ func (t *Tmux) SessionRoster() (map[string]runtime.SessionRosterEntry, error) {
 			continue
 		}
 		name := parts[0]
+		if t.owner != nil && !listed[name] {
+			continue
+		}
 		attached[name] = parts[1] == "1"
 		names = append(names, name)
 	}
@@ -4923,7 +4955,12 @@ var errEnvUnset = errors.New("environment variable not set")
 // GetEnvironment gets an environment variable from the session. A key the
 // session does not have is an error wrapping errEnvUnset.
 func (t *Tmux) GetEnvironment(session, key string) (string, error) {
-	out, err := t.run("show-environment", "-t", sessionTarget(session), key)
+	return t.environmentValue(context.Background(), session, key)
+}
+
+// environmentValue is [Tmux.GetEnvironment] under ctx.
+func (t *Tmux) environmentValue(ctx context.Context, session, key string) (string, error) {
+	out, err := t.runCtx(ctx, "show-environment", "-t", sessionTarget(session), key)
 	if err != nil {
 		if strings.Contains(err.Error(), "unknown variable") {
 			return "", fmt.Errorf("%w: %s", errEnvUnset, key)

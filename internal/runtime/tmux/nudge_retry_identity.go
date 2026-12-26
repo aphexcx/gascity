@@ -174,6 +174,9 @@ func (p *Provider) ReleaseNudgeReservation(name, id string, invalidate bool) (er
 	if id == "" {
 		return nil
 	}
+	if err := p.tm.owner.require(name); err != nil {
+		return err
+	}
 	target, err := p.tm.FindAgentPane(name)
 	if err != nil {
 		return fmt.Errorf("finding reservation pane for %q: %w", name, err)

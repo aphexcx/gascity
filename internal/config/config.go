@@ -1670,8 +1670,9 @@ type SessionConfig struct {
 	// Socket specifies the tmux socket name for per-city isolation.
 	// When set, all tmux commands use "tmux -L <socket>" to connect to
 	// a dedicated server. When empty, defaults to the city name
-	// (workspace.name) — giving every city its own tmux server
-	// automatically. Set explicitly to override.
+	// (workspace.name, else the city folder's name), so two cities of one
+	// name would share a server. A city refuses to start on a socket that
+	// another city is using; set this to give it one of its own.
 	Socket string `toml:"socket,omitempty"`
 	// RemoteMatch is a substring pattern for the hybrid provider to route
 	// sessions to the remote (K8s) backend. Sessions whose names contain

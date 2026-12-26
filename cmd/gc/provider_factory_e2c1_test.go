@@ -135,10 +135,11 @@ func runE2c1ProviderFailureHelper(t *testing.T, cityPath, markerPath string) {
 	providerBuilds := 0
 	buildSessionProviderByName = func(*config.City, string, config.SessionConfig, string, string) (runtime.Provider, error) {
 		providerBuilds++
-		// The fail-open start warm-up still uses the legacy doctor caller owned
-		// by E2c3. Let that distinct construction complete so this slice reaches
-		// and characterizes cmd_start.go's own provider boundary.
-		if providerBuilds == 1 {
+		// Before its own provider, a start builds one to ask whether another
+		// city uses the session server, and the fail-open warm-up builds one in
+		// the legacy doctor caller owned by E2c3. Let both complete so this
+		// slice reaches and characterizes cmd_start.go's own provider boundary.
+		if providerBuilds <= 2 {
 			return runtime.NewFake(), nil
 		}
 		return nil, errors.New("injected provider failure")
@@ -167,8 +168,8 @@ func runE2c1ProviderFailureHelper(t *testing.T, cityPath, markerPath string) {
 		Fatal:    "",
 	}) + "\n"
 	assertE2c1RunFailure(t, []string{"start", cityPath, "--foreground"}, "", startStderr)
-	if providerBuilds != 2 {
-		t.Fatalf("start provider builds = %d, want 2 (warm-up plus start)", providerBuilds)
+	if providerBuilds != 3 {
+		t.Fatalf("start provider builds = %d, want 3 (server check, warm-up and start)", providerBuilds)
 	}
 	if shutdownCalls != 0 {
 		t.Fatalf("start provider failure triggered %d stop cleanup calls, want 0", shutdownCalls)
@@ -176,8 +177,8 @@ func runE2c1ProviderFailureHelper(t *testing.T, cityPath, markerPath string) {
 	createE2c1StopOrderingBead(t, cityPath)
 
 	assertE2c1RunFailure(t, []string{"stop", cityPath}, "", "gc stop: "+e2c1ProviderConstructionFailure+"\n")
-	if providerBuilds != 3 {
-		t.Fatalf("stop provider builds = %d, want 3 cumulative", providerBuilds)
+	if providerBuilds != 4 {
+		t.Fatalf("stop provider builds = %d, want 4 cumulative", providerBuilds)
 	}
 	if shutdownCalls != 0 {
 		t.Fatalf("stop provider failure triggered %d bead shutdown calls, want 0", shutdownCalls)
@@ -186,23 +187,23 @@ func runE2c1ProviderFailureHelper(t *testing.T, cityPath, markerPath string) {
 
 	const genericJSONFailure = "{\"schema_version\":\"1\",\"ok\":false,\"error\":{\"code\":\"command_failed\",\"message\":\"command failed; see stderr for diagnostics\",\"exit_code\":1}}\n"
 	assertE2c1RunFailure(t, []string{"stop", cityPath, "--json"}, genericJSONFailure, "gc stop: "+e2c1ProviderConstructionFailure+"\n")
-	if providerBuilds != 4 || shutdownCalls != 0 {
-		t.Fatalf("JSON stop ordering: provider builds=%d shutdown calls=%d, want 4 and 0", providerBuilds, shutdownCalls)
+	if providerBuilds != 5 || shutdownCalls != 0 {
+		t.Fatalf("JSON stop ordering: provider builds=%d shutdown calls=%d, want 5 and 0", providerBuilds, shutdownCalls)
 	}
 
 	assertE2c1RunFailure(t, []string{"restart", cityPath}, "", "gc stop: "+e2c1ProviderConstructionFailure+"\n")
-	if providerBuilds != 5 || shutdownCalls != 0 {
-		t.Fatalf("restart stop-leg ordering: provider builds=%d shutdown calls=%d, want 5 and 0", providerBuilds, shutdownCalls)
+	if providerBuilds != 6 || shutdownCalls != 0 {
+		t.Fatalf("restart stop-leg ordering: provider builds=%d shutdown calls=%d, want 6 and 0", providerBuilds, shutdownCalls)
 	}
 
 	assertE2c1RunFailure(t, []string{"restart", cityPath, "--json"}, genericJSONFailure, "gc stop: "+e2c1ProviderConstructionFailure+"\n")
-	if providerBuilds != 6 || shutdownCalls != 0 {
-		t.Fatalf("JSON restart stop-leg ordering: provider builds=%d shutdown calls=%d, want 6 and 0", providerBuilds, shutdownCalls)
+	if providerBuilds != 7 || shutdownCalls != 0 {
+		t.Fatalf("JSON restart stop-leg ordering: provider builds=%d shutdown calls=%d, want 7 and 0", providerBuilds, shutdownCalls)
 	}
 
 	assertE2c1RunFailure(t, []string{"--city", cityPath, "rig", "restart", "frontend"}, "", "gc rig restart: "+e2c1ProviderConstructionFailure+"\n")
-	if providerBuilds != 7 || shutdownCalls != 0 {
-		t.Fatalf("rig restart ordering: provider builds=%d shutdown calls=%d, want 7 and 0", providerBuilds, shutdownCalls)
+	if providerBuilds != 8 || shutdownCalls != 0 {
+		t.Fatalf("rig restart ordering: provider builds=%d shutdown calls=%d, want 8 and 0", providerBuilds, shutdownCalls)
 	}
 }
 

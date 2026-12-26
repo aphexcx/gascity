@@ -262,7 +262,12 @@ type CityRuntime struct {
 	// city, or a controller-lock/socket/token failure) calls shutdown()
 	// without ever owning the city, and must not tear down the live city's
 	// shared server out from under it.
-	ownedCity         atomic.Bool
+	ownedCity atomic.Bool
+	// discarded is set by discard(): this runtime never ran its city, so its
+	// shutdown leaves the city's sessions alone.
+	discarded         atomic.Bool
+	serverClaimMu     sync.Mutex
+	serverClaim       io.Closer // the city's hold on its session servers; guarded by serverClaimMu
 	forceStopShutdown *atomic.Bool
 	logPrefix         string // "gc start" or "gc supervisor"
 	stdout, stderr    io.Writer
@@ -2457,8 +2462,24 @@ func (cr *CityRuntime) reloadConfigTraced(
 	})
 
 	if providerChanged {
+		// The next provider's server is claimed before a session is stopped, so
+		// a server another city is using costs this city nothing.
+		nextClaim, claimErr := claimCityServers(cityServers(nextSp))
+		if claimErr != nil {
+			err := fmt.Errorf("config reload: session provider: %w (keeping old config)", claimErr)
+			telemetry.RecordConfigReload(ctx, "", string(source), string(reloadOutcomeFailed), len(warnings), err)
+			if trace != nil {
+				trace.RecordConfigReload(oldRevision, result.Revision, TraceOutcomeFailed, source, nil, nil, false, warnings, err)
+			}
+			return reloadControlReply{
+				Outcome:  reloadOutcomeFailed,
+				Error:    err.Error(),
+				Warnings: warnings,
+			}
+		}
 		running, lErr := cr.sp.ListRunning("")
 		if lErr != nil {
+			lErr = errors.Join(lErr, nextClaim.Close())
 			err := fmt.Errorf("config reload: listing sessions failed during provider swap: %w", lErr)
 			if runtime.IsPartialListError(lErr) {
 				err = fmt.Errorf("config reload: listing sessions partially failed during provider swap: %w", lErr)
@@ -2489,6 +2510,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		})
 		fmt.Fprintf(cr.stdout, "Session provider swapped to %s.\n", displayProviderName(pendingProviderName)) //nolint:errcheck
 		*lastProviderName = pendingProviderName
+		cr.replaceServerClaim(nextClaim)
 	}
 
 	cr.poolSessions = computePoolSessions(nextCfg, cr.cityName, cr.cityPath, nextSp)
@@ -4471,6 +4493,9 @@ func (cr *CityRuntime) recordPreservedShutdownTrace() {
 // normal shutdown) — only the first call takes effect.
 func (cr *CityRuntime) shutdown() {
 	cr.shutdownOnce.Do(func() {
+		// Released last: until every stop below is done, no other city may
+		// start on this city's session servers.
+		defer cr.replaceServerClaim(nil)
 		// The retention lane deletes through the stores closed last, below.
 		// run() stops it before calling shutdown(). A shutdown() called from
 		// outside run(), as a forced stop does while run() is still busy,
@@ -4532,6 +4557,9 @@ func (cr *CityRuntime) shutdown() {
 		}
 		if preserveSessions {
 			fmt.Fprintf(cr.stdout, "Preserving agent sessions for supervisor re-adoption.\n") //nolint:errcheck // best-effort stdout
+			return
+		}
+		if cr.discarded.Load() {
 			return
 		}
 		// Drain order dispatchers with a small cap before stopping sessions.

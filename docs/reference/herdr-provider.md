@@ -119,7 +119,8 @@ path:
 
 1. **Try it per-process on a scratch city.** Select herdr with the environment
    variable on a throwaway city, so nothing is committed and your real city is
-   untouched:
+   untouched. Give that city a name and a `[session] socket` of its own first
+   (see [Run a Scratch City](/runbooks/scratch-city)):
 
    ```bash
    GC_SESSION=herdr gc start <scratch-city>

@@ -147,7 +147,11 @@ cmd_gc_integration_tests=(
   TestManualStopRealTmuxSessionVanishes
   TestNudgeDeadLetterReplayTmux
   TestPhase2WorkerCoreRealTransportProof
+  TestRestartAdoptsTheCitysOwnSessions
   TestRigAddIncludeResolvesScopedRegistryPackName
+  TestSecondCityOnTheSameSocketLeavesTheFirstAlone
+  TestSecondCityShutdownLeavesTheFirstCityAndItsServer
+  TestStartOnASocketInUseIsRefused
   TestStorageGateRefusesACityServedFromARealEmbeddedWorkspace
 )
 
