@@ -230,8 +230,10 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		// whose write check failed, not one that was slow, can be too slow to
 		// fail it twice in one recovery, so this probe then ends while the
 		// recovery can still decide. After any other answer it has all the time.
+		// So past the write limit only the recovery's own end can cut it off, and
+		// that decides nothing: a server that is alive is not stopped on one miss.
 		lastCtx := ctx
-		writeCheckFailed := probeErr != nil && health.QueryReady
+		writeCheckFailed := !alive && probeErr != nil && health.QueryReady
 		if deadline, ok := ctx.Deadline(); ok && writeCheckFailed {
 			var cancelLast context.CancelFunc
 			lastCtx, cancelLast = context.WithDeadline(ctx, deadline.Add(-managedDoltDecisionReserve))

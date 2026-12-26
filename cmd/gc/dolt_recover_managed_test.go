@@ -1051,6 +1051,17 @@ func (f *busyRecoveryFixture) setStreak(t *testing.T, age time.Duration) string 
 	return data
 }
 
+// setUnwritten leaves the time since when the server completed no write, and
+// returns what the file holds.
+func (f *busyRecoveryFixture) setUnwritten(t *testing.T, age time.Duration) string {
+	t.Helper()
+	data := f.now.Add(-age).Format(time.RFC3339Nano) + "\n"
+	if err := os.WriteFile(filepath.Join(filepath.Dir(f.stamp), "unwritten-since"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
 func (f *busyRecoveryFixture) checkStreak(t *testing.T, want string) {
 	t.Helper()
 	if want == "" {
@@ -1359,10 +1370,10 @@ func TestRecoverManagedDoltDeadlineIsNoMiss(t *testing.T) {
 			},
 			healthCheck: func(string, string, string) (managedDoltSQLHealthReport, error) {
 				<-time.After(5 * time.Second)
-				return managedDoltSQLHealthReport{}, context.DeadlineExceeded
+				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "unknown"}, context.DeadlineExceeded
 			},
 			stop: func(string, string) (managedDoltStopReport, error) {
-				t.Error("stopped after decision deadline")
+				t.Error("stopped on one miss, the second probe was cut off")
 				return managedDoltStopReport{}, nil
 			},
 			preflightCleanup: func(string) error { return errors.New("unexpected restart") },
@@ -1382,6 +1393,26 @@ func TestRecoverManagedDoltDeadlineIsNoMiss(t *testing.T) {
 	if after, err := os.ReadFile(unwritten); err != nil || string(after) != string(before) {
 		t.Errorf("unwritten-since = %q (read error %v), want it untouched: %q", after, err, before)
 	}
+}
+
+// Two whole misses do stop it, also when each answer comes just inside its own
+// limit and the second miss is complete only in the last second.
+func TestRecoverManagedDoltSlowServerWithoutAWriteIsRestarted(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.setUnwritten(t, managedDoltUnwrittenLimit+time.Second)
+	f.probeWith(t, &sqlAnswers{
+		queryErrs: []error{nil}, writeErrs: []error{context.DeadlineExceeded},
+		queryTakes: slowSQLAnswer, writeTakes: managedDoltSQLCommandTimeout,
+	})
+	synctest.Test(t, func(t *testing.T) {
+		calls, report, err := f.attempt(recoveryScript{})
+		<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
+		wantAfter := 2 * (2*slowSQLAnswer + managedDoltSQLCommandTimeout)
+		if err != nil || calls != "stop cleanup start publish" || !report.Healthy || f.sql.writes.Load() != 2 || f.stoppedAfter != wantAfter {
+			t.Fatalf("calls=%q after %d write checks and %v, report=%+v err=%v, want a restart after two, at %v",
+				calls, f.sql.writes.Load(), f.stoppedAfter, report, err, wantAfter)
+		}
+	})
 }
 
 // A dolt client that cannot start in time says that the host is slow, not that
@@ -1580,7 +1611,7 @@ func TestRecoverManagedDoltLastProbeHasTheWholeTimeWithoutAFailedWriteCheck(t *t
 			name: "the query of the health check failed",
 			sql: &sqlAnswers{
 				queryErrs: []error{nil, errors.New("invalid connection"), nil}, writeErrs: []error{nil},
-				// Without a password the write check is two calls of the dolt program.
+				// More than a write check may take, for an answer after the cut-off.
 				queryTakes: slowSQLAnswer, writeTakes: 2 * slowSQLAnswer,
 			},
 		},
@@ -1698,6 +1729,52 @@ func TestRecoverManagedDoltTimeEndsDuringTheDecision(t *testing.T) {
 	}
 	if outcomes[true] == 0 || outcomes[false] == 0 {
 		t.Errorf("busy %d times, undecided %d times, want both", outcomes[true], outcomes[false])
+	}
+}
+
+// slowLookClosed is a health check that the server turned away. It is looked at
+// like slowLookTimeout, at more places.
+type slowLookClosed struct{ slowLook slowLookTimeout }
+
+func (slowLookClosed) Error() string        { return "health check turned away" }
+func (slowLookClosed) Unwrap() error        { return mysql.ErrInvalidConn }
+func (e slowLookClosed) As(target any) bool { return e.slowLook.As(target) }
+
+// The same decision about a server past the write limit. Two misses in time
+// stop it. Wherever the time ends before that, nothing is decided, and the time
+// since when no write completed stays as it was.
+func TestRecoverManagedDoltTimeEndsDuringTheDecisionPastTheWriteLimit(t *testing.T) {
+	for name, healthErr := range map[string]func(slowLookTimeout) error{
+		"timed out":   func(e slowLookTimeout) error { return e },
+		"turned away": func(e slowLookTimeout) error { return slowLookClosed{e} },
+	} {
+		undecided := 0
+		for slow, looks := int64(1), new(atomic.Int64); looks.Load() >= slow-1; slow++ {
+			looks.Store(0)
+			t.Run(fmt.Sprintf("%s, look %d", name, slow), func(t *testing.T) {
+				f := newBusyRecoveryFixture(t)
+				unwritten := f.setUnwritten(t, managedDoltUnwrittenLimit+time.Second)
+				synctest.Test(t, func(t *testing.T) {
+					calls, report, err := f.attempt(recoveryScript{queryErrs: []error{nil}, healthErr: healthErr(slowLookTimeout{looks, slow})})
+					if looks.Load() < slow { // The time never ended.
+						if calls != "stop cleanup start publish" || err != nil || f.probes.Load() != 2 {
+							t.Fatalf("calls=%q after %d probes, report=%+v err=%v, want a restart after two", calls, f.probes.Load(), report, err)
+						}
+						return
+					}
+					undecided++
+					if calls != "" || report.Busy || !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("calls=%q report=%+v err=%v, want nothing decided", calls, report, err)
+					}
+					if got, err := os.ReadFile(filepath.Join(filepath.Dir(f.stamp), "unwritten-since")); err != nil || string(got) != unwritten {
+						t.Errorf("unwritten-since = %q (read error %v), want it untouched: %q", got, err, unwritten)
+					}
+				})
+			})
+		}
+		if undecided == 0 {
+			t.Errorf("%s: the time never ended during the decision", name)
+		}
 	}
 }
 
