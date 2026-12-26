@@ -2833,7 +2833,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 	// boot pass covers the whole fleet at once on the readiness path, so it takes
 	// only the marker-gated terminal lane and leaves the fleet-proportional live
 	// lane to the first steady-state tick.
-	cr.emitDueComputeFacts(ctx, sessionBeads.OpenInfos(), bootReconcile)
+	cr.emitDueComputeFactsFromReconcileRows(ctx, sessionBeads.OpenForReconcile(), bootReconcile)
 	// Historical sidecar reconciliation is supervisor-owned and asynchronous.
 	// Keep it off the synchronous boot/readiness pass; the first steady-state
 	// patrol starts one bounded-batch background pass without delaying city
@@ -2972,10 +2972,11 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 		cr.residencyTopology(servingRigStores(cr.cfg, rigStores, suspendedRigPaths)),
 		len(suspendedRigPaths) > 0,
 	)
-	readyWaitSet, err := prepareWaitWakeStateWithSnapshot(cr.cityPath, sessionpkg.NewStore(sessStore), waitDeps, cr.nudgesBeadStore(), time.Now(), sessionBeads)
+	readyWaitSet, roundWaits, err := prepareWaitWakeStateWithWaits(cr.cityPath, sessionpkg.NewStore(sessStore), waitDeps, cr.nudgesBeadStore(), time.Now(), sessionBeads)
 	if err != nil {
 		fmt.Fprintf(cr.stderr, "%s: preparing waits: %v\n", cr.logPrefix, err) //nolint:errcheck
 		readyWaitSet = nil
+		roundWaits = nil
 	}
 	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.prepare_wait_wake_state", phaseStart, map[string]any{
 		"configured_name_count": len(cfgNames),
@@ -3072,7 +3073,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 	}
 	phaseStart = time.Now()
 	if err == nil {
-		if nudgeErr := dispatchReadyWaitNudgesWithSnapshot(cr.cityPath, cr.cfg, sessionpkg.NewStore(sessStore), cr.nudgesBeadStore(), time.Now(), dispatchSessionBeads); nudgeErr != nil {
+		if nudgeErr := dispatchReadyWaitNudgesWithWaits(cr.cityPath, cr.cfg, sessionpkg.NewStore(sessStore), cr.nudgesBeadStore(), time.Now(), dispatchSessionBeads, roundWaits); nudgeErr != nil {
 			fmt.Fprintf(cr.stderr, "%s: dispatching wait nudges: %v\n", cr.logPrefix, nudgeErr) //nolint:errcheck
 		}
 	}
