@@ -254,6 +254,66 @@ func TestRepairStopsWhenItsTimeIsUp(t *testing.T) {
 	}
 }
 
+// poisonStore cannot close the record of nudge-dead-0, and needs longer to say so
+// than a repair may take.
+type poisonStore struct {
+	*queueUserStore
+	clk    *clock.Fake
+	beadID string
+}
+
+func (s poisonStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if id == s.beadID {
+		s.clk.Advance(time.Minute)
+		return errors.New("this record cannot be closed")
+	}
+	return s.queueUserStore.SetMetadataBatch(id, kvs)
+}
+
+func (s poisonStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	if slices.Contains(ids, s.beadID) {
+		s.clk.Advance(time.Minute)
+		return 0, errors.New("a record of these cannot be closed")
+	}
+	return s.queueUserStore.CloseAll(ids, metadata)
+}
+
+// One record that cannot be closed does not take every repair's time from the
+// others.
+func TestRepairGetsPastARecordThatCannotBeClosed(t *testing.T) {
+	const count = 8
+	cityPath, store := deadNudgeCity(t, count)
+	now := time.Now()
+	clk := &clock.Fake{Time: now}
+	state, err := nudgequeue.LoadState(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	poison := poisonStore{queueUserStore: store, clk: clk, beadID: state.Dead[0].BeadID}
+	front := func() *nudgequeue.Store { return nudgeFrontDoor(beads.NudgesStore{Store: poison}) }
+	owed := func() (owed int) {
+		state, err := nudgequeue.LoadState(cityPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range state.Dead {
+			if owesShadowRepair(item) {
+				owed++
+			}
+		}
+		return owed
+	}
+	// The start is drawn by lot. That 400 draws all begin at the one bad record has
+	// no chance worth naming.
+	for range 400 {
+		if owed() == 1 {
+			return
+		}
+		_ = repairNudgeShadows(cityPath, front, now, clk)
+	}
+	t.Errorf("%d records are still owed, want only the one that cannot be closed", owed())
+}
+
 // One record that cannot be read keeps no other one open.
 func TestRepairPassesOverARecordItCannotRead(t *testing.T) {
 	cityPath, store := deadNudgeCity(t, 3)

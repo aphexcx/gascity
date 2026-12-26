@@ -473,7 +473,7 @@ func TestAStoppedHookGivesBackWhatItHolds(t *testing.T) {
 		t.Cleanup(beginPromptHook())
 		return target, activePromptHook.Load().stop
 	}
-	ask := func(stop *hookStop) <-chan int {
+	ask := func(stop *hookStop) chan int {
 		code := make(chan int, 1)
 		hookExit = func(status int) { code <- status }
 		go stop.stop()
@@ -482,7 +482,7 @@ func TestAStoppedHookGivesBackWhatItHolds(t *testing.T) {
 	t.Run("while it claims", func(t *testing.T) {
 		target, stop := hook(t)
 		claimed := make(chan struct{})
-		var code <-chan int
+		var code chan int
 		if err := nudgequeue.WithState(target.cityPath, func(*nudgequeue.State) error {
 			go func() {
 				defer close(claimed)
@@ -498,8 +498,9 @@ func TestAStoppedHookGivesBackWhatItHolds(t *testing.T) {
 			}
 			code = ask(stop)
 			select {
-			case <-code:
+			case status := <-code:
 				t.Error("the hook ended in the middle of its claim")
+				code <- status
 			case <-time.After(50 * time.Millisecond):
 			}
 			return nil

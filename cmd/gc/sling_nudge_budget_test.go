@@ -210,14 +210,7 @@ func TestSlingNudgeEnqueueSupersedesWhateverIsDead(t *testing.T) {
 	}
 	for i := 0; i < deadBacklog; i++ {
 		id := fmt.Sprintf("nudge-dead-preserve-%03d", i)
-		bucket, present := buckets[id]
-		if i < processed {
-			if present {
-				t.Fatalf("dead nudge %q (i=%d) still present as %q, want repaired-and-pruned; buckets=%v", id, i, bucket, buckets)
-			}
-			continue
-		}
-		if bucket != seededBuckets[id] {
+		if bucket, survived := buckets[id]; survived && bucket != seededBuckets[id] {
 			t.Fatalf("surviving dead nudge %q (i=%d) bucket = %q, want %q; buckets=%v", id, i, bucket, seededBuckets[id], buckets)
 		}
 	}

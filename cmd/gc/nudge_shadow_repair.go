@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -106,9 +107,15 @@ const nudgeRepairChunk = 50
 // settleDeadNudgeShadows closes the shadow beads of dead letters, chunk by chunk
 // until the deadline, and returns the ids of those that need nothing more. The
 // first chunk is always tried, however slow the store is, or a slow store would
-// never get to the end of the work.
+// never get to the end of the work. Each call begins at another place, so that a
+// bead which cannot be closed and costs a call its time does not keep the same
+// others waiting.
 func settleDeadNudgeShadows(store *nudgequeue.Store, dead []queuedNudge, deadline time.Time, clk clock.Clock) (map[string]bool, error) {
 	settled := make(map[string]bool, len(dead))
+	if len(dead) > 1 {
+		first := rand.IntN(len(dead))
+		dead = slices.Concat(dead[first:], dead[:first])
+	}
 	var errs error
 	for chunk := range slices.Chunk(dead, nudgeRepairChunk) {
 		if err := settleNudgeShadowChunk(store, chunk, settled, deadline, clk); err != nil {
@@ -166,6 +173,9 @@ func settleNudgeShadowChunk(store *nudgequeue.Store, chunk []queuedNudge, settle
 			settled[item.ID] = true
 		}
 	}
+	// One at least is tried on its own, also when a refused batch took the time:
+	// the batch fails again in the next call.
+	tried = false
 	for _, item := range single {
 		if late() {
 			return refused
