@@ -47,6 +47,7 @@ type Manager struct {
 	// a call: a service may call back through the manager before it answers.
 	mu                   sync.RWMutex
 	entries              map[string]*entry
+	outages              map[string]*outage
 	closed               bool
 	havePublicationCache bool
 	lastPublicationRefs  publicationRefs
@@ -124,6 +125,7 @@ func NewManager(rt RuntimeContext) *Manager {
 		cancelStopWait:    cancelStopWait,
 		startProxyProcess: newProxyProcessInstance,
 		entries:           make(map[string]*entry),
+		outages:           make(map[string]*outage),
 	}
 }
 
@@ -274,25 +276,29 @@ func (m *Manager) reload() ([]*ending, error) {
 	return endings, nil
 }
 
-// Tick runs one service reconciliation pass. It returns when the instances it
-// replaced are closed, or go on ending in the background.
+// Tick runs one service reconciliation pass and raises the alarms that are due.
+// It returns when the instances it replaced are closed, or go on ending in the
+// background.
 func (m *Manager) Tick(ctx context.Context, now time.Time) {
-	for _, end := range m.tick(ctx, now) {
+	endings, alarms := m.tick(ctx, now)
+	m.tell(alarms)
+	for _, end := range endings {
 		if err := end.waitInPlace(); err != nil {
 			log.Printf("workspacesvc: close proxy process %s after restart: %v", end.target.name, err)
 		}
 	}
 }
 
-// tick runs the pass and returns the endings of the instances it replaced.
-func (m *Manager) tick(ctx context.Context, now time.Time) []*ending {
+// tick runs the pass and returns the endings of the instances it replaced, and
+// the alarms that are due.
+func (m *Manager) tick(ctx context.Context, now time.Time) ([]*ending, []Alarm) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
-		return nil
+		return nil, nil
 	}
 	entries := make([]*entry, 0, len(m.entries))
 	for _, e := range m.entries {
@@ -388,7 +394,7 @@ func (m *Manager) tick(ctx context.Context, now time.Time) []*ending {
 	for _, target := range replaced {
 		endings = append(endings, m.startEnding(target))
 	}
-	return endings
+	return endings, m.observeOutages(now)
 }
 
 // Close closes all runtime service instances, those that a Reload, a Tick, or a
@@ -458,7 +464,7 @@ func (m *Manager) List() []Status {
 
 	out := make([]Status, 0, len(m.entries))
 	for _, e := range m.entries {
-		out = append(out, e.status)
+		out = append(out, m.shownStatus(e))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ServiceName < out[j].ServiceName
@@ -475,7 +481,7 @@ func (m *Manager) Get(name string) (Status, bool) {
 	if !ok {
 		return Status{}, false
 	}
-	return e.status, true
+	return m.shownStatus(e), true
 }
 
 // Restart closes and recreates a single service instance by name. The calls
