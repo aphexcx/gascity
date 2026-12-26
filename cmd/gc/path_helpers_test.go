@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -115,10 +116,9 @@ func clearInheritedBeadsEnv(t *testing.T) {
 // this helper catches any leak that slips through (forgotten env scrub,
 // child path that spawns dolt despite [beads] provider = "file", etc.).
 //
-// The scan walks /proc and is a no-op on hosts where /proc is unavailable
-// (discoverDoltProcesses returns nil there). The test-config allowlist keeps
-// unrelated city/runtime dolt servers out of the diff so background activity
-// does not false-positive the cleanup check.
+// The scan reads the machine's process list, so it can only name suspects: a
+// config path under one of paths fails the test. It ends a suspect only when
+// this run recorded starting it (reapRecordedDoltTestPIDs).
 func requireNoLeakedDoltAfterForPaths(t *testing.T, paths ...string) {
 	t.Helper()
 	requireNoLeakedDoltAfterWithFilterAndReaper(t, discoverDoltProcesses, func(configPath string) bool {
@@ -128,7 +128,7 @@ func requireNoLeakedDoltAfterForPaths(t *testing.T, paths ...string) {
 			}
 		}
 		return false
-	}, reapDoltLeakPIDs)
+	}, reapRecordedDoltTestPIDs)
 }
 
 type doltLeakGuardedTestingM struct {
@@ -141,12 +141,11 @@ type doltLeakGuardedTestingM struct {
 	// escaped the guard entirely while it watched tempRoot alone, and
 	// .gitignore hides the on-disk half, so they accumulated unnoticed.
 	//
-	// Watching this root is safe for the reaping paths as well as detection:
-	// no real city lives inside the checkout, so a dolt sql-server rooted
-	// here is a test leak by construction. That is why the fix names a
-	// second root rather than watching every dolt process on the machine —
-	// an unscoped guard would reap the developer's own city servers, which
-	// legitimately start and stop during a long test run.
+	// The roots decide only what the guard reports and fails on. They never
+	// decide what it ends: a config path says where a server's files are, not
+	// who started it. Naming a second root rather than watching every dolt
+	// process on the machine keeps the developer's own city servers, which
+	// legitimately start and stop during a long test run, out of the report.
 	sourceRoot   string
 	checkoutRoot string
 	cleanupPaths []string
@@ -172,7 +171,7 @@ func newDoltLeakGuardedTestingM(m *testing.M, tempRoot string, cleanupPaths ...s
 
 // checkoutRootForTestSource returns the nearest repository root above cmd/gc's
 // package directory. The go.mod check is a fail-closed safety guard: if the
-// test binary ever runs from an unexpected directory, the process reaper must
+// test binary ever runs from an unexpected directory, the leak scan must
 // narrow its scope rather than treating an arbitrary ancestor as test-owned.
 func checkoutRootForTestSource(sourceRoot string) string {
 	if sourceRoot == "" {
@@ -189,9 +188,8 @@ func checkoutRootForTestSource(sourceRoot string) string {
 	}
 }
 
-// leakRoots are the config-path roots the guard treats as test-owned. A dolt
-// sql-server whose --config lies under any of them is this run's to detect and
-// reap.
+// leakRoots are the config-path roots the guard watches. A dolt sql-server that
+// appears under any of them during the run is reported and fails the run.
 func (g *doltLeakGuardedTestingM) leakRoots() []string {
 	return []string{g.tempRoot, g.sourceRoot, g.checkoutRoot}
 }
@@ -209,19 +207,21 @@ func (g *doltLeakGuardedTestingM) nonEmptyLeakRoots() []string {
 }
 
 func (g *doltLeakGuardedTestingM) Run() int {
-	return g.runWith(g.m.Run, discoverDoltProcesses, g.sweepStaleCmdGCTestDoltProcesses, sweepOrphanDoltStoreDirs, reapManagedDoltTestProcesses, reapDoltLeakProcesses, doltLeakGuardGraceInitialInterval, doltLeakGuardGraceMaxElapsedTime)
+	return g.runWith(g.m.Run, discoverDoltProcesses, g.reportStaleCmdGCTestDoltProcesses, sweepOrphanDoltStoreDirs, reapRecordedDoltTestProcesses, doltLeakGuardGraceInitialInterval, doltLeakGuardGraceMaxElapsedTime)
 }
 
+// runWith wraps runTests in the leak scan. What the scan finds is reported.
+// Only reapRegistered ends anything, and it takes no argument: it goes by what
+// the run recorded, never by what the scan found.
 func (g *doltLeakGuardedTestingM) runWith(
 	runTests func() int,
 	enumerate func() ([]DoltProcInfo, error),
-	sweepStale func(string) bool,
+	reportStale func(),
 	sweepOrphanDirs func(),
 	reapRegistered func(),
-	reapLeaks func([]DoltProcInfo),
 	graceInitialInterval, graceMaxElapsedTime time.Duration,
 ) int {
-	_ = sweepStale("startup")
+	reportStale()
 	sweepOrphanDirs()
 	stopSignalHandler := g.installSignalHandler()
 	defer stopSignalHandler()
@@ -242,13 +242,12 @@ func (g *doltLeakGuardedTestingM) runWith(
 		} else if len(leaked) > 0 {
 			fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: leaked %d dolt sql-server process(es) under %s\n", len(leaked), strings.Join(g.nonEmptyLeakRoots(), ", ")) //nolint:errcheck
 			writeDoltLeakReport(os.Stderr, leaked)
-			reapLeaks(leaked)
 			guardFailed = true
 		}
 	}
 
-	g.cleanupTemporaryPaths()
 	reapRegistered()
+	g.cleanupTemporaryPaths()
 
 	if guardFailed && code == 0 {
 		return 1
@@ -262,8 +261,8 @@ func (g *doltLeakGuardedTestingM) runWith(
 // dolt sql-server's graceful shutdown (already signaled to stop, not yet
 // reaped from the process table) without weakening detection of a process
 // still present when the grace window closes: the last observed diff is
-// what gets reported and reaped in that case, identical to a single
-// immediate scan finding the same result.
+// what gets reported in that case, identical to a single immediate scan
+// finding the same result.
 func (g *doltLeakGuardedTestingM) waitForFinalScanToClear(
 	enumerate func() ([]DoltProcInfo, error),
 	initial map[int]DoltProcInfo,
@@ -310,13 +309,14 @@ func (g *doltLeakGuardedTestingM) installSignalHandler() func() {
 	done := make(chan struct{})
 	// SIGQUIT is what `go test -timeout` raises on a hung shard (see
 	// dolttest.Guard, which handles it for the same reason): without it the
-	// binary dies before reaping and every managed dolt server leaks.
+	// binary dies before reaping, and only the test watchdogs are left to do it.
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	go func() {
 		select {
 		case sig := <-signals:
-			fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: received %s; sweeping test dolt processes before exit\n", sig) //nolint:errcheck
-			_ = g.reapDoltProcessesUnderRoot("signal")
+			fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: received %s; ending the dolt processes this run recorded before exit\n", sig) //nolint:errcheck
+			reapRecordedDoltTestProcesses()
+			g.reportDoltProcessesUnderRoots("signal")
 			g.cleanupTemporaryPaths()
 			signal.Stop(signals)
 			if s, ok := sig.(syscall.Signal); ok {
@@ -340,62 +340,59 @@ func (g *doltLeakGuardedTestingM) cleanupTemporaryPaths() {
 	}
 }
 
-func (g *doltLeakGuardedTestingM) reapDoltProcessesUnderRoot(label string) bool {
+// reportDoltProcessesUnderRoots names the dolt sql-servers still running under
+// the watched roots. It ends none of them.
+func (g *doltLeakGuardedTestingM) reportDoltProcessesUnderRoots(label string) {
 	procs, err := snapshotDoltProcessesForConfigRoots(discoverDoltProcesses, g.leakRoots())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: %s scan failed: %v\n", label, err) //nolint:errcheck
-		return true
+		return
 	}
-	if len(procs) == 0 {
-		return false
+	remaining := diffDoltProcessSnapshots(nil, procs)
+	if len(remaining) == 0 {
+		return
 	}
-	leaked := make([]DoltProcInfo, 0, len(procs))
-	for _, proc := range procs {
-		leaked = append(leaked, proc)
-	}
-	sort.Slice(leaked, func(i, j int) bool {
-		return leaked[i].PID < leaked[j].PID
-	})
-	fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: %s sweep reaping %d dolt sql-server process(es) under %s\n", label, len(leaked), strings.Join(g.nonEmptyLeakRoots(), ", ")) //nolint:errcheck
-	writeDoltLeakReport(os.Stderr, leaked)
-	reapDoltLeakProcesses(leaked)
-	return true
+	fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: %s scan found %d dolt sql-server process(es) under %s\n", label, len(remaining), strings.Join(g.nonEmptyLeakRoots(), ", ")) //nolint:errcheck
+	writeDoltLeakReport(os.Stderr, remaining)
 }
 
-func (g *doltLeakGuardedTestingM) sweepStaleCmdGCTestDoltProcesses(label string) bool {
+// reportStaleCmdGCTestDoltProcesses names the dolt sql-servers that look like
+// leftovers of an earlier cmd/gc run. This run did not start them, so it does
+// not end them. When a run is cut off, the test watchdog beside each server
+// that gc started in managed-Dolt test mode ends that server as soon as the
+// test binary is gone (runManagedDoltTestWatchdog). A server without one, that
+// bd started itself for example, stays until somebody ends it. The report names
+// it only when its --config lies under the temp root of an earlier run.
+func (g *doltLeakGuardedTestingM) reportStaleCmdGCTestDoltProcesses() {
 	procs, err := discoverDoltProcesses()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: %s stale scan failed: %v\n", label, err) //nolint:errcheck
-		return true
+		fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: startup stale scan failed: %v\n", err) //nolint:errcheck
+		return
 	}
 	activeRoots := cmdGCTestActiveRoots(g.tempRoot)
 	tempParent := filepath.Dir(filepath.Clean(g.tempRoot))
-	var leaked []DoltProcInfo
+	var stale []DoltProcInfo
 	for _, proc := range procs {
-		if !isStaleCmdGCTestConfigPath(extractConfigPath(proc.Argv), activeRoots, tempParent) {
-			continue
+		if isStaleCmdGCTestConfigPath(extractConfigPath(proc.Argv), activeRoots, tempParent) {
+			stale = append(stale, proc)
 		}
-		leaked = append(leaked, proc)
 	}
-	if len(leaked) == 0 {
-		return false
+	if len(stale) == 0 {
+		return
 	}
-	sort.Slice(leaked, func(i, j int) bool {
-		return leaked[i].PID < leaked[j].PID
+	sort.Slice(stale, func(i, j int) bool {
+		return stale[i].PID < stale[j].PID
 	})
-	fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: %s sweep reaping %d stale cmd/gc test dolt sql-server process(es)\n", label, len(leaked)) //nolint:errcheck
-	writeDoltLeakReport(os.Stderr, leaked)
-	reapDoltLeakProcesses(leaked)
-	return true
+	fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: startup scan found %d dolt sql-server process(es) of an earlier cmd/gc test run\n", len(stale)) //nolint:errcheck
+	writeDoltLeakReport(os.Stderr, stale)
 }
 
 // sweepOrphanDoltStoreDirs runs the symptom-based fallback sweep
 // (internal/doltorphan.Sweep) over os.TempDir(), removing stray dolt store
 // directories regardless of what created them (ga-ntbpyb.2 acceptance
 // criterion 2). It composes with, but does not replace,
-// sweepStaleCmdGCTestDoltProcesses above: that reaps stale *processes* by
-// config-path heuristics; this catches the *directory* left behind when a
-// process is already gone by the time any process-level sweep runs (e.g. a
+// reportStaleCmdGCTestDoltProcesses above: that names stale *processes*; this
+// removes the *directory* left behind once no process holds it (e.g. by a
 // SIGKILLed test binary whose pid was later reused).
 func sweepOrphanDoltStoreDirs() {
 	result := doltorphan.Sweep(doltorphan.SweepConfig{Root: os.TempDir()})
@@ -461,7 +458,7 @@ func isAbandonedGoTempDirConfigPath(configPath, tempParent string) bool {
 	// Bounded like statConfigPathState: configPath comes from an arbitrary
 	// host process's argv and may sit on a hung NFS/FUSE mount. A timeout
 	// returns ctx.Err() rather than ErrNotExist, so a stuck mount degrades
-	// to "not stale" (protect) instead of wedging the startup sweep.
+	// to "not stale" instead of wedging the startup scan.
 	_, err := statWithTimeout(configPath)
 	return errors.Is(err, os.ErrNotExist)
 }
@@ -477,6 +474,30 @@ func cmdGCTestConfigOwnerPID(configPath string, tempParent string) (int, bool) {
 	return 0, false
 }
 
+// doltProcessConfigPath returns the absolute path of the config file a dolt
+// sql-server was started with, or "" when it cannot be told. A relative
+// --config means a file in the server's own working directory. Reading it
+// against this process's directory, as filepath.Abs does, would place every
+// "--config config.yaml" on the machine inside the checkout.
+func doltProcessConfigPath(proc DoltProcInfo, workingDir func(pid int) (string, bool)) string {
+	configPath := extractConfigPath(proc.Argv)
+	if configPath == "" || filepath.IsAbs(configPath) {
+		return configPath
+	}
+	dir, ok := workingDir(proc.PID)
+	if !ok || !filepath.IsAbs(dir) {
+		return ""
+	}
+	return filepath.Join(dir, configPath)
+}
+
+func doltTestProcessWorkingDir(pid int) (string, bool) {
+	if dir, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "cwd")); err == nil {
+		return dir, true
+	}
+	return processCWDFromLsof(pid)
+}
+
 // snapshotDoltProcessesForConfigRoots returns the dolt sql-servers whose
 // --config path lies under any of roots. Empty roots are ignored, so a caller
 // that could not resolve one still gets the others rather than matching
@@ -488,7 +509,7 @@ func snapshotDoltProcessesForConfigRoots(enumerate func() ([]DoltProcInfo, error
 	}
 	out := make(map[int]DoltProcInfo, len(procs))
 	for _, p := range procs {
-		configPath := extractConfigPath(p.Argv)
+		configPath := doltProcessConfigPath(p, doltTestProcessWorkingDir)
 		for _, root := range roots {
 			if root == "" || !pathutil.PathWithin(root, configPath) {
 				continue
@@ -518,18 +539,59 @@ func diffDoltProcessSnapshots(initial, final map[int]DoltProcInfo) []DoltProcInf
 	return leaked
 }
 
-func writeDoltLeakReport(w io.Writer, leaked []DoltProcInfo) {
-	for _, proc := range leaked {
-		fmt.Fprintf(w, "  pid=%d argv=%q\n", proc.PID, strings.Join(proc.Argv, " ")) //nolint:errcheck
+func writeDoltLeakReport(w io.Writer, procs []DoltProcInfo) {
+	for _, proc := range procs {
+		note := "no record that this run started it; left running"
+		if doltTestProcessRecorded(proc.PID) {
+			note = "started by this run; ending it"
+		}
+		fmt.Fprintf(w, "  pid=%d argv=%q (%s)\n", proc.PID, strings.Join(proc.Argv, " "), note) //nolint:errcheck
 	}
 }
 
-func reapDoltLeakProcesses(leaked []DoltProcInfo) {
-	pids := make([]int, 0, len(leaked))
-	for _, proc := range leaked {
-		pids = append(pids, proc.PID)
+// reapRecordedDoltTestProcesses ends the servers this run recorded and that
+// still run, each with its watchdog. A record outlives a server that was
+// stopped in the ordinary way, and it names the watchdog by number alone. The
+// watchdog ends with its server, so by now that number may be somebody else's:
+// the records of ended servers go first.
+func reapRecordedDoltTestProcesses() {
+	managedDoltTestProcessRegistry.Range(func(key, _ any) bool {
+		if pid, ok := key.(int); !ok || !pidAlive(pid) || !doltTestProcessRecorded(pid) {
+			managedDoltTestProcessRegistry.Delete(key)
+		}
+		return true
+	})
+	reapManagedDoltTestProcesses()
+}
+
+// doltTestProcessRecorded reports whether this run recorded starting the
+// process that pid names now. A record whose start identity no longer matches
+// belongs to a process that has exited and whose number was given out again.
+func doltTestProcessRecorded(pid int) bool {
+	value, ok := managedDoltTestProcessRegistry.Load(pid)
+	if !ok {
+		return false
 	}
-	_ = reapDoltLeakPIDs(pids)
+	started, ok := value.(managedDoltStartedProcess)
+	return ok && managedDoltStartedPIDIdentityMatches(started)
+}
+
+// reapRecordedDoltTestPIDs ends those of pids that this run recorded starting,
+// and returns an error for each of the others, which it leaves running.
+func reapRecordedDoltTestPIDs(pids []int) []error {
+	var recorded []int
+	var errs []error
+	for _, pid := range pids {
+		if !doltTestProcessRecorded(pid) {
+			errs = append(errs, fmt.Errorf("pid %d: no record that this run started it; left running", pid))
+			continue
+		}
+		recorded = append(recorded, pid)
+	}
+	if len(recorded) == 0 {
+		return errs
+	}
+	return append(errs, reapDoltLeakPIDs(recorded)...)
 }
 
 // doltLeakReapPollInterval and doltLeakReapDeadline bound how long
@@ -729,8 +791,7 @@ func TestReapDoltLeakPIDsWithKillerAndWaiter_TimesOutWithClearPIDError(t *testin
 // scriptedDoltLeakReaper, which reports leaks and never kills anything, so a
 // caller passing the real enumerator discoverDoltProcesses would get real
 // leaks reported and left running. Real-process guards go through
-// requireNoLeakedDoltAfterForPaths, or pass reapDoltLeakPIDs directly to
-// requireNoLeakedDoltAfterWithFilterAndReaper.
+// requireNoLeakedDoltAfterForPaths.
 func requireNoLeakedDoltAfterWith(t testReporter, enumerate func() ([]DoltProcInfo, error)) {
 	t.Helper()
 	homeDir, _ := os.UserHomeDir()
@@ -754,7 +815,7 @@ func requireNoLeakedDoltAfterWithFilter(t testReporter, enumerate func() ([]Dolt
 // killer and the liveness prober must agree about which process table they
 // act on, and injecting only the killer let a scripted guard signal nothing
 // while still polling the real table for its fabricated pids (ga-ay6x1).
-// Production passes reapDoltLeakPIDs; scripted-pid tests pass
+// Production passes reapRecordedDoltTestPIDs; scripted-pid tests pass
 // scriptedDoltLeakReaper.
 func requireNoLeakedDoltAfterWithFilterAndReaper(t testReporter, enumerate func() ([]DoltProcInfo, error), includeConfigPath func(string) bool, reap func([]int) []error) {
 	t.Helper()
@@ -786,8 +847,7 @@ func requireNoLeakedDoltAfterWithFilterAndReaper(t testReporter, enumerate func(
 
 // snapshotDoltProcessPIDsWith returns a map from PID to space-joined argv for
 // every live test-owned dolt sql-server returned by enumerate. The production
-// caller passes discoverDoltProcesses (which walks /proc and degrades to no-op
-// on hosts where /proc is unavailable); unit tests for the leak-detector itself
+// caller passes discoverDoltProcesses; unit tests for the leak-detector itself
 // pass a scripted enumerator. Enumeration errors are surfaced via Fatalf so a
 // swallowed discovery failure can never silently mask a real leak.
 func snapshotDoltProcessPIDsWith(t testReporter, enumerate func() ([]DoltProcInfo, error)) map[int]string {
@@ -807,7 +867,7 @@ func snapshotDoltProcessPIDsWithFilter(t testReporter, enumerate func() ([]DoltP
 	}
 	out := make(map[int]string, len(procs))
 	for _, p := range procs {
-		if !includeConfigPath(extractConfigPath(p.Argv)) {
+		if !includeConfigPath(doltProcessConfigPath(p, doltTestProcessWorkingDir)) {
 			continue
 		}
 		out[p.PID] = strings.Join(p.Argv, " ")
