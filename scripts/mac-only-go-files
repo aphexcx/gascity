@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Print the changed Go files that a Mac builds and Linux does not.
+
+Usage: scripts/mac-only-go-files [BASE]
+
+Without BASE the change is what is staged; with BASE it is BASE..HEAD. Hosted
+pull request checks run on Linux, so lint and vet there never read these files.
+Many carry a build line and not a _darwin name, so the Go tool decides.
+"""
+
+import json
+import os
+from pathlib import Path
+import posixpath
+import subprocess
+import sys
+import tempfile
+
+
+# {{.Module}} is nil for a directory Go cannot load, which ends the command.
+FORMAT = """{{$dir := slice .ImportPath (len .Module.Path)}}{{range .IgnoredGoFiles}}.{{$dir}}/{{.}}
+{{end}}"""
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, stdout=subprocess.PIPE).stdout
+
+
+def ignored(platform, directories, overlay):
+    """The files of these directories that the platform's build leaves out."""
+    goos, goarch = platform
+    return subprocess.Popen(
+        ["go", "list", "-e", "-overlay", overlay, "-f", FORMAT, *directories],
+        env=dict(os.environ, GOOS=goos, GOARCH=goarch, CGO_ENABLED="1"),
+        stdout=subprocess.PIPE, text=True,
+    )
+
+
+def mac_only(paths, overlay):
+    if not paths:
+        return set()
+    directories = sorted({"./" + posixpath.dirname(path) for path in paths})
+    queries = [ignored(platform, directories, overlay) for platform in (("linux", "amd64"), ("darwin", "arm64"))]
+    outputs = [query.communicate()[0] for query in queries]
+    if any(query.returncode for query in queries):
+        sys.exit("mac-only-go-files: go list failed")
+    linux, darwin = ({posixpath.normpath(line) for line in output.splitlines()} for output in outputs)
+    return paths & (linux - darwin)
+
+
+def main():
+    base = sys.argv[1] if len(sys.argv) > 1 else None
+    before = base or "HEAD"
+    fields = git("diff", "--no-renames", "--name-status", "-z",
+                 *([base, "HEAD"] if base else ["--cached"]), "--", "*.go").decode().split("\0")[:-1]
+    changes = dict(zip(fields[1::2], fields[::2]))
+    now = {path for path, status in changes.items() if status != "D"}
+    earlier = {path for path, status in changes.items() if status != "A"}
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or "/var/tmp") as directory:
+        replace = {}
+        for index, path in enumerate(sorted(earlier)):
+            copy = Path(directory, f"{index}.go")
+            copy.write_bytes(git("show", f"{before}:{path}"))
+            replace[path] = str(copy)
+        current, previous = Path(directory, "now.json"), Path(directory, "before.json")
+        current.write_text("{}")
+        previous.write_text(json.dumps({"Replace": replace}))
+        # A deleted file, or one whose build line changed, counts as it was.
+        found = mac_only(now, str(current)) | mac_only(earlier, str(previous))
+    for path in sorted(found):
+        print(path)
+
+
+if __name__ == "__main__":
+    main()

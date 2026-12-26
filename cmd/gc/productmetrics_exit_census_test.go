@@ -45,6 +45,27 @@ var allowedGCExitBypassSites = map[string]func(gcExitBypassSite) error{
 	"dolt_start_managed.go:init:os.Exit": func(site gcExitBypassSite) error {
 		return validatePrivateWatchdogExit(site, "managedDoltTestWatchdogArg", "runManagedDoltTestWatchdog(os.Args[2:], os.Stdout, os.Stderr)")
 	},
+	// A prompt hook that is asked to stop can be in a store call that nothing can
+	// cancel, so it cannot return through main. Its metrics are lost, as those of a
+	// killed hook are.
+	"hook_cutoff.go:watch:os.Exit": func(site gcExitBypassSite) error {
+		if got := expressionShape(site.call.Args); got != "hookStoppedExitCode" {
+			return fmt.Errorf("exit argument = %q, want %q", got, "hookStoppedExitCode")
+		}
+		expression, ok := site.parent.(*ast.ExprStmt)
+		if !ok || expression.X != site.call || len(site.ancestors) != 10 {
+			return fmt.Errorf("os.Exit is not a direct statement of the reviewed goroutine's select")
+		}
+		clause, clauseOK := site.ancestors[1].(*ast.CommClause)
+		_, goroutine := site.ancestors[7].(*ast.GoStmt)
+		if !clauseOK || !goroutine || len(clause.Body) != 2 || clause.Body[1] != expression {
+			return fmt.Errorf("os.Exit is not the second and last statement of a select case in the goroutine")
+		}
+		if comm, stop := formatNode(clause.Comm), formatNode(clause.Body[0]); comm != "<-asked" || stop != "s.stop()" {
+			return fmt.Errorf("os.Exit follows %q in the case %q, want s.stop() in the case <-asked", stop, comm)
+		}
+		return nil
+	},
 	"main.go:main:os.Exit": func(site gcExitBypassSite) error {
 		function, ok := site.root.(*ast.FuncDecl)
 		if !ok || function.Name.Name != "main" || function.Body == nil {
@@ -487,6 +508,52 @@ var retained = supervisorHardExit
 			}
 			if !exitCensusRejectsReference(sites, violations) {
 				t.Fatal("exit-bypass census accepted supervisorHardExit reference")
+			}
+		})
+	}
+}
+
+func TestExitBypassCensusRequiresReviewedHookStop(t *testing.T) {
+	const reviewed = `package main
+import "os"
+func (s *hookStop) watch() (end func()) {
+	go func() {
+		select {
+		case <-asked:
+			s.stop()
+			os.Exit(hookStoppedExitCode)
+		case <-ended:
+		}
+	}()
+	return func() {}
+}
+`
+	for name, tc := range map[string]struct {
+		from, to string
+		rejected bool
+	}{
+		"as reviewed":              {rejected: false},
+		"without the stop":         {from: "s.stop()\n", to: "\n", rejected: true},
+		"before the stop":          {from: "s.stop()\n\t\t\tos.Exit(hookStoppedExitCode)", to: "os.Exit(hookStoppedExitCode)\n\t\t\ts.stop()", rejected: true},
+		"in the other case":        {from: "case <-asked:", to: "case <-other:", rejected: true},
+		"with another status":      {from: "hookStoppedExitCode", to: "0", rejected: true},
+		"in another function":      {from: "watch()", to: "renamed()", rejected: true},
+		"on a condition":           {from: "os.Exit(hookStoppedExitCode)", to: "if late { os.Exit(hookStoppedExitCode) }", rejected: true},
+		"in a closure of its own":  {from: "os.Exit(hookStoppedExitCode)", to: "func() { os.Exit(hookStoppedExitCode) }()", rejected: true},
+		"with a second one beside": {from: "return func() {}", to: "os.Exit(1)\n\treturn func() {}", rejected: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !strings.Contains(reviewed, tc.from) {
+				t.Fatalf("the reviewed source has no %q", tc.from)
+			}
+			dir := t.TempDir()
+			writeExitCensusFixture(t, dir, "hook_cutoff.go", strings.Replace(reviewed, tc.from, tc.to, 1))
+			sites, violations, err := scanGCExitBypasses(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := exitCensusRejectsReference(sites, violations); got != tc.rejected {
+				t.Errorf("rejected = %v, want %v (sites %d, violations %q)", got, tc.rejected, len(sites), violations)
 			}
 		})
 	}

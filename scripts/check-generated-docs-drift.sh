@@ -25,6 +25,8 @@ GEN_PATHS=(
     docs/reference/schema/city-schema.txt
     docs/reference/schema/pack-schema.json
     docs/reference/schema/pack-schema.txt
+    docs/reference/schema/supervisor-schema.json
+    docs/reference/schema/supervisor-schema.txt
 )
 
 # CGO off: genschema is pure Go, and the transitive dolt ICU dependency

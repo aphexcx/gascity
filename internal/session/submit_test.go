@@ -505,6 +505,38 @@ func TestEnsureSessionSubmitPollerRejectsGoTestExecutable(t *testing.T) {
 	}
 }
 
+// Bazel names the running test binary <target>_test and starts it by a path
+// that os.Executable does not report back: os.Args[0] is the sandbox's symlink,
+// os.Executable the file behind it. Taking the two for different programs
+// starts the whole suite again, in a process of its own group that nothing
+// waits for.
+func TestEnsureSessionSubmitPollerRejectsRunningTestBinaryUnderBazel(t *testing.T) {
+	cityPath := t.TempDir()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	exe := filepath.Join(t.TempDir(), "session_test")
+	if err := os.Symlink(self, exe); err != nil {
+		t.Fatalf("Symlink(test binary): %v", err)
+	}
+	t.Setenv("TEST_SRCDIR", t.TempDir())
+
+	origExecutable := sessionSubmitPollerExecutable
+	sessionSubmitPollerExecutable = func() (string, error) { return exe, nil }
+	t.Cleanup(func() { sessionSubmitPollerExecutable = origExecutable })
+
+	err = ensureSessionSubmitPoller(cityPath, "agent", "s-test")
+	if err == nil {
+		// The copy leads a process group of its own: end it before it gets far.
+		pid := readSessionSubmitPollerPIDForTest(t, sessionSubmitPollerPIDPath(cityPath, "s-test", "agent"))
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	if err == nil || !strings.Contains(err.Error(), "Go test binary") {
+		t.Fatalf("ensureSessionSubmitPoller error = %v, want Go test binary refusal", err)
+	}
+}
+
 func TestExistingSessionSubmitPollerPIDRejectsUnrelatedLivePID(t *testing.T) {
 	cityPath := t.TempDir()
 	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "session-id")

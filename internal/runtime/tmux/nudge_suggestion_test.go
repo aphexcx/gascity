@@ -215,6 +215,69 @@ func TestNudgeHoldsTypedDraftBesideHintReading(t *testing.T) {
 	})
 }
 
+// testNudgeUnderSeatError: Claude Code 2.1.309 keeps its ordinary input box
+// below the error of a turn no seat could serve. A nudge goes into the empty
+// box without a key pressed by anyone, and a person's draft in it is held.
+func testNudgeUnderSeatError(t *testing.T) {
+	const (
+		message = "next nudge"
+		draft   = "half a thought by a person"
+		footer  = "  \x1b[38;5;131m⏵⏵ bypass permissions on\x1b[38;5;241m (shift+tab to cycle)\x1b[39m"
+	)
+	for _, tc := range []struct {
+		name, above, below string
+	}{
+		{
+			"no provider for the model",
+			"\x1b[38;5;137m●\x1b[39m \x1b[38;5;137mAPI Error: 400 unknown provider for model claude-fable-5-2\x1b[39m\n\n\x1b[38;5;241m✻\x1b[39m \x1b[38;5;241mWorked for 24s · done 12:39 AM\x1b[39m",
+			footer,
+		},
+		{
+			"every seat cooling down",
+			"● \x1b[38;5;137mAPI Error: Request rejected (429) · All credentials for model\n  claude-fable-5-2 are cooling down\x1b[39m\n\n\x1b[38;5;241m✻\x1b[39m \x1b[38;5;241mWorked for 1s · done 7:30 AM\x1b[39m",
+			footer,
+		},
+		{
+			"session limit reached",
+			"  ⎿  You've hit your session limit · resets 9:30am (UTC)\n\n● Usage limit reached · continuing automatically at 9:30am · esc to\n  cancel\n\n✻\x1b[39m \x1b[38;5;241mCrunched for 1s · done 7:30 AM\x1b[39m",
+			"\x1b[39m  \x1b[38;5;16m⚠ Usage limit reached · limit resets 9:30am\n\x1b[39m    \x1b[38;5;16mContinuing automatically at 9:30am · esc to cancel\x1b[39m\n" + footer,
+		},
+	} {
+		screen := func(input string) string {
+			rule := "\x1b[38;5;245m" + strings.Repeat("─", 80)
+			return strings.Join([]string{tc.above, "", rule, "\x1b[39m❯\u00a0" + input + "\x1b[7m \x1b[0m", rule, "\x1b[39m" + tc.below}, "\n")
+		}
+		deliver := func(t *testing.T, typed string) (*recoveryPane, runtime.NudgeDelivery, error) {
+			tm, pane := newRecoveryPane(t)
+			pane.draft = typed
+			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if pane.draft == typed && !pane.busy && slices.Contains(args, "capture-pane") {
+					return captureAtPrompt(args, screen(typed)), nil
+				}
+				return pane.exec(args)
+			}}
+			d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, pane.paste(""))
+			return pane, d, err
+		}
+		t.Run(tc.name+"/empty", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pane, d, err := deliver(t, "")
+				if err != nil || !d.Landed() || d.Held != nil || !slices.Equal(pane.submitted, []string{message}) {
+					t.Fatalf("delivery = %+v, err = %v, submitted = %q; want the nudge delivered once", d, err, pane.submitted)
+				}
+			})
+		})
+		t.Run(tc.name+"/draft", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pane, d, err := deliver(t, draft)
+				if !errors.Is(err, ErrNudgeDraftDeferred) || d.Landed() || d.Held == nil || d.Held.State != "unowned_draft" || pane.draft != draft || pane.enters != 0 {
+					t.Fatalf("delivery = %+v, err = %v, draft = %q, enters = %d; want the draft held untouched", d, err, pane.draft, pane.enters)
+				}
+			})
+		})
+	}
+}
+
 // Only the cursor headers and hint text come from idle panes. Blank rows
 // place each synthetic prompt independently of its measured cursor.
 func testNudgeDeliversOverMeasuredHints(t *testing.T) {
@@ -257,6 +320,7 @@ func testNudgeDeliversOverMeasuredHints(t *testing.T) {
 // check after a paste is too late to protect what was already in the buffer.
 func TestNudgeProtectsStyledDrafts(t *testing.T) {
 	t.Run("measured hints", testNudgeDeliversOverMeasuredHints)
+	t.Run("seat errors", testNudgeUnderSeatError)
 	const (
 		grey  = "\x1b[38;5;240myes check status\x1b[39m"
 		token = "[Pasted text #1 +4 lines]"

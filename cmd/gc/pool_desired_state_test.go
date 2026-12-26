@@ -2587,7 +2587,10 @@ func TestComputePoolDesiredStates_InFlightPendingCreateDemandFloorExpiresWithLea
 	}
 	sessions := []beads.Bead{
 		pendingPoolSessionBeadAt("sess-1", now.Add(-11*time.Minute)),
+		pendingPoolSessionBeadAt("sess-2", now.Add(-11*time.Minute)),
 	}
+	// Waiting for a turn is no demand either.
+	sessions[1].Metadata["start_queued_at"] = now.Add(-11 * time.Minute).Format(time.RFC3339)
 
 	result := ComputePoolDesiredStatesAt(cfg, nil, sessionInfosFromBeads(sessions), map[string]int{"claude": 0}, now)
 

@@ -141,6 +141,9 @@ type SlingDeps struct {
 	// Events records best-effort current execution facts after graph workflow
 	// materialization. Nil leaves sling event-silent.
 	Events events.Recorder
+	// Actor names who asked for this sling, for the line a --reassign leaves on
+	// the ticket: the calling session, or the surface when no session is known.
+	Actor string
 	// ExecutionWorkStore, when set, is the work-store leg execution-fact
 	// projection reads through instead of Store. On a split-store city the
 	// launch beads a convoy tracks may be resident in a per-rig store, so the
@@ -172,6 +175,16 @@ type SlingDeps struct {
 	// name without materializing a session. Ambiguity and read errors must be
 	// returned. Nil resolves sessions from Store for colocated deployments.
 	SessionLookup func(string) (session.Info, error)
+	// StartRecords reads what the city's store says about its sessions' starts, so
+	// a caller can say that the target cannot start. Nil skips that check.
+	StartRecords func() (StartRecords, error)
+}
+
+// StartRecords is the recorded evidence of session starts: the startup-health
+// episodes of failed creates, and the open session records.
+type StartRecords struct {
+	Episodes []session.StartupHealthEpisode
+	Sessions []session.Info
 }
 
 // graphStore returns the store that owns the graph (workflow/v2) beads this

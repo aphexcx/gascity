@@ -159,18 +159,21 @@ type localMailWake func(mail.Message) bool
 
 var errMailReminderWithdrawn = errors.New("mail reminder withdrawn")
 
-func notifyStoredMail(message mail.Message, explicit nudgeFunc, list localMailWake, command string, stderr io.Writer) bool {
+// notifyStoredMail asks for the turn a stored mail wants: the one explicit
+// requests, else the one the recipient's wake list allows. failure is set when
+// an explicit request got no turn; human has no session to give one.
+func notifyStoredMail(message mail.Message, explicit nudgeFunc, list localMailWake) (asked bool, failure *mailNotifyFailure) {
 	if message.To == "human" {
-		return false
+		return false, nil
 	}
 	if explicit != nil {
 		if err := explicit(message.To, message.ID); err != nil {
-			fmt.Fprintf(stderr, "%s: nudge failed: %v\n", command, err) //nolint:errcheck // best-effort stderr
-			return false
+			failed := newMailNotifyFailure(message.ID, message.To, err)
+			return false, &failed
 		}
-		return true
+		return true, nil
 	}
-	return list != nil && list(message)
+	return list != nil && list(message), nil
 }
 
 type localMailWakePolicy struct {

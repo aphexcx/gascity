@@ -1,0 +1,81 @@
+diff --git a/cmd/gc/cmd_hook.go b/cmd/gc/cmd_hook.go
+index 9d35628196..330f7095b7 100644
+--- a/cmd/gc/cmd_hook.go
++++ b/cmd/gc/cmd_hook.go
+@@ -90,6 +90,7 @@ verbatim.`,
+ 	}
+ 	cmd.Flags().DurationVar(&opts.Timeout, "timeout", defaultHookRunTimeout, "hard timeout for the managed hook command")
+ 	cmd.Flags().IntVar(&opts.TimeoutExitCode, "timeout-exit-code", 124, "exit code to return when the managed hook command times out")
++	cmd.Flags().BoolVar(&opts.OptionalPack, "optional-pack", false, "run only a discovered pack command, silently succeeding if absent")
+ 	return cmd
+ }
+ 
+@@ -98,6 +99,17 @@ const defaultHookRunTimeout = 15 * time.Second
+ type hookRunOptions struct {
+ 	Timeout         time.Duration
+ 	TimeoutExitCode int
++	OptionalPack    bool
++}
++
++const optionalPackHookEnv = "GC_HOOK_OPTIONAL_PACK"
++
++// optionalPackHookMissing runs in the timed child, after both eager and lazy
++// discovery. Only pack leaves accept arbitrary arguments. A namespace alone
++// would print help into the provider's context.
++func optionalPackHookMissing(root *cobra.Command, args []string) bool {
++	cmd, _, err := root.Find(args)
++	return err != nil || !cmd.DisableFlagParsing || cmd.Annotations[productMetricsClassAnnotation] != packCommandClassificationValue
+ }
+ 
+ var (
+@@ -132,6 +144,9 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
+ 	// hookClaimNonTurnMarker). Every other hook use of a callback lane —
+ 	// --inject, nudge drain, mail check — is read-only and unaffected.
+ 	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1")
++	if opts.OptionalPack {
++		cmd.Env = append(cmd.Env, optionalPackHookEnv+"=1")
++	}
+ 	// Read the provider's hook stdin FULLY into a buffer before running the
+ 	// wrapped command, then hand it that buffer. Forwarding the live stdin
+ 	// (cmd.Stdin = stdin) let the wrapped command exit — on its fast path or on
+diff --git a/cmd/gc/main.go b/cmd/gc/main.go
+index a53850500c..5cde5dcd6e 100644
+--- a/cmd/gc/main.go
++++ b/cmd/gc/main.go
+@@ -214,6 +214,16 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
+ 	if options.discoverPackCommands {
+ 		materializePackCommandTreeForArgs(root, args, execStdout, stderr)
+ 	}
++	if os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && os.Getenv(optionalPackHookEnv) == "1" {
++		// Scope the opt-in to this invocation. A pack may itself call gc.
++		if err := os.Unsetenv(optionalPackHookEnv); err != nil {
++			fmt.Fprintf(stderr, "gc hook run: clearing optional pack marker: %v\n", err) //nolint:errcheck
++			return 1
++		}
++		if optionalPackHookMissing(root, args) {
++			return 0
++		}
++	}
+ 	lifecycleBinding := bindProductMetricsInvocationLifecycle(root, args, lifecycle)
+ 	classification := lifecycleBinding.classification
+ 	lifecycle.prepareNotice(classification, stderr)
+diff --git a/internal/hooks/config/claude.json b/internal/hooks/config/claude.json
+index a6bb1e5253..f15ad12310 100644
+--- a/internal/hooks/config/claude.json
++++ b/internal/hooks/config/claude.json
+@@ -14,6 +14,15 @@
+             "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex"
+           }
+         ]
++      },
++      {
++        "matcher": "compact|clear",
++        "hooks": [
++          {
++            "type": "command",
++            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset"
++          }
++        ]
+       }
+     ],
+     "PreCompact": [
