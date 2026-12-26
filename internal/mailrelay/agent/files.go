@@ -492,7 +492,7 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 		return nil, false, nil, localError("saving received files", err)
 	}
 	if err = syncFolders(root, cityDir); err != nil {
-		return nil, true, nil, err
+		return pathsOf(), true, nil, err
 	}
 	return pathsOf(), true, nil, nil
 }
@@ -760,12 +760,13 @@ func (r *receiver) unpack(dl relay.Delivery, label envelope.Label, m envelope.Ma
 	if !found {
 		return unpacked{mail: m, form: asSent}, nil
 	}
-	files, refusal := parseFiles(block, label.ID)
 	if len(m.Body) > maxStoreBody {
 		// The bound the sending agent keeps. A mail without a block has none
 		// but the envelope's and the store's.
-		refusal = &filesRefusal{code: "over-bound", sentence: fmt.Sprintf("with them the mail is over the %d bytes a mail with files may have", maxStoreBody)}
+		over := &filesRefusal{code: "over-bound", sentence: fmt.Sprintf("with them the mail is over the %d bytes a mail with files may have", maxStoreBody)}
+		return refusedMail(m, text, over, asSent), nil
 	}
+	files, refusal := parseFiles(block, label.ID)
 	if refusal != nil {
 		return refusedMail(m, text, refusal, asSent), nil
 	}
@@ -779,6 +780,13 @@ func (r *receiver) unpack(dl relay.Delivery, label envelope.Label, m envelope.Ma
 	r.filesMu.Unlock()
 	if fresh {
 		r.folders.wrote(key, savedFolder{path: filepath.Join(root, label.From, mailFolder(label.ID)), mail: digest})
+		for i, f := range files {
+			line := fmt.Sprintf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", dl.Number, label.ID, label.From, filepath.Base(paths[i]), len(f.data), f.sum)
+			if sent := sentName(paths[i], f); sent != "" {
+				line += fmt.Sprintf(" sent=%q", sent)
+			}
+			r.log.printf("%s", line)
+		}
 	}
 	if err != nil {
 		return unpacked{}, err
@@ -792,15 +800,6 @@ func (r *receiver) unpack(dl relay.Delivery, label envelope.Label, m envelope.Ma
 		// the agent's to remove.
 		r.folders.end(key, digest)
 		return refusedMail(m, text, refusal, asSent, delivered), nil
-	}
-	if fresh {
-		for i, f := range files {
-			line := fmt.Sprintf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", dl.Number, label.ID, label.From, filepath.Base(paths[i]), len(f.data), f.sum)
-			if sent := sentName(paths[i], f); sent != "" {
-				line += fmt.Sprintf(" sent=%q", sent)
-			}
-			r.log.printf("%s", line)
-		}
 	}
 	return unpacked{mail: m, form: delivered, earlier: []mailForm{asSent}}, nil
 }

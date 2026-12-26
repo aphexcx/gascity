@@ -442,8 +442,9 @@ func TestAChangedFolderIsNeverRemoved(t *testing.T) {
 
 // A folder whose name could not be made durable is not taken as saved by the
 // next try either, wherever in the files folder's own path the sync failed:
-// the save succeeds only once every sync did. The first try still says it
-// wrote the folder, so the files do not outlive a mail that is then refused.
+// the save succeeds only once every sync did. The first try still says which
+// files it wrote, so they are logged and do not outlive a mail that is then
+// refused.
 func TestARetryRepeatsTheSyncThatFailed(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root opens a folder of any mode")
@@ -467,7 +468,7 @@ func TestARetryRepeatsTheSyncThatFailed(t *testing.T) {
 				}
 				return create(path, flag, perm)
 			}
-			if _, fresh, refusal, err := saveFiles(root, "hub", "M1", files); err == nil || !fresh || refusal != nil {
+			if paths, fresh, refusal, err := saveFiles(root, "hub", "M1", files); err == nil || !fresh || refusal != nil || len(paths) != 1 {
 				t.Errorf("a save whose folder could not be synced: fresh %v, refusal %+v, %v", fresh, refusal, err)
 			}
 			if _, fresh, refusal, err := saveFiles(root, "hub", "M1", files); err == nil || fresh || refusal != nil {
