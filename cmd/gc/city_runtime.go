@@ -204,6 +204,7 @@ type CityRuntime struct {
 	asyncStartLimiter  *asyncStartLimiter
 	asyncStarts        asyncStartTracker
 	asyncStops         asyncStartTracker
+	dependencyMisses   dependencyMisses
 	demandSnapshot     *runtimeDemandSnapshot
 	// workStartGuards carries the pool start-failure policy's shared guards
 	// (the once-per-bead miss log and the per-bead write mutex,
@@ -1442,18 +1443,19 @@ func (cr *CityRuntime) tick(
 		// addition to the authoritative /proc cwd scan. Real removal supersedes
 		// dry-run when both flags are set.
 		liveSessionDirs := liveSessionWorktreeDirs(sessionBeads)
-		report := reapClosedBeadWorktrees(cr.cityPath, cr.cfg, cr.rigBeadStores(), liveSessionDirs, !reapEnabled, cr.rec, cr.reapSkips, cr.stderr)
+		report := reapClosedBeadWorktrees(ctx, cr.cityPath, cr.cfg, cr.rigBeadStores(), liveSessionDirs, !reapEnabled, cr.rec, cr.reapSkips, cr.stderr)
 		recordPhase(TraceSiteControllerTickPhase, "reap_closed_bead_worktrees", phaseStart, map[string]any{
 			"reaped":    len(report.Reaped),
 			"protected": len(report.Protected),
 			"dry_run":   !reapEnabled,
+			"stopped":   ctx.Err() != nil,
 		})
 		// Agent-home worktree cleanup performs real removals, so it runs only
 		// when real reaping is enabled — never under dry-run.
 		if reapEnabled {
 			phaseStart = time.Now()
-			agentHomesReset := cleanupClosedBeadAgentHomeWorktrees(cr.cityPath, cr.cfg, cr.rigBeadStores(), cr.stderr)
-			recordPhase(TraceSiteControllerTickPhase, "cleanup_agent_home_worktrees", phaseStart, map[string]any{"reset": agentHomesReset})
+			agentHomesReset := cleanupClosedBeadAgentHomeWorktrees(ctx, cr.cityPath, cr.cfg, cr.rigBeadStores(), cr.stderr)
+			recordPhase(TraceSiteControllerTickPhase, "cleanup_agent_home_worktrees", phaseStart, map[string]any{"reset": agentHomesReset, "stopped": ctx.Err() != nil})
 		}
 	}
 	if ctx.Err() != nil {
@@ -1575,8 +1577,8 @@ func (cr *CityRuntime) tick(
 	// unsplit city it gets nothing and never touches the work store.
 	if graphStore := cr.graphBeadStore(); cr.wg != nil && graphStore.Store != nil && cr.wg.shouldRun(time.Now()) {
 		phaseStart = time.Now()
-		purged, gcErr := cr.wg.runGC(graphStore, cr.infraSessionLedger(), cr.mailBeadStore(), time.Now())
-		recordPhase(TraceSiteControllerTickPhase, "wisp_gc", phaseStart, map[string]any{"purged": purged})
+		purged, gcErr := cr.wg.runGC(ctx, graphStore, cr.infraSessionLedger(), cr.mailBeadStore(), time.Now())
+		recordPhase(TraceSiteControllerTickPhase, "wisp_gc", phaseStart, map[string]any{"purged": purged, "stopped": ctx.Err() != nil})
 		if gcErr != nil {
 			for _, line := range strings.Split(gcErr.Error(), "\n") {
 				if line == "" {
@@ -3001,6 +3003,8 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 		withAsyncStartFollowUp(cr.requestAsyncStartFollowUpTick),
 		withAsyncStartLimiter(cr.ensureAsyncStartLimiter()),
 		withAsyncStartTracker(&cr.asyncStarts),
+		withDependencyMisses(&cr.dependencyMisses),
+		withRowsReadAt(sessionBeads.ReadAt()),
 		withAsyncDrainAckStopTracker(&cr.asyncStops),
 		withMaxSessionAgeTracker(cr.mat),
 		withAssignedWorkDeferTracker(cr.adt),

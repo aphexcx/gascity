@@ -23,6 +23,7 @@ none requires per-city configuration.
 | **`cascade-nudge-on-blocker-close`** | **event `bead.closed`** | **Nudge dependents' assignees when a blocker bead closes** |
 | **`notify-on-human-gate-creation`** | **event `bead.created`** | **Mail + nudge the addressee when a human gate bead is created** |
 | **`renudge-stale-human-gates`** | **cooldown 5m** | **Re-mail + re-nudge the addressee of a human gate left open past a staleness threshold** |
+| **`report-unanswered-dialog`** | **event `session.dialog_unanswered`** | **Mail the escalation recipient about a session that stands at a dialog gc could not answer, once per standing** |
 
 The **event-driven nudge orders** are documented in detail below.
 

@@ -12,6 +12,12 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Upgrading Notes
 
+- **`gc mail send --notify` and `gc mail reply --notify` exit 4 when the mail is
+  stored but its recipient's turn could not be requested.** They exited 0 before,
+  unless `[dispatch] confirm = "on"`. A script that sends again after every
+  non-zero exit must treat 4 as sent, or the recipient gets the mail twice.
+  `--json` adds `notify` (`asked` or `failed`) and `notify_failures`.
+
 - **Delete any `[[orders.overrides]]` entry that names `wisp-compact`.** The
   core pack no longer ships that order (see Fixed). An override naming an
   order that no longer exists is a config error: `gc order` commands exit 1,
@@ -75,6 +81,16 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   hunks M1–M5 (citadel) / F-1–F-5 (jadegate).
 
 ### Fixed
+
+- Senders no longer wait on the nudge queue's lock behind its dead letters.
+  Every enqueue, claim and release re-read the bead of every dead letter with the
+  queue locked, up to two seconds each time. A dead letter's bead is now read
+  until it is seen closed, and never again. A mail's turn that still misses the
+  lock is asked for again for up to 40 seconds before the command gives up.
+
+- `gc mail send` to a configured agent without a session or a
+  `[[named_session]]` says so, and names the agent's sessions if it has any,
+  instead of `unknown recipient`.
 
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event

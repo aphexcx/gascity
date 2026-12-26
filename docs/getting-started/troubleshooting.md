@@ -714,7 +714,7 @@ environment, so set these at orchestrator start to customize routing:
   order) for an `assets/scripts/escalate.sh` override (default:
   `gastown maintenance bd core`). A pack earlier in the list wins.
 - `GC_ESCALATE_SEND_TIMEOUT_SECS` — wall-clock bound on one escalation
-  send (default: 30). The wake can outlive the send it follows, and
+  send (default: 60). The wake can outlive the send it follows, and
   escalations run inline in maintenance orders, so the bound keeps a slow
   wake from stalling the run that raised the alarm. `gc mail send` prints
   `Sent message` once the mail is written, before the wake. A bound that

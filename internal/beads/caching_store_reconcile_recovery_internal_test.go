@@ -562,3 +562,176 @@ func TestStoppedReconcileKeepsServingDependencies(t *testing.T) {
 		t.Errorf("after a pass the stop overtook, DepList read the store %d time(s), want the cache's answer", backing.depLists)
 	}
 }
+
+// TestReconcileLeavesARecordReopenedAfterItsRead pins the guards over a close a
+// read confirmed: a local write during the pass can be newer than the read that
+// says closed, and then the write wins, also while its refresh is under way.
+func TestReconcileLeavesARecordReopenedAfterItsRead(t *testing.T) {
+	t.Parallel()
+	open := "open"
+	reopen := func(cache *CachingStore, id string) error { return cache.Reopen(id) }
+	for _, tc := range []struct {
+		name     string
+		inFlight bool
+		reopen   func(cache *CachingStore, id string) error
+	}{
+		{"Reopen is done", false, reopen},
+		{"Reopen is in flight", true, reopen},
+		{"Update is in flight", true, func(cache *CachingStore, id string) error {
+			return cache.Update(id, UpdateOpts{Status: &open})
+		}},
+		{"Tx.Update is in flight", true, func(cache *CachingStore, id string) error {
+			return cache.Tx("reopen", func(tx Tx) error { return tx.Update(id, UpdateOpts{Status: &open}) })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mem := NewMemStore()
+			seed, err := mem.Create(Bead{Title: "reopened"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			backing := &getHookStore{Store: mem}
+			rec := &closeEventRecorder{}
+			cache := NewCachingStoreForTest(backing, rec.onChange(t))
+			if err := cache.Prime(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := mem.Close(seed.ID); err != nil {
+				t.Fatal(err)
+			}
+			// The cache holds the record as in progress, so that an Update to
+			// open reaches the store.
+			cache.mu.Lock()
+			held := cache.beads[seed.ID]
+			held.Status = "in_progress"
+			cache.beads[seed.ID] = held
+			cache.mu.Unlock()
+			reopened, merged := make(chan error, 1), make(chan struct{})
+			// The hook runs once the pass's read has its answer, the closed row.
+			backing.onGet = func(id string) {
+				if !tc.inFlight {
+					reopened <- tc.reopen(cache, id)
+					return
+				}
+				committed := make(chan struct{})
+				backing.onGet = func(string) { // the reopen's own refresh
+					close(committed)
+					<-merged
+				}
+				go func() { reopened <- tc.reopen(cache, id) }()
+				<-committed
+			}
+
+			cache.runReconciliation()
+			close(merged)
+			if err := <-reopened; err != nil {
+				t.Fatalf("reopening: %v", err)
+			}
+
+			if n := rec.count("bead.closed", seed.ID, ""); n != 0 {
+				t.Errorf("announced %d closes of a record that was reopened after the read, want none: %s", n, rec)
+			}
+			if b, err := cache.Get(seed.ID); err != nil || b.Status != "open" {
+				t.Errorf("Get = %q, %v, want the reopened record", b.Status, err)
+			}
+		})
+	}
+}
+
+// TestReconcileLeavesTheRowOfAnUnreadRecordAlone pins that a pass which did not
+// read a record does not write its older copy over what a live list has
+// installed and announced since.
+func TestReconcileLeavesTheRowOfAnUnreadRecordAlone(t *testing.T) {
+	t.Parallel()
+	mem := NewMemStore()
+	var seeds []string
+	for range 2 {
+		b, err := mem.Create(Bead{Title: "closed elsewhere"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seeds = append(seeds, b.ID)
+	}
+	backing := &getHookStore{Store: mem}
+	rec := &closeEventRecorder{}
+	cache := NewCachingStoreForTest(backing, rec.onChange(t))
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range seeds {
+		if err := mem.Close(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// During the pass's first read; the stop leaves the other record unread.
+	backing.onGet = func(string) {
+		if _, err := cache.List(ListQuery{Status: "open", Live: true}); err != nil {
+			t.Errorf("live List: %v", err)
+		}
+		cache.StopReconciler()
+	}
+
+	cache.runReconciliation()
+
+	for _, id := range seeds {
+		assertClosedExactlyOnce(t, rec, id, "after the pass")
+		if n := rec.count("bead.updated", id, "open"); n != 0 {
+			t.Errorf("announced %s as open after its close", id)
+		}
+	}
+	if held := cachedOpen(cache); len(held) != 0 {
+		t.Errorf("the cache holds %v as open, want none", held)
+	}
+}
+
+// TestReconcileKeepsTheDirtyMarkOfAnUnreadRecord pins that a cached row the
+// pass puts back because no read answered for it stays known-stale. With its
+// mark cleared the cache serves the stale row as current.
+func TestReconcileKeepsTheDirtyMarkOfAnUnreadRecord(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		unread func(cache *CachingStore, backing *droppingListStore, id string)
+	}{
+		{"its read failed", func(_ *CachingStore, backing *droppingListStore, id string) {
+			backing.getErr = map[string]error{id: errors.New("dolt: connection reset")}
+		}},
+		{"its read returned another record", func(_ *CachingStore, backing *droppingListStore, id string) {
+			backing.getOverride = map[string]Bead{id: {ID: "wrong-id", Status: "open"}}
+		}},
+		{"the stop came first", func(cache *CachingStore, _ *droppingListStore, _ string) { cache.StopReconciler() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mem := NewMemStore()
+			seed, err := mem.Create(Bead{Title: "closed elsewhere"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			backing := &droppingListStore{Store: mem}
+			cache := NewCachingStoreForTest(backing, nil)
+			if err := cache.Prime(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := mem.Close(seed.ID); err != nil {
+				t.Fatal(err)
+			}
+			cache.mu.Lock()
+			cache.markDirtyLocked(seed.ID)
+			cache.mu.Unlock()
+			tc.unread(cache, backing, seed.ID)
+
+			cache.runReconciliation()
+
+			assertStillCached(t, cache, []string{seed.ID})
+			if rows, ok := cache.CachedList(ListQuery{Status: "open"}); ok {
+				t.Errorf("the cache answers with %d open records, want it to decline: it knows its row is stale", len(rows))
+			}
+			backing.getErr, backing.getOverride = nil, nil
+			if rows, err := cache.List(ListQuery{Status: "open"}); err != nil || len(rows) != 0 {
+				t.Errorf("List = %d open records, %v, want none: the record is closed", len(rows), err)
+			}
+		})
+	}
+}
