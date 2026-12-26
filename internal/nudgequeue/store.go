@@ -274,12 +274,7 @@ func (s *Store) TerminalizeAll(items []Item, state, reason, commitBoundary strin
 	}
 	var errs error
 	for _, group := range groups {
-		ids := make([]string, 0, len(group))
-		for _, item := range group {
-			ids = append(ids, item.BeadID)
-		}
-		closed, err := s.store.CloseAll(ids, terminalUpdate(group[0], state, reason, commitBoundary, now))
-		if err == nil && closed == len(ids) {
+		if s.TerminalizeTogether(group, state, reason, commitBoundary, now) == nil {
 			continue
 		}
 		for _, item := range group {
@@ -287,6 +282,27 @@ func (s *Store) TerminalizeAll(items []Item, state, reason, commitBoundary strin
 		}
 	}
 	return errs
+}
+
+// TerminalizeTogether is Terminalize for items that share an outcome, the time of
+// their last attempt and its error, in one update and one close. It fails when
+// the store does not take all of them.
+func (s *Store) TerminalizeTogether(items []Item, state, reason, commitBoundary string, now time.Time) error {
+	if s == nil || s.store.Store == nil || len(items) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.BeadID)
+	}
+	closed, err := s.store.CloseAll(ids, terminalUpdate(items[0], state, reason, commitBoundary, now))
+	if err != nil {
+		return fmt.Errorf("closing the records of %d nudges: %w", len(ids), err)
+	}
+	if closed != len(ids) {
+		return fmt.Errorf("closing the records of %d nudges: the store closed %d", len(ids), closed)
+	}
+	return nil
 }
 
 func terminalUpdate(item Item, state, reason, commitBoundary string, now time.Time) map[string]string {
@@ -423,6 +439,37 @@ func (s *Store) ShadowHistorySince(since time.Time) ([]NudgeShadow, error) {
 			continue
 		}
 		shadows = append(shadows, shadow)
+	}
+	return shadows, nil
+}
+
+// ShadowsByBead returns the shadows that items name by their bead ids, by item id,
+// in one store read. An item is left out when its bead was not found or could not
+// be read, or belongs to another nudge.
+func (s *Store) ShadowsByBead(items []Item) (map[string]NudgeShadow, error) {
+	if s == nil || s.store.Store == nil {
+		return nil, nil
+	}
+	byBead := make(map[string]string, len(items))
+	var ids []string
+	for _, item := range items {
+		if beads.IsBatchReadID(item.BeadID) {
+			byBead[item.BeadID] = item.ID
+			ids = append(ids, item.BeadID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth, Live: true})
+	if err != nil && !beads.IsPartialResult(err) {
+		return nil, err
+	}
+	shadows := make(map[string]NudgeShadow, len(rows))
+	for _, b := range rows {
+		if shadow := decodeNudgeItem(b); shadow.ID != "" && shadow.ID == byBead[b.ID] {
+			shadows[shadow.ID] = shadow
+		}
 	}
 	return shadows, nil
 }

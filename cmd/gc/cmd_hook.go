@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/cacheexec"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/session"
@@ -183,12 +184,13 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	cmd.Stdout = &childOut
 	cmd.Stderr = stderr
 	cmd.WaitDelay = 2 * time.Second
-	prepareProviderOpCommand(cmd)
+	ended := prepareHookRunCommand(cmd)
 	disableProductMetricsForChild(cmd)
 	mailAckPlan := prepareHookRunMailAck(args, cmd)
 	defer mailAckPlan.Cleanup()
 
 	err = cmd.Run()
+	ended()
 	output, complete := cutHookOutput(childOut.Bytes(), outputEnd)
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
@@ -198,9 +200,10 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 		return 0
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		// Timed out: the child was killed mid-flight. Output it had not marked
-		// complete may be half a message and is discarded. Complete output is
-		// shown, because the child may already have recorded it as delivered.
+		// Timed out: the child was stopped mid-flight, whatever its status says.
+		// Output it had not marked complete may be half a message and is
+		// discarded. Complete output is shown, because the child may already have
+		// recorded it as delivered.
 		if complete {
 			_, _ = stdout.Write(output) //nolint:errcheck
 		}
@@ -276,6 +279,21 @@ func cmdHookWithFormat(args []string, inject bool, hookFormat string, stdout, st
 	return cmdHookWithOptions(args, hookCommandOptions{Inject: inject, HookFormat: hookFormat}, stdout, stderr)
 }
 
+// markHookClaim advertises store pressure to local maintenance without
+// touching the store or making a claim wait for an export. A killed worker's
+// marker is harmless because the order checks the PID before waiting.
+func markHookClaim(cityPath string, stderr io.Writer) func() {
+	dir := citylayout.RuntimePath(cityPath, "runtime", "hook-claims")
+	if err := os.MkdirAll(dir, 0o755); err == nil {
+		if marker, err := os.CreateTemp(dir, fmt.Sprintf("%d.", os.Getpid())); err == nil {
+			_ = marker.Close()
+			return func() { _ = os.Remove(marker.Name()) }
+		}
+	}
+	fmt.Fprintln(stderr, "gc hook: cannot signal active claim to archive maintenance") //nolint:errcheck
+	return func() {}
+}
+
 func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr io.Writer) int {
 	if opts.Inject {
 		return 0
@@ -314,6 +332,9 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	if opts.Claim {
+		defer markHookClaim(cityPath, stderr)()
 	}
 	cfg, err := loadCityConfig(cityPath, stderr)
 	if err != nil {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -58,8 +59,14 @@ mail sealed to it still opens. keygen contacts nobody.`,
 }
 
 func newSendCommand(getenv func(string) string) *cobra.Command {
+	return sendCommand(getenv, agent.Send)
+}
+
+// sendCommand is the send verb, handing the mail its arguments name to send.
+func sendCommand(getenv func(string) string, send func(context.Context, agent.Settings, agent.Deps, agent.Outgoing) (string, error)) *cobra.Command {
 	var from, subject, message string
 	var notify bool
+	var files []string
 	cmd := &cobra.Command{
 		Use:   "send <city>/<address>",
 		Short: "Seal a mail to a peer city and post it to the relay",
@@ -67,9 +74,20 @@ func newSendCommand(getenv func(string) string) *cobra.Command {
 key statement must verify under the peer's pinned signing key and must not be
 older than the newest one seen. Prints the mail's id.
 
+Each --file rides inside the sealed mail with its name, size and sha256. The
+receiving agent checks each sha256, saves the files in its state folder and
+files the mail with each file's path, size and sha256 in place of the files;
+an older receiving agent files them in base64 under the body instead. A mail
+carries at most 16 files, and the body with its files in base64 fits 131071
+bytes: about 94 KiB of files with an empty body. A file that does not fit,
+cannot be read, is not a regular file or has an unfit name refuses the whole
+mail before anything is sent.
+
 Use --notify only after the receiving relay agent and gc support sealed
 turn requests. Older agents cannot file mail with this flag. The relay's
-receipt confirms submission only. The recipient's city decides the turn.`,
+receipt confirms submission only. The recipient's city decides the turn.
+
+With --notify, an older receiving agent files neither the mail nor its files.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			s, err := resolveSettings(cmd, getenv)
@@ -79,8 +97,8 @@ receipt confirms submission only. The recipient's city decides the turn.`,
 			if from == "" {
 				from = defaultSender(getenv)
 			}
-			id, err := agent.Send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{
-				To: args[0], From: from, Subject: subject, Body: message, Notify: notify,
+			id, err := send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{
+				To: args[0], From: from, Subject: subject, Body: message, Notify: notify, Files: files,
 			})
 			if err != nil {
 				return err
@@ -94,6 +112,7 @@ receipt confirms submission only. The recipient's city decides the turn.`,
 	cmd.Flags().StringVarP(&subject, "subject", "s", "", "subject line (required)")
 	cmd.Flags().StringVarP(&message, "message", "m", "", "body text")
 	cmd.Flags().BoolVar(&notify, "notify", false, "request a turn if the recipient's wake list names this city (requires an updated receiver)")
+	cmd.Flags().StringArrayVar(&files, "file", nil, "a file the mail carries; repeat for more")
 	return cmd
 }
 
