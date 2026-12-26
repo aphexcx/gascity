@@ -470,6 +470,29 @@ func TestPoolStartBackoff_ParksAfterMaxFailuresWithOneMailAndNoStart(t *testing.
 	}
 }
 
+// The park reason is the last failure's line. When the failure before it said
+// something else, the park keeps that too: a provisioner's "in flight" on the
+// fifth start hid the refusal that had failed the first four.
+func TestPoolStartBackoff_ParkReasonKeepsTheEarlierFailure(t *testing.T) {
+	h := newPoolStartBackoffHarness(t, intPtr(3))
+	inFlight := errors.New("running pre_start: pre_start[0]: exit status 1; stderr: preparation IN FLIGHT")
+	for _, err := range []error{errPreStart, errPreStart, inFlight} {
+		h.tick(err, h.policy)
+		h.clk.Time = h.clk.Time.Add(10 * time.Minute)
+	}
+	const want = "preparation IN FLIGHT (the start before it: fatal: two branches match gp-fh5f)"
+	if got := h.meta(beadmeta.ParkReasonMetadataKey); got != want {
+		t.Fatalf("gc.park_reason = %q, want %q", got, want)
+	}
+	if got := h.meta(beadmeta.StartFailureMetadataKey); got != "preparation IN FLIGHT" {
+		t.Fatalf("gc.start_failure = %q, want the last failure alone", got)
+	}
+	mails := h.parkMails()
+	if len(mails) != 1 || !strings.Contains(mails[0].Body, want) {
+		t.Fatalf("park mails = %+v, want one naming both failures", mails)
+	}
+}
+
 // TestPoolStartBackoff_ResetOnCreationComplete is test (c): one confirmed
 // start (the CommitStartedPatch batch) clears the counter to zero.
 func TestPoolStartBackoff_ResetOnCreationComplete(t *testing.T) {

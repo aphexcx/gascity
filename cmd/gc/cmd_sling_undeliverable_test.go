@@ -104,8 +104,11 @@ func TestDefaultFormulaFallbackOnAssignedBeadIsSilentlyUndeliverable(t *testing.
 	// --- Part 1: the observed production behavior (passes today). ----------
 	// Documents the repro so a future reader can see the shape without
 	// re-deriving it from transcripts.
-	if code != 0 {
-		t.Fatalf("doSling returned %d, want 0 — repro requires the silent-success path; stderr=%s", code, errText)
+	if code != slingExitNotClaimable {
+		t.Fatalf("doSling returned %d, want %d: the ticket stays with %s; stderr=%s", code, slingExitNotClaimable, holder, errText)
+	}
+	if !strings.Contains(outText, `NOT CLAIMABLE: `+beadID+` is assigned to "`+holder+`"`) {
+		t.Fatalf("stdout = %q, want the line naming the assignee", outText)
 	}
 	if !strings.Contains(errText, "already has attached molecule "+moleculeID) {
 		t.Fatalf("stderr = %q, want the attachment conflict that triggers the fallback", errText)

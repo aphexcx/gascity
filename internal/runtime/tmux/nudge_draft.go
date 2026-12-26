@@ -392,9 +392,12 @@ func (t *Tmux) sendNudgeDraftSubmitSequence(target, message string, keys []strin
 // during the settle pause between two keys, and Enter on one picks its
 // highlighted option. A refused look is returned as it is, with no further key
 // sent.
+//
+// A leading Escape is left out while a turn runs (see submitKeysNow).
 func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []string, requireDetached bool, look func() error) (bool, error) {
 	condition := nudgeDraftDigestCondition(digest, requireDetached)
 	sent := false
+	keys = t.submitKeysNow(target, keys)
 	for i, key := range keys {
 		if i > 0 {
 			time.Sleep(nudgeSubmitKeySettle)

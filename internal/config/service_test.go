@@ -1,9 +1,12 @@
 package config
 
 import (
+	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/fsys"
 )
@@ -316,5 +319,64 @@ func TestValidateServicesRejectsSharedStateRootAcrossSources(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "shared state_root is only allowed within the same pack source") {
 		t.Fatalf("error = %v, want state_root collision rejection", err)
+	}
+}
+
+func TestValidateServicesDrainTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		wantErr string
+	}{
+		{value: ""},
+		{value: "25s"},
+		{value: "10m"},
+		{value: "5mins", wantErr: `service "chat": drain_timeout "5mins" is not a duration`},
+		{value: "0s", wantErr: `service "chat": drain_timeout must be above 0 and at most 10m0s, got "0s"`},
+		{value: "-1s", wantErr: `service "chat": drain_timeout must be above 0 and at most 10m0s, got "-1s"`},
+		{value: "10m1s", wantErr: `service "chat": drain_timeout must be above 0 and at most 10m0s, got "10m1s"`},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			err := ValidateServices([]Service{{
+				Name:         "chat",
+				Kind:         "proxy_process",
+				DrainTimeout: tc.value,
+				Process:      ServiceProcessConfig{Command: []string{"./run.sh"}},
+			}})
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateServices: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestPackServiceStatesItsDrainTimeout(t *testing.T) {
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"city.toml": "[workspace]\nname = \"demo\"\n",
+		"pack.toml": "[pack]\nname = \"demo\"\nschema = 2\n\n" +
+			"[[service]]\nname = \"chat\"\nkind = \"proxy_process\"\ndrain_timeout = \"5m\"\n[service.process]\ncommand = [\"./run.sh\"]\n\n" +
+			"[[service]]\nname = \"plain\"\nkind = \"proxy_process\"\n[service.process]\ncommand = [\"./run.sh\"]\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, _, err := LoadWithIncludes(fsys.OSFS{}, filepath.Join(dir, "city.toml"))
+	if err != nil {
+		t.Fatalf("LoadWithIncludes: %v", err)
+	}
+	got := map[string]time.Duration{}
+	for _, svc := range cfg.Services {
+		got[svc.Name] = svc.DrainTimeoutOr(10 * time.Second)
+	}
+	want := map[string]time.Duration{"chat": 5 * time.Minute, "plain": 10 * time.Second}
+	if !maps.Equal(got, want) {
+		t.Errorf("drain timeouts = %v, want %v", got, want)
 	}
 }

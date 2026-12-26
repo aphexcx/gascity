@@ -968,6 +968,47 @@ func TestNudgeLateTurnRails(t *testing.T) {
 			})
 		}
 	})
+	// An idle Codex gets Escape and then Enter, a working one Enter alone
+	// (submitKeysNow). Either way the mark goes out with the Enter, in the same
+	// tmux command, and never with the Escape, which submits nothing.
+	t.Run("Codex's Enter carries the mark", func(t *testing.T) {
+		const message, marked = "one more thing", "Enter with the mark"
+		for _, c := range []struct {
+			name string
+			turn codexTurn
+			want []string
+		}{
+			{"idle", codexIdle, []string{"Escape", marked}},
+			{"a turn on screen", codexTurnOnScreen, []string{marked}},
+			{"a turn in the title only", codexTurnInTitle, []string{marked}},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					tm, pane := newCodexPane(t)
+					pane.turn = c.turn
+					var sent []string
+					tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+						if i := slices.Index(args, "if-shell"); i >= 0 && strings.HasPrefix(args[i+5], "send-keys ") {
+							command, mark, _ := strings.Cut(args[i+5], " ; ")
+							key := command[strings.LastIndexByte(command, ' ')+1:]
+							if strings.HasSuffix(mark, " "+nudgeDraftSubmitOption+" "+runtime.NudgePayloadDigest(message)) {
+								key += " with the mark"
+							}
+							sent = append(sent, key)
+						}
+						return pane.exec(args)
+					}}
+					d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, pane.paste(""))
+					if err != nil || !slices.Equal(pane.submitted, []string{message}) {
+						t.Errorf("delivery=%+v err=%v submitted=%q; want the message run once", d, err, pane.submitted)
+					}
+					if !slices.Equal(sent, c.want) {
+						t.Errorf("submit keys = %q, want %q", sent, c.want)
+					}
+				})
+			})
+		}
+	})
 	// A delivery that ended unresolved stopped its replay for good
 	// (unresolvedNudgePayload). A later delivery does not overrule it.
 	t.Run("an unresolved delivery stays unresolved", func(t *testing.T) {
