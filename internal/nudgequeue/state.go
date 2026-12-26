@@ -64,6 +64,10 @@ type Item struct {
 	// recorded. Its text may have reached the session, so the next delivery
 	// says that it may be a repeat.
 	PossibleRepeat bool `json:"possible_repeat,omitempty"`
+	// ShadowSettled records that a maintenance pass has seen this dead letter's
+	// shadow bead closed, or gone. A closed shadow stays closed, so later passes
+	// do not read it again.
+	ShadowSettled bool `json:"shadow_settled,omitempty"`
 }
 
 // DeliveryIdentity identifies a stable batch independently of its text and
@@ -488,26 +492,33 @@ func ClaimFreshBatch(state *State, now time.Time, lease time.Duration, match fun
 	return claimed
 }
 
-// defaultLockWaitTimeout bounds how long WithState waits to acquire the
+// DefaultLockWait bounds how long WithState waits to acquire the
 // queue's exclusive flock before giving up with a descriptive error
 // (ga-2kzci3 FR1/FR2). Set to 4x nudgeEnqueueMaintenanceBudget (cmd/gc,
 // 2s), per NFR2 -- sized against normal uncontended turnaround, so it
 // doesn't false-trigger under ordinary contention while still failing fast
 // enough to diagnose in seconds, not the multi-minute hangs this fix
-// replaces. It is not a bound every holder respects: the supervisor sweep
-// runs against nudgeMaintenanceSweepBudget (cmd/gc, 5m) instead, and the
-// lazy bead-store open in nudgeMaintenanceStore.frontForState runs inside
-// the locked callback, before the first per-item deadline check, with no
-// budget of its own. A waiter can legitimately time out behind either.
-const defaultLockWaitTimeout = 8 * time.Second
+// replaces. A holder writes the queue file and, when it acknowledges or
+// supersedes a nudge, closes that nudge's shadow bead. The beads of dead letters
+// are closed after the lock is given back (cmd/gc, repairNudgeShadows).
+const DefaultLockWait = 8 * time.Second
+
+// ErrLockTimeout is in the error of a change whose wait for the queue lock ran
+// out. The change did not run and nothing was written, so it can be tried again.
+var ErrLockTimeout = errors.New("timed out")
 
 // WithState locks, loads, mutates, and atomically rewrites the queue state.
-// The wait to acquire the lock is bounded to defaultLockWaitTimeout
-// (ga-2kzci3 FR1/FR2); a caller that needs a different budget -- e.g. one
-// that must keep cycling other work under contention -- can call
-// withStateBounded directly instead.
+// The wait to acquire the lock is bounded to DefaultLockWait
+// (ga-2kzci3 FR1/FR2); a caller that needs a different budget uses
+// WithStateWait.
 func WithState(cityPath string, fn func(*State) error) error {
-	return withStateBounded(cityPath, defaultLockWaitTimeout, clock.Real{}, fn)
+	return WithStateWait(cityPath, DefaultLockWait, fn)
+}
+
+// WithStateWait is WithState with the caller's own limit on the wait for the
+// lock. When the limit passes, the error is an ErrLockTimeout.
+func WithStateWait(cityPath string, wait time.Duration, fn func(*State) error) error {
+	return withStateBounded(cityPath, wait, clock.Real{}, fn)
 }
 
 // nudgeQueueLockPollInterval is how often withStateBounded retries a
@@ -543,7 +554,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 			return fmt.Errorf("locking nudge queue: %w", lockErr)
 		}
 		if !clk.Now().Before(deadline) {
-			return fmt.Errorf("locking nudge queue: timed out waiting %s for lock", waitTimeout)
+			return fmt.Errorf("locking nudge queue: %w waiting %s for lock", ErrLockTimeout, waitTimeout)
 		}
 		// Deliberately real time while the deadline above is evaluated
 		// against clk: a caller passing a non-advancing clock.Fake against a

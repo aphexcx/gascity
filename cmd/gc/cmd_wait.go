@@ -907,21 +907,117 @@ func stampGlobalWaitLookupCapDiagnostics(sessFront *sessionpkg.Store, sessionBea
 	}
 }
 
-func loadWaitsForWakeState(sessFront *sessionpkg.Store, sessionBeads *sessionBeadSnapshot) ([]sessionpkg.WaitInfo, error) {
-	// Open sessions get per-session coverage; waits tied only to closed
-	// sessions can fall outside the newest global capped window under
-	// saturation, with cap diagnostics as the operator signal.
-	waits, seen, err := loadWaitsForOpenSessionsWithSeen(sessFront, sessionBeads)
-	if err != nil {
-		return nil, err
+// roundOpenWaits caches a controller round's open wait beads grouped by
+// session ID so prepare_wait_wake_state and dispatch_wait_nudges share one
+// store list instead of scanning WaitsForSession per open session twice per
+// round.
+type roundOpenWaits struct {
+	all       []sessionpkg.WaitInfo
+	bySession map[string][]sessionpkg.WaitInfo
+}
+
+func newRoundOpenWaits(waits []sessionpkg.WaitInfo) *roundOpenWaits {
+	cache := &roundOpenWaits{
+		all:       make([]sessionpkg.WaitInfo, 0, len(waits)),
+		bySession: make(map[string][]sessionpkg.WaitInfo),
+	}
+	seen := make(map[string]bool, len(waits))
+	for _, wait := range waits {
+		if seen[wait.ID] {
+			continue
+		}
+		seen[wait.ID] = true
+		cache.all = append(cache.all, wait)
+		if wait.SessionID != "" {
+			cache.bySession[wait.SessionID] = append(cache.bySession[wait.SessionID], wait)
+		}
+	}
+	return cache
+}
+
+func (c *roundOpenWaits) markReady(waitID string) {
+	if c == nil || waitID == "" {
+		return
+	}
+	for i := range c.all {
+		if c.all[i].ID == waitID {
+			c.all[i].State = waitStateReady
+			sid := c.all[i].SessionID
+			if sid != "" {
+				list := c.bySession[sid]
+				for j := range list {
+					if list[j].ID == waitID {
+						list[j].State = waitStateReady
+					}
+				}
+			}
+			return
+		}
+	}
+}
+
+func (c *roundOpenWaits) remove(waitID string) {
+	if c == nil || waitID == "" {
+		return
+	}
+	for i := range c.all {
+		if c.all[i].ID == waitID {
+			sid := c.all[i].SessionID
+			c.all = append(c.all[:i], c.all[i+1:]...)
+			if sid != "" {
+				list := c.bySession[sid]
+				for j := range list {
+					if list[j].ID == waitID {
+						c.bySession[sid] = append(list[:j], list[j+1:]...)
+						break
+					}
+				}
+			}
+			return
+		}
+	}
+}
+
+func (c *roundOpenWaits) forOpenSessions(sessionBeads *sessionBeadSnapshot) []sessionpkg.WaitInfo {
+	if c == nil || sessionBeads == nil || len(c.bySession) == 0 {
+		return nil
+	}
+	var waits []sessionpkg.WaitInfo
+	seen := make(map[string]bool)
+	for _, sessionInfo := range sessionBeads.OpenInfos() {
+		for _, wait := range c.bySession[sessionInfo.ID] {
+			if seen[wait.ID] {
+				continue
+			}
+			seen[wait.ID] = true
+			waits = append(waits, wait)
+		}
+	}
+	return waits
+}
+
+// loadRoundOpenWaits loads open waits for a controller round with a single
+// global gc:wait list in the uncapped steady state. Only when the global list
+// hits SessionWaitLookupLimit (saturation) does it fall back to per-session
+// lookups so open sessions keep full coverage and cap diagnostics fire.
+func loadRoundOpenWaits(sessFront *sessionpkg.Store, sessionBeads *sessionBeadSnapshot) (*roundOpenWaits, error) {
+	if !sessFront.Backed() {
+		return &roundOpenWaits{}, nil
 	}
 	globalWaits, err := sessFront.ListWaits("", "")
-	if err != nil {
-		if !isWaitLookupLimitError(err) {
-			return nil, err
-		}
+	if err == nil {
+		return newRoundOpenWaits(globalWaits), nil
+	}
+	if !isWaitLookupLimitError(err) {
+		return nil, err
+	}
+	if sessionBeads != nil {
 		stampGlobalWaitLookupCapDiagnostics(sessFront, sessionBeads, err, time.Now().UTC())
-		log.Printf("gc wait: global wake-state wait lookup failed; continuing with open-session waits: %v", err)
+	}
+	log.Printf("gc wait: global wake-state wait lookup failed; continuing with open-session waits: %v", err)
+	waits, seen, openErr := loadWaitsForOpenSessionsWithSeen(sessFront, sessionBeads)
+	if openErr != nil {
+		return nil, openErr
 	}
 	for _, wait := range globalWaits {
 		if seen[wait.ID] {
@@ -930,12 +1026,7 @@ func loadWaitsForWakeState(sessFront *sessionpkg.Store, sessionBeads *sessionBea
 		seen[wait.ID] = true
 		waits = append(waits, wait)
 	}
-	return waits, nil
-}
-
-func loadWaitsForOpenSessions(sessFront *sessionpkg.Store, sessionBeads *sessionBeadSnapshot) ([]sessionpkg.WaitInfo, error) {
-	waits, _, err := loadWaitsForOpenSessionsWithSeen(sessFront, sessionBeads)
-	return waits, err
+	return newRoundOpenWaits(waits), nil
 }
 
 func loadWaitsForOpenSessionsWithSeen(sessFront *sessionpkg.Store, sessionBeads *sessionBeadSnapshot) ([]sessionpkg.WaitInfo, map[string]bool, error) {
@@ -1115,18 +1206,24 @@ func prepareWaitWakeStateForCity(cityPath string, store beads.Store, now time.Ti
 }
 
 func prepareWaitWakeStateWithSnapshot(cityPath string, sessFront *sessionpkg.Store, dependencies waitDependencyReader, nudges beads.NudgesStore, now time.Time, sessionBeads *sessionBeadSnapshot) (map[string]bool, error) {
+	readyWaitSet, _, err := prepareWaitWakeStateWithWaits(cityPath, sessFront, dependencies, nudges, now, sessionBeads)
+	return readyWaitSet, err
+}
+
+func prepareWaitWakeStateWithWaits(cityPath string, sessFront *sessionpkg.Store, dependencies waitDependencyReader, nudges beads.NudgesStore, now time.Time, sessionBeads *sessionBeadSnapshot) (map[string]bool, *roundOpenWaits, error) {
 	nudgeState := loadWaitNudgeState(cityPath)
 	if sessionBeads == nil {
 		var err error
 		sessionBeads, err = loadSessionBeadSnapshot(sessFront.Store().Store)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	waits, err := loadWaitsForWakeState(sessFront, sessionBeads)
+	waitCache, err := loadRoundOpenWaits(sessFront, sessionBeads)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	waits := append([]sessionpkg.WaitInfo(nil), waitCache.all...)
 	readyWaitSet := make(map[string]bool)
 	for _, wait := range waits {
 		state := wait.State
@@ -1141,9 +1238,10 @@ func prepareWaitWakeStateWithSnapshot(cityPath string, sessFront *sessionpkg.Sto
 		if !ok {
 			if wait.RegisteredEpoch != "" {
 				var found bool
+				var err error
 				sessionInfo, found, err = lookupSessionBeadByIDInfo(sessFront, sessionID)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if !found {
 					continue
@@ -1154,17 +1252,19 @@ func prepareWaitWakeStateWithSnapshot(cityPath string, sessFront *sessionpkg.Sto
 		}
 		if epoch := wait.RegisteredEpoch; epoch != "" && sessionInfo.ContinuationEpoch != "" && epoch != sessionInfo.ContinuationEpoch {
 			if err := sessFront.CancelWait(wait.ID, now, "continuation-stale"); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
+			waitCache.remove(wait.ID)
 			if err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			continue
 		}
 		if sessionInfo.Closed {
 			if err := sessFront.CancelWait(wait.ID, now, "session-closed"); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
+			waitCache.remove(wait.ID)
 			continue
 		}
 		if !ok {
@@ -1173,10 +1273,11 @@ func prepareWaitWakeStateWithSnapshot(cityPath string, sessFront *sessionpkg.Sto
 		if expiresAt := wait.ExpiresAt; expiresAt != "" {
 			if ts, err := time.Parse(time.RFC3339, expiresAt); err == nil && !ts.After(now) {
 				if err := sessFront.ExpireWait(wait.ID, now); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
+				waitCache.remove(wait.ID)
 				if err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				continue
 			}
@@ -1186,11 +1287,12 @@ func prepareWaitWakeStateWithSnapshot(cityPath string, sessFront *sessionpkg.Sto
 			// itself is session-class. Route each to its own store; identity today.
 			done, err := finalizeReadyWaitFromNudge(sessFront, nudges, wait, now, &nudgeState)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if done {
+				waitCache.remove(wait.ID)
 				if err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				continue
 			}
@@ -1214,23 +1316,25 @@ func prepareWaitWakeStateWithSnapshot(cityPath string, sessFront *sessionpkg.Sto
 			}
 			if errors.Is(depErr, beads.ErrNotFound) {
 				if err := sessFront.FailWait(wait.ID, now, depErr.Error()); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
+				waitCache.remove(wait.ID)
 				if err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				continue
 			}
-			return nil, depErr
+			return nil, nil, depErr
 		}
 		if ready {
 			if err := sessFront.MarkWaitReady(wait.ID, now); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
+			waitCache.markReady(wait.ID)
 			readyWaitSet[sessionID] = true
 		}
 	}
-	return readyWaitSet, nil
+	return readyWaitSet, waitCache, nil
 }
 
 // lookupSessionBeadByIDInfo is the wait-diagnostic fallback that reads a single
@@ -1266,6 +1370,10 @@ func dispatchReadyWaitNudges(cityPath string, store beads.Store, _ runtime.Provi
 }
 
 func dispatchReadyWaitNudgesWithSnapshot(cityPath string, cfg *config.City, sessFront *sessionpkg.Store, nudges beads.NudgesStore, now time.Time, sessionBeads *sessionBeadSnapshot) error {
+	return dispatchReadyWaitNudgesWithWaits(cityPath, cfg, sessFront, nudges, now, sessionBeads, nil)
+}
+
+func dispatchReadyWaitNudgesWithWaits(cityPath string, cfg *config.City, sessFront *sessionpkg.Store, nudges beads.NudgesStore, now time.Time, sessionBeads *sessionBeadSnapshot, waitCache *roundOpenWaits) error {
 	nudgeState := loadWaitNudgeState(cityPath)
 	if sessionBeads == nil {
 		var err error
@@ -1274,10 +1382,14 @@ func dispatchReadyWaitNudgesWithSnapshot(cityPath string, cfg *config.City, sess
 			return err
 		}
 	}
-	waits, err := loadWaitsForOpenSessions(sessFront, sessionBeads)
-	if err != nil {
-		return err
+	if waitCache == nil {
+		var err error
+		waitCache, err = loadRoundOpenWaits(sessFront, sessionBeads)
+		if err != nil {
+			return err
+		}
 	}
+	waits := waitCache.forOpenSessions(sessionBeads)
 	for _, wait := range waits {
 		if wait.State != waitStateReady {
 			continue

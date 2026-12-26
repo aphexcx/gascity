@@ -183,3 +183,23 @@ func TestGetManyKeepsTheFirstRowOfAnID(t *testing.T) {
 		t.Errorf("answer = %+v, want the open message", answer)
 	}
 }
+
+// One id that is no bead id made a bd-backed store read all it holds.
+func TestGetManyAsksABdStoreForBeadIDsAlone(t *testing.T) {
+	var asked [][]string
+	store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+		asked = append(asked, args)
+		return []byte("[]"), nil
+	})
+	odd := []string{"gcm-1 gcm-2", "", "-all", "../gcm-3", "gcm-4,gcm-5"}
+	if _, err := New(store).GetMany(append(odd, "gcm-1", "gcm-1.2")); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 1 || !slices.Contains(asked[0], "gcm-1,gcm-1.2") {
+		t.Errorf("bd was asked %q, want one list of the two ids", asked)
+	}
+	asked = nil
+	if got, err := New(store).GetMany(odd); len(got) != 0 || err != nil || len(asked) != 0 {
+		t.Errorf("for no bead id: %v, %v after bd %q, want nothing and no bd", got, err, asked)
+	}
+}

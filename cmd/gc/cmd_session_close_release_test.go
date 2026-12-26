@@ -94,4 +94,7 @@ max_active_sessions = 1
 	if gotWork.Status != "open" {
 		t.Errorf("work bead Status = %q, want open (reset so the routed queue can re-pick it)", gotWork.Status)
 	}
+	if id, why := gotWork.Metadata["gc.ended_session_id"], gotWork.Metadata["gc.ended_session_reason"]; id != sessionBead.ID || why != "closed by gc session close" {
+		t.Errorf("work bead records session %q, ended because %q; want %q, closed by gc session close", id, why, sessionBead.ID)
+	}
 }

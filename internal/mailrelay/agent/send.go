@@ -34,10 +34,12 @@ var errUnfitMail = errors.New("refusing the mail")
 var errUnconfirmed = errors.New("the relay did not confirm the mail")
 
 // Outgoing is one mail to send. To is a peer's city id, a slash and an
-// address in that city; From is the sender's address in this city.
+// address in that city; From is the sender's address in this city. Files
+// are the paths of files the mail carries, read when it is sent.
 type Outgoing struct {
 	To, From, Subject, Body string
 	Notify                  bool
+	Files                   []string
 }
 
 // Send seals one mail to the peer's newest key and posts it to the relay.
@@ -90,7 +92,13 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	if rule, bad := contentViolation(m.From, mail.CheckEnvelopeText(m.Subject, m.Body)); bad {
 		return "", fmt.Errorf("%w: %s", errUnfitMail, rule.text)
 	}
-	if len(m.Subject)+len(m.Body) > envelope.MaxMailSize {
+	// Each mail gets a fresh random id, which also binds its files block.
+	id := rand.Text()
+	body, err := withFiles(m.Body, id, m.Files)
+	if err != nil {
+		return "", err
+	}
+	if len(m.Subject)+len(body) > envelope.MaxMailSize {
 		return "", fmt.Errorf("sealing mail: %w", envelope.ErrSize)
 	}
 	if len(m.From) > math.MaxUint16 || len(address) > math.MaxUint16 {
@@ -106,10 +114,10 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	}
 	// Store restrictions come after address and pin checks, before any
 	// state change or request for the peer's encryption key.
-	if violation := mail.CheckStoreArgs(m.Subject, m.Body); violation != nil {
+	if violation := mail.CheckStoreArgs(m.Subject, body); violation != nil {
 		return "", fmt.Errorf("%w: %s", errUnfitMail, violation.Detail)
 	}
-	if len(m.Body) > maxStoreBody {
+	if len(body) > maxStoreBody {
 		return "", fmt.Errorf("%w: the body exceeds the receiving store's limit of %d bytes", errUnfitMail, maxStoreBody)
 	}
 	if err := ensureStateDir(x.s.StateDir); err != nil {
@@ -119,10 +127,9 @@ func (x *sender) send(ctx context.Context, m Outgoing) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	id := rand.Text()
 	label := envelope.Label{Version: envelope.Version, ID: id, From: x.s.City, To: peer, Sent: x.now().Unix()}
 	env, err := envelope.Seal(label, envelope.Mail{
-		From: m.From, To: address, Subject: m.Subject, Body: m.Body, ID: id, Notify: m.Notify,
+		From: m.From, To: address, Subject: m.Subject, Body: body, ID: id, Notify: m.Notify,
 	}, x.signer, stmt.PublicKey)
 	if err != nil {
 		return "", fmt.Errorf("sealing mail: %w", err)

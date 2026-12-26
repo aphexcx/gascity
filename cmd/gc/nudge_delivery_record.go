@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -19,7 +20,8 @@ import (
 //
 //   - The queue's own files are the record. The nudges' shadow beads are closed
 //     after it, and one that cannot be closed is owed (State.DeliveredShadows),
-//     never a reason to send the text again.
+//     never a reason to send the text again. The nudge of a wait that a prompt
+//     hook has shown is the one exception (settleHookWaits).
 //   - A process that could not write the queue remembers the delivery and
 //     records it with the next change it makes to the queue, a claim included
 //     (withNudgeQueueState).
@@ -148,40 +150,74 @@ func recordNudgeDelivery(cityPath string, ids []string, outcome, commitBoundary,
 		rememberNudgeDelivery(cityPath, d)
 		return fmt.Errorf("recording the delivery of %d nudges: %w", len(ids), err)
 	}
-	if len(owed) == 0 {
-		return nil
-	}
 	maint := nudgeMaintenanceStore{cityPath: cityPath}
 	defer maint.close() //nolint:errcheck // best-effort
-	maint.ensureOpen()
-	warnNudgeShadowsLeft(closeOwedNudgeShadows(cityPath, maint.front, owed, d.at))
+	if len(owed) > 0 {
+		maint.ensureOpen()
+		warnNudgeShadowsLeft(closeOwedNudgeShadows(cityPath, maint.front, owed, d.at))
+	}
+	maint.repairShadows(d.at, clock.Real{})
 	return nil
 }
 
-// ackHookNudges records what a prompt hook has handed over, and then closes the
-// nudges' shadow beads in one batch. The hook can be stopped at any moment, and
+// ackHookNudges records what a prompt hook has shown, and returns the shadow
+// beads it leaves to closeHookNudges. The hook can be stopped at any moment, and
 // gc hook run shows its output all the same, because that is complete by now
-// (endHookOutput). So the record comes before everything that can be slow: a
-// hook stopped before it leaves the nudges claimed, and they are shown again.
-// The queue's maintenance is left to others, as in claimHookNudgesForTarget.
-func ackHookNudges(target nudgeTarget, store beads.NudgesStore, items []queuedNudge) error {
-	d := nudgeDelivery{ids: queuedNudgeIDs(items), recipient: target.sessionID, outcome: "accepted_for_injection", commitBoundary: "hook-transport-accepted", at: time.Now()}
+// (endHookOutput). So the record comes before everything that can be slow, in the
+// same step as the output (hookStep): a hook killed before it leaves the nudges
+// claimed, and they are shown again. The queue's maintenance is left to others,
+// as in claimHookNudgesForTarget. The nudges of waits are for settleHookWaits.
+func ackHookNudges(cityPath string, shown []queuedNudge, recipient string) ([]nudgequeue.DeliveredShadow, error) {
+	if len(shown) == 0 {
+		return nil, nil
+	}
+	d := nudgeDelivery{ids: queuedNudgeIDs(shown), recipient: recipient, outcome: hookNudgeOutcome, commitBoundary: hookNudgeCommitBoundary, at: time.Now()}
 	var owed []nudgequeue.DeliveredShadow
-	if err := withNudgeQueueState(target.cityPath, func(state *nudgeQueueState) error {
+	err := withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
 		owed = d.record(state)
 		return nil
-	}); err != nil {
-		return err
+	})
+	return owed, err
+}
+
+// closeHookNudges closes the shadow beads of the nudges a prompt hook has shown,
+// in one batch. One that cannot be closed stays owed.
+func closeHookNudges(cityPath string, store beads.NudgesStore, shown []queuedNudge, owed []nudgequeue.DeliveredShadow) {
+	if store.Store == nil || len(shown) == 0 {
+		return
 	}
-	if store.Store == nil {
-		return nil
-	}
-	err := nudgeFrontDoor(store).TerminalizeAll(items, d.outcome, "", d.commitBoundary, d.at)
+	err := nudgeFrontDoor(store).TerminalizeAll(shown, hookNudgeOutcome, "", hookNudgeCommitBoundary, time.Now())
 	if err == nil {
-		err = strikeNudgeShadows(target.cityPath, owed, nil)
+		err = strikeNudgeShadows(cityPath, owed, nil)
 	}
 	warnNudgeShadowsLeft(err)
-	return nil
+}
+
+// splitWaitNudges separates the nudges of waits from the others.
+func splitWaitNudges(items []queuedNudge) (others, waits []queuedNudge) {
+	for _, item := range items {
+		if item.Source == "wait" {
+			waits = append(waits, item)
+		} else {
+			others = append(others, item)
+		}
+	}
+	return others, waits
+}
+
+// settleHookWaits records that a prompt hook has shown the nudges of waits. Such
+// a nudge leaves the queue only when its bead is closed: a hook that is stopped,
+// or whose store fails, while it closes the bead leaves the nudge claimed. It
+// comes back when the claim runs out, with the note of a possible repeat.
+func settleHookWaits(cityPath string, store beads.NudgesStore, waits []queuedNudge, recipient string) error {
+	if err := nudgeFrontDoor(store).TerminalizeAll(waits, hookNudgeOutcome, "", hookNudgeCommitBoundary, time.Now()); err != nil {
+		return err
+	}
+	owed, err := ackHookNudges(cityPath, waits, recipient)
+	if err != nil || store.Store == nil {
+		return err
+	}
+	return strikeNudgeShadows(cityPath, owed, nil)
 }
 
 func warnNudgeShadowsLeft(err error) {

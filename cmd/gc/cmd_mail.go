@@ -34,7 +34,8 @@ import (
 // the ID of the message the nudge announces. messageID lets the queued nudge
 // carry a re-checkable reference, so delivery-time re-validation can withdraw
 // it if the message is read or gone by then (gastownhall/gascity#5321).
-// Errors are non-fatal.
+// An error leaves the mail stored; the command reports it with an exit code of
+// its own (mailNotifyFailedExitCode).
 type nudgeFunc func(recipient, messageID string) error
 
 const (
@@ -83,8 +84,14 @@ type mailActionResult struct {
 	Count         *int                 `json:"count,omitempty"`
 	AlreadyDone   bool                 `json:"already_done,omitempty"`
 	Notified      bool                 `json:"notified,omitempty"`
-	City          string               `json:"city,omitempty"`
-	DryRun        bool                 `json:"dry_run,omitempty"`
+	// Notify is "asked" when a turn was requested for the stored mail and
+	// "failed" when --notify wanted one that was not; NotifyFailures then
+	// lists each such mail. Both are absent when no turn was wanted, and for mail
+	// to another city, which answers with Notified alone.
+	Notify         string              `json:"notify,omitempty"`
+	NotifyFailures []mailNotifyFailure `json:"notify_failures,omitempty"`
+	City           string              `json:"city,omitempty"`
+	DryRun         bool                `json:"dry_run,omitempty"`
 }
 
 type mailMessageSummary struct {
@@ -126,7 +133,7 @@ func newMailNudgeFunc(sender string) nudgeFunc {
 		if err != nil {
 			return err
 		}
-		return sendMailNotify(target, sender, messageID)
+		return sendMailNotify(target, sender, messageID, nil)
 	}
 }
 
@@ -142,7 +149,7 @@ hooks to deliver mail notifications into agent prompts.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
-				fmt.Fprintln(stderr, "gc mail: missing subcommand (archive, check, count, delete, inbox, mark-read, mark-unread, notify, peek, read, reply, send, thread)") //nolint:errcheck // best-effort stderr
+				fmt.Fprintln(stderr, "gc mail: missing subcommand (archive, check, count, delete, inbox, mark-read, mark-unread, notify, peek, read, reply, send, sent, status, thread)") //nolint:errcheck // best-effort stderr
 			} else {
 				fmt.Fprintf(stderr, "gc mail: unknown subcommand %q\n", args[0]) //nolint:errcheck // best-effort stderr
 			}
@@ -162,6 +169,8 @@ hooks to deliver mail notifications into agent prompts.`,
 		newMailPeekCmd(stdout, stderr),
 		newMailReadCmd(stdout, stderr),
 		newMailReplyCmd(stdout, stderr),
+		newMailSentCmd(stdout, stderr),
+		newMailStatusCmd(stdout, stderr),
 		newMailThreadCmd(stdout, stderr),
 	)
 	return cmd
@@ -747,6 +756,12 @@ func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, 
 // in archivable, the auto handoffs that go once they have been shown.
 func injectMail(mp mail.Provider, target resolvedMailTarget, hookFormat string, messages, archivable []mail.Message, stdout, stderr io.Writer) {
 	out, shown, afterWrite := prepareMailCheckInjection(target, hookFormat, messages)
+	if out != "" && out == formatInjectOutput(messages) {
+		// hook_text left the plain unread block: [dispatch] confirm may
+		// reorder it. With confirm off this returns the same block and
+		// preview set.
+		out, shown = prepareMailCheckInjectWithConfirm(messages)
+	}
 	if out == "" {
 		return
 	}
@@ -758,6 +773,7 @@ func injectMail(mp mail.Provider, target resolvedMailTarget, hookFormat string, 
 	if afterWrite != nil {
 		afterWrite()
 	}
+	recordHookMailAckCandidates(shown)
 	may := make(map[string]bool, len(archivable))
 	for _, msg := range archivable {
 		may[msg.ID] = true
@@ -1569,6 +1585,7 @@ func newMailSendCmd(stdout, stderr io.Writer) *cobra.Command {
 	var all bool
 	var from string
 	var to string
+	var ticket string
 	var subject string
 	var message string
 	var jsonOut bool
@@ -1590,14 +1607,17 @@ gc reads standard input only for -m -, so a body of several lines goes in a
 here-document after -m -. A send given no body while text waits on standard
 input is refused, not sent without it; a subject-only send is otherwise fine.
 Use --all to broadcast to all live sessions (excluding sender and "human").
+A recipient is a session, or a [[named_session]], whose mailbox is kept while no
+session runs. Mail to a configured agent that is neither is refused, with its
+state or the names it can be mailed as.
 
 Use --dedup <key> for repeating notifications (patrol and cooldown orders
 that re-detect the same condition every run): the send is suppressed while
 a previous message with the same key is still live (un-archived) in the same
 mailbox, and an alias and the session behind it count as one mailbox.
-Suppression exits 0. Once the recipient archives the message the stream may
-alert again; senders that want a longer re-alert cadence keep their own
-last-sent state. Dedup needs a provider that can query its own message
+Suppression exits 0 and asks for no turn. Once the recipient archives the
+message the stream may alert again; senders that want a longer re-alert cadence
+keep their own last-sent state. Dedup needs a provider that can query its own message
 history. The built-in provider can; one that cannot sends normally and says
 so on stderr, because a duplicate notification beats a dropped one.
 
@@ -1610,7 +1630,10 @@ if it has a session whose alias equals that string (a rig named after the
 sending city) the message binds to that session — do not name a rig after a
 city that mails you. Use --notify to ask the receiving city for a recipient
 turn after delivery. An older peer still receives the mail. With --notify,
---json reports whether the peer accepted the turn request. --all is local only.`,
+--json reports whether the peer accepted the turn request; the exit code does
+not. --all is local only.
+
+` + mailExitCodesHelp,
 		Example: `  gc mail send mayor "Build is green"
   gc mail send mayor -s "Build is green"
   gc mail send myrig/reviewer -s "Need investigation" -m "Attach logs from the last failed run"
@@ -1626,7 +1649,7 @@ turn after delivery. An older peer still receives the mail. With --notify,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			addressArgs := 1
-			if to != "" || all {
+			if to != "" || ticket != "" || all {
 				addressArgs = 0
 			}
 			body := message
@@ -1644,11 +1667,11 @@ turn after delivery. An older peer still receives the mail. With --notify,
 					return writeMailBodyRefusal(err, jsonOut, stdout, stderr)
 				}
 			}
-			code := cmdMailSendJSON(args, notify, all, from, to, subject, body, dedupKey, jsonOut, stdout, stderr)
-			if code != 0 {
-				return errExit
+			if ticket != "" {
+				return exitForCode(cmdMailSendByTicket(args, notify, from, ticket, subject, body, dedupKey, jsonOut, stdout, stderr))
 			}
-			return nil
+			code := cmdMailSendJSON(args, notify, all, from, to, subject, body, dedupKey, jsonOut, stdout, stderr)
+			return exitForCode(code)
 		},
 	}
 	cmd.Flags().BoolVar(&notify, "notify", false, "request a recipient turn (including a managed wake if not running), even with earlier unread mail")
@@ -1657,11 +1680,14 @@ turn after delivery. An older peer still receives the mail. With --notify,
 	cmd.Flags().BoolVar(&all, "all", false, "broadcast to all live sessions (excludes sender and human)")
 	cmd.Flags().StringVar(&from, "from", "", "sender identity (default: $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or \"human\")")
 	cmd.Flags().StringVar(&to, "to", "", "recipient address (alternative to positional argument)")
+	cmd.Flags().StringVar(&ticket, "ticket", "", "address the live session currently holding this ticket")
 	cmd.Flags().StringVarP(&subject, "subject", "s", "", "message subject line")
 	cmd.Flags().StringVarP(&message, "message", "m", "", `message body text ("-" reads it from standard input)`)
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSONL result")
 	cmd.Flags().StringVar(&dedupKey, "dedup", "", "suppress the send while a live message with this dedup key is in the same mailbox (provider permitting)")
 	cmd.MarkFlagsMutuallyExclusive("to", "all")
+	cmd.MarkFlagsMutuallyExclusive("ticket", "to")
+	cmd.MarkFlagsMutuallyExclusive("ticket", "all")
 	cmd.MarkFlagsMutuallyExclusive("dedup", "all")
 	return cmd
 }
@@ -1747,12 +1773,15 @@ func newMailReplyCmd(stdout, stderr io.Writer) *cobra.Command {
 
 Local replies inherit the original thread ID. A From of the form CITY/AGENT
 that is not a sender of this city is answered in CITY: the reply starts a new
-message in that city's inbox through the context whose city is CITY. The From
-alone chooses the city, so the answer goes to the city the From names, which
-may not be the city the mail came from. A sender name that contains a slash is
-read as CITY/AGENT. A From that a session or a configured agent of this city
-sent is answered here. If no context matches, two match, or the From also
-matches a local rig or session, the command exits with an error before sending.
+message in that city's inbox through the context whose city is CITY. If no
+context's city is CITY and CITY is the id of the registered key that delivered
+the mail, the reply goes through the context named CITY, and one leading
+"<that context's city>/" is dropped from AGENT. Otherwise the From alone
+chooses the city, so the answer goes to the city the From names, which may not
+be the city the mail came from. A sender name that contains a slash is read as
+CITY/AGENT. A From that a session or a configured agent of this city sent is
+answered here. If no context matches, two match, or the From also matches a
+local rig or session, the command exits with an error before sending.
 To choose the destination yourself, use gc --context CITY mail send AGENT.
 An unqualified From override is indistinguishable from local mail.
 A qualified override is trusted as written.
@@ -1768,7 +1797,9 @@ here-document after -m -.
 
 With --context/--city-url, the message ID and its thread belong to the
 selected city. Both remote delivery modes use the sender
-"<local city>/<identity>" and require replying without --notify.`,
+"<local city>/<identity>" and require replying without --notify.
+
+` + mailExitCodesHelp,
 		Example: `  gc mail reply gc-42 -m "Merged in #12"
   gc mail reply gc-42 words after the id are the body
   gc mail reply gc-42 -s "Re: review" -m - <<'EOF'
@@ -1798,10 +1829,7 @@ selected city. Both remote delivery modes use the sender
 			} else {
 				code = cmdMailReply(args, subject, body, notify, stdout, stderr)
 			}
-			if code != 0 {
-				return errExit
-			}
-			return nil
+			return exitForCode(code)
 		},
 	}
 	cmd.Flags().StringVarP(&subject, "subject", "s", "", "reply subject line")
@@ -2010,7 +2038,9 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 
 	var nf nudgeFunc
 	if notify && store != nil {
-		nf = newMailNudgeFunc(sender)
+		nf = newSenderNudgeFunc(sender, "gc mail send", stderr)
+	} else if notify {
+		nf = noStoreNudgeFunc(err)
 	}
 
 	// When --to is set, prepend it to args so doMailSend sees [to, body].
@@ -2040,6 +2070,12 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 	}
 	if !all && len(args) > 0 && store != nil {
 		canonicalTo, err := resolveMailRecipientIdentityCached(cityPath, cfg, sessStore, args[0], idCache)
+		if errors.Is(err, session.ErrSessionNotFound) {
+			if refusal := configuredAgentWithoutMailbox(cityPath, cfg, sessStore, args[0], idCache); refusal != "" {
+				writeMailConfirmRefusal("gc mail send", "not sent: "+refusal, jsonOut, stdout, stderr)
+				return 1
+			}
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "gc mail send: unknown recipient %q: %v\n", args[0], err) //nolint:errcheck // best-effort stderr
 			return 1
@@ -2048,6 +2084,16 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 		if validRecipients != nil {
 			validRecipients[canonicalTo] = true
 		}
+	}
+
+	var sendConfirm *mailSendConfirmState
+	if !all && len(args) > 0 && store != nil {
+		var preCode int
+		sendConfirm, preCode = prepareMailSendConfirm(cityPath, cfg, store, sessStore, sender, senderID, args[0], all, notify, jsonOut, stdout, stderr)
+		if preCode != 0 {
+			return preCode
+		}
+		sendConfirm.applyRecipientOverride(args, validRecipients)
 	}
 
 	if all {
@@ -2060,7 +2106,7 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 	if !notify {
 		list = newLocalMailWake(cityPath, cfg, store, sessStore, mp, sender, senderID, "gc mail send", stderr, time.Now)
 	}
-	return doMailSendWithWake(mp, rec, validRecipients, sender, args, nf, dedupKey, jsonOut, stdout, stderr, list)
+	return doMailSendWithConfirm(mp, rec, validRecipients, sender, args, nf, dedupKey, jsonOut, stdout, stderr, list, sendConfirm)
 }
 
 // doMailSend creates a message addressed to a recipient. args is [to, subject, body]
@@ -2079,6 +2125,10 @@ func doMailSendJSON(mp mail.Provider, rec events.Recorder, validRecipients map[s
 }
 
 func doMailSendWithWake(mp mail.Provider, rec events.Recorder, validRecipients map[string]bool, sender string, args []string, nudgeFn nudgeFunc, dedupKey string, jsonOut bool, stdout, stderr io.Writer, list localMailWake) int {
+	return doMailSendWithConfirm(mp, rec, validRecipients, sender, args, nudgeFn, dedupKey, jsonOut, stdout, stderr, list, nil)
+}
+
+func doMailSendWithConfirm(mp mail.Provider, rec events.Recorder, validRecipients map[string]bool, sender string, args []string, nudgeFn nudgeFunc, dedupKey string, jsonOut bool, stdout, stderr io.Writer, list localMailWake, confirm *mailSendConfirmState) int {
 	if len(args) < 2 {
 		fmt.Fprintln(stderr, "gc mail send: usage: gc mail send <to> <body>  OR  gc mail send <to> -s <subject> [-m <body>]") //nolint:errcheck // best-effort stderr
 		return 1
@@ -2141,16 +2191,15 @@ func doMailSendWithWake(mp mail.Provider, rec events.Recorder, validRecipients m
 	if !jsonOut {
 		fmt.Fprintf(stdout, "Sent message %s to %s\n", m.ID, to) //nolint:errcheck // best-effort stdout
 	}
+	confirm.onStored(m, stdout, jsonOut)
 
 	// Nudge recipient if requested and recipient is not human.
 	notice := m
 	notice.To = to
-	notified := notifyStoredMail(notice, nudgeFn, list, "gc mail send", stderr)
-	if jsonOut {
-		summary := summarizeMailMessage(m)
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", ID: m.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified})
-	}
-	return 0
+	asked, failure := notifyStoredMail(notice, nudgeFn, list)
+	confirm.onNotifyResult(m, asked)
+	summary := summarizeMailMessage(m)
+	return finishStoredMail("gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", ID: m.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1)}, asked, failure, jsonOut, stdout, stderr)
 }
 
 // doMailSendAll broadcasts a message to all live session mailboxes (excluding the
@@ -2189,7 +2238,8 @@ func doMailSendAllJSON(mp mail.Provider, rec events.Recorder, validRecipients ma
 	}
 
 	var sent []mailMessageSummary
-	notified := false
+	var failures []mailNotifyFailure
+	asked := false
 	for _, to := range recipients {
 		m, err := mp.Send(sender, to, subject, body)
 		if err != nil {
@@ -2211,15 +2261,13 @@ func doMailSendAllJSON(mp mail.Provider, rec events.Recorder, validRecipients ma
 		if nudgeFn != nil {
 			if err := nudgeFn(to, m.ID); err != nil {
 				fmt.Fprintf(stderr, "gc mail send --all: nudge %s failed: %v\n", to, err) //nolint:errcheck // best-effort stderr
+				failures = append(failures, newMailNotifyFailure(m.ID, to, err))
 			} else {
-				notified = true
+				asked = true
 			}
 		}
 	}
-	if jsonOut {
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", Messages: sent, Count: intRef(len(sent)), Notified: notified})
-	}
-	return 0
+	return finishBroadcast(mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", Messages: sent, Count: intRef(len(sent))}, asked, failures, jsonOut, stdout, stderr)
 }
 
 // cmdMailInbox is the CLI entry point for checking the inbox.
@@ -2321,6 +2369,9 @@ func cmdMailReadWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer) 
 		return code
 	}
 	rec := openCityRecorder(stderr)
+	if code, handled := tryMailReadWithConfirm(mp, rec, args, jsonOut, stdout, stderr); handled {
+		return code
+	}
 	return doMailReadWithJSON(mp, rec, args, jsonOut, stdout, stderr)
 }
 
@@ -2569,18 +2620,37 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 	rec := openCityRecorder(stderr)
 	var nf nudgeFunc
 	if notify && store != nil {
-		nf = newMailNudgeFunc(sender)
-	} else if notify && strings.HasPrefix(providerName, "exec:") && notifySetupErr != nil {
-		fmt.Fprintf(stderr, "gc mail reply: --notify requested but no city store available; nudge skipped: %v\n", notifySetupErr) //nolint:errcheck // best-effort stderr
+		nf = newSenderNudgeFunc(sender, "gc mail reply", stderr)
+	} else if notify {
+		nf = noStoreNudgeFunc(notifySetupErr)
 	}
 
 	var list localMailWake
 	if !notify {
 		list = newLocalMailWake(cityPath, cfg, store, sessions, mp, sender, senderID, "gc mail reply", stderr, time.Now)
 	}
-	code = doMailReplyWithWake(mp, rec, args[0], sender, subject, body, nf, jsonOut, stdout, stderr, list)
-	if code == 0 && routeWarnings.Len() != 0 {
+	replyConfirm, preCode := prepareMailReplyConfirm(cityPath, cfg, store, sessions, original, sender, senderID, notify, jsonOut, stdout, stderr)
+	if preCode != 0 {
+		return preCode
+	}
+	// The warnings belong to a reply that was stored, and come before the turn
+	// is asked for: a turn that fails has the last line.
+	warnRoute := func() {
 		fmt.Fprint(stderr, routeWarnings.String()) //nolint:errcheck // best-effort stderr
+		routeWarnings.Reset()
+	}
+	if ask := nf; ask != nil {
+		nf = func(recipient, messageID string) error {
+			warnRoute()
+			return ask(recipient, messageID)
+		}
+	}
+	if replyConfirm != nil && replyConfirm.overrideTo != "" {
+		return sendRedirectedReplyMessage(mp, rec, original, sender, subject, body, nf, list, replyConfirm, jsonOut, stdout, stderr)
+	}
+	code = doMailReplyWithConfirm(mp, rec, args[0], sender, subject, body, nf, jsonOut, stdout, stderr, list, replyConfirm)
+	if code == 0 {
+		warnRoute()
 	}
 	return code
 }
@@ -2595,6 +2665,10 @@ func doMailReplyJSON(mp mail.Provider, rec events.Recorder, id, sender, subject,
 }
 
 func doMailReplyWithWake(mp mail.Provider, rec events.Recorder, id, sender, subject, body string, nudgeFn nudgeFunc, jsonOut bool, stdout, stderr io.Writer, list localMailWake) int {
+	return doMailReplyWithConfirm(mp, rec, id, sender, subject, body, nudgeFn, jsonOut, stdout, stderr, list, nil)
+}
+
+func doMailReplyWithConfirm(mp mail.Provider, rec events.Recorder, id, sender, subject, body string, nudgeFn nudgeFunc, jsonOut bool, stdout, stderr io.Writer, list localMailWake, confirm *mailSendConfirmState) int {
 	reply, err := mp.Reply(id, sender, subject, body)
 	telemetry.RecordMailOp(context.Background(), "reply", err)
 	if err != nil {
@@ -2611,13 +2685,12 @@ func doMailReplyWithWake(mp mail.Provider, rec events.Recorder, id, sender, subj
 	if !jsonOut {
 		fmt.Fprintf(stdout, "Replied to %s — sent message %s to %s\n", id, reply.ID, reply.To) //nolint:errcheck // best-effort stdout
 	}
+	confirm.onStored(reply, stdout, jsonOut)
 
-	notified := notifyStoredMail(reply, nudgeFn, list, "gc mail reply", stderr)
-	if jsonOut {
-		summary := summarizeMailMessage(reply)
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail reply", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.reply", Action: "reply", ID: reply.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified})
-	}
-	return 0
+	asked, failure := notifyStoredMail(reply, nudgeFn, list)
+	confirm.onNotifyResult(reply, asked)
+	summary := summarizeMailMessage(reply)
+	return finishStoredMail("gc mail reply", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.reply", Action: "reply", ID: reply.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1)}, asked, failure, jsonOut, stdout, stderr)
 }
 
 // cmdMailMarkRead marks a message as read.
