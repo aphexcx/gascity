@@ -1,6 +1,7 @@
 package gastown_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -6124,9 +6125,16 @@ func runScript(t *testing.T, script string, env map[string]string) {
 
 func runScriptResult(t *testing.T, script string, env map[string]string) ([]byte, error) {
 	t.Helper()
+	return scriptCmd("", script, env).CombinedOutput()
+}
+
+// scriptCmd is the command that runs script from dir (an empty dir keeps the
+// test's working directory) with env merged over the test environment.
+func scriptCmd(dir, script string, env map[string]string) *exec.Cmd { //nolint:unparam // upstream's signature, whose other callers pass a directory
 	cmd := exec.Command(script)
+	cmd.Dir = dir
 	cmd.Env = mergeTestEnv(env)
-	return cmd.CombinedOutput()
+	return cmd
 }
 
 func runReaperCloseFixture(t *testing.T, fixture string) (doltLog string, gcLog string) {
@@ -6505,9 +6513,16 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
 //   - serves `export --all -o FILE` from the same store, converting the
 //     stub's issues rows into bd export JSONL (one record per line);
 //   - refuses scopes listed in FAKE_NOT_BD_SCOPES the way gc refuses a
-//     non-bd beads provider;
+//     non-bd beads provider, and rigs listed in FAKE_UNBOUND_SCOPES
+//     ("rig:api") the way gc refuses a rig with no path binding;
 //   - fails for scopes listed in FAKE_UNREACHABLE_SCOPES or in the
 //     unreachable-scopes file next to the stub (writeUnreachableScopesStub);
+//   - never answers for scopes listed in FAKE_HUNG_SCOPES, nor `rig list` when
+//     FAKE_RIG_LIST_HANGS is set: a child holds the call's output open, as bd
+//     does under the real gc;
+//   - refuses `sql` for scopes listed in FAKE_SQL_UNSUPPORTED_SCOPES the way
+//     bd does for an embedded store (or an HTTP workspace), which still
+//     serves its other verbs;
 //   - hands every other verb to the `bd` test double on PATH (a default one
 //     is installed next to gc unless the test brings its own), exporting the
 //     scope as GC_FAKE_SCOPE.
@@ -6536,6 +6551,10 @@ const maintenanceGCScopeRoute = `if [ "${1:-}" = "rig" ] && [ "${2:-}" = "list" 
     printf '%s\n' "$*" >> "$GC_CALL_LOG"
   fi
   if [ -n "${FAKE_RIG_LIST_FAIL:-}" ]; then
+    exit 1
+  fi
+  if [ -n "${FAKE_RIG_LIST_HANGS:-}" ]; then
+    sleep 300
     exit 1
   fi
   if [ -n "${FAKE_RIG_LIST_JSON:-}" ]; then
@@ -6571,6 +6590,18 @@ if [ "${1:-}" = "bd" ]; then
       exit 1
       ;;
   esac
+  case " ${FAKE_UNBOUND_SCOPES:-} " in
+    *" $fake_scope "*)
+      printf 'gc bd: rig "%s" is declared but has no path binding — run ` + "`gc rig add <dir> --name %s`" + ` to bind it before scoping bd commands\n' "${fake_scope#rig:}" "${fake_scope#rig:}" >&2
+      exit 1
+      ;;
+  esac
+  case " ${FAKE_HUNG_SCOPES:-} " in
+    *" $fake_scope "*)
+      sleep 300
+      exit 1
+      ;;
+  esac
   fake_unreachable="${FAKE_UNREACHABLE_SCOPES:-}"
   if [ -f "$(dirname "$0")/unreachable-scopes" ]; then
     fake_unreachable="$fake_unreachable $(cat "$(dirname "$0")/unreachable-scopes")"
@@ -6595,6 +6626,12 @@ if [ "${1:-}" = "bd" ]; then
   done
   case "${1:-}" in
     sql)
+      case " ${FAKE_SQL_UNSUPPORTED_SCOPES:-} " in
+        *" $fake_scope "*)
+          echo "Error: 'bd sql' is not yet supported in embedded mode" >&2
+          exit 1
+          ;;
+      esac
       fake_format=csv
       if [ "${2:-}" = "--json" ]; then
         fake_format=json
@@ -9618,17 +9655,20 @@ func TestJsonlExportPushFailureEscalatesOncePerUnresolvedFailure(t *testing.T) {
 }
 
 // gateSweepEnv constructs the env for a gate-sweep.sh invocation with a
-// PATH-shimmed bd stub that logs every call to BD_LOG.
+// PATH-shimmed bd stub that logs every call to BD_LOG. Every store the tests
+// list has its own database, as in a city whose rigs keep their own stores;
+// a test of shared databases sets FAKE_SCOPE_DBS itself.
 func gateSweepEnv(t *testing.T) (binDir, bdLog string, env map[string]string) {
 	t.Helper()
 	binDir = t.TempDir()
 	bdLog = filepath.Join(t.TempDir(), "bd.log")
 	writeMaintenanceGCStub(t, filepath.Join(binDir, "gc"), "#!/bin/sh\nexit 0\n")
 	env = map[string]string{
-		"BD_LOG":       bdLog,
-		"GC_CITY":      t.TempDir(),
-		"GC_CITY_PATH": t.TempDir(),
-		"PATH":         binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"BD_LOG":         bdLog,
+		"FAKE_SCOPE_DBS": "city=citydb rig:api=apidb rig:web=webdb rig:hq=hqdb rig:old=olddb",
+		"GC_CITY":        t.TempDir(),
+		"GC_CITY_PATH":   t.TempDir(),
+		"PATH":           binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 	}
 	return binDir, bdLog, env
 }
@@ -9743,6 +9783,428 @@ esac
 	if err == nil {
 		t.Fatalf("gate-sweep should exit non-zero when the timer-gate bd call fails (no || true suppression on that line); got success\n%s", out)
 	}
+}
+
+// writeGateSweepScopeBd installs a bd double that logs "<scope> <args>" to
+// BD_LOG, then runs failure (a shell snippet that may exit non-zero) and
+// otherwise exits 0.
+func writeGateSweepScopeBd(t *testing.T, binDir, failure string) {
+	t.Helper()
+	writeExecutable(t, filepath.Join(binDir, "bd"), "#!/bin/sh\n"+
+		`printf '%s %s\n' "$GC_FAKE_SCOPE" "$*" >> "$BD_LOG"`+"\n"+
+		failure+"\nexit 0\n")
+}
+
+// readGateSweepLog returns the bd double's log, or "" when bd never ran.
+func readGateSweepLog(t *testing.T, bdLog string) string {
+	t.Helper()
+	data, err := os.ReadFile(bdLog)
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		t.Fatalf("ReadFile(bd log): %v", err)
+	}
+	return string(data)
+}
+
+// requireGateSweepChecked fails unless the bd log shows a sweep of every
+// scope: a timer check, and then the gh check in the city store or the gate
+// listing in a rig store. No rig's gh gates may be checked at all.
+func requireGateSweepChecked(t *testing.T, log string, scopes ...string) {
+	t.Helper()
+	for _, scope := range scopes {
+		gh := "gate list --limit 0 --json"
+		if scope == "city" {
+			gh = "gate check --type=gh --escalate"
+		}
+		for _, call := range []string{"gate check --type=timer --escalate", gh} {
+			if want := scope + " " + call; !strings.Contains(log, want) {
+				t.Errorf("missing %q in bd log:\n%s", want, log)
+			}
+		}
+	}
+	for _, line := range strings.Split(log, "\n") {
+		if strings.HasPrefix(line, "rig:") && strings.Contains(line, "gate check --type=gh") {
+			t.Errorf("a rig's gh gates were checked: %s", line)
+		}
+	}
+}
+
+// TestGateSweepReachesEveryRigStore verifies that the sweep reaches each
+// configured rig's bead store, not just the city store: a timer gate stored in
+// a rig must be evaluated too, and its gh gates counted.
+func TestGateSweepReachesEveryRigStore(t *testing.T) {
+	binDir, bdLog, env := gateSweepEnv(t)
+	writeGateSweepScopeBd(t, binDir, "")
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false},{"name":"web","hq":false}]}`
+
+	runScript(t, coreScriptPath("gate-sweep.sh"), env)
+
+	requireGateSweepChecked(t, readGateSweepLog(t, bdLog), "city", "rig:api", "rig:web")
+}
+
+// TestGateSweepSkipsHQAndSuspendedRigs verifies that the hq pseudo-rig and
+// suspended rigs are not swept as rigs, while the other rigs still are.
+func TestGateSweepSkipsHQAndSuspendedRigs(t *testing.T) {
+	binDir, bdLog, env := gateSweepEnv(t)
+	writeGateSweepScopeBd(t, binDir, "")
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"hq","hq":true},{"name":"old","suspended":true},{"name":"api"}]}`
+
+	runScript(t, coreScriptPath("gate-sweep.sh"), env)
+
+	log := readGateSweepLog(t, bdLog)
+	requireGateSweepChecked(t, log, "rig:api")
+	for _, skipped := range []string{"rig:hq ", "rig:old "} {
+		if strings.Contains(log, skipped) {
+			t.Errorf("gate-sweep swept %q; bd log:\n%s", strings.TrimSpace(skipped), log)
+		}
+	}
+}
+
+// gateSweepReport returns the lines gate-sweep itself printed (prefixed
+// "gate-sweep:") that mention scope.
+func gateSweepReport(out, scope string) []string {
+	var lines []string
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "gate-sweep:") && strings.Contains(line, scope) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// gateSweepLastLine returns the last non-empty line of out.
+func gateSweepLastLine(out string) string {
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	return lines[len(lines)-1]
+}
+
+// TestGateSweepKeepsSweepingAfterATimerFailure verifies that a failing timer
+// check in one store is reported on stderr naming the store and fails the
+// run, while that store's gh gates are still checked or counted and the other
+// stores are still swept. bd exits non-zero when a single gate could not be
+// checked or closed, after it has applied the others, so a failed timer check
+// must not hide the store's gh gates. The last stderr line names every failed store: the
+// controller keeps only the tail of a failing run's output.
+func TestGateSweepKeepsSweepingAfterATimerFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure string
+		env     map[string]string
+		failed  []string
+		swept   []string
+	}{
+		{
+			name: "bd could not check one gate in a rig store",
+			failure: `case "$GC_FAKE_SCOPE $*" in
+  "rig:api "*--type=timer*)
+    echo "✗ api-xwi: error checking - no timeout set" >&2
+    echo "Error: 1 gate(s) could not be checked or closed" >&2
+    exit 1
+    ;;
+esac`,
+			failed: []string{"rig:api"},
+			swept:  []string{"city", "rig:api", "rig:web"},
+		},
+		{
+			name: "bd fails the city timer check",
+			failure: `case "$GC_FAKE_SCOPE $*" in
+  "city "*--type=timer*)
+    echo "bd: simulated timer-gate failure" >&2
+    exit 1
+    ;;
+esac`,
+			failed: []string{"city"},
+			swept:  []string{"city", "rig:api", "rig:web"},
+		},
+		{
+			name: "timer checks fail in two stores",
+			failure: `case "$GC_FAKE_SCOPE $*" in
+  "city "*--type=timer*|"rig:web "*--type=timer*)
+    echo "bd: simulated timer-gate failure" >&2
+    exit 1
+    ;;
+esac`,
+			failed: []string{"city", "rig:web"},
+			swept:  []string{"city", "rig:api", "rig:web"},
+		},
+		{
+			name:   "gc cannot reach a rig store",
+			env:    map[string]string{"FAKE_UNREACHABLE_SCOPES": "rig:api"},
+			failed: []string{"rig:api"},
+			swept:  []string{"city", "rig:web"},
+		},
+		{
+			name: "the rig list fails after a city timer failure",
+			failure: `case "$GC_FAKE_SCOPE $*" in
+  "city "*--type=timer*)
+    echo "bd: simulated timer-gate failure" >&2
+    exit 1
+    ;;
+esac`,
+			env:    map[string]string{"FAKE_RIG_LIST_FAIL": "1"},
+			failed: []string{"city"},
+			swept:  []string{"city"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir, bdLog, env := gateSweepEnv(t)
+			writeGateSweepScopeBd(t, binDir, tc.failure)
+			env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api"},{"name":"web"}]}`
+			for k, v := range tc.env {
+				env[k] = v
+			}
+
+			var stdout, stderr bytes.Buffer
+			cmd := scriptCmd("", coreScriptPath("gate-sweep.sh"), env)
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err == nil {
+				t.Fatalf("gate-sweep exited 0 after the timer check failed in %v\nstdout:\n%s\nstderr:\n%s", tc.failed, stdout.String(), stderr.String())
+			}
+			for _, failed := range tc.failed {
+				if len(gateSweepReport(stderr.String(), failed)) == 0 {
+					t.Errorf("stderr does not report the failing store %s:\n%s", failed, stderr.String())
+				}
+			}
+			if got, want := gateSweepLastLine(stderr.String()), "gate-sweep: timer gate check failed in: "+strings.Join(tc.failed, " "); got != want {
+				t.Errorf("last stderr line = %q, want %q\nstderr:\n%s", got, want, stderr.String())
+			}
+			requireGateSweepChecked(t, readGateSweepLog(t, bdLog), tc.swept...)
+		})
+	}
+}
+
+// gateSweepCheckCount returns how many gate checks of kind ("timer" or "gh")
+// the bd log records, across every store.
+func gateSweepCheckCount(log, kind string) int {
+	return strings.Count(log, "gate check --type="+kind+" --escalate")
+}
+
+// TestGateSweepSweepsASharedDatabaseOnce verifies that stores served by one
+// database (a rig bound to the city store, or two rigs on one database) are
+// swept once a run, so the report counts no gate twice.
+func TestGateSweepSweepsASharedDatabaseOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dbs      string
+		swept    []string
+		notSwept string
+	}{
+		{
+			name:     "rig bound to the city store",
+			dbs:      "city=citydb rig:api=citydb rig:web=webdb",
+			swept:    []string{"city", "rig:web"},
+			notSwept: "rig:api",
+		},
+		{
+			name:     "two rigs on one database",
+			dbs:      "city=citydb rig:api=shared rig:web=shared",
+			swept:    []string{"city", "rig:api"},
+			notSwept: "rig:web",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir, bdLog, env := gateSweepEnv(t)
+			writeGateSweepScopeBd(t, binDir, "")
+			env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api"},{"name":"web"}]}`
+			env["FAKE_SCOPE_DBS"] = tc.dbs
+
+			runScript(t, coreScriptPath("gate-sweep.sh"), env)
+
+			log := readGateSweepLog(t, bdLog)
+			requireGateSweepChecked(t, log, tc.swept...)
+			if strings.Contains(log, tc.notSwept+" gate check") {
+				t.Errorf("%s shares a database already swept this run but was swept again; bd log:\n%s", tc.notSwept, log)
+			}
+			if got := gateSweepCheckCount(log, "timer"); got != len(tc.swept) {
+				t.Errorf("%d timer gate checks, want one per database (%d); bd log:\n%s", got, len(tc.swept), log)
+			}
+			if got := gateSweepCheckCount(log, "gh"); got != 1 {
+				t.Errorf("%d gh gate checks, want the city's alone; bd log:\n%s", got, log)
+			}
+		})
+	}
+}
+
+// TestGateSweepSweepsStoresWhoseDatabaseCannotBeProbed verifies that a store
+// bd will not name a database for (an embedded store or an HTTP workspace,
+// where bd serves gate checks but not `sql`) is still swept: the database
+// probe only finds shared databases, and it must never keep a store's gates
+// unchecked.
+func TestGateSweepSweepsStoresWhoseDatabaseCannotBeProbed(t *testing.T) {
+	binDir, bdLog, env := gateSweepEnv(t)
+	writeGateSweepScopeBd(t, binDir, "")
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api"},{"name":"web"}]}`
+	env["FAKE_SQL_UNSUPPORTED_SCOPES"] = "city rig:api"
+
+	runScript(t, coreScriptPath("gate-sweep.sh"), env)
+
+	requireGateSweepChecked(t, readGateSweepLog(t, bdLog), "city", "rig:api", "rig:web")
+}
+
+// gcGateCalls returns the `gc bd ... gate` calls GC_CALL_LOG recorded against
+// scope ("city" or "rig:<name>"), whether or not gc let them reach bd.
+func gcGateCalls(t *testing.T, gcLog, scope string) []string {
+	t.Helper()
+	data, err := os.ReadFile(gcLog)
+	if err != nil {
+		t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	rig, onRig := strings.CutPrefix(scope, "rig:")
+	var calls []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "bd ") || !strings.Contains(line, " gate ") {
+			continue
+		}
+		if (onRig && strings.Contains(line, " --rig "+rig+" gate ")) ||
+			(!onRig && !strings.Contains(line, " --rig ")) {
+			calls = append(calls, line)
+		}
+	}
+	return calls
+}
+
+// TestGateSweepSkipsStoresGcWillNotScope verifies that a store gc refuses to
+// point bd at (a non-bd beads provider, or a rig with no path binding on this
+// site) holds no bd gates: it is named as skipped on stdout, no gate call is
+// issued against it, the other stores are swept, and the run exits 0.
+func TestGateSweepSkipsStoresGcWillNotScope(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		env     map[string]string
+		skipped string
+		swept   []string
+	}{
+		{
+			name:    "rig is not bd-backed",
+			env:     map[string]string{"FAKE_NOT_BD_SCOPES": "rig:api"},
+			skipped: "rig:api",
+			swept:   []string{"city", "rig:web"},
+		},
+		{
+			name:    "rig has no path binding",
+			env:     map[string]string{"FAKE_UNBOUND_SCOPES": "rig:api"},
+			skipped: "rig:api",
+			swept:   []string{"city", "rig:web"},
+		},
+		{
+			name:    "city is not bd-backed",
+			env:     map[string]string{"FAKE_NOT_BD_SCOPES": "city"},
+			skipped: "city",
+			swept:   []string{"rig:api", "rig:web"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir, bdLog, env := gateSweepEnv(t)
+			writeGateSweepScopeBd(t, binDir, "")
+			gcLog := filepath.Join(t.TempDir(), "gc.log")
+			env["GC_CALL_LOG"] = gcLog
+			env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api"},{"name":"web"}]}`
+			for k, v := range tc.env {
+				env[k] = v
+			}
+
+			var stdout, stderr bytes.Buffer
+			cmd := scriptCmd("", coreScriptPath("gate-sweep.sh"), env)
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("gate-sweep should exit 0 when gc will not scope %s; got %v\nstdout:\n%s\nstderr:\n%s", tc.skipped, err, stdout.String(), stderr.String())
+			}
+			if len(gateSweepReport(stdout.String(), tc.skipped)) == 0 {
+				t.Errorf("stdout does not name the skipped store %s:\n%s", tc.skipped, stdout.String())
+			}
+			requireGateSweepChecked(t, readGateSweepLog(t, bdLog), tc.swept...)
+			if calls := gcGateCalls(t, gcLog, tc.skipped); len(calls) != 0 {
+				t.Errorf("gate calls issued against %s, which gc will not scope:\n%s", tc.skipped, strings.Join(calls, "\n"))
+			}
+			if calls := gcGateCalls(t, gcLog, tc.swept[0]); len(calls) == 0 {
+				t.Errorf("gc call log records no gate call against %s, so it cannot show %s was skipped", tc.swept[0], tc.skipped)
+			}
+		})
+	}
+}
+
+// TestGateSweepFailsLoudWhenRigsCannotBeListed verifies that a sweep that
+// cannot list the rigs still sweeps the city store, says on stderr that the
+// rig stores were not checked, and fails the run instead of quietly
+// narrowing to the city store.
+func TestGateSweepFailsLoudWhenRigsCannotBeListed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		setup  func(t *testing.T, binDir string, env map[string]string)
+		reason string
+	}{
+		{
+			name: "gc rig list fails",
+			setup: func(_ *testing.T, _ string, env map[string]string) {
+				env["FAKE_RIG_LIST_FAIL"] = "1"
+			},
+			reason: "gc rig list",
+		},
+		{
+			name: "jq is not installed",
+			setup: func(t *testing.T, binDir string, env map[string]string) {
+				for _, tool := range []string{"bash", "cat", "date", "dirname", "head", "mktemp", "rm", "sed", "tail", "tr"} {
+					target, err := exec.LookPath(tool)
+					if err != nil {
+						t.Fatalf("LookPath(%s): %v", tool, err)
+					}
+					if err := os.Symlink(target, filepath.Join(binDir, tool)); err != nil {
+						t.Fatalf("Symlink(%s): %v", tool, err)
+					}
+				}
+				env["PATH"] = binDir
+			},
+			reason: "jq",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir, bdLog, env := gateSweepEnv(t)
+			writeGateSweepScopeBd(t, binDir, "")
+			env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api"}]}`
+			tc.setup(t, binDir, env)
+
+			var stdout, stderr bytes.Buffer
+			cmd := scriptCmd("", coreScriptPath("gate-sweep.sh"), env)
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err == nil {
+				t.Fatalf("gate-sweep exited 0 though it could not list the rigs\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+			}
+			report := gateSweepReport(stderr.String(), "rig stores were not checked")
+			if len(report) == 0 || !strings.Contains(report[0], tc.reason) {
+				t.Errorf("stderr does not say the rig stores were not checked because of %s:\n%s", tc.reason, stderr.String())
+			}
+			requireGateSweepChecked(t, readGateSweepLog(t, bdLog), "city")
+		})
+	}
+}
+
+// TestGateSweepToleratesARigItCannotCount verifies that a rig whose gates bd
+// cannot list neither fails the run nor stops the next rig's sweep: its timers
+// are checked, and the report says that its gh gates were not counted.
+func TestGateSweepToleratesARigItCannotCount(t *testing.T) {
+	binDir, bdLog, env := gateSweepEnv(t)
+	writeGateSweepScopeBd(t, binDir, `case "$GC_FAKE_SCOPE $*" in
+  "rig:api gate list "*)
+    echo "bd: simulated listing failure" >&2
+    exit 1
+    ;;
+  *" gate list "*) echo "[]" ;;
+esac`)
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api"},{"name":"web"}]}`
+
+	out, err := runScriptResult(t, coreScriptPath("gate-sweep.sh"), env)
+	if err != nil {
+		t.Fatalf("gate-sweep should exit 0 when only a rig's gate listing fails; got %v\n%s", err, out)
+	}
+	if want := "; rig:api: timer unknown, gh not counted; rig:web: timer unknown, 0 gh"; !strings.HasSuffix(gateSweepLastLine(string(out)), want) {
+		t.Errorf("the last line does not end with %q:\n%s", want, out)
+	}
+	requireGateSweepChecked(t, readGateSweepLog(t, bdLog), "city", "rig:api", "rig:web")
 }
 
 // hermeticGitEnv builds a git invocation env that strips any pre-existing

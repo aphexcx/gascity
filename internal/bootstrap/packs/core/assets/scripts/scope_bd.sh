@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # scope_bd.sh — the bead-store front door for the core maintenance orders.
 #
-# Sourced by reaper.sh and jsonl-export.sh. Every bead scope (the city and each
-# rig) is reached only through `gc bd --city <city> [--rig <rig>] <verb>`; bd
-# picks the transport (proxied, direct server, embedded) for that scope. The
-# maintenance scripts therefore carry no Dolt ports, no SQL connections of
-# their own and no topology branches.
+# Sourced by reaper.sh, jsonl-export.sh and gate-sweep.sh. Every bead scope
+# (the city and each rig) is reached only through
+# `gc bd --city <city> [--rig <rig>] <verb>`; bd picks the transport (proxied,
+# direct server, embedded) for that scope. The maintenance scripts therefore
+# carry no Dolt ports, no SQL connections of their own and no topology
+# branches.
 #
 # Mutations go through gc bd verbs only (close, update, purge, prune, delete),
 # which own their commits in every bd mode. `gc bd sql` is used for read-only
@@ -27,9 +28,14 @@ SCOPE_LAST_ERROR=""
 # (a file- or exec-backed store): there is nothing for these orders to do
 # there, which is not a failure.
 SCOPE_NOT_BD=0
+# SCOPE_ERR_FILE is where scope_resolve_db keeps bd's stderr, for a caller that
+# may be ended in the middle of the call and removes the file itself. Empty
+# means a temp file of its own.
+SCOPE_ERR_FILE=""
 
-# core_rig_names prints one configured rig name per line (suspended rigs
-# included: their stores still hold data). Prints nothing and returns 1 when
+# core_rig_names [active] prints one configured rig name per line. Suspended
+# rigs are included, because their stores still hold data, unless the caller
+# asks for the active rigs only. Prints nothing and returns 1 when
 # the rig list cannot be read, so the caller can record that the rig scopes
 # were not visited.
 core_rig_names() {
@@ -37,7 +43,7 @@ core_rig_names() {
     if ! raw=$(cd "$CITY_ABS" && gc rig list --json 2>/dev/null); then
         return 1
     fi
-    printf '%s\n' "$raw" | jq -r '.rigs[]? | select((.hq // false) == false) | .name // empty' 2>/dev/null
+    printf '%s\n' "$raw" | jq -r --arg rigs "${1:-all}" '.rigs[]? | select((.hq // false) == false and ($rigs != "active" or (.suspended // false) == false)) | .name // empty' 2>/dev/null
 }
 
 # scope_select <city|rig> [rig-name] makes a scope current. SCOPE_DB is left
@@ -105,7 +111,7 @@ scope_resolve_db() {
     SCOPE_LAST_ERROR=""
     SCOPE_NOT_BD=0
     local err_file
-    err_file=$(mktemp)
+    err_file="${SCOPE_ERR_FILE:-$(mktemp)}"
     if ! out=$(scope_sql_read csv "SELECT DATABASE()" 2>"$err_file"); then
         out="$(cat "$err_file" 2>/dev/null) $out"
         rm -f "$err_file"
