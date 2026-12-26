@@ -41,6 +41,7 @@ go_test(
         "proxy_process_test.go",
         "publication_test.go",
         "reload_preview_test.go",
+        "socket_dir_test.go",
         "testenv_import_test.go",
         "validate_test.go",
     ],
@@ -55,6 +56,7 @@ go_test(
         "//internal/runtime",
         "//internal/supervisor",
         "//internal/testenv",
+        "//internal/testutil",
     ],
 )
 
