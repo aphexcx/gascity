@@ -82,6 +82,21 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **`gc mail sent` lists mail in a city whose messaging has a store of its own,
+  and `gc mail status` counts mail that was read as delivered.** The listing was
+  empty there. Mail that was read before `[dispatch] confirm` was switched on,
+  or without it, was reported overdue for good; it is now `acked`, and mail a
+  person has not read yet is `pending`. Both commands print this with the switch
+  off too.
+
+- **`[dispatch] confirm = "on"`: mail reaches the right session, and asks for its
+  turn.** A reply to mail from before the switch wakes the session it is stored
+  for; `--ticket` mail, redirects and forwards go to the session the ticket names
+  as its holder, wherever the ticket is stored; mail that `gc dispatch tick`
+  forwards or returns asks for a turn; notified mail comes first in a
+  `hook_text = "new"` block; `gc mail send --all` records what a single send
+  records; and a redirected reply stays in its thread.
+
 - The config watcher asks for a reload only for the entries of a city's root
   that the loader reads: its config files and fragments, `pack.toml`,
   `packs.lock`, and the convention folders. A write to any other file there, a

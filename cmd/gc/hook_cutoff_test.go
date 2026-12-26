@@ -433,8 +433,12 @@ func TestHookRunAsksItsCommandToStopBeforeItKillsIt(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			script := tc.script + `; echo > "$MARK"; while :; do sleep 0.05; done`
 			code := cmdHookRun([]string{"-c", script}, hookRunOptions{TimeoutExitCode: 5}, nil, &stdout, &stderr)
-			if code != 5 || stdout.String() != tc.want {
-				t.Errorf("exit %d, stdout %q; want 5, %q (stderr %q)", code, stdout.String(), tc.want, stderr.String())
+			want := tc.want
+			if want == "" {
+				want = hookTimeoutLine("-c "+strings.Join(strings.Fields(script), " "), "15s")
+			}
+			if code != 5 || stdout.String() != want {
+				t.Errorf("exit %d, stdout %q; want 5, %q (stderr %q)", code, stdout.String(), want, stderr.String())
 			}
 			if took := time.Since(start); took > hookStopGrace+30*time.Second {
 				t.Errorf("gc hook run came back after %s", took)
@@ -448,6 +452,73 @@ func TestHookRunAsksItsCommandToStopBeforeItKillsIt(t *testing.T) {
 					t.Fatal(err)
 				}
 				waitUntilGone(t, pid)
+			}
+		})
+	}
+}
+
+// A hook that runs out of time exits 0 like one that had nothing to say, so the
+// reader is told the difference on stdout, where the model looks: in the form the
+// wrapped command would have used, and not at all where no form reaches the model.
+func TestHookRunSaysOnStdoutThatAHookRanOutOfTime(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	const (
+		stay   = `; echo > "$MARK"; while :; do sleep 0.05; done`
+		prompt = `{"hook_event_name":"UserPromptSubmit","prompt":"go on"}`
+	)
+	plain := func(line string) string { return line + "\n" }
+	silent := func(string) string { return "" }
+	for _, tc := range []struct {
+		name, script, payload string
+		format                []string
+		want                  func(line string) string
+	}{
+		{"nothing printed", `:` + stay, prompt, nil, plain},
+		{"half a message printed", `printf 'the nu'` + stay, prompt, nil, plain},
+		{"no payload", `:` + stay, "", nil, plain},
+		{"complete output", `printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"` + stay, prompt, nil, func(string) string { return "the nudge" }},
+		{"clean exit", `printf 'the nudge'`, prompt, nil, func(string) string { return "the nudge" }},
+		{"clean exit without output", `:`, prompt, nil, silent},
+		{"codex", `printf 'the nu'` + stay, prompt, []string{"--hook-format", "codex"}, func(line string) string {
+			return `{"hookSpecificOutput":{"additionalContext":"` + line + `","hookEventName":"UserPromptSubmit"}}` + "\n"
+		}},
+		{"codex names the event that called", `:` + stay, `{"hook_event_name":"SessionStart"}`, []string{"--hook-format=codex"}, func(line string) string {
+			return `{"hookSpecificOutput":{"additionalContext":"` + line + `","hookEventName":"SessionStart"}}` + "\n"
+		}},
+		{"codex without a payload", `:` + stay, "", []string{"--hook-format", "codex"}, func(line string) string {
+			return `{"hookSpecificOutput":{"additionalContext":"` + line + `","hookEventName":"UserPromptSubmit"}}` + "\n"
+		}},
+		{"codex would not stop", `:` + stay, `{"hook_event_name":"Stop"}`, []string{"--hook-format", "codex"}, silent},
+		{"gemini", `:` + stay, `{"hook_event_name":"BeforeAgent"}`, []string{"--hook-format", "gemini"}, func(line string) string {
+			return `{"hookSpecificOutput":{"additionalContext":"` + line + `"}}` + "\n"
+		}},
+		{"antigravity", `:` + stay, "{}", []string{"--hook-format", "antigravity"}, func(line string) string {
+			return `{"injectSteps":[{"ephemeralMessage":"` + line + `"}]}` + "\n"
+		}},
+		{"cursor takes no context", `:` + stay, `{"hook_event_name":"beforeSubmitPrompt"}`, nil, silent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := filepath.Join(t.TempDir(), "gc")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			executable, limit := hookRunExecutable, hookRunContext
+			defer func() { hookRunExecutable, hookRunContext = executable, limit }()
+			hookRunExecutable = func() (string, error) { return script, nil }
+			mark := filepath.Join(t.TempDir(), "mark")
+			t.Setenv("MARK", mark)
+			hookRunContext = cutAtMark(mark)
+			args := append([]string{"mail", "check", "--inject"}, tc.format...)
+			var stdout, stderr bytes.Buffer
+			code := cmdHookRun(args, hookRunOptions{Timeout: 15 * time.Second}, strings.NewReader(tc.payload), &stdout, &stderr)
+			line := strings.TrimSuffix(hookTimeoutLine(strings.Join(args, " "), "15s"), "\n")
+			if want := tc.want(line); code != 0 || stdout.String() != want {
+				t.Errorf("exit %d, stdout %q; want 0, %q (stderr %q)", code, stdout.String(), want, stderr.String())
+			}
+			if cut := strings.HasSuffix(tc.script, stay); strings.Contains(stderr.String(), "gc hook run: command timed out after 15s\n") != cut {
+				t.Errorf("stderr %q; the time-out is named: want %v", stderr.String(), cut)
 			}
 		})
 	}
