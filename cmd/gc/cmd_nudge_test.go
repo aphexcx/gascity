@@ -7514,8 +7514,8 @@ func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
 	waiting := newQueuedNudgeWithOptions("worker", "wait", "session", now, queuedNudgeOptions{ID: "n-wait"})
 	expired := waiting
 	expired.ID, expired.ExpiresAt = "n-expired", now.Add(-time.Minute)
-	recorded := expired
-	recorded.BeadID = "gc-2"
+	recorded, waits := expired, expired
+	recorded.BeadID, waits.Source = "gc-2", "wait"
 	held := recorded
 	held.SessionID = "gc-held"
 	settled := queuedNudge{ID: "n-settled", BeadID: "gc-1", DeadAt: now, ShadowSettled: true}
@@ -7531,6 +7531,7 @@ func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
 		{"dead letter with no shadow", nudgeQueueState{Dead: []queuedNudge{{ID: "n-bare", DeadAt: now}}}, 0},
 		{"repaired tombstone", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairedAt: now}}}, 0},
 		{"expired with no shadow", nudgeQueueState{Pending: []queuedNudge{expired}}, 0},
+		{"a wait's, expired with no bead id", nudgeQueueState{Pending: []queuedNudge{waits}}, 1},
 		{"expired", nudgeQueueState{Pending: []queuedNudge{recorded}}, 1},
 		{"expired in flight", nudgeQueueState{InFlight: []queuedNudge{recorded}}, 1},
 		{"unsettled dead letter", nudgeQueueState{Dead: []queuedNudge{unsettled}}, 1},

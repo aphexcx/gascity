@@ -417,7 +417,7 @@ func TestHookRunAsksItsCommandToStopBeforeItKillsIt(t *testing.T) {
 		{"it leaves with status 0 and half its text", `trap 'echo asked > "$NOTE"; exit 0' TERM; printf 'the nu'`, "", "asked"},
 		{"it ends its text when asked", `trap 'printf dge; printf %s "$GC_HOOK_OUTPUT_END"; exit 0' TERM; printf 'the nu'`, "the nudge", ""},
 		{"it does not listen", `trap '' TERM; printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"`, "the nudge", ""},
-		{"it leaves a child that does not listen", `(trap '' TERM; while :; do sleep 0.05; done) >/dev/null 2>&1 & echo $! > "$CHILD"; trap 'exit 1' TERM`, "", ""},
+		{"it leaves a child that does not listen", `trap '' TERM; (while :; do sleep 0.05; done) >/dev/null 2>&1 & echo $! > "$CHILD"; trap 'exit 1' TERM`, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setHookRunExecutableForTest(t)

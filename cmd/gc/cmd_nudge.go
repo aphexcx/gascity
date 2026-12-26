@@ -3273,10 +3273,11 @@ func claimQueuedNudgesMatching(cityPath string, now time.Time, claim func(*nudge
 	maint := nudgeMaintenanceStore{cityPath: cityPath}
 	defer maint.close() //nolint:errcheck // best-effort
 	var claimed []queuedNudge
+	held := false
 	err := withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
 		// Older items can be addressed by alias alone. Fence the resolved
 		// recipient as well as sessions stamped on individual queue items.
-		if len(target) > 0 && state.SessionHolds[target[0].sessionID] != nil {
+		if held = len(target) > 0 && state.SessionHolds[target[0].sessionID] != nil; held {
 			return nil
 		}
 		deadline := now.Add(nudgeEnqueueMaintenanceBudget)
@@ -3309,7 +3310,7 @@ func claimQueuedNudgesMatching(cityPath string, now time.Time, claim func(*nudge
 		return nil
 	})
 	// What was claimed is waited for. Its delivery ends in a pass that repairs.
-	if err == nil && repairShadows && len(claimed) == 0 {
+	if err == nil && repairShadows && len(claimed) == 0 && !held {
 		maint.repairShadows(now, clock.Real{})
 	}
 	return claimed, err

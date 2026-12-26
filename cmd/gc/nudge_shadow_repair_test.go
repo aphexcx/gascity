@@ -373,6 +373,95 @@ func TestRepairAsksADeafStoreOnce(t *testing.T) {
 	}
 }
 
+// noReadByIDStore cannot answer a read by ids, and says so at once.
+type noReadByIDStore struct{ *queueUserStore }
+
+func (s noReadByIDStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if len(query.IDs) > 0 {
+		return nil, errors.New("the one row asked for cannot be decoded")
+	}
+	return s.queueUserStore.List(query)
+}
+
+// A dead letter whose record cannot be read keeps no tombstone waiting.
+func TestRepairComesToTheTombstonesAfterAReadThatFails(t *testing.T) {
+	cityPath, store := deadNudgeCity(t, 2)
+	now := time.Now()
+	if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+		dead := state.Dead[1]
+		state.Dead = state.Dead[:1]
+		state.Tombstones = []nudgequeue.Tombstone{{
+			ID: dead.ID, BeadID: dead.BeadID, TerminalState: "expired", TerminalReason: "expired",
+			TerminalAt: now, DeletedAt: now, RepairPending: true,
+		}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	front := func() *nudgequeue.Store {
+		return nudgeFrontDoor(beads.NudgesStore{Store: noReadByIDStore{store}})
+	}
+	if err := repairNudgeShadows(cityPath, front, now, &clock.Fake{Time: now}); err == nil {
+		t.Error("the failure is not reported")
+	}
+	state, err := nudgequeue.LoadState(cityPath)
+	if err != nil || len(state.Tombstones) != 1 || state.Tombstones[0].RepairPending {
+		t.Errorf("tombstones %+v (%v), want the one repaired", state.Tombstones, err)
+	}
+}
+
+// A wait learns from the record that its nudge is dead. An old queue entry names
+// no bead, so the record is found by the nudge's own id.
+func TestADeadWaitNudgeWithoutABeadIDEndsItsRecord(t *testing.T) {
+	for name, kill := range map[string]func(cityPath string, store beads.NudgesStore, id string) error{
+		"dropped": func(cityPath string, store beads.NudgesStore, id string) error {
+			return recordQueuedNudgeFailureWithStore(cityPath, store, []string{id}, errNudgeManualDrop, time.Now())
+		},
+		"expired": func(cityPath string, _ beads.NudgesStore, _ string) error {
+			return runNudgeQueueMaintenanceSweep(cityPath, time.Now().Add(2*defaultQueuedNudgeTTL))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cityPath, store := deadNudgeCity(t, 0)
+			item := newQueuedNudgeWithOptions("worker", "the wait is over", "wait", time.Now(), queuedNudgeOptions{ID: "wait-1"})
+			beadID, _, err := ensureQueuedNudgeBead(beads.NudgesStore{Store: store}, item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+				state.Pending = []queuedNudge{item}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := kill(cityPath, beads.NudgesStore{Store: store}, item.ID); err != nil {
+				t.Fatal(err)
+			}
+			b, err := store.Get(beadID)
+			if err != nil || b.Status != "closed" || !nudgequeue.IsTerminalState(b.Metadata["state"]) {
+				t.Errorf("record: status %q, state %q (%v); want it closed with the nudge's end", b.Status, b.Metadata["state"], err)
+			}
+		})
+	}
+}
+
+// A drain of a session on hold only says that there is nothing, without the wait
+// for others' records.
+func TestAHeldSessionsDrainRepairsNothing(t *testing.T) {
+	cityPath, store := deadNudgeCity(t, 1)
+	now := time.Now()
+	if err := nudgequeue.SetSessionHold(cityPath, "gc-held", "offline", now); err != nil {
+		t.Fatal(err)
+	}
+	target := nudgeTarget{cityPath: cityPath, agent: config.Agent{Name: "worker"}, sessionID: "gc-held"}
+	if items, err := claimFreshQueuedNudgesForTarget(cityPath, target, now); err != nil || len(items) != 0 {
+		t.Fatalf("claimed %d nudges, %v; want none for a session on hold", len(items), err)
+	}
+	if store.calls != 0 {
+		t.Errorf("%d store calls, want none", store.calls)
+	}
+}
+
 // One record that cannot be read keeps no other one open.
 func TestRepairPassesOverARecordItCannotRead(t *testing.T) {
 	cityPath, store := deadNudgeCity(t, 3)

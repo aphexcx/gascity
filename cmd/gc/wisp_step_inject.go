@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -131,7 +132,7 @@ func wispStepAssignees() []string {
 // resolveActiveWispStep returns the agent's current formula step bead.
 //
 // Resolution order:
-//  1. Find the agent's in-progress molecule bead (type=molecule).
+//  1. Find the agent's in-progress molecule bead (type=molecule or type=wisp).
 //  2. Find that molecule's in-progress type=step child — the current step.
 //  3. If no in-progress step child exists, fall back to the entry step: the
 //     first open type=step child (deterministic formula start position).
@@ -142,7 +143,7 @@ func wispStepAssignees() []string {
 //     tried, claimed state first: (a) the source bead is already
 //     in_progress+assigned — the state that exists once the agent has claimed
 //     it; (b) the source bead is still open+unassigned but carries
-//     gc.routed_to for the agent's alias — the state that exists
+//     gc.routed_to for the agent (routeCandidates) — the state that exists
 //     at the exact wake (gc prime / nudge) the bridge is meant to serve,
 //     before any claim has happened. Trying (a) first prefers an
 //     already-claimed molecule over a merely-routed one when both exist.
@@ -163,28 +164,16 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 		graphStore = workStore
 	}
 
-	// Where one store holds both classes, one listing of the agent's in-progress
-	// beads answers for the molecule and for the work beads: every prompt waits
-	// for this, and each listing is a bd process.
-	var (
-		claimed    []beads.Bead
-		claimedErr error
-		molecule   *beads.Bead
-	)
-	shared := oneStore(workStore, graphStore)
-	if shared {
-		if claimed, claimedErr = listClaimedWork(workStore, assignees); claimedErr != nil {
-			return nil, claimedErr
-		}
-		molecule = newestMolecule(claimed)
-	} else {
-		var err error
-		if molecule, err = resolveActiveMolecule(graphStore, assignees); err != nil {
-			return nil, err
-		}
+	roots, err := listClaimedWork(graphStore, assignees)
+	if err != nil {
+		return nil, err
 	}
+	molecule := newestMolecule(roots)
 	if molecule == nil {
-		if !shared {
+		// Where one store holds both classes, the listing above has the agent's work
+		// beads too. Every prompt waits for this, and each listing is a bd process.
+		claimed, claimedErr := roots, error(nil)
+		if !oneStore(workStore, graphStore) {
 			claimed, claimedErr = listClaimedWork(workStore, assignees)
 		}
 		claimed = claimed[:min(len(claimed), claimedWorkSample)]
@@ -223,11 +212,6 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 	return resolveEntryStepChild(graphStore, molecule.ID)
 }
 
-// activeMoleculeType is the type gc writes molecule roots as. Ask a store only
-// for types gc registers with it (doctor.RequiredCustomTypes): bd refuses a
-// listing of any other, and that refusal is not "none found".
-const activeMoleculeType = "molecule"
-
 // claimedWorkSample is how many of the agent's in-progress beads the bridge and
 // the description fallback look at.
 const claimedWorkSample = 10
@@ -249,7 +233,11 @@ func listReadable(store beads.Store, query beads.ListQuery) ([]beads.Bead, error
 }
 
 // listClaimedWork lists the agent's in-progress beads of every type, in the
-// store's default order.
+// store's default order. It names no type, although the caller may look for one:
+// bd refuses a listing of a type that is not registered with it, as wisp is not,
+// and that refusal is not "none found". Nor does it name a limit: the default
+// order is (priority ASC, created_at DESC, id ASC), not updated_at DESC, so a cut
+// could drop the most recently updated root.
 func listClaimedWork(store beads.Store, assignees []string) ([]beads.Bead, error) {
 	return listReadable(store, beads.ListQuery{
 		Status:     "in_progress",
@@ -259,54 +247,39 @@ func listClaimedWork(store beads.Store, assignees []string) ([]beads.Bead, error
 	})
 }
 
-// resolveActiveMolecule returns the agent's in-progress molecule bead from a
-// store that holds no work beads. Returns nil, nil when none is found.
-func resolveActiveMolecule(store beads.Store, assignees []string) (*beads.Bead, error) {
-	// Do not apply a small Limit here: store default ordering is
-	// (priority ASC, created_at DESC, id ASC), not updated_at DESC, so
-	// truncating before inspecting UpdatedAt can drop the most recently
-	// updated root when a session has more than five in-progress roots.
-	results, err := listReadable(store, beads.ListQuery{
-		Status:     "in_progress",
-		Type:       activeMoleculeType,
-		Assignees:  assignees,
-		TierMode:   beads.TierBoth,
-		BDListOnly: true,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("listing in-progress %s beads: %w", activeMoleculeType, err)
-	}
-	return newestMolecule(results), nil
-}
-
-// newestMolecule returns the most recently updated molecule root among found,
-// and logs that there were several. Returns nil when there is none.
+// newestMolecule returns the agent's molecule root among found: the most recently
+// updated one of type molecule, or else of type wisp. It logs that there were
+// several. Returns nil when there is none.
 func newestMolecule(found []beads.Bead) *beads.Bead {
-	var best *beads.Bead
-	var ids []string
-	for i := range found {
-		if found[i].Type != activeMoleculeType {
-			continue
+	for _, molType := range []string{"molecule", "wisp"} {
+		var best *beads.Bead
+		var ids []string
+		for i := range found {
+			if found[i].Type != molType {
+				continue
+			}
+			ids = append(ids, found[i].ID)
+			if best == nil || found[i].UpdatedAt.After(best.UpdatedAt) {
+				best = &found[i]
+			}
 		}
-		ids = append(ids, found[i].ID)
-		if best == nil || found[i].UpdatedAt.After(best.UpdatedAt) {
-			best = &found[i]
+		if len(ids) > 1 {
+			log.Printf("wisp step inject: %d in-progress %s beads found (%s); using most recent", len(ids), molType, strings.Join(ids, ", "))
+		}
+		if best != nil {
+			return best
 		}
 	}
-	if len(ids) > 1 {
-		log.Printf("wisp step inject: %d in-progress %s beads found (%s); using most recent", len(ids), activeMoleculeType, strings.Join(ids, ", "))
-	}
-	return best
+	return nil
 }
 
 // resolveMoleculeRootViaBridge finds the molecule root reachable from an
 // attached (v1) source work bead. Attached formulas route only the source bead
 // and stamp its molecule_id metadata with the (unrouted, unassigned) molecule
-// root, so resolveActiveMolecule — which filters molecule roots by assignee —
-// never matches. This bridges from the source bead to its root via the
-// molecule_id metadata key, trying the claimed (in_progress+assigned) source
-// state first and falling back to the pre-claim (open, gc.routed_to) state —
-// see resolveActiveWispStep's doc comment, step 4.
+// root, so a listing by assignee never has the root. This bridges from the
+// source bead to its root via the molecule_id metadata key, trying the claimed
+// (in_progress+assigned) source state first and falling back to the pre-claim
+// (open, gc.routed_to) state — see resolveActiveWispStep's doc comment, step 4.
 //
 // Returns nil on any error or when no bridge bead is found — callers treat nil
 // as "no bridge available" and fall through to the legacy path.
@@ -322,30 +295,59 @@ func resolveMoleculeRootViaBridge(claimed []beads.Bead, workStore, graphStore be
 
 // resolveMoleculeRootViaRoutedBridge finds the molecule root reachable from a
 // source work bead that has been routed but not yet claimed: still
-// status=open and unassigned, carrying gc.routed_to for the agent's
-// alias. cliBeadRouter.Route (cmd/gc/cmd_sling.go) stamps gc.routed_to
+// status=open and unassigned, carrying gc.routed_to for the agent
+// (routeCandidates). cliBeadRouter.Route (cmd/gc/cmd_sling.go) stamps gc.routed_to
 // alone at sling time, deliberately leaving status and assignee untouched so
 // the tier-3 pool query can select on --unassigned — this is the bridge
 // source's state at the exact wake (gc prime / nudge) that is supposed to
 // carry the agent into the molecule, before any claim has happened.
 //
-// A route is the configured name of an agent (agentutil.RoutedToIdentity), which
-// only the first identity, the alias, can be: gc routes nothing to the name or
-// the id of a session. So the store is asked for that one.
+// ListQuery.Metadata is single-valued, so the candidates are tried one at a time.
+// Best-effort: a list error for one is skipped, not fatal, so a later one still
+// gets a chance.
 //
-// Returns nil when no routed bridge bead is found or the list fails.
+// Returns nil when no routed bridge bead is found for any of them.
 func resolveMoleculeRootViaRoutedBridge(workStore, graphStore beads.Store, assignees []string) *beads.Bead {
-	results, err := listReadable(workStore, beads.ListQuery{
-		Status:     "open",
-		Metadata:   map[string]string{beadmeta.RoutedToMetadataKey: assignees[0]},
-		TierMode:   beads.TierBoth,
-		BDListOnly: true,
-		Limit:      10,
-	})
-	if err != nil {
-		return nil
+	for _, identity := range routeCandidates(assignees) {
+		results, err := listReadable(workStore, beads.ListQuery{
+			Status:     "open",
+			Metadata:   map[string]string{beadmeta.RoutedToMetadataKey: identity},
+			TierMode:   beads.TierBoth,
+			BDListOnly: true,
+			Limit:      10,
+		})
+		if err != nil {
+			continue
+		}
+		if root := firstMoleculeRootFrom(graphStore, results); root != nil {
+			return root
+		}
 	}
-	return firstMoleculeRootFrom(graphStore, results)
+	return nil
+}
+
+// routeCandidates leaves out those of the agent's identities that no route can
+// name, for each costs a listing. A route is the configured name of an agent
+// (agentutil.RoutedToIdentity). The alias can be that name. The name of the
+// session can be (tmux_alias), and then it is the template's name as well. The id
+// of the session cannot.
+func routeCandidates(assignees []string) []string {
+	alias := strings.TrimSpace(os.Getenv("GC_ALIAS"))
+	name := strings.TrimSpace(os.Getenv("GC_SESSION_NAME"))
+	id := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	template := strings.TrimSpace(os.Getenv("GC_TEMPLATE"))
+	return slices.DeleteFunc(slices.Clone(assignees), func(identity string) bool {
+		switch identity {
+		case alias:
+			return false
+		case name:
+			return template != "" && template != name
+		case id:
+			return true
+		default:
+			return false
+		}
+	})
 }
 
 // firstMoleculeRootFrom returns the molecule root reachable via molecule_id

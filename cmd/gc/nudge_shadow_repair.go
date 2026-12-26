@@ -34,7 +34,13 @@ func tidyNudgeQueue(cityPath string, state *nudgeQueueState, now, deadline time.
 	return pruneDeadQueuedNudgesWithClock(cityPath, state, nil, now, deadline, clk)
 }
 
-func owesShadowRepair(item queuedNudge) bool { return item.BeadID != "" && !item.ShadowSettled }
+func owesShadowRepair(item queuedNudge) bool { return mayHaveShadow(item) && !item.ShadowSettled }
+
+// mayHaveShadow reports whether a dead nudge is worth a look for its shadow bead.
+// One queued without a bead id has none. A wait's is looked for all the same, by
+// the nudge's own id: the wait learns from the bead that the nudge is dead, and
+// stays open for as long as the bead does.
+func mayHaveShadow(item queuedNudge) bool { return item.BeadID != "" || item.Source == "wait" }
 
 // nudgeShadowsOwed reports whether the queue names a shadow bead that still has
 // to be closed.
@@ -115,16 +121,18 @@ const (
 // is up, and returns the ids of those that need nothing more. The time begins
 // after the first read, and one batch and one bead by itself are always tried:
 // a slow store, or a bead it cannot close, must not keep the others open. For the
-// same reason each call begins at another place. answers is false when the store
-// could not be read at all.
+// same reason each call begins at another place. answers is false when a read
+// failed and the time went with it: such a store is not worth another call.
 func settleDeadNudgeShadows(store *nudgequeue.Store, dead []queuedNudge, clk clock.Clock) (settled map[string]bool, answers bool, err error) {
 	settled = make(map[string]bool, len(dead))
 	dead = fromAnywhere(dead)
+	begun := clk.Now()
 	var deadline time.Time
 	for chunk := range slices.Chunk(dead, nudgeRepairChunk) {
 		shadows, readErr := store.ShadowsByBead(chunk)
 		if readErr != nil {
-			return settled, false, errors.Join(err, fmt.Errorf("reading the records of %d dead nudges: %w", len(chunk), readErr))
+			answers = !clk.Now().After(begun.Add(nudgeEnqueueMaintenanceBudget))
+			return settled, answers, errors.Join(err, fmt.Errorf("reading the records of %d dead nudges: %w", len(chunk), readErr))
 		}
 		if deadline.IsZero() {
 			deadline = clk.Now().Add(nudgeEnqueueMaintenanceBudget)

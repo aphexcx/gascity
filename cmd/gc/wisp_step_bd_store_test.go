@@ -76,42 +76,60 @@ func TestActiveWispStepDespiteAnUnreadableRow(t *testing.T) {
 
 // Every prompt waits for this lookup, and on a bd-backed store each listing is a
 // process. Where one store holds everything, one listing answers for the agent's
-// molecule and for its claimed work, and one more for what is routed to it.
+// molecule and for its claimed work, and one more for each name that something can
+// be routed to it by.
 func TestActiveWispStepOnABdStore(t *testing.T) {
+	t.Setenv("GC_ALIAS", "alice")
+	t.Setenv("GC_SESSION_NAME", "alice-session")
+	t.Setenv("GC_SESSION_ID", "gc-session")
 	const step, source, plain = "the step", "the source bead", "the plain bead"
-	formula := func(t *testing.T, store *beads.MemStore, assignee string) (root string) {
-		root = mustCreateInProgress(t, store, beads.Bead{Title: "root", Type: "molecule", Assignee: assignee}).ID
+	formulaOf := func(t *testing.T, store *beads.MemStore, molType, assignee string) (root string) {
+		root = mustCreateInProgress(t, store, beads.Bead{Title: "root", Type: molType, Assignee: assignee}).ID
 		mustCreateInProgress(t, store, beads.Bead{Title: step, Description: "do it", Type: "step", ParentID: root})
 		return root
 	}
+	formula := func(t *testing.T, store *beads.MemStore, assignee string) (root string) {
+		return formulaOf(t, store, "molecule", assignee)
+	}
+	routedTo := func(route string) func(t *testing.T, store *beads.MemStore) {
+		return func(t *testing.T, store *beads.MemStore) {
+			mustCreateOpen(t, store, beads.Bead{
+				Title: source, Description: "work", Type: "task",
+				Metadata: map[string]string{beadmeta.MoleculeIDMetadataKey: formula(t, store, ""), beadmeta.RoutedToMetadataKey: route},
+			})
+		}
+	}
 	for _, tc := range []struct {
-		name  string
-		seed  func(t *testing.T, store *beads.MemStore)
-		want  string
-		lists int
+		name     string
+		template string
+		seed     func(t *testing.T, store *beads.MemStore)
+		want     string
+		lists    int
 	}{
-		{"nothing", func(*testing.T, *beads.MemStore) {}, "", 2},
-		{"an assigned molecule", func(t *testing.T, store *beads.MemStore) {
+		{"nothing", "alice", func(*testing.T, *beads.MemStore) {}, "", 2},
+		{"an assigned molecule", "alice", func(t *testing.T, store *beads.MemStore) {
 			formula(t, store, "alice")
 			mustCreateInProgress(t, store, beads.Bead{Title: plain, Description: "decoy", Type: "task", Assignee: "alice"})
 		}, step, 2},
-		{"a claimed bead with a molecule", func(t *testing.T, store *beads.MemStore) {
+		{"an assigned wisp", "alice", func(t *testing.T, store *beads.MemStore) {
+			formulaOf(t, store, "wisp", "alice")
+			mustCreateInProgress(t, store, beads.Bead{Title: plain, Description: "decoy", Type: "task", Assignee: "alice"})
+		}, step, 2},
+		{"a claimed bead with a molecule", "alice", func(t *testing.T, store *beads.MemStore) {
 			mustCreateInProgress(t, store, beads.Bead{
 				Title: source, Description: "work", Type: "task", Assignee: "alice-session",
 				Metadata: map[string]string{beadmeta.MoleculeIDMetadataKey: formula(t, store, "")},
 			})
 		}, step, 2},
-		{"a routed bead with a molecule", func(t *testing.T, store *beads.MemStore) {
-			mustCreateOpen(t, store, beads.Bead{
-				Title: source, Description: "work", Type: "task",
-				Metadata: map[string]string{beadmeta.MoleculeIDMetadataKey: formula(t, store, ""), beadmeta.RoutedToMetadataKey: "alice"},
-			})
-		}, step, 3},
-		{"a claimed bead without one", func(t *testing.T, store *beads.MemStore) {
+		{"a bead routed to the alias", "alice", routedTo("alice"), step, 3},
+		// tmux_alias gives the session its template's name, and --alias another one.
+		{"a bead routed to the template, the session's name", "alice-session", routedTo("alice-session"), step, 4},
+		{"a claimed bead without one", "alice", func(t *testing.T, store *beads.MemStore) {
 			mustCreateInProgress(t, store, beads.Bead{Title: plain, Description: "work", Type: "task", Assignee: "alice"})
 		}, plain, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_TEMPLATE", tc.template)
 			store := &bdStepStore{MemStore: beads.NewMemStore()}
 			tc.seed(t, store.MemStore)
 			got, known := lookupActiveWispStep(store, store, []string{"alice", "alice-session", "gc-session"})
