@@ -48,6 +48,9 @@ MAX_PUSH_FAILURES="${GC_JSONL_MAX_PUSH_FAILURES:-3}"
 PUSH_RETRY_DELAY_MIN="${GC_JSONL_PUSH_RETRY_DELAY_MIN:-1}"
 PUSH_RETRY_DELAY_SPAN="${GC_JSONL_PUSH_RETRY_DELAY_SPAN:-4}"
 SCRUB="${GC_JSONL_SCRUB:-true}"
+# All waits for running worker claims in one run share this many seconds, so
+# the exports, the commit and the push keep the rest of the order's 900s.
+CLAIM_WAIT_LIMIT="${GC_JSONL_CLAIM_WAIT_SECONDS:-120}"
 ARCHIVE_REPO="${GC_JSONL_ARCHIVE_REPO:-$PACK_STATE_DIR/jsonl-archive}"
 # Re-log the archive mode at least this often (seconds) even without a mode
 # transition, so operators who missed the first line still see the current
@@ -959,6 +962,25 @@ claim_in_flight() {
     return 1
 }
 
+# yield_to_claims lets running worker claims finish before the current scope's
+# export, until the run's CLAIM_WAIT_LIMIT is used up. The export then goes on:
+# claims that keep arriving must not cost the backup.
+CLAIM_WAITED=0
+yield_to_claims() {
+    local start
+    claim_in_flight || return 0
+    if [ "$CLAIM_WAITED" -lt "$CLAIM_WAIT_LIMIT" ]; then
+        echo "jsonl-export: waiting for active worker claims before exporting $SCOPE_LABEL" >&2
+        start=$((SECONDS - CLAIM_WAITED))
+        while [ "$CLAIM_WAITED" -lt "$CLAIM_WAIT_LIMIT" ]; do
+            sleep 1
+            CLAIM_WAITED=$((SECONDS - start))
+            claim_in_flight || return 0
+        done
+    fi
+    echo "jsonl-export: claim wait limit (${CLAIM_WAIT_LIMIT}s per run) reached; exporting $SCOPE_LABEL while a worker claim is running" >&2
+}
+
 # export_scope exports the current scope into <archive>/<db>/issues.jsonl
 # (plus the flat <db>.jsonl mirror). Returns 1 when the scope failed; its
 # outputs are then restored to HEAD.
@@ -979,12 +1001,7 @@ export_scope() {
     rm -f "$db_dir"/export.jsonl.tmp.* "$db_dir"/issues.jsonl.tmp.*
 
     # Step 1: gc bd export of the whole scope (read-only; one consistent snapshot).
-    if claim_in_flight; then
-        echo "jsonl-export: waiting for active worker claims before exporting $SCOPE_LABEL" >&2
-        while claim_in_flight; do
-            sleep 1
-        done
-    fi
+    yield_to_claims
     EXPORT_RAW_TMP=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
     if ! out=$(scope_bd export --all -o "$EXPORT_RAW_TMP" 2>&1); then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
