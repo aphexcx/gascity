@@ -14,7 +14,8 @@ const (
 	// the session's transcript.
 	HookTextNew = "new"
 	// HookTextEnvVar is the per-session environment override. Setting it to
-	// "always" forces today's repeat behavior for that session.
+	// "new" turns hook_text="new" on for that session; "always" forces
+	// today's repeat behavior for that session.
 	HookTextEnvVar = "GC_HOOK_TEXT"
 )
 
@@ -52,12 +53,17 @@ func mergeHookTextAliasPreferCanonical(dst *AgentDefaults, src AgentDefaults, me
 }
 
 // ResolveHookText resolves the effective hook_text mode from city config and
-// the per-session GC_HOOK_TEXT environment override. Absent or unrecognized
-// config values default to HookTextAlways; GC_HOOK_TEXT=always forces
-// HookTextAlways for that session.
+// the per-session GC_HOOK_TEXT environment override. GC_HOOK_TEXT=always
+// forces HookTextAlways and GC_HOOK_TEXT=new forces HookTextNew for that
+// session; any other override value leaves the city config in charge. Absent
+// or unrecognized config values default to HookTextAlways.
 func ResolveHookText(configured, envOverride string) string {
-	if strings.EqualFold(strings.TrimSpace(envOverride), HookTextAlways) {
+	override := strings.TrimSpace(envOverride)
+	switch {
+	case strings.EqualFold(override, HookTextAlways):
 		return HookTextAlways
+	case strings.EqualFold(override, HookTextNew):
+		return HookTextNew
 	}
 	if strings.EqualFold(strings.TrimSpace(configured), HookTextNew) {
 		return HookTextNew

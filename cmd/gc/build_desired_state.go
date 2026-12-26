@@ -179,6 +179,8 @@ type DesiredStateResult struct {
 	// each entry into one event, so a gap that otherwise only stalls work
 	// silently is countable on the event bus. Empty on a healthy city.
 	ControlDispatcherScopeGaps []ControlDispatcherScopeGap
+	poolSlotAlerts             []poolSlotAlert
+	refusedPoolCreates         refusedPoolCreates
 }
 
 // ControlDispatcherScopeGap names one scope — the city, or one rig — that owns
@@ -545,6 +547,7 @@ func buildDesiredStateWithSessionBeadsAt(
 	trace *sessionReconcilerTraceCycle,
 	stderr io.Writer,
 	refusals *claimRefusalLog,
+	history ...poolSlotHistory,
 ) DesiredStateResult {
 	citySt, _ := loadSuspensionState(fsys.OSFS{}, cityPath)
 	if effectiveCitySuspended(cfg, citySt) {
@@ -1131,6 +1134,10 @@ func buildDesiredStateWithSessionBeadsAt(
 		startDeferral.filterWithRefs(assignedWorkBeads, assignedWorkStoreRefs, true)
 		poolOwnedWorkBeads, poolWorkBeads, poolWorkStoreRefs := poolDemandAssignedWork(cfg, cityPath, store, sessionBeads.OpenInfos(), assignedWorkBeads, assignedWorkStoreRefs, startDeferral.deferred)
 		bp.assignedWorkBeads = poolOwnedWorkBeads
+		if len(history) > 0 {
+			bp.poolHistory = history[0]
+		}
+		bp.indexPoolRoutes(unassignedRoutedBeads, unassignedRoutedStoreRefs, unassignedRoutedPartial)
 		bp.poolStartDeferredTriggers = startDeferral.deferred
 		bp.poolScaleCheckPartialTemplates = poolScaleCheckPartialTemplates
 		bp.providerHealthSnapshot = loadProviderHealthSnapshot(cityPath)
@@ -1145,6 +1152,7 @@ func buildDesiredStateWithSessionBeadsAt(
 			if agentInSuspendedRig(cityPath, cfgAgent, cfg.Rigs, suspendedRigPaths) {
 				continue
 			}
+			bp.reportRoutedPoolWait(cfgAgent, poolState, scaleCheckDemandByTemplate[poolState.Template], stderr)
 			realizePoolDesiredSessionsAt(bp, cfgAgent, poolState, poolDecisionTime, desired, stderr)
 		}
 	} else {
@@ -1384,6 +1392,8 @@ func buildDesiredStateWithSessionBeadsAt(
 		SessionOccupancyInfos:              sessionOccupancyInfos,
 		BeaconTime:                         beaconTime,
 		ControlDispatcherScopeGaps:         controlDispatcherScopeGaps,
+		poolSlotAlerts:                     bp.poolSlotAlerts,
+		refusedPoolCreates:                 bp.refusedPoolCreates,
 	}
 }
 
@@ -3349,6 +3359,7 @@ func discoverSessionBeadsWithRoots(
 			}
 			tp.Env["GC_SESSION_ORIGIN"] = "named"
 		}
+		tp.poolCapacityUnselected = isPoolManagedSessionInfo(info) && !tp.ManualSession && !isNamedSessionInfo(info) && !poolScaleCheckPartial
 		installAgentSideEffects(bp, cfgAgent, tp, stderr)
 		desired[sn] = tp
 	}
@@ -3592,6 +3603,14 @@ func realizePoolDesiredSessionsAt(
 					// debug-level: fires every tick during a red episode; not operator noise
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (provider red, fresh create blocked)\n", qualifiedName, err) //nolint:errcheck
 				case errors.Is(err, errPoolSessionNameUnavailable):
+					if route, ok := bp.canonicalPoolRoute(cfgAgent, request); ok {
+						for _, occupant := range freshPoolOccupancyInfos(bp) {
+							if !isFailedCreateSessionInfo(occupant) && infoIdentifiesAsCanonical(occupant, qualifiedName) {
+								bp.observePoolSlot(route, occupant.ID, true)
+								break
+							}
+						}
+					}
 					// The slot's runtime name is a function of its identity, so
 					// it cannot be worked around by minting another one — that
 					// is exactly the leak this replaced. The holder is named in
@@ -3746,6 +3765,15 @@ func realizePoolDesiredSessionsAt(
 			tp.InstanceName = qualifiedInstance
 			tp.PoolSlot = poolSlot
 			_, tp.cityPoolDemandSelected = bp.cityPoolRigDemand[qualifiedName]
+			if route, ok := bp.canonicalPoolRoute(cfgAgent, item.request); ok {
+				if item.request.SessionBeadID == "" && isPoolSessionSlotFreeableInfo(sbInfo) {
+					tp.routedPoolWakeID = sbInfo.ID
+				}
+				if tp.routedPoolWakeID != "" || item.plan != nil || item.request.SessionBeadID == sbInfo.ID {
+					bp.observePoolSlot(route, sbInfo.ID, false)
+					tp.routedPoolRetry = bp.poolHistory[route]
+				}
+			}
 			if usesTransientPoolSlotIdentity(cfgAgent) {
 				clearPoolTemplateRuntimeIdentity(&tp)
 			} else {
@@ -4780,6 +4808,14 @@ func selectOrPlanPoolSessionBead(
 	if cfgAgent == nil {
 		return session.Info{}, 0, nil, fmt.Errorf("pool template %q has no configured agent", template)
 	}
+	// A pending create can rebind to a ticket that already spent its
+	// starts. Check that route before accepting the preferred session.
+	route, routed := bp.canonicalPoolRoute(cfgAgent, request)
+	if retry := bp.poolHistory[route]; routed && retry != nil && retry.starts.Load() >= poolSlotRetryLimit {
+		if err := bp.checkSpentPoolRoute(cfgAgent, route, retry, preferred); err != nil {
+			return session.Info{}, 0, nil, err
+		}
+	}
 	// Resume tier: reuse the session that has in-progress work assigned.
 	if preferred != nil && request.Tier != "resume" && !bp.poolSessionMatchesTriggerRig(template, *preferred, request) {
 		preferred = nil
@@ -4835,6 +4871,12 @@ func selectOrPlanPoolSessionBead(
 	}
 	if !bp.hasCompleteSessionSnapshot() {
 		return session.Info{}, 0, nil, errPoolSessionCreatePartial
+	}
+	if routed {
+		if holder, ok := bp.routedPoolSleeper(cfgAgent, decisionTime, used); ok {
+			info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, holder)
+			return info, 0, nil, err
+		}
 	}
 	slot, err := claimFreshPoolSlotWithPreference(bp, cfgAgent, usedSlots, request.PreferredSlot)
 	if err != nil {
@@ -5898,6 +5940,15 @@ func collectOpenUnassignedRoutedWork(cityPath string, cfg *config.City, store be
 				}
 				continue
 			}
+			// Ready leaves this row out of the demand count and out of every
+			// worker's query, so without a line here a routed ticket waits on a
+			// pool that reads as idle. The row stays in the set: the route repairs
+			// that ride on it do not depend on its outcome.
+			if b.Metadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeShipped && refusals.shouldLog(now, key, demandSkipShipped) {
+				routedTo := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+				fmt.Fprintf(stderr, "pool demand: %s is open and routed to %s but not counted: its %s is %s from an earlier round; gc sling --reassign %s %s clears it\n", //nolint:errcheck
+					b.ID, routedTo, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeShipped, routedTo, b.ID)
+			}
 			workBeads = append(workBeads, b)
 			workStores = append(workStores, source.store)
 			workStoreRefs = append(workStoreRefs, storeRef)
@@ -5905,6 +5956,10 @@ func collectOpenUnassignedRoutedWork(cityPath string, cfg *config.City, store be
 	}
 	return workBeads, workStores, workStoreRefs, partial
 }
+
+// demandSkipShipped keys the shipped-ticket line in the claimRefusalLog, whose
+// other reasons are owner-fence refusals.
+const demandSkipShipped = "work_outcome_shipped"
 
 // markControlDispatcherTemplatesPartial marks every deterministic control-
 // dispatcher template partial. The only demand signal

@@ -58,10 +58,7 @@ func (s *SessionReconcilerTraceArmStore) save(state TraceArmState) error {
 		return err
 	}
 	path := filepath.Join(s.rootDir, sessionReconcilerTraceArmsFile)
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, sessionReconcilerTraceOwnerFilePerm); err != nil {
-		return err
-	}
-	return os.Chmod(path, sessionReconcilerTraceOwnerFilePerm)
+	return fsys.WriteFileIfContentOrModeChangedAtomic(fsys.OSFS{}, path, data, sessionReconcilerTraceOwnerFilePerm)
 }
 
 func (s *SessionReconcilerTraceArmStore) withLock(fn func() error) error {
@@ -129,20 +126,28 @@ func (s *SessionReconcilerTraceArmStore) remove(scopeType TraceArmScopeType, sco
 			return err
 		}
 		key := traceScopeKey(scopeType, scopeValue, TraceArmSourceManual)
-		next := state.Arms[:0]
+		next := make([]TraceArm, 0, len(state.Arms))
+		removed := false
 		for _, arm := range state.Arms {
 			if arm.ScopeType != scopeType || arm.ScopeValue != scopeValue {
 				next = append(next, arm)
 				continue
 			}
 			if all {
+				removed = true
 				continue
 			}
 			if traceScopeKey(arm.ScopeType, arm.ScopeValue, arm.Source) != key {
 				next = append(next, arm)
+			} else {
+				removed = true
 			}
 		}
-		state.Arms = append([]TraceArm(nil), next...)
+		if !removed {
+			out = state
+			return nil
+		}
+		state.Arms = next
 		if err := s.save(state); err != nil {
 			return err
 		}

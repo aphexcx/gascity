@@ -41,6 +41,16 @@ type PreflightChecker struct {
 	// _project_id beadslib still verifies at open time — refusing to connect, and
 	// falling back to BdStore, on mismatch. Nil defaults to no deferral (Warn).
 	DeferIdentityToNativeOpen func(scope string) bool
+	// NativeOpenIsGateway reports whether the scope's native open
+	// authenticates through a gateway credential command, which the linked
+	// library opens as a gateway (beads internal/storage/dolt/
+	// gateway_credential.go): its schema init never runs, so that open
+	// migrates neither lane. An external endpoint whose cursors gc cannot read
+	// over its root/plaintext probe is admitted to a native open only then,
+	// and only to be verified over the open's own connection before it serves
+	// (the caller's job; cmd/gc's native opener does it). Nil means no scope
+	// opens as a gateway.
+	NativeOpenIsGateway func(scope string) bool
 	// BeadsLibraryVersion is the linked github.com/steveyegge/beads module
 	// version. Empty means infer it from build info.
 	BeadsLibraryVersion string
@@ -93,7 +103,7 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 		c.checkIdentityMatch(scope, metadata),
 		c.checkVersionCompat(bdCtx, bdCtxErr),
 		bdSeries,
-		c.checkSchemaCompat(scope),
+		c.admissionSchemaCompat(scope),
 		c.checkContractShape(metadata),
 	}
 	verdict := preflightVerdictForChecks(checks)
@@ -542,7 +552,7 @@ func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult, bdAbsent 
 			identityDeferred = check.Summary == identityDeferredSummary
 		}
 		if check.ID == PreflightCheckSchemaCompat && check.State == PreflightCheckPass {
-			schemaDeferred = check.Summary == schemaDeferredSummary
+			schemaDeferred = SchemaCheckDeferred(check)
 		}
 	}
 	if g1 && (identityDeferred || schemaDeferred) {

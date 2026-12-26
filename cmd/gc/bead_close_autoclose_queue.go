@@ -85,13 +85,15 @@ func (q *boundedTaskQueue) work() {
 		q.mu.Lock()
 		if len(q.pending) == 0 {
 			q.running--
-			q.nextReport = q.reportAt
 			q.mu.Unlock()
 			return
 		}
 		task := q.pending[0]
 		q.pending[0] = boundedTask{}
 		q.pending = q.pending[1:]
+		if len(q.pending) == 0 {
+			q.nextReport = q.reportAt
+		}
 		q.mu.Unlock()
 		task.fn()
 	}

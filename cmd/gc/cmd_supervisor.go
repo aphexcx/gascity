@@ -2583,7 +2583,7 @@ func startOneCity(
 	configDirty := &atomic.Bool{}
 	forceShutdown := &atomic.Bool{}
 	reloadReqCh := make(chan reloadRequest)
-	cityCtx, cityCancel := context.WithCancel(context.Background())
+	cityCtx, cityCancel := newCityContext(path)
 	done := make(chan struct{})
 	mc := &managedCity{name: cityName, cancel: cityCancel, done: done, closer: fr}
 
@@ -2771,7 +2771,7 @@ func startOneCity(
 	// Start controller socket AFTER the alreadyRunning check so we
 	// never destroy a live city's socket or leak a listener.
 	sockPath := controllerSocketPath(path)
-	lis, lisErr := startControllerSocket(path, controllerHostingSupervisor, cityCancel, forceShutdown, configDirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, cityRuntime.configLoadHealth)
+	lis, lisErr := startControllerSocket(path, controllerHostingSupervisor, cityCancel, forceShutdown, configDirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, cityRuntime.configLoadHealth, withControllerRuntimeProvider(cityRuntime.currentRuntimeProvider))
 	if lisErr != nil {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': controller socket: %v\n", cityName, lisErr) //nolint:errcheck
 		lock.Close()                                                                               //nolint:errcheck // no socket to race with
@@ -3116,10 +3116,21 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	// Resolve rig paths and start bead store lifecycle.
 	resolveRigPaths(cityPath, cfg.Rigs)
 	if err := runStep("starting_bead_store", func() error {
+		// This step starts the city's stores, so it lifts the stop latch first,
+		// as startBeadsLifecycle does: a city this process stopped is being
+		// started again, and the check below reads its stores through gc's bd
+		// runner, which refuses every bd command of a latched city. A check
+		// that fails leaves the city down, and the latch as it found it.
+		wasStopped := beadsProviderStopped(cityPath)
+		forgetCityRun(cityPath)
+		clearBeadsProviderStopped(cityPath)
 		// Under bd 1.3.x, the store-ahead check `gc start` applies before
 		// registration (bd 1.3.x would otherwise open a migrated proxied
 		// store). It reads every store, so it reports and times as this step.
 		if err := supervisorStoreAheadCheck(cityPath, cfg); err != nil {
+			if wasStopped {
+				latchBeadsProviderStopped(cityPath)
+			}
 			return err
 		}
 		return startBeadsLifecycle(cityPath, cityName, cfg, stderr)
@@ -3250,24 +3261,7 @@ func supervisorBuildAgentsFn(cityPath, cityName string, stderr io.Writer) func(*
 }
 
 func supervisorBuildAgentsFnWithSessionBeads(cityPath, cityName string, stderr io.Writer) func(*config.City, runtime.Provider, beads.Store, map[string]beads.Store, *sessionBeadSnapshot, *sessionReconcilerTraceCycle) DesiredStateResult {
-	beaconTime := time.Now()
-	var refusals claimRefusalLog
-	return func(c *config.City, sp runtime.Provider, store beads.Store, rigStores map[string]beads.Store, sessionBeads *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle) DesiredStateResult {
-		return buildDesiredStateWithSessionBeadsAt(
-			cityName,
-			cityPath,
-			beaconTime,
-			time.Now(),
-			c,
-			sp,
-			store,
-			rigStores,
-			sessionBeads,
-			trace,
-			stderr,
-			&refusals,
-		)
-	}
+	return standaloneBuildAgentsFnWithSessionBeads(cityName, cityPath, time.Now(), stderr)
 }
 
 // cityInitProgress tracks the initialization status of a city that is

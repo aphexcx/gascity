@@ -45,6 +45,7 @@ type bindingMembershipEnsurer interface {
 }
 
 type bindingService struct {
+	routes        *inboundRoutes
 	store         beads.Store
 	sessions      session.AddressDirectory
 	delivery      bindingCleaner
@@ -69,7 +70,7 @@ func newBindingService(store beads.Store, delivery bindingCleaner, transcript bi
 	return newBindingServiceWithSessionDirectory(store, session.NewStore(beads.SessionStore{Store: store}), delivery, transcript, locks, opts...)
 }
 
-func newBindingServiceWithSessionDirectory(store beads.Store, sessions session.AddressDirectory, delivery bindingCleaner, transcript bindingMembershipEnsurer, locks *bindingLockPool, opts ...BindingServiceOption) BindingService {
+func newBindingServiceWithSessionDirectory(store beads.Store, sessions session.AddressDirectory, delivery bindingCleaner, transcript bindingMembershipEnsurer, locks *bindingLockPool, opts ...BindingServiceOption) *bindingService {
 	svc := &bindingService{
 		store:         store,
 		sessions:      sessions,
@@ -136,7 +137,12 @@ func (s *bindingService) Bind(ctx context.Context, caller Caller, input BindInpu
 	now := zeroNow(input.Now)
 
 	var out SessionBindingRecord
-	err = withBindingLock(ctx, s.locks, ref, func() error {
+	err = withBindingLock(ctx, s.locks, ref, func() (bindErr error) {
+		defer func() {
+			if bindErr == nil {
+				s.routes.set(ref, bindingMembershipKey(out), out.SessionID)
+			}
+		}()
 		if err := checkContext(ctx); err != nil {
 			return err
 		}

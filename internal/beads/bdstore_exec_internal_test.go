@@ -143,11 +143,22 @@ func TestExecCommandRunnerWithEnvContextTimeoutReportsCallerDeadline(t *testing.
 }
 
 func TestBDCommandTimeoutForReadCommands(t *testing.T) {
+	// The production defaults currently match. Distinguish reads from writes.
+	old := bdReadCommandTimeout
+	bdReadCommandTimeout = time.Second
+	t.Cleanup(func() { bdReadCommandTimeout = old })
+
 	if got := bdCommandTimeoutFor("bd", []string{"list", "--json"}); got != bdReadCommandTimeout {
 		t.Fatalf("bd list timeout = %s, want %s", got, bdReadCommandTimeout)
 	}
 	if got := bdCommandTimeoutFor("bd", []string{"ready", "--json"}); got != bdReadCommandTimeout {
 		t.Fatalf("bd ready timeout = %s, want %s", got, bdReadCommandTimeout)
+	}
+	if got := bdCommandTimeoutFor("bd", []string{"--readonly", "--sandbox", "ready", "--json"}); got != bdReadCommandTimeout {
+		t.Fatalf("bd ready with global flags timeout = %s, want %s", got, bdReadCommandTimeout)
+	}
+	if got := bdCommandTimeoutFor("bd", []string{"--actor", "ready", "update", "item"}); got != bdCommandTimeout {
+		t.Fatalf("bd update with actor ready timeout = %s, want %s", got, bdCommandTimeout)
 	}
 	if got := bdCommandTimeoutFor("bd", []string{"sql", "select 1", "--json"}); got != bdReadCommandTimeout {
 		t.Fatalf("bd sql timeout = %s, want %s", got, bdReadCommandTimeout)

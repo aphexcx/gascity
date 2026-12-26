@@ -19,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/sessionlog"
 )
@@ -732,7 +733,7 @@ var (
 
 func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 	pidPath := sessionSubmitPollerPIDPath(cityPath, sessionName, agentName)
-	return withSessionSubmitPollerPIDLock(pidPath, func() error {
+	return nudgepoller.WithPIDLock(pidPath, func() error {
 		if running, _ := existingSessionSubmitPollerPID(pidPath, cityPath, sessionName, agentName); running {
 			return nil
 		}
@@ -753,15 +754,17 @@ func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
+		// The poller outlives this call. StartDetached still waits on it, so a
+		// long-running caller (the supervisor's session manager) reaps it when
+		// it exits instead of keeping it as a zombie.
+		if err := processgroup.StartDetached(cmd); err != nil {
 			return err
 		}
 		if err := writeSessionSubmitPollerPID(pidPath, cmd.Process.Pid); err != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Process.Release()
 			return err
 		}
-		return cmd.Process.Release()
+		return nil
 	})
 }
 
@@ -814,21 +817,4 @@ func writeSessionSubmitPollerPID(pidPath string, pid int) error {
 		return fmt.Errorf("write nudge poller pid: %w", err)
 	}
 	return nil
-}
-
-func withSessionSubmitPollerPIDLock(pidPath string, fn func() error) error {
-	lockPath := pidPath + ".lock"
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
-		return fmt.Errorf("creating nudge poller dir: %w", err)
-	}
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("opening nudge poller lock: %w", err)
-	}
-	defer lockFile.Close() //nolint:errcheck
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking nudge poller: %w", err)
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
-	return fn()
 }

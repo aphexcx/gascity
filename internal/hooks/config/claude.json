@@ -3,6 +3,7 @@
   "enableAllProjectMcpServers": true,
   "editorMode": "normal",
   "awaySummaryEnabled": false,
+  "promptSuggestionEnabled": false,
   "hooks": {
     "SessionStart": [
       {
@@ -11,6 +12,15 @@
           {
             "type": "command",
             "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex"
+          }
+        ]
+      },
+      {
+        "matcher": "compact|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset"
           }
         ]
       }

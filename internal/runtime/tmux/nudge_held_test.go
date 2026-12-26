@@ -84,7 +84,7 @@ func TestNudgeRecoversEarlierOpaquePaste(t *testing.T) {
 						if busy {
 							pane = "esc to interrupt\n" + pane
 						}
-						return pane, nil
+						return captureAtPrompt(args, pane), nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_id}"):
 						return "%0", nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):

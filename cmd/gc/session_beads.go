@@ -508,6 +508,7 @@ func reopenClosedConfiguredNamedSessionBead(
 		// not from CreatedAt.
 		if pendingCreateClaim == "true" {
 			batch["pending_create_started_at"] = pendingCreateStartedAtNow(now)
+			batch[session.StartQueuedAtKey] = pendingCreateStartedAtNow(now)
 			batch["creation_complete_at"] = ""
 			batch["last_woke_at"] = ""
 			batch["started_config_hash"] = ""
@@ -2061,6 +2062,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 			if createState != "active" {
 				meta["pending_create_claim"] = "true"
 				meta["pending_create_started_at"] = pendingCreateStartedAtNow(now)
+				meta[session.StartQueuedAtKey] = pendingCreateStartedAtNow(now)
 			}
 			if tp.DependencyOnly {
 				meta["dependency_only"] = boolMetadata(true)
@@ -2934,6 +2936,12 @@ func closeFailedCreateBead(sessFront *session.Store, id string, now time.Time, s
 // so they are guaranteed not to hold work claims (claim is the first thing a
 // worker does after startup).
 //
+// The creating state alone does not prove that: every start attempt writes it,
+// so a session that ran before is in it too once a restart fails. Such a
+// session, and one whose reset is still pending, is left to the reconciler,
+// which starts it again under the same bead while it has work or is wanted
+// (sessionMayHoldClaimsInfo).
+//
 // Sessions that completed startup (state=active, awake, etc.) are NEVER reaped
 // here even if their tmux session has died: they may hold in_progress claims,
 // and reaping would orphan that work without a way for the reconciler to
@@ -2975,8 +2983,8 @@ func reapStaleSessionBeads(
 		// Only reap beads stuck in the creating state. Sessions past creating
 		// may hold work claims; reaping them would orphan in_progress beads
 		// because the assignee link to a live session is the only signal the
-		// reconciler has for resume-after-restart. A still-creating bead has
-		// not completed startup, so it is guaranteed not to hold a claim
+		// reconciler has for resume-after-restart. A still-creating bead that
+		// never completed a startup is guaranteed not to hold a claim
 		// (claiming is the first thing a worker does after startup).
 		//
 		// pending_create_claim=true no longer exempts a bead from reaping. The
@@ -2987,7 +2995,7 @@ func reapStaleSessionBeads(
 		// a longer grace window below so legitimate retries still complete
 		// first.
 		state := strings.TrimSpace(info.MetadataState)
-		if state != "creating" {
+		if state != "creating" || sessionMayHoldClaimsInfo(info) {
 			continue
 		}
 		// Don't reap beads with an active drain — the drainTracker is
@@ -3059,6 +3067,23 @@ func reapStaleSessionBeads(
 		}
 	}
 	return reaped
+}
+
+// sessionMayHoldClaimsInfo reports whether a session in the creating state is
+// more than a first start that never finished: it completed a startup before, or
+// it waits for the fresh start of a reset. Either way work may be assigned to it.
+func sessionMayHoldClaimsInfo(info session.Info) bool {
+	return strings.TrimSpace(info.CreationCompleteAt) != "" ||
+		strings.TrimSpace(info.ContinuationResetPending) == "true" ||
+		sessionResetUnfinishedInfo(info)
+}
+
+// sessionResetUnfinishedInfo reports whether a restart was asked for or
+// committed and no start has completed since. continuation_reset_pending is not
+// enough to say so: the state heal sets it on every crashed session, as "the
+// next start needs a fresh conversation".
+func sessionResetUnfinishedInfo(info session.Info) bool {
+	return strings.TrimSpace(info.RestartRequested) == "true" || strings.TrimSpace(info.ResetCommittedAt) != ""
 }
 
 // reapableStateForPreBoot reports whether a session is in a state the pre-boot
@@ -3165,6 +3190,12 @@ func reapPreBootSessionBeads(
 		// here would make every post-reboot start recreate the pool instead of
 		// reviving it — wider than the alias-holding orphan #5455 describes.
 		if strings.TrimSpace(info.SleepReason) == string(session.SleepReasonCityStop) {
+			continue
+		}
+		// A session that handed off before the reboot still waits for its fresh
+		// start and keeps its claims until then; the reset itself wakes it, so
+		// its alias is not held for good.
+		if sessionResetUnfinishedInfo(info) {
 			continue
 		}
 		// Local boot time only speaks for a local runtime. A remote or ACP
@@ -3360,7 +3391,9 @@ func cleanupDeadRuntimeSessionCorpses(
 		// the dead pane is that sleep's leftover. Closing it would make the
 		// session impossible to wake. Reaping the pane above is still right: it
 		// frees the name for that wake.
-		if store != nil && claimsLive {
+		// A lane that asked for a restart and whose process then ended is not
+		// done either: its fresh start is still to come.
+		if store != nil && claimsLive && !sessionResetUnfinishedInfo(info) {
 			fmt.Fprintf(stderr, "session reconciler: closing session bead %s as dead-runtime (session %s, state %q)\n", info.ID, name, strings.TrimSpace(info.MetadataState)) //nolint:errcheck
 			closeBead(store, workLegs{cityPath, cfg, rigStores}, info.ID, "dead-runtime", clk.Now().UTC(), stderr)
 		}

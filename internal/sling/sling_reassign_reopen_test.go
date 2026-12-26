@@ -229,7 +229,7 @@ func TestReopenForReassign_PreservesConcurrentClaim(t *testing.T) {
 		status, owner := "in_progress", "worker-session-1"
 		return mem.Update(bead.ID, beads.UpdateOpts{Status: &status, Assignee: &owner, Metadata: map[string]string{"gc.keep": "yes"}})
 	}}
-	err = reopenForReassignInStore(store, bead.ID, bead)
+	err = reopenForReassignInStore(store, bead.ID, bead, "sess-caller")
 	if err == nil {
 		t.Error("reassign overwrote a concurrent session claim")
 	}
@@ -250,7 +250,7 @@ func TestReopenForReassign_RequiresConditionalWriter(t *testing.T) {
 	}
 	// Expose only the base Store contract, as a backend without atomic writes.
 	legacy := struct{ beads.Store }{store}
-	err = reopenForReassignInStore(legacy, bead.ID, bead)
+	err = reopenForReassignInStore(legacy, bead.ID, bead, "sess-caller")
 	if !errors.Is(err, beads.ErrConditionalWriteUnsupported) {
 		t.Errorf("reassign error = %v, want explicit conditional-write refusal", err)
 	}

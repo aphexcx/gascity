@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1638,7 +1639,7 @@ template = "worker"
 					"alias": "worker", "command": "echo", "configured_named_identity": "worker",
 					"configured_named_mode": "on_demand", "configured_named_session": "true",
 					"continuation_epoch": "1", "generation": "1", "instance_token": token,
-					"pending_create_claim": "true", "pending_create_started_at": stamp,
+					"pending_create_claim": "true", "pending_create_started_at": stamp, "start_queued_at": stamp,
 					"provider": "codex", "resume_command": "", "resume_flag": "", "resume_style": "",
 					"session_id_flag": "", "session_name": "worker", "session_name_explicit": "true",
 					"session_origin": "named", "state": "start-pending", "template": "worker", "work_dir": dir,
@@ -6135,16 +6136,40 @@ func TestReapStaleNudgePollersKeepsLivePID(t *testing.T) {
 func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	cityPath := t.TempDir()
 	pidPath := nudgePollerPIDPath(cityPath, "sess-worker", "session-id")
-	lockPath := pidPath + ".lock"
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
+	pollersDir := filepath.Dir(pidPath)
+	sharedLockPath := nudgepoller.LockPath(pollersDir)
+	legacyLockPath := pidPath + ".lock"
+	if err := os.MkdirAll(pollersDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
+	}
+	// Establish the shared directory-level flock inode before reaping so we
+	// verify the reaper keeps the exact same inode across sweeps.
+	if err := nudgepoller.WithDirLock(pollersDir, func() error { return nil }); err != nil {
+		t.Fatalf("WithDirLock(seed): %v", err)
+	}
+	sharedBefore, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("Stat(shared lock before reap): %v", err)
 	}
 	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", deadPID(t))), 0o644); err != nil {
 		t.Fatalf("WriteFile(pid): %v", err)
 	}
-	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+	if err := os.WriteFile(legacyLockPath, nil, 0o600); err != nil {
 		t.Fatalf("WriteFile(lock): %v", err)
 	}
+
+	// An actively flocked legacy .pid.lock (e.g. held by an older binary) must
+	// not be unlinked while locked.
+	heldLegacyLock := nudgePollerPIDPath(cityPath, "sess-held", "held-id") + ".lock"
+	heldFile, err := os.OpenFile(heldLegacyLock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile(held lock): %v", err)
+	}
+	defer heldFile.Close() //nolint:errcheck
+	if err := syscall.Flock(int(heldFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("Flock(held lock): %v", err)
+	}
+	defer syscall.Flock(int(heldFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
 
 	if err := reapStaleNudgePollers(cityPath); err != nil {
 		t.Fatalf("reapStaleNudgePollers: %v", err)
@@ -6153,11 +6178,22 @@ func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dead pid file still exists after reap: %v", err)
 	}
-	// The .pid.lock is the stable per-key flock mutex inode. The reaper must
-	// leave it in place: removing it under flock races concurrent acquirers
-	// and can break mutual exclusion (double-spawn). Assert it survives.
-	if _, err := os.Stat(lockPath); err != nil {
-		t.Fatalf("lock file was removed by reap (must remain stable): %v", err)
+	// The shared pollers.lock is the stable flock mutex inode used across
+	// packages. The reaper must leave that inode in place: removing it under
+	// flock races concurrent acquirers and can break mutual exclusion.
+	sharedAfter, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("shared lock file was removed by reap (must remain stable): %v", err)
+	}
+	if !os.SameFile(sharedBefore, sharedAfter) {
+		t.Fatal("shared lock file inode changed across reap (must remain stable)")
+	}
+	// An unlocked legacy file can still have a waiter between open and flock.
+	if _, err := os.Stat(legacyLockPath); err != nil {
+		t.Fatalf("legacy .pid.lock removed during reap: %v", err)
+	}
+	if _, err := os.Stat(heldLegacyLock); err != nil {
+		t.Fatalf("actively flocked legacy .pid.lock was removed by reap: %v", err)
 	}
 }
 
@@ -6170,7 +6206,11 @@ func TestReapStaleNudgePollersMissingDirNoOp(t *testing.T) {
 
 func startPollerLikeProcess(t *testing.T, cityPath, agentName string) *exec.Cmd {
 	t.Helper()
-	const sessionName = "sess-worker"
+	return startPollerLikeProcessForSession(t, cityPath, "sess-worker", agentName)
+}
+
+func startPollerLikeProcessForSession(t *testing.T, cityPath, sessionName, agentName string) *exec.Cmd {
+	t.Helper()
 	scriptPath := filepath.Join(t.TempDir(), "gc-fake")
 	if err := os.WriteFile(scriptPath, []byte("#!/bin/bash\nread _hold\n"), 0o755); err != nil {
 		t.Fatalf("WriteFile(fake poller): %v", err)
@@ -7458,10 +7498,62 @@ func TestNudgePollHelpersSkipDoltOpenOnEmptyQueue(t *testing.T) {
 	}
 }
 
+// TestNudgePollHelpersSkipDoltOpenWithoutBeadWork pins that waiting nudges and
+// settled dead letters alone open no store: the open runs with the queue
+// locked, so every seat with a nudge it cannot deliver yet would otherwise make
+// each other seat wait for its dial.
+func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
+	now := time.Now()
+	waiting := newQueuedNudgeWithOptions("worker", "wait", "session", now, queuedNudgeOptions{ID: "n-wait"})
+	expired := waiting
+	expired.ID, expired.ExpiresAt = "n-expired", now.Add(-time.Minute)
+	held := expired
+	held.SessionID = "gc-held"
+	settled := queuedNudge{ID: "n-settled", BeadID: "gc-1", DeadAt: now, ShadowSettled: true}
+	unsettled := settled
+	unsettled.ShadowSettled = false
+	for _, tt := range []struct {
+		name  string
+		state nudgeQueueState
+		opens int
+	}{
+		{"waiting", nudgeQueueState{Pending: []queuedNudge{waiting}}, 0},
+		{"settled dead letter", nudgeQueueState{Dead: []queuedNudge{settled}}, 0},
+		{"dead letter with no shadow", nudgeQueueState{Dead: []queuedNudge{{ID: "n-bare", DeadAt: now}}}, 0},
+		{"repaired tombstone", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairedAt: now}}}, 0},
+		{"expired", nudgeQueueState{Pending: []queuedNudge{expired}}, 1},
+		{"expired in flight", nudgeQueueState{InFlight: []queuedNudge{expired}}, 1},
+		{"unsettled dead letter", nudgeQueueState{Dead: []queuedNudge{unsettled}}, 1},
+		{"tombstone to repair", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairPending: true}}}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opens, closes := installCountingNudgeStoreSeam(t)
+			dir := t.TempDir()
+			if err := nudgequeue.WithState(dir, func(state *nudgeQueueState) error { *state = tt.state; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := claimDueQueuedNudgesMatching(dir, now, func(queuedNudge) bool { return false }); err != nil {
+				t.Fatal(err)
+			}
+			if *opens != tt.opens || *closes != tt.opens {
+				t.Fatalf("opens=%d closes=%d, want %d of each", *opens, *closes, tt.opens)
+			}
+		})
+	}
+	t.Run("expired behind a session hold", func(t *testing.T) {
+		state := nudgeQueueState{Pending: []queuedNudge{held}}
+		state.SessionHolds = map[string]*nudgequeue.SessionHold{"gc-held": {}}
+		if nudgeQueueNeedsStore(&state, now) {
+			t.Fatal("a held nudge does not expire, so it needs no store")
+		}
+	})
+}
+
 // TestNudgePollHelpersOpenOnceWhenQueueHasWork pins the no-regression edge: when
-// the queue is non-empty the maintenance passes (recover/prune/terminalize) must
-// still run against Dolt, so each helper opens the front-door store exactly once
-// per call and releases it (open == close, no leak, no double-open).
+// the queue holds an item whose shadow bead must be closed, the maintenance
+// passes (recover/prune/terminalize) must still run against Dolt, so each helper
+// opens the front-door store exactly once per call and releases it (open ==
+// close, no leak, no double-open).
 func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 	now := time.Now()
 
@@ -7473,11 +7565,16 @@ func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 		if err := enqueueQueuedNudge(dir, item); err != nil {
 			t.Fatalf("%s: enqueueQueuedNudge: %v", name, err)
 		}
+		expired := newQueuedNudgeWithOptions("worker", "too late", "session", now, queuedNudgeOptions{ID: "n-expired"})
+		expired.ExpiresAt = now.Add(-time.Minute)
+		if err := enqueueQueuedNudge(dir, expired); err != nil {
+			t.Fatalf("%s: enqueueQueuedNudge: %v", name, err)
+		}
 		// enqueue opened+closed its own store; measure deltas around the helper.
 		opensBefore, closesBefore := *opens, *closes
 		run(dir)
 		if got := *opens - opensBefore; got != 1 {
-			t.Fatalf("%s: opens delta=%d, want 1 (non-empty queue must open the front door exactly once)", name, got)
+			t.Fatalf("%s: opens delta=%d, want 1 (an expired nudge must open the front door exactly once)", name, got)
 		}
 		if got := *closes - closesBefore; got != 1 {
 			t.Fatalf("%s: closes delta=%d, want 1 (the opened store must be released)", name, got)

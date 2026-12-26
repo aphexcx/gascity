@@ -37,9 +37,20 @@ var (
 // is missing or prohibitively expensive use supervisorFallthroughAPIClient
 // instead, which additionally routes a supervisor-managed city (alive socket,
 // no standalone [api] port) to the supervisor client rather than reporting
-// controller-down: maintenance (no local fallback at all) and gc status (local
-// fallback re-opens the bead/dolt store). (gascity ga-tp7, ra-r9hm6v)
+// controller-down: maintenance and the extmsg verbs (no local fallback at all)
+// and gc status (local fallback re-opens the bead/dolt store). (gascity ga-tp7,
+// ra-r9hm6v)
 func apiClient(cityPath string) *api.Client {
+	c, _ := apiClientRoute(cityPath)
+	return c
+}
+
+// apiClientRoute is apiClient's ladder. It also returns the controller PID
+// its socket probe read (0 when the socket did not answer or the escape hatch
+// skipped the probe), so supervisorFallthroughAPIClient can finish routing
+// and name its fallback reason without probing the socket again: a socket
+// that accepts and never answers costs a full ping deadline per probe.
+func apiClientRoute(cityPath string) (*api.Client, int) {
 	// Remote routing is NOT handled here. A remote target is refused upstream by
 	// the capability gate in resolveContext (Phase 1) and, once enabled, will be
 	// served by a resolution-aware remote transport keyed on
@@ -53,18 +64,18 @@ func apiClient(cityPath string) *api.Client {
 	// Operator escape hatch: GC_NO_API=1|true|yes → always fall back.
 	// Unknown values warn to stderr and fail open (fall through to normal path).
 	if disabled, warn := classifyGCNoAPI(os.Getenv("GC_NO_API")); disabled {
-		return nil
+		return nil, 0
 	} else if warn != "" {
 		fmt.Fprintln(os.Stderr, "warning: "+warn) //nolint:errcheck // best-effort stderr
 	}
-	if apiRouteControllerAliveHook(cityPath) != 0 {
+	if pid := apiRouteControllerAliveHook(cityPath); pid != 0 {
 		// Alive socket: use the standalone HTTP endpoint when configured, else
 		// return nil so the caller takes its local fallback. A supervisor-managed
 		// city (no standalone [api] port) reaches the supervisor client only via
-		// supervisorFallthroughAPIClient (maintenance and gc status).
-		return standaloneControllerClient(cityPath)
+		// supervisorFallthroughAPIClient (maintenance, gc status and extmsg).
+		return standaloneControllerClient(cityPath), pid
 	}
-	return apiRouteSupervisorClientHook(cityPath)
+	return apiRouteSupervisorClientHook(cityPath), 0
 }
 
 // standaloneControllerClient builds an API client for a standalone controller
@@ -106,27 +117,30 @@ func standaloneControllerCityName(cfg *config.City, cityPath string) string {
 // apiClient intentionally stops at nil in that case for general commands
 // (see TestAPIClientRouting), on the assumption that those commands' local
 // fallback is cheap. That assumption doesn't hold for every caller:
-// maintenance commands have no local fallback at all, and `gc status`'s local
-// fallback re-opens the full local bead/dolt store and rescans event
-// archives to rebuild store health — far more expensive than the
-// supervisor's already-cached response (ra-r9hm6v: ~9.5s local CPU vs
-// ~0.35s warm API). Callers whose local path is missing or prohibitively
-// expensive should route through here instead of apiClient directly.
+// maintenance commands and the extmsg verbs have no local fallback at all,
+// and `gc status`'s local fallback re-opens the full local bead/dolt store
+// and rescans event archives to rebuild store health — far more expensive
+// than the supervisor's already-cached response (ra-r9hm6v: ~9.5s local CPU
+// vs ~0.35s warm API). Callers whose local path is missing or prohibitively
+// expensive should route through here instead of apiClient directly. The
+// controller socket is probed once per call (apiClientRoute's probe).
 func supervisorFallthroughAPIClient(cityPath string) (*api.Client, string) {
-	if c := apiClient(cityPath); c != nil {
+	c, controllerPID := apiClientRoute(cityPath)
+	if c != nil {
 		return c, ""
 	}
-	// Honor the GC_NO_API escape hatch: apiClient returns nil under it, and the
-	// alive-hook/supervisor client below never re-check it, so without this guard
-	// an explicit operator opt-out would be silently bypassed here.
-	if disabled, _ := classifyGCNoAPI(os.Getenv("GC_NO_API")); !disabled {
-		if apiRouteControllerAliveHook(cityPath) != 0 {
-			if c := apiRouteSupervisorClientHook(cityPath); c != nil {
-				return c, ""
-			}
+	// Honor the GC_NO_API escape hatch: apiClientRoute returns nil under it, and
+	// the supervisor client below never re-checks it, so without this guard an
+	// explicit operator opt-out would be silently bypassed here.
+	if disabled, _ := classifyGCNoAPI(os.Getenv("GC_NO_API")); disabled {
+		return nil, "escape-hatch"
+	}
+	if controllerPID != 0 {
+		if c := apiRouteSupervisorClientHook(cityPath); c != nil {
+			return c, ""
 		}
 	}
-	return nil, apiClientFallbackReason(cityPath)
+	return nil, controllerFallbackReason(cityPath, controllerPID)
 }
 
 // apiClientFallbackReason returns a reason code describing why apiClient
@@ -136,14 +150,21 @@ func supervisorFallthroughAPIClient(cityPath string) (*api.Client, string) {
 // The closed set mirrors the enabler's reason codes (ga-71l): "escape-hatch"
 // (GC_NO_API truthy), "non-loopback-bind" (API bound to non-localhost with
 // mutations disallowed), "controller-down" (everything else — no controller,
-// config missing, API port unset). Note that "non-loopback-bind" is no longer
-// reachable for supervisorFallthroughAPIClient callers, which try the
-// supervisor client before asking for a reason.
+// config missing, API port unset). supervisorFallthroughAPIClient callers try
+// the supervisor client before asking for a reason, so they see
+// "non-loopback-bind" only when the supervisor has no client for the city
+// either (a standalone controller).
 func apiClientFallbackReason(cityPath string) string {
 	if disabled, _ := classifyGCNoAPI(os.Getenv("GC_NO_API")); disabled {
 		return "escape-hatch"
 	}
-	if controllerAlive(cityPath) != 0 {
+	return controllerFallbackReason(cityPath, controllerAlive(cityPath))
+}
+
+// controllerFallbackReason is apiClientFallbackReason past the escape hatch,
+// for a controller whose socket probe read controllerPID (0: not alive).
+func controllerFallbackReason(cityPath string, controllerPID int) string {
+	if controllerPID != 0 {
 		tomlPath := filepath.Join(cityPath, "city.toml")
 		if cfg, err := config.Load(fsys.OSFS{}, tomlPath); err == nil && cfg.API.Port > 0 && cfg.API.LegacyTCPListenerEnabled() {
 			bind := cfg.API.BindOrDefault()

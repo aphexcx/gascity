@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -92,12 +93,17 @@ type reapReport struct {
 // skip. It never changes what is reaped or what the returned report contains —
 // see reapSkipTracker.
 //
+// ctx is the city's context, and its end is the order to stop the city: the
+// bead read or worktree removal in hand is finished and no further one is
+// begun. The report then covers only the worktrees the pass had decided on.
+//
 // rigStores is spelled that way on purpose: the obvious `rigBeadStores` is
 // residency-boundary vocabulary (a:rigBeadStores), and ast:vocabulary-alias
 // guards that NAME without type resolution, so an unrelated parameter carrying
 // it counts as a store-enumeration site. See the alias-rule block in
 // scripts/residency-boundary-patterns.txt.
 func reapClosedBeadWorktrees(
+	ctx context.Context,
 	cityPath string,
 	cfg *config.City,
 	rigStores map[string]beads.Store,
@@ -114,7 +120,7 @@ func reapClosedBeadWorktrees(
 	if rec == nil {
 		rec = events.Discard
 	}
-	if cfg == nil || len(rigStores) == 0 {
+	if cfg == nil || len(rigStores) == 0 || ctx.Err() != nil {
 		return report
 	}
 
@@ -178,6 +184,9 @@ func reapClosedBeadWorktrees(
 		// (FR-3) instead of once per worktree.
 		var candidates []reapCandidate
 		for _, wt := range worktreeLivenessResults {
+			if ctx.Err() != nil {
+				return report
+			}
 			worktreePath := wt.Path
 
 			// Only per-bead worktrees under this rig's .gc/worktrees/<rig>/
@@ -247,6 +256,9 @@ func reapClosedBeadWorktrees(
 		if len(candidates) == 0 {
 			continue
 		}
+		if ctx.Err() != nil {
+			return report
+		}
 
 		// Borrow-veto scan (FR-1/FR-2/FR-3): one batched query for every
 		// surviving candidate in this rig instead of one query per candidate.
@@ -256,6 +268,9 @@ func reapClosedBeadWorktrees(
 		if listErr != nil {
 			reason := fmt.Sprintf("borrow-veto scan failed (failing closed): %v", listErr)
 			for _, c := range candidates {
+				if ctx.Err() != nil {
+					return report
+				}
 				branch, _ := git.New(c.worktreePath).CurrentBranch()
 				if skips.shouldSurface(c.worktreePath, reason) {
 					fmt.Fprintf(stderr, //nolint:errcheck
@@ -274,6 +289,9 @@ func reapClosedBeadWorktrees(
 		// Pass 2: apply the borrow-veto verdict, then the existing
 		// liveness/git-safety gates, to each surviving candidate.
 		for _, c := range candidates {
+			if ctx.Err() != nil {
+				return report
+			}
 			worktreePath := c.worktreePath
 			beadID := c.beadID
 

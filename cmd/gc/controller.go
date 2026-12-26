@@ -138,6 +138,25 @@ func acquireControllerLock(cityPath string) (*os.File, error) {
 	return f, nil
 }
 
+type controllerSocketConfig struct {
+	runtimeProvider func() runtime.Provider
+	livenessServer  *controllerRuntimeLivenessServer
+}
+
+type controllerSocketOption func(*controllerSocketConfig)
+
+func withControllerRuntimeProvider(fn func() runtime.Provider) controllerSocketOption {
+	return func(cfg *controllerSocketConfig) {
+		cfg.runtimeProvider = fn
+	}
+}
+
+func withControllerLivenessServer(s *controllerRuntimeLivenessServer) controllerSocketOption {
+	return func(cfg *controllerSocketConfig) {
+		cfg.livenessServer = s
+	}
+}
+
 // startControllerSocket listens on a Unix socket at .gc/controller.sock.
 // When a client sends "stop\n", cancelFn is called to shut down the
 // controller loop. convergenceReqCh is used to route convergence commands
@@ -153,9 +172,16 @@ func startControllerSocket(
 	pokeCh chan struct{},
 	controlDispatcherCh chan struct{},
 	loadHealth *configLoadHealth,
+	opts ...controllerSocketOption,
 ) (net.Listener, error) {
 	if !hostingMode.known() {
 		return nil, fmt.Errorf("starting controller socket: invalid hosting mode %q", hostingMode)
+	}
+	var cfg controllerSocketConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	sockPath := controllerSocketPath(cityPath)
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
@@ -167,13 +193,17 @@ func startControllerSocket(
 	if err != nil {
 		return nil, fmt.Errorf("listening on controller socket: %w", err)
 	}
+	livenessServer := cfg.livenessServer
+	if livenessServer == nil {
+		livenessServer = newControllerRuntimeLivenessServer(cfg.runtimeProvider)
+	}
 	go func() {
 		for {
 			conn, err := lis.Accept()
 			if err != nil {
 				return // listener closed
 			}
-			go handleControllerConn(conn, cityPath, hostingMode, cancelFn, forceShutdown, dirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, loadHealth)
+			go handleControllerConn(conn, cityPath, hostingMode, cancelFn, forceShutdown, dirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, loadHealth, withControllerLivenessServer(livenessServer))
 		}
 	}()
 	return lis, nil
@@ -182,8 +212,9 @@ func startControllerSocket(
 // handleControllerConn reads from a connection and dispatches commands.
 // Supported commands: "stop" (shutdown), "stop-force" (shutdown without
 // interrupt grace), "ping" (legacy liveness check, returns numeric PID),
-// "identify" (typed process identity), and "converge:{json}" (convergence
-// commands routed to event loop).
+// "identify" (typed process identity), "runtime-liveness:{json}" (shared
+// cached runtime liveness), and "converge:{json}" (convergence commands
+// routed to event loop).
 func handleControllerConn(
 	conn net.Conn,
 	cityPath string,
@@ -196,7 +227,15 @@ func handleControllerConn(
 	pokeCh chan struct{},
 	controlDispatcherCh chan struct{},
 	loadHealth *configLoadHealth,
+	opts ...controllerSocketOption,
 ) {
+	var cfg controllerSocketConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	livenessServer := cfg.livenessServer
 	defer conn.Close()                                 //nolint:errcheck // best-effort cleanup
 	conn.SetDeadline(time.Now().Add(95 * time.Second)) //nolint:errcheck // symmetric read+write deadline; 5s margin over 30s enqueue + 60s reply
 	scanner := bufio.NewScanner(conn)
@@ -267,6 +306,8 @@ func handleControllerConn(
 			}
 		case line == "trace-status":
 			handleTraceStatusSocketCmd(conn, cityPath)
+		case strings.HasPrefix(line, controllerRuntimeLivenessCommandPrefix):
+			livenessServer.handleSocketCmd(conn, line[len(controllerRuntimeLivenessCommandPrefix):])
 		}
 	}
 }
@@ -1433,7 +1474,7 @@ func runController(
 		defer lock.Close() //nolint:errcheck // best-effort cleanup
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := newCityContext(cityPath)
 	defer cancel()
 
 	// Signal handler: SIGINT/SIGTERM → cancel.
@@ -1453,7 +1494,13 @@ func runController(
 	sockPath := controllerSocketPath(cityPath)
 	forceShutdown := &atomic.Bool{}
 	loadHealth := &configLoadHealth{}
-	lis, err := startControllerSocket(cityPath, controllerHostingStandalone, cancel, forceShutdown, configDirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, loadHealth)
+	var runtimePtr atomic.Pointer[CityRuntime]
+	lis, err := startControllerSocket(cityPath, controllerHostingStandalone, cancel, forceShutdown, configDirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, loadHealth, withControllerRuntimeProvider(func() runtime.Provider {
+		if active := runtimePtr.Load(); active != nil {
+			return active.currentRuntimeProvider()
+		}
+		return sp
+	}))
 	if err != nil {
 		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -1535,6 +1582,7 @@ func runController(
 		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	runtimePtr.Store(cr)
 
 	// This process is the city's controller — the lock above says so — so its
 	// opened binding is the residency answer the assigned-work spine reads.

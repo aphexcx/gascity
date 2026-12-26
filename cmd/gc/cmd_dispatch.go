@@ -168,6 +168,7 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		SkippedScopes:    skippedScopes,
 		SessionStore:     sessStore,
 		MailStore:        mailStore,
+		Events:           cliFactoryEventsRecorder(cityPath, cfg),
 		SessionIdleProbe: buildDispatchIdleProbe(cfg, cityPath),
 	}
 	return opts, cleanup, 0
@@ -241,6 +242,14 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 	}
 	opts.Now = now
 
+	if err := runDispatchMailTick(opts, stderr); err != nil {
+		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+
+	var owed []pendingCommentTicket
+	opts.VisitWork = collectPendingCommentNotices(opts, &owed)
+	prevHealth, hadPrevHealth, _ := readDispatchHealth(opts.CityPath)
 	health, _, err := buildDispatchHealth(opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -250,5 +259,7 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	emitDispatchOverdueTransitions(opts, prevHealth, hadPrevHealth, health)
+	sendPendingCommentNotices(opts, owed, stderr)
 	return 0
 }

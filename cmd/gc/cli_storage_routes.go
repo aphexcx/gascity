@@ -196,7 +196,7 @@ var cliStorageConfigReads atomic.Int64
 // what the command does.
 func resolveCLIStorageRoutes(cityPath string) *storageRoutes {
 	cliStorageConfigReads.Add(1)
-	cfg, _, err := config.LoadWithIncludesOptions(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), cliStorageRoutesLoad)
+	cfg, _, err := readCityConfig(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), cliStorageRoutesLoad, nil)
 	if err != nil {
 		return nil
 	}

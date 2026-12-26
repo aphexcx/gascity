@@ -27,6 +27,7 @@ func claudeHookCommand(t *testing.T, data []byte, event string) string {
 type claudeHookEntry struct {
 	Matcher string `json:"matcher"`
 	Hooks   []struct {
+		Type    string `json:"type"`
 		Command string `json:"command"`
 	} `json:"hooks"`
 }
@@ -166,8 +167,33 @@ func TestInstallClaude(t *testing.T) {
 	if !strings.Contains(s, `"awaySummaryEnabled": false`) {
 		t.Error("claude settings should disable awaySummaryEnabled to prevent idle stalls (gh-1962)")
 	}
+	if !strings.Contains(s, `"promptSuggestionEnabled": false`) {
+		t.Error("claude settings should disable promptSuggestionEnabled: an idle session's suggestion fills the input box a nudge types into")
+	}
 	if !strings.Contains(s, `$HOME/go/bin`) {
 		t.Error("claude hook commands should include PATH export")
+	}
+}
+
+func TestInstallClaudeSessionStartContextReset(t *testing.T) {
+	fs := fsys.NewFake()
+	const path = "/city/.gc/settings.json"
+	const startup = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`
+	const reset = canonicalGCPathPrefixAppend + managedGCBinInvocation + ` hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset`
+	for _, phase := range []string{"install", "reinstall"} {
+		if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+			t.Fatalf("%s: %v", phase, err)
+		}
+		entries := claudeHookEntries(t, fs.Files[path], "SessionStart")
+		if len(entries) != 2 {
+			t.Fatalf("%s: got %d SessionStart entries, want startup and compact|clear", phase, len(entries))
+		}
+		for i, want := range []struct{ matcher, command string }{{"startup", startup}, {"compact|clear", reset}} {
+			entry := entries[i]
+			if entry.Matcher != want.matcher || len(entry.Hooks) != 1 || entry.Hooks[0].Type != "command" || entry.Hooks[0].Command != want.command {
+				t.Errorf("%s: SessionStart[%d] = %+v, want one %q command %q", phase, i, entry, want.matcher, want.command)
+			}
+		}
 	}
 }
 
@@ -198,6 +224,44 @@ func TestInstallClaudeUpgradesStaleGeneratedFile(t *testing.T) {
 	}
 	if string(runtimeData) != string(hookData) {
 		t.Fatalf("runtime Claude settings should mirror upgraded hook settings:\n%s", string(runtimeData))
+	}
+}
+
+// A city whose generated settings predate promptSuggestionEnabled gets the
+// key at its next install, and a city that turned suggestions on keeps them:
+// gc's default only fills a key the city has not set.
+func TestInstallClaudeTurnsPromptSuggestionsOffUnlessCitySetsThem(t *testing.T) {
+	current, err := readEmbedded("config/claude.json")
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
+	previous := strings.Replace(string(current), "  \"promptSuggestionEnabled\": false,\n", "", 1)
+	if previous == string(current) {
+		t.Fatal("previous fixture did not diverge from current embedded config — check the key's line")
+	}
+	for _, tc := range []struct {
+		name, settings string
+		want           bool
+	}{
+		{"generated before the key", previous, false},
+		{"city turned suggestions on", strings.Replace(previous, "\"awaySummaryEnabled\": false,", "\"awaySummaryEnabled\": false,\n  \"promptSuggestionEnabled\": true,", 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := fsys.NewFake()
+			fs.Files["/city/.gc/settings.json"] = []byte(tc.settings)
+			if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			var got struct {
+				PromptSuggestionEnabled *bool `json:"promptSuggestionEnabled"`
+			}
+			if err := json.Unmarshal(fs.Files["/city/.gc/settings.json"], &got); err != nil {
+				t.Fatalf("parsing installed settings: %v", err)
+			}
+			if got.PromptSuggestionEnabled == nil || *got.PromptSuggestionEnabled != tc.want {
+				t.Fatalf("promptSuggestionEnabled = %v, want %v:\n%s", got.PromptSuggestionEnabled, tc.want, fs.Files["/city/.gc/settings.json"])
+			}
+		})
 	}
 }
 

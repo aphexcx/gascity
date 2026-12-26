@@ -78,6 +78,13 @@ type TemplateParams struct {
 	WorkDir string
 	// The pool planner chose this session with the ticket's rig affinity.
 	cityPoolDemandSelected bool
+	// Only this existing pool holder was selected for a routed wake.
+	routedPoolWakeID string
+	// poolCapacityUnselected marks a pool session that is listed only because
+	// its bead is open: pool demand did not select it.
+	poolCapacityUnselected bool
+	// Shared by cold starts of the selected sleeper and its replacements.
+	routedPoolRetry *poolSlotRetry
 	// Workspace appendices are re-derived when preparation overrides WorkDir.
 	// Retain generated suffixes so user-authored prompt text is never rewritten.
 	laneContextConfigured bool

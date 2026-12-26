@@ -60,6 +60,10 @@ type Item struct {
 	ClaimedAt         time.Time  `json:"claimed_at,omitempty"`
 	LeaseUntil        time.Time  `json:"lease_until,omitempty"`
 	DeadAt            time.Time  `json:"dead_at,omitempty"`
+	// ShadowSettled records that a maintenance pass has seen this dead letter's
+	// shadow bead closed, or gone. A closed shadow stays closed, so later passes
+	// do not read it again.
+	ShadowSettled bool `json:"shadow_settled,omitempty"`
 }
 
 // DeliveryIdentity identifies a stable batch independently of its text and
@@ -445,7 +449,7 @@ func ClaimFreshBatch(state *State, now time.Time, lease time.Duration, match fun
 	return claimed
 }
 
-// defaultLockWaitTimeout bounds how long WithState waits to acquire the
+// DefaultLockWait bounds how long WithState waits to acquire the
 // queue's exclusive flock before giving up with a descriptive error
 // (ga-2kzci3 FR1/FR2). Set to 4x nudgeEnqueueMaintenanceBudget (cmd/gc,
 // 2s), per NFR2 -- sized against normal uncontended turnaround, so it
@@ -456,15 +460,24 @@ func ClaimFreshBatch(state *State, now time.Time, lease time.Duration, match fun
 // lazy bead-store open in nudgeMaintenanceStore.frontForState runs inside
 // the locked callback, before the first per-item deadline check, with no
 // budget of its own. A waiter can legitimately time out behind either.
-const defaultLockWaitTimeout = 8 * time.Second
+const DefaultLockWait = 8 * time.Second
+
+// ErrLockTimeout is in the error of a change whose wait for the queue lock ran
+// out. The change did not run and nothing was written, so it can be tried again.
+var ErrLockTimeout = errors.New("timed out")
 
 // WithState locks, loads, mutates, and atomically rewrites the queue state.
-// The wait to acquire the lock is bounded to defaultLockWaitTimeout
-// (ga-2kzci3 FR1/FR2); a caller that needs a different budget -- e.g. one
-// that must keep cycling other work under contention -- can call
-// withStateBounded directly instead.
+// The wait to acquire the lock is bounded to DefaultLockWait
+// (ga-2kzci3 FR1/FR2); a caller that needs a different budget uses
+// WithStateWait.
 func WithState(cityPath string, fn func(*State) error) error {
-	return withStateBounded(cityPath, defaultLockWaitTimeout, clock.Real{}, fn)
+	return WithStateWait(cityPath, DefaultLockWait, fn)
+}
+
+// WithStateWait is WithState with the caller's own limit on the wait for the
+// lock. When the limit passes, the error is an ErrLockTimeout.
+func WithStateWait(cityPath string, wait time.Duration, fn func(*State) error) error {
+	return withStateBounded(cityPath, wait, clock.Real{}, fn)
 }
 
 // nudgeQueueLockPollInterval is how often withStateBounded retries a
@@ -500,7 +513,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 			return fmt.Errorf("locking nudge queue: %w", lockErr)
 		}
 		if !clk.Now().Before(deadline) {
-			return fmt.Errorf("locking nudge queue: timed out waiting %s for lock", waitTimeout)
+			return fmt.Errorf("locking nudge queue: %w waiting %s for lock", ErrLockTimeout, waitTimeout)
 		}
 		// Deliberately real time while the deadline above is evaluated
 		// against clk: a caller passing a non-advancing clock.Fake against a
@@ -509,7 +522,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	}
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
 
-	state, previousHolds, err := loadState(cityPath)
+	state, previousQueue, previousHolds, err := loadState(cityPath)
 	if err != nil {
 		return err
 	}
@@ -542,12 +555,15 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 			state.DraftHolds[key] = hold
 		}
 	}
-	data, err := json.MarshalIndent(state, "", "  ")
+	data, err := json.Marshal(state)
 	if err != nil {
 		return fmt.Errorf("marshal nudge queue: %w", err)
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), append(data, '\n'), 0o644); err != nil {
-		return fmt.Errorf("write nudge queue: %w", err)
+	data = append(data, '\n')
+	if !bytes.Equal(data, previousQueue) {
+		if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), data, 0o644); err != nil {
+			return fmt.Errorf("write nudge queue: %w", err)
+		}
 	}
 	// Persist any expiry changes before lifting a hold. A failed hold
 	// write leaves the previous pending prefix and its replay marker intact.
@@ -593,7 +609,7 @@ func (state *State) archiveReceipts(dir string) error {
 		return fmt.Errorf("creating receipt archive: %w", err)
 	}
 	path := filepath.Join(dir, fmt.Sprintf("%x.json", sha256.Sum256(data)))
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o600); err != nil {
+	if err := fsys.WriteFileIfContentOrModeChangedAtomic(fsys.OSFS{}, path, data, 0o600); err != nil {
 		return fmt.Errorf("archiving delivery receipts: %w", err)
 	}
 	state.Deliveries = active
@@ -602,36 +618,44 @@ func (state *State) archiveReceipts(dir string) error {
 
 // LoadState reads both snapshots without taking the writer lock.
 func LoadState(cityPath string) (State, error) {
-	state, _, err := loadState(cityPath)
+	state, _, _, err := loadState(cityPath)
 	return state, err
 }
 
-func loadState(cityPath string) (State, []byte, error) {
-	state, err := loadQueue(cityPath)
-	if err != nil {
-		return State{}, nil, err
-	}
-	data, err := loadHolds(cityPath, &state.holdState)
-	if err != nil {
-		return State{}, nil, err
-	}
-	return state, data, nil
+// LoadQueueOnly reads state.json without reading holds.json or taking the
+// writer lock. Callers that only inspect Pending, InFlight, Dead, or
+// DraftHolds can use this to avoid parsing holds.json on every poll tick.
+func LoadQueueOnly(cityPath string) (State, error) {
+	state, _, err := loadQueue(cityPath)
+	return state, err
 }
 
-func loadQueue(cityPath string) (State, error) {
+func loadState(cityPath string) (State, []byte, []byte, error) {
+	state, queueData, err := loadQueue(cityPath)
+	if err != nil {
+		return State{}, nil, nil, err
+	}
+	holdData, err := loadHolds(cityPath, &state.holdState)
+	if err != nil {
+		return State{}, nil, nil, err
+	}
+	return state, queueData, holdData, nil
+}
+
+func loadQueue(cityPath string) (State, []byte, error) {
 	data, err := os.ReadFile(StatePath(cityPath))
 	if errors.Is(err, os.ErrNotExist) {
-		return State{}, nil
+		return State{}, nil, nil
 	}
 	if err != nil {
-		return State{}, fmt.Errorf("read nudge queue: %w", err)
+		return State{}, nil, fmt.Errorf("read nudge queue: %w", err)
 	}
 	if len(data) == 0 {
-		return State{}, nil
+		return State{}, data, nil
 	}
 	var state State
 	if err := json.Unmarshal(data, &state); err != nil {
-		return State{}, fmt.Errorf("parse nudge queue: %w", err)
+		return State{}, nil, fmt.Errorf("parse nudge queue: %w", err)
 	}
 	for _, items := range [][]Item{state.Pending, state.InFlight} {
 		for i := range items {
@@ -646,7 +670,7 @@ func loadQueue(cityPath string) (State, error) {
 		}
 	}
 	SortState(&state)
-	return state, nil
+	return state, data, nil
 }
 
 // StatePath returns the persisted queue state path for a city.
@@ -658,6 +682,13 @@ func StatePath(cityPath string) string {
 // Keep holds, delivery outcomes and completed holds together across upgrades.
 func holdPath(cityPath string) string {
 	return citylayout.RuntimePath(cityPath, "nudges", "holds.json")
+}
+
+// CheckHolds verifies that a due-work probe can read the holds snapshot.
+// A claim still checks the current holds under the queue lock.
+func CheckHolds(cityPath string) error {
+	_, err := loadHolds(cityPath, &holdState{})
+	return err
 }
 
 func loadHolds(cityPath string, state *holdState) ([]byte, error) {

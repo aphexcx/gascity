@@ -2374,6 +2374,7 @@ load_start_managed_from_gc() {
     host=$(connect_host)
     gc_bin=$(resolve_gc_helper_bin)
     GC_START_MANAGED_USED="false"
+    GC_START_BUSY="false"
     GC_START_READY="false"
     GC_START_PID=""
     GC_START_PORT="$DOLT_PORT"
@@ -2385,7 +2386,10 @@ load_start_managed_from_gc() {
     # refusal that comes before the server log is opened; the caller's error
     # repeats it. Stdout stays the report parsed below.
     err_file=$(mktemp "${TMPDIR:-/tmp}/gc-dolt-start-managed.XXXXXX") || err_file=/dev/null
-    output=$("$gc_bin" dolt-state start-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 9>&- </dev/null 2>"$err_file")
+    # start-managed takes this same lock. Closing fd 9 only in the child
+    # leaves the shell holding it for the entire call.
+    exec 9>&-
+    output=$("$gc_bin" dolt-state start-managed --city "$GC_CITY_PATH" --host "$DOLT_HOST" --port "$DOLT_PORT" --user "$DOLT_USER" --log-level "$DOLT_LOGLEVEL" --timeout-ms 30000 </dev/null 2>"$err_file")
     status=$?
     if [ "$err_file" != /dev/null ]; then
         GC_START_HELPER_ERROR=$(cat "$err_file" 2>/dev/null || true)
@@ -2393,6 +2397,10 @@ load_start_managed_from_gc() {
     fi
     while IFS="$(printf '	')" read -r key value; do
         case "$key" in
+            busy)
+                GC_START_BUSY="$value"
+                parsed=true
+                ;;
             ready)
                 GC_START_READY="$value"
                 parsed=true
@@ -2962,29 +2970,10 @@ attempt_journal_corruption_recovery() {
     return 0
 }
 
-# op_start starts the dolt server if not already running.
-op_start() {
-    if is_remote; then
-        # Remote server — nothing to start locally.
-        exit 2
-    fi
-
-    local gc_helper_bin
-    gc_helper_bin=$(resolve_gc_helper_bin)
-
-    ensure_dolt_identity
-
-    # Check for required tools before attempting anything.
-    if ! command -v flock >/dev/null 2>&1; then
-        die "flock is required but not installed. Install: brew install flock (macOS) or apt install util-linux (Linux)"
-    fi
-    if ! command -v dolt >/dev/null 2>&1; then
-        die "dolt is required but not installed. Install: https://github.com/dolthub/dolt/releases"
-    fi
-
-    # Create data dir and runtime state dir if needed.
-    mkdir -p "$DATA_DIR" "$(dirname "$LOCK_FILE")"
-
+# Take the lifecycle lock and exit on adoption. Return with fd 9 locked
+# only when the caller can proceed with a launch or offline repair.
+lock_and_check_dolt_start() {
+    local gc_helper_bin="$1"
     # Acquire exclusive start lock (prevents concurrent starts).
     # Use fd 9 for the lock and keep retrying on the same inode. Deleting and
     # recreating the lock file after retry exhaustion is unsafe because flock
@@ -3118,13 +3107,53 @@ op_start() {
             fi
         fi
     fi
+}
+
+# op_start starts the dolt server if not already running.
+op_start() {
+    if is_remote; then
+        # Remote server — nothing to start locally.
+        exit 2
+    fi
+
+    local gc_helper_bin attempt
+    gc_helper_bin=$(resolve_gc_helper_bin)
+
+    ensure_dolt_identity
+
+    # Check for required tools before attempting anything.
+    if ! command -v flock >/dev/null 2>&1; then
+        die "flock is required but not installed. Install: brew install flock (macOS) or apt install util-linux (Linux)"
+    fi
+    if ! command -v dolt >/dev/null 2>&1; then
+        die "dolt is required but not installed. Install: https://github.com/dolthub/dolt/releases"
+    fi
+
+    # Create data dir and runtime state dir if needed.
+    mkdir -p "$DATA_DIR" "$(dirname "$LOCK_FILE")"
+    lock_and_check_dolt_start "$gc_helper_bin"
 
     local journal_recovery_attempted=false
     while :; do
         if load_start_managed_from_gc; then
             DOLT_PORT="$GC_START_PORT"
             return 0
-        elif [ "$GC_START_MANAGED_USED" = "true" ]; then
+        fi
+        if [ "$GC_START_BUSY" = "true" ]; then
+            wait_for_concurrent_start_ready && return 0
+            die "concurrent dolt start did not become ready ($LOCK_FILE)"
+        fi
+        # Publication can fail after readiness. Do not adopt that server
+        # and turn the helper's failure into a successful start.
+        if [ "$GC_START_READY" = "true" ]; then
+            die "dolt server ready but gc helper failed${GC_START_HELPER_ERROR:+: $GC_START_HELPER_ERROR}"
+        fi
+        # A failed helper released the lock. Recheck for a winner before
+        # journal recovery, state changes or a legacy shell launch.
+        if [ -n "$gc_helper_bin" ]; then
+            lock_and_check_dolt_start "$gc_helper_bin"
+        fi
+        if [ "$GC_START_MANAGED_USED" = "true" ]; then
             # Auto-recover from a corrupted noms journal before failing the
             # whole control plane (#3176). One attempt per start invocation;
             # the offline probe inside recovery confirms actual corruption

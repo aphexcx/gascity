@@ -9,10 +9,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -75,6 +77,15 @@ func TestStopCityNudgePollersTerminatesLivePollerAndKeepsQueuedNudges(t *testing
 		t.Fatalf("seeding queue: %v", err)
 	}
 
+	sharedLockPath := nudgepoller.LockPath(filepath.Dir(pidPath))
+	if err := nudgepoller.WithDirLock(filepath.Dir(pidPath), func() error { return nil }); err != nil {
+		t.Fatalf("WithDirLock(seed): %v", err)
+	}
+	sharedBefore, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("Stat(shared lock before stop): %v", err)
+	}
+
 	if err := stopCityNudgePollers(cityPath); err != nil {
 		t.Fatalf("stopCityNudgePollers: %v", err)
 	}
@@ -83,8 +94,15 @@ func TestStopCityNudgePollersTerminatesLivePollerAndKeepsQueuedNudges(t *testing
 	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("poller PID file after stop: stat err = %v, want it removed", err)
 	}
+	sharedAfter, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("poller directory lock file after stop: %v, want the stable lock inode kept", err)
+	}
+	if !os.SameFile(sharedBefore, sharedAfter) {
+		t.Fatal("poller directory lock inode changed across stop (must remain stable)")
+	}
 	if _, err := os.Stat(pidPath + ".lock"); err != nil {
-		t.Fatalf("poller lock file after stop: %v, want the stable lock inode kept", err)
+		t.Fatalf("per-key lock missing after stop: %v", err)
 	}
 	state, err := nudgequeue.LoadState(cityPath)
 	if err != nil {
@@ -92,6 +110,42 @@ func TestStopCityNudgePollersTerminatesLivePollerAndKeepsQueuedNudges(t *testing
 	}
 	if len(state.Pending) != 1 || state.Pending[0].ID != item.ID {
 		t.Fatalf("pending after stop = %+v, want queued nudge %s kept for the next start", state.Pending, item.ID)
+	}
+}
+
+func TestStopCityNudgePollerWaitAllowsSubmitAndKeepsReplacement(t *testing.T) {
+	env := newPollerLockTestEnv(t)
+	writeNudgePollerPIDFileForTest(t, env.cityPath, env.sessionName, env.agentName, env.livePID)
+	child := startPollerLikeProcess(t, env.cityPath, "stopping")
+	path := writeNudgePollerPIDFileForTest(t, env.cityPath, "sess-worker", "stopping", child.Process.Pid)
+	called := false
+	err := stopCityNudgePollerWith(env.cityPath, path, func(pid int, _ func([]string) bool) error {
+		called = true
+		if pid != child.Process.Pid {
+			t.Fatalf("wrong PID %d", pid)
+		}
+		lock, err := os.Open(nudgepoller.LockPath(filepath.Dir(path)))
+		if err != nil {
+			return err
+		}
+		defer lock.Close() //nolint:errcheck
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatalf("stop holds the directory lock during signal/wait: %v", err)
+		}
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+			return err
+		}
+		if err := pollerLockEntries()[1].call(env); err != nil {
+			return err
+		}
+		return writeNudgePollerPID(path, env.livePID)
+	})
+	if err != nil || !called {
+		t.Fatalf("stop called=%v err=%v", called, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.TrimSpace(string(data)) != fmt.Sprint(env.livePID) {
+		t.Fatalf("lost replacement PID: %q, %v", data, err)
 	}
 }
 

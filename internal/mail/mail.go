@@ -131,6 +131,10 @@ type Message struct {
 	// FromSessionID is the local route captured by the storing provider.
 	// Session IDs are meaningful only within that store.
 	FromSessionID string `json:"-"`
+	// DeliveredKeyID is the id of the registered city's key that delivered
+	// the message, as the listener verified it (DeliveredKeyIDMetadataKey).
+	// Empty when no such key delivered it or the provider does not store it.
+	DeliveredKeyID string `json:"-"`
 	// ToSessionID is the stable local recipient route when the provider
 	// stores one separately from the display address.
 	ToSessionID string `json:"-"`
@@ -189,12 +193,10 @@ type ArchiveResult struct {
 // hard guarantee: the check-then-create is not atomic, so two concurrent
 // senders of the same stream can race past each other and both create a
 // message. The repeating notifiers this serves are single-goroutine loops,
-// where the race does not arise. The dedup horizon is deliberately the
-// message's own live lifetime: archiving closes a message, and only open
-// messages are probed, so an archived notification no longer matches and the
-// stream may re-alert. Callers that want a longer re-alert cadence keep their
-// own last-sent state. Providers that cannot query their own message history
-// simply don't implement the interface and callers fall back to Send.
+// where the race does not arise. Repeating notifications can re-alert after
+// archive. Retries of a single delivery can also match archived messages.
+// Providers that cannot query their own message history simply don't implement
+// the interface and callers fall back to Send.
 type DedupSender interface {
 	// SendDeduped creates a message unless a live (un-archived) message
 	// with the same dedup key addressed to the same recipient already
@@ -206,6 +208,10 @@ type DedupSender interface {
 	// otherwise the newly created message, stamped with key under
 	// [DedupKeyMetadataKey].
 	SendDeduped(from, to, subject, body, key string) (msg Message, suppressed bool, err error)
+
+	// SendDedupedIncludingArchived also suppresses a retry if the recipient
+	// has already archived the message. Use a distinct key per delivery.
+	SendDedupedIncludingArchived(from, to, subject, body, key string) (msg Message, suppressed bool, err error)
 }
 
 // FilingProvider persists a city API filing's key and request hash on the

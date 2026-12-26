@@ -45,7 +45,20 @@ const (
 // The optional allowed-pairs file lists the city pairs, besides the hub's, that
 // may exchange mail and keys: two whitespace-separated city IDs per line, in
 // either order, and lines starting with # are comments. Replace it atomically.
-// Open and each trust reload read it alongside the signing keys.
+// Open and each trust reload read it before they read any signing key and
+// again after they have read them all, pinned and registry; Open, which
+// copies the registry after the pins, also reads it between the two. A pair
+// opens only when every read lists it, so one change of the list, the keys
+// directory or the registry while the relay reads them opens no pair that
+// neither the state before the change nor the state after it permits. Right
+// after the pin scan the keys directory's own list is also read from the
+// directory the pins came from, its links resolved, so a keys directory link
+// switched around the pin scan never joins one release's list to another's
+// pins.
+// Not closed: changes made in place in one keys directory during the reads,
+// such as its list emptied and a pin written, then both put back; the keys
+// directory is the operator's own, and the deployed image carries it
+// read-only.
 type Config struct {
 	Hub, KeysDir, StorePath string
 	// AllowedPairs is the allowed-pairs file's path. Empty means the file
@@ -100,7 +113,7 @@ type Server struct {
 	// reloads staged holds the keys in force. missing holds pins absent
 	// from the immediately preceding valid scan.
 	keyMu        sync.Mutex
-	pins         keySource
+	pins         pinSource
 	registry     keySource // nil when no registry address is set
 	staged       *trust
 	pinned       cityKeys
@@ -135,6 +148,12 @@ func (s *Server) publish(set *trust) {
 // registry request. With a registry address set it copies the registry once;
 // a bad copy leaves the relay on pinned keys.
 func Open(cfg Config, out io.Writer) (*Server, error) {
+	return openServer(cfg, out, keysDirectory(cfg.KeysDir))
+}
+
+// openServer is Open with pins as the pinned key source, the keys directory
+// for Open. A test wraps it to change the inputs between Open's reads.
+func openServer(cfg Config, out io.Writer, pins pinSource) (*Server, error) {
 	switch {
 	case !envelope.ValidCityID(cfg.Hub):
 		return nil, errors.New("a valid hub city is required")
@@ -151,20 +170,29 @@ func Open(cfg Config, out io.Writer) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open relay store: %w", err)
 	}
-	s := &Server{config: cfg, store: st, now: time.Now, logger: log.New(out, "", log.LstdFlags|log.LUTC), waiting: make(map[string]chan struct{}), pins: keysDirectory(cfg.KeysDir), pairsAt: pairsLocationOf(cfg)}
+	s := &Server{config: cfg, store: st, now: time.Now, logger: log.New(out, "", log.LstdFlags|log.LUTC), waiting: make(map[string]chan struct{}), pins: pins, pairsAt: pairsLocationOf(cfg)}
 	s.offered = make(map[string]int64)
 	if registry != nil {
 		s.registry = registry
 	}
-	if err := s.reloadKeys(); err != nil {
+	// The list is read on both sides of the pin scan, after it also from the
+	// directory the pins came from (readAfterPins), and again after the
+	// registry copy, so that, for one change of state during the reads, the
+	// pairs that open match the pins and the registry keys (openPairs). The
+	// hub check needs only the pins, so it refuses to start before any
+	// registry request.
+	pairsBefore := readPairs(s.pairsAt)
+	keysRead, err := s.reloadKeys()
+	if err != nil {
 		return nil, errors.Join(err, st.db.Close())
 	}
+	pairsAfterPins := s.readAfterPins(keysRead)
 	if s.pinned[cfg.Hub] == nil {
 		return nil, errors.Join(fmt.Errorf("hub city %q has no pinned signing key in the keys directory", cfg.Hub), st.db.Close())
 	}
 	listed, readErr := s.readRegistry(context.Background())
 	s.copyRegistry(context.Background(), listed, readErr, true)
-	s.openPairs()
+	s.openPairs(pairsBefore, append(pairsAfterPins, readPairs(s.pairsAt))...)
 	if err := st.sweep(context.Background(), s.now()); err != nil {
 		return nil, errors.Join(err, st.db.Close())
 	}
@@ -176,17 +204,19 @@ func (s *Server) Close() error { return s.store.db.Close() }
 
 // reloadKeys requires two consecutive valid scans to retire each pin.
 // During an unconfirmed absence only confirmed removals may take effect.
-func (s *Server) reloadKeys() error {
+// It returns the keys directory the pin scan read, its links resolved, or ""
+// when the scan could not resolve it.
+func (s *Server) reloadKeys() (string, error) {
 	previous := s.missing
 	s.missing = nil
-	pinned, err := s.pins.read(context.Background())
+	pinned, keysRead, err := s.pins.read(context.Background())
 	if err != nil {
-		return err
+		return keysRead, err
 	}
 	registry, _ := s.unpinned(s.fromRegistry, pinned)
 	set, err := s.keySet(pinned, registry)
 	if err != nil {
-		return &pinReadError{reason: "verifier refused the pinned keys", err: err}
+		return keysRead, &pinReadError{reason: "verifier refused the pinned keys", err: err}
 	}
 	missing := make(map[string]bool)
 	for city := range s.pinned {
@@ -203,22 +233,23 @@ func (s *Server) reloadKeys() error {
 		}
 		set, err = s.keySet(kept, s.fromRegistry)
 		if err != nil {
-			return &pinReadError{reason: "verifier refused the retained keys", err: err}
+			return keysRead, &pinReadError{reason: "verifier refused the retained keys", err: err}
 		}
 		s.stageKeys(set, kept, s.fromRegistry)
 		s.missing = missing
-		return &pinReadError{reason: fmt.Sprintf("%d pinned key files missing since the last good read", len(missing))}
+		return keysRead, &pinReadError{reason: fmt.Sprintf("%d pinned key files missing since the last good read", len(missing))}
 	}
 	s.stageKeys(set, pinned, registry)
-	return nil
+	return keysRead, nil
 }
 
-// refreshKeys reports whether the pin scan was whole. New registry keys need
-// it; new pairs need it and a whole registry copy (refreshTrust).
-func (s *Server) refreshKeys() bool {
-	err := s.reloadKeys()
+// refreshKeys returns the keys directory the pin scan read, as reloadKeys
+// does, and reports whether the scan was whole. New registry keys need it
+// whole; new pairs need it and a whole registry copy (refreshTrust).
+func (s *Server) refreshKeys() (string, bool) {
+	keysRead, err := s.reloadKeys()
 	if err == nil {
-		return true
+		return keysRead, true
 	}
 	reason := "pinned keys could not be read"
 	var notWhole *pinReadError
@@ -226,7 +257,7 @@ func (s *Server) refreshKeys() bool {
 		reason = notWhole.reason
 	}
 	s.logAfterPublish("trusted key reload failed; only removals allowed reason=%q", reason)
-	return false
+	return keysRead, false
 }
 
 // logAfterPublish holds one line about a reload's reads until publishStaged
@@ -246,7 +277,8 @@ func (s *Server) Maintain(ctx context.Context) {
 }
 
 // maintain does Maintain's work on the given clock. Each reload tick re-reads
-// the pair list, the registry and the pinned keys (refreshTrust).
+// the pair list, the registry, the pinned keys and the pair list again
+// (refreshTrust).
 func (s *Server) maintain(ctx context.Context, reload, sweep <-chan time.Time) {
 	for {
 		select {
