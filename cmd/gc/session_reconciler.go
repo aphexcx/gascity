@@ -7322,7 +7322,7 @@ func relaunchAgentForLaunchDrift(
 		// genuine failure (e.g. the warm box vanished → ErrSessionNotFound). Fall
 		// back to the full restart so the launch change is still applied.
 		if !errors.Is(err, runtime.ErrRelaunchUnsupported) {
-			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
+			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %s; falling back to full restart\n", name, formatLifecycleError(err)) //nolint:errcheck
 		}
 		// No process received the key stored for this relaunch.
 		if restoreErr := restoreReusedSessionKey(prepared, sessFront); restoreErr != nil {

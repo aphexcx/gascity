@@ -1495,17 +1495,7 @@ func (o *tmuxStartOps) setupTimeoutSettingName() string {
 	return citySetupTimeoutSetting
 }
 
-func formatSetupCommandForError(cmd string, secrets []string) string {
-	redacted := runtime.RedactSecrets(cmd, secrets)
-	collapsed := strings.Join(strings.Fields(redacted), " ")
-	const maxRunes = 200
-	runes := []rune(collapsed)
-	if len(runes) > maxRunes {
-		collapsed = string(runes[:maxRunes-3]) + "..."
-	}
-	return collapsed
-}
-
+// flattenSingleLine makes one log line of s.
 func flattenSingleLine(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\\n")
 	s = strings.ReplaceAll(s, "\n", "\\n")
@@ -1574,34 +1564,36 @@ func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[
 			return nil
 		}
 		secrets := runtime.SetupCommandSecrets(env)
-		timedOut := false
+		cutOff := false
 		// context.Cause surfaces which budget fired (errSetupCommandTimeout,
 		// execgrace.ErrIdle, execgrace.ErrCeiling, or an outer parent deadline).
+		// The message never repeats the command: its text can hold a credential
+		// that stands in no environment, where redaction cannot find it. The
+		// caller names the command by its kind and its place in the list.
 		if ctxErr := context.Cause(runCtx); ctxErr != nil && runCtx.Err() != nil {
-			displayCmd := formatSetupCommandForError(cmd, secrets)
 			switch {
 			case errors.Is(ctxErr, errSetupCommandTimeout):
-				timedOut = true
-				err = fmt.Errorf("setup command %q timed out after %s limit (change %s): %w: %w",
-					displayCmd, timeout, o.setupTimeoutSettingName(), context.DeadlineExceeded, err)
+				cutOff = true
+				err = fmt.Errorf("setup command timed out after %s limit (change %s): %w: %w",
+					timeout, o.setupTimeoutSettingName(), context.DeadlineExceeded, err)
 			case errors.Is(ctxErr, execgrace.ErrIdle):
-				timedOut = true
-				err = fmt.Errorf("setup command %q timed out after %s without output (change %s): %w: %w",
-					displayCmd, timeout, o.setupTimeoutSettingName(), ctxErr, err)
+				cutOff = true
+				err = fmt.Errorf("setup command timed out after %s without output (change %s): %w: %w",
+					timeout, o.setupTimeoutSettingName(), ctxErr, err)
 			case errors.Is(ctxErr, execgrace.ErrCeiling):
-				timedOut = true
-				err = fmt.Errorf("setup command %q timed out after %s ceiling (change [session] setup_max_timeout): %w: %w",
-					displayCmd, o.setupMaxTimeout, ctxErr, err)
+				cutOff = true
+				err = fmt.Errorf("setup command timed out after %s ceiling (change [session] setup_max_timeout): %w: %w",
+					o.setupMaxTimeout, ctxErr, err)
 			case errors.Is(ctxErr, context.DeadlineExceeded):
-				timedOut = true
+				cutOff = true
 				elapsed := time.Since(started).Round(time.Millisecond)
-				err = fmt.Errorf("setup command %q cut off after %s by session startup deadline (change [session] startup_timeout): %w: %w",
-					displayCmd, elapsed, ctxErr, err)
+				err = fmt.Errorf("setup command cut off after %s by session startup deadline (change [session] startup_timeout): %w: %w",
+					elapsed, ctxErr, err)
 			default:
 				err = fmt.Errorf("%w: %w", ctxErr, err)
 			}
 		}
-		return setupCommandFailure(err, stdout, stderr, secrets, timedOut)
+		return setupCommandFailure(err, stdout, stderr, secrets, cutOff)
 	}
 	return nil
 }
@@ -1653,22 +1645,31 @@ func (b *commandOutputTail) Detail(label string, secrets []string) string {
 	return label + ": " + text
 }
 
+var carriageReturnsToNewlines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
 // setupCommandFailure folds a bounded tail of both streams into the failure.
 // The tails are scrubbed against [runtime.SetupCommandSecrets] because this
 // error is durable — it reaches logs, the event bus and bead notes — and a
 // setup command echoing a credential it was handed (a `set -x` trace, a failing
 // curl printing its header) would otherwise park that credential there
 // permanently.
-func setupCommandFailure(err error, stdout, stderr *commandOutputTail, secrets []string, singleLine bool) error {
+//
+// The output of a command that was cut off keeps its lines apart, and the two
+// streams never share a line: [runtime.ProviderTerminalErrorReason] judges a
+// start error line by line and marks the session for good, so words from two
+// lines must not meet on one. Whoever logs the error makes one line of it.
+func setupCommandFailure(err error, stdout, stderr *commandOutputTail, secrets []string, cutOff bool) error {
 	stderrDetail := stderr.Detail("stderr", secrets)
 	stdoutDetail := stdout.Detail("stdout", secrets)
-	if singleLine {
-		stderrDetail = flattenSingleLine(stderrDetail)
-		stdoutDetail = flattenSingleLine(stdoutDetail)
+	streamSeparator := "; "
+	if cutOff {
+		stderrDetail = carriageReturnsToNewlines.Replace(stderrDetail)
+		stdoutDetail = carriageReturnsToNewlines.Replace(stdoutDetail)
+		streamSeparator = "\n; "
 	}
 	switch {
 	case stderrDetail != "" && stdoutDetail != "":
-		return fmt.Errorf("%w; %s; %s", err, stderrDetail, stdoutDetail)
+		return fmt.Errorf("%w; %s%s%s", err, stderrDetail, streamSeparator, stdoutDetail)
 	case stderrDetail != "":
 		return fmt.Errorf("%w; %s", err, stderrDetail)
 	case stdoutDetail != "":
@@ -2186,14 +2187,14 @@ func runSessionSetup(ctx context.Context, ops startOps, name string, cfg runtime
 	// Run inline commands in order.
 	for i, cmd := range cfg.SessionSetup {
 		if err := ops.runSetupCommand(ctx, cmd, setupEnv, setupTimeout); err != nil {
-			_, _ = fmt.Fprintf(stderr, "gc: session_setup[%d] warning: %v\n", i, err)
+			_, _ = fmt.Fprintf(stderr, "gc: session_setup[%d] warning: %s\n", i, flattenSingleLine(err.Error()))
 		}
 	}
 
 	// Run script if configured.
 	if cfg.SessionSetupScript != "" {
 		if err := ops.runSetupCommand(ctx, cfg.SessionSetupScript, setupEnv, setupTimeout); err != nil {
-			_, _ = fmt.Fprintf(stderr, "gc: session_setup_script warning: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "gc: session_setup_script warning: %s\n", flattenSingleLine(err.Error()))
 		}
 	}
 }
@@ -2218,7 +2219,7 @@ func runSessionLive(ctx context.Context, ops startOps, name string, cfg runtime.
 
 	for i, cmd := range cfg.SessionLive {
 		if err := ops.runSetupCommand(ctx, cmd, setupEnv, setupTimeout); err != nil {
-			_, _ = fmt.Fprintf(stderr, "gc: session_live[%d] warning: %v\n", i, err)
+			_, _ = fmt.Fprintf(stderr, "gc: session_live[%d] warning: %s\n", i, flattenSingleLine(err.Error()))
 		}
 	}
 }
