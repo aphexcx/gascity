@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,8 @@ import (
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/orderdiscovery"
 	"github.com/gastownhall/gascity/internal/orders"
 )
 
@@ -191,6 +194,26 @@ func orderStoreTargetKey(target execStoreTarget) string {
 	return target.ScopeKind + "\x00" + filepath.Clean(target.ScopeRoot)
 }
 
+// isCityOrderSender reports whether identity is "order:<name>" for an order the
+// city at cityPath has. It reads the orders as the controller does, which runs
+// the rest when one rig, override or order is wrong and reports that one itself.
+func isCityOrderSender(cityPath string, cfg *config.City, identity string) (bool, error) {
+	name, ok := strings.CutPrefix(identity, mail.OrderSenderPrefix)
+	if !ok || name == "" || cityPath == "" {
+		return false, nil
+	}
+	all, err := orderdiscovery.ScanAll(cityPath, cfg, orderdiscovery.ScanOptions{
+		OnRigScanError:  func(string, error) error { return nil },
+		OnOverrideError: func(error) error { return nil },
+		OnValidateError: func(string, error) error { return nil },
+		ValidateOrder:   validateOrderExecEnvOverrides,
+	})
+	if err != nil {
+		return false, fmt.Errorf("reading the city's orders: %w", err)
+	}
+	return slices.ContainsFunc(all, func(a orders.Order) bool { return strings.TrimSpace(a.Name) == name }), nil
+}
+
 func orderExecEnvWithError(cityPath string, cfg *config.City, target execStoreTarget, a orders.Order, vars map[string]string) ([]string, error) {
 	if err := validateOrderExecEnvOverrides(a); err != nil {
 		return nil, err
@@ -212,8 +235,10 @@ func orderExecEnvWithError(cityPath string, cfg *config.City, target execStoreTa
 	// Tag every bd interaction this exec order produces with the order's
 	// name so audit logs and the dashboard can attribute housekeeping
 	// activity to the responsible order rather than an ambient identity.
+	// Mail its script sends without --from is from the same name
+	// (orderMailSender).
 	if name := strings.TrimSpace(a.Name); name != "" {
-		env["BEADS_ACTOR"] = "order:" + name
+		env["BEADS_ACTOR"] = mail.OrderSenderPrefix + name
 	}
 	if target.ScopeKind == "rig" {
 		env["GC_RIG"] = target.RigName

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# renudge-stale-human-gates — re-mail + re-nudge the addressee of a human gate
-# that has stayed OPEN past a staleness threshold, repeating on an interval.
+# renudge-stale-human-gates — remind the addressee of a human gate that has
+# stayed OPEN past a staleness threshold, repeating on an interval, and retire
+# the reminder once the gate is closed.
 #
 # notify-on-human-gate-creation notifies the addressee ONCE, at creation. A
 # human gate that is created, notified, and then left unresolved gets no
@@ -18,6 +19,16 @@
 #      last re-nudge is older than GC_STALE_GATE_RENUDGE_INTERVAL, re-fetches
 #      the gate (the list projection omits assignee/metadata), re-verifies it
 #      is still an open human gate, resolves the addressee and re-notifies.
+#   3. Archives the mail about each gate that is no longer open.
+#
+# One live mail per gate: the reminder goes out under the gate's dedup key,
+# which the creation notice shares (human_gate_reminder.sh). While that mail is
+# un-archived, gc holds the next one back and this order asks only for the
+# addressee's turn again, so the interval paces the nudge and mail does not
+# pile up. An addressee who archives the mail of a gate still open gets a new
+# one at the next interval. So does one who read it and gets no turn, as the
+# human mailbox never does: the read mail is archived and an unread one takes
+# its place.
 #
 # Addressee resolution (first non-empty wins), identical to the creation notify
 # so a gate is always re-nudged at the same address it was first notified:
@@ -43,6 +54,10 @@
 # retention-based prune (rather than pruning to the current open set) keeps the
 # cadence memory intact across a transient per-rig enumeration failure, so a
 # rig that briefly fails to list does not trigger an early re-nudge storm.
+# Which gates have a mail to retire is recorded apart from the cadence, one
+# file per gate (human_gate_reminder.sh). The same retention bounds it: a gate
+# that can no longer be read, and was not seen open for that long, counts as
+# gone. Should it turn up open after all, it is mailed about again.
 #
 # Cross-rig: gates are enumerated per scope (HQ + each non-HQ rig), so the
 # owning rig is known without a prefix lookup; the re-fetch is scoped with
@@ -86,6 +101,8 @@ ESCALATION_RECIPIENT="${GC_ESCALATION_RECIPIENT:-human}"
 PACK_STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY/.gc/runtime}/packs/core}"
 STATE_FILE="$PACK_STATE_DIR/renudge-stale-human-gates-state.json"
 mkdir -p "$PACK_STATE_DIR"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/human_gate_reminder.sh"
 
 # Convert a simple Go-style duration (Ns/Nm/Nh/Nd) to whole seconds.
 duration_to_seconds() {
@@ -123,7 +140,14 @@ NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # The HQ entry is excluded (gc rig list reports the city root as an hq=true
 # pseudo-rig that `gc --rig <cityName>` cannot resolve), matching orphan-sweep.
 SCOPES_FILE="$(mktemp "$PACK_STATE_DIR/.renudge-scopes.XXXXXX")"
-trap 'rm -f "$SCOPES_FILE"' EXIT
+# What this pass saw, for the retire step: the scopes whose gates could be
+# listed and the ids of the open human gates in them, one a line.
+LISTED_FILE="$SCOPES_FILE.listed"
+OPEN_FILE="$SCOPES_FILE.open"
+SENT_FILE="$SCOPES_FILE.sent"
+trap 'rm -f "$SCOPES_FILE" "$LISTED_FILE" "$OPEN_FILE" "$SENT_FILE"' EXIT
+: >"$LISTED_FILE"
+: >"$OPEN_FILE"
 printf '\n' > "$SCOPES_FILE" # HQ scope: an empty line
 RIGS_JSON="$(gc rig list --json 2>/dev/null || true)"
 if [ -n "$RIGS_JSON" ]; then
@@ -146,6 +170,39 @@ write_state() {
     mv -f "$__write_state_tmp" "$STATE_FILE"
 }
 
+# send_reminder mails ADDRESSEE about gate_id and sets send_rc. When gc held the
+# mail back because the gate's earlier one still stands, it also sets
+# standing_mail to that mail's id and standing_in to the mailbox it stands in;
+# gc then asked for no turn.
+send_reminder() {
+    local verb mail_id mailbox
+    standing_mail=""
+    standing_in=""
+    send_rc=0
+    if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify --dedup "$(gate_reminder_key "$gate_id")" >"$SENT_FILE" 2>/dev/null; then :; else send_rc=$?; fi
+    # "Suppressed duplicate of <mail> to <mailbox> (...)"
+    read -r verb _ _ mail_id _ mailbox _ <"$SENT_FILE" || true
+    if [ "$send_rc" -eq 0 ] && [ "$verb" = "Suppressed" ]; then
+        standing_mail="$mail_id"
+        standing_in="$mailbox"
+    fi
+}
+
+# renew_read_mail sees to it that the gate's standing mail is unread. One that
+# was read is archived and sent anew, which sets send_rc. When gc cannot say, or
+# a mail still stands after that, send_rc is 1 and the next sweep tries again.
+renew_read_mail() {
+    local unread
+    unread="$(gc mail archive --all-recipients --dedup "$(gate_reminder_key "$gate_id")" --dry-run --json 2>/dev/null)" || unread=""
+    case "$unread" in
+        *"\"$standing_mail\""*) return 0 ;;
+        *'"count":'*) ;;
+        *) send_rc=1; return 0 ;;
+    esac
+    gc mail archive "$standing_mail" >/dev/null 2>&1 && send_reminder
+    [ -z "$standing_mail" ] || send_rc=1
+}
+
 RENUDGED=0
 FAILED=0
 while IFS= read -r scope; do
@@ -161,6 +218,7 @@ while IFS= read -r scope; do
     # Best-effort: a read failure (API down, unreachable rig) must not crash
     # the controller's order loop — skip this scope and continue.
     GATES_JSON="$(gc bd gate list ${RIG_ARG1:+"$RIG_ARG1" "$RIG_ARG2"} --limit 0 --json 2>/dev/null)" || continue
+    printf '%s\n' "$scope" >>"$LISTED_FILE"
     [ -n "$GATES_JSON" ] && [ "$GATES_JSON" != "null" ] || continue
 
     # Keep only human gates, emit "<id>\t<created_at>". Non-human gates (timer,
@@ -170,6 +228,7 @@ while IFS= read -r scope; do
                  | select(.await_type == "human" and .status == "open")
                  | "\(.id)\t\(.created_at // "")"' 2>/dev/null)" || HUMAN_GATES=""
     [ -n "$HUMAN_GATES" ] || continue
+    printf '%s\n' "$HUMAN_GATES" | cut -f1 >>"$OPEN_FILE"
 
     while IFS="$(printf '\t')" read -r gate_id created_at; do
         [ -n "$gate_id" ] || continue
@@ -222,6 +281,7 @@ Title: $TITLE"
 $DESC"
         BODY="$BODY
 Resolve with: gc bd gate resolve $gate_id"
+        gate_reminder_record "$gate_id" "$scope"
 
         # Loud-fail: record the re-nudge only on a delivered send, so an
         # undeliverable one surfaces and retries next sweep.
@@ -229,8 +289,16 @@ Resolve with: gc bd gate resolve $gate_id"
         # would put a second copy in the inbox, so it is recorded like any
         # delivered one, and the lost turn is declared: the controller drops the
         # output of an order that exits 0.
-        send_rc=0
-        if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then :; else send_rc=$?; fi
+        send_reminder
+        # The gate's mail still stands: ask for the turn here. The human mailbox
+        # has no session to give one. Without a turn only an unread mail reminds
+        # the addressee.
+        if [ "$standing_in" = "human" ]; then
+            renew_read_mail
+        elif [ -n "$standing_in" ]; then
+            gc session nudge "$standing_in" "Human gate $gate_id is still open after ${age_h}h${age_m}m and awaits you: gc mail read $standing_mail" \
+                --dedupe-key "$(gate_reminder_key "$gate_id")" >/dev/null 2>&1 || { send_rc=4; renew_read_mail; }
+        fi
         if [ "$send_rc" -eq 0 ] || [ "$send_rc" -eq 4 ]; then
             STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW_ISO" '.[$k] = $now')"
             write_state
@@ -248,8 +316,49 @@ $HUMAN_GATES
 INNER
 done < "$SCOPES_FILE"
 
-# Prune entries older than RETENTION so the state file stays bounded.
+# Retire the mail of each gate that is no longer open. The list alone does not
+# decide it: the gate is read again and must say closed, so a list that came
+# back short archives nothing. gc mail archive keeps the mail, closed, and takes
+# it out of every mailbox the gate was addressed to.
 RETENTION_S="$(duration_to_seconds "$RETENTION")"
+RETIRED=0
+RETIRE_FAILED=0
+for note in "$GATE_REMINDER_DIR"/*; do
+    [ -f "$note" ] || continue
+    gate_id="${note##*/}"
+    if grep -Fxq -- "$gate_id" "$OPEN_FILE"; then
+        touch "$note"
+        continue
+    fi
+    scope="$(cat "$note")"
+    gate_status=""
+    if grep -Fxq -- "$scope" "$LISTED_FILE"; then
+        gate_status="$(gc bd show "$gate_id" ${scope:+--rig "$scope"} --json 2>/dev/null \
+            | jq -r '(if type == "array" then .[0] else . end) | .status // ""' 2>/dev/null)" || gate_status=""
+    fi
+    case "$gate_status" in
+        closed) ;;
+        "") [ -n "$(find "$note" -mmin "+$((RETENTION_S / 60))")" ] || continue ;;
+        *) touch "$note"; continue ;;
+    esac
+
+    if retire_err="$(gc mail archive --all-recipients --dedup "$(gate_reminder_key "$gate_id")" --include-read 2>&1 >/dev/null)"; then
+        RETIRED=$((RETIRED + 1))
+    else
+        case "$retire_err" in
+            # Such a provider sent the mail without a key, so none can be found.
+            *"does not support --dedup"*) ;;
+            *)
+                echo "renudge-stale-human-gates: FAILED to retire the reminder of gate $gate_id (will retry next sweep): $retire_err" >&2
+                RETIRE_FAILED=$((RETIRE_FAILED + 1))
+                continue
+                ;;
+        esac
+    fi
+    rm -f "$note"
+done
+
+# Prune entries older than RETENTION so the state file stays bounded.
 STATE="$(echo "$STATE" | jq --argjson keep "$RETENTION_S" \
     'with_entries(select((now - (.value | fromdateiso8601)) <= $keep))')" || true
 
@@ -257,6 +366,9 @@ write_state
 
 if [ "$RENUDGED" -gt 0 ]; then
     echo "renudge-stale-human-gates: re-notified $RENUDGED stale human gate addressee(s)"
+fi
+if [ "$RETIRED" -gt 0 ]; then
+    echo "renudge-stale-human-gates: retired the reminders of $RETIRED gate(s) no longer open"
 fi
 
 # Declare the turns that were lost (order_outcome.sh). A no-op when none was.
@@ -267,5 +379,7 @@ order_outcome_write
 # log without losing the recorded successes. exit 0 would swallow them (#4543).
 if [ "$FAILED" -gt 0 ]; then
     echo "renudge-stale-human-gates: $FAILED stale human gate addressee(s) failed to re-notify (see above; will retry next sweep)" >&2
+fi
+if [ "$FAILED" -gt 0 ] || [ "$RETIRE_FAILED" -gt 0 ]; then
     exit 1
 fi

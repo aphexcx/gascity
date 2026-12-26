@@ -80,6 +80,11 @@ func TestRemoteMailSender(t *testing.T) {
 	if got := remoteMailSender(""); got != "alpha/mayor" {
 		t.Errorf("city-qualified sender: got %q", got)
 	}
+	writeCityOrder(t, os.Getenv("GC_CITY"), "reaper")
+	t.Setenv("BEADS_ACTOR", "order:reaper")
+	if got := remoteMailSender(""); got != "alpha/order:reaper" {
+		t.Errorf("an order beats the session it inherited: got %q", got)
+	}
 }
 
 func TestCmdMail_ContextDispatchesRemote(t *testing.T) {
@@ -345,6 +350,77 @@ func TestMailReplyToLocalSender(t *testing.T) {
 	for _, address := range []string{alias.From, "crew/former", "crew/retired"} {
 		if target, _, err := resolver.target(mail.Message{From: address}, false, io.Discard); target != nil || err == nil || !strings.Contains(err.Error(), "gc --context crew mail send ") {
 			t.Errorf("ambiguous session address %q and peer city: target=%v err=%v", address, target, err)
+		}
+	}
+}
+
+// TestMailReplyToAnOrderIsRefused pins that a reply to an order's mail is
+// refused as one, wherever the mail came from and whoever would resolve the
+// address: a city's own order, another city's, and one delivered under a key.
+func TestMailReplyToAnOrderIsRefused(t *testing.T) {
+	clearRemoteMailIdentityEnv(t)
+	t.Setenv("GC_HOME", t.TempDir())
+	registry := clientcontext.File{Contexts: []clientcontext.Context{{Name: "peer", City: "alpha", URL: "https://peer.invalid"}}}
+	if err := registry.Save(DefaultPath()); err != nil {
+		t.Fatal(err)
+	}
+	for _, from := range []string{"order:reaper", "alpha/order:reaper", "k1/alpha/order:reaper"} {
+		for _, providerLocal := range []bool{false, true} {
+			target, recipient, err := mailReplyResolver{cfg: &config.City{}}.target(mail.Message{From: from}, providerLocal, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), "the mail is from "+from+", an order, which has no mailbox to reply to") {
+				t.Errorf("reply to %s (exec provider: %t): target=%v recipient=%q err=%v, want it refused as an order", from, providerLocal, target, recipient, err)
+			}
+		}
+	}
+}
+
+// TestMailReplyThroughAContextRefusesAnOrder pins the same refusal for a reply
+// that the selected city stores itself: the command fails with that reason, and
+// the city keeps no reply.
+func TestMailReplyThroughAContextRefusesAnOrder(t *testing.T) {
+	clearRemoteMailIdentityEnv(t)
+	t.Setenv("GC_MAIL", "")
+	city := newCharCity(t, charCityBasic, nil)
+	client := city.lanes(t)[0].client
+	target := &remoteTarget{CityName: charCityName, Source: remoteSourceURLFlag}
+	provider := city.cs.MailProvider("")
+	for _, from := range []string{"order:reaper", "alpha/order:reaper"} {
+		original, err := provider.Send(from, "human", "Anomalies", "Look here")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, jsonOut := range []bool{false, true} {
+			var out, stderr bytes.Buffer
+			rc := cmdMailReplyRemote(client, target, []string{original.ID, "An answer"}, "", "", false, jsonOut, &out, &stderr)
+			if said := out.String() + stderr.String(); rc != 1 || !strings.Contains(said, "an order, which has no mailbox to reply to") {
+				t.Errorf("reply to %s (json=%t) = %d, output %q; want exit 1 and the reason", from, jsonOut, rc, said)
+			}
+		}
+		thread, err := provider.Thread(original.ID)
+		if err != nil || len(thread) != 1 {
+			t.Errorf("mail in the thread of %s = %d (%v), want the original alone", from, len(thread), err)
+		}
+	}
+}
+
+// TestRemoteMailSendRefusesATypedOrderName pins that --from cannot claim an
+// order's name to another city either, with or without a city in front.
+func TestRemoteMailSendRefusesATypedOrderName(t *testing.T) {
+	clearRemoteMailIdentityEnv(t)
+	t.Setenv("GC_HOME", t.TempDir())
+	seedLocalCity(t)
+	server := unexpectedMailServer(t)
+	var errOut bytes.Buffer
+	if rc := doContextAdd(clientcontext.Context{Name: "peer", City: "mc", URL: server.URL}, io.Discard, &errOut); rc != 0 {
+		t.Fatal(errOut.String())
+	}
+	prev := contextFlag
+	t.Cleanup(func() { contextFlag = prev })
+	contextFlag = "peer"
+	for _, from := range []string{"order:nonexistent", "alpha/order:nonexistent"} {
+		var out, stderr bytes.Buffer
+		if rc := cmdMailSendJSON([]string{"human", "Body"}, false, false, from, "", "Subject", "", "", false, &out, &stderr); rc != 1 || !strings.Contains(stderr.String(), "invalid sender \""+from+"\"") {
+			t.Errorf("send --from %s = %d, stderr %q; want exit 1 and an invalid sender", from, rc, stderr.String())
 		}
 	}
 }

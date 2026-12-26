@@ -1846,6 +1846,36 @@ func TestMailMutationEventsUseResolvedRigWithoutHint(t *testing.T) {
 	}
 }
 
+// TestMailReplyToAnOrderIsRefused pins that a reply to an order's mail is the
+// caller's mistake, named as one: no message, no mail.replied event, and no
+// server fault.
+func TestMailReplyToAnOrderIsRefused(t *testing.T) {
+	for _, from := range []string{"order:reaper", "alpha/order:reaper"} {
+		t.Run(from, func(t *testing.T) {
+			state := newFakeState(t)
+			recorded := state.eventProv.(*events.Fake)
+			msg, err := state.cityMailProv.Send(from, "human", "Anomalies", "Look here")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := newTestCityHandler(t, state)
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, newPostRequest(cityURL(state, "/mail/")+msg.ID+"/reply", bytes.NewBufferString(`{"from":"human","body":"An answer"}`)))
+
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "the mail is from "+from+", an order, which has no mailbox to reply to") {
+				t.Errorf("reply = %d %s; want %d with the reason", rec.Code, rec.Body.String(), http.StatusBadRequest)
+			}
+			if stored, err := state.cityMailProv.Inbox(from); err != nil || len(stored) != 0 {
+				t.Errorf("replies stored for %s = %+v (%v), want none", from, stored, err)
+			}
+			if len(recorded.Events) != 0 {
+				t.Errorf("events = %+v, want none", recorded.Events)
+			}
+		})
+	}
+}
+
 func TestMailReplyWithoutRigHintUsesResolvedRig(t *testing.T) {
 	state := newFakeState(t)
 	ep := state.eventProv.(*events.Fake)

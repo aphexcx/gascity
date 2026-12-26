@@ -1928,9 +1928,16 @@ mail_compact_quarantine_alert() {
   _ca_reason="$4"
   _ca_created_at="${5:-<unknown>}"
   _ca_msg="db=$_ca_db type=$_ca_type marker=$_ca_path reason=$_ca_reason created_at=$_ca_created_at recipient=$compact_alert_to"
+  # Run by an order, the alert is from that order, which gc names by itself and
+  # takes from no --from. Run by hand, it is from the controller, since the
+  # compaction acts for the city and not for the caller.
+  case "${BEADS_ACTOR:-}" in
+    order:?*) set -- ;;
+    *) set -- --from controller ;;
+  esac
   quarantine_notify_error=""
   exec 4>&1
-  _ca_err=$(gc mail send "$compact_alert_to" --from controller -s "dolt compact quarantine: $_ca_db $_ca_type" -m "$_ca_msg" 2>&1 1>&4)
+  _ca_err=$(gc mail send "$compact_alert_to" "$@" -s "dolt compact quarantine: $_ca_db $_ca_type" -m "$_ca_msg" 2>&1 1>&4)
   _ca_status=$?
   exec 4>&-
   if [ "$_ca_status" -eq 0 ]; then
