@@ -1639,7 +1639,7 @@ template = "worker"
 					"alias": "worker", "command": "echo", "configured_named_identity": "worker",
 					"configured_named_mode": "on_demand", "configured_named_session": "true",
 					"continuation_epoch": "1", "generation": "1", "instance_token": token,
-					"pending_create_claim": "true", "pending_create_started_at": stamp,
+					"pending_create_claim": "true", "pending_create_started_at": stamp, "start_queued_at": stamp,
 					"provider": "codex", "resume_command": "", "resume_flag": "", "resume_style": "",
 					"session_id_flag": "", "session_name": "worker", "session_name_explicit": "true",
 					"session_origin": "named", "state": "start-pending", "template": "worker", "work_dir": dir,
