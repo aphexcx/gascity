@@ -63,6 +63,12 @@ func NewProvider() *Provider {
 
 // NewProviderWithConfig returns a [Provider] with the given configuration.
 func NewProviderWithConfig(cfg Config) *Provider {
+	if cfg.SetupTimeout <= 0 {
+		cfg.SetupTimeout = DefaultConfig().SetupTimeout
+	}
+	if cfg.SetupMaxTimeout < 0 {
+		cfg.SetupMaxTimeout = 0
+	}
 	tm := NewTmuxWithConfig(cfg)
 	ttl := cacheTTLFromEnv()
 	return &Provider{
@@ -71,6 +77,36 @@ func NewProviderWithConfig(cfg Config) *Provider {
 		cache:    NewStateCache(&tmuxFetcher{tm: tm}, ttl),
 		workDirs: make(map[string]string),
 	}
+}
+
+// SetSetupTimeouts updates the per-command setup timeout and activity ceiling
+// used by future Start, Relaunch, and RunLive calls without disrupting running
+// sessions or in-flight starts.
+func (p *Provider) SetSetupTimeouts(setupTimeout, setupMaxTimeout time.Duration) {
+	if setupTimeout <= 0 {
+		setupTimeout = DefaultConfig().SetupTimeout
+	}
+	if setupMaxTimeout < 0 {
+		setupMaxTimeout = 0
+	}
+	p.mu.Lock()
+	p.cfg.SetupTimeout = setupTimeout
+	p.cfg.SetupMaxTimeout = setupMaxTimeout
+	p.mu.Unlock()
+}
+
+func (p *Provider) setupTimeouts() (setupTimeout, setupMaxTimeout time.Duration) {
+	p.mu.Lock()
+	setupTimeout = p.cfg.SetupTimeout
+	setupMaxTimeout = p.cfg.SetupMaxTimeout
+	p.mu.Unlock()
+	if setupTimeout <= 0 {
+		setupTimeout = DefaultConfig().SetupTimeout
+	}
+	if setupMaxTimeout < 0 {
+		setupMaxTimeout = 0
+	}
+	return setupTimeout, setupMaxTimeout
 }
 
 // IsCityScoped reports whether commands explicitly target this city's named
@@ -108,7 +144,8 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return err
 	}
 
-	err = doStartSession(ctx, p.startOps(cfg, true), name, cfg, p.cfg.SetupTimeout)
+	ops := p.startOps(cfg, true)
+	err = doStartSession(ctx, ops, name, cfg, ops.setupTimeout)
 	if err == nil {
 		p.cache.Invalidate()
 		return nil
@@ -244,7 +281,8 @@ func (p *Provider) cleanupFailedStart(name string, cfg runtime.Config) {
 // Called by the reconciler when only session_live config has changed.
 func (p *Provider) RunLive(name string, cfg runtime.Config) error {
 	ctx := cacheexec.WithCityOrWithoutCity(context.Background(), p.cacheCity, "standalone tmux live setup without loaded city configuration")
-	runSessionLive(ctx, p.startOps(cfg, false), name, cfg, os.Stderr, p.cfg.SetupTimeout)
+	ops := p.startOps(cfg, false)
+	runSessionLive(ctx, ops, name, cfg, os.Stderr, ops.setupTimeout)
 	return nil
 }
 
@@ -268,7 +306,8 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 	// launchOrchestration and then recorded nowhere: success returned with
 	// neither confirmed delivery nor the durable evidence that suppression
 	// is predicated on.
-	if err := doRelaunchSession(ctx, p.startOps(cfg, false), name, cfg, p.cfg.SetupTimeout); err != nil {
+	ops := p.startOps(cfg, false)
+	if err := doRelaunchSession(ctx, ops, name, cfg, ops.setupTimeout); err != nil {
 		return err
 	}
 	p.cache.Invalidate()
@@ -1100,6 +1139,13 @@ type tmuxStartOps struct {
 	runtimeDir string
 	// startupNudgeID keeps every attempt in this startup under one retry owner.
 	startupNudgeID string
+	// setupTimeout is the resolved per-command setup timeout captured when the
+	// operation began (per-agent [[agent]] setup_timeout override, else city
+	// [session] setup_timeout).
+	setupTimeout time.Duration
+	// setupTimeoutSetting names the config key(s) governing setupTimeout for
+	// actionable timeout diagnostics.
+	setupTimeoutSetting string
 	// setupMaxTimeout enables the activity-aware setup budget
 	// ([session] setup_max_timeout, Config.SetupMaxTimeout): when > 0,
 	// runSetupCommand replaces its fixed wall-clock deadline with
@@ -1136,18 +1182,49 @@ type tmuxStartOps struct {
 // Passing the field explicitly at each site is what let two of them omit it;
 // TestProductionStartOpsCarryRuntimeDir asserts this stays the only
 // production construction, so the defect cannot recur by omission.
+const (
+	citySetupTimeoutSetting  = "[session] setup_timeout or [[agent]] setup_timeout"
+	agentSetupTimeoutSetting = "[[agent]] setup_timeout"
+)
+
+// errSetupCommandTimeout is the WithTimeoutCause sentinel that distinguishes
+// runSetupCommand's own per-command setup_timeout from an outer parent context
+// deadline (such as [session] startup_timeout) even if the parent deadline also
+// expires during graceful SIGTERM cleanup.
+var errSetupCommandTimeout = errors.New("setup_timeout")
+
+func effectiveSetupTimeout(agentTimeout, cityTimeout time.Duration) (time.Duration, string) {
+	if agentTimeout > 0 {
+		return agentTimeout, agentSetupTimeoutSetting
+	}
+	if cityTimeout <= 0 {
+		cityTimeout = DefaultConfig().SetupTimeout
+	}
+	return cityTimeout, citySetupTimeoutSetting
+}
+
 func (p *Provider) startOps(cfg runtime.Config, freshStart bool) *tmuxStartOps {
-	return newTmuxStartOps(p.tm, p.cfg.RuntimeDir, p.cfg.SetupMaxTimeout, cfg, freshStart)
+	citySetupTimeout, setupMaxTimeout := p.setupTimeouts()
+	ops := newTmuxStartOps(p.tm, p.cfg.RuntimeDir, setupMaxTimeout, cfg, freshStart)
+	ops.setupTimeout, ops.setupTimeoutSetting = effectiveSetupTimeout(cfg.SetupTimeout, citySetupTimeout)
+	return ops
 }
 
 func newTmuxStartOps(tm *Tmux, runtimeDir string, setupMaxTimeout time.Duration, cfg runtime.Config, freshStart bool) *tmuxStartOps {
+	var cityTimeout time.Duration
+	if tm != nil {
+		cityTimeout = tm.cfg.SetupTimeout
+	}
+	setupTimeout, setupTimeoutSetting := effectiveSetupTimeout(cfg.SetupTimeout, cityTimeout)
 	return &tmuxStartOps{
-		tm:              tm,
-		runtimeDir:      runtimeDir,
-		startupNudgeID:  fmt.Sprintf("startup-%s-%d", nextNudgeReceiptID(), time.Now().UnixNano()),
-		setupMaxTimeout: setupMaxTimeout,
-		secrets:         runtime.SetupCommandSecrets(cfg.Env),
-		freshStart:      freshStart,
+		tm:                  tm,
+		runtimeDir:          runtimeDir,
+		startupNudgeID:      fmt.Sprintf("startup-%s-%d", nextNudgeReceiptID(), time.Now().UnixNano()),
+		setupTimeout:        setupTimeout,
+		setupTimeoutSetting: setupTimeoutSetting,
+		setupMaxTimeout:     setupMaxTimeout,
+		secrets:             runtime.SetupCommandSecrets(cfg.Env),
+		freshStart:          freshStart,
 	}
 }
 
@@ -1411,6 +1488,21 @@ func (o *tmuxStartOps) disableMouseAndActivity(name string) error {
 	return nil
 }
 
+func (o *tmuxStartOps) setupTimeoutSettingName() string {
+	if o.setupTimeoutSetting != "" {
+		return o.setupTimeoutSetting
+	}
+	return citySetupTimeoutSetting
+}
+
+// flattenSingleLine makes one log line of s.
+func flattenSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\\n")
+	s = strings.ReplaceAll(s, "\n", "\\n")
+	s = strings.ReplaceAll(s, "\r", "\\n")
+	return s
+}
+
 func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration, capturePreStart ...*lanectx.PreStartDiagnostics) (result error) {
 	// Deadline shape: with setupMaxTimeout unset (the default) the command
 	// gets the historical fixed wall-clock deadline. With it set, the budget
@@ -1418,6 +1510,7 @@ func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[
 	// setupMaxTimeout bounds total runtime — so a slow-but-streaming setup
 	// command (e.g. a large worktree checkout) is no longer killed while
 	// visibly making progress, and a hung one still dies.
+	started := time.Now()
 	idle, grace := time.Duration(0), setupCommandWaitDelay
 	if o.setupMaxTimeout > 0 {
 		idle, grace = timeout, setupCancelGrace
@@ -1427,7 +1520,7 @@ func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[
 	runCtx := mon.Context()
 	if !mon.Enabled() {
 		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		runCtx, cancel = context.WithTimeoutCause(ctx, timeout, errSetupCommandTimeout)
 		defer cancel()
 	}
 	c := runtime.ShellCommand(runCtx, cmd)
@@ -1470,12 +1563,37 @@ func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[
 		if errors.Is(err, exec.ErrWaitDelay) {
 			return nil
 		}
-		// context.Cause surfaces which budget fired (execgrace.ErrIdle,
-		// execgrace.ErrCeiling, or the fixed deadline's DeadlineExceeded).
+		secrets := runtime.SetupCommandSecrets(env)
+		cutOff := false
+		// context.Cause surfaces which budget fired (errSetupCommandTimeout,
+		// execgrace.ErrIdle, execgrace.ErrCeiling, or an outer parent deadline).
+		// The message never repeats the command: its text can hold a credential
+		// that stands in no environment, where redaction cannot find it. The
+		// caller names the command by its kind and its place in the list.
 		if ctxErr := context.Cause(runCtx); ctxErr != nil && runCtx.Err() != nil {
-			err = fmt.Errorf("%w: %w", ctxErr, err)
+			switch {
+			case errors.Is(ctxErr, errSetupCommandTimeout):
+				cutOff = true
+				err = fmt.Errorf("setup command timed out after %s limit (change %s): %w: %w",
+					timeout, o.setupTimeoutSettingName(), context.DeadlineExceeded, err)
+			case errors.Is(ctxErr, execgrace.ErrIdle):
+				cutOff = true
+				err = fmt.Errorf("setup command timed out after %s without output (change %s): %w: %w",
+					timeout, o.setupTimeoutSettingName(), ctxErr, err)
+			case errors.Is(ctxErr, execgrace.ErrCeiling):
+				cutOff = true
+				err = fmt.Errorf("setup command timed out after %s ceiling (change [session] setup_max_timeout): %w: %w",
+					o.setupMaxTimeout, ctxErr, err)
+			case errors.Is(ctxErr, context.DeadlineExceeded):
+				cutOff = true
+				elapsed := time.Since(started).Round(time.Millisecond)
+				err = fmt.Errorf("setup command cut off after %s by session startup deadline (change [session] startup_timeout): %w: %w",
+					elapsed, ctxErr, err)
+			default:
+				err = fmt.Errorf("%w: %w", ctxErr, err)
+			}
 		}
-		return setupCommandFailure(err, stdout, stderr, runtime.SetupCommandSecrets(env))
+		return setupCommandFailure(err, stdout, stderr, secrets, cutOff)
 	}
 	return nil
 }
@@ -1527,18 +1645,31 @@ func (b *commandOutputTail) Detail(label string, secrets []string) string {
 	return label + ": " + text
 }
 
+var carriageReturnsToNewlines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
 // setupCommandFailure folds a bounded tail of both streams into the failure.
 // The tails are scrubbed against [runtime.SetupCommandSecrets] because this
 // error is durable — it reaches logs, the event bus and bead notes — and a
 // setup command echoing a credential it was handed (a `set -x` trace, a failing
 // curl printing its header) would otherwise park that credential there
 // permanently.
-func setupCommandFailure(err error, stdout, stderr *commandOutputTail, secrets []string) error {
+//
+// The output of a command that was cut off keeps its lines apart, and the two
+// streams never share a line: [runtime.ProviderTerminalErrorReason] judges a
+// start error line by line and marks the session for good, so words from two
+// lines must not meet on one. Whoever logs the error makes one line of it.
+func setupCommandFailure(err error, stdout, stderr *commandOutputTail, secrets []string, cutOff bool) error {
 	stderrDetail := stderr.Detail("stderr", secrets)
 	stdoutDetail := stdout.Detail("stdout", secrets)
+	streamSeparator := "; "
+	if cutOff {
+		stderrDetail = carriageReturnsToNewlines.Replace(stderrDetail)
+		stdoutDetail = carriageReturnsToNewlines.Replace(stdoutDetail)
+		streamSeparator = "\n; "
+	}
 	switch {
 	case stderrDetail != "" && stdoutDetail != "":
-		return fmt.Errorf("%w; %s; %s", err, stderrDetail, stdoutDetail)
+		return fmt.Errorf("%w; %s%s%s", err, stderrDetail, streamSeparator, stdoutDetail)
 	case stderrDetail != "":
 		return fmt.Errorf("%w; %s", err, stderrDetail)
 	case stdoutDetail != "":
@@ -1635,6 +1766,9 @@ func doStartSession(ctx context.Context, ops startOps, name string, cfg runtime.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if cfg.SetupTimeout > 0 {
+		setupTimeout = cfg.SetupTimeout
+	}
 
 	// Step 0: Run pre-start commands (directory/worktree preparation).
 	if err := runPreStart(ctx, ops, name, cfg, setupTimeout); err != nil {
@@ -1701,6 +1835,9 @@ func finishLaunch(ctx context.Context, ops startOps, name string, cfg runtime.Co
 func doRelaunchSession(ctx context.Context, ops startOps, name string, cfg runtime.Config, setupTimeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if cfg.SetupTimeout > 0 {
+		setupTimeout = cfg.SetupTimeout
 	}
 
 	alive, err := ops.hasSession(name)
@@ -2050,14 +2187,14 @@ func runSessionSetup(ctx context.Context, ops startOps, name string, cfg runtime
 	// Run inline commands in order.
 	for i, cmd := range cfg.SessionSetup {
 		if err := ops.runSetupCommand(ctx, cmd, setupEnv, setupTimeout); err != nil {
-			_, _ = fmt.Fprintf(stderr, "gc: session_setup[%d] warning: %v\n", i, err)
+			_, _ = fmt.Fprintf(stderr, "gc: session_setup[%d] warning: %s\n", i, flattenSingleLine(err.Error()))
 		}
 	}
 
 	// Run script if configured.
 	if cfg.SessionSetupScript != "" {
 		if err := ops.runSetupCommand(ctx, cfg.SessionSetupScript, setupEnv, setupTimeout); err != nil {
-			_, _ = fmt.Fprintf(stderr, "gc: session_setup_script warning: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "gc: session_setup_script warning: %s\n", flattenSingleLine(err.Error()))
 		}
 	}
 }
@@ -2069,6 +2206,9 @@ func runSessionLive(ctx context.Context, ops startOps, name string, cfg runtime.
 	if len(cfg.SessionLive) == 0 {
 		return
 	}
+	if cfg.SetupTimeout > 0 {
+		setupTimeout = cfg.SetupTimeout
+	}
 
 	// Build env vars for live commands.
 	setupEnv := make(map[string]string, len(cfg.Env)+1)
@@ -2079,7 +2219,7 @@ func runSessionLive(ctx context.Context, ops startOps, name string, cfg runtime.
 
 	for i, cmd := range cfg.SessionLive {
 		if err := ops.runSetupCommand(ctx, cmd, setupEnv, setupTimeout); err != nil {
-			_, _ = fmt.Fprintf(stderr, "gc: session_live[%d] warning: %v\n", i, err)
+			_, _ = fmt.Fprintf(stderr, "gc: session_live[%d] warning: %s\n", i, flattenSingleLine(err.Error()))
 		}
 	}
 }

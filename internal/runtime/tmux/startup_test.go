@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/execgrace"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/lanectx"
 	"github.com/gastownhall/gascity/internal/shellquote"
@@ -3726,5 +3727,348 @@ func TestDoStartSession_WarnsWhenTrustDialogLeftUnconfirmed(t *testing.T) {
 	}
 	if !strings.Contains(warnings.String(), `"gc-city-mayor"`) {
 		t.Fatalf("warning %q does not name the session", warnings.String())
+	}
+}
+
+func TestRunSetupCommandTimeoutErrorNamesCommandLimitAndSetting(t *testing.T) {
+	t.Run("fixed city setup_timeout with redaction", func(t *testing.T) {
+		const secret = "sk-test-NOT-A-REAL-CREDENTIAL-timeout"
+		ops := &tmuxStartOps{tm: &Tmux{}}
+		err := ops.runSetupCommand(
+			context.Background(),
+			"printf 'line1\\nline2\\n'; echo token="+secret+"; sleep 30",
+			map[string]string{"GH_TOKEN": secret},
+			200*time.Millisecond,
+		)
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %q, want errors.Is(context.DeadlineExceeded)", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secret) {
+			t.Fatalf("timeout error leaked secret: %q", msg)
+		}
+		firstLine, _, _ := strings.Cut(msg, "\n")
+		for _, want := range []string{"200ms", "[session] setup_timeout", "[[agent]] setup_timeout"} {
+			if !strings.Contains(firstLine, want) {
+				t.Errorf("first line of timeout error %q missing %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("fixed per-agent setup_timeout names agent setting", func(t *testing.T) {
+		ops := &tmuxStartOps{tm: &Tmux{}, setupTimeoutSetting: agentSetupTimeoutSetting}
+		err := ops.runSetupCommand(
+			context.Background(),
+			": gc internal trust-codex-hooks; sleep 30",
+			map[string]string{},
+			200*time.Millisecond,
+		)
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "\n") {
+			t.Fatalf("timeout error must be one line, got: %q", msg)
+		}
+		for _, want := range []string{"200ms", "[[agent]] setup_timeout"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("timeout error %q missing %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "[session] setup_timeout") {
+			t.Errorf("per-agent timeout error should point to agent setting, got %q", msg)
+		}
+	})
+
+	t.Run("activity idle timeout names command limit and setting", func(t *testing.T) {
+		ops := &tmuxStartOps{tm: &Tmux{}, setupMaxTimeout: 30 * time.Second}
+		err := ops.runSetupCommand(
+			context.Background(),
+			"sleep 30",
+			map[string]string{},
+			250*time.Millisecond,
+		)
+		if err == nil {
+			t.Fatal("expected idle timeout error")
+		}
+		if !errors.Is(err, execgrace.ErrIdle) {
+			t.Fatalf("error = %q, want errors.Is(execgrace.ErrIdle)", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "\n") {
+			t.Fatalf("idle timeout error must be one line, got: %q", msg)
+		}
+		for _, want := range []string{"250ms", "[session] setup_timeout"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("idle timeout error %q missing %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("activity ceiling timeout names command ceiling and setup_max_timeout", func(t *testing.T) {
+		ops := &tmuxStartOps{tm: &Tmux{}, setupMaxTimeout: 500 * time.Millisecond}
+		err := ops.runSetupCommand(
+			context.Background(),
+			"while true; do echo tick; sleep 0.05; done",
+			map[string]string{},
+			300*time.Millisecond,
+		)
+		if err == nil {
+			t.Fatal("expected ceiling timeout error")
+		}
+		if !errors.Is(err, execgrace.ErrCeiling) {
+			t.Fatalf("error = %q, want errors.Is(execgrace.ErrCeiling)", err)
+		}
+		msg := err.Error()
+		firstLine, _, _ := strings.Cut(msg, "\n")
+		for _, want := range []string{"500ms", "[session] setup_max_timeout"} {
+			if !strings.Contains(firstLine, want) {
+				t.Errorf("first line of ceiling timeout error %q missing %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("parent startup deadline names command and startup_timeout", func(t *testing.T) {
+		parentCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		ops := &tmuxStartOps{tm: &Tmux{}}
+		err := ops.runSetupCommand(
+			parentCtx,
+			"sleep 30",
+			map[string]string{},
+			10*time.Second,
+		)
+		if err == nil {
+			t.Fatal("expected startup deadline error")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %q, want errors.Is(context.DeadlineExceeded)", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "\n") {
+			t.Fatalf("startup deadline error must be one line, got: %q", msg)
+		}
+		if want := "[session] startup_timeout"; !strings.Contains(msg, want) {
+			t.Errorf("startup deadline error %q missing %q", msg, want)
+		}
+	})
+}
+
+// TestCutOffStartupCommandIsNamedWithoutItsText pins what gc may say about a
+// start-up command that a limit cut off: its kind, its place in the list, the
+// limit and the setting. The error is durable (log, startup-health record, work
+// bead), and a command can carry a credential that stands in no environment, so
+// scrubbing by environment values cannot make its text safe to repeat.
+func TestCutOffStartupCommandIsNamedWithoutItsText(t *testing.T) {
+	const command = "WIDGET=quillfeather sleep 2; : marmalade"
+	commandWords := []string{"WIDGET", "quillfeather", "sleep", "marmalade"}
+	for _, entry := range os.Environ() {
+		if strings.Contains(entry, "quillfeather") || strings.Contains(entry, "marmalade") {
+			t.Fatal("fixture precondition: the made-up words must stand in the command alone")
+		}
+	}
+
+	const limit = 200 * time.Millisecond
+	const never = 30 * time.Second
+	budgets := []struct {
+		name            string
+		setupTimeout    time.Duration
+		setupMaxTimeout time.Duration
+		startupTimeout  time.Duration
+		want            []string
+	}{
+		{
+			name: "limit per command", setupTimeout: limit, startupTimeout: never,
+			want: []string{"after 200ms limit", "[session] setup_timeout or [[agent]] setup_timeout"},
+		},
+		{
+			name: "silence limit", setupTimeout: limit, setupMaxTimeout: never, startupTimeout: never,
+			want: []string{"after 200ms without output", "[session] setup_timeout or [[agent]] setup_timeout"},
+		},
+		{
+			name: "ceiling", setupTimeout: never, setupMaxTimeout: limit, startupTimeout: never,
+			want: []string{"after 200ms ceiling", "[session] setup_max_timeout"},
+		},
+		{
+			name: "startup deadline", setupTimeout: never, startupTimeout: limit,
+			want: []string{"by session startup deadline", "[session] startup_timeout"},
+		},
+	}
+	kinds := []struct {
+		place string
+		run   func(ctx context.Context, ops startOps, timeout time.Duration) string
+	}{
+		{"pre_start[0]", func(ctx context.Context, ops startOps, timeout time.Duration) string {
+			err := runPreStart(ctx, ops, "test", runtime.Config{PreStart: []string{command}}, timeout)
+			if err == nil {
+				return ""
+			}
+			return err.Error()
+		}},
+		{"session_setup[0]", func(ctx context.Context, ops startOps, timeout time.Duration) string {
+			var warnings strings.Builder
+			runSessionSetup(ctx, ops, "test", runtime.Config{SessionSetup: []string{command}}, &warnings, timeout)
+			return warnings.String()
+		}},
+		{"session_setup_script", func(ctx context.Context, ops startOps, timeout time.Duration) string {
+			var warnings strings.Builder
+			runSessionSetup(ctx, ops, "test", runtime.Config{SessionSetupScript: command}, &warnings, timeout)
+			return warnings.String()
+		}},
+		{"session_live[0]", func(ctx context.Context, ops startOps, timeout time.Duration) string {
+			var warnings strings.Builder
+			runSessionLive(ctx, ops, "test", runtime.Config{SessionLive: []string{command}}, &warnings, timeout)
+			return warnings.String()
+		}},
+	}
+	for _, budget := range budgets {
+		for _, kind := range kinds {
+			t.Run(budget.name+"/"+kind.place, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), budget.startupTimeout)
+				defer cancel()
+				ops := &tmuxStartOps{tm: &Tmux{}, setupMaxTimeout: budget.setupMaxTimeout}
+
+				got := kind.run(ctx, ops, budget.setupTimeout)
+
+				for _, word := range commandWords {
+					if strings.Contains(got, word) {
+						t.Errorf("%q holds %q, a word of the command", got, word)
+					}
+				}
+				for _, want := range append([]string{kind.place}, budget.want...) {
+					if !strings.Contains(got, want) {
+						t.Errorf("%q does not name %q", got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// cutOffAfterOutput calls run with a limit that expires while its command
+// sleeps, and returns the text run reports. A loaded machine can expire the
+// first limit before the shell printed anything, so the limit grows until the
+// report holds lastOutput.
+func cutOffAfterOutput(t *testing.T, lastOutput string, run func(limit time.Duration) string) string {
+	t.Helper()
+	var got string
+	for limit := 200 * time.Millisecond; limit < 2*time.Second; limit *= 2 {
+		if got = run(limit); strings.Contains(got, lastOutput) {
+			return got
+		}
+	}
+	t.Fatalf("report never held the command's output %q: %q", lastOutput, got)
+	return ""
+}
+
+// TestCutOffStartupCommandOutputIsNoProviderError covers the terminal provider
+// mark, which nothing heals: the lifecycle classifies the text of every start
+// error, and "model" and "not found" on two lines of a command's output are no
+// provider's message.
+func TestCutOffStartupCommandOutputIsNoProviderError(t *testing.T) {
+	for _, tc := range []struct{ name, command, lastOutput, want string }{
+		{"two lines", `printf 'loading model weights\noptional file not found\n'; sleep 2`, "optional file not found", ""},
+		{"two lines of stderr", `printf 'loading model weights\noptional file not found\n' >&2; sleep 2`, "optional file not found", ""},
+		{"one line of each stream", `printf 'loading model weights\n' >&2; printf 'optional file not found\n'; sleep 2`, "optional file not found", ""},
+		{"carriage returns", `printf 'loading model weights\roptional file not found\r\n'; sleep 2`, "optional file not found", ""},
+		{"command named after a model", `: model-cache; printf 'optional file not found\n'; sleep 2`, "optional file not found", ""},
+		{"one line holding both", `printf 'model example-1 not found\n'; sleep 2`, "model example-1 not found", "model_not_found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ops := &tmuxStartOps{tm: &Tmux{}}
+			got := cutOffAfterOutput(t, tc.lastOutput, func(limit time.Duration) string {
+				err := runPreStart(context.Background(), ops, "test", runtime.Config{PreStart: []string{tc.command}}, limit)
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("error = %v, want a cut-off command", err)
+				}
+				return err.Error()
+			})
+			if reason := runtime.ProviderTerminalErrorReason(got); reason != tc.want {
+				t.Errorf("ProviderTerminalErrorReason(%q) = %q, want %q", got, reason, tc.want)
+			}
+		})
+	}
+}
+
+// TestCutOffStartupCommandWarningIsOneLine: the setup and live warnings go
+// straight to the controller's log, so output with line ends must not spread
+// one of them over several log lines.
+func TestCutOffStartupCommandWarningIsOneLine(t *testing.T) {
+	const command = `printf 'first\nsecond\rthird\n'; sleep 2`
+	for _, tc := range []struct {
+		place string
+		run   func(ops startOps, warnings io.Writer, limit time.Duration)
+	}{
+		{"session_setup[0]", func(ops startOps, warnings io.Writer, limit time.Duration) {
+			runSessionSetup(context.Background(), ops, "test", runtime.Config{SessionSetup: []string{command}}, warnings, limit)
+		}},
+		{"session_setup_script", func(ops startOps, warnings io.Writer, limit time.Duration) {
+			runSessionSetup(context.Background(), ops, "test", runtime.Config{SessionSetupScript: command}, warnings, limit)
+		}},
+		{"session_live[0]", func(ops startOps, warnings io.Writer, limit time.Duration) {
+			runSessionLive(context.Background(), ops, "test", runtime.Config{SessionLive: []string{command}}, warnings, limit)
+		}},
+	} {
+		t.Run(tc.place, func(t *testing.T) {
+			t.Parallel()
+			got := cutOffAfterOutput(t, "third", func(limit time.Duration) string {
+				var warnings strings.Builder
+				tc.run(&tmuxStartOps{tm: &Tmux{}}, &warnings, limit)
+				return warnings.String()
+			})
+			if strings.ContainsAny(strings.TrimSuffix(got, "\n"), "\r\n") {
+				t.Errorf("warning spreads over several lines: %q", got)
+			}
+			if !strings.Contains(got, tc.place) || !strings.Contains(got, "[session] setup_timeout") {
+				t.Errorf("warning %q does not name %s and the setting", got, tc.place)
+			}
+		})
+	}
+}
+
+func TestDoStartSessionPerAgentSetupTimeoutOverride(t *testing.T) {
+	ops := &fakeStartOps{hasSessionResult: true}
+	cfg := runtime.Config{
+		Command:      "sleep 300",
+		PreStart:     []string{"echo pre"},
+		SessionSetup: []string{"echo setup"},
+		SessionLive:  []string{"echo live"},
+		SetupTimeout: 45 * time.Second,
+	}
+
+	if err := doStartSession(context.Background(), ops, "test", cfg, 35*time.Second); err != nil {
+		t.Fatalf("doStartSession: %v", err)
+	}
+	setupCalls := callsByMethod(t, ops, "runSetupCommand", 3)
+	for i, wantCmd := range []string{"echo pre", "echo setup", "echo live"} {
+		if setupCalls[i].command != wantCmd {
+			t.Errorf("call[%d].command = %q, want %q", i, setupCalls[i].command, wantCmd)
+		}
+		if setupCalls[i].timeout != 45*time.Second {
+			t.Errorf("call[%d].timeout = %v, want 45s per-agent override", i, setupCalls[i].timeout)
+		}
+	}
+
+	relaunchOps := &fakeStartOps{hasSessionResult: true}
+	if err := doRelaunchSession(context.Background(), relaunchOps, "test", cfg, 35*time.Second); err != nil {
+		t.Fatalf("doRelaunchSession: %v", err)
+	}
+	relaunchCalls := callsByMethod(t, relaunchOps, "runSetupCommand", 3)
+	for i, call := range relaunchCalls {
+		if call.timeout != 45*time.Second {
+			t.Errorf("relaunch call[%d].timeout = %v, want 45s", i, call.timeout)
+		}
+	}
+
+	liveOps := &fakeStartOps{}
+	runSessionLive(context.Background(), liveOps, "test", cfg, io.Discard, 35*time.Second)
+	liveCalls := callsByMethod(t, liveOps, "runSetupCommand", 1)
+	if liveCalls[0].timeout != 45*time.Second {
+		t.Errorf("runSessionLive timeout = %v, want 45s", liveCalls[0].timeout)
 	}
 }

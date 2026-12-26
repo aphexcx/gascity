@@ -116,6 +116,26 @@ func tmuxConfigFromSession(sc config.SessionConfig, cityName, cityPath string) s
 	}
 }
 
+type setupTimeoutUpdater interface {
+	SetSetupTimeouts(setupTimeout, setupMaxTimeout time.Duration)
+}
+
+// updateProviderSetupTimeouts applies reloaded [session] setup_timeout and
+// setup_max_timeout values to any live backend provider that supports hot
+// timeout updates (such as tmux), without stopping running sessions.
+func updateProviderSetupTimeouts(sp runtime.Provider, sc config.SessionConfig) {
+	if sp == nil {
+		return
+	}
+	setupTimeout := sc.SetupTimeoutDuration()
+	setupMaxTimeout := sc.SetupMaxTimeoutDuration()
+	for _, backend := range stopCleanupProviders(sp) {
+		if updater, ok := backend.(setupTimeoutUpdater); ok {
+			updater.SetSetupTimeouts(setupTimeout, setupMaxTimeout)
+		}
+	}
+}
+
 func providerStateDir(providerName, cityPath string) string {
 	if cityPath == "" {
 		return ""

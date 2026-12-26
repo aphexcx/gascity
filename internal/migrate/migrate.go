@@ -89,6 +89,7 @@ type agentFile struct {
 	WorkQuery              string                  `toml:"work_query,omitempty"`
 	SlingQuery             string                  `toml:"sling_query,omitempty"`
 	IdleTimeout            string                  `toml:"idle_timeout,omitempty"`
+	SetupTimeout           string                  `toml:"setup_timeout,omitempty"`
 	MaxSessionAge          string                  `toml:"max_session_age,omitempty"`
 	MaxSessionAgeJitter    string                  `toml:"max_session_age_jitter,omitempty"`
 	SleepAfterIdle         string                  `toml:"sleep_after_idle,omitempty"`
@@ -955,6 +956,7 @@ func agentConfigFromAgent(agent config.Agent) agentFile {
 		WorkQuery:              agent.WorkQuery,
 		SlingQuery:             agent.SlingQuery,
 		IdleTimeout:            agent.IdleTimeout,
+		SetupTimeout:           agent.SetupTimeout,
 		MaxSessionAge:          agent.MaxSessionAge,
 		MaxSessionAgeJitter:    agent.MaxSessionAgeJitter,
 		SleepAfterIdle:         agent.SleepAfterIdle,
@@ -1013,6 +1015,7 @@ func isZeroAgentConfig(cfg agentFile) bool {
 		cfg.WorkQuery == "" &&
 		cfg.SlingQuery == "" &&
 		cfg.IdleTimeout == "" &&
+		cfg.SetupTimeout == "" &&
 		cfg.MaxSessionAge == "" &&
 		cfg.MaxSessionAgeJitter == "" &&
 		cfg.SleepAfterIdle == "" &&

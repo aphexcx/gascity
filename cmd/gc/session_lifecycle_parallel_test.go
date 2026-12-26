@@ -8787,3 +8787,138 @@ func TestPrepareStartCandidateForCity_ClearsStaleNamedTriggerEnv(t *testing.T) {
 		t.Errorf("durable trigger stamp = %q, want cleared", v)
 	}
 }
+
+func TestCommitStartFailureLogsSetupTimeoutInOneLine(t *testing.T) {
+	store := beads.NewMemStore()
+	b, err := store.Create(beads.Bead{
+		Title:  "mayor",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+		Metadata: map[string]string{
+			"template":     "mayor",
+			"session_name": "gc-city-mayor",
+			"state":        "asleep",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	info, err := sessionFrontDoor(store).Get(b.ID)
+	if err != nil {
+		t.Fatalf("get session info: %v", err)
+	}
+
+	now := time.Date(2026, 12, 21, 19, 30, 0, 0, time.UTC)
+	timeoutErr := fmt.Errorf(
+		"starting session: running pre_start: pre_start[0]: setup command timed out after 35s limit (change [session] setup_timeout or [[agent]] setup_timeout): %w: signal: terminated; stdout: step one\nstep two",
+		context.DeadlineExceeded,
+	)
+	result := startResult{
+		prepared: preparedStart{
+			candidate: startCandidate{
+				info: info,
+				tp:   TemplateParams{TemplateName: "mayor", SessionName: "gc-city-mayor"},
+			},
+		},
+		err:      timeoutErr,
+		outcome:  TraceOutcomeProviderError,
+		started:  now,
+		finished: now.Add(35 * time.Second),
+	}
+
+	var stderr bytes.Buffer
+	commitStartFailure(result, sessionFrontDoor(store), &clock.Fake{Time: now}, events.NewFake(), 1, &stderr, nil)
+
+	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected reconciler + lifecycle log lines, got %q", stderr.String())
+	}
+	for _, line := range lines {
+		for _, want := range []string{"pre_start[0]", "35s", "[session] setup_timeout"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("supervisor log line %q missing %q", line, want)
+			}
+		}
+	}
+}
+
+// TestCutOffStartupCommandLeavesTheSessionPlanned: a start-up command that
+// printed "model" and "not found" on two lines before its limit cut it off is no
+// provider failure, so the session keeps its place in the pool's plan and its
+// start is retried. The error is the text the tmux provider gives for it, which
+// TestCutOffStartupCommandOutputIsNoProviderError takes from a real command.
+func TestCutOffStartupCommandLeavesTheSessionPlanned(t *testing.T) {
+	cfg := &config.City{Agents: []config.Agent{poolAgent("claude", "", intPtr(1), 0)}}
+	store := beads.NewMemStore()
+	session, err := store.Create(beads.Bead{
+		Title:  "claude",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+		Metadata: map[string]string{
+			"template":     "claude",
+			"session_name": "claude-cut-off",
+			"state":        "asleep",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	sessFront := sessionFrontDoor(store)
+	info, err := sessFront.Get(session.ID)
+	if err != nil {
+		t.Fatalf("get session info: %v", err)
+	}
+	work := []beads.Bead{workBead("w-cut-off", "claude", session.ID, "in_progress", 5)}
+	planned := func() []SessionRequest {
+		t.Helper()
+		current, err := sessFront.Get(session.ID)
+		if err != nil {
+			t.Fatalf("get session info: %v", err)
+		}
+		var requests []SessionRequest
+		for _, desired := range ComputePoolDesiredStates(cfg, work, nil, []sessionpkg.Info{current}, nil) {
+			requests = append(requests, desired.Requests...)
+		}
+		return requests
+	}
+	if got := planned(); len(got) != 1 || got[0].SessionBeadID != session.ID {
+		t.Fatalf("fixture precondition: requests = %+v, want the session resumed for its work", got)
+	}
+
+	startErr := fmt.Errorf(
+		"running pre_start: pre_start[0]: setup command timed out after 200ms limit (change [session] setup_timeout or [[agent]] setup_timeout): %w: signal: terminated; stdout: loading model weights\noptional file not found",
+		context.DeadlineExceeded,
+	)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	var stderr bytes.Buffer
+	commitStartFailure(startResult{
+		prepared: preparedStart{candidate: startCandidate{
+			info: info,
+			tp:   TemplateParams{TemplateName: "claude", SessionName: "claude-cut-off"},
+		}},
+		err:      startErr,
+		outcome:  TraceOutcomeProviderError,
+		started:  now,
+		finished: now.Add(time.Second),
+	}, sessFront, &clock.Fake{Time: now}, events.NewFake(), 1, &stderr, nil)
+
+	after, err := store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("get session bead: %v", err)
+	}
+	if got := after.Metadata[sessionProviderTerminalErrorMetadataKey]; got != "" {
+		t.Errorf("%s = %q, want none for a cut-off start-up command", sessionProviderTerminalErrorMetadataKey, got)
+	}
+	if got := planned(); len(got) != 1 || got[0].SessionBeadID != session.ID {
+		t.Errorf("requests after the failed start = %+v, want the session still planned", got)
+	}
+	lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
+	if len(lines) != 2 || strings.Contains(stderr.String(), "\r") {
+		t.Errorf("log = %q, want one reconciler line and one lifecycle line", stderr.String())
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "pre_start[0]") || !strings.Contains(line, "[session] setup_timeout") {
+			t.Errorf("log line %q does not name the command and the setting", line)
+		}
+	}
+}

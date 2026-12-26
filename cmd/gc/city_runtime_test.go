@@ -31,6 +31,7 @@ import (
 	"github.com/gastownhall/gascity/internal/rollout/gate"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
+	sessionhybrid "github.com/gastownhall/gascity/internal/runtime/hybrid"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/testutil"
 )
@@ -8736,5 +8737,143 @@ func TestCityRuntimeWiresSessionEventPumpCallSites(t *testing.T) {
 	}
 	if !repointed {
 		t.Fatal("city_runtime.go no longer calls cr.sessionEvents.restart(nextSp) on provider change: a reload leaves the pump subscribed to the stale provider")
+	}
+}
+
+type setupTimeoutRecordingProvider struct {
+	*runtime.Fake
+	mu      sync.Mutex
+	updates []struct {
+		timeout time.Duration
+		max     time.Duration
+	}
+}
+
+func (p *setupTimeoutRecordingProvider) SetSetupTimeouts(setupTimeout, setupMaxTimeout time.Duration) {
+	p.mu.Lock()
+	p.updates = append(p.updates, struct {
+		timeout time.Duration
+		max     time.Duration
+	}{timeout: setupTimeout, max: setupMaxTimeout})
+	p.mu.Unlock()
+}
+
+func (p *setupTimeoutRecordingProvider) lastUpdate() (timeout, maxTimeout time.Duration, count int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.updates) == 0 {
+		return 0, 0, 0
+	}
+	last := p.updates[len(p.updates)-1]
+	return last.timeout, last.max, len(p.updates)
+}
+
+func TestCityRuntimeReloadUpdatesSetupTimeoutsWithoutStoppingRunningSessions(t *testing.T) {
+	writeConfig := func(path, sessionSection string) {
+		t.Helper()
+		content := "[workspace]\nname = \"test-city\"\n\n[beads]\nprovider = \"file\"\n\n[session]\nprovider = \"fake\"\n" +
+			sessionSection + "\n[[agent]]\nname = \"mayor\"\n"
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write city.toml: %v", err)
+		}
+	}
+
+	cases := []struct {
+		name string
+		wrap func(rec *setupTimeoutRecordingProvider) runtime.Provider
+	}{
+		{
+			name: "direct provider",
+			wrap: func(rec *setupTimeoutRecordingProvider) runtime.Provider { return rec },
+		},
+		{
+			name: "auto-wrapped provider",
+			wrap: func(rec *setupTimeoutRecordingProvider) runtime.Provider {
+				return sessionauto.New(rec, runtime.NewFake())
+			},
+		},
+		{
+			name: "hybrid-wrapped provider",
+			wrap: func(rec *setupTimeoutRecordingProvider) runtime.Provider {
+				return sessionhybrid.New(rec, runtime.NewFake(), func(string) bool { return false })
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			tomlPath := filepath.Join(cityPath, "city.toml")
+			writeConfig(tomlPath, "setup_timeout = \"12s\"\n")
+
+			cfg, err := config.Load(osFS{}, tomlPath)
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			rec := &setupTimeoutRecordingProvider{Fake: runtime.NewFake()}
+			if err := rec.Start(context.Background(), "gc-test-city-mayor", runtime.Config{Command: "sleep 300"}); err != nil {
+				t.Fatalf("start running session: %v", err)
+			}
+			sp := tc.wrap(rec)
+
+			var stdout bytes.Buffer
+			cr := newTestCityRuntime(t, CityRuntimeParams{
+				CityPath: cityPath,
+				CityName: "test-city",
+				TomlPath: tomlPath,
+				Cfg:      cfg,
+				SP:       sp,
+				BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+					return DesiredStateResult{State: map[string]TemplateParams{}}
+				},
+				Dops:   newDrainOps(sp),
+				Rec:    events.Discard,
+				Stdout: &stdout,
+				Stderr: io.Discard,
+			})
+			lastProviderName := "fake"
+
+			// Reload with raised setup_timeout and setup_max_timeout.
+			writeConfig(tomlPath, "setup_timeout = \"45s\"\nsetup_max_timeout = \"5m\"\n")
+			reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+			if reply.Outcome != reloadOutcomeApplied {
+				t.Fatalf("reply.Outcome = %q (err=%q), want %q", reply.Outcome, reply.Error, reloadOutcomeApplied)
+			}
+			if !rec.IsRunning("gc-test-city-mayor") {
+				t.Fatal("running session was stopped by a setup_timeout-only reload")
+			}
+			gotTimeout, gotMax, count := rec.lastUpdate()
+			if count != 1 || gotTimeout != 45*time.Second || gotMax != 5*time.Minute {
+				t.Fatalf("after reload: count=%d timeout=%v max=%v, want 1/45s/5m", count, gotTimeout, gotMax)
+			}
+
+			// Reload removing both keys restores the 35s default and clears setup_max_timeout.
+			writeConfig(tomlPath, "")
+			reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+			if reply.Outcome != reloadOutcomeApplied {
+				t.Fatalf("second reload outcome = %q (err=%q), want %q", reply.Outcome, reply.Error, reloadOutcomeApplied)
+			}
+			gotTimeout, gotMax, count = rec.lastUpdate()
+			if count != 2 || gotTimeout != config.DefaultSessionSetupTimeout || gotMax != 0 {
+				t.Fatalf("after default restore reload: count=%d timeout=%v max=%v, want 2/%v/0",
+					count, gotTimeout, gotMax, config.DefaultSessionSetupTimeout)
+			}
+			if !rec.IsRunning("gc-test-city-mayor") {
+				t.Fatal("running session was stopped by restoring default setup_timeout")
+			}
+
+			// Failed reload (unparseable TOML) must not touch the live provider's timeouts.
+			if err := os.WriteFile(tomlPath, []byte("[session\nbroken"), 0o644); err != nil {
+				t.Fatalf("write invalid city.toml: %v", err)
+			}
+			reply = cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+			if reply.Outcome != reloadOutcomeFailed {
+				t.Fatalf("invalid reload outcome = %q, want %q", reply.Outcome, reloadOutcomeFailed)
+			}
+			_, _, countAfterFail := rec.lastUpdate()
+			if countAfterFail != 2 {
+				t.Fatalf("failed reload mutated setup timeouts: update count = %d, want 2", countAfterFail)
+			}
+		})
 	}
 }

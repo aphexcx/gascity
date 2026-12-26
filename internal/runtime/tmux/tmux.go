@@ -171,10 +171,10 @@ type Config struct {
 	NudgeReceiptSink runtime.NudgeReceiptSink
 }
 
-// DefaultConfig returns a Config with the original hardcoded values.
+// DefaultConfig returns a Config with the default timeouts and intervals.
 func DefaultConfig() Config {
 	return Config{
-		SetupTimeout:        10 * time.Second,
+		SetupTimeout:        35 * time.Second,
 		NudgeReadyTimeout:   10 * time.Second,
 		NudgeRetryInterval:  500 * time.Millisecond,
 		NudgeLockTimeout:    30 * time.Second,

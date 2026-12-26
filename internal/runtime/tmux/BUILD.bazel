@@ -134,6 +134,7 @@ go_test(
     deps = [
         "//internal/beads",
         "//internal/citylayout",
+        "//internal/execgrace",
         "//internal/runtime",
         "//internal/runtime/lanectx",
         "//internal/runtime/proctable",
