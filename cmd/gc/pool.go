@@ -343,6 +343,7 @@ func deepCopyAgent(src *config.Agent, name, dir string) config.Agent {
 		WorkQuery:          src.WorkQuery,
 		SlingQuery:         src.SlingQuery,
 		SessionSetupScript: src.SessionSetupScript,
+		SetupTimeout:       src.SetupTimeout,
 		OverlayDir:         src.OverlayDir,
 		SourceDir:          src.SourceDir,
 		// InheritedDefaultSlingFormula: deep-copied below with other pointer fields.

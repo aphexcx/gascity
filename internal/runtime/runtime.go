@@ -821,8 +821,10 @@ type Config struct {
 	// session_setup, session_setup_script, and session_live commands for this
 	// session. Zero inherits the city-wide [session] setup_timeout. Excluded
 	// from fingerprints so changing the timeout never triggers config-drift
-	// restarts of already-running sessions.
-	SetupTimeout time.Duration
+	// restarts of already-running sessions. Omitted from JSON when zero, so a
+	// session without an override keeps the launch configuration it had before
+	// the field existed.
+	SetupTimeout time.Duration `json:",omitempty"`
 
 	// SessionSetup is a list of shell commands run after session creation,
 	// between verify-alive and nudge. Commands run in gc's process via sh -c.
