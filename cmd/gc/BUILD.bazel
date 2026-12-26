@@ -1008,6 +1008,7 @@ go_test(
         "cmd_import_registry_version_test.go",
         "cmd_import_status_test.go",
         "cmd_import_test.go",
+        "cmd_import_upgrade_check_test.go",
         "cmd_import_userinfo_test.go",
         "cmd_init_empty_bootstrap_warn_test.go",
         "cmd_init_empty_test.go",

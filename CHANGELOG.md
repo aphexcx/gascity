@@ -87,6 +87,11 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   wrote a file there and so asked for the next reload. For a pack imported from
   a local repository, each commit and fetch asked for one.
 
+- `gc import upgrade` checks the cached packs before it writes `packs.lock`.
+  It checked them after the write, and by then a running city's config watcher
+  had read the new file, ahead of a `gc reload --soft` typed right behind the
+  upgrade. When the check fails, `packs.lock` now stays as it was.
+
 - Senders no longer wait on the nudge queue's lock behind its dead letters.
   Every enqueue, claim and release re-read the bead of every dead letter with the
   queue locked, up to two seconds each time. A dead letter's bead is now read
