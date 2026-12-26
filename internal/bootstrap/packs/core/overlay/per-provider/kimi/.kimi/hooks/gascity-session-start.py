@@ -16,14 +16,18 @@ def main() -> int:
 
     env = os.environ.copy()
     home = env.get("HOME", "")
-    env["PATH"] = f"{home}/go/bin:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:" + env.get("PATH", "")
+    # The added folders stand behind the session's PATH.
+    path = env.get("PATH")
+    added = f"{home}/go/bin:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+    env["PATH"] = f"{path}:{added}" if path else added
     env["GC_MANAGED_SESSION_HOOK"] = "1"
     env["GC_HOOK_EVENT_NAME"] = "SessionStart"
     env["GC_PROVIDER_SESSION_ID_REQUIRED"] = "kimi"
     if session_id:
         env["GC_PROVIDER_SESSION_ID"] = session_id
 
-    proc = subprocess.run(["gc", "prime", "--hook"], cwd=cwd, env=env)
+    # GC_BIN names the gc that runs this session.
+    proc = subprocess.run([env.get("GC_BIN") or "gc", "prime", "--hook"], cwd=cwd, env=env)
     return proc.returncode
 
 

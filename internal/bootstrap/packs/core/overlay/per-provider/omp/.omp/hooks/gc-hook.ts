@@ -11,13 +11,16 @@
 import { execFileSync } from "node:child_process";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
-const GC_OMP_HOOK_VERSION = 2;
-const PATH_PREFIX =
-  `/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin:`;
+const GC_OMP_HOOK_VERSION = 3;
+// GC_BIN names the gc that runs this session. Without it the gc on the
+// session's PATH answers; the folders added here stand behind that PATH.
+const GC_BIN = process.env.GC_BIN || "gc";
+const PATH_SUFFIX =
+  `/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin`;
 
 function run(args: string[], cwd?: string, extraEnv: Record<string, string> = {}): string {
   try {
-    return execFileSync("gc", args, {
+    return execFileSync(GC_BIN, args, {
       cwd: cwd || process.cwd(),
       encoding: "utf-8",
       timeout: 30000,
@@ -25,7 +28,7 @@ function run(args: string[], cwd?: string, extraEnv: Record<string, string> = {}
       env: {
         ...process.env,
         ...extraEnv,
-        PATH: PATH_PREFIX + (process.env.PATH || ""),
+        PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),
       },
     }).trim();
   } catch (err) {

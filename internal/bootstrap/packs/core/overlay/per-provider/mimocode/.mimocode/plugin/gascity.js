@@ -22,12 +22,12 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
-const GC_MIMOCODE_HOOK_VERSION = 2;
+const GC_MIMOCODE_HOOK_VERSION = 3;
+// GC_BIN names the gc that runs this session. Without it the gc on the
+// session's PATH answers; the folders added here stand behind that PATH.
 const GC_BIN = process.env.GC_BIN || "gc";
-// GC_BIN is the explicit override. The fallback order matches Pi hooks so
-// sibling providers resolve the same installed gc before developer-local bins.
-const PATH_PREFIX =
-  `/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin:`;
+const PATH_SUFFIX =
+  `/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin`;
 
 async function runCommand(directory, args, warnOnFailure, extraEnv = {}) {
   try {
@@ -38,7 +38,7 @@ async function runCommand(directory, args, warnOnFailure, extraEnv = {}) {
       env: {
         ...process.env,
         ...extraEnv,
-        PATH: PATH_PREFIX + (process.env.PATH || ""),
+        PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),
       },
     });
     logRunStderr(stderr);

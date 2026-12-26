@@ -303,8 +303,10 @@ func jsonCommandStrings(raw string) []string {
 
 // gcHookOccurrences returns each `gc hook ...` invocation in a rendered command,
 // normalized past an optional `--city <path>` global flag so the shape check
-// sees the subcommand either way.
+// sees the subcommand either way. A command calls gc by its plain name or by
+// GC_BIN; the check reads both as "gc".
 func gcHookOccurrences(command string) []string {
+	command = strings.ReplaceAll(command, `\"${GC_BIN:-gc}\"`, "gc")
 	var out []string
 	for idx := 0; ; {
 		at := strings.Index(command[idx:], "gc ")
