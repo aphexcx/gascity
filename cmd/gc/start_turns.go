@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -27,7 +28,8 @@ const (
 	// because the runtime could not be observed. It is no evidence either way.
 	startTurnUnknown startTurn = iota
 	startTurnQueued
-	startTurnTaken // by this pass, or by a start still under way
+	startTurnTaken    // by this pass
+	startTurnUnderWay // an earlier pass started it, and that start still runs
 	startTurnPassedOver
 )
 
@@ -37,10 +39,19 @@ type startTurns struct {
 	bySession map[string]startTurn
 	refused   map[string]bool
 	wanted    map[string][]string // by template
+	up        map[string][]string // by template, the names of the sessions that ran at the first look
+	awaited   map[string]bool     // the templates that a create waits for and that this pass did not see up
+	misses    *dependencyMisses
 }
 
-func newStartTurns() *startTurns {
-	return &startTurns{bySession: make(map[string]startTurn), refused: make(map[string]bool), wanted: make(map[string][]string)}
+func newStartTurns(misses *dependencyMisses) *startTurns {
+	if misses == nil {
+		misses = &dependencyMisses{}
+	}
+	return &startTurns{
+		bySession: make(map[string]startTurn), refused: make(map[string]bool), wanted: make(map[string][]string),
+		up: make(map[string][]string), awaited: make(map[string]bool), misses: misses,
+	}
 }
 
 func (t *startTurns) record(sessionID string, turn startTurn) {
@@ -60,46 +71,119 @@ func (t *startTurns) want(sessionID, template string) {
 	t.wanted[template] = append(t.wanted[template], sessionID)
 }
 
-// dependencyWaitLimit is how long a create keeps its place while what it depends
-// on is on its way. A dependency can be started again in every pass and never
-// come up, and the create must not hold its alias and its pool slot for good. The
-// limit leaves room for a few of the longest passes.
-const dependencyWaitLimit = 2 * time.Hour
+// sawUp notes that a session of template runs at the pass's first look at it, or
+// ran since the last pass. The pass or the session itself may end it before the
+// pass comes to the creates that wait for it. That is no sign that it stays away.
+func (t *startTurns) sawUp(template, sessionName string) {
+	t.up[template] = append(t.up[template], sessionName)
+}
 
-// dependencyOutlook is what a pass can say about everything a template depends on.
+// A dependency can be started again in every pass and never come up, and a create
+// that waits for it must not hold its alias and its pool slot for good. Time alone
+// does not show that: over a large city a healthy dependency can wait for hours
+// for its own turn. So the wait ends when the dependency has missed
+// dependencyMissLimit passes and the create is older than dependencyWaitLimit. A
+// dependency that comes up misses the pass that starts it, and the one before it
+// when an ended session of it had to be closed first.
+const (
+	dependencyMissLimit = 5
+	dependencyWaitLimit = 2 * time.Hour
+)
+
+// dependencyMisses remembers how many passes each dependency has missed since a
+// pass last saw it up. It misses a pass that does not see it up, unless that pass
+// only leaves it in the queue or sees a start of it still running. One that no
+// create waits for is forgotten. Only passes over all sessions may share it: any
+// other would forget what it does not see.
+type dependencyMisses struct {
+	byTemplate map[string]int
+}
+
+func withDependencyMisses(misses *dependencyMisses) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.dependencyMisses = misses
+	}
+}
+
+// countMisses ends the pass for the dependencies that a create waits for.
+func (t *startTurns) countMisses() {
+	missed := make(map[string]int, len(t.awaited))
+	for template := range t.awaited {
+		missed[template] = t.misses.byTemplate[template]
+		if !t.stillToCome(template) {
+			missed[template]++
+		}
+	}
+	t.misses.byTemplate = missed
+}
+
+// stillToCome reports whether the pass started no session of template and left one
+// in the queue, or found a start of one still running.
+func (t *startTurns) stillToCome(template string) bool {
+	result := false
+	for _, id := range t.wanted[template] {
+		switch t.bySession[id] {
+		case startTurnTaken:
+			return false
+		case startTurnQueued, startTurnUnderWay:
+			result = true
+		}
+	}
+	return result
+}
+
+// dependencyOutlook is what a pass can say about everything a template depends on:
+// the worst it can say about one of them.
 type dependencyOutlook uint8
 
 const (
-	dependenciesUp     dependencyOutlook = iota
-	dependenciesComing                   // at least one is not up, and none is down
-	dependenciesDown                     // at least one is not up, and the pass brings no session of it up
+	dependenciesUp      dependencyOutlook = iota
+	dependenciesComing                    // not up, but on its way
+	dependenciesFailing                   // on its way, but it has missed too many passes
+	dependenciesDown                      // not up, and nothing brings it up
 )
 
 // passOverBlocked ends the wait of the never-started candidates that something
-// other than their turn holds back: a dependency that is down, or one that has
-// been on its way for too long. A dependency is down when no session of it is
-// wanted or the pass passed all of them over; one the pass decided nothing about
-// may still come. It judges all candidates before the first start, because a pass
-// that has spent its starts does not look at the others.
-func (t *startTurns) passOverBlocked(candidates []startCandidate, cfg *config.City, clk clock.Clock, alive func(template string) bool) {
+// other than their turn holds back: a dependency that is down, or one that keeps
+// failing. A dependency is down when the pass passed over every wanted session of
+// it, or when it has none and is suspended. One the pass decided nothing about may
+// still come, and so may one that has none for another reason: while an ended
+// session holds the name, only a later pass can make another. One that has ended
+// since the first look comes too, whatever ended it. It judges all candidates
+// before the first start, because a pass that has spent its starts does not look at
+// the others.
+func (t *startTurns) passOverBlocked(
+	candidates []startCandidate, cfg *config.City, clk clock.Clock,
+	alive func(template string) bool, running func(sessionName string) bool, suspended func(*config.Agent) bool,
+) {
 	if t == nil {
 		return
 	}
 	known := make(map[string]dependencyOutlook)
 	var outlook func(template string) dependencyOutlook
-	coming := func(template string) bool {
+	// of one dependency that is not up: the best its wanted sessions allow
+	prospect := func(template string, agent *config.Agent) dependencyOutlook {
+		if slices.ContainsFunc(t.up[template], func(name string) bool { return !running(name) }) {
+			return dependenciesComing
+		}
+		t.awaited[template] = true
+		result := dependenciesDown
+		if len(t.wanted[template]) == 0 && !suspended(agent) {
+			result = dependenciesComing
+		}
 		for _, id := range t.wanted[template] {
 			switch t.bySession[id] {
 			case startTurnPassedOver:
 			case startTurnQueued:
-				if outlook(template) != dependenciesDown {
-					return true
-				}
+				result = min(result, max(outlook(template), dependenciesComing))
 			default:
-				return true
+				result = min(result, dependenciesComing)
 			}
 		}
-		return false
+		if result == dependenciesComing && t.misses.byTemplate[template] >= dependencyMissLimit {
+			result = dependenciesFailing
+		}
+		return result
 	}
 	outlook = func(template string) dependencyOutlook {
 		if result, ok := known[template]; ok {
@@ -109,14 +193,11 @@ func (t *startTurns) passOverBlocked(candidates []startCandidate, cfg *config.Ci
 		result := dependenciesUp
 		if cfgAgent := findAgentByTemplate(cfg, template); cfgAgent != nil {
 			for _, dep := range cfgAgent.DependsOn {
-				if findAgentByTemplate(cfg, dep) == nil || alive(dep) {
+				depAgent := findAgentByTemplate(cfg, dep)
+				if depAgent == nil || alive(dep) {
 					continue
 				}
-				if !coming(dep) {
-					result = dependenciesDown
-					break
-				}
-				result = dependenciesComing
+				result = max(result, prospect(dep, depAgent))
 			}
 		}
 		known[template] = result
@@ -128,7 +209,7 @@ func (t *startTurns) passOverBlocked(candidates []startCandidate, cfg *config.Ci
 			continue
 		}
 		result := outlook(c.logicalTemplate(cfg))
-		if result == dependenciesDown || result == dependenciesComing && queuedLongerThan(c.info, dependencyWaitLimit, clk) {
+		if result == dependenciesDown || result == dependenciesFailing && queuedLongerThan(c.info, dependencyWaitLimit, clk) {
 			blocked = append(blocked, c.info.ID)
 		}
 	}
