@@ -1334,14 +1334,22 @@ func runDoltStateCheck(t *testing.T, city, state string, stateErr error, args ..
 	}
 }
 
-// The deadline can end recover before its second question is asked. That is no
-// miss, and must not start the count of a server that did not answer.
+// Past the write limit recover asks a server that answers once more. Its own
+// deadline can end it before that question is answered. That is no miss: it
+// must not start the count of a server that did not answer, and the time since
+// when no write completed stays as it was.
 func TestRecoverManagedDoltDeadlineIsNoMiss(t *testing.T) {
 	f := newBusyRecoveryFixture(t)
 	f.recoverScript(t, recoveryScript{queryErrs: []error{nil}, healthErr: context.DeadlineExceeded}, "")
 	f.now = f.now.Add(managedDoltUnwrittenLimit + time.Nanosecond)
+	unwritten := filepath.Join(filepath.Dir(f.stamp), "unwritten-since")
+	before, err := os.ReadFile(unwritten)
+	if err != nil {
+		t.Fatal(err)
+	}
 	synctest.Test(t, func(t *testing.T) {
 		probes := 0
+		began := time.Now()
 		_, err := recoverManagedDoltProcessWithOps(f.city, "127.0.0.1", strconv.Itoa(f.port), "root", "", 8*time.Second, managedDoltRecoveryOps{
 			queryProbe: func(string, string, string) error {
 				if probes++; probes == 2 {
@@ -1361,12 +1369,19 @@ func TestRecoverManagedDoltDeadlineIsNoMiss(t *testing.T) {
 			failedCleanup:    func(_ string, _, _ int, cause error) error { return cause },
 			serverOwned:      f.owned,
 		})
+		elapsed := time.Since(began)
 		<-time.After(time.Minute) // Let the late diagnostic return inside the virtual clock.
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err=%v, want the deadline", err)
 		}
+		if probes != 2 || elapsed != 8*time.Second {
+			t.Errorf("%d probes in %v, want one more probe, cut off by the deadline at 8s", probes, elapsed)
+		}
 	})
 	f.checkNoStreak(t)
+	if after, err := os.ReadFile(unwritten); err != nil || string(after) != string(before) {
+		t.Errorf("unwritten-since = %q (read error %v), want it untouched: %q", after, err, before)
+	}
 }
 
 // A dolt client that cannot start in time says that the host is slow, not that
