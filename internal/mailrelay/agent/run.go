@@ -112,15 +112,16 @@ type receiver struct {
 	peers   map[string]ed25519.PublicKey
 	ring    *keyRing
 	in      *inbound
+	tells   *teller
 	status  *board
 	log     eventLog
 }
 
 // Run publishes the city's newest key statement and then keeps one read
 // open at the relay, filing each mail through the city's own API before it
-// moves the place, and telling the recipient through gc. With a door it also
-// takes gc's mail sends to peers, from before the statement is published. It
-// returns nil when ctx ends.
+// moves the place, and beside that telling the recipients through gc. With a
+// door it also takes gc's mail sends to peers, from before the statement is
+// published. It returns nil when ctx ends.
 func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	if err := s.checkRun(); err != nil {
 		return err
@@ -170,6 +171,10 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 		s: s, d: d, relay: rc, city: city, peers: peers, ring: ring, in: in,
 		status: newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
 	}
+	r.tells = newTeller(s, d, city, r.status, r.log)
+	if err := r.tells.load(); err != nil {
+		return err
+	}
 	pending, err := r.pendingMail()
 	if err != nil {
 		return err
@@ -198,14 +203,18 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 		defer close(done)
 		r.retryAside(retryCtx, pending)
 	}()
-	defer func() {
+	r.tells.resume(retryCtx)
+	finish := sync.OnceFunc(func() {
 		stopRetry()
 		<-done
-	}()
+		r.tells.wait()
+	})
+	defer finish()
 	if err := r.publish(ctx); err != nil {
 		return err
 	}
 	r.loop(ctx)
+	finish()
 	r.log.printf("stop place=%d", r.in.place)
 	return nil
 }
@@ -463,6 +472,9 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	key := filingKey(label.From, label.ID)
 	if r.in.hasSeen(key, now) {
 		r.log.printf("skip number=%d id=%q from=%s reason=seen", dl.Number, label.ID, label.From)
+		// Filed by this run, which then failed to save the seen list: the tell
+		// is saved and not begun.
+		r.tells.start(ctx, key)
 		return r.advance(dl.Number)
 	}
 	fileCtx := ctx
@@ -478,19 +490,22 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	res := r.city.file(fileCtx, key, label.From, m)
 	switch res.kind {
 	case filingFiled:
+		if res.id == "" {
+			res = r.nameFiling(ctx, key, label.From, m, res)
+			if res.id == "" && ctx.Err() != nil {
+				// Stopped while asking: the mail stays at the relay, and the
+				// next run asks again under the same filing key.
+				return false, nil
+			}
+		}
+		if err := r.oweTell(key, dl.Number, label, m, res); err != nil {
+			return false, err
+		}
 		if err := r.in.remember(key, now); err != nil {
 			return false, err
 		}
-		if res.id == "" {
-			res = r.nameFiling(ctx, key, label.From, m, res)
-		}
 		r.log.printf("filed number=%d id=%q from=%s mail=%s", dl.Number, label.ID, label.From, res.id)
-		r.tell(ctx, dl.Number, label, m, res)
-		if ctx.Err() != nil {
-			// Stopped while telling: the place stays, and the copy the relay
-			// hands over next time is passed as seen.
-			return false, nil
-		}
+		r.tells.start(ctx, key)
 		return r.advance(dl.Number)
 	case filingMismatch:
 		r.log.printf("fault kind=mismatch number=%d id=%q from=%s %s", dl.Number, label.ID, label.From, res.detail)
@@ -537,36 +552,18 @@ func (r *receiver) drop(dl relay.Delivery, label envelope.Label, reason, detail 
 	return r.advance(dl.Number)
 }
 
-func (r *receiver) tell(ctx context.Context, number int64, label envelope.Label, m envelope.Mail, res filingResult) {
+// oweTell saves the tell a filed mail owes its recipient. It comes before the
+// mail is remembered as filed, since a mail handed over again after that is
+// passed over: a crash then costs no wake.
+func (r *receiver) oweTell(key string, number int64, label envelope.Label, m envelope.Mail, res filingResult) error {
 	if !m.Notify {
-		return
+		return nil
 	}
 	recipient := res.to
 	if recipient == "" {
 		recipient = m.To
 	}
-	outcome, reason, err := tell(ctx, r.d.GC, notice{recipient: recipient, peer: label.From, mailID: res.id})
-	if err != nil {
-		r.log.printf("tell-failed number=%d id=%q from=%s mail=%s %s", number, label.ID, label.From, res.id, err.Error())
-		detail := "gc could not tell the recipient"
-		if errors.Is(err, errNoMailID) {
-			detail = errNoMailID.Error() + "; the recipient was not told"
-		}
-		r.status.fault(Fault{At: r.d.Now(), Kind: "tell", Number: number, From: label.From, ID: label.ID, Detail: detail})
-		return
-	}
-	switch outcome {
-	case toldDeclined:
-		r.log.printf("declined number=%d mail=%s reason=%q", number, res.id, reason)
-	case toldAsked:
-		line := fmt.Sprintf("told number=%d mail=%s via=wake-policy", number, res.id)
-		if reason != "" {
-			line += fmt.Sprintf(" reason=%q", reason)
-		}
-		r.log.printf("%s", line)
-	default:
-		r.log.printf("told number=%d mail=%s via=%s", number, res.id, outcome)
-	}
+	return r.tells.owe(key, owedTell{Number: number, ID: label.ID, Peer: label.From, Mail: res.id, Recipient: recipient})
 }
 
 // nameFiling asks the city once more, under the same filing key, for the id

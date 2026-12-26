@@ -662,14 +662,10 @@ func (p *Provider) waitForIdleBeforeNudge(name string) error {
 	// Best-effort wait — if it fails (session gone, timeout), proceed
 	// with the nudge anyway. The message may arrive during active work,
 	// but Claude's cooperative queue will handle it at the next turn.
-	if err := p.tm.WaitForIdle(context.Background(), name, idleTimeout); err != nil {
-		// Not idle within the window. A mid-session Codex/GPT model-switch
-		// modal ("approaching rate limits — switch model?") blocks input and
-		// would otherwise hang the session; dismiss it (keep current model,
-		// no downgrade) so the nudge can land. No-op if the modal is absent,
-		// so this never disturbs a genuinely busy pane.
-		p.tm.DismissModelSwitchModalIfPresent(name)
-	}
+	// Codex's model-switch dialog can end the wait either way (its
+	// highlighted row starts like Codex's prompt); the delivery's own looks
+	// answer it, under the nudge lock.
+	_ = p.tm.WaitForIdle(context.Background(), name, idleTimeout)
 	return nil
 }
 

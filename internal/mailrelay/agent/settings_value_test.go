@@ -39,7 +39,7 @@ func TestRefusedSettingIsNamedWithoutItsValue(t *testing.T) {
 			}
 		})
 	}
-	for _, name := range []string{SettingWait, SettingRequestLimit} {
+	for _, name := range []string{SettingWait, SettingRequestLimit, SettingTellLimit} {
 		_, err := ResolveSettings(func(string) string { return "" }, map[string]string{name: secret})
 		if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), name) {
 			t.Fatalf("setting %s to a non-duration: %v", name, err)
