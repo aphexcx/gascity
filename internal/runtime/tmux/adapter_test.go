@@ -432,6 +432,8 @@ func TestProvider_RelaunchWithholdsControllerTokenFromRespawnedPane(t *testing.T
 	if strings.Contains(string(got), token) {
 		t.Fatalf("respawned pane received the controller token: %s", got)
 	}
+
+	t.Run("git ssh command", checkRepositorySSHCommandRulesOverTheServersEnv)
 }
 
 // The warm-box upgrade path. A box provisioned by a gc whose create path built

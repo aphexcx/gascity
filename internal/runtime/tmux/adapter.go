@@ -1183,8 +1183,8 @@ func (o *tmuxStartOps) createSession(name, workDir, command string, env map[stri
 // explicitly long-lived — one provisioned by an older gc, whose create path only
 // built the one-shot `env -u` prefix, would otherwise hand the respawned agent
 // the controller's real value for the rest of the box's life. Re-marking a key
-// already marked is a no-op, and only controller-scope keys are marked, so a
-// relaunch that withholds no credential costs no extra tmux call at all.
+// already marked is a no-op, and only the keys durableWithholdKeys names are
+// marked, so a relaunch that withholds none of them costs no extra tmux call.
 func (o *tmuxStartOps) respawnAgent(name, workDir, command string, env map[string]string) error {
 	if err := o.tm.markSessionEnvRemoved(name, durableWithholdKeys(env)); err != nil {
 		return err
@@ -1434,10 +1434,7 @@ func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[
 	if workDir := strings.TrimSpace(env["GC_DIR"]); workDir != "" {
 		c.Dir = workDir
 	}
-	c.Env = os.Environ()
-	for k, v := range env {
-		c.Env = append(c.Env, k+"="+v)
-	}
+	c.Env = runtime.SetupCommandEnviron(env)
 	// Expose the tmux socket name so session_setup scripts can use
 	// "tmux -L $GC_TMUX_SOCKET" to reach the correct server.
 	if o.tm.cfg.SocketName != "" {

@@ -8129,7 +8129,7 @@ func TestPrepareStartCandidate_PreservesRuntimeConfigAndProviderEnv(t *testing.T
 		stored.Metadata["instance_token"],
 	))
 	expected.Env = mergeEnv(expected.Env, map[string]string{"GC_PROVIDER": "gemini"})
-	expected.Env = git.ApplySSHKeepaliveEnv(expected.Env)
+	expected.Env = git.ApplySSHKeepaliveEnv(expected.Env, expected.WorkDir)
 	expected = runtime.SyncWorkDirEnv(expected)
 
 	if !reflect.DeepEqual(prepared.cfg, expected) {
@@ -8137,6 +8137,47 @@ func TestPrepareStartCandidate_PreservesRuntimeConfigAndProviderEnv(t *testing.T
 	}
 	if got := prepared.cfg.Env["GC_HOME"]; got != "/tmp/gc-home" {
 		t.Fatalf("GC_HOME = %q, want %q", got, "/tmp/gc-home")
+	}
+}
+
+// git lets GIT_SSH_COMMAND win over a repository's own core.sshCommand. A
+// lane's folder is still empty when its first start is prepared (pre_start
+// makes the worktree), so there the rig's repository has to answer.
+func TestPrepareStartCandidateLeavesRepositorySSHWrapperInForce(t *testing.T) {
+	t.Setenv("GIT_SSH_COMMAND", "")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	repo := t.TempDir()
+	runGitInTest(t, repo, "init")
+	runGitInTest(t, repo, "config", "core.sshCommand", "/opt/deploy-key-wrapper")
+
+	for name, tp := range map[string]TemplateParams{
+		"work folder is the repository": {WorkDir: repo},
+		"new lane of a rig":             {WorkDir: t.TempDir(), Env: map[string]string{"GC_RIG_ROOT": repo}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			bead, err := store.Create(beads.Bead{
+				Title:    "worker",
+				Type:     sessionBeadType,
+				Metadata: map[string]string{"session_name": "s-gc-test", "template": "worker", "state": "creating"},
+			})
+			if err != nil {
+				t.Fatalf("store.Create: %v", err)
+			}
+			tp.Command = "claude"
+			tp.SessionName = "s-gc-test"
+			tp.TemplateName = "worker"
+
+			prepared, err := prepareStartCandidate(
+				startCandidate{info: sessiontest.SeedBead(t, bead), tp: tp}, &config.City{}, store, clock.Real{})
+			if err != nil {
+				t.Fatalf("prepareStartCandidate: %v", err)
+			}
+			if got, ok := prepared.cfg.Env["GIT_SSH_COMMAND"]; !ok || got != "" {
+				t.Fatalf("GIT_SSH_COMMAND = %q (set: %t), want it withheld so core.sshCommand stays in force", got, ok)
+			}
+		})
 	}
 }
 

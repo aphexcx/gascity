@@ -1,8 +1,10 @@
 package doctor
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +15,10 @@ import (
 	"github.com/gastownhall/gascity/internal/git"
 )
 
-var _ Check = (*RigSSHKeepaliveCheck)(nil)
+var (
+	_ Check = (*RigSSHKeepaliveCheck)(nil)
+	_ Check = (*SessionSSHCommandCheck)(nil)
+)
 
 // longPrePushPattern matches a pre-push hook that runs a test suite (or
 // similar heavy work). Those hooks idle the GitHub SSH transport long enough
@@ -100,8 +105,9 @@ func (c *RigSSHKeepaliveCheck) Run(_ *CheckContext) *CheckResult {
 		r.FixHint = "gc doctor --fix"
 		r.Message = fmt.Sprintf("rig %q has a long pre-push hook and no SSH keepalive; git push can SIGPIPE (exit 141) after the hook", c.rig.Name)
 	} else {
-		r.FixHint = fmt.Sprintf("add ServerAliveInterval to core.sshCommand (%q is a custom wrapper)", sshCmd)
-		r.Message = fmt.Sprintf("rig %q has a long pre-push hook; custom core.sshCommand %q has no SSH keepalive", c.rig.Name, sshCmd)
+		// Never the command itself: it can hold a secret.
+		r.FixHint = "add ServerAliveInterval to the rig's custom core.sshCommand"
+		r.Message = fmt.Sprintf("rig %q has a long pre-push hook; its custom core.sshCommand has no SSH keepalive", c.rig.Name)
 	}
 	r.Details = []string{"hook: " + hook}
 	return r
@@ -169,4 +175,81 @@ func isLongPrePushHook(path string) bool {
 		return true
 	}
 	return len(content) > longPrePushBytes
+}
+
+// SessionSSHCommandCheck names the repositories whose core.sshCommand is their
+// own (see [git.HasOwnSSHCommand]). gc leaves such a command to git and adds no
+// SSH keepalive for the sessions that work there. That is a setup, not a fault,
+// so the check stays OK; RigSSHKeepaliveCheck warns where a long pre-push hook
+// makes a missing keepalive a risk. The command can hold a secret, so the check
+// names the city or the rig and never shows any part of the command.
+type SessionSSHCommandCheck struct {
+	cityPath string
+	rigs     []config.Rig
+}
+
+// NewSessionSSHCommandCheck creates the check for the city folder and its rigs.
+func NewSessionSSHCommandCheck(cityPath string, rigs []config.Rig) *SessionSSHCommandCheck {
+	return &SessionSSHCommandCheck{cityPath: cityPath, rigs: rigs}
+}
+
+// Name returns the check identifier.
+func (c *SessionSSHCommandCheck) Name() string { return "session-ssh-command" }
+
+// WarmupEligible returns false: an own command is no reason to warn at gc start.
+func (c *SessionSSHCommandCheck) WarmupEligible() bool { return false }
+
+// CanFix returns false: the command belongs to the repository.
+func (c *SessionSSHCommandCheck) CanFix() bool { return false }
+
+// Fix is a no-op.
+func (c *SessionSSHCommandCheck) Fix(_ *CheckContext) error { return nil }
+
+// Run lists the repositories gc leaves to their own command and the folders it
+// could not read.
+func (c *SessionSSHCommandCheck) Run(_ *CheckContext) *CheckResult {
+	var own, unread []string
+	inspect := func(scope, path string) {
+		command, err := git.RepoSSHCommand(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist): // the path checks report a missing folder
+		case err != nil:
+			unread = append(unread, fmt.Sprintf("%s (%s)", scope, gitReadFailure(err)))
+		case git.HasOwnSSHCommand(command):
+			own = append(own, scope)
+		}
+	}
+	inspect("city", c.cityPath)
+	for _, rig := range c.rigs {
+		inspect(fmt.Sprintf("rig %q", rig.Name), rig.Path)
+	}
+
+	r := &CheckResult{Name: c.Name(), Severity: SeverityAdvisory, Status: StatusOK}
+	r.Message = "no custom core.sshCommand in the city or its rigs"
+	if len(own) > 0 {
+		r.Message = "own core.sshCommand, which gc adds no SSH keepalive to: " + strings.Join(own, ", ")
+	}
+	if len(unread) > 0 {
+		r.Status = StatusWarning
+		r.Message = "could not read core.sshCommand: " + strings.Join(append(unread, r.Message), "; ")
+	}
+	return r
+}
+
+// gitReadFailure names the kind of a failed read of a repository's setting. The
+// error itself quotes git and the folder, so it is not shown.
+func gitReadFailure(err error) string {
+	var exitErr *exec.ExitError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "git did not answer in time"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission denied"
+	case errors.Is(err, exec.ErrNotFound):
+		return "git not found"
+	case errors.As(err, &exitErr):
+		return fmt.Sprintf("git exited with status %d", exitErr.ExitCode())
+	default:
+		return "git could not be run"
+	}
 }

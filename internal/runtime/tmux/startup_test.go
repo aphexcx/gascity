@@ -2213,6 +2213,23 @@ func TestDoStartSession_PreStartRunsBeforeCreate(t *testing.T) {
 	}
 }
 
+// git runs an empty GIT_SSH_COMMAND as it stands, so a withheld one has to be
+// absent from pre_start, where a new lane's first fetch runs.
+func checkPreStartFindsWithheldGitSSHCommandAbsent(t *testing.T) {
+	t.Setenv("GIT_SSH_COMMAND", "ssh -i /made-up/old-key")
+	dir := t.TempDir()
+	cfg := runtime.Config{
+		Env:      map[string]string{"GC_DIR": dir, "GC_RIG": "", "GIT_SSH_COMMAND": ""},
+		PreStart: []string{`printf %s "${GIT_SSH_COMMAND-absent}/${GC_RIG-absent}" > report`},
+	}
+	if err := runPreStart(t.Context(), &tmuxStartOps{tm: &Tmux{}}, "s", cfg, 10*time.Second); err != nil {
+		t.Fatalf("runPreStart: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "report")); err != nil || string(got) != "absent/" {
+		t.Errorf("pre_start found GIT_SSH_COMMAND/GC_RIG = %q (%v), want the first absent and the second empty", got, err)
+	}
+}
+
 func checkPreStartPending(t *testing.T) {
 	for _, code := range []int{1, 74, 75, 76} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
@@ -2261,6 +2278,7 @@ func checkPreStartDeadlineIsNeverPending(t *testing.T) {
 func TestDoStartSession_PreStartFailureIsFatal(t *testing.T) {
 	t.Run("pending", checkPreStartPending)
 	t.Run("deadline", checkPreStartDeadlineIsNeverPending)
+	t.Run("git ssh command", checkPreStartFindsWithheldGitSSHCommandAbsent)
 
 	ops := &fakeStartOps{
 		runSetupCommandErr: errors.New("context canceled"),

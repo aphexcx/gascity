@@ -91,6 +91,23 @@ func TestRunSetupCommandAppendsEnvOverlay(t *testing.T) {
 	}
 }
 
+// An empty value in a session env withholds the variable. Setup scripts read
+// such a key as KEY= under `set -u`, but git would run an empty
+// GIT_SSH_COMMAND as it stands, so that one has to be absent.
+func TestRunSetupCommandTakesWithheldGitSSHCommandAway(t *testing.T) {
+	t.Setenv("GIT_SSH_COMMAND", "ssh -i /made-up/old-key")
+	if err := RunSetupCommand(context.Background(), `[ "${GIT_SSH_COMMAND-absent}" = absent ] && [ "${GC_RIG-absent}" = "" ]`, map[string]string{
+		"GIT_SSH_COMMAND": "", "GC_RIG": "",
+	}, 5*time.Second); err != nil {
+		t.Fatalf("the command did not find GIT_SSH_COMMAND absent and GC_RIG empty: %v", err)
+	}
+	if err := RunSetupCommand(context.Background(), `[ "$GIT_SSH_COMMAND" = "ssh -i /made-up/key" ]`, map[string]string{
+		"GIT_SSH_COMMAND": "ssh -i /made-up/key",
+	}, 5*time.Second); err != nil {
+		t.Fatalf("a set GIT_SSH_COMMAND did not reach the command: %v", err)
+	}
+}
+
 // TestRunSetupCommandIncludesStreamDetailsOnFailure pins that a bounded tail
 // of both streams is folded into the failure so operators see why a setup
 // command failed without hunting for logs.
