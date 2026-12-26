@@ -878,7 +878,8 @@ func retireRemovedConfiguredNamedSessionBead(
 	if !stopRuntimeBeforeSessionBeadMutation(store, sp, nil, b, "removed named session", stderr) {
 		return false
 	}
-	batch := session.RetireNamedSessionPatch(now, "removed-configured-named-session", namedSessionIdentity(b))
+	const reason = "removed-configured-named-session"
+	batch := session.RetireNamedSessionPatch(now, reason, namedSessionIdentity(b))
 	if setMetaBatch(sessionFrontDoor(store), b.ID, batch, stderr) != nil {
 		return false
 	}
@@ -890,7 +891,7 @@ func retireRemovedConfiguredNamedSessionBead(
 		fmt.Fprintf(stderr, "session beads: archiving removed named session %s: %v\n", b.ID, err) //nolint:errcheck
 		return false
 	}
-	unclaimWorkAssignedToRetiredSessionBead(cityPath, cfg, store, rigStores, b, retiredSessionFallbackRoute(b), stderr)
+	unclaimWorkAssignedToRetiredSessionBead(cityPath, cfg, store, rigStores, closedFor(b, reason), retiredSessionFallbackRoute(b), stderr)
 	cancelStateAssignedToRetiredSessionBead(store, b.ID, now, stderr)
 	return true
 }
@@ -1201,7 +1202,7 @@ func unclaimWorkAssignedToRetiredSessionBead(
 	identifiers := sessionAssignmentIdentifiers(sessionBead)
 	seen := make(map[string]struct{})
 	sweepAssignedWorkLegs(cityPath, cfg, store, rigStores, identifiers, stderr, func(storeIndex int, ownerStore beads.Store) {
-		wa := workAssignmentForStore(beads.WorkStore{Store: ownerStore})
+		wa := workAssignmentForStore(beads.WorkStore{Store: ownerStore}).ofEndedSession(endedSessionOf(sessionBead))
 		for _, status := range []string{"open", "in_progress"} {
 			for _, assignee := range identifiers {
 				work, err := wa.OpenAssignedTo(assignee, status, beads.TierBoth, true)
@@ -1289,7 +1290,7 @@ func releaseUnexecutedClaimsOnDrainAck(
 			fmt.Fprintf(stderr, "session beads: held-claim release for draining session %s ran out of its %s budget; remaining legs are left to the dead-assignee sweep\n", sessionBead.ID, budget) //nolint:errcheck
 			return
 		}
-		wa := workAssignmentForStore(beads.WorkStore{Store: ownerStore})
+		wa := workAssignmentForStore(beads.WorkStore{Store: ownerStore}).ofEndedSession(endedSession{id: sessionBead.ID, reason: endedByDrainAck})
 		for _, assignee := range identifiers {
 			if time.Now().After(deadline) {
 				expired = true
@@ -1480,6 +1481,7 @@ func unclaimWorkAssignedToRetiredSessionInfo(
 	if err := clearSessionCurrentClaim(store, retiredSession.ID); err != nil {
 		fmt.Fprintf(stderr, "session beads: clearing current claim on retired session %s: %v\n", retiredSession.ID, err) //nolint:errcheck
 	}
+	ended := endedSession{id: retiredSession.ID, reason: session.CanonicalCloseReason(strandedRepairCloseReason)}
 	identifiers := sessionAssignmentIdentifiersInfo(retiredSession)
 	if idx := seatWorkIndexFor(cityPath, store); idx != nil {
 		// Inside a tick (the stranded repair): the tick's index names the rows,
@@ -1490,7 +1492,7 @@ func unclaimWorkAssignedToRetiredSessionInfo(
 			res.Failed++
 		}
 		for _, item := range work {
-			if err := workAssignmentForStore(beads.WorkStore{Store: item.store}).ReleaseWorkBead(item.bead, fallbackRoute); err != nil {
+			if err := workAssignmentForStore(beads.WorkStore{Store: item.store}).ofEndedSession(ended).ReleaseWorkBead(item.bead, fallbackRoute); err != nil {
 				fmt.Fprintf(stderr, "session beads: unclaiming work %s assigned to retired session %s: %v\n", item.bead.ID, retiredSession.ID, err) //nolint:errcheck
 				res.Failed++
 				continue
@@ -1501,7 +1503,7 @@ func unclaimWorkAssignedToRetiredSessionInfo(
 	}
 	seen := make(map[string]struct{})
 	complete := sweepAssignedWorkLegs(cityPath, cfg, store, rigStores, identifiers, stderr, func(storeIndex int, ownerStore beads.Store) {
-		wa := workAssignmentForStore(beads.WorkStore{Store: ownerStore})
+		wa := workAssignmentForStore(beads.WorkStore{Store: ownerStore}).ofEndedSession(ended)
 		for _, status := range []string{"open", "in_progress"} {
 			for _, assignee := range identifiers {
 				work, err := wa.OpenAssignedTo(assignee, status, beads.TierBoth, true)
@@ -3876,7 +3878,7 @@ func closeBeadPreservingAssignees(store beads.Store, legs workLegs, id, reason s
 	// slack (#1939).
 	cancelStateAssignedToRetiredSessionBead(store, id, now, stderr)
 	if snapshotErr == nil {
-		releaseWorkFromClosedSessionBeadExcept(store, legs, snapshot, preserveSet, stderr)
+		releaseWorkFromClosedSessionBeadExcept(store, legs, closedFor(snapshot, reason), preserveSet, stderr)
 	}
 	return true
 }
@@ -3962,7 +3964,7 @@ func releaseWorkFromClosedSessionBeadExcept(store beads.Store, legs workLegs, se
 	// gc.routed_to from it so the work re-enters pool demand.
 	fallbackRoute := retiredSessionFallbackRoute(sessionBead)
 	for _, item := range work {
-		if err := workAssignmentForStore(beads.WorkStore{Store: item.store}).ReleaseWorkBead(item.bead, fallbackRoute); err != nil {
+		if err := workAssignmentForStore(beads.WorkStore{Store: item.store}).ofEndedSession(endedSessionOf(sessionBead)).ReleaseWorkBead(item.bead, fallbackRoute); err != nil {
 			fmt.Fprintf(stderr, "session beads: releasing work %s from closing session %s: %v\n", item.bead.ID, sessionBead.ID, err) //nolint:errcheck
 		}
 	}
