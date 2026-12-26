@@ -104,7 +104,8 @@ func (p *codexPane) submitKey(args []string) string {
 		if !p.condition(args[i+4]) {
 			return ""
 		}
-		args = strings.Fields(args[i+5])
+		key, _, _ := strings.Cut(args[i+5], " ; ") // the key that submits carries its mark
+		args = strings.Fields(key)
 	}
 	if key := args[len(args)-1]; slices.Contains(args, "send-keys") && (key == "Escape" || key == "Enter") {
 		return key

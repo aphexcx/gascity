@@ -120,8 +120,12 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		case strings.HasPrefix(command, "capture-pane"):
 			return p.render(), nil
 		case strings.HasPrefix(command, "send-keys"):
-			if strings.HasSuffix(command, " Enter") {
+			if sentKey(command, "Enter") {
 				p.enter()
+			}
+			if _, mark, ok := strings.Cut(command, " ; "); ok {
+				fields := strings.Fields(mark)
+				p.options[fields[len(fields)-2]] = fields[len(fields)-1]
 			}
 		case strings.HasPrefix(command, "set-option"):
 			for _, statement := range strings.Split(command, " ; ") {
