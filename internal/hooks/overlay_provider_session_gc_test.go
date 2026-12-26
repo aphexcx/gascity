@@ -42,6 +42,8 @@ type sessionGCProvider struct {
 	resolvesEnv bool
 	// calls are the arguments of each gc call a run makes, in order.
 	calls []string
+	// noGC is in the output of a run that finds no gc anywhere.
+	noGC string
 }
 
 const (
@@ -82,6 +84,7 @@ var sessionGCProviders = []sessionGCProvider{
 			"hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject",
 			"prime --hook",
 		},
+		noGC: "gc: ",
 	},
 	{
 		name:        "gemini",
@@ -99,6 +102,7 @@ var sessionGCProviders = []sessionGCProvider{
 			"prime --hook --hook-format gemini",
 			"prime --hook --hook-format gemini",
 		},
+		noGC: "gc: ",
 	},
 	{
 		name:         "omp",
@@ -112,6 +116,7 @@ var sessionGCProviders = []sessionGCProvider{
 			"nudge drain --inject",
 			"mail check --inject",
 		},
+		noGC: "failed: ENOENT",
 	},
 	{
 		name:         "pi",
@@ -127,6 +132,7 @@ var sessionGCProviders = []sessionGCProvider{
 			"nudge drain --inject",
 			"mail check --inject",
 		},
+		noGC: "failed: ENOENT",
 	},
 	{
 		name:         "kimi",
@@ -142,6 +148,7 @@ var sessionGCProviders = []sessionGCProvider{
 			`subprocess.run([env.get("GC_BIN") or "gc", "prime", "--hook"], cwd=cwd, env=env)`,
 		},
 		calls: []string{"prime --hook"},
+		noGC:  "No such file or directory: 'gc'",
 	},
 	{
 		name:         "opencode",
@@ -155,6 +162,7 @@ var sessionGCProviders = []sessionGCProvider{
 			"mail check --inject",
 			"handoff --auto context cycle",
 		},
+		noGC: "failed: ENOENT",
 	},
 	{
 		name:         "mimocode",
@@ -168,6 +176,7 @@ var sessionGCProviders = []sessionGCProvider{
 			"mail check --inject",
 			"handoff --auto context cycle",
 		},
+		noGC: "failed: ENOENT",
 	},
 }
 
@@ -311,7 +320,7 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 		name   string
 		gcBin  string
 		onPath bool
-		want   string
+		want   string // the place of the gc that answers; "" when there is none
 	}{
 		{name: "GC_BIN is set", gcBin: gcBinRuns, onPath: true, want: "session"},
 		{name: "GC_BIN is gone", gcBin: gcBinGone, onPath: true, want: "path"},
@@ -320,6 +329,8 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 		{name: "GC_BIN is empty", gcBin: gcBinEmpty, onPath: true, want: "path"},
 		{name: "GC_BIN is not set", gcBin: gcBinUnset, onPath: true, want: "path"},
 		{name: "PATH is empty", gcBin: gcBinUnset, want: "home"},
+		{name: "no gc and GC_BIN is not set", gcBin: gcBinUnset, onPath: true},
+		{name: "no gc and GC_BIN is gone", gcBin: gcBinGone, onPath: true},
 	}
 	for _, provider := range sessionGCProviders {
 		runners := provider.interpreters
@@ -334,7 +345,8 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 				if !tc.onPath && provider.added == "" {
 					continue // the file adds no folder, so an empty PATH holds no gc
 				}
-				if tc.gcBin == gcBinLeaves && runner != "node" && runner != "bun" {
+				loadedOnce := runner == "node" || runner == "bun"
+				if tc.gcBin == gcBinLeaves && !loadedOnce {
 					continue // the file is read anew for every event
 				}
 				t.Run(provider.name+"/"+runner+"/"+tc.name, func(t *testing.T) {
@@ -362,6 +374,13 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 					writeGCStandIn(t, filepath.Join(home, "go", "bin"), record, "home")
 					writeGCStandIn(t, filepath.Join(home, ".local", "bin"), record, "home")
 					writeGCStandIn(t, workDir, record, "current folder")
+					if tc.want == "" {
+						for _, dir := range []string{filepath.Dir(pathGC), filepath.Join(home, "go"), filepath.Join(home, ".local")} {
+							if err := os.RemoveAll(dir); err != nil {
+								t.Fatalf("removing the stand-ins: %v", err)
+							}
+						}
+					}
 
 					env := map[string]string{"HOME": home, "PATH": "", "GC_BIN": sessionGC}
 					leaves, wantGCBin := "", ""
@@ -403,6 +422,18 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 						if strings.HasSuffix(provider.file, ".ts") && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == noTypeScriptExit {
 							t.Skipf("this %s reads no TypeScript; the text test holds the form", interpreter)
 						}
+						if tc.want == "" {
+							// A script inside a running session reports the failure and
+							// goes on. Every other hook ends with an exit code of its own.
+							var exit *exec.ExitError
+							if errors.As(err, &exit) == loadedOnce {
+								t.Errorf("%q ended with %v", argv, err)
+							}
+							if !strings.Contains(string(out), provider.noGC) {
+								t.Errorf("%q printed %q, want %q in it", argv, out, provider.noGC)
+							}
+							continue
+						}
 						if err != nil {
 							t.Errorf("%q: %v", argv, err)
 						}
@@ -411,15 +442,20 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 						}
 					}
 
-					var want []string
-					for _, call := range provider.calls {
-						want = append(want, strings.Join([]string{tc.want, wantPath, wantGCBin, call}, "|"))
+					var got, want []string
+					if tc.want != "" {
+						for _, call := range provider.calls {
+							want = append(want, strings.Join([]string{tc.want, wantPath, wantGCBin, call}, "|"))
+						}
 					}
 					recorded, err := os.ReadFile(record)
 					if err != nil && !errors.Is(err, os.ErrNotExist) {
 						t.Fatalf("reading the recorded calls: %v", err)
 					}
-					if got := strings.Split(strings.TrimSpace(string(recorded)), "\n"); !slices.Equal(got, want) {
+					if lines := strings.TrimSpace(string(recorded)); lines != "" {
+						got = strings.Split(lines, "\n")
+					}
+					if !slices.Equal(got, want) {
 						t.Errorf("gc calls (who answered|PATH|GC_BIN|arguments)\n got:  %s\n want: %s", strings.Join(got, "\n       "), strings.Join(want, "\n       "))
 					}
 				})
