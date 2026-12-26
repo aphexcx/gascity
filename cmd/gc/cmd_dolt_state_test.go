@@ -329,8 +329,10 @@ func TestDoltStateLifecycleCommandsEndBusyStreak(t *testing.T) {
 			if err := os.MkdirAll(layout.PackStateDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(managedDoltBusyPath(layout), []byte("2023-11-14T22:13:20Z\n"), 0o600); err != nil {
-				t.Fatal(err)
+			for _, path := range []string{managedDoltBusyPath(layout), managedDoltUnwrittenPath(layout)} {
+				if err := os.WriteFile(path, []byte("2023-11-14T22:13:20Z\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			oldStart, oldPreflight := managedDoltStartSQLServerFn, managedDoltPreflightCleanupFn
 			t.Cleanup(func() { managedDoltStartSQLServerFn, managedDoltPreflightCleanupFn = oldStart, oldPreflight })
@@ -348,6 +350,9 @@ func TestDoltStateLifecycleCommandsEndBusyStreak(t *testing.T) {
 			}
 			if _, err := os.Stat(managedDoltBusyPath(layout)); !os.IsNotExist(err) {
 				t.Fatalf("%s left the old busy streak on disk (stat error %v)", tc.verb, err)
+			}
+			if _, err := os.Stat(managedDoltUnwrittenPath(layout)); tc.verb == "start-managed" && !os.IsNotExist(err) {
+				t.Fatalf("%s left the old unwritten streak on disk (stat error %v)", tc.verb, err)
 			}
 		})
 	}
@@ -2759,10 +2764,6 @@ func TestDoltStateRecoverManagedCmdReportsReadOnlyAndRestarts(t *testing.T) {
 
 	binDir := t.TempDir()
 	invocationFile := filepath.Join(t.TempDir(), "dolt-invocation.txt")
-	readOnlyOnce := filepath.Join(t.TempDir(), "read-only-once")
-	if err := os.WriteFile(readOnlyOnce, []byte("1\n"), 0o644); err != nil {
-		t.Fatalf("WriteFile(read-only-once): %v", err)
-	}
 	writeFakeDoltSQLBinary(t, binDir, invocationFile, `#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$INVOCATION_FILE"
@@ -2804,14 +2805,6 @@ INNERPY
     printf 'Database\ngascity\n'
     exit 0
     ;;
-  *"CREATE TABLE IF NOT EXISTS"*"__gc_read_only_probe"*)
-    if [ -f "$READ_ONLY_ONCE" ]; then
-      rm -f "$READ_ONLY_ONCE"
-      echo "read only" >&2
-      exit 1
-    fi
-    exit 0
-    ;;
   *)
     echo "unexpected command: $*" >&2
     exit 2
@@ -2819,7 +2812,18 @@ INNERPY
 esac
 `)
 	t.Setenv("INVOCATION_FILE", invocationFile)
-	t.Setenv("READ_ONLY_ONCE", readOnlyOnce)
+	oldQuery, oldReadOnly, oldConnCount := managedDoltQueryProbeDirectFn, managedDoltReadOnlyStateDirectFn, managedDoltConnectionCountDirectFn
+	t.Cleanup(func() {
+		managedDoltQueryProbeDirectFn, managedDoltReadOnlyStateDirectFn, managedDoltConnectionCountDirectFn = oldQuery, oldReadOnly, oldConnCount
+	})
+	managedDoltQueryProbeDirectFn = func(string, string, string) error { return nil }
+	readOnly := "true" // until the restart
+	managedDoltReadOnlyStateDirectFn = func(string, string, string) (string, error) {
+		state := readOnly
+		readOnly = "false"
+		return state, nil
+	}
+	managedDoltConnectionCountDirectFn = func(string, string, string) (string, error) { return "1", nil }
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Cleanup(func() {
 		if state, err := readDoltRuntimeStateFile(layout.StateFile); err == nil && state.PID > 0 {

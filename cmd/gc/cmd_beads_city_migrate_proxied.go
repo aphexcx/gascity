@@ -513,7 +513,7 @@ func retireManagedDoltResidue(cityPath string, scope migrateProxiedScope) error 
 	for _, path := range []string{
 		managedDoltStatePath(cityPath),
 		layout.StateFile, layout.PIDFile, layout.LockFile, layout.ConfigFile, layout.LogFile,
-		managedDoltLastRecoverPath(layout), managedDoltBusyPath(layout),
+		managedDoltLastRecoverPath(layout), managedDoltBusyPath(layout), managedDoltUnwrittenPath(layout),
 	} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("retire managed dolt runtime state %s: %w", path, err)

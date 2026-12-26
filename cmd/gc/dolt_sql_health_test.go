@@ -224,7 +224,7 @@ esac
 	t.Setenv("INVOCATION_FILE", invocationFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true, true)
+	report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true)
 	if err != nil {
 		t.Fatalf("managedDoltHealthCheck() error = %v", err)
 	}
@@ -375,7 +375,7 @@ func TestManagedDoltHealthCheckWithPasswordUsesDirectHelpers(t *testing.T) {
 		return "7", nil
 	}
 
-	report, err := managedDoltHealthCheck("0.0.0.0", "3311", "root", true, true)
+	report, err := managedDoltHealthCheck("0.0.0.0", "3311", "root", true)
 	if err != nil {
 		t.Fatalf("managedDoltHealthCheck() error = %v", err)
 	}
@@ -413,7 +413,7 @@ func TestManagedDoltHealthCheckWithPasswordPropagatesReadOnlyProbeErrors(t *test
 		return "", nil
 	}
 
-	report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true, true)
+	report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true)
 	if err == nil {
 		t.Fatal("managedDoltHealthCheck() error = nil, want read-only probe failure")
 	}
@@ -426,7 +426,7 @@ func TestManagedDoltHealthCheckWithPasswordPropagatesReadOnlyProbeErrors(t *test
 
 	queryErr := errors.New("query probe failed")
 	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return queryErr }
-	if report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true, true); !errors.Is(err, queryErr) || report.QueryReady {
+	if report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true); !errors.Is(err, queryErr) || report.QueryReady {
 		t.Fatalf("managedDoltHealthCheck() = %+v, %v, want the failed query and no answered one", report, err)
 	}
 }

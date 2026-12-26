@@ -267,12 +267,32 @@ func managedDoltConnectionCount(host, port, user string) (string, error) {
 	return "", fmt.Errorf("parse connection count from %q", strings.TrimSpace(out))
 }
 
-// managedDoltHealthCheck asks the server a query and, with checkReadOnly,
-// whether it takes writes. An error beside a query-ready report is the write
-// check's, any other the query's. The connection count is optional: a caller
-// with a deadline does not ask for it, and one that fails is left blank.
-func managedDoltHealthCheck(host, port, user string, checkReadOnly, countConnections bool) (managedDoltSQLHealthReport, error) {
-	if err := managedDoltQueryProbe(host, port, user); err != nil {
+// managedDoltSQLProbes are the questions a health check asks a server.
+type managedDoltSQLProbes struct {
+	query           func(host, port, user string) error
+	readOnlyState   func(host, port, user string) (string, error)
+	connectionCount func(host, port, user string) (string, error)
+}
+
+// managedDoltOwnProbes asks over a connection of gc's own. Without a password
+// the others start a dolt client for each question, and on a loaded host that
+// start alone can use up the time meant for the server's answer.
+func managedDoltOwnProbes() managedDoltSQLProbes {
+	return managedDoltSQLProbes{managedDoltQueryProbeDirectFn, managedDoltReadOnlyStateDirectFn, managedDoltConnectionCountDirectFn}
+}
+
+// managedDoltHealthCheck is the health check that the commands report. It
+// counts the connections as well.
+func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (managedDoltSQLHealthReport, error) {
+	return managedDoltSQLProbes{managedDoltQueryProbe, managedDoltReadOnlyState, managedDoltConnectionCount}.healthCheck(host, port, user, checkReadOnly, true)
+}
+
+// healthCheck asks the server a query and, with checkReadOnly, whether it takes
+// writes. An error beside a query-ready report is the write check's, any other
+// the query's. The connection count is optional: a caller with a deadline does
+// not ask for it, and one that fails is left blank.
+func (p managedDoltSQLProbes) healthCheck(host, port, user string, checkReadOnly, countConnections bool) (managedDoltSQLHealthReport, error) {
+	if err := p.query(host, port, user); err != nil {
 		return managedDoltSQLHealthReport{}, err
 	}
 	report := managedDoltSQLHealthReport{
@@ -280,7 +300,7 @@ func managedDoltHealthCheck(host, port, user string, checkReadOnly, countConnect
 		ReadOnly:   "false",
 	}
 	if checkReadOnly {
-		state, err := managedDoltReadOnlyState(host, port, user)
+		state, err := p.readOnlyState(host, port, user)
 		if err != nil {
 			if !errors.Is(err, errManagedDoltNoUserDatabase) {
 				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "unknown"}, err
@@ -289,7 +309,7 @@ func managedDoltHealthCheck(host, port, user string, checkReadOnly, countConnect
 		report.ReadOnly = state
 	}
 	if countConnections {
-		if count, err := managedDoltConnectionCount(host, port, user); err == nil {
+		if count, err := p.connectionCount(host, port, user); err == nil {
 			report.ConnectionCount = count
 		}
 	}
@@ -333,7 +353,7 @@ func managedDoltQueryProbeDirect(host, port, user string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), managedDoltSQLCommandTimeout)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		return err
@@ -351,7 +371,7 @@ func managedDoltReadOnlyStateDirect(host, port, user string) (string, error) {
 		return "unknown", err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), managedDoltSQLCommandTimeout)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		return "unknown", err
@@ -415,7 +435,7 @@ func managedDoltConnectionCountDirect(host, port, user string) (string, error) {
 		return "", err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), managedDoltSQLCommandTimeout)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		return "", err
