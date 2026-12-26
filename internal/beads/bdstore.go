@@ -3030,12 +3030,14 @@ func isIDOnlyExactListQuery(query ListQuery) bool {
 		!query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() || query.SeekAfter != nil {
 		return false
 	}
-	for _, id := range query.IDs {
-		if id == "" || strings.HasPrefix(id, "-") || !isBareBdQueryValue(id) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(query.IDs, func(id string) bool { return !IsBatchReadID(id) })
+}
+
+// IsBatchReadID reports whether id has the form of a bead id, so that a query for
+// a list of ids can name it. One id of another form in the list makes a bd-backed
+// store read everything it holds and pick the rows afterwards.
+func IsBatchReadID(id string) bool {
+	return id != "" && !strings.HasPrefix(id, "-") && isBareBdQueryValue(id)
 }
 
 func uniqueBdQueryIDs(ids []string) []string {

@@ -738,10 +738,7 @@ func releaseOrphanedPoolAssignment(store beads.Store, wb beads.Bead, clearDetach
 	update := beads.UpdateOpts{
 		Assignee: stringPtr(""),
 		Status:   stringPtr("open"),
-		Metadata: clearedSessionAffinityMetadata(),
-	}
-	if clearDetached {
-		update.Metadata[detachedProbeMetadataKey] = ""
+		Metadata: orphanReleaseMetadata(wb, clearDetached),
 	}
 	if released, handled, err := releaseWorkAssignmentIfRevisionMatches(store, wb, update); handled {
 		if err != nil {
@@ -758,11 +755,23 @@ func releaseOrphanedPoolAssignment(store beads.Store, wb beads.Bead, clearDetach
 			if !released {
 				return false
 			}
-			clearReleasedPoolAssignmentMetadata(store, wb.ID, clearDetached)
+			writeReleasedPoolAssignmentMetadata(store, wb.ID, update.Metadata)
 			return true
 		}
 	}
-	return releasePoolAssignmentWithRecheck(store, wb, clearDetached)
+	return releasePoolAssignmentWithRecheck(store, wb, update)
+}
+
+// orphanReleaseMetadata is what the release of an orphaned assignment writes
+// beside status and assignee: the affinity clears, the detached-probe clear when
+// the probe is spent, and the record of the session that held the work.
+func orphanReleaseMetadata(wb beads.Bead, clearDetached bool) map[string]string {
+	metadata := clearedSessionAffinityMetadata()
+	if clearDetached {
+		metadata[detachedProbeMetadataKey] = ""
+	}
+	endedHolderOf(wb).recordOn(metadata, wb)
+	return metadata
 }
 
 // beadHasActiveContinuationGroup reports whether wb still advertises the active
@@ -822,19 +831,15 @@ func releasePoolAssignmentIfCurrent(store beads.Store, wb beads.Bead) (released,
 	return released, true
 }
 
-// clearReleasedPoolAssignmentMetadata clears session-affinity (and optionally
-// detached-probe) metadata after a successful conditional release. The clear
-// rides a separate metadata-only write because ReleaseIfCurrent only swaps
-// status/assignee. A failure here does not undo the release: stale affinity
-// keys are overwritten on the next assignment, and detached-probe metadata is
-// only consulted for release candidates, which an open unassigned bead is not.
-func clearReleasedPoolAssignmentMetadata(store beads.Store, id string, clearDetached bool) {
-	metadata := clearedSessionAffinityMetadata()
-	if clearDetached {
-		metadata[detachedProbeMetadataKey] = ""
-	}
+// writeReleasedPoolAssignmentMetadata writes orphanReleaseMetadata after a
+// successful conditional release. It is a separate metadata-only write because
+// ReleaseIfCurrent only swaps status/assignee. A failure here does not undo the
+// release: stale affinity keys are overwritten on the next assignment,
+// detached-probe metadata is only consulted for release candidates, which an
+// open unassigned bead is not, and the next claimant is not told of the session.
+func writeReleasedPoolAssignmentMetadata(store beads.Store, id string, metadata map[string]string) {
 	if err := store.Update(id, beads.UpdateOpts{Metadata: metadata}); err != nil {
-		log.Printf("releaseOrphanedPoolAssignments: clearing metadata after releasing %s: %v", id, err)
+		log.Printf("releaseOrphanedPoolAssignments: writing metadata after releasing %s: %v", id, err)
 	}
 }
 
@@ -843,21 +848,13 @@ func clearReleasedPoolAssignmentMetadata(store beads.Store, id string, clearDeta
 // a live read immediately before the unconditional write — after the earlier
 // staleness gate and the potentially slow detached probe — then verify after
 // the write that no concurrent claim raced the release.
-func releasePoolAssignmentWithRecheck(store beads.Store, wb beads.Bead, clearDetached bool) bool {
+func releasePoolAssignmentWithRecheck(store beads.Store, wb beads.Bead, update beads.UpdateOpts) bool {
 	expectedAssignee := strings.TrimSpace(wb.Assignee)
 	if !liveWorkAssignmentStillReleasable(store, wb.ID, wb.Status, expectedAssignee) {
 		log.Printf("releaseOrphanedPoolAssignments: skipping release for %s: assignment changed between staleness check and release write", wb.ID)
 		return false
 	}
-	opts := beads.UpdateOpts{
-		Assignee: stringPtr(""),
-		Status:   stringPtr("open"),
-		Metadata: clearedSessionAffinityMetadata(),
-	}
-	if clearDetached {
-		opts.Metadata[detachedProbeMetadataKey] = ""
-	}
-	if err := store.Update(wb.ID, opts); err != nil {
+	if err := store.Update(wb.ID, update); err != nil {
 		log.Printf("releaseOrphanedPoolAssignments: releasing orphaned pool assignment %s: %v", wb.ID, err)
 		return false
 	}

@@ -3154,6 +3154,14 @@ func (s *failingTerminalNudgeStore) SetMetadataBatch(id string, kvs map[string]s
 	return s.MemStore.SetMetadataBatch(id, kvs)
 }
 
+func (s *failingTerminalNudgeStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	if slices.Contains(ids, s.failID) && (!s.terminalOnly || metadata["state"] == "failed") {
+		s.terminalFailures++
+		return 0, fmt.Errorf("closing %d beads: dolt connection refused", len(ids))
+	}
+	return s.MemStore.CloseAll(ids, metadata)
+}
+
 func (s *failingTerminalNudgeStore) Close(id string) error {
 	if id != "" && id == s.failID && s.failClose {
 		s.terminalFailures++
@@ -7499,15 +7507,16 @@ func TestNudgePollHelpersSkipDoltOpenOnEmptyQueue(t *testing.T) {
 }
 
 // TestNudgePollHelpersSkipDoltOpenWithoutBeadWork pins that waiting nudges and
-// settled dead letters alone open no store: the open runs with the queue
-// locked, so every seat with a nudge it cannot deliver yet would otherwise make
-// each other seat wait for its dial.
+// settled dead letters alone open no store: every seat with a nudge it cannot
+// deliver yet would otherwise dial it on each pass.
 func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
 	now := time.Now()
 	waiting := newQueuedNudgeWithOptions("worker", "wait", "session", now, queuedNudgeOptions{ID: "n-wait"})
 	expired := waiting
 	expired.ID, expired.ExpiresAt = "n-expired", now.Add(-time.Minute)
-	held := expired
+	recorded, waits := expired, expired
+	recorded.BeadID, waits.Source = "gc-2", "wait"
+	held := recorded
 	held.SessionID = "gc-held"
 	settled := queuedNudge{ID: "n-settled", BeadID: "gc-1", DeadAt: now, ShadowSettled: true}
 	unsettled := settled
@@ -7521,8 +7530,10 @@ func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
 		{"settled dead letter", nudgeQueueState{Dead: []queuedNudge{settled}}, 0},
 		{"dead letter with no shadow", nudgeQueueState{Dead: []queuedNudge{{ID: "n-bare", DeadAt: now}}}, 0},
 		{"repaired tombstone", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairedAt: now}}}, 0},
-		{"expired", nudgeQueueState{Pending: []queuedNudge{expired}}, 1},
-		{"expired in flight", nudgeQueueState{InFlight: []queuedNudge{expired}}, 1},
+		{"expired with no shadow", nudgeQueueState{Pending: []queuedNudge{expired}}, 0},
+		{"a wait's, expired with no bead id", nudgeQueueState{Pending: []queuedNudge{waits}}, 1},
+		{"expired", nudgeQueueState{Pending: []queuedNudge{recorded}}, 1},
+		{"expired in flight", nudgeQueueState{InFlight: []queuedNudge{recorded}}, 1},
 		{"unsettled dead letter", nudgeQueueState{Dead: []queuedNudge{unsettled}}, 1},
 		{"tombstone to repair", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairPending: true}}}, 1},
 	} {
@@ -7532,7 +7543,8 @@ func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
 			if err := nudgequeue.WithState(dir, func(state *nudgeQueueState) error { *state = tt.state; return nil }); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := claimDueQueuedNudgesMatching(dir, now, func(queuedNudge) bool { return false }); err != nil {
+			// The queue's upkeep has two seconds from the time a call is given.
+			if _, err := claimDueQueuedNudgesMatching(dir, time.Now(), func(queuedNudge) bool { return false }); err != nil {
 				t.Fatal(err)
 			}
 			if *opens != tt.opens || *closes != tt.opens {
@@ -7543,7 +7555,10 @@ func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
 	t.Run("expired behind a session hold", func(t *testing.T) {
 		state := nudgeQueueState{Pending: []queuedNudge{held}}
 		state.SessionHolds = map[string]*nudgequeue.SessionHold{"gc-held": {}}
-		if nudgeQueueNeedsStore(&state, now) {
+		if err := tidyNudgeQueue(t.TempDir(), &state, now, now.Add(time.Hour), clock.Real{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(state.Pending) != 1 || nudgeShadowsOwed(&state) {
 			t.Fatal("a held nudge does not expire, so it needs no store")
 		}
 	})
@@ -7581,18 +7596,19 @@ func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 		}
 	}
 
+	// The queue's upkeep has two seconds from the time a call is given.
 	assertOneOpenOneClose(t, "claim", func(dir string) {
-		if _, err := claimDueQueuedNudgesMatching(dir, now, func(queuedNudge) bool { return false }); err != nil {
+		if _, err := claimDueQueuedNudgesMatching(dir, time.Now(), func(queuedNudge) bool { return false }); err != nil {
 			t.Fatalf("claimDueQueuedNudgesMatching: %v", err)
 		}
 	})
 	assertOneOpenOneClose(t, "list", func(dir string) {
-		if _, _, _, err := listQueuedNudges(dir, "worker", now); err != nil {
+		if _, _, _, err := listQueuedNudges(dir, "worker", time.Now()); err != nil {
 			t.Fatalf("listQueuedNudges: %v", err)
 		}
 	})
 	assertOneOpenOneClose(t, "listForTarget", func(dir string) {
-		if _, _, _, err := listQueuedNudgesForTarget(dir, nudgeTarget{cityPath: dir}, now); err != nil {
+		if _, _, _, err := listQueuedNudgesForTarget(dir, nudgeTarget{cityPath: dir}, time.Now()); err != nil {
 			t.Fatalf("listQueuedNudgesForTarget: %v", err)
 		}
 	})
