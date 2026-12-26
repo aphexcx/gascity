@@ -1703,8 +1703,10 @@ func withTwoKeySubmit(t *testing.T) {
 	t.Cleanup(func() { nudgeSubmitKeySequences = orig })
 }
 
-// sentKey reports whether command put key into the pane.
+// sentKey reports whether command put key into the pane. The key that submits a
+// paste carries the paste's mark behind it (nudgeDraftSubmitOption).
 func sentKey(command, key string) bool {
+	command, _, _ = strings.Cut(command, " ; ")
 	return strings.Contains(command, "send-keys") && strings.HasSuffix(command, " "+key)
 }
 
