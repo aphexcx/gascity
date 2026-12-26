@@ -19,14 +19,19 @@
 # hard-coded to fail because cross-rig routing was removed upstream.
 # Restore `gc bd gate check --type=bead --escalate` when beads adds it back.
 #
-# Gates live in every bead store, so the sweep checks the city store and then
-# each rig store core_rig_names (scope_bd.sh) lists. The hq pseudo-rig is the
+# Gates live in every bead store, so the sweep checks the timers of the city
+# store and then of each rig store core_rig_names (scope_bd.sh) lists. GitHub
+# gates it checks in the city store only: bd asks GitHub once per open gate on
+# every pass, so 30 gates in the rigs would cost 3,600 calls an hour of the
+# 5,000 GitHub allows an account. A rig's GitHub gates are counted, which asks
+# GitHub nothing, and left to the gascity pack's wait-sweep order, which ends
+# the gh:pr gate that an open bead names in wait.gate. The hq pseudo-rig is the
 # city store, and suspended rigs are left out: their expired timers resolve on
 # the first sweep after resume. Stores served by one Dolt server database (a
 # rig bound to the city store) are swept once, by the first of them; bd names
 # no database for an embedded store, which is always swept. A timer check that
 # fails in one store is reported on stderr naming the store; that store's gh
-# gates and the other stores are still checked, and the run exits non-zero
+# gates and the other stores still get their turn, and the run exits non-zero
 # with a last stderr line naming every failed store. A store gc will not scope
 # for bd is skipped with a notice and does not fail the run. A run that cannot
 # list the rigs (gc rig list fails, or jq is missing) fails after the city
@@ -35,7 +40,7 @@
 # Time: each store has GC_GATE_SWEEP_STORE_TIMEOUT_SECS (default 30) to answer
 # the database probe and its timer check. One that does not is ended, named as
 # a failed store and asked nothing more this run. Every store's timers are
-# checked before any gh gate, so GitHub cannot hold up a timer; a store's gh
+# checked before any gh gate, so GitHub cannot hold up a timer; the city's gh
 # check then has twice that time, because bd asks GitHub about one gate after
 # the other and closes none before it has asked about all. A gh check that is
 # ended, or that the run had no time for, does not fail the run but is
@@ -48,12 +53,13 @@
 #
 # Cost: one `gc rig list --json` (parsed with jq) on every run, even in a city
 # with no rigs, plus three `gc bd` calls per swept store (the database probe,
-# then the timer and the gh check). On the local fallback route the listing
-# probes each rig's running status, which this script does not use. On its 30s
-# cooldown the order touches every non-suspended store more often than a
-# proxied scope's idle timeout, against the backstop invariant in
-# engdocs/design/beads-proxied-local-default.md; activity-gated backstops are
-# Pillar 3 of engdocs/design/idle-controller-call-rate.md.
+# the timer check, then the city's gh check or a rig's gate listing). On the
+# local fallback route the rig listing probes each rig's running status, which
+# this script does not use. On its 30s cooldown the order touches every
+# non-suspended store more often than a proxied scope's idle timeout, against
+# the backstop invariant in engdocs/design/beads-proxied-local-default.md;
+# activity-gated backstops are Pillar 3 of
+# engdocs/design/idle-controller-call-rate.md.
 # shellcheck disable=SC2329 # run_job and the traps call functions by name
 set -euo pipefail
 
@@ -79,7 +85,8 @@ case "$RUN_BUDGET_SECS" in '' | *[!0-9]* | 0*) RUN_BUDGET_SECS=240 ;; esac
 FAILED_SCOPES=""
 SWEPT_DBS=" "
 # TIMER_ROWS holds one "<gh?>|<scope label>|<timer result>" line per store in
-# sweep order; gh? is 1 when the store's gh gates are still to be checked.
+# sweep order; gh? is 1 when the store's gh gates are still to be checked or
+# counted.
 TIMER_ROWS=""
 # WORK_DIR holds what a job writes, so a job that is ended leaves nothing
 # behind: RESULT, the file it hands its result back in, and the file
@@ -172,10 +179,9 @@ add_row() {
 # timer_job checks the timer gates of the current scope and writes
 # "<state>|<timer result>|<database>" to RESULT; state is ok, failed or skip.
 # It first asks bd which database backs the scope, and a database already
-# swept this run is not swept again: bd escalates an escalated gh gate on
-# every check, so a second pass would send each escalation twice. A store gc
-# will not point bd at (a non-bd beads provider, or a rig with no path binding
-# on this site) holds no bd gates, so it is named as skipped rather than
+# swept this run is not swept again, so the report counts no gate twice. A
+# store gc will not point bd at (a non-bd beads provider, or a rig with no path
+# binding on this site) holds no bd gates, so it is named as skipped rather than
 # failed. Any other failed probe leaves the database unknown (bd serves `sql`
 # against a Dolt server, not an embedded store, and the store may be
 # unreachable), and the store is swept anyway: its gate checks say whether bd
@@ -214,7 +220,7 @@ timer_job() {
 # sweep_timers checks the timer gates of the scope scope_select made current.
 # bd exits non-zero when a single gate could not be checked or closed, after
 # it has applied the others, so a failed timer check is recorded and the
-# store's gh gates are still checked.
+# store's gh gates still get their turn.
 sweep_timers() {
     local rc=0
     local state=""
@@ -245,27 +251,51 @@ sweep_timers() {
     esac
 }
 
-# gh_job checks the gh gates of the current scope and writes the result to
-# RESULT. A failing check is part of the result and never fails the run.
-gh_job() {
+# gh_check_job checks the gh gates of the current scope and writes the result
+# to RESULT. A failing check is part of the result and never fails the run.
+gh_check_job() {
     check_gates gh || true
     echo "$SEEN" >"$RESULT"
 }
 
-# sweep_gh checks the gh gates of the current scope and sets SEEN to the
-# result.
+# gh_count_job counts the open gh gates of the current scope and writes the
+# result to RESULT. It asks GitHub nothing, and a listing that fails does not
+# fail the run. --limit 0: bd otherwise lists 50 open gates of every kind.
+gh_count_job() {
+    local count
+    count=$(scope_bd gate list --limit 0 --json |
+        jq '[(. // [])[] | select((.await_type // "") | startswith("gh:"))] | length') || count=""
+    case "$count" in
+        '') echo "gh not counted" ;;
+        0) echo "0 gh" ;;
+        *) echo "$count gh left to wait-sweep" ;;
+    esac >"$RESULT"
+}
+
+# sweep_gh checks the gh gates of the city store, or counts those of a rig
+# store, and sets SEEN to the result.
 sweep_gh() {
     local rc=0
+    local job=gh_check_job
+    local secs=$((STORE_TIMEOUT_SECS * 2))
+    local missed="not checked"
     local why="out of time"
-    if take_time $((STORE_TIMEOUT_SECS * 2)); then
-        run_job gh_job || rc=$?
+    if [ "$SCOPE_KIND" = "rig" ]; then
+        job=gh_count_job
+        secs="$STORE_TIMEOUT_SECS"
+        missed="not counted"
+    fi
+    if take_time "$secs"; then
+        run_job "$job" || rc=$?
         if [ "$rc" -le 128 ]; then
             SEEN="$(cat "$RESULT")"
             return 0
         fi
         why="no answer within ${JOB_SECS}s"
     fi
-    SEEN="gh not checked ($why)"
+    SEEN="gh $missed ($why)"
+    # A count that is missing leaves no gate unchecked, so it is not declared.
+    [ "$SCOPE_KIND" = "city" ] || return 0
     # The declaration needs jq; without it the report still says so.
     ! command -v jq >/dev/null 2>&1 || order_outcome_scope_skipped "$SCOPE_LABEL gh gates" "$why"
 }
@@ -275,8 +305,8 @@ rig_list_job() {
     core_rig_names active >"$RESULT"
 }
 
-# finish checks the gh gates of the stores that answered, prints what the
-# sweep saw in each store, then $2 when set, and ends the run with status $1,
+# finish checks or counts the gh gates of the stores that answered, prints what
+# the sweep saw in each store, then $2 when set, and ends the run with status $1,
 # or 1 when a store's timers were not all checked. The controller keeps only
 # the tail of a failing run's output, so the failed stores are named again on
 # the last stderr line.
