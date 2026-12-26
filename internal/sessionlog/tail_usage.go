@@ -84,10 +84,8 @@ func ExtractTailUsage(path string) ([]TailUsage, error) {
 // the fixed window — in steady state the first window contains it and the cost
 // is unchanged. A keyed first read has no cursor to find and reads up to
 // the cap in one pass. Raising this constant raises that worst case on both
-// synchronous lanes. Sweeps and keyed Claude prompt operations fold the whole
-// window through worker.usagesSinceCursor on a cursor miss. Keyless Claude
-// prompt operations take only the newest entry on a miss because the workdir
-// lookup can also find historical transcripts.
+// synchronous lanes. Sweeps and prompt operations fold the whole window
+// through worker.usagesSinceCursor on a cursor miss.
 //
 // Reads and parses are not the whole bill. The window also fixes the size of
 // the pending batch each caller hands to usage.Sink, and every pending entry
