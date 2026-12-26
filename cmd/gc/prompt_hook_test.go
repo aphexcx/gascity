@@ -344,42 +344,60 @@ func (s closeAllStore) CloseAll(ids []string, metadata map[string]string) (int, 
 	return s.MemStore.CloseAll(ids, metadata)
 }
 
-// While a hook closes the nudges it has shown, others can use the queue, and the
-// nudges stay claimed until they are closed.
-func TestSettleHookNudgesDoesItsStoreWorkOutsideTheQueueLock(t *testing.T) {
-	clearGCEnv(t)
-	cityPath := t.TempDir()
-	settling := 0
-	store := closeAllStore{MemStore: beads.NewMemStore(), onCloseAll: func() {
-		settling++
-		if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
-			if len(state.InFlight) != 2 {
-				t.Errorf("%d nudges are claimed while they are being closed, want both", len(state.InFlight))
+// While a hook closes the beads of its nudges, others can use the queue. Nudges
+// it has shown are off the queue by then. Nudges it withdraws stay claimed until
+// they are closed.
+func TestHookClosesNudgeBeadsOutsideTheQueueLock(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		settle  func(cityPath string, store beads.NudgesStore, items []queuedNudge) error
+		claimed int
+	}{
+		{"shown", func(cityPath string, store beads.NudgesStore, items []queuedNudge) error {
+			owed, err := ackHookNudges(cityPath, items, "gcs-1")
+			closeHookNudges(cityPath, store, items, owed)
+			return err
+		}, 0},
+		{"withdrawn", func(cityPath string, store beads.NudgesStore, items []queuedNudge) error {
+			return withdrawHookNudges(cityPath, store, items, "mail-already-read")
+		}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearGCEnv(t)
+			cityPath := t.TempDir()
+			settling := 0
+			store := closeAllStore{MemStore: beads.NewMemStore(), onCloseAll: func() {
+				settling++
+				if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+					if len(state.InFlight) != tc.claimed {
+						t.Errorf("%d nudges are claimed while their beads are being closed, want %d", len(state.InFlight), tc.claimed)
+					}
+					return nil
+				}); err != nil {
+					t.Errorf("the queue cannot be used while the beads are being closed: %v", err)
+				}
+			}}
+			var items []queuedNudge
+			for _, id := range []string{"nudge-a", "nudge-b"} {
+				b, err := store.Create(beads.Bead{Title: id, Type: "task"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				items = append(items, queuedNudge{ID: id, BeadID: b.ID, Agent: "worker", LeaseUntil: time.Now().Add(time.Minute)})
 			}
-			return nil
-		}); err != nil {
-			t.Errorf("the queue cannot be used while the nudges are being closed: %v", err)
-		}
-	}}
-	var items []queuedNudge
-	for _, id := range []string{"nudge-a", "nudge-b"} {
-		b, err := store.Create(beads.Bead{Title: id, Type: "task"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		items = append(items, queuedNudge{ID: id, BeadID: b.ID, Agent: "worker", LeaseUntil: time.Now().Add(time.Minute)})
-	}
-	if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
-		state.InFlight = append(state.InFlight, items...)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := settleHookNudges(cityPath, beads.NudgesStore{Store: store}, items, "accepted_for_injection", "", "hook-transport-accepted", "gcs-1"); err != nil {
-		t.Fatal(err)
-	}
-	if state, err := nudgequeue.LoadState(cityPath); err != nil || len(state.InFlight) != 0 || settling != 1 {
-		t.Errorf("%d nudges claimed after %d batches (%v), want none after one", len(state.InFlight), settling, err)
+			if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+				state.InFlight = append(state.InFlight, items...)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.settle(cityPath, beads.NudgesStore{Store: store}, items); err != nil {
+				t.Fatal(err)
+			}
+			if state, err := nudgequeue.LoadState(cityPath); err != nil || len(state.InFlight)+len(state.DeliveredShadows) != 0 || settling != 1 {
+				t.Errorf("%d nudges claimed and %d beads owed after %d batches (%v), want none after one", len(state.InFlight), len(state.DeliveredShadows), settling, err)
+			}
+		})
 	}
 }
 

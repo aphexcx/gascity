@@ -5094,7 +5094,7 @@ func checkQueuedDraftHold(t *testing.T, cause error, interval time.Duration) {
 			t.Fatalf("hold changed item expiry: %s", item.ExpiresAt)
 		}
 	}
-	if err := ackQueuedNudgesWithOutcome(dir, ids[:1], "injected_unobserved", "", "provider-nudge-return"); err != nil {
+	if err := recordNudgeDelivery(dir, ids[:1], "injected_unobserved", "provider-nudge-return", ""); err != nil {
 		t.Fatal(err)
 	}
 	state, err := nudgequeue.LoadState(dir)
@@ -5395,7 +5395,7 @@ func TestDraftHoldOutlivesItsHeldBatch(t *testing.T) {
 		t.Fatalf("notices after the delay = %d, want 1", got)
 	}
 	// The held item is withdrawn. The other item was never attempted.
-	if err := ackQueuedNudgesWithOutcome(dir, []string{held}, "failed", "withdrawn", "delivery-withdrawn"); err != nil {
+	if err := withdrawQueuedNudges(dir, []string{held}, "withdrawn"); err != nil {
 		t.Fatal(err)
 	}
 	state, err := nudgequeue.LoadState(dir)
@@ -5489,7 +5489,7 @@ func TestDraftHoldOutlivesItsHeldBatchForUnnamedItems(t *testing.T) {
 	}
 	claim(time.Minute + time.Second)
 	// The held item is withdrawn. No claim ever returned the other item.
-	if err := ackQueuedNudgesWithOutcome(dir, []string{held}, "failed", "withdrawn", "delivery-withdrawn"); err != nil {
+	if err := withdrawQueuedNudges(dir, []string{held}, "withdrawn"); err != nil {
 		t.Fatal(err)
 	}
 	state, err := nudgequeue.LoadState(dir)
@@ -7229,13 +7229,14 @@ func TestNudgeCanonicalCloseReasonMeetsValidatorThreshold(t *testing.T) {
 	// All states that markQueuedNudgeTerminal is invoked with across the
 	// nudge codepaths (recordQueuedNudgeFailureDetailed,
 	// pruneExpiredQueuedNudges, recoverExpiredInFlightNudges,
-	// ackQueuedNudgesWithOutcome, supersession in enqueueQueuedNudgeWithStore,
-	// terminalizeBlockedQueuedNudges → ackQueuedNudgesWithOutcome).
+	// recordNudgeDelivery, supersession in enqueueQueuedNudgeWithStore,
+	// terminalizeBlockedQueuedNudges → withdrawQueuedNudges).
 	knownStates := []string{
 		"failed",
 		"expired",
 		"superseded",
 		"injected",
+		"injected_unobserved",
 		"accepted_for_injection",
 	}
 	for _, s := range knownStates {
@@ -7425,7 +7426,7 @@ func installCountingNudgeStoreSeam(t *testing.T) (opens, closes *int) {
 // TestNudgePollHelpersCloseEveryStoreTheyOpen pins the connection-leak fix: the
 // per-tick poll helpers that unconditionally open a bead store
 // (claimDueQueuedNudgesMatching, listQueuedNudges, listQueuedNudgesForTarget,
-// ackQueuedNudgesWithOutcome, releaseQueuedNudgeClaims) must release it via
+// recordNudgeDelivery, releaseQueuedNudgeClaims) must release it via
 // closeBeadStoreHandle so connections do not accumulate across poll iterations.
 func TestNudgePollHelpersCloseEveryStoreTheyOpen(t *testing.T) {
 	opens, closes := installCountingNudgeStoreSeam(t)
@@ -7452,8 +7453,8 @@ func TestNudgePollHelpersCloseEveryStoreTheyOpen(t *testing.T) {
 		if err := releaseQueuedNudgeClaims(dir, []string{"n-leak"}); err != nil {
 			t.Fatalf("releaseQueuedNudgeClaims: %v", err)
 		}
-		if err := ackQueuedNudgesWithOutcome(dir, []string{"absent"}, "injected", "", "test"); err != nil {
-			t.Fatalf("ackQueuedNudgesWithOutcome: %v", err)
+		if err := recordNudgeDelivery(dir, []string{"absent"}, "injected", "test", ""); err != nil {
+			t.Fatalf("recordNudgeDelivery: %v", err)
 		}
 	}
 
@@ -7493,8 +7494,8 @@ func TestNudgePollHelpersSkipDoltOpenOnEmptyQueue(t *testing.T) {
 		if err := releaseQueuedNudgeClaims(dir, []string{"absent"}); err != nil {
 			t.Fatalf("releaseQueuedNudgeClaims: %v", err)
 		}
-		if err := ackQueuedNudgesWithOutcome(dir, []string{"absent"}, "injected", "", "test"); err != nil {
-			t.Fatalf("ackQueuedNudgesWithOutcome: %v", err)
+		if err := recordNudgeDelivery(dir, []string{"absent"}, "injected", "test", ""); err != nil {
+			t.Fatalf("recordNudgeDelivery: %v", err)
 		}
 	}
 
@@ -7618,8 +7619,8 @@ func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 		}
 	})
 	assertOneOpenOneClose(t, "ack", func(dir string) {
-		if err := ackQueuedNudgesWithOutcome(dir, []string{"n-work"}, "injected", "", "test-boundary"); err != nil {
-			t.Fatalf("ackQueuedNudgesWithOutcome: %v", err)
+		if err := recordNudgeDelivery(dir, []string{"n-work"}, "injected", "test-boundary", ""); err != nil {
+			t.Fatalf("recordNudgeDelivery: %v", err)
 		}
 	})
 }
