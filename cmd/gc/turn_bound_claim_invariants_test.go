@@ -107,14 +107,12 @@ var renderedHookConfigRoots = []string{
 // command is claim-free today. The guard is on the SHAPE, not on the argv.
 func TestRenderedHookCommandsReachGcHookOnlyThroughHookRun(t *testing.T) {
 	chdirToRealPackageDir(t)
-	commands := renderedHookCommands(t)
-	if len(commands) == 0 {
-		t.Fatal("found no rendered hook commands; this gate has lost its subject")
-	}
-	for _, cmd := range commands {
+	seen := map[string]int{}
+	for _, cmd := range renderedHookCommands(t) {
 		// `gc prime --hook` and `gc handoff --hook-format` are not the hook data
 		// plane; only the `gc hook` verb itself is.
 		for _, occurrence := range gcHookOccurrences(cmd.command) {
+			seen[cmd.root]++
 			if !strings.HasPrefix(occurrence, "gc hook run") {
 				t.Errorf("%s renders %q, which reaches gc hook WITHOUT the managed `gc hook run` wrapper, so its child carries no callback-lane marker:\n  %s",
 					cmd.file, occurrence, cmd.command)
@@ -122,6 +120,11 @@ func TestRenderedHookCommandsReachGcHookOnlyThroughHookRun(t *testing.T) {
 		}
 		if strings.Contains(cmd.command, "--claim") {
 			t.Errorf("%s renders a hook command that claims: %s", cmd.file, cmd.command)
+		}
+	}
+	for _, root := range renderedHookConfigRoots {
+		if seen[root] == 0 {
+			t.Errorf("found no gc hook call under %s; this gate has lost its subject", root)
 		}
 	}
 }
@@ -227,6 +230,7 @@ func TestNoShippedPromptAcquiresWorkThroughTheByIDClaimDoor(t *testing.T) {
 }
 
 type renderedHookCommand struct {
+	root    string
 	file    string
 	command string
 }
@@ -249,7 +253,7 @@ func renderedHookCommands(t *testing.T) []renderedHookCommand {
 				return readErr
 			}
 			for _, command := range jsonCommandStrings(string(raw)) {
-				out = append(out, renderedHookCommand{file: path, command: command})
+				out = append(out, renderedHookCommand{root: root, file: path, command: command})
 			}
 			return nil
 		})
@@ -303,8 +307,10 @@ func jsonCommandStrings(raw string) []string {
 
 // gcHookOccurrences returns each `gc hook ...` invocation in a rendered command,
 // normalized past an optional `--city <path>` global flag so the shape check
-// sees the subcommand either way.
+// sees the subcommand either way. A command calls gc by its plain name or by
+// GC_BIN; the check reads both as "gc".
 func gcHookOccurrences(command string) []string {
+	command = strings.ReplaceAll(command, `\"${GC_BIN:-gc}\"`, "gc")
 	var out []string
 	for idx := 0; ; {
 		at := strings.Index(command[idx:], "gc ")
