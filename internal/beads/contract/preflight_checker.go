@@ -70,8 +70,8 @@ type PreflightChecker struct {
 	BDVersion func() (string, error)
 	// PinnedBeadsLibraryVersion is the go.mod beads version
 	// (internal/beads.PinnedLibraryVersion). bd_series compares against it
-	// when build info cannot name the linked library (a source build or a
-	// replaced module), so the gate is not blind in those builds.
+	// when build info names no release of the linked library (a source build,
+	// a replaced module or a pseudo-version), so the gate is not blind there.
 	PinnedBeadsLibraryVersion string
 	// DatabaseSchemaCursors reads the database's own main-lane and
 	// ignored-lane migration cursors for the scope, directly over SQL. ok=false

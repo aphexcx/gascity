@@ -152,6 +152,8 @@ const (
 	DrainUnprojectedBlockersMetadataKey  = "gc.drain_unprojected_blockers"
 	DurationMsMetadataKey                = "gc.duration_ms"
 	DynamicFragmentMetadataKey           = "gc.dynamic_fragment"
+	EndedSessionIDMetadataKey            = "gc.ended_session_id"     // the session that ended while it held this work, until the next claim
+	EndedSessionReasonMetadataKey        = "gc.ended_session_reason" // why that session ended
 	ExclusiveDrainReservationMetadataKey = "gc.exclusive_drain_reservation"
 	ExecutionRigContextMetadataKey       = "gc.execution_rig_context"
 	ExecutionRoutedToMetadataKey         = "gc.execution_routed_to"
@@ -526,6 +528,8 @@ var KnownMetadataKeys = []string{
 	DrainUnprojectedBlockersMetadataKey,
 	DurationMsMetadataKey,
 	DynamicFragmentMetadataKey,
+	EndedSessionIDMetadataKey,
+	EndedSessionReasonMetadataKey,
 	ExclusiveDrainReservationMetadataKey,
 	ExecutionRigContextMetadataKey,
 	ExecutionRoutedToMetadataKey,

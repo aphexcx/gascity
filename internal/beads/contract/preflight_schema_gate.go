@@ -114,14 +114,13 @@ func ClassifyBDSeries(bdVersionLine, libraryVersion string) BDSeriesVerdict {
 }
 
 // seriesLibraryVersion is the library version bd_series compares against: the
-// build-info version when it names the linked code (not a source build, not a
+// build-info version when it names a release of the linked code (not a source
+// build, not a replace, not a pseudo-version, which is all rules_go records of a
 // replace), else the pinned go.mod version the caller supplies.
 func (c PreflightChecker) seriesLibraryVersion() string {
 	library := c.linkedBeadsLibrary()
-	if !library.Replaced {
-		if _, ok := ParseBDVersion(library.Version); ok {
-			return library.Version
-		}
+	if library.unconfirmableReason() == "" {
+		return library.Version
 	}
 	return strings.TrimSpace(c.PinnedBeadsLibraryVersion)
 }
