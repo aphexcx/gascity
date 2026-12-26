@@ -6506,6 +6506,11 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
 //   - answers `sql ... "SELECT DATABASE()"` with the scope's database
 //     (FAKE_SCOPE_DBS="city=beads rig:api=apidb"; the city defaults to its
 //     .beads/metadata.json dolt_database, then to beads);
+//   - answers the longer query that also asks for the server's host name, port
+//     and id with the database and FAKE_SCOPE_ENDPOINTS
+//     ("rig:api=db.example.test,3307,id-1"; every scope defaults to one
+//     server). The value "unknown" fails that query the way a server does that
+//     lacks one of the variables;
 //   - serves every other `sql --csv|--json <query>` from the test's `dolt`
 //     (a stub, or a real dolt sql-server at GC_DOLT_HOST/GC_DOLT_PORT in the
 //     dolt_integration tests), which plays the scope's store, so the
@@ -6624,6 +6629,12 @@ if [ "${1:-}" = "bd" ]; then
       "$fake_scope="*) fake_db="${fake_pair#*=}" ;;
     esac
   done
+  fake_endpoint=db.example.test,3307,id-1
+  for fake_pair in ${FAKE_SCOPE_ENDPOINTS:-}; do
+    case "$fake_pair" in
+      "$fake_scope="*) fake_endpoint="${fake_pair#*=}" ;;
+    esac
+  done
   case "${1:-}" in
     sql)
       case " ${FAKE_SQL_UNSUPPORTED_SCOPES:-} " in
@@ -6637,6 +6648,14 @@ if [ "${1:-}" = "bd" ]; then
         fake_format=json
       fi
       case "${3:-}" in
+        "SELECT DATABASE(), @@hostname, @@port, @@server_uuid")
+          if [ "$fake_endpoint" = unknown ]; then
+            echo "Error: query error: Error 1105 (HY000): Unknown system variable '@@server_uuid'" >&2
+            exit 1
+          fi
+          printf 'DATABASE(),@@hostname,@@port,@@server_uuid\n%s,%s\n' "$fake_db" "$fake_endpoint"
+          exit 0
+          ;;
         *"SELECT DATABASE()"*)
           printf 'DATABASE()\n%s\n' "$fake_db"
           exit 0
@@ -9982,9 +10001,10 @@ func gateSweepCheckCount(log, kind string) int {
 	return strings.Count(log, "gate check --type="+kind+" --escalate")
 }
 
-// TestGateSweepSweepsASharedDatabaseOnce verifies that stores served by one
-// database (a rig bound to the city store, or two rigs on one database) are
-// swept once a run, so the report counts no gate twice.
+// TestGateSweepSweepsASharedDatabaseOnce verifies that scopes on one database of
+// one server (a rig bound to the city store, or two rigs on one database) are
+// swept once a run, by the first of them, so the report counts no gate twice.
+// The third store is another database of that server and gets its own sweep.
 func TestGateSweepSweepsASharedDatabaseOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -10010,13 +10030,23 @@ func TestGateSweepSweepsASharedDatabaseOnce(t *testing.T) {
 			writeGateSweepScopeBd(t, binDir, "")
 			env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api"},{"name":"web"}]}`
 			env["FAKE_SCOPE_DBS"] = tc.dbs
+			const server = "db.example.test,3307,id-1"
+			env["FAKE_SCOPE_ENDPOINTS"] = "city=" + server + " rig:api=" + server + " rig:web=" + server
 
-			runScript(t, coreScriptPath("gate-sweep.sh"), env)
+			out, err := runScriptResult(t, coreScriptPath("gate-sweep.sh"), env)
+			if err != nil {
+				t.Fatalf("gate-sweep: %v\n%s", err, out)
+			}
 
 			log := readGateSweepLog(t, bdLog)
 			requireGateSweepChecked(t, log, tc.swept...)
-			if strings.Contains(log, tc.notSwept+" gate check") {
-				t.Errorf("%s shares a database already swept this run but was swept again; bd log:\n%s", tc.notSwept, log)
+			for _, line := range strings.Split(log, "\n") {
+				if strings.HasPrefix(line, tc.notSwept+" gate ") {
+					t.Errorf("%s is a store already swept this run but got a gate call: %s", tc.notSwept, line)
+				}
+			}
+			if want := tc.notSwept + ": shares a store named before it"; !strings.Contains(string(out), want) {
+				t.Errorf("the report does not say %q:\n%s", want, out)
 			}
 			if got := gateSweepCheckCount(log, "timer"); got != len(tc.swept) {
 				t.Errorf("%d timer gate checks, want one per database (%d); bd log:\n%s", got, len(tc.swept), log)

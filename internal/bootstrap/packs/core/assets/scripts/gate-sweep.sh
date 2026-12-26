@@ -27,15 +27,19 @@
 # GitHub nothing, and left to the gascity pack's wait-sweep order, which ends
 # the gh:pr gate that an open bead names in wait.gate. The hq pseudo-rig is the
 # city store, and suspended rigs are left out: their expired timers resolve on
-# the first sweep after resume. Stores served by one Dolt server database (a
-# rig bound to the city store) are swept once, by the first of them; bd names
-# no database for an embedded store, which is always swept. A timer check that
-# fails in one store is reported on stderr naming the store; that store's gh
-# gates and the other stores still get their turn, and the run exits non-zero
-# with a last stderr line naming every failed store. A store gc will not scope
-# for bd is skipped with a notice and does not fail the run. A run that cannot
-# list the rigs (gc rig list fails, or jq is missing) fails after the city
-# store is swept.
+# the first sweep after resume. Scopes on one database of one Dolt server (a
+# rig bound to the city store) are swept once, by the first of them. A shared
+# database name alone does not make them one, because servers on two endpoints
+# may both use it: the server has to give itself the same name too (scope_bd.sh).
+# A store whose server is not known, such as an embedded one, is always swept: a
+# gate counted twice does less harm than a timer that never ends.
+#
+# A timer check that fails in one store is reported on stderr naming the store;
+# that store's gh gates and the other stores still get their turn, and the run
+# exits non-zero with a last stderr line naming every failed store. A store gc
+# will not scope for bd is skipped with a notice and does not fail the run. A
+# run that cannot list the rigs (gc rig list fails, or jq is missing) fails
+# after the city store is swept.
 #
 # Time: each store has GC_GATE_SWEEP_STORE_TIMEOUT_SECS (default 30) to answer
 # the database probe and its timer check. One that does not is ended, named as
@@ -83,7 +87,7 @@ RUN_BUDGET_SECS="${GC_GATE_SWEEP_RUN_BUDGET_SECS:-240}"
 case "$RUN_BUDGET_SECS" in '' | *[!0-9]* | 0*) RUN_BUDGET_SECS=240 ;; esac
 
 FAILED_SCOPES=""
-SWEPT_DBS=" "
+SWEPT_STORES=" "
 # TIMER_ROWS holds one "<gh?>|<scope label>|<timer result>" line per store in
 # sweep order; gh? is 1 when the store's gh gates are still to be checked or
 # counted.
@@ -177,24 +181,30 @@ add_row() {
 }
 
 # timer_job checks the timer gates of the current scope and writes
-# "<state>|<timer result>|<database>" to RESULT; state is ok, failed or skip.
-# It first asks bd which database backs the scope, and a database already
-# swept this run is not swept again, so the report counts no gate twice. A
-# store gc will not point bd at (a non-bd beads provider, or a rig with no path
-# binding on this site) holds no bd gates, so it is named as skipped rather than
-# failed. Any other failed probe leaves the database unknown (bd serves `sql`
+# "<state>|<timer result>|<store>" to RESULT; state is ok, failed or skip, and
+# store is the scope's database and server, or empty when they are not known.
+# It first asks bd for them, and a store already swept this run is not swept
+# again, so the report counts no gate twice.
+#
+# A store gc will not point bd at (a non-bd beads provider, or a rig with no
+# path binding on this site) holds no bd gates, so it is named as skipped rather
+# than failed. Any other failed probe leaves the store unknown (bd serves `sql`
 # against a Dolt server, not an embedded store, and the store may be
-# unreachable), and the store is swept anyway: its gate checks say whether bd
-# can reach it.
+# unreachable), and it is swept anyway: its gate checks say whether bd can
+# reach it.
 timer_job() {
     local rc=0
-    if scope_resolve_db; then
-        case "$SWEPT_DBS" in
-            *" $SCOPE_DB "*)
-                echo "skip|shares a store named before it|" >"$RESULT"
-                return 0
-                ;;
-        esac
+    local store=""
+    if scope_resolve_db endpoint; then
+        if [ -n "$SCOPE_ENDPOINT" ]; then
+            store="$SCOPE_DB,$SCOPE_ENDPOINT"
+            case "$SWEPT_STORES" in
+                *" $store "*)
+                    echo "skip|shares a store named before it|" >"$RESULT"
+                    return 0
+                    ;;
+            esac
+        fi
     elif [ "$SCOPE_NOT_BD" -eq 1 ]; then
         echo "gate-sweep: $SCOPE_LABEL is not a bd bead store; no gates to check there"
         echo "skip|not a bd store|" >"$RESULT"
@@ -210,11 +220,11 @@ timer_job() {
     fi
     check_gates timer || rc=$?
     if [ "$rc" -eq 0 ]; then
-        echo "ok|$SEEN|$SCOPE_DB" >"$RESULT"
+        echo "ok|$SEEN|$store" >"$RESULT"
         return 0
     fi
     echo "gate-sweep: timer gate check failed in $SCOPE_LABEL (exit $rc)" >&2
-    echo "failed|$SEEN|$SCOPE_DB" >"$RESULT"
+    echo "failed|$SEEN|$store" >"$RESULT"
 }
 
 # sweep_timers checks the timer gates of the scope scope_select made current.
@@ -225,7 +235,7 @@ sweep_timers() {
     local rc=0
     local state=""
     local seen=""
-    local db=""
+    local store=""
     if ! take_time "$STORE_TIMEOUT_SECS"; then
         echo "gate-sweep: $SCOPE_LABEL was not reached in the run's ${RUN_BUDGET_SECS}s; its gates were not checked this run" >&2
         FAILED_SCOPES="$FAILED_SCOPES $SCOPE_LABEL"
@@ -239,8 +249,8 @@ sweep_timers() {
         add_row 0 "no answer within ${JOB_SECS}s"
         return 0
     fi
-    IFS='|' read -r state seen db <"$RESULT" || true
-    [ -z "$db" ] || SWEPT_DBS="$SWEPT_DBS$db "
+    IFS='|' read -r state seen store <"$RESULT" || true
+    [ -z "$store" ] || SWEPT_STORES="$SWEPT_STORES$store "
     case "$state" in
         ok) add_row 1 "$seen" ;;
         skip) add_row 0 "$seen" ;;

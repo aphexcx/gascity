@@ -23,6 +23,7 @@ SCOPE_KIND=""
 SCOPE_RIG=""
 SCOPE_LABEL=""
 SCOPE_DB=""
+SCOPE_ENDPOINT=""
 SCOPE_LAST_ERROR=""
 # SCOPE_NOT_BD is 1 when gc reports that the scope's beads provider is not bd
 # (a file- or exec-backed store): there is nothing for these orders to do
@@ -46,12 +47,13 @@ core_rig_names() {
     printf '%s\n' "$raw" | jq -r --arg rigs "${1:-all}" '.rigs[]? | select((.hq // false) == false and ($rigs != "active" or (.suspended // false) == false)) | .name // empty' 2>/dev/null
 }
 
-# scope_select <city|rig> [rig-name] makes a scope current. SCOPE_DB is left
-# empty; scope_resolve_db asks bd for it.
+# scope_select <city|rig> [rig-name] makes a scope current. SCOPE_DB and
+# SCOPE_ENDPOINT are left empty; scope_resolve_db asks bd for them.
 scope_select() {
     SCOPE_KIND="$1"
     SCOPE_RIG=""
     SCOPE_DB=""
+    SCOPE_ENDPOINT=""
     SCOPE_LABEL="city"
     if [ "$SCOPE_KIND" = "rig" ]; then
         SCOPE_RIG="$2"
@@ -101,18 +103,32 @@ $query
     scope_bd sql "--$format" "$query"
 }
 
-# scope_resolve_db asks bd which database backs the current scope and stores
-# it in SCOPE_DB. The name labels archive directories and anomalies and feeds
-# the workflow-root store-ref comparison; nothing dials it.
+# scope_resolve_db [endpoint] asks bd which database backs the current scope and
+# stores it in SCOPE_DB. The name labels archive directories and anomalies and
+# feeds the workflow-root store-ref comparison; nothing dials it.
+#
+# The name does not tell stores apart: servers on two endpoints may each serve a
+# database of that name. A caller that passes "endpoint" also gets the name the
+# answering server gives itself, "<host>,<port>,<server id>", in SCOPE_ENDPOINT.
+# Two scopes are one store when SCOPE_DB and SCOPE_ENDPOINT are both equal. It
+# takes all three parts: Dolt servers one user runs on one machine can share the
+# id, and servers in containers can share the host name and the port.
+# SCOPE_ENDPOINT stays empty when a part is missing or is no plain name or
+# number, as the "<nil>" bd prints for a NULL. A server that does not know one of
+# the variables fails the call.
 scope_resolve_db() {
     local out
     local db
+    local endpoint=""
+    local query="SELECT DATABASE()"
+    [ "${1:-}" != "endpoint" ] || query="SELECT DATABASE(), @@hostname, @@port, @@server_uuid"
     SCOPE_DB=""
+    SCOPE_ENDPOINT=""
     SCOPE_LAST_ERROR=""
     SCOPE_NOT_BD=0
     local err_file
     err_file="${SCOPE_ERR_FILE:-$(mktemp)}"
-    if ! out=$(scope_sql_read csv "SELECT DATABASE()" 2>"$err_file"); then
+    if ! out=$(scope_sql_read csv "$query" 2>"$err_file"); then
         out="$(cat "$err_file" 2>/dev/null) $out"
         rm -f "$err_file"
         SCOPE_LAST_ERROR="$out"
@@ -123,6 +139,10 @@ scope_resolve_db() {
     fi
     rm -f "$err_file"
     db=$(printf '%s\n' "$out" | tail -n 1 | tr -d '\r')
+    if [ "${1:-}" = "endpoint" ]; then
+        endpoint="${db#*,}"
+        db="${db%%,*}"
+    fi
     case "$db" in
         '' | *[!A-Za-z0-9_-]* | -*)
             SCOPE_LAST_ERROR="bd reported an unusable database name: $db"
@@ -130,6 +150,10 @@ scope_resolve_db() {
             ;;
     esac
     SCOPE_DB="$db"
+    case "$endpoint" in
+        *[!A-Za-z0-9.,_-]* | ,* | *,,* | *,) ;;
+        *,*,*) SCOPE_ENDPOINT="$endpoint" ;;
+    esac
 }
 
 # scope_bd_each_chunk <chunk-size> <ids-file> <verb> [flags...] runs

@@ -246,6 +246,69 @@ func TestGateSweepEndsAnExpiredTimerGateInARigInOnePass(t *testing.T) {
 	requireGateSweepSeen(t, stdout, "city: 1 timer, 0 gh; rig:api: 2 timer, 1 gh left to wait-sweep; rig:web: 0 timer, 0 gh")
 }
 
+// requireSameNamedStoreSwept sweeps a city once whose store first ("city" or
+// "rig:api") and whose rig web each keep a database named "beads", on the
+// servers firstServer and webServer. It fails unless the expired timer gate in
+// web ended and the report gives web's own count.
+func requireSameNamedStoreSwept(t *testing.T, first, firstServer, webServer string) {
+	t.Helper()
+	city := newGateSweepCity(t, 30, "api", "web")
+	city.env["FAKE_SCOPE_DBS"] = "city=citydb rig:api=apidb rig:web=beads " + first + "=beads"
+	city.env["FAKE_SCOPE_ENDPOINTS"] = first + "=" + firstServer + " rig:web=" + webServer
+	city.put(t, "rig:web", sweepGate{"web-expired", "timer", -time.Hour})
+
+	stdout, stderr, err := city.sweep()
+	if err != nil {
+		t.Fatalf("gate-sweep: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	requireGateSweepChecked(t, readGateSweepLog(t, city.bdLog), "city", "rig:api", "rig:web")
+	if open := city.open(t, "rig:web"); open != "" {
+		t.Errorf("open gates in rig web = %q, want none: its timer had expired", open)
+	}
+	requireGateSweepSeen(t, stdout, "city: 0 timer, 0 gh; rig:api: 0 timer, 0 gh; rig:web: 1 timer, 0 gh")
+}
+
+// TestGateSweepSweepsSameNamedDatabasesOnTwoEndpoints verifies that two stores
+// on different servers are both swept when their databases carry one name: a
+// store taken for another one is swept on no pass, so its timers never end.
+// Every part of a server's name for itself counts. Servers one user runs on one
+// machine share the id, and only the port tells them apart; servers in
+// containers can share the host name and the port, and only the id does.
+func TestGateSweepSweepsSameNamedDatabasesOnTwoEndpoints(t *testing.T) {
+	for _, first := range []string{"city", "rig:api"} {
+		for _, tc := range []struct{ name, webServer string }{
+			{"another host", "other.example.test,3307,id-1"},
+			{"another port", "db.example.test,3308,id-1"},
+			{"another id", "db.example.test,3307,id-2"},
+		} {
+			t.Run(first+" and rig:web on "+tc.name, func(t *testing.T) {
+				requireSameNamedStoreSwept(t, first, "db.example.test,3307,id-1", tc.webServer)
+			})
+		}
+	}
+}
+
+// TestGateSweepSweepsAStoreWhoseEndpointIsNotTold verifies that a store is
+// swept although a store before it has a database of the same name, when the
+// server of either does not say which one it is: nothing then shows that the
+// two are one store.
+func TestGateSweepSweepsAStoreWhoseEndpointIsNotTold(t *testing.T) {
+	const told = "db.example.test,3307,id-1"
+	for _, tc := range []struct{ name, firstServer, webServer string }{
+		{"second server fails the question", told, "unknown"},
+		{"first server fails the question", "unknown", told},
+		{"both servers fail the question", "unknown", "unknown"},
+		{"both servers have no id", "db.example.test,3307,", "db.example.test,3307,"},
+		{"both servers have a null id", "db.example.test,3307,<nil>", "db.example.test,3307,<nil>"},
+		{"both servers have no host", ",3307,id-1", ",3307,id-1"},
+		{"both servers have no port", "db.example.test,,id-1", "db.example.test,,id-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireSameNamedStoreSwept(t, "rig:api", tc.firstServer, tc.webServer)
+		})
+	}
+}
+
 // TestGateSweepAsksGitHubNothingAboutARigsGates verifies that a pass spends no
 // GitHub call on a rig: its expired timer ends, its GitHub gates of either
 // kind are only counted, and gh is called for the city's own gate alone.
