@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,8 +23,10 @@ import (
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
+	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/storeref"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // A stopped city must let go of its store. The supervisor's stop of one city
@@ -656,6 +661,870 @@ func TestBackstopPassesReadNoLegAfterTheStop(t *testing.T) {
 	})
 }
 
+// goneTicketStore is the city's store as a cache sees it when its Dolt server
+// is taken away under a stop. Its live open list leaves the missing tickets
+// out, as bd leaves out the deferred and blocked tickets the cache files under
+// "open", so the cache asks for each of them by id. Such a read is held in
+// flight until gone closes, and then takes goneReadCost and fails.
+type goneTicketStore struct {
+	beads.Store
+
+	missing     map[string]struct{}
+	entered     chan struct{}
+	enteredOnce sync.Once
+	gone        chan struct{}
+	lateReads   atomic.Int32 // reads begun once the store was gone
+}
+
+// goneReadCost is what one read of a store that is gone costs. Reading every
+// missing ticket at that cost outlasts goneStopGrace, the city's grace.
+const (
+	goneReadCost  = 300 * time.Millisecond
+	goneTickets   = 40
+	goneStopGrace = testutil.GoroutineRaceTimeout
+
+	// goneLateReads is how many reads may begin once the store is gone: each
+	// of the city's live open lists may have passed its last look at the stop
+	// as the order came. A refresh that walks on begins goneTickets-1.
+	goneLateReads = 3
+)
+
+func newGoneTicketStore(t *testing.T) *goneTicketStore {
+	t.Helper()
+	s := &goneTicketStore{
+		Store:   beads.NewMemStore(),
+		missing: make(map[string]struct{}, goneTickets),
+		entered: make(chan struct{}),
+		gone:    make(chan struct{}),
+	}
+	for range goneTickets {
+		b, err := s.Create(beads.Bead{Title: "a ticket the live open list leaves out"})
+		if err != nil {
+			t.Fatalf("create ticket: %v", err)
+		}
+		s.missing[b.ID] = struct{}{}
+	}
+	return s
+}
+
+func (s *goneTicketStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	items, err := s.Store.List(q)
+	if err != nil || !q.Live || q.Status != "open" {
+		return items, err
+	}
+	return slices.DeleteFunc(items, func(b beads.Bead) bool {
+		_, missing := s.missing[b.ID]
+		return missing
+	}), nil
+}
+
+func (s *goneTicketStore) Get(id string) (beads.Bead, error) {
+	if _, missing := s.missing[id]; !missing {
+		return s.Store.Get(id)
+	}
+	select {
+	case <-s.gone:
+		s.lateReads.Add(1)
+	default:
+	}
+	s.enteredOnce.Do(func() { close(s.entered) })
+	<-s.gone
+	<-time.After(goneReadCost)
+	return beads.Bead{}, fmt.Errorf("getting bead %q: Dolt server unreachable", id)
+}
+
+// TestCityStopLeavesTheCacheRefresh is a controller ordered to stop while its
+// cache reads, one by one, the tickets a live list left out, with the store
+// taken away under it. Each of those reads fails slowly, and they are enough
+// to outlast the city's grace, so a refresh that walks on holds run() until
+// the supervisor forces the stop and gc stop reports a timeout. The refresh
+// must end with the read in flight, and the city must exit inside its grace.
+func TestCityStopLeavesTheCacheRefresh(t *testing.T) {
+	store := newGoneTicketStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cr := newStopSweepCity(t, wrapWithCachingStore(ctx, store, nil, true), events.NewFake())
+	cr.cfg.Daemon.ShutdownTimeout = goneStopGrace.String()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cr.run(ctx)
+	}()
+	awaitClose(t, store.entered, "the cache's read of the first missing ticket")
+
+	mc := &managedCity{cr: cr, name: "test-city", done: done, cancel: func() {
+		cancel()
+		close(store.gone)
+	}}
+	var stderr bytes.Buffer
+	start := time.Now()
+	err := stopManagedCity(mc, cr.cityPath, &stderr)
+	t.Logf("stopped in %s, %d of %d missing tickets read after the stop", time.Since(start).Round(time.Millisecond), store.lateReads.Load(), goneTickets)
+	if err != nil {
+		t.Errorf("stopManagedCity: %v", err)
+	}
+	if strings.Contains(stderr.String(), "did not exit") {
+		t.Errorf("the city outlived its %s grace:\n%s", goneStopGrace, stderr.String())
+	}
+	if got := store.lateReads.Load(); got > goneLateReads {
+		t.Errorf("the cache began %d reads of a store that was gone, want at most %d", got, goneLateReads)
+	}
+}
+
+// stopLoopTickets is how many tickets each of the tick's loops finds in the
+// tests below, enough that a loop that walks on past the stop stands out from
+// the calls the ticket in hand still has to make.
+const stopLoopTickets = 12
+
+// errStopLoopStoreGone is what a stopLoopStore answers once it is gone.
+var errStopLoopStoreGone = errors.New("dolt server unreachable")
+
+// stopLoopStore is a city's store under one of the tick's ticket loops. It
+// knows a ticket of that loop by the call the loop makes for each, and orders
+// the city's stop during the first such call. With gone set the store goes
+// away with the order: that call and every later one fail.
+type stopLoopStore struct {
+	beads.Store
+
+	op, prefix string // the loop's call for one ticket, and that ticket's id prefix
+	stop       context.CancelFunc
+	gone       bool
+
+	mu        sync.Mutex
+	handled   map[string]struct{} // tickets the loop handled
+	ordered   bool
+	lateCalls int // calls of the methods below begun after the order, whichever loop made them
+}
+
+// newStopLoopStore watches backing for calls of op that name a ticket whose id
+// starts with prefix.
+func newStopLoopStore(backing beads.Store, op, prefix string, gone bool, stop context.CancelFunc) *stopLoopStore {
+	return &stopLoopStore{
+		Store: backing, op: op, prefix: prefix, gone: gone, stop: stop,
+		handled: make(map[string]struct{}),
+	}
+}
+
+// order gives the stop order from outside the loop's own calls.
+func (s *stopLoopStore) order() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ordered = true
+	s.stop()
+}
+
+func (s *stopLoopStore) call(op string, ids ...string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ordered {
+		s.lateCalls++
+	}
+	if op == s.op {
+		for _, id := range ids {
+			if strings.HasPrefix(id, s.prefix) {
+				s.handled[id] = struct{}{}
+				s.ordered = true
+				s.stop()
+			}
+		}
+	}
+	if s.gone && s.ordered {
+		return errStopLoopStoreGone
+	}
+	return nil
+}
+
+// counts returns how many tickets the loop handled and how many calls reached
+// the store after the stop.
+func (s *stopLoopStore) counts() (handled, lateCalls int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.handled), s.lateCalls
+}
+
+func (s *stopLoopStore) Get(id string) (beads.Bead, error) {
+	if err := s.call("Get", id); err != nil {
+		return beads.Bead{}, err
+	}
+	return s.Store.Get(id)
+}
+
+func (s *stopLoopStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if err := s.call("List", ""); err != nil {
+		return nil, err
+	}
+	return s.Store.List(q)
+}
+
+func (s *stopLoopStore) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if err := s.call("ListByMetadata"); err != nil {
+		return nil, err
+	}
+	return s.Store.ListByMetadata(filters, limit, opts...)
+}
+
+func (s *stopLoopStore) Children(parentID string, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if err := s.call("Children", parentID); err != nil {
+		return nil, err
+	}
+	return s.Store.Children(parentID, opts...)
+}
+
+func (s *stopLoopStore) DepList(id, direction string) ([]beads.Dep, error) {
+	if err := s.call("DepList", id); err != nil {
+		return nil, err
+	}
+	return s.Store.DepList(id, direction)
+}
+
+func (s *stopLoopStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	if err := s.call("CloseAll", ids...); err != nil {
+		return 0, err
+	}
+	return s.Store.CloseAll(ids, metadata)
+}
+
+func (s *stopLoopStore) Delete(id string) error {
+	if err := s.call("Delete", id); err != nil {
+		return err
+	}
+	return s.Store.Delete(id)
+}
+
+// stopLoopCleanupTTL is the wisp and read-mail retention of the cleanup test.
+// Tickets aged past it are collected; tickets younger than it and older than
+// wispGCCloseAbandonedTTL are only closed.
+const stopLoopCleanupTTL = 72 * time.Hour
+
+// seedStopLoopCleanup returns a store with stopLoopTickets tickets for every
+// loop of the wisp cleanup that works on the city's own store.
+func seedStopLoopCleanup(now time.Time) beads.Store {
+	idle, aged := now.Add(-36*time.Hour), now.Add(-100*time.Hour)
+	workflow := func() map[string]string {
+		return map[string]string{
+			beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+			beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+		}
+	}
+	ownedBy := func(root string) map[string]string {
+		return map[string]string{beadmeta.RootBeadIDMetadataKey: root}
+	}
+	var seed []beads.Bead
+	for i := 1; i <= stopLoopTickets; i++ {
+		id := func(kind string) string { return fmt.Sprintf("%s-%02d", kind, i) }
+		seed = append(seed,
+			makeGCBeadWithMetadata(id("spec-root"), idle, "closed", "task", workflow()),
+			makeGCBeadWithMetadata(id("spec"), idle, "open", "spec", ownedBy(id("spec-root"))),
+			makeGCBeadWithMetadata(id("member-root"), idle, "closed", "task", workflow()),
+			makeGCBeadWithMetadata(id("member-step"), idle, "open", "task", ownedBy(id("member-root"))),
+			makeGCBeadWithMetadata(id("idle-root"), idle, "open", "task", workflow()),
+			makeGCBeadWithMetadata(id("idle-step"), idle, "closed", "task", ownedBy(id("idle-root"))),
+			makeGCBeadWithMetadata(id("expired-root"), aged, "closed", "task", workflow()),
+			makeGCOrphanWisp(id("orphan"), aged, id("gone-root")),
+			makeGCMessageWisp(id("read-mail"), aged, map[string]string{mail.ReadMetadataKey: "true"}),
+		)
+	}
+	return beads.NewMemStoreFrom(0, seed, nil)
+}
+
+// TestCityStopLeavesTheWispCleanup is a city ordered to stop while its tick is
+// partway through the wisp cleanup, in each of the cleanup's loops in turn. The
+// ticket in hand is finished and no further one is begun, by that loop or by
+// the cleanup's later ones. A store gone after the order is not asked again.
+func TestCityStopLeavesTheWispCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		op, prefix string
+	}{
+		{"looking up a spec sidecar's root", "Get", "spec-root-"},
+		{"closing a closed root's spec sidecars", "CloseAll", "spec-"},
+		{"closing a closed root's members", "CloseAll", "member-step-"},
+		{"weighing an idle open root", "Get", "idle-root-"},
+		{"deleting an expired root", "Delete", "expired-root-"},
+		{"looking up an orphan's root", "Get", "gone-root-"},
+		{"deleting read mail", "Delete", "read-mail-"},
+	} {
+		for _, gone := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/store gone=%t", tc.name, gone), func(t *testing.T) {
+				t.Setenv(fsPressureThresholdEnv, "100")
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				store := newStopLoopStore(seedStopLoopCleanup(time.Now()), tc.op, tc.prefix, gone, cancel)
+				cr := newReapTickRuntime(t.TempDir(), &config.City{}, beads.NewMemStore(), io.Discard)
+				cr.standaloneCityStore = store
+				cr.wg = newWispGC(time.Hour, stopLoopCleanupTTL, stopLoopCleanupTTL)
+				cr.trace = newSessionReconcilerTracer(cr.cityPath, cr.cityName, io.Discard)
+				var logged bytes.Buffer
+				prevLog := log.Writer()
+				log.SetOutput(&logged)
+				defer log.SetOutput(prevLog)
+
+				tickOnce(ctx, cr)
+				log.SetOutput(prevLog)
+
+				handled, lateCalls := store.counts()
+				t.Logf("%d of %d tickets handled, %d store calls after the stop", handled, stopLoopTickets, lateCalls)
+				if handled != 1 {
+					t.Errorf("the cleanup handled %d of %d tickets, want 1 (the one in hand at the stop)", handled, stopLoopTickets)
+				}
+				if left := stopLoopTickets - 1; lateCalls >= left {
+					t.Errorf("the cleanup made %d store calls after the stop, want fewer than the %d tickets it had left", lateCalls, left)
+				}
+				if gone && lateCalls != 0 {
+					t.Errorf("the cleanup asked a store that was gone %d more times, want 0", lateCalls)
+				}
+				if !stoppedPhases(t, cr)["wisp_gc"] {
+					t.Error("the tick's trace has the cleanup as a whole pass")
+				}
+				if !strings.Contains(logged.String(), "ordered to stop") {
+					t.Errorf("the cleanup did not say that the stop cut its counts short; it logged:\n%s", logged.String())
+				}
+			})
+		}
+	}
+}
+
+// stoppedPhases reads back the trace of cr's tick and returns, by name, the
+// phases at whose end the city had been ordered to stop.
+func stoppedPhases(t *testing.T, cr *CityRuntime) map[string]bool {
+	t.Helper()
+	if err := cr.trace.Close(); err != nil {
+		t.Fatalf("closing the trace: %v", err)
+	}
+	records, err := ReadTraceRecords(traceCityRuntimeDir(cr.cityPath), TraceFilter{})
+	if err != nil {
+		t.Fatalf("reading the trace: %v", err)
+	}
+	stopped := make(map[string]bool)
+	for _, r := range records {
+		if name, ok := r.Fields["operation_name"].(string); ok && r.Fields["stopped"] == true {
+			stopped[name] = true
+		}
+	}
+	return stopped
+}
+
+// TestCityStopLeavesTheSessionPurge is the cleanup's one loop over a store of
+// its own, the relocated session ledger. A stop that lands while it deletes one
+// closed session leaves the others, and the purge's place is after that one.
+func TestCityStopLeavesTheSessionPurge(t *testing.T) {
+	t.Setenv("GC_INFRA_SESSION_PURGE_AGE", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	now := time.Now()
+	var closed []beads.Bead
+	for i := 1; i <= stopLoopTickets; i++ {
+		at := now.Add(-2*infraSessionPurgeAgeDefault + time.Duration(i)*time.Minute)
+		closed = append(closed, closedSessionPurgeBead(fmt.Sprintf("gcs-%02d", i), "session", at))
+	}
+	ledger := newStopLoopStore(beads.NewMemStoreFrom(0, closed, nil), "Delete", "gcs-", false, cancel)
+	wg := newWispGC(time.Hour, stopLoopCleanupTTL, 0)
+
+	purged, err := wg.runGC(ctx, beads.GraphStore{Store: beads.NewMemStore()}, beads.SessionStore{Store: ledger}, beads.MailStore{}, now)
+	if err != nil {
+		t.Errorf("runGC: %v", err)
+	}
+	if handled, _ := ledger.counts(); handled != 1 || purged != 1 {
+		t.Errorf("the purge handled %d of %d sessions and reported %d, want 1 and 1 (the one in hand at the stop)", handled, stopLoopTickets, purged)
+	}
+	if at := wg.(*memoryWispGC).sessionPurgeCursor; at == nil || at.ID != "gcs-01" {
+		t.Errorf("the purge would resume after %+v, want after gcs-01", at)
+	}
+
+	// Stopped before it looks at any session, the purge has not moved.
+	place := &beads.SeekBoundary{CreatedAt: closed[4].CreatedAt, ID: closed[4].ID}
+	purged, next, err := purgeClosedInfraSessionsPage(ctx, ledger, now, infraSessionPurgeAgeDefault, 0, 0, place)
+	if purged != 0 || err != nil || next != place {
+		t.Errorf("a purge begun after the stop = (%d, %+v, %v), want its place %+v kept", purged, next, err, place)
+	}
+}
+
+// TestStoppedCityBeginsNoWispCleanup is the order that comes earlier in the
+// same tick: a due cleanup asks the store nothing and is still due.
+func TestStoppedCityBeginsNoWispCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	now := time.Now()
+	store := newStopLoopStore(seedStopLoopCleanup(now), "", "", false, cancel)
+	wg := newWispGC(time.Hour, stopLoopCleanupTTL, stopLoopCleanupTTL)
+	store.order()
+
+	purged, err := wg.runGC(ctx, beads.GraphStore{Store: store}, beads.SessionStore{Store: store}, beads.MailStore{Store: store}, now)
+	if purged != 0 || err != nil {
+		t.Errorf("runGC after the stop = (%d, %v), want (0, nil)", purged, err)
+	}
+	if _, lateCalls := store.counts(); lateCalls != 0 {
+		t.Errorf("the cleanup made %d store calls after the stop, want 0", lateCalls)
+	}
+	if !wg.shouldRun(now) {
+		t.Error("a cleanup that did not run counts as run")
+	}
+}
+
+// TestCityStopSkipsTheSessionPurge is a stop in the last sweep before the
+// session ledger's, with both on a store that is gone: the ledger is not asked.
+func TestCityStopSkipsTheSessionPurge(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	now := time.Now()
+	store := newStopLoopStore(seedStopLoopCleanup(now), "Get", "gone-root-", true, cancel)
+	wg := newWispGC(time.Hour, stopLoopCleanupTTL, 0)
+
+	if _, err := wg.runGC(ctx, beads.GraphStore{Store: store}, beads.SessionStore{Store: store}, beads.MailStore{}, now); !errors.Is(err, errStopLoopStoreGone) {
+		t.Errorf("runGC = %v, want the failed read in hand at the stop", err)
+	}
+	if handled, lateCalls := store.counts(); handled != 1 || lateCalls != 0 {
+		t.Errorf("the cleanup handled %d orphans and made %d store calls after the stop, want 1 and 0", handled, lateCalls)
+	}
+}
+
+// recorderFunc is an events.Recorder that is only its Record.
+type recorderFunc func(events.Event)
+
+func (f recorderFunc) Record(e events.Event) { f(e) }
+
+// ticketReads records the tickets a loop reads by id.
+type ticketReads struct {
+	beads.Store
+	read map[string]struct{}
+}
+
+func (s ticketReads) Get(id string) (beads.Bead, error) {
+	s.read[id] = struct{}{}
+	return s.Store.Get(id)
+}
+
+// TestCityStopLeavesTheWorktreeReaper is a city ordered to stop while its tick
+// is partway through the closed-bead worktree reaper, which the city switched
+// on. What was removed stays removed, no further ticket is read, no further
+// worktree is removed, and none is reported as protected when all that was
+// wrong with it is that the city stopped.
+func TestCityStopLeavesTheWorktreeReaper(t *testing.T) {
+	const worktrees = 3
+	for _, tc := range []struct {
+		name        string
+		worktrees   int
+		op, prefix  string // the store call the stop lands in; none for a stop on the first removal
+		gone        bool
+		wantReads   int
+		wantRemoved int
+	}{
+		{name: "reading a ticket", worktrees: worktrees, op: "Get", prefix: "ga-stop", wantReads: 1},
+		{name: "reading a ticket, store gone", worktrees: worktrees, op: "Get", prefix: "ga-stop", gone: true, wantReads: 1},
+		{name: "reading the last ticket", worktrees: 1, op: "Get", prefix: "ga-stop", wantReads: 1},
+		{name: "looking for borrowers, store gone", worktrees: worktrees, op: "List", gone: true, wantReads: worktrees},
+		{name: "removing a worktree", worktrees: worktrees, wantReads: worktrees, wantRemoved: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cityPath, rigRoot := initReapRig(t)
+			var closed []beads.Bead
+			var paths []string
+			for i := 1; i <= tc.worktrees; i++ {
+				id := fmt.Sprintf("ga-stop%02d", i)
+				closed = append(closed, beads.Bead{ID: id, Status: "closed"})
+				paths = append(paths, addClosedWorktree(t, rigRoot, cityPath, "builder", id))
+			}
+			t.Setenv(fsPressureThresholdEnv, "100")
+			injectLiveness(t, liveWorktreeState{scanned: true})
+			store := newStopLoopStore(beads.NewMemStoreFrom(1, closed, nil), tc.op, tc.prefix, tc.gone, cancel)
+			tickets := ticketReads{Store: store, read: make(map[string]struct{})}
+
+			cfg := reapTestConfig(rigRoot)
+			enabled := true
+			cfg.Daemon = config.DaemonConfig{AutoReapClosedBeadWorktrees: &enabled}
+			var stderr bytes.Buffer
+			cr := newReapTickRuntime(cityPath, cfg, tickets, &stderr)
+			cr.trace = newSessionReconcilerTracer(cityPath, cr.cityName, io.Discard)
+			cr.rec = recorderFunc(func(e events.Event) {
+				if e.Type == events.BeadWorktreeReaped {
+					store.order()
+				}
+			})
+
+			tickOnce(ctx, cr)
+
+			removed := 0
+			for _, path := range paths {
+				if _, err := os.Stat(path); os.IsNotExist(err) {
+					removed++
+				}
+			}
+			if removed != tc.wantRemoved {
+				t.Errorf("the reaper removed %d worktrees, want %d", removed, tc.wantRemoved)
+			}
+			if len(tickets.read) != tc.wantReads {
+				t.Errorf("the reaper read %d of %d tickets, want %d", len(tickets.read), tc.worktrees, tc.wantReads)
+			}
+			if _, lateCalls := store.counts(); lateCalls != 0 {
+				t.Errorf("the reaper made %d store calls after the stop, want 0", lateCalls)
+			}
+			if strings.Contains(stderr.String(), "protecting") {
+				t.Errorf("the reaper reported worktrees it had not judged when the stop came:\n%s", stderr.String())
+			}
+			if !stoppedPhases(t, cr)["reap_closed_bead_worktrees"] {
+				t.Error("the tick's trace has the reaper as a whole pass")
+			}
+		})
+	}
+}
+
+// TestStoppedCityBeginsNoWorktreeReaper is the order that comes earlier in the
+// same tick: the reaper does not scan the host's processes, which can take it
+// longer than the city's whole grace.
+func TestStoppedCityBeginsNoWorktreeReaper(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	scans := 0
+	prev := collectLiveWorktreeStateFn
+	collectLiveWorktreeStateFn = func() liveWorktreeState {
+		scans++
+		return liveWorktreeState{scanned: true}
+	}
+	t.Cleanup(func() { collectLiveWorktreeStateFn = prev })
+	rigs := map[string]beads.Store{reapTestRigName: beads.NewMemStore()}
+
+	report := reapClosedBeadWorktrees(ctx, t.TempDir(), reapTestConfig(t.TempDir()), rigs, nil, false, events.Discard, nil, io.Discard)
+	if scans != 0 || len(report.Reaped)+len(report.Protected) != 0 {
+		t.Errorf("a reaper begun after the stop scanned the processes %d time(s) and reported %+v, want neither", scans, report)
+	}
+}
+
+// TestCityStopLeavesTheAgentHomeCleanup is the reaper's other half, which runs
+// right after it when reaping is switched on: a stop that lands while it reads
+// one agent home's ticket leaves the other homes as they are.
+func TestCityStopLeavesTheAgentHomeCleanup(t *testing.T) {
+	const rig = "ga-rig"
+	homes := []string{"alpha", "bravo", "charlie"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cityPath := t.TempDir()
+	enabled := true
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test", Prefix: "ga"},
+		Daemon:    config.DaemonConfig{AutoReapClosedBeadWorktrees: &enabled},
+	}
+	var closed []beads.Bead
+	var markers []string
+	for i, home := range homes {
+		cfg.Agents = append(cfg.Agents, config.Agent{Name: home, Dir: rig})
+		closed = append(closed, beads.Bead{ID: fmt.Sprintf("ga-stop%02d", i+1), Status: "closed"})
+		marker := filepath.Join(cityPath, ".gc", "worktrees", rig, home, worktreeStaleFileName)
+		if err := os.MkdirAll(filepath.Dir(marker), 0o755); err != nil {
+			t.Fatalf("create home %s: %v", home, err)
+		}
+		if err := os.WriteFile(marker, []byte("stale\n"), 0o644); err != nil {
+			t.Fatalf("mark home %s stale: %v", home, err)
+		}
+		markers = append(markers, marker)
+	}
+	orig := newAgentWorktreeGitProbe
+	t.Cleanup(func() { newAgentWorktreeGitProbe = orig })
+	newAgentWorktreeGitProbe = func(path string) agentWorktreeGitProbe {
+		i := slices.Index(homes, filepath.Base(path))
+		return &fakeAgentWorktreeGit{isRepo: true, currentBranch: closed[i].ID, defaultBranch: "main"}
+	}
+	t.Setenv(fsPressureThresholdEnv, "100")
+	injectLiveness(t, liveWorktreeState{scanned: true})
+	store := newStopLoopStore(beads.NewMemStoreFrom(1, closed, nil), "Get", "ga-stop", false, cancel)
+	cr := newReapTickRuntime(cityPath, cfg, store, io.Discard)
+	cr.standaloneRigStores = map[string]beads.Store{rig: store}
+	cr.trace = newSessionReconcilerTracer(cityPath, cr.cityName, io.Discard)
+
+	tickOnce(ctx, cr)
+
+	if handled, _ := store.counts(); handled != 1 {
+		t.Errorf("the cleanup read %d of %d agent homes' tickets, want 1 (the one in hand at the stop)", handled, len(homes))
+	}
+	reset := 0
+	for _, marker := range markers {
+		if _, err := os.Stat(marker); os.IsNotExist(err) {
+			reset++
+		}
+	}
+	if reset != 1 {
+		t.Errorf("the cleanup reset %d of %d agent homes, want 1 (the one in hand at the stop)", reset, len(homes))
+	}
+	stopped := stoppedPhases(t, cr)
+	if stopped["reap_closed_bead_worktrees"] || !stopped["cleanup_agent_home_worktrees"] {
+		t.Errorf("the tick's trace has %v cut short, want the agent-home cleanup and not the reaper before it", stopped)
+	}
+}
+
+// TestStopOrderRefusesRecovery is the time between a city's stop order and the
+// stop of its bead provider, up to the city's whole shutdown budget. A store
+// read that finds the managed Dolt server gone in that time must not start it
+// again, on either recovery path, and a recovery the order overtakes during
+// its probe must not go on. Reads themselves still run: the stop's own
+// bookkeeping needs the store. TestControllerShutdown and
+// TestSupervisorBootPhasesCoverEveryPostPrepareStep stop a whole city of each
+// hosting and pin that its stop is recorded as an order.
+func TestStopOrderRefusesRecovery(t *testing.T) {
+	prevNow, prevCD := providerRecoverNow, providerRecoverCooldown
+	providerRecoverCooldown = func() time.Duration { return 0 }
+	t.Cleanup(func() { providerRecoverNow, providerRecoverCooldown = prevNow, prevCD })
+	recovers := func(t *testing.T, opsFile string) int {
+		t.Helper()
+		_, n := countOps(readProviderOps(t, opsFile), "health", "recover")
+		return n
+	}
+
+	t.Run("bd retry path", func(t *testing.T) {
+		t.Setenv("GC_BEADS", "bd")
+		cityPath := t.TempDir()
+		writeMinimalCityToml(t, cityPath)
+		writeStopLatchProviderFakes(t, cityPath)
+		t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+		origRunner := beadsExecCommandRunnerWithEnv
+		origRecover := recoverManagedBDCommand
+		origSleep := bdCommandRetrySleep
+		t.Cleanup(func() {
+			beadsExecCommandRunnerWithEnv = origRunner
+			recoverManagedBDCommand = origRecover
+			bdCommandRetrySleep = origSleep
+		})
+		var attempts, recoverCalls int
+		beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner {
+			return func(string, string, ...string) ([]byte, error) {
+				attempts++
+				return nil, errors.New("dial tcp 127.0.0.1:3307: connect: connection refused")
+			}
+		}
+		recoverManagedBDCommand = func(string) error {
+			recoverCalls++
+			return nil
+		}
+		bdCommandRetrySleep = func(time.Duration) {}
+		runner := bdCommandRunnerWithManagedRetry(cityPath, func(string) map[string]string {
+			return map[string]string{"GC_DOLT_PORT": "3307"}
+		})
+
+		_, cancel := newCityContext(cityPath)
+		cancel()
+		if _, err := runner(cityPath, "bd", "show", "gc-1", "--json"); err == nil {
+			t.Fatal("runner error = nil, want the connection failure")
+		}
+		if attempts != 1 {
+			t.Errorf("bd ran %d times for a read after the stop order, want 1: the store is still read, and not retried", attempts)
+		}
+		if recoverCalls != 0 {
+			t.Errorf("a read after the stop order started %d recoveries, want 0", recoverCalls)
+		}
+	})
+
+	t.Run("health path", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeMinimalCityToml(t, cityPath)
+		opsFile := writeStopLatchProviderFakes(t, cityPath)
+		t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+
+		_, cancel := newCityContext(cityPath)
+		cancel()
+		if err := healthBeadsProvider(cityPath); !errors.Is(err, errBeadsProviderStopping) {
+			t.Errorf("healthBeadsProvider() after the stop order = %v, want errBeadsProviderStopping", err)
+		}
+		if err := recoverUnhealthyProviderOwnedScopes(t.Context(), cityPath, []string{cityPath}); !errors.Is(err, errBeadsProviderStopping) {
+			t.Errorf("a provider-owned scope's recovery after the stop order = %v, want errBeadsProviderStopping", err)
+		}
+		// A native store's read that lost its server reopens the store with the
+		// environment resolved here. Resolved without a server, the reopen
+		// fails to dial, which the read takes for a server about to come back
+		// and retries for a minute and a half. The refusal ends the read.
+		cfg := &config.City{Workspace: config.Workspace{Name: "demo"}}
+		if _, err := nativeDoltOpenEnvForScopeContext(t.Context(), cityPath, cfg, cityPath); !errors.Is(err, errBeadsProviderStopping) {
+			t.Errorf("a native reopen's environment after the stop order = %v, want errBeadsProviderStopping", err)
+		}
+		latchBeadsProviderStopped(cityPath)
+		if _, err := nativeDoltOpenEnvForScopeContext(t.Context(), cityPath, cfg, cityPath); !errors.Is(err, errBeadsProviderStopped) {
+			t.Errorf("a native reopen's environment after the provider's stop = %v, want errBeadsProviderStopped", err)
+		}
+		if got := recovers(t, opsFile); got != 0 {
+			t.Errorf("the health path ran %d recover(s) after the stop order, want 0", got)
+		}
+
+		// The city's next run is not the one that was ordered to stop.
+		clearBeadsProviderStopped(cityPath)
+		_, cancelNext := newCityContext(cityPath)
+		defer cancelNext()
+		_ = healthBeadsProvider(cityPath)
+		if got := recovers(t, opsFile); got != 1 {
+			t.Errorf("the city's next run ran %d recover(s) for its failed health, want 1", got)
+		}
+
+		// The earlier run's cancel may be called once more, by its forced stop
+		// or a late socket request. That orders nothing of the next run.
+		cancel()
+		_ = healthBeadsProvider(cityPath)
+		if got := recovers(t, opsFile); got != 2 {
+			t.Errorf("recoveries = %d after the earlier run's cancel was called again, want 2: it stopped the recovery of a running city", got)
+		}
+	})
+
+	// A config reload runs the bead store lifecycle too. One the order
+	// overtakes, or that retries a start the stop ended, must neither start
+	// the provider nor reopen what the stop closed.
+	t.Run("config reload in flight at the order", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeMinimalCityToml(t, cityPath)
+		opsFile := writeStopLatchProviderFakes(t, cityPath)
+		t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+		cfg := &config.City{Workspace: config.Workspace{Name: "demo"}}
+		_, cancel := newCityContext(cityPath)
+		cancel()
+		reload := func(when string) {
+			t.Helper()
+			err := cityRuntimeStartBeadsLifecycle(cityPath, "demo", cfg, io.Discard)
+			if !errors.Is(err, errBeadsProviderStopping) {
+				t.Errorf("the reload's lifecycle %s = %v, want errBeadsProviderStopping", when, err)
+			}
+			if isRetryableManagedDoltLifecycleError(err) {
+				t.Errorf("the reload would retry its refusal %s: %v", when, err)
+			}
+			if err := healthBeadsProvider(cityPath); err == nil {
+				t.Errorf("recovery is open again after the reload %s", when)
+			}
+		}
+		reload("after the order")
+		if err := shutdownBeadsProvider(cityPath); err != nil {
+			t.Fatalf("shutdownBeadsProvider: %v", err)
+		}
+		reload("after the provider's stop")
+		if !beadsProviderStopped(cityPath) {
+			t.Error("the reload lifted the stop latch of a city ordered to stop")
+		}
+		if starts, recoveries := countOps(readProviderOps(t, opsFile), "start", "recover"); starts != 0 || recoveries != 0 {
+			t.Errorf("provider ops: %d start(s), %d recover(s) after the stop order, want none", starts, recoveries)
+		}
+	})
+
+	// A reload's start can wait for the provider slot behind another op, and
+	// the order can come while it waits.
+	t.Run("provider start waiting for its slot at the order", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeMinimalCityToml(t, cityPath)
+		opsFile := writeStopLatchProviderFakes(t, cityPath)
+		t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+		_, cancel := newCityContext(cityPath)
+		release, err := acquireProviderSemaphoreForOp(cityPath, "start")
+		if err != nil {
+			t.Fatalf("taking the provider slot: %v", err)
+		}
+		started := make(chan error, 1)
+		go func() { started <- ensureBeadsProvider(cityPath) }()
+		select {
+		case err := <-started:
+			release()
+			t.Fatalf("the provider start did not wait for its slot (err: %v)", err)
+		case <-time.After(stopSweepHeld):
+		}
+		cancel()
+		release()
+		select {
+		case err := <-started:
+			if !errors.Is(err, errBeadsProviderStopping) {
+				t.Errorf("the start that waited through the stop order = %v, want errBeadsProviderStopping", err)
+			}
+		case <-time.After(hangBudget):
+			t.Fatal("the provider start never returned")
+		}
+		if starts, _ := countOps(readProviderOps(t, opsFile), "start", "recover"); starts != 0 {
+			t.Errorf("the provider was started %d time(s) after the stop order, want 0", starts)
+		}
+	})
+
+	// The refusal is about the city's managed server. A rig served by another
+	// one is still read and written until the stop is done.
+	t.Run("rig with a server of its own", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeMinimalCityToml(t, cityPath)
+		writeStopLatchProviderFakes(t, cityPath)
+		t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+		writeRig := func(name, endpoint string) string {
+			dir := filepath.Join(cityPath, name)
+			if err := os.MkdirAll(filepath.Join(dir, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			body := "issue_prefix: " + name + "\ngc.endpoint_status: verified\n" + endpoint
+			if err := os.WriteFile(filepath.Join(dir, ".beads", "config.yaml"), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}
+		own := writeRig("own", "gc.endpoint_origin: explicit\ndolt.host: rig-db.example.com\ndolt.port: 3308\n")
+		inherited := writeRig("inherited", "gc.endpoint_origin: inherited_city\n")
+		cfg := &config.City{Workspace: config.Workspace{Name: "demo"}, Rigs: []config.Rig{{Name: "own", Path: own}, {Name: "inherited", Path: inherited}}}
+		_, cancel := newCityContext(cityPath)
+		cancel()
+
+		env, err := bdRuntimeEnvForRigWithErrorRecoveryContext(t.Context(), cityPath, cfg, own, true)
+		if err != nil || env["GC_DOLT_HOST"] != "rig-db.example.com" {
+			t.Errorf("a rig with its own server resolved (%q, %v) after the city's stop order, want its server", env["GC_DOLT_HOST"], err)
+		}
+		if _, err := bdRuntimeEnvForRigWithErrorRecoveryContext(t.Context(), cityPath, cfg, inherited, true); !errors.Is(err, errBeadsProviderStopping) {
+			t.Errorf("a rig on the city's server resolved with %v after the stop order, want errBeadsProviderStopping", err)
+		}
+	})
+
+	t.Run("order during the probe", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeMinimalCityToml(t, cityPath)
+		opsFile := writeStopLatchProviderFakes(t, cityPath)
+		t.Cleanup(func() { clearBeadsProviderStopped(cityPath) })
+		// The probe says it has begun and waits for the order to be given.
+		probing, ordered := filepath.Join(t.TempDir(), "probing"), filepath.Join(t.TempDir(), "ordered")
+		for _, fifo := range []string{probing, ordered} {
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatalf("Mkfifo(%q): %v", fifo, err)
+			}
+		}
+		script := gcBeadsBdScriptPath(cityPath)
+		body, err := os.ReadFile(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held := strings.Replace(string(body), "  health)\n", fmt.Sprintf("  health)\n    : > %q\n    read -r _ < %q || true\n", probing, ordered), 1)
+		if err := os.WriteFile(script, []byte(held), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, cancel := newCityContext(cityPath)
+		given := make(chan error, 1)
+		go func() {
+			if _, err := os.ReadFile(probing); err != nil {
+				given <- err
+				return
+			}
+			cancel()
+			given <- os.WriteFile(ordered, []byte("\n"), 0o600)
+		}()
+		reserved := false
+		providerRecoverNow = func() time.Time {
+			reserved = true
+			return time.Now()
+		}
+		t.Cleanup(func() { providerRecoverNow = prevNow })
+
+		if err := healthBeadsProvider(cityPath); !errors.Is(err, errBeadsProviderStopping) {
+			t.Errorf("healthBeadsProvider() overtaken by the stop order = %v, want errBeadsProviderStopping", err)
+		}
+		select {
+		case err := <-given:
+			if err != nil {
+				t.Fatalf("giving the order during the probe: %v", err)
+			}
+		case <-time.After(hangBudget):
+			t.Fatal("the health path ran no probe")
+		}
+		if got := recovers(t, opsFile); got != 0 {
+			t.Errorf("the health path ran %d recover(s) after the stop order, want 0", got)
+		}
+		if reserved {
+			t.Error("the refused recovery took the recover cooldown, which the city's next start may need")
+		}
+	})
+}
+
 // TestCityRecoveryWhileRunningAndAfterARestart is what the stop latch leaves
 // alone. A running city whose managed Dolt server died still recovers it, on
 // both recovery paths; a stopped city refuses; and the same city, started
@@ -790,6 +1659,8 @@ func TestStoppedCityStartedAgainPassesItsStoreAheadCheck(t *testing.T) {
 	opsLog := filepath.Join(t.TempDir(), "provider-ops.log")
 	t.Setenv("GC_BEADS", "exec:"+writeSpyScript(t, opsLog))
 
+	_, cancel := newCityContext(cityPath)
+	cancel()
 	if err := shutdownBeadsProvider(cityPath); err != nil {
 		t.Fatalf("shutdownBeadsProvider: %v", err)
 	}
@@ -804,6 +1675,9 @@ func TestStoppedCityStartedAgainPassesItsStoreAheadCheck(t *testing.T) {
 	}
 	if beadsProviderStopped(cityPath) {
 		t.Fatal("the city started again kept its stop latch")
+	}
+	if beadsProviderStopOrdered(cityPath) {
+		t.Fatal("the city started again kept the stop order of its earlier run")
 	}
 }
 

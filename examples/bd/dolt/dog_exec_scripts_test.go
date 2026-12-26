@@ -5771,9 +5771,9 @@ esac
 exit 0
 `)
 
-	// LATENCY_WARN_S=0 makes the latency check fire on every run because
-	// PROBE_END - PROBE_START >= 0 always. That guarantees the advisory
-	// mail path executes regardless of probe duration.
+	// LATENCY_WARN_S=0 with a clock that moves on makes the latency check fire
+	// on every run, so the advisory mail path always executes.
+	writeDogClock(t, binDir, 5)
 	out := runDogScript(t, "mol-dog-doctor.sh", binDir, cityPath, dataDir, "GC_DOCTOR_LATENCY_WARN_S=0")
 	if !strings.Contains(out, "server: ok") {
 		t.Fatalf("doctor should report server ok when probe succeeds, output:\n%s", out)
@@ -5788,6 +5788,26 @@ exit 0
 	if !strings.Contains(string(gcLog), "mail send human -s Dolt health advisory [MEDIUM]") {
 		t.Fatalf("advisory escalation must use the generic default recipient, log:\n%s", gcLog)
 	}
+}
+
+// writeDogClock writes a fake date whose millisecond clock moves by stepMS at
+// each reading, so the doctor's probe latency is exactly stepMS. A CI runner's
+// wall clock can step back during the probe; a test that rests on the latency
+// must not. Every other date call goes to the real date.
+func writeDogClock(t *testing.T, binDir string, stepMS int) {
+	t.Helper()
+	realDate, err := exec.LookPath("date")
+	if err != nil {
+		t.Fatalf("find date: %v", err)
+	}
+	writeExecutable(t, filepath.Join(binDir, "date"), fmt.Sprintf(`#!/bin/sh
+if [ "$*" != "+%%s%%3N" ]; then
+  exec %s "$@"
+fi
+readings=%s
+echo x >> "$readings"
+echo $((1798187000000 + $(wc -l < "$readings") * %d))
+`, shellQuote(realDate), shellQuote(filepath.Join(binDir, "clock-readings")), stepMS))
 }
 
 // writeDogHealthyFakeDolt writes a fake dolt whose probes all succeed with
@@ -5846,7 +5866,9 @@ func TestDoctorScriptAdvisorySweepPrecedesFreshSend(t *testing.T) {
 	gcLogPath := writeDogFakeGC(t, binDir)
 	writeDogHealthyFakeDolt(t, binDir)
 
-	// LATENCY_WARN_S=0 forces the advisory path on every run.
+	// LATENCY_WARN_S=0 forces the advisory path on every run, also for a probe
+	// that takes less than a millisecond.
+	writeDogClock(t, binDir, 0)
 	out := runDogScript(t, "mol-dog-doctor.sh", binDir, cityPath, dataDir, "GC_DOCTOR_LATENCY_WARN_S=0")
 	if !strings.Contains(out, "server: ok") {
 		t.Fatalf("doctor should report server ok when probe succeeds, output:\n%s", out)
@@ -5884,6 +5906,7 @@ func TestDoctorScriptHealthySweepsRecordedAdvisory(t *testing.T) {
 		t.Fatalf("seed advisory state: %v", err)
 	}
 
+	writeDogClock(t, binDir, 5)
 	out := runDogScript(t, "mol-dog-doctor.sh", binDir, cityPath, dataDir,
 		"GC_DOCTOR_ADVISORY_STATE_FILE="+statePath)
 	if !strings.Contains(out, "server: ok") {
@@ -5942,6 +5965,7 @@ func TestDoctorScriptSuppressedTickSkipsSweepAndSend(t *testing.T) {
 	// "latency " (trailing space) is the exact signature a latency-only warning
 	// run records; seeding it makes the LATENCY_WARN_S=0 run below a suppressed
 	// repeat tick.
+	writeDogClock(t, binDir, 5)
 	if err := os.WriteFile(statePath, []byte("latency \n"), 0o600); err != nil {
 		t.Fatalf("seed advisory state: %v", err)
 	}
@@ -5955,6 +5979,76 @@ func TestDoctorScriptSuppressedTickSkipsSweepAndSend(t *testing.T) {
 	gcLog := readDogGCLog(t, gcLogPath)
 	if strings.Contains(gcLog, "mail archive") || strings.Contains(gcLog, "mail send") {
 		t.Fatalf("suppressed tick must neither sweep nor send, log:\n%s", gcLog)
+	}
+}
+
+// TestDoctorScriptClockStepBackKeepsLatencyState asserts that a negative latency
+// (the wall clock stepped back during the probe) counts as unknown: what was
+// last recorded of the latency stands, and every other condition still follows
+// its own rule.
+func TestDoctorScriptClockStepBackKeepsLatencyState(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recorded  string
+		env       []string
+		wantSweep bool
+		wantSend  bool
+		wantState string
+	}{
+		{name: "nothing recorded stays quiet"},
+		{name: "no advisory even at a zero threshold", env: []string{"GC_DOCTOR_LATENCY_WARN_S=0"}},
+		{name: "standing latency advisory stays", recorded: "latency \n", wantState: "latency \n"},
+		{
+			name: "standing latency and connection advisory stays", recorded: "latency conn \n",
+			env: []string{"GC_DOCTOR_CONN_WARN_PCT=0"}, wantState: "latency conn \n",
+		},
+		{name: "cleared connection advisory is swept", recorded: "conn \n", wantSweep: true},
+		{
+			name: "cleared connection leaves the latency advisory", recorded: "latency conn \n",
+			wantSweep: true, wantSend: true, wantState: "latency \n",
+		},
+		{
+			name: "new connection advisory keeps the latency word", recorded: "latency \n",
+			env: []string{"GC_DOCTOR_CONN_WARN_PCT=0"}, wantSweep: true, wantSend: true, wantState: "latency conn \n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			dataDir := filepath.Join(cityPath, "dolt-data")
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				t.Fatalf("mkdir data dir: %v", err)
+			}
+			binDir := t.TempDir()
+			gcLogPath := writeDogFakeGC(t, binDir)
+			writeDogHealthyFakeDolt(t, binDir)
+			writeDogClock(t, binDir, -5)
+			statePath := filepath.Join(t.TempDir(), "doctor-advisory-state")
+			if tc.recorded != "" {
+				if err := os.WriteFile(statePath, []byte(tc.recorded), 0o600); err != nil {
+					t.Fatalf("seed advisory state: %v", err)
+				}
+			}
+
+			out := runDogScript(t, "mol-dog-doctor.sh", binDir, cityPath, dataDir,
+				append(tc.env, "GC_DOCTOR_ADVISORY_STATE_FILE="+statePath)...)
+			if !strings.Contains(out, "latency: unknown") {
+				t.Errorf("doctor should report the latency as unknown, output:\n%s", out)
+			}
+			gcLog := readDogGCLog(t, gcLogPath)
+			if got := strings.Contains(gcLog, "mail archive"); got != tc.wantSweep {
+				t.Errorf("sweep = %v, want %v, log:\n%s", got, tc.wantSweep, gcLog)
+			}
+			if got := strings.Contains(gcLog, "mail send"); got != tc.wantSend {
+				t.Errorf("send = %v, want %v, log:\n%s", got, tc.wantSend, gcLog)
+			}
+			state, err := os.ReadFile(statePath)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatalf("read advisory state: %v", err)
+			}
+			if string(state) != tc.wantState {
+				t.Errorf("advisory state = %q, want %q", state, tc.wantState)
+			}
+		})
 	}
 }
 

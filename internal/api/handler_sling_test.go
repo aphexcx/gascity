@@ -101,6 +101,32 @@ func TestSlingWithBead(t *testing.T) {
 	}
 }
 
+// A reassign over the API carries no session of its own, so the line it leaves on
+// the ticket names the API.
+func TestSlingReassignLogNamesTheAPI(t *testing.T) {
+	h, state := newSlingTestServer(t)
+	store := state.stores["myrig"]
+	b, err := store.Create(beads.Bead{Title: "test task", Type: "task", Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "sess-ended"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := `{"target":"myrig/worker","bead":"` + b.ID + `","reassign":true}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newPostRequest(cityURL(state, "/sling"), strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+
+	updated, err := store.Get(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if log := updated.Metadata[beadmeta.ReassignLogMetadataKey]; !strings.HasSuffix(log, ` reassigned by api; cleared gc.session_id="sess-ended"`) {
+		t.Fatalf("reassign log = %q, want the API and the cleared session", log)
+	}
+}
+
 func TestSlingRefusesCityStoreBeadToRigTarget(t *testing.T) {
 	h, state := newSlingTestServer(t)
 	state.cfg.Workspace.Prefix = "gc"

@@ -101,7 +101,8 @@ markdown — edit the Go source and regenerate:
 Notes:
 
 - `.githooks/pre-commit` regenerates and stages all of these on any staged
-  Go change, so a clean commit cannot leave them stale. Freshness tests
+  Go change, so a clean commit cannot leave them stale. A light commit
+  (`GC_PRECOMMIT=light`) leaves this to `make check-range`. Freshness tests
   back it up: `TestSchemaFreshness` and `TestCLIDocsFreshness` (docs
   artifacts), `TestOpenAPISpecInSync` (spec).
 - jsonschema **type** doc comments render first-sentence-only

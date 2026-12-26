@@ -39,10 +39,15 @@ func newReapTickRuntime(cityPath string, cfg *config.City, rigStore beads.Store,
 
 func runReapTick(t *testing.T, cr *CityRuntime) {
 	t.Helper()
+	tickOnce(context.Background(), cr)
+}
+
+// tickOnce runs one tick of cr under ctx, the city's context.
+func tickOnce(ctx context.Context, cr *CityRuntime) {
 	var dirty atomic.Bool
 	var lastProviderName string
 	var prevPoolRunning map[string]bool
-	cr.tick(context.Background(), &dirty, &lastProviderName, cr.cityPath, &prevPoolRunning, "test")
+	cr.tick(ctx, &dirty, &lastProviderName, cr.cityPath, &prevPoolRunning, "test")
 }
 
 // TestCityRuntimeTick_SkipsClosedBeadWorktreeReapWhenDisabled verifies that the

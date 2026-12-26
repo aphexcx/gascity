@@ -187,6 +187,11 @@ func isRetryableManagedDoltLifecycleError(err error) bool {
 // Called by gc start and controller config reload. Rigs must have absolute
 // paths before calling (resolve relative paths first).
 func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer) error {
+	// A config reload runs this too, and may still be at it, or retrying, when
+	// the city's stop is ordered: it must not start what the stop takes away.
+	if beadsProviderStopOrdered(cityPath) {
+		return errBeadsProviderStopping
+	}
 	// Starting the city lifts the stop latch, so its provider recovers again.
 	clearBeadsProviderStopped(cityPath)
 	if err := ensureFreshRigProviderOwnership(cityPath, cfg); err != nil {
@@ -1338,6 +1343,10 @@ func recoverUnhealthyProviderOwnedScopes(ctx context.Context, cityPath string, u
 	if len(unhealthy) == 0 {
 		return nil
 	}
+	// The city's stop may have been ordered while the probe ran.
+	if err := refuseBeadsProviderRecovery(cityPath); err != nil {
+		return err
+	}
 	if err := runProviderOwnedScopeRootsLifecycleOp(ctx, cityPath, unhealthy, "recover"); err != nil {
 		return err
 	}
@@ -1666,6 +1675,10 @@ func ensureBeadsProvider(cityPath string) error {
 			return err
 		}
 		defer release()
+		// The city's stop may have been ordered during the wait for the slot.
+		if beadsProviderStopOrdered(cityPath) {
+			return errBeadsProviderStopping
+		}
 
 		script := strings.TrimPrefix(provider, "exec:")
 		managedBDProvider := samePath(script, gcBeadsBdScriptPath(cityPath))
@@ -2157,7 +2170,13 @@ type healthyManagedRuntimePublicationDeps struct {
 }
 
 func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath string, waitForScopes bool, deps healthyManagedRuntimePublicationDeps) error {
-	clearManagedDoltBusyIfIdle(cityPath)
+	// Strict, like the paths the provider's own recover is given: the caller's
+	// GC_* environment may describe another city.
+	if layout, err := resolveManagedDoltRuntimeLayoutStrict(cityPath); err != nil {
+		log.Printf("locating managed dolt busy timestamp: %v", err)
+	} else {
+		clearManagedDoltBusyIfIdle(layout)
+	}
 	if deps.currentPort(cityPath) != "" {
 		return nil
 	}
@@ -2179,10 +2198,29 @@ func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath str
 	return nil
 }
 
+func managedDoltLastRecoverPath(layout managedDoltRuntimeLayout) string {
+	return filepath.Join(layout.PackStateDir, "last-recover")
+}
+
+// releaseProviderRecover gives the reservation back after a recovery that
+// judged nothing. Otherwise one client that cannot connect would keep every
+// other client from recovering the store. The caller holds the lifecycle lock.
+func releaseProviderRecover(layout managedDoltRuntimeLayout) {
+	if err := os.Remove(managedDoltLastRecoverPath(layout)); err != nil && !os.IsNotExist(err) {
+		log.Printf("releasing managed dolt recovery reservation: %v", err)
+	}
+}
+
 // reserveProviderRecover serializes the timestamp check and replacement across
 // health processes. Release the lock before the provider takes it for recovery.
+// Its paths are the ones the provider is given, never the caller's own GC_*.
 func reserveProviderRecover(cityPath string) bool {
-	lock, layout, err := openManagedDoltLifecycleLock(cityPath)
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(cityPath)
+	if err != nil {
+		log.Printf("managed dolt recovery proceeding without cooldown: %v", err)
+		return true
+	}
+	lock, err := openManagedDoltLifecycleLockAt(layout)
 	if err != nil {
 		log.Printf("managed dolt recovery proceeding without cooldown: %v", err)
 		return true
@@ -2197,7 +2235,7 @@ func reserveProviderRecover(cityPath string) bool {
 		return false
 	}
 
-	path := filepath.Join(layout.PackStateDir, "last-recover")
+	path := managedDoltLastRecoverPath(layout)
 	now := providerRecoverNow().UTC()
 	allow := true
 	if data, err := os.ReadFile(path); err == nil {
@@ -2240,11 +2278,11 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// A stopped city is neither probed nor recovered: every branch below
-	// answers a failed probe with recovery, and a proxied scope's probe is
-	// itself a read that restarts its server.
-	if beadsProviderStopped(cityPath) {
-		return errBeadsProviderStopped
+	// A city stopped or ordered to stop is neither probed nor recovered: every
+	// branch below answers a failed probe with recovery, and a proxied scope's
+	// probe is itself a read that restarts its server.
+	if err := refuseBeadsProviderRecovery(cityPath); err != nil {
+		return err
 	}
 	if owned, err := cityScopeProviderOwned(cityPath); err != nil {
 		return err
@@ -2301,6 +2339,10 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 			return err
 		}
 		if err := runProviderOpWithEnvContext(ctx, script, providerEnv, "health"); err != nil {
+			// The city's stop may have been ordered while the probe ran.
+			if refused := refuseBeadsProviderRecovery(cityPath); refused != nil {
+				return fmt.Errorf("unhealthy (%w) and not recovered: %w", err, refused)
+			}
 			if providerUsesBdStoreContract(provider) {
 				owned, ownershipErr := managedDoltLifecycleOwned(cityPath)
 				if ownershipErr != nil {
