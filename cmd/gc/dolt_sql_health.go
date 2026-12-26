@@ -267,7 +267,11 @@ func managedDoltConnectionCount(host, port, user string) (string, error) {
 	return "", fmt.Errorf("parse connection count from %q", strings.TrimSpace(out))
 }
 
-func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (managedDoltSQLHealthReport, error) {
+// managedDoltHealthCheck asks the server a query and, with checkReadOnly,
+// whether it takes writes. An error beside a query-ready report is the write
+// check's, any other the query's. The connection count is optional: a caller
+// with a deadline does not ask for it, and one that fails is left blank.
+func managedDoltHealthCheck(host, port, user string, checkReadOnly, countConnections bool) (managedDoltSQLHealthReport, error) {
 	if err := managedDoltQueryProbe(host, port, user); err != nil {
 		return managedDoltSQLHealthReport{}, err
 	}
@@ -279,13 +283,15 @@ func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (manage
 		state, err := managedDoltReadOnlyState(host, port, user)
 		if err != nil {
 			if !errors.Is(err, errManagedDoltNoUserDatabase) {
-				return managedDoltSQLHealthReport{}, err
+				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "unknown"}, err
 			}
 		}
 		report.ReadOnly = state
 	}
-	if count, err := managedDoltConnectionCount(host, port, user); err == nil {
-		report.ConnectionCount = count
+	if countConnections {
+		if count, err := managedDoltConnectionCount(host, port, user); err == nil {
+			report.ConnectionCount = count
+		}
 	}
 	return report, nil
 }
