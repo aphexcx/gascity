@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,10 +14,13 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/pricing"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sessionlog"
 	"github.com/gastownhall/gascity/internal/usage"
+
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // The tests in this file pin "one model request is one row in usage.jsonl".
@@ -579,5 +584,290 @@ func TestPromptOpKeyedClaudeDoesNotBillAnotherConversation(t *testing.T) {
 	}
 	if got := b.Metadata[sessionpkg.MetadataKeyInvocationUsageCursor]; got != "" {
 		t.Fatalf("invocation_usage_cursor = %q, want unset: no entry of this session's transcript was recorded", got)
+	}
+}
+
+// firstOpFixture is a started session that has no usage cursor, of a kind whose
+// first prompt operation used to record the newest invocation alone.
+type firstOpFixture struct {
+	oneRowFixture
+	provider string
+	workDir  string
+	pricing  *pricing.Registry
+	// path is the transcript of the session's current conversation.
+	path string
+}
+
+const firstOpConversation = "019d9845-aaaa-7000-8000-0000000000f1"
+
+func newFirstOpFixture(t *testing.T, provider string, keyed bool) *firstOpFixture {
+	t.Helper()
+	searchBase, workDir := t.TempDir(), t.TempDir()
+	sinkPath := filepath.Join(t.TempDir(), "usage.jsonl")
+	// The shipped registry prices the claude model; codex needs a price of its own.
+	registry := pricing.BuildRegistry([]pricing.ModelPricing{{
+		Provider: "codex",
+		Model:    "gpt-5.5",
+		Tier:     pricing.Tier{PromptUSDPer1M: 2, CompletionUSDPer1M: 8},
+	}}, nil)
+	store := beads.NewMemStore()
+	factory, err := NewFactory(FactoryConfig{
+		Store:       store,
+		Provider:    runtime.NewFake(),
+		SearchPaths: []string{searchBase},
+		UsageSink:   usage.NewLocalSink(sinkPath),
+		Pricing:     registry,
+	})
+	if err != nil {
+		t.Fatalf("NewFactory: %v", err)
+	}
+	profile := ProfileClaudeTmuxCLI
+	if provider == "codex" {
+		profile = ProfileCodexTmuxCLI
+	}
+	h, err := factory.Session(SessionSpec{
+		Profile:  profile,
+		Template: "probe",
+		Title:    "Probe",
+		Command:  provider,
+		WorkDir:  workDir,
+		Provider: provider,
+		Metadata: map[string]string{"agent_name": "probe"},
+	})
+	if err != nil {
+		t.Fatalf("Session: %v", err)
+	}
+	if err := h.Start(t.Context()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	now := time.Now()
+	stamps := map[string]string{"awake_started_at": now.UTC().Format(time.RFC3339)}
+	if keyed {
+		stamps["session_key"] = firstOpConversation
+	}
+	if err := store.SetMetadataBatch(h.sessionID, stamps); err != nil {
+		t.Fatal(err)
+	}
+	fx := &firstOpFixture{
+		oneRowFixture: oneRowFixture{
+			factory: factory, handle: h, store: store, id: h.sessionID, sinkPath: sinkPath,
+			slugDir: filepath.Join(searchBase, sessionlog.ProjectSlug(workDir)),
+		},
+		provider: provider, workDir: workDir, pricing: registry,
+	}
+	if got := fx.sessionKey(t) != ""; got != keyed {
+		t.Fatalf("fixture session carries a session_key: %t, want %t", got, keyed)
+	}
+	if provider == "codex" {
+		fx.path = codexWorkerRolloutPathWithID(t, searchBase, now, firstOpConversation)
+		return fx
+	}
+	if err := os.MkdirAll(fx.slugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fx.path = fx.transcript(firstOpConversation)
+	return fx
+}
+
+// firstOpCall is one finished invocation. A gap puts a line longer than the
+// fixed tail window in front of it.
+type firstOpCall struct {
+	total, input, output int
+	gap                  bool
+}
+
+func (fx *firstOpFixture) write(t *testing.T, calls ...firstOpCall) {
+	t.Helper()
+	var lines []map[string]any
+	if fx.provider == "codex" {
+		lines = append(lines, codexWorkerSessionMeta(fx.workDir), codexWorkerTurnContext())
+	}
+	for i, c := range calls {
+		if c.gap {
+			lines = append(lines, map[string]any{"type": "user", "content": strings.Repeat("x", 80*1024)})
+		}
+		if fx.provider == "codex" {
+			lines = append(lines, codexWorkerTokenCount(fmt.Sprintf("2026-06-12T10:00:%02d.000Z", i+1), c.total, c.input, 0, c.output))
+			continue
+		}
+		id := fmt.Sprintf("total-%d", c.total)
+		lines = append(lines, usageEntryWithMessageID("u-"+id, id, c.input, c.output, 0, 0))
+	}
+	writeWorkerTestJSONL(t, fx.path, lines)
+}
+
+// record returns a copy of the session's metadata, as a reconcile tick loads it.
+func (fx *firstOpFixture) record(t *testing.T) map[string]string {
+	t.Helper()
+	b, err := fx.store.Get(fx.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.Metadata
+}
+
+// sweep runs the usage pass with a copy of the record taken earlier.
+func (fx *firstOpFixture) sweep(t *testing.T, meta map[string]string) {
+	t.Helper()
+	if _, settled, err := fx.factory.SweepSessionModelUsage(t.Context(), fx.id, meta, time.Now()); err != nil || !settled {
+		t.Fatalf("SweepSessionModelUsage: settled=%t err=%v, want settled", settled, err)
+	}
+}
+
+// assertEachCallOnce wants one sink row per call, and each call's tokens and
+// cost once in the counters.
+func (fx *firstOpFixture) assertEachCallOnce(t *testing.T, out metricdata.ResourceMetrics, calls ...firstOpCall) {
+	t.Helper()
+	model := "claude-opus-4-7"
+	if fx.provider == "codex" {
+		model = "gpt-5.5"
+	}
+	var input, output int64
+	var cost float64
+	for _, c := range calls {
+		input, output = input+int64(c.input), output+int64(c.output)
+		one, priced := fx.pricing.Estimate(fx.provider, model, pricing.Usage{PromptTokens: c.input, CompletionTokens: c.output})
+		if !priced {
+			t.Fatalf("the fixture has no price for %s %s", fx.provider, model)
+		}
+		cost += one
+	}
+	if got, _ := invocationInt64Total(out, "gc.agent.tokens.input"); got != input {
+		t.Errorf("gc.agent.tokens.input = %d, want %d (each call once)", got, input)
+	}
+	if got, _ := invocationInt64Total(out, "gc.agent.tokens.output"); got != output {
+		t.Errorf("gc.agent.tokens.output = %d, want %d (each call once)", got, output)
+	}
+	if got, _ := invocationCostTotal(out); math.Abs(got-cost) > 1e-9 {
+		t.Errorf("gc.agent.invocation.cost_usd = %v, want %v (each call once)", got, cost)
+	}
+	assertOneRowPerRequest(t, fx.sinkPath, len(calls))
+}
+
+// The usage pass takes the stored cursor to mean that every earlier invocation
+// is recorded. So the prompt operation that writes the first cursor must have
+// recorded them all: a pass that loaded its rows before the delivery finds that
+// cursor in the store and records nothing older.
+func TestSweepAfterTheFirstPromptOpMissesNoInvocation(t *testing.T) {
+	for name, tc := range map[string]struct {
+		provider string
+		keyed    bool
+	}{
+		"codex-keyed":    {"codex", true},
+		"codex-keyless":  {"codex", false},
+		"claude-keyless": {"claude", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := setupInvocationMetricsReader(t)
+			fx := newFirstOpFixture(t, tc.provider, tc.keyed)
+			calls := []firstOpCall{{total: 150, input: 100, output: 50}, {total: 450, input: 200, output: 100}}
+			fx.write(t, calls...)
+			outdated := fx.record(t)
+			fx.promptOp(t)
+			fx.sweep(t, outdated)
+			fx.assertEachCallOnce(t, collectInvocationMetrics(t, reader), calls...)
+		})
+	}
+}
+
+// A cursor that names nothing in the transcript window says that nothing in the
+// window is recorded: it scrolled out, or it belongs to an earlier conversation.
+// The next prompt operation must not step over the older part of that window.
+func TestSweepAfterAPromptOpWithAForeignCursorMissesNoInvocation(t *testing.T) {
+	first := firstOpCall{total: 150, input: 100, output: 50}
+	second := firstOpCall{total: 450, input: 200, output: 100}
+	third := firstOpCall{total: 1050, input: 400, output: 200}
+	for name, tc := range map[string]struct {
+		provider string
+		keyed    bool
+		proceed  func(t *testing.T, fx *firstOpFixture)
+	}{
+		"codex-cursor-scrolled-out": {"codex", true, func(t *testing.T, fx *firstOpFixture) {
+			gapped := second
+			gapped.gap = true
+			fx.write(t, first, gapped, third)
+		}},
+		"claude-keyless-new-conversation": {"claude", false, func(t *testing.T, fx *firstOpFixture) {
+			past := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(fx.path, past, past); err != nil {
+				t.Fatal(err)
+			}
+			fx.path = fx.transcript("019d9845-aaaa-7000-8000-0000000000f2")
+			fx.write(t, second, third)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := setupInvocationMetricsReader(t)
+			fx := newFirstOpFixture(t, tc.provider, tc.keyed)
+			fx.write(t, first)
+			fx.promptOp(t)
+			tc.proceed(t, fx)
+			outdated := fx.record(t)
+			fx.promptOp(t)
+			fx.sweep(t, outdated)
+			fx.assertEachCallOnce(t, collectInvocationMetrics(t, reader), first, second, third)
+		})
+	}
+}
+
+// The controller reads session rows from a cache that sees another gc process's
+// write late. A nudge it delivers in that time holds a row without the cursor,
+// so it must not take the whole transcript window as unrecorded unasked.
+func TestPromptOpBehindACachedRowCountsEachInvocationOnce(t *testing.T) {
+	calls := []firstOpCall{{total: 150, input: 100, output: 50}, {total: 450, input: 200, output: 100}}
+	for name, tc := range map[string]struct {
+		// behind changes the store after the controller cached the row.
+		behind func(t *testing.T, fx *firstOpFixture, backing *getErrStore)
+		want   []firstOpCall
+		cursor string
+	}{
+		"recorded-by-another-process": {
+			func(t *testing.T, fx *firstOpFixture, _ *getErrStore) { fx.promptOp(t) }, calls, "total:450",
+		},
+		"moved-to-another-conversation": {
+			func(t *testing.T, fx *firstOpFixture, _ *getErrStore) {
+				fx.rotateConversation(t, "019d9845-aaaa-7000-8000-0000000000f2")
+			}, nil, "",
+		},
+		"store-fault": {
+			func(_ *testing.T, _ *firstOpFixture, backing *getErrStore) {
+				backing.err = errors.New("injected get failure")
+			}, nil, "",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := setupInvocationMetricsReader(t)
+			fx := newFirstOpFixture(t, "codex", true)
+			backing := &getErrStore{Store: fx.store}
+			cache := beads.NewCachingStore(backing, nil)
+			if err := cache.Prime(t.Context()); err != nil {
+				t.Fatalf("Prime: %v", err)
+			}
+			controller, err := NewFactory(FactoryConfig{
+				Store:       cache,
+				Provider:    fx.factory.provider,
+				SearchPaths: fx.factory.searchPaths,
+				UsageSink:   usage.NewLocalSink(fx.sinkPath),
+				Pricing:     fx.pricing,
+			})
+			if err != nil {
+				t.Fatalf("NewFactory: %v", err)
+			}
+			h, err := controller.SessionByID(fx.id)
+			if err != nil {
+				t.Fatalf("SessionByID: %v", err)
+			}
+			fx.write(t, calls...)
+			tc.behind(t, fx, backing)
+
+			nudge := NudgeRequest{Text: "next", Delivery: NudgeDeliveryImmediate, Wake: NudgeWakeLiveOnly}
+			if _, err := h.Nudge(t.Context(), nudge); err != nil {
+				t.Fatalf("Nudge: %v", err)
+			}
+			fx.assertEachCallOnce(t, collectInvocationMetrics(t, reader), tc.want...)
+			if got := fx.record(t)[sessionpkg.MetadataKeyInvocationUsageCursor]; got != tc.cursor {
+				t.Errorf("invocation_usage_cursor = %q, want %q", got, tc.cursor)
+			}
+		})
 	}
 }

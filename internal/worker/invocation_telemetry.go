@@ -171,15 +171,29 @@ func (h *SessionHandle) recordInvocationTelemetry(ctx context.Context) {
 			slog.String("session_id", id), slog.String("provider", providerFamily))
 		return
 	}
-	// A keyed Claude transcript belongs to this conversation. Its first
-	// prompt may see several responses before any sweep, with either no
-	// cursor or the previous conversation's cursor. Fold the same batch a
-	// sweep would, since advancing past it makes the skipped rows unreachable.
-	fold := usagesAfterCursor
-	if keyedClaudeUsage(providerFamily, pr.Metadata) {
-		fold = usagesSinceCursor
+	// Fold the batch a sweep would. A sweep takes the stored cursor to mean that
+	// every earlier invocation is recorded, so this operation must not move the
+	// cursor past one it leaves out.
+	pending := usagesSinceCursor(usages, cursor)
+	if len(pending) == len(usages) && h.storedUsageCursor != nil {
+		// The window does not hold the cursor, so all of it is due. The record
+		// above can come from a cache that has not seen another process record
+		// the same invocations: ask the store before counting a whole window.
+		stored, current, err := h.storedUsageCursor(id, pr.Metadata)
+		if err != nil || !current {
+			slog.Debug("invocation telemetry: session record not confirmed by the store; leaving the usage to a later pass",
+				slog.String("session_id", id), slog.String("provider", providerFamily), slog.Any("error", err))
+			return
+		}
+		if stored != cursor {
+			if usages, err = h.adapter.sessionInvocationUsage(providerFamily, path, stored, pr.Metadata); err != nil {
+				slog.Debug("invocation telemetry: usage extraction failed; skipping",
+					slog.String("session_id", id), slog.String("provider", providerFamily), slog.Any("error", err))
+				return
+			}
+			pending = usagesSinceCursor(usages, stored)
+		}
 	}
-	pending := fold(usages, cursor)
 	if len(pending) == 0 {
 		slog.Debug("invocation telemetry: no new invocations since cursor; skipping",
 			slog.String("session_id", id), slog.String("provider", providerFamily))
@@ -458,31 +472,13 @@ func usageIdentity(u sessionlog.TailUsage) string {
 	return u.EntryUUID
 }
 
-// usagesAfterCursor returns entries strictly after the cursor identity when
-// the cursor is present in the tail window. Matching on the message identity
-// (not the entry uuid) keeps an invocation single-counted even when its
-// content-block entries straddle a prompt-operation boundary: late blocks of
-// an already-recorded message collapse to the cursor identity and are
-// excluded. When the cursor is empty or has scrolled out of the window it
-// conservatively returns only the newest entry — never re-counting a
-// historical tail in bulk, at the cost of possible undercounting.
-func usagesAfterCursor(usages []sessionlog.TailUsage, cursor string) []sessionlog.TailUsage {
-	if len(usages) == 0 {
-		return nil
-	}
-	if cursor != "" {
-		for i := len(usages) - 1; i >= 0; i-- {
-			if usageIdentity(usages[i]) == cursor {
-				return usages[i+1:]
-			}
-		}
-	}
-	return usages[len(usages)-1:]
-}
-
-// usagesSinceCursor is shared by sweeps and keyed Claude prompt operations.
+// usagesSinceCursor is shared by sweeps and prompt operations, so that a cursor
+// either of them writes means the same: every earlier invocation is recorded.
 // It returns every window entry after the cursor, or the whole extracted
 // burst when the cursor is empty or belongs to a previous conversation.
+// Matching on the message identity (not the entry uuid) keeps an invocation
+// single-counted even when its content-block entries straddle a read: late
+// blocks of a recorded message collapse to the cursor identity.
 // When the cursor is present but
 // has scrolled out of the window it also returns all window entries: read-time
 // IdempotencyKey dedup (usage.ReadFacts) collapses any overlap with
@@ -491,9 +487,9 @@ func usagesAfterCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 // duplicate rows that raw readers of the file count, which is why the lanes
 // sharing this cursor must read one file (keyedUsageTranscript).
 //
-// That dedup covers the fact sink ONLY. sweepResolvedTranscript also emits OTel
-// counters (RecordInvocationTokens, RecordInvocationCostEstimate) for every
-// entry it folds, unconditionally and before the sink write; those counters are
+// That dedup covers the fact sink ONLY. Both callers also emit OTel counters
+// (RecordInvocationTokens, RecordInvocationCostEstimate) for every entry they
+// fold, unconditionally and before the sink write; those counters are
 // monotonic and carry no idempotency key, so an out-of-window cursor
 // re-increments them for the whole window. The burst is bounded by the
 // extractor's window and self-corrects on the next pass — the cursor advances
