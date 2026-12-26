@@ -1357,6 +1357,7 @@ go_test(
         "mail_ack_test.go",
         "mail_body_stdin_ioctl_test.go",
         "mail_body_stdin_test.go",
+        "mail_confirm_test.go",
         "mail_delivery_reply_test.go",
         "mail_peer_wake_delivery_test.go",
         "mail_peer_wake_test.go",

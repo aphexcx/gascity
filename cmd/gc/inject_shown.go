@@ -841,26 +841,23 @@ func resolveInjectShownProvider(cfg *config.City, beadProvider, beadTemplate str
 	return ""
 }
 
-func defaultMailInjectMessages(messages []mail.Message) []mail.Message {
-	if len(messages) == 0 {
-		return nil
-	}
-	sorted := sortMailByPriority(messages)
-	if len(sorted) > mailInjectMaxMessages {
-		return sorted[:mailInjectMaxMessages]
-	}
-	return sorted
+// firstMailPreviews returns the messages a plain unread block previews.
+func firstMailPreviews(ordered []mail.Message) []mail.Message {
+	return ordered[:min(len(ordered), mailInjectMaxMessages)]
 }
 
 // prepareMailCheckInjection computes the stdout text, the exact previewed
 // messages to hand to archiveInjectedAutoHandoffMessages, and an optional
 // post-write callback for `gc mail check --inject`.
 func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, messages []mail.Message) (string, []mail.Message, func()) {
+	sorted := orderMailForPrompt(messages)
 	defaultReturn := func() (string, []mail.Message, func()) {
-		if len(messages) == 0 {
+		if len(sorted) == 0 {
 			return "", nil, nil
 		}
-		return formatInjectOutput(messages), defaultMailInjectMessages(messages), nil
+		// The block formatInjectOutput writes, over the order chosen above.
+		previews := firstMailPreviews(sorted)
+		return formatInjectMailBlock(len(sorted), previews, true, ""), previews, nil
 	}
 
 	// Claude Code UserPromptSubmit hooks use plain text (empty hookFormat).
@@ -890,7 +887,6 @@ func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, mes
 	contextLostCount, contextLostOK := readInjectContextLostCount(sctx.cityPath, sctx.sessionKey)
 	now := injectShownNow()
 
-	sorted := sortMailByPriority(messages)
 	unreadSet := make(map[string]bool, len(sorted))
 	unreadIDs := make([]string, 0, len(sorted))
 	for _, m := range sorted {
@@ -1010,10 +1006,7 @@ func preparePrimeUnreadMailInjection(cityPath string, hookContext primeHookConte
 	}
 
 	sorted := sortMailByPriority(messages)
-	previews := sorted
-	if len(previews) > mailInjectMaxMessages {
-		previews = previews[:mailInjectMaxMessages]
-	}
+	previews := firstMailPreviews(sorted)
 
 	tag, tagHash, ok := newInjectHookTag()
 	if !ok {

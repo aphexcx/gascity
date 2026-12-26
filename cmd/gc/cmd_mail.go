@@ -756,12 +756,6 @@ func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, 
 // in archivable, the auto handoffs that go once they have been shown.
 func injectMail(mp mail.Provider, target resolvedMailTarget, hookFormat string, messages, archivable []mail.Message, stdout, stderr io.Writer) {
 	out, shown, afterWrite := prepareMailCheckInjection(target, hookFormat, messages)
-	if out != "" && out == formatInjectOutput(messages) {
-		// hook_text left the plain unread block: [dispatch] confirm may
-		// reorder it. With confirm off this returns the same block and
-		// preview set.
-		out, shown = prepareMailCheckInjectWithConfirm(messages)
-	}
 	if out == "" {
 		return
 	}
@@ -2089,7 +2083,7 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 	var sendConfirm *mailSendConfirmState
 	if !all && len(args) > 0 && store != nil {
 		var preCode int
-		sendConfirm, preCode = prepareMailSendConfirm(cityPath, cfg, store, sessStore, sender, senderID, args[0], all, notify, jsonOut, stdout, stderr)
+		sendConfirm, preCode = prepareMailSendConfirm(cityPath, cfg, store, sessStore, sender, senderID, args[0], notify, jsonOut, stdout, stderr)
 		if preCode != 0 {
 			return preCode
 		}
@@ -2098,7 +2092,16 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 
 	if all {
 		rec := openCityRecorder(stderr)
-		return doMailSendAllJSON(mp, rec, validRecipients, sender, args, nf, jsonOut, stdout, stderr)
+		var confirmFor func(string) *mailSendConfirmState
+		if base := newMailSendConfirm(cityPath, cfg, store, sessStore, sender, senderID, notify); base != nil {
+			sessions, err := listMailIdentitySessions(sessStore, idCache)
+			if err != nil {
+				fmt.Fprintf(stderr, "gc mail send: listing live sessions: %v\n", err) //nolint:errcheck // best-effort stderr
+				return 1
+			}
+			confirmFor = base.broadcastTo(sessStore, sessions)
+		}
+		return doMailSendAllWithConfirm(mp, rec, validRecipients, sender, args, nf, jsonOut, stdout, stderr, confirmFor)
 	}
 
 	rec := openCityRecorder(stderr)
@@ -2209,6 +2212,12 @@ func doMailSendAll(mp mail.Provider, rec events.Recorder, validRecipients map[st
 }
 
 func doMailSendAllJSON(mp mail.Provider, rec events.Recorder, validRecipients map[string]bool, sender string, args []string, nudgeFn nudgeFunc, jsonOut bool, stdout, stderr io.Writer) int {
+	return doMailSendAllWithConfirm(mp, rec, validRecipients, sender, args, nudgeFn, jsonOut, stdout, stderr, nil)
+}
+
+// doMailSendAllWithConfirm is doMailSendAllJSON with the confirmation record of
+// each recipient's mail; confirmFor is nil when [dispatch] confirm is off.
+func doMailSendAllWithConfirm(mp mail.Provider, rec events.Recorder, validRecipients map[string]bool, sender string, args []string, nudgeFn nudgeFunc, jsonOut bool, stdout, stderr io.Writer, confirmFor func(to string) *mailSendConfirmState) int {
 	if len(args) < 1 {
 		fmt.Fprintln(stderr, "gc mail send --all: usage: gc mail send --all <body>") //nolint:errcheck // best-effort stderr
 		return 1
@@ -2257,6 +2266,11 @@ func doMailSendAllJSON(mp mail.Provider, rec events.Recorder, validRecipients ma
 		if !jsonOut {
 			fmt.Fprintf(stdout, "Sent message %s to %s\n", m.ID, to) //nolint:errcheck // best-effort stdout
 		}
+		var confirm *mailSendConfirmState
+		if confirmFor != nil {
+			confirm = confirmFor(to)
+		}
+		confirm.onStored(m, stdout, jsonOut)
 
 		if nudgeFn != nil {
 			if err := nudgeFn(to, m.ID); err != nil {
@@ -2264,6 +2278,7 @@ func doMailSendAllJSON(mp mail.Provider, rec events.Recorder, validRecipients ma
 				failures = append(failures, newMailNotifyFailure(m.ID, to, err))
 			} else {
 				asked = true
+				confirm.onNotifyResult(m, true)
 			}
 		}
 	}
@@ -2687,7 +2702,9 @@ func doMailReplyWithConfirm(mp mail.Provider, rec events.Recorder, id, sender, s
 	}
 	confirm.onStored(reply, stdout, jsonOut)
 
-	asked, failure := notifyStoredMail(reply, nudgeFn, list)
+	notice := reply
+	notice.To = confirm.turnRecipient(reply)
+	asked, failure := notifyStoredMail(notice, nudgeFn, list)
 	confirm.onNotifyResult(reply, asked)
 	summary := summarizeMailMessage(reply)
 	return finishStoredMail("gc mail reply", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.reply", Action: "reply", ID: reply.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1)}, asked, failure, jsonOut, stdout, stderr)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -506,5 +507,213 @@ func TestDispatchMailTickPastePolicy(t *testing.T) {
 		if !overdueIDs[want] {
 			t.Errorf("expected %s reported overdue in health file, got items=%+v", want, health.Items)
 		}
+	}
+}
+
+// endedReaderCity is a city in which "asker" mailed "reader" with notify about
+// t-1 and the reader ended before it saw the mail, m-1. "second" is live.
+func endedReaderCity(t *testing.T, ticketHolder string) (dispatchScanOptions, *beads.MemStore) {
+	t.Helper()
+	now := time.Date(2026, 12, 9, 4, 0, 0, 0, time.UTC)
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "t-1", Title: "work", Type: "task", Status: "in_progress", Assignee: ticketHolder},
+		makeDispatchSessionBead("sess-asker", "asker", "active", nil),
+		makeDispatchSessionBead("sess-second", "second", "active", map[string]string{"continuation_epoch": "4"}),
+		makeDispatchSessionBead("sess-reader", "reader", "closed", map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "t-1"}),
+		{
+			ID: "m-1", Title: "ruling", Type: "message", Status: "open", From: "asker", Assignee: "reader", CreatedAt: now,
+			Metadata: map[string]string{"mail.notify": "true", "mail.reader_session": "sess-reader", "mail.reader_ticket": "t-1", "mail.sender_session": "sess-asker"},
+		},
+	}, nil)
+	return dispatchScanOptions{
+		CityPath: t.TempDir(),
+		Cfg: &config.City{
+			Workspace: config.Workspace{Name: "tick-city"},
+			Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+		},
+		Now: now.Add(time.Minute), CityStore: store, SessionStore: store, MailStore: store,
+	}, store
+}
+
+func mustTick(t *testing.T, opts dispatchScanOptions) (stderr string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	if code := runDispatchTick(opts, &out, &errOut); code != 0 {
+		t.Fatalf("tick = %d; stderr=%q", code, errOut.String())
+	}
+	return errOut.String()
+}
+
+// onlyOpenMail returns the one open message for address.
+func onlyOpenMail(t *testing.T, store beads.Store, address string) beads.Bead {
+	t.Helper()
+	msgs, err := store.List(beads.ListQuery{Type: "message", Status: "open", Assignee: address, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("%s has %d open mails, want 1: %+v", address, len(msgs), msgs)
+	}
+	return msgs[0]
+}
+
+// A turn that could not be requested is recorded and asked for again, until it
+// is requested or the health file reports the mail as overdue.
+func TestDispatchTickAsksAgainForATurnItCouldNotRequest(t *testing.T) {
+	opts, store := endedReaderCity(t, "sess-second")
+	var asked []string
+	busy := errors.New("the nudge queue is busy")
+	fail := busy
+	opts.MailTurnFunc = func(recipient, sender, messageID string) error {
+		asked = append(asked, recipient+" "+sender+" "+messageID)
+		return fail
+	}
+	hows := func(m beads.Bead) string {
+		var out []string
+		for _, a := range parseMailAttempts(m.Metadata["mail.attempts"]) {
+			out = append(out, a.How+" "+a.Session+" "+a.Incarnation)
+		}
+		return strings.Join(out, ", ")
+	}
+	status := func(m beads.Bead) mailStatusResult {
+		sessions, err := sessionFrontDoor(store).List("all", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return computeMailDeliveryStatus(m, sessions, opts.Cfg, nil, opts.Now)
+	}
+
+	stderr := mustTick(t, opts)
+	m := onlyOpenMail(t, store, "second")
+	want := "sess-second asker " + m.ID
+	if len(asked) != 1 || asked[0] != want || !strings.Contains(stderr, m.ID) || !strings.Contains(stderr, busy.Error()) {
+		t.Fatalf("asked %q, stderr %q; want one request %q and its error", asked, stderr, want)
+	}
+	if got := hows(m); got != "notify_failed sess-second 4" {
+		t.Fatalf("attempts = %q", got)
+	}
+	if got := status(m); got.State != mailStatePending || !strings.Contains(got.Detail, "no turn could be requested") {
+		t.Fatalf("status = %s, %q; a failed request delivered nothing", got.State, got.Detail)
+	}
+
+	fail = nil
+	opts.Now = opts.Now.Add(time.Minute)
+	mustTick(t, opts)
+	m = onlyOpenMail(t, store, "second")
+	if got := hows(m); len(asked) != 2 || asked[1] != want || got != "notify_failed sess-second 4, notify sess-second 4" {
+		t.Fatalf("second tick: asked %q, attempts %q", asked, got)
+	}
+	if got := status(m); got.State != mailStateInFlight {
+		t.Fatalf("status = %s, %q; want in_flight", got.State, got.Detail)
+	}
+	opts.Now = opts.Now.Add(time.Minute)
+	mustTick(t, opts)
+	if len(asked) != 2 {
+		t.Fatalf("a requested turn was asked for again: %q", asked)
+	}
+
+	t.Run("not_past_claim_bound", func(t *testing.T) {
+		opts, store := endedReaderCity(t, "sess-second")
+		calls := 0
+		opts.MailTurnFunc = func(string, string, string) error { calls++; return busy }
+		mustTick(t, opts)
+		opts.Now = opts.Now.Add(config.DefaultDispatchClaimBound)
+		mustTick(t, opts)
+		if calls != 1 {
+			t.Fatalf("asked %d times, want once", calls)
+		}
+		m := onlyOpenMail(t, store, "second")
+		health, _, err := readDispatchHealth(opts.CityPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(health.Items) != 1 || health.Items[0].ID != m.ID || health.Items[0].State != string(dispatchItemStateOverdue) {
+			t.Fatalf("health items = %+v, want %s overdue", health.Items, m.ID)
+		}
+	})
+}
+
+// A tick that was cut off after it stored the forward and before it marked it
+// leaves mail nothing would follow up. The next tick finishes it.
+func TestDispatchTickFinishesAForwardThatWasCutOff(t *testing.T) {
+	opts, store := endedReaderCity(t, "sess-second")
+	stored, err := beadmail.New(store).Send("asker", "second", "ruling", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMetadata(stored.ID, "mail.dedup_key", "forwarded:m-1"); err != nil {
+		t.Fatal(err)
+	}
+	var asked []string
+	opts.MailTurnFunc = func(recipient, _, messageID string) error {
+		asked = append(asked, recipient+" "+messageID)
+		return nil
+	}
+	mustTick(t, opts)
+	m := onlyOpenMail(t, store, "second")
+	if m.ID != stored.ID || m.Metadata["mail.notify"] != "true" || m.Metadata["mail.reader_session"] != "sess-second" {
+		t.Fatalf("forward = %s %v, want %s marked for sess-second", m.ID, m.Metadata, stored.ID)
+	}
+	if len(asked) != 1 || asked[0] != "sess-second "+stored.ID {
+		t.Fatalf("asked %q, want one turn for %s", asked, stored.ID)
+	}
+	if original, err := store.Get("m-1"); err != nil || original.Status != "closed" {
+		t.Fatalf("the original is %q (%v), want archived", original.Status, err)
+	}
+}
+
+// unreadableBead fails every read of one bead by its ID.
+type unreadableBead struct {
+	beads.Store
+	id string
+}
+
+func (s unreadableBead) Get(id string) (beads.Bead, error) {
+	if id == s.id {
+		return beads.Bead{}, errors.New("store is down")
+	}
+	return s.Store.Get(id)
+}
+
+// A ticket that cannot be read may have a holder, so its mail waits.
+func TestDispatchTickKeepsMailWhoseTicketCannotBeRead(t *testing.T) {
+	opts, store := endedReaderCity(t, "sess-second")
+	opts.CityStore = unreadableBead{Store: store, id: "t-1"}
+	opts.RigStores = map[string]beads.Store{"rig": beads.NewMemStore()}
+	opts.MailTurnFunc = func(string, string, string) error { t.Error("asked for a turn"); return nil }
+	if stderr := mustTick(t, opts); !strings.Contains(stderr, "m-1") || !strings.Contains(stderr, "store is down") {
+		t.Fatalf("stderr = %q, want the mail and the read error", stderr)
+	}
+	if m := onlyOpenMail(t, store, "reader"); m.ID != "m-1" || m.Metadata["mail.returned_at"] != "" {
+		t.Fatalf("the original = %s %v, want it untouched", m.ID, m.Metadata)
+	}
+	opts.CityStore = store
+	opts.MailTurnFunc = func(string, string, string) error { return nil }
+	mustTick(t, opts)
+	onlyOpenMail(t, store, "second")
+}
+
+// Mail returned to a person waits to be read: no turn is asked for, and no
+// bound makes it overdue.
+func TestDispatchTickReturnsMailToAPerson(t *testing.T) {
+	opts, store := endedReaderCity(t, "")
+	if err := store.Close("sess-asker"); err != nil {
+		t.Fatal(err)
+	}
+	opts.Cfg.Session.ParkAlertTo = "human"
+	opts.MailTurnFunc = func(string, string, string) error { t.Error("asked for a person's turn"); return nil }
+	mustTick(t, opts)
+	m := onlyOpenMail(t, store, "human")
+	if _, set := m.Metadata["mail.notify"]; set || !strings.HasPrefix(m.Title, "RETURNED m-1") {
+		t.Fatalf("returned mail = %q %v, want it unmarked for a turn", m.Title, m.Metadata)
+	}
+	// Mail that was marked before this rule is not tracked either.
+	if err := store.SetMetadata(m.ID, "mail.notify", "true"); err != nil {
+		t.Fatal(err)
+	}
+	opts.Now = opts.Now.Add(time.Hour)
+	mustTick(t, opts)
+	if health, _, err := readDispatchHealth(opts.CityPath); err != nil || health.State != dispatchHealthStateOK || len(health.Items) != 0 {
+		t.Fatalf("health = %+v (%v), want nothing overdue", health, err)
 	}
 }

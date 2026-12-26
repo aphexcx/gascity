@@ -1524,8 +1524,9 @@ Inspect routed ticket claim state and run the dispatch confirmation health check
 Use "gc dispatch status" to read the health file freshness and explain every
 open routed ticket that is not currently claimed by a live session.
 
-Use "gc dispatch tick" to refresh .gc/dispatch/never-silent-health.json when
-[dispatch] confirm = "on" is enabled in city.toml.
+Use "gc dispatch tick" to follow up notified mail and refresh
+.gc/dispatch/never-silent-health.json when [dispatch] confirm = "on" is enabled
+in city.toml.
 
 ```
 gc dispatch
@@ -1534,7 +1535,7 @@ gc dispatch
 | Subcommand | Description |
 |------------|-------------|
 | [gc dispatch status](#gc-dispatch-status) | Show dispatch check health and explain unclaimed routed tickets |
-| [gc dispatch tick](#gc-dispatch-tick) | Write the dispatch confirmation health file |
+| [gc dispatch tick](#gc-dispatch-tick) | Follow up notified mail and write the dispatch health file |
 
 ## gc dispatch status
 
@@ -1548,9 +1549,22 @@ gc dispatch status
 
 ## gc dispatch tick
 
-Run one read-only dispatch confirmation check and atomically write
-.gc/dispatch/never-silent-health.json. When [dispatch] confirm is not "on",
-tick exits 0 without writing any file.
+Run one dispatch confirmation check. It writes to the city's mail and sessions:
+
+- Notified mail whose reader has ended before acknowledging it: forwards it to
+  the live session that holds the reader's ticket now, or else returns it to its
+  sender ([session] park_alert_to when the sender has ended too), archives the
+  original, and asks for a turn of whoever gets it.
+- Notified mail a live Claude session has not acknowledged after two minutes:
+  pastes one reminder into the session's prompt while it is idle.
+- Ticket comments whose notice could not be sent before: mails the notice to the
+  session that holds the ticket.
+
+It also atomically writes .gc/dispatch/never-silent-health.json, which lists the
+routed tickets and notified mail that are queued or overdue.
+
+When [dispatch] confirm is not "on", tick exits 0, sends nothing and writes no
+file. Use "gc dispatch status" for a check that only reads.
 
 ```
 gc dispatch tick

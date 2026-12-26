@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,6 +25,10 @@ const (
 	// pastes one immediate reminder for an unacknowledged notify mail into an
 	// eligible idle pane (matches upstream's 2-minute starved-reminder figure).
 	dispatchMailPasteDelay = 2 * time.Minute
+
+	// Dedup keys of the mail the tick stores: the original's ID follows.
+	dispatchForwardedKeyPrefix = "forwarded:"
+	dispatchReturnedKeyPrefix  = "returned:"
 )
 
 // dispatchMailPasteCodexEnabled gates the 2-minute paste for Codex sessions.
@@ -33,6 +39,21 @@ var dispatchMailPasteCodexEnabled = false
 // dispatchMailPasteFunc delivers one immediate paste reminder into a live
 // session's pane. Tests inject a stub via dispatchScanOptions.MailPasteFunc.
 type dispatchMailPasteFunc func(info sessionpkg.Info, text string) error
+
+// dispatchMailTurnFunc asks for a turn of recipient, a session ID or a lane
+// address, for the stored mail messageID from sender. The command wires it
+// (loadDispatchCLIOptions); a scan without one cannot ask.
+type dispatchMailTurnFunc func(recipient, sender, messageID string) error
+
+// dispatchMailTurn is the turn that a mail the tick stored still has to be
+// given. Storing mail reaches nobody by itself: an idle session reads its inbox
+// at its next prompt, and nothing else brings one on.
+type dispatchMailTurn struct {
+	messageID string
+	sender    string
+	recipient string
+	reader    sessionpkg.Info // zero when no live session answers to recipient
+}
 
 // runDispatchMailTick executes the mail half of `gc dispatch tick` when
 // [dispatch] confirm = "on":
@@ -46,20 +67,22 @@ type dispatchMailPasteFunc func(info sessionpkg.Info, text string) error
 //     the session is non-ACP, belongs to a paste-enabled submit-verify family
 //     (Claude now; Codex gated behind dispatchMailPasteCodexEnabled waiting on
 //     T6), and the pane is read as idle (idle && known).
-func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
+//
+// It returns the turns to ask for: one for each mail it stored, and one for each
+// it stored earlier whose turn was not requested then, because the request
+// failed or the check was cut off before it. After claim_bound the health file
+// reports such a mail as overdue, and the check stops asking.
+func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) ([]dispatchMailTurn, error) {
 	if opts.Cfg == nil || !opts.Cfg.Dispatch.ConfirmEnabled() {
-		return nil
+		return nil, nil
 	}
 	sessStore := opts.SessionStore
 	if sessStore == nil && opts.CityStore != nil {
 		sessStore = cliSessionStore(opts.CityStore, opts.Cfg, opts.CityPath)
 	}
-	mailStore := opts.MailStore
-	if mailStore == nil && opts.CityStore != nil {
-		mailStore = cliMailStore(opts.CityStore, opts.Cfg, opts.CityPath).Store
-	}
+	mailStore := dispatchMailStore(opts)
 	if sessStore == nil || mailStore == nil {
-		return nil
+		return nil, nil
 	}
 
 	now := opts.Now.UTC()
@@ -70,7 +93,7 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 	// Include closed sessions so ended readers and ended senders are visible.
 	sessions, err := sessionFrontDoor(sessStore).List("all", "")
 	if err != nil {
-		return fmt.Errorf("listing sessions for mail tick: %w", err)
+		return nil, fmt.Errorf("listing sessions for mail tick: %w", err)
 	}
 
 	msgs, err := beads.HandlesFor(mailStore).Live.List(beads.ListQuery{
@@ -79,7 +102,7 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 		TierMode: beads.FederatedReadTier,
 	})
 	if err != nil {
-		return fmt.Errorf("listing open messages for mail tick: %w", err)
+		return nil, fmt.Errorf("listing open messages for mail tick: %w", err)
 	}
 	sort.Slice(msgs, func(i, j int) bool { return msgs[i].ID < msgs[j].ID })
 
@@ -93,11 +116,12 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 		pasteFn = buildDefaultDispatchMailPasteFunc(opts, sessStore)
 	}
 
+	var turns []dispatchMailTurn
 	for _, m := range msgs {
-		if strings.TrimSpace(m.Metadata[mailNotifyMetadataKey]) != "true" {
+		if !mailTracksTurn(m) {
 			continue
 		}
-		if mailIsAckedRead(m) || strings.TrimSpace(m.Metadata[mailReturnedAtMetadataKey]) != "" {
+		if mailIsRead(m) || strings.TrimSpace(m.Metadata[mailReturnedAtMetadataKey]) != "" {
 			continue
 		}
 
@@ -114,8 +138,12 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 			if strings.TrimSpace(m.Metadata[mailIsReturnMetadataKey]) == "true" {
 				continue
 			}
-			if err := handleEndedReaderMail(opts, mp, mailStore, sessStore, rec, sessions, m, readerSess, now); err != nil && stderr != nil {
+			turn, err := handleEndedReaderMail(opts, mp, mailStore, sessStore, rec, sessions, m, readerSess, now)
+			if err != nil && stderr != nil {
 				fmt.Fprintf(stderr, "gc dispatch tick: ended-reader mail %s: %v\n", m.ID, err) //nolint:errcheck
+			}
+			if turn.messageID != "" {
+				turns = append(turns, turn)
 			}
 			continue
 		}
@@ -128,6 +156,10 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 			continue
 		}
 		sentAt := mailSentTime(m)
+		if dispatchMailTurnNotRequested(m) && now.Sub(sentAt) < opts.Cfg.Dispatch.ClaimBoundDuration() {
+			turns = append(turns, dispatchMailTurn{messageID: m.ID, sender: m.From, recipient: readerSess.ID, reader: readerSess})
+			continue
+		}
 		if now.Sub(sentAt) < dispatchMailPasteDelay {
 			continue
 		}
@@ -142,7 +174,7 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 			continue
 		}
 		incarnation := strings.TrimSpace(readerSess.ContinuationEpoch)
-		if mailHasAttemptForIncarnation(m.Metadata, readerSess.ID, incarnation, "paste") {
+		if mailHasAttemptForIncarnation(m.Metadata, readerSess.ID, incarnation, mailAttemptPaste) {
 			continue
 		}
 
@@ -160,13 +192,84 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) error {
 			Session:     readerSess.ID,
 			Incarnation: incarnation,
 			At:          now.Format(time.RFC3339),
-			How:         "paste",
+			How:         mailAttemptPaste,
 		})
 		if encoded := encodeMailAttempts(attempts); encoded != "" {
 			_ = mailStore.SetMetadata(m.ID, mailAttemptsMetadataKey, encoded)
 		}
 	}
-	return nil
+	return turns, nil
+}
+
+func dispatchMailStore(opts dispatchScanOptions) beads.Store {
+	if opts.MailStore == nil && opts.CityStore != nil {
+		return cliMailStore(opts.CityStore, opts.Cfg, opts.CityPath).Store
+	}
+	return opts.MailStore
+}
+
+// dispatchMailTurnNotRequested reports whether m is a mail the tick stored for
+// which no turn has been requested. Other mail is asked for by its sender, who
+// is told when that fails.
+func dispatchMailTurnNotRequested(m beads.Bead) bool {
+	key := m.Metadata[mail.DedupKeyMetadataKey]
+	if !strings.HasPrefix(key, dispatchForwardedKeyPrefix) && !strings.HasPrefix(key, dispatchReturnedKeyPrefix) {
+		return false
+	}
+	return !slices.ContainsFunc(parseMailAttempts(m.Metadata[mailAttemptsMetadataKey]), func(a mailAttempt) bool { return a.How == mailAttemptNotify })
+}
+
+// askDispatchMailTurns asks for each turn once and records on its mail whether
+// it was requested. A request can wait for a busy session, so it runs last in
+// the tick, when the health file is written.
+func askDispatchMailTurns(opts dispatchScanOptions, turns []dispatchMailTurn, stderr io.Writer) {
+	asked := make(map[string]bool, len(turns))
+	for _, turn := range turns {
+		if asked[turn.messageID] {
+			continue
+		}
+		asked[turn.messageID] = true
+		err := errors.New("this check has no way to ask")
+		if opts.MailTurnFunc != nil {
+			err = opts.MailTurnFunc(turn.recipient, turn.sender, turn.messageID)
+		}
+		attempt := mailAttempt{
+			Session:     turn.reader.ID,
+			Incarnation: strings.TrimSpace(turn.reader.ContinuationEpoch),
+			At:          time.Now().UTC().Format(time.RFC3339),
+			How:         mailAttemptNotify,
+		}
+		if err != nil {
+			attempt.How = mailAttemptNotifyFailed
+			fmt.Fprintf(stderr, "gc dispatch tick: mail %s to %s is stored, but no turn could be requested for it: %v\n", turn.messageID, turn.recipient, err) //nolint:errcheck // best-effort stderr
+		}
+		if err := recordMailAttempt(dispatchMailStore(opts), turn.messageID, attempt); err != nil {
+			fmt.Fprintf(stderr, "gc dispatch tick: recording the turn of mail %s: %v\n", turn.messageID, err) //nolint:errcheck // best-effort stderr
+		}
+	}
+}
+
+// storeDispatchMail stores a mail once under key and marks it with meta. An
+// earlier tick that ended between the two left it unmarked, and nothing would
+// follow it up, so it is marked now.
+func storeDispatchMail(mp *beadmail.Provider, mailStore beads.Store, from, to, subject, body, key string, meta map[string]string) (mail.Message, error) {
+	msg, existed, err := mp.SendDeduped(from, to, subject, body, key)
+	if err != nil {
+		return mail.Message{}, err
+	}
+	if existed {
+		b, err := mailStore.Get(msg.ID)
+		if err != nil {
+			return mail.Message{}, err
+		}
+		if b.Metadata[mailSentAtMetadataKey] != "" {
+			return msg, nil
+		}
+	}
+	if err := mailStore.SetMetadataBatch(msg.ID, meta); err != nil {
+		return mail.Message{}, fmt.Errorf("marking %s: %w", msg.ID, err)
+	}
+	return msg, nil
 }
 
 // dispatchSessionEligibleForMailPaste enforces rule 4:
@@ -229,6 +332,9 @@ func buildDefaultDispatchMailPasteFunc(opts dispatchScanOptions, sessStore beads
 	}
 }
 
+// handleEndedReaderMail forwards or returns orig and archives it. The turn it
+// returns is owed as soon as the new mail is stored, also when a later step
+// fails.
 func handleEndedReaderMail(
 	opts dispatchScanOptions,
 	mp *beadmail.Provider,
@@ -238,8 +344,8 @@ func handleEndedReaderMail(
 	orig beads.Bead,
 	endedReader sessionpkg.Info,
 	now time.Time,
-) error {
-	senderSessID := strings.TrimSpace(orig.Metadata[mailSenderSessionMetadataKey])
+) (dispatchMailTurn, error) {
+	senderSessID := firstNonEmpty(strings.TrimSpace(orig.Metadata[mailSenderSessionMetadataKey]), strings.TrimSpace(orig.Metadata[mail.FromSessionIDMetadataKey]))
 	if senderSessID == "" && orig.From != "" && orig.From != "human" {
 		if s, ok := findDispatchSession(sessions, orig.From); ok {
 			senderSessID = s.ID
@@ -256,7 +362,7 @@ func handleEndedReaderMail(
 	// 1. If a live non-sender session holds mail.reader_ticket in progress,
 	// forward the mail there, mark & archive the original in the same pass.
 	if readerTicket != "" {
-		holder, hasHolder, _ := findLiveHolderForTicket(
+		holder, hasHolder, _, err := findLiveHolderForTicket(
 			opts.Cfg,
 			opts.CityPath,
 			opts.CityStore,
@@ -266,30 +372,32 @@ func handleEndedReaderMail(
 			readerTicket,
 			senderSessID,
 		)
+		if err != nil {
+			// Returning the mail would be wrong if the ticket has a holder.
+			return dispatchMailTurn{}, fmt.Errorf("looking up the holder of %s: %w", readerTicket, err)
+		}
 		if hasHolder {
 			destAddr := sessionpkg.MailboxAddressFromInfo(holder)
 			if destAddr == "" {
 				destAddr = holder.ID
 			}
-			fwdMsg, suppressed, err := mp.SendDeduped(orig.From, destAddr, orig.Title, orig.Description, "forwarded:"+orig.ID)
+			fwdMeta := map[string]string{
+				mailNotifyMetadataKey:        "true",
+				mailReaderSessionMetadataKey: holder.ID,
+				mailReaderTicketMetadataKey:  readerTicket,
+				mailSentAtMetadataKey:        ts,
+			}
+			if senderSessID != "" {
+				fwdMeta[mailSenderSessionMetadataKey] = senderSessID
+			}
+			if st := strings.TrimSpace(orig.Metadata[mailSenderTicketMetadataKey]); st != "" {
+				fwdMeta[mailSenderTicketMetadataKey] = st
+			}
+			fwdMsg, err := storeDispatchMail(mp, mailStore, orig.From, destAddr, orig.Title, orig.Description, dispatchForwardedKeyPrefix+orig.ID, fwdMeta)
 			if err != nil {
-				return fmt.Errorf("forwarding %s to %s: %w", orig.ID, destAddr, err)
+				return dispatchMailTurn{}, fmt.Errorf("forwarding %s to %s: %w", orig.ID, destAddr, err)
 			}
-			if !suppressed {
-				fwdMeta := map[string]string{
-					mailNotifyMetadataKey:        "true",
-					mailReaderSessionMetadataKey: holder.ID,
-					mailReaderTicketMetadataKey:  readerTicket,
-					mailSentAtMetadataKey:        ts,
-				}
-				if senderSessID != "" {
-					fwdMeta[mailSenderSessionMetadataKey] = senderSessID
-				}
-				if st := strings.TrimSpace(orig.Metadata[mailSenderTicketMetadataKey]); st != "" {
-					fwdMeta[mailSenderTicketMetadataKey] = st
-				}
-				_ = mailStore.SetMetadataBatch(fwdMsg.ID, fwdMeta)
-			}
+			turn := dispatchMailTurn{messageID: fwdMsg.ID, sender: fwdMsg.From, recipient: holder.ID, reader: holder}
 
 			// Mark and archive the original in the same pass so a later session
 			// on the same lane address never sees it again.
@@ -298,10 +406,10 @@ func handleEndedReaderMail(
 				mailReturnedReasonMetadataKey: "forwarded_to_ticket_holder",
 				mailReturnedToMetadataKey:     destAddr,
 			}); err != nil {
-				return fmt.Errorf("marking forwarded original %s: %w", orig.ID, err)
+				return turn, fmt.Errorf("marking forwarded original %s: %w", orig.ID, err)
 			}
 			if err := mp.Archive(orig.ID); err != nil {
-				return fmt.Errorf("archiving forwarded original %s: %w", orig.ID, err)
+				return turn, fmt.Errorf("archiving forwarded original %s: %w", orig.ID, err)
 			}
 			if rec != nil {
 				rec.Record(events.Event{
@@ -311,40 +419,38 @@ func handleEndedReaderMail(
 					Message: fmt.Sprintf("forwarded_to_ticket_holder:%s", destAddr),
 				})
 			}
-			return nil
+			return turn, nil
 		}
 	}
 
 	// 2. Otherwise return the mail to the sender's live lane address, falling
 	// back to session.park_alert_to (same road as sendNudgeDeadLetter).
-	returnAddr, returnSessID := resolveReturnRecipient(opts.Cfg, sessions, orig, senderSessID)
+	returnAddr, returnSess := resolveReturnRecipient(opts.Cfg, sessions, orig, senderSessID)
 	if returnAddr == "" {
-		return fmt.Errorf("no live sender address and session.park_alert_to is unset")
+		return dispatchMailTurn{}, fmt.Errorf("no live sender address and session.park_alert_to is unset")
 	}
 	retSub := fmt.Sprintf("RETURNED %s: %s", orig.ID, orig.Title)
 	retBody := fmt.Sprintf(
 		"Original message %s to %s (%s) could not be delivered because session %s ended.\n\nOriginal subject: %s\n",
 		orig.ID, orig.Assignee, endedReader.ID, endedReader.ID, orig.Title,
 	)
-	var (
-		retMsg     mail.Message
-		suppressed bool
-		err        error
-	)
-	retMsg, suppressed, err = mp.SendDeduped("dispatch", returnAddr, retSub, retBody, "returned:"+orig.ID)
-	if err != nil {
-		return fmt.Errorf("sending RETURNED mail for %s to %s: %w", orig.ID, returnAddr, err)
+	retMeta := map[string]string{
+		mailIsReturnMetadataKey: "true",
+		mailSentAtMetadataKey:   ts,
 	}
-	if !suppressed {
-		retMeta := map[string]string{
-			mailNotifyMetadataKey:   "true",
-			mailIsReturnMetadataKey: "true",
-			mailSentAtMetadataKey:   ts,
-		}
-		if returnSessID != "" {
-			retMeta[mailReaderSessionMetadataKey] = returnSessID
-		}
-		_ = mailStore.SetMetadataBatch(retMsg.ID, retMeta)
+	if !isPersonMailAddress(returnAddr) {
+		retMeta[mailNotifyMetadataKey] = "true"
+	}
+	if returnSess.ID != "" {
+		retMeta[mailReaderSessionMetadataKey] = returnSess.ID
+	}
+	retMsg, err := storeDispatchMail(mp, mailStore, "dispatch", returnAddr, retSub, retBody, dispatchReturnedKeyPrefix+orig.ID, retMeta)
+	if err != nil {
+		return dispatchMailTurn{}, fmt.Errorf("sending RETURNED mail for %s to %s: %w", orig.ID, returnAddr, err)
+	}
+	var turn dispatchMailTurn
+	if !isPersonMailAddress(returnAddr) {
+		turn = dispatchMailTurn{messageID: retMsg.ID, sender: retMsg.From, recipient: firstNonEmpty(returnSess.ID, returnAddr), reader: returnSess}
 	}
 
 	// Mark and archive the original in the same pass: the dedup key
@@ -356,10 +462,10 @@ func handleEndedReaderMail(
 		mailReturnedReasonMetadataKey: "reader_ended",
 		mailReturnedToMetadataKey:     returnAddr,
 	}); err != nil {
-		return fmt.Errorf("marking returned original %s: %w", orig.ID, err)
+		return turn, fmt.Errorf("marking returned original %s: %w", orig.ID, err)
 	}
 	if err := mp.Archive(orig.ID); err != nil {
-		return fmt.Errorf("archiving returned original %s: %w", orig.ID, err)
+		return turn, fmt.Errorf("archiving returned original %s: %w", orig.ID, err)
 	}
 	if rec != nil {
 		rec.Record(events.Event{
@@ -369,7 +475,7 @@ func handleEndedReaderMail(
 			Message: fmt.Sprintf("reader_ended:%s", returnAddr),
 		})
 	}
-	return nil
+	return turn, nil
 }
 
 // resolveReturnRecipient chooses where a RETURNED mail goes:
@@ -377,16 +483,18 @@ func handleEndedReaderMail(
 //  2. A configured fixed-lane address for the sender (so the lane's next
 //     session reads it, excluding pool-managed ephemeral workers and "human").
 //  3. session.park_alert_to (matching sendNudgeDeadLetter in nudge_dead_letter.go).
-func resolveReturnRecipient(cfg *config.City, sessions []sessionpkg.Info, orig beads.Bead, senderSessID string) (addr string, readerSessID string) {
+//
+// reader is the live session that gets it, and is empty when none does yet.
+func resolveReturnRecipient(cfg *config.City, sessions []sessionpkg.Info, orig beads.Bead, senderSessID string) (addr string, reader sessionpkg.Info) {
 	from := normalizeNamedSessionTarget(orig.From)
 	if from != "" && from != "human" {
 		// Check if sender's exact session is still live.
 		if senderSessID != "" {
 			if s, ok := findDispatchSession(sessions, senderSessID); ok && dispatchSessionIsLive(s) {
 				if a := sessionpkg.MailboxAddressFromInfo(s); a != "" {
-					return a, s.ID
+					return a, s
 				}
-				return s.ID, s.ID
+				return s.ID, s
 			}
 		}
 		// Check if any live session currently holds the sender's lane address.
@@ -400,7 +508,7 @@ func resolveReturnRecipient(cfg *config.City, sessions []sessionpkg.Info, orig b
 					if primary == "" {
 						primary = s.ID
 					}
-					return primary, s.ID
+					return primary, s
 				}
 			}
 		}
@@ -408,7 +516,7 @@ func resolveReturnRecipient(cfg *config.City, sessions []sessionpkg.Info, orig b
 		// address so the next session of that lane receives it.
 		if cfg != nil {
 			if agentCfg := findDispatchAgentConfig(cfg, from); agentCfg != nil && !agentCfg.SupportsInstanceExpansion() {
-				return agentCfg.QualifiedName(), ""
+				return agentCfg.QualifiedName(), sessionpkg.Info{}
 			}
 		}
 	}
@@ -418,12 +526,12 @@ func resolveReturnRecipient(cfg *config.City, sessions []sessionpkg.Info, orig b
 		if alertTo := strings.TrimSpace(cfg.Session.ParkAlertTo); alertTo != "" {
 			if s, ok := findDispatchSession(sessions, alertTo); ok && dispatchSessionIsLive(s) {
 				if a := sessionpkg.MailboxAddressFromInfo(s); a != "" {
-					return a, s.ID
+					return a, s
 				}
-				return alertTo, s.ID
+				return alertTo, s
 			}
-			return alertTo, ""
+			return alertTo, sessionpkg.Info{}
 		}
 	}
-	return "", ""
+	return "", sessionpkg.Info{}
 }

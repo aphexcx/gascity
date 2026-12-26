@@ -1,0 +1,766 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
+)
+
+// asMailTestSession makes the rest of the test run as sess.
+func asMailTestSession(t *testing.T, sess beads.Bead) {
+	t.Helper()
+	t.Setenv("GC_SESSION_ID", sess.ID)
+	t.Setenv("GC_ALIAS", sess.Metadata["alias"])
+	t.Setenv("GC_AGENT", sess.Metadata["alias"])
+}
+
+// asPerson makes the rest of the test run outside any session.
+func asPerson(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"GC_SESSION_ID", "GC_ALIAS", "GC_AGENT"} {
+		t.Setenv(key, "")
+	}
+}
+
+// runMailTestCommand runs one gc command line in process.
+func runMailTestCommand(args ...string) (stdout, stderr string, code int) {
+	var out, errOut bytes.Buffer
+	root := newRootCmd(&out, &errOut)
+	root.SetArgs(args)
+	code = commandExitCode(root.Execute())
+	return out.String(), errOut.String(), code
+}
+
+// mustRunMailTestCommand is runMailTestCommand for a command that must succeed.
+func mustRunMailTestCommand(t *testing.T, args ...string) (stdout string) {
+	t.Helper()
+	stdout, stderr, code := runMailTestCommand(args...)
+	if code != 0 {
+		t.Fatalf("gc %s = %d; stdout=%q stderr=%q", strings.Join(args, " "), code, stdout, stderr)
+	}
+	return stdout
+}
+
+func openMailTestStore(t *testing.T, cityPath string) beads.Store {
+	t.Helper()
+	store, err := openCityStoreAt(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeBeadStoreHandle(store) })
+	return store
+}
+
+// storedMail returns the city's messages, archived ones too, by subject.
+func storedMail(t *testing.T, cityPath string) map[string]beads.Bead {
+	t.Helper()
+	msgs, err := openMailTestStore(t, cityPath).List(beads.ListQuery{Type: "message", IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySubject := make(map[string]beads.Bead, len(msgs))
+	for _, m := range msgs {
+		key := m.Title
+		if m.Status == "closed" {
+			key = "archived: " + key
+		}
+		if _, twice := bySubject[key]; twice {
+			t.Fatalf("two messages have the subject %q", key)
+		}
+		bySubject[key] = m
+	}
+	return bySubject
+}
+
+// queuedMailTurns returns the session each queued mail reminder is for, by the
+// message it names.
+func queuedMailTurns(t *testing.T, cityPath string) map[string]string {
+	t.Helper()
+	state, err := nudgequeue.LoadState(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turns := make(map[string]string)
+	for _, item := range state.Pending {
+		if item.Source != "mail" || item.Reference == nil {
+			t.Fatalf("queued nudge %+v names no mail", item)
+		}
+		if other, twice := turns[item.Reference.ID]; twice {
+			t.Fatalf("mail %s has two reminders queued: for %s and %s", item.Reference.ID, other, item.SessionID)
+		}
+		turns[item.Reference.ID] = item.SessionID
+	}
+	return turns
+}
+
+func createTestTicket(t *testing.T, store beads.Store, title string) beads.Bead {
+	t.Helper()
+	b, err := store.Create(beads.Bead{Title: title, Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// giveTicket puts ticketID in progress under assignee. session is what gc's
+// claim records, "" for a claim that did not go through gc.
+func giveTicket(t *testing.T, store beads.Store, ticketID, assignee, session string) {
+	t.Helper()
+	inProgress := "in_progress"
+	opts := beads.UpdateOpts{Status: &inProgress, Assignee: &assignee}
+	if session != "" {
+		opts.Metadata = map[string]string{beadmeta.SessionIDMetadataKey: session}
+	}
+	if err := store.Update(ticketID, opts); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func endMailTestSession(t *testing.T, store beads.Store, sess beads.Bead) {
+	t.Helper()
+	if err := store.SetMetadata(sess.ID, "state", "closed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(sess.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Mail stored before confirmation was switched on names its sender's session
+// only in mail.from_session_id. A reply is stored for that session, so that
+// session, and never the one that has its name now, is woken and is the reader.
+func TestMailReplyToMailFromBeforeConfirmReachesItsSender(t *testing.T) {
+	// setup stores mail from the session "worker" to "helper" the way it was
+	// stored before, and leaves the test running as helper.
+	setup := func(t *testing.T, confirmOn bool) (cityPath string, store beads.Store, sender beads.Bead, mailID string) {
+		t.Helper()
+		cityPath, store = setupMailAckTestCity(t, confirmOn, "worker", "helper", "second")
+		ticket := createTestTicket(t, store, "work")
+		sender = createTestSessionBead(t, store, "worker", "worker", "active", "1", ticket.ID)
+		helper := createTestSessionBead(t, store, "helper", "helper", "active", "1", "")
+		m, err := beadmail.New(store).Send("worker", "helper", "question", "which one?")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.FromSessionID != sender.ID {
+			t.Fatalf("mail.from_session_id = %q, want the sender %q", m.FromSessionID, sender.ID)
+		}
+		asMailTestSession(t, helper)
+		return cityPath, store, sender, m.ID
+	}
+	replace := func(t *testing.T, store beads.Store, sender beads.Bead) {
+		t.Helper()
+		endMailTestSession(t, store, sender)
+		createTestSessionBead(t, store, "worker", "worker", "active", "1", "")
+	}
+
+	t.Run("an_ended_sender_whose_ticket_nobody_holds_is_refused", func(t *testing.T) {
+		cityPath, store, sender, mailID := setup(t, true)
+		replace(t, store, sender)
+		stdout, stderr, code := runMailTestCommand("mail", "reply", mailID, "--notify", "-s", "answer", "-m", "this one")
+		if code != 1 || !strings.Contains(stderr, "not sent: "+sender.ID+" ended") {
+			t.Fatalf("reply = %d, want 1 and a refusal naming %s; stdout=%q stderr=%q", code, sender.ID, stdout, stderr)
+		}
+		if answer, stored := storedMail(t, cityPath)["answer"]; stored {
+			t.Fatalf("a refused reply was stored: %+v", answer)
+		}
+		if turns := queuedMailTurns(t, cityPath); len(turns) != 0 {
+			t.Fatalf("a refused reply asked for turns: %v", turns)
+		}
+	})
+
+	t.Run("an_ended_senders_ticket_holder_gets_it", func(t *testing.T) {
+		cityPath, store, sender, mailID := setup(t, true)
+		ticketID := sender.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]
+		replace(t, store, sender)
+		holder := createTestSessionBead(t, store, "second", "second", "active", "1", ticketID)
+		giveTicket(t, store, ticketID, holder.ID, holder.ID)
+
+		mustRunMailTestCommand(t, "mail", "reply", mailID, "--notify", "-s", "answer", "-m", "this one")
+		answer := storedMail(t, cityPath)["answer"]
+		if answer.Assignee != "second" || answer.Metadata["mail.reader_session"] != holder.ID {
+			t.Fatalf("reply is for %q, reader %q; want second, %s", answer.Assignee, answer.Metadata["mail.reader_session"], holder.ID)
+		}
+		if turns := queuedMailTurns(t, cityPath); len(turns) != 1 || turns[answer.ID] != holder.ID {
+			t.Fatalf("turns = %v, want one for %s", turns, holder.ID)
+		}
+	})
+
+	for _, confirmOn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a_live_sender_that_gave_its_name_away_confirm_%t", confirmOn), func(t *testing.T) {
+			cityPath, store, sender, mailID := setup(t, confirmOn)
+			if err := store.SetMetadata(sender.ID, "alias", "worker-old"); err != nil {
+				t.Fatal(err)
+			}
+			namesake := createTestSessionBead(t, store, "worker", "worker", "active", "1", "")
+
+			mustRunMailTestCommand(t, "mail", "reply", mailID, "--notify", "-s", "answer", "-m", "this one")
+			answer := storedMail(t, cityPath)["answer"]
+			if answer.Assignee != sender.ID {
+				t.Fatalf("reply is stored for %q, want the sender %s", answer.Assignee, sender.ID)
+			}
+			wantTurn := sender.ID
+			if !confirmOn {
+				wantTurn = namesake.ID // the switch off leaves the turn where it was
+			}
+			if turns := queuedMailTurns(t, cityPath); len(turns) != 1 || turns[answer.ID] != wantTurn {
+				t.Fatalf("turns = %v, want one for %s", turns, wantTurn)
+			}
+			if !confirmOn {
+				return
+			}
+			if got := answer.Metadata["mail.reader_session"]; got != sender.ID {
+				t.Fatalf("mail.reader_session = %q, want the sender %s", got, sender.ID)
+			}
+
+			asMailTestSession(t, namesake)
+			mustRunMailTestCommand(t, "mail", "read", answer.ID)
+			if m := storedMail(t, cityPath)["answer"]; m.Metadata["mail.ack_kind"] != "" || m.Metadata["mail.read"] == "true" {
+				t.Fatalf("the namesake's read settled the sender's mail: %v", m.Metadata)
+			}
+			sender.Metadata["alias"] = "worker-old"
+			asMailTestSession(t, sender)
+			mustRunMailTestCommand(t, "mail", "read", answer.ID)
+			if m := storedMail(t, cityPath)["answer"]; m.Metadata["mail.ack_kind"] != "read" || m.Metadata["mail.ack_session"] != sender.ID {
+				t.Fatalf("the sender's own read is not acknowledged: %v", m.Metadata)
+			}
+		})
+	}
+}
+
+// A session's note of its last claim outlives a release, so the ticket's own
+// record decides who holds it.
+func TestMailSendByTicketSkipsAPreviousHolder(t *testing.T) {
+	for _, byGC := range []bool{true, false} {
+		t.Run(fmt.Sprintf("claimed_through_gc_%t", byGC), func(t *testing.T) {
+			cityPath, store := setupMailAckTestCity(t, true, "mayor", "holder", "previous")
+			mayor := createTestSessionBead(t, store, "mayor", "mayor", "active", "1", "")
+			ticket := createTestTicket(t, store, "work")
+			holder := createTestSessionBead(t, store, "holder", "holder", "active", "1", ticket.ID)
+			// Newer than the holder, so the scan of sessions meets it first.
+			createTestSessionBead(t, store, "previous", "previous", "active", "1", ticket.ID)
+			if byGC {
+				giveTicket(t, store, ticket.ID, holder.ID, holder.ID)
+			} else {
+				giveTicket(t, store, ticket.ID, "holder", "")
+			}
+
+			asMailTestSession(t, mayor)
+			mustRunMailTestCommand(t, "mail", "send", "--ticket", ticket.ID, "-s", "ruling", "-m", "for the holder")
+			m := storedMail(t, cityPath)["ruling"]
+			if m.Assignee != "holder" || m.Metadata["mail.reader_session"] != holder.ID {
+				t.Fatalf("ticket mail is for %q, reader %q; want holder, %s", m.Assignee, m.Metadata["mail.reader_session"], holder.ID)
+			}
+		})
+	}
+
+	t.Run("in_progress_under_nobody", func(t *testing.T) {
+		cityPath, store := setupMailAckTestCity(t, true, "mayor", "previous")
+		mayor := createTestSessionBead(t, store, "mayor", "mayor", "active", "1", "")
+		ticket := createTestTicket(t, store, "work")
+		createTestSessionBead(t, store, "previous", "previous", "active", "1", ticket.ID)
+		giveTicket(t, store, ticket.ID, "", "")
+		asMailTestSession(t, mayor)
+		stdout, stderr, code := runMailTestCommand("mail", "send", "--ticket", ticket.ID, "-s", "ruling", "-m", "for the holder")
+		if code != 1 || !strings.Contains(stderr, "not sent: no live session holds ticket "+ticket.ID) {
+			t.Fatalf("send = %d, want the refusal; stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if mails := storedMail(t, cityPath); len(mails) != 0 {
+			t.Fatalf("a refused send stored %v", mails)
+		}
+	})
+}
+
+// A reply to a sender that has ended goes to the session that holds its ticket
+// now, and stays an answer to the original in the original's thread.
+func TestMailRedirectedReplyStaysInItsThread(t *testing.T) {
+	cityPath, store := setupMailAckTestCity(t, true, "asker", "helper", "second")
+	ticket := createTestTicket(t, store, "work")
+	asker := createTestSessionBead(t, store, "asker", "asker", "active", "1", ticket.ID)
+	helper := createTestSessionBead(t, store, "helper", "helper", "active", "1", "")
+	asMailTestSession(t, asker)
+	mustRunMailTestCommand(t, "mail", "send", "helper", "-s", "question", "-m", "which one?")
+	mp := beadmail.New(openMailTestStore(t, cityPath))
+	question, err := mp.Get(storedMail(t, cityPath)["question"].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	endMailTestSession(t, store, asker)
+	holder := createTestSessionBead(t, store, "second", "second", "active", "1", ticket.ID)
+	giveTicket(t, store, ticket.ID, holder.ID, holder.ID)
+
+	asMailTestSession(t, helper)
+	if stdout := mustRunMailTestCommand(t, "mail", "reply", question.ID, "-m", "this one"); !strings.Contains(stdout, "now holds "+ticket.ID) {
+		t.Fatalf("reply printed %q, want the redirect notice", stdout)
+	}
+	stored := storedMail(t, cityPath)["Re: question"]
+	mp = beadmail.New(openMailTestStore(t, cityPath))
+	reply, err := mp.Get(stored.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.To != "second" || reply.From != "helper" || stored.Metadata["mail.reader_session"] != holder.ID {
+		t.Fatalf("reply goes from %q to %q, reader %q; want helper to second, %s", reply.From, reply.To, stored.Metadata["mail.reader_session"], holder.ID)
+	}
+	if question.ThreadID == "" || reply.ThreadID != question.ThreadID || reply.ReplyTo != question.ID {
+		t.Fatalf("reply has thread %q, reply-to %q; want %q, %q", reply.ThreadID, reply.ReplyTo, question.ThreadID, question.ID)
+	}
+	inbox, err := mp.Inbox("second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox) != 1 || inbox[0].ID != reply.ID {
+		t.Fatalf("the holder's inbox = %+v, want the reply", inbox)
+	}
+}
+
+// A broadcast records for each recipient what a send to that one records.
+func TestMailSendAllRecordsConfirmationPerRecipient(t *testing.T) {
+	for _, confirmOn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("confirm_%t", confirmOn), func(t *testing.T) {
+			cityPath, store := setupMailAckTestCity(t, confirmOn, "mayor", "ann", "bob")
+			sendersTicket, annsTicket := createTestTicket(t, store, "the sender's"), createTestTicket(t, store, "ann's")
+			mayor := createTestSessionBead(t, store, "mayor", "mayor", "active", "1", sendersTicket.ID)
+			readers := map[string]beads.Bead{
+				"ann": createTestSessionBead(t, store, "ann", "ann", "active", "3", annsTicket.ID),
+				"bob": createTestSessionBead(t, store, "bob", "bob", "active", "4", ""),
+			}
+			asMailTestSession(t, mayor)
+			mustRunMailTestCommand(t, "mail", "send", "--all", "--notify", "-s", "hold", "-m", "update")
+			msgs, err := openMailTestStore(t, cityPath).List(beads.ListQuery{Type: "message", TierMode: beads.TierBoth})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(msgs) != len(readers) {
+				t.Fatalf("stored %d mails, want %d", len(msgs), len(readers))
+			}
+			turns := queuedMailTurns(t, cityPath)
+			for _, m := range msgs {
+				reader := readers[m.Assignee]
+				if turns[m.ID] != reader.ID {
+					t.Errorf("%s: turn asked of %q, want %s", m.Assignee, turns[m.ID], reader.ID)
+				}
+				if !confirmOn {
+					for _, key := range []string{"mail.notify", "mail.reader_session", "mail.sent_at", "mail.sender_session", "mail.attempts"} {
+						if v, set := m.Metadata[key]; set {
+							t.Errorf("%s: confirm off wrote %s=%q", m.Assignee, key, v)
+						}
+					}
+					continue
+				}
+				for key, want := range map[string]string{
+					"mail.notify":         "true",
+					"mail.reader_session": reader.ID,
+					"mail.reader_ticket":  reader.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey],
+					"mail.sender_session": mayor.ID,
+					"mail.sender_ticket":  sendersTicket.ID,
+				} {
+					if got := m.Metadata[key]; got != want {
+						t.Errorf("%s: %s = %q, want %q", m.Assignee, key, got, want)
+					}
+				}
+				if m.Metadata["mail.sent_at"] == "" {
+					t.Errorf("%s: no mail.sent_at", m.Assignee)
+				}
+				attempts := parseMailAttempts(m.Metadata["mail.attempts"])
+				if len(attempts) != 1 || attempts[0].How != "notify" || attempts[0].Session != reader.ID || attempts[0].Incarnation != reader.Metadata["continuation_epoch"] {
+					t.Errorf("%s: attempts = %+v, want one notify of %s", m.Assignee, attempts, reader.ID)
+				}
+			}
+		})
+	}
+}
+
+// A person has no session to give a turn: mail to one is never tracked for a
+// turn, and reading it is its acknowledgement.
+func TestMailToAPersonIsAcknowledgedByReading(t *testing.T) {
+	cityPath, store := setupMailAckTestCity(t, true, "worker")
+	worker := createTestSessionBead(t, store, "worker", "worker", "active", "1", "")
+	asMailTestSession(t, worker)
+	mustRunMailTestCommand(t, "mail", "send", "human", "--notify", "-s", "done", "-m", "all green")
+	m := storedMail(t, cityPath)["done"]
+	if v, set := m.Metadata["mail.notify"]; set {
+		t.Errorf("mail to a person is marked for a turn: mail.notify=%q", v)
+	}
+
+	asPerson(t)
+	mustRunMailTestCommand(t, "mail", "read", m.ID)
+	m = storedMail(t, cityPath)["done"]
+	if m.Metadata["mail.ack_kind"] != "read" || m.Metadata["mail.ack_session"] != "human" || m.Metadata["mail.ack_at"] == "" {
+		t.Fatalf("a person's read left no acknowledgement: %v", m.Metadata)
+	}
+	if n := countMailAckedEvents(readCityEventTypes(t, cityPath), m.ID); n != 1 {
+		t.Fatalf("mail.acked events = %d, want 1", n)
+	}
+}
+
+// Mail is stored in the ephemeral tier. Where messaging has a store of its own
+// nothing widens a query that names no tier, so the listing has to name it.
+func TestMailSentFindsMailInEveryStoreLayout(t *testing.T) {
+	forEachTopology(t, func(t *testing.T, e splitEnv) {
+		mailStore := e.work
+		if e.split {
+			mailStore = e.class
+		}
+		m, err := beadmail.New(mailStore).Send("mayor", "worker", "waiting", "body")
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := dispatchScanOptions{CityPath: e.cityPath, Cfg: e.cfg, CityStore: e.work, SessionStore: mailStore, MailStore: mailStore}
+		for _, unacked := range []bool{false, true} {
+			var stdout, stderr bytes.Buffer
+			if code := runMailSent(opts, unacked, "mayor", false, &stdout, &stderr); code != 0 {
+				t.Fatalf("unacked=%t: exit = %d; stderr=%q", unacked, code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), m.ID+" to worker: ") {
+				t.Errorf("unacked=%t: listing = %q, want %s", unacked, stdout.String(), m.ID)
+			}
+		}
+	})
+}
+
+// Mail that was read is delivered, whether or not an acknowledgement was
+// recorded with the read, and mail a person has not read is never overdue.
+func TestMailStatusTellsReadMailFromOverdueMail(t *testing.T) {
+	for _, confirmOn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("confirm_%t", confirmOn), func(t *testing.T) {
+			_, store := setupMailAckTestCity(t, confirmOn, "mayor", "worker")
+			mayor := createTestSessionBead(t, store, "mayor", "mayor", "active", "1", "")
+			worker := createTestSessionBead(t, store, "worker", "worker", "active", "7", "")
+			asMailTestSession(t, mayor)
+			mp := beadmail.New(store)
+			send := func(to string, extra map[string]string, read bool) string {
+				t.Helper()
+				m, err := mp.Send("mayor", to, "subject", "body")
+				if err != nil {
+					t.Fatal(err)
+				}
+				meta := map[string]string{"mail.sent_at": time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)}
+				for k, v := range extra {
+					meta[k] = v
+				}
+				if err := store.SetMetadataBatch(m.ID, meta); err != nil {
+					t.Fatal(err)
+				}
+				if read {
+					if err := mp.MarkRead(m.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return m.ID
+			}
+			notified := map[string]string{"mail.notify": "true", "mail.reader_session": worker.ID}
+			shown := map[string]string{
+				"mail.notify": "true", "mail.reader_session": worker.ID, "mail.ack_at": "2026-12-09T04:13:20Z",
+				"mail.ack_session": worker.ID, "mail.ack_incarnation": "7", "mail.ack_kind": "injected",
+			}
+			reopened := send("worker", nil, true)
+			if err := mp.MarkUnread(reopened); err != nil {
+				t.Fatal(err)
+			}
+			const readLine = "acked (read; no acknowledgement was recorded)\n"
+			for _, tc := range []struct {
+				name, id, to, state, line string
+				waiting                   bool
+			}{
+				{name: "read before the upgrade", id: send("worker", nil, true), to: "worker", state: "acked", line: readLine},
+				{name: "shown, then marked read", id: send("worker", shown, true), to: "worker", state: "acked", line: readLine},
+				{name: "notified and never seen", id: send("worker", notified, false), to: "worker", state: "overdue", line: "overdue (unacked for ", waiting: true},
+				{name: "marked unread again", id: reopened, to: "worker", state: "overdue", line: "overdue (unacked for ", waiting: true},
+				{name: "a person's, unread", id: send("human", map[string]string{"mail.notify": "true"}, false), to: "human", state: "pending", line: "pending (waiting for a person to read it)\n", waiting: true},
+				{name: "a person's, read", id: send("human", map[string]string{"mail.notify": "true"}, true), to: "human", state: "acked", line: readLine},
+			} {
+				want := fmt.Sprintf("%s to %s: %s", tc.id, tc.to, tc.line)
+				if got := mustRunMailTestCommand(t, "mail", "status", tc.id); !strings.HasPrefix(got, want) {
+					t.Errorf("%s: status = %q, want %q", tc.name, got, want)
+				}
+				var res mailStatusResult
+				if err := json.Unmarshal([]byte(mustRunMailTestCommand(t, "mail", "status", tc.id, "--json")), &res); err != nil {
+					t.Fatal(err)
+				}
+				if string(res.State) != tc.state {
+					t.Errorf("%s: state = %q, want %q", tc.name, res.State, tc.state)
+				}
+				if listed := strings.Contains(mustRunMailTestCommand(t, "mail", "sent", "--unacked"), tc.id+" to "); listed != tc.waiting {
+					t.Errorf("%s: sent --unacked lists it = %t, want %t", tc.name, listed, tc.waiting)
+				}
+			}
+		})
+	}
+}
+
+// injectShownConfirmCity is seedInjectShownCity with [dispatch] confirm on.
+func injectShownConfirmCity(t *testing.T) *injectShownFixture {
+	t.Helper()
+	f := seedInjectShownCity(t, "new", "claude")
+	path := filepath.Join(f.city, "city.toml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(data, "\n[dispatch]\nconfirm = \"on\"\n"...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *injectShownFixture) sendNotified(t *testing.T, from, subject string) string {
+	t.Helper()
+	m := f.sendMail(t, from, subject, "body of "+subject)
+	if err := f.store.SetMetadataBatch(m.ID, map[string]string{"mail.notify": "true", "mail.reader_session": f.sessionBead.ID}); err != nil {
+		t.Fatal(err)
+	}
+	return m.ID
+}
+
+// readShownList returns the messages a mail check told gc hook run it showed.
+func readShownList(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest hookMailAckManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	return manifest.MessageIDs
+}
+
+// requirePreviews checks which messages a prompt block previews, in order.
+func requirePreviews(t *testing.T, block string, want ...string) {
+	t.Helper()
+	var got []string
+	for line := range strings.Lines(block) {
+		if rest, ok := strings.CutPrefix(line, "- "); ok {
+			id, _, _ := strings.Cut(rest, " ")
+			got = append(got, id)
+		}
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("previews = %v, want %v, in:\n%s", got, want, block)
+	}
+}
+
+// With confirmation on, unacknowledged notified mail comes first in the prompt
+// block of a session that gets only new mail, as it does in the plain block.
+func TestInjectShownPutsNotifiedMailFirstWithConfirmOn(t *testing.T) {
+	f := injectShownConfirmCity(t)
+	list := filepath.Join(t.TempDir(), "shown.json")
+	t.Setenv(hookMailAckFileEnv, list)
+	o1 := f.sendMail(t, "alice", "ordinary 1", "body 1").ID
+	o2 := f.sendMail(t, "alice", "ordinary 2", "body 2").ID
+	o3 := f.sendMail(t, "alice", "ordinary 3", "body 3").ID
+	n1 := f.sendNotified(t, "bob", "notified 1")
+	n2 := f.sendNotified(t, "bob", "notified 2")
+
+	first := f.runMailCheck(t, "", "conv-1", f.transcriptPath)
+	requirePreviews(t, first, n1, n2, o1)
+	if extractTrailingHookTag(first) == "" {
+		t.Fatalf("the block carries no tag:\n%s", first)
+	}
+	if got := readShownList(t, list); strings.Join(got, " ") != strings.Join([]string{n1, n2, o1}, " ") {
+		t.Fatalf("shown list = %v, want %v", got, []string{n1, n2, o1})
+	}
+	// What gc hook run records from that list once the block is delivered.
+	now := time.Now().UTC()
+	for _, id := range []string{n1, n2, o1} {
+		if err := recordMailAck(f.store, nil, id, f.sessionBead.ID, "1", mailAckKindInjected, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendTranscriptHookAttachment(t, f.transcriptPath, first)
+
+	// A confirmed block is not repeated. The acknowledged mail falls back into
+	// line, and what it kept out of the block is shown now.
+	second := f.runMailCheck(t, "", "conv-1", f.transcriptPath)
+	requirePreviews(t, second, o2, o3)
+	appendTranscriptHookAttachment(t, f.transcriptPath, second)
+	n3 := f.sendNotified(t, "bob", "notified 3")
+	third := f.runMailCheck(t, "", "conv-1", f.transcriptPath)
+	requirePreviews(t, third, n3)
+	appendTranscriptHookAttachment(t, f.transcriptPath, third)
+	if fourth := f.runMailCheck(t, "", "conv-1", f.transcriptPath); !isInjectShownCountLine(fourth) {
+		t.Fatalf("nothing is new, got:\n%s", fourth)
+	}
+}
+
+// A block that could not be written was shown to nobody.
+func TestMailCheckRecordsNothingAsShownWhenItsWriteFails(t *testing.T) {
+	f := injectShownConfirmCity(t)
+	list := filepath.Join(t.TempDir(), "shown.json")
+	t.Setenv(hookMailAckFileEnv, list)
+	f.sendNotified(t, "bob", "notified")
+	handoff, err := f.store.Create(beads.Bead{
+		Title: "handoff", Type: "message", From: "worker", Assignee: "worker",
+		Labels: []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	if code := doMailCheckTargetWithFormat(f.mp, f.target, true, "", brokenWriter{}, &stderr); code != 0 || !strings.Contains(stderr.String(), "writing hook output") {
+		t.Fatalf("exit = %d, stderr %q; want 0 and the write error", code, stderr.String())
+	}
+	if got := readShownList(t, list); got != nil {
+		t.Errorf("shown list = %v after a failed write", got)
+	}
+	if _, err := os.Stat(shownMailRecordPathForTest(f.city, f.sessionBead.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a record of shown mail exists after a failed write (stat: %v)", err)
+	}
+	if b, err := f.store.Get(handoff.ID); err != nil || b.Status != "open" {
+		t.Errorf("the auto handoff is %q after a failed write (%v), want open", b.Status, err)
+	}
+}
+
+// Mail for a reader that has ended is stored again for the session that holds
+// its ticket, or returned to its sender. Whoever gets it is asked for a turn:
+// an idle session reads nothing until then.
+func TestDispatchTickAsksTheTurnOfMailItStores(t *testing.T) {
+	setup := func(t *testing.T) (cityPath string, store beads.Store, sender, reader beads.Bead) {
+		t.Helper()
+		cityPath, store = setupMailAckTestCity(t, true, "asker", "reader", "second")
+		ticket := createTestTicket(t, store, "work")
+		sender = createTestSessionBead(t, store, "asker", "asker", "active", "2", "")
+		reader = createTestSessionBead(t, store, "reader", "reader", "active", "1", ticket.ID)
+		giveTicket(t, store, ticket.ID, reader.ID, reader.ID)
+		asMailTestSession(t, sender)
+		mustRunMailTestCommand(t, "mail", "send", "reader", "--notify", "-s", "ruling", "-m", "adjust the plan")
+		endMailTestSession(t, store, reader)
+		asPerson(t)
+		return cityPath, store, sender, reader
+	}
+	requireTurn := func(t *testing.T, cityPath, subject string, reader beads.Bead) {
+		t.Helper()
+		var first beads.Bead
+		for range 2 { // the second tick finds the turn asked for
+			mustRunMailTestCommand(t, "dispatch", "tick")
+			mails := storedMail(t, cityPath)
+			if _, archived := mails["archived: ruling"]; !archived {
+				t.Fatalf("the original is still open: %v", mails)
+			}
+			m, stored := mails[subject]
+			if !stored {
+				t.Fatalf("no mail %q: %v", subject, mails)
+			}
+			if first.ID == "" {
+				first = m
+			}
+			if m.ID != first.ID || m.Metadata["mail.notify"] != "true" || m.Metadata["mail.reader_session"] != reader.ID {
+				t.Fatalf("mail %s is for %q, notify %q; want %s for %s, true", m.ID, m.Metadata["mail.reader_session"], m.Metadata["mail.notify"], first.ID, reader.ID)
+			}
+			if turns := queuedMailTurns(t, cityPath); turns[m.ID] != reader.ID {
+				t.Fatalf("turns = %v, want %s asked for %s", turns, reader.ID, m.ID)
+			}
+			attempts := parseMailAttempts(m.Metadata["mail.attempts"])
+			if len(attempts) != 1 || attempts[0].How != "notify" || attempts[0].Session != reader.ID || attempts[0].Incarnation != reader.Metadata["continuation_epoch"] {
+				t.Fatalf("attempts = %+v, want one notify of %s", attempts, reader.ID)
+			}
+		}
+	}
+
+	t.Run("forwarded_to_an_idle_codex_session", func(t *testing.T) {
+		cityPath, store, _, reader := setup(t)
+		ticketID := reader.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]
+		holder := createTestSessionBead(t, store, "second", "second", "active", "5", ticketID)
+		if err := store.SetMetadata(holder.ID, "provider", "codex"); err != nil {
+			t.Fatal(err)
+		}
+		giveTicket(t, store, ticketID, holder.ID, holder.ID)
+		requireTurn(t, cityPath, "ruling", holder)
+	})
+
+	t.Run("returned_to_its_sender", func(t *testing.T) {
+		cityPath, _, sender, _ := setup(t)
+		original := storedMail(t, cityPath)["ruling"]
+		requireTurn(t, cityPath, "RETURNED "+original.ID+": ruling", sender)
+	})
+}
+
+// A graph step's ticket lives in the store of its class on a split city. The
+// stores of the rigs being open already changes nothing about that.
+func TestDispatchTickForwardsMailForATicketInAnyStore(t *testing.T) {
+	forEachTopologyWithRig(t, func(t *testing.T, e splitEnv) {
+		class := e.work
+		if e.split {
+			class = e.class
+		}
+		cfg := *e.cfg
+		cfg.Dispatch.Confirm = config.DispatchConfirmOn
+		for name, ticketStore := range map[string]beads.Store{"graph step": class, "rig ticket": e.rig, "city ticket": e.work} {
+			ticket := createTestTicket(t, ticketStore, name)
+			sender := createTestSessionBead(t, class, "asker", "asker", "active", "1", "")
+			reader := createTestSessionBead(t, class, "reader", "reader", "active", "1", ticket.ID)
+			holder := createTestSessionBead(t, class, "second", "second", "active", "1", ticket.ID)
+			giveTicket(t, ticketStore, ticket.ID, holder.ID, holder.ID)
+			m, err := beadmail.New(class).Send("asker", "reader", name, "body")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := class.SetMetadataBatch(m.ID, map[string]string{
+				"mail.notify": "true", "mail.reader_session": reader.ID, "mail.reader_ticket": ticket.ID, "mail.sender_session": sender.ID,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			endMailTestSession(t, class, reader)
+
+			var stdout, stderr bytes.Buffer
+			if code := runDispatchTick(dispatchScanOptions{
+				CityPath: e.cityPath, Cfg: &cfg, CityStore: e.work, RigStores: e.rigStores, SessionStore: class, MailStore: class,
+			}, &stdout, &stderr); code != 0 {
+				t.Fatalf("%s: tick = %d; stderr=%q", name, code, stderr.String())
+			}
+			original, err := class.Get(m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if original.Status != "closed" || original.Metadata["mail.returned_reason"] != "forwarded_to_ticket_holder" {
+				t.Errorf("%s: the original is %s, %q; want it forwarded; stderr=%q", name, original.Status, original.Metadata["mail.returned_reason"], stderr.String())
+			}
+			for _, sess := range []beads.Bead{sender, holder} {
+				endMailTestSession(t, class, sess)
+			}
+		}
+	})
+}
+
+// The help says what the tick does beside writing its file.
+func TestDispatchTickHelpNamesItsWrites(t *testing.T) {
+	reference, err := os.ReadFile(filepath.Join("..", "..", "docs", "reference", "cli.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, found := strings.Cut(string(reference), "\n## gc dispatch tick\n")
+	if !found {
+		t.Fatal("the reference has no section for gc dispatch tick")
+	}
+	section, _, _ = strings.Cut(section, "\n## ")
+	for name, text := range map[string]string{"help": mustRunMailTestCommand(t, "dispatch", "tick", "--help"), "reference": section} {
+		text = strings.ToLower(strings.Join(strings.Fields(text), " "))
+		if strings.Contains(text, "read-only") {
+			t.Errorf("the %s calls the tick read-only:\n%s", name, text)
+		}
+		for _, want := range []string{"never-silent-health.json", "forwards", "returns", "archives", "reminder", "comment"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("the %s does not say %q:\n%s", name, want, text)
+			}
+		}
+	}
+}

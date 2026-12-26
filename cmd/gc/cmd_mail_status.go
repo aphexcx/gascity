@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -153,9 +154,12 @@ func runMailSent(opts dispatchScanOptions, unacked bool, from string, jsonOut bo
 	}
 	senderAddrs := resolveSentSenderFilter(opts, from)
 
+	// Mail is stored in the ephemeral tier, which a query has to name: only the
+	// city's own store widens one that does not.
 	msgs, err := opts.MailStore.List(beads.ListQuery{
 		Type:          "message",
 		IncludeClosed: !unacked,
+		TierMode:      beads.TierBoth,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc mail sent: listing messages: %v\n", err) //nolint:errcheck
@@ -330,7 +334,15 @@ func computeMailDeliveryStatus(
 		return res
 	}
 
-	// 2. Acked: either final "read", or shown to the reader's live matching incarnation.
+	// 2. Acked: either final "read", or shown to the reader's live matching
+	// incarnation. A read that left only its mark comes first: an acknowledgement
+	// beside it is an earlier one, of the mail being shown.
+	if mailIsRead(b) && !mailIsAckedRead(b) {
+		res.State = mailStateAcked
+		res.Detail = "read; no acknowledgement was recorded"
+		res.Line = fmt.Sprintf("%s to %s: acked (%s)", b.ID, b.Assignee, res.Detail)
+		return res
+	}
 	if mailIsCurrentlyAcked(b, readerSess, readerFound) {
 		res.State = mailStateAcked
 		ackBy := res.AckSession
@@ -348,6 +360,15 @@ func computeMailDeliveryStatus(
 			res.Detail = fmt.Sprintf("shown to incarnation %s, not read", res.AckIncarnation)
 			res.Line = fmt.Sprintf("%s to %s: acked %s by %s (%s)", b.ID, b.Assignee, res.AckAt, ackBy, res.Detail)
 		}
+		return res
+	}
+
+	// A person's mail waits until the person reads it. No turn brings that on, so
+	// no bound applies.
+	if isPersonMailAddress(b.Assignee) {
+		res.State = mailStatePending
+		res.Detail = "waiting for a person to read it"
+		res.Line = fmt.Sprintf("%s to %s: pending (%s)", b.ID, b.Assignee, res.Detail)
 		return res
 	}
 
@@ -378,13 +399,15 @@ func computeMailDeliveryStatus(
 	}
 
 	// 4. In-flight: a reminder/paste attempt was recorded, or a prior incarnation
-	// saw the mail before handing off/restarting with it still unread.
-	if len(attempts) > 0 || res.AckAt != "" {
+	// saw the mail before handing off/restarting with it still unread. A turn that
+	// could not be requested delivered nothing.
+	made := slices.DeleteFunc(slices.Clone(attempts), func(a mailAttempt) bool { return a.How == mailAttemptNotifyFailed })
+	if len(made) > 0 || res.AckAt != "" {
 		res.State = mailStateInFlight
 		if res.AckAt != "" && res.AckIncarnation != "" {
 			res.Detail = fmt.Sprintf("previously shown to incarnation %s; awaiting current incarnation", res.AckIncarnation)
 		} else {
-			last := attempts[len(attempts)-1]
+			last := made[len(made)-1]
 			res.Detail = fmt.Sprintf("last %s at %s", last.How, last.At)
 		}
 		res.Line = fmt.Sprintf("%s to %s: in_flight (%s)", b.ID, b.Assignee, res.Detail)
@@ -393,9 +416,12 @@ func computeMailDeliveryStatus(
 
 	// 5. Pending: stored, waiting for wake or first reminder.
 	res.State = mailStatePending
-	if readerFound && !dispatchSessionIsLive(readerSess) {
+	switch {
+	case readerFound && !dispatchSessionIsLive(readerSess):
 		res.Detail = fmt.Sprintf("session %s is %s", readerSess.ID, readerSess.State)
-	} else {
+	case len(attempts) > 0:
+		res.Detail = "stored; no turn could be requested at " + attempts[len(attempts)-1].At
+	default:
 		res.Detail = "stored"
 	}
 	res.Line = fmt.Sprintf("%s to %s: pending (%s)", b.ID, b.Assignee, res.Detail)
