@@ -404,11 +404,14 @@ func computeMailDeliveryStatus(
 	made := slices.DeleteFunc(slices.Clone(attempts), func(a mailAttempt) bool { return a.How == mailAttemptNotifyFailed })
 	if len(made) > 0 || res.AckAt != "" {
 		res.State = mailStateInFlight
-		if res.AckAt != "" && res.AckIncarnation != "" {
+		switch {
+		case res.AckAt != "" && res.AckIncarnation != "":
 			res.Detail = fmt.Sprintf("previously shown to incarnation %s; awaiting current incarnation", res.AckIncarnation)
-		} else {
+		case len(made) > 0:
 			last := made[len(made)-1]
 			res.Detail = fmt.Sprintf("last %s at %s", last.How, last.At)
+		default:
+			res.Detail = "previously shown at " + res.AckAt
 		}
 		res.Line = fmt.Sprintf("%s to %s: in_flight (%s)", b.ID, b.Assignee, res.Detail)
 		return res

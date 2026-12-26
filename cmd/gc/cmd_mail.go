@@ -1958,6 +1958,12 @@ func cmdMailSend(args []string, notify bool, all bool, from string, to string, s
 // [mail.DedupSender] capability so a repeating notifier keeps at most one live
 // copy; an empty dedupKey sends unconditionally.
 func cmdMailSendJSON(args []string, notify bool, all bool, from string, to string, subject string, message string, dedupKey string, jsonOut bool, stdout, stderr io.Writer) int {
+	return cmdMailSendToHolder(args, notify, all, from, to, subject, message, dedupKey, jsonOut, stdout, stderr, nil)
+}
+
+// cmdMailSendToHolder is cmdMailSendJSON for a recipient that --ticket has
+// already found; to is then its session ID. holder is nil for every other send.
+func cmdMailSendToHolder(args []string, notify bool, all bool, from string, to string, subject string, message string, dedupKey string, jsonOut bool, stdout, stderr io.Writer, holder *mailTicketHolder) int {
 	// Remote city: forward the mutation over the control plane before any local
 	// provider/store work (mirrors gc sling). A "no city discoverable" error is
 	// deferred to the local path so it reports exactly as before; a genuine
@@ -2062,7 +2068,10 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 			args = []string{args[0], subject, body}
 		}
 	}
-	if !all && len(args) > 0 && store != nil {
+	if holder != nil && validRecipients != nil {
+		validRecipients[to] = true
+	}
+	if !all && len(args) > 0 && store != nil && holder == nil {
 		canonicalTo, err := resolveMailRecipientIdentityCached(cityPath, cfg, sessStore, args[0], idCache)
 		if errors.Is(err, session.ErrSessionNotFound) {
 			if refusal := configuredAgentWithoutMailbox(cityPath, cfg, sessStore, args[0], idCache); refusal != "" {
@@ -2081,7 +2090,11 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 	}
 
 	var sendConfirm *mailSendConfirmState
-	if !all && len(args) > 0 && store != nil {
+	if holder != nil {
+		if sendConfirm = newMailSendConfirm(cityPath, cfg, store, sessStore, sender, senderID, notify); sendConfirm != nil {
+			sendConfirm.sendToHolder(holder.session, holder.ticketID)
+		}
+	} else if !all && len(args) > 0 && store != nil {
 		var preCode int
 		sendConfirm, preCode = prepareMailSendConfirm(cityPath, cfg, store, sessStore, sender, senderID, args[0], notify, jsonOut, stdout, stderr)
 		if preCode != 0 {

@@ -125,14 +125,27 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) ([]dispatch
 			continue
 		}
 
-		readerKey := strings.TrimSpace(m.Metadata[mailReaderSessionMetadataKey])
-		if readerKey == "" {
-			readerKey = strings.TrimSpace(m.Assignee)
-		}
+		readerSessID := strings.TrimSpace(m.Metadata[mailReaderSessionMetadataKey])
+		readerKey := firstNonEmpty(readerSessID, strings.TrimSpace(m.Assignee))
 		readerSess, readerFound := findDispatchSession(sessions, readerKey)
 
+		// A mail the tick stored and got no turn for. The request also wakes a
+		// session that sleeps and starts a lane that has none, so only a reader
+		// that has ended is left out. Without a reader session the mail is for a
+		// lane, and an ended session of that lane says nothing about the next.
+		readerEnded := readerFound && mailSessionEnded(readerSess)
+		if (!readerEnded || readerSessID == "") && !mailIsCurrentlyAcked(m, readerSess, readerFound) &&
+			dispatchMailTurnNotRequested(m) && now.Sub(mailSentTime(m)) < opts.Cfg.Dispatch.ClaimBoundDuration() {
+			turn := dispatchMailTurn{messageID: m.ID, sender: m.From, recipient: readerKey}
+			if !readerEnded {
+				turn.reader = readerSess
+			}
+			turns = append(turns, turn)
+			continue
+		}
+
 		// Rule 5: Ended reader session.
-		if readerFound && mailSessionEnded(readerSess) {
+		if readerEnded {
 			// A RETURNED mail is never itself returned: unread past the bound
 			// it stays open and overdue in the health file.
 			if strings.TrimSpace(m.Metadata[mailIsReturnMetadataKey]) == "true" {
@@ -156,10 +169,6 @@ func runDispatchMailTick(opts dispatchScanOptions, stderr io.Writer) ([]dispatch
 			continue
 		}
 		sentAt := mailSentTime(m)
-		if dispatchMailTurnNotRequested(m) && now.Sub(sentAt) < opts.Cfg.Dispatch.ClaimBoundDuration() {
-			turns = append(turns, dispatchMailTurn{messageID: m.ID, sender: m.From, recipient: readerSess.ID, reader: readerSess})
-			continue
-		}
 		if now.Sub(sentAt) < dispatchMailPasteDelay {
 			continue
 		}
@@ -219,17 +228,21 @@ func dispatchMailTurnNotRequested(m beads.Bead) bool {
 	return !slices.ContainsFunc(parseMailAttempts(m.Metadata[mailAttemptsMetadataKey]), func(a mailAttempt) bool { return a.How == mailAttemptNotify })
 }
 
-// askDispatchMailTurns asks for each turn once and records on its mail whether
-// it was requested. A request can wait for a busy session, so it runs last in
-// the tick, when the health file is written.
+// askDispatchMailTurns asks for each turn and records on its mail whether it was
+// requested. A request can wait for a busy session, so it runs last in the tick,
+// when the health file is written; a mail read or asked for by then needs none.
 func askDispatchMailTurns(opts dispatchScanOptions, turns []dispatchMailTurn, stderr io.Writer) {
-	asked := make(map[string]bool, len(turns))
+	mailStore := dispatchMailStore(opts)
 	for _, turn := range turns {
-		if asked[turn.messageID] {
+		m, err := mailStore.Get(turn.messageID)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc dispatch tick: reading mail %s to ask for its turn: %v\n", turn.messageID, err) //nolint:errcheck // best-effort stderr
 			continue
 		}
-		asked[turn.messageID] = true
-		err := errors.New("this check has no way to ask")
+		if m.Status == "closed" || mailIsRead(m) || !dispatchMailTurnNotRequested(m) {
+			continue
+		}
+		err = errors.New("this check has no way to ask")
 		if opts.MailTurnFunc != nil {
 			err = opts.MailTurnFunc(turn.recipient, turn.sender, turn.messageID)
 		}
@@ -243,7 +256,7 @@ func askDispatchMailTurns(opts dispatchScanOptions, turns []dispatchMailTurn, st
 			attempt.How = mailAttemptNotifyFailed
 			fmt.Fprintf(stderr, "gc dispatch tick: mail %s to %s is stored, but no turn could be requested for it: %v\n", turn.messageID, turn.recipient, err) //nolint:errcheck // best-effort stderr
 		}
-		if err := recordMailAttempt(dispatchMailStore(opts), turn.messageID, attempt); err != nil {
+		if err := recordMailAttempt(mailStore, turn.messageID, attempt); err != nil {
 			fmt.Fprintf(stderr, "gc dispatch tick: recording the turn of mail %s: %v\n", turn.messageID, err) //nolint:errcheck // best-effort stderr
 		}
 	}
@@ -381,19 +394,25 @@ func handleEndedReaderMail(
 			if destAddr == "" {
 				destAddr = holder.ID
 			}
+			// To the holder's session and from the original's, by ID: either name
+			// can be another session's by now.
 			fwdMeta := map[string]string{
 				mailNotifyMetadataKey:        "true",
 				mailReaderSessionMetadataKey: holder.ID,
 				mailReaderTicketMetadataKey:  readerTicket,
 				mailSentAtMetadataKey:        ts,
+				mail.ToSessionIDMetadataKey:  holder.ID,
+				mail.ToDisplayMetadataKey:    destAddr,
 			}
 			if senderSessID != "" {
 				fwdMeta[mailSenderSessionMetadataKey] = senderSessID
+				fwdMeta[mail.FromSessionIDMetadataKey] = senderSessID
+				fwdMeta[mail.FromDisplayMetadataKey] = firstNonEmpty(orig.Metadata[mail.FromDisplayMetadataKey], orig.From)
 			}
 			if st := strings.TrimSpace(orig.Metadata[mailSenderTicketMetadataKey]); st != "" {
 				fwdMeta[mailSenderTicketMetadataKey] = st
 			}
-			fwdMsg, err := storeDispatchMail(mp, mailStore, orig.From, destAddr, orig.Title, orig.Description, dispatchForwardedKeyPrefix+orig.ID, fwdMeta)
+			fwdMsg, err := storeDispatchMail(mp, mailStore, orig.From, holder.ID, orig.Title, orig.Description, dispatchForwardedKeyPrefix+orig.ID, fwdMeta)
 			if err != nil {
 				return dispatchMailTurn{}, fmt.Errorf("forwarding %s to %s: %w", orig.ID, destAddr, err)
 			}

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
@@ -402,8 +401,9 @@ func orderMailForPrompt(messages []mail.Message) []mail.Message {
 	for i, m := range messages {
 		ids[i] = m.ID
 	}
-	// One read for all of them: a prompt waits for this.
-	rows, err := mailStore.List(beads.ListQuery{IDs: ids, TierMode: beads.TierBoth, Live: true})
+	// One read for all of them: a prompt waits for this. Without IncludeClosed bd
+	// lists its whole store to answer it.
+	rows, err := mailStore.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth, Live: true})
 	if err != nil {
 		return sortMailByPriority(messages)
 	}
@@ -647,7 +647,8 @@ type mailSendConfirmState struct {
 	readerTicket      string
 	senderSessionID   string
 	senderTicket      string
-	overrideTo        string
+	overrideTo        string // the session the message goes to instead of the one named
+	overrideName      string // that session's mailbox address
 	redirectNotice    string
 	now               time.Time
 }
@@ -658,6 +659,15 @@ func (s *mailSendConfirmState) setReader(reader sessionpkg.Info, ticket string) 
 	s.readerSessionID = reader.ID
 	s.readerIncarnation = strings.TrimSpace(reader.ContinuationEpoch)
 	s.readerTicket = ticket
+}
+
+// sendToHolder addresses the message to holder, the session found to hold
+// ticket. It goes to that session and not to its name: another session can have
+// had the name before, or have it next, and would get the mail as its own.
+func (s *mailSendConfirmState) sendToHolder(holder sessionpkg.Info, ticket string) {
+	s.overrideTo = holder.ID
+	s.overrideName = sessionpkg.MailboxAddressFromInfo(holder)
+	s.setReader(holder, ticket)
 }
 
 // turnRecipient is whose turn a stored message asks for: with confirmation on
@@ -701,11 +711,12 @@ func formatEndedTimestamp(info sessionpkg.Info) string {
 	return "earlier"
 }
 
-// lookupTicketBead finds ticketID in the city's class bindings, the city store
-// and any non-suspended rig stores (or preloaded rigStores). A graph step lives
-// in the binding of its class on a split city, which is none of the work stores,
-// and the city store can still hold a copy from before the split, so the binding
-// is asked first. Without rigStores the owning rig is resolved and opened here.
+// lookupTicketBead finds ticketID in the city's class bindings, then in the city
+// store and the rigStores already open, then by opening the store that owns it.
+// A graph step lives in the binding of its class on a split city, which is none
+// of the work stores, and the city store can still hold a copy from before the
+// split, so the binding is asked first. A ticket in none of the open stores can
+// be in a rig that is suspended or did not open, so that rig is asked last.
 //
 // found is false only when no store has the ticket. A store that could not be
 // read leaves that open, and is an error.
@@ -734,33 +745,30 @@ func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, 
 			unread = errors.Join(unread, err)
 		}
 	}
-	if cfg != nil && cityPath != "" && len(rigStores) == 0 {
-		resolveRigPaths(cityPath, cfg.Rigs)
-		var opened []beads.Store
-		defer func() {
-			for _, s := range opened {
-				_ = closeBeadStoreHandle(s)
-			}
-		}()
-		ownerStore, _, err := resolveOwningStoreDir(ticketID, cfg, cityPath, func(path string) (beads.Store, error) {
-			s, err := openStoreAtForCityWithConfig(path, cityPath, cfg)
-			if err == nil {
-				opened = append(opened, s)
-			}
-			return s, err
-		})
-		if err == nil {
-			b, getErr := ownerStore.Get(ticketID)
-			if getErr == nil {
-				return b, true, nil
-			}
-			err = getErr
-		}
-		if !errors.Is(err, beads.ErrNotFound) {
-			unread = errors.Join(unread, err)
-		}
+	if unread != nil || cfg == nil || cityPath == "" {
+		return beads.Bead{}, false, unread
 	}
-	return beads.Bead{}, false, unread
+	resolveRigPaths(cityPath, cfg.Rigs)
+	var opened []beads.Store
+	defer func() {
+		for _, s := range opened {
+			_ = closeBeadStoreHandle(s)
+		}
+	}()
+	owner, _, err := resolveOwningStoreDir(ticketID, cfg, cityPath, func(path string) (beads.Store, error) {
+		s, err := openStoreAtForCityWithConfig(path, cityPath, cfg)
+		if err == nil {
+			opened = append(opened, s)
+		}
+		return s, err
+	})
+	if err == nil {
+		ticket, err = owner.Get(ticketID)
+	}
+	if errors.Is(err, beads.ErrNotFound) {
+		return beads.Bead{}, false, nil
+	}
+	return ticket, err == nil, err
 }
 
 // findLiveHolderForTicket finds a live session currently holding ticketID in
@@ -802,16 +810,15 @@ func findLiveHolderForTicket(
 			return sessionpkg.Info{}, false, false, fmt.Errorf("listing the sessions: %w", err)
 		}
 	}
-	claimant := strings.TrimSpace(ticket.Metadata[beadmeta.SessionIDMetadataKey])
 	for _, s := range ticketHoldersAmong(sessions, ticket) {
 		if excludeSessionID != "" && s.ID == excludeSessionID {
 			continue
 		}
-		// Assigned by a name s shares with the session that claimed it.
-		if claimant != "" && claimant != s.ID && strings.TrimSpace(ticket.Assignee) != s.ID {
-			continue
+		last, err := front.CurrentClaimBeadID(s.ID)
+		if err != nil {
+			return sessionpkg.Info{}, false, false, fmt.Errorf("reading the last claim of %s: %w", s.ID, err)
 		}
-		if last := resolveSessionCurrentTicket(sessStore, s.ID); last != "" && last != ticketID {
+		if last != "" && last != ticketID {
 			continue
 		}
 		return s, true, false, nil
@@ -907,11 +914,13 @@ func newMailSendConfirm(cityPath string, cfg *config.City, cityStore, sessStore 
 	return state
 }
 
-// broadcastTo returns what gives each recipient of a broadcast its own record:
-// s with that recipient as the reader. sessions are the city's sessions.
+// broadcastTo returns what gives each recipient of a broadcast its own record,
+// once its mail is stored: s with that recipient as the reader, and the time of
+// that mail. sessions are the city's sessions.
 func (s *mailSendConfirmState) broadcastTo(sessStore beads.Store, sessions []sessionpkg.Info) func(to string) *mailSendConfirmState {
 	return func(to string) *mailSendConfirmState {
 		state := *s
+		state.now = time.Now().UTC()
 		if reader, ok := mailSessionAt(sessions, normalizeNamedSessionTarget(to)); ok {
 			state.setReader(reader, resolveSessionCurrentTicket(sessStore, reader.ID))
 		}
@@ -936,8 +945,7 @@ func (s *mailSendConfirmState) redirectToTicketHolder(cityPath string, cfg *conf
 	case !held:
 		return fmt.Sprintf("not sent: %s ended %s and no live session holds its ticket %s", ended.ID, endedAt, ticket)
 	}
-	s.overrideTo = firstNonEmpty(sessionpkg.MailboxAddressFromInfo(holder), holder.ID)
-	s.setReader(holder, ticket)
+	s.sendToHolder(holder, ticket)
 	s.redirectNotice = fmt.Sprintf("sent to %s, which now holds %s (%s ended %s)", holder.ID, ticket, ended.ID, endedAt)
 	return ""
 }
@@ -1050,6 +1058,10 @@ func (s *mailSendConfirmState) onStored(m mail.Message, stdout io.Writer, jsonOu
 	if s.notify && !isPersonMailAddress(m.To) {
 		meta[mailNotifyMetadataKey] = "true"
 	}
+	if s.overrideTo != "" {
+		meta[mail.ToSessionIDMetadataKey] = s.overrideTo
+		meta[mail.ToDisplayMetadataKey] = s.overrideName
+	}
 	if s.readerSessionID != "" {
 		meta[mailReaderSessionMetadataKey] = s.readerSessionID
 	}
@@ -1079,6 +1091,13 @@ func (s *mailSendConfirmState) onNotifyResult(m mail.Message, notified bool) {
 		At:          time.Now().UTC().Format(time.RFC3339),
 		How:         mailAttemptNotify,
 	})
+}
+
+// mailTicketHolder is the recipient of `gc mail send --ticket`: the session found
+// to hold the ticket, and the ticket.
+type mailTicketHolder struct {
+	session  sessionpkg.Info
+	ticketID string
 }
 
 // cmdMailSendByTicket implements `gc mail send --ticket <id> ...`, routing the
@@ -1126,11 +1145,7 @@ func cmdMailSendByTicket(args []string, notify bool, from, ticketID, subject, me
 		writeMailConfirmRefusal("gc mail send", msg, jsonOut, stdout, stderr)
 		return 1
 	}
-	addr := sessionpkg.MailboxAddressFromInfo(holder)
-	if addr == "" {
-		addr = holder.ID
-	}
-	return cmdMailSendJSON(args, notify, false, from, addr, subject, message, dedupKey, jsonOut, stdout, stderr)
+	return cmdMailSendToHolder(args, notify, false, from, holder.ID, subject, message, dedupKey, jsonOut, stdout, stderr, &mailTicketHolder{session: holder, ticketID: ticketID})
 }
 
 // sendRedirectedReplyMessage sends a reply to a live ticket holder when the

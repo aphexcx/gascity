@@ -514,6 +514,7 @@ func TestDispatchMailTickPastePolicy(t *testing.T) {
 // t-1 and the reader ended before it saw the mail, m-1. "second" is live.
 func endedReaderCity(t *testing.T, ticketHolder string) (dispatchScanOptions, *beads.MemStore) {
 	t.Helper()
+	t.Setenv("GC_BEADS", "file") // a ticket not in the stores below is looked up in the city's folder
 	now := time.Date(2026, 12, 9, 4, 0, 0, 0, time.UTC)
 	store := beads.NewMemStoreFrom(0, []beads.Bead{
 		{ID: "t-1", Title: "work", Type: "task", Status: "in_progress", Assignee: ticketHolder},
@@ -584,7 +585,7 @@ func TestDispatchTickAsksAgainForATurnItCouldNotRequest(t *testing.T) {
 	}
 
 	stderr := mustTick(t, opts)
-	m := onlyOpenMail(t, store, "second")
+	m := onlyOpenMail(t, store, "sess-second")
 	want := "sess-second asker " + m.ID
 	if len(asked) != 1 || asked[0] != want || !strings.Contains(stderr, m.ID) || !strings.Contains(stderr, busy.Error()) {
 		t.Fatalf("asked %q, stderr %q; want one request %q and its error", asked, stderr, want)
@@ -599,7 +600,7 @@ func TestDispatchTickAsksAgainForATurnItCouldNotRequest(t *testing.T) {
 	fail = nil
 	opts.Now = opts.Now.Add(time.Minute)
 	mustTick(t, opts)
-	m = onlyOpenMail(t, store, "second")
+	m = onlyOpenMail(t, store, "sess-second")
 	if got := hows(m); len(asked) != 2 || asked[1] != want || got != "notify_failed sess-second 4, notify sess-second 4" {
 		t.Fatalf("second tick: asked %q, attempts %q", asked, got)
 	}
@@ -622,7 +623,7 @@ func TestDispatchTickAsksAgainForATurnItCouldNotRequest(t *testing.T) {
 		if calls != 1 {
 			t.Fatalf("asked %d times, want once", calls)
 		}
-		m := onlyOpenMail(t, store, "second")
+		m := onlyOpenMail(t, store, "sess-second")
 		health, _, err := readDispatchHealth(opts.CityPath)
 		if err != nil {
 			t.Fatal(err)
@@ -660,6 +661,23 @@ func TestDispatchTickFinishesAForwardThatWasCutOff(t *testing.T) {
 	if original, err := store.Get("m-1"); err != nil || original.Status != "closed" {
 		t.Fatalf("the original is %q (%v), want archived", original.Status, err)
 	}
+
+	// Cut off later, before the original was archived: the turn was requested.
+	open := "open"
+	if err := store.Update("m-1", beads.UpdateOpts{Status: &open}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMetadataBatch("m-1", map[string]string{"mail.returned_at": "", "mail.returned_to": "", "mail.returned_reason": ""}); err != nil {
+		t.Fatal(err)
+	}
+	mustTick(t, opts)
+	if original, err := store.Get("m-1"); err != nil || original.Status != "closed" {
+		t.Fatalf("the original is %q (%v), want archived again", original.Status, err)
+	}
+	onlyOpenMail(t, store, "second")
+	if len(asked) != 1 {
+		t.Fatalf("asked %q, want no second turn for %s", asked, stored.ID)
+	}
 }
 
 // unreadableBead fails every read of one bead by its ID.
@@ -690,7 +708,7 @@ func TestDispatchTickKeepsMailWhoseTicketCannotBeRead(t *testing.T) {
 	opts.CityStore = store
 	opts.MailTurnFunc = func(string, string, string) error { return nil }
 	mustTick(t, opts)
-	onlyOpenMail(t, store, "second")
+	onlyOpenMail(t, store, "sess-second")
 }
 
 // Mail returned to a person waits to be read: no turn is asked for, and no
@@ -715,5 +733,63 @@ func TestDispatchTickReturnsMailToAPerson(t *testing.T) {
 	mustTick(t, opts)
 	if health, _, err := readDispatchHealth(opts.CityPath); err != nil || health.State != dispatchHealthStateOK || len(health.Items) != 0 {
 		t.Fatalf("health = %+v (%v), want nothing overdue", health, err)
+	}
+}
+
+// Whether a session has gone on to other work decides if it holds the ticket.
+// When its row cannot be read, that is open, and the mail waits.
+func TestDispatchTickKeepsMailWhoseHolderCannotBeRead(t *testing.T) {
+	opts, store := endedReaderCity(t, "sess-second")
+	opts.SessionStore = unreadableBead{Store: store, id: "sess-second"}
+	opts.MailTurnFunc = func(string, string, string) error { t.Error("asked for a turn"); return nil }
+	if stderr := mustTick(t, opts); !strings.Contains(stderr, "m-1") || !strings.Contains(stderr, "store is down") {
+		t.Fatalf("stderr = %q, want the mail and the read error", stderr)
+	}
+	if m := onlyOpenMail(t, store, "reader"); m.ID != "m-1" || m.Metadata["mail.returned_at"] != "" {
+		t.Fatalf("the original = %s %v, want it untouched", m.ID, m.Metadata)
+	}
+}
+
+// A request wakes a sleeping session and starts a lane that has none, so one
+// that failed is made again for these too.
+func TestDispatchTickAsksAgainForAReaderThatSleeps(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, recipient string
+	}{
+		{name: "asleep", state: "asleep", recipient: "sess-desk"},
+		{name: "no_session", recipient: "desk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, store := endedReaderCity(t, "")
+			if err := store.Close("sess-asker"); err != nil {
+				t.Fatal(err)
+			}
+			opts.Cfg.Session.ParkAlertTo = "desk"
+			if tc.state != "" {
+				if _, err := store.Create(makeDispatchSessionBead("sess-desk", "desk", tc.state, nil)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var asked []string
+			fail := errors.New("the nudge queue is busy")
+			opts.MailTurnFunc = func(recipient, _, _ string) error {
+				asked = append(asked, recipient)
+				return fail
+			}
+			mustTick(t, opts)
+			fail = nil
+			for range 2 {
+				opts.Now = opts.Now.Add(time.Minute)
+				mustTick(t, opts)
+			}
+			if len(asked) != 2 {
+				t.Fatalf("asked %q, want the failed request made once more", asked)
+			}
+			for _, recipient := range asked {
+				if recipient != tc.recipient && recipient != "desk" {
+					t.Errorf("asked %q, want %s", recipient, tc.recipient)
+				}
+			}
+		})
 	}
 }
