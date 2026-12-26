@@ -2,10 +2,15 @@ package hooks
 
 import (
 	"encoding/json"
+	"fmt"
 	iofs "io/fs"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar expresses the
@@ -44,6 +49,78 @@ func TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 		"antigravity gascity-mail-check":  `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin" && "${GC_BIN:-gc}" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format antigravity`,
 	}
 	assertOverlayCommands(t, antigravityGot, antigravityWant)
+}
+
+// TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar holds the Claude
+// template to the shape the overlay providers use. It walks every event of the
+// embedded file, so a hook line added later is held too.
+func TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
+	data, err := readEmbedded()
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
+	lines := claudeHookLines(t, data)
+	if len(lines) == 0 {
+		t.Fatal("the Claude template has no hook line")
+	}
+	for _, line := range lines {
+		for _, fault := range hookCommandShapeFaults(line.Command) {
+			t.Errorf("%s: %s\n line: %s", line.Where, fault, line.Command)
+		}
+	}
+}
+
+// claudeHookLine is one command of a Claude settings file and its place in it.
+type claudeHookLine struct {
+	Event, Where, Command string
+}
+
+// claudeHookLines returns every hook command of a Claude settings file, in the
+// order of the event names. An entry it cannot read fails the test instead of
+// being passed over.
+func claudeHookLines(t *testing.T, data []byte) []claudeHookLine {
+	t.Helper()
+	var settings struct {
+		Hooks map[string][]claudeHookEntry `json:"hooks"`
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		t.Fatalf("parsing Claude settings: %v", err)
+	}
+	var lines []claudeHookLine
+	for _, event := range slices.Sorted(maps.Keys(settings.Hooks)) {
+		for i, entry := range settings.Hooks[event] {
+			if len(entry.Hooks) == 0 {
+				t.Errorf("%s[%d] has no hooks", event, i)
+			}
+			for j, hook := range entry.Hooks {
+				where := fmt.Sprintf("%s[%d].hooks[%d]", event, i, j)
+				if hook.Type != "command" || hook.Command == "" {
+					t.Errorf("%s is not a command hook: %+v", where, hook)
+				}
+				lines = append(lines, claudeHookLine{Event: event, Where: where, Command: hook.Command})
+			}
+		}
+	}
+	return lines
+}
+
+// hookCommandShapeFaults says what is wrong with the way a managed hook command
+// finds gc. The session's start puts the running gc in GC_BIN; a plain gc, or a
+// home folder ahead of $PATH, lets another gc on the machine answer instead.
+func hookCommandShapeFaults(command string) []string {
+	var faults []string
+	if !strings.HasPrefix(command, canonicalGCPathPrefixAppend) {
+		faults = append(faults, "does not begin by putting the home folders behind $PATH")
+	}
+	if !strings.Contains(command, managedGCBinInvocation) {
+		faults = append(faults, "does not call "+managedGCBinInvocation)
+	}
+	for _, token := range shellquote.Split(command) {
+		if token == "gc" || strings.HasSuffix(token, "/gc") {
+			faults = append(faults, "calls plain "+token)
+		}
+	}
+	return faults
 }
 
 func assertOverlayCommands(t *testing.T, got, want map[string]string) {

@@ -6,12 +6,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -42,6 +44,66 @@ func claudeHookEntries(t *testing.T, data []byte, event string) []claudeHookEntr
 	}
 	return cfg.Hooks[event]
 }
+
+// claudeSettingsHomeFoldersFirst is, byte for byte, the last Claude template that
+// put the home folders ahead of $PATH and called plain gc. Cities still hold
+// settings files written from it.
+const claudeSettingsHomeFoldersFirst = `{
+  "skipDangerousModePermissionPrompt": true,
+  "enableAllProjectMcpServers": true,
+  "editorMode": "normal",
+  "awaySummaryEnabled": false,
+  "promptSuggestionEnabled": false,
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex"
+          }
+        ]
+      },
+      {
+        "matcher": "compact|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset"
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc handoff --auto \"context cycle\""
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject"
+          },
+          {
+            "type": "command",
+            "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject"
+          }
+        ]
+      }
+    ]
+  }
+}
+`
 
 func codexHookCommand(t *testing.T, data []byte, event string) string {
 	t.Helper()
@@ -126,7 +188,7 @@ func TestInstallClaude(t *testing.T) {
 		t.Error("claude settings should contain SessionStart hook")
 	}
 	sessionStartCommand := claudeHookCommand(t, runtimeData, "SessionStart")
-	if !strings.Contains(sessionStartCommand, "gc prime --hook --hook-format codex") {
+	if !strings.Contains(sessionStartCommand, managedGCBinInvocation+" prime --hook --hook-format codex") {
 		t.Error("claude SessionStart hook should contain gc prime --hook --hook-format codex")
 	}
 	if !strings.Contains(sessionStartCommand, "GC_HOOK_EVENT_NAME=SessionStart") {
@@ -143,13 +205,13 @@ func TestInstallClaude(t *testing.T) {
 			return entries[0].Matcher
 		}())
 	}
-	if !strings.Contains(claudeHookCommand(t, runtimeData, "PreCompact"), `gc handoff --auto "context cycle"`) {
+	if !strings.Contains(claudeHookCommand(t, runtimeData, "PreCompact"), managedGCBinInvocation+` handoff --auto "context cycle"`) {
 		t.Error("claude PreCompact hook should use gc handoff --auto (not gc prime or restart handoff) on compaction")
 	}
-	if !strings.Contains(s, "gc hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject") {
+	if !strings.Contains(s, `\"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`) {
 		t.Error("claude settings should run nudge drain through gc hook run")
 	}
-	if !strings.Contains(s, "gc hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject") {
+	if !strings.Contains(s, `\"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`) {
 		t.Error("claude settings should run mail check through gc hook run")
 	}
 	if strings.Contains(s, "gc hook --inject") {
@@ -178,7 +240,7 @@ func TestInstallClaude(t *testing.T) {
 func TestInstallClaudeSessionStartContextReset(t *testing.T) {
 	fs := fsys.NewFake()
 	const path = "/city/.gc/settings.json"
-	const startup = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`
+	const startup = canonicalGCPathPrefixAppend + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart ` + managedGCBinInvocation + ` prime --hook --hook-format codex`
 	const reset = canonicalGCPathPrefixAppend + managedGCBinInvocation + ` hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset`
 	for _, phase := range []string{"install", "reinstall"} {
 		if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
@@ -197,18 +259,135 @@ func TestInstallClaudeSessionStartContextReset(t *testing.T) {
 	}
 }
 
-func TestInstallClaudeUpgradesStaleGeneratedFile(t *testing.T) {
-	fs := fsys.NewFake()
-	current, err := readEmbedded("config/claude.json")
+// TestInstallClaudeOverSettingsWithHomeFoldersFirst says what an install does in
+// a city whose settings were written before the template called ${GC_BIN:-gc}.
+// Without a source of the city's own, .gc/settings.json is its own source: its
+// old lines take the place of the template's and stay at every install. With a
+// .claude/settings.json the file is written anew and gets the template's lines.
+// In no case does an event run a managed line twice, once old and once new.
+func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
+	const runtimePath = "/city/.gc/settings.json"
+	template, err := readEmbedded()
 	if err != nil {
 		t.Fatalf("readEmbedded: %v", err)
 	}
+	add := func(settings, after, own string) string {
+		t.Helper()
+		if strings.Count(settings, after) != 1 {
+			t.Fatalf("the settings hold %q %d times, want once", after, strings.Count(settings, after))
+		}
+		return strings.Replace(settings, after, after+own, 1)
+	}
+	withOwn := add(claudeSettingsHomeFoldersFirst, `-- mail check --inject"
+          }`, `, {"type": "command", "command": "own prompt hook"}`)
+	withOwn = add(withOwn, `"PreCompact": [`, `{"matcher": "manual", "hooks": [{"type": "command", "command": "own compact hook"}]},`)
+	withOwn = add(withOwn, `"hooks": {`, `"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "own stop hook"}]}],`)
+	withOwn = add(withOwn, `"skipDangerousModePermissionPrompt": true,`, `"model": "own-model",`)
+
+	const cityOwn = `{"model": "own-model", "hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "own stop hook"}]}]}}`
+	oldRuntime, err := overlay.MergeSettingsJSON([]byte(claudeSettingsHomeFoldersFirst), []byte(cityOwn), overlay.WithWrapBareHooks())
+	if err != nil {
+		t.Fatalf("merging the city's own settings over the old template: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		files     map[string]string
+		oldLines  int
+		wantLines []string
+		wantModel string
+	}{
+		{
+			name:      "written by the old template",
+			files:     map[string]string{runtimePath: claudeSettingsHomeFoldersFirst},
+			oldLines:  4,
+			wantLines: claudeCommands(t, claudeSettingsHomeFoldersFirst),
+		},
+		{
+			name:      "with hooks and a setting of the city's own",
+			files:     map[string]string{runtimePath: withOwn},
+			oldLines:  4,
+			wantLines: claudeCommands(t, withOwn),
+			wantModel: "own-model",
+		},
+		{
+			name:      "city with its own .claude/settings.json",
+			files:     map[string]string{runtimePath: string(oldRuntime), "/city/.claude/settings.json": cityOwn},
+			oldLines:  0,
+			wantLines: append(claudeCommands(t, string(template)), "Stop: own stop hook"),
+			wantModel: "own-model",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := fsys.NewFake()
+			for path, data := range tc.files {
+				fs.Files[path] = []byte(data)
+			}
+			for _, phase := range []string{"first install", "second install"} {
+				if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+					t.Fatalf("%s: %v", phase, err)
+				}
+				settings := string(fs.Files[runtimePath])
+				got := claudeCommands(t, settings)
+				slices.Sort(got)
+				want := slices.Sorted(slices.Values(tc.wantLines))
+				if !slices.Equal(got, want) {
+					t.Errorf("%s: hook lines\n got:  %s\n want: %s", phase, strings.Join(got, "\n       "), strings.Join(want, "\n       "))
+				}
+				if n := strings.Count(strings.Join(got, "\n"), canonicalGCPathPrefix); n != tc.oldLines {
+					t.Errorf("%s: %d lines of the old template, want %d", phase, n, tc.oldLines)
+				}
+				assertNoManagedClaudeLineTwice(t, []byte(settings))
+				var top struct {
+					Model string `json:"model"`
+				}
+				if err := json.Unmarshal([]byte(settings), &top); err != nil {
+					t.Fatalf("%s: parsing settings: %v", phase, err)
+				}
+				if top.Model != tc.wantModel {
+					t.Errorf("%s: model = %q, want %q", phase, top.Model, tc.wantModel)
+				}
+			}
+		})
+	}
+}
+
+// claudeCommands returns the settings' hook commands as "event: command".
+func claudeCommands(t *testing.T, settings string) []string {
+	t.Helper()
+	var commands []string
+	for _, line := range claudeHookLines(t, []byte(settings)) {
+		commands = append(commands, line.Event+": "+line.Command)
+	}
+	return commands
+}
+
+// assertNoManagedClaudeLineTwice fails when one event runs the same managed gc
+// call twice, whichever way each copy finds gc.
+func assertNoManagedClaudeLineTwice(t *testing.T, settings []byte) {
+	t.Helper()
+	seen := map[string]string{}
+	for _, line := range claudeHookLines(t, settings) {
+		_, _, _, args, ok := parseManagedGCCommand(line.Command)
+		if !ok {
+			continue
+		}
+		call := line.Event + ": gc " + shellquote.Join(args)
+		if first, twice := seen[call]; twice {
+			t.Errorf("%s runs at %s and at %s", call, first, line.Where)
+		}
+		seen[call] = line.Where
+	}
+}
+
+func TestInstallClaudeUpgradesStaleGeneratedFile(t *testing.T) {
+	fs := fsys.NewFake()
 	// Build a realistic stale fixture: the embedded file stores the command
 	// as JSON, so the literal bytes contain escaped quotes. Matching that
 	// shape is what claudeFileNeedsUpgrade expects.
-	stale := strings.Replace(string(current), `gc handoff --auto \"context cycle\"`, `gc prime --hook`, 1)
-	if stale == string(current) {
-		t.Fatal("stale fixture did not diverge from current embedded config — check stale pattern")
+	stale := strings.Replace(claudeSettingsHomeFoldersFirst, `gc handoff --auto \"context cycle\"`, `gc prime --hook`, 1)
+	if stale == claudeSettingsHomeFoldersFirst {
+		t.Fatal("stale fixture did not diverge from the older settings file — check stale pattern")
 	}
 	fs.Files["/city/hooks/claude.json"] = []byte(stale)
 	fs.Files["/city/.gc/settings.json"] = []byte(stale)
@@ -267,13 +446,9 @@ func TestInstallClaudeTurnsPromptSuggestionsOffUnlessCitySetsThem(t *testing.T) 
 
 func TestInstallClaudeUpgradesRestartingPreCompactHandoff(t *testing.T) {
 	fs := fsys.NewFake()
-	current, err := readEmbedded("config/claude.json")
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	stale := strings.Replace(string(current), `gc handoff --auto \"context cycle\"`, `gc handoff \"context cycle\"`, 1)
-	if stale == string(current) {
-		t.Fatal("stale fixture did not diverge from current embedded config — check stale pattern")
+	stale := strings.Replace(claudeSettingsHomeFoldersFirst, `gc handoff --auto \"context cycle\"`, `gc handoff \"context cycle\"`, 1)
+	if stale == claudeSettingsHomeFoldersFirst {
+		t.Fatal("stale fixture did not diverge from the older settings file — check stale pattern")
 	}
 	fs.Files["/city/hooks/claude.json"] = []byte(stale)
 	fs.Files["/city/.gc/settings.json"] = []byte(stale)
@@ -290,13 +465,9 @@ func TestInstallClaudeUpgradesRestartingPreCompactHandoff(t *testing.T) {
 
 func TestInstallClaudeUpgradesGeneratedFileMissingManagedSessionMarkers(t *testing.T) {
 	fs := fsys.NewFake()
-	current, err := readEmbedded("config/claude.json")
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	stale := strings.Replace(string(current), `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`, `gc prime --hook`, 1)
-	if stale == string(current) {
-		t.Fatal("stale fixture did not diverge from current embedded config — check SessionStart marker pattern")
+	stale := strings.Replace(claudeSettingsHomeFoldersFirst, `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`, `gc prime --hook`, 1)
+	if stale == claudeSettingsHomeFoldersFirst {
+		t.Fatal("stale fixture did not diverge from the older settings file — check SessionStart marker pattern")
 	}
 	fs.Files["/city/hooks/claude.json"] = []byte(stale)
 	fs.Files["/city/.gc/settings.json"] = []byte(stale)
@@ -321,13 +492,9 @@ func TestInstallClaudeUpgradesGeneratedFileMissingManagedSessionMarkers(t *testi
 
 func TestInstallClaudeUpgradesPreviousCanonicalSessionStart(t *testing.T) {
 	fs := fsys.NewFake()
-	current, err := readEmbedded("config/claude.json")
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	stale := strings.Replace(string(current), sessionStartCurrentFormBody("", "gc"), sessionStartPreviousManagedFormBody, 1)
-	if stale == string(current) {
-		t.Fatal("stale fixture did not diverge from current embedded config — check previous SessionStart pattern")
+	stale := strings.Replace(claudeSettingsHomeFoldersFirst, sessionStartCurrentFormBody("", "gc"), sessionStartPreviousManagedFormBody, 1)
+	if stale == claudeSettingsHomeFoldersFirst {
+		t.Fatal("stale fixture did not diverge from the older settings file — check previous SessionStart pattern")
 	}
 	fs.Files["/city/hooks/claude.json"] = []byte(stale)
 	fs.Files["/city/.gc/settings.json"] = []byte(stale)
@@ -349,13 +516,9 @@ func TestInstallClaudeUpgradesPreviousCanonicalSessionStart(t *testing.T) {
 
 func TestInstallClaudeUpgradesGeneratedFileSessionStartMatcher(t *testing.T) {
 	fs := fsys.NewFake()
-	current, err := readEmbedded("config/claude.json")
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	stale := strings.Replace(string(current), `"matcher": "startup"`, `"matcher": ""`, 1)
-	if stale == string(current) {
-		t.Fatal("stale fixture did not diverge from current embedded config — check SessionStart matcher pattern")
+	stale := strings.Replace(claudeSettingsHomeFoldersFirst, `"matcher": "startup"`, `"matcher": ""`, 1)
+	if stale == claudeSettingsHomeFoldersFirst {
+		t.Fatal("stale fixture did not diverge from the older settings file — check SessionStart matcher pattern")
 	}
 	fs.Files["/city/hooks/claude.json"] = []byte(stale)
 	fs.Files["/city/.gc/settings.json"] = []byte(stale)
@@ -963,14 +1126,10 @@ func TestInstallCodexPreservesUnreadableExistingHooks(t *testing.T) {
 
 func TestInstallClaudeUpgradesGeneratedFileWithCombinedKnownDrift(t *testing.T) {
 	fs := fsys.NewFake()
-	current, err := readEmbedded("config/claude.json")
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	stale := strings.Replace(string(current), `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`, `gc prime --hook`, 1)
+	stale := strings.Replace(claudeSettingsHomeFoldersFirst, `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`, `gc prime --hook`, 1)
 	stale = strings.Replace(stale, `"matcher": "startup"`, `"matcher": ""`, 1)
-	if stale == string(current) {
-		t.Fatal("stale fixture did not diverge from current embedded config — check combined SessionStart drift pattern")
+	if stale == claudeSettingsHomeFoldersFirst {
+		t.Fatal("stale fixture did not diverge from the older settings file — check combined SessionStart drift pattern")
 	}
 	fs.Files["/city/hooks/claude.json"] = []byte(stale)
 	fs.Files["/city/.gc/settings.json"] = []byte(stale)
@@ -1003,15 +1162,11 @@ func TestInstallClaudeUpgradesGeneratedFileWithCombinedKnownDrift(t *testing.T) 
 
 func TestInstallClaudeUpgradesGeneratedFileWithAllKnownDrift(t *testing.T) {
 	fs := fsys.NewFake()
-	current, err := readEmbedded("config/claude.json")
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	stale := strings.Replace(string(current), `gc handoff --auto \"context cycle\"`, `gc prime --hook`, 1)
+	stale := strings.Replace(claudeSettingsHomeFoldersFirst, `gc handoff --auto \"context cycle\"`, `gc prime --hook`, 1)
 	stale = strings.Replace(stale, `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`, `gc prime --hook --hook-format codex`, 1)
 	stale = strings.Replace(stale, `"matcher": "startup"`, `"matcher": ""`, 1)
-	if stale == string(current) {
-		t.Fatal("stale fixture did not diverge from current embedded config — check all known Claude drift patterns")
+	if stale == claudeSettingsHomeFoldersFirst {
+		t.Fatal("stale fixture did not diverge from the older settings file — check all known Claude drift patterns")
 	}
 	fs.Files["/city/hooks/claude.json"] = []byte(stale)
 	fs.Files["/city/.gc/settings.json"] = []byte(stale)
@@ -1058,15 +1213,11 @@ func TestInstallClaudeUpgradesGeneratedFileWithAllKnownDrift(t *testing.T) {
 // The JSON-aware upgradeClaudeFile rewrite handles this case correctly.
 func TestInstallClaudeUpgradesPreCompactPreservingCustomHookEvent(t *testing.T) {
 	fs := fsys.NewFake()
-	current, err := readEmbedded("config/claude.json")
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	// Start from the canonical embedded shape, downgrade PreCompact to the
+	// Start from the older settings file, downgrade PreCompact to the
 	// bare-handoff legacy form, and inject a custom Stop hook event that
 	// is not part of the managed set.
-	stale := strings.Replace(string(current), `gc handoff --auto \"context cycle\"`, `gc handoff \"context cycle\"`, 1)
-	if stale == string(current) {
+	stale := strings.Replace(claudeSettingsHomeFoldersFirst, `gc handoff --auto \"context cycle\"`, `gc handoff \"context cycle\"`, 1)
+	if stale == claudeSettingsHomeFoldersFirst {
 		t.Fatal("PreCompact downgrade did not modify the fixture — check the legacy form pattern")
 	}
 	var doc map[string]any
