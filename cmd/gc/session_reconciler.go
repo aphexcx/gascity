@@ -1658,7 +1658,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			apply(&reconcileOpts)
 		}
 	}
-	turns := newStartTurns()
+	turns := newStartTurns(reconcileOpts.dependencyMisses)
 	reconcileOpts.asyncTracker.forgetStartsBefore(reconcileOpts.rowsReadAt)
 	effectiveStartOptions := append(append([]startExecutionOption(nil), startOptions...), withStartTurns(turns))
 	if !storeQueryPartial && reconcileOpts.workDirResolver == nil && len(assignedWorkBeads) > 0 {
@@ -2709,6 +2709,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			fmt.Fprintf(stderr, "session reconciler: skipping lifecycle reconciliation of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 			continue
 		}
+		if alive {
+			turns.sawUp(tp.TemplateName, name)
+		}
 		peek := cachedSessionPeek(cityPath, store, sp, cfg, id, tp.Hints.ProcessNames)
 		if running && !alive {
 			// Warm the peek before recordResetStallIfDue may evict the stale
@@ -3227,6 +3230,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					restartFold[key] = value
 				}
 				tick.apply(id, restartFold)
+				turns.sawUp(tp.TemplateName, name) // a session asks while it runs, even when it has ended since
 				if runtimeRunning {
 					if tmuxRequested && dops != nil {
 						if err := dops.clearRestartRequested(name); err != nil {
@@ -4224,7 +4228,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		startInFlight := pendingCreateStartInFlightInfo(info, clk, startupTimeout) ||
 			reconcileOpts.asyncTracker.startActiveSince(target.info.ID, reconcileOpts.rowsReadAt)
 		if startInFlight {
-			turns.record(target.info.ID, startTurnTaken)
+			turns.record(target.info.ID, startTurnUnderWay)
 		}
 		decision, hasDec := awakeDecisions[name]
 		shouldWake := hasDec && decision.ShouldWake
@@ -4672,6 +4676,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				pruneAgentHomeWorktreeIfSafeInfo(infoByID[target.info.ID], cityPath, cfg, stderr)
 			}
 		}
+		if infoByID[target.info.ID].Closed {
+			turns.record(target.info.ID, startTurnUnknown) // the next pass can make another
+		}
 	}
 	recordPhase(TraceSiteSessionReconcileWakeSleep, "session_reconcile.apply_wake_sleep_decisions", phaseStart, map[string]any{
 		"wake_target_count":     len(wakeTargets),
@@ -4710,6 +4717,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		for _, id := range orderedIDs {
 			tick.set(id, turns.settle(infoByID[id], sessFront, clk, stderr))
 		}
+		turns.countMisses()
 	}
 
 	// Phase 2: Advance all in-flight drains. The drain scan reads the coherent

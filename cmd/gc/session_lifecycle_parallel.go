@@ -410,6 +410,9 @@ type startExecutionOptions struct {
 	// turns records which candidates this pass tried and which it refused; every
 	// other one keeps its place in the start queue (start_turns.go).
 	turns *startTurns
+	// dependencyMisses is the controller's memory of dependencies that do not come
+	// up. Nil means none, and then no wait for a dependency ends for that reason.
+	dependencyMisses *dependencyMisses
 }
 
 type startExecutionOption func(*startExecutionOptions)
@@ -3738,6 +3741,11 @@ func executePlannedStartsTraced(
 	}
 	startOpts.turns.passOverBlocked(candidates, cfg, clk, func(template string) bool {
 		return dependencyTemplateAlive(template, cfg, desiredState, sp, cityName, store, clk)
+	}, func(sessionName string) bool {
+		running, err := workerSessionTargetAliveWithConfig(store, sp, cfg, sessionName, desiredState[sessionName].Hints.ProcessNames)
+		return err == nil && running
+	}, func(agent *config.Agent) bool {
+		return isAgentEffectivelySuspendedWith(cfg, cityPath, agent, loadSuspensionStateBestEffort(cityPath))
 	})
 	maxWave := -1
 	for _, wave := range waveByCandidate {

@@ -39,6 +39,7 @@ func newStartQueueEnv(t *testing.T) *startQueueEnv {
 	env := newReconcilerTestEnv()
 	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker", StartCommand: "true"}}}
 	env.cfg.Daemon.MaxWakesPerTick = intPtr(1)
+	env.startOptions = append(env.startOptions, withDependencyMisses(&dependencyMisses{}))
 	return &startQueueEnv{reconcilerTestEnv: env, t: t}
 }
 
@@ -428,7 +429,7 @@ func TestCreateKeepsItsPlaceWhileItsDependencyComesUp(t *testing.T) {
 		env := newStartQueueEnv(t)
 		env.dependOn(config.Agent{Name: "store"})
 		info, dep := env.create(), env.createFor("store")
-		for range 4 * 5 {
+		for range 4 * dependencyMissLimit {
 			env.clk.Advance(time.Minute)
 			env.reconcileOpen(&oneUnobservableProvider{Fake: env.sp, name: dep.SessionNameMetadata})
 		}
@@ -466,7 +467,7 @@ func TestCreateKeepsItsPlaceThroughHoursOfHealthyPasses(t *testing.T) {
 		env := newStartQueueEnv(t)
 		env.startInBackground()
 		info := env.create()
-		const length = 5 + 2
+		const length = dependencyMissLimit + 2
 		for i := range length {
 			env.cfg.Agents[i].DependsOn = []string{fmt.Sprintf("dep-%d", i)}
 			env.cfg.Agents = append(env.cfg.Agents, config.Agent{Name: fmt.Sprintf("dep-%d", i), StartCommand: "true"})
@@ -536,7 +537,7 @@ func TestCreateKeepsItsPlaceWhileItsDependencyIsRestarted(t *testing.T) {
 			}
 		},
 	} {
-		for _, restarts := range []int{1, 5} {
+		for _, restarts := range []int{1, dependencyMissLimit} {
 			t.Run(fmt.Sprintf("%s, %d times", name, restarts), func(t *testing.T) {
 				env := newStartQueueEnv(t)
 				env.dependOn(config.Agent{Name: "store"})
@@ -758,6 +759,123 @@ func TestCreateGivesUpADependencyThatNeverComesUp(t *testing.T) {
 			}
 			t.Fatalf("the create still waits after %s\nstderr: %s", 2*dependencyWaitLimit, env.stderr.String())
 		})
+	}
+}
+
+// TestRunningStartOfADependencyIsNoMiss: the passes were slow and are fast again,
+// so many of them see one and the same start of the dependency still running.
+func TestRunningStartOfADependencyIsNoMiss(t *testing.T) {
+	env := newStartQueueEnv(t)
+	env.dependOn(config.Agent{Name: "store"})
+	info, dep := env.create(), env.createFor("store")
+	env.clk.Advance(2 * dependencyWaitLimit)
+	if err := env.store.SetMetadataBatch(dep.ID, map[string]string{
+		"state": "creating", "start_queued_at": "", "last_woke_at": env.clk.Now().UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 * dependencyMissLimit {
+		env.passAfter(time.Second)
+	}
+	if err := env.sp.Start(context.Background(), dep.SessionNameMetadata, runtime.Config{Command: "true"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SetMetadataBatch(dep.ID, map[string]string{
+		"state": "active", "pending_create_claim": "", "pending_create_started_at": "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env.wantRunning(info, 1, time.Second)
+}
+
+// TestForgottenDependencyMisses: what a dependency missed counts only while it
+// stays away and a create waits for it.
+func TestForgottenDependencyMisses(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		forget func(env *startQueueEnv)
+	}{
+		{"it came up", func(env *startQueueEnv) {
+			env.createFor("store")
+			env.pass() // starts it
+			env.pass() // finds it up
+		}},
+		{"it came up and ended while the next pass ran", func(env *startQueueEnv) {
+			dep := env.createFor("store")
+			env.pass()
+			env.clk.Advance(longPass)
+			env.reconcileOpen(&seenOnceProvider{Fake: env.sp, name: dep.SessionNameMetadata})
+			if env.sp.IsRunning(dep.SessionNameMetadata) {
+				env.t.Fatal("precondition: the dependency still runs")
+			}
+		}},
+		{"nothing waited for it", func(env *startQueueEnv) {
+			for name, tp := range env.desiredState {
+				if tp.TemplateName == "worker" {
+					delete(env.desiredState, name)
+				}
+			}
+			env.pass()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newStartQueueEnv(t)
+			misses := &dependencyMisses{}
+			env.startOptions = append(env.startOptions, withDependencyMisses(misses))
+			env.dependOn(config.Agent{Name: "store"})
+			env.create()
+			for range dependencyMissLimit - 1 {
+				dep := env.createFor("store")
+				env.sp.StartErrors[dep.SessionNameMetadata] = errors.New("provider start failure")
+				env.pass()
+				delete(env.desiredState, dep.SessionNameMetadata)
+			}
+			if got := misses.byTemplate["store"]; got != dependencyMissLimit-1 {
+				t.Fatalf("precondition: %d misses, want %d\nstderr: %s", got, dependencyMissLimit-1, env.stderr.String())
+			}
+			tc.forget(env)
+			if got := misses.byTemplate["store"]; got != 0 {
+				t.Fatalf("%d misses are still held against the dependency\nstderr: %s", got, env.stderr.String())
+			}
+		})
+	}
+}
+
+// TestControllerRemembersDependencyMisses drives the controller's own tick, with
+// the tick of the control dispatcher after each: that one sees none of these
+// sessions and must not make the controller forget.
+func TestControllerRemembersDependencyMisses(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	env := newStartQueueEnv(t)
+	env.dependOn(config.Agent{Name: "store"})
+	env.cfg.Agents = append(env.cfg.Agents, config.Agent{Name: config.ControlDispatcherAgentName, StartCommand: "true"})
+	env.clk.Time = time.Now()
+	info := env.create()
+	if err := env.store.SetMetadata(info.ID, "start_queued_at", time.Now().Add(-2*dependencyWaitLimit).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	stderr := newSyncBuffer()
+	cr := &CityRuntime{
+		cityPath: t.TempDir(), cityName: "test-city", cfg: env.cfg, sp: env.sp, dops: newDrainOps(env.sp),
+		standaloneCityStore: env.store, sessionDrains: newDrainTracker(),
+		rec: events.Discard, stdout: io.Discard, stderr: stderr,
+	}
+	for tick := 1; tick <= dependencyMissLimit+1; tick++ {
+		dep := env.createFor("store")
+		env.sp.StartErrors[dep.SessionNameMetadata] = errors.New("provider start failure")
+		cr.beadReconcileTick(t.Context(), DesiredStateResult{
+			State: env.desiredState, ScaleCheckCounts: env.poolDesired(),
+		}, cr.loadSessionBeadSnapshot(), nil, false)
+		cr.asyncStarts.wg.Wait()
+		cr.controlDispatcherTick(t.Context())
+		cr.asyncStarts.wg.Wait()
+		if env.sp.CountCalls("Start", dep.SessionNameMetadata) != 1 {
+			t.Fatalf("precondition: tick %d did not try the dependency\nstderr: %s", tick, stderr.String())
+		}
+		delete(env.desiredState, dep.SessionNameMetadata)
+		if waits := env.bead(info.ID).Metadata["start_queued_at"] != ""; waits != (tick <= dependencyMissLimit) {
+			t.Fatalf("after tick %d the create waits = %t\nstderr: %s", tick, waits, stderr.String())
+		}
 	}
 }
 
