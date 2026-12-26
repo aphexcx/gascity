@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -463,7 +464,10 @@ func installClaude(fs fsys.FS, cityDir string) error {
 		return err
 	}
 
-	if sourceKind == claudeSettingsSourceLegacyHook || isStaleHookFile(fs, hookDst) {
+	// Next to a .claude/settings.json the hook file is no source: data holds
+	// nothing of it, and what the city wrote in it would be lost under data.
+	if sourceKind == claudeSettingsSourceLegacyHook ||
+		(sourceKind != claudeSettingsSourceCityDotClaude && isStaleHookFile(fs, hookDst)) {
 		if err := writeManagedFile(fs, hookDst, data, preserveUnreadable); err != nil {
 			return err
 		}
@@ -1473,6 +1477,10 @@ func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
 	if !ok {
 		return existing, false, nil
 	}
+	currentLines, err := homeFoldersFirstClaudeLines()
+	if err != nil {
+		return nil, false, err
+	}
 	changed := false
 	for event, entries := range hooks {
 		entriesArr, ok := entries.([]any)
@@ -1484,7 +1492,7 @@ func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
 			if !ok {
 				continue
 			}
-			if upgradeClaudeHookEntry(event, entryMap) {
+			if upgradeClaudeHookEntry(event, entryMap, currentLines) {
 				changed = true
 			}
 		}
@@ -1507,7 +1515,10 @@ func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
 // form via isLegacyGCManagedCommand. User-authored entries that happen
 // to share an empty matcher or a wrapper that prefixes "gc prime --hook"
 // are left untouched.
-func upgradeClaudeHookEntry(event string, entry map[string]any) bool {
+//
+// currentLines is homeFoldersFirstClaudeLines: a command that is one of its
+// keys, whole, becomes the template's line.
+func upgradeClaudeHookEntry(event string, entry map[string]any, currentLines map[claudeLine]string) bool {
 	hookCmds, ok := entry["hooks"].([]any)
 	if !ok {
 		return false
@@ -1530,7 +1541,15 @@ func upgradeClaudeHookEntry(event string, entry map[string]any) bool {
 		if isLegacyGCManagedCommand(event, cmd) {
 			hasManagedCommand = true
 		}
-		if upgraded, didUpgrade := upgradeClaudeHookCommand(event, cmd); didUpgrade {
+		upgraded, didUpgrade := upgradeClaudeHookCommand(event, cmd)
+		if !didUpgrade {
+			upgraded = cmd
+		}
+		// Last, because the upgrade above may have just written one of these lines.
+		if current, ok := currentLines[claudeLine{event, upgraded}]; ok {
+			upgraded = current
+		}
+		if upgraded != cmd {
 			hMap["command"] = upgraded
 			changed = true
 		}
@@ -1570,11 +1589,58 @@ const canonicalGCPathPrefixAppend = `export PATH="$PATH:$HOME/go/bin:$HOME/.loca
 // used when reconstructing a command string. Both forms are recognized on
 // parse; which one round-trips on upgrade depends on which shape the
 // original command already used (shape-preserving upgrades never flip a
-// bare "gc" to "${GC_BIN:-gc}" or vice versa).
+// bare "gc" to "${GC_BIN:-gc}" or vice versa; homeFoldersFirstClaudeLines is
+// no such upgrade, it takes the template's line as it is).
 const (
 	managedGCBinToken      = `${GC_BIN:-gc}`
 	managedGCBinInvocation = `"${GC_BIN:-gc}"`
 )
+
+// claudeLine is one hook command of a Claude settings file and its event.
+type claudeLine struct{ event, command string }
+
+// homeFoldersFirstClaudeLines maps each of the four lines the Claude template
+// once wrote with canonicalGCPathPrefix and a plain gc to the line the template
+// has today for the same call. The old lines stand here as they were written; the
+// present ones are read from the template, so they are written down once. The
+// call's arguments find the template's line: if the template changes them, the
+// row needs words to find it by.
+var homeFoldersFirstClaudeLines = sync.OnceValues(func() (map[claudeLine]string, error) {
+	data, err := readEmbedded()
+	if err != nil {
+		return nil, err
+	}
+	var template struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(data, &template); err != nil {
+		return nil, fmt.Errorf("parsing the Claude template: %w", err)
+	}
+	lines := map[claudeLine]string{}
+	for _, old := range []struct{ event, env, args string }{
+		{"SessionStart", `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart `, `prime --hook --hook-format codex`},
+		{"PreCompact", ``, `handoff --auto "context cycle"`},
+		{"UserPromptSubmit", ``, `hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`},
+		{"UserPromptSubmit", ``, `hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`},
+	} {
+		line := claudeLine{old.event, canonicalGCPathPrefix + old.env + "gc " + old.args}
+		for _, entry := range template.Hooks[old.event] {
+			for _, hook := range entry.Hooks {
+				if strings.Contains(hook.Command, old.args) {
+					lines[line] = hook.Command
+				}
+			}
+		}
+		if lines[line] == "" {
+			return nil, fmt.Errorf("the Claude template has no %s line with %q", old.event, old.args)
+		}
+	}
+	return lines, nil
+})
 
 // commandBodyAfterCanonicalPrefix returns the portion of command following
 // the canonical gc PATH-export prefix if present, else returns command

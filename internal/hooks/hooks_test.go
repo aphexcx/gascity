@@ -34,6 +34,17 @@ type claudeHookEntry struct {
 	} `json:"hooks"`
 }
 
+// claudeTemplateCommand returns the first command the Claude template has today
+// under event.
+func claudeTemplateCommand(t *testing.T, event string) string {
+	t.Helper()
+	data, err := readEmbedded()
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
+	return claudeHookCommand(t, data, event)
+}
+
 func claudeHookEntries(t *testing.T, data []byte, event string) []claudeHookEntry {
 	t.Helper()
 	var cfg struct {
@@ -260,62 +271,127 @@ func TestInstallClaudeSessionStartContextReset(t *testing.T) {
 }
 
 // TestInstallClaudeOverSettingsWithHomeFoldersFirst says what an install does in
-// a city whose settings were written before the template called ${GC_BIN:-gc}.
-// Without a source of the city's own, .gc/settings.json is its own source: its
-// old lines take the place of the template's and stay at every install. With a
-// .claude/settings.json the file is written anew and gets the template's lines.
-// In no case does an event run a managed line twice, once old and once new.
+// a city whose settings were written before the template called ${GC_BIN:-gc}:
+// the four old lines get the template's form, in .gc/settings.json and in
+// hooks/claude.json. A line that is older still gets there in the same install.
+// Everything the city wrote itself stays, and so does the whole of a
+// hooks/claude.json next to a .claude/settings.json, which is the source then. A
+// second install finds nothing left to do, and in no case does an event run a
+// managed line twice.
 func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
-	const runtimePath = "/city/.gc/settings.json"
-	template, err := readEmbedded()
+	const (
+		runtimePath = "/city/.gc/settings.json"
+		hookPath    = "/city/hooks/claude.json"
+		cityPath    = "/city/.claude/settings.json"
+		cityOwn     = `{"model": "own-model", "hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "own stop hook"}]}]}}`
+	)
+	embedded, err := readEmbedded()
 	if err != nil {
 		t.Fatalf("readEmbedded: %v", err)
 	}
-	add := func(settings, after, own string) string {
+	template := string(embedded)
+	replaceOnce := func(settings, old, replacement string) string {
 		t.Helper()
-		if strings.Count(settings, after) != 1 {
-			t.Fatalf("the settings hold %q %d times, want once", after, strings.Count(settings, after))
+		if n := strings.Count(settings, old); n != 1 {
+			t.Fatalf("the settings hold %q %d times, want once", old, n)
 		}
-		return strings.Replace(settings, after, after+own, 1)
+		return strings.Replace(settings, old, replacement, 1)
 	}
-	withOwn := add(claudeSettingsHomeFoldersFirst, `-- mail check --inject"
-          }`, `, {"type": "command", "command": "own prompt hook"}`)
-	withOwn = add(withOwn, `"PreCompact": [`, `{"matcher": "manual", "hooks": [{"type": "command", "command": "own compact hook"}]},`)
-	withOwn = add(withOwn, `"hooks": {`, `"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "own stop hook"}]}],`)
-	withOwn = add(withOwn, `"skipDangerousModePermissionPrompt": true,`, `"model": "own-model",`)
+	// withOwn adds a setting, a hook in an entry of gc's, an entry under one of
+	// gc's events and an event to settings.
+	withOwn := func(settings string) string {
+		t.Helper()
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(settings), &doc); err != nil {
+			t.Fatalf("parsing settings: %v", err)
+		}
+		own := func(command string) map[string]any { return map[string]any{"type": "command", "command": command} }
+		doc["model"] = "own-model"
+		hooks := doc["hooks"].(map[string]any)
+		prompt := hooks["UserPromptSubmit"].([]any)[0].(map[string]any)
+		prompt["hooks"] = append(prompt["hooks"].([]any), own("own prompt hook"))
+		hooks["PreCompact"] = append(hooks["PreCompact"].([]any), map[string]any{"matcher": "manual", "hooks": []any{own("own compact hook")}})
+		hooks["Stop"] = []any{map[string]any{"matcher": "", "hooks": []any{own("own stop hook")}}}
+		data, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("marshaling settings: %v", err)
+		}
+		return string(data)
+	}
+	merged := func(base, over string) string {
+		t.Helper()
+		data, err := overlay.MergeSettingsJSON([]byte(base), []byte(over), overlay.WithWrapBareHooks())
+		if err != nil {
+			t.Fatalf("merging settings: %v", err)
+		}
+		return string(data)
+	}
+	canonical := func(settings string) string {
+		t.Helper()
+		data, err := overlay.CanonicalJSON([]byte(settings))
+		if err != nil {
+			t.Fatalf("canonical settings: %v", err)
+		}
+		return string(data)
+	}
 
-	const cityOwn = `{"model": "own-model", "hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "own stop hook"}]}]}}`
-	oldRuntime, err := overlay.MergeSettingsJSON([]byte(claudeSettingsHomeFoldersFirst), []byte(cityOwn), overlay.WithWrapBareHooks())
-	if err != nil {
-		t.Fatalf("merging the city's own settings over the old template: %v", err)
+	templateWithOwn := merged(template, withOwn(template))
+	for _, own := range []string{`"own prompt hook"`, `"own compact hook"`, `"own stop hook"`, `"own-model"`} {
+		if n := strings.Count(templateWithOwn, own); n != 1 {
+			t.Fatalf("the wanted settings hold %s %d times, want once", own, n)
+		}
+	}
+
+	beforeKey := replaceOnce(claudeSettingsHomeFoldersFirst, "  \"promptSuggestionEnabled\": false,\n", "")
+	stillOlder := claudeSettingsHomeFoldersFirst
+	for _, line := range [][2]string{
+		{`"matcher": "startup"`, `"matcher": ""`},
+		{`GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`, `gc prime --hook`},
+		{`gc handoff --auto \"context cycle\"`, `gc handoff \"context cycle\"`},
+		{`gc hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`, `gc nudge drain --inject`},
+		{`gc hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`, `gc mail check --inject`},
+	} {
+		stillOlder = replaceOnce(stillOlder, line[0], line[1])
 	}
 
 	for _, tc := range []struct {
-		name      string
-		files     map[string]string
-		oldLines  int
-		wantLines []string
-		wantModel string
+		name        string
+		files, want map[string]string
 	}{
 		{
-			name:      "written by the old template",
-			files:     map[string]string{runtimePath: claudeSettingsHomeFoldersFirst},
-			oldLines:  4,
-			wantLines: claudeCommands(t, claudeSettingsHomeFoldersFirst),
+			name:  "written by the old template",
+			files: map[string]string{runtimePath: claudeSettingsHomeFoldersFirst},
+			want:  map[string]string{runtimePath: canonical(template)},
 		},
 		{
-			name:      "with hooks and a setting of the city's own",
-			files:     map[string]string{runtimePath: withOwn},
-			oldLines:  4,
-			wantLines: claudeCommands(t, withOwn),
-			wantModel: "own-model",
+			name:  "with hooks and a setting of the city's own",
+			files: map[string]string{runtimePath: withOwn(claudeSettingsHomeFoldersFirst)},
+			want:  map[string]string{runtimePath: templateWithOwn},
 		},
 		{
-			name:      "city with its own .claude/settings.json",
-			files:     map[string]string{runtimePath: string(oldRuntime), "/city/.claude/settings.json": cityOwn},
-			oldLines:  0,
-			wantLines: append(claudeCommands(t, string(template)), "Stop: own stop hook"),
-			wantModel: "own-model",
+			name:  "written by a still older template",
+			files: map[string]string{runtimePath: stillOlder},
+			want:  map[string]string{runtimePath: canonical(template)},
+		},
+		{
+			name:  "older hooks/claude.json, with hooks and a setting of the city's own",
+			files: map[string]string{hookPath: withOwn(claudeSettingsHomeFoldersFirst), runtimePath: claudeSettingsHomeFoldersFirst},
+			want:  map[string]string{hookPath: templateWithOwn, runtimePath: templateWithOwn},
+		},
+		{
+			name:  "older hooks/claude.json equal to .gc/settings.json, from before a key of the template",
+			files: map[string]string{hookPath: beforeKey, runtimePath: beforeKey},
+			want:  map[string]string{hookPath: canonical(template), runtimePath: canonical(template)},
+		},
+		{
+			name:  "city with its own .claude/settings.json",
+			files: map[string]string{cityPath: cityOwn, runtimePath: merged(claudeSettingsHomeFoldersFirst, cityOwn)},
+			want:  map[string]string{cityPath: cityOwn, runtimePath: merged(template, cityOwn)},
+		},
+		{
+			name:  "city with its own .claude/settings.json beside its own hooks/claude.json",
+			files: map[string]string{cityPath: cityOwn, hookPath: withOwn(claudeSettingsHomeFoldersFirst)},
+			want:  map[string]string{cityPath: cityOwn, hookPath: withOwn(claudeSettingsHomeFoldersFirst), runtimePath: merged(template, cityOwn)},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -327,29 +403,99 @@ func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
 				if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
 					t.Fatalf("%s: %v", phase, err)
 				}
-				settings := string(fs.Files[runtimePath])
-				got := claudeCommands(t, settings)
-				slices.Sort(got)
-				want := slices.Sorted(slices.Values(tc.wantLines))
-				if !slices.Equal(got, want) {
-					t.Errorf("%s: hook lines\n got:  %s\n want: %s", phase, strings.Join(got, "\n       "), strings.Join(want, "\n       "))
+				for path, want := range tc.want {
+					assertSameSettings(t, phase+": "+path, string(fs.Files[path]), want)
 				}
-				if n := strings.Count(strings.Join(got, "\n"), canonicalGCPathPrefix); n != tc.oldLines {
-					t.Errorf("%s: %d lines of the old template, want %d", phase, n, tc.oldLines)
-				}
-				assertNoManagedClaudeLineTwice(t, []byte(settings))
-				var top struct {
-					Model string `json:"model"`
-				}
-				if err := json.Unmarshal([]byte(settings), &top); err != nil {
-					t.Fatalf("%s: parsing settings: %v", phase, err)
-				}
-				if top.Model != tc.wantModel {
-					t.Errorf("%s: model = %q, want %q", phase, top.Model, tc.wantModel)
-				}
+				assertNoManagedClaudeLineTwice(t, fs.Files[runtimePath])
 			}
 		})
 	}
+}
+
+// TestInstallClaudeLeavesOldLineChangedByOneCharacter holds the match on the
+// whole line: an old line with one character changed or added, at whatever place,
+// is somebody's own and stays byte for byte. The x is no blank on purpose: the
+// older rewrite of the UserPromptSubmit lines (upgradeManagedPromptHookCommand)
+// compares words and drops a blank that is one too many.
+func TestInstallClaudeLeavesOldLineChangedByOneCharacter(t *testing.T) {
+	lines := claudeHomeFoldersFirstLines(t)
+	for _, line := range lines {
+		for at := 0; at <= len(line.Command); at++ {
+			changed := []string{line.Command[:at] + "x" + line.Command[at:]}
+			if at < len(line.Command) && line.Command[at] != 'x' {
+				changed = append(changed, line.Command[:at]+"x"+line.Command[at+1:])
+			}
+			for _, own := range changed {
+				settings, err := json.Marshal(map[string]any{"hooks": map[string]any{
+					line.Event: []any{map[string]any{"matcher": "own", "hooks": []any{map[string]any{"type": "command", "command": own}}}},
+				}})
+				if err != nil {
+					t.Fatalf("marshaling settings: %v", err)
+				}
+				if data, upgraded, err := upgradeClaudeFile(settings); err != nil || upgraded || string(data) != string(settings) {
+					t.Errorf("%s: upgradeClaudeFile = %s, %t, %v, want the same bytes and no change", line.Event, data, upgraded, err)
+				}
+				fs := fsys.NewFake()
+				fs.Files["/city/.gc/settings.json"] = settings
+				if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+					t.Fatalf("Install: %v", err)
+				}
+				if !slices.Contains(claudeCommands(t, string(fs.Files["/city/.gc/settings.json"])), line.Event+": "+own) {
+					t.Errorf("%s: the city's own line is gone after an install: %s", line.Event, own)
+				}
+			}
+		}
+	}
+}
+
+// TestUpgradeClaudeFileLeavesSettingsWithoutOldLineAlone holds that the upgrade
+// hands back a file with nothing to upgrade as it is, down to its layout.
+func TestUpgradeClaudeFileLeavesSettingsWithoutOldLineAlone(t *testing.T) {
+	for name, settings := range map[string]string{
+		"no hooks":              "{\"model\":   \"own-model\"}\n\n",
+		"empty hooks":           `{"model": "own-model", "hooks": {}}`,
+		"only hooks of its own": `{"hooks": {"Stop": [{"hooks": [{"command": "own stop hook", "type": "command"}]}]}}`,
+		"old line under an event it was not written for": `{"hooks": {"SessionEnd": [{"matcher": "", "hooks": [{"type": "command", "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc handoff --auto \"context cycle\""}]}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, upgraded, err := upgradeClaudeFile([]byte(settings))
+			if err != nil {
+				t.Fatalf("upgradeClaudeFile: %v", err)
+			}
+			if upgraded || string(data) != settings {
+				t.Errorf("upgradeClaudeFile = %q, %t, want the same bytes and no change", data, upgraded)
+			}
+		})
+	}
+}
+
+// assertSameSettings fails on every line of a settings file that is not the
+// wanted one, byte for byte.
+func assertSameSettings(t *testing.T, where, got, want string) {
+	t.Helper()
+	gotLines, wantLines := strings.Split(got, "\n"), strings.Split(want, "\n")
+	if len(gotLines) != len(wantLines) {
+		t.Errorf("%s has %d lines, want %d\n got:\n%s\n want:\n%s", where, len(gotLines), len(wantLines), got, want)
+		return
+	}
+	for i := range wantLines {
+		if gotLines[i] != wantLines[i] {
+			t.Errorf("%s:%d\n got:  %s\n want: %s", where, i+1, strings.TrimSpace(gotLines[i]), strings.TrimSpace(wantLines[i]))
+		}
+	}
+}
+
+// claudeHomeFoldersFirstLines returns the four lines of the old template that
+// put the home folders ahead of $PATH.
+func claudeHomeFoldersFirstLines(t *testing.T) []claudeHookLine {
+	t.Helper()
+	lines := slices.DeleteFunc(claudeHookLines(t, []byte(claudeSettingsHomeFoldersFirst)), func(line claudeHookLine) bool {
+		return !strings.HasPrefix(line.Command, canonicalGCPathPrefix)
+	})
+	if len(lines) != 4 {
+		t.Fatalf("the old template has %d lines with the home folders first, want 4", len(lines))
+	}
+	return lines
 }
 
 // claudeCommands returns the settings' hook commands as "event: command".
@@ -398,7 +544,7 @@ func TestInstallClaudeUpgradesStaleGeneratedFile(t *testing.T) {
 
 	hookData := fs.Files["/city/hooks/claude.json"]
 	runtimeData := fs.Files["/city/.gc/settings.json"]
-	if !strings.Contains(claudeHookCommand(t, hookData, "PreCompact"), `gc handoff --auto "context cycle"`) {
+	if claudeHookCommand(t, hookData, "PreCompact") != claudeTemplateCommand(t, "PreCompact") {
 		t.Fatalf("upgraded claude hook missing gc handoff:\n%s", string(hookData))
 	}
 	if string(runtimeData) != string(hookData) {
@@ -458,7 +604,7 @@ func TestInstallClaudeUpgradesRestartingPreCompactHandoff(t *testing.T) {
 	}
 
 	hookData := fs.Files["/city/hooks/claude.json"]
-	if !strings.Contains(claudeHookCommand(t, hookData, "PreCompact"), `gc handoff --auto "context cycle"`) {
+	if claudeHookCommand(t, hookData, "PreCompact") != claudeTemplateCommand(t, "PreCompact") {
 		t.Fatalf("upgraded claude hook missing gc handoff --auto:\n%s", string(hookData))
 	}
 }
@@ -506,8 +652,8 @@ func TestInstallClaudeUpgradesPreviousCanonicalSessionStart(t *testing.T) {
 	hookData := fs.Files["/city/hooks/claude.json"]
 	runtimeData := fs.Files["/city/.gc/settings.json"]
 	sessionStartCommand := claudeHookCommand(t, hookData, "SessionStart")
-	if got := commandBodyAfterCanonicalPrefix(sessionStartCommand); got != sessionStartCurrentFormBody("", "gc") {
-		t.Fatalf("upgraded SessionStart body = %q, want %q", got, sessionStartCurrentFormBody("", "gc"))
+	if want := claudeTemplateCommand(t, "SessionStart"); sessionStartCommand != want {
+		t.Fatalf("upgraded SessionStart command = %q, want %q", sessionStartCommand, want)
 	}
 	if string(runtimeData) != string(hookData) {
 		t.Fatalf("runtime Claude settings should mirror upgraded hook settings:\n%s", string(runtimeData))
@@ -1192,7 +1338,7 @@ func TestInstallClaudeUpgradesGeneratedFileWithAllKnownDrift(t *testing.T) {
 			return entries[0].Matcher
 		}())
 	}
-	if !strings.Contains(claudeHookCommand(t, hookData, "PreCompact"), `gc handoff --auto "context cycle"`) {
+	if claudeHookCommand(t, hookData, "PreCompact") != claudeTemplateCommand(t, "PreCompact") {
 		t.Fatalf("upgraded all-drift PreCompact hook missing gc handoff:\n%s", string(hookData))
 	}
 	if string(runtimeData) != string(hookData) {
@@ -1253,7 +1399,7 @@ func TestInstallClaudeUpgradesPreCompactPreservingCustomHookEvent(t *testing.T) 
 
 	// The managed PreCompact command must be upgraded to include --auto.
 	preCompactCmd := claudeHookCommand(t, runtime, "PreCompact")
-	if !strings.Contains(preCompactCmd, `gc handoff --auto "context cycle"`) {
+	if preCompactCmd != claudeTemplateCommand(t, "PreCompact") {
 		t.Fatalf("PreCompact command not upgraded to include --auto:\n%s", preCompactCmd)
 	}
 
