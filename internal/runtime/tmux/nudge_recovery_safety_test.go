@@ -1427,10 +1427,37 @@ func TestNudgeWaitsForPasteRendering(t *testing.T) {
 			})
 		})
 	}
+
+	// A hint stays in the empty box until the TUI draws the paste, which a slow
+	// machine can put off for seconds. Like an empty box, it is no rendering of
+	// the paste, so the wait for one goes on.
+	for _, hint := range []struct{ name, text string }{
+		{"none", ""},
+		{"faint placeholder", "\x1b[2mTry \"fix lint\"\x1b[22m"},
+		{"grey suggestion", "\x1b[38;5;240myes check status\x1b[39m"},
+	} {
+		for _, delay := range []time.Duration{0, time.Second, 2 * time.Second, 3 * time.Second, 5 * time.Second} {
+			t.Run("hint until the paste shows/"+hint.name+"/"+delay.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					const message = "hello there"
+					tm, pane := newRecoveryPane(t)
+					pane.hint = hint.text
+					tm.cfg.NudgeLockTimeout = 30 * time.Second
+					d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, func(_, text string, _ time.Duration) (int, error) {
+						time.AfterFunc(delay, func() { pane.draft = text })
+						return len(text), nil
+					})
+					if err != nil || d.Submit != runtime.NudgeSubmitConfirmed || !slices.Equal(pane.submitted, []string{message}) {
+						t.Fatalf("delivery = %+v, %v, submitted = %q, want the message submitted once", d, err, pane.submitted)
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestNudgeCodexCapturedComposers(t *testing.T) {
-	// Both frames are from Codex CLI 0.170.0. Text is width-preserving filler.
+	// The first two frames are from Codex CLI 0.170.0. Text is width-preserving filler.
 	// The private pane also supplied its populated frame. The running pane
 	// was captured read-only, so only its prompt text is replaced on paste.
 	const suggestion = "\x1b[1m›\x1b[0m \x1b[2mxxx xxxxx xx xx xxxxxxxx"
@@ -1442,9 +1469,16 @@ func TestNudgeCodexCapturedComposers(t *testing.T) {
 	liveFooter := "\n\x1b[0m \n  \x1b[38;2;246;226;183mxxxxxxxxxxxxx xxxxx\x1b[39m · \x1b[38;2;171;223;167mxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\x1b[39m  " +
 		"\n  \x1b[38;2;171;223;167mxxxxxxxxxxxxxxx\x1b[39m · \x1b[38;2;137;180;250mxxx xx xxxxxxx xxxxx\x1b[39m                                        " +
 		"\n  \x1b[1m←\x1b[0m xxx xxxxxx · \x1b[1mx\x1b[0m xxx xxxxxxxxx                      ⚠ \x1b[38;2;196;167;103mx xxxxxxxx\x1b[39m · \x1b[1mxx\x1b[0m xx xxxx"
+	// Codex CLI 0.177.4 draws a frame around the input, and no blank row or
+	// footer need follow it.
+	border := "\x1b[38;5;244m" + strings.Repeat("─", 90) + "\x1b[39m"
+	framedIdle := border + "\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m      \n" + border
+	framedDraft := border + "\n\x1b[1m›\x1b[0m example input                 \n" + border
 	for _, tc := range []struct{ name, idle, draft string }{
 		{"private", privateIdle, privateDraft},
 		{"running", suggestion + liveFooter, "\x1b[1m›\x1b[0m example input" + liveFooter},
+		{"framed", framedIdle, framedDraft},
+		{"framed with footer", framedIdle + "\n  \x1b[1m?\x1b[0m for shortcuts", framedDraft},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -3873,6 +3873,41 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, recordErr
 			}
 		}
+		// A working codex gave the submit nothing to watch either, and
+		// unverified counts as delivered. Not while the paste is still read in
+		// the line. An owner whose retry could not tell a late Enter from a lost
+		// one, for want of a receipt, keeps the old verdict: it would paste the
+		// message a second time.
+		if family == "codex" && submit == runtime.NudgeSubmitUnverified && guardOwnedDraft && !ownershipLost {
+			var draft string
+			observe := func() nudgeSubmitProof {
+				lines, err := capture()
+				if ownershipLost {
+					return nudgeSubmitLeftLine
+				}
+				reading := readComposerLines(lines, prefix, false, -1)
+				if err != nil || !reading.observed {
+					return nudgeSubmitUnreadable
+				}
+				if _, err := t.matchPastedComposer(context.Background(), target, reading, message, prefix, false); err != nil {
+					return nudgeSubmitLeftLine
+				}
+				draft = reading.draft
+				return nudgeSubmitStillInLine
+			}
+			if proveNudgeSubmit(sendSubmit, wake, observe, time.Sleep) == nudgeSubmitStillInLine {
+				if deliveryID != "" {
+					receiptRecorded, err = t.recordRetainedPaste(target, runtime.NudgePayloadDigest(message), deliveryID, draft, nil)
+					if err != nil {
+						log.Printf("tmux nudge: recording the retry receipt for %q: %v", target, err)
+					}
+				}
+				if deliveryID == "" || receiptRecorded {
+					log.Printf("tmux nudge: target=%q digest=%s reason=not_submitted; the paste is still in the input line of a working codex", target, runtime.NudgePayloadDigest(message))
+					submit = runtime.NudgeSubmitNotSubmitted
+				}
+			}
+		}
 		return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: submit}, nil
 	}
 	// Fallback: best-effort single delivery (unchanged historical behavior).

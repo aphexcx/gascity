@@ -131,6 +131,14 @@ func TestNudgeComposerReadsHintAsEmpty(t *testing.T) {
 			}
 		})
 	}
+	t.Run("faint Codex draft with the cursor behind it", func(t *testing.T) {
+		screen := "────\n› \x1b[2mmine\x1b[22m\n────"
+		tm := NewTmux()
+		tm.exec = &fakeExecutor{fn: func(args []string) (string, error) { return captureAtPrompt(args, screen, "6 1"), nil }}
+		if r := tm.readPaneComposer("%0", screen, "› ", false); !r.observed || r.draft != "mine" {
+			t.Fatalf("reading = (%q, observed %v), want the draft kept", r.draft, r.observed)
+		}
+	})
 }
 
 // TestClaudeInputReadsHintAsEmpty: the input box as the clearing path reads it

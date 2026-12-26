@@ -230,7 +230,9 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 	if err != nil {
 		return nudgeRendering{}, err
 	}
-	reading := readNudgeComposer(content, prefix, claude)
+	// With the cursor, as the look before the paste: a hint the TUI has not
+	// replaced yet is an empty line, not a rendering that does not match.
+	reading := t.readPaneComposer(target, content, prefix, claude)
 	draft, observed := reading.draft, reading.observed
 	if !observed || draft == "" {
 		return nudgeRendering{}, nil
