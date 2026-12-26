@@ -31,6 +31,12 @@ func setHookRunExecutableForTest(t *testing.T) func() {
 	return restore
 }
 
+// hookTimeoutLine is what gc hook run prints when the gc command ran out of time.
+func hookTimeoutLine(command, timeout string) string {
+	return "gc hook run: gc " + command + " ran out of time after " + timeout +
+		" and its output was dropped; mail or work may be waiting\n"
+}
+
 func TestNewHookCmdUsesRoutedWorkHelp(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	cmd := newHookCmd(&stdout, &stderr)
@@ -1451,7 +1457,7 @@ func TestHookRunOptionalPackTimeout(t *testing.T) {
 	cmd := newHookCmd(&stdout, &stderr)
 	cmd.SetIn(strings.NewReader(""))
 	cmd.SetArgs([]string{"run", "--timeout", "1ns", "--timeout-exit-code", "0", "--optional-pack", "--", "missing", "hello"})
-	if err := cmd.Execute(); err != nil || stdout.Len() != 0 || !strings.Contains(stderr.String(), "timed out after 1ns") {
+	if err := cmd.Execute(); err != nil || stdout.String() != hookTimeoutLine("missing hello", "1ns") || !strings.Contains(stderr.String(), "timed out after 1ns") {
 		t.Fatalf("optional hook timeout: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
 	}
 }
@@ -1475,8 +1481,8 @@ func TestHookRunTimesOutAndFailsOpenWhenConfigured(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("cmdHookRun timeout took %s, want bounded below provider hook timeout", elapsed)
 	}
-	if stdout.Len() != 0 {
-		t.Fatalf("stdout = %q, want empty", stdout.String())
+	if want := hookTimeoutLine("-c sleep 10", "50ms"); stdout.String() != want {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
 	if !strings.Contains(stderr.String(), "timed out after 50ms") {
 		t.Fatalf("stderr = %q, want timeout diagnostic", stderr.String())
@@ -1532,7 +1538,7 @@ func TestHookRunForwardsStdinToChild(t *testing.T) {
 // TestHookRunDiscardsPartialStdoutOnTimeout guards the fail-open contract: a
 // child that prints partial injectable output and then wedges past the timeout
 // must not leak that partial output to the provider. The wrapper buffers child
-// stdout and discards it when the deadline fires.
+// stdout, discards it when the deadline fires, and says so.
 func TestHookRunDiscardsPartialStdoutOnTimeout(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not available")
@@ -1548,8 +1554,8 @@ func TestHookRunDiscardsPartialStdoutOnTimeout(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("cmdHookRun timeout code = %d, want fail-open 0; stderr=%s", code, stderr.String())
 	}
-	if stdout.Len() != 0 {
-		t.Fatalf("partial stdout leaked on timeout: stdout = %q, want empty", stdout.String())
+	if want := hookTimeoutLine("-c printf partial; sleep 10", "50ms"); stdout.String() != want {
+		t.Fatalf("stdout = %q, want only %q", stdout.String(), want)
 	}
 	if !strings.Contains(stderr.String(), "timed out after 50ms") {
 		t.Fatalf("stderr = %q, want timeout diagnostic", stderr.String())

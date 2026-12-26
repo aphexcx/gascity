@@ -173,7 +173,8 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// with ctx already expired, so cmd.Run() sees the canceled context and never
 	// spawns the child: gc hook run fails open to the timeout exit code in the
 	// timeout branch below instead of hanging before it spawns.
-	cmd.Stdin = bytes.NewReader(drainHookStdin(ctx, stdin))
+	payload := drainHookStdin(ctx, stdin)
+	cmd.Stdin = bytes.NewReader(payload)
 	// Buffer child stdout instead of streaming it straight to the provider so
 	// a wedged command cannot leak partial injectable output before the
 	// fail-open timeout path runs. The buffer is flushed on a clean or
@@ -201,10 +202,12 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	if ctx.Err() == context.DeadlineExceeded {
 		// Timed out: the child was stopped mid-flight, whatever its status says.
 		// Output it had not marked complete may be half a message and is
-		// discarded. Complete output is shown, because the child may already have
-		// recorded it as delivered.
+		// discarded, and the reader is told so. Complete output is shown, because
+		// the child may already have recorded it as delivered.
 		if complete {
 			_, _ = stdout.Write(output) //nolint:errcheck
+		} else {
+			_ = writeHookTimeoutNotice(stdout, args, timeout, payload)
 		}
 		fmt.Fprintf(stderr, "gc hook run: command timed out after %s\n", timeout) //nolint:errcheck
 		return opts.TimeoutExitCode

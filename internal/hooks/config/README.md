@@ -45,7 +45,10 @@ For each provider where a row above is ✓, the wired command is one of:
 - **user prompt submit** / **before agent run** → bounded `gc hook run`
   wrappers around `gc nudge drain --inject` and/or `gc mail check --inject`
   (inject pending agent-to-agent messages into the upcoming prompt without
-  letting a wedged data-plane command block the provider hook).
+  letting a wedged data-plane command block the provider hook). A wrapper that
+  drops unfinished output at the time limit says so in one line, in the format
+  the command was asked for. Cursor gets none, because `beforeSubmitPrompt` has
+  no field that reaches the model, and neither does a `Stop` event.
 
 Some providers fold both injection commands into a single hook entry;
 others split them. The exact wiring lives in the per-provider config —

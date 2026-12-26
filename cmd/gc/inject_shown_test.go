@@ -739,8 +739,8 @@ func TestInjectShownTimeoutChildKilledResendsBlock(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("cmdHookRun = %d, want fail-open 0; stderr=%s", code, hookErr.String())
 	}
-	if hookOut.Len() != 0 {
-		t.Fatalf("cmdHookRun leaked stdout on timeout: %q", hookOut.String())
+	if want := hookTimeoutLine("-test.run=^TestInjectShownTimeoutChildHelper$", "30s"); hookOut.String() != want {
+		t.Fatalf("cmdHookRun stdout on timeout = %q, want only %q", hookOut.String(), want)
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("child did not finish printing before timeout kill: %v; stderr=%s", err, hookErr.String())
