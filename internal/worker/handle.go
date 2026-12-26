@@ -354,6 +354,9 @@ type SessionHandle struct {
 	historyRaw     historyGeneration
 	pricing        *pricing.Registry
 	invTelemetryMu sync.Mutex
+	// storedUsageCursor is the factory's cursor read past any cache of the
+	// store. It is nil on a handle whose factory, if any, holds no store.
+	storedUsageCursor func(id string, meta map[string]string) (cursor string, current bool, err error)
 	// sidecarDoneID identifies the session whose sidecar is current or whose
 	// provider only supports workdir discovery. Guarded by sidecarMu.
 	sidecarMu     sync.Mutex
