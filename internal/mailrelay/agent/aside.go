@@ -33,12 +33,25 @@ func (h *filingHold) matches(dl relay.Delivery) bool {
 	return h != nil && h.Number == dl.Number && h.Digest == sha256.Sum256(dl.Envelope)
 }
 
+// limitsFiling reports whether dl is held for a refusal of its filing. A hold
+// for files that could not be saved says nothing of the filing: once they are
+// saved, the mail is filed, however long that took.
+func (h *filingHold) limitsFiling(dl relay.Delivery) bool {
+	return h.matches(dl) && h.Reason != holdFilesNotSaved
+}
+
+// startHold begins the hold of dl. A mail has one hold: a mail held for its
+// files that the city then refuses keeps the time it was first held at.
 func (in *inbound) startHold(dl relay.Delivery, now time.Time, reason string) error {
+	since := now
 	if in.hold.matches(dl) {
-		return nil
+		if in.hold.limitsFiling(dl) || reason == holdFilesNotSaved {
+			return nil
+		}
+		since = in.hold.Since
 	}
 	p := in.record(in.place)
-	p.Hold = &filingHold{Number: dl.Number, Since: now, Digest: sha256.Sum256(dl.Envelope), Reason: reason}
+	p.Hold = &filingHold{Number: dl.Number, Since: since, Digest: sha256.Sum256(dl.Envelope), Reason: reason}
 	if err := writeJSON(filepath.Join(in.dir, placeFile), p); err != nil {
 		return err
 	}
@@ -175,13 +188,19 @@ func (r *receiver) retryOne(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	// A set-aside mail is never refused for good here: a folder this try
-	// saves stays for the next try, which uses it again.
-	if m, _, err = r.unpack(held.Delivery.Number, label, m); err != nil {
+	key := filingKey(label.From, label.ID)
+	release, err := r.folders.take(ctx, key)
+	if err != nil {
 		return err
 	}
-	key := filingKey(label.From, label.ID)
-	res := r.city.file(ctx, key, label.From, m)
+	defer release()
+	// A set-aside mail is never refused for good here: a folder this try
+	// saves stays for the next try, which uses it again.
+	u, err := r.unpack(held.Delivery, label, m, true)
+	if err != nil {
+		return err
+	}
+	m, res := r.fileUnpacked(ctx, held.Delivery, label, u)
 	if res.kind != filingFiled {
 		return fmt.Errorf("not filed: %s", res.detail)
 	}

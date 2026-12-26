@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -106,6 +107,7 @@ func (e eventLog) printf(format string, args ...any) {
 type receiver struct {
 	asideMu sync.Mutex // serializes changes to the set-aside directory and health count
 	filesMu sync.Mutex // serializes saving received files
+	folders *mailFolders
 	s       Settings
 	d       Deps
 	relay   *relayClient
@@ -170,7 +172,8 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	}
 	r := &receiver{
 		s: s, d: d, relay: rc, city: city, peers: peers, ring: ring, in: in,
-		status: newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
+		folders: newMailFolders(),
+		status:  newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
 	}
 	r.tells = newTeller(s, d, city, r.status, r.log)
 	if err := r.tells.load(); err != nil {
@@ -453,37 +456,52 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	if dl.Number <= r.in.place {
 		return true, nil
 	}
-	now := r.d.Now()
 	env, err := envelope.ParseEnvelope(dl.Envelope)
 	if err != nil {
 		return r.drop(dl, envelope.Label{}, "malformed", "")
 	}
 	label := env.Label
+	now := r.d.Now()
 	accepted := now
 	if h := r.in.hold; h.matches(dl) {
 		accepted = h.Since
 	}
 	m, reason := r.open(env, accepted)
-	if reason != "" {
-		return r.drop(dl, label, reason, "")
-	}
-	if rule, bad := unfitText(m); bad {
-		return r.drop(dl, label, "malformed", "rule="+rule.name)
+	detail := ""
+	if reason == "" {
+		if rule, bad := unfitText(m); bad {
+			reason, detail = "malformed", "rule="+rule.name
+		}
 	}
 	key := filingKey(label.From, label.ID)
+	// A mail refused here waits for no other try, unless it has files saved.
+	if _, saved := r.folders.of(key, sha256.Sum256(dl.Envelope)); reason != "" && !saved {
+		return r.drop(dl, label, reason, detail)
+	}
+	release, err := r.folders.take(ctx, key)
+	if err != nil {
+		return false, nil // stopped: the mail stays at the relay
+	}
+	defer release()
+	if reason != "" {
+		r.discardFiles(dl, label)
+		return r.drop(dl, label, reason, detail)
+	}
+	now = r.d.Now()
 	if r.in.hasSeen(key, now) {
 		r.log.printf("skip number=%d id=%q from=%s reason=seen", dl.Number, label.ID, label.From)
 		// Filed by this run, which then failed to save the seen list: the tell
 		// is saved and not begun.
 		r.tells.start(ctx, key)
+		r.discardFiles(dl, label)
 		return r.advance(dl.Number)
 	}
-	m, fresh, err := r.unpack(dl.Number, label, m)
+	u, err := r.unpack(dl, label, m, false)
 	if err != nil {
 		return r.holdUnsaved(ctx, dl, label, now, err)
 	}
 	fileCtx := ctx
-	if h := r.in.hold; h.matches(dl) {
+	if h := r.in.hold; h.limitsFiling(dl) {
 		left := h.Since.Add(holdLimit).Sub(r.d.Now())
 		if left <= 0 {
 			return r.setAside(dl, label)
@@ -492,7 +510,7 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		fileCtx, cancel = context.WithTimeout(ctx, left)
 		defer cancel()
 	}
-	res := r.city.file(fileCtx, key, label.From, m)
+	m, res := r.fileUnpacked(fileCtx, dl, label, u)
 	switch res.kind {
 	case filingFiled:
 		if res.id == "" {
@@ -518,10 +536,10 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		if err := r.in.remember(key, now); err != nil {
 			return false, err
 		}
-		r.removeFresh(dl.Number, label, fresh)
+		r.discardFiles(dl, label)
 		return r.advance(dl.Number)
 	case filingRefused:
-		r.removeFresh(dl.Number, label, fresh)
+		r.discardFiles(dl, label)
 		return r.drop(dl, label, "refused", res.detail)
 	case filingAmbiguous, filingTooLarge:
 		reason := "ambiguous-recipient"
@@ -532,7 +550,7 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 			return false, err
 		}
 	}
-	if h := r.in.hold; h.matches(dl) && ctx.Err() == nil && !r.d.Now().Before(h.Since.Add(holdLimit)) {
+	if h := r.in.hold; h.limitsFiling(dl) && ctx.Err() == nil && !r.d.Now().Before(h.Since.Add(holdLimit)) {
 		return r.setAside(dl, label)
 	}
 	r.log.printf("file-failed number=%d id=%q from=%s %s", dl.Number, label.ID, label.From, res.detail)
@@ -587,6 +605,49 @@ func (r *receiver) oweTell(key string, number int64, label envelope.Label, m env
 		recipient = m.To
 	}
 	return r.tells.owe(key, owedTell{Number: number, ID: label.ID, Peer: label.From, Mail: res.id, Recipient: recipient})
+}
+
+// fileUnpacked files an unpacked mail and returns it in the form the city
+// holds. When the city holds another body under the mail's key, the agent asks
+// for each form an earlier try may have filed, under the same key: the city
+// answers for the mail it holds and files nothing, unless the filing it holds
+// the key for was still open and then failed. A mismatch stands only when none
+// of the forms is that mail. Any other answer is the mail's own, as the first
+// request's would be: the city looks up the recipient before the key.
+func (r *receiver) fileUnpacked(ctx context.Context, dl relay.Delivery, label envelope.Label, u unpacked) (envelope.Mail, filingResult) {
+	key := filingKey(label.From, label.ID)
+	file := func(form mailForm) (envelope.Mail, filingResult) {
+		m := u.mail
+		m.Body = form.body
+		res := r.city.file(ctx, key, label.From, m)
+		if form.names {
+			r.folders.named(key, res)
+		} else if res.kind == filingFiled {
+			r.discardFiles(dl, label)
+		}
+		return m, res
+	}
+	m, res := file(u.form)
+	if res.kind == filingMismatch {
+		for _, form := range u.earlier {
+			found, again := file(form)
+			switch again.kind {
+			case filingFiled:
+				return found, again
+			case filingMismatch, filingTooLarge:
+				// The city holds no mail in this form.
+			default:
+				return m, again
+			}
+		}
+	}
+	if u.refusal != nil {
+		switch res.kind {
+		case filingFiled, filingMismatch, filingRefused:
+			r.reportRefusal(dl, label, u.refusal)
+		}
+	}
+	return m, res
 }
 
 // nameFiling asks the city once more, under the same filing key, for the id

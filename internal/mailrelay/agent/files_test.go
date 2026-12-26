@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1479,7 +1480,7 @@ func wantFilesAndOneWake(t *testing.T, alpha *cityFixture, recipient string, got
 // deliverWithNotify sends one mail with files and notify set from hub to
 // alpha's reader, whose wake list names hub, through a real relay and into a
 // store that takes no body over maxStoreBody. It returns the mail alpha filed
-// once alpha has passed it, so any turn it asks for is asked by then.
+// once alpha has asked its turn, which it does beside passing the mail.
 func deliverWithNotify(t *testing.T, body string, files []attachment) (*cityFixture, mail.Message) {
 	t.Helper()
 	hub, alpha, rel := sendPair(t)
@@ -1494,6 +1495,7 @@ func deliverWithNotify(t *testing.T, body string, files []attachment) (*cityFixt
 	rel.recorder.await(t, "alpha to pass the mail", func() bool {
 		return slices.ContainsFunc(rel.recorder.reads(), func(after int64) bool { return after > 0 })
 	})
+	alpha.log.await(t, "told ")
 	run.stop(t)
 	inbox := city.inbox("reader")
 	if len(inbox) != 1 {
@@ -1718,10 +1720,10 @@ func refuseCreates(t *testing.T, errno syscall.Errno, refused func(name string) 
 	}
 }
 
-// The two errors a volume refuses a name with, on any volume: the mail is
+// The errors a volume refuses a name with, on any volume: the mail is
 // delivered as on a macOS disk.
 func TestARefusedNameIsSavedUnderAPlainOne(t *testing.T) {
-	for _, errno := range []syscall.Errno{syscall.EILSEQ, syscall.EINVAL} {
+	for _, errno := range []syscall.Errno{syscall.EILSEQ, syscall.EINVAL, syscall.ENAMETOOLONG} {
 		t.Run(errno.Error(), func(t *testing.T) {
 			refuseCreates(t, errno, func(name string) bool { return slices.Contains(refusedNames, name) })
 			alpha, city, files, took := deliverRefusedNames(t)
@@ -1739,7 +1741,7 @@ func TestADiskFaultIsNoRefusedName(t *testing.T) {
 	for _, tc := range []struct {
 		errno   syscall.Errno
 		refused func(string) bool
-	}{{syscall.ENOSPC, sentOnly}, {syscall.EIO, sentOnly}, {syscall.EROFS, sentOnly}, {syscall.EILSEQ, every}, {syscall.EINVAL, every}} {
+	}{{syscall.ENOSPC, sentOnly}, {syscall.EIO, sentOnly}, {syscall.EROFS, sentOnly}, {syscall.EILSEQ, every}, {syscall.EINVAL, every}, {syscall.ENAMETOOLONG, every}} {
 		t.Run(tc.errno.Error(), func(t *testing.T) {
 			refuseCreates(t, tc.errno, tc.refused)
 			alpha, city, _, _ := deliverRefusedNames(t)
@@ -1789,5 +1791,164 @@ func TestSentNamesNeverTakeABodyPastTheStoresLimit(t *testing.T) {
 	}
 	if body := deliveredBody(strings.Repeat("x", room+1), paths, files); len(body) != maxStoreBody+1-len(sent) || strings.Contains(body, "sent as") {
 		t.Fatalf("a body with no room for the sent name is %d bytes and ends %q", len(body), body[len(body)-40:])
+	}
+}
+
+// No size a file system can report wraps a sum before the bound is checked:
+// such files are refused by their size, before any of them is read.
+func TestFileSizesNeverWrapTheBoundCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sizes []int64
+		total int64
+	}{
+		{"past a 32-bit int's base64", []int64{1_800_000_000}, 1_800_000_000},
+		{"past a 32-bit int", []int64{1 << 32}, 1 << 32},
+		{"past a 64-bit int's base64", []int64{7 << 60}, 7 << 60},
+		{"the largest", []int64{math.MaxInt64}, math.MaxInt64},
+		{"sixteen that sum past a 64-bit int", slices.Repeat([]int64{1 << 59}, maxFiles), math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names := make([]string, len(tc.sizes))
+			for i := range names {
+				names[i] = fmt.Sprintf("f%d", i)
+			}
+			files, err := fitFiles(bodySentinel, "ID", names, tc.sizes)
+			if files != nil || !errors.Is(err, errUnfitMail) || !strings.Contains(err.Error(), fmt.Sprintf("its files come to %d bytes and", tc.total)) {
+				t.Fatalf("files of %d bytes: %d files fit, %v", tc.sizes, len(files), err)
+			}
+		})
+	}
+}
+
+// A body that leaves no room even for empty files is told so, not that it has
+// room for 0 bytes; a body with room for an empty file and no more has that.
+func TestABodyWithNoRoomForFilesIsToldSo(t *testing.T) {
+	hub, _ := pair(t)
+	empty := []string{sizedFile(t, filepath.Join(t.TempDir(), "empty.txt"), 0)}
+	most := maxStoreBody - (len(carryFiles("", strings.Repeat("I", 26), []attachment{{name: "empty.txt"}})) + fileRewriteRoom)
+	if _, err := withFiles(textOf(most), strings.Repeat("I", 26), empty); err != nil {
+		t.Fatalf("the longest body an empty file goes with: %v", err)
+	}
+	err := refusedSend(t, hub, textOf(most+1), empty)
+	if !strings.Contains(err.Error(), "its files come to 0 bytes and, with this body and 1 file, a relay mail has no room for files") {
+		t.Errorf("one byte longer: %v", err)
+	}
+	one := []string{sizedFile(t, filepath.Join(t.TempDir(), "empty.txt"), 1)}
+	if room := roomNamed(t, refusedSend(t, hub, textOf(most), one), 1); room != 0 {
+		t.Errorf("one byte with the longest body: room for %d bytes, want 0", room)
+	}
+
+	// The same for many files: empty ones go with the longest body.
+	dir := t.TempDir()
+	var eight []attachment
+	var paths []string
+	for i := range 8 {
+		name := fmt.Sprintf("f%d", i)
+		eight = append(eight, attachment{name: name})
+		paths = append(paths, sizedFile(t, filepath.Join(dir, name), 0))
+	}
+	most = maxStoreBody - (len(carryFiles("", strings.Repeat("I", 26), eight)) + len(eight)*fileRewriteRoom)
+	if _, err := withFiles(textOf(most), strings.Repeat("I", 26), paths); err != nil {
+		t.Fatalf("the longest body eight empty files go with: %v", err)
+	}
+	sizedFile(t, paths[0], 1)
+	if room := roomNamed(t, refusedSend(t, hub, textOf(most), paths), 1); room != 0 {
+		t.Errorf("one byte in eight files with the longest body: room for %d bytes, want 0", room)
+	}
+}
+
+// The receiver holds a files block to the bound the sending agent keeps: a
+// signed mail over it is filed with its text and no file. A mail at the bound
+// keeps its files, and a long mail without a block is filed as it came.
+func TestABlockOverTheBoundIsRefusedOnReceipt(t *testing.T) {
+	hub, alpha := pair(t)
+	body := func(id string, over int) string {
+		text := strings.TrimSuffix(bodySentinel, "\n")
+		room := maxStoreBody - len(carryFiles(text, id, []attachment{attach("big.bin", nil)}))
+		data := bytes.Repeat([]byte{7}, room*3/4*76/77-8)
+		sent := carryFiles(text, id, []attachment{attach("big.bin", data)})
+		return carryFiles(text+strings.Repeat("x", maxStoreBody-len(sent)+over), id, []attachment{attach("big.bin", data)})
+	}
+	at, past := body("M1", 0), body("M2", 1)
+	if len(at) != maxStoreBody || len(past) != maxStoreBody+1 {
+		t.Fatalf("bodies of %d and %d bytes, want %d and one more", len(at), len(past), maxStoreBody)
+	}
+	large := carryFiles(bodySentinel, "M3", []attachment{attach("large.bin", bytes.Repeat([]byte{7}, 140_000))})
+	plain := textOf(maxStoreBody + 1000)
+	got := receive(t, hub, alpha, filesMail("M1", at), filesMail("M2", past), filesMail("M3", large), filesMail("M4", plain))
+	for i, m := range got {
+		refused := strings.Contains(m.Body, "refused this mail's files: with them the mail is over the 131071 bytes a mail with files may have; no file was saved.")
+		if want := i == 1 || i == 2; refused != want || (len(savedFiles(t, m.Body)) == 1) != (i == 0) {
+			t.Errorf("mail %d: refused %v, want %v; filed as %.120q", i+1, refused, want, m.Body)
+		}
+	}
+	if got[3].Body != plain {
+		t.Errorf("the plain mail was filed as %d bytes, want the %d it came with", len(got[3].Body), len(plain))
+	}
+	if left := filesUnder(t, filepath.Join(alpha.settings.StateDir, filesDir)); !slices.Equal(left, []string{"hub/M1/1/big.bin"}) {
+		t.Errorf("files on disk: %q", left)
+	}
+}
+
+// Files that can be saved again after the hold's five minutes are up are
+// saved and the mail is filed at once, not an hour later. A city that is down
+// just then does not set the mail aside either; a city that refuses it does.
+func TestAMailIsFiledOnceItsFilesAreSaved(t *testing.T) {
+	down := problemWith(http.StatusServiceUnavailable, "store-unavailable", "")
+	ambiguous := problemWith(http.StatusBadRequest, "invalid-request", "ambiguous session identifier")
+	for _, tc := range []struct {
+		name   string
+		answer func(*http.Request) (*http.Response, error) // the city's to the first ten filings
+		aside  string
+	}{
+		{"the city takes it", nil, ""},
+		{"the city is down", down, ""},
+		{"the city refuses it", ambiguous, "reason=ambiguous-recipient"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, alpha := pair(t)
+			rel, clock := newScriptedRelay(), newTestClock()
+			city := newCityAPI(t, "alpha", "reader")
+			carried := attach("a.txt", []byte("file A"))
+			rel.add(1, seal(t, hub, alpha, "M1", clock.Now(), filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{carried}))))
+			// The first save fails, and the wait after it outlasts the hold.
+			var saves atomic.Int32
+			create := openFile
+			t.Cleanup(func() { openFile = create })
+			openFile = func(path string, flag int, perm fs.FileMode) (*os.File, error) {
+				if saves.Add(1) == 1 {
+					return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.ENOSPC}
+				}
+				return create(path, flag, perm)
+			}
+			var filings atomic.Int32
+			api := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if tc.answer != nil && filings.Add(1) <= 10 {
+					return tc.answer(r)
+				}
+				return city.transport().RoundTrip(r)
+			})
+			deps := clock.use(alpha.deps(rel.transport(), api))
+			deps.Sleep = func(ctx context.Context, d time.Duration) error {
+				if saves.Load() == 1 {
+					d = max(d, holdLimit)
+				}
+				return clock.Sleep(ctx, d)
+			}
+			run := start(t, alpha.settings, deps)
+			rel.recorder.await(t, "the place to pass the mail", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+			run.stop(t)
+			aside := alpha.log.lines("set-aside ")
+			if tc.aside != "" {
+				if len(aside) != 1 || !strings.Contains(aside[0], tc.aside) || filings.Load() != 1 {
+					t.Fatalf("set aside %q after %d filings, want %s after one", aside, filings.Load(), tc.aside)
+				}
+				return
+			}
+			if inbox := city.inbox("reader"); len(aside) != 0 || len(inbox) != 1 || len(savedFiles(t, inbox[0].Body)) != 1 {
+				t.Fatalf("filed %d mails, want the one with its file; set aside: %q", len(inbox), aside)
+			}
+		})
 	}
 }

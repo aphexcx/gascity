@@ -9,6 +9,9 @@ import (
 	"syscall"
 )
 
+// noFollow makes an open fail when the path's last element is a link.
+const noFollow = syscall.O_NOFOLLOW
+
 // errLocked reports that another process holds the folder.
 var errLocked = errors.New("held by another process")
 

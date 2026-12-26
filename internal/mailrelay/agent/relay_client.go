@@ -215,6 +215,10 @@ func transportOutcome(parent, req context.Context, err error) askOutcome {
 	return askOutcome{kind: outcomeCut, reason: "transport"}
 }
 
+// reasonUnreachable is the reason of a request for which no connection was
+// made.
+const reasonUnreachable = "unreachable"
+
 // transportReason names a failed request in a log line without its text.
 func transportReason(ctx context.Context, err error) string {
 	var op *net.OpError
@@ -224,7 +228,7 @@ func transportReason(ctx context.Context, err error) string {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.As(err, &op) && op.Op == "dial":
-		return "unreachable"
+		return reasonUnreachable
 	}
 	return "transport"
 }
