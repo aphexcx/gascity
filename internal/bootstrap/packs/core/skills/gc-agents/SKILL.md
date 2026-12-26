@@ -18,7 +18,7 @@ gc agent add --name <name> --prompt-template <file>
 
 ## Sessions from templates
 
-Every configured template can now spawn sessions directly.
+Every configured template can spawn sessions directly.
 
 For cities migrating off the old multi-instance model, see
 `engdocs/archive/migrations/remove-agent-multi-migration.md`.
@@ -39,7 +39,7 @@ When multiple sessions exist for the same template, use the session ID.
 
 ## Pools
 
-Pools still control controller-managed worker capacity. Pool `max`
+Pools control controller-managed worker capacity. Pool `max`
 limits pool-managed workers, not manually created interactive sessions.
 
 ## Lifecycle
