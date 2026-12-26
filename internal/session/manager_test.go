@@ -1742,6 +1742,7 @@ func TestClose_NamedSessionByIdentityRetiresIdentifiers(t *testing.T) {
 }
 
 func TestCreateInjectsUnifiedSessionRuntimeEnv(t *testing.T) {
+	isolateSSHCommand(t)
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
 	mgr := NewManagerWithOptions(store, sp)
@@ -1783,6 +1784,60 @@ func TestCreateInjectsUnifiedSessionRuntimeEnv(t *testing.T) {
 	if !strings.Contains(env["GIT_SSH_COMMAND"], "ServerAliveInterval") {
 		t.Fatalf("GIT_SSH_COMMAND = %q, want SSH keepalive", env["GIT_SSH_COMMAND"])
 	}
+}
+
+// git lets GIT_SSH_COMMAND win over a repository's own core.sshCommand, so a
+// session working in a repository with a deploy-key wrapper must start without
+// the variable.
+func TestCreateLeavesRepositorySSHWrapperInForce(t *testing.T) {
+	isolateSSHCommand(t)
+	sp := runtime.NewFake()
+	mgr := NewManagerWithOptions(beads.NewMemStore(), sp)
+
+	if _, err := mgr.CreateSession(context.Background(), CreateOptions{
+		ExplicitName: "test-city--worker", Template: "worker", Title: "Worker", Command: "claude", Provider: "claude",
+		WorkDir:   writeRepoWithSSHCommand(t, t.TempDir(), "/opt/deploy-key-wrapper"),
+		ExtraMeta: map[string]string{"session_origin": "ephemeral"},
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	cfg := sp.LastStartConfig("test-city--worker")
+	if cfg == nil {
+		t.Fatalf("Start call not recorded: %#v", sp.Calls)
+	}
+	if got, ok := cfg.Env["GIT_SSH_COMMAND"]; ok {
+		t.Fatalf("GIT_SSH_COMMAND = %q, want absent so core.sshCommand stays in force", got)
+	}
+}
+
+// isolateSSHCommand hides the ssh command of the machine that runs the test:
+// the one in its environment and the one in its own git configuration.
+func isolateSSHCommand(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_SSH_COMMAND", "")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+}
+
+// writeRepoWithSSHCommand makes dir an empty git repository whose
+// core.sshCommand is command, and returns dir.
+func writeRepoWithSSHCommand(t *testing.T, dir, command string) string {
+	t.Helper()
+	gitDir := filepath.Join(dir, ".git")
+	for _, sub := range []string{"objects", "refs"} {
+		if err := os.MkdirAll(filepath.Join(gitDir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range map[string]string{
+		"HEAD":   "ref: refs/heads/main\n",
+		"config": "[core]\n\trepositoryformatversion = 0\n\tsshCommand = " + command + "\n",
+	} {
+		if err := os.WriteFile(filepath.Join(gitDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }
 
 func TestCreateMergesSSHKeepaliveIntoExistingGitSSHCommand(t *testing.T) {

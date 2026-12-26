@@ -3,6 +3,7 @@ package doctor
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +14,10 @@ import (
 	"github.com/gastownhall/gascity/internal/git"
 )
 
-var _ Check = (*RigSSHKeepaliveCheck)(nil)
+var (
+	_ Check = (*RigSSHKeepaliveCheck)(nil)
+	_ Check = (*SessionSSHCommandCheck)(nil)
+)
 
 // longPrePushPattern matches a pre-push hook that runs a test suite (or
 // similar heavy work). Those hooks idle the GitHub SSH transport long enough
@@ -169,4 +173,61 @@ func isLongPrePushHook(path string) bool {
 		return true
 	}
 	return len(content) > longPrePushBytes
+}
+
+// SessionSSHCommandCheck names the repositories whose core.sshCommand is a
+// custom wrapper. gc leaves such a wrapper in force for the sessions that work
+// there and adds no SSH keepalive to it. That is a setup, not a fault, so the
+// check stays OK; RigSSHKeepaliveCheck warns where a long pre-push hook makes
+// the missing keepalive a risk.
+type SessionSSHCommandCheck struct {
+	cityPath string
+	rigs     []config.Rig
+}
+
+// NewSessionSSHCommandCheck creates the check for the city folder and its rigs.
+func NewSessionSSHCommandCheck(cityPath string, rigs []config.Rig) *SessionSSHCommandCheck {
+	return &SessionSSHCommandCheck{cityPath: cityPath, rigs: rigs}
+}
+
+// Name returns the check identifier.
+func (c *SessionSSHCommandCheck) Name() string { return "session-ssh-command" }
+
+// WarmupEligible returns false: a wrapper is no reason to warn at gc start.
+func (c *SessionSSHCommandCheck) WarmupEligible() bool { return false }
+
+// CanFix returns false: the wrapper belongs to the repository.
+func (c *SessionSSHCommandCheck) CanFix() bool { return false }
+
+// Fix is a no-op.
+func (c *SessionSSHCommandCheck) Fix(_ *CheckContext) error { return nil }
+
+// Run lists the wrappers gc leaves in force and the folders it could not read.
+func (c *SessionSSHCommandCheck) Run(_ *CheckContext) *CheckResult {
+	var wrappers, unread []string
+	inspect := func(scope, path string) {
+		command, err := git.RepoSSHCommand(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist): // the path checks report a missing folder
+		case err != nil:
+			unread = append(unread, fmt.Sprintf("%s: %v", scope, err))
+		case !git.HasSSHKeepalive(git.EnsureSSHKeepaliveCommand(command)):
+			wrappers = append(wrappers, fmt.Sprintf("%s (%q)", scope, command))
+		}
+	}
+	inspect("city", c.cityPath)
+	for _, rig := range c.rigs {
+		inspect(fmt.Sprintf("rig %q", rig.Name), rig.Path)
+	}
+
+	r := &CheckResult{Name: c.Name(), Severity: SeverityAdvisory, Status: StatusOK}
+	r.Message = "no custom core.sshCommand in the city or its rigs"
+	if len(wrappers) > 0 {
+		r.Message = "sessions use a custom core.sshCommand as it is, without an SSH keepalive from gc: " + strings.Join(wrappers, ", ")
+	}
+	if len(unread) > 0 {
+		r.Status = StatusWarning
+		r.Message = "could not read core.sshCommand: " + strings.Join(append(unread, r.Message), "; ")
+	}
+	return r
 }

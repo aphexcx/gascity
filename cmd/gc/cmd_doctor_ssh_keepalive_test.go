@@ -8,7 +8,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 )
 
-func TestBuildDoctorChecksRegistersRigSSHKeepalive(t *testing.T) {
+func TestBuildDoctorChecksRegistersSSHChecks(t *testing.T) {
 	cityDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n"), 0o644); err != nil {
 		t.Fatalf("write city.toml: %v", err)
@@ -25,7 +25,9 @@ func TestBuildDoctorChecksRegistersRigSSHKeepalive(t *testing.T) {
 		SkipManagedDoltCheck: true,
 		SkipRigDoltChecks:    true,
 	}))
-	if doctorCheckIndex(names, "rig:gascity:ssh-keepalive") < 0 {
-		t.Fatalf("rig:gascity:ssh-keepalive missing; names=%v", names)
+	for _, want := range []string{"rig:gascity:ssh-keepalive", "session-ssh-command"} {
+		if doctorCheckIndex(names, want) < 0 {
+			t.Errorf("%s missing; names=%v", want, names)
+		}
 	}
 }

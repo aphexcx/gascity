@@ -1420,7 +1420,7 @@ func buildPreparedStartWithWorkDirResolver(
 	if triggerEnv := sessionTriggerBeadEnv(candidate.info); len(triggerEnv) > 0 {
 		agentCfg.Env = mergeEnv(agentCfg.Env, triggerEnv)
 	}
-	agentCfg.Env = git.ApplySSHKeepaliveEnv(agentCfg.Env)
+	agentCfg.Env = git.ApplySSHKeepaliveEnv(agentCfg.Env, agentCfg.WorkDir)
 	agentCfg = runtime.SyncWorkDirEnv(agentCfg)
 	return &preparedStart{
 		fingerprintConfig:  fingerprintConfig,

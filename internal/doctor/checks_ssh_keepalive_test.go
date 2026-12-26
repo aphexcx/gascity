@@ -106,6 +106,70 @@ func TestRigSSHKeepaliveCheck_WarmupEligible(t *testing.T) {
 	}
 }
 
+func TestSessionSSHCommandCheckNamesWrappersWithoutKeepalive(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	repo := func(sshCommand string) string {
+		dir := t.TempDir()
+		runGitForRigRootBranchTest(t, dir, "init")
+		if sshCommand != "" {
+			runGitForRigRootBranchTest(t, dir, "config", "core.sshCommand", sshCommand)
+		}
+		return dir
+	}
+	broken := repo("")
+	if err := os.WriteFile(filepath.Join(broken, ".git", "config"), []byte("[core\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	quietRigs := []config.Rig{
+		{Name: "plain", Path: repo("ssh -i /k")},
+		{Name: "unset", Path: repo("")},
+		{Name: "own-keepalive", Path: repo("/opt/wrapper -o ServerAliveInterval=20")},
+		{Name: "missing", Path: filepath.Join(t.TempDir(), "missing")},
+	}
+
+	for name, tc := range map[string]struct {
+		cityPath string
+		rigs     []config.Rig
+		status   CheckStatus
+		want     []string
+	}{
+		"nothing to say": {
+			cityPath: repo(""), rigs: quietRigs, status: StatusOK,
+			want: []string{"no custom core.sshCommand"},
+		},
+		"wrappers of the city and a rig": {
+			cityPath: repo("/opt/city-wrapper"),
+			rigs:     append([]config.Rig{{Name: "app", Path: repo("/opt/app-wrapper")}}, quietRigs...),
+			status:   StatusOK,
+			want:     []string{"without an SSH keepalive", `city ("/opt/city-wrapper")`, `rig "app" ("/opt/app-wrapper")`},
+		},
+		"unreadable repository beside a wrapper": {
+			cityPath: repo("/opt/city-wrapper"),
+			rigs:     []config.Rig{{Name: "broken", Path: broken}},
+			status:   StatusWarning,
+			want:     []string{`could not read core.sshCommand: rig "broken"`, `city ("/opt/city-wrapper")`},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := NewSessionSSHCommandCheck(tc.cityPath, tc.rigs).Run(&CheckContext{})
+			if r.Status != tc.status || r.Severity != SeverityAdvisory {
+				t.Errorf("status = %d, severity = %d (%s), want status %d, advisory", r.Status, r.Severity, r.Message, tc.status)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(r.Message, want) {
+					t.Errorf("message = %q, want %q in it", r.Message, want)
+				}
+			}
+			for _, rig := range quietRigs {
+				if strings.Contains(r.Message, rig.Name) {
+					t.Errorf("message = %q names rig %q, which has no wrapper without a keepalive", r.Message, rig.Name)
+				}
+			}
+		})
+	}
+}
+
 func writePrePush(t *testing.T, repoPath, content string) {
 	t.Helper()
 	dir := filepath.Join(repoPath, ".githooks")
