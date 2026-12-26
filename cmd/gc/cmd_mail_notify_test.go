@@ -415,13 +415,7 @@ func TestRelayMailToAnUnlistedRecipientIsAnExplicitRequest(t *testing.T) {
 // may be started by listed mail. notify runs gc mail notify with the args.
 func newMailNotifyCLICity(t *testing.T) (string, beads.Store, mail.Provider, func(args ...string) (int, string, string)) {
 	t.Helper()
-	dir := t.TempDir()
-	clearGCEnv(t)
-	t.Setenv("GC_CITY", dir)
-	t.Setenv("GC_SESSION", "fake")
-	t.Setenv("GC_BEADS", "file")
-	t.Setenv("GC_MAIL", "beads")
-	cfg := `[workspace]
+	return mailNotifyCLIWithConfig(t, `[workspace]
 name = "alpha"
 [[agent]]
 name = "reader"
@@ -435,11 +429,28 @@ provider = "codex"
 start_command = "echo"
 mail_wake_from = ["human", "city:hub"]
 mail_wake_start = true
+[[agent]]
+name = "quiet"
+provider = "codex"
+start_command = "echo"
+mail_wake_start = true
+[[named_session]]
+template = "quiet"
 [[named_session]]
 template = "reader"
 [[named_session]]
 template = "listener"
-`
+`)
+}
+
+func mailNotifyCLIWithConfig(t *testing.T, cfg string) (string, beads.Store, mail.Provider, func(args ...string) (int, string, string)) {
+	t.Helper()
+	dir := t.TempDir()
+	clearGCEnv(t)
+	t.Setenv("GC_CITY", dir)
+	t.Setenv("GC_SESSION", "fake")
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_MAIL", "beads")
 	if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -516,6 +527,49 @@ func TestMailNotifyCommand(t *testing.T) {
 // agent's typed record of the wake: declined, with the policy's reason, for a
 // list that does not name the peer; asked for one that does; a JSON error and
 // exit 1 for a failure.
+func TestMailNotifyRequiresListedPeer(t *testing.T) {
+	_, _, mp, notify := newMailNotifyCLICity(t)
+	for _, tc := range []struct{ to, outcome, reason string }{
+		{"quiet", "declined", mailWakeNotListed},
+		{"reader", "declined", mailWakeNotListed},
+		{"listener", "asked", ""},
+	} {
+		m, err := mp.Send("hub/human", tc.to, "update", "body")
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, out, stderr := notify("--json", "--require-listed", "--peer=hub", "--", m.ID)
+		var result mailNotifyResult
+		if err := json.Unmarshal([]byte(out), &result); err != nil || code != 0 || result.ID != m.ID ||
+			result.Outcome != tc.outcome || result.Reason != tc.reason {
+			t.Fatalf("%s: code=%d stdout=%q stderr=%q err=%v", tc.to, code, out, stderr, err)
+		}
+	}
+}
+
+func TestMailNotifyRequiresListedPeerWithoutAnyLists(t *testing.T) {
+	_, _, mp, notify := mailNotifyCLIWithConfig(t, `[workspace]
+name = "alpha"
+[[agent]]
+name = "quiet"
+provider = "codex"
+start_command = "echo"
+mail_wake_start = true
+[[named_session]]
+template = "quiet"
+`)
+	m, err := mp.Send("hub/writer", "quiet", "update", "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := notify("--json", "--require-listed", "--peer=hub", "--", m.ID)
+	var result mailNotifyResult
+	if err := json.Unmarshal([]byte(out), &result); err != nil || code != 0 || result.ID != m.ID ||
+		result.Outcome != "declined" || result.Reason != mailWakeNotListed {
+		t.Fatalf("code=%d stdout=%q stderr=%q err=%v", code, out, stderr, err)
+	}
+}
+
 func TestMailNotifyCommandAnswersInJSON(t *testing.T) {
 	_, _, mp, notify := newMailNotifyCLICity(t)
 	answer := func(id string) (int, map[string]any) {

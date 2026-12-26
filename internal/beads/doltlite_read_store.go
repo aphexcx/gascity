@@ -230,6 +230,20 @@ func (s *DoltliteReadStore) Get(id string) (Bead, error) {
 	return beads[0], nil
 }
 
+// listExact reads the rows from the store's own file, as Get does. Without it
+// the embedded BdStore's would answer, which starts a bd program.
+func (s *DoltliteReadStore) listExact(ids []string) (map[string]Bead, error) {
+	rows, err := s.queryIssues(ListQuery{IDs: ids, IncludeClosed: true, TierMode: TierBoth}, "", nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[string]Bead, len(rows))
+	for _, b := range rows {
+		found[b.ID] = b
+	}
+	return found, nil
+}
+
 func (s *DoltliteReadStore) GetSessionBead(id string) (Bead, error) {
 	sessions, err := s.ListSessionBeads()
 	if err == nil {

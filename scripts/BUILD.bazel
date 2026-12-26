@@ -4,6 +4,7 @@ go_test(
     name = "scripts_test",
     srcs = [
         "add_testenv_import_test.go",
+        "bazel_pilot_pins_test.go",
         "bd_version_pin_test.go",
         "build_provenance_test.go",
         "check_core_boundary_test.go",
@@ -32,7 +33,9 @@ go_test(
         "otel_advisory_floor_test.go",
         "pr_static_scope_contract_test.go",
         "precommit_contract_test.go",
+        "precommit_modes_test.go",
         "push_ownership_guard_test.go",
+        "push_past_hook_test.go",
         "rebase_resolve_lib_test.go",
         "release_binary_metadata_test.go",
         "residency_boundary_test.go",

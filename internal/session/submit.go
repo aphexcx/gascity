@@ -733,7 +733,7 @@ var (
 
 func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 	pidPath := sessionSubmitPollerPIDPath(cityPath, sessionName, agentName)
-	return withSessionSubmitPollerPIDLock(pidPath, func() error {
+	return nudgepoller.WithPIDLock(pidPath, func() error {
 		if running, _ := existingSessionSubmitPollerPID(pidPath, cityPath, sessionName, agentName); running {
 			return nil
 		}
@@ -817,21 +817,4 @@ func writeSessionSubmitPollerPID(pidPath string, pid int) error {
 		return fmt.Errorf("write nudge poller pid: %w", err)
 	}
 	return nil
-}
-
-func withSessionSubmitPollerPIDLock(pidPath string, fn func() error) error {
-	lockPath := pidPath + ".lock"
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
-		return fmt.Errorf("creating nudge poller dir: %w", err)
-	}
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("opening nudge poller lock: %w", err)
-	}
-	defer lockFile.Close() //nolint:errcheck
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking nudge poller: %w", err)
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
-	return fn()
 }

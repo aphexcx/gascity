@@ -102,7 +102,7 @@ func TestHostedCredentialProbeDeclinesTheRevisionSnapshot(t *testing.T) {
 	// Second half: every load call must be handed one of those values. Without
 	// this, the first half passes while the call site is switched to an inline
 	// config.LoadOptions{} or to a non-declining value declared elsewhere.
-	loadCalls := []string{"config.LoadWithIncludesOptions("}
+	loadCalls := []string{"config.LoadWithIncludesOptions(", "readCityConfig("}
 	callsFound := 0
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)

@@ -95,9 +95,9 @@ func (in claudeInput) equal(other claudeInput) bool {
 // last ready-prompt row directly under a full-width rule, the wrapped rows
 // below it, and the rule that closes it. Rows of the transcript start with the
 // same glyph but are not framed by rules, and neither is the "❯ 1. Yes" cursor
-// of a permission menu. Text drawn dim (the "Try ..." placeholder, prompt
-// suggestions) must already have been removed (see stripDimText). It reports
-// false when no framed input box is on screen.
+// of a permission menu. Hint text (the "Try ..." placeholder, prompt
+// suggestions) must already have been removed (see captureInputLines). It
+// reports false when no framed input box is on screen.
 func readClaudeInput(lines []string) (claudeInput, bool) {
 	for i := len(lines) - 1; i >= 1; i-- {
 		if !isDialogRule(lines[i-1]) || !matchesPromptPrefix(lines[i], DefaultReadyPromptPrefix) {
@@ -119,77 +119,6 @@ func readClaudeInput(lines []string) (claudeInput, bool) {
 	return claudeInput{}, false
 }
 
-// stripDimText removes the escape sequences from a line captured with
-// capture-pane -e, and with them every character drawn with the dim (faint)
-// attribute. Claude Code draws its input placeholder ("Try \"write a test for
-// <filepath>\"") and prompt suggestions dim; they are not a draft, and Ctrl-U
-// cannot delete them.
-func stripDimText(line string) string {
-	var b strings.Builder
-	dim := false
-	for i := 0; i < len(line); {
-		if line[i] != 0x1b {
-			if !dim {
-				b.WriteByte(line[i])
-			}
-			i++
-			continue
-		}
-		if i+1 >= len(line) {
-			break
-		}
-		switch line[i+1] {
-		case '[': // CSI: parameters, then a final byte in 0x40-0x7e.
-			j := i + 2
-			for j < len(line) && (line[j] < 0x40 || line[j] > 0x7e) {
-				j++
-			}
-			if j < len(line) && line[j] == 'm' {
-				dim = applySGRDim(dim, line[i+2:j])
-			}
-			i = j + 1
-		case ']': // OSC (e.g. a hyperlink): ends with BEL or ESC \.
-			j := i + 2
-			for j < len(line) && line[j] != 0x07 && !strings.HasPrefix(line[j:], "\x1b\\") {
-				j++
-			}
-			if j < len(line) && line[j] == 0x1b {
-				j++
-			}
-			i = j + 1
-		default:
-			i += 2
-		}
-	}
-	return b.String()
-}
-
-// applySGRDim returns whether text is dim after the SGR parameters params.
-func applySGRDim(dim bool, params string) bool {
-	if params == "" {
-		return false
-	}
-	parts := strings.Split(params, ";")
-	for k := 0; k < len(parts); k++ {
-		switch parts[k] {
-		case "", "0", "22":
-			dim = false
-		case "2":
-			dim = true
-		case "38", "48", "58": // extended color: 5;n or 2;r;g;b
-			if k+1 < len(parts) {
-				switch parts[k+1] {
-				case "5":
-					k += 2
-				case "2":
-					k += 4
-				}
-			}
-		}
-	}
-	return dim
-}
-
 // readInput captures target and reads its input box.
 func (t *Tmux) readInput(target string) (claudeInput, bool, error) {
 	lines, err := t.captureInputLines(target)
@@ -202,10 +131,11 @@ func (t *Tmux) readInput(target string) (claudeInput, bool, error) {
 
 // captureInputLines captures the last promptObservationLines rows of target
 // for callers that read the input box. It differs from CapturePaneLines in
-// three ways: -e keeps the escape sequences, so dim text can be told apart; -J
-// joins a row tmux wrapped with the row it continues on, so a long draft reads
-// as one line rather than one per pane row; and stripDimText then removes the
-// escape sequences along with the dim text.
+// three ways: -e keeps the escape sequences, so a hint can be told apart from
+// input; -J joins a row tmux wrapped with the row it continues on, so a long
+// draft reads as one line rather than one per pane row; and
+// composerInput, the reader a nudge's delivery uses too, removes only a
+// placeholder confirmed by the cursor on the physical screen.
 func (t *Tmux) captureInputLines(target string) ([]string, error) {
 	out, err := t.run("capture-pane", "-p", "-e", "-J", "-t", paneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 	if err != nil {
@@ -214,11 +144,8 @@ func (t *Tmux) captureInputLines(target string) ([]string, error) {
 	if out == "" {
 		return nil, nil
 	}
-	lines := strings.Split(out, "\n")
-	for i, line := range lines {
-		lines[i] = stripDimText(line)
-	}
-	return lines, nil
+	lines, _, err := t.composerInput(target, out)
+	return lines, err
 }
 
 // inputClearKeys is one clearing press: Ctrl-U then Ctrl-K, sent in one

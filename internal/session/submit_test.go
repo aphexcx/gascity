@@ -2198,3 +2198,52 @@ func TestEnsureSessionSubmitPollerLeavesRunningPollerRunning(t *testing.T) {
 
 	processgrouptest.RequireRunning(t, pid)
 }
+
+func TestEnsureSessionSubmitPollerUsesSharedAndPerKeyLocks(t *testing.T) {
+	useSessionSubmitPollerStubForTest(t, "exit 0\n")
+	cityPath := t.TempDir()
+	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "agent")
+	pollersDir := filepath.Dir(pidPath)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	dirLockDone := make(chan error, 1)
+	go func() {
+		dirLockDone <- nudgepoller.WithDirLock(pollersDir, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	spawnDone := make(chan error, 1)
+	go func() {
+		spawnDone <- ensureSessionSubmitPoller(cityPath, "agent", "s-test")
+	}()
+
+	select {
+	case err := <-spawnDone:
+		close(release)
+		<-dirLockDone
+		t.Fatalf("ensureSessionSubmitPoller returned while shared dir lock was held (err=%v)", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-dirLockDone; err != nil {
+		t.Fatalf("WithDirLock: %v", err)
+	}
+	if err := <-spawnDone; err != nil {
+		t.Fatalf("ensureSessionSubmitPoller: %v", err)
+	}
+	pid := readSessionSubmitPollerPIDForTest(t, pidPath)
+	processgrouptest.RequireReaped(t, pid, sessionSubmitPollerReapLimit)
+
+	if _, err := os.Stat(nudgepoller.LockPath(pollersDir)); err != nil {
+		t.Fatalf("shared pollers.lock missing: %v", err)
+	}
+	if _, err := os.Stat(pidPath + ".lock"); err != nil {
+		t.Fatalf("per-key .pid.lock missing after ensureSessionSubmitPoller: %v", err)
+	}
+}

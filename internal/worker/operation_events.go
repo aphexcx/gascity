@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/usage"
 )
@@ -86,7 +88,7 @@ type operationEventPayload struct {
 type operationEventTarget interface {
 	operationEventRecordingEnabled() bool
 	populateOperationEventIdentity(*operationEventPayload)
-	recordWorkerOperationEvent(operationEventPayload)
+	recordWorkerOperationEvent(operationEventPayload, error)
 }
 
 type operationEvent struct {
@@ -140,7 +142,7 @@ func (e *operationEvent) finish(err error) {
 		e.payload.Result = operationResultSucceeded
 	}
 	e.target.populateOperationEventIdentity(&e.payload)
-	e.target.recordWorkerOperationEvent(e.payload)
+	e.target.recordWorkerOperationEvent(e.payload, err)
 }
 
 func (h *SessionHandle) populateOperationEventIdentity(payload *operationEventPayload) {
@@ -236,8 +238,8 @@ func (h *SessionHandle) recordModelUsageFact(f usage.Fact) {
 	}
 }
 
-func (h *SessionHandle) recordWorkerOperationEvent(payload operationEventPayload) {
-	recordOperationEvent(h.recorder, payload)
+func (h *SessionHandle) recordWorkerOperationEvent(payload operationEventPayload, err error) {
+	recordOperationEvent(h.recorder, payload, err)
 }
 
 func operationEventsSuppressed(ctx context.Context) bool {
@@ -277,17 +279,29 @@ func boolPointer(v bool) *bool {
 	return &b
 }
 
-func recordOperationEvent(recorder events.Recorder, payload operationEventPayload) {
+// recordOperationEvent records the operation that ended with opErr. A message
+// refused at a dialog the runtime could not answer is also reported as
+// events.SessionDialogUnanswered, first, so the operation stays the last event.
+func recordOperationEvent(recorder events.Recorder, payload operationEventPayload, opErr error) {
 	if recorder == nil {
-		return
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
 		return
 	}
 	subject := payload.SessionID
 	if strings.TrimSpace(subject) == "" {
 		subject = payload.SessionName
+	}
+	if errors.Is(opErr, runtime.ErrDialogUnanswered) {
+		raw, err := json.Marshal(events.SessionDialogUnansweredPayload{
+			SessionID: payload.SessionID, SessionName: payload.SessionName, Template: payload.Template, Reason: opErr.Error(),
+		})
+		if err != nil {
+			return
+		}
+		recorder.Record(events.Event{Type: events.SessionDialogUnanswered, Actor: "worker", Subject: subject, Message: opErr.Error(), Payload: raw})
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
 	}
 	recorder.Record(events.Event{
 		Type:    events.WorkerOperation,

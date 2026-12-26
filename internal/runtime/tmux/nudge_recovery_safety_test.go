@@ -18,8 +18,11 @@ import (
 // recoveryPane models the pane's conditional option writes as well as its input.
 // It keeps rejected ownership checks from accidentally passing a recovery test.
 type recoveryPane struct {
-	options         map[string]string
-	draft           string
+	options map[string]string
+	draft   string
+	// hint, when set, is drawn in the input box while it is empty and the
+	// pane idle, as Claude Code draws its placeholder or prompt suggestion.
+	hint            string
 	busy, loseEnter bool
 	failConfirm     bool
 	submitted       []string
@@ -74,7 +77,11 @@ func (p *recoveryPane) enter() {
 }
 
 func (p *recoveryPane) render() string {
-	pane := "────\n❯ " + strings.ReplaceAll(p.draft, "\n", "\n  ") + "\n────"
+	input := strings.ReplaceAll(p.draft, "\n", "\n  ")
+	if p.draft == "" && !p.busy {
+		input = p.hint
+	}
+	pane := "────\n❯ " + input + "\n────"
 	if p.busy {
 		pane = "esc to interrupt\n" + pane
 	}
@@ -82,6 +89,9 @@ func (p *recoveryPane) render() string {
 }
 
 func (p *recoveryPane) exec(args []string) (string, error) {
+	if p.hint != "" && slices.Contains(args, "#{cursor_x} #{cursor_y}") {
+		return captureAtPrompt(args, p.render()), nil
+	}
 	if i := slices.Index(args, ";"); i >= 0 {
 		before, err := p.exec(args[:i])
 		if err != nil {
@@ -1335,13 +1345,14 @@ func TestNudgeWaitsForPasteRendering(t *testing.T) {
 						if input == "" {
 							input = "\x1b[2mExplain this codebase\x1b[22m"
 						}
-						result = "❯ " + input
+						result = "────\n❯ " + input
 						if pane.draft == "" || !sample.missingFooter {
 							result += "\n────"
 						}
 						if pane.busy {
 							result = "esc to interrupt\n" + result
 						}
+						result = captureAtPrompt(args, result)
 					}
 					return result, err
 				}}
@@ -1448,6 +1459,7 @@ func TestNudgeCodexCapturedComposers(t *testing.T) {
 						if pane.busy {
 							out = "• Working (0s • esc to interrupt)\n" + out
 						}
+						out = captureAtPrompt(args, out)
 					}
 					return out, err
 				}}

@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/processenv"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 	"github.com/gastownhall/gascity/internal/sessionlog"
@@ -370,7 +371,7 @@ func (realExecutor) execute(args []string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := processgroup.RunCommand(context.Background(), cmd)
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
@@ -383,7 +384,7 @@ func (realExecutor) executeCtx(ctx context.Context, args []string) (string, erro
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
+	err := processgroup.RunCommand(ctx, cmd)
 	if err != nil {
 		return "", wrapError(err, stderr.String(), args)
 	}
@@ -2899,9 +2900,18 @@ func (t *Tmux) nudgeSessionDelivery(session, message string) (runtime.NudgeDeliv
 // what the look cannot see may be a prompt, and Enter on one approves the tool
 // call. The capture error stays wrapped, so a session that is gone is still
 // recognized as gone.
+//
+// Codex's model-switch dialog is no question for anyone to answer: the look
+// keeps the current model and goes on with the pane behind it
+// (capturePastModelSwitch). One that stays up refuses the nudge as a prompt
+// does.
 func (t *Tmux) pendingPromptRecheck(session string) func(target string) error {
+	looks := &modelSwitchLooks{wait: modelSwitchSettleTimeout}
 	return func(target string) error {
-		err := t.checkNoApprovalPromptIn(session, target)
+		paneText, err := t.capturePastModelSwitch(session, target, promptLookLines, looks)
+		if err == nil {
+			err = approvalPromptRefusal(session, paneText)
+		}
 		if err == nil || errors.Is(err, runtime.ErrPendingInteraction) {
 			return err
 		}
@@ -3138,7 +3148,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		if canClear && verifySubmit && !submitted && !awaitsReceipt && !unresolvedBehindLook && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
 			content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 			if err == nil {
-				reading := readNudgeComposer(content, t.resolveIdlePromptPrefix(session), waitForRender)
+				reading := t.readPaneComposer(target, content, t.resolveIdlePromptPrefix(session), waitForRender)
 				clearProvenance = reading.observed && reading.draft == ""
 			} else {
 				log.Printf("tmux nudge: checking completed paste for %q: %v", target, err)
@@ -3184,7 +3194,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		if marker, ok := t.stagedDraftMarkerFor(target); ok {
 			prefix = marker.promptPrefix
 		}
-		read := func(content string) composerReading { return readNudgeComposer(content, prefix, waitForRender) }
+		read := func(content string) composerReading {
+			return t.readPaneComposer(target, content, prefix, waitForRender)
+		}
 		reading := read(content)
 		draft, observed := reading.draft, reading.observed
 		heldDraft = draft
@@ -3349,8 +3361,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// 1.5. Dismiss Claude Code's post-turn feedback survey if it is parked on
 	// the pane (ga-zg7fjq). A parked survey reads idle to WaitForIdle (no
 	// busy indicator, composer prefix still matches), so this cannot be
-	// gated on an idle-wait failure the way DismissModelSwitchModalIfPresent
-	// is in Provider.Nudge -- it must run unconditionally, here.
+	// gated on an idle-wait failure -- it must run unconditionally, here.
 	if err := t.DismissFeedbackSurveyModalIfPresent(session); err != nil {
 		return runtime.NudgeDelivery{}, fmt.Errorf("dismissing feedback survey before nudge: %w", err)
 	}
@@ -3546,7 +3557,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// a delivery with no retry owner, a family with no retry receipts, and a
 	// look that could not read the pane after the receipt was recorded.
 	lookRefused := func(err error) (runtime.NudgeDelivery, error) {
-		if prompt.submitKeysPassed == 0 {
+		// Only the last key of a sequence submits: Codex's Escape before its
+		// Enter leaves the paste where it is.
+		if prompt.submitKeysPassed < len(submitKeys) {
 			return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, err
 		}
 		digest := runtime.NudgePayloadDigest(message)
@@ -3659,6 +3672,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			// re-sent submit would send their draft.
 			if marker, ok := t.stagedDraftMarkerFor(target); ok && !t.IsSessionAttached(session) {
 				observe := func() (paneSubmitObservation, error) {
+					// A dialog drawn over the composer hides the draft, which
+					// must not read as the draft leaving it.
+					if err := prompt.check(); err != nil {
+						return paneSubmitObservation{}, err
+					}
 					lines, err := capture()
 					return paneSubmitObservation{busy: paneContainsBusyIndicator(lines), drafted: paneShowsStagedDraft(lines, marker)}, err
 				}
@@ -3990,8 +4008,20 @@ func (t *Tmux) DismissKnownDialogs(ctx context.Context, sess string, timeout tim
 	// stays empty and the external-imports modal is left unaccepted.
 	paneDir, _ := t.GetPaneWorkDir(sess)
 	trustRoot := runtime.WorkspaceImportTrustRoot(ctx, paneDir)
+	looks := &modelSwitchLooks{wait: min(timeout, modelSwitchSettleTimeout)}
 	return runtime.AcceptStartupDialogsWithTimeout(ctx, timeout,
-		func(lines int) (string, error) { return t.CapturePane(sess, lines) },
+		func(lines int) (string, error) {
+			content, err := t.CapturePane(sess, lines)
+			if err != nil || parseModelSwitchDialog(content) == nil {
+				return content, err
+			}
+			// The shared dismissal takes this dialog's title for a limit
+			// notice and answers it without reading the highlight.
+			if err := t.dismissModelSwitch(sess, min(timeout, t.cfg.NudgeLockTimeout), looks); err != nil {
+				return "", err
+			}
+			return t.CapturePane(sess, lines)
+		},
 		func(keys ...string) error {
 			for _, k := range keys {
 				if _, err := t.run("send-keys", "-t", paneTarget(sess), k); err != nil {
@@ -4028,29 +4058,27 @@ func dismissModelSwitchModal(content string, sendKeys func(keys ...string) error
 
 // DismissModelSwitchModalIfPresent clears a mid-session Codex/GPT model-switch
 // modal on the session's agent pane (keeping the current model — no downgrade,
-// no spend change) so a session that would otherwise hang on it can proceed.
-// No-op when the modal is absent. Best-effort: capture/send failures are
-// swallowed (the caller retries on the next wake).
-func (t *Tmux) DismissModelSwitchModalIfPresent(session string) {
+// no spend change) under the session's nudge lock, for a caller that does not
+// hold it. Deliveries answer the modal in their own looks
+// (pendingPromptRecheck). No-op when the modal is absent; an error says that it
+// may still be up.
+func (t *Tmux) DismissModelSwitchModalIfPresent(session string) error {
+	return t.dismissModelSwitch(session, t.cfg.NudgeLockTimeout, &modelSwitchLooks{wait: modelSwitchSettleTimeout})
+}
+
+// dismissModelSwitch is DismissModelSwitchModalIfPresent with lockWait as the
+// longest wait for the nudge lock, as one of looks.
+func (t *Tmux) dismissModelSwitch(session string, lockWait time.Duration, looks *modelSwitchLooks) error {
+	if !acquireNudgeLock(session, lockWait) {
+		return fmt.Errorf("nudge lock timeout for session %q before answering the model-switch dialog", session)
+	}
+	defer releaseNudgeLock(session)
 	target := session
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
 		target = agentPane
 	}
-	content, err := t.CapturePane(target, promptObservationLines)
-	if err != nil {
-		return
-	}
-	_, _ = dismissModelSwitchModal(content,
-		func(keys ...string) error {
-			for _, k := range keys {
-				if _, err := t.run("send-keys", "-t", paneTarget(target), k); err != nil {
-					return err
-				}
-			}
-			return nil
-		},
-		time.Sleep,
-	)
+	_, err := t.capturePastModelSwitch(session, target, promptObservationLines, looks)
+	return err
 }
 
 const (
@@ -4715,8 +4743,9 @@ func processMatchesNames(pid string, names []string) bool {
 	}
 
 	// Use ps to get the command name (COMM column gives the executable name)
-	cmd := exec.Command("ps", "-p", pid, "-o", "comm=")
-	out, err := cmd.Output()
+	ctx, cancel := context.WithTimeout(context.Background(), tmuxSubprocessTimeout)
+	defer cancel()
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", "-p", pid, "-o", "comm="))
 	if err != nil {
 		return false
 	}
@@ -4725,8 +4754,7 @@ func processMatchesNames(pid string, names []string) bool {
 	// Fall back to argv[0] from the full command line. This catches wrapper
 	// scripts launched as "/path/to/codex" where COMM may report "bash" or
 	// another interpreter instead of the provider name.
-	cmd = exec.Command("ps", "-p", pid, "-o", "args=")
-	out, err = cmd.Output()
+	out, err = processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", "-p", pid, "-o", "args="))
 	if err != nil {
 		return false
 	}
@@ -4737,12 +4765,13 @@ func processMatchesNames(pid string, names []string) bool {
 // matching any of the given names. Recursively traverses the process tree up to maxDepth.
 // Used when the pane command is a shell (bash, zsh) that launched an agent.
 func hasDescendantWithNames(pid string, names []string, depth int) bool {
-	if len(names) == 0 || depth > maxProcessDescendantDepth {
+	if len(names) == 0 || depth >= maxProcessDescendantDepth {
 		return false
 	}
 	// Use pgrep to find child processes.
-	cmd := exec.Command("pgrep", "-P", pid)
-	out, err := cmd.Output()
+	ctx, cancel := context.WithTimeout(context.Background(), tmuxSubprocessTimeout)
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "pgrep", "-P", pid))
+	cancel()
 	if err != nil {
 		return false
 	}
@@ -5672,8 +5701,9 @@ func paneContainsBusyIndicator(lines []string) bool {
 // something else: when Claude restores an interrupted prompt and the message
 // is pasted behind it, the composer starts with the OLD prompt, so looking for
 // the sent text there reported an unsent draft as delivered. Where Claude
-// Code's framed input box is on screen, its wrapped rows count too. Dim text
-// (Claude's placeholder) must already be removed (see captureInputLines).
+// Code's framed input box is on screen, its wrapped rows count too. Hint text
+// (Claude's placeholder or suggestion) must already be removed (see
+// captureInputLines).
 // When no line matches the prompt prefix at all, the composer cannot be
 // observed, so this conservatively returns false rather than claiming
 // delivery is proven.

@@ -41,6 +41,20 @@ advisory_changed() {
   return 0
 }
 
+# advisory_recorded CONDITION STATE_FILE — exit 0 when CONDITION (one word, such
+# as latency) is part of the signature recorded in STATE_FILE. For a tick that
+# could not measure the condition: what was last recorded still stands.
+# Read-only: never writes.
+advisory_recorded() {
+  [ -n "${1:-}" ] || return 1
+  [ -f "${2:-}" ] || return 1
+  IFS= read -r _adv_prev < "$2" 2>/dev/null || _adv_prev=""
+  case " $_adv_prev " in
+    *" $1 "*) return 0 ;;
+  esac
+  return 1
+}
+
 # advisory_record SIGNATURE STATE_FILE — persist SIGNATURE as the last-sent
 # advisory. Call only after a successful send, so a failed escalation does not
 # suppress the retry on the next tick. Best-effort: a write failure is ignored

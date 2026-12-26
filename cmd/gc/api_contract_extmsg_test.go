@@ -78,6 +78,23 @@ func contractExtmsgFamily(t *testing.T, h *contractHarness) {
 	if r := mustJSON(t, "unknown inbound receipt", noReceipt.JSON200, noReceipt); r.State != genclient.InboundReceiptStatusStateUnknown {
 		t.Fatalf("receipt nobody issued reads back %s, want state unknown", contractBody(noReceipt))
 	}
+	// An adapter that lost the response looks the receipt up by the message it
+	// posted: the same conversation and provider message id read back the same
+	// receipt, and a message nobody posted reads back state unknown.
+	byMessage, err := c.GetV0CityByCityNameExtmsgInboundReceiptsWithResponse(ctx, city, &genclient.GetV0CityByCityNameExtmsgInboundReceiptsParams{
+		Provider: conv.Provider, AccountId: conv.AccountId, ScopeId: conv.ScopeId, ConversationId: conv.ConversationId, Kind: conv.Kind, ProviderMessageId: "msg-1",
+	})
+	expectStatus(t, "inbound receipt by message", byMessage, err, http.StatusOK)
+	if r := mustJSON(t, "inbound receipt by message", byMessage.JSON200, byMessage); r.ReceiptId != delivery.ReceiptId || r.State == genclient.InboundReceiptStatusStateUnknown {
+		t.Fatalf("receipt of msg-1 reads back %s, want %s", contractBody(byMessage), delivery.ReceiptId)
+	}
+	noMessage, err := c.GetV0CityByCityNameExtmsgInboundReceiptsWithResponse(ctx, city, &genclient.GetV0CityByCityNameExtmsgInboundReceiptsParams{
+		Provider: conv.Provider, AccountId: conv.AccountId, ScopeId: conv.ScopeId, ConversationId: conv.ConversationId, Kind: conv.Kind, ProviderMessageId: "no-such-message",
+	})
+	expectStatus(t, "unknown inbound message receipt", noMessage, err, http.StatusOK)
+	if r := mustJSON(t, "unknown inbound message receipt", noMessage.JSON200, noMessage); r.State != genclient.InboundReceiptStatusStateUnknown {
+		t.Fatalf("receipt of a message nobody posted reads back %s, want state unknown", contractBody(noMessage))
+	}
 	transcript, err := c.GetV0CityByCityNameExtmsgTranscriptWithResponse(ctx, city, &genclient.GetV0CityByCityNameExtmsgTranscriptParams{
 		Provider: ptr(conv.Provider), AccountId: ptr(conv.AccountId), ScopeId: ptr(conv.ScopeId), ConversationId: ptr(conv.ConversationId), Kind: ptr(string(conv.Kind)),
 	})
@@ -89,11 +106,22 @@ func contractExtmsgFamily(t *testing.T, h *contractHarness) {
 		genclient.PostV0CityByCityNameExtmsgTranscriptAckJSONRequestBody{SessionId: sess.Id, Conversation: &conv, Sequence: ptr(int64(1))})
 	expectStatus(t, "transcript ack", acked, err, http.StatusOK)
 
-	// The registered adapter has no callback, so delivery fails; outbound
-	// must answer the documented typed refusal, not a 500.
+	// An absent key has no delivery evidence. The registered adapter has no
+	// callback, so sending with the same key should then yield a refusal.
+	lookup := &genclient.GetV0CityByCityNameExtmsgOutboundReceiptParams{SessionId: sess.Id, IdempotencyKey: "contract-reply"}
+	before, err := c.GetV0CityByCityNameExtmsgOutboundReceiptWithResponse(ctx, city, lookup)
+	expectStatus(t, "unknown outbound receipt", before, err, http.StatusOK)
+	if r := mustJSON(t, "unknown outbound receipt", before.JSON200, before); r.Delivered != nil || r.FailureKind != "unknown" {
+		t.Fatalf("unknown outbound receipt: %s", contractBody(before))
+	}
 	outbound, err := c.PostV0CityByCityNameExtmsgOutboundWithResponse(ctx, city, &genclient.PostV0CityByCityNameExtmsgOutboundParams{XGCRequest: contractCSRF},
-		genclient.PostV0CityByCityNameExtmsgOutboundJSONRequestBody{SessionId: sess.Id, Conversation: &conv, Text: ptr("reply")})
-	expectStatus(t, "outbound message", outbound, err, http.StatusOK, http.StatusUnprocessableEntity)
+		genclient.PostV0CityByCityNameExtmsgOutboundJSONRequestBody{SessionId: sess.Id, Conversation: &conv, Text: ptr("reply"), IdempotencyKey: &lookup.IdempotencyKey})
+	expectStatus(t, "outbound message", outbound, err, http.StatusOK)
+	refused, err := c.GetV0CityByCityNameExtmsgOutboundReceiptWithResponse(ctx, city, lookup)
+	expectStatus(t, "outbound receipt", refused, err, http.StatusOK)
+	if r := mustJSON(t, "outbound receipt", refused.JSON200, refused); r.Delivered == nil || *r.Delivered || r.FailureKind != "unsupported" {
+		t.Fatalf("outbound refusal: %s", contractBody(refused))
+	}
 
 	left, err := c.DeleteV0CityByCityNameExtmsgParticipantsWithResponse(ctx, city, &genclient.DeleteV0CityByCityNameExtmsgParticipantsParams{XGCRequest: contractCSRF},
 		genclient.DeleteV0CityByCityNameExtmsgParticipantsJSONRequestBody{GroupId: groupID, Handle: "contract"})

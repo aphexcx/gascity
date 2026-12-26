@@ -1,0 +1,510 @@
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
+)
+
+func TestDispatchMailTickEndedSessionForwardAndReturn(t *testing.T) {
+	baseTime := time.Date(2026, 12, 9, 4, 0, 0, 0, time.UTC)
+
+	t.Run("forwards_to_live_holder_of_reader_ticket_and_archives_original_once", func(t *testing.T) {
+		cityDir := t.TempDir()
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "tick-city"},
+			Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+			Session:   config.SessionConfig{ParkAlertTo: "mayor"},
+			Agents: []config.Agent{
+				{Name: "shepherd", Provider: "claude"},
+				{Name: "worker-a", Dir: "rig", Provider: "claude"},
+				{Name: "worker-b", Dir: "rig", Provider: "claude"},
+			},
+		}
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{
+				ID:       "t-42",
+				Title:    "tracked work",
+				Type:     "task",
+				Status:   "in_progress",
+				Assignee: "sess-new",
+				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "sess-new"},
+			},
+			makeDispatchSessionBead("sess-shep", "shepherd", "active", map[string]string{
+				"alias":    "shepherd",
+				"provider": "claude",
+			}),
+			{
+				ID:     "sess-dead",
+				Type:   "session",
+				Status: "closed",
+				Labels: []string{"gc:session"},
+				Metadata: map[string]string{
+					"alias":                                "rig/worker-a",
+					"template":                             "rig/worker-a",
+					"state":                                "closed",
+					"session_name":                         "sess-dead",
+					beadmeta.CurrentClaimBeadIDMetadataKey: "t-42",
+				},
+			},
+			makeDispatchSessionBead("sess-new", "rig/worker-b", "active", map[string]string{
+				"alias":                                "rig/worker-b",
+				"provider":                             "claude",
+				beadmeta.CurrentClaimBeadIDMetadataKey: "t-42",
+			}),
+			{
+				ID:          "m-orig",
+				Title:       "ruling on t-42",
+				Description: "please adjust plan",
+				Type:        "message",
+				Status:      "open",
+				From:        "shepherd",
+				Assignee:    "rig/worker-a",
+				CreatedAt:   baseTime,
+				Metadata: map[string]string{
+					"mail.notify":         "true",
+					"mail.reader_session": "sess-dead",
+					"mail.reader_ticket":  "t-42",
+					"mail.sender_session": "sess-shep",
+				},
+			},
+		}, nil)
+
+		var stdout, stderr bytes.Buffer
+		opts := dispatchScanOptions{
+			CityPath:     cityDir,
+			Cfg:          cfg,
+			Now:          baseTime.Add(1 * time.Minute),
+			CityStore:    store,
+			SessionStore: store,
+			MailStore:    store,
+		}
+		if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+			t.Fatalf("first tick exit = %d; stderr=%q", code, stderr.String())
+		}
+
+		// Original must be marked AND archived in the same pass.
+		orig, err := store.Get("m-orig")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if orig.Status != "closed" {
+			t.Fatalf("original mail status = %q, want closed (archived)", orig.Status)
+		}
+		if orig.Metadata["mail.returned_at"] == "" {
+			t.Fatalf("original mail missing mail.returned_at mark")
+		}
+
+		// New holder (rig/worker-b) must have the forwarded message.
+		inbox, err := beadmail.New(store).Inbox("rig/worker-b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(inbox) != 1 {
+			t.Fatalf("rig/worker-b inbox len = %d, want 1 forwarded message", len(inbox))
+		}
+
+		// Second tick is a safe no-op (no duplicate forward).
+		if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+			t.Fatalf("second tick exit = %d; stderr=%q", code, stderr.String())
+		}
+		inbox2, err := beadmail.New(store).Inbox("rig/worker-b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(inbox2) != 1 {
+			t.Fatalf("after second tick rig/worker-b inbox len = %d, want 1", len(inbox2))
+		}
+	})
+
+	t.Run("never_forwards_back_to_sender_and_returns_once_archiving_original", func(t *testing.T) {
+		cityDir := t.TempDir()
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "tick-city"},
+			Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+			Session:   config.SessionConfig{ParkAlertTo: "mayor"},
+			Agents: []config.Agent{
+				{Name: "shepherd", Provider: "claude"},
+				{Name: "worker-a", Dir: "rig", Provider: "claude"},
+			},
+		}
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{
+				ID:       "t-shep",
+				Title:    "shepherd ticket",
+				Type:     "task",
+				Status:   "in_progress",
+				Assignee: "sess-shep",
+				Metadata: map[string]string{beadmeta.SessionIDMetadataKey: "sess-shep"},
+			},
+			makeDispatchSessionBead("sess-shep", "shepherd", "active", map[string]string{
+				"alias":                                "shepherd",
+				"provider":                             "claude",
+				beadmeta.CurrentClaimBeadIDMetadataKey: "t-shep",
+			}),
+			{
+				ID:     "sess-dead",
+				Type:   "session",
+				Status: "closed",
+				Labels: []string{"gc:session"},
+				Metadata: map[string]string{
+					"alias":        "rig/worker-a",
+					"template":     "rig/worker-a",
+					"state":        "closed",
+					"session_name": "sess-dead",
+				},
+			},
+			// A new session starts on the same lane address rig/worker-a!
+			makeDispatchSessionBead("sess-lane-next", "rig/worker-a", "active", map[string]string{
+				"alias":    "rig/worker-a",
+				"provider": "claude",
+			}),
+			{
+				ID:          "m-to-lane",
+				Title:       "old lane ruling",
+				Description: "must not reach next lane session",
+				Type:        "message",
+				Status:      "open",
+				From:        "shepherd",
+				Assignee:    "rig/worker-a",
+				CreatedAt:   baseTime,
+				Metadata: map[string]string{
+					"mail.notify":         "true",
+					"mail.reader_session": "sess-dead",
+					"mail.reader_ticket":  "t-shep", // held by sender itself -> must NOT forward, must RETURN!
+					"mail.sender_session": "sess-shep",
+				},
+			},
+		}, nil)
+
+		var stdout, stderr bytes.Buffer
+		opts := dispatchScanOptions{
+			CityPath:     cityDir,
+			Cfg:          cfg,
+			Now:          baseTime.Add(1 * time.Minute),
+			CityStore:    store,
+			SessionStore: store,
+			MailStore:    store,
+		}
+		if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+			t.Fatalf("first tick exit = %d; stderr=%q", code, stderr.String())
+		}
+		// Run tick a second time to assert RETURNED once!
+		if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+			t.Fatalf("second tick exit = %d; stderr=%q", code, stderr.String())
+		}
+
+		// Original must be archived so sess-lane-next does NOT see it.
+		laneInbox, err := beadmail.New(store).Inbox("rig/worker-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(laneInbox) != 0 {
+			t.Fatalf("next lane session still saw %d unread messages (original not archived)", len(laneInbox))
+		}
+
+		// Shepherd must receive exactly ONE RETURNED mail naming original ID and subject.
+		shepInbox, err := beadmail.New(store).Inbox("shepherd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(shepInbox) != 1 {
+			t.Fatalf("shepherd inbox len = %d, want 1 RETURNED mail", len(shepInbox))
+		}
+		if !strings.Contains(shepInbox[0].Subject, "RETURNED") || !strings.Contains(shepInbox[0].Subject, "m-to-lane") {
+			t.Fatalf("RETURNED subject = %q, want RETURNED + original ID m-to-lane", shepInbox[0].Subject)
+		}
+	})
+
+	t.Run("sender_ended_falls_back_to_park_alert_to_and_returned_mail_never_returns", func(t *testing.T) {
+		cityDir := t.TempDir()
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "tick-city"},
+			Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+			Session:   config.SessionConfig{ParkAlertTo: "mayor"},
+			Agents: []config.Agent{
+				{Name: "mayor", Provider: "claude"},
+				{Name: "pool-w", Dir: "rig", Provider: "claude", MaxActiveSessions: intPtr(2)},
+			},
+		}
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			makeDispatchSessionBead("sess-mayor", "mayor", "active", map[string]string{
+				"alias":    "mayor",
+				"provider": "claude",
+			}),
+			{
+				ID:     "sess-sender-dead",
+				Type:   "session",
+				Status: "closed",
+				Labels: []string{"gc:session"},
+				Metadata: map[string]string{
+					"template":     "rig/pool-w",
+					"state":        "closed",
+					"session_name": "sess-sender-dead",
+					"pool_managed": "true",
+				},
+			},
+			{
+				ID:     "sess-reader-dead",
+				Type:   "session",
+				Status: "closed",
+				Labels: []string{"gc:session"},
+				Metadata: map[string]string{
+					"template":     "rig/pool-w",
+					"state":        "closed",
+					"session_name": "sess-reader-dead",
+					"pool_managed": "true",
+				},
+			},
+			{
+				ID:          "m-both-dead",
+				Title:       "orphan message",
+				Description: "sender also ended",
+				Type:        "message",
+				Status:      "open",
+				From:        "sess-sender-dead",
+				Assignee:    "sess-reader-dead",
+				CreatedAt:   baseTime,
+				Metadata: map[string]string{
+					"mail.notify":         "true",
+					"mail.reader_session": "sess-reader-dead",
+					"mail.sender_session": "sess-sender-dead",
+				},
+			},
+		}, nil)
+
+		var stdout, stderr bytes.Buffer
+		opts := dispatchScanOptions{
+			CityPath:     cityDir,
+			Cfg:          cfg,
+			Now:          baseTime.Add(1 * time.Minute),
+			CityStore:    store,
+			SessionStore: store,
+			MailStore:    store,
+		}
+		if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+			t.Fatalf("tick exit = %d; stderr=%q", code, stderr.String())
+		}
+
+		// RETURNED must land in mayor (session.park_alert_to).
+		mayorInbox, err := beadmail.New(store).Inbox("mayor")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(mayorInbox) != 1 || !strings.Contains(mayorInbox[0].Subject, "RETURNED") {
+			t.Fatalf("mayor (park_alert_to) inbox = %+v, want 1 RETURNED mail", mayorInbox)
+		}
+
+		// Even if mayor also ends later, a RETURNED mail is NEVER itself returned;
+		// past claim_bound (3m) it stays overdue in the health file.
+		if err := store.Close("sess-mayor"); err != nil {
+			t.Fatal(err)
+		}
+		opts.Now = baseTime.Add(5 * time.Minute)
+		if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+			t.Fatalf("later tick exit = %d; stderr=%q", code, stderr.String())
+		}
+		retBead, err := store.Get(mayorInbox[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retBead.Status != "open" || retBead.Metadata["mail.returned_at"] != "" {
+			t.Fatalf("RETURNED mail must never itself be returned: status=%q returned_at=%q", retBead.Status, retBead.Metadata["mail.returned_at"])
+		}
+		health, ok, err := readDispatchHealth(cityDir)
+		if err != nil || !ok {
+			t.Fatalf("readDispatchHealth: ok=%v err=%v", ok, err)
+		}
+		foundOverdue := false
+		for _, item := range health.Items {
+			if item.Kind == "mail" && item.ID == mayorInbox[0].ID && item.State == string(dispatchItemStateOverdue) {
+				foundOverdue = true
+			}
+		}
+		if !foundOverdue {
+			t.Fatalf("expected unread RETURNED mail %s overdue in health file, got items=%+v", mayorInbox[0].ID, health.Items)
+		}
+	})
+}
+
+func TestDispatchMailTickPastePolicy(t *testing.T) {
+	baseTime := time.Date(2026, 12, 9, 4, 0, 0, 0, time.UTC)
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "paste-city"},
+		Dispatch:  config.DispatchConfig{Confirm: config.DispatchConfirmOn},
+		Agents: []config.Agent{
+			{Name: "claude-idle", Dir: "rig", Provider: "claude"},
+			{Name: "claude-busy", Dir: "rig", Provider: "claude"},
+			{Name: "claude-acp", Dir: "rig", Provider: "claude"},
+			{Name: "neon-lane", Dir: "rig", Provider: "gemini"},
+			{Name: "codex-lane", Dir: "rig", Provider: "codex"},
+		},
+	}
+
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		makeDispatchSessionBead("sess-claude-idle", "rig/claude-idle", "active", map[string]string{
+			"alias":              "rig/claude-idle",
+			"provider":           "claude",
+			"continuation_epoch": "7",
+		}),
+		makeDispatchSessionBead("sess-claude-busy", "rig/claude-busy", "active", map[string]string{
+			"alias":              "rig/claude-busy",
+			"provider":           "claude",
+			"continuation_epoch": "1",
+		}),
+		makeDispatchSessionBead("sess-claude-acp", "rig/claude-acp", "active", map[string]string{
+			"alias":              "rig/claude-acp",
+			"provider":           "claude",
+			"transport":          "acp",
+			"continuation_epoch": "1",
+		}),
+		makeDispatchSessionBead("sess-neon", "rig/neon-lane", "active", map[string]string{
+			"alias":              "rig/neon-lane",
+			"provider":           "gemini",
+			"continuation_epoch": "1",
+		}),
+		makeDispatchSessionBead("sess-codex", "rig/codex-lane", "active", map[string]string{
+			"alias":              "rig/codex-lane",
+			"provider":           "codex",
+			"continuation_epoch": "1",
+		}),
+		{
+			ID: "m-claude-idle", Title: "sub", Type: "message", Status: "open", From: "mayor", Assignee: "rig/claude-idle", CreatedAt: baseTime,
+			Metadata: map[string]string{"mail.notify": "true", "mail.reader_session": "sess-claude-idle"},
+		},
+		{
+			ID: "m-claude-busy", Title: "sub", Type: "message", Status: "open", From: "mayor", Assignee: "rig/claude-busy", CreatedAt: baseTime,
+			Metadata: map[string]string{"mail.notify": "true", "mail.reader_session": "sess-claude-busy"},
+		},
+		{
+			ID: "m-claude-acp", Title: "sub", Type: "message", Status: "open", From: "mayor", Assignee: "rig/claude-acp", CreatedAt: baseTime,
+			Metadata: map[string]string{"mail.notify": "true", "mail.reader_session": "sess-claude-acp"},
+		},
+		{
+			ID: "m-neon", Title: "sub", Type: "message", Status: "open", From: "mayor", Assignee: "rig/neon-lane", CreatedAt: baseTime,
+			Metadata: map[string]string{"mail.notify": "true", "mail.reader_session": "sess-neon"},
+		},
+		{
+			ID: "m-codex", Title: "sub", Type: "message", Status: "open", From: "mayor", Assignee: "rig/codex-lane", CreatedAt: baseTime,
+			Metadata: map[string]string{"mail.notify": "true", "mail.reader_session": "sess-codex"},
+		},
+		{
+			ID: "m-plain", Title: "sub", Type: "message", Status: "open", From: "mayor", Assignee: "rig/claude-idle", CreatedAt: baseTime,
+			Metadata: map[string]string{"mail.reader_session": "sess-claude-idle"},
+		},
+	}, nil)
+
+	cityDir := t.TempDir()
+	probe := func(info sessionpkg.Info) (bool, bool) {
+		switch info.ID {
+		case "sess-claude-idle", "sess-claude-acp", "sess-codex":
+			return true, true
+		case "sess-claude-busy":
+			return false, true
+		default:
+			return false, false
+		}
+	}
+
+	type pastedCall struct {
+		sessionID string
+		text      string
+	}
+	var pasted []pastedCall
+	pasteFn := func(info sessionpkg.Info, text string) error {
+		pasted = append(pasted, pastedCall{sessionID: info.ID, text: text})
+		return nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	opts := dispatchScanOptions{
+		CityPath:         cityDir,
+		Cfg:              cfg,
+		Now:              baseTime.Add(119 * time.Second),
+		CityStore:        store,
+		SessionStore:     store,
+		MailStore:        store,
+		SessionIdleProbe: probe,
+		MailPasteFunc:    pasteFn,
+	}
+
+	// 1. Before 2 minutes (119s): NO paste anywhere!
+	if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+		t.Fatalf("tick at 119s exit = %d; stderr=%q", code, stderr.String())
+	}
+	if len(pasted) != 0 {
+		t.Fatalf("pasted before 2 minutes: calls=%+v", pasted)
+	}
+	bIdle, _ := store.Get("m-claude-idle")
+	if strings.Contains(bIdle.Metadata["mail.attempts"], `"paste"`) {
+		t.Fatalf("pasted before 2 minutes: attempts=%q", bIdle.Metadata["mail.attempts"])
+	}
+
+	// 2. At 2m05s: ONLY m-claude-idle gets a paste (once for incarnation 7).
+	//    Never claude-busy (in turn), never claude-acp (ACP), never neon (Gemini),
+	//    never codex (waiting for T6 real-screen run), never m-plain (no mail.notify).
+	opts.Now = baseTime.Add(125 * time.Second)
+	if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+		t.Fatalf("tick at 125s exit = %d; stderr=%q", code, stderr.String())
+	}
+	wantReminder := "You have mail m-claude-idle from mayor: gc mail read m-claude-idle"
+	if len(pasted) != 1 || pasted[0].sessionID != "sess-claude-idle" || pasted[0].text != wantReminder {
+		t.Fatalf("pasted calls at 125s = %+v, want 1 call to sess-claude-idle with %q", pasted, wantReminder)
+	}
+	bIdle, _ = store.Get("m-claude-idle")
+	if strings.Count(bIdle.Metadata["mail.attempts"], `"paste"`) != 1 {
+		t.Fatalf("expected 1 paste attempt on m-claude-idle at 125s, got attempts=%q", bIdle.Metadata["mail.attempts"])
+	}
+	for _, id := range []string{"m-claude-busy", "m-claude-acp", "m-neon", "m-codex", "m-plain"} {
+		b, _ := store.Get(id)
+		if strings.Contains(b.Metadata["mail.attempts"], `"paste"`) {
+			t.Errorf("mail %s must NOT be pasted, got attempts=%q", id, b.Metadata["mail.attempts"])
+		}
+	}
+
+	// 3. Running tick again at 2m35s (same incarnation 7): STILL only 1 paste!
+	opts.Now = baseTime.Add(155 * time.Second)
+	if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+		t.Fatalf("tick at 155s exit = %d; stderr=%q", code, stderr.String())
+	}
+	bIdle, _ = store.Get("m-claude-idle")
+	if len(pasted) != 1 || strings.Count(bIdle.Metadata["mail.attempts"], `"paste"`) != 1 {
+		t.Fatalf("expected at most 1 paste per incarnation, got calls=%d attempts=%q", len(pasted), bIdle.Metadata["mail.attempts"])
+	}
+
+	// 4. Handoff to incarnation 8 -> pastes once for incarnation 8 (total 2),
+	//    and at 3m10s Neon, ACP, and Codex are reported overdue in the health file.
+	if err := store.SetMetadata("sess-claude-idle", "continuation_epoch", "8"); err != nil {
+		t.Fatal(err)
+	}
+	opts.Now = baseTime.Add(190 * time.Second)
+	if code := runDispatchTick(opts, &stdout, &stderr); code != 0 {
+		t.Fatalf("tick at 190s exit = %d; stderr=%q", code, stderr.String())
+	}
+	bIdle, _ = store.Get("m-claude-idle")
+	if len(pasted) != 2 || strings.Count(bIdle.Metadata["mail.attempts"], `"paste"`) != 2 {
+		t.Fatalf("expected 2 paste attempts across incarnations 7 and 8, got calls=%d attempts=%q", len(pasted), bIdle.Metadata["mail.attempts"])
+	}
+	health, ok, err := readDispatchHealth(cityDir)
+	if err != nil || !ok {
+		t.Fatalf("readDispatchHealth: ok=%v err=%v", ok, err)
+	}
+	overdueIDs := make(map[string]bool)
+	for _, item := range health.Items {
+		if item.Kind == "mail" && item.State == string(dispatchItemStateOverdue) {
+			overdueIDs[item.ID] = true
+		}
+	}
+	for _, want := range []string{"m-claude-acp", "m-neon", "m-codex"} {
+		if !overdueIDs[want] {
+			t.Errorf("expected %s reported overdue in health file, got items=%+v", want, health.Items)
+		}
+	}
+}

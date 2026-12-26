@@ -347,6 +347,7 @@ func createPoolSessionBeadWithIdentifiers(
 		"state":                     string(sessionpkg.StateStartPending),
 		"pending_create_claim":      "true",
 		"pending_create_started_at": pendingCreateStartedAtNow(now),
+		sessionpkg.StartQueuedAtKey: pendingCreateStartedAtNow(now),
 		"session_origin":            "ephemeral",
 		"generation":                "1",
 		"continuation_epoch":        "1",

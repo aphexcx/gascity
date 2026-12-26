@@ -28,6 +28,7 @@ const (
 	proxyProcessReadyTimeout   = 5 * time.Second
 	proxyProcessRestartBackoff = 1 * time.Second
 	proxyProcessShutdownWait   = 2 * time.Second
+	proxyNotForwardedHeader    = "X-GC-Proxy-Not-Forwarded"
 )
 
 // Advisory service-health contract: a 2xx health_path response may carry
@@ -129,6 +130,7 @@ func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request
 	p.mu.Unlock()
 
 	if !ready {
+		w.Header().Set(proxyNotForwardedHeader, "true")
 		http.Error(w, serviceUnavailableMessage(reason), http.StatusServiceUnavailable)
 		return true
 	}
@@ -136,7 +138,19 @@ func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request
 	target := &url.URL{Scheme: "http", Host: "gc-service"}
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
+		ModifyResponse: func(resp *http.Response) error {
+			// Only this proxy can attest that a request was never forwarded.
+			resp.Header.Del(proxyNotForwardedHeader)
+			if resp.StatusCode == http.StatusSwitchingProtocols {
+				connectionUpgraded(r.Context())
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			var op *net.OpError
+			if errors.As(err, &op) && op.Op == "dial" {
+				w.Header().Set(proxyNotForwardedHeader, "true")
+			}
 			http.Error(w, fmt.Sprintf("service unavailable: %v", err), http.StatusBadGateway)
 		},
 		Rewrite: func(req *httputil.ProxyRequest) {
@@ -389,7 +403,17 @@ func (p *proxyProcessInstance) commandDir() string {
 	return p.rt.CityPath()
 }
 
+// socketDirs holds the socket paths in use, by directory. An instance can end
+// while another one is starting, whose process has not bound its socket yet:
+// the directory looks empty then, but must stay.
+var socketDirs = struct {
+	sync.Mutex
+	inUse map[string]map[string]bool
+}{inUse: make(map[string]map[string]bool)}
+
 func allocateProxyProcessSocketPath(cityPath, serviceName string) (string, error) {
+	socketDirs.Lock()
+	defer socketDirs.Unlock()
 	sum := sha256.Sum256([]byte(cityPath))
 	dir := filepath.Join(os.TempDir(), fmt.Sprintf("gcsvc-%d", os.Getuid()), hex.EncodeToString(sum[:4]))
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -414,14 +438,27 @@ func allocateProxyProcessSocketPath(cityPath, serviceName string) (string, error
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return "", fmt.Errorf("remove socket path placeholder: %w", err)
 	}
+	if socketDirs.inUse[dir] == nil {
+		socketDirs.inUse[dir] = make(map[string]bool)
+	}
+	socketDirs.inUse[dir][path] = true
 	return path, nil
 }
 
+// cleanupProxyProcessSocketPath removes the socket, and its directory with the
+// last socket in use there.
 func cleanupProxyProcessSocketPath(path string) error {
+	socketDirs.Lock()
+	defer socketDirs.Unlock()
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove socket path: %w", err)
 	}
 	dir := filepath.Dir(path)
+	delete(socketDirs.inUse[dir], path)
+	if len(socketDirs.inUse[dir]) > 0 {
+		return nil
+	}
+	delete(socketDirs.inUse, dir)
 	root := filepath.Join(os.TempDir(), fmt.Sprintf("gcsvc-%d", os.Getuid()))
 	if filepath.Dir(dir) != root {
 		return nil

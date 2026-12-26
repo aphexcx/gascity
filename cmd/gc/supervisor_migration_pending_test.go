@@ -92,6 +92,22 @@ func stubSupervisorBDFingerprint(t *testing.T, fp *bdBinaryFingerprint) {
 	t.Cleanup(func() { supervisorBDFingerprint = old })
 }
 
+// assertInitFailureBackoff checks the backoff reconcileCities recorded (rec)
+// against want, the delay of the failure class the test expects (never the
+// structural hour). The record took its time.Now() between before and after,
+// so its delay lies in [rec.backoff-after, rec.backoff-before] however long a
+// loaded host stalls the call, with no tolerance; and the recorded message
+// itself must take that delay, which no clock moves.
+func assertInitFailureBackoff(t *testing.T, rec *initFailRecord, before, after time.Time, want time.Duration) {
+	t.Helper()
+	if got := initFailureBackoffDelay(rec.count, rec.lastError); got != want {
+		t.Fatalf("recorded failure %q takes a %s backoff, want %s", rec.lastError, got, want)
+	}
+	if lo, hi := rec.backoff.Sub(after), rec.backoff.Sub(before); want < lo || want > hi {
+		t.Fatalf("recorded backoff is %s to %s after the reconcile, want %s", lo, hi, want)
+	}
+}
+
 func initFailureRecordFor(cr *cityRegistry, path string) *initFailRecord {
 	var out *initFailRecord
 	cr.ReadCallback(func(
@@ -125,13 +141,12 @@ func TestReconcileCitiesRetriesPendingMigrationEveryMinuteAndUnparksAfterMigrati
 	var stdout, stderr bytes.Buffer
 	before := time.Now()
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	after := time.Now()
 	rec := initFailureRecordFor(cr, key)
 	if rec == nil || *calls != 1 {
 		t.Fatalf("first pass: record=%+v calls=%d, want one pending failure (stderr: %s)", rec, *calls, stderr.String())
 	}
-	if wait := rec.backoff.Sub(before); wait > migrationPendingRetryInterval+5*time.Second || wait < migrationPendingRetryInterval-5*time.Second {
-		t.Fatalf("pending migration backoff = %s, want ~%s, never the structural hour", wait, migrationPendingRetryInterval)
-	}
+	assertInitFailureBackoff(t, rec, before, after, migrationPendingRetryInterval)
 	first := stderr.String()
 	if strings.Contains(first, "STRUCTURAL") {
 		t.Fatalf("a pending migration must not log a STRUCTURAL park:\n%s", first)
@@ -234,13 +249,12 @@ func TestReconcileCitiesRetriesStoreAheadEveryMinuteAndOnBDSwap(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	before := time.Now()
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	after := time.Now()
 	rec := initFailureRecordFor(cr, key)
 	if rec == nil || *calls != 1 {
 		t.Fatalf("first pass: record=%+v calls=%d (stderr: %s)", rec, *calls, stderr.String())
 	}
-	if wait := rec.backoff.Sub(before); wait > migrationPendingRetryInterval+5*time.Second || wait < migrationPendingRetryInterval-5*time.Second {
-		t.Fatalf("store-ahead backoff = %s, want ~%s, never the structural hour", wait, migrationPendingRetryInterval)
-	}
+	assertInitFailureBackoff(t, rec, before, after, migrationPendingRetryInterval)
 	first := stderr.String()
 	if strings.Contains(first, "STRUCTURAL") {
 		t.Fatalf("a store ahead of bd must not log a STRUCTURAL park:\n%s", first)
@@ -310,7 +324,7 @@ func TestReconcileCitiesStoreAheadLogAsksAPinnedCityForANewPin(t *testing.T) {
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
 	log := stderr.String()
 	want := "the city's bd (" + pinned + ") must not be used on it: store needs bd >= 1.4; this city runs its pinned bd " + pinned +
-		" (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin a bd 1.4.x release instead" +
+		" (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin " + bd14ForkBuild + " instead" +
 		" (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores. Run `gc start"
 	if !strings.Contains(log, want) || strings.Contains(log, "install bd 1.4.x") {
 		t.Fatalf("first store-ahead log must ask the pinned city for a new pin:\n%s", log)

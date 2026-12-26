@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/transcriptmeta"
 	"github.com/gastownhall/gascity/pkg/eventexport"
 )
@@ -342,6 +345,16 @@ func TestSessionHandleCodexSidecarIgnoresOutOfWindowDuplicate(t *testing.T) {
 	}
 }
 
+type sidecarCountingStore struct {
+	*beads.MemStore
+	gets int
+}
+
+func (s *sidecarCountingStore) Get(id string) (beads.Bead, error) {
+	s.gets++
+	return s.MemStore.Get(id)
+}
+
 // TestSessionHandleSkipsSidecarForWorkdirOnlyProvider is the HIGH-finding guard:
 // gemini (like opencode/mimocode) has no 1:1 by-id transcript lookup, so even
 // with a session key present KeyedTranscriptPath returns "" and no sidecar is
@@ -353,14 +366,22 @@ func TestSessionHandleSkipsSidecarForWorkdirOnlyProvider(t *testing.T) {
 	t.Cleanup(func() { transcriptmeta.SetEnabled(false) })
 
 	root := t.TempDir()
-	handle, _, _, manager := newTestSessionHandle(t, SessionSpec{
-		Profile:  ProfileGeminiTmuxCLI,
-		Template: "probe",
-		Title:    "Probe",
-		Command:  "gemini",
-		WorkDir:  "/tmp/gascity/phase1/gemini",
-		Provider: "gemini",
+	store := &sidecarCountingStore{MemStore: beads.NewMemStore()}
+	manager := sessionpkg.NewManagerWithOptions(store, runtime.NewFake())
+	handle, err := NewSessionHandle(SessionHandleConfig{
+		Manager: manager,
+		Session: SessionSpec{
+			Profile:  ProfileGeminiTmuxCLI,
+			Template: "probe",
+			Title:    "Probe",
+			Command:  "gemini",
+			WorkDir:  t.TempDir(),
+			Provider: "gemini",
+		},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	handle.adapter.SearchPaths = []string{root}
 	if err := handle.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -375,7 +396,17 @@ func TestSessionHandleSkipsSidecarForWorkdirOnlyProvider(t *testing.T) {
 		t.Fatalf("KeyedTranscriptPath(gemini) = %q, %v; want \"\", nil", path, err)
 	}
 
-	handle.writeTranscriptSessionMeta()
+	before := store.gets
+	if !handle.writeTranscriptSessionMeta() {
+		t.Fatal("workdir-only provider left an impossible sidecar write pending")
+	}
+	if store.gets == before {
+		t.Fatal("first call did not check the persisted provider")
+	}
+	after := store.gets
+	if !handle.writeTranscriptSessionMeta() || store.gets != after {
+		t.Fatalf("second call should skip discovery, additional store reads = %d", store.gets-after)
+	}
 
 	// No sidecar anywhere under root.
 	var found []string

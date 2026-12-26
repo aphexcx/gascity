@@ -192,6 +192,9 @@ func TestControllerShutdown(t *testing.T) {
 
 	// Poll for controller socket to become available instead of fixed sleep.
 	waitForController(t, dir)
+	if beadsProviderStopOrdered(dir) {
+		t.Error("the city reads as ordered to stop while its controller runs")
+	}
 
 	if !tryStopController(dir, &bytes.Buffer{}) {
 		t.Fatal("tryStopController returned false, expected true")
@@ -200,6 +203,9 @@ func TestControllerShutdown(t *testing.T) {
 	awaitClose(t, done, "runController exit after stop")
 	if exitCode != 0 {
 		t.Errorf("runController exit code = %d, want 0; stderr: %s", exitCode, stderr.String())
+	}
+	if !beadsProviderStopOrdered(dir) {
+		t.Error("the controller was stopped, and the recovery paths were not told of the order")
 	}
 
 	// Agent should have been stopped during shutdown.

@@ -785,9 +785,18 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 		env = withEnvValue(env, "BEADS_ACTOR", actor)
 	}
 
+	comments := newCommentLedger(cityPath, cfg, target, bdPath, bdArgs, env)
+	env, refused := comments.guardClose(bdArgs, env, stderr)
+	if refused {
+		return 1
+	}
+
 	if !stampOwner {
-		code := runBdSubprocess(bdPath, bdArgs, cityPath, target, env, stdout, stderr)
-		maybePrintBdReopenRoutedLine(code, bdArgs, cfg, cityPath, target, guardStore, guardBeads, stdout)
+		added := comments.watchCommentAdd(bdArgs)
+		bdCode := runBdSubprocessTee(bdPath, bdArgs, cityPath, target, env, stdout, stderr, added.savedOutput())
+		code := clearReopenedWorkRecords(bdCode, bdArgs, guardStore, guardBeads, stderr)
+		maybePrintBdReopenRoutedLine(bdCode, bdArgs, cfg, cityPath, target, guardStore, guardBeads, stdout)
+		added.finish(bdCode, stderr)
 		return code
 	}
 	// The owner label travels IN the create (bdCreateOwnerLabel for a single
@@ -1229,7 +1238,7 @@ func resolveBdCity(cityName string) (string, error) {
 	if strings.TrimSpace(cityName) != "" {
 		return validateCityPath(cityName)
 	}
-	ctx, err := resolveContextMode(contextResolutionMode{cityOnly: true})
+	ctx, err := resolveContextMode(cityOnlyResolution)
 	return ctx.CityPath, err
 }
 
