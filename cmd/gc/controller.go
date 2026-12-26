@@ -1009,19 +1009,31 @@ func watchConfigTargets(targets []config.WatchTarget, dirty *atomic.Bool, pokeCh
 	}
 }
 
+// ignoredConfigWatchDirs are the names that never carry configuration, at any
+// depth. They are left out both when a recursive watch is registered
+// (configWatchRegistrar.addPath) and when an event is judged.
+//
+// .gc and .beads are runtime state. .git belongs to git, and gc writes a file
+// of its own there: the receipt of each full check of a cached pack. A reload
+// makes that check, so for a pack cache that is not below a .gc folder,
+// watching .git turns one reload into the next.
+var ignoredConfigWatchDirs = map[string]struct{}{
+	".gc":    {},
+	".beads": {},
+	".git":   {},
+}
+
 func shouldIgnoreConfigWatchEvent(path string) bool {
 	clean := filepath.Clean(path)
 	if clean == "" || clean == "." {
 		return false
 	}
-	sepGC := string(filepath.Separator) + ".gc"
-	sepBeads := string(filepath.Separator) + ".beads"
-	return clean == ".gc" ||
-		clean == ".beads" ||
-		strings.HasSuffix(clean, sepGC) ||
-		strings.HasSuffix(clean, sepBeads) ||
-		strings.Contains(clean, sepGC+string(filepath.Separator)) ||
-		strings.Contains(clean, sepBeads+string(filepath.Separator))
+	for _, part := range strings.Split(filepath.ToSlash(clean), "/") {
+		if _, ok := ignoredConfigWatchDirs[part]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // reloadResult holds the result of a config reload attempt.

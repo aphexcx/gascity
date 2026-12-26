@@ -82,6 +82,11 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- The config watcher leaves `.git` folders out, as it does `.gc` and `.beads`.
+  With a pack cache outside a `.gc` folder, gc's own check of a cached pack
+  wrote a file there and so asked for the next reload. For a pack imported from
+  a local repository, each commit and fetch asked for one.
+
 - Senders no longer wait on the nudge queue's lock behind its dead letters.
   Every enqueue, claim and release re-read the bead of every dead letter with the
   queue locked, up to two seconds each time. A dead letter's bead is now read

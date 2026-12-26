@@ -1145,6 +1145,7 @@ go_test(
         "controller_message_wake_test.go",
         "controller_stop_client_test.go",
         "controller_test.go",
+        "controller_watch_git_test.go",
         "controller_watcher_fd_test.go",
         "converge_scope_store_test.go",
         "convergence_historical_cache_test.go",
