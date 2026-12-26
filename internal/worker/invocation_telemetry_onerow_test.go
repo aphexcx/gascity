@@ -259,6 +259,135 @@ func TestUsageLogRescanAfterConversationRotationWritesNoRow(t *testing.T) {
 	assertOneRowPerRequest(t, fx.sinkPath, 6)
 }
 
+// A sweep can hold session metadata older than the store: the reconcile tick
+// loads its rows once, and a prompt op that lands before the sweep records the
+// same invocations and moves the cursor. The token counters carry no
+// idempotency key, so what the sweep adds again stays counted twice.
+func TestSweepWithOutdatedMetadataCountsEachInvocationOnce(t *testing.T) {
+	reader := setupInvocationMetricsReader(t)
+	fx := newOneRowFixture(t)
+	path := fx.transcript(fx.sessionKey(t))
+	recorded := []map[string]any{
+		usageEntryWithMessageID("a1", "msg-a1", 100, 10, 0, 0),
+		usageEntryWithMessageID("a2", "msg-a2", 200, 20, 0, 0),
+	}
+	writeWorkerTestJSONL(t, path, recorded)
+	outdated, err := fx.store.Get(fx.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.promptOp(t)
+
+	// Nothing new since the prompt op: the sweep has nothing to add.
+	emitted, settled, err := fx.factory.SweepSessionModelUsage(t.Context(), fx.id, outdated.Metadata, time.Now())
+	if emitted != 0 || !settled || err != nil {
+		t.Errorf("sweep behind the prompt op = (%d, %t, %v), want (0, true, nil)", emitted, settled, err)
+	}
+	// One more invocation: the sweep adds that one alone.
+	writeWorkerTestJSONL(t, path, append(recorded, usageEntryWithMessageID("a3", "msg-a3", 400, 40, 0, 0)))
+	emitted, settled, err = fx.factory.SweepSessionModelUsage(t.Context(), fx.id, outdated.Metadata, time.Now())
+	if emitted != 1 || !settled || err != nil {
+		t.Errorf("sweep of one new invocation = (%d, %t, %v), want (1, true, nil)", emitted, settled, err)
+	}
+
+	out := collectInvocationMetrics(t, reader)
+	if got, _ := invocationInt64Total(out, "gc.agent.tokens.input"); got != 700 {
+		t.Errorf("gc.agent.tokens.input = %d, want 700 (100+200+400, each once)", got)
+	}
+	if got, _ := invocationInt64Total(out, "gc.agent.tokens.output"); got != 70 {
+		t.Errorf("gc.agent.tokens.output = %d, want 70 (10+20+40, each once)", got)
+	}
+	assertOneRowPerRequest(t, fx.sinkPath, 3)
+}
+
+// The stored cursor is no guide to a conversation the session has left: it
+// names a message of the new transcript, and reading it against the old one
+// would bill that whole file again. The other way round, a cursor of the old
+// conversation in the record would bill the new one again.
+func TestSweepOfAFormerConversationKeepsTheCursorsApart(t *testing.T) {
+	fx := newOneRowFixture(t)
+	first := fx.transcript(fx.sessionKey(t))
+	writeWorkerTestJSONL(t, first, []map[string]any{
+		usageEntryWithMessageID("a1", "msg-a1", 100, 10, 0, 0),
+	})
+	fx.promptOp(t)
+	outdated, err := fx.store.Get(fx.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeWorkerTestJSONL(t, first, []map[string]any{
+		usageEntryWithMessageID("a1", "msg-a1", 100, 10, 0, 0),
+		usageEntryWithMessageID("a2", "msg-a2", 100, 20, 0, 0),
+	})
+	second := "22222222-2222-4222-8222-222222222222"
+	fx.rotateConversation(t, second)
+	writeWorkerTestJSONL(t, fx.transcript(second), []map[string]any{
+		usageEntryWithMessageID("b1", "msg-b1", 100, 40, 0, 0),
+	})
+	fx.promptOp(t)
+
+	if _, _, err := fx.factory.SweepSessionModelUsageAtPath(t.Context(), fx.id, outdated.Metadata, first, time.Now()); err != nil {
+		t.Fatalf("SweepSessionModelUsageAtPath: %v", err)
+	}
+	assertOneRowPerRequest(t, fx.sinkPath, 3)
+
+	fx.live.pass(t)
+	assertOneRowPerRequest(t, fx.sinkPath, 3)
+}
+
+// getErrStore fails Get once armed, standing in for a transient store fault.
+type getErrStore struct {
+	beads.Store
+	err error
+}
+
+func (s *getErrStore) Get(id string) (beads.Bead, error) {
+	if s.err != nil {
+		return beads.Bead{}, s.err
+	}
+	return s.Store.Get(id)
+}
+
+// Without the stored cursor the sweep cannot tell new from recorded, so it
+// records nothing and leaves the batch to a later pass. A record that is gone
+// has no later cursor and no later pass.
+func TestSweepWhenTheStoredCursorCannotBeRead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err         error
+		wantEmitted int
+	}{
+		"store-fault": {errors.New("injected get failure"), 0},
+		"record-gone": {beads.ErrNotFound, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newOneRowFixture(t)
+			path := fx.transcript(fx.sessionKey(t))
+			writeWorkerTestJSONL(t, path, []map[string]any{
+				usageEntryWithMessageID("a1", "msg-a1", 100, 10, 0, 0),
+			})
+			b, err := fx.store.Get(fx.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			factory, err := NewFactory(FactoryConfig{
+				Store:       &getErrStore{Store: fx.store, err: tc.err},
+				Provider:    runtime.NewFake(),
+				SearchPaths: fx.factory.searchPaths,
+				UsageSink:   usage.NewLocalSink(fx.sinkPath),
+			})
+			if err != nil {
+				t.Fatalf("NewFactory: %v", err)
+			}
+			emitted, settled, err := factory.SweepSessionModelUsageAtPath(t.Context(), fx.id, b.Metadata, path, time.Now())
+			fault := tc.wantEmitted == 0
+			if emitted != tc.wantEmitted || settled == fault || (err != nil) != fault {
+				t.Fatalf("sweep = (%d, %t, %v), want %d emitted, settled=%t", emitted, settled, err, tc.wantEmitted, !fault)
+			}
+			assertOneRowPerRequest(t, fx.sinkPath, tc.wantEmitted)
+		})
+	}
+}
+
 type cancelAfterRecordSink struct {
 	usage.Sink
 	cancel context.CancelFunc

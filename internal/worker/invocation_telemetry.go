@@ -2,12 +2,15 @@ package worker
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/pricing"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -533,9 +536,10 @@ func usagesSinceCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 // miss is transient (a keyed transcript not discovered yet, a keyless codex
 // scan clouded by a transient IO fault, a keyless claude transcript lookup that
 // failed to read the store, a keyless claude session that is UNAMBIGUOUS but whose
-// transcript is not on disk yet, an extraction error, or a sink Record
-// failure) so the caller should retry on a later tick. err is reserved for
-// a sink Record failure; the cursor is then advanced only through the last
+// transcript is not on disk yet, an extraction error, a stored cursor that could
+// not be read, or a sink Record failure) so the caller should retry on a later
+// tick. err is reserved for the last two. A failed cursor read records nothing.
+// After a sink failure the cursor is advanced only through the last
 // successfully recorded entry so the retry resumes at the gap rather than
 // skipping it. Every gate is slog.Debug'd so a fleet-wide zero is attributable in
 // the field instead of silently swallowed.
@@ -572,9 +576,11 @@ func usagesSinceCursor(usages []sessionlog.TailUsage, cursor string) []sessionlo
 //
 // Overlap with the prompt-op seam is safe: both stamp usage.ModelIdempotencyKey,
 // which usage.ReadFacts collapses, so an invocation recorded by both beats folds
-// to one fact. meta is the fresh session-bead metadata (RunID resolution,
-// the session_key, work dir, and cursor all read from it), and now stamps the
-// emitted facts.
+// to one fact. The token and cost counters have no such key, so an outdated
+// cursor in meta is replaced by the stored one before anything is recorded
+// (storedUsageCursor). meta is the caller's copy of the session-bead metadata
+// (RunID resolution, the session_key, and work dir all read from it), and now
+// stamps the emitted facts.
 func (f *Factory) SweepSessionModelUsage(ctx context.Context, id string, meta map[string]string, now time.Time) (emitted int, settled bool, err error) {
 	id = strings.TrimSpace(id)
 	if f == nil || id == "" || meta == nil {
@@ -664,7 +670,33 @@ func (f *Factory) SweepSessionModelUsageAtPath(ctx context.Context, id string, m
 	if strings.TrimSpace(path) == "" {
 		return 0, false, nil
 	}
-	return f.sweepResolvedTranscript(ctx, family, id, meta, path, now, f.manager.PersistInvocationUsageCursor)
+	loadCursor := func() (string, bool, error) { return f.storedUsageCursor(id, meta) }
+	return f.sweepResolvedTranscript(ctx, family, id, meta, path, now, loadCursor, f.manager.PersistInvocationUsageCursor)
+}
+
+// storedUsageCursor returns the invocation-usage cursor the session's record
+// holds now, and whether that record is still meta's conversation. meta is the
+// caller's copy of the record. A prompt operation, often in another gc process,
+// may have recorded usage since and moved the cursor, so the store is asked
+// itself and not a cache of it. A record that is gone or has moved on to another
+// conversation knows nothing of this transcript: the copy's cursor stands.
+func (f *Factory) storedUsageCursor(id string, meta map[string]string) (cursor string, current bool, err error) {
+	held := strings.TrimSpace(meta[sessionpkg.MetadataKeyInvocationUsageCursor])
+	record, err := beads.HandlesFor(f.store).Live.Get(id)
+	if errors.Is(err, beads.ErrNotFound) {
+		return held, false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("reading the invocation usage cursor of session %s: %w", id, err)
+	}
+	heldKey, storedKey := strings.TrimSpace(meta["session_key"]), strings.TrimSpace(record.Metadata["session_key"])
+	if heldKey != "" && storedKey != "" && heldKey != storedKey {
+		return held, false, nil
+	}
+	if stored := strings.TrimSpace(record.Metadata[sessionpkg.MetadataKeyInvocationUsageCursor]); stored != "" {
+		return stored, true, nil
+	}
+	return held, true, nil
 }
 
 // SweepRetiredClaudeUsage makes a final exact-key lookup for a terminal
@@ -685,29 +717,59 @@ func (f *Factory) SweepRetiredClaudeUsage(ctx context.Context, id string, meta m
 	if path == "" {
 		return nil
 	}
-	_, _, err := f.sweepResolvedTranscript(ctx, family, id, meta, path, now, func(_, cursor string) error {
+	loadCursor := func() (string, bool, error) {
+		return strings.TrimSpace(meta[sessionpkg.MetadataKeyInvocationUsageCursor]), true, nil
+	}
+	_, _, err := f.sweepResolvedTranscript(ctx, family, id, meta, path, now, loadCursor, func(_, cursor string) error {
 		meta[sessionpkg.MetadataKeyInvocationUsageCursor] = cursor
 		return nil
 	})
 	return err
 }
 
+// usagePendingSince extracts the transcript's invocations after cursor.
+func (f *Factory) usagePendingSince(family, path, cursor string, meta map[string]string) ([]sessionlog.TailUsage, error) {
+	usages, err := f.Adapter().sessionInvocationUsage(family, path, cursor, meta)
+	if err != nil {
+		return nil, err
+	}
+	return usagesSinceCursor(usages, cursor), nil
+}
+
 // sweepResolvedTranscript owns the post-discovery model-usage sweep shared by
-// the discovery-driven and already-resolved entry points.
-func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string, meta map[string]string, path string, now time.Time, saveCursor func(string, string) error) (emitted int, settled bool, err error) {
+// the discovery-driven and already-resolved entry points. It asks loadCursor for
+// the cursor of record only when meta's own cursor leaves something to record,
+// so a session with no new usage costs no store read. When loadCursor reports
+// that the record is not current, the sweep leaves the record's cursor alone.
+func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string, meta map[string]string, path string, now time.Time,
+	loadCursor func() (cursor string, current bool, err error), saveCursor func(id, cursor string) error,
+) (emitted int, settled bool, err error) {
 	sink := f.usageSink
 	// Read the cursor BEFORE extracting: it bounds how far back the scan
 	// window must reach, so a sweep that falls more than one window behind
 	// still recovers the whole backlog instead of the tail's last few entries.
 	cursor := strings.TrimSpace(meta[sessionpkg.MetadataKeyInvocationUsageCursor])
-	usages, extractErr := f.Adapter().sessionInvocationUsage(family, path, cursor, meta)
+	pending, extractErr := f.usagePendingSince(family, path, cursor, meta)
+	if extractErr == nil && len(pending) > 0 {
+		stored, current, loadErr := loadCursor()
+		if loadErr != nil {
+			return 0, false, loadErr
+		}
+		if !current {
+			saveCursor = nil
+		}
+		if stored != cursor {
+			// Read the transcript again rather than filter the first batch: the
+			// stored cursor may name an invocation appended since that read.
+			pending, extractErr = f.usagePendingSince(family, path, stored, meta)
+		}
+	}
 	if extractErr != nil {
 		// Transient: a torn mid-write tail can fail the parse; retry on a later tick.
 		slog.Debug("model-usage sweep: usage extraction failed; will retry",
 			slog.String("session_id", id), slog.String("provider", family), slog.Any("error", extractErr))
 		return 0, false, nil
 	}
-	pending := usagesSinceCursor(usages, cursor)
 	if len(pending) == 0 {
 		// Swept: the transcript was read and the cursor is already current.
 		return 0, true, nil
@@ -757,7 +819,7 @@ func (f *Factory) sweepResolvedTranscript(ctx context.Context, family, id string
 		emitted++
 		lastRecorded = usageIdentity(u)
 	}
-	if lastRecorded != "" {
+	if lastRecorded != "" && saveCursor != nil {
 		if cursorErr := saveCursor(id, lastRecorded); cursorErr != nil {
 			slog.Debug("model-usage sweep: persisting invocation usage cursor failed; next sweep may re-record",
 				slog.String("session_id", id), slog.Any("error", cursorErr))
