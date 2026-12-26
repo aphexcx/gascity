@@ -377,7 +377,11 @@ LINT_BASE ?= origin/main
 LINT_CHANGED_REF ?= HEAD
 LINT_CHANGED_SCOPE ?= worktree
 LINT_FLAGS ?=
-LINT_GOMEMLIMIT ?= 6GiB
+# Without a limit a lint of the whole tree grows to 15 GB and starves a hosted
+# runner of 16 GB, which GitHub then shuts down. At 8GiB it takes a minute longer;
+# at 6GiB the live heap no longer fits and it takes four and a half. "off" removes
+# the limit, 0 means zero bytes.
+LINT_GOMEMLIMIT ?= 8GiB
 LINT_ENV = GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GOMEMLIMIT=$(LINT_GOMEMLIMIT)
 QUALITY_GATE_GOFLAGS = $$(go env GOFLAGS | sed -E 's/(^|[[:space:]])-mod=[^[:space:]]+//g') -mod=readonly
 # npm dependencies can contain Go packages. Keep them out of repository gates

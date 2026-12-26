@@ -93,8 +93,8 @@ func TestLintTargetsApplyMemoryLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read Makefile: %v", err)
 	}
-	if !strings.Contains(string(makefile), "LINT_GOMEMLIMIT ?= 6GiB") {
-		t.Fatalf("Makefile must default LINT_GOMEMLIMIT to 6GiB")
+	if !strings.Contains(string(makefile), "LINT_GOMEMLIMIT ?= 8GiB") {
+		t.Fatalf("Makefile must default LINT_GOMEMLIMIT to 8GiB")
 	}
 
 	for target, wantLimit := range map[string]string{
