@@ -1488,7 +1488,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, orderTrackingSweepOptions{}, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1554,7 +1554,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, orderTrackingSweepOptions{}, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1618,7 +1618,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, orderTrackingSweepOptions{}, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1692,7 +1692,7 @@ delete_after_close = "1ns"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Hour, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Hour, orderTrackingSweepOptions{}, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1775,7 +1775,7 @@ delete_after_close = "1ns"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Hour, true, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Hour, orderTrackingSweepOptions{includeWisps: true}, nil, &stdout, &stderr)
 	if code == 0 {
 		t.Fatalf("cmdOrderSweepTracking = 0, want failure")
 	}
@@ -1839,7 +1839,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, []string{"cleanup"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, orderTrackingSweepOptions{}, []string{"cleanup"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1899,7 +1899,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, true, false, false, []string{"cleanup"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, orderTrackingSweepOptions{dryRun: true}, []string{"cleanup"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1953,7 +1953,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, orderTrackingSweepOptions{}, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
 	if code == 0 {
 		t.Fatalf("cmdOrderSweepTracking = 0, want failure; stdout: %s stderr: %s", stdout.String(), stderr.String())
 	}
@@ -4379,7 +4379,7 @@ prefix = "ct"
 
 	var stdout, stderr bytes.Buffer
 	// confirm=false: should return 1 and print descriptive message.
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, orderTrackingSweepOptions{}, nil, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions (no confirm) = %d, want 1; stderr: %s stdout: %s", code, stderr.String(), stdout.String())
 	}
@@ -4442,7 +4442,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, orderTrackingSweepOptions{}, nil, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions (count error) = %d, want 1; stderr: %s stdout: %s", code, stderr.String(), stdout.String())
 	}
@@ -4452,12 +4452,8 @@ prefix = "ct"
 	}
 }
 
-// TestPackagedOrderTrackingSweepPassesConfirm pins the packaged core sweep
-// order to --confirm. The order runs unattended every minute, so without the
-// flag the bulk-delete gate fails it on every tick once the backlog passes the
-// threshold — and takes stale-close down with it. Nothing else would catch a
-// regression here until a city's tracking backlog stopped draining.
-func TestPackagedOrderTrackingSweepPassesConfirm(t *testing.T) {
+// The minute order closes stale runs. The retention lane owns closed history.
+func TestPackagedOrderTrackingSweepStaleOnly(t *testing.T) {
 	chdirToRealPackageDir(t)
 	const packOrderPath = "../../internal/bootstrap/packs/core/orders/order-tracking-sweep.toml"
 	var packed struct {
@@ -4471,12 +4467,12 @@ func TestPackagedOrderTrackingSweepPassesConfirm(t *testing.T) {
 	if !strings.Contains(packed.Order.Exec, "gc order sweep-tracking") {
 		t.Fatalf("exec = %q, want a gc order sweep-tracking invocation", packed.Order.Exec)
 	}
-	if !strings.Contains(packed.Order.Exec, "--confirm") {
-		t.Fatalf("exec = %q, want --confirm so the unattended sweep clears the bulk-delete gate", packed.Order.Exec)
+	if !strings.Contains(packed.Order.Exec, "--stale-only") || strings.Contains(packed.Order.Exec, "--confirm") {
+		t.Fatalf("exec = %q, want only stale-close work", packed.Order.Exec)
 	}
 	// The flag the exec line passes must still exist on the command.
-	if flag := newOrderSweepTrackingCmd(io.Discard, io.Discard).Flags().Lookup("confirm"); flag == nil {
-		t.Fatal("gc order sweep-tracking has no --confirm flag, but the packaged order passes one")
+	if flag := newOrderSweepTrackingCmd(io.Discard, io.Discard).Flags().Lookup("stale-only"); flag == nil {
+		t.Fatal("gc order sweep-tracking has no --stale-only flag")
 	}
 }
 
@@ -4547,7 +4543,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, true, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, orderTrackingSweepOptions{confirm: true}, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions (confirm) = %d, want 0; stderr: %s stdout: %s", code, stderr.String(), stdout.String())
 	}
@@ -4666,7 +4662,7 @@ func TestOrderTrackingSweepBehavior(t *testing.T) {
 					t.Fatal(err)
 				}
 				var stdout, stderr bytes.Buffer
-				code := cmdOrderSweepTrackingWithOptions(10*time.Minute, false, tc.dryRun, false, false, nil, &stdout, &stderr)
+				code := cmdOrderSweepTrackingWithOptions(10*time.Minute, orderTrackingSweepOptions{dryRun: tc.dryRun}, nil, &stdout, &stderr)
 				if tc.dryRun && code != 0 || !tc.dryRun && (code != 1 || !strings.Contains(stderr.String(), "21 beads would be deleted")) {
 					t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
 				}
@@ -4778,10 +4774,19 @@ esac
 	t.Setenv("SWEEP_TEST_DIR", dir)
 	t.Setenv("GC_BEADS", "exec:"+provider)
 	var stdout, stderr bytes.Buffer
-	if code := cmdOrderSweepTrackingWithOptions(10*time.Minute, false, false, false, true, nil, &stdout, &stderr); code != 0 {
+	cmd := newOrderSweepTrackingCmd(&stdout, &stderr)
+	cmd.SetArgs([]string{"--stale-only", "--quiet"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("stale-only: %v, stderr %q", err, stderr.String())
+	}
+	staleCalls := readFileString(t, filepath.Join(dir, "calls"))
+	if strings.Count(staleCalls, "list-by-label order-tracking\n") != 1 || strings.Contains(staleCalls, "delete --force") {
+		t.Fatalf("stale-only should issue just the open tracking list, got:\n%s", staleCalls)
+	}
+	if code := cmdOrderSweepTrackingWithOptions(10*time.Minute, orderTrackingSweepOptions{confirm: true}, nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, stderr.String())
 	}
-	calls := readFileString(t, filepath.Join(dir, "calls"))
+	calls := strings.TrimPrefix(readFileString(t, filepath.Join(dir, "calls")), staleCalls)
 	before, after, found := strings.Cut(calls, "delete --force\n")
 	gets := strings.Count(before, "get ct-")
 	trackingLists := strings.Count(calls, "list-by-label order-tracking\n")

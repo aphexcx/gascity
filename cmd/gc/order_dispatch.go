@@ -3502,7 +3502,7 @@ func pruneClosedOrderTracking(store beads.Store, ids []string, candidates map[st
 	warnings := make(retentionRowWarnings)
 	defer warnings.report()
 	deleted := 0
-	var retained []string
+	var retained, other []string
 	var deleteErr error
 	reader := beads.HandlesFor(store).Live
 	for _, id := range ids {
@@ -3515,16 +3515,20 @@ func pruneClosedOrderTracking(store beads.Store, ids []string, candidates map[st
 				continue
 			}
 		}
-		// deleteWorkflowBead is the graph-aware delete (dep unwind) the
+		// deleteClosedOrderRun is the graph-aware delete (dep unwind) the
 		// retention prune uses; it stays raw graph residual. A closed
 		// tracking root can still own OPEN steps — the delete refuses
 		// those rather than stranding them (ga-ejwo1q).
-		if err := deleteWorkflowBead(store, id); err != nil {
+		if err := deleteClosedOrderRun(store, id); err != nil {
 			if warnings.accept(err) {
 				continue
 			}
 			if errors.Is(err, errWorkflowDeleteLiveDescendants) {
 				retained = append(retained, id)
+				continue
+			}
+			if errors.Is(err, errRetentionOtherRecord) {
+				other = append(other, id)
 				continue
 			}
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", id, err))
@@ -3533,6 +3537,7 @@ func pruneClosedOrderTracking(store beads.Store, ids []string, candidates map[st
 		deleted++
 	}
 	logRetainedForLiveDescendants(retained)
+	logRetainedForOtherRecord(other)
 	return deleted, deleteErr
 }
 
@@ -3607,7 +3612,7 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
-	var retained []string
+	var retained, other []string
 	var deleteErr error
 buckets:
 	for _, bucket := range sortedRetentionBucketKeys(byOrder) {
@@ -3637,12 +3642,16 @@ buckets:
 				sweep.cut = true
 				break buckets
 			}
-			if err := deleteWorkflowBead(store, run.ID); err != nil {
+			if err := deleteClosedOrderRun(store, run.ID); err != nil {
 				if warnings.accept(err) {
 					continue
 				}
 				if errors.Is(err, errWorkflowDeleteLiveDescendants) {
 					retained = append(retained, run.ID)
+					continue
+				}
+				if errors.Is(err, errRetentionOtherRecord) {
+					other = append(other, run.ID)
 					continue
 				}
 				deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", run.ID, err))
@@ -3652,6 +3661,7 @@ buckets:
 		}
 	}
 	logRetainedForLiveDescendants(retained)
+	logRetainedForOtherRecord(other)
 	return sweep, deleteErr
 }
 
