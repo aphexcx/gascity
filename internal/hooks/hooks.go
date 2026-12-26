@@ -1477,7 +1477,7 @@ func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
 	if !ok {
 		return existing, false, nil
 	}
-	currentLines, err := homeFoldersFirstClaudeLines()
+	currentLines, err := oldClaudeLines()
 	if err != nil {
 		return nil, false, err
 	}
@@ -1516,8 +1516,8 @@ func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
 // to share an empty matcher or a wrapper that prefixes "gc prime --hook"
 // are left untouched.
 //
-// currentLines is homeFoldersFirstClaudeLines: a command that is one of its
-// keys, whole, becomes the template's line.
+// currentLines is oldClaudeLines: a command that is one of its keys, whole,
+// becomes the template's line.
 func upgradeClaudeHookEntry(event string, entry map[string]any, currentLines map[claudeLine]string) bool {
 	hookCmds, ok := entry["hooks"].([]any)
 	if !ok {
@@ -1589,8 +1589,8 @@ const canonicalGCPathPrefixAppend = `export PATH="$PATH:$HOME/go/bin:$HOME/.loca
 // used when reconstructing a command string. Both forms are recognized on
 // parse; which one round-trips on upgrade depends on which shape the
 // original command already used (shape-preserving upgrades never flip a
-// bare "gc" to "${GC_BIN:-gc}" or vice versa; homeFoldersFirstClaudeLines is
-// no such upgrade, it takes the template's line as it is).
+// bare "gc" to "${GC_BIN:-gc}" or vice versa; oldClaudeLines is no such
+// upgrade, it takes the template's line as it is).
 const (
 	managedGCBinToken      = `${GC_BIN:-gc}`
 	managedGCBinInvocation = `"${GC_BIN:-gc}"`
@@ -1599,13 +1599,12 @@ const (
 // claudeLine is one hook command of a Claude settings file and its event.
 type claudeLine struct{ event, command string }
 
-// homeFoldersFirstClaudeLines maps each of the four lines the Claude template
-// once wrote with canonicalGCPathPrefix and a plain gc to the line the template
-// has today for the same call. The old lines stand here as they were written; the
-// present ones are read from the template, so they are written down once. The
-// call's arguments find the template's line: if the template changes them, the
-// row needs words to find it by.
-var homeFoldersFirstClaudeLines = sync.OnceValues(func() (map[claudeLine]string, error) {
+// oldClaudeLines maps each of the five lines of the Claude template before
+// today's to the line the template has today for the same call. The old lines
+// stand here as they were written; the present ones are read from the template,
+// so they are written down once. The call's arguments find the template's line:
+// if the template changes them, the row needs words to find it by.
+var oldClaudeLines = sync.OnceValues(func() (map[claudeLine]string, error) {
 	data, err := readEmbedded()
 	if err != nil {
 		return nil, err
@@ -1621,13 +1620,14 @@ var homeFoldersFirstClaudeLines = sync.OnceValues(func() (map[claudeLine]string,
 		return nil, fmt.Errorf("parsing the Claude template: %w", err)
 	}
 	lines := map[claudeLine]string{}
-	for _, old := range []struct{ event, env, args string }{
-		{"SessionStart", `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart `, `prime --hook --hook-format codex`},
-		{"PreCompact", ``, `handoff --auto "context cycle"`},
-		{"UserPromptSubmit", ``, `hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`},
-		{"UserPromptSubmit", ``, `hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`},
+	for _, old := range []struct{ event, start, args string }{
+		{"SessionStart", canonicalGCPathPrefix + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc `, `prime --hook --hook-format codex`},
+		{"SessionStart", canonicalGCPathPrefixAppend + managedGCBinInvocation + ` `, `hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset`},
+		{"PreCompact", canonicalGCPathPrefix + `gc `, `handoff --auto "context cycle"`},
+		{"UserPromptSubmit", canonicalGCPathPrefix + `gc `, `hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`},
+		{"UserPromptSubmit", canonicalGCPathPrefix + `gc `, `hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`},
 	} {
-		line := claudeLine{old.event, canonicalGCPathPrefix + old.env + "gc " + old.args}
+		line := claudeLine{old.event, old.start + old.args}
 		for _, entry := range template.Hooks[old.event] {
 			for _, hook := range entry.Hooks {
 				if strings.Contains(hook.Command, old.args) {

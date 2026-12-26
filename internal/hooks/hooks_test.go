@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -57,8 +58,9 @@ func claudeHookEntries(t *testing.T, data []byte, event string) []claudeHookEntr
 }
 
 // claudeSettingsHomeFoldersFirst is, byte for byte, the last Claude template that
-// put the home folders ahead of $PATH and called plain gc. Cities still hold
-// settings files written from it.
+// put the home folders ahead of $PATH and called plain gc in four of its lines; the
+// fifth, slack context-reset, had no guard for a GC_BIN that is gone. Cities still
+// hold settings files written from it.
 const claudeSettingsHomeFoldersFirst = `{
   "skipDangerousModePermissionPrompt": true,
   "enableAllProjectMcpServers": true,
@@ -280,8 +282,8 @@ func TestInstallClaudeSessionStartContextReset(t *testing.T) {
 }
 
 // TestInstallClaudeOverSettingsWithHomeFoldersFirst says what an install does in
-// a city whose settings were written before the template called ${GC_BIN:-gc}:
-// the four old lines get the template's form, in .gc/settings.json and in
+// a city whose settings hold the lines of the template before today's: the five
+// old lines get the template's form, in .gc/settings.json and in
 // hooks/claude.json. A line that is older still gets there in the same install.
 // Everything the city wrote itself stays, and so does the whole of a
 // hooks/claude.json next to a .claude/settings.json, which is the source then. A
@@ -363,6 +365,18 @@ func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
 		stillOlder = replaceOnce(stillOlder, line[0], line[1])
 	}
 
+	contextReset := func(settings string) string {
+		t.Helper()
+		for _, line := range claudeHookLines(t, []byte(settings)) {
+			if strings.Contains(line.Command, "slack context-reset") {
+				return strconv.Quote(line.Command)
+			}
+		}
+		t.Fatalf("no slack context-reset line in the settings:\n%s", settings)
+		return ""
+	}
+	oldContextReset := replaceOnce(template, contextReset(template), contextReset(claudeSettingsHomeFoldersFirst))
+
 	for _, tc := range []struct {
 		name        string
 		files, want map[string]string
@@ -380,6 +394,11 @@ func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
 		{
 			name:  "written by a still older template",
 			files: map[string]string{runtimePath: stillOlder},
+			want:  map[string]string{runtimePath: canonical(template)},
+		},
+		{
+			name:  "old in the slack context-reset line only",
+			files: map[string]string{runtimePath: oldContextReset},
 			want:  map[string]string{runtimePath: canonical(template)},
 		},
 		{
@@ -427,7 +446,7 @@ func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
 // older rewrite of the UserPromptSubmit lines (upgradeManagedPromptHookCommand)
 // compares words and drops a blank that is one too many.
 func TestInstallClaudeLeavesOldLineChangedByOneCharacter(t *testing.T) {
-	lines := claudeHomeFoldersFirstLines(t)
+	lines := oldClaudeTemplateLines(t)
 	for _, line := range lines {
 		for at := 0; at <= len(line.Command); at++ {
 			changed := []string{line.Command[:at] + "x" + line.Command[at:]}
@@ -494,15 +513,12 @@ func assertSameSettings(t *testing.T, where, got, want string) {
 	}
 }
 
-// claudeHomeFoldersFirstLines returns the four lines of the old template that
-// put the home folders ahead of $PATH.
-func claudeHomeFoldersFirstLines(t *testing.T) []claudeHookLine {
+// oldClaudeTemplateLines returns the five lines of the template before today's.
+func oldClaudeTemplateLines(t *testing.T) []claudeHookLine {
 	t.Helper()
-	lines := slices.DeleteFunc(claudeHookLines(t, []byte(claudeSettingsHomeFoldersFirst)), func(line claudeHookLine) bool {
-		return !strings.HasPrefix(line.Command, canonicalGCPathPrefix)
-	})
-	if len(lines) != 4 {
-		t.Fatalf("the old template has %d lines with the home folders first, want 4", len(lines))
+	lines := claudeHookLines(t, []byte(claudeSettingsHomeFoldersFirst))
+	if len(lines) != 5 {
+		t.Fatalf("the old template has %d hook lines, want 5", len(lines))
 	}
 	return lines
 }
