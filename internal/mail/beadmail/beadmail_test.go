@@ -1585,6 +1585,46 @@ func TestReply(t *testing.T) {
 	}
 }
 
+// TestReplyToKeepsTheThread pins that a reply to someone other than the original
+// sender is still an answer to the original, and is routed to nobody else.
+func TestReplyToKeepsTheThread(t *testing.T) {
+	store := beads.NewMemStore()
+	p := New(store)
+	asker, err := store.Create(beads.Bead{
+		Type: session.BeadType, Labels: []string{session.LabelSession},
+		Metadata: map[string]string{"alias": "asker", "session_name": "asker-session"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	question, err := p.Send("asker", "helper", "which one?", "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if question.FromSessionID != asker.ID {
+		t.Fatalf("FromSessionID = %q, want %q", question.FromSessionID, asker.ID)
+	}
+	var replier mail.RedirectedReplier = p
+	reply, err := replier.ReplyTo(question.ID, "helper", "second", "", "this one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.To != "second" || reply.ToSessionID != "" || reply.From != "helper" || reply.Subject != "Re: which one?" {
+		t.Errorf("reply = %+v, want it from helper to second alone", reply)
+	}
+	if reply.ThreadID != question.ThreadID || reply.ReplyTo != question.ID {
+		t.Errorf("thread %q, reply-to %q; want %q, %q", reply.ThreadID, reply.ReplyTo, question.ThreadID, question.ID)
+	}
+	for recipient, want := range map[string]int{"second": 1, "asker": 0} {
+		if inbox, err := p.Inbox(recipient); err != nil || len(inbox) != want {
+			t.Errorf("%s has %d mails (%v), want %d", recipient, len(inbox), err, want)
+		}
+	}
+	if _, err := replier.ReplyTo(question.ID, "helper", "", "", "this one"); err == nil {
+		t.Error("a reply to nobody was stored")
+	}
+}
+
 // TestReplyDerivesSubjectFromOriginal ensures an empty subject is replaced
 // with "Re: <original-subject>", so underlying stores that require a
 // non-empty title (e.g. BdStore → `bd create`) don't reject the reply.
