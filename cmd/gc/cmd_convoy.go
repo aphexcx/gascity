@@ -2439,7 +2439,10 @@ func doConvoyAutocloseWith(store beads.Store, identity string, rec events.Record
 	if err != nil {
 		return
 	}
+	autocloseConvoysForBead(store, identity, rec, bead, stdout)
+}
 
+func autocloseConvoysForBead(store beads.Store, identity string, rec events.Recorder, bead beads.Bead, stdout io.Writer) {
 	seen := make(map[string]bool)
 	if bead.ParentID != "" {
 		parent, err := store.Get(bead.ParentID)
@@ -2449,7 +2452,7 @@ func doConvoyAutocloseWith(store beads.Store, identity string, rec events.Record
 		}
 	}
 
-	trackingConvoys, err := convoycore.TrackingConvoysForItem(store, beadID)
+	trackingConvoys, err := convoycore.TrackingConvoysForItem(store, bead.ID)
 	if err != nil {
 		return
 	}

@@ -179,11 +179,11 @@ const sessionOwnershipBatch = 30000
 // canonical ownership uses the exact same freshness and cross-tier precedence
 // as List itself (never a stale cache Get or single-tier Get).
 //
-// A single batch keeps the store's order. Across batches we restore list
-// order over the union of both legs. Every candidate must come back
-// from the re-read; a candidate it omits is a read that did not finish, so the
-// lookup fails with ErrSessionLookupIncomplete rather than treating that holder
-// as gone.
+// A single batch keeps the store's order. Above 30,000 candidates the
+// merged result uses the requested sort or, by default, bd's order
+// (priority, then newest first), even on stores with a different default.
+// If the re-read omits a candidate, the lookup fails with
+// ErrSessionLookupIncomplete because that holder could still exist.
 func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, key, value string, repair bool) ([]beads.Bead, error) {
 	key = strings.TrimSpace(key)
 	value = strings.TrimSpace(value)

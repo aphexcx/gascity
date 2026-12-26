@@ -16,13 +16,17 @@
 package acceptance_test
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	doltembed "github.com/dolthub/driver/v2"
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 )
 
@@ -92,6 +96,30 @@ func extractBeadID(t *testing.T, jsonOut string) string {
 		t.Fatalf("parsing bd create JSON: %v\nraw: %s", err, jsonOut)
 	}
 	return issue.ID
+}
+
+// overlapWispID seeds the one state bd create refuses to make. The contract
+// fixture uses embedded Dolt, where bd sql is unavailable.
+func overlapWispID(t *testing.T, dir, shared string) {
+	t.Helper()
+	connector, err := doltembed.NewConnector(doltembed.Config{
+		Directory:   filepath.Join(dir, ".beads", "embeddeddolt"),
+		Database:    "ct",
+		CommitName:  "contract",
+		CommitEmail: "contract@example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	_, err = db.ExecContext(t.Context(), "UPDATE wisps SET id = ? WHERE title = 'winning wisp'", shared)
+	// Closing the embedded engine cancels its own background context.
+	if closeErr := db.Close(); closeErr != nil && !errors.Is(closeErr, context.Canceled) {
+		t.Errorf("closing fixture: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("seeding overlapping ID: %v", err)
+	}
 }
 
 // --- Contract tests ---
@@ -396,6 +424,42 @@ func TestBdBasicCRUD(t *testing.T) {
 		}
 		if len(issues) == 0 {
 			t.Fatal("bd list --json returned empty array — expected at least one bead")
+		}
+	})
+
+	t.Run("ListByIDAcrossTiers", func(t *testing.T) {
+		// Keep the deliberately overlapping IDs out of the shared CRUD fixture.
+		dir := initBeadsDir(t)
+		durable := createBead(t, dir, "durable only")
+		createBead(t, dir, "outside the ID filter")
+		shared := createBead(t, dir, "shadowed durable")
+		wisp := extractBeadID(t, requireBD(t, dir, "create", "--json", "--ephemeral", "wisp only"))
+		requireBD(t, dir, "create", "--json", "--ephemeral", "winning wisp")
+		overlapWispID(t, dir, shared)
+
+		out := requireBD(t, dir, "list", "--json", "--all", "--include-infra", "--include-gates",
+			"--include-templates", "--limit", "0", "--id", strings.Join([]string{durable, wisp, shared}, ","))
+		var rows []struct {
+			ID        string `json:"id"`
+			Title     string `json:"title"`
+			Ephemeral bool   `json:"ephemeral"`
+		}
+		idx := strings.Index(out, "[")
+		if idx < 0 {
+			t.Fatalf("bd list --id returned no JSON array:\n%s", out)
+		}
+		if err := json.Unmarshal([]byte(out[idx:]), &rows); err != nil {
+			t.Fatalf("decoding bd list --id: %v\n%s", err, out)
+		}
+		want := map[string]string{durable: "durable only", wisp: "wisp only", shared: "winning wisp"}
+		for _, row := range rows {
+			if title, ok := want[row.ID]; !ok || title != row.Title || row.Ephemeral != (row.ID != durable) {
+				t.Errorf("unexpected row from bd list --id: %+v", row)
+			}
+			delete(want, row.ID)
+		}
+		if len(want) != 0 {
+			t.Errorf("bd list --id omitted %v", want)
 		}
 	})
 

@@ -14,6 +14,22 @@ import (
 	"github.com/gastownhall/gascity/internal/coordclass"
 )
 
+func TestWispAutocloseLeavesOpenParentAttachmentsAlone(t *testing.T) {
+	store := beads.NewMemStore()
+	parent, err := store.Create(beads.Bead{Title: "open parent"})
+	requireNoError(t, err)
+	child, err := store.Create(beads.Bead{Title: "attachment", Type: "molecule", ParentID: parent.ID})
+	requireNoError(t, err)
+
+	var stdout bytes.Buffer
+	doWispAutocloseWith(store, "", parent.ID, &stdout, beads.GraphStore{Store: store})
+	got, err := store.Get(child.ID)
+	requireNoError(t, err)
+	if got.Status != "open" {
+		t.Errorf("attachment status = %q, want open", got.Status)
+	}
+}
+
 func TestWispAutocloseClosesOpenMolecule(t *testing.T) {
 	store := beads.NewMemStore()
 	_, _ = store.Create(beads.Bead{Title: "work item"})                                // gc-1
