@@ -27,12 +27,13 @@ import (
 // is "<local city>/<identity>", and --from overrides it verbatim.
 
 // remoteMailIdentity returns the identity part of the default remote sender:
-// the exec order this runs in, else the first non-empty of GC_ALIAS, GC_AGENT,
-// GC_SESSION_ID, else "human". The alias/agent names lead because they are
-// meaningful to a peer city; a bare session id (the local default, see
-// defaultMailIdentityCandidates) is opaque outside the city that minted it.
-func remoteMailIdentity() string {
-	if order := orderMailSender(); order != "" {
+// the exec order of the local city this runs in, else the first non-empty of
+// GC_ALIAS, GC_AGENT, GC_SESSION_ID, else "human". The alias/agent names lead
+// because they are meaningful to a peer city; a bare session id (the local
+// default, see defaultMailIdentityCandidates) is opaque outside the city that
+// minted it.
+func remoteMailIdentity(cityPath string, cfg *config.City) string {
+	if order := orderMailSender(cityPath, cfg, io.Discard); order != "" {
 		return order
 	}
 	for _, k := range []string{"GC_ALIAS", "GC_AGENT", "GC_SESSION_ID"} {
@@ -43,24 +44,23 @@ func remoteMailIdentity() string {
 	return "human"
 }
 
-// localCityNameForRemoteMail returns the effective name of the LOCAL city the
+// localCityForRemoteMail returns the path and config of the LOCAL city the
 // caller is operating from (explicit city env, then cwd discovery), or "" when
 // no local city is discoverable. It never consults the remote target.
-func localCityNameForRemoteMail() string {
-	var cityPath string
+func localCityForRemoteMail() (cityPath string, cfg *config.City) {
 	if ctx, handled, err := resolveContextFromCityEnv(contextResolutionMode{}); handled && err == nil {
 		cityPath = ctx.CityPath
 	} else if ctx, err := resolveContextFromDir(contextResolutionMode{}); err == nil {
 		cityPath = ctx.CityPath
 	}
 	if cityPath == "" {
-		return ""
+		return "", nil
 	}
 	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
 	if err != nil {
 		cfg = nil
 	}
-	return strings.TrimSpace(loadedCityName(cfg, cityPath))
+	return cityPath, cfg
 }
 
 // remoteMailSender resolves the sender for a remote mail mutation: an explicit
@@ -76,8 +76,12 @@ func remoteMailSender(from string) string {
 	if from = strings.TrimSpace(from); from != "" {
 		return from
 	}
-	id := remoteMailIdentity()
-	if city := localCityNameForRemoteMail(); city != "" {
+	cityPath, cfg := localCityForRemoteMail()
+	id := remoteMailIdentity(cityPath, cfg)
+	if cityPath == "" {
+		return id
+	}
+	if city := strings.TrimSpace(loadedCityName(cfg, cityPath)); city != "" {
 		return city + "/" + id
 	}
 	return id
@@ -196,6 +200,9 @@ func (r mailReplyResolver) target(original mail.Message, providerLocal bool, std
 		qualified && (city == "" || recipient == "" || strings.Contains(original.From, "//") || strings.HasSuffix(recipient, "/") || strings.HasPrefix(recipient, "-")) {
 		return nil, "", unresolvable()
 	}
+	if err := mail.CheckReplyTo(original.From); err != nil {
+		return nil, "", err
+	}
 	if !qualified {
 		// Exec providers own their local recipient namespace. Only the provider
 		// can resolve or refuse an unqualified return address.
@@ -203,9 +210,6 @@ func (r mailReplyResolver) target(original mail.Message, providerLocal bool, std
 			return nil, "", nil
 		}
 		recipient = original.From
-	}
-	if isOrderActor(original.From) {
-		return nil, "", fmt.Errorf("the mail is from %s, an order, which has no mailbox to reply to", original.From)
 	}
 	hint := func(name string) string {
 		return shellquote.Join([]string{"gc", "--context", name, "mail", "send", recipient})

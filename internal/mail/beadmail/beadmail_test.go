@@ -1650,6 +1650,48 @@ func TestReply(t *testing.T) {
 	}
 }
 
+// TestReplyToAnOrderIsRefused pins that no reply is stored for the sender of an
+// order's mail, which has no mailbox, whether the order is this city's or
+// another's. An agent of a rig whose name looks like an order's is no order.
+func TestReplyToAnOrderIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		from    string
+		refused bool
+	}{
+		{"order:reaper", true},
+		{"alpha/order:reaper", true},
+		{"k1/alpha/order:reaper", true},
+		{"order:forge/worker", false},
+		{"reorder:desk", false},
+	} {
+		t.Run(tc.from, func(t *testing.T) {
+			store := beads.NewMemStore()
+			p := New(store)
+			original, err := p.Send(tc.from, "human", "Anomalies", "Look here")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := p.Reply(original.ID, "human", "", "An answer")
+			stored, listErr := store.List(beads.ListQuery{Type: "message", TierMode: beads.TierBoth})
+			if listErr != nil {
+				t.Fatal(listErr)
+			}
+			if !tc.refused {
+				if err != nil || reply.To != tc.from {
+					t.Fatalf("Reply = %+v, %v; want it stored for %s", reply, err, tc.from)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "the mail is from "+tc.from+", an order, which has no mailbox to reply to") {
+				t.Errorf("Reply = %+v, %v; want it refused as an order's", reply, err)
+			}
+			if len(stored) != 1 {
+				t.Errorf("messages stored = %d, want the original alone", len(stored))
+			}
+		})
+	}
+}
+
 // TestReplyDerivesSubjectFromOriginal ensures an empty subject is replaced
 // with "Re: <original-subject>", so underlying stores that require a
 // non-empty title (e.g. BdStore → `bd create`) don't reject the reply.

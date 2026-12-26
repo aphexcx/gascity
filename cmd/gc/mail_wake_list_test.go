@@ -1041,13 +1041,16 @@ func TestMailWakeSenderIdentity(t *testing.T) {
 		{"pool worker", "author-two", poolWorker, "", true},
 		{"human", "human", "", "", true},
 		{"an order, listed with human", "order:reaper", "", "", true},
+		{"a name that no order has", "order:nonexistent", "", "", false},
 		{"alias collision", "source", other, "", false},
 		{"unresolved", "source", "", "", false},
 		{"reserved", "controller", "", listed, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stderr bytes.Buffer
-			wake := newLocalMailWake(t.TempDir(), cfg, store, store, beadmail.New(store), tc.sender, tc.resolved, "gc mail send", &stderr, time.Now)
+			cityPath := t.TempDir()
+			writeCityOrder(t, cityPath, "reaper")
+			wake := newLocalMailWake(cityPath, cfg, store, store, beadmail.New(store), tc.sender, tc.resolved, "gc mail send", &stderr, time.Now)
 			var notified bool
 			if wake != nil {
 				notified = wake(mail.Message{From: tc.sender, FromSessionID: tc.stored, To: reader, ID: "message"})

@@ -778,15 +778,17 @@ func TestCmdMailSendFromControllerCreatesMessage(t *testing.T) {
 // controller itself inherited, for the mail is not that session's.
 func TestCmdMailSendInAnOrderNamesTheOrder(t *testing.T) {
 	for _, tc := range []struct {
-		name, order, alias, want string
+		name, order, alias, config, want string
 	}{
-		{"controller with no identity", "renudge-stale-human-gates", "", "order:renudge-stale-human-gates"},
-		{"controller started by a session", "reaper", "mayor", "order:reaper"},
-		{"no order", "", "", "human"},
+		{"controller with no identity", "renudge-stale-human-gates", "", "", "order:renudge-stale-human-gates"},
+		{"controller started by a session", "reaper", "mayor", "", "order:reaper"},
+		// The controller runs the city's orders in spite of such an override.
+		{"an override names no order", "reaper", "", "[[orders.overrides]]\nname = \"gone\"\ninterval = \"1h\"\n", "order:reaper"},
+		{"no order", "", "", "", "human"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath := t.TempDir()
-			if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"+tc.config), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			for key, value := range map[string]string{
@@ -796,6 +798,7 @@ func TestCmdMailSendInAnOrderNamesTheOrder(t *testing.T) {
 				t.Setenv(key, value)
 			}
 			if tc.order != "" {
+				writeCityOrder(t, cityPath, tc.order)
 				target := execStoreTarget{ScopeRoot: cityPath, ScopeKind: "city", Prefix: "gc"}
 				env, err := orderExecEnvWithError(cityPath, nil, target, orders.Order{Name: tc.order}, nil)
 				if err != nil {
@@ -822,6 +825,77 @@ func TestCmdMailSendInAnOrderNamesTheOrder(t *testing.T) {
 				t.Fatalf("sender = %q, want %q", got.Message.From, tc.want)
 			}
 		})
+	}
+}
+
+// TestCmdMailSendRefusesATypedOrderName pins that --from cannot claim an
+// order's name, neither one that no order of the city has nor a real one:
+// nothing is stored, and the refusal is that of any other unknown sender.
+func TestCmdMailSendRefusesATypedOrderName(t *testing.T) {
+	cityPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeCityOrder(t, cityPath, "reaper")
+	for key, value := range map[string]string{
+		"GC_BEADS": "file", "GC_MAIL": "", "GC_CITY": cityPath,
+		"GC_SESSION_ID": "", "GC_ALIAS": "", "GC_AGENT": "", "BEADS_ACTOR": "",
+	} {
+		t.Setenv(key, value)
+	}
+	for _, from := range []string{"order:nonexistent", "order:reaper"} {
+		t.Run(from, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := cmdMailSendJSON([]string{"human"}, false, false, from, "", "Subject", "Body", "", false, &stdout, &stderr)
+			if code != 1 || !strings.Contains(stderr.String(), "invalid sender \""+from+"\"") {
+				t.Errorf("send --from %s = %d, stdout %q, stderr %q; want exit 1 and an invalid sender", from, code, stdout.String(), stderr.String())
+			}
+			store, err := openCityStoreAt(cityPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, err := store.List(beads.ListQuery{Type: "message", TierMode: beads.TierBoth, AllowScan: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, message := range stored {
+				t.Errorf("stored a mail from %s: %+v", message.From, message)
+			}
+		})
+	}
+}
+
+// TestSessionKeepsItsNameOverAnUnknownOrder pins the sender of a session whose
+// environment holds the name of an order that the city does not have: the
+// session, inside the city and to another city.
+func TestSessionKeepsItsNameOverAnUnknownOrder(t *testing.T) {
+	clearRemoteMailIdentityEnv(t)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_MAIL", "")
+	seedLocalCity(t)
+	cityPath := os.Getenv("GC_CITY")
+	writeCityOrder(t, cityPath, "reaper")
+	store, err := openCityStoreAt(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, err := store.Create(beads.Bead{Type: session.BeadType, Labels: []string{session.LabelSession}, Metadata: map[string]string{"alias": "sky", "session_name": "sky-1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadCityConfig(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_SESSION_ID", live.ID)
+	t.Setenv("BEADS_ACTOR", "order:nonexistent")
+
+	var stderr bytes.Buffer
+	if sender, ok := resolveDefaultMailSenderForCommand(cityPath, cfg, store, &stderr, "gc mail send"); !ok || sender != "sky" {
+		t.Errorf("sender inside the city = %q, %t (stderr %q), want sky", sender, ok, stderr.String())
+	}
+	if sender := remoteMailSender(""); sender != "alpha/"+live.ID {
+		t.Errorf("sender to another city = %q, want alpha/%s", sender, live.ID)
 	}
 }
 

@@ -989,27 +989,31 @@ func defaultMailIdentity() string {
 	return defaultMailIdentityCandidates()[0]
 }
 
-// orderMailSender returns the exec order this command runs in, or "". It comes
+// orderMailSender returns the exec order this command runs in, "order:<name>",
+// or "". The order runner puts that name in BEADS_ACTOR, a variable any process
+// can hold, so it counts only when the city has an order of that name. It comes
 // before a session's identity, which the order's process may have inherited
 // from whoever started the controller.
-func orderMailSender() string {
-	if actor := strings.TrimSpace(os.Getenv("BEADS_ACTOR")); isOrderActor(actor) {
-		return actor
+func orderMailSender(cityPath string, cfg *config.City, stderr io.Writer) string {
+	actor := strings.TrimSpace(os.Getenv("BEADS_ACTOR"))
+	known, err := isCityOrderSender(cityPath, cfg, actor)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc mail: cannot tell whether %s is an order of this city, not sending as it: %v\n", actor, err) //nolint:errcheck // best-effort stderr
 	}
-	return ""
+	if !known {
+		return ""
+	}
+	return actor
 }
 
 const controllerMailIdentity = "controller"
 
-// reservedMailSenderIdentity returns the senders that are no session and are
-// not looked up as one: human, the controller, and the exec orders.
 func reservedMailSenderIdentity(identifier string) (string, bool) {
-	normalized := normalizeNamedSessionTarget(identifier)
-	switch {
-	case normalized == "" || normalized == "human":
+	switch normalizeNamedSessionTarget(identifier) {
+	case "", "human":
 		return "human", true
-	case normalized == controllerMailIdentity || isOrderActor(normalized):
-		return normalized, true
+	case controllerMailIdentity:
+		return controllerMailIdentity, true
 	default:
 		return "", false
 	}
@@ -1163,7 +1167,7 @@ func resolveMailRecipientIdentityCached(cityPath string, cfg *config.City, sessS
 	} else if matched {
 		return target.display, nil
 	}
-	if normalized := normalizeNamedSessionTarget(identifier); normalized == controllerMailIdentity || isOrderActor(normalized) {
+	if normalizeNamedSessionTarget(identifier) == controllerMailIdentity {
 		return "", session.ErrSessionNotFound
 	}
 	return resolveMailIdentityWithConfigCached(cityPath, cfg, sessStore, identifier, cache)
@@ -1451,7 +1455,7 @@ func resolveDefaultMailSenderForCommandCached(cityPath string, cfg *config.City,
 }
 
 func resolveDefaultMailSenderForCommandCachedID(cityPath string, cfg *config.City, sessStore beads.Store, stderr io.Writer, cmdName string, cache *mailIdentitySessionCache, resolvedID *string) (string, bool) {
-	if order := orderMailSender(); order != "" {
+	if order := orderMailSender(cityPath, cfg, stderr); order != "" {
 		return order, true
 	}
 	candidates := defaultMailIdentityCandidates()
@@ -1996,6 +2000,12 @@ func cmdMailSend(args []string, notify bool, all bool, from string, to string, s
 // [mail.DedupSender] capability so a repeating notifier keeps at most one live
 // copy; an empty dedupKey sends unconditionally.
 func cmdMailSendJSON(args []string, notify bool, all bool, from string, to string, subject string, message string, dedupKey string, jsonOut bool, stdout, stderr io.Writer) int {
+	// An order's mail carries its name by itself (orderMailSender), so a typed
+	// one is a claim. It is refused before the mail can go anywhere.
+	if mail.IsOrderSender(from) {
+		fmt.Fprintf(stderr, "gc mail send: invalid sender %q: only mail that an order's script sends without --from carries an order's name\n", from) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	// Remote city: forward the mutation over the control plane before any local
 	// provider/store work (mirrors gc sling). A "no city discoverable" error is
 	// deferred to the local path so it reports exactly as before; a genuine
@@ -2058,7 +2068,7 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 				return 1
 			}
 		} else {
-			sender = firstNonEmpty(orderMailSender(), defaultMailIdentity())
+			sender = firstNonEmpty(orderMailSender(cityPath, cfg, stderr), defaultMailIdentity())
 		}
 	} else if sender != "human" && store != nil {
 		sender, err = resolveMailIdentityWithConfigCachedID(cityPath, cfg, sessStore, sender, idCache, &senderID)
@@ -2583,7 +2593,8 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 	if err != nil && !getUnsupported {
 		return mailReplyError("mail_reply_failed", err, jsonOut, stdout, stderr)
 	}
-	sender := firstNonEmpty(orderMailSender(), defaultMailIdentity())
+	sender := defaultMailIdentity()
+	inOrder := mail.IsOrderSender(os.Getenv("BEADS_ACTOR"))
 	providerName := mailProviderName()
 	execProvider := strings.HasPrefix(providerName, "exec:")
 	providerLocal := execProvider && !strings.Contains(original.From, "/")
@@ -2592,7 +2603,7 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 	var cfg *config.City
 	var configErr error
 	var notifySetupErr error
-	if sender != "human" || notify || (!providerLocal && original.From != "human") {
+	if sender != "human" || inOrder || notify || (!providerLocal && original.From != "human") {
 		switch {
 		case execProvider:
 			var err error
@@ -2637,17 +2648,19 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 		if err != nil {
 			return mailReplyError("mail_reply_failed", err, jsonOut, stdout, stderr)
 		}
-		from := loadedCityName(cfg, cityPath) + "/" + remoteMailIdentity()
+		from := loadedCityName(cfg, cityPath) + "/" + remoteMailIdentity(cityPath, cfg)
 		rec := cliFactoryEventsRecorder(cityPath, cfg)
 		return sendRemoteReply(c, target, rec, args[0], recipient, from, mail.ReplySubject(subject, original.Subject, body), body, notify, jsonOut, stdout, stderr)
 	}
 	var senderID string
-	if sender != "human" && sessions != nil {
+	if (sender != "human" || inOrder) && sessions != nil {
 		resolved, ok := resolveDefaultMailSenderForCommandCachedID(cityPath, cfg, sessions, stderr, "gc mail reply", nil, &senderID)
 		if !ok {
 			return 1
 		}
 		sender = resolved
+	} else if inOrder {
+		sender = firstNonEmpty(orderMailSender(cityPath, cfg, stderr), sender)
 	}
 	rec := openCityRecorder(stderr)
 	var nf nudgeFunc

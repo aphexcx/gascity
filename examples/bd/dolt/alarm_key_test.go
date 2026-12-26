@@ -171,7 +171,8 @@ func TestDoctorReplacesTheAdvisoryItSwept(t *testing.T) {
 }
 
 // TestCompactAlertNamesTheOrderThatCompacts pins the sender of the quarantine
-// alert when an order runs the compaction.
+// alert when an order runs the compaction: the alert goes out without --from, so
+// gc names the order, or the caller when no order of the city has that name.
 func TestCompactAlertNamesTheOrderThatCompacts(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	env := []string{"GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500", "BEADS_ACTOR=order:mol-dog-compactor"}
@@ -185,7 +186,7 @@ func TestCompactAlertNamesTheOrderThatCompacts(t *testing.T) {
 		t.Fatalf("stale pending push succeeded without a review:\n%s", out)
 	}
 	log := readCompactGCLog(t, fixture)
-	if got := compactGCLogLinesWithPrefix(log, "gc mail send mayor --from order:mol-dog-compactor -s "); len(got) != 1 {
-		t.Fatalf("alerts from the order = %q, want 1:\n%s", got, log)
+	if got := compactGCLogLinesWithPrefix(log, "gc mail send mayor -s "); len(got) != 1 {
+		t.Fatalf("alerts that leave the sender to gc = %q, want 1:\n%s", got, log)
 	}
 }

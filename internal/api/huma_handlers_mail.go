@@ -866,6 +866,11 @@ func (s *Server) humaHandleMailReply(ctx context.Context, input *MailReplyInput)
 			if mp == nil {
 				return mail.Message{}, apierr.MailNotFound.Msg("message " + id + " not found")
 			}
+			if original, getErr := mp.Get(id); getErr == nil {
+				if refusal := mail.CheckReplyTo(original.From); refusal != nil {
+					return mail.Message{}, apierr.InvalidRequest.Msg(refusal.Error())
+				}
+			}
 
 			sent, replyErr := mp.Reply(id, input.Body.From, input.Body.Subject, input.Body.Body)
 			telemetry.RecordMailOp(ctx, "reply", replyErr)
