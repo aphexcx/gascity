@@ -51,16 +51,12 @@ func requireBlockedRepairTools(t *testing.T) string {
 	return bd
 }
 
-func newBlockedRepairFixture(t *testing.T, bdPath string, overBlock bool) blockedRepairFixture {
+// newEmbeddedBdWorkspace initializes an embedded bd store with a home of its own
+// and returns its directory and a runner that keeps the caller's bd settings out.
+func newEmbeddedBdWorkspace(t *testing.T, bdPath, prefix string) (string, beads.CommandRunner) {
 	t.Helper()
-	root := t.TempDir()
-	home := filepath.Join(root, "home")
-	dir := filepath.Join(root, "ws")
-	for _, d := range []string{home, dir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// dolt's own background child may still write below the home at cleanup.
+	home, dir := doltIdentityHomeDir(t), t.TempDir()
 	if err := writeTestGitIdentity(home); err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +74,31 @@ func newBlockedRepairFixture(t *testing.T, bdPath string, overBlock bool) blocke
 		"BD_EXPORT_AUTO":     "false",
 		"BEADS_ACTOR":        "gc-test",
 	})
+	for _, args := range [][]string{
+		{"git", "init", "-q", "."},
+		{"bd", "init", "-p", prefix, "--quiet", "--skip-hooks"},
+	} {
+		if out, err := run(dir, args[0], args[1:]...); err != nil {
+			t.Fatalf("%s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+	return dir, run
+}
+
+// embeddedDoltDir returns the database directory of an embedded bd store, where
+// the dolt program works on the same rows.
+func embeddedDoltDir(t *testing.T, dir string) string {
+	t.Helper()
+	dbDirs, err := filepath.Glob(filepath.Join(dir, ".beads", "embeddeddolt", "*", ".dolt"))
+	if err != nil || len(dbDirs) != 1 {
+		t.Fatalf("embedded dolt database: %v %v", dbDirs, err)
+	}
+	return filepath.Dir(dbDirs[0])
+}
+
+func newBlockedRepairFixture(t *testing.T, bdPath string, overBlock bool) blockedRepairFixture {
+	t.Helper()
+	dir, run := newEmbeddedBdWorkspace(t, bdPath, "rb")
 	must := func(dir string, name string, args ...string) string {
 		t.Helper()
 		out, err := run(dir, name, args...)
@@ -90,8 +111,6 @@ func newBlockedRepairFixture(t *testing.T, bdPath string, overBlock bool) blocke
 		t.Helper()
 		return parseCreatedBeadID(t, must(dir, "bd", "create", "--json", title, "-t", "task"))
 	}
-	must(dir, "git", "init", "-q", ".")
-	must(dir, "bd", "init", "-p", "rb", "--quiet", "--skip-hooks")
 	blocker := create("blocker")
 	blocked := create("blocked")
 	related := create("relates to blocked")
@@ -109,11 +128,7 @@ func newBlockedRepairFixture(t *testing.T, bdPath string, overBlock bool) blocke
 
 	// Migration 0059's dropped d.type predicate, applied by hand: flag the two
 	// non-blocking dependents blocked and commit, as the migration does.
-	dbDirs, err := filepath.Glob(filepath.Join(dir, ".beads", "embeddeddolt", "*", ".dolt"))
-	if err != nil || len(dbDirs) != 1 {
-		t.Fatalf("embedded dolt database: %v %v", dbDirs, err)
-	}
-	db := filepath.Dir(dbDirs[0])
+	db := embeddedDoltDir(t, dir)
 	must(db, "dolt", "sql", "-q", "UPDATE issues SET is_blocked = 1 WHERE id IN ('"+related+"', '"+found+"')")
 	must(db, "dolt", "add", "-A")
 	must(db, "dolt", "commit", "-m", "simulate beads#7037 over-blocking")
