@@ -106,7 +106,7 @@ func TestRigSSHKeepaliveCheck_WarmupEligible(t *testing.T) {
 	}
 }
 
-func TestSessionSSHCommandCheckNamesWrappersWithoutKeepalive(t *testing.T) {
+func TestSessionSSHCommandCheckNamesRepositoriesWithoutGCsKeepalive(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	repo := func(sshCommand string) string {
@@ -122,9 +122,8 @@ func TestSessionSSHCommandCheckNamesWrappersWithoutKeepalive(t *testing.T) {
 		t.Fatal(err)
 	}
 	quietRigs := []config.Rig{
-		{Name: "plain", Path: repo("ssh -i /k")},
+		{Name: "bare", Path: repo("ssh")},
 		{Name: "unset", Path: repo("")},
-		{Name: "own-keepalive", Path: repo("/opt/wrapper -o ServerAliveInterval=20")},
 		{Name: "missing", Path: filepath.Join(t.TempDir(), "missing")},
 	}
 
@@ -138,17 +137,21 @@ func TestSessionSSHCommandCheckNamesWrappersWithoutKeepalive(t *testing.T) {
 			cityPath: repo(""), rigs: quietRigs, status: StatusOK,
 			want: []string{"no custom core.sshCommand"},
 		},
-		"wrappers of the city and a rig": {
+		"commands of the city and three rigs": {
 			cityPath: repo("/opt/city-wrapper"),
-			rigs:     append([]config.Rig{{Name: "app", Path: repo("/opt/app-wrapper")}}, quietRigs...),
-			status:   StatusOK,
-			want:     []string{"without an SSH keepalive", `city ("/opt/city-wrapper")`, `rig "app" ("/opt/app-wrapper")`},
+			rigs: append([]config.Rig{
+				{Name: "app", Path: repo("/opt/app-wrapper")},
+				{Name: "keyed", Path: repo("ssh -i /made-up/key")},
+				{Name: "stamped", Path: repo(git.SSHKeepaliveCommand())},
+			}, quietRigs...),
+			status: StatusOK,
+			want:   []string{`gc adds no SSH keepalive to: city, rig "app", rig "keyed", rig "stamped"`},
 		},
 		"unreadable repository beside a wrapper": {
 			cityPath: repo("/opt/city-wrapper"),
 			rigs:     []config.Rig{{Name: "broken", Path: broken}},
 			status:   StatusWarning,
-			want:     []string{`could not read core.sshCommand: rig "broken"`, `city ("/opt/city-wrapper")`},
+			want:     []string{`could not read core.sshCommand: rig "broken" (git exited with status 128)`, "gc adds no SSH keepalive to: city"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -163,7 +166,40 @@ func TestSessionSSHCommandCheckNamesWrappersWithoutKeepalive(t *testing.T) {
 			}
 			for _, rig := range quietRigs {
 				if strings.Contains(r.Message, rig.Name) {
-					t.Errorf("message = %q names rig %q, which has no wrapper without a keepalive", r.Message, rig.Name)
+					t.Errorf("message = %q names rig %q, which has no ssh command of its own", r.Message, rig.Name)
+				}
+			}
+		})
+	}
+}
+
+// Whatever a repository writes into core.sshCommand can hold a secret, so no
+// check shows any part of it.
+func TestSSHChecksNeverShowACommand(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	rigPath := initGitRepoOnBranch(t, "main")
+	writePrePush(t, rigPath, "#!/bin/sh\nexec make test-fast-parallel\n")
+	runGitForRigRootBranchTest(t, rigPath, "config", "core.sshCommand", "TOKEN=plumeria /opt/quillfeather --as marzipan")
+	rig := config.Rig{Name: "app", Path: rigPath}
+	unread := config.Rig{Name: "broken", Path: initGitRepoOnBranch(t, "main")}
+	if err := os.WriteFile(filepath.Join(unread.Path, ".git", "config"), []byte("[core]\n\tsshCommand = \"/opt/quillfeather --as marzipan\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, check := range []Check{NewRigSSHKeepaliveCheck(rig), NewSessionSSHCommandCheck(rigPath, []config.Rig{rig, unread})} {
+		t.Run(check.Name(), func(t *testing.T) {
+			r := check.Run(&CheckContext{})
+			if !strings.Contains(r.Message, `rig "app"`) {
+				t.Errorf("message = %q, want it to name the rig", r.Message)
+			}
+			shown := strings.Join(append([]string{r.Message, r.FixHint, r.FixError}, r.Details...), "\n")
+			if err := check.Fix(&CheckContext{}); err != nil {
+				shown += "\n" + err.Error()
+			}
+			for _, secret := range []string{"plumeria", "quillfeather", "marzipan", unread.Path} {
+				if strings.Contains(shown, secret) {
+					t.Errorf("the check shows %q:\n%s", secret, shown)
 				}
 			}
 		})
