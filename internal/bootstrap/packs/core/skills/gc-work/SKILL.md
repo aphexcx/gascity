@@ -19,13 +19,17 @@ rig it belongs to.
 
 Use `gc rig list` to see rig names, paths, and prefixes.
 
-Every `gc bd` command uses the first store that matches: the rig given with
-`--rig`, the city (HQ) store with `--city`, the store that holds a bead ID given
-as an argument (`--parent <id>` counts), the rig that `-C <dir>` is in, the rig
-named by `GC_RIG`, the rig the current directory is in, the city store. Every
-rig agent has `GC_RIG` set, so its bare `gc bd create` lands in its own rig
-whatever the current directory is. The `gc-rigs` skill says when a directory is
-in a rig.
+Every `gc bd` command works from the first store that matches: the rig given
+with `--rig`, the city (HQ) store with `--city`, the store that holds a bead ID
+given as an argument (`--parent <id>` counts), the rig that `-C <dir>` is in, the
+rig named by `GC_RIG` when it is set, the rig the current directory is in, the
+city store. bd's own selectors, `-C` among them, can still open another store.
+The `gc-rigs` skill lists them and says when a directory is in a rig.
+
+The controller sets `GC_RIG` for the rig agents it starts, so their bare
+`gc bd create` lands in their own rig, whatever the current directory is. A
+session started directly, with no controller running, may not have `GC_RIG`. Pass
+`--rig` when you create work for a rig.
 
 ## Creating work
 
