@@ -628,7 +628,8 @@ var runnerSubcommands = map[string]struct{}{
 	"run": {}, "exec": {}, "x": {},
 }
 
-const maxProcessDescendantDepth = 10
+// Count edges from the pane PID (depth zero) to the last matched child.
+const maxProcessDescendantDepth = 11
 
 func isSupportedShell(command string) bool {
 	for _, shell := range supportedShells {
@@ -827,7 +828,7 @@ func (s processSnapshot) processMatchesNames(pid string, names map[string]struct
 }
 
 func (s processSnapshot) hasDescendantWithNames(pid string, names map[string]struct{}, depth int) bool {
-	if len(names) == 0 || depth > maxProcessDescendantDepth {
+	if len(names) == 0 || depth >= maxProcessDescendantDepth {
 		return false
 	}
 	for _, childPID := range s.children[pid] {

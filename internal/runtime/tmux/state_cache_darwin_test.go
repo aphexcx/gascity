@@ -4,6 +4,7 @@ package tmux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,57 @@ import (
 	"strings"
 	"testing"
 )
+
+// Expire at the first argv probe, after the initial context check. A real
+// sub-millisecond timeout can expire on either side of the sysctl call.
+type argvDeadline struct {
+	context.Context
+	checked bool
+}
+
+func (d *argvDeadline) Err() error {
+	if !d.checked {
+		d.checked = true
+		return nil
+	}
+	return context.DeadlineExceeded
+}
+
+func TestDarwinArgvDeadlinePreservesRunningPane(t *testing.T) {
+	pid := strconv.Itoa(os.Getpid())
+	snap, err := fetchProcessSnapshotForPanes(&argvDeadline{Context: t.Context()}, []string{pid})
+	if !errors.Is(err, context.DeadlineExceeded) || len(snap.byPID) != 0 {
+		t.Errorf("deadline returned %d processes, err=%v", len(snap.byPID), err)
+	}
+	state := runtimeStateSnapshot{
+		Sessions: map[string]sessionRuntimeState{
+			"s": {Running: true, Panes: []paneRuntimeState{{PID: pid}}},
+		},
+		Processes: snap, ProcessesAvailable: err == nil,
+	}
+	if !state.processAlive("s", []string{"argv-only"}) {
+		t.Fatal("incomplete process table reported a running pane dead")
+	}
+}
+
+func TestDarwinArgvDepthMatchesProcessMatcher(t *testing.T) {
+	rows := []processRuntimeState{{PID: "0"}}
+	index := map[string]int{"0": 0}
+	for i := 1; i <= 12; i++ {
+		pid := strconv.Itoa(i)
+		index[pid] = i
+		rows = append(rows, processRuntimeState{PID: pid, PPID: strconv.Itoa(i - 1), Command: "proc" + pid})
+	}
+	snap := newProcessSnapshot(rows)
+	resolved := collectPaneSubtreePIDs([]string{"0"}, index, snap.children, maxProcessDescendantDepth)
+	for _, depth := range []int{11, 12} {
+		name := rows[depth].Command
+		matched := snap.hasDescendantWithNames("0", processNameSet([]string{name}), 0)
+		if matched != (depth == 11) || matched != (depth < len(resolved)) {
+			t.Fatalf("depth %d matched=%v, argv PIDs=%v", depth, matched, resolved)
+		}
+	}
+}
 
 // TestFetchProcessSnapshotDarwinZeroPSExec verifies that Darwin process-table
 // snapshotting reads process metadata natively without execing `ps`.

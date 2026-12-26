@@ -2259,7 +2259,7 @@ func TestSendKeysLiteralWithRetryAlwaysBracketsPaste(t *testing.T) {
 		text string
 	}{
 		{"single byte", "x"},
-		{"multiline reminder well under the retired threshold", "<system-reminder>\nNew message in shared conversation slack/C0A:\n\n- Afik (human): ship it\n</system-reminder>"},
+		{"multiline reminder well under the retired threshold", "<system-reminder>\nNew message in shared conversation slack/C0A:\n\n- Alice (human): ship it\n</system-reminder>"},
 		{"one byte under the retired threshold", strings.Repeat("x", 4095)},
 		{"exactly the retired threshold", strings.Repeat("x", 4096)},
 		{"one byte over the retired threshold", strings.Repeat("x", 4097)},

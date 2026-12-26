@@ -126,7 +126,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"sync"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -225,7 +226,11 @@ func startDetachedImpl(cmd *exec.Cmd) error {
 }
 
 func canUsePosixSpawn(cmd *exec.Cmd) bool {
-	if cmd.Path == "" {
+	// Let os/exec report invalid strings before C.CString can truncate
+	// them. Environ already discards invalid entries, so inspect Env here.
+	hasNUL := func(s string) bool { return strings.IndexByte(s, 0) >= 0 }
+	if cmd.Path == "" || hasNUL(cmd.Path) || hasNUL(cmd.Dir) ||
+		slices.ContainsFunc(cmd.Args, hasNUL) || slices.ContainsFunc(cmd.Env, hasNUL) {
 		return false
 	}
 	if len(cmd.ExtraFiles) > 0 {
@@ -335,25 +340,63 @@ func startDetachedPosixSpawn(cmd *exec.Cmd) (*os.Process, error) {
 	return os.FindProcess(pid)
 }
 
+func closeFiles(files []*os.File) {
+	for _, f := range files {
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+}
+
+func watchSpawnCancel(ctx context.Context, cmd *exec.Cmd, kill func() error, waitDone <-chan struct{}, parentPipes []*os.File, copies <-chan error) (*time.Timer, error) {
+	select {
+	case <-waitDone:
+		return nil, nil
+	case <-ctx.Done():
+	}
+	cancel := cmd.Cancel
+	if cancel == nil {
+		cancel = kill
+	}
+	var cancelErr error
+	if err := cancel(); err == nil {
+		cancelErr = ctx.Err()
+	} else if !errors.Is(err, os.ErrProcessDone) {
+		cancelErr = fmt.Errorf("exec: canceling Cmd: %w", err)
+	}
+	if cmd.WaitDelay == 0 {
+		return nil, cancelErr
+	}
+	timer := time.NewTimer(cmd.WaitDelay)
+	select {
+	case <-waitDone:
+		return timer, cancelErr
+	case <-timer.C:
+		if err := kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			cancelErr = fmt.Errorf("exec: killing Cmd: %w", err)
+		}
+		// Wait drains one result per pipe only after this watcher returns.
+		// Report the expired delay before closing an outstanding copy can
+		// turn it into a misleading file-closed error.
+		if cancelErr == nil && len(copies) < len(parentPipes) {
+			cancelErr = exec.ErrWaitDelay
+		}
+		closeFiles(parentPipes)
+		return nil, cancelErr
+	}
+}
+
 func runPosixSpawn(ctx context.Context, cmd *exec.Cmd) error {
 	var actions [3]C.gc_fd_action
 	var keepAlive []any
 	var childClose []*os.File
 	var parentPipes []*os.File
 
-	closeFiles := func(files []*os.File) {
-		for _, f := range files {
-			if f != nil {
-				_ = f.Close()
-			}
-		}
-	}
 	cleanupOnError := func() {
 		closeFiles(childClose)
 		closeFiles(parentPipes)
 	}
 
-	var stdinCopy func() error
 	var copyFns []func() error
 
 	// Stdin (fd 0).
@@ -373,14 +416,19 @@ func runPosixSpawn(ctx context.Context, cmd *exec.Cmd) error {
 		childClose = append(childClose, pr)
 		parentPipes = append(parentPipes, pw)
 		keepAlive = append(keepAlive, pr)
-		stdinCopy = func() error {
+		copyFns = append(copyFns, func() error {
 			_, err := io.Copy(pw, in)
 			closeErr := pw.Close()
+			// As in os/exec, a child may exit without consuming all stdin.
+			var pe *os.PathError
+			if errors.As(err, &pe) && pe.Op == "write" && pe.Path == "|1" && errors.Is(pe.Err, syscall.EPIPE) {
+				err = nil
+			}
 			if err != nil {
 				return err
 			}
 			return closeErr
-		}
+		})
 	}
 
 	// Stdout (fd 1) and Stderr (fd 2).
@@ -466,41 +514,21 @@ func runPosixSpawn(ctx context.Context, cmd *exec.Cmd) error {
 	}
 	cmd.Process = proc
 
-	var stdinDone chan error
-	if stdinCopy != nil {
-		stdinDone = make(chan error, 1)
-		go func() { stdinDone <- stdinCopy() }()
-	}
-
 	ioErrCh := make(chan error, len(copyFns))
 	for _, fn := range copyFns {
 		go func(f func() error) { ioErrCh <- f() }(fn)
 	}
 
-	// Watch context cancellation while the child is alive.
-	var (
-		watchDone   chan struct{}
-		waitDone    chan struct{}
-		cancelMu    sync.Mutex
-		ctxCanceled bool
-	)
+	// One deadline covers both the child and its pipes. When cancellation
+	// starts the timer, a successful exit does not restart it.
+	var cancelErr error
+	var timer *time.Timer
+	var waitDone, watchDone chan struct{}
 	if ctx != nil && ctx.Done() != nil {
-		waitDone = make(chan struct{})
-		watchDone = make(chan struct{})
+		waitDone, watchDone = make(chan struct{}), make(chan struct{})
 		go func() {
 			defer close(watchDone)
-			select {
-			case <-ctx.Done():
-				cancelMu.Lock()
-				ctxCanceled = true
-				cancelMu.Unlock()
-				if cmd.Cancel != nil {
-					_ = cmd.Cancel()
-				} else {
-					_ = proc.Kill()
-				}
-			case <-waitDone:
-			}
+			timer, cancelErr = watchSpawnCancel(ctx, cmd, proc.Kill, waitDone, parentPipes, ioErrCh)
 		}()
 	}
 
@@ -511,59 +539,38 @@ func runPosixSpawn(ctx context.Context, cmd *exec.Cmd) error {
 		<-watchDone
 	}
 
-	// Drain stdout/stderr copy goroutines, respecting cmd.WaitDelay if set.
 	var copyErr error
-	var waitDelayHit bool
-	remaining := len(copyFns)
-	if remaining > 0 {
-		var timer *time.Timer
-		var timerCh <-chan time.Time
-		if cmd.WaitDelay > 0 {
-			timer = time.NewTimer(cmd.WaitDelay)
-			timerCh = timer.C
-		}
-		for remaining > 0 {
-			select {
-			case err := <-ioErrCh:
-				remaining--
-				if err != nil && copyErr == nil {
-					copyErr = err
-				}
-			case <-timerCh:
-				waitDelayHit = true
-				timerCh = nil
-				closeFiles(parentPipes)
+	var deadline <-chan time.Time
+	if timer == nil && cmd.WaitDelay > 0 && len(ioErrCh) < len(copyFns) && cancelErr == nil {
+		timer = time.NewTimer(cmd.WaitDelay)
+	}
+	if timer != nil {
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	for range copyFns {
+		select {
+		case err := <-ioErrCh:
+			if copyErr == nil {
+				copyErr = err
 			}
-		}
-		if timer != nil {
-			timer.Stop()
+		case <-deadline:
+			deadline = nil
+			closeFiles(parentPipes)
+			copyErr = exec.ErrWaitDelay
+			<-ioErrCh
 		}
 	}
-	if stdinDone != nil {
-		// Unblock any stalled stdin writer once child has exited.
-		closeFiles(parentPipes)
-		<-stdinDone
-	}
-
 	if waitErr != nil {
 		return waitErr
 	}
 	if ps != nil && !ps.Success() {
 		return &exec.ExitError{ProcessState: ps}
 	}
-	if waitDelayHit {
-		return exec.ErrWaitDelay
+	if cancelErr != nil {
+		return cancelErr
 	}
-	cancelMu.Lock()
-	wasCanceled := ctxCanceled
-	cancelMu.Unlock()
-	if copyErr != nil {
-		return copyErr
-	}
-	if wasCanceled && ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return nil
+	return copyErr
 }
 
 func invokePosixSpawn(cmd *exec.Cmd, actions []C.gc_fd_action) (int, error) {
@@ -625,6 +632,15 @@ func invokePosixSpawn(cmd *exec.Cmd, actions []C.gc_fd_action) (int, error) {
 		C.int(len(actions)),
 	)
 	if rc != 0 {
+		// os.StartProcess checks Dir separately only without SysProcAttr.
+		if cmd.Dir != "" && cmd.SysProcAttr == nil {
+			if _, err := os.Stat(cmd.Dir); err != nil {
+				var pe *os.PathError
+				if errors.As(err, &pe) {
+					return 0, &os.PathError{Op: "chdir", Path: cmd.Dir, Err: pe.Err}
+				}
+			}
+		}
 		return 0, &os.PathError{Op: "fork/exec", Path: cmd.Path, Err: syscall.Errno(rc)}
 	}
 	return int(pid), nil

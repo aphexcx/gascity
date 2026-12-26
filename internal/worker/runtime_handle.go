@@ -585,6 +585,6 @@ func (h *RuntimeHandle) operationEventRecordingEnabled() bool {
 	return h != nil && h.recorder != nil && h.recorder != events.Discard
 }
 
-func (h *RuntimeHandle) recordWorkerOperationEvent(payload operationEventPayload) {
-	recordOperationEvent(h.recorder, payload)
+func (h *RuntimeHandle) recordWorkerOperationEvent(payload operationEventPayload, err error) {
+	recordOperationEvent(h.recorder, payload, err)
 }

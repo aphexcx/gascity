@@ -772,6 +772,25 @@ fi
 STATE_FILE_BACKUP="${STATE_FILE}.bak"
 mkdir -p "$(dirname "$STATE_FILE")"
 
+# Serialize publication and the final ref compare-and-swap for private
+# archives. Custom paths and the two legacy locations never opt in.
+RETENTION_LOCKED=false
+if [ -z "${GC_JSONL_ARCHIVE_REPO:-}" ] && [ "$ARCHIVE_REPO" = "$PACK_STATE_DIR/jsonl-archive" ] &&
+    [ ! -L "$ARCHIVE_REPO" ]; then
+    if command -v flock >/dev/null 2>&1 && [ -d "$PACK_STATE_DIR" ] && exec 8<"$PACK_STATE_DIR"; then
+        if flock -n 8; then
+            RETENTION_LOCKED=true
+        elif [ "$?" -eq 1 ]; then
+            echo "jsonl-export: another writer holds the archive"
+            exit 0
+        else
+            echo "jsonl-export: retention skipped, lock unavailable" >&2
+        fi
+    else
+        echo "jsonl-export: retention skipped, pack state or flock unavailable" >&2
+    fi
+fi
+
 log_archive_mode_if_needed
 retry_pending_spike_alert
 
@@ -998,6 +1017,7 @@ export_scope() {
 
 # Every scope is visited through bd: the city first, then each rig.
 SCOPE_SPECS="city"
+ALL_RIGS=true
 if RIG_NAMES=$(core_rig_names); then
     while IFS= read -r rig_name; do
         [ -n "$rig_name" ] || continue
@@ -1006,6 +1026,7 @@ rig $rig_name"
     done <<< "$RIG_NAMES"
 else
     echo "jsonl-export: gc rig list failed; exporting the city scope only" >&2
+    ALL_RIGS=false
     order_outcome_scope_skipped "rigs" "rig list unavailable"
 fi
 # bash runs the EXIT trap on the SIGTERM the order runner sends at its
@@ -1174,6 +1195,15 @@ if should_attempt_push; then
     fi
 else
     PUSH_STATUS="skipped (local-only)"
+fi
+
+if [ "$RETENTION_LOCKED" = true ] && [ "$ALL_RIGS" = true ] && [ "$FAILED_DB_COUNT" -eq 0 ] &&
+    [ "$ARCHIVE_MODE" = local-only ] && command -v python3 >/dev/null 2>&1; then
+    retention_args=()
+    if [ "${GC_RETENTION_APPLY:-}" = 1 ]; then retention_args+=(--apply); fi
+    if ! python3 -I "$SCRIPT_DIR/jsonl-retention.py" "${retention_args[@]}"; then
+        echo "jsonl-export: retention stopped, export complete" >&2
+    fi
 fi
 
 SUMMARY="jsonl — exported $EXPORTED_DBS/$TOTAL_DBS, records: $TOTAL_EXPORTED, push: $PUSH_STATUS"

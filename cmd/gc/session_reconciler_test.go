@@ -296,15 +296,17 @@ func newReconcilerTestEnv() *reconcilerTestEnv {
 	sessionCircuitBreakerMu.Lock()
 	sessionCircuitBreakerSingleton = newSessionCircuitBreaker(sessionCircuitBreakerConfig{})
 	sessionCircuitBreakerMu.Unlock()
+	clk := &clock.Fake{Time: time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC)}
 	return &reconcilerTestEnv{
 		store:        beads.NewMemStore(),
 		sp:           runtime.NewFake(),
 		dt:           newDrainTracker(),
-		clk:          &clock.Fake{Time: time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC)},
+		clk:          clk,
 		rec:          events.Discard,
 		cfg:          &config.City{},
 		desiredState: make(map[string]TemplateParams),
 		startOptions: []startExecutionOption{
+			withControllerStartedAt(clk.Now()),
 			withStartStabilityWaiter(immediateStartStabilityWaiter),
 			withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter),
 		},
@@ -5513,6 +5515,29 @@ func TestReconcileSessionBeads_AlwaysNamedSessionWakesFromDrainedCompatibilitySt
 	}
 }
 
+func TestReconcileSessionBeads_WakeInControllerStartSecond(t *testing.T) {
+	env, session, _ := hostRestartNamedSessionEnv(t, 90*time.Second, nil)
+	// Wake stamps have second precision. A later wake in the start second
+	// looks identical to an earlier one, so only a strictly older second is exempt.
+	start := env.clk.Now().Add(-90*time.Second + 500*time.Millisecond)
+	env.startOptions = append(env.startOptions, withControllerStartedAt(start))
+	env.reconcile([]beads.Bead{session})
+	got := env.sessionInfo(session.ID)
+	if got.ChurnCount != "1" || got.SessionKey != "" || got.LastWokeAt != "" {
+		t.Fatalf("same-second death: churn=%q key=%q wake=%q, want one churn and cleared key and wake", got.ChurnCount, got.SessionKey, got.LastWokeAt)
+	}
+}
+
+func TestReconcileSessionBeads_RestartDuringCreate(t *testing.T) {
+	keyedTranscriptOnDisk(t)
+	env, session, name := hostRestartNamedSessionEnv(t, 2*time.Minute, map[string]string{"state": "creating"})
+	command, key := firstLaunchAfterHostRestart(t, env, session, name)
+	got := env.sessionInfo(session.ID)
+	if key != hostRestartConversationKey || !strings.Contains(command, "--resume "+key) || got.ChurnCount != "" {
+		t.Fatalf("interrupted start: launch=%q churn=%q, want resume without churn", command, got.ChurnCount)
+	}
+}
+
 // TestReconcileSessionBeads_AlwaysNamedSessionWakesAfterLiveChurnSequence
 // pins the expected post-churn contract by driving the full crash-then-recover
 // sequence instead of pre-staging post-churn metadata. This covers the contract
@@ -5521,6 +5546,7 @@ func TestReconcileSessionBeads_AlwaysNamedSessionWakesFromDrainedCompatibilitySt
 // or a production-shaped integration shard reproduces the original symptom.
 func TestReconcileSessionBeads_AlwaysNamedSessionWakesAfterLiveChurnSequence(t *testing.T) {
 	env := newReconcilerTestEnv()
+	env.clk.Time = env.clk.Time.Add(2 * time.Minute)
 	env.cfg = &config.City{
 		Workspace:     config.Workspace{Name: "test-city"},
 		Agents:        []config.Agent{{Name: "worker", StartCommand: "true"}},
@@ -5554,7 +5580,7 @@ func TestReconcileSessionBeads_AlwaysNamedSessionWakesAfterLiveChurnSequence(t *
 	env.reconcile([]beads.Bead{session})
 
 	// Reload the bead from the store to capture every metadata change made
-	// by the reconciler tick (healState, checkChurn, recordChurn).
+	// by the reconciler tick (healState, checkSessionExit, recordChurn).
 	reloaded, err := env.store.Get(session.ID)
 	if err != nil {
 		t.Fatalf("Get(%s): %v", session.ID, err)
@@ -5563,7 +5589,7 @@ func TestReconcileSessionBeads_AlwaysNamedSessionWakesAfterLiveChurnSequence(t *
 		t.Fatalf("after tick 1 churn_count = %q, want 1 (recordChurn must fire)", reloaded.Metadata["churn_count"])
 	}
 	if reloaded.Metadata["last_woke_at"] != "" {
-		t.Fatalf("after tick 1 last_woke_at = %q, want empty (checkChurn clears it)", reloaded.Metadata["last_woke_at"])
+		t.Fatalf("after tick 1 last_woke_at = %q, want empty", reloaded.Metadata["last_woke_at"])
 	}
 
 	// Second tick: the post-churn shape is now in the store. The
@@ -6262,6 +6288,7 @@ func TestReconcileSessionBeads_RateLimitScreenReholdsAfterQuarantineExpiry(t *te
 
 func TestReconcileSessionBeads_GenericRateLimitCrashRecordsTelemetry(t *testing.T) {
 	env := newReconcilerTestEnv()
+	env.clk.Time = env.clk.Time.Add(time.Minute)
 	rec := events.NewFake()
 	env.rec = rec
 	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
@@ -8195,6 +8222,7 @@ func TestReconcileSessionBeads_HealsExpiredTimers(t *testing.T) {
 
 func TestReconcileSessionBeads_CrashDetection(t *testing.T) {
 	env := newReconcilerTestEnv()
+	env.clk.Time = env.clk.Time.Add(time.Minute)
 	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
 	env.addDesired("worker", "worker", false)
 	session := env.createSessionBead("worker", "worker")

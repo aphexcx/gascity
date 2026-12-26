@@ -110,6 +110,12 @@ unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
 
+A routed bead no worker will claim (blocked by another bead, open with a
+shipped gc.work_outcome, assigned to somebody the target does not serve, or
+routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
+cause and exits 4. --reassign releases the bead before routing it: it clears
+the assignee, a park, and the record an ended run left on it.
+
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
   gc sling my-rig/worker "write a README"   # create bead from text, then route
@@ -469,6 +475,13 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 
 	a, ok := resolveAgentIdentity(cfg, target, currentRigContext(cfg))
 	if !ok {
+		var groupCode int
+		if a, ok, groupCode = resolveSlingLaneGroupTarget(cfg, cityPath, cityName, target, beadOrFormula, sourceBead, isFormula, dryRun, jsonOutput, stdout, stderr); groupCode != 0 {
+			return groupCode
+		}
+		defer clearSlingGroupResolution()
+	}
+	if !ok {
 		if jsonOutput {
 			return writeJSONError(stdout, stderr, "target_resolve_failed", agentNotFoundMsg("gc sling", target, cfg), 1)
 		}
@@ -555,6 +568,7 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 		Store:              store,
 		GraphStore:         resolveGraphStore(cliStorageRoutes(cityPath), store, cfg, cityPath, eventRecorder),
 		Events:             eventRecorder,
+		Actor:              slingDispatchActor(),
 		ExecutionWorkStore: executionEmitStore(store, cityPath),
 		StoreRef:           storeRef,
 		SourceWorkflowStores: func() ([]sling.SourceWorkflowStore, error) {
@@ -589,8 +603,10 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 		},
 	}
 
+	deps.StartRecords = func() (sling.StartRecords, error) { return readSlingStartRecords(deps) }
+
 	code := doSlingBatchWithJSON(opts, deps, store, jsonOutput, humanStdout, stdout, stderr)
-	if code == 0 && !opts.DryRun {
+	if (code == 0 || code == slingExitNotClaimable) && !opts.DryRun {
 		printClosedPoolSessionNameWarnings(opts, deps, stderr)
 	}
 	return code
@@ -1040,6 +1056,11 @@ func doSling(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, stderr
 	if result.NudgeAgent != nil {
 		doSlingNudge(result.NudgeAgent, deps.CityName, deps.CityPath, deps.Cfg, deps.SP, deps.Store, stdout, stderr)
 	}
+	if line, notClaimable := slingNotClaimableLine(opts, deps, result, stderr); notClaimable {
+		stampNotClaimableDispatch(deps, result, confirmPre)
+		fmt.Fprintln(stdout, line) //nolint:errcheck // best-effort stdout
+		return slingExitNotClaimable
+	}
 	if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, false, "", stdout, stdout, stderr); handled {
 		return code
 	}
@@ -1135,10 +1156,23 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 	// Success only (never dry-run or error): surface a dashboard deep link
 	// when one resolves. Resolution failure degrades silently to no link.
 	dashboardURL, dashboardRunsList := slingDashboardURLHook(deps.CityPath, result)
-	if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, jsonOutput, dashboardURL, humanStdout, jsonStdout, stderr); handled {
-		return code
+	// A ticket the ready query leaves out is never claimed, so waiting for a
+	// claim would only delay the one line that says why.
+	notClaimableLine, notClaimable := slingNotClaimableLine(opts, deps, result, stderr)
+	if notClaimable {
+		stampNotClaimableDispatch(deps, result, confirmPre)
+	} else {
+		if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, jsonOutput, dashboardURL, humanStdout, jsonStdout, stderr); handled {
+			return code
+		}
 	}
 	if jsonOutput {
+		if notClaimable {
+			if code := writeSlingJSONResult(result, dashboardURL, jsonStdout, stderr, notClaimableLine); code != 0 {
+				return code
+			}
+			return slingExitNotClaimable
+		}
 		return writeSlingJSONResult(result, dashboardURL, jsonStdout, stderr)
 	}
 	if dashboardURL != "" {
@@ -1150,6 +1184,10 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 			suffix = " (new work can take a minute or two to appear)"
 		}
 		fmt.Fprintf(humanStdout, "Dashboard: %s%s\n", dashboardURL, suffix) //nolint:errcheck // best-effort stdout
+	}
+	if notClaimable {
+		fmt.Fprintln(humanStdout, notClaimableLine) //nolint:errcheck // best-effort stdout
+		return slingExitNotClaimable
 	}
 	return 0
 }
@@ -1191,9 +1229,10 @@ type slingJSONBatchSummary struct {
 	Idempotent    int    `json:"idempotent"`
 }
 
-func writeSlingJSONResult(result sling.SlingResult, dashboardURL string, stdout, stderr io.Writer) int {
+func writeSlingJSONResult(result sling.SlingResult, dashboardURL string, stdout, stderr io.Writer, extraWarnings ...string) int {
 	payload := slingJSONFromResult(result)
 	payload.DashboardURL = dashboardURL
+	payload.Warnings = append(payload.Warnings, extraWarnings...)
 	if err := writeCLIJSONLine(stdout, payload); err != nil {
 		fmt.Fprintf(stderr, "gc sling: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -1880,7 +1919,12 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 			check := sling.CheckBeadStateWithOptions(querier, opts.BeadOrFormula, a, deps, sling.BeadCheckOptions{
 				NoConvoy: opts.NoConvoy,
 			})
-			if check.Idempotent {
+			if check.Idempotent && sling.ReassignsPlainRoute(opts) {
+				w("Reassign:")
+				w("  Bead " + opts.BeadOrFormula + " is already routed to " + a.QualifiedName() + ".")
+				w("  --reassign would release it, clear the ended run's record and route it again.")
+				w("")
+			} else if check.Idempotent {
 				w("Idempotency:")
 				w("  Bead " + opts.BeadOrFormula + " is already routed to " + a.QualifiedName() + ".")
 				w("  Without --force, sling would skip routing (exit 0).")
@@ -2055,7 +2099,7 @@ func dryRunBatch(opts slingOpts, deps slingDeps, stdout, _ io.Writer,
 			check := sling.CheckBeadStateWithOptions(querier, c.ID, a, deps, sling.BeadCheckOptions{
 				NoConvoy: opts.NoConvoy,
 			})
-			if check.Idempotent {
+			if check.Idempotent && !sling.ReassignsPlainRoute(opts) {
 				w("    " + clabel + " (open) → already routed (skip)")
 			} else {
 				suffix := " → would route"

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -214,6 +213,16 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 	if options.discoverPackCommands {
 		materializePackCommandTreeForArgs(root, args, execStdout, stderr)
 	}
+	if os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && os.Getenv(optionalPackHookEnv) == "1" {
+		// Scope the opt-in to this invocation. A pack may itself call gc.
+		if err := os.Unsetenv(optionalPackHookEnv); err != nil {
+			fmt.Fprintf(stderr, "gc hook run: clearing optional pack marker: %v\n", err) //nolint:errcheck
+			return 1
+		}
+		if optionalPackHookMissing(root, args) {
+			return 0
+		}
+	}
 	lifecycleBinding := bindProductMetricsInvocationLifecycle(root, args, lifecycle)
 	classification := lifecycleBinding.classification
 	lifecycle.prepareNotice(classification, stderr)
@@ -399,6 +408,7 @@ func newRootCmdWithOptions(stdout, stderr io.Writer, options rootCommandOptions)
 	)
 	// gen-doc needs the root command to walk the tree; add after construction.
 	root.AddCommand(newGenDocCmd(stdout, stderr, root))
+	shareOneConfig(root)
 
 	// Cobra materializes its public help and completion commands lazily. Force
 	// them while pack discovery is still disabled so the finite built-in
@@ -553,6 +563,9 @@ type contextResolutionMode struct {
 // contextResolutionMode{} so the choice reads as deliberate at the call site.
 var authoritativeResolution contextResolutionMode
 
+// cityOnlyResolution is the mode for a caller that discards RigName.
+var cityOnlyResolution = contextResolutionMode{cityOnly: true}
+
 // resolvedContext holds the result of city+rig resolution.
 type resolvedContext struct {
 	CityPath string        // absolute path to city root (empty when Remote is set)
@@ -588,7 +601,13 @@ func resolveCommandContext(args []string) (resolvedContext, error) {
 	return resolveContextFromPath(args[0])
 }
 
+// resolveCommandCity is resolveCommandContext for a caller that wants only the
+// city. Without a path it skips the config load that would name the rig.
 func resolveCommandCity(args []string) (string, error) {
+	if len(args) == 0 {
+		ctx, err := resolveContextMode(cityOnlyResolution)
+		return ctx.CityPath, err
+	}
 	ctx, err := resolveCommandContext(args)
 	if err != nil {
 		return "", err
@@ -1651,12 +1670,13 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 	if haveMode {
 		mode = modeOverride
 	}
+	checker, logger := storePreflight(runtimeCityPath, provider)
 	result, err := beads.OpenStoreAtForCity(context.Background(), beads.StoreOpenOptions{
 		ScopeRoot:         scopeRoot,
 		CityPath:          runtimeCityPath,
 		Provider:          provider,
-		PreflightChecker:  newBeadsPreflightChecker(runtimeCityPath, provider),
-		Logger:            slog.Default(),
+		PreflightChecker:  checker,
+		Logger:            logger,
 		ConditionalWrites: mode,
 		OnConditionalWritesDegraded: func() func(beads.ConditionalWritesDegrade) {
 			flags, resolved := resolvedConditionalWritesFlags(cfg)

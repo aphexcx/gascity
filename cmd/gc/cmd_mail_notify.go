@@ -40,7 +40,7 @@ type mailNotifyResult struct {
 
 func newMailNotifyCmd(stdout, stderr io.Writer) *cobra.Command {
 	var peer string
-	var jsonOut bool
+	var jsonOut, requireListed bool
 	cmd := &cobra.Command{
 		Use:   "notify --peer <city> <message-id>",
 		Short: "Request a recipient turn for mail a peer city sent",
@@ -53,8 +53,9 @@ decided as the receiving city decides a peer's notify request through its API.
 A recipient with a mail_wake_from list is reminded, or started under
 mail_wake_start, only when the list names city:<city>, within its budget of
 three wakes per peer city in 15 minutes; the sender the mail writes is never
-matched against the list. A recipient with no list gets the explicit request
-that --notify makes. Mail for human requests nothing.
+matched against the list. The relay uses --require-listed so a missing or
+empty list declines the request. Without that flag a recipient with no list
+gets the explicit request that --notify makes. Mail for human requests nothing.
 
 A declined request is not an error: the mail stays in the inbox, the reason
 is printed on stderr, and the command exits 0. That covers the list, the
@@ -69,19 +70,20 @@ for an exit of 1.`,
   gc mail notify --json --peer hub gm-abc123`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			if cmdMailNotify(args[0], peer, jsonOut, stdout, stderr) != 0 {
+			if cmdMailNotify(args[0], peer, jsonOut, requireListed, stdout, stderr) != 0 {
 				return errExit
 			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&peer, "peer", "", "the peer city that sent the mail, as a wake list names it after city:")
+	cmd.Flags().BoolVar(&requireListed, "require-listed", false, "decline unless the recipient's wake list names the peer city")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit the policy's answer as one JSON object")
 	_ = cmd.MarkFlagRequired("peer")
 	return cmd
 }
 
-func cmdMailNotify(messageID, peer string, jsonOut bool, stdout, stderr io.Writer) int {
+func cmdMailNotify(messageID, peer string, jsonOut, requireListed bool, stdout, stderr io.Writer) int {
 	const command = "gc mail notify"
 	fail := func(err error) int {
 		msg := command + ": " + err.Error()
@@ -119,7 +121,11 @@ func cmdMailNotify(messageID, peer string, jsonOut bool, stdout, stderr io.Write
 	}
 	sessions := cliSessionStore(store, cfg, cityPath)
 	policy := localMailWakePolicy{cityPath, cfg, store, sessions, sessionFrontDoor(sessions), mp}
-	result, err := notifyPeerMail(policy, message, peer, time.Now().UTC(), mailWakeHost{}, newMailNudgeFunc(config.MailWakePeer(peer)))
+	var explicit nudgeFunc
+	if !requireListed {
+		explicit = newMailNudgeFunc(config.MailWakePeer(peer))
+	}
+	result, err := notifyPeerMail(policy, message, peer, time.Now().UTC(), mailWakeHost{}, explicit)
 	if err != nil {
 		if result.asked {
 			err = fmt.Errorf("%w (a turn was requested in part)", err)
@@ -143,12 +149,9 @@ func cmdMailNotify(messageID, peer string, jsonOut bool, stdout, stderr io.Write
 	return 0
 }
 
-// notifyPeerMail requests a recipient turn for a stored message that the peer
-// city kid sent, decided as the receiving city decides that peer's notify
-// request through its API: a recipient with a wake list is asked only when
-// the list names city:<kid>, as that sender; one with no list gets the
-// explicit request. The message must be filed as mail from that city, its
-// sender starting with <kid>/.
+// notifyPeerMail requests a turn as city:<kid> for mail filed from <kid>/.
+// A nonempty wake list must name the peer. With no list, only a caller
+// that supplied an explicit nudge can request a turn.
 //
 // It returns the policy's answer, whose outcome says asked, declined or
 // failed. A failed answer comes with the error that says what failed: the
@@ -180,6 +183,9 @@ func notifyPeerMail(p localMailWakePolicy, message mail.Message, kid string, now
 			}
 			return result, nil
 		}
+	}
+	if explicit == nil {
+		return mailWakeDecline(mailWakeNotListed), nil
 	}
 	if err := explicit(message.To, message.ID); err != nil {
 		return mailWakeFailedAsk(false, "", err), err

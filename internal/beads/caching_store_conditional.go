@@ -44,6 +44,7 @@ func (h *cachingAtomicConditionalCloser) CloseWithMetadataIfMatch(id string, exp
 	if !ok {
 		return Bead{}, ErrConditionalWriteUnsupported
 	}
+	defer h.cache.reserveStatus(id)()
 	closed, err := closer.CloseWithMetadataIfMatch(id, expectedRevision, metadata)
 	if err != nil {
 		h.cache.applyConditionalWriteFailure(id, err)
@@ -182,7 +183,9 @@ func (c *CachingStore) UpdateIfMatch(id string, expectedRevision int64, opts Upd
 // CloseIfMatch forwards the fenced close and maintains the cache. A post-close
 // refresh that reports ErrNotFound is tolerated silently — backings that hide
 // closed beads from Get do this on every successful close — and resolves to an
-// evict, so the next read reports exactly what the backing itself would.
+// evict, so the next read reports exactly what the backing itself would. After
+// any other refresh error the close is announced from the cached row: with the
+// row evicted nobody else would announce it.
 // Unlike the unconditional Close, a fenced re-close of an already-closed bead
 // is not suppressed and re-fires bead.closed: fenced paths carry no
 // idempotence short-circuits, and only the backing evaluates the fence.
@@ -191,16 +194,20 @@ func (c *CachingStore) CloseIfMatch(id string, expectedRevision int64) error {
 	if !ok {
 		return ErrConditionalWriteUnsupported
 	}
+	defer c.reserveStatus(id)()
 	if err := writer.CloseIfMatch(id, expectedRevision); err != nil {
 		c.applyConditionalWriteFailure(id, err)
 		return err
 	}
 	fresh, err := c.backing.Get(id)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		c.recordProblem("refresh bead after conditional close", fmt.Errorf("%s: %w", id, err))
+		c.mu.RLock()
+		fresh = cloneBead(c.beads[id])
+		c.mu.RUnlock()
+	}
 	c.evictForConditionalWrite(id)
-	if err != nil {
-		if !errors.Is(err, ErrNotFound) {
-			c.recordProblem("refresh bead after conditional close", fmt.Errorf("%s: %w", id, err))
-		}
+	if fresh.ID == "" {
 		return nil
 	}
 	// The close is proven committed; forcing the status onto the event

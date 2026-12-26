@@ -146,7 +146,7 @@ CHECK_ICU = $(if $(ICU_DISCOVERY_ERROR),sh "$(ICU_CHECK_HELPER)",true)
 # Selection-owning runners receive the same helper, without shell evaluation.
 ICU_CHECK_ENV = GC_ICU_CHECK_HELPER="$(if $(ICU_DISCOVERY_ERROR),$(abspath $(ICU_CHECK_HELPER)))"
 
-.PHONY: build check check-all check-bd check-docker check-docs check-dolt check-hooks check-eventexport-isolation check-gomod-replace check-core-boundary check-native-dependency-surface check-routed-test-rows check-split-topology-rows check-version-tag lint lint-full lint-new lint-changed lint-affected fmt-check fmt-check-changed fmt vet test test-ci-policy test-pkg test-mac test-fast-parallel test-fsys-darwin-compile test-herdr-live test-pack-registry-live test-native-doltlite-beads test-cmd-gc-process test-cmd-gc-process-shard test-cmd-gc-process-parallel test-productmetrics-testhook test-worker-core test-worker-core-phase2 test-worker-core-phase2-all test-worker-core-phase2-real-transport setup-worker-inference test-worker-inference test-worker-inference-phase3 test-acceptance test-beads-topology-matrix test-bd-cli-contract test-bd-conditional-release-contract test-acceptance-b test-acceptance-split-storage test-acceptance-c test-acceptance-all test-tutorial-goldens test-tutorial-regression test-tutorial test-integration test-integration-shards test-integration-shards-parallel test-integration-shards-cover test-integration-packages test-integration-packages-cover test-integration-review-formulas test-integration-review-formulas-cover test-integration-review-formulas-basic test-integration-review-formulas-basic-cover test-integration-review-formulas-retries test-integration-review-formulas-retries-cover test-integration-review-formulas-recovery test-integration-review-formulas-recovery-cover test-integration-bdstore test-integration-bdstore-cover test-integration-rest test-integration-rest-cover test-integration-rest-smoke test-integration-rest-smoke-cover test-integration-rest-full test-integration-rest-full-cover test-local-full-parallel test-mail-wisp-insert test-mcp-mail test-openclaw-bridge test-docker test-k8s test-cover test-cover-mac test-cover-noncmdgc test-cover-cmdgc-shard cover check-self-contained install install-tools install-buildx setup clean generate check-schema complexity complexity-diff complexity-check complexity-update docker-base docker-agent docker-controller docs-dev diagrams-excalidraw dashboard-smoke dashboard-e2e-go dashboard-e2e-play dashboard-e2e
+.PHONY: build check check-all check-bd check-docker check-docs check-dolt check-hooks check-eventexport-isolation check-gomod-replace check-core-boundary check-native-dependency-surface check-range check-routed-test-rows check-split-topology-rows check-version-tag lint lint-full lint-new lint-changed lint-affected fmt-check fmt-check-changed fmt vet test test-ci-policy test-pkg test-mac test-fast-parallel test-fsys-darwin-compile test-herdr-live test-pack-registry-live test-native-doltlite-beads test-cmd-gc-process test-cmd-gc-process-shard test-cmd-gc-process-parallel test-productmetrics-testhook test-worker-core test-worker-core-phase2 test-worker-core-phase2-all test-worker-core-phase2-real-transport setup-worker-inference test-worker-inference test-worker-inference-phase3 test-acceptance test-beads-topology-matrix test-bd-cli-contract test-bd-conditional-release-contract test-acceptance-b test-acceptance-split-storage test-acceptance-c test-acceptance-all test-tutorial-goldens test-tutorial-regression test-tutorial test-integration test-integration-shards test-integration-shards-parallel test-integration-shards-cover test-integration-packages test-integration-packages-cover test-integration-review-formulas test-integration-review-formulas-cover test-integration-review-formulas-basic test-integration-review-formulas-basic-cover test-integration-review-formulas-retries test-integration-review-formulas-retries-cover test-integration-review-formulas-recovery test-integration-review-formulas-recovery-cover test-integration-bdstore test-integration-bdstore-cover test-integration-rest test-integration-rest-cover test-integration-rest-smoke test-integration-rest-smoke-cover test-integration-rest-full test-integration-rest-full-cover test-local-full-parallel test-mail-wisp-insert test-mcp-mail test-openclaw-bridge test-docker test-k8s test-cover test-cover-mac test-cover-noncmdgc test-cover-cmdgc-shard cover check-self-contained install install-tools install-buildx setup clean generate check-schema complexity complexity-diff complexity-check complexity-update docker-base docker-agent docker-controller docs-dev diagrams-excalidraw dashboard-smoke dashboard-e2e-go dashboard-e2e-play dashboard-e2e
 .PHONY: check-release-dist-ignore
 .PHONY: print-cgo-env
 
@@ -315,6 +315,12 @@ check-gomod-replace:
 check-core-boundary:
 	bash scripts/check-core-boundary.sh
 
+## check-private-values: refuse the private values and the run capture this public tree removed
+.PHONY: check-private-values
+check-private-values:
+	PYTHONDONTWRITEBYTECODE=1 python3 -S -m unittest discover -s scripts -p 'test_check_private_values.py'
+	PYTHONDONTWRITEBYTECODE=1 python3 -S scripts/check-private-values.py
+
 ## check-native-dependency-surface: guard native beads dependency and binary growth
 check-native-dependency-surface:
 	bash scripts/check-native-dependency-surface.sh
@@ -411,6 +417,12 @@ lint-new: $(GOLANGCI_LINT)
 	[ -n "$$pkgs" ] || exit 0; \
 	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(CHECK_ICU) --lint $(LINT_FLAGS) -- $$pkgs || exit $$?; \
 	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(GOLANGCI_LINT) run $(LINT_FLAGS) --new-from-merge-base=$(LINT_BASE) --whole-files $$pkgs
+
+## check-range: run every pre-commit check over the committed change BASE..HEAD (BASE: a full commit sha)
+## This is .githooks/pre-commit itself, aimed at commits instead of at the index.
+## The last line gives the result with the commit and tree it is about.
+check-range:
+	@.githooks/pre-commit --range '$(subst ','"'"',$(value BASE))'
 
 .PHONY: lint-fix
 ## lint-fix: apply fixes in staged Go packages; review git diff before staging
@@ -612,12 +624,14 @@ check-bd-parent-grammar:
 
 COUNT ?= 1
 RUN ?= .
+# Per package, as for `go test`. The run's closing lines name this setting.
+TEST_PKG_TIMEOUT ?= 15m
 
-## test-pkg: fast tests for required PKG, optional RUN regexp and COUNT (default: 1)
+## test-pkg: fast tests for required PKG, optional RUN regexp, COUNT (default: 1) and TEST_PKG_TIMEOUT (default: 15m)
 test-pkg:
 	@if [ -z '$(strip $(PKG))' ]; then echo 'PKG is required: make test-pkg PKG=./internal/doctor' >&2; exit 1; fi
 	@$(TEST_ENV) GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GC_FAST_UNIT=1 $(CHECK_ICU) -test $(PKG)
-	$(TEST_ENV) GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GC_FAST_UNIT=1 scripts/go-test-observable test-pkg -- -p=4 -count=$(COUNT) -timeout 15m -run '$(subst ','"'"',$(value RUN))' $(PKG)
+	$(TEST_ENV) GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GC_FAST_UNIT=1 OBSERVABLE_TIMEOUT_SETTING=TEST_PKG_TIMEOUT scripts/go-test-observable test-pkg -- -p=4 -count=$(COUNT) -timeout $(TEST_PKG_TIMEOUT) -run '$(subst ','"'"',$(value RUN))' $(PKG)
 
 ## test-herdr-live: run the live herdr journeys against a real herdr server —
 ## the provider's own tier under internal/runtime/herdr, plus the controller's

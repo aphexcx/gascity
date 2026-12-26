@@ -1257,6 +1257,10 @@ func pendingCreateLeaseActiveInfo(i sessionpkg.Info, clk clock.Clock, startupTim
 // window still handles corrupt/unparseable last_woke_at metadata and generic
 // creating-state cleanup, while never-started creates need enough time to sit
 // behind a busy pool start queue.
+//
+// It does not run while the create is queued (sessionpkg.StartQueuedAtKey): a
+// pass can take longer than this timeout, so age alone cannot tell a create
+// that died from one that waits for its turn.
 const pendingCreateNeverStartedTimeout = 10 * time.Minute
 
 // pendingCreateNeverStartedExpiredInfo reports whether a never-started
@@ -1274,12 +1278,12 @@ func pendingCreateNeverStartedExpiredInfo(i sessionpkg.Info, clk clock.Clock) bo
 
 // pendingCreateNeverStartedLeaseExpiredInfo reports whether a pending-create
 // claim that never recorded a start (no last_woke_at) has aged past the
-// never-started timeout.
+// never-started timeout. One that still waits for its turn never has.
 func pendingCreateNeverStartedLeaseExpiredInfo(i sessionpkg.Info, clk clock.Clock) bool {
 	if !i.PendingCreateClaim {
 		return false
 	}
-	if strings.TrimSpace(i.LastWokeAt) != "" {
+	if strings.TrimSpace(i.LastWokeAt) != "" || strings.TrimSpace(i.StartQueuedAt) != "" {
 		return false
 	}
 	anchor := i.CreatedAt
@@ -1654,9 +1658,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			apply(&reconcileOpts)
 		}
 	}
-	effectiveStartOptions := startOptions
+	turns := newStartTurns(reconcileOpts.dependencyMisses)
+	reconcileOpts.asyncTracker.forgetStartsBefore(reconcileOpts.rowsReadAt)
+	effectiveStartOptions := append(append([]startExecutionOption(nil), startOptions...), withStartTurns(turns))
 	if !storeQueryPartial && reconcileOpts.workDirResolver == nil && len(assignedWorkBeads) > 0 {
-		effectiveStartOptions = append(append([]startExecutionOption(nil), startOptions...), withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
+		effectiveStartOptions = append(effectiveStartOptions, withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
 	}
 	if startupTimeout <= 0 && cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
@@ -1836,6 +1842,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// Phase 1: Forward pass (topo order) — wake sessions, handle alive state.
 	var startCandidates []startCandidate
 	var wakeTargets []wakeTarget
+	var restartReleases restartReleaseChecks
 	rollbacksThisTick := 0
 	// attemptRollbackPendingCreate returns the metadata batch the rollback mirrored
 	// onto the raw bead, so each forward-pass caller can fold it onto the typed
@@ -1902,6 +1909,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// transient spec-enumeration collapse.
 		if desired {
 			dt.clearSuspendDeferral(id)
+			turns.want(id, tp.TemplateName)
 		}
 
 		// A `gc session kill` is mid-teardown: it recorded the asleep intent
@@ -1986,6 +1994,24 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// than suppressed as "same state as last tick" (no-op when unmarked).
 		if fold := clearSessionUnknownStateMarkers(store, info, snapshot, stderr); fold != nil {
 			tick.apply(id, fold)
+		}
+
+		if (info.PendingCreateClaim || strings.TrimSpace(info.MetadataState) == string(sessionpkg.StateCreating)) &&
+			reconcileOpts.asyncTracker.startActiveSince(id, reconcileOpts.rowsReadAt) {
+			// The row shows a start under way and is older than what that start
+			// has written. Its lease is as fresh as the start itself.
+			lease := sessionpkg.MetadataPatch{"last_woke_at": clk.Now().UTC().Format(time.RFC3339)}
+			if !info.PendingCreateClaim {
+				lease["pending_create_started_at"] = pendingCreateStartedAtNow(clk.Now())
+			}
+			info = tick.apply(id, lease)
+		}
+		if !storeQueryPartial && info.PendingCreateClaim && strings.TrimSpace(info.LastWokeAt) == "" &&
+			!queuedCreateWanted(tp, desired) {
+			turns.refuse(id)
+			if strings.TrimSpace(info.StartQueuedAt) != "" {
+				info = tick.applyStore(id, sessFront, sessionpkg.MetadataPatch{sessionpkg.StartQueuedAtKey: ""})
+			}
 		}
 
 		// Orphan/suspended: bead exists but not in desired state.
@@ -2159,6 +2185,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					template = info.Template
 				}
 				if pendingCreateSessionStillLeasedInfo(info, cfg, clk) {
+					turns.record(id, startTurnPassedOver)
 					if trace != nil {
 						trace.RecordDecision(TraceSiteReconcilerPendingCreatePreserved, TraceReasonPendingCreate, TraceOutcomeKeptOpen, template, name, traceRecordPayload{
 							"pending_create_claim": strings.TrimSpace(infoByID[id].PendingCreateClaimMetadata),
@@ -2279,6 +2306,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				default:
 					tp = preservedTP
 					desired = true
+					turns.want(id, tp.TemplateName)
 				}
 				if trace != nil {
 					outcome := TraceOutcomeResolutionFailed
@@ -2291,6 +2319,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					})
 				}
 			case pendingCreateSessionStillLeasedInfo(infoPostHeal, cfg, clk):
+				turns.record(id, startTurnPassedOver)
 				template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
 				if template == "" {
 					template = infoPostHeal.Template
@@ -2679,6 +2708,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		if livenessErr != nil {
 			fmt.Fprintf(stderr, "session reconciler: skipping lifecycle reconciliation of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 			continue
+		}
+		if alive {
+			turns.sawUp(tp.TemplateName, name)
 		}
 		peek := cachedSessionPeek(cityPath, store, sp, cfg, id, tp.Hints.ProcessNames)
 		if running && !alive {
@@ -3198,6 +3230,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					restartFold[key] = value
 				}
 				tick.apply(id, restartFold)
+				turns.sawUp(tp.TemplateName, name) // a session asks while it runs, even when it has ended since
 				if runtimeRunning {
 					if tmuxRequested && dops != nil {
 						if err := dops.clearRestartRequested(name); err != nil {
@@ -3207,15 +3240,44 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 					}
 					fmt.Fprintf(stdout, "Stopped restart-requested session '%s'\n", name) //nolint:errcheck
-					// Yield this tick so the kill and the next wake run
-					// on separate reconciler passes; the new start should
-					// not race the tmux alias release.
-					continue
+					// Start again in this pass only once nothing of the old
+					// runtime is left: a start that finds its name adopts it
+					// and drops the reset, and a tracked drain completes at
+					// the end of this pass, over the new start.
+					waitReason := errRestartDraining
+					if dt == nil || dt.get(id) == nil {
+						waitReason = restartReleases.confirm(ctx, sp, name)
+					}
+					if waitReason != nil {
+						fmt.Fprintf(stderr, "session reconciler: stopped restart-requested %s, but its start waits for a later pass: %v\n", name, waitReason) //nolint:errcheck
+						if reconcileOpts.asyncFollowUp != nil {
+							reconcileOpts.asyncFollowUp()
+						}
+						continue
+					}
+					running, alive = false, false
+					// The stop was deliberate. Left awake, the state heal below
+					// would read it as a crash and, for all but always-on named
+					// sessions, clear the key rotated above.
+					stopped := sessionpkg.MetadataPatch{"state": string(sessionpkg.StateAsleep)}
+					if err := sessionFrontDoor(store).ApplyPatch(id, stopped); err != nil {
+						fmt.Fprintf(stderr, "session reconciler: recording the stop of restart-requested %s: %v\n", name, err) //nolint:errcheck
+					}
+					// The runtime is gone whether or not that write landed.
+					tick.apply(id, stopped)
+					// The reset marker is the wake reason the next pass would
+					// act on: without it a pool session between beads has none
+					// and can be closed as finished. The batch above stored it,
+					// so only the snapshot still lacks it. An on-demand named
+					// session keeps waiting for demand or the next pass (#2345).
+					if !isNamedSessionInfo(infoByID[id]) || namedSessionModeInfo(infoByID[id]) == "always" {
+						tick.apply(id, sessionpkg.MetadataPatch{sessionpkg.ResetCommittedAtKey: batch[sessionpkg.ResetCommittedAtKey]})
+					}
 				}
-				// Runtime was already dead — no kill happened, no alias
-				// release to wait on. Fall through so the wake decision
-				// can pick up the freshly cleared metadata and emit a
-				// start_candidate on this same tick. See #2345.
+				// Nothing holds the name now: the runtime was already dead
+				// (#2345), or its release was just confirmed. Fall through so
+				// the wake decision can pick up the freshly cleared metadata
+				// and emit a start_candidate on this same tick.
 			}
 		}
 
@@ -3277,27 +3339,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 		tick.apply(id, detachedPatch)
 
-		// Stability check: detect rapid crash after state healing. Rate-limit
-		// detection intentionally ran above before healState.
-		// checkStability returns the write-returns-Info result (Step 6d); the input
-		// Info unchanged when no stability event was recorded, so the assignment on the
-		// true branch is the only snapshot advance. Pre-pass-masked (STEP6-PREPASS-AUDIT group 2).
-		if stabInfo, stab := checkStability(infoByID[id], cfg, alive, dt, sessFront, clk, nil); stab {
-			tick.set(id, stabInfo)
-			continue // rapid exit recorded, skip further processing
-		}
-
-		// Churn check: detect context exhaustion death spiral.
-		// Fires for sessions that survived past stabilityThreshold but
-		// died before churnProductivityThreshold — alive long enough to
-		// not be a rapid crash, but too short to be productive.
-		// Assign checkChurn's write-returns-Info result regardless of the bool —
-		// ExitProductiveDeath may clear churn_count (the default rapid-crash path
-		// returns the input Info unchanged). Pre-pass-masked (STEP6-PREPASS-AUDIT group 5).
-		churnInfo, churn := checkChurn(infoByID[id], cfg, alive, dt, sessFront, clk)
-		tick.set(id, churnInfo)
-		if churn {
-			continue // churn recorded, skip further processing
+		// Consume the wake stamp on the same snapshot used by the wake decision.
+		facts := sessionExitFactsInfo(infoByID[id], cfg, alive, dt, clk, reconcileOpts.controllerStartedAt)
+		exitInfo, exit := checkSessionExit(infoByID[id], cfg, facts, sessFront, clk)
+		tick.set(id, exitInfo)
+		if exit == sessionpkg.ExitRapidCrash || exit == sessionpkg.ExitChurn {
+			continue
 		}
 
 		// Clear wake failures for sessions that have been stable long enough.
@@ -4175,6 +4222,14 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			fmt.Fprintf(stderr, "session reconciler: deferring lifecycle for %s after runtime observation failure: %v\n", name, observationErr) //nolint:errcheck
 			continue
 		}
+		turns.record(target.info.ID, startTurnPassedOver) // until it becomes a start candidate below
+		// Whatever the row shows by now, for example after a reset during the
+		// start: a session is not started while another start of it runs.
+		startInFlight := pendingCreateStartInFlightInfo(info, clk, startupTimeout) ||
+			reconcileOpts.asyncTracker.startActiveSince(target.info.ID, reconcileOpts.rowsReadAt)
+		if startInFlight {
+			turns.record(target.info.ID, startTurnUnderWay)
+		}
 		decision, hasDec := awakeDecisions[name]
 		shouldWake := hasDec && decision.ShouldWake
 
@@ -4272,7 +4327,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue // startup-health crash-loop protection (pending-create failures)
 				}
 			}
-			if pendingCreateStartInFlightInfo(info, clk, startupTimeout) {
+			if startInFlight {
 				if trace != nil {
 					trace.RecordDecision(TraceSiteReconcilerWakeDecision, TraceReasonWake, TraceOutcomeStartInFlight, target.tp.TemplateName, name, traceRecordPayload{
 						"pending_create_claim": strings.TrimSpace(info.PendingCreateClaimMetadata),
@@ -4339,6 +4394,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// session state (the raw bead pointer was deleted in WI-6 R4); the
 			// sanctioned re-reads at prepareStartCandidateForCity / refreshAsyncStartResult
 			// refresh it before the commit decision.
+			turns.record(target.info.ID, startTurnQueued)
 			startCandidates = append(startCandidates, startCandidate{
 				info:       infoByID[target.info.ID],
 				tp:         target.tp,
@@ -4620,6 +4676,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				pruneAgentHomeWorktreeIfSafeInfo(infoByID[target.info.ID], cityPath, cfg, stderr)
 			}
 		}
+		if infoByID[target.info.ID].Closed {
+			turns.record(target.info.ID, startTurnUnknown) // the next pass can make another
+		}
 	}
 	recordPhase(TraceSiteSessionReconcileWakeSleep, "session_reconcile.apply_wake_sleep_decisions", phaseStart, map[string]any{
 		"wake_target_count":     len(wakeTargets),
@@ -4653,6 +4712,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 
 	if ctx != nil && ctx.Err() != nil {
 		return plannedWakes
+	}
+	if !storeQueryPartial {
+		for _, id := range orderedIDs {
+			tick.set(id, turns.settle(infoByID[id], sessFront, clk, stderr))
+		}
+		turns.countMisses()
 	}
 
 	// Phase 2: Advance all in-flight drains. The drain scan reads the coherent

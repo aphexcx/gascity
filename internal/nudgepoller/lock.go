@@ -39,34 +39,54 @@ func WithDirLock(pollersDir string, fn func() error) error {
 	return fn()
 }
 
-// WithPIDLock serializes poller lifecycle operations for pidPath across all
-// packages through the shared directory-level pollers.lock.
-//
-// If a legacy per-key <key>.pid.lock file already exists on disk (left or held
-// by a pre-roll binary), WithPIDLock also waits for an exclusive flock on that
-// file while holding pollers.lock. The legacy file is opened without O_CREATE
-// so current builds never create per-key lock files, and because the stale
-// poller reaper also holds pollers.lock before unlinking orphaned legacy lock
-// files, the legacy inode cannot be unlinked while WithPIDLock opens or locks
-// it.
+// WithPIDLock serializes PID changes with both directory-lock users and
+// older processes that take only the per-key lock. Neither inode is removed.
+// The release after the one shipping #266 may retire and prune per-key
+// locks once no pre-#266 build can open or wait on them.
 func WithPIDLock(pidPath string, fn func() error) error {
-	return WithDirLock(filepath.Dir(pidPath), func() error {
-		return withExistingLegacyPIDLock(pidPath+".lock", fn)
-	})
+	return withPIDLock(pidPath, true, fn)
 }
 
-func withExistingLegacyPIDLock(legacyLockPath string, fn func() error) error {
-	legacyFile, err := os.OpenFile(legacyLockPath, os.O_RDWR, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		return fn()
+// WithPIDLockIfAvailable takes the same directory lock as WithPIDLock, but
+// skips fn and returns nil if another process holds the per-key lock.
+func WithPIDLockIfAvailable(pidPath string, fn func() error) error {
+	return withPIDLock(pidPath, false, fn)
+}
+
+func withPIDLock(pidPath string, wait bool, fn func() error) error {
+	for {
+		var busy *os.File
+		err := WithDirLock(filepath.Dir(pidPath), func() error {
+			f, err := os.OpenFile(pidPath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				return fmt.Errorf("opening nudge poller key lock: %w", err)
+			}
+			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				if !wait {
+					return f.Close()
+				}
+				busy = f
+				return nil
+			}
+			defer f.Close() //nolint:errcheck
+			if err != nil {
+				return fmt.Errorf("locking nudge poller key: %w", err)
+			}
+			defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
+			return fn()
+		})
+		if busy == nil {
+			return err
+		}
+		// Wait outside the directory lock. Drop the key before retrying:
+		// another build may take the two locks in directory-first order.
+		// Reopening under the directory lock always locks the current inode,
+		// even if a previous build unlinked the one we waited on.
+		err = syscall.Flock(int(busy.Fd()), syscall.LOCK_EX)
+		closeErr := busy.Close()
+		if err != nil || closeErr != nil {
+			return fmt.Errorf("waiting for nudge poller key: %w", errors.Join(err, closeErr))
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("opening legacy nudge poller lock: %w", err)
-	}
-	defer legacyFile.Close() //nolint:errcheck
-	if err := syscall.Flock(int(legacyFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking legacy nudge poller: %w", err)
-	}
-	defer syscall.Flock(int(legacyFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
-	return fn()
 }

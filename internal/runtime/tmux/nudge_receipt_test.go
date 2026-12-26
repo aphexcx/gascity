@@ -599,7 +599,7 @@ func TestStartupNudgeRetriesComposerRead(t *testing.T) {
 // truncated: under the retired 4096-byte fast path it would have been typed as
 // raw keys.
 func TestNudgeSessionEmitsReceiptForTheWholePayload(t *testing.T) {
-	const message = "<system-reminder>\nNew message in shared conversation slack/C0ASAPRETDK:\n\n- Afik (human): ship it\n</system-reminder>"
+	const message = "<system-reminder>\nNew message in shared conversation slack/C0EXAMPLE01:\n\n- Alice (human): ship it\n</system-reminder>"
 
 	fe := &fakeExecutor{}
 	tm := NewTmux()
@@ -867,7 +867,7 @@ func claudeNeverBusyExecutor(message string) *fakeExecutor {
 // it as a failure is what drove a consumer's clean-retry path six times over
 // for one message that had landed every time.
 func TestNudgeDeliveredVouchesForAPasteWhoseSubmitWasNeverConfirmed(t *testing.T) {
-	const message = "<system-reminder>\nNew message in shared conversation slack/C0BEZ3CQK5X:\n\n- Taylor (human): are we still on for 3?\n</system-reminder>"
+	const message = "<system-reminder>\nNew message in shared conversation slack/C0EXAMPLE03:\n\n- Bob (human): are we still on for 3?\n</system-reminder>"
 
 	p := NewProviderWithConfig(DefaultConfig())
 	p.tm.exec = claudeNeverBusyExecutor(message)

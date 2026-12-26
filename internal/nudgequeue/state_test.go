@@ -1,6 +1,7 @@
 package nudgequeue
 
 import (
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -303,7 +304,7 @@ func TestWithState_TimesOutInsteadOfBlockingForever(t *testing.T) {
 		if !mentionsLock || !mentionsTimeout {
 			t.Fatalf("WithState error = %q, want a descriptive lock-timeout error (mentioning lock + timeout)", err)
 		}
-	case <-time.After(defaultLockWaitTimeout + 2*time.Second):
+	case <-time.After(DefaultLockWait + 2*time.Second):
 		t.Fatal("WithState blocked far past its default wait timeout while the queue lock was held (unbounded wait regression)")
 	}
 }
@@ -396,5 +397,39 @@ func TestLoadQueueOnlySkipsHoldsFile(t *testing.T) {
 	}
 	if len(state.Pending) != 1 || state.Pending[0].ID != "n-1" {
 		t.Fatalf("LoadQueueOnly pending = %+v, want [n-1]", state.Pending)
+	}
+}
+
+// TestWithStateWaitNamesALockTimeout pins what a caller needs to try a lost
+// change again: the wait it asked for, a lock timeout it can tell from every
+// other failure, and that nothing ran.
+func TestWithStateWaitNamesALockTimeout(t *testing.T) {
+	cityPath := t.TempDir()
+	if err := WithState(cityPath, func(*State) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := os.OpenFile(LockPath(cityPath), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close() //nolint:errcheck
+	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	change := func(*State) error { ran = true; return nil }
+
+	err = WithStateWait(cityPath, 20*time.Millisecond, change)
+	if !errors.Is(err, ErrLockTimeout) || err.Error() != "locking nudge queue: timed out waiting 20ms for lock" || ran {
+		t.Fatalf("held lock: err=%v ran=%t, want a named timeout after 20ms and no change", err, ran)
+	}
+	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := WithStateWait(cityPath, 20*time.Millisecond, change); err != nil || !ran {
+		t.Fatalf("free lock: err=%v ran=%t", err, ran)
+	}
+	if err := WithStateWait(cityPath, 20*time.Millisecond, func(*State) error { return errors.New("refused") }); errors.Is(err, ErrLockTimeout) {
+		t.Fatalf("a change that fails under the lock reads as a lock timeout: %v", err)
 	}
 }

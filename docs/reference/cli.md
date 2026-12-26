@@ -2265,6 +2265,7 @@ gc hook run -- <gc args...> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--optional-pack` | bool |  | run only a discovered pack command, silently succeeding if absent |
 | `--timeout` | duration | `15s` | hard timeout for the managed hook command |
 | `--timeout-exit-code` | int | `124` | exit code to return when the managed hook command times out |
 
@@ -2656,6 +2657,8 @@ gc mail
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
 | [gc mail send](#gc-mail-send) | Send a message to a session alias or human |
+| [gc mail sent](#gc-mail-sent) | List messages sent by the current identity and their delivery states |
+| [gc mail status](#gc-mail-status) | Show delivery and acknowledgement status of a message |
 | [gc mail thread](#gc-mail-thread) | List all messages in a thread |
 
 ## gc mail archive
@@ -2796,8 +2799,9 @@ decided as the receiving city decides a peer's notify request through its API.
 A recipient with a mail_wake_from list is reminded, or started under
 mail_wake_start, only when the list names city:&lt;city&gt;, within its budget of
 three wakes per peer city in 15 minutes; the sender the mail writes is never
-matched against the list. A recipient with no list gets the explicit request
-that --notify makes. Mail for human requests nothing.
+matched against the list. The relay uses --require-listed so a missing or
+empty list declines the request. Without that flag a recipient with no list
+gets the explicit request that --notify makes. Mail for human requests nothing.
 
 A declined request is not an error: the mail stays in the inbox, the reason
 is printed on stderr, and the command exits 0. That covers the list, the
@@ -2824,6 +2828,7 @@ gc mail notify --json --peer hub gm-abc123
 |------|------|---------|-------------|
 | `--json` | bool |  | emit the policy's answer as one JSON object |
 | `--peer` | string |  | the peer city that sent the mail, as a wake list names it after city: |
+| `--require-listed` | bool |  | decline unless the recipient's wake list names the peer city |
 
 ## gc mail peek
 
@@ -2861,12 +2866,15 @@ Reply to a message. The reply is addressed to the original sender.
 
 Local replies inherit the original thread ID. A From of the form CITY/AGENT
 that is not a sender of this city is answered in CITY: the reply starts a new
-message in that city's inbox through the context whose city is CITY. The From
-alone chooses the city, so the answer goes to the city the From names, which
-may not be the city the mail came from. A sender name that contains a slash is
-read as CITY/AGENT. A From that a session or a configured agent of this city
-sent is answered here. If no context matches, two match, or the From also
-matches a local rig or session, the command exits with an error before sending.
+message in that city's inbox through the context whose city is CITY. If no
+context's city is CITY and CITY is the id of the registered key that delivered
+the mail, the reply goes through the context named CITY, and one leading
+"&lt;that context's city&gt;/" is dropped from AGENT. Otherwise the From alone
+chooses the city, so the answer goes to the city the From names, which may not
+be the city the mail came from. A sender name that contains a slash is read as
+CITY/AGENT. A From that a session or a configured agent of this city sent is
+answered here. If no context matches, two match, or the From also matches a
+local rig or session, the command exits with an error before sending.
 To choose the destination yourself, use gc --context CITY mail send AGENT.
 An unqualified From override is indistinguishable from local mail.
 A qualified override is trusted as written.
@@ -2883,6 +2891,17 @@ here-document after -m -.
 With --context/--city-url, the message ID and its thread belong to the
 selected city. Both remote delivery modes use the sender
 "&lt;local city&gt;/&lt;identity&gt;" and require replying without --notify.
+
+Exit codes for mail in this city: 0 when the mail is stored and every turn
+--notify asked for was requested, 4 when the mail is stored but a requested turn
+was not, and 1 when the command failed and the mail was not stored (a broadcast
+that fails part way has stored the mails before it, and 1 can also mean that the
+--json result of a stored mail could not be written). Do not send again on 4:
+the recipient has the mail and would get it twice. The last line on standard
+error names the mail and the command that asks for the turn alone; with --json,
+"notify" is "failed" and "notify_failures" lists each such mail. While the nudge
+queue is busy the command keeps trying: up to 40 seconds for one mail, and in a
+broadcast 8 seconds for each recipient and 32 more in all.
 
 ```
 gc mail reply <id> [-s subject] [-m body] [flags]
@@ -2922,14 +2941,17 @@ gc reads standard input only for -m -, so a body of several lines goes in a
 here-document after -m -. A send given no body while text waits on standard
 input is refused, not sent without it; a subject-only send is otherwise fine.
 Use --all to broadcast to all live sessions (excluding sender and "human").
+A recipient is a session, or a [[named_session]], whose mailbox is kept while no
+session runs. Mail to a configured agent that is neither is refused, with its
+state or the names it can be mailed as.
 
 Use --dedup &lt;key&gt; for repeating notifications (patrol and cooldown orders
 that re-detect the same condition every run): the send is suppressed while
 a previous message with the same key is still live (un-archived) in the same
 mailbox, and an alias and the session behind it count as one mailbox.
-Suppression exits 0. Once the recipient archives the message the stream may
-alert again; senders that want a longer re-alert cadence keep their own
-last-sent state. Dedup needs a provider that can query its own message
+Suppression exits 0 and asks for no turn. Once the recipient archives the
+message the stream may alert again; senders that want a longer re-alert cadence
+keep their own last-sent state. Dedup needs a provider that can query its own message
 history. The built-in provider can; one that cannot sends normally and says
 so on stderr, because a duplicate notification beats a dropped one.
 
@@ -2942,7 +2964,19 @@ if it has a session whose alias equals that string (a rig named after the
 sending city) the message binds to that session — do not name a rig after a
 city that mails you. Use --notify to ask the receiving city for a recipient
 turn after delivery. An older peer still receives the mail. With --notify,
---json reports whether the peer accepted the turn request. --all is local only.
+--json reports whether the peer accepted the turn request; the exit code does
+not. --all is local only.
+
+Exit codes for mail in this city: 0 when the mail is stored and every turn
+--notify asked for was requested, 4 when the mail is stored but a requested turn
+was not, and 1 when the command failed and the mail was not stored (a broadcast
+that fails part way has stored the mails before it, and 1 can also mean that the
+--json result of a stored mail could not be written). Do not send again on 4:
+the recipient has the mail and would get it twice. The last line on standard
+error names the mail and the command that asks for the turn alone; with --json,
+"notify" is "failed" and "notify_failures" lists each such mail. While the nudge
+queue is busy the command keeps trying: up to 40 seconds for one mail, and in a
+broadcast 8 seconds for each recipient and 32 more in all.
 
 ```
 gc mail send [<to>] [<body>] [flags]
@@ -2974,7 +3008,55 @@ gc mail send worker -s "disk warning" --dedup "disk-warn:hq"
 | `-m`, `--message` | string |  | message body text ("-" reads it from standard input) |
 | `--notify` | bool |  | request a recipient turn (including a managed wake if not running), even with earlier unread mail |
 | `-s`, `--subject` | string |  | message subject line |
+| `--ticket` | string |  | address the live session currently holding this ticket |
 | `--to` | string |  | recipient address (alternative to positional argument) |
+
+## gc mail sent
+
+List messages sent by the current identity (or --from) with their
+delivery and acknowledgement state. Use --unacked to show only messages still
+waiting for acknowledgement.
+
+Read-only. Changes no store state.
+
+```
+gc mail sent [flags]
+```
+
+**Example:**
+
+```
+gc mail sent --unacked
+gc mail sent --from mayor --unacked --json
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--from` | string |  | sender identity to filter by (default: current identity) |
+| `--json` | bool |  | emit JSON result |
+| `--unacked` | bool |  | show only messages waiting for acknowledgement |
+
+## gc mail status
+
+Show the current delivery state of a message bead (pending, in_flight,
+acked, overdue, or returned) without mutating store state.
+
+Read-only. Works whether [dispatch] confirm is enabled or absent.
+
+```
+gc mail status <id> [flags]
+```
+
+**Example:**
+
+```
+gc mail status gc-42
+gc mail status gc-42 --json
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--json` | bool |  | emit JSON result |
 
 ## gc mail thread
 
@@ -5009,6 +5091,12 @@ cook --attach. Formula slings to a pool (multi-session) target are rejected
 unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
+
+A routed bead no worker will claim (blocked by another bead, open with a
+shipped gc.work_outcome, assigned to somebody the target does not serve, or
+routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
+cause and exits 4. --reassign releases the bead before routing it: it clears
+the assignee, a park, and the record an ended run left on it.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead

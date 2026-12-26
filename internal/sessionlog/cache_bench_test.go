@@ -58,8 +58,14 @@ func TestReadFileUnchangedAvoidsReparseAllocations(t *testing.T) {
 		t.Fatalf("initial message count = %d, want %d", len(sess.Messages), wantCount)
 	}
 
-	var before, after runtime.MemStats
+	// Every reader owns its mutable fields. Measure the unavoidable copy
+	// separately so the original reparse budget still covers cache work.
+	var baseline, before, after runtime.MemStats
+	runtime.ReadMemStats(&baseline)
+	cloned := cloneEntries(sess.Messages)
 	runtime.ReadMemStats(&before)
+	runtime.KeepAlive(cloned)
+	stats := snapshotTranscriptCacheStatsForTest()
 	sess2, err := ReadFile(path, 0)
 	if err != nil {
 		t.Fatalf("second ReadFile: %v", err)
@@ -71,8 +77,12 @@ func TestReadFileUnchangedAvoidsReparseAllocations(t *testing.T) {
 	}
 	allocBytes := after.TotalAlloc - before.TotalAlloc
 	t.Logf("unchanged ReadFile on %d-byte JSONL allocated %d bytes", fileSize, allocBytes)
-	if allocBytes > uint64(fileSize/4) {
-		t.Fatalf("unchanged ReadFile allocated %d bytes (> %d); file was re-parsed from scratch", allocBytes, fileSize/4)
+	copyBytes := before.TotalAlloc - baseline.TotalAlloc
+	if copyBytes > 3*fileSize || allocBytes > copyBytes+fileSize/4 {
+		t.Fatalf("unchanged ReadFile allocated %d bytes including %d bytes for owned entries", allocBytes, copyBytes)
+	}
+	if next := snapshotTranscriptCacheStatsForTest(); next.BytesRead != stats.BytesRead || next.Hits != stats.Hits+1 {
+		t.Fatalf("expected a cache hit with no parsing: before=%+v after=%+v", stats, next)
 	}
 }
 

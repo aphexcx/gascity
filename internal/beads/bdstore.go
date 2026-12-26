@@ -368,10 +368,11 @@ func bdCommandTimeoutFor(name string, args []string) time.Duration {
 	if name != "bd" || len(args) == 0 {
 		return bdCommandTimeout
 	}
-	if len(args) >= 2 && args[0] == "create" && args[1] == "--graph" {
+	sub, rest := SplitBDGlobalFlags(args)
+	if sub == "create" && len(rest) > 0 && rest[0] == "--graph" {
 		return bdGraphApplyCommandTimeout
 	}
-	switch args[0] {
+	switch sub {
 	case "count", "list", "ready", "show", "sql", "stats", "version":
 		return bdReadCommandTimeout
 	case "query":
@@ -2970,7 +2971,9 @@ func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
 	case TierWisps:
 		return s.listWispsTier(query)
 	case TierBoth:
-		return s.listBothTiers(query)
+		if !query.BDListOnly {
+			return s.listBothTiers(query)
+		}
 	}
 	return s.listViaBDList(query)
 }
@@ -3054,7 +3057,8 @@ func (s *BdStore) listByIDs(query ListQuery) ([]Bead, error) {
 			"--include-infra", "--include-gates", "--include-templates",
 			"--limit", "0", "--id", strings.Join(ids[:n], ","))
 		if err != nil {
-			return nil, fmt.Errorf("bd list --id: %w", err)
+			// The rows the earlier programs brought back come with the error.
+			return applyListQuery(firstBeadPerID(result), query), fmt.Errorf("bd list --id: %w", err)
 		}
 		ids = ids[n:]
 		batches++
@@ -3243,8 +3247,8 @@ func (s *BdStore) listWispsTier(query ListQuery) ([]Bead, error) {
 }
 
 // listEphemeral reads only ephemeral rows using `bd query "ephemeral=true AND
-// <filters>"`. The installed bd list surface does not expose ephemeral rows, so
-// TierWisps and TierBoth must union this path with bd list results.
+// <filters>"`. TierWisps and TierBoth union this path with bd list results; a
+// caller that sets ListQuery.BDListOnly takes both planes from bd list.
 func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	clauses := []string{"ephemeral=true"}

@@ -23,7 +23,8 @@ import (
 //
 // This reads the provider hook input (UserPromptSubmit JSON on stdin carries
 // transcript_path), computes the session's current context footprint from the
-// last usage entry in the transcript, and injects ONE line of guidance —
+// last usage entry in the transcript (a Claude Code transcript's message.usage,
+// or a Codex rollout's token_count), and injects ONE line of guidance —
 // folded into the same single provider payload as the clock (see
 // cmd_nudge.go), so JSON hook formats stay one valid document.
 //
@@ -88,38 +89,68 @@ func contextInjectLineForAdvisory(hookInput []byte, global, agent *config.Contex
 	if err := json.Unmarshal(hookInput, &in); err != nil || strings.TrimSpace(in.TranscriptPath) == "" {
 		return ""
 	}
-	tokens, models, ok := lastTranscriptUsage(in.TranscriptPath)
+	usage, ok := lastTranscriptContext(in.TranscriptPath)
 	if !ok {
 		return ""
 	}
 	builtin := config.DefaultContextAdvisory()
 	policy := config.ResolveContextAdvisory(&builtin, global, agent)
-	return contextUsageMessageForPolicy(tokens, contextWindowTokensWithOverride(models, policy.WindowTokens), policy)
+	return contextUsageMessageForPolicy(usage.tokens, contextWindowTokensWithOverride(usage.models, policy.WindowTokens, usage.window), policy)
 }
 
-// lastTranscriptUsage reads the tail of a provider transcript (JSONL) and
-// returns the context footprint of the most recent usage entry (prompt-side
-// input tokens + cache reads + cache writes ≈ current context size) plus every
-// non-empty model string seen — the window is the MAX over those (see
-// contextWindowTokensWithOverride), so a smaller-window sidecar/compaction
-// call logged in the same transcript can't shrink the main-loop session's
-// window.
-func lastTranscriptUsage(path string) (tokens int, models []string, ok bool) {
-	const tailBytes = 2 << 20 // last 2MiB is ample for the newest entries
-	f, err := os.Open(path)   //nolint:gosec // path comes from the provider hook input
+// transcriptContext is a session's context footprint read from the tail of its
+// provider transcript.
+type transcriptContext struct {
+	tokens int
+	// window is the context window the transcript itself reports (a Codex
+	// rollout's model_context_window), or 0 when it reports none.
+	window int
+	models []string
+}
+
+// lastTranscriptContext reads the tail of the provider transcript at path: a
+// Claude Code transcript's usage entries first, then a Codex rollout's
+// token_count events when it holds none.
+func lastTranscriptContext(path string) (transcriptContext, bool) {
+	data, ok := readTranscriptTail(path)
+	if !ok {
+		return transcriptContext{}, false
+	}
+	if tokens, models, found := lastTranscriptUsage(data); found {
+		return transcriptContext{tokens: tokens, models: models}, true
+	}
+	return codexRolloutContext(data)
+}
+
+// readTranscriptTail returns the last 2MiB of the provider transcript at path,
+// which is ample for the newest entries.
+func readTranscriptTail(path string) ([]byte, bool) {
+	const tailBytes = 2 << 20
+	f, err := os.Open(path) //nolint:gosec // path comes from the provider hook input
 	if err != nil {
-		return 0, nil, false
+		return nil, false
 	}
 	defer f.Close() //nolint:errcheck // read-only
 	if st, err := f.Stat(); err == nil && st.Size() > tailBytes {
 		if _, err := f.Seek(st.Size()-tailBytes, io.SeekStart); err != nil {
-			return 0, nil, false
+			return nil, false
 		}
 	}
 	data, err := io.ReadAll(io.LimitReader(f, tailBytes))
 	if err != nil {
-		return 0, nil, false
+		return nil, false
 	}
+	return data, true
+}
+
+// lastTranscriptUsage reads a Claude Code transcript tail (JSONL) and returns
+// the context footprint of the most recent usage entry (prompt-side input
+// tokens + cache reads + cache writes ≈ current context size) plus every
+// non-empty model string seen — the window is the MAX over those (see
+// contextWindowTokensWithOverride), so a smaller-window sidecar/compaction
+// call logged in the same transcript can't shrink the main-loop session's
+// window.
+func lastTranscriptUsage(data []byte) (tokens int, models []string, ok bool) {
 	for _, line := range strings.Split(string(data), "\n") {
 		if !strings.Contains(line, `"usage"`) {
 			continue
@@ -157,8 +188,10 @@ func lastTranscriptUsage(path string) (tokens int, models []string, ok bool) {
 // (window 0) floors to the conservative default. GC_CONTEXT_WINDOW_TOKENS
 // overrides first — gc-managed deployments that know the launch model should
 // pin it for determinism — then configuredWindow, the advisory policy's
-// window_tokens, when non-zero.
-func contextWindowTokensWithOverride(models []string, configuredWindow int) int {
+// window_tokens, when non-zero, then reportedWindow, the window the transcript
+// itself reports (a Codex rollout carries the session's real window, a
+// configured one included), when non-zero.
+func contextWindowTokensWithOverride(models []string, configuredWindow, reportedWindow int) int {
 	if v := strings.TrimSpace(os.Getenv("GC_CONTEXT_WINDOW_TOKENS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n
@@ -166,6 +199,9 @@ func contextWindowTokensWithOverride(models []string, configuredWindow int) int 
 	}
 	if configuredWindow > 0 {
 		return configuredWindow
+	}
+	if reportedWindow > 0 {
+		return reportedWindow
 	}
 	best := 0
 	for _, m := range models {

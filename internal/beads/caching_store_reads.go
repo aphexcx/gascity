@@ -304,13 +304,17 @@ func (c *CachingStore) cacheServableForListQueryLocked(query ListQuery) bool {
 	return slices.Contains(partialPrimeStatuses, query.Status)
 }
 
+// refreshCachedBeads merges a live list's rows into the cache and returns the
+// rows to serve. Cached tickets the list should have held and did not are read
+// first (readEach), to learn whether they changed or are gone. Once the cache's
+// owner is told to stop no further one is read; a ticket left unread keeps its
+// cached row, as one whose read failed does.
 func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, items []Bead) []Bead {
 	refreshedParents := make(map[string]Bead)
 	removedParents := make(map[string]struct{})
 	refreshedLiveMissing := make(map[string]Bead)
 	removedLiveMissing := make(map[string]struct{})
-	for _, id := range c.staleParentCacheIDs(query.ParentID, items) {
-		fresh, err := c.backing.Get(id)
+	c.readEach(c.staleParentCacheIDs(query.ParentID, items), func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedParents[id] = cloneBead(fresh)
@@ -319,9 +323,8 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		default:
 			c.recordProblem("refresh parent cache during list", fmt.Errorf("%s: %w", id, err))
 		}
-	}
-	for _, id := range c.staleLiveCacheIDs(query, items) {
-		fresh, err := c.backing.Get(id)
+	})
+	c.readEach(c.staleLiveCacheIDs(query, items), func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedLiveMissing[id] = cloneBead(fresh)
@@ -330,7 +333,7 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		default:
 			c.recordProblem("refresh live cache during list", fmt.Errorf("%s: %w", id, err))
 		}
-	}
+	})
 	if len(items) == 0 && len(refreshedParents) == 0 && len(removedParents) == 0 &&
 		len(refreshedLiveMissing) == 0 && len(removedLiveMissing) == 0 {
 		return items
@@ -468,6 +471,11 @@ func (c *CachingStore) staleParentCacheIDs(parentID string, fresh []Bead) []stri
 	return stale
 }
 
+// staleLiveCacheIDs returns the cached beads that query matches and the live
+// answer does not have. On a bd store most of them are not stale at all: a
+// blocked or deferred ticket is open to the cache (mapBdStatus), and bd leaves
+// it out of its open list. They stay out of the answer, which callers rely on
+// to mean "open to bd"; only the cached rows are read again.
 func (c *CachingStore) staleLiveCacheIDs(query ListQuery, fresh []Bead) []string {
 	if !query.Live || query.Limit > 0 || query.IncludesClosed() {
 		return nil

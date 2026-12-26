@@ -57,6 +57,13 @@ var ErrInteractionUnsupported = errors.New("session interaction is unsupported")
 // one of its options, so providers refuse the delivery instead.
 var ErrPendingInteraction = errors.New("session has a pending interaction")
 
+// ErrDialogUnanswered reports that a delivery was refused at a dialog the
+// runtime answers by itself: it stayed up, or the screen does not show for
+// certain that it is that dialog. No sender can answer it and a retry alone may
+// never pass, so someone has to look at the session. It comes together with
+// ErrPendingInteraction.
+var ErrDialogUnanswered = errors.New("a dialog on the session's screen needs a look")
+
 // ErrInputClearSkipped reports that a runtime left a session's input box
 // alone, or stopped clearing it partway: a client is attached (or the runtime
 // cannot tell whether one is), so a human may be typing there, and wiping

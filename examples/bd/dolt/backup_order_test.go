@@ -92,6 +92,10 @@ case "${1:-} ${2:-}" in
         configured=false
         case " ${FAKE_CONFIGURED_DBS:-} " in *" $db "*) configured=true ;; esac
         [ -f "$state/$db.configured" ] && configured=true
+        if [ -n "${FAKE_LOCAL_BACKUP:-}" ]; then
+          printf '{"backup":{},"dolt":{"configured":true,"backup_name":"default","backup_url":"file://%%s/%%s"}}\n' "$FAKE_LOCAL_BACKUP" "$db"
+          exit 0
+        fi
         printf '{"backup":{},"dolt":{"configured":%%s}}\n' "$configured"
         ;;
       init)
@@ -158,6 +162,7 @@ func runBackupOrder(t *testing.T, binDir, cityPath string, extraEnv ...string) (
 		"GC_DOLT_DATA_DIR", "GC_BACKUP_DATABASES", "GC_BACKUP_OFFSITE_PATH",
 		"GC_BACKUP_OFFSITE_TIMEOUT", "GC_BACKUP_ARTIFACT_DIR", "GC_ESCALATE_SCRIPT",
 		"GC_ESCALATE_SEARCH_PACKS", "GC_ESCALATION_RECIPIENT", "GC_SYSTEM_PACKS_DIR",
+		"GC_RETENTION_APPLY", "GC_RETENTION_RECEIPTS",
 		"DOLT_ESCALATE_SCRIPT", "GC_MAINTENANCE_DONE_TARGET", "GC_ORDER_OUTCOME_FILE",
 	),
 		"PATH="+binDir+":"+os.Getenv("PATH"),
@@ -201,6 +206,84 @@ func readBackupOutcome(t *testing.T, path string) (backupOutcome, bool) {
 		t.Fatalf("outcome file is not the typed declaration: %v\n%s", err, data)
 	}
 	return out, true
+}
+
+func TestBackupOrderRetentionCannotStopPrimarySync(t *testing.T) {
+	city := resolvedTempDir(t)
+	backup := filepath.Join(city, ".dolt-backup")
+	target := filepath.Join(backup, "prod")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(target, "manifest")
+	table := strings.Repeat("a", 32)
+	for path, body := range map[string]string{
+		manifest:                     "5:__DOLT__:" + strings.Repeat(table+":", 4) + "1",
+		filepath.Join(target, table): "kept",
+		filepath.Join(target, strings.Repeat("b", 32)): "orphan",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		then := time.Now().Add(-2 * time.Hour)
+		if err := os.Chtimes(path, then, then); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link, readOnly := filepath.Join(city, "linked"), filepath.Join(city, "readonly")
+	if err := os.Symlink(city, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(readOnly, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("publish", func(t *testing.T) {
+		bin, receipts := t.TempDir(), t.TempDir()
+		gc := writeBackupFakeGC(t, bin)
+		// The SQL stub never mutates the fixture. Model a one-block saving.
+		writeExecutable(t, filepath.Join(bin, "du"), `#!/bin/sh
+if [ -f "$GC_RETENTION_RECEIPTS/measured" ]; then
+  echo 1
+else
+  touch "$GC_RETENTION_RECEIPTS/measured"
+  echo 2
+fi
+`)
+		out := mustRunBackupOrder(t, bin, city, "FAKE_LOCAL_BACKUP="+backup,
+			"GC_RETENTION_APPLY=1", "GC_RETENTION_RECEIPTS="+receipts)
+		files, err := filepath.Glob(filepath.Join(receipts, "receipt-*"))
+		if err != nil || len(files) != 1 || !strings.Contains(gc.log(t), "CALL DOLT_BACKUP") {
+			t.Fatalf("missing receipt after simulated prune: %v %v\n%s", files, err, out)
+		}
+		line, err := os.ReadFile(files[0])
+		if err != nil || !strings.HasPrefix(string(line), "removed dolt ") || !strings.HasSuffix(string(line), " bytes=1024\n") {
+			t.Fatalf("unexpected receipt %q: %v", line, err)
+		}
+	})
+	for name, receipts := range map[string]string{
+		"unset": "", "empty": "", "relative": ".", "missing": filepath.Join(city, "absent"),
+		"file": manifest, "symlink": link, "readonly": readOnly, "failed-plan": city,
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin := t.TempDir()
+			gc := writeBackupFakeGC(t, bin)
+			env := []string{
+				`FAKE_RIG_LIST_JSON={"rigs":[{"name":"api","hq":false}]}`,
+				"FAKE_SCOPE_DBS=city=prod rig:api=apidb", "FAKE_LOCAL_BACKUP=" + backup, "GC_RETENTION_APPLY=1",
+			}
+			if name != "unset" {
+				env = append(env, "GC_RETENTION_RECEIPTS="+receipts)
+			}
+			if name == "failed-plan" {
+				writeExecutable(t, filepath.Join(bin, "python3"), "#!/bin/sh\nexit 1\n")
+			}
+			out := mustRunBackupOrder(t, bin, city, env...)
+			if strings.Contains(gc.log(t), "CALL DOLT_BACKUP") || !strings.Contains(out, "retention") ||
+				!strings.Contains(out, "synced: 2/2") || syncAttempts(t, bin, "apidb") != 1 {
+				t.Fatalf("expected a reported refusal and both primary backups, no prune:\n%s\n%s", out, gc.log(t))
+			}
+		})
+	}
 }
 
 func TestBackupOrderSyncsEveryScopeThroughGCBdAndPublishesOffsite(t *testing.T) {

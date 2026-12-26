@@ -1,17 +1,24 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doltauth"
+	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -21,7 +28,10 @@ import (
 // bd/jq processes per agent per tick. Wire that same readiness evaluation to
 // answer from an in-process CachingStore snapshot first, falling back to
 // exactly one batched `bd ready --json` call when the snapshot can't answer,
-// instead of the shell script's N separate `bd` invocations.
+// instead of the shell script's N separate `bd` invocations. On a scope whose
+// own ledger is read through the bd CLI, a listing that finds its snapshot
+// expired takes that one batched call too, instead of priming a new snapshot
+// (controlReadyExpiredSnapshotTakesBatchedReady).
 //
 // Why this hooks into nextWorkflowServeBeads (the default workflowServeList
 // implementation) rather than drainWorkflowServeWork: workflowServeList is a
@@ -60,7 +70,9 @@ const controlReadyExcludeType = "epic"
 const controlReadyFallbackLimit = 5000
 
 // controlReadyCacheTTL bounds how long a primed control-ready snapshot answers
-// a drain's listing before the next listing primes it again.
+// a drain's listing before the next listing reads the ledgers again: by
+// priming a new snapshot, or on a scope read through the bd CLI by the batched
+// ready (controlReadyExpiredSnapshotTakesBatchedReady).
 //
 // A snapshot is dropped sooner when it is known to be stale: when the drain has
 // just processed a control bead (its own writes changed the ledger), and when a
@@ -290,7 +302,9 @@ func beadsToHookBeads(items []beads.Bead) []hookBead {
 
 // controlReadyFallbackReady answers the batched ready scan the in-process cache
 // could not: dirty, still priming, or a bd compatibility mode that requires
-// --include-ephemeral (a tier CachedReady can't serve).
+// --include-ephemeral (a tier CachedReady can't serve). It also answers a
+// listing that finds the snapshot of a scope read through the bd CLI expired
+// (controlReadyExpiredSnapshotTakesBatchedReady).
 //
 // It reads whichever ledger(s) the control dispatcher will actually dispatch
 // against, which controlGraphBinding and controlGraphExtraLeg answer between
@@ -314,7 +328,7 @@ func controlReadyFallbackReady(dir, cityPath string, env map[string]string, incl
 	if binding, relocated := controlGraphBinding(cityPath, dir); relocated {
 		return controlReadyBindingReady(dir, binding, includeEphemeral)
 	}
-	scoped, err := controlReadyScopeShellReady(dir, env, includeEphemeral)
+	scoped, err := controlReadyScopeBdReady(dir, env, includeEphemeral)
 	if err != nil {
 		return nil, err
 	}
@@ -354,17 +368,32 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 	return merged
 }
 
-// controlReadyScopeShellReady is the scope leg: the batched ready scan taken by
-// shelling `bd` in the scope directory, exactly as it always was.
-func controlReadyScopeShellReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
-	query := fmt.Sprintf("bd --readonly --sandbox ready --json --exclude-type=%s --limit=%d", controlReadyExcludeType, controlReadyFallbackLimit)
+// controlReadyScopeBdReady is the scope leg: the batched ready scan, one
+// `bd ready` in the scope directory with the work query's environment.
+//
+// It runs bd through the bd store's own runner, as a prime's reads run
+// (beads.ExecCommandRunnerWithExactEnvContext): no shell, bd's own executable
+// guarded (cacheexec.GuardCachedExecCommand), the process tree killed on
+// cancel, in exactly the work query's environment (hookClaimEnvMap) with
+// product metrics off, bounded by the work query's timeout. Run instead as a
+// configured shell work query with no city, it logged "cache validation
+// without a city" each time, and an idle dispatcher takes it at every capped
+// sweep once its snapshot has expired. Its error names the work query as the
+// shell runner's did, so a timeout or a killed bd stays a transient failure
+// to the serve loop (dispatch.IsTransientControllerError).
+func controlReadyScopeBdReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
+	args := []string{"--readonly", "--sandbox", "ready", "--json", "--exclude-type=" + controlReadyExcludeType, fmt.Sprintf("--limit=%d", controlReadyFallbackLimit)}
 	if includeEphemeral {
-		query += " --include-ephemeral"
+		args = append(args, "--include-ephemeral")
 	}
-	output, err := shellWorkQueryWithEnv(query, dir, mergeRuntimeEnv(os.Environ(), env))
+	ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
+	defer cancel()
+	envList := execenv.WithUsageMetricsDisabled(mergeRuntimeEnv(os.Environ(), env))
+	out, err := beads.ExecCommandRunnerWithExactEnvContext(ctx, hookClaimEnvMap(envList, dir, ""))(dir, "bd", args...)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("running work query %q: %w", "bd "+strings.Join(args, " "), err)
 	}
+	output := string(out)
 	trimmed := strings.TrimSpace(output)
 	if !workQueryHasReadyWork(trimmed) {
 		return nil, nil
@@ -416,14 +445,21 @@ func controlReadyBindingReady(dir string, binding beads.Store, includeEphemeral 
 var controlReadyCacheRegistry = struct {
 	mu    sync.Mutex
 	byDir map[string]*controlReadyCacheEntry
-}{byDir: make(map[string]*controlReadyCacheEntry)}
+	// drops counts, per dir, the snapshots invalidateControlReadyCache has
+	// dropped. A prime stores its snapshot only if the count has not moved
+	// since the prime began.
+	drops map[string]uint64
+}{byDir: make(map[string]*controlReadyCacheEntry), drops: make(map[string]uint64)}
 
 // invalidateControlReadyCache drops the primed snapshot for dir, so the next
 // listing for dir reads its ledgers again instead of answering from a snapshot
-// taken before a change the caller knows about.
+// taken before a change the caller knows about. A prime of dir already under
+// way read the ledgers before that change too, so it does not store its
+// snapshot either.
 func invalidateControlReadyCache(dir string) {
 	controlReadyCacheRegistry.mu.Lock()
 	delete(controlReadyCacheRegistry.byDir, dir)
+	controlReadyCacheRegistry.drops[dir]++
 	controlReadyCacheRegistry.mu.Unlock()
 }
 
@@ -436,6 +472,157 @@ func invalidateControlReadyCache(dir string) {
 type controlReadyCacheEntry struct {
 	caches   []*beads.CachingStore
 	primedAt time.Time
+
+	envMu   sync.Mutex
+	inputs  workflowServeConfigEntry
+	env     map[string]string
+	retryAt time.Time
+}
+
+func readyEnvFiles(cityPath, root string) []string {
+	files := []string{managedDoltStatePath(cityPath), providerManagedDoltStatePath(cityPath), providerScopeOwnershipPath(cityPath)}
+	credentials := strings.TrimSpace(os.Getenv("BEADS_CREDENTIALS_FILE"))
+	if credentials == "" {
+		credentials = doltauth.DefaultCredentialsPath()
+	}
+	if credentials != "" {
+		files = append(files, credentials)
+	}
+	scopes := []string{cityPath}
+	if !samePath(cityPath, root) {
+		scopes = append(scopes, root)
+	}
+	for _, scope := range scopes {
+		for _, name := range []string{"config.yaml", "metadata.json", "proxied_server_client_info.json", ".env", "dolt-server.pid", "dolt-server.port"} {
+			files = append(files, filepath.Join(scope, ".beads", name))
+		}
+	}
+	return files
+}
+
+func resolveReadyEnv(cityPath, root string, cfg *config.City) (map[string]string, error) {
+	opts := bdEnvOptions{cityConfig: cfg, recovery: bdRecoveryForReady}
+	if samePath(root, cityPath) {
+		return opts.cityEnv(context.Background(), cityPath)
+	}
+	// rigEnv builds the city projection first, which can probe a managed
+	// server. Reject an interrupted direct rig edit before doing that work.
+	if _, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, root, ""); err != nil {
+		fallback, fallbackErr := contract.AllowsInvalidInheritedCityFallback(fsys.OSFS{}, cityPath, root)
+		if (fallbackErr != nil || !fallback) && !scopeUsesProxiedDoltMode(cityPath, root) &&
+			!scopeBackendIsDoltlite(cityPath, root) && !scopeBackendIsDoltlite(cityPath, cityPath) {
+			return nil, err
+		}
+	}
+	return opts.rigEnv(context.Background(), cityPath, cfg, root)
+}
+
+// A recoverable managed outage clears both host and port. A legacy external
+// host can use the default port, and socket, proxy and storage bindings
+// legitimately replace a TCP port.
+func readyEnvMissingPort(cityPath, root string, env map[string]string, direct bool) (bool, error) {
+	if env["GC_DOLT_HOST"] != "" || env["GC_DOLT_PORT"] != "" ||
+		env["BEADS_DOLT_SERVER_SOCKET"] != "" || env["BEADS_DOLT_PROXIED_SERVER"] != "" ||
+		env["GC_BEADS_BACKEND"] == "doltlite" {
+		return false, nil
+	}
+	bound, err := scopeStoreIsExternallyBound(cityPath, root)
+	if err != nil || bound || !direct {
+		return !bound, err
+	}
+	// A minimal bd config leaves endpoint selection to bd. Validate its
+	// published server on refresh, but keep the projection portless so bd
+	// retains that authority. A failed dial still needs the usual retry.
+	scope, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, root, "")
+	if err != nil || scope.Kind != contract.ScopeConfigLegacyMinimal {
+		return true, err
+	}
+	_, live := contract.ReadProviderOwnedServerPort(fsys.OSFS{}, root)
+	return !live, nil
+}
+
+// A bd-owned server publishes both files in its own scope. A port alone
+// can be a managed compatibility mirror. Only the resolver validates it.
+func readyEnvPublishedEndpoints(cityPath, root string, before map[string]*configFileStamp) (managed, direct bool) {
+	present := func(path string) bool {
+		stamp := before[path]
+		return stamp != nil && stamp.info != nil
+	}
+	managed = present(managedDoltStatePath(cityPath)) || present(providerManagedDoltStatePath(cityPath))
+	direct = present(filepath.Join(root, ".beads", "dolt-server.pid")) &&
+		present(filepath.Join(root, ".beads", "dolt-server.port"))
+	return managed, direct
+}
+
+// readyEnv keeps the scope's last good projection for the lifetime of this
+// snapshot. The serve config memo covers city.toml and site bindings. A
+// managed restart or an endpoint edit can also move Dolt without changing
+// that config, so watch the runtime and scope files with the same stamp rules.
+// Never hold the registry lock while resolving a scope.
+func (e *controlReadyCacheEntry) readyEnv(cityPath, dir string, cfg *config.City) map[string]string {
+	e.envMu.Lock()
+	defer e.envMu.Unlock()
+	if e.inputs.cfg != cfg {
+		root := resolveStoreScopeRoot(cityPath, dir)
+		e.inputs.cfg, e.inputs.files = cfg, readyEnvFiles(cityPath, root)
+		e.inputs.stamps, e.inputs.trusted = nil, false
+		e.retryAt = time.Time{}
+	}
+	start := workflowServeConfigNow()
+	// A settled failure can suppress another attempt on identical files.
+	// Only the stamp comparison gets to trust it, never the projection.
+	check := e.inputs
+	if !check.trusted && check.stamps != nil {
+		check.trusted = e.retryAt.IsZero() || start.Before(e.retryAt)
+	}
+	keep, before := check.restat(cityPath)
+	if keep {
+		return e.env
+	}
+	if check.trusted {
+		// A different stamp gets a fresh retry even during backoff.
+		e.retryAt = time.Time{}
+	}
+	root := resolveStoreScopeRoot(cityPath, dir)
+	current, err := resolveReadyEnv(cityPath, root, cfg)
+	managed, direct := readyEnvPublishedEndpoints(cityPath, root, before)
+	var missingPort bool
+	if err == nil {
+		missingPort, err = readyEnvMissingPort(cityPath, root, current, direct)
+	}
+	stamps, statErr := settleServeConfigLoad(e.inputs.files, 0, before, start)
+	e.inputs.stamps, e.inputs.trusted = stamps, false
+	if statErr == nil {
+		e.inputs.lastStatErr = ""
+	} else if msg := statErr.Error(); msg != e.inputs.lastStatErr {
+		e.inputs.lastStatErr = msg
+		workflowTracef("serve scope-env-stat-error dir=%s err=%v", dir, statErr)
+	}
+	if err != nil {
+		e.retryAt = time.Time{}
+		if msg := err.Error(); msg != e.inputs.lastErr {
+			e.inputs.lastErr = msg
+			workflowTracef("serve scope-env-error dir=%s err=%v", dir, err)
+		}
+		return e.env
+	}
+	e.inputs.lastErr = ""
+	// A published endpoint can recover without a write. Try the next
+	// sweep, then space out probes during a prolonged outage. Otherwise
+	// wait for a watched input to change.
+	if missingPort {
+		switch {
+		case !managed && !direct:
+			e.retryAt = time.Time{}
+		case e.retryAt.IsZero():
+			e.retryAt = start
+		default:
+			e.retryAt = start.Add(30 * time.Second)
+		}
+		return e.env
+	}
+	e.env, e.inputs.trusted, e.retryAt = current, stamps != nil, time.Time{}
+	return e.env
 }
 
 // controlReadyCachesFor returns a short-lived, best-effort in-process ready
@@ -446,7 +633,8 @@ type controlReadyCacheEntry struct {
 // scopes this readiness scan does not normally run against (e.g. test fixtures
 // with no rig configured) and the sibling control-bead-processing path
 // (runControlDispatcherInStore) would already be failing loudly if it were a
-// real production gap.
+// real production gap. The second result supplies current connection
+// settings for a live query against an expired bd snapshot, when available.
 //
 // The snapshots are taken over the SAME ledgers
 // runControlDispatcherWithStoreAndConfig dispatches against —
@@ -470,25 +658,37 @@ type controlReadyCacheEntry struct {
 // for CachingStore.List/Ready cache-miss reads; worth revisiting with a
 // singleflight if overlapping invocations against the same city/dir become
 // common (e.g. a restart handoff window), but the control-dispatcher serve
-// loop's typical call pattern is sequential-per-tick per dir. Note the entries
+// loop's typical call pattern is sequential-per-tick per dir. A drop is not
+// part of that gap: a prime that invalidateControlReadyCache overtakes answers
+// its own call but does not store its snapshot (drops). Note the entries
 // are keyed by scope dir, so on a split city every rig dispatcher primes the
 // shared city binding independently (ga-n6gnr). That race stays safe under the
 // per-prime close below: each caller closes only the scoped backing IT opened,
 // and the registry loser's CachingStores are pure in-memory snapshots
 // (CachedReady never touches a backing), so an overwritten entry is never a
 // use-after-close.
-func controlReadyCachesFor(dir, cityPath string, cfg *config.City) []*beads.CachingStore {
+func controlReadyCachesFor(dir, cityPath string, cfg *config.City) (caches []*beads.CachingStore, expiredEnv map[string]string) {
 	controlReadyCacheRegistry.mu.Lock()
 	entry, ok := controlReadyCacheRegistry.byDir[dir]
 	fresh := ok && time.Since(entry.primedAt) < controlReadyCacheTTL
+	dropsAtStart := controlReadyCacheRegistry.drops[dir]
 	controlReadyCacheRegistry.mu.Unlock()
 	if fresh {
-		return entry.caches
+		return entry.caches, nil
+	}
+	if ok && controlReadyExpiredSnapshotTakesBatchedReady(dir, cityPath) {
+		// The expired entry stays: every later listing finds it expired too
+		// and takes the batched ready, until a drop deletes it and the
+		// listing after the drop primes a new one.
+		if cfg == nil {
+			return nil, nil
+		}
+		return nil, entry.readyEnv(cityPath, dir, cfg)
 	}
 
 	sources, owned, err := controlReadyCacheSourcesFn(dir, cityPath, cfg)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	// Release the scoped backing handles the instant the snapshot is fully in
 	// memory. NewCachingStore is passive here (nil onChange, StartReconciler is
@@ -509,20 +709,56 @@ func controlReadyCachesFor(dir, cityPath string, cfg *config.City) []*beads.Cach
 			}
 		}
 	}()
-	caches := make([]*beads.CachingStore, 0, len(sources))
+	caches = make([]*beads.CachingStore, 0, len(sources))
 	for _, source := range sources {
 		cs := beads.NewCachingStore(source, nil)
 		if err := cs.PrimeActive(); err != nil {
 			log.Printf("control-ready cache: pre-prime failed for %s: %v (falling back to a live bd query)", dir, err)
-			return nil
+			return nil, nil
 		}
 		caches = append(caches, cs)
 	}
 
+	// Warm the projection here so even the first unchanged expired sweep
+	// needs only the batched ready.
+	entry = &controlReadyCacheEntry{caches: caches, primedAt: time.Now()}
+	if cfg != nil && controlReadyExpiredSnapshotTakesBatchedReady(dir, cityPath) {
+		entry.readyEnv(cityPath, dir, cfg)
+	}
+
+	// A drop since this prime began means the ledgers changed after it read
+	// them. The snapshot still answers this call, which began before that
+	// change, but it is not kept for the next one.
 	controlReadyCacheRegistry.mu.Lock()
-	controlReadyCacheRegistry.byDir[dir] = &controlReadyCacheEntry{caches: caches, primedAt: time.Now()}
+	if controlReadyCacheRegistry.drops[dir] == dropsAtStart {
+		controlReadyCacheRegistry.byDir[dir] = entry
+	}
 	controlReadyCacheRegistry.mu.Unlock()
-	return caches
+	return caches, nil
+}
+
+// controlReadyExpiredSnapshotTakesBatchedReady reports whether a listing that
+// finds dir's snapshot expired answers with the batched ready
+// (controlReadyFallbackReady) instead of priming a new snapshot.
+//
+// It does when dir's own ledger is read through the bd CLI. There every read is
+// a bd process. A prime takes one per status and tier it lists (four), plus the
+// ready projection's when the scope holds work (six to seven on a live
+// dispatcher). The batched ready reads the same ready set, live, in one. The
+// snapshot's life is shorter than the follow loop's capped sleep
+// (controlReadyCacheTTL), so an idle dispatcher finds it expired at every
+// capped sweep, and each of those sweeps paid a whole prime for one listing.
+// A drop (invalidateControlReadyCache) still deletes the snapshot, and the
+// listing after a drop primes a new one, as before.
+//
+// A file or exec scope, and a city scope whose graph class relocated to the
+// binding, prime again as before. The batched bd ready cannot read a file or
+// exec ledger, and a relocated scope reads the binding in-process either way.
+func controlReadyExpiredSnapshotTakesBatchedReady(dir, cityPath string) bool {
+	if controlGraphRelocated(cityPath, dir) {
+		return false
+	}
+	return controlStoreIsBdCLI(rawBeadsProviderForScope(resolveStoreScopeRoot(cityPath, dir), cityPath))
 }
 
 // controlReadyCacheSources returns the ordered ledgers to snapshot, applying the
@@ -598,20 +834,34 @@ func cachedControlReadyUnion(caches []*beads.CachingStore) ([]beads.Bead, bool) 
 // control-dispatcher readiness, not the decision logic (ga-ak6rt1): candidate
 // precedence, legacy/bare route aliasing, and the instantiating-metadata
 // dedup filter are reproduced exactly by evaluateControlReady.
-func tryControlReadyFromCacheOrFallback(workQuery, dir string, env map[string]string) (queue []hookBead, handled bool, err error) {
+//
+// cityPath is the city the caller loaded; the scan reads that city's config
+// and storage routes for dir. A caller with no city passes "", and the city is
+// inferred from dir (cityForStoreDir), which for a rig rooted outside the city
+// finds no city unless GC_CITY names it.
+func tryControlReadyFromCacheOrFallback(cityPath, workQuery, dir string, env map[string]string) (queue []hookBead, handled bool, err error) {
 	parsed, ok := parseControlReadyQuery(workQuery)
 	if !ok {
 		return nil, false, nil
 	}
 
-	cityPath := cityForStoreDir(dir)
+	if cityPath == "" {
+		cityPath = cityForStoreDir(dir)
+	}
 	envList := mergeRuntimeEnv(os.Environ(), env)
 
 	if !parsed.includeEphemeral {
-		if caches := controlReadyCachesFor(dir, cityPath, workflowServeCityConfig(cityPath)); len(caches) > 0 {
+		cfg := workflowServeCityConfig(cityPath)
+		caches, current := controlReadyCachesFor(dir, cityPath, cfg)
+		if len(caches) > 0 {
 			if ready, ok := cachedControlReadyUnion(caches); ok {
 				return beadsToHookBeads(evaluateControlReady(ready, parsed, envList)), true, nil
 			}
+		}
+		if current != nil {
+			env = maps.Clone(env)
+			clearProjectedDoltEnv(env)
+			env = mergeEnv(env, current)
 		}
 	}
 
