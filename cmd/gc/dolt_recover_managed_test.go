@@ -1395,8 +1395,8 @@ func TestRecoverManagedDoltDeadlineIsNoMiss(t *testing.T) {
 	}
 }
 
-// Two whole misses do stop it, also when each answer comes just inside its own
-// limit and the second miss is complete only in the last second.
+// Two write checks that it did not complete do stop it, also when each answer
+// comes just inside its own limit and the second is over in the last second.
 func TestRecoverManagedDoltSlowServerWithoutAWriteIsRestarted(t *testing.T) {
 	f := newBusyRecoveryFixture(t)
 	f.setUnwritten(t, managedDoltUnwrittenLimit+time.Second)

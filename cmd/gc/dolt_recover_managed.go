@@ -196,7 +196,8 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	}
 	// A living, recorded server is stopped at once only on proof of its own
 	// fault: it says that it is read-only, or its port refuses. Any other error
-	// is unproven and gets the busy minute, but for an error of this client's.
+	// is unproven, but for an error of this client's, and gets the busy minute,
+	// or the write limit when the server answered the query and is at work.
 	unproven := func() bool { return !healthy() && !readOnly() && !managedDoltClientFault(probeErr) }
 	// At its connection limit the server lets a connection wait as long as the
 	// query may take, then closes it. Which comes first is chance, so a query

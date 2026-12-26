@@ -281,8 +281,10 @@ func managedDoltOwnProbes() managedDoltSQLProbes {
 	return managedDoltSQLProbes{managedDoltQueryProbeDirectFn, managedDoltReadOnlyStateDirectFn, managedDoltConnectionCountDirectFn}
 }
 
-func managedDoltHealthCheck(host, port, user string, checkReadOnly, countConnections bool) (managedDoltSQLHealthReport, error) {
-	return managedDoltSQLProbes{managedDoltQueryProbe, managedDoltReadOnlyState, managedDoltConnectionCount}.healthCheck(host, port, user, checkReadOnly, countConnections)
+// managedDoltHealthCheck is the health check that the commands report. It
+// counts the connections as well.
+func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (managedDoltSQLHealthReport, error) {
+	return managedDoltSQLProbes{managedDoltQueryProbe, managedDoltReadOnlyState, managedDoltConnectionCount}.healthCheck(host, port, user, checkReadOnly, true)
 }
 
 // healthCheck asks the server a query and, with checkReadOnly, whether it takes
