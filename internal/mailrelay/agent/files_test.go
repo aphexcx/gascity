@@ -1480,7 +1480,7 @@ func wantFilesAndOneWake(t *testing.T, alpha *cityFixture, recipient string, got
 // deliverWithNotify sends one mail with files and notify set from hub to
 // alpha's reader, whose wake list names hub, through a real relay and into a
 // store that takes no body over maxStoreBody. It returns the mail alpha filed
-// once alpha has passed it, so any turn it asks for is asked by then.
+// once alpha has asked its turn, which it does beside passing the mail.
 func deliverWithNotify(t *testing.T, body string, files []attachment) (*cityFixture, mail.Message) {
 	t.Helper()
 	hub, alpha, rel := sendPair(t)
@@ -1495,6 +1495,7 @@ func deliverWithNotify(t *testing.T, body string, files []attachment) (*cityFixt
 	rel.recorder.await(t, "alpha to pass the mail", func() bool {
 		return slices.ContainsFunc(rel.recorder.reads(), func(after int64) bool { return after > 0 })
 	})
+	alpha.log.await(t, "told ")
 	run.stop(t)
 	inbox := city.inbox("reader")
 	if len(inbox) != 1 {

@@ -310,8 +310,9 @@ func wantOneFilingAndOneWake(t *testing.T, alpha *cityFixture, city *cityAPI) {
 
 // A mail with files that an older agent filed as text, without learning so,
 // is that filing and no other: the updated agent finds it, asks its turn and
-// keeps no file the filed mail does not name. The same goes for a mail the
-// older agent set aside.
+// keeps no file the filed mail does not name. A city that does not answer when
+// it is asked for the older form leaves the mail for a later try. The same goes
+// for a mail the older agent set aside.
 func TestAMailAnOlderAgentFiledAsTextIsFound(t *testing.T) {
 	m := filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{attach("a.txt", []byte("file A"))}))
 	m.Notify = true
@@ -319,20 +320,30 @@ func TestAMailAnOlderAgentFiledAsTextIsFound(t *testing.T) {
 		name string
 		take func(t *testing.T, hub, alpha *cityFixture, rel *scriptedRelay)
 		line string
+		lost int32 // the filing whose answer is lost
 	}{
 		{"delivered again", func(t *testing.T, hub, alpha *cityFixture, rel *scriptedRelay) {
 			rel.add(1, seal(t, hub, alpha, "M1", time.Now(), m))
-		}, "told "},
+		}, "told ", 0},
+		{"delivered again to a city that then falls silent", func(t *testing.T, hub, alpha *cityFixture, rel *scriptedRelay) {
+			rel.add(1, seal(t, hub, alpha, "M1", time.Now(), m))
+		}, "told ", 2},
 		{"set aside", func(t *testing.T, hub, alpha *cityFixture, _ *scriptedRelay) {
 			setAsideUnsaved(t, hub, alpha, 1, m)
-		}, "filed-late "},
+		}, "filed-late ", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hub, alpha := pair(t)
 			city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
 			fileAsAnOlderAgent(t, alpha, city, m)
 			tc.take(t, hub, alpha, rel)
-			run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
+			var filings atomic.Int32
+			run := start(t, alpha.settings, alpha.deps(rel.transport(), roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost && filings.Add(1) == tc.lost {
+					return nil, errors.New("connection reset by peer")
+				}
+				return city.transport().RoundTrip(r)
+			})))
 			awaitAny(t, alpha.log, tc.line, "fault kind=mismatch", "set-aside-retry-failed ")
 			if len(alpha.log.lines(tc.line)) == 1 {
 				alpha.log.await(t, "told ")
@@ -381,6 +392,28 @@ func TestAFiledMailWhoseSavedFileMovedIsFound(t *testing.T) {
 	}
 	if left := filesUnder(t, folder); !slices.Equal(left, []string{"2/b.txt"}) {
 		t.Errorf("the mail's folder holds %q, want what the reader left", left)
+	}
+}
+
+// A mail refused for good leaves the files of a set-aside mail under the same
+// id, which it found there and used, for that mail's next try.
+func TestARefusedMailLeavesTheSetAsideMailsFiles(t *testing.T) {
+	hub, alpha := pair(t)
+	rel, clock := newScriptedRelay(), newTestClock()
+	city := newSessionCity(t, "reader", "twin", "twin")
+	late := attach("late.txt", []byte("late file"))
+	held := filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{late}))
+	held.To = "twin"
+	rel.add(1, seal(t, hub, alpha, "M1", clock.Now(), held))
+	rel.add(2, seal(t, hub, alpha, "M1", clock.Now(), rivalMail("nobody", late)))
+	run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), city.transport())))
+	rel.recorder.await(t, "the place to pass both mails", func() bool { return slices.Contains(rel.recorder.reads(), 2) })
+	run.stop(t)
+	if len(sealedCopies(t, alpha)) != 1 || countDrops(alpha.log, "M1", "refused") != 1 {
+		t.Fatalf("want one mail set aside and one refused:\n%s", alpha.log.String())
+	}
+	if left := filesUnder(t, filepath.Join(alpha.settings.StateDir, filesDir)); !slices.Equal(left, []string{"hub/M1/1/late.txt"}) {
+		t.Errorf("files on disk: %q, want the set-aside mail's", left)
 	}
 }
 
@@ -495,5 +528,127 @@ func TestAPlantedLinkIsNeverFollowed(t *testing.T) {
 				t.Errorf("behind the link: %q, was %q", after, before)
 			}
 		})
+	}
+}
+
+// A mail sent with notify whose files are refused is filed without them and
+// still asks its one turn.
+func TestAMailWhoseFilesAreRefusedStillAsksItsTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
+		listHub(alpha, city, "reader")
+		bad := attach("bad.bin", []byte{0, 1, 2})
+		bad.sum[0]++
+		m := filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{bad}))
+		m.Notify = true
+		rel.add(1, seal(t, hub, alpha, "M1", time.Now(), m))
+		run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
+		rel.recorder.await(t, "alpha to pass the mail", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+		synctest.Wait()
+		run.stop(t)
+		if refused := alpha.log.lines("files-refused "); len(refused) != 1 || !strings.Contains(refused[0], "reason=sha256-mismatch") {
+			t.Errorf("files-refused log: %q", refused)
+		}
+		wantOneFilingAndOneWake(t, alpha, city)
+		if woken := alpha.gc.wokenRecipients(); !slices.Equal(woken, []string{"reader"}) {
+			t.Errorf("woken %q, want only reader", woken)
+		}
+	})
+}
+
+// A run that ends between filing a mail with files and remembering it leaves
+// the next one the same mail and the same files: the city holds one mail that
+// names one set of files, and its turn is asked once. It holds for a mail
+// taken from the relay and for one set aside.
+func TestAMailWithFilesOutlivesAStopAfterItsFiling(t *testing.T) {
+	files := []attachment{attach("a.txt", []byte("file A")), attach("b.bin", bytes.Repeat([]byte{0, 255}, 700))}
+	m := filesMail("M1", carryFiles(bodySentinel, "M1", files))
+	m.Notify = true
+	for _, road := range []struct {
+		name  string
+		aside bool
+	}{{"delivered", false}, {"set aside", true}} {
+		t.Run(road.name+", stopped while asking for the mail's id", func(t *testing.T) {
+			hub, alpha := pair(t)
+			city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
+			takeFiled(t, hub, alpha, rel, m, road.aside)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var asks atomic.Int32
+			first := alpha.deps(rel.transport(), roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if asks.Add(1) > 1 {
+					cancel()
+					return nil, context.Canceled
+				}
+				resp, err := city.transport().RoundTrip(r)
+				if err == nil {
+					resp.Body.Close() //nolint:errcheck // replaced by the cut body
+					resp.Body = io.NopCloser(strings.NewReader(`{"id":`))
+				}
+				return resp, err
+			}))
+			if err := Run(ctx, alpha.settings, first); err != nil {
+				t.Fatal(err)
+			}
+			wantTheNextRunToFinish(t, alpha, city, rel, files)
+		})
+		t.Run(road.name+", its tell not saved", func(t *testing.T) {
+			hub, alpha := pair(t)
+			city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
+			takeFiled(t, hub, alpha, rel, m, road.aside)
+			tells := filepath.Join(alpha.settings.StateDir, tellsDir)
+			var blocked atomic.Bool
+			run := start(t, alpha.settings, alpha.deps(rel.transport(), roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost && blocked.CompareAndSwap(false, true) {
+					// A file in the folder's place refuses every write.
+					if err := os.Remove(tells); err != nil {
+						t.Error(err)
+					}
+					putFile(t, alpha.settings.StateDir, tellsDir, nil)
+				}
+				return city.transport().RoundTrip(r)
+			})))
+			awaitAny(t, alpha.log, "state-failed number=1 ", "set-aside-retry-failed ")
+			run.stop(t)
+			if err := os.Remove(tells); err != nil {
+				t.Fatal(err)
+			}
+			wantTheNextRunToFinish(t, alpha, city, rel, files)
+		})
+	}
+}
+
+// takeFiled gives alpha the mail m from the relay, or as one it set aside.
+func takeFiled(t *testing.T, hub, alpha *cityFixture, rel *scriptedRelay, m envelope.Mail, aside bool) {
+	t.Helper()
+	if aside {
+		setAsideUnsaved(t, hub, alpha, 1, m)
+		return
+	}
+	rel.add(1, seal(t, hub, alpha, m.ID, time.Now(), m))
+}
+
+// wantTheNextRunToFinish checks that a run stopped with the mail filed and not
+// told, and that the next one settles it as the one mail with its files.
+func wantTheNextRunToFinish(t *testing.T, alpha *cityFixture, city *cityAPI, rel *scriptedRelay, files []attachment) {
+	t.Helper()
+	if n, cmds := len(city.messages()), alpha.gc.commands(); n != 1 || len(cmds) != 0 {
+		t.Fatalf("the first run filed %d mails and ran gc %q, want one mail and no gc", n, cmds)
+	}
+	listHub(alpha, city, "reader")
+	run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
+	awaitAny(t, alpha.log, "told ", "fault kind=mismatch")
+	run.stop(t)
+	inbox := city.inbox("reader")
+	if len(inbox) != 1 {
+		t.Fatalf("the city holds %d mails, want one", len(inbox))
+	}
+	wantFilesAndOneWake(t, alpha, "reader", inbox[0], files)
+	if left := filesUnder(t, filepath.Join(alpha.settings.StateDir, filesDir)); len(left) != len(files) {
+		t.Errorf("files on disk: %q, want one set of %d", left, len(files))
+	}
+	if sealed := sealedCopies(t, alpha); len(sealed) != 0 {
+		t.Errorf("sealed copies left of a filed mail: %q", sealed)
 	}
 }
