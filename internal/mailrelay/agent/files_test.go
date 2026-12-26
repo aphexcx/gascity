@@ -1718,10 +1718,10 @@ func refuseCreates(t *testing.T, errno syscall.Errno, refused func(name string) 
 	}
 }
 
-// The two errors a volume refuses a name with, on any volume: the mail is
+// The errors a volume refuses a name with, on any volume: the mail is
 // delivered as on a macOS disk.
 func TestARefusedNameIsSavedUnderAPlainOne(t *testing.T) {
-	for _, errno := range []syscall.Errno{syscall.EILSEQ, syscall.EINVAL} {
+	for _, errno := range []syscall.Errno{syscall.EILSEQ, syscall.EINVAL, syscall.ENAMETOOLONG} {
 		t.Run(errno.Error(), func(t *testing.T) {
 			refuseCreates(t, errno, func(name string) bool { return slices.Contains(refusedNames, name) })
 			alpha, city, files, took := deliverRefusedNames(t)
@@ -1739,7 +1739,7 @@ func TestADiskFaultIsNoRefusedName(t *testing.T) {
 	for _, tc := range []struct {
 		errno   syscall.Errno
 		refused func(string) bool
-	}{{syscall.ENOSPC, sentOnly}, {syscall.EIO, sentOnly}, {syscall.EROFS, sentOnly}, {syscall.EILSEQ, every}, {syscall.EINVAL, every}} {
+	}{{syscall.ENOSPC, sentOnly}, {syscall.EIO, sentOnly}, {syscall.EROFS, sentOnly}, {syscall.EILSEQ, every}, {syscall.EINVAL, every}, {syscall.ENAMETOOLONG, every}} {
 		t.Run(tc.errno.Error(), func(t *testing.T) {
 			refuseCreates(t, tc.errno, tc.refused)
 			alpha, city, _, _ := deliverRefusedNames(t)

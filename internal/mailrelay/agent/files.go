@@ -409,11 +409,13 @@ func mailFolder(id string) string {
 // not exist. A folder already there from an earlier try of the same mail is
 // used again if it holds the same files; other content refuses the files, and
 // paths then names where they would be. fresh reports whether this call wrote
-// them.
+// them, also when it then failed to make them durable.
 func saveFiles(root, senderCity, id string, files []attachment) (paths []string, fresh bool, refusal *filesRefusal, err error) {
 	cityDir := filepath.Join(root, senderCity)
-	if err := os.MkdirAll(cityDir, privateDirMode); err != nil {
-		return nil, false, nil, localError("making the files folder", err)
+	for _, dir := range []string{root, cityDir} {
+		if err := makeFolder(dir); err != nil {
+			return nil, false, nil, localError("making the files folder", err)
+		}
 	}
 	mailDir := filepath.Join(cityDir, mailFolder(id))
 	names := make([]string, len(files))
@@ -436,6 +438,9 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 				return nil, false, nil, err
 			}
 			if same {
+				if err := syncFolders(root, cityDir); err != nil {
+					return nil, false, nil, err
+				}
 				return pathsOf(), false, nil, nil
 			}
 		}
@@ -466,22 +471,52 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 	if err = os.Rename(tmp, mailDir); err != nil {
 		return nil, false, nil, localError("saving received files", err)
 	}
-	if err = syncDir(cityDir); err != nil {
-		return nil, false, nil, localError("saving received files", err)
+	if err = syncFolders(root, cityDir); err != nil {
+		return nil, true, nil, err
 	}
 	return pathsOf(), true, nil, nil
+}
+
+// makeFolder makes dir unless it is a folder already. A link to a folder is
+// none: what lies behind it is not the agent's to write or remove.
+func makeFolder(dir string) error {
+	err := os.Mkdir(dir, privateDirMode)
+	if !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return syscall.ENOTDIR
+	}
+	return nil
+}
+
+// syncFolders makes a mail's folder in cityDir durable by name, with the
+// folders above it, which this save may have made too. A try that finds the
+// folder there syncs again: the try that wrote it may have failed to.
+func syncFolders(root, cityDir string) error {
+	for _, dir := range []string{cityDir, root, filepath.Dir(root)} {
+		if err := syncDir(dir); err != nil {
+			return localError("saving received files", err)
+		}
+	}
+	return nil
 }
 
 // openFile creates a received file. Tests replace it to stand in for a
 // volume that refuses a name.
 var openFile = os.OpenFile
 
-// nameRefused reports whether creating a file failed for its name's sake: a
-// volume answers EILSEQ (macOS's, for a code point it does not know) or
-// EINVAL for a name it cannot hold. ENAMETOOLONG is not one of them: it says
-// the same of a path that is too long, which is the state folder's fault.
+// nameRefused reports whether creating a file may have failed for its name's
+// sake: a volume answers EILSEQ (macOS's, for a code point it does not know),
+// EINVAL or ENAMETOOLONG for a name it cannot hold. ENAMETOOLONG also says
+// that the whole path is too long, which is the state folder's fault:
+// unnamedFile, tried next, meets that one too.
 func nameRefused(err error) bool {
-	return errors.Is(err, syscall.EILSEQ) || errors.Is(err, syscall.EINVAL)
+	return errors.Is(err, syscall.EILSEQ) || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENAMETOOLONG)
 }
 
 // writeReceived creates the numbered folder sub and a new file in it, and
@@ -492,7 +527,7 @@ func writeReceived(sub, name string, data []byte) (saved string, err error) {
 	if err := os.Mkdir(sub, privateDirMode); err != nil {
 		return "", localError("saving a received file", err)
 	}
-	const flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	const flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL | noFollow
 	f, err := openFile(filepath.Join(sub, name), flags, privateFileMode)
 	if nameRefused(err) {
 		name = unnamedFile

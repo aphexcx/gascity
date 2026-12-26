@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -403,5 +404,96 @@ func TestAChangedFolderIsNeverRemoved(t *testing.T) {
 	run.stop(t)
 	if left := filesUnder(t, folder); !slices.Equal(left, []string{"1/a.txt", "notes"}) {
 		t.Errorf("the changed folder holds %q, want it as it was", left)
+	}
+}
+
+// A folder whose name could not be made durable is not taken as saved by the
+// next try either, wherever in the files folder's own path the sync failed:
+// the save succeeds only once every sync did. The first try still says it
+// wrote the folder, so the files do not outlive a mail that is then refused.
+func TestARetryRepeatsTheSyncThatFailed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a folder of any mode")
+	}
+	files := []attachment{attach("a.txt", []byte("A"))}
+	for _, tc := range []struct{ name, dir string }{{"the sender's folder", "state/files/hub"}, {"the files folder", "state/files"}, {"the state folder", "state"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			root, dir := filepath.Join(base, "state", filesDir), filepath.Join(base, tc.dir)
+			if err := os.Mkdir(filepath.Join(base, "state"), privateDirMode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, privateDirMode) })
+			create := openFile
+			t.Cleanup(func() { openFile = create })
+			// From the first file on, the folder can be written and not opened,
+			// so it cannot be synced.
+			openFile = func(path string, flag int, perm fs.FileMode) (*os.File, error) {
+				if err := os.Chmod(dir, 0o300); err != nil {
+					t.Error(err)
+				}
+				return create(path, flag, perm)
+			}
+			if _, fresh, refusal, err := saveFiles(root, "hub", "M1", files); err == nil || !fresh || refusal != nil {
+				t.Errorf("a save whose folder could not be synced: fresh %v, refusal %+v, %v", fresh, refusal, err)
+			}
+			if _, fresh, refusal, err := saveFiles(root, "hub", "M1", files); err == nil || fresh || refusal != nil {
+				t.Errorf("the retry took the folder unsynced: fresh %v, refusal %+v, %v", fresh, refusal, err)
+			}
+			if err := os.Chmod(dir, privateDirMode); err != nil {
+				t.Fatal(err)
+			}
+			if paths, fresh, refusal, err := saveFiles(root, "hub", "M1", files); err != nil || fresh || refusal != nil || len(paths) != 1 {
+				t.Fatalf("the retry after the disk recovered: %q, fresh %v, refusal %+v, %v", paths, fresh, refusal, err)
+			}
+		})
+	}
+}
+
+// A link in place of any folder of a mail's files is never followed: nothing
+// is written, removed or taken as saved behind it. A link at the files folder
+// or the sender's fails the save, and the mail is tried again; one inside the
+// mail's own folder is other content.
+func TestAPlantedLinkIsNeverFollowed(t *testing.T) {
+	files := []attachment{attach("a.txt", []byte("A"))}
+	for _, tc := range []struct {
+		name, link string
+		conflict   bool
+	}{
+		{"the files folder", "files", false},
+		{"the sender's folder", "files/hub", false},
+		{"the mail's folder", "files/hub/M1", true},
+		{"a numbered folder", "files/hub/M1/1", true},
+		{"a file", "files/hub/M1/1/a.txt", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := t.TempDir()
+			root, link := filepath.Join(state, filesDir), filepath.Join(state, tc.link)
+			if _, _, refusal, err := saveFiles(root, "hub", "M1", files); err != nil || refusal != nil {
+				t.Fatalf("the first save: %+v, %v", refusal, err)
+			}
+			// What the mail has there moves away, and a link leads to it.
+			elsewhere := filepath.Join(t.TempDir(), "elsewhere")
+			if err := os.Rename(link, elsewhere); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(elsewhere, link); err != nil {
+				t.Fatal(err)
+			}
+			before := filesUnder(t, elsewhere)
+			_, fresh, refusal, err := saveFiles(root, "hub", "M1", files)
+			if conflict := refusal != nil && refusal.code == "conflict"; fresh || conflict != tc.conflict || (err != nil) == tc.conflict {
+				t.Errorf("the retry: fresh %v, refusal %+v, %v; want a conflict: %v", fresh, refusal, err, tc.conflict)
+			}
+			if !tc.conflict {
+				// Another mail's save finds the link too.
+				if _, fresh, _, err := saveFiles(root, "hub", "M2", files); err == nil || fresh {
+					t.Errorf("a new mail was saved through the link: fresh %v, %v", fresh, err)
+				}
+			}
+			if after := filesUnder(t, elsewhere); !slices.Equal(before, after) {
+				t.Errorf("behind the link: %q, was %q", after, before)
+			}
+		})
 	}
 }
