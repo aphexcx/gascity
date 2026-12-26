@@ -97,11 +97,11 @@ func (rt *serviceRuntime) RaiseAlarm(alarm workspacesvc.Alarm) error {
 	}
 	since := alarm.Since.UTC().Format(time.RFC3339)
 	subject := fmt.Sprintf("Service %s has not been ready since %s", alarm.ServiceName, since)
-	body := fmt.Sprintf("Workspace service %s has not been ready since %s. The supervisor goes on trying to start it.\n\n"+
+	body := fmt.Sprintf("Workspace service %s has not been ready since %s.\n\n"+
 		"Last reason: %s\n\n"+
 		"Its state now: gc service doctor %s\n"+
-		"This is the only mail about this outage.\n",
-		alarm.ServiceName, since, alarm.Reason, alarm.ServiceName)
+		"A fresh process: gc service restart %s\n",
+		alarm.ServiceName, since, alarm.Reason, alarm.ServiceName, alarm.ServiceName)
 	if sender, ok := provider.(mail.DedupSender); ok {
 		// A send can fail after the message was stored. The next try finds it.
 		key := fmt.Sprintf("service-alarm:%s:%s", alarm.ServiceName, alarm.Since.UTC().Format(time.RFC3339Nano))

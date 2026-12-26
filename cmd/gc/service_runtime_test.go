@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	"github.com/gastownhall/gascity/internal/testutil"
 	"github.com/gastownhall/gascity/internal/workspacesvc"
 )
 
@@ -81,5 +83,31 @@ func TestServiceAlarmWithoutMail(t *testing.T) {
 	}
 	if err := serviceAlarmRuntime("operator", mail.NewFailFake()).RaiseAlarm(alarm); err == nil {
 		t.Error("a failed send must be reported, so that it is tried again")
+	}
+}
+
+func TestServiceDoctorNamesAMissingSocketDirectory(t *testing.T) {
+	tmp := testutil.ShortTempDir(t, "gcsd-")
+	t.Setenv("TMPDIR", tmp)
+	cfg := &config.City{Services: []config.Service{{
+		Name: "chat",
+		Kind: "proxy_process",
+		Process: config.ServiceProcessConfig{Command: []string{
+			"sh", "-c", `dir=$(dirname "$GC_SERVICE_SOCKET"); mv "$dir" "$dir.moved"; exit 1`,
+		}},
+	}}}
+	mgr := workspacesvc.NewManager(&serviceRuntime{cr: &CityRuntime{cityPath: t.TempDir(), cityName: "test-city", cfg: cfg}})
+	t.Cleanup(func() { _ = mgr.Close() })
+	if err := mgr.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	status, _ := mgr.Get("chat")
+
+	var stdout, stderr bytes.Buffer
+	if code := doServiceDoctor("", cfg, fakeServiceReader{get: map[string]workspacesvc.Status{"chat": status}}, "chat", false, &stdout, &stderr); code != 0 {
+		t.Fatalf("code = %d, stderr: %s", code, stderr.String())
+	}
+	if out := stdout.String(); !strings.Contains(out, "Reason:            socket directory "+tmp) || !strings.Contains(out, " is missing: ") {
+		t.Errorf("the doctor does not say that the socket directory is missing:\n%s", out)
 	}
 }

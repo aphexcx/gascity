@@ -119,6 +119,9 @@ func TestServiceComesBackAfterItsSocketDirIsRemoved(t *testing.T) {
 	if got := info.Mode().Perm(); got != 0o700 {
 		t.Errorf("socket directory mode = %o, want 700", got)
 	}
+	if _, err := os.Stat(inst.socketPath + socketHoldSuffix); err != nil {
+		t.Errorf("the restarted service does not hold its socket directory: %v", err)
+	}
 }
 
 func TestServiceSaysThatItsSocketDirCannotBeMade(t *testing.T) {
