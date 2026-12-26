@@ -30,6 +30,7 @@ import (
 // raw ops they replace.
 type workAssignment struct {
 	store beads.WorkStore
+	ended endedSession
 }
 
 // workAssignmentForStore wraps a resolved WORK store as the typed assignment
@@ -37,6 +38,13 @@ type workAssignment struct {
 // store); the underlying store is unchanged, so reads stay byte-identical.
 func workAssignmentForStore(store beads.WorkStore) workAssignment {
 	return workAssignment{store: store}
+}
+
+// ofEndedSession returns the façade for releasing the work of a session that
+// ended: each in_progress bead it releases records that session.
+func (w workAssignment) ofEndedSession(ended endedSession) workAssignment {
+	w.ended = ended
+	return w
 }
 
 // unwrapped returns the underlying generic Store for optional-capability
@@ -184,6 +192,7 @@ func (w workAssignment) ReleaseWorkBead(item beads.Bead, runTargetFallback strin
 	if stampFallbackRoute {
 		metadata[beadmeta.RunTargetMetadataKey] = runTargetFallback
 	}
+	w.ended.recordOn(metadata, item)
 	update := beads.UpdateOpts{
 		Assignee: stringPtr(""),
 		Metadata: metadata,

@@ -184,12 +184,13 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	cmd.Stdout = &childOut
 	cmd.Stderr = stderr
 	cmd.WaitDelay = 2 * time.Second
-	prepareProviderOpCommand(cmd)
+	ended := prepareHookRunCommand(cmd)
 	disableProductMetricsForChild(cmd)
 	mailAckPlan := prepareHookRunMailAck(args, cmd)
 	defer mailAckPlan.Cleanup()
 
 	err = cmd.Run()
+	ended()
 	output, complete := cutHookOutput(childOut.Bytes(), outputEnd)
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
@@ -199,9 +200,10 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 		return 0
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		// Timed out: the child was killed mid-flight. Output it had not marked
-		// complete may be half a message and is discarded. Complete output is
-		// shown, because the child may already have recorded it as delivered.
+		// Timed out: the child was stopped mid-flight, whatever its status says.
+		// Output it had not marked complete may be half a message and is
+		// discarded. Complete output is shown, because the child may already have
+		// recorded it as delivered.
 		if complete {
 			_, _ = stdout.Write(output) //nolint:errcheck
 		}

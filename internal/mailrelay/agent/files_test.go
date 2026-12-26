@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -714,9 +715,9 @@ func TestWriteReceivedNeverOpensAnExistingFile(t *testing.T) {
 	if err := os.Symlink(elsewhere, filepath.Join(dir, "2")); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{filepath.Join("1", "name"), filepath.Join("2", "name")} {
-		if err := writeReceived(dir, rel, []byte("new")); err == nil {
-			t.Fatalf("wrote %s over what was there", rel)
+	for _, sub := range []string{"1", "2"} {
+		if _, err := writeReceived(filepath.Join(dir, sub), "name", []byte("new")); err == nil {
+			t.Fatalf("wrote %s/name over what was there", sub)
 		}
 	}
 	if data, err := os.ReadFile(kept); err != nil || string(data) != "kept" {
@@ -1306,7 +1307,8 @@ var loggedFile = regexp.MustCompile(` file=("(?:[^"\\]|\\.)*")`)
 
 // A peer's file name reaches the log only as the name the file is saved
 // under: bounded in length, quoted and never a path, for a saved file and
-// for a refused one (read 4's names).
+// for a refused one (read 4's names). A name the volume refused is logged as
+// sent= too, cut and quoted alike: TestARefusedNameIsSavedUnderAPlainOne.
 func TestPeerFileNamesAreLoggedBounded(t *testing.T) {
 	hub, alpha := pair(t)
 	long := strings.Repeat("n", 300)
@@ -1610,4 +1612,182 @@ func TestSetAsideMailWithFilesAndNotifyIsFiledLateWithBoth(t *testing.T) {
 		}
 		wantFilesAndOneWake(t, alpha, "twin", inbox[0], files)
 	})
+}
+
+// refusedNames are two names the sender may send and a macOS volume does not
+// take: each holds a code point the volume does not know.
+var refusedNames = []string{"report\u0378.txt", "plan\ufffe.txt"}
+
+// skipIfVolumeTakes skips a test of a volume's own refusal on a volume that
+// takes the names, as most of Linux's do.
+func skipIfVolumeTakes(t *testing.T, names ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range names {
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFileMode)
+		if err == nil {
+			_ = f.Close()
+			t.Skipf("this volume takes the name %q", name)
+		}
+	}
+}
+
+// deliverRefusedNames has alpha take M1, which carries a file under each of
+// refusedNames and one under a plain name, and the plain mail M2 behind it,
+// on a test clock. It returns alpha, its city and the time both took.
+func deliverRefusedNames(t *testing.T) (*cityFixture, *cityAPI, []attachment, time.Duration) {
+	t.Helper()
+	hub, alpha := pair(t)
+	rel, clock := newScriptedRelay(), newTestClock()
+	city := newCityAPI(t, "alpha", "reader")
+	files := []attachment{
+		attach(refusedNames[0], []byte("first refused")),
+		attach("plain.txt", []byte("plain")),
+		attach(refusedNames[1], []byte("second refused")),
+	}
+	carrier := mailTo("reader")
+	carrier.Body = carryFiles(carrier.Body, "M1", files)
+	rel.add(1, seal(t, hub, alpha, "M1", clock.Now(), carrier))
+	rel.add(2, seal(t, hub, alpha, "M2", clock.Now(), mailTo("reader")))
+	run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), city.transport())))
+	rel.recorder.await(t, "the place to pass both mails", func() bool {
+		return slices.Contains(rel.recorder.reads(), 2) || clock.elapsed() > 6*time.Minute
+	})
+	run.stop(t)
+	return alpha, city, files, clock.elapsed()
+}
+
+// wantRefusedNamesDelivered checks that both mails of deliverRefusedNames
+// were filed with no hold, M1 with its text, its files under plain names and
+// the names they were sent under.
+func wantRefusedNamesDelivered(t *testing.T, alpha *cityFixture, city *cityAPI, files []attachment, took time.Duration) {
+	t.Helper()
+	inbox := city.inbox("reader")
+	if aside := alpha.log.lines("set-aside "); len(inbox) != 2 || took > time.Minute || len(aside) != 0 {
+		t.Fatalf("filed %d of 2 mails after %s; set aside: %q; failed saves: %q", len(inbox), took, aside, alpha.log.lines("files-failed "))
+	}
+	body := inbox[0].Body
+	if !strings.HasPrefix(body, bodySentinel+"\n") || inbox[1].Body != bodySentinel {
+		t.Fatalf("filed bodies %q and %q", body, inbox[1].Body)
+	}
+	got := savedFiles(t, body)
+	if len(got) != len(files) {
+		t.Fatalf("the filed body names %d files, want %d: %q", len(got), len(files), body)
+	}
+	mailDir := filepath.Join(alpha.settings.StateDir, filesDir, "hub", mailFolder("M1"))
+	for i, name := range []string{unnamedFile, "plain.txt", unnamedFile} {
+		if want := filepath.Join(mailDir, strconv.Itoa(i+1), name); got[i].path != want {
+			t.Fatalf("file %d saved at %s, want %s", i+1, got[i].path, want)
+		}
+		if data, err := os.ReadFile(got[i].path); err != nil || !bytes.Equal(data, files[i].data) {
+			t.Fatalf("file %d holds %q, %v", i+1, data, err)
+		}
+	}
+	saved := alpha.log.lines("saved ")
+	if len(saved) != len(files) {
+		t.Fatalf("logged %d saved lines, want %d: %q", len(saved), len(files), saved)
+	}
+	for i, f := range files {
+		sent := fmt.Sprintf("sent as %q", f.name)
+		if renamed := i != 1; strings.Contains(body, sent) != renamed || strings.Contains(saved[i], fmt.Sprintf("sent=%q", f.name)) != renamed {
+			t.Fatalf("file %d: want its sent name told only if it was saved under another; body %q, log %q", i+1, body, saved[i])
+		}
+	}
+}
+
+// A file name the receiver's own disk refuses holds up no mail: the file is
+// saved under a plain name, the mail is filed with its text and the name the
+// file was sent under, and the mail behind it is filed at once.
+func TestANameTheVolumeRefusesHoldsNoLaterMail(t *testing.T) {
+	skipIfVolumeTakes(t, refusedNames...)
+	alpha, city, files, took := deliverRefusedNames(t)
+	wantRefusedNamesDelivered(t, alpha, city, files, took)
+}
+
+// refuseCreates makes every create of a received file whose name refused
+// picks fail with errno, until the test ends.
+func refuseCreates(t *testing.T, errno syscall.Errno, refused func(name string) bool) {
+	t.Helper()
+	create := openFile
+	t.Cleanup(func() { openFile = create })
+	openFile = func(path string, flag int, perm fs.FileMode) (*os.File, error) {
+		if refused(filepath.Base(path)) {
+			return nil, &fs.PathError{Op: "open", Path: path, Err: errno}
+		}
+		return create(path, flag, perm)
+	}
+}
+
+// The two errors a volume refuses a name with, on any volume: the mail is
+// delivered as on a macOS disk.
+func TestARefusedNameIsSavedUnderAPlainOne(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EILSEQ, syscall.EINVAL} {
+		t.Run(errno.Error(), func(t *testing.T) {
+			refuseCreates(t, errno, func(name string) bool { return slices.Contains(refusedNames, name) })
+			alpha, city, files, took := deliverRefusedNames(t)
+			wantRefusedNamesDelivered(t, alpha, city, files, took)
+		})
+	}
+}
+
+// A disk that is full or broken is no refusal of a name, and neither is an
+// error the plain name meets too: the mail is held and set aside as before,
+// and nothing of it is saved.
+func TestADiskFaultIsNoRefusedName(t *testing.T) {
+	sentOnly := func(name string) bool { return slices.Contains(refusedNames, name) }
+	every := func(string) bool { return true }
+	for _, tc := range []struct {
+		errno   syscall.Errno
+		refused func(string) bool
+	}{{syscall.ENOSPC, sentOnly}, {syscall.EIO, sentOnly}, {syscall.EROFS, sentOnly}, {syscall.EILSEQ, every}, {syscall.EINVAL, every}} {
+		t.Run(tc.errno.Error(), func(t *testing.T) {
+			refuseCreates(t, tc.errno, tc.refused)
+			alpha, city, _, _ := deliverRefusedNames(t)
+			aside := alpha.log.lines("set-aside ")
+			if len(aside) != 1 || !strings.Contains(aside[0], `id="M1"`) || !strings.Contains(aside[0], "reason=files-not-saved") {
+				t.Fatalf("set-aside log: %q", aside)
+			}
+			if inbox := city.inbox("reader"); len(inbox) != 1 || inbox[0].Body != bodySentinel {
+				t.Fatalf("filed %d mails, want only the plain mail", len(inbox))
+			}
+			if left := filesUnder(t, filepath.Join(alpha.settings.StateDir, filesDir)); len(left) != 0 {
+				t.Fatalf("files left of a mail that was not saved: %q", left)
+			}
+		})
+	}
+}
+
+// A second try of a mail finds the file its first try saved under a plain
+// name, and names the same paths.
+func TestAFileSavedUnderAPlainNameIsUsedAgain(t *testing.T) {
+	refuseCreates(t, syscall.EILSEQ, func(name string) bool { return slices.Contains(refusedNames, name) })
+	root := t.TempDir()
+	files := []attachment{attach("a.txt", []byte("A")), attach(refusedNames[0], []byte("B"))}
+	first, fresh, refusal, err := saveFiles(root, "hub", "M1", files)
+	if err != nil || !fresh || refusal != nil {
+		t.Fatalf("first save: fresh %v, refusal %+v, %v", fresh, refusal, err)
+	}
+	second, fresh, refusal, err := saveFiles(root, "hub", "M1", files)
+	if err != nil || fresh || refusal != nil || !slices.Equal(first, second) || filepath.Base(second[1]) != unnamedFile {
+		t.Fatalf("second save: %q after %q, fresh %v, refusal %+v, %v", second, first, fresh, refusal, err)
+	}
+	files[1] = attach(refusedNames[0], []byte("C"))
+	if _, _, refusal, err := saveFiles(root, "hub", "M1", files); err != nil || refusal == nil || refusal.code != "conflict" {
+		t.Fatalf("other bytes under the same id: refusal %+v, %v", refusal, err)
+	}
+}
+
+// The lines of sent names never take a body past the store's limit: one that
+// has no room for them is filed without them.
+func TestSentNamesNeverTakeABodyPastTheStoresLimit(t *testing.T) {
+	files := []attachment{attach(refusedNames[0], nil)}
+	paths := []string{"/state/files/hub/M1/1/" + unnamedFile}
+	sent := fmt.Sprintf("  sent as %q\n", refusedNames[0])
+	room := maxStoreBody - len(deliveredBody("x", paths, files)) + 1
+	if body := deliveredBody(strings.Repeat("x", room), paths, files); len(body) != maxStoreBody || !strings.HasSuffix(body, sent) {
+		t.Fatalf("a body with just room for the sent name is %d bytes and ends %q", len(body), body[len(body)-40:])
+	}
+	if body := deliveredBody(strings.Repeat("x", room+1), paths, files); len(body) != maxStoreBody+1-len(sent) || strings.Contains(body, "sent as") {
+		t.Fatalf("a body with no room for the sent name is %d bytes and ends %q", len(body), body[len(body)-40:])
+	}
 }
