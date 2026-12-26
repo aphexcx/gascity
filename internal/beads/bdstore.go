@@ -236,8 +236,9 @@ func recordBDExecTelemetry(name, dir string, args []string, start time.Time, out
 		}
 	}
 	TraceBDCall("go:bdstore.runner", dir, args, start, traceExit, err)
+	subcommand, _ := SplitBDGlobalFlags(args)
 	telemetry.RecordBDCall(context.Background(),
-		args, float64(time.Since(start).Milliseconds()),
+		subcommand, args, float64(time.Since(start).Milliseconds()),
 		err, out, stderr)
 }
 

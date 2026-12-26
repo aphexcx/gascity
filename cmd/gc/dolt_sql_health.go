@@ -281,11 +281,15 @@ func managedDoltOwnProbes() managedDoltSQLProbes {
 	return managedDoltSQLProbes{managedDoltQueryProbeDirectFn, managedDoltReadOnlyStateDirectFn, managedDoltConnectionCountDirectFn}
 }
 
-func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (managedDoltSQLHealthReport, error) {
-	return managedDoltSQLProbes{managedDoltQueryProbe, managedDoltReadOnlyState, managedDoltConnectionCount}.healthCheck(host, port, user, checkReadOnly)
+func managedDoltHealthCheck(host, port, user string, checkReadOnly, countConnections bool) (managedDoltSQLHealthReport, error) {
+	return managedDoltSQLProbes{managedDoltQueryProbe, managedDoltReadOnlyState, managedDoltConnectionCount}.healthCheck(host, port, user, checkReadOnly, countConnections)
 }
 
-func (p managedDoltSQLProbes) healthCheck(host, port, user string, checkReadOnly bool) (managedDoltSQLHealthReport, error) {
+// healthCheck asks the server a query and, with checkReadOnly, whether it takes
+// writes. An error beside a query-ready report is the write check's, any other
+// the query's. The connection count is optional: a caller with a deadline does
+// not ask for it, and one that fails is left blank.
+func (p managedDoltSQLProbes) healthCheck(host, port, user string, checkReadOnly, countConnections bool) (managedDoltSQLHealthReport, error) {
 	if err := p.query(host, port, user); err != nil {
 		return managedDoltSQLHealthReport{}, err
 	}
@@ -297,13 +301,15 @@ func (p managedDoltSQLProbes) healthCheck(host, port, user string, checkReadOnly
 		state, err := p.readOnlyState(host, port, user)
 		if err != nil {
 			if !errors.Is(err, errManagedDoltNoUserDatabase) {
-				return managedDoltSQLHealthReport{}, err
+				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "unknown"}, err
 			}
 		}
 		report.ReadOnly = state
 	}
-	if count, err := p.connectionCount(host, port, user); err == nil {
-		report.ConnectionCount = count
+	if countConnections {
+		if count, err := p.connectionCount(host, port, user); err == nil {
+			report.ConnectionCount = count
+		}
 	}
 	return report, nil
 }
