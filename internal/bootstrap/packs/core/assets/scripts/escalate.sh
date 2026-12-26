@@ -11,6 +11,15 @@
 # until GC_ESCALATE_REMINDER_SECONDS (default 86400) have passed; the
 # suppressed run says so on stdout and exits 0. --resolve-incident KEY forgets
 # that incident and sends nothing, so its next occurrence notifies at once.
+#
+# At most one unread mail of an incident key stands in the recipient's mailbox.
+# While one does, the next is held back. Once it is read or archived, a changed
+# incident notifies on its next run, and an unchanged one when its reminder is
+# due; the copy already read is archived then. A changed incident that was held
+# back exits 3, for nothing was sent: a caller that records what it reported
+# must not record it yet. To give one order's incidents another reminder
+# interval, set GC_ESCALATE_REMINDER_SECONDS in that order's env.
+#
 # Incident state lives in GC_ESCALATE_INCIDENT_DIR (default
 # <city>/.gc/incidents) and is best-effort: when it cannot be read or written,
 # the escalation is sent without dedupe.
@@ -136,10 +145,20 @@ incident_time() {
         || printf '@%s' "$1"
 }
 
+# bounded_gc runs gc within the send bound, where this host can bound a command.
+bounded_gc() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$ESCALATE_SEND_TIMEOUT_SECS" gc "$@"
+    else
+        gc "$@"
+    fi
+}
+
 # A repeat is suppressed only on a readable record of a delivery in the past
 # with the same fingerprint; any I/O failure sends the escalation undeduped.
 INCIDENT_STATE=""
 INCIDENT_FINGERPRINT=""
+UNCHANGED=""
 if [ -n "$INCIDENT_KEY" ]; then
     INCIDENT_FINGERPRINT=$(printf '%s' "${FINGERPRINT:-$SUBJECT
 $MESSAGE}" | cksum | awk '{print $1}')
@@ -154,8 +173,10 @@ if [ -n "$INCIDENT_STATE" ] && [ -e "$INCIDENT_STATE" ]; then
         LAST_FINGERPRINT=$(printf '%s\n' "$LAST_STATE" | sed -n 's/^fingerprint=//p')
         LAST_NOTIFIED=$(printf '%s\n' "$LAST_STATE" | sed -n 's/^notified=//p')
         case "$LAST_NOTIFIED" in ''|*[!0-9]*) LAST_NOTIFIED=0 ;; esac
-        if [ "$LAST_NOTIFIED" -gt 0 ] \
-            && [ "$INCIDENT_FINGERPRINT" = "$LAST_FINGERPRINT" ] \
+        if [ "$LAST_NOTIFIED" -gt 0 ] && [ "$INCIDENT_FINGERPRINT" = "$LAST_FINGERPRINT" ]; then
+            UNCHANGED=1
+        fi
+        if [ -n "$UNCHANGED" ] \
             && [ "$NOW_EPOCH" -ge "$LAST_NOTIFIED" ] \
             && [ $((NOW_EPOCH - LAST_NOTIFIED)) -lt "$REMINDER_SECONDS" ]; then
             echo "escalate: incident $INCIDENT_KEY unchanged since $(incident_time "$LAST_NOTIFIED"); next reminder after $(incident_time $((LAST_NOTIFIED + REMINDER_SECONDS)))"
@@ -166,38 +187,69 @@ if [ -n "$INCIDENT_STATE" ] && [ -e "$INCIDENT_STATE" ]; then
     fi
 fi
 
-send_rc=0
+DEDUP_ARGS=()
+[ -z "$INCIDENT_KEY" ] || DEDUP_ARGS=(--dedup "$INCIDENT_KEY")
 
-if command -v timeout >/dev/null 2>&1; then
-    # gc prints "Sent message <id> to <recipient>" once the mail is written
-    # and before it wakes the recipient, so that line decides what a tripped
-    # bound cost. Capture the code on the same line: `set -e` is active, so a
-    # bare call would abort the script before the 124 check below could run.
+# send_mail sends the escalation and sets send_rc and SEND_OUTPUT.
+#
+# gc prints "Sent message <id> to <recipient>" once the mail is written and
+# before it wakes the recipient, so that line decides what a tripped bound
+# cost. The code is captured on the same line: `set -e` is active, so a bare
+# call would abort the script before the 124 check below could run.
+send_mail() {
+    send_rc=0
     # shellcheck disable=SC2086 # NOTIFY_ARGS is a controlled empty-or-one-flag string
-    SEND_OUTPUT=$(timeout "$ESCALATE_SEND_TIMEOUT_SECS" gc mail send "$RECIPIENT" $NOTIFY_ARGS -s "$SUBJECT" -m "$MESSAGE") || send_rc=$?
+    SEND_OUTPUT=$(bounded_gc mail send "$RECIPIENT" $NOTIFY_ARGS -s "$SUBJECT" -m "$MESSAGE" ${DEDUP_ARGS[@]+"${DEDUP_ARGS[@]}"}) || send_rc=$?
     if [ -n "$SEND_OUTPUT" ]; then
         printf '%s\n' "$SEND_OUTPUT"
     fi
-    if [ "$send_rc" -eq 124 ]; then
-        case "$SEND_OUTPUT" in
-            *"Sent message "*)
-                # Only what follows the write overran, the wake or gc's exit,
-                # so the escalation landed. Reporting a failure would make a
-                # caller retry a message that was delivered.
-                echo "escalate: mail to $RECIPIENT sent; gc exceeded ${ESCALATE_SEND_TIMEOUT_SECS}s after sending it and was abandoned" >&2
-                send_rc=0
-                ;;
-            *)
-                # gc overran before reporting the write, for example while
-                # opening the store, so the mail may not exist. It stays a
-                # failure so the next run sends again.
-                echo "escalate: mail send to $RECIPIENT exceeded ${ESCALATE_SEND_TIMEOUT_SECS}s before gc reported it sent and was abandoned" >&2
-                ;;
-        esac
-    fi
-else
-    # shellcheck disable=SC2086 # NOTIFY_ARGS is a controlled empty-or-one-flag string
-    gc mail send "$RECIPIENT" $NOTIFY_ARGS -s "$SUBJECT" -m "$MESSAGE" || send_rc=$?
+    [ "$send_rc" -eq 124 ] || return 0
+    case "$SEND_OUTPUT" in
+        *"Sent message "*)
+            # Only what follows the write overran, the wake or gc's exit, so
+            # the escalation landed. Reporting a failure would make a caller
+            # retry a message that was delivered.
+            echo "escalate: mail to $RECIPIENT sent; gc exceeded ${ESCALATE_SEND_TIMEOUT_SECS}s after sending it and was abandoned" >&2
+            send_rc=0
+            ;;
+        *)
+            # gc overran before reporting the write, for example while opening
+            # the store, so the mail may not exist. It stays a failure so the
+            # next run sends again.
+            echo "escalate: mail send to $RECIPIENT exceeded ${ESCALATE_SEND_TIMEOUT_SECS}s before gc reported it sent and was abandoned" >&2
+            ;;
+    esac
+}
+
+# standing_mail prints the id of the earlier mail of this incident that gc held
+# this one back for, or nothing.
+standing_mail() {
+    printf '%s\n' "$SEND_OUTPUT" | sed -n 's/^Suppressed duplicate of \([^ ]*\) to .*/\1/p'
+}
+
+# retire_if_read archives mail ID when the recipient has read it. It fails when
+# the mail is unread and when gc cannot say, so an unread mail is never removed.
+retire_if_read() {
+    local unread
+    unread=$(bounded_gc mail archive --all-recipients --dedup "$INCIDENT_KEY" --dry-run --json 2>/dev/null) || return 1
+    case "$unread" in
+        *"\"$1\""*) return 1 ;;
+        *'"count":'*) bounded_gc mail archive "$1" >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
+send_mail
+STANDING=$(standing_mail)
+if [ -n "$STANDING" ] && retire_if_read "$STANDING"; then
+    send_mail
+    STANDING=$(standing_mail)
+fi
+if [ -n "$STANDING" ]; then
+    echo "escalate: incident $INCIDENT_KEY not mailed: its mail $STANDING to $RECIPIENT is still unread"
+    # The standing mail reported an unchanged incident, but not a changed one.
+    [ -n "$UNCHANGED" ] || exit 3
+    exit 0
 fi
 
 # gc's exit 4 says the mail is stored and only the wake was not requested; gc

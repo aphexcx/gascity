@@ -1426,6 +1426,71 @@ func TestArchiveManyDoesNotUseCloseAll(t *testing.T) {
 	}
 }
 
+// listQueryRecorder keeps every query a provider sends to its store.
+type listQueryRecorder struct {
+	*beads.MemStore
+	queries []beads.ListQuery
+}
+
+func (s *listQueryRecorder) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.queries = append(s.queries, q)
+	return s.MemStore.List(q)
+}
+
+// TestArchiveMatchingByDedupKey pins how a sender retires its own notification:
+// the key alone selects it, in every mailbox and whether or not it was read,
+// nothing under another key is touched, and the store is asked for that key's
+// messages rather than for all open mail.
+func TestArchiveMatchingByDedupKey(t *testing.T) {
+	store := &listQueryRecorder{MemStore: beads.NewMemStore()}
+	p := New(store)
+	send := func(to, key string) string {
+		t.Helper()
+		m, suppressed, err := p.SendDeduped("order:watch", to, "Gate open", "body", key)
+		if err != nil || suppressed {
+			t.Fatalf("SendDeduped(%s, %s) = %+v, %t, %v", to, key, m, suppressed, err)
+		}
+		return m.ID
+	}
+	unread, read := send("human", "gate:hq-1"), send("mayor", "gate:hq-1")
+	other, longer := send("human", "gate:hq-2"), send("human", "gate:hq-10")
+	plain, err := p.Send("human", "human", "Gate open", "gate:hq-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.MarkRead(read); err != nil {
+		t.Fatal(err)
+	}
+
+	left, err := p.ArchiveCandidates(ArchiveFilter{DedupKey: "gate:hq-1"})
+	if err != nil || len(left) != 1 || left[0].ID != unread {
+		t.Fatalf("unread under the key = %+v, %v; want only %s", left, err, unread)
+	}
+
+	store.queries = nil
+	matches, results, err := p.ArchiveMatching(ArchiveFilter{DedupKey: " gate:hq-1 ", IncludeRead: true})
+	if err != nil || len(matches) != 2 || len(results) != 2 {
+		t.Fatalf("ArchiveMatching = %+v, %+v, %v; want both copies", matches, results, err)
+	}
+	for _, q := range store.queries {
+		if q.Metadata[mail.DedupKeyMetadataKey] != "gate:hq-1" {
+			t.Errorf("archive by key read more than that key's messages: %+v", q)
+		}
+	}
+	for id, want := range map[string]string{unread: "closed", read: "closed", other: "open", longer: "open", plain.ID: "open"} {
+		b, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v, want the message kept", id, err)
+		}
+		if b.Status != want {
+			t.Errorf("message %s status = %q, want %q", id, b.Status, want)
+		}
+	}
+	if _, suppressed, err := p.SendDeduped("order:watch", "human", "Gate open", "body", "gate:hq-1"); err != nil || suppressed {
+		t.Fatalf("send after the archive: suppressed=%t err=%v, want sent", suppressed, err)
+	}
+}
+
 func TestArchiveMatchingSkipsPerMessageGet(t *testing.T) {
 	base := beads.NewMemStore()
 	store := noMessageGetStore{MemStore: base}

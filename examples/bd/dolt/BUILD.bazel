@@ -100,6 +100,7 @@ go_test(
     name = "dolt_test",
     srcs = [
         "agent_workdir_test.go",
+        "alarm_key_test.go",
         "backup_order_test.go",
         "cleanup_test.go",
         "compact_backup_remotes_test.go",

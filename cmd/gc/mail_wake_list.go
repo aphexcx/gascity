@@ -232,7 +232,9 @@ func (p localMailWakePolicy) sender(address, resolved, stamped string) mailWakeS
 	if address == controllerMailIdentity {
 		return mailWakeSender{}
 	}
-	if address == "human" && resolved == "" {
+	// An order is no agent a list can name. Its mail counts as a local
+	// command's, which a list names with human.
+	if (address == "human" || isOrderActor(address)) && resolved == "" {
 		return mailWakeSender{"human", "human"}
 	}
 	id := firstNonEmpty(resolved, stamped)

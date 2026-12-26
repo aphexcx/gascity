@@ -191,6 +191,17 @@ func orderStoreTargetKey(target execStoreTarget) string {
 	return target.ScopeKind + "\x00" + filepath.Clean(target.ScopeRoot)
 }
 
+// orderActorPrefix starts the identity of an exec order, "order:<name>", which
+// every process the order starts finds in BEADS_ACTOR. It is never a session's:
+// neither an alias nor a session name can hold a colon.
+const orderActorPrefix = "order:"
+
+// isOrderActor reports whether identity names an exec order.
+func isOrderActor(identity string) bool {
+	name, ok := strings.CutPrefix(identity, orderActorPrefix)
+	return ok && name != ""
+}
+
 func orderExecEnvWithError(cityPath string, cfg *config.City, target execStoreTarget, a orders.Order, vars map[string]string) ([]string, error) {
 	if err := validateOrderExecEnvOverrides(a); err != nil {
 		return nil, err
@@ -212,8 +223,10 @@ func orderExecEnvWithError(cityPath string, cfg *config.City, target execStoreTa
 	// Tag every bd interaction this exec order produces with the order's
 	// name so audit logs and the dashboard can attribute housekeeping
 	// activity to the responsible order rather than an ambient identity.
+	// Mail its script sends without --from is from the same name
+	// (orderMailSender).
 	if name := strings.TrimSpace(a.Name); name != "" {
-		env["BEADS_ACTOR"] = "order:" + name
+		env["BEADS_ACTOR"] = orderActorPrefix + name
 	}
 	if target.ScopeKind == "rig" {
 		env["GC_RIG"] = target.RigName

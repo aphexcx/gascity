@@ -1040,6 +1040,7 @@ func TestMailWakeSenderIdentity(t *testing.T) {
 		{"mail stamp", "author", "", listed, true},
 		{"pool worker", "author-two", poolWorker, "", true},
 		{"human", "human", "", "", true},
+		{"an order, listed with human", "order:reaper", "", "", true},
 		{"alias collision", "source", other, "", false},
 		{"unresolved", "source", "", "", false},
 		{"reserved", "controller", "", listed, false},

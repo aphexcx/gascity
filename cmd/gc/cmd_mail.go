@@ -109,6 +109,7 @@ type mailArchiveSelectOptions struct {
 	From            string
 	SubjectPrefix   string
 	SubjectContains string
+	DedupKey        string
 	EmptyBody       bool
 	Limit           int
 	IncludeRead     bool
@@ -190,7 +191,11 @@ are passed, they are archived in input order.
 
 For large advisory backlogs, use --to or --all-recipients with
 --subject-prefix, --subject-contains, or --from to archive a bounded matching
-slice without enumerating IDs by hand.`,
+slice without enumerating IDs by hand.
+
+Use --dedup <key> to retire what gc mail send --dedup <key> sent, once the
+condition it reports is over. The key alone selects it and no other mail is
+read. Add --include-read to take a copy the recipient has read as well.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			code := 0
@@ -218,6 +223,7 @@ slice without enumerating IDs by hand.`,
 	cmd.Flags().StringVar(&opts.From, "from", "", "archive matching unread messages from this exact sender")
 	cmd.Flags().StringVar(&opts.SubjectPrefix, "subject-prefix", "", "archive matching unread messages whose subject starts with this text")
 	cmd.Flags().StringVar(&opts.SubjectContains, "subject-contains", "", "archive matching unread messages whose subject contains this text")
+	cmd.Flags().StringVar(&opts.DedupKey, "dedup", "", "archive matching unread messages sent under this dedup key (provider permitting)")
 	cmd.Flags().BoolVar(&opts.EmptyBody, "empty-body", false, "only archive matching messages whose body is empty")
 	cmd.Flags().IntVar(&opts.Limit, "limit", opts.Limit, "maximum matching messages to archive in this run")
 	cmd.Flags().BoolVar(&opts.IncludeRead, "include-read", false, "include read-but-open messages when selecting by filter")
@@ -245,6 +251,7 @@ func (o mailArchiveSelectOptions) hasSelector() bool {
 		strings.TrimSpace(o.From) != "" ||
 		strings.TrimSpace(o.SubjectPrefix) != "" ||
 		strings.TrimSpace(o.SubjectContains) != "" ||
+		strings.TrimSpace(o.DedupKey) != "" ||
 		o.EmptyBody ||
 		o.IncludeRead ||
 		o.DryRun
@@ -253,7 +260,8 @@ func (o mailArchiveSelectOptions) hasSelector() bool {
 func (o mailArchiveSelectOptions) hasContentFilter() bool {
 	return strings.TrimSpace(o.From) != "" ||
 		strings.TrimSpace(o.SubjectPrefix) != "" ||
-		strings.TrimSpace(o.SubjectContains) != ""
+		strings.TrimSpace(o.SubjectContains) != "" ||
+		strings.TrimSpace(o.DedupKey) != ""
 }
 
 func cmdMailArchiveSelectedJSON(args []string, opts mailArchiveSelectOptions, jsonOut bool, stdout, stderr io.Writer) int {
@@ -296,7 +304,7 @@ func doMailArchiveSelectedJSON(mp mail.Provider, rec events.Recorder, args []str
 		return 1
 	}
 	if !opts.hasContentFilter() {
-		fmt.Fprintln(stderr, "gc mail archive: use --from, --subject-prefix, or --subject-contains to avoid archiving unrelated mail") //nolint:errcheck // best-effort stderr
+		fmt.Fprintln(stderr, "gc mail archive: use --from, --subject-prefix, --subject-contains, or --dedup to avoid archiving unrelated mail") //nolint:errcheck // best-effort stderr
 		return 1
 	}
 	if opts.Limit <= 0 {
@@ -304,6 +312,11 @@ func doMailArchiveSelectedJSON(mp mail.Provider, rec events.Recorder, args []str
 		return 1
 	}
 	archiver, ok := mp.(archiveMatchingProvider)
+	if !ok && strings.TrimSpace(opts.DedupKey) != "" {
+		// renudge-stale-human-gates.sh reads this line.
+		fmt.Fprintln(stderr, "gc mail archive: mail provider does not support --dedup") //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	if !ok {
 		fmt.Fprintln(stderr, "gc mail archive: filtered archive requires the beadmail provider") //nolint:errcheck // best-effort stderr
 		return 1
@@ -317,6 +330,7 @@ func doMailArchiveSelectedJSON(mp mail.Provider, rec events.Recorder, args []str
 		From:            opts.From,
 		SubjectPrefix:   opts.SubjectPrefix,
 		SubjectContains: opts.SubjectContains,
+		DedupKey:        opts.DedupKey,
 		EmptyBody:       opts.EmptyBody,
 		IncludeRead:     opts.IncludeRead,
 		CaseInsensitive: opts.CaseInsensitive,
@@ -975,14 +989,27 @@ func defaultMailIdentity() string {
 	return defaultMailIdentityCandidates()[0]
 }
 
+// orderMailSender returns the exec order this command runs in, or "". It comes
+// before a session's identity, which the order's process may have inherited
+// from whoever started the controller.
+func orderMailSender() string {
+	if actor := strings.TrimSpace(os.Getenv("BEADS_ACTOR")); isOrderActor(actor) {
+		return actor
+	}
+	return ""
+}
+
 const controllerMailIdentity = "controller"
 
+// reservedMailSenderIdentity returns the senders that are no session and are
+// not looked up as one: human, the controller, and the exec orders.
 func reservedMailSenderIdentity(identifier string) (string, bool) {
-	switch normalizeNamedSessionTarget(identifier) {
-	case "", "human":
+	normalized := normalizeNamedSessionTarget(identifier)
+	switch {
+	case normalized == "" || normalized == "human":
 		return "human", true
-	case controllerMailIdentity:
-		return controllerMailIdentity, true
+	case normalized == controllerMailIdentity || isOrderActor(normalized):
+		return normalized, true
 	default:
 		return "", false
 	}
@@ -1136,7 +1163,7 @@ func resolveMailRecipientIdentityCached(cityPath string, cfg *config.City, sessS
 	} else if matched {
 		return target.display, nil
 	}
-	if normalizeNamedSessionTarget(identifier) == controllerMailIdentity {
+	if normalized := normalizeNamedSessionTarget(identifier); normalized == controllerMailIdentity || isOrderActor(normalized) {
 		return "", session.ErrSessionNotFound
 	}
 	return resolveMailIdentityWithConfigCached(cityPath, cfg, sessStore, identifier, cache)
@@ -1424,6 +1451,9 @@ func resolveDefaultMailSenderForCommandCached(cityPath string, cfg *config.City,
 }
 
 func resolveDefaultMailSenderForCommandCachedID(cityPath string, cfg *config.City, sessStore beads.Store, stderr io.Writer, cmdName string, cache *mailIdentitySessionCache, resolvedID *string) (string, bool) {
+	if order := orderMailSender(); order != "" {
+		return order, true
+	}
 	candidates := defaultMailIdentityCandidates()
 	for _, c := range candidates {
 		sender, err := resolveMailIdentityWithConfigCachedID(cityPath, cfg, sessStore, c, cache, resolvedID)
@@ -1596,7 +1626,9 @@ func newMailSendCmd(stdout, stderr io.Writer) *cobra.Command {
 		Long: `Send a message to a session alias or human.
 
 Creates a message bead addressed to the recipient. The sender defaults
-to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Use --notify to request
+to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Mail that an exec order's
+script sends is from order:<name>, which has no mailbox to answer to; a
+mail_wake_from list names it with human. Use --notify to request
 a recipient turn after sending. In a managed city, it can request a wake for
 a non-running recipient. Unread mail alone does not request a wake.
 A recipient can use mail_wake_from to request a reminder for listed local senders.
@@ -2026,7 +2058,7 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 				return 1
 			}
 		} else {
-			sender = defaultMailIdentity()
+			sender = firstNonEmpty(orderMailSender(), defaultMailIdentity())
 		}
 	} else if sender != "human" && store != nil {
 		sender, err = resolveMailIdentityWithConfigCachedID(cityPath, cfg, sessStore, sender, idCache, &senderID)
@@ -2551,7 +2583,7 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 	if err != nil && !getUnsupported {
 		return mailReplyError("mail_reply_failed", err, jsonOut, stdout, stderr)
 	}
-	sender := defaultMailIdentity()
+	sender := firstNonEmpty(orderMailSender(), defaultMailIdentity())
 	providerName := mailProviderName()
 	execProvider := strings.HasPrefix(providerName, "exec:")
 	providerLocal := execProvider && !strings.Contains(original.From, "/")

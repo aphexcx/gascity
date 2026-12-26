@@ -536,6 +536,9 @@ type ArchiveFilter struct {
 	From            string
 	SubjectPrefix   string
 	SubjectContains string
+	// DedupKey selects only messages sent under this key
+	// ([Provider.SendDeduped]) and reads no other mail.
+	DedupKey        string
 	EmptyBody       bool
 	IncludeRead     bool
 	CaseInsensitive bool
@@ -573,7 +576,13 @@ func (p *Provider) Archive(id string) error {
 // them.
 func (p *Provider) ArchiveCandidates(filter ArchiveFilter) ([]mail.Message, error) {
 	routes := p.recipientRoutesForAll(filter.Recipients)
-	candidates, err := p.messageCandidatesForRoutes(routes)
+	var candidates []beads.Bead
+	var err error
+	if key := strings.TrimSpace(filter.DedupKey); key != "" {
+		candidates, err = p.messagesWithKey(mail.DedupKeyMetadataKey, key, false)
+	} else {
+		candidates, err = p.messageCandidatesForRoutes(routes)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("beadmail archive matching: %w", err)
 	}

@@ -3629,7 +3629,8 @@ type Agent struct {
 	// at config load time.
 	DependsOn []string `toml:"depends_on,omitempty"`
 	// MailWakeFrom lists agents whose local mail requests a reminder. The
-	// reserved entry human includes local commands sent as human. Defaults to empty.
+	// reserved entry human includes local commands sent as human and mail that
+	// exec orders send as order:<name>. Defaults to empty.
 	MailWakeFrom []string `toml:"mail_wake_from,omitempty"`
 	// MailWakeStart allows listed mail to start an eligible named session
 	// when a managed controller is available. Defaults to false.

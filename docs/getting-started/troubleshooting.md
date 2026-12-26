@@ -723,7 +723,8 @@ environment, so set these at orchestrator start to customize routing:
   exist, for any recipient: the script exits non-zero and the next run
   sends again.
 - `GC_ESCALATE_REMINDER_SECONDS` — how long an unchanged incident stays
-  quiet before it is mailed again (default: 86400, one day). See
+  quiet before it is mailed again (default: 86400, one day). To change it for
+  one order only, set it in that order's `env` override. See
   [Why a maintenance alert did not repeat](#why-a-maintenance-alert-did-not-repeat).
 - `GC_ESCALATE_INCIDENT_DIR` — where incident state is kept (default:
   `<city>/.gc/incidents`).
@@ -762,33 +763,52 @@ silence.
 ### Why a maintenance alert did not repeat
 
 A maintenance order that keeps finding the same problem would otherwise mail
-it on every run: 48 times a day for the 30-minute `reaper` order. So two
-orders raise their failures as **incidents**: an alert that is unchanged since
-it was last mailed stays quiet for `GC_ESCALATE_REMINDER_SECONDS` (default:
-one day). A change in what failed mails at once, and a clean run resolves the
-incident, so the next failure mails at once too.
+it on every run: 48 times a day for the 30-minute `reaper` order. So
+maintenance orders raise their failures as **incidents**, each under a key:
 
-| Order | Incident key | Mails again sooner when |
+- **At most one unread mail of an incident stands in the mailbox.** While it
+  does, nothing more is mailed for that key, even when the failure changes.
+- **Once you have read or archived it, a change in what failed mails on the
+  next run.** An unchanged failure stays quiet until
+  `GC_ESCALATE_REMINDER_SECONDS` (default: one day) have passed since it was
+  last mailed. The mail you had read is archived when the next one is sent.
+- **Where the order checks for recovery, a clean run resolves the incident.**
+  The next failure then counts as a change.
+
+| Order | Incident key | What counts as a change |
 | --- | --- | --- |
-| `mol-dog-backup` | `dolt-backup:required-sync` | the failing databases or their diagnostics change |
-| `reaper` | `reaper:anomalies` | the anomalies change; a stale backup that only grows older does not count |
+| `mol-dog-backup` | `dolt-backup:required-sync` | the failing databases or their diagnostics |
+| `mol-dog-backup` | `dolt-backup:offsite` | how the offsite publication failed |
+| `mol-dog-backup` | `dolt-backup:flock-missing` | nothing; a clean run does not resolve it |
+| `mol-dog-doctor` | `dolt-health:unreachable` | the server's port |
+| `mol-dog-doctor` | `dolt-health:advisory` | which conditions are over their threshold; the order then archives the earlier advisory itself, and an unchanged advisory has no reminder |
+| `mol-dog-phantom-db` | `dolt-phantom-db:unservable` | the database directories it lists |
+| `reaper` | `reaper:anomalies` | the anomalies; a stale backup that only grows older does not count |
 
 A quiet run says so in its output:
 
 ```
 escalate: incident reaper:anomalies unchanged since 2026-10-08T09:00:00Z; next reminder after 2026-10-09T09:00:00Z
+escalate: incident reaper:anomalies not mailed: its mail gc-412 to human is still unread
 ```
 
-The backup order's missing-`flock` and offsite-publication alerts are not
-incidents and still mail on every run.
+To give one order another reminder interval, override its environment in
+`city.toml`. The interval then holds for every incident of that order:
+
+```toml
+[[orders.overrides]]
+name = "reaper"
+env = { GC_ESCALATE_REMINDER_SECONDS = "604800" }
+```
 
 Deduplication is best-effort. When the incident state cannot be read or
 written, the alert is mailed anyway, and a send that fails is not recorded,
 so the next run sends it again. To make the next run mail an incident at
-once, delete its state file. From the city directory:
+once, archive its mail and delete its state file. From the city directory:
 
 ```bash
 # Forget one incident...
+gc mail archive --all-recipients --dedup reaper:anomalies --include-read
 rm -f "$(grep -l '^key=reaper:anomalies$' .gc/incidents/*.state)"
 # ...or all of them.
 rm -f .gc/incidents/*.state

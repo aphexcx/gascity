@@ -28,6 +28,7 @@ import (
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	mailexec "github.com/gastownhall/gascity/internal/mail/exec"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
+	"github.com/gastownhall/gascity/internal/orders"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/spf13/cobra"
 )
@@ -768,6 +769,78 @@ func TestCmdMailSendFromControllerCreatesMessage(t *testing.T) {
 	}
 	if msg.Description != "Latency warning" {
 		t.Fatalf("message Description = %q, want body", msg.Description)
+	}
+}
+
+// TestCmdMailSendInAnOrderNamesTheOrder pins the sender of a mail that an exec
+// order's script sends without --from. The environment is the one the order
+// runner builds, and the order's name wins over a session identity the
+// controller itself inherited, for the mail is not that session's.
+func TestCmdMailSendInAnOrderNamesTheOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name, order, alias, want string
+	}{
+		{"controller with no identity", "renudge-stale-human-gates", "", "order:renudge-stale-human-gates"},
+		{"controller started by a session", "reaper", "mayor", "order:reaper"},
+		{"no order", "", "", "human"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for key, value := range map[string]string{
+				"GC_BEADS": "file", "GC_MAIL": "", "GC_CITY": cityPath,
+				"GC_SESSION_ID": "", "GC_ALIAS": tc.alias, "GC_AGENT": "", "BEADS_ACTOR": "controller",
+			} {
+				t.Setenv(key, value)
+			}
+			if tc.order != "" {
+				target := execStoreTarget{ScopeRoot: cityPath, ScopeKind: "city", Prefix: "gc"}
+				env, err := orderExecEnvWithError(cityPath, nil, target, orders.Order{Name: tc.order}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range env {
+					if value, ok := strings.CutPrefix(entry, "BEADS_ACTOR="); ok {
+						t.Setenv("BEADS_ACTOR", value)
+					}
+				}
+			}
+
+			var stdout, stderr bytes.Buffer
+			if code := cmdMailSendJSON([]string{"human"}, false, false, "", "", "Subject", "Body", "", true, &stdout, &stderr); code != 0 {
+				t.Fatalf("cmdMailSendJSON() = %d; stderr=%s", code, stderr.String())
+			}
+			var got struct {
+				Message mailMessageSummary `json:"message"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+				t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+			}
+			if got.Message.From != tc.want {
+				t.Fatalf("sender = %q, want %q", got.Message.From, tc.want)
+			}
+		})
+	}
+}
+
+// TestOrderMailSenderIsNoMailbox pins that an order's name is a sender only:
+// no mail can be addressed to it, a bare prefix names no order, and it is not
+// the mailbox a command inside an order reads by default.
+func TestOrderMailSenderIsNoMailbox(t *testing.T) {
+	for key, value := range map[string]string{"GC_SESSION_ID": "", "GC_ALIAS": "", "GC_AGENT": "", "BEADS_ACTOR": "order:reaper"} {
+		t.Setenv(key, value)
+	}
+	store := beads.NewMemStore()
+	if got, err := resolveMailRecipientIdentity("", nil, store, "order:reaper"); !errors.Is(err, session.ErrSessionNotFound) {
+		t.Fatalf("recipient order:reaper = %q, %v; want ErrSessionNotFound", got, err)
+	}
+	if got, ok := reservedMailSenderIdentity("order:"); ok {
+		t.Fatalf("a bare order: resolves as sender %q", got)
+	}
+	if got := defaultMailIdentity(); got != "human" {
+		t.Fatalf("default mailbox in an order = %q, want human", got)
 	}
 }
 
@@ -3317,6 +3390,71 @@ func TestMailArchiveSelectedIsFilteredAndBounded(t *testing.T) {
 		if got := status(id); got != "open" {
 			t.Fatalf("message %s status = %q, want open", id, got)
 		}
+	}
+}
+
+// TestMailArchiveByDedupKey pins gc mail archive --dedup: it retires what gc
+// mail send --dedup sent under that key, a dry run only counts it, and the key
+// is a content filter of its own.
+func TestMailArchiveByDedupKey(t *testing.T) {
+	mp := beadmail.New(beads.NewMemStore())
+	keyed, _, err := mp.SendDeduped("order:watch", "human", "Gate open", "body", "gate:hq-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := mp.SendDeduped("order:watch", "human", "Gate open", "body", "gate:hq-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := func(opts mailArchiveSelectOptions) (count int, ids []string) {
+		t.Helper()
+		opts.AllRecipients, opts.DedupKey, opts.Limit = true, "gate:hq-1", 100
+		var stdout, stderr bytes.Buffer
+		if code := doMailArchiveSelectedJSON(mp, events.Discard, nil, opts, true, &stdout, &stderr); code != 0 {
+			t.Fatalf("archive --dedup = %d; stderr: %s", code, stderr.String())
+		}
+		var got struct {
+			Count int      `json:"count"`
+			IDs   []string `json:"ids"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+		}
+		return got.Count, got.IDs
+	}
+	if count, _ := archive(mailArchiveSelectOptions{DryRun: true}); count != 1 {
+		t.Fatalf("dry run counts %d, want 1", count)
+	}
+	if count, ids := archive(mailArchiveSelectOptions{}); count != 1 || !slices.Equal(ids, []string{keyed.ID}) {
+		t.Fatalf("archived %d %v, want only %s", count, ids, keyed.ID)
+	}
+	if count, _ := archive(mailArchiveSelectOptions{DryRun: true}); count != 0 {
+		t.Fatalf("dry run after the archive counts %d, want 0", count)
+	}
+	inbox, err := mp.Inbox("human")
+	if err != nil || len(inbox) != 1 || inbox[0].ID != other.ID {
+		t.Fatalf("inbox = %+v, %v; want only %s", inbox, err, other.ID)
+	}
+}
+
+// TestMailArchiveByDedupKeyWithoutCapability pins that a provider that stores no
+// dedup keys refuses to archive by one and says so. An empty success would tell
+// the caller that the recipient archived the message.
+func TestMailArchiveByDedupKeyWithoutCapability(t *testing.T) {
+	mp := mail.NewFake()
+	if _, err := mp.Send("order:watch", "human", "Gate open", "body"); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := doMailArchiveSelectedJSON(mp, events.Discard, nil, mailArchiveSelectOptions{AllRecipients: true, DedupKey: "gate:hq-1", Limit: 100}, true, &stdout, &stderr)
+	if code == 0 || stdout.Len() != 0 {
+		t.Fatalf("archive --dedup = %d, stdout %q; want a refusal", code, stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "does not support --dedup") {
+		t.Fatalf("stderr = %q, want the capability note", stderr.String())
+	}
+	if inbox, err := mp.Inbox("human"); err != nil || len(inbox) != 1 {
+		t.Fatalf("inbox = %+v, %v; want the message kept", inbox, err)
 	}
 }
 

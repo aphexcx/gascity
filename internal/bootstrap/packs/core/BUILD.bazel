@@ -12,6 +12,7 @@ go_library(
         "assets/scripts/cross-rig-deps.sh",
         "assets/scripts/escalate.sh",
         "assets/scripts/gate-sweep.sh",
+        "assets/scripts/human_gate_reminder.sh",
         "assets/scripts/jsonl-export.sh",
         "assets/scripts/jsonl-retention.py",
         "assets/scripts/notify-on-human-gate-creation.sh",
@@ -79,7 +80,9 @@ go_library(
 go_test(
     name = "core_test",
     srcs = [
+        "escalate_alarm_test.go",
         "escalate_script_test.go",
+        "gate_reminder_script_test.go",
         "mail_exit_script_test.go",
         "pack_assets_test.go",
         "pack_formulas_test.go",

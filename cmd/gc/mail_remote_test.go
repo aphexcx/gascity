@@ -80,6 +80,10 @@ func TestRemoteMailSender(t *testing.T) {
 	if got := remoteMailSender(""); got != "alpha/mayor" {
 		t.Errorf("city-qualified sender: got %q", got)
 	}
+	t.Setenv("BEADS_ACTOR", "order:reaper")
+	if got := remoteMailSender(""); got != "alpha/order:reaper" {
+		t.Errorf("an order beats the session it inherited: got %q", got)
+	}
 }
 
 func TestCmdMail_ContextDispatchesRemote(t *testing.T) {
@@ -324,6 +328,9 @@ func TestMailReplyToLocalSender(t *testing.T) {
 	// Exec mail and older unbound messages only supply the display address.
 	alias := mail.Message{From: "crew/night"}
 	resolver := mailReplyResolver{cfg: city.cs.Config(), sessions: city.cs.SessionsBeadStore().Store}
+	if target, _, err := resolver.target(mail.Message{From: "order:reaper"}, false, io.Discard); target != nil || err == nil || !strings.Contains(err.Error(), "an order, which has no mailbox") {
+		t.Errorf("reply to an order: target=%v err=%v, want it refused as an order", target, err)
+	}
 	if target, _, err := resolver.target(alias, false, io.Discard); target != nil || err != nil {
 		t.Errorf("local session alias without stored sender binding: target=%v err=%v", target, err)
 	}

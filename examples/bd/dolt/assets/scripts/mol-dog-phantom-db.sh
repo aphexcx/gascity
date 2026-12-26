@@ -62,6 +62,7 @@ done
 
 if [ "$UNSERVABLE_COUNT" -eq 0 ]; then
     SUMMARY="phantom-db — scanned: $SCANNED, phantoms: 0, retired: 0, valid: $VALID"
+    dolt_resolve_incident "dolt-phantom-db:unservable" || true
     dolt_notify_done "$SUMMARY"
     echo "phantom-db: $SUMMARY"
     exit 0
@@ -85,6 +86,7 @@ still lists after restart, verify they are no longer needed and use:
 
 Investigate root cause (incomplete dolt init, interrupted replacement,
 manual filesystem edit) before re-creating affected databases." \
+    "dolt-phantom-db:unservable" "$UNSERVABLES" \
     2>/dev/null || true
 
 # --- Step 3: Report ---

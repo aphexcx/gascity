@@ -1,0 +1,126 @@
+# Order mail — one live mail per open human gate and per alarm kind, each sent
+# under its order's name.
+#
+# This is the cross-process composition proof: real gc processes over one
+# file-backed mail store, and the two gate orders run by the order runner, in
+# the environment it gives them. bin/gc stands in front of the real gc on PATH
+# and answers only the reads that need bd (the gates) or a controller (the
+# events). Focused script tests own the failure branches.
+
+[!exec:jq] skip 'jq not available'
+[!exec:bash] skip 'bash not available'
+
+env GC_BEADS=file
+env GC_DOLT=skip
+env GC_SESSION=fake
+
+exec gc init $WORK/town
+cd $WORK/town
+chmod 755 $WORK/bin/gc
+env PATH=$WORK/bin${:}$PATH
+env GATES=$WORK/gates.json
+env GC_STALE_GATE_THRESHOLD=0s
+env GC_STALE_GATE_RENUDGE_INTERVAL=0s
+
+# Three passes, each past the interval, leave one reminder for each open gate.
+# It names the order as its sender and goes to the default recipient.
+exec gc order run renudge-stale-human-gates
+exec gc order run renudge-stale-human-gates
+exec gc order run renudge-stale-human-gates
+exec sh $WORK/open-mail.sh
+cmp stdout $WORK/want-two-gates
+
+# The gate hq-1 closes: the next pass retires its reminder and sends none.
+cp $WORK/gates-one-closed.json $WORK/gates.json
+exec gc order run renudge-stale-human-gates
+exec sh $WORK/open-mail.sh
+cmp stdout $WORK/want-one-gate
+
+# The creation notice of hq-3 is that gate's live mail, so a pass adds none to
+# it, and closing the gate retires it too.
+cp $WORK/gates-new.json $WORK/gates.json
+exec gc order run notify-on-human-gate-creation
+exec gc order run renudge-stale-human-gates
+exec sh $WORK/open-mail.sh
+cmp stdout $WORK/want-notice
+cp $WORK/gates-all-closed.json $WORK/gates.json
+exec gc order run renudge-stale-human-gates
+exec sh $WORK/open-mail.sh
+! stdout .
+
+# Two firings of one alarm kind, also a changed one, leave one unread alarm.
+# A changed alarm that was held back was not reported, and says so.
+env GC_CITY_PATH=$WORK/town
+env GC_ESCALATE_NOW_EPOCH=1000
+exec sh $WORK/alarm.sh one
+env GC_ESCALATE_NOW_EPOCH=2800
+exec sh $WORK/alarm.sh one
+! exec sh $WORK/alarm.sh two
+stdout 'incident reaper:anomalies not mailed: .* still unread'
+exec sh $WORK/open-mail.sh body
+cmp stdout $WORK/want-alarm-one
+
+# Once it is read, an unchanged alarm waits for its reminder and a changed one
+# is mailed.
+exec sh $WORK/read-all.sh
+exec sh $WORK/alarm.sh one
+exec sh $WORK/open-mail.sh body
+! stdout .
+exec sh $WORK/alarm.sh two
+exec sh $WORK/open-mail.sh body
+cmp stdout $WORK/want-alarm-two
+
+# The same after an archive, and the reminder comes when it is due.
+exec gc mail archive --to human --dedup reaper:anomalies
+exec sh $WORK/alarm.sh two
+exec sh $WORK/open-mail.sh body
+! stdout .
+env GC_ESCALATE_NOW_EPOCH=89200
+exec sh $WORK/alarm.sh two
+exec sh $WORK/open-mail.sh body
+cmp stdout $WORK/want-alarm-two
+
+-- bin/gc --
+#!/bin/sh
+case "$1 $2" in
+"bd gate") exec jq -c '[.[] | select(.status == "open")]' "$GATES" ;;
+"bd show") exec jq -c --arg id "$3" '[.[] | select(.id == $id)]' "$GATES" ;;
+"events --type") exec jq -c '.[] | {payload: {bead: .}}' "$GATES" ;;
+"rig list") echo '{"rigs":[]}'; exit 0 ;;
+esac
+real=$(PATH="${PATH#*:}"; command -v gc)
+exec "$real" "$@"
+-- alarm.sh --
+# Raises the reaper's alarm with the text $1, by the escalate.sh that lies in
+# the same pack as the reaper order.
+order=$(gc order show reaper --json | jq -r .order.source)
+exec bash "$(dirname "$order")/../assets/scripts/escalate.sh" --subject 'Reaper anomalies [MEDIUM]' --message "$1" --incident-key reaper:anomalies
+-- open-mail.sh --
+# Every unread mail of human, one a line, in a fixed order.
+gc mail inbox human --json | jq -r --arg show "$1" '.messages[]? | "\(.from) -> \(.to): \(.subject)" + (if $show == "body" then ": \(.body)" else "" end)' | sort
+-- read-all.sh --
+for id in $(gc mail inbox human --json | jq -r '.messages[].id'); do
+    gc mail read "$id" >/dev/null || exit 1
+done
+-- gates.json --
+[{"id":"hq-1","issue_type":"gate","await_type":"human","status":"open","title":"Ship it?","created_at":"2020-01-01T00:00:00Z"},
+ {"id":"hq-2","issue_type":"gate","await_type":"human","status":"open","title":"Pay it?","created_at":"2020-01-01T00:00:00Z"}]
+-- gates-one-closed.json --
+[{"id":"hq-1","issue_type":"gate","await_type":"human","status":"closed","title":"Ship it?","created_at":"2020-01-01T00:00:00Z"},
+ {"id":"hq-2","issue_type":"gate","await_type":"human","status":"open","title":"Pay it?","created_at":"2020-01-01T00:00:00Z"}]
+-- gates-new.json --
+[{"id":"hq-2","issue_type":"gate","await_type":"human","status":"closed","title":"Pay it?","created_at":"2020-01-01T00:00:00Z"},
+ {"id":"hq-3","issue_type":"gate","await_type":"human","status":"open","title":"Send it?","created_at":"2020-01-01T00:00:00Z"}]
+-- gates-all-closed.json --
+[{"id":"hq-3","issue_type":"gate","await_type":"human","status":"closed","title":"Send it?","created_at":"2020-01-01T00:00:00Z"}]
+-- want-two-gates --
+order:renudge-stale-human-gates -> human: Reminder — human gate still open: hq-1
+order:renudge-stale-human-gates -> human: Reminder — human gate still open: hq-2
+-- want-one-gate --
+order:renudge-stale-human-gates -> human: Reminder — human gate still open: hq-2
+-- want-notice --
+order:notify-on-human-gate-creation -> human: Human gate awaiting you: hq-3
+-- want-alarm-one --
+human -> human: Reaper anomalies [MEDIUM]: one
+-- want-alarm-two --
+human -> human: Reaper anomalies [MEDIUM]: two

@@ -27,11 +27,14 @@ import (
 // is "<local city>/<identity>", and --from overrides it verbatim.
 
 // remoteMailIdentity returns the identity part of the default remote sender:
-// the first non-empty of GC_ALIAS, GC_AGENT, GC_SESSION_ID, else "human". The
-// alias/agent names lead because they are meaningful to a peer city; a bare
-// session id (the local default, see defaultMailIdentityCandidates) is opaque
-// outside the city that minted it.
+// the exec order this runs in, else the first non-empty of GC_ALIAS, GC_AGENT,
+// GC_SESSION_ID, else "human". The alias/agent names lead because they are
+// meaningful to a peer city; a bare session id (the local default, see
+// defaultMailIdentityCandidates) is opaque outside the city that minted it.
 func remoteMailIdentity() string {
+	if order := orderMailSender(); order != "" {
+		return order
+	}
 	for _, k := range []string{"GC_ALIAS", "GC_AGENT", "GC_SESSION_ID"} {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 			return v
@@ -200,6 +203,9 @@ func (r mailReplyResolver) target(original mail.Message, providerLocal bool, std
 			return nil, "", nil
 		}
 		recipient = original.From
+	}
+	if isOrderActor(original.From) {
+		return nil, "", fmt.Errorf("the mail is from %s, an order, which has no mailbox to reply to", original.From)
 	}
 	hint := func(name string) string {
 		return shellquote.Join([]string{"gc", "--context", name, "mail", "send", recipient})
