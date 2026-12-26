@@ -455,11 +455,9 @@ func ClaimFreshBatch(state *State, now time.Time, lease time.Duration, match fun
 // 2s), per NFR2 -- sized against normal uncontended turnaround, so it
 // doesn't false-trigger under ordinary contention while still failing fast
 // enough to diagnose in seconds, not the multi-minute hangs this fix
-// replaces. It is not a bound every holder respects: the supervisor sweep
-// runs against nudgeMaintenanceSweepBudget (cmd/gc, 5m) instead, and the
-// lazy bead-store open in nudgeMaintenanceStore.frontForState runs inside
-// the locked callback, before the first per-item deadline check, with no
-// budget of its own. A waiter can legitimately time out behind either.
+// replaces. A holder writes the queue file and, when it acknowledges or
+// supersedes a nudge, closes that nudge's shadow bead. The beads of dead letters
+// are closed after the lock is given back (cmd/gc, repairNudgeShadows).
 const DefaultLockWait = 8 * time.Second
 
 // ErrLockTimeout is in the error of a change whose wait for the queue lock ran

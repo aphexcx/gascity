@@ -29,6 +29,8 @@ import (
 type promptHookScope struct {
 	mu   sync.Mutex
 	seat *ownSeat
+	// stop is shared by a hook and the hooks it runs in itself.
+	stop *hookStop
 	// output is the length of the one text the hook prints, in bytes.
 	output atomic.Int64
 }
@@ -56,12 +58,21 @@ func hookOutputBytes(known int) int {
 var activePromptHook atomic.Pointer[promptHookScope]
 
 // beginPromptHook opens the scope of a hook command, in which the city's config
-// is read once as well. The caller defers the function it returns.
+// is read once as well, and a request to stop is answered. The caller defers the
+// function it returns.
 func beginPromptHook() func() {
 	endConfig := beginInvocationConfigMemo()
 	scope := &promptHookScope{}
+	endStop := func() {}
+	if outer := activePromptHook.Load(); outer != nil {
+		scope.stop = outer.stop
+	} else {
+		scope.stop = &hookStop{}
+		endStop = scope.stop.watch()
+	}
 	previous := activePromptHook.Swap(scope)
 	return func() {
+		endStop()
 		endConfig()
 		activePromptHook.Store(previous)
 		scope.mu.Lock()
