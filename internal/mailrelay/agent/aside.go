@@ -175,23 +175,29 @@ func (r *receiver) retryOne(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	// A set-aside mail is never refused for good here: a folder this try
-	// saves stays for the next try, which uses it again.
-	if m, _, err = r.unpack(held.Delivery.Number, label, m); err != nil {
+	key := filingKey(label.From, label.ID)
+	release, err := r.folders.take(ctx, key)
+	if err != nil {
 		return err
 	}
-	key := filingKey(label.From, label.ID)
-	res := r.city.file(ctx, key, label.From, m)
+	defer release()
+	// A set-aside mail is never refused for good here: a folder this try
+	// saves stays for the next try, which uses it again.
+	u, err := r.unpack(held.Delivery, label, m, true)
+	if err != nil {
+		return err
+	}
+	res := r.fileUnpacked(ctx, key, label.From, u)
 	if res.kind != filingFiled {
 		return fmt.Errorf("not filed: %s", res.detail)
 	}
 	if res.id == "" {
-		res = r.nameFiling(ctx, key, label.From, m, res)
+		res = r.nameFiling(ctx, key, label.From, u.mail, res)
 		if res.id == "" && ctx.Err() != nil {
 			return ctx.Err()
 		}
 	}
-	if err := r.oweTell(key, held.Delivery.Number, label, m, res); err != nil {
+	if err := r.oweTell(key, held.Delivery.Number, label, u.mail, res); err != nil {
 		return err
 	}
 	if err := r.in.remember(key, r.d.Now()); err != nil {

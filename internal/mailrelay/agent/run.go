@@ -106,6 +106,7 @@ func (e eventLog) printf(format string, args ...any) {
 type receiver struct {
 	asideMu sync.Mutex // serializes changes to the set-aside directory and health count
 	filesMu sync.Mutex // serializes saving received files
+	folders *mailFolders
 	s       Settings
 	d       Deps
 	relay   *relayClient
@@ -170,7 +171,8 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	}
 	r := &receiver{
 		s: s, d: d, relay: rc, city: city, peers: peers, ring: ring, in: in,
-		status: newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
+		folders: newMailFolders(),
+		status:  newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
 	}
 	r.tells = newTeller(s, d, city, r.status, r.log)
 	if err := r.tells.load(); err != nil {
@@ -453,12 +455,18 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	if dl.Number <= r.in.place {
 		return true, nil
 	}
-	now := r.d.Now()
 	env, err := envelope.ParseEnvelope(dl.Envelope)
 	if err != nil {
 		return r.drop(dl, envelope.Label{}, "malformed", "")
 	}
 	label := env.Label
+	key := filingKey(label.From, label.ID)
+	release, err := r.folders.take(ctx, key)
+	if err != nil {
+		return false, nil // stopped: the mail stays at the relay
+	}
+	defer release()
+	now := r.d.Now()
 	accepted := now
 	if h := r.in.hold; h.matches(dl) {
 		accepted = h.Since
@@ -470,15 +478,15 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	if rule, bad := unfitText(m); bad {
 		return r.drop(dl, label, "malformed", "rule="+rule.name)
 	}
-	key := filingKey(label.From, label.ID)
 	if r.in.hasSeen(key, now) {
 		r.log.printf("skip number=%d id=%q from=%s reason=seen", dl.Number, label.ID, label.From)
 		// Filed by this run, which then failed to save the seen list: the tell
 		// is saved and not begun.
 		r.tells.start(ctx, key)
+		r.discardFiles(dl, label)
 		return r.advance(dl.Number)
 	}
-	m, fresh, err := r.unpack(dl.Number, label, m)
+	u, err := r.unpack(dl, label, m, false)
 	if err != nil {
 		return r.holdUnsaved(ctx, dl, label, now, err)
 	}
@@ -492,18 +500,18 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		fileCtx, cancel = context.WithTimeout(ctx, left)
 		defer cancel()
 	}
-	res := r.city.file(fileCtx, key, label.From, m)
+	res := r.fileUnpacked(fileCtx, key, label.From, u)
 	switch res.kind {
 	case filingFiled:
 		if res.id == "" {
-			res = r.nameFiling(ctx, key, label.From, m, res)
+			res = r.nameFiling(ctx, key, label.From, u.mail, res)
 			if res.id == "" && ctx.Err() != nil {
 				// Stopped while asking: the mail stays at the relay, and the
 				// next run asks again under the same filing key.
 				return false, nil
 			}
 		}
-		if err := r.oweTell(key, dl.Number, label, m, res); err != nil {
+		if err := r.oweTell(key, dl.Number, label, u.mail, res); err != nil {
 			return false, err
 		}
 		if err := r.in.remember(key, now); err != nil {
@@ -518,10 +526,9 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		if err := r.in.remember(key, now); err != nil {
 			return false, err
 		}
-		r.removeFresh(dl.Number, label, fresh)
+		r.discardFiles(dl, label)
 		return r.advance(dl.Number)
 	case filingRefused:
-		r.removeFresh(dl.Number, label, fresh)
 		return r.drop(dl, label, "refused", res.detail)
 	case filingAmbiguous, filingTooLarge:
 		reason := "ambiguous-recipient"
@@ -565,6 +572,7 @@ func (r *receiver) advance(number int64) (bool, error) {
 }
 
 // drop logs a mail by its label and reason, never its contents, and passes it.
+// Files an earlier try of the mail saved go with it.
 func (r *receiver) drop(dl relay.Delivery, label envelope.Label, reason, detail string) (bool, error) {
 	line := fmt.Sprintf("drop number=%d id=%q from=%s to=%s sent=%d reason=%s", dl.Number, label.ID, label.From, label.To, label.Sent, reason)
 	if detail != "" {
@@ -572,6 +580,7 @@ func (r *receiver) drop(dl relay.Delivery, label envelope.Label, reason, detail 
 	}
 	r.log.printf("%s", line)
 	r.status.fault(Fault{At: r.d.Now(), Kind: "dropped", Number: dl.Number, From: label.From, ID: label.ID, Detail: reason})
+	r.discardFiles(dl, label)
 	return r.advance(dl.Number)
 }
 
@@ -587,6 +596,16 @@ func (r *receiver) oweTell(key string, number int64, label envelope.Label, m env
 		recipient = m.To
 	}
 	return r.tells.owe(key, owedTell{Number: number, ID: label.ID, Peer: label.From, Mail: res.id, Recipient: recipient})
+}
+
+// fileUnpacked files an unpacked mail and notes whether the city may now hold
+// a mail that names its files.
+func (r *receiver) fileUnpacked(ctx context.Context, key, senderCity string, u unpacked) filingResult {
+	res := r.city.file(ctx, key, senderCity, u.mail)
+	if u.names {
+		r.folders.named(key, res.kind)
+	}
+	return res
 }
 
 // nameFiling asks the city once more, under the same filing key, for the id

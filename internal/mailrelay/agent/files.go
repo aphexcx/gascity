@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
+	"github.com/gastownhall/gascity/internal/mailrelay/relay"
 )
 
 // Files ride a relay mail at the end of its sealed body, as a text block
@@ -667,16 +668,28 @@ func paragraphBreak(text string) string {
 	return text + "\n\n"
 }
 
+// unpacked is a received mail as it is filed.
+type unpacked struct {
+	mail  envelope.Mail
+	names bool // the body names the files saved in the mail's folder
+}
+
+// errFolderTaken marks a set-aside mail whose folder holds the files of
+// another mail under the same id that has not ended. Which of the two the city
+// will hold is still open, so the set-aside mail waits for its next try.
+var errFolderTaken = errors.New("another mail under this id has saved files and is not settled")
+
 // unpack saves the files a received mail carries and returns the mail to
 // file: its body names each saved file's path, size and sha256 in place of
 // the files block, or says in one sentence why none was saved. A mail
-// without a block is returned as it came. folder is the mail's files folder
-// when this call wrote it, and empty otherwise. An error means the files
+// without a block is returned as it came. late is set for a set-aside mail,
+// whose files are not refused for a folder that another unsettled mail wrote.
+// The caller holds the turn of the mail's folder. An error means the files
 // could not be written; the mail is tried again.
-func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (_ envelope.Mail, folder string, _ error) {
+func (r *receiver) unpack(dl relay.Delivery, label envelope.Label, m envelope.Mail, late bool) (unpacked, error) {
 	text, block, found := splitFiles(m.Body, label.ID)
 	if !found {
-		return m, "", nil
+		return unpacked{mail: m}, nil
 	}
 	files, refusal := parseFiles(block, label.ID)
 	var paths []string
@@ -684,31 +697,35 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 	if refusal == nil {
 		root, err := filepath.Abs(filepath.Join(r.s.StateDir, filesDir))
 		if err != nil {
-			return envelope.Mail{}, "", localError("finding the files folder", err)
+			return unpacked{}, localError("finding the files folder", err)
 		}
+		key, digest := filingKey(label.From, label.ID), sha256.Sum256(dl.Envelope)
 		r.filesMu.Lock()
 		paths, fresh, refusal, err = saveFiles(root, label.From, label.ID, files)
 		r.filesMu.Unlock()
-		if err != nil {
-			return envelope.Mail{}, "", err
-		}
 		if fresh {
-			folder = filepath.Join(root, label.From, mailFolder(label.ID))
+			r.folders.wrote(key, savedFolder{path: filepath.Join(root, label.From, mailFolder(label.ID)), mail: digest})
+		}
+		if err != nil {
+			return unpacked{}, err
+		}
+		if refusal != nil && late && r.folders.ofAnother(key, digest) {
+			return unpacked{}, errFolderTaken
 		}
 	}
 	if refusal != nil {
-		line := fmt.Sprintf("files-refused number=%d id=%q from=%s reason=%s", number, label.ID, label.From, refusal.code)
+		line := fmt.Sprintf("files-refused number=%d id=%q from=%s reason=%s", dl.Number, label.ID, label.From, refusal.code)
 		if f := refusal.file; f != nil {
 			line += fmt.Sprintf(" file=%q size=%d sha256=%s", savedName(f.name), f.size, refusal.declaredSum)
 		}
 		r.log.printf("%s", line)
-		r.status.fault(Fault{At: r.d.Now(), Kind: "files-refused", Number: number, From: label.From, ID: label.ID, Detail: refusal.code})
+		r.status.fault(Fault{At: r.d.Now(), Kind: "files-refused", Number: dl.Number, From: label.From, ID: label.ID, Detail: refusal.code})
 		m.Body = refusedBody(m.Body, text, refusal)
-		return m, "", nil
+		return unpacked{mail: m}, nil
 	}
 	if fresh {
 		for i, f := range files {
-			line := fmt.Sprintf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", number, label.ID, label.From, filepath.Base(paths[i]), len(f.data), f.sum)
+			line := fmt.Sprintf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", dl.Number, label.ID, label.From, filepath.Base(paths[i]), len(f.data), f.sum)
 			if sent := sentName(paths[i], f); sent != "" {
 				line += fmt.Sprintf(" sent=%q", sent)
 			}
@@ -716,23 +733,5 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 		}
 	}
 	m.Body = deliveredBody(text, paths, files)
-	return m, folder, nil
-}
-
-// removeFresh removes the files folder one try of a mail saved, once the
-// city has refused that mail for good, so no saved file is left that no
-// filed mail names. It is given only a folder that same try wrote, never
-// one an earlier try or another mail saved.
-func (r *receiver) removeFresh(number int64, label envelope.Label, folder string) {
-	if folder == "" {
-		return
-	}
-	r.filesMu.Lock()
-	err := os.RemoveAll(folder)
-	r.filesMu.Unlock()
-	if err != nil {
-		r.log.printf("files-remove-failed number=%d id=%q from=%s error=%q", number, label.ID, label.From, localError("removing a refused mail's files", err).Error())
-		return
-	}
-	r.log.printf("files-removed number=%d id=%q from=%s", number, label.ID, label.From)
+	return unpacked{mail: m, names: true}, nil
 }
