@@ -806,7 +806,7 @@ func TestMailSendNotifyExit4StampsTicketAndEndedReader(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if b.Assignee != "worker" || b.Metadata["mail.reader_session"] != workerSess.ID || b.Metadata["mail.reader_ticket"] != heldTicket.ID {
+		if b.Assignee != workerSess.ID || b.Metadata["mail.to_display"] != "worker" || b.Metadata["mail.reader_session"] != workerSess.ID || b.Metadata["mail.reader_ticket"] != heldTicket.ID {
 			t.Fatalf("ticket-addressed mail mismatch: assignee=%q meta=%v", b.Assignee, b.Metadata)
 		}
 

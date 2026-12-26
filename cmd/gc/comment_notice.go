@@ -20,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -392,6 +393,15 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 var commentNoticeWake = wakeCommentHolder
 
 func wakeCommentHolder(cityPath string, cfg *config.City, holder sessionpkg.Info, sender, messageID string) error {
+	return askMailTurnInCity(cityPath, cfg, sender, messageID, func(beads.Store, runtime.Provider) (nudgeTarget, error) {
+		return resolveNudgeTargetFromSessionInfo(cityPath, cfg, holder), nil
+	})
+}
+
+// askMailTurnInCity asks for the turn the stored mail messageID wants, in the
+// city the caller names and not the one its shell is in. recipient answers from
+// that city's session records and runtime.
+func askMailTurnInCity(cityPath string, cfg *config.City, sender, messageID string, recipient func(beads.Store, runtime.Provider) (nudgeTarget, error)) error {
 	store, opened, err := openNudgeBeadStoreOwned(cityPath)
 	if err != nil {
 		return err
@@ -404,7 +414,11 @@ func wakeCommentHolder(cityPath string, cfg *config.City, holder sessionpkg.Info
 	if err != nil {
 		return err
 	}
-	return sendMailNotifyWithWorker(resolveNudgeTargetFromSessionInfo(cityPath, cfg, holder), store.Store, sp, sender, messageID)
+	target, err := recipient(cliSessionStore(store.Store, cfg, cityPath), sp)
+	if err != nil {
+		return err
+	}
+	return sendMailNotifyWithWorker(target, store.Store, sp, sender, messageID)
 }
 
 // pendingCommentNotice is the value of one gc.comment_notice_pending.* key: a
