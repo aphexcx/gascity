@@ -138,6 +138,15 @@ func (c *relayClient) peerKey(ctx context.Context, peer string) (int, []byte, er
 	return c.call(ctx, http.MethodGet, "keys/"+peer, nil, maxStatementBytes)
 }
 
+func (c *relayClient) putLayouts(ctx context.Context, record []byte) (int, error) {
+	code, _, err := c.call(ctx, http.MethodPut, "layouts", record, maxRefusalBodySize)
+	return code, err
+}
+
+func (c *relayClient) peerLayouts(ctx context.Context, peer string) (int, []byte, error) {
+	return c.call(ctx, http.MethodGet, "layouts/"+peer, nil, envelope.MaxLayoutRecordSize)
+}
+
 func (c *relayClient) post(ctx context.Context, wire []byte) (int, error) {
 	code, _, err := c.call(ctx, http.MethodPost, "envelopes", wire, maxRefusalBodySize)
 	return code, err
