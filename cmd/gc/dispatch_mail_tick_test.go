@@ -736,17 +736,49 @@ func TestDispatchTickReturnsMailToAPerson(t *testing.T) {
 	}
 }
 
-// Whether a session has gone on to other work decides if it holds the ticket.
-// When its row cannot be read, that is open, and the mail waits.
-func TestDispatchTickKeepsMailWhoseHolderCannotBeRead(t *testing.T) {
-	opts, store := endedReaderCity(t, "sess-second")
-	opts.SessionStore = unreadableBead{Store: store, id: "sess-second"}
-	opts.MailTurnFunc = func(string, string, string) error { t.Error("asked for a turn"); return nil }
-	if stderr := mustTick(t, opts); !strings.Contains(stderr, "m-1") || !strings.Contains(stderr, "store is down") {
-		t.Fatalf("stderr = %q, want the mail and the read error", stderr)
+// failingWrites refuses to write one metadata key.
+type failingWrites struct {
+	beads.Store
+	key string
+}
+
+func (s failingWrites) SetMetadata(id, key, value string) error {
+	if key == s.key {
+		return errors.New("store is down")
 	}
-	if m := onlyOpenMail(t, store, "reader"); m.ID != "m-1" || m.Metadata["mail.returned_at"] != "" {
-		t.Fatalf("the original = %s %v, want it untouched", m.ID, m.Metadata)
+	return s.Store.SetMetadata(id, key, value)
+}
+
+func (s failingWrites) SetMetadataBatch(id string, kvs map[string]string) error {
+	if _, ok := kvs[s.key]; ok {
+		return errors.New("store is down")
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// A forward whose original is still open is met twice in one tick, as open mail
+// and as the original's forward. Its turn is asked for once, also when that
+// cannot be recorded.
+func TestDispatchTickAsksOnceForAForwardMetTwice(t *testing.T) {
+	opts, store := endedReaderCity(t, "sess-second")
+	forward, _, err := beadmail.New(store).SendDeduped("asker", "sess-second", "ruling", "", "forwarded:m-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetMetadataBatch(forward.ID, map[string]string{
+		"mail.notify": "true", "mail.reader_session": "sess-second", "mail.sent_at": opts.Now.Format(time.RFC3339),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts.MailStore = failingWrites{Store: store, key: "mail.attempts"}
+	var asked []string
+	opts.MailTurnFunc = func(_, _, messageID string) error {
+		asked = append(asked, messageID)
+		return nil
+	}
+	stderr := mustTick(t, opts)
+	if len(asked) != 1 || asked[0] != forward.ID || !strings.Contains(stderr, "store is down") {
+		t.Fatalf("asked %q, stderr %q; want one turn for %s and the write error", asked, stderr, forward.ID)
 	}
 }
 

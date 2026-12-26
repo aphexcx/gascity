@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
@@ -876,6 +878,61 @@ func TestMailSendByTicketGoesByTheAssigneeNotAnEarlierClaim(t *testing.T) {
 	mustRunMailTestCommand(t, "mail", "send", "--ticket", ticket.ID, "-s", "ruling", "-m", "for the holder")
 	if got := storedMail(t, cityPath)["ruling"].Metadata["mail.reader_session"]; got != holder.ID {
 		t.Fatalf("mail.reader_session = %q, want %s, not the former holder %s", got, holder.ID, former.ID)
+	}
+}
+
+// Work the holder finished earlier says nothing about the ticket it holds now.
+func TestMailSendByTicketReachesAHolderWithAnOlderClaim(t *testing.T) {
+	cityPath, store := setupMailAckTestCity(t, true, "worker")
+	done, ticket := createTestTicket(t, store, "earlier work"), createTestTicket(t, store, "work")
+	holder := createTestSessionBead(t, store, "worker", "worker", "active", "1", done.ID)
+	if err := store.Close(done.ID); err != nil {
+		t.Fatal(err)
+	}
+	giveTicket(t, store, ticket.ID, "worker", "")
+	asPerson(t)
+	mustRunMailTestCommand(t, "mail", "send", "--ticket", ticket.ID, "-s", "ruling", "-m", "for the holder")
+	if m := storedMail(t, cityPath)["ruling"]; m.Assignee != holder.ID || m.Metadata["mail.reader_ticket"] != ticket.ID {
+		t.Fatalf("mail is for %q about %q, want %s about %s", m.Assignee, m.Metadata["mail.reader_ticket"], holder.ID, ticket.ID)
+	}
+}
+
+// What a send prints of its recipient is what a later look at the mail shows.
+func TestMailSendByTicketNamesItsRecipientAlike(t *testing.T) {
+	_, store := setupMailAckTestCity(t, true, "worker")
+	ticket := createTestTicket(t, store, "work")
+	createTestSessionBead(t, store, "worker", "worker", "active", "1", ticket.ID)
+	giveTicket(t, store, ticket.ID, "worker", "")
+	asPerson(t)
+	send := []string{"mail", "send", "--ticket", ticket.ID, "--dedup", "once", "-s", "ruling", "-m", "for the holder"}
+	if out := mustRunMailTestCommand(t, send...); !strings.HasSuffix(strings.TrimSpace(out), " to worker") {
+		t.Fatalf("send printed %q, want its recipient's name", out)
+	}
+	var results [2]mailActionResult
+	for i, args := range [][]string{append(slices.Clone(send), "--json"), {"mail", "send", "--ticket", ticket.ID, "-s", "ruling", "-m", "again", "--json"}} {
+		if err := json.Unmarshal([]byte(mustRunMailTestCommand(t, args...)), &results[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !results[0].AlreadyDone || results[1].AlreadyDone {
+		t.Fatalf("suppressed = %t, %t; want the first alone", results[0].AlreadyDone, results[1].AlreadyDone)
+	}
+	if results[0].Message.To != "worker" || results[1].Message.To != "worker" {
+		t.Fatalf("recipient of the stored mail = %q, of a new one %q; want worker", results[0].Message.To, results[1].Message.To)
+	}
+}
+
+// The mail is stored, so the command says that, and that nothing follows it up.
+func TestMailSendSaysWhenItsConfirmationRecordIsLost(t *testing.T) {
+	store := beads.NewMemStore()
+	confirm := &mailSendConfirmState{enabled: true, mailStore: failingWrites{Store: store, key: "mail.sent_at"}, notify: true}
+	var stdout, stderr bytes.Buffer
+	code := doMailSendWithConfirm(beadmail.New(store), events.Discard, nil, "human", []string{"worker", "ruling", "body"}, nil, "", false, &stdout, &stderr, nil, confirm)
+	if code != 0 || !strings.HasPrefix(stdout.String(), "Sent message ") {
+		t.Fatalf("send = %d, %q; the mail is stored", code, stdout.String())
+	}
+	if got := stderr.String(); !strings.Contains(got, "is stored, so do not send it again") || !strings.Contains(got, "store is down") {
+		t.Fatalf("stderr = %q, want the lost record and its cause", got)
 	}
 }
 

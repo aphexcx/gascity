@@ -228,12 +228,17 @@ func dispatchMailTurnNotRequested(m beads.Bead) bool {
 	return !slices.ContainsFunc(parseMailAttempts(m.Metadata[mailAttemptsMetadataKey]), func(a mailAttempt) bool { return a.How == mailAttemptNotify })
 }
 
-// askDispatchMailTurns asks for each turn and records on its mail whether it was
-// requested. A request can wait for a busy session, so it runs last in the tick,
+// askDispatchMailTurns asks for each turn once and records on its mail whether it
+// was requested. A request can wait for a busy session, so it runs last in the tick,
 // when the health file is written; a mail read or asked for by then needs none.
 func askDispatchMailTurns(opts dispatchScanOptions, turns []dispatchMailTurn, stderr io.Writer) {
 	mailStore := dispatchMailStore(opts)
+	asked := make(map[string]bool, len(turns))
 	for _, turn := range turns {
+		if asked[turn.messageID] {
+			continue
+		}
+		asked[turn.messageID] = true
 		m, err := mailStore.Get(turn.messageID)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc dispatch tick: reading mail %s to ask for its turn: %v\n", turn.messageID, err) //nolint:errcheck // best-effort stderr

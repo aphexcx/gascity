@@ -670,6 +670,16 @@ func (s *mailSendConfirmState) sendToHolder(holder sessionpkg.Info, ticket strin
 	s.setReader(holder, ticket)
 }
 
+// showRecipient puts the recipient into m, a message just stored for a holder, as
+// a later read of the message shows it: the session's name, and its ID as route.
+func (s *mailSendConfirmState) showRecipient(m *mail.Message) {
+	if s == nil || s.overrideTo == "" {
+		return
+	}
+	m.To = s.overrideName
+	m.ToSessionID = s.overrideTo
+}
+
 // turnRecipient is whose turn a stored message asks for: with confirmation on
 // the session it is stored for, else the address it names.
 func (s *mailSendConfirmState) turnRecipient(m mail.Message) string {
@@ -773,10 +783,10 @@ func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, 
 
 // findLiveHolderForTicket finds a live session currently holding ticketID in
 // progress (excluding excludeSessionID so mail never routes back to its sender).
-// The ticket's own record says who holds it. A session's note of its last claim
-// outlives a release, so it never makes a holder: it only rules out one that has
-// gone on to another ticket. An error means the ticket or the sessions could not
-// be read, which is not the same as nobody holding it.
+// The ticket's own record says who holds it (ticketHoldersAmong). A session's note
+// of its last claim is not asked: it outlives a release and the end of the work,
+// and a claim made without gc leaves none. An error means the ticket or the
+// sessions could not be read, which is not the same as nobody holding it.
 func findLiveHolderForTicket(
 	cfg *config.City,
 	cityPath string,
@@ -803,22 +813,14 @@ func findLiveHolderForTicket(
 	if !strings.EqualFold(strings.TrimSpace(ticket.Status), "in_progress") {
 		return sessionpkg.Info{}, false, false, nil
 	}
-	front := sessionFrontDoor(sessStore)
 	if sessions == nil {
-		sessions, err = front.List("", "")
+		sessions, err = sessionFrontDoor(sessStore).List("", "")
 		if err != nil {
 			return sessionpkg.Info{}, false, false, fmt.Errorf("listing the sessions: %w", err)
 		}
 	}
 	for _, s := range ticketHoldersAmong(sessions, ticket) {
 		if excludeSessionID != "" && s.ID == excludeSessionID {
-			continue
-		}
-		last, err := front.CurrentClaimBeadID(s.ID)
-		if err != nil {
-			return sessionpkg.Info{}, false, false, fmt.Errorf("reading the last claim of %s: %w", s.ID, err)
-		}
-		if last != "" && last != ticketID {
 			continue
 		}
 		return s, true, false, nil
@@ -1044,7 +1046,9 @@ func prepareMailReplyConfirm(
 
 // onStored stamps dispatch-confirmation metadata onto the newly stored message
 // bead and prints any ended-session redirect notice on stdout (non-JSON mode).
-func (s *mailSendConfirmState) onStored(m mail.Message, stdout io.Writer, jsonOut bool) {
+// The message is stored either way; without the record nothing follows it up,
+// which stderr says.
+func (s *mailSendConfirmState) onStored(m mail.Message, stdout, stderr io.Writer, jsonOut bool) {
 	if s == nil || !s.enabled || s.mailStore == nil || m.ID == "" {
 		return
 	}
@@ -1074,7 +1078,9 @@ func (s *mailSendConfirmState) onStored(m mail.Message, stdout io.Writer, jsonOu
 	if s.senderTicket != "" {
 		meta[mailSenderTicketMetadataKey] = s.senderTicket
 	}
-	_ = s.mailStore.SetMetadataBatch(m.ID, meta)
+	if err := s.mailStore.SetMetadataBatch(m.ID, meta); err != nil {
+		fmt.Fprintf(stderr, "gc mail: mail %s is stored, so do not send it again, but its confirmation record is not: nothing will follow it up if it is not read: %v\n", m.ID, err) //nolint:errcheck // best-effort stderr
+	}
 	if !jsonOut && s.redirectNotice != "" {
 		fmt.Fprintln(stdout, s.redirectNotice) //nolint:errcheck // best-effort stdout
 	}
@@ -1167,6 +1173,7 @@ func sendRedirectedReplyMessage(mp mail.Provider, rec events.Recorder, original 
 		fmt.Fprintf(stderr, "gc mail reply: %v\n", err) //nolint:errcheck
 		return 1
 	}
+	confirm.showRecipient(&m)
 	rec.Record(events.Event{
 		Type:    events.MailReplied,
 		Actor:   m.From,
@@ -1177,7 +1184,7 @@ func sendRedirectedReplyMessage(mp mail.Provider, rec events.Recorder, original 
 	if !jsonOut {
 		fmt.Fprintf(stdout, "Replied to %s — sent message %s to %s\n", original.ID, m.ID, m.To) //nolint:errcheck
 	}
-	confirm.onStored(m, stdout, jsonOut)
+	confirm.onStored(m, stdout, stderr, jsonOut)
 	notice := m
 	notice.To = confirm.overrideTo
 	asked, failure := notifyStoredMail(notice, nudgeFn, list)

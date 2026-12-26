@@ -2196,18 +2196,23 @@ func doMailSendWithConfirm(mp mail.Provider, rec events.Recorder, validRecipient
 		fmt.Fprintf(stdout, "Suppressed duplicate of %s to %s (dedup key %q)\n", m.ID, to, dedupKey) //nolint:errcheck // best-effort stdout
 		return 0
 	}
+	shownTo := to
+	if confirm != nil && confirm.overrideTo != "" {
+		confirm.showRecipient(&m)
+		shownTo = m.To
+	}
 	rec.Record(events.Event{
 		Type:    events.MailSent,
 		Actor:   m.From,
 		Subject: m.ID,
-		Message: to,
+		Message: shownTo,
 		Payload: mailEventPayload(&m),
 	})
 	// escalate.sh's send timeout reads this line as proof the mail was written, so it precedes the nudge.
 	if !jsonOut {
-		fmt.Fprintf(stdout, "Sent message %s to %s\n", m.ID, to) //nolint:errcheck // best-effort stdout
+		fmt.Fprintf(stdout, "Sent message %s to %s\n", m.ID, shownTo) //nolint:errcheck // best-effort stdout
 	}
-	confirm.onStored(m, stdout, jsonOut)
+	confirm.onStored(m, stdout, stderr, jsonOut)
 
 	// Nudge recipient if requested and recipient is not human.
 	notice := m
@@ -2283,7 +2288,7 @@ func doMailSendAllWithConfirm(mp mail.Provider, rec events.Recorder, validRecipi
 		if confirmFor != nil {
 			confirm = confirmFor(to)
 		}
-		confirm.onStored(m, stdout, jsonOut)
+		confirm.onStored(m, stdout, stderr, jsonOut)
 
 		if nudgeFn != nil {
 			if err := nudgeFn(to, m.ID); err != nil {
@@ -2713,7 +2718,7 @@ func doMailReplyWithConfirm(mp mail.Provider, rec events.Recorder, id, sender, s
 	if !jsonOut {
 		fmt.Fprintf(stdout, "Replied to %s — sent message %s to %s\n", id, reply.ID, reply.To) //nolint:errcheck // best-effort stdout
 	}
-	confirm.onStored(reply, stdout, jsonOut)
+	confirm.onStored(reply, stdout, stderr, jsonOut)
 
 	notice := reply
 	notice.To = confirm.turnRecipient(reply)
