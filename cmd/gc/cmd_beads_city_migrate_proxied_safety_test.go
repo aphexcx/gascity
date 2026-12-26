@@ -243,6 +243,7 @@ func TestMigrateProxiedRetiresGCsOwnRuntimePublication(t *testing.T) {
 	residue := []string{
 		layout.StateFile, layout.LogFile, layout.ConfigFile, layout.LockFile, layout.PIDFile, managedDoltStatePath(city),
 		filepath.Join(layout.PackStateDir, "last-recover"), filepath.Join(layout.PackStateDir, "busy-since"),
+		filepath.Join(layout.PackStateDir, "unwritten-since"),
 	}
 	if err := os.MkdirAll(layout.PackStateDir, 0o755); err != nil {
 		t.Fatal(err)
