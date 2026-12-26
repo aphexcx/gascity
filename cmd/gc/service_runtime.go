@@ -1,8 +1,13 @@
 package main
 
 import (
+	"fmt"
+	"strings"
+	"time"
+
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/supervisor"
 	"github.com/gastownhall/gascity/internal/workspacesvc"
@@ -75,4 +80,34 @@ func (rt *serviceRuntime) Poke() {
 	case rt.cr.pokeCh <- struct{}{}:
 	default:
 	}
+}
+
+// RaiseAlarm mails the alarm to [session] park_alert_to. Without a recipient or
+// a mail provider the alarm stays in the supervisor's log and in the service's
+// status, where the manager has put it.
+func (rt *serviceRuntime) RaiseAlarm(alarm workspacesvc.Alarm) error {
+	cfg := rt.Config()
+	if cfg == nil || rt.cr.cs == nil {
+		return nil
+	}
+	to := strings.TrimSpace(cfg.Session.ParkAlertTo)
+	provider := rt.cr.cs.MailProvider("")
+	if to == "" || provider == nil {
+		return nil
+	}
+	since := alarm.Since.UTC().Format(time.RFC3339)
+	subject := fmt.Sprintf("Service %s has not been ready since %s", alarm.ServiceName, since)
+	body := fmt.Sprintf("Workspace service %s has not been ready since %s. The supervisor goes on trying to start it.\n\n"+
+		"Last reason: %s\n\n"+
+		"Its state now: gc service doctor %s\n"+
+		"This is the only mail about this outage.\n",
+		alarm.ServiceName, since, alarm.Reason, alarm.ServiceName)
+	if sender, ok := provider.(mail.DedupSender); ok {
+		// A send can fail after the message was stored. The next try finds it.
+		key := fmt.Sprintf("service-alarm:%s:%s", alarm.ServiceName, alarm.Since.UTC().Format(time.RFC3339Nano))
+		_, _, err := sender.SendDedupedIncludingArchived(workStartMailSender, to, subject, body, key)
+		return err
+	}
+	_, err := provider.Send(workStartMailSender, to, subject, body)
+	return err
 }

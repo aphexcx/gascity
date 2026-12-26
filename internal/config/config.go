@@ -1603,7 +1603,8 @@ type SessionConfig struct {
 	// bead after max_start_failures consecutive failed starts. No default: when
 	// empty, or when the send fails, the bead is parked all the same and the
 	// park stamps gc.park_mail_failed on it plus one loud supervisor-log line.
-	// The park never depends on the mail.
+	// The park never depends on the mail. The same identity receives one mail
+	// when a proxy_process service has not been ready for five minutes.
 	ParkAlertTo string `toml:"park_alert_to,omitempty"`
 	// NudgeReadyTimeout is how long to wait for the agent to be ready before
 	// sending nudge text. Duration string. Defaults to "10s".

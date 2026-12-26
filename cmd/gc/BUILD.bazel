@@ -1544,6 +1544,7 @@ go_test(
         "scale_from_zero_test.go",
         "scoped_store_test.go",
         "script_resolve_test.go",
+        "service_runtime_test.go",
         "session_action_json_test.go",
         "session_alias_assignment_guard_test.go",
         "session_async_start_drift_test.go",
