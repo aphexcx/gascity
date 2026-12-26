@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 )
@@ -25,6 +27,41 @@ const (
 // an unset Env inherits the caller's environment, including pre-start exports.
 func ShellCommand(ctx context.Context, command string) *exec.Cmd {
 	return exec.CommandContext(ctx, "sh", "-c", command)
+}
+
+// GitSSHCommandEnv is the variable that makes git use its command instead of
+// the core.sshCommand of whatever repository it works in.
+const GitSSHCommandEnv = "GIT_SSH_COMMAND"
+
+// WithoutEmptyGitSSHCommand returns env without a GIT_SSH_COMMAND that is empty.
+// An empty value in a session env withholds the variable, but git runs an empty
+// command as it stands, so whatever passes KEY= on has to leave this key out.
+// env itself is not changed.
+func WithoutEmptyGitSSHCommand(env map[string]string) map[string]string {
+	if value, ok := env[GitSSHCommandEnv]; !ok || value != "" {
+		return env
+	}
+	env = maps.Clone(env)
+	delete(env, GitSSHCommandEnv)
+	return env
+}
+
+// SetupCommandEnviron returns the environment of a lifecycle command that runs
+// host-side: this process's own with the session env on top. An empty value
+// reaches the command as KEY=, which setup scripts read under `set -u`. A
+// withheld GIT_SSH_COMMAND is the exception and is taken away, the inherited one
+// included; see [WithoutEmptyGitSSHCommand].
+func SetupCommandEnviron(env map[string]string) []string {
+	environ := os.Environ()
+	if value, ok := env[GitSSHCommandEnv]; ok && value == "" {
+		environ = slices.DeleteFunc(environ, func(entry string) bool {
+			return strings.HasPrefix(entry, GitSSHCommandEnv+"=")
+		})
+	}
+	for k, v := range WithoutEmptyGitSSHCommand(env) {
+		environ = append(environ, k+"="+v)
+	}
+	return environ
 }
 
 // RunSetupCommand executes one session lifecycle shell command (pre_start,
@@ -59,10 +96,7 @@ func RunSetupCommand(ctx context.Context, command string, env map[string]string,
 	if workDir := strings.TrimSpace(env["GC_DIR"]); workDir != "" {
 		c.Dir = workDir
 	}
-	c.Env = os.Environ()
-	for k, v := range env {
-		c.Env = append(c.Env, k+"="+v)
-	}
+	c.Env = SetupCommandEnviron(env)
 	stdout := newCommandOutputTail(setupCommandOutputLimit)
 	stderr := newCommandOutputTail(setupCommandOutputLimit)
 	c.Stdout = stdout

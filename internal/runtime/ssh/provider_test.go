@@ -796,6 +796,31 @@ func TestProvider_StartSetupCarriesWorkdirAndEnv(t *testing.T) {
 	}
 }
 
+// git runs an empty GIT_SSH_COMMAND as it stands, so a withheld one is left
+// out of the box's session and unset for its setup commands.
+func TestProvider_StartHandsNoEmptyGitSSHCommandToTheBox(t *testing.T) {
+	created := false
+	f := &fakeRunner{respond: func(argv []string) ([]byte, int, error) {
+		if isTmux("has-session")(argv) && !created {
+			return nil, 1, nil
+		}
+		created = created || isTmux("new-session")(argv)
+		return nil, 0, nil
+	}}
+	cfg := runtime.Config{Command: "agent", Env: map[string]string{"GC_CITY": "", "GIT_SSH_COMMAND": ""}, PreStart: []string{"prep"}}
+	if err := providerWith(f).Start(context.Background(), "s", cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	got := firstCall(f, isTmux("new-session"))
+	if want := []string{"tmux", "new-session", "-d", "-s", "s", "-e", "GC_CITY=", "agent"}; !slices.Equal(got, want) {
+		t.Errorf("new-session argv = %q, want %q", got, want)
+	}
+	pre := firstCall(f, func(argv []string) bool { return len(argv) == 3 && argv[0] == "sh" })
+	if len(pre) != 3 || strings.Contains(pre[2], "export GIT_SSH_COMMAND") || !strings.Contains(pre[2], "unset GIT_SSH_COMMAND\n") {
+		t.Errorf("pre_start = %q, want GIT_SSH_COMMAND unset", pre)
+	}
+}
+
 func TestProvider_StartRunsSessionLiveAtStartup(t *testing.T) {
 	created := false
 	var live [][]string

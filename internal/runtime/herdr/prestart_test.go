@@ -160,6 +160,32 @@ func TestRunPreStartPassesEnv(t *testing.T) {
 	}
 }
 
+// git runs an empty GIT_SSH_COMMAND as it stands, so a withheld one has to be
+// absent from pre_start and from the pane, not empty.
+func TestWithheldGitSSHCommandReachesNoCommandEmpty(t *testing.T) {
+	t.Setenv("GIT_SSH_COMMAND", "ssh -i /made-up/old-key")
+	report := filepath.Join(t.TempDir(), "report")
+	f := newFakeHerdr(t, report)
+	if err := newFakeStartProvider(t, f).start(context.Background(), "gastown__worker", runtime.Config{
+		WorkDir:  t.TempDir(),
+		Command:  "claude",
+		Env:      map[string]string{"GC_ALIAS": "worker", "GIT_SSH_COMMAND": ""},
+		PreStart: []string{`printf %s "${GIT_SSH_COMMAND-absent}" > ` + sq(report)},
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if got, err := os.ReadFile(report); err != nil || string(got) != "absent" {
+		t.Errorf("pre_start found GIT_SSH_COMMAND = %q (%v), want it absent", got, err)
+	}
+	lines := f.logLines(t)
+	if logIndex(lines, "--env GC_ALIAS=worker") < 0 {
+		t.Fatalf("no call carries the session env: %q", lines)
+	}
+	if i := logIndex(lines, "GIT_SSH_COMMAND"); i >= 0 {
+		t.Errorf("the pane is handed the withheld variable: %q", lines[i])
+	}
+}
+
 func TestRunPreStartPending(t *testing.T) {
 	for _, code := range []int{1, 74, 75, 76} {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {

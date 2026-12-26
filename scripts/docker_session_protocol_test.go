@@ -135,6 +135,39 @@ func TestDockerSessionProtocol(t *testing.T) {
 		}
 	})
 
+	// An empty value means that the variable must be unset, and git runs an
+	// empty GIT_SSH_COMMAND as it stands.
+	t.Run("withheld_git_ssh_command_stays_out", func(t *testing.T) {
+		fixture := newDockerProtocolFixture(t, fakeSource)
+		fixture.allowImage(t)
+		fixture.writeState(t, "prompt-output", ">\n")
+		var config map[string]any
+		if err := json.Unmarshal(dockerProtocolStartConfig(t, fixture.workDir, "> "), &config); err != nil {
+			t.Fatal(err)
+		}
+		config["env"] = map[string]string{
+			"GC_DOCKER_HOME_MOUNT": "false", "GC_DOCKER_IMAGE": "gc-protocol-test:latest", "GC_RIG": "", "GIT_SSH_COMMAND": "",
+		}
+		config["pre_start"] = []string{"true"}
+		config["session_setup"] = []string{"true"}
+		stdin, err := json.Marshal(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.ExecRaceTimeout)
+		defer cancel()
+		if out, err := run(ctx, fixture, adapter, []string{"start", fixture.containerName}, stdin); err != nil {
+			t.Fatalf("start: %v\n%s", err, out)
+		}
+		calls := formatDockerProtocolCalls(fixture.calls(t))
+		if !strings.Contains(calls, "GC_RIG=") {
+			t.Fatalf("no docker call carries the session env:\n%s", calls)
+		}
+		if strings.Contains(calls, "GIT_SSH_COMMAND") {
+			t.Errorf("a docker call carries the withheld variable:\n%s", calls)
+		}
+	})
+
 	t.Run("prompt_semantics_conform_to_native_tmux", func(t *testing.T) {
 		tests := []struct {
 			name   string

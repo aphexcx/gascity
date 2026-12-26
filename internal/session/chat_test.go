@@ -541,10 +541,29 @@ func TestResumeLeavesRepositorySSHWrapperInForce(t *testing.T) {
 			if cfg == nil {
 				t.Fatalf("Start call not recorded; events = %v", sp.events)
 			}
-			if got, ok := cfg.Env["GIT_SSH_COMMAND"]; ok {
-				t.Fatalf("GIT_SSH_COMMAND = %q, want absent so core.sshCommand stays in force", got)
+			if got, ok := cfg.Env["GIT_SSH_COMMAND"]; !ok || got != "" {
+				t.Fatalf("GIT_SSH_COMMAND = %q (set: %t), want it withheld so core.sshCommand stays in force", got, ok)
 			}
 		})
+	}
+}
+
+// The controller prepares a start and hands its environment to
+// StartRuntimeOnly, which works on it once more. A variable that the controller
+// withheld stays withheld, also where this second pass sees no repository.
+func TestResumeKeepsPreparedSSHWithholding(t *testing.T) {
+	isolateSSHCommand(t)
+	mgr, sp, info := seedSuspendedResumeTarget(t)
+	if err := mgr.StartRuntimeOnly(context.Background(), info.ID, BuildResumeCommand(info),
+		runtime.Config{WorkDir: info.WorkDir, Env: map[string]string{"GIT_SSH_COMMAND": ""}}); err != nil {
+		t.Fatalf("StartRuntimeOnly: %v", err)
+	}
+	cfg := sp.LastStartConfig(info.SessionName)
+	if cfg == nil {
+		t.Fatalf("Start call not recorded; events = %v", sp.events)
+	}
+	if got, ok := cfg.Env["GIT_SSH_COMMAND"]; !ok || got != "" {
+		t.Fatalf("GIT_SSH_COMMAND = %q (set: %t), want it still withheld", got, ok)
 	}
 }
 

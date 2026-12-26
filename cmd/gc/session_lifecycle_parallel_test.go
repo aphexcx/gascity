@@ -8174,8 +8174,8 @@ func TestPrepareStartCandidateLeavesRepositorySSHWrapperInForce(t *testing.T) {
 			if err != nil {
 				t.Fatalf("prepareStartCandidate: %v", err)
 			}
-			if got, ok := prepared.cfg.Env["GIT_SSH_COMMAND"]; ok {
-				t.Fatalf("GIT_SSH_COMMAND = %q, want absent so core.sshCommand stays in force", got)
+			if got, ok := prepared.cfg.Env["GIT_SSH_COMMAND"]; !ok || got != "" {
+				t.Fatalf("GIT_SSH_COMMAND = %q (set: %t), want it withheld so core.sshCommand stays in force", got, ok)
 			}
 		})
 	}

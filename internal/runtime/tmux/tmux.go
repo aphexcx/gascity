@@ -765,16 +765,19 @@ func validateUnsetEnvKeys(env map[string]string) error {
 // SURVIVE into later processes, rather than only applying to the command tmux
 // execs first.
 //
-// That is controller-scope credentials plus the BEADS_ namespace. A selected
-// workspace can pin any current or future BEADS_ key empty to prevent ambient
-// state from redirecting it, and a warm respawn must retain that choice. The
-// other keys a session env pins empty — CLAUDECODE, CLAUDE_CODE_ENTRYPOINT, the
-// CODEX_ pair — are nesting-detection flags, not authority: the `env -u` prefix
-// already gives them the behavior they need on the launched command.
+// That is controller-scope credentials, the BEADS_ namespace and
+// GIT_SSH_COMMAND. A selected workspace can pin any current or future BEADS_ key
+// empty to prevent ambient state from redirecting it, and a warm respawn must
+// retain that choice. GIT_SSH_COMMAND is withheld where a repository names its
+// own ssh command, which an old value of the server would displace in every
+// process of the session. The other keys a session env pins empty — CLAUDECODE,
+// CLAUDE_CODE_ENTRYPOINT, the CODEX_ pair — are nesting-detection flags, not
+// authority: the `env -u` prefix already gives them the behavior they need on
+// the launched command.
 func durableWithholdKeys(env map[string]string) []string {
 	var keys []string
 	for _, k := range sessionEnvUnsetKeys(env) {
-		if processenv.IsControllerOnlyEnv(k) || strings.HasPrefix(k, "BEADS_") {
+		if processenv.IsControllerOnlyEnv(k) || strings.HasPrefix(k, "BEADS_") || k == runtime.GitSSHCommandEnv {
 			keys = append(keys, k)
 		}
 	}

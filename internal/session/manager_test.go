@@ -1787,8 +1787,8 @@ func TestCreateInjectsUnifiedSessionRuntimeEnv(t *testing.T) {
 }
 
 // git lets GIT_SSH_COMMAND win over a repository's own core.sshCommand, so a
-// session working in a repository with a deploy-key wrapper must start without
-// the variable.
+// session working in a repository with a deploy-key wrapper must have it
+// withheld: an empty value, which the runtime takes away.
 func TestCreateLeavesRepositorySSHWrapperInForce(t *testing.T) {
 	isolateSSHCommand(t)
 	sp := runtime.NewFake()
@@ -1805,8 +1805,8 @@ func TestCreateLeavesRepositorySSHWrapperInForce(t *testing.T) {
 	if cfg == nil {
 		t.Fatalf("Start call not recorded: %#v", sp.Calls)
 	}
-	if got, ok := cfg.Env["GIT_SSH_COMMAND"]; ok {
-		t.Fatalf("GIT_SSH_COMMAND = %q, want absent so core.sshCommand stays in force", got)
+	if got, ok := cfg.Env["GIT_SSH_COMMAND"]; !ok || got != "" {
+		t.Fatalf("GIT_SSH_COMMAND = %q (set: %t), want it withheld so core.sshCommand stays in force", got, ok)
 	}
 }
 

@@ -145,7 +145,7 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	// the agent's pane.
 	wsLabel, tabLabel := placementFor(name, cfg.Env)
 	p.mu.Lock()
-	tabID, paneID, err := p.c.ensurePlacement(ctx, wsLabel, tabLabel, workDir, cfg.Env)
+	tabID, paneID, err := p.c.ensurePlacement(ctx, wsLabel, tabLabel, workDir, runtime.WithoutEmptyGitSSHCommand(cfg.Env))
 	p.mu.Unlock()
 	if err != nil {
 		return fmt.Errorf("herdr: place %q: %w", name, err)
@@ -515,10 +515,7 @@ func (p *Provider) runSetupCommand(ctx context.Context, cmd string, env map[stri
 			c.Dir = p.c.cityRoot
 		}
 	}
-	c.Env = os.Environ()
-	for k, v := range env {
-		c.Env = append(c.Env, k+"="+v)
-	}
+	c.Env = runtime.SetupCommandEnviron(env)
 	var city string
 	if p.c != nil {
 		city = p.c.cityRoot

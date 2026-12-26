@@ -3,6 +3,7 @@ package git
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -170,33 +171,113 @@ func TestApplySSHKeepaliveEnvLeavesRepositoryWrapperInForce(t *testing.T) {
 	}
 }
 
-func TestApplySSHKeepaliveEnvKeepsRepositorySSHOptions(t *testing.T) {
+// Only a repository that names nothing of its own gets the keepalive. Every
+// other command stays in its repository, and an empty value withholds the
+// variable from the session.
+func TestApplySSHKeepaliveEnvLeavesRepositoryCommandsToGit(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skipf("git unavailable: %v", err)
 	}
 	for name, tc := range map[string]struct{ repoCommand, want string }{
-		"no command":           {"", SSHKeepaliveCommand()},
-		"bare ssh":             {"ssh", SSHKeepaliveCommand()},
-		"key and port":         {"ssh -i /k -p 2222", "ssh -i /k -p 2222 " + SSHKeepaliveOptions()},
-		"keepalive of its own": {"ssh -i /k -o ServerAliveInterval=5", "ssh -i /k -o ServerAliveInterval=5"},
+		"no command":                        {"", SSHKeepaliveCommand()},
+		"bare ssh":                          {"ssh", SSHKeepaliveCommand()},
+		"key and port":                      {"ssh -i /k -p 2222", ""},
+		"plain ssh with a keepalive":        {SSHKeepaliveCommand(), ""},
+		"key and a keepalive of its own":    {"ssh -i /k -o ServerAliveInterval=5", ""},
+		"wrapper":                           {"/opt/wrapper", ""},
+		"wrapper with its own keepalive":    {"/opt/wrapper -o ServerAliveInterval=5", ""},
+		"variable in front of plain ssh":    {"KEY=/k ssh", ""},
+		"another program that begins alike": {"sshpass -e ssh", ""},
 	} {
-		for ambientName, ambient := range map[string]string{
-			"no ambient value":         "",
-			"gc's own default ambient": SSHKeepaliveCommand(),
-		} {
-			t.Run(name+"/"+ambientName, func(t *testing.T) {
-				isolateSSHCommand(t)
+		t.Run(name, func(t *testing.T) {
+			isolateSSHCommand(t)
+			repo := repoWithSSHCommand(t, tc.repoCommand)
+			for _, ambient := range []string{"", SSHKeepaliveCommand()} {
 				t.Setenv("GIT_SSH_COMMAND", ambient)
-				repo := initTestRepo(t)
-				if tc.repoCommand != "" {
-					runGit(t, repo, "config", "core.sshCommand", tc.repoCommand)
+				if got, ok := ApplySSHKeepaliveEnv(nil, repo)["GIT_SSH_COMMAND"]; !ok || got != tc.want {
+					t.Errorf("GIT_SSH_COMMAND = %q (set: %t) where gc runs with %q, want %q", got, ok, ambient, tc.want)
 				}
-				if got := ApplySSHKeepaliveEnv(nil, repo)["GIT_SSH_COMMAND"]; got != tc.want {
-					t.Fatalf("GIT_SSH_COMMAND = %q, want %q", got, tc.want)
-				}
-			})
+			}
+		})
+	}
+}
+
+// The variable holds for the whole session, so a second repository that the
+// session visits, and a session that gc starts from inside it, must find
+// nothing of the first repository's key, port or wrapper.
+func TestApplySSHKeepaliveEnvKeepsRepositoriesApart(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git unavailable: %v", err)
+	}
+	isolateSSHCommand(t)
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	writeCallRecorder(t, filepath.Join(bin, "ssh"), calls, "plain ssh")
+	wrapper := filepath.Join(bin, "deploy-key-wrapper")
+	writeCallRecorder(t, wrapper, calls, "wrapper")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	repoA := repoWithSSHCommand(t, "ssh -i "+filepath.Join(bin, "made-up-key")+" -p 2222")
+	repoB := repoWithSSHCommand(t, wrapper)
+
+	sessionA := ApplySSHKeepaliveEnv(nil, repoA)
+	fromCleanShell := ApplySSHKeepaliveEnv(nil, repoB)
+
+	if got := sessionA["GIT_SSH_COMMAND"]; got != "" {
+		t.Errorf("a session of the first repository carries its command: GIT_SSH_COMMAND = %q, want it withheld", got)
+	}
+	// The recorders end with an error, so the connection always fails.
+	if out, err := runGitWithEnv(t, repoB, localSessionEnviron(sessionA), "ls-remote", "ssh://git@host.invalid/repo.git"); err == nil {
+		t.Fatalf("ls-remote succeeded, want the recorder's failure: %s", out)
+	}
+	if got, err := os.ReadFile(calls); err != nil || strings.Contains(string(got), "plain ssh") || !strings.Contains(string(got), "wrapper") {
+		t.Errorf("git in the second repository called %q (%v), want only that repository's wrapper", got, err)
+	}
+
+	for key, value := range sessionA {
+		t.Setenv(key, value)
+		if value == "" {
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
+	if got := ApplySSHKeepaliveEnv(nil, repoB); !maps.Equal(got, fromCleanShell) {
+		t.Errorf("a session started from inside the first one gets %v, want %v as from a clean shell", got, fromCleanShell)
+	}
+}
+
+// The controller applies this once when it prepares a start and the session
+// manager once more when it runs it. The second pass can see less than the
+// first, so it must not turn the withholding into gc's default.
+func TestApplySSHKeepaliveEnvSecondPassKeepsTheWithholding(t *testing.T) {
+	isolateSSHCommand(t)
+	first := ApplySSHKeepaliveEnv(nil, repoWithSSHCommand(t, "/opt/wrapper"))
+	second := ApplySSHKeepaliveEnv(first, t.TempDir())
+	if got, ok := second["GIT_SSH_COMMAND"]; !ok || got != "" {
+		t.Fatalf("GIT_SSH_COMMAND = %q (set: %t) after the second pass, want it still withheld", got, ok)
+	}
+}
+
+// git takes an empty folder name for the folder gc itself runs in, whose
+// repository has nothing to do with the session.
+func TestApplySSHKeepaliveEnvWithoutWorkFolder(t *testing.T) {
+	isolateSSHCommand(t)
+	rig := repoWithSSHCommand(t, "/opt/rig-wrapper")
+	t.Run("rig known", func(t *testing.T) {
+		t.Chdir(repoWithSSHCommand(t, ""))
+		if got, ok := ApplySSHKeepaliveEnv(map[string]string{"GC_RIG_ROOT": rig}, "")["GIT_SSH_COMMAND"]; !ok || got != "" {
+			t.Fatalf("GIT_SSH_COMMAND = %q (set: %t), want it withheld for the rig's wrapper", got, ok)
+		}
+	})
+	t.Run("nothing known", func(t *testing.T) {
+		t.Chdir(rig)
+		if got := ApplySSHKeepaliveEnv(nil, "")["GIT_SSH_COMMAND"]; got != SSHKeepaliveCommand() {
+			t.Fatalf("GIT_SSH_COMMAND = %q, want %q", got, SSHKeepaliveCommand())
+		}
+		if got, err := RepoSSHCommand(""); err == nil {
+			t.Fatalf("RepoSSHCommand of no folder = %q, want an error", got)
+		}
+	})
 }
 
 // A command the caller or the operator set still wins over the repository's.
@@ -288,8 +369,13 @@ func TestApplySSHKeepaliveConfigLeavesCustomWrapper(t *testing.T) {
 	}
 	dir := initTestRepo(t)
 	runGit(t, dir, "config", "core.sshCommand", "/usr/local/bin/ssh-wrapper")
-	if err := ApplySSHKeepaliveConfig(dir); err == nil {
-		t.Fatal("expected error for custom wrapper")
+	err := ApplySSHKeepaliveConfig(dir)
+	if !errors.Is(err, ErrCustomSSHCommand) {
+		t.Fatalf("ApplySSHKeepaliveConfig = %v, want ErrCustomSSHCommand", err)
+	}
+	// gc doctor prints this error, and a wrapper's arguments can hold a secret.
+	if strings.Contains(err.Error(), "ssh-wrapper") {
+		t.Fatalf("error shows the repository's command: %v", err)
 	}
 	got := strings.TrimSpace(runGit(t, dir, "config", "--get", "core.sshCommand"))
 	if got != "/usr/local/bin/ssh-wrapper" {
@@ -307,8 +393,8 @@ func isolateSSHCommand(t *testing.T) {
 }
 
 // localSessionEnviron overlays a session's variables on our own environment,
-// as a local runtime does. t.Setenv can blank GIT_SSH_COMMAND but not remove
-// it, and git would run the blank command, so a blank one is dropped here.
+// as a local runtime does: an empty value takes the variable away. t.Setenv can
+// blank GIT_SSH_COMMAND but not remove it, so a blank one is dropped here too.
 func localSessionEnviron(session map[string]string) []string {
 	var env []string
 	for _, entry := range sanitizeGitEnv(os.Environ()) {
@@ -319,9 +405,23 @@ func localSessionEnviron(session map[string]string) []string {
 		env = append(env, entry)
 	}
 	for key, value := range session {
-		env = append(env, key+"="+value)
+		if value != "" {
+			env = append(env, key+"="+value)
+		}
 	}
 	return env
+}
+
+// repoWithSSHCommand makes a repository whose core.sshCommand is command, or
+// one without the setting when command is empty.
+func repoWithSSHCommand(t *testing.T, command string) string {
+	t.Helper()
+	repo := t.TempDir()
+	runGit(t, repo, "init")
+	if command != "" {
+		runGit(t, repo, "config", "core.sshCommand", command)
+	}
+	return repo
 }
 
 // writeCallRecorder writes an ssh stand-in that notes its name and fails.
