@@ -51,9 +51,9 @@ const (
 	mailAckedEventType    = "mail.acked"
 	mailReturnedEventType = "mail.returned"
 
-	// Exit code returned by `gc mail send --notify` and `gc mail reply --notify`
-	// when [dispatch] confirm = "on" and the message was stored but no turn
-	// could be asked for.
+	// Exit code of `gc mail send --notify` and `gc mail reply --notify` when the
+	// message was stored but no turn could be asked for. It is not 1: a caller
+	// that sends again after a failed send would store the message twice.
 	mailNotifyFailedExitCode = 4
 
 	// Environment variable passed by `gc hook run` to a wrapped
@@ -643,13 +643,6 @@ func (s *mailSendConfirmState) applyRecipientOverride(args []string, validRecipi
 	}
 }
 
-func finalizeMailConfirmJSONExit(writeCode, notifyExit int) int {
-	if writeCode != 0 {
-		return writeCode
-	}
-	return notifyExit
-}
-
 func mailSessionEnded(info sessionpkg.Info) bool {
 	if info.Closed {
 		return true
@@ -1023,35 +1016,24 @@ func (s *mailSendConfirmState) onStored(m mail.Message, stdout io.Writer, jsonOu
 	}
 }
 
-// onNotifyResult records a successful notify attempt on the message bead and
-// returns mailNotifyFailedExitCode (4) when --notify was requested and no turn
-// could be asked for.
-func (s *mailSendConfirmState) onNotifyResult(m mail.Message, notified bool) int {
-	if s == nil || !s.enabled {
-		return 0
+// onNotifyResult records a successful notify attempt on the message bead.
+func (s *mailSendConfirmState) onNotifyResult(m mail.Message, notified bool) {
+	if s == nil || !s.enabled || !s.notify || !notified || s.mailStore == nil || m.ID == "" {
+		return
 	}
-	if !s.notify {
-		return 0
+	b, err := s.mailStore.Get(m.ID)
+	if err != nil {
+		return
 	}
-	if notified && s.mailStore != nil && m.ID != "" {
-		if b, err := s.mailStore.Get(m.ID); err == nil {
-			attempts := parseMailAttempts(b.Metadata[mailAttemptsMetadataKey])
-			attempts = append(attempts, mailAttempt{
-				Session:     s.readerSessionID,
-				Incarnation: s.readerIncarnation,
-				At:          time.Now().UTC().Format(time.RFC3339),
-				How:         "notify",
-			})
-			if encoded := encodeMailAttempts(attempts); encoded != "" {
-				_ = s.mailStore.SetMetadata(m.ID, mailAttemptsMetadataKey, encoded)
-			}
-		}
-		return 0
+	attempts := append(parseMailAttempts(b.Metadata[mailAttemptsMetadataKey]), mailAttempt{
+		Session:     s.readerSessionID,
+		Incarnation: s.readerIncarnation,
+		At:          time.Now().UTC().Format(time.RFC3339),
+		How:         "notify",
+	})
+	if encoded := encodeMailAttempts(attempts); encoded != "" {
+		_ = s.mailStore.SetMetadata(m.ID, mailAttemptsMetadataKey, encoded)
 	}
-	if !notified {
-		return mailNotifyFailedExitCode
-	}
-	return 0
 }
 
 // cmdMailSendByTicket implements `gc mail send --ticket <id> ...`, routing the
@@ -1128,25 +1110,17 @@ func sendRedirectedReplyMessage(mp mail.Provider, rec events.Recorder, original 
 	confirm.onStored(m, stdout, jsonOut)
 	notice := m
 	notice.To = confirm.overrideTo
-	notified := notifyStoredMail(notice, nudgeFn, list, "gc mail reply", stderr)
-	notifyExit := confirm.onNotifyResult(m, notified)
-	if jsonOut {
-		summary := summarizeMailMessage(m)
-		code := writeCLIJSONLineOrExit(stdout, stderr, "gc mail reply", mailActionResult{
-			SchemaVersion: "1",
-			OK:            true,
-			Command:       "mail.reply",
-			Action:        "reply",
-			ID:            m.ID,
-			Message:       &summary,
-			Messages:      []mailMessageSummary{summary},
-			Count:         intRef(1),
-			Notified:      notified,
-		})
-		if code != 0 {
-			return code
-		}
-		return notifyExit
-	}
-	return notifyExit
+	asked, failure := notifyStoredMail(notice, nudgeFn, list)
+	confirm.onNotifyResult(m, asked)
+	summary := summarizeMailMessage(m)
+	return finishStoredMail("gc mail reply", mailActionResult{
+		SchemaVersion: "1",
+		OK:            true,
+		Command:       "mail.reply",
+		Action:        "reply",
+		ID:            m.ID,
+		Message:       &summary,
+		Messages:      []mailMessageSummary{summary},
+		Count:         intRef(1),
+	}, asked, failure, jsonOut, stdout, stderr)
 }

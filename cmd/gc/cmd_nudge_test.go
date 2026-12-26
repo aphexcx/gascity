@@ -7499,10 +7499,62 @@ func TestNudgePollHelpersSkipDoltOpenOnEmptyQueue(t *testing.T) {
 	}
 }
 
+// TestNudgePollHelpersSkipDoltOpenWithoutBeadWork pins that waiting nudges and
+// settled dead letters alone open no store: the open runs with the queue
+// locked, so every seat with a nudge it cannot deliver yet would otherwise make
+// each other seat wait for its dial.
+func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
+	now := time.Now()
+	waiting := newQueuedNudgeWithOptions("worker", "wait", "session", now, queuedNudgeOptions{ID: "n-wait"})
+	expired := waiting
+	expired.ID, expired.ExpiresAt = "n-expired", now.Add(-time.Minute)
+	held := expired
+	held.SessionID = "gc-held"
+	settled := queuedNudge{ID: "n-settled", BeadID: "gc-1", DeadAt: now, ShadowSettled: true}
+	unsettled := settled
+	unsettled.ShadowSettled = false
+	for _, tt := range []struct {
+		name  string
+		state nudgeQueueState
+		opens int
+	}{
+		{"waiting", nudgeQueueState{Pending: []queuedNudge{waiting}}, 0},
+		{"settled dead letter", nudgeQueueState{Dead: []queuedNudge{settled}}, 0},
+		{"dead letter with no shadow", nudgeQueueState{Dead: []queuedNudge{{ID: "n-bare", DeadAt: now}}}, 0},
+		{"repaired tombstone", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairedAt: now}}}, 0},
+		{"expired", nudgeQueueState{Pending: []queuedNudge{expired}}, 1},
+		{"expired in flight", nudgeQueueState{InFlight: []queuedNudge{expired}}, 1},
+		{"unsettled dead letter", nudgeQueueState{Dead: []queuedNudge{unsettled}}, 1},
+		{"tombstone to repair", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairPending: true}}}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opens, closes := installCountingNudgeStoreSeam(t)
+			dir := t.TempDir()
+			if err := nudgequeue.WithState(dir, func(state *nudgeQueueState) error { *state = tt.state; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := claimDueQueuedNudgesMatching(dir, now, func(queuedNudge) bool { return false }); err != nil {
+				t.Fatal(err)
+			}
+			if *opens != tt.opens || *closes != tt.opens {
+				t.Fatalf("opens=%d closes=%d, want %d of each", *opens, *closes, tt.opens)
+			}
+		})
+	}
+	t.Run("expired behind a session hold", func(t *testing.T) {
+		state := nudgeQueueState{Pending: []queuedNudge{held}}
+		state.SessionHolds = map[string]*nudgequeue.SessionHold{"gc-held": {}}
+		if nudgeQueueNeedsStore(&state, now) {
+			t.Fatal("a held nudge does not expire, so it needs no store")
+		}
+	})
+}
+
 // TestNudgePollHelpersOpenOnceWhenQueueHasWork pins the no-regression edge: when
-// the queue is non-empty the maintenance passes (recover/prune/terminalize) must
-// still run against Dolt, so each helper opens the front-door store exactly once
-// per call and releases it (open == close, no leak, no double-open).
+// the queue holds an item whose shadow bead must be closed, the maintenance
+// passes (recover/prune/terminalize) must still run against Dolt, so each helper
+// opens the front-door store exactly once per call and releases it (open ==
+// close, no leak, no double-open).
 func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 	now := time.Now()
 
@@ -7514,11 +7566,16 @@ func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 		if err := enqueueQueuedNudge(dir, item); err != nil {
 			t.Fatalf("%s: enqueueQueuedNudge: %v", name, err)
 		}
+		expired := newQueuedNudgeWithOptions("worker", "too late", "session", now, queuedNudgeOptions{ID: "n-expired"})
+		expired.ExpiresAt = now.Add(-time.Minute)
+		if err := enqueueQueuedNudge(dir, expired); err != nil {
+			t.Fatalf("%s: enqueueQueuedNudge: %v", name, err)
+		}
 		// enqueue opened+closed its own store; measure deltas around the helper.
 		opensBefore, closesBefore := *opens, *closes
 		run(dir)
 		if got := *opens - opensBefore; got != 1 {
-			t.Fatalf("%s: opens delta=%d, want 1 (non-empty queue must open the front door exactly once)", name, got)
+			t.Fatalf("%s: opens delta=%d, want 1 (an expired nudge must open the front door exactly once)", name, got)
 		}
 		if got := *closes - closesBefore; got != 1 {
 			t.Fatalf("%s: closes delta=%d, want 1 (the opened store must be released)", name, got)

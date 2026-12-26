@@ -2889,6 +2889,17 @@ With --context/--city-url, the message ID and its thread belong to the
 selected city. Both remote delivery modes use the sender
 "&lt;local city&gt;/&lt;identity&gt;" and require replying without --notify.
 
+Exit codes for mail in this city: 0 when the mail is stored and every turn
+--notify asked for was requested, 4 when the mail is stored but a requested turn
+was not, and 1 when the command failed and the mail was not stored (a broadcast
+that fails part way has stored the mails before it, and 1 can also mean that the
+--json result of a stored mail could not be written). Do not send again on 4:
+the recipient has the mail and would get it twice. The last line on standard
+error names the mail and the command that asks for the turn alone; with --json,
+"notify" is "failed" and "notify_failures" lists each such mail. While the nudge
+queue is busy the command keeps trying: up to 40 seconds for one mail, and in a
+broadcast 8 seconds for each recipient and 32 more in all.
+
 ```
 gc mail reply <id> [-s subject] [-m body] [flags]
 ```
@@ -2927,14 +2938,17 @@ gc reads standard input only for -m -, so a body of several lines goes in a
 here-document after -m -. A send given no body while text waits on standard
 input is refused, not sent without it; a subject-only send is otherwise fine.
 Use --all to broadcast to all live sessions (excluding sender and "human").
+A recipient is a session, or a [[named_session]], whose mailbox is kept while no
+session runs. Mail to a configured agent that is neither is refused, with its
+state or the names it can be mailed as.
 
 Use --dedup &lt;key&gt; for repeating notifications (patrol and cooldown orders
 that re-detect the same condition every run): the send is suppressed while
 a previous message with the same key is still live (un-archived) in the same
 mailbox, and an alias and the session behind it count as one mailbox.
-Suppression exits 0. Once the recipient archives the message the stream may
-alert again; senders that want a longer re-alert cadence keep their own
-last-sent state. Dedup needs a provider that can query its own message
+Suppression exits 0 and asks for no turn. Once the recipient archives the
+message the stream may alert again; senders that want a longer re-alert cadence
+keep their own last-sent state. Dedup needs a provider that can query its own message
 history. The built-in provider can; one that cannot sends normally and says
 so on stderr, because a duplicate notification beats a dropped one.
 
@@ -2947,7 +2961,19 @@ if it has a session whose alias equals that string (a rig named after the
 sending city) the message binds to that session — do not name a rig after a
 city that mails you. Use --notify to ask the receiving city for a recipient
 turn after delivery. An older peer still receives the mail. With --notify,
---json reports whether the peer accepted the turn request. --all is local only.
+--json reports whether the peer accepted the turn request; the exit code does
+not. --all is local only.
+
+Exit codes for mail in this city: 0 when the mail is stored and every turn
+--notify asked for was requested, 4 when the mail is stored but a requested turn
+was not, and 1 when the command failed and the mail was not stored (a broadcast
+that fails part way has stored the mails before it, and 1 can also mean that the
+--json result of a stored mail could not be written). Do not send again on 4:
+the recipient has the mail and would get it twice. The last line on standard
+error names the mail and the command that asks for the turn alone; with --json,
+"notify" is "failed" and "notify_failures" lists each such mail. While the nudge
+queue is busy the command keeps trying: up to 40 seconds for one mail, and in a
+broadcast 8 seconds for each recipient and 32 more in all.
 
 ```
 gc mail send [<to>] [<body>] [flags]
