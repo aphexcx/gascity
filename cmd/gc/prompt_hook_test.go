@@ -22,6 +22,8 @@ import (
 // promptHookFakeBD answers the reads of a city with one session, gcs-1 (alias
 // worker), and one unread message to worker, and logs every call.
 const promptHookFakeBD = `#!/bin/sh
+# As a real bd does, take the global --readonly in front of a read.
+case "$1 $2" in '--readonly show' | '--readonly query') shift ;; esac
 printf '%s\n' "$*" >> "$PROMPT_HOOK_BD_LOG"
 session='[{"id":"gcs-1","title":"worker","status":"open","issue_type":"session","labels":["gc:session"],"created_at":"2026-01-02T03:04:05Z","metadata":{"alias":"worker","session_name":"worker-gcs-1","agent_name":"worker","template":"worker","state":"active","provider":"claude","continuation_epoch":"3","session_key":"key-1"}}]'
 mail='[{"id":"gcm-1","title":"the subject","description":"the body","status":"open","issue_type":"message","assignee":"worker","labels":[],"created_at":"2026-01-02T03:04:05Z","ephemeral":true}]'
