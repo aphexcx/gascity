@@ -196,8 +196,8 @@ func TestMessageRecordsInvocationTokensAndCost(t *testing.T) {
 	reader := setupInvocationMetricsReader(t)
 	handle, _, transcriptPath := newInvocationTelemetryHandle(t)
 
-	// Two completed invocations in the tail; with no persisted cursor only
-	// the newest (u2) must be recorded — never the whole historical tail.
+	// Two completed invocations in the tail and no persisted cursor: both must
+	// be recorded, since the cursor this operation writes says that they are.
 	writeWorkerTestJSONL(t, transcriptPath, []map[string]any{
 		usageEntry("u1", "claude-opus-4-7", 999, 999, 999, 999),
 		usageEntry("u2", "claude-opus-4-7", 100, 50, 2000, 800),
@@ -209,10 +209,10 @@ func TestMessageRecordsInvocationTokensAndCost(t *testing.T) {
 
 	out := collectInvocationMetrics(t, reader)
 	wantTokens := map[string]int64{
-		"gc.agent.tokens.input":          100,
-		"gc.agent.tokens.output":         50,
-		"gc.agent.tokens.cache_read":     2000,
-		"gc.agent.tokens.cache_creation": 800,
+		"gc.agent.tokens.input":          999 + 100,
+		"gc.agent.tokens.output":         999 + 50,
+		"gc.agent.tokens.cache_read":     999 + 2000,
+		"gc.agent.tokens.cache_creation": 999 + 800,
 	}
 	for name, want := range wantTokens {
 		got, attrSets := invocationInt64Total(out, name)
@@ -238,14 +238,16 @@ func TestMessageRecordsInvocationTokensAndCost(t *testing.T) {
 		}
 	}
 
-	wantCost, ok := pricing.BuildRegistry(nil, nil).Estimate("claude", "claude-opus-4-7", pricing.Usage{
-		PromptTokens:        100,
-		CompletionTokens:    50,
-		CacheReadTokens:     2000,
-		CacheCreationTokens: 800,
-	})
-	if !ok {
-		t.Fatal("default pricing registry has no claude-opus-4-7 entry; fix the test fixture")
+	var wantCost float64
+	for _, u := range []pricing.Usage{
+		{PromptTokens: 999, CompletionTokens: 999, CacheReadTokens: 999, CacheCreationTokens: 999},
+		{PromptTokens: 100, CompletionTokens: 50, CacheReadTokens: 2000, CacheCreationTokens: 800},
+	} {
+		cost, ok := pricing.BuildRegistry(nil, nil).Estimate("claude", "claude-opus-4-7", u)
+		if !ok {
+			t.Fatal("default pricing registry has no claude-opus-4-7 entry; fix the test fixture")
+		}
+		wantCost += cost
 	}
 	gotCost, costDPs := invocationCostTotal(out)
 	if costDPs != 1 {
@@ -269,7 +271,7 @@ func TestMessageAdvancesCursorAndSumsNewEntries(t *testing.T) {
 	}
 
 	// Two more invocations complete; the next prompt op must record exactly
-	// the new entries (u3+u4), not re-count u2.
+	// the new entries (u3+u4), not re-count u1 and u2.
 	writeWorkerTestJSONL(t, transcriptPath, []map[string]any{
 		usageEntry("u1", "claude-opus-4-7", 999, 999, 999, 999),
 		usageEntry("u2", "claude-opus-4-7", 100, 50, 2000, 800),
@@ -282,10 +284,10 @@ func TestMessageAdvancesCursorAndSumsNewEntries(t *testing.T) {
 
 	out := collectInvocationMetrics(t, reader)
 	wantTokens := map[string]int64{
-		"gc.agent.tokens.input":          100 + 10 + 1,
-		"gc.agent.tokens.output":         50 + 5 + 2,
-		"gc.agent.tokens.cache_read":     2000 + 200 + 3,
-		"gc.agent.tokens.cache_creation": 800 + 80 + 4,
+		"gc.agent.tokens.input":          999 + 100 + 10 + 1,
+		"gc.agent.tokens.output":         999 + 50 + 5 + 2,
+		"gc.agent.tokens.cache_read":     999 + 2000 + 200 + 3,
+		"gc.agent.tokens.cache_creation": 999 + 800 + 80 + 4,
 	}
 	for name, want := range wantTokens {
 		if got, _ := invocationInt64Total(out, name); got != want {
@@ -592,8 +594,8 @@ func TestMessageRecordsCodexInvocationTokens(t *testing.T) {
 	reader := setupInvocationMetricsReader(t)
 	handle, _, searchBase, workDir := newFamilyTelemetryHandle(t, ProfileCodexTmuxCLI, "codex", "codex", nil)
 
-	// Two completed API calls in the rollout; with no persisted cursor only
-	// the newest must be recorded.
+	// Two completed API calls in the rollout and no persisted cursor: both must
+	// be recorded, since the cursor this operation writes says that they are.
 	writeWorkerTestJSONL(t, codexWorkerRolloutPath(t, searchBase, time.Now()), []map[string]any{
 		codexWorkerSessionMeta(workDir),
 		codexWorkerTurnContext(),
@@ -607,9 +609,9 @@ func TestMessageRecordsCodexInvocationTokens(t *testing.T) {
 
 	out := collectInvocationMetrics(t, reader)
 	wantTokens := map[string]int64{
-		"gc.agent.tokens.input":      17888 - 15232,
-		"gc.agent.tokens.output":     309,
-		"gc.agent.tokens.cache_read": 15232,
+		"gc.agent.tokens.input":      (15562 - 10624) + (17888 - 15232),
+		"gc.agent.tokens.output":     355 + 309,
+		"gc.agent.tokens.cache_read": 10624 + 15232,
 	}
 	for name, want := range wantTokens {
 		got, attrSets := invocationInt64Total(out, name)
@@ -676,9 +678,9 @@ func TestMessageRecordsCodexTokensForResumedSession(t *testing.T) {
 
 	out := collectInvocationMetrics(t, reader)
 	wantTokens := map[string]int64{
-		"gc.agent.tokens.input":      17888 - 15232,
-		"gc.agent.tokens.output":     309,
-		"gc.agent.tokens.cache_read": 15232,
+		"gc.agent.tokens.input":      (15562 - 10624) + (17888 - 15232),
+		"gc.agent.tokens.output":     355 + 309,
+		"gc.agent.tokens.cache_read": 10624 + 15232,
 	}
 	for name, want := range wantTokens {
 		if got, _ := invocationInt64Total(out, name); got != want {
@@ -869,9 +871,9 @@ func TestMessageAdvancesCodexCursor(t *testing.T) {
 
 	out := collectInvocationMetrics(t, reader)
 	wantTokens := map[string]int64{
-		"gc.agent.tokens.input":      (17888 - 15232) + (21683 - 17792),
-		"gc.agent.tokens.output":     309 + 269,
-		"gc.agent.tokens.cache_read": 15232 + 17792,
+		"gc.agent.tokens.input":      (15562 - 10624) + (17888 - 15232) + (21683 - 17792),
+		"gc.agent.tokens.output":     355 + 309 + 269,
+		"gc.agent.tokens.cache_read": 10624 + 15232 + 17792,
 	}
 	for name, want := range wantTokens {
 		if got, _ := invocationInt64Total(out, name); got != want {

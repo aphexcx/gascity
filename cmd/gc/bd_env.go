@@ -1808,6 +1808,45 @@ func bdTransportRecoverableError(cityPath, scopeRoot string, env map[string]stri
 	})
 }
 
+// managedBDRecoveryDue reports whether a bd command that lost the managed Dolt
+// server may start a recover now.
+//
+// bd's own circuit breaker ends the recovers of an outage: after a few failures
+// it answers "circuit breaker is open", which is no recoverable transport
+// error. bd gives a strict --readonly open no breaker, so such a read reports
+// the server unreachable every time. Its recovers take the cooldown the health
+// check uses, which all gc processes of the city share. gc writes the flag
+// first (BdStore's readOnlyArgs and Ping).
+func managedBDRecoveryDue(cityPath string, args []string) bool {
+	if len(args) == 0 || args[0] != "--readonly" {
+		return true
+	}
+	return reserveProviderRecover(cityPath)
+}
+
+// waitForManagedDoltRecoverInFlight returns once the city's managed Dolt server
+// answers or no other client holds its lifecycle, so at once when no recover is
+// in flight. It gives up after the recover cooldown, when a command may recover
+// the server itself again. env is the environment the command ran in. The caller
+// retries its command however the wait ended, so there is no error to report.
+func waitForManagedDoltRecoverInFlight(ctx context.Context, cityPath string, env map[string]string) {
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(cityPath)
+	if err != nil {
+		return
+	}
+	lock, err := openManagedDoltLifecycleLockAt(layout)
+	if err != nil {
+		return
+	}
+	defer releaseManagedDoltLifecycleLock(lock)
+	if free, err := tryManagedDoltLifecycleLock(lock); free || err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, providerRecoverCooldown())
+	defer cancel()
+	_, _, _ = waitForManagedDoltLifecycleOrReady(ctx, cityPath, env["GC_DOLT_HOST"], env["GC_DOLT_PORT"], env["GC_DOLT_USER"], lock, &managedDoltRecoverReport{})
+}
+
 // bdOutputIndicatesSilentFallback reports whether the given bd output
 // (typically captured stderr) contains the marker pair that bd emits
 // when it loses the managed Dolt server and silently falls back to
@@ -1932,12 +1971,20 @@ func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath str
 		if !bdTransportRetryableError(cityPath, dir, env, err) {
 			return out, err
 		}
-		if bdTransportRecoverableError(cityPath, dir, env, err) {
+		recoverable := bdTransportRecoverableError(cityPath, dir, env, err)
+		due := recoverable && managedBDRecoveryDue(cityPath, args)
+		if due {
 			if recErr := recoverManagedBDCommand(cityPath); recErr != nil {
 				return out, err
 			}
 		}
 		bdCommandRetrySleep(bdCommandRetryBaseDelay)
+		if recoverable && !due {
+			// Held back by the cooldown, the command is still retried: a loaded
+			// server can miss one dial while it is healthy, and a recover that
+			// another client has in flight may be about to bring it back.
+			waitForManagedDoltRecoverInFlight(ctx, cityPath, env)
+		}
 		if ctx.Err() != nil {
 			return out, err
 		}

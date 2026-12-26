@@ -307,6 +307,7 @@ go_library(
         "effective_api_url.go",
         "effective_identity.go",
         "embed_builtin_packs.go",
+        "ended_session.go",
         "error_store.go",
         "event_export.go",
         "execution_backstop.go",
@@ -1306,6 +1307,7 @@ go_test(
         "graph_dispatch_mem_test.go",
         "hangbudget_helpers_test.go",
         "hangbudget_test.go",
+        "hook_claim_archive_test.go",
         "hook_claim_assigned_federation_test.go",
         "hook_claim_class_fanout_test.go",
         "hook_claim_drain_reason_schema_test.go",
@@ -1313,6 +1315,7 @@ go_test(
         "hook_claim_legacy_restamp_test.go",
         "hook_claim_lifecycle_keys_test.go",
         "hook_claim_occupant_identity_test.go",
+        "hook_claim_previous_session_test.go",
         "hook_claim_self_resume_residency_test.go",
         "hook_claim_sigpipe_unwind_test.go",
         "hook_cross_store_test.go",
@@ -1799,6 +1802,10 @@ go_test(
         "//examples/lifecycle:pack_files",
     ],
     embed = [":gc_lib"],
+    # A large test has 900 s. Alone on a hosted runner (2026-12-25) one process
+    # took 780 s, the slowest of 4 shards 258 s and the slowest of 8 158 s. The
+    # longest single test takes 114 s, so more shards gain little.
+    shard_count = 8,
     deps = [
         "//:gascity",
         "//examples/bd",

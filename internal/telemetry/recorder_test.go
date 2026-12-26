@@ -169,9 +169,9 @@ func TestRecordBDCall(t *testing.T) {
 	resetInstruments(t)
 	ctx := context.Background()
 
-	RecordBDCall(ctx, []string{"list", "--all"}, 12.5, nil, []byte("output"), "")
-	RecordBDCall(ctx, []string{"status"}, 3.0, errors.New("fail"), []byte(""), "stderr msg")
-	RecordBDCall(ctx, nil, 0, nil, nil, "")
+	RecordBDCall(ctx, "list", []string{"list", "--all"}, 12.5, nil, []byte("output"), "")
+	RecordBDCall(ctx, "status", []string{"status"}, 3.0, errors.New("fail"), []byte(""), "stderr msg")
+	RecordBDCall(ctx, "", nil, 0, nil, nil, "")
 }
 
 func TestRecordBDCall_TruncatesLongOutput(t *testing.T) {
@@ -180,7 +180,7 @@ func TestRecordBDCall_TruncatesLongOutput(t *testing.T) {
 
 	bigStdout := make([]byte, maxStdoutLog+100)
 	bigStderr := string(make([]byte, maxStderrLog+100))
-	RecordBDCall(ctx, []string{"cmd"}, 1.0, nil, bigStdout, bigStderr)
+	RecordBDCall(ctx, "cmd", []string{"cmd"}, 1.0, nil, bigStdout, bigStderr)
 }
 
 func TestSanitizeBDArgsRedactsSecretFlags(t *testing.T) {
@@ -217,7 +217,7 @@ func TestRecordBDCallSanitizesArgs(t *testing.T) {
 	resetInstruments(t)
 	exp := installRecordingLogExporter(t)
 
-	RecordBDCall(context.Background(), []string{"config", "set", "--token", "sk-secret"}, 12.5, nil, nil, "")
+	RecordBDCall(context.Background(), "config", []string{"config", "set", "--token", "sk-secret"}, 12.5, nil, nil, "")
 
 	rec := exp.recordByBody("bd.call")
 	if rec == nil {
