@@ -220,34 +220,20 @@ func TestResolveActiveWispStep_MoleculeNoSteps(t *testing.T) {
 	}
 }
 
-// TestResolveActiveWispStep_WispTypeMolecule verifies that type=wisp beads are
-// also recognized as molecule roots during resolution.
-func TestResolveActiveWispStep_WispTypeMolecule(t *testing.T) {
+// TestResolveActiveWispStep_WispTypeIsNotARoot verifies that a type=wisp bead is
+// no molecule root: gc creates none, and bd refuses a listing of a type it does
+// not register. The step is left unassigned, so no other branch reaches it.
+func TestResolveActiveWispStep_WispTypeIsNotARoot(t *testing.T) {
 	store := beads.NewMemStore()
-
-	wisp := mustCreateInProgress(t, store, beads.Bead{
-		Title:    "Standalone wisp",
-		Type:     "wisp",
-		Assignee: "alice",
-	})
-
-	step := mustCreateInProgress(t, store, beads.Bead{
-		Title:       "Wisp step",
-		Description: "Do the wisp work",
-		Type:        "step",
-		Assignee:    "alice",
-		ParentID:    wisp.ID,
-	})
+	wisp := mustCreateInProgress(t, store, beads.Bead{Title: "Standalone wisp", Type: "wisp", Assignee: "alice"})
+	mustCreateInProgress(t, store, beads.Bead{Title: "Wisp step", Description: "Do the wisp work", Type: "step", ParentID: wisp.ID})
 
 	b, err := resolveActiveWispStep(store, store, []string{"alice"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if b == nil {
-		t.Fatal("expected step bead, got nil")
-	}
-	if b.ID != step.ID {
-		t.Errorf("got bead ID %q, want wisp step %q", b.ID, step.ID)
+	if b != nil {
+		t.Errorf("got bead %q, want none", b.ID)
 	}
 }
 
