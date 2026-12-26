@@ -3390,6 +3390,7 @@ func discoverSessionBeadsWithRoots(
 			}
 			tp.Env["GC_SESSION_ORIGIN"] = "named"
 		}
+		tp.poolCapacityUnselected = isPoolManagedSessionInfo(info) && !tp.ManualSession && !isNamedSessionInfo(info) && !poolScaleCheckPartial
 		installAgentSideEffects(bp, cfgAgent, tp, stderr)
 		desired[sn] = tp
 	}

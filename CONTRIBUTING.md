@@ -46,6 +46,7 @@ Mac-only file.
 `make check-range` runs every check of the hook over the committed change
 `BASE..HEAD`. `BASE` is the full sha of the commit your branch starts from
 (`git merge-base HEAD origin/main`), and the tree must be clean. It refuses a
+change that calls for `make check-inventories` where `bazel` is missing, a
 dashboard or spec change where `npm` is missing, and a Mac-only file off a Mac.
 It formats and regenerates first. If that changes a file, it stops there and
 leaves the edits unstaged for you to read and commit. Its last line gives the
@@ -55,9 +56,7 @@ result:
 check-range: result=passed head=<sha> tree=<sha> base=<sha>
 ```
 
-The result is about that one commit. A later commit needs a new run. If the
-line ends with `note="BUILD CHECK NOT RUN: no bazel on this machine"`, run
-`make check-inventories` on the same commit where `bazel` is installed. A light
+The result is about that one commit. A later commit needs a new run. A light
 commit is not a pass for a push either: the push hook runs its own checks.
 
 **Dashboard SPA.** The dashboard at `internal/api/dashboardspa/web/` is a

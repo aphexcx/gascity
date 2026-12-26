@@ -648,7 +648,7 @@ echo "bd:$*"
 			t.Fatal(err)
 		}
 
-		// 1. mail send --notify with failed notify: exits 0 and prints exact base bytes.
+		// 1. mail send --notify with failed notify: exits 4 and prints exact base bytes on stdout.
 		t.Setenv("GC_SESSION", "ssh:")
 		t.Setenv("GC_SESSION_ID", mayorSess.ID)
 		t.Setenv("GC_ALIAS", "mayor")
@@ -657,8 +657,8 @@ echo "bd:$*"
 		var stdout, stderr bytes.Buffer
 		root := newRootCmd(&stdout, &stderr)
 		root.SetArgs([]string{"mail", "send", "worker", "-s", "ping", "-m", "hello", "--notify"})
-		if err := root.Execute(); err != nil {
-			t.Fatalf("switch-off mail send --notify failed: %v; stderr=%q", err, stderr.String())
+		if got := commandExitCode(root.Execute()); got != 4 {
+			t.Fatalf("switch-off mail send --notify exit = %d, want 4; stderr=%q", got, stderr.String())
 		}
 		fields := strings.Fields(stdout.String())
 		if len(fields) != 5 || fields[0] != "Sent" || fields[1] != "message" || fields[3] != "to" || fields[4] != "worker" {
@@ -681,7 +681,7 @@ echo "bd:$*"
 			t.Fatalf("switch-off mail send to ended session stdout = %q", stdout.String())
 		}
 
-		// 3. mail reply --notify with failed notify: exits 0 and prints exact base bytes.
+		// 3. mail reply --notify with failed notify: exits 4 and prints exact base bytes on stdout.
 		t.Setenv("GC_SESSION_ID", workerSess.ID)
 		t.Setenv("GC_ALIAS", "worker")
 		t.Setenv("GC_AGENT", "worker")
@@ -689,8 +689,8 @@ echo "bd:$*"
 		stderr.Reset()
 		root = newRootCmd(&stdout, &stderr)
 		root.SetArgs([]string{"mail", "reply", msgID, "-m", "ack", "--notify"})
-		if err := root.Execute(); err != nil {
-			t.Fatalf("switch-off mail reply --notify failed: %v; stderr=%q", err, stderr.String())
+		if got := commandExitCode(root.Execute()); got != 4 {
+			t.Fatalf("switch-off mail reply --notify exit = %d, want 4; stderr=%q", got, stderr.String())
 		}
 		if !strings.HasPrefix(stdout.String(), "Replied to "+msgID+" — sent message ") || !strings.HasSuffix(stdout.String(), " to mayor\n") {
 			t.Fatalf("switch-off mail reply --notify stdout = %q", stdout.String())
@@ -864,6 +864,50 @@ echo "bd:$*"
 		}
 		assertNoDispatchArtifacts(t, env.cityDir, nil, nil)
 		for _, ev := range readCityEventTypes(t, env.cityDir) {
+			if forbiddenEventTypes[ev.Type] {
+				t.Errorf("switch-off emitted forbidden event %q", ev.Type)
+			}
+		}
+	})
+
+	t.Run("sling with switch off and no lane groups preserves exact base bytes and errors", func(t *testing.T) {
+		f := setupSlingGroupTestCity(t, false, false, false, "")
+		bead := f.createTask(t, "plain switch-off bead", "open", "", nil)
+
+		// Known target prints exact base bytes and writes no dispatch metadata or artifacts.
+		var stdout, stderr bytes.Buffer
+		code := cmdSling([]string{"rig/worker-a", bead.ID}, false, false, false, "", nil, "", true, false, false, "", true, false, false, "", "", &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("cmdSling(rig/worker-a, %s) exit = %d, want 0; stderr=%q", bead.ID, code, stderr.String())
+		}
+		if got, want := stdout.String(), fmt.Sprintf("Slung %s → rig/worker-a\n", bead.ID); got != want {
+			t.Fatalf("cmdSling stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("cmdSling stderr = %q, want empty", stderr.String())
+		}
+
+		// Unknown target (not an agent, and no [[lane_group]] declared) prints exact base agentNotFoundMsg and exit 1.
+		stdout.Reset()
+		stderr.Reset()
+		code = cmdSling([]string{"builders", bead.ID}, false, false, false, "", nil, "", true, false, false, "", true, false, false, "", "", &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("cmdSling(builders, %s) exit = %d, want 1; stdout=%q stderr=%q", bead.ID, code, stdout.String(), stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("unknown target stdout = %q, want empty", stdout.String())
+		}
+		if got := stderr.String(); !strings.Contains(got, `gc sling: agent "builders" not found in city.toml`) {
+			t.Fatalf("unknown target stderr = %q, want agent not found message", got)
+		}
+
+		rigStoreCheck, err := openStoreAtForCity(f.rigDir, f.cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closeBeadStoreHandle(rigStoreCheck) }()
+		assertNoDispatchArtifacts(t, f.cityDir, rigStoreCheck, nil)
+		for _, ev := range readCityEventTypes(t, f.cityDir) {
 			if forbiddenEventTypes[ev.Type] {
 				t.Errorf("switch-off emitted forbidden event %q", ev.Type)
 			}

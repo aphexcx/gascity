@@ -37,7 +37,7 @@ type CachingStore struct {
 	dirty               map[string]struct{}
 	beadSeq             map[string]uint64
 	localBeadAt         map[string]time.Time
-	pendingCloses       map[string]int // local Close calls own the close transition until their refresh completes
+	pendingCloses       map[string]int // local writes of the status own the close transition until their refresh completes (reserveStatus)
 	deletedSeq          map[string]uint64
 	state               cacheState
 	lastFreshAt         time.Time

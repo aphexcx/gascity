@@ -3090,7 +3090,8 @@ func (s *BdStore) listByIDs(query ListQuery) ([]Bead, error) {
 			"--include-infra", "--include-gates", "--include-templates",
 			"--limit", "0", "--id", strings.Join(ids[:n], ","))
 		if err != nil {
-			return nil, fmt.Errorf("bd list --id: %w", err)
+			// The rows the earlier programs brought back come with the error.
+			return applyListQuery(firstBeadPerID(result), query), fmt.Errorf("bd list --id: %w", err)
 		}
 		ids = ids[n:]
 		batches++

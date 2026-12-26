@@ -52,6 +52,13 @@ func (f *countingBD) run(_, _ string, args ...string) ([]byte, error) {
 				ids = append(ids, id)
 			}
 		}
+	case args[0] == "close":
+		for _, id := range args {
+			if _, ok := f.status[id]; ok {
+				f.status[id] = "closed"
+				ids = append(ids, id)
+			}
+		}
 	case args[0] == "list":
 		for id, status := range f.status {
 			if status == "closed" && !slices.Contains(args, "--all") {
@@ -219,6 +226,107 @@ func TestStoppedReconcileKeepsTheBatchItRead(t *testing.T) {
 	}
 }
 
+// The same for each way to stop, wherever between two batches it comes.
+func TestStoppedReconcileKeepsEveryBatchItRead(t *testing.T) {
+	for _, st := range cacheStops {
+		for read := range 4 { // how many batches the pass reads
+			if st.stopped == (read == 3) {
+				continue // the pass reads all three only when nothing stops it
+			}
+			t.Run(fmt.Sprintf("%s/%d batches read", st.name, read), func(t *testing.T) {
+				bd, cache, closed := manyDeleted(t)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				cache.stopCtx = ctx
+				stop := st.stop(cache, cancel)
+				if st.stopped && read == 0 {
+					stop()
+				}
+				lists := 0
+				bd.onList = func() {
+					if lists++; st.stopped && lists == read {
+						stop()
+					}
+				}
+
+				cache.runReconciliation()
+
+				if calls := bd.programs(); len(calls) != 2+read {
+					t.Errorf("%d programs, want two for the full list and %d batches", len(calls), read)
+				}
+				slices.Sort(*closed)
+				if n := len(slices.Compact(*closed)); n != 500*read || len(*closed) != n {
+					t.Errorf("the pass announced %d closes of %d records, want %d, each once", len(*closed), n, 500*read)
+				}
+				if held := cachedOpen(cache); len(held) != 1501-500*read {
+					t.Errorf("the pass left %d records, want %d", len(held), 1501-500*read)
+				}
+				if deferred := cache.Stats().ReconcileCloseDeferrals; deferred != int64(1500-500*read) {
+					t.Errorf("%d records count as deferred, want the %d that were not read", deferred, 1500-500*read)
+				}
+			})
+		}
+	}
+}
+
+// A read made after this process wrote to a record is newer than that write.
+// When it says the record is closed, the pass announces the close however fresh
+// the write is: a stopped pass has no next one to do it. The close of a record
+// that is gone waits out the write's five seconds unless the cache is stopped.
+func TestReconcileAnnouncesTheConfirmedCloseOfARecentlyWrittenRecord(t *testing.T) {
+	for _, st := range cacheStops {
+		t.Run(st.name, func(t *testing.T) {
+			bd := &countingBD{status: map[string]string{"gc-open": "open", "gc-closed": "open", "gc-gone": "open"}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var closed []string
+			cache := NewCachingStoreWithContext(ctx, NewBdStore(t.TempDir(), bd.run), func(eventType, id, _, _, _ string, _ *[]string, _ json.RawMessage) {
+				if eventType == "bead.closed" {
+					closed = append(closed, id)
+				}
+			})
+			if err := cache.Prime(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"gc-closed", "gc-gone"} {
+				if err := cache.SetMetadata(id, "note", "written just now"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writtenAt := func(at time.Time) {
+				cache.mu.Lock()
+				defer cache.mu.Unlock()
+				for id := range cache.localBeadAt {
+					cache.localBeadAt[id] = at
+				}
+			}
+			writtenAt(time.Now().Add(time.Hour)) // recent however slow the test runs
+			bd.status["gc-closed"] = "closed"
+			delete(bd.status, "gc-gone")
+			bd.onList = st.stop(cache, cancel)
+
+			wantClosed, wantHeld := []string{"gc-closed", "gc-gone"}, []string{"gc-open"}
+			for pass := range 3 {
+				if !st.stopped && pass < 2 {
+					wantClosed, wantHeld = []string{"gc-closed"}, []string{"gc-gone", "gc-open"}
+				}
+				cache.runReconciliation()
+				slices.Sort(closed)
+				if !slices.Equal(closed, wantClosed) {
+					t.Errorf("pass %d: announced %v closed, want %v", pass, closed, wantClosed)
+				}
+				if held := cachedOpen(cache); !slices.Equal(held, wantHeld) {
+					t.Errorf("pass %d: the cache holds %v as open, want %v", pass, held, wantHeld)
+				}
+				if pass == 1 { // the five seconds pass
+					wantClosed, wantHeld = []string{"gc-closed", "gc-gone"}, []string{"gc-open"}
+					writtenAt(time.Now().Add(-6 * time.Second))
+				}
+			}
+		})
+	}
+}
+
 // A batch may bring back all rows but one. When the stop comes with it, the one
 // is not asked for again, and every close the others confirm is announced once.
 func TestStoppedReconcileAnnouncesTheClosesOfAPartialBatch(t *testing.T) {
@@ -264,6 +372,44 @@ func TestStoppedReconcileAnnouncesTheClosesOfAPartialBatch(t *testing.T) {
 	}
 }
 
+// Very long ids split one list by ids over several programs. When a later one
+// fails as the stop comes, the closes the earlier ones confirmed are announced.
+func TestStoppedReconcileAnnouncesTheClosesOfASplitBatch(t *testing.T) {
+	bd := &countingBD{status: map[string]string{"gc-0": "open"}}
+	long := strings.Repeat("x", 300)
+	for i := range exactReadBatch {
+		bd.status[fmt.Sprintf("gc-%s-%d", long, i)] = "open"
+	}
+	closes := 0
+	cache := NewCachingStoreForTest(NewBdStore(t.TempDir(), bd.run), func(eventType, _ string, _ json.RawMessage) {
+		if eventType == "bead.closed" {
+			closes++
+		}
+	})
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for id := range bd.status {
+		if id != "gc-0" {
+			bd.status[id] = "closed"
+		}
+	}
+	lists := 0
+	bd.onList = func() {
+		if lists++; lists == 2 {
+			bd.failList = true
+			cache.StopReconciler()
+		}
+	}
+
+	cache.runReconciliation()
+
+	left := len(cachedOpen(cache)) - 1
+	if lists != 2 || closes == 0 || left == 0 || closes+left != exactReadBatch {
+		t.Errorf("%d programs, %d closes announced and %d records left, want the closes of the first of two programs announced and the others left", lists, closes, left)
+	}
+}
+
 // A live list looks for the stop too: when its list by ids fails as the stop
 // comes, it does not go on to ask for the records one by one.
 func TestStoppedLiveListReadsNoRecordOnItsOwn(t *testing.T) {
@@ -280,6 +426,44 @@ func TestStoppedLiveListReadsNoRecordOnItsOwn(t *testing.T) {
 	}
 	if held := cachedOpen(cache); len(held) != 4 {
 		t.Errorf("the cache holds %v, want all four", held)
+	}
+}
+
+// CloseAll reads its own closes back in one program, also when the cache's owner
+// is told to stop while it closes: nobody else would announce them.
+func TestCloseAllReadsItsClosesBackInOneProgram(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped %v", stopped), func(t *testing.T) {
+			bd := &countingBD{status: map[string]string{"gc-0": "open", "gc-1": "open", "gc-2": "open", "gc-3": "open"}}
+			var announced []string
+			cache := NewCachingStoreForTest(NewBdStore(t.TempDir(), bd.run), func(eventType, id string, _ json.RawMessage) {
+				if eventType == "bead.closed" {
+					announced = append(announced, id)
+				}
+			})
+			if err := cache.Prime(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			bd.programs()
+			if stopped {
+				cache.StopReconciler()
+			}
+
+			want := []string{"gc-1", "gc-2", "gc-3"}
+			if n, err := cache.CloseAll(want, nil); n != 3 || err != nil {
+				t.Fatalf("CloseAll = %d, %v, want 3 and no error", n, err)
+			}
+			if calls := bd.programs(); len(calls) != 1 {
+				t.Errorf("%d programs, want the one list of the closed tickets:\n%s", len(calls), strings.Join(calls, "\n"))
+			}
+			slices.Sort(announced)
+			if !slices.Equal(announced, want) {
+				t.Errorf("announced %v as closed, want %v", announced, want)
+			}
+			if held := cachedOpen(cache); !slices.Equal(held, []string{"gc-0"}) {
+				t.Errorf("the cache holds %v as open, want gc-0", held)
+			}
+		})
 	}
 }
 

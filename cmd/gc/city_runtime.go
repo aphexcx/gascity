@@ -204,6 +204,7 @@ type CityRuntime struct {
 	asyncStartLimiter  *asyncStartLimiter
 	asyncStarts        asyncStartTracker
 	asyncStops         asyncStartTracker
+	dependencyMisses   dependencyMisses
 	demandSnapshot     *runtimeDemandSnapshot
 	// workStartGuards carries the pool start-failure policy's shared guards
 	// (the once-per-bead miss log and the per-bead write mutex,
@@ -3003,6 +3004,8 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 		withAsyncStartFollowUp(cr.requestAsyncStartFollowUpTick),
 		withAsyncStartLimiter(cr.ensureAsyncStartLimiter()),
 		withAsyncStartTracker(&cr.asyncStarts),
+		withDependencyMisses(&cr.dependencyMisses),
+		withRowsReadAt(sessionBeads.ReadAt()),
 		withAsyncDrainAckStopTracker(&cr.asyncStops),
 		withMaxSessionAgeTracker(cr.mat),
 		withAssignedWorkDeferTracker(cr.adt),

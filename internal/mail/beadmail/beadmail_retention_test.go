@@ -43,6 +43,22 @@ func (s closeErrStore) Close(id string) error {
 	return s.MemStore.Close(id)
 }
 
+// CloseAll closes what it can and reports the rest, as a bd store does.
+func (s closeErrStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	closed := 0
+	var errs error
+	for _, id := range ids {
+		if err, ok := s.failClose[id]; ok {
+			errs = errors.Join(errs, err)
+			continue
+		}
+		n, err := s.MemStore.CloseAll([]string{id}, metadata)
+		closed += n
+		errs = errors.Join(errs, err)
+	}
+	return closed, errs
+}
+
 // listErrStore errors on any message-typed List, exercising the fatal
 // candidate-listing error path of the retention sweep.
 type listErrStore struct {
