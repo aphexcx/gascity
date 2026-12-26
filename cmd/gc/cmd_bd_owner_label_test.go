@@ -202,6 +202,9 @@ case "$1" in
 esac
 `
 
+// fakeBdCalls returns the invocations a scripted bd recorded, one per entry.
+// gc may send a single-record read as "bd --readonly show"; it is listed as the
+// show it is. Any other leading flag stays in the entry.
 func fakeBdCalls(t *testing.T, capture string) []string {
 	t.Helper()
 	data, err := os.ReadFile(capture)
@@ -211,6 +214,9 @@ func fakeBdCalls(t *testing.T, capture string) []string {
 	var calls []string
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
 		if line != "" {
+			if read, ok := strings.CutPrefix(line, "--readonly "); ok && strings.HasPrefix(read, "show ") {
+				line = read
+			}
 			calls = append(calls, line)
 		}
 	}

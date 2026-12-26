@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
@@ -73,7 +74,7 @@ func TestReassignBdAssignmentGuards(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = reopenForReassignInStore(store, state.ID, before)
+			err = reopenForReassignInStore(store, state.ID, before, "sess-caller")
 			if tc.claimDuringWrite {
 				if err == nil {
 					t.Fatal("reassignment succeeded over intervening claim")
@@ -121,7 +122,7 @@ func TestReassignBdValidatesCanonicalHold(t *testing.T) {
 			})
 			// The optimized SQL projection exposes normalized status but may
 			// omit deferral fields. The canonical read must govern the release.
-			err := reopenForReassignInStore(store, "bd-42", beads.Bead{ID: "bd-42", Status: "open", Assignee: "human"})
+			err := reopenForReassignInStore(store, "bd-42", beads.Bead{ID: "bd-42", Status: "open", Assignee: "human"}, "sess-caller")
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || writes != 0 {
 					t.Fatalf("error=%v writes=%d", err, writes)
@@ -130,5 +131,43 @@ func TestReassignBdValidatesCanonicalHold(t *testing.T) {
 				t.Fatalf("error=%v writes=%d", err, writes)
 			}
 		})
+	}
+}
+
+// On a store that guards the assignment and not the revision, a run-record value
+// written after the first read is the one the release clears, so it is the one the
+// reassign log has to keep.
+func TestReassignBdLogKeepsTheValueItClears(t *testing.T) {
+	row := beads.Bead{ID: "bd-42", Status: "open", Assignee: "human", Metadata: map[string]string{
+		beadmeta.OutcomeMetadataKey:      "pass",
+		beadmeta.FailureClassMetadataKey: "written-later",
+	}}
+	var written []string
+	store := beads.NewBdStore("/city", func(_, _ string, args ...string) ([]byte, error) {
+		switch {
+		case slices.Contains(args, "--help"):
+			return []byte("--if-assignee --if-status"), nil
+		case args[0] == "show":
+			return json.Marshal([]beads.Bead{row})
+		case args[0] == "update":
+			written = args
+			return nil, nil
+		}
+		return nil, fmt.Errorf("unexpected bd command: %v", args)
+	})
+	firstRead := beads.Bead{ID: "bd-42", Status: "open", Assignee: "human", Metadata: map[string]string{beadmeta.OutcomeMetadataKey: "fail"}}
+	if err := reopenForReassignInStore(store, "bd-42", firstRead, "sess-caller"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{beadmeta.OutcomeMetadataKey + "=", beadmeta.FailureClassMetadataKey + "="} {
+		if !slices.Contains(written, want) {
+			t.Errorf("bd update %q does not clear %s", written, want)
+		}
+	}
+	const wantLine = ` reassigned by sess-caller; cleared gc.outcome="pass" gc.failure_class="written-later"`
+	if !slices.ContainsFunc(written, func(arg string) bool {
+		return strings.HasPrefix(arg, beadmeta.ReassignLogMetadataKey+"=") && strings.HasSuffix(arg, wantLine)
+	}) {
+		t.Errorf("bd update %q does not log %q in the same command", written, wantLine)
 	}
 }

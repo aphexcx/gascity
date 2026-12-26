@@ -3786,8 +3786,12 @@ esac
 // this is the shape of production today, not of a floor nobody runs.
 func legacyBdReleaseRunner(inner beads.CommandRunner) beads.CommandRunner {
 	return func(dir, name string, args ...string) ([]byte, error) {
-		if len(args) == 3 && args[0] == "show" && args[1] == "--json" {
-			return []byte(`[{"id":"` + args[2] + `"}]`), nil
+		trimmed := args
+		if len(trimmed) > 0 && trimmed[0] == "--readonly" {
+			trimmed = trimmed[1:]
+		}
+		if len(trimmed) == 3 && trimmed[0] == "show" && trimmed[1] == "--json" {
+			return []byte(`[{"id":"` + trimmed[2] + `"}]`), nil
 		}
 		if len(args) > 0 && args[0] == "update" {
 			for _, arg := range args {

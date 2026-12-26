@@ -447,7 +447,7 @@ func TestPreCommitRegeneratesDashboardClientOnSpecChange(t *testing.T) {
 			"doesn't match the new spec fails typecheck immediately instead of silently building against stale types")
 	}
 
-	clientAddNeedle := "git add internal/api/dashboardspa/web/shared/src/generated/gc-supervisor-client"
+	clientAddNeedle := "stage internal/api/dashboardspa/web/shared/src/generated/gc-supervisor-client"
 	genClientAddIdx := strings.Index(npmBlock, clientAddNeedle)
 	if genClientAddIdx < 0 {
 		t.Fatal("pre-commit hook must stage the regenerated dashboard client so a spec-only commit includes it")

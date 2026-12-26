@@ -248,8 +248,9 @@ func rescuePendingCreateForReset(store beads.Store, sp runtime.Provider, startup
 	// Lease first, staleness second, the same order as the reconciler and
 	// sessionWakeCreateAbandonedInfo. This passes a real clock on purpose: the
 	// nil-clock sweep wrapper reports "still leased" for any row that carries
-	// last_woke_at.
-	if pendingCreateLeaseActiveInfo(info, clk, startupTimeout) || !pendingCreateAttemptStaleInfo(info, clk) {
+	// last_woke_at. A queued create is judged by its age: no pass may ever get to
+	// it, and then this command is what frees its alias.
+	if pendingCreateLeaseActiveInfo(judgedByAge(info), clk, startupTimeout) || !pendingCreateAttemptStaleInfo(info, clk) {
 		return false, nil
 	}
 	// Passive probe. Reset decides about a runtime somebody else started, so

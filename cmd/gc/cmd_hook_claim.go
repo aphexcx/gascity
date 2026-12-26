@@ -22,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/executionevent"
 	"github.com/gastownhall/gascity/internal/federation"
 	"github.com/gastownhall/gascity/internal/git"
+	"github.com/gastownhall/gascity/internal/pidutil"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -86,7 +87,22 @@ var hookClaimMutationTimeout = 10 * time.Second
 // lands before the backstop's first nudge, and a pathological slow read only earns
 // the idle-claim backstop's next idempotent (NDI) re-nudge, never a double claim.
 // GC_HOOK_CLAIM_WINDOW (resolveHookClaimWindow) still overrides this default.
+//
+// The window alone cannot be the whole fence. One claim runs the query once per
+// federated leg and once more to re-validate (hookClaimReadsPerTick), so on a
+// loaded host an honest turn's discovery outlives it. hookClaimReserve is what
+// such a turn still has; see claimWindowSpent.
 var hookClaimWindowDefault = hookWorkQueryTimeout + hookClaimMutationTimeout
+
+// hookClaimWriteBudget bounds one tier's claim: up to three store commands (the
+// cross-city fence read, the claim write, the canonical readback), each worth
+// hookClaimMutationTimeout.
+func hookClaimWriteBudget() time.Duration { return 3 * hookClaimMutationTimeout }
+
+// hookClaimReserve is the time a claim keeps for itself once the work query has
+// answered, however long the query took: the write budget, plus one command for
+// the workspace and adoption reads that run before the first write.
+func hookClaimReserve() time.Duration { return hookClaimWriteBudget() + hookClaimMutationTimeout }
 
 // hookClaimNonTurnEnvMarkers are the environment markers that prove a
 // `gc hook --claim` process is a provider CALLBACK rather than an agent turn.
@@ -287,6 +303,14 @@ type hookClaimOps struct {
 	// fresh one each time the loop copies the ops.
 	InvokedAt   time.Time
 	ClaimWindow time.Duration
+	// DiscoveredAt is when the work query answered. The claim's own reserve
+	// (hookClaimReserve) is counted from here, so a slow query cannot spend the
+	// time the claim needs. Stamped by tryHookClaim, once per federated leg.
+	DiscoveredAt time.Time
+	// InvokerAlive reports whether the process that ran this command still
+	// exists. Past the claim window it is what separates a slow store from an
+	// orphaned tool call.
+	InvokerAlive func() bool
 	// ClassRoute is the relocated coordination-class binding these seams
 	// escalate to, or nil on a city that relocates nothing. It is not a seam:
 	// it is here so claimHookWorkWithRunner — the only caller that knows the
@@ -354,7 +378,10 @@ type hookClaimJSONResult struct {
 	RootBeadID           string   `json:"root_bead_id"`
 	ContinuationGroup    string   `json:"continuation_group"`
 	ContinuationAssigned []string `json:"continuation_assigned,omitempty"`
+	PreviousSessionID    string   `json:"previous_session_id,omitempty"`
+	PreviousSessionEnd   string   `json:"previous_session_end,omitempty"`
 	DrainAcknowledged    bool     `json:"drain_acknowledged,omitempty"`
+	CommentCount         *int     `json:"comment_count,omitempty"`
 }
 
 // hookClaimResult is the outcome of attempting a claim against one store's
@@ -371,12 +398,17 @@ type hookClaimResult struct {
 	// claimsErrored is set on a NON-terminal result when one or more eligible
 	// candidates' claim mutations errored and nothing was ultimately claimed. It
 	// lets the shared no-work drain report a distinct "claims_errored" reason
-	// instead of a healthy "no_work", so an operational write failure (store
-	// contention or a controller-socket flap in the read→write window) — or an
-	// assigned candidate this store cannot resolve at all, the split-city
-	// see-but-cannot-claim shape — is not laundered into an idle signal.
+	// instead of a healthy "no_work", so a candidate no reachable store can claim —
+	// the split-city see-but-cannot-claim shape — is not laundered into an idle
+	// signal.
 	// Meaningless on a terminal result.
 	claimsErrored bool
+	// claimUnresolved is set beside claimsErrored when a skipped claim failed in a
+	// way that does not prove the bead is out of this session's reach: a timeout,
+	// contention, any store fault. The bead is then most likely still open and
+	// routed here, so if the invocation claims nothing it exits 1 for the session
+	// to retry instead of acknowledging a drain that strands the bead.
+	claimUnresolved bool
 	// workspaceBound reports candidates skipped by the workspace guard. It is
 	// carried across stores so that drain is not diagnosed as an empty queue.
 	workspaceBound bool
@@ -394,7 +426,18 @@ func doHookClaim(workQuery, dir string, opts hookClaimOptions, ops hookClaimOps,
 	if res.rootErrored {
 		return 1
 	}
+	if res.claimUnresolved {
+		return refuseUnresolvedHookClaimDrain(stderr)
+	}
 	return writeHookClaimNoWork(opts, ops, res.claimsErrored, res.workspaceBound, dir, stdout, stderr)
+}
+
+// refuseUnresolvedHookClaimDrain ends an invocation whose claims failed on the
+// store: exit 1 with no drain record and no drain-ack, as a failed work query
+// does. The work is still routed here; draining would strand it.
+func refuseUnresolvedHookClaimDrain(stderr io.Writer) int {
+	fmt.Fprintln(stderr, "gc hook --claim: the store did not take the claim above, so nothing was claimed and no drain was acknowledged; run gc hook --claim again") //nolint:errcheck
+	return 1
 }
 
 // tryHookClaim runs the work query for one store (dir, via ops.Runner) and
@@ -491,6 +534,7 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 		fmt.Fprintf(stderr, "gc hook --claim: %v\n", err) //nolint:errcheck
 		return hookClaimResult{terminal: true, code: 1}
 	}
+	ops.DiscoveredAt = now()
 
 	normalized := normalizeWorkQueryOutput(strings.TrimSpace(output))
 	normalized = filterUnreadyHookCandidates(normalized, now())
@@ -588,6 +632,7 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	// launder an assigned-tier write failure into a healthy no_work.
 	if !eligibleResult.terminal && readyResult.claimsErrored {
 		eligibleResult.claimsErrored = true
+		eligibleResult.claimUnresolved = eligibleResult.claimUnresolved || readyResult.claimUnresolved
 	}
 	eligibleResult.workspaceBound = workspace.bound
 	eligibleResult.rootErrored = workspace.rootErrored
@@ -670,11 +715,51 @@ func (ops *hookClaimOps) applyDefaults() {
 	if ops.ClaimWindow <= 0 {
 		ops.ClaimWindow = resolveHookClaimWindow()
 	}
+	if ops.InvokerAlive == nil {
+		ops.InvokerAlive = hookClaimInvokerAlive
+	}
 }
 
-// claimWindowSpent reports whether this invocation's claim window has elapsed.
+// hookClaimInvokerAlive reports whether the process that ran this command still
+// exists. A process whose parent died is reparented to init, or to the user's
+// systemd manager where one is the subreaper: the process-table signature of the
+// orphaned tool call the claim window stops.
+func hookClaimInvokerAlive() bool {
+	return !pidutil.IsReparentedOrphan(os.Getppid(), hookClaimSubreaperPID(os.Getpid()))
+}
+
+// hookClaimSubreaperPID is a seam: only a Linux user session has a subreaper.
+var hookClaimSubreaperPID = pidutil.DetectUserSubreaperPID
+
+// claimTimeRemaining is how long a claim mutation may still run: the rest of the
+// claim window or, when the work query spent that, the rest of the reserve that
+// opened when the query answered. The reserve is only for a turn that still
+// exists. A claim that lands late on a live session is served to its next turn
+// by the existing-assignment tier; one born to a dead turn is parked.
+func (ops *hookClaimOps) claimTimeRemaining() time.Duration {
+	remaining := ops.claimWindowOrDefault() - ops.invocationAge()
+	if ops.DiscoveredAt.IsZero() {
+		return remaining
+	}
+	reserve := hookClaimReserve() - ops.nowOrWallClock().Sub(ops.DiscoveredAt)
+	if reserve <= remaining || !ops.invokerAlive() {
+		return remaining
+	}
+	return reserve
+}
+
+// claimWindowSpent reports whether this invocation may no longer claim.
 func (ops *hookClaimOps) claimWindowSpent() bool {
-	return ops.invocationAge() > ops.claimWindowOrDefault()
+	return ops.claimTimeRemaining() < 0
+}
+
+// invokerAlive is ops.InvokerAlive with its default applied inline, for the same
+// reason nowOrWallClock exists.
+func (ops *hookClaimOps) invokerAlive() bool {
+	if ops.InvokerAlive != nil {
+		return ops.InvokerAlive()
+	}
+	return hookClaimInvokerAlive()
 }
 
 // invocationAge is how long this `gc hook --claim` invocation has been running.
@@ -710,16 +795,16 @@ func (ops *hookClaimOps) claimWindowOrDefault() time.Duration {
 	return resolveHookClaimWindow()
 }
 
-// claimMutationContext bounds a claim-write child by whichever is sooner: the
-// flat mutation timeout, or what remains of the claim window.
+// claimMutationContext bounds one tier's claim children by whichever is sooner:
+// the claim write budget, or the time this invocation may still claim in.
 //
-// Bounding by the window is half of F-B. The CAS runs in a bd child with its own
+// Bounding by the latter is half of F-B. The CAS runs in a bd child with its own
 // 120s ceiling (bdCommandTimeout), so without this a claim started at the last
-// second of the window keeps writing long past the fence — and a claim that
-// lands late is exactly the parked claim the fence exists to prevent.
+// second keeps writing long past the fence — and a claim that lands late is
+// exactly the parked claim the fence exists to prevent.
 func (ops *hookClaimOps) claimMutationContext() (context.Context, context.CancelFunc) {
-	budget := hookClaimMutationTimeout
-	if remaining := ops.claimWindowOrDefault() - ops.invocationAge(); remaining < budget {
+	budget := hookClaimWriteBudget()
+	if remaining := ops.claimTimeRemaining(); remaining < budget {
 		budget = remaining
 	}
 	if budget <= 0 {
@@ -740,7 +825,7 @@ func (ops *hookClaimOps) claimMutationContext() (context.Context, context.Cancel
 // fence exists to end. The read-error arm refuses for the same reason.
 func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr io.Writer) hookClaimResult {
 	age := ops.invocationAge()
-	parentAlive := os.Getppid() != 1
+	parentAlive := ops.invokerAlive()
 	// The typed event is the durable record and the stderr line is commentary on
 	// it, so the event goes first — same rule as the unwind above, for the same
 	// reason: this path can be reached with a closed stderr.
@@ -749,9 +834,13 @@ func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr i
 		InvocationAge: age,
 		ParentAlive:   parentAlive,
 	})
+	verdict := "the turn that invoked this claim is gone"
+	if parentAlive {
+		verdict = fmt.Sprintf("so are the %s kept for the claim after the work query answered; nothing was claimed, run gc hook --claim again", hookClaimReserve())
+	}
 	_, _ = fmt.Fprintf(stderr,
-		"gc hook --claim: refusing to claim %s: the %s claim window is spent (invocation age %s, parent alive %t); the turn that invoked this claim is gone\n",
-		candidateID, ops.claimWindowOrDefault(), age.Round(time.Millisecond), parentAlive)
+		"gc hook --claim: refusing to claim %s: the %s claim window is spent (invocation age %s, parent alive %t); %s\n",
+		candidateID, ops.claimWindowOrDefault(), age.Round(time.Millisecond), parentAlive, verdict)
 	return hookClaimResult{terminal: true, code: 1}
 }
 
@@ -823,7 +912,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 				continue
 			}
 			if ok {
-				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but loading canonical bead failed: %v\n", candidate.ID, err) //nolint:errcheck
+				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but loading canonical bead failed: %v; the claim stands, run gc hook --claim again to resume it\n", candidate.ID, err) //nolint:errcheck
 			} else {
 				fmt.Fprintf(stderr, "gc hook --claim: promoting ready assignment %s: %v\n", candidate.ID, err) //nolint:errcheck
 			}
@@ -911,11 +1000,12 @@ func hookClaimBeadIsElsewhere(err error) bool {
 // lost to another claimant, or every claimable one errored — it returns a
 // non-terminal result (no output written) so a federated caller can try a later
 // store before the shared no-work drain; the result's claimsErrored flag records
-// whether any skip was an error so that drain stays distinguishable from idle.
+// whether any skip was an error so that drain stays distinguishable from idle, and
+// claimUnresolved whether one was a store failure, which must not drain at all.
 func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
 	ctx, cancel := ops.claimMutationContext()
 	defer cancel()
-	claimsErrored := false
+	claimsErrored, claimUnresolved := false, false
 	now := ops.nowOrWallClock()
 	for _, candidate := range candidates {
 		reclaimedFrom := ""
@@ -933,7 +1023,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 				return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 			}
 			if ctx.Err() != nil {
-				break
+				return hookClaimBudgetSpentBefore(candidate.ID, ctx.Err(), stderr)
 			}
 			reclaimed, previousOwner, err := ops.ReclaimStale(ctx, dir, opts.Env, candidate.ID)
 			if err != nil || !reclaimed {
@@ -956,9 +1046,8 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			// The shared claim budget is spent (an earlier slow-failing claim
 			// consumed it). Stop rather than attempting the remaining candidates
 			// with an already-expired context, which would only manufacture
-			// deadline-exceeded skips on ids never really tried; they are reclaimed
-			// next tick (NDI).
-			break
+			// deadline-exceeded skips on ids never really tried.
+			return hookClaimBudgetSpentBefore(candidate.ID, ctx.Err(), stderr)
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
 		if err != nil {
@@ -971,17 +1060,20 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 				// The atomic mutation committed, but its canonical readback failed.
 				// Stop immediately: trying another candidate or draining would strand
 				// the assignment while falsely reporting idle work.
-				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but loading canonical bead failed: %v\n", candidate.ID, err) //nolint:errcheck
+				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but loading canonical bead failed: %v; the claim stands, run gc hook --claim again to resume it\n", candidate.ID, err) //nolint:errcheck
 				return hookClaimResult{terminal: true, code: 1}
 			}
 			// A single unclaimable candidate (a routed id whose bead was deleted,
 			// one that no longer resolves in the store this context can reach, or a
 			// transient write failure) must not wedge the whole hook. Record it and
-			// try the next candidate. If none claim, claimsErrored makes the shared
-			// drain report claims_errored instead of a healthy no_work so the write
-			// failure stays visible; the work is reclaimed next tick (NDI) either way.
+			// try the next candidate. If none claim, a bead proven out of this
+			// session's reach drains as claims_errored, never as a healthy no_work;
+			// any other failure exits 1 for a retry (claimUnresolved).
 			fmt.Fprintf(stderr, "gc hook --claim: skipping %s: %v\n", candidate.ID, err) //nolint:errcheck
 			claimsErrored = true
+			if !hookClaimBeadIsElsewhere(err) && !hookClaimBindingRefusedTheClaim(err) {
+				claimUnresolved = true
+			}
 			continue
 		}
 		if !ok {
@@ -1039,7 +1131,15 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		return hookClaimResult{terminal: true, code: writeHookClaimWorkResultForBead(result, claimed, opts, ops, dir, true, stdout, stderr)}
 	}
 
-	return hookClaimResult{claimsErrored: claimsErrored}
+	return hookClaimResult{claimsErrored: claimsErrored, claimUnresolved: claimUnresolved}
+}
+
+// hookClaimBudgetSpentBefore ends a tier whose claim budget ran out before it
+// reached a candidate. The untried work is still routed here, so the invocation is a
+// retry unless a later store yields work, never an idle drain.
+func hookClaimBudgetSpentBefore(beadID string, cause error, stderr io.Writer) hookClaimResult {
+	fmt.Fprintf(stderr, "gc hook --claim: no time left to try %s: %v\n", beadID, cause) //nolint:errcheck
+	return hookClaimResult{claimsErrored: true, claimUnresolved: true}
 }
 
 // mergeHookClaimCandidateMetadata retains work-query metadata when bd update
@@ -1115,9 +1215,9 @@ var errCrossCityFenced = errors.New("cross-city fence refused the write")
 // FAILS surfaces as an error wrapping the read failure, so the tiers handle it
 // exactly as they handle the write itself failing at that point — a not-found
 // (a bead held in another federated leg) is skipped and the loop moves on to
-// the leg that holds it; any other failure is a claims_errored skip, or on the
-// ready-assignment tier the fail-closed exit that tier already takes — and the
-// drain never launders a store failure into idle. The reclaim seam is
+// the leg that holds it; any other failure is a skip that ends in exit 1 when
+// nothing else is claimed, or on the ready-assignment tier the fail-closed exit
+// that tier already takes — and no drain launders a store failure into idle. The reclaim seam is
 // best-effort by its own contract (any non-reclaim outcome leaves the
 // candidate untouched), so both a refusal and a failed read there read as
 // "nothing reclaimed"; the candidate is skipped and never reaches the claim
@@ -1495,14 +1595,17 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 	// F-B straddle. The CAS was STARTED inside the window and LANDED outside it:
 	// the claim-write child carries its own ceiling, so a claim can commit after
 	// the invoking turn is already gone. That is the same parked claim by another
-	// route, so it takes the same unwind as an undelivered one.
-	if minted && ops.claimWindowSpent() {
+	// route, so it takes the same unwind as an undelivered one. A turn that is
+	// still there receives its claim, however late.
+	if minted && ops.claimWindowSpent() && !ops.invokerAlive() {
 		cause := fmt.Sprintf("claim of %s landed after the %s claim window closed (invocation age %s); releasing it rather than parking it",
 			bead.ID, ops.claimWindowOrDefault(), ops.invocationAge().Round(time.Millisecond))
 		return unwindUndeliveredHookClaim(hookClaimReleaseReasonStraddled, cause, bead, opts, ops, dir, stderr)
 	}
 	result.RootBeadID = strings.TrimSpace(bead.Metadata[beadmeta.RootBeadIDMetadataKey])
 	result.ContinuationGroup = strings.TrimSpace(bead.Metadata[beadmeta.ContinuationGroupMetadataKey])
+	result.CommentCount = resolveHookClaimCommentCount(bead, opts, dir)
+	result.PreviousSessionID, result.PreviousSessionEnd = previousSessionOfClaim(bead, result.Reason == "existing_assignment", hookClaimSessionID(opts.Env))
 	durable, stamped := stampHookClaimIdentity(bead, opts, ops, dir, stderr)
 	if stamped && hookClaimLifecycleCandidate(durable, opts) {
 		ops.EmitExecutionStepStarted(durable, dir, opts.Env, opts.Assignee)
@@ -1610,8 +1713,9 @@ func unwindUndeliveredHookClaim(reason, cause string, bead beads.Bead, opts hook
 // nothing. The reason is "no_work" for a genuinely idle store; it is
 // "workspace_bound" when the workspace guard skipped candidates, or
 // "claims_errored" when claimsErrored is set — ready work existed but every
-// eligible claim mutation errored — so an operational write failure stays
-// distinguishable from idle even though both still drain and reclaim next tick.
+// eligible claim was refused with proof that no store in this session's reach can
+// take it — so that stays distinguishable from idle. A claim the store merely
+// failed never gets here (refuseUnresolvedHookClaimDrain).
 //
 // dir is the store context the diagnostics classification reads through; it is
 // used ONLY after the drain has been written. See recordDemandClaimDivergence:
@@ -1801,7 +1905,13 @@ func hookClaimWithBdStore(ctx context.Context, dir string, env []string, beadID,
 	store := hookClaimBdStoreContext(ctx, dir, env, assignee)
 	return hookClaimThroughStore(beadID, assignee,
 		func() (beads.Bead, bool, error) { return store.Claim(beadID) },
-		store.Get)
+		func(id string) (beads.Bead, error) {
+			// The readback answers for a write that already landed, so it runs on a
+			// deadline of its own: the write can spend all of the caller's.
+			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hookClaimMutationTimeout)
+			defer cancel()
+			return hookClaimBdStoreContext(readCtx, dir, env, assignee).Get(id)
+		})
 }
 
 // hookClaimReclaimWithBdStore attempts a scoped stale-lease reclaim (ga-7rj87d
@@ -1866,10 +1976,10 @@ func hookClaimThroughStore(beadID, assignee string, claim func() (beads.Bead, bo
 // bead to its work that the close gate later reads, ADR-0009) plus the durable
 // session back-reference gc.session_id / gc.session_name (#2843) so the dashboard
 // run-detail can resolve which session executed a pool step after the transient
-// Assignee is cleared on close, plus gc.claimed_at (OBS-001), the write-once claim
-// timestamp that feeds the created→claimed and claimed→started latency-watch
-// transitions. graphroute leaves pool steps unbound at route time, deferring the
-// session binding to this claim (graphroute.go:200-203).
+// Assignee is cleared on close, plus gc.claimed_at (OBS-001), the claim timestamp
+// that feeds the created→claimed and claimed→started latency-watch transitions.
+// graphroute leaves pool steps unbound at route time, deferring the session binding
+// to this claim (graphroute.go:200-203).
 //
 // The patch is compare-and-skipped against the bead's current metadata and the
 // write is issued only when at least one key actually changes: this runs again on
@@ -1878,9 +1988,9 @@ func hookClaimThroughStore(beadID, assignee string, claim func() (beads.Bead, bo
 // (the cache-reconcile flood class). gc.claimed_at is the one key in this patch
 // that cannot use "differs from current → overwrite" — time.Now() differs from any
 // stored value on every tick by construction, so it would defeat the compare-and-
-// skip guard by itself. hookClaimIdentityPatch instead treats it as write-once:
-// stamped only when absent, never touched again once set. Best-effort: a missing
-// repo, detached HEAD, absent session, or write error never blocks the claim.
+// skip guard by itself. hookClaimIdentityPatch instead stamps it only when absent
+// and leaves a value that is there alone. Best-effort: a missing repo, detached
+// HEAD, absent session, or write error never blocks the claim.
 func stampHookClaimIdentity(bead beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) (beads.Bead, bool) {
 	patch := hookClaimIdentityPatch(bead, opts, ops, dir)
 	sessionID := hookClaimSessionID(opts.Env)
@@ -1948,9 +2058,10 @@ func hookClaimLifecycleCandidate(bead beads.Bead, opts hookClaimOptions) bool {
 // canonical key while the legacy key disagrees is a state worktreeSpecForBead
 // refuses outright.
 //
-// gc.claimed_at (OBS-001) is differently shaped from all of those: it is
-// WRITE-ONCE, stamped only when absent from the bead's current metadata and never
-// touched again. A naive claimed_at = now() would differ from
+// gc.claimed_at (OBS-001) is differently shaped from all of those: this patch
+// stamps it only when absent from the bead's current metadata and never overwrites
+// it. It goes absent again when `gc sling --reassign` clears it, and the next claim
+// then stamps a new time. A naive claimed_at = now() would differ from
 // the stored value on every tick by construction and defeat the compare-and-skip
 // protection the rest of this function relies on (see stampHookClaimIdentity's doc
 // comment on the flood-class risk). It is also unconditional across control and
@@ -2028,6 +2139,13 @@ func hookClaimIdentityPatch(bead beads.Bead, opts hookClaimOptions, ops hookClai
 	}
 	if strings.TrimSpace(bead.Metadata[beadmeta.ClaimedAtMetadataKey]) == "" {
 		patch[beadmeta.ClaimedAtMetadataKey] = time.Now().UTC().Format(time.RFC3339)
+	}
+	// This claim's result line carries the record of the session that ended while
+	// it held the bead, so the next one must not.
+	for _, key := range []string{beadmeta.EndedSessionIDMetadataKey, beadmeta.EndedSessionReasonMetadataKey} {
+		if bead.Metadata[key] != "" {
+			patch[key] = ""
+		}
 	}
 	return patch
 }

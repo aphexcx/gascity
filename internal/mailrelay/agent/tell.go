@@ -11,9 +11,6 @@ import (
 	"time"
 )
 
-// gcTimeout bounds each gc command the agent runs.
-const gcTimeout = 45 * time.Second
-
 // maxTellText bounds the gc failure quoted in the agent's log.
 const maxTellText = 200
 
@@ -30,15 +27,13 @@ type Runner interface {
 	Run(ctx context.Context, args ...string) ([]byte, error)
 }
 
-// execRunner runs gc as a bounded child process, in the agent's working
-// folder and environment, so gc finds the city as it does for any command
-// run there. Its standard output, read up to maxGCAnswer bytes, is the
-// command's answer; its standard error is not kept.
+// execRunner runs gc as a child process that is killed when its context ends,
+// in the agent's working folder and environment, so gc finds the city as it
+// does for any command run there. Its standard output, read up to maxGCAnswer
+// bytes, is the command's answer; its standard error is not kept.
 type execRunner struct{ path string }
 
 func (r execRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, gcTimeout)
-	defer cancel()
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, r.path, args...)
 	cmd.Stdout = &limitedWriter{w: &out, left: maxGCAnswer}

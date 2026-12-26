@@ -2279,3 +2279,40 @@ func TestDoltliteDependencySnapshotCompletenessIsGuarded(t *testing.T) {
 		t.Fatalf("cached DepList = %#v, want the snapshot's gc-child -> gc-parent", cached)
 	}
 }
+
+func TestDoltliteCachingStoreReadsParkedTicketsWithoutBd(t *testing.T) {
+	at := time.Unix(1000, 0)
+	row := func(id, status string) testDoltliteIssue {
+		return testDoltliteIssue{ID: id, Title: id, Status: status, IssueType: "task", CreatedAt: at, UpdatedAt: at}
+	}
+	wisp := row("gc-parked-wisp", "deferred")
+	wisp.Ephemeral = true
+	store := newDoltliteStoreWithRows(t, []testDoltliteIssue{
+		row("gc-open", "open"), row("gc-blocked", "blocked"), row("gc-deferred", "deferred"),
+	}, []testDoltliteIssue{wisp})
+	var programs []string
+	store.BdStore = NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+		programs = append(programs, strings.Join(args, " "))
+		return []byte("[]"), nil
+	})
+	cache := NewCachingStoreForTest(store, nil)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	held := cachedOpen(cache)
+	programs = nil
+
+	open, err := cache.List(ListQuery{Status: "open", AllowScan: true, Live: true, TierMode: TierBoth})
+	if err != nil {
+		t.Fatalf("live open list: %v", err)
+	}
+	if got := ids(open); !slices.Equal(got, []string{"gc-open"}) {
+		t.Errorf("live open list = %v, want only gc-open", got)
+	}
+	if len(programs) != 0 {
+		t.Errorf("a store that reads its own file started %d bd programs: %q", len(programs), programs)
+	}
+	if want := []string{"gc-blocked", "gc-deferred", "gc-open", "gc-parked-wisp"}; !slices.Equal(held, want) || !slices.Equal(cachedOpen(cache), want) {
+		t.Errorf("cache holds as open: %v after the prime, %v after the list; want %v both times", held, cachedOpen(cache), want)
+	}
+}

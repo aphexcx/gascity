@@ -99,7 +99,10 @@ func classifyDelta(st storeState, in snapshotInputs, postPreserveFresh map[strin
 				return deltaNone
 			}
 		case c:
-			return deltaNone // eviction cell never diverges from B
+			// The eviction cell diverges from B only for a confirmed close of a
+			// recently written row, which the generators do not build; see
+			// TestReconcileAnnouncesTheConfirmedCloseOfARecentlyWrittenRecord.
+			return deltaNone
 		default:
 			// orphan (no row either side). Quiescent ⇒ fences <= startSeq
 			// (invariant Q), so the only protector is recency.

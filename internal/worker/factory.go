@@ -170,6 +170,9 @@ func (f *Factory) Session(spec SessionSpec) (*SessionHandle, error) {
 	handle.buildSessionLaunch = f.buildSessionLaunch
 	handle.launchProvider = f.provider
 	handle.controllerRunning = f.controllerRunning
+	if f.store != nil {
+		handle.storedUsageCursor = f.storedUsageCursor
+	}
 	return handle, nil
 }
 

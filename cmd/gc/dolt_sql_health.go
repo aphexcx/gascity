@@ -7,10 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/doltpool"
@@ -107,6 +111,29 @@ func managedDoltReadOnlyProbeSQLFor(db string) string {
 		return ""
 	}
 	return strings.Join(stmts, "; ") + ";"
+}
+
+// managedDoltClientErrnos are the failures of a dial that speak of the dialing
+// process or its host, never of the server.
+var managedDoltClientErrnos = []syscall.Errno{
+	syscall.EADDRNOTAVAIL,          // no local address or port
+	syscall.EMFILE, syscall.ENFILE, // no file handle
+	syscall.ENOBUFS, syscall.ENOMEM, syscall.EAGAIN, // no buffer, memory or process
+	syscall.EPERM, syscall.EACCES, // not allowed to connect
+	syscall.ENETDOWN, syscall.ENETUNREACH, syscall.EHOSTUNREACH, // no network
+}
+
+// managedDoltClientFault reports whether err says that this client could not
+// ask: it cannot dial, start the dolt program or open a file. That says
+// nothing about the server.
+func managedDoltClientFault(err error) bool {
+	var noProgram *exec.Error
+	var noFile *fs.PathError
+	if errors.As(err, &noProgram) || errors.As(err, &noFile) {
+		return true
+	}
+	var errno syscall.Errno
+	return errors.As(err, &errno) && slices.Contains(managedDoltClientErrnos, errno)
 }
 
 func managedDoltQueryProbe(host, port, user string) error {
@@ -240,7 +267,11 @@ func managedDoltConnectionCount(host, port, user string) (string, error) {
 	return "", fmt.Errorf("parse connection count from %q", strings.TrimSpace(out))
 }
 
-func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (managedDoltSQLHealthReport, error) {
+// managedDoltHealthCheck asks the server a query and, with checkReadOnly,
+// whether it takes writes. An error beside a query-ready report is the write
+// check's, any other the query's. The connection count is optional: a caller
+// with a deadline does not ask for it, and one that fails is left blank.
+func managedDoltHealthCheck(host, port, user string, checkReadOnly, countConnections bool) (managedDoltSQLHealthReport, error) {
 	if err := managedDoltQueryProbe(host, port, user); err != nil {
 		return managedDoltSQLHealthReport{}, err
 	}
@@ -252,13 +283,15 @@ func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (manage
 		state, err := managedDoltReadOnlyState(host, port, user)
 		if err != nil {
 			if !errors.Is(err, errManagedDoltNoUserDatabase) {
-				return managedDoltSQLHealthReport{}, err
+				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "unknown"}, err
 			}
 		}
 		report.ReadOnly = state
 	}
-	if count, err := managedDoltConnectionCount(host, port, user); err == nil {
-		report.ConnectionCount = count
+	if countConnections {
+		if count, err := managedDoltConnectionCount(host, port, user); err == nil {
+			report.ConnectionCount = count
+		}
 	}
 	return report, nil
 }
@@ -491,5 +524,22 @@ func runManagedDoltSQLContext(parent context.Context, host, port, user string, a
 	if msg == "" {
 		return "", err
 	}
-	return "", fmt.Errorf("%s", msg)
+	return "", managedDoltProgramError(net.JoinHostPort(host, port), msg)
+}
+
+// managedDoltProgramError is an error in the dolt program's own words. The
+// program reports a failed dial as text only, so the errno of a client's fault
+// is read back from it. Only a dial of addr counts: a server can relay the
+// same words about a file or a remote of its own.
+func managedDoltProgramError(addr, output string) error {
+	if _, dial, ok := strings.Cut(output, "dial tcp "+addr+": "); ok {
+		dial, _, _ = strings.Cut(dial, "\n")
+		for _, errno := range managedDoltClientErrnos {
+			if strings.HasSuffix(dial, ": "+errno.Error()) {
+				before, after, _ := strings.Cut(output, errno.Error())
+				return fmt.Errorf("%s%w%s", before, errno, after)
+			}
+		}
+	}
+	return errors.New(output)
 }

@@ -194,15 +194,17 @@ func TestDirectHookInvocationCarriesNoCallbackLaneMarker(t *testing.T) {
 }
 
 // TestHookClaimWindowExpiredRefusesFreshClaim pins F-B: a claim whose window is
-// already spent when it reaches the mutation tier is a claim whose invoking turn
-// is gone. It must not mint, and it must not write a drain record either — a
-// spent window is not an idle store, and laundering it into no_work is exactly
-// the "clean drain and killed command are indistinguishable" failure this fixes.
+// already spent when it reaches the mutation tier, and whose invoking process no
+// longer exists, is an orphaned tool call. It must not mint, and it must not write
+// a drain record either — a spent window is not an idle store, and laundering it
+// into no_work is exactly the "clean drain and killed command are
+// indistinguishable" failure this fixes.
 func TestHookClaimWindowExpiredRefusesFreshClaim(t *testing.T) {
 	rec := &turnBoundClaimRecorder{}
 	ops := rec.ops(t, turnBoundRoutedWork)
 	ops.InvokedAt = time.Now().Add(-90 * time.Second)
 	ops.ClaimWindow = 45 * time.Second
+	ops.InvokerAlive = func() bool { return false }
 
 	var stdout, stderr bytes.Buffer
 	code := doHookClaim("query", "/rig", hookClaimOptions{
@@ -230,8 +232,11 @@ func TestHookClaimWindowExpiredRefusesFreshClaim(t *testing.T) {
 	if got := rec.windowExpired[0].InvocationAge; got < 90*time.Second {
 		t.Fatalf("event invocation age = %s, want >= 90s", got)
 	}
-	if !strings.Contains(stderr.String(), "claim window") {
-		t.Fatalf("stderr = %q, want a named claim-window diagnostic", stderr.String())
+	if rec.windowExpired[0].ParentAlive {
+		t.Fatal("the event reports a live parent for an orphaned invocation")
+	}
+	if !strings.Contains(stderr.String(), "claim window") || !strings.Contains(stderr.String(), "is gone") {
+		t.Fatalf("stderr = %q, want a named claim-window diagnostic for a turn that is gone", stderr.String())
 	}
 }
 
@@ -358,14 +363,16 @@ func TestHookClaimWindowDefaultCoversWorkQueryBudget(t *testing.T) {
 }
 
 // TestHookClaimWindowBoundsTheClaimWriteChild pins the ctx half of F-B: the
-// claim-write child's own deadline is the REMAINING window, not the flat
-// mutation timeout. Without it a claim started at second 44 of a 45s window
-// keeps a bd subprocess alive for another 10s past the fence.
+// claim-write child of an orphaned invocation runs for the REMAINING window, not
+// the flat write budget. Without it a claim started at second 44 of a 45s window
+// keeps a bd subprocess alive long past the fence. A live turn has the reserve
+// instead (TestHookClaimSlowDiscoveryLeavesTheClaimItsReserve).
 func TestHookClaimWindowBoundsTheClaimWriteChild(t *testing.T) {
 	rec := &turnBoundClaimRecorder{}
 	ops := rec.ops(t, turnBoundRoutedWork)
 	ops.InvokedAt = time.Now().Add(-44 * time.Second)
 	ops.ClaimWindow = 45 * time.Second
+	ops.InvokerAlive = func() bool { return false }
 
 	var stdout, stderr bytes.Buffer
 	doHookClaim("query", "/rig", hookClaimOptions{
@@ -457,6 +464,7 @@ func TestHookClaimStraddleUnwinds(t *testing.T) {
 	ops.Now = func() time.Time { return clock }
 	ops.InvokedAt = clock
 	ops.ClaimWindow = 40 * time.Second
+	ops.InvokerAlive = func() bool { return false }
 	baseClaim := ops.Claim
 	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
 		// The CAS commits, but only after the invoking process's window is spent —
@@ -629,6 +637,7 @@ func TestHookClaimStraddleLeavesSessionClaimUntouched(t *testing.T) {
 	ops.Now = func() time.Time { return clock }
 	ops.InvokedAt = clock
 	ops.ClaimWindow = 40 * time.Second
+	ops.InvokerAlive = func() bool { return false }
 	baseClaim := ops.Claim
 	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
 		// The CAS commits after the invoking process's window is spent — the straddle.

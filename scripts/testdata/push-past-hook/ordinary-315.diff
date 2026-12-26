@@ -1,0 +1,120 @@
+diff --git a/cmd/gc/cmd_mail.go b/cmd/gc/cmd_mail.go
+index 3b7ff8f8f9..e45029cc6b 100644
+--- a/cmd/gc/cmd_mail.go
++++ b/cmd/gc/cmd_mail.go
+@@ -1747,12 +1747,15 @@ func newMailReplyCmd(stdout, stderr io.Writer) *cobra.Command {
+ 
+ Local replies inherit the original thread ID. A From of the form CITY/AGENT
+ that is not a sender of this city is answered in CITY: the reply starts a new
+-message in that city's inbox through the context whose city is CITY. The From
+-alone chooses the city, so the answer goes to the city the From names, which
+-may not be the city the mail came from. A sender name that contains a slash is
+-read as CITY/AGENT. A From that a session or a configured agent of this city
+-sent is answered here. If no context matches, two match, or the From also
+-matches a local rig or session, the command exits with an error before sending.
++message in that city's inbox through the context whose city is CITY. If no
++context's city is CITY and CITY is the id of the registered key that delivered
++the mail, the reply goes through the context named CITY, and one leading
++"<that context's city>/" is dropped from AGENT. Otherwise the From alone
++chooses the city, so the answer goes to the city the From names, which may not
++be the city the mail came from. A sender name that contains a slash is read as
++CITY/AGENT. A From that a session or a configured agent of this city sent is
++answered here. If no context matches, two match, or the From also matches a
++local rig or session, the command exits with an error before sending.
+ To choose the destination yourself, use gc --context CITY mail send AGENT.
+ An unqualified From override is indistinguishable from local mail.
+ A qualified override is trusted as written.
+diff --git a/cmd/gc/mail_remote.go b/cmd/gc/mail_remote.go
+index c6ff5491a4..d8b46ce656 100644
+--- a/cmd/gc/mail_remote.go
++++ b/cmd/gc/mail_remote.go
+@@ -180,12 +180,18 @@ type mailReplyResolver struct {
+ }
+ 
+ // target resolves a city-qualified return address against the local
+-// registry. A context may have an alias distinct from its destination city.
++// registry. A context may have an alias distinct from its destination city:
++// the context whose city heads the address answers it. When there is none and
++// the head is the id of the key that delivered the mail, the context of that
++// name does, and the recipient loses one leading "<that context's city>/".
+ func (r mailReplyResolver) target(original mail.Message, providerLocal bool, stderr io.Writer) (*remoteTarget, string, error) {
+ 	city, recipient, qualified := strings.Cut(original.From, "/")
++	unresolvable := func() error {
++		return fmt.Errorf("cannot resolve sender %q; use gc --context CITY mail send AGENT", original.From)
++	}
+ 	if strings.TrimSpace(original.From) == "" || strings.IndexFunc(original.From, unicode.IsControl) >= 0 ||
+ 		qualified && (city == "" || recipient == "" || strings.Contains(original.From, "//") || strings.HasSuffix(recipient, "/") || strings.HasPrefix(recipient, "-")) {
+-		return nil, "", fmt.Errorf("cannot resolve sender %q; use gc --context CITY mail send AGENT", original.From)
++		return nil, "", unresolvable()
+ 	}
+ 	if !qualified {
+ 		// Exec providers own their local recipient namespace. Only the provider
+@@ -247,6 +253,15 @@ func (r mailReplyResolver) target(original mail.Message, providerLocal bool, std
+ 			name = candidate.Name
+ 		}
+ 	}
++	if name == "" && original.DeliveredKeyID == city {
++		if named, ok := contexts.Lookup(city); ok {
++			name = named.Name
++			recipient = strings.TrimPrefix(recipient, named.EffectiveCity()+"/")
++			if strings.HasPrefix(recipient, "-") {
++				return nil, "", unresolvable()
++			}
++		}
++	}
+ 	if name != "" && (localSender || rigConfigHasRigNamed(r.cfg, city)) {
+ 		return nil, "", fmt.Errorf("sender %q matches both a local address namespace and city %q; to reply there use %s", original.From, city, hint(name))
+ 	}
+diff --git a/internal/mail/beadmail/beadmail.go b/internal/mail/beadmail/beadmail.go
+index c41ca1aace..7018fce2d3 100644
+--- a/internal/mail/beadmail/beadmail.go
++++ b/internal/mail/beadmail/beadmail.go
+@@ -1512,19 +1512,20 @@ func beadToMessage(b beads.Bead) mail.Message {
+ 		read = false
+ 	}
+ 	return mail.Message{
+-		ID:            b.ID,
+-		From:          from,
+-		FromSessionID: b.Metadata[fromSessionIDMetadataKey],
+-		To:            to,
+-		ToSessionID:   b.Metadata[toSessionIDMetadataKey],
+-		Subject:       b.Title,
+-		Body:          b.Description,
+-		CreatedAt:     b.CreatedAt,
+-		Read:          read,
+-		ThreadID:      extractLabel(b.Labels, "thread:"),
+-		ReplyTo:       extractLabel(b.Labels, "reply-to:"),
+-		Priority:      extractPriority(b.Labels),
+-		CC:            extractCC(b.Labels),
++		ID:             b.ID,
++		From:           from,
++		FromSessionID:  b.Metadata[fromSessionIDMetadataKey],
++		DeliveredKeyID: b.Metadata[mail.DeliveredKeyIDMetadataKey],
++		To:             to,
++		ToSessionID:    b.Metadata[toSessionIDMetadataKey],
++		Subject:        b.Title,
++		Body:           b.Description,
++		CreatedAt:      b.CreatedAt,
++		Read:           read,
++		ThreadID:       extractLabel(b.Labels, "thread:"),
++		ReplyTo:        extractLabel(b.Labels, "reply-to:"),
++		Priority:       extractPriority(b.Labels),
++		CC:             extractCC(b.Labels),
+ 	}
+ }
+ 
+diff --git a/internal/mail/mail.go b/internal/mail/mail.go
+index f75390dc52..dd2eeb8bdb 100644
+--- a/internal/mail/mail.go
++++ b/internal/mail/mail.go
+@@ -131,6 +131,10 @@ type Message struct {
+ 	// FromSessionID is the local route captured by the storing provider.
+ 	// Session IDs are meaningful only within that store.
+ 	FromSessionID string `json:"-"`
++	// DeliveredKeyID is the id of the registered city's key that delivered
++	// the message, as the listener verified it (DeliveredKeyIDMetadataKey).
++	// Empty when no such key delivered it or the provider does not store it.
++	DeliveredKeyID string `json:"-"`
+ 	// ToSessionID is the stable local recipient route when the provider
+ 	// stores one separately from the display address.
+ 	ToSessionID string `json:"-"`

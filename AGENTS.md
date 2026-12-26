@@ -455,6 +455,12 @@ Makefile is insufficient because each nested runner rebuilds the environment
 and would otherwise restore user Git configuration through the preserved
 `HOME`.
 
+The same four take the tests' `PATH` from `scripts/test-path`. Where `git` on
+that `PATH` is Apple's `/usr/bin/git` and the Command Line Tools are installed,
+it puts their git first: Apple's starts `xcodebuild` on its first call under
+each new `HOME`. A test that sets its own `PATH` with `/usr/bin` in it finds
+Apple's git again.
+
 ## Code quality gates
 
 Before considering any task complete:
@@ -464,8 +470,11 @@ Before considering any task complete:
 - Broader process/integration coverage uses the sharded targets documented in
   `TESTING.md` instead of one monolithic `go test ./...` sweep
 - `go vet ./...` clean
-- `.githooks/pre-commit` is active locally (verify with `make check-hooks`)
-  and has run for the staged change. See "Git hook ownership" below — beads'
+- `.githooks/pre-commit` is active locally (verify with `make check-hooks`),
+  and every check in it has run on the finished change: either on each commit,
+  or by light commits (`GC_PRECOMMIT=light`) followed by one passing
+  `make check-range BASE=<base sha>` on the final commit. A commit made after
+  that run needs a new run. See "Git hook ownership" below — beads'
   installer silently takes `core.hooksPath` over, and a bypassed hook cannot
   report its own absence.
 - `make dashboard-ci` passes for any change touching `internal/api/`,

@@ -148,7 +148,7 @@ func resolveReadTarget() (remoteClient *api.Client, isRemote bool, cityPath stri
 // resolveReadClient retains the selected city for local store reads and the
 // remote target for commands that echo it.
 func resolveReadClient() (*api.Client, resolvedContext, error) {
-	ctx, err := resolveContextAllowRemoteMode(contextResolutionMode{cityOnly: true})
+	ctx, err := resolveContextAllowRemoteMode(cityOnlyResolution)
 	if err != nil || ctx.Remote == nil {
 		return nil, ctx, err
 	}

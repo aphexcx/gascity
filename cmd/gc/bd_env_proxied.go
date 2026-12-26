@@ -239,8 +239,14 @@ func (p *proxiedBDPin) matches(env map[string]string) bool {
 	return ok == had && path == prev && env["BD_BIN"] == p.workspace["BD_BIN"]
 }
 
+// remember stores a projection under the stamp read before it was built, and
+// returns it. One built from a config that can be older than that stamp is not
+// stored. A snapshot is the caller's own config and is matched on every hit.
 func (p *proxiedBDPin) remember(cityPath, scopeRoot, stamp string, env map[string]string) map[string]string {
 	proxiedScopeRuntimeEnvBuilds.Add(1)
+	if !p.snapshot && invocationConfigOpen() {
+		return env
+	}
 	proxiedScopeRuntimeEnvCache.Store(proxiedScopeRuntimeEnvCacheKey(cityPath, scopeRoot), &proxiedScopeRuntimeEnvEntry{
 		stamp: stamp,
 		env:   maps.Clone(env),

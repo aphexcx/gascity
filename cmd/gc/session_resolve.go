@@ -30,6 +30,9 @@ type namedSessionResolveOptions struct {
 	allowClosed         bool
 	materialize         bool
 	materializeMetadata map[string]string
+	// exactIDChecked says the caller already read the identifier as an exact
+	// bead id and found no session there, so resolution skips that read.
+	exactIDChecked bool
 }
 
 const templateTargetPrefix = "template:"
@@ -135,10 +138,12 @@ func resolveSessionIDWithOptions(
 	if _, ok := parseTemplateTarget(identifier); ok {
 		return "", fmt.Errorf("%w: %q", session.ErrSessionNotFound, identifier)
 	}
-	if id, err := session.ResolveSessionIDByExactID(store, identifier); err == nil {
-		return id, nil
-	} else if !errors.Is(err, session.ErrSessionNotFound) {
-		return "", err
+	if !opts.exactIDChecked {
+		if id, err := session.ResolveSessionIDByExactID(store, identifier); err == nil {
+			return id, nil
+		} else if !errors.Is(err, session.ErrSessionNotFound) {
+			return "", err
+		}
 	}
 	if id, matched, err := resolveConfiguredNamedSessionID(cityPath, cfg, store, identifier, opts); err == nil {
 		return id, nil

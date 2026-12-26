@@ -3,6 +3,7 @@ package beads
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -437,4 +438,126 @@ func TestTxCloseRacingLiveListAnnouncesBeadClosedOnce(t *testing.T) {
 		t.Fatalf("Tx: %v", err)
 	}
 	assertClosedExactlyOnce(t, rec, seed.ID, "after a Tx close raced a live list")
+}
+
+// conditionalHookStore is a getHookStore with conditional writes. No read
+// follows its atomic close, so that one runs the hook itself.
+type conditionalHookStore struct {
+	*getHookStore
+	ConditionalWriter
+	mem *MemStore
+}
+
+func (s *conditionalHookStore) CloseWithMetadataIfMatch(id string, expectedRevision int64, metadata map[string]string) (Bead, error) {
+	closed, err := s.mem.closeWithMetadataIfMatch(id, expectedRevision, metadata)
+	if hook := s.onGet; hook != nil {
+		s.onGet = nil
+		hook(id)
+	}
+	return closed, err
+}
+
+// A pass that reads a record closed between a local close's backing write and
+// its cache absorb must leave the announcement to that close, also when the
+// record was written to just before.
+func TestLocalCloseRacingReconcileAnnouncesBeadClosedOnce(t *testing.T) {
+	t.Parallel()
+	closed := "closed"
+	for _, tc := range []struct {
+		name  string
+		close func(cs *CachingStore, id string) error
+	}{
+		{"Close", func(cs *CachingStore, id string) error { return cs.Close(id) }},
+		{"Update", func(cs *CachingStore, id string) error { return cs.Update(id, UpdateOpts{Status: &closed}) }},
+		{"CloseAll", func(cs *CachingStore, id string) error {
+			_, err := cs.CloseAll([]string{id}, nil)
+			return err
+		}},
+		{"Tx.Close", func(cs *CachingStore, id string) error {
+			return cs.Tx("close", func(tx Tx) error { return tx.Close(id) })
+		}},
+		{"Tx.Update", func(cs *CachingStore, id string) error {
+			return cs.Tx("close", func(tx Tx) error { return tx.Update(id, UpdateOpts{Status: &closed}) })
+		}},
+		{"CloseIfMatch", func(cs *CachingStore, id string) error {
+			b, err := cs.Get(id)
+			if err != nil {
+				return err
+			}
+			return cs.CloseIfMatch(id, b.Revision)
+		}},
+		{"CloseWithMetadataIfMatch", func(cs *CachingStore, id string) error {
+			b, err := cs.Get(id)
+			if err != nil {
+				return err
+			}
+			closer, ok := AtomicConditionalCloserFor(cs)
+			if !ok {
+				return ErrConditionalWriteUnsupported
+			}
+			_, err = closer.CloseWithMetadataIfMatch(id, b.Revision, map[string]string{"k": "v"})
+			return err
+		}},
+	} {
+		for _, written := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/written just before %v", tc.name, written), func(t *testing.T) {
+				t.Parallel()
+				mem := NewMemStore()
+				seed, err := mem.Create(Bead{Title: "plain task", Status: "open"})
+				if err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+				backing := &getHookStore{Store: mem}
+				rec := &closeEventRecorder{}
+				cs := NewCachingStoreForTest(&conditionalHookStore{backing, mem, mem}, rec.onChange(t))
+				if err := cs.Prime(context.Background()); err != nil {
+					t.Fatalf("Prime: %v", err)
+				}
+				if written {
+					if err := cs.SetMetadata(seed.ID, "note", "written just now"); err != nil {
+						t.Fatalf("SetMetadata: %v", err)
+					}
+				}
+				rec.reset()
+
+				backing.onGet = func(string) { cs.runReconciliation() }
+				if err := tc.close(cs, seed.ID); err != nil {
+					t.Fatalf("%s: %v", tc.name, err)
+				}
+				cs.runReconciliation()
+				assertClosedExactlyOnce(t, rec, seed.ID, "after "+tc.name+" raced a reconcile pass")
+			})
+		}
+	}
+}
+
+// A fenced close evicts the row, so no later pass finds the close. When its
+// refresh fails it must announce the close all the same.
+func TestCloseIfMatchAnnouncesACloseItCannotRefresh(t *testing.T) {
+	t.Parallel()
+	mem := NewMemStore()
+	seed, err := mem.Create(Bead{Title: "plain task", Status: "open"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	backing := &droppingListStore{Store: mem}
+	rec := &closeEventRecorder{}
+	cs := NewCachingStoreForTest(struct {
+		*droppingListStore
+		ConditionalWriter
+	}{backing, mem}, rec.onChange(t))
+	if err := cs.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	b, err := cs.Get(seed.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	backing.getErr = map[string]error{seed.ID: errors.New("connection reset")}
+	if err := cs.CloseIfMatch(seed.ID, b.Revision); err != nil {
+		t.Fatalf("CloseIfMatch: %v", err)
+	}
+	backing.getErr = nil
+	cs.runReconciliation()
+	assertClosedExactlyOnce(t, rec, seed.ID, "after a fenced close that could not refresh")
 }

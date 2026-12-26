@@ -85,6 +85,8 @@ type dispatchScanOptions struct {
 	Events           events.Recorder
 	SessionIdleProbe func(sessionpkg.Info) (idle bool, known bool)
 	MailPasteFunc    dispatchMailPasteFunc
+	MailTurnFunc     dispatchMailTurnFunc
+	VisitWork        func(beads.Store, beads.Bead) // called for each open or in-progress row the scan reads
 }
 
 func dispatchHealthPath(cityPath string) string {
@@ -151,6 +153,9 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 				return dispatchHealth{}, nil, fmt.Errorf("listing %s work: %w", status, err)
 			}
 			for _, b := range items {
+				if opts.VisitWork != nil {
+					opts.VisitWork(ws, b)
+				}
 				if _, exists := workByID[b.ID]; !exists {
 					workByID[b.ID] = b
 				}
@@ -272,7 +277,7 @@ func appendDispatchMailHealthItems(
 	sort.Slice(msgs, func(i, j int) bool { return msgs[i].ID < msgs[j].ID })
 
 	for _, m := range msgs {
-		if strings.TrimSpace(m.Metadata["mail.notify"]) != "true" {
+		if !mailTracksTurn(m) {
 			continue
 		}
 		if strings.TrimSpace(m.Metadata["mail.returned_at"]) != "" {

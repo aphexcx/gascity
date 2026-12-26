@@ -1,0 +1,404 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
+	"github.com/gastownhall/gascity/internal/session"
+	"github.com/spf13/cobra"
+)
+
+// setupMailTurnCity makes a file-backed city with a stopped session under each
+// alias, and shortens the ordinary wait for the nudge queue's lock.
+func setupMailTurnCity(t *testing.T, config string, aliases ...string) (string, beads.Store) {
+	t.Helper()
+	for key, value := range map[string]string{
+		"GC_BEADS": "file", "GC_MAIL": "", "GC_SESSION": "fake",
+		"GC_ALIAS": "", "GC_SESSION_ID": "", "GC_AGENT": "",
+	} {
+		t.Setenv(key, value)
+	}
+	cityPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"+config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_CITY", cityPath)
+	store, err := openCityStoreAt(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, alias := range aliases {
+		if _, err := store.Create(beads.Bead{
+			Type: session.BeadType, Labels: []string{session.LabelSession},
+			Metadata: map[string]string{"alias": alias, "session_name": alias + "-session", "provider": "fake"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait, patience := nudgeQueueLockWait, mailNotifyLockPatience
+	nudgeQueueLockWait = 10 * time.Millisecond
+	t.Cleanup(func() { nudgeQueueLockWait, mailNotifyLockPatience = wait, patience })
+	return cityPath, store
+}
+
+// holdNudgeQueueLock takes the queue's lock as another process would and
+// returns the call that gives it back.
+func holdNudgeQueueLock(t *testing.T, cityPath string) (release func()) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(nudgequeue.LockPath(cityPath)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(nudgequeue.LockPath(cityPath), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(func() { _ = f.Close() })
+	t.Cleanup(release)
+	return release
+}
+
+// lineHook calls on for each write that has text in it.
+type lineHook struct {
+	bytes.Buffer
+	text string
+	on   func()
+}
+
+func (h *lineHook) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), h.text) {
+		h.on()
+	}
+	return h.Buffer.Write(p)
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	return lines[len(lines)-1]
+}
+
+// TestMailNotifyAsksAgainOnceTheNudgeQueueIsFree pins that a turn that missed
+// the queue's lock is asked for again by the same command, for the same mail.
+func TestMailNotifyAsksAgainOnceTheNudgeQueueIsFree(t *testing.T) {
+	cityPath, store := setupMailTurnCity(t, "", "alice")
+	mailNotifyLockPatience = time.Minute
+	stderr := &lineHook{text: "the nudge queue is busy, still asking for the turn", on: holdNudgeQueueLock(t, cityPath)}
+
+	var stdout bytes.Buffer
+	code := cmdMailSendJSON([]string{"alice", "hello"}, true, false, "human", "", "", "", "", false, &stdout, stderr)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	mails, err := beadmail.New(store).Inbox("alice")
+	if err != nil || len(mails) != 1 {
+		t.Fatalf("alice's inbox = %+v, %v; want the one mail", mails, err)
+	}
+	want := "gc mail send: mail " + mails[0].ID + " to alice is stored; the nudge queue is busy, still asking for the turn (up to 1m0s more)"
+	if got := lastLine(stderr.String()); got != want || strings.Count(stderr.String(), "nudge queue") != 1 {
+		t.Fatalf("stderr = %q, want one word of the wait, last:\n%s", stderr.String(), want)
+	}
+	state, err := nudgequeue.LoadState(cityPath)
+	if err != nil || len(state.Pending) != 1 || state.Pending[0].Reference == nil || state.Pending[0].Reference.ID != mails[0].ID {
+		t.Fatalf("queue = %+v, %v; want one reminder of mail %s", state.Pending, err, mails[0].ID)
+	}
+}
+
+// TestMailNotifyReportsAMailWhoseTurnWasLost pins the answer when the lock
+// never frees: the mail is stored once, the exit code is the one for "stored,
+// not asked", and the last line says what to do instead of sending again.
+func TestMailNotifyReportsAMailWhoseTurnWasLost(t *testing.T) {
+	for _, tt := range []struct {
+		name, command string
+		run           func(original string, stdout, stderr io.Writer) int
+	}{
+		{"send", "gc mail send", func(_ string, stdout, stderr io.Writer) int {
+			return cmdMailSendJSON([]string{"alice", "hello"}, true, false, "human", "", "", "", "", false, stdout, stderr)
+		}},
+		{"send json", "gc mail send", func(_ string, stdout, stderr io.Writer) int {
+			return cmdMailSendJSON([]string{"alice", "hello"}, true, false, "human", "", "", "", "", true, stdout, stderr)
+		}},
+		{"reply", "gc mail reply", func(original string, stdout, stderr io.Writer) int {
+			return cmdMailReplyJSON([]string{original, "hello"}, "", "", true, false, stdout, stderr)
+		}},
+		{"reply json", "gc mail reply", func(original string, stdout, stderr io.Writer) int {
+			return cmdMailReplyJSON([]string{original, "hello"}, "", "", true, true, stdout, stderr)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityPath, store := setupMailTurnCity(t, "", "alice")
+			mailNotifyLockPatience = 20 * time.Millisecond
+			original, err := beadmail.New(store).Send("alice", "human", "Question", "first")
+			if err != nil {
+				t.Fatal(err)
+			}
+			holdNudgeQueueLock(t, cityPath)
+
+			var stdout, stderr bytes.Buffer
+			if code := tt.run(original.ID, &stdout, &stderr); code != 4 {
+				t.Fatalf("exit = %d, want 4; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+			mails, err := beadmail.New(store).Inbox("alice")
+			if err != nil || len(mails) != 1 {
+				t.Fatalf("alice's inbox = %+v, %v; want the one mail", mails, err)
+			}
+			id := mails[0].ID
+			want := tt.command + ": nudge failed: locking nudge queue: timed out waiting 20ms for lock; mail " + id +
+				" to alice is stored, so do not send it again; to ask for the turn alone: gc session nudge alice 'You have mail: gc mail read " + id + "'"
+			if got := lastLine(stderr.String()); got != want {
+				t.Fatalf("last line =\n%s\nwant\n%s", got, want)
+			}
+			if strings.HasSuffix(tt.name, "json") {
+				var result mailActionResult
+				if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+					t.Fatalf("stdout %q: %v", stdout.String(), err)
+				}
+				if !result.OK || result.ID != id || result.Notified || result.Notify != "failed" || len(result.NotifyFailures) != 1 {
+					t.Fatalf("result = %+v, want mail %s stored and its turn failed", result, id)
+				}
+				failure := result.NotifyFailures[0]
+				if failure.ID != id || failure.To != "alice" || !strings.Contains(failure.Error, "timed out waiting") {
+					t.Fatalf("notify failure = %+v", failure)
+				}
+			} else if !strings.Contains(stdout.String(), id) {
+				t.Fatalf("stdout = %q, want the stored mail's id %s", stdout.String(), id)
+			}
+			state, err := nudgequeue.LoadState(cityPath)
+			if err != nil || len(state.Pending) != 0 {
+				t.Fatalf("queue = %+v, %v; want nothing queued", state.Pending, err)
+			}
+		})
+	}
+}
+
+func TestFinishStoredMailKeepsTheCauseOnOneLine(t *testing.T) {
+	failure := newMailNotifyFailure("gc-1", "rig/worker one", errors.Join(errors.New("queue busy"), errors.New("cleanup failed")))
+	var stdout, stderr bytes.Buffer
+	if code := finishStoredMail("gc mail send", mailActionResult{}, false, &failure, false, &stdout, &stderr); code != mailNotifyFailedExitCode {
+		t.Fatalf("exit = %d, want %d", code, mailNotifyFailedExitCode)
+	}
+	if got := stderr.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "queue busy cleanup failed;") || !strings.Contains(got, "gc session nudge 'rig/worker one' ") {
+		t.Fatalf("stderr = %q, want one line with both causes and a command that can be pasted", got)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want nothing", stdout.String())
+	}
+	prev := cityFlag
+	t.Cleanup(func() { cityFlag = prev })
+	cityFlag = "/other city"
+	stderr.Reset()
+	finishStoredMail("gc mail send", mailActionResult{}, false, &failure, false, &stdout, &stderr)
+	finishBroadcast(mailActionResult{}, false, []mailNotifyFailure{failure}, false, &stdout, &stderr)
+	if got := strings.Count(stderr.String(), "gc --city '/other city' session nudge "); got != 2 {
+		t.Fatalf("stderr = %q, want both commands to name the same city", stderr.String())
+	}
+}
+
+// brokenWriter is a standard output that is gone.
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+// TestFinishStoredMailReportsALostTurnWithoutItsJSON pins that a result that
+// cannot be written does not hide the lost turn behind the exit code of a mail
+// that was not stored.
+func TestFinishStoredMailReportsALostTurnWithoutItsJSON(t *testing.T) {
+	failure := newMailNotifyFailure("gc-1", "worker", errors.New("queue busy"))
+	var stderr bytes.Buffer
+	code := finishStoredMail("gc mail send", mailActionResult{}, false, &failure, true, brokenWriter{}, &stderr)
+	if code != mailNotifyFailedExitCode || !strings.Contains(lastLine(stderr.String()), "mail gc-1 to worker is stored") {
+		t.Fatalf("exit = %d stderr=%q, want 4 and the stored mail on the last line", code, stderr.String())
+	}
+	if code := finishBroadcast(mailActionResult{}, false, []mailNotifyFailure{failure}, true, brokenWriter{}, &stderr); code != mailNotifyFailedExitCode {
+		t.Fatalf("broadcast exit = %d, want 4", code)
+	}
+}
+
+func TestMailSendAllNamesRecipientsWhoseTurnWasLost(t *testing.T) {
+	for _, jsonOut := range []bool{false, true} {
+		store := beads.NewMemStore()
+		recipients := map[string]bool{"human": true, "ann": true, "bob": true, "cat": true}
+		nudge := func(recipient, _ string) error {
+			if recipient == "bob" {
+				return nil
+			}
+			return errors.New("queue busy")
+		}
+		var stdout, stderr bytes.Buffer
+		code := doMailSendAllJSON(beadmail.New(store), events.Discard, recipients, "human", []string{"Hold", "Lower the load"}, nudge, jsonOut, &stdout, &stderr)
+		if code != 4 {
+			t.Fatalf("json=%t: exit = %d, want 4; stderr=%s", jsonOut, code, stderr.String())
+		}
+		want := "gc mail send --all: all 3 mails are stored, so do not send them again; no turn was requested for 2 of them: ann, cat; to ask one for its turn alone: gc session nudge <recipient> \"You have mail\""
+		if got := lastLine(stderr.String()); got != want {
+			t.Fatalf("json=%t: last line =\n%s\nwant\n%s", jsonOut, got, want)
+		}
+		if !jsonOut {
+			continue
+		}
+		var result mailActionResult
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if !result.OK || !result.Notified || result.Notify != "failed" || len(result.Messages) != 3 || len(result.NotifyFailures) != 2 ||
+			result.NotifyFailures[0].To != "ann" || result.NotifyFailures[0].ID != result.Messages[0].ID || result.NotifyFailures[1].To != "cat" {
+			t.Fatalf("result = %+v", result)
+		}
+	}
+}
+
+// TestNudgeLockPatienceIsSharedByACommandsRecipients pins the bound on a
+// broadcast: the longer wait is spent once, not once per recipient.
+func TestNudgeLockPatienceIsSharedByACommandsRecipients(t *testing.T) {
+	cityPath, _ := setupMailTurnCity(t, "")
+	holdNudgeQueueLock(t, cityPath)
+	notices := 0
+	patience := &nudgeLockPatience{left: 20 * time.Millisecond, notice: func(time.Duration) { notices++ }}
+	for range 3 {
+		err := patience.withState(cityPath, func(*nudgeQueueState) error { t.Error("changed the queue without its lock"); return nil })
+		if !errors.Is(err, nudgequeue.ErrLockTimeout) {
+			t.Fatalf("err = %v, want the lock timeout", err)
+		}
+	}
+	if notices != 1 || patience.left > 0 {
+		t.Fatalf("notices=%d left=%s, want the longer wait spent by the first recipient", notices, patience.left)
+	}
+	refused := errors.New("refused")
+	fresh := &nudgeLockPatience{left: time.Minute, notice: func(time.Duration) { t.Error("waited longer after a failure that was not the lock") }}
+	if err := fresh.withState(t.TempDir(), func(*nudgeQueueState) error { return refused }); !errors.Is(err, refused) || fresh.left != time.Minute {
+		t.Fatalf("err=%v left=%s, want the change's own error at once", err, fresh.left)
+	}
+}
+
+func TestMailSendRefusesAConfiguredAgentWithoutAMailbox(t *testing.T) {
+	const config = `
+[[agent]]
+name = "desk"
+max_active_sessions = 1
+
+[[agent]]
+name = "parked"
+max_active_sessions = 1
+suspended = true
+
+[[agent]]
+name = "crew"
+max_active_sessions = 3
+
+[[agent]]
+name = "keeper"
+max_active_sessions = 1
+
+[[agent]]
+name = "deputy"
+max_active_sessions = 1
+
+[[agent]]
+name = "clerk"
+dir = "shop"
+max_active_sessions = 1
+
+[[agent]]
+name = "reviewer"
+scope = "rig"
+max_active_sessions = 1
+
+[[agent]]
+name = "helper"
+scope = "rig"
+max_active_sessions = 3
+
+[[rigs]]
+name = "shop"
+path = "shop"
+
+[[rigs]]
+name = "yard"
+path = "yard"
+
+[[named_session]]
+template = "reviewer"
+scope = "rig"
+mode = "on_demand"
+
+[[named_session]]
+template = "keeper"
+mode = "on_demand"
+
+[[named_session]]
+name = "boss"
+template = "deputy"
+mode = "on_demand"
+
+[[named_session]]
+template = "clerk"
+dir = "shop"
+mode = "on_demand"
+`
+	_, store := setupMailTurnCity(t, config)
+	for alias, template := range map[string]string{"crew-2": "crew", "crew-1": "crew", "yard/helper-1": "yard/helper"} {
+		if _, err := store.Create(beads.Bead{
+			Type: session.BeadType, Labels: []string{session.LabelSession},
+			Metadata: map[string]string{"alias": alias, "session_name": strings.ReplaceAll(alias, "/", "-") + "-session", "template": template, "provider": "fake"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct{ to, want string }{
+		{"desk", `gc mail send: not sent: "desk" is a configured agent that has no session, and no [[named_session]] keeps a mailbox for it; start a session for it, or mail someone else`},
+		{"parked", `gc mail send: not sent: "parked" is a configured agent that is suspended and has no session, and no [[named_session]] keeps a mailbox for it; resume it, its rig or the city, start a session for it, or mail someone else`},
+		{"crew", `gc mail send: not sent: "crew" is a configured agent, not a mailbox; it can be mailed as: crew-1, crew-2`},
+		{"deputy", `gc mail send: not sent: "deputy" is a configured agent, not a mailbox; it can be mailed as: boss`},
+		{"clerk", `gc mail send: not sent: "clerk" is a configured agent, not a mailbox; it can be mailed as: shop/clerk`},
+		{"reviewer", `gc mail send: not sent: "reviewer" is a configured agent, not a mailbox; it can be mailed as: shop/reviewer, yard/reviewer`},
+		{"helper", `gc mail send: not sent: "helper" is a configured agent, not a mailbox; it can be mailed as: yard/helper-1`},
+		{"nobody", `gc mail send: unknown recipient "nobody": session not found`},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := cmdMailSendJSON([]string{tt.to, "hello"}, true, false, "human", "", "", "", "", false, &stdout, &stderr); code != 1 || stdout.Len() != 0 {
+			t.Fatalf("%s: exit = %d stdout=%q, want 1 and nothing sent", tt.to, code, stdout.String())
+		}
+		if got := lastLine(stderr.String()); !strings.HasPrefix(got, tt.want) {
+			t.Fatalf("%s: last line =\n%s\nwant\n%s", tt.to, got, tt.want)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if code := cmdMailSendJSON([]string{"desk", "hello"}, false, false, "human", "", "", "", "", true, &stdout, &stderr); code != 1 || !strings.Contains(stdout.String(), `"code": "mail_not_sent"`) {
+		t.Fatalf("json refusal: exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	// Every name a refusal offers takes the mail.
+	for _, to := range []string{"keeper", "boss", "shop/clerk", "shop/reviewer", "yard/reviewer", "crew-1", "yard/helper-1"} {
+		stdout.Reset()
+		if code := cmdMailSendJSON([]string{to, "hello"}, false, false, "human", "", "", "", "", false, &stdout, &stderr); code != 0 || !strings.HasSuffix(stdout.String(), " to "+to+"\n") {
+			t.Fatalf("mail to %s: exit = %d stdout=%q stderr=%q", to, code, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestMailHelpDocumentsItsExitCodes(t *testing.T) {
+	for name, build := range map[string]func(io.Writer, io.Writer) *cobra.Command{"send": newMailSendCmd, "reply": newMailReplyCmd} {
+		long := strings.Join(strings.Fields(build(io.Discard, io.Discard).Long), " ")
+		for _, want := range []string{"4 when the mail is stored but a requested turn was not", "1 when the command failed and the mail was not stored", "Do not send again on 4"} {
+			if !strings.Contains(long, want) {
+				t.Errorf("gc mail %s help lacks %q", name, want)
+			}
+		}
+	}
+	if budget := nudgequeue.DefaultLockWait + mailNotifyLockPatience; budget != 40*time.Second {
+		t.Errorf("the help says 40 seconds, the command waits %s", budget)
+	}
+}
