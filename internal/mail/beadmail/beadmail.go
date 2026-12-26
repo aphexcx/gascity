@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -443,8 +444,10 @@ func (p *Provider) Get(id string) (mail.Message, error) {
 }
 
 // GetMany returns the messages Get would return for ids, by id, in one store
-// read. An id Get has an error for is left out.
+// read. An id Get has an error for is left out, and so is one that is not asked
+// for because it does not look like an id (beads.IsBatchReadID).
 func (p *Provider) GetMany(ids []string) (map[string]mail.Message, error) {
+	ids = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return !beads.IsBatchReadID(id) })
 	if len(ids) == 0 {
 		return nil, nil
 	}

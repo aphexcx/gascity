@@ -30,7 +30,7 @@ func terminalReasonForDeadQueuedNudge(item queuedNudge) string {
 }
 
 func repairDeadQueuedNudge(front *nudgequeue.Store, item queuedNudge) bool {
-	if item.BeadID == "" {
+	if !mayHaveShadow(item) {
 		return true
 	}
 	if front == nil {
