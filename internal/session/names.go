@@ -203,6 +203,276 @@ func EnsureSessionNameAvailableWithConfigForOwner(store beads.Store, cfg *config
 	return ensureConfiguredSessionNameAvailable(store, cfg, name, selfID, selfOwner)
 }
 
+// EnsureAliasAvailableFromInfos checks alias availability against a caller-held
+// complete, live open-session snapshot (covering both durable and ephemeral
+// tiers) and configured named-session reservations, issuing zero store reads.
+// Semantics match EnsureAliasAvailableWithConfigForOwner on the same open rows.
+func EnsureAliasAvailableFromInfos(openInfos []Info, cfg *config.City, alias, selfID, selfOwner string) error {
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return nil
+	}
+	var (
+		selfInfo    Info
+		hasSelfInfo bool
+	)
+	if cfg != nil && selfID != "" {
+		for _, info := range openInfos {
+			if info.ID == selfID {
+				selfInfo = info
+				hasSelfInfo = true
+				break
+			}
+		}
+	}
+	for _, info := range openInfos {
+		if info.ID == selfID || failedCreateIdentityReleasedInfo(info) || info.Closed {
+			continue
+		}
+		if strings.TrimSpace(info.SessionNameMetadata) == alias {
+			if selfOwner != "" && selfOwner == alias &&
+				strings.TrimSpace(info.MetadataState) == string(StateAsleep) &&
+				wasConfiguredNamedSessionInfo(info) &&
+				configuredNamedIdentitySignalsMatchInfo(info, selfOwner) {
+				continue
+			}
+			return fmt.Errorf("%w: %q conflicts with session name on %s", ErrSessionAliasExists, alias, info.ID)
+		}
+		if strings.TrimSpace(info.Alias) == alias {
+			return fmt.Errorf("%w: %q already belongs to %s", ErrSessionAliasExists, alias, info.ID)
+		}
+		if strings.TrimSpace(info.AgentName) == alias {
+			if selfOwner != "" && selfOwner == alias {
+				continue
+			}
+			return fmt.Errorf("%w: %q conflicts with concrete session identity on %s", ErrSessionAliasExists, alias, info.ID)
+		}
+	}
+	if cfg != nil {
+		for _, named := range cfg.NamedSessions {
+			reserved := strings.TrimSpace(named.QualifiedName())
+			if reserved == "" || reserved != alias {
+				continue
+			}
+			if selfOwner == "" && hasSelfInfo {
+				selfOwner = configuredNamedSessionOwnerForInfo(selfInfo, reserved)
+			}
+			if selfOwner != "" && selfOwner == reserved {
+				return nil
+			}
+			return fmt.Errorf("%w: %q reserved for configured named session %s", ErrSessionAliasExists, alias, reserved)
+		}
+	}
+	return nil
+}
+
+// EnsureSessionNameAvailableWithSnapshot checks session-name availability using
+// a caller-held complete, live open-session snapshot (covering both durable and
+// ephemeral tiers) for all open-row collisions, issuing at most one targeted
+// live closed-session store.List to enforce non-releasing historical
+// session_name reservations across both tiers. Semantics match
+// EnsureSessionNameAvailableWithConfigForOwner.
+func EnsureSessionNameAvailableWithSnapshot(store beads.Store, cfg *config.City, openInfos []Info, name, selfID, selfOwner string) error {
+	if name == "" {
+		return nil
+	}
+	if err := checkOpenSessionNameCollisionsFromInfos(openInfos, name, selfID, selfOwner); err != nil {
+		return err
+	}
+	if store != nil {
+		closedMatches, err := store.List(beads.ListQuery{
+			Status:     "closed",
+			Metadata:   map[string]string{"session_name": name},
+			TierMode:   beads.TierBoth,
+			Live:       true,
+			BDListOnly: true,
+		})
+		if err != nil {
+			return fmt.Errorf("listing sessions: %w", err)
+		}
+		for _, b := range closedMatches {
+			if !IsSessionBeadOrRepairable(b) || b.ID == selfID || failedCreateIdentityReleased(b) || b.Status != "closed" {
+				continue
+			}
+			if strings.TrimSpace(b.Metadata["session_name"]) != name {
+				continue
+			}
+			if continuityIneligibleConfiguredOwner(b, selfOwner) {
+				continue
+			}
+			if wasConfiguredNamedSession(b) {
+				continue
+			}
+			if strings.TrimSpace(b.Metadata["pool_managed"]) == "true" &&
+				strings.TrimSpace(b.Metadata["session_origin"]) == "ephemeral" {
+				continue
+			}
+			if strings.TrimSpace(b.Metadata["session_origin"]) == "manual" {
+				continue
+			}
+			// Mirror ensureConfiguredSessionNameAvailable's legacy bypass: when
+			// a closed bead blocks the name and the caller owns the configured
+			// named session for this runtime name with no live collisions,
+			// allow reuse.
+			if cfg != nil && selfOwner != "" &&
+				isConfiguredNamedSessionRuntimeName(cfg, name, selfOwner) &&
+				noLiveSessionNameCollisionsFromInfos(openInfos, name, selfID, selfOwner) {
+				continue
+			}
+			return &NameOwnerError{Name: name, BeadID: b.ID, Closed: true}
+		}
+	}
+	if cfg == nil {
+		return nil
+	}
+	if selfOwner == "" && selfID != "" {
+		foundSelf := false
+		for _, info := range openInfos {
+			if info.ID == selfID {
+				selfOwner = configuredNamedSessionOwnerForSessionNameInfo(cfg, info, name)
+				foundSelf = true
+				break
+			}
+		}
+		if !foundSelf && store != nil {
+			if self, getErr := store.Get(selfID); getErr == nil && IsSessionBeadOrRepairable(self) {
+				selfOwner = configuredNamedSessionOwnerForSessionName(cfg, self, name)
+			}
+		}
+	}
+	for _, named := range cfg.NamedSessions {
+		reserved := strings.TrimSpace(named.QualifiedName())
+		if reserved == "" {
+			continue
+		}
+		if config.NamedSessionRuntimeName(cfg.EffectiveCityName(), cfg.Workspace, reserved) != name {
+			continue
+		}
+		if selfOwner != "" && selfOwner == reserved {
+			return nil
+		}
+		return fmt.Errorf("%w: %q reserved for configured named session %s", ErrSessionNameExists, name, reserved)
+	}
+	return nil
+}
+
+func checkOpenSessionNameCollisionsFromInfos(openInfos []Info, name, selfID, selfOwner string) error {
+	for _, info := range openInfos {
+		if info.Closed || info.ID == selfID || failedCreateIdentityReleasedInfo(info) {
+			continue
+		}
+		if strings.TrimSpace(info.SessionNameMetadata) == name {
+			if continuityIneligibleConfiguredOwnerInfo(info, selfOwner) {
+				continue
+			}
+			return &NameOwnerError{Name: name, BeadID: info.ID, Closed: false}
+		}
+		if strings.TrimSpace(info.Alias) == name {
+			if continuityIneligibleConfiguredOwnerInfo(info, selfOwner) {
+				continue
+			}
+			return fmt.Errorf("%w: %q conflicts with live alias on %s", ErrSessionNameExists, name, info.ID)
+		}
+		if sessionNameConflictsWithExistingIdentifierInfo(info, name) {
+			if configuredOwnerCanReusePoolIdentifierInfo(info, name, selfOwner) {
+				continue
+			}
+			if continuityIneligibleConfiguredOwnerInfo(info, selfOwner) {
+				continue
+			}
+			return fmt.Errorf("%w: %q conflicts with existing identifier on %s", ErrSessionNameExists, name, info.ID)
+		}
+	}
+	return nil
+}
+
+func noLiveSessionNameCollisionsFromInfos(openInfos []Info, name, selfID, selfOwner string) bool {
+	for _, info := range openInfos {
+		if info.Closed || info.ID == selfID || failedCreateIdentityReleasedInfo(info) {
+			continue
+		}
+		if strings.TrimSpace(info.SessionNameMetadata) == name {
+			return false
+		}
+		if strings.TrimSpace(info.Alias) == name {
+			return false
+		}
+		if sessionNameConflictsWithExistingIdentifierInfo(info, name) {
+			if configuredOwnerCanReusePoolIdentifierInfo(info, name, selfOwner) {
+				continue
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func failedCreateIdentityReleasedInfo(i Info) bool {
+	return strings.TrimSpace(i.MetadataState) == string(StateFailedCreate)
+}
+
+func continuityIneligibleConfiguredOwnerInfo(i Info, selfOwner string) bool {
+	if failedCreateIdentityReleasedInfo(i) {
+		return false
+	}
+	if selfOwner == "" || strings.TrimSpace(i.ConfiguredNamedIdentity) != selfOwner {
+		return false
+	}
+	return !NamedSessionInfoContinuityEligible(i)
+}
+
+func sessionNameConflictsWithExistingIdentifierInfo(i Info, name string) bool {
+	for _, field := range []string{i.AgentName, i.Template, i.CommonName} {
+		if field == "" {
+			continue
+		}
+		if field == name {
+			return true
+		}
+	}
+	return false
+}
+
+func configuredOwnerCanReusePoolIdentifierInfo(i Info, name, selfOwner string) bool {
+	name = strings.TrimSpace(name)
+	selfOwner = strings.TrimSpace(selfOwner)
+	if name == "" || selfOwner == "" {
+		return false
+	}
+	if name != selfOwner && !strings.HasSuffix(selfOwner, "/"+name) {
+		return false
+	}
+	if i.PoolManaged {
+		return true
+	}
+	return strings.TrimSpace(i.PoolSlot) != ""
+}
+
+func configuredNamedSessionOwnerForInfo(i Info, reserved string) string {
+	reserved = strings.TrimSpace(reserved)
+	if reserved == "" {
+		return ""
+	}
+	if i.ConfiguredNamedSession && strings.TrimSpace(i.ConfiguredNamedIdentity) == reserved {
+		return reserved
+	}
+	return ""
+}
+
+func configuredNamedSessionOwnerForSessionNameInfo(cfg *config.City, i Info, reservedName string) string {
+	if cfg == nil {
+		return ""
+	}
+	identity := strings.TrimSpace(i.ConfiguredNamedIdentity)
+	if identity == "" || !i.ConfiguredNamedSession {
+		return ""
+	}
+	if config.NamedSessionRuntimeName(cfg.EffectiveCityName(), cfg.Workspace, identity) != reservedName {
+		return ""
+	}
+	return identity
+}
+
 func withSessionAliasReservationLock(alias string, fn func() error) error {
 	return withSessionIdentifierReservationLock(alias, fn)
 }

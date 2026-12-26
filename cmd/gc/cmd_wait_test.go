@@ -608,7 +608,9 @@ func (s waitGlobalListErrorStore) List(query beads.ListQuery) ([]beads.Bead, err
 
 func (s waitOneSessionListLimitStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	if query.Label == waitBeadLabel {
-		return nil, nil
+		// Global gc:wait list is saturated so the controller falls back to
+		// per-session wait lookups, where s.sessionID also hits its cap.
+		return waitLookupLimitStore{Store: s.Store}.List(query)
 	}
 	if query.Label == "session:"+s.sessionID {
 		return waitLookupLimitStore{Store: s.Store}.List(query)
@@ -1585,7 +1587,9 @@ func TestPrepareWaitWakeState_CancelsStaleEpochWaitForClosedSession(t *testing.T
 
 func TestPrepareWaitWakeState_ProcessesOpenSessionWaitsWithoutGlobalWaitList(t *testing.T) {
 	base := beads.NewMemStore()
-	store := waitGlobalListOmitStore{Store: base}
+	// When the global gc:wait list is saturated and omits an open session's
+	// wait, per-session fallback must still recover and ready it.
+	store := waitGlobalListLimitStore{Store: base}
 	sessionBead, err := store.Create(beads.Bead{
 		Type:   sessionBeadType,
 		Labels: []string{sessionBeadLabel},
@@ -2028,7 +2032,9 @@ func TestDispatchReadyWaitNudges_ProcessesOpenSessionWaitsWithoutGlobalWaitList(
 	setWaitTestFileBeads(t)
 	dir := t.TempDir()
 	base := beads.NewMemStore()
-	store := waitGlobalListOmitStore{Store: base}
+	// When the global gc:wait list is saturated and omits an open session's
+	// ready wait, per-session fallback must still recover and dispatch it.
+	store := waitGlobalListLimitStore{Store: base}
 	sessionBead, err := store.Create(beads.Bead{
 		Type:   sessionBeadType,
 		Labels: []string{sessionBeadLabel},
