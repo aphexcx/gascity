@@ -7543,7 +7543,8 @@ func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
 			if err := nudgequeue.WithState(dir, func(state *nudgeQueueState) error { *state = tt.state; return nil }); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := claimDueQueuedNudgesMatching(dir, now, func(queuedNudge) bool { return false }); err != nil {
+			// The queue's upkeep has two seconds from the time a call is given.
+			if _, err := claimDueQueuedNudgesMatching(dir, time.Now(), func(queuedNudge) bool { return false }); err != nil {
 				t.Fatal(err)
 			}
 			if *opens != tt.opens || *closes != tt.opens {
@@ -7595,18 +7596,19 @@ func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 		}
 	}
 
+	// The queue's upkeep has two seconds from the time a call is given.
 	assertOneOpenOneClose(t, "claim", func(dir string) {
-		if _, err := claimDueQueuedNudgesMatching(dir, now, func(queuedNudge) bool { return false }); err != nil {
+		if _, err := claimDueQueuedNudgesMatching(dir, time.Now(), func(queuedNudge) bool { return false }); err != nil {
 			t.Fatalf("claimDueQueuedNudgesMatching: %v", err)
 		}
 	})
 	assertOneOpenOneClose(t, "list", func(dir string) {
-		if _, _, _, err := listQueuedNudges(dir, "worker", now); err != nil {
+		if _, _, _, err := listQueuedNudges(dir, "worker", time.Now()); err != nil {
 			t.Fatalf("listQueuedNudges: %v", err)
 		}
 	})
 	assertOneOpenOneClose(t, "listForTarget", func(dir string) {
-		if _, _, _, err := listQueuedNudgesForTarget(dir, nudgeTarget{cityPath: dir}, now); err != nil {
+		if _, _, _, err := listQueuedNudgesForTarget(dir, nudgeTarget{cityPath: dir}, time.Now()); err != nil {
 			t.Fatalf("listQueuedNudgesForTarget: %v", err)
 		}
 	})
