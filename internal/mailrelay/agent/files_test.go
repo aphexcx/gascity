@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1789,5 +1790,84 @@ func TestSentNamesNeverTakeABodyPastTheStoresLimit(t *testing.T) {
 	}
 	if body := deliveredBody(strings.Repeat("x", room+1), paths, files); len(body) != maxStoreBody+1-len(sent) || strings.Contains(body, "sent as") {
 		t.Fatalf("a body with no room for the sent name is %d bytes and ends %q", len(body), body[len(body)-40:])
+	}
+}
+
+// No size a file system can report wraps a sum before the bound is checked:
+// such files are refused by their size, before any of them is read.
+func TestFileSizesNeverWrapTheBoundCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sizes []int64
+		total int64
+	}{
+		{"past a 32-bit int's base64", []int64{1_800_000_000}, 1_800_000_000},
+		{"past a 32-bit int", []int64{1 << 32}, 1 << 32},
+		{"past a 64-bit int's base64", []int64{7 << 60}, 7 << 60},
+		{"the largest", []int64{math.MaxInt64}, math.MaxInt64},
+		{"sixteen that sum past a 64-bit int", slices.Repeat([]int64{1 << 59}, maxFiles), math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names := make([]string, len(tc.sizes))
+			for i := range names {
+				names[i] = fmt.Sprintf("f%d", i)
+			}
+			files, err := fitFiles(bodySentinel, "ID", names, tc.sizes)
+			if files != nil || !errors.Is(err, errUnfitMail) || !strings.Contains(err.Error(), fmt.Sprintf("its files come to %d bytes and", tc.total)) {
+				t.Fatalf("files of %d bytes: %d files fit, %v", tc.sizes, len(files), err)
+			}
+		})
+	}
+}
+
+// A body that leaves no room even for empty files is told so, not that it has
+// room for 0 bytes; a body with room for an empty file and no more has that.
+func TestABodyWithNoRoomForFilesIsToldSo(t *testing.T) {
+	hub, _ := pair(t)
+	empty := []string{sizedFile(t, filepath.Join(t.TempDir(), "empty.txt"), 0)}
+	most := maxStoreBody - (len(carryFiles("", strings.Repeat("I", 26), []attachment{{name: "empty.txt"}})) + fileRewriteRoom)
+	if _, err := withFiles(textOf(most), strings.Repeat("I", 26), empty); err != nil {
+		t.Fatalf("the longest body an empty file goes with: %v", err)
+	}
+	err := refusedSend(t, hub, textOf(most+1), empty)
+	if !strings.Contains(err.Error(), "its files come to 0 bytes and, with this body and 1 file, a relay mail has no room for files") {
+		t.Errorf("one byte longer: %v", err)
+	}
+	one := []string{sizedFile(t, filepath.Join(t.TempDir(), "empty.txt"), 1)}
+	if room := roomNamed(t, refusedSend(t, hub, textOf(most), one), 1); room != 0 {
+		t.Errorf("one byte with the longest body: room for %d bytes, want 0", room)
+	}
+}
+
+// The receiver holds a files block to the bound the sending agent keeps: a
+// signed mail over it is filed with its text and no file. A mail at the bound
+// keeps its files, and a long mail without a block is filed as it came.
+func TestABlockOverTheBoundIsRefusedOnReceipt(t *testing.T) {
+	hub, alpha := pair(t)
+	body := func(id string, over int) string {
+		text := strings.TrimSuffix(bodySentinel, "\n")
+		room := maxStoreBody - len(carryFiles(text, id, []attachment{attach("big.bin", nil)}))
+		data := bytes.Repeat([]byte{7}, room*3/4*76/77-8)
+		sent := carryFiles(text, id, []attachment{attach("big.bin", data)})
+		return carryFiles(text+strings.Repeat("x", maxStoreBody-len(sent)+over), id, []attachment{attach("big.bin", data)})
+	}
+	at, past := body("M1", 0), body("M2", 1)
+	if len(at) != maxStoreBody || len(past) != maxStoreBody+1 {
+		t.Fatalf("bodies of %d and %d bytes, want %d and one more", len(at), len(past), maxStoreBody)
+	}
+	large := carryFiles(bodySentinel, "M3", []attachment{attach("large.bin", bytes.Repeat([]byte{7}, 140_000))})
+	plain := textOf(maxStoreBody + 1000)
+	got := receive(t, hub, alpha, filesMail("M1", at), filesMail("M2", past), filesMail("M3", large), filesMail("M4", plain))
+	for i, m := range got {
+		refused := strings.Contains(m.Body, "refused this mail's files: with them the mail is over the 131071 bytes a mail with files may have; no file was saved.")
+		if want := i == 1 || i == 2; refused != want || (len(savedFiles(t, m.Body)) == 1) != (i == 0) {
+			t.Errorf("mail %d: refused %v, want %v; filed as %.120q", i+1, refused, want, m.Body)
+		}
+	}
+	if got[3].Body != plain {
+		t.Errorf("the plain mail was filed as %d bytes, want the %d it came with", len(got[3].Body), len(plain))
+	}
+	if left := filesUnder(t, filepath.Join(alpha.settings.StateDir, filesDir)); !slices.Equal(left, []string{"hub/M1/1/big.bin"}) {
+		t.Errorf("files on disk: %q", left)
 	}
 }

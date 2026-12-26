@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -171,18 +173,15 @@ func withFiles(text, id string, paths []string) (string, error) {
 	if len(paths) > maxFiles {
 		return "", fmt.Errorf("%w: it names %d files and a relay mail carries at most %d", errUnfitMail, len(paths), maxFiles)
 	}
-	files := make([]attachment, len(paths))
-	names := make(map[string]bool, len(paths))
-	total := 0
+	names, sizes := make([]string, len(paths)), make([]int64, len(paths))
 	for i, path := range paths {
 		name := filepath.Base(path)
 		if fault := nameFault(name); fault != "" {
 			return "", fmt.Errorf("%w: the file name %q is unfit to send: %s", errUnfitMail, name, fault)
 		}
-		if names[name] {
+		if slices.Contains(names[:i], name) {
 			return "", fmt.Errorf("%w: two of its files are named %q", errUnfitMail, name)
 		}
-		names[name] = true
 		info, err := os.Stat(path)
 		if err != nil {
 			return "", fileReadRefusal(path, err)
@@ -190,17 +189,11 @@ func withFiles(text, id string, paths []string) (string, error) {
 		if !info.Mode().IsRegular() {
 			return "", fmt.Errorf("%w: %q is not a regular file", errUnfitMail, path)
 		}
-		files[i] = attachment{name: name, size: int(info.Size())}
-		total += files[i].size
+		names[i], sizes[i] = name, info.Size()
 	}
-	// The block without any file's bytes: what the body and names take,
-	// and the room each file keeps for the receiver's line.
-	need := len(carryFiles(text, id, files)) + len(files)*fileRewriteRoom
-	for _, f := range files {
-		need += encodedLen(f.size)
-	}
-	if need > maxStoreBody {
-		return "", filesOverBound(text, id, files, total)
+	files, err := fitFiles(text, id, names, sizes)
+	if err != nil {
+		return "", err
 	}
 	for i, path := range paths {
 		data, err := readFileOf(path, files[i].size)
@@ -212,13 +205,37 @@ func withFiles(text, id string, paths []string) (string, error) {
 	return carryFiles(text, id, files), nil
 }
 
+// fitFiles returns the files of the given names and sizes, still without
+// their bytes, or the refusal when they do not fit the mail id's body.
+func fitFiles(text, id string, names []string, sizes []int64) ([]attachment, error) {
+	files := make([]attachment, len(names))
+	var total int64
+	for i, size := range sizes {
+		// A size past the body limit counts as one byte past it: it cannot
+		// fit, and no sum of such sizes or of their base64 lengths leaves an
+		// int. Their total stops at the largest number there is.
+		files[i] = attachment{name: names[i], size: int(min(size, maxStoreBody+1))}
+		total += min(size, math.MaxInt64-total)
+	}
+	// The block without any file's bytes: what the body and names take,
+	// and the room each file keeps for the receiver's line.
+	need := len(carryFiles(text, id, files)) + len(files)*fileRewriteRoom
+	for _, f := range files {
+		need += encodedLen(f.size)
+	}
+	if need > maxStoreBody {
+		return nil, filesOverBound(text, id, files, total)
+	}
+	return files, nil
+}
+
 // filesOverBound refuses files that do not fit, naming the room that does:
 // with this body, these names and this many files, files whose sizes add up
 // to the room fit however that total is split among them. The refused files
-// did not fit, so the room is below their total (0 when they are empty and
-// the body alone leaves no room). For one file the room is exact; for more
-// it may be a few bytes short of what one split of them could take.
-func filesOverBound(text, id string, files []attachment, total int) error {
+// did not fit, so the room is below their total. When not even empty files
+// fit, the refusal says that there is no room. For one file the room is exact;
+// for more it may be a few bytes short of what one split of them could take.
+func filesOverBound(text, id string, files []attachment, total int64) error {
 	n := len(files)
 	unsized := make([]attachment, n)
 	for i, f := range files {
@@ -230,8 +247,11 @@ func filesOverBound(text, id string, files []attachment, total int) error {
 	fits := func(room int) bool {
 		return fixed+n*len(strconv.Itoa(room))+mostEncodedLen(room, n) <= maxStoreBody
 	}
-	// fits only turns false as the room grows: the largest room it holds
-	// for, or 0 when the body and names leave none.
+	if !fits(0) {
+		return fmt.Errorf("%w: its files come to %d bytes and, with this body and %s, a relay mail has no room for files (files travel in base64 inside the %d-byte body limit)",
+			errUnfitMail, total, fileCount(n), maxStoreBody)
+	}
+	// fits only turns false as the room grows: the largest room it holds for.
 	fit, hi := 0, maxStoreBody
 	for fit < hi {
 		mid := (fit + hi + 1) / 2
@@ -741,6 +761,11 @@ func (r *receiver) unpack(dl relay.Delivery, label envelope.Label, m envelope.Ma
 		return unpacked{mail: m, form: asSent}, nil
 	}
 	files, refusal := parseFiles(block, label.ID)
+	if len(m.Body) > maxStoreBody {
+		// The bound the sending agent keeps. A mail without a block has none
+		// but the envelope's and the store's.
+		refusal = &filesRefusal{code: "over-bound", sentence: fmt.Sprintf("with them the mail is over the %d bytes a mail with files may have", maxStoreBody)}
+	}
 	if refusal != nil {
 		return refusedMail(m, text, refusal, asSent), nil
 	}
