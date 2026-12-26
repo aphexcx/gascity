@@ -399,13 +399,21 @@ func openCommentSessions(cityPath string, cfg *config.City) (cityStore beads.Sto
 // when no live session has it now. If two still answer to one name, the session
 // the claim recorded decides, else both count.
 func liveTicketHolders(front *sessionpkg.Store, ticket beads.Bead) ([]sessionpkg.Info, error) {
-	assignee := strings.TrimSpace(ticket.Assignee)
-	if assignee == "" {
+	if strings.TrimSpace(ticket.Assignee) == "" {
 		return nil, nil
 	}
 	sessions, err := front.List("", "")
 	if err != nil {
 		return nil, fmt.Errorf("listing the sessions: %w", err)
+	}
+	return ticketHoldersAmong(sessions, ticket), nil
+}
+
+// ticketHoldersAmong is liveTicketHolders over sessions already read.
+func ticketHoldersAmong(sessions []sessionpkg.Info, ticket beads.Bead) []sessionpkg.Info {
+	assignee := strings.TrimSpace(ticket.Assignee)
+	if assignee == "" {
+		return nil
 	}
 	var holders, former []sessionpkg.Info
 	for _, s := range sessions {
@@ -413,7 +421,7 @@ func liveTicketHolders(front *sessionpkg.Store, ticket beads.Bead) ([]sessionpkg
 			continue
 		}
 		if s.ID == assignee {
-			return []sessionpkg.Info{s}, nil
+			return []sessionpkg.Info{s}
 		}
 		if !slices.Contains(sessionpkg.AssigneeIdentities(s), assignee) {
 			continue
@@ -430,10 +438,10 @@ func liveTicketHolders(front *sessionpkg.Store, ticket beads.Bead) ([]sessionpkg
 	if len(holders) > 1 {
 		claimed := strings.TrimSpace(ticket.Metadata[beadmeta.SessionIDMetadataKey])
 		if i := holderIndex(holders, claimed); i >= 0 {
-			return holders[i : i+1], nil
+			return holders[i : i+1]
 		}
 	}
-	return holders, nil
+	return holders
 }
 
 // commentCaller is the session that runs this command. It opens the session
