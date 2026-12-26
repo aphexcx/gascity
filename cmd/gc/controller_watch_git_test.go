@@ -12,23 +12,41 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 )
 
-// gitWatchFixture is a city that imports one remote pack, with the config
-// watcher on the paths the controller itself would watch.
-type gitWatchFixture struct {
+// cityWatch is a city with the config watcher on the paths that the controller
+// itself would watch.
+type cityWatch struct {
 	*gateFixture
-	pack   string // the pack's checkout in the cache, the root of its repository
-	dirty  atomic.Bool
-	pokeCh chan struct{}
-	stderr bytes.Buffer
+	targets []config.WatchTarget
+	dirty   atomic.Bool
+	pokeCh  chan struct{}
+	stderr  bytes.Buffer
+}
+
+// startWatch loads the city as it stands and starts its config watcher.
+func startWatch(f *gateFixture) *cityWatch {
+	f.t.Helper()
+	old := debounceDelay
+	debounceDelay = 5 * time.Millisecond
+	f.t.Cleanup(func() { debounceDelay = old })
+
+	cfg, prov, err := config.LoadWithIncludes(osFS{}, filepath.Join(f.city, "city.toml"))
+	if err != nil {
+		f.t.Fatalf("fixture: load city: %v", err)
+	}
+	w := &cityWatch{gateFixture: f, targets: config.WatchTargets(prov, cfg, f.city), pokeCh: make(chan struct{}, 1)}
+	f.t.Cleanup(watchConfigTargets(w.targets, &w.dirty, w.pokeCh, &w.stderr))
+	return w
+}
+
+// gitWatchFixture is a watched city that imports one remote pack.
+type gitWatchFixture struct {
+	*cityWatch
+	pack string // the pack's checkout in the cache, the root of its repository
 }
 
 func newGitWatchFixture(t *testing.T) *gitWatchFixture {
 	t.Helper()
-	old := debounceDelay
-	debounceDelay = 5 * time.Millisecond
-	t.Cleanup(func() { debounceDelay = old })
-
-	f := &gitWatchFixture{gateFixture: newGateFixture(t), pokeCh: make(chan struct{}, 1)}
+	f := newGateFixture(t)
 	source, commit := f.gitPack("tools", map[string]string{
 		".gitignore":               "*.tmp\n",
 		".github/workflows/ci.yml": "name: ci\n",
@@ -42,26 +60,21 @@ func newGitWatchFixture(t *testing.T) *gitWatchFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.pack = filepath.Join(cacheRoot, config.RepoCacheKey(source, commit))
+	pack := filepath.Join(cacheRoot, config.RepoCacheKey(source, commit))
 
-	cfg, prov, err := config.LoadWithIncludes(osFS{}, filepath.Join(f.city, "city.toml"))
-	if err != nil {
-		t.Fatalf("fixture: load city: %v", err)
-	}
-	targets := config.WatchTargets(prov, cfg, f.city)
+	w := startWatch(f)
 	watched := false
-	for _, target := range targets {
-		watched = watched || (target.Recursive && samePath(target.Path, f.pack))
+	for _, target := range w.targets {
+		watched = watched || (target.Recursive && samePath(target.Path, pack))
 	}
 	if !watched {
-		t.Fatalf("fixture: the pack's checkout %s is not watched recursively: %+v", f.pack, targets)
+		t.Fatalf("fixture: the pack's checkout %s is not watched recursively: %+v", pack, w.targets)
 	}
-	t.Cleanup(watchConfigTargets(targets, &f.dirty, f.pokeCh, &f.stderr))
-	return f
+	return &gitWatchFixture{cityWatch: w, pack: pack}
 }
 
 // requireNoReload fails when the watcher asks for a reload within the window.
-func (f *gitWatchFixture) requireNoReload(after string) {
+func (f *cityWatch) requireNoReload(after string) {
 	f.t.Helper()
 	// Negative-assertion window: asserts no watcher poke arrives.
 	select {
@@ -74,20 +87,27 @@ func (f *gitWatchFixture) requireNoReload(after string) {
 	}
 }
 
-// requireReload rewrites path and fails when the watcher asks for no reload.
-// One write is several file events, which a slow machine can spread over more
-// than one debounce, so it then waits until the watcher is quiet: a late poke
-// must not stand in for the next path's own.
-func (f *gitWatchFixture) requireReload(path string) {
+// requireReload adds a line to path and fails when the watcher asks for no
+// reload.
+func (f *cityWatch) requireReload(path string) {
 	f.t.Helper()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	f.write(path, string(data)+"\n")
-	awaitClose(f.t, f.pokeCh, "watcher poke after a change of "+path)
+	f.requireReloadAfter("a change of "+path, func() { f.write(path, string(data)+"\n") })
+}
+
+// requireReloadAfter makes a change and fails when the watcher asks for no
+// reload. One write is several file events, which a slow machine can spread
+// over more than one debounce, so it then waits until the watcher is quiet: a
+// late poke must not stand in for the next change's own.
+func (f *cityWatch) requireReloadAfter(what string, change func()) {
+	f.t.Helper()
+	change()
+	awaitClose(f.t, f.pokeCh, "watcher poke after "+what)
 	if !f.dirty.Load() {
-		f.t.Fatalf("the config is not marked dirty after a change of %s; stderr=%q", path, f.stderr.String())
+		f.t.Fatalf("the config is not marked dirty after %s; stderr=%q", what, f.stderr.String())
 	}
 	for quiet := false; !quiet; {
 		select {

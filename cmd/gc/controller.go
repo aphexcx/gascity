@@ -744,6 +744,7 @@ var debounceDelay = 200 * time.Millisecond
 // sets dirty to true after a debounce window. Config source directories are
 // watched shallowly to handle vim/emacs rename-swap atomic saves; pack and
 // convention roots are watched recursively because fsnotify is non-recursive.
+// In a target that names its Entries, only a change of those counts.
 // Returns a cleanup function. If the watcher cannot be created, returns a
 // no-op cleanup (degraded to tick-only, no file watching).
 type configWatchRegistrar struct {
@@ -752,6 +753,9 @@ type configWatchRegistrar struct {
 	mu             sync.Mutex
 	recursiveRoots map[string]struct{}
 	discoveryRoots map[string]struct{}
+	// configEntries holds, per shallow root, the entries of it that count
+	// (config.WatchTarget.Entries). A root without a set is not in it.
+	configEntries map[string]map[string]struct{}
 }
 
 func newConfigWatchRegistrar(watcher *fsnotify.Watcher, stderr io.Writer) *configWatchRegistrar {
@@ -760,6 +764,7 @@ func newConfigWatchRegistrar(watcher *fsnotify.Watcher, stderr io.Writer) *confi
 		stderr:         stderr,
 		recursiveRoots: make(map[string]struct{}),
 		discoveryRoots: make(map[string]struct{}),
+		configEntries:  make(map[string]map[string]struct{}),
 	}
 }
 
@@ -855,6 +860,39 @@ func (r *configWatchRegistrar) markDiscoveryRoot(root string) {
 	r.discoveryRoots[normalizePathForCompare(root)] = struct{}{}
 }
 
+func (r *configWatchRegistrar) markConfigEntries(root string, names []string) {
+	entries := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		entries[name] = struct{}{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.configEntries[normalizePathForCompare(root)] = entries
+}
+
+// countsAsConfig reports whether a change of path can change what the loader
+// reads. Everything below a recursive root does. Directly in a root that names
+// its entries, only those do.
+func (r *configWatchRegistrar) countsAsConfig(path string) bool {
+	parent := filepath.Dir(path)
+	r.mu.Lock()
+	var entries map[string]struct{}
+	for root, names := range r.configEntries {
+		if samePath(root, parent) {
+			entries = names
+			break
+		}
+	}
+	r.mu.Unlock()
+	if entries == nil {
+		return true
+	}
+	if _, ok := entries[filepath.Base(path)]; ok {
+		return true
+	}
+	return r.watchesRecursively(path)
+}
+
 func (r *configWatchRegistrar) watchesRecursively(path string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -946,6 +984,9 @@ func watchConfigTargets(targets []config.WatchTarget, dirty *atomic.Bool, pokeCh
 		if target.DiscoverConventions {
 			registrar.markDiscoveryRoot(target.Path)
 		}
+		if target.Entries != nil {
+			registrar.markConfigEntries(target.Path, target.Entries)
+		}
 		if target.Recursive {
 			registrar.markRecursiveRoot(target.Path)
 		}
@@ -967,7 +1008,7 @@ func watchConfigTargets(targets []config.WatchTarget, dirty *atomic.Bool, pokeCh
 				if !ok {
 					return
 				}
-				if shouldIgnoreConfigWatchEvent(event.Name) {
+				if shouldIgnoreConfigWatchEvent(event.Name) || !registrar.countsAsConfig(event.Name) {
 					continue
 				}
 				if event.Op&(fsnotify.Create|fsnotify.Rename) != 0 {

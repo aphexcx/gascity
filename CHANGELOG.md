@@ -82,6 +82,11 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- The config watcher asks for a reload only for the entries of a city's root
+  that the loader reads: its config files and fragments, `pack.toml`,
+  `packs.lock`, and the convention folders. A write to any other file there, a
+  tool's log or a copy of an old `city.toml`, no longer asks for one.
+
 - The config watcher leaves `.git` folders out, as it does `.gc` and `.beads`.
   With a pack cache outside a `.gc` folder, gc's own check of a cached pack
   wrote a file there and so asked for the next reload. For a pack imported from
