@@ -204,6 +204,64 @@ func TestSubmitDefaultResumesSuspendedClaudeSessionAndWaitsForIdleNudge(t *testi
 	}
 }
 
+type toolHookRuntime struct {
+	*runtime.Fake
+	take  bool
+	taken []string
+}
+
+func (r *toolHookRuntime) OfferAtToolBoundary(_, text string, _ runtime.ToolBoundary) (bool, error) {
+	if !r.take {
+		return false, errors.New("no hook")
+	}
+	r.taken = append(r.taken, text)
+	return true, nil
+}
+
+// TestDeliveryBetweenToolCalls: a message that a tool hook takes is not typed as
+// well, and one that it does not take is delivered as if nobody had asked.
+func TestDeliveryBetweenToolCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ask, take  bool
+		wantQueued bool
+	}{
+		{"asked and taken", true, true, true},
+		{"asked and not taken", true, false, false},
+		{"not asked", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := &toolHookRuntime{Fake: runtime.NewFake(), take: tc.take}
+			mgr := NewManagerWithOptions(beads.NewMemStore(), sp)
+			info, err := mgr.CreateSession(t.Context(), CreateOptions{Template: "helper", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", ExtraMeta: map[string]string{"session_origin": "manual"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sp.WaitForIdleErrors[info.SessionName] = nil
+			ctx := t.Context()
+			if tc.ask {
+				ctx = runtime.WithToolBoundary(ctx, runtime.ToolBoundary{})
+			}
+			outcome, err := mgr.Submit(ctx, info.ID, "a line", BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentDefault)
+			if err != nil || outcome.Queued != tc.wantQueued {
+				t.Fatalf("submit: %+v, %v", outcome, err)
+			}
+			nudge, err := mgr.TryWaitIdleNudgeLiveOnly(ctx, info.ID, "mail", "a reminder")
+			if err != nil || nudge.Queued != tc.wantQueued || nudge.AtToolCall != tc.wantQueued || nudge.Landed() == tc.wantQueued {
+				t.Fatalf("reminder: %+v, %v", nudge, err)
+			}
+			typed := sp.CountCalls("Nudge", info.SessionName) + sp.CountCalls("NudgeNow", info.SessionName)
+			if tc.wantQueued {
+				if typed != 0 || len(sp.taken) != 2 || sp.taken[0] != "a line" || sp.taken[1] != "[mail] a reminder" {
+					t.Fatalf("typed %d, hook got %q", typed, sp.taken)
+				}
+			} else if typed != 2 || len(sp.taken) != 0 {
+				t.Fatalf("typed %d, hook got %q", typed, sp.taken)
+			}
+		})
+	}
+}
+
 func TestSubmitDefaultResumesSuspendedCodexSessionAndNudgesImmediately(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()

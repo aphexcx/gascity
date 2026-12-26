@@ -1,0 +1,337 @@
+package tmux
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/promptsafe"
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// Tool context is the road between tool calls: a message for a session at work
+// waits as one file until the client's next tool hook gives it to the model. A
+// rename decides who has it, so a hook, a sender that finds the session idle
+// and the sweep of what no hook took never hand over the same message.
+const (
+	toolContextReady   = ".ready"
+	toolContextClaimed = ".claimed"
+	// toolContextUnreadable ends the name of a file that holds no message. It is
+	// kept for a person to look at, out of the way of the messages behind it.
+	toolContextUnreadable = ".unreadable"
+
+	// toolContextWholeBytes is how much of a hook's text Claude Code shows the
+	// model whole. Of a longer one it shows the first 2,000 characters. It
+	// counts characters, of which a text never has more than bytes.
+	toolContextWholeBytes = 10_000
+
+	// toolContextStrandedAfter is how long a message waits before it can count
+	// as one that no hook will take, and toolContextClaimLimit how long a hook
+	// may hold its claim. The client ends the hook after 15 seconds.
+	toolContextStrandedAfter = 10 * time.Second
+	toolContextClaimLimit    = 2 * time.Minute
+
+	reminderOpenTag  = "<system-reminder>"
+	reminderCloseTag = "</system-reminder>"
+)
+
+// ToolContextMessage is what one file holds: the message as its sender wrote it,
+// and what it is.
+type ToolContextMessage struct {
+	Message string `json:"message"`
+	runtime.ToolBoundary
+}
+
+// toolContextHead opens what a hook gives the model. It counts the reminders
+// that follow, so that a reader of the transcript can tell gc's hand-over from
+// a text that quotes one.
+func toolContextHead(n int) string {
+	if n == 1 {
+		return "While you were working, a message arrived. Read it now. If it wants an answer from you, answer before you go on with this turn.\n\n"
+	}
+	return fmt.Sprintf("While you were working, %d messages arrived. Read them now. Where one wants an answer from you, answer before you go on with this turn.\n\n", n)
+}
+
+// toolContextBlocks gives text as whole reminders and counts them. A text that
+// is none yet becomes one, without the tags a sender may have put into it.
+func toolContextBlocks(text string) (string, int) {
+	text = strings.TrimSpace(text)
+	parts := strings.Split(text, reminderCloseTag)
+	whole := len(parts) > 1 && parts[len(parts)-1] == ""
+	for _, part := range parts[:len(parts)-1] {
+		part = strings.TrimSpace(part)
+		whole = whole && strings.HasPrefix(part, reminderOpenTag+"\n") && strings.Count(part, reminderOpenTag) == 1
+	}
+	if whole {
+		return text + "\n", len(parts) - 1
+	}
+	return reminderOpenTag + "\n" + promptsafe.SanitizeForSystemReminder(text) + "\n" + reminderCloseTag + "\n", 1
+}
+
+func toolContextDir(city string) (string, error) {
+	if !filepath.IsAbs(city) {
+		return "", fmt.Errorf("tool context needs an absolute city path, not %q", city)
+	}
+	return citylayout.RuntimePath(city, "tool-context"), nil
+}
+
+// toolContextPrefix begins the file names of a session's messages. A session id
+// can hold a dot but no "@".
+func toolContextPrefix(id string) (string, error) {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "@/\\") {
+		return "", fmt.Errorf("invalid session %q for tool context", id)
+	}
+	return id + "@", nil
+}
+
+// waitingToolContext lists the files of a session's waiting messages, oldest
+// first.
+func waitingToolContext(city, id string) ([]string, error) {
+	dir, err := toolContextDir(city)
+	if err != nil {
+		return nil, err
+	}
+	prefix, err := toolContextPrefix(id)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir) // sorted by name, which begins with the time
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), prefix) && strings.HasSuffix(entry.Name(), toolContextReady) {
+			paths = append(paths, filepath.Join(dir, entry.Name()))
+		}
+	}
+	return paths, nil
+}
+
+// claimToolContext takes a waiting message from everybody else. False means
+// that somebody took it first. The time of the claim is set before the claim,
+// so that a claim never looks older than it is.
+func claimToolContext(path string) (bool, error) {
+	now := time.Now()
+	err := os.Chtimes(path, now, now)
+	if err == nil {
+		err = os.Rename(path, path+toolContextClaimed)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// OfferToolContext leaves one message to the running session's next tool hook.
+// It is there before the look at the session, so that a hook at the turn's end
+// cannot miss it. False means that the caller still owns the ordinary delivery:
+// the session is idle, or the message is too long to be shown whole by a hook.
+func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool, error)) (bool, error) {
+	if blocks, n := toolContextBlocks(msg.Message); len(toolContextHead(n))+len(blocks) > toolContextWholeBytes {
+		return false, nil
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return false, err
+	}
+	dir, err := toolContextDir(city)
+	if err != nil {
+		return false, err
+	}
+	prefix, err := toolContextPrefix(id)
+	if err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false, fmt.Errorf("creating tool context directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, fmt.Sprintf("%s%019d-", prefix, time.Now().UnixNano()))
+	if err != nil {
+		return false, err
+	}
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return false, errors.Join(err, os.Remove(f.Name()))
+	}
+	path := f.Name() + toolContextReady
+	if err := os.Rename(f.Name(), path); err != nil {
+		return false, errors.Join(err, os.Remove(f.Name()))
+	}
+	ready, probeErr := idle()
+	if !ready && probeErr == nil {
+		return true, nil
+	}
+	// Never deliver after a hook's claim, even if the session has since gone
+	// idle or the look at it failed.
+	if err := os.Remove(path); errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	} else if err != nil {
+		return true, errors.Join(probeErr, err)
+	}
+	return false, probeErr
+}
+
+// readToolContext reads one waiting message. False means that somebody took it
+// or, with an error, that the file holds none.
+func readToolContext(path string) (msg ToolContextMessage, there bool, err error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return msg, false, nil
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &msg)
+	}
+	if err != nil {
+		return msg, false, fmt.Errorf("reading waiting message %s: %w", filepath.Base(path), err)
+	}
+	return msg, true, nil
+}
+
+// ConsumeToolContext is a tool hook: it hands emit the session's waiting
+// messages in one text, as many as the model is shown whole. The rest wait for
+// the next hook. A message is removed only after emit returned nil, so one whose
+// hook was ended before that is given again. A file without a message is left to
+// ReturnToolContext.
+func ConsumeToolContext(city, id string, emit func(text string, given []ToolContextMessage) error) (err error) {
+	paths, err := waitingToolContext(city, id)
+	if err != nil {
+		return err
+	}
+	var claimed []string
+	var given []ToolContextMessage
+	defer func() {
+		delivered := err == nil
+		for _, path := range claimed {
+			if delivered {
+				err = errors.Join(err, os.Remove(path+toolContextClaimed))
+			} else {
+				err = errors.Join(err, os.Rename(path+toolContextClaimed, path))
+			}
+		}
+	}()
+	var body strings.Builder
+	count := 0
+	for _, path := range paths {
+		msg, there, _ := readToolContext(path)
+		if !there {
+			continue
+		}
+		blocks, n := toolContextBlocks(msg.Message)
+		if count > 0 && len(toolContextHead(count+n))+body.Len()+len(blocks) > toolContextWholeBytes {
+			break
+		}
+		if ok, err := claimToolContext(path); err != nil {
+			return err
+		} else if !ok {
+			continue
+		}
+		claimed = append(claimed, path)
+		given = append(given, msg)
+		body.WriteString(blocks)
+		count += n
+	}
+	if count == 0 {
+		return nil
+	}
+	return emit(toolContextHead(count)+body.String(), given)
+}
+
+// StrandedToolContext names the sessions with a message that no hook took in
+// time. No hook runs when a turn is interrupted or ends in an API error, and
+// one at the turn's end can have looked just before the message came. A
+// session still at work can be among them: its next hook comes. The claim of a
+// hook that ended without its output runs out here.
+func StrandedToolContext(city string, now time.Time) ([]string, error) {
+	dir, err := toolContextDir(city)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	var errs error
+	for _, entry := range entries {
+		id, _, ok := strings.Cut(entry.Name(), "@")
+		held := strings.HasSuffix(entry.Name(), toolContextClaimed)
+		if !ok || !held && !strings.HasSuffix(entry.Name(), toolContextReady) {
+			continue
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = errors.Join(errs, err)
+			continue
+		}
+		limit := toolContextStrandedAfter
+		if held {
+			limit = toolContextClaimLimit
+		}
+		if now.Sub(info.ModTime()) < limit {
+			continue
+		}
+		if held {
+			path := filepath.Join(dir, entry.Name())
+			if err := os.Rename(path, strings.TrimSuffix(path, toolContextClaimed)); err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					errs = errors.Join(errs, err)
+				}
+				continue
+			}
+		}
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, errs
+}
+
+// ReturnToolContext takes a session's waiting messages back from its hooks,
+// oldest first. give owns a message once it returns nil; name is the same for
+// every try of one message. A file without a message is put aside and reported,
+// and holds back none of the messages behind it.
+func ReturnToolContext(city, id string, give func(name string, msg ToolContextMessage) error) error {
+	paths, err := waitingToolContext(city, id)
+	if err != nil {
+		return err
+	}
+	var errs error
+	for _, path := range paths {
+		if ok, err := claimToolContext(path); err != nil {
+			return errors.Join(errs, err)
+		} else if !ok {
+			continue
+		}
+		msg, there, err := readToolContext(path + toolContextClaimed)
+		if err != nil {
+			errs = errors.Join(errs, err, os.Rename(path+toolContextClaimed, path+toolContextUnreadable))
+			continue
+		}
+		if !there {
+			continue
+		}
+		if err := give(strings.TrimSuffix(filepath.Base(path), toolContextReady), msg); err != nil {
+			return errors.Join(errs, err, os.Rename(path+toolContextClaimed, path))
+		}
+		if err := os.Remove(path + toolContextClaimed); err != nil {
+			return errors.Join(errs, err)
+		}
+	}
+	return errs
+}

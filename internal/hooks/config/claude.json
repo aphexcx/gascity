@@ -50,6 +50,42 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ \"${GC_TOOL_CONTEXT:-}\" = 1 ]; then for f in \"${GC_CITY_PATH:-}/.gc/tool-context/${GC_SESSION_ID:-}@\"*.ready; do if [ -f \"$f\" ]; then export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && exec \"${GC_BIN:-gc}\" nudge drain --tool-hook; fi; done; fi; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ \"${GC_TOOL_CONTEXT:-}\" = 1 ]; then for f in \"${GC_CITY_PATH:-}/.gc/tool-context/${GC_SESSION_ID:-}@\"*.ready; do if [ -f \"$f\" ]; then export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && exec \"${GC_BIN:-gc}\" nudge drain --tool-hook; fi; done; fi; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ \"${GC_TOOL_CONTEXT:-}\" = 1 ]; then for f in \"${GC_CITY_PATH:-}/.gc/tool-context/${GC_SESSION_ID:-}@\"*.ready; do if [ -f \"$f\" ]; then export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && exec \"${GC_BIN:-gc}\" nudge drain --tool-hook; fi; done; fi; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }

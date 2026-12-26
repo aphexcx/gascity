@@ -89,6 +89,58 @@ func TestProvider_StartStopIsRunning(t *testing.T) {
 	}
 }
 
+func TestToolContextReachesBusyTmuxSession(t *testing.T) {
+	if !hasTmux() {
+		t.Skip("tmux not installed")
+	}
+	city := t.TempDir()
+	cfg := DefaultConfig()
+	cfg.SocketName = testSocketName
+	p := NewProviderWithConfig(cfg)
+	start := func(name, provider, optIn string) {
+		t.Helper()
+		if err := p.Start(t.Context(), name, runtime.Config{
+			Command: "printf 'esc to interrupt\\n'; sleep 300",
+			Env:     map[string]string{"GC_CITY_PATH": city, "GC_SESSION_ID": name, "GC_PROVIDER": provider, runtime.ToolContextEnv: optIn},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Stop(name) })
+	}
+	offer := func(name, text string) bool {
+		t.Helper()
+		taken, err := p.OfferAtToolBoundary(name, text, runtime.ToolBoundary{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return taken
+	}
+
+	const busy = "gc-test-active-tool-context"
+	start(busy, "claude", "1")
+	for _, message := range []string{"room message", "direct message"} {
+		if !offer(busy, message) {
+			t.Fatalf("%q was not left to the tool hook", message)
+		}
+		if got := takeToolContext(t, city, busy); !strings.Contains(got, message) || !p.IsRunning(busy) {
+			t.Fatalf("active hook got %q", got)
+		}
+	}
+
+	// Without such a hook the ordinary delivery is due, and nothing is left
+	// behind for it.
+	start("gc-test-tool-context-off", "claude", "")
+	start("gc-test-tool-context-codex", "codex", "1")
+	for _, name := range []string{"gc-test-tool-context-off", "gc-test-tool-context-codex"} {
+		if offer(name, "no hook here") {
+			t.Fatalf("%s: left to a hook that does not exist", name)
+		}
+	}
+	if waiting, err := filepath.Glob(filepath.Join(city, ".gc", "tool-context", "*")); err != nil || len(waiting) != 0 {
+		t.Fatalf("left behind %v, %v", waiting, err)
+	}
+}
+
 func TestProvider_StartWithEnv(t *testing.T) {
 	if !hasTmux() {
 		t.Skip("tmux not installed")

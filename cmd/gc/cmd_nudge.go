@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -346,13 +347,20 @@ Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.`,
 func newNudgeDrainCmd(stdout, stderr io.Writer) *cobra.Command {
 	var inject bool
 	var hookFormat string
+	var toolHook bool
 	cmd := &cobra.Command{
 		Use:    "drain [session]",
 		Short:  "Deliver queued nudges for a session",
 		Long:   "Deliver queued nudges for a session. Used by runtime hooks.",
 		Args:   cobra.MaximumNArgs(1),
 		Hidden: true,
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if toolHook {
+				if len(args) != 0 || inject || hookFormat != "" {
+					return fmt.Errorf("--tool-hook only reads the invoking session's tool context")
+				}
+				return drainToolContext(cmd.InOrStdin(), stdout, stderr)
+			}
 			if cmdNudgeDrainWithFormat(args, inject, hookFormat, stdout, stderr) != 0 {
 				return errExit
 			}
@@ -361,7 +369,85 @@ func newNudgeDrainCmd(stdout, stderr io.Writer) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&inject, "inject", false, "emit <system-reminder> output for hook injection")
 	cmd.Flags().StringVar(&hookFormat, "hook-format", "", "format hook output for a provider")
+	cmd.Flags().BoolVar(&toolHook, "tool-hook", false, "emit active turn context for this hook event")
 	return cmd
+}
+
+// drainToolContext gives the model the messages that arrived during its turn.
+// It has no PreToolUse form: the client puts that hook's text beside the tool's
+// result, where PostToolUse puts it too.
+func drainToolContext(stdin io.Reader, stdout, stderr io.Writer) error {
+	id := os.Getenv("GC_SESSION_ID")
+	if os.Getenv(runtime.ToolContextEnv) != "1" || id == "" {
+		return nil
+	}
+	var hook struct {
+		Event   string `json:"hook_event_name"`
+		AgentID string `json:"agent_id"`
+	}
+	if err := json.NewDecoder(stdin).Decode(&hook); err != nil {
+		return fmt.Errorf("reading tool hook: %w", err)
+	}
+	// Nested agents inherit the session environment, but the parent turn
+	// alone owns the conversation and its reply route.
+	if hook.AgentID != "" {
+		return nil
+	}
+	switch hook.Event {
+	case "PostToolUse", "PostToolUseFailure", "Stop":
+	default:
+		return fmt.Errorf("unsupported tool hook %q", hook.Event)
+	}
+	city := os.Getenv("GC_CITY_PATH")
+	written := false
+	err := tmux.ConsumeToolContext(city, id, func(text string, given []tmux.ToolContextMessage) error {
+		// Every event takes this form, Stop too: there the turn goes on, and
+		// the transcript shows the text as it does for a tool call.
+		if err := json.NewEncoder(stdout).Encode(codexHookAdditionalContext(hook.Event, text)); err != nil {
+			return err
+		}
+		written = true
+		if err := recordToolContextDeliveries(city, id, given, time.Now()); err != nil {
+			fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck // best-effort stderr
+		}
+		return nil
+	})
+	if err != nil && written {
+		// The client ignores the output of a hook that fails, and the model is to
+		// get this one.
+		fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck // best-effort stderr
+		return nil
+	}
+	return err
+}
+
+// toolContextRecordWait bounds the wait for the queue's lock in a tool hook. The
+// client waits for the hook, and drops its output when the hook's time runs out.
+const toolContextRecordWait = 2 * time.Second
+
+// recordToolContextDeliveries keeps the room lines that a hook gave the model,
+// so that a hold of the session can queue those again that it never answered.
+func recordToolContextDeliveries(city, id string, given []tmux.ToolContextMessage, now time.Time) error {
+	given = slices.DeleteFunc(slices.Clone(given), func(m tmux.ToolContextMessage) bool {
+		return m.Source == "" || m.Source == "mail" || m.CreatedAt.IsZero()
+	})
+	if len(given) == 0 {
+		return nil
+	}
+	// Not withNudgeQueueState: the upkeep that follows there has no such bound.
+	err := nudgequeue.WithStateWait(city, toolContextRecordWait, func(state *nudgeQueueState) error {
+		for _, m := range given {
+			state.RecordDelivery(nudgequeue.HeldDelivery{
+				SessionID: id, Source: m.Source, Key: m.Key, Message: m.Message,
+				CreatedAt: m.CreatedAt, DeliveredAt: now.UTC(), Outcome: "accepted_for_injection",
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("the messages were given to the session, but not recorded: %w", err)
+	}
+	return nil
 }
 
 func newNudgePollCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -2242,13 +2328,22 @@ func mailReminderItem(target nudgeTarget, sender, messageID string, now time.Tim
 func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore beads.Store, sp runtime.Provider, item queuedNudge) (queuedNudge, bool, error) {
 	handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
 	if err == nil {
-		result, nudgeErr := handle.Nudge(ctx, worker.NudgeRequest{
+		about := runtime.ToolBoundary{Source: "mail", CreatedAt: item.CreatedAt}
+		if item.Reference != nil {
+			about.Key = item.Reference.ID
+		}
+		result, nudgeErr := handle.Nudge(runtime.WithToolBoundary(ctx, about), worker.NudgeRequest{
 			DeliveryID: item.ID,
 			Text:       item.Message,
 			Delivery:   worker.NudgeDeliveryWaitIdle,
 			Source:     "mail",
 			Wake:       worker.NudgeWakeLiveOnly,
 		})
+		if nudgeErr == nil && result.AtToolCall {
+			// The session's next tool hook has the reminder. A second copy must
+			// not go to the queue.
+			return item, true, nil
+		}
 		if nudgeErr == nil {
 			// Unconfirmed submit = not live-delivered for this caller
 			// falls through to the queue like any other error.

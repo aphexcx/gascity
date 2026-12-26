@@ -97,6 +97,9 @@ type InboundMemberOutcome struct {
 // received whole every time. The payload is in the terminal and the outcome
 // is not concluded — that is pending by definition.
 func ClassifyInboundMember(e InboundMemberEvidence) InboundMemberOutcome {
+	if e.Queued && e.AtToolCall {
+		return InboundMemberOutcome{Status: InboundDeliveryPending, Reason: "waits for the session's next tool call; do not resend"}
+	}
 	if e.Queued {
 		return InboundMemberOutcome{Status: InboundDeliveryPending, Reason: "queued for the replacement session; do not resend"}
 	}

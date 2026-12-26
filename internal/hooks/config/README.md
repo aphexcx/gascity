@@ -34,6 +34,7 @@ the event, or it does but Gas City has not opted in yet).
 | pre-compaction   | `PreCompact` ✓   | `PreCompact` ✓   | `preCompact` ✓   | `preCompact` ✓   | `PreCompress` ✓  | — | `session.compacted` ✓ | `session_compact` ✓ | `session_compact` ✓ | — |
 | user prompt submit | `UserPromptSubmit` ✓ | `UserPromptSubmit` ✓ | `beforeSubmitPrompt` ✓ | `userPromptSubmitted` ✓ | — | — | — | — | — | — |
 | before agent run | —                | —                | —                | —                | `BeforeAgent` ✓  | `PreInvocation` ✓ | —                | `before_agent_start` ✓ | `before_agent_start` ✓ | — |
+| between tool calls | `PostToolUse`, `PostToolUseFailure`, `Stop` ✓ | — | — | — | — | — | — | — | — | — |
 
 ### Gas City command bindings
 
@@ -47,6 +48,9 @@ For each provider where a row above is ✓, the wired command is one of:
   (inject pending agent-to-agent messages into the upcoming prompt without
   letting a wedged data-plane command block the provider hook).
 
+- **between tool calls** → `gc nudge drain --tool-hook` (gives the model the
+  messages that arrived during its turn). See below.
+
 Some providers fold both injection commands into a single hook entry;
 others split them. The exact wiring lives in the per-provider config —
 this README only documents the event vocabulary, not the command shape.
@@ -55,6 +59,30 @@ Antigravity currently exposes `PreInvocation` for before-model-call
 injection. Gas City wires prime, nudge-drain, and mail-check through
 separate named `PreInvocation` hooks in `.agents/hooks.json`; no
 pre-compaction hook is installed because Antigravity does not expose one.
+
+## Messages between tool calls
+
+A session started with `GC_TOOL_CONTEXT=1` in its environment gets every message
+at its next tool call instead of after its turn: a channel or direct line sent
+through the session API, and the reminder of a mail sent with `--notify`. Set it
+in an agent's `env`. It needs a Claude Code session, because only the Claude
+settings wire the hooks, and it takes effect when the session is next started.
+Without it nothing changes, and the hooks end after one test in the shell.
+
+- gc leaves the message as a file in `.gc/tool-context/`. The next `PostToolUse`,
+  `PostToolUseFailure` or `Stop` hook gives it to the model. A hook in a subagent
+  leaves it to the main turn.
+- One hook gives as many messages as Claude Code shows whole (10,000 characters).
+  The rest wait for the next hook, in order.
+- An idle session, a client that is not Claude Code and a message too long for one
+  hook get the delivery that they get without the setting.
+- No hook runs after an interrupt or an API error. The controller looks every
+  five seconds for a message that has waited ten seconds beside an idle, stopped or
+  ended session, and gives it to the nudge queue. It starts no session for it.
+- A message for a session that runs a single long tool call waits for that
+  call's end.
+- The hooks have a matcher of their own (`.*`), so a city's hook for the same event
+  stands beside them. An override with that same matcher replaces them.
 
 ## Adding a new provider hook
 

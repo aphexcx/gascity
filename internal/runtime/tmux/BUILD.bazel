@@ -31,6 +31,7 @@ go_library(
         "state_cache_other.go",
         "theme.go",
         "tmux.go",
+        "tool_context.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/runtime/tmux",
     visibility = ["//:__subpackages__"],
@@ -41,6 +42,7 @@ go_library(
         "//internal/overlay",
         "//internal/processenv",
         "//internal/processgroup",
+        "//internal/promptsafe",
         "//internal/runtime",
         "//internal/runtime/cachevalidation",
         "//internal/runtime/lanectx",
@@ -125,6 +127,7 @@ go_test(
         "testenv_import_test.go",
         "theme_test.go",
         "tmux_unit_test.go",
+        "tool_context_test.go",
     ],
     data = glob(
         ["**"],
