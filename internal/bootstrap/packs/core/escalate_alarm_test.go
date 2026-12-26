@@ -112,6 +112,93 @@ func TestEscalateWithoutAKeyAsksNothingOfTheMailbox(t *testing.T) {
 	}
 }
 
+// wakeGC is a fake gc with one mailbox: the first alarm is stored and stays
+// unread, and each later one is held back for it. WAKE_FAILS makes gc fail to
+// ask for the recipient's turn, whether for the mail or by itself.
+const wakeGC = `case "$*" in
+"mail send "*)
+    if [ -e "$0.stored" ]; then
+        echo "Suppressed duplicate of hq-1 to $3 (dedup key \"dolt-backup:hq\")"
+        exit 0
+    fi
+    : >"$0.stored"
+    echo "Sent message hq-1 to $3"
+    [ -z "$WAKE_FAILS" ] || exit 4 ;;
+"mail archive "*" --dry-run "*) echo '{"count":1,"ids":["hq-1"]}' ;;
+"session nudge "*) [ -z "$WAKE_FAILS" ] || exit 1 ;;
+esac
+exit 0
+`
+
+// TestEscalateAsksForTheTurnOfAnUnreadAlarm pins that a wake that failed is
+// asked for again. The alarm's mail is stored once and stays unread; each run
+// that is due and held back for it asks for the agent's turn, once for a
+// reminder interval and once for each change, until gc could ask. The human
+// mailbox has no turn to ask for.
+func TestEscalateAsksForTheTurnOfAnUnreadAlarm(t *testing.T) {
+	type run struct {
+		now, fingerprint string
+		wakeFails        bool
+		turns            int
+	}
+	for _, tc := range []struct {
+		name, recipient string
+		runs            []run
+	}{
+		{"the wake failed once", "manager", []run{
+			{"1000", "hq:timeout", true, 0},
+			{"2000", "hq:timeout", false, 0},
+			{"90000", "hq:timeout", false, 1},
+			{"91000", "hq:timeout", false, 0},
+			{"180000", "hq:timeout", false, 1},
+		}},
+		{"the wake fails again", "manager", []run{
+			{"1000", "hq:timeout", true, 0},
+			{"90000", "hq:timeout", true, 1},
+			{"91000", "hq:timeout", false, 1},
+			{"92000", "hq:timeout", false, 0},
+		}},
+		{"the alarm changes while its mail is unread", "manager", []run{
+			{"1000", "hq:timeout", true, 0},
+			{"2000", "hq:auth", false, 1},
+			{"3000", "hq:auth", false, 0},
+			{"4000", "hq:disk", false, 1},
+		}},
+		{"human has no turn", "human", []run{
+			{"1000", "hq:timeout", false, 0},
+			{"90000", "hq:timeout", false, 0},
+			{"91000", "hq:auth", false, 0},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir, logPath := fakeGCBin(t, wakeGC)
+			incidentDir := t.TempDir()
+			var stored int
+			for i, r := range tc.runs {
+				if err := os.WriteFile(logPath, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				env := []string{"GC_ESCALATION_RECIPIENT=" + tc.recipient}
+				if r.wakeFails {
+					env = append(env, "WAKE_FAILS=1")
+				}
+				out, _ := runIncidentEscalate(t, binDir, incidentDir, r.now, r.fingerprint, "now", env...)
+				stored += strings.Count(out, "Sent message ")
+				logged, err := os.ReadFile(logPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if turns := strings.Count(string(logged), "gc session nudge "+tc.recipient+" "); turns != r.turns || strings.Count(string(logged), "gc session nudge ") != r.turns {
+					t.Errorf("run %d at %s asked for %d turns, want %d:\n%s%s", i+1, r.now, turns, r.turns, logged, out)
+				}
+			}
+			if stored != 1 {
+				t.Errorf("mails stored = %d, want 1", stored)
+			}
+		})
+	}
+}
+
 func incidentStates(t *testing.T, dir string) string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

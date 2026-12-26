@@ -767,7 +767,9 @@ it on every run: 48 times a day for the 30-minute `reaper` order. So
 maintenance orders raise their failures as **incidents**, each under a key:
 
 - **At most one unread mail of an incident stands in the mailbox.** While it
-  does, nothing more is mailed for that key, even when the failure changes.
+  does, nothing more is mailed for that key, even when the failure changes. A
+  recipient that is an agent is woken again instead: once for a change, and once
+  for each reminder interval.
 - **Once you have read or archived it, a change in what failed mails on the
   next run.** An unchanged failure stays quiet until
   `GC_ESCALATE_REMINDER_SECONDS` (default: one day) have passed since it was
