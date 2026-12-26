@@ -1418,3 +1418,361 @@ func TestEnsureSessionNameAvailable_RejectsNonReleasablePoolSlotShapes(t *testin
 		})
 	}
 }
+
+type snapshotNameListCountingStore struct {
+	beads.Store
+	listCalls int
+}
+
+func (s *snapshotNameListCountingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.listCalls++
+	return s.Store.List(q)
+}
+
+// TestEnsureAliasAndNameAvailableFromSnapshot_MatchesStoreChecks proves refusal
+// parity between the locked-snapshot helpers (EnsureAliasAvailableFromInfos and
+// EnsureSessionNameAvailableWithSnapshot) and the store-scanning reference
+// helpers across open durable/wisp holders, closed non-releasing/releasing
+// reservations, legacy configured-named bypasses, self-owner exceptions, and
+// configured NamedSessions reservations on both MemStore and SQLiteStore.
+func TestEnsureAliasAndNameAvailableFromSnapshot_MatchesStoreChecks(t *testing.T) {
+	cfg := &config.City{
+		ResolvedWorkspaceName: "gc-management",
+		NamedSessions: []config.NamedSession{
+			{Template: "mayor"},
+			{Template: "polecat", Dir: "myrig"},
+		},
+	}
+
+	type seedBead struct {
+		bead      beads.Bead
+		clearType bool
+		closed    bool
+	}
+
+	cases := []struct {
+		name      string
+		seeds     []seedBead
+		cfg       *config.City
+		target    string
+		selfIdx   int // 1-based index into seeds, 0 for empty selfID
+		selfOwner string
+	}{
+		{
+			name:   "empty store allows",
+			cfg:    cfg,
+			target: "worker-1",
+		},
+		{
+			name: "open durable alias collision",
+			seeds: []seedBead{{bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession},
+				Metadata: map[string]string{"alias": "sky", "session_name": "s-sky"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "open wisp alias collision",
+			seeds: []seedBead{{bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession}, Ephemeral: true,
+				Metadata: map[string]string{"alias": "sky", "session_name": "s-sky"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "open wisp session_name collision",
+			seeds: []seedBead{{bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession}, Ephemeral: true,
+				Metadata: map[string]string{"session_name": "sky"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "open template identifier collision",
+			seeds: []seedBead{{bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession}, Ephemeral: true,
+				Metadata: map[string]string{"template": "sky", "session_name": "other"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "open failed_create released",
+			seeds: []seedBead{{bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession},
+				Metadata: map[string]string{"session_name": "sky", "alias": "sky", "agent_name": "sky", "state": string(StateFailedCreate)},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "closed durable non-releasing reservation blocks name only",
+			seeds: []seedBead{{closed: true, bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession},
+				Metadata: map[string]string{"session_name": "sky"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "closed empty-type repairable reservation blocks name",
+			seeds: []seedBead{{closed: true, clearType: true, bead: beads.Bead{
+				Labels:   []string{LabelSession},
+				Metadata: map[string]string{"session_name": "sky"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "closed wisp non-releasing reservation blocks name only",
+			seeds: []seedBead{{closed: true, bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession}, Ephemeral: true,
+				Metadata: map[string]string{"session_name": "sky"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "closed releasing ephemeral pool slot allows",
+			seeds: []seedBead{{closed: true, bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession}, Ephemeral: true,
+				Metadata: map[string]string{"session_name": "sky", "pool_managed": "true", "session_origin": "ephemeral"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "closed releasing manual session allows",
+			seeds: []seedBead{{closed: true, bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession},
+				Metadata: map[string]string{"session_name": "sky", "session_origin": "manual"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "closed releasing configured named session allows",
+			seeds: []seedBead{{closed: true, bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession},
+				Metadata: map[string]string{"session_name": "sky", "configured_named_identity": "myrig/sky"},
+			}}},
+			target: "sky",
+		},
+		{
+			name: "closed legacy pre-flag bead bypassed for configured named owner",
+			seeds: []seedBead{{closed: true, bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession},
+				Metadata: map[string]string{"session_name": "mayor", "close_reason": "orphaned"},
+			}}},
+			cfg:       cfg,
+			target:    "mayor",
+			selfOwner: "mayor",
+		},
+		{
+			name: "closed legacy pre-flag bead still blocked when live alias conflicts",
+			seeds: []seedBead{
+				{closed: true, bead: beads.Bead{
+					Type: BeadType, Labels: []string{LabelSession},
+					Metadata: map[string]string{"session_name": "mayor", "close_reason": "orphaned"},
+				}},
+				{bead: beads.Bead{
+					Type: BeadType, Labels: []string{LabelSession},
+					Metadata: map[string]string{"alias": "mayor"},
+				}},
+			},
+			cfg:       cfg,
+			target:    "mayor",
+			selfOwner: "mayor",
+		},
+		{
+			name: "drained asleep configured named predecessor allows self-owner alias",
+			seeds: []seedBead{{bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession},
+				Metadata: map[string]string{
+					"session_name":              "perrin",
+					"configured_named_session":  "true",
+					"configured_named_identity": "perrin",
+					"state":                     "asleep",
+				},
+			}}},
+			target:    "perrin",
+			selfOwner: "perrin",
+		},
+		{
+			name: "drained asleep configured named predecessor blocks wrong owner alias",
+			seeds: []seedBead{{bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession},
+				Metadata: map[string]string{
+					"session_name":              "perrin",
+					"configured_named_session":  "true",
+					"configured_named_identity": "egwene",
+					"state":                     "asleep",
+				},
+			}}},
+			target:    "perrin",
+			selfOwner: "perrin",
+		},
+		{
+			name: "self configured singleton allows own alias and name",
+			seeds: []seedBead{{bead: beads.Bead{
+				Type: BeadType, Labels: []string{LabelSession},
+				Metadata: map[string]string{
+					"alias":                     "myrig/polecat",
+					"session_name":              "myrig--polecat",
+					"configured_named_session":  "true",
+					"configured_named_identity": "myrig/polecat",
+				},
+			}}},
+			cfg:     cfg,
+			target:  "myrig/polecat",
+			selfIdx: 1,
+		},
+		{
+			name:   "configured NamedSessions reservation rejects non-owner",
+			cfg:    cfg,
+			target: "myrig/polecat",
+		},
+		{
+			name:      "configured NamedSessions reservation allows matching owner",
+			cfg:       cfg,
+			target:    "myrig/polecat",
+			selfOwner: "myrig/polecat",
+		},
+	}
+
+	stores := []struct {
+		name string
+		make func(t *testing.T) beads.Store
+	}{
+		{name: "mem", make: func(_ *testing.T) beads.Store { return beads.NewMemStore() }},
+		{name: "sqlite", make: func(t *testing.T) beads.Store {
+			st, err := beads.OpenSQLiteStore(t.TempDir())
+			if err != nil {
+				t.Fatalf("OpenSQLiteStore: %v", err)
+			}
+			if closer, ok := st.(interface{ CloseDB() error }); ok {
+				t.Cleanup(func() { _ = closer.CloseDB() })
+			}
+			return st
+		}},
+	}
+
+	for _, sb := range stores {
+		t.Run(sb.name, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					store := sb.make(t)
+					selfID := ""
+					for i, s := range tc.seeds {
+						created, err := store.Create(s.bead)
+						if err != nil {
+							t.Fatalf("Create seed %d: %v", i, err)
+						}
+						if s.clearType {
+							empty := ""
+							if err := store.Update(created.ID, beads.UpdateOpts{Type: &empty}); err != nil {
+								t.Fatalf("clear type seed %d: %v", i, err)
+							}
+						}
+						if s.closed {
+							if err := store.Close(created.ID); err != nil {
+								t.Fatalf("Close seed %d: %v", i, err)
+							}
+						}
+						if tc.selfIdx > 0 && i == tc.selfIdx-1 {
+							selfID = created.ID
+						}
+					}
+
+					openInfos, err := NewStore(beads.SessionStore{Store: store}).ListAll(ListAllOptions{
+						Live:       true,
+						TierMode:   beads.FederatedReadTier,
+						BDListOnly: true,
+					})
+					if err != nil {
+						t.Fatalf("ListAll open snapshot: %v", err)
+					}
+
+					// 1. Alias parity (0 store calls).
+					wantAliasErr := EnsureAliasAvailableWithConfigForOwner(store, tc.cfg, tc.target, selfID, tc.selfOwner)
+					gotAliasErr := EnsureAliasAvailableFromInfos(openInfos, tc.cfg, tc.target, selfID, tc.selfOwner)
+					if (wantAliasErr == nil) != (gotAliasErr == nil) {
+						t.Fatalf("alias error presence mismatch: got=%v want=%v", gotAliasErr, wantAliasErr)
+					}
+					if wantAliasErr != nil && gotAliasErr.Error() != wantAliasErr.Error() {
+						t.Fatalf("alias error text mismatch:\n got=%q\nwant=%q", gotAliasErr.Error(), wantAliasErr.Error())
+					}
+
+					// 2. Session-name parity (<= 1 store.List call).
+					wantNameErr := EnsureSessionNameAvailableWithConfigForOwner(store, tc.cfg, tc.target, selfID, tc.selfOwner)
+					counter := &snapshotNameListCountingStore{Store: store}
+					gotNameErr := EnsureSessionNameAvailableWithSnapshot(counter, tc.cfg, openInfos, tc.target, selfID, tc.selfOwner)
+					if counter.listCalls > 1 {
+						t.Fatalf("EnsureSessionNameAvailableWithSnapshot issued %d store.List calls, want at most 1", counter.listCalls)
+					}
+					if (wantNameErr == nil) != (gotNameErr == nil) {
+						t.Fatalf("name error presence mismatch: got=%v want=%v", gotNameErr, wantNameErr)
+					}
+					if errors.Is(wantNameErr, ErrSessionNameExists) != errors.Is(gotNameErr, ErrSessionNameExists) {
+						t.Fatalf("ErrSessionNameExists mismatch: got=%v want=%v", gotNameErr, wantNameErr)
+					}
+					if len(tc.seeds) <= 1 {
+						if wantNameErr != nil && gotNameErr.Error() != wantNameErr.Error() {
+							t.Fatalf("name error text mismatch:\n got=%q\nwant=%q", gotNameErr.Error(), wantNameErr.Error())
+						}
+						var wantOwner, gotOwner *NameOwnerError
+						if errors.As(wantNameErr, &wantOwner) {
+							if !errors.As(gotNameErr, &gotOwner) || *gotOwner != *wantOwner {
+								t.Fatalf("NameOwnerError mismatch: got=%+v want=%+v", gotOwner, wantOwner)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestLockedSnapshotSessionCreate_BdStoreIssuesThreeBDListsOnly(t *testing.T) {
+	dir := t.TempDir()
+	beadsDir := filepath.Join(dir, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(.beads): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"server"}`), 0o644); err != nil {
+		t.Fatalf("WriteFile(metadata.json): %v", err)
+	}
+
+	var calls [][]string
+	runner := func(_ string, name string, args ...string) ([]byte, error) {
+		if name != "bd" {
+			t.Fatalf("unexpected command %q %v", name, args)
+		}
+		calls = append(calls, append([]string(nil), args...))
+		return []byte(`[]`), nil
+	}
+	bdStore := beads.NewBdStore(dir, runner)
+
+	openInfos, err := NewStore(beads.SessionStore{Store: bdStore}).ListAll(ListAllOptions{
+		Live:       true,
+		TierMode:   beads.FederatedReadTier,
+		BDListOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("ListAll: %v", err)
+	}
+	if err := EnsureAliasAvailableFromInfos(openInfos, nil, "rig/furiosa", "", ""); err != nil {
+		t.Fatalf("EnsureAliasAvailableFromInfos: %v", err)
+	}
+	if err := EnsureSessionNameAvailableWithSnapshot(bdStore, nil, openInfos, "rig--furiosa", "", "rig/furiosa"); err != nil {
+		t.Fatalf("EnsureSessionNameAvailableWithSnapshot: %v", err)
+	}
+
+	if len(calls) != 3 {
+		t.Fatalf("bd subprocess count = %d, want 3 (2 open union lists + 1 closed exact session_name list): %v", len(calls), calls)
+	}
+	for i, args := range calls {
+		if len(args) == 0 || args[0] != "list" {
+			t.Fatalf("call %d = %v, want bd list (no bd query)", i+1, args)
+		}
+	}
+	closedArgs := strings.Join(calls[2], " ")
+	for _, want := range []string{"--status=closed", "--all", "--include-templates", "--metadata-field session_name=rig--furiosa"} {
+		if !strings.Contains(closedArgs, want) {
+			t.Fatalf("closed reservation call = %q, want %q", closedArgs, want)
+		}
+	}
+}

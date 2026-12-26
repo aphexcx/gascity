@@ -804,13 +804,12 @@ func finalizeDrainAckStoppedSession(
 			Payload:   api.SessionLifecyclePayloadJSON(info.ID, template, "drain acknowledged"),
 		})
 	}
-	hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
-	if assignedErr != nil {
-		fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
-		hasAssignedWork = true
-	}
-	if closeIfUnassigned && !hasAssignedWork {
-		if closeSessionBeadIfReachableStoreUnassigned(cityPath, cfg, store, rigStores, info, "drained", clk.Now().UTC(), stderr, true) {
+	var hasAssignedWork bool
+	if closeIfUnassigned {
+		closed, assigned, assignedErr := closeSessionBeadIfReachableStoreUnassignedWithOutcome(
+			cityPath, cfg, store, rigStores, info, "drained", clk.Now().UTC(), stderr, true,
+		)
+		if closed {
 			closePatch := sessionpkg.ClosePatch(clk.Now().UTC(), "drained")
 			if dops != nil {
 				_ = dops.clearDrain(name)
@@ -826,36 +825,51 @@ func finalizeDrainAckStoppedSession(
 			// close reader now, and the telemetry close-path test re-pins on it.
 			return drainAckFinalizeResult{batch: closePatch, closed: true}
 		}
-		if witnessInfo, err := sessionFrontDoor(store).Get(info.ID); err == nil && witnessInfo.Closed {
-			// NDI witness close: another observer already closed the bead. The
-			// session-front-door Get returns the authoritative closed Info directly —
-			// the one documented status-close Store.Get refresh (a metadata patch
-			// cannot express a status close, so no local fold reproduces it). It is a
-			// rare non-fast-path branch, so it does not affect the tick Get budget.
-			// The witness Info (already Closed) is the caller's snapshot fold; the raw
-			// session.Status="closed" mirror is deleted. Behaviorally equivalent to the
-			// old raw store.Get + reproject on well-formed session beads, with two
-			// intentional front-door deltas: Get applies the IsSessionBeadOrRepairable
-			// class gate (a corrupt non-session bead admitted only by a stale session
-			// label now errs → falls through to the assigned-work close gate instead of
-			// witnessing) and projects the fully-latest bead fields — both confined to
-			// corrupt-class / concurrent-mutation edges.
-			if dops != nil {
-				_ = dops.clearDrain(name)
+		switch {
+		case assignedErr != nil:
+			fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
+			hasAssignedWork = true
+		case assigned:
+			hasAssignedWork = true
+		default:
+			if witnessInfo, err := sessionFrontDoor(store).Get(info.ID); err == nil && witnessInfo.Closed {
+				// NDI witness close: another observer already closed the bead. The
+				// session-front-door Get returns the authoritative closed Info directly —
+				// the one documented status-close Store.Get refresh (a metadata patch
+				// cannot express a status close, so no local fold reproduces it). It is a
+				// rare non-fast-path branch, so it does not affect the tick Get budget.
+				// The witness Info (already Closed) is the caller's snapshot fold; the raw
+				// session.Status="closed" mirror is deleted. Behaviorally equivalent to the
+				// old raw store.Get + reproject on well-formed session beads, with two
+				// intentional front-door deltas: Get applies the IsSessionBeadOrRepairable
+				// class gate (a corrupt non-session bead admitted only by a stale session
+				// label now errs → falls through to the assigned-work close gate instead of
+				// witnessing) and projects the fully-latest bead fields — both confined to
+				// corrupt-class / concurrent-mutation edges.
+				if dops != nil {
+					_ = dops.clearDrain(name)
+				}
+				if dt != nil {
+					dt.clearIdleProbe(info.ID)
+					dt.remove(info.ID)
+				}
+				recordStopped(false)
+				return drainAckFinalizeResult{witnessInfo: &witnessInfo}
 			}
-			if dt != nil {
-				dt.clearIdleProbe(info.ID)
-				dt.remove(info.ID)
+			assignedAfterCloseGate, closeGateAssignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
+			if closeGateAssignedErr != nil {
+				fmt.Fprintf(stderr, "session reconciler: checking assigned work after failed drain-ack close gate for %s: %v\n", name, closeGateAssignedErr) //nolint:errcheck
+				assignedAfterCloseGate = true
 			}
-			recordStopped(false)
-			return drainAckFinalizeResult{witnessInfo: &witnessInfo}
+			if assignedAfterCloseGate {
+				hasAssignedWork = true
+			}
 		}
-		assignedAfterCloseGate, closeGateAssignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
-		if closeGateAssignedErr != nil {
-			fmt.Fprintf(stderr, "session reconciler: checking assigned work after failed drain-ack close gate for %s: %v\n", name, closeGateAssignedErr) //nolint:errcheck
-			assignedAfterCloseGate = true
-		}
-		if assignedAfterCloseGate {
+	} else {
+		var assignedErr error
+		hasAssignedWork, assignedErr = sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
+		if assignedErr != nil {
+			fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
 			hasAssignedWork = true
 		}
 	}
@@ -1257,6 +1271,10 @@ func pendingCreateLeaseActiveInfo(i sessionpkg.Info, clk clock.Clock, startupTim
 // window still handles corrupt/unparseable last_woke_at metadata and generic
 // creating-state cleanup, while never-started creates need enough time to sit
 // behind a busy pool start queue.
+//
+// It does not run while the create is queued (sessionpkg.StartQueuedAtKey): a
+// pass can take longer than this timeout, so age alone cannot tell a create
+// that died from one that waits for its turn.
 const pendingCreateNeverStartedTimeout = 10 * time.Minute
 
 // pendingCreateNeverStartedExpiredInfo reports whether a never-started
@@ -1274,12 +1292,12 @@ func pendingCreateNeverStartedExpiredInfo(i sessionpkg.Info, clk clock.Clock) bo
 
 // pendingCreateNeverStartedLeaseExpiredInfo reports whether a pending-create
 // claim that never recorded a start (no last_woke_at) has aged past the
-// never-started timeout.
+// never-started timeout. One that still waits for its turn never has.
 func pendingCreateNeverStartedLeaseExpiredInfo(i sessionpkg.Info, clk clock.Clock) bool {
 	if !i.PendingCreateClaim {
 		return false
 	}
-	if strings.TrimSpace(i.LastWokeAt) != "" {
+	if strings.TrimSpace(i.LastWokeAt) != "" || strings.TrimSpace(i.StartQueuedAt) != "" {
 		return false
 	}
 	anchor := i.CreatedAt
@@ -1654,9 +1672,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			apply(&reconcileOpts)
 		}
 	}
-	effectiveStartOptions := startOptions
+	turns := newStartTurns(reconcileOpts.dependencyMisses)
+	reconcileOpts.asyncTracker.forgetStartsBefore(reconcileOpts.rowsReadAt)
+	effectiveStartOptions := append(append([]startExecutionOption(nil), startOptions...), withStartTurns(turns))
 	if !storeQueryPartial && reconcileOpts.workDirResolver == nil && len(assignedWorkBeads) > 0 {
-		effectiveStartOptions = append(append([]startExecutionOption(nil), startOptions...), withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
+		effectiveStartOptions = append(effectiveStartOptions, withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
 	}
 	if startupTimeout <= 0 && cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
@@ -1903,6 +1923,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// transient spec-enumeration collapse.
 		if desired {
 			dt.clearSuspendDeferral(id)
+			turns.want(id, tp.TemplateName)
 		}
 
 		// A `gc session kill` is mid-teardown: it recorded the asleep intent
@@ -1987,6 +2008,24 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// than suppressed as "same state as last tick" (no-op when unmarked).
 		if fold := clearSessionUnknownStateMarkers(store, info, snapshot, stderr); fold != nil {
 			tick.apply(id, fold)
+		}
+
+		if (info.PendingCreateClaim || strings.TrimSpace(info.MetadataState) == string(sessionpkg.StateCreating)) &&
+			reconcileOpts.asyncTracker.startActiveSince(id, reconcileOpts.rowsReadAt) {
+			// The row shows a start under way and is older than what that start
+			// has written. Its lease is as fresh as the start itself.
+			lease := sessionpkg.MetadataPatch{"last_woke_at": clk.Now().UTC().Format(time.RFC3339)}
+			if !info.PendingCreateClaim {
+				lease["pending_create_started_at"] = pendingCreateStartedAtNow(clk.Now())
+			}
+			info = tick.apply(id, lease)
+		}
+		if !storeQueryPartial && info.PendingCreateClaim && strings.TrimSpace(info.LastWokeAt) == "" &&
+			!queuedCreateWanted(tp, desired) {
+			turns.refuse(id)
+			if strings.TrimSpace(info.StartQueuedAt) != "" {
+				info = tick.applyStore(id, sessFront, sessionpkg.MetadataPatch{sessionpkg.StartQueuedAtKey: ""})
+			}
 		}
 
 		// Orphan/suspended: bead exists but not in desired state.
@@ -2160,6 +2199,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					template = info.Template
 				}
 				if pendingCreateSessionStillLeasedInfo(info, cfg, clk) {
+					turns.record(id, startTurnPassedOver)
 					if trace != nil {
 						trace.RecordDecision(TraceSiteReconcilerPendingCreatePreserved, TraceReasonPendingCreate, TraceOutcomeKeptOpen, template, name, traceRecordPayload{
 							"pending_create_claim": strings.TrimSpace(infoByID[id].PendingCreateClaimMetadata),
@@ -2280,6 +2320,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				default:
 					tp = preservedTP
 					desired = true
+					turns.want(id, tp.TemplateName)
 				}
 				if trace != nil {
 					outcome := TraceOutcomeResolutionFailed
@@ -2292,6 +2333,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					})
 				}
 			case pendingCreateSessionStillLeasedInfo(infoPostHeal, cfg, clk):
+				turns.record(id, startTurnPassedOver)
 				template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
 				if template == "" {
 					template = infoPostHeal.Template
@@ -2680,6 +2722,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		if livenessErr != nil {
 			fmt.Fprintf(stderr, "session reconciler: skipping lifecycle reconciliation of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 			continue
+		}
+		if alive {
+			turns.sawUp(tp.TemplateName, name)
 		}
 		peek := cachedSessionPeek(cityPath, store, sp, cfg, id, tp.Hints.ProcessNames)
 		if running && !alive {
@@ -3199,6 +3244,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					restartFold[key] = value
 				}
 				tick.apply(id, restartFold)
+				turns.sawUp(tp.TemplateName, name) // a session asks while it runs, even when it has ended since
 				if runtimeRunning {
 					if tmuxRequested && dops != nil {
 						if err := dops.clearRestartRequested(name); err != nil {
@@ -4190,6 +4236,14 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			fmt.Fprintf(stderr, "session reconciler: deferring lifecycle for %s after runtime observation failure: %v\n", name, observationErr) //nolint:errcheck
 			continue
 		}
+		turns.record(target.info.ID, startTurnPassedOver) // until it becomes a start candidate below
+		// Whatever the row shows by now, for example after a reset during the
+		// start: a session is not started while another start of it runs.
+		startInFlight := pendingCreateStartInFlightInfo(info, clk, startupTimeout) ||
+			reconcileOpts.asyncTracker.startActiveSince(target.info.ID, reconcileOpts.rowsReadAt)
+		if startInFlight {
+			turns.record(target.info.ID, startTurnUnderWay)
+		}
 		decision, hasDec := awakeDecisions[name]
 		shouldWake := hasDec && decision.ShouldWake
 
@@ -4287,7 +4341,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue // startup-health crash-loop protection (pending-create failures)
 				}
 			}
-			if pendingCreateStartInFlightInfo(info, clk, startupTimeout) {
+			if startInFlight {
 				if trace != nil {
 					trace.RecordDecision(TraceSiteReconcilerWakeDecision, TraceReasonWake, TraceOutcomeStartInFlight, target.tp.TemplateName, name, traceRecordPayload{
 						"pending_create_claim": strings.TrimSpace(info.PendingCreateClaimMetadata),
@@ -4354,6 +4408,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// session state (the raw bead pointer was deleted in WI-6 R4); the
 			// sanctioned re-reads at prepareStartCandidateForCity / refreshAsyncStartResult
 			// refresh it before the commit decision.
+			turns.record(target.info.ID, startTurnQueued)
 			startCandidates = append(startCandidates, startCandidate{
 				info:       infoByID[target.info.ID],
 				tp:         target.tp,
@@ -4635,6 +4690,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				pruneAgentHomeWorktreeIfSafeInfo(infoByID[target.info.ID], cityPath, cfg, stderr)
 			}
 		}
+		if infoByID[target.info.ID].Closed {
+			turns.record(target.info.ID, startTurnUnknown) // the next pass can make another
+		}
 	}
 	recordPhase(TraceSiteSessionReconcileWakeSleep, "session_reconcile.apply_wake_sleep_decisions", phaseStart, map[string]any{
 		"wake_target_count":     len(wakeTargets),
@@ -4668,6 +4726,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 
 	if ctx != nil && ctx.Err() != nil {
 		return plannedWakes
+	}
+	if !storeQueryPartial {
+		for _, id := range orderedIDs {
+			tick.set(id, turns.settle(infoByID[id], sessFront, clk, stderr))
+		}
+		turns.countMisses()
 	}
 
 	// Phase 2: Advance all in-flight drains. The drain scan reads the coherent

@@ -405,6 +405,14 @@ type startExecutionOptions struct {
 	// workStartFailures charges/clears the WORK bead a start was for (pool
 	// start-failure backoff and park, pool_start_backoff.go). nil = no charge.
 	workStartFailures *workStartFailurePolicy
+	// rowsReadAt is when the pass read its session rows; zero means just now.
+	rowsReadAt time.Time
+	// turns records which candidates this pass tried and which it refused; every
+	// other one keeps its place in the start queue (start_turns.go).
+	turns *startTurns
+	// dependencyMisses is the controller's memory of dependencies that do not come
+	// up. Nil means none, and then no wait for a dependency ends for that reason.
+	dependencyMisses *dependencyMisses
 }
 
 type startExecutionOption func(*startExecutionOptions)
@@ -556,6 +564,62 @@ type asyncStartTracker struct {
 	wg               sync.WaitGroup
 	stopping         bool
 	drainAckStopKeys sync.Map
+	// starts holds the newest start of each session that runs in this process or
+	// ended a short while ago. See startActiveSince.
+	starts map[string]*heldStart
+}
+
+// heldStart is one start of a session; ended is zero while it runs.
+type heldStart struct {
+	ended time.Time
+}
+
+// holdStart marks sessionID as being started until the returned func first runs.
+func (t *asyncStartTracker) holdStart(sessionID string) func() {
+	if t == nil {
+		return func() {}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.starts == nil {
+		t.starts = make(map[string]*heldStart)
+	}
+	start := &heldStart{}
+	t.starts[sessionID] = start
+	return sync.OnceFunc(func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		start.ended = time.Now()
+	})
+}
+
+// startActiveSince reports whether a start of sessionID runs in this process, or
+// ran and ended at or after readAt. A pass can look at a row minutes after it
+// read it, so the row's own lease then says nothing: the start has written since.
+// A zero readAt asks for running starts only.
+func (t *asyncStartTracker) startActiveSince(sessionID string, readAt time.Time) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	start, ok := t.starts[sessionID]
+	return ok && (start.ended.IsZero() || (!readAt.IsZero() && !start.ended.Before(readAt)))
+}
+
+// forgetStartsBefore drops the starts that ended before readAt; every pass over
+// newer rows sees what they wrote.
+func (t *asyncStartTracker) forgetStartsBefore(readAt time.Time) {
+	if t == nil || readAt.IsZero() {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for id, start := range t.starts {
+		if !start.ended.IsZero() && start.ended.Before(readAt) {
+			delete(t.starts, id)
+		}
+	}
 }
 
 func (t *asyncStartTracker) start() (func(), bool) {
@@ -663,9 +727,10 @@ func (t *asyncStartTracker) waitUntil(timeout time.Duration, shouldStop func() b
 }
 
 type asyncPreparedStart struct {
-	item    preparedStart
-	release func()
-	done    func()
+	item preparedStart
+	slot *asyncStartSlot
+	hold func() (ended func()) // asyncStartTracker.holdStart for this session
+	done func()
 }
 
 type stopTarget struct {
@@ -2032,7 +2097,7 @@ func enqueuePreparedStartWaveForCity(
 	results := make([]startResult, len(prepared))
 	for i, reserved := range prepared {
 		item := clonePreparedStartForAsync(reserved.item)
-		release := reserved.release
+		slot, ended := reserved.slot, reserved.hold()
 		now := time.Now()
 		results[i] = startResult{
 			prepared: item,
@@ -2041,19 +2106,26 @@ func enqueuePreparedStartWaveForCity(
 			finished: now,
 		}
 		done := reserved.done
-		go func(item preparedStart, release func(), done func()) {
+		go func(item preparedStart, slot *asyncStartSlot, ended, done func()) {
 			if done != nil {
 				defer done()
 			}
-			if release != nil {
-				defer release()
+			defer slot.free()
+			defer ended()
+			run := func(item preparedStart) startResult {
+				return runPreparedStartCandidate(ctx, item, cityPath, sp, store, cfg, startupTimeout, stabilityWaiter, sessionStaleKeyDetectionWaiter, warmClaim)
 			}
-			result := runPreparedStartCandidate(ctx, item, cityPath, sp, store, cfg, startupTimeout, stabilityWaiter, sessionStaleKeyDetectionWaiter, warmClaim)
+			var sessFront *sessionpkg.Store
+			if store != nil {
+				sessFront = sessionFrontDoor(store)
+			}
+			result := retryYieldedStart(ctx, run(item), slot, sessFront, clk, stderr, run)
 			commitAsyncStartResultWithContext(ctx, result, sp, store, clk, rec, wave, stdout, stderr, trace)
+			ended() // before the pass this asks for
 			if asyncFollowUp != nil {
 				asyncFollowUp()
 			}
-		}(item, release, done)
+		}(item, slot, ended, done)
 	}
 	return results
 }
@@ -2728,6 +2800,12 @@ func commitStartResultTraced(
 	// recording failure. The reconciler will retry on the next patrol tick.
 	if startOutcomeDefersCommit(result.outcome) {
 		clearPendingStartInFlightLease(info.ID, sessFront, stderr)
+		if result.outcome == TraceOutcomeDeferred && info.PendingCreateClaim {
+			// The runtime could not be read, or a waiting start handed the
+			// session back. Neither is a verdict on the create: it keeps its
+			// place in the queue.
+			setMeta(sessFront, info.ID, sessionpkg.StartQueuedAtKey, pendingCreateStartedAtNow(clk.Now()), stderr) //nolint:errcheck // logged by setMeta
+		}
 		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, nil, result.phases)
 		return startCommitFailed
 	}
@@ -3661,12 +3739,21 @@ func executePlannedStartsTraced(
 	if !ok {
 		fmt.Fprintln(stderr, "session reconciler: dependency graph fallback to serial start order") //nolint:errcheck
 	}
+	startOpts.turns.passOverBlocked(candidates, cfg, clk, func(template string) bool {
+		return dependencyTemplateAlive(template, cfg, desiredState, sp, cityName, store, clk)
+	}, func(sessionName string) bool {
+		running, err := workerSessionTargetAliveWithConfig(store, sp, cfg, sessionName, desiredState[sessionName].Hints.ProcessNames)
+		return err == nil && running
+	}, func(agent *config.Agent) bool {
+		return isAgentEffectivelySuspendedWith(cfg, cityPath, agent, loadSuspensionStateBestEffort(cityPath))
+	})
 	maxWave := -1
 	for _, wave := range waveByCandidate {
 		if wave > maxWave {
 			maxWave = wave
 		}
 	}
+	seatDependencies := seatDependencyTemplates(candidates, cfg)
 	wakeCount := 0
 	for wave := 0; wave <= maxWave; wave++ {
 		if ctx != nil && ctx.Err() != nil {
@@ -3700,12 +3787,14 @@ func executePlannedStartsTraced(
 			}
 			ready = append(ready, candidate)
 		}
-		// Fairness: spend a budget-limited tick on the least-recently-woken
-		// candidates first. The wave order is a stable dependency topo-sort, so
-		// without this the same back-of-order sessions are deferred_by_wake_budget
-		// every tick. Sorting within the dependency wave is safe: every
-		// candidate here already has its dependencies satisfied.
-		sortCandidatesByWakeFairness(ready)
+		// Configured named sessions first: a city's own seats must not wait
+		// behind its pool workers. Then fairness: spend a budget-limited tick on
+		// the least-recently-woken candidates. The wave order is a stable
+		// dependency topo-sort, so without this the same back-of-order sessions
+		// are deferred_by_wake_budget every tick. Sorting within the dependency
+		// wave is safe: every candidate here already has its dependencies
+		// satisfied.
+		sortCandidatesForStart(ready, seatDependencies, cfg)
 		for offset := 0; offset < len(ready); {
 			if wakeCount >= maxWakes {
 				for _, candidate := range ready[offset:] {
@@ -3747,6 +3836,7 @@ func executePlannedStartsTraced(
 				if cbEnabled {
 					identity := namedSessionIdentityInfo(candidate.info)
 					if identity != "" {
+						startOpts.turns.record(candidate.info.ID, startTurnPassedOver) // unless the breaker lets it through
 						cbNow := clk.Now().UTC()
 						if cb.IsOpen(identity, cbNow) {
 							if release != nil {
@@ -3798,6 +3888,7 @@ func executePlannedStartsTraced(
 				item, err := prepareStartCandidateForCity(candidate, cityPath, cityName, cfg, sp, store, clk, stderr, startOpts.workDirResolver)
 				item.attachWorkStartPolicy(startOpts.workStartFailures)
 				if err != nil {
+					startOpts.turns.record(candidate.info.ID, startTurnPassedOver)
 					clearPendingStartInFlightLease(candidate.info.ID, sessFront, stderr)
 					if release != nil {
 						release()
@@ -3809,8 +3900,14 @@ func executePlannedStartsTraced(
 					logLifecycleOutcome(stderr, "start", wave, candidate.name(), candidate.logicalTemplate(cfg), "failed", time.Time{}, time.Time{}, err)
 					continue
 				}
+				startOpts.turns.record(candidate.info.ID, startTurnTaken)
 				if startOpts.async {
-					asyncPrepared = append(asyncPrepared, asyncPreparedStart{item: *item, release: release, done: done})
+					asyncPrepared = append(asyncPrepared, asyncPreparedStart{
+						item: *item,
+						slot: &asyncStartSlot{limiter: asyncLimiter, release: release},
+						hold: func() func() { return startOpts.asyncTracker.holdStart(candidate.info.ID) },
+						done: done,
+					})
 				} else {
 					prepared = append(prepared, *item)
 				}

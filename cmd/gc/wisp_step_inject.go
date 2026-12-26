@@ -6,6 +6,8 @@ import (
 	"io"
 	"log"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -53,7 +55,7 @@ func lookupWispStepForInjection(cityPath string) (step *beads.Bead, known bool) 
 func lookupActiveWispStep(workStore, graphStore beads.Store, assignees []string) (step *beads.Bead, known bool) {
 	work := &watchedReadStore{Store: workStore}
 	graph := work
-	if graphStore != nil {
+	if graphStore != nil && !oneStore(workStore, graphStore) {
 		graph = &watchedReadStore{Store: graphStore}
 	}
 	step, err := resolveActiveWispStep(work, graph, assignees)
@@ -141,7 +143,7 @@ func wispStepAssignees() []string {
 //     tried, claimed state first: (a) the source bead is already
 //     in_progress+assigned — the state that exists once the agent has claimed
 //     it; (b) the source bead is still open+unassigned but carries
-//     gc.routed_to for one of the agent's identities — the state that exists
+//     gc.routed_to for the agent (routeCandidates) — the state that exists
 //     at the exact wake (gc prime / nudge) the bridge is meant to serve,
 //     before any claim has happened. Trying (a) first prefers an
 //     already-claimed molecule over a merely-routed one when both exist.
@@ -162,17 +164,25 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 		graphStore = workStore
 	}
 
-	molecule, err := resolveActiveMolecule(graphStore, assignees)
+	roots, err := listClaimedWork(graphStore, assignees)
 	if err != nil {
 		return nil, err
 	}
+	molecule := newestMolecule(roots)
 	if molecule == nil {
+		// Where one store holds both classes, the listing above has the agent's work
+		// beads too. Every prompt waits for this, and each listing is a bd process.
+		claimed, claimedErr := roots, error(nil)
+		if !oneStore(workStore, graphStore) {
+			claimed, claimedErr = listClaimedWork(workStore, assignees)
+		}
+		claimed = claimed[:min(len(claimed), claimedWorkSample)]
 		// No molecule root is assigned to the agent. Attached (v1) formulas
 		// leave the root unrouted and stamp molecule_id on the routed source
 		// bead, so follow that bridge to the root's active step before the
 		// legacy description fallback. Best-effort: a resolution error or no
 		// bridge drops to legacy.
-		if root := resolveMoleculeRootViaBridge(workStore, graphStore, assignees); root != nil {
+		if root := resolveMoleculeRootViaBridge(claimed, workStore, graphStore, assignees); root != nil {
 			step, stepErr := resolveInProgressStepChild(graphStore, root.ID)
 			if stepErr != nil {
 				log.Printf("wisp step inject: error resolving in-progress step for bridged molecule %s: %v", root.ID, stepErr)
@@ -184,7 +194,7 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 			return resolveEntryStepChild(graphStore, root.ID)
 		}
 		// No molecule bridge; fall back to legacy: any in-progress bead with a description.
-		return resolveBeadWithDescription(workStore, assignees)
+		return firstDescribedBead(claimed), claimedErr
 	}
 
 	// Prefer the in-progress step child (the agent is mid-step).
@@ -202,93 +212,104 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 	return resolveEntryStepChild(graphStore, molecule.ID)
 }
 
-// resolveActiveMolecule returns the agent's in-progress molecule bead.
-// When multiple molecules are found, the most recently updated one is returned
-// and the ambiguity is logged. Returns nil, nil when none is found.
-func resolveActiveMolecule(store beads.Store, assignees []string) (*beads.Bead, error) {
-	for _, molType := range []string{"molecule", "wisp"} {
-		// Do not apply a small Limit here: store default ordering is
-		// (priority ASC, created_at DESC, id ASC), not updated_at DESC, so
-		// truncating before inspecting UpdatedAt can drop the most recently
-		// updated root when a session has more than five in-progress roots.
-		results, err := store.List(beads.ListQuery{
-			Status:     "in_progress",
-			Type:       molType,
-			Assignees:  assignees,
-			TierMode:   beads.TierBoth,
-			BDListOnly: true,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("listing in-progress %s beads: %w", molType, err)
-		}
-		if len(results) == 0 {
-			continue
-		}
-		if len(results) > 1 {
-			ids := make([]string, len(results))
-			for i, r := range results {
-				ids[i] = r.ID
-			}
-			log.Printf("wisp step inject: %d in-progress %s beads found (%s); using most recent", len(results), molType, strings.Join(ids, ", "))
-		}
-		best := results[0]
-		for _, r := range results[1:] {
-			if r.UpdatedAt.After(best.UpdatedAt) {
-				best = r
-			}
-		}
-		return &best, nil
+// claimedWorkSample is how many of the agent's in-progress beads the bridge and
+// the description fallback look at.
+const claimedWorkSample = 10
+
+// oneStore reports whether both names stand for the same open store.
+func oneStore(a, b beads.Store) bool {
+	return reflect.TypeOf(a) == reflect.TypeOf(b) && reflect.TypeOf(a).Comparable() && a == b
+}
+
+// listReadable is List for a lookup that can use what was read: a row the store
+// could not decode hides neither the others nor the beads found by a later
+// listing. watchedReadStore still notes that the read was not whole.
+func listReadable(store beads.Store, query beads.ListQuery) ([]beads.Bead, error) {
+	found, err := store.List(query)
+	if beads.IsPartialResult(err) {
+		return found, nil
 	}
-	return nil, nil
+	return found, err
+}
+
+// listClaimedWork lists the agent's in-progress beads of every type, in the
+// store's default order. It names no type, although the caller may look for one:
+// bd refuses a listing of a type that is not registered with it, as wisp is not,
+// and that refusal is not "none found". Nor does it name a limit: the default
+// order is (priority ASC, created_at DESC, id ASC), not updated_at DESC, so a cut
+// could drop the most recently updated root.
+func listClaimedWork(store beads.Store, assignees []string) ([]beads.Bead, error) {
+	return listReadable(store, beads.ListQuery{
+		Status:     "in_progress",
+		Assignees:  assignees,
+		TierMode:   beads.TierBoth,
+		BDListOnly: true,
+	})
+}
+
+// newestMolecule returns the agent's molecule root among found: the most recently
+// updated one of type molecule, or else of type wisp. It logs that there were
+// several. Returns nil when there is none.
+func newestMolecule(found []beads.Bead) *beads.Bead {
+	for _, molType := range []string{"molecule", "wisp"} {
+		var best *beads.Bead
+		var ids []string
+		for i := range found {
+			if found[i].Type != molType {
+				continue
+			}
+			ids = append(ids, found[i].ID)
+			if best == nil || found[i].UpdatedAt.After(best.UpdatedAt) {
+				best = &found[i]
+			}
+		}
+		if len(ids) > 1 {
+			log.Printf("wisp step inject: %d in-progress %s beads found (%s); using most recent", len(ids), molType, strings.Join(ids, ", "))
+		}
+		if best != nil {
+			return best
+		}
+	}
+	return nil
 }
 
 // resolveMoleculeRootViaBridge finds the molecule root reachable from an
 // attached (v1) source work bead. Attached formulas route only the source bead
 // and stamp its molecule_id metadata with the (unrouted, unassigned) molecule
-// root, so resolveActiveMolecule — which filters molecule roots by assignee —
-// never matches. This bridges from the source bead to its root via the
-// molecule_id metadata key, trying the claimed (in_progress+assigned) source
-// state first and falling back to the pre-claim (open, gc.routed_to) state —
-// see resolveActiveWispStep's doc comment, step 4.
+// root, so a listing by assignee never has the root. This bridges from the
+// source bead to its root via the molecule_id metadata key, trying the claimed
+// (in_progress+assigned) source state first and falling back to the pre-claim
+// (open, gc.routed_to) state — see resolveActiveWispStep's doc comment, step 4.
 //
 // Returns nil on any error or when no bridge bead is found — callers treat nil
 // as "no bridge available" and fall through to the legacy path.
 //
 // The bridge crosses a class boundary: the bead carrying the stamp is work
 // class, the root it names is ClassGraph.
-func resolveMoleculeRootViaBridge(workStore, graphStore beads.Store, assignees []string) *beads.Bead {
-	results, err := workStore.List(beads.ListQuery{
-		Status:     "in_progress",
-		Assignees:  assignees,
-		TierMode:   beads.TierBoth,
-		BDListOnly: true,
-		Limit:      10,
-	})
-	if err == nil {
-		if root := firstMoleculeRootFrom(graphStore, results); root != nil {
-			return root
-		}
+func resolveMoleculeRootViaBridge(claimed []beads.Bead, workStore, graphStore beads.Store, assignees []string) *beads.Bead {
+	if root := firstMoleculeRootFrom(graphStore, claimed); root != nil {
+		return root
 	}
 	return resolveMoleculeRootViaRoutedBridge(workStore, graphStore, assignees)
 }
 
 // resolveMoleculeRootViaRoutedBridge finds the molecule root reachable from a
 // source work bead that has been routed but not yet claimed: still
-// status=open and unassigned, carrying gc.routed_to for one of the agent's
-// identities. cliBeadRouter.Route (cmd/gc/cmd_sling.go) stamps gc.routed_to
+// status=open and unassigned, carrying gc.routed_to for the agent
+// (routeCandidates). cliBeadRouter.Route (cmd/gc/cmd_sling.go) stamps gc.routed_to
 // alone at sling time, deliberately leaving status and assignee untouched so
 // the tier-3 pool query can select on --unassigned — this is the bridge
 // source's state at the exact wake (gc prime / nudge) that is supposed to
 // carry the agent into the molecule, before any claim has happened.
 //
-// ListQuery.Metadata is single-valued, so identities are tried one at a time.
-// Best-effort: a list error for one identity is skipped, not fatal, so a
-// later identity still gets a chance.
+// ListQuery.Metadata is single-valued, so the candidates are tried one at a time.
+// Best-effort: a list error for one is skipped, not fatal, so a later one still
+// gets a chance.
 //
-// Returns nil when no routed bridge bead is found for any identity.
+// Returns nil when no routed bridge bead is found for any of them.
 func resolveMoleculeRootViaRoutedBridge(workStore, graphStore beads.Store, assignees []string) *beads.Bead {
-	for _, identity := range assignees {
-		results, err := workStore.List(beads.ListQuery{
+	for _, identity := range routeCandidates(assignees) {
+		results, err := listReadable(workStore, beads.ListQuery{
 			Status:     "open",
 			Metadata:   map[string]string{beadmeta.RoutedToMetadataKey: identity},
 			TierMode:   beads.TierBoth,
@@ -303,6 +324,30 @@ func resolveMoleculeRootViaRoutedBridge(workStore, graphStore beads.Store, assig
 		}
 	}
 	return nil
+}
+
+// routeCandidates leaves out those of the agent's identities that no route can
+// name, for each costs a listing. A route is the configured name of an agent
+// (agentutil.RoutedToIdentity). The alias can be that name. The name of the
+// session can be (tmux_alias), and then it is the template's name as well. The id
+// of the session cannot.
+func routeCandidates(assignees []string) []string {
+	alias := strings.TrimSpace(os.Getenv("GC_ALIAS"))
+	name := strings.TrimSpace(os.Getenv("GC_SESSION_NAME"))
+	id := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	template := strings.TrimSpace(os.Getenv("GC_TEMPLATE"))
+	return slices.DeleteFunc(slices.Clone(assignees), func(identity string) bool {
+		switch identity {
+		case alias:
+			return false
+		case name:
+			return template != "" && template != name
+		case id:
+			return true
+		default:
+			return false
+		}
+	})
 }
 
 // firstMoleculeRootFrom returns the molecule root reachable via molecule_id
@@ -380,27 +425,16 @@ func resolveEntryStepChild(store beads.Store, moleculeID string) (*beads.Bead, e
 	return &b, nil
 }
 
-// resolveBeadWithDescription returns the first in-progress bead assigned to any
-// of the given identities that has a non-empty Description. This is the legacy
-// resolution path used when no molecule bead is assigned to the agent.
-func resolveBeadWithDescription(store beads.Store, assignees []string) (*beads.Bead, error) {
-	results, err := store.List(beads.ListQuery{
-		Status:     "in_progress",
-		Assignees:  assignees,
-		TierMode:   beads.TierBoth,
-		BDListOnly: true,
-		Limit:      10,
-	})
-	if err != nil {
-		return nil, err
-	}
-	for i := range results {
-		if strings.TrimSpace(results[i].Description) != "" {
-			b := results[i]
-			return &b, nil
+// firstDescribedBead returns the first of the agent's in-progress beads that has
+// a non-empty Description. This is the legacy resolution path used when no
+// molecule bead is assigned to the agent.
+func firstDescribedBead(claimed []beads.Bead) *beads.Bead {
+	for i := range claimed {
+		if strings.TrimSpace(claimed[i].Description) != "" {
+			return &claimed[i]
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 // formatWispStepReminder formats a formula step bead as a <system-reminder>
