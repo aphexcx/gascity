@@ -805,16 +805,18 @@ func (r *receiver) unpack(dl relay.Delivery, label envelope.Label, m envelope.Ma
 	if err != nil {
 		return unpacked{}, err
 	}
-	delivered := mailForm{body: deliveredBody(text, paths, files), names: true}
 	if refusal != nil {
 		if late && r.folders.ofAnother(key, digest) {
 			return unpacked{}, errFolderTaken
 		}
-		// A folder this mail wrote holds something else now: it is no longer
-		// the agent's to remove.
-		r.folders.end(key, digest)
-		return refusedMail(m, text, refusal, asSent, delivered), nil
+		// If this mail wrote the folder, which holds something else now, an
+		// earlier try may have filed the mail with the names it saved.
+		if own, ok := r.folders.of(key, digest); ok {
+			paths = own.paths()
+		}
+		return refusedMail(m, text, refusal, asSent, mailForm{body: deliveredBody(text, paths, files), names: true}), nil
 	}
+	delivered := mailForm{body: deliveredBody(text, paths, files), names: true}
 	return unpacked{mail: m, form: delivered, earlier: []mailForm{asSent}}, nil
 }
 

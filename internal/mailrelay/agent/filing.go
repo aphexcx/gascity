@@ -52,6 +52,9 @@ type filingResult struct {
 	id     string // the city's message id, when filed
 	to     string // the recipient as the city resolved it, when filed
 	detail string // why it was not filed, for the log
+	// unfiled is set on filingRetry when the city holds nothing of this
+	// filing: the request reached no city.
+	unfiled bool
 }
 
 // cityMail files mail through the city's own mail API.
@@ -71,13 +74,16 @@ func newCityMail(s Settings, transport http.RoundTripper) (*cityMail, error) {
 }
 
 // file stores one mail under its filing key. The sender is the sender city,
-// a slash and the mail's own sender. There is no filing without the key.
+// a slash and the mail's own sender. There is no filing without the key. The
+// request is sent once: what a broken connection leaves open is for the
+// caller to know, and its next try settles it.
 func (c *cityMail) file(ctx context.Context, key, senderCity string, m envelope.Mail) filingResult {
 	from := senderCity + "/" + m.From
 	body := genclient.SendMailJSONRequestBody{From: &from, To: m.To, Subject: m.Subject, Body: &m.Body}
-	raw, err := c.client.SendMail(ctx, c.city, &genclient.SendMailParams{XGCRequest: "true", IdempotencyKey: &key}, body)
+	raw, err := c.client.SendMail(ctx, c.city, &genclient.SendMailParams{XGCRequest: "true", IdempotencyKey: &key}, body, sendOnce)
 	if err != nil {
-		return filingResult{kind: filingRetry, detail: "reason=" + transportReason(ctx, err)}
+		reason := transportReason(ctx, err)
+		return filingResult{kind: filingRetry, detail: "reason=" + reason, unfiled: reason == reasonUnreachable}
 	}
 	code := raw.StatusCode
 	// The status decides; an answer body that does not parse only loses the
@@ -108,7 +114,16 @@ func (c *cityMail) file(ctx context.Context, key, senderCity string, m envelope.
 			return filingResult{kind: filingAmbiguous, detail: status + problemSuffix(resp)}
 		}
 	}
-	return filingResult{kind: filingRetry, detail: status + problemSuffix(resp)}
+	// The mail route itself never answers 404: no such city runs there.
+	return filingResult{kind: filingRetry, detail: status + problemSuffix(resp), unfiled: code == http.StatusNotFound}
+}
+
+// sendOnce keeps the HTTP transport from sending a request again by itself,
+// as it does for one with an Idempotency-Key when a connection it used before
+// breaks. Without GetBody it has no second body to send.
+func sendOnce(_ context.Context, req *http.Request) error {
+	req.GetBody = nil
+	return nil
 }
 
 // lookUp asks the city what became of a filed mail: read, or not to be found.

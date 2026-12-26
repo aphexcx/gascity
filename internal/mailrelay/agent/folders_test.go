@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -223,13 +224,15 @@ func TestALateFilingWaitsForAnUnsettledMailUnderItsID(t *testing.T) {
 }
 
 // A mail with files that ends without being filed leaves none of them on
-// disk, also when an earlier try saved them. After a filing that failed in
-// passing they stay, and the log says so: the city may hold the mail and name
+// disk, also when an earlier try saved them. After a filing that may have gone
+// through they stay, and the log says so: the city may hold the mail and name
 // them, as it does here after a lost answer.
 func TestAMailThatEndsUnfiledLeavesNoFiles(t *testing.T) {
 	ambiguous := problemWith(http.StatusBadRequest, "invalid-request", "ambiguous session identifier")
 	unknown := problemWith(http.StatusBadRequest, "invalid-request", detailRecipientNotFound)
 	mismatch := problemWith(http.StatusUnprocessableEntity, problemIdempotencyMismatch, "")
+	notRunning := problemWith(http.StatusNotFound, "not-found", "")
+	unreachable := func(*http.Request) (*http.Response, error) { return nil, refused() }
 	storeDown := problemWith(http.StatusServiceUnavailable, "store-unavailable", "")
 	for _, tc := range []struct {
 		name string
@@ -242,6 +245,8 @@ func TestAMailThatEndsUnfiledLeavesNoFiles(t *testing.T) {
 		{name: "refused at a later try", first: ambiguous, then: unknown},
 		{name: "another mail filed under the id", first: ambiguous, then: mismatch},
 		{name: "the sender no longer pinned", first: ambiguous, then: ambiguous, unpin: true},
+		{name: "refused once the city runs again", first: notRunning, then: unknown},
+		{name: "refused once the city's API is up again", first: unreachable, then: unknown},
 		{name: "refused after a store failure", first: storeDown, then: unknown, kept: true},
 		{name: "refused after a lost answer", then: unknown, kept: true},
 	} {
@@ -375,6 +380,13 @@ func TestAMailAnOlderAgentFiledAsTextIsFound(t *testing.T) {
 // were not refused, its turn is asked for, and what the reader left in the
 // folder stays.
 func TestAFiledMailWhoseSavedFileMovedIsFound(t *testing.T) {
+	t.Run("the file beside it", func(t *testing.T) { testMovedFile(t, "1/a.txt", "2/file") })
+	t.Run("the plain-named file", func(t *testing.T) { testMovedFile(t, "2/file", "1/a.txt") })
+}
+
+// testMovedFile has the reader take away the saved file moved, and leave left.
+func testMovedFile(t *testing.T, moved, left string) {
+	t.Helper()
 	refuseCreates(t, syscall.EILSEQ, func(name string) bool { return slices.Contains(refusedNames, name) })
 	hub, alpha := pair(t)
 	city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
@@ -391,7 +403,7 @@ func TestAFiledMailWhoseSavedFileMovedIsFound(t *testing.T) {
 			if _, err := city.transport().RoundTrip(r); err != nil {
 				t.Error(err)
 			}
-			if err := os.Rename(filepath.Join(folder, "1", "a.txt"), filepath.Join(alpha.dir, "taken.txt")); err != nil {
+			if err := os.Rename(filepath.Join(folder, moved), filepath.Join(alpha.dir, "taken.txt")); err != nil {
 				t.Error(err)
 			}
 		}
@@ -404,8 +416,8 @@ func TestAFiledMailWhoseSavedFileMovedIsFound(t *testing.T) {
 	if refused := alpha.log.lines("files-refused "); len(refused) != 0 {
 		t.Errorf("the files of a filed mail were called refused: %q", refused)
 	}
-	if left := filesUnder(t, folder); !slices.Equal(left, []string{"2/file"}) {
-		t.Errorf("the mail's folder holds %q, want what the reader left", left)
+	if now := filesUnder(t, folder); !slices.Equal(now, []string{left}) {
+		t.Errorf("the mail's folder holds %q, want what the reader left, %s", now, left)
 	}
 }
 
@@ -457,19 +469,23 @@ func TestAChangedFolderIsNeverRemoved(t *testing.T) {
 			}
 		}, []string{"hub"}},
 	} {
-		for _, unpin := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, sender unpinned %v", change.name, unpin), func(t *testing.T) {
+		for _, end := range []string{"refused", "sender unpinned", "filed without its files"} {
+			t.Run(change.name+", "+end, func(t *testing.T) {
 				hub, alpha := pair(t)
+				city := newCityAPI(t, "alpha", "reader")
 				rel, clock := newScriptedRelay(), newTestClock()
 				rel.add(1, seal(t, hub, alpha, "M1", clock.Now(), filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{carried}))))
 				files := filepath.Join(alpha.settings.StateDir, filesDir)
 				var tries atomic.Int32
 				api := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 					if tries.Add(1) > 1 {
-						return problemWith(http.StatusBadRequest, "invalid-request", detailRecipientNotFound)(r)
+						if end == "refused" {
+							return problemWith(http.StatusBadRequest, "invalid-request", detailRecipientNotFound)(r)
+						}
+						return city.transport().RoundTrip(r)
 					}
 					change.make(t, files)
-					if unpin {
+					if end == "sender unpinned" {
 						if err := os.Remove(filepath.Join(alpha.settings.PeersDir, "hub.pub")); err != nil {
 							t.Error(err)
 						}
@@ -487,8 +503,11 @@ func TestAChangedFolderIsNeverRemoved(t *testing.T) {
 				if behind := filesUnder(t, filepath.Join(filepath.Dir(files), "elsewhere")); change.left[0] == "hub" && !slices.Equal(behind, []string{"M1/1/a.txt"}) {
 					t.Errorf("behind the link: %q, want it as it was", behind)
 				}
-				if removed := alpha.log.lines("files-removed "); len(removed) != 0 {
-					t.Errorf("logged %q", removed)
+				// The agent is done with the folder, and says so, once the mail has
+				// ended. Behind the link the save fails, and the mail is set aside.
+				kept, aside := len(alpha.log.lines("files-kept ")), len(alpha.log.lines("set-aside "))
+				if removed := alpha.log.lines("files-removed "); len(removed) != 0 || kept+aside != 1 {
+					t.Errorf("logged %q, %d files-kept and %d set-aside lines, want one of the last two", removed, kept, aside)
 				}
 			})
 		}
@@ -739,4 +758,99 @@ func TestAForgedMailWaitsForNoTurn(t *testing.T) {
 			t.Errorf("the city holds %d mails, want the late one too", n)
 		}
 	})
+}
+
+// A mail that is refused without its turn removes nothing: one envelope, both
+// set aside and still at the relay, loses its sender's pin while the late try
+// saves its files. The late filing keeps them.
+func TestAMailRefusedWithoutItsTurnRemovesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub, alpha := pair(t)
+		alpha.settings.Wait, alpha.settings.RequestLimit = 2*time.Hour, 3*time.Hour
+		city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
+		setAsideUnsaved(t, hub, alpha, 1, filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{attach("a.txt", []byte("file A"))})))
+		var held heldMail
+		if _, err := readJSON(filepath.Join(alpha.settings.StateDir, "set-aside", "M1.json"), &held); err != nil {
+			t.Fatal(err)
+		}
+		dropping, posted := make(chan struct{}), make(chan struct{})
+		var saves atomic.Int32
+		create := openFile
+		t.Cleanup(func() { openFile = create })
+		// The late try waits in its save until the loop is dropping the mail.
+		openFile = func(path string, flag int, perm fs.FileMode) (*os.File, error) {
+			if saves.Add(1) == 1 {
+				if err := os.Remove(filepath.Join(alpha.settings.PeersDir, "hub.pub")); err != nil {
+					t.Error(err)
+				}
+				rel.add(1, held.Delivery.Envelope)
+				<-dropping
+			}
+			return create(path, flag, perm)
+		}
+		deps := alpha.deps(rel.transport(), roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				close(posted)
+				time.Sleep(time.Second) // the loop ends its drop
+			}
+			return city.transport().RoundTrip(r)
+		}))
+		deps.Sleep = nil
+		// The drop looks at the clock once after its log line, before it is
+		// done, and waits there until the late filing is open.
+		var waited atomic.Bool
+		deps.Now = func() time.Time {
+			if len(alpha.log.lines("drop number=1 ")) == 1 && waited.CompareAndSwap(false, true) {
+				close(dropping)
+				<-posted
+			}
+			return time.Now()
+		}
+		run := start(t, alpha.settings, deps)
+		<-time.After(time.Minute)
+		synctest.Wait()
+		run.stop(t)
+		if late := len(alpha.log.lines("filed-late ")); late != 1 || !waited.Load() || len(city.inbox("reader")) != 1 {
+			t.Fatalf("%d mails filed late, want the set-aside one:\n%s", late, alpha.log.String())
+		}
+		wantFiledFilesWhole(t, alpha, city)
+	})
+}
+
+// A filing whose connection breaks is not sent again behind the agent's back:
+// the city may have filed the mail, and only the agent knows that it then must
+// not take a refusal of the second request for the mail's end. The mail stays
+// whole although its recipient is gone by then.
+func TestAFilingIsSentOncePerTry(t *testing.T) {
+	hub, alpha := pair(t)
+	city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
+	var filings atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			city.handler.ServeHTTP(w, r)
+			return
+		}
+		switch filings.Add(1) {
+		case 1: // M0, which leaves a connection to use again
+			city.handler.ServeHTTP(w, r)
+		case 2: // M1 is filed, and the connection breaks before the answer
+			city.handler.ServeHTTP(httptest.NewRecorder(), r)
+			panic(http.ErrAbortHandler)
+		default:
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"code":"invalid-request","status":400,"title":"problem","detail":%q}`, detailRecipientNotFound)
+		}
+	}))
+	defer server.Close()
+	alpha.settings.APIURL = server.URL
+	rel.add(1, seal(t, hub, alpha, "M0", time.Now(), letter("reader")))
+	rel.add(2, seal(t, hub, alpha, "M1", time.Now(), filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{attach("a.txt", []byte("file A"))}))))
+	run := start(t, alpha.settings, alpha.deps(rel.transport(), server.Client().Transport))
+	rel.recorder.await(t, "the place to pass both mails", func() bool { return slices.Contains(rel.recorder.reads(), 2) })
+	run.stop(t)
+	if failed := alpha.log.lines("file-failed number=2 "); len(failed) != 1 || len(city.messages()) != 2 {
+		t.Errorf("the broken filing was logged as %q, and the city holds %d mails, want one failure and both mails", failed, len(city.messages()))
+	}
+	wantFiledFilesWhole(t, alpha, city)
 }

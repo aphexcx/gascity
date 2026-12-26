@@ -19,10 +19,8 @@ type savedFolder struct {
 	mail  [sha256.Size]byte // digest of the envelope it was written for
 	names []string          // of the files, as saved
 	files []attachment      // without their bytes
-	// mayBeNamed is set once a filing that names the folder failed in a way
-	// that can be tried again: the city may hold a mail that names it. Not even
-	// a refused connection rules that out, since the HTTP client sends a request
-	// with a filing key once more by itself when its first connection breaks.
+	// mayBeNamed is set once a filing that names the folder ended without
+	// saying whether the mail was filed: the city may hold a mail that names it.
 	mayBeNamed bool
 }
 
@@ -31,7 +29,7 @@ type savedFolder struct {
 // can hold two different mails of one sender under one id, so a try of a mail
 // holds that pair's turn from before it saves the files until the mail is
 // filed, passed over or left for a later try. All methods take a mail's filing
-// key, and all but take and wroteFor need its turn.
+// key, and all but take and of need its turn.
 type mailFolders struct {
 	mu    sync.Mutex
 	turns map[string]chan struct{} // by filing key: closed when the try ends
@@ -75,12 +73,13 @@ func (f *mailFolders) wrote(key string, folder savedFolder) {
 	f.saved[key] = folder
 }
 
-// wroteFor reports whether the key's folder was written for the given mail.
-func (f *mailFolders) wroteFor(key string, mail [sha256.Size]byte) bool {
+// of returns the key's folder if it was written for the given mail, which has
+// not ended.
+func (f *mailFolders) of(key string, mail [sha256.Size]byte) (savedFolder, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	folder, ok := f.saved[key]
-	return ok && folder.mail == mail
+	return folder, ok && folder.mail == mail
 }
 
 // ofAnother reports whether the key's folder was written for a mail other
@@ -95,43 +94,40 @@ func (f *mailFolders) ofAnother(key string, mail [sha256.Size]byte) bool {
 // named records what came of a filing whose body names the key's folder. Once
 // filed, the folder belongs to the mail the city holds, whichever mail wrote
 // it, and no try removes it.
-func (f *mailFolders) named(key string, kind filingKind) {
+func (f *mailFolders) named(key string, res filingResult) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	folder, ok := f.saved[key]
 	switch {
 	case !ok:
-	case kind == filingFiled:
+	case res.kind == filingFiled:
 		delete(f.saved, key)
-	case kind == filingRetry:
+	case res.kind == filingRetry && !res.unfiled:
 		folder.mayBeNamed = true
 		f.saved[key] = folder
 	}
 }
 
-// end forgets the folder written for a mail that has ended and returns it. It
-// finds none when the folder is another mail's or an earlier run's.
-func (f *mailFolders) end(key string, mail [sha256.Size]byte) (savedFolder, bool) {
+// forget drops the record of the key's folder.
+func (f *mailFolders) forget(key string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	folder, ok := f.saved[key]
-	if !ok || folder.mail != mail {
-		return savedFolder{}, false
-	}
 	delete(f.saved, key)
-	return folder, true
 }
 
 // discardFiles removes the files folder of a mail that ended without a filed
 // mail that names it, so no saved file is left that no mail names. It removes
 // only a folder this run wrote for this very mail, and nothing of one that
-// somebody has changed since. After a filing that failed in passing the city
-// may hold the mail, and its files stay.
+// somebody has changed since. After a filing that may have gone through, as one
+// whose answer was lost, the city may hold the mail, and its files stay. The
+// caller holds the folder's turn: another try may be filing the same files.
 func (r *receiver) discardFiles(dl relay.Delivery, label envelope.Label) {
-	folder, ok := r.folders.end(filingKey(label.From, label.ID), sha256.Sum256(dl.Envelope))
+	key := filingKey(label.From, label.ID)
+	folder, ok := r.folders.of(key, sha256.Sum256(dl.Envelope))
 	if !ok {
 		return
 	}
+	r.folders.forget(key)
 	if folder.mayBeNamed {
 		r.log.printf("files-kept number=%d id=%q from=%s reason=may-be-filed", dl.Number, label.ID, label.From)
 		return
@@ -160,15 +156,23 @@ func (f savedFolder) unchanged() bool {
 	return err == nil && same
 }
 
+// paths are the saved files' paths.
+func (f savedFolder) paths() []string {
+	paths := make([]string, len(f.names))
+	for i, name := range f.names {
+		paths[i] = filepath.Join(f.path, strconv.Itoa(i+1), name)
+	}
+	return paths
+}
+
 // remove removes the saved files by name and then their folders, each only if
 // it is empty: whatever else somebody puts there meanwhile stays.
 func (f savedFolder) remove() error {
-	for i, name := range f.names {
-		sub := filepath.Join(f.path, strconv.Itoa(i+1))
-		if err := os.Remove(filepath.Join(sub, name)); err != nil {
+	for _, path := range f.paths() {
+		if err := os.Remove(path); err != nil {
 			return err
 		}
-		if err := os.Remove(sub); err != nil {
+		if err := os.Remove(filepath.Dir(path)); err != nil {
 			return err
 		}
 	}

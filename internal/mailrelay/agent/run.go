@@ -475,7 +475,7 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	}
 	key := filingKey(label.From, label.ID)
 	// A mail refused here waits for no other try, unless it has files saved.
-	if reason != "" && !r.folders.wroteFor(key, sha256.Sum256(dl.Envelope)) {
+	if _, saved := r.folders.of(key, sha256.Sum256(dl.Envelope)); reason != "" && !saved {
 		return r.drop(dl, label, reason, detail)
 	}
 	release, err := r.folders.take(ctx, key)
@@ -484,6 +484,7 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	}
 	defer release()
 	if reason != "" {
+		r.discardFiles(dl, label)
 		return r.drop(dl, label, reason, detail)
 	}
 	now = r.d.Now()
@@ -538,6 +539,7 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		r.discardFiles(dl, label)
 		return r.advance(dl.Number)
 	case filingRefused:
+		r.discardFiles(dl, label)
 		return r.drop(dl, label, "refused", res.detail)
 	case filingAmbiguous, filingTooLarge:
 		reason := "ambiguous-recipient"
@@ -581,7 +583,6 @@ func (r *receiver) advance(number int64) (bool, error) {
 }
 
 // drop logs a mail by its label and reason, never its contents, and passes it.
-// Files an earlier try of the mail saved go with it.
 func (r *receiver) drop(dl relay.Delivery, label envelope.Label, reason, detail string) (bool, error) {
 	line := fmt.Sprintf("drop number=%d id=%q from=%s to=%s sent=%d reason=%s", dl.Number, label.ID, label.From, label.To, label.Sent, reason)
 	if detail != "" {
@@ -589,7 +590,6 @@ func (r *receiver) drop(dl relay.Delivery, label envelope.Label, reason, detail 
 	}
 	r.log.printf("%s", line)
 	r.status.fault(Fault{At: r.d.Now(), Kind: "dropped", Number: dl.Number, From: label.From, ID: label.ID, Detail: reason})
-	r.discardFiles(dl, label)
 	return r.advance(dl.Number)
 }
 
@@ -621,7 +621,9 @@ func (r *receiver) fileUnpacked(ctx context.Context, dl relay.Delivery, label en
 		m.Body = form.body
 		res := r.city.file(ctx, key, label.From, m)
 		if form.names {
-			r.folders.named(key, res.kind)
+			r.folders.named(key, res)
+		} else if res.kind == filingFiled {
+			r.discardFiles(dl, label)
 		}
 		return m, res
 	}
@@ -631,9 +633,6 @@ func (r *receiver) fileUnpacked(ctx context.Context, dl relay.Delivery, label en
 			found, again := file(form)
 			switch again.kind {
 			case filingFiled:
-				if !form.names {
-					r.discardFiles(dl, label)
-				}
 				return found, again
 			case filingMismatch, filingTooLarge:
 				// The city holds no mail in this form.
