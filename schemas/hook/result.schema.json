@@ -64,6 +64,14 @@
         "type": "string"
       }
     },
+    "previous_session_id": {
+      "type": "string",
+      "description": "Session that ended while it held the claimed bead, or that last claimed it when the bead kept its assignee. Absent when there was none."
+    },
+    "previous_session_end": {
+      "type": "string",
+      "description": "Why that session ended, when gc released the bead from it."
+    },
     "drain_acknowledged": {
       "type": "boolean"
     },

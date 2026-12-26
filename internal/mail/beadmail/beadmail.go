@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -456,8 +457,10 @@ type GetResult struct {
 
 // GetMany returns what Get would return for ids, by id, in one store read. An
 // archived message is among them, with Get's mail.ErrNotFound. An id the read
-// did not return is left out.
+// did not return is left out, and so is one that is not asked for because it does
+// not look like an id (beads.IsBatchReadID).
 func (p *Provider) GetMany(ids []string) (map[string]GetResult, error) {
+	ids = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return !beads.IsBatchReadID(id) })
 	if len(ids) == 0 {
 		return nil, nil
 	}

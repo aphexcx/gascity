@@ -79,6 +79,15 @@ var inheritedCityRoutingEnvVars = []string{
 	"GC_RUNTIME_EPOCH",
 }
 
+// bazelShardEnvVars tell a test binary under Bazel which shard of the tests is
+// its own. The generated main has read them before TestMain runs. A test that
+// starts this binary again for one helper (-test.run=^TestHelper$) must not
+// hand them down: the helper would be looked for in the parent's shard only.
+var bazelShardEnvVars = []string{
+	"TEST_SHARD_INDEX",
+	"TEST_TOTAL_SHARDS",
+}
+
 // clearGCEnv clears inherited GC, BEADS, and DOLT state for the duration of
 // the test, preventing host session state from redirecting temp fixtures into
 // live city, rig, or beads stores. GC_HOME is isolated to a temp dir because
@@ -116,6 +125,8 @@ func TestClearProcessLiveEnvForTestsUnsetsInheritedState(t *testing.T) {
 		"GC_SESSION_NAME",
 		"GC_SUPERVISOR_SYSTEMD_SCOPE",
 		"GC_SUPERVISOR_SYSTEMD_UNIT",
+		"TEST_SHARD_INDEX",
+		"TEST_TOTAL_SHARDS",
 	}
 	preserved := []string{
 		"GC_FAST_UNIT",
@@ -165,7 +176,7 @@ func TestIsTestscriptCommandInvocation(t *testing.T) {
 
 func liveEnvKeysForTests() []string {
 	keys := make(map[string]struct{})
-	for _, group := range [][]string{gcEnvVars, inheritedCityRoutingEnvVars, liveTestEnvVars} {
+	for _, group := range [][]string{gcEnvVars, inheritedCityRoutingEnvVars, liveTestEnvVars, bazelShardEnvVars} {
 		for _, k := range group {
 			if !preserveTestControlEnv(k) {
 				keys[k] = struct{}{}

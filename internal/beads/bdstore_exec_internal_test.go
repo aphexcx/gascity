@@ -228,6 +228,32 @@ printf '[]\n'
 	}
 }
 
+func TestBDCallTelemetryCountsUnderTheVerb(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"show", "--json", "hq-1"}, "show"},
+		{[]string{"--readonly", "show", "--json", "hq-1"}, "show"},
+		{[]string{"--readonly", "query", "--json", "ephemeral=true"}, "query"},
+		{[]string{"--dolt-auto-commit", "off", "create", "--graph", "plan.json"}, "create"},
+		{nil, ""},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			exp := installBeadsRecordingLogExporter(t)
+			recordBDExecTelemetry("bd", t.TempDir(), tc.args, time.Now(), nil, "", nil)
+
+			attrs := beadsRecordAttrs(*exp.waitForBody(t, "bd.call", time.Second))
+			if got := attrs["subcommand"].AsString(); got != tc.want {
+				t.Errorf("bd.call subcommand = %q, want %q", got, tc.want)
+			}
+			if got, want := attrs["args"].AsString(), strings.Join(tc.args, " "); got != want {
+				t.Errorf("bd.call args = %q, want the whole command %q", got, want)
+			}
+		})
+	}
+}
+
 func TestExecCommandRunnerStopsBDSlowTimerForFastBDCommand(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh unavailable")
