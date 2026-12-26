@@ -468,23 +468,23 @@ func waitUntilGone(t *testing.T, pid int) {
 // A stop that comes while the hook claims waits for the claim, or the nudge would
 // be left claimed by nobody. What the hook no longer holds is left alone.
 func TestAStoppedHookGivesBackWhatItHolds(t *testing.T) {
-	exit := hookExit
-	t.Cleanup(func() { hookExit = exit })
 	hook := func(t *testing.T) (nudgeTarget, *hookStop) {
 		_, target := hookCutoffCity(t, "session", nil)
 		t.Cleanup(beginPromptHook())
 		return target, activePromptHook.Load().stop
 	}
-	ask := func(stop *hookStop) chan int {
-		code := make(chan int, 1)
-		hookExit = func(status int) { code <- status }
-		go stop.stop()
-		return code
+	ask := func(stop *hookStop) chan struct{} {
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			stop.stop()
+		}()
+		return stopped
 	}
 	t.Run("while it claims", func(t *testing.T) {
 		target, stop := hook(t)
 		claimed := make(chan struct{})
-		var code chan int
+		var stopped chan struct{}
 		if err := nudgequeue.WithState(target.cityPath, func(*nudgequeue.State) error {
 			go func() {
 				defer close(claimed)
@@ -498,11 +498,10 @@ func TestAStoppedHookGivesBackWhatItHolds(t *testing.T) {
 				stop.step.Unlock()
 				<-time.After(time.Millisecond)
 			}
-			code = ask(stop)
+			stopped = ask(stop)
 			select {
-			case status := <-code:
+			case <-stopped:
 				t.Error("the hook ended in the middle of its claim")
-				code <- status
 			case <-time.After(50 * time.Millisecond):
 			}
 			return nil
@@ -510,8 +509,9 @@ func TestAStoppedHookGivesBackWhatItHolds(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-claimed
-		if got := <-code; got != hookStoppedExitCode {
-			t.Errorf("exit %d, want %d", got, hookStoppedExitCode)
+		<-stopped
+		if stop.step.TryLock() {
+			t.Error("a stopped hook can claim and show again before its process ends")
 		}
 		if pending, inFlight, _ := queueCounts(t, target.cityPath); pending != 1 || inFlight != 0 {
 			t.Errorf("%d nudges wait, %d are claimed; want the nudge given back", pending, inFlight)
@@ -614,23 +614,31 @@ func TestHookRunStopAfterTheCommandHasEnded(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("elsewhere such a group can still be signaled")
 	}
-	cmd := exec.CommandContext(context.Background(), "true")
-	ended := prepareHookRunCommand(cmd)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for !errors.Is(syscall.Kill(-cmd.Process.Pid, 0), syscall.EPERM) {
-		if time.Now().After(deadline) {
-			t.Fatal("the command did not end")
+	looked := false
+	// The command is started and waited for here, not by runShellCommand, because only
+	// so there is a time between its end and the wait.
+	_, _ = runShellCommand("true", "", time.Minute, nil, func(cmd *exec.Cmd) {
+		ended := prepareHookRunCommand(cmd)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
 		}
-		<-time.After(time.Millisecond)
+		deadline := time.Now().Add(10 * time.Second)
+		for !errors.Is(syscall.Kill(-cmd.Process.Pid, 0), syscall.EPERM) {
+			if time.Now().After(deadline) {
+				t.Fatal("the command did not end")
+			}
+			<-time.After(time.Millisecond)
+		}
+		if err := cmd.Cancel(); !errors.Is(err, os.ErrProcessDone) {
+			t.Errorf("stop: %v, want os.ErrProcessDone", err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("the command's own end: %v, want none", err)
+		}
+		ended()
+		looked = true
+	})
+	if !looked {
+		t.Error("the command was never looked at")
 	}
-	if err := cmd.Cancel(); !errors.Is(err, os.ErrProcessDone) {
-		t.Errorf("stop: %v, want os.ErrProcessDone", err)
-	}
-	if err := cmd.Wait(); err != nil {
-		t.Errorf("the command's own end: %v, want none", err)
-	}
-	ended()
 }

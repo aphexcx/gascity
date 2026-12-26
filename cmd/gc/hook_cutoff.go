@@ -29,9 +29,6 @@ const hookStopGrace = nudgeDeadLetterMailBudget + time.Second
 // It must not be 2, with which a provider refuses the prompt.
 const hookStoppedExitCode = 128 + 15
 
-// hookExit ends the process of a stopped hook. Tests replace it.
-var hookExit = os.Exit
-
 // hookStop is what a prompt hook has to put right when it is asked to stop.
 type hookStop struct {
 	// step is held over what a stop must not split: a claim, and the way from the
@@ -41,7 +38,8 @@ type hookStop struct {
 	unshown  []queuedNudge
 }
 
-// watch answers a request to stop until the function it returns is called.
+// watch answers a request to stop until the function it returns is called. It ends
+// the process here and not by way of main, which would wait for the store call.
 func (s *hookStop) watch() (end func()) {
 	asked := make(chan os.Signal, 1)
 	ended := make(chan struct{})
@@ -50,6 +48,7 @@ func (s *hookStop) watch() (end func()) {
 		select {
 		case <-asked:
 			s.stop()
+			os.Exit(hookStoppedExitCode)
 		case <-ended:
 		}
 	}()
@@ -59,13 +58,13 @@ func (s *hookStop) watch() (end func()) {
 	}
 }
 
+// stop gives the unshown nudges back. It keeps the step, so that the hook claims and
+// shows nothing more before its process ends.
 func (s *hookStop) stop() {
 	s.step.Lock()
-	defer s.step.Unlock()
 	if err := giveBackNudgeClaims(s.cityPath, s.unshown, hookStopGrace); err != nil {
 		fmt.Fprintf(os.Stderr, "gc: giving back the nudges of a stopped hook: %v\n", err) //nolint:errcheck
 	}
-	hookExit(hookStoppedExitCode)
 }
 
 // hookStep runs step as a whole: a hook that is asked to stop meanwhile stops
