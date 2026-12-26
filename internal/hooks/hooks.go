@@ -343,7 +343,7 @@ func opencodeHookNeedsUpgrade(existing []byte) bool {
 		return false
 	}
 	if opencodeHookVersion(content) < managedOpenCodeHookVersion ||
-		!strings.Contains(content, `process.env.GC_BIN || "gc"`) ||
+		!strings.Contains(content, `const gc = env.GC_BIN || "gc";`) ||
 		!strings.Contains(content, `PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),`) ||
 		!strings.Contains(content, `"experimental.session.compacting"`) ||
 		!strings.Contains(content, `runWithWarning(directory, "handoff", "--auto", "context cycle")`) ||

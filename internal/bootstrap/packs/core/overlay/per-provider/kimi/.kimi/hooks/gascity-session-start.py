@@ -26,7 +26,10 @@ def main() -> int:
     if session_id:
         env["GC_PROVIDER_SESSION_ID"] = session_id
 
-    # GC_BIN names the gc that runs this session.
+    # GC_BIN names the gc that runs this session. The session can outlive that
+    # file, so a GC_BIN that cannot be run is dropped.
+    if not os.access(env.get("GC_BIN", ""), os.X_OK):
+        env.pop("GC_BIN", None)
     proc = subprocess.run([env.get("GC_BIN") or "gc", "prime", "--hook"], cwd=cwd, env=env)
     return proc.returncode
 

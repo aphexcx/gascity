@@ -6,15 +6,15 @@
   "hooks": {
     "agentSpawn": [
       {
-        "command": "export PATH=\"${PATH:+$PATH:}$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" prime --hook"
+        "command": "export PATH=\"${PATH:+$PATH:}$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" prime --hook"
       }
     ],
     "userPromptSubmit": [
       {
-        "command": "export PATH=\"${PATH:+$PATH:}$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject"
+        "command": "export PATH=\"${PATH:+$PATH:}$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject"
       },
       {
-        "command": "export PATH=\"${PATH:+$PATH:}$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject"
+        "command": "export PATH=\"${PATH:+$PATH:}$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject"
       }
     ]
   }

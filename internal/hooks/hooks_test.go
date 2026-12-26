@@ -1827,8 +1827,8 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 	}
 	geminiHooks := string(fs.Files["/work/.gemini/settings.json"])
 	for _, want := range []string{
-		`\"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format gemini`,
-		`\"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format gemini`,
+		`\"${GC_BIN-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format gemini`,
+		`\"${GC_BIN-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format gemini`,
 	} {
 		if !strings.Contains(geminiHooks, want) {
 			t.Errorf("gemini prompt hooks missing bounded command %q:\n%s", want, geminiHooks)
@@ -1902,7 +1902,7 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 	for _, want := range []string{
 		"const GC_OPENCODE_HOOK_VERSION = 7",
 		"pending.child.stdin?.end();",
-		`process.env.GC_BIN || "gc"`,
+		`const gc = env.GC_BIN || "gc";`,
 		`PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),`,
 		`"experimental.session.compacting"`,
 		`runWithWarning(directory, "handoff", "--auto", "context cycle")`,
@@ -1931,7 +1931,7 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 	for _, want := range []string{
 		"Gas City hooks for MiMo Code.",
 		"const GC_MIMOCODE_HOOK_VERSION = 3",
-		`process.env.GC_BIN || "gc"`,
+		`const gc = env.GC_BIN || "gc";`,
 		"process.env.GC_MIMOCODE_TRANSCRIPT_DIR || defaultTranscriptDir()",
 		`path.join(home, ".local", "share", "gascity", "mimocode-transcripts")`,
 		`"experimental.session.compacting"`,
@@ -1962,7 +1962,7 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 		"/work/.omp/hooks/gc-hook.ts",
 		"/work/.agents/hooks.json",
 	} {
-		data := strings.ReplaceAll(string(fs.Files[rel]), `\"${GC_BIN:-gc}\"`, "gc")
+		data := strings.NewReplacer(`\"${GC_BIN:-gc}\"`, "gc", `\"${GC_BIN-gc}\"`, "gc").Replace(string(fs.Files[rel]))
 		if strings.Contains(data, "gc hook --inject") {
 			t.Errorf("fresh overlay-managed provider file %s should not install no-op gc hook --inject", rel)
 		}
@@ -2325,7 +2325,7 @@ export default async function gascityPlugin() {
 	for _, want := range []string{
 		"const GC_OPENCODE_HOOK_VERSION = 7",
 		"pending.child.stdin?.end();",
-		`process.env.GC_BIN || "gc"`,
+		`const gc = env.GC_BIN || "gc";`,
 		`PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),`,
 		`"experimental.session.compacting"`,
 		`runWithWarning(directory, "handoff", "--auto", "context cycle")`,
@@ -2347,7 +2347,7 @@ export default async function gascityPlugin() {
 func TestOpenCodeHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 	current := []byte(`// Gas City hooks for OpenCode.
 const GC_OPENCODE_HOOK_VERSION = 7;
-const GC_BIN = process.env.GC_BIN || "gc";
+const gc = env.GC_BIN || "gc";
 PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),
 function logRunFailure(args, directory, err) {}
 function logRunStderr(stderr) {}
@@ -2404,10 +2404,10 @@ func TestInstallOpenCodeHookPreservesUserAuthoredPlugin(t *testing.T) {
 func TestMimoCodeHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 	current := []byte(`// Gas City hooks for MiMo Code.
 const GC_MIMOCODE_HOOK_VERSION = 3;
-const GC_BIN = process.env.GC_BIN || "gc";
+const gc = env.GC_BIN || "gc";
 `)
 	versionless := []byte(`// Gas City hooks for MiMo Code.
-const GC_BIN = process.env.GC_BIN || "gc";
+const gc = env.GC_BIN || "gc";
 `)
 	stale := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 3"), []byte("GC_MIMOCODE_HOOK_VERSION = 2"), 1)
 	future := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 3"), []byte("GC_MIMOCODE_HOOK_VERSION = 4"), 1)

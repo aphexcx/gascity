@@ -17,9 +17,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const GC_PI_HOOK_VERSION = 10;
-// GC_BIN names the gc that runs this session. Without it the gc on the
-// session's PATH answers; the folders added here stand behind that PATH.
-const GC_BIN = process.env.GC_BIN || "gc";
 const PATH_SUFFIX =
   `/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin`;
 let mirrorTempCounter = 0;
@@ -30,18 +27,33 @@ let mirrorTempCounter = 0;
 // archives it once the write succeeds) without ever delivering it.
 let pendingPrimeContext = "";
 
-function run(args, cwd, extraEnv = {}) {
+// gcEnv returns the environment of one gc call. GC_BIN names the gc that runs
+// this session. The session can outlive that file, so each call drops a GC_BIN
+// that cannot be run. Without it the gc on the session's PATH answers; the
+// folders added here stand behind that PATH.
+function gcEnv(extraEnv) {
+  const env = {
+    ...process.env,
+    ...extraEnv,
+    PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),
+  };
   try {
-    return execFileSync(GC_BIN, args, {
+    fs.accessSync(env.GC_BIN || "", fs.constants.X_OK);
+  } catch {
+    delete env.GC_BIN;
+  }
+  return env;
+}
+
+function run(args, cwd, extraEnv = {}) {
+  const env = gcEnv(extraEnv);
+  try {
+    return execFileSync(env.GC_BIN || "gc", args, {
       cwd: cwd || process.cwd(),
       encoding: "utf-8",
       timeout: 30000,
       stdio: ["ignore", "pipe", "inherit"],
-      env: {
-        ...process.env,
-        ...extraEnv,
-        PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),
-      },
+      env,
     }).trim();
   } catch (err) {
     logRunFailure(args, cwd, err);

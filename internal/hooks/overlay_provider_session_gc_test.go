@@ -16,7 +16,8 @@ import (
 )
 
 // A session's start puts the file of the running gc into GC_BIN. The provider
-// files below must call that gc. Without GC_BIN they call the gc on the
+// files below must call that gc. A session can outlive that file, so a GC_BIN
+// that cannot be run is dropped. Without GC_BIN they call the gc on the
 // session's PATH, and a folder a file adds to PATH stands behind it, so that
 // no other gc on the machine answers in its place.
 //
@@ -36,19 +37,34 @@ type sessionGCProvider struct {
 	text []string
 	// commands are the shell commands of a JSON file, sorted.
 	commands []string
+	// resolvesEnv says that the provider puts the values of variables into the
+	// commands of its settings before a shell reads them.
+	resolvesEnv bool
 	// calls are the arguments of each gc call a run makes, in order.
 	calls []string
 }
 
 const (
-	jsGCBin = `const GC_BIN = process.env.GC_BIN || "gc";`
+	// jsGuard stands in the function that makes the environment of one call, so
+	// that a GC_BIN that goes away after the file was loaded is dropped too.
+	jsGuard = `  try {
+    accessSync(env.GC_BIN || "", constants.X_OK);
+  } catch {
+    delete env.GC_BIN;
+  }
+  return env;`
 	jsAdded = "const PATH_SUFFIX =\n" +
 		"  `/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin`;"
 	jsPath = `PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),`
 
 	homebrewFirst = "/opt/homebrew/bin:/usr/local/bin:~/go/bin:~/.local/bin"
 
-	kiroPath = `export PATH="${PATH:+$PATH:}$HOME/go/bin:$HOME/.local/bin" && `
+	shGuard  = `{ [ -x "${GC_BIN:-}" ] || unset GC_BIN; } && `
+	kiroLine = `export PATH="${PATH:+$PATH:}$HOME/go/bin:$HOME/.local/bin" && ` + shGuard + `"${GC_BIN:-gc}" `
+	// Gemini CLI puts the value of ${GC_BIN:-gc} into its settings when it loads
+	// them, ahead of the guard. It leaves ${GC_BIN-gc} to the shell, and behind
+	// the guard the two mean the same.
+	geminiLine = shGuard + `"${GC_BIN-gc}" `
 )
 
 var sessionGCProviders = []sessionGCProvider{
@@ -57,9 +73,9 @@ var sessionGCProviders = []sessionGCProvider{
 		file:  ".kiro/agents/gascity.json",
 		added: "~/go/bin:~/.local/bin",
 		commands: []string{
-			kiroPath + `"${GC_BIN:-gc}" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`,
-			kiroPath + `"${GC_BIN:-gc}" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`,
-			kiroPath + `"${GC_BIN:-gc}" prime --hook`,
+			kiroLine + `hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`,
+			kiroLine + `hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`,
+			kiroLine + `prime --hook`,
 		},
 		calls: []string{
 			"hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject",
@@ -68,13 +84,14 @@ var sessionGCProviders = []sessionGCProvider{
 		},
 	},
 	{
-		name: "gemini",
-		file: ".gemini/settings.json",
+		name:        "gemini",
+		file:        ".gemini/settings.json",
+		resolvesEnv: true,
 		commands: []string{
-			`"${GC_BIN:-gc}" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format gemini`,
-			`"${GC_BIN:-gc}" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format gemini`,
-			`"${GC_BIN:-gc}" prime --hook --hook-format gemini`,
-			`"${GC_BIN:-gc}" prime --hook --hook-format gemini`,
+			geminiLine + `hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format gemini`,
+			geminiLine + `hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format gemini`,
+			geminiLine + `prime --hook --hook-format gemini`,
+			geminiLine + `prime --hook --hook-format gemini`,
 		},
 		calls: []string{
 			"hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format gemini",
@@ -88,7 +105,7 @@ var sessionGCProviders = []sessionGCProvider{
 		file:         ".omp/hooks/gc-hook.ts",
 		interpreters: []string{"bun", "node"},
 		added:        homebrewFirst,
-		text:         []string{jsGCBin, "execFileSync(GC_BIN, args, {", jsAdded, jsPath},
+		text:         []string{jsGuard, `execFileSync(env.GC_BIN || "gc", args, {`, jsAdded, jsPath},
 		calls: []string{
 			"prime --hook",
 			"prime --hook",
@@ -101,7 +118,7 @@ var sessionGCProviders = []sessionGCProvider{
 		file:         ".pi/extensions/gc-hooks.js",
 		interpreters: []string{"node", "bun"},
 		added:        homebrewFirst,
-		text:         []string{jsGCBin, "execFileSync(GC_BIN, args, {", jsAdded, jsPath},
+		text:         []string{strings.NewReplacer("accessSync", "fs.accessSync", "constants", "fs.constants").Replace(jsGuard), `execFileSync(env.GC_BIN || "gc", args, {`, jsAdded, jsPath},
 		calls: []string{
 			"prime --hook",
 			"prime --hook",
@@ -119,6 +136,9 @@ var sessionGCProviders = []sessionGCProvider{
 		text: []string{
 			`added = f"{home}/go/bin:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin"`,
 			`env["PATH"] = f"{path}:{added}" if path else added`,
+			`    if not os.access(env.get("GC_BIN", ""), os.X_OK):
+        env.pop("GC_BIN", None)
+`,
 			`subprocess.run([env.get("GC_BIN") or "gc", "prime", "--hook"], cwd=cwd, env=env)`,
 		},
 		calls: []string{"prime --hook"},
@@ -128,7 +148,7 @@ var sessionGCProviders = []sessionGCProvider{
 		file:         ".opencode/plugins/gascity.js",
 		interpreters: []string{"bun", "node"},
 		added:        homebrewFirst,
-		text:         []string{jsGCBin, "execFileAsync(GC_BIN, args, {", jsAdded, jsPath},
+		text:         []string{jsGuard, "execFileAsync(gc, args, {", `const gc = env.GC_BIN || "gc";`, jsAdded, jsPath},
 		calls: []string{
 			"prime --hook",
 			"nudge drain --inject",
@@ -141,7 +161,7 @@ var sessionGCProviders = []sessionGCProvider{
 		file:         ".mimocode/plugin/gascity.js",
 		interpreters: []string{"bun", "node"},
 		added:        homebrewFirst,
-		text:         []string{jsGCBin, "execFileAsync(GC_BIN, args, {", jsAdded, jsPath},
+		text:         []string{jsGuard, "execFileAsync(gc, args, {", `const gc = env.GC_BIN || "gc";`, jsAdded, jsPath},
 		calls: []string{
 			"prime --hook",
 			"nudge drain --inject",
@@ -216,10 +236,12 @@ const noTypeScriptExit = 3
 // jsHookDriver loads an installed script the way its provider does and raises
 // every event that makes it call gc. Its first argument is the script, its
 // second the environment of the case: setting it here keeps the interpreter
-// itself startable when the case leaves PATH empty.
-const jsHookDriver = `import { pathToFileURL } from "node:url";
+// itself startable when the case leaves PATH empty. A third argument is a file
+// to remove once the script is loaded.
+const jsHookDriver = `import { rmSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 
-const [file, env] = process.argv.slice(2);
+const [file, env, leaves] = process.argv.slice(2);
 if (file.endsWith(".ts") && !process.versions.bun && !process.features.typescript) {
   process.exit(3);
 }
@@ -228,6 +250,7 @@ const directory = process.cwd();
 const handlers = {};
 const { default: load } = await import(pathToFileURL(file).href);
 const hooks = await load({ directory, on: (name, handler) => { handlers[name] = handler; } });
+if (leaves) rmSync(leaves);
 for (const name of ["session_start", "session_compact", "before_agent_start"]) {
   await handlers[name]?.({ systemPrompt: [] }, { cwd: directory });
 }
@@ -242,31 +265,80 @@ os.environ.update(json.loads(sys.argv[2]))
 runpy.run_path(sys.argv[1], run_name="__main__")
 `
 
+// geminiVariable matches what Gemini CLI resolves in a settings string when it
+// loads the file: $NAME, ${NAME} and ${NAME:-default}.
+var geminiVariable = regexp.MustCompile(`\$(?:(\w+)|\{([^}]+?)(?::-([^}]*))?\})`)
+
+// resolveLikeGemini returns the command as Gemini CLI hands it to the shell. A
+// variable that is not set and has no default stays as it is written.
+func resolveLikeGemini(command string, env map[string]string) string {
+	return geminiVariable.ReplaceAllStringFunc(command, func(text string) string {
+		match := geminiVariable.FindStringSubmatch(text)
+		value, set := env[match[1]+match[2]]
+		hasDefault := strings.Contains(text, ":-")
+		switch {
+		case set && (value != "" || !hasDefault):
+			return value
+		case hasDefault:
+			return match[3]
+		}
+		return text
+	})
+}
+
+// resolvedRunner runs the commands with sh as the provider resolved them.
+const (
+	resolvedSuffix = " with the settings resolved"
+	resolvedRunner = "sh" + resolvedSuffix
+)
+
+// The states of the file GC_BIN names in TestOverlayProviderHooksRunTheSessionsGC.
+const (
+	gcBinRuns        = "runs"
+	gcBinGone        = "gone"
+	gcBinNotRunnable = "not runnable"
+	gcBinLeaves      = "leaves after the script is loaded"
+	gcBinEmpty       = "GC_BIN is empty"
+	gcBinUnset       = "GC_BIN is not set"
+)
+
 // TestOverlayProviderHooksRunTheSessionsGC runs each installed file with a
 // stand-in for gc in every place it could look: the file GC_BIN names, the
 // session's PATH, both home folders and the current folder. A stand-in only
-// writes down its place, the PATH it was given and its arguments.
+// writes down its place, the PATH and the GC_BIN it was given and its arguments.
 func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 	cases := []struct {
-		name          string
-		gcBin, onPath bool
-		want          string
+		name   string
+		gcBin  string
+		onPath bool
+		want   string
 	}{
-		{name: "GC_BIN is set", gcBin: true, onPath: true, want: "session"},
-		{name: "GC_BIN is not set", onPath: true, want: "path"},
-		{name: "PATH is empty", want: "home"},
+		{name: "GC_BIN is set", gcBin: gcBinRuns, onPath: true, want: "session"},
+		{name: "GC_BIN is gone", gcBin: gcBinGone, onPath: true, want: "path"},
+		{name: "GC_BIN cannot be run", gcBin: gcBinNotRunnable, onPath: true, want: "path"},
+		{name: "GC_BIN goes away later", gcBin: gcBinLeaves, onPath: true, want: "path"},
+		{name: "GC_BIN is empty", gcBin: gcBinEmpty, onPath: true, want: "path"},
+		{name: "GC_BIN is not set", gcBin: gcBinUnset, onPath: true, want: "path"},
+		{name: "PATH is empty", gcBin: gcBinUnset, want: "home"},
 	}
 	for _, provider := range sessionGCProviders {
-		interpreters := provider.interpreters
-		if interpreters == nil {
-			interpreters = []string{"sh"}
+		runners := provider.interpreters
+		if runners == nil {
+			runners = []string{"sh"}
 		}
-		for _, interpreter := range interpreters {
+		if provider.resolvesEnv {
+			runners = append(runners, resolvedRunner)
+		}
+		for _, runner := range runners {
 			for _, tc := range cases {
 				if !tc.onPath && provider.added == "" {
 					continue // the file adds no folder, so an empty PATH holds no gc
 				}
-				t.Run(provider.name+"/"+interpreter+"/"+tc.name, func(t *testing.T) {
+				if tc.gcBin == gcBinLeaves && runner != "node" && runner != "bun" {
+					continue // the file is read anew for every event
+				}
+				t.Run(provider.name+"/"+runner+"/"+tc.name, func(t *testing.T) {
+					interpreter := strings.TrimSuffix(runner, resolvedSuffix)
 					program, err := exec.LookPath(interpreter)
 					if err != nil {
 						t.Skipf("no %s on this machine; the text test holds the form", interpreter)
@@ -291,16 +363,31 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 					writeGCStandIn(t, filepath.Join(home, ".local", "bin"), record, "home")
 					writeGCStandIn(t, workDir, record, "current folder")
 
-					env := map[string]string{"HOME": home, "PATH": ""}
-					wantPath := strings.ReplaceAll(provider.added, "~", home)
-					if tc.gcBin {
-						env["GC_BIN"] = sessionGC
+					env := map[string]string{"HOME": home, "PATH": "", "GC_BIN": sessionGC}
+					leaves, wantGCBin := "", ""
+					switch tc.gcBin {
+					case gcBinRuns:
+						wantGCBin = sessionGC
+					case gcBinGone:
+						err = os.Remove(sessionGC)
+					case gcBinNotRunnable:
+						err = os.Chmod(sessionGC, 0o644)
+					case gcBinLeaves:
+						leaves = sessionGC
+					case gcBinEmpty:
+						env["GC_BIN"] = ""
+					case gcBinUnset:
+						delete(env, "GC_BIN")
 					}
+					if err != nil {
+						t.Fatalf("making GC_BIN %s: %v", tc.gcBin, err)
+					}
+					wantPath := strings.ReplaceAll(provider.added, "~", home)
 					if tc.onPath {
 						env["PATH"] = filepath.Dir(pathGC)
 						wantPath = strings.TrimSuffix(env["PATH"]+":"+wantPath, ":")
 					}
-					for _, argv := range hookRuns(t, provider, workDir, program, env) {
+					for _, argv := range hookRuns(t, provider, workDir, program, env, leaves, runner == resolvedRunner) {
 						cmd := exec.Command(argv[0], argv[1:]...)
 						cmd.Dir = workDir
 						// Some versions of Node warn on stderr when they load TypeScript.
@@ -326,14 +413,14 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 
 					var want []string
 					for _, call := range provider.calls {
-						want = append(want, tc.want+"|"+wantPath+"|"+call)
+						want = append(want, strings.Join([]string{tc.want, wantPath, wantGCBin, call}, "|"))
 					}
 					recorded, err := os.ReadFile(record)
 					if err != nil && !errors.Is(err, os.ErrNotExist) {
 						t.Fatalf("reading the recorded calls: %v", err)
 					}
 					if got := strings.Split(strings.TrimSpace(string(recorded)), "\n"); !slices.Equal(got, want) {
-						t.Errorf("gc calls (who answered|PATH|arguments)\n got:  %s\n want: %s", strings.Join(got, "\n       "), strings.Join(want, "\n       "))
+						t.Errorf("gc calls (who answered|PATH|GC_BIN|arguments)\n got:  %s\n want: %s", strings.Join(got, "\n       "), strings.Join(want, "\n       "))
 					}
 				})
 			}
@@ -349,7 +436,7 @@ func writeGCStandIn(t *testing.T, dir, record, place string) string {
 		t.Fatalf("creating %s: %v", dir, err)
 	}
 	file := filepath.Join(dir, "gc")
-	script := "#!/bin/sh\nprintf '%s|%s|%s\\n' " + shellquote.Quote(place) + ` "$PATH" "$*" >> ` + shellquote.Quote(record) + "\n"
+	script := "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' " + shellquote.Quote(place) + ` "$PATH" "${GC_BIN:-}" "$*" >> ` + shellquote.Quote(record) + "\n"
 	if err := os.WriteFile(file, []byte(script), 0o755); err != nil {
 		t.Fatalf("writing %s: %v", file, err)
 	}
@@ -357,8 +444,9 @@ func writeGCStandIn(t *testing.T, dir, record, place string) string {
 }
 
 // hookRuns returns the argument lists that make the installed file run every
-// one of its gc calls.
-func hookRuns(t *testing.T, provider sessionGCProvider, workDir, program string, env map[string]string) [][]string {
+// one of its gc calls. A script driver removes the file leaves, when there is
+// one, after it has loaded the script.
+func hookRuns(t *testing.T, provider sessionGCProvider, workDir, program string, env map[string]string, leaves string, resolved bool) [][]string {
 	t.Helper()
 	installed := filepath.Join(workDir, filepath.FromSlash(provider.file))
 	if provider.interpreters == nil {
@@ -368,6 +456,9 @@ func hookRuns(t *testing.T, provider sessionGCProvider, workDir, program string,
 		}
 		var runs [][]string
 		for _, command := range hookCommandStrings(t, data) {
+			if resolved {
+				command = resolveLikeGemini(command, env)
+			}
 			runs = append(runs, []string{program, "-c", command})
 		}
 		return runs
@@ -393,5 +484,5 @@ func hookRuns(t *testing.T, provider sessionGCProvider, workDir, program string,
 			t.Fatalf("writing %s: %v", file, err)
 		}
 	}
-	return [][]string{{program, driver, installed, string(caseEnv)}}
+	return [][]string{{program, driver, installed, string(caseEnv), leaves}}
 }

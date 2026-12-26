@@ -16,6 +16,7 @@
 //     nudges, and unread mail into the system prompt for each turn
 
 import { execFile } from "node:child_process";
+import { accessSync, constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -23,29 +24,42 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const GC_MIMOCODE_HOOK_VERSION = 3;
-// GC_BIN names the gc that runs this session. Without it the gc on the
-// session's PATH answers; the folders added here stand behind that PATH.
-const GC_BIN = process.env.GC_BIN || "gc";
 const PATH_SUFFIX =
   `/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin`;
 
-async function runCommand(directory, args, warnOnFailure, extraEnv = {}) {
+// gcEnv returns the environment of one gc call. GC_BIN names the gc that runs
+// this session. The session can outlive that file, so each call drops a GC_BIN
+// that cannot be run. Without it the gc on the session's PATH answers; the
+// folders added here stand behind that PATH.
+function gcEnv(extraEnv) {
+  const env = {
+    ...process.env,
+    ...extraEnv,
+    PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),
+  };
   try {
-    const { stdout, stderr } = await execFileAsync(GC_BIN, args, {
+    accessSync(env.GC_BIN || "", constants.X_OK);
+  } catch {
+    delete env.GC_BIN;
+  }
+  return env;
+}
+
+async function runCommand(directory, args, warnOnFailure, extraEnv = {}) {
+  const env = gcEnv(extraEnv);
+  const gc = env.GC_BIN || "gc";
+  try {
+    const { stdout, stderr } = await execFileAsync(gc, args, {
       cwd: directory,
       encoding: "utf-8",
       timeout: 30000,
-      env: {
-        ...process.env,
-        ...extraEnv,
-        PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),
-      },
+      env,
     });
     logRunStderr(stderr);
     return stdout.trim();
   } catch (err) {
     if (warnOnFailure) {
-      logRunFailure(args, directory, err);
+      logRunFailure(gc, args, directory, err);
     }
     return "";
   }
@@ -59,13 +73,13 @@ async function runWithWarning(directory, ...args) {
   return runCommand(directory, args, true);
 }
 
-function logRunFailure(args, directory, err) {
+function logRunFailure(gc, args, directory, err) {
   try {
     const detail =
       (err && (err.code || err.signal || err.message)) || "unknown error";
     console.warn(
       "gascity mimocode plugin:",
-      `${GC_BIN} ${args.join(" ")}`,
+      `${gc} ${args.join(" ")}`,
       "cwd",
       directory,
       "failed:",
