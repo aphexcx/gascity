@@ -697,7 +697,7 @@ func TestNudgeDeadLetterCapWaitDispatchBeforeRepair(t *testing.T) {
 	if err != nil || len(state.Dead) != 0 {
 		t.Fatalf("cap did not persist payload deletion: state=%+v err=%v", state, err)
 	}
-	if len(state.Tombstones) != 1 || !state.Tombstones[0].RepairPending || !state.Tombstones[0].DeletedAt.Equal(capTime) || !nudgeQueueNeedsStore(&state, capTime) {
+	if len(state.Tombstones) != 1 || !state.Tombstones[0].RepairPending || !state.Tombstones[0].DeletedAt.Equal(capTime) || !nudgeShadowsOwed(&state) {
 		t.Fatalf("pending repair not persisted or maintenance would skip it: %+v", state)
 	}
 	if !queuedNudgeExists(&state, waitNudgeID(wait)) {
@@ -764,7 +764,7 @@ func TestNudgeDeadLetterCapWaitDispatchBeforeRepair(t *testing.T) {
 		t.Fatalf("receipt expired before one hour from repair: %+v", state)
 	}
 	state = maintain(recoveredAt.Add(nudgequeue.DispositionRetention))
-	if len(state.Tombstones) != 0 || nudgeQueueNeedsStore(&state, recoveredAt.Add(nudgequeue.DispositionRetention)) {
+	if len(state.Tombstones) != 0 || nudgeShadowsOwed(&state) {
 		t.Fatalf("repaired receipt retained after its hour: %+v", state)
 	}
 	if strings.Count(warnings.String(), "retention cap") != 1 || mailCalls != 0 {

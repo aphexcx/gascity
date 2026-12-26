@@ -205,3 +205,101 @@ func TestFanOutWorkerReceivesExportedGitConfigGlobal(t *testing.T) {
 		t.Fatalf("probe job did not confirm GIT_CONFIG_GLOBAL; probe log:\n%s\nharness output:\n%s", probeOut, out)
 	}
 }
+
+// TestRunnersFindGitThatStartsNoXcodebuild guards the PATH each runner gives
+// its tests on a Mac with Xcode. There /usr/bin/git is Apple's front for the
+// git inside Xcode, and its first call under a HOME it has not seen starts
+// xcodebuild for seconds. Tests make a new HOME all the time.
+// scripts/test-local-environment.sh covers scripts/test-local-parallel.
+func TestRunnersFindGitThatStartsNoXcodebuild(t *testing.T) {
+	const applePath = "/usr/bin:/bin"
+	if _, err := os.Stat("/Library/Developer/CommandLineTools/usr/bin/git"); err != nil {
+		t.Skipf("no git of the Command Line Tools: %v", err)
+	}
+	if out, err := gitWithXcodebuildDenied(t, applePath); err == nil || !strings.Contains(out, "xcodebuild") {
+		t.Skipf("/usr/bin/git starts no xcodebuild on this host: %v\n%s", err, out)
+	}
+
+	repoRoot := repoRoot(t)
+	shardPath := func(t *testing.T, script string, args ...string) string {
+		t.Helper()
+		fixture := newGoTestShardFixtureWithExit(t, 0)
+		cmd := testCommand(filepath.Join(repoRoot, "scripts", script), args...)
+		cmd.Dir = repoRoot
+		cmd.Env = fixture.command("PATH=" + fixture.binDir + ":" + applePath).Env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", script, err, out)
+		}
+		return fixtureEnvironment(t, readFixtureFile(t, fixture.productEnvFile))["PATH"]
+	}
+	for _, runner := range []struct {
+		name string
+		path func(t *testing.T) string
+	}{
+		{"Makefile TEST_ENV", func(t *testing.T) string { return makefileTestEnvPath(t, applePath) }},
+		{"test-go-test-shard", func(t *testing.T) string { return shardPath(t, "test-go-test-shard", "./example", "1", "1") }},
+		{"test-integration-shard", func(t *testing.T) string { return shardPath(t, "test-integration-shard", "bdstore") }},
+	} {
+		t.Run(runner.name, func(t *testing.T) {
+			path := runner.path(t)
+			if out, err := gitWithXcodebuildDenied(t, path); err != nil {
+				t.Errorf("git under the runner's PATH %q asks for xcodebuild: %v\n%s", path, err, out)
+			}
+		})
+	}
+}
+
+// TestRunnersKeepTheCallersGit proves that only Apple's front is replaced: a
+// git the caller put ahead of it stays the one the tests find.
+func TestRunnersKeepTheCallersGit(t *testing.T) {
+	binDir := t.TempDir()
+	writeExecutable(t, filepath.Join(binDir, "git"), "#!/bin/sh\nexit 0\n")
+	callerPath := binDir + ":/usr/bin:/bin"
+	if got := makefileTestEnvPath(t, callerPath); !strings.HasSuffix(got, callerPath) || strings.Contains(got, "CommandLineTools") {
+		t.Errorf("TEST_ENV PATH = %q, want the caller's %q without another git", got, callerPath)
+	}
+}
+
+// makefileTestEnvPath returns the PATH that TEST_ENV gives a test process when
+// make itself runs with callerPath.
+func makefileTestEnvPath(t *testing.T, callerPath string) string {
+	t.Helper()
+	repoRoot := repoRoot(t)
+	makefile, err := os.ReadFile(filepath.Join(repoRoot, "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	testMakefile := filepath.Join(t.TempDir(), "Makefile")
+	content := string(makefile) + "\n.PHONY: print-test-env-path\nprint-test-env-path:\n\t@$(TEST_ENV) sh -c 'echo \"$$PATH\"'\n"
+	if err := os.WriteFile(testMakefile, []byte(content), 0o644); err != nil {
+		t.Fatalf("write test Makefile: %v", err)
+	}
+	cmd := makeCommand("--no-print-directory", "-f", testMakefile, "print-test-env-path")
+	cmd.Dir = repoRoot
+	cmd.Env = []string{
+		"PATH=" + filepath.Join(goEnvValue(t, "GOROOT"), "bin") + ":" + callerPath,
+		"HOME=" + t.TempDir(),
+		"SHELL=/bin/sh",
+		"GOTOOLCHAIN=local",
+		// Go's test override keeps its asynchronous telemetry writer outside
+		// the temporary HOME, avoiding a race with TempDir cleanup.
+		"TEST_TELEMETRY_DIR=" + goEnvValue(t, "GOTELEMETRYDIR"),
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("make print-test-env-path: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// gitWithXcodebuildDenied runs git from path under a HOME no git has seen, in
+// a sandbox that refuses to start xcodebuild. Apple's front then fails and
+// names xcodebuild; a git that never asks for it does not notice.
+func gitWithXcodebuildDenied(t *testing.T, path string) (string, error) {
+	t.Helper()
+	const profile = `(version 1)(allow default)(deny process-exec (regex #"/xcodebuild$"))`
+	cmd := testCommand("/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", "git --version")
+	cmd.Env = []string{"PATH=" + path, "HOME=" + t.TempDir()}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}

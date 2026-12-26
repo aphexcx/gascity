@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -691,6 +692,95 @@ func TestWatchDirs_WithRigPackV2Imports(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("watch dirs = %v, want rig PackV2 import dir %q", dirs, rigImportDir)
+	}
+}
+
+// The watcher asks for a reload only for the entries of the city root that
+// WatchTargets names, so they must be the ones whose change moves the revision,
+// no fewer and no more: a missing one is an edit that nobody loads, and one too
+// many is a reload that nobody asked for.
+func TestWatchTargetsCityRootEntriesAreTheRevisionsOwn(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"city.toml":           "include = [\"extra.toml\"]\n\n[workspace]\nname = \"demo\"\n",
+		"extra.toml":          "[providers.fixture]\ncommand = \"true\"\n",
+		"pack.toml":           "[pack]\nname = \"demo\"\nschema = 2\n\n[imports.local]\nsource = \"./local\"\n",
+		"packs.lock":          "schema = 1\n",
+		"notes.jsonl":         "{}\n",
+		"city.toml.bak":       "[workspace]\nname = \"old\"\n",
+		"README.md":           "# demo\n",
+		"local/pack.toml":     "[pack]\nname = \"local\"\nschema = 2\n",
+		"agents/a/agent.toml": "start_command = \"true\"\n",
+	}
+	for rel, content := range files {
+		writeFile(t, dir, rel, content)
+	}
+	load := func() (string, []string) {
+		t.Helper()
+		cfg, prov, err := LoadWithIncludes(fsys.OSFS{}, filepath.Join(dir, "city.toml"))
+		if err != nil {
+			t.Fatalf("LoadWithIncludes: %v", err)
+		}
+		for _, target := range WatchTargets(prov, cfg, dir) {
+			if target.Path == dir {
+				return Revision(fsys.OSFS{}, prov, cfg, dir), target.Entries
+			}
+		}
+		t.Fatal("the city root is no watch target")
+		return "", nil
+	}
+	_, entries := load()
+	named := make(map[string]bool)
+	for _, name := range entries {
+		named[name] = true
+	}
+	for _, name := range ConventionDiscoveryDirNames() {
+		if !named[name] {
+			t.Errorf("the convention folder %s is not among the entries %v", name, entries)
+		}
+	}
+	for rel, content := range files {
+		if strings.Contains(rel, "/") {
+			continue // below a folder with a target of its own
+		}
+		before, _ := load()
+		writeFile(t, dir, rel, content+"\n")
+		after, _ := load()
+		if moved := before != after; moved != named[rel] {
+			t.Errorf("%s: its change moves the revision = %v, among the entries = %v", rel, moved, named[rel])
+		}
+	}
+}
+
+// Linux reports a write to a linked file under the file's own name, not under
+// the link's. The file behind a config file therefore counts when it lies in
+// the city root; one that lies elsewhere is no entry of the root.
+func TestWatchTargetsNameTheFileBehindALinkedConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "city.toml", "[workspace]\nname = \"demo\"\n")
+	writeFile(t, dir, "pack.shared", "[pack]\nname = \"demo\"\nschema = 2\n")
+	writeFile(t, dir, "elsewhere/lock.shared", "schema = 1\n")
+	for link, file := range map[string]string{"pack.toml": "pack.shared", "packs.lock": filepath.Join("elsewhere", "lock.shared")} {
+		if err := os.Symlink(file, filepath.Join(dir, link)); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+	}
+	cfg, prov, err := LoadWithIncludes(fsys.OSFS{}, filepath.Join(dir, "city.toml"))
+	if err != nil {
+		t.Fatalf("LoadWithIncludes: %v", err)
+	}
+	named := make(map[string]bool)
+	for _, target := range WatchTargets(prov, cfg, dir) {
+		if target.Path == dir {
+			for _, name := range target.Entries {
+				named[name] = true
+			}
+		}
+	}
+	for name, want := range map[string]bool{"pack.toml": true, "pack.shared": true, "packs.lock": true, "lock.shared": false} {
+		if named[name] != want {
+			t.Errorf("%s among the entries = %v, want %v", name, named[name], want)
+		}
 	}
 }
 

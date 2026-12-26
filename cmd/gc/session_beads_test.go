@@ -5211,6 +5211,232 @@ func TestSyncSessionBeads_ProjectsSessionIDFlag(t *testing.T) {
 	}
 }
 
+// providerProjectionKeys are the provider name and the six family and
+// resume keys a successful provider resolution projects onto a session.
+var providerProjectionKeys = []string{
+	"provider", "provider_kind", "builtin_ancestor", "resume_flag", "resume_style", "resume_command", "session_id_flag",
+}
+
+// providerProjectionCase is a stored provider projection reconciled
+// against a resolution: want is the projection after (a missing key reads
+// empty) and family, when set, its provider family.
+type providerProjectionCase struct {
+	name     string
+	stored   map[string]string
+	resolved *config.ResolvedProvider
+	want     map[string]string
+	family   string
+}
+
+// providerProjectionCases are the cases of a session's provider projection
+// (#8539): a successful resolution is authoritative for all seven keys,
+// empties included; a nil one keeps all seven.
+func providerProjectionCases(t *testing.T) []providerProjectionCase {
+	t.Helper()
+	claudeMax := map[string]string{
+		"provider": "claude-max", "provider_kind": "claude", "builtin_ancestor": "claude",
+		"resume_flag": "--resume", "resume_style": "flag", "resume_command": "claude --resume", "session_id_flag": "--session-id",
+	}
+	// startCommand is the unnamed resolution of a start-command escape hatch.
+	startCommand := func(agent *config.Agent, ws *config.Workspace) *config.ResolvedProvider {
+		resolved, err := config.ResolveProvider(agent, ws, nil, nil)
+		if err != nil || resolved == nil || resolved.Name != "" {
+			t.Fatalf("ResolveProvider(start command) = %+v, %v; want an unnamed resolution", resolved, err)
+		}
+		return resolved
+	}
+	return []providerProjectionCase{
+		{
+			name: "AC-1/a codex wrapper switched to claude",
+			stored: map[string]string{
+				"provider": "codex-wrapped", "provider_kind": "codex", "builtin_ancestor": "codex", "resume_command": "codex resume {{.SessionKey}}",
+			},
+			resolved: &config.ResolvedProvider{Name: "claude", BuiltinAncestor: "claude", ResumeFlag: "--resume", ResumeStyle: "flag", SessionIDFlag: "--session-id"},
+			want:     map[string]string{"provider": "claude", "resume_flag": "--resume", "resume_style": "flag", "session_id_flag": "--session-id"},
+			family:   "claude",
+		},
+		{
+			name:     "AC-1/switched to a provider with no family or resume keys",
+			stored:   claudeMax,
+			resolved: &config.ResolvedProvider{Name: "plain-cli"},
+			want:     map[string]string{"provider": "plain-cli"},
+		},
+		{
+			name:     "AC-1/claude switched back to a codex wrapper",
+			stored:   map[string]string{"provider": "claude", "resume_flag": "--resume", "resume_style": "flag", "session_id_flag": "--session-id"},
+			resolved: &config.ResolvedProvider{Name: "codex-wrapped", BuiltinAncestor: "codex", ResumeCommand: "codex resume {{.SessionKey}}"},
+			want: map[string]string{
+				"provider": "codex-wrapped", "provider_kind": "codex", "builtin_ancestor": "codex", "resume_command": "codex resume {{.SessionKey}}",
+			},
+			family: "codex",
+		},
+		{
+			name: "AC-2/same provider, stale keys its config dropped",
+			stored: map[string]string{
+				"provider": "my-claude", "provider_kind": "claude", "builtin_ancestor": "claude",
+				"resume_flag": "--resume", "resume_style": "flag", "resume_command": "codex resume {{.SessionKey}}", "session_id_flag": "--session-id",
+			},
+			resolved: &config.ResolvedProvider{Name: "my-claude", BuiltinAncestor: "claude", ResumeFlag: "--resume", ResumeStyle: "flag"},
+			want: map[string]string{
+				"provider": "my-claude", "provider_kind": "claude", "builtin_ancestor": "claude", "resume_flag": "--resume", "resume_style": "flag",
+			},
+			family: "claude",
+		},
+		{
+			name: "AC-2/a row whose name already switched but whose family did not",
+			stored: map[string]string{
+				"provider": "claude", "provider_kind": "codex", "builtin_ancestor": "codex", "resume_command": "codex resume {{.SessionKey}}",
+			},
+			resolved: &config.ResolvedProvider{Name: "claude", BuiltinAncestor: "claude", ResumeFlag: "--resume", ResumeStyle: "flag"},
+			want:     map[string]string{"provider": "claude", "resume_flag": "--resume", "resume_style": "flag"},
+			family:   "claude",
+		},
+		{
+			name:     "AC-3/a nil resolution keeps all seven keys",
+			stored:   claudeMax,
+			resolved: nil,
+			want:     claudeMax,
+		},
+		{
+			name:     "AC-3/a converged row, its cleared keys empty or absent",
+			stored:   map[string]string{"provider": "my-claude", "provider_kind": "claude", "builtin_ancestor": "claude", "resume_flag": "--resume", "resume_command": ""},
+			resolved: &config.ResolvedProvider{Name: "my-claude", BuiltinAncestor: "claude", ResumeFlag: "--resume"},
+			want:     map[string]string{"provider": "my-claude", "provider_kind": "claude", "builtin_ancestor": "claude", "resume_flag": "--resume"},
+		},
+		{
+			name:     "AC-4/an agent start command with its own resume command",
+			stored:   claudeMax,
+			resolved: startCommand(&config.Agent{Name: "worker", StartCommand: "run-worker", ResumeCommand: "run-worker --resume {{.SessionKey}}"}, nil),
+			want:     map[string]string{"resume_command": "run-worker --resume {{.SessionKey}}"},
+		},
+		{
+			name:     "AC-4/a workspace start command",
+			stored:   claudeMax,
+			resolved: startCommand(&config.Agent{Name: "worker"}, &config.Workspace{StartCommand: "run-city"}),
+			want:     map[string]string{},
+		},
+	}
+}
+
+// The shared projection helper's guards: a nil queue or a nil resolution is
+// a no-op, never a panic, and a nil resolution queues nothing (the
+// absent-resolution half of #8539's contract).
+func TestQueueChangedResolvedProviderSessionMetadataNilGuards(t *testing.T) {
+	existing := map[string]string{"provider": "claude", "provider_kind": "codex"}
+	queueChangedResolvedProviderSessionMetadata(existing, nil, &config.ResolvedProvider{Name: "omp"})
+	var queued []string
+	queueChangedResolvedProviderSessionMetadata(existing, func(k, _ string) { queued = append(queued, k) }, nil)
+	if len(queued) != 0 {
+		t.Fatalf("nil resolution queued %v, want nothing", queued)
+	}
+}
+
+// syncProviderProjection creates a worker session bead, overwrites its
+// provider projection with stored (a missing key stored empty), syncs it
+// under resolved and returns the bead's metadata; a second sync under the
+// same resolution must write nothing.
+func syncProviderProjection(t *testing.T, stored map[string]string, resolved *config.ResolvedProvider) map[string]string {
+	t.Helper()
+	cs := &countingStore{Store: beads.NewMemStore()}
+	clk := &clock.Fake{Time: time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)}
+	sp := runtime.NewFake()
+	_ = sp.Start(context.TODO(), "worker", runtime.Config{Command: "run-worker"})
+	ds := map[string]TemplateParams{"worker": {TemplateName: "worker", Command: "run-worker"}}
+	var stderr bytes.Buffer
+	syncSessionBeads("", cs, ds, sp, allConfiguredDS(ds), nil, clk, &stderr, false)
+	created := allSessionBeads(t, cs)
+	if len(created) != 1 {
+		t.Fatalf("expected 1 bead after the create tick, got %d", len(created))
+	}
+	overlay := make(map[string]string, len(providerProjectionKeys))
+	for _, k := range providerProjectionKeys {
+		overlay[k] = stored[k]
+	}
+	if err := cs.SetMetadataBatch(created[0].ID, overlay); err != nil {
+		t.Fatalf("SetMetadataBatch(stored projection): %v", err)
+	}
+
+	ds["worker"] = TemplateParams{TemplateName: "worker", Command: "run-worker", ResolvedProvider: resolved}
+	clk.Advance(time.Minute)
+	syncSessionBeads("", cs, ds, sp, allConfiguredDS(ds), nil, clk, &stderr, false)
+	got := allSessionBeads(t, cs)[0].Metadata
+
+	writesBefore := cs.writes
+	clk.Advance(time.Minute)
+	syncSessionBeads("", cs, ds, sp, allConfiguredDS(ds), nil, clk, &stderr, false)
+	if cs.writes != writesBefore {
+		t.Errorf("an unchanged sync wrote metadata (%d -> %d writes); the projection must be diff-gated (#1205)", writesBefore, cs.writes)
+	}
+	if stderr.Len() > 0 {
+		t.Fatalf("unexpected stderr: %s", stderr.String())
+	}
+	return got
+}
+
+// TestSyncSessionBeads_ProviderProjectionClearsMissingFields guards #8539:
+// existing-session sync makes a successful provider resolution authoritative
+// for all seven keys, so a key the resolved provider leaves empty clears
+// instead of keeping the previous provider's value; a nil resolution keeps
+// all seven stored keys.
+func TestSyncSessionBeads_ProviderProjectionClearsMissingFields(t *testing.T) {
+	for _, tc := range providerProjectionCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			got := syncProviderProjection(t, tc.stored, tc.resolved)
+			for _, k := range providerProjectionKeys {
+				if got[k] != tc.want[k] {
+					t.Errorf("%s = %q after sync, want %q", k, got[k], tc.want[k])
+				}
+			}
+			if tc.family != "" {
+				if family := session.ProviderFamilyFromMetadata(got, ""); family != tc.family {
+					t.Errorf("provider family = %q after sync, want %q", family, tc.family)
+				}
+			}
+		})
+	}
+}
+
+// TestStartAfterProviderSwitchNamesTheLiveFamily: a session moved off a codex
+// wrapper starts with GC_PROVIDER naming the provider it now runs. Nudge
+// delivery picks the prompt it looks for from that variable: a Claude session
+// that still says codex has every nudge held as an unreadable composer, and a
+// restart alone copied the stale family into the new runtime.
+func TestStartAfterProviderSwitchNamesTheLiveFamily(t *testing.T) {
+	claude := &config.ResolvedProvider{Name: "claude", BuiltinAncestor: "claude", ResumeFlag: "--resume", ResumeStyle: "flag"}
+	for _, tc := range []struct {
+		name     string
+		stored   map[string]string
+		resolved *config.ResolvedProvider
+		want     string
+	}{
+		{"switched now", map[string]string{"provider": "codex-wrapped", "provider_kind": "codex", "builtin_ancestor": "codex"}, claude, "claude"},
+		{"name switched earlier, family left stale", map[string]string{"provider": "claude", "provider_kind": "codex", "builtin_ancestor": "codex"}, claude, "claude"},
+		{"to a claude wrapper", map[string]string{"provider": "codex-wrapped", "provider_kind": "codex", "builtin_ancestor": "codex"}, &config.ResolvedProvider{Name: "claude-wrapped", BuiltinAncestor: "claude"}, "claude"},
+		{"claude to a codex wrapper", map[string]string{"provider": "claude"}, &config.ResolvedProvider{Name: "codex-wrapped", BuiltinAncestor: "codex"}, "codex"},
+		// A start command names no provider: with GC_PROVIDER unset, delivery
+		// recognizes the pane by its program instead of by the last provider.
+		{"a claude wrapper to a start command", map[string]string{"provider": "claude-max", "provider_kind": "claude", "builtin_ancestor": "claude"}, &config.ResolvedProvider{Command: "claude"}, ""},
+		{"a codex wrapper to a start command", map[string]string{"provider": "codex-wrapped", "provider_kind": "codex", "builtin_ancestor": "codex"}, &config.ResolvedProvider{Command: "claude"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synced := syncProviderProjection(t, tc.stored, tc.resolved)
+			candidate, cfg, store := newOptionSessionWithWork(t, tc.resolved, "run-worker", nil)
+			patch := session.MetadataPatch{}
+			for _, k := range providerProjectionKeys {
+				patch[k] = synced[k]
+			}
+			candidate.info = candidate.info.ApplyPatch(patch)
+			prepared, _, err := buildPreparedStart(candidate, cfg, store)
+			if err != nil {
+				t.Fatalf("buildPreparedStart: %v", err)
+			}
+			if got, set := prepared.cfg.Env["GC_PROVIDER"]; got != tc.want || set != (tc.want != "") {
+				t.Fatalf("GC_PROVIDER = %q (set %v) at start, want %q", got, set, tc.want)
+			}
+		})
+	}
+}
+
 func TestSyncSessionBeadsWithSnapshot_RefreshesMissingNamedSessionFromStore(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
