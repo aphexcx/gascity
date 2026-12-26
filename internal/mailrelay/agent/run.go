@@ -116,13 +116,16 @@ type receiver struct {
 	tells   *teller
 	status  *board
 	log     eventLog
+	// layoutsDue asks keepLayouts for a put of the layout record now.
+	layoutsDue chan struct{}
 }
 
 // Run publishes the city's newest key statement and then keeps one read
 // open at the relay, filing each mail through the city's own API before it
-// moves the place, and beside that telling the recipients through gc. With a
-// door it also takes gc's mail sends to peers, from before the statement is
-// published. It returns nil when ctx ends.
+// moves the place, and beside that telling the recipients through gc and
+// keeping the city's layout record at the relay. With a door it also takes
+// gc's mail sends to peers, from before the statement is published. It
+// returns nil when ctx ends.
 func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	if err := s.checkRun(); err != nil {
 		return err
@@ -214,6 +217,8 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	if err := r.publish(ctx); err != nil {
 		return err
 	}
+	stopLayouts := r.keepLayouts(ctx)
+	defer stopLayouts()
 	r.loop(ctx)
 	finish()
 	r.log.printf("stop place=%d", r.in.place)
@@ -305,6 +310,7 @@ func (r *receiver) republish(ctx context.Context) bool {
 	switch {
 	case err == nil && code == http.StatusNoContent:
 		r.log.printf("published key-id=%s issued=%d", r.ring.newest.KeyID, r.ring.newest.Issued)
+		r.layoutsAgain()
 		return true
 	case ctx.Err() != nil:
 		return false

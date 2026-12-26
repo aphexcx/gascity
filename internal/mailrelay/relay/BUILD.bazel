@@ -23,6 +23,7 @@ go_library(
 go_test(
     name = "relay_test",
     srcs = [
+        "layouts_test.go",
         "pairs_test.go",
         "registry_test.go",
         "relay_test.go",

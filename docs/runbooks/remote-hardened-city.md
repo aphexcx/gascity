@@ -485,6 +485,46 @@ tries, before downgrading. An older agent does not make them.
 Remove the `door-notify` and `tell-limit` settings from the downgraded agent's
 configuration. Older agents reject unknown settings.
 
+#### See which mail layouts a peer reads
+
+An agent cannot read a mail in a layout it does not know, and the sender never
+hears of it. So each city's relay agent publishes a **layout record**: the names
+of the mail layouts it reads and the largest envelope it takes, signed with the
+city's signing key. The relay hands the record to the city's peers under the
+same pair rule as the key statement. A sender may use a newer layout only for a
+peer whose live record names it. Today the only name is `mail-v1`, the layout
+every agent reads, so no mail changes yet.
+
+A record lives for one hour, and the agent renews it every 15 minutes. A sender
+takes any doubt as a no: no record, one that has run out, a signature that is
+not the pinned key's, one older than the last seen, or no answer from the relay.
+
+| The agent's log says | Meaning |
+|---|---|
+| `layouts-published` | The relay holds this city's record. Renewals are not logged. |
+| `layouts-unpublished reason=no-route` | The relay is older than layout records. The agent tries again every 15 minutes, and mail runs as before. |
+| `layouts-unpublished` with another reason or status | The relay did not take the record. The agent tries again, and mail runs as before. |
+
+The health answer on the agent's `socket` lists every pinned peer under
+`peer_layouts`, as of the agent's last look, at most 15 minutes ago:
+
+```bash
+curl --silent --unix-socket /path/to/agent.sock http://agent/healthz | jq .peer_layouts
+```
+
+Upgrade the relay first, then the agents in any order. An agent upgraded before
+its relay publishes its record within 15 minutes of the relay's upgrade.
+
+- **Rolling an agent back** needs no step for the record. Every agent publishes
+  its key statement when it starts, and that ends the city's record at once.
+- **Rolling the relay back** leaves every peer without a record, so senders keep
+  to the layout every agent reads. The older relay opens the same store.
+
+One gap stays: a mail already sent in a newer layout when its receiver is rolled
+back. The older agent cannot read it. Before rolling a receiver back, stop
+sending it mail in the newer layout and let the upgraded agent finish filing
+what is queued.
+
 ## 6. Failure and resume recipes
 
 The CLI prints these recipes itself; here is what each means.

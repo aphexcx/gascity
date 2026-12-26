@@ -231,23 +231,42 @@ func ensureStateDir(dir string) error {
 
 // peerStatement returns the newest key statement seen for a peer.
 func peerStatement(stateDir, peer string) ([]byte, bool, error) {
-	data, err := os.ReadFile(filepath.Join(stateDir, peersDir, peer+statementSuffix))
+	return readSeen(stateDir, peer, statementSuffix, "key statement")
+}
+
+func savePeerStatement(stateDir, peer string, wire []byte) error {
+	return saveSeen(stateDir, peer, statementSuffix, "key statement", wire)
+}
+
+// peerLayoutRecord returns the newest layout record seen for a peer.
+func peerLayoutRecord(stateDir, peer string) ([]byte, bool, error) {
+	return readSeen(stateDir, peer, layoutsSuffix, "layout record")
+}
+
+func savePeerLayoutRecord(stateDir, peer string, wire []byte) error {
+	return saveSeen(stateDir, peer, layoutsSuffix, "layout record", wire)
+}
+
+// readSeen returns the newest signed bytes of one kind seen for a peer. The
+// suffix names the kind's file and what names the kind in an error.
+func readSeen(stateDir, peer, suffix, what string) ([]byte, bool, error) {
+	data, err := os.ReadFile(filepath.Join(stateDir, peersDir, peer+suffix))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("reading peer key statement: %w", err)
+		return nil, false, fmt.Errorf("reading peer %s: %w", what, err)
 	}
 	wire, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
 	if err != nil {
-		return nil, false, fmt.Errorf("peer key statement for %s: %w", peer, err)
+		return nil, false, fmt.Errorf("peer %s for %s: %w", what, peer, err)
 	}
 	return wire, true, nil
 }
 
-func savePeerStatement(stateDir, peer string, wire []byte) error {
-	if err := writeFile(filepath.Join(stateDir, peersDir), peer+statementSuffix, encodeLine(wire), privateFileMode, true); err != nil {
-		return fmt.Errorf("saving peer key statement: %w", err)
+func saveSeen(stateDir, peer, suffix, what string, wire []byte) error {
+	if err := writeFile(filepath.Join(stateDir, peersDir), peer+suffix, encodeLine(wire), privateFileMode, true); err != nil {
+		return fmt.Errorf("saving peer %s: %w", what, err)
 	}
 	return nil
 }
