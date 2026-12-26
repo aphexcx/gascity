@@ -19,22 +19,33 @@ gc bd create "title" --rig <rig-name>   # Create in rig's database
 gc bd list --rig <rig-name>             # List rig's beads
 ```
 
-Running `gc bd` from the city root without `--rig` targets the city-level
-store only when no stronger scope signal applies. Gas City also auto-detects
-scope from a bead ID prefix, `GC_RIG`, or an enclosing rig/worktree. Use
-`gc bd --city <city-path> ...` when HQ is required and `gc bd --rig
-<rig-name> ...` when a rig is required. Use `gc rig list` to find configured
-rig names and paths.
+`gc bd` answers from one store per command. The first match picks it:
+
+1. `--rig <rig-name>`: that rig's store.
+2. `--city <city-path>`: the city (HQ) store.
+3. The ID of an existing bead as an argument of its own, as in `show <id>` or
+   `--parent <id>` (not `--parent=<id>`): the store that holds it.
+4. `-C <dir>` or `--directory <dir>`, with the directory in a rig: that rig's
+   store.
+5. `GC_RIG`, which every rig agent has set: that rig's store. A name that is no
+   rig of this city is skipped with a warning.
+6. The current directory, when it is in a rig: that rig's store.
+7. The city (HQ) store.
+
+A directory is in a rig when it lies under the rig's path, or under the city in
+a tree whose `.beads/redirect` names the rig's `.beads`. Any other worktree of
+the rig does not count.
+
+So in a rig agent a bare `gc bd create "title"` lands in the agent's own rig,
+whatever the current directory is. Without `GC_RIG`, the same command in such a
+worktree lands in the city store. Pass `--rig` or `--city` when the store
+matters. Use `gc rig list` to find configured rig names and paths.
 
 ## Convention
 
-The canonical location for rigs is `<city-root>/rigs/<rig-name>`. Always
-use this path unless the user explicitly provides an alternative. Do not
-create rigs at the city root or as siblings of the city directory.
-
-If the user asks to create a rig but does not specify where, **ask them**
-before proceeding: confirm the `rigs/` convention and offer the choice of
-a custom path. Do not silently pick a location.
+Put a new rig at `<city-root>/rigs/<rig-name>` and say so, unless the user names
+another path. Do not choose the city root or a sibling of the city directory
+yourself.
 
 ## Adding and listing
 

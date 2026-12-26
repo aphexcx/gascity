@@ -19,6 +19,14 @@ rig it belongs to.
 
 Use `gc rig list` to see rig names, paths, and prefixes.
 
+Every `gc bd` command uses the first store that matches: the rig given with
+`--rig`, the city (HQ) store with `--city`, the store that holds a bead ID given
+as an argument (`--parent <id>` counts), the rig that `-C <dir>` is in, the rig
+named by `GC_RIG`, the rig the current directory is in, the city store. Every
+rig agent has `GC_RIG` set, so its bare `gc bd create` lands in its own rig
+whatever the current directory is. The `gc-rigs` skill says when a directory is
+in a rig.
+
 ## Creating work
 
 **Use `--rig` to create beads in the right database.** If the work will
@@ -27,7 +35,7 @@ be dispatched to a rig-scoped agent, create the bead in that agent's rig:
 ```
 gc bd create "title" --rig frontend         # Create in frontend's db (fe- prefix)
 gc bd create "title" --rig beads            # Create in beads db (be- prefix)
-gc bd create "title"                        # Create in current directory's .beads/
+gc bd create "title"                        # Create in the store the order above gives
 gc bd create "title" -t bug                 # Create with type
 gc bd create "title" --label priority=high  # Create with labels
 gc bd create "title" --no-owner-label       # Federated city: skip the owner:<identity> stamp
@@ -46,7 +54,7 @@ default; `--apply` to write).
 ## Finding work
 
 ```
-gc bd list                                # List beads in current .beads/
+gc bd list                                # List beads in the store the order above gives
 gc bd list --rig <rigname>                # List beads in a specific rig
 gc bd ready                               # List beads available for claiming
 gc bd ready --label role:worker           # Filter by label
