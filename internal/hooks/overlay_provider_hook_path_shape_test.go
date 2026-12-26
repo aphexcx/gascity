@@ -1,17 +1,28 @@
 package hooks
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	iofs "io/fs"
 	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
+
+// claudeHookPrefix opens every line of the Claude template: the home folders
+// behind $PATH, then a guard that drops a GC_BIN no one can run, so that
+// "${GC_BIN:-gc}" finds the gc on PATH instead of failing on a dead path.
+const claudeHookPrefix = canonicalGCPathPrefixAppend + `{ [ -x "${GC_BIN:-}" ] || unset GC_BIN; } && `
 
 // TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar expresses the
 // acceptance criteria for ga-5korc0: the codex, copilot, and antigravity
@@ -52,8 +63,9 @@ func TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 }
 
 // TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar holds the Claude
-// template to the shape the overlay providers use. It walks every event of the
-// embedded file, so a hook line added later is held too.
+// template to the shape the overlay providers use, with the GC_BIN guard behind
+// the PATH export. It walks every event of the embedded file, so a hook line
+// added later is held too.
 func TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 	data, err := readEmbedded()
 	if err != nil {
@@ -66,6 +78,118 @@ func TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 	for _, line := range lines {
 		for _, fault := range hookCommandShapeFaults(line.Command) {
 			t.Errorf("%s: %s\n line: %s", line.Where, fault, line.Command)
+		}
+	}
+}
+
+// TestClaudeTemplateHookCommandsFindGC runs every hook line of the embedded
+// Claude template with sh and asks which gc answered, and with which arguments.
+// Each gc is a stand-in that writes down its own path and its arguments. PATH and
+// HOME name temp folders only and nothing else is in the environment, so no real
+// gc can be reached.
+func TestClaudeTemplateHookCommandsFindGC(t *testing.T) {
+	wantArgs := map[string][]string{
+		"PreCompact[0].hooks[0]":       {"handoff", "--auto", "context cycle"},
+		"SessionStart[0].hooks[0]":     {"prime", "--hook", "--hook-format", "codex"},
+		"SessionStart[1].hooks[0]":     {"hook", "run", "--timeout", "5s", "--timeout-exit-code", "0", "--optional-pack", "--", "slack", "context-reset"},
+		"UserPromptSubmit[0].hooks[0]": {"hook", "run", "--timeout", "15s", "--timeout-exit-code", "0", "--", "nudge", "drain", "--inject"},
+		"UserPromptSubmit[0].hooks[1]": {"hook", "run", "--timeout", "15s", "--timeout-exit-code", "0", "--", "mail", "check", "--inject"},
+	}
+	data, err := readEmbedded()
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
+	lines := claudeHookLines(t, data)
+	if len(lines) != len(wantArgs) {
+		t.Fatalf("the Claude template has %d hook lines and this test knows the arguments of %d", len(lines), len(wantArgs))
+	}
+
+	// The blank in the folder's name makes an unquoted expansion fail.
+	root := filepath.Join(t.TempDir(), "two words")
+	calls := filepath.Join(root, "calls")
+	folder := func(name string) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	standIn := func(name string, mode os.FileMode) string {
+		t.Helper()
+		path := filepath.Join(folder(name), "gc")
+		script := "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" >> " + shellquote.Quote(calls) + "\n"
+		if err := os.WriteFile(path, []byte(script), mode); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	pinned := standIn("pinned", 0o755)
+	notRunnable := standIn("not runnable", 0o644)
+	gone := filepath.Join(root, "gone", "gc")
+	first := standIn("first", 0o755)
+	second := standIn("second", 0o755)
+	standIn("home/go/bin", 0o755)
+
+	twoOnPath := []string{
+		"PATH=" + filepath.Dir(first) + string(os.PathListSeparator) + filepath.Dir(second),
+		"HOME=" + filepath.Join(root, "home"),
+	}
+	nowhere := []string{"PATH=" + folder("empty"), "HOME=" + folder("empty home")}
+
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want string // the gc that answers; "" when none can
+	}{
+		{"a GC_BIN runs", append(slices.Clone(twoOnPath), "GC_BIN="+pinned), pinned},
+		{"b GC_BIN is gone", append(slices.Clone(twoOnPath), "GC_BIN="+gone), first},
+		{"b GC_BIN cannot be run", append(slices.Clone(twoOnPath), "GC_BIN="+notRunnable), first},
+		{"c GC_BIN is unset", twoOnPath, first},
+		{"c GC_BIN is empty", append(slices.Clone(twoOnPath), "GC_BIN="), first},
+		{"d no gc and GC_BIN is unset", nowhere, ""},
+		{"d no gc and GC_BIN is gone", append(slices.Clone(nowhere), "GC_BIN="+gone), ""},
+	} {
+		for _, line := range lines {
+			t.Run(tc.name+"/"+line.Where, func(t *testing.T) {
+				args, known := wantArgs[line.Where]
+				if !known {
+					t.Fatalf("this test does not know the arguments of the line: %s", line.Command)
+				}
+				if err := os.RemoveAll(calls); err != nil {
+					t.Fatal(err)
+				}
+				var stderr bytes.Buffer
+				cmd := exec.Command("/bin/sh", "-c", line.Command)
+				cmd.Env = tc.env
+				cmd.Dir = root
+				cmd.Stderr = &stderr
+				runErr := cmd.Run()
+				called, err := os.ReadFile(calls)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+
+				if tc.want == "" {
+					var exit *exec.ExitError
+					if !errors.As(runErr, &exit) {
+						t.Errorf("the hook ended with %v, want an exit code that is not 0", runErr)
+					}
+					if !strings.Contains(stderr.String(), "gc: ") {
+						t.Errorf("stderr = %q, want the shell's message about gc", stderr.String())
+					}
+					if len(called) != 0 {
+						t.Errorf("a gc answered: %q", called)
+					}
+					return
+				}
+				if runErr != nil {
+					t.Errorf("the hook ended with %v, want exit 0; stderr: %s", runErr, stderr.String())
+				}
+				if want := strings.Join(append([]string{tc.want}, args...), "\n") + "\n"; string(called) != want {
+					t.Errorf("the gc that answered and its arguments\n got:  %q\n want: %q", called, want)
+				}
+			})
 		}
 	}
 }
@@ -109,12 +233,13 @@ var plainGC = regexp.MustCompile(`\bgc\b`)
 
 // hookCommandShapeFaults says what is wrong with the way a managed hook command
 // finds gc. The session's start puts the running gc in GC_BIN; a plain gc, or a
-// home folder ahead of $PATH, lets another gc on the machine answer instead.
+// home folder ahead of $PATH, lets another gc on the machine answer instead, and
+// without the guard a GC_BIN that is gone stops the hook.
 func hookCommandShapeFaults(command string) []string {
 	var faults []string
-	body, ok := strings.CutPrefix(command, canonicalGCPathPrefixAppend)
+	body, ok := strings.CutPrefix(command, claudeHookPrefix)
 	if !ok || strings.Contains(body, "PATH=") {
-		faults = append(faults, "does not set PATH once, at its start, with the home folders behind $PATH")
+		faults = append(faults, "does not start with the PATH export and the GC_BIN guard, once: "+claudeHookPrefix)
 	}
 	rest := strings.ReplaceAll(body, managedGCBinInvocation, "")
 	if rest == body {

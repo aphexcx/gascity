@@ -187,6 +187,15 @@ func TestInstallClaude(t *testing.T) {
 	if !strings.Contains(s, "SessionStart") {
 		t.Error("claude settings should contain SessionStart hook")
 	}
+	lines := claudeHookLines(t, runtimeData)
+	if len(lines) != 5 {
+		t.Errorf("fresh claude settings hold %d hook lines, want 5", len(lines))
+	}
+	for _, line := range lines {
+		if !strings.HasPrefix(line.Command, claudeHookPrefix) {
+			t.Errorf("%s does not start with %q: %s", line.Where, claudeHookPrefix, line.Command)
+		}
+	}
 	sessionStartCommand := claudeHookCommand(t, runtimeData, "SessionStart")
 	if !strings.Contains(sessionStartCommand, managedGCBinInvocation+" prime --hook --hook-format codex") {
 		t.Error("claude SessionStart hook should contain gc prime --hook --hook-format codex")
@@ -240,8 +249,8 @@ func TestInstallClaude(t *testing.T) {
 func TestInstallClaudeSessionStartContextReset(t *testing.T) {
 	fs := fsys.NewFake()
 	const path = "/city/.gc/settings.json"
-	const startup = canonicalGCPathPrefixAppend + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart ` + managedGCBinInvocation + ` prime --hook --hook-format codex`
-	const reset = canonicalGCPathPrefixAppend + managedGCBinInvocation + ` hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset`
+	const startup = claudeHookPrefix + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart ` + managedGCBinInvocation + ` prime --hook --hook-format codex`
+	const reset = claudeHookPrefix + managedGCBinInvocation + ` hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset`
 	for _, phase := range []string{"install", "reinstall"} {
 		if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
 			t.Fatalf("%s: %v", phase, err)
@@ -363,12 +372,18 @@ func claudeCommands(t *testing.T, settings string) []string {
 }
 
 // assertNoManagedClaudeLineTwice fails when one event runs the same managed gc
-// call twice, whichever way each copy finds gc.
+// call twice, whichever way each copy finds gc, and when it can read no managed
+// call at all.
 func assertNoManagedClaudeLineTwice(t *testing.T, settings []byte) {
 	t.Helper()
 	seen := map[string]string{}
 	for _, line := range claudeHookLines(t, settings) {
-		_, _, _, args, ok := parseManagedGCCommand(line.Command)
+		command := line.Command
+		// parseManagedGCCommand does not read the template's GC_BIN guard.
+		if rest, guarded := strings.CutPrefix(command, claudeHookPrefix); guarded {
+			command = canonicalGCPathPrefixAppend + rest
+		}
+		_, _, _, args, ok := parseManagedGCCommand(command)
 		if !ok {
 			continue
 		}
@@ -377,6 +392,9 @@ func assertNoManagedClaudeLineTwice(t *testing.T, settings []byte) {
 			t.Errorf("%s runs at %s and at %s", call, first, line.Where)
 		}
 		seen[call] = line.Where
+	}
+	if len(seen) == 0 {
+		t.Error("read no managed gc line in the settings; this check has lost its subject")
 	}
 }
 
