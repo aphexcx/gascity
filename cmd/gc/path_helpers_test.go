@@ -118,7 +118,7 @@ func clearInheritedBeadsEnv(t *testing.T) {
 //
 // The scan reads the machine's process list, so it can only name suspects: a
 // config path under one of paths fails the test. It ends a suspect only when
-// this run recorded starting it (reapRecordedDoltTestPIDs).
+// this run can show that it started it (reapRecordedDoltTestPIDs).
 func requireNoLeakedDoltAfterForPaths(t *testing.T, paths ...string) {
 	t.Helper()
 	requireNoLeakedDoltAfterWithFilterAndReaper(t, discoverDoltProcesses, func(configPath string) bool {
@@ -314,7 +314,7 @@ func (g *doltLeakGuardedTestingM) installSignalHandler() func() {
 	go func() {
 		select {
 		case sig := <-signals:
-			fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: received %s; ending the dolt processes this run recorded before exit\n", sig) //nolint:errcheck
+			fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: received %s; ending the dolt processes that this run can show it started\n", sig) //nolint:errcheck
 			reapRecordedDoltTestProcesses()
 			g.reportDoltProcessesUnderRoots("signal")
 			g.cleanupTemporaryPaths()
@@ -539,9 +539,13 @@ func diffDoltProcessSnapshots(initial, final map[int]DoltProcInfo) []DoltProcInf
 	return leaked
 }
 
+// doltTestProcessNotShown is what the guard says about a process that
+// doltTestProcessRecorded does not vouch for.
+const doltTestProcessNotShown = "this run cannot show that it started it; left running"
+
 func writeDoltLeakReport(w io.Writer, procs []DoltProcInfo) {
 	for _, proc := range procs {
-		note := "no record that this run started it; left running"
+		note := doltTestProcessNotShown
 		if doltTestProcessRecorded(proc.PID) {
 			note = "started by this run; ending it"
 		}
@@ -549,41 +553,54 @@ func writeDoltLeakReport(w io.Writer, procs []DoltProcInfo) {
 	}
 }
 
-// reapRecordedDoltTestProcesses ends the servers this run recorded and that
-// still run, each with its watchdog. A record outlives a server that was
-// stopped in the ordinary way, and it names the watchdog by number alone. The
-// watchdog ends with its server, so by now that number may be somebody else's:
-// the records of ended servers go first.
+// reapRecordedDoltTestProcesses ends the servers this run started and that still
+// run. A record outlives a server that was stopped in the ordinary way, so its
+// number may be somebody else's by now: a process that the record does not vouch
+// for is named and left running. The record holds no start time for the server's
+// watchdog, so the watchdog gets no signal. It ends by itself with its server.
 func reapRecordedDoltTestProcesses() {
-	managedDoltTestProcessRegistry.Range(func(key, _ any) bool {
-		if pid, ok := key.(int); !ok || !pidAlive(pid) || !doltTestProcessRecorded(pid) {
+	managedDoltTestProcessRegistry.Range(func(key, value any) bool {
+		pid, _ := key.(int)
+		started, _ := value.(managedDoltStartedProcess)
+		switch {
+		case !pidAlive(pid):
 			managedDoltTestProcessRegistry.Delete(key)
+		case !doltTestProcessRecorded(pid):
+			fmt.Fprintf(os.Stderr, "cmd/gc test dolt leak guard: recorded pid=%d: %s\n", pid, doltTestProcessNotShown) //nolint:errcheck
+			managedDoltTestProcessRegistry.Delete(key)
+		default:
+			started.WatchdogPID = 0
+			managedDoltTestProcessRegistry.Store(key, started)
 		}
 		return true
 	})
 	reapManagedDoltTestProcesses()
 }
 
-// doltTestProcessRecorded reports whether this run recorded starting the
-// process that pid names now. A record whose start identity no longer matches
-// belongs to a process that has exited and whose number was given out again.
+// doltTestProcessRecorded reports whether this run's record shows that it
+// started the process that pid names now: the record holds a start time, and the
+// same start time is read again now. managedDoltStartedPIDIdentityMatches is no
+// substitute. It also answers yes when either of the two is missing, which is
+// right for a child whose start has just failed and wrong for a number that was
+// recorded an hour ago.
 func doltTestProcessRecorded(pid int) bool {
-	value, ok := managedDoltTestProcessRegistry.Load(pid)
-	if !ok {
-		return false
-	}
+	value, _ := managedDoltTestProcessRegistry.Load(pid)
 	started, ok := value.(managedDoltStartedProcess)
-	return ok && managedDoltStartedPIDIdentityMatches(started)
+	return ok && sameReapProcessIdentity(
+		ReapTarget{StartTimeTicks: started.StartTimeTicks, StartIdentity: started.StartIdentity},
+		DoltProcInfo{StartTimeTicks: managedDoltTestReadStartTimeTicks(pid), StartIdentity: managedDoltTestReadStartIdentity(pid)},
+	)
 }
 
-// reapRecordedDoltTestPIDs ends those of pids that this run recorded starting,
-// and returns an error for each of the others, which it leaves running.
+// reapRecordedDoltTestPIDs ends those of pids that this run can show it started
+// (doltTestProcessRecorded), and returns an error for each of the others, which
+// it leaves running.
 func reapRecordedDoltTestPIDs(pids []int) []error {
 	var recorded []int
 	var errs []error
 	for _, pid := range pids {
 		if !doltTestProcessRecorded(pid) {
-			errs = append(errs, fmt.Errorf("pid %d: no record that this run started it; left running", pid))
+			errs = append(errs, fmt.Errorf("pid %d: %s", pid, doltTestProcessNotShown))
 			continue
 		}
 		recorded = append(recorded, pid)
