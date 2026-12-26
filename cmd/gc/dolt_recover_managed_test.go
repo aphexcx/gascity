@@ -774,6 +774,9 @@ type recoveryScript struct {
 	stopErr    error
 	startErr   error
 	restartErr error // health check after a start that succeeded
+
+	// How long each answer takes, for a test on a virtual clock.
+	queryTakes, healthTakes time.Duration
 }
 
 // Each attempt has fresh operations and a fresh report. Only the city on disk
@@ -786,6 +789,7 @@ func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltReco
 	var calls []string
 	ops := managedDoltRecoveryOps{
 		queryProbe: func(_, port, _ string) error {
+			defer func() { <-time.After(s.queryTakes) }()
 			if port != strconv.Itoa(f.port) && s.otherPort != (probeAnswer{}) {
 				return s.otherPort.err
 			}
@@ -794,6 +798,7 @@ func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltReco
 			return err
 		},
 		healthCheck: func(_, port, _ string) (managedDoltSQLHealthReport, error) {
+			defer func() { <-time.After(s.healthTakes) }()
 			if port != strconv.Itoa(f.port) && s.otherPort != (probeAnswer{}) {
 				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: s.otherPort.readOnly}, nil
 			}
@@ -936,6 +941,144 @@ func TestRecoverManagedDoltLastProbeStaysInsideTimeout(t *testing.T) {
 	})
 }
 
+// setStreak leaves a streak of that age on disk, none for zero, and returns
+// what the file holds.
+func (f *busyRecoveryFixture) setStreak(t *testing.T, age time.Duration) string {
+	t.Helper()
+	if age == 0 {
+		return ""
+	}
+	data := f.now.Add(-age).Format(time.RFC3339Nano) + "\n"
+	if err := os.WriteFile(f.stamp, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func (f *busyRecoveryFixture) checkStreak(t *testing.T, want string) {
+	t.Helper()
+	got, err := os.ReadFile(f.stamp)
+	if string(got) != want || (err != nil && !os.IsNotExist(err)) {
+		t.Errorf("busy streak = %q (read error %v), want %q", got, err, want)
+	}
+}
+
+// An answer that the recovery's own end cut off says nothing about the server.
+// It neither starts the busy minute nor ends it.
+func TestRecoverManagedDoltOutOfTimeLeavesTheBusyMinute(t *testing.T) {
+	const tooLate = time.Minute // The recovery itself has 30 s.
+	for _, tc := range []struct {
+		name       string
+		stalePort  bool // ask for a port that is not the server's
+		script     recoveryScript
+		streakAge  time.Duration
+		wantProbes int
+	}{
+		{
+			name:      "server not asked",
+			stalePort: true,
+			script:    recoveryScript{queryErrs: []error{nil}, otherPort: probeAnswer{readOnly: "false"}, queryTakes: tooLate},
+		},
+		{
+			name:       "query cut off",
+			script:     recoveryScript{queryErrs: []error{nil}, queryTakes: tooLate},
+			wantProbes: 1,
+		},
+		{
+			name:       "health check cut off",
+			script:     recoveryScript{queryErrs: []error{nil}, healthTakes: tooLate},
+			streakAge:  managedDoltBusyLimit / 2,
+			wantProbes: 1,
+		},
+		{
+			name: "health check of the last probe cut off",
+			script: recoveryScript{
+				queryErrs:  []error{context.DeadlineExceeded, nil},
+				queryTakes: managedDoltSQLCommandTimeout, healthTakes: tooLate,
+			},
+			streakAge:  2 * managedDoltBusyLimit,
+			wantProbes: 2,
+		},
+		{
+			// The failed query alone does not stop a server that has answered
+			// the next one.
+			name: "health check of the last probe cut off after a failed query",
+			script: recoveryScript{
+				queryErrs:  []error{errors.New("invalid connection"), nil},
+				queryTakes: 4 * time.Second, healthTakes: tooLate,
+			},
+			streakAge:  2 * managedDoltBusyLimit,
+			wantProbes: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			streak := f.setStreak(t, tc.streakAge)
+			if tc.stalePort {
+				tc.script.port = reserveRandomTCPPort(t)
+				// The server's record stays readable, but the search for a server
+				// that moved does not find it and reads no processes of this host.
+				moved := filepath.Join(f.city, "state.json")
+				if err := os.Rename(providerManagedDoltStatePath(f.city), moved); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("GC_DOLT_STATE_FILE", moved)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				calls, report, err := f.attempt(tc.script)
+				<-time.After(tooLate) // Let the late answer return inside the virtual clock.
+				if calls != "" || report.Busy || report.Healthy || f.probes != tc.wantProbes {
+					t.Errorf("calls=%q probes=%d report=%+v, want nothing done, not busy, %d probes", calls, f.probes, report, tc.wantProbes)
+				}
+				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "managed dolt recovery decision") {
+					t.Errorf("err = %v, want the recovery decision's deadline", err)
+				}
+				f.checkStreak(t, streak)
+			})
+		})
+	}
+}
+
+// A client that failed on its own side before the time was over still says so,
+// and leaves the reservation to a client that can judge.
+func TestRecoverManagedDoltClientFaultOutOfTimeLeavesTheBusyMinute(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	streak := f.setStreak(t, managedDoltBusyLimit/2)
+	if !reserveProviderRecover(f.city) {
+		t.Fatal("no reservation in a new city")
+	}
+	f.owned = func(int, managedDoltRuntimeLayout) (bool, error) {
+		<-time.After(time.Minute) // The recovery itself has 30 s.
+		return true, nil
+	}
+	fault := clientDialError(syscall.EADDRNOTAVAIL)
+	synctest.Test(t, func(t *testing.T) {
+		calls, report, err := f.attempt(recoveryScript{queryErrs: []error{nil}, healthErr: fault})
+		<-time.After(time.Minute) // Let the late inspection return inside the virtual clock.
+		if calls != "" || report.Busy || !errors.Is(err, fault) {
+			t.Errorf("calls=%q report=%+v err=%v, want nothing done and the client's own error", calls, report, err)
+		}
+		f.checkStreak(t, streak)
+	})
+	if !reserveProviderRecover(f.city) {
+		t.Error("a recovery that judged nothing kept the reservation")
+	}
+}
+
+// A server that lets every question run into its own limit is slow, not cut
+// off, as long as the recovery has time.
+func TestRecoverManagedDoltSlowAnswersInTimeCount(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	slow := recoveryScript{queryErrs: []error{context.DeadlineExceeded}, queryTakes: managedDoltSQLCommandTimeout}
+	synctest.Test(t, func(t *testing.T) {
+		f.recoverScript(t, slow, "")
+		f.checkStreak(t, f.now.Format(time.RFC3339Nano)+"\n")
+		f.now = f.now.Add(managedDoltBusyLimit + time.Nanosecond)
+		f.recoverScript(t, slow, "stop cleanup start publish")
+	})
+	f.checkNoStreak(t)
+}
+
 // A long write can hold up the health check's own write. The server answered
 // the query, so no number of such passes makes it a hung one, and no second
 // probe gets the chance to miss.
@@ -947,6 +1090,91 @@ func TestRecoverManagedDoltSlowHealthCheckIsNotHung(t *testing.T) {
 		f.checkNoStreak(t)
 		f.now = f.now.Add(managedDoltBusyLimit + time.Nanosecond)
 	}
+}
+
+// The one more probe before a stop is for every unproven error. A server that
+// answers it is left running.
+func TestRecoverManagedDoltLastProbeAfterAnyUnprovenError(t *testing.T) {
+	for name, first := range map[string]error{
+		"unknown error":    errors.New("invalid connection"),
+		"connection reset": clientDialError(syscall.ECONNRESET),
+		"server limit":     errors.New("Error 1040: Too many connections"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			if calls, report, err := f.attempt(recoveryScript{queryErrs: []error{first}}); calls != "" || !report.Busy {
+				t.Fatalf("first: calls=%q report=%+v err=%v, want busy", calls, report, err)
+			}
+			f.now = f.now.Add(managedDoltBusyLimit + time.Second)
+			calls, report, err := f.attempt(recoveryScript{queryErrs: []error{first, nil}, readOnly: "false"})
+			if calls != "publish" || f.probes != 2 || !report.Healthy || report.Restarted {
+				t.Fatalf("calls=%q probes=%d report=%+v err=%v, want one more probe and the server left running", calls, f.probes, report, err)
+			}
+			f.checkNoStreak(t)
+		})
+	}
+}
+
+// A server whose health check fails, not merely slowly, is restarted after the
+// minute, also when it is so slow that two probes do not fit into one recovery.
+func TestRecoverManagedDoltSlowFailingHealthCheckIsRestarted(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	failing := recoveryScript{
+		queryErrs: []error{nil}, healthErr: errors.New("Error 1105: cannot update manifest"),
+		queryTakes: 4 * time.Second, healthTakes: 12 * time.Second,
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var outcome []string
+		for range 3 {
+			calls, _, _ := f.attempt(failing)
+			<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
+			if calls != "" {
+				if calls != "stop cleanup start publish" || len(outcome) == 0 {
+					t.Fatalf("after %d recoveries: calls=%q, want one restart, and not before the minute", len(outcome), calls)
+				}
+				return
+			}
+			outcome = append(outcome, "nothing")
+			f.now = f.now.Add(managedDoltBusyLimit + time.Second)
+		}
+		t.Fatalf("three recoveries, 61 s apart, on a server that never passes its health check: %v", outcome)
+	})
+}
+
+// A failed health check that comes too late for one more probe, but before the
+// recovery's own end, is enough after the minute.
+func TestRecoverManagedDoltFailedHealthCheckNearTheEndCounts(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.setStreak(t, 2*managedDoltBusyLimit)
+	synctest.Test(t, func(t *testing.T) {
+		calls, report, err := f.attempt(recoveryScript{
+			queryErrs: []error{nil}, healthErr: errors.New("Error 1105: cannot update manifest"),
+			queryTakes: 4 * time.Second, healthTakes: 25 * time.Second, // The recovery itself has 30 s.
+		})
+		<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
+		if err != nil || calls != "stop cleanup start publish" || f.probes != 1 || !report.Healthy {
+			t.Fatalf("calls=%q probes=%d report=%+v err=%v, want a restart on the one answer", calls, f.probes, report, err)
+		}
+	})
+	f.checkNoStreak(t)
+}
+
+// After a failed query the last probe has all the time that is left. A server
+// that is healthy at the end of it is left running.
+func TestRecoverManagedDoltLastProbeAfterAFailedQueryHasTheWholeTime(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.setStreak(t, 2*managedDoltBusyLimit)
+	synctest.Test(t, func(t *testing.T) {
+		calls, report, err := f.attempt(recoveryScript{
+			queryErrs: []error{errors.New("invalid connection"), nil}, readOnly: "false",
+			queryTakes: 4 * time.Second, healthTakes: 21 * time.Second, // Healthy after 29 s of the recovery's 30 s.
+		})
+		<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
+		if err != nil || calls != "publish" || f.probes != 2 || !report.Healthy || report.Restarted {
+			t.Fatalf("calls=%q probes=%d report=%+v err=%v, want the server left running", calls, f.probes, report, err)
+		}
+	})
+	f.checkNoStreak(t)
 }
 
 func TestRecoverManagedDoltFailedRestartKeepsStreak(t *testing.T) {
