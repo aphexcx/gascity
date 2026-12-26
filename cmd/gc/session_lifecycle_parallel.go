@@ -1420,7 +1420,7 @@ func buildPreparedStartWithWorkDirResolver(
 	if triggerEnv := sessionTriggerBeadEnv(candidate.info); len(triggerEnv) > 0 {
 		agentCfg.Env = mergeEnv(agentCfg.Env, triggerEnv)
 	}
-	agentCfg.Env = git.ApplySSHKeepaliveEnv(agentCfg.Env, agentCfg.WorkDir)
+	agentCfg.Env = git.ApplySSHKeepaliveEnv(agentCfg.Env, git.LaneRepository(agentCfg.WorkDir, triggerLaneRigRoot(candidate, cityPath, cfg)))
 	agentCfg = runtime.SyncWorkDirEnv(agentCfg)
 	return &preparedStart{
 		fingerprintConfig:  fingerprintConfig,
@@ -1534,6 +1534,28 @@ func concretePoolTemplateWorkDirs(candidate startCandidate, cityPath string, cfg
 		return "", "", false, nil
 	}
 	return templateDir, concreteDir, true, nil
+}
+
+// triggerLaneRigRoot returns the root of the rig that a city pool's lane will
+// work in because its ticket lives there. Such a lane has no rig of its own, so
+// its GC_RIG_ROOT is empty and only the ticket says which repository pre_start
+// will make its worktree from. It returns "" when the lane has its own rig, or
+// when neither the agent's work_dir nor its pre_start names the ticket's rig.
+func triggerLaneRigRoot(candidate startCandidate, cityPath string, cfg *config.City) string {
+	if cfg == nil || candidate.tp.Env["GC_RIG_ROOT"] != "" {
+		return ""
+	}
+	rigRoot := rigRootForName(sessionTriggerRig(candidate.info, cfg.Rigs), cfg.Rigs)
+	cfgAgent := findAgentByTemplate(cfg, candidate.logicalTemplate(cfg))
+	if rigRoot == "" || cfgAgent == nil {
+		return ""
+	}
+	for _, template := range append([]string{cfgAgent.WorkDir}, cfgAgent.PreStart...) {
+		if strings.Contains(template, ".TriggerRig") {
+			return resolveAgentDirPath(cityPath, rigRoot)
+		}
+	}
+	return ""
 }
 
 func concretePoolPreparedIdentity(candidate startCandidate, cfg *config.City) string {
