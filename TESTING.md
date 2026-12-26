@@ -566,9 +566,9 @@ all-source audit while staying outside untagged and Small debt.
 <!-- BEGIN CHECKED TEST RESOURCE LEDGER -->
 | Ledger kind | Source scope | Resource baseline | Tracking owner | Invariant / resource owner | Migration | Expiry |
 | --- | --- | --- | --- | --- | --- | --- |
-| Audit baseline | all tracked test source | fixed_sleep: 487 calls / 180 files (historical regex census: 447 / 157) | ga-cp3hwi | tracked test source totals remain visible as audit evidence; ga-cp3hwi owns this point-in-time source census | P0.4a | 2026-12-31 |
+| Audit baseline | all tracked test source | fixed_sleep: 485 calls / 179 files (historical regex census: 447 / 157) | ga-cp3hwi | tracked test source totals remain visible as audit evidence; ga-cp3hwi owns this point-in-time source census | P0.4a | 2026-12-31 |
 | Audit baseline | all tracked test source | listener_helper: 68 calls / 27 files (historical regex census: 58 / 23) | ga-cp3hwi | all-source listener-helper call/file totals cannot drift without an explicit checked policy update; ga-cp3hwi owns this all-source audit; gf-beal owns the configured runtime capability refusal proof; tagged calls stay Large and receive no Medium exemption | P0.4c-listener-helper | 2026-12-31 |
-| Audit baseline | all tracked test source | subprocess: 739 calls / 217 files (historical regex census: 495 / 135) | ga-cp3hwi | tracked test source totals remain visible as audit evidence; ga-cp3hwi owns this point-in-time source census; gf-jzn owns the tagged private tmux client ownership proof; gf-6fw9 owns the tagged cross-process import-cache validation proof | P0.4a | 2026-12-31 |
+| Audit baseline | all tracked test source | subprocess: 738 calls / 217 files (historical regex census: 495 / 135) | ga-cp3hwi | tracked test source totals remain visible as audit evidence; ga-cp3hwi owns this point-in-time source census; gf-jzn owns the tagged private tmux client ownership proof; gf-6fw9 owns the tagged cross-process import-cache validation proof | P0.4a | 2026-12-31 |
 | Medium owner | `cmd/gc` package `main` | TestConfiguredTextRunnersExplicitCity: listener_helper | gf-beal | every configured runner retains its explicit city outside the city directory; the runtime capability runner owns its temporary listener and must refuse dirty configuration before executing the fixture | cache-execution-boundary | 2026-12-31 |
 | Medium owner | `cmd/gc` package `main` | TestGcBeadsBdProviderOwnedLifecycleUsesBdBoundary: subprocess | ga-p9iuv.30 | the provider-owned script boundary proof is a checked Medium subprocess owner; the test executes the copied provider script only with a test-owned BD executable and verifies its lifecycle delegation without a host service | GC6011 | 2026-12-31 |
 | Medium owner | `cmd/gc` package `main` | TestGcBeadsBdProviderOwnedRealLifecycleStopsOwnedProcesses: slow_process_gate, subprocess | ga-p9iuv.30 | the provider-owned BD lifecycle proof is a checked Medium process owner; the test runs the pinned real bd direct and proxied lifecycles under deadlines, records only provider-published identities, and stops its own scope before asserting those children are absent | GC6011 | 2026-12-31 |
@@ -770,6 +770,16 @@ make test-pkg PKG=./internal/doctor
 make test-pkg PKG=./internal/doctor RUN='^TestName$' COUNT=1
 ```
 
+The push hook uses this target. A package that reaches the timeout is reported
+as cut off and not as failed: the closing lines name the limit, the packages
+and tests that were running, how many tests had passed, and the load. They say
+`failed` instead when a test had failed as well. Both end the push. On a busy
+machine you can choose a longer limit, which those lines then name:
+
+```bash
+TEST_PKG_TIMEOUT=25m git push
+```
+
 For one package, shard top-level Go tests directly:
 
 ```bash
@@ -889,6 +899,11 @@ in packages containing staged Go files and leaves the edits unstaged. Review
 `git diff` before staging them and retrying the commit. `LINT_FLAGS` accepts
 additional linter options. The hook still formats and re-stages Go files
 before linting.
+
+`GC_PRECOMMIT=light` leaves lint and the other slow checks out of a commit, and
+`make check-range BASE=<sha>` runs all of them on the committed change. Lint
+then reports findings in the files that changed since `BASE`. See "Light
+commits" in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 The golangci configuration enables `govet` explicitly in both scopes.
 Golangci's `govet` execution is not assumed to be semantically equivalent to

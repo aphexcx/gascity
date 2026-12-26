@@ -50,9 +50,12 @@ func consentValueSet(value string) bool {
 	return value != "" && value != "0" && value != "false"
 }
 
-// refuseNativeOpenUnderMigrateConsent is the check both native open paths run
-// before they hand a store to the linked library.
-func refuseNativeOpenUnderMigrateConsent() error {
+// RefuseNativeOpenUnderMigrateConsent is the check both native open paths run
+// before they hand a store to the linked library: ErrNativeOpenMigrateConsent,
+// naming the variable, while either consent variable is set. It is exported
+// for an opener with checks of its own to run it first (the beads workspace
+// binding), so the consent refusal is not hidden behind them.
+func RefuseNativeOpenUnderMigrateConsent() error {
 	if reason, set := MigrateConsentEnvSet(); set {
 		return errors.Join(ErrNativeOpenMigrateConsent, errors.New(reason))
 	}

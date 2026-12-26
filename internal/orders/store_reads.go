@@ -194,68 +194,9 @@ func (s *Store) ClosedRunsForRetention() ([]OrderRun, error) {
 // stopped that way answers ctx's error with no runs. A store that answers in one
 // read is not cut in the middle of it.
 func (s *Store) ClosedRunsForRetentionContext(ctx context.Context) ([]OrderRun, error) {
-	var out []OrderRun
-	err := s.WalkClosedRunsForRetention(ctx, func(page []OrderRun) bool {
-		out = append(out, page...)
-		return true
-	})
-	if err != nil && len(beads.SkippedListRowIDs(err)) == 0 {
-		return nil, err
-	}
-	// Preserve the full read's historical newest-first ordering.
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].ID > out[j].ID
-		}
-		return out[i].CreatedAt.After(out[j].CreatedAt)
-	})
-	return out, err
-}
-
-// WalkClosedRunsForRetention visits disjoint batches of live closed runs
-// without an ordering guarantee. Returning false stops before the next read.
-// Backends without a closed-label cursor deliver a single complete batch.
-func (s *Store) WalkClosedRunsForRetention(ctx context.Context, visit func([]OrderRun) bool) error {
 	if s.store.Store == nil {
-		return nil
+		return nil, nil
 	}
-	pager := beads.LiveClosedLabelPager(s.store.Store)
-	if pager == nil {
-		runs, err := s.listClosedRunsForRetention(ctx)
-		if err == nil || len(beads.SkippedListRowIDs(err)) != 0 {
-			visit(runs)
-		}
-		return err
-	}
-	const limit = 256
-	var after string
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		page, err := pager.ReadClosedLabelPage(labelOrderTracking, after, limit)
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		runs := make([]OrderRun, 0, len(page))
-		for _, b := range page {
-			if b.ID <= after || b.Status != "closed" || !IsTrackingBead(b) {
-				return fmt.Errorf("invalid closed tracking row %q after %q", b.ID, after)
-			}
-			name, _ := NameFromTrackingBead(b)
-			runs = append(runs, decodeRun(name, b))
-			after = b.ID
-		}
-		if len(runs) == 0 || !visit(runs) || len(page) < limit {
-			return nil
-		}
-	}
-}
-
-func (s *Store) listClosedRunsForRetention(ctx context.Context) ([]OrderRun, error) {
 	query := beads.ListQuery{
 		Status:           "closed",
 		Label:            labelOrderTracking,
@@ -326,6 +267,14 @@ func (s *Store) listClosedRunsForRetention(ctx context.Context) ([]OrderRun, err
 		}
 		query.SeekAfter = next
 	}
+	// Preserve this method's historical public ordering; retention eligibility
+	// itself is ranked by close reference time in each order's bucket.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID > out[j].ID
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
 	return out, warnings
 }
 

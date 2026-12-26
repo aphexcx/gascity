@@ -363,6 +363,7 @@ func (p startPhaseTimings) formatLog() string {
 }
 
 type startExecutionOptions struct {
+	controllerStartedAt            time.Time
 	async                          bool
 	asyncFollowUp                  func()
 	asyncLimiter                   *asyncStartLimiter
@@ -488,6 +489,13 @@ func resolveStartStabilityWaiter(waiter startStabilityWaiter) startStabilityWait
 func withWarmClaimProbe(probe warmClaimTriggerProbe) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.warmClaimProbe = probe
+	}
+}
+
+func withControllerStartedAt(start time.Time) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		// last_woke_at is persisted at RFC3339 second precision.
+		opts.controllerStartedAt = start.Truncate(time.Second)
 	}
 }
 
@@ -1575,6 +1583,13 @@ func resolvePreparedTaskWorkDir(
 	store beads.Store,
 	workDirResolver taskWorkDirResolver,
 ) string {
+	// A task assigned to a persistent name can still carry its previous
+	// worker's checkout. Keep the session's own directory across restarts,
+	// whether the name came from configuration or a manual alias.
+	manualAlias := (candidate.tp.ManualSession || isManualSessionInfo(candidate.info)) && strings.TrimSpace(candidate.info.Alias) != ""
+	if isNamedSessionInfo(candidate.info) || strings.TrimSpace(candidate.tp.ConfiguredNamedIdentity) != "" || manualAlias {
+		return ""
+	}
 	// Prepared drain items only: the item step's copied metadata can still name
 	// the launcher checkout before prepare-worktree runs. Deliberately NOT the
 	// full resolveTaskBeadWorkDir chain — that would put the trigger bead ahead
@@ -3404,7 +3419,13 @@ func startupHealthEpisodeKey(info sessionpkg.Info, name string) string {
 	if agentName == "" {
 		return name
 	}
-	return boundSessionNameLength(poolIdentitySessionName(agentName, info.Template) + poolRuntimeNameSuffix)
+	return poolStartupHealthEpisodeKey(agentName, info.Template)
+}
+
+// poolStartupHealthEpisodeKey is the startup-health episode key of a pool slot: its
+// stable identity plus the pool suffix, whatever session record holds the slot.
+func poolStartupHealthEpisodeKey(identity, template string) string {
+	return boundSessionNameLength(poolIdentitySessionName(identity, template) + poolRuntimeNameSuffix)
 }
 
 // legacyPoolStartupHealthEpisodeKey is the key a bead-scoped pool row's

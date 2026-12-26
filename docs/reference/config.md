@@ -42,6 +42,7 @@ City is the top-level configuration for a Gas City instance.
 | `doctor` | DoctorConfig |  |  | Doctor configures gc doctor thresholds and policy toggles (worktree size warnings, nested-worktree auto-prune). |
 | `maintenance` | MaintenanceConfig |  |  | Maintenance configures periodic store-maintenance loops. |
 | `dispatch` | DispatchConfig |  |  | Dispatch configures dispatch confirmation checks and overdue bounds. |
+| `lane_group` | []LaneGroup |  |  | LaneGroups defines named ordered lists of lanes for group-targeted gc sling dispatch. |
 | `federation` | FederationConfig |  |  | Federation names this city in a bead store it shares with other cities (see FederationConfig). Unset on a non-federated city. |
 | `service` | []Service |  |  | Services declares workspace-owned HTTP services mounted on the controller edge under /svc/&#123;name&#125;. |
 | `webhook` | []Webhook |  |  | Webhooks declares inbound HTTP receivers mounted on the supervisor edge under /hook/&#123;name&#125;. Composed like Services (pack concatenation + SourceDir provenance + the default-closed public pack-guard). |
@@ -151,7 +152,7 @@ AgentDefaults provides agent defaults declared via [agent_defaults] in city.toml
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `context_advisory` | ContextAdvisory |  |  | ContextAdvisory is the city-wide default context-pressure guidance. |
-| `hook_text` | string |  |  | HookText controls whether prompt hooks repeat unread-mail blocks on every prompt ("always", default when unset) or emit them only when new and confirmed in the session transcript ("new"). Set GC_HOOK_TEXT=always in a session environment to force repeat mode for that session. Enum: `always`, `new` |
+| `hook_text` | string |  |  | HookText controls whether prompt hooks repeat unread-mail blocks on every prompt ("always", default when unset) or emit them only when new and confirmed in the session transcript ("new"). Set GC_HOOK_TEXT=new in a session environment to turn "new" on for that session, or GC_HOOK_TEXT=always to force repeat mode for that session. Valid in city.toml only; a pack that sets it is refused at load. Enum: `always`, `new` |
 | `provider` | string |  |  | Provider is the default provider name for agents that do not set their own provider. It also counts as a configured provider for implicit agent injection. |
 | `model` | string |  |  | Model is the parsed/composed default model name for agents (e.g., "claude-sonnet-4-6"), but it is not yet auto-applied at runtime. Agents with their own model override would take precedence. |
 | `upstream` | string |  |  | Upstream is the default model-serving endpoint (a key in [upstreams]) for agents that do not set their own upstream (Phase C — the Upstream axis). Applied to agents with an empty Upstream by ApplyAgentDefaults. |
@@ -554,6 +555,15 @@ K8sConfig holds native K8s session provider settings.
 | `mem_limit` | string |  | `4Gi` | MemLimit is the pod memory limit. Default: "4Gi". |
 | `prebaked` | boolean |  |  | Prebaked skips init container staging and EmptyDir volumes when true. Use with images built by `gc build-image` that have city content baked in. |
 
+## LaneGroup
+
+LaneGroup defines a named ordered list of configured lanes that can be targeted as a group by gc sling.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `name` | string | **yes** |  | Name is the group identifier passed to gc sling &lt;group&gt; &lt;bead&gt;. |
+| `lanes` | []string | **yes** |  | Lanes is the ordered list of lane qualified names in this group. |
+
 ## LocalDoctorCheck
 
 LocalDoctorCheck is a city-local doctor check declared inline in city.toml via [[doctor.check]].
@@ -823,6 +833,7 @@ Service declares a workspace-owned HTTP service mounted under /svc/{name}.
 | `kind` | string |  |  | Kind selects how the service is implemented. Enum: `workflow`, `proxy_process` |
 | `publish_mode` | string |  |  | PublishMode declares how the service is intended to be published. v0 supports private services and direct reuse of the API listener. Enum: `private`, `direct` |
 | `state_root` | string |  |  | StateRoot overrides the managed service state root. Defaults to .gc/services/&#123;name&#125;. The path must stay within .gc/services/. |
+| `drain_timeout` | string |  | `10s` | DrainTimeout is how long the calls running in the service may take to finish when it is ended, as a duration string (e.g., "25s", "5m"): on a restart, and when a config reload replaces or removes it. A call that is still running then is canceled. State the longest time that one call can rightly take; it is no limit on a call while the service is not ended. Defaults to "10s"; at most "10m". A city's stop never waits longer than 10 seconds, whatever is set here, and neither does any ending for an upgraded connection (a WebSocket). |
 | `publication` | ServicePublicationConfig |  |  | Publication declares generic publication intent. The platform decides whether and how that intent becomes a public route. |
 | `workflow` | ServiceWorkflowConfig |  |  | Workflow configures controller-owned workflow services. |
 | `process` | ServiceProcessConfig |  |  | Process configures controller-supervised proxy services. |

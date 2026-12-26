@@ -135,11 +135,12 @@ func assertWorkspaceSchemaRefusal(t *testing.T, err error, wantInMsg ...string) 
 	// which is the pinned main-lane cursor and not a number to repeat here.
 	libraryMain, _ := beads.PinnedSchemaCursors()
 	library := fmt.Sprintf(`storage binding "infra" uses the linked beads library (schema v%d)`, libraryMain)
-	for _, want := range append([]string{library, "Move the binding to the bd provider or use gc >= 1.6"}, wantInMsg...) {
+	for _, want := range append([]string{library, workspaceRecoveryAdvice}, wantInMsg...) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("refusal %q does not contain %q", err.Error(), want)
 		}
 	}
+	assertNoUnavailableProviderAdvice(t, err)
 }
 
 func TestOpenEngineRefusesWhenBDIgnoreSchemaSkewIsSet(t *testing.T) {
@@ -245,7 +246,7 @@ func TestOpenEngineRefusesWhenBdVersionCannotBeRead(t *testing.T) {
 			if store != nil || closer != nil {
 				t.Fatal("a refused open returned a store or a closer")
 			}
-			assertWorkspaceSchemaRefusal(t, err, tc.err.Error(), "fix that bd or remove it from PATH")
+			assertWorkspaceSchemaRefusal(t, err, tc.err.Error(), "bd on PATH could not report its version", "fix that bd or remove it")
 			if *opened {
 				t.Fatalf("the library open ran with a bd on PATH that could not report its version (%v)", tc.err)
 			}

@@ -397,9 +397,6 @@ type beadPolicyLiveReader struct {
 	beads.LiveReader
 }
 
-// UnwrapLiveReader exposes backing capabilities independent of tier expansion.
-func (r beadPolicyLiveReader) UnwrapLiveReader() beads.LiveReader { return r.LiveReader }
-
 func (r beadPolicyLiveReader) List(query beads.ListQuery) ([]beads.Bead, error) {
 	return r.LiveReader.List(expandPolicyReadTier(query))
 }

@@ -232,6 +232,13 @@ func loadProviderSessionSnapshot(ctx sessionProviderContext) *sessionBeadSnapsho
 	if ctx.cityPath == "" || ctx.providerName == "acp" {
 		return nil
 	}
+	// The provider a prompt hook builds acts on the hook's own session alone, so
+	// that session's record decides its transport.
+	if activePromptHook.Load() != nil {
+		if seat, err := readOwnSeat(ctx.cityPath); err == nil {
+			return newSessionBeadSnapshotFromInfos([]session.Info{seat.info})
+		}
+	}
 	store, err := openSessionProviderStore(ctx.cityPath)
 	if err != nil {
 		return nil

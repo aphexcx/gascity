@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -315,13 +317,26 @@ func (s *timedBeadStore) CloseStore() error {
 	return closeBeadStoreHandle(s.Store)
 }
 
-// nudgePollQueueStatus checks the queue file once (no flock, no store access)
-// and reports whether target has due work now or the earliest future time at
-// which queued work will become due.
-func nudgePollQueueStatus(target nudgeTarget, now time.Time) (hasDue bool, nextDueAt time.Time) {
-	state, err := nudgequeue.LoadQueueOnly(target.cityPath)
+type nudgePollQueue struct {
+	target             nudgeTarget
+	stderr             io.Writer
+	reportedHoldsError bool
+}
+
+// status keeps idle ticks queue-only. A due item needs a readable holds
+// snapshot before it can be claimed. Report a persistent failure just once.
+func (q *nudgePollQueue) status(now time.Time) (hasDue bool, nextDueAt time.Time) {
+	state, err := nudgequeue.LoadQueueOnly(q.target.cityPath)
 	if err != nil {
 		return false, time.Time{}
+	}
+	due := func() (bool, time.Time) {
+		err := nudgequeue.CheckHolds(q.target.cityPath)
+		if err != nil && !q.reportedHoldsError {
+			fmt.Fprintf(q.stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
+		}
+		q.reportedHoldsError = err != nil
+		return err == nil, time.Time{}
 	}
 	updateNext := func(at time.Time) {
 		if !at.After(now) {
@@ -332,23 +347,23 @@ func nudgePollQueueStatus(target nudgeTarget, now time.Time) (hasDue bool, nextD
 		}
 	}
 	for _, item := range state.Pending {
-		if !target.matchesQueueAgent(item.Agent) {
+		if !q.target.matchesQueueAgent(item.Agent) {
 			continue
 		}
 		if item.DeliverAfter.IsZero() || !item.DeliverAfter.After(now) {
-			return true, time.Time{}
+			return due()
 		}
 		updateNext(item.DeliverAfter)
 	}
 	for _, item := range state.InFlight {
-		if !target.matchesQueueAgent(item.Agent) {
+		if !q.target.matchesQueueAgent(item.Agent) {
 			continue
 		}
 		if item.LeaseUntil.IsZero() {
 			continue
 		}
 		if item.LeaseUntil.Before(now) {
-			return true, time.Time{}
+			return due()
 		}
 		updateNext(item.LeaseUntil)
 	}

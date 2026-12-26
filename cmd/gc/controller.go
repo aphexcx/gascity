@@ -1474,7 +1474,7 @@ func runController(
 		defer lock.Close() //nolint:errcheck // best-effort cleanup
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := newCityContext(cityPath)
 	defer cancel()
 
 	// Signal handler: SIGINT/SIGTERM → cancel.

@@ -1258,7 +1258,8 @@ func gateBdByIDClassClose(door bdByIDClassDoor, op bdByIDOp, bdArgs []string, re
 		return false
 	}
 	preFetched := map[string]beads.Bead{op.ID: resolution.Bead}
-	return evaluateWorkRecordCloseGate(bdArgs, door.Store, preFetched, repoDirs, workRecordEnforceEnabled(), stderr)
+	return evaluateWorkRecordCloseGate(bdArgs, door.Store, preFetched, repoDirs, workRecordEnforceEnabled(), stderr) ||
+		refuseClassOwnedClose(door, bdArgs, resolution.Bead, stderr)
 }
 
 // refuseRigScopedClassOwnedTarget refuses a by-ID invocation that pins a rig

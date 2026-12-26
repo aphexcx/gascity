@@ -1398,6 +1398,11 @@ func storeAheadCheckFailure(bdVersion string, res schemaProbeResult) error {
 // which blocks. A dry run's probe starts no store; the dry run also names
 // each store the probe did not read, prints the guidance and continues.
 func refuseStartForPendingMigration(cityPath string, stderr io.Writer, dryRun bool) bool {
+	// gc start's first store read, so the start lifts the city's stop latch
+	// here, as the supervisor's city init does before its own: gc restart runs
+	// this check in the process whose stop leg has just latched the city, and
+	// gc's bd runner refuses every bd command of a latched city.
+	clearBeadsProviderStopped(cityPath)
 	res := withSchemaProbeSlowNotice(stderr, func() schemaProbeResult { return startSchemaProbe(cityPath, dryRun) })
 	if dryRun {
 		reportSchemaScopesNotChecked(stderr, res)

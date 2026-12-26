@@ -775,7 +775,7 @@ func TestPinWithoutARealKeyIsRefused(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			key := notSigningKey(t, tc.hex)
 			f := relayFixture(t, "hub", "alpha")
-			if _, err := keysDirectory(f.cfg.KeysDir).read(t.Context()); err != nil {
+			if _, _, err := keysDirectory(f.cfg.KeysDir).read(t.Context()); err != nil {
 				t.Fatalf("the fixture's own pins are refused: %v", err)
 			}
 			hub, err := os.ReadFile(filepath.Join(f.cfg.KeysDir, "hub.pub"))
@@ -783,7 +783,7 @@ func TestPinWithoutARealKeyIsRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.writePin("hub", key)
-			if _, err := keysDirectory(f.cfg.KeysDir).read(t.Context()); err == nil || err.Error() != refused {
+			if _, _, err := keysDirectory(f.cfg.KeysDir).read(t.Context()); err == nil || err.Error() != refused {
 				t.Fatalf("pin read with such a key: got %v, want %q", err, refused)
 			}
 			s, err := Open(f.cfg, &f.log)

@@ -434,6 +434,21 @@ func TestReadNativeDoltStoreSchemaCursorsReadsBothLanesOverTheStoresOwnHandle(t 
 	}
 }
 
+// ReadNativeStorageSchemaCursors reads storage a reopen has not yet handed to
+// a store, over that storage's own connection (the gateway connection a
+// reconnect verifies before it serves).
+func TestReadNativeStorageSchemaCursorsReadsBothLanesOverTheStoragesOwnHandle(t *testing.T) {
+	db := sql.OpenDB(cursorSQLConnector{main: 78, ignored: 29})
+	t.Cleanup(func() { _ = db.Close() })
+	main, ignored, err := ReadNativeStorageSchemaCursors(context.Background(), sqlHandleStorage{nativeDoltStorageSpy: &nativeDoltStorageSpy{}, db: db})
+	if err != nil || main != 78 || ignored != 29 {
+		t.Fatalf("ReadNativeStorageSchemaCursors = %d, %d, %v; want 78, 29 read over the storage's handle", main, ignored, err)
+	}
+	if _, _, err := ReadNativeStorageSchemaCursors(context.Background(), &nativeDoltStorageSpy{}); !errors.Is(err, ErrNativeStoreNoSQLHandle) {
+		t.Fatalf("storage without a SQL handle: err=%v, want ErrNativeStoreNoSQLHandle", err)
+	}
+}
+
 // factoryStandDownChecker is an eligible checker whose bd_series and
 // schema_compat outcomes are chosen by the test.
 func factoryStandDownChecker(scope, bdLine string, cursorsOK bool) contract.PreflightChecker {

@@ -58,10 +58,14 @@ func TestEmitDueComputeFactsBacksOffTerminalTranscriptMiss(t *testing.T) {
 	store := &getCountingStore{Store: h.store}
 	h.cr.cs.cityBeadStore = store
 	h.tick()
+	writeClaudeUsageTranscript(t, filepath.Join(root, sessionlog.ProjectSlug(meta["work_dir"]), h.info.SessionKey+".jsonl"), "msg-old")
 	store.reset()
 	h.tick()
 	if got := store.count(); got != 0 {
 		t.Errorf("immediate retry made %d Gets, want 0", got)
+	}
+	if got := rawSinkModelFactCount(t, h.sinkPath); got != 0 {
+		t.Fatalf("got %d model rows before the retry or key change, want 0", got)
 	}
 
 	// A new key invalidates the delay, even in the same awake interval.
@@ -69,13 +73,26 @@ func TestEmitDueComputeFactsBacksOffTerminalTranscriptMiss(t *testing.T) {
 	if err := h.store.SetMetadata(h.beadID, "session_key", h.info.SessionKey); err != nil {
 		t.Fatal(err)
 	}
+	if err := h.store.SetMetadata(h.beadID, session.MetadataKeyInvocationUsageCursor, "new-cursor"); err != nil {
+		t.Fatal(err)
+	}
 	store.reset()
 	h.tick()
 	if store.count() == 0 {
 		t.Fatal("the old conversation suppressed the new key's first lookup")
 	}
+	if got := rawSinkModelFactCount(t, h.sinkPath); got != 1 {
+		t.Errorf("rotation recovered %d old model rows, want 1", got)
+	}
+	if got := h.cursor(t); got != "new-cursor" {
+		t.Fatalf("retired conversation changed the replacement cursor to %q", got)
+	}
 	writeClaudeUsageTranscript(t, filepath.Join(root, sessionlog.ProjectSlug(meta["work_dir"]), h.info.SessionKey+".jsonl"), "msg-late")
 	h.meta["session_key"] = h.info.SessionKey
+	h.tick()
+	if got := h.cursor(t); got != "new-cursor" {
+		t.Fatalf("new conversation did not get its own back-off, cursor = %q", got)
+	}
 	h.expireSweepThrottle()
 	h.tick()
 	if got := h.cursor(t); got != "msg-late" {
@@ -84,12 +101,62 @@ func TestEmitDueComputeFactsBacksOffTerminalTranscriptMiss(t *testing.T) {
 	if got := rawSinkFactCount(t, h.sinkPath, usage.KindCompute); got != 1 {
 		t.Errorf("got %d compute rows across retries, want 1", got)
 	}
+	if got := rawSinkModelFactCount(t, h.sinkPath); got != 2 {
+		t.Errorf("got %d model rows across both keys, want 2", got)
+	}
 	b, err := h.store.Get(h.beadID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if b.Metadata[usageComputeEmittedAtKey] != h.info.AwakeStartedAt {
 		t.Fatal("late flush did not close the interval")
+	}
+}
+
+func TestEmitDueComputeFactsFailedAppendThenCloseDuringBackoff(t *testing.T) {
+	root := t.TempDir()
+	meta := map[string]string{
+		"state":            "asleep",
+		"session_name":     "claude-terminal",
+		"awake_started_at": liveSweepStart().Format(time.RFC3339),
+		"work_dir":         t.TempDir(),
+		"provider":         "claude",
+		"session_key":      "11111111-1111-4111-8111-111111111111",
+	}
+	h := newLiveSweepHarness(t, root, meta)
+	h.info.SessionKey = meta["session_key"]
+	sink := h.cr.cs.usageSink
+	failed := &erroringSink{}
+	h.cr.cs.usageSink = failed
+	h.tick()
+	if failed.calls != 1 || !h.memo().terminalRetryAt.IsZero() {
+		t.Fatal("failed compute append must leave the next tick eligible")
+	}
+	if failed.deadline.IsZero() || time.Until(failed.deadline) > defaultTickBudget {
+		t.Errorf("usage deadline = %v, want at most one tick even without a parent deadline", failed.deadline)
+	}
+	h.cr.cs.usageSink = sink
+	h.tick()
+	if h.memo().terminalRetryAt.IsZero() || rawSinkFactCount(t, h.sinkPath, usage.KindCompute) != 1 {
+		t.Fatal("immediate retry must record compute and back off the missing transcript")
+	}
+	writeClaudeUsageTranscript(t, filepath.Join(root, sessionlog.ProjectSlug(meta["work_dir"]), h.info.SessionKey+".jsonl"), "late-a", "late-b")
+	// A partial snapshot can omit a session that is still open.
+	h.cr.emitDueComputeFacts(t.Context(), nil, false)
+	if h.memo().terminalRetryAt.IsZero() || rawSinkModelFactCount(t, h.sinkPath) != 0 {
+		t.Fatal("an omitted open session must keep its back-off")
+	}
+	if err := h.store.Close(h.beadID); err != nil {
+		t.Fatal(err)
+	}
+	// Closed sessions disappear from the open snapshot. Retire the memo once.
+	h.cr.emitDueComputeFacts(t.Context(), nil, false)
+	h.cr.emitDueComputeFacts(t.Context(), nil, false)
+	if got := rawSinkModelFactCount(t, h.sinkPath); got != 2 {
+		t.Errorf("close recovered %d model rows, want 2", got)
+	}
+	if _, ok := h.cr.liveSweepMemos.Load(h.beadID); ok {
+		t.Error("closed session still holds a sweep memo")
 	}
 }
 

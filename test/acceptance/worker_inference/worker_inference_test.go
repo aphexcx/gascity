@@ -19,8 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
-
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
 	beadsexec "github.com/gastownhall/gascity/internal/beads/exec"
@@ -28,7 +26,6 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/configedit"
 	"github.com/gastownhall/gascity/internal/fsys"
-	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/supervisor"
 	workerpkg "github.com/gastownhall/gascity/internal/worker"
 	"github.com/gastownhall/gascity/internal/worker/workertest"
@@ -36,7 +33,6 @@ import (
 )
 
 var (
-	agentsRunningPattern  = regexp.MustCompile(`(?m)^\s*(\d+)/(\d+)\s+agents running\b`)
 	createdBeadPattern    = regexp.MustCompile(`(?m)^Created (\S+)\b`)
 	createdSessionPattern = regexp.MustCompile(`(?m)^Session (\S+) created\b`)
 	codexThreadIDPattern  = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
@@ -1359,106 +1355,6 @@ func TestWorkerInferenceInterruptRecoverContinue(t *testing.T) {
 	reporter.Require(t, workertest.Pass(profileID, workertest.RequirementInferenceInterruptRecoverContinue, "live worker interrupted an in-flight turn, recovered with a replacement task, and continued the same conversation").WithEvidence(evidence))
 }
 
-func submitLiveSession(
-	t *testing.T,
-	cityDir string,
-	identity string,
-	expectedSessionName string,
-	prompt string,
-	intent sessionpkg.SubmitIntent,
-) (sessionJSON, map[string]string, error) {
-	t.Helper()
-
-	if intent == "" {
-		intent = sessionpkg.SubmitIntentDefault
-	}
-
-	evidence := map[string]string{
-		"city_dir":      cityDir,
-		"identity":      identity,
-		"session_name":  expectedSessionName,
-		"submit_intent": string(intent),
-	}
-	if blocked, blockErr := detectLiveBlockedInteraction(cityDir, expectedSessionName); blockErr != nil {
-		return sessionJSON{}, evidence, fmt.Errorf("checking blocked state before session submit: %w", blockErr)
-	} else if blocked != nil {
-		return sessionJSON{}, mergeEvidence(evidence, blocked.evidence()), blocked.err()
-	}
-
-	client, cityScope, err := liveCityAPIClient(cityDir)
-	evidence["api_city_scope"] = cityScope
-	if err != nil {
-		return sessionJSON{}, evidence, fmt.Errorf("creating city API client: %w", err)
-	}
-
-	response, err := client.SubmitSession(identity, prompt, intent)
-	evidence["submit_status"] = response.Status
-	evidence["submit_id"] = response.ID
-	evidence["submit_queued"] = strconv.FormatBool(response.Queued)
-	if response.Intent != "" {
-		evidence["submit_intent"] = string(response.Intent)
-	}
-	if err != nil {
-		if blocked, blockErr := detectLiveBlockedInteraction(cityDir, expectedSessionName); blockErr == nil && blocked != nil {
-			return sessionJSON{}, mergeEvidence(evidence, blocked.evidence(), map[string]string{
-				"supervisor_logs": supervisorLogs(cityDir),
-			}), blocked.err()
-		}
-		evidence["supervisor_logs"] = supervisorLogs(cityDir)
-		return sessionJSON{}, evidence, fmt.Errorf("session submit failed: %w", err)
-	}
-	if response.Queued {
-		return sessionJSON{}, evidence, fmt.Errorf("session submit queued unexpectedly for intent %s", intent)
-	}
-
-	sessionInfo, statusOut, err := waitForSessionRunning(cityDir, identity, expectedSessionName)
-	evidence["running_status"] = strings.TrimSpace(statusOut)
-	evidence["running_session_id"] = sessionInfo.ID
-	evidence["running_session_alias"] = sessionInfo.Alias
-	evidence["running_session_name"] = sessionInfo.SessionName
-	evidence["running_session_state"] = sessionInfo.State
-	evidence["running_session_key"] = sessionInfo.SessionKey
-	if err != nil {
-		evidence["supervisor_logs"] = supervisorLogs(cityDir)
-		return sessionInfo, evidence, fmt.Errorf("session did not reach a running state after submit: %w", err)
-	}
-	return sessionInfo, evidence, nil
-}
-
-func submitLiveSessionTurnAndWaitForFile(
-	t *testing.T,
-	cityDir string,
-	identity string,
-	expectedSessionName string,
-	prompt string,
-	outputPath string,
-	intent sessionpkg.SubmitIntent,
-) (sessionJSON, string, map[string]string, error) {
-	t.Helper()
-
-	sessionInfo, submitEvidence, err := submitLiveSession(t, cityDir, identity, expectedSessionName, prompt, intent)
-	evidence := mergeEvidence(submitEvidence, map[string]string{
-		"output_path": outputPath,
-	})
-	if err != nil {
-		return sessionInfo, "", evidence, err
-	}
-
-	outputText, outputEvidence, err := waitForLiveFileText(cityDir, sessionInfo.SessionName, outputPath, 4*time.Minute)
-	evidence = mergeEvidence(evidence, outputEvidence, map[string]string{
-		"output_contents": outputText,
-	})
-	if err != nil {
-		evidence["supervisor_logs"] = supervisorLogs(cityDir)
-		return sessionInfo, outputText, evidence, err
-	}
-	return sessionInfo, outputText, evidence, nil
-}
-
-func runFreshInitSlingWork(t *testing.T, provider, prompt, outputRel string) (inferenceRun, map[string]string, map[string]string, string, error) {
-	return runFreshInitSlingWorkWithSetup(t, provider, prompt, outputRel, nil)
-}
-
 func runFreshInitDefaultPoolSlingWork(t *testing.T, provider, prompt, outputRel string) (inferenceRun, map[string]string, map[string]string, string, error) {
 	return runFreshInitSlingWorkForTarget(t, provider, inferenceDefaultPoolAgent, prompt, outputRel, nil, false)
 }
@@ -2066,19 +1962,6 @@ func openLiveCityStore(cityDir string) (beads.Store, error) {
 	}
 }
 
-func persistLiveSessionKey(cityDir, sessionID, sessionKey string) error {
-	sessionID = strings.TrimSpace(sessionID)
-	sessionKey = strings.TrimSpace(sessionKey)
-	if sessionID == "" || sessionKey == "" {
-		return nil
-	}
-	store, err := openLiveCityStore(cityDir)
-	if err != nil {
-		return err
-	}
-	return store.SetMetadata(sessionID, "session_key", sessionKey)
-}
-
 func providerResumeSessionKey(provider, providerSessionID string) string {
 	providerSessionID = strings.TrimSpace(providerSessionID)
 	if providerSessionID == "" {
@@ -2543,10 +2426,6 @@ func startManagedInferenceSession(
 		SessionKey:   sessionInfo.SessionKey,
 		LastStatus:   strings.TrimSpace(statusOut),
 	}, client, cityScope, evidence, nil
-}
-
-func runFreshInitSlingWorkWithSetup(t *testing.T, provider, prompt, outputRel string, setupFn func(cityDir string) error) (inferenceRun, map[string]string, map[string]string, string, error) {
-	return runFreshInitSlingWorkForTarget(t, provider, inferenceSlingTarget, prompt, outputRel, setupFn, true)
 }
 
 // freshWorkerOutputCandidates lists every directory a sling-routed worker could
@@ -3613,53 +3492,6 @@ func stringListContains(values []string, want string) bool {
 	return false
 }
 
-func restartLiveCity(cityDir, expectedSessionName string) (string, string, error) {
-	stopOut, err := stopLiveCityForRestart(cityDir, expectedSessionName)
-	if err != nil {
-		return stopOut, "", err
-	}
-	startOut, err := startLiveCityAfterRestart(cityDir)
-	if err != nil {
-		return stopOut, startOut, err
-	}
-	return stopOut, startOut, nil
-}
-
-func stopLiveCityForRestart(cityDir, expectedSessionName string) (string, error) {
-	stopOut, stopErr := runGCWithTimeout(liveShutdownTimeout, liveEnv, cityDir, "stop", cityDir)
-	if stopErr != nil {
-		return stopOut, fmt.Errorf("gc stop failed before restart: %w", stopErr)
-	}
-	supervisorStopOut, supervisorStopErr := runGCWithTimeout(liveShutdownTimeout, liveEnv, "", "supervisor", "stop")
-	stopOut = strings.TrimSpace(strings.TrimSpace(stopOut) + "\n" + strings.TrimSpace(supervisorStopOut))
-	if supervisorStopErr != nil {
-		return stopOut, fmt.Errorf("gc supervisor stop failed before restart: %w", supervisorStopErr)
-	}
-	stopBarrierOut, stopBarrierErr := waitForManagedDoltStopped(cityDir, liveStopBarrierTimeout)
-	stopOut = strings.TrimSpace(strings.TrimSpace(stopOut) + "\n" + strings.TrimSpace(stopBarrierOut))
-	if stopBarrierErr != nil {
-		return stopOut, stopBarrierErr
-	}
-	if err := waitForTmuxSessionStopped(expectedSessionName, liveStopBarrierTimeout, 2*time.Second, func(name string) (bool, error) {
-		return tmuxSessionLive(cityDir, name)
-	}); err != nil {
-		return stopOut, err
-	}
-	return stopOut, nil
-}
-
-func startLiveCityAfterRestart(cityDir string) (string, error) {
-	startOut, err := runGCWithTimeout(liveBootstrapTimeout, liveEnv, cityDir, "start", cityDir)
-	beadReady := pollForCondition(60*time.Second, 2*time.Second, func() bool {
-		_, err := bdCmd(liveEnv, cityDir, "list", "--json", "--limit=1")
-		return err == nil
-	})
-	if !beadReady {
-		return startOut, errors.New(beadStoreNotReadyDetail("bead store did not become ready after restart", err))
-	}
-	return startOut, nil
-}
-
 func beadStoreNotReadyDetail(prefix string, startErr error) string {
 	if startErr == nil {
 		return prefix
@@ -4385,119 +4217,6 @@ func uniqueNonEmptyPaths(paths []string) []string {
 	return unique
 }
 
-func waitForTranscriptPath(adapter workerpkg.SessionLogAdapter, profile workerpkg.Profile, transcriptPath, gcSessionID string) (string, *workerpkg.HistorySnapshot, map[string]string, error) {
-	transcriptPath = strings.TrimSpace(transcriptPath)
-	evidence := map[string]string{
-		"profile":         string(profile),
-		"gc_session_id":   gcSessionID,
-		"transcript_path": transcriptPath,
-	}
-	if transcriptPath == "" {
-		return "", nil, evidence, fmt.Errorf("transcript path is empty for %s", profile)
-	}
-	var (
-		snapshot *workerpkg.HistorySnapshot
-		lastErr  error
-	)
-	found := pollForCondition(90*time.Second, 5*time.Second, func() bool {
-		snapshot, lastErr = adapter.LoadHistory(workerpkg.LoadRequest{
-			Provider:       string(profile),
-			TranscriptPath: transcriptPath,
-			GCSessionID:    gcSessionID,
-		})
-		if lastErr != nil {
-			return false
-		}
-		if snapshot == nil || len(snapshot.Entries) == 0 {
-			lastErr = fmt.Errorf("normalized transcript for %s is empty", profile)
-			return false
-		}
-		return true
-	})
-	if found {
-		return transcriptPath, snapshot, evidence, nil
-	}
-	if lastErr != nil {
-		return transcriptPath, snapshot, evidence, lastErr
-	}
-	return transcriptPath, snapshot, evidence, fmt.Errorf("transcript path %q for %s never became ready", transcriptPath, profile)
-}
-
-func waitForContinuationTranscript(
-	adapter workerpkg.SessionLogAdapter,
-	profile workerpkg.Profile,
-	workDir string,
-	sessionName string,
-	gcSessionID string,
-	beforeTranscriptPath string,
-	beforeSnapshot *workerpkg.HistorySnapshot,
-	recallPrompt string,
-) (string, *workerpkg.HistorySnapshot, map[string]string, error) {
-	evidence := map[string]string{
-		"work_dir":             workDir,
-		"profile":              string(profile),
-		"gc_session_id":        gcSessionID,
-		"before_transcript":    beforeTranscriptPath,
-		"before_entry_count":   strconv.Itoa(len(beforeSnapshot.Entries)),
-		"before_logical_conv":  beforeSnapshot.LogicalConversationID,
-		"before_provider_sess": beforeSnapshot.ProviderSessionID,
-	}
-	if strings.TrimSpace(sessionName) != "" {
-		evidence["session_name"] = sessionName
-	}
-	var (
-		transcriptPath string
-		snapshot       *workerpkg.HistorySnapshot
-		lastErr        error
-		blocked        *liveBlockedInteraction
-	)
-
-	found := pollForCondition(90*time.Second, 5*time.Second, func() bool {
-		transcriptPath = strings.TrimSpace(beforeTranscriptPath)
-		if transcriptPath == "" {
-			transcriptPath = adapter.DiscoverTranscript(string(profile), workDir, gcSessionID)
-		}
-		if strings.TrimSpace(transcriptPath) != "" {
-			snapshot, lastErr = adapter.LoadHistory(workerpkg.LoadRequest{
-				Provider:       string(profile),
-				TranscriptPath: transcriptPath,
-				GCSessionID:    gcSessionID,
-			})
-			if lastErr == nil && snapshot != nil {
-				lastErr = continuationSnapshotError(profile, beforeTranscriptPath, beforeSnapshot, transcriptPath, snapshot, recallPrompt)
-				if lastErr == nil {
-					return true
-				}
-			}
-		} else {
-			lastErr = fmt.Errorf("no transcript discovered for %s under %s after restart", profile, workDir)
-		}
-		detected, err := detectLiveBlockedInteraction(workDir, sessionName)
-		if err != nil {
-			lastErr = err
-			return false
-		}
-		if detected != nil {
-			blocked = detected
-			lastErr = detected.err()
-			return true
-		}
-		return false
-	})
-
-	evidence["after_transcript"] = transcriptPath
-	if blocked != nil {
-		return transcriptPath, snapshot, mergeEvidence(evidence, blocked.evidence()), blocked.err()
-	}
-	if found {
-		return transcriptPath, snapshot, evidence, nil
-	}
-	if lastErr != nil {
-		return transcriptPath, snapshot, evidence, lastErr
-	}
-	return transcriptPath, snapshot, evidence, fmt.Errorf("continuation transcript for %s did not show the restarted recall turn", profile)
-}
-
 func historyContains(snapshot *workerpkg.HistorySnapshot, needle string) bool {
 	needle = strings.TrimSpace(needle)
 	if snapshot == nil || needle == "" {
@@ -4762,23 +4481,6 @@ func historyEntrySignature(entry workerpkg.HistoryEntry) string {
 		)
 	}
 	return strings.Join(parts, "\x1f")
-}
-
-func waitForFileText(path string, timeout time.Duration) (string, error) {
-	var last string
-	found := pollForCondition(timeout, 5*time.Second, func() bool {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			last = err.Error()
-			return false
-		}
-		last = string(data)
-		return strings.TrimSpace(last) != ""
-	})
-	if !found {
-		return last, fmt.Errorf("timed out waiting for file %s", path)
-	}
-	return strings.TrimSpace(last), nil
 }
 
 func waitForLiveFileText(cityDir, sessionName, path string, timeout time.Duration) (string, map[string]string, error) {
@@ -5088,22 +4790,6 @@ func killTimedCommand(cmd *exec.Cmd) {
 	}
 }
 
-func parseRunningAgents(status string) (int, int, bool) {
-	match := agentsRunningPattern.FindStringSubmatch(status)
-	if len(match) != 3 {
-		return 0, 0, false
-	}
-	running, err := strconv.Atoi(match[1])
-	if err != nil {
-		return 0, 0, false
-	}
-	total, err := strconv.Atoi(match[2])
-	if err != nil {
-		return 0, 0, false
-	}
-	return running, total, true
-}
-
 func quotedOrderList(names []string) string {
 	if len(names) == 0 {
 		return ""
@@ -5157,21 +4843,6 @@ func parseCreatedSessionID(output string) string {
 		return ""
 	}
 	return strings.TrimSpace(match[1])
-}
-
-func parseBeadListJSON(t *testing.T, out string) []beadJSON {
-	t.Helper()
-	trimmed := strings.TrimSpace(out)
-	if trimmed == "" || trimmed == "null" {
-		return nil
-	}
-	if idx := strings.Index(trimmed, "["); idx >= 0 {
-		trimmed = trimmed[idx:]
-	}
-	var beadsOut []beadJSON
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	require.NoError(t, dec.Decode(&beadsOut), "unmarshal bead list json")
-	return beadsOut
 }
 
 func parseSessionListJSON(out string) ([]sessionJSON, error) {
@@ -5434,14 +5105,6 @@ func combineJSONCommandOutput(stdoutText, stderrText string, err error) (string,
 	return stdoutText + "\n" + stderrText, err
 }
 
-func supervisorLogs(cityDir string) string {
-	out, err := runGCWithTimeout(10*time.Second, liveEnv, cityDir, "supervisor", "logs")
-	if err != nil {
-		return strings.TrimSpace(strings.TrimSpace(out) + "\nERR: " + err.Error())
-	}
-	return strings.TrimSpace(out)
-}
-
 func seedClaudeProjectOnboarding(configPath, projectDir string) error {
 	projectDir = strings.TrimSpace(projectDir)
 	if projectDir == "" {
@@ -5547,27 +5210,6 @@ func seedGeminiFolderTrust(configPath, projectDir string) error {
 	return os.WriteFile(configPath, append(encoded, '\n'), 0o600)
 }
 
-func tmuxSessionExists(name string) (bool, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return false, nil
-	}
-	tmuxPath, err := exec.LookPath("tmux")
-	if err != nil {
-		return false, fmt.Errorf("tmux not found: %w", err)
-	}
-	cmd := exec.Command(tmuxPath, "has-session", "-t", name)
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return true, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		return false, nil
-	}
-	return false, fmt.Errorf("tmux has-session %q: %w\n%s", name, err, strings.TrimSpace(string(out)))
-}
-
 func tmuxSessionExistsOnCitySocket(cityDir, name string) (bool, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -5621,44 +5263,6 @@ func tmuxSessionLive(cityDir, name string) (bool, error) {
 		}
 	}
 	return false, nil
-}
-
-func waitForGeminiProbeStartupReady(cityDir, sessionName string, timeout time.Duration) (string, error) {
-	deadline := time.Now().Add(timeout)
-	var (
-		lastPane string
-		lastErr  error
-	)
-	for time.Now().Before(deadline) {
-		pane, err := captureTmuxPane(cityDir, sessionName, 80)
-		if err != nil {
-			lastErr = err
-		} else {
-			lastPane = pane
-			if geminiProbePaneReadyForTask(pane) {
-				return pane, nil
-			}
-			lastErr = fmt.Errorf("gemini probe pane not ready for first task")
-		}
-		time.Sleep(2 * time.Second)
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("gemini probe pane did not become ready for first task")
-	}
-	return lastPane, lastErr
-}
-
-func geminiProbePaneReadyForTask(pane string) bool {
-	lower := strings.ToLower(pane)
-	if !strings.Contains(lower, "type your message") {
-		return false
-	}
-	if strings.Contains(lower, "waiting for authentication") {
-		return false
-	}
-	return strings.Contains(lower, "first task") ||
-		strings.Contains(lower, "how can i help") ||
-		strings.Contains(lower, "ready")
 }
 
 func captureTmuxPane(cityDir, name string, lines int) (string, error) {

@@ -210,7 +210,7 @@ func ResolveDoltConnectionTarget(fs fsys.FS, cityRoot, scopeRoot string) (DoltCo
 			// the next `gc start` refuses to coexist with, and doctor bless it.
 			// A gc-canonical managed_city scope keeps failing closed.
 			if IsManagedRuntimeUnavailable(err) && !gcCanonicalManagedCity {
-				if bdPort, ok := readProviderOwnedServerPort(fs, scopeRoot); ok {
+				if bdPort, ok := ReadProviderOwnedServerPort(fs, scopeRoot); ok {
 					return localServerTarget(target, bdPort), nil
 				}
 				if resolved, ok, bindErr := bdExternalBindingTarget(fs, cityRoot, scopeRoot, target); bindErr != nil {
@@ -681,7 +681,7 @@ func resolveInheritedCityConnectionTarget(fs fsys.FS, cityRoot, scopeRoot string
 	// A rig whose store bd owns carries its own binding, so that binding
 	// outranks anything inherited. Without this a bd-owned direct rig resolves
 	// to the city's server, where its database does not exist.
-	if port, ok := readProviderOwnedServerPort(fs, scopeRoot); ok {
+	if port, ok := ReadProviderOwnedServerPort(fs, scopeRoot); ok {
 		return localServerTarget(target, port), nil
 	}
 	// bd's persisted binding is the whole upstream for a rig bd owns and a
@@ -1023,7 +1023,9 @@ func localServerTarget(target DoltConnectionTarget, port string) DoltConnectionT
 	return target
 }
 
-// readProviderOwnedServerPort reads the server-mode Dolt bd owns for a scope.
+// ReadProviderOwnedServerPort checks the scope's own bd server without
+// falling back to an inherited endpoint. Callers must first establish that
+// the scope permits a bd-owned server.
 //
 // bd records a server it started in the scope's own .beads/dolt-server.pid
 // and .beads/dolt-server.port. Gas City's managed lifecycle writes no pid file
@@ -1031,7 +1033,7 @@ func localServerTarget(target DoltConnectionTarget, port string) DoltConnectionT
 // stale mirror from a stopped managed city out of this path. The record counts
 // only while the process it names is alive and its port answers; anything less
 // is a crashed server, not a binding.
-func readProviderOwnedServerPort(fs fsys.FS, scopeRoot string) (string, bool) {
+func ReadProviderOwnedServerPort(fs fsys.FS, scopeRoot string) (string, bool) {
 	if strings.TrimSpace(scopeRoot) == "" {
 		return "", false
 	}

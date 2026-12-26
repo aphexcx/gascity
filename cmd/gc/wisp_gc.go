@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -164,7 +165,10 @@ type wispGC interface {
 	// relocatedSQLiteSessionLedger); otherwise its Store is nil and the closed
 	// session purge arm does nothing. Sessions on a work store belong to the
 	// reaper order's step 6, with its own pattern, backup and anomaly guards.
-	runGC(graphStore beads.GraphStore, sessionLedger beads.SessionStore, mailStore beads.MailStore, now time.Time) (int, error)
+	//
+	// ctx is the city's context, and its end is the order to stop the city: the
+	// bead in hand is finished and no further one is begun.
+	runGC(ctx context.Context, graphStore beads.GraphStore, sessionLedger beads.SessionStore, mailStore beads.MailStore, now time.Time) (int, error)
 }
 
 // memoryWispGC is the production implementation of wispGC.
@@ -209,7 +213,15 @@ func (m *memoryWispGC) shouldRun(now time.Time) bool {
 	return now.Sub(m.lastRun) >= m.interval
 }
 
-func (m *memoryWispGC) runGC(graphStore beads.GraphStore, sessionLedger beads.SessionStore, mailStore beads.MailStore, now time.Time) (int, error) {
+func (m *memoryWispGC) runGC(ctx context.Context, graphStore beads.GraphStore, sessionLedger beads.SessionStore, mailStore beads.MailStore, now time.Time) (int, error) {
+	if ctx.Err() != nil {
+		return 0, nil
+	}
+	defer func() {
+		if ctx.Err() != nil {
+			log.Printf("wisp gc: the city was ordered to stop during this pass; its counts cover only the beads it reached")
+		}
+	}()
 	m.lastRun = now
 	// The molecule/wisp/workflow purge arm operates on the graph-class store; the
 	// read-message retention arm on the messaging-class store. Pass the unwrapped
@@ -222,18 +234,24 @@ func (m *memoryWispGC) runGC(graphStore beads.GraphStore, sessionLedger beads.Se
 	purged := 0
 	var deleteErr error
 	if m.ttl > 0 {
-		closedSpecs, specErr := sourceworkflow.CloseSpecSidecarsForClosedRoots(store, sourceworkflow.WorkflowSpecSidecarClosedReason)
+		closedSpecs, specErr := sourceworkflow.CloseSpecSidecarsForClosedRoots(ctx, store, sourceworkflow.WorkflowSpecSidecarClosedReason)
 		if specErr != nil {
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("closing generated spec sidecars for closed workflow roots: %w", specErr))
 		} else if closedSpecs > 0 {
 			log.Printf("wisp gc: closed %d generated spec sidecars for closed workflow roots", closedSpecs)
 		}
+		if ctx.Err() != nil {
+			return purged, deleteErr
+		}
 
-		closedMembers, memberErr := closeGeneratedMembersForClosedRoots(store)
+		closedMembers, memberErr := closeGeneratedMembersForClosedRoots(ctx, store)
 		if memberErr != nil {
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("closing generated members for terminal workflow roots: %w", memberErr))
 		} else if closedMembers > 0 {
 			log.Printf("wisp gc: closed %d generated members for terminal workflow roots", closedMembers)
+		}
+		if ctx.Err() != nil {
+			return purged, deleteErr
 		}
 
 		// Close abandoned OPEN roots BEFORE the closed-root purge below so a
@@ -241,8 +259,11 @@ func (m *memoryWispGC) runGC(graphStore beads.GraphStore, sessionLedger beads.Se
 		// same tick when it has already aged past m.ttl (the purge gates on
 		// CreatedAt, not close time), or on a later tick otherwise. Best-effort:
 		// never fails the GC tick.
-		if abandonedErr := closeAbandonedRoots(store, now); abandonedErr != nil {
+		if abandonedErr := closeAbandonedRoots(ctx, store, now); abandonedErr != nil {
 			deleteErr = errors.Join(deleteErr, abandonedErr)
+		}
+		if ctx.Err() != nil {
+			return purged, deleteErr
 		}
 
 		entries, err := closedWispGCEntries(store)
@@ -251,9 +272,12 @@ func (m *memoryWispGC) runGC(graphStore beads.GraphStore, sessionLedger beads.Se
 		}
 
 		cutoff := now.Add(-m.ttl)
-		closurePurged, closureDeleteErr := purgeExpiredBeadClosures(store, entries, cutoff, wispGCClosurePurgeBatchCap)
+		closurePurged, closureDeleteErr := purgeExpiredBeadClosures(ctx, store, entries, cutoff, wispGCClosurePurgeBatchCap)
 		purged += closurePurged
 		deleteErr = errors.Join(deleteErr, closureDeleteErr)
+		if ctx.Err() != nil {
+			return purged, deleteErr
+		}
 
 		// Reap closed wisp-tier descendants the root-rooted closure purge above
 		// never enumerates (their owning root is gone or never appears in the
@@ -261,7 +285,7 @@ func (m *memoryWispGC) runGC(graphStore beads.GraphStore, sessionLedger beads.Se
 		// — that path closes OPEN roots, this path reaps CLOSED descendants of
 		// already-collectible roots. Best-effort: its error is joined so a failure
 		// never aborts the tick.
-		orphanReaped, orphanErr := reapOrphanedClosedWisps(store, cutoff, wispGCReapOrphanBatchCap)
+		orphanReaped, orphanErr := reapOrphanedClosedWisps(ctx, store, cutoff, wispGCReapOrphanBatchCap)
 		purged += orphanReaped
 		deleteErr = errors.Join(deleteErr, orphanErr)
 	}
@@ -279,19 +303,19 @@ func (m *memoryWispGC) runGC(graphStore beads.GraphStore, sessionLedger beads.Se
 	// Its clock is infraSessionPurgeAge (GC_INFRA_SESSION_PURGE_AGE, default
 	// 3 days) — neither the 24h wisp TTL nor the Dolt reaper's 30-day
 	// GC_REAPER_SESSION_PURGE_AGE — and it never deletes a non-session bead.
-	if m.ttl > 0 && sessionLedger.Store != nil {
-		sessionPurged, next, sessionErr := purgeClosedInfraSessionsPage(sessionLedger.Store, now, infraSessionPurgeAge(),
+	if m.ttl > 0 && sessionLedger.Store != nil && ctx.Err() == nil {
+		sessionPurged, next, sessionErr := purgeClosedInfraSessionsPage(ctx, sessionLedger.Store, now, infraSessionPurgeAge(),
 			wispGCSessionPurgeBatchCap, wispGCSessionPurgeScanCap, m.sessionPurgeCursor)
 		m.sessionPurgeCursor = next
 		purged += sessionPurged
 		deleteErr = errors.Join(deleteErr, sessionErr)
 	}
 
-	if m.mailRetentionTTL > 0 && mailStore.Store != nil {
+	if m.mailRetentionTTL > 0 && mailStore.Store != nil && ctx.Err() == nil {
 		// The read-message retention arm is messaging-class: its candidate query
 		// and wisp-tier delete loop live inside the messaging edge (beadmail),
 		// against the messaging store — disjoint from the graph-class purge above.
-		mailPurged, mailErr := beadmail.PurgeReadMessageWisps(mailStore, now.Add(-m.mailRetentionTTL))
+		mailPurged, mailErr := beadmail.PurgeReadMessageWisps(ctx, mailStore, now.Add(-m.mailRetentionTTL))
 		purged += mailPurged
 		if mailErr != nil {
 			deleteErr = errors.Join(deleteErr, mailErr)
@@ -308,7 +332,7 @@ func (m *memoryWispGC) runGC(graphStore beads.GraphStore, sessionLedger beads.Se
 // finalizer, supersession, or partial materialization left generated members
 // open. Closed roots are the authority boundary: live roots are never listed
 // and therefore never touched. Each subtree close is ordered and idempotent.
-func closeGeneratedMembersForClosedRoots(store beads.Store) (int, error) {
+func closeGeneratedMembersForClosedRoots(ctx context.Context, store beads.Store) (int, error) {
 	roots, err := closedWispGCEntries(store)
 	if err != nil {
 		return 0, err
@@ -316,6 +340,9 @@ func closeGeneratedMembersForClosedRoots(store beads.Store) (int, error) {
 	closed := 0
 	var closeErr error
 	for _, root := range roots {
+		if ctx.Err() != nil {
+			break
+		}
 		n, err := molecule.CloseSubtreeWithMetadata(store, root.ID, map[string]string{
 			beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
 			"close_reason":              sourceworkflow.WorkflowSkippedCloseReason,
@@ -427,7 +454,7 @@ func closedWispGCEntries(store beads.Store) ([]beads.Bead, error) {
 // unset) the function mutates nothing: it counts the would-be reaps and logs a
 // dry-run notice. Per-bead delete errors are joined and never abort the sweep.
 // The batch cap bounds reaps per sweep so the backlog drains over multiple ticks.
-func reapOrphanedClosedWisps(store beads.Store, cutoff time.Time, batchCap int) (int, error) {
+func reapOrphanedClosedWisps(ctx context.Context, store beads.Store, cutoff time.Time, batchCap int) (int, error) {
 	if store == nil {
 		return 0, fmt.Errorf("reaping orphaned closed wisps: bead store unavailable")
 	}
@@ -456,6 +483,9 @@ func reapOrphanedClosedWisps(store beads.Store, cutoff time.Time, batchCap int) 
 	probeTruncated := false
 	var deleteErr error
 	for _, c := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
 		// The batch cap bounds DELETION ATTEMPTS per sweep — counting failed
 		// deletes, not just successful reaps — so a failing delete backend can't
 		// attempt the whole backlog in one tick. In dry-run attempted stays 0 and
@@ -630,8 +660,8 @@ func relocatedSQLiteSessionLedger(routes *storageRoutes, sessionStore, workStore
 // purgeClosedInfraSessions deletes closed session beads that have been idle
 // longer than age, examining candidates from the oldest. It is the one-pass
 // form of purgeClosedInfraSessionsPage with the default scan budget.
-func purgeClosedInfraSessions(store beads.Store, now time.Time, age time.Duration, batchCap int) (int, error) {
-	purged, _, err := purgeClosedInfraSessionsPage(store, now, age, batchCap, wispGCSessionPurgeScanCap, nil)
+func purgeClosedInfraSessions(ctx context.Context, store beads.Store, now time.Time, age time.Duration, batchCap int) (int, error) {
+	purged, _, err := purgeClosedInfraSessionsPage(ctx, store, now, age, batchCap, wispGCSessionPurgeScanCap, nil)
 	return purged, err
 }
 
@@ -652,8 +682,9 @@ func purgeClosedInfraSessions(store beads.Store, now time.Time, age time.Duratio
 // The sweep is bounded twice: at most batchCap delete attempts and at most
 // scanCap examined candidates, kept ones included. It starts after cursor in
 // (created_at, id) order and returns where the next sweep should resume: the
-// last examined candidate, or nil once the candidate list is exhausted.
-func purgeClosedInfraSessionsPage(store beads.Store, now time.Time, age time.Duration, batchCap, scanCap int, cursor *beads.SeekBoundary) (int, *beads.SeekBoundary, error) {
+// last examined candidate (cursor itself when a stop came before the first), or
+// nil once the candidate list is exhausted.
+func purgeClosedInfraSessionsPage(ctx context.Context, store beads.Store, now time.Time, age time.Duration, batchCap, scanCap int, cursor *beads.SeekBoundary) (int, *beads.SeekBoundary, error) {
 	if store == nil || age <= 0 {
 		return 0, nil, nil
 	}
@@ -676,9 +707,12 @@ func purgeClosedInfraSessionsPage(store beads.Store, now time.Time, age time.Dur
 	purged := 0
 	attempted := 0
 	examined := 0
-	var last *beads.SeekBoundary
+	last := cursor
 	var deleteErr error
 	for _, candidate := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
 		if batchCap > 0 && attempted >= batchCap {
 			break
 		}
@@ -802,7 +836,7 @@ func hasParentChildDepEdge(store beads.Store, id string) (bool, error) {
 //     GC tick.
 //  5. Dry-run default: unless closeAbandonedEnforced() returns true the sweep
 //     only logs/counts the candidates it WOULD close and mutates nothing.
-func closeAbandonedRoots(store beads.Store, now time.Time) error {
+func closeAbandonedRoots(ctx context.Context, store beads.Store, now time.Time) error {
 	if store == nil {
 		return nil
 	}
@@ -819,6 +853,9 @@ func closeAbandonedRoots(store beads.Store, now time.Time) error {
 	closed := 0
 	wouldClose := 0
 	for _, root := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
 		if !isAbandonedRootCandidate(root) {
 			continue
 		}
@@ -923,8 +960,8 @@ func openWispGCRootCandidates(store beads.Store) ([]beads.Bead, error) {
 // ownership closure. batchCap bounds how many root closures one sweep attempts
 // (see wispGCClosurePurgeBatchCap) so a first-deploy backlog of newly-collectible
 // roots drains across ticks instead of in one unbounded pass.
-func purgeExpiredBeadClosures(store beads.Store, entries []beads.Bead, cutoff time.Time, batchCap int) (int, error) {
-	return purgeExpiredBeads(store, entries, cutoff, batchCap, deleteExpiredBeadClosure)
+func purgeExpiredBeadClosures(ctx context.Context, store beads.Store, entries []beads.Bead, cutoff time.Time, batchCap int) (int, error) {
+	return purgeExpiredBeads(ctx, store, entries, cutoff, batchCap, deleteExpiredBeadClosure)
 }
 
 // errBeadNoLongerEligible signals that deleteFn's live re-check found the
@@ -941,11 +978,14 @@ var errBeadNoLongerEligible = errors.New("bead skipped: no longer eligible for d
 // batchCap <= 0 disables the bound. Entries skipped for age never consume the
 // cap, nor do entries whose delete the strand guard refused
 // (errWorkflowDeleteLiveDescendants): no delete was attempted for those.
-func purgeExpiredBeads(store beads.Store, entries []beads.Bead, cutoff time.Time, batchCap int, deleteFn func(beads.Store, string) error) (int, error) {
+func purgeExpiredBeads(ctx context.Context, store beads.Store, entries []beads.Bead, cutoff time.Time, batchCap int, deleteFn func(beads.Store, string) error) (int, error) {
 	purged := 0
 	attempted := 0
 	var deleteErr error
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			break
+		}
 		if batchCap > 0 && attempted >= batchCap {
 			break
 		}

@@ -26,7 +26,8 @@ import (
 // only when the block carries something new, and treat a preview as shown only
 // after finding that block's random trailing tag in the model-shown text of a
 // non-assistant, non-sidechain, non-compact-summary row of the session's own
-// JSONL transcript after the last loss of context.
+// JSONL transcript after the last loss of context. When unread mail exists but
+// none of it is new, the prompt hook writes one short unread-count line instead.
 //
 // Failure mode is strictly fail-open to repeating the full unread-mail block:
 // any missing, corrupt, shorter, over-budget, stale, or mismatched state drops
@@ -52,6 +53,10 @@ const (
 	injectShownMailSuffix        = ".mail.json"
 	injectShownStepSuffix        = ".step.json"
 	injectShownContextLostSuffix = ".context-lost.json"
+
+	// injectShownFileMode is the mode of every file written under
+	// <city>/.gc/inject/shown/: the records are the session owner's alone.
+	injectShownFileMode os.FileMode = 0o600
 )
 
 // Test seams for deterministic clock, entropy, and stdin reads.
@@ -102,6 +107,17 @@ type injectTranscriptScan struct {
 	nextOffset      int64
 	lastContextSize int
 	confirmedHashes map[string]bool
+	// taggedRows holds the uuids of the rows that showed each confirmed tag, and
+	// links every row's place in the conversation tree, in file order. Only the
+	// step record reads them.
+	taggedRows map[string][]string
+	links      []injectTranscriptLink
+}
+
+// injectTranscriptLink is a transcript row's place in the conversation tree.
+type injectTranscriptLink struct {
+	uuid   string
+	parent string
 }
 
 type injectTranscriptAttachment struct {
@@ -109,6 +125,8 @@ type injectTranscriptAttachment struct {
 }
 
 type injectTranscriptRow struct {
+	UUID             string          `json:"uuid"`
+	ParentUUID       string          `json:"parentUuid"`
 	Type             string          `json:"type"`
 	Subtype          string          `json:"subtype"`
 	IsSidechain      bool            `json:"isSidechain"`
@@ -123,13 +141,17 @@ type injectTranscriptRow struct {
 }
 
 // injectShownSessionKey returns the stable per-session filename key shared
-// across gc mail check, gc prime, gc handoff --auto, and sibling hooks.
+// across gc mail check, gc nudge drain, gc prime and gc handoff --auto. The
+// hook environment decides it, because gc handoff --auto raises the context-lost
+// count before it opens a store and knows nothing else. fallback, what a command
+// found out about its session by itself, counts only when the environment names
+// none.
 func injectShownSessionKey(fallback string, getenv func(string) string) string {
 	for _, candidate := range []string{
 		getenv("GC_SESSION_ID"),
-		fallback,
 		getenv("GC_ALIAS"),
 		getenv("GC_AGENT"),
+		fallback,
 	} {
 		if key := strings.TrimSpace(candidate); key != "" {
 			return key
@@ -228,7 +250,7 @@ func bumpInjectContextLostCount(cityPath, sessionKey string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	_ = fsys.WriteFileAtomic(fsys.OSFS{}, path, encoded, 0o644)
+	_ = fsys.WriteFileAtomic(fsys.OSFS{}, path, encoded, injectShownFileMode)
 }
 
 func loadInjectShownMailRecord(cityPath, sessionKey string) (*injectShownMailRecord, bool, bool) {
@@ -273,7 +295,7 @@ func saveInjectShownMailRecord(cityPath, sessionKey string, rec *injectShownMail
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, 0o644); err != nil {
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, data, injectShownFileMode); err != nil {
 		return
 	}
 	pruneInjectShownRecords(filepath.Dir(path), path, injectShownNow())
@@ -335,43 +357,17 @@ func isLowerHexByte(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
-const (
-	persistedOutputOpenTag  = "<persisted-output>"
-	persistedOutputCloseTag = "</persisted-output>"
-)
+// persistedOutputPreviewPrefix opens Claude Code's preview wrapper for a hook
+// output too large to show whole.
+const persistedOutputPreviewPrefix = "<persisted-output>\nOutput too large"
 
-// stripPersistedOutputBlocks removes Claude Code <persisted-output> preview
-// wrappers from shown text before tag matching. Persisted-output previews omit
-// part or most of a hook output, so even a start-and-end preview whose tail
-// includes a trailing tag must never confirm delivery.
-func stripPersistedOutputBlocks(text string) string {
-	if strings.HasPrefix(strings.TrimSpace(text), persistedOutputOpenTag) {
-		return ""
-	}
-	if !strings.Contains(text, persistedOutputOpenTag) {
-		return text
-	}
-	var sb strings.Builder
-	rem := text
-	for {
-		start := strings.Index(rem, persistedOutputOpenTag)
-		if start < 0 {
-			sb.WriteString(rem)
-			break
-		}
-		sb.WriteString(rem[:start])
-		afterOpen := rem[start+len(persistedOutputOpenTag):]
-		end := strings.Index(afterOpen, persistedOutputCloseTag)
-		if end < 0 {
-			if strings.Contains(afterOpen, "Output too large") {
-				break
-			}
-			sb.WriteString(rem[start:])
-			break
-		}
-		rem = afterOpen[end+len(persistedOutputCloseTag):]
-	}
-	return sb.String()
+// isPersistedOutputPreview reports whether a shown text is Claude Code's
+// <persisted-output> preview of a hook output. A preview omits part or most of
+// the output, so even a start-and-end preview whose tail includes a trailing
+// tag must never confirm delivery. Only the shown string itself counts: a mail
+// body inside a whole block that quotes the marker is ordinary text.
+func isPersistedOutputPreview(shown string) bool {
+	return strings.HasPrefix(strings.TrimSpace(shown), persistedOutputPreviewPrefix)
 }
 
 // extractShownContentJSON decodes a JSON content field that holds text shown to
@@ -461,11 +457,10 @@ func collectHookTagHashesInRow(row *injectTranscriptRow, pendingHashes map[strin
 		return
 	}
 	for _, shown := range extractShownTextsForConfirm(row) {
-		cleaned := stripPersistedOutputBlocks(shown)
-		if cleaned == "" {
+		if isPersistedOutputPreview(shown) {
 			continue
 		}
-		collectHookTagHashesInText([]byte(cleaned), pendingHashes, matched)
+		collectHookTagHashesInText([]byte(shown), pendingHashes, matched)
 	}
 }
 
@@ -581,6 +576,8 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 	}
 
 	confirmed := make(map[string]bool)
+	taggedRows := make(map[string][]string)
+	var links []injectTranscriptLink
 	peakContext := prevContextSize
 	lastContext := prevContextSize
 	sawLoss := false
@@ -605,6 +602,9 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 		var row injectTranscriptRow
 		if err := json.Unmarshal(line, &row); err != nil {
 			continue
+		}
+		if row.UUID != "" && !row.IsSidechain {
+			links = append(links, injectTranscriptLink{uuid: row.UUID, parent: row.ParentUUID})
 		}
 		if row.Type == "system" && row.Subtype == "compact_boundary" {
 			sawLoss = true
@@ -642,7 +642,18 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 			}
 		}
 		if row.Type != "assistant" && len(pendingHashes) > 0 && bytes.Contains(line, []byte(injectShownTagPrefix)) {
-			collectHookTagHashesInRow(&row, pendingHashes, confirmed)
+			inRow := make(map[string]bool)
+			collectHookTagHashesInRow(&row, pendingHashes, inRow)
+			for hash := range inRow {
+				if !confirmed[hash] {
+					// The first sighting, or the first since a loss of context.
+					confirmed[hash] = true
+					taggedRows[hash] = nil
+				}
+				if row.UUID != "" {
+					taggedRows[hash] = append(taggedRows[hash], row.UUID)
+				}
+			}
 		}
 	}
 
@@ -655,6 +666,8 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 		nextOffset:      startOffset + int64(consumed),
 		lastContextSize: lastContext,
 		confirmedHashes: confirmed,
+		taggedRows:      taggedRows,
+		links:           links,
 	}
 }
 
@@ -783,16 +796,11 @@ func resolveInjectShownSessionContext(explicitCityPath, fallbackSessionKey strin
 	}
 
 	var beadProvider, beadTemplate string
-	if sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID")); sessionID != "" {
-		if store, serr := openCityStoreAt(cityPath); serr == nil && store != nil {
-			defer closeBeadStoreHandle(store) //nolint:errcheck // best-effort
-			sessStore := cliSessionStore(store, cfg, cityPath)
-			if info, gerr := sessionFrontDoor(sessStore).Get(sessionID); gerr == nil {
-				ctx.continuationEpoch = strings.TrimSpace(info.ContinuationEpoch)
-				beadProvider = strings.TrimSpace(info.Provider)
-				beadTemplate = strings.TrimSpace(info.Template)
-			}
-		}
+	if seat, err := readOwnSeat(cityPath); err == nil {
+		defer seat.release()
+		ctx.continuationEpoch = strings.TrimSpace(seat.info.ContinuationEpoch)
+		beadProvider = strings.TrimSpace(seat.info.Provider)
+		beadTemplate = strings.TrimSpace(seat.info.Template)
 	}
 
 	ctx.provider = resolveInjectShownProvider(cfg, beadProvider, beadTemplate)
@@ -950,7 +958,10 @@ func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, mes
 		if convKey != "" && contextLostOK && sctx.sessionKey != "" {
 			saveInjectShownMailRecord(sctx.cityPath, sctx.sessionKey, rec)
 		}
-		return "", nil, nil
+		// Every unread mail is already shown or in the baseline: keep the
+		// count in view without repeating any preview. The line carries no
+		// tag, so it adds no pending entry and archives nothing.
+		return formatInjectMailCountLine(len(sorted)), nil, nil
 	}
 
 	tag, tagHash, ok := newInjectHookTag()
@@ -1218,6 +1229,13 @@ func isInjectMailShown(rec *injectShownMailRecord, id string) bool {
 	}
 	_, ok := rec.Shown[id]
 	return ok
+}
+
+// formatInjectMailCountLine is the short reminder a hook_text="new" prompt
+// writes when unread mail exists but none of it is new since the last
+// confirmed block.
+func formatInjectMailCountLine(totalUnread int) string {
+	return fmt.Sprintf("<system-reminder>\nYou have %d unread message(s), none new since the last reminder; run 'gc mail inbox' to list them.\n</system-reminder>\n", totalUnread)
 }
 
 func formatInjectMailBlock(totalUnread int, previews []mail.Message, isFullPrefix bool, tag string) string {

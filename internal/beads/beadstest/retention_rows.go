@@ -1,48 +1,11 @@
 package beadstest
 
 import (
-	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
-
-// RetentionPage answers one bd closed-history SQL read from ID-sorted rows.
-// It verifies the exclusive cursor before accounting for the rows fetched.
-func RetentionPage(rows []beads.Bead, fetched *int, args []string) ([]byte, error) {
-	if len(args) != 3 || args[0] != "sql" || args[2] != "--json" {
-		return nil, fmt.Errorf("unexpected history command %v", args)
-	}
-	after := ""
-	if *fetched > 0 {
-		after = rows[*fetched-1].ID
-	}
-	for _, fragment := range []string{"FROM issues", "FROM wisps", "wisp_labels", "ORDER BY page_id LIMIT 256", fmt.Sprintf(" > '%X'", after)} {
-		if !strings.Contains(args[1], fragment) {
-			return nil, fmt.Errorf("history page missing %q", fragment)
-		}
-	}
-	type row struct {
-		ID        string    `json:"id"`
-		Title     string    `json:"title"`
-		CreatedAt time.Time `json:"created_at"`
-		UpdatedAt time.Time `json:"updated_at"`
-		Labels    string    `json:"labels_json"`
-	}
-	selected := rows[*fetched:min(*fetched+256, len(rows))]
-	page := make([]row, len(selected))
-	for i, b := range selected {
-		labels, err := json.Marshal(b.Labels)
-		if err != nil {
-			return nil, err
-		}
-		page[i] = row{b.ID, b.Title, b.CreatedAt, b.UpdatedAt, string(labels)}
-	}
-	*fetched += len(page)
-	return json.Marshal(page)
-}
 
 // RetentionRows supplies the shared small, equal-timestamp, and skewed-history
 // fixtures used to compare backing fetch cost across adapters and callers.

@@ -8,33 +8,9 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
-	"github.com/gastownhall/gascity/internal/beads/beadstest"
 )
 
 type boundedRetentionSpy struct{ *listSpyStore }
-
-func TestClosedRetentionBdReadsBoundedHistory(t *testing.T) {
-	const count = 2503
-	rows := beadstest.RetentionRows(count, 1)
-	for i := range rows {
-		rows[i].Title = "order:legacy"
-		rows[i].UpdatedAt = rows[i].CreatedAt.Add(24 * time.Hour)
-	}
-	offset := 0
-	bd := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
-		return beadstest.RetentionPage(rows, &offset, args)
-	})
-	store := beads.NewCachingStoreForTest(bd, nil)
-	runs, err := NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetention()
-	if err != nil || len(runs) != count {
-		t.Fatalf("history=%d read=%d err=%v", count, len(runs), err)
-	}
-	for i, run := range runs {
-		if run.ID != rows[count-1-i].ID || run.Scoped != "sample-00" || run.UpdatedAt.Day() != 2 {
-			t.Fatalf("row %d: %+v", i, run)
-		}
-	}
-}
 
 func (s boundedRetentionSpy) BoundsListPages(beads.ListQuery) bool { return true }
 

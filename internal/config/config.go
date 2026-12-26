@@ -293,6 +293,8 @@ type City struct {
 	Maintenance MaintenanceConfig `toml:"maintenance,omitempty"`
 	// Dispatch configures dispatch confirmation checks and overdue bounds.
 	Dispatch DispatchConfig `toml:"dispatch,omitempty"`
+	// LaneGroups defines named ordered lists of lanes for group-targeted gc sling dispatch.
+	LaneGroups []LaneGroup `toml:"lane_group,omitempty"`
 	// Federation names this city in a bead store it shares with other cities
 	// (see FederationConfig). Unset on a non-federated city.
 	Federation FederationConfig `toml:"federation,omitempty"`
@@ -3177,8 +3179,10 @@ type AgentDefaults struct {
 	ContextAdvisory *ContextAdvisory `toml:"context_advisory,omitempty"`
 	// HookText controls whether prompt hooks repeat unread-mail blocks on every
 	// prompt ("always", default when unset) or emit them only when new and
-	// confirmed in the session transcript ("new"). Set GC_HOOK_TEXT=always in a
-	// session environment to force repeat mode for that session.
+	// confirmed in the session transcript ("new"). Set GC_HOOK_TEXT=new in a
+	// session environment to turn "new" on for that session, or
+	// GC_HOOK_TEXT=always to force repeat mode for that session. Valid in
+	// city.toml only; a pack that sets it is refused at load.
 	HookText string `toml:"hook_text,omitempty" jsonschema:"enum=always,enum=new"`
 	// Provider is the default provider name for agents that do not set their
 	// own provider. It also counts as a configured provider for implicit agent

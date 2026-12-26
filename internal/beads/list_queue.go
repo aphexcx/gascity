@@ -56,9 +56,6 @@ type queuedLiveReader struct {
 	ctx context.Context
 }
 
-// UnwrapLiveReader exposes backing capabilities independent of queued lists.
-func (r queuedLiveReader) UnwrapLiveReader() LiveReader { return r.LiveReader }
-
 func (r queuedLiveReader) List(q ListQuery) ([]Bead, error) {
 	return ListWithQueueContext(r.ctx, r.LiveReader, q)
 }

@@ -64,10 +64,12 @@ type BeadsDiagnostic struct {
 	PreflightGate       string `json:"preflight_gate,omitempty"`
 	PreflightReason     string `json:"preflight_reason,omitempty"`
 	// ExpectedFallback marks a bd-CLI selection that is the intended outcome
-	// rather than a degradation: on this release, a bd from a newer release
-	// series (bd_series FAIL), a store ahead of the linked library
-	// (schema_compat FAIL), or a native open refused for schema skew
-	// (schema_skew). Diagnostics consumers (doctor) show it as healthy.
+	// rather than a degradation: on this release, a bd of another release
+	// series (bd_series FAIL), a store not at the linked library's schema
+	// (schema_compat FAIL), an external endpoint gc cannot read and does not
+	// open as a gateway (contract.SchemaCheckDeferredToBdCLI), or a native
+	// open refused for schema skew (schema_skew). Diagnostics consumers
+	// (doctor) show it as healthy.
 	ExpectedFallback bool `json:"-"`
 }
 
@@ -478,6 +480,18 @@ func diagnosticFromPreflight(result contract.PreflightResult) BeadsDiagnostic {
 				diag.PreflightReason = check.Summary
 			}
 			diag.ExpectedFallback = expectedBdFallbackCheck(check.ID)
+			return diag
+		}
+	}
+	// An external endpoint gc cannot read and does not open as a gateway is
+	// kept on the bd CLI by design (no promotion overrides that WARN), so it
+	// is named as the deciding gate and as the expected fallback it is, not as
+	// a fault an operator should repair, whatever bd-context WARN precedes it.
+	for _, check := range result.Checks {
+		if contract.SchemaCheckDeferredToBdCLI(check) {
+			diag.PreflightGate = string(check.ID)
+			diag.PreflightReason = check.Summary
+			diag.ExpectedFallback = true
 			return diag
 		}
 	}

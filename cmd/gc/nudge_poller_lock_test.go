@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 type pollerLockTestEnv struct {
@@ -190,6 +191,17 @@ func TestNudgePollerSharedLockSerializesAllThreeEntries(t *testing.T) {
 					t.Fatalf("WriteFileAtomic(regular pid): %v", err)
 				}
 
+				// A pre-roll spawner opens with O_CREATE even if no key file
+				// existed at entry. It must meet the holder on the same inode.
+				old, err := os.OpenFile(env.pidPath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer old.Close() //nolint:errcheck
+				if err := syscall.Flock(int(old.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+					t.Fatalf("legacy spawner could enter beside %s: %v", holder.name, err)
+				}
+
 				waiterDone := make(chan error, 1)
 				go func() {
 					waiterDone <- waiter.call(env)
@@ -224,6 +236,139 @@ func TestNudgePollerSharedLockSerializesAllThreeEntries(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestNudgePollerStartSkipsBusyReapKey(t *testing.T) {
+	city := t.TempDir()
+	busy := nudgePollerPIDPath(city, "busy", "busy")
+	stale := nudgePollerPIDPath(city, "stale", "stale")
+	if err := os.MkdirAll(filepath.Dir(busy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{busy, stale} {
+		if err := os.WriteFile(path, []byte("incomplete"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lock, err := os.OpenFile(busy+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close() //nolint:errcheck
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	start := startNudgePoller
+	defer func() { startNudgePoller = start }()
+	var started string
+	startNudgePoller = func(_, _, name string) error {
+		started = name
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		maybeStartNudgePoller(nudgeTarget{cityPath: city, sessionName: "other", sessionID: "other"})
+	}()
+	select {
+	case <-done:
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		<-done
+		t.Fatal("unrelated poller start waited for a busy key")
+	}
+	if started != "other" {
+		t.Fatalf("started %q, want other", started)
+	}
+	if data, err := os.ReadFile(busy); err != nil || string(data) != "incomplete" {
+		t.Fatalf("reaped a PID being written: %q, %v", data, err)
+	}
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unlocked stale PID not reaped: %v", err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := reapStaleNudgePollers(city); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(busy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("next reap missed the released key: %v", err)
+	}
+}
+
+func TestNudgePollerReapAllowsUnrelatedSubmit(t *testing.T) {
+	env := newPollerLockTestEnv(t)
+	dir := filepath.Dir(env.pidPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNudgePollerPID(env.pidPath, env.livePID); err != nil {
+		t.Fatal(err)
+	}
+	// Pause the sweep inside its first PID read. A separate writer keeps
+	// the next key busy until both the sweep and the submit have finished.
+	gate := filepath.Join(dir, "000.pid")
+	if err := syscall.Mkfifo(gate, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	busy := filepath.Join(dir, "001.pid")
+	if err := os.WriteFile(busy, []byte("incomplete"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := os.OpenFile(busy+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close() //nolint:errcheck
+	if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	reaped := make(chan error, 1)
+	go func() { reaped <- reapStaleNudgePollers(env.cityPath) }()
+	w := openFIFOWriterOnceReaderReady(t, gate, reaped)
+	submitted := make(chan error, 1)
+	go func() { submitted <- pollerLockEntries()[1].call(env) }()
+
+	// EOF makes the gate stale and lets the reaper release the directory
+	// lock. Either operation may finish first while the writer holds its key.
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-submitted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(hangBudget):
+		t.Fatal("unrelated submit blocked on sweep")
+	}
+	select {
+	case err := <-reaped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(hangBudget):
+		_ = syscall.Flock(int(writer.Fd()), syscall.LOCK_UN)
+		<-reaped
+		t.Fatal("reaper waited for the busy key")
+	}
+	if _, err := os.Stat(gate); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale FIFO survived sweep: %v", err)
+	}
+	if data, err := os.ReadFile(busy); err != nil || string(data) != "incomplete" {
+		t.Fatalf("sweep changed a busy PID: %q, %v", data, err)
+	}
+	if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := reapStaleNudgePollers(env.cityPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(busy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("next sweep missed the released key: %v", err)
 	}
 }
 
@@ -299,19 +444,21 @@ func TestNudgePollerSharedLockWaitsForLegacyPerKeyLock(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(env.pidPath), 0o755); err != nil {
 				t.Fatalf("MkdirAll: %v", err)
 			}
-			livePIDData := []byte(fmt.Sprintf("%d\n", env.livePID))
-			if err := os.WriteFile(env.pidPath, livePIDData, 0o644); err != nil {
-				t.Fatalf("WriteFile(pid): %v", err)
-			}
-
 			legacyLockPath := env.pidPath + ".lock"
 			legacyFile, err := os.OpenFile(legacyLockPath, os.O_CREATE|os.O_RDWR, 0o600)
 			if err != nil {
 				t.Fatalf("OpenFile(legacy lock): %v", err)
 			}
 			defer legacyFile.Close() //nolint:errcheck
+			// A legacy process can be descheduled between open and flock.
+			if err := reapStaleNudgePollers(env.cityPath); err != nil {
+				t.Fatal(err)
+			}
 			if err := syscall.Flock(int(legacyFile.Fd()), syscall.LOCK_EX); err != nil {
 				t.Fatalf("Flock(legacy lock): %v", err)
+			}
+			if err := writeNudgePollerPID(env.pidPath, env.livePID); err != nil {
+				t.Fatal(err)
 			}
 			unlocked := false
 			defer func() {
@@ -348,7 +495,7 @@ func TestNudgePollerSharedLockWaitsForLegacyPerKeyLock(t *testing.T) {
 	}
 }
 
-func TestNudgePollerSharedLockSessionSubmitCreatesNoPerKeyLockFile(t *testing.T) {
+func TestNudgePollerSharedLockSessionSubmitKeepsPerKeyLockFile(t *testing.T) {
 	env := newPollerLockTestEnv(t)
 	if err := os.MkdirAll(filepath.Dir(env.pidPath), 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
@@ -384,7 +531,7 @@ func TestNudgePollerSharedLockSessionSubmitCreatesNoPerKeyLockFile(t *testing.T)
 			perKeyLocks = append(perKeyLocks, entry.Name())
 		}
 	}
-	if len(perKeyLocks) != 0 {
-		t.Fatalf("Manager.Submit created per-key .pid.lock files (want 0): %v", perKeyLocks)
+	if len(perKeyLocks) != 1 || perKeyLocks[0] != filepath.Base(env.pidPath)+".lock" {
+		t.Fatalf("Manager.Submit must share the legacy key lock: %v", perKeyLocks)
 	}
 }

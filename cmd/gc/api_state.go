@@ -306,7 +306,7 @@ func wrapWithCachingStore(ctx context.Context, store beads.Store, ep events.Prov
 	if ep != nil {
 		recorder = ep
 	}
-	cs := beads.NewCachingStore(baseStore, cacheChangeRecorder(recorder))
+	cs := beads.NewCachingStoreWithContext(ctx, baseStore, cacheChangeRecorder(recorder))
 	// Pre-prime active beads synchronously (~1-2s, indexed queries).
 	// Loads open + in_progress beads — enough for the startup path
 	// (adoption, session snapshot, desired state) so the city can
@@ -480,15 +480,9 @@ func (cs *controllerState) openRigStore(provider, rigName, rigPath, prefix strin
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native rig store env %s: %w", scopeRoot, rerr)
 				}
-				if err := requireNativeSchemaAtLibrary(cs.cityPath, scopeRoot); err != nil {
-					return nil, err
-				}
-				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
+				return openNativeStorageAtLibrarySchema(ctx, cs.cityPath, scopeRoot, freshEnv)
 			}
-			if err := requireNativeSchemaAtLibrary(cs.cityPath, scopeRoot); err != nil {
-				return nil, err
-			}
-			return beads.OpenNativeDoltStoreAt(context.Background(), scopeRoot, env, beads.WithNativeReopen(reopen))
+			return openNativeDoltStoreAtLibrarySchema(context.Background(), cs.cityPath, scopeRoot, env, beads.WithNativeReopen(reopen))
 		},
 	})
 	if err != nil {

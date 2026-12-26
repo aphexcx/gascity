@@ -22,6 +22,115 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
+func TestTraceRetentionPreview(t *testing.T) {
+	var report bytes.Buffer
+	s := &SessionReconcilerTraceStore{rootDir: t.TempDir(), stderr: &report}
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	dir := filepath.Join(s.rootDir, sessionReconcilerTraceSegments, "2026", "12", "19")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 13 {
+		path := filepath.Join(dir, fmt.Sprintf("segment-%06d.jsonl", i))
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, 16<<20); err != nil {
+			t.Fatal(err)
+		}
+		stamp := now.Add(time.Duration(i-13) * time.Minute)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			s.currentPath = path // protect even on clock skew
+		}
+	}
+	if err := s.pruneOldSegments(now); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(report.String(), "would-remove trace") != 2 ||
+		!strings.Contains(report.String(), "bytes=16777216") || strings.Contains(report.String(), dir) {
+		t.Fatalf("expected two size-only previews, got %q", report.String())
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 13 {
+		t.Fatalf("preview changed inventory: %d, %v", len(entries), err)
+	}
+}
+
+func TestTraceRetentionRejectsUnsafeReceiptsBeforeRemoval(t *testing.T) {
+	root := t.TempDir()
+	file, link, readOnly := filepath.Join(root, "file"), filepath.Join(root, "link"), filepath.Join(root, "readonly")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(readOnly, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	for name, receipts := range map[string]string{
+		"unset": "", "empty": "", "relative": ".", "missing": filepath.Join(root, "missing"),
+		"file": file, "symlink": link, "readonly": readOnly,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GC_RETENTION_APPLY", "1")
+			// TestMain already removes inherited GC_* settings.
+			if name != "unset" {
+				t.Setenv("GC_RETENTION_RECEIPTS", receipts)
+			}
+			s := &SessionReconcilerTraceStore{rootDir: t.TempDir()}
+			dir := filepath.Join(s.rootDir, sessionReconcilerTraceSegments, "2026", "12", "01")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "segment-000001.jsonl")
+			if err := os.WriteFile(path, []byte("kept"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Even an expired segment must be gated before an unlink is attempted.
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = os.Chmod(dir, 0o700) }()
+			now := time.Now().Add(2 * sessionReconcilerTraceMaxAge)
+			err := s.maybePruneOldSegments(now)
+			if err == nil || !strings.Contains(err.Error(), "receipt") || strings.Contains(err.Error(), root) {
+				t.Fatalf("expected a path-free receipt refusal before removal, got %v", err)
+			}
+			if err := s.maybePruneOldSegments(now.Add(time.Second)); err != nil {
+				t.Fatalf("retried before the next prune interval: %v", err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "kept" {
+				t.Fatalf("segment changed: %v", err)
+			}
+		})
+	}
+}
+
+func TestTraceRetentionReceipt(t *testing.T) {
+	dir := t.TempDir()
+	const line = "removed trace 2026-12-19T12:30:00Z bytes=16777216\n"
+	staged, err := stageTraceReceipt(dir, line)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if visible, err := filepath.Glob(filepath.Join(dir, "receipt-*")); err != nil || len(visible) != 0 {
+		t.Fatal("receipt visible before publication")
+	}
+	if err := publishTraceReceipt(staged); err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "receipt-*"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one receipt, got %d, %v", len(files), err)
+	}
+	if got, err := os.ReadFile(files[0]); err != nil || string(got) != line {
+		t.Fatalf("unexpected receipt %q, %v", got, err)
+	}
+}
+
 func TestTraceDetailScopesIncludesDependencies(t *testing.T) {
 	cfg := &config.City{
 		Agents: []config.Agent{

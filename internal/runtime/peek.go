@@ -145,6 +145,7 @@ func ComposerHintCandidate(capture string) (string, int) {
 			// These two busy prompts paint their own cursor over the
 			// initial letter, then reset to plain faint for the whole
 			// suffix. A terminal cursor probe can miss that drawn caret.
+			// Add new busy labels here only after verifying that rendering.
 			label := strings.TrimRight(line, " ")
 			if (label == "Press up to edit queued messages" || label == "Try a different task") &&
 				run[0].inverse && !run[0].faint && run[1] == (sgrStyle{faint: true}) {
@@ -178,7 +179,8 @@ func hintRun(line string, styles []sgrStyle) bool {
 		strings.Contains(line, "[Pasted text #") {
 		return false
 	}
-	if styles[0].inverse {
+	first := styles[0]
+	if first.inverse {
 		_, size := utf8.DecodeRuneInString(line)
 		styles = styles[size:]
 	}
@@ -194,8 +196,18 @@ func hintRun(line string, styles []sgrStyle) bool {
 	if s.faint {
 		return s.foreground == defaultForeground
 	}
-	return s.foreground == suggestionForeground ||
-		s.foreground == placeholderForeground && strings.HasPrefix(line, "Try \"") && strings.HasSuffix(line, "\"")
+	switch s.foreground {
+	case suggestionForeground:
+		return true
+	case lightGreyForeground, brightBlackForeground:
+		// A light-theme suggestion has an inverse first cell and an
+		// RGB (95,95,95) suffix. Accepting it leaves the suffix plain.
+		if s.foreground == lightGreyForeground && first == (sgrStyle{inverse: true}) {
+			return true
+		}
+		return strings.HasPrefix(line, "Try \"") && strings.HasSuffix(line, "\"")
+	}
+	return false
 }
 
 // RenderPeek labels faint text in the final framed Claude input box. Faint
@@ -283,7 +295,8 @@ const (
 	defaultForeground foreground = iota
 	otherForeground
 	suggestionForeground
-	placeholderForeground
+	brightBlackForeground
+	lightGreyForeground
 )
 
 type sgrStyle struct {
@@ -310,7 +323,7 @@ func (s sgrStyle) apply(parameters string) sgrStyle {
 		case "39":
 			s.foreground, s.grey = defaultForeground, false
 		case "90":
-			s.foreground, s.grey = placeholderForeground, true
+			s.foreground, s.grey = brightBlackForeground, true
 		case "38", "48", "58":
 			payload := parts[i+1:]
 			if colon {
@@ -329,7 +342,7 @@ func (s sgrStyle) apply(parameters string) sgrStyle {
 				if consumed == 2 && payload[0] == "5" && payload[1] == "240" {
 					s.foreground = suggestionForeground
 				} else if consumed == 4 && grey && payload[1] == "95" {
-					s.foreground = placeholderForeground
+					s.foreground = lightGreyForeground
 				}
 			}
 		default:

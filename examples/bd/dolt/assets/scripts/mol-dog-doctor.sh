@@ -142,8 +142,17 @@ if ! dolt_sql -q "SELECT active_branch()" >/dev/null 2>&1; then
 fi
 PROBE_END_MS=$(now_ms)
 LATENCY_MS=$((PROBE_END_MS - PROBE_START_MS))
+LATENCY="${LATENCY_MS}ms"
 LATENCY_WARN=""
-if latency_should_warn "$LATENCY_MS" "$LATENCY_WARN_MS"; then
+if [ "$LATENCY_MS" -lt 0 ]; then
+    # The wall clock stepped back during the probe, so this tick has no latency.
+    # That is neither slow nor healthy: what the last advisory said of the
+    # latency still stands.
+    LATENCY="unknown (the clock stepped back)"
+    if advisory_recorded latency "$ADVISORY_STATE_FILE"; then
+        LATENCY_WARN=" [WARN: over the threshold when last reported]"
+    fi
+elif latency_should_warn "$LATENCY_MS" "$LATENCY_WARN_MS"; then
     LATENCY_WARN=" [WARN: latency ${LATENCY_MS}ms >= threshold ${LATENCY_WARN_MS}ms]"
 fi
 
@@ -239,7 +248,7 @@ if [ -n "$WARNINGS" ]; then
         advisory_archive_superseded "$ADVISORY_SUBJECT_PREFIX" "$ADVISORY_RECIPIENT"
         if send_escalation \
             "$ADVISORY_SUBJECT" \
-            "Latency: ${LATENCY_MS}ms${LATENCY_WARN}
+            "Latency: ${LATENCY}${LATENCY_WARN}
 Connections: ${CONN_COUNT}/${CONN_MAX}${CONN_WARN}
 Disk: ${DISK_USAGE}
 Orphan DBs: ${ORPHAN_COUNT}${ORPHAN_WARN}${BACKUP_STALE}"; then
@@ -257,6 +266,6 @@ else
     advisory_clear "$ADVISORY_STATE_FILE"
 fi
 
-SUMMARY="doctor — server: ok, latency: ${LATENCY_MS}ms, conns: ${CONN_COUNT}/${CONN_MAX}, disk: ${DISK_USAGE}, orphans: ${ORPHAN_COUNT}"
+SUMMARY="doctor — server: ok, latency: ${LATENCY}, conns: ${CONN_COUNT}/${CONN_MAX}, disk: ${DISK_USAGE}, orphans: ${ORPHAN_COUNT}"
 dolt_notify_done "$SUMMARY"
 echo "doctor: $SUMMARY"
