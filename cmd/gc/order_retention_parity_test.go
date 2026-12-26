@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/orders"
 )
 
@@ -76,6 +77,7 @@ func TestOrderTrackingRetentionSelectionOnlyParity(t *testing.T) {
 		deleteAfterClose: defaultOrderTrackingDeleteAfterClose,
 	}
 	cutoff := now.Add(-policy.deleteAfterClose)
+	bdDir := t.TempDir()
 
 	compare := func(t *testing.T, rows []beads.Bead, only map[string]struct{}) {
 		t.Helper()
@@ -94,6 +96,7 @@ func TestOrderTrackingRetentionSelectionOnlyParity(t *testing.T) {
 			store beads.Store
 		}{
 			{"nonpaging", mem},
+			{"bd", beads.NewBdStore(bdDir, beadstest.NewBDStandIn(rows).Run)},
 			{"paging_updated", retentionBoundedStore{mem}},
 			{"paging_created_fills_updated", nativeRetentionParityStore{native}},
 		} {

@@ -2978,11 +2978,21 @@ func (s *BdStore) DeleteBatch(ids []string) error {
 
 // List returns beads matching the query via bd list and bd query.
 func (s *BdStore) List(query ListQuery) ([]Bead, error) {
+	if query.BDBothPlanes {
+		return s.listBothPlanes()
+	}
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("bd list: %w", ErrQueryRequiresScan)
 	}
 
+	var proof *SinglePlaneProof
+	if !query.UpdatedBefore.IsZero() {
+		proof = StartSinglePlaneProof(s)
+	}
 	found, err := s.listByTier(query)
+	if proof != nil && (err == nil || IsPartialResult(err)) && !proof.Holds(found) {
+		found, err = s.listThenFilterUpdatedBefore(query)
+	}
 	// An unfiltered scan that came back empty is the one List shape whose
 	// emptiness is a claim about the STORE rather than about a predicate, so it
 	// is the only one that can reach the unread-store notice. The result is
@@ -2992,6 +3002,48 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 		s.noticeIfStoreCannotSeeItsLedger("bd list")
 	}
 	return found, err
+}
+
+// listThenFilterUpdatedBefore asks bd without the date and applies it to the
+// merged answer. bd applies a date to each of its two planes before it merges
+// them, so for an ID in both the date can hide the recent copy and bring up the
+// old one. The date saves rows; it must not choose them.
+func (s *BdStore) listThenFilterUpdatedBefore(query ListQuery) ([]Bead, error) {
+	undated := query
+	undated.UpdatedBefore, undated.Limit = time.Time{}, 0
+	all, err := s.listByTier(undated)
+	found := applyListQuery(all, query)
+	if len(found) == 0 && IsPartialResult(err) {
+		// No usable row is a failed read, not a partial one.
+		return nil, fmt.Errorf("reading the rows updated before %s: %s", query.UpdatedBefore.Format(time.RFC3339Nano), err.Error())
+	}
+	return found, err
+}
+
+// listBothPlanes returns, as rows that hold nothing but an ID, the IDs that are in
+// both of bd's tables. A sound store has none.
+func (s *BdStore) listBothPlanes() ([]Bead, error) {
+	out, err := s.runBDTransientRead("sql", "SELECT w.id FROM wisps w JOIN issues i ON i.id = w.id", "--json")
+	if err != nil {
+		return nil, fmt.Errorf("bd sql (IDs in both planes): %w", err)
+	}
+	var rows []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(extractJSON(out), &rows); err != nil {
+		return nil, fmt.Errorf("bd sql (IDs in both planes): parsing JSON: %w", err)
+	}
+	if rows == nil {
+		return nil, errors.New("bd sql (IDs in both planes): no list of rows")
+	}
+	both := make([]Bead, len(rows))
+	for i, row := range rows {
+		if row.ID == "" {
+			return nil, errors.New("bd sql (IDs in both planes): a row without an ID")
+		}
+		both[i].ID = row.ID
+	}
+	return both, nil
 }
 
 // listByTier runs the query against bd. It is the body List wraps, so the
@@ -3164,6 +3216,16 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 	if !serverQuery.CreatedBefore.IsZero() {
 		args = append(args, "--created-before", serverQuery.CreatedBefore.Format(time.RFC3339Nano))
 	}
+	if !serverQuery.UpdatedBefore.IsZero() {
+		args = append(args, "--updated-before", bdUpdatedBefore(serverQuery.UpdatedBefore))
+	}
+	if acceptsBdCut(query) {
+		for _, label := range serverQuery.ExcludeLabels {
+			if bdFlagNamesLabel(label) {
+				args = append(args, "--exclude-label="+label)
+			}
+		}
+	}
 	args = append(args, "--include-infra", "--include-gates")
 	if bdListShouldIncludeTemplates(query) {
 		args = append(args, "--include-templates")
@@ -3224,8 +3286,14 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if query.TierMode == TierWisps {
 		return true
 	}
-	if serverQuery.Sort == SortCreatedAsc || serverQuery.Sort == SortCreatedDescIDAsc || len(serverQuery.ExcludeLabels) > 0 || clientFilteredAssignees {
+	if serverQuery.Sort == SortCreatedAsc || serverQuery.Sort == SortCreatedDescIDAsc || clientFilteredAssignees {
 		return true
+	}
+	// An exclusion bd is not told of applies Go-side, after bd's cut.
+	for _, label := range serverQuery.ExcludeLabels {
+		if !acceptsBdCut(query) || !bdFlagNamesLabel(label) {
+			return true
+		}
 	}
 	if len(serverQuery.Metadata) > 0 || serverQuery.EmptyType || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
 		return true
@@ -3244,6 +3312,32 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 		return true
 	}
 	return false
+}
+
+// acceptsBdCut reports whether the caller takes one bd list as bd cuts it: in
+// bd's order, and per plane, so that a row of the answer need not be the copy
+// another question brings up. Such a caller checks what it uses with a SinglePlaneProof.
+func acceptsBdCut(query ListQuery) bool {
+	return query.AllowBackingCreatedLimit && query.TierMode == TierBoth && query.BDListOnly
+}
+
+// bdUpdatedBefore spells an UpdatedBefore bound for bd, in UTC and rounded up
+// to a whole second. bd drops a bound's fraction and compares strictly, so the
+// exact bound would lose the rows of its own second. Rounded up, bd sends every
+// row Matches keeps, and Matches still has the last word.
+func bdUpdatedBefore(bound time.Time) string {
+	second := bound.UTC().Truncate(time.Second)
+	if second.Before(bound) {
+		second = second.Add(time.Second)
+	}
+	return second.Format(time.RFC3339)
+}
+
+// bdFlagNamesLabel reports whether --label and --exclude-label can name label
+// exactly. bd splits the value of either flag as a CSV record and trims each
+// part, so any other label would select or exclude different rows.
+func bdFlagNamesLabel(label string) bool {
+	return label != "" && label == strings.TrimSpace(label) && !strings.ContainsAny(label, ",\"\r\n")
 }
 
 func bdListShouldIncludeTemplates(query ListQuery) bool {
@@ -3293,6 +3387,9 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "type", serverQuery.Type)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "assignee", serverQuery.Assignee)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "parent", serverQuery.ParentID)
+	if !serverQuery.UpdatedBefore.IsZero() {
+		clauses = append(clauses, "updated<"+bdUpdatedBefore(serverQuery.UpdatedBefore))
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {

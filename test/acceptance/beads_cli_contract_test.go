@@ -20,9 +20,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 )
 
@@ -674,6 +677,10 @@ func TestBdBasicCRUD(t *testing.T) {
 		}
 	})
 
+	// --- Retention reads ---
+
+	t.Run("RetentionReads", func(t *testing.T) { requireRetentionReads(t, dir) })
+
 	// --- Config ---
 
 	t.Run("ConfigSet", func(t *testing.T) {
@@ -874,5 +881,99 @@ func TestBdWorkflow(t *testing.T) {
 		if !strings.Contains(showOut, `"closed"`) {
 			t.Errorf("bead %s not closed after workflow:\n%s", id, showOut)
 		}
+	}
+}
+
+// requireRetentionReads asks bd the questions gc's order retention asks before
+// it deletes: closed rows last updated before a date, and closed rows without
+// certain labels, cut at a limit. bd must send every row gc's own filter keeps,
+// from both planes, and must cut the rest itself.
+func requireRetentionReads(t *testing.T, dir string) {
+	t.Helper()
+	closeArgs := []string{"close", "--json"}
+	for _, flags := range [][]string{
+		{"persistent", "--labels", "retention-probe"},
+		{"no history", "--labels", "retention-probe", "--no-history"},
+		{"ephemeral", "--labels", "retention-probe", "--ephemeral"},
+		{"job a", "--labels", "retention-probe,job:a"},
+		{"job b", "--labels", "retention-probe,job:b/c d", "--ephemeral"},
+	} {
+		closeArgs = append(closeArgs, extractBeadID(t, requireBD(t, dir, append([]string{"create", "--json", "-t", "task"}, flags...)...)))
+	}
+	requireBD(t, dir, closeArgs...)
+
+	sent := 0
+	store := beads.NewBdStore(dir, func(_, _ string, args ...string) ([]byte, error) {
+		out, err := runBD(t, dir, args...)
+		var rows []json.RawMessage
+		if at := strings.Index(out, "["); at >= 0 && json.Unmarshal([]byte(out[at:]), &rows) == nil {
+			sent += len(rows)
+		}
+		return []byte(out), err
+	})
+	ids := func(rows []beads.Bead) []string {
+		out := make([]string, len(rows))
+		for i, row := range rows {
+			out[i] = row.ID
+		}
+		return out
+	}
+	list := func(q beads.ListQuery) (got []beads.Bead, rowsSent int) {
+		t.Helper()
+		sent = 0
+		got, err := store.List(q)
+		if err != nil {
+			t.Fatalf("List(%+v): %v", q, err)
+		}
+		return got, sent
+	}
+
+	base := beads.ListQuery{Status: "closed", Label: "retention-probe", TierMode: beads.TierBoth, Sort: beads.SortCreatedDescIDAsc}
+	all, _ := list(base)
+	if len(all) != 5 {
+		t.Fatalf("read %d closed probe rows, want 5", len(all))
+	}
+	oldest, newest := all[0].UpdatedAt, all[0].UpdatedAt
+	for _, row := range all {
+		if row.UpdatedAt.IsZero() {
+			t.Fatalf("bd sent row %s without an update time", row.ID)
+		}
+		if row.UpdatedAt.Before(oldest) {
+			oldest = row.UpdatedAt
+		}
+		if row.UpdatedAt.After(newest) {
+			newest = row.UpdatedAt
+		}
+	}
+
+	west := time.FixedZone("west", -7*60*60)
+	for _, bound := range []time.Time{oldest, oldest.Add(time.Nanosecond), newest.Add(500 * time.Millisecond).In(west)} {
+		q := base
+		q.UpdatedBefore = bound
+		got, rowsSent := list(q)
+		if want := beads.ApplyListQuery(slices.Clone(all), q); !slices.Equal(ids(got), ids(want)) {
+			t.Errorf("updated before %s: got %v, want %v", bound.Format(time.RFC3339Nano), ids(got), ids(want))
+		}
+		if bound.Equal(oldest) && rowsSent != 0 {
+			t.Errorf("updated before the oldest row: bd sent %d rows, want 0", rowsSent)
+		}
+	}
+
+	floor := beads.ListQuery{
+		Status: "closed", Label: "retention-probe", ExcludeLabels: []string{"job:a", "job:b/c d"}, Limit: 4,
+		TierMode: beads.TierBoth, BDListOnly: true, Sort: beads.SortCreatedDesc, AllowBackingCreatedLimit: true,
+	}
+	got, rowsSent := list(floor)
+	titles := make([]string, len(got))
+	for i, row := range got {
+		titles[i] = row.Title
+	}
+	slices.Sort(titles)
+	if want := []string{"ephemeral", "no history", "persistent"}; !slices.Equal(titles, want) || rowsSent != len(want) {
+		t.Errorf("rows without a job label: got %v from %d rows sent, want %v and no other row", titles, rowsSent, want)
+	}
+	floor.Limit = 2
+	if got, rowsSent := list(floor); len(got) != 2 || rowsSent != 2 {
+		t.Errorf("limit 2: got %d rows from %d rows sent, want bd to cut at 2", len(got), rowsSent)
 	}
 }

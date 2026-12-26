@@ -1419,6 +1419,7 @@ go_test(
         "order_gate_budget_test.go",
         "order_gate_cancel_test.go",
         "order_outcome_test.go",
+        "order_retention_bd_test.go",
         "order_retention_corrupt_test.go",
         "order_retention_due_test.go",
         "order_retention_paging_test.go",

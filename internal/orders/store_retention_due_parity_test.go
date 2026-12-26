@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 )
 
 const retentionParitySeed int64 = 20261210
@@ -24,14 +25,37 @@ func (nativeLikeRetentionSpy) BoundsListPages(q beads.ListQuery) bool {
 	return (&beads.NativeDoltStore{}).BoundsListPages(q)
 }
 
+// bdRetentionSpy forwards the page capability of the store it records.
+type bdRetentionSpy struct{ *listSpyStore }
+
+func (s bdRetentionSpy) BoundsListPages(q beads.ListQuery) bool {
+	return beads.ReaderBoundsListPages(s.Store, q)
+}
+
 type parityStoreMode struct {
 	name         string
 	nativeFilled bool
 	wrap         func(rows []beads.Bead) (beads.Store, func() []beads.ListQuery)
 }
 
-func parityStoreModes() []parityStoreMode {
+func parityStoreModes(t *testing.T) []parityStoreMode {
+	t.Helper()
+	bdDir := t.TempDir()
 	return []parityStoreMode{
+		{
+			// A store gc reaches through the bd program. Mixed priorities keep
+			// bd's own order from being newest first.
+			name: "bd",
+			wrap: func(rows []beads.Bead) (beads.Store, func() []beads.ListQuery) {
+				cloned := slices.Clone(rows)
+				for i := range cloned {
+					priority := i % 4
+					cloned[i].Priority = &priority
+				}
+				spy := &listSpyStore{Store: beads.NewBdStore(bdDir, beadstest.NewBDStandIn(cloned).Run)}
+				return bdRetentionSpy{spy}, func() []beads.ListQuery { return spy.queries }
+			},
+		},
 		{
 			name: "nonpaging",
 			wrap: func(rows []beads.Bead) (beads.Store, func() []beads.ListQuery) {
@@ -104,7 +128,7 @@ func runIDs(runs []OrderRun) []string {
 
 func assertSelectionParity(t *testing.T, rows []beads.Bead, cutoff time.Time, retainLast int, onlyOrders map[string]struct{}, keptByNative ...string) {
 	t.Helper()
-	for _, mode := range parityStoreModes() {
+	for _, mode := range parityStoreModes(t) {
 		t.Run(mode.name, func(t *testing.T) {
 			oldStore, _ := mode.wrap(rows)
 			newStore, queries := mode.wrap(rows)
@@ -636,6 +660,7 @@ func TestClosedRetentionDueSelectionParity(t *testing.T) {
 		rng := rand.New(rand.NewSource(retentionParitySeed))
 		const trials = 100
 		orderNames := []string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta"}
+		modes := parityStoreModes(t)
 		for trial := range trials {
 			nRows := rng.Intn(180)
 			rows := make([]beads.Bead, 0, nRows)
@@ -728,7 +753,7 @@ func TestClosedRetentionDueSelectionParity(t *testing.T) {
 				}
 			}
 
-			for _, mode := range parityStoreModes() {
+			for _, mode := range modes {
 				modeRows := rows
 				if mode.nativeFilled {
 					// Generate normal native closes here. The named divergence case covers clock skew.
