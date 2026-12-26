@@ -281,7 +281,9 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		}
 		sendCtx, cancel := context.WithTimeout(ctx, extmsgNotifyTimeout)
 		defer cancel()
-		result, err := s.sendBackgroundMessageToSession(sendCtx, store, resolvedID, nudge)
+		// A tool hook records the line as delivered when it hands it over.
+		result, err := s.sendBackgroundMessageToSession(sendCtx, store, resolvedID, nudge,
+			runtime.ToolBoundary{Source: item.Source, Key: item.Key, CreatedAt: b.InboundAt})
 		// One decision point. Every fact the send path produced goes in —
 		// the error, the runtime's delivered flag, its byte count, its submit
 		// verdict, its downgrade reason — and the status comes out of
@@ -291,7 +293,7 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		// 0 bytes for a payload that had landed whole, and the consumer's
 		// clean re-post turned one founder message into six (gp-2io).
 		verdict := extmsg.ClassifyInboundMember(extmsg.InboundMemberEvidence{
-			NudgeDelivery: runtime.NudgeDelivery{Queued: result.Queued, Delivered: result.Delivered, Bytes: result.Bytes, Submit: result.Submit, Held: result.Held},
+			NudgeDelivery: runtime.NudgeDelivery{Queued: result.Queued, AtToolCall: result.AtToolCall, Delivered: result.Delivered, Bytes: result.Bytes, Submit: result.Submit, Held: result.Held},
 			ExpectedBytes: len(nudge),
 			Err:           err,
 			Undelivered:   string(result.Undelivered),

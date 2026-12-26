@@ -290,13 +290,6 @@
           "type": "array",
           "description": "MailWakeFrom lists agents whose local mail requests a reminder. The\nreserved entry human includes local commands sent as human. Defaults to empty."
         },
-        "mail_priority_from": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "description": "MailPriorityFrom lists local agents whose explicit mail notifications\nshould reach a running session without waiting for the turn to end."
-        },
         "mail_wake_start": {
           "type": "boolean",
           "description": "MailWakeStart allows listed mail to start an eligible named session\nwhen a managed controller is available. Defaults to false."
@@ -620,13 +613,6 @@
           },
           "type": "array",
           "description": "MailWakeFrom overrides the senders whose local mail requests a reminder.\nAn empty list clears the inherited setting."
-        },
-        "mail_priority_from": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "description": "MailPriorityFrom replaces the local senders of immediate mail notifications."
         },
         "mail_wake_start": {
           "type": "boolean",
@@ -1419,6 +1405,11 @@
         "state_root": {
           "type": "string",
           "description": "StateRoot overrides the managed service state root. Defaults to\n.gc/services/{name}. The path must stay within .gc/services/."
+        },
+        "drain_timeout": {
+          "type": "string",
+          "description": "DrainTimeout is how long the calls running in the service may take to\nfinish when it is ended, as a duration string (e.g., \"25s\", \"5m\"): on a\nrestart, and when a config reload replaces or removes it. A call that is\nstill running then is canceled. State the longest time that one call can\nrightly take; it is no limit on a call while the service is not ended.\nDefaults to \"10s\"; at most \"10m\". A city's stop never waits longer than 10\nseconds, whatever is set here, and neither does any ending for an upgraded\nconnection (a WebSocket).",
+          "default": "10s"
         },
         "publication": {
           "$ref": "#/$defs/ServicePublicationConfig",

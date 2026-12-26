@@ -29,7 +29,7 @@ while IFS= read -r -d '' spec; do
 done
 shift 4 # -0 -n1 -P <jobs>
 printf 'probe_log_dir=%s\n' "$LOCAL_TEST_LOG_DIR"
-"$@" 'environment::test "$(command -v go)" = "$GOROOT/bin/go" && test "$(go env GOTOOLDIR)" = "$GOROOT/pkg/tool/$(go env GOHOSTOS)_$(go env GOHOSTARCH)" && printf "probe_toolchain=%s\nprobe_tmpdir=%s\nprobe_goflags=%s\n" "$GOTOOLCHAIN" "$TMPDIR" "$GOFLAGS"'
+"$@" 'environment::test "$(command -v go)" = "$GOROOT/bin/go" && test "$(go env GOTOOLDIR)" = "$GOROOT/pkg/tool/$(go env GOHOSTOS)_$(go env GOHOSTARCH)" && printf "probe_toolchain=%s\nprobe_tmpdir=%s\nprobe_goflags=%s\nprobe_git=%s\n" "$GOTOOLCHAIN" "$TMPDIR" "$GOFLAGS" "$(command -v git)"'
 cat "$LOCAL_TEST_LOG_DIR/environment.log"
 SH
 cat >"$scratch/bin/uname" <<'SH'
@@ -44,6 +44,9 @@ exit "${GC_ENV_TEST_GETCONF_STATUS:-0}"
 SH
 chmod +x "$scratch/bin/xargs" "$scratch/bin/uname" "$scratch/bin/getconf"
 
+# TEST_ENV and git's hooks put a git's own program folder first. Start as a
+# plain shell does, so the runner has to select the git itself.
+PATH="$(printf '%s\n' "$PATH" | tr ':' '\n' | grep -v '/libexec/git-core$' | paste -s -d : -)"
 export PATH="$scratch/bin:$PATH"
 export GC_ENV_TEST_OS=Darwin GC_ENV_TEST_USER_TMP="$scratch/user-tmp/"
 export LOCAL_TEST_JOBS=1 CMD_GC_PROCESS_TOTAL=1 GC_PUSH_GATE_NO_CAP=1 GC_TEST_NO_SLICE=1
@@ -68,6 +71,8 @@ assert_contains "probe_tmpdir=$scratch/user-tmp"
 assert_contains "probe_toolchain=go$(awk '$1 == "go" { print $2 }' go.mod)"
 test -f "$scratch/fresh/nested logs/environment.log"
 echo 'ok: creates and preserves caller log directory; Darwin per-user TMPDIR'
+assert_contains "probe_git=$(PATH="$(scripts/test-path)" && command -v git)"
+echo 'ok: jobs find the git scripts/test-path selects'
 
 output="$(TMPDIR="$scratch/caller tmp" bash scripts/test-local-parallel fast 2>&1)"
 assert_contains "probe_tmpdir=$scratch/caller tmp"
@@ -160,4 +165,4 @@ echo 'ok: fan-out scales the shared package budget; explicit timeout wins'
 output="$(GO_TEST_TIMEOUT=37m LOCAL_TEST_LOG_DIR="$scratch/integration-budget" bash scripts/test-local-parallel integration 2>&1)"
 echo 'ok: integration jobs do not inherit the shared package budget'
 
-echo 'local-environment tests: 11 passed'
+echo 'local-environment tests: 12 passed'

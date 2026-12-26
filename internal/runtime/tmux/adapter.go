@@ -608,14 +608,10 @@ func (p *Provider) waitForIdleBeforeNudge(name string) error {
 	// Best-effort wait — if it fails (session gone, timeout), proceed
 	// with the nudge anyway. The message may arrive during active work,
 	// but Claude's cooperative queue will handle it at the next turn.
-	if err := p.tm.WaitForIdle(context.Background(), name, idleTimeout); err != nil {
-		// Not idle within the window. A mid-session Codex/GPT model-switch
-		// modal ("approaching rate limits — switch model?") blocks input and
-		// would otherwise hang the session; dismiss it (keep current model,
-		// no downgrade) so the nudge can land. No-op if the modal is absent,
-		// so this never disturbs a genuinely busy pane.
-		p.tm.DismissModelSwitchModalIfPresent(name)
-	}
+	// Codex's model-switch dialog can end the wait either way (its
+	// highlighted row starts like Codex's prompt); the delivery's own looks
+	// answer it, under the nudge lock.
+	_ = p.tm.WaitForIdle(context.Background(), name, idleTimeout)
 	return nil
 }
 
@@ -658,6 +654,21 @@ func (p *Provider) NudgeNow(name string, content []runtime.ContentBlock) error {
 		return err
 	}
 	return unconfirmedSubmitError(name, delivery)
+}
+
+// OfferAtToolBoundary implements [runtime.ToolBoundaryProvider] for a Claude Code
+// session that was started with gc's tool hooks.
+func (p *Provider) OfferAtToolBoundary(name, text string, about runtime.ToolBoundary) (bool, error) {
+	env, err := p.GetAllEnvironment("=" + name)
+	if err != nil {
+		return false, fmt.Errorf("reading the tool hook setting of %q: %w", name, err)
+	}
+	if env[runtime.ToolContextEnv] != "1" || !p.tm.isClaudeTarget(name) {
+		return false, nil
+	}
+	return OfferToolContext(env["GC_CITY_PATH"], env["GC_SESSION_ID"], ToolContextMessage{Message: text, ToolBoundary: about}, func() (bool, error) {
+		return p.SnapshotIdle(name)
+	})
 }
 
 // NudgeNowDelivered implements [runtime.ImmediateNudgeVouchingProvider]:

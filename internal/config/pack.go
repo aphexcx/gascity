@@ -2591,25 +2591,20 @@ func qualifyImportedMailWakeFrom(groups ...[]Agent) {
 	for _, agents := range groups {
 		for i := range agents {
 			a := &agents[i]
-			qualify := func(senders []string) []string {
-				senders = slices.Clone(senders)
-				for j, name := range senders {
-					if name == "human" || name == "controller" || strings.ContainsAny(name, "/.") {
-						continue
-					}
-					if _, peer := MailWakePeerKid(name); peer {
-						continue
-					}
-					local := a.BindingPrefix() + name
-					if scoped := a.Dir + "/" + local; a.Dir != "" && (names[scoped] || !names[local]) {
-						local = scoped
-					}
-					senders[j] = local
+			a.MailWakeFrom = slices.Clone(a.MailWakeFrom)
+			for j, name := range a.MailWakeFrom {
+				if name == "human" || name == "controller" || strings.ContainsAny(name, "/.") {
+					continue
 				}
-				return senders
+				if _, peer := MailWakePeerKid(name); peer {
+					continue
+				}
+				local := a.BindingPrefix() + name
+				if scoped := a.Dir + "/" + local; a.Dir != "" && (names[scoped] || !names[local]) {
+					local = scoped
+				}
+				a.MailWakeFrom[j] = local
 			}
-			a.MailWakeFrom = qualify(a.MailWakeFrom)
-			a.MailPriorityFrom = qualify(a.MailPriorityFrom)
 		}
 	}
 }
@@ -2869,7 +2864,6 @@ func (ov *AgentOverride) toAgentPatch() *AgentPatch {
 		Attach:                  ov.Attach,
 		DependsOn:               ov.DependsOn,
 		MailWakeFrom:            ov.MailWakeFrom,
-		MailPriorityFrom:        ov.MailPriorityFrom,
 		MailWakeStart:           ov.MailWakeStart,
 		ResumeCommand:           ov.ResumeCommand,
 		WakeMode:                ov.WakeMode,

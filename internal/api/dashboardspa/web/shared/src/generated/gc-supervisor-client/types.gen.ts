@@ -81,7 +81,6 @@ export type AgentPatch = {
     Lifecycle: string | null;
     MCP: Array<string> | null;
     MCPAppend: Array<string> | null;
-    MailPriorityFrom: Array<string> | null;
     MailWakeFrom: Array<string> | null;
     MailWakeStart: boolean | null;
     MaxActiveSessions: number | null;
@@ -923,7 +922,7 @@ export type EventEmitRequest = {
     type: string;
 };
 
-export type EventPayload = AdapterEventPayload | BackendCredentialResolvedPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BeadsSchemaMigrationPendingPayload | BlockedRecomputedPayload | BoundEventPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundDroppedEventPayload | InboundDuplicateEventPayload | InboundEventPayload | InboundNotSubmittedEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionCreateSucceededPayload | SessionDemandClaimDivergencePayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionResetStalledPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkerOperationEventPayload;
+export type EventPayload = AdapterEventPayload | BackendCredentialResolvedPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BeadsSchemaMigrationPendingPayload | BlockedRecomputedPayload | BoundEventPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundDroppedEventPayload | InboundDuplicateEventPayload | InboundEventPayload | InboundNotSubmittedEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionCreateSucceededPayload | SessionDemandClaimDivergencePayload | SessionDialogUnansweredPayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionResetStalledPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkerOperationEventPayload;
 
 export type EventRotateAnchor = {
     /**
@@ -3286,6 +3285,13 @@ export type SessionDemandClaimDivergencePayload = {
     trigger_status_at_drain?: string;
 };
 
+export type SessionDialogUnansweredPayload = {
+    reason: string;
+    session_id?: string;
+    session_name: string;
+    template?: string;
+};
+
 export type SessionDrainAckedWithAssignedWorkPayload = {
     /**
      * ID of the work bead still holding this session as its assignee.
@@ -5446,6 +5452,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeBeadClaimReleased) | ({
     type: 'bead.closed';
 } & TypedEventStreamEnvelopeBeadClosed) | ({
+    type: 'bead.commented';
+} & TypedEventStreamEnvelopeBeadCommented) | ({
     type: 'bead.created';
 } & TypedEventStreamEnvelopeBeadCreated) | ({
     type: 'bead.dead_assignee_reopened';
@@ -5486,6 +5494,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeConvoyClosed) | ({
     type: 'convoy.created';
 } & TypedEventStreamEnvelopeConvoyCreated) | ({
+    type: 'dispatch.overdue';
+} & TypedEventStreamEnvelopeDispatchOverdue) | ({
     type: 'emergency.acked';
 } & TypedEventStreamEnvelopeEmergencyAcked) | ({
     type: 'emergency.signaled';
@@ -5538,6 +5548,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeGcStoreMaintenanceFailed) | ({
     type: 'hook.claim.reclaimed_stale';
 } & TypedEventStreamEnvelopeHookClaimReclaimedStale) | ({
+    type: 'mail.acked';
+} & TypedEventStreamEnvelopeMailAcked) | ({
     type: 'mail.archived';
 } & TypedEventStreamEnvelopeMailArchived) | ({
     type: 'mail.deleted';
@@ -5550,6 +5562,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeMailRead) | ({
     type: 'mail.replied';
 } & TypedEventStreamEnvelopeMailReplied) | ({
+    type: 'mail.returned';
+} & TypedEventStreamEnvelopeMailReturned) | ({
     type: 'mail.sent';
 } & TypedEventStreamEnvelopeMailSent) | ({
     type: 'molecule.resolved';
@@ -5590,6 +5604,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeSessionCrashed) | ({
     type: 'session.demand_claim_divergence';
 } & TypedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
+    type: 'session.dialog_unanswered';
+} & TypedEventStreamEnvelopeSessionDialogUnanswered) | ({
     type: 'session.drain_acked_with_assigned_work';
 } & TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork) | ({
     type: 'session.drain_fence_unavailable';
@@ -5722,6 +5738,24 @@ export type TypedEventStreamEnvelopeBeadClosed = {
     subject?: string;
     ts: string;
     type: 'bead.closed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope bead.commented
+ */
+export type TypedEventStreamEnvelopeBeadCommented = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: NoPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'bead.commented';
     workflow?: WorkflowEventProjection;
 };
 
@@ -6100,6 +6134,24 @@ export type TypedEventStreamEnvelopeCustom = {
     subject?: string;
     ts: string;
     type: string;
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope dispatch.overdue
+ */
+export type TypedEventStreamEnvelopeDispatchOverdue = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: NoPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'dispatch.overdue';
     workflow?: WorkflowEventProjection;
 };
 
@@ -6572,6 +6624,24 @@ export type TypedEventStreamEnvelopeHookClaimReclaimedStale = {
 };
 
 /**
+ * TypedEventStreamEnvelope mail.acked
+ */
+export type TypedEventStreamEnvelopeMailAcked = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: NoPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'mail.acked';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedEventStreamEnvelope mail.archived
  */
 export type TypedEventStreamEnvelopeMailArchived = {
@@ -6676,6 +6746,24 @@ export type TypedEventStreamEnvelopeMailReplied = {
     subject?: string;
     ts: string;
     type: 'mail.replied';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope mail.returned
+ */
+export type TypedEventStreamEnvelopeMailReturned = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: NoPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'mail.returned';
     workflow?: WorkflowEventProjection;
 };
 
@@ -7036,6 +7124,24 @@ export type TypedEventStreamEnvelopeSessionDemandClaimDivergence = {
     subject?: string;
     ts: string;
     type: 'session.demand_claim_divergence';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope session.dialog_unanswered
+ */
+export type TypedEventStreamEnvelopeSessionDialogUnanswered = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionDialogUnansweredPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.dialog_unanswered';
     workflow?: WorkflowEventProjection;
 };
 
@@ -7593,6 +7699,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeBeadClaimReleased) | ({
     type: 'bead.closed';
 } & TypedTaggedEventStreamEnvelopeBeadClosed) | ({
+    type: 'bead.commented';
+} & TypedTaggedEventStreamEnvelopeBeadCommented) | ({
     type: 'bead.created';
 } & TypedTaggedEventStreamEnvelopeBeadCreated) | ({
     type: 'bead.dead_assignee_reopened';
@@ -7633,6 +7741,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeConvoyClosed) | ({
     type: 'convoy.created';
 } & TypedTaggedEventStreamEnvelopeConvoyCreated) | ({
+    type: 'dispatch.overdue';
+} & TypedTaggedEventStreamEnvelopeDispatchOverdue) | ({
     type: 'emergency.acked';
 } & TypedTaggedEventStreamEnvelopeEmergencyAcked) | ({
     type: 'emergency.signaled';
@@ -7685,6 +7795,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeGcStoreMaintenanceFailed) | ({
     type: 'hook.claim.reclaimed_stale';
 } & TypedTaggedEventStreamEnvelopeHookClaimReclaimedStale) | ({
+    type: 'mail.acked';
+} & TypedTaggedEventStreamEnvelopeMailAcked) | ({
     type: 'mail.archived';
 } & TypedTaggedEventStreamEnvelopeMailArchived) | ({
     type: 'mail.deleted';
@@ -7697,6 +7809,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeMailRead) | ({
     type: 'mail.replied';
 } & TypedTaggedEventStreamEnvelopeMailReplied) | ({
+    type: 'mail.returned';
+} & TypedTaggedEventStreamEnvelopeMailReturned) | ({
     type: 'mail.sent';
 } & TypedTaggedEventStreamEnvelopeMailSent) | ({
     type: 'molecule.resolved';
@@ -7737,6 +7851,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeSessionCrashed) | ({
     type: 'session.demand_claim_divergence';
 } & TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence) | ({
+    type: 'session.dialog_unanswered';
+} & TypedTaggedEventStreamEnvelopeSessionDialogUnanswered) | ({
     type: 'session.drain_acked_with_assigned_work';
 } & TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork) | ({
     type: 'session.drain_fence_unavailable';
@@ -7873,6 +7989,25 @@ export type TypedTaggedEventStreamEnvelopeBeadClosed = {
     subject?: string;
     ts: string;
     type: 'bead.closed';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope bead.commented
+ */
+export type TypedTaggedEventStreamEnvelopeBeadCommented = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: NoPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'bead.commented';
     workflow?: WorkflowEventProjection;
 };
 
@@ -8272,6 +8407,25 @@ export type TypedTaggedEventStreamEnvelopeCustom = {
     subject?: string;
     ts: string;
     type: string;
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope dispatch.overdue
+ */
+export type TypedTaggedEventStreamEnvelopeDispatchOverdue = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: NoPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'dispatch.overdue';
     workflow?: WorkflowEventProjection;
 };
 
@@ -8770,6 +8924,25 @@ export type TypedTaggedEventStreamEnvelopeHookClaimReclaimedStale = {
 };
 
 /**
+ * TypedTaggedEventStreamEnvelope mail.acked
+ */
+export type TypedTaggedEventStreamEnvelopeMailAcked = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: NoPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'mail.acked';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
  * TypedTaggedEventStreamEnvelope mail.archived
  */
 export type TypedTaggedEventStreamEnvelopeMailArchived = {
@@ -8880,6 +9053,25 @@ export type TypedTaggedEventStreamEnvelopeMailReplied = {
     subject?: string;
     ts: string;
     type: 'mail.replied';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope mail.returned
+ */
+export type TypedTaggedEventStreamEnvelopeMailReturned = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: NoPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'mail.returned';
     workflow?: WorkflowEventProjection;
 };
 
@@ -9260,6 +9452,25 @@ export type TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence = {
     subject?: string;
     ts: string;
     type: 'session.demand_claim_divergence';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope session.dialog_unanswered
+ */
+export type TypedTaggedEventStreamEnvelopeSessionDialogUnanswered = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: SessionDialogUnansweredPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'session.dialog_unanswered';
     workflow?: WorkflowEventProjection;
 };
 

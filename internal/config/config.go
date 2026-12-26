@@ -293,6 +293,8 @@ type City struct {
 	Maintenance MaintenanceConfig `toml:"maintenance,omitempty"`
 	// Dispatch configures dispatch confirmation checks and overdue bounds.
 	Dispatch DispatchConfig `toml:"dispatch,omitempty"`
+	// LaneGroups defines named ordered lists of lanes for group-targeted gc sling dispatch.
+	LaneGroups []LaneGroup `toml:"lane_group,omitempty"`
 	// Federation names this city in a bead store it shares with other cities
 	// (see FederationConfig). Unset on a non-federated city.
 	Federation FederationConfig `toml:"federation,omitempty"`
@@ -793,8 +795,6 @@ type AgentOverride struct {
 	// MailWakeFrom overrides the senders whose local mail requests a reminder.
 	// An empty list clears the inherited setting.
 	MailWakeFrom *[]string `toml:"mail_wake_from,omitempty"`
-	// MailPriorityFrom overrides the local senders of immediate mail notifications.
-	MailPriorityFrom *[]string `toml:"mail_priority_from,omitempty"`
 	// MailWakeStart overrides whether listed mail may start a named session.
 	MailWakeStart *bool `toml:"mail_wake_start,omitempty"`
 	// ResumeCommand overrides the agent's resume_command template.
@@ -2721,6 +2721,8 @@ type DaemonConfig struct {
 	// single tick. Fresh generic pool session-bead creation uses the same
 	// budget so the controller does not materialize more ordinary pool sessions
 	// than it can wake. Bounded dependency-floor prerequisites are exempt.
+	// When more sessions wait than may start, configured named sessions and the
+	// agents they depend on start first, then the least recently started ones.
 	// Nil (unset) defaults to 5. Values <= 0 are treated as the default — set a
 	// positive integer to override.
 	MaxWakesPerTick *int `toml:"max_wakes_per_tick,omitempty" jsonschema:"default=5"`
@@ -3629,9 +3631,6 @@ type Agent struct {
 	// MailWakeFrom lists agents whose local mail requests a reminder. The
 	// reserved entry human includes local commands sent as human. Defaults to empty.
 	MailWakeFrom []string `toml:"mail_wake_from,omitempty"`
-	// MailPriorityFrom lists local agents whose explicit mail notifications
-	// should reach a running session without waiting for the turn to end.
-	MailPriorityFrom []string `toml:"mail_priority_from,omitempty"`
 	// MailWakeStart allows listed mail to start an eligible named session
 	// when a managed controller is available. Defaults to false.
 	MailWakeStart bool `toml:"mail_wake_start,omitempty"`
@@ -3708,7 +3707,6 @@ func (a Agent) Clone() Agent {
 	out.InheritedAppendFragments = append([]string(nil), a.InheritedAppendFragments...)
 	out.DependsOn = append([]string(nil), a.DependsOn...)
 	out.MailWakeFrom = slices.Clone(a.MailWakeFrom)
-	out.MailPriorityFrom = slices.Clone(a.MailPriorityFrom)
 	out.SharedSkills = append([]string(nil), a.SharedSkills...)
 	out.SharedMCP = append([]string(nil), a.SharedMCP...)
 	out.Env = deepCopyStringMap(a.Env)
@@ -4452,11 +4450,6 @@ func validateDependsOn(agents []Agent) error {
 
 	// Check all references exist.
 	for _, a := range agents {
-		for _, sender := range a.MailPriorityFrom {
-			if _, peer := MailWakePeerKid(sender); peer || sender == "human" || sender == "controller" || sender == a.QualifiedName() || !names[sender] {
-				return fmt.Errorf("agent %q: invalid mail_priority_from sender %q", a.QualifiedName(), sender)
-			}
-		}
 		for _, sender := range a.MailWakeFrom {
 			if kid, peer := MailWakePeerKid(sender); peer {
 				if !ValidVerifyKeyID(kid) {

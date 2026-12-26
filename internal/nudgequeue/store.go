@@ -213,15 +213,7 @@ func (s *Store) Terminalize(item Item, state, reason, commitBoundary string, now
 	if s == nil || s.store.Store == nil {
 		return nil
 	}
-	update := map[string]string{
-		"state":           state,
-		"last_attempt_at": formatOptionalTime(item.LastAttemptAt),
-		"last_error":      item.LastError,
-		"terminal_reason": reason,
-		"commit_boundary": commitBoundary,
-		"terminal_at":     now.UTC().Format(time.RFC3339),
-		"close_reason":    canonicalCloseReason(state),
-	}
+	update := terminalUpdate(item, state, reason, commitBoundary, now)
 
 	tryTerminalize := func(beadID string) error {
 		if beadID == "" {
@@ -259,6 +251,54 @@ func (s *Store) Terminalize(item Item, state, reason, commitBoundary string, now
 		return err
 	}
 	return nil
+}
+
+// TerminalizeAll is Terminalize for several items that share an outcome. Items
+// that take the same update are written and closed together: on a bd-backed store
+// that is one bd update and one bd close however many there are, where
+// Terminalize runs three processes for each. A group the store does not take
+// whole, for one missing bead say, is terminalized item by item. An item without
+// a bead id has no shadow bead to close: a deferred submit is queued without one.
+func (s *Store) TerminalizeAll(items []Item, state, reason, commitBoundary string, now time.Time) error {
+	if s == nil || s.store.Store == nil {
+		return nil
+	}
+	type attempt struct{ at, err string }
+	groups := make(map[attempt][]Item)
+	for _, item := range items {
+		if item.BeadID == "" {
+			continue
+		}
+		last := attempt{at: formatOptionalTime(item.LastAttemptAt), err: item.LastError}
+		groups[last] = append(groups[last], item)
+	}
+	var errs error
+	for _, group := range groups {
+		ids := make([]string, 0, len(group))
+		for _, item := range group {
+			ids = append(ids, item.BeadID)
+		}
+		closed, err := s.store.CloseAll(ids, terminalUpdate(group[0], state, reason, commitBoundary, now))
+		if err == nil && closed == len(ids) {
+			continue
+		}
+		for _, item := range group {
+			errs = errors.Join(errs, s.Terminalize(item, state, reason, commitBoundary, now))
+		}
+	}
+	return errs
+}
+
+func terminalUpdate(item Item, state, reason, commitBoundary string, now time.Time) map[string]string {
+	return map[string]string{
+		"state":           state,
+		"last_attempt_at": formatOptionalTime(item.LastAttemptAt),
+		"last_error":      item.LastError,
+		"terminal_reason": reason,
+		"commit_boundary": commitBoundary,
+		"terminal_at":     now.UTC().Format(time.RFC3339),
+		"close_reason":    canonicalCloseReason(state),
+	}
 }
 
 // RollbackEnqueue stamps the canonical rollback close_reason on a leaked nudge

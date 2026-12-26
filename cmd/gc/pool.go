@@ -364,7 +364,6 @@ func deepCopyAgent(src *config.Agent, name, dir string) config.Agent {
 		PackName:               src.PackName,
 	}
 	dst.MailWakeFrom = slices.Clone(src.MailWakeFrom)
-	dst.MailPriorityFrom = slices.Clone(src.MailPriorityFrom)
 	if len(src.DependsOn) > 0 {
 		dst.DependsOn = make([]string, len(src.DependsOn))
 		copy(dst.DependsOn, src.DependsOn)

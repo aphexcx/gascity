@@ -47,15 +47,6 @@ mail_wake_from = []
 	}
 }
 
-func TestMailPriorityRequiresLocalAgent(t *testing.T) {
-	for _, entry := range []string{"missing", "controller", "reader", "human", "city:remote"} {
-		agents := []Agent{{Name: "reader", MailPriorityFrom: []string{entry}}}
-		if err := ValidateAgents(agents); err == nil {
-			t.Errorf("accepted invalid mail_priority_from entry %q", entry)
-		}
-	}
-}
-
 func TestMailWakeSettings(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

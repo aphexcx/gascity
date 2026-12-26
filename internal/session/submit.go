@@ -178,6 +178,7 @@ func (m *Manager) submit(ctx context.Context, id, message, resumeCommand string,
 			}
 			resuming := State(b.Metadata["state"]) == StateSuspended || !running
 			delivery, err := m.sendLocked(ctx, id, b, sessName, message, resumeCommand, hints, usesImmediateDefaultSubmit(b, resuming))
+			outcome.Queued = delivery.Queued
 			return submitDelivered(sessName, delivery, err)
 		}
 	})

@@ -917,7 +917,6 @@ func TestDeepCopyAgentCoversAllFields(t *testing.T) {
 		ResumeCommand:                "claude --resume {{.SessionKey}} --dangerously",
 		DependsOn:                    []string{"other-agent"},
 		MailWakeFrom:                 []string{"other-agent"},
-		MailPriorityFrom:             []string{"other-agent"},
 		MailWakeStart:                true,
 		WakeMode:                     "fresh",
 		MouseMode:                    "on",
@@ -996,7 +995,6 @@ func TestDeepCopyAgentCoversAllFields(t *testing.T) {
 	src.PreStart[0] = "MUTATED"
 	src.Env["K"] = "MUTATED"
 	src.SessionSetup[0] = "MUTATED"
-	src.MailPriorityFrom[0] = "MUTATED"
 	src.Args[0] = "MUTATED"
 	src.ProcessNames[0] = "MUTATED"
 	src.InjectFragments[0] = "MUTATED"
@@ -1014,9 +1012,6 @@ func TestDeepCopyAgentCoversAllFields(t *testing.T) {
 	}
 	if dst.SessionSetup[0] == "MUTATED" {
 		t.Error("SessionSetup is not a deep copy")
-	}
-	if len(dst.MailPriorityFrom) != 1 || dst.MailPriorityFrom[0] != "other-agent" {
-		t.Error("MailPriorityFrom is not a deep copy")
 	}
 	if dst.Args[0] == "MUTATED" {
 		t.Error("Args is not a deep copy")

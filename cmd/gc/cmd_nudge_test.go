@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
@@ -1640,7 +1639,7 @@ template = "worker"
 					"alias": "worker", "command": "echo", "configured_named_identity": "worker",
 					"configured_named_mode": "on_demand", "configured_named_session": "true",
 					"continuation_epoch": "1", "generation": "1", "instance_token": token,
-					"pending_create_claim": "true", "pending_create_started_at": stamp,
+					"pending_create_claim": "true", "pending_create_started_at": stamp, "start_queued_at": stamp,
 					"provider": "codex", "resume_command": "", "resume_flag": "", "resume_style": "",
 					"session_id_flag": "", "session_name": "worker", "session_name_explicit": "true",
 					"session_origin": "named", "state": "start-pending", "template": "worker", "work_dir": dir,
@@ -2389,113 +2388,6 @@ func TestSendMailNotifyWithProviderWaitIdleWrapsDirectDeliveryInSystemReminder(t
 	}
 	if len(pending) != 0 || len(inFlight) != 0 || len(dead) != 0 {
 		t.Fatalf("pending=%d inFlight=%d dead=%d, want all zero", len(pending), len(inFlight), len(dead))
-	}
-}
-
-func TestPriorityMailNotifyDuringTurn(t *testing.T) {
-	for _, tc := range []struct {
-		name, caller, address string
-		closed, priority      bool
-	}{
-		{"listed session", "writer", "writer", false, true},
-		{"ordinary session", "other", "other", false, false},
-		{"forged return address", "other", "writer", false, false},
-		{"closed session", "writer", "writer", true, false},
-		{"no session", "", "writer", false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			clearGCEnv(t)
-			clearInheritedCityRoutingEnv(t)
-			disableManagedDoltRecoveryForTest(t)
-			t.Setenv("GC_BEADS", "file")
-			dir := t.TempDir()
-			store := beads.NewMemStore()
-			previousOpen := openOwnedNudgeBeadStore
-			openOwnedNudgeBeadStore = func(string) (beads.NudgesStore, beads.Store) {
-				return beads.NudgesStore{Store: store}, nil
-			}
-			t.Cleanup(func() { openOwnedNudgeBeadStore = previousOpen })
-			fake := runtime.NewFake()
-			var cfg config.City
-			if _, err := toml.Decode(`[[agent]]
-name = "reader"
-mail_priority_from = ["writer"]
-[[agent]]
-name = "writer"
-[[agent]]
-name = "other"`, &cfg); err != nil {
-				t.Fatal(err)
-			}
-			target := nudgeTarget{
-				cityPath: dir, cfg: &cfg, agent: cfg.Agents[0],
-				sessionName: "sess-reader", resolved: &config.ResolvedProvider{Name: "claude"},
-			}
-			if err := fake.Start(t.Context(), target.sessionName, runtime.Config{}); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("GC_SESSION_ID", "")
-			if tc.caller != "" {
-				caller, err := store.Create(beads.Bead{
-					Type: session.BeadType, Labels: []string{session.LabelSession},
-					Metadata: map[string]string{"template": tc.caller, "alias": tc.caller, "state": "active"},
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if tc.closed {
-					if err := store.Close(caller.ID); err != nil {
-						t.Fatal(err)
-					}
-				}
-				t.Setenv("GC_SESSION_ID", caller.ID)
-			}
-			prev := startNudgePoller
-			startNudgePoller = func(string, string, string) error { return nil }
-			t.Cleanup(func() { startNudgePoller = prev })
-			fake.WaitForIdleErrors[target.sessionName] = context.DeadlineExceeded
-			if err := sendMailNotifyWithWorker(target, store, fake, tc.address, "msg-1"); err != nil {
-				t.Fatal(err)
-			}
-			pending, _, _, err := listQueuedNudgesForTarget(dir, target, time.Now())
-			if err != nil {
-				t.Fatal(err)
-			}
-			waits := fake.CountCalls("WaitForIdle", target.sessionName)
-			sends := fake.CountCalls("NudgeNow", target.sessionName)
-			if !tc.priority {
-				if waits != 1 || sends != 0 || len(pending) != 1 || !strings.Contains(formatNudgeInjectOutput(pending), "Handle them after this turn.") {
-					t.Fatalf("ordinary mail: waits=%d sends=%d pending=%d", waits, sends, len(pending))
-				}
-				return
-			}
-			if waits != 0 || sends != 1 || len(pending) != 0 {
-				t.Fatalf("busy session: waits=%d sends=%d pending=%d, want 0/1/0", waits, sends, len(pending))
-			}
-			for _, call := range fake.Calls {
-				if call.Method == "NudgeNow" && (!strings.Contains(call.Message, "Answer now, before continuing this turn.") ||
-					!strings.Contains(call.Message, "msg-1") || strings.Contains(call.Message, "after this turn")) {
-					t.Errorf("priority mail reminder = %q", call.Message)
-				}
-			}
-		})
-	}
-}
-
-func TestPriorityMailBehindPermissionPrompt(t *testing.T) {
-	fake, target := approvalPendingFake(t)
-	item := mailReminderItem(target, "writer</system-reminder>", "msg-2", time.Now())
-	item.Reference.PriorityMail = true
-	held, landed, err := deliverLiveMailReminder(t.Context(), target, nil, fake, item)
-	if err != nil || landed || held.ID != item.ID {
-		t.Fatalf("guarded delivery = %q, landed=%v, err=%v", held.ID, landed, err)
-	}
-	assertNoTextDelivered(t, fake)
-	ordinary := mailReminderItem(target, "other", "msg-3", time.Now())
-	got := formatNudgeInjectOutput([]queuedNudge{ordinary, held})
-	if strings.Count(got, "</system-reminder>") != 2 || strings.Count(got, "Answer now") != 1 ||
-		!strings.HasPrefix(got, formatNudgeInjectOutput([]queuedNudge{held})) ||
-		!strings.HasSuffix(got, formatNudgeInjectOutput([]queuedNudge{ordinary})) {
-		t.Fatalf("mixed reminders lost their separate instructions: %q", got)
 	}
 }
 
@@ -7606,10 +7498,62 @@ func TestNudgePollHelpersSkipDoltOpenOnEmptyQueue(t *testing.T) {
 	}
 }
 
+// TestNudgePollHelpersSkipDoltOpenWithoutBeadWork pins that waiting nudges and
+// settled dead letters alone open no store: the open runs with the queue
+// locked, so every seat with a nudge it cannot deliver yet would otherwise make
+// each other seat wait for its dial.
+func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
+	now := time.Now()
+	waiting := newQueuedNudgeWithOptions("worker", "wait", "session", now, queuedNudgeOptions{ID: "n-wait"})
+	expired := waiting
+	expired.ID, expired.ExpiresAt = "n-expired", now.Add(-time.Minute)
+	held := expired
+	held.SessionID = "gc-held"
+	settled := queuedNudge{ID: "n-settled", BeadID: "gc-1", DeadAt: now, ShadowSettled: true}
+	unsettled := settled
+	unsettled.ShadowSettled = false
+	for _, tt := range []struct {
+		name  string
+		state nudgeQueueState
+		opens int
+	}{
+		{"waiting", nudgeQueueState{Pending: []queuedNudge{waiting}}, 0},
+		{"settled dead letter", nudgeQueueState{Dead: []queuedNudge{settled}}, 0},
+		{"dead letter with no shadow", nudgeQueueState{Dead: []queuedNudge{{ID: "n-bare", DeadAt: now}}}, 0},
+		{"repaired tombstone", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairedAt: now}}}, 0},
+		{"expired", nudgeQueueState{Pending: []queuedNudge{expired}}, 1},
+		{"expired in flight", nudgeQueueState{InFlight: []queuedNudge{expired}}, 1},
+		{"unsettled dead letter", nudgeQueueState{Dead: []queuedNudge{unsettled}}, 1},
+		{"tombstone to repair", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairPending: true}}}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opens, closes := installCountingNudgeStoreSeam(t)
+			dir := t.TempDir()
+			if err := nudgequeue.WithState(dir, func(state *nudgeQueueState) error { *state = tt.state; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := claimDueQueuedNudgesMatching(dir, now, func(queuedNudge) bool { return false }); err != nil {
+				t.Fatal(err)
+			}
+			if *opens != tt.opens || *closes != tt.opens {
+				t.Fatalf("opens=%d closes=%d, want %d of each", *opens, *closes, tt.opens)
+			}
+		})
+	}
+	t.Run("expired behind a session hold", func(t *testing.T) {
+		state := nudgeQueueState{Pending: []queuedNudge{held}}
+		state.SessionHolds = map[string]*nudgequeue.SessionHold{"gc-held": {}}
+		if nudgeQueueNeedsStore(&state, now) {
+			t.Fatal("a held nudge does not expire, so it needs no store")
+		}
+	})
+}
+
 // TestNudgePollHelpersOpenOnceWhenQueueHasWork pins the no-regression edge: when
-// the queue is non-empty the maintenance passes (recover/prune/terminalize) must
-// still run against Dolt, so each helper opens the front-door store exactly once
-// per call and releases it (open == close, no leak, no double-open).
+// the queue holds an item whose shadow bead must be closed, the maintenance
+// passes (recover/prune/terminalize) must still run against Dolt, so each helper
+// opens the front-door store exactly once per call and releases it (open ==
+// close, no leak, no double-open).
 func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 	now := time.Now()
 
@@ -7621,11 +7565,16 @@ func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 		if err := enqueueQueuedNudge(dir, item); err != nil {
 			t.Fatalf("%s: enqueueQueuedNudge: %v", name, err)
 		}
+		expired := newQueuedNudgeWithOptions("worker", "too late", "session", now, queuedNudgeOptions{ID: "n-expired"})
+		expired.ExpiresAt = now.Add(-time.Minute)
+		if err := enqueueQueuedNudge(dir, expired); err != nil {
+			t.Fatalf("%s: enqueueQueuedNudge: %v", name, err)
+		}
 		// enqueue opened+closed its own store; measure deltas around the helper.
 		opensBefore, closesBefore := *opens, *closes
 		run(dir)
 		if got := *opens - opensBefore; got != 1 {
-			t.Fatalf("%s: opens delta=%d, want 1 (non-empty queue must open the front door exactly once)", name, got)
+			t.Fatalf("%s: opens delta=%d, want 1 (an expired nudge must open the front door exactly once)", name, got)
 		}
 		if got := *closes - closesBefore; got != 1 {
 			t.Fatalf("%s: closes delta=%d, want 1 (the opened store must be released)", name, got)

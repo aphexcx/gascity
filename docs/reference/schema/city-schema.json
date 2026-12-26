@@ -355,13 +355,6 @@
           "type": "array",
           "description": "MailWakeFrom lists agents whose local mail requests a reminder. The\nreserved entry human includes local commands sent as human. Defaults to empty."
         },
-        "mail_priority_from": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "description": "MailPriorityFrom lists local agents whose explicit mail notifications\nshould reach a running session without waiting for the turn to end."
-        },
         "mail_wake_start": {
           "type": "boolean",
           "description": "MailWakeStart allows listed mail to start an eligible named session\nwhen a managed controller is available. Defaults to false."
@@ -718,13 +711,6 @@
           "type": "array",
           "description": "MailWakeFrom overrides the senders whose local mail requests a reminder.\nAn empty list clears the inherited setting."
         },
-        "mail_priority_from": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "description": "MailPriorityFrom overrides the local senders of immediate mail notifications."
-        },
         "mail_wake_start": {
           "type": "boolean",
           "description": "MailWakeStart overrides whether listed mail may start a named session."
@@ -1008,13 +994,6 @@
           },
           "type": "array",
           "description": "MailWakeFrom overrides the senders whose local mail requests a reminder.\nAn empty list clears the inherited setting."
-        },
-        "mail_priority_from": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array",
-          "description": "MailPriorityFrom replaces the local senders of immediate mail notifications."
         },
         "mail_wake_start": {
           "type": "boolean",
@@ -1326,6 +1305,13 @@
           "$ref": "#/$defs/DispatchConfig",
           "description": "Dispatch configures dispatch confirmation checks and overdue bounds."
         },
+        "lane_group": {
+          "items": {
+            "$ref": "#/$defs/LaneGroup"
+          },
+          "type": "array",
+          "description": "LaneGroups defines named ordered lists of lanes for group-targeted gc sling dispatch."
+        },
         "federation": {
           "$ref": "#/$defs/FederationConfig",
           "description": "Federation names this city in a bead store it shares with other cities\n(see FederationConfig). Unset on a non-federated city."
@@ -1513,7 +1499,7 @@
         },
         "max_wakes_per_tick": {
           "type": "integer",
-          "description": "MaxWakesPerTick caps how many sessions the reconciler may start in a\nsingle tick. Fresh generic pool session-bead creation uses the same\nbudget so the controller does not materialize more ordinary pool sessions\nthan it can wake. Bounded dependency-floor prerequisites are exempt.\nNil (unset) defaults to 5. Values \u003c= 0 are treated as the default — set a\npositive integer to override.",
+          "description": "MaxWakesPerTick caps how many sessions the reconciler may start in a\nsingle tick. Fresh generic pool session-bead creation uses the same\nbudget so the controller does not materialize more ordinary pool sessions\nthan it can wake. Bounded dependency-floor prerequisites are exempt.\nWhen more sessions wait than may start, configured named sessions and the\nagents they depend on start first, then the least recently started ones.\nNil (unset) defaults to 5. Values \u003c= 0 are treated as the default — set a\npositive integer to override.",
           "default": 5
         },
         "nudge_dispatcher": {
@@ -2021,6 +2007,28 @@
       "additionalProperties": false,
       "type": "object",
       "description": "K8sConfig holds native K8s session provider settings."
+    },
+    "LaneGroup": {
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Name is the group identifier passed to gc sling \u003cgroup\u003e \u003cbead\u003e."
+        },
+        "lanes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "description": "Lanes is the ordered list of lane qualified names in this group."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "name",
+        "lanes"
+      ],
+      "description": "LaneGroup defines a named ordered list of configured lanes that can be targeted as a group by gc sling."
     },
     "LocalDoctorCheck": {
       "properties": {
@@ -2877,6 +2885,11 @@
         "state_root": {
           "type": "string",
           "description": "StateRoot overrides the managed service state root. Defaults to\n.gc/services/{name}. The path must stay within .gc/services/."
+        },
+        "drain_timeout": {
+          "type": "string",
+          "description": "DrainTimeout is how long the calls running in the service may take to\nfinish when it is ended, as a duration string (e.g., \"25s\", \"5m\"): on a\nrestart, and when a config reload replaces or removes it. A call that is\nstill running then is canceled. State the longest time that one call can\nrightly take; it is no limit on a call while the service is not ended.\nDefaults to \"10s\"; at most \"10m\". A city's stop never waits longer than 10\nseconds, whatever is set here, and neither does any ending for an upgraded\nconnection (a WebSocket).",
+          "default": "10s"
         },
         "publication": {
           "$ref": "#/$defs/ServicePublicationConfig",

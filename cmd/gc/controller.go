@@ -1474,7 +1474,7 @@ func runController(
 		defer lock.Close() //nolint:errcheck // best-effort cleanup
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := newCityContext(cityPath)
 	defer cancel()
 
 	// Signal handler: SIGINT/SIGTERM → cancel.
@@ -1622,6 +1622,7 @@ func runController(
 	cs.startBeadEventWatcher(ctx)
 	cs.startEmergencyEventRelay(ctx)
 	cs.startMaintenanceLoop(ctx)
+	cs.startToolContextSweep(ctx, stderr)
 
 	// G13 §6 sweep-before-serve: reconcile orphan in_flight rig-create idem
 	// records (their goroutines did not survive this restart) BEFORE the API mux

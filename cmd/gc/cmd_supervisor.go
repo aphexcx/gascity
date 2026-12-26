@@ -2583,7 +2583,7 @@ func startOneCity(
 	configDirty := &atomic.Bool{}
 	forceShutdown := &atomic.Bool{}
 	reloadReqCh := make(chan reloadRequest)
-	cityCtx, cityCancel := context.WithCancel(context.Background())
+	cityCtx, cityCancel := newCityContext(path)
 	done := make(chan struct{})
 	mc := &managedCity{name: cityName, cancel: cityCancel, done: done, closer: fr}
 
@@ -2684,6 +2684,7 @@ func startOneCity(
 	_ = runPostPrepareStep("starting_bead_event_watcher", func() error {
 		cs.startBeadEventWatcher(cityCtx)
 		cs.startMaintenanceLoop(cityCtx)
+		cs.startToolContextSweep(cityCtx, stderr)
 		return nil
 	})
 
@@ -3122,6 +3123,7 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 		// runner, which refuses every bd command of a latched city. A check
 		// that fails leaves the city down, and the latch as it found it.
 		wasStopped := beadsProviderStopped(cityPath)
+		forgetCityRun(cityPath)
 		clearBeadsProviderStopped(cityPath)
 		// Under bd 1.3.x, the store-ahead check `gc start` applies before
 		// registration (bd 1.3.x would otherwise open a migrated proxied

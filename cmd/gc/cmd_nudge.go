@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/nudgepoller"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -178,6 +180,12 @@ type nudgeTarget struct {
 	sessionID         string
 	continuationEpoch string
 	sessionName       string
+	// resolvedSession is the session record this one call resolved, kept so
+	// the rest of the call reads it instead of the store. Only the one-shot
+	// gc session nudge sets it (resolveSessionNudgeTarget); a long-lived
+	// target such as the nudge poller's leaves it nil and re-reads the
+	// session each time.
+	resolvedSession *session.Info
 }
 
 type nudgeStatusJSON struct {
@@ -339,13 +347,20 @@ Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.`,
 func newNudgeDrainCmd(stdout, stderr io.Writer) *cobra.Command {
 	var inject bool
 	var hookFormat string
+	var toolHook bool
 	cmd := &cobra.Command{
 		Use:    "drain [session]",
 		Short:  "Deliver queued nudges for a session",
 		Long:   "Deliver queued nudges for a session. Used by runtime hooks.",
 		Args:   cobra.MaximumNArgs(1),
 		Hidden: true,
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if toolHook {
+				if len(args) != 0 || inject || hookFormat != "" {
+					return fmt.Errorf("--tool-hook only reads the invoking session's tool context")
+				}
+				return drainToolContext(cmd.InOrStdin(), stdout, stderr)
+			}
 			if cmdNudgeDrainWithFormat(args, inject, hookFormat, stdout, stderr) != 0 {
 				return errExit
 			}
@@ -354,7 +369,85 @@ func newNudgeDrainCmd(stdout, stderr io.Writer) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&inject, "inject", false, "emit <system-reminder> output for hook injection")
 	cmd.Flags().StringVar(&hookFormat, "hook-format", "", "format hook output for a provider")
+	cmd.Flags().BoolVar(&toolHook, "tool-hook", false, "emit active turn context for this hook event")
 	return cmd
+}
+
+// drainToolContext gives the model the messages that arrived during its turn.
+// It has no PreToolUse form: the client puts that hook's text beside the tool's
+// result, where PostToolUse puts it too.
+func drainToolContext(stdin io.Reader, stdout, stderr io.Writer) error {
+	id := os.Getenv("GC_SESSION_ID")
+	if os.Getenv(runtime.ToolContextEnv) != "1" || id == "" {
+		return nil
+	}
+	var hook struct {
+		Event   string `json:"hook_event_name"`
+		AgentID string `json:"agent_id"`
+	}
+	if err := json.NewDecoder(stdin).Decode(&hook); err != nil {
+		return fmt.Errorf("reading tool hook: %w", err)
+	}
+	// Nested agents inherit the session environment, but the parent turn
+	// alone owns the conversation and its reply route.
+	if hook.AgentID != "" {
+		return nil
+	}
+	switch hook.Event {
+	case "PostToolUse", "PostToolUseFailure", "Stop":
+	default:
+		return fmt.Errorf("unsupported tool hook %q", hook.Event)
+	}
+	city := os.Getenv("GC_CITY_PATH")
+	written := false
+	err := tmux.ConsumeToolContext(city, id, func(text string, given []tmux.ToolContextMessage) error {
+		// Every event takes this form, Stop too: there the turn goes on, and
+		// the transcript shows the text as it does for a tool call.
+		if err := json.NewEncoder(stdout).Encode(codexHookAdditionalContext(hook.Event, text)); err != nil {
+			return err
+		}
+		written = true
+		if err := recordToolContextDeliveries(city, id, given, time.Now()); err != nil {
+			fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck // best-effort stderr
+		}
+		return nil
+	})
+	if err != nil && written {
+		// The client ignores the output of a hook that fails, and the model is to
+		// get this one.
+		fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck // best-effort stderr
+		return nil
+	}
+	return err
+}
+
+// toolContextRecordWait bounds the wait for the queue's lock in a tool hook. The
+// client waits for the hook, and drops its output when the hook's time runs out.
+const toolContextRecordWait = 2 * time.Second
+
+// recordToolContextDeliveries keeps the room lines that a hook gave the model,
+// so that a hold of the session can queue those again that it never answered.
+func recordToolContextDeliveries(city, id string, given []tmux.ToolContextMessage, now time.Time) error {
+	given = slices.DeleteFunc(slices.Clone(given), func(m tmux.ToolContextMessage) bool {
+		return m.Source == "" || m.Source == "mail" || m.CreatedAt.IsZero()
+	})
+	if len(given) == 0 {
+		return nil
+	}
+	// Not withNudgeQueueState: the upkeep that follows there has no such bound.
+	err := nudgequeue.WithStateWait(city, toolContextRecordWait, func(state *nudgeQueueState) error {
+		for _, m := range given {
+			state.RecordDelivery(nudgequeue.HeldDelivery{
+				SessionID: id, Source: m.Source, Key: m.Key, Message: m.Message,
+				CreatedAt: m.CreatedAt, DeliveredAt: now.UTC(), Outcome: "accepted_for_injection",
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("the messages were given to the session, but not recorded: %w", err)
+	}
+	return nil
 }
 
 func newNudgePollCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -655,7 +748,7 @@ func classifyQueuedNudgeIDs(cityPath string, ids []string, now time.Time) (map[s
 	}
 	statuses := make(map[string]nudgeDropStatus, len(ids))
 	err := withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
-		front := maint.frontForState(state)
+		front := maint.frontForState(state, now)
 		deadline := noMaintenanceDeadline()
 		if err := recoverExpiredInFlightNudges(state, front, now, deadline); err != nil {
 			return err
@@ -697,6 +790,9 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	if inject && len(args) == 0 && !hookHasManagedIdentity() {
 		return 0
 	}
+	if inject {
+		defer beginPromptHook()()
+	}
 	// On every prompt, emit a live clock (operator-local + UTC + epoch) and
 	// the agent's active formula step (if any) as UserPromptSubmit hook context.
 	// When a nudge also fires we fold everything into that nudge's single
@@ -709,6 +805,10 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	// wispDelivered records the once-per-step marker; it runs only after the
 	// payload carrying the full step has been written successfully.
 	var wispDelivered func()
+	// step is where both come from. giveBack returns to the queue the claimed
+	// nudges this output has no room for (makeRoom), once it is out.
+	var step promptStepInjection
+	var giveBack func()
 	emittedHookContext := false
 	var injectPrefix string
 	var contextHookInput []byte
@@ -727,10 +827,16 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 			if !emittedHookContext {
 				line := injectPrefix + wispExtra
 				if line != "" {
-					if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", line); err == nil && wispDelivered != nil {
-						wispDelivered()
+					if err := writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", line); err == nil {
+						endHookOutput(stdout)
+						if wispDelivered != nil {
+							wispDelivered()
+						}
 					}
 				}
+			}
+			if giveBack != nil {
+				giveBack()
 			}
 		}()
 	}
@@ -750,7 +856,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 
-	target, err := resolveNudgeTarget(targetID, stderr)
+	target, err := resolveDrainTarget(targetID, inject && len(args) == 0, stderr)
 	if err != nil {
 		if inject {
 			injectPrefix += contextInjectLine(contextHookInput)
@@ -762,19 +868,23 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	if inject {
 		injectPrefix += contextInjectLineForAdvisory(contextHookInput, target.cfg.AgentDefaults.ContextAdvisory, target.agent.ContextAdvisory)
 		// Full step on first sight (or a step change), a one-line pointer on
-		// every prompt after that — see wisp_step_inject_once.go.
-		wispExtra, wispDelivered = wispStepInjectionForPrompt(
-			target.cityPath,
-			firstNonEmpty(target.sessionID, targetID),
-			wispStepConversationKey(target.continuationEpoch, conversationID),
+		// every prompt after that — see wisp_step_inject_once.go and inject_shown_step.go.
+		step = prepareStepInjectionForPrompt(
+			target, targetID, hookFormat,
+			contextHookInput, conversationID,
 		)
+		wispExtra, wispDelivered = step.text, step.delivered
 	}
 
 	now := time.Now()
 	// The drain hands text over without reading the pane, so it leaves a
 	// nudge that a tmux delivery was already attempted for, and the nudges
 	// waiting behind it, to the poller (claimFreshQueuedNudgesForTarget).
-	items, err := claimFreshQueuedNudgesForTarget(target.cityPath, target, now)
+	claim := claimFreshQueuedNudgesForTarget
+	if inject {
+		claim = claimHookNudgesForTarget
+	}
+	items, err := claim(target.cityPath, target, now)
 	if err != nil {
 		if inject {
 			return 0
@@ -808,6 +918,9 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		_ = recordQueuedNudgeFailureWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now())
 	}
 	candidates := items
+	if inject {
+		deliveryMailProvider = readNudgeMailAhead(deliveryMailProvider, candidates)
+	}
 	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
 	if err != nil {
 		// Release the claims so the next drain or poller pass retries
@@ -821,7 +934,14 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 	if len(blocked) > 0 {
-		if err := terminalizeBlockedQueuedNudges(target.cityPath, blocked); err != nil {
+		if inject {
+			err = withdrawBlockedQueuedNudges(blocked, func(items []queuedNudge, reason string) error {
+				return settleHookNudges(target.cityPath, deliveryStore, items, "failed", reason, "delivery-withdrawn")
+			})
+		} else {
+			err = terminalizeBlockedQueuedNudges(target.cityPath, blocked)
+		}
+		if err != nil {
 			// A surviving subset may share an earlier paste with the canceled
 			// items. Do not deliver it until withdrawal revokes that paste.
 			relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates))
@@ -830,6 +950,16 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 				return 0
 			}
 			return 1
+		}
+	}
+	if step.limited && len(items) > 0 {
+		var held []queuedNudge
+		items, held = step.makeRoom(injectPrefix, items)
+		wispExtra, wispDelivered = step.text, step.delivered
+		giveBack = func() {
+			if err := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(held)); err != nil {
+				fmt.Fprintf(stderr, "gc nudge drain: giving back nudges that did not fit: %v\n", err) //nolint:errcheck
+			}
 		}
 	}
 	if len(items) == 0 {
@@ -852,6 +982,9 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		// combined context is written.
 		emittedHookContext = true
 		writeErr = writeProviderHookContextForEvent(stdout, hookFormat, "UserPromptSubmit", injectPrefix+out+wispExtra)
+		if writeErr == nil {
+			endHookOutput(stdout)
+		}
 		if writeErr == nil && wispDelivered != nil {
 			wispDelivered()
 		}
@@ -867,7 +1000,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		return 1
 	}
 	if inject {
-		if err := ackQueuedNudgesWithOutcome(target.cityPath, queuedNudgeIDs(items), "accepted_for_injection", "", "hook-transport-accepted", target.sessionID); err != nil {
+		if err := settleHookNudges(target.cityPath, deliveryStore, items, "accepted_for_injection", "", "hook-transport-accepted", target.sessionID); err != nil {
 			fmt.Fprintf(stderr, "gc nudge drain: recording injection ack: %v\n", err) //nolint:errcheck
 			return 0
 		}
@@ -880,6 +1013,31 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 	}
 	stampLastNudgeDeliveredAt(deliverySessFront, target.sessionID, time.Now())
 	return 0
+}
+
+// resolveDrainTarget resolves the session a drain delivers to. A hook drains
+// for the session it runs in, which it knows by id; anything else names one.
+func resolveDrainTarget(identifier string, own bool, stderr io.Writer) (nudgeTarget, error) {
+	if !own {
+		return resolveNudgeTarget(identifier, stderr)
+	}
+	cityPath, err := resolveCity()
+	if err != nil {
+		return nudgeTarget{}, err
+	}
+	// Before the session's record, so that both use one read of the config.
+	cfg, err := loadCityConfig(cityPath, stderr)
+	if err != nil {
+		return nudgeTarget{}, err
+	}
+	seat, ok, err := readLiveOwnSeat(cityPath)
+	if err != nil {
+		return nudgeTarget{}, err
+	}
+	if !ok {
+		return resolveNudgeTarget(identifier, stderr)
+	}
+	return resolveNudgeTargetFromSessionInfo(cityPath, cfg, seat.info), nil
 }
 
 func queuedNudgeOptionsFromTarget(target nudgeTarget) queuedNudgeOptions {
@@ -1224,20 +1382,6 @@ func shouldKeepNudgePollerAlive(target nudgeTarget, missingSince, now time.Time)
 	return now.Sub(missingSince) < defaultNudgePollStartGrace
 }
 
-func deliverSessionNudge(target nudgeTarget, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
-	store, err := openNudgeBeadStoreErr(target.cityPath)
-	if err != nil || store.Store == nil {
-		fmt.Fprintf(stderr, "gc session nudge: opening the nudge store for %q: %v\n", target.agentKey(), err) //nolint:errcheck
-		return 1
-	}
-	sp, err := newSessionProvider()
-	if err != nil {
-		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
-		return 1
-	}
-	return deliverSessionNudgeWithWorker(target, store.Store, sp, message, mode, jsonOutput, stdout, stderr)
-}
-
 func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
 	held, err := nudgequeue.HoldDelivery(target.cityPath, nudgequeue.HeldDelivery{
 		SessionID: target.sessionID, Source: firstNonEmpty(target.holdSource, "session"),
@@ -1523,7 +1667,7 @@ func canRequestManagedNudgeWake(target nudgeTarget, store beads.Store) bool {
 func queueManagedSessionNudgeWake(target nudgeTarget, store beads.Store, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
 	item := newQueuedNudgeWithOptions(target.agentKey(), message, firstNonEmpty(target.holdSource, "session"), time.Now(), queuedNudgeOptionsFromTarget(target))
 	item.HoldKey = target.holdKey
-	if err := enqueueManagedNudgeThenWake(target, store, item); err != nil {
+	if err := enqueueManagedNudgeThenWake(target, store, item, nil); err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
 		return 1
 	}
@@ -1533,20 +1677,20 @@ func queueManagedSessionNudgeWake(target nudgeTarget, store beads.Store, message
 	return writeQueuedSessionNudgeResult(target, mode, jsonOutput, "", stdout, stderr)
 }
 
-func enqueueManagedNudgeThenWake(target nudgeTarget, store beads.Store, item queuedNudge) error {
+func enqueueManagedNudgeThenWake(target nudgeTarget, store beads.Store, item queuedNudge, patience *nudgeLockPatience) error {
 	// store is class-mixed here: the enqueue/rollback arms are nudge-class (wrap
 	// into the typed NudgesStore), while the wake arm reads the session bead and
 	// wakes it (sessions class), so it routes through the session coordination-class
 	// store via cliSessionStore (identity today). enqueue (NudgesStore wrap) and
 	// rollback (nudgeFrontDoor) stay nudges.
 	nudges := beads.NudgesStore{Store: store}
-	return enqueueManagedNudgeWithStores(target, nudges, item, func() error {
+	return enqueueManagedNudgeWithStores(target, nudges, item, patience, func() error {
 		return requestManagedNudgeWake(target, cliSessionFrontDoor(store, target.cfg, target.cityPath))
 	})
 }
 
-func enqueueManagedNudgeWithStores(target nudgeTarget, nudges beads.NudgesStore, item queuedNudge, wake func() error) error {
-	if err := enqueueQueuedNudgeWithStore(target.cityPath, nudges, item); err != nil {
+func enqueueManagedNudgeWithStores(target nudgeTarget, nudges beads.NudgesStore, item queuedNudge, patience *nudgeLockPatience, wake func() error) error {
+	if err := enqueueQueuedNudgePatiently(target.cityPath, nudges, item, clock.Real{}, patience); err != nil {
 		return err
 	}
 	if err := wake(); err != nil {
@@ -1615,7 +1759,7 @@ func managedNudgeWakeSkipReason(target nudgeTarget, sessFront *session.Store) st
 func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.Handle, error) {
 	if target.sessionName != "" {
 		if target.sessionID != "" || target.continuationEpoch != "" {
-			obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+			obs, err := observeNudgeTargetRuntime(target, store, sp)
 			if err == nil {
 				matches, matchErr := nudgeTargetLiveGenerationMatches(target, obs, sp)
 				if matchErr != nil {
@@ -1706,9 +1850,36 @@ func workerHandleForObservedNudgeTarget(target nudgeTarget, store beads.Store, s
 	return workerHandleForNudgeTarget(target, store, sp)
 }
 
+// carriesSessionRecord reports whether the target holds the session record
+// its own call resolved (see nudgeTarget.resolvedSession).
+func (t nudgeTarget) carriesSessionRecord() bool {
+	return t.resolvedSession != nil && t.sessionID != "" && t.resolvedSession.ID == t.sessionID
+}
+
+// nudgeTargetSessionRecord returns the target's session record: the one its
+// call resolved when the target carries it, otherwise a fresh exact-id read.
+func nudgeTargetSessionRecord(target nudgeTarget, store beads.Store) (session.Info, error) {
+	if target.carriesSessionRecord() {
+		return *target.resolvedSession, nil
+	}
+	info, _, err := session.ResolveSessionRecordByExactID(store, target.sessionID)
+	return info, err
+}
+
+// observeNudgeTargetRuntime observes the runtime a nudge handle will drive,
+// before the generation fence. A target carrying the open session record its
+// call resolved for this runtime name observes the runtime straight from that
+// record; any other target re-resolves the runtime name through the store.
+func observeNudgeTargetRuntime(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
+	if target.carriesSessionRecord() && !target.resolvedSession.Closed && target.resolvedSession.SessionName == target.sessionName {
+		return observeNudgeSessionRuntime(target, *target.resolvedSession, sp)
+	}
+	return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+}
+
 func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
-	if target.sessionID != "" && store != nil {
-		info, _, err := session.ResolveSessionRecordByExactID(store, target.sessionID)
+	if target.sessionID != "" && (store != nil || target.carriesSessionRecord()) {
+		info, err := nudgeTargetSessionRecord(target, store)
 		if err == nil {
 			if info.Closed {
 				return worker.LiveObservation{
@@ -1754,6 +1925,18 @@ func observeNudgeSessionInfo(target nudgeTarget, info session.Info, sp runtime.P
 			SessionName:      info.SessionName,
 		}, nil
 	}
+	obs, err := observeNudgeSessionRuntime(target, info, sp)
+	if err != nil {
+		return worker.LiveObservation{}, err
+	}
+	return applyNudgeTargetGenerationFence(target, obs, sp)
+}
+
+// observeNudgeSessionRuntime observes the runtime of a session record already
+// in hand: liveness, attachment and last activity, read from the runtime as it
+// is now. It makes no store read and applies no generation fence; callers
+// apply the fence with the consequence their decision needs.
+func observeNudgeSessionRuntime(target nudgeTarget, info session.Info, sp runtime.Provider) (worker.LiveObservation, error) {
 	if !info.Closed && strings.TrimSpace(info.SessionName) != "" {
 		var transport string
 		if factory, err := workerFactoryWithConfig("", nil, sp, target.cfg); err == nil {
@@ -1794,7 +1977,7 @@ func observeNudgeSessionInfo(target nudgeTarget, info session.Info, sp runtime.P
 			}
 		}
 	}
-	return applyNudgeTargetGenerationFence(target, obs, sp)
+	return obs, nil
 }
 
 func applyNudgeTargetGenerationFence(target nudgeTarget, obs worker.LiveObservation, sp runtime.Provider) (worker.LiveObservation, error) {
@@ -1937,7 +2120,9 @@ func queuedNudgeDowngradeNote(target nudgeTarget, undelivered worker.NudgeUndeli
 	}
 }
 
-func sendMailNotify(target nudgeTarget, sender, messageID string) error {
+// sendMailNotify asks for target's turn for the stored mail messageID. A caller
+// that keeps trying while the queue is busy passes its patience, others nil.
+func sendMailNotify(target nudgeTarget, sender, messageID string, patience *nudgeLockPatience) error {
 	store, err := openNudgeBeadStoreErr(target.cityPath)
 	if err != nil {
 		return err
@@ -1949,7 +2134,7 @@ func sendMailNotify(target nudgeTarget, sender, messageID string) error {
 	if err != nil {
 		return err
 	}
-	return sendMailNotifyWithWorker(target, store.Store, sp, sender, messageID)
+	return sendMailNotifyWithWorkerPatiently(target, store.Store, sp, sender, messageID, patience)
 }
 
 // sendMailNotifyWithProvider is the store-less notify path (human sender,
@@ -1961,39 +2146,17 @@ func sendMailNotifyWithProvider(target nudgeTarget, sp runtime.Provider) error {
 	return sendMailNotifyWithWorker(target, nil, sp, "human", "")
 }
 
-// priorityMailSender checks the invoking session independently of the return
-// address, which can be chosen with --from. Only explicit local notifications
-// pass here. Peer keys and implicit wake requests cannot opt into this path.
-func priorityMailSender(target nudgeTarget, sessions beads.Store, sender string) bool {
-	id := os.Getenv("GC_SESSION_ID")
-	if id == "" || sessions == nil || target.cfg == nil || len(target.agent.MailPriorityFrom) == 0 {
-		return false
-	}
-	if _, peer := config.MailWakePeerKid(sender); peer {
-		return false
-	}
-	info, err := sessionFrontDoor(sessions).Get(id)
-	if err != nil {
-		telemetry.RecordNudge(context.Background(), target.agentKey(), fmt.Errorf("resolving priority mail sender: %w", err))
-		return false
-	}
-	if info.Closed || info.ID != id || session.MailboxAddressFromInfo(info) != sender {
-		return false
-	}
-	agent, ok := (localMailWakePolicy{cfg: target.cfg}).agent(info)
-	return ok && slices.Contains(target.agent.MailPriorityFrom, agent.QualifiedName())
+func sendMailNotifyWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, sender, messageID string) error {
+	return sendMailNotifyWithWorkerPatiently(target, store, sp, sender, messageID, nil)
 }
 
-func sendMailNotifyWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, sender, messageID string) error {
+func sendMailNotifyWithWorkerPatiently(target nudgeTarget, store beads.Store, sp runtime.Provider, sender, messageID string, patience *nudgeLockPatience) error {
 	item := mailReminderItem(target, sender, messageID, time.Now())
 	// Session-class store for the observe/handle reads and the last-nudge stamp
 	// below; the raw store keeps flowing to canRequestManagedNudgeWake,
 	// enqueueManagedNudgeThenWake, and enqueueQueuedNudge (nudge class). nil store
 	// -> nil (identity), preserving the store-less WithProvider caller.
 	sessStore := cliSessionStore(store, target.cfg, target.cityPath)
-	if item.Reference != nil && priorityMailSender(target, sessStore, sender) {
-		item.Reference.PriorityMail = true
-	}
 	obs, err := workerObserveNudgeTarget(target, sessStore, sp)
 	if err != nil {
 		return err
@@ -2014,7 +2177,7 @@ func sendMailNotifyWithWorker(target nudgeTarget, store beads.Store, sp runtime.
 		}
 	}
 	if !obs.Running && canRequestManagedNudgeWake(target, store) {
-		if err := enqueueManagedNudgeThenWake(target, store, item); err != nil {
+		if err := enqueueManagedNudgeThenWake(target, store, item, patience); err != nil {
 			return err
 		}
 		if err := nudgePokeController(target.cityPath); err != nil {
@@ -2024,7 +2187,7 @@ func sendMailNotifyWithWorker(target nudgeTarget, store beads.Store, sp runtime.
 		}
 		return nil
 	}
-	if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+	if err := enqueueQueuedNudgePatiently(target.cityPath, beads.NudgesStore{}, item, clock.Real{}, patience); err != nil {
 		return errors.Join(err, releaseLiveNudgeReservation(target, sp, item.ID))
 	}
 	if obs.Running {
@@ -2132,7 +2295,7 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 		}
 	}
 	if !obs.Running && canRequestManagedNudgeWake(target, d.nudges.Store) {
-		if err := enqueueManagedNudgeWithStores(target, d.nudges, item, func() error {
+		if err := enqueueManagedNudgeWithStores(target, d.nudges, item, nil, func() error {
 			return requestManagedNudgeWakeWithWithdrawal(target, sessionFrontDoor(d.sessions), d.withdraw)
 		}); err != nil {
 			return err
@@ -2159,32 +2322,28 @@ func mailReminderItem(target nudgeTarget, sender, messageID string, now time.Tim
 	if messageID != "" {
 		opts.Reference = &nudgeReference{Kind: "mail", ID: messageID}
 	}
-	return newQueuedNudgeWithOptions(target.agentKey(), fmt.Sprintf("You have mail from %s", sender), "mail", now, opts)
+	return newQueuedNudgeWithOptions(target.agentKey(), mailReminderText(target.cfg, sender, messageID), "mail", now, opts)
 }
 
 func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore beads.Store, sp runtime.Provider, item queuedNudge) (queuedNudge, bool, error) {
 	handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
 	if err == nil {
-		req := worker.NudgeRequest{
+		about := runtime.ToolBoundary{Source: "mail", CreatedAt: item.CreatedAt}
+		if item.Reference != nil {
+			about.Key = item.Reference.ID
+		}
+		result, nudgeErr := handle.Nudge(runtime.WithToolBoundary(ctx, about), worker.NudgeRequest{
 			DeliveryID: item.ID,
 			Text:       item.Message,
 			Delivery:   worker.NudgeDeliveryWaitIdle,
 			Source:     "mail",
 			Wake:       worker.NudgeWakeLiveOnly,
+		})
+		if nudgeErr == nil && result.AtToolCall {
+			// The session's next tool hook has the reminder. A second copy must
+			// not go to the queue.
+			return item, true, nil
 		}
-		if isPriorityMail(item) {
-			pending, err := handle.Pending(ctx)
-			if err != nil {
-				telemetry.RecordNudge(ctx, target.agentKey(), err)
-				return item, false, nil
-			}
-			if pending != nil {
-				return item, false, nil
-			}
-			req.Delivery = worker.NudgeDeliveryImmediate
-			req.Text = formatPriorityMail(item)
-		}
-		result, nudgeErr := handle.Nudge(ctx, req)
 		if nudgeErr == nil {
 			// Unconfirmed submit = not live-delivered for this caller
 			// falls through to the queue like any other error.
@@ -2756,6 +2915,42 @@ func blockedQueuedWaitNudgeReason(sessFront *session.Store, item queuedNudge) (s
 	}
 }
 
+// mailReadAhead answers Get from the results it holds and asks its provider for
+// the other ids.
+type mailReadAhead struct {
+	mail.Provider
+	read map[string]beadmail.GetResult
+}
+
+func (m mailReadAhead) Get(id string) (mail.Message, error) {
+	if result, ok := m.read[id]; ok {
+		return result.Message, result.Err
+	}
+	return m.Provider.Get(id)
+}
+
+// readNudgeMailAhead reads the messages that items announce in one store call.
+// Read one by one, those of twenty mail nudges outlast a hook, which is then
+// stopped before it has settled any of them. If the read fails, each message is
+// asked for on its own and reports its own error.
+func readNudgeMailAhead(mp mail.Provider, items []queuedNudge) mail.Provider {
+	provider, ok := mp.(*beadmail.Provider)
+	if !ok {
+		return mp
+	}
+	var ids []string
+	for _, item := range items {
+		if item.Source == "mail" && item.Reference != nil && item.Reference.Kind == "mail" && item.Reference.ID != "" {
+			ids = append(ids, item.Reference.ID)
+		}
+	}
+	read, err := provider.GetMany(ids)
+	if err != nil {
+		return mp
+	}
+	return mailReadAhead{Provider: mp, read: read}
+}
+
 // blockedQueuedMailNudgeReason re-reads the mail message a queued mail nudge
 // announces. A message that has vanished (e.g. archived — gastownhall/gascity#4422
 // deletes the underlying bead) is withdrawn as "mail-missing" rather than
@@ -2782,8 +2977,14 @@ func blockedQueuedMailNudgeReason(mp mail.Provider, item queuedNudge) (string, b
 }
 
 func terminalizeBlockedQueuedNudges(cityPath string, blocked map[string][]queuedNudge) error {
+	return withdrawBlockedQueuedNudges(blocked, func(items []queuedNudge, reason string) error {
+		return ackQueuedNudgesWithOutcome(cityPath, queuedNudgeIDs(items), "failed", reason, "delivery-withdrawn")
+	})
+}
+
+func withdrawBlockedQueuedNudges(blocked map[string][]queuedNudge, withdraw func(items []queuedNudge, reason string) error) error {
 	for reason, items := range blocked {
-		if err := ackQueuedNudgesWithOutcome(cityPath, queuedNudgeIDs(items), "failed", reason, "delivery-withdrawn"); err != nil {
+		if err := withdraw(items, reason); err != nil {
 			return err
 		}
 	}
@@ -2824,31 +3025,8 @@ func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 	})
 }
 
-func isPriorityMail(item queuedNudge) bool {
-	return item.Reference != nil && item.Reference.Kind == "mail" && item.Reference.PriorityMail
-}
-
-func formatPriorityMail(item queuedNudge) string {
-	return fmt.Sprintf("<system-reminder>\n[mail] %s. Read it with gc mail read %s. Answer now, before continuing this turn.\n</system-reminder>\n",
-		extmsg.SanitizeForSystemReminder(item.Message), extmsg.SanitizeForSystemReminder(item.Reference.ID))
-}
-
 func formatNudgeInjectOutput(items []queuedNudge) string {
 	var sb strings.Builder
-	if slices.ContainsFunc(items, isPriorityMail) {
-		var ordinary []queuedNudge
-		for _, item := range items {
-			if isPriorityMail(item) {
-				sb.WriteString(formatPriorityMail(item))
-			} else {
-				ordinary = append(ordinary, item)
-			}
-		}
-		if len(ordinary) == 0 {
-			return sb.String()
-		}
-		items = ordinary
-	}
 	sb.WriteString("<system-reminder>\n")
 	if len(items) == 1 {
 		sb.WriteString("You have a deferred reminder that was queued until a safe boundary:\n\n")
@@ -3056,12 +3234,14 @@ func queuedNudgeClaimableForTarget(target nudgeTarget, item queuedNudge, liveSes
 
 // nudgeMaintenanceStore lazily opens the Dolt-backed nudge front-door store the
 // first time a poll helper actually has front-door work to do — i.e. the flock'd
-// state.json queue is non-empty and a recover/prune/terminalize pass may need to
-// shadow a terminal-state bead. On the common idle tick the queue is empty, the
-// maintenance passes are no-ops, and the store is never opened, so N idle
+// state.json queue holds an item whose shadow bead a recover/prune/terminalize
+// pass has to close or check (nudgeQueueNeedsStore). Without one the passes
+// touch the queue file alone and the store is never opened, so N idle
 // `gc nudge poll` sidecars no longer each dial the sql-server (~2 connections:
-// main pool + a SHOW DATABASES init probe) every 2s. See
-// TestNudgePollHelpersSkipDoltOpenOnEmptyQueue.
+// main pool + a SHOW DATABASES init probe) every 2s, and a poller whose nudges
+// cannot be delivered yet does not dial it with the queue locked. See
+// TestNudgePollHelpersSkipDoltOpenOnEmptyQueue and
+// TestNudgePollHelpersSkipDoltOpenWithoutBeadWork.
 //
 // It closes exactly the handle it opened, and only if it opened one,
 // preserving the closeBeadStoreHandle ownership contract the …WithStore
@@ -3080,13 +3260,11 @@ type nudgeMaintenanceStore struct {
 }
 
 // frontForState returns the front-door handle to use for the maintenance passes
-// over state, opening the underlying store on first need. When the queue has no
-// Pending/InFlight/Dead items there is nothing for recover/prune/terminalize to
-// do, so the store is left closed and the returned front is nil — every
-// maintenance pass only dereferences front while iterating a non-empty slice, so
-// a nil front is never touched on an empty queue.
-func (m *nudgeMaintenanceStore) frontForState(state *nudgeQueueState) *nudgequeue.Store {
-	if nudgeQueueHasWork(state) {
+// over state at now, opening the underlying store on first need. When no item
+// needs its shadow bead closed or checked, the store is left closed and the
+// returned front is nil: the passes reach for front only on such an item.
+func (m *nudgeMaintenanceStore) frontForState(state *nudgeQueueState, now time.Time) *nudgequeue.Store {
+	if nudgeQueueNeedsStore(state, now) {
 		m.ensureOpen()
 	}
 	return m.front
@@ -3116,11 +3294,23 @@ func (m *nudgeMaintenanceStore) close() error {
 	return closeBeadStoreHandle(m.handle)
 }
 
-// nudgeQueueHasWork reports whether the queue holds any item a maintenance pass
-// could act on. An empty queue means recover/prune/terminalize are all no-ops,
-// so the Dolt front door need not be opened for this tick.
-func nudgeQueueHasWork(state *nudgeQueueState) bool {
-	return len(state.Pending) > 0 || len(state.InFlight) > 0 || len(state.Dead) > 0 || len(state.Tombstones) > 0
+// nudgeQueueNeedsStore reports whether a maintenance pass at now has a shadow
+// bead to close or check: an expired nudge, a dead letter no pass has settled,
+// or a tombstone awaiting repair. For everything else recover, prune and
+// terminalize change the queue file alone, so the Dolt front door need not be
+// opened for this tick.
+func nudgeQueueNeedsStore(state *nudgeQueueState, now time.Time) bool {
+	expired := func(item queuedNudge) bool { return queuedNudgeExpired(state, item, now) }
+	return slices.ContainsFunc(state.Pending, expired) ||
+		slices.ContainsFunc(state.InFlight, expired) ||
+		slices.ContainsFunc(state.Dead, func(item queuedNudge) bool { return item.BeadID != "" && !item.ShadowSettled }) ||
+		slices.ContainsFunc(state.Tombstones, func(t nudgequeue.Tombstone) bool { return t.RepairPending })
+}
+
+// queuedNudgeExpired reports whether item's lifetime has run out at now. A nudge
+// behind a session hold does not expire.
+func queuedNudgeExpired(state *nudgeQueueState, item queuedNudge, now time.Time) bool {
+	return state.SessionHolds[item.SessionID] == nil && !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now)
 }
 
 func claimDueQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, error) {
@@ -3134,7 +3324,29 @@ func claimDueQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time
 // may be in the input line or already submitted through tmux, and the poller's
 // delivery under its identity is what settles it (nudgequeue.ClaimFreshBatch).
 func claimFreshQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, error) {
-	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimFreshBatch, queuedNudgeMatchForTarget(cityPath, target), target)
+	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimFreshBatch, queuedNudgeMatchForTarget(cityPath, target), true, target)
+}
+
+// claimHookNudgesForTarget is claimFreshQueuedNudgesForTarget for a prompt hook.
+//
+// A prompt waits for this claim, so it leaves the shadow beads of other
+// sessions' dead nudges to enqueues, pollers and the supervisor's sweep: one that
+// cannot be closed costs a pass its whole maintenance budget, with the queue
+// locked. And since most prompts find nothing queued for their session, it looks
+// before it locks. The queue file is replaced whole, so it can be read while
+// another process holds the lock; a nudge queued a moment later is delivered as
+// one queued just after the drain.
+func claimHookNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, error) {
+	match := queuedNudgeMatchForTarget(cityPath, target)
+	queue, err := nudgequeue.LoadQueueOnly(cityPath)
+	if err != nil {
+		return nil, err
+	}
+	lapsed := func(item queuedNudge) bool { return !item.LeaseUntil.After(now) && match(item) }
+	if !slices.ContainsFunc(queue.Pending, match) && !slices.ContainsFunc(queue.InFlight, lapsed) {
+		return nil, nil
+	}
+	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimFreshBatch, match, false, target)
 }
 
 // queuedNudgeMatchForTarget returns the claim filter for target's queued
@@ -3156,13 +3368,15 @@ func queuedNudgeMatchForTarget(cityPath string, target nudgeTarget) func(queuedN
 }
 
 func claimDueQueuedNudgesMatching(cityPath string, now time.Time, match func(queuedNudge) bool, target ...nudgeTarget) ([]queuedNudge, error) {
-	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimDueBatch, match, target...)
+	return claimQueuedNudgesMatching(cityPath, now, nudgequeue.ClaimDueBatch, match, true, target...)
 }
 
 // claimQueuedNudgesMatching runs the queue's maintenance and then claim, the
 // batch selection: nudgequeue.ClaimDueBatch, or nudgequeue.ClaimFreshBatch for
-// a consumer that must leave attempted nudges alone.
-func claimQueuedNudgesMatching(cityPath string, now time.Time, claim func(*nudgeQueueState, time.Time, time.Duration, func(queuedNudge) bool) []queuedNudge, match func(queuedNudge) bool, target ...nudgeTarget) ([]queuedNudge, error) {
+// a consumer that must leave attempted nudges alone. Without repairShadows the
+// maintenance touches the queue file alone; an item it expires keeps an open
+// shadow bead until a pass with repairShadows closes it.
+func claimQueuedNudgesMatching(cityPath string, now time.Time, claim func(*nudgeQueueState, time.Time, time.Duration, func(queuedNudge) bool) []queuedNudge, match func(queuedNudge) bool, repairShadows bool, target ...nudgeTarget) ([]queuedNudge, error) {
 	maint := nudgeMaintenanceStore{cityPath: cityPath}
 	defer maint.close() //nolint:errcheck // best-effort
 	var claimed []queuedNudge
@@ -3172,7 +3386,10 @@ func claimQueuedNudgesMatching(cityPath string, now time.Time, claim func(*nudge
 		if len(target) > 0 && state.SessionHolds[target[0].sessionID] != nil {
 			return nil
 		}
-		front := maint.frontForState(state)
+		var front *nudgequeue.Store
+		if repairShadows {
+			front = maint.frontForState(state, now)
+		}
 		deadline := now.Add(nudgeEnqueueMaintenanceBudget)
 		if err := recoverExpiredInFlightNudges(state, front, now, deadline); err != nil {
 			return err
@@ -3180,8 +3397,10 @@ func claimQueuedNudgesMatching(cityPath string, now time.Time, claim func(*nudge
 		if err := pruneExpiredQueuedNudges(state, front, now, deadline); err != nil {
 			return err
 		}
-		if err := pruneDeadQueuedNudges(cityPath, state, front, now, deadline); err != nil {
-			return err
+		if repairShadows {
+			if err := pruneDeadQueuedNudges(cityPath, state, front, now, deadline); err != nil {
+				return err
+			}
 		}
 		claimed = claim(state, now, defaultQueuedNudgeClaimTTL, match)
 		if len(target) > 0 && target[0].sessionName != "" {
@@ -3210,7 +3429,7 @@ func listQueuedNudges(cityPath, agentName string, now time.Time) ([]queuedNudge,
 	var inFlight []queuedNudge
 	var dead []queuedNudge
 	err := withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
-		front := maint.frontForState(state)
+		front := maint.frontForState(state, now)
 		deadline := now.Add(nudgeEnqueueMaintenanceBudget)
 		if err := recoverExpiredInFlightNudges(state, front, now, deadline); err != nil {
 			return err
@@ -3323,7 +3542,7 @@ func readNudgeStatus(cityPath string, target nudgeTarget, now time.Time, clk clo
 	defer maint.close() //nolint:errcheck // best-effort
 	var status nudgeStatusJSON
 	err := withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
-		front := maint.frontForState(state)
+		front := maint.frontForState(state, now)
 		deadline := now.Add(nudgeEnqueueMaintenanceBudget)
 		if err := recoverExpiredInFlightNudgesWithClock(state, front, now, deadline, clk); err != nil {
 			return err
@@ -3435,6 +3654,10 @@ func enqueueQueuedNudgeWithStore(cityPath string, store beads.NudgesStore, item 
 }
 
 func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStore, item queuedNudge, clk clock.Clock) error {
+	return enqueueQueuedNudgePatiently(cityPath, store, item, clk, nil)
+}
+
+func enqueueQueuedNudgePatiently(cityPath string, store beads.NudgesStore, item queuedNudge, clk clock.Clock, patience *nudgeLockPatience) error {
 	ownStore := false
 	var opened beads.Store
 	if store.Store == nil {
@@ -3455,7 +3678,7 @@ func enqueueQueuedNudgeWithStoreAndClock(cityPath string, store beads.NudgesStor
 	if beadID != "" {
 		item.BeadID = beadID
 	}
-	err = withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
+	err = patience.withState(cityPath, func(state *nudgeQueueState) error {
 		now := clk.Now()
 		if item.OriginID != "" {
 			if err := nudgequeue.RecordReplay(state, item.OriginID, item.ID, now); err != nil {
@@ -3556,13 +3779,9 @@ func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, 
 	}
 	maint := nudgeMaintenanceStore{cityPath: cityPath}
 	defer maint.close() //nolint:errcheck // best-effort
-	want := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		want[id] = true
-	}
 	return withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
 		now := time.Now()
-		front := maint.frontForState(state)
+		front := maint.frontForState(state, now)
 		deadline := now.Add(nudgeEnqueueMaintenanceBudget)
 		if err := recoverExpiredInFlightNudges(state, front, now, deadline); err != nil {
 			return err
@@ -3573,55 +3792,83 @@ func ackQueuedNudgesWithOutcome(cityPath string, ids []string, outcome, reason, 
 		if err := pruneDeadQueuedNudges(cityPath, state, front, now, deadline); err != nil {
 			return err
 		}
-		var terminal []queuedNudge
-		filtered := state.Pending[:0]
-		for _, item := range state.Pending {
-			if want[item.ID] {
-				terminal = append(terminal, item)
-				continue
-			}
-			filtered = append(filtered, item)
-		}
-		state.Pending = filtered
-		inFlight := state.InFlight[:0]
-		for _, item := range state.InFlight {
-			if want[item.ID] {
-				terminal = append(terminal, item)
-				continue
-			}
-			inFlight = append(inFlight, item)
-		}
-		state.InFlight = inFlight
-		for _, item := range terminal {
-			if outcome == "injected" || outcome == "injected_unobserved" {
-				// The claim labels an item with the session that delivers it.
-				key := item.DraftHoldKey()
-				if h, ok := state.DraftHolds[key]; ok && h.Covers(key, item) {
-					delete(state.DraftHolds, key)
-				}
-			}
-			// terminal items come from a non-empty Pending/InFlight, so the
-			// store is already open; ensureOpen is idempotent and just returns
-			// the cached handle here.
-			if err := markQueuedNudgeTerminal(maint.ensureOpen(), item, outcome, reason, commitBoundary, now); err != nil {
-				return err
-			}
-			// An alias can resolve to a different session between enqueue and drain.
-			id := item.SessionID
-			if len(recipient) != 0 {
-				id = recipient[0]
-			}
-			key := item.HoldKey
-			if key == "" && item.Reference != nil && item.Reference.ID != "" {
-				key = item.Reference.Kind + ":" + item.Reference.ID
-			}
-			state.RecordDelivery(nudgequeue.HeldDelivery{
-				SessionID: id, Message: item.Message, Source: item.Source, Key: key,
-				CreatedAt: item.CreatedAt, DeliveredAt: now.UTC(), Outcome: outcome,
-			})
-		}
-		return nil
+		return dequeueSettledNudges(state, ids, outcome, now, func(item queuedNudge) error {
+			// ensureOpen is idempotent: it opens the store here unless the
+			// maintenance above already needed it.
+			return markQueuedNudgeTerminal(maint.ensureOpen(), item, outcome, reason, commitBoundary, now)
+		}, recipient...)
 	})
+}
+
+// settleHookNudges is ackQueuedNudgesWithOutcome for a prompt hook, which holds
+// the claim on items, keeps a prompt waiting and can be stopped at any moment.
+// It closes their shadow beads together and before it takes the queue lock, so
+// neither the hook's own time nor the wait it causes others grows with the
+// number of items. Stopped on the way, it leaves them claimed: they come back
+// when the lease runs out. The queue's maintenance is left to others, as in
+// claimHookNudgesForTarget.
+func settleHookNudges(cityPath string, store beads.NudgesStore, items []queuedNudge, outcome, reason, commitBoundary string, recipient ...string) error {
+	now := time.Now()
+	if err := nudgeFrontDoor(store).TerminalizeAll(items, outcome, reason, commitBoundary, now); err != nil {
+		return err
+	}
+	return withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
+		return dequeueSettledNudges(state, queuedNudgeIDs(items), outcome, now, func(queuedNudge) error { return nil }, recipient...)
+	})
+}
+
+// dequeueSettledNudges takes the nudges named by ids off the queue, runs settle
+// on each and records its delivery.
+func dequeueSettledNudges(state *nudgeQueueState, ids []string, outcome string, now time.Time, settle func(queuedNudge) error, recipient ...string) error {
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	var terminal []queuedNudge
+	filtered := state.Pending[:0]
+	for _, item := range state.Pending {
+		if want[item.ID] {
+			terminal = append(terminal, item)
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	state.Pending = filtered
+	inFlight := state.InFlight[:0]
+	for _, item := range state.InFlight {
+		if want[item.ID] {
+			terminal = append(terminal, item)
+			continue
+		}
+		inFlight = append(inFlight, item)
+	}
+	state.InFlight = inFlight
+	for _, item := range terminal {
+		if outcome == "injected" || outcome == "injected_unobserved" {
+			// The claim labels an item with the session that delivers it.
+			key := item.DraftHoldKey()
+			if h, ok := state.DraftHolds[key]; ok && h.Covers(key, item) {
+				delete(state.DraftHolds, key)
+			}
+		}
+		if err := settle(item); err != nil {
+			return err
+		}
+		// An alias can resolve to a different session between enqueue and drain.
+		id := item.SessionID
+		if len(recipient) != 0 {
+			id = recipient[0]
+		}
+		key := item.HoldKey
+		if key == "" && item.Reference != nil && item.Reference.ID != "" {
+			key = item.Reference.Kind + ":" + item.Reference.ID
+		}
+		state.RecordDelivery(nudgequeue.HeldDelivery{
+			SessionID: id, Message: item.Message, Source: item.Source, Key: key,
+			CreatedAt: item.CreatedAt, DeliveredAt: now.UTC(), Outcome: outcome,
+		})
+	}
+	return nil
 }
 
 // queuedNudgeReleaseAfter reports whether a delivery error leaves the nudges
@@ -3659,7 +3906,7 @@ func releaseQueuedNudgeClaimsUntil(cityPath string, ids []string, deliverAfter t
 	}
 	return withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
 		now := time.Now()
-		front := maint.frontForState(state)
+		front := maint.frontForState(state, now)
 		deadline := now.Add(nudgeEnqueueMaintenanceBudget)
 		if err := recoverExpiredInFlightNudges(state, front, now, deadline); err != nil {
 			return err
@@ -4013,7 +4260,7 @@ func runNudgeQueueMaintenanceSweep(cityPath string, now time.Time) error {
 	maint := nudgeMaintenanceStore{cityPath: cityPath}
 	defer maint.close() //nolint:errcheck // best-effort
 	return withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
-		front := maint.frontForState(state)
+		front := maint.frontForState(state, now)
 		deadline := now.Add(nudgeMaintenanceSweepBudget)
 		if err := recoverExpiredInFlightNudges(state, front, now, deadline); err != nil {
 			return err
@@ -4036,7 +4283,7 @@ func pruneExpiredQueuedNudgesWithClock(state *nudgeQueueState, front *nudgequeue
 			filtered = append(filtered, state.Pending[i:]...)
 			break
 		}
-		if state.SessionHolds[item.SessionID] == nil && !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
+		if queuedNudgeExpired(state, item, now) {
 			item.DeadAt = now.UTC()
 			if item.LastError == "" {
 				item.LastError = "expired"
@@ -4065,7 +4312,7 @@ func recoverExpiredInFlightNudgesWithClock(state *nudgeQueueState, front *nudgeq
 			filtered = append(filtered, state.InFlight[i:]...)
 			break
 		}
-		if state.SessionHolds[item.SessionID] == nil && !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
+		if queuedNudgeExpired(state, item, now) {
 			item.DeadAt = now.UTC()
 			if item.LastError == "" {
 				item.LastError = "expired"
@@ -4111,7 +4358,7 @@ func pruneDeadQueuedNudgesWithClock(cityPath string, state *nudgeQueueState, fro
 			item.DeadAt = now.UTC()
 		}
 		if !item.DeadAt.Add(nudgequeue.DeadLetterRetention).After(now) {
-			if !repairDeadQueuedNudge(front, item) {
+			if !item.ShadowSettled && !repairDeadQueuedNudge(front, item) {
 				tombstones = append(tombstones, nudgequeue.Tombstone{
 					ID: item.ID, BeadID: item.BeadID, Agent: item.Agent, SessionID: item.SessionID,
 					Source: item.Source, Reference: item.Reference,
@@ -4135,9 +4382,12 @@ func pruneDeadQueuedNudgesWithClock(cityPath string, state *nudgeQueueState, fro
 			filtered = append(filtered, state.Dead[i:]...)
 			break
 		}
-		if !repairDeadQueuedNudge(front, item) {
-			filtered = append(filtered, item)
-			continue
+		if !item.ShadowSettled {
+			if !repairDeadQueuedNudge(front, item) {
+				filtered = append(filtered, item)
+				continue
+			}
+			item.ShadowSettled = true
 		}
 		// Reconcile the shadow before pruning even an expired receipt: wait
 		// finalization consumes that terminal state to prevent re-enqueueing.
@@ -4174,9 +4424,16 @@ func sortQueuedNudges(state *nudgeQueueState) {
 	nudgequeue.SortState(state)
 }
 
+// nudgeQueueLockWait is the ordinary wait for the queue lock. Tests shorten it.
+var nudgeQueueLockWait = nudgequeue.DefaultLockWait
+
 func withNudgeQueueState(cityPath string, fn func(*nudgeQueueState) error) error {
+	return withNudgeQueueStateWait(cityPath, nudgeQueueLockWait, fn)
+}
+
+func withNudgeQueueStateWait(cityPath string, wait time.Duration, fn func(*nudgeQueueState) error) error {
 	var newlyDead, lost []queuedNudge
-	err := nudgequeue.WithState(cityPath, func(state *nudgeQueueState) error {
+	err := nudgequeue.WithStateWait(cityPath, wait, func(state *nudgeQueueState) error {
 		previous := make(map[string]queuedNudge, len(state.Dead))
 		for _, item := range state.Dead {
 			previous[item.ID] = item

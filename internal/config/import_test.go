@@ -433,7 +433,6 @@ dir = "other"
 				data := fmt.Sprintf("scope = %q\nstart_command = \"true\"\n", scope)
 				if name != "source" {
 					data += "mail_wake_from = [\"source\", \"other/source\", \"external.writer\", \"human\"]\n"
-					data += "mail_priority_from = [\"source\", \"other/source\", \"external.writer\"]\n"
 				}
 				writeTestFile(t, filepath.Join(pack, "agents", name), "agent.toml", data)
 			}
@@ -452,9 +451,6 @@ dir = "other"
 				got++
 				if senders := strings.Join(a.MailWakeFrom, ","); senders != "b.source,other/source,external.writer,human" {
 					t.Errorf("%s admits %s", a.QualifiedName(), senders)
-				}
-				if senders := strings.Join(a.MailPriorityFrom, ","); senders != "b.source,other/source,external.writer" {
-					t.Errorf("%s prioritizes %s", a.QualifiedName(), senders)
 				}
 			}
 			if got != 2 {
