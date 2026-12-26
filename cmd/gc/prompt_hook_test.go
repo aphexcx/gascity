@@ -571,7 +571,7 @@ func TestHookRunShowsCompleteOutputWhenTheHookIsCutOff(t *testing.T) {
 		code               int
 	}{
 		{"cut off after the end", `printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"; sleep 10`, "the nudge", 5},
-		{"cut off before the end", `printf 'the nu'; sleep 10`, "", 5},
+		{"cut off before the end", `printf 'the nu'; sleep 10`, hookTimeoutLine("-c printf 'the nu'; sleep 10", "1s"), 5},
 		{"finished", `printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"`, "the nudge", 0},
 		{"finished with a status", `printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"; exit 7`, "the nudge", 7},
 		{"finished without an end", `printf 'the nudge'`, "the nudge", 0},
