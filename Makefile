@@ -377,10 +377,11 @@ LINT_BASE ?= origin/main
 LINT_CHANGED_REF ?= HEAD
 LINT_CHANGED_SCOPE ?= worktree
 LINT_FLAGS ?=
-# Without a limit a lint of the whole tree grows to 15 GB and starves a hosted
-# runner of 16 GB, which GitHub then shuts down. At 8GiB it takes a minute longer;
-# at 6GiB the live heap no longer fits and it takes four and a half. "off" removes
-# the limit, 0 means zero bytes.
+# Without a limit a lint of the whole tree takes 15 GB and leaves a hosted runner
+# of 16 GB with under 300 MB, so some runs lose their runner. 8GiB leaves 6 GB
+# free. 6GiB leaves hardly more, because the linter then still takes 8 GB, and
+# costs two to three minutes of garbage collection. "off" removes the limit;
+# 0 means zero bytes.
 LINT_GOMEMLIMIT ?= 8GiB
 LINT_ENV = GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GOMEMLIMIT=$(LINT_GOMEMLIMIT)
 QUALITY_GATE_GOFLAGS = $$(go env GOFLAGS | sed -E 's/(^|[[:space:]])-mod=[^[:space:]]+//g') -mod=readonly
