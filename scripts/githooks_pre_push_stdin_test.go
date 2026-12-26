@@ -538,7 +538,8 @@ git -C "$scratch" config user.email fixture@example.invalid
 git -C "$scratch" commit -q --allow-empty -m fixture
 echo isolated-test-ran
 `)
-	for _, script := range []string{"test-gitconfig-path", "go-test-observable"} {
+	f.write(t, "scripts/test-path", readFixtureFile(t, filepath.Join(repoRoot(t), "scripts", "test-path")))
+	for _, script := range []string{"test-gitconfig-path", "test-path", "go-test-observable"} {
 		if err := os.Chmod(filepath.Join(f.repo, "scripts", script), 0o755); err != nil {
 			t.Fatal(err)
 		}

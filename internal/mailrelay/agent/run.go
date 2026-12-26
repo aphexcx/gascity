@@ -105,6 +105,7 @@ func (e eventLog) printf(format string, args ...any) {
 // receiver is one run of the agent's loop.
 type receiver struct {
 	asideMu sync.Mutex // serializes changes to the set-aside directory and health count
+	filesMu sync.Mutex // serializes saving received files
 	s       Settings
 	d       Deps
 	relay   *relayClient
@@ -477,6 +478,10 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		r.tells.start(ctx, key)
 		return r.advance(dl.Number)
 	}
+	m, fresh, err := r.unpack(dl.Number, label, m)
+	if err != nil {
+		return r.holdUnsaved(ctx, dl, label, now, err)
+	}
 	fileCtx := ctx
 	if h := r.in.hold; h.matches(dl) {
 		left := h.Since.Add(holdLimit).Sub(r.d.Now())
@@ -513,8 +518,10 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		if err := r.in.remember(key, now); err != nil {
 			return false, err
 		}
+		r.removeFresh(dl.Number, label, fresh)
 		return r.advance(dl.Number)
 	case filingRefused:
+		r.removeFresh(dl.Number, label, fresh)
 		return r.drop(dl, label, "refused", res.detail)
 	case filingAmbiguous, filingTooLarge:
 		reason := "ambiguous-recipient"
@@ -530,6 +537,22 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 	}
 	r.log.printf("file-failed number=%d id=%q from=%s %s", dl.Number, label.ID, label.From, res.detail)
 	r.status.degrade("city API: mail not filed (" + res.detail + ")")
+	return false, nil
+}
+
+// holdUnsaved holds a mail whose files could not be saved, as a refusal of
+// one mail by the city is held, so the mails after it are not stopped: at
+// the hold limit the mail is set aside with its sealed copy, and the
+// set-aside retry tries the save again.
+func (r *receiver) holdUnsaved(ctx context.Context, dl relay.Delivery, label envelope.Label, now time.Time, saveErr error) (bool, error) {
+	r.log.printf("files-failed number=%d id=%q from=%s error=%q", dl.Number, label.ID, label.From, saveErr.Error())
+	if err := r.in.startHold(dl, now, holdFilesNotSaved); err != nil {
+		return false, err
+	}
+	if h := r.in.hold; h.matches(dl) && ctx.Err() == nil && !r.d.Now().Before(h.Since.Add(holdLimit)) {
+		return r.setAside(dl, label)
+	}
+	r.status.degrade("files: " + saveErr.Error())
 	return false, nil
 }
 
