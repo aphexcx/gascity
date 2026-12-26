@@ -75,8 +75,12 @@ func TestAgentSliceWrapsRespawnPane(t *testing.T) {
 	if err := tm.RespawnPane("%0", "claude --resume"); err != nil {
 		t.Fatalf("RespawnPane: %v", err)
 	}
-	args := exec.calls[0]
-	got := args[len(args)-1]
+	// The command is respawn-pane's last argument; the pane title is emptied in
+	// the same tmux call.
+	respawnCommand := func(args []string) string {
+		return args[slices.Index(args, "select-pane")-2]
+	}
+	got := respawnCommand(exec.calls[0])
 	want := "systemd-run --user --scope --slice=gascity-agents.slice --collect --quiet -- sh -c 'claude --resume'"
 	if got != want {
 		t.Fatalf("respawn command = %q, want %q", got, want)
@@ -85,8 +89,7 @@ func TestAgentSliceWrapsRespawnPane(t *testing.T) {
 	if err := tm.RespawnPaneWithWorkDir("%0", "/work", "claude --resume"); err != nil {
 		t.Fatalf("RespawnPaneWithWorkDir: %v", err)
 	}
-	args = exec.calls[1]
-	if got := args[len(args)-1]; got != want {
+	if got := respawnCommand(exec.calls[1]); got != want {
 		t.Fatalf("respawn-with-workdir command = %q, want %q", got, want)
 	}
 }
