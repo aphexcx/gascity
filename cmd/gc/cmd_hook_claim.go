@@ -378,6 +378,8 @@ type hookClaimJSONResult struct {
 	RootBeadID           string   `json:"root_bead_id"`
 	ContinuationGroup    string   `json:"continuation_group"`
 	ContinuationAssigned []string `json:"continuation_assigned,omitempty"`
+	PreviousSessionID    string   `json:"previous_session_id,omitempty"`
+	PreviousSessionEnd   string   `json:"previous_session_end,omitempty"`
 	DrainAcknowledged    bool     `json:"drain_acknowledged,omitempty"`
 	CommentCount         *int     `json:"comment_count,omitempty"`
 }
@@ -1603,6 +1605,7 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 	result.RootBeadID = strings.TrimSpace(bead.Metadata[beadmeta.RootBeadIDMetadataKey])
 	result.ContinuationGroup = strings.TrimSpace(bead.Metadata[beadmeta.ContinuationGroupMetadataKey])
 	result.CommentCount = resolveHookClaimCommentCount(bead, opts, dir)
+	result.PreviousSessionID, result.PreviousSessionEnd = previousSessionOfClaim(bead, result.Reason == "existing_assignment", hookClaimSessionID(opts.Env))
 	durable, stamped := stampHookClaimIdentity(bead, opts, ops, dir, stderr)
 	if stamped && hookClaimLifecycleCandidate(durable, opts) {
 		ops.EmitExecutionStepStarted(durable, dir, opts.Env, opts.Assignee)
@@ -2136,6 +2139,13 @@ func hookClaimIdentityPatch(bead beads.Bead, opts hookClaimOptions, ops hookClai
 	}
 	if strings.TrimSpace(bead.Metadata[beadmeta.ClaimedAtMetadataKey]) == "" {
 		patch[beadmeta.ClaimedAtMetadataKey] = time.Now().UTC().Format(time.RFC3339)
+	}
+	// This claim's result line carries the record of the session that ended while
+	// it held the bead, so the next one must not.
+	for _, key := range []string{beadmeta.EndedSessionIDMetadataKey, beadmeta.EndedSessionReasonMetadataKey} {
+		if bead.Metadata[key] != "" {
+			patch[key] = ""
+		}
 	}
 	return patch
 }

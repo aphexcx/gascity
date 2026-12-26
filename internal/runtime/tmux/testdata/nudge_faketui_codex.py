@@ -7,6 +7,11 @@ first `swallow` submits that arrive while a draft is staged are eaten (logged
 as SWALLOWED) and the draft stays put. The next one submits (logged as SUBMIT),
 clears the composer, and renders codex's busy footer after `busy_delay` for
 `busy_hold` seconds.
+
+With `turn` a turn is already running when the TUI starts. "row" shows it in the
+status row. "title" shows it in the terminal title alone, as codex does while a
+long reasoning summary fills the row. Escape during a turn aborts it (logged as
+ABORTED); every Escape is logged as ESC.
 """
 import sys, os, time, threading, termios, tty
 
@@ -14,9 +19,12 @@ logpath = sys.argv[1]
 swallow = int(sys.argv[2])
 busy_delay = float(sys.argv[3])
 busy_hold = float(sys.argv[4]) if len(sys.argv) > 4 else 30.0
+turn = sys.argv[5] if len(sys.argv) > 5 else ""
 PASTE_PLACEHOLDER_OVER = 200  # chars; longer drafts render as a placeholder
 
 state = {"draft": [], "swallowed": 0, "busy_at": None, "done_at": None}
+if turn:
+    state["busy_at"], state["done_at"] = time.monotonic(), time.monotonic() + busy_hold
 lock = threading.Lock()
 
 def log(msg):
@@ -36,7 +44,11 @@ def render():
             busy = ba is not None and now >= ba and (da is None or now < da)
             draft = "".join(state["draft"])
         out = ["\x1b[2J\x1b[H", "fake-codex-tui\r\n", "\r\n"]
-        if busy:
+        if ba is not None:  # in a new home codex leaves the title alone until its first turn
+            out.append("\x1b]0;%sfix the tests | work\x07" % ("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(now * 10) % 10] + " " if busy else ""))
+        if busy and turn == "title":
+            out.append("◦ I am reading the delivery code. The second look comes after the pas…\r\n")
+        elif busy:
             out.append("• Working (%ds • esc to interrupt)\r\n" % (int(now - ba) + 1))
         else:
             out.append("\r\n")
@@ -70,10 +82,16 @@ try:
                 else:
                     log("SUBMIT\t%d" % len(text))
                     state["draft"] = []
-                    state["busy_at"] = time.monotonic() + busy_delay
-                    state["done_at"] = state["busy_at"] + busy_hold
-            elif b == 0x1b:                    # ESC (codex's pre-submit key): ignore
-                pass
+                    now = time.monotonic()
+                    if state["busy_at"] is None or now >= state["done_at"]:  # else it joins the running turn
+                        state["busy_at"] = now + busy_delay
+                        state["done_at"] = state["busy_at"] + busy_hold
+            elif b == 0x1b:                    # ESC: interrupts a running turn
+                log("ESC\t")
+                now = time.monotonic()
+                if state["busy_at"] is not None and state["busy_at"] <= now < state["done_at"]:
+                    log("ABORTED\t")
+                    state["done_at"] = now
             elif 0x20 <= b < 0x7f or b >= 0x80:
                 state["draft"].append(chr(b) if b < 0x80 else ch.decode("utf-8", "ignore"))
 finally:

@@ -37,9 +37,9 @@ func seedDeadBacklog(t *testing.T, cityPath string, now time.Time, n int) map[st
 	return buckets
 }
 
-// deadBacklogProcessed returns how many leading (by seed/index order, which
-// SortState's ID tiebreak preserves here) dead items the maintenance sweep
-// repairs-and-prunes before nudgeEnqueueMaintenanceBudget elapses. Each
+// deadBacklogProcessed returns how many dead items a repair closes, and the queue
+// then prunes, before nudgeEnqueueMaintenanceBudget elapses. Which ones differs:
+// each repair begins at another place. Each
 // processed item costs advancingNudgeStoreDeadItemOps store ops at the given
 // latency; the sweep checks the deadline before processing each item, so the
 // count is the number of items whose cumulative cost falls at-or-under the
@@ -92,14 +92,7 @@ func timeEnqueue(t *testing.T, backlog int, latency time.Duration) enqueueTiming
 	}
 	for i := 0; i < backlog; i++ {
 		id := deadBacklogID(i)
-		bucket, present := buckets[id]
-		if i < processed {
-			if present {
-				t.Fatalf("dead nudge %q (i=%d, backlog=%d) still present as %q, want repaired-and-pruned; buckets=%v", id, i, backlog, bucket, buckets)
-			}
-			continue
-		}
-		if bucket != seededBuckets[id] {
+		if bucket, survived := buckets[id]; survived && bucket != seededBuckets[id] {
 			t.Fatalf("surviving dead nudge %q (i=%d, backlog=%d) bucket = %q, want %q; buckets=%v", id, i, backlog, bucket, seededBuckets[id], buckets)
 		}
 	}

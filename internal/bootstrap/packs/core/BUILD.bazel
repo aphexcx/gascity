@@ -83,6 +83,7 @@ go_test(
         "escalate_alarm_test.go",
         "escalate_script_test.go",
         "gate_reminder_script_test.go",
+        "jsonl_export_test.go",
         "mail_exit_script_test.go",
         "pack_assets_test.go",
         "pack_formulas_test.go",

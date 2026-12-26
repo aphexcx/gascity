@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
@@ -49,7 +50,8 @@ const (
 	filesDir = "files"
 	// partialPrefix names a mail's folder while its files are written.
 	partialPrefix = ".partial-"
-	// unnamedFile is the saved name of a file whose sent name is unfit.
+	// unnamedFile is the saved name of a file whose sent name is unfit or
+	// refused by the volume.
 	unnamedFile = "file"
 
 	// fileRewriteRoom is the room, in bytes, the sending agent keeps free in
@@ -63,7 +65,9 @@ const (
 	// that fileRewriteRoom covers. The receiver's line is longer than the
 	// entry, whose base64 it also drops, by at most the state folder's path,
 	// "/files", the sender city id, the mail's folder name, the file's
-	// number and the words around them.
+	// number and the words around them. unnamedFile in place of a shorter
+	// name the volume refused adds at most 3 more; the sending agent's ids
+	// leave 9 of maxRewriteFolder free.
 	rewriteStateDir = fileRewriteRoom - len("/"+filesDir) - maxSenderCity - maxRewriteFolder - maxFileNumber - rewriteWords
 	// maxSenderCity is the longest relay city id; the sender's id names the
 	// folder its files are saved in.
@@ -398,11 +402,11 @@ func mailFolder(id string) string {
 }
 
 // saveFiles writes a mail's files under root/<sender city>/<mail folder>,
-// each as <n>/<name>, and returns their paths. The folder is written whole
-// under a temporary name and then renamed into place, so it holds every
-// file or does not exist. A folder already there from an earlier try of
-// the same mail is used again if it holds the same files; other content
-// refuses the files. fresh reports whether this call wrote them.
+// each as <n>/<name>, and returns their paths; a file whose name the volume
+// refuses is saved as <n>/unnamedFile. The folder is written whole under a
+// temporary name and then renamed into place, so it holds every file or does
+// not exist. A folder already there from an earlier try of the same mail is
+// used again if it holds the same files; other content refuses the files. fresh reports whether this call wrote them.
 func saveFiles(root, senderCity, id string, files []attachment) (paths []string, fresh bool, refusal *filesRefusal, err error) {
 	cityDir := filepath.Join(root, senderCity)
 	if err := os.MkdirAll(cityDir, privateDirMode); err != nil {
@@ -410,12 +414,15 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 	}
 	mailDir := filepath.Join(cityDir, mailFolder(id))
 	names := make([]string, len(files))
-	rel := make([]string, len(files))
-	paths = make([]string, len(files))
 	for i, f := range files {
 		names[i] = savedName(f.name)
-		rel[i] = filepath.Join(strconv.Itoa(i+1), names[i])
-		paths[i] = filepath.Join(mailDir, rel[i])
+	}
+	pathsOf := func() []string {
+		paths := make([]string, len(names))
+		for i, name := range names {
+			paths[i] = filepath.Join(mailDir, strconv.Itoa(i+1), name)
+		}
+		return paths
 	}
 	info, err := os.Lstat(mailDir)
 	switch {
@@ -426,7 +433,7 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 				return nil, false, nil, err
 			}
 			if same {
-				return paths, false, nil, nil
+				return pathsOf(), false, nil, nil
 			}
 		}
 		return nil, false, &filesRefusal{code: "conflict", sentence: "files were saved earlier under this mail's id with other content"}, nil
@@ -446,7 +453,7 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 		}
 	}()
 	for i, f := range files {
-		if err = writeReceived(tmp, rel[i], f.data); err != nil {
+		if names[i], err = writeReceived(filepath.Join(tmp, strconv.Itoa(i+1)), names[i], f.data); err != nil {
 			return nil, false, nil, err
 		}
 	}
@@ -459,19 +466,37 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 	if err = syncDir(cityDir); err != nil {
 		return nil, false, nil, localError("saving received files", err)
 	}
-	return paths, true, nil, nil
+	return pathsOf(), true, nil, nil
 }
 
-// writeReceived creates dir/rel, a numbered folder and a new file in it,
-// and never opens an existing file.
-func writeReceived(dir, rel string, data []byte) (err error) {
-	sub := filepath.Join(dir, filepath.Dir(rel))
+// openFile creates a received file. Tests replace it to stand in for a
+// volume that refuses a name.
+var openFile = os.OpenFile
+
+// nameRefused reports whether creating a file failed for its name's sake: a
+// volume answers EILSEQ (macOS's, for a code point it does not know) or
+// EINVAL for a name it cannot hold. ENAMETOOLONG is not one of them: it says
+// the same of a path that is too long, which is the state folder's fault.
+func nameRefused(err error) bool {
+	return errors.Is(err, syscall.EILSEQ) || errors.Is(err, syscall.EINVAL)
+}
+
+// writeReceived creates the numbered folder sub and a new file in it, and
+// never opens an existing file. It returns the name it saved the file under:
+// name, or unnamedFile when the volume refuses name. Any other failure, or
+// one that unnamedFile meets too, is the disk's and is returned.
+func writeReceived(sub, name string, data []byte) (saved string, err error) {
 	if err := os.Mkdir(sub, privateDirMode); err != nil {
-		return localError("saving a received file", err)
+		return "", localError("saving a received file", err)
 	}
-	f, err := os.OpenFile(filepath.Join(dir, rel), os.O_WRONLY|os.O_CREATE|os.O_EXCL, privateFileMode)
+	const flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	f, err := openFile(filepath.Join(sub, name), flags, privateFileMode)
+	if nameRefused(err) {
+		name = unnamedFile
+		f, err = openFile(filepath.Join(sub, name), flags, privateFileMode)
+	}
 	if err != nil {
-		return localError("saving a received file", err)
+		return "", localError("saving a received file", err)
 	}
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
@@ -479,22 +504,24 @@ func writeReceived(dir, rel string, data []byte) (err error) {
 		}
 	}()
 	if _, err := f.Write(data); err != nil {
-		return localError("saving a received file", err)
+		return "", localError("saving a received file", err)
 	}
 	if err := f.Sync(); err != nil {
-		return localError("saving a received file", err)
+		return "", localError("saving a received file", err)
 	}
 	if err := syncDir(sub); err != nil {
-		return localError("saving a received file", err)
+		return "", localError("saving a received file", err)
 	}
-	return nil
+	return name, nil
 }
 
 // sameFiles reports whether mailDir holds exactly the files and nothing
 // else: the numbered folders 1 to n, each holding only its file under its
-// saved name in names, a regular file with the same bytes. An error means
-// mailDir could not be read, which says nothing of its content: the mail is
-// tried again, and only content that really differs refuses its files.
+// saved name in names, a regular file with the same bytes. A file saved as
+// unnamedFile, as one is whose name the volume refused, is the same file, and
+// names then takes that name. An error means mailDir could not be read, which
+// says nothing of its content: the mail is tried again, and only content that
+// really differs refuses its files.
 func sameFiles(mailDir string, names []string, files []attachment) (bool, error) {
 	entries, err := os.ReadDir(mailDir)
 	if err != nil {
@@ -515,7 +542,13 @@ func sameFiles(mailDir string, names []string, files []attachment) (bool, error)
 		if err != nil {
 			return false, localError("reading a saved file's folder", err)
 		}
-		if len(inner) != 1 || inner[0].Name() != names[n-1] || !inner[0].Type().IsRegular() {
+		if len(inner) != 1 || !inner[0].Type().IsRegular() {
+			return false, nil
+		}
+		if inner[0].Name() == unnamedFile {
+			names[n-1] = unnamedFile
+		}
+		if inner[0].Name() != names[n-1] {
 			return false, nil
 		}
 		path := filepath.Join(sub, names[n-1])
@@ -574,13 +607,37 @@ func localError(doing string, err error) error {
 	return fmt.Errorf("%s: %w", doing, err)
 }
 
-// deliveredBody is the text followed by a list of the saved files.
+// sentName is the name f was sent under when the file at path was saved under
+// another because the volume refused it, and empty otherwise.
+func sentName(path string, f attachment) string {
+	if name := savedName(f.name); name != filepath.Base(path) {
+		return name
+	}
+	return ""
+}
+
+// deliveredBody is the text followed by a list of the saved files. A file
+// whose name the volume refused has a second line with the name it was sent
+// under. Senders keep no room for those lines, so a body they would take past
+// the store's limit is filed without them; the log has the names.
 func deliveredBody(text string, paths []string, files []attachment) string {
+	body := savedList(text, paths, files, true)
+	if len(body) > maxStoreBody {
+		return savedList(text, paths, files, false)
+	}
+	return body
+}
+
+// savedList writes deliveredBody, with or without the lines of sent names.
+func savedList(text string, paths []string, files []attachment, withSent bool) string {
 	var b strings.Builder
 	b.WriteString(paragraphBreak(text))
 	fmt.Fprintf(&b, "Files (%d), saved by the mail relay agent:\n", len(files))
 	for i, f := range files {
 		fmt.Fprintf(&b, "- %s (%d bytes, sha256 %x)\n", paths[i], len(f.data), f.sum)
+		if sent := sentName(paths[i], f); sent != "" && withSent {
+			fmt.Fprintf(&b, "  sent as %q\n", sent)
+		}
 	}
 	return b.String()
 }
@@ -650,8 +707,12 @@ func (r *receiver) unpack(number int64, label envelope.Label, m envelope.Mail) (
 		return m, "", nil
 	}
 	if fresh {
-		for _, f := range files {
-			r.log.printf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", number, label.ID, label.From, savedName(f.name), len(f.data), f.sum)
+		for i, f := range files {
+			line := fmt.Sprintf("saved number=%d id=%q from=%s file=%q size=%d sha256=%x", number, label.ID, label.From, filepath.Base(paths[i]), len(f.data), f.sum)
+			if sent := sentName(paths[i], f); sent != "" {
+				line += fmt.Sprintf(" sent=%q", sent)
+			}
+			r.log.printf("%s", line)
 		}
 	}
 	m.Body = deliveredBody(text, paths, files)
