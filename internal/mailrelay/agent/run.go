@@ -491,7 +491,7 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		return r.holdUnsaved(ctx, dl, label, now, err)
 	}
 	fileCtx := ctx
-	if h := r.in.hold; h.matches(dl) {
+	if h := r.in.hold; h.limitsFiling(dl) {
 		left := h.Since.Add(holdLimit).Sub(r.d.Now())
 		if left <= 0 {
 			return r.setAside(dl, label)
@@ -539,7 +539,7 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 			return false, err
 		}
 	}
-	if h := r.in.hold; h.matches(dl) && ctx.Err() == nil && !r.d.Now().Before(h.Since.Add(holdLimit)) {
+	if h := r.in.hold; h.limitsFiling(dl) && ctx.Err() == nil && !r.d.Now().Before(h.Since.Add(holdLimit)) {
 		return r.setAside(dl, label)
 	}
 	r.log.printf("file-failed number=%d id=%q from=%s %s", dl.Number, label.ID, label.From, res.detail)

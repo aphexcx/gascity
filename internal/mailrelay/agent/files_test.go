@@ -1871,3 +1871,65 @@ func TestABlockOverTheBoundIsRefusedOnReceipt(t *testing.T) {
 		t.Errorf("files on disk: %q", left)
 	}
 }
+
+// Files that can be saved again after the hold's five minutes are up are
+// saved and the mail is filed at once, not an hour later. A city that is down
+// just then does not set the mail aside either; a city that refuses it does.
+func TestAMailIsFiledOnceItsFilesAreSaved(t *testing.T) {
+	down := problemWith(http.StatusServiceUnavailable, "store-unavailable", "")
+	ambiguous := problemWith(http.StatusBadRequest, "invalid-request", "ambiguous session identifier")
+	for _, tc := range []struct {
+		name   string
+		answer func(*http.Request) (*http.Response, error) // the city's to the first ten filings
+		aside  string
+	}{
+		{"the city takes it", nil, ""},
+		{"the city is down", down, ""},
+		{"the city refuses it", ambiguous, "reason=ambiguous-recipient"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, alpha := pair(t)
+			rel, clock := newScriptedRelay(), newTestClock()
+			city := newCityAPI(t, "alpha", "reader")
+			carried := attach("a.txt", []byte("file A"))
+			rel.add(1, seal(t, hub, alpha, "M1", clock.Now(), filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{carried}))))
+			// The first save fails, and the wait after it outlasts the hold.
+			var saves atomic.Int32
+			create := openFile
+			t.Cleanup(func() { openFile = create })
+			openFile = func(path string, flag int, perm fs.FileMode) (*os.File, error) {
+				if saves.Add(1) == 1 {
+					return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.ENOSPC}
+				}
+				return create(path, flag, perm)
+			}
+			var filings atomic.Int32
+			api := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if tc.answer != nil && filings.Add(1) <= 10 {
+					return tc.answer(r)
+				}
+				return city.transport().RoundTrip(r)
+			})
+			deps := clock.use(alpha.deps(rel.transport(), api))
+			deps.Sleep = func(ctx context.Context, d time.Duration) error {
+				if saves.Load() == 1 {
+					d = max(d, holdLimit)
+				}
+				return clock.Sleep(ctx, d)
+			}
+			run := start(t, alpha.settings, deps)
+			rel.recorder.await(t, "the place to pass the mail", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+			run.stop(t)
+			aside := alpha.log.lines("set-aside ")
+			if tc.aside != "" {
+				if len(aside) != 1 || !strings.Contains(aside[0], tc.aside) || filings.Load() != 1 {
+					t.Fatalf("set aside %q after %d filings, want %s after one", aside, filings.Load(), tc.aside)
+				}
+				return
+			}
+			if inbox := city.inbox("reader"); len(aside) != 0 || len(inbox) != 1 || len(savedFiles(t, inbox[0].Body)) != 1 {
+				t.Fatalf("filed %d mails, want the one with its file; set aside: %q", len(inbox), aside)
+			}
+		})
+	}
+}
