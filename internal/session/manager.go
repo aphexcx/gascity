@@ -259,6 +259,7 @@ type Info struct {
 	// internal-only mirror; see WakeAttemptsMetadata for the precedent.
 	PendingCreateClaimMetadata string
 	PendingCreateStartedAt     string   // pending_create_started_at (raw RFC3339; stale-create sweep parses it)
+	StartQueuedAt              string   // start_queued_at (raw RFC3339; set while a pending create waits for its turn, see StartQueuedAtKey)
 	WakeAttempts               int      // wake_attempts parsed as int (0 on missing/invalid)
 	QuarantinedUntil           string   // quarantined_until (raw RFC3339; quarantine check parses it)
 	AliasHistory               []string // prior aliases (alias_history, normalized via session.AliasHistory)
@@ -1198,7 +1199,9 @@ func (m *Manager) createBeadOnly(spec CreateOptions) (Info, error) {
 			meta["session_key"] = sessionKey
 		}
 		meta["pending_create_claim"] = "true"
-		meta["pending_create_started_at"] = pendingCreateStartedAt(m.now().UTC())
+		queuedAt := pendingCreateStartedAt(m.now().UTC())
+		meta["pending_create_started_at"] = queuedAt
+		meta[StartQueuedAtKey] = queuedAt
 		if explicitName != "" {
 			meta["session_name"] = explicitName
 			meta["session_name_explicit"] = "true"

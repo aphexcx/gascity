@@ -266,7 +266,7 @@ func (a *alwaysRowRunner) run(_, name string, args ...string) ([]byte, error) {
 		a.probes++
 		a.mu.Unlock()
 	}
-	if strings.HasPrefix(key, "bd query ") {
+	if strings.HasPrefix(key, "bd query ") || strings.HasPrefix(key, "bd --readonly query ") {
 		return []byte(`[{"id":"jc-wisp","title":"w","status":"open","issue_type":"task","created_at":"2026-01-15T10:30:00Z","ephemeral":true}]`), nil
 	}
 	return []byte(rowJSON), nil

@@ -90,7 +90,10 @@ const (
 	// Fork: preflight-static runs `make check-private-values`, a stdlib Python
 	// scan of tracked files and its unit tests. Reviewed delta: one step; no
 	// new job, trigger, permission or secret.
-	expectedCIExecutionHash     = "ecf1b9d6b398efda72721df9f14b27918ae6d3ccb184b72ccb18d6867bd0c7bb"
+	// Fork: cmd-gc-process timeout-minutes 10 -> 15 (gf-j2oxc: 10 of 246 jobs
+	// canceled at the 10-minute limit, six after their tests had printed PASS).
+	// Reviewed delta: that value only.
+	expectedCIExecutionHash     = "a22f043acd5d5f04df6d0b7e42d9599f89fe5d5da854fb8311c9385de6525ae2"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (v1.5.0 Tier C
 	// first-run drain) the tier-c job's -run selector gained

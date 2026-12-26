@@ -92,7 +92,8 @@ func TestNudgeOwningFramesLeaveTheStorageRoutesServingALiveStore(t *testing.T) {
 		}},
 		{"maintenance sweep", func(t *testing.T, cityPath string) {
 			enqueueRoutedNudge(t, cityPath)
-			if err := runNudgeQueueMaintenanceSweep(cityPath, time.Now()); err != nil {
+			// The sweep opens a store only for bead work: here the item expires.
+			if err := runNudgeQueueMaintenanceSweep(cityPath, time.Now().Add(2*defaultQueuedNudgeTTL)); err != nil {
 				t.Fatalf("maintenance sweep: %v", err)
 			}
 		}},
@@ -177,7 +178,8 @@ func TestNudgeOwningFramesCloseTheWorkStoreTheyOpenedOnARelocatedCity(t *testing
 			}
 		}},
 		{"maintenance sweep", func(t *testing.T, cityPath string, _ queuedNudge) {
-			if err := runNudgeQueueMaintenanceSweep(cityPath, time.Now()); err != nil {
+			// The sweep opens a store only for bead work: here the item expires.
+			if err := runNudgeQueueMaintenanceSweep(cityPath, time.Now().Add(2*defaultQueuedNudgeTTL)); err != nil {
 				t.Fatalf("maintenance sweep: %v", err)
 			}
 		}},

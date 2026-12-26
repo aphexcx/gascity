@@ -183,12 +183,13 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	cmd.Stdout = &childOut
 	cmd.Stderr = stderr
 	cmd.WaitDelay = 2 * time.Second
-	prepareProviderOpCommand(cmd)
+	ended := prepareHookRunCommand(cmd)
 	disableProductMetricsForChild(cmd)
 	mailAckPlan := prepareHookRunMailAck(args, cmd)
 	defer mailAckPlan.Cleanup()
 
 	err = cmd.Run()
+	ended()
 	output, complete := cutHookOutput(childOut.Bytes(), outputEnd)
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
@@ -198,9 +199,10 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 		return 0
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		// Timed out: the child was killed mid-flight. Output it had not marked
-		// complete may be half a message and is discarded. Complete output is
-		// shown, because the child may already have recorded it as delivered.
+		// Timed out: the child was stopped mid-flight, whatever its status says.
+		// Output it had not marked complete may be half a message and is
+		// discarded. Complete output is shown, because the child may already have
+		// recorded it as delivered.
 		if complete {
 			_, _ = stdout.Write(output) //nolint:errcheck
 		}
@@ -721,6 +723,7 @@ func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, store
 // remaining stores. It writes the shared drain exactly once, after every store
 // has been exhausted; the drain reason is claims_errored when any exhausted
 // store's eligible claims errored rather than merely lost the race, else no_work.
+// A claim the store failed (claimUnresolved) ends in exit 1 and no drain instead.
 // emitFailure surfaces a work-query timeout on the event bus when eligible.
 //
 // The store set is also what the claim-time class escalation is measured
@@ -755,6 +758,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	// work but every eligible claim mutation errored, so the shared drain below can
 	// report claims_errored instead of laundering a write failure into no_work.
 	claimsErrored := false
+	claimUnresolved := false
 	workspaceBound := false
 	rootErrored := false
 	for len(remaining) > 0 {
@@ -800,6 +804,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		if res.claimsErrored {
 			claimsErrored = true
 		}
+		claimUnresolved = claimUnresolved || res.claimUnresolved
 		workspaceBound = workspaceBound || res.workspaceBound
 		rootErrored = rootErrored || res.rootErrored
 		// This store reported ready work but the claim acquired nothing — every
@@ -812,6 +817,9 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	}
 	if rootErrored {
 		return 1
+	}
+	if claimUnresolved {
+		return refuseUnresolvedHookClaimDrain(stderr)
 	}
 	return writeHookClaimNoWork(claimOpts, ops, claimsErrored, workspaceBound, workDir, stdout, stderr)
 }

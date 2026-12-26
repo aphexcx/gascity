@@ -53,7 +53,13 @@ via `-s`/`-m` flags. (You can also pass just `<to> <body>` with no subject.)
 Mail does not create wake demand by itself. Add `--notify` to request a turn for
 the recipient even when earlier mail is still unread. In a managed city, that
 request can wake a non-running recipient; an unmanaged city queues the nudge for
-later delivery; without a city store the nudge is skipped.
+later delivery; without a city store there is nothing to ask for a turn with.
+
+When the mail is stored but the turn could not be requested, the command exits 4
+and its last line names the stored mail and the `gc session nudge` that asks for
+the turn alone. Do not send again on 4: the recipient would get the mail twice.
+Exit 1 is a failed command: a mail is stored only if a `Sent message` line names
+it.
 
 To request a turn when selected agents send or reply locally, set
 `mail_wake_from` on the receiving agent. It defaults to an empty list. Use

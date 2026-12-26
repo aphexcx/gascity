@@ -43,6 +43,22 @@ func (s closeErrStore) Close(id string) error {
 	return s.MemStore.Close(id)
 }
 
+// CloseAll closes what it can and reports the rest, as a bd store does.
+func (s closeErrStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	closed := 0
+	var errs error
+	for _, id := range ids {
+		if err, ok := s.failClose[id]; ok {
+			errs = errors.Join(errs, err)
+			continue
+		}
+		n, err := s.MemStore.CloseAll([]string{id}, metadata)
+		closed += n
+		errs = errors.Join(errs, err)
+	}
+	return closed, errs
+}
+
 // listErrStore errors on any message-typed List, exercising the fatal
 // candidate-listing error path of the retention sweep.
 type listErrStore struct {
@@ -294,7 +310,7 @@ func TestPurgeReadMessageWisps_DeletesAgedReadWisps(t *testing.T) {
 	store := &deleteTrackStore{MemStore: beads.NewMemStoreFrom(100, seed, nil), failDelete: map[string]error{}}
 	mailStore := beads.MailStore{Store: store}
 
-	purged, err := PurgeReadMessageWisps(mailStore, cutoff)
+	purged, err := PurgeReadMessageWisps(t.Context(), mailStore, cutoff)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -351,7 +367,7 @@ func TestPurgeReadMessageWisps_SkipsMessageUnreadAfterSnapshot(t *testing.T) {
 	}
 
 	mailStore := beads.MailStore{Store: store}
-	purged, err := PurgeReadMessageWisps(mailStore, cutoff)
+	purged, err := PurgeReadMessageWisps(t.Context(), mailStore, cutoff)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -387,7 +403,7 @@ func TestPurgeReadMessageWisps_SkipsMessageGoneAfterSnapshot(t *testing.T) {
 	}
 
 	mailStore := beads.MailStore{Store: store}
-	purged, err := PurgeReadMessageWisps(mailStore, cutoff)
+	purged, err := PurgeReadMessageWisps(t.Context(), mailStore, cutoff)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -418,7 +434,7 @@ func TestPurgeReadMessageWisps_SurfacesLiveRecheckError(t *testing.T) {
 	store := &staleListStore{deleteTrackStore: underlying, snapshot: seed}
 
 	mailStore := beads.MailStore{Store: store}
-	purged, err := PurgeReadMessageWisps(mailStore, cutoff)
+	purged, err := PurgeReadMessageWisps(t.Context(), mailStore, cutoff)
 	if err == nil {
 		t.Fatal("PurgeReadMessageWisps: want error, got nil (a live-read failure must not be swallowed)")
 	}
@@ -444,7 +460,7 @@ func TestPurgeReadMessageWisps_DeleteErrorSurfacedAndContinues(t *testing.T) {
 	}
 	mailStore := beads.MailStore{Store: store}
 
-	purged, err := PurgeReadMessageWisps(mailStore, cutoff)
+	purged, err := PurgeReadMessageWisps(t.Context(), mailStore, cutoff)
 	if err == nil {
 		t.Fatal("expected delete error to be surfaced")
 	}
@@ -459,7 +475,7 @@ func TestPurgeReadMessageWisps_DeleteErrorSurfacedAndContinues(t *testing.T) {
 func TestPurgeReadMessageWisps_ListErrorSurfaced(t *testing.T) {
 	store := listErrStore{MemStore: beads.NewMemStore(), err: errors.New("store down")}
 	mailStore := beads.MailStore{Store: store}
-	purged, err := PurgeReadMessageWisps(mailStore, time.Now())
+	purged, err := PurgeReadMessageWisps(t.Context(), mailStore, time.Now())
 	if err == nil {
 		t.Fatal("expected list error to be surfaced")
 	}

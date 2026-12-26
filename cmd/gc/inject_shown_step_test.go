@@ -1920,7 +1920,7 @@ func TestInjectShownStepLookupTellsAFailedReadFromNoStep(t *testing.T) {
 				}
 			},
 		},
-		{name: "molecule_list_fails", fail: func(q beads.ListQuery) bool { return q.Type == "molecule" }},
+		{name: "molecule_list_fails", fail: func(q beads.ListQuery) bool { return q.Status == "in_progress" && q.ParentID == "" }},
 		{name: "routed_list_fails", fail: func(q beads.ListQuery) bool { return q.Status == "open" }},
 		{
 			name: "step_list_fails", fail: func(q beads.ListQuery) bool { return q.Type == "step" },
