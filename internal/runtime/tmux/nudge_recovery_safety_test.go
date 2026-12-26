@@ -1443,8 +1443,16 @@ func TestNudgeWaitsForPasteRendering(t *testing.T) {
 					tm, pane := newRecoveryPane(t)
 					pane.hint = hint.text
 					tm.cfg.NudgeLockTimeout = 30 * time.Second
+					var pasted time.Time
+					drawn := false
+					tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+						if !pasted.IsZero() && !drawn && time.Since(pasted) >= delay {
+							pane.draft, drawn = message, true
+						}
+						return pane.exec(args)
+					}}
 					d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, func(_, text string, _ time.Duration) (int, error) {
-						time.AfterFunc(delay, func() { pane.draft = text })
+						pasted = time.Now()
 						return len(text), nil
 					})
 					if err != nil || d.Submit != runtime.NudgeSubmitConfirmed || !slices.Equal(pane.submitted, []string{message}) {

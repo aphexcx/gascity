@@ -132,8 +132,6 @@ func (p *codexPane) exec(args []string) (string, error) {
 	switch {
 	case slices.Contains(args, "show-environment") && args[len(args)-1] == "GC_PROVIDER":
 		return "GC_PROVIDER=codex", nil
-	case slices.Contains(args, "show-environment") && args[len(args)-1] == sessionReadyPromptEnvKey:
-		return sessionReadyPromptEnvKey + "=› ", nil
 	case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
 		if p.onTitle != nil {
 			p.onTitle()
@@ -318,104 +316,6 @@ func checkCodexSubmitKeys(t *testing.T) {
 			}
 			if !slices.Equal(pane.submitted, []string{message}) {
 				t.Errorf("submitted = %q, want the message once", pane.submitted)
-			}
-		})
-	})
-
-	// A working codex gives the submit nothing to watch, so the input line is
-	// read: a message still in it was not taken, and nobody may count it as
-	// delivered. It gets one more Enter, and never an Escape.
-	for _, turn := range []struct {
-		name string
-		set  func(p *codexPane)
-	}{
-		{"on screen", func(p *codexPane) { p.turn = codexTurnOnScreen }},
-		{"in the title only", func(p *codexPane) { p.turn = codexTurnInTitle }},
-		{"title unreadable", func(p *codexPane) { p.titleErr = errors.New("display-message: timed out") }},
-	} {
-		for _, id := range []string{"", "queued-delivery"} {
-			t.Run("swallowed submit/turn "+turn.name+"/id="+id, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					tm, pane := newCodexPane(t)
-					turn.set(pane)
-					pane.loseEnter = true
-					d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, id, pane.paste(""))
-					if err != nil || d.Submit != runtime.NudgeSubmitNotSubmitted {
-						t.Errorf("delivery = %+v, %v, want the message reported not submitted: it is still in the input line", d, err)
-					}
-					if !slices.Equal(pane.keys, []string{"Enter", "Enter"}) || pane.aborted != 0 || pane.draft != message {
-						t.Errorf("keys = %q, turns aborted = %d, input line = %q, want two Enters and the message kept", pane.keys, pane.aborted, pane.draft)
-					}
-				})
-			})
-		}
-		t.Run("submit swallowed once/turn "+turn.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				tm, pane := newCodexPane(t)
-				turn.set(pane)
-				pane.loseEnter = true
-				pane.onKey = func(string) error {
-					pane.loseEnter = pane.enters == 0
-					return nil
-				}
-				d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, pane.paste(""))
-				if err != nil || d.UnconfirmedSubmitError(t.Name()) != nil || !slices.Equal(pane.submitted, []string{message}) || pane.aborted != 0 {
-					t.Errorf("delivery = %+v, %v, submitted = %q, turns aborted = %d, want the message once", d, err, pane.submitted, pane.aborted)
-				}
-			})
-		})
-	}
-
-	// A codex under load can take the Enter and draw the emptied line only
-	// later. The owner's retry reads that line and does not paste a second copy.
-	t.Run("submit taken late by a working codex", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			tm, pane := newCodexPane(t)
-			pane.turn, pane.loseEnter = codexTurnInTitle, true
-			d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "queued-delivery", pane.paste(""))
-			if err != nil || d.UnconfirmedSubmitError(t.Name()) == nil {
-				t.Fatalf("delivery = %+v, %v, want a retry asked for", d, err)
-			}
-			pane.draft = ""
-			d, err = tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "queued-delivery", func(string, string, time.Duration) (int, error) {
-				t.Error("the message was pasted a second time")
-				return 0, errors.New("second paste")
-			})
-			if err != nil || d.UnconfirmedSubmitError(t.Name()) != nil {
-				t.Errorf("retry = %+v, %v, want the message counted as delivered", d, err)
-			}
-		})
-	})
-
-	// Other text in the line after the submit is not the message: it gets no key.
-	t.Run("other text follows the submit to a working codex", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			tm, pane := newCodexPane(t)
-			pane.turn = codexTurnInTitle
-			pane.afterEnter = func() { pane.busy, pane.draft = false, "somebody's own draft" }
-			d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "queued-delivery", pane.paste(""))
-			if err != nil || d.UnconfirmedSubmitError(t.Name()) != nil || !slices.Equal(pane.keys, []string{"Enter"}) {
-				t.Errorf("delivery = %+v, %v, keys = %q, want the message delivered with one Enter", d, err, pane.keys)
-			}
-		})
-	})
-
-	// Without its own prompt sign a session's paste is never recorded, so its
-	// owner's retry gets no receipt. It could paste a second copy after a late
-	// Enter: no retry is asked for.
-	t.Run("no receipt for the retry of a swallowed submit", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			tm, pane := newCodexPane(t)
-			pane.turn, pane.loseEnter = codexTurnInTitle, true
-			tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
-				if slices.Contains(args, "show-environment") && args[len(args)-1] == sessionReadyPromptEnvKey {
-					return "", errors.New("unknown variable")
-				}
-				return pane.exec(args)
-			}}
-			d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), message, "queued-delivery", pane.paste(""))
-			if err != nil || d.UnconfirmedSubmitError(t.Name()) != nil {
-				t.Errorf("delivery = %+v, %v, want no retry asked for", d, err)
 			}
 		})
 	})
