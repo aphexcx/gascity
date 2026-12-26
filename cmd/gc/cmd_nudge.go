@@ -179,6 +179,12 @@ type nudgeTarget struct {
 	sessionID         string
 	continuationEpoch string
 	sessionName       string
+	// resolvedSession is the session record this one call resolved, kept so
+	// the rest of the call reads it instead of the store. Only the one-shot
+	// gc session nudge sets it (resolveSessionNudgeTarget); a long-lived
+	// target such as the nudge poller's leaves it nil and re-reads the
+	// session each time.
+	resolvedSession *session.Info
 }
 
 type nudgeStatusJSON struct {
@@ -1290,20 +1296,6 @@ func shouldKeepNudgePollerAlive(target nudgeTarget, missingSince, now time.Time)
 	return now.Sub(missingSince) < defaultNudgePollStartGrace
 }
 
-func deliverSessionNudge(target nudgeTarget, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
-	store, err := openNudgeBeadStoreErr(target.cityPath)
-	if err != nil || store.Store == nil {
-		fmt.Fprintf(stderr, "gc session nudge: opening the nudge store for %q: %v\n", target.agentKey(), err) //nolint:errcheck
-		return 1
-	}
-	sp, err := newSessionProvider()
-	if err != nil {
-		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
-		return 1
-	}
-	return deliverSessionNudgeWithWorker(target, store.Store, sp, message, mode, jsonOutput, stdout, stderr)
-}
-
 func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
 	held, err := nudgequeue.HoldDelivery(target.cityPath, nudgequeue.HeldDelivery{
 		SessionID: target.sessionID, Source: firstNonEmpty(target.holdSource, "session"),
@@ -1681,7 +1673,7 @@ func managedNudgeWakeSkipReason(target nudgeTarget, sessFront *session.Store) st
 func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.Handle, error) {
 	if target.sessionName != "" {
 		if target.sessionID != "" || target.continuationEpoch != "" {
-			obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+			obs, err := observeNudgeTargetRuntime(target, store, sp)
 			if err == nil {
 				matches, matchErr := nudgeTargetLiveGenerationMatches(target, obs, sp)
 				if matchErr != nil {
@@ -1772,9 +1764,36 @@ func workerHandleForObservedNudgeTarget(target nudgeTarget, store beads.Store, s
 	return workerHandleForNudgeTarget(target, store, sp)
 }
 
+// carriesSessionRecord reports whether the target holds the session record
+// its own call resolved (see nudgeTarget.resolvedSession).
+func (t nudgeTarget) carriesSessionRecord() bool {
+	return t.resolvedSession != nil && t.sessionID != "" && t.resolvedSession.ID == t.sessionID
+}
+
+// nudgeTargetSessionRecord returns the target's session record: the one its
+// call resolved when the target carries it, otherwise a fresh exact-id read.
+func nudgeTargetSessionRecord(target nudgeTarget, store beads.Store) (session.Info, error) {
+	if target.carriesSessionRecord() {
+		return *target.resolvedSession, nil
+	}
+	info, _, err := session.ResolveSessionRecordByExactID(store, target.sessionID)
+	return info, err
+}
+
+// observeNudgeTargetRuntime observes the runtime a nudge handle will drive,
+// before the generation fence. A target carrying the open session record its
+// call resolved for this runtime name observes the runtime straight from that
+// record; any other target re-resolves the runtime name through the store.
+func observeNudgeTargetRuntime(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
+	if target.carriesSessionRecord() && !target.resolvedSession.Closed && target.resolvedSession.SessionName == target.sessionName {
+		return observeNudgeSessionRuntime(target, *target.resolvedSession, sp)
+	}
+	return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+}
+
 func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
-	if target.sessionID != "" && store != nil {
-		info, _, err := session.ResolveSessionRecordByExactID(store, target.sessionID)
+	if target.sessionID != "" && (store != nil || target.carriesSessionRecord()) {
+		info, err := nudgeTargetSessionRecord(target, store)
 		if err == nil {
 			if info.Closed {
 				return worker.LiveObservation{
@@ -1820,6 +1839,18 @@ func observeNudgeSessionInfo(target nudgeTarget, info session.Info, sp runtime.P
 			SessionName:      info.SessionName,
 		}, nil
 	}
+	obs, err := observeNudgeSessionRuntime(target, info, sp)
+	if err != nil {
+		return worker.LiveObservation{}, err
+	}
+	return applyNudgeTargetGenerationFence(target, obs, sp)
+}
+
+// observeNudgeSessionRuntime observes the runtime of a session record already
+// in hand: liveness, attachment and last activity, read from the runtime as it
+// is now. It makes no store read and applies no generation fence; callers
+// apply the fence with the consequence their decision needs.
+func observeNudgeSessionRuntime(target nudgeTarget, info session.Info, sp runtime.Provider) (worker.LiveObservation, error) {
 	if !info.Closed && strings.TrimSpace(info.SessionName) != "" {
 		var transport string
 		if factory, err := workerFactoryWithConfig("", nil, sp, target.cfg); err == nil {
@@ -1860,7 +1891,7 @@ func observeNudgeSessionInfo(target nudgeTarget, info session.Info, sp runtime.P
 			}
 		}
 	}
-	return applyNudgeTargetGenerationFence(target, obs, sp)
+	return obs, nil
 }
 
 func applyNudgeTargetGenerationFence(target nudgeTarget, obs worker.LiveObservation, sp runtime.Provider) (worker.LiveObservation, error) {
