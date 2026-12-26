@@ -45,8 +45,9 @@ func prepareHookRunCommand(cmd *exec.Cmd) (ended func()) {
 	// as anything is in the group.
 	signalGroup := func(sig syscall.Signal) error {
 		err := syscall.Kill(-cmd.Process.Pid, sig)
-		if errors.Is(err, syscall.ESRCH) {
-			// It ended by itself, so os/exec reports its own status.
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.EPERM) {
+			// It ended by itself, so os/exec reports its own status. macOS says
+			// EPERM as long as nobody has waited for it.
 			return os.ErrProcessDone
 		}
 		return err

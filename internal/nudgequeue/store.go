@@ -444,8 +444,8 @@ func (s *Store) ShadowHistorySince(since time.Time) ([]NudgeShadow, error) {
 }
 
 // ShadowsByBead returns the shadows that items name by their bead ids, by item id,
-// in one store read. An item is left out when its bead was not found, or belongs
-// to another nudge.
+// in one store read. An item is left out when its bead was not found or could not
+// be read, or belongs to another nudge.
 func (s *Store) ShadowsByBead(items []Item) (map[string]NudgeShadow, error) {
 	if s == nil || s.store.Store == nil {
 		return nil, nil
@@ -462,7 +462,7 @@ func (s *Store) ShadowsByBead(items []Item) (map[string]NudgeShadow, error) {
 		return nil, nil
 	}
 	rows, err := s.store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth, Live: true})
-	if err != nil {
+	if err != nil && !beads.IsPartialResult(err) {
 		return nil, err
 	}
 	shadows := make(map[string]NudgeShadow, len(rows))

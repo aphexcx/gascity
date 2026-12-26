@@ -142,7 +142,7 @@ func wispStepAssignees() []string {
 //     tried, claimed state first: (a) the source bead is already
 //     in_progress+assigned — the state that exists once the agent has claimed
 //     it; (b) the source bead is still open+unassigned but carries
-//     gc.routed_to for one of the agent's identities — the state that exists
+//     gc.routed_to for the agent's alias — the state that exists
 //     at the exact wake (gc prime / nudge) the bridge is meant to serve,
 //     before any claim has happened. Trying (a) first prefers an
 //     already-claimed molecule over a merely-routed one when both exist.
@@ -173,7 +173,8 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 	)
 	shared := oneStore(workStore, graphStore)
 	if shared {
-		if claimed, claimedErr = listClaimedWork(workStore, assignees); claimedErr != nil {
+		claimed, claimedErr = listClaimedWork(workStore, assignees)
+		if claimedErr != nil && !beads.IsPartialResult(claimedErr) {
 			return nil, claimedErr
 		}
 		molecule = newestMolecule(claimed)
@@ -311,8 +312,8 @@ func resolveMoleculeRootViaBridge(claimed []beads.Bead, workStore, graphStore be
 
 // resolveMoleculeRootViaRoutedBridge finds the molecule root reachable from a
 // source work bead that has been routed but not yet claimed: still
-// status=open and unassigned, carrying gc.routed_to for one of the agent's
-// identities. cliBeadRouter.Route (cmd/gc/cmd_sling.go) stamps gc.routed_to
+// status=open and unassigned, carrying gc.routed_to for the agent's
+// alias. cliBeadRouter.Route (cmd/gc/cmd_sling.go) stamps gc.routed_to
 // alone at sling time, deliberately leaving status and assignee untouched so
 // the tier-3 pool query can select on --unassigned — this is the bridge
 // source's state at the exact wake (gc prime / nudge) that is supposed to

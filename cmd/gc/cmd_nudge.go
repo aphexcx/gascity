@@ -822,14 +822,20 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		_ = recordQueuedNudgeFailureWithStore(target.cityPath, deliveryStore, queuedNudgeIDs(rejected), errNudgeSessionFenceMismatch, time.Now())
 	}
 	candidates := items
+	release := func(items []queuedNudge) error {
+		return releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items))
+	}
 	if inject {
+		release = func(items []queuedNudge) error {
+			return giveBackNudgeClaims(target.cityPath, items, nudgeQueueLockWait)
+		}
 		deliveryMailProvider = readNudgeMailAhead(deliveryMailProvider, candidates)
 	}
 	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
 	if err != nil {
 		// Release the claims so the next drain or poller pass retries
 		// promptly instead of waiting out the in-flight lease.
-		_ = releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates))
+		_ = release(candidates)
 		if inject {
 			fmt.Fprintf(stderr, "gc nudge drain: validating claimed nudges: %v\n", err) //nolint:errcheck
 			return 0
@@ -848,7 +854,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		if err != nil {
 			// A surviving subset may share an earlier paste with the canceled
 			// items. Do not deliver it until withdrawal revokes that paste.
-			relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates))
+			relErr := release(candidates)
 			fmt.Fprintf(stderr, "gc nudge drain: withdrawing blocked nudges: %v\n", errors.Join(err, relErr)) //nolint:errcheck
 			if inject {
 				return 0
@@ -861,7 +867,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		items, held = step.makeRoom(injectPrefix, items)
 		wispExtra, wispDelivered = step.text, step.delivered
 		giveBack = func() {
-			if err := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(held)); err != nil {
+			if err := release(held); err != nil {
 				fmt.Fprintf(stderr, "gc nudge drain: giving back nudges that did not fit: %v\n", err) //nolint:errcheck
 			}
 		}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -15,6 +16,9 @@ import (
 type bdStepStore struct {
 	*beads.MemStore
 	lists int
+	// partial makes a listing by assignee come with an error for a row that could
+	// not be read.
+	partial bool
 }
 
 func (s *bdStepStore) List(query beads.ListQuery) ([]beads.Bead, error) {
@@ -22,7 +26,29 @@ func (s *bdStepStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	if query.Type != "" && !slices.Contains(doctor.RequiredCustomTypes, query.Type) {
 		return nil, fmt.Errorf("bd list: exit status 1: Error: invalid issue type %q", query.Type)
 	}
-	return s.MemStore.List(query)
+	rows, err := s.MemStore.List(query)
+	if err == nil && s.partial && len(query.Assignees) > 0 {
+		err = &beads.PartialResultError{Op: "bd list", Err: errors.New("one row cannot be decoded")}
+	}
+	return rows, err
+}
+
+// A row of the agent's work that cannot be read hides neither its molecule nor a
+// bead that is routed to it.
+func TestActiveWispStepDespiteAnUnreadableRow(t *testing.T) {
+	for _, assignee := range []string{"alice", ""} {
+		store := &bdStepStore{MemStore: beads.NewMemStore(), partial: true}
+		root := mustCreateInProgress(t, store.MemStore, beads.Bead{Title: "root", Type: "molecule", Assignee: assignee})
+		step := mustCreateInProgress(t, store.MemStore, beads.Bead{Title: "the step", Type: "step", ParentID: root.ID})
+		mustCreateOpen(t, store.MemStore, beads.Bead{
+			Title: "the source bead", Type: "task",
+			Metadata: map[string]string{beadmeta.MoleculeIDMetadataKey: root.ID, beadmeta.RoutedToMetadataKey: "alice"},
+		})
+		got, known := lookupActiveWispStep(store, store, []string{"alice"})
+		if got == nil || got.ID != step.ID || known {
+			t.Errorf("molecule of %q: step %v, known %v; want the step, and that a read failed", assignee, got, known)
+		}
+	}
 }
 
 // Every prompt waits for this lookup, and on a bd-backed store each listing is a

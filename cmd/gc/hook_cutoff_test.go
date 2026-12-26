@@ -165,6 +165,31 @@ func (c cutWhenMarked) Err() error {
 // atHookMark runs when the child has written its mark, before it is stopped.
 var atHookMark = func() {}
 
+// cutAtMark is a hookRunContext whose time runs out when the file mark is there.
+func cutAtMark(mark string) func(context.Context, time.Duration) (context.Context, context.CancelFunc) {
+	return func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithTimeout(parent, time.Minute)
+		cut := cutWhenMarked{Context: ctx, done: make(chan struct{})}
+		go func() {
+			defer close(cut.done)
+			tick := time.NewTicker(5 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					if _, err := os.Stat(mark); err == nil {
+						atHookMark()
+						return
+					}
+				}
+			}
+		}()
+		return cut, cancel
+	}
+}
+
 // runHookChild runs hook as gc hook run does. With a stall the time runs out
 // when the child gets there; without one the hook has the time given.
 func runHookChild(t *testing.T, hook, stall string, timeout time.Duration) (code int, stdout, stderr string) {
@@ -174,27 +199,7 @@ func runHookChild(t *testing.T, hook, stall string, timeout time.Duration) (code
 	hookRunExecutable = os.Executable
 	mark := filepath.Join(t.TempDir(), "mark")
 	if stall != "" && stall != slowSessionRead {
-		hookRunContext = func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
-			ctx, cancel := context.WithTimeout(parent, time.Minute)
-			cut := cutWhenMarked{Context: ctx, done: make(chan struct{})}
-			go func() {
-				defer close(cut.done)
-				tick := time.NewTicker(5 * time.Millisecond)
-				defer tick.Stop()
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-tick.C:
-						if _, err := os.Stat(mark); err == nil {
-							atHookMark()
-							return
-						}
-					}
-				}
-			}()
-			return cut, cancel
-		}
+		hookRunContext = cutAtMark(mark)
 	}
 	t.Setenv(hookChildEnv, hook)
 	t.Setenv(hookChildStallEnv, stall)
@@ -282,9 +287,10 @@ func TestACutOffDrainShowsItsNudgeOnce(t *testing.T) {
 	}
 }
 
-// A wait reads the outcome of its nudge from the nudge's record, and queues the
-// nudge again when the queue no longer has it and the record is still open. So
-// such a nudge leaves the queue only when its record is closed.
+// A wait learns from its nudge's record that the nudge was delivered. With the
+// nudge off the queue and the record open it would stay open, and queue the nudge
+// again once the sweep has closed the record. So such a nudge leaves the queue
+// only when its record is closed.
 func TestACutOffDrainKeepsAWaitsNudgeQueuedUntilItsRecordIsClosed(t *testing.T) {
 	_, target := hookCutoffCity(t, "wait", nil)
 	_, stdout, _ := runHookChild(t, "nudge drain", stallWrite, 0)
@@ -405,25 +411,30 @@ func TestHookRunAsksItsCommandToStopBeforeItKillsIt(t *testing.T) {
 	for _, tc := range []struct {
 		name, script, want, asked string
 	}{
-		{"it is asked", `trap 'echo asked > "$NOTE"; exit 1' TERM; printf 'the nu'; while :; do sleep 0.05; done`, "", "asked"},
-		{"it leaves with status 0 and half its text", `trap 'echo asked > "$NOTE"; exit 0' TERM; printf 'the nu'; while :; do sleep 0.05; done`, "", "asked"},
-		{"it ends its text when asked", `trap 'printf dge; printf %s "$GC_HOOK_OUTPUT_END"; exit 0' TERM; printf 'the nu'; while :; do sleep 0.05; done`, "the nudge", ""},
-		{"it does not listen", `trap '' TERM; printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"; while :; do sleep 0.05; done`, "the nudge", ""},
-		{"it leaves a child that does not listen", `(trap '' TERM; while :; do sleep 0.05; done) >/dev/null 2>&1 & echo $! > "$CHILD"; trap 'exit 1' TERM; while :; do sleep 0.05; done`, "", ""},
+		{"it is asked", `trap 'echo asked > "$NOTE"; exit 1' TERM; printf 'the nu'`, "", "asked"},
+		{"it leaves with status 0 and half its text", `trap 'echo asked > "$NOTE"; exit 0' TERM; printf 'the nu'`, "", "asked"},
+		{"it ends its text when asked", `trap 'printf dge; printf %s "$GC_HOOK_OUTPUT_END"; exit 0' TERM; printf 'the nu'`, "the nudge", ""},
+		{"it does not listen", `trap '' TERM; printf 'the nudge'; printf %s "$GC_HOOK_OUTPUT_END"`, "the nudge", ""},
+		{"it leaves a child that does not listen", `(trap '' TERM; while :; do sleep 0.05; done) >/dev/null 2>&1 & echo $! > "$CHILD"; trap 'exit 1' TERM`, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setHookRunExecutableForTest(t)
 			note, child := filepath.Join(t.TempDir(), "note"), filepath.Join(t.TempDir(), "child")
 			t.Setenv("NOTE", note)
 			t.Setenv("CHILD", child)
-			const timeout = 500 * time.Millisecond
+			mark := filepath.Join(t.TempDir(), "mark")
+			t.Setenv("MARK", mark)
+			limit := hookRunContext
+			defer func() { hookRunContext = limit }()
+			hookRunContext = cutAtMark(mark)
 			start := time.Now()
 			var stdout, stderr bytes.Buffer
-			code := cmdHookRun([]string{"-c", tc.script}, hookRunOptions{Timeout: timeout, TimeoutExitCode: 5}, nil, &stdout, &stderr)
+			script := tc.script + `; echo > "$MARK"; while :; do sleep 0.05; done`
+			code := cmdHookRun([]string{"-c", script}, hookRunOptions{TimeoutExitCode: 5}, nil, &stdout, &stderr)
 			if code != 5 || stdout.String() != tc.want {
 				t.Errorf("exit %d, stdout %q; want 5, %q (stderr %q)", code, stdout.String(), tc.want, stderr.String())
 			}
-			if took := time.Since(start); took > timeout+hookStopGrace+10*time.Second {
+			if took := time.Since(start); took > hookStopGrace+30*time.Second {
 				t.Errorf("gc hook run came back after %s", took)
 			}
 			if got, _ := os.ReadFile(note); strings.TrimSpace(string(got)) != tc.asked {

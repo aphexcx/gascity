@@ -21,8 +21,9 @@ import (
 // runs out.
 
 // hookStopGrace is how long a hook has between the two steps: enough to wait for
-// another process that is writing the nudge queue.
-const hookStopGrace = 2 * time.Second
+// another process that is writing the nudge queue, or to finish a claim that
+// found an expired nudge and mails about it (nudgeDeadLetterMailBudget).
+const hookStopGrace = nudgeDeadLetterMailBudget + time.Second
 
 // hookStoppedExitCode is the status a shell reports for a command ended by TERM.
 // It must not be 2, with which a provider refuses the prompt.
@@ -61,7 +62,7 @@ func (s *hookStop) watch() (end func()) {
 func (s *hookStop) stop() {
 	s.step.Lock()
 	defer s.step.Unlock()
-	if err := giveBackNudgeClaims(s.cityPath, s.unshown); err != nil {
+	if err := giveBackNudgeClaims(s.cityPath, s.unshown, hookStopGrace); err != nil {
 		fmt.Fprintf(os.Stderr, "gc: giving back the nudges of a stopped hook: %v\n", err) //nolint:errcheck
 	}
 	hookExit(hookStoppedExitCode)
@@ -83,13 +84,13 @@ func hookStep(cityPath string, step func() (unshown []queuedNudge)) {
 
 // giveBackNudgeClaims returns claimed nudges to the queue. It leaves alone what
 // the claimer no longer holds, because it was settled, or given back and claimed
-// by another since. It makes no store call: the store is what a stopped hook was
-// waiting for.
-func giveBackNudgeClaims(cityPath string, claimed []queuedNudge) error {
+// by another since. It makes no store call, so it is the way for a prompt hook: a
+// prompt waits for it, and the store is what a stopped hook was waiting for.
+func giveBackNudgeClaims(cityPath string, claimed []queuedNudge, wait time.Duration) error {
 	if len(claimed) == 0 {
 		return nil
 	}
-	return nudgequeue.WithStateWait(cityPath, hookStopGrace, func(state *nudgeQueueState) error {
+	return nudgequeue.WithStateWait(cityPath, wait, func(state *nudgeQueueState) error {
 		releaseNudgeClaims(state, time.Time{}, func(item queuedNudge) bool {
 			return slices.ContainsFunc(claimed, func(c queuedNudge) bool {
 				return c.ID == item.ID && c.LeaseUntil.Equal(item.LeaseUntil)
@@ -104,9 +105,10 @@ func giveBackNudgeClaims(cityPath string, claimed []queuedNudge) error {
 // nudges' records must not leave shown nudges in the queue, or the next prompt
 // shows them again. A record left open is closed by the sweep of stale ones.
 //
-// It returns the nudges of waits, which it leaves claimed. A wait reads the
-// outcome of its nudge from the record, and queues the nudge again when it finds
-// the record open and the queue without it. Those are for settleHookNudges.
+// It returns the nudges of waits, which it leaves claimed. A wait learns from the
+// record that its nudge was delivered. With the nudge off the queue and the record
+// open, the wait would stay open until the sweep closes the record, and then queue
+// its nudge again. Those are for settleHookNudges.
 func ackHookNudges(cityPath string, shown []queuedNudge, recipient string) (acked, waits []queuedNudge, err error) {
 	for _, item := range shown {
 		if item.Source == "wait" {
