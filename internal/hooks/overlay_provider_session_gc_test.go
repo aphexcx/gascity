@@ -152,7 +152,7 @@ var sessionGCProviders = []sessionGCProvider{
 }
 
 // startsProgram matches a call that starts a program, in either script language.
-var startsProgram = regexp.MustCompile(`\b(?:exec|execSync|execFile|execFileSync|execFileAsync|spawn|spawnSync|fork|subprocess\.\w+|os\.system)\(`)
+var startsProgram = regexp.MustCompile(`\b(?:exec|execSync|execFile|execFileSync|execFileAsync|spawn|spawnSync|fork|subprocess\.\w+|os\.(?:system|popen|exec\w+|spawn\w+))\(`)
 
 // TestOverlayProviderHooksNameTheSessionsGC holds the text of each file, so a
 // gc call added later in another form fails here.
@@ -247,11 +247,6 @@ runpy.run_path(sys.argv[1], run_name="__main__")
 // session's PATH, both home folders and the current folder. A stand-in only
 // writes down its place, the PATH it was given and its arguments.
 func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
-	for _, folder := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
-		if _, err := os.Lstat(filepath.Join(folder, "gc")); !errors.Is(err, os.ErrNotExist) {
-			t.Skipf("%s may hold a real gc, which this test must never start; the text test holds the form", folder)
-		}
-	}
 	cases := []struct {
 		name          string
 		gcBin, onPath bool
@@ -275,6 +270,14 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 					program, err := exec.LookPath(interpreter)
 					if err != nil {
 						t.Skipf("no %s on this machine; the text test holds the form", interpreter)
+					}
+					for folder := range strings.SplitSeq(provider.added, ":") {
+						if !filepath.IsAbs(folder) {
+							continue // a folder below the test's own home
+						}
+						if _, err := os.Lstat(filepath.Join(folder, "gc")); !errors.Is(err, os.ErrNotExist) {
+							t.Skipf("%s may hold a gc, which this test must never start; the text test holds the form", folder)
+						}
 					}
 					root := t.TempDir()
 					workDir, home := filepath.Join(root, "work"), filepath.Join(root, "home")
@@ -300,7 +303,8 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 					for _, argv := range hookRuns(t, provider, workDir, program, env) {
 						cmd := exec.Command(argv[0], argv[1:]...)
 						cmd.Dir = workDir
-						cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+						// Some versions of Node warn on stderr when they load TypeScript.
+						cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "NODE_NO_WARNINGS=1"}
 						if provider.interpreters == nil {
 							cmd.Env = nil
 							for name, value := range env {

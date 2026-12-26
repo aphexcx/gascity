@@ -1962,7 +1962,8 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 		"/work/.omp/hooks/gc-hook.ts",
 		"/work/.agents/hooks.json",
 	} {
-		if strings.Contains(string(fs.Files[rel]), "gc hook --inject") {
+		data := strings.ReplaceAll(string(fs.Files[rel]), `\"${GC_BIN:-gc}\"`, "gc")
+		if strings.Contains(data, "gc hook --inject") {
 			t.Errorf("fresh overlay-managed provider file %s should not install no-op gc hook --inject", rel)
 		}
 	}
