@@ -8,6 +8,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 )
 
 const (
@@ -203,6 +204,17 @@ func TestSlingNudgeEnqueueSupersedesWhateverIsDead(t *testing.T) {
 	}
 
 	processed := deadBacklogProcessed(deadBacklog, latency)
+	state, err := nudgequeue.LoadState(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The repair begins anywhere, so it can come by the superseded nudges too.
+	// Those are fresh and stay in the queue when their records are closed.
+	for _, dead := range state.Dead {
+		if dead.ShadowSettled {
+			processed--
+		}
+	}
 	survivors := deadBacklog - processed
 	buckets := nudgeQueueBucketsByID(t, cityPath)
 	if got, want := len(buckets), survivors+4+1; got != want {

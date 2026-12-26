@@ -131,8 +131,8 @@ func TestDeadNudgesAreRepairedWithTheQueueFree(t *testing.T) {
 	}
 }
 
-// The records are read and closed by the chunk, and a second look at them asks the
-// store nothing.
+// The records are read fifty and closed ten at a time, and a second look at them
+// asks the store nothing.
 func TestManyDeadNudgesTakeFewStoreCalls(t *testing.T) {
 	const count = 1111
 	now := time.Now()
@@ -157,14 +157,27 @@ func TestManyDeadNudgesTakeFewStoreCalls(t *testing.T) {
 	if err != nil || len(dropped) != count {
 		t.Fatalf("dropped %d, %v; want %d", len(dropped), err, count)
 	}
-	if chunks := (count + nudgeRepairChunk - 1) / nudgeRepairChunk; store.calls > 2*chunks {
-		t.Errorf("the drop made %d store calls, want a read and a close for each of %d chunks", store.calls, chunks)
+	if most := count/nudgeRepairChunk + 1 + count/nudgeRepairBatch + 2; store.calls > most {
+		t.Errorf("the drop made %d store calls for %d nudges, want at most %d", store.calls, count, most)
+	}
+	// On a busy machine the drop's own repair may not get to the end.
+	sweeps := now
+	sweep := func() {
+		t.Helper()
+		sweeps = sweeps.Add(2 * nudgeMaintenanceDebounceWindow)
+		if err := runNudgeQueueMaintenanceSweep(cityPath, sweeps); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 100 {
+		if state, err := nudgequeue.LoadState(cityPath); err != nil || !nudgeShadowsOwed(&state) {
+			break
+		}
+		sweep()
 	}
 	requireDeadNudgesSettled(t, cityPath, store, count)
 	store.calls = 0
-	if err := runNudgeQueueMaintenanceSweep(cityPath, now); err != nil {
-		t.Fatal(err)
-	}
+	sweep()
 	if store.calls != 0 {
 		t.Errorf("the next sweep made %d store calls, want none", store.calls)
 	}
@@ -243,7 +256,8 @@ func TestRepairStopsWhenItsTimeIsUp(t *testing.T) {
 			if (err != nil) != refuse {
 				t.Errorf("err = %v, want one only from a store that refuses", err)
 			}
-			if took, most := clk.Now().Sub(now), nudgeEnqueueMaintenanceBudget+nudgeRepairChunk*slow.perBead; took > most {
+			// The batch under way is finished, and one bead is tried by itself.
+			if took, most := clk.Now().Sub(now), nudgeEnqueueMaintenanceBudget+(nudgeRepairBatch+1)*slow.perBead; took > most {
 				t.Errorf("the repair took %s, want at most %s", took, most)
 			}
 			state, err := nudgequeue.LoadState(cityPath)
@@ -254,16 +268,16 @@ func TestRepairStopsWhenItsTimeIsUp(t *testing.T) {
 	}
 }
 
-// poisonStore cannot close the record of nudge-dead-0, and needs longer to say so
-// than a repair may take.
+// poisonStore cannot close some records, and needs longer to say so than a repair
+// may take.
 type poisonStore struct {
 	*queueUserStore
-	clk    *clock.Fake
-	beadID string
+	clk     *clock.Fake
+	beadIDs []string
 }
 
 func (s poisonStore) SetMetadataBatch(id string, kvs map[string]string) error {
-	if id == s.beadID {
+	if slices.Contains(s.beadIDs, id) {
 		s.clk.Advance(time.Minute)
 		return errors.New("this record cannot be closed")
 	}
@@ -271,16 +285,16 @@ func (s poisonStore) SetMetadataBatch(id string, kvs map[string]string) error {
 }
 
 func (s poisonStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
-	if slices.Contains(ids, s.beadID) {
+	if slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(s.beadIDs, id) }) {
 		s.clk.Advance(time.Minute)
 		return 0, errors.New("a record of these cannot be closed")
 	}
 	return s.queueUserStore.CloseAll(ids, metadata)
 }
 
-// One record that cannot be closed does not take every repair's time from the
-// others.
-func TestRepairGetsPastARecordThatCannotBeClosed(t *testing.T) {
+// Records that cannot be closed do not take every repair's time from the others,
+// also when each batch has one.
+func TestRepairGetsPastRecordsThatCannotBeClosed(t *testing.T) {
 	const count = 8
 	cityPath, store := deadNudgeCity(t, count)
 	now := time.Now()
@@ -289,7 +303,18 @@ func TestRepairGetsPastARecordThatCannotBeClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	poison := poisonStore{queueUserStore: store, clk: clk, beadID: state.Dead[0].BeadID}
+	poison := poisonStore{queueUserStore: store, clk: clk, beadIDs: []string{state.Dead[0].BeadID, state.Dead[1].BeadID}}
+	// Two groups, for the dead of one minute are closed together.
+	if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+		for i := range state.Dead {
+			if i%2 == 1 {
+				state.Dead[i].DeadAt = state.Dead[i].DeadAt.Add(-time.Minute)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	front := func() *nudgequeue.Store { return nudgeFrontDoor(beads.NudgesStore{Store: poison}) }
 	owed := func() (owed int) {
 		state, err := nudgequeue.LoadState(cityPath)
@@ -303,15 +328,49 @@ func TestRepairGetsPastARecordThatCannotBeClosed(t *testing.T) {
 		}
 		return owed
 	}
-	// The start is drawn by lot. That 400 draws all begin at the one bad record has
+	// The start is drawn by lot. That 400 draws all fall on the two bad records has
 	// no chance worth naming.
 	for range 400 {
-		if owed() == 1 {
+		if owed() == len(poison.beadIDs) {
 			return
 		}
 		_ = repairNudgeShadows(cityPath, front, now, clk)
 	}
-	t.Errorf("%d records are still owed, want only the one that cannot be closed", owed())
+	t.Errorf("%d records are still owed, want only the %d that cannot be closed", owed(), len(poison.beadIDs))
+}
+
+// deafStore needs a command's whole limit for each call, and then fails.
+type deafStore struct {
+	*queueUserStore
+	clk *clock.Fake
+}
+
+func (s deafStore) List(beads.ListQuery) ([]beads.Bead, error) {
+	s.calls++
+	s.clk.Advance(2 * time.Minute)
+	return nil, errors.New("the store does not answer")
+}
+
+// A store that does not answer is asked once, not again for the tombstones.
+func TestRepairAsksADeafStoreOnce(t *testing.T) {
+	cityPath, store := deadNudgeCity(t, 120)
+	now := time.Now()
+	if err := nudgequeue.WithState(cityPath, func(state *nudgequeue.State) error {
+		state.Tombstones = append(state.Tombstones, nudgequeue.Tombstone{ID: "nudge-gone", BeadID: "gone", DeletedAt: now, RepairPending: true})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clk := &clock.Fake{Time: now}
+	front := func() *nudgequeue.Store {
+		return nudgeFrontDoor(beads.NudgesStore{Store: deafStore{queueUserStore: store, clk: clk}})
+	}
+	if err := repairNudgeShadows(cityPath, front, now, clk); err == nil {
+		t.Error("the failure is not reported")
+	}
+	if store.calls != 1 {
+		t.Errorf("%d store calls, want one", store.calls)
+	}
 }
 
 // One record that cannot be read keeps no other one open.

@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -547,4 +549,88 @@ func TestMailCheckHookShowsADurableMessage(t *testing.T) {
 	if !strings.Contains(stdout, "kept as a wisp") || !strings.Contains(stdout, "kept as an issue") {
 		t.Errorf("stdout=%q, want both messages (stderr %q)", stdout, stderr)
 	}
+}
+
+// unreadableMailStore cannot read one message.
+type unreadableMailStore struct {
+	beads.Store
+	id string
+}
+
+func (s unreadableMailStore) Get(id string) (beads.Bead, error) {
+	if id == s.id {
+		return beads.Bead{}, errors.New("the store does not answer")
+	}
+	return s.Store.Get(id)
+}
+
+func (s unreadableMailStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if slices.Contains(query.IDs, s.id) {
+		return nil, errors.New("the store does not answer")
+	}
+	return s.Store.List(query)
+}
+
+// A hook that cannot check its nudges gives them back, and leaves the records of
+// other sessions' dead nudges to others: a prompt waits.
+func TestAHookGivesNudgesBackWithoutRepairingOthers(t *testing.T) {
+	const message = "gc-unreadable"
+	store, target := hookCutoffCity(t, "mail", &nudgequeue.Reference{Kind: "mail", ID: message})
+	dead := newQueuedNudgeWithOptions("other", "too late", "session", time.Now().Add(-time.Hour), queuedNudgeOptions{ID: "nudge-dead"})
+	id, _, err := ensureQueuedNudgeBead(beads.NudgesStore{Store: store}, dead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead.BeadID, dead.LastError, dead.DeadAt = id, "expired", time.Now().Add(-time.Minute)
+	if err := nudgequeue.WithState(target.cityPath, func(state *nudgequeue.State) error {
+		state.Dead = append(state.Dead, dead)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	open := openScopeStore
+	t.Cleanup(func() { openScopeStore = open })
+	openScopeStore = func(ctx context.Context, opts beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		result, err := open(ctx, opts)
+		result.Store = unreadableMailStore{Store: result.Store, id: message}
+		return result, err
+	}
+	var stdout, stderr bytes.Buffer
+	if code := cmdNudgeDrainWithFormat(nil, true, "", &stdout, &stderr); code != 0 {
+		t.Errorf("exit %d, want 0 (stderr %q)", code, stderr.String())
+	}
+	if pending, claimed, _ := queueCounts(t, target.cityPath); pending != 1 || claimed != 0 {
+		t.Errorf("%d nudges wait, %d are claimed; want the nudge given back (stderr %q)", pending, claimed, stderr.String())
+	}
+	if state, err := nudgequeue.LoadState(target.cityPath); err != nil || !nudgeShadowsOwed(&state) {
+		t.Errorf("the hook closed the record of another session's dead nudge (%v)", err)
+	}
+}
+
+// macOS answers EPERM, not ESRCH, for the group of a command that has ended and
+// was not waited for. A stop that comes then must not turn a clean end into a
+// failure.
+func TestHookRunStopAfterTheCommandHasEnded(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("elsewhere such a group can still be signaled")
+	}
+	cmd := exec.CommandContext(context.Background(), "true")
+	ended := prepareHookRunCommand(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !errors.Is(syscall.Kill(-cmd.Process.Pid, 0), syscall.EPERM) {
+		if time.Now().After(deadline) {
+			t.Fatal("the command did not end")
+		}
+		<-time.After(time.Millisecond)
+	}
+	if err := cmd.Cancel(); !errors.Is(err, os.ErrProcessDone) {
+		t.Errorf("stop: %v, want os.ErrProcessDone", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("the command's own end: %v, want none", err)
+	}
+	ended()
 }

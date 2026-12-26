@@ -43,10 +43,12 @@ func nudgeShadowsOwed(state *nudgeQueueState) bool {
 		slices.ContainsFunc(state.Tombstones, func(t nudgequeue.Tombstone) bool { return t.RepairPending })
 }
 
-// repairShadows closes the shadow beads the queue still names, for about as long
-// as a foreground command has for it (nudgeEnqueueMaintenanceBudget, and what the
-// store needs for one chunk). The caller must not hold the queue. What is not
-// done, for want of time or because the store fails, is left to a later call.
+// repairShadows closes the shadow beads the queue still names. The caller must not
+// hold the queue, but it does wait: for one read of the store, for as long as a
+// foreground command has for maintenance (nudgeEnqueueMaintenanceBudget), once for
+// dead letters and once for tombstones, and for the batch under way when that
+// time is up. What is not done then, or because the store fails, is left to a
+// later call.
 func (m *nudgeMaintenanceStore) repairShadows(now time.Time, clk clock.Clock) {
 	_ = repairNudgeShadows(m.cityPath, func() *nudgequeue.Store {
 		m.ensureOpen()
@@ -73,9 +75,11 @@ func repairNudgeShadows(cityPath string, front func() *nudgequeue.Store, now tim
 		return nil
 	}
 	dead := slices.DeleteFunc(slices.Clone(owed.Dead), func(item queuedNudge) bool { return !owesShadowRepair(item) })
-	settled, repairErr := settleDeadNudgeShadows(store, dead, clk.Now().Add(nudgeEnqueueMaintenanceBudget), clk)
+	settled, answers, repairErr := settleDeadNudgeShadows(store, dead, clk)
 	tombstones := nudgeQueueState{Tombstones: slices.Clone(owed.Tombstones)}
-	pruneNudgeTombstones(cityPath, &tombstones, store, now, clk.Now().Add(nudgeEnqueueMaintenanceBudget), clk)
+	if answers {
+		pruneNudgeTombstones(cityPath, &tombstones, store, now, clk.Now().Add(nudgeEnqueueMaintenanceBudget), clk)
+	}
 	if len(settled) == 0 && slices.Equal(tombstones.Tombstones, owed.Tombstones) {
 		return repairErr
 	}
@@ -99,43 +103,53 @@ func repairNudgeShadows(cityPath string, front func() *nudgequeue.Store, now tim
 	}))
 }
 
-// nudgeRepairChunk is how many shadow beads are read and closed together. The
-// caller waits for a whole chunk, and a store can need a call or more for each
-// bead of one, so it is small.
-const nudgeRepairChunk = 50
+const (
+	// nudgeRepairChunk is how many shadow beads one read of the store asks for.
+	nudgeRepairChunk = 50
+	// nudgeRepairBatch is how many are closed together. Nothing looks at the clock
+	// before a batch is done, and a store can need a call or more for each bead.
+	nudgeRepairBatch = 10
+)
 
-// settleDeadNudgeShadows closes the shadow beads of dead letters, chunk by chunk
-// until the deadline, and returns the ids of those that need nothing more. The
-// first chunk is always tried, however slow the store is, or a slow store would
-// never get to the end of the work. Each call begins at another place, so that a
-// bead which cannot be closed and costs a call its time does not keep the same
-// others waiting.
-func settleDeadNudgeShadows(store *nudgequeue.Store, dead []queuedNudge, deadline time.Time, clk clock.Clock) (map[string]bool, error) {
-	settled := make(map[string]bool, len(dead))
-	if len(dead) > 1 {
-		first := rand.IntN(len(dead))
-		dead = slices.Concat(dead[first:], dead[:first])
-	}
-	var errs error
+// settleDeadNudgeShadows closes the shadow beads of dead letters until its time
+// is up, and returns the ids of those that need nothing more. The time begins
+// after the first read, and one batch and one bead by itself are always tried:
+// a slow store, or a bead it cannot close, must not keep the others open. For the
+// same reason each call begins at another place. answers is false when the store
+// could not be read at all.
+func settleDeadNudgeShadows(store *nudgequeue.Store, dead []queuedNudge, clk clock.Clock) (settled map[string]bool, answers bool, err error) {
+	settled = make(map[string]bool, len(dead))
+	dead = fromAnywhere(dead)
+	var deadline time.Time
 	for chunk := range slices.Chunk(dead, nudgeRepairChunk) {
-		if err := settleNudgeShadowChunk(store, chunk, settled, deadline, clk); err != nil {
-			errs = errors.Join(errs, err)
+		shadows, readErr := store.ShadowsByBead(chunk)
+		if readErr != nil {
+			return settled, false, errors.Join(err, fmt.Errorf("reading the records of %d dead nudges: %w", len(chunk), readErr))
 		}
+		if deadline.IsZero() {
+			deadline = clk.Now().Add(nudgeEnqueueMaintenanceBudget)
+		}
+		err = errors.Join(err, settleNudgeShadowChunk(store, chunk, shadows, settled, deadline, clk))
 		if clk.Now().After(deadline) {
 			break
 		}
 	}
-	return settled, errs
+	return settled, true, err
 }
 
-// settleNudgeShadowChunk reads the beads of a chunk together and closes together
-// those that died the same way in the same pass, as after an operator's drop or
-// a queue nobody read for a day. It adds the settled ones to settled.
-func settleNudgeShadowChunk(store *nudgequeue.Store, chunk []queuedNudge, settled map[string]bool, deadline time.Time, clk clock.Clock) error {
-	shadows, err := store.ShadowsByBead(chunk)
-	if err != nil {
-		return fmt.Errorf("reading the records of %d dead nudges: %w", len(chunk), err)
+// fromAnywhere returns items in their order, beginning at a place drawn by lot.
+func fromAnywhere(items []queuedNudge) []queuedNudge {
+	if len(items) < 2 {
+		return items
 	}
+	first := rand.IntN(len(items))
+	return slices.Concat(items[first:], items[:first])
+}
+
+// settleNudgeShadowChunk closes together the beads of a chunk that died the same
+// way in the same pass, as after an operator's drop or a queue nobody read for a
+// day. It adds the settled ones to settled.
+func settleNudgeShadowChunk(store *nudgequeue.Store, chunk []queuedNudge, shadows map[string]nudgequeue.NudgeShadow, settled map[string]bool, deadline time.Time, clk clock.Clock) error {
 	type death struct {
 		state, reason, lastError string
 		at, lastAttempt          time.Time
@@ -159,29 +173,32 @@ func settleNudgeShadowChunk(store *nudgequeue.Store, chunk []queuedNudge, settle
 	tried := false
 	late := func() bool { return tried && clk.Now().After(deadline) }
 	var refused error
+batches:
 	for d, items := range alike {
-		if late() {
-			return refused
-		}
-		tried = true
-		if err := store.TerminalizeTogether(items, d.state, d.reason, "", d.at); err != nil {
-			refused = errors.Join(refused, err)
-			single = append(single, items...)
-			continue
-		}
-		for _, item := range items {
-			settled[item.ID] = true
+		for batch := range slices.Chunk(items, nudgeRepairBatch) {
+			if late() {
+				break batches
+			}
+			tried = true
+			if err := store.TerminalizeTogether(batch, d.state, d.reason, "", d.at); err != nil {
+				refused = errors.Join(refused, err)
+				single = append(single, batch...)
+				continue
+			}
+			for _, item := range batch {
+				settled[item.ID] = true
+			}
 		}
 	}
-	// One at least is tried on its own, also when a refused batch took the time:
-	// the batch fails again in the next call.
 	tried = false
-	for _, item := range single {
+	for _, item := range fromAnywhere(single) {
 		if late() {
-			return refused
+			break
 		}
 		tried = true
-		settled[item.ID] = repairDeadQueuedNudge(store, item)
+		if repairDeadQueuedNudge(store, item) {
+			settled[item.ID] = true
+		}
 	}
 	if !slices.ContainsFunc(single, func(item queuedNudge) bool { return !settled[item.ID] }) {
 		// One by one the store took them all.

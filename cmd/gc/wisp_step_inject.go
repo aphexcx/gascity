@@ -173,8 +173,7 @@ func resolveActiveWispStep(workStore, graphStore beads.Store, assignees []string
 	)
 	shared := oneStore(workStore, graphStore)
 	if shared {
-		claimed, claimedErr = listClaimedWork(workStore, assignees)
-		if claimedErr != nil && !beads.IsPartialResult(claimedErr) {
+		if claimed, claimedErr = listClaimedWork(workStore, assignees); claimedErr != nil {
 			return nil, claimedErr
 		}
 		molecule = newestMolecule(claimed)
@@ -238,10 +237,21 @@ func oneStore(a, b beads.Store) bool {
 	return reflect.TypeOf(a) == reflect.TypeOf(b) && reflect.TypeOf(a).Comparable() && a == b
 }
 
+// listReadable is List for a lookup that can use what was read: a row the store
+// could not decode hides neither the others nor the beads found by a later
+// listing. watchedReadStore still notes that the read was not whole.
+func listReadable(store beads.Store, query beads.ListQuery) ([]beads.Bead, error) {
+	found, err := store.List(query)
+	if beads.IsPartialResult(err) {
+		return found, nil
+	}
+	return found, err
+}
+
 // listClaimedWork lists the agent's in-progress beads of every type, in the
 // store's default order.
 func listClaimedWork(store beads.Store, assignees []string) ([]beads.Bead, error) {
-	return store.List(beads.ListQuery{
+	return listReadable(store, beads.ListQuery{
 		Status:     "in_progress",
 		Assignees:  assignees,
 		TierMode:   beads.TierBoth,
@@ -256,7 +266,7 @@ func resolveActiveMolecule(store beads.Store, assignees []string) (*beads.Bead, 
 	// (priority ASC, created_at DESC, id ASC), not updated_at DESC, so
 	// truncating before inspecting UpdatedAt can drop the most recently
 	// updated root when a session has more than five in-progress roots.
-	results, err := store.List(beads.ListQuery{
+	results, err := listReadable(store, beads.ListQuery{
 		Status:     "in_progress",
 		Type:       activeMoleculeType,
 		Assignees:  assignees,
@@ -325,7 +335,7 @@ func resolveMoleculeRootViaBridge(claimed []beads.Bead, workStore, graphStore be
 //
 // Returns nil when no routed bridge bead is found or the list fails.
 func resolveMoleculeRootViaRoutedBridge(workStore, graphStore beads.Store, assignees []string) *beads.Bead {
-	results, err := workStore.List(beads.ListQuery{
+	results, err := listReadable(workStore, beads.ListQuery{
 		Status:     "open",
 		Metadata:   map[string]string{beadmeta.RoutedToMetadataKey: assignees[0]},
 		TierMode:   beads.TierBoth,

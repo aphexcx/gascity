@@ -16,8 +16,8 @@ import (
 type bdStepStore struct {
 	*beads.MemStore
 	lists int
-	// partial makes a listing by assignee come with an error for a row that could
-	// not be read.
+	// partial makes each listing but that of a molecule's steps come with an error
+	// for a row that could not be read.
 	partial bool
 }
 
@@ -27,26 +27,49 @@ func (s *bdStepStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 		return nil, fmt.Errorf("bd list: exit status 1: Error: invalid issue type %q", query.Type)
 	}
 	rows, err := s.MemStore.List(query)
-	if err == nil && s.partial && len(query.Assignees) > 0 {
+	if err == nil && s.partial && query.ParentID == "" {
 		err = &beads.PartialResultError{Op: "bd list", Err: errors.New("one row cannot be decoded")}
 	}
 	return rows, err
 }
 
-// A row of the agent's work that cannot be read hides neither its molecule nor a
-// bead that is routed to it.
+// A row that cannot be read hides nothing that was read: not the agent's molecule,
+// not a bead that is routed to it, and not its plain work.
 func TestActiveWispStepDespiteAnUnreadableRow(t *testing.T) {
-	for _, assignee := range []string{"alice", ""} {
-		store := &bdStepStore{MemStore: beads.NewMemStore(), partial: true}
-		root := mustCreateInProgress(t, store.MemStore, beads.Bead{Title: "root", Type: "molecule", Assignee: assignee})
-		step := mustCreateInProgress(t, store.MemStore, beads.Bead{Title: "the step", Type: "step", ParentID: root.ID})
-		mustCreateOpen(t, store.MemStore, beads.Bead{
-			Title: "the source bead", Type: "task",
-			Metadata: map[string]string{beadmeta.MoleculeIDMetadataKey: root.ID, beadmeta.RoutedToMetadataKey: "alice"},
-		})
-		got, known := lookupActiveWispStep(store, store, []string{"alice"})
-		if got == nil || got.ID != step.ID || known {
-			t.Errorf("molecule of %q: step %v, known %v; want the step, and that a read failed", assignee, got, known)
+	for _, tc := range []struct {
+		name string
+		seed func(t *testing.T, work, graph *beads.MemStore) (want string)
+	}{
+		{"an assigned molecule", func(t *testing.T, _, graph *beads.MemStore) string {
+			root := mustCreateInProgress(t, graph, beads.Bead{Title: "root", Type: "molecule", Assignee: "alice"})
+			return mustCreateInProgress(t, graph, beads.Bead{Title: "the step", Type: "step", ParentID: root.ID}).Title
+		}},
+		{"a routed bead with a molecule", func(t *testing.T, work, graph *beads.MemStore) string {
+			root := mustCreateInProgress(t, graph, beads.Bead{Title: "root", Type: "molecule"})
+			mustCreateOpen(t, work, beads.Bead{
+				Title: "the source bead", Type: "task",
+				Metadata: map[string]string{beadmeta.MoleculeIDMetadataKey: root.ID, beadmeta.RoutedToMetadataKey: "alice"},
+			})
+			return mustCreateInProgress(t, graph, beads.Bead{Title: "the step", Type: "step", ParentID: root.ID}).Title
+		}},
+		{"a claimed bead", func(t *testing.T, work, _ *beads.MemStore) string {
+			return mustCreateInProgress(t, work, beads.Bead{Title: "the plain bead", Description: "work", Type: "task", Assignee: "alice"}).Title
+		}},
+	} {
+		for _, stores := range []string{"one store", "two stores"} {
+			t.Run(tc.name+" in "+stores, func(t *testing.T) {
+				work := &bdStepStore{MemStore: beads.NewMemStore(), partial: true}
+				graph := work
+				if stores == "two stores" {
+					// Ids of its own, so that a look into the wrong store finds nothing.
+					graph = &bdStepStore{MemStore: beads.NewMemStoreFrom(100, nil, nil), partial: true}
+				}
+				want := tc.seed(t, work.MemStore, graph.MemStore)
+				got, known := lookupActiveWispStep(work, graph, []string{"alice"})
+				if got == nil || got.Title != want || known {
+					t.Errorf("active step %v, known %v; want %q, and that a read failed", got, known, want)
+				}
+			})
 		}
 	}
 }
