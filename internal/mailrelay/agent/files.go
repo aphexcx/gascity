@@ -407,7 +407,9 @@ func mailFolder(id string) string {
 // refuses is saved as <n>/unnamedFile. The folder is written whole under a
 // temporary name and then renamed into place, so it holds every file or does
 // not exist. A folder already there from an earlier try of the same mail is
-// used again if it holds the same files; other content refuses the files. fresh reports whether this call wrote them.
+// used again if it holds the same files; other content refuses the files, and
+// paths then names where they would be. fresh reports whether this call wrote
+// them.
 func saveFiles(root, senderCity, id string, files []attachment) (paths []string, fresh bool, refusal *filesRefusal, err error) {
 	cityDir := filepath.Join(root, senderCity)
 	if err := os.MkdirAll(cityDir, privateDirMode); err != nil {
@@ -437,7 +439,7 @@ func saveFiles(root, senderCity, id string, files []attachment) (paths []string,
 				return pathsOf(), false, nil, nil
 			}
 		}
-		return nil, false, &filesRefusal{code: "conflict", sentence: "files were saved earlier under this mail's id with other content"}, nil
+		return pathsOf(), false, &filesRefusal{code: "conflict", sentence: "files were saved earlier under this mail's id with other content"}, nil
 	case !errors.Is(err, fs.ErrNotExist):
 		return nil, false, nil, localError("reading the files folder", err)
 	}
@@ -668,10 +670,20 @@ func paragraphBreak(text string) string {
 	return text + "\n\n"
 }
 
-// unpacked is a received mail as it is filed.
-type unpacked struct {
-	mail  envelope.Mail
+// mailForm is one body a received mail can be filed with.
+type mailForm struct {
+	body  string
 	names bool // the body names the files saved in the mail's folder
+}
+
+// unpacked is a received mail ready to be filed.
+type unpacked struct {
+	mail envelope.Mail // as it came
+	form mailForm      // what to file
+	// earlier holds the other forms an earlier try of this mail may have been
+	// filed in, before its answer was lost.
+	earlier []mailForm
+	refusal *filesRefusal // why the form names no files, when they were refused
 }
 
 // errFolderTaken marks a set-aside mail whose folder holds the files of
@@ -682,46 +694,44 @@ var errFolderTaken = errors.New("another mail under this id has saved files and 
 // unpack saves the files a received mail carries and returns the mail to
 // file: its body names each saved file's path, size and sha256 in place of
 // the files block, or says in one sentence why none was saved. A mail
-// without a block is returned as it came. late is set for a set-aside mail,
+// without a block is filed as it came. late is set for a set-aside mail,
 // whose files are not refused for a folder that another unsettled mail wrote.
 // The caller holds the turn of the mail's folder. An error means the files
 // could not be written; the mail is tried again.
 func (r *receiver) unpack(dl relay.Delivery, label envelope.Label, m envelope.Mail, late bool) (unpacked, error) {
 	text, block, found := splitFiles(m.Body, label.ID)
+	// An agent that knows no files block files the body as it came.
+	asSent := mailForm{body: m.Body}
 	if !found {
-		return unpacked{mail: m}, nil
+		return unpacked{mail: m, form: asSent}, nil
 	}
 	files, refusal := parseFiles(block, label.ID)
-	var paths []string
-	fresh := false
-	if refusal == nil {
-		root, err := filepath.Abs(filepath.Join(r.s.StateDir, filesDir))
-		if err != nil {
-			return unpacked{}, localError("finding the files folder", err)
-		}
-		key, digest := filingKey(label.From, label.ID), sha256.Sum256(dl.Envelope)
-		r.filesMu.Lock()
-		paths, fresh, refusal, err = saveFiles(root, label.From, label.ID, files)
-		r.filesMu.Unlock()
-		if fresh {
-			r.folders.wrote(key, savedFolder{path: filepath.Join(root, label.From, mailFolder(label.ID)), mail: digest})
-		}
-		if err != nil {
-			return unpacked{}, err
-		}
-		if refusal != nil && late && r.folders.ofAnother(key, digest) {
+	if refusal != nil {
+		return refusedMail(m, text, refusal, asSent), nil
+	}
+	root, err := filepath.Abs(filepath.Join(r.s.StateDir, filesDir))
+	if err != nil {
+		return unpacked{}, localError("finding the files folder", err)
+	}
+	key, digest := filingKey(label.From, label.ID), sha256.Sum256(dl.Envelope)
+	r.filesMu.Lock()
+	paths, fresh, refusal, err := saveFiles(root, label.From, label.ID, files)
+	r.filesMu.Unlock()
+	if fresh {
+		r.folders.wrote(key, savedFolder{path: filepath.Join(root, label.From, mailFolder(label.ID)), mail: digest})
+	}
+	if err != nil {
+		return unpacked{}, err
+	}
+	delivered := mailForm{body: deliveredBody(text, paths, files), names: true}
+	if refusal != nil {
+		if late && r.folders.ofAnother(key, digest) {
 			return unpacked{}, errFolderTaken
 		}
-	}
-	if refusal != nil {
-		line := fmt.Sprintf("files-refused number=%d id=%q from=%s reason=%s", dl.Number, label.ID, label.From, refusal.code)
-		if f := refusal.file; f != nil {
-			line += fmt.Sprintf(" file=%q size=%d sha256=%s", savedName(f.name), f.size, refusal.declaredSum)
-		}
-		r.log.printf("%s", line)
-		r.status.fault(Fault{At: r.d.Now(), Kind: "files-refused", Number: dl.Number, From: label.From, ID: label.ID, Detail: refusal.code})
-		m.Body = refusedBody(m.Body, text, refusal)
-		return unpacked{mail: m}, nil
+		// A folder this mail wrote holds something else now: it is no longer
+		// the agent's to remove.
+		r.folders.end(key, digest)
+		return refusedMail(m, text, refusal, asSent, delivered), nil
 	}
 	if fresh {
 		for i, f := range files {
@@ -732,6 +742,21 @@ func (r *receiver) unpack(dl relay.Delivery, label envelope.Label, m envelope.Ma
 			r.log.printf("%s", line)
 		}
 	}
-	m.Body = deliveredBody(text, paths, files)
-	return unpacked{mail: m, names: true}, nil
+	return unpacked{mail: m, form: delivered, earlier: []mailForm{asSent}}, nil
+}
+
+// refusedMail is a mail filed without its files.
+func refusedMail(m envelope.Mail, text string, refusal *filesRefusal, earlier ...mailForm) unpacked {
+	return unpacked{mail: m, form: mailForm{body: refusedBody(m.Body, text, refusal)}, earlier: earlier, refusal: refusal}
+}
+
+// reportRefusal says in the log and in /healthz that a mail's files were
+// refused.
+func (r *receiver) reportRefusal(dl relay.Delivery, label envelope.Label, refusal *filesRefusal) {
+	line := fmt.Sprintf("files-refused number=%d id=%q from=%s reason=%s", dl.Number, label.ID, label.From, refusal.code)
+	if f := refusal.file; f != nil {
+		line += fmt.Sprintf(" file=%q size=%d sha256=%s", savedName(f.name), f.size, refusal.declaredSum)
+	}
+	r.log.printf("%s", line)
+	r.status.fault(Fault{At: r.d.Now(), Kind: "files-refused", Number: dl.Number, From: label.From, ID: label.ID, Detail: refusal.code})
 }

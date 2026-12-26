@@ -500,18 +500,18 @@ func (r *receiver) handle(ctx context.Context, dl relay.Delivery) (bool, error) 
 		fileCtx, cancel = context.WithTimeout(ctx, left)
 		defer cancel()
 	}
-	res := r.fileUnpacked(fileCtx, key, label.From, u)
+	m, res := r.fileUnpacked(fileCtx, dl, label, u)
 	switch res.kind {
 	case filingFiled:
 		if res.id == "" {
-			res = r.nameFiling(ctx, key, label.From, u.mail, res)
+			res = r.nameFiling(ctx, key, label.From, m, res)
 			if res.id == "" && ctx.Err() != nil {
 				// Stopped while asking: the mail stays at the relay, and the
 				// next run asks again under the same filing key.
 				return false, nil
 			}
 		}
-		if err := r.oweTell(key, dl.Number, label, u.mail, res); err != nil {
+		if err := r.oweTell(key, dl.Number, label, m, res); err != nil {
 			return false, err
 		}
 		if err := r.in.remember(key, now); err != nil {
@@ -598,14 +598,42 @@ func (r *receiver) oweTell(key string, number int64, label envelope.Label, m env
 	return r.tells.owe(key, owedTell{Number: number, ID: label.ID, Peer: label.From, Mail: res.id, Recipient: recipient})
 }
 
-// fileUnpacked files an unpacked mail and notes whether the city may now hold
-// a mail that names its files.
-func (r *receiver) fileUnpacked(ctx context.Context, key, senderCity string, u unpacked) filingResult {
-	res := r.city.file(ctx, key, senderCity, u.mail)
-	if u.names {
-		r.folders.named(key, res.kind)
+// fileUnpacked files an unpacked mail and returns it in the form the city
+// holds. When the city holds another body under the mail's key, the agent asks
+// for each form an earlier try may have filed, under the same key: the city
+// answers for the mail it holds and files nothing. A mismatch stands only when
+// none of them is that mail. An answer that does not say leaves the mail for a
+// later try.
+func (r *receiver) fileUnpacked(ctx context.Context, dl relay.Delivery, label envelope.Label, u unpacked) (envelope.Mail, filingResult) {
+	key := filingKey(label.From, label.ID)
+	file := func(form mailForm) (envelope.Mail, filingResult) {
+		m := u.mail
+		m.Body = form.body
+		res := r.city.file(ctx, key, label.From, m)
+		if form.names {
+			r.folders.named(key, res.kind)
+		}
+		return m, res
 	}
-	return res
+	m, res := file(u.form)
+	if res.kind == filingMismatch {
+		for _, form := range u.earlier {
+			found, again := file(form)
+			if again.kind == filingRetry {
+				return m, again
+			}
+			if again.kind == filingFiled {
+				if !form.names {
+					r.discardFiles(dl, label)
+				}
+				return found, again
+			}
+		}
+	}
+	if u.refusal != nil {
+		r.reportRefusal(dl, label, u.refusal)
+	}
+	return m, res
 }
 
 // nameFiling asks the city once more, under the same filing key, for the id

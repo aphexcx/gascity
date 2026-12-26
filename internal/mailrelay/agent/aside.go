@@ -187,17 +187,17 @@ func (r *receiver) retryOne(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	res := r.fileUnpacked(ctx, key, label.From, u)
+	m, res := r.fileUnpacked(ctx, held.Delivery, label, u)
 	if res.kind != filingFiled {
 		return fmt.Errorf("not filed: %s", res.detail)
 	}
 	if res.id == "" {
-		res = r.nameFiling(ctx, key, label.From, u.mail, res)
+		res = r.nameFiling(ctx, key, label.From, m, res)
 		if res.id == "" && ctx.Err() != nil {
 			return ctx.Err()
 		}
 	}
-	if err := r.oweTell(key, held.Delivery.Number, label, u.mail, res); err != nil {
+	if err := r.oweTell(key, held.Delivery.Number, label, m, res); err != nil {
 		return err
 	}
 	if err := r.in.remember(key, r.d.Now()); err != nil {

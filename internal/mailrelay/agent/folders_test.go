@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -274,5 +275,133 @@ func TestAMailThatEndsUnfiledLeavesNoFiles(t *testing.T) {
 			}
 			wantFiledFilesWhole(t, alpha, city)
 		})
+	}
+}
+
+// fileAsAnOlderAgent files m in the city as an agent that knows no files
+// block does, and hub's agent never learns the answer.
+func fileAsAnOlderAgent(t *testing.T, alpha *cityFixture, city *cityAPI, m envelope.Mail) {
+	t.Helper()
+	older, err := newCityMail(alpha.settings, city.transport())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := older.file(context.Background(), filingKey("hub", m.ID), "hub", m); res.kind != filingFiled {
+		t.Fatalf("the older agent's filing: %+v", res)
+	}
+}
+
+// wantOneFilingAndOneWake checks that the city holds one mail and that alpha
+// asked one turn for it, and called no mail a mismatch.
+func wantOneFilingAndOneWake(t *testing.T, alpha *cityFixture, city *cityAPI) {
+	t.Helper()
+	messages := city.messages()
+	if len(messages) != 1 {
+		t.Fatalf("the city holds %d mails, want one", len(messages))
+	}
+	if cmds := alpha.gc.commands(); len(cmds) != 1 || !isWakeRequest(cmds[0], "hub", messages[0].ID) {
+		t.Errorf("gc commands %q, want one wake request for %s", cmds, messages[0].ID)
+	}
+	if lines := alpha.log.lines("fault kind=mismatch"); len(lines) != 0 {
+		t.Errorf("a mail the city holds was called a mismatch: %q", lines)
+	}
+}
+
+// A mail with files that an older agent filed as text, without learning so,
+// is that filing and no other: the updated agent finds it, asks its turn and
+// keeps no file the filed mail does not name. The same goes for a mail the
+// older agent set aside.
+func TestAMailAnOlderAgentFiledAsTextIsFound(t *testing.T) {
+	m := filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{attach("a.txt", []byte("file A"))}))
+	m.Notify = true
+	for _, tc := range []struct {
+		name string
+		take func(t *testing.T, hub, alpha *cityFixture, rel *scriptedRelay)
+		line string
+	}{
+		{"delivered again", func(t *testing.T, hub, alpha *cityFixture, rel *scriptedRelay) {
+			rel.add(1, seal(t, hub, alpha, "M1", time.Now(), m))
+		}, "told "},
+		{"set aside", func(t *testing.T, hub, alpha *cityFixture, _ *scriptedRelay) {
+			setAsideUnsaved(t, hub, alpha, 1, m)
+		}, "filed-late "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub, alpha := pair(t)
+			city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
+			fileAsAnOlderAgent(t, alpha, city, m)
+			tc.take(t, hub, alpha, rel)
+			run := start(t, alpha.settings, alpha.deps(rel.transport(), city.transport()))
+			awaitAny(t, alpha.log, tc.line, "fault kind=mismatch", "set-aside-retry-failed ")
+			if len(alpha.log.lines(tc.line)) == 1 {
+				alpha.log.await(t, "told ")
+			}
+			run.stop(t)
+			wantOneFilingAndOneWake(t, alpha, city)
+			if left := filesUnder(t, filepath.Join(alpha.settings.StateDir, filesDir)); len(left) != 0 {
+				t.Errorf("files no filed mail names are left: %q", left)
+			}
+			if sealed := sealedCopies(t, alpha); len(sealed) != 0 {
+				t.Errorf("sealed copies left of a filed mail: %q", sealed)
+			}
+		})
+	}
+}
+
+// A mail filed with its files, whose answer was lost, is found again also
+// when its reader has moved a saved file meanwhile: it is no mismatch, its
+// turn is asked for, and what the reader left in the folder stays.
+func TestAFiledMailWhoseSavedFileMovedIsFound(t *testing.T) {
+	hub, alpha := pair(t)
+	city, rel := newCityAPI(t, "alpha", "reader"), newScriptedRelay()
+	m := filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{attach("a.txt", []byte("file A")), attach("b.txt", []byte("file B"))}))
+	m.Notify = true
+	rel.add(1, seal(t, hub, alpha, "M1", time.Now(), m))
+	folder := filepath.Join(alpha.settings.StateDir, filesDir, "hub", "M1")
+	var tries atomic.Int32
+	api := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || tries.Add(1) > 1 {
+			return city.transport().RoundTrip(r)
+		}
+		if _, err := city.transport().RoundTrip(r); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(filepath.Join(folder, "1", "a.txt"), filepath.Join(alpha.dir, "taken.txt")); err != nil {
+			t.Error(err)
+		}
+		return nil, errors.New("connection reset by peer")
+	})
+	run := start(t, alpha.settings, alpha.deps(rel.transport(), api))
+	awaitAny(t, alpha.log, "told ", "fault kind=mismatch")
+	run.stop(t)
+	wantOneFilingAndOneWake(t, alpha, city)
+	if refused := alpha.log.lines("files-refused "); len(refused) != 0 {
+		t.Errorf("the files of a filed mail were called refused: %q", refused)
+	}
+	if left := filesUnder(t, folder); !slices.Equal(left, []string{"2/b.txt"}) {
+		t.Errorf("the mail's folder holds %q, want what the reader left", left)
+	}
+}
+
+// A mail that ends without being filed takes only its own saved files with
+// it: a folder somebody changed between two tries stays as it is.
+func TestAChangedFolderIsNeverRemoved(t *testing.T) {
+	hub, alpha := pair(t)
+	rel, clock := newScriptedRelay(), newTestClock()
+	rel.add(1, seal(t, hub, alpha, "M1", clock.Now(), filesMail("M1", carryFiles(bodySentinel, "M1", []attachment{attach("a.txt", []byte("file A"))}))))
+	folder := filepath.Join(alpha.settings.StateDir, filesDir, "hub", "M1")
+	var tries atomic.Int32
+	api := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if tries.Add(1) == 1 {
+			putFile(t, folder, "notes", []byte("a person's notes"))
+			return problemWith(http.StatusBadRequest, "invalid-request", "ambiguous session identifier")(r)
+		}
+		return problemWith(http.StatusBadRequest, "invalid-request", detailRecipientNotFound)(r)
+	})
+	run := start(t, alpha.settings, clock.use(alpha.deps(rel.transport(), api)))
+	rel.recorder.await(t, "the place to pass the mail", func() bool { return slices.Contains(rel.recorder.reads(), 1) })
+	run.stop(t)
+	if left := filesUnder(t, folder); !slices.Equal(left, []string{"1/a.txt", "notes"}) {
+		t.Errorf("the changed folder holds %q, want it as it was", left)
 	}
 }
