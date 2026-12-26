@@ -337,7 +337,7 @@ func TestMakefileICUGateTargets(t *testing.T) {
 				// Only the package-load boundary is real; unrelated parallel jobs
 				// must not launch the repository's heavy suite from this fixture.
 				for _, path := range []string{
-					"scripts/test-local-parallel", "scripts/test-gitconfig-path",
+					"scripts/test-local-parallel", "scripts/test-gitconfig-path", "scripts/test-path",
 					"scripts/push-gate-lock-lib.sh", "scripts/lib/go-toolchain.sh",
 					"scripts/lib/test-slice.sh", "scripts/lib/inner-parallelism.sh",
 					"scripts/lib/harness-reap.sh", "scripts/lib/check-icu.sh",
