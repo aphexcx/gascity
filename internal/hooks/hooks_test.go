@@ -214,7 +214,7 @@ func TestInstallClaude(t *testing.T) {
 	if !strings.Contains(s, `\"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`) {
 		t.Error("claude settings should run mail check through gc hook run")
 	}
-	if strings.Contains(s, "gc hook --inject") {
+	if strings.Contains(s, " hook --inject") {
 		t.Error("fresh claude settings should not install no-op gc hook --inject")
 	}
 	if !strings.Contains(s, `"skipDangerousModePermissionPrompt": true`) {

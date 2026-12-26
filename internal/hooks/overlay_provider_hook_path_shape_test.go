@@ -5,12 +5,12 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
-	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar expresses the
@@ -104,21 +104,24 @@ func claudeHookLines(t *testing.T, data []byte) []claudeHookLine {
 	return lines
 }
 
+// plainGC matches gc as a word of its own, wherever it stands in a command.
+var plainGC = regexp.MustCompile(`\bgc\b`)
+
 // hookCommandShapeFaults says what is wrong with the way a managed hook command
 // finds gc. The session's start puts the running gc in GC_BIN; a plain gc, or a
 // home folder ahead of $PATH, lets another gc on the machine answer instead.
 func hookCommandShapeFaults(command string) []string {
 	var faults []string
-	if !strings.HasPrefix(command, canonicalGCPathPrefixAppend) {
-		faults = append(faults, "does not begin by putting the home folders behind $PATH")
+	body, ok := strings.CutPrefix(command, canonicalGCPathPrefixAppend)
+	if !ok || strings.Contains(body, "PATH=") {
+		faults = append(faults, "does not set PATH once, at its start, with the home folders behind $PATH")
 	}
-	if !strings.Contains(command, managedGCBinInvocation) {
+	rest := strings.ReplaceAll(body, managedGCBinInvocation, "")
+	if rest == body {
 		faults = append(faults, "does not call "+managedGCBinInvocation)
 	}
-	for _, token := range shellquote.Split(command) {
-		if token == "gc" || strings.HasSuffix(token, "/gc") {
-			faults = append(faults, "calls plain "+token)
-		}
+	if plainGC.MatchString(rest) {
+		faults = append(faults, "calls plain gc")
 	}
 	return faults
 }
