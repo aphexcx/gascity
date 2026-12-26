@@ -64,14 +64,6 @@ var cityDoltConfigs sync.Map // cityPath → config.DoltConfig
 // concurrent provider operation per city (serialize lifecycle ops).
 var providerOpSemaphores sync.Map // cityPath → chan struct{}
 
-// lastBeadsProviderRecover records the timestamp of the most recent
-// recover attempt per city so healthBeadsProvider can refuse a 2nd
-// recover within providerRecoverCooldown of the prior one. Together
-// with the breaker-aware skip, this breaks the low-RSS restart-loop
-// where each patrol tick re-trips the bd circuit breaker and
-// re-desyncs the managed-dolt PID.
-var lastBeadsProviderRecover sync.Map // cityPath → time.Time
-
 // providerRecoverCooldown is the minimum interval between consecutive
 // managed-dolt recover attempts on a single city. Stubbable for tests.
 // 30s is the lower bound suggested by issue #2792 — long enough to
@@ -195,6 +187,11 @@ func isRetryableManagedDoltLifecycleError(err error) bool {
 // Called by gc start and controller config reload. Rigs must have absolute
 // paths before calling (resolve relative paths first).
 func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer) error {
+	// A config reload runs this too, and may still be at it, or retrying, when
+	// the city's stop is ordered: it must not start what the stop takes away.
+	if beadsProviderStopOrdered(cityPath) {
+		return errBeadsProviderStopping
+	}
 	// Starting the city lifts the stop latch, so its provider recovers again.
 	clearBeadsProviderStopped(cityPath)
 	if err := ensureFreshRigProviderOwnership(cityPath, cfg); err != nil {
@@ -1346,6 +1343,10 @@ func recoverUnhealthyProviderOwnedScopes(ctx context.Context, cityPath string, u
 	if len(unhealthy) == 0 {
 		return nil
 	}
+	// The city's stop may have been ordered while the probe ran.
+	if err := refuseBeadsProviderRecovery(cityPath); err != nil {
+		return err
+	}
 	if err := runProviderOwnedScopeRootsLifecycleOp(ctx, cityPath, unhealthy, "recover"); err != nil {
 		return err
 	}
@@ -1674,6 +1675,10 @@ func ensureBeadsProvider(cityPath string) error {
 			return err
 		}
 		defer release()
+		// The city's stop may have been ordered during the wait for the slot.
+		if beadsProviderStopOrdered(cityPath) {
+			return errBeadsProviderStopping
+		}
 
 		script := strings.TrimPrefix(provider, "exec:")
 		managedBDProvider := samePath(script, gcBeadsBdScriptPath(cityPath))
@@ -2165,6 +2170,13 @@ type healthyManagedRuntimePublicationDeps struct {
 }
 
 func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath string, waitForScopes bool, deps healthyManagedRuntimePublicationDeps) error {
+	// Strict, like the paths the provider's own recover is given: the caller's
+	// GC_* environment may describe another city.
+	if layout, err := resolveManagedDoltRuntimeLayoutStrict(cityPath); err != nil {
+		log.Printf("locating managed dolt busy timestamp: %v", err)
+	} else {
+		clearManagedDoltBusyIfIdle(layout)
+	}
 	if deps.currentPort(cityPath) != "" {
 		return nil
 	}
@@ -2186,6 +2198,67 @@ func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath str
 	return nil
 }
 
+func managedDoltLastRecoverPath(layout managedDoltRuntimeLayout) string {
+	return filepath.Join(layout.PackStateDir, "last-recover")
+}
+
+// releaseProviderRecover gives the reservation back after a recovery that
+// judged nothing. Otherwise one client that cannot connect would keep every
+// other client from recovering the store. The caller holds the lifecycle lock.
+func releaseProviderRecover(layout managedDoltRuntimeLayout) {
+	if err := os.Remove(managedDoltLastRecoverPath(layout)); err != nil && !os.IsNotExist(err) {
+		log.Printf("releasing managed dolt recovery reservation: %v", err)
+	}
+}
+
+// reserveProviderRecover serializes the timestamp check and replacement across
+// health processes. Release the lock before the provider takes it for recovery.
+// Its paths are the ones the provider is given, never the caller's own GC_*.
+func reserveProviderRecover(cityPath string) bool {
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(cityPath)
+	if err != nil {
+		log.Printf("managed dolt recovery proceeding without cooldown: %v", err)
+		return true
+	}
+	lock, err := openManagedDoltLifecycleLockAt(layout)
+	if err != nil {
+		log.Printf("managed dolt recovery proceeding without cooldown: %v", err)
+		return true
+	}
+	defer releaseManagedDoltLifecycleLock(lock)
+	locked, err := tryManagedDoltLifecycleLock(lock)
+	if err != nil {
+		log.Printf("managed dolt recovery proceeding without cooldown: %v", err)
+		return true
+	}
+	if !locked {
+		return false
+	}
+
+	path := managedDoltLastRecoverPath(layout)
+	now := providerRecoverNow().UTC()
+	allow := true
+	if data, err := os.ReadFile(path); err == nil {
+		last, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(data)))
+		switch {
+		case err != nil:
+			log.Printf("ignoring invalid managed dolt recovery timestamp in %s: %v", path, err)
+		case last.After(now):
+			// Persist the clamp once so a clock rollback cannot extend it forever.
+			allow = false
+		case now.Sub(last) < providerRecoverCooldown():
+			return false
+		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("reading managed dolt recovery timestamp: %v", err)
+	}
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, []byte(now.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
+		log.Printf("writing managed dolt recovery timestamp: %v", err)
+		return true
+	}
+	return allow
+}
+
 // healthBeadsProvider checks the bead store's backing service health.
 // For exec providers, fires the "health" operation. For bd (dolt), runs
 // a three-layer health check and attempts recovery on failure. For file
@@ -2205,11 +2278,11 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// A stopped city is neither probed nor recovered: every branch below
-	// answers a failed probe with recovery, and a proxied scope's probe is
-	// itself a read that restarts its server.
-	if beadsProviderStopped(cityPath) {
-		return errBeadsProviderStopped
+	// A city stopped or ordered to stop is neither probed nor recovered: every
+	// branch below answers a failed probe with recovery, and a proxied scope's
+	// probe is itself a read that restarts its server.
+	if err := refuseBeadsProviderRecovery(cityPath); err != nil {
+		return err
 	}
 	if owned, err := cityScopeProviderOwned(cityPath); err != nil {
 		return err
@@ -2266,6 +2339,10 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 			return err
 		}
 		if err := runProviderOpWithEnvContext(ctx, script, providerEnv, "health"); err != nil {
+			// The city's stop may have been ordered while the probe ran.
+			if refused := refuseBeadsProviderRecovery(cityPath); refused != nil {
+				return fmt.Errorf("unhealthy (%w) and not recovered: %w", err, refused)
+			}
 			if providerUsesBdStoreContract(provider) {
 				owned, ownershipErr := managedDoltLifecycleOwned(cityPath)
 				if ownershipErr != nil {
@@ -2281,18 +2358,9 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 				if isBreakerOpenError(err) {
 					return err
 				}
-				// Recover backoff: refuse a 2nd recover within
-				// providerRecoverCooldown of the prior one, keyed per
-				// city. This alone breaks the low-RSS restart-loop where
-				// each tick (~60-110s apart) starts a fresh recover.
-				cityKey := normalizePathForCompare(cityPath)
-				now := providerRecoverNow()
-				if v, loaded := lastBeadsProviderRecover.Load(cityKey); loaded {
-					if last, ok := v.(time.Time); ok && now.Sub(last) < providerRecoverCooldown() {
-						return err
-					}
+				if !reserveProviderRecover(cityPath) {
+					return err
 				}
-				lastBeadsProviderRecover.Store(cityKey, now)
 			}
 			if recErr := runProviderOpWithEnvContext(ctx, script, providerEnv, "recover"); recErr != nil {
 				return fmt.Errorf("unhealthy (%w) and recovery failed: %w", err, recErr)

@@ -110,6 +110,10 @@ const (
 	MailMarkedUnread         = "mail.marked_unread"
 	MailReplied              = "mail.replied"
 	MailDeleted              = "mail.deleted"
+	MailAcked                = "mail.acked"
+	MailReturned             = "mail.returned"
+	BeadCommented            = "bead.commented"
+	DispatchOverdue          = "dispatch.overdue"
 	SessionDraining          = "session.draining"
 	SessionUndrained         = "session.undrained"
 	SessionQuarantined       = "session.quarantined"
@@ -241,6 +245,13 @@ const (
 	// Emitted by the session reconciler's start-result commit path; the
 	// envelope's Subject carries the session name.
 	SessionColdStartTimeout = "session.cold_start_timeout"
+	// SessionDialogUnanswered fires when a message to a session is refused at a
+	// dialog the runtime answers by itself but could not: the dialog stayed up,
+	// or the screen did not show for certain that it was that dialog, so no key
+	// was sent. No sender can resolve it, so a subscriber tells someone to look
+	// at the session. It repeats with every refused retry; subscribers dedupe
+	// by session.
+	SessionDialogUnanswered = "session.dialog_unanswered"
 	ConvoyCreated           = "convoy.created"
 	ConvoyClosed            = "convoy.closed"
 	ControllerStarted       = "controller.started"
@@ -528,6 +539,7 @@ var KnownEventTypes = []string{
 	SessionDrainFenceUnavailable,
 	SessionDemandClaimDivergence,
 	SessionColdStartTimeout,
+	SessionDialogUnanswered,
 	BeadCreated, BeadClosed, BeadDeleted, BeadUpdated,
 	BeadWorktreeReaped, BeadWorktreeReapSkipped,
 	BeadClaimRejected, BeadClaimReleased,
@@ -538,6 +550,8 @@ var KnownEventTypes = []string{
 	ExecutionStepStalled,
 	MailSent, MailRead, MailArchived, MailMarkedRead, MailMarkedUnread,
 	MailReplied, MailDeleted,
+	MailAcked, MailReturned,
+	BeadCommented, DispatchOverdue,
 	ConvoyCreated, ConvoyClosed,
 	ControllerStarted, ControllerStopped,
 	ControlStalled,

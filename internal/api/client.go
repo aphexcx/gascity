@@ -27,6 +27,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api/genclient"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/mail"
@@ -341,6 +342,11 @@ func (c *Client) bearerToken() (string, error) {
 
 const sessionMessageTimeout = 4 * time.Minute
 
+// serviceRestartTimeout bounds a local client's service restart. The restart
+// waits for the calls running in the service, for up to the longest
+// drain_timeout, and then stops the old process and starts the new one.
+const serviceRestartTimeout = config.MaxServiceDrainTimeout + time.Minute
+
 // defaultClientTimeout is the overall HTTP timeout for control-plane client
 // calls. The read paths (ListBeads, GetBead, GetStatus, ListMailInbox,
 // ListConvoys, ...) pass context.Background() and rely solely on this ceiling,
@@ -642,15 +648,7 @@ func newClient(baseURL, cityName string) *Client {
 // newClientVia builds a client whose requests, event streams included, go
 // through transport; nil uses the default network transport.
 func newClientVia(baseURL, cityName string, transport http.RoundTripper) *Client {
-	httpClient := &http.Client{Timeout: defaultClientTimeout, Transport: transport}
-	cw, err := genclient.NewClientWithResponses(
-		baseURL,
-		genclient.WithHTTPClient(httpClient),
-		genclient.WithRequestEditorFn(func(_ context.Context, req *http.Request) error {
-			req.Header.Set("X-GC-Request", "true")
-			return nil
-		}),
-	)
+	cw, err := newLocalGenClient(baseURL, transport, defaultClientTimeout)
 	if err != nil {
 		// genclient.NewClient only returns errors for malformed URLs;
 		// the CLI hits this on misconfig — return a stub that errors on
@@ -658,6 +656,17 @@ func newClientVia(baseURL, cityName string, transport http.RoundTripper) *Client
 		return &Client{initErr: &clientInitError{err: err}}
 	}
 	return &Client{cw: cw, baseURL: baseURL, cityName: cityName, transport: transport}
+}
+
+func newLocalGenClient(baseURL string, transport http.RoundTripper, timeout time.Duration) (*genclient.ClientWithResponses, error) {
+	return genclient.NewClientWithResponses(
+		baseURL,
+		genclient.WithHTTPClient(&http.Client{Timeout: timeout, Transport: transport}),
+		genclient.WithRequestEditorFn(func(_ context.Context, req *http.Request) error {
+			req.Header.Set("X-GC-Request", "true")
+			return nil
+		}),
+	)
 }
 
 // requireCityScope reports an error if the client was constructed as a
@@ -1481,7 +1490,14 @@ func (c *Client) RestartService(name string) error {
 	if err := c.requireCityScope(); err != nil {
 		return err
 	}
-	resp, err := c.cw.PostV0CityByCityNameServiceByNameRestartWithResponse(context.Background(), c.cityName, name, nil)
+	cw := c.cw
+	if !c.isRemote {
+		var err error
+		if cw, err = newLocalGenClient(c.baseURL, c.transport, serviceRestartTimeout); err != nil {
+			return &clientInitError{err: err}
+		}
+	}
+	resp, err := cw.PostV0CityByCityNameServiceByNameRestartWithResponse(context.Background(), c.cityName, name, nil)
 	return checkMutation(resp, err)
 }
 

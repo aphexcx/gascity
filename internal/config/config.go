@@ -293,6 +293,8 @@ type City struct {
 	Maintenance MaintenanceConfig `toml:"maintenance,omitempty"`
 	// Dispatch configures dispatch confirmation checks and overdue bounds.
 	Dispatch DispatchConfig `toml:"dispatch,omitempty"`
+	// LaneGroups defines named ordered lists of lanes for group-targeted gc sling dispatch.
+	LaneGroups []LaneGroup `toml:"lane_group,omitempty"`
 	// Federation names this city in a bead store it shares with other cities
 	// (see FederationConfig). Unset on a non-federated city.
 	Federation FederationConfig `toml:"federation,omitempty"`
@@ -2734,6 +2736,8 @@ type DaemonConfig struct {
 	// single tick. Fresh generic pool session-bead creation uses the same
 	// budget so the controller does not materialize more ordinary pool sessions
 	// than it can wake. Bounded dependency-floor prerequisites are exempt.
+	// When more sessions wait than may start, configured named sessions and the
+	// agents they depend on start first, then the least recently started ones.
 	// Nil (unset) defaults to 5. Values <= 0 are treated as the default — set a
 	// positive integer to override.
 	MaxWakesPerTick *int `toml:"max_wakes_per_tick,omitempty" jsonschema:"default=5"`

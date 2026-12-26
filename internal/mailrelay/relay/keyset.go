@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 
 	"github.com/gastownhall/gascity/internal/mailrelay/envelope"
 	"github.com/gastownhall/gascity/internal/supervisor"
@@ -21,15 +22,29 @@ type keySource interface {
 	read(ctx context.Context) (cityKeys, error)
 }
 
-// keysDirectory is the pinned key source: one <city>.pub file per city. One
-// invalid file, including one whose key checkSigningKey refuses, fails the
-// whole read.
+// A pinSource reads the pinned keys as a keySource reads its keys, and returns
+// the directory it read them from with its links resolved, so that a list
+// copy read after the pin scan comes from that directory (readAfterPins). It
+// returns the directory also with an error, and "" when it could not resolve
+// it.
+type pinSource interface {
+	read(ctx context.Context) (cityKeys, string, error)
+}
+
+// keysDirectory is the pinned key source: one <city>.pub file per city. Each
+// read resolves the directory's links once and reads every pin from the
+// directory they name. One invalid file, including one whose key
+// checkSigningKey refuses, fails the whole read.
 type keysDirectory string
 
-func (dir keysDirectory) read(context.Context) (cityKeys, error) {
-	keys, refused, err := supervisor.LoadTrustedKeys(string(dir))
+func (dir keysDirectory) read(context.Context) (cityKeys, string, error) {
+	resolved, err := filepath.EvalSymlinks(string(dir))
 	if err != nil {
-		return nil, &pinReadError{reason: "keys directory could not be read", err: fmt.Errorf("read trusted keys: %w", err)}
+		return nil, "", &pinReadError{reason: "keys directory could not be read", err: fmt.Errorf("resolve keys directory: %w", err)}
+	}
+	keys, refused, err := supervisor.LoadTrustedKeys(resolved)
+	if err != nil {
+		return nil, resolved, &pinReadError{reason: "keys directory could not be read", err: fmt.Errorf("read trusted keys: %w", err)}
 	}
 	invalid := len(refused)
 	for _, key := range keys {
@@ -38,9 +53,9 @@ func (dir keysDirectory) read(context.Context) (cityKeys, error) {
 		}
 	}
 	if invalid > 0 {
-		return nil, &pinReadError{reason: fmt.Sprintf("trust directory contains %d invalid key files", invalid)}
+		return nil, resolved, &pinReadError{reason: fmt.Sprintf("trust directory contains %d invalid key files", invalid)}
 	}
-	return keys, nil
+	return keys, resolved, nil
 }
 
 // pinReadError says why a read of the pinned keys is not whole. Its reason is

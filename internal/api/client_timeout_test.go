@@ -1,8 +1,15 @@
 package api
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 // TestDefaultClientTimeoutAccommodatesFederatedReads guards the ceiling that
@@ -19,4 +26,31 @@ func TestDefaultClientTimeoutAccommodatesFederatedReads(t *testing.T) {
 		t.Fatalf("defaultClientTimeout = %v, want >= %v to cover federated multi-store control-plane reads",
 			defaultClientTimeout, minFederatedReadBudget)
 	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A restart waits for the service's running calls, for up to the longest
+// drain_timeout. The command must not report a failure in the meantime.
+func TestRestartServiceWaitsForTheLongestDrainTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := newClientVia("http://127.0.0.1:1", "demo", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-time.After(config.MaxServiceDrainTimeout):
+			case <-r.Context().Done():
+				return nil, context.Cause(r.Context())
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"status":"ok","action":"restart","service":"chat"}`)),
+				Request:    r,
+			}, nil
+		}))
+		if err := client.RestartService("chat"); err != nil {
+			t.Errorf("RestartService: %v", err)
+		}
+	})
 }

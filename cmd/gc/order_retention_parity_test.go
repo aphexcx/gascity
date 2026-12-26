@@ -15,6 +15,12 @@ import (
 
 const cmdRetentionParitySeed int64 = 20261210
 
+type nativeRetentionParityStore struct{ beads.Store }
+
+func (nativeRetentionParityStore) BoundsListPages(q beads.ListQuery) bool {
+	return (&beads.NativeDoltStore{}).BoundsListPages(q)
+}
+
 // selectClosedOrderTrackingFromRuns mirrors the selection rules of
 // closedOrderTrackingCandidates / sweepClosedOrderTrackingRetentionStoreUntil
 // without deleting anything, iterating buckets in sorted key order so old and
@@ -73,15 +79,28 @@ func TestOrderTrackingRetentionSelectionOnlyParity(t *testing.T) {
 
 	compare := func(t *testing.T, rows []beads.Bead, only map[string]struct{}) {
 		t.Helper()
-		for _, paging := range []bool{false, true} {
-			var store beads.Store = beads.NewMemStoreFrom(len(rows), rows, nil)
-			if paging {
-				store = retentionBoundedStore{store}
+		mem := beads.NewMemStoreFrom(len(rows), rows, nil)
+		// Give native rows a close time at or after creation. The orders
+		// suite covers backdated closes separately.
+		nativeRows := slices.Clone(rows)
+		for i, row := range nativeRows {
+			if row.UpdatedAt.Before(row.CreatedAt) {
+				nativeRows[i].UpdatedAt = row.CreatedAt
 			}
-			orderStore := orders.NewStore(beads.OrdersStore{Store: store})
+		}
+		native := beads.NewMemStoreFrom(len(nativeRows), nativeRows, nil)
+		for _, mode := range []struct {
+			name  string
+			store beads.Store
+		}{
+			{"nonpaging", mem},
+			{"paging_updated", retentionBoundedStore{mem}},
+			{"paging_created_fills_updated", nativeRetentionParityStore{native}},
+		} {
+			orderStore := orders.NewStore(beads.OrdersStore{Store: mode.store})
 			oldRuns, err := orderStore.ClosedRunsForRetentionContext(context.Background())
 			if err != nil {
-				t.Fatalf("paging=%t old read: %v", paging, err)
+				t.Fatalf("%s old read: %v", mode.name, err)
 			}
 			newRuns, err := orderStore.ClosedRunsForRetentionDueContext(context.Background(), orders.RetentionReadOptions{
 				Cutoff:     cutoff,
@@ -89,12 +108,12 @@ func TestOrderTrackingRetentionSelectionOnlyParity(t *testing.T) {
 				OnlyOrders: only,
 			})
 			if err != nil {
-				t.Fatalf("paging=%t new read: %v", paging, err)
+				t.Fatalf("%s new read: %v", mode.name, err)
 			}
 			want := selectClosedOrderTrackingFromRuns(oldRuns, now, policy, only)
 			got := selectClosedOrderTrackingFromRuns(newRuns, now, policy, only)
 			if !slices.Equal(got, want) {
-				t.Fatalf("paging=%t selection mismatch:\nwant (%d): %v\ngot  (%d): %v", paging, len(want), want, len(got), got)
+				t.Fatalf("%s selection mismatch:\nwant (%d): %v\ngot  (%d): %v", mode.name, len(want), want, len(got), got)
 			}
 		}
 	}
@@ -152,6 +171,18 @@ func TestOrderTrackingRetentionSelectionOnlyParity(t *testing.T) {
 		}
 		compare(t, rows, nil)
 		compare(t, rows, map[string]struct{}{"sample-a": {}, "sample-b": {}})
+	})
+
+	t.Run("created_before_cutoff_closed_recently", func(t *testing.T) {
+		var rows []beads.Bead
+		for i := range policy.retainLast + 1 {
+			rows = append(rows, beads.Bead{
+				ID: fmt.Sprintf("recent-%02d", i), Title: "order:recent", Status: "closed",
+				CreatedAt: cutoff.Add(-time.Duration(i+1) * time.Hour), UpdatedAt: now.Add(-time.Hour),
+				Labels: []string{labelOrderTracking, "order-run:recent"},
+			})
+		}
+		compare(t, rows, nil)
 	})
 
 	t.Run("randomized_fixed_seed", func(t *testing.T) {

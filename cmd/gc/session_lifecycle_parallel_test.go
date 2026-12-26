@@ -873,6 +873,65 @@ func TestPreparedTaskWorkDirPreservesNamepoolTemplateAlias(t *testing.T) {
 	}
 }
 
+func TestPrepareStartCandidateSessionKeepsOwnWorkDirOnRestart(t *testing.T) {
+	home, lane := t.TempDir(), t.TempDir()
+	store := beads.NewMemStore()
+	task, err := store.Create(beads.Bead{
+		Title: "reassigned task", Assignee: "desk",
+		Metadata: map[string]string{
+			beadmeta.LegacyWorkDirMetadataKey: lane,
+			beadmeta.WorkDirMetadataKey:       home,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := "in_progress"
+	if err := store.Update(task.ID, beads.UpdateOpts{Status: &status}); err != nil {
+		t.Fatal(err)
+	}
+	task, err = store.Get(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{Agents: []config.Agent{{Name: "desk", WorkDir: home, MaxActiveSessions: intPtr(1)}}}
+	for _, tc := range []struct {
+		name string
+		info sessionpkg.Info
+		want string
+	}{
+		{"manual alias", sessionpkg.Info{SessionOrigin: "manual"}, home},
+		{"configured name", sessionpkg.Info{ConfiguredNamedSession: true}, home},
+		{"pool owns task", sessionpkg.Info{PoolManaged: true, PoolSlot: "1"}, lane},
+	} {
+		for _, lookup := range []string{"snapshot", "live"} {
+			t.Run(tc.name+"/"+lookup, func(t *testing.T) {
+				info := tc.info
+				info.ID, info.InstanceToken = "session-id", "instance-token"
+				info.Alias, info.SessionNameMetadata, info.WorkDir = "desk", "s-session-id", home
+				candidate := startCandidate{
+					info: info,
+					tp: TemplateParams{
+						TemplateName: "desk", SessionName: info.SessionNameMetadata, WorkDir: home,
+						ManualSession: info.SessionOrigin == "manual",
+					},
+				}
+				var resolver taskWorkDirResolver
+				if lookup == "snapshot" {
+					resolver = newAssignedTaskWorkDirResolver("", []beads.Bead{task})
+				}
+				prepared, _, err := buildPreparedStartWithWorkDirResolver(candidate, "", cfg, store, resolver)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if prepared.cfg.WorkDir != tc.want || prepared.cfg.Env["GC_DIR"] != tc.want {
+					t.Fatalf("restart work_dir = %q, GC_DIR = %q, want %q", prepared.cfg.WorkDir, prepared.cfg.Env["GC_DIR"], tc.want)
+				}
+			})
+		}
+	}
+}
+
 func TestPrepareStartCandidatePoolLaneIgnoresSiblingTaskWorkDir(t *testing.T) {
 	for _, lookup := range []string{"live", "snapshot"} {
 		t.Run(lookup, func(t *testing.T) {

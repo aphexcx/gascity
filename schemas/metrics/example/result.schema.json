@@ -228,7 +228,9 @@
               "mail-notify",
               "dispatch-status",
               "dispatch-tick",
-              "session-hold"
+              "session-hold",
+              "mail-sent",
+              "mail-status"
             ]
           },
           "event_id": {

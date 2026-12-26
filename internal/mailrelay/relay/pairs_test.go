@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -967,10 +968,12 @@ func TestAllowedPairsPathResolvedByTheSystem(t *testing.T) {
 }
 
 // A pair opens only when the list read just before the pin scan and the list
-// read just after it both name it. So when the keys directory changes while
-// the relay reads the registry, no pair passes on a pin from one state of the
-// directory and a list line from another: a pair that neither state permits
-// stays refused, at Open and on a reload.
+// read just after it both name it, and the keys directory's own list is also
+// read after the pin scan from the directory the pins came from. So when the
+// keys directory changes while the relay reads the registry, or its link is
+// switched away before the pin scan and back after it, no pair passes on a
+// pin from one state of the directory and a list line from another: a pair
+// that neither state permits stays refused, at Open and on a reload.
 func TestAllowedPairsListMatchesThePinScan(t *testing.T) {
 	// release writes a keys directory with a pin for each city and the list
 	// text, or no list for "-".
@@ -1110,6 +1113,75 @@ func TestAllowedPairsListMatchesThePinScan(t *testing.T) {
 		tick(t, f.server, 1)
 		refused(f, "after a reload")
 	})
+
+	// switchedAround makes f's keys directory a link to release one, which
+	// lists alpha beta while beta has no pin, beside release two, which pins
+	// beta and lists no pair: neither lets beta reach alpha. It returns a
+	// pinned key source that, at a pin scan while *away is set, points the link
+	// at two just before the scan and back at one right after it, and clears
+	// *away.
+	switchedAround := func(f *fixture, away *bool) pinSource {
+		f.t.Helper()
+		root := f.t.TempDir()
+		one, two, link := filepath.Join(root, "one"), filepath.Join(root, "two"), filepath.Join(root, "current")
+		release(f, one, "alpha beta\n", "hub", "alpha")
+		release(f, two, "-", "hub", "alpha", "beta")
+		if err := os.Symlink(one, link); err != nil {
+			f.t.Fatal(err)
+		}
+		f.cfg.KeysDir = link
+		return seamPins{
+			pinSource: keysDirectory(link),
+			before: func() {
+				if *away {
+					relink(f.t, link, two)
+				}
+			},
+			after: func() {
+				if *away {
+					*away = false
+					relink(f.t, link, one)
+				}
+			},
+		}
+	}
+
+	// The keys directory link switched away just before the pin scan and back
+	// right after it gives the pins of release two, so beta signs in, while
+	// every list copy read by the link's name is release one's. The copy read
+	// right after the scan from the directory the pins came from is release
+	// two's, which names no pair, so the pair stays refused after that read
+	// and after each reload that follows.
+	for _, at := range []struct {
+		name string
+		open bool
+	}{{"Open's", true}, {"a reload's", false}} {
+		t.Run("keys directory link switched before "+at.name+" pin scan and back after it", func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha")
+			away := at.open
+			pins := switchedAround(f, &away)
+			s, err := openServer(f.cfg, &f.log, pins)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.server = s
+			f.call("alpha", "PUT", "key", f.statement("alpha", "alpha", 1), 204)
+			if !at.open {
+				refused(f, "before the switches")
+				away = true
+				tick(t, f.server, 1)
+			}
+			if away {
+				t.Fatal("the pin scan never switched the link")
+			}
+			refused(f, "after the switches")
+			f.call("beta", "POST", "envelopes", f.letter("beta", "hub", "pinned by release two"), 204)
+			for i := range 2 {
+				tick(t, f.server, 1)
+				refused(f, fmt.Sprintf("after reload %d that follows", i+1))
+			}
+		})
+	}
 
 	// Open reads the registry after the pins, so it reads the list once more
 	// after the registry: beta, pinned nowhere and listed by the registry
@@ -1297,14 +1369,14 @@ func unpinnedRow(t *testing.T, city string) string {
 // seamPins is a pinned key source that calls before and after around each
 // read of the source it wraps.
 type seamPins struct {
-	keySource
+	pinSource
 	before, after func()
 }
 
-func (p seamPins) read(ctx context.Context) (cityKeys, error) {
+func (p seamPins) read(ctx context.Context) (cityKeys, string, error) {
 	p.before()
 	defer p.after()
-	return p.keySource.read(ctx)
+	return p.pinSource.read(ctx)
 }
 
 // When the copies of the list that Open or a reload reads differ in kind, a
@@ -1432,7 +1504,7 @@ func TestAllowedPairsLineForEachKindOfCopy(t *testing.T) {
 			f.cfg.RegistryURL = registryAddress
 			f.cfg.RegistryTransport = reg
 			s, err := openServer(f.cfg, &f.log, seamPins{
-				keySource: keysDirectory(f.cfg.KeysDir),
+				pinSource: keysDirectory(f.cfg.KeysDir),
 				before:    func() { leave(gapBeforePins) },
 				after:     func() { leave(gapAfterPins) },
 			})
@@ -1442,6 +1514,211 @@ func TestAllowedPairsLineForEachKindOfCopy(t *testing.T) {
 			f.server = s
 			pairLinesAre(t, f.logFrom(0), tc.lines...)
 			f.call("alpha", "POST", "envelopes", f.letter("alpha", "beta", "after Open"), 403)
+		})
+	}
+}
+
+// The hub reaches every city that holds a key whatever the list says
+// (Server.pair), so a pair line counts no pair of the hub's: a listed hub
+// pair is never added, removed, held or kept, and a copy that drops only a
+// hub pair changed nothing in force, so it writes no line of its own beside a
+// copy of the other kind.
+func TestAllowedPairsLinesCountNoHubPair(t *testing.T) {
+	f := relayFixture(t, "hub", "alpha")
+	reg := newStandIn(t)
+	answer := list(unpinnedRow(t, "delta"))
+	reg.reply(200, answer)
+	f.cfg.RegistryURL = registryAddress
+	f.cfg.RegistryTransport = reg
+	path := f.writePairs("hub alpha\nhub beta\n")
+	f.open()
+	pairLinesAre(t, f.logFrom(0), "allowed pairs copy good listed=2 added=0 removed=0 held=0")
+	hubReachesAlpha := func(when string) {
+		t.Helper()
+		f.call("hub", "POST", "envelopes", f.letter("hub", "alpha", "hub "+when), 204)
+		f.call("alpha", "POST", "envelopes", f.letter("alpha", "hub", "alpha "+when), 204)
+	}
+	hubReachesAlpha("after Open")
+
+	// The list emptied before a reload and spoiled during its registry read:
+	// the empty first copy dropped only hub alpha, which still passes.
+	f.writePairs("")
+	reg.set(func(w http.ResponseWriter, _ *http.Request) {
+		if err := os.WriteFile(path, []byte("invalid\n"), 0o600); err != nil {
+			t.Error(err)
+		}
+		_, _ = io.WriteString(w, answer)
+	})
+	pairLinesAre(t, f.tickLog(), `allowed pairs copy bad kept=0 reason="line 1: want two city ids"`)
+	hubReachesAlpha("after the spoiled reload")
+
+	reg.reply(200, answer)
+	f.writePairs("hub alpha\n")
+	pairLinesAre(t, f.tickLog(), "allowed pairs copy good listed=1 added=0 removed=0 held=0")
+	f.writePairs("")
+	pairLinesAre(t, f.tickLog(), `allowed pairs copy none file="empty" removed=0`)
+	hubReachesAlpha("after the list emptied")
+}
+
+// An earlier copy's line says what that copy did. A good copy read before a
+// bad one counts as removed only the pairs it dropped itself, not a pair that
+// stopped passing on the same reload because its city lost its key, which
+// the line still counts held.
+func TestAllowedPairsEarlierLineCountsItsOwnCopy(t *testing.T) {
+	f := relayFixture(t, "hub", "alpha", "beta")
+	f.addKey("gamma")
+	f.unpin("gamma")
+	reg := newStandIn(t)
+	reg.reply(200, list(f.entry("gamma", "gamma")))
+	f.cfg.RegistryURL = registryAddress
+	f.cfg.RegistryTransport = reg
+	path := f.writePairs("alpha beta\nalpha gamma\n")
+	f.open()
+	for _, peer := range []string{"beta", "gamma"} {
+		f.call("alpha", "POST", "envelopes", f.letter("alpha", peer, "before-"+peer), 204)
+	}
+
+	// The first copy drops alpha beta, the registry drops gamma, and the list
+	// is spoiled while the registry is asked.
+	f.writePairs("alpha gamma\n")
+	without := list(unpinnedRow(t, "omega"))
+	reg.set(func(w http.ResponseWriter, _ *http.Request) {
+		if err := os.WriteFile(path, []byte("invalid\n"), 0o600); err != nil {
+			t.Error(err)
+		}
+		_, _ = io.WriteString(w, without)
+	})
+	pairLinesAre(t, f.tickLog(), "allowed pairs copy good listed=1 added=0 removed=1 held=1",
+		`allowed pairs copy bad kept=0 reason="line 1: want two city ids"`)
+	for _, peer := range []string{"beta", "gamma"} {
+		f.call("alpha", "POST", "envelopes", f.letter("alpha", peer, "after-"+peer), 403)
+	}
+}
+
+// The line of an earlier copy of the list, beside a copy of the other kind,
+// is written once the set the reload publishes is in force, as the last
+// copy's line is: a log write that stalls never shows a pair closed while it
+// still passes, or a key gone while it still signs in. In both orders the
+// reload closes alpha gamma at its publish, and the registry drops gamma's
+// key there.
+func TestReloadLogsEachCopyAfterPublishing(t *testing.T) {
+	const bad = `allowed pairs copy bad kept=0 reason="line 1: want two city ids"`
+	const good = "allowed pairs copy good listed=1 added=0 removed=1 held=1"
+	for _, tc := range []struct {
+		name, atOpen, first, during string
+		lines                       []string // the reload's pair lines
+	}{
+		{"a good copy, then a bad one", "alpha beta\nalpha gamma\n", "alpha gamma\n", "invalid\n", []string{good, bad}},
+		{"a bad copy, then a good one", "alpha gamma\n", "invalid\n", "alpha beta\n", []string{bad, good}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha", "beta")
+			f.addKey("gamma")
+			f.unpin("gamma")
+			reg := newStandIn(t)
+			reg.reply(200, list(f.entry("gamma", "gamma")))
+			f.cfg.RegistryURL = registryAddress
+			f.cfg.RegistryTransport = reg
+			path := f.writePairs(tc.atOpen)
+			// reloading is written by the test goroutine only between reloads;
+			// lines and inForce are written by the reload's goroutine and read
+			// once it has ended.
+			reloading := false
+			var lines []string
+			var inForce []*trust
+			s, err := Open(f.cfg, logCheck(func(line string) {
+				if !reloading || !strings.Contains(line, "allowed pairs") {
+					return
+				}
+				lines = append(lines, line)
+				inForce = append(inForce, f.server.trusted.Load())
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.server = s
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "gamma", "before"), 204)
+
+			f.writePairs(tc.first)
+			without := list(unpinnedRow(t, "omega"))
+			reg.set(func(w http.ResponseWriter, _ *http.Request) {
+				if err := os.WriteFile(path, []byte(tc.during), 0o600); err != nil {
+					t.Error(err)
+				}
+				_, _ = io.WriteString(w, without)
+			})
+			reloading = true
+			tick(t, f.server, 1)
+			reloading = false
+			pairLinesAre(t, strings.Join(lines, ""), tc.lines...)
+			published := f.server.trusted.Load()
+			sameKey := func(a, b ed25519.PublicKey) bool { return bytes.Equal(a, b) }
+			for i, set := range inForce {
+				if !maps.Equal(set.pairs, published.pairs) || !maps.EqualFunc(set.keys, published.keys, sameKey) {
+					t.Errorf("logged before the set the reload publishes was in force: %q", lines[i])
+				}
+			}
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "gamma", "after"), 403)
+		})
+	}
+}
+
+// A bad copy read before a good last copy writes its own line only when it
+// kept from opening a pair that could have opened: one every good copy
+// lists, whose two cities hold a key, on a reload whose reads of the keys
+// were whole. When those reads were not whole, or the pair's city holds no
+// key, the pair is held whichever copy was read first, so the reload writes
+// only the last copy's line. Here the list is spoiled before the reload and
+// repaired while the registry is asked, with alpha gamma added.
+func TestAllowedPairsEarlierBadCopyLogsOnlyAPairThatCouldOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// gammaKeyless leaves gamma with no pin and no registry row.
+		gammaKeyless bool
+		// unpinDelta removes delta's pin before the reload, so its pin scan
+		// is not whole; status is the reload's registry answer.
+		unpinDelta bool
+		status     int
+		holds      string // the reload's line that says its reads were not whole
+	}{
+		{name: "the registry answers 503", status: http.StatusServiceUnavailable, holds: `registry copy bad entries=0 kept=0 reason="status 503"`},
+		{name: "the pin scan is not whole", unpinDelta: true, status: http.StatusOK, holds: notWhole("1 pinned key files missing since the last good read")},
+		{name: "gamma holds no key", gammaKeyless: true, status: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := relayFixture(t, "hub", "alpha", "beta")
+			f.addKey("gamma")
+			if tc.gammaKeyless {
+				f.unpin("gamma")
+			}
+			f.addKey("delta")
+			reg := newStandIn(t)
+			answer := list(f.entry("beta", "beta"))
+			reg.reply(200, answer)
+			f.cfg.RegistryURL = registryAddress
+			f.cfg.RegistryTransport = reg
+			path := f.writePairs("alpha beta\n")
+			f.open()
+			if tc.unpinDelta {
+				f.unpin("delta")
+			}
+			f.writePairs("invalid\n")
+			reg.set(func(w http.ResponseWriter, _ *http.Request) {
+				if err := os.WriteFile(path, []byte("alpha beta\nalpha gamma\n"), 0o600); err != nil {
+					t.Error(err)
+				}
+				w.WriteHeader(tc.status)
+				if tc.status == http.StatusOK {
+					_, _ = io.WriteString(w, answer)
+				}
+			})
+			logged := f.tickLog()
+			pairLinesAre(t, logged, "allowed pairs copy good listed=2 added=0 removed=0 held=1")
+			if !strings.Contains(logged, tc.holds) {
+				t.Fatalf("want a line holding %q, got %q", tc.holds, logged)
+			}
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "beta", "after"), 204)
+			f.call("alpha", "POST", "envelopes", f.letter("alpha", "gamma", "after"), 403)
 		})
 	}
 }
@@ -1550,7 +1827,7 @@ func newInputs(t *testing.T, own bool, start world) *inputs {
 func (in *inputs) open() {
 	in.f.t.Helper()
 	s, err := openServer(in.f.cfg, &in.f.log, seamPins{
-		keySource: keysDirectory(in.f.cfg.KeysDir),
+		pinSource: keysDirectory(in.f.cfg.KeysDir),
 		before:    func() { in.fire(gapBeforePins) },
 		after:     func() { in.fire(gapAfterPins) },
 	})
@@ -1665,6 +1942,34 @@ type inputStep struct {
 	gap    readGap
 }
 
+// reachesAlpha makes beta's post to alpha and beta's read of alpha's key, and
+// reports whether either passed. A request that is refused answers 401 or
+// 403; any other answer fails the test.
+func (in *inputs) reachesAlpha(t *testing.T, when string) bool {
+	t.Helper()
+	f := in.f
+	post, key := "/v1/city/beta/envelopes", "/v1/city/beta/keys/alpha"
+	wire := f.letter("beta", "alpha", when)
+	reached := false
+	for _, r := range []struct {
+		name, method, path string
+		body               []byte
+		passes             int
+	}{
+		{"post", "POST", post, wire, http.StatusNoContent},
+		{"key read", "GET", key, nil, http.StatusOK},
+	} {
+		switch code := f.request(r.method, r.path, r.body, f.token("beta", r.method, r.path, r.body)).Code; code {
+		case r.passes:
+			reached = true
+		case http.StatusUnauthorized, http.StatusForbidden:
+		default:
+			t.Fatalf("%s: beta's %s for alpha got %d, want %d, 401 or 403", when, r.name, code, r.passes)
+		}
+	}
+	return reached
+}
+
 // TestAllowedPairsChangesDuringTheReads makes each change of the relay's
 // inputs, and each ordered pair of changes, at each gap between the reads of
 // Open and of a reload: the list, beta's pin, beta's registry row and, when
@@ -1672,11 +1977,13 @@ type inputStep struct {
 // release with the list and beta's pin both the other way. Afterwards beta
 // may reach alpha only if one state the inputs were in during the reads
 // permits it: the list names the pair, and beta holds a pin or a registry row.
+// Both of beta's requests are made, its post to alpha and its read of alpha's
+// key, right after the reads and again after the next reload, which reads the
+// inputs as the changes left them.
 //
-// One pair of changes falls outside that (nextPairs): the keys directory
-// switched before the pin scan and back after it, which gives the pins of one
-// release and both copies of the list of another. For it the pair must close
-// by the reload that confirms beta's pin is gone, two reloads later.
+// That holds also for the keys directory switched before the pin scan and back
+// after it, since one list copy read after the pin scan comes from the
+// directory the pin scan read (readAfterPins).
 func TestAllowedPairsChangesDuringTheReads(t *testing.T) {
 	var starts []world
 	for _, listed := range []bool{false, true} {
@@ -1725,8 +2032,6 @@ func TestAllowedPairsChangesDuringTheReads(t *testing.T) {
 					for i, step := range steps {
 						words[i] = string(step.change) + " " + string(step.gap)
 					}
-					switchedAround := len(steps) == 2 && steps[0].change == changeSwitch && steps[1].change == changeSwitch &&
-						slices.Index(mode.gaps, steps[0].gap) < slices.Index(mode.gaps, gapAfterPins) && steps[1].gap == gapAfterPins
 					t.Run(mode.name+"/"+form.name+"/from "+start.String()+"/"+strings.Join(words, ", then "), func(t *testing.T) {
 						t.Parallel()
 						in := newInputs(t, form.own, start)
@@ -1746,20 +2051,24 @@ func TestAllowedPairsChangesDuringTheReads(t *testing.T) {
 						if len(in.at) != 0 {
 							t.Fatalf("changes never made: %v", in.at)
 						}
-						reaches := func() bool { return in.f.server.pair(in.f.server.trusted.Load(), "beta", "alpha") }
-						if !reaches() || slices.ContainsFunc(in.seen, world.permits) {
+						if slices.ContainsFunc(in.seen, world.permits) {
 							return
 						}
 						seen := make([]string, len(in.seen))
 						for i, w := range in.seen {
 							seen[i] = w.String()
 						}
-						if !switchedAround {
-							t.Fatalf("beta reaches alpha after %s, though no state of its inputs during the reads permits it: %s", mode.name, strings.Join(seen, ", then "))
-						}
-						tick(t, in.f.server, 2)
-						if reaches() {
-							t.Fatalf("beta still reaches alpha two reloads after %s whose inputs went %s", mode.name, strings.Join(seen, ", then "))
+						went := strings.Join(seen, ", then ")
+						// Alpha's key statement is on file, so a key read that
+						// passes answers 200.
+						in.f.call("alpha", "PUT", "key", in.f.statement("alpha", "alpha", 1), 204)
+						for i, when := range []string{"right after " + mode.name, "one reload after " + mode.name} {
+							if i > 0 {
+								tick(t, in.f.server, 1)
+							}
+							if in.reachesAlpha(t, when) {
+								t.Fatalf("beta reaches alpha %s, though no state of its inputs during the reads permits it: %s", when, went)
+							}
 						}
 					})
 				}

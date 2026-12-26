@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -44,6 +45,8 @@ type sessionBeadSnapshot struct {
 	sessionNameByAgentName    map[string]string
 	sessionNameByTemplateHint map[string]string
 	loadErr                   error
+	// readAt is a time just before the store was read, when it was.
+	readAt time.Time
 	// fingerprint is the config-change cache key (sessionBeadSnapshotFingerprint):
 	// a hash of every open bead's ID + Status + Assignee + ALL metadata keys. It is
 	// computed at the store edge from the raw beads — session.Info deliberately drops
@@ -99,13 +102,24 @@ func loadSessionBeadSnapshot(store beads.Store) (*sessionBeadSnapshot, error) {
 	// Closed history is intentionally not loaded here — the reconciler calls this
 	// several times per tick and closed history grows without bound. Callers that need
 	// a closed record must fetch that one ID explicitly.
+	readAt := time.Now()
 	rows, fingerprint, err := sessionFrontDoor(store).ListAllForReconcileWithFingerprint(sessionpkg.ListAllOptions{})
 	if err != nil {
 		return nil, err
 	}
 	snap := newSessionBeadSnapshotFromReconcileRows(rows)
 	snap.fingerprint = fingerprint
+	snap.readAt = readAt
 	return snap, nil
+}
+
+// ReadAt is a time just before the rows were read from the store, or zero for a
+// snapshot that was not.
+func (s *sessionBeadSnapshot) ReadAt() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	return s.readAt
 }
 
 // newSessionBeadSnapshotFromInfos builds a snapshot from a typed session.Info feed.
