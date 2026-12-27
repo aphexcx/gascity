@@ -696,7 +696,7 @@ func writePrimePromptWithFormat(stdout io.Writer, cityName, agentName, prompt st
 		// The step reminder is hook-only context, not the startup prompt, so it
 		// survives suppression — managed SessionStart hooks still carry it. Folded
 		// into the single write below to keep exactly one provider hook context.
-		prompt += injection.behind(len(prompt))
+		prompt += injection.behind(prompt)
 		noteHookOutput(prompt)
 	}
 	if hookMode && hookFormat != "" {

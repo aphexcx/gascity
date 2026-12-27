@@ -21,11 +21,11 @@ type primeHookContextInjection struct {
 	short string
 }
 
-// behind returns the context as it goes out behind before bytes of other output:
-// short when the model is shown all of that, but not all of text.
-func (i primeHookContextInjection) behind(before int) string {
+// behind returns the context as it goes out behind the output before: short when
+// the model is shown all of that, but not all of text.
+func (i primeHookContextInjection) behind(before string) string {
 	whole := func(text string) bool {
-		total := before + len(text)
+		total := hookTextLen(before) + hookTextLen(text)
 		return hookTextShown(total, total)
 	}
 	if i.short != "" && !whole(i.text) && whole(i.short) {
@@ -59,10 +59,14 @@ func primeHookContextSuffix(cityPath string, hookMode bool, hookContext primeHoo
 				// mail hook to show or count. The hook context ends the output,
 				// and what follows the handoff is the same in text and in short,
 				// so its end places the handoff in either.
+				measure := hookTextLen
+				if injectShownEnabled(cityPath) {
+					measure = func(text string) int { return len(text) }
+				}
 				end := len(injection.text)
 				archive = func() {
-					total := hookOutputBytes(len(injection.text))
-					if hookTextShown(total-len(injection.text)+end, total) {
+					total := measure(hookOutput(injection.text))
+					if hookTextShown(total-measure(injection.text[end:]), total) {
 						autoHandoff.afterDelivery()
 					}
 				}

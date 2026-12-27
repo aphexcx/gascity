@@ -1675,28 +1675,33 @@ func (s wispRefusingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 // Ordinary mail is never closed.
 func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 	longTask := strings.Repeat("One line of a long plain ticket.\n", 500)[:14_000]
+	longPrompt := strings.Repeat("One line of the startup prompt.\n", 500)
+	// 6,000 characters, 11,000 bytes: the provider counts characters.
+	twoByteText := strings.Repeat("Строка\n", 6_000/7)
 	for _, tc := range []struct {
 		name      string
 		provider  string
 		task      string
-		prompt    int  // bytes of startup prompt in the hook's own output; 0 when delivered before
-		unlimited bool // gc knows no display limit for the provider
+		prompt    string // startup prompt in the hook's own output; empty when delivered before
+		unlimited bool   // gc knows no display limit for the provider
 		wantShown bool
 		wantWhole bool // the ticket's text is in the output, not only its pointer
 	}{
 		{name: "behind_a_long_task", provider: "claude", task: longTask, wantShown: true},
 		{name: "behind_a_short_task", provider: "claude", task: "Short body.", wantShown: true, wantWhole: true},
-		{name: "behind_a_prompt_and_a_long_task", provider: "claude", task: longTask, prompt: 5_000, wantShown: true},
-		{name: "behind_a_long_prompt", provider: "claude", task: longTask, prompt: 12_000, wantWhole: true},
+		{name: "behind_a_prompt_and_a_long_task", provider: "claude", task: longTask, prompt: longPrompt[:5_000], wantShown: true},
+		{name: "behind_a_long_prompt", provider: "claude", task: longTask, prompt: longPrompt[:12_000], wantWhole: true},
+		{name: "behind_a_task_of_two_byte_letters", provider: "claude", task: twoByteText, wantShown: true, wantWhole: true},
+		{name: "behind_a_prompt_of_two_byte_letters", provider: "claude", task: "Short body.", prompt: twoByteText, wantShown: true, wantWhole: true},
 		{name: "behind_a_long_task_of_another_provider", provider: "codex", task: longTask, unlimited: true, wantShown: true, wantWhole: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := seedInjectShownCity(t, "", tc.provider)
 			t.Setenv(managedSessionHookEnv, "1")
-			if tc.prompt == 0 {
+			if tc.prompt == "" {
 				t.Setenv(startupPromptDeliveredEnv, "1")
 			} else {
-				writeCatalogFile(t, f.city, "agents/worker/prompt.md", strings.Repeat("One line of the startup prompt.\n", 500)[:tc.prompt])
+				writeCatalogFile(t, f.city, "agents/worker/prompt.md", tc.prompt)
 			}
 			refuseWispTypeForTest(t)
 
@@ -1740,7 +1745,7 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			}
 			visible := out
 			if !tc.unlimited {
-				visible = shownHookTextForTest(out)
+				visible = shownHookCharactersForTest(out)
 			}
 			if tc.wantShown && !strings.Contains(visible, task.ID) {
 				t.Errorf("the model is not told which ticket it holds:\n%.600s", visible)
@@ -1770,6 +1775,32 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 	}
 }
 
+// TestSessionStartWithAnUnreadableConfig: the provider's name alone then says
+// that the display limit holds.
+func TestSessionStartWithAnUnreadableConfig(t *testing.T) {
+	f := seedInjectShownCity(t, "", "claude")
+	t.Setenv(managedSessionHookEnv, "1")
+	t.Setenv(startupPromptDeliveredEnv, "1")
+	mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: strings.Repeat("One line.\n", 1_500), Type: "task", Assignee: "worker"})
+	handoff, err := f.store.Create(beads.Bead{
+		Title:    "HANDOFF: context cycle",
+		Type:     "message",
+		Assignee: "worker",
+		From:     "worker",
+		Labels:   []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+	})
+	if err != nil {
+		t.Fatalf("create auto handoff: %v", err)
+	}
+	writeCatalogFile(t, f.city, "city.toml", "[workspace\n")
+	if out := sessionStartContextForTest(t, "conv-start"); !strings.Contains(shownHookCharactersForTest(out), "- "+handoff.ID+" ") {
+		t.Errorf("the handoff is not in view (output %d bytes):\n%.600s", len(out), out)
+	}
+	if b, err := f.store.Get(handoff.ID); err != nil || b.Status != "closed" {
+		t.Errorf("the shown handoff is %q (%v), want it closed", b.Status, err)
+	}
+}
+
 // TestSessionStartCutsALongTaskOnlyForMail: with hook_text absent a long ticket
 // gives up its text for ordinary mail too, and keeps it when there is no mail.
 func TestSessionStartCutsALongTaskOnlyForMail(t *testing.T) {
@@ -1792,6 +1823,22 @@ func TestSessionStartCutsALongTaskOnlyForMail(t *testing.T) {
 			}
 		})
 	}
+}
+
+// shownHookCharactersForTest is shownHookTextForTest counted in characters, as
+// Claude Code counts.
+func shownHookCharactersForTest(out string) string {
+	characters := []rune(out)
+	if len(characters) <= 10_000 {
+		return out
+	}
+	cut := characters[:2_000]
+	for i := len(cut) - 1; i > 1_000; i-- {
+		if cut[i] == '\n' {
+			return string(cut[:i])
+		}
+	}
+	return string(cut)
 }
 
 // refuseWispTypeForTest gives gc stores that refuse to list the type wisp.
