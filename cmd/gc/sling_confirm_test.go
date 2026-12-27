@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -838,7 +839,11 @@ func (s *gatedStorage) row(id string) *beadslib.Issue {
 	return nil
 }
 
+// keepsBack is bd's is_blocked, which bd sets on no pinned row.
 func (s *gatedStorage) keepsBack(id string) bool {
+	if s.row(id).Status == beadslib.Status("pinned") {
+		return false
+	}
 	done := func(issue *beadslib.Issue) bool {
 		return issue.Status == beadslib.StatusClosed || issue.Status == beadslib.Status("pinned")
 	}
@@ -868,7 +873,7 @@ func (s *gatedStorage) GetReadyWork(context.Context, beadslib.WorkFilter) ([]*be
 	return ready, nil
 }
 
-func (s *gatedStorage) IsBlocked(_ context.Context, id string) (bool, []string, error) {
+func (s *gatedStorage) IsBlocked(_ context.Context, id string) (bool, []string, error) { //nolint:unparam // beads.BlockedQuerier sets the signature
 	return s.keepsBack(id), nil, s.blockedErr
 }
 
@@ -949,6 +954,7 @@ func TestSlingConfirmLetsAGateThroughThatTheStoreHasOpened(t *testing.T) {
 		name    string
 		meta    string
 		until   *time.Time
+		status  beadslib.Status // of the ticket, open where it says none
 		blocker beadslib.Status // of t-2
 		child   beadslib.Status // of the one ticket below t-2
 		edges   edges
@@ -959,6 +965,12 @@ func TestSlingConfirmLetsAGateThroughThatTheStoreHasOpened(t *testing.T) {
 		{name: "shipped, the gate is shut", meta: shipped, blocker: open, child: open, edges: gate, want: refusal},
 		{name: "no mark, the gate is open", blocker: open, child: closed, edges: gate},
 		{name: "no mark, the gate is shut", blocker: open, child: open, edges: gate, want: refusal},
+		{name: "marked blocked by hand, the gate is open", status: "blocked", blocker: open, child: closed, edges: gate},
+		{name: "marked blocked by hand, the gate is shut", status: "blocked", blocker: open, child: open, edges: gate, want: refusal},
+		{name: "marked blocked by hand, the blocker is pinned", status: "blocked", blocker: pinned, child: closed, edges: plain},
+		{name: "marked blocked by hand, the blocker is open", status: "blocked", blocker: open, child: closed, edges: plain, want: refusal},
+		{name: "pinned itself, the blocker is open", status: pinned, blocker: open, child: closed, edges: plain, want: refusal},
+		{name: "pinned itself and shipped, the blocker is open", meta: shipped, status: pinned, blocker: open, child: closed, edges: plain, want: refusal},
 		{name: "deferred, the gate is open", until: &later, blocker: open, child: closed, edges: gate, want: deferral},
 		{name: "shipped, the blocker is pinned", meta: shipped, blocker: pinned, child: closed, edges: plain},
 		{name: "deferred, the blocker is pinned", until: &later, blocker: pinned, child: closed, edges: plain, want: deferral},
@@ -981,7 +993,7 @@ func TestSlingConfirmLetsAGateThroughThatTheStoreHasOpened(t *testing.T) {
 				}
 				return row
 			}
-			ticket := issue("t-1", open, tc.edges)
+			ticket := issue("t-1", cmp.Or(tc.status, open), tc.edges)
 			ticket.Metadata, ticket.DeferUntil = json.RawMessage(tc.meta), tc.until
 			storage := &gatedStorage{blockedErr: tc.err, wispStepNativeStorage: &wispStepNativeStorage{issues: []*beadslib.Issue{
 				ticket, issue("t-2", tc.blocker, nil), issue("t-3", tc.child, edges{"t-2": beadslib.DepParentChild}), issue("t-4", open, nil),

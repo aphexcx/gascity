@@ -270,6 +270,39 @@ func TestDispatchStatusDoesNotLetATriggerSpeakForAnotherStoresTicket(t *testing.
 	})
 }
 
+// Several rigs can be served from the city's own file. A ticket and its session are
+// then one row each, whichever rig the session's record names.
+func TestDispatchStatusFindsAHolderThroughASecondHandleOnTheCitysStore(t *testing.T) {
+	cfg := truthConfig(truthLane("worker-a"))
+	cfg.Rigs = []config.Rig{{Name: "beta", Path: "/tmp/beta"}}
+	file := filepath.Join(t.TempDir(), "beads.json")
+	city := truthFileStore(t, file)
+	truthCreate(t, city, makeDispatchSessionBead("", "rig/worker-a", "active", map[string]string{
+		beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2", beadmeta.TriggerBeadIDMetadataKey: "gc-2", beadmeta.TriggerBeadStoreRefMetadataKey: "rig:beta",
+	}))
+	truthCreate(t, city, truthClaimed("", "rig/worker-a", "gc-1"))
+	for _, cfg.Dispatch.Confirm = range []string{"", config.DispatchConfirmOn} {
+		opts := truthOptions(t, cfg, city)
+		opts.RigStores = map[string]beads.Store{"beta": truthFileStore(t, file)}
+		requireStatusLines(t, truthStatus(t, opts))
+	}
+}
+
+// Where each store has a prefix of its own, an id says whose ticket it is: a rig's
+// session that was started for a ticket of the city is its holder.
+func TestDispatchStatusFindsTheRigSessionStartedForACityTicket(t *testing.T) {
+	cfg := truthConfig(truthLane("worker-a"))
+	cfg.Workspace.Prefix = "ct"
+	cfg.Rigs = []config.Rig{{Name: "beta", Path: "/tmp/beta", Prefix: "bt"}}
+	for _, cfg.Dispatch.Confirm = range []string{"", config.DispatchConfirmOn} {
+		opts := truthOptions(t, cfg, truthStore(truthClaimed("ct-2", "rig/worker-a", "bt-1")))
+		opts.RigStores = map[string]beads.Store{"beta": truthStore(
+			makeDispatchSessionBead("bt-1", "rig/worker-a", "active", map[string]string{beadmeta.TriggerBeadIDMetadataKey: "ct-2"}),
+		)}
+		requireStatusLines(t, truthStatus(t, opts))
+	}
+}
+
 // A session of a rig can hold a ticket of the city. The rig's own ticket of that id
 // says nothing against the one that names the session.
 func TestDispatchStatusFindsTheRigSessionACityTicketNames(t *testing.T) {
@@ -324,7 +357,8 @@ func TestDispatchStatusTakesNoTicketForTheOrderOfTheStores(t *testing.T) {
 	}{
 		{"a rig's session and two others' tickets", "", []beads.Bead{mine}, []beads.Bead{noted}, []beads.Bead{mine}, []string{gone + " [city]", gone + " [rig delta]"}},
 		{"the city's session and two rigs' tickets", config.DispatchConfirmOn, []beads.Bead{noted}, []beads.Bead{mine}, []beads.Bead{mine}, []string{other + " [rig beta]", other + " [rig delta]"}},
-		{"a lane behind them", "", []beads.Bead{noted, waiting}, []beads.Bead{mine}, []beads.Bead{mine}, []string{"queued: gc-9 behind gc-2 (in more than one store) on gc-1"}},
+		{"the city's session and two rigs' tickets, without the switch", "", []beads.Bead{noted}, []beads.Bead{mine}, []beads.Bead{mine}, []string{other + " [rig beta]", other + " [rig delta]"}},
+		{"a lane behind them", "", []beads.Bead{noted, waiting}, []beads.Bead{mine}, []beads.Bead{mine}, []string{other + " [rig beta]", other + " [rig delta]", "queued: gc-9 behind gc-2 (in more than one store) on gc-1"}},
 		{"two rigs' tickets that do not name it", "", []beads.Bead{noted, waiting}, []beads.Bead{somebodys}, []beads.Bead{released}, []string{idle}},
 		{"one of them names it", "", []beads.Bead{noted, waiting}, []beads.Bead{somebodys}, []beads.Bead{mine}, []string{"queued: gc-9 behind gc-2 (in progress) on gc-1"}},
 		{"a drained session of one that is done or released", "", []beads.Bead{drained, waiting}, []beads.Bead{done}, []beads.Bead{released}, []string{"not claimed after 600 s: gc-9 (gc-1 is asleep; no wake requested)"}},

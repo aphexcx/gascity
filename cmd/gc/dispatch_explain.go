@@ -252,7 +252,7 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	}
 	liveness := in.sessionLiveness(holder.Info)
 	if found && liveness.live() && claimedWorkStillHeldBy(b, holder.ID) {
-		if claim.holds(in) || !confirmEnabled && claim.state != dispatchClaimHeld {
+		if claim.holds(in) || !confirmEnabled && claim.state != dispatchClaimHeld && claim.state != dispatchClaimUnsettled {
 			if liveness == dispatchSessionStarting && in.Running != nil {
 				base.Reason = dispatchReasonHolderStarting
 				base.SessionID = holder.ID
@@ -847,9 +847,9 @@ func detectWorkspaceBoundSession(in dispatchExplainInput, s dispatchSession, cur
 		return dispatchBoundSession{}, false
 	}
 	trigger := strings.TrimSpace(s.TriggerBeadID)
-	oldID, claimOf := in.stampedClaim(s), in.notedClaim
+	oldID, judge := in.stampedClaim(s), in.notedClaim
 	if oldID == "" {
-		oldID, claimOf = trigger, in.startedClaim
+		oldID, judge = trigger, in.startedClaim
 	}
 	var home string
 	if oldID == trigger {
@@ -858,7 +858,7 @@ func detectWorkspaceBoundSession(in dispatchExplainInput, s dispatchSession, cur
 	if oldID == "" || oldID == currentBeadID && (home == "" || home == in.home()) {
 		return dispatchBoundSession{}, false
 	}
-	old := claimOf(s, oldID, home)
+	old := judge(s, oldID, home)
 	if old.state == dispatchClaimUnsettled || old.lookup.found && old.lookup.work.Status != "closed" {
 		return dispatchBoundSession{}, false
 	}
@@ -872,7 +872,7 @@ func dispatchNotReadyCause(in dispatchExplainInput, b beads.Bead, now time.Time)
 	reader := in.readyReader()
 	blocker, err := dispatchBlockedBy(in, reader, b, now)
 	if blocker == "" && in.BeforeRoute {
-		blocker, err = slingRefusedByEdge(in, reader, b, now), nil
+		blocker, err = slingRefusedByEdge(in, reader, b), nil
 	}
 	if err != nil {
 		return "", err

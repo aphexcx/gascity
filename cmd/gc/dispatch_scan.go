@@ -423,10 +423,12 @@ func (c dispatchClaim) doubt() string {
 	}
 }
 
-// holds reports whether the claim is the very ticket being explained, and not
-// one of the same id in another store.
+// holds reports whether the claim is the very ticket being explained, also where it
+// was read through a second handle on its store, and not one of the same id in
+// another store.
 func (c dispatchClaim) holds(in dispatchExplainInput) bool {
-	return c.state == dispatchClaimHeld && c.id == in.Bead.ID && c.lookup.home == in.home()
+	return c.state == dispatchClaimHeld && c.id == in.Bead.ID &&
+		(c.lookup.home == in.home() || dispatchIsCopy(c.lookup.home, c.lookup.work.CreatedAt, in.home(), in.Bead.CreatedAt))
 }
 
 // keepsBusy reports whether a session's claim keeps it from another ticket: it
@@ -494,11 +496,12 @@ func (in dispatchExplainInput) notedClaim(s dispatchSession, id, home string) di
 }
 
 // startedClaim judges the ticket a session was started for. When its record names no
-// store, only a session of the city can mean the ticket of another store: gc keeps
-// the sessions it starts for a rig there.
+// store, a session of the city can mean the ticket of another store, for gc keeps the
+// sessions it starts for a rig there, and one of a rig only an id that by its prefix
+// is not the rig's own.
 func (in dispatchExplainInput) startedClaim(s dispatchSession, id, home string) dispatchClaim {
-	if home == "" && dispatchHome(s.scope) != dispatchCityScope {
-		home = dispatchHome(s.scope)
+	if own := dispatchHome(s.scope); home == "" && own != dispatchCityScope && dispatchScopeMayHold(in.Cfg, own, id) {
+		home = own
 	}
 	if home != "" {
 		return claimOf(s, id, lookupDispatchWork(in, id, home))

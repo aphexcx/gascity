@@ -106,12 +106,22 @@ func dispatchBlockedBy(in dispatchExplainInput, reader *dispatchReadyReader, b b
 	if offered, err := reader.offers(b.ID); err != nil || offered {
 		return "", err
 	}
-	var deps []beads.Dep
-	var unread error
 	marked := !beads.IsReadyCandidateForTier(b, now, beads.TierBoth)
-	if marked {
-		deps = slices.DeleteFunc(dispatchBlockingEdges(reader, b), dispatchEdgeIsGate)
-		if dispatchUnmetEdge(in, deps, false) != "" {
+	unmetEdge := func(met bool) string {
+		deps := dispatchBlockingEdges(reader, b)
+		if marked {
+			deps = slices.DeleteFunc(deps, dispatchEdgeIsGate)
+		}
+		return dispatchUnmetEdge(in, deps, met)
+	}
+	// The status asks for no verdict on a ticket without such a mark: that the store
+	// does not offer it is the verdict. A sling asks, because bd has marks of its own
+	// (blocked, hooked) that a row shows as open.
+	ask := marked || in.BeforeRoute
+	var unmet string
+	var unread error
+	if ask {
+		if unmet = unmetEdge(false); unmet != "" {
 			b, unread = reader.judged(b)
 		}
 	}
@@ -131,13 +141,13 @@ func dispatchBlockedBy(in dispatchExplainInput, reader *dispatchReadyReader, b b
 		}
 		return desc + dispatchVerdictUnread(unread), nil
 	}
-	if !marked {
-		deps = dispatchBlockingEdges(reader, b)
+	if !ask || unmet != "" && storeCountsEdgesMet(b) {
+		unmet = unmetEdge(ask)
 	}
-	if unmet := dispatchUnmetEdge(in, deps, marked && storeCountsEdgesMet(b)); unmet != "" {
-		return unmet + dispatchVerdictUnread(unread), nil
+	if unmet == "" {
+		return "", nil
 	}
-	return "", nil
+	return unmet + dispatchVerdictUnread(unread), nil
 }
 
 // dispatchVerdictUnread says that an edge is called unmet by the state of its target
@@ -226,7 +236,7 @@ func describeDispatchBlocker(b beads.Bead) string {
 // the ticket from a worker: a blocker that closed as failed refuses the sling when
 // the ticket's row names it, and so does an unmet one, unless the store counts it as
 // met (a gate it has opened, a pinned blocker).
-func slingRefusedByEdge(in dispatchExplainInput, reader *dispatchReadyReader, b beads.Bead, now time.Time) string {
+func slingRefusedByEdge(in dispatchExplainInput, reader *dispatchReadyReader, b beads.Bead) string {
 	for _, dep := range dispatchBlockingEdgesOf(b, b.Dependencies) {
 		blocker := lookupDispatchWork(in, dep.DependsOnID, "")
 		if blocker.found && blocker.work.Status == "closed" && strings.TrimSpace(blocker.work.Metadata[beadmeta.OutcomeMetadataKey]) == "fail" {
@@ -238,14 +248,10 @@ func slingRefusedByEdge(in dispatchExplainInput, reader *dispatchReadyReader, b 
 	if unmet == "" || b.Status != "open" { // a store judges the edges of open tickets
 		return unmet
 	}
-	offered, err := reader.offers(b.ID)
-	if offered {
+	if offered, _ := reader.offers(b.ID); offered {
 		return ""
 	}
-	if err == nil && b.IsBlocked == nil && beads.IsReadyCandidateForTier(b, now, beads.TierBoth) {
-		return unmet // nothing but its edges keeps it from the store's ready tickets
-	}
-	b, err = reader.judged(b)
+	b, err := reader.judged(b)
 	if storeCountsEdgesMet(b) {
 		return dispatchUnmetEdge(in, deps, true)
 	}

@@ -23,8 +23,9 @@ type laneSeat struct {
 }
 
 // laneEpisodeName is a startup-health episode name. serves is false for a name that
-// belongs to the lane but does not start for work routed to it: an on-demand named
-// session is created for work assigned to it, and routed work goes to a pool slot.
+// belongs to the lane but does not start for work routed to it: beside pool slots an
+// on-demand named session is created for work assigned to it, and routed work goes to
+// a slot.
 type laneEpisodeName struct {
 	name   string
 	serves bool
@@ -183,7 +184,8 @@ func (s laneShape) serves(info session.Info) bool {
 }
 
 // laneSeats returns the seats that serve work routed to template: its pool slots,
-// its always-on named sessions where those take the place of pool demand, or both.
+// its always-on named sessions where those take the place of pool demand, or both, and
+// in their place the on-demand session whose own name the route is (laneShapeOf).
 // For a ticket assigned to one of template's named sessions, assignedTo is that
 // session's identity and its seat is the only one. A template with no session cap
 // always has another slot to start, so it has no seats to judge.
