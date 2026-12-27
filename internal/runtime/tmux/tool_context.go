@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -255,7 +256,27 @@ func readToolContext(path string) (msg ToolContextMessage, there bool, err error
 	if err != nil {
 		return msg, false, fmt.Errorf("reading waiting message %s: %w", filepath.Base(path), err)
 	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = toolContextNameTime(path)
+	}
 	return msg, true, nil
+}
+
+// toolContextNameTime is when the message of a file was left there, for a file that
+// does not say when it was sent: the first release of the tool hooks wrote no time
+// for a direct message and for the line of a peer. The name has it, in nanoseconds in
+// nineteen digits behind the "@".
+//
+// A name without it says nothing about the message's age. The message then counts as
+// sent now, when it is read. That is later than it was, so it comes behind the
+// messages whose time is known, and never before one that is older.
+func toolContextNameTime(path string) time.Time {
+	_, name, _ := strings.Cut(filepath.Base(path), "@")
+	digits, _, _ := strings.Cut(name, "-")
+	if ns, err := strconv.ParseUint(digits, 10, 63); err == nil && len(digits) == 19 {
+		return time.Unix(0, int64(ns))
+	}
+	return time.Now()
 }
 
 // ConsumeToolContext is a tool hook: it hands emit the session's waiting
