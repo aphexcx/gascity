@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
@@ -355,11 +357,18 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			}
 			preexistingID, preErr := s.resolveSessionTargetIDWithContext(ctx, store, sessionSelector, apiSessionResolveOptions{})
 			if preErr == nil && preexistingID != "" {
-				if excludedResolvedID != "" && preexistingID == excludedResolvedID {
+				seat := ""
+				if preexistingID == sessionSelector {
+					seat = s.configuredSeatOfEndedSession(store, preexistingID)
+				}
+				if seat == "" {
+					if excludedResolvedID != "" && preexistingID == excludedResolvedID {
+						return
+					}
+					targets[i] = preexistingID
 					return
 				}
-				targets[i] = preexistingID
-				return
+				sessionSelector = seat
 			}
 			resolvedID, err := s.resolveSessionIDMaterializingNamedWithContext(ctx, store, sessionSelector)
 			if err != nil {
@@ -422,6 +431,29 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		return outcomes[i].SessionID < outcomes[j].SessionID
 	})
 	return outcomes, nil
+}
+
+// configuredSeatOfEndedSession returns the configured named-session identity an
+// ended session belonged to, or "" for a live session and for one whose exact
+// identity is not configured. The rooms of a configured name outlive its session,
+// so until the reaper moves them to the next session their member is the id of the
+// ended one. The fan-out then addresses the seat, as a room bound to the name
+// does: the line reaches the next session, which is made if there is none yet.
+func (s *Server) configuredSeatOfEndedSession(store beads.Store, id string) string {
+	cfg := s.state.Config()
+	if cfg == nil {
+		return ""
+	}
+	info, err := session.NewStore(beads.SessionStore{Store: store}).Get(id)
+	if err != nil || !info.Closed || !session.IsNamedSessionInfo(info) {
+		return ""
+	}
+	identity := session.NamedSessionIdentityInfo(info)
+	// FindNamedSession also answers to a shorthand, which can be another seat.
+	if named := config.FindNamedSession(cfg, identity); named == nil || named.QualifiedName() != identity {
+		return ""
+	}
+	return identity
 }
 
 // extmsgReminderOptionsForConversation reads both options from one adapter

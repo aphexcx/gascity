@@ -3463,14 +3463,14 @@ func rollbackPendingCreateClears(info sessionpkg.Info, sessFront *sessionpkg.Sto
 		// close back, so the bead reads not-closed and this is skipped — the
 		// existing whole-rollback retry path stays unchanged.
 		if snapshot, err := store.Get(info.ID); err == nil && snapshot.Status == "closed" {
-			cancelStateAssignedToRetiredSessionBead(store.Store, info.ID, now, stderr)
+			cancelStateAfterFailedCreate(sessFront, info.ID, now, stderr)
 		}
 		return nil, false
 	}
 	if !applied {
 		return nil, false
 	}
-	cancelStateAssignedToRetiredSessionBead(store.Store, info.ID, now, stderr)
+	cancelStateAfterFailedCreate(sessFront, info.ID, now, stderr)
 	// Mirror the union of both clears onto the typed snapshot. The post-close
 	// clear is left out when it did not land (the row was reopened before it).
 	batch := map[string]string{"last_woke_at": ""}

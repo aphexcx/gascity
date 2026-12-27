@@ -82,6 +82,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **Chat rooms of a configured named session outlive a failed start.** gc closed
+  the rooms bound to the session, or joined by it, when its start failed, and
+  the next session of the name did not get them back. They now wait for that
+  session, and a line that arrives in between goes to it. Only a session of
+  exactly the same qualified name gets them. They close when that name leaves the
+  config or the record of the ended session is deleted. A room bound to a named
+  session that a person closed waits in the same way. Rooms of a pool worker close
+  as before.
+
 - **`gc mail sent` lists mail in a city whose messaging has a store of its own,
   and `gc mail status` counts mail that was read as delivered.** The listing was
   empty there. Mail that was read before `[dispatch] confirm` was switched on,
