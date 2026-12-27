@@ -158,6 +158,22 @@ func (s *Store) ApplyPatchIfLifecycleUnchanged(expected Info, patch MetadataPatc
 	}
 }
 
+// LifecycleUnchangedInStore reports whether the durable row is open and still
+// carries the lifecycle facts expected was read with. It reads past the cache
+// of a caching store. That cache answers the re-read of
+// ApplyPatchIfLifecycleUnchanged, and it does not show a write of another
+// process until its next refresh.
+func (s *Store) LifecycleUnchangedInStore(expected Info) (bool, error) {
+	if s == nil || s.store.Store == nil {
+		return false, fmt.Errorf("loading session %q: %w", expected.ID, beads.ErrNotFound)
+	}
+	b, err := beads.HandlesFor(s.store.Store).Live.Get(expected.ID)
+	if err != nil {
+		return false, fmt.Errorf("loading session %q: %w", expected.ID, err)
+	}
+	return b.Status != "closed" && sameLifecycleFacts(expected, infoFromPersistedBead(b)), nil
+}
+
 // sameLifecycleFacts reports whether a and b agree on every persisted fact the
 // lifecycle projection reads (LifecycleInputFromInfo). Comparing the projected
 // inputs rather than a hand-picked key list keeps this check in step with the

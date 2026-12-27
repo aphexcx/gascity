@@ -10,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 // suspendedPoolWorker is a pool worker with a ticket in progress that was just
@@ -62,9 +63,14 @@ func (w *suspendedPoolWorker) skipCalls() { w.seen = len(w.sp.SnapshotCalls()) }
 // a stranded worker's repair waits.
 func (w *suspendedPoolWorker) ticks() {
 	w.t.Helper()
+	w.tick(5)
+}
+
+func (w *suspendedPoolWorker) tick(times int) {
+	w.t.Helper()
 	var dirty atomic.Bool
 	lastProvider, running := "", map[string]bool{}
-	for range 5 {
+	for range times {
 		w.cr.tick(w.t.Context(), &dirty, &lastProvider, w.cr.cityPath, &running, "poke")
 		synctest.Wait()
 		<-time.After(time.Minute) // the bubble's clock
@@ -170,4 +176,114 @@ func TestAttachedSuspendedWorkerIsRecovered(t *testing.T) {
 		w.ticks()
 		w.requireOwner(w.name)
 	})
+}
+
+// TestDirectResumeEndsASuspend: an attach, or a message delivered while no
+// controller runs, starts a suspended worker and leaves no mark of the suspend.
+// The controller recovers the worker later, and a wake that only asks is not
+// skipped. The drain that nobody acknowledged had stored the sleep reason
+// user-hold.
+func TestDirectResumeEndsASuspend(t *testing.T) {
+	for how, resume := range map[string]func(*testing.T, worker.Handle) error{
+		"attach": func(t *testing.T, h worker.Handle) error { return h.Attach(t.Context()) },
+		"message": func(t *testing.T, h worker.Handle) error {
+			_, err := h.Message(t.Context(), worker.MessageRequest{Text: "go on"})
+			return err
+		},
+	} {
+		for _, acknowledged := range []bool{true, false} {
+			reason := map[bool]string{true: "idle", false: "user-hold"}[acknowledged]
+			t.Run(how+" after "+reason, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					w := newSuspendedPoolWorker(t, "resume")
+					if !acknowledged { // a drain's acknowledgement does not count without a generation
+						if err := w.store.SetMetadata(w.id, "generation", ""); err != nil {
+							t.Fatal(err)
+						}
+					}
+					w.ticks()
+					w.ticks()
+					if row := w.requireOwner(); w.sp.IsRunning(w.name) || row.Metadata["sleep_reason"] != reason || row.Metadata["held_until"] == "" {
+						t.Fatalf("running = %v, row = %+v: want the worker down under its hold, sleep reason %s", w.sp.IsRunning(w.name), row.Metadata, reason)
+					}
+					handle, err := workerHandleForSessionWithConfig(w.cr.cityPath, w.store, w.sp, w.cr.cfg, w.id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := resume(t, handle); err != nil {
+						t.Fatalf("%s: %v", how, err)
+					}
+					row := w.requireOwner().Metadata
+					if !w.sp.IsRunning(w.name) || row["held_until"] != "" || row["sleep_intent"] != "" || row["sleep_reason"] == "user-hold" {
+						t.Errorf("running = %v, held_until = %q, sleep_intent = %q, sleep_reason = %q: want a running worker without a mark of the suspend",
+							w.sp.IsRunning(w.name), row["held_until"], row["sleep_intent"], row["sleep_reason"])
+					}
+					front := sessionFrontDoor(w.store)
+					if got, err := front.RequestWakeOnly(w.id, time.Now()); err != nil || !got.Recorded {
+						t.Errorf("a wake that only asks: %+v, %v; want it recorded", got, err)
+					}
+					if info, err := front.Get(w.id); err != nil || sessionpkg.MailWakeBlock(info, false, false) != "" {
+						t.Errorf("a mail's wake is blocked by %q, %v", sessionpkg.MailWakeBlock(info, false, false), err)
+					}
+					// The ticket alone must bring the worker back.
+					if err := front.ApplyPatch(w.id, sessionpkg.MetadataPatch{"wake_request": "", "wake_requested_at": ""}); err != nil {
+						t.Fatal(err)
+					}
+					w.skipCalls()
+					w.ticks()
+					w.requireOwner()
+					if err := w.sp.Stop(w.name); err != nil {
+						t.Fatal(err)
+					}
+					w.ticks()
+					w.requireOwner(w.name)
+				})
+			})
+		}
+	}
+}
+
+// TestWokenWorkerKeepsNoSuspendMarks: a wake ends a suspend for good, whether it
+// comes while the drain is under way, after an acknowledged drain or after one
+// that nobody acknowledged.
+func TestWokenWorkerKeepsNoSuspendMarks(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		generation string
+		ticks      int
+		down       bool
+	}{
+		{"during the drain", "1", 1, false},
+		{"after the drain", "1", 5, true},
+		{"after the drain's deadline", "", 10, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newSuspendedPoolWorker(t, "resume")
+				if err := w.store.SetMetadata(w.id, "generation", tc.generation); err != nil {
+					t.Fatal(err)
+				}
+				w.tick(tc.ticks)
+				w.requireOwner()
+				if w.sp.IsRunning(w.name) == tc.down {
+					t.Fatalf("running = %v before the wake", !tc.down)
+				}
+				if _, err := sessionFrontDoor(w.store).WakeSession(w.id, time.Now(), sessionpkg.WakeOpts{}); err != nil {
+					t.Fatalf("WakeSession: %v", err)
+				}
+				w.ticks()
+				row := w.requireOwner(w.starts...).Metadata // a wake during the drain may need no start
+				if !w.sp.IsRunning(w.name) || row["held_until"] != "" || row["sleep_intent"] != "" || row["sleep_reason"] == "user-hold" {
+					t.Fatalf("running = %v, held_until = %q, sleep_intent = %q, sleep_reason = %q: want the woken worker up without a mark of the suspend",
+						w.sp.IsRunning(w.name), row["held_until"], row["sleep_intent"], row["sleep_reason"])
+				}
+				w.starts = nil
+				if err := w.sp.Stop(w.name); err != nil {
+					t.Fatal(err)
+				}
+				w.ticks()
+				w.requireOwner(w.name)
+			})
+		})
+	}
 }

@@ -686,7 +686,10 @@ func (m *Manager) ensureRunning(ctx context.Context, id string, b beads.Bead, se
 		}
 		return err
 	}
-	return nil
+	if !started {
+		return nil // a runtime that was up already may be draining for a suspend
+	}
+	return m.endSuspendHold(id, &b)
 }
 
 func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, id string, b beads.Bead, sessName, resumeCommand string, hints runtime.Config, prepare func(runtime.Config) (runtime.Config, error)) (bool, error) {
