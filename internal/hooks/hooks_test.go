@@ -188,8 +188,8 @@ func TestInstallClaude(t *testing.T) {
 		t.Error("claude settings should contain SessionStart hook")
 	}
 	lines := claudeHookLines(t, runtimeData)
-	if len(lines) != 5 {
-		t.Errorf("fresh claude settings hold %d hook lines, want 5", len(lines))
+	if len(lines) != 8 {
+		t.Errorf("fresh claude settings hold %d hook lines, want 8", len(lines))
 	}
 	for _, line := range lines {
 		if !strings.HasPrefix(line.Command, claudeHookPrefix) {
@@ -271,7 +271,8 @@ func TestInstallClaudeSessionStartContextReset(t *testing.T) {
 // TestInstallClaudeOverSettingsWithHomeFoldersFirst says what an install does in
 // a city whose settings were written before the template called ${GC_BIN:-gc}.
 // Without a source of the city's own, .gc/settings.json is its own source: its
-// old lines take the place of the template's and stay at every install. With a
+// old lines take the place of the template's and stay at every install; the lines
+// of an event that it does not have yet, the tool hooks, are added. With a
 // .claude/settings.json the file is written anew and gets the template's lines.
 // In no case does an event run a managed line twice, once old and once new.
 func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
@@ -293,6 +294,16 @@ func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
 	withOwn = add(withOwn, `"hooks": {`, `"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "own stop hook"}]}],`)
 	withOwn = add(withOwn, `"skipDangerousModePermissionPrompt": true,`, `"model": "own-model",`)
 
+	var toolHooks []string
+	for _, command := range claudeCommands(t, string(template)) {
+		if strings.Contains(command, "--tool-hook") {
+			toolHooks = append(toolHooks, command)
+		}
+	}
+	if len(toolHooks) != 3 {
+		t.Fatalf("the template has %d tool hooks, want 3", len(toolHooks))
+	}
+
 	const cityOwn = `{"model": "own-model", "hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "own stop hook"}]}]}}`
 	oldRuntime, err := overlay.MergeSettingsJSON([]byte(claudeSettingsHomeFoldersFirst), []byte(cityOwn), overlay.WithWrapBareHooks())
 	if err != nil {
@@ -310,13 +321,13 @@ func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
 			name:      "written by the old template",
 			files:     map[string]string{runtimePath: claudeSettingsHomeFoldersFirst},
 			oldLines:  4,
-			wantLines: claudeCommands(t, claudeSettingsHomeFoldersFirst),
+			wantLines: append(claudeCommands(t, claudeSettingsHomeFoldersFirst), toolHooks...),
 		},
 		{
 			name:      "with hooks and a setting of the city's own",
 			files:     map[string]string{runtimePath: withOwn},
 			oldLines:  4,
-			wantLines: claudeCommands(t, withOwn),
+			wantLines: append(claudeCommands(t, withOwn), toolHooks...),
 			wantModel: "own-model",
 		},
 		{
@@ -1275,10 +1286,16 @@ func TestInstallClaudeUpgradesPreCompactPreservingCustomHookEvent(t *testing.T) 
 		t.Fatalf("PreCompact command not upgraded to include --auto:\n%s", preCompactCmd)
 	}
 
-	// The custom Stop hook must survive the upgrade verbatim.
-	stopCmd := claudeHookCommand(t, runtime, "Stop")
-	if !strings.Contains(stopCmd, `gc hook --inject`) {
-		t.Fatalf("custom Stop hook lost during upgrade — expected gc hook --inject in:\n%s", string(runtime))
+	// The custom Stop hook must survive the upgrade verbatim, beside gc's own:
+	// a session whose tool hooks were replaced would get its messages late.
+	var stopCmds []string
+	for _, entry := range claudeHookEntries(t, runtime, "Stop") {
+		for _, hook := range entry.Hooks {
+			stopCmds = append(stopCmds, hook.Command)
+		}
+	}
+	if all := strings.Join(stopCmds, "\n"); !strings.Contains(all, `gc hook --inject`) || !strings.Contains(all, `nudge drain --tool-hook`) {
+		t.Fatalf("Stop hooks after the upgrade = %q, want the custom one and gc's, in:\n%s", stopCmds, string(runtime))
 	}
 
 	// Sanity: the canonical SessionStart and UserPromptSubmit managed hooks

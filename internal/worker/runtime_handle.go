@@ -514,6 +514,18 @@ func (h *RuntimeHandle) nudgeWaitIdle(ctx context.Context, req NudgeRequest) (Nu
 	if !ok {
 		return NudgeResult{Delivered: false, Undelivered: NudgeUndeliveredProviderUnsupported}, nil
 	}
+	if _, asked := runtime.ToolBoundaryFrom(ctx); asked {
+		if err := runtime.CheckNudgeDelivery(ctx); err != nil {
+			return NudgeResult{}, err
+		}
+		source := strings.TrimSpace(req.Source)
+		if source == "" {
+			source = "session"
+		}
+		if runtime.OfferAtToolBoundary(ctx, h.provider, h.sessionName, "["+source+"] "+req.Text) {
+			return NudgeResult{Queued: true, AtToolCall: true}, nil
+		}
+	}
 	if err := waiter.WaitForIdle(ctx, h.sessionName, runtimeHandleWaitIdleTimeout); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return NudgeResult{Delivered: false}, err

@@ -656,6 +656,21 @@ func (p *Provider) NudgeNow(name string, content []runtime.ContentBlock) error {
 	return unconfirmedSubmitError(name, delivery)
 }
 
+// OfferAtToolBoundary implements [runtime.ToolBoundaryProvider] for a Claude Code
+// session that was started with gc's tool hooks.
+func (p *Provider) OfferAtToolBoundary(name, text string, about runtime.ToolBoundary) (bool, error) {
+	env, err := p.GetAllEnvironment("=" + name)
+	if err != nil {
+		return false, fmt.Errorf("reading the tool hook setting of %q: %w", name, err)
+	}
+	if env[runtime.ToolContextEnv] != "1" || !p.tm.isClaudeTarget(name) {
+		return false, nil
+	}
+	return OfferToolContext(env["GC_CITY_PATH"], env["GC_SESSION_ID"], ToolContextMessage{Message: text, ToolBoundary: about}, func() (bool, error) {
+		return p.SnapshotIdle(name)
+	})
+}
+
 // NudgeNowDelivered implements [runtime.ImmediateNudgeVouchingProvider]:
 // NudgeNow's injection with its evidence returned instead of folded into the
 // error, so the immediate and wait-idle routes carry the same evidence
