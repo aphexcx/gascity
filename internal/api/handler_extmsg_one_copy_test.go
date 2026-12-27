@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -76,11 +77,12 @@ func TestInboundRoomBoundByNameAndSessionIDSendsOneCopy(t *testing.T) {
 
 // TestInboundBetweenTwoSessionsOfANamedSeat covers the time after a failed start
 // in which the rooms still name the ended session: the line goes to the seat's
-// next session, once, and a session that is no configured seat gets no successor.
+// next session, once. A seat that left the config gets no successor, and neither
+// does one whose old name is only a shorthand of a configured name.
 func TestInboundBetweenTwoSessionsOfANamedSeat(t *testing.T) {
 	for _, room := range []string{"binding", "group", "binding and group", "name and group"} {
-		for _, configured := range []bool{true, false} {
-			t.Run(map[bool]string{true: "configured", false: "removed"}[configured]+"/"+room, func(t *testing.T) {
+		for _, seat := range []string{"configured", "removed", "replaced by a longer name"} {
+			t.Run(seat+"/"+room, func(t *testing.T) {
 				fs, srv, services, ref := newExtMsgAgentBindingFixture(t)
 				failed, err := srv.resolveSessionIDMaterializingNamed(fs.cityBeadStore, "myrig/worker")
 				if err != nil {
@@ -107,21 +109,29 @@ func TestInboundBetweenTwoSessionsOfANamedSeat(t *testing.T) {
 					t.Fatal(err)
 				}
 				// The rollback of a failed start also clears an explicit name.
-				if err := fs.cityBeadStore.SetMetadataBatch(failed, map[string]string{"state": string(session.StateFailedCreate), "session_name": ""}); err != nil {
+				end := map[string]string{"state": string(session.StateFailedCreate), "session_name": ""}
+				switch seat {
+				case "removed":
+					fs.cfg.NamedSessions = nil
+				case "replaced by a longer name":
+					end[session.NamedSessionIdentityMetadata] = "worker"
+					imported := fs.cfg.Agents[0]
+					imported.Dir, imported.BindingName = "", "tools"
+					fs.cfg.Agents = append(fs.cfg.Agents, imported)
+					fs.cfg.NamedSessions = []config.NamedSession{{BindingName: "tools", Template: imported.Name}}
+				}
+				if err := fs.cityBeadStore.SetMetadataBatch(failed, end); err != nil {
 					t.Fatal(err)
 				}
 				if err := fs.cityBeadStore.Close(failed); err != nil {
 					t.Fatal(err)
 				}
-				if !configured {
-					fs.cfg.NamedSessions = nil
-				}
 
 				postLine(t, fs, srv, ref, "gap-line", "line in the gap")
 				next, err := session.ResolveSessionID(fs.cityBeadStore, "myrig/worker")
-				if !configured {
+				if seat != "configured" {
 					if err == nil {
-						t.Fatalf("a removed seat got a new session %s", next)
+						t.Fatalf("a seat that is gone got a new session %s", next)
 					}
 					if got := linesReceived(fs, "line in the gap"); len(got) != 0 {
 						t.Fatalf("copies per session = %v, want none", got)

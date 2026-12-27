@@ -764,17 +764,6 @@ func (s *bindingService) Unbind(ctx context.Context, caller Caller, input Unbind
 	return closed, nil
 }
 
-// Callers of room changes that gc makes because a session ended, as opposed to
-// a person's or an adapter's request.
-const (
-	sessionRetirementCallerID = "session-retirement"
-	bindingReaperCallerID     = "binding-reaper"
-)
-
-func isSessionEndCaller(caller Caller) bool {
-	return caller.Kind == CallerController && (caller.ID == sessionRetirementCallerID || caller.ID == bindingReaperCallerID)
-}
-
 // ReassignSessionBindings moves active bindings from one session bead ID to
 // another during canonical session repair.
 func ReassignSessionBindings(ctx context.Context, store beads.Store, oldSessionID, newSessionID string, now time.Time) error {
@@ -796,7 +785,7 @@ func ReassignSessionBindings(ctx context.Context, store beads.Store, oldSessionI
 	locks := sharedBindingLockPool(store)
 	transcript := newTranscriptService(store, locks)
 	delivery := deliveryCleaner{store: store, locks: locks}
-	caller := Caller{Kind: CallerController, ID: sessionRetirementCallerID}
+	caller := Caller{Kind: CallerController, ID: "session-retirement"}
 	now = zeroNow(now)
 	for _, item := range items {
 		if err := checkContext(ctx); err != nil {
@@ -1032,7 +1021,7 @@ func CloseSessionBindings(ctx context.Context, store beads.Store, sessionID stri
 	if sessionID == "" {
 		return nil
 	}
-	caller := Caller{Kind: CallerController, ID: sessionRetirementCallerID}
+	caller := Caller{Kind: CallerController, ID: "session-retirement"}
 	svc := NewServices(store)
 	if _, err := svc.Bindings.Unbind(ctx, caller, UnbindInput{
 		SessionID: sessionID,
@@ -1264,16 +1253,10 @@ func decodeBindingBead(b beads.Bead) (SessionBindingRecord, error) {
 // endActiveBindingLocked terminates an active binding while the caller
 // holds the conversation's binding lock: it stamps last_touched_at,
 // removes the binding-owned transcript membership, and closes the binding
-// bead (re-ensuring the membership when the close fails). A person's unbind
-// first closes the room's group to the default route. Clearing
+// bead (re-ensuring the membership when the close fails). Clearing
 // delivery contexts stays with the callers — Unbind reports the ended
 // binding even when the subsequent clear fails.
 func (s *bindingService) endActiveBindingLocked(_ context.Context, caller Caller, active SessionBindingRecord, now time.Time) error {
-	if !isSessionEndCaller(caller) {
-		if err := setGroupEmptiedBySessionEnd(s.store, active.Conversation, false); err != nil {
-			return err
-		}
-	}
 	if err := s.store.SetMetadata(active.ID, "last_touched_at", formatTime(now)); err != nil {
 		return fmt.Errorf("update binding %s metadata: %w", active.ID, err)
 	}

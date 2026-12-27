@@ -81,7 +81,7 @@ func (f *failedStartRoomsFixture) seat(t *testing.T) session.Info {
 func (f *failedStartRoomsFixture) reapRooms(t *testing.T, cfg *config.City) {
 	t.Helper()
 	var stderr strings.Builder
-	configured := configuredSessionNames(cfg, "wake-city", f.store)
+	configured := configuredNamedIdentities(cfg)
 	reapStaleExtmsgBindings(t.Context(), beads.SessionStore{Store: f.store}, configured, time.Now(), &stderr)
 	reapStaleExtmsgParticipants(t.Context(), beads.SessionStore{Store: f.store}, configured, &stderr)
 	if strings.Contains(stderr.String(), "reaping stale") {
@@ -176,6 +176,8 @@ var failedStartCloses = map[string]func(*testing.T, beads.Store, session.Info){
 	},
 }
 
+// TestRoomsOfNamedSessionOutliveFailedStart gives the seat 15 rooms, 12 of them
+// bound to its session and 14 joined by it.
 func TestRoomsOfNamedSessionOutliveFailedStart(t *testing.T) {
 	for how, fail := range failedStartCloses {
 		for _, when := range []string{"after the next start", "between the two sessions"} {
@@ -183,9 +185,18 @@ func TestRoomsOfNamedSessionOutliveFailedStart(t *testing.T) {
 				f := newFailedStartRoomsFixture(t)
 				f.post(t, "/session/runner/submit", `{"message":"setup"}`, events.RequestResultSessionSubmit)
 				first := f.seat(t)
-				bound, grouped, unbound := testRoom("bound"), testRoom("grouped"), testRoom("unbound")
-				bindRoom(t, f.rooms, bound, first.ID)
-				joinRoom(t, f.rooms, grouped, first.ID)
+				unbound := testRoom("unbound")
+				copies := map[extmsg.ConversationRef]int{unbound: 0}
+				for i := range 15 {
+					room := testRoom(fmt.Sprintf("seat-%02d", i))
+					copies[room] = 1
+					if i < 12 {
+						bindRoom(t, f.rooms, room, first.ID)
+					}
+					if i > 0 {
+						joinRoom(t, f.rooms, room, first.ID)
+					}
+				}
 				bindRoom(t, f.rooms, unbound, first.ID)
 				if _, err := f.rooms.Bindings.Unbind(t.Context(), extmsg.Caller{Kind: extmsg.CallerController, ID: "api"}, extmsg.UnbindInput{Conversation: &unbound, Now: time.Now()}); err != nil {
 					t.Fatal(err)
@@ -196,9 +207,9 @@ func TestRoomsOfNamedSessionOutliveFailedStart(t *testing.T) {
 					f.reapRooms(t, f.cfg)
 				}
 				send := func() {
-					f.line(t, bound, "1", "line for the bound room")
-					f.line(t, grouped, "2", "line for the grouped room")
-					f.line(t, unbound, "3", "line for the unbound room")
+					for room := range copies {
+						f.line(t, room, "line-"+room.ConversationID, "line for the "+room.ConversationID+" room")
+					}
 				}
 				if when == "between the two sessions" {
 					send()
@@ -214,7 +225,7 @@ func TestRoomsOfNamedSessionOutliveFailedStart(t *testing.T) {
 					send()
 				}
 
-				for ref, want := range map[extmsg.ConversationRef]int{bound: 1, grouped: 1, unbound: 0} {
+				for ref, want := range copies {
 					if got := f.copies(t, "line for the "+ref.ConversationID+" room"); got != want {
 						t.Errorf("%s room: %d copies handed on, want %d", ref.ConversationID, got, want)
 					}
@@ -227,8 +238,8 @@ func TestRoomsOfNamedSessionOutliveFailedStart(t *testing.T) {
 	}
 }
 
-// TestRoomsOfFailedStartCloseWithoutAConfiguredName covers the two sessions whose
-// rooms no later session takes over.
+// TestRoomsOfFailedStartCloseWithoutAConfiguredName covers the sessions whose rooms
+// no later session takes over.
 func TestRoomsOfFailedStartCloseWithoutAConfiguredName(t *testing.T) {
 	for how, fail := range failedStartCloses {
 		t.Run(how+"/pool worker", func(t *testing.T) {
@@ -250,26 +261,36 @@ func TestRoomsOfFailedStartCloseWithoutAConfiguredName(t *testing.T) {
 				}
 			}
 		})
-		t.Run(how+"/name removed from the config", func(t *testing.T) {
-			f := newFailedStartRoomsFixture(t)
-			f.post(t, "/session/runner/submit", `{"message":"setup"}`, events.RequestResultSessionSubmit)
-			seat := f.seat(t)
-			bound, grouped := testRoom("bound"), testRoom("grouped")
-			bindRoom(t, f.rooms, bound, seat.ID)
-			joinRoom(t, f.rooms, grouped, seat.ID)
-			fail(t, f.store, seat)
-			f.reapRooms(t, f.cfg)
-			for _, ref := range []extmsg.ConversationRef{bound, grouped} {
-				if got := roomMembers(t, f.rooms, ref); len(got) != 1 {
-					t.Fatalf("%s room members = %v, want the seat's while its name is configured", ref.ConversationID, got)
+		for _, why := range []string{"name removed from the config", "record deleted"} {
+			t.Run(how+"/"+why, func(t *testing.T) {
+				f := newFailedStartRoomsFixture(t)
+				f.post(t, "/session/runner/submit", `{"message":"setup"}`, events.RequestResultSessionSubmit)
+				seat := f.seat(t)
+				bound, grouped := testRoom("bound"), testRoom("grouped")
+				bindRoom(t, f.rooms, bound, seat.ID)
+				joinRoom(t, f.rooms, grouped, seat.ID)
+				fail(t, f.store, seat)
+				f.reapRooms(t, f.cfg)
+				for _, ref := range []extmsg.ConversationRef{bound, grouped} {
+					if got := roomMembers(t, f.rooms, ref); len(got) != 1 {
+						t.Fatalf("%s room members = %v, want the seat's while its name is configured", ref.ConversationID, got)
+					}
 				}
-			}
-			f.reapRooms(t, &config.City{})
-			for _, ref := range []extmsg.ConversationRef{bound, grouped} {
-				if got := roomMembers(t, f.rooms, ref); len(got) != 0 {
-					t.Errorf("%s room members = %v, want none once the name is gone", ref.ConversationID, got)
+				cfg := f.cfg
+				if why == "record deleted" {
+					if err := f.store.Delete(seat.ID); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					cfg = &config.City{}
 				}
-			}
-		})
+				f.reapRooms(t, cfg)
+				for _, ref := range []extmsg.ConversationRef{bound, grouped} {
+					if got := roomMembers(t, f.rooms, ref); len(got) != 0 {
+						t.Errorf("%s room members = %v, want none: %s", ref.ConversationID, got, why)
+					}
+				}
+			})
+		}
 	}
 }

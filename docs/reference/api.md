@@ -204,9 +204,7 @@ gc extmsg unbind --provider slack --conversation-id C123 --kind room \
 
 An explicit bind that wins before the conditional unbind remains active and
 returns a conflict. Unbinding does not disable a configured default route:
-another unbound inbound message can activate it again. For a conversation with
-a group, the default route activates only when the group's last participant left
-because its session ended, and not again once someone unbinds it.
+another unbound inbound message can activate it again.
 
 ## External-message adapter reminders
 

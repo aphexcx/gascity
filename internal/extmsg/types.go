@@ -367,10 +367,6 @@ type ConversationGroupRecord struct {
 	LastAddressedHandle string
 	FanoutPolicy        FanoutPolicy
 	Metadata            map[string]string
-
-	// emptiedBySessionEnd mirrors groupEmptiedBySessionEndKey. It is internal
-	// to inbound routing and no part of the wire record.
-	emptiedBySessionEnd bool
 }
 
 // ConversationGroupParticipant represents a participant in a conversation group.
@@ -406,8 +402,7 @@ const (
 	GroupRouteNoMatch GroupRouteMatch = "no_match"
 	// GroupRouteNoGroup means no group exists for the conversation, so group
 	// routing did not apply. Unlike GroupRouteNoMatch, the conversation is
-	// ungrouped and is eligible for a configured default route. A group whose
-	// last participant left because its session ended is reported the same way.
+	// ungrouped and is eligible for a configured default route.
 	GroupRouteNoGroup GroupRouteMatch = "no_group"
 	// GroupRouteParticipantMatch means an outbound publish was authorized
 	// because the publishing session is a participant of the group bound

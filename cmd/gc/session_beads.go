@@ -1669,8 +1669,8 @@ func cancelStateAssignedToRetiredSessionBead(store beads.Store, sessionID string
 // failed. Its rooms close too, unless it is a configured named session: the next
 // session of that name takes those over (extmsg.ReapStaleBindings and
 // ReapStaleParticipants), and the same two sweeps close them when the name has
-// left the config. A row that cannot be read keeps its rooms for the sweeps to
-// judge.
+// left the config or the session's record is gone. A row that cannot be read keeps
+// its rooms for the sweeps to judge.
 func cancelStateAfterFailedCreate(sessFront *session.Store, sessionID string, now time.Time, stderr io.Writer) {
 	store := sessFront.Store().Store
 	if store == nil || strings.TrimSpace(sessionID) == "" {

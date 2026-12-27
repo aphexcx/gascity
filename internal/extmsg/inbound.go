@@ -69,8 +69,7 @@ func (r *InboundResult) routed() bool {
 // binds the conversation to that agent (a sticky agent-name binding) and
 // routes the message to it. A grouped conversation is never default-routed,
 // even when its own routing finds no target, so the sticky binding cannot
-// shadow the room. A group whose last participant's session ended counts as no
-// group here, so the room does not stay without a receiver.
+// shadow the room.
 type InboundDeps struct {
 	Services                    Services
 	Registry                    *AdapterRegistry
@@ -229,8 +228,7 @@ func (s *bindingService) resolveAndRepairInboundBinding(ctx context.Context, ref
 // grouped conversation whose message finds no routable participant stays
 // unrouted rather than being rebound to the default agent — a durable binding
 // there would resolve before group routing and shadow the room on every later
-// message. The one exception is a group whose last participant's session ended;
-// ResolveInbound reports it as no group.
+// message.
 func resolveInboundTarget(ctx context.Context, deps InboundDeps, result *InboundResult, msg ExternalInboundMessage, now time.Time) error {
 	var binding *SessionBindingRecord
 	var err error

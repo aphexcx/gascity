@@ -1516,15 +1516,15 @@ func (cr *CityRuntime) tick(
 	// Re-point external-message bindings at respawned sessions (and clear
 	// bindings whose session is gone) now that replacement beads are visible.
 	phaseStart = time.Now()
-	configuredNames := configuredSessionNamesWithSnapshot(cr.cfg, cr.cityName, sessionBeads)
-	reapStaleExtmsgBindings(ctx, cr.sessionsBeadStore(), configuredNames, time.Now(), cr.stderr)
+	configuredIdentities := configuredNamedIdentities(cr.cfg)
+	reapStaleExtmsgBindings(ctx, cr.sessionsBeadStore(), configuredIdentities, time.Now(), cr.stderr)
 	recordPhase(TraceSiteControllerTickPhase, "reap_stale_extmsg_bindings", phaseStart, nil)
 	// Re-point group participants at respawned sessions and carry their
 	// group-owned transcript membership; the participant side has no read-time
 	// membership overlay, so this backstop is what converges binding-less
 	// participants the binding reaper never sees.
 	phaseStart = time.Now()
-	reapStaleExtmsgParticipants(ctx, cr.sessionsBeadStore(), configuredNames, cr.stderr)
+	reapStaleExtmsgParticipants(ctx, cr.sessionsBeadStore(), configuredIdentities, cr.stderr)
 	recordPhase(TraceSiteControllerTickPhase, "reap_stale_extmsg_participants", phaseStart, nil)
 	phaseStart = time.Now()
 	result = cr.refreshDesiredState(result, sessionBeads)

@@ -3,15 +3,30 @@ package extmsg
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-const seatName = "gc-seat"
+const (
+	seatName     = "gc-seat"
+	seatIdentity = "rig/tools.runner"
+)
 
-var seatConfigured = map[string]bool{seatName: true}
+var seatConfigured = map[string]bool{seatIdentity: true}
+
+// makeSeatSession creates a session of the configured named session identity that
+// runs under seatName.
+func makeSeatSession(t *testing.T, store beads.Store, identity string) string {
+	t.Helper()
+	id := makeSessionBead(t, store, seatName)
+	if err := store.SetMetadataBatch(id, map[string]string{
+		session.NamedSessionMetadataKey: "true", session.NamedSessionIdentityMetadata: identity,
+	}); err != nil {
+		t.Fatalf("stamp session %s: %v", id, err)
+	}
+	return id
+}
 
 // failStart closes a session the way the controller does after a failed start.
 func failStart(t *testing.T, store beads.Store, id string) {
@@ -19,14 +34,20 @@ func failStart(t *testing.T, store beads.Store, id string) {
 	if err := store.SetMetadata(id, "state", string(session.StateFailedCreate)); err != nil {
 		t.Fatalf("mark session %s failed: %v", id, err)
 	}
+	closeSession(t, store, id)
+}
+
+func closeSession(t *testing.T, store beads.Store, id string) {
+	t.Helper()
 	if err := store.Close(id); err != nil {
 		t.Fatalf("close session %s: %v", id, err)
 	}
 }
 
 // joinRoom makes sessionID a participant of the room's group.
-func joinRoom(t *testing.T, fabric Services, ref ConversationRef, handle, sessionID string) ConversationGroupRecord {
+func joinRoom(t *testing.T, fabric Services, ref ConversationRef, sessionID string) {
 	t.Helper()
+	const handle = "seat"
 	group, err := fabric.Groups.EnsureGroup(context.Background(), testControllerCaller(), EnsureGroupInput{
 		RootConversation: ref, Mode: GroupModeLauncher, DefaultHandle: handle,
 	})
@@ -38,22 +59,27 @@ func joinRoom(t *testing.T, fabric Services, ref ConversationRef, handle, sessio
 	}); err != nil {
 		t.Fatalf("UpsertParticipant(%s): %v", handle, err)
 	}
-	return group
 }
 
 func TestReapersKeepRoomsOfConfiguredNameUntilItsNextSession(t *testing.T) {
+	t.Run("failed start", func(t *testing.T) { testReapersKeepRooms(t, failStart) })
+	t.Run("closed by hand", func(t *testing.T) { testReapersKeepRooms(t, closeSession) })
+}
+
+func testReapersKeepRooms(t *testing.T, end func(*testing.T, beads.Store, string)) {
+	t.Helper()
 	freezeTestClock(t)
 	ctx := context.Background()
 	store := beads.NewMemStore()
 	fabric := NewServices(store)
 	bound, grouped := testConversationRef(), testConversationRef()
 	grouped.ConversationID = "room-group"
-	failed := makeSessionBead(t, store, seatName)
+	failed := makeSeatSession(t, store, seatIdentity)
 	if _, err := fabric.Bindings.Bind(ctx, testControllerCaller(), BindInput{Conversation: bound, SessionID: failed, Now: testNow()}); err != nil {
 		t.Fatal(err)
 	}
-	joinRoom(t, fabric, grouped, "seat", failed)
-	failStart(t, store, failed)
+	joinRoom(t, fabric, grouped, failed)
+	end(t, store, failed)
 
 	reap := func() (BindingReapStats, ParticipantReapStats) {
 		t.Helper()
@@ -78,7 +104,7 @@ func TestReapersKeepRoomsOfConfiguredNameUntilItsNextSession(t *testing.T) {
 		}
 	}
 
-	next := makeSessionBead(t, store, seatName)
+	next := makeSeatSession(t, store, seatIdentity)
 	if b, p := reap(); b.Reassigned != 1 || p.Reassigned != 1 {
 		t.Fatalf("next session did not take the rooms over: %+v %+v", b, p)
 	}
@@ -98,12 +124,7 @@ func TestReapStaleParticipantsClosesRoomsOfFailedStartOnceNameLeavesConfig(t *te
 	}{
 		{"failed start, name removed", failStart, nil, 1},
 		{"failed start, name configured", failStart, seatConfigured, 0},
-		{"other end, name removed", func(t *testing.T, store beads.Store, id string) {
-			t.Helper()
-			if err := store.Close(id); err != nil {
-				t.Fatal(err)
-			}
-		}, nil, 0},
+		{"other end, name removed", closeSession, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			freezeTestClock(t)
@@ -111,9 +132,9 @@ func TestReapStaleParticipantsClosesRoomsOfFailedStartOnceNameLeavesConfig(t *te
 			fabric := NewServices(store)
 			first, second := testConversationRef(), testConversationRef()
 			second.ConversationID = "room-2"
-			id := makeSessionBead(t, store, seatName)
-			joinRoom(t, fabric, first, "seat", id)
-			joinRoom(t, fabric, second, "seat", id)
+			id := makeSeatSession(t, store, seatIdentity)
+			joinRoom(t, fabric, first, id)
+			joinRoom(t, fabric, second, id)
 			tc.end(t, store, id)
 
 			stats, err := ReapStaleParticipants(context.Background(), store, tc.configured)
@@ -136,163 +157,187 @@ func TestReapStaleParticipantsClosesRoomsOfFailedStartOnceNameLeavesConfig(t *te
 	}
 }
 
-// TestDefaultRouteAndEmptyGroups pins which empty groups the default route may
-// take. Adapters hold a room quiet with a group that has no participant, so only
-// a room whose last participant's session ended is open to it.
-func TestDefaultRouteAndEmptyGroups(t *testing.T) {
-	ctx := context.Background()
-	endSession := func(t *testing.T, store beads.Store, id string) {
-		t.Helper()
-		if err := CloseSessionBindings(ctx, store, id, testNow()); err != nil {
-			t.Fatalf("CloseSessionBindings: %v", err)
-		}
-	}
-	remove := func(t *testing.T, fabric Services, group ConversationGroupRecord, handle string) {
-		t.Helper()
-		if err := fabric.Groups.RemoveParticipant(ctx, Caller{Kind: CallerController, ID: "api"}, RemoveParticipantInput{GroupID: group.ID, Handle: handle}); err != nil {
-			t.Fatalf("RemoveParticipant: %v", err)
-		}
-	}
-	bind := func(t *testing.T, fabric Services, input BindInput) {
-		t.Helper()
-		input.Now = testNow()
-		if _, err := fabric.Bindings.Bind(ctx, testControllerCaller(), input); err != nil {
-			t.Fatalf("Bind: %v", err)
-		}
-	}
-	unbind := func(t *testing.T, fabric Services, ref ConversationRef) {
-		t.Helper()
-		if _, err := fabric.Bindings.Unbind(ctx, Caller{Kind: CallerController, ID: "api"}, UnbindInput{Conversation: &ref, Now: testNow()}); err != nil {
-			t.Fatalf("Unbind: %v", err)
-		}
-	}
+// TestKeptRoomsGoOnlyToTheSameIdentity pins that a room never changes seats: not
+// through a shorthand of the name in the config, and not through a runtime session
+// name that another seat uses too.
+func TestKeptRoomsGoOnlyToTheSameIdentity(t *testing.T) {
+	const bare, other = "runner", "other/tools.runner"
 	for _, tc := range []struct {
-		name    string
-		prepare func(*testing.T, beads.Store, Services, ConversationRef)
-		routed  bool
+		name       string
+		ended      string
+		configured string
+		live       string
+		kept       bool
 	}{
-		{"its only participant's session ended", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			joinRoom(t, fabric, ref, "seat", "sess-a")
-			endSession(t, store, "sess-a")
-		}, true},
-		{"the sessions of both participants ended", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			joinRoom(t, fabric, ref, "seat", "sess-a")
-			joinRoom(t, fabric, ref, "other", "sess-b")
-			endSession(t, store, "sess-a")
-			endSession(t, store, "sess-b")
-		}, true},
-		{"never had a participant", func(t *testing.T, _ beads.Store, fabric Services, ref ConversationRef) {
-			if _, err := fabric.Groups.EnsureGroup(ctx, testControllerCaller(), EnsureGroupInput{RootConversation: ref, Mode: GroupModeLauncher}); err != nil {
-				t.Fatal(err)
-			}
-		}, false},
-		{"a person removed the participant", func(t *testing.T, _ beads.Store, fabric Services, ref ConversationRef) {
-			remove(t, fabric, joinRoom(t, fabric, ref, "seat", "sess-a"), "seat")
-		}, false},
-		{"one session ended, then a person removed the last participant", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			joinRoom(t, fabric, ref, "seat", "sess-a")
-			group := joinRoom(t, fabric, ref, "other", "sess-b")
-			endSession(t, store, "sess-a")
-			remove(t, fabric, group, "other")
-		}, false},
-		{"the participant's session ended, then a person unbound the agent that was left", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			bind(t, fabric, BindInput{Conversation: ref, AgentName: "myrig/other"})
-			joinRoom(t, fabric, ref, "seat", "sess-a")
-			endSession(t, store, "sess-a")
-			unbind(t, fabric, ref)
-		}, false},
-		{"the participant's session ended, then a person bound and unbound the room", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			joinRoom(t, fabric, ref, "seat", "sess-a")
-			endSession(t, store, "sess-a")
-			bind(t, fabric, BindInput{Conversation: ref, AgentName: "myrig/other"})
-			unbind(t, fabric, ref)
-		}, false},
-		{"a person removed the participant whose session had ended", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			group := joinRoom(t, fabric, ref, "seat", "sess-a")
-			endSession(t, store, "sess-a")
-			remove(t, fabric, group, "seat")
-		}, false},
-		{"a person removed the participant, then the bound session ended", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			bind(t, fabric, BindInput{Conversation: ref, SessionID: "sess-b"})
-			remove(t, fabric, joinRoom(t, fabric, ref, "seat", "sess-a"), "seat")
-			endSession(t, store, "sess-b")
-		}, false},
-		{"held without a participant, then the session a person bound to it ended", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			if _, err := fabric.Groups.EnsureGroup(ctx, testControllerCaller(), EnsureGroupInput{RootConversation: ref, Mode: GroupModeLauncher}); err != nil {
-				t.Fatal(err)
-			}
-			bind(t, fabric, BindInput{Conversation: ref, SessionID: "sess-b"})
-			endSession(t, store, "sess-b")
-		}, false},
-		{"the participant's session ended, then the bound session ended", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			bind(t, fabric, BindInput{Conversation: ref, SessionID: "sess-b"})
-			joinRoom(t, fabric, ref, "seat", "sess-a")
-			endSession(t, store, "sess-a")
-			endSession(t, store, "sess-b")
-		}, true},
-		{"the participant's session ended, then the reaper ended the binding of a closed session", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			id := makeSessionBead(t, store, "gc-gone")
-			bind(t, fabric, BindInput{Conversation: ref, SessionID: id})
-			joinRoom(t, fabric, ref, "seat", "sess-a")
-			endSession(t, store, "sess-a")
-			if err := store.Close(id); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := ReapStaleBindings(ctx, store, nil, testNow()); err != nil {
-				t.Fatal(err)
-			}
-		}, true},
-		{"the room was declared again after the session ended", func(t *testing.T, store beads.Store, fabric Services, ref ConversationRef) {
-			joinRoom(t, fabric, ref, "seat", "sess-a")
-			endSession(t, store, "sess-a")
-			if _, err := fabric.Groups.EnsureGroup(ctx, testControllerCaller(), EnsureGroupInput{RootConversation: ref, Mode: GroupModeLauncher}); err != nil {
-				t.Fatal(err)
-			}
-		}, false},
+		{"the config has a longer name for the shorthand", bare, seatIdentity, "", false},
+		{"another seat runs under the same runtime name", seatIdentity, other, other, false},
+		{"another seat runs under the same runtime name, the ended one is configured", seatIdentity, seatIdentity, other, true},
+		{"a session without an identity runs under the same runtime name", seatIdentity, seatIdentity, "none", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			freezeTestClock(t)
+			ctx := context.Background()
 			store := beads.NewMemStore()
 			fabric := NewServices(store)
-			ref := testConversationRef()
-			tc.prepare(t, store, fabric, ref)
-			result, err := HandleInboundNormalized(ctx, InboundDeps{
-				Services:                    fabric,
-				DefaultAgentForConversation: func(ConversationRef) string { return "myrig/frontdesk" },
-			}, defaultRouteTestMessage(ref))
-			if err != nil {
+			bound, grouped := testConversationRef(), testConversationRef()
+			grouped.ConversationID = "room-group"
+			ended := makeSeatSession(t, store, tc.ended)
+			if _, err := fabric.Bindings.Bind(ctx, testControllerCaller(), BindInput{Conversation: bound, SessionID: ended, Now: testNow()}); err != nil {
 				t.Fatal(err)
 			}
-			if got := result.TargetAgentName == "myrig/frontdesk"; got != tc.routed || result.routed() != tc.routed {
-				t.Fatalf("default-routed = %v (agent %q, session %q), want %v", got, result.TargetAgentName, result.TargetSessionID, tc.routed)
+			joinRoom(t, fabric, grouped, ended)
+			failStart(t, store, ended)
+			switch tc.live {
+			case "":
+			case "none":
+				makeSessionBead(t, store, seatName)
+			default:
+				makeSeatSession(t, store, tc.live)
+			}
+
+			// Before the sweep, routing must not name the other session either.
+			for _, ref := range []ConversationRef{bound, grouped} {
+				result, err := HandleInboundNormalized(ctx, InboundDeps{Services: fabric}, defaultRouteTestMessage(ref))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.TargetSessionID != ended {
+					t.Errorf("line in %s goes to %q, want the ended %q", ref.ConversationID, result.TargetSessionID, ended)
+				}
+			}
+			configured := map[string]bool{tc.configured: true}
+			if _, err := ReapStaleBindings(ctx, store, configured, testNow()); err != nil {
+				t.Fatalf("ReapStaleBindings: %v", err)
+			}
+			if _, err := ReapStaleParticipants(ctx, store, configured); err != nil {
+				t.Fatalf("ReapStaleParticipants: %v", err)
+			}
+			var want []string
+			if tc.kept {
+				want = []string{ended}
+			}
+			for _, ref := range []ConversationRef{bound, grouped} {
+				if got := membershipSessionIDs(t, fabric.Transcript, ref); !sameMembers(got, want) {
+					t.Errorf("members of %s = %v, want %v", ref.ConversationID, got, want)
+				}
 			}
 		})
 	}
 }
 
-func TestDefaultRouteTakesARoomBackOnlyOnce(t *testing.T) {
+// TestKeptRoomsCloseOnceTheSessionRecordIsGone covers a kept room whose session
+// record was deleted, or purged with the old closed sessions, before a next session
+// came: it closes, and the default route takes the room without a group.
+func TestKeptRoomsCloseOnceTheSessionRecordIsGone(t *testing.T) {
 	freezeTestClock(t)
 	ctx := context.Background()
 	store := beads.NewMemStore()
 	fabric := NewServices(store)
-	ref := testConversationRef()
-	joinRoom(t, fabric, ref, "seat", "sess-a")
-	if err := CloseSessionBindings(ctx, store, "sess-a", testNow()); err != nil {
+	bound, grouped := testConversationRef(), testConversationRef()
+	grouped.ConversationID = "room-group"
+	ended := makeSeatSession(t, store, seatIdentity)
+	if _, err := fabric.Bindings.Bind(ctx, testControllerCaller(), BindInput{Conversation: bound, SessionID: ended, Now: testNow()}); err != nil {
 		t.Fatal(err)
 	}
-	deps := InboundDeps{
+	joinRoom(t, fabric, grouped, ended)
+	failStart(t, store, ended)
+
+	for _, gone := range []bool{false, true} {
+		want := []string{ended}
+		if gone {
+			want = nil
+			if err := store.Delete(ended); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b, err := ReapStaleBindings(ctx, store, seatConfigured, testNow())
+		if err != nil {
+			t.Fatalf("ReapStaleBindings: %v", err)
+		}
+		p, err := ReapStaleParticipants(ctx, store, seatConfigured)
+		if err != nil {
+			t.Fatalf("ReapStaleParticipants: %v", err)
+		}
+		if cleared := b.Cleared == 1 && p.Cleared == 1; cleared != gone {
+			t.Errorf("record gone = %v: stats %+v %+v", gone, b, p)
+		}
+		for _, ref := range []ConversationRef{bound, grouped} {
+			if got := membershipSessionIDs(t, fabric.Transcript, ref); !sameMembers(got, want) {
+				t.Errorf("record gone = %v: members of %s = %v, want %v", gone, ref.ConversationID, got, want)
+			}
+		}
+	}
+	result, err := HandleInboundNormalized(ctx, InboundDeps{
 		Services:                    fabric,
 		DefaultAgentForConversation: func(ConversationRef) string { return "myrig/frontdesk" },
+	}, defaultRouteTestMessage(bound))
+	if err != nil || result.TargetAgentName != "myrig/frontdesk" {
+		t.Fatalf("line in the closed room = %+v, %v; want the default route", result, err)
 	}
-	first, err := HandleInboundNormalized(ctx, deps, defaultRouteTestMessage(ref))
-	if err != nil || first.TargetAgentName != "myrig/frontdesk" {
-		t.Fatalf("first line = %+v, %v; want the default route", first, err)
-	}
-	if _, err := fabric.Bindings.Unbind(ctx, testControllerCaller(), UnbindInput{Conversation: &ref, Now: testNow().Add(time.Second)}); err != nil {
+}
+
+// TestRoomsFollowTheNameWhenTheSessionRecordIsGone covers a session that was deleted
+// and started again between two sweeps: without a record to compare, the stable name
+// alone finds the next session.
+func TestRoomsFollowTheNameWhenTheSessionRecordIsGone(t *testing.T) {
+	freezeTestClock(t)
+	ctx := context.Background()
+	store := beads.NewMemStore()
+	fabric := NewServices(store)
+	bound, grouped := testConversationRef(), testConversationRef()
+	grouped.ConversationID = "room-group"
+	ended := makeSeatSession(t, store, seatIdentity)
+	if _, err := fabric.Bindings.Bind(ctx, testControllerCaller(), BindInput{Conversation: bound, SessionID: ended, Now: testNow()}); err != nil {
 		t.Fatal(err)
 	}
-	second, err := HandleInboundNormalized(ctx, deps, defaultRouteTestMessage(ref))
-	if err != nil || second.routed() {
-		t.Fatalf("line after a person unbound the room = %+v, %v; want it unrouted", second, err)
+	joinRoom(t, fabric, grouped, ended)
+	closeSession(t, store, ended)
+	if err := store.Delete(ended); err != nil {
+		t.Fatal(err)
+	}
+	next := makeSeatSession(t, store, seatIdentity)
+
+	for _, ref := range []ConversationRef{bound, grouped} {
+		result, err := HandleInboundNormalized(ctx, InboundDeps{Services: fabric}, defaultRouteTestMessage(ref))
+		if err != nil || result.TargetSessionID != next {
+			t.Errorf("line in %s = %+v, %v; want it for %s", ref.ConversationID, result, err, next)
+		}
+	}
+	if b, err := ReapStaleBindings(ctx, store, seatConfigured, testNow()); err != nil || b.Reassigned != 1 {
+		t.Errorf("ReapStaleBindings = %+v, %v; want the binding moved", b, err)
+	}
+	if p, err := ReapStaleParticipants(ctx, store, seatConfigured); err != nil || p.Reassigned != 1 {
+		t.Errorf("ReapStaleParticipants = %+v, %v; want the participant moved", p, err)
+	}
+	for _, ref := range []ConversationRef{bound, grouped} {
+		if got := membershipSessionIDs(t, fabric.Transcript, ref); !sameMembers(got, []string{next}) {
+			t.Errorf("members of %s = %v, want [%s]", ref.ConversationID, got, next)
+		}
+	}
+}
+
+// TestReapersPassARoomWhoseNameSeveralEndedSessionsCarry covers a room bound and
+// joined by session name whose session ended before a sweep put the id there. An
+// ambiguous record must not stop the sweep for the rooms after it.
+func TestReapersPassARoomWhoseNameSeveralEndedSessionsCarry(t *testing.T) {
+	freezeTestClock(t)
+	ctx := context.Background()
+	store := beads.NewMemStore()
+	fabric := NewServices(store)
+	bound, grouped := testConversationRef(), testConversationRef()
+	grouped.ConversationID = "room-group"
+	closeSession(t, store, makeSeatSession(t, store, seatIdentity))
+	live := makeSeatSession(t, store, seatIdentity)
+	if _, err := fabric.Bindings.Bind(ctx, testControllerCaller(), BindInput{Conversation: bound, SessionID: seatName, Now: testNow()}); err != nil {
+		t.Fatal(err)
+	}
+	joinRoom(t, fabric, grouped, seatName)
+	closeSession(t, store, live)
+
+	if b, err := ReapStaleBindings(ctx, store, seatConfigured, testNow()); err != nil || b.Cleared != 1 {
+		t.Errorf("ReapStaleBindings = %+v, %v; want the binding cleared", b, err)
+	}
+	if p, err := ReapStaleParticipants(ctx, store, seatConfigured); err != nil || p.Cleared != 0 {
+		t.Errorf("ReapStaleParticipants = %+v, %v; want the participant left alone", p, err)
 	}
 }

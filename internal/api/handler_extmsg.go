@@ -434,11 +434,11 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 }
 
 // configuredSeatOfEndedSession returns the configured named-session identity an
-// ended session belonged to, or "" for a live session and for one whose name is
-// not configured. The rooms of a configured name outlive its session, so until the
-// reaper moves them to the next session their member is the id of the ended one.
-// The fan-out then addresses the seat, as a room bound to the name does: the line
-// reaches the next session, which is made if there is none yet.
+// ended session belonged to, or "" for a live session and for one whose exact
+// identity is not configured. The rooms of a configured name outlive its session,
+// so until the reaper moves them to the next session their member is the id of the
+// ended one. The fan-out then addresses the seat, as a room bound to the name
+// does: the line reaches the next session, which is made if there is none yet.
 func (s *Server) configuredSeatOfEndedSession(store beads.Store, id string) string {
 	cfg := s.state.Config()
 	if cfg == nil {
@@ -449,7 +449,8 @@ func (s *Server) configuredSeatOfEndedSession(store beads.Store, id string) stri
 		return ""
 	}
 	identity := session.NamedSessionIdentityInfo(info)
-	if identity == "" || config.FindNamedSession(cfg, identity) == nil {
+	// FindNamedSession also answers to a shorthand, which can be another seat.
+	if named := config.FindNamedSession(cfg, identity); named == nil || named.QualifiedName() != identity {
 		return ""
 	}
 	return identity

@@ -233,11 +233,13 @@ func TestReapStaleBindingsClearsLegacyBindingWithClosedBead(t *testing.T) {
 	svc := NewServices(store).Bindings
 	ref := testConversationRef()
 
-	// Legacy binding: target session bead carries no stable session_name.
+	// Legacy binding: target session bead carries no stable session_name, so not
+	// even a configured identity gets it to a next session.
 	legacy, err := store.Create(beads.Bead{
-		Title:  "session legacy",
-		Type:   session.BeadType,
-		Labels: []string{session.LabelSession},
+		Title:    "session legacy",
+		Type:     session.BeadType,
+		Labels:   []string{session.LabelSession},
+		Metadata: map[string]string{session.NamedSessionIdentityMetadata: seatIdentity},
 	})
 	if err != nil {
 		t.Fatalf("create legacy session bead: %v", err)
@@ -266,7 +268,7 @@ func TestReapStaleBindingsClearsLegacyBindingWithClosedBead(t *testing.T) {
 	if err := store.Close(legacy.ID); err != nil {
 		t.Fatalf("close legacy session: %v", err)
 	}
-	stats, err = ReapStaleBindings(context.Background(), store, nil, testNow())
+	stats, err = ReapStaleBindings(context.Background(), store, seatConfigured, testNow())
 	if err != nil {
 		t.Fatalf("ReapStaleBindings (closed): %v", err)
 	}
