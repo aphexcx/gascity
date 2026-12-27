@@ -213,7 +213,7 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 	if options.discoverPackCommands {
 		materializePackCommandTreeForArgs(root, args, execStdout, stderr)
 	}
-	if os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && os.Getenv(optionalPackHookEnv) == "1" {
+	if commandFound := os.Getenv(optionalPackHookEnv); os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && commandFound != "" {
 		// Scope the opt-in to this invocation. A pack may itself call gc.
 		if err := os.Unsetenv(optionalPackHookEnv); err != nil {
 			fmt.Fprintf(stderr, "gc hook run: clearing optional pack marker: %v\n", err) //nolint:errcheck
@@ -222,6 +222,7 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 		if optionalPackHookMissing(root, args) {
 			return 0
 		}
+		_, _ = io.WriteString(stdout, commandFound) //nolint:errcheck // gc hook run takes it out again
 	}
 	lifecycleBinding := bindProductMetricsInvocationLifecycle(root, args, lifecycle)
 	classification := lifecycleBinding.classification

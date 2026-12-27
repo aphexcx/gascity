@@ -1080,6 +1080,8 @@ func TestStoppedCityJudgesNoConvergenceRoot(t *testing.T) {
 				const other = "gc-other"
 				store.prefix = other
 				cr.convergenceReqCh <- convergenceRequest{Command: "approve", BeadID: other, replyCh: make(chan convergenceReply, 1)}
+				// Left in the queue: carried out, it would judge the loop first.
+				cr.convergenceReqCh <- convergenceRequest{Command: "stop", BeadID: loop.ID, replyCh: make(chan convergenceReply, 1)}
 			}
 			useConvergenceStore(t, cr, store)
 
@@ -1160,6 +1162,390 @@ func TestCityStopLeavesTheConvergenceStep(t *testing.T) {
 	}
 }
 
+// queuedCommand is a convergence command that is in the queue when the city is
+// ordered to stop.
+type queuedCommand struct {
+	command, bead string
+	params        map[string]string
+	refusal       string // what gc refuses it for; "" for a command gc would carry out
+}
+
+// seedQueuedCommandLoops returns convergence loops for stoppedCityCommands: two
+// active ones that hold agent "busy" at the default limit, one in each other
+// state a command asks about, and their wisps.
+func seedQueuedCommandLoops(t *testing.T) beads.Store {
+	t.Helper()
+	var seed []beads.Bead
+	add := func(id, target, status string, state map[string]string) {
+		loop, wisp := dueConvergenceLoop(t, id, "3", convergence.GateModeCondition)
+		loop.Status = status
+		loop.Metadata[convergence.FieldTarget] = target
+		maps.Copy(loop.Metadata, state)
+		if loop.Metadata[convergence.FieldState] == convergence.StateActive {
+			wisp.Status = "open"
+		} else {
+			loop.Metadata[convergence.FieldActiveWisp] = ""
+			loop.Metadata[convergence.FieldLastProcessedWisp] = wisp.ID
+		}
+		seed = append(seed, loop, wisp)
+	}
+	ended := func(reason string) map[string]string {
+		return map[string]string{
+			convergence.FieldState:          convergence.StateTerminated,
+			convergence.FieldTerminalReason: reason,
+		}
+	}
+	add("gc-active", "busy", "in_progress", nil)
+	add("gc-due", "busy", "in_progress", nil)
+	add("gc-waiting", "free", "in_progress", map[string]string{
+		convergence.FieldState:         convergence.StateWaitingManual,
+		convergence.FieldWaitingReason: convergence.WaitManual,
+	})
+	add("gc-approved", "idle", "closed", ended(convergence.TerminalApproved))
+	add("gc-failed", "idle", "closed", ended(convergence.TerminalNoConvergence))
+	add("gc-failed-busy", "busy", "closed", ended(convergence.TerminalNoConvergence))
+	return beads.NewMemStoreFrom(0, seed, nil)
+}
+
+// stoppedCityCommands is a command of every kind that gc would carry out, and
+// one for every rule gc refuses a command by. The first are at the head of the
+// queue, where a loop that takes one more after the stop finds them.
+func stoppedCityCommands() []queuedCommand {
+	create := func(more map[string]string) map[string]string {
+		params := map[string]string{"formula": "test-formula", "target": "idle"}
+		maps.Copy(params, more)
+		return params
+	}
+	return []queuedCommand{
+		{command: "approve", bead: "gc-waiting"},
+		{command: "iterate", bead: "gc-waiting"},
+		{command: "stop", bead: "gc-active"},
+		{command: "stop", bead: "gc-due"},
+		{command: "retry", bead: "gc-failed"},
+		{command: "create", params: create(nil)},
+
+		{command: "approve", bead: "gc-active", refusal: `state is "active", expected "waiting_manual"`},
+		{command: "approve", bead: "gc-nowhere", refusal: "not found"},
+		{command: "approve", bead: "gc-waiting", params: map[string]string{"rig": "nowhere"}, refusal: "is not registered in this city"},
+		{command: "iterate", bead: "gc-active", refusal: `state is "active", expected "waiting_manual"`},
+		{command: "stop", bead: "gc-approved", refusal: `cannot stop bead "gc-approved"`},
+		{command: "retry", bead: "gc-waiting", refusal: `state is "waiting_manual", expected "terminated"`},
+		{command: "retry", bead: "gc-approved", refusal: "approved loops cannot be retried"},
+		{command: "retry", bead: "gc-failed-busy", refusal: "per-agent limit reached (2/2 active loops)"},
+		{command: "create", params: create(map[string]string{"target": "busy"}), refusal: "per-agent limit reached (2/2 active loops)"},
+		{command: "create", params: create(map[string]string{"formula": ""}), refusal: "formula is required"},
+		{command: "create", params: create(map[string]string{"gate_mode": "guess"}), refusal: "guess"},
+		{command: "create", params: create(map[string]string{"trigger": "guess"}), refusal: "guess"},
+		{command: "dance", bead: "gc-active", refusal: `unknown convergence command: "dance"`},
+	}
+}
+
+// beadLines returns every bead of store as text, in the order of their ids.
+func beadLines(t *testing.T, store beads.Store) []string {
+	t.Helper()
+	var lines []string
+	for _, b := range allBeads(t, store) {
+		lines = append(lines, fmt.Sprintf("%s %s %s %v", b.ID, b.Type, b.Status, b.Metadata))
+	}
+	slices.Sort(lines)
+	return lines
+}
+
+// TestStoppedCityAnswersQueuedCommands is a city ordered to stop in the demand
+// build of a tick, with convergence commands in the queue by then. Each command
+// gets one answer: the refusal it would have got, or that the city is stopping
+// and that it can be sent again. None is carried out, not even the stop of a
+// loop whose wisp has closed, which would judge that loop first.
+//
+// The tick is the one run makes before its loop, after which run ends without
+// looking at the queue, or one of the loop, after which Go picks the stop or a
+// command at random.
+func TestStoppedCityAnswersQueuedCommands(t *testing.T) {
+	for _, inLoop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in the loop=%t", inLoop), func(t *testing.T) {
+			t.Setenv(fsPressureThresholdEnv, "100")
+			withConvergenceSettleBudget(t, stopSweepWait)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			store := seedQueuedCommandLoops(t)
+			commands := stoppedCityCommands()
+			replies := make([]chan convergenceReply, len(commands))
+
+			cr := newStopSweepCity(t, store, events.NewFake())
+			cr.convergenceReqCh = make(chan convergenceRequest, len(commands))
+			cr.pokeCh = make(chan struct{}, 1)
+			var started, stopped bool // run's goroutine only
+			cr.onStarted = func() {
+				started = true
+				if inLoop {
+					cr.pokeCh <- struct{}{}
+				} else {
+					cr.configDirty.Store(true)
+				}
+			}
+			var before []string
+			cr.buildFn = func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+				if started && !stopped {
+					stopped = true
+					if err := store.Close("gc-due-wisp"); err != nil {
+						t.Errorf("closing the due loop's wisp: %v", err)
+					}
+					before = beadLines(t, store)
+					for i, c := range commands {
+						replies[i] = make(chan convergenceReply, 1)
+						cr.convergenceReqCh <- convergenceRequest{Command: c.command, BeadID: c.bead, User: "someone", Params: c.params, replyCh: replies[i]}
+					}
+					cancel()
+				}
+				return DesiredStateResult{State: map[string]TemplateParams{}}
+			}
+
+			ran := make(chan struct{})
+			go func() {
+				defer close(ran)
+				cr.run(ctx)
+			}()
+			waitFor(t, ran, 6*stopSweepWait, "run() returning after the stop")
+			if !stopped {
+				t.Fatal("the city was not stopped in a tick's demand build")
+			}
+
+			for i, c := range commands {
+				want := c.refusal
+				if want == "" {
+					want = "send it again"
+				}
+				select {
+				case reply := <-replies[i]:
+					if !strings.Contains(reply.Error, want) || len(reply.Result) != 0 {
+						t.Errorf("%s %s %v: answered (%q, %s), want an error with %q", c.command, c.bead, c.params, reply.Error, reply.Result, want)
+					}
+				default:
+					t.Errorf("%s %s %v: no answer, want an error with %q", c.command, c.bead, c.params, want)
+				}
+			}
+			if after := beadLines(t, store); !slices.Equal(after, before) {
+				t.Errorf("the stopped city changed its store:\n got %s\nwant %s", strings.Join(after, "\n     "), strings.Join(before, "\n     "))
+			}
+		})
+	}
+}
+
+// withConvergenceSettleBudget overrides how long a stopping city waits for the
+// checks of its queued commands, for the duration of a test.
+func withConvergenceSettleBudget(t *testing.T, budget time.Duration) {
+	t.Helper()
+	prev := convergenceSettleBudget
+	convergenceSettleBudget = budget
+	t.Cleanup(func() { convergenceSettleBudget = prev })
+}
+
+// silentStore is a city's store that stops answering reads of one bead.
+type silentStore struct {
+	beads.Store
+
+	bead    string
+	silent  atomic.Bool
+	asked   atomic.Int32 // reads of any bead begun while silent
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *silentStore) Get(id string) (beads.Bead, error) {
+	if s.silent.Load() {
+		s.asked.Add(1)
+		if id == s.bead {
+			close(s.entered)
+			<-s.release
+		}
+	}
+	return s.Store.Get(id)
+}
+
+// TestCityStopIsNotHeldUpByQueuedCommands is a city stopped with two commands
+// in the queue and a store that does not answer the question about the first.
+// Both callers are told to send theirs again, the second without a question,
+// and the sessions are stopped while the read is still in flight. The city's
+// storage binding is closed, and run returns, only after that read, as
+// TestCityStopStopsSessionsWhileALaneReadIsInFlight has it for the lanes.
+func TestCityStopIsNotHeldUpByQueuedCommands(t *testing.T) {
+	withConvergenceSettleBudget(t, 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &silentStore{
+		Store: seedQueuedCommandLoops(t), bead: "gc-active",
+		entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	cr := newStopSweepCity(t, store, events.NewFake())
+	witness := &sessionStopWitness{Provider: cr.sp, reached: make(chan struct{})}
+	cr.sp = witness
+	cr.od = &recordingOrderDispatcher{onDrain: func() { witness.drained.Store(true) }}
+	closed := make(chan struct{})
+	cr.storageRoutes = &storageRoutes{closers: []io.Closer{closeSignal(closed)}}
+	cr.convergenceReqCh = make(chan convergenceRequest, 2)
+	replies := make(chan convergenceReply, 2)
+	cr.onStarted = func() {
+		store.silent.Store(true)
+		for range cap(replies) {
+			cr.convergenceReqCh <- convergenceRequest{Command: "approve", BeadID: "gc-active", replyCh: replies}
+		}
+		cancel()
+	}
+
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		cr.run(ctx)
+	}()
+	waitFor(t, store.entered, 6*stopSweepWait, "the question about the first command")
+	select {
+	case <-witness.reached:
+	case <-time.After(stopSweepWait):
+		t.Error("the sessions' stop was not reached while the store kept silent")
+	}
+	for range cap(replies) {
+		select {
+		case reply := <-replies:
+			if reply.Error != convergenceStoppingReply {
+				t.Errorf("answered %q, want %q", reply.Error, convergenceStoppingReply)
+			}
+		default:
+			t.Error("a queued command has no answer although the sessions are being stopped")
+		}
+	}
+	select {
+	case <-ran:
+		t.Error("run() returned while a read of the city's store was in flight")
+	case <-closed:
+		t.Error("the city's storage binding was closed while a read of the city's store was in flight")
+	case <-time.After(stopSweepHeld):
+	}
+	close(store.release)
+	waitFor(t, ran, stopSweepWait, "run() returning once the read was released")
+	if asked := store.asked.Load(); asked != 1 {
+		t.Errorf("the stopping city read %d beads by id, want 1: only the first command's", asked)
+	}
+}
+
+// TestQueuedCommandsAfterTheStoreIsGone is a run loop that ends when the city's
+// store is no longer its own to ask: in a forced stop, after which the
+// supervisor takes the store away whether or not run has returned, and after a
+// shutdown() from outside run has closed the storage binding.
+func TestQueuedCommandsAfterTheStoreIsGone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(cr *CityRuntime)
+	}{
+		{"forced stop", func(cr *CityRuntime) {
+			cr.forceStopShutdown = &atomic.Bool{}
+			cr.forceStopShutdown.Store(true)
+		}},
+		{"already shut down", (*CityRuntime).shutdown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withConvergenceSettleBudget(t, stopSweepWait)
+			cr, _ := setupConvergenceRuntime(t)
+			store := &silentStore{Store: seedQueuedCommandLoops(t)}
+			useConvergenceStore(t, cr, store)
+			tc.stop(cr)
+			store.silent.Store(true)
+			replies := make(chan convergenceReply, 1)
+			cr.convergenceReqCh <- convergenceRequest{Command: "approve", BeadID: "gc-active", replyCh: replies}
+
+			cr.settleConvergenceRequests()
+			if reply := <-replies; reply.Error != convergenceStoppingReply {
+				t.Errorf("answered %q, want %q", reply.Error, convergenceStoppingReply)
+			}
+			if asked := store.asked.Load(); asked != 0 {
+				t.Errorf("the stopping city read %d beads, want 0", asked)
+			}
+		})
+	}
+}
+
+// TestStoppedCityWithoutConvergence is a command queued in a city that has no
+// convergence scopes: one that ended before it set them up can take the command
+// later, one without a bead store never can.
+func TestStoppedCityWithoutConvergence(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		store beads.Store
+		want  string
+	}{
+		{"not set up yet", beads.NewMemStore(), convergenceStoppingReply},
+		{"no bead store", nil, errNoConvergence.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withConvergenceSettleBudget(t, stopSweepWait)
+			cr, _ := setupConvergenceRuntime(t)
+			cr.convScopes = nil
+			cr.standaloneCityStore = tc.store
+			replies := make(chan convergenceReply, 1)
+			cr.settleConvergenceRequests(convergenceRequest{Command: "approve", BeadID: "gc-loop", replyCh: replies})
+			if reply := <-replies; reply.Error != tc.want {
+				t.Errorf("answered %q, want %q", reply.Error, tc.want)
+			}
+		})
+	}
+}
+
+// TestInterruptedReconcileKeepsTheAgentLimit is a command that would start one
+// more loop for an agent at its limit, taken up after a reconcile that did not
+// get to fill the scope's index: the city was stopped inside it, or the loops
+// could not be listed. The limit holds, and the scope's next reconcile fills
+// the index as ever.
+func TestInterruptedReconcileKeepsTheAgentLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stopped bool // the stop comes in the reconcile's first read of a loop
+	}{
+		{"city stopped", true},
+		{"loops not listed", false},
+	} {
+		for _, req := range []convergenceRequest{
+			{Command: "create", Params: map[string]string{"formula": "test-formula", "target": "busy"}},
+			{Command: "retry", BeadID: "gc-failed-busy"},
+		} {
+			t.Run(tc.name+"/"+req.Command, func(t *testing.T) {
+				t.Setenv(fsPressureThresholdEnv, "100")
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				backing := seedQueuedCommandLoops(t)
+				cr, _ := setupConvergenceRuntime(t)
+				useConvergenceStore(t, cr, newStopLoopStore(backing, "Get", "gc-", false, cancel))
+				scope := hqScope(t, cr)
+				scope.needsStartupReconcile = true
+				if !tc.stopped {
+					scope.store = convergenceListErrorStore{Store: backing, err: errors.New("injected list failure")}
+				}
+
+				tickOnce(ctx, cr)
+
+				if stopped := ctx.Err() != nil; stopped != tc.stopped || !scope.needsStartupReconcile {
+					t.Fatalf("after the tick: stopped %t, marked for a reconcile %t; want %t and true", stopped, scope.needsStartupReconcile, tc.stopped)
+				}
+				before := beadLines(t, backing)
+				if reply := cr.handleConvergenceRequest(ctx, req); !strings.Contains(reply.Error, "per-agent limit reached (2/2 active loops)") {
+					t.Errorf("answered (%q, %s), want the refusal of the limit", reply.Error, reply.Result)
+				}
+				if after := beadLines(t, backing); !slices.Equal(after, before) {
+					t.Errorf("the command changed the store:\n got %s\nwant %s", strings.Join(after, "\n     "), strings.Join(before, "\n     "))
+				}
+
+				scope.store = backing
+				cr.convergenceTick(t.Context())
+				if scope.needsStartupReconcile {
+					t.Error("the scope is still marked after a whole reconcile")
+				}
+				want := map[string]string{"gc-active": "busy", "gc-due": "busy", "gc-waiting": "free"}
+				if got := scope.adapter.activeIndex; !maps.Equal(got, want) {
+					t.Errorf("the next reconcile filled the index with %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
 // TestCityStopInTheCleanupsLastTicket is a stop that leaves the cleanup nothing
 // to skip: the pass ran whole, and the log and the tick's trace say so.
 func TestCityStopInTheCleanupsLastTicket(t *testing.T) {
@@ -1188,6 +1574,66 @@ func TestCityStopInTheCleanupsLastTicket(t *testing.T) {
 	}
 	if strings.Contains(logged.String(), "ordered to stop") {
 		t.Errorf("a cleanup that ran whole says that the stop cut its counts short:\n%s", logged.String())
+	}
+}
+
+// TestCityStopInTheCleanupsLastPermittedTicket is a stop during a deletion in a
+// sweep that may delete only so many tickets in one pass. When that was the
+// last one it might delete, the stop kept it from nothing: the pass ran whole.
+// When it was not, the pass was cut short.
+func TestCityStopInTheCleanupsLastPermittedTicket(t *testing.T) {
+	const tickets = 3
+	for _, sweep := range []string{"orphans", "sessions"} {
+		for _, batchCap := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s/cap=%d", sweep, batchCap), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				now := time.Now()
+				var seed []beads.Bead
+				for i := 1; i <= tickets; i++ {
+					id := fmt.Sprintf("last-%02d", i)
+					if sweep == "sessions" {
+						seed = append(seed, closedSessionPurgeBead(id, "session", now.Add(-2*infraSessionPurgeAgeDefault)))
+					} else {
+						seed = append(seed, makeGCOrphanWisp(id, now.Add(-stopLoopCleanupTTL-time.Hour), "gone-root"))
+					}
+				}
+				store := newStopLoopStore(beads.NewMemStoreFrom(0, seed, nil), "Delete", "last-", false, cancel)
+				graph, ledger := beads.GraphStore{Store: store}, beads.SessionStore{}
+				if sweep == "sessions" {
+					t.Setenv("GC_INFRA_SESSION_PURGE_AGE", "")
+					prev := wispGCSessionPurgeBatchCap
+					wispGCSessionPurgeBatchCap = batchCap
+					t.Cleanup(func() { wispGCSessionPurgeBatchCap = prev })
+					graph, ledger = beads.GraphStore{Store: beads.NewMemStore()}, beads.SessionStore{Store: store}
+				} else {
+					withReapOrphansEnforced(t, true)
+					withReapOrphanBatchCap(t, batchCap)
+				}
+				var logged bytes.Buffer
+				prevLog := log.Writer()
+				log.SetOutput(&logged)
+				defer log.SetOutput(prevLog)
+
+				pass := newTickPass(ctx)
+				purged, err := newWispGC(time.Hour, stopLoopCleanupTTL, 0).runGC(pass, graph, ledger, beads.MailStore{}, now)
+				log.SetOutput(prevLog)
+
+				if handled, _ := store.counts(); purged != 1 || handled != 1 || err != nil || ctx.Err() == nil {
+					t.Fatalf("runGC = (%d, %v) with %d deletions, stop %v; want one deletion with the stop in it", purged, err, handled, ctx.Err())
+				}
+				want, wantLine := TraceOutcomeComplete, false
+				if batchCap > 1 {
+					want, wantLine = TraceOutcomePartial, true
+				}
+				if got := pass.outcome(); got != want {
+					t.Errorf("the pass ends as %s, want %s", got, want)
+				}
+				if line := strings.Contains(logged.String(), "ordered to stop"); line != wantLine {
+					t.Errorf("the log says that the stop cut the pass short: %t, want %t:\n%s", line, wantLine, logged.String())
+				}
+			})
+		}
 	}
 }
 

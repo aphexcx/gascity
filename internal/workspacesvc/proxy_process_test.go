@@ -1,12 +1,15 @@
 package workspacesvc
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -107,7 +110,7 @@ func setHelperPassthrough(t *testing.T) {
 }
 
 func TestProxyProcessMarksUnforwardedRequest(t *testing.T) {
-	p := &proxyProcessInstance{}
+	p := &proxyProcessInstance{log: log.New(io.Discard, "", 0)}
 	rec := httptest.NewRecorder()
 	p.HandleHTTP(rec, httptest.NewRequest(http.MethodPost, "/publish", nil), "/publish")
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("X-GC-Proxy-Not-Forwarded") != "true" {
@@ -123,6 +126,51 @@ func TestProxyProcessMarksUnforwardedRequest(t *testing.T) {
 	p.HandleHTTP(rec, httptest.NewRequest(http.MethodPost, "/publish", nil), "/publish")
 	if rec.Code != http.StatusBadGateway || rec.Header().Get("X-GC-Proxy-Not-Forwarded") != "true" {
 		t.Fatalf("dial refusal: HTTP %d headers %v", rec.Code, rec.Header())
+	}
+}
+
+// Anybody may be able to call a directly published service. What such a caller
+// hears of a failure names nothing of this host. The status and the log keep it.
+func TestProxyProcessKeepsAFailureFromItsCaller(t *testing.T) {
+	const path = "/tmp/gcsvc-501/0a1b2c3d"
+	dialErr := &net.OpError{Op: "dial", Net: "unix", Addr: &net.UnixAddr{Name: path + "/chat.sock", Net: "unix"}, Err: syscall.ENOENT}
+	for _, tc := range []struct {
+		name     string
+		status   Status
+		wantCode int
+		wantLog  int
+	}{
+		{"it could not be started", Status{State: "degraded", LocalState: "degraded", Reason: "make socket directory " + path + ": not a directory"}, http.StatusServiceUnavailable, 0},
+		{"it cannot be reached", Status{State: "ready", LocalState: "ready"}, http.StatusBadGateway, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged bytes.Buffer
+			svc := config.Service{Name: "chat", Kind: "proxy_process", PublishMode: "direct"}
+			rt := &testRuntime{cityPath: t.TempDir(), cityName: "test-city", cfg: &config.City{}, logTo: &logged}
+			mgr := NewManager(rt)
+			mgr.entries["chat"] = newEntry(svc, tc.status, &proxyProcessInstance{
+				rt: rt, svc: svc, log: newServiceLog(rt), cmd: &exec.Cmd{}, status: tc.status,
+				transport: &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, dialErr }},
+			})
+			for range 3 {
+				rec := httptest.NewRecorder()
+				if !mgr.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/svc/chat/x", nil)) {
+					t.Fatal("the call was not routed")
+				}
+				if body := strings.TrimSpace(rec.Body.String()); rec.Code != tc.wantCode || body != "service unavailable" {
+					t.Errorf("answer = HTTP %d %q, want %d and no detail", rec.Code, body, tc.wantCode)
+				}
+				if got := rec.Header().Get(proxyNotForwardedHeader); got != "true" {
+					t.Errorf("%s = %q, want true", proxyNotForwardedHeader, got)
+				}
+			}
+			if got := strings.Count(logged.String(), "service chat did not answer a call: "+dialErr.Error()); got != tc.wantLog {
+				t.Errorf("the failure is in the log %d times, want %d:\n%s", got, tc.wantLog, logged.String())
+			}
+			if status, _ := mgr.Get("chat"); status.Reason != tc.status.Reason {
+				t.Errorf("reason in the status = %q, want %q", status.Reason, tc.status.Reason)
+			}
+		})
 	}
 }
 

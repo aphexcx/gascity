@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -80,6 +81,13 @@ func (rt *serviceRuntime) Poke() {
 	case rt.cr.pokeCh <- struct{}{}:
 	default:
 	}
+}
+
+// LogWriter is the city runtime's own output. Under a supervisor in the
+// foreground that is the terminal and supervisor.log, where the standard logger
+// writes to the terminal alone.
+func (rt *serviceRuntime) LogWriter() io.Writer {
+	return rt.cr.stderr
 }
 
 // RaiseAlarm mails the alarm to [session] park_alert_to. Without a recipient or
