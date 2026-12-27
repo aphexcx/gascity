@@ -1722,7 +1722,7 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			if closed(handoff.ID) {
 				t.Error("a preview closed the handoff")
 			}
-			out := sessionStartContextForTest(t, "conv-start")
+			out := sessionStartContextForTest(t)
 			// The line before the hook context carries the time.
 			_, wantContext, _ := strings.Cut(out, "<system-reminder>")
 			if _, got, _ := strings.Cut(preview, "<system-reminder>"); got != wantContext {
@@ -1775,7 +1775,7 @@ func TestSessionStartWithAnUnreadableConfig(t *testing.T) {
 	task := mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: strings.Repeat("One line.\n", 1_500), Type: "task", Assignee: "worker"})
 	handoff := f.createAutoHandoff(t)
 	writeCatalogFile(t, f.city, "city.toml", "[workspace\n")
-	out := sessionStartContextForTest(t, "conv-start")
+	out := sessionStartContextForTest(t)
 	visible := shownHookCharactersForTest(out)
 	if !strings.Contains(visible, formatWispStepPointer(&task)) || !strings.Contains(visible, "- "+handoff.ID+" ") {
 		t.Errorf("want the ticket's pointer and the handoff in view (output %d bytes):\n%.600s", len(out), out)
@@ -1795,7 +1795,7 @@ func TestSessionStartWithHookTextNewCountsBytes(t *testing.T) {
 	text := strings.TrimSpace(strings.Repeat("Строка\n", 6_000/7))
 	mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: text, Type: "task", Assignee: "worker"})
 	handoff := f.createAutoHandoff(t)
-	if out := sessionStartContextForTest(t, "conv-start"); !strings.Contains(out, text) || !strings.Contains(out, "- "+handoff.ID+" ") {
+	if out := sessionStartContextForTest(t); !strings.Contains(out, text) || !strings.Contains(out, "- "+handoff.ID+" ") {
 		t.Errorf("want the ticket's whole text and the handoff (output %d bytes):\n%.600s", len(out), out)
 	}
 	if b, err := f.store.Get(handoff.ID); err != nil || b.Status != "open" {
@@ -1820,7 +1820,7 @@ func TestSessionStartCutsALongTaskOnlyForMail(t *testing.T) {
 				want = formatWispStepPointer(&task) + formatInjectOutput([]mail.Message{ordinary})
 			}
 			want = strings.TrimRight(want, "\n") // as the hook's JSON has it
-			if out := sessionStartContextForTest(t, "conv-start"); !strings.HasSuffix(out, want) || len(out) > len(want)+200 {
+			if out := sessionStartContextForTest(t); !strings.HasSuffix(out, want) || len(out) > len(want)+200 {
 				t.Errorf("SessionStart output of %d bytes, want a beacon and these %d:\n%.600s", len(out), len(want), out)
 			}
 		})
@@ -1875,9 +1875,9 @@ func refuseWispTypeForTest(t *testing.T) {
 
 // sessionStartContextForTest runs the managed startup hook and returns the
 // context it hands to the model.
-func sessionStartContextForTest(t *testing.T, hookSessionID string) string {
+func sessionStartContextForTest(t *testing.T) string {
 	t.Helper()
-	return hookContextForTest(t, runPrimeHookForTest(t, hookSessionID))
+	return hookContextForTest(t, runPrimeHookForTest(t, "conv-start"))
 }
 
 // previewSessionStartForTest is sessionStartContextForTest for a caller that
