@@ -264,12 +264,27 @@ def save(st):
         json.dump(st, f, indent=2)
     os.replace(tmp, state_path)
 
+def refuse(message):
+    sys.stderr.write(f"Error: {message}\n")
+    sys.exit(1)
+
+# emit prints what where, dolt show and sql answer. Only they know bd's JSON
+# envelope here: gc cannot read a store through it, so a city that runs with it
+# is one that reads its own records in process.
+def emit(answer):
+    if os.environ.get("BD_JSON_ENVELOPE") == "1":
+        answer = {"data": answer, "schema_version": 1}
+    elif isinstance(answer, dict):
+        answer = {**answer, "schema_version": 1}
+    print(json.dumps(answer))
+
 raw_args = sys.argv[1:]
 args = []
 json_out = False
 actor_flag = ""
 readonly = False
-chosen_dir = False
+chosen = {}
+use_global = False
 i = 0
 while i < len(raw_args):
     a = raw_args[i]
@@ -280,22 +295,16 @@ while i < len(raw_args):
         i += 1
     elif a.startswith("--actor="):
         actor_flag = a.split("=", 1)[1]
-    elif a in ("-C", "--directory", "--db") and i + 1 < len(raw_args):
+    elif a in ("-C", "--directory", "--db", "--database", "--dolt-auto-commit") and i + 1 < len(raw_args):
         i += 1
-        if a == "--db":
-            state_path = raw_args[i]
-        else:
-            chosen_dir = True
-            state_path = os.path.join(raw_args[i], ".beads", "bd-state.json")
-    elif a in ("--database", "--dolt-auto-commit") and i + 1 < len(raw_args):
-        i += 1
-    elif a.startswith("--db="):
-        state_path = a.split("=", 1)[1]
+        chosen["--directory" if a == "-C" else a] = raw_args[i]
+    elif a.startswith(("--directory=", "--db=", "--database=", "--dolt-auto-commit=")):
+        chosen[a.split("=", 1)[0]] = a.split("=", 1)[1]
     elif a == "--readonly":
         readonly = True
-    elif a.startswith(("--directory=", "--database=", "--dolt-auto-commit=")):
-        pass
-    elif a in ("--sandbox", "--no-color", "--quiet", "-q", "--verbose", "-v", "--global", "--ignore-schema-skew"):
+    elif a.split("=", 1)[0] == "--global":
+        use_global = a != "--global=false"
+    elif a.split("=", 1)[0] in ("--sandbox", "--no-color", "--quiet", "-q", "--verbose", "-v", "--ignore-schema-skew"):
         pass
     else:
         args.append(a)
@@ -306,6 +315,53 @@ if not args:
 
 cmd = {"done": "close"}.get(args[0], args[0])
 fail_if("everything")
+
+# The ledger the flags choose, as bd 1.4.0 chooses it on an embedded store, on a
+# proxied one, and on a server several projects share. A path to a database wins
+# over a directory. A --db value that is no path names a database.
+store_mode = os.environ.get("BD_TEST_STORE", "embedded")
+where_dir = beads_dir
+if chosen.get("--directory"):
+    where_dir = os.path.join(chosen["--directory"], ".beads")
+    state_path = os.path.join(where_dir, "bd-state.json")
+database = chosen.get("--database", "")
+db = chosen.get("--db", "")
+if db and "/" not in db and not os.path.exists(db):
+    database = db
+elif db:
+    state_path = os.path.join(db, "bd-state.json") if os.path.isdir(db) else db
+    where_dir = os.path.dirname(state_path)
+
+# where and dolt show open no store: they follow a path, and answer for the
+# configured database when a flag gives only the name of one.
+if cmd == "where":
+    fail_if("where")
+    emit({"path": where_dir, "database_path": os.path.join(where_dir, "embeddeddolt" if store_mode == "embedded" else "dolt")})
+    sys.exit(0)
+
+if args[:2] == ["dolt", "show"]:
+    emit({"backend": "dolt", "database": "beads", "embedded": store_mode == "embedded"})
+    sys.exit(0)
+
+# Every other command opens the database that was named, where its mode has one.
+if use_global:
+    if store_mode != "shared":
+        refuse("--global requires shared-server mode")
+    database = "beads_global"
+elif database and store_mode != "proxied":
+    refuse("--database (or a --db value naming a database) is only supported in proxied-server mode")
+if database.lower() not in ("", "beads"):
+    state_path = os.path.join(os.path.dirname(state_path), f"bd-state-{database}.json")
+
+if cmd == "sql":
+    fail_if("sql")
+    if store_mode == "embedded":
+        refuse("'bd sql' is not yet supported in embedded mode")
+    if args[1:] != ["SELECT DATABASE() AS name"]:
+        refuse(f"the stand-in knows no such query: {args[1:]}")
+    emit([{"name": database or "beads"}])
+    sys.exit(0)
+
 st = load()
 writes = cmd in ("close", "update", "create", "comment") or args[:2] == ["comments", "add"]
 if readonly and writes:
@@ -339,15 +395,6 @@ if cmd == "show":
 
 if cmd == "query":
     print("[]")
-    sys.exit(0)
-
-if cmd == "where":
-    fail_if("where")
-    print(json.dumps({"path": os.path.dirname(state_path) if chosen_dir else beads_dir}))
-    sys.exit(0)
-
-if args[:2] == ["dolt", "show"]:
-    print(json.dumps({"backend": "dolt", "database": "beads"}))
     sys.exit(0)
 
 if cmd == "list":

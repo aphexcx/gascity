@@ -83,20 +83,42 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 	return nil
 }
 
-// bdArgsNameAnotherLedger reports whether a bd argv names a database that is not
-// known to be the one of the scope gc resolved. A directory names the same one
-// when bd itself finds that store from there.
-func bdArgsNameAnotherLedger(cityPath string, target execStoreTarget, bdPath string, bdArgs, env []string) (bool, error) {
-	if bdOwnerLabelDatabaseOverride(bdArgs, nil, true) {
-		return true, nil
-	}
-	dir := strings.TrimSpace(extractBdDirectoryFlag(bdArgs))
-	if dir == "" {
+// bdSelectorsNameAnotherLedger reports whether the selectors the ledger runs
+// with (bdDatabaseSelectors) name a store that bd does not find to be the one of
+// the scope gc resolved. It asks bd nothing when they name no store. env is the
+// ledger's own.
+func bdSelectorsNameAnotherLedger(cityPath string, target execStoreTarget, bdPath string, selectors, env []string) (bool, error) {
+	store, database := bdSelectorsNameStore(selectors)
+	if !store {
 		return false, nil
 	}
 	runner := &bdWatchRunner{bdPath: bdPath, dir: target.ScopeRoot, env: env, cityPath: cityPath, scopeRoot: target.ScopeRoot, stderr: io.Discard}
-	same, err := bdOwnerLabelDirectoryMatchesScope(context.Background(), runner.run, target.ScopeRoot, dir, env)
+	same, err := bdSelectorsMatchScope(context.Background(), runner.run, target.ScopeRoot, selectors, database, env)
 	return !same, err
+}
+
+// bdSelectorsNameStore reports whether database selectors name a store at all,
+// and whether one does with a database flag and not only with a directory. The
+// other selectors say how bd opens a store, not which one.
+func bdSelectorsNameStore(selectors []string) (store, database bool) {
+	directory, global := false, false
+	for i := 0; i < len(selectors); i++ {
+		name, value, _ := strings.Cut(selectors[i], "=")
+		switch name {
+		case "-C", "--directory":
+			directory = true
+			i++
+		case "--db", "--database":
+			database = true
+			i++
+		case "--dolt-auto-commit":
+			i++
+		case "--global":
+			global = flagIsOn(value)
+		}
+	}
+	database = database || global
+	return directory || database, database
 }
 
 // holders returns the live sessions of this city that hold a ticket, and a

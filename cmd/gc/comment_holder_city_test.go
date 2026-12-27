@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -133,27 +134,230 @@ func TestCommentHolderIsLookedForInTheTicketsCity(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
 			}
-			if got := len(c.ledger.loadState(t).Comments["t-far"]); got != 1 {
-				t.Fatalf("comments saved on the ticket = %d, want 1", got)
-			}
-			for city, env := range map[string]*commentNoticeTestEnv{"the commenter's": c.near, "the ticket's": c.far} {
-				if msgs := env.messageBeads(t); len(msgs) != 0 {
-					t.Errorf("notices in %s city = %+v, want none", city, msgs)
+			requireCommentToldNobody(t, c.near, c.far, c.ledger, stderr)
+		})
+	}
+}
+
+// requireCommentToldNobody checks a comment from near on far's ticket t-far, in
+// ledger: it is saved, no session of either city hears of it, nothing marks the
+// ticket, and the commenter reads that the ticket may be another city's.
+func requireCommentToldNobody(t *testing.T, near, far, ledger *commentNoticeTestEnv, stderr string) {
+	t.Helper()
+	if got := len(ledger.loadState(t).Comments["t-far"]); got != 1 {
+		t.Fatalf("comments saved on the ticket = %d, want 1", got)
+	}
+	for city, env := range map[string]*commentNoticeTestEnv{"the commenter's": near, "the ticket's": far} {
+		if msgs := env.messageBeads(t); len(msgs) != 0 {
+			t.Errorf("notices in %s city = %+v, want none", city, msgs)
+		}
+		if evts := env.eventsOfType(t, events.BeadCommented); len(evts) != 0 {
+			t.Errorf("bead.commented events in %s city = %+v, want none", city, evts)
+		}
+	}
+	if len(far.notifyCalls) != 0 {
+		t.Errorf("asked to wake %+v, want nobody", far.notifyCalls)
+	}
+	for key := range ledger.loadState(t).Beads["t-far"].Metadata {
+		if strings.HasPrefix(key, "gc.comment") {
+			t.Errorf("the ticket was marked with %s", key)
+		}
+	}
+	if !strings.Contains(stderr, "t-far") || !strings.Contains(stderr, "another city") {
+		t.Errorf("stderr = %q, want it to say that the ticket is another city's", stderr)
+	}
+}
+
+// setupHandClaimedElsewhere makes two cities with a live session "worker" each,
+// and far's ticket t-far, claimed by hand under that name: neither its claim nor
+// a label says whose it is. The shell is near's.
+func setupHandClaimedElsewhere(t *testing.T, comments ...testFakeComment) (near, far *commentNoticeTestEnv) {
+	t.Helper()
+	state := heldTicketState("t-far", comments...)
+	state.Beads["t-far"] = makeFakeWorkRecord("t-far", "in_progress", "worker", "")
+	far = setupCommentNoticeCity(t, true, state)
+	far.ownLedgerFile(t)
+	return setupSecondCity(t, far), far
+}
+
+// TestCommentCityIsReadPastTheCommentsOwnFlags names the other city's ledger
+// behind a flag that only a comment has.
+func TestCommentCityIsReadPastTheCommentsOwnFlags(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "comment.md")
+	if err := os.WriteFile(file, []byte("for the holder only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, args := range map[string]struct{ own, text []string }{
+		"--author": {[]string{"--author", "reviewer"}, []string{"for the holder only"}},
+		"-a":       {[]string{"-a", "reviewer"}, []string{"for the holder only"}},
+		"-f":       {[]string{"-f", file}, nil},
+		"--file":   {[]string{"--file", file}, nil},
+	} {
+		for caller, session := range map[string]string{
+			"another session of this city":    "sess-near-caller",
+			"this city's session of the name": "sess-near-worker",
+		} {
+			t.Run(name+", by "+caller, func(t *testing.T) {
+				near, far := setupHandClaimedElsewhere(t)
+				argv := slices.Concat([]string{"comments", "add", "t-far"}, args.own, []string{"-C", far.cityDir}, args.text)
+				code, stderr := near.bdAs(t, session, "somebody", argv...)
+				if code != 0 {
+					t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
 				}
-				if evts := env.eventsOfType(t, events.BeadCommented); len(evts) != 0 {
-					t.Errorf("bead.commented events in %s city = %+v, want none", city, evts)
+				requireCommentToldNobody(t, near, far, far, stderr)
+			})
+		}
+	}
+}
+
+// TestCloseCityIsReadPastTheClosesOwnFlags does the same with the closes gc hands
+// on with flags bd accepts and its help does not print.
+func TestCloseCityIsReadPastTheClosesOwnFlags(t *testing.T) {
+	for _, closing := range []string{"done t-far --comment did", "done t-far --message did", "done t-far -m did", "done t-far --resolution did", "duplicate t-far --of t-other", "supersede t-far --with t-other"} {
+		t.Run(closing, func(t *testing.T) {
+			near, far := setupHandClaimedElsewhere(t, commentBy("t-far", "c-1", "reviewer", "for the holder only"))
+			code, stderr := near.bdAs(t, "sess-near-worker", "worker", append(strings.Fields(closing), "-C", far.cityDir)...)
+			if code != 0 {
+				t.Errorf("close exit = %d, want it to pass like any other session's; stderr=%q", code, stderr)
+			}
+			if got := far.shownRecord(t, "t-far"); got != "" {
+				t.Errorf("gc.comments_shown = %q: the holder's record was written for a session of another city", got)
+			}
+		})
+	}
+}
+
+// TestCommentThroughAFlagForTheCitysOwnLedger reaches a ticket claimed without
+// gc's hook through each flag that can name the ledger it is in anyway.
+func TestCommentThroughAFlagForTheCitysOwnLedger(t *testing.T) {
+	beadsDir := func(env *commentNoticeTestEnv) string { return filepath.Join(env.cityDir, ".beads") }
+	elsewhere := t.TempDir()
+	if err := os.Mkdir(filepath.Join(elsewhere, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		store    string
+		envelope string
+		flags    func(*commentNoticeTestEnv) []string
+	}{
+		"--db with its path":              {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"--db", beadsDir(e)} }},
+		"--db= with its path":             {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"--db=" + beadsDir(e)} }},
+		"--db with its path, proxied":     {"proxied", "", func(e *commentNoticeTestEnv) []string { return []string{"--db", beadsDir(e)} }},
+		"--db with its name":              {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--db", "beads"} }},
+		"--database":                      {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--database", "beads"} }},
+		"--database in capitals":          {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--database", "BEADS"} }},
+		"-C and --database":               {"proxied", "", func(e *commentNoticeTestEnv) []string { return []string{"-C", e.cityDir, "--database", "beads"} }},
+		"--db after -C elsewhere":         {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"-C", elsewhere, "--db", beadsDir(e)} }},
+		"--db before -C elsewhere":        {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"--db", beadsDir(e), "-C", elsewhere} }},
+		"-C, answers in an envelope":      {"embedded", "1", func(e *commentNoticeTestEnv) []string { return []string{"-C", e.cityDir} }},
+		"--database, answers in envelope": {"proxied", "1", func(*commentNoticeTestEnv) []string { return []string{"--database", "beads"} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := setupHandClaimedHere(t)
+			t.Setenv("BD_TEST_STORE", tc.store)
+			t.Setenv("BD_JSON_ENVELOPE", tc.envelope)
+			with := func(args ...string) []string { return append(tc.flags(env), args...) }
+			if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", with("comments", "add", "t-here", "for you")...); code != 0 || stderr != "" {
+				t.Errorf("comment exit = %d; stderr=%q", code, stderr)
+			}
+			if msgs := env.messageBeads(t); len(msgs) != 1 || msgs[0].Metadata["mail.reader_session"] != "sess-worker" {
+				t.Errorf("notices = %+v, want one to sess-worker", msgs)
+			}
+			if code, stderr := env.bdAs(t, "sess-worker", "worker", with("close", "t-here")...); code == 0 || !strings.Contains(stderr, "for you") {
+				t.Errorf("first close = %d, want a refusal that prints the comment; stderr=%q", code, stderr)
+			}
+			if code, stderr := env.bdAs(t, "sess-worker", "worker", with("close", "t-here")...); code != 0 {
+				t.Errorf("second close = %d; stderr=%q", code, stderr)
+			}
+		})
+	}
+}
+
+// setupHandClaimedHere makes one city with a ledger of its own, and in it t-here,
+// claimed by hand by the session sess-worker.
+func setupHandClaimedHere(t *testing.T, comments ...testFakeComment) *commentNoticeTestEnv {
+	t.Helper()
+	state := heldTicketState("t-here", comments...)
+	state.Beads["t-here"] = makeFakeWorkRecord("t-here", "in_progress", "worker", "")
+	env := setupCommentNoticeCity(t, true, state)
+	env.ownLedgerFile(t)
+	return env
+}
+
+// TestCommentThroughAFlagForAnotherLedger names, with bd's database flags, a
+// ledger that is not this city's. For a database given only by its name bd's own
+// diagnostics still answer with this city's.
+func TestCommentThroughAFlagForAnotherLedger(t *testing.T) {
+	for name, tc := range map[string]struct {
+		store string
+		named string // the database beside near's own, "" for far's ledger
+		flags func(near, far string) []string
+	}{
+		"--db with a path":          {"embedded", "", func(_, far string) []string { return []string{"--db", far + "/.beads"} }},
+		"--db with a path, proxied": {"proxied", "", func(_, far string) []string { return []string{"--db", far + "/.beads"} }},
+		"--db after this city's -C": {"embedded", "", func(near, far string) []string { return []string{"-C", near, "--db", far + "/.beads"} }},
+		"--db before it":            {"embedded", "", func(near, far string) []string { return []string{"--db", far + "/.beads", "-C", near} }},
+		"--db with a name":          {"proxied", "elsewhere", func(_, _ string) []string { return []string{"--db", "elsewhere"} }},
+		"--database":                {"proxied", "elsewhere", func(_, _ string) []string { return []string{"--database", "elsewhere"} }},
+		"--global":                  {"shared", "beads_global", func(_, _ string) []string { return []string{"--global"} }},
+	} {
+		for _, caller := range []string{"sess-near-caller", "sess-near-worker"} {
+			t.Run(name+", by "+caller, func(t *testing.T) {
+				near, far := setupHandClaimedElsewhere(t)
+				t.Setenv("BD_TEST_STORE", tc.store)
+				ledger := far
+				if tc.named != "" {
+					ledger = &commentNoticeTestEnv{statePath: filepath.Join(near.cityDir, ".beads", "bd-state-"+tc.named+".json")}
+					writeFakeBdState(t, ledger.statePath, testFakeBdState{Beads: map[string]testFakeBdRecord{"t-far": far.loadState(t).Beads["t-far"]}})
 				}
-			}
-			if len(c.far.notifyCalls) != 0 {
-				t.Errorf("asked to wake %+v, want nobody", c.far.notifyCalls)
-			}
-			for key := range c.ledger.loadState(t).Beads["t-far"].Metadata {
-				if strings.HasPrefix(key, "gc.comment") {
-					t.Errorf("the ticket was marked with %s", key)
+				with := func(args ...string) []string { return append(tc.flags(near.cityDir, far.cityDir), args...) }
+				code, stderr := near.bdAs(t, caller, "somebody", with("comments", "add", "t-far", "for the holder only")...)
+				if code != 0 {
+					t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
 				}
-			}
-			if !strings.Contains(stderr, "t-far") || !strings.Contains(stderr, "another city") {
-				t.Errorf("stderr = %q, want it to say that the ticket is another city's", stderr)
+				requireCommentToldNobody(t, near, far, ledger, stderr)
+				if code, stderr := near.bdAs(t, caller, "worker", with("close", "t-far")...); code != 0 {
+					t.Errorf("close exit = %d, want it to pass like any other session's; stderr=%q", code, stderr)
+				}
+				if got := ledger.shownRecord(t, "t-far"); got != "" {
+					t.Errorf("gc.comments_shown = %q: the holder's record was written for a session of another city", got)
+				}
+			})
+		}
+	}
+}
+
+// TestCommentWhileBdCannotNameItsDatabase takes away the one answer that follows
+// a database's name.
+func TestCommentWhileBdCannotNameItsDatabase(t *testing.T) {
+	env := setupHandClaimedHere(t)
+	t.Setenv("BD_TEST_STORE", "proxied")
+	t.Setenv("BD_TEST_FAIL", "sql")
+	code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "--database", "beads", "comments", "add", "t-here", "for you")
+	if code != 0 || strings.Contains(stderr, "another city") || !strings.Contains(stderr, "gc tries again") {
+		t.Errorf("comment exit = %d, stderr = %q; want the fault, and that gc tries again", code, stderr)
+	}
+	if code, stderr := env.bdAs(t, "sess-worker", "worker", "--database", "beads", "close", "t-here"); code == 0 || !strings.Contains(stderr, "could not check t-here") {
+		t.Errorf("close = %d, want a refusal that names the fault; stderr=%q", code, stderr)
+	}
+}
+
+// TestCommentAsksNothingOfBdWithoutALedgerFlag breaks what the comparison asks
+// bd: a command that names no ledger must not notice.
+func TestCommentAsksNothingOfBdWithoutALedgerFlag(t *testing.T) {
+	for name, flags := range map[string][]string{
+		"no flag":              nil,
+		"--sandbox":            {"--sandbox"},
+		"--dolt-auto-commit":   {"--dolt-auto-commit", "on"},
+		"--ignore-schema-skew": {"--ignore-schema-skew"},
+		"--global=false":       {"--global=false"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := setupHandClaimedHere(t)
+			t.Setenv("BD_TEST_FAIL", "where,sql")
+			code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", append(slices.Clone(flags), "comments", "add", "t-here", "for you")...)
+			if msgs := env.messageBeads(t); code != 0 || stderr != "" || len(msgs) != 1 {
+				t.Errorf("exit = %d, stderr = %q, notices = %+v; want one, and no word", code, stderr, msgs)
 			}
 		})
 	}

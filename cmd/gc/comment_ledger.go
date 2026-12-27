@@ -46,11 +46,11 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 	if !commentNoticeConfirmEnabled(cfg) {
 		return nil
 	}
-	childEnv := hookClaimEnvMap(env, target.ScopeRoot, "")
-	childEnv["BD_JSON_ENVELOPE"] = "0"
+	env = withEnvValue(workQueryEnvForDir(env, target.ScopeRoot), "BD_JSON_ENVELOPE", "0")
 	if filepath.IsAbs(bdPath) {
-		childEnv["BD_BIN"] = bdPath
+		env = withEnvValue(env, "BD_BIN", bdPath)
 	}
+	childEnv := hookClaimEnvMap(env, target.ScopeRoot, "")
 	selectors := bdDatabaseSelectors(bdArgs)
 	runner := func(dir, name string, args ...string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), commentLedgerTimeout)
@@ -61,7 +61,7 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 		cityPath: cityPath,
 		cfg:      cfg,
 		city: &ticketCity{cfg: cfg, otherLedger: func() (bool, error) {
-			return bdArgsNameAnotherLedger(cityPath, target, bdPath, bdArgs, env)
+			return bdSelectorsNameAnotherLedger(cityPath, target, bdPath, selectors, env)
 		}},
 		env:   childEnv,
 		store: beads.NewBdStore(target.ScopeRoot, runner),
