@@ -417,8 +417,8 @@ func reassignLogLines(t *testing.T, store beads.Store, id string, since time.Tim
 }
 
 // What --reassign clears is written to the ticket in the same update: who
-// reassigned it, when, and every old value. A later --reassign adds its own line
-// and keeps the earlier ones.
+// reassigned it, when, the old holder and every old value. A later --reassign adds
+// its own line and keeps the earlier ones.
 func TestReassignLogKeepsEveryClearedValue(t *testing.T) {
 	for name, open := range map[string]func(*testing.T) (beads.Store, error){
 		"memory": func(*testing.T) (beads.Store, error) { return beads.NewMemStore(), nil },
@@ -440,7 +440,7 @@ func TestReassignLogKeepsEveryClearedValue(t *testing.T) {
 					}
 				})
 			}
-			work, err := store.Create(beads.Bead{Title: "work", Type: "task", Metadata: endedRunRecord()})
+			work, err := store.Create(beads.Bead{Title: "work", Type: "task", Assignee: "first holder", Metadata: endedRunRecord()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -456,7 +456,7 @@ func TestReassignLogKeepsEveryClearedValue(t *testing.T) {
 				}
 			}
 
-			want := []string{`reassigned by sess-one; cleared gc.session_id="sess-ended" gc.sessionId="sess-ended" ` +
+			want := []string{`reassigned by sess-one; cleared assignee="first holder" gc.session_id="sess-ended" gc.sessionId="sess-ended" ` +
 				`gc.session_name="worker-sess-ended" gc.sessionName="worker-sess-ended" gc.claimed_at="2026-12-14T03:18:19Z" ` +
 				`gc.outcome="fail" gc.failure_class="upstream-pin-pending" gc.failure_reason="pin 4 is not merged" ` +
 				`gc.work_outcome="blocked" gc.work_commit="6cfd30be8e4c15aec29b917056f9e42cfd645c8b"`}
@@ -482,7 +482,68 @@ func TestReassignLogKeepsEveryClearedValue(t *testing.T) {
 			if got := reassignLogLines(t, store, work.ID, since); !slices.Equal(got, want) {
 				t.Fatalf("reassign log = %q, want %q", got, want)
 			}
+
+			holder := "second holder"
+			if err := store.Update(work.ID, beads.UpdateOpts{Assignee: &holder}); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, `reassigned by sess-three; cleared assignee="second holder"`)
+			reassign("sess-three")
+			if got := reassignLogLines(t, store, work.ID, since); !slices.Equal(got, want) {
+				t.Fatalf("reassign log = %q, want %q", got, want)
+			}
 		})
+	}
+}
+
+// The holder a --reassign takes a ticket from is named in the log, also when no run
+// left a record, and for a convoy's child whose molecule stays attached.
+func TestReassignLogNamesTheOldHolder(t *testing.T) {
+	const wantHolder = `reassigned by sess-caller; cleared assignee="rig/old \"one\""`
+	for name, target := range map[string]string{"single ticket": "wk-1", "convoy child": "cv-1"} {
+		for _, runRecord := range []bool{true, false} {
+			t.Run(name+" run record="+strconv.FormatBool(runRecord), func(t *testing.T) {
+				since, pokes := time.Now(), 0
+				opts, deps, store := attachedChildBatch(`rig/old "one"`, &pokes)
+				if !runRecord {
+					for _, key := range RunRecordMetadataKeys {
+						if err := store.SetMetadata("wk-1", key, ""); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				deps.Actor = "sess-caller"
+				opts.BeadOrFormula, opts.Reassign, opts.NoConvoy = target, true, true
+
+				result, err := DoSlingBatch(opts, deps, store)
+				if err != nil {
+					t.Fatalf("DoSlingBatch: %v", err)
+				}
+				got, err := store.Get("wk-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Assignee != "" {
+					t.Errorf("assignee = %q after --reassign, want none", got.Assignee)
+				}
+				assertMoleculeKept(t, store, result)
+
+				lines := reassignLogLines(t, store, "wk-1", since)
+				if len(lines) != 1 {
+					t.Fatalf("reassign log = %q, want one line", lines)
+				}
+				record, named := strings.CutPrefix(lines[0], wantHolder)
+				if !named {
+					t.Fatalf("reassign log = %q, want it to begin with %q", lines[0], wantHolder)
+				}
+				if runRecord && !strings.Contains(record, ` gc.failure_reason="pin 4 is not merged"`) {
+					t.Errorf("reassign log = %q, want the old failure reason beside the holder", lines[0])
+				}
+				if !runRecord && record != "" {
+					t.Errorf("reassign log = %q, want nothing after the holder", lines[0])
+				}
+			})
+		}
 	}
 }
 

@@ -110,6 +110,21 @@ func (s laneSeat) startedAfter(template *config.Agent, t time.Time) bool {
 	return false
 }
 
+// alwaysOnSeatCount returns how many always-on named sessions take the place of
+// template's pool, as laneSeats judges it, and 0 when it has a pool of its own.
+func alwaysOnSeatCount(cfg *config.City, template config.Agent) int {
+	if strings.TrimSpace(template.ScaleCheck) != "" || template.EffectiveMinActiveSessions() != 0 {
+		return 0
+	}
+	seats := 0
+	for i := range cfg.NamedSessions {
+		if named := &cfg.NamedSessions[i]; named.TemplateQualifiedName() == template.QualifiedName() && named.ModeOrDefault() == "always" {
+			seats++
+		}
+	}
+	return seats
+}
+
 // laneAssignedSession returns the open session of template that assignee names by
 // its session ID, its alias or its runtime name. That session alone serves the
 // ticket. The template's own name is an alias too, and names the lane.

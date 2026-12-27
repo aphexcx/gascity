@@ -30,7 +30,7 @@ func TestDiscoverWorktreeLiveness_ReportsWorktreeOutsideGcOwnedRoot(t *testing.T
 
 	live := liveWorktreeState{scanned: true, cwds: []string{pathutil.NormalizePathForCompare(foreign)}}
 
-	results, err := discoverWorktreeLiveness(rigRoot, live, nil)
+	results, err := discoverWorktreeLiveness(t.Context(), rigRoot, live, nil)
 	if err != nil {
 		t.Fatalf("discoverWorktreeLiveness: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestDiscoverWorktreeLiveness_IncludesMainCheckout(t *testing.T) {
 
 	live := liveWorktreeState{scanned: true, cwds: []string{pathutil.NormalizePathForCompare(rigRoot)}}
 
-	results, err := discoverWorktreeLiveness(rigRoot, live, nil)
+	results, err := discoverWorktreeLiveness(t.Context(), rigRoot, live, nil)
 	if err != nil {
 		t.Fatalf("discoverWorktreeLiveness: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestDiscoverWorktreeLiveness_IncludesMainCheckout(t *testing.T) {
 func TestDiscoverWorktreeLiveness_ScanUnavailableReportsNotLiveNoReason(t *testing.T) {
 	_, rigRoot := initReapRig(t)
 
-	results, err := discoverWorktreeLiveness(rigRoot, liveWorktreeState{scanned: false}, nil)
+	results, err := discoverWorktreeLiveness(t.Context(), rigRoot, liveWorktreeState{scanned: false}, nil)
 	if err != nil {
 		t.Fatalf("discoverWorktreeLiveness: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestDiscoverWorktreeLiveness_ScanUnavailableReportsNotLiveNoReason(t *testi
 func TestDiscoverWorktreeLiveness_InvalidRigRootErrors(t *testing.T) {
 	notARepo := t.TempDir()
 
-	_, err := discoverWorktreeLiveness(notARepo, liveWorktreeState{scanned: true}, nil)
+	_, err := discoverWorktreeLiveness(t.Context(), notARepo, liveWorktreeState{scanned: true}, nil)
 	if err == nil {
 		t.Fatal("discoverWorktreeLiveness returned no error for a non-repository rigRoot")
 	}

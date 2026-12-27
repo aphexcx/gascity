@@ -1018,13 +1018,91 @@ func TestSnapshotDoltProcessesForConfigRootsIgnoresUnresolvedRelativeConfig(t *t
 	}
 }
 
+// boundedChild is a process that a test started itself. Every wait on it has a
+// time limit, and the child is gone when the test ends.
+type boundedChild struct {
+	t      *testing.T
+	cmd    *exec.Cmd
+	input  *os.File
+	output *os.File
+	lines  *bufio.Reader
+	stderr bytes.Buffer // complete once exited is closed
+	exited chan struct{}
+	err    error // the result of the child, once exited is closed
+}
+
+func startBoundedChild(t *testing.T, cmd *exec.Cmd) *boundedChild {
+	t.Helper()
+	childInput, input, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, childOutput, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := &boundedChild{
+		t: t, cmd: cmd, input: input, output: output,
+		lines: bufio.NewReader(output), exited: make(chan struct{}),
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = childInput, childOutput, &child.stderr
+	cmd.WaitDelay = hangBudget
+	startErr := cmd.Start()
+	_ = childInput.Close()
+	_ = childOutput.Close()
+	if startErr != nil {
+		t.Fatalf("start %q: %v", cmd.Args, startErr)
+	}
+	go func() {
+		child.err = cmd.Wait()
+		close(child.exited)
+	}()
+	t.Cleanup(func() {
+		_ = input.Close()
+		_, _ = child.wait()
+		_ = output.Close()
+	})
+	return child
+}
+
+// readLine returns the child's next line, or what there is of it when the
+// child has closed its output.
+func (c *boundedChild) readLine() string {
+	c.t.Helper()
+	if err := c.output.SetReadDeadline(time.Now().Add(hangBudget)); err != nil {
+		c.t.Fatal(err)
+	}
+	line, err := c.lines.ReadString('\n')
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		_ = c.input.Close()
+		rest, runErr := c.wait()
+		c.t.Fatalf("%q wrote no line within %s; it ended with %v\n%s%s", c.cmd.Args, hangBudget, runErr, rest, c.stderr.String())
+	}
+	return line
+}
+
+// wait returns the rest of the child's output and its result. A child that is
+// still there after hangBudget fails the test and is killed.
+func (c *boundedChild) wait() (string, error) {
+	c.t.Helper()
+	select {
+	case <-c.exited:
+	case <-time.After(hangBudget):
+		c.t.Errorf("%q did not end within %s; killing it", c.cmd.Args, hangBudget)
+		_ = c.cmd.Process.Kill()
+		<-c.exited
+	}
+	_ = c.output.SetReadDeadline(time.Now().Add(hangBudget))
+	rest, _ := io.ReadAll(c.lines)
+	return string(rest), c.err
+}
+
 // standInDoltServer is a process that the process list shows as
 // `dolt sql-server --config <path>`. It answers each line on its input, and
 // ends by itself when the input closes, so no test has to signal it.
 type standInDoltServer struct {
-	pid    int
-	input  *os.File
-	output *bufio.Reader
+	*boundedChild
+	pid int
 }
 
 func startStandInDoltServer(t *testing.T, dir, configPath string) *standInDoltServer {
@@ -1034,120 +1112,100 @@ func startStandInDoltServer(t *testing.T, dir, configPath string) *standInDoltSe
 	if err := os.WriteFile(filepath.Join(dir, "sql-server"), []byte("while read -r _; do echo running; done\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	childInput, input, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	output, childOutput, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := &exec.Cmd{
-		Path:   "/bin/sh",
-		Args:   []string{"dolt", "sql-server", "--config", configPath},
-		Dir:    dir,
-		Stdin:  childInput,
-		Stdout: childOutput,
-	}
-	startErr := cmd.Start()
-	_ = childInput.Close()
-	_ = childOutput.Close()
-	if startErr != nil {
-		t.Fatalf("start stand-in dolt server: %v", startErr)
-	}
-	exited := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(exited)
-	}()
-	t.Cleanup(func() {
-		_ = input.Close()
-		<-exited
-		_ = output.Close()
+	child := startBoundedChild(t, &exec.Cmd{
+		Path: "/bin/sh",
+		Args: []string{"dolt", "sql-server", "--config", configPath},
+		Dir:  dir,
 	})
-	server := &standInDoltServer{pid: cmd.Process.Pid, input: input, output: bufio.NewReader(output)}
+	server := &standInDoltServer{boundedChild: child, pid: child.cmd.Process.Pid}
 	if !server.answers() {
 		t.Fatal("stand-in dolt server did not start")
 	}
 	return server
 }
 
-// answers reports whether the server still runs. A server that was ended has
-// closed its output, so the read cannot block.
+// answers reports whether the server still runs.
 func (s *standInDoltServer) answers() bool {
+	s.t.Helper()
 	if _, err := io.WriteString(s.input, "\n"); err != nil {
 		return false
 	}
-	line, err := s.output.ReadString('\n')
-	return err == nil && line == "running\n"
+	return s.readLine() == "running\n"
 }
 
-const doltLeakGuardHelperReady = "leak guard helper: tests are running"
+const (
+	doltLeakGuardHelperReady    = "leak guard helper: tests are running"
+	doltLeakGuardHelperRecorded = "leak guard helper: numbers are recorded"
+)
 
-// Another program on the machine starts a Dolt server with a relative --config
-// while this package's tests run. The server must still be there after the run,
-// and must not fail it: the guard once took it for its own, killed it and
-// failed the package. The run is this same test binary with its whole TestMain.
+// Other programs on the machine start Dolt servers with a relative --config
+// while this package's tests run. The servers must still be there after the
+// run, and must not fail it: the guard once took one for its own, killed it and
+// failed the package. Two of them hold a number that the run has recorded, one
+// without a start time and one with a start time that cannot be read again. The
+// run is this same test binary with its whole TestMain.
 func TestDoltLeakGuardSparesAnotherProgramsServer(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
-		end     func(run *exec.Cmd, input io.Closer) error
+		end     func(run *boundedChild) error
 		wantErr string
 	}{
-		{"run ends", func(_ *exec.Cmd, input io.Closer) error { return input.Close() }, "<nil>"},
-		{"run is interrupted", func(run *exec.Cmd, _ io.Closer) error { return run.Process.Signal(syscall.SIGTERM) }, "signal: terminated"},
+		{"run ends", func(run *boundedChild) error { return run.input.Close() }, "<nil>"},
+		{"run is interrupted", func(run *boundedChild) error { return run.cmd.Process.Signal(syscall.SIGTERM) }, "signal: terminated"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			executable, err := os.Executable()
 			if err != nil {
 				t.Fatal(err)
 			}
-			var stderr bytes.Buffer
-			run := &exec.Cmd{
+			run := startBoundedChild(t, &exec.Cmd{
 				Path: executable,
 				Args: []string{executable, "-test.run=^TestDoltLeakGuardHelper$"},
 				Env: sanitizedBaseEnv(
 					"GC_TEST_DOLT_LEAK_GUARD_HELPER=1",
 					testTmuxSocketParentRootEnv+"="+shortSocketTempDir(t, "gc-guard-"),
 				),
-				Stderr: &stderr,
-			}
-			input, err := run.StdinPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer input.Close() //nolint:errcheck
-			output, err := run.StdoutPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := run.Start(); err != nil {
-				t.Fatal(err)
-			}
-			stdout := bufio.NewReader(output)
-			line, readErr := stdout.ReadString('\n')
-			var stranger *standInDoltServer
-			if strings.TrimSpace(line) == doltLeakGuardHelperReady {
-				stranger = startStandInDoltServer(t, t.TempDir(), "config.yaml")
-				// One end only: an interrupted run whose input also closed could
-				// finish its tests before the signal handler is through.
-				if err := tt.end(run, input); err != nil {
-					t.Errorf("end the run: %v", err)
+			})
+			expectLine := func(want string) {
+				t.Helper()
+				if line := run.readLine(); line != want+"\n" {
+					_ = run.input.Close()
+					rest, runErr := run.wait()
+					t.Fatalf("helper run wrote %q, want %q; it ended with %v\n%s%s", line, want, runErr, rest, run.stderr.String())
 				}
-			} else {
-				_ = input.Close()
 			}
-			rest, _ := io.ReadAll(stdout)
-			runErr := run.Wait()
 
-			if stranger == nil {
-				t.Fatalf("helper run did not reach its test (%v): %v\n%s%s%s", readErr, runErr, line, rest, stderr.String())
+			expectLine(doltLeakGuardHelperReady)
+			unrecorded := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+			noStartTime := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+			unreadableStartTime := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+			if _, err := fmt.Fprintln(run.input, noStartTime.pid, unreadableStartTime.pid); err != nil {
+				t.Fatal(err)
 			}
-			if !stranger.answers() {
+			expectLine(doltLeakGuardHelperRecorded)
+			// One end only: an interrupted run whose input also closed could
+			// finish its tests before the signal handler is through.
+			if err := tt.end(run); err != nil {
+				t.Fatalf("end the run: %v", err)
+			}
+			rest, runErr := run.wait()
+
+			if got := fmt.Sprint(runErr); got != tt.wantErr {
+				t.Errorf("run result = %s, want %s\n%s%s", got, tt.wantErr, rest, run.stderr.String())
+			}
+			if !unrecorded.answers() {
 				t.Error("the run ended a Dolt server that another program had started")
 			}
-			if got := fmt.Sprint(runErr); got != tt.wantErr {
-				t.Errorf("run result = %s, want %s\n%s%s", got, tt.wantErr, rest, stderr.String())
+			for name, server := range map[string]*standInDoltServer{
+				"no start time":                          noStartTime,
+				"a start time that cannot be read again": unreadableStartTime,
+			} {
+				if !server.answers() {
+					t.Errorf("the run ended a process whose record has %s", name)
+				}
+				if named := fmt.Sprintf("pid=%d: %s", server.pid, doltTestProcessNotShown); !strings.Contains(run.stderr.String(), named) {
+					t.Errorf("the run did not report %q for a record with %s\n%s", named, name, run.stderr.String())
+				}
 			}
 		})
 	}
@@ -1158,6 +1216,16 @@ func TestDoltLeakGuardHelper(t *testing.T) {
 		t.Skip("helper process only")
 	}
 	fmt.Println(doltLeakGuardHelperReady)
+	var noStartTime, unreadableStartTime int
+	if _, err := fmt.Fscanln(os.Stdin, &noStartTime, &unreadableStartTime); err != nil {
+		t.Fatal(err)
+	}
+	// Not put back: the guard reads the start times after this test, and this
+	// process runs no other.
+	managedDoltTestReadStartTimeTicks = func(int) uint64 { return 0 }
+	managedDoltTestProcessRegistry.Store(noStartTime, managedDoltStartedProcess{PID: noStartTime})
+	managedDoltTestProcessRegistry.Store(unreadableStartTime, managedDoltStartedProcess{PID: unreadableStartTime, StartTimeTicks: 1})
+	fmt.Println(doltLeakGuardHelperRecorded)
 	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
 		t.Fatal(err)
 	}
@@ -1214,10 +1282,93 @@ func TestDoltLeakGuardEndsOnlyRecordedServers(t *testing.T) {
 	t.Run("per-test guard", func(t *testing.T) {
 		_, recorded, unrecorded := start(t)
 		errs := reapRecordedDoltTestPIDs([]int{recorded.pid, unrecorded.pid})
-		if len(errs) != 1 || !strings.Contains(errs[0].Error(), fmt.Sprintf("pid %d: no record", unrecorded.pid)) {
-			t.Errorf("errors = %v, want one that names pid %d", errs, unrecorded.pid)
+		want := fmt.Sprintf("pid %d: %s", unrecorded.pid, doltTestProcessNotShown)
+		if got := errors.Join(errs...); got == nil || got.Error() != want {
+			t.Errorf("errors = %v, want %q", got, want)
 		}
 		check(t, recorded, unrecorded)
+	})
+}
+
+// A record proves nothing without its start time: a server that was stopped in
+// the ordinary way stays recorded, and its number may belong to any other
+// process by now.
+func TestDoltLeakGuardSparesAProcessWhoseStartTimeCannotBeShown(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		record func(t *testing.T, pid int) managedDoltStartedProcess
+	}{
+		{"recorded with no start time", func(_ *testing.T, pid int) managedDoltStartedProcess {
+			return managedDoltStartedProcess{PID: pid}
+		}},
+		{"start time cannot be read again", func(t *testing.T, pid int) managedDoltStartedProcess {
+			ticks, identity := snapshotManagedDoltStartIdentity(pid)
+			if ticks == 0 && identity == "" {
+				t.Fatalf("no start time for pid %d", pid)
+			}
+			setDoltTestStartTimes(t, func(int) (uint64, string) { return 0, "" })
+			return managedDoltStartedProcess{PID: pid, StartTimeTicks: ticks, StartIdentity: identity}
+		}},
+	} {
+		start := func(t *testing.T) (string, *standInDoltServer) {
+			useOwnDoltTestRecords(t)
+			root := t.TempDir()
+			server := startStandInDoltServer(t, root, filepath.Join(root, "config.yaml"))
+			managedDoltTestProcessRegistry.Store(server.pid, tt.record(t, server.pid))
+			return root, server
+		}
+
+		t.Run(tt.name+"/package guard", func(t *testing.T) {
+			var server *standInDoltServer
+			g := &doltLeakGuardedTestingM{}
+			code := g.runWith(
+				func() int {
+					g.tempRoot, server = start(t)
+					return 0
+				},
+				func() ([]DoltProcInfo, error) {
+					if server == nil {
+						return nil, nil
+					}
+					return []DoltProcInfo{{PID: server.pid, Argv: server.cmd.Args}}, nil
+				},
+				func() {},
+				func() {},
+				reapRecordedDoltTestProcesses,
+				time.Millisecond,
+				5*time.Millisecond,
+			)
+			if code != 1 {
+				t.Errorf("guard returned code %d, want 1 for the server it found", code)
+			}
+			if !server.answers() {
+				t.Error("the server was ended")
+			}
+		})
+
+		t.Run(tt.name+"/per-test guard", func(t *testing.T) {
+			_, server := start(t)
+			errs := reapRecordedDoltTestPIDs([]int{server.pid})
+			want := fmt.Sprintf("pid %d: %s", server.pid, doltTestProcessNotShown)
+			if got := errors.Join(errs...); got == nil || got.Error() != want {
+				t.Errorf("errors = %v, want %q", got, want)
+			}
+			if !server.answers() {
+				t.Error("the server was ended")
+			}
+		})
+	}
+}
+
+// setDoltTestStartTimes scripts what the guard reads when it asks for the start
+// time of a process now.
+func setDoltTestStartTimes(t *testing.T, read func(pid int) (ticks uint64, identity string)) {
+	t.Helper()
+	oldTicks, oldIdentity := managedDoltTestReadStartTimeTicks, managedDoltTestReadStartIdentity
+	managedDoltTestReadStartTimeTicks = func(pid int) uint64 { ticks, _ := read(pid); return ticks }
+	managedDoltTestReadStartIdentity = func(pid int) string { _, identity := read(pid); return identity }
+	t.Cleanup(func() {
+		managedDoltTestReadStartTimeTicks, managedDoltTestReadStartIdentity = oldTicks, oldIdentity
 	})
 }
 
@@ -1239,18 +1390,60 @@ func TestDoltLeakGuardIgnoresTheWatchdogOfAnEndedServer(t *testing.T) {
 	}
 }
 
-func TestWriteDoltLeakReportSaysWhatHappensToEachServer(t *testing.T) {
+// The record names a watchdog without a start time, so nothing shows that the
+// number still means the watchdog. It needs no signal: it ends with its server.
+func TestDoltLeakGuardEndsAServerWithoutSignalingItsWatchdogsNumber(t *testing.T) {
 	useOwnDoltTestRecords(t)
-	pids := unallocatablePIDs(t, 2)
-	registerManagedDoltTestProcess(managedDoltStartedProcess{PID: pids[0]})
+	server := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+	other := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+	registerManagedDoltTestProcess(managedDoltStartedProcess{PID: server.pid, WatchdogPID: other.pid})
 
-	var report strings.Builder
-	writeDoltLeakReport(&report, []DoltProcInfo{doltTestProc(pids[0]), doltTestProc(pids[1])})
+	reapRecordedDoltTestProcesses()
 
-	lines := strings.Split(strings.TrimSuffix(report.String(), "\n"), "\n")
-	if len(lines) != 2 ||
-		!strings.HasPrefix(lines[0], fmt.Sprintf("  pid=%d ", pids[0])) || !strings.HasSuffix(lines[0], "(started by this run; ending it)") ||
-		!strings.HasPrefix(lines[1], fmt.Sprintf("  pid=%d ", pids[1])) || !strings.HasSuffix(lines[1], "(no record that this run started it; left running)") {
-		t.Fatalf("report = %q", report.String())
+	if server.answers() {
+		t.Error("the recorded server is still running")
+	}
+	if !other.answers() {
+		t.Error("the process that has the watchdog's number was ended")
+	}
+}
+
+func TestWriteDoltLeakReportSaysWhatHappensToEachServer(t *testing.T) {
+	pid := unallocatablePIDs(t, 1)[0]
+	proc := doltTestProc(pid)
+	const ending, sparing = "started by this run; ending it", doltTestProcessNotShown
+	for _, tt := range []struct {
+		name         string
+		recorded     *managedDoltStartedProcess
+		ticksNow     uint64
+		startedAtNow string
+		wantInReport string
+	}{
+		{"no record", nil, 7, "A", sparing},
+		{"same ticks", &managedDoltStartedProcess{StartTimeTicks: 7}, 7, "", ending},
+		{"other ticks", &managedDoltStartedProcess{StartTimeTicks: 7}, 8, "", sparing},
+		{"ticks not readable now", &managedDoltStartedProcess{StartTimeTicks: 7}, 0, "", sparing},
+		{"same start identity", &managedDoltStartedProcess{StartIdentity: "A"}, 0, "A", ending},
+		{"other start identity", &managedDoltStartedProcess{StartIdentity: "A"}, 0, "B", sparing},
+		{"start identity not readable now", &managedDoltStartedProcess{StartIdentity: "A"}, 0, "", sparing},
+		{"recorded without a start time", &managedDoltStartedProcess{}, 7, "A", sparing},
+		{"no start time then or now", &managedDoltStartedProcess{}, 0, "", sparing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			useOwnDoltTestRecords(t)
+			setDoltTestStartTimes(t, func(int) (uint64, string) { return tt.ticksNow, tt.startedAtNow })
+			if tt.recorded != nil {
+				tt.recorded.PID = pid
+				managedDoltTestProcessRegistry.Store(pid, *tt.recorded)
+			}
+
+			var report strings.Builder
+			writeDoltLeakReport(&report, []DoltProcInfo{proc})
+
+			want := fmt.Sprintf("  pid=%d argv=%q (%s)\n", pid, strings.Join(proc.Argv, " "), tt.wantInReport)
+			if report.String() != want {
+				t.Errorf("report = %q, want %q", report.String(), want)
+			}
+		})
 	}
 }

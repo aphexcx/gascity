@@ -2402,7 +2402,8 @@ func validateReassignState(beadID string, b beads.Bead) error {
 }
 
 // reopenForReassignInStore clears holds, prior work outcomes and the ended run's
-// record in one update, which also logs what it cleared of that record.
+// record in one update, which also logs the holder it took the bead from and what
+// it cleared of that record.
 // An in_progress bead must be released by its owner before it can be reassigned.
 func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead, actor string) error {
 	if err := validateReassignState(beadID, b); err != nil {
@@ -2429,9 +2430,9 @@ func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead, ac
 	return updateReassignment(store, beadID, current, actor)
 }
 
-// reassignmentRelease is the write that releases b as it was read. What it clears
-// of the ended run's record it adds to the ticket's reassign log, so the old values
-// stay readable on the ticket in every store.
+// reassignmentRelease is the write that releases b as it was read. The holder it
+// takes b from and what it clears of the ended run's record it adds to the ticket's
+// reassign log, so both stay readable on the ticket in every store.
 func reassignmentRelease(b beads.Bead, actor string) beads.UpdateOpts {
 	var update beads.UpdateOpts
 	if strings.TrimSpace(b.Assignee) != "" {
@@ -2457,9 +2458,12 @@ func reassignmentRelease(b beads.Bead, actor string) beads.UpdateOpts {
 	}
 	update.Metadata[beadmeta.WorkOutcomeMetadataKey] = ""
 	update.Metadata[beadmeta.WorkCommitMetadataKey] = ""
-	// The other run-record keys are cleared only where this read saw them. Every
-	// value it saw goes in the log line.
+	// The other run-record keys are cleared only where this read saw them. The
+	// holder and every value it saw go in the log line.
 	var cleared strings.Builder
+	if update.Assignee != nil {
+		fmt.Fprintf(&cleared, " assignee=%q", b.Assignee)
+	}
 	for _, key := range RunRecordMetadataKeys {
 		if old := b.Metadata[key]; old != "" {
 			update.Metadata[key] = ""

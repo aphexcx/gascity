@@ -167,7 +167,10 @@ func reapClosedBeadWorktrees(
 		// narrows to gc-owned candidates before anything is ever reaped;
 		// pass 2 reuses the liveness already computed here instead of
 		// re-scanning per candidate.
-		worktreeLivenessResults, err := discoverWorktreeLiveness(rigRoot, live, liveSessionDirs)
+		worktreeLivenessResults, err := discoverWorktreeLiveness(ctx, rigRoot, live, liveSessionDirs)
+		if ctx.Err() != nil {
+			return report
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "reapClosedBeadWorktrees: listing worktrees for rig %s (%s): %v\n", rigName, rigRoot, err) //nolint:errcheck
 			continue
@@ -264,7 +267,10 @@ func reapClosedBeadWorktrees(
 		// surviving candidate in this rig instead of one query per candidate.
 		// A query error fails closed — every remaining candidate in this
 		// rig's tick is protected (NFR-1).
-		referencingBeads, listErr := scanBorrowVetoReferences(store, candidates)
+		referencingBeads, listErr := scanBorrowVetoReferences(ctx, store, candidates)
+		if ctx.Err() != nil {
+			return report
+		}
 		if listErr != nil {
 			reason := fmt.Sprintf("borrow-veto scan failed (failing closed): %v", listErr)
 			for _, c := range candidates {
@@ -507,7 +513,10 @@ func computeWorktreeAge(worktreePath string) (age time.Duration, ok bool) {
 // metadata path recorded in a different-but-equivalent form still vetoes.
 // A query error is returned as-is; the caller must fail closed and protect
 // every candidate in the rig (NFR-1).
-func scanBorrowVetoReferences(store beads.Store, candidates []reapCandidate) (map[string][]string, error) {
+//
+// No further candidate or bead is begun once ctx has ended. A scan cut short
+// returns ctx's error and no references.
+func scanBorrowVetoReferences(ctx context.Context, store beads.Store, candidates []reapCandidate) (map[string][]string, error) {
 	// The query excludes closed beads at the store level (IsTerminalStatus
 	// would discard them anyway) and skips label hydration this scan never
 	// reads. TierBoth is explicit so the reaper's safety contract does not
@@ -518,10 +527,16 @@ func scanBorrowVetoReferences(store beads.Store, candidates []reapCandidate) (ma
 	}
 	byNorm := make(map[string]string, len(candidates)) // normalized -> raw candidate path
 	for _, c := range candidates {
-		byNorm[pathutil.NormalizePathForCompare(c.worktreePath)] = c.worktreePath
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		byNorm[resolveScannedPath(c.worktreePath)] = c.worktreePath
 	}
 	refs := make(map[string][]string)
 	for _, b := range all {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if convoycore.IsTerminalStatus(b.Status) {
 			continue
 		}
@@ -530,7 +545,7 @@ func scanBorrowVetoReferences(store beads.Store, candidates []reapCandidate) (ma
 			if p == "" {
 				continue
 			}
-			if raw, hit := byNorm[pathutil.NormalizePathForCompare(p)]; hit {
+			if raw, hit := byNorm[resolveScannedPath(p)]; hit {
 				refs[raw] = append(refs[raw], b.ID)
 				break
 			}

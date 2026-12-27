@@ -2687,6 +2687,10 @@ For large advisory backlogs, use --to or --all-recipients with
 --subject-prefix, --subject-contains, or --from to archive a bounded matching
 slice without enumerating IDs by hand.
 
+Use --dedup &lt;key&gt; to retire what gc mail send --dedup &lt;key&gt; sent, once the
+condition it reports is over. The key alone selects it and no other mail is
+read. Add --include-read to take a copy the recipient has read as well.
+
 ```
 gc mail archive <id>... [flags]
 ```
@@ -2694,6 +2698,7 @@ gc mail archive <id>... [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--all-recipients` | bool |  | archive matching messages across all recipients |
+| `--dedup` | string |  | archive matching unread messages sent under this dedup key (provider permitting) |
 | `--dry-run` | bool |  | list matching messages without archiving them |
 | `--empty-body` | bool |  | only archive matching messages whose body is empty |
 | `--from` | string |  | archive matching unread messages from this exact sender |
@@ -2944,7 +2949,9 @@ EOF
 Send a message to a session alias or human.
 
 Creates a message bead addressed to the recipient. The sender defaults
-to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Use --notify to request
+to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Mail that an exec order's
+script sends is from order:&lt;name&gt;, which has no mailbox to answer to; a
+mail_wake_from list names it with human. Use --notify to request
 a recipient turn after sending. In a managed city, it can request a wake for
 a non-running recipient. Unread mail alone does not request a wake.
 A recipient can use mail_wake_from to request a reminder for listed local senders.
@@ -5110,9 +5117,9 @@ A routed bead no worker will claim (blocked by another bead, open with a
 shipped gc.work_outcome, assigned to somebody the target does not serve, or
 routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
 cause and exits 4. --reassign releases the bead before routing it: it clears
-the assignee, a park, and the record an ended run left on it, whose old
-values it keeps in gc.reassign_log on the bead. It refuses a bead in progress,
-which its holder has to release first.
+the assignee, a park, and the record an ended run left on it. The old assignee
+and the old values of that record stay in gc.reassign_log on the bead. It
+refuses a bead in progress, which its holder has to release first.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
@@ -5138,7 +5145,7 @@ gc sling [target] <bead-or-formula-or-text> [flags]
 | `--nudge` | bool |  | nudge target after routing |
 | `--on` | string |  | attach wisp from formula to bead before routing |
 | `--owned` | bool |  | mark auto-convoy as owned (skip auto-close) |
-| `--reassign` | bool |  | release the bead before routing: clear its assignee, a park, and an ended run's record, whose old values stay in gc.reassign_log |
+| `--reassign` | bool |  | release the bead before routing: clear its assignee, a park, and an ended run's record; the old assignee and the record's old values stay in gc.reassign_log |
 | `--scope-kind` | string |  | logical workflow scope kind for formulas v2 launches |
 | `--scope-ref` | string |  | logical workflow scope ref for formulas v2 launches |
 | `--stdin` | bool |  | read bead text from stdin (first line = title, rest = description) |

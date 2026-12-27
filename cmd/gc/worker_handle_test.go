@@ -484,6 +484,56 @@ func TestResolvedWorkerRuntimeWithConfigMergesWorkspaceEnv(t *testing.T) {
 	}
 }
 
+// TestResolvedWorkerSessionEnvPinsRunningGC holds a session that is started or
+// resumed without resolveTemplate to the gc that starts it: GC_BIN names the
+// running executable and its folder is first on PATH, whatever the workspace and
+// the provider configure. Failures print these two values only.
+func TestResolvedWorkerSessionEnvPinsRunningGC(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	otherDir := t.TempDir()
+	other := filepath.Join(otherDir, "gc")
+	if err := os.WriteFile(other, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_BIN", "")
+	t.Setenv("PATH", otherDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	configured := map[string]string{"GC_BIN": other, "PATH": otherDir}
+
+	for _, tc := range []struct {
+		name                string
+		workspace, provider map[string]string
+	}{
+		{name: "nothing configured"},
+		{name: "GC_BIN and PATH in the workspace environment", workspace: configured},
+		{name: "GC_BIN and PATH in the provider environment", provider: configured},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.City{Workspace: config.Workspace{Env: tc.workspace}}
+			env := resolvedWorkerSessionEnvWithConfig(t.TempDir(), cfg, &config.ResolvedProvider{Env: tc.provider})
+			if got := env["GC_BIN"]; got != exe {
+				t.Errorf("GC_BIN = %q, want the running executable %q", got, exe)
+			}
+			folders := filepath.SplitList(env["PATH"])
+			if len(folders) < 2 {
+				t.Fatalf("PATH has %d folders, want the executable's and the configured ones", len(folders))
+			}
+			if want := filepath.Dir(exe); folders[0] != want {
+				t.Errorf("first folder of PATH = %q, want the running executable's %q", folders[0], want)
+			}
+			if folders[1] != otherDir {
+				t.Errorf("second folder of PATH = %q, want %q, first until now", folders[1], otherDir)
+			}
+		})
+	}
+
+	if env := resolvedWorkerSessionEnvWithConfig(t.TempDir(), &config.City{}, nil); env != nil {
+		t.Errorf("a nil provider gives an environment of %d entries, want nil", len(env))
+	}
+}
+
 // TestResolvedWorkerSessionConfigWithConfigSeedsCityAnchorsOnCreatePath
 // covers the CLI session-create path (called by `gc session start` /
 // `gc session new` etc. through newWorkerSessionHandleForResolvedRuntimeWithConfig).
