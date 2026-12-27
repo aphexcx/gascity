@@ -12,6 +12,16 @@ type RetryResult struct {
 	Iteration   int // always 1
 }
 
+// CheckRetry returns the error RetryHandler refuses sourceBeadID with in its
+// present state, or nil if it would act. It only reads the store.
+func (h *Handler) CheckRetry(sourceBeadID string, maxIterations int) error {
+	params, err := h.retryParams(sourceBeadID, maxIterations)
+	if err != nil {
+		return err
+	}
+	return params.Validate()
+}
+
 // RetryHandler creates a new convergence loop from a terminated one.
 // It copies configuration (formula, gate settings, template variables)
 // from the source bead and pours the first wisp of the new loop.
@@ -19,15 +29,38 @@ type RetryResult struct {
 // The source bead must be in terminated state with a terminal_reason
 // other than "approved" (approved loops cannot be retried).
 func (h *Handler) RetryHandler(ctx context.Context, sourceBeadID, _ string, maxIterations int) (RetryResult, error) {
+	params, err := h.retryParams(sourceBeadID, maxIterations)
+	if err != nil {
+		return RetryResult{}, err
+	}
+
+	// Delegate to CreateHandler. This is the single create path: bead create,
+	// rollback, StateCreating marker, metadata, first-wisp pour, and the created
+	// event all live in CreateHandler.
+	result, err := h.CreateHandler(ctx, params)
+	if err != nil {
+		return RetryResult{}, err
+	}
+
+	return RetryResult{
+		NewBeadID:   result.BeadID,
+		FirstWispID: result.FirstWispID,
+		Iteration:   1,
+	}, nil
+}
+
+// retryParams returns the parameters of the loop that retries sourceBeadID, or
+// the error a source that cannot be retried is refused with.
+func (h *Handler) retryParams(sourceBeadID string, maxIterations int) (CreateParams, error) {
 	// Step 1: Read source bead metadata.
 	meta, err := h.Store.GetMetadata(sourceBeadID)
 	if err != nil {
-		return RetryResult{}, fmt.Errorf("reading source bead %q metadata: %w", sourceBeadID, err)
+		return CreateParams{}, fmt.Errorf("reading source bead %q metadata: %w", sourceBeadID, err)
 	}
 
 	// Step 2: Verify source is terminated.
 	if meta[FieldState] != StateTerminated {
-		return RetryResult{}, fmt.Errorf(
+		return CreateParams{}, fmt.Errorf(
 			"cannot retry bead %q: state is %q, expected %q",
 			sourceBeadID, meta[FieldState], StateTerminated,
 		)
@@ -35,7 +68,7 @@ func (h *Handler) RetryHandler(ctx context.Context, sourceBeadID, _ string, maxI
 
 	// Step 3: Verify source was not approved.
 	if meta[FieldTerminalReason] == TerminalApproved {
-		return RetryResult{}, fmt.Errorf(
+		return CreateParams{}, fmt.Errorf(
 			"cannot retry bead %q: terminal_reason is %q (approved loops cannot be retried)",
 			sourceBeadID, TerminalApproved,
 		)
@@ -52,15 +85,13 @@ func (h *Handler) RetryHandler(ctx context.Context, sourceBeadID, _ string, maxI
 		FieldGateTimeoutAction: meta[FieldGateTimeoutAction],
 	}
 	if _, err := ParseGateConfig(gateMeta); err != nil {
-		return RetryResult{}, fmt.Errorf("source bead %q has invalid gate config: %w", sourceBeadID, err)
+		return CreateParams{}, fmt.Errorf("source bead %q has invalid gate config: %w", sourceBeadID, err)
 	}
 
-	// Step 5: Map the source configuration onto CreateParams and delegate to
-	// CreateHandler. This is the single create path: bead create, rollback,
-	// StateCreating marker, metadata, first-wisp pour, and the created event
-	// all live in CreateHandler. Trigger fields carry forward so a retried
-	// trigger-gated loop keeps its entry gate (previously dropped here).
-	result, err := h.CreateHandler(ctx, CreateParams{
+	// Step 5: Map the source configuration onto CreateParams. Trigger fields
+	// carry forward so a retried trigger-gated loop keeps its entry gate
+	// (previously dropped here).
+	return CreateParams{
 		Formula:           meta[FieldFormula],
 		Target:            meta[FieldTarget],
 		MaxIterations:     maxIterations,
@@ -76,14 +107,5 @@ func (h *Handler) RetryHandler(ctx context.Context, sourceBeadID, _ string, maxI
 		TriggerCondition:  meta[FieldTriggerCondition],
 		Rig:               meta[FieldRig],
 		RetrySource:       sourceBeadID,
-	})
-	if err != nil {
-		return RetryResult{}, err
-	}
-
-	return RetryResult{
-		NewBeadID:   result.BeadID,
-		FirstWispID: result.FirstWispID,
-		Iteration:   1,
 	}, nil
 }
