@@ -87,11 +87,17 @@ func nameTheSessionOfTheFakeBD(t *testing.T) {
 	changeTheFakeBD(t, `"alias":"worker"`, `"alias":"worker","configured_named_session":"true","configured_named_identity":"worker"`)
 }
 
+// changeTheFakeBD writes to the bd of this test's fixture and to no other. When
+// the temporary folder has a colon in its name, PATH falls apart there, and the
+// bd found on it is a real one of whoever runs the test.
 func changeTheFakeBD(t *testing.T, old, changed string) {
 	t.Helper()
 	bd, err := exec.LookPath("bd")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if own := filepath.Dir(t.TempDir()); !strings.HasPrefix(bd, own+string(filepath.Separator)) {
+		t.Fatalf("the bd on PATH is %s, not one in the test's own folder %s", bd, own)
 	}
 	script := strings.Replace(promptHookFakeBD, old, changed, 1)
 	if script == promptHookFakeBD {
