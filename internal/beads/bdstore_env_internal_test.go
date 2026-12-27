@@ -30,6 +30,10 @@ func TestExecEnvForBdExactIDsIgnoreDirectoryLabels(t *testing.T) {
 		{[]string{"list", "--json", "--parent", "--id", "--skip-labels"}, `{"city":"restricted"}`},
 		{[]string{"list", "--json", "--", "--id"}, `{"city":"restricted"}`},
 		{[]string{"list", "--json", "--limit", "0"}, `{"city":"restricted"}`},
+		{[]string{"--db", "/x/.beads", "--readonly", "list", "--json", "--id", "bd-1"}, "{}"},
+		{[]string{"-C", "/x", "--global=false", "list", "--id", "bd-1"}, "{}"},
+		{[]string{"--db", "list", "show", "--id", "bd-1"}, `{"city":"restricted"}`},
+		{[]string{"--db", "/x/.beads", "list", "--parent", "--id"}, `{"city":"restricted"}`},
 	} {
 		got := execEnvFor("bd", base, nil, tc.args...)
 		if vals := envValues(got, key); len(vals) != 1 || vals[0] != tc.want {

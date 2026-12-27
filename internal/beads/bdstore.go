@@ -823,12 +823,14 @@ func execEnvFor(name string, baseEnv []string, overrides map[string]string, args
 }
 
 // bdListHasIDFlag skips separate values emitted by listViaBDList. In
-// particular, a parent ID can itself look like a flag.
+// particular, a parent ID can itself look like a flag. Global flags can come before
+// the verb: a caller that names a store puts them there.
 func bdListHasIDFlag(args []string) bool {
-	if len(args) == 0 || args[0] != "list" {
+	verb, args := SplitBDGlobalFlags(args)
+	if verb != "list" {
 		return false
 	}
-	for i := 1; i < len(args); i++ {
+	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--id":
 			return true
