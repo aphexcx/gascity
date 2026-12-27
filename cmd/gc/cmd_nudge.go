@@ -407,56 +407,22 @@ func drainToolContext(stdin io.Reader, stdout, stderr io.Writer) error {
 	default:
 		return fmt.Errorf("unsupported tool hook %q", hook.Event)
 	}
-	city := os.Getenv("GC_CITY_PATH")
 	written := false
-	err := tmux.ConsumeToolContext(city, id, func(text string, given []tmux.ToolContextMessage) error {
+	run := toolContextHook{city: os.Getenv("GC_CITY_PATH"), id: id, stderr: stderr, write: func(text string) error {
 		// Every event takes this form, Stop too: there the turn goes on, and
 		// the transcript shows the text as it does for a tool call.
-		if err := json.NewEncoder(stdout).Encode(codexHookAdditionalContext(hook.Event, text)); err != nil {
-			return err
-		}
-		written = true
-		if err := recordToolContextDeliveries(city, id, given, time.Now()); err != nil {
-			fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck // best-effort stderr
-		}
-		return nil
-	})
-	if err != nil && written {
+		err := json.NewEncoder(stdout).Encode(codexHookAdditionalContext(hook.Event, text))
+		written = written || err == nil
+		return err
+	}}
+	err := run.run(time.Now())
+	if err != nil && (written || errors.Is(err, nudgequeue.ErrLockTimeout)) {
 		// The client ignores the output of a hook that fails, and the model is to
-		// get this one.
+		// get this one. What did not get the queue's lock waits for the next hook.
 		fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck // best-effort stderr
 		return nil
 	}
 	return err
-}
-
-// toolContextRecordWait bounds the wait for the queue's lock in a tool hook. The
-// client waits for the hook, and drops its output when the hook's time runs out.
-const toolContextRecordWait = 2 * time.Second
-
-// recordToolContextDeliveries keeps the room lines that a hook gave the model,
-// so that a hold of the session can queue those again that it never answered.
-func recordToolContextDeliveries(city, id string, given []tmux.ToolContextMessage, now time.Time) error {
-	given = slices.DeleteFunc(slices.Clone(given), func(m tmux.ToolContextMessage) bool {
-		return m.Source == "" || m.Source == "mail" || m.CreatedAt.IsZero()
-	})
-	if len(given) == 0 {
-		return nil
-	}
-	// Not withNudgeQueueState: the upkeep that follows there has no such bound.
-	err := nudgequeue.WithStateWait(city, toolContextRecordWait, func(state *nudgeQueueState) error {
-		for _, m := range given {
-			state.RecordDelivery(nudgequeue.HeldDelivery{
-				SessionID: id, Source: m.Source, Key: m.Key, Message: m.Message,
-				CreatedAt: m.CreatedAt, DeliveredAt: now.UTC(), Outcome: "accepted_for_injection",
-			})
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("the messages were given to the session, but not recorded: %w", err)
-	}
-	return nil
 }
 
 func newNudgePollCmd(stdout, stderr io.Writer) *cobra.Command {

@@ -255,7 +255,13 @@ func readToolContext(path string) (msg ToolContextMessage, there bool, err error
 // the next hook. A message is removed only after emit returned nil, so one whose
 // hook was ended before that is given again. A file without a message is left to
 // ReturnToolContext.
-func ConsumeToolContext(city, id string, emit func(text string, given []ToolContextMessage) error) (err error) {
+func ConsumeToolContext(city, id string, emit func(text string, given []ToolContextMessage) error) error {
+	return ConsumeToolContextIf(city, id, func(ToolContextMessage) bool { return true }, emit)
+}
+
+// ConsumeToolContextIf is [ConsumeToolContext] for the messages that pick chooses.
+// The others stay where they are.
+func ConsumeToolContextIf(city, id string, pick func(ToolContextMessage) bool, emit func(text string, given []ToolContextMessage) error) (err error) {
 	paths, err := waitingToolContext(city, id)
 	if err != nil {
 		return err
@@ -276,7 +282,7 @@ func ConsumeToolContext(city, id string, emit func(text string, given []ToolCont
 	count := 0
 	for _, path := range paths {
 		msg, there, _ := readToolContext(path)
-		if !there {
+		if !there || !pick(msg) {
 			continue
 		}
 		blocks, n := toolContextBlocks(msg.Message)

@@ -139,17 +139,29 @@ func HoldDelivery(cityPath string, item HeldDelivery) (bool, error) {
 	if item.SessionID == "" || cityPath == "" {
 		return false, nil
 	}
-	// The snapshot is atomically replaced. Avoid locking and rewriting the
-	// city queue on the normal live path. Recheck under lock before appending.
-	var state holdState
-	_, err := loadHolds(cityPath, &state)
-	if err != nil || state.SessionHolds[item.SessionID] == nil {
+	// Avoid locking and rewriting the city queue on the normal live path.
+	if held, err := SessionHeld(cityPath, item.SessionID); err != nil || !held {
 		return false, err
 	}
+	return HoldDeliveries(cityPath, item.SessionID, []HeldDelivery{item}, DefaultLockWait)
+}
+
+// SessionHeld reports whether the session is held, from the snapshot that is
+// atomically replaced. A hold can begin or end right after it, so who acts on the
+// answer looks again under the queue lock.
+func SessionHeld(cityPath, sessionID string) (bool, error) {
+	var state holdState
+	_, err := loadHolds(cityPath, &state)
+	return err == nil && state.SessionHolds[sessionID] != nil, err
+}
+
+// HoldDeliveries is [HoldDelivery] for several arrivals of one session, with the
+// caller's own limit on the wait for the lock. All of them are the hold's or none.
+func HoldDeliveries(cityPath, sessionID string, items []HeldDelivery, wait time.Duration) (bool, error) {
 	held := false
-	err = WithState(cityPath, func(state *State) error {
-		if h := state.SessionHolds[item.SessionID]; h != nil {
-			h.Pending = append(h.Pending, item)
+	err := WithStateWait(cityPath, wait, func(state *State) error {
+		if h := state.SessionHolds[sessionID]; h != nil {
+			h.Pending = append(h.Pending, items...)
 			held = true
 		}
 		return nil
