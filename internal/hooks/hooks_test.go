@@ -201,8 +201,8 @@ func TestInstallClaude(t *testing.T) {
 		t.Error("claude settings should contain SessionStart hook")
 	}
 	lines := claudeHookLines(t, runtimeData)
-	if len(lines) != 5 {
-		t.Errorf("fresh claude settings hold %d hook lines, want 5", len(lines))
+	if len(lines) != 8 {
+		t.Errorf("fresh claude settings hold %d hook lines, want 8", len(lines))
 	}
 	for _, line := range lines {
 		if !strings.HasPrefix(line.Command, claudeHookPrefix) {
@@ -1558,10 +1558,16 @@ func TestInstallClaudeUpgradesPreCompactPreservingCustomHookEvent(t *testing.T) 
 		t.Fatalf("PreCompact command not upgraded to include --auto:\n%s", preCompactCmd)
 	}
 
-	// The custom Stop hook must survive the upgrade verbatim.
-	stopCmd := claudeHookCommand(t, runtime, "Stop")
-	if !strings.Contains(stopCmd, `gc hook --inject`) {
-		t.Fatalf("custom Stop hook lost during upgrade — expected gc hook --inject in:\n%s", string(runtime))
+	// The custom Stop hook must survive the upgrade verbatim, beside gc's own:
+	// a session whose tool hooks were replaced would get its messages late.
+	var stopCmds []string
+	for _, entry := range claudeHookEntries(t, runtime, "Stop") {
+		for _, hook := range entry.Hooks {
+			stopCmds = append(stopCmds, hook.Command)
+		}
+	}
+	if all := strings.Join(stopCmds, "\n"); !strings.Contains(all, `gc hook --inject`) || !strings.Contains(all, `nudge drain --tool-hook`) {
+		t.Fatalf("Stop hooks after the upgrade = %q, want the custom one and gc's, in:\n%s", stopCmds, string(runtime))
 	}
 
 	// Sanity: the canonical SessionStart and UserPromptSubmit managed hooks
