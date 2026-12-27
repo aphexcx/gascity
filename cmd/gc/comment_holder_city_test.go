@@ -102,7 +102,7 @@ func (e *commentNoticeTestEnv) routeTo(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	appendToFile(t, filepath.Join(e.cityDir, ".beads", "routes.jsonl"), fmt.Sprintf("{\"prefix\":\"t-\",\"path\":%q}\n{\"prefix\":\"sess-\",\"path\":%q}\n", path, path))
+	appendToFile(t, filepath.Join(e.cityDir, ".beads", "routes.jsonl"), routeLine("t-", path)+routeLine("sess-", path))
 }
 
 // TestCommentHolderIsLookedForInTheTicketsCity adds a comment from one city to a
@@ -217,6 +217,24 @@ func setupHandClaimedElsewhere(t *testing.T, comments ...testFakeComment) (near,
 	far = setupCommentNoticeCity(t, true, state)
 	far.ownLedgerFile(t)
 	return setupSecondCity(t, far), far
+}
+
+// setupCopiedLedger makes the two cities of setupHandClaimedElsewhere, a prefix
+// route from near's ledger to far's, and in a rig of near a copy of far's ticket:
+// the same ID, title and creation time. Each change is made to the copy alone.
+func setupCopiedLedger(t *testing.T, changes ...func(*testFakeBdRecord)) (near, far, rig *commentNoticeTestEnv) {
+	t.Helper()
+	near, far = setupHandClaimedElsewhere(t)
+	near.routeTo(t, far.cityDir)
+	copied := far.loadState(t).Beads["t-far"]
+	for _, change := range changes {
+		change(&copied)
+	}
+	rig = &commentNoticeTestEnv{cityDir: filepath.Join(t.TempDir(), "own")}
+	rig.statePath = filepath.Join(rig.cityDir, ".beads", "bd-state.json")
+	writeFakeBdState(t, rig.statePath, testFakeBdState{Beads: map[string]testFakeBdRecord{"t-far": copied}})
+	near.bindRig(t, rig.cityDir)
+	return near, far, rig
 }
 
 // TestCommentCityIsReadPastTheCommentsOwnFlags names the other city's ledger
@@ -419,6 +437,30 @@ func TestCommentOnATicketAPrefixRouteLeadsTo(t *testing.T) {
 		_, stderr := near.bdAs(t, "sess-near-caller", "somebody", "--city", near.cityDir, "comments", "add", "t-far", "for the holder only")
 		requireCommentToldNobody(t, near, far, far, stderr)
 	})
+	for name, flags := range map[string][]string{"--city and a relative --db": {"--db", ".beads"}, "--city": nil} {
+		for run, caller := range map[string]string{"by the reviewer": "sess-near-caller", "by the session of the name": "sess-near-worker"} {
+			t.Run("a rig of this city has a copy of it, "+name+", "+run, func(t *testing.T) {
+				near, far, rig := setupCopiedLedger(t)
+				with := func(args ...string) []string {
+					return slices.Concat([]string{"--city", near.cityDir}, flags, args)
+				}
+				code, stderr := near.bdAs(t, caller, "somebody", with("comments", "add", "t-far", "for the holder only")...)
+				if code != 0 {
+					t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+				}
+				requireCommentToldNobody(t, near, far, far, stderr)
+				if code, stderr := near.bdAs(t, "sess-near-worker", "worker", with("close", "t-far")...); code != 0 {
+					t.Errorf("close exit = %d, want it to pass like any other session's; stderr=%q", code, stderr)
+				}
+				if got := far.shownRecord(t, "t-far"); got != "" {
+					t.Errorf("gc.comments_shown = %q: the holder's record was written for a session of another city", got)
+				}
+				if got := rig.loadState(t).Beads["t-far"]; got.Status != "in_progress" || rig.shownRecord(t, "t-far") != "" {
+					t.Errorf("the copy in this city's rig = %+v, want it untouched", got)
+				}
+			})
+		}
+	}
 	t.Run("bd cannot say where it lies", func(t *testing.T) {
 		near, far := setupHandClaimedElsewhere(t)
 		near.routeTo(t, far.cityDir)
@@ -471,6 +513,174 @@ func TestCommentWhileAnOwnStoreCannotSayWhatItHolds(t *testing.T) {
 	}
 	if msgs := env.messageBeads(t); len(msgs) != 0 || len(env.notifyCalls) != 0 {
 		t.Errorf("notices = %+v, wakes = %+v; want none while it is not known whose ticket it is", msgs, env.notifyCalls)
+	}
+}
+
+// TestCommentWhileItIsUnknownWhichStoreAnswered comments on a ticket a route leads
+// to, with a copy of it in a rig of this city, while bd does not say what tells
+// the two stores apart.
+func TestCommentWhileItIsUnknownWhichStoreAnswered(t *testing.T) {
+	for name, fault := range map[string]func(near, far *commentNoticeTestEnv) (failing, said string){
+		"bd names no store": func(_, _ *commentNoticeTestEnv) (string, string) {
+			return "where", "injected failure: where"
+		},
+		"the store the route leads to does not answer": func(_, far *commentNoticeTestEnv) (string, string) {
+			failing := "list-ids in " + filepath.Base(far.cityDir)
+			return failing, "injected failure: " + failing
+		},
+	} {
+		for run, caller := range map[string]string{"by the reviewer": "sess-near-caller", "by the session of the name": "sess-near-worker"} {
+			t.Run(name+", "+run, func(t *testing.T) {
+				near, far, _ := setupCopiedLedger(t)
+				failing, said := fault(near, far)
+				t.Setenv("BD_TEST_FAIL", failing)
+				code, stderr := near.bdAs(t, caller, "somebody", "--city", near.cityDir, "comments", "add", "t-far", "for the holder only")
+				if code != 0 || strings.Contains(stderr, "another city") || !strings.Contains(stderr, said) || !strings.Contains(stderr, "gc tries again") {
+					t.Errorf("comment exit = %d, stderr = %q; want the fault, and that gc tries again", code, stderr)
+				}
+				if msgs := near.messageBeads(t); len(msgs) != 0 || len(far.notifyCalls) != 0 {
+					t.Errorf("notices = %+v, wakes = %+v; want none while it is not known whose ticket it is", msgs, far.notifyCalls)
+				}
+				if got := far.shownRecord(t, "t-far"); got != "" {
+					t.Errorf("gc.comments_shown = %q, want none while it is not known whose ticket it is", got)
+				}
+				if code, stderr := near.bdAs(t, "sess-near-worker", "worker", "--city", near.cityDir, "close", "t-far"); code == 0 || !strings.Contains(stderr, "could not check t-far") {
+					t.Errorf("close = %d, want a refusal that names the fault; stderr=%q", code, stderr)
+				}
+			})
+		}
+	}
+}
+
+// TestCommentOnATicketARouteLeadsToOnAServer follows a route between stores whose
+// databases are on servers. There a .beads directory does not say by itself which
+// database it stands for.
+func TestCommentOnATicketARouteLeadsToOnAServer(t *testing.T) {
+	onPort := func(t *testing.T, env *commentNoticeTestEnv, port string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(env.cityDir, ".beads", "dolt-server.port"), []byte(port), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("another city's server", func(t *testing.T) {
+		near, far, rig := setupCopiedLedger(t)
+		t.Setenv("BD_TEST_STORE", "shared")
+		onPort(t, near, "4001")
+		onPort(t, rig, "4001")
+		onPort(t, far, "4002")
+		_, stderr := near.bdAs(t, "sess-near-caller", "somebody", "--city", near.cityDir, "comments", "add", "t-far", "for the holder only")
+		requireCommentToldNobody(t, near, far, far, stderr)
+	})
+	t.Run("one database behind two directories", func(t *testing.T) {
+		near, far, _ := setupCopiedLedger(t)
+		t.Setenv("BD_TEST_STORE", "shared")
+		_, stderr := near.bdAs(t, "sess-near-caller", "somebody", "--city", near.cityDir, "comments", "add", "t-far", "for the holder only")
+		if strings.Contains(stderr, "another city") || !strings.Contains(stderr, `both use a database "beads" on port 3307`) || !strings.Contains(stderr, "gc tries again") {
+			t.Errorf("stderr = %q; want what leaves it open, and that gc tries again", stderr)
+		}
+		if msgs := near.messageBeads(t); len(msgs) != 0 || len(far.notifyCalls) != 0 {
+			t.Errorf("notices = %+v, wakes = %+v; want none while it is not known whose ticket it is", msgs, far.notifyCalls)
+		}
+	})
+	t.Run("a rig of this city", func(t *testing.T) {
+		env := setupOwnRigByRoute(t)
+		t.Setenv("BD_TEST_STORE", "shared")
+		code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "--city", env.cityDir, "comments", "add", "t-rig", "for you")
+		if msgs := env.messageBeads(t); code != 0 || stderr != "" || len(msgs) != 1 || msgs[0].Metadata["mail.reader_session"] != "sess-worker" {
+			t.Errorf("exit = %d, stderr = %q, notices = %+v; want one to sess-worker", code, stderr, msgs)
+		}
+	})
+}
+
+// TestTicketRoutesLeadHome gives a city's ledger routes for t-far, which another
+// city's store and a rig of this city both have, and asks which of them answered.
+func TestTicketRoutesLeadHome(t *testing.T) {
+	const unknown = "unknown"
+	for name, tc := range map[string]struct {
+		id     string
+		routes func(far, own string) string
+		want   string // whose store answered
+	}{
+		"to the other city":              {"t-far", func(far, _ string) string { return routeLine("t-", far) }, "another city's"},
+		"to the rig":                     {"t-far", func(_, own string) string { return routeLine("t-", own) }, "this city's"},
+		"the first of two":               {"t-far", func(far, own string) string { return routeLine("t-", far) + routeLine("t-", own) }, "another city's"},
+		"after lines bd cannot read":     {"t-far", func(_, own string) string { return "# a note\n{broken\n\n" + routeLine("t-", own) }, "this city's"},
+		"a prefix without its dash":      {"t-far", func(_, own string) string { return routeLine("t", own) }, unknown},
+		"to the other city, redirected":  {"t-far", func(string, string) string { return routeLine("t-", "to-far") }, "another city's"},
+		"to the rig, redirected":         {"t-far", func(string, string) string { return routeLine("t-", "to-own") }, "this city's"},
+		"to the ledger itself":           {"t-far", func(string, string) string { return routeLine("t-", ".") }, unknown},
+		"none":                           {"t-far", func(string, string) string { return "" }, unknown},
+		"to a store without the ticket":  {"t-other", func(far, _ string) string { return routeLine("t-", far) }, unknown},
+		"two prefixes, both lead to it":  {"t-x-1", func(far, own string) string { return routeLine("t-", far) + routeLine("t-x-", own) }, unknown},
+		"two prefixes, one store has it": {"t-x-2", func(far, own string) string { return routeLine("t-", far) + routeLine("t-x-", own) }, "this city's"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			near, far, rig := setupCopiedLedger(t)
+			for _, env := range []*commentNoticeTestEnv{far, rig} {
+				state := env.loadState(t)
+				state.Beads["t-x-1"] = makeFakeWorkRecord("t-x-1", "in_progress", "worker", "")
+				if env == rig {
+					state.Beads["t-x-2"] = makeFakeWorkRecord("t-x-2", "in_progress", "worker", "")
+				}
+				writeFakeBdState(t, env.statePath, state)
+			}
+			relative := func(dir string) string {
+				path, err := filepath.Rel(near.cityDir, dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return path
+			}
+			for name, to := range map[string]string{"to-far": far.cityDir, "to-own": rig.cityDir} {
+				dir := filepath.Join(near.cityDir, name, ".beads")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "redirect"), []byte(filepath.Join(to, ".beads")+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lines := tc.routes(relative(far.cityDir), relative(rig.cityDir))
+			if err := os.WriteFile(filepath.Join(near.cityDir, ".beads", "routes.jsonl"), []byte(lines), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := loadCityConfig(near.cityDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope, err := openBdScope(near.cityDir, cfg, bdCityScopeTarget(near.cityDir, cfg))
+			if err != nil {
+				t.Fatal(err)
+			}
+			routes := ticketRoutes{cfg: cfg, asked: scope}
+			home, err := routes.leadHome(tc.id)
+			got := map[bool]string{true: "this city's", false: "another city's"}[home]
+			if err != nil {
+				got = unknown
+			}
+			if got != tc.want {
+				t.Errorf("%s was found in %s store (%v), want %s", tc.id, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func routeLine(prefix, path string) string {
+	return fmt.Sprintf("{\"prefix\":%q,\"path\":%q}\n", prefix, path)
+}
+
+// TestCommentThroughAnotherCitysRouteBackHome opens the other city's ledger, whose
+// route leads to the commenter's own.
+func TestCommentThroughAnotherCitysRouteBackHome(t *testing.T) {
+	near, far := setupHandClaimedElsewhere(t)
+	near.ownLedgerFile(t)
+	state := near.loadState(t)
+	state.Beads["t-near"] = makeFakeWorkRecord("t-near", "in_progress", "worker", "")
+	writeFakeBdState(t, near.statePath, state)
+	far.routeTo(t, near.cityDir)
+	code, stderr := near.bdAs(t, "sess-near-caller", "somebody", "-C", far.cityDir, "comments", "add", "t-near", "for you")
+	if msgs := near.messageBeads(t); code != 0 || stderr != "" || len(msgs) != 1 || msgs[0].Metadata["mail.reader_session"] != "sess-near-worker" {
+		t.Errorf("exit = %d, stderr = %q, notices = %+v; want one to sess-near-worker", code, stderr, msgs)
 	}
 }
 
@@ -572,6 +782,37 @@ func TestBatchCloseComparesItsLedgerOnce(t *testing.T) {
 	}
 	if lookups < 10 {
 		t.Errorf("where a ticket lies was asked %d times, want it for each of the ten", lookups)
+	}
+}
+
+// TestBatchCloseComparesARoutesStoreOnce does the same for tickets that a route
+// leads to.
+func TestBatchCloseComparesARoutesStoreOnce(t *testing.T) {
+	asked := func(t *testing.T, tickets int) (comparisons int) {
+		t.Helper()
+		near, far := setupHandClaimedElsewhere(t)
+		near.routeTo(t, far.cityDir)
+		argv := []string{"--city", near.cityDir, "close"}
+		state := far.loadState(t)
+		for i := range tickets {
+			id := fmt.Sprintf("t-%02d", i)
+			state.Beads[id] = makeFakeWorkRecord(id, "in_progress", "worker", "")
+			argv = append(argv, id)
+		}
+		writeFakeBdState(t, far.statePath, state)
+		log := filepath.Join(t.TempDir(), "bd.log")
+		t.Setenv("BD_TEST_LOG", log)
+		if code, stderr := near.bdAs(t, "sess-near-worker", "worker", argv...); code != 0 {
+			t.Fatalf("close = %d; stderr=%q", code, stderr)
+		}
+		raw, err := os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(raw), `"where"`) + strings.Count(string(raw), `"dolt", "show"`)
+	}
+	if one, ten := asked(t, 1), asked(t, 10); one == 0 || ten != one {
+		t.Errorf("a close of ten tickets asked bd %d times about their store, one of one ticket %d times; want the same", ten, one)
 	}
 }
 

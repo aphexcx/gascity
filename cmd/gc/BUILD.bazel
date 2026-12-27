@@ -519,6 +519,7 @@ go_library(
         "template_resolve_t3bridge.go",
         "test_guard.go",
         "tick_delta_lanes_lifecycle.go",
+        "ticket_routes.go",
         "transcriptmeta_reconcile.go",
         "usage_compute.go",
         "user_private_group.go",

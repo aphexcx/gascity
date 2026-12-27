@@ -2,13 +2,11 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,6 +38,7 @@ type commentLedger struct {
 	run      func(args ...string) ([]byte, error)
 	fetched  map[string]beads.Bead // rows prefetch has read, each used once
 	bound    map[string]bool       // tickets ticket found in a class binding of the city
+	routes   ticketRoutes          // where bd found the tickets the ledger itself does not have
 	// otherLedger reports whether the command's own flags took it to a ledger
 	// that is not known to be this city's. bd is asked once for a command.
 	otherLedger func() (bool, error)
@@ -51,28 +50,21 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 	if !commentNoticeConfirmEnabled(cfg) {
 		return nil
 	}
-	env = withEnvValue(workQueryEnvForDir(env, target.ScopeRoot), "BD_JSON_ENVELOPE", "0")
-	if filepath.IsAbs(bdPath) {
-		env = withEnvValue(env, "BD_BIN", bdPath)
-	}
-	childEnv := hookClaimEnvMap(env, target.ScopeRoot, "")
+	scope := newBdScope(cityPath, target, bdPath, env)
 	selectors := bdDatabaseSelectors(bdArgs)
-	runner := func(dir, name string, args ...string) ([]byte, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), commentLedgerTimeout)
-		defer cancel()
-		return beads.ExecCommandRunnerWithExactEnvContext(ctx, childEnv)(dir, name, slices.Concat(selectors, args)...)
-	}
+	runner := scope.runner(selectors...)
 	ledger := &commentLedger{
 		cityPath: cityPath,
 		cfg:      cfg,
-		env:      childEnv,
+		env:      hookClaimEnvMap(scope.env, target.ScopeRoot, ""),
 		store:    beads.NewBdStore(target.ScopeRoot, runner),
 		run: func(args ...string) ([]byte, error) {
 			return runner(target.ScopeRoot, "bd", args...)
 		},
-		bound: map[string]bool{},
+		bound:  map[string]bool{},
+		routes: ticketRoutes{cfg: cfg, asked: scope, selectors: selectors},
 		otherLedger: sync.OnceValues(func() (bool, error) {
-			return bdSelectorsNameAnotherLedger(cityPath, target, bdPath, selectors, env)
+			return bdSelectorsNameAnotherLedger(scope, selectors)
 		}),
 	}
 	ledger.city = &ticketCity{cfg: cfg, outside: ledger.outside}
@@ -82,16 +74,11 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 // openCommentLedger binds a ledger to a scope no bd invocation was resolved
 // for: a tick's retry, or a close the class door serves in process.
 func openCommentLedger(cityPath string, cfg *config.City, target execStoreTarget) (*commentLedger, error) {
-	opts := bdEnvOptions{cityConfig: cfg, recovery: bdRecoveryWithProvider}
-	bdPath, err := opts.resolveBdBinaryForScope(cityPath, target.ScopeRoot)
+	scope, err := openBdScope(cityPath, cfg, target)
 	if err != nil {
 		return nil, err
 	}
-	env, err := bdCommandEnvWithOptions(cityPath, cfg, target, opts)
-	if err != nil {
-		return nil, err
-	}
-	return newCommentLedger(cityPath, cfg, target, bdPath, nil, env), nil
+	return newCommentLedger(cityPath, cfg, target, scope.bdPath, nil, scope.env), nil
 }
 
 // bdDatabaseSelectors returns the global flags of a bd argv that decide which

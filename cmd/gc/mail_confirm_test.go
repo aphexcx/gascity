@@ -798,6 +798,10 @@ func TestMailForAnotherCitysTicketStaysAway(t *testing.T) {
 			writeFakeBdState(t, far.statePath, state)
 			return near
 		},
+		"found by a route, with a copy in a rig of this city": func(t *testing.T) *commentNoticeTestEnv {
+			near, _, _ := setupCopiedLedger(t, func(own *testFakeBdRecord) { own.Status, own.Assignee = "open", "" })
+			return near
+		},
 	} {
 		for road, send := range ticketMailRoads {
 			t.Run(name+"/"+road, func(t *testing.T) {
@@ -812,6 +816,27 @@ func TestMailForAnotherCitysTicketStaysAway(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestMailWaitsWhileItIsUnknownWhichStoreAnswered asks for the holder of a ticket a
+// route leads to, with a copy of it in a rig of this city, while bd names no store.
+func TestMailWaitsWhileItIsUnknownWhichStoreAnswered(t *testing.T) {
+	for road, send := range ticketMailRoads {
+		t.Run(road, func(t *testing.T) {
+			near, _, _ := setupCopiedLedger(t)
+			near.readyForTicketMail(t, "t-far")
+			t.Setenv("BD_TEST_FAIL", "where")
+			said := send(t, near, "t-far")
+			if strings.Contains(said, "another city") || !strings.Contains(said, "injected failure: where") {
+				t.Errorf("the sender reads %q, want the fault", said)
+			}
+			for _, m := range near.messageBeads(t) {
+				if m.ID != "gc-70" || m.Status != "open" {
+					t.Errorf("message %s (%s, %s) while it is not known whose ticket it is; want the original alone, open", m.ID, m.Title, m.Status)
+				}
+			}
+		})
 	}
 }
 
@@ -859,13 +884,12 @@ func TestTicketIsThisCitysThoughOneStoreDoesNotAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := openMailTestStore(t, env.cityDir)
-	ticket, err := store.Get("t-rig")
-	if err != nil {
-		t.Fatal(err)
+	ticket, found, err := lookupTicketBead(cfg, env.cityDir, openMailTestStore(t, env.cityDir), nil, "t-rig")
+	if err != nil || !found {
+		t.Fatalf("lookup = %v, %v", found, err)
 	}
 	t.Setenv("BD_TEST_FAIL", "list-ids in "+filepath.Base(env.cityDir))
-	if why, err := outsideCityStores(cfg, env.cityDir, store, nil)(ticket); why != "" || err != nil {
+	if why, err := outsideCityStores(cfg, env.cityDir, ticket)(ticket.Bead); why != "" || err != nil {
 		t.Errorf("outside = %q, %v; want the ticket known to be this city's", why, err)
 	}
 }

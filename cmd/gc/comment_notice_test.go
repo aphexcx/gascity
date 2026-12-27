@@ -241,7 +241,14 @@ import os
 import sys
 
 state_path = os.environ["BD_TEST_STATE"]
-beads_dir = os.environ.get("BEADS_DIR", "")
+
+# A .beads directory can hold the path of another in its place. bd follows it from
+# BEADS_DIR, from -C and from a route, and not from --db.
+def redirected(d):
+    path = os.path.join(d, "redirect")
+    return os.path.join(os.path.dirname(d), open(path).read().strip()) if os.path.exists(path) else d
+
+beads_dir = redirected(os.environ.get("BEADS_DIR", ""))
 scoped_state = os.path.join(beads_dir, "bd-state.json")
 if beads_dir and os.path.exists(scoped_state):
     # A scope with a ledger of its own. When that ledger is on a server of its
@@ -327,7 +334,7 @@ fail_if("everything")
 store_mode = os.environ.get("BD_TEST_STORE", "embedded")
 where_dir = beads_dir
 if chosen.get("--directory"):
-    where_dir = os.path.join(chosen["--directory"], ".beads")
+    where_dir = redirected(os.path.join(chosen["--directory"], ".beads"))
     state_path = os.path.join(where_dir, "bd-state.json")
 database = chosen.get("--database", "")
 db = chosen.get("--db", "")
@@ -348,7 +355,9 @@ if cmd == "where":
     sys.exit(0)
 
 if args[:2] == ["dolt", "show"]:
-    emit({"backend": "dolt", "database": "beads", "embedded": store_mode == "embedded"})
+    port_path = os.path.join(where_dir, "dolt-server.port")
+    port = {} if store_mode == "embedded" else {"port": int(open(port_path).read()) if os.path.exists(port_path) else 3307}
+    emit({"backend": "dolt", "database": "beads", "embedded": store_mode == "embedded", **port})
     sys.exit(0)
 
 # Every other command opens the database that was named, where its mode has one.
@@ -401,7 +410,8 @@ def follow_route(bid):
         routes = [json.loads(line) for line in f if line.strip()]
     routes = sorted((r for r in routes if r["prefix"].endswith("-") and bid.startswith(r["prefix"])), key=lambda r: len(r["prefix"]))
     if routes and routes[-1]["path"] != ".":
-        local, state_path = state_path, os.path.join(os.path.dirname(os.path.abspath(where_dir)), routes[-1]["path"], ".beads", "bd-state.json")
+        target = redirected(os.path.join(os.path.dirname(os.path.abspath(where_dir)), routes[-1]["path"], ".beads"))
+        local, state_path = state_path, os.path.join(target, "bd-state.json")
         if os.path.exists(state_path) and bid in load()["beads"]:
             st = load()
         else:

@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -130,63 +128,19 @@ func rowOf(store beads.Store, id string) (row beads.Bead, found bool, err error)
 	return rows[i], true, nil
 }
 
-// storeHolds reports whether a store holds a ticket itself. The row is compared,
-// since two stores can each hold a ticket of one ID.
-func storeHolds(store beads.Store, ticket beads.Bead) (bool, error) {
-	row, found, err := rowOf(store, ticket.ID)
-	return found && row.Title == ticket.Title && row.CreatedAt.Truncate(time.Second).Equal(ticket.CreatedAt.Truncate(time.Second)), err
-}
-
-// cityStoreHolds reports whether a ticket that was reached through another store
-// lies in one of the city's own. A route can lead to a rig of this city as well as
-// to another city, and says nothing of whose store it leads to: which stores are
-// the city's own is read from its configuration. One that cannot be asked leaves
-// the answer open, and is an error.
-func cityStoreHolds(cityPath string, cfg *config.City, ticket beads.Bead) (bool, error) {
-	if cfg == nil || cityPath == "" {
-		return false, nil
-	}
-	resolveRigPaths(cityPath, cfg.Rigs)
-	scopes := []execStoreTarget{bdCityScopeTarget(cityPath, cfg)}
-	for _, rig := range cfg.Rigs {
-		if strings.TrimSpace(rig.Path) == "" {
-			continue
-		}
-		scope := bdRigScopeTarget(cityPath, rig)
-		if strings.EqualFold(scope.Prefix, beadPrefix(cfg, ticket.ID)) {
-			scopes = slices.Insert(scopes, 0, scope) // the likeliest first
-		} else {
-			scopes = append(scopes, scope)
-		}
-	}
-	var unread error
-	for _, scope := range scopes {
-		store, err := openStoreAtForCityWithConfig(scope.ScopeRoot, cityPath, cfg)
-		if err != nil {
-			unread = errors.Join(unread, fmt.Errorf("opening the %s store to look for %s: %w", scopeLabel(scope), ticket.ID, err))
-			continue
-		}
-		here, err := storeHolds(store, ticket)
-		_ = closeBeadStoreHandle(store)
-		if here {
-			return true, nil
-		}
-		unread = errors.Join(unread, err)
-	}
-	return false, unread
-}
-
 // outside is ticketCity's for a ticket this ledger answered for. A ticket a class
-// binding of the city holds is the city's, whatever the ledger has of it.
+// binding of the city holds is the city's, whatever the ledger has of it. One the
+// ledger has itself is where the command's flags lead, since bd asks the store it
+// opens first. For any other the store that bd's route leads to has answered.
 func (l *commentLedger) outside(ticket beads.Bead) (why string, err error) {
 	here := l.bound[ticket.ID]
 	if !here {
-		if here, err = storeHolds(l.store, ticket); err != nil {
+		if _, here, err = rowOf(l.store, ticket.ID); err != nil {
 			return "", err
 		}
 	}
 	if !here {
-		if here, err = cityStoreHolds(l.cityPath, l.cfg, ticket); err != nil || here {
+		if here, err = l.routes.leadHome(ticket.ID); err != nil || here {
 			return "", err
 		}
 		return reachedByRoute, nil
@@ -203,15 +157,13 @@ func (l *commentLedger) outside(ticket beads.Bead) (why string, err error) {
 
 // bdSelectorsNameAnotherLedger reports whether the selectors the ledger runs
 // with (bdDatabaseSelectors) name a store that bd does not find to be the one of
-// the scope gc resolved. It asks bd nothing when they name no store. env is the
-// ledger's own.
-func bdSelectorsNameAnotherLedger(cityPath string, target execStoreTarget, bdPath string, selectors, env []string) (bool, error) {
+// the scope gc resolved. It asks bd nothing when they name no store.
+func bdSelectorsNameAnotherLedger(scope bdScope, selectors []string) (bool, error) {
 	store, database := bdSelectorsNameStore(selectors)
 	if !store {
 		return false, nil
 	}
-	runner := &bdWatchRunner{bdPath: bdPath, dir: target.ScopeRoot, env: env, cityPath: cityPath, scopeRoot: target.ScopeRoot, stderr: io.Discard}
-	same, err := bdSelectorsMatchScope(context.Background(), runner.run, target.ScopeRoot, selectors, database, env)
+	same, err := bdSelectorsMatchScope(context.Background(), scope.watchRunner().run, scope.target.ScopeRoot, selectors, database, scope.env)
 	return !same, err
 }
 

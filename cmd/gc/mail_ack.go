@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -721,6 +722,14 @@ func formatEndedTimestamp(info sessionpkg.Info) string {
 	return "earlier"
 }
 
+// foundTicket is a ticket and the store of the city that answered for it.
+type foundTicket struct {
+	beads.Bead
+	bound     bool        // a class binding of the city has it
+	asked     beads.Store // the store that was asked, nil for one the lookup opened and has closed
+	scopeRoot string      // where that store is
+}
+
 // lookupTicketBead finds ticketID in the city's class bindings, then in the city
 // store and the rigStores already open, then by opening the store that owns it.
 // A graph step lives in the binding of its class on a split city, which is none
@@ -729,34 +738,34 @@ func formatEndedTimestamp(info sessionpkg.Info) string {
 // be in a rig that is suspended or did not open, so that rig is asked last.
 //
 // found is false only when no store has the ticket. A store that could not be
-// read leaves that open, and is an error. bound says that a class binding has it.
-func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, rigStores map[string]beads.Store, ticketID string) (ticket beads.Bead, found, bound bool, err error) {
+// read leaves that open, and is an error.
+func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, rigStores map[string]beads.Store, ticketID string) (ticket foundTicket, found bool, err error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if ticketID == "" {
-		return beads.Bead{}, false, false, nil
+		return foundTicket{}, false, nil
 	}
 	if cityPath != "" {
 		owner, bound, err := cliByIDBindingOwner(cityPath, ticketID)
 		if err != nil {
-			return beads.Bead{}, false, false, err
+			return foundTicket{}, false, err
 		}
 		if bound {
 			b, err := beadForOwner(owner, ticketID)
-			return b, err == nil, true, err
+			return foundTicket{Bead: b, bound: true}, err == nil, err
 		}
 	}
 	var unread error
 	for _, ws := range collectDispatchWorkStores(cityStore, rigStores) {
 		b, err := ws.Get(ticketID)
 		if err == nil {
-			return b, true, false, nil
+			return foundTicket{Bead: b, asked: ws, scopeRoot: rootOfWorkStore(cfg, cityPath, ws, cityStore, rigStores)}, true, nil
 		}
 		if !errors.Is(err, beads.ErrNotFound) {
 			unread = errors.Join(unread, err)
 		}
 	}
 	if unread != nil || cfg == nil || cityPath == "" {
-		return beads.Bead{}, false, false, unread
+		return foundTicket{}, false, unread
 	}
 	resolveRigPaths(cityPath, cfg.Rigs)
 	var opened []beads.Store
@@ -765,7 +774,7 @@ func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, 
 			_ = closeBeadStoreHandle(s)
 		}
 	}()
-	owner, _, err := resolveOwningStoreDir(ticketID, cfg, cityPath, func(path string) (beads.Store, error) {
+	owner, root, err := resolveOwningStoreDir(ticketID, cfg, cityPath, func(path string) (beads.Store, error) {
 		s, err := openStoreAtForCityWithConfig(path, cityPath, cfg)
 		if err == nil {
 			opened = append(opened, s)
@@ -773,36 +782,76 @@ func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, 
 		return s, err
 	})
 	if err == nil {
-		ticket, err = owner.Get(ticketID)
+		ticket.scopeRoot = root
+		ticket.Bead, err = owner.Get(ticketID)
 	}
 	if errors.Is(err, beads.ErrNotFound) {
-		return beads.Bead{}, false, false, nil
+		return foundTicket{}, false, nil
 	}
-	return ticket, err == nil, false, err
+	return ticket, err == nil, err
+}
+
+// rootOfWorkStore returns the scope root of one of collectDispatchWorkStores'
+// stores, "" for a rig the configuration does not have.
+func rootOfWorkStore(cfg *config.City, cityPath string, store, cityStore beads.Store, rigStores map[string]beads.Store) string {
+	if store == cityStore {
+		return cityPath
+	}
+	if cfg != nil {
+		for _, rig := range cfg.Rigs {
+			if rigStores[rig.Name] == store {
+				return resolveStoreScopeRoot(cityPath, rig.Path)
+			}
+		}
+	}
+	return ""
 }
 
 // outsideCityStores is ticketCity's outside for a ticket read from the city's own
-// stores: any of them answers for a ticket of another city that a prefix route
-// leads to.
-func outsideCityStores(cfg *config.City, cityPath string, cityStore beads.Store, rigStores map[string]beads.Store) func(beads.Bead) (string, error) {
-	return func(ticket beads.Bead) (string, error) {
-		var unread error
-		for _, ws := range collectDispatchWorkStores(cityStore, rigStores) {
-			here, err := storeHolds(ws, ticket)
-			if here {
-				return "", nil
-			}
-			unread = errors.Join(unread, err)
+// stores. A store that has the ticket itself has answered for it. For any other the
+// store that bd's route leads to has, which can be another city's.
+func outsideCityStores(cfg *config.City, cityPath string, ticket foundTicket) func(beads.Bead) (string, error) {
+	return func(beads.Bead) (string, error) {
+		if ticket.bound {
+			return "", nil
 		}
-		here, err := cityStoreHolds(cityPath, cfg, ticket)
+		store := ticket.asked
+		if store == nil {
+			var err error
+			if store, err = openStoreAtForCityWithConfig(ticket.scopeRoot, cityPath, cfg); err != nil {
+				return "", fmt.Errorf("opening the store at %s to look for %s: %w", ticket.scopeRoot, ticket.ID, err)
+			}
+			defer func() { _ = closeBeadStoreHandle(store) }()
+		}
+		_, here, unread := rowOf(store, ticket.ID)
 		if here {
 			return "", nil
+		}
+		home, err := routedHome(cfg, cityPath, ticket)
+		if home {
+			return "", nil // whichever of the two answered is this city's
 		}
 		if err = errors.Join(unread, err); err != nil {
 			return "", err
 		}
 		return reachedByRoute, nil
 	}
+}
+
+// routedHome reports whether a route of the store that was asked for a ticket leads
+// to a store of this city.
+func routedHome(cfg *config.City, cityPath string, ticket foundTicket) (bool, error) {
+	scopes := cityScopes(cityPath, cfg, "")
+	i := slices.IndexFunc(scopes, func(s execStoreTarget) bool { return samePath(s.ScopeRoot, ticket.scopeRoot) })
+	if i < 0 {
+		return false, fmt.Errorf("the store that answered for %s is none the configuration names", ticket.ID)
+	}
+	scope, err := openBdScope(cityPath, cfg, scopes[i])
+	if err != nil {
+		return false, err
+	}
+	routes := ticketRoutes{cfg: cfg, asked: scope}
+	return routes.leadHome(ticket.ID)
 }
 
 // findLiveHolderForTicket finds a live session currently holding ticketID in
@@ -826,7 +875,8 @@ func findLiveHolderForTicket(
 	if ticketID == "" || sessStore == nil {
 		return sessionpkg.Info{}, false, false, nil
 	}
-	ticket, ok, bound, err := lookupTicketBead(cfg, cityPath, cityStore, rigStores, ticketID)
+	lookedUp, ok, err := lookupTicketBead(cfg, cityPath, cityStore, rigStores, ticketID)
+	ticket := lookedUp.Bead
 	if err != nil {
 		return sessionpkg.Info{}, false, false, fmt.Errorf("reading ticket %s: %w", ticketID, err)
 	}
@@ -842,10 +892,7 @@ func findLiveHolderForTicket(
 	if strings.TrimSpace(ticket.Assignee) == "" {
 		return sessionpkg.Info{}, false, false, nil
 	}
-	city := &ticketCity{cfg: cfg, outside: outsideCityStores(cfg, cityPath, cityStore, rigStores)}
-	if bound {
-		city.outside = func(beads.Bead) (string, error) { return "", nil }
-	}
+	city := &ticketCity{cfg: cfg, outside: outsideCityStores(cfg, cityPath, lookedUp)}
 	if err := city.byLabel(ticket); err != nil {
 		return sessionpkg.Info{}, false, false, err
 	}
