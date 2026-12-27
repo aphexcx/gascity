@@ -584,6 +584,29 @@ func TestHeavySlotShardRunnersWait(t *testing.T) {
 		}
 		q.requireOne(t, "ex-lane1")
 	})
+	// What the checkout's own Git configuration says must not reach these tests:
+	// they start the runners where they stand, and a clone can say none.
+	t.Run("in a clone that says none", func(t *testing.T) {
+		t.Parallel()
+		q := newHeavyQueue(t)
+		f := newShardRunnerFixture(t)
+		f.root = filepath.Join(t.TempDir(), "clone")
+		copyHeavySlotFiles(t, f.root, "go.mod", "scripts/test-go-test-shard", "scripts/test-path", "scripts/test-gitconfig-path",
+			"scripts/lib/go-toolchain.sh", "scripts/lib/common.sh", "scripts/lib/test-slice.sh", "scripts/lib/harness-reap.sh")
+		for _, args := range [][]string{{"init", "-q"}, {"config", "gascity.heavySlotTool", "none"}} {
+			if code, out := runBounded(t, f.root, f.env, "", "git", args...); code != 0 {
+				t.Fatalf("git %v: exit %d\n%s", args, code, out)
+			}
+		}
+		q.fill(t)
+		run := startSlotRun(t, f.root, append(slices.Clone(f.env), q.env(t)...), "bash", "scripts/test-go-test-shard", "./cmd/gc", "1", "2")
+		run.waits(t)
+		q.open(t)
+		if code, out := run.result(t); code != 0 || f.tests(t) != 2 {
+			t.Errorf("exit %d, %d Go runs\n%s", code, f.tests(t), out)
+		}
+		q.requireOne(t, "ex-lane1")
+	})
 	t.Run("in a slot taken by hand", func(t *testing.T) {
 		t.Parallel()
 		q := newHeavyQueue(t)

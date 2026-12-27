@@ -140,16 +140,20 @@ func (q heavyQueue) requireOne(t *testing.T, ticket string) {
 	}
 }
 
-// heavySlotSetting writes a Git configuration that names the tool.
+// heavySlotSetting writes a Git configuration that names the tool. Some tests
+// start the runners of this checkout, whose clone can have the setting too and
+// would come before a global one. What the environment gives comes last.
 func heavySlotSetting(t *testing.T, tool string) []string {
 	t.Helper()
 	config := filepath.Join(t.TempDir(), "gitconfig")
 	content := "[user]\n\tname = test\n\temail = test@example.invalid\n"
+	env := []string{"GC_HEAVY_SLOT=", "GITHUB_ACTIONS=", "GIT_CONFIG_GLOBAL=" + config}
 	if tool != "" {
 		content += "[gascity]\n\theavySlotTool = " + tool + "\n"
+		env = append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=gascity.heavySlotTool", "GIT_CONFIG_VALUE_0="+tool)
 	}
 	writeTestFile(t, config, content)
-	return []string{"GC_HEAVY_SLOT=", "GITHUB_ACTIONS=", "GIT_CONFIG_GLOBAL=" + config}
+	return env
 }
 
 // heavyMakeFixture has the repository's GNUmakefile before a Makefile whose

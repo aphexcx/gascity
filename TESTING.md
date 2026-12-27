@@ -1208,8 +1208,8 @@ shows each run under its ticket: `GC_HEAVY_SLOT_TICKET` if set, else the ID in
 the branch name, else the bead the lane was started for. Without any of these
 the run ends with one line that asks for `GC_HEAVY_SLOT_TICKET`.
 
-A Make goal without a rule and a wrong shard number do not wait: they are
-refused at once.
+A Make goal that matches the list and has no rule (`lint-missing`) and a wrong
+shard number do not wait: they are refused at once.
 
 A commit that has to wait says so in one line, before anything is formatted or
 staged: its place in the queue, that the place is kept for an hour, and that a
