@@ -434,10 +434,9 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 		return base
 	}
 
-	// Rows 5 & 4: All capacity on the target lane holds other tickets.
-	// If a multi-session pool still has unused capacity (len(liveBusy) < poolCap),
-	// fall through so bound/held/asleep explains why a new slot has not claimed it.
-	if poolCap := dispatchPoolCapacity(findDispatchAgentConfig(in.Cfg, base.Target), len(liveBusy)); len(liveBusy) > 0 && len(liveBusy) >= poolCap {
+	// Rows 5 & 4: Every session the pool may run holds another ticket.
+	poolCap, limited := dispatchPoolCapacity(in.Cfg, base.Target, len(liveBusy))
+	if len(liveBusy) > 0 && limited && len(liveBusy) >= poolCap {
 		if poolCap > 1 {
 			heldIDs := make([]string, 0, len(liveBusy))
 			names := make([]string, 0, len(liveBusy))
@@ -479,6 +478,12 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 		base.Action = "wait"
 		base.Line = fmt.Sprintf("queued: %s behind %s (%s) on %s", base.BeadID, bs.claim.id, sinceDesc, bs.info.ID)
 		return base
+	}
+
+	// A held or a bound session keeps its slot from the ticket. It speaks for the
+	// lane only when no other session can claim: none sleeps and no slot is free.
+	if len(asleep) > 0 || !limited || len(liveBusy)+len(bound)+len(held) < poolCap {
+		bound, held = nil, nil
 	}
 
 	// Row 10: Drained/asleep session still bound to an old closed ticket.
@@ -557,8 +562,15 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 			formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, a.ID, wakeNote)
 		return base
 	}
-	base.Line = fmt.Sprintf("not claimed after %s: %s (lane %s is asleep; no live session)",
-		formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, base.Target)
+	state := fmt.Sprintf("lane %s is asleep; no live session", base.Target)
+	if n := len(liveBusy); n > 0 {
+		sessionWord := "sessions"
+		if n == 1 {
+			sessionWord = "session"
+		}
+		state = fmt.Sprintf("%s has %d busy %s and room for more; no other has started", base.Target, n, sessionWord)
+	}
+	base.Line = fmt.Sprintf("not claimed after %s: %s (%s)", formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, state)
 	return base
 }
 
@@ -800,14 +812,28 @@ func findDispatchAgentConfig(cfg *config.City, target string) *config.Agent {
 	return nil
 }
 
-func dispatchPoolCapacity(agentCfg *config.Agent, liveBusyCount int) int {
-	if agentCfg != nil && agentCfg.MaxActiveSessions != nil && *agentCfg.MaxActiveSessions > 0 {
-		return *agentCfg.MaxActiveSessions
+// dispatchPoolCapacity returns how many sessions the target may run at once, as
+// the agent, its rig or the workspace caps it, and false when nothing does. An
+// always-on named session that serves the target's work is the whole of it. A
+// target that is no configured agent is one session, or as many as are busy.
+func dispatchPoolCapacity(cfg *config.City, target string, busy int) (poolCap int, limited bool) {
+	atLeast := max(busy, 1)
+	agentCfg := findDispatchAgentConfig(cfg, target)
+	if agentCfg == nil {
+		return atLeast, true
 	}
-	if liveBusyCount > 1 {
-		return liveBusyCount
+	if seats := alwaysOnSeatCount(cfg, *agentCfg); seats > 0 {
+		return seats, true
 	}
-	return 1
+	resolved := agentCfg.ResolvedMaxActiveSessions(cfg)
+	switch {
+	case resolved == nil || *resolved < 0:
+		return 0, false
+	case *resolved == 0:
+		return atLeast, true
+	default:
+		return *resolved, true
+	}
 }
 
 func dispatchReferenceTime(b beads.Bead) (time.Time, bool) {

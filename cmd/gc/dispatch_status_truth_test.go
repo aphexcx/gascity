@@ -498,6 +498,123 @@ func TestDispatchStatusListsAWorkflowRootByItsRunTarget(t *testing.T) {
 		"not claimed after 600 s: gc-1 (lane rig/worker-a is asleep; no live session)")
 }
 
+// The pool's own cap decides whether another session can claim.
+
+// truthBusy gives rig/pool a running session for each ticket named.
+func truthBusy(ids ...string) []beads.Bead {
+	var rows []beads.Bead
+	for _, id := range ids {
+		rows = append(rows,
+			truthClaimed("held-"+id, "", "sess-"+id),
+			makeDispatchSessionBead("sess-"+id, "rig/pool", "active", map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "held-" + id}))
+	}
+	return rows
+}
+
+func TestDispatchStatusReadsAPoolsCapacityFromTheConfig(t *testing.T) {
+	const room = "not claimed after 600 s: gc-1 (rig/pool has "
+	for _, tc := range []struct {
+		name                 string
+		agent, rig, city     *int
+		busy                 []string
+		wantPrefix, wantTail string
+	}{
+		{"no cap at all", nil, nil, nil, []string{"a"}, room + "1 busy session", "no other has started)"},
+		{"a cap from the rig with room", nil, intPtr(3), nil, []string{"a", "b"}, room + "2 busy sessions", "no other has started)"},
+		{"a cap from the rig, full", nil, intPtr(2), nil, []string{"a", "b"}, "queued: gc-1 in rig/pool (2 of 2 sessions hold tickets: ", "held-a, held-b)"},
+		{"a cap from the workspace with room", nil, nil, intPtr(2), []string{"a"}, room + "1 busy session", "no other has started)"},
+		{"a cap from the workspace, full", nil, nil, intPtr(1), []string{"a"}, "queued: gc-1 behind held-a (", " on sess-a"},
+		{"the agent's own cap comes first", intPtr(1), intPtr(3), intPtr(3), []string{"a"}, "queued: gc-1 behind held-a (", " on sess-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := truthConfig(config.Agent{Name: "pool", Dir: "rig", MaxActiveSessions: tc.agent})
+			cfg.Rigs = []config.Rig{{Name: "rig", Path: "/tmp/rig", MaxActiveSessions: tc.rig}}
+			cfg.Workspace.MaxActiveSessions = tc.city
+			store := truthStore(append(truthBusy(tc.busy...), truthTicket("gc-1", "rig/pool", nil))...)
+			got := truthStatus(t, truthOptions(t, cfg, store))
+			if len(got) != 1 || !strings.HasPrefix(got[0], tc.wantPrefix) || !strings.HasSuffix(got[0], tc.wantTail) {
+				t.Fatalf("status lines = %q, want one %q ... %q", got, tc.wantPrefix, tc.wantTail)
+			}
+		})
+	}
+}
+
+// An always-on named session serves its template's work in place of a pool, so no
+// other session will start for a ticket, cap or no cap.
+func TestDispatchStatusKnowsAnAlwaysOnSeatIsTheOnlyOne(t *testing.T) {
+	cfg := truthConfig(config.Agent{Name: "pool", Dir: "rig"})
+	cfg.NamedSessions = []config.NamedSession{{Template: "pool", Dir: "rig", Mode: "always"}}
+	ticket := truthTicket("gc-1", "rig/pool", nil)
+
+	got := truthStatus(t, truthOptions(t, cfg, truthStore(append(truthBusy("a"), ticket)...)))
+	if len(got) != 1 || !strings.HasPrefix(got[0], "queued: gc-1 behind held-a (") {
+		t.Errorf("status lines with the seat busy = %q, want gc-1 queued behind held-a", got)
+	}
+	held := makeDispatchSessionBead("sess-a", "rig/pool", "asleep", map[string]string{"wait_hold": "true"})
+	requireStatusLines(t, truthStatus(t, truthOptions(t, cfg, truthStore(held, ticket))),
+		"queued: gc-1 on rig/pool (sess-a is held)")
+
+	// A minimum of the template's own starts pool sessions beside the seat.
+	cfg.Agents[0].MinActiveSessions = intPtr(1)
+	requireStatusLines(t, truthStatus(t, truthOptions(t, cfg, truthStore(append(truthBusy("a"), ticket)...))),
+		"not claimed after 600 s: gc-1 (rig/pool has 1 busy session and room for more; no other has started)")
+}
+
+func TestDispatchStatusOneSlotDoesNotSpeakForAPool(t *testing.T) {
+	held := makeDispatchSessionBead("sess-a", "rig/pool", "asleep", map[string]string{"held_until": truthNow.Add(time.Hour).Format(time.RFC3339)})
+	bound := makeDispatchSessionBead("sess-a", "rig/pool", "drained", map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "gc-0"})
+	done := beads.Bead{ID: "gc-0", Title: "done", Type: "task", Status: "closed"}
+	sleeping := makeDispatchSessionBead("sess-b", "rig/pool", "asleep", nil)
+	canWake := "not claimed after 600 s: gc-1 (sess-b is asleep; no wake requested)"
+	for _, tc := range []struct {
+		name string
+		rows []beads.Bead
+		want string
+	}{
+		{"one held, one sleeping", []beads.Bead{held, sleeping}, canWake},
+		{"one bound, one sleeping", []beads.Bead{done, bound, sleeping}, canWake},
+		{"one held, one slot free", []beads.Bead{held}, "not claimed after 600 s: gc-1 (lane rig/pool is asleep; no live session)"},
+		{"one held, one busy", append(truthBusy("c"), held), "queued: gc-1 on rig/pool (sess-a is held until " + held.Metadata["held_until"] + ")"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := truthConfig(config.Agent{Name: "pool", Dir: "rig", MaxActiveSessions: intPtr(2)})
+			store := truthStore(append(tc.rows, truthTicket("gc-1", "rig/pool", nil))...)
+			requireStatusLines(t, truthStatus(t, truthOptions(t, cfg, store)), tc.want)
+		})
+	}
+}
+
+// The wait of gc sling runs with the switch on only: it goes on while another
+// session of the pool can still claim the ticket.
+func TestSlingConfirmWaitsWhileThePoolHasRoom(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	pool := config.Agent{Name: "pool", Dir: "rig"}
+	cfg := slingConfirmTestConfig("5s")
+	cfg.Agents = append(cfg.Agents, pool)
+	store := newSlingConfirmTestStore(append(truthBusy("a"),
+		beads.Bead{ID: "t-1", Title: "ticket", Type: "task", Status: "open"},
+		makeDispatchSessionBead("sess-b", "rig/pool", "asleep", nil)))
+	reads := 0
+	store.onGet = func(id string, _ int, st beads.Store) {
+		routed, err := st.Get("t-1")
+		if err != nil || id != "t-1" || routed.Metadata[dispatchAtMetadataKey] == "" {
+			return
+		}
+		if reads++; reads != 4 {
+			return
+		}
+		// A second session starts and claims it while the sling waits.
+		status, assignee := "in_progress", "sess-b"
+		_ = st.SetMetadataBatch("sess-b", map[string]string{"state": "active", beadmeta.CurrentClaimBeadIDMetadataKey: "t-1"})
+		_ = st.Update("t-1", beads.UpdateOpts{Status: &status, Assignee: &assignee})
+		_ = st.SetMetadata("t-1", beadmeta.SessionIDMetadataKey, "sess-b")
+	}
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+	if code := doSling(testOpts(pool, "t-1"), deps, store, stdout, stderr); code != 0 || !strings.Contains(stdout.String(), "claimed: t-1 by sess-b") {
+		t.Fatalf("gc sling = %d, stdout=%q stderr=%q; want 0 and the claim of sess-b", code, stdout.String(), stderr.String())
+	}
+}
+
 // Found, missing and unreadable are three answers.
 
 func TestDispatchStatusSaysWhetherASessionsOldTicketWasFound(t *testing.T) {
@@ -619,6 +736,11 @@ func TestDispatchStatusWordsAreTrue(t *testing.T) {
 			"holder_gone: gc-1 in progress under sess-old (not live) after 600 s",
 		},
 		{
+			"a pool below its cap with a busy session",
+			truthStore(append(truthBusy("a"), truthTicket("gc-1", "rig/pool", nil))...),
+			"not claimed after 600 s: gc-1 (rig/pool has 1 busy session and room for more; no other has started)",
+		},
+		{
 			"a parked ticket",
 			truthStore(parked(map[string]string{
 				beadmeta.ParkFailuresMetadataKey: "3", beadmeta.StartFailureMetadataKey: "exit 1",
@@ -643,7 +765,7 @@ func TestDispatchStatusWordsAreTrue(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := truthConfig(truthLane("worker-a"))
+			cfg := truthConfig(truthLane("worker-a"), config.Agent{Name: "pool", Dir: "rig", MaxActiveSessions: intPtr(3)})
 			requireStatusLines(t, truthStatus(t, truthOptions(t, cfg, tc.store)), tc.want)
 		})
 	}
