@@ -210,9 +210,12 @@ type toolHookRuntime struct {
 	taken []string
 }
 
-func (r *toolHookRuntime) OfferAtToolBoundary(_, text string, _ runtime.ToolBoundary) (bool, error) {
+func (r *toolHookRuntime) OfferAtToolBoundary(_, text string, _ runtime.ToolBoundary, wanted func() error) (bool, error) {
 	if !r.take {
 		return false, errors.New("no hook")
+	}
+	if err := wanted(); err != nil {
+		return false, err
 	}
 	r.taken = append(r.taken, text)
 	return true, nil
@@ -259,6 +262,54 @@ func TestDeliveryBetweenToolCalls(t *testing.T) {
 				t.Fatalf("typed %d, hook got %q", typed, sp.taken)
 			}
 		})
+	}
+}
+
+// TestNoDeliveryBetweenToolCallsForAnotherFamily: only Claude Code has gc's tool
+// hooks. The session's record says which family it is of, whatever its provider is
+// called.
+func TestNoDeliveryBetweenToolCallsForAnotherFamily(t *testing.T) {
+	for provider, wantTaken := range map[string]int{"codex": 0, "claude": 1} {
+		sp := &toolHookRuntime{Fake: runtime.NewFake(), take: true}
+		mgr := NewManagerWithOptions(beads.NewMemStore(), sp)
+		info, err := mgr.CreateSession(t.Context(), CreateOptions{Template: "helper", Command: "house-model", WorkDir: t.TempDir(), Provider: "house-model", ExtraMeta: map[string]string{"session_origin": "manual", "builtin_ancestor": provider}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp.WaitForIdleErrors[info.SessionName] = nil
+		ctx := runtime.WithToolBoundary(t.Context(), runtime.ToolBoundary{})
+		if _, err := mgr.Submit(ctx, info.ID, "a line", BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentDefault); err != nil {
+			t.Fatal(err)
+		}
+		if len(sp.taken) != wantTaken {
+			t.Errorf("%s: a tool hook got %q, want %d lines", provider, sp.taken, wantTaken)
+		}
+	}
+}
+
+// TestNudgeDeliveryCheckRunsOnceWithoutToolHooks: whether a mail is still wanted is
+// asked before the offer to a tool hook, and only for a session that has one. For
+// every other session it is asked once, after the wait.
+func TestNudgeDeliveryCheckRunsOnceWithoutToolHooks(t *testing.T) {
+	sp := &toolHookRuntime{Fake: runtime.NewFake()}
+	mgr := NewManagerWithOptions(beads.NewMemStore(), sp)
+	info, err := mgr.CreateSession(t.Context(), CreateOptions{Template: "helper", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp.WaitForIdleErrors[info.SessionName] = nil
+	checks, waitsBefore := 0, -1
+	ctx := runtime.WithNudgeDeliveryCheck(runtime.WithToolBoundary(t.Context(), runtime.ToolBoundary{}), func() error {
+		if checks++; waitsBefore < 0 {
+			waitsBefore = sp.CountCalls("WaitForIdle", info.SessionName)
+		}
+		return nil
+	})
+	if delivery, err := mgr.TryWaitIdleNudgeLiveOnly(ctx, info.ID, "mail", "a reminder"); err != nil || !delivery.Landed() {
+		t.Fatalf("reminder: %+v, %v", delivery, err)
+	}
+	if checks != 1 || waitsBefore != 1 {
+		t.Fatalf("asked %d times, the first after %d waits; want once, after the wait", checks, waitsBefore)
 	}
 }
 

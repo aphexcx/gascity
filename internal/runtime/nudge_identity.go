@@ -80,25 +80,35 @@ func ToolBoundaryFrom(ctx context.Context) (ToolBoundary, bool) {
 type ToolBoundaryProvider interface {
 	// OfferAtToolBoundary reports whether the session's next tool hook has the
 	// message. Then no other copy may be delivered. Otherwise nothing happened
-	// and the ordinary delivery is due.
-	OfferAtToolBoundary(name, text string, about ToolBoundary) (taken bool, err error)
+	// and the ordinary delivery is due. It calls wanted once it knows that the
+	// session runs gc's tool hooks, and offers nothing when wanted fails.
+	OfferAtToolBoundary(name, text string, about ToolBoundary, wanted func() error) (taken bool, err error)
 }
 
 // OfferAtToolBoundary reports whether the session takes text between two tool
 // calls, for a caller that asked for it ([WithToolBoundary]) and a runtime that
-// can. A failed offer costs the early delivery and not the message: the ordinary
-// one follows.
-func OfferAtToolBoundary(ctx context.Context, p Provider, name, text string) bool {
+// can. The error is the one of [WithNudgeDeliveryCheck]: nobody wants the text
+// any more. That check is made here only for a session that runs gc's tool
+// hooks; the ordinary delivery of every other one makes it at its own time. A
+// failed offer costs the early delivery and not the message: the ordinary one
+// follows.
+func OfferAtToolBoundary(ctx context.Context, p Provider, name, text string) (taken bool, unwanted error) {
 	about, asked := ToolBoundaryFrom(ctx)
 	tp, ok := p.(ToolBoundaryProvider)
 	if !asked || !ok {
-		return false
+		return false, nil
 	}
-	taken, err := tp.OfferAtToolBoundary(name, text, about)
+	taken, err := tp.OfferAtToolBoundary(name, text, about, func() error {
+		unwanted = CheckNudgeDelivery(ctx)
+		return unwanted
+	})
+	if unwanted != nil {
+		return false, unwanted
+	}
 	if err != nil {
 		log.Printf("runtime: %q: delivery between tool calls: %v", name, err)
 	}
-	return taken
+	return taken, nil
 }
 
 type nudgeDeliveryCheckKey struct{}

@@ -1774,6 +1774,8 @@ go_test(
         "tmux_leak_guard_check_test.go",
         "tmux_leak_guard_other_test.go",
         "tmux_leak_guard_test.go",
+        "tool_context_follow_test.go",
+        "tool_context_idle_test.go",
         "tool_context_sweep_test.go",
         "transcriptmeta_reconcile_test.go",
         "transport_axis_test.go",

@@ -297,6 +297,14 @@ func (t nudgeTarget) providerName() string {
 	return ""
 }
 
+// takesToolContext reports whether the session can have gc's tool hooks: the
+// configuration sets them for it, and its provider belongs to Claude Code's
+// family, whatever its own name is.
+func (t nudgeTarget) takesToolContext() bool {
+	provider := t.providerName()
+	return t.cfg.SessionToolContextOn(t.agent, provider) && config.BuiltinFamily(provider, t.cfg.Providers) == "claude"
+}
+
 type queuedNudgeOptions struct {
 	ID                string
 	SessionID         string
@@ -2340,11 +2348,14 @@ func mailReminderItem(target nudgeTarget, sender, messageID string, now time.Tim
 func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore beads.Store, sp runtime.Provider, item queuedNudge) (queuedNudge, bool, error) {
 	handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
 	if err == nil {
-		about := runtime.ToolBoundary{Source: "mail", CreatedAt: item.CreatedAt}
-		if item.Reference != nil {
-			about.Key = item.Reference.ID
+		if target.takesToolContext() {
+			about := runtime.ToolBoundary{Source: "mail", CreatedAt: item.CreatedAt}
+			if item.Reference != nil {
+				about.Key = item.Reference.ID
+			}
+			ctx = runtime.WithToolBoundary(ctx, about)
 		}
-		result, nudgeErr := handle.Nudge(runtime.WithToolBoundary(ctx, about), worker.NudgeRequest{
+		result, nudgeErr := handle.Nudge(ctx, worker.NudgeRequest{
 			DeliveryID: item.ID,
 			Text:       item.Message,
 			Delivery:   worker.NudgeDeliveryWaitIdle,

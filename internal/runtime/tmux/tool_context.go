@@ -25,6 +25,9 @@ const (
 	// toolContextUnreadable ends the name of a file that holds no message. It is
 	// kept for a person to look at, out of the way of the messages behind it.
 	toolContextUnreadable = ".unreadable"
+	// toolContextOpen is the file that stands beside the messages while the city's
+	// controller looks after them. Nobody leaves a message without it.
+	toolContextOpen = "open"
 
 	// toolContextWholeBytes is how much of a hook's text Claude Code shows the
 	// model whole. Of a longer one it shows the first 2,000 characters. It
@@ -72,6 +75,52 @@ func toolContextBlocks(text string) (string, int) {
 		return text + "\n", len(parts) - 1
 	}
 	return reminderOpenTag + "\n" + promptsafe.SanitizeForSystemReminder(text) + "\n" + reminderCloseTag + "\n", 1
+}
+
+// OpenToolContext lets senders leave messages: the caller looks from now on for
+// those that no hook takes ([StrandedToolContext]).
+func OpenToolContext(city string) error {
+	dir, err := toolContextDir(city)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, toolContextOpen)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("creating tool context directory: %w", err)
+	}
+	return os.WriteFile(path, nil, 0o600)
+}
+
+// CloseToolContext lets no sender leave a message any more, and reports whether
+// some still wait. Once it says no, none can come: a sender looks for the open
+// file after it has put its message down, and takes the message back without it.
+func CloseToolContext(city string) (waiting bool, err error) {
+	dir, err := toolContextDir(city)
+	if err != nil {
+		return false, err
+	}
+	if err := os.Remove(filepath.Join(dir, toolContextOpen)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true, err
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err != nil || slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
+		return strings.HasSuffix(entry.Name(), toolContextReady) || strings.HasSuffix(entry.Name(), toolContextClaimed)
+	}), err
+}
+
+// toolContextIsOpen reports whether [OpenToolContext] holds for dir.
+func toolContextIsOpen(dir string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dir, toolContextOpen))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func toolContextDir(city string) (string, error) {
@@ -135,7 +184,8 @@ func claimToolContext(path string) (bool, error) {
 // OfferToolContext leaves one message to the running session's next tool hook.
 // It is there before the look at the session, so that a hook at the turn's end
 // cannot miss it. False means that the caller still owns the ordinary delivery:
-// the session is idle, or the message is too long to be shown whole by a hook.
+// the session is idle, the message is too long to be shown whole by a hook, or
+// nobody would look after a message that no hook takes ([OpenToolContext]).
 func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool, error)) (bool, error) {
 	if blocks, n := toolContextBlocks(msg.Message); len(toolContextHead(n))+len(blocks) > toolContextWholeBytes {
 		return false, nil
@@ -152,8 +202,8 @@ func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool
 	if err != nil {
 		return false, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return false, fmt.Errorf("creating tool context directory: %w", err)
+	if open, err := toolContextIsOpen(dir); err != nil || !open {
+		return false, err
 	}
 	f, err := os.CreateTemp(dir, fmt.Sprintf("%s%019d-", prefix, time.Now().UnixNano()))
 	if err != nil {
@@ -167,12 +217,15 @@ func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool
 	if err := os.Rename(f.Name(), path); err != nil {
 		return false, errors.Join(err, os.Remove(f.Name()))
 	}
-	ready, probeErr := idle()
-	if !ready && probeErr == nil {
-		return true, nil
+	open, probeErr := toolContextIsOpen(dir)
+	if open {
+		var ready bool
+		if ready, probeErr = idle(); !ready && probeErr == nil {
+			return true, nil
+		}
 	}
 	// Never deliver after a hook's claim, even if the session has since gone
-	// idle or the look at it failed.
+	// idle or a look failed.
 	if err := os.Remove(path); errors.Is(err, os.ErrNotExist) {
 		return true, nil
 	} else if err != nil {

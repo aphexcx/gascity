@@ -1653,7 +1653,7 @@ func buildResumeCommand(cityPath string, cfg *config.City, info session.Info, se
 		// path is resolveTemplate at reconciler time, which fails agent
 		// creation on projection errors.
 		providerFamily := resolvedProviderLaunchFamily(resolved)
-		sa, saErr := ensureClaudeSettingsArgs(fsys.OSFS{}, cityPath, providerFamily, stderr)
+		sa, saErr := ensureClaudeSettingsArgs(fsys.OSFS{}, cityPath, cfg, providerFamily, stderr)
 		if saErr == nil && sa != "" && !storedCommandHasSettingsArg(command) {
 			command = command + " " + sa
 		} else if saErr != nil {

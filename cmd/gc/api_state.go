@@ -102,6 +102,7 @@ type controllerState struct {
 	ct                     crashTracker  // nil if crash tracking disabled
 	pokeCh                 chan struct{} // nil when poke is not available; triggers immediate reconciler tick
 	configDirty            *atomic.Bool  // optional dirty flag shared with the reconciler reload path
+	toolContextConfig      chan struct{} // wakes startToolContextSweep for a new configuration; holds one
 	services               workspacesvc.Registry
 	extmsgSvc              *extmsg.Services
 	adapterReg             *extmsg.AdapterRegistry
@@ -259,6 +260,7 @@ func newControllerStateWithRoutes(
 		beadEventStartSeq:   beadEventStartSeq,
 		beadEventStartSeqOK: beadEventStartSeqOK,
 		rolloutFlags:        rolloutFlags,
+		toolContextConfig:   make(chan struct{}, 1),
 	}
 	// Boot-resolved rollout notices are retained on the Flags value; echo
 	// them once at startup so an env override contradicting explicit config
@@ -1028,6 +1030,7 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 	}
 	// Keep prior non-nil store/provider if reopen fails.
 	cs.mu.Unlock()
+	cs.wakeToolContextSweep()
 	if cityStore != nil && oldCityStore != nil && oldCityStore != cityStore {
 		scheduleCloseBeadStoreHandle("city bead store", oldCityStore)
 	}
@@ -1141,6 +1144,7 @@ func (cs *controllerState) updateConfigAndProviderOnly(cfg *config.City, sp runt
 	cs.sp = sp
 	cs.usageSink = usageSink
 	cs.mu.Unlock()
+	cs.wakeToolContextSweep()
 }
 
 // noteRolloutDrift level-compares the effective beads.conditional_writes gate a
@@ -2642,7 +2646,7 @@ func (cs *controllerState) rigPostProvisionLocal(rigName string, pc rig.Provisio
 	}
 	if ih := pc.Cfg.Workspace.InstallAgentHooks; len(ih) > 0 {
 		resolver := func(name string) string { return config.BuiltinFamily(name, pc.Cfg.Providers) }
-		if err := hooks.InstallWithResolver(fsys.OSFS{}, cs.cityPath, pc.RigPath, ih, resolver); err != nil {
+		if err := hooks.InstallWithResolver(fsys.OSFS{}, cs.cityPath, pc.RigPath, ih, resolver, hookInstallOptions(cs.Config())...); err != nil {
 			log.Printf("api: rig create: installing agent hooks: %v", err)
 		}
 	}

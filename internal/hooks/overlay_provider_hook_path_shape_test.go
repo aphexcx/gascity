@@ -67,11 +67,7 @@ func TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 // the PATH export. It walks every event of the embedded file, so a hook line
 // added later is held too.
 func TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
-	data, err := readEmbedded()
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	lines := claudeHookLines(t, data)
+	lines := claudeTemplateLines(t)
 	if len(lines) == 0 {
 		t.Fatal("the Claude template has no hook line")
 	}
@@ -83,7 +79,7 @@ func TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 }
 
 // TestClaudeTemplateHookCommandsFindGC runs every hook line of the embedded
-// Claude template with sh and asks which gc answered, and with which arguments.
+// Claude template, and gc's tool hooks, with sh and asks which gc answered, and with which arguments.
 // Each gc is a stand-in that writes down its own path and its arguments. PATH and
 // HOME name temp folders only and nothing else is in the environment, so no real
 // gc can be reached.
@@ -98,11 +94,7 @@ func TestClaudeTemplateHookCommandsFindGC(t *testing.T) {
 		"UserPromptSubmit[0].hooks[0]":   {"hook", "run", "--timeout", "15s", "--timeout-exit-code", "0", "--", "nudge", "drain", "--inject"},
 		"UserPromptSubmit[0].hooks[1]":   {"hook", "run", "--timeout", "15s", "--timeout-exit-code", "0", "--", "mail", "check", "--inject"},
 	}
-	data, err := readEmbedded()
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	lines := claudeHookLines(t, data)
+	lines := claudeTemplateLines(t)
 	if len(lines) != len(wantArgs) {
 		t.Fatalf("the Claude template has %d hook lines and this test knows the arguments of %d", len(lines), len(wantArgs))
 	}
@@ -201,6 +193,21 @@ func TestClaudeTemplateHookCommandsFindGC(t *testing.T) {
 			})
 		}
 	}
+}
+
+// claudeTemplateLines returns every hook command that gc has for Claude: those of
+// the template, and the tool hooks that are installed only when asked for.
+func claudeTemplateLines(t *testing.T) []claudeHookLine {
+	t.Helper()
+	var lines []claudeHookLine
+	for _, path := range []string{"config/claude.json", "config/claude-tool-hooks.json"} {
+		data, err := readEmbedded(path)
+		if err != nil {
+			t.Fatalf("readEmbedded: %v", err)
+		}
+		lines = append(lines, claudeHookLines(t, data)...)
+	}
+	return lines
 }
 
 // claudeHookLine is one command of a Claude settings file and its place in it.

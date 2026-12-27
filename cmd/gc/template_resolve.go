@@ -248,7 +248,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 	}
 	sa := settingsArgs(p.cityPath, providerFamily)
 	if !p.readOnly {
-		sa, err = ensureClaudeSettingsArgs(p.fs, p.cityPath, providerFamily, p.stderr)
+		sa, err = ensureClaudeSettingsArgs(p.fs, p.cityPath, p.city, providerFamily, p.stderr)
 		if err != nil {
 			return TemplateParams{}, fmt.Errorf("agent %q: %w", qualifiedName, err)
 		}

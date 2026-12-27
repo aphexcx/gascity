@@ -502,6 +502,15 @@ func (h *RuntimeHandle) nudgeWaitIdle(ctx context.Context, req NudgeRequest) (Nu
 		}
 		return result, nil
 	}
+	// Before the look at the provider's name, which decides about the live
+	// delivery alone. Who asks for this road has looked at the provider's family.
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		source = "session"
+	}
+	if taken, err := runtime.OfferAtToolBoundary(ctx, h.provider, h.sessionName, "["+source+"] "+req.Text); taken || err != nil {
+		return NudgeResult{Queued: taken, AtToolCall: taken}, err
+	}
 	// Not a silent false: a caller that downgrades to the queue has to be able
 	// to say WHY, and "this provider cannot take live delivery" is a permanent
 	// property of the runtime rather than a transient miss. Reporting it as a
@@ -513,18 +522,6 @@ func (h *RuntimeHandle) nudgeWaitIdle(ctx context.Context, req NudgeRequest) (Nu
 	waiter, ok := h.provider.(runtime.IdleWaitProvider)
 	if !ok {
 		return NudgeResult{Delivered: false, Undelivered: NudgeUndeliveredProviderUnsupported}, nil
-	}
-	if _, asked := runtime.ToolBoundaryFrom(ctx); asked {
-		if err := runtime.CheckNudgeDelivery(ctx); err != nil {
-			return NudgeResult{}, err
-		}
-		source := strings.TrimSpace(req.Source)
-		if source == "" {
-			source = "session"
-		}
-		if runtime.OfferAtToolBoundary(ctx, h.provider, h.sessionName, "["+source+"] "+req.Text) {
-			return NudgeResult{Queued: true, AtToolCall: true}, nil
-		}
 	}
 	if err := waiter.WaitForIdle(ctx, h.sessionName, runtimeHandleWaitIdleTimeout); err != nil {
 		if errors.Is(err, context.Canceled) {

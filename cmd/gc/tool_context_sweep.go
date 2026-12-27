@@ -16,7 +16,7 @@ import (
 )
 
 // toolContextSweepInterval is short beside the time in which a person expects
-// an answer. A sweep of a city without waiting messages reads one directory.
+// an answer. A sweep without waiting messages reads one directory.
 const toolContextSweepInterval = 5 * time.Second
 
 // toolContextSweeper gives messages that no tool hook took to the nudge queue,
@@ -32,32 +32,74 @@ type toolContextSweeper struct {
 	idle     map[string]bool
 }
 
-// startToolContextSweep sweeps until ctx ends. It has a ticker of its own,
-// because a controller pass can take minutes.
+// startToolContextSweep looks after the city's waiting messages until ctx ends. It
+// looks once when it starts and once at each new configuration. It has a ticker
+// only while the configuration has the setting on somewhere, or while messages
+// wait that were left before the setting was taken away.
+//
+// The ticker is its own, because a controller pass can take minutes.
 func (cs *controllerState) startToolContextSweep(ctx context.Context, stderr io.Writer) {
 	go func() {
-		ticker := time.NewTicker(toolContextSweepInterval)
-		defer ticker.Stop()
+		var ticker *time.Ticker
+		var ticks <-chan time.Time
+		stop := func() {
+			if ticker != nil {
+				ticker.Stop()
+			}
+			ticker, ticks = nil, nil
+		}
+		defer stop()
 		sweeper := toolContextSweeper{cityPath: cs.CityPath()}
 		reported := ""
+		report := func(err error) {
+			problem := ""
+			if err != nil {
+				problem = err.Error()
+			}
+			if problem != "" && problem != reported {
+				fmt.Fprintf(stderr, "tool-context sweep: %s\n", problem) //nolint:errcheck // best-effort stderr
+			}
+			reported = problem
+		}
+		var swept error
 		for {
+			needed, err := sweeper.needed(cs.Config().ToolContextOn())
+			report(errors.Join(err, swept))
+			if !needed {
+				stop()
+			} else if ticker == nil {
+				ticker = time.NewTicker(toolContextSweepInterval)
+				ticks = ticker.C
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
+			case <-cs.toolContextConfig:
+			case now := <-ticks:
 				sweeper.cfg, sweeper.provider = cs.Config(), cs.SessionProvider()
 				sweeper.sessions, sweeper.nudges = cs.SessionsBeadStore().Store, cs.NudgesBeadStore()
-				problem := ""
-				if err := sweeper.sweep(now); err != nil {
-					problem = err.Error()
-				}
-				if problem != "" && problem != reported {
-					fmt.Fprintf(stderr, "tool-context sweep: %s\n", problem) //nolint:errcheck // best-effort stderr
-				}
-				reported = problem
+				swept = sweeper.sweep(now)
 			}
 		}
 	}()
+}
+
+// wakeToolContextSweep says that there is a new configuration.
+func (cs *controllerState) wakeToolContextSweep() {
+	select {
+	case cs.toolContextConfig <- struct{}{}:
+	default: // it has yet to see an earlier one, and reads the newest then
+	}
+}
+
+// needed reports whether the messages have to be looked after from now on. While
+// the setting is on senders may leave some. Once it is off nobody may, and only
+// what they left before counts.
+func (s *toolContextSweeper) needed(on bool) (bool, error) {
+	if on {
+		return true, tmux.OpenToolContext(s.cityPath)
+	}
+	return tmux.CloseToolContext(s.cityPath)
 }
 
 func (s *toolContextSweeper) sweep(now time.Time) error {

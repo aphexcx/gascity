@@ -1005,13 +1005,8 @@ func (m *Manager) tryWaitIdleNudgeLiveOnlyLocked(ctx context.Context, b beads.Be
 	if providerKind(b) != "claude" {
 		return runtime.NudgeDelivery{}, nil
 	}
-	if _, asked := runtime.ToolBoundaryFrom(ctx); asked {
-		if err := runtime.CheckNudgeDelivery(ctx); err != nil {
-			return runtime.NudgeDelivery{}, err
-		}
-		if runtime.OfferAtToolBoundary(ctx, m.sp, sessName, "["+normalizeWaitIdleNudgeSource(source)+"] "+message) {
-			return runtime.NudgeDelivery{Queued: true, AtToolCall: true}, nil
-		}
+	if taken, err := runtime.OfferAtToolBoundary(ctx, m.sp, sessName, "["+normalizeWaitIdleNudgeSource(source)+"] "+message); taken || err != nil {
+		return runtime.NudgeDelivery{Queued: taken, AtToolCall: taken}, err
 	}
 	waiter, ok := m.sp.(runtime.IdleWaitProvider)
 	if !ok {
@@ -1095,8 +1090,10 @@ func (m *Manager) sendLocked(ctx context.Context, id string, b beads.Bead, sessN
 	if err := m.pendingInteractionLocked(sessName); err != nil {
 		return runtime.NudgeDelivery{}, err
 	}
-	if runtime.OfferAtToolBoundary(ctx, m.sp, sessName, message) {
-		return runtime.NudgeDelivery{Queued: true, AtToolCall: true}, nil
+	if providerKind(b) == "claude" { // no other family has gc's tool hooks
+		if taken, err := runtime.OfferAtToolBoundary(ctx, m.sp, sessName, message); taken || err != nil {
+			return runtime.NudgeDelivery{Queued: taken, AtToolCall: taken}, err
+		}
 	}
 	delivery, err := m.nudgeSession(ctx, sessName, message, immediate)
 	if err != nil {
