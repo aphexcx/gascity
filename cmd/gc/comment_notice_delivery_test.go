@@ -572,6 +572,12 @@ func filesBelow(t *testing.T, dirs ...string) map[string]string {
 // a server that answers, in cities whose generated files another command would mend.
 func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 	const served = "7 total, 3 unread for worker\n"
+	// As the program runs it: a root command made for a test loads the config by itself.
+	count := func() (stdout, stderr string, code int) {
+		var out, errOut bytes.Buffer
+		code = run([]string{"mail", "count", "worker"}, &out, &errOut)
+		return out.String(), errOut.String(), code
+	}
 	setup := func(t *testing.T) (cityDir, cache string) {
 		t.Helper()
 		t.Setenv("GC_HOME", filepath.Join(t.TempDir(), "gc-home"))
@@ -613,6 +619,11 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 		"a changed file in the pack cache": func(t *testing.T, _ string) {
 			write(t, bundledGcBeadsBdScriptForTest(t), "#!/bin/sh\necho changed\n")
 		},
+		"no pack cache yet, as after an update of gc": func(t *testing.T, _ string) {
+			if err := os.RemoveAll(filepath.Join(os.Getenv("GC_HOME"), "cache", "repos")); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"a config that cannot be parsed": func(t *testing.T, cityDir string) {
 			write(t, filepath.Join(cityDir, "city.toml"), "[workspace\nnot toml")
 		},
@@ -623,7 +634,7 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 			config.ResetRemoteCacheValidationCache()
 			builtinRuntimeReadyCache.Delete(normalizePathForCompare(cityDir)) // as in a new process
 			before := filesBelow(t, cityDir, cache)
-			stdout, stderr, code := runMailTestCommand("mail", "count", "worker")
+			stdout, stderr, code := count()
 			if code != 0 || stdout != served || stderr != "" {
 				t.Errorf("gc mail count = %d, %q; want the server's numbers; stderr=%q", code, stdout, stderr)
 			}
@@ -648,7 +659,23 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 	t.Run("the switch is on", func(t *testing.T) {
 		cityDir, _ := setup(t)
 		appendToFile(t, filepath.Join(cityDir, "city.toml"), switchOn)
-		if stdout, stderr, _ := runMailTestCommand("mail", "count", "worker"); stdout == served {
+		if stdout, stderr, _ := count(); stdout == served {
+			t.Errorf("gc mail count = %q, the server's answer; want the store's; stderr=%q", stdout, stderr)
+		}
+	})
+	t.Run("the switch is on and the pack cache is damaged", func(t *testing.T) {
+		cityDir, cache := setup(t)
+		appendToFile(t, filepath.Join(cityDir, "city.toml"), switchOn)
+		markers, err := filepath.Glob(filepath.Join(cache, "cache", "repos", "*", ".gc-bundled-pack-cache.toml"))
+		if err != nil || len(markers) == 0 {
+			t.Fatalf("no marker of a pack cache: %v", err)
+		}
+		for _, marker := range markers {
+			write(t, marker, "content_hash = \"damaged\"\n")
+		}
+		config.ResetRemoteCacheValidationCache()
+		builtinRuntimeReadyCache.Delete(normalizePathForCompare(cityDir))
+		if stdout, stderr, _ := count(); stdout == served {
 			t.Errorf("gc mail count = %q, the server's answer; want the store's; stderr=%q", stdout, stderr)
 		}
 	})
@@ -664,7 +691,7 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if stdout, stderr, _ := runMailTestCommand("mail", "count", "worker"); (stdout == served) == cfg.Dispatch.ConfirmEnabled() {
+		if stdout, stderr, _ := count(); (stdout == served) == cfg.Dispatch.ConfirmEnabled() {
 			t.Errorf("gc mail count = %q while the switch reads on = %v for the rest of gc; stderr=%q", stdout, cfg.Dispatch.ConfirmEnabled(), stderr)
 		}
 	})

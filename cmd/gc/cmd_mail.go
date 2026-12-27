@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	mailexec "github.com/gastownhall/gascity/internal/mail/exec"
@@ -3070,13 +3072,19 @@ func cmdMailCountWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer)
 	if err != nil {
 		return doMailCountFallback(args, jsonOut, stdout, stderr)
 	}
-	// Only the switch is read here, and a server may answer: the config is taken as it
-	// is on disk, without the pass that mends the pack cache and the generated files.
-	if cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard); err == nil && mailConfirmEnabledForConfig(cfg) {
+	if mailConfirmEnabledInCityFile(cityPath) {
 		return routeMailCount(cityPath, args, nil, ownMailRouteReason, jsonOut, stdout, stderr)
 	}
 	c, reason := mailCountAPIClient(cityPath)
 	return routeMailCount(cityPath, args, c, reason, jsonOut, stdout, stderr)
+}
+
+// mailConfirmEnabledInCityFile reads [dispatch] confirm for a command that a server may
+// answer. It reads city.toml alone, the one file in which that table counts: gc takes
+// it from no include and no pack. A load of the whole config can write the pack cache.
+func mailConfirmEnabledInCityFile(cityPath string) bool {
+	cfg, err := config.Load(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
+	return err == nil && mailConfirmEnabledForConfig(cfg)
 }
 
 // mailCountAPIClient returns (client, "") when the API path is available,
