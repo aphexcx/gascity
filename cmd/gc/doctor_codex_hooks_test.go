@@ -131,11 +131,13 @@ func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
 		name     string
 		matchers []string
 		sibling  bool
+		last     []group // behind those with gc's line
 	}{
-		{"a matcher and a command beside gc's", []string{"resume"}, true},
-		{"two groups that differ in their matcher", []string{"resume", "clear"}, true},
-		{"two groups with gc's line alone", []string{"resume", "clear"}, false},
-		{"gc's matcher, with a command beside gc's", []string{""}, true},
+		{"a matcher and a command beside gc's", []string{"resume"}, true, nil},
+		{"two groups that differ in their matcher", []string{"resume", "clear"}, true, nil},
+		{"two groups with gc's line alone", []string{"resume", "clear"}, false, nil},
+		{"gc's matcher, with a command beside gc's", []string{""}, true, nil},
+		{"gc's matcher, with a command beside gc's and a group behind it", []string{""}, true, []group{{Hooks: []hookLine{{"command", mine}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -154,8 +156,8 @@ func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
 					starts = append(starts, g)
 				}
 				return map[string][]group{
-					"SessionStart": starts,
-					"PreCompact":   {{Hooks: []hookLine{{"command", line(guard, cycle)}}}},
+					"SessionStart": append(starts, tc.last...),
+					"PreCompact":   append([]group{{Hooks: []hookLine{{"command", line(guard, cycle)}}}}, tc.last...),
 				}
 			}
 			before, err := json.Marshal(map[string]any{"hooks": groups("")})
@@ -201,11 +203,16 @@ func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
 			}
 
 			// Each start stages the shipped file over this one, and the next tick
-			// installs it again. gc's own group comes beside those of other matchers.
-			starts := want["SessionStart"]
+			// installs it again. gc's own group comes beside those of other matchers,
+			// and the event that the file does not have yet comes with the first.
 			if tc.matchers[0] != "" {
-				starts = append(starts, group{"startup", []hookLine{{"command", line(overlay.GCBinGuard, prime)}}})
+				want["SessionStart"] = append(want["SessionStart"], group{"startup", []hookLine{{"command", line(overlay.GCBinGuard, prime)}}})
 			}
+			prompt := `"${GC_BIN:-gc}" --city ` + shellquote.Quote(dir) + ` hook run --timeout 15s --timeout-exit-code 0 -- `
+			want["UserPromptSubmit"] = []group{{Hooks: []hookLine{
+				{"command", line(overlay.GCBinGuard, prompt+"nudge drain --inject --hook-format codex")},
+				{"command", line(overlay.GCBinGuard, prompt+"mail check --inject --hook-format codex")},
+			}}}
 			shipped := seedCodexOverlay(t)
 			for round := 1; round <= 3; round++ {
 				if err := runtime.StageProviderOverlayDir(shipped, dir, []string{"codex"}, io.Discard); err != nil {
@@ -229,8 +236,8 @@ func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
 				if err := json.Unmarshal(installed, &got); err != nil {
 					t.Fatal(err)
 				}
-				if !reflect.DeepEqual(got.Hooks["SessionStart"], starts) {
-					t.Fatalf("the groups after start %d and an install\n got:  %+v\n want: %+v", round, got.Hooks["SessionStart"], starts)
+				if !reflect.DeepEqual(got.Hooks, want) {
+					t.Fatalf("the groups after start %d and an install\n got:  %+v\n want: %+v", round, got.Hooks, want)
 				}
 			}
 		})

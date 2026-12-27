@@ -826,9 +826,9 @@ func TestMergeSettingsJSON_GuardedLineReplacesTheUnguardedOne(t *testing.T) {
 }
 
 // stageHookGroups stages a provider's hook file that ships the groups over for
-// one event onto a work folder that has the groups base, and returns the groups
-// the folder has then.
-func stageHookGroups(t *testing.T, provider, rel, base, over string) string {
+// event onto a work folder that has the groups base, and returns the groups the
+// folder has then.
+func stageHookGroups(t *testing.T, provider, rel, event, base, over string) string {
 	t.Helper()
 	src, dst := t.TempDir(), t.TempDir()
 	for file, groups := range map[string]string{
@@ -838,7 +838,7 @@ func stageHookGroups(t *testing.T, provider, rel, base, over string) string {
 		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(file, []byte(`{"hooks":{"SessionStart":`+groups+`}}`), 0o644); err != nil {
+		if err := os.WriteFile(file, []byte(`{"hooks":{"`+event+`":`+groups+`}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -862,7 +862,7 @@ func stageHookGroups(t *testing.T, provider, rel, base, over string) string {
 	if err := json.Unmarshal(before, &doc); err != nil {
 		t.Fatal(err)
 	}
-	return canonicalText(t, string(doc.Hooks["SessionStart"]))
+	return canonicalText(t, string(doc.Hooks[event]))
 }
 
 func canonicalText(t *testing.T, text string) string {
@@ -891,6 +891,7 @@ func hookGroup(lines ...string) string {
 const (
 	codexPath      = `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && `
 	codexPrime     = codexPath + GCBinGuard + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "${GC_BIN:-gc}" prime --hook --hook-format codex`
+	codexHandoff   = codexPath + GCBinGuard + `"${GC_BIN:-gc}" handoff --auto --hook-format codex "context cycle"`
 	codexNudges    = codexPath + GCBinGuard + `"${GC_BIN:-gc}" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format codex`
 	codexMail      = codexPath + GCBinGuard + `"${GC_BIN:-gc}" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format codex`
 	codexInstalled = codexPath + GCBinGuard + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "${GC_BIN:-gc}" --city '/it'\''s a city' prime --hook --hook-format codex`
@@ -904,28 +905,30 @@ func TestStagedCodexGroupKeepsWhatIsAPersons(t *testing.T) {
 	const (
 		mine     = "./notes.sh > log"
 		variable = codexPath + `NOTES=1 "${GC_BIN:-gc}" prime --hook --hook-format codex`
+		ownPath  = `export PATH="/opt/tools:$PATH:$HOME/go/bin:$HOME/.local/bin" && "${GC_BIN:-gc}" prime --hook --hook-format codex`
 		mail     = `gc mail send boss -m "up"`
 	)
-	prime := hookGroup(line(codexPrime))
+	prime, prompt := hookGroup(line(codexPrime)), hookGroup(line(codexNudges), line(codexMail))
+	twoGroups := func(first, second string) string {
+		return strings.TrimSuffix(hookGroup(first), "]") + "," + strings.TrimPrefix(hookGroup(second), "[")
+	}
 	for _, tc := range []struct{ name, base, over, want string }{
 		{"a command behind gc's", hookGroup(line(codexInstalled), line(mine)), prime, hookGroup(line(codexPrime), line(mine))},
 		{"a command in front of gc's", hookGroup(line(mine), line(codexInstalled)), prime, hookGroup(line(mine), line(codexPrime))},
-		{
-			"a command between two of gc's", hookGroup(line(codexNudges), line(mine), line(codexMail)),
-			hookGroup(line(codexNudges), line(codexMail)), hookGroup(line(codexNudges), line(mine), line(codexMail)),
-		},
-		{
-			"a command, and gc ships one line more", hookGroup(line(codexNudges), line(mine)),
-			hookGroup(line(codexNudges), line(codexMail)), hookGroup(line(codexNudges), line(mine), line(codexMail)),
-		},
+		{"a command between two of gc's", hookGroup(line(codexNudges), line(mine), line(codexMail)), prompt, hookGroup(line(codexNudges), line(mine), line(codexMail))},
+		{"a command, and gc ships one line more", hookGroup(line(codexNudges), line(mine)), prompt, hookGroup(line(codexNudges), line(mine), line(codexMail))},
 		{"a group without a line of gc's", hookGroup(line(mine)), prime, hookGroup(line(mine), line(codexPrime))},
+		{"a group of their own behind gc's", twoGroups(line(codexInstalled), line(mine)), prime, twoGroups(line(codexPrime), line(mine))},
+		{"a group of their own in front of gc's", twoGroups(line(mine), line(codexInstalled)), prime, twoGroups(line(mine), line(codexPrime))},
 		{
 			"a field on gc's call", hookGroup(line(codexInstalled, `,"timeout":30`)), prime,
 			hookGroup(line(codexInstalled, `,"timeout":30`), line(codexPrime)),
 		},
 		{"a variable in front of gc's call", hookGroup(line(variable)), prime, hookGroup(line(variable), line(codexPrime))},
+		{"a path in front of gc's call", hookGroup(line(ownPath)), prime, hookGroup(line(ownPath), line(codexPrime))},
 		{"a pipe behind gc's call", hookGroup(line(codexPrime + " | tee log")), prime, hookGroup(line(codexPrime+" | tee log"), line(codexPrime))},
 		{"another call of gc", hookGroup(line(codexInstalled), line(mail)), prime, hookGroup(line(codexPrime), line(mail))},
+		{"a call that gc ships for another event", hookGroup(line(codexInstalled), line(codexMail)), prime, hookGroup(line(codexPrime), line(codexMail))},
 		{
 			"a field of the group", `[{"matcher":"","note":"mine","hooks":[` + line(codexInstalled) + `]}]`, prime,
 			`[{"matcher":"","note":"mine","hooks":[` + line(codexPrime) + `]}]`,
@@ -937,7 +940,11 @@ func TestStagedCodexGroupKeepsWhatIsAPersons(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, want := stageHookGroups(t, "codex", ".codex/hooks.json", tc.base, tc.over), canonicalText(t, tc.want); got != want {
+			event := "SessionStart"
+			if tc.over == prompt {
+				event = "UserPromptSubmit"
+			}
+			if got, want := stageHookGroups(t, "codex", ".codex/hooks.json", event, tc.base, tc.over), canonicalText(t, tc.want); got != want {
 				t.Errorf("the staged groups\n got:  %s\n want: %s", got, want)
 			}
 		})
@@ -954,31 +961,43 @@ func TestStagedCodexGroupReplacesEveryLineGCShipped(t *testing.T) {
 		marked  = `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart `
 		bounded = `hook run --timeout 15s --timeout-exit-code 0 -- `
 	)
-	for _, old := range []string{
-		first + marked + `gc prime --hook --hook-format codex`,
-		first + `gc handoff --auto --hook-format codex "context cycle"`,
-		first + `gc ` + bounded + `nudge drain --inject --hook-format codex`,
-		second + `gc prime --hook`,
-		second + `gc prime --hook --hook-format codex`,
-		second + marked + `gc prime --hook --hook-format codex`,
-		second + `_gcbd_skew=$(bd doctor 2>&1); ` + skew + marked + `gc prime --hook --hook-format codex`,
-		second + `if command -v timeout >/dev/null 2>&1; then _gcbd_skew=$(timeout 10 bd doctor 2>&1); elif command -v gtimeout >/dev/null 2>&1; then _gcbd_skew=$(gtimeout 10 bd doctor 2>&1); else _gcbd_skew=$(bd doctor 2>&1); fi; ` + skew + marked + `gc prime --hook --hook-format codex`,
-		second + `gc handoff --auto "context cycle"`,
-		second + `gc handoff --auto --hook-format codex "context cycle"`,
-		second + `gc nudge drain --inject`,
-		second + `gc nudge drain --inject --hook-format codex`,
-		second + `gc mail check --inject`,
-		second + `gc mail check --inject --hook-format codex`,
-		second + `gc ` + bounded + `mail check --inject --hook-format codex`,
-		second + `gc hook --inject`,
-		second + `gc hook --inject --hook-format codex`,
-		codexPath + marked + `"${GC_BIN:-gc}" prime --hook --hook-format codex`,
-		codexPath + `"${GC_BIN:-gc}" --city /city handoff --auto --hook-format codex "context cycle"`,
-		codexInstalled, codexPrime, codexNudges, codexMail,
+	for _, tc := range []struct {
+		event, now string
+		shipped    []string
+	}{
+		{"SessionStart", codexPrime, []string{
+			first + marked + `gc prime --hook --hook-format codex`,
+			second + `gc prime --hook`,
+			second + `gc prime --hook --hook-format codex`,
+			second + marked + `gc prime --hook --hook-format codex`,
+			second + `_gcbd_skew=$(bd doctor 2>&1); ` + skew + marked + `gc prime --hook --hook-format codex`,
+			second + `if command -v timeout >/dev/null 2>&1; then _gcbd_skew=$(timeout 10 bd doctor 2>&1); elif command -v gtimeout >/dev/null 2>&1; then _gcbd_skew=$(gtimeout 10 bd doctor 2>&1); else _gcbd_skew=$(bd doctor 2>&1); fi; ` + skew + marked + `gc prime --hook --hook-format codex`,
+			codexPath + marked + `"${GC_BIN:-gc}" prime --hook --hook-format codex`,
+			codexInstalled, codexPrime,
+		}},
+		{"PreCompact", codexHandoff, []string{
+			first + `gc handoff --auto --hook-format codex "context cycle"`,
+			second + `gc handoff --auto "context cycle"`,
+			second + `gc handoff --auto --hook-format codex "context cycle"`,
+			codexPath + `"${GC_BIN:-gc}" --city /city handoff --auto --hook-format codex "context cycle"`,
+			codexHandoff,
+		}},
+		{"UserPromptSubmit", codexNudges, []string{
+			first + `gc ` + bounded + `nudge drain --inject --hook-format codex`,
+			second + `gc nudge drain --inject`,
+			second + `gc nudge drain --inject --hook-format codex`,
+			second + `gc mail check --inject`,
+			second + `gc mail check --inject --hook-format codex`,
+			second + `gc ` + bounded + `mail check --inject --hook-format codex`,
+			codexNudges, codexMail,
+		}},
+		{"Stop", second + `gc hook --inject --hook-format codex`, []string{second + `gc hook --inject`}},
 	} {
-		got := stageHookGroups(t, "codex", ".codex/hooks.json", hookGroup(hookLine(t, old), hookLine(t, "mine")), hookGroup(hookLine(t, codexPrime)))
-		if want := canonicalText(t, hookGroup(hookLine(t, codexPrime), hookLine(t, "mine"))); got != want {
-			t.Errorf("the line %s\n got:  %s\n want: %s", old, got, want)
+		for _, old := range tc.shipped {
+			got := stageHookGroups(t, "codex", ".codex/hooks.json", tc.event, hookGroup(hookLine(t, old), hookLine(t, "mine")), hookGroup(hookLine(t, tc.now)))
+			if want := canonicalText(t, hookGroup(hookLine(t, tc.now), hookLine(t, "mine"))); got != want {
+				t.Errorf("%s, the line %s\n got:  %s\n want: %s", tc.event, old, got, want)
+			}
 		}
 	}
 }
@@ -988,7 +1007,7 @@ func TestStagedCodexGroupReplacesEveryLineGCShipped(t *testing.T) {
 func TestStagedGroupsOfOtherProvidersReplaceWholeGroups(t *testing.T) {
 	for provider, rel := range map[string]string{"claude": ".claude/settings.json", "gemini": ".gemini/settings.json"} {
 		over := hookGroup(hookLine(t, codexPrime))
-		if got, want := stageHookGroups(t, provider, rel, hookGroup(hookLine(t, codexInstalled), hookLine(t, "mine")), over), canonicalText(t, over); got != want {
+		if got, want := stageHookGroups(t, provider, rel, "SessionStart", hookGroup(hookLine(t, codexInstalled), hookLine(t, "mine")), over), canonicalText(t, over); got != want {
 			t.Errorf("%s: the staged groups\n got:  %s\n want: %s", rel, got, want)
 		}
 	}

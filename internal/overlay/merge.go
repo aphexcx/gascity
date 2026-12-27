@@ -212,7 +212,11 @@ func mergeHooksMap(base, over map[string]any, codex bool) map[string]any {
 		overArr, okOver := toSliceAny(v)
 		baseArr, okBase := toSliceAny(result[k])
 		if okOver && okBase {
-			result[k] = mergeHookArray(baseArr, overArr, codex)
+			var gcs *regexp.Regexp
+			if codex {
+				gcs = codexLines[k]
+			}
+			result[k] = mergeHookArray(baseArr, overArr, gcs)
 		} else {
 			result[k] = v
 		}
@@ -220,46 +224,63 @@ func mergeHooksMap(base, over map[string]any, codex bool) map[string]any {
 	return result
 }
 
-// codexLine matches a Codex hook command that gc wrote, from its first
-// character to its last, in every form gc has shipped or installed: the PATH
-// export, the check for the bd schema that some versions had, the guard, gc's
-// own variables, and one of its calls with or without a city.
-var codexLine = regexp.MustCompile(`^(?:export PATH="[^"]*" && )?` +
-	`(?:(?:if command -v timeout |_gcbd_skew=).* esac; )?` +
-	`(?:` + regexp.QuoteMeta(GCBinGuard) + `)?` +
-	`(?:GC_MANAGED_SESSION_HOOK=1 )?(?:GC_HOOK_EVENT_NAME=\w+ )?` +
-	`(?:gc|"\$\{GC_BIN:-gc\}") ` +
-	`(?:--city[ =](?:'(?:[^']|'\\'')*'|[^\s'"]+) )?` +
-	`(?:hook run --timeout 15s --timeout-exit-code 0 -- )?` +
-	`(?:(?:prime --hook|nudge drain --inject|mail check --inject|hook --inject)(?: --hook-format codex)?|` +
-	`handoff(?: --auto)?(?: --hook-format codex)? "context cycle")$`)
+// codexLines holds, for each event, what matches a command that gc wrote into
+// its Codex hook file.
+var codexLines = map[string]*regexp.Regexp{
+	"SessionStart":     codexLine(`prime --hook(?: --hook-format codex)?`),
+	"PreCompact":       codexLine(`handoff(?: --auto)?(?: --hook-format codex)? "context cycle"`),
+	"UserPromptSubmit": codexLine(`(?:nudge drain|mail check) --inject(?: --hook-format codex)?`),
+	"Stop":             codexLine(`hook --inject(?: --hook-format codex)?`),
+}
 
-// isCodexLine reports whether line is a hook as gc writes it into a Codex
-// group: one of its commands and no field beside that.
-func isCodexLine(line any) bool {
+// codexLine matches a whole command that makes the given call of gc, in every
+// form gc has shipped or installed: gc's export of the PATH, the check for the
+// bd schema that some versions had, the guard, gc's own variables, and the call
+// with or without a city. A command with anything else in it is not gc's.
+func codexLine(call string) *regexp.Regexp {
+	return regexp.MustCompile(`^(?:export PATH="(?:\$(?:PATH|HOME/go/bin|HOME/\.local/bin):?){3}" && )?` +
+		`(?:(?:if command -v timeout |_gcbd_skew=).* esac; )?` +
+		`(?:` + regexp.QuoteMeta(GCBinGuard) + `)?` +
+		`(?:GC_MANAGED_SESSION_HOOK=1 )?(?:GC_HOOK_EVENT_NAME=\w+ )?` +
+		`(?:gc|"\$\{GC_BIN:-gc\}") (?:--city[ =](?:'(?:[^']|'\\'')*'|[^\s'"]+) )?` +
+		`(?:hook run --timeout 15s --timeout-exit-code 0 -- )?` + call + `$`)
+}
+
+// isGCLine reports whether line is a hook as gc writes it: a command that gcs
+// matches and no field beside that.
+func isGCLine(line any, gcs *regexp.Regexp) bool {
 	hook, ok := line.(map[string]any)
 	if !ok || len(hook) != 2 || hook["type"] != "command" {
 		return false
 	}
 	command, ok := hook["command"].(string)
-	return ok && codexLine.MatchString(command)
+	return ok && gcs.MatchString(command)
+}
+
+// hasGCLine reports whether entry is a group with a line of gc's in it. No line
+// is gc's where gcs is nil.
+func hasGCLine(entry any, gcs *regexp.Regexp) bool {
+	lines, ok := toSliceAny(toMapStringAny(entry)["hooks"])
+	return ok && gcs != nil && slices.ContainsFunc(lines, func(line any) bool { return isGCLine(line, gcs) })
 }
 
 // mergeCodexGroup returns installed, a group in a work folder's Codex hook file,
 // with the lines of shipped, the group with the same matcher that a start
 // brings. A group of nothing but gc's lines says nothing about a person's: only
 // gc's own lines in installed give way to it, each in its place, and every other
-// line and field stays. A group with another line in it is a pack's, and takes
-// the whole place as in any other file.
-func mergeCodexGroup(installed, shipped map[string]any) map[string]any {
+// line and field stays. That goes for a call of gc that a person changed, too:
+// a start trusts none but gc's own text, so gc's line stands beside it. A group
+// with another line in it is a pack's, and takes the whole place as in any other
+// file.
+func mergeCodexGroup(installed, shipped map[string]any, gcs *regexp.Regexp) map[string]any {
 	left, ok := toSliceAny(shipped["hooks"])
 	lines, okInstalled := toSliceAny(installed["hooks"])
-	if !ok || !okInstalled || slices.ContainsFunc(left, func(line any) bool { return !isCodexLine(line) }) {
+	if !ok || !okInstalled || slices.ContainsFunc(left, func(line any) bool { return !isGCLine(line, gcs) }) {
 		return shipped
 	}
 	merged := make([]any, 0, len(lines)+len(left))
 	for _, line := range lines {
-		if !isCodexLine(line) {
+		if !isGCLine(line, gcs) {
 			merged = append(merged, line)
 		} else if len(left) > 0 {
 			merged = append(merged, left[0])
@@ -273,10 +294,12 @@ func mergeCodexGroup(installed, shipped map[string]any) map[string]any {
 }
 
 // mergeHookArray merges two arrays of hook entries by identity key.
-// Entries with the same identity → overlay replaces base in-place, a Codex group
-// by mergeCodexGroup.
+// Entries with the same identity → overlay replaces base in-place.
 // New entries → appended.
-func mergeHookArray(base, over []any, codex bool) []any {
+// gcs matches gc's own commands in a Codex hook file and is nil for any other:
+// there mergeCodexGroup joins the entries, and of several groups with one
+// matcher the first with a line of gc's is the one that gets them.
+func mergeHookArray(base, over []any, gcs *regexp.Regexp) []any {
 	base, _ = guardLines(base, over)
 
 	// Build ordered result starting from base entries.
@@ -288,7 +311,9 @@ func mergeHookArray(base, over []any, codex bool) []any {
 	for i, entry := range result {
 		if m, ok := entry.(map[string]any); ok {
 			if key, hasKey := hookEntryKey(m); hasKey {
-				baseIdx[key] = i
+				if first, found := baseIdx[key]; !found || !hasGCLine(result[first], gcs) {
+					baseIdx[key] = i
+				}
 			}
 		}
 	}
@@ -307,8 +332,8 @@ func mergeHookArray(base, over []any, codex bool) []any {
 		}
 		if idx, found := baseIdx[key]; found {
 			// Same identity → replace in-place.
-			if installed, ok := result[idx].(map[string]any); ok && codex {
-				entry = mergeCodexGroup(installed, m)
+			if installed, ok := result[idx].(map[string]any); ok && gcs != nil {
+				entry = mergeCodexGroup(installed, m, gcs)
 			}
 			result[idx] = entry
 		} else {
