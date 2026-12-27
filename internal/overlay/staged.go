@@ -27,6 +27,9 @@ const stagedHeader = "# The sums of the hooks gc put into the settings file. A s
 type stagedRecord struct {
 	sums map[string]int // see eachHook → how many of the hooks with this sum are gc's
 	disk map[string]int // the sums as the file beside the settings has them
+	// left are the places that hooks of gc's had under each event before a layer of this
+	// start came without one for them. The next layer may have.
+	left map[string][]emptyPlace
 	// city is the city whose session the folder is staged for, or "" if that is not known.
 	city string
 	// wrapBareHooks is WrapsBareHooks of the settings file.
@@ -63,7 +66,7 @@ func stagedRecordPath(settings string) string {
 
 // readStagedRecord returns the record of the settings file, without sums if it has none.
 func readStagedRecord(files fsys.FS, settings, city string, wrapBareHooks bool) *stagedRecord {
-	record := &stagedRecord{sums: make(map[string]int), city: city, wrapBareHooks: wrapBareHooks}
+	record := &stagedRecord{sums: make(map[string]int), left: make(map[string][]emptyPlace), city: city, wrapBareHooks: wrapBareHooks}
 	if data, err := files.ReadFile(stagedRecordPath(settings)); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			if line != "" && line != stagedHeader {
@@ -262,6 +265,12 @@ func (r *stagedRecord) slotOf(event string, entry any) (hookSlot, bool) {
 	return hookSlot{"text", key}, ok
 }
 
+// emptyPlace is a place without an entry, before the entry with the index at.
+type emptyPlace struct {
+	slot hookSlot
+	at   int
+}
+
 // layerHooks are the hooks a layer has under one event.
 type layerHooks struct {
 	sums  map[string]bool
@@ -304,20 +313,30 @@ func (r *stagedRecord) merge(event string, base, layer []any) []any {
 		})
 	}
 
-	// What stays of the file's entries, with nil for one that was gc's alone.
-	stay := slices.Clone(base)
+	// What stays of the file's entries, with nil for one that was gc's alone and for a place
+	// that the layer before has left empty.
+	type place struct {
+		entry any
+		slot  hookSlot
+	}
+	var places []place
 	sums, calls := make(map[string]bool), make(map[placedCall]bool) // of what stays
+	empty := r.left[event]
 	for i, entry := range base {
+		for ; len(empty) > 0 && empty[0].at <= i; empty = empty[1:] {
+			places = append(places, place{slot: empty[0].slot})
+		}
 		slot, ok := r.slotOf(event, entry)
 		if !ok || !covered[slot] {
+			places = append(places, place{entry: entry})
 			continue
 		}
-		stay[i] = r.hooksLeft(event, entry, func(sum string, hook any) bool {
+		stays := r.hooksLeft(event, entry, func(sum string, hook any) bool {
 			if r.sums[sum] > 0 {
 				r.sums[sum]--
 				return false
 			}
-			if r.earlierLine(event, slot, sum, hook, of) {
+			if r.earlierLine(event, slot, sum, entry, hook, of) {
 				return false
 			}
 			if call, _, ok := r.gcCall(event, hook); !ok {
@@ -327,6 +346,10 @@ func (r *stagedRecord) merge(event string, base, layer []any) []any {
 			}
 			return true
 		})
+		places = append(places, place{stays, slot})
+	}
+	for _, last := range empty {
+		places = append(places, place{slot: last.slot})
 	}
 
 	// The layer's entries without what already stands, by their place.
@@ -355,22 +378,25 @@ func (r *stagedRecord) merge(event string, base, layer []any) []any {
 		}
 	}
 
-	// Each entry that was gc's gives its place to the layer's next one there. So nothing
-	// moves when the layer has not changed.
-	merged := make([]any, 0, len(stay)+len(needed))
+	// Each entry that was gc's gives its place to the layer's next one there, or to one of
+	// the layer after it. So nothing moves when no layer has changed.
+	merged := make([]any, 0, len(places)+len(needed))
 	placed := make([]bool, len(needed))
-	for i, entry := range stay {
+	var left []emptyPlace
+	for _, place := range places {
+		entry := place.entry
 		if entry == nil {
-			slot, _ := r.slotOf(event, base[i])
-			if len(next[slot]) == 0 {
+			if len(next[place.slot]) == 0 {
+				left = append(left, emptyPlace{place.slot, len(merged)})
 				continue
 			}
-			first := next[slot][0]
-			next[slot] = next[slot][1:]
+			first := next[place.slot][0]
+			next[place.slot] = next[place.slot][1:]
 			entry, placed[first] = needed[first], true
 		}
 		merged = append(merged, entry)
 	}
+	r.left[event] = left
 	for i, entry := range needed {
 		if !placed[i] {
 			merged = append(merged, entry)
@@ -381,8 +407,9 @@ func (r *stagedRecord) merge(event string, base, layer []any) []any {
 
 // earlierLine reports whether a hook that no record names is an earlier line of gc's for
 // a call of the layer's: a call that gc ships, the same words after what gc writes before
-// it, and no field but the layer's. A gc that kept no record yet has put it there.
-func (r *stagedRecord) earlierLine(event string, slot hookSlot, sum string, hook any, of layerHooks) bool {
+// it, and no field but the layer's, neither on the hook nor on the entry around it. A gc
+// that kept no record yet has put it there.
+func (r *stagedRecord) earlierLine(event string, slot hookSlot, sum string, entry, hook any, of layerHooks) bool {
 	call, field, ok := r.gcCall(event, hook)
 	if !ok || !call.isShipped() {
 		return false
@@ -394,12 +421,20 @@ func (r *stagedRecord) earlierLine(event string, slot hookSlot, sum string, hook
 	if of.sums[sum] {
 		return true
 	}
-	for name := range toMapStringAny(hook) {
-		if name != "type" && name != field {
-			return false
+	wrapper := toMapStringAny(entry)
+	if _, wraps := wrapper["hooks"]; wraps && hasFieldBeside(wrapper, "matcher", "hooks") {
+		return false
+	}
+	return !hasFieldBeside(toMapStringAny(hook), "type", field)
+}
+
+func hasFieldBeside(object map[string]any, names ...string) bool {
+	for name := range object {
+		if !slices.Contains(names, name) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // hooksLeft returns the entry with those of its hooks that stay, or nil if none does.

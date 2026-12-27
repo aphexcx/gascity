@@ -324,6 +324,15 @@ func TestStagingKeepsWhatAPersonAddsAgain(t *testing.T) {
 		f.stage([]string{"c"}, nil)
 		f.want(fmt.Sprintf("after %d stagings", n), "c", "a")
 	}
+
+	// The same when a person has taken gc's out before the pack gave it up.
+	f = newHookFolder(t, claudeRoad)
+	f.stage([]string{"a"}, nil)
+	f.write(f.file(), nil)
+	f.stage([]string{"edit x"}, nil)
+	f.add("a")
+	f.stage([]string{"c"}, nil)
+	f.want("after the pack came back under the matcher", "edit x", "a", "c")
 }
 
 // TestStagingBringsAnEarlierGCsLineCurrent holds that a folder gc staged before it kept
@@ -496,31 +505,35 @@ func TestStagingLeavesAPersonsHookThatALayerHasToo(t *testing.T) {
 	})
 }
 
-// TestStagingLeavesTheOrderOfAnUnchangedPack holds that staging the same pack again moves
-// no entry, neither the pack's nor a person's.
+// TestStagingLeavesTheOrderOfAnUnchangedPack holds that staging the same layers again moves
+// no entry, neither theirs nor a person's.
 func TestStagingLeavesTheOrderOfAnUnchangedPack(t *testing.T) {
 	t.Parallel()
-	pack := []string{"a1", "a2", "edit b", "a3"}
 	for _, road := range hookRoads {
 		for _, tc := range []struct {
-			name, person string
-			want         []string
+			name              string
+			pack, agent, want []string
 		}{
-			{"the pack's alone", "", pack},
-			{"with a person's entry", "own", append(slices.Clone(pack), "own")},
+			{"one layer", []string{"a1", "a2", "edit b", "a3"}, nil, []string{"a1", "a2", "edit b", "a3"}},
+			{"the agent has more than the pack", []string{"a"}, []string{"b", "c", "edit d"}, []string{"b", "c", "edit d"}},
+			{"the agent has less than the pack", []string{"a1", "edit x", "a2"}, []string{"b"}, []string{"b", "edit x"}},
 		} {
-			t.Run(road.name+"/"+tc.name, func(t *testing.T) {
-				t.Parallel()
-				f := newHookFolder(t, road)
-				f.stage(pack, nil)
-				if tc.person != "" {
-					f.add(tc.person)
-				}
-				for n := 2; n <= 4; n++ {
-					f.stage(pack, nil)
-					f.want(fmt.Sprintf("after staging %d", n), tc.want...)
-				}
-			})
+			for _, person := range []string{"", "own"} {
+				t.Run(fmt.Sprintf("%s/%s/a person's entry %t", road.name, tc.name, person != ""), func(t *testing.T) {
+					t.Parallel()
+					f := newHookFolder(t, road)
+					f.stage(tc.pack, tc.agent)
+					want := slices.Clone(tc.want)
+					if person != "" {
+						f.add(person)
+						want = append(want, person)
+					}
+					for n := 2; n <= 4; n++ {
+						f.stage(tc.pack, tc.agent)
+						f.want(fmt.Sprintf("after staging %d", n), want...)
+					}
+				})
+			}
 		}
 	}
 }
@@ -631,6 +644,16 @@ func TestStagingKeepsAPersonsFields(t *testing.T) {
 			[]string{`{"note":"mine","hooks":[` + commandHook("x", "") + `]}`, `{"hooks":[` + commandHook("x", "") + `]}`},
 		},
 		{
+			"Gemini, the group of gc's line", "gemini", ".gemini/settings.json",
+			`{"matcher":"","sequential":true,"hooks":[` + commandHook(call, "") + `]}`, under("", commandHook(guard+call, "")),
+			[]string{`{"matcher":"","sequential":true,"hooks":[` + commandHook(call, "") + `]}`},
+		},
+		{
+			"Gemini, a group of their own with gc's line in it", "gemini", ".gemini/settings.json",
+			`{"matcher":"","sequential":true,"hooks":[` + commandHook("own", "") + `,` + commandHook(call, "") + `]}`, under("", commandHook(guard+call, "")),
+			[]string{`{"matcher":"","sequential":true,"hooks":[` + commandHook("own", "") + `,` + commandHook(call, "") + `]}`},
+		},
+		{
 			"Copilot, gc's line without its guard", "copilot", ".github/hooks/gascity.json",
 			bare("bash", path+" && "+call, `,"type":"command","timeoutSec":99`), bare("bash", path+" && "+guard+call, `,"type":"command","timeoutSec":30`),
 			[]string{bare("bash", path+" && "+guard+call, `,"type":"command","timeoutSec":99`)},
@@ -716,6 +739,8 @@ func TestStagingTakesOneCallInTwoSpellingsForOne(t *testing.T) {
 		{"this city without quotes", `gc --city ` + city + ` handoff --auto --hook-format codex "context cycle"`, true},
 		{"this city in double quotes", `gc --city "` + city + `" handoff --auto --hook-format codex "context cycle"`, true},
 		{"this city after an equals sign", `gc --city=` + city + ` handoff --auto --hook-format codex "context cycle"`, true},
+		{"this city behind the verb", `gc handoff --auto --city ` + city + ` --hook-format codex "context cycle"`, true},
+		{"another city behind the verb", `gc handoff --auto --city /elsewhere --hook-format codex "context cycle"`, false},
 		{"another city after an equals sign", `gc --city=/elsewhere handoff --auto --hook-format codex "context cycle"`, false},
 		{"a variable", `gc handoff --auto --hook-format codex "context $CYCLE"`, false},
 		{"a pattern", `gc handoff --auto --hook-format code? "context cycle"`, false},
@@ -823,6 +848,12 @@ func TestStagingBringsUnguardedLinesCurrent(t *testing.T) {
 			"Gemini, marked as a managed start", "gemini", ".gemini/settings.json", "SessionStart",
 			under("", commandHook(`GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format gemini`, "")),
 			under("", commandHook(guard+`"${GC_BIN-gc}" prime --hook --hook-format gemini`, "")),
+			under("", commandHook("c", "")), under("", commandHook("c", "")),
+		},
+		{
+			"Codex, a start line that an install has bound to the city", "codex", ".codex/hooks.json", "SessionStart",
+			under("", commandHook(`export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "${GC_BIN:-gc}" --city '`+stagingCity+`' prime --hook --hook-format codex`, "")),
+			under("", commandHook(`export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && `+guard+`GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "${GC_BIN:-gc}" prime --hook --hook-format codex`, "")),
 			under("", commandHook("c", "")), under("", commandHook("c", "")),
 		},
 		{

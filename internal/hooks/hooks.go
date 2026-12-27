@@ -741,8 +741,7 @@ type claudeCall struct {
 
 // claudeCallsOf returns the hooks of entries that make a call the template has under the
 // event. In doubt a hook is none: a call for another city is another call, and so is one
-// with something before or after it, and one that the file as it was read did not have as
-// a call of gc's.
+// with something before or after it.
 //
 // The text with a field of the city's own, a timeout for one, ranks first, then the
 // template's. gc never writes the project's file, and a session in the city's root reads
@@ -772,9 +771,9 @@ func claudeCallsOf(cityDir, event string, entries, readEntries []any, template a
 			command, _ := hook["command"].(string)
 			read, _ := jsonObject(readHooks[j])["command"].(string)
 			arguments, isCall := overlay.GCCall(event, command, cityDir)
-			readArguments, wasCall := overlay.GCCall(event, read, cityDir)
+			readArguments, _ := overlay.GCCall(event, read, cityDir)
 			line, ofTemplate := lines[arguments]
-			if !isCall || !wasCall || !ofTemplate || hook["type"] != "command" {
+			if !isCall || !ofTemplate || hook["type"] != "command" {
 				continue
 			}
 			call := claudeCall{entry: i, hook: j, matcher: matcher, arguments: arguments, read: read, sameAsRead: arguments == readArguments}
@@ -2114,10 +2113,9 @@ func commandBodyAfterCanonicalPrefix(command string) string {
 // emitted these tokens as the complete command body, never with
 // trailing args.
 //
-// Nor has it ever written which city a call in Claude's settings is for. A command that
-// says so is a person's, for whatever city.
+// What only a person writes into such a call makes it theirs too, see hasOwnTarget.
 func isLegacyGCManagedCommand(event, command string) bool {
-	if namesItsCity(command) {
+	if hasOwnTarget(event, command) {
 		return false
 	}
 	body := commandBodyAfterCanonicalPrefix(command)
@@ -2140,12 +2138,17 @@ func isLegacyGCManagedCommand(event, command string) bool {
 	return false
 }
 
-// namesItsCity reports whether a hook command calls gc with a --city of its own.
-func namesItsCity(command string) bool {
+// hasOwnTarget reports whether a hook command calls gc for a city it names, or with the
+// mark of an event. gc has never written a city into Claude's settings, and marks only
+// the start of a session.
+func hasOwnTarget(event, command string) bool {
 	words := shellquote.Split(command)
-	for i := 1; i < len(words); i++ {
-		program := words[i-1] == "gc" || words[i-1] == managedGCBinToken
-		if program && (words[i] == "--city" || strings.HasPrefix(words[i], "--city=")) {
+	for i, word := range words {
+		if marked, ok := strings.CutPrefix(word, "GC_HOOK_EVENT_NAME="); ok && (marked != event || event != "SessionStart") {
+			return true
+		}
+		program := i > 0 && (words[i-1] == "gc" || words[i-1] == managedGCBinToken)
+		if program && (word == "--city" || strings.HasPrefix(word, "--city=")) {
 			return true
 		}
 	}
@@ -2228,9 +2231,9 @@ func upgradeClaudeHookCommand(event, command string) (string, bool) {
 			return prefix + sessionStartCurrentFormBody("", "gc"), true
 		}
 	case "UserPromptSubmit":
-		// A guarded line is the current form, whatever a person added to it. One that says
-		// which city it is for is a person's, and would lose that here.
-		if strings.Contains(command, overlay.GCBinGuard) || namesItsCity(command) {
+		// A guarded line is the current form, whatever a person added to it. One with a
+		// target of its own is a person's, and would lose that here.
+		if strings.Contains(command, overlay.GCBinGuard) || hasOwnTarget(event, command) {
 			return "", false
 		}
 		return upgradeManagedPromptHookCommand(command, "", "")

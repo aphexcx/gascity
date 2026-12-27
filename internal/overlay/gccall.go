@@ -64,12 +64,16 @@ func parseGCCall(event, command, city string) (gcCall, bool) {
 	if !ok || len(arguments) == 0 {
 		return gcCall{}, false
 	}
+	target, called := cityTarget(arguments)
+	if len(called) == 0 {
+		return gcCall{arguments: shellquote.Join(arguments), written: written}, launch[1] == ""
+	}
 	// gc marks only its own start, and for the event the hook stands under.
-	if marked := launch[1]; marked != "" && (marked != event || arguments[0] != "prime") {
+	if marked := launch[1]; marked != "" && (marked != event || called[0] != "prime") {
 		return gcCall{}, false
 	}
-	if target, rest, ok := cityTarget(arguments); ok && len(rest) > 0 && filepath.IsAbs(target) && filepath.IsAbs(city) && pathutil.SamePath(target, city) {
-		arguments = rest
+	if filepath.IsAbs(target) && filepath.IsAbs(city) && pathutil.SamePath(target, city) {
+		arguments = called
 		written = strings.TrimPrefix(written, "--city "+shellquote.Quote(target)+" ")
 	}
 	if limit := strings.Fields(gcPromptLimit); len(arguments) >= len(limit)+3 && slices.Equal(arguments[:len(limit)], limit) {
@@ -82,16 +86,21 @@ func parseGCCall(event, command, city string) (gcCall, bool) {
 	return gcCall{arguments: shellquote.Join(arguments), written: written}, true
 }
 
-// cityTarget returns the city that arguments of gc begin with, in either form of the
-// option, and the arguments after it.
-func cityTarget(arguments []string) (city string, rest []string, ok bool) {
-	if len(arguments) >= 2 && arguments[0] == "--city" {
-		return arguments[1], arguments[2:], true
+// cityTarget returns the city that arguments of gc name, in either form of the option, or
+// "", and the arguments without it. What follows a "--" is not for gc itself.
+func cityTarget(arguments []string) (city string, rest []string) {
+	for i, argument := range arguments {
+		if argument == "--" {
+			break
+		}
+		if argument == "--city" && i+1 < len(arguments) {
+			return arguments[i+1], slices.Concat(arguments[:i], arguments[i+2:])
+		}
+		if city, ok := strings.CutPrefix(argument, "--city="); ok {
+			return city, slices.Concat(arguments[:i], arguments[i+1:])
+		}
 	}
-	if city, ok := strings.CutPrefix(arguments[0], "--city="); ok {
-		return city, arguments[1:], true
-	}
-	return "", nil, false
+	return "", arguments
 }
 
 // plainArguments returns the arguments a shell takes from text, if it does nothing with

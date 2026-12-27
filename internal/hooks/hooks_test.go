@@ -783,6 +783,16 @@ func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
 			},
 		},
 		{
+			name: "gc's prompt call marked for another event beside gc's lines", event: "UserPromptSubmit",
+			entries: []hook{wrapped("", bare(`GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject`), bare(nudge), bare(mail))},
+			want:    []string{`"": GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject`, `"": ` + nudge, `"": ` + mail},
+		},
+		{
+			name: "gc's prompt call marked for another event alone, bare", event: "UserPromptSubmit",
+			entries: []hook{bare(`GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject`)},
+			want:    []string{`"": ` + nudge, `"": ` + mail, `"": GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject`},
+		},
+		{
 			name: "gc's prompt call for another city alone, bare", event: "UserPromptSubmit",
 			entries: []hook{bare(`gc --city /elsewhere nudge drain --inject`)},
 			want:    []string{`"": ` + nudge, `"": ` + mail, `"": gc --city /elsewhere nudge drain --inject`},
