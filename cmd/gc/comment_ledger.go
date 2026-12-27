@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/bdflags"
@@ -40,7 +41,7 @@ type commentLedger struct {
 	fetched  map[string]beads.Bead // rows prefetch has read, each used once
 	bound    map[string]bool       // tickets ticket found in a class binding of the city
 	// otherLedger reports whether the command's own flags took it to a ledger
-	// that is not known to be this city's.
+	// that is not known to be this city's. bd is asked once for a command.
 	otherLedger func() (bool, error)
 }
 
@@ -70,9 +71,9 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 			return runner(target.ScopeRoot, "bd", args...)
 		},
 		bound: map[string]bool{},
-		otherLedger: func() (bool, error) {
+		otherLedger: sync.OnceValues(func() (bool, error) {
 			return bdSelectorsNameAnotherLedger(cityPath, target, bdPath, selectors, env)
-		},
+		}),
 	}
 	ledger.city = &ticketCity{cfg: cfg, outside: ledger.outside}
 	return ledger

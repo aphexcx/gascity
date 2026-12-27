@@ -531,6 +531,50 @@ func TestCommentOnALabeledTicketWhileTheSessionsCannotBeRead(t *testing.T) {
 	})
 }
 
+// TestBatchCloseComparesItsLedgerOnce counts what a close asks bd about the
+// ledger its flag names.
+func TestBatchCloseComparesItsLedgerOnce(t *testing.T) {
+	asked := func(t *testing.T, tickets int) (comparisons, lookups int) {
+		t.Helper()
+		state := heldTicketState("t-00")
+		argv := []string{"--database", "beads", "close"}
+		for i := range tickets {
+			id := fmt.Sprintf("t-%02d", i)
+			state.Beads[id] = makeFakeWorkRecord(id, "in_progress", "worker", "")
+			argv = append(argv, id)
+		}
+		env := setupCommentNoticeCity(t, true, state)
+		env.ownLedgerFile(t)
+		log := filepath.Join(t.TempDir(), "bd.log")
+		t.Setenv("BD_TEST_STORE", "proxied")
+		t.Setenv("BD_TEST_LOG", log)
+		if code, stderr := env.bdAs(t, "sess-worker", "worker", argv...); code != 0 {
+			t.Fatalf("close = %d; stderr=%q", code, stderr)
+		}
+		raw, err := os.ReadFile(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			switch {
+			case strings.Contains(line, `"where"`), strings.Contains(line, `"dolt", "show"`), strings.Contains(line, `"sql"`):
+				comparisons++
+			case strings.Contains(line, `"list"`) && strings.Contains(line, `"--id"`):
+				lookups++
+			}
+		}
+		return comparisons, lookups
+	}
+	one, _ := asked(t, 1)
+	ten, lookups := asked(t, 10)
+	if one == 0 || ten != one {
+		t.Errorf("a close of ten tickets asked bd %d times about its ledger, one of one ticket %d times; want the same", ten, one)
+	}
+	if lookups < 10 {
+		t.Errorf("where a ticket lies was asked %d times, want it for each of the ten", lookups)
+	}
+}
+
 // TestCommentWhileBdCannotNameItsDatabase takes away the one answer that follows
 // a database's name.
 func TestCommentWhileBdCannotNameItsDatabase(t *testing.T) {
