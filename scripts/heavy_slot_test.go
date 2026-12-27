@@ -68,6 +68,7 @@ trap 'kill -TERM -- -$child' TERM INT HUP
 result=0
 wait $child || result=$?
 if kill -0 $child 2>/dev/null; then wait $child || result=$?; fi
+while kill -0 -- -$child 2>/dev/null; do sleep 0.05; done
 rmdir "$HEAVY_SLOTS_BASE-$slot.lock"
 echo "heavy-slot: slot $slot is given back, the run's result is $result" >&2
 exit $result

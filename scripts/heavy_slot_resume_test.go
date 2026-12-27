@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"os"
+	ossignal "os/signal"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -116,26 +117,71 @@ func TestHeavySlotRangeReceiptComesLast(t *testing.T) {
 		}
 		q.requireOne(t, "ex-lane1")
 	})
+	// Ctrl-C and a lane's command limit reach every process of the group. The
+	// command returns when the checks have ended, and not before.
+	for name, signal := range map[string]syscall.Signal{"Ctrl-C": syscall.SIGINT, "a command limit": syscall.SIGTERM} {
+		t.Run("stopped in a check by "+name, func(t *testing.T) {
+			t.Parallel()
+			if ossignal.Ignored(signal) {
+				t.Skipf("whoever started these tests has them ignore %s, and so does all that they start", signal)
+			}
+			q := newHeavyQueue(t)
+			scratch, notes := t.TempDir(), t.TempDir()
+			pidFile, ended := filepath.Join(notes, "pid"), filepath.Join(notes, "ended")
+			_, run, facts := startRange(t, q, nil, "TMPDIR="+scratch, "PLANT_AT="+callVet,
+				"PLANT_DO=trap 'sleep 2; : > "+ended+"; exit 1' TERM INT; echo $$ > "+pidFile+"; while :; do sleep 0.1; done")
+			waitForPIDFile(t, pidFile, 30*time.Second)
+			if err := syscall.Kill(-run.cmd.Process.Pid, signal); err != nil {
+				t.Fatal(err)
+			}
+			code, out := run.result(t)
+			if _, err := os.Stat(ended); err != nil {
+				t.Error("the command returned while its check went on")
+			}
+			if code == 0 {
+				t.Error("a stopped run returned success")
+			}
+			requireLastLine(t, out, "check-range: result=failed"+facts+` step="vet"`)
+			q.requireOne(t, "ex-lane1")
+			if left, err := os.ReadDir(scratch); err != nil || len(left) != 0 {
+				t.Errorf("left behind: %v, %v", left, err)
+			}
+		})
+	}
 	// A lane's command limit can end the shell alone. Nobody reads the run then,
-	// and it must not take a slot for nobody.
-	t.Run("its caller is gone", func(t *testing.T) {
-		t.Parallel()
-		q := newHeavyQueue(t)
-		q.fill(t)
-		f, run, facts := startRange(t, q, []string{"bash", "-c", `"$@"; exit $?`, "caller"})
-		run.waits(t)
-		if err := run.cmd.Process.Kill(); err != nil {
-			t.Fatal(err)
-		}
-		<-run.done
-		look := time.NewTicker(50 * time.Millisecond)
-		defer look.Stop()
-		for limit := time.Now().Add(30 * time.Second); !strings.Contains(run.said(t), "check-range: result=") && time.Now().Before(limit); {
-			<-look.C
-		}
-		requireLastLine(t, run.said(t), "check-range: result=failed"+facts+` step="heavy slot"`)
-		f.requireCalls(t)
-	})
+	// and it must not take a slot for nobody. A run below nohup is meant to go on.
+	for _, nohup := range []bool{false, true} {
+		t.Run("its caller is gone, nohup "+strconv.FormatBool(nohup), func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			q.fill(t)
+			caller, end := []string{"bash", "-c", `"$@"; exit $?`, "caller"}, "failed"
+			if nohup {
+				caller, end = append(caller, "nohup"), "passed"
+			}
+			f, run, facts := startRange(t, q, caller)
+			run.waits(t)
+			if err := run.cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			<-run.done
+			look := time.NewTicker(50 * time.Millisecond)
+			defer look.Stop()
+			for begin := time.Now(); !strings.Contains(run.said(t), "check-range: result=") && time.Since(begin) < 30*time.Second; <-look.C {
+				// The hook looks for its caller once a second.
+				if nohup && len(q.held(t)) == 2 && time.Since(begin) > 3*time.Second {
+					q.open(t)
+				}
+			}
+			if nohup {
+				requireLastLine(t, run.said(t), "check-range: result="+end+facts)
+				q.requireOne(t, "ex-lane1")
+				return
+			}
+			requireLastLine(t, run.said(t), "check-range: result="+end+facts+` step="heavy slot"`)
+			f.requireCalls(t)
+		})
+	}
 }
 
 // The place is kept under the command's own words, so a lane that asks again for

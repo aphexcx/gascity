@@ -134,7 +134,11 @@ follow_range() {
   local tool signal code=0 ended='' at='' caller=''
   GC_PRECOMMIT_TELL_RESULT=$(mktemp "${TMPDIR:-/var/tmp}/gc-check-range.XXXXXX")
   export GC_PRECOMMIT_TELL_RESULT
-  if [ "$PPID" -gt 1 ] && [ -z "$(trap -p HUP)" ] && kill -0 "$PPID" 2>/dev/null; then
+  # A process below nohup survives a hangup. (Bash 3.2 does not tell that a signal
+  # was ignored from the start.)
+  # shellcheck disable=SC2016 # Its own number, not this shell's.
+  if [ "$PPID" -gt 1 ] && kill -0 "$PPID" 2>/dev/null &&
+    [ -z "$(exec 2>/dev/null; sh -c 'kill -HUP $$; echo survived')" ]; then
     caller=$PPID
   fi
   # In a group of its own the tool outlives a kill of this one's, and then ends
@@ -152,7 +156,8 @@ follow_range() {
       kill -TERM "$tool" 2>/dev/null || true
       caller=
     fi
-    sleep 1
+    # Ctrl-C reaches this sleep too. The run is over when the tool has ended.
+    sleep 1 || true
   done
   wait "$tool" || code=$?
 
