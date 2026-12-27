@@ -119,6 +119,7 @@ func (f *reapFixture) start(t *testing.T, extraEnv ...string) *exec.Cmd {
 		"TMPDIR=" + f.tmpDir,
 		"GO_TEST_TIMEOUT=1m",
 		"GC_TEST_NO_SLICE=1",
+		"GC_HEAVY_SLOT=none",
 		"SYS_USR_CGO_FALLBACK=0",
 	}, extraEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -488,6 +489,7 @@ func TestGoTestShardLeavesNothingHoldingTheCallersPipe(t *testing.T) {
 		"SHELL=/bin/sh",
 		"TMPDIR=" + fixture.tmpDir,
 		"GC_TEST_NO_SLICE=1",
+		"GC_HEAVY_SLOT=none",
 		"SYS_USR_CGO_FALLBACK=0",
 		// A watchdog armed well past the test's own patience: whatever the
 		// runner leaves behind would hold the pipe for this long.

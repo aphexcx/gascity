@@ -1320,12 +1320,12 @@ func normalizedBdReadState(status string, deferUntil *time.Time) (string, bool) 
 	return mapBdStatus(status), status == "deferred" && deferUntil == nil
 }
 
-// The bd statuses besides deferred that bd's ready leaves out and mapBdStatus
-// reads as open. pinned is also a flag of its own on a row of any status.
+// The bd statuses besides deferred and bdStatusPinned that bd's ready leaves out
+// and mapBdStatus reads as open. pinned is also a flag of its own on a row of any
+// status.
 const (
 	bdStatusBlocked = "blocked"
 	bdStatusHooked  = "hooked"
-	bdStatusPinned  = "pinned"
 )
 
 // collapsedBdStatus returns the status mapBdStatus loses, or "" when it loses

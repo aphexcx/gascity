@@ -536,6 +536,10 @@ vet:
 ## city-wide (ga-w2kh1r). Do not add them. For a bare `go test` that bypasses
 ## this wrapper, internal/testenv scrubs these vars at test-binary init in every
 ## covered package (enforced by TestRequiresDedicatedTestenvImportFile).
+##
+## GC_HEAVY_SLOT is always set below this line. A whole run has its heavy slot
+## by now (GNUmakefile), and a short one needs none. A Make target or a hook
+## that a test starts must not ask for another: scripts/lib/heavy-slot.sh.
 GOPATH_VAL    := $(shell $(GO_TOOLCHAIN_ENV) go env GOPATH)
 GOCACHE_VAL   := $(shell $(GO_TOOLCHAIN_ENV) go env GOCACHE)
 GOMODCACHE_VAL := $(shell $(GO_TOOLCHAIN_ENV) go env GOMODCACHE)
@@ -553,6 +557,7 @@ TEST_ENV = env -i \
 	OBSERVABLE_TEST_LOG="$${OBSERVABLE_TEST_LOG-}" \
 	OBSERVABLE_FAILURE_LINES="$${OBSERVABLE_FAILURE_LINES-}" \
 	GC_TEST_NO_SLICE="$${GC_TEST_NO_SLICE-}" \
+	GC_HEAVY_SLOT="$${GC_HEAVY_SLOT:-none}" \
 	GC_TEST_BD="$${GC_TEST_BD-}" \
 	XDG_RUNTIME_DIR="$$XDG_RUNTIME_DIR" \
 	GOPATH="$(GOPATH_VAL)" \
@@ -730,6 +735,13 @@ CMD_GC_COVER_TOTAL ?= 6
 CMD_GC_COVER_SHARD ?= 1
 test-cmd-gc-process-shard:
 	$(TEST_ENV) GC_FAST_UNIT=0 GO_TEST_COUNT=1 GO_TEST_TIMEOUT=20m ./scripts/test-go-test-shard ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
+
+# The shard number alone. GNUmakefile asks for it before the goal waits.
+.PHONY: check-test-cmd-gc-process-shard check-test-cover-cmdgc-shard
+check-test-cmd-gc-process-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
+check-test-cover-cmdgc-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_COVER_SHARD) $(CMD_GC_COVER_TOTAL)
 
 ## test-cmd-gc-process-parallel: run all cmd/gc process shards concurrently
 test-cmd-gc-process-parallel:
