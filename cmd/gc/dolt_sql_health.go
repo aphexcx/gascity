@@ -136,11 +136,30 @@ func managedDoltClientFault(err error) bool {
 	return errors.As(err, &errno) && slices.Contains(managedDoltClientErrnos, errno)
 }
 
+// managedDoltWriteError is a write check's error at the write itself. Any other
+// error of the check came before it, from the connection or from the search for
+// a database, and says nothing about whether the server takes writes.
+type managedDoltWriteError struct{ err error }
+
+func (e managedDoltWriteError) Error() string { return e.err.Error() }
+func (e managedDoltWriteError) Unwrap() error { return e.err }
+
+func isManagedDoltWriteError(err error) bool {
+	var write managedDoltWriteError
+	return errors.As(err, &write)
+}
+
 func managedDoltQueryProbe(host, port, user string) error {
+	return managedDoltQueryProbeWithin(host, port, user, managedDoltSQLCommandTimeout)
+}
+
+// managedDoltQueryProbeWithin asks the server the plain query and waits for the
+// answer no longer than limit.
+func managedDoltQueryProbeWithin(host, port, user string, limit time.Duration) error {
 	if managedDoltPassword() != "" {
-		return managedDoltQueryProbeDirectFn(host, port, user)
+		return managedDoltQueryProbeDirectFn(host, port, user, limit)
 	}
-	_, err := runManagedDoltSQL(host, port, user, "-r", "csv", "-q", "SELECT COUNT(*) AS cnt FROM information_schema.SCHEMATA")
+	_, err := runManagedDoltSQLWithin(context.Background(), limit, host, port, user, "-r", "csv", "-q", "SELECT COUNT(*) AS cnt FROM information_schema.SCHEMATA")
 	if err == nil {
 		return nil
 	}
@@ -169,7 +188,7 @@ func managedDoltReadOnlyState(host, port, user string) (string, error) {
 	if strings.Contains(msg, "read only") || strings.Contains(msg, "read-only") {
 		return "true", nil
 	}
-	return "unknown", err
+	return "unknown", managedDoltWriteError{err}
 }
 
 // managedDoltSelectUserDatabase returns the first database from SHOW DATABASES
@@ -269,9 +288,9 @@ func managedDoltConnectionCount(host, port, user string) (string, error) {
 
 // managedDoltHealthCheck asks the server a query and, with checkReadOnly,
 // whether it takes writes. An error beside a query-ready report is the write
-// check's, any other the query's. The connection count is optional: a caller
-// with a deadline does not ask for it, and one that fails is left blank.
-func managedDoltHealthCheck(host, port, user string, checkReadOnly, countConnections bool) (managedDoltSQLHealthReport, error) {
+// check's, any other the query's. The connection count is optional: one that
+// fails is left blank.
+func managedDoltHealthCheck(host, port, user string, checkReadOnly bool) (managedDoltSQLHealthReport, error) {
 	if err := managedDoltQueryProbe(host, port, user); err != nil {
 		return managedDoltSQLHealthReport{}, err
 	}
@@ -280,20 +299,26 @@ func managedDoltHealthCheck(host, port, user string, checkReadOnly, countConnect
 		ReadOnly:   "false",
 	}
 	if checkReadOnly {
-		state, err := managedDoltReadOnlyState(host, port, user)
-		if err != nil {
-			if !errors.Is(err, errManagedDoltNoUserDatabase) {
-				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "unknown"}, err
-			}
+		var err error
+		if report, err = managedDoltWriteCheck(host, port, user); err != nil {
+			return report, err
 		}
-		report.ReadOnly = state
 	}
-	if countConnections {
-		if count, err := managedDoltConnectionCount(host, port, user); err == nil {
-			report.ConnectionCount = count
-		}
+	if count, err := managedDoltConnectionCount(host, port, user); err == nil {
+		report.ConnectionCount = count
 	}
 	return report, nil
+}
+
+// managedDoltWriteCheck is the health check of a server that has just answered
+// the plain query: it asks only whether the server takes writes. A caller with a
+// deadline has no time to hear the same answer twice.
+func managedDoltWriteCheck(host, port, user string) (managedDoltSQLHealthReport, error) {
+	state, err := managedDoltReadOnlyState(host, port, user)
+	if err != nil && !errors.Is(err, errManagedDoltNoUserDatabase) {
+		return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "unknown"}, err
+	}
+	return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: state}, nil
 }
 
 func managedDoltHealthCheckFields(report managedDoltSQLHealthReport) []string {
@@ -327,13 +352,13 @@ func managedDoltOpenDB(host, port, user string) (*sql.DB, error) {
 	return doltpool.Open(host, port, user, managedDoltPassword(), "")
 }
 
-func managedDoltQueryProbeDirect(host, port, user string) error {
+func managedDoltQueryProbeDirect(host, port, user string, limit time.Duration) error {
 	db, err := managedDoltOpenDB(host, port, user)
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		return err
@@ -361,7 +386,10 @@ func managedDoltReadOnlyStateDirect(host, port, user string) (string, error) {
 		return "unknown", err
 	}
 	defer conn.Close() //nolint:errcheck
+	return managedDoltReadOnlyStateFromConn(ctx, conn)
+}
 
+func managedDoltReadOnlyStateFromConn(ctx context.Context, conn *sql.Conn) (string, error) {
 	userDB, err := managedDoltSelectUserDatabaseFromConn(ctx, conn)
 	if err != nil {
 		return "unknown", err
@@ -369,13 +397,16 @@ func managedDoltReadOnlyStateDirect(host, port, user string) (string, error) {
 	if userDB == "" {
 		return "unknown", errManagedDoltNoUserDatabase
 	}
-	for _, query := range managedDoltReadOnlyProbeStatementsFor(userDB) {
+	for i, query := range managedDoltReadOnlyProbeStatementsFor(userDB) {
 		if _, err := conn.ExecContext(ctx, query); err != nil {
 			msg := strings.ToLower(err.Error())
 			if strings.Contains(msg, "read only") || strings.Contains(msg, "read-only") {
 				return "true", nil
 			}
-			return "unknown", err
+			if i == 0 { // USE, the one statement that writes nothing
+				return "unknown", err
+			}
+			return "unknown", managedDoltWriteError{err}
 		}
 	}
 	return "false", nil
@@ -489,6 +520,12 @@ func runManagedDoltSQL(host, port, user string, args ...string) (string, error) 
 // command is bounded by both managedDoltSQLCommandTimeout and the caller's ctx,
 // so a hung server cannot outlive a canceled reconcile tick.
 func runManagedDoltSQLContext(parent context.Context, host, port, user string, args ...string) (string, error) {
+	return runManagedDoltSQLWithin(parent, managedDoltSQLCommandTimeout, host, port, user, args...)
+}
+
+// runManagedDoltSQLWithin is runManagedDoltSQLContext with a time limit of the
+// caller's own.
+func runManagedDoltSQLWithin(parent context.Context, limit time.Duration, host, port, user string, args ...string) (string, error) {
 	host = managedDoltConnectHost(host)
 	port = strings.TrimSpace(port)
 	if port == "" {
@@ -506,16 +543,16 @@ func runManagedDoltSQLContext(parent context.Context, host, port, user string, a
 		"--no-tls",
 		"sql",
 	}
-	ctx, cancel := context.WithTimeout(parent, managedDoltSQLCommandTimeout)
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "dolt", append(baseArgs, args...)...)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
-			return "", fmt.Errorf("timed out after %s: %w: %s", managedDoltSQLCommandTimeout, ctx.Err(), msg)
+			return "", fmt.Errorf("timed out after %s: %w: %s", limit, ctx.Err(), msg)
 		}
-		return "", fmt.Errorf("timed out after %s: %w", managedDoltSQLCommandTimeout, ctx.Err())
+		return "", fmt.Errorf("timed out after %s: %w", limit, ctx.Err())
 	}
 	if err == nil {
 		return string(out), nil

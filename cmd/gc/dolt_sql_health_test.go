@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -224,7 +227,7 @@ esac
 	t.Setenv("INVOCATION_FILE", invocationFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true, true)
+	report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true)
 	if err != nil {
 		t.Fatalf("managedDoltHealthCheck() error = %v", err)
 	}
@@ -359,7 +362,7 @@ func TestManagedDoltHealthCheckWithPasswordUsesDirectHelpers(t *testing.T) {
 	calledQuery := false
 	calledReadOnly := false
 	calledConnCount := false
-	managedDoltQueryProbeDirectFn = func(host, port, user string) error {
+	managedDoltQueryProbeDirectFn = func(host, port, user string, _ time.Duration) error {
 		calledQuery = true
 		if host != "0.0.0.0" || port != "3311" || user != "root" {
 			t.Fatalf("query direct args = %q %q %q", host, port, user)
@@ -375,7 +378,7 @@ func TestManagedDoltHealthCheckWithPasswordUsesDirectHelpers(t *testing.T) {
 		return "7", nil
 	}
 
-	report, err := managedDoltHealthCheck("0.0.0.0", "3311", "root", true, true)
+	report, err := managedDoltHealthCheck("0.0.0.0", "3311", "root", true)
 	if err != nil {
 		t.Fatalf("managedDoltHealthCheck() error = %v", err)
 	}
@@ -402,7 +405,7 @@ func TestManagedDoltHealthCheckWithPasswordPropagatesReadOnlyProbeErrors(t *test
 		managedDoltConnectionCountDirectFn = oldConnCount
 	}()
 
-	managedDoltQueryProbeDirectFn = func(_, _, _ string) error {
+	managedDoltQueryProbeDirectFn = func(_, _, _ string, _ time.Duration) error {
 		return nil
 	}
 	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) {
@@ -413,7 +416,7 @@ func TestManagedDoltHealthCheckWithPasswordPropagatesReadOnlyProbeErrors(t *test
 		return "", nil
 	}
 
-	report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true, true)
+	report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true)
 	if err == nil {
 		t.Fatal("managedDoltHealthCheck() error = nil, want read-only probe failure")
 	}
@@ -425,8 +428,8 @@ func TestManagedDoltHealthCheckWithPasswordPropagatesReadOnlyProbeErrors(t *test
 	}
 
 	queryErr := errors.New("query probe failed")
-	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return queryErr }
-	if report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true, true); !errors.Is(err, queryErr) || report.QueryReady {
+	managedDoltQueryProbeDirectFn = func(_, _, _ string, _ time.Duration) error { return queryErr }
+	if report, err := managedDoltHealthCheck("127.0.0.1", "3311", "root", true); !errors.Is(err, queryErr) || report.QueryReady {
 		t.Fatalf("managedDoltHealthCheck() = %+v, %v, want the failed query and no answered one", report, err)
 	}
 }
@@ -523,5 +526,124 @@ func TestManagedDoltConnectHostIsOneAddress(t *testing.T) {
 		if got := managedDoltConnectHost(host); got != want {
 			t.Errorf("managedDoltConnectHost(%q) = %q, want %q", host, got, want)
 		}
+	}
+}
+
+// A write check that fails says whether it got to the write. Only then does its
+// error say anything about the server's writes. Both roads to the server tell
+// the two apart: the dolt program, and the connection used with a password.
+func TestManagedDoltWriteCheckSaysWhetherTheWriteFailed(t *testing.T) {
+	const lost = "invalid connection"
+	for _, tc := range []struct {
+		name        string
+		failing     string // the start of the statement that fails
+		wantAtWrite bool
+	}{
+		{"search for a database", "SHOW DATABASES", false},
+		{"selection of the database", "USE ", false},
+		{"create", "CREATE TABLE", true},
+		{"write", "REPLACE INTO", true},
+	} {
+		check := func(t *testing.T, state string, err error, wantAtWrite bool) {
+			t.Helper()
+			if state != "unknown" || err == nil || !strings.Contains(err.Error(), lost) || isManagedDoltWriteError(err) != wantAtWrite {
+				t.Errorf("write check = %q, %v (at the write: %t), want unknown, the server's words and %t", state, err, isManagedDoltWriteError(err), wantAtWrite)
+			}
+		}
+		t.Run(tc.name+", with a password", func(t *testing.T) {
+			db := sql.OpenDB(failingStatementConnector{failing: tc.failing, err: errors.New(lost)})
+			defer db.Close() //nolint:errcheck // in-memory
+			conn, err := db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close() //nolint:errcheck // in-memory
+			state, err := managedDoltReadOnlyStateFromConn(t.Context(), conn)
+			check(t, state, err, tc.wantAtWrite)
+		})
+		if tc.failing == "USE " {
+			continue // the dolt program gets the selection and the write as one text
+		}
+		t.Run(tc.name+", with the dolt program", func(t *testing.T) {
+			binDir := t.TempDir()
+			script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *%q*) echo %q >&2; exit 1 ;;
+  *"SHOW DATABASES"*) printf 'Database\nhq\n' ;;
+esac
+`, tc.failing, lost)
+			if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("GC_DOLT_PASSWORD", "")
+			state, err := managedDoltReadOnlyState("127.0.0.1", "3311", "root")
+			check(t, state, err, tc.wantAtWrite)
+		})
+	}
+}
+
+// failingStatementConnector connects to a server with one user database, hq,
+// where the statements that begin with failing fail with err.
+type failingStatementConnector struct {
+	failing string
+	err     error
+}
+
+func (c failingStatementConnector) Connect(context.Context) (driver.Conn, error) {
+	return failingStatementConn{c}, nil
+}
+func (c failingStatementConnector) Driver() driver.Driver { return nil }
+
+type failingStatementConn struct{ failingStatementConnector }
+
+func (failingStatementConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare unsupported")
+}
+func (failingStatementConn) Close() error { return nil }
+func (failingStatementConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("transactions unsupported")
+}
+
+func (c failingStatementConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.HasPrefix(query, c.failing) {
+		return nil, c.err
+	}
+	return driver.ResultNoRows, nil
+}
+
+func (c failingStatementConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.HasPrefix(query, c.failing) {
+		return nil, c.err
+	}
+	return &oneDatabaseRows{}, nil
+}
+
+// oneDatabaseRows is the answer to SHOW DATABASES.
+type oneDatabaseRows struct{ read bool }
+
+func (*oneDatabaseRows) Columns() []string { return []string{"Database"} }
+func (*oneDatabaseRows) Close() error      { return nil }
+func (r *oneDatabaseRows) Next(dest []driver.Value) error {
+	if r.read {
+		return io.EOF
+	}
+	r.read = true
+	dest[0] = "hq"
+	return nil
+}
+
+// The last probe of a recovery waits longer for a slow server. The time limit
+// it asks for has to reach the dolt program.
+func TestManagedDoltQueryProbeWithinKeepsItsLimit(t *testing.T) {
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GC_DOLT_PASSWORD", "")
+	err := managedDoltQueryProbeWithin("127.0.0.1", "3311", "root", 50*time.Millisecond)
+	if !recoveryProbeTimedOut(err) || !strings.Contains(err.Error(), "timed out after 50ms") {
+		t.Fatalf("query probe = %v, want its own limit of 50ms", err)
 	}
 }

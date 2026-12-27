@@ -154,7 +154,8 @@ func recordNudgeDelivery(cityPath string, ids []string, outcome, commitBoundary,
 	defer maint.close() //nolint:errcheck // best-effort
 	if len(owed) > 0 {
 		maint.ensureOpen()
-		warnNudgeShadowsLeft(closeOwedNudgeShadows(cityPath, maint.front, owed, d.at))
+		_, err := closeOwedNudgeShadows(cityPath, maint.front, owed, d.at, 0)
+		warnNudgeShadowsLeft(err)
 	}
 	maint.repairShadows(d.at, clock.Real{})
 	return nil
@@ -232,16 +233,19 @@ func warnNudgeShadowsLeft(err error) {
 // bead that could not be closed goes to the end of the list, so that it does
 // not keep the others open. One still open after the time a dead letter is kept
 // is struck off too, and the sweep of stale nudge beads takes it.
-func closeOwedNudgeShadows(cityPath string, front *nudgequeue.Store, owed []nudgequeue.DeliveredShadow, now time.Time) error {
+//
+// It returns how many beads it closed, at most limit. Zero is no limit.
+func closeOwedNudgeShadows(cityPath string, front *nudgequeue.Store, owed []nudgequeue.DeliveredShadow, now time.Time, limit int) (int, error) {
 	deadline := time.Now().Add(nudgeShadowCloseBudget)
 	var settled, stuck []nudgequeue.DeliveredShadow
 	var failed error
+	closed := 0
 	for _, shadow := range owed {
-		if !shadow.DeliveredAt.Add(nudgequeue.DeadLetterRetention).After(now) {
+		if !owedNudgeShadowIsClosable(shadow, now) {
 			settled = append(settled, shadow)
 			continue
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || (limit > 0 && closed >= limit) {
 			break
 		}
 		if err := closeDeliveredNudgeShadow(front, shadow); err != nil {
@@ -252,8 +256,29 @@ func closeOwedNudgeShadows(cityPath string, front *nudgequeue.Store, owed []nudg
 			continue
 		}
 		settled = append(settled, shadow)
+		closed++
 	}
-	return errors.Join(failed, strikeNudgeShadows(cityPath, settled, stuck))
+	return closed, errors.Join(failed, strikeNudgeShadows(cityPath, settled, stuck))
+}
+
+// owedNudgeShadowIsClosable reports whether closeOwedNudgeShadows still closes
+// the bead of a delivered nudge, and does not only strike it off.
+func owedNudgeShadowIsClosable(shadow nudgequeue.DeliveredShadow, now time.Time) bool {
+	return shadow.DeliveredAt.Add(nudgequeue.DeadLetterRetention).After(now)
+}
+
+// countOwedNudgeShadows returns what closeOwedNudgeShadows would close.
+func countOwedNudgeShadows(owed []nudgequeue.DeliveredShadow, now time.Time, limit int) int {
+	closable := 0
+	for _, shadow := range owed {
+		if owedNudgeShadowIsClosable(shadow, now) {
+			closable++
+		}
+	}
+	if limit > 0 {
+		return min(closable, limit)
+	}
+	return closable
 }
 
 // strikeNudgeShadows takes the settled beads off the queue's list and puts the

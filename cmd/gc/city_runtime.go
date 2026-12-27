@@ -2093,12 +2093,15 @@ func (cr *CityRuntime) runNudgeMailSweepWatchdog(now time.Time) {
 		return
 	}
 	statePtr := &nudgeState
-	if err := closeOwedNudgeShadows(cr.cityPath, nudgeFrontDoor(nudgeStore), nudgeState.DeliveredShadows, now); err != nil && cr.stderr != nil {
+	delivered, err := closeOwedNudgeShadows(cr.cityPath, nudgeFrontDoor(nudgeStore), nudgeState.DeliveredShadows, now, nudgeMailSweepWatchdogCloseBudget)
+	if err != nil && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
 	}
 
 	mailTTL := nudgeMailSweepMailTTLForConfig(cr.cfg, cr.stderr)
-	result, sweepErr := sweepStaleNudgeMail(nudgeStore, mailStore, statePtr, now, nudgeMailSweepDefaultNudgeTTL, mailTTL, nudgeMailSweepWatchdogCloseBudget)
+	result, sweepErr := afterDeliveredNudges(delivered, nudgeMailSweepWatchdogCloseBudget, func(limit int) (nudgeMailSweepResult, error) {
+		return sweepStaleNudgeMail(nudgeStore, mailStore, statePtr, now, nudgeMailSweepDefaultNudgeTTL, mailTTL, limit)
+	})
 	if sweepErr != nil && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: %v\n", cr.logPrefix, sweepErr) //nolint:errcheck // best-effort stderr
 	}

@@ -2913,7 +2913,7 @@ func TestRecoverManagedDoltProcessReturnsWhenConcurrentStarterBecomesReady(t *te
 	oldQueryProbeDirect := managedDoltQueryProbeDirectFn
 	oldReadOnlyDirect := managedDoltReadOnlyStateDirectFn
 	oldConnectionCountDirect := managedDoltConnectionCountDirectFn
-	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
+	managedDoltQueryProbeDirectFn = func(_, _, _ string, _ time.Duration) error { return nil }
 	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) { return "false", nil }
 	managedDoltConnectionCountDirectFn = func(_, _, _ string) (string, error) { return "1", nil }
 	defer func() {
@@ -3030,7 +3030,7 @@ esac
 	oldQueryProbeDirect := managedDoltQueryProbeDirectFn
 	oldReadOnlyDirect := managedDoltReadOnlyStateDirectFn
 	oldConnectionCountDirect := managedDoltConnectionCountDirectFn
-	managedDoltQueryProbeDirectFn = func(_, port, _ string) error {
+	managedDoltQueryProbeDirectFn = func(_, port, _ string, _ time.Duration) error {
 		if port != strconv.Itoa(newPort) {
 			return fmt.Errorf("unexpected query probe port %s", port)
 		}
