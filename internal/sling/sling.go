@@ -237,6 +237,7 @@ type SlingResult struct {
 	MetadataErrors []string // non-fatal metadata write failures
 	BeadWarnings   []string // pre-flight bead state warnings
 	Released       []string // tickets a --reassign released although their sling then failed
+	ReleasedKept   []string // tickets a --reassign released whose route and molecule stay (also in BeadWarnings)
 	Deprecations   []string // deprecated formula constructs (graph.v2 issue alias)
 
 	// Batch fields (populated by DoSlingBatch).

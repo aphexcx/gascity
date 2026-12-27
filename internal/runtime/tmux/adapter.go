@@ -656,6 +656,21 @@ func (p *Provider) NudgeNow(name string, content []runtime.ContentBlock) error {
 	return unconfirmedSubmitError(name, delivery)
 }
 
+// OfferAtToolBoundary implements [runtime.ToolBoundaryProvider] for a Claude Code
+// session that was started with gc's tool hooks.
+func (p *Provider) OfferAtToolBoundary(name, text string, about runtime.ToolBoundary) (bool, error) {
+	env, err := p.GetAllEnvironment("=" + name)
+	if err != nil {
+		return false, fmt.Errorf("reading the tool hook setting of %q: %w", name, err)
+	}
+	if env[runtime.ToolContextEnv] != "1" || !p.tm.isClaudeTarget(name) {
+		return false, nil
+	}
+	return OfferToolContext(env["GC_CITY_PATH"], env["GC_SESSION_ID"], ToolContextMessage{Message: text, ToolBoundary: about}, func() (bool, error) {
+		return p.SnapshotIdle(name)
+	})
+}
+
 // NudgeNowDelivered implements [runtime.ImmediateNudgeVouchingProvider]:
 // NudgeNow's injection with its evidence returned instead of folded into the
 // error, so the immediate and wait-idle routes carry the same evidence
@@ -2099,16 +2114,18 @@ func runPreStart(ctx context.Context, ops startOps, _ string, cfg runtime.Config
 	diagnostics := &lanectx.PreStartDiagnostics{}
 	for i, cmd := range cfg.PreStart {
 		if err := ops.runSetupCommand(ctx, cmd, setupEnv, setupTimeout, diagnostics); err != nil {
-			if !errors.Is(err, execgrace.ErrIdle) && !errors.Is(err, execgrace.ErrCeiling) {
+			if errors.Is(err, execgrace.ErrIdle) || errors.Is(err, execgrace.ErrCeiling) {
+				err = runtime.PreStartFailed(err)
+			} else {
 				err = runtime.PreStartCommandError(ctx, err)
 			}
 			return errors.Join(fmt.Errorf("pre_start[%d]: %w", i, err), diagnostics.Flush(cfg.Env, false))
 		}
 	}
 	if err := diagnostics.Flush(cfg.Env, true); err != nil {
-		return err
+		return runtime.PreStartFailed(err)
 	}
-	return lanectx.WriteLaneEnvironment(cfg.Env)
+	return runtime.PreStartFailed(lanectx.WriteLaneEnvironment(cfg.Env))
 }
 
 // ensureFreshSession creates a session, handling stale tmux state.

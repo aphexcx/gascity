@@ -29,8 +29,8 @@ type convergenceStoreAdapter struct {
 	store              beads.Store
 	formulaSearchPaths []string          // search paths for formula compilation in PourWisp
 	relocated          bool              // store is a class binding, not this scope's work ledger
-	activeIndex        map[string]string // bead ID → target agent; nil until populateIndex
-	indexReady         atomic.Bool       // true once populateIndex has completed
+	activeIndex        map[string]string // bead ID → target agent; nil until the first reconcile ends
+	indexReady         atomic.Bool       // true once populateIndex has completed; until then activeIndex may lack loops
 }
 
 var _ convergence.Store = (*convergenceStoreAdapter)(nil)
@@ -328,7 +328,7 @@ func (a *convergenceStoreAdapter) findByKeyScan(key string) (string, bool, error
 
 func (a *convergenceStoreAdapter) CountActiveConvergenceLoops(targetAgent string) (int, error) {
 	// Use the in-memory index if populated.
-	if a.activeIndex != nil {
+	if a.indexReady.Load() {
 		count := 0
 		for _, target := range a.activeIndex {
 			if target == targetAgent {
@@ -337,7 +337,8 @@ func (a *convergenceStoreAdapter) CountActiveConvergenceLoops(targetAgent string
 		}
 		return count, nil
 	}
-	// Fallback: full scan (before index is populated at startup).
+	// Fallback: full scan (before the index is populated, at startup or after a
+	// reconcile that was cut short).
 	all, err := a.store.List(beads.ListQuery{Type: "convergence"})
 	if err != nil {
 		return 0, err

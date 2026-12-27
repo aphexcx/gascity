@@ -38,8 +38,10 @@ func overlayLiveSessionID(directory session.AddressDirectory, name, currentID st
 	if nilAddressDirectory(directory) {
 		return errors.New("session address directory is required")
 	}
+	var current session.Info
 	if currentID != "" {
-		current, err := directory.ResolveAddress(currentID, false)
+		var err error
+		current, err = directory.ResolveAddress(currentID, false)
 		switch {
 		case err == nil && strings.TrimSpace(current.ID) == "":
 			return fmt.Errorf("%w: session directory returned an empty current session ID", ErrInvariantViolation)
@@ -66,8 +68,21 @@ func overlayLiveSessionID(directory session.AddressDirectory, name, currentID st
 	if err != nil {
 		return err
 	}
+	if !takesOverRooms(current, live) {
+		return nil
+	}
 	*target = liveID
 	return nil
+}
+
+// takesOverRooms reports whether live, which runs under the stable name of the
+// ended session, may have that session's rooms. While the ended session's record
+// says that it was a configured named session, only a session of exactly the same
+// configured identity may, because two of them can share a runtime session name.
+// Without such a record (the zero Info when it is gone) the name alone decides.
+func takesOverRooms(ended, live session.Info) bool {
+	identity := session.NamedSessionIdentityInfo(ended)
+	return identity == "" || identity == session.NamedSessionIdentityInfo(live)
 }
 
 // sessionNameForSelector resolves a bind selector (a session bead ID, alias,
