@@ -441,6 +441,7 @@ func earlierHookText(t *testing.T, rel string, text []byte) []byte {
 	switch path.Ext(rel) {
 	case ".json":
 		if rel == ".cursor/hooks.json" {
+			text = replace(strings.ReplaceAll(overlay.GCBinGuard, `"`, `\"`), "")
 			text = replace(`export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\"; if [ -n \"${BD_BIN:-}\" ]; then export PATH=\"${BD_BIN%/*}:$PATH\"; fi; `,
 				`export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && `)
 			return replace(`\"${GC_BIN:-gc}\"`, "gc")
