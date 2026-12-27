@@ -67,6 +67,9 @@ printf '%s\n' '#include <...> search starts here:' ' /nix/store/include' 'End of
 }
 
 func TestMakefileDarwinICUPrefix(t *testing.T) {
+	// Bazel and a plain `go test` hand down no answer about a heavy slot, and
+	// these cases run whole goals of the repository's own Makefile.
+	t.Setenv("GC_HEAVY_SLOT", "")
 	for _, tc := range []struct {
 		name       string
 		installed  []string
@@ -711,7 +714,7 @@ func filteredMakefileCGOTestEnv(t *testing.T) []string {
 	env := os.Environ()
 	filtered := make([]string, 0, len(env))
 	for _, entry := range env {
-		if strings.HasPrefix(entry, "ICU_PREFIX=") || strings.HasPrefix(entry, "CGO_") || strings.HasPrefix(entry, "GOENV=") || strings.HasPrefix(entry, "HOME=") || strings.HasPrefix(entry, "OBSERVABLE_") {
+		if strings.HasPrefix(entry, "ICU_PREFIX=") || strings.HasPrefix(entry, "CGO_") || strings.HasPrefix(entry, "GOENV=") || strings.HasPrefix(entry, "HOME=") || strings.HasPrefix(entry, "OBSERVABLE_") || strings.HasPrefix(entry, "GC_HEAVY_SLOT") {
 			continue
 		}
 		filtered = append(filtered, entry)
@@ -732,6 +735,8 @@ func filteredMakefileCGOTestEnv(t *testing.T) []string {
 		"HOME="+t.TempDir(),
 		"GOENV=off",
 		"CGO_ENABLED=1",
+		// These goals are small. None of them waits for one of the Mac's slots.
+		"GC_HEAVY_SLOT=none",
 	)
 }
 

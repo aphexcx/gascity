@@ -69,12 +69,14 @@ func startSlotRun(t *testing.T, dir string, env []string, name string, args ...s
 }
 
 // stop ends the run as a lane's command limit does: all that it started, at once.
+// The tool still writes to its queue then, so this waits for the last of them.
 func (r *slotRun) stop() {
 	select {
 	case <-r.done:
 	default:
 		_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
 		<-r.done
+		processGone(-r.cmd.Process.Pid, 20*time.Second)
 	}
 }
 
@@ -162,6 +164,9 @@ func TestHeavySlotWaitingCommitRefusesAChange(t *testing.T) {
 			f.git(t, "add", path)
 		}
 	}
+	// A dashboard whose build takes a setting from a file that Git ignores.
+	const web = "internal/api/dashboardspa/web/frontend/"
+	builds := []string{"PLANT_AT=" + callDashboard, "PLANT_DO=cat " + web + ".env* > internal/api/dashboardspa/dist/app.js"}
 	for name, tc := range map[string]struct {
 		file   string // The commit's only file.
 		before func(*testing.T, *hookModeFixture)
@@ -181,6 +186,14 @@ func TestHeavySlotWaitingCommitRefusesAChange(t *testing.T) {
 		"full, something is staged":       {file: "alpha/alpha.go", change: stages("README.md"), names: "README.md"},
 		"full, a generated file is saved": {file: "alpha/alpha.go", change: saves("docs/reference/cli.md"), names: "docs/reference/cli.md"},
 		"full, an embedded file is saved": {file: "alpha/alpha.go", change: saves("internal/supervisor/unit.tmpl"), names: "internal/supervisor/unit.tmpl"},
+		"full, an ignored embedded file":  {file: "alpha/alpha.go", change: saves("internal/supervisor/host.local.tmpl"), names: "internal/supervisor/host.local.tmpl"},
+		"full, the client's script":       {file: "alpha/alpha.go", change: saves("scripts/gen-client.sh"), names: "scripts/gen-client.sh"},
+		"full, the dashboard's source":    {file: "alpha/alpha.go", change: saves(web + "src/app.ts"), names: web + "src/app.ts"},
+		"full, the dashboard's settings":  {file: "alpha/alpha.go", before: stages(web + "src/app.ts"), env: builds, change: saves(hookModeWebSettings), names: hookModeWebSettings},
+		"full, more dashboard settings":   {file: "alpha/alpha.go", before: stages(web + "src/app.ts"), env: builds, change: saves(web + ".env.production.local"), names: web + ".env.production.local"},
+		"light, the formatter's settings": {file: "alpha/spawn_darwin.go", env: light, change: saves(".golangci.yml"), names: ".golangci.yml"},
+		"light, the formatter's script":   {file: "alpha/spawn_darwin.go", env: light, change: saves("scripts/precommit-format-staged-go"), names: "scripts/precommit-format-staged-go"},
+		"light, the formatter's target":   {file: "alpha/spawn_darwin.go", env: light, change: saves("GNUmakefile"), names: "GNUmakefile"},
 		"full, its file is deleted": {file: "alpha/alpha.go", change: func(t *testing.T, f *hookModeFixture) {
 			if err := os.Remove(filepath.Join(f.repo, "alpha/alpha.go")); err != nil {
 				t.Fatal(err)
@@ -238,6 +251,7 @@ func TestHeavySlotWaitingCommitRefusesAChange(t *testing.T) {
 func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 	t.Parallel()
 	light := []string{"GC_PRECOMMIT=light"}
+	unrelated := append([]string{"README.md", "docs/guides/guide.md", "notes.txt", "internal/supervisor/config.go.orig", "scripts/test-output/run.log"}, hookModeDocuments...)
 	formats := func(path string) []string {
 		return []string{"PLANT_AT=fmt-staged-go", "PLANT_DO=echo '// formatted' >> " + path}
 	}
@@ -255,16 +269,16 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 		"light": {
 			file: "alpha/spawn_darwin.go", env: append(formats("alpha/spawn_darwin.go"), light...),
 			steps: []string{callBeads, callFormat, callCGO, callLintMac, "go vet ./alpha"},
-			saved: []string{"README.md", "alpha/alpha.go", "alpha/new.go"}, want: askedContent + "// formatted\n",
+			saved: append([]string{"alpha/alpha.go", "alpha/new.go", hookModeWebSettings}, unrelated...), want: askedContent + "// formatted\n",
 		},
 		"light, with the schema": {
 			file: "internal/supervisor/config.go", env: light,
 			steps: []string{callBeads, callFormat, callCGO, callSchema},
-			saved: []string{"README.md", "docs/guides/guide.md"}, want: askedContent,
+			saved: append([]string{"internal/api/dashboardspa/web/frontend/src/app.ts", hookModeWebSettings}, unrelated...), want: askedContent,
 		},
 		"full": {
 			file: "alpha/alpha.go", env: formats("alpha/alpha.go"), steps: full,
-			saved: []string{"README.md", "docs/guides/guide.md", "notes.txt"}, want: askedContent + "// formatted\n",
+			saved: unrelated, want: askedContent + "// formatted\n",
 		},
 		"full, unstaged before it began": {
 			file: "alpha/alpha.go", before: askedContent + "// not staged\n", steps: full,
@@ -491,6 +505,7 @@ if [ "$1" = env ]; then
   exit 0
 fi
 printf '%s\n' "$*" >> ` + shellQuote(f.record) + `
+echo "${GC_HEAVY_SLOT-unset}" >> ` + shellQuote(f.record+".answers") + `
 case " $* " in
   " list ./... ") echo github.com/gastownhall/gascity/example ;;
   *" -list "*) printf '%s\n' ` + strings.Join(names, " ") + ` ;;
@@ -516,6 +531,18 @@ func (f *shardRunnerFixture) tests(t *testing.T) int {
 		t.Fatal(err)
 	}
 	return len(regexp.MustCompile(`(?m)^(test|build|vet|run) `).FindAll(body, -1))
+}
+
+// answers lists what the runs of Go were told about a slot, each word once.
+func (f *shardRunnerFixture) answers(t *testing.T) []string {
+	t.Helper()
+	body, err := os.ReadFile(f.record + ".answers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	words := strings.Fields(string(body))
+	slices.Sort(words)
+	return slices.Compact(words)
 }
 
 // The commands that TESTING.md gives a lane for one shard, started by hand.
@@ -545,17 +572,22 @@ func TestHeavySlotShardRunnersWait(t *testing.T) {
 			if code, out := run.result(t); code != 0 || f.tests(t) != tc.tests {
 				t.Errorf("exit %d, %d Go runs, want %d\n%s", code, f.tests(t), tc.tests, out)
 			}
+			// The one thing that a slot changes for the tests: they are told.
+			if got := f.answers(t); !slices.Equal(got, []string{"held"}) {
+				t.Errorf("the tests were told %q, want held", got)
+			}
 			q.requireOne(t, "ex-lane1")
 		})
 	}
 	for name, tc := range map[string]struct {
-		env   []string
-		slots int
+		env    []string
+		slots  int
+		answer string
 	}{
-		"in hosted CI":            {env: []string{"GITHUB_ACTIONS=true"}},
-		"on a Mac with no tool":   {env: heavySlotSetting(t, "none")},
-		"below a run with none":   {env: []string{"GC_HEAVY_SLOT=none"}},
-		"below a run with a slot": {env: []string{"GC_HEAVY_SLOT=held"}},
+		"in hosted CI":            {env: []string{"GITHUB_ACTIONS=true"}, answer: "none"},
+		"on a Mac with no tool":   {env: heavySlotSetting(t, "none"), answer: "none"},
+		"below a run with none":   {env: []string{"GC_HEAVY_SLOT=none"}, answer: "none"},
+		"below a run with a slot": {env: []string{"GC_HEAVY_SLOT=held"}, answer: "held"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -570,6 +602,9 @@ func TestHeavySlotShardRunnersWait(t *testing.T) {
 			}
 			if got := q.taken(t); len(got) != tc.slots {
 				t.Errorf("slots taken by %v, want none", got)
+			}
+			if got := f.answers(t); !slices.Equal(got, []string{tc.answer}) {
+				t.Errorf("the tests were told %q, want %s", got, tc.answer)
 			}
 		})
 	}
@@ -674,7 +709,11 @@ esac
 // in the same words.
 func TestHeavySlotWrongGoalDoesNotWait(t *testing.T) {
 	t.Parallel()
-	const index, number = "invalid shard ", "shard index and total must be positive integers"
+	const (
+		index, number = "invalid shard ", "shard index and total must be positive integers"
+		jobs, shards  = "LOCAL_TEST_JOBS must be a positive integer", "CMD_GC_PROCESS_TOTAL must be a positive integer"
+		core, budget  = "CORE_SHARD_TOTAL must be a positive integer without leading zeros", "GO_TEST_TIMEOUT must be a Go duration of the form <n>s, <n>m, or <n>h"
+	)
 	for _, tc := range []struct {
 		want string
 		args []string
@@ -687,6 +726,18 @@ func TestHeavySlotWrongGoalDoesNotWait(t *testing.T) {
 		{"No rule to make target", []string{"lint-missing"}},
 		{"No rule to make target", []string{"vet", "lint-missing"}},
 		{"No rule to make target", []string{"test-missing-parallel"}},
+		{"No rule to make target", []string{"nosuch", "vet"}},
+		{"No rule to make target", []string{"vet", "nosuch"}},
+		{index + "8 of 6", []string{"test-cmd-gc-process-shard", "CMD_GC_PROCESS_SHARD=08"}},
+		{index + "9 of 8", []string{"test-cover-cmdgc-shard", "CMD_GC_COVER_SHARD=9", "CMD_GC_COVER_TOTAL=08"}},
+		{"unknown LINT_CHANGED_SCOPE=nosuch; expected staged, tracked, or worktree", []string{"lint-changed", "LINT_CHANGED_SCOPE=nosuch"}},
+		{jobs, []string{"test-fast-parallel", "LOCAL_TEST_JOBS=0"}},
+		{shards, []string{"test-fast-parallel", "CMD_GC_PROCESS_TOTAL=six"}},
+		{core, []string{"test-fast-parallel", "CORE_SHARD_TOTAL=06"}},
+		{budget, []string{"test-fast-parallel", "GO_TEST_TIMEOUT=20"}},
+		{shards, []string{"test-cmd-gc-process-parallel", "CMD_GC_PROCESS_TOTAL=0"}},
+		{jobs, []string{"test-integration-shards-parallel", "LOCAL_TEST_JOBS=many"}},
+		{core, []string{"test-local-full-parallel", "CORE_SHARD_TOTAL=0"}},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			t.Parallel()
@@ -700,20 +751,75 @@ func TestHeavySlotWrongGoalDoesNotWait(t *testing.T) {
 			}
 		})
 	}
-	for _, command := range [][]string{
-		{"scripts/test-go-test-shard", "./cmd/gc", "0", "6"},
-		{"scripts/test-go-test-shard", "./cmd/gc"},
-		{"scripts/test-integration-shard"},
+	const one, integration, parallel = "scripts/test-go-test-shard", "scripts/test-integration-shard", "scripts/test-local-parallel"
+	manifest := func(content string) string {
+		path := filepath.Join(t.TempDir(), "tests.manifest")
+		writeTestFile(t, path, content)
+		return "GO_TEST_MANIFEST=" + path
+	}
+	for name, tc := range map[string]struct {
+		want    string
+		command []string
+		env     string
+	}{
+		"one package, shard 0":           {index + "0 of 6", []string{one, "./cmd/gc", "0", "6"}, ""},
+		"one package, shard 08 of 6":     {index + "8 of 6", []string{one, "./cmd/gc", "08", "6"}, ""},
+		"one package, no number":         {"usage: ", []string{one, "./cmd/gc"}, ""},
+		"one package, no such manifest":  {"go test manifest is not readable: /no/such/file", []string{one, "./cmd/gc", "1", "6"}, "GO_TEST_MANIFEST=/no/such/file"},
+		"one package, wrong manifest":    {"invalid go test manifest entry in ", []string{one, "./cmd/gc", "1", "6"}, manifest("TestAlpha\nBeta\n")},
+		"one package, a name twice":      {"duplicate go test manifest entry: TestAlpha", []string{one, "./cmd/gc", "1", "6"}, manifest("TestAlpha\nTestAlpha\n")},
+		"one package, empty manifest":    {"go test manifest contains no tests: ", []string{one, "./cmd/gc", "1", "6"}, manifest("# none\n")},
+		"integration, no shard":          {"usage: ", []string{integration}, ""},
+		"integration, unknown shard":     {"unknown shard: nosuch", []string{integration, "nosuch"}, ""},
+		"integration, a bucket's number": {"unknown shard: bdstore-1-of-2", []string{integration, "bdstore-1-of-2"}, ""},
+		"integration, cmd/gc 0 of 6":     {index + "0 of 6", []string{integration, "packages-cmd-gc-0-of-6"}, ""},
+		"integration, cmd/gc 08 of 6":    {index + "8 of 6", []string{integration, "packages-cmd-gc-08-of-6"}, ""},
+		"integration, core 5 of 4":       {index + "5 of 4", []string{integration, "packages-core-5-of-4"}, ""},
+		"integration, tmux 1 of 0":       {index + "1 of 0", []string{integration, "packages-runtime-tmux-1-of-0"}, ""},
+		"integration, rest 9 of 8":       {index + "9 of 8", []string{integration, "rest-full-9-of-8"}, ""},
+		"integration, smoke 0 of 2":      {index + "0 of 2", []string{integration, "rest-smoke-0-of-2"}, ""},
+		"integration, basic 3 of 2":      {index + "3 of 2", []string{integration, "review-formulas-basic-3-of-2"}, ""},
+		"integration, retries 0 of 2":    {index + "0 of 2", []string{integration, "review-formulas-retries-0-of-2"}, ""},
+		"parallel, no mode":              {"usage: ", []string{parallel}, ""},
+		"parallel, unknown mode":         {"usage: ", []string{parallel, "nosuch"}, ""},
+		"parallel, wrong number of jobs": {jobs, []string{parallel, "fast"}, "LOCAL_TEST_JOBS=0"},
+		"parallel, wrong cmd/gc total":   {shards, []string{parallel, "cmd-gc-process"}, "CMD_GC_PROCESS_TOTAL=0"},
+		"parallel, wrong core total":     {core, []string{parallel, "full"}, "CORE_SHARD_TOTAL=06"},
+		"parallel, wrong budget":         {budget, []string{parallel, "integration"}, "GO_TEST_TIMEOUT=20x"},
 	} {
-		t.Run(strings.Join(command, " "), func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			q := newHeavyQueue(t)
 			f := newShardRunnerFixture(t)
 			q.fill(t)
-			run := startSlotRun(t, f.root, append(slices.Clone(f.env), q.env(t)...), filepath.Join(f.root, command[0]), command[1:]...)
-			if code, out := run.ends(t); code != 1 || strings.Contains(out, "heavy-slot:") || f.tests(t) != 0 {
+			run := startSlotRun(t, f.root, append(append(slices.Clone(f.env), q.env(t)...), strings.Fields(tc.env)...), filepath.Join(f.root, tc.command[0]), tc.command[1:]...)
+			if code, out := run.ends(t); code != 1 || !strings.Contains(out, tc.want) || strings.Contains(out, "heavy-slot:") || f.tests(t) != 0 {
+				t.Errorf("exit %d, %d Go runs, want %q at once\n%s", code, f.tests(t), tc.want, out)
+			}
+		})
+	}
+	// One small job, and no look at the machine's other processes.
+	small := []string{"LOCAL_TEST_JOBS=1", "CMD_GC_PROCESS_TOTAL=1", "GC_TEST_NO_ORPHAN_SWEEP=1"}
+	for name, command := range map[string][]string{
+		"a right parallel run waits":  {filepath.Join(repoRoot(t), parallel), "cmd-gc-process"},
+		"a right parallel goal waits": append([]string{"make", "test-cmd-gc-process-parallel"}, small...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			f := newShardRunnerFixture(t)
+			q.fill(t)
+			env := append(append(append(slices.Clone(f.env), q.env(t)...), q.oneSlot(t)), small...)
+			run := startSlotRun(t, f.root, env, command[0], command[1:]...)
+			run.waits(t)
+			if got := f.tests(t); got != 0 {
+				t.Errorf("%d Go runs before the slot", got)
+			}
+			q.open(t)
+			if code, out := run.result(t); code != 0 || f.tests(t) == 0 {
 				t.Errorf("exit %d, %d Go runs\n%s", code, f.tests(t), out)
 			}
+			q.requireOne(t, "ex-lane1")
 		})
 	}
 	t.Run("a right shard waits", func(t *testing.T) {
@@ -722,7 +828,7 @@ func TestHeavySlotWrongGoalDoesNotWait(t *testing.T) {
 		f := newShardRunnerFixture(t)
 		q.fill(t)
 		env := append(append(slices.Clone(f.env), q.env(t)...), q.oneSlot(t))
-		run := startSlotRun(t, f.root, env, "make", "test-cmd-gc-process-shard", "CMD_GC_PROCESS_SHARD=2", "CMD_GC_PROCESS_TOTAL=2")
+		run := startSlotRun(t, f.root, env, "make", "test-cmd-gc-process-shard", "CMD_GC_PROCESS_SHARD=08", "CMD_GC_PROCESS_TOTAL=09")
 		run.waits(t)
 		if got := f.tests(t); got != 0 {
 			t.Errorf("%d Go runs before the slot", got)

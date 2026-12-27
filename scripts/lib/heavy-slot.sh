@@ -12,9 +12,10 @@
 # The setting is `git config gascity.heavySlotTool`:
 #   an absolute path   the tool. It is called as
 #                      TOOL run --ticket ID --minutes N -- CMD...
-#                      waits, runs CMD, and ends with CMD's result. When a run
-#                      has to wait, it says on stderr "N ahead of you" or "you
-#                      are the first in line".
+#                      waits, runs CMD, and ends with CMD's result. What it says
+#                      goes to stderr, each line as "heavy-slot: [TIME DATE] ...":
+#                      "N ahead of you" or "you are the first in line" when a
+#                      run has to wait, and "slot N is yours" when it has one.
 #   none               this Mac has no such tool. The push gate of
 #                      scripts/push-gate-lock-lib.sh stays in force.
 # A Mac without the setting refuses to run: two queues that do not know each
@@ -24,10 +25,12 @@
 # GC_HEAVY_SLOT is the answer, for everything that a run starts: `held` or
 # `none`. Only this file sets it. TEST_ENV and the runners hand it through their
 # `env -i`, so nothing below them asks again. Two runs that each hold a slot and
-# wait for a second one would wait for ever.
+# wait for a second one would wait for ever. The tests see it too: `held` below a
+# run that has a slot, `none` everywhere else. Nothing else in their environment
+# depends on the queue.
 #
-# Works with bash 3.2, as its callers do. Tests: scripts/heavy_slot_test.go and
-# scripts/heavy_slot_wait_test.go.
+# Works with bash 3.2, as its callers do. Tests: scripts/heavy_slot_test.go,
+# scripts/heavy_slot_wait_test.go and scripts/heavy_slot_resume_test.go.
 
 # EX_CONFIG of sysexits.h. The tool ends with 64, 70 and 75 when nothing ran.
 GC_HEAVY_SLOT_UNSET=78
@@ -94,12 +97,17 @@ gc_heavy_slot_find() {
 }
 
 # gc_heavy_slot_place LINE: the place in the queue, counted from 1, when LINE is
-# the one by which the tool says that a run has to wait. Else nothing.
+# the one by which the tool says that a run has to wait, and 0 when it says that
+# the run has its slot. Else nothing: other lines quote commands of the lanes.
 gc_heavy_slot_place() {
-  if [[ $1 =~ ([0-9]+)\ ahead\ of\ you ]]; then
-    echo $((BASH_REMATCH[1] + 1))
-  elif [[ $1 == *"you are the first in line"* ]]; then
+  local said='^heavy-slot: ([0-9:]+Z [0-9/]+ )?'
+  local ahead="$said([0-9]+) ahead of you\$" first="${said}you are the first in line\$" yours="${said}slot [0-9]+ is yours"
+  if [[ $1 =~ $ahead ]]; then
+    echo $((BASH_REMATCH[2] + 1))
+  elif [[ $1 =~ $first ]]; then
     echo 1
+  elif [[ $1 =~ $yours ]]; then
+    echo 0
   fi
 }
 

@@ -1177,10 +1177,23 @@ unconfined even on slice-provisioned hosts.
 
 A Mac that many lanes share can keep one queue for the heavy runs of all its
 repositories. The tool that keeps it is not part of this repository. Each Mac
-says once where it is, or that it has none:
+says once where it is, or that it has none. Look first whether yours has:
+
+```bash
+git config --get gascity.heavySlotTool
+```
+
+A value that this prints stays as it is. Every clone of the account uses it, and
+another one takes all of them out of the queue. When it prints nothing and the
+Mac has such a tool, name it:
 
 ```bash
 git config --global gascity.heavySlotTool /absolute/path/to/heavy-slot.py
+```
+
+When it prints nothing and the Mac has no such tool, say that:
+
+```bash
 git config --global gascity.heavySlotTool none
 ```
 
@@ -1209,8 +1222,14 @@ shows each run under its ticket: `GC_HEAVY_SLOT_TICKET` if set, else the ID in
 the branch name, else the bead the lane was started for. Without any of these
 the run ends with one line that asks for `GC_HEAVY_SLOT_TICKET`.
 
-A Make goal that matches the list and has no rule (`lint-missing`) and a wrong
-shard number do not wait: they are refused at once.
+A wrong request does not wait, it is refused at once: a Make goal without a rule,
+an unknown `LINT_CHANGED_SCOPE`, a shard that does not exist, a wrong
+`GO_TEST_MANIFEST`, and for `scripts/test-local-parallel` and its Make targets an
+unknown mode and a wrong `LOCAL_TEST_JOBS`, `CMD_GC_PROCESS_TOTAL`,
+`CORE_SHARD_TOTAL` or `GO_TEST_TIMEOUT`.
+
+A slot changes one thing in the environment of the tests: `GC_HEAVY_SLOT` is
+`held` below a run that has one, and `none` everywhere else.
 
 A commit that has to wait says so in one line, before anything is formatted or
 staged: its place in the queue, that the place is kept for an hour, and that a
@@ -1220,17 +1239,24 @@ one of these changed during the wait:
 
 - `HEAD`, the branch that it names, or the index.
 - A Go file of the commit, in the folder. The formatter stages it whole.
-- When the commit runs a generator, whatever the generators read or write in the
-  folder: any Go file, `go.mod`, `go.sum`, the `Makefile`, anything below
-  `scripts`, `cmd`, `examples`, `internal`, `pkg`, `schemas` and
-  `docs/reference/schema`, and `cli.md` and `config.md` in `docs/reference`.
-  Every full commit with a Go file runs them, and a light one with the
-  supervisor schema.
+- What decides how the formatter and the generators work: `go.mod`, `go.sum`,
+  `Makefile`, `GNUmakefile`, `.golangci.yml`, `.gitattributes`, and the scripts
+  `precommit-format-staged-go` and `lib/go-toolchain.sh`.
+- When the commit generates the schema docs: any Go file, any file that `gc`
+  embeds, and the generated files. A full commit with a Go file does, and a light
+  one with the supervisor schema.
+- When a full commit has a Go file, also `scripts/gen-client.sh` and what the
+  dashboard is built from: its sources, its `.env` files and its `dist`.
 
-Any other file can change while a commit waits, a document of the commit too:
-the commit holds what was staged. Once it has its slot, an edit is taken in as
-it is without a queue. `make check-range` is refused when `HEAD` or any file
-changed during its wait.
+A file that Git ignores counts too when one of these steps reads it. Any other
+file can change while a commit waits, also a document that lies beside them or
+belongs to the commit: the commit holds what was staged. Once it has its slot,
+an edit is taken in as it is without a queue.
+
+A run that waited goes on with the hook that it began with, whatever the checkout
+holds by then. `make check-range` is refused when `HEAD` or any file changed
+during its wait. Its result is the hook's last line, after all that the tool
+says, also when the tool ends before the checks began.
 
 A whole run typed by hand (`go test ./...`, `go vet ./...`, a test binary made
 with `go test -c`) goes through the tool too:
@@ -1238,9 +1264,10 @@ with `go test -c`) goes through the tool too:
 `scripts/with-heavy-slot N -- CMD` finds the tool and the ticket by itself. Name
 more than 10 minutes: the tool ends a run that names less.
 
-`scripts/lib/heavy-slot.sh` has the rules, and `scripts/heavy_slot_test.go` and
-`scripts/heavy_slot_wait_test.go` the tests, which use a queue of their own. To
-run them against a real tool, set `GC_TEST_HEAVY_SLOT_TOOL` to its path.
+`scripts/lib/heavy-slot.sh` has the rules, and `scripts/heavy_slot_test.go`,
+`scripts/heavy_slot_wait_test.go` and `scripts/heavy_slot_resume_test.go` the
+tests, which use a queue of their own. To run them against a real tool, set
+`GC_TEST_HEAVY_SLOT_TOOL` to its path.
 
 #### Cross-invocation concurrency bound via push-gate slots
 

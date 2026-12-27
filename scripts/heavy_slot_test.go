@@ -37,8 +37,10 @@ shift
 [ -n "$ticket" ] && [ "$minutes" -gt 10 ] && [ -n "$lane" ] || exit 64
 [ -z "${STAND_IN_RESULT-}" ] || exit "$STAND_IN_RESULT"
 told= slot= place="$HEAVY_SLOTS_BASE-queue/waits.$$"
-echo "heavy-slot: asked for a slot" >&2
 mkdir -p "$HEAVY_SLOTS_BASE-queue"
+if grep -qx -- "$ticket" "$HEAVY_SLOTS_BASE-queue"/waits.* 2>/dev/null; then echo "heavy-slot: this ticket waits already: process 1 of $lane" >&2; fi
+echo "heavy-slot: asked for a slot" >&2
+printf '%s\n' "$*" >> "$HEAVY_SLOTS_BASE-queue/commands.txt"
 trap 'rm -f "$place"; exit 143' TERM INT HUP
 while [ -z "$slot" ]; do
   kill -0 $PPID 2>/dev/null || { rm -f "$place"; exit 129; }
@@ -49,21 +51,25 @@ while [ -z "$slot" ]; do
     if [ -z "$told" ]; then
       told=$(find "$HEAVY_SLOTS_BASE-queue" -name 'waits.*' | wc -l)
       if [ "$told" -eq 0 ]; then echo "heavy-slot: you are the first in line"; else echo "heavy-slot: $((told)) ahead of you"; fi >&2
-      : > "$place"
+      echo "$ticket" > "$place"
     fi
     sleep 0.05
   fi
 done
 rm -f "$place"
 echo "TAKEN slot $slot: $ticket, $lane" >> "$HEAVY_SLOTS_BASE-queue/log.txt"
+echo "heavy-slot: slot $slot is yours after 0 min" >&2
 exec 3<&0
+set -m
 "$@" <&3 &
 child=$!
-trap 'kill -TERM $child' TERM INT HUP
+set +m
+trap 'kill -TERM -- -$child' TERM INT HUP
 result=0
 wait $child || result=$?
 if kill -0 $child 2>/dev/null; then wait $child || result=$?; fi
 rmdir "$HEAVY_SLOTS_BASE-$slot.lock"
+echo "heavy-slot: slot $slot is given back, the run's result is $result" >&2
 exit $result
 `
 
