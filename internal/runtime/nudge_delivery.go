@@ -86,7 +86,8 @@ var ErrNudgeDraftUnmatched = errors.New("nudge: owned draft does not match the p
 // ErrNudgePasteUnseen marks a hold on an empty composer: the terminal accepted
 // an earlier paste in full and the composer never showed it. It accompanies
 // ErrNudgeDraftUnmatched. The runtime ends this hold itself once the composer
-// has stayed empty, with no client attached, for its configured limit.
+// has stayed empty, with no client attached, for its configured limit, and the
+// program in the pane still draws.
 var ErrNudgePasteUnseen = errors.New("nudge: earlier paste accepted but never shown")
 
 // ErrNudgeDraftOwnershipLost is a terminal delivery failure: the prior paste
