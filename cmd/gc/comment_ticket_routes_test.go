@@ -154,6 +154,7 @@ func TestCommentThatAnotherServerAnsweredFor(t *testing.T) {
 	const (
 		cityHost, rigHost = "dolt.host: 127.0.0.1\ndolt.port: 4001", "dolt.host: 127.0.0.2\ndolt.port: 4001"
 		citySock, rigSock = "dolt.socket: /tmp/near.sock", "dolt.socket: /tmp/own.sock"
+		boundSock         = `{"backend":"dolt","dolt_mode":"server","dolt_server_socket":"/tmp/own.sock"}`
 	)
 	setup := func(t *testing.T, city, rigs, answers string) (near, answered *commentNoticeTestEnv) {
 		t.Helper()
@@ -162,7 +163,11 @@ func TestCommentThatAnotherServerAnsweredFor(t *testing.T) {
 		if city != "" {
 			near.onServer(t, "city_canonical", city)
 		}
-		rig.onServer(t, "explicit", rigs)
+		if strings.HasPrefix(rigs, "{") {
+			appendToFile(t, filepath.Join(rig.cityDir, ".beads", "metadata.json"), rigs)
+		} else {
+			rig.onServer(t, "explicit", rigs)
+		}
 		beadsDir := filepath.Join(rig.cityDir, ".beads")
 		answered = &commentNoticeTestEnv{cityDir: rig.cityDir, statePath: filepath.Join(beadsDir, "bd-state-at-"+answers+".json")}
 		writeFakeBdState(t, answered.statePath, rig.loadState(t))
@@ -182,6 +187,7 @@ func TestCommentThatAnotherServerAnsweredFor(t *testing.T) {
 		"two sockets, bd 1.3":                   {citySock, rigSock, "near.sock", "1.3", "/tmp/near.sock"},
 		"a socket and a host":                   {citySock, rigHost, "near.sock", "1.4", "/tmp/near.sock"},
 		"a socket and a host, bd 1.3":           {citySock, rigHost, "near.sock", "1.3", "/tmp/near.sock"},
+		"a socket bd 1.3 takes for no route":    {"", boundSock, "127.0.0.1", "1.3", "/tmp/own.sock"},
 		"two hosts, the city's is bd's default": {"", "dolt.host: 127.0.0.2\ndolt.port: 3307", "127.0.0.1", "1.4", "names a server"},
 		"two ports":                             {cityHost, "dolt.host: 127.0.0.1\ndolt.port: 4002", "127.0.0.1", "1.4", "port 4001"},
 	} {
@@ -222,6 +228,12 @@ func TestCommentThatAnotherServerAnsweredFor(t *testing.T) {
 		if msgs := near.messageBeads(t); len(msgs) != 0 || !strings.Contains(stderr, "names a server") {
 			t.Errorf("notices = %+v, stderr = %q; want none while it is not known whose ticket it is", msgs, stderr)
 		}
+	})
+	t.Run("the socket in the rig's own metadata.json", func(t *testing.T) {
+		env := setupOwnRigByRoute(t)
+		t.Setenv("BD_TEST_STORE", "shared")
+		appendToFile(t, filepath.Join(ownRigDir(t, env), ".beads", "metadata.json"), boundSock)
+		requireTicketsHolderIsTold(t, env, "t-rig", "--city", env.cityDir)
 	})
 	for name, server := range map[string]string{"one host": cityHost, "one socket": citySock} {
 		t.Run(name, func(t *testing.T) {

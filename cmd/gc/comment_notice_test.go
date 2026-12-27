@@ -374,8 +374,15 @@ def endpoint(d, workspace):
     return {
         "host": setting(d, "dolt-server.host", "BEADS_DOLT_SERVER_HOST", keys.get("dolt.host", "127.0.0.1")),
         "port": int(setting(d, "dolt-server.port", "BEADS_DOLT_SERVER_PORT", keys.get("dolt.port", "3307"))),
-        "socket": setting(d, "dolt-server.socket", "BEADS_DOLT_SERVER_SOCKET", ""),
+        "socket": os.environ.get("BEADS_DOLT_SERVER_SOCKET") or bound_socket(d, workspace),
     }
+
+# A socket in a store's own metadata.json. bd 1.3 does not go by it for a route.
+def bound_socket(d, workspace):
+    path = os.path.join(d, "metadata.json")
+    if not os.path.exists(path) or (bd_version == "1.3" and d != workspace):
+        return ""
+    return json.load(open(path)).get("dolt_server_socket", "")
 
 bd_version = os.environ.get("BD_TEST_VERSION", "1.4")
 

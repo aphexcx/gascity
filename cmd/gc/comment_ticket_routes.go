@@ -154,9 +154,9 @@ type bdDatabase struct {
 	Database string `json:"database"`
 }
 
-// database asks bd for the database of the store in a .beads directory, which
-// selectors name when it is not the scope's own.
-func (s bdScope) database(dir string, selectors ...string) (bdDatabase, error) {
+// database asks bd for the database of the store that selectors name, or else of the
+// scope's own.
+func (s bdScope) database(selectors ...string) (bdDatabase, error) {
 	var answer bdDatabase
 	if err := s.ask(&answer, selectors, "dolt", "show"); err != nil {
 		return bdDatabase{}, err
@@ -164,15 +164,17 @@ func (s bdScope) database(dir string, selectors ...string) (bdDatabase, error) {
 	if !answer.Embedded && answer.Socket == "" {
 		// bd before 1.4 goes by a socket and does not say so.
 		answer.Socket = strings.TrimSpace(hookClaimEnvValue(s.env, "BEADS_DOLT_SERVER_SOCKET"))
-		if answer.Socket == "" {
-			binding, _, err := contract.ReadPersistedServerBinding(fsys.OSFS{}, filepath.Join(dir, "metadata.json"))
-			if err != nil {
-				return bdDatabase{}, fmt.Errorf("reading the server of the store in %s: %w", dir, err)
-			}
-			answer.Socket = binding.DoltSocket
-		}
 	}
 	return answer, nil
+}
+
+// serverBinding is the server that the metadata.json of a .beads directory names.
+func serverBinding(dir string) (contract.ConfigState, error) {
+	binding, _, err := contract.ReadPersistedServerBinding(fsys.OSFS{}, filepath.Join(dir, "metadata.json"))
+	if err != nil {
+		return contract.ConfigState{}, fmt.Errorf("reading the server of the store in %s: %w", dir, err)
+	}
+	return binding, nil
 }
 
 // ticketRoutes says whose the store is that answered for a ticket which the store
@@ -282,7 +284,7 @@ func bdRoutesIn(said, ticketID string) (routes []bdRoute, redirects map[string]s
 // configuration names. bd opened that store from the scope it was asked in, with that
 // scope's environment, so on the server which that environment names.
 func (r *ticketRoutes) compare(route bdRoute, prefix string) (bool, error) {
-	answered, err := r.asked.on(route.database).database(route.dir, "--db", route.dir)
+	answered, err := r.asked.on(route.database).database("--db", route.dir)
 	if err == nil && !answered.Embedded && answered.Socket == "" {
 		err = r.serverIsKnown(route.dir)
 	}
@@ -305,12 +307,12 @@ func (r *ticketRoutes) compare(route bdRoute, prefix string) (bool, error) {
 // serverIsKnown returns an error when bd can have found a ticket on another server than
 // its dolt show names for the store at the end of the route. Named with --db, that store
 // is asked with its own config.yaml, and by a route it is opened with the config.yaml of
-// the store the route starts from. For both, the environment comes first and then the
-// store's metadata.json, so a server that those name is known.
+// the store the route starts from. That decides nothing where the environment names the
+// server, which comes first for both, or where the store's metadata.json names the same.
 func (r *ticketRoutes) serverIsKnown(dir string) error {
-	binding, _, err := contract.ReadPersistedServerBinding(fsys.OSFS{}, filepath.Join(dir, "metadata.json"))
+	binding, err := serverBinding(dir)
 	if err != nil {
-		return fmt.Errorf("reading the server of the store in %s: %w", dir, err)
+		return err
 	}
 	for _, from := range []string{r.from, dir} {
 		file := filepath.Join(from, "config.yaml")
@@ -344,9 +346,18 @@ func (r *ticketRoutes) isStoreOf(target execStoreTarget, route bdRoute, answered
 	if answered.Embedded && !sameDir {
 		return false, nil // an embedded database is in its own directory, a server has those of many
 	}
-	own, err := scope.database(dir)
+	own, err := scope.database()
 	if err != nil {
 		return false, err
+	}
+	if !own.Embedded && own.Socket == "" {
+		// bd before 1.4 takes a socket from metadata.json for the scope's own store, does
+		// not say so, and does not take it for a store at the end of a route.
+		binding, err := serverBinding(dir)
+		if err != nil {
+			return false, err
+		}
+		own.Socket = binding.DoltSocket
 	}
 	if !sameDir {
 		if !own.Embedded && strings.EqualFold(own.Database, answered.Database) && own.mayBeServer(answered.bdEndpoint) {
