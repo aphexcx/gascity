@@ -279,17 +279,21 @@ func TestCommentThroughAFlagForTheCitysOwnLedger(t *testing.T) {
 		envelope string
 		flags    func(*commentNoticeTestEnv) []string
 	}{
-		"--db with its path":              {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"--db", beadsDir(e)} }},
-		"--db= with its path":             {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"--db=" + beadsDir(e)} }},
-		"--db with its path, proxied":     {"proxied", "", func(e *commentNoticeTestEnv) []string { return []string{"--db", beadsDir(e)} }},
-		"--db with its name":              {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--db", "beads"} }},
-		"--database":                      {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--database", "beads"} }},
-		"--database in capitals":          {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--database", "BEADS"} }},
-		"-C and --database":               {"proxied", "", func(e *commentNoticeTestEnv) []string { return []string{"-C", e.cityDir, "--database", "beads"} }},
-		"--db after -C elsewhere":         {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"-C", elsewhere, "--db", beadsDir(e)} }},
-		"--db before -C elsewhere":        {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"--db", beadsDir(e), "-C", elsewhere} }},
-		"-C, answers in an envelope":      {"embedded", "1", func(e *commentNoticeTestEnv) []string { return []string{"-C", e.cityDir} }},
-		"--database, answers in envelope": {"proxied", "1", func(*commentNoticeTestEnv) []string { return []string{"--database", "beads"} }},
+		"--db with its path":                  {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"--db", beadsDir(e)} }},
+		"--db= with its path":                 {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"--db=" + beadsDir(e)} }},
+		"--db with its path, proxied":         {"proxied", "", func(e *commentNoticeTestEnv) []string { return []string{"--db", beadsDir(e)} }},
+		"--db with its name":                  {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--db", "beads"} }},
+		"--database":                          {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--database", "beads"} }},
+		"--database in capitals":              {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--database", "BEADS"} }},
+		"-C and --database":                   {"proxied", "", func(e *commentNoticeTestEnv) []string { return []string{"-C", e.cityDir, "--database", "beads"} }},
+		"--db after -C elsewhere":             {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"-C", elsewhere, "--db", beadsDir(e)} }},
+		"--db before -C elsewhere":            {"embedded", "", func(e *commentNoticeTestEnv) []string { return []string{"--db", beadsDir(e), "-C", elsewhere} }},
+		"--db with a relative path":           {"embedded", "", func(*commentNoticeTestEnv) []string { return []string{"--db", ".beads"} }},
+		"--db with a relative path, proxied":  {"proxied", "", func(*commentNoticeTestEnv) []string { return []string{"--db", ".beads"} }},
+		"--db with a relative data directory": {"embedded", "", func(*commentNoticeTestEnv) []string { return []string{"--db=.beads/embeddeddolt"} }},
+		"a relative --db, -C elsewhere":       {"embedded", "", func(*commentNoticeTestEnv) []string { return []string{"-C", elsewhere, "--db", ".beads"} }},
+		"-C, answers in an envelope":          {"embedded", "1", func(e *commentNoticeTestEnv) []string { return []string{"-C", e.cityDir} }},
+		"--database, answers in envelope":     {"proxied", "1", func(*commentNoticeTestEnv) []string { return []string{"--database", "beads"} }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := setupHandClaimedHere(t)

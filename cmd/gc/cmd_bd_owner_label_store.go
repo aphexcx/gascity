@@ -56,6 +56,15 @@ func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot st
 		if err := query(append([]string{"where", "--json"}, selector...), &location); err != nil {
 			return identity{}, false, err
 		}
+		if database {
+			// bd repeats a path as --db gave it. A relative one starts at the
+			// directory bd runs in, whatever -C names.
+			for _, path := range []*string{&location.Path, &location.DatabasePath} {
+				if *path != "" && !filepath.IsAbs(*path) {
+					*path = filepath.Join(scopeRoot, *path)
+				}
+			}
+		}
 		if !filepath.IsAbs(location.Path) || (location.DatabasePath != "" && !filepath.IsAbs(location.DatabasePath)) {
 			return identity{}, false, fmt.Errorf("bd where returned no absolute path/database_path: %q / %q", location.Path, location.DatabasePath)
 		}
