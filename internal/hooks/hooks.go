@@ -34,10 +34,10 @@ var configFS embed.FS
 var supported = []string{"claude", "codex", "gemini", "antigravity", "kiro", "opencode", "mimocode", "groq", "cerebras", "copilot", "cursor", "pi", "omp", "kimi"}
 
 const (
-	managedPiHookVersion       = 9
-	managedOpenCodeHookVersion = 6
-	managedMimoCodeHookVersion = 2
-	managedOmpHookVersion      = 2
+	managedPiHookVersion       = 10
+	managedOpenCodeHookVersion = 7
+	managedMimoCodeHookVersion = 3
+	managedOmpHookVersion      = 3
 )
 
 var (
@@ -344,8 +344,8 @@ func opencodeHookNeedsUpgrade(existing []byte) bool {
 		return false
 	}
 	if opencodeHookVersion(content) < managedOpenCodeHookVersion ||
-		!strings.Contains(content, `process.env.GC_BIN || "gc"`) ||
-		!strings.Contains(content, `/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin:`) ||
+		!strings.Contains(content, `const gc = env.GC_BIN || "gc";`) ||
+		!strings.Contains(content, `PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),`) ||
 		!strings.Contains(content, `"experimental.session.compacting"`) ||
 		!strings.Contains(content, `runWithWarning(directory, "handoff", "--auto", "context cycle")`) ||
 		!strings.Contains(content, "output.context.push(handoff)") ||
