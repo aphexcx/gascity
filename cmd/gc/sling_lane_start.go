@@ -326,16 +326,17 @@ func startRecordsWithin(limit time.Duration, read func() (sling.StartRecords, er
 	}
 }
 
+// slingRuntimeAnswerBound leaves tmux time for one whole refresh of what it knows,
+// which can take three seconds on a loaded machine.
+const slingRuntimeAnswerBound = 4 * time.Second
+
 // slingRuntimeProbe asks the sling's runtime about template's sessions as the
 // reconciler does: a session whose agent process has ended is not alive.
 func slingRuntimeProbe(deps slingDeps, template config.Agent) *dispatchRuntimeProbe {
 	probe := dispatchRuntimeProbeForCity(deps.Cfg, deps.CityPath, func(sessionProviderContext) (runtime.Provider, error) { return deps.SP, nil })
-	// The names do not depend on this shell's PATH. Without a provider in the
-	// configuration, the runtime judges by the names it was started with.
-	anyPath := func(name string) (string, error) { return name, nil }
-	if resolved, err := config.ResolveProvider(&template, &deps.Cfg.Workspace, deps.Cfg.Providers, anyPath); err == nil {
-		probe.processNames = resolved.ProcessNames
-	}
+	probe.bound = slingRuntimeAnswerBound
+	// The names do not depend on what this shell finds on its PATH.
+	probe.processNames = config.AgentProcessNames(deps.Cfg, template, func(name string) (string, error) { return name, nil })
 	return probe
 }
 
@@ -363,7 +364,8 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 				// The reconciler holds the session back by this same episode.
 				episode := laneEpisodeName{name: startupHealthEpisodeKey(info, info.SessionNameMetadata), serves: true}
 				seats = []laneSeat{{identity: assignedTo, names: []laneEpisodeName{episode}, sessions: []session.Info{info}, assigned: true}}
-				perTicket = 0 // and tries it again as soon as the hold is over
+				// It tries this session again after each hold, so an old run blocks nothing.
+				perTicket = 0
 			}
 		}
 	}

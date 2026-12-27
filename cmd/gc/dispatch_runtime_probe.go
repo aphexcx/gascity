@@ -24,8 +24,8 @@ var (
 )
 
 // dispatchRuntimeProbe asks the city's runtime whether a session is running, and
-// whether its agent process is alive. It only reads, and keeps each answer for the
-// check that made it.
+// whether its agent process is alive, for gc dispatch status and gc sling. It only
+// reads, and keeps each answer for the check that made it.
 type dispatchRuntimeProbe struct {
 	build func() (runtime.Provider, error) // runs at the first question
 	sp    runtime.Provider

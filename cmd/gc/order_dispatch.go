@@ -4141,16 +4141,16 @@ func effectiveTimeout(a orders.Order, maxTimeout time.Duration) time.Duration {
 }
 
 // orderRunsInFlight returns the question whether a tracking run can still be under
-// way at now: inside the effective timeout of its order in aa, plus
-// orderRunCleanupAllowance. A run of an order that aa does not hold cannot, and
-// neither can a failed trigger, which leaves a tracking bead without a run.
+// way at now: it has no outcome yet, and it is inside the effective timeout of its
+// order in aa, plus orderRunCleanupAllowance. A run of an order that aa does not
+// hold is not.
 func orderRunsInFlight(aa []orders.Order, maxTimeout time.Duration, now time.Time) func(orders.OrderRun) bool {
 	limits := make(map[string]time.Duration, len(aa))
 	for _, a := range aa {
 		limits[a.ScopedName()] = effectiveTimeout(a, maxTimeout) + orderRunCleanupAllowance
 	}
 	return func(run orders.OrderRun) bool {
-		return run.Outcome != orders.RunOutcomeTriggerEnvFailed && now.Sub(run.CreatedAt) < limits[run.Scoped]
+		return run.Outcome == orders.RunOutcomeNone && now.Sub(run.CreatedAt) < limits[run.Scoped]
 	}
 }
 

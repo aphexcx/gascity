@@ -2024,6 +2024,7 @@ func TestOrderTrackingSweepWatchdogLeavesARunItsTimeout(t *testing.T) {
 		{name: "an order started by hand only", order: "by-hand", age: 140 * time.Second, want: "open"},
 		{name: "timeout and cleanup fit into two minutes", order: "quick", age: 2*time.Minute + time.Second, want: "closed"},
 		{name: "an order nobody knows", order: "removed", age: 2*time.Minute + time.Second, want: "closed"},
+		{name: "a run that is over, its close failed", order: "beads-health", outcome: orders.RunOutcomeExec, age: 2*time.Minute + time.Second, want: "closed"},
 		{name: "a failed trigger, which has no run", order: "beads-health", outcome: orders.RunOutcomeTriggerEnvFailed, age: 2*time.Minute + time.Second, want: "closed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
