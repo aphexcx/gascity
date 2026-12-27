@@ -240,6 +240,7 @@ type CityRuntime struct {
 	convScopes          map[string]*convergenceScope // nil until bead store available; keyed by rig name ("" = city/HQ)
 	convScopesMu        sync.RWMutex                 // guards convScopes map pointer
 	convergenceReqCh    chan convergenceRequest      // receives CLI commands from controller.sock
+	convergenceSettling convergenceSettling          // the checks of the commands still queued as run() ends
 	reloadReqCh         chan reloadRequest           // receives structured reload requests from controller.sock
 	pokeCh              chan struct{}                // non-blocking signal to trigger immediate reconciler tick
 	sessionEvents       *sessionEventPump            // provider event stream → pokeCh bridge; wired by run()
@@ -569,6 +570,8 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	// one allowed to tear the provider's shared server down.
 	cr.ownedCity.Store(true)
 	defer cr.shutdown()
+	var takenAtStop []convergenceRequest
+	defer func() { cr.settleConvergenceRequests(takenAtStop...) }()
 
 	dirty := cr.configDirty
 	if dirty == nil {
@@ -944,6 +947,11 @@ func (cr *CityRuntime) run(ctx context.Context) {
 			// are atomic, so each request is processed exactly once.
 			// Note: ordering relative to convergenceTick is non-deterministic
 			// via this path, but handlers are idempotent so interleaving is safe.
+			if ctx.Err() != nil {
+				// The stop was ready too, and select picked the command.
+				takenAtStop = append(takenAtStop, req)
+				return
+			}
 			cr.safeTick(func() {
 				reply := cr.safeHandleConvergenceRequest(ctx, req)
 				req.replyCh <- reply
@@ -4562,6 +4570,7 @@ func (cr *CityRuntime) shutdown() {
 			if deltaLanesDone != nil {
 				<-deltaLanesDone
 			}
+			cr.convergenceSettling.end()
 			// Stop naming these routes before closing them: a sweep that
 			// resolved its bindings from a closed handle would answer every leg
 			// with an error instead of falling back to the one-shot funnel.

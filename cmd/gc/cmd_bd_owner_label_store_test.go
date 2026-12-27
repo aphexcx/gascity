@@ -161,6 +161,43 @@ func TestBdOwnerLabelConfiguredRedirectDatabase(t *testing.T) {
 	}
 }
 
+// TestBdDatabasePathKeepsItsOwnNameBehindARedirect selects the store a Git
+// root's .beads redirects to. bd opens it from a directory under the database
+// name of the redirecting folder, and from a --db path under its own.
+func TestBdDatabasePathKeepsItsOwnNameBehindARedirect(t *testing.T) {
+	root := t.TempDir()
+	mustGitImport(t, root, "init", "--quiet")
+	target := filepath.Join(root, "target", ".beads")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"redirect": target + "\n", "metadata.json": `{"dolt_database":"source"}`} {
+		if err := os.WriteFile(filepath.Join(root, ".beads", name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(_ context.Context, _ []string, stdout, _ io.Writer) int {
+		if _, err := fmt.Fprintf(stdout, `{"path":%q,"database_path":%q,"backend":"dolt","database":"target","embedded":true}`, target, filepath.Join(target, "embeddeddolt")); err != nil {
+			t.Fatal(err)
+		}
+		return 0
+	}
+	for _, tt := range []struct {
+		selectors      []string
+		database, want bool
+	}{
+		{[]string{"--directory", filepath.Dir(target)}, false, true},
+		{[]string{"--db", target}, true, false},
+	} {
+		if got, err := bdSelectorsMatchScope(context.Background(), run, root, tt.selectors, tt.database, nil); err != nil || got != tt.want {
+			t.Errorf("%s: match = %v, err = %v; want %v", tt.selectors[0], got, err, tt.want)
+		}
+	}
+}
+
 func TestBdOwnerLabelDirectoryRejectsSharedDataPath(t *testing.T) {
 	root := t.TempDir()
 	for _, sameProject := range []bool{false, true} {
