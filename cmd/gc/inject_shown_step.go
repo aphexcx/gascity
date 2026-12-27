@@ -41,8 +41,8 @@ const (
 	// longer one to a file and shows a preview, the first 2,000 characters up to
 	// a line end. hook_text "new" compares both limits with bytes, of which a text
 	// never has fewer than characters. Without it hookTextLen counts characters.
-	hookTextWholeBytes   = 10_000
-	hookTextPreviewBytes = 2_000
+	hookTextWhole   = 10_000
+	hookTextPreview = 2_000
 
 	// injectShownBranchTail is how many rows below the confirmed one a record
 	// keeps. New rows hang from one of the last few, not always the very last.
@@ -50,9 +50,9 @@ const (
 )
 
 // hookTextShown reports whether the model is shown the first end characters of a
-// hook output of total characters.
+// hook output of total characters. Given bytes, it can say no too often, never yes.
 func hookTextShown(end, total int) bool {
-	return total <= hookTextWholeBytes || end <= hookTextPreviewBytes
+	return total <= hookTextWhole || end <= hookTextPreview
 }
 
 // hookTextLen returns the length of text in characters as Claude Code counts

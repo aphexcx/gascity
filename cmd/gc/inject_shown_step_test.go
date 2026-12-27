@@ -1706,16 +1706,7 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			refuseWispTypeForTest(t)
 
 			task := mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: tc.task, Type: "task", Assignee: "worker"})
-			handoff, err := f.store.Create(beads.Bead{
-				Title:    "HANDOFF: context cycle",
-				Type:     "message",
-				Assignee: "worker",
-				From:     "worker",
-				Labels:   []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
-			})
-			if err != nil {
-				t.Fatalf("create auto handoff: %v", err)
-			}
+			handoff := f.createAutoHandoff(t)
 			ordinary := f.sendMail(t, "alice", "lunch", "at noon")
 			closed := func(id string) bool {
 				t.Helper()
@@ -1781,23 +1772,34 @@ func TestSessionStartWithAnUnreadableConfig(t *testing.T) {
 	f := seedInjectShownCity(t, "", "claude")
 	t.Setenv(managedSessionHookEnv, "1")
 	t.Setenv(startupPromptDeliveredEnv, "1")
-	mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: strings.Repeat("One line.\n", 1_500), Type: "task", Assignee: "worker"})
-	handoff, err := f.store.Create(beads.Bead{
-		Title:    "HANDOFF: context cycle",
-		Type:     "message",
-		Assignee: "worker",
-		From:     "worker",
-		Labels:   []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
-	})
-	if err != nil {
-		t.Fatalf("create auto handoff: %v", err)
-	}
+	task := mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: strings.Repeat("One line.\n", 1_500), Type: "task", Assignee: "worker"})
+	handoff := f.createAutoHandoff(t)
 	writeCatalogFile(t, f.city, "city.toml", "[workspace\n")
-	if out := sessionStartContextForTest(t, "conv-start"); !strings.Contains(shownHookCharactersForTest(out), "- "+handoff.ID+" ") {
-		t.Errorf("the handoff is not in view (output %d bytes):\n%.600s", len(out), out)
+	out := sessionStartContextForTest(t, "conv-start")
+	visible := shownHookCharactersForTest(out)
+	if !strings.Contains(visible, formatWispStepPointer(&task)) || !strings.Contains(visible, "- "+handoff.ID+" ") {
+		t.Errorf("want the ticket's pointer and the handoff in view (output %d bytes):\n%.600s", len(out), out)
 	}
 	if b, err := f.store.Get(handoff.ID); err != nil || b.Status != "closed" {
 		t.Errorf("the shown handoff is %q (%v), want it closed", b.Status, err)
+	}
+}
+
+// TestSessionStartWithHookTextNewCountsBytes: a ticket under the limit in
+// characters but over it in bytes is not cut, and the mail behind it is not taken
+// to be in view.
+func TestSessionStartWithHookTextNewCountsBytes(t *testing.T) {
+	f := seedInjectShownCity(t, "new", "claude")
+	t.Setenv(managedSessionHookEnv, "1")
+	t.Setenv(startupPromptDeliveredEnv, "1")
+	text := strings.TrimSpace(strings.Repeat("Строка\n", 6_000/7))
+	mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: text, Type: "task", Assignee: "worker"})
+	handoff := f.createAutoHandoff(t)
+	if out := sessionStartContextForTest(t, "conv-start"); !strings.Contains(out, text) || !strings.Contains(out, "- "+handoff.ID+" ") {
+		t.Errorf("want the ticket's whole text and the handoff (output %d bytes):\n%.600s", len(out), out)
+	}
+	if b, err := f.store.Get(handoff.ID); err != nil || b.Status != "open" {
+		t.Errorf("the handoff is %q (%v), want it left open for a prompt", b.Status, err)
 	}
 }
 
@@ -1823,6 +1825,22 @@ func TestSessionStartCutsALongTaskOnlyForMail(t *testing.T) {
 			}
 		})
 	}
+}
+
+// createAutoHandoff leaves the worker the mail that gc handoff --auto writes.
+func (f *injectShownFixture) createAutoHandoff(t *testing.T) beads.Bead {
+	t.Helper()
+	handoff, err := f.store.Create(beads.Bead{
+		Title:    "HANDOFF: context cycle",
+		Type:     "message",
+		Assignee: "worker",
+		From:     "worker",
+		Labels:   []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+	})
+	if err != nil {
+		t.Fatalf("create auto handoff: %v", err)
+	}
+	return handoff
 }
 
 // shownHookCharactersForTest is shownHookTextForTest counted in characters, as
