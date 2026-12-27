@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -540,6 +541,235 @@ func TestInstallClaudeKeepsLineCityDotClaudeSettingsHolds(t *testing.T) {
 				assertSameSettings(t, phase+": "+runtimePath, string(runtime), first)
 			}
 		})
+	}
+}
+
+// TestInstallClaudeKeepsEveryCommandOfTheCity holds what one event looks like after
+// two installs and after four, in each file they write: every command the city wrote
+// is there with its fields and in its order, and gc's own line stands beside them
+// once. One more install writes nothing. The city's file has the same entries in each
+// of the three places an install takes them from.
+func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
+	const (
+		projectPath = "/city/.claude/settings.json"
+		hookPath    = "/city/hooks/claude.json"
+		runtimePath = "/city/.gc/settings.json"
+	)
+	template, err := readEmbedded()
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
+	// line returns the one command under event that has the words in it.
+	line := func(settings []byte, event, words string) string {
+		t.Helper()
+		var found []string
+		for _, line := range claudeHookLines(t, settings) {
+			if line.Event == event && strings.Contains(line.Command, words) {
+				found = append(found, line.Command)
+			}
+		}
+		if len(found) != 1 {
+			t.Fatalf("%d %s lines with %q, want one", len(found), event, words)
+		}
+		return found[0]
+	}
+	old := []byte(claudeSettingsHomeFoldersFirst)
+	var (
+		handoff, oldHandoff = line(template, "PreCompact", "handoff"), line(old, "PreCompact", "handoff")
+		nudge, oldNudge     = line(template, "UserPromptSubmit", "nudge drain"), line(old, "UserPromptSubmit", "nudge drain")
+		mail, oldMail       = line(template, "UserPromptSubmit", "mail check"), line(old, "UserPromptSubmit", "mail check")
+		prime, oldPrime     = line(template, "SessionStart", "prime --hook"), line(old, "SessionStart", "prime --hook")
+		reset, oldReset     = line(template, "SessionStart", "slack context-reset"), line(old, "SessionStart", "slack context-reset")
+	)
+	const plainHandoff = `gc handoff --auto "context cycle"`
+
+	type hook = map[string]any
+	bare := func(command string) hook { return hook{"type": "command", "command": command} }
+	limited := func(command string) hook { return hook{"type": "command", "command": command, "timeout": 7} }
+	unmatched := func(hooks ...hook) hook { return hook{"hooks": hooks} }
+	wrapped := func(matcher string, hooks ...hook) hook { return hook{"matcher": matcher, "hooks": hooks} }
+	// stands returns the hooks of the event, each with the matcher it stands under.
+	stands := func(settings []byte, event string) []string {
+		t.Helper()
+		var doc struct {
+			Hooks map[string][]struct {
+				Matcher string
+				Hooks   []struct {
+					Command string
+					Timeout int
+				}
+			}
+		}
+		if err := json.Unmarshal(settings, &doc); err != nil {
+			t.Fatalf("parsing settings: %v", err)
+		}
+		var found []string
+		for _, entry := range doc.Hooks[event] {
+			if len(entry.Hooks) == 0 {
+				t.Errorf("%s: an entry without a hook under matcher %q", event, entry.Matcher)
+			}
+			for _, h := range entry.Hooks {
+				text := fmt.Sprintf("%q: %s", entry.Matcher, h.Command)
+				if h.Timeout != 0 {
+					text += fmt.Sprintf(" (timeout %d)", h.Timeout)
+				}
+				found = append(found, text)
+			}
+		}
+		return found
+	}
+
+	for _, tc := range []struct {
+		name, event string
+		entries     []hook
+		want        []string
+		wantProject []string // where .claude/settings.json is the source, if it differs
+	}{
+		{
+			name: "two bare commands", event: "PreCompact",
+			entries: []hook{limited("first"), bare("second")},
+			want:    []string{`"": ` + handoff, `"": first (timeout 7)`, `"": second`},
+		},
+		{
+			name: "two wrapped commands that share a matcher", event: "PreCompact",
+			entries: []hook{wrapped("manual", limited("first")), wrapped("manual", bare("second"))},
+			want:    []string{`"": ` + handoff, `"manual": first (timeout 7)`, `"manual": second`},
+		},
+		{
+			name: "one bare command", event: "PreCompact",
+			entries: []hook{bare("first")},
+			want:    []string{`"": ` + handoff, `"": first`},
+		},
+		{
+			name: "two commands under the matcher of gc's own line, in its place", event: "PreCompact",
+			entries: []hook{wrapped("", bare("first")), wrapped("", bare("second"))},
+			want:    []string{`"": first`, `"": second`},
+		},
+		{
+			name: "gc's line, bare and with a timeout, beside a bare command", event: "PreCompact",
+			entries: []hook{bare("first"), limited(handoff)},
+			want:    []string{`"": first`, `"": ` + handoff + ` (timeout 7)`},
+		},
+		{
+			name: "gc's old line, bare", event: "PreCompact",
+			entries:     []hook{bare(oldHandoff), bare("first")},
+			want:        []string{`"": ` + handoff, `"": first`},
+			wantProject: []string{`"": ` + oldHandoff, `"": first`},
+		},
+		{
+			name: "gc's line without its prefix, bare", event: "PreCompact",
+			entries: []hook{bare(plainHandoff)},
+			want:    []string{`"": ` + plainHandoff},
+		},
+		{
+			name: "gc's line, bare, after a command under another matcher", event: "PreCompact",
+			entries: []hook{wrapped("manual", bare("first")), bare(handoff)},
+			want:    []string{`"manual": first`, `"": ` + handoff},
+		},
+		{
+			name: "gc's old line under another matcher for every time", event: "PreCompact",
+			entries:     []hook{wrapped("*", bare(oldHandoff))},
+			want:        []string{`"*": ` + handoff},
+			wantProject: []string{`"*": ` + oldHandoff},
+		},
+		{
+			name: "gc's line under a matcher that is not for every time", event: "PreCompact",
+			entries: []hook{wrapped("manual", bare(handoff))},
+			want:    []string{`"": ` + handoff, `"manual": ` + handoff},
+		},
+		{
+			name: "a command of the city's own around gc's call, bare", event: "PreCompact",
+			entries: []hook{bare("own-wrapper " + plainHandoff)},
+			want:    []string{`"": ` + handoff, `"": own-wrapper ` + plainHandoff},
+		},
+		{
+			name: "gc's line, bare, beside a command in its place", event: "PreCompact",
+			entries: []hook{wrapped("", bare("first")), bare(handoff)},
+			want:    []string{`"": first`, `"": ` + handoff},
+		},
+		{
+			name: "gc's line today and before", event: "PreCompact",
+			entries:     []hook{wrapped("", bare(handoff)), wrapped("", bare(oldHandoff))},
+			want:        []string{`"": ` + handoff},
+			wantProject: []string{`"": ` + handoff, `"": ` + oldHandoff}, // both are the city's words
+		},
+		{
+			name: "one of gc's two old lines, bare", event: "UserPromptSubmit",
+			entries:     []hook{bare(oldNudge)},
+			want:        []string{`"": ` + mail, `"": ` + nudge},
+			wantProject: []string{`"": ` + mail, `"": ` + oldNudge},
+		},
+		{
+			name: "gc's two old lines in an entry without a matcher", event: "UserPromptSubmit",
+			entries:     []hook{unmatched(bare(oldNudge), bare(oldMail), bare("first"))},
+			want:        []string{`"": ` + nudge, `"": ` + mail, `"": first`},
+			wantProject: []string{`"": ` + oldNudge, `"": ` + oldMail, `"": first`},
+		},
+		{
+			name: "gc's old start line, bare", event: "SessionStart",
+			entries:     []hook{bare(oldPrime)},
+			want:        []string{`"startup": ` + prime, `"compact|clear": ` + reset},
+			wantProject: []string{`"startup": ` + oldPrime, `"compact|clear": ` + reset},
+		},
+		{
+			name: "gc's old reset line, bare", event: "SessionStart",
+			entries:     []hook{bare(oldReset)},
+			want:        []string{`"startup": ` + prime, `"": ` + reset},
+			wantProject: []string{`"startup": ` + prime, `"": ` + oldReset},
+		},
+		{
+			name: "gc's start line for every start", event: "SessionStart",
+			entries: []hook{wrapped("", bare(prime))},
+			want:    []string{`"compact|clear": ` + reset, `"": ` + prime},
+		},
+	} {
+		settings, err := json.Marshal(map[string]any{"hooks": map[string]any{tc.event: tc.entries}})
+		if err != nil {
+			t.Fatalf("marshaling settings: %v", err)
+		}
+		wantProject := tc.wantProject
+		if wantProject == nil {
+			wantProject = tc.want
+		}
+		for _, source := range []struct {
+			name    string
+			in      []string
+			written []string
+			want    []string
+		}{
+			{"hook and runtime file equal", []string{hookPath, runtimePath}, []string{hookPath, runtimePath}, tc.want},
+			{"runtime file alone", []string{runtimePath}, []string{runtimePath}, tc.want},
+			{"project file", []string{projectPath}, []string{runtimePath}, wantProject},
+		} {
+			t.Run(tc.name+"/"+source.name, func(t *testing.T) {
+				fs := fsys.NewFake()
+				for _, path := range source.in {
+					fs.Files[path] = settings
+				}
+				for n := 1; n <= 5; n++ {
+					fs.Calls = nil
+					if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+						t.Fatalf("install %d: %v", n, err)
+					}
+					for _, call := range fs.Calls {
+						if n == 5 && (call.Method == "WriteFile" || call.Method == "Rename") {
+							t.Errorf("install %d: %s %s, want no write", n, call.Method, call.Path)
+						}
+					}
+					if n != 2 && n != 4 {
+						continue
+					}
+					for _, path := range source.written {
+						if got := stands(fs.Files[path], tc.event); !slices.Equal(got, source.want) {
+							t.Errorf("after %d installs %s has under %s\n got:\n  %s\n want:\n  %s", n, path, tc.event, strings.Join(got, "\n  "), strings.Join(source.want, "\n  "))
+						}
+					}
+				}
+				if data, ok := fs.Files[projectPath]; ok && !bytes.Equal(data, settings) {
+					t.Errorf("%s was written", projectPath)
+				}
+			})
+		}
 	}
 }
 

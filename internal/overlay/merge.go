@@ -81,6 +81,8 @@ func WithWrapBareHooks() MergeOption {
 //   - Hook categories (keys under "hooks"): union across layers.
 //   - Entries within a hook category: merged by identity key.
 //     Same identity → overlay replaces base entry. New identity → appended.
+//     Several overlay entries with one matcher all stand: they replace the
+//     base's entries of it together, never each other.
 //   - Identity key extraction:
 //     1. "matcher" key → identity is the matcher value
 //     2. "command" key → identity is "cmd:<value>"
@@ -200,51 +202,84 @@ func mergeHooksMap(base, over map[string]any) map[string]any {
 	return result
 }
 
-// mergeHookArray merges two arrays of hook entries by identity key.
-// Entries with the same identity → overlay replaces base in-place.
-// New entries → appended.
+// mergeHookArray merges two arrays of hook entries by identity key. An overlay entry
+// takes the place of the base's last entry with its identity. One without a counterpart
+// is appended.
+//
+// Entries of the overlay never replace each other: those that share a matcher hold
+// different commands, and only one that repeats another whole is left out. Several of
+// one identity replace all the base's entries of it, or a file that is staged again
+// would get them again.
 func mergeHookArray(base, over []any) []any {
-	// Build ordered result starting from base entries.
-	result := make([]any, len(base))
-	copy(result, base)
-
-	// Index base entries by identity for in-place replacement.
-	baseIdx := make(map[string]int) // identity → index in result
-	for i, entry := range result {
-		if m, ok := entry.(map[string]any); ok {
-			if key, hasKey := hookEntryKey(m); hasKey {
-				baseIdx[key] = i
+	entries := make(map[string]map[string]bool) // identity → the overlay's different entries
+	for _, entry := range over {
+		if key, ok := hookEntryKey(entry); ok {
+			if entries[key] == nil {
+				entries[key] = make(map[string]bool)
 			}
+			entries[key][sameEntryKey(entry, key)] = true
 		}
 	}
 
-	for _, entry := range over {
-		m, ok := entry.(map[string]any)
-		if !ok {
-			result = append(result, entry)
-			continue
+	result := make([]any, 0, len(base)+len(over))
+	baseIdx := make(map[string]int) // identity → index in result of the entry to replace
+	for _, entry := range base {
+		if key, ok := hookEntryKey(entry); ok {
+			if _, found := baseIdx[key]; found && len(entries[key]) > 1 {
+				continue
+			}
+			baseIdx[key] = len(result)
 		}
-		key, hasKey := hookEntryKey(m)
-		if !hasKey {
+		result = append(result, entry)
+	}
+
+	overIdx := make(map[string]int) // overlay entry → index in result
+	for _, entry := range over {
+		key, ok := hookEntryKey(entry)
+		if !ok {
 			// No identity → always append.
 			result = append(result, entry)
 			continue
 		}
-		if idx, found := baseIdx[key]; found {
-			// Same identity → replace in-place.
-			result[idx] = entry
-		} else {
-			// New identity → append.
-			result = append(result, entry)
-			baseIdx[key] = len(result) - 1
+		same := sameEntryKey(entry, key)
+		idx, found := overIdx[same]
+		if !found {
+			if idx, found = baseIdx[key]; found {
+				delete(baseIdx, key)
+			}
 		}
+		if !found {
+			idx = len(result)
+			result = append(result, nil)
+		}
+		result[idx] = entry
+		overIdx[same] = idx
 	}
 	return result
 }
 
+// sameEntryKey tells the entries of one array apart. An identity made of the command
+// does that by itself. A matcher does not, so there it is the whole entry.
+func sameEntryKey(entry any, key string) string {
+	if m, ok := entry.(map[string]any); ok {
+		if _, byMatcher := m["matcher"]; byMatcher {
+			// This cannot fail for an entry that was parsed from JSON.
+			if canon, err := MarshalCanonicalJSON(m); err == nil {
+				return string(canon)
+			}
+		}
+	}
+	return key
+}
+
 // hookEntryKey extracts the identity key from a hook entry.
-// Returns the key string and true if an identity was found.
-func hookEntryKey(entry map[string]any) (string, bool) {
+// Returns the key string and true if an identity was found. What is no JSON object
+// has none.
+func hookEntryKey(hookEntry any) (string, bool) {
+	entry, ok := hookEntry.(map[string]any)
+	if !ok {
+		return "", false
+	}
 	if v, ok := entry["matcher"]; ok {
 		s, sok := v.(string)
 		if !sok {

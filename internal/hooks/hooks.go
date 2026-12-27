@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	iofs "io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -645,6 +647,10 @@ func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSou
 		return nil, claudeSettingsSourceNone, fmt.Errorf("upgrading Claude settings from %s: %w", overridePath, upgradeErr)
 	}
 
+	base, err = withoutClaudeLinesOf(upgradedOverride, base)
+	if err != nil {
+		return nil, claudeSettingsSourceNone, fmt.Errorf("merging Claude settings from %s: %w", overridePath, err)
+	}
 	merged, err := overlay.MergeSettingsJSON(base, upgradedOverride, overlay.WithWrapBareHooks())
 	if err != nil {
 		if overlay.IsOverlayObjectShapeError(err) {
@@ -653,6 +659,99 @@ func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSou
 		return nil, claudeSettingsSourceNone, fmt.Errorf("merging Claude settings from %s: %w", overridePath, err)
 	}
 	return merged, sourceKind, nil
+}
+
+// withoutClaudeLinesOf returns the template without each line that the city's file
+// holds itself, in today's text or an older one, in an entry that runs every time: a
+// bare one, one without a matcher or one whose matcher leaves nothing out. The merge
+// tells entries apart by their matcher and would let the template's stand beside it.
+func withoutClaudeLinesOf(city, template []byte) ([]byte, error) {
+	var base map[string]any
+	if err := json.Unmarshal(template, &base); err != nil {
+		return nil, fmt.Errorf("parsing the Claude template: %w", err)
+	}
+	var cityRoot any // the merge says so when it is no object
+	if err := json.Unmarshal(city, &cityRoot); err != nil {
+		return nil, fmt.Errorf("parsing the city's Claude settings: %w", err)
+	}
+	currentLines, err := oldClaudeLines()
+	if err != nil {
+		return nil, err
+	}
+
+	cityDoc, _ := cityRoot.(map[string]any)
+	cityEvents, _ := cityDoc["hooks"].(map[string]any)
+	events, _ := base["hooks"].(map[string]any)
+	for event, entries := range events {
+		var held []string
+		for _, entry := range jsonObjects(cityEvents[event]) {
+			if matcher, ok := entry["matcher"]; ok && matcher != "" && matcher != "*" && matcher != ".*" {
+				continue
+			}
+			hooks, _ := claudeEntryHooks(entry)
+			for _, hook := range jsonObjects(hooks) {
+				if command, ok := hook["command"].(string); ok {
+					held = append(held, command)
+				}
+			}
+		}
+		kept := []any{}
+		for _, entry := range jsonObjects(entries) {
+			hooks := slices.DeleteFunc(jsonObjects(entry["hooks"]), func(hook map[string]any) bool {
+				line, _ := hook["command"].(string)
+				return slices.ContainsFunc(held, func(command string) bool {
+					return isTextOfClaudeLine(event, command, line, currentLines)
+				})
+			})
+			if len(hooks) > 0 {
+				entry["hooks"] = hooks
+				kept = append(kept, entry)
+			}
+		}
+		events[event] = kept
+	}
+	return overlay.MarshalCanonicalJSON(base)
+}
+
+// isTextOfClaudeLine reports whether command makes the same call of gc as the
+// template's line of the event, in the text of today or in an older one.
+func isTextOfClaudeLine(event, command, line string, currentLines map[claudeLine]string) bool {
+	if command == line || currentLines[claudeLine{event, command}] == line {
+		return true
+	}
+	if !isLegacyGCManagedCommand(event, command) {
+		return false
+	}
+	for _, call := range []string{" prime --hook", " handoff ", " nudge drain --inject", " mail check --inject"} {
+		if strings.Contains(command, call) && strings.Contains(line, call) {
+			return true
+		}
+	}
+	return false
+}
+
+// claudeEntryHooks returns the hooks of one entry under an event. A bare entry, one
+// with neither a matcher nor hooks, is a hook itself.
+func claudeEntryHooks(entry map[string]any) (hooks []any, bare bool) {
+	_, hasMatcher := entry["matcher"]
+	_, hasHooks := entry["hooks"]
+	if !hasMatcher && !hasHooks {
+		return []any{entry}, true
+	}
+	hooks, _ = entry["hooks"].([]any)
+	return hooks, false
+}
+
+// jsonObjects returns the objects of a JSON array and passes over anything else.
+func jsonObjects(array any) []map[string]any {
+	items, _ := array.([]any)
+	var objects []map[string]any
+	for _, item := range items {
+		if object, ok := item.(map[string]any); ok {
+			objects = append(objects, object)
+		}
+	}
+	return objects
 }
 
 func claudeSettingsOverride(files claudeSettingsFiles, base []byte) (string, []byte, claudeSettingsSourceKind) {
@@ -1520,7 +1619,8 @@ func upgradeClaudeFileTo(existing []byte, currentLines map[claudeLine]string) ([
 }
 
 // upgradeClaudeHookEntry applies event-aware upgrades to a single
-// {matcher, hooks: [...]} entry under one of the hook event arrays.
+// {matcher, hooks: [...]} entry under one of the hook event arrays, or to a bare
+// entry, which is a hook itself.
 //
 // Upgrade applies only when the entry is identifiable as a GC-managed
 // legacy entry — at least one hook command must match a known legacy
@@ -1531,10 +1631,7 @@ func upgradeClaudeFileTo(existing []byte, currentLines map[claudeLine]string) ([
 // currentLines is oldClaudeLines: a command that is one of its keys, whole,
 // becomes the template's line.
 func upgradeClaudeHookEntry(event string, entry map[string]any, currentLines map[claudeLine]string) bool {
-	hookCmds, ok := entry["hooks"].([]any)
-	if !ok {
-		return false
-	}
+	hookCmds, bare := claudeEntryHooks(entry)
 
 	// First pass: identify whether this entry has the GC-managed legacy
 	// shape (via at least one recognizable legacy command body), and
@@ -1571,6 +1668,11 @@ func upgradeClaudeHookEntry(event string, entry map[string]any, currentLines map
 	// GC-managed. Blocks user-authored SessionStart entries with
 	// matcher:"" from being silently rewritten to "startup".
 	if event == "SessionStart" && hasManagedCommand {
+		if bare {
+			hook := maps.Clone(entry)
+			clear(entry)
+			entry["matcher"], entry["hooks"] = "", []any{hook}
+		}
 		if matcher, ok := entry["matcher"].(string); ok && matcher == "" {
 			entry["matcher"] = "startup"
 			changed = true
