@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -371,6 +373,90 @@ func TestApplyBeadEventToStoresKeepsAutocloseBehindABacklog(t *testing.T) {
 	}
 	if !strings.Contains(reported.String(), "passes waiting") {
 		t.Fatalf("queue stderr = %q, want the backlog reported", reported.String())
+	}
+}
+
+type autocloseSourceStore struct {
+	*beads.MemStore
+	sourceID string
+	status   string
+	err      error
+}
+
+func (s *autocloseSourceStore) Get(id string) (beads.Bead, error) {
+	b, err := s.MemStore.Get(id)
+	if id != s.sourceID {
+		return b, err
+	}
+	if s.err != nil {
+		return beads.Bead{}, s.err
+	}
+	b.Status = s.status
+	return b, err
+}
+
+func TestQueuedAutocloseLiveSource(t *testing.T) {
+	prev := beadCloseAutocloseDispatch
+	beadCloseAutocloseDispatch = func(_ string, fn func()) { fn() }
+	t.Cleanup(func() { beadCloseAutocloseDispatch = prev })
+
+	for _, tc := range []struct {
+		name, status           string
+		err                    error
+		convoy, wisp, workflow string
+	}{
+		{"closed", "closed", nil, "closed", "closed", "closed"},
+		{"mixed case", "Closed", nil, "closed", "closed", "closed"},
+		{"open", "open", nil, "open", "open", "open"},
+		{"in progress", "in_progress", nil, "open", "open", "open"},
+		{"tombstone", "tombstone", nil, "closed", "open", "closed"},
+		{"deleted", "", beads.ErrNotFound, "closed", "open", "closed"},
+		{"read error", "", errors.New("read failed"), "closed", "open", "closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := beads.NewMemStore()
+			convoy, err := mem.Create(beads.Bead{Title: "batch", Type: "convoy"})
+			requireNoError(t, err)
+			work, err := mem.Create(beads.Bead{Title: "work", Type: "task", ParentID: convoy.ID})
+			requireNoError(t, err)
+			wisp, err := mem.Create(beads.Bead{Title: "attachment", Type: "molecule", ParentID: work.ID})
+			requireNoError(t, err)
+			root, err := mem.Create(beads.Bead{Title: "stepless root", Type: "task", Metadata: map[string]string{
+				beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+				beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+				beadmeta.SourceBeadIDMetadataKey:    work.ID,
+			}})
+			requireNoError(t, err)
+			requireNoError(t, mem.SetMetadata(work.ID, beadmeta.SourceWorkflowIDMetadataKey, root.ID))
+			requireNoError(t, mem.Close(work.ID))
+			closed, err := mem.Get(work.ID)
+			requireNoError(t, err)
+			payload, err := beads.EncodeBeadEventPayload(closed)
+			requireNoError(t, err)
+			if errors.Is(tc.err, beads.ErrNotFound) {
+				// Reconcile emits the cached close after deleting the last
+				// open child. The convoy still has a completed sibling.
+				sibling, err := mem.Create(beads.Bead{Title: "done", ParentID: convoy.ID})
+				requireNoError(t, err)
+				requireNoError(t, mem.Close(sibling.ID))
+				requireNoError(t, mem.Delete(work.ID))
+			}
+
+			// The snapshot records the close. Only the live lookup sees
+			// what happened between the event and this queued pass.
+			backing := &autocloseSourceStore{mem, work.ID, tc.status, tc.err}
+			cached := beads.NewCachingStoreForTest(backing, nil)
+			requireNoError(t, cached.Prime(context.Background()))
+			cs := &controllerState{cityBeadStore: cached}
+			cs.applyBeadEventToStores(events.Event{Type: events.BeadClosed, Actor: cacheReconcileActor, Subject: work.ID, Payload: payload})
+			for id, want := range map[string]string{convoy.ID: tc.convoy, wisp.ID: tc.wisp, root.ID: tc.workflow} {
+				got, err := mem.Get(id)
+				requireNoError(t, err)
+				if got.Status != want {
+					t.Errorf("%s status = %q, want %q", got.Title, got.Status, want)
+				}
+			}
+		})
 	}
 }
 
