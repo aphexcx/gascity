@@ -10,8 +10,8 @@ version = 2
 [[audit_baseline]]
 scope = "all"
 resource = "subprocess"
-baseline_calls = 740
-baseline_files = 219
+baseline_calls = 741
+baseline_files = 220
 reported_calls = 495
 reported_files = 135
 owner_bead = "ga-cp3hwi"
@@ -51,8 +51,8 @@ expires = "2026-12-31"
 [[debt]]
 scope = "untagged"
 resource = "subprocess"
-baseline_calls = 487
-baseline_files = 141
+baseline_calls = 488
+baseline_files = 142
 reported_calls = 380
 reported_files = 98
 owner_bead = "ga-cp3hwi"
@@ -249,6 +249,17 @@ resources = ["subprocess"]
 owner_bead = "ga-cp3hwi"
 invariant = "the Claude template's hook lines are run with sh by a checked Medium subprocess owner"
 resource_owner = "the one call site is confined to TestClaudeTemplateHookCommandsFindGC, which runs /bin/sh on each line of the embedded template with stand-ins for gc in temp folders: which gc answers is decided by the shell and PATH, so only a run can prove it"
+migration_target = "P0.4b"
+expires = "2026-12-31"
+
+[[medium]]
+package_dir = "internal/hooks"
+package_name = "hooks"
+owner = "TestOverlayProviderHooksRunTheSessionsGC"
+resources = ["subprocess"]
+owner_bead = "ga-cp3hwi"
+invariant = "the provider hook files are run with their own interpreters by a checked Medium subprocess owner"
+resource_owner = "the one call site is confined to TestOverlayProviderHooksRunTheSessionsGC, which starts sh, python3, node and bun on the installed hook files with a stand-in for gc in every place they look: which gc answers is decided by the shell, the script runtimes and PATH, so only a run can prove it"
 migration_target = "P0.4b"
 expires = "2026-12-31"
 
