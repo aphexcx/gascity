@@ -54,11 +54,13 @@ func hookTextShown(end, total int) bool {
 	return total <= hookTextWholeBytes || end <= hookTextPreviewBytes
 }
 
-// injectShownEnabled reports whether hook_text "new" is on for the Claude Code
-// session this hook runs in.
-func injectShownEnabled(cityPath string) bool {
-	_, enabled := resolveInjectShownSessionContext(cityPath, "")
-	return enabled
+// hookTextLimited reports whether hookTextShown holds for the session this hook
+// runs in: for one of the Claude family, whatever hook_text says.
+func hookTextLimited(cityPath string) bool {
+	cityPath = injectShownCityPath(cityPath)
+	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	_, limited := resolveClaudeHookSession(cityPath, cfg, "")
+	return limited
 }
 
 type injectShownStepPending struct {

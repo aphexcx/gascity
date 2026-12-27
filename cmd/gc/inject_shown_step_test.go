@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1653,6 +1654,100 @@ func TestInjectShownStepAcknowledgesOnlyShownNudges(t *testing.T) {
 			// The mail is still unread, so the first prompt shows and archives it.
 			if out := f.runMailCheck(t, "", "conv-start", f.transcriptPath); !strings.Contains(out, line) || !archived() {
 				t.Fatalf("first prompt should show and archive the handoff, archived = %v:\n%s", archived(), out)
+			}
+		})
+	}
+}
+
+// wispRefusingStore refuses, as bd does, to list a type it does not register.
+type wispRefusingStore struct{ beads.Store }
+
+func (s wispRefusingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.Type == "wisp" {
+		return nil, errors.New(`bd list: exit status 1: Error: invalid issue type "wisp"`)
+	}
+	return s.Store.List(query)
+}
+
+// TestSessionStartArchivesOnlyAShownHandoff: a start with hook_text absent
+// closes an automatic handoff when the model was shown it, and otherwise leaves
+// it for a later prompt. Ordinary mail it never closes.
+func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
+	longTask := strings.Repeat("One line of a long plain ticket.\n", 500)[:14_000]
+	for _, tc := range []struct {
+		name      string
+		provider  string
+		task      string
+		wantShown bool
+	}{
+		{name: "behind_a_long_task", provider: "claude", task: longTask},
+		{name: "behind_a_short_task", provider: "claude", task: "Short body.", wantShown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := seedInjectShownCity(t, "", tc.provider)
+			t.Setenv(managedSessionHookEnv, "1")
+			t.Setenv(startupPromptDeliveredEnv, "1")
+			open := openScopeStore
+			t.Cleanup(func() { openScopeStore = open })
+			openScopeStore = func(ctx context.Context, opts beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+				result, err := open(ctx, opts)
+				if err == nil {
+					result.Store = wispRefusingStore{result.Store}
+				}
+				return result, err
+			}
+
+			mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: tc.task, Type: "task", Assignee: "worker"})
+			handoff, err := f.store.Create(beads.Bead{
+				Title:    "HANDOFF: context cycle",
+				Type:     "message",
+				Assignee: "worker",
+				From:     "worker",
+				Labels:   []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+			})
+			if err != nil {
+				t.Fatalf("create auto handoff: %v", err)
+			}
+			ordinary := f.sendMail(t, "alice", "lunch", "at noon")
+			closed := func(id string) bool {
+				t.Helper()
+				b, err := f.store.Get(id)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", id, err)
+				}
+				return b.Status == "closed"
+			}
+			line := func(id string) string { return "- " + id + " " }
+
+			var hook struct {
+				Output struct {
+					Context string `json:"additionalContext"`
+				} `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal([]byte(runPrimeHookForTest(t, "conv-start")), &hook); err != nil {
+				t.Fatalf("SessionStart output is not one JSON document: %v", err)
+			}
+			out := hook.Output.Context
+			if !strings.Contains(out, line(handoff.ID)) || !strings.Contains(out, line(ordinary.ID)) {
+				t.Fatalf("SessionStart output lacks the handoff or the ordinary mail:\n%.600s", out)
+			}
+			shown := strings.Contains(shownHookTextForTest(out), line(handoff.ID))
+			if shown != tc.wantShown {
+				t.Errorf("handoff shown = %v, want %v (output %d bytes)", shown, tc.wantShown, len(out))
+			}
+			if closed(handoff.ID) != shown {
+				t.Errorf("handoff closed = %v although shown = %v (output %d bytes)", closed(handoff.ID), shown, len(out))
+			}
+
+			prompt := f.runMailCheck(t, "", "conv-start", f.transcriptPath)
+			if got := strings.Contains(prompt, line(handoff.ID)); got == shown {
+				t.Errorf("the first prompt has the handoff = %v although the start showed it = %v:\n%s", got, shown, prompt)
+			}
+			if !closed(handoff.ID) {
+				t.Error("the handoff is still open after the first prompt")
+			}
+			if closed(ordinary.ID) {
+				t.Error("the ordinary mail is closed")
 			}
 		})
 	}

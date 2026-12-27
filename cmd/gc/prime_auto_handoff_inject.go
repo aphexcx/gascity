@@ -37,7 +37,7 @@ func primeHookContextSuffix(cityPath string, hookMode bool, hookContext primeHoo
 		injection.text += autoHandoff.text
 		if consumeHandoff {
 			archive := autoHandoff.afterDelivery
-			if archive != nil && injectShownEnabled(cityPath) {
+			if archive != nil && hookTextLimited(cityPath) {
 				// Mail the model was not shown stays unread, for the prompts'
 				// mail hook to show or count. The hook context ends the output,
 				// so its end places the handoff in it.
