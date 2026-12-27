@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -96,7 +97,12 @@ file. Use "gc dispatch status" for a check that only reads.`,
 }
 
 func cmdDispatchStatus(stdout, stderr io.Writer) int {
-	opts, cleanup, code := loadDispatchCLIOptions("gc dispatch status", false, stderr)
+	var failure bytes.Buffer
+	opts, cleanup, code := loadDispatchCLIOptions("gc dispatch status", false, &failure)
+	if code != 0 && opts.CityPath != "" {
+		printDispatchStatusFirstLine(opts, nil, stdout)
+	}
+	_, _ = failure.WriteTo(stderr) // best-effort stderr
 	if code != 0 {
 		return code
 	}
@@ -146,16 +152,20 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 	cityStore, err := openCityStoreAt(cityPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: opening bead store: %v\n", cmdLabel, err) //nolint:errcheck // best-effort stderr
-		return dispatchScanOptions{}, noop, 1
+		return dispatchScanOptions{CityPath: cityPath, Cfg: cfg}, noop, 1
 	}
 	closers = append(closers, cityStore)
 
 	rigStores := make(map[string]beads.Store)
-	var skippedScopes []string
+	var skippedScopes, unopenedScopes []string
 	openStore := openStoreForCity(cityPath)
 	suspState, _ := loadSuspensionState(fsys.OSFS{}, cityPath)
 	for _, rig := range cfg.Rigs {
-		if suspensionstate.EffectiveRigSuspended(suspState, rig.Name, rig.EffectiveSuspendedOnStart()) || strings.TrimSpace(rig.Path) == "" {
+		if strings.TrimSpace(rig.Path) == "" {
+			continue
+		}
+		if suspensionstate.EffectiveRigSuspended(suspState, rig.Name, rig.EffectiveSuspendedOnStart()) {
+			unopenedScopes = append(unopenedScopes, "rig "+rig.Name)
 			continue
 		}
 		rs, err := openStore(rig.Path)
@@ -180,6 +190,7 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		CityStore:        cityStore,
 		RigStores:        rigStores,
 		SkippedScopes:    skippedScopes,
+		UnopenedScopes:   unopenedScopes,
 		SessionStore:     sessStore,
 		MailStore:        mailStore,
 		Events:           cliFactoryEventsRecorder(cityPath, cfg),
@@ -225,9 +236,9 @@ func buildDispatchIdleProbe(cfg *config.City, cityPath string) func(sessionpkg.I
 	}
 }
 
-// runDispatchStatus prints the health check freshness line first, followed by
-// explainDispatch's line for every unclaimed (or holder_gone) routed ticket.
-// It is strictly read-only.
+// runDispatchStatus prints the health check freshness line first, whatever fails
+// after it, followed by explainDispatch's line for every routed ticket that no
+// running session holds. It is strictly read-only.
 func runDispatchStatus(opts dispatchScanOptions, stdout, stderr io.Writer) int {
 	now := opts.Now.UTC()
 	if now.IsZero() {
@@ -235,17 +246,22 @@ func runDispatchStatus(opts dispatchScanOptions, stdout, stderr io.Writer) int {
 	}
 	opts.Now = now
 
-	_, explanations, err := buildDispatchHealth(opts)
+	health, explanations, err := buildDispatchHealth(opts)
+	printDispatchStatusFirstLine(opts, health.SkippedScopes, stdout)
+	for _, exp := range explanations {
+		fmt.Fprintln(stdout, exp.Line) //nolint:errcheck // best-effort stdout
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "gc dispatch status: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-
-	fmt.Fprintln(stdout, dispatchHealthStatusLine(opts.CityPath, now, opts.SkippedScopes)) //nolint:errcheck // best-effort stdout
-	for _, exp := range explanations {
-		fmt.Fprintln(stdout, exp.Line) //nolint:errcheck // best-effort stdout
-	}
 	return 0
+}
+
+// printDispatchStatusFirstLine prints how fresh the health file is and which
+// rigs this read or the last check left out.
+func printDispatchStatusFirstLine(opts dispatchScanOptions, skipped []string, stdout io.Writer) {
+	fmt.Fprintln(stdout, dispatchHealthStatusLine(opts.CityPath, opts.Now, skipped)) //nolint:errcheck // best-effort stdout
 }
 
 // runDispatchTick follows up notified mail and owed comment notices, computes
