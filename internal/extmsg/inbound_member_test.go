@@ -46,6 +46,19 @@ func TestClassifyInboundMemberTable(t *testing.T) {
 		bytes    int
 		reason   string // substring the reason must contain; "" means the reason must be empty
 	}{
+		// ---- queued: pending, and the reason says who hands it over
+		{
+			name:     "the next tool hook of a session at work has it",
+			evidence: InboundMemberEvidence{ExpectedBytes: expected, NudgeDelivery: runtime.NudgeDelivery{Queued: true, AtToolCall: true}},
+			status:   InboundDeliveryPending,
+			reason:   "waits for the session's next tool call; do not resend",
+		},
+		{
+			name:     "the queue keeps it for the next incarnation",
+			evidence: InboundMemberEvidence{ExpectedBytes: expected, NudgeDelivery: runtime.NudgeDelivery{Queued: true}},
+			status:   InboundDeliveryPending,
+			reason:   "queued for the replacement session; do not resend",
+		},
 		// ---- nothing landed: failed, and the error or downgrade reason is why
 		{
 			name:     "send path errored before anything landed: a redelivery is clean",
