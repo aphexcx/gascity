@@ -84,7 +84,6 @@ go_library(
         "//internal/pathdurability",
         "//internal/pathutil",
         "//internal/pricing",
-        "//internal/processenv",
         "//internal/remotesource",
         "//internal/rollout/gate",
         "//internal/runtime",

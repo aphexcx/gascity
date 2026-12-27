@@ -139,11 +139,22 @@ func HoldDelivery(cityPath string, item HeldDelivery) (bool, error) {
 	if item.SessionID == "" || cityPath == "" {
 		return false, nil
 	}
-	// Avoid locking and rewriting the city queue on the normal live path.
-	if held, err := SessionHeld(cityPath, item.SessionID); err != nil || !held {
+	// The snapshot is atomically replaced. Avoid locking and rewriting the
+	// city queue on the normal live path. Recheck under lock before appending.
+	var state holdState
+	_, err := loadHolds(cityPath, &state)
+	if err != nil || state.SessionHolds[item.SessionID] == nil {
 		return false, err
 	}
-	return HoldDeliveries(cityPath, item.SessionID, []HeldDelivery{item}, DefaultLockWait)
+	held := false
+	err = WithState(cityPath, func(state *State) error {
+		if h := state.SessionHolds[item.SessionID]; h != nil {
+			h.Pending = append(h.Pending, item)
+			held = true
+		}
+		return nil
+	})
+	return held && err == nil, err
 }
 
 // SessionHeld reports whether the session is held, from the snapshot that is
@@ -155,14 +166,27 @@ func SessionHeld(cityPath, sessionID string) (bool, error) {
 	return err == nil && state.SessionHolds[sessionID] != nil, err
 }
 
-// HoldDeliveries is [HoldDelivery] for several arrivals of one session, with the
-// caller's own limit on the wait for the lock. All of them are the hold's or none.
-func HoldDeliveries(cityPath, sessionID string, items []HeldDelivery, wait time.Duration) (bool, error) {
+// HoldWaiting gives a hold the lines that waited for its session somewhere else
+// when it began. They come before the arrivals that were sent after them. wait is
+// the caller's own limit on the wait for the lock. All lines are the hold's or none.
+func HoldWaiting(cityPath, sessionID string, lines []HeldDelivery, wait time.Duration) (bool, error) {
+	if held, err := SessionHeld(cityPath, sessionID); err != nil || !held {
+		return false, err
+	}
 	held := false
 	err := WithStateWait(cityPath, wait, func(state *State) error {
-		if h := state.SessionHolds[sessionID]; h != nil {
-			h.Pending = append(h.Pending, items...)
-			held = true
+		h := state.SessionHolds[sessionID]
+		if h == nil {
+			return nil
+		}
+		held = true
+		for _, line := range lines {
+			at := len(h.Pending)
+			// A release owns its snapshot prefix until it checkpoints.
+			for h.ReleaseID == "" && at > 0 && h.Pending[at-1].RequeuedAt.IsZero() && h.Pending[at-1].CreatedAt.After(line.CreatedAt) {
+				at--
+			}
+			h.Pending = slices.Insert(h.Pending, at, line)
 		}
 		return nil
 	})

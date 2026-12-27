@@ -1,32 +1,33 @@
 package config
 
-import (
-	"github.com/gastownhall/gascity/internal/processenv"
-	"github.com/gastownhall/gascity/internal/runtime"
-)
+import "github.com/gastownhall/gascity/internal/runtime"
 
 // ToolContextOn reports whether the configuration sets [runtime.ToolContextEnv]
 // to "1" anywhere that reaches a session's environment. While it does not, the
 // city installs no tool hook, leaves no message for one and looks for none.
+//
+// Only the value as it is written counts. A variable in it has another value in
+// each process that would ask.
 func (c *City) ToolContextOn() bool {
 	if c == nil {
 		return false
 	}
-	if value, _ := toolContextValue(c.Workspace.Env); value == "1" {
+	on := func(env map[string]string) bool { return env[runtime.ToolContextEnv] == "1" }
+	if on(c.Workspace.Env) {
 		return true
 	}
 	for _, provider := range c.Providers {
-		if value, _ := toolContextValue(provider.Env); value == "1" {
+		if on(provider.Env) {
 			return true
 		}
 	}
 	for i := range c.Agents {
-		if value, _ := toolContextValue(c.Agents[i].Env); value == "1" {
+		if on(c.Agents[i].Env) {
 			return true
 		}
 	}
 	for _, upstream := range c.Upstreams {
-		if value, _ := toolContextValue(upstream.Env); value == "1" {
+		if on(upstream.Env) {
 			return true
 		}
 	}
@@ -55,14 +56,9 @@ func (c *City) SessionToolContextOn(agent Agent, provider string) bool {
 	layers = append(layers, agent.Env, c.Upstreams[agent.Upstream].Env)
 	on := false
 	for _, layer := range layers {
-		if value, set := toolContextValue(layer); set {
+		if value, set := layer[runtime.ToolContextEnv]; set {
 			on = value == "1"
 		}
 	}
 	return on
-}
-
-func toolContextValue(env map[string]string) (value string, set bool) {
-	value, set = env[runtime.ToolContextEnv]
-	return processenv.ExpandSessionEnvValue(value), set
 }

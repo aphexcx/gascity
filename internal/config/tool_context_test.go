@@ -19,7 +19,7 @@ func TestToolContextOn(t *testing.T) {
 		{"nowhere", &City{Agents: []Agent{{Name: "seat"}}}, false, false},
 		{"another value", &City{Agents: []Agent{{Name: "seat", Env: env("true")}}}, false, false},
 		{"its own", &City{Agents: []Agent{{Name: "seat", Env: env("1")}}}, true, true},
-		{"by a variable", &City{Agents: []Agent{{Name: "seat", Env: env("$SWITCH_FOR_THIS_TEST")}}}, true, true},
+		{"a variable, which each process reads for itself", &City{Agents: []Agent{{Name: "seat", Env: env("$SWITCH_FOR_THIS_TEST")}}}, false, false},
 		{"another agent's", &City{Agents: []Agent{{Name: "seat"}, {Name: "other", Env: env("1")}}}, true, false},
 		{"the workspace's", &City{Workspace: Workspace{Env: env("1")}, Agents: []Agent{{Name: "seat"}}}, true, true},
 		{"the workspace's, taken back", &City{Workspace: Workspace{Env: env("1")}, Agents: []Agent{{Name: "seat", Env: env("0")}}}, true, false},

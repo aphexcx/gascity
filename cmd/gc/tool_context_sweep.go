@@ -10,6 +10,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/tmux"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -73,6 +74,11 @@ func (cs *controllerState) startToolContextSweep(ctx context.Context, stderr io.
 			}
 			select {
 			case <-ctx.Done():
+				if needed {
+					// Nobody looks from now on. What waits is found at the next start.
+					_, err := tmux.CloseToolContext(sweeper.cityPath)
+					report(err)
+				}
 				return
 			case <-cs.toolContextConfig:
 			case now := <-ticks:
@@ -192,6 +198,14 @@ func (s *toolContextSweeper) settle(id string, now time.Time, before map[string]
 	}
 	queued := false
 	err = take(s.cityPath, id, func(name string, msg tmux.ToolContextMessage) error {
+		if isRoomLine(msg) && sessionHoldsNudgeFence(info) {
+			// The hold gives it before the lines that came later. The queue would give
+			// it after all of them.
+			line := nudgequeue.HeldDelivery{SessionID: id, Source: msg.Source, Key: msg.Key, Message: msg.Message, CreatedAt: msg.CreatedAt}
+			if held, err := nudgequeue.HoldWaiting(s.cityPath, id, []nudgequeue.HeldDelivery{line}, nudgequeue.DefaultLockWait); held || err != nil {
+				return err
+			}
+		}
 		opts, text := queuedNudgeOptionsFromTarget(target), msg.Message
 		if msg.Source == "mail" {
 			// The queue names the source itself, and drops the reminder of a mail

@@ -34,17 +34,19 @@ func (h *toolContextHook) run(now time.Time) error {
 	h.lockBy = now.Add(toolContextLockWait)
 	held, err := nudgequeue.SessionHeld(h.city, h.id)
 	if err == nil && !held {
-		if err = tmux.ConsumeToolContext(h.city, h.id, h.give); !errors.Is(err, errToolHookHeld) {
+		err = tmux.ConsumeToolContext(h.city, h.id, h.give)
+		if errors.Is(err, errToolHookHeld) {
+			err = nil // the hold began meanwhile
+		} else if !errors.Is(err, nudgequeue.ErrLockTimeout) {
 			return err
 		}
-		err = nil // the hold began meanwhile
 	}
 	// An error here means that nobody knows whether the session is held: then its
-	// room lines wait.
+	// room lines wait, and only the others are given.
 	for moved := true; moved && err == nil; {
 		moved = false
 		err = tmux.ConsumeToolContextIf(h.city, h.id, isRoomLine, func(_ string, given []tmux.ToolContextMessage) error {
-			held, err := nudgequeue.HoldDeliveries(h.city, h.id, h.deliveries(given), time.Until(h.lockBy))
+			held, err := nudgequeue.HoldWaiting(h.city, h.id, h.deliveries(given), time.Until(h.lockBy))
 			if err == nil && !held {
 				return errToolHookReleased
 			}

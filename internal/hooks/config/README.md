@@ -69,10 +69,10 @@ A session started with `GC_TOOL_CONTEXT=1` in its environment gets every message
 at its next tool call instead of after its turn: a channel or direct line sent
 through the session API, and the reminder of a mail sent with `--notify`. Set it
 in the `env` of an agent, a provider, an upstream or the workspace; gc looks for
-it in the configuration, and what a session has from elsewhere does not count. It
-needs a Claude Code session, whatever name the provider has, because only the
-Claude settings wire the hooks (`claude-tool-hooks.json`), and it takes effect
-when the session is next started.
+it in the configuration, and what a session has from elsewhere does not count,
+nor does a value that is written as a variable. It needs a Claude Code session,
+whatever name the provider has, because only the Claude settings wire the hooks
+(`claude-tool-hooks.json`), and it takes effect when the session is next started.
 
 While the configuration sets it nowhere, gc does nothing for it: the settings file
 holds none of the three hooks, and the next install takes out those of an earlier
