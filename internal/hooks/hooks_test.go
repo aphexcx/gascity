@@ -440,6 +440,109 @@ func TestInstallClaudeOverSettingsWithHomeFoldersFirst(t *testing.T) {
 	}
 }
 
+// TestInstallClaudeKeepsLineCityDotClaudeSettingsHolds holds that no event has two
+// texts for one gc call in a city's .claude/settings.json and .gc/settings.json
+// together. A session in the city's root reads both files, and Claude Code runs a
+// command once only when both hold the same text. gc never writes the first file,
+// so an old line in it stays as it is in the second.
+func TestInstallClaudeKeepsLineCityDotClaudeSettingsHolds(t *testing.T) {
+	const (
+		cityPath    = "/city/.claude/settings.json"
+		hookPath    = "/city/hooks/claude.json"
+		runtimePath = "/city/.gc/settings.json"
+	)
+	calls := []struct{ event, args string }{
+		{"SessionStart", "prime --hook --hook-format codex"},
+		{"SessionStart", "slack context-reset"},
+		{"PreCompact", `handoff --auto "context cycle"`},
+		{"UserPromptSubmit", "nudge drain --inject"},
+		{"UserPromptSubmit", "mail check --inject"},
+	}
+	// commands returns every command of the settings that makes the call.
+	commands := func(settings []byte, event, args string) []string {
+		t.Helper()
+		var found []string
+		for _, line := range claudeHookLines(t, settings) {
+			if line.Event == event && strings.Contains(line.Command, args) {
+				found = append(found, line.Command)
+			}
+		}
+		return found
+	}
+	template, err := readEmbedded()
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
+	const ownStop = `"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": "own stop hook"}]}]`
+	oldPreCompact := `"PreCompact": [{"matcher": "", "hooks": [{"type": "command", "command": ` +
+		strconv.Quote(claudeHookCommand(t, []byte(claudeSettingsHomeFoldersFirst), "PreCompact")) + `}]}]`
+
+	for _, tc := range []struct {
+		name, city string
+		old        []string // the calls that keep the text of the old template
+	}{
+		{
+			name: "all five old lines and a hook of the city's own",
+			city: strings.Replace(claudeSettingsHomeFoldersFirst, `"hooks": {`, `"hooks": {`+ownStop+`,`, 1),
+			old:  []string{calls[0].args, calls[1].args, calls[2].args, calls[3].args, calls[4].args},
+		},
+		{
+			name: "only the old PreCompact line",
+			city: `{"hooks": {` + oldPreCompact + `, ` + ownStop + `}}`,
+			old:  []string{calls[2].args},
+		},
+		{
+			name: "none of gc's lines",
+			city: `{"hooks": {` + ownStop + `}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := fsys.NewFake()
+			fs.Files[cityPath] = []byte(tc.city)
+			fs.Files[hookPath] = []byte(claudeSettingsHomeFoldersFirst)
+			var first string
+			for _, phase := range []string{"first install", "second install"} {
+				if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+					t.Fatalf("%s: %v", phase, err)
+				}
+				runtime := fs.Files[runtimePath]
+				for _, call := range calls {
+					source := template
+					if slices.Contains(tc.old, call.args) {
+						source = []byte(claudeSettingsHomeFoldersFirst)
+					}
+					want := commands(source, call.event, call.args)
+					if len(want) != 1 {
+						t.Fatalf("%s %s: %d lines to compare with, want one", call.event, call.args, len(want))
+					}
+					got := commands(runtime, call.event, call.args)
+					if !slices.Equal(got, want) {
+						t.Errorf("%s: %s in .gc/settings.json\n got:  %q\n want: %q", phase, call.event, got, want)
+					}
+					texts := slices.Concat(commands(fs.Files[cityPath], call.event, call.args), got)
+					slices.Sort(texts)
+					if texts = slices.Compact(texts); len(texts) != 1 {
+						t.Errorf("%s: %s has %d texts for one call over the two files:\n %s", phase, call.event, len(texts), strings.Join(texts, "\n "))
+					}
+				}
+				if got := commands(runtime, "Stop", "own stop hook"); len(got) != 1 {
+					t.Errorf("%s: the city's own hook stands %d times in .gc/settings.json, want once", phase, len(got))
+				}
+				if string(fs.Files[cityPath]) != tc.city {
+					t.Errorf("%s: .claude/settings.json was written", phase)
+				}
+				if string(fs.Files[hookPath]) != claudeSettingsHomeFoldersFirst {
+					t.Errorf("%s: hooks/claude.json was written", phase)
+				}
+				if first == "" {
+					first = string(runtime)
+				}
+				assertSameSettings(t, phase+": "+runtimePath, string(runtime), first)
+			}
+		})
+	}
+}
+
 // TestInstallClaudeLeavesOldLineChangedByOneCharacter holds the match on the
 // whole line: an old line with one character changed or added, at whatever place,
 // is somebody's own and stays byte for byte. The x is no blank on purpose: the

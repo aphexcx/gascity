@@ -588,7 +588,15 @@ func desiredClaudeSettings(fs fsys.FS, cityDir string) ([]byte, claudeSettingsSo
 	// path discarded user customizations along with stale managed-hook
 	// bytes; this path patches the managed bytes while keeping
 	// customizations intact.
-	upgradedOverride, _, upgradeErr := upgradeClaudeFile(overrideData)
+	upgrade := upgradeClaudeFile
+	if sourceKind == claudeSettingsSourceCityDotClaude {
+		// A session in the city's root reads .claude/settings.json beside
+		// .gc/settings.json, and Claude Code runs a command that stands in both
+		// once only while the two texts are the same. gc never writes the first
+		// file, so an old line in it stays as it is in the second.
+		upgrade = func(data []byte) ([]byte, bool, error) { return upgradeClaudeFileTo(data, nil) }
+	}
+	upgradedOverride, _, upgradeErr := upgrade(overrideData)
 	if upgradeErr != nil {
 		// Distinguish a malformed user file from a gascity-side
 		// MarshalCanonicalJSON failure. JSON parse errors point at the
@@ -1465,6 +1473,16 @@ func claudeFileNeedsUpgrade(existing []byte) bool {
 // Returns the (possibly re-marshaled) JSON bytes and whether any patch
 // was applied.
 func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
+	currentLines, err := oldClaudeLines()
+	if err != nil {
+		return nil, false, err
+	}
+	return upgradeClaudeFileTo(existing, currentLines)
+}
+
+// upgradeClaudeFileTo is upgradeClaudeFile with the lines of the last step given:
+// see upgradeClaudeHookEntry. Without any, an old line of the template stays.
+func upgradeClaudeFileTo(existing []byte, currentLines map[claudeLine]string) ([]byte, bool, error) {
 	var root any
 	if err := json.Unmarshal(existing, &root); err != nil {
 		return nil, false, err
@@ -1476,10 +1494,6 @@ func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
 	hooks, ok := rootMap["hooks"].(map[string]any)
 	if !ok {
 		return existing, false, nil
-	}
-	currentLines, err := oldClaudeLines()
-	if err != nil {
-		return nil, false, err
 	}
 	changed := false
 	for event, entries := range hooks {
