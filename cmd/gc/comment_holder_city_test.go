@@ -109,6 +109,15 @@ func TestCommentHolderIsLookedForInTheTicketsCity(t *testing.T) {
 	labeled := makeFakeWorkRecord("t-far", "in_progress", "worker", "")
 	labeled.Labels = []string{"owner:far"}
 	nowhere := func(*testing.T, cities) {}
+	// A session of near claimed the labeled ticket once and gave it back: the
+	// claim still names it, and near still has its record.
+	givenBack := makeFakeWorkRecord("t-far", "in_progress", "worker", "sess-near-former")
+	givenBack.Labels = labeled.Labels
+	formerHere := func(t *testing.T, c cities) {
+		state := c.near.loadState(t)
+		state.Beads["sess-near-former"] = makeFakeSessionRecord("sess-near-former", "former", "worker", "active", "")
+		writeFakeBdState(t, c.near.statePath, state)
+	}
 
 	for name, tc := range map[string]struct {
 		cities func(*testing.T, testFakeBdRecord) cities
@@ -122,6 +131,8 @@ func TestCommentHolderIsLookedForInTheTicketsCity(t *testing.T) {
 		"on a shared rig, by that session":       {sharedRig, held, nowhere, "sess-near-worker"},
 		"with -C, and no session on the claim":   {overThere, byHand, nowhere, "sess-near-caller"},
 		"with an owner label, city without name": {sharedRig, labeled, nowhere, "sess-near-caller"},
+		"with an owner label, once claimed here": {sharedRig, givenBack, formerHere, "sess-near-caller"},
+		"once claimed here, by the namesake":     {sharedRig, givenBack, formerHere, "sess-near-worker"},
 		"with another city's owner label": {sharedRig, labeled, func(t *testing.T, c cities) {
 			appendToFile(t, filepath.Join(c.near.cityDir, "city.toml"), "\n[federation]\nidentity = \"near\"\n")
 		}, "sess-near-caller"},

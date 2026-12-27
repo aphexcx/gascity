@@ -39,10 +39,12 @@ type ticketCity struct {
 // city's, and any other error when it could not find out. In this order: an
 // owner label of another city settles it (federation.MayClaim, the rule every
 // claim follows), then an assignee that is a session's ID and not a name, then
-// the session the claim recorded, by whether this city has a record of it. A
-// ticket claimed without gc's hook records none. It is this city's unless it
-// carries an owner label, which a city without an identity cannot have written,
-// or was reached in a ledger the command named itself.
+// the session the claim recorded, when it holds the ticket here now. In a city
+// without an identity any owner label comes next: it cannot have written one, so
+// the ticket is another city's, whoever here claimed it before. Then the recorded
+// session is asked again, by whether this city has a record of it. A ticket
+// claimed without gc's hook records none, and is this city's unless it was
+// reached in a ledger the command named itself.
 //
 // known are sessions of this city the caller has already read.
 func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...sessionpkg.Info) error {
@@ -57,10 +59,14 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 	if holderIndex(known, strings.TrimSpace(ticket.Assignee)) >= 0 {
 		return nil
 	}
-	if claimed := strings.TrimSpace(ticket.Metadata[beadmeta.SessionIDMetadataKey]); claimed != "" {
-		if holderIndex(known, claimed) >= 0 {
-			return nil
-		}
+	claimed := strings.TrimSpace(ticket.Metadata[beadmeta.SessionIDMetadataKey])
+	if claimed != "" && holderIndex(known, claimed) >= 0 {
+		return nil
+	}
+	if identity == "" && owners != "" {
+		return elsewhere("its owner label names " + owners + ", and this city has no identity")
+	}
+	if claimed != "" {
 		_, err := front.Get(claimed)
 		if errors.Is(err, beads.ErrNotFound) || errors.Is(err, sessionpkg.ErrSessionNotFound) {
 			return elsewhere("this city has no session " + claimed + ", which claimed it")
@@ -69,9 +75,6 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 			return fmt.Errorf("reading session %s, which claimed %s: %w", claimed, ticket.ID, err)
 		}
 		return nil
-	}
-	if identity == "" && owners != "" {
-		return elsewhere("its owner label names " + owners + ", and this city has no identity")
 	}
 	other, err := c.otherLedger()
 	if err != nil {
