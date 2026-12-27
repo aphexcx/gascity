@@ -1,6 +1,21 @@
 package runtime
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
+
+// The mark says where a start ended and changes nothing else about the error.
+func TestPreStartFailedKeepsTheError(t *testing.T) {
+	if PreStartFailed(nil) != nil {
+		t.Fatal("PreStartFailed(nil) is an error")
+	}
+	cause := errors.New("exit status 3")
+	got := PreStartFailed(cause)
+	if !errors.Is(got, ErrPreStartFailed) || !errors.Is(got, cause) || got.Error() != cause.Error() {
+		t.Fatalf("PreStartFailed = %v, want the cause's text, the cause and ErrPreStartFailed", got)
+	}
+}
 
 func TestSyncWorkDirEnvSetsGCDir(t *testing.T) {
 	cfg := SyncWorkDirEnv(Config{WorkDir: "/tmp/work"})

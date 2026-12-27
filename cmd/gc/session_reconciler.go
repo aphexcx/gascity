@@ -3774,7 +3774,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// Stored hash carries no version prefix or a different
 						// version — silently rebaseline rather than treating
 						// the asleep named session as drifted. ga-s760 FRs 1-3.
-						generatedHooks := generatedHookFilesAdded(storedHash, infoByID[id].CoreHashBreakdown, agentCfg)
+						// The GC_BIN guard gc puts into its own Codex hook lines is no
+						// new configuration either: the conversation goes on.
+						generatedHooks := generatedHookFilesAdded(storedHash, infoByID[id].CoreHashBreakdown, agentCfg) ||
+							codexHookGuardAdded(storedHash, infoByID[id].CoreHashBreakdown, agentCfg)
 						if !generatedHooks {
 							// gc's own rewrite of a hook file is no new configuration
 							// either: a session at rest has nothing of the old file

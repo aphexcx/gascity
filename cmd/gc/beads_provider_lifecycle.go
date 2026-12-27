@@ -2191,7 +2191,7 @@ func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath str
 		return fmt.Errorf("healthy but failed to publish managed dolt runtime state: %w", err)
 	}
 	if waitForScopes {
-		if err := deps.waitScopesReady(ctx, cityPath, 10*time.Second); err != nil {
+		if err := deps.waitScopesReady(ctx, cityPath, beadsScopesReadyTimeout); err != nil {
 			return fmt.Errorf("healthy but store not ready after publishing managed dolt runtime state: %w", err)
 		}
 	}
@@ -2369,7 +2369,7 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 				return fmt.Errorf("recovered but failed to publish managed dolt runtime state: %w", pubErr)
 			}
 			if waitForScopes {
-				if waitErr := waitForAllBeadsScopesReadyAfterRecovery(ctx, cityPath, 10*time.Second); waitErr != nil {
+				if waitErr := waitForAllBeadsScopesReadyAfterRecovery(ctx, cityPath, beadsScopesReadyTimeout); waitErr != nil {
 					return fmt.Errorf("recovered but store not ready: %w", waitErr)
 				}
 			}
@@ -2388,6 +2388,10 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	}
 	return nil // file: always healthy
 }
+
+// beadsScopesReadyTimeout is how long gc beads health waits for the stores of the
+// city and its rigs to answer, after a recovery or after it published the server.
+const beadsScopesReadyTimeout = 10 * time.Second
 
 func waitForAllBeadsScopesReadyAfterRecovery(ctx context.Context, cityPath string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)

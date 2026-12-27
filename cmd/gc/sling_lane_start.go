@@ -20,7 +20,8 @@ type laneSeat struct {
 	names    []laneEpisodeName
 	sessions []session.Info
 	// assigned is set for the seat of one session that has the ticket assigned to
-	// it. That session starts for it, also when an operator opened it by hand.
+	// it, a named one included. That session starts for it, also when an operator
+	// opened it by hand.
 	assigned bool
 }
 
@@ -74,7 +75,12 @@ func (s laneSeat) runs(template *config.Agent, episodes map[string]session.Start
 	for _, name := range s.names {
 		ep := episodes[name.name]
 		run := laneStartRun{identity: s.identity, count: ep.ConsecutiveCount, last: ep.LastFailureAt, until: ep.QuarantinedUntil, serves: name.serves}
-		if run.count >= defaultMaxWakeAttempts && (run.held(now) || !s.startedAfter(template, run.last)) {
+		// A good start ends the run. For a lane that is so only when the hold is over,
+		// because the reconciler still holds back the slot's next session. The session
+		// of an assigned seat made the good start itself; one by hand leaves the hold
+		// on record.
+		ended := s.startedAfter(template, run.last) && (s.assigned || !run.held(now))
+		if run.count >= defaultMaxWakeAttempts && !ended {
 			runs = append(runs, run)
 		}
 	}
@@ -177,6 +183,7 @@ func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agen
 			}
 		}
 		if assignedTo == identity {
+			seat.assigned = true
 			return []laneSeat{seat}, nil
 		}
 		always = append(always, seat)
@@ -325,7 +332,9 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 			assignedTo = slingAssignedNamedSession(deps, template, namedSessionIdentityInfo(info))
 			if assignedTo == "" {
 				assignedTo = ticket.Assignee
-				seats = []laneSeat{{identity: assignedTo, sessions: []session.Info{info}, assigned: true}}
+				// The reconciler holds the session back by this same episode.
+				episode := laneEpisodeName{name: startupHealthEpisodeKey(info, info.SessionNameMetadata), serves: true}
+				seats = []laneSeat{{identity: assignedTo, names: []laneEpisodeName{episode}, sessions: []session.Info{info}, assigned: true}}
 			}
 		}
 	}
