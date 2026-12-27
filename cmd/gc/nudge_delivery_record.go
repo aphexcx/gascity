@@ -70,7 +70,7 @@ func (d nudgeDelivery) record(state *nudgeQueueState) []nudgequeue.DeliveredShad
 		state.RecordDelivery(nudgequeue.HeldDelivery{
 			// An alias can resolve to a different session between enqueue and drain.
 			SessionID: firstNonEmpty(d.recipient, item.SessionID), Message: item.Message, Source: item.Source, Key: key,
-			CreatedAt: item.CreatedAt, DeliveredAt: d.at.UTC(), Outcome: d.outcome,
+			Reference: item.Reference, CreatedAt: item.CreatedAt, DeliveredAt: d.at.UTC(), Outcome: d.outcome,
 		})
 	}
 	state.OweDeliveredShadows(owed)

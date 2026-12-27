@@ -165,8 +165,11 @@ type queuedNudge = nudgequeue.Item
 type nudgeQueueState = nudgequeue.State
 
 type nudgeTarget struct {
-	holdSource        string
-	holdKey           string
+	holdSource string
+	holdKey    string
+	// reference is what a gc session nudge is about, read again before a queued
+	// or held nudge is delivered. Nil delivers it unconditionally.
+	reference         *nudgeReference
 	cityPath          string
 	cityName          string
 	cfg               *config.City
@@ -969,6 +972,7 @@ func queuedNudgeOptionsFromTarget(target nudgeTarget) queuedNudgeOptions {
 		SessionID:         target.sessionID,
 		SessionName:       target.sessionName,
 		ContinuationEpoch: target.continuationEpoch,
+		Reference:         target.reference,
 	}
 }
 
@@ -1311,7 +1315,7 @@ func shouldKeepNudgePollerAlive(target nudgeTarget, missingSince, now time.Time)
 func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
 	held, err := nudgequeue.HoldDelivery(target.cityPath, nudgequeue.HeldDelivery{
 		SessionID: target.sessionID, Source: firstNonEmpty(target.holdSource, "session"),
-		Key: target.holdKey, Message: message, CreatedAt: time.Now().UTC(),
+		Key: target.holdKey, Reference: target.reference, Message: message, CreatedAt: time.Now().UTC(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: checking session hold: %v\n", err) //nolint:errcheck
@@ -2769,9 +2773,9 @@ func splitQueuedNudgesForTarget(target nudgeTarget, items []queuedNudge) ([]queu
 // referenced gc:wait bead (coordclass.ClassSessions) to gate wait-sourced
 // nudges. Callers construct it at the root over the session-class store (via
 // cliSessionStore) so a [beads.classes.sessions] relocation reaches it. mp is
-// the mail provider used the same way to gate mail-sourced nudges; it may be
-// nil, which behaves as if no mail nudge ever carried a reference (delivered
-// unconditionally, matching pre-#5321 behavior).
+// the mail provider used the same way to gate nudges that refer to a mail; it
+// may be nil, which behaves as if no nudge ever did (delivered unconditionally,
+// matching pre-#5321 behavior).
 func splitQueuedNudgesForDelivery(sessFront *session.Store, mp mail.Provider, items []queuedNudge) ([]queuedNudge, map[string][]queuedNudge, error) {
 	if len(items) == 0 {
 		return nil, nil, nil
@@ -2793,20 +2797,15 @@ func splitQueuedNudgesForDelivery(sessFront *session.Store, mp mail.Provider, it
 }
 
 // blockedQueuedNudgeReason re-validates a claimed nudge against the current
-// state of the thing it announces, at delivery time. It's the per-source
-// dispatch table: each queued-nudge source that carries a re-checkable
-// reference gets its own gate below, so an item whose referent has since been
-// resolved (a wait that fired, a mail message already read) is withdrawn
+// state of the thing it refers to, at delivery time: the wait of a wait-sourced
+// nudge, the mail of any other that names one. An item whose referent has since
+// been resolved (a wait that fired, a mail message already read) is withdrawn
 // instead of waking the target for stale news. See gastownhall/gascity#5321.
 func blockedQueuedNudgeReason(sessFront *session.Store, mp mail.Provider, item queuedNudge) (string, bool, error) {
-	switch item.Source {
-	case "wait":
+	if item.Source == "wait" {
 		return blockedQueuedWaitNudgeReason(sessFront, item)
-	case "mail":
-		return blockedQueuedMailNudgeReason(mp, item)
-	default:
-		return "", false, nil
 	}
+	return blockedQueuedMailNudgeReason(mp, item)
 }
 
 func blockedQueuedWaitNudgeReason(sessFront *session.Store, item queuedNudge) (string, bool, error) {
@@ -2864,7 +2863,7 @@ func readNudgeMailAhead(mp mail.Provider, items []queuedNudge) mail.Provider {
 	}
 	var ids []string
 	for _, item := range items {
-		if item.Source == "mail" && item.Reference != nil && item.Reference.Kind == "mail" && item.Reference.ID != "" {
+		if item.Reference != nil && item.Reference.Kind == "mail" && item.Reference.ID != "" {
 			ids = append(ids, item.Reference.ID)
 		}
 	}
@@ -2875,14 +2874,17 @@ func readNudgeMailAhead(mp mail.Provider, items []queuedNudge) mail.Provider {
 	return mailReadAhead{Provider: mp, read: read}
 }
 
-// blockedQueuedMailNudgeReason re-reads the mail message a queued mail nudge
-// announces. A message that has vanished (e.g. archived — gastownhall/gascity#4422
+// blockedQueuedMailNudgeReason re-reads the mail message a queued nudge
+// refers to. A message that has vanished (e.g. archived — gastownhall/gascity#4422
 // deletes the underlying bead) is withdrawn as "mail-missing" rather than
 // treated as an error, mirroring the wait path's not-found handling: the
 // obvious predicate "is this still unread" would otherwise never fire for an
 // archived message, since it's neither read nor unread. A message that has
 // been read since the nudge was queued is withdrawn as "mail-already-read",
-// which is #5321's primary target case.
+// which is #5321's primary target case. That holds only for a nudge that
+// announces the mail: one from another source (gc session nudge --mail) is about
+// what the mail reports. Reading the mail does not end it; the retention sweep,
+// which takes a read mail out of its mailbox, does ("mail-closed").
 func blockedQueuedMailNudgeReason(mp mail.Provider, item queuedNudge) (string, bool, error) {
 	if mp == nil || item.Reference == nil || item.Reference.Kind != "mail" || item.Reference.ID == "" {
 		return "", false, nil
@@ -2894,10 +2896,14 @@ func blockedQueuedMailNudgeReason(mp mail.Provider, item queuedNudge) (string, b
 		}
 		return "", false, err
 	}
-	if msg.Read {
+	switch {
+	case item.Source == "mail" && msg.Read:
 		return "mail-already-read", true, nil
+	case item.Source != "mail" && msg.Closed:
+		return "mail-closed", true, nil
+	default:
+		return "", false, nil
 	}
-	return "", false, nil
 }
 
 func terminalizeBlockedQueuedNudges(cityPath string, blocked map[string][]queuedNudge) error {
@@ -3586,10 +3592,13 @@ func enqueueQueuedNudgePatiently(cityPath string, store beads.NudgesStore, item 
 			return nil
 		}
 		// Supersede pending and in-flight nudges for the same (agent, source,
-		// reference). The repair below closes their shadow beads.
-		if item.Reference != nil && item.Reference.ID != "" {
+		// reference). The repair below closes their shadow beads. A gc session
+		// nudge has words of its own, so it gives way only to a later one under
+		// the same --dedupe-key, as in a session hold.
+		ownWords := (item.Source == "session" || item.Source == "order") && item.HoldKey == ""
+		if !ownWords && item.Reference != nil && item.Reference.ID != "" {
 			matchesSupersession := func(existing queuedNudge) bool {
-				return existing.Agent == item.Agent && existing.Source == item.Source &&
+				return existing.Agent == item.Agent && existing.Source == item.Source && existing.HoldKey == item.HoldKey &&
 					existing.Reference != nil && existing.Reference.Kind == item.Reference.Kind &&
 					existing.Reference.ID == item.Reference.ID
 			}

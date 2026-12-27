@@ -75,7 +75,8 @@ func newMailSentCmd(stdout, stderr io.Writer) *cobra.Command {
 		Short: "List messages sent by the current identity and their delivery states",
 		Long: `List messages sent by the current identity (or --from) with their
 delivery and acknowledgement state. Use --unacked to show only messages still
-waiting for acknowledgement.
+waiting for acknowledgement. In an order's script the current identity is the
+order, "order:<name>".
 
 Read-only. Changes no store state.`,
 		Example: `  gc mail sent --unacked
@@ -152,7 +153,7 @@ func runMailSent(opts dispatchScanOptions, unacked bool, from string, jsonOut bo
 	if opts.SessionStore != nil {
 		sessions, _ = sessionFrontDoor(opts.SessionStore).List("all", "")
 	}
-	senderAddrs := resolveSentSenderFilter(opts, from)
+	senderAddrs := resolveSentSenderFilter(opts, from, stderr)
 
 	// Mail is stored in the ephemeral tier, which a query has to name: only the
 	// city's own store widens one that does not.
@@ -221,7 +222,10 @@ func runMailSent(opts dispatchScanOptions, unacked bool, from string, jsonOut bo
 	return 0
 }
 
-func resolveSentSenderFilter(opts dispatchScanOptions, explicitFrom string) map[string]bool {
+// resolveSentSenderFilter returns the addresses whose mail `gc mail sent` lists:
+// those of explicitFrom, else the name an unaddressed `gc mail send` would send
+// as here, which inside an exec order is the order's.
+func resolveSentSenderFilter(opts dispatchScanOptions, explicitFrom string, stderr io.Writer) map[string]bool {
 	filter := make(map[string]bool)
 	add := func(s string) {
 		s = normalizeNamedSessionTarget(s)
@@ -239,6 +243,10 @@ func resolveSentSenderFilter(opts dispatchScanOptions, explicitFrom string) map[
 				}
 			}
 		}
+		return filter
+	}
+	if order := orderMailSender(opts.CityPath, opts.Cfg, stderr); order != "" {
+		add(order)
 		return filter
 	}
 	if opts.SessionStore != nil {

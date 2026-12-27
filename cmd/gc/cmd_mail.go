@@ -193,9 +193,12 @@ For large advisory backlogs, use --to or --all-recipients with
 --subject-prefix, --subject-contains, or --from to archive a bounded matching
 slice without enumerating IDs by hand.
 
-Use --dedup <key> to retire what gc mail send --dedup <key> sent, once the
-condition it reports is over. The key alone selects it and no other mail is
-read. Add --include-read to take a copy the recipient has read as well.`,
+Use --dedup <key> with --to or --all-recipients to retire what
+gc mail send --dedup <key> sent, once the condition it reports is over. No mail
+under another key is read. Add --include-read to take a copy the recipient has
+read as well.`,
+		Example: `  gc mail archive gc-42 gc-43
+  gc mail archive --all-recipients --dedup "disk-warn:hq" --include-read`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			code := 0
@@ -223,7 +226,7 @@ read. Add --include-read to take a copy the recipient has read as well.`,
 	cmd.Flags().StringVar(&opts.From, "from", "", "archive matching unread messages from this exact sender")
 	cmd.Flags().StringVar(&opts.SubjectPrefix, "subject-prefix", "", "archive matching unread messages whose subject starts with this text")
 	cmd.Flags().StringVar(&opts.SubjectContains, "subject-contains", "", "archive matching unread messages whose subject contains this text")
-	cmd.Flags().StringVar(&opts.DedupKey, "dedup", "", "archive matching unread messages sent under this dedup key (provider permitting)")
+	cmd.Flags().StringVar(&opts.DedupKey, "dedup", "", "archive matching unread messages sent under this dedup key, with --to or --all-recipients (provider permitting)")
 	cmd.Flags().BoolVar(&opts.EmptyBody, "empty-body", false, "only archive matching messages whose body is empty")
 	cmd.Flags().IntVar(&opts.Limit, "limit", opts.Limit, "maximum matching messages to archive in this run")
 	cmd.Flags().BoolVar(&opts.IncludeRead, "include-read", false, "include read-but-open messages when selecting by filter")
@@ -992,7 +995,7 @@ func orderMailSender(cityPath string, cfg *config.City, stderr io.Writer) string
 	actor := strings.TrimSpace(os.Getenv("BEADS_ACTOR"))
 	known, err := isCityOrderSender(cityPath, cfg, actor)
 	if err != nil {
-		fmt.Fprintf(stderr, "gc mail: cannot tell whether %s is an order of this city, not sending as it: %v\n", actor, err) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "gc mail: cannot tell whether %s is an order of this city, not taking it as the sender: %v\n", actor, err) //nolint:errcheck // best-effort stderr
 	}
 	if !known {
 		return ""
@@ -2669,7 +2672,11 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 	var target *remoteTarget
 	var recipient string
 	var routeWarnings strings.Builder
-	if !getUnsupported {
+	if getUnsupported {
+		if err := checkReplyInThread(mp, args[0]); err != nil {
+			return mailReplyError("unresolved_reply_target", err, jsonOut, stdout, stderr)
+		}
+	} else {
 		resolver := mailReplyResolver{cfg: cfg, configErr: configErr, sessions: sessions}
 		target, recipient, err = resolver.target(original, providerLocal, &routeWarnings)
 		if err != nil {
@@ -2733,6 +2740,23 @@ func cmdMailReplyJSON(args []string, subject, message string, notify bool, jsonO
 	return code
 }
 
+// checkReplyInThread refuses a reply to an order's mail for a provider that
+// cannot fetch the original. Its sender is known only from the thread, which
+// such a provider may not list either; doMailReplyWithConfirm then reads the
+// answer's recipient.
+func checkReplyInThread(mp mail.Provider, id string) error {
+	thread, err := mp.Thread(id)
+	if err != nil {
+		return nil
+	}
+	for _, m := range thread {
+		if m.ID == id {
+			return mail.CheckReplyTo(m.From)
+		}
+	}
+	return nil
+}
+
 // doMailReply creates a reply to an existing message.
 func doMailReply(mp mail.Provider, rec events.Recorder, id, sender, subject, body string, nudgeFn nudgeFunc, stdout, stderr io.Writer) int {
 	return doMailReplyJSON(mp, rec, id, sender, subject, body, nudgeFn, false, stdout, stderr)
@@ -2760,6 +2784,10 @@ func doMailReplyWithConfirm(mp mail.Provider, rec events.Recorder, id, sender, s
 		Message: reply.To,
 		Payload: mailEventPayload(&reply),
 	})
+	// Only a provider that could not show the original stores such a reply.
+	if err := mail.CheckReplyTo(reply.To); err != nil {
+		return mailReplyError("mail_reply_failed", fmt.Errorf("stored as %s, but nobody will read it: %w", reply.ID, err), jsonOut, stdout, stderr)
+	}
 	if !jsonOut {
 		fmt.Fprintf(stdout, "Replied to %s — sent message %s to %s\n", id, reply.ID, reply.To) //nolint:errcheck // best-effort stdout
 	}

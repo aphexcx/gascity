@@ -26,7 +26,7 @@ import (
 // the config gives. The delivery provider is built from a snapshot of the
 // resolved session alone, which routes that session exactly as the full
 // snapshot would; the mail-wake path builds its provider the same way.
-func runSessionNudge(identifier, message string, mode nudgeDeliveryMode, jsonOutput bool, holdSource, holdKey string, stdout, stderr io.Writer) int {
+func runSessionNudge(identifier, message string, mode nudgeDeliveryMode, jsonOutput bool, holdSource, holdKey, mailID string, stdout, stderr io.Writer) int {
 	cityPath, err := resolveCity()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -59,6 +59,16 @@ func runSessionNudge(identifier, message string, mode nudgeDeliveryMode, jsonOut
 		return 1
 	}
 	target.holdSource, target.holdKey = holdSource, holdKey
+	if mailID = strings.TrimSpace(mailID); mailID != "" {
+		// Looked up now: an id that cannot be read as a mail would fail every
+		// delivery to the session, not only this nudge's.
+		mails := newMailProviderWithSessionStore(cliMailStore(store.Store, cfg, cityPath).Store, cliSessionStore(store.Store, cfg, cityPath))
+		if _, err := mails.Get(mailID); err != nil {
+			fmt.Fprintf(stderr, "gc session nudge: --mail %s: %v\n", mailID, err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		target.reference = &nudgeReference{Kind: "mail", ID: mailID}
+	}
 	return deliverSessionNudgeWithWorker(target, store.Store, sp, message, mode, jsonOutput, stdout, stderr)
 }
 
