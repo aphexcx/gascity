@@ -311,6 +311,7 @@ acquire_backup_lock() {
         dolt_escalate \
             "Dolt backup: flock missing for backup sync [HIGH]" \
             "Skipping backup sync because flock is unavailable; concurrent backup syncs can overload the sql-server." \
+            "dolt-backup:flock-missing" "missing" \
             2>/dev/null || true
         dolt_notify_done "$SUMMARY"
         echo "backup: $SUMMARY"
@@ -467,7 +468,8 @@ else
 fi
 
 case "$OFFSITE_STATUS" in
-    ok|skipped) ;;
+    ok) dolt_resolve_incident "dolt-backup:offsite" || true ;;
+    skipped) ;;
     *)
         dolt_escalate \
             "Dolt backup: offsite publication $OFFSITE_STATUS [MEDIUM]" \
@@ -477,6 +479,7 @@ Raising it past the run's remaining budget also needs timeout raised in
 examples/bd/dolt/orders/mol-dog-backup.toml, or the controller kills this run
 mid-rsync and this escalation never fires.
 Until this clears, the only copy of these databases is on this host." \
+            "dolt-backup:offsite" "$OFFSITE_STATUS" \
             2>/dev/null || true
         ;;
 esac
