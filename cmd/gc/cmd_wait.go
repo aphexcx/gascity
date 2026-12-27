@@ -1393,6 +1393,10 @@ func finalizeReadyWaitFromNudge(sessFront *sessionpkg.Store, nudges beads.Nudges
 		tombstone.Reference != nil && tombstone.Reference.Kind == "bead" && tombstone.Reference.ID == wait.ID {
 		return true, sessFront.FailWaitFromNudge(wait.ID, now, nudgeID, tombstone.TerminalReason, "")
 	}
+	// The queue knows of a delivery before the nudge's bead does.
+	if shadow, ok := nudgeState.DeliveredShadow(nudgeID); ok {
+		return true, sessFront.CloseWaitFromNudge(wait.ID, now, nudgeID, shadow.CommitBoundary)
+	}
 	nudge, ok, err := nudgeFrontDoor(nudges).FindIncludingTerminal(nudgeID)
 	if err != nil {
 		if beads.IsLookupLimitError(err) {
@@ -1405,7 +1409,7 @@ func finalizeReadyWaitFromNudge(sessFront *sessionpkg.Store, nudges beads.Nudges
 		return false, err
 	}
 	switch nudge.State {
-	case "injected", "accepted_for_injection":
+	case "injected", "injected_unobserved", "accepted_for_injection":
 		return true, sessFront.CloseWaitFromNudge(wait.ID, now, nudgeID, nudge.CommitBoundary)
 	case "expired", "failed":
 		return true, sessFront.FailWaitFromNudge(wait.ID, now, nudgeID, nudge.TerminalReason, nudge.CommitBoundary)
