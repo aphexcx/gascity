@@ -129,7 +129,7 @@ func TestHeavySlotRangeReceiptComesLast(t *testing.T) {
 			scratch, notes := t.TempDir(), t.TempDir()
 			pidFile, ended := filepath.Join(notes, "pid"), filepath.Join(notes, "ended")
 			_, run, facts := startRange(t, q, nil, "TMPDIR="+scratch, "PLANT_AT="+callVet,
-				"PLANT_DO=trap 'sleep 2; : > "+ended+"; exit 1' TERM INT; echo $$ > "+pidFile+"; while :; do sleep 0.1; done")
+				"PLANT_DO=trap 'sleep 2 || true; : > "+ended+"; exit 1' TERM INT; echo $$ > "+pidFile+"; while :; do sleep 0.1; done")
 			waitForPIDFile(t, pidFile, 30*time.Second)
 			if err := syscall.Kill(-run.cmd.Process.Pid, signal); err != nil {
 				t.Fatal(err)
@@ -153,6 +153,9 @@ func TestHeavySlotRangeReceiptComesLast(t *testing.T) {
 	for _, nohup := range []bool{false, true} {
 		t.Run("its caller is gone, nohup "+strconv.FormatBool(nohup), func(t *testing.T) {
 			t.Parallel()
+			if !nohup && ossignal.Ignored(syscall.SIGHUP) {
+				t.Skip("whoever started these tests did so below nohup, and so runs all that they start")
+			}
 			q := newHeavyQueue(t)
 			q.fill(t)
 			caller, end := []string{"bash", "-c", `"$@"; exit $?`, "caller"}, "failed"
@@ -165,6 +168,8 @@ func TestHeavySlotRangeReceiptComesLast(t *testing.T) {
 				t.Fatal(err)
 			}
 			<-run.done
+			// Nobody but this test would end a hook that goes on here.
+			defer func() { _ = syscall.Kill(-run.cmd.Process.Pid, syscall.SIGTERM) }()
 			look := time.NewTicker(50 * time.Millisecond)
 			defer look.Stop()
 			for begin := time.Now(); !strings.Contains(run.said(t), "check-range: result=") && time.Since(begin) < 30*time.Second; <-look.C {
