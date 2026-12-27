@@ -1199,6 +1199,41 @@ func (cr *CityRuntime) reconcilePoolDeaths(prevPoolRunning *map[string]bool) {
 	}
 }
 
+// tickPass is the city's context as one pass of a tick sees it. The pass looks
+// at Err before each piece of work it would begin, so a look that finds the
+// city's stop leaves work undone, and tickPass keeps that. A pass that never
+// finds it ran whole, even when the stop came during its last piece.
+type tickPass struct {
+	context.Context
+	late     bool // the stop came before the pass
+	cutShort atomic.Bool
+}
+
+func newTickPass(ctx context.Context) *tickPass {
+	return &tickPass{Context: ctx, late: ctx.Err() != nil}
+}
+
+// Err implements context.Context.
+func (p *tickPass) Err() error {
+	err := p.Context.Err()
+	if err != nil {
+		p.cutShort.Store(true)
+	}
+	return err
+}
+
+// outcome is what the reconciler trace records for the pass.
+func (p *tickPass) outcome() TraceOutcomeCode {
+	switch {
+	case !p.cutShort.Load():
+		return TraceOutcomeComplete
+	case p.late:
+		return TraceOutcomeCanceled
+	default:
+		return TraceOutcomePartial
+	}
+}
+
 // tick performs one reconciliation tick: pool death detection, config
 // reload (if dirty), agent reconciliation, wisp GC, and order
 // dispatch.
@@ -1345,6 +1380,12 @@ func (cr *CityRuntime) tick(
 			trace.RecordControllerOperation(site, TraceReasonRetained, TraceOutcomeComplete, name, time.Since(start), fields)
 		}
 	}
+	recordPass := func(name string, start time.Time, pass *tickPass, fields map[string]any) {
+		if trace != nil {
+			fields["stopped"] = ctx.Err() != nil
+			trace.RecordControllerOperation(TraceSiteControllerTickPhase, TraceReasonRetained, pass.outcome(), name, time.Since(start), fields)
+		}
+	}
 
 	phaseStart := time.Now()
 	cr.ensureManagedDoltPublishedForTick()
@@ -1443,19 +1484,20 @@ func (cr *CityRuntime) tick(
 		// addition to the authoritative /proc cwd scan. Real removal supersedes
 		// dry-run when both flags are set.
 		liveSessionDirs := liveSessionWorktreeDirs(sessionBeads)
-		report := reapClosedBeadWorktrees(ctx, cr.cityPath, cr.cfg, cr.rigBeadStores(), liveSessionDirs, !reapEnabled, cr.rec, cr.reapSkips, cr.stderr)
-		recordPhase(TraceSiteControllerTickPhase, "reap_closed_bead_worktrees", phaseStart, map[string]any{
+		reapPass := newTickPass(ctx)
+		report := reapClosedBeadWorktrees(reapPass, cr.cityPath, cr.cfg, cr.rigBeadStores(), liveSessionDirs, !reapEnabled, cr.rec, cr.reapSkips, cr.stderr)
+		recordPass("reap_closed_bead_worktrees", phaseStart, reapPass, map[string]any{
 			"reaped":    len(report.Reaped),
 			"protected": len(report.Protected),
 			"dry_run":   !reapEnabled,
-			"stopped":   ctx.Err() != nil,
 		})
 		// Agent-home worktree cleanup performs real removals, so it runs only
 		// when real reaping is enabled — never under dry-run.
 		if reapEnabled {
 			phaseStart = time.Now()
-			agentHomesReset := cleanupClosedBeadAgentHomeWorktrees(ctx, cr.cityPath, cr.cfg, cr.rigBeadStores(), cr.stderr)
-			recordPhase(TraceSiteControllerTickPhase, "cleanup_agent_home_worktrees", phaseStart, map[string]any{"reset": agentHomesReset, "stopped": ctx.Err() != nil})
+			homesPass := newTickPass(ctx)
+			agentHomesReset := cleanupClosedBeadAgentHomeWorktrees(homesPass, cr.cityPath, cr.cfg, cr.rigBeadStores(), cr.stderr)
+			recordPass("cleanup_agent_home_worktrees", phaseStart, homesPass, map[string]any{"reset": agentHomesReset})
 		}
 	}
 	if ctx.Err() != nil {
@@ -1577,8 +1619,9 @@ func (cr *CityRuntime) tick(
 	// unsplit city it gets nothing and never touches the work store.
 	if graphStore := cr.graphBeadStore(); cr.wg != nil && graphStore.Store != nil && cr.wg.shouldRun(time.Now()) {
 		phaseStart = time.Now()
-		purged, gcErr := cr.wg.runGC(ctx, graphStore, cr.infraSessionLedger(), cr.mailBeadStore(), time.Now())
-		recordPhase(TraceSiteControllerTickPhase, "wisp_gc", phaseStart, map[string]any{"purged": purged, "stopped": ctx.Err() != nil})
+		gcPass := newTickPass(ctx)
+		purged, gcErr := cr.wg.runGC(gcPass, graphStore, cr.infraSessionLedger(), cr.mailBeadStore(), time.Now())
+		recordPass("wisp_gc", phaseStart, gcPass, map[string]any{"purged": purged})
 		if gcErr != nil {
 			for _, line := range strings.Split(gcErr.Error(), "\n") {
 				if line == "" {
@@ -1590,6 +1633,12 @@ func (cr *CityRuntime) tick(
 		if purged > 0 {
 			fmt.Fprintf(cr.stdout, "Bead GC: purged %d expired bead(s)\n", purged) //nolint:errcheck // best-effort stdout
 		}
+	}
+	// A gate condition cannot run once ctx has ended, and convergence stores
+	// the failure as the condition's answer, which can close the loop for good.
+	// Left unjudged, the loop is judged by the city's next run.
+	if ctx.Err() != nil {
+		return
 	}
 
 	if cr.svc != nil {
@@ -1610,6 +1659,9 @@ func (cr *CityRuntime) tick(
 	phaseStart = time.Now()
 	cr.processConvergenceRequests(ctx)
 	recordPhase(TraceSiteControllerTickPhase, "process_convergence_requests", phaseStart, nil)
+	if ctx.Err() != nil {
+		return // as after the wisp GC
+	}
 
 	// Convergence tick: process active convergence loops.
 	phaseStart = time.Now()
@@ -2033,6 +2085,9 @@ func (cr *CityRuntime) runNudgeMailSweepWatchdog(now time.Time) {
 		return
 	}
 	statePtr := &nudgeState
+	if err := closeOwedNudgeShadows(cr.cityPath, nudgeFrontDoor(nudgeStore), nudgeState.DeliveredShadows, now); err != nil && cr.stderr != nil {
+		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
+	}
 
 	mailTTL := nudgeMailSweepMailTTLForConfig(cr.cfg, cr.stderr)
 	result, sweepErr := sweepStaleNudgeMail(nudgeStore, mailStore, statePtr, now, nudgeMailSweepDefaultNudgeTTL, mailTTL, nudgeMailSweepWatchdogCloseBudget)

@@ -200,7 +200,8 @@ func countStaleNudgeMail(nudgeStore beads.NudgesStore, mailStore beads.MailStore
 	return result, nil
 }
 
-// liveNudgeIDSet protects queued deliveries and retained terminalization intents.
+// liveNudgeIDSet protects queued deliveries, retained terminalization intents and
+// delivered nudges whose beads the queue still has to close.
 // Returns nil (no live IDs) when nudgeState is nil.
 func liveNudgeIDSet(state *nudgequeue.State) map[string]bool {
 	if state == nil {
@@ -217,6 +218,9 @@ func liveNudgeIDSet(state *nudgequeue.State) map[string]bool {
 		live[item.ID] = true
 	}
 	for _, item := range state.Tombstones {
+		live[item.ID] = true
+	}
+	for _, item := range state.DeliveredShadows {
 		live[item.ID] = true
 	}
 	return live

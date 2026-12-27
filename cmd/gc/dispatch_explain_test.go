@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,16 @@ func makeDispatchSessionBead(id, template, state string, extra map[string]string
 		Labels:   []string{"gc:session"},
 		Metadata: meta,
 	}
+}
+
+// inlineDeps gives a seeded store the edges its rows carry, as a store that
+// serves such rows has them.
+func inlineDeps(rows []beads.Bead) []beads.Dep {
+	var deps []beads.Dep
+	for _, b := range rows {
+		deps = append(deps, b.Dependencies...)
+	}
+	return deps
 }
 
 func TestExplainDispatchTable(t *testing.T) {
@@ -290,7 +301,7 @@ func TestExplainDispatchTable(t *testing.T) {
 			wantInHealth:   false,
 		},
 		{
-			name: "7_not_ready_blocked_failed_dep",
+			name: "7_not_ready_blocked_dep",
 			bead: beads.Bead{
 				ID:     "t-7",
 				Title:  "blocked work",
@@ -307,16 +318,16 @@ func TestExplainDispatchTable(t *testing.T) {
 			extraBeads: []beads.Bead{
 				{
 					ID:     "t-dep",
-					Title:  "failed blocker",
+					Title:  "blocker closed as blocked",
 					Type:   "task",
 					Status: "closed",
 					Metadata: map[string]string{
-						beadmeta.OutcomeMetadataKey: "fail",
+						beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked,
 					},
 				},
 			},
 			wantReason:     dispatchReasonNotReady,
-			wantLineSubstr: []string{"not slung:", "t-7 is blocked by t-dep (closed, failed)"},
+			wantLineSubstr: []string{"not claimed after 180 s: t-7 (it is blocked by t-dep (closed, gc.work_outcome blocked))"},
 			wantExit:       2,
 			wantInStatus:   true,
 			wantInHealth:   true,
@@ -336,7 +347,7 @@ func TestExplainDispatchTable(t *testing.T) {
 				},
 			},
 			wantReason:     dispatchReasonAssigned,
-			wantLineSubstr: []string{"not slung:", "t-8 is assigned to mayor; pass --reassign"},
+			wantLineSubstr: []string{"not claimed after 180 s: t-8 (it is assigned to mayor; gc sling --reassign releases it)"},
 			wantExit:       2,
 			wantInStatus:   true,
 			wantInHealth:   true,
@@ -474,7 +485,7 @@ func TestExplainDispatchTable(t *testing.T) {
 			cityDir := t.TempDir()
 			allBeads := append([]beads.Bead{tc.bead}, tc.extraBeads...)
 			allBeads = append(allBeads, tc.sessions...)
-			store := beads.NewMemStoreFrom(0, allBeads, nil)
+			store := beads.NewMemStoreFrom(0, allBeads, inlineDeps(allBeads))
 
 			in := dispatchExplainInput{
 				Bead:         tc.bead,
@@ -551,6 +562,55 @@ func TestExplainDispatchTable(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// idReads counts the reads of one ticket by its id.
+type idReads struct {
+	*beads.MemStore
+	ids []string
+}
+
+func (s *idReads) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.ids = append(s.ids, q.IDs...)
+	return s.MemStore.List(q)
+}
+
+func TestDispatchHealthTakesABlockerFromTheRowsAtHand(t *testing.T) {
+	rows := []beads.Bead{{ID: "gc-9", Title: "blocker", Type: "task", Status: "open"}}
+	for _, id := range []string{"gc-1", "gc-2", "gc-3"} {
+		ticket := truthTicket(id, "rig/worker-a", nil)
+		ticket.Dependencies = []beads.Dep{{IssueID: id, DependsOnID: "gc-9", Type: "blocks"}}
+		rows = append(rows, ticket)
+	}
+	store := &idReads{MemStore: beads.NewMemStoreFrom(9, rows, inlineDeps(rows))}
+	lines := truthStatus(t, truthOptions(t, truthConfig(truthLane("worker-a")), store))
+	if len(lines) != 3 || !strings.Contains(lines[2], "gc-3 (it is blocked by gc-9 (open))") {
+		t.Fatalf("status lines = %q, want three tickets blocked by gc-9", lines)
+	}
+	if want := []string{"gc-1", "gc-2", "gc-3"}; !slices.Equal(store.ids, want) {
+		t.Errorf("tickets read by id = %v, want each blocked one once and its blocker never", store.ids)
+	}
+}
+
+// Before it routes, gc sling refuses by the ticket's own edges when the store
+// cannot say what is ready, and routes a ticket that has none.
+func TestExplainBeforeTheRouteWhenReadinessCannotBeRead(t *testing.T) {
+	cfg := truthConfig(truthLane("worker-a"))
+	cfg.Dispatch.Confirm = config.DispatchConfirmOn
+	free, blocked := truthTicket("gc-1", "", nil), truthTicket("gc-2", "", nil)
+	blocked.Dependencies = []beads.Dep{{IssueID: "gc-2", DependsOnID: "gc-1", Type: "blocks"}}
+	store := &unreadyStore{truthStore(free, blocked)}
+	for _, tc := range []struct {
+		ticket beads.Bead
+		want   dispatchReason
+	}{{free, dispatchReasonLaneAsleep}, {blocked, dispatchReasonNotReady}} {
+		exp := explainDispatch(dispatchExplainInput{
+			Bead: tc.ticket, Now: truthNow, Cfg: cfg, SessionStore: store, WorkStore: store, TargetOverride: "rig/worker-a", BeforeRoute: true,
+		})
+		if exp.Reason != tc.want {
+			t.Errorf("%s: reason = %s (%q), want %s", tc.ticket.ID, exp.Reason, exp.Line, tc.want)
+		}
 	}
 }
 

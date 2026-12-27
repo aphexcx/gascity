@@ -26,6 +26,28 @@ func (a AgentEntry) QualifiedName() string {
 	return a.Dir + "/" + name
 }
 
+// OrderSenderPrefix starts the sender of mail that an exec order's script
+// sends, "order:<name>".
+const OrderSenderPrefix = "order:"
+
+// IsOrderSender reports whether sender names an order, alone or behind the city
+// or key it was delivered from ("<city>/order:<name>"). An order's name holds
+// no slash, so an agent of a rig called "order:x" is none.
+func IsOrderSender(sender string) bool {
+	sender = strings.TrimSpace(sender)
+	name, ok := strings.CutPrefix(sender[strings.LastIndexByte(sender, '/')+1:], OrderSenderPrefix)
+	return ok && name != ""
+}
+
+// CheckReplyTo refuses a reply to mail from sender when that is an order: an
+// order has no mailbox, so nobody would read the reply.
+func CheckReplyTo(sender string) error {
+	if !IsOrderSender(sender) {
+		return nil
+	}
+	return fmt.Errorf("the mail is from %s, an order, which has no mailbox to reply to", sender)
+}
+
 // ResolveRecipient resolves a mail recipient to a canonical qualified name.
 //
 // Resolution order:
