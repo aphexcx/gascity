@@ -93,7 +93,7 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 		name     string
 		target   config.Agent
 		route    string // the sling's target when it is not the agent itself
-		assignee string
+		assignee string // of a ticket that is routed to the target already
 		named    []config.NamedSession
 		runs     []run
 		sessions []map[string]string
@@ -196,6 +196,34 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 			assignee: "www/desk", runs: []run{{"www--desk", 6, old}}, stderr: warning("www/desk", 6, old),
 		},
 		{
+			// The controller starts no pool slot beside it, and it takes no routed work.
+			name: "assigned by session id to a held always-on named session of another name", target: floored, named: desk("always"), assignee: "sess-1",
+			sessions: []map[string]string{{
+				"configured_named_session": "true", "configured_named_identity": "www/desk", "alias": "www/desk",
+				"wake_attempts": "5", "quarantined_until": at(now.Add(defaultQuarantineDuration)),
+			}},
+			blocked: assignedNotClaimable("sess-1", 5, now),
+		},
+		{
+			name: "assigned by session id to a named session that cannot start", target: lane, named: desk("on_demand"), assignee: "sess-1",
+			sessions: []map[string]string{{"configured_named_session": "true", "configured_named_identity": "www/desk", "alias": "www/desk"}},
+			runs:     []run{{"www--desk", 10, old}}, blocked: assignedNotClaimable("sess-1", 10, old),
+		},
+		{
+			name: "assigned by session id to a manual session that will not wake", target: lane, assignee: "sess-1",
+			sessions: []map[string]string{{"wake_attempts": "5", "quarantined_until": at(now.Add(defaultQuarantineDuration)), "session_origin": "manual", "alias": "www/mine"}},
+			blocked:  assignedNotClaimable("sess-1", 5, now),
+		},
+		{
+			name: "assigned to a healthy manual session of a lane that cannot start", target: lane, assignee: "www/mine", runs: []run{{laneKey, 10, old}},
+			sessions: []map[string]string{{"session_origin": "manual", "alias": "www/mine"}},
+		},
+		{
+			name: "assigned by session id to a held pool session of a lane with another slot", target: pool, assignee: "sess-1",
+			sessions: []map[string]string{{"alias": "", "agent_name": "www/worker-1", "wake_attempts": "5", "quarantined_until": at(now.Add(defaultQuarantineDuration))}},
+			blocked:  assignedNotClaimable("sess-1", 5, now),
+		},
+		{
 			name: "a rate-limited session", target: lane,
 			sessions: []map[string]string{{"sleep_reason": "rate_limit", "quarantined_until": at(now.Add(time.Hour))}},
 		},
@@ -222,7 +250,9 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 				target = resolved
 			}
 			if tc.assignee != "" {
-				if err := deps.Store.Update("wk-free", beads.UpdateOpts{Assignee: &tc.assignee}); err != nil {
+				if err := deps.Store.Update("wk-free", beads.UpdateOpts{
+					Assignee: &tc.assignee, Metadata: map[string]string{beadmeta.RoutedToMetadataKey: tc.target.QualifiedName()},
+				}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -404,6 +434,15 @@ func TestSlingNamesAForeignAssignee(t *testing.T) {
 		{name: "in progress with the target's own session", assignee: "sess-own", status: "in_progress", wantLine: "Slung wk-1 → worker"},
 		{name: "in progress with the target's own named session", assignee: "worker-desk", status: "in_progress", wantLine: "Slung wk-1 → worker"},
 		{
+			// It is older than the import's removal and still carries the agent's name from then.
+			name: "in progress with the target's own session under an older import name", assignee: "sess-old", status: "in_progress", wantLine: "Slung wk-1 → worker",
+		},
+		{name: "the target's own session under an older import name", assignee: "sess-old", wantLine: "Slung wk-1 → worker"},
+		{
+			name: "in progress with a session of another agent", assignee: "sess-boss", status: "in_progress", wantCode: slingExitNotClaimable,
+			wantLine: `NOT CLAIMABLE: wk-1 is in progress with "sess-boss", so worker will not claim it; its holder has to release or close it (gc releases it when the holder's session has ended)`,
+		},
+		{
 			name: "in progress, an agent whose own sling_query assigns", assignee: "mayor", status: "in_progress",
 			slingQuery: "bd update {} --assignee=mayor", wantLine: "Slung wk-1 → worker",
 		},
@@ -420,6 +459,8 @@ func TestSlingNamesAForeignAssignee(t *testing.T) {
 			deps.Store = wrapStoreWithBeadPolicies(beads.NewMemStoreFrom(0, []beads.Bead{
 				{ID: "wk-1", Title: "work", Type: "task", Status: cmp.Or(tc.status, "open"), Assignee: tc.assignee},
 				makeDispatchSessionBead("sess-own", "worker", "active", nil),
+				makeDispatchSessionBead("sess-old", "gc.worker", "active", nil),
+				makeDispatchSessionBead("sess-boss", "gc.boss", "active", nil),
 			}, nil), cfg)
 			target := lane
 			target.SlingQuery = tc.slingQuery

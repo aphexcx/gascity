@@ -7,8 +7,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -356,5 +358,51 @@ func TestSlingConvoyWhollyFailedStaysAnError(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "2/2 children failed") {
 		t.Fatalf("body = %s, want the per-child failure summary", rec.Body.String())
+	}
+}
+
+// A reassign releases a convoy's child whose route and molecule it leaves alone.
+// The release is done, so the answer names it and is a partial result, also when
+// nothing was routed and another child was refused.
+func TestSlingConvoyReassignNamesAReleasedChildBesideARefusedOne(t *testing.T) {
+	h, state := newSlingTestServer(t)
+	store := state.stores["myrig"]
+	formula, formulaDir := "code-review", t.TempDir()
+	if err := os.WriteFile(filepath.Join(formulaDir, formula+".toml"), []byte("formula = \"code-review\"\nversion = 1\n\n[[steps]]\nid = \"review\"\ntitle = \"Review\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	state.cfg.FormulaLayers.City = []string{formulaDir}
+	state.cfg.Agents[0].DefaultSlingFormula = &formula
+	create := func(b beads.Bead) string {
+		t.Helper()
+		created, err := store.Create(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created.ID
+	}
+	later := time.Now().Add(time.Hour)
+	convoy := create(beads.Bead{Title: "batch", Type: "convoy"})
+	held := create(beads.Bead{Title: "held", Type: "task", Assignee: "mayor", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "myrig/worker"}})
+	refused := create(beads.Bead{Title: "later", Type: "task", DeferUntil: &later})
+	create(beads.Bead{Title: "molecule", Type: "molecule", ParentID: held})
+	for _, child := range []string{held, refused} {
+		if err := store.DepAdd(convoy, child, "tracks"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rec, resp := postSlingJSON(t, h, state, `{"target":"myrig/worker","bead":"`+convoy+`","reassign":true}`)
+	if rec.Code != http.StatusOK || resp.Status != SlingStatusPartial {
+		t.Fatalf("status = %d %q, want 200 and %q; body = %s", rec.Code, resp.Status, SlingStatusPartial, rec.Body.String())
+	}
+	if want := "released " + held + "; its route to myrig/worker is kept and no new molecule is attached"; !slices.Contains(resp.Warnings, want) {
+		t.Errorf("warnings = %q, want %q", resp.Warnings, want)
+	}
+	if resp.Batch == nil || resp.Batch.Routed != 0 || resp.Batch.Failed != 1 || len(resp.Batch.Failures) != 1 || resp.Batch.Failures[0].BeadID != refused {
+		t.Errorf("batch = %+v, want the one failure, %s", resp.Batch, refused)
+	}
+	if got, err := store.Get(held); err != nil || got.Assignee != "" {
+		t.Errorf("%s = %+v, %v, want it released", held, got, err)
 	}
 }

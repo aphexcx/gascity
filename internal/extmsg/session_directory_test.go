@@ -61,7 +61,7 @@ func TestSessionDirectorySplitKeepsExtmsgRecordsInMessaging(t *testing.T) {
 	}
 	newID := respawn(t, sessionsStore, oldID, "gc-split")
 
-	stats, err := ReapStaleBindingsWithSessionDirectory(context.Background(), messaging, directory, testNow())
+	stats, err := ReapStaleBindingsWithSessionDirectory(context.Background(), messaging, directory, nil, testNow())
 	if err != nil {
 		t.Fatalf("ReapStaleBindingsWithSessionDirectory: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestSessionDirectorySplitHealsParticipantsInMessaging(t *testing.T) {
 	}
 	newID := respawn(t, sessionsStore, oldID, "gc-participant")
 
-	stats, err := ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, directory)
+	stats, err := ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, directory, nil)
 	if err != nil {
 		t.Fatalf("ReapStaleParticipantsWithSessionDirectory: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestSessionDirectorySameStorePreservesBindingReap(t *testing.T) {
 		t.Fatalf("Bind: %v", err)
 	}
 	newID := respawn(t, store, oldID, "gc-same-store")
-	stats, err := ReapStaleBindingsWithSessionDirectory(context.Background(), store, directory, testNow())
+	stats, err := ReapStaleBindingsWithSessionDirectory(context.Background(), store, directory, nil, testNow())
 	if err != nil {
 		t.Fatalf("ReapStaleBindingsWithSessionDirectory: %v", err)
 	}
@@ -289,7 +289,7 @@ func TestBindingReaperPropagatesSessionDirectoryFailureWithoutMessagingMutation(
 	before := snapshotMessagingRows(t, messaging)
 	directory.err = unsafeSessionDirectoryError(sensitiveName, sessionID)
 
-	_, err = ReapStaleBindingsWithSessionDirectory(context.Background(), messaging, directory, testNow())
+	_, err = ReapStaleBindingsWithSessionDirectory(context.Background(), messaging, directory, nil, testNow())
 
 	requireSessionDirectoryFailure(t, err, "resolve stale binding live session", sensitiveName, sessionID)
 	requireMessagingRowsUnchanged(t, messaging, before)
@@ -300,7 +300,7 @@ func TestParticipantReaperPropagatesSessionDirectoryFailureWithoutMessagingMutat
 	before := snapshotMessagingRows(t, messaging)
 	directory.err = unsafeSessionDirectoryError(sensitiveName, sessionID)
 
-	_, err := ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, directory)
+	_, err := ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, directory, nil)
 
 	requireSessionDirectoryFailure(t, err, "resolve stale participant live session", sensitiveName, sessionID)
 	requireMessagingRowsUnchanged(t, messaging, before)
@@ -334,7 +334,7 @@ func TestReapersRejectMissingSessionDirectoryWithoutMessagingMutation(t *testing
 			}
 			before := snapshotMessagingRows(t, messaging)
 
-			_, err = ReapStaleBindingsWithSessionDirectory(context.Background(), messaging, test.directory, testNow())
+			_, err = ReapStaleBindingsWithSessionDirectory(context.Background(), messaging, test.directory, nil, testNow())
 
 			if err == nil || !strings.Contains(err.Error(), "sessions directory") {
 				t.Fatalf("ReapStaleBindingsWithSessionDirectory() error = %v, want missing Sessions authority", err)
@@ -346,7 +346,7 @@ func TestReapersRejectMissingSessionDirectoryWithoutMessagingMutation(t *testing
 			_, messaging, _, _, _ := sessionDirectoryGroupFixture(t)
 			before := snapshotMessagingRows(t, messaging)
 
-			_, err := ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, test.directory)
+			_, err := ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, test.directory, nil)
 
 			if err == nil || !strings.Contains(err.Error(), "sessions directory") {
 				t.Fatalf("ReapStaleParticipantsWithSessionDirectory() error = %v, want missing Sessions authority", err)
@@ -379,7 +379,7 @@ func TestReapersRedactWrappedPersistenceFailures(t *testing.T) {
 		newID := respawn(t, sessionsStore, oldID, sensitiveName)
 		messaging.err = unsafeMessagingPersistenceError(sensitiveName, oldID, newID)
 
-		_, err = ReapStaleBindingsWithSessionDirectory(context.Background(), messaging, directory, testNow())
+		_, err = ReapStaleBindingsWithSessionDirectory(context.Background(), messaging, directory, nil, testNow())
 
 		requireRedactedExtmsgError(t, err, errTestMessagingPersistence, "reassign stale session bindings", sensitiveName, oldID, newID)
 	})
@@ -389,7 +389,7 @@ func TestReapersRedactWrappedPersistenceFailures(t *testing.T) {
 		newID := respawn(t, sessionsStore, oldID, sensitiveName)
 		messaging.err = unsafeMessagingPersistenceError(sensitiveName, oldID, newID)
 
-		_, err := ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, directory)
+		_, err := ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, directory, nil)
 
 		requireRedactedExtmsgError(t, err, errTestMessagingPersistence, "reassign stale session participants", sensitiveName, oldID, newID)
 	})
@@ -409,7 +409,7 @@ func TestReapersRedactWrappedPersistenceFailures(t *testing.T) {
 		}
 		messaging.err = unsafeMessagingPersistenceError(sensitiveName, oldID, newID)
 
-		_, err = ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, directory)
+		_, err = ReapStaleParticipantsWithSessionDirectory(context.Background(), messaging, directory, nil)
 
 		requireRedactedExtmsgError(t, err, errTestMessagingPersistence, "finish pending stale session participant cleanup", sensitiveName, oldID, newID)
 	})

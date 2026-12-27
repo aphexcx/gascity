@@ -121,11 +121,14 @@ func TestHookCommandsFindGC(t *testing.T) {
 		wantArgs map[string][]string
 	}{
 		{"claude", claude, "/bin/sh", map[string][]string{
-			"hooks.PreCompact[0].hooks[0]":       {"handoff", "--auto", "context cycle"},
-			"hooks.SessionStart[0].hooks[0]":     {"prime", "--hook", "--hook-format", "codex"},
-			"hooks.SessionStart[1].hooks[0]":     {"hook", "run", "--timeout", "5s", "--timeout-exit-code", "0", "--optional-pack", "--", "slack", "context-reset"},
-			"hooks.UserPromptSubmit[0].hooks[0]": nudge,
-			"hooks.UserPromptSubmit[0].hooks[1]": mail,
+			"hooks.PostToolUse[0].hooks[0]":        {"nudge", "drain", "--tool-hook"},
+			"hooks.PostToolUseFailure[0].hooks[0]": {"nudge", "drain", "--tool-hook"},
+			"hooks.PreCompact[0].hooks[0]":         {"handoff", "--auto", "context cycle"},
+			"hooks.SessionStart[0].hooks[0]":       {"prime", "--hook", "--hook-format", "codex"},
+			"hooks.SessionStart[1].hooks[0]":       {"hook", "run", "--timeout", "5s", "--timeout-exit-code", "0", "--optional-pack", "--", "slack", "context-reset"},
+			"hooks.Stop[0].hooks[0]":               {"nudge", "drain", "--tool-hook"},
+			"hooks.UserPromptSubmit[0].hooks[0]":   nudge,
+			"hooks.UserPromptSubmit[0].hooks[1]":   mail,
 		}},
 		{"codex", readOverlayFile(t, "overlay/per-provider/codex/.codex/hooks.json"), "/bin/sh", map[string][]string{
 			"hooks.PreCompact[0].hooks[0]":       {"handoff", "--auto", "--hook-format", "codex", "context cycle"},
@@ -185,6 +188,12 @@ func TestHookCommandsFindGC(t *testing.T) {
 	second := standIn("second", 0o755)
 	standIn("home/go/bin", 0o755)
 
+	// A tool hook calls gc only when a message waits for its session.
+	if err := os.WriteFile(filepath.Join(folder(".gc/tool-context"), "gc-1@0001-a.ready"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	messageWaits := []string{"GC_TOOL_CONTEXT=1", "GC_CITY_PATH=" + root, "GC_SESSION_ID=gc-1"}
+
 	twoOnPath := []string{
 		"PATH=" + filepath.Dir(first) + string(os.PathListSeparator) + filepath.Dir(second),
 		"HOME=" + filepath.Join(root, "home"),
@@ -225,7 +234,7 @@ func TestHookCommandsFindGC(t *testing.T) {
 					}
 					var stderr bytes.Buffer
 					cmd := exec.Command(template.shell, "-c", line.Command)
-					cmd.Env = tc.env
+					cmd.Env = slices.Concat(tc.env, messageWaits)
 					cmd.Dir = root
 					cmd.Stderr = &stderr
 					runErr := cmd.Run()
@@ -345,7 +354,8 @@ func hookCommandShapeFaults(command string) []string {
 	if rest == body {
 		faults = append(faults, "does not call "+managedGCBinInvocation)
 	}
-	if plainGC.MatchString(rest) {
+	// The city's folder of that name is no call.
+	if plainGC.MatchString(strings.ReplaceAll(rest, "/.gc/", "/")) {
 		faults = append(faults, "calls plain gc")
 	}
 	return faults

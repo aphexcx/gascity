@@ -100,7 +100,10 @@ func TestRecoverManagedDoltRefusesProviderOwnedScopesBeforeLifecycleOps(t *testi
 			tc.setup(t, city)
 			var calls []string
 			ops := managedDoltRecoveryOps{
-				queryProbe: func(string, string, string) error { calls = append(calls, "query"); return errors.New("unavailable") },
+				queryProbe: func(string, string, string, time.Duration) error {
+					calls = append(calls, "query")
+					return errors.New("unavailable")
+				},
 				healthCheck: func(string, string, string) (managedDoltSQLHealthReport, error) {
 					calls = append(calls, "health")
 					return managedDoltSQLHealthReport{}, nil
@@ -422,7 +425,7 @@ func TestRecoverManagedDoltProcessWithOps(t *testing.T) {
 			cityPath := t.TempDir()
 			var gotOps []string
 			ops := managedDoltRecoveryOps{
-				queryProbe: func(host, port, user string) error {
+				queryProbe: func(host, port, user string, _ time.Duration) error {
 					gotOps = append(gotOps, fmt.Sprintf("query host=%s port=%s user=%s", host, port, user))
 					return queryErr
 				},
@@ -667,7 +670,7 @@ func TestRecoverManagedDoltDecisionDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		done := make(chan struct{})
 		ops := managedDoltRecoveryOps{
-			queryProbe: func(string, string, string) error {
+			queryProbe: func(string, string, string, time.Duration) error {
 				defer close(done)
 				<-time.After(time.Minute)
 				return context.DeadlineExceeded
@@ -696,7 +699,7 @@ func TestRecoverManagedDoltTimeoutThenRefusal(t *testing.T) {
 
 	var calls []string
 	ops := managedDoltRecoveryOps{
-		queryProbe: func(string, string, string) error { return context.DeadlineExceeded },
+		queryProbe: func(string, string, string, time.Duration) error { return context.DeadlineExceeded },
 		healthCheck: func(string, string, string) (managedDoltSQLHealthReport, error) {
 			return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "false"}, nil
 		},
@@ -736,7 +739,8 @@ type busyRecoveryFixture struct {
 	owned       func(int, managedDoltRuntimeLayout) (bool, error)
 	sql         *sqlAnswers // below the recovery's own probes, when a test asks for them
 
-	probes       atomic.Int64  // in the last attempt
+	probes       atomic.Int64  // plain queries in the last attempt
+	checks       atomic.Int64  // health checks in the last attempt
 	stoppedAfter time.Duration // into the last attempt, zero without a stop
 }
 
@@ -774,7 +778,7 @@ type recoveryScript struct {
 	otherPort  probeAnswer // what any port but the fixture's answers
 	queryErrs  []error     // one per query probe, the last repeating
 	readOnly   string
-	healthErr  error // of the write check
+	healthErr  error // of the write check, at the write itself
 	stopErr    error
 	startErr   error
 	restartErr error // health check after a start that succeeded
@@ -790,7 +794,9 @@ func nextAnswer(calls *atomic.Int64, answers []error) error {
 
 // sqlAnswers stands below the recovery's own probes, at the SQL helpers that
 // the real health check calls. Each helper gives one answer per call, the last
-// repeating, and takes its time on the test's clock.
+// repeating, and takes its time on the test's clock, a query no more than its
+// limit. A write check that failed at the write itself answers a
+// managedDoltWriteError. Any other error came before the write.
 type sqlAnswers struct {
 	queryErrs, writeErrs               []error
 	queryTakes, writeTakes, countTakes time.Duration
@@ -806,11 +812,15 @@ func (f *busyRecoveryFixture) probeWith(t *testing.T, a *sqlAnswers) {
 	t.Cleanup(func() {
 		managedDoltQueryProbeDirectFn, managedDoltReadOnlyStateDirectFn, managedDoltConnectionCountDirectFn = oldQuery, oldWrite, oldCount
 	})
-	managedDoltQueryProbeDirectFn = func(string, string, string) error {
+	managedDoltQueryProbeDirectFn = func(_, _, _ string, limit time.Duration) error {
 		if a.restarted.Load() {
 			return nil
 		}
 		err := nextAnswer(&a.queries, a.queryErrs)
+		if a.queryTakes > limit {
+			<-time.After(limit)
+			return context.DeadlineExceeded
+		}
 		<-time.After(a.queryTakes)
 		return err
 	}
@@ -838,6 +848,7 @@ func (f *busyRecoveryFixture) probeWith(t *testing.T, a *sqlAnswers) {
 // the recovery gave up on goes on beside it, so the script never changes.
 func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltRecoverReport, error) {
 	f.probes.Store(0)
+	f.checks.Store(0)
 	f.stoppedAfter = 0
 	if s.port == 0 {
 		s.port = f.port
@@ -846,7 +857,7 @@ func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltReco
 	var restarted atomic.Bool
 	began := time.Now()
 	ops := managedDoltRecoveryOps{
-		queryProbe: func(_, port, _ string) error {
+		queryProbe: func(_, port, _ string, _ time.Duration) error {
 			defer func() { <-time.After(s.queryTakes) }()
 			if port != strconv.Itoa(f.port) && s.otherPort != (probeAnswer{}) {
 				return s.otherPort.err
@@ -861,7 +872,11 @@ func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltReco
 			if port != strconv.Itoa(f.port) && s.otherPort != (probeAnswer{}) {
 				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: s.otherPort.readOnly}, nil
 			}
-			return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: s.readOnly}, s.healthErr
+			f.checks.Add(1)
+			if s.healthErr != nil {
+				return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: "unknown"}, managedDoltWriteError{s.healthErr}
+			}
+			return managedDoltSQLHealthReport{QueryReady: true, ReadOnly: s.readOnly}, nil
 		},
 		stop: func(string, string) (managedDoltStopReport, error) {
 			calls = append(calls, "stop")
@@ -887,10 +902,15 @@ func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltReco
 	}
 	if f.sql != nil {
 		own, start := defaultManagedDoltRecoveryOps(), ops.start
-		ops.healthCheck = own.healthCheck
-		ops.queryProbe = func(host, port, user string) error {
+		ops.healthCheck = func(host, port, user string) (managedDoltSQLHealthReport, error) {
+			if !f.sql.restarted.Load() {
+				f.checks.Add(1)
+			}
+			return own.healthCheck(host, port, user)
+		}
+		ops.queryProbe = func(host, port, user string, limit time.Duration) error {
 			f.probes.Add(1)
-			return own.queryProbe(host, port, user)
+			return own.queryProbe(host, port, user, limit)
 		}
 		ops.start = func(city, host, port, user, logLevel string, timeout time.Duration) (managedDoltStartReport, error) {
 			f.sql.restarted.Store(true)
@@ -929,16 +949,17 @@ func (f *busyRecoveryFixture) checkNoStreak(t *testing.T) {
 	}
 }
 
-// lastProbeCutOff is when the one more probe after a failed write check ends.
-// The recovery itself has 30 s.
-const lastProbeCutOff = 30*time.Second - managedDoltDecisionReserve
+// lastProbeCutOff is when the one more probe after a failed write ends. The
+// recovery itself has 30 s. The number stands here by itself, so that a changed
+// reserve does not move what the tests expect.
+const lastProbeCutOff = 28 * time.Second
 
-// checkStoppedAtCutOff wants the last attempt to have probed twice, and to have
-// stopped the server when it cut the second probe off.
-func (f *busyRecoveryFixture) checkStoppedAtCutOff(t *testing.T) {
+// checkStoppedAfterTwoChecks wants the last attempt to have asked for the write
+// a second time, and to have stopped the server then.
+func (f *busyRecoveryFixture) checkStoppedAfterTwoChecks(t *testing.T, at time.Duration) {
 	t.Helper()
-	if f.probes.Load() != 2 || f.stoppedAfter != lastProbeCutOff {
-		t.Errorf("stopped after %d probes and %v, want one more probe, cut off at %v", f.probes.Load(), f.stoppedAfter, lastProbeCutOff)
+	if f.checks.Load() != 2 || f.stoppedAfter != at {
+		t.Errorf("stopped after %d write checks and %v, want one more check and a stop at %v", f.checks.Load(), f.stoppedAfter, at)
 	}
 }
 
@@ -1004,7 +1025,7 @@ func TestRecoverManagedDoltLastProbeStaysInsideTimeout(t *testing.T) {
 	f.startExpiredStreak(t)
 	synctest.Test(t, func(t *testing.T) {
 		ops := managedDoltRecoveryOps{
-			queryProbe: func(string, string, string) error {
+			queryProbe: func(string, string, string, time.Duration) error {
 				<-time.After(5 * time.Second)
 				return context.DeadlineExceeded
 			},
@@ -1210,7 +1231,7 @@ func TestRecoverManagedDoltSlowFailingHealthCheckIsRestarted(t *testing.T) {
 	f := newBusyRecoveryFixture(t)
 	failing := recoveryScript{
 		queryErrs: []error{nil}, healthErr: errors.New("Error 1105: cannot update manifest"),
-		queryTakes: 4 * time.Second, healthTakes: 12 * time.Second,
+		queryTakes: 4 * time.Second, healthTakes: 14 * time.Second,
 	}
 	synctest.Test(t, func(t *testing.T) {
 		var outcome []string
@@ -1221,7 +1242,7 @@ func TestRecoverManagedDoltSlowFailingHealthCheckIsRestarted(t *testing.T) {
 				if calls != "stop cleanup start publish" || len(outcome) == 0 {
 					t.Fatalf("after %d recoveries: calls=%q, want one restart, and not before the minute", len(outcome), calls)
 				}
-				f.checkStoppedAtCutOff(t)
+				f.checkStoppedAfterTwoChecks(t, lastProbeCutOff)
 				return
 			}
 			outcome = append(outcome, "nothing")
@@ -1270,13 +1291,17 @@ func TestRecoverManagedDoltLastProbeAfterAFailedQueryHasTheWholeTime(t *testing.
 // slowSQLAnswer is just inside the limit of 5 s that each SQL helper has.
 const slowSQLAnswer = 4800 * time.Millisecond
 
+// slowSQLCheckWithoutPassword is a write check of such answers. Without a
+// password it is two calls of the dolt program, with one it is one connection.
+const slowSQLCheckWithoutPassword = 2 * slowSQLAnswer
+
 // checkLeftRunning wants the server published as healthy by the one more probe
 // before a stop, and its streak over.
 func (f *busyRecoveryFixture) checkLeftRunning(t *testing.T, calls string, report managedDoltRecoverReport, err error) {
 	t.Helper()
-	if err != nil || calls != "publish" || f.probes.Load() != 2 || !report.Healthy || report.Restarted {
-		t.Errorf("calls=%q probes=%d stopped after %v report=%+v err=%v, want the server left running after one more probe",
-			calls, f.probes.Load(), f.stoppedAfter, report, err)
+	if err != nil || calls != "publish" || max(f.probes.Load(), f.checks.Load()) != 2 || !report.Healthy || report.Restarted {
+		t.Errorf("calls=%q queries=%d write checks=%d stopped after %v report=%+v err=%v, want the server left running after one more probe",
+			calls, f.probes.Load(), f.checks.Load(), f.stoppedAfter, report, err)
 	}
 	f.checkNoStreak(t)
 }
@@ -1287,7 +1312,7 @@ func TestRecoverManagedDoltSlowWritableServerIsLeftRunning(t *testing.T) {
 	f := newBusyRecoveryFixture(t)
 	f.setStreak(t, managedDoltBusyLimit+time.Second)
 	sql := &sqlAnswers{
-		queryErrs: []error{nil, errors.New("invalid connection"), nil}, writeErrs: []error{nil},
+		queryErrs: []error{errors.New("invalid connection"), nil}, writeErrs: []error{nil},
 		queryTakes: slowSQLAnswer, writeTakes: slowSQLAnswer, countTakes: slowSQLAnswer,
 	}
 	f.probeWith(t, sql)
@@ -1301,27 +1326,26 @@ func TestRecoverManagedDoltSlowWritableServerIsLeftRunning(t *testing.T) {
 	}
 }
 
-// Only a failed write check cuts the last probe short. After any other answer
-// it has all the time that is left, and a server that is healthy at the end of
-// it is left running.
-func TestRecoverManagedDoltLastProbeHasTheWholeTimeWithoutAFailedWriteCheck(t *testing.T) {
+// Only a failed write cuts the last probe short. After any other answer, an
+// error before the write among them, it has all the time that is left, and a
+// server that is healthy at the end of it is left running.
+func TestRecoverManagedDoltLastProbeHasTheWholeTimeWithoutAFailedWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		sql  *sqlAnswers
 	}{
 		{
-			name: "the query of the health check failed",
+			name: "the search for a database failed",
 			sql: &sqlAnswers{
-				queryErrs: []error{nil, errors.New("invalid connection"), nil}, writeErrs: []error{nil},
-				// Without a password the write check is two calls of the dolt program.
-				queryTakes: slowSQLAnswer, writeTakes: 2 * slowSQLAnswer,
+				queryErrs: []error{nil}, writeErrs: []error{errors.New("invalid connection"), nil},
+				queryTakes: slowSQLAnswer, writeTakes: slowSQLCheckWithoutPassword,
 			},
 		},
 		{
 			name: "no database for a write check",
 			sql: &sqlAnswers{
 				queryErrs: []error{nil}, writeErrs: []error{errManagedDoltNoUserDatabase, nil},
-				queryTakes: slowSQLAnswer, writeTakes: slowSQLAnswer,
+				queryTakes: slowSQLAnswer, writeTakes: slowSQLCheckWithoutPassword,
 			},
 		},
 	} {
@@ -1343,37 +1367,105 @@ func TestRecoverManagedDoltLastProbeHasTheWholeTimeWithoutAFailedWriteCheck(t *t
 	}
 }
 
-// A server that answers each query and fails each write check just inside the
-// limit is restarted after the minute, although a second whole answer does not
-// fit into the recovery.
+// writeRefused is a server's own answer to a write.
+var writeRefused = managedDoltWriteError{errors.New("Error 1105: cannot update manifest")}
+
+// A server that answers each query and fails each write just inside the limit
+// is restarted after the minute, on two whole answers when they fit into the
+// recovery and else when the time to decide has come. Nobody asks the new
+// server for its connection count either.
 func TestRecoverManagedDoltSlowFailingWriteCheckIsRestarted(t *testing.T) {
-	f := newBusyRecoveryFixture(t)
-	f.setStreak(t, managedDoltBusyLimit+time.Second)
-	f.probeWith(t, &sqlAnswers{
-		queryErrs: []error{nil}, writeErrs: []error{errors.New("Error 1105: cannot update manifest")},
-		queryTakes: slowSQLAnswer, writeTakes: slowSQLAnswer,
-	})
-	synctest.Test(t, func(t *testing.T) {
-		calls, report, err := f.attempt(recoveryScript{})
-		<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
-		if err != nil || calls != "stop cleanup start publish" || !report.Healthy {
-			t.Fatalf("calls=%q report=%+v err=%v, want a restart", calls, report, err)
-		}
-		f.checkStoppedAtCutOff(t)
-	})
-	f.checkNoStreak(t)
+	for _, tc := range []struct {
+		name       string
+		writeTakes time.Duration
+		wantStop   time.Duration
+	}{
+		{"with a password", slowSQLAnswer, 3 * slowSQLAnswer},
+		{"without a password", slowSQLCheckWithoutPassword, 5 * slowSQLAnswer},
+		{"two answers do not fit", 13 * time.Second, lastProbeCutOff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			f.setStreak(t, managedDoltBusyLimit+time.Second)
+			sql := &sqlAnswers{
+				queryErrs: []error{nil}, writeErrs: []error{writeRefused},
+				queryTakes: slowSQLAnswer, writeTakes: tc.writeTakes,
+			}
+			f.probeWith(t, sql)
+			synctest.Test(t, func(t *testing.T) {
+				calls, report, err := f.attempt(recoveryScript{})
+				<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
+				if err != nil || calls != "stop cleanup start publish" || !report.Healthy {
+					t.Fatalf("calls=%q report=%+v err=%v, want a restart", calls, report, err)
+				}
+				f.checkStoppedAfterTwoChecks(t, tc.wantStop)
+			})
+			f.checkNoStreak(t)
+			if got := sql.counts.Load(); got != 0 {
+				t.Errorf("the recovery asked for the connection count %d times, want never", got)
+			}
+		})
+	}
 }
 
-// A failed write check gets the one more probe as well. A server that passes
-// that one is left running.
-func TestRecoverManagedDoltLastProbeAfterAFailedWriteCheck(t *testing.T) {
-	f := newBusyRecoveryFixture(t)
-	f.setStreak(t, managedDoltBusyLimit+time.Second)
-	f.probeWith(t, &sqlAnswers{
-		queryErrs: []error{nil}, writeErrs: []error{errors.New("Error 1105: cannot update manifest"), nil},
-	})
-	calls, report, err := f.attempt(recoveryScript{})
-	f.checkLeftRunning(t, calls, report, err)
+// A failed write gets the one more probe as well. A server that passes that one
+// is left running, however slow all its answers are.
+func TestRecoverManagedDoltLastProbeAfterAFailedWrite(t *testing.T) {
+	for name, takes := range map[string]struct{ query, write time.Duration }{
+		"at once":                  {0, 0},
+		"slowly, with a password":  {slowSQLAnswer, slowSQLAnswer},
+		"slowly, without password": {slowSQLAnswer, slowSQLCheckWithoutPassword},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			f.setStreak(t, managedDoltBusyLimit+time.Second)
+			f.probeWith(t, &sqlAnswers{
+				queryErrs: []error{nil}, writeErrs: []error{writeRefused, nil},
+				queryTakes: takes.query, writeTakes: takes.write,
+			})
+			synctest.Test(t, func(t *testing.T) {
+				calls, report, err := f.attempt(recoveryScript{})
+				<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
+				f.checkLeftRunning(t, calls, report, err)
+			})
+		})
+	}
+}
+
+// A server that takes longer than a query's own limit, for however many
+// minutes, is slow and not hung as long as it answers the last probe, which
+// waits longer. One that does not answer then either is restarted.
+func TestRecoverManagedDoltSlowQueryIsNotHung(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		queryTakes time.Duration
+		writeErrs  []error
+		wantCalls  string
+		wantBusy   bool
+		wantStop   time.Duration
+	}{
+		{"slow and writable", 14 * time.Second, []error{nil}, "publish", false, 0},
+		{"slow, and the write runs out of time", 14 * time.Second, []error{managedDoltWriteError{context.DeadlineExceeded}}, "", true, 0},
+		{"hung", time.Hour, []error{nil}, "stop cleanup start publish", false, 20 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBusyRecoveryFixture(t)
+			f.setStreak(t, managedDoltBusyLimit+time.Second)
+			f.probeWith(t, &sqlAnswers{
+				queryErrs: []error{nil}, writeErrs: tc.writeErrs,
+				queryTakes: tc.queryTakes, writeTakes: slowSQLAnswer,
+			})
+			synctest.Test(t, func(t *testing.T) {
+				calls, report, err := f.attempt(recoveryScript{})
+				<-time.After(time.Minute) // Let a late answer return inside the virtual clock.
+				if calls != tc.wantCalls || report.Busy != tc.wantBusy || f.probes.Load() != 2 || f.stoppedAfter != tc.wantStop {
+					t.Errorf("calls=%q queries=%d stopped after %v report=%+v err=%v, want %q after two queries, busy %t, a stop at %v",
+						calls, f.probes.Load(), f.stoppedAfter, report, err, tc.wantCalls, tc.wantBusy, tc.wantStop)
+				}
+			})
+			f.checkNoStreak(t)
+		})
+	}
 }
 
 // slowLookTimeout is a health check's own time-out. The recovery looks at it
@@ -1395,38 +1487,61 @@ func (e slowLookTimeout) As(any) bool {
 	return false
 }
 
-// The recovery's time can end anywhere in its decision about a server that
-// answered the query, in the first probe or in the one more before a stop.
-// Either the server counts as alive, and its busy minute is over, or the end
-// came first, and nothing is decided. It is never reported as busy with the old
-// streak left on disk.
+// timedDecision is a recovery that decides about a server which answered the
+// query, in the first probe or in the one more before a stop.
+type timedDecision struct {
+	probe     string
+	queryErrs []error
+	streakAge time.Duration
+}
+
+var timedDecisions = []timedDecision{
+	{"first probe", []error{nil}, managedDoltBusyLimit / 2},
+	{"last probe", []error{context.DeadlineExceeded, nil}, 2 * managedDoltBusyLimit},
+}
+
+// endAt lets the recovery's time end inside the given look at the health check's
+// error, at none for zero. It returns how many looks there were, and whether the
+// server was reported as busy. Either it counts as alive, and its busy minute is
+// over, or the end came first, and nothing is decided. It is never reported as
+// busy with the old streak left on disk.
+func (d timedDecision) endAt(t *testing.T, look int64) (looks int64, busy bool) {
+	t.Helper()
+	f := newBusyRecoveryFixture(t)
+	streak := f.setStreak(t, d.streakAge)
+	seen := new(atomic.Int64)
+	synctest.Test(t, func(t *testing.T) {
+		calls, report, err := f.attempt(recoveryScript{queryErrs: d.queryErrs, healthErr: slowLookTimeout{seen, look}})
+		if calls != "" || err == nil {
+			t.Fatalf("calls=%q report=%+v err=%v, want nothing done", calls, report, err)
+		}
+		busy = report.Busy
+		if busy {
+			streak = ""
+		}
+		f.checkStreak(t, streak)
+	})
+	return seen.Load(), busy
+}
+
+// The recovery's time can end anywhere in its decision (endAt).
 func TestRecoverManagedDoltTimeEndsDuringTheDecision(t *testing.T) {
+	for _, d := range timedDecisions {
+		looks, _ := d.endAt(t, 0)
+		for look := int64(1); look <= looks; look++ {
+			t.Run(fmt.Sprintf("%s, look %d", d.probe, look), func(t *testing.T) { d.endAt(t, look) })
+		}
+	}
+}
+
+// Both outcomes occur among these looks, so the test above sees each of them.
+func TestRecoverManagedDoltTimeEndsBeforeOrAfterTheDecision(t *testing.T) {
 	outcomes := map[bool]int{}
-	for _, tc := range []struct {
-		probe     string
-		queryErrs []error
-		streakAge time.Duration
-	}{
-		{"first probe", []error{nil}, managedDoltBusyLimit / 2},
-		{"last probe", []error{context.DeadlineExceeded, nil}, 2 * managedDoltBusyLimit},
-	} {
-		for slow, looks := int64(1), new(atomic.Int64); looks.Load() >= slow-1; slow++ {
-			looks.Store(0)
-			t.Run(fmt.Sprintf("%s, look %d", tc.probe, slow), func(t *testing.T) {
-				f := newBusyRecoveryFixture(t)
-				streak := f.setStreak(t, tc.streakAge)
-				synctest.Test(t, func(t *testing.T) {
-					calls, report, err := f.attempt(recoveryScript{queryErrs: tc.queryErrs, healthErr: slowLookTimeout{looks, slow}})
-					if calls != "" || err == nil {
-						t.Fatalf("calls=%q report=%+v err=%v, want nothing done", calls, report, err)
-					}
-					outcomes[report.Busy]++
-					if report.Busy {
-						streak = ""
-					}
-					f.checkStreak(t, streak)
-				})
-			})
+	for _, d := range timedDecisions {
+		looks, _ := d.endAt(t, 0)
+		for look := int64(1); look <= looks; look++ {
+			_, busy := d.endAt(t, look)
+			outcomes[busy]++
 		}
 	}
 	if outcomes[true] == 0 || outcomes[false] == 0 {
@@ -1574,7 +1689,7 @@ func TestRecoverManagedDoltFoundServerEndsBusyStreak(t *testing.T) {
 			}
 			oldProbe := managedDoltQueryProbeDirectFn
 			t.Cleanup(func() { managedDoltQueryProbeDirectFn = oldProbe })
-			managedDoltQueryProbeDirectFn = func(string, string, string) error { return nil }
+			managedDoltQueryProbeDirectFn = func(string, string, string, time.Duration) error { return nil }
 
 			script := recoveryScript{queryErrs: []error{errors.New("probed the requested port")}}
 			if road == "on another port" {
@@ -1584,7 +1699,7 @@ func TestRecoverManagedDoltFoundServerEndsBusyStreak(t *testing.T) {
 					t.Fatalf("take lifecycle lock: locked=%t, err=%v", locked, err)
 				}
 				// The other lifecycle operation ends as its server answers.
-				managedDoltQueryProbeDirectFn = func(string, string, string) error {
+				managedDoltQueryProbeDirectFn = func(string, string, string, time.Duration) error {
 					releaseManagedDoltLifecycleLock(lock)
 					return nil
 				}
@@ -1655,7 +1770,7 @@ func TestRecoverManagedDolt_SkipsRestartWhenProbeHealthy(t *testing.T) {
 		managedDoltConnectionCountDirectFn = oldConnCount
 	})
 
-	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
+	managedDoltQueryProbeDirectFn = func(_, _, _ string, _ time.Duration) error { return nil }
 	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) { return "false", nil }
 	managedDoltConnectionCountDirectFn = func(_, _, _ string) (string, error) { return "5", nil }
 
@@ -1700,7 +1815,7 @@ func TestRecoverManagedDolt_ProceedsWhenReadOnly(t *testing.T) {
 		managedDoltPreflightCleanupFn = oldPreflight
 	})
 
-	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
+	managedDoltQueryProbeDirectFn = func(_, _, _ string, _ time.Duration) error { return nil }
 	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) { return "true", nil }
 	managedDoltConnectionCountDirectFn = func(_, _, _ string) (string, error) { return "5", nil }
 	managedDoltPreflightCleanupFn = func(_ string) error {
@@ -1730,7 +1845,7 @@ func TestRecoverManagedDolt_ProceedsWhenProbeUnreachable(t *testing.T) {
 		managedDoltPreflightCleanupFn = oldPreflight
 	})
 
-	managedDoltQueryProbeDirectFn = func(_, _, _ string) error {
+	managedDoltQueryProbeDirectFn = func(_, _, _ string, _ time.Duration) error {
 		return fmt.Errorf("connection refused")
 	}
 	managedDoltPreflightCleanupFn = func(_ string) error {
@@ -1760,7 +1875,7 @@ func TestRecoverManagedDolt_ProceedsWhenReadOnlyUnknown(t *testing.T) {
 		managedDoltPreflightCleanupFn = oldPreflight
 	})
 
-	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
+	managedDoltQueryProbeDirectFn = func(_, _, _ string, _ time.Duration) error { return nil }
 	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) {
 		return "unknown", errManagedDoltNoUserDatabase
 	}
@@ -1793,7 +1908,7 @@ func TestRecoverManagedDolt_ProceedsWhenHealthCheckErrors(t *testing.T) {
 		managedDoltPreflightCleanupFn = oldPreflight
 	})
 
-	managedDoltQueryProbeDirectFn = func(_, _, _ string) error { return nil }
+	managedDoltQueryProbeDirectFn = func(_, _, _ string, _ time.Duration) error { return nil }
 	managedDoltReadOnlyStateDirectFn = func(_, _, _ string) (string, error) {
 		return "", fmt.Errorf("broken pipe")
 	}

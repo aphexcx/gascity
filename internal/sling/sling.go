@@ -60,8 +60,8 @@ type SlingOpts struct {
 	DryRun        bool
 	// Reassign releases held work before routing: it clears the assignee,
 	// reopens deferred or blocked beads, and clears a park and the ended run's
-	// record (RunRecordMetadataKeys), whose old values it keeps in
-	// beadmeta.ReassignLogMetadataKey.
+	// record (RunRecordMetadataKeys). It keeps the old assignee and the record's
+	// old values in beadmeta.ReassignLogMetadataKey.
 	// An in_progress claim must be released by its owner first.
 	Reassign bool
 	// InlineText is set only by the CLI path for ad-hoc task text. API
@@ -237,6 +237,7 @@ type SlingResult struct {
 	MetadataErrors []string // non-fatal metadata write failures
 	BeadWarnings   []string // pre-flight bead state warnings
 	Released       []string // tickets a --reassign released although their sling then failed
+	ReleasedKept   []string // tickets a --reassign released whose route and molecule stay (also in BeadWarnings)
 	Deprecations   []string // deprecated formula constructs (graph.v2 issue alias)
 
 	// Batch fields (populated by DoSlingBatch).

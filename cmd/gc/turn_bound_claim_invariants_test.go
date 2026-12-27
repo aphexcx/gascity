@@ -311,6 +311,7 @@ func jsonCommandStrings(raw string) []string {
 // GC_BIN; the check reads both as "gc".
 func gcHookOccurrences(command string) []string {
 	command = strings.ReplaceAll(command, `\"${GC_BIN:-gc}\"`, "gc")
+	command = strings.ReplaceAll(command, `\"${GC_BIN-gc}\"`, "gc")
 	var out []string
 	for idx := 0; ; {
 		at := strings.Index(command[idx:], "gc ")
