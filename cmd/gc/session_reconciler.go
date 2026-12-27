@@ -1952,6 +1952,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		preserveNamed := !desired && (isKnownStateInfo(info) || isDrainAckStopPendingInfo(info)) &&
 			preserveConfiguredNamedSessionBeadInfo(info, cfg, cityName)
 		var preservedTP TemplateParams
+		staleTrigger := false
 		if preserveNamed {
 			// #3630: a configured named spec is positive control-plane evidence,
 			// whatever its template and its runtime say. Reset any suspend-drain
@@ -1968,18 +1969,17 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			for k := range orderedIDs {
 				preservedInfos[k] = infoByID[orderedIDs[k]]
 			}
-			var preservedInfo sessionpkg.Info
+			// The template carries nothing of a stale trigger stamp
+			// (gascity#4373). The row keeps the stamp until the pass has come past
+			// the exits below that end it without the template: by the next pass
+			// the ticket can be workable again.
+			var judged sessionpkg.Info
 			var preserveErr error
-			preservedTP, preservedInfo, preserveErr = resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, preservedInfos, info, clk, stderr)
-			// The resolver may have durably cleared a stale trigger stamp
-			// (bindNamedSessionTriggerBead, gascity#4373). Advance the snapshot
-			// with the post-write Info (Step 6d, group 1) so the rest of this
-			// tick — including checkRateLimitStability's fold below — reads the
-			// cleared cluster instead of re-persisting the stamp.
-			// info == infoByID[id] here (pre-heal), so both advance together.
-			info = tick.set(id, preservedInfo)
+			preservedTP, judged, preserveErr = resolveNamedSessionTemplateBoundBy(judgeNamedSessionTrigger, cityPath, cityName, cfg, sp, store, preservedInfos, info, clk, stderr)
+			staleTrigger = judged.TriggerBeadID != info.TriggerBeadID
 			if preserveErr != nil {
 				unresolvedNamed = append(unresolvedNamed, id)
+				dt.noteUnresolvedRun(id, info.InstanceToken)
 				fmt.Fprintf(stderr, "session reconciler: resolve preserved named session %s: %v\n", name, preserveErr) //nolint:errcheck
 				if trace != nil {
 					template := normalizedSessionTemplateInfo(info, cfg)
@@ -2189,6 +2189,14 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				rlNextNamed  sessionpkg.Info
 			)
 			if preserveNamed {
+				if staleTrigger {
+					// Judged again at the write. Advance the snapshot with the
+					// post-write Info (Step 6d, group 1) so the rest of this tick —
+					// including checkRateLimitStability's fold just below — reads the
+					// cleared cluster instead of re-persisting the stamp.
+					// info == infoByID[id] here (pre-heal), so both advance together.
+					info = tick.set(id, clearStaleNamedSessionTrigger(store, info, cityName, stderr))
+				}
 				obs, obsErr := workerObserveSessionTargetWithRuntimeHintsWithConfig(cityPath, store, sp, cfg, id, preservedTP.Hints.ProcessNames)
 				if obsErr != nil {
 					fmt.Fprintf(stderr, "session reconciler: skipping preserved named lifecycle reconciliation of '%s': liveness observation failed: %v\n", name, obsErr) //nolint:errcheck
@@ -2739,6 +2747,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 		if alive {
 			turns.sawUp(tp.TemplateName, name)
+			dt.clearUnresolvedRun(id)
 		}
 		peek := cachedSessionPeek(cityPath, store, sp, cfg, id, tp.Hints.ProcessNames)
 		if running && !alive {
@@ -3369,7 +3378,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 
 		// Consume the wake stamp on the same snapshot used by the wake decision.
 		facts := sessionExitFactsInfo(infoByID[id], cfg, alive, dt, clk, reconcileOpts.controllerStartedAt)
-		exitInfo, exit := checkSessionExit(infoByID[id], cfg, facts, sessFront, clk)
+		checkExit := checkSessionExit
+		if dt.wasUnresolvedRun(id, infoByID[id].InstanceToken) {
+			checkExit = checkLateSessionExit
+		}
+		exitInfo, exit := checkExit(infoByID[id], cfg, facts, sessFront, clk)
 		tick.set(id, exitInfo)
 		if exit == sessionpkg.ExitRapidCrash || exit == sessionpkg.ExitChurn {
 			continue
@@ -4827,6 +4840,45 @@ func resolvePreservedConfiguredNamedSessionTemplate(
 	clk clock.Clock,
 	stderr io.Writer,
 ) (TemplateParams, sessionpkg.Info, error) {
+	return resolveNamedSessionTemplateBoundBy(clearStaleNamedSessionTrigger, cityPath, cityName, cfg, sp, store, openInfos, info, clk, stderr)
+}
+
+// namedTriggerBinder returns info as the template is to see it: without a trigger
+// stamp whose target is no longer workable.
+type namedTriggerBinder func(store beads.Store, info sessionpkg.Info, cityName string, stderr io.Writer) sessionpkg.Info
+
+// clearStaleNamedSessionTrigger is the namedTriggerBinder that also clears the
+// stamp in the store. When the write fails it says so and the stamp stands.
+func clearStaleNamedSessionTrigger(store beads.Store, info sessionpkg.Info, cityName string, stderr io.Writer) sessionpkg.Info {
+	bound, err := bindNamedSessionTriggerBead(store, info, cityName)
+	if err != nil {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "session reconciler: named session %s trigger bead %s: %v (continuing with existing stamp)\n", namedSessionIdentityInfo(info), info.TriggerBeadID, err) //nolint:errcheck
+		}
+		return info
+	}
+	return bound
+}
+
+// judgeNamedSessionTrigger is the namedTriggerBinder that leaves the store as it is.
+func judgeNamedSessionTrigger(store beads.Store, info sessionpkg.Info, cityName string, _ io.Writer) sessionpkg.Info {
+	return info.ApplyPatch(staleNamedTriggerPatch(store, info, cityName))
+}
+
+// resolveNamedSessionTemplateBoundBy is the body of
+// resolvePreservedConfiguredNamedSessionTemplate with the treatment of a stale
+// trigger stamp left to bind.
+func resolveNamedSessionTemplateBoundBy(
+	bind namedTriggerBinder,
+	cityPath, cityName string,
+	cfg *config.City,
+	sp runtime.Provider,
+	store beads.Store,
+	openInfos []sessionpkg.Info,
+	info sessionpkg.Info,
+	clk clock.Clock,
+	stderr io.Writer,
+) (TemplateParams, sessionpkg.Info, error) {
 	if cityPath == "" {
 		cityPath = "."
 	}
@@ -4840,13 +4892,7 @@ func resolvePreservedConfiguredNamedSessionTemplate(
 	}
 	bp := newAgentBuildParams(cityName, cityPath, cfg, sp, clk.Now().UTC(), store, stderr)
 	bp.sessionBeads = newSessionBeadSnapshotFromInfos(openInfos)
-	if bound, bindErr := bindNamedSessionTriggerBead(store, info, cityName); bindErr != nil {
-		if stderr != nil {
-			fmt.Fprintf(stderr, "session reconciler: named session %s trigger bead %s: %v (continuing with existing stamp)\n", identity, info.TriggerBeadID, bindErr) //nolint:errcheck
-		}
-	} else {
-		info = bound
-	}
+	info = bind(store, info, cityName, stderr)
 	fpExtra := buildFingerprintExtra(spec.Agent)
 	tp, err := resolveTemplateForSessionBeadInfo(bp, spec.Agent, identity, fpExtra, info)
 	if err != nil {

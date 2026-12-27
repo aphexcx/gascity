@@ -82,6 +82,7 @@ type drainTracker struct {
 	zombieCrashes    map[string]bool            // session bead ID -> zombie-process session.crashed event emitted
 	suspendDeferrals map[string]int             // session bead ID -> consecutive ticks a named session has been suspend-drain-eligible with its spec absent (#3630)
 	liveClaimVetoes  map[string]string          // session bead ID -> claimed work bead ID whose live claim last vetoed a demand-class drain (log-once dedupe)
+	unresolvedRuns   map[string]string          // session bead ID -> instance token of the run a pass left alone because its template did not resolve
 	idleProbeCursor  int
 	pass             uint64 // reconcile passes ended; a probe launched during the current pass carries this value
 }
@@ -94,6 +95,7 @@ func newDrainTracker() *drainTracker {
 		zombieCrashes:    make(map[string]bool),
 		suspendDeferrals: make(map[string]int),
 		liveClaimVetoes:  make(map[string]string),
+		unresolvedRuns:   make(map[string]string),
 	}
 }
 
@@ -164,6 +166,43 @@ func (dt *drainTracker) clearLiveClaimVeto(beadID string) {
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
 	delete(dt.liveClaimVetoes, beadID)
+}
+
+// noteUnresolvedRun records that a pass left the session alone because its
+// template did not resolve. The instance token names the run: the next wake mints
+// another, and the note no longer holds.
+func (dt *drainTracker) noteUnresolvedRun(beadID, instanceToken string) {
+	if dt == nil {
+		return
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	if dt.unresolvedRuns == nil {
+		dt.unresolvedRuns = make(map[string]string)
+	}
+	dt.unresolvedRuns[beadID] = instanceToken
+}
+
+// wasUnresolvedRun reports whether a pass has left this run of the session alone
+// since the session was last seen alive.
+func (dt *drainTracker) wasUnresolvedRun(beadID, instanceToken string) bool {
+	if dt == nil {
+		return false
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	token, ok := dt.unresolvedRuns[beadID]
+	return ok && token == instanceToken
+}
+
+// clearUnresolvedRun forgets the note once a pass has seen the session alive.
+func (dt *drainTracker) clearUnresolvedRun(beadID string) {
+	if dt == nil {
+		return
+	}
+	dt.mu.Lock()
+	defer dt.mu.Unlock()
+	delete(dt.unresolvedRuns, beadID)
 }
 
 // clearSuspendDeferral resets the deferral counter once a named session's spec

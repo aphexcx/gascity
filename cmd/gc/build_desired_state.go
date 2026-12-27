@@ -3983,8 +3983,19 @@ func namedTriggerRefIsSameStore(storeRef, cityName string) bool {
 	}
 }
 
-// bindNamedSessionTriggerBead clears a named session's trigger stamp when its
-// stamped target is no longer workable (absent, closed, or blocked -- the last
+// bindNamedSessionTriggerBead clears a named session's trigger stamp when
+// staleNamedTriggerPatch finds it stale.
+func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName string) (session.Info, error) {
+	patch := staleNamedTriggerPatch(store, info, cityName)
+	if patch == nil {
+		return info, nil
+	}
+	return sessionFrontDoor(store).UpdateMetadataInfo(info, patch)
+}
+
+// staleNamedTriggerPatch returns the patch that clears a named session's trigger
+// stamp, or nil when the stamp stands. It writes nothing. A stamp is stale when its
+// target is no longer workable (absent, closed, or blocked -- the last
 // read off bd's IsBlocked ready-work projection, since production stores fold
 // the raw `blocked` status into "open"), mirroring bindPoolSessionTriggerBead's
 // clear semantics for the pool path.
@@ -3999,20 +4010,20 @@ func namedTriggerRefIsSameStore(storeRef, cityName string) bool {
 // spellings do reach the status check -- the reported #4373 shape stamps one
 // ("city"/"city:<name>"), so bailing on every non-empty ref would no-op on
 // exactly the case this exists for.
-func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName string) (session.Info, error) {
+func staleNamedTriggerPatch(store beads.Store, info session.Info, cityName string) session.MetadataPatch {
 	triggerID := strings.TrimSpace(info.TriggerBeadID)
 	if triggerID == "" || store == nil {
-		return info, nil
+		return nil
 	}
 	if !namedTriggerRefIsSameStore(info.TriggerBeadStoreRef, cityName) {
-		return info, nil
+		return nil
 	}
 	target, err := store.Get(triggerID)
 	stale := errors.Is(err, beads.ErrNotFound)
 	if err != nil && !stale {
 		// Lookup failed for a reason other than "gone" (e.g. a transient
 		// backend error): don't misjudge a bead we couldn't actually read.
-		return info, nil
+		return nil
 	}
 	if !stale {
 		// mapBdStatus folds bd's raw `blocked` into "open" (gc-4zb/#4395), so a
@@ -4027,7 +4038,7 @@ func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName 
 			(target.IsBlocked != nil && *target.IsBlocked)
 	}
 	if !stale {
-		return info, nil
+		return nil
 	}
 	// A same-store city ref reaches here stamped, so clear the whole cluster
 	// rather than leaving a store-ref key pointing at a trigger id that no
@@ -4040,7 +4051,7 @@ func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName 
 	if strings.TrimSpace(info.BrainParentSID) != "" {
 		patch[beadmeta.BrainParentSIDMetadataKey] = ""
 	}
-	return sessionFrontDoor(store).UpdateMetadataInfo(info, patch)
+	return patch
 }
 
 // errPoolTriggerWorktreeEvidence marks a bind failure caused by unusable
