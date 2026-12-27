@@ -638,6 +638,12 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 	if pending {
 		return info
 	}
+	return accrueWakeFailure(info, sessFront, clk, agentIdentity)
+}
+
+// accrueWakeFailure counts one failed wake and quarantines the session when it
+// reaches the threshold. It returns the snapshot Info advanced by its write.
+func accrueWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string) sessionpkg.Info {
 	// Parse the raw mirror to preserve Atoi's clamped value on range errors.
 	attempts, _ := strconv.Atoi(info.WakeAttemptsMetadata)
 	accrual := sessionpkg.WakeFailureAccrualPatch(attempts, defaultMaxWakeAttempts, clk.Now().Add(defaultQuarantineDuration))
@@ -862,6 +868,7 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 		}
 	}
 	stalePendingCreateRollback := false
+	resetContinuation := view.ResetContinuation && !startLaunchedNothingInfo(info)
 	if !alive && strings.TrimSpace(info.MetadataState) == "failed-create" {
 		if info.PendingCreateClaim && pendingCreateLeaseActiveInfo(info, clk, 0) {
 			return nil
@@ -902,7 +909,7 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 	}
 	if info.MetadataState != target {
 		batch["state"] = target
-		if target == string(sessionpkg.StateAsleep) && (view.ResetContinuation || stalePendingCreateRollback) && strings.TrimSpace(info.SleepReason) == "" {
+		if target == string(sessionpkg.StateAsleep) && (resetContinuation || stalePendingCreateRollback) && strings.TrimSpace(info.SleepReason) == "" {
 			batch["sleep_reason"] = string(sessionpkg.SleepReasonRuntimeMissing)
 		}
 	}
@@ -910,7 +917,7 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 		if strings.TrimSpace(info.SleepReason) == "" && strings.TrimSpace(info.MetadataState) == "failed-create" {
 			batch["sleep_reason"] = string(sessionpkg.SleepReasonFailedCreate)
 		}
-		if view.ResetContinuation || stalePendingCreateRollback {
+		if resetContinuation || stalePendingCreateRollback {
 			if !isNamedSessionInfo(info) || namedSessionModeInfo(info) != "always" {
 				batch["session_key"] = ""
 				batch["started_config_hash"] = ""
@@ -924,6 +931,20 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 		}
 	}
 	return emptyNil(batch)
+}
+
+// unlaunchedStartReason is the state_reason of a row in creating whose start
+// ended before its launch. It names the start by its generation: every wake
+// counts it up, so the mark never speaks for the next start.
+func unlaunchedStartReason(generation string) string {
+	return "pre-start-failed:" + strings.TrimSpace(generation)
+}
+
+// startLaunchedNothingInfo reports whether the start that left the row in
+// creating ended before its launch.
+func startLaunchedNothingInfo(info sessionpkg.Info) bool {
+	return strings.TrimSpace(info.MetadataState) == string(sessionpkg.StateCreating) &&
+		info.StateReason == unlaunchedStartReason(info.Generation)
 }
 
 // healStateWithRollbackInfo computes and persists an advisory-state heal.

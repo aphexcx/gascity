@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
+	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -35,6 +37,51 @@ func generatedHookFilesAdded(storedHash, storedJSON string, current runtime.Conf
 		added = true
 	}
 	return added && runtime.CoreFingerprint(before) == storedHash
+}
+
+// codexHookGuardAdded recognizes a session whose started configuration differs
+// from current only by the GC_BIN guard in gc's own lines of its Codex hook
+// file. It takes the guard out of the file as it is now, puts the hash of the
+// result in the place of the file's hash, and asks for the fingerprint the
+// session started with. Any other change, in the file or beside it, leaves
+// another fingerprint and stays on the ordinary drift path.
+func codexHookGuardAdded(storedHash, storedJSON string, current runtime.Config) bool {
+	var stored runtime.BreakdownV1
+	if json.Unmarshal([]byte(storedJSON), &stored) != nil || stored.Version != runtime.FingerprintVersion {
+		return false
+	}
+	before := current
+	before.CopyFiles = slices.Clone(current.CopyFiles)
+	guarded := false
+	for i, entry := range before.CopyFiles {
+		if unguarded, ok := unguardedCodexHookHash(entry, current.WorkDir); ok {
+			before.CopyFiles[i].ContentHash = unguarded
+			guarded = true
+		}
+	}
+	return guarded && runtime.CoreFingerprint(before) == storedHash
+}
+
+// unguardedCodexHookHash returns the content hash entry had before gc put the
+// GC_BIN guard into it. It answers only for workDir's Codex hook file, and only
+// while the file still holds what entry was hashed from.
+func unguardedCodexHookHash(entry runtime.CopyEntry, workDir string) (string, bool) {
+	if !entry.Probed || workDir == "" || filepath.Clean(entry.Src) != filepath.Join(workDir, ".codex", "hooks.json") {
+		return "", false
+	}
+	data, err := os.ReadFile(entry.Src)
+	if err != nil {
+		return "", false
+	}
+	if hash, err := runtime.HashHookSettingsJSON(data); err != nil || hash != entry.ContentHash {
+		return "", false
+	}
+	plain, guarded, err := hooks.CodexHooksWithoutGCBinGuard(data)
+	if err != nil || !guarded {
+		return "", false
+	}
+	hash, err := runtime.HashHookSettingsJSON(plain)
+	return hash, err == nil
 }
 
 // preserveGeneratedHookSourceBaseline keeps the actual startup evidence across
