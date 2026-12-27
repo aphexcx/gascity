@@ -217,8 +217,10 @@ func (m *memoryWispGC) runGC(ctx context.Context, graphStore beads.GraphStore, s
 	if ctx.Err() != nil {
 		return 0, nil
 	}
+	pass := &tickPass{Context: ctx}
+	ctx = pass
 	defer func() {
-		if ctx.Err() != nil {
+		if pass.cutShort.Load() {
 			log.Printf("wisp gc: the city was ordered to stop during this pass; its counts cover only the beads it reached")
 		}
 	}()

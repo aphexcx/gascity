@@ -601,6 +601,14 @@ func resolveHookClaimCommentCount(bead beads.Bead, opts hookClaimOptions, dir st
 	return &n
 }
 
+// dispatchOverdueKey tells one overdue item from another: two stores can each
+// hold a ticket of one id.
+type dispatchOverdueKey struct{ kind, store, id string }
+
+func dispatchOverdueKeyOf(item dispatchHealthItem) dispatchOverdueKey {
+	return dispatchOverdueKey{kind: item.Kind, store: item.Store, id: item.ID}
+}
+
 // emitDispatchOverdueTransitions records one dispatch.overdue event when an
 // item enters overdue state or clears back from overdue, preventing per-tick
 // event spam while preserving transition history in the event log.
@@ -616,18 +624,18 @@ func emitDispatchOverdueTransitions(opts dispatchScanOptions, prev dispatchHealt
 		return
 	}
 
-	prevOverdue := make(map[string]dispatchHealthItem)
+	prevOverdue := make(map[dispatchOverdueKey]dispatchHealthItem)
 	if hadPrev {
 		for _, item := range prev.Items {
 			if item.State == string(dispatchItemStateOverdue) {
-				prevOverdue[item.Kind+":"+item.ID] = item
+				prevOverdue[dispatchOverdueKeyOf(item)] = item
 			}
 		}
 	}
-	currOverdue := make(map[string]dispatchHealthItem)
+	currOverdue := make(map[dispatchOverdueKey]dispatchHealthItem)
 	for _, item := range curr.Items {
 		if item.State == string(dispatchItemStateOverdue) {
-			key := item.Kind + ":" + item.ID
+			key := dispatchOverdueKeyOf(item)
 			currOverdue[key] = item
 			if _, wasOverdue := prevOverdue[key]; !wasOverdue {
 				rec.Record(events.Event{
