@@ -1,6 +1,8 @@
 package sling
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -34,6 +36,9 @@ func endedRunRecord() map[string]string {
 		beadmeta.ClaimedAtMetadataKey:        "2026-12-14T03:18:19Z",
 		beadmeta.OutcomeMetadataKey:          beadmeta.OutcomeFail,
 		beadmeta.FailureClassMetadataKey:     "upstream-pin-pending",
+		beadmeta.FailureReasonMetadataKey:    "pin 4 is not merged",
+		beadmeta.WorkOutcomeMetadataKey:      "blocked",
+		beadmeta.WorkCommitMetadataKey:       "6cfd30be8e4c15aec29b917056f9e42cfd645c8b",
 		beadmeta.LastPoolSlotMetadataKey:     "worker#1",
 		"gc.work_branch":                     "wk-1",
 	}
@@ -131,7 +136,9 @@ func TestPlainSlingKeepsTheRunRecord(t *testing.T) {
 // A convoy's children take the batch path; a routed child released by
 // --reassign is dispatched there too, not counted as already routed.
 func TestBatchReassignOfRoutedChildIsAFreshDispatch(t *testing.T) {
+	pokes := 0
 	deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), newFakeRunner().run)
+	deps.Notify = pokeCounter{pokes: &pokes}
 	store := beads.NewMemStoreFrom(0, []beads.Bead{
 		{ID: "cv-1", Title: "convoy", Type: "convoy", Status: "open"},
 		{ID: "wk-1", Title: "work", Type: "task", Status: "open", ParentID: "cv-1", Metadata: endedRunRecord()},
@@ -146,6 +153,9 @@ func TestBatchReassignOfRoutedChildIsAFreshDispatch(t *testing.T) {
 	}
 	if result.Routed != 1 || result.IdempotentCt != 0 {
 		t.Errorf("routed=%d idempotent=%d, want 1 and 0", result.Routed, result.IdempotentCt)
+	}
+	if pokes != 1 {
+		t.Errorf("controller pokes = %d, want 1", pokes)
 	}
 	assertRunRecordCleared(t, store)
 }
@@ -181,26 +191,164 @@ func TestReassignOfAnAttachedTicketWakesTheController(t *testing.T) {
 	assertRunRecordCleared(t, deps.Store)
 }
 
-// The same holds for a convoy's child, whose skip line alone would hide the release.
-func TestBatchReassignOfAnAttachedChildSaysItWasReleased(t *testing.T) {
+// attachedChildBatch is a convoy whose one child is routed to the target, held by
+// assignee ("" for nobody) and carries a live molecule, slung to a target with an
+// old-form default formula.
+func attachedChildBatch(assignee string, pokes *int) (SlingOpts, SlingDeps, *beads.MemStore) {
 	deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), newFakeRunner().run)
+	deps.Notify = pokeCounter{pokes: pokes}
 	store := beads.NewMemStoreFrom(0, []beads.Bead{
 		{ID: "cv-1", Title: "convoy", Type: "convoy", Status: "open"},
-		{ID: "wk-1", Title: "work", Type: "task", Status: "open", ParentID: "cv-1", Metadata: endedRunRecord()},
-	}, []beads.Dep{{IssueID: "wk-1", DependsOnID: "cv-1", Type: "parent-child"}})
+		{ID: "wk-1", Title: "work", Type: "task", Status: "open", Assignee: assignee, ParentID: "cv-1", Metadata: endedRunRecord()},
+		{ID: "mol-1", Title: "molecule", Type: "molecule", Status: "open", ParentID: "wk-1"},
+	}, []beads.Dep{
+		{IssueID: "wk-1", DependsOnID: "cv-1", Type: "parent-child"},
+		{IssueID: "mol-1", DependsOnID: "wk-1", Type: "parent-child"},
+	})
 	deps.Store = store
 	formula := "code-review"
-	opts := testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), DefaultSlingFormula: &formula}, "cv-1")
-	opts.Reassign = true
+	return testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), DefaultSlingFormula: &formula}, "cv-1"), deps, store
+}
+
+func assertMoleculeKept(t *testing.T, store beads.Store, result SlingResult) {
+	t.Helper()
+	mol, err := store.Get("mol-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mol.Status != "open" || len(result.AutoBurned) != 0 {
+		t.Errorf("molecule status = %q, burned = %q, want it left alone", mol.Status, result.AutoBurned)
+	}
+}
+
+// The same holds for a convoy's child, whose skip line alone would hide the release:
+// its molecule stays, whoever held the child.
+func TestBatchReassignOfAnAttachedChildKeepsItsMolecule(t *testing.T) {
+	for name, assignee := range map[string]string{"unassigned": "", "held by another agent": "mayor"} {
+		t.Run(name, func(t *testing.T) {
+			pokes := 0
+			opts, deps, store := attachedChildBatch(assignee, &pokes)
+			opts.Reassign = true
+
+			result, err := DoSlingBatch(opts, deps, store)
+			if err != nil {
+				t.Fatalf("DoSlingBatch: %v", err)
+			}
+			if want := "released wk-1; its route to worker is kept and no new molecule is attached"; result.IdempotentCt != 1 || !slices.Contains(result.BeadWarnings, want) {
+				t.Errorf("idempotent=%d warnings=%q, want the skipped child's release said", result.IdempotentCt, result.BeadWarnings)
+			}
+			if pokes != 1 {
+				t.Errorf("controller pokes = %d, want 1 for the released child", pokes)
+			}
+			assertMoleculeKept(t, store, result)
+			assertRunRecordCleared(t, store)
+		})
+	}
+}
+
+// Without a molecule there is nothing to protect: the released child gets the
+// formula and the route, as a single ticket does. A child held by the target's own
+// name has no route to keep either.
+func TestBatchReassignAttachesTheFormulaToABareChild(t *testing.T) {
+	for name, child := range map[string]beads.Bead{
+		"routed and unassigned":            {Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}},
+		"routed, held by another agent":    {Assignee: "mayor", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}},
+		"assigned to the target, no route": {Assignee: "worker"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pokes := 0
+			opts, deps, _ := attachedChildBatch("", &pokes)
+			child.ID, child.Title, child.Type, child.Status, child.ParentID = "wk-1", "work", "task", "open", "cv-1"
+			store := beads.NewMemStoreFrom(0, []beads.Bead{
+				{ID: "cv-1", Title: "convoy", Type: "convoy", Status: "open"}, child,
+			}, []beads.Dep{{IssueID: "wk-1", DependsOnID: "cv-1", Type: "parent-child"}})
+			deps.Store = store
+			deps.Router = storeRouter{store}
+			opts.Reassign = true
+
+			result, err := DoSlingBatch(opts, deps, store)
+			if err != nil {
+				t.Fatalf("DoSlingBatch: %v", err)
+			}
+			if result.Routed != 1 || result.Children[0].WispRootID == "" {
+				t.Errorf("children = %+v, want the formula attached and the child routed", result.Children)
+			}
+			got, err := store.Get("wk-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Assignee != "" || got.Metadata[beadmeta.RoutedToMetadataKey] != "worker" {
+				t.Errorf("wk-1 = assignee %q route %q, want it free and routed to worker", got.Assignee, got.Metadata[beadmeta.RoutedToMetadataKey])
+			}
+			if pokes != 1 {
+				t.Errorf("controller pokes = %d, want 1", pokes)
+			}
+		})
+	}
+}
+
+// A convoy slung again to the same target skips a child it routed before, so it
+// must not burn that child's molecule either.
+func TestBatchReslingKeepsTheMoleculeOfARoutedChild(t *testing.T) {
+	pokes := 0
+	opts, deps, store := attachedChildBatch("", &pokes)
 
 	result, err := DoSlingBatch(opts, deps, store)
 	if err != nil {
 		t.Fatalf("DoSlingBatch: %v", err)
 	}
-	if want := "released wk-1; its route to worker is kept and no new molecule is attached"; result.IdempotentCt != 1 || !slices.Contains(result.BeadWarnings, want) {
-		t.Errorf("idempotent=%d warnings=%q, want the skipped child's release said", result.IdempotentCt, result.BeadWarnings)
+	if result.IdempotentCt != 1 || result.Routed != 0 || pokes != 0 {
+		t.Errorf("idempotent=%d routed=%d pokes=%d, want one skipped child and no wake", result.IdempotentCt, result.Routed, pokes)
 	}
-	assertRunRecordCleared(t, store)
+	assertMoleculeKept(t, store, result)
+}
+
+// The release and the route are two writes. When the second fails, the ticket is
+// free and nobody's: the failure must say so, or it reads as "nothing happened".
+func TestReassignSaysTheTicketWasReleasedWhenTheRouteFails(t *testing.T) {
+	for _, tc := range []struct {
+		name, target string
+		sling        func(SlingOpts, SlingDeps, *beads.MemStore) (SlingResult, error)
+	}{
+		{"single ticket", "wk-1", func(o SlingOpts, d SlingDeps, s *beads.MemStore) (SlingResult, error) { return DoSling(o, d, s) }},
+		{"convoy child", "cv-1", func(o SlingOpts, d SlingDeps, s *beads.MemStore) (SlingResult, error) { return DoSlingBatch(o, d, s) }},
+	} {
+		for _, reassign := range []bool{true, false} {
+			t.Run(tc.name+" reassign="+strconv.FormatBool(reassign), func(t *testing.T) {
+				deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), newFakeRunner().run)
+				deps.Router = failingRouter{}
+				store := beads.NewMemStoreFrom(0, []beads.Bead{
+					{ID: "cv-1", Title: "convoy", Type: "convoy", Status: "open"},
+					{ID: "wk-1", Title: "work", Type: "task", Status: "open", ParentID: "cv-1"},
+				}, []beads.Dep{{IssueID: "wk-1", DependsOnID: "cv-1", Type: "parent-child"}})
+				deps.Store = store
+				opts := testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}, tc.target)
+				opts.Reassign = reassign
+				opts.NoConvoy = true
+
+				result, err := tc.sling(opts, deps, store)
+				if err == nil {
+					t.Fatal("a failed route write must fail the sling")
+				}
+				if got := slices.Equal(result.Released, []string{"wk-1"}); got != reassign || len(result.Released) > 1 {
+					t.Errorf("released = %q, want the released ticket named: %v", result.Released, reassign)
+				}
+			})
+		}
+	}
+}
+
+// storeRouter writes the route as the built-in router does.
+type storeRouter struct{ store beads.Store }
+
+func (r storeRouter) Route(_ context.Context, req RouteRequest) error {
+	return r.store.SetMetadata(req.BeadID, beadmeta.RoutedToMetadataKey, req.Target)
+}
+
+type failingRouter struct{}
+
+func (failingRouter) Route(context.Context, RouteRequest) error {
+	return errors.New("store contention")
 }
 
 // The release retried after a revision conflict is built from the reread row, so
@@ -309,7 +457,8 @@ func TestReassignLogKeepsEveryClearedValue(t *testing.T) {
 
 			want := []string{`reassigned by sess-one; cleared gc.session_id="sess-ended" gc.sessionId="sess-ended" ` +
 				`gc.session_name="worker-sess-ended" gc.sessionName="worker-sess-ended" gc.claimed_at="2026-12-14T03:18:19Z" ` +
-				`gc.outcome="fail" gc.failure_class="upstream-pin-pending"`}
+				`gc.outcome="fail" gc.failure_class="upstream-pin-pending" gc.failure_reason="pin 4 is not merged" ` +
+				`gc.work_outcome="blocked" gc.work_commit="6cfd30be8e4c15aec29b917056f9e42cfd645c8b"`}
 			reassign("sess-one")
 			if got := reassignLogLines(t, store, work.ID, since); !slices.Equal(got, want) {
 				t.Fatalf("reassign log = %q, want %q", got, want)

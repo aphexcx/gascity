@@ -922,6 +922,48 @@ func TestMailSendByTicketNamesItsRecipientAlike(t *testing.T) {
 	}
 }
 
+// --from cannot claim an order's name on any road inside the city, --ticket
+// included: nothing is stored. The city has a session of that very name, so the
+// lookup of the sender would let it pass. An order's own script types no sender,
+// and its mail goes out in the order's name on the same roads.
+func TestMailSendRefusesATypedOrderNameOnEveryRoad(t *testing.T) {
+	cityPath, store := setupMailAckTestCity(t, true, "worker")
+	writeCityOrder(t, cityPath, "reaper")
+	ticket := createTestTicket(t, store, "work")
+	holder := createTestSessionBead(t, store, "worker", "worker", "active", "1", ticket.ID)
+	createTestSessionBead(t, store, "order:reaper", "worker", "active", "1", "")
+	giveTicket(t, store, ticket.ID, holder.ID, holder.ID)
+	asPerson(t)
+	for road, address := range map[string][]string{
+		"positional": {"worker"},
+		"to":         {"--to", "worker"},
+		"all":        {"--all"},
+		"ticket":     {"--ticket", ticket.ID},
+	} {
+		t.Run(road, func(t *testing.T) {
+			send := func(subject string, more ...string) (string, string, int) {
+				return runMailTestCommand(slices.Concat([]string{"mail", "send", "-s", subject, "-m", "body"}, address, more)...)
+			}
+			t.Setenv("BEADS_ACTOR", "")
+			stdout, stderr, code := send("typed "+road, "--from", "order:reaper")
+			if code != 1 || !strings.Contains(stderr, `invalid sender "order:reaper": only mail that an order's script sends without --from carries an order's name`) {
+				t.Errorf("send --from order:reaper = %d, stdout %q, stderr %q; want exit 1 and the refusal", code, stdout, stderr)
+			}
+			if m, stored := storedMail(t, cityPath)["typed "+road]; stored {
+				t.Errorf("stored a mail from %s to %s", m.From, m.Assignee)
+			}
+
+			t.Setenv("BEADS_ACTOR", "order:reaper")
+			if stdout, stderr, code := send("own " + road); code != 0 {
+				t.Fatalf("send in the order = %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+			if m := storedMail(t, cityPath)["own "+road]; m.From != "order:reaper" {
+				t.Errorf("mail of the order's script is from %q, want order:reaper", m.From)
+			}
+		})
+	}
+}
+
 // The mail is stored, so the command says that, and that nothing follows it up.
 func TestMailSendSaysWhenItsConfirmationRecordIsLost(t *testing.T) {
 	store := beads.NewMemStore()

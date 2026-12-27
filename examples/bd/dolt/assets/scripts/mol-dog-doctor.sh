@@ -111,27 +111,35 @@ append_backup_stale() {
     fi
 }
 
+# ESCALATE_HELD is escalate.sh's exit status for an alarm it did not mail
+# because an earlier one of the same kind is still unread.
+ESCALATE_HELD=3
+
+# send_escalation SUBJECT MESSAGE INCIDENT_KEY FINGERPRINT returns escalate.sh's
+# status and reports every failure but ESCALATE_HELD.
 send_escalation() {
-    local subject="$1"
-    local message="$2"
-    local err
-    if ! err=$(dolt_escalate "$subject" "$message" 2>&1 >/dev/null); then
+    local err rc=0
+    err=$(dolt_escalate "$@" 2>&1 >/dev/null) || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne "$ESCALATE_HELD" ]; then
         if [ -n "$err" ]; then
             echo "doctor: escalation failed: $err" >&2
         else
             echo "doctor: escalation failed" >&2
         fi
-        return 1
     fi
+    return "$rc"
 }
 
 # --- Step 1: Probe connectivity and measure latency ---
 
 PROBE_START_MS=$(now_ms)
 if ! dolt_sql -q "SELECT active_branch()" >/dev/null 2>&1; then
-    if send_escalation \
+    UNREACHABLE_STATUS=0
+    send_escalation \
         "ESCALATION: Dolt server unreachable on port $PORT [CRITICAL]" \
-        "Doctor probe failed: server did not respond to active_branch() query."; then
+        "Doctor probe failed: server did not respond to active_branch() query." \
+        "dolt-health:unreachable" "$PORT" || UNREACHABLE_STATUS=$?
+    if [ "$UNREACHABLE_STATUS" -eq 0 ] || [ "$UNREACHABLE_STATUS" -eq "$ESCALATE_HELD" ]; then
         dolt_notify_done "doctor — server: UNREACHABLE (escalated)"
         echo "doctor: server unreachable on port $PORT (escalated)"
     else
@@ -141,6 +149,8 @@ if ! dolt_sql -q "SELECT active_branch()" >/dev/null 2>&1; then
     exit 0
 fi
 PROBE_END_MS=$(now_ms)
+# The server answers, so the next outage is a new incident and is mailed at once.
+dolt_resolve_incident "dolt-health:unreachable" || true
 LATENCY_MS=$((PROBE_END_MS - PROBE_START_MS))
 LATENCY="${LATENCY_MS}ms"
 LATENCY_WARN=""
@@ -231,9 +241,10 @@ WARNINGS="${LATENCY_WARN}${CONN_WARN}${ORPHAN_WARN}${BACKUP_STALE}"
 if [ -n "$WARNINGS" ]; then
     # Dedup (#3409): key on which conditions are active — not their tick-volatile
     # values (exact latency ms, connection count, backup age) — and re-send only
-    # when that set changes. Record after a successful send so a failed
-    # escalation retries next tick. The CRITICAL "server unreachable" path above
-    # is never deduped, so a true outage always alerts.
+    # when that set changes. Record after a successful send so a failed or
+    # held-back escalation retries next tick. The CRITICAL "server unreachable"
+    # path above is an incident of its own, so an advisory never holds an outage
+    # back.
     ADVISORY_SIG=""
     if [ -n "$LATENCY_WARN" ]; then ADVISORY_SIG="${ADVISORY_SIG}latency "; fi
     if [ -n "$CONN_WARN" ]; then ADVISORY_SIG="${ADVISORY_SIG}conn "; fi
@@ -246,12 +257,17 @@ if [ -n "$WARNINGS" ]; then
         # lands. If the send below then fails, the sig stays unrecorded and the
         # next tick retries both the sweep (a no-op) and the send.
         advisory_archive_superseded "$ADVISORY_SUBJECT_PREFIX" "$ADVISORY_RECIPIENT"
+        # The sweep may just have archived this very advisory, when its
+        # signature could not be recorded. Forget the incident too, or it would
+        # keep the replacement quiet for a reminder interval.
+        dolt_resolve_incident "dolt-health:advisory" || true
         if send_escalation \
             "$ADVISORY_SUBJECT" \
             "Latency: ${LATENCY}${LATENCY_WARN}
 Connections: ${CONN_COUNT}/${CONN_MAX}${CONN_WARN}
 Disk: ${DISK_USAGE}
-Orphan DBs: ${ORPHAN_COUNT}${ORPHAN_WARN}${BACKUP_STALE}"; then
+Orphan DBs: ${ORPHAN_COUNT}${ORPHAN_WARN}${BACKUP_STALE}" \
+            "dolt-health:advisory" "$ADVISORY_SIG"; then
             advisory_record "$ADVISORY_SIG" "$ADVISORY_STATE_FILE"
         fi
     fi
@@ -262,6 +278,7 @@ else
     # future condition re-alerts.
     if [ -f "$ADVISORY_STATE_FILE" ]; then
         advisory_archive_superseded "$ADVISORY_SUBJECT_PREFIX" "$ADVISORY_RECIPIENT"
+        dolt_resolve_incident "dolt-health:advisory" || true
     fi
     advisory_clear "$ADVISORY_STATE_FILE"
 fi
