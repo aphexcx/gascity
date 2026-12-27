@@ -204,10 +204,11 @@ func TestNudgePokeRealTmux(t *testing.T) {
 		if _, err := tm.run("new-session", "-d", "-s", locked, "-x", "80", "-y", "24"); err != nil {
 			t.Fatalf("new-session locked: %v", err)
 		}
-		if !acquireNudgeLock(locked, time.Second) {
+		unlock, ok := tm.lockNudges(locked, time.Second)
+		if !ok {
 			t.Fatal("could not acquire nudge lock for setup")
 		}
-		defer releaseNudgeLock(locked)
+		defer unlock()
 
 		if err := tm.NudgeSession(locked, "# gc-nudge-locked"); err == nil {
 			t.Fatal("NudgeSession succeeded despite held lock, want lock-timeout error")
