@@ -4382,3 +4382,38 @@ func TestDoltVersionCheck_CanFixFalse(t *testing.T) {
 		t.Error("CanFix() = true, want false")
 	}
 }
+
+// The dolt client warns on standard error about each folder it may not read
+// below its working directory. A folder's name can look like a version.
+func TestDoltVersionCheckReadsStandardOutputAlone(t *testing.T) {
+	const warning = `time="2026-01-02T03:04:05Z" level=warning msg="failed to load database configuration at /home/alice/tool-1.2.3"`
+	for _, tc := range []struct {
+		name, exit string
+		wantStatus CheckStatus
+		want       []string
+	}{
+		{"answer", "exit 0", StatusOK, []string{"2.7.7"}},
+		{"failure", "exit 1", StatusWarning, []string{"exit status 1", "dolt version 2.7.7", "tool-1.2.3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			script := "#!/bin/sh\necho '" + warning + "' >&2\necho 'dolt version 2.7.7'\n" + tc.exit + "\n"
+			if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			r := NewDoltVersionCheck().Run(&CheckContext{})
+			if r.Status != tc.wantStatus {
+				t.Errorf("status = %v, want %v; msg = %s", r.Status, tc.wantStatus, r.Message)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(r.Message, want) {
+					t.Errorf("message = %q, want %q in it", r.Message, want)
+				}
+			}
+			if strings.Contains(r.Message, "\n") {
+				t.Errorf("message = %q, want one line", r.Message)
+			}
+		})
+	}
+}

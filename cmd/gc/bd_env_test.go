@@ -4692,14 +4692,19 @@ func newManagedDoltOutage(t *testing.T) *managedDoltOutage {
 	return o
 }
 
-// run sends one bd command through a runner of its own, so nothing but the
-// city on disk carries over from one command to the next. That is how the
-// reads of separate gc processes meet.
+// run sends one bd command as a gc process of its own, so nothing but the city
+// on disk carries over from one command to the next.
 func (o *managedDoltOutage) run(args ...string) error {
+	return o.runIn(newGCProcess(), args...)
+}
+
+// runIn sends one bd command in p.
+func (o *managedDoltOutage) runIn(p gcProcess, args ...string) error {
 	runner := bdCommandRunnerWithManagedRetry(o.cityPath, func(string) map[string]string {
 		return map[string]string{"GC_DOLT_PORT": "3307"}
 	})
-	_, err := runner(o.cityPath, "bd", args...)
+	var err error
+	p.do(func() { _, err = runner(o.cityPath, "bd", args...) })
 	return err
 }
 
@@ -4722,10 +4727,12 @@ func (o *managedDoltOutage) startOtherRecover(t *testing.T) *os.File {
 }
 
 // bd gives a --readonly open no circuit breaker, so in an outage every such
-// read comes back unreachable. Their recovers are bounded by the city's
-// recover cooldown, and no read waits for it.
+// read comes back unreachable. While the server lives, the recovers of all
+// processes together are bounded by the city's recover cooldown, and no read
+// waits for it.
 func TestReadOnlyBdReadsInAnOutageRecoverOncePerCooldown(t *testing.T) {
 	o := newManagedDoltOutage(t)
+	recordCityServer(t, o.cityPath, os.Getpid())
 	reads := [][]string{
 		{"--readonly", "show", "--json", "gc-1"},
 		{"--readonly", "query", "--json", "ephemeral=true", "--limit", "1"},
@@ -4765,6 +4772,23 @@ func TestReadOnlyBdReadsInAnOutageRecoverOncePerCooldown(t *testing.T) {
 	}
 }
 
+// With no server alive, a read of another process starts its own recover at
+// once. One process still starts no more than one per cooldown.
+func TestReadOnlyBdReadsWithoutAServerRecoverOncePerProcess(t *testing.T) {
+	o := newManagedDoltOutage(t)
+	recordCityServer(t, o.cityPath, deadPID(t))
+	processes := []gcProcess{newGCProcess(), newGCProcess()}
+	for i := range 20 {
+		if err := o.runIn(processes[i%len(processes)], "--readonly", "show", "--json", "gc-1"); err == nil {
+			t.Fatal("read succeeded while the store was down")
+		}
+		o.now = o.now.Add(time.Second)
+	}
+	if o.recovers != len(processes) {
+		t.Fatalf("20 reads of %d processes within one cooldown started %d recovers, want one each", len(processes), o.recovers)
+	}
+}
+
 func TestReadOnlyBdReadRecoversOnASingleFailure(t *testing.T) {
 	o := newManagedDoltOutage(t)
 	o.recoverWorks = true
@@ -4780,6 +4804,7 @@ func TestReadOnlyBdReadRecoversOnASingleFailure(t *testing.T) {
 // back the recover, not the retry that answers such a read.
 func TestReadOnlyBdReadInsideTheCooldownIsStillRetried(t *testing.T) {
 	o := newManagedDoltOutage(t)
+	recordCityServer(t, o.cityPath, os.Getpid())
 	if !reserveProviderRecover(o.cityPath) {
 		t.Fatal("a fresh city refused its first recover")
 	}
